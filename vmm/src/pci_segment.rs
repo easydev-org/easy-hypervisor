@@ -468,6 +468,46 @@ impl Aml for PciDevSlotMethods {
 
 struct PciDsmMethod {}
 
+/// `_OSC` (Operating System Capabilities) for the PCI host bridge.
+///
+/// FreeBSD's `acpi_pci` refuses to allocate MSI/MSI-X unless the host bridge answers `_OSC` for the
+/// PCI host-bridge UUID and reports the MSI-X capability as granted. Without `_OSC` FreeBSD's
+/// `pci_alloc_msix()` fails ("exhausted all interrupt allocation attempts") and virtio-pci never gets
+/// interrupts (MEASURED: vtblk0 attach returned 6, no root). qemu provides `_OSC`; Cloud Hypervisor did
+/// not. This implements the standard negotiation: if Arg0 is the PCI host-bridge UUID and Arg1 (revision)
+/// is 1, return Arg3 (the OS's requested capabilities) so we GRANT exactly what the OS asked for — which
+/// always includes PCIe/PCI host-bridge/MSI-X control support. Any other case returns 0 (no capabilities
+/// granted), which is the spec's "not handled" answer.
+struct PciOscMethod {}
+
+impl Aml for PciOscMethod {
+    fn to_aml_bytes(&self, sink: &mut dyn acpi_tables::AmlSink) {
+        // UUID 33DB4D5B-1FF7-401C-9657-7441C03DD766 (PCI host bridge), mixed-endian on the wire.
+        let uuid = Uuid::parse_str("33DB4D5B-1FF7-401C-9657-7441C03DD766").unwrap();
+        let (uuid_d1, uuid_d2, uuid_d3, uuid_d4) = uuid.as_fields();
+        let mut uuid_buf = vec![];
+        uuid_buf.extend(uuid_d1.to_le_bytes());
+        uuid_buf.extend(uuid_d2.to_le_bytes());
+        uuid_buf.extend(uuid_d3.to_le_bytes());
+        uuid_buf.extend(uuid_d4);
+        aml::Method::new(
+            "_OSC".into(),
+            4,
+            false,
+            vec![
+                &aml::If::new(
+                    &aml::Equal::new(&aml::Arg(0), &aml::BufferData::new(uuid_buf)),
+                    vec![&aml::Return::new(&aml::Arg(3))],
+                ),
+                // Not our UUID: return a 4-byte zero buffer (no capabilities).
+                &aml::Return::new(&aml::BufferData::new(vec![0, 0, 0, 0])),
+            ],
+        )
+        .to_aml_bytes(sink);
+    }
+}
+
+
 impl Aml for PciDsmMethod {
     fn to_aml_bytes(&self, sink: &mut dyn acpi_tables::AmlSink) {
         // Refer to ACPI spec v6.3 Ch 9.1.1 and PCI Firmware spec v3.3 Ch 4.6.1
@@ -554,6 +594,11 @@ impl Aml for PciSegment {
 
         let pci_dsm = PciDsmMethod {};
         pci_dsdt_inner_data.push(&pci_dsm);
+
+        // _OSC: let the guest OS negotiate PCIe/PCI host-bridge/MSI-X capabilities with this bridge.
+        // Required by FreeBSD's acpi_pci before it will allocate MSI-X (see PciOscMethod).
+        let pci_osc = PciOscMethod {};
+        pci_dsdt_inner_data.push(&pci_osc);
 
         let bus_numbers = aml::AddressSpace::new_bus_number(0x0u16, 0x0u16);
         #[cfg(target_arch = "x86_64")]
