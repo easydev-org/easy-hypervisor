@@ -1,0 +1,376 @@
+// easyvm-daemon: an easyvm-compatible control plane backed by easy-hypervisor.
+//
+// easyvm's walkthroughs drive a daemon over HTTP `POST /api/command` with
+// `{"command":"launch","args":[<qemu argv>], ...}` and then `state`, `agent`, `stop`, plus
+// `GET /api/screen.png` for a screenshot. This daemon accepts the SAME shape, translates the qemu
+// argv into an easy-hypervisor command line, spawns easy-hypervisor (with our built-in VNC), and
+// serves screenshots by grabbing a frame from that VNC (RFB 3.8, Raw). This proves the "easy-hypervisor
+// replaces easyemu" contract end to end on a single sample before scaling to all targets.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+
+struct Vm {
+    child: Option<Child>,
+    vnc_port: u16,
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+struct Daemon {
+    easy_hypervisor: String,
+    vm: Mutex<Option<Vm>>,
+}
+
+fn main() {
+    let mut listen = "127.0.0.1:18080".to_string();
+    let mut easy = std::env::var("EASY_HYPERVISOR_BIN").unwrap_or_else(|_| "easy-hypervisor".into());
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--listen" => listen = it.next().unwrap_or(listen),
+            "--easy-hypervisor" => easy = it.next().unwrap_or(easy),
+            "--help" | "-h" => {
+                println!("easyvm-daemon --listen <addr> [--easy-hypervisor <path>]");
+                return;
+            }
+            other => {
+                eprintln!("unknown flag {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let d = Arc::new(Daemon {
+        easy_hypervisor: easy,
+        vm: Mutex::new(None),
+    });
+    let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
+        eprintln!("bind {listen}: {e}");
+        std::process::exit(1);
+    });
+    eprintln!("easyvm-daemon listening on {}", listener.local_addr().unwrap());
+    for s in listener.incoming() {
+        match s {
+            Ok(stream) => {
+                let d = d.clone();
+                std::thread::spawn(move || {
+                    let _ = handle(stream, d);
+                });
+            }
+            Err(e) => eprintln!("accept: {e}"),
+        }
+    }
+}
+
+fn handle(mut s: TcpStream, d: Arc<Daemon>) -> std::io::Result<()> {
+    let req = read_request(&mut s)?;
+    if req.path == "/api/state" {
+        let running = d.vm.lock().unwrap().as_ref().and_then(|v| v.child.as_ref()).is_some();
+        let body = if running { "{\"status\":\"running\"}" } else { "{\"status\":\"not_started\"}" };
+        return respond(&mut s, 200, "application/json", body.as_bytes());
+    }
+    if req.path == "/api/screen.png" {
+        return match screenshot(&d) {
+            Ok(png) => respond(&mut s, 200, "image/png", &png),
+            Err(e) => respond(&mut s, 500, "text/plain", e.to_string().as_bytes()),
+        };
+    }
+    if req.path == "/api/command" && req.method == "POST" {
+        let v: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
+        let out = dispatch(&d, &v);
+        return respond(&mut s, 200, "application/json", out.as_bytes());
+    }
+    respond(&mut s, 404, "text/plain", b"not found")
+}
+
+fn dispatch(d: &Daemon, v: &Value) -> String {
+    let cmd = v.get("command").and_then(|c| c.as_str()).unwrap_or("");
+    match cmd {
+        "launch" => match launch(d, v) {
+            Ok(()) => "{\"ok\":true,\"launched\":true}".to_string(),
+            Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e)),
+        },
+        "stop" => {
+            *d.vm.lock().unwrap() = None;
+            "{\"ok\":true}".to_string()
+        }
+        "state" => {
+            let running = d.vm.lock().unwrap().as_ref().and_then(|v| v.child.as_ref()).is_some();
+            if running { "{\"ok\":true,\"status\":\"running\"}".into() } else { "{\"ok\":true,\"status\":\"not_started\"}".into() }
+        }
+        "agent" => {
+            // The reverse agent channel is not implemented yet on easy-hypervisor (needs
+            // virtio-serial/vsock + the connect-only agent). Report honestly.
+            "{\"ok\":false,\"error\":\"agent channel not yet wired on easy-hypervisor\"}".to_string()
+        }
+        _ => format!("{{\"ok\":false,\"error\":{}}}", json!(format!("unknown command {cmd}"))),
+    }
+}
+
+fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
+    // Parse easyvm's qemu argv subset into easy-hypervisor flags.
+    let args: Vec<String> = v
+        .get("args")
+        .and_then(|a| a.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let mut kernel = None;
+    let mut cmdline = None;
+    let mut disk = None;
+    let mut mem = 1024u32;
+    let mut cpus = 1u32;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let nx = args.get(i + 1).cloned();
+        match a {
+            "-kernel" => {
+                kernel = nx.clone();
+                i += 2;
+            }
+            "-append" => {
+                cmdline = nx.clone();
+                i += 2;
+            }
+            "-m" => {
+                if let Some(m) = nx.as_deref().map(|s| s.trim_end_matches(|c: char| !c.is_ascii_digit())) {
+                    mem = m.parse().unwrap_or(mem);
+                }
+                i += 2;
+            }
+            "-smp" => {
+                if let Some(c) = nx.as_deref().and_then(|s| s.split(',').next()) {
+                    cpus = c.parse().unwrap_or(cpus);
+                }
+                i += 2;
+            }
+            "-drive" => {
+                if let Some(spec) = nx.as_deref() {
+                    if let Some(f) = spec.split(',').find_map(|kv| kv.strip_prefix("file=")) {
+                        disk = Some(f.to_string());
+                    }
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let _ = v.get("memory_mib").and_then(|x| x.as_u64()).map(|m| mem = m as u32);
+    let _ = v.get("vcpus").and_then(|x| x.as_u64()).map(|c| cpus = c as u32);
+
+    let kernel = kernel.ok_or("launch needs a -kernel")?;
+    let disk = disk.ok_or("launch needs a -drive file=...")?;
+
+    // Pick a free VNC port and start easy-hypervisor with GPU + VNC.
+    let vnc_port = free_port()?;
+    let mut cmd = Command::new(&d.easy_hypervisor);
+    cmd.arg("--kernel").arg(&kernel);
+    cmd.arg("--disk").arg(format!("path={disk},image_type=raw"));
+    cmd.arg("--cmdline").arg(cmdline.unwrap_or_default());
+    cmd.arg("--cpus").arg(format!("boot={cpus}"));
+    cmd.arg("--memory").arg(format!("size={mem}M"));
+    cmd.arg("--vnc").arg(format!("127.0.0.1:{vnc_port}"));
+    cmd.arg("--serial").arg("file=/tmp/easyvm-daemon-console.log");
+    cmd.arg("--console").arg("off");
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::from(
+        std::fs::File::create("/tmp/easyvm-daemon-hypervisor.log").map_err(|e| e.to_string())?,
+    ));
+    let child = cmd.spawn().map_err(|e| format!("spawn easy-hypervisor: {e}"))?;
+
+    let mut guard = d.vm.lock().unwrap();
+    *guard = Some(Vm { child: Some(child), vnc_port });
+    Ok(())
+}
+
+fn free_port() -> Result<u16, String> {
+    let l = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let p = l.local_addr().map_err(|e| e.to_string())?.port();
+    drop(l);
+    Ok(p)
+}
+
+/// Grab one frame from the VM's VNC and encode it as PNG (BGRA -> RGB).
+fn screenshot(d: &Daemon) -> Result<Vec<u8>, String> {
+    let port = {
+        let g = d.vm.lock().unwrap();
+        g.as_ref().map(|v| v.vnc_port).ok_or("no VM running")?
+    };
+    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+    // RFB handshake
+    let mut ver = [0u8; 12];
+    s.read_exact(&mut ver).map_err(|e| e.to_string())?;
+    s.write_all(b"RFB 003.008\n").map_err(|e| e.to_string())?;
+    let mut n = [0u8; 1];
+    s.read_exact(&mut n).map_err(|e| e.to_string())?;
+    let mut types = vec![0u8; n[0] as usize];
+    s.read_exact(&mut types).map_err(|e| e.to_string())?;
+    s.write_all(&[1]).map_err(|e| e.to_string())?; // None
+    let mut res = [0u8; 4];
+    s.read_exact(&mut res).map_err(|e| e.to_string())?;
+    s.write_all(&[1]).map_err(|e| e.to_string())?; // shared
+    let mut init = [0u8; 24];
+    s.read_exact(&mut init).map_err(|e| e.to_string())?;
+    let w = u16::from_be_bytes([init[0], init[1]]) as u32;
+    let h = u16::from_be_bytes([init[2], init[3]]) as u32;
+    let nl = u32::from_be_bytes([init[20], init[21], init[22], init[23]]) as usize;
+    let mut name = vec![0u8; nl];
+    s.read_exact(&mut name).map_err(|e| e.to_string())?;
+    // SetEncodings Raw, then FramebufferUpdateRequest(full)
+    s.write_all(&[2, 0, 0, 1]).map_err(|e| e.to_string())?;
+    s.write_all(&0i32.to_be_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(&[3, 0]).map_err(|e| e.to_string())?;
+    s.write_all(&(w as u16).to_be_bytes()).ok();
+    s.write_all(&(h as u16).to_be_bytes()).ok();
+    s.write_all(&0u16.to_be_bytes()).ok();
+    s.write_all(&0u16.to_be_bytes()).ok();
+    // read update header
+    let mut hdr = [0u8; 4];
+    s.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+    let nrect = u16::from_be_bytes([hdr[2], hdr[3]]);
+    if nrect == 0 {
+        return Err("no rectangles".into());
+    }
+    let mut rect = [0u8; 12];
+    s.read_exact(&mut rect).map_err(|e| e.to_string())?;
+    let rw = u16::from_be_bytes([rect[4], rect[5]]) as usize;
+    let rh = u16::from_be_bytes([rect[6], rect[7]]) as usize;
+    let need = rw * rh * 4;
+    let mut px = vec![0u8; need];
+    s.read_exact(&mut px).map_err(|e| e.to_string())?;
+    // BGRA -> RGB
+    let mut rgb = vec![0u8; rw * rh * 3];
+    for i in 0..rw * rh {
+        rgb[i * 3] = px[i * 4 + 2];
+        rgb[i * 3 + 1] = px[i * 4 + 1];
+        rgb[i * 3 + 2] = px[i * 4];
+    }
+    Ok(encode_png(rw as u32, rh as u32, &rgb))
+}
+
+/// Minimal PNG encoder (8-bit RGB, filter 0, single zlib stream via flate2).
+fn encode_png(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    // raw scanlines with filter byte 0
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    let stride = w as usize * 3;
+    for y in 0..h as usize {
+        raw.push(0u8);
+        raw.extend_from_slice(&rgb[y * stride..y * stride + stride]);
+    }
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw).unwrap();
+    let idat = enc.finish().unwrap();
+
+    let mut png = Vec::new();
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // bit depth 8, color type 2 (RGB)
+    write_chunk(&mut png, b"IHDR", &ihdr);
+    write_chunk(&mut png, b"IDAT", &idat);
+    write_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn write_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let mut crc = crc32(&[tag.as_slice(), data].concat());
+    crc ^= 0xffff_ffff;
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn crc32(buf: &[u8]) -> u32 {
+    let mut c = 0xffff_ffffu32;
+    for &b in buf {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    c ^ 0xffff_ffff
+}
+
+struct Req {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+fn read_request(s: &mut TcpStream) -> std::io::Result<Req> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let mut header_end = None;
+    while header_end.is_none() {
+        let n = s.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(p) = find_subsequence(&buf, b"\r\n\r\n") {
+            header_end = Some(p + 4);
+        }
+    }
+    let header_end = header_end.unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.lines();
+    let first = lines.next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+    let mut content_len = 0usize;
+    let headers: HashMap<String, String> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    if let Some(v) = headers.get("content-length") {
+        content_len = v.parse().unwrap_or(0);
+    }
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_len {
+        let n = s.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    Ok(Req { method, path, body })
+}
+
+fn find_subsequence(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+    let reason = match code {
+        200 => "OK",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "OK",
+    };
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes())?;
+    s.write_all(body)?;
+    s.flush()
+}
