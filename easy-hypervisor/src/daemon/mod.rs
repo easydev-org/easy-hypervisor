@@ -378,35 +378,50 @@ fn strip_pci_off(cmdline: &str) -> String {
 /// out 172.30.0.2, so the guest's reverse agent never connected (MEASURED on NetBSD). Idempotent and
 /// non-fatal: a leftover tap is removed first; any failure is logged but still lets the VM boot.
 fn bootstrap_host_net(tap: &str, mac: Option<&str>) {
+    // PURELY ADDITIVE / IDEMPOTENT: create only what is MISSING, never tear down what an external
+    // setup (the easyemu CI driver's net_up()) already built. The driver runs net_up() (br-ee0 +
+    // tap + dnsmasq) BEFORE spawning `serve`, so here the bridge/tap/dnsmasq already exist and we
+    // touch nothing. Only a bare `serve --config` with no external net_up reaches the create paths.
     const BRIDGE: &str = "br-ee0";
     const BRIDGE_CIDR: &str = "172.30.0.1/24";
     const GUEST_IP: &str = "172.30.0.2";
-    let run = |prog: &str, args: &[&str]| -> bool {
-        match Command::new(prog).args(args).output() {
-            Ok(o) if o.status.success() => true,
-            Ok(o) => {
-                let err = String::from_utf8_lossy(&o.stderr);
-                if !(err.contains("File exists") || err.contains("already") || err.is_empty()) {
-                    eprintln!("easy-hypervisor: net: {} {}: {}", prog, args.join(" "), err.trim());
-                }
-                false
-            }
-            Err(e) => {
-                eprintln!("easy-hypervisor: net: cannot run {prog}: {e}");
-                false
-            }
-        }
+    let ok = |prog: &str, args: &[&str]| -> bool {
+        Command::new(prog).args(args).output().map(|o| o.status.success()).unwrap_or(false)
     };
-    run("ip", &["link", "add", "dev", BRIDGE, "type", "bridge"]);
-    run("ip", &["address", "add", BRIDGE_CIDR, "dev", BRIDGE]);
-    run("ip", &["link", "set", BRIDGE, "up"]);
-    run("ip", &["link", "set", tap, "down"]);
-    run("ip", &["link", "del", "dev", tap]);
-    run("ip", &["tuntap", "add", "dev", tap, "mode", "tap"]);
-    run("ip", &["link", "set", tap, "up"]);
-    run("ip", &["link", "set", tap, "master", BRIDGE]);
+    let iface_exists = |name: &str| -> bool {
+        std::path::Path::new(&format!("/sys/class/net/{name}")).exists()
+    };
+    // Bridge: create if missing; ensure the address and up either way (both idempotent/harmless).
+    if !iface_exists(BRIDGE) {
+        ok("ip", &["link", "add", "dev", BRIDGE, "type", "bridge"]);
+    }
+    // Only add the address if not already present (ip fails harmlessly otherwise, but check to stay quiet).
+    let has_addr = std::process::Command::new("ip")
+        .args(["-4", "addr", "show", BRIDGE])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("172.30.0.1/24"))
+        .unwrap_or(false);
+    if !has_addr {
+        ok("ip", &["address", "add", BRIDGE_CIDR, "dev", BRIDGE]);
+    }
+    ok("ip", &["link", "set", BRIDGE, "up"]);
+    // Tap: create ONLY if missing. NEVER delete an existing one — it may be in use by a VM the
+    // driver already launched, and removing it would drop the guest's network.
+    if !iface_exists(tap) {
+        ok("ip", &["tuntap", "add", "dev", tap, "mode", "tap"]);
+        ok("ip", &["link", "set", tap, "up"]);
+        ok("ip", &["link", "set", tap, "master", BRIDGE]);
+    }
+    // dnsmasq: start ONLY if none is already running on this bridge (the driver starts its own).
     if let Some(mac) = mac {
-        run("pkill", &["-f", &format!("dnsmasq.*{BRIDGE}")]);
+        let already = Command::new("sh")
+            .args(["-c", &format!("pgrep -f 'dnsmasq.*{BRIDGE}' >/dev/null 2>&1")])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if already {
+            return;
+        }
         let conf = format!(
             "interface={BRIDGE}\nbind-dynamic\nport=0\n\
              dhcp-range={GUEST_IP},{GUEST_IP},255.255.255.0,24h\n\
