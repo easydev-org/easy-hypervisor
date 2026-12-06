@@ -4,6 +4,7 @@
 //
 
 mod logger;
+mod daemon;
 #[cfg(test)]
 mod test_util;
 
@@ -1125,6 +1126,19 @@ fn main() {
     // Ensure all created files (.e.g sockets) are only accessible by this user
     // SAFETY: trivially safe
     let _ = unsafe { libc::umask(0o077) };
+
+    // = `easy-hypervisor serve` = THE EASYM COMPATIBLE CONTROL PLANE =====================
+    //
+    // The easyvm-microvm pipeline drives a daemon (`serve --config <toml>`) that boots a guest, serves
+    // `/api/command` + `/api/screen.png`, records MP4 and proxies a reverse easyvm-agent. That control
+    // plane used to be a separate `easyvm-daemon` binary; it now lives in THIS one, so the pipeline
+    // needs only `easy-hypervisor`. When the first arg is exactly `serve`, run that mode and return;
+    // every other invocation (no `serve`) is the VMM as before.
+    if std::env::args().nth(1).as_deref() == Some("serve") {
+        daemon::run();
+        return;
+    }
+
     let cmd_arguments = Cli::parse();
 
     if cmd_arguments.version {

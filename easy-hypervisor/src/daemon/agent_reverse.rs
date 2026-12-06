@@ -1,3 +1,4 @@
+#![allow(unreachable_pub)]
 //! Reverse agent channel: the guest's `easyvm-agent` DIALS OUT to us, and we speak protocol v2 over
 //! that accepted connection.
 //!
@@ -18,20 +19,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Generated protobuf module. `Frame` and all Request/Reply bodies live here.
-pub mod pb {
+pub(crate) mod pb {
     include!(concat!(env!("OUT_DIR"), "/easyvm.agent.v2.rs"));
 }
 
 use prost::Message;
 
 /// Where the guest agent dials by default (the daemon listens here). Matches easyvm/easyemu.
-pub const DEFAULT_REVERSE_PORT: u16 = 47590;
+pub(crate) const DEFAULT_REVERSE_PORT: u16 = 47590;
 
 /// Largest frame either side will read (matches the agent's `maxFrame = 16 MiB`).
 const MAX_FRAME: usize = 16 << 20;
 
 #[derive(Debug)]
-pub enum AgentError {
+pub(crate) enum AgentError {
     Io(String),
     Proto(String),
     /// The guest agent answered with `ok=false`; the (code, message) are the guest's own refusal.
@@ -115,7 +116,7 @@ fn write_frame<W: Write>(w: &mut W, frame: &pb::Frame) -> Result<(), AgentError>
 /// One accepted guest-agent connection, speaking protocol v2. Cloneable so the listener can hand a live
 /// session to the daemon while keeping the accept loop running.
 #[derive(Clone)]
-pub struct AgentSession {
+pub(crate) struct AgentSession {
     inner: Arc<SessionInner>,
 }
 
@@ -276,7 +277,7 @@ impl AgentSession {
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct Info {
+pub(crate) struct Info {
     pub version: String,
     pub protocol: u32,
     pub os: String,
@@ -286,7 +287,7 @@ pub struct Info {
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct ExecResult {
+pub(crate) struct ExecResult {
     pub code: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -294,7 +295,7 @@ pub struct ExecResult {
 
 /// The listener: binds the bridge address and accepts the guest agent's outbound connection. It keeps
 /// only the LATEST connection: a guest that restarted its agent must not be shadowed by a stale one.
-pub struct AgentListener {
+pub(crate) struct AgentListener {
     session: Arc<Mutex<Option<AgentSession>>>,
     local: std::net::SocketAddr,
     shutdown: Arc<AtomicBool>,
@@ -321,7 +322,7 @@ impl AgentListener {
                         let token = token.clone();
                         std::thread::spawn(move || adopt_connection(s, sess, token));
                     }
-                    Err(e) => eprintln!("easyvm-daemon: agent reverse accept failed: {e}"),
+                    Err(e) => eprintln!("easy-hypervisor: agent reverse accept failed: {e}"),
                 }
             }
         });
@@ -348,7 +349,7 @@ impl AgentListener {
 fn adopt_connection(stream: TcpStream, slot: Arc<Mutex<Option<AgentSession>>>, token: String) {
     let sess = AgentSession::new(stream, token);
     if sess.ping().is_err() {
-        eprintln!("easyvm-daemon: agent reverse: connection did not answer ping; ignoring");
+        eprintln!("easy-hypervisor: agent reverse: connection did not answer ping; ignoring");
         return;
     }
     let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -356,5 +357,5 @@ fn adopt_connection(stream: TcpStream, slot: Arc<Mutex<Option<AgentSession>>>, t
         old.inner.alive.store(false, Ordering::SeqCst);
     }
     *g = Some(sess);
-    eprintln!("easyvm-daemon: agent reverse: guest agent connected and pinged");
+    eprintln!("easy-hypervisor: agent reverse: guest agent connected and pinged");
 }

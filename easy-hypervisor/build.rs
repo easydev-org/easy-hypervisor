@@ -29,4 +29,17 @@ fn main() {
     // Particularly, this is used from src/main.rs to display the exact
     // version.
     println!("cargo:rustc-env=BUILD_VERSION={version}");
+
+    // Compile the easyvm-agent protocol (proto/agent.proto) into prost types for `serve` mode's
+    // reverse agent channel. Vendored protoc so no system protobuf-compiler is needed.
+    println!("cargo:rerun-if-changed=proto/agent.proto");
+    if env::var_os("PROTOC").is_none() {
+        if let Ok(p) = protoc_bin_vendored::protoc_bin_path() {
+            // SAFETY: single-threaded build script; setting PROTOC for prost_build below.
+            unsafe { env::set_var("PROTOC", p) };
+        }
+    }
+    prost_build::Config::new()
+        .compile_protos(&["proto/agent.proto"], &["proto"])
+        .expect("compile easyvm-agent protobuf");
 }

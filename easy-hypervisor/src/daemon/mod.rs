@@ -1,4 +1,5 @@
-// easyvm-daemon: an easyvm-compatible control plane backed by easy-hypervisor.
+#![allow(unreachable_pub)]
+//! easy-hypervisor `serve` mode: an easyvm-compatible control plane backed by easy-hypervisor.
 //
 // easyvm's walkthroughs drive a daemon over HTTP `POST /api/command` with
 // `{"command":"launch","args":[<qemu argv>], ...}` and then `state`, `agent`, `stop`, plus
@@ -59,15 +60,18 @@ struct RecResult {
     error: Option<String>,
 }
 
-fn main() {
+pub(crate) fn run() {
+    // Invoked as `easy-hypervisor serve <flags>`; the outer `serve` token is already consumed by main().
     let mut listen = "127.0.0.1:18080".to_string();
-    let mut easy = std::env::var("EASY_HYPERVISOR_BIN").unwrap_or_else(|_| "easy-hypervisor".into());
+    // The VMM child is THIS binary (easy-hypervisor), re-invoked with VM flags. Allow override via env.
+    let mut easy = std::env::var("EASY_HYPERVISOR_BIN")
+        .unwrap_or_else(|_| std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "easy-hypervisor".into()));
     let mut config: Option<String> = None;
     let mut agent_listen: Option<String> = None;
-    let mut serve = false;
+    let serve = true;
     let mut it = std::env::args().skip(1).peekable();
+    // Drop the leading `serve` token (main() routed us here because args[1] == "serve").
     if it.peek().map(|s| s.as_str()) == Some("serve") {
-        serve = true;
         it.next();
     }
     while let Some(a) = it.next() {
@@ -75,9 +79,8 @@ fn main() {
             "--listen" => listen = it.next().unwrap_or(listen),
             "--config" => config = it.next(),
             "--agent-listen" => agent_listen = it.next(),
-            "--easy-hypervisor" => easy = it.next().unwrap_or(easy),
             "--help" | "-h" => {
-                println!("easyvm-daemon [serve] --listen <addr> [--config <toml>] [--agent-listen <addr>] [--easy-hypervisor <path>]");
+                println!("easy-hypervisor serve --listen <addr> [--config <toml>] [--agent-listen <addr>]");
                 return;
             }
             other => {
@@ -111,24 +114,24 @@ fn main() {
             if let Some(addr) = listen_addr {
                 match AgentListener::bind(&addr, String::new()) {
                     Ok(l) => {
-                        eprintln!("easyvm-daemon: agent reverse listening on {}", l.local_addr());
+                        eprintln!("easy-hypervisor: agent reverse listening on {}", l.local_addr());
                         *d.agent.lock().unwrap() = Some(Arc::new(l));
                     }
-                    Err(e) => eprintln!("easyvm-daemon: agent reverse bind {addr} failed: {e}"),
+                    Err(e) => eprintln!("easy-hypervisor: agent reverse bind {addr} failed: {e}"),
                 }
             }
             // Serve <work_dir>/shared on 172.30.0.1:8080 BEFORE the guest boots, so its bootstrap
             // fetch gets a real answer (404 when there is nothing to run, never a refused connect).
             match toml_scalar(&cfg_text, "work_dir") {
                 Some(wd) => match spawn_share(&wd) {
-                    Ok(addr) => eprintln!("easyvm-daemon: share listening on {addr} (dir {wd}/shared)"),
-                    Err(e) => eprintln!("easyvm-daemon: share bind failed: {e}"),
+                    Ok(addr) => eprintln!("easy-hypervisor: share listening on {addr} (dir {wd}/shared)"),
+                    Err(e) => eprintln!("easy-hypervisor: share bind failed: {e}"),
                 },
-                None => eprintln!("easyvm-daemon: config has no work_dir; share not started"),
+                None => eprintln!("easy-hypervisor: config has no work_dir; share not started"),
             }
             match launch_from_toml(&d, cfg) {
-                Ok(()) => eprintln!("easyvm-daemon: booted from {cfg}"),
-                Err(e) => eprintln!("easyvm-daemon: launch from config failed: {e}"),
+                Ok(()) => eprintln!("easy-hypervisor: booted from {cfg}"),
+                Err(e) => eprintln!("easy-hypervisor: launch from config failed: {e}"),
             }
         }
     }
@@ -136,7 +139,7 @@ fn main() {
         eprintln!("bind {listen}: {e}");
         std::process::exit(1);
     });
-    eprintln!("easyvm-daemon listening on {}", listener.local_addr().unwrap());
+    eprintln!("easy-hypervisor listening on {}", listener.local_addr().unwrap());
     for s in listener.incoming() {
         match s {
             Ok(stream) => {
@@ -466,7 +469,7 @@ fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::from(
-        std::fs::File::create("/tmp/easyvm-daemon-hypervisor.log").map_err(|e| e.to_string())?,
+        std::fs::File::create("/tmp/easy-hypervisor-hypervisor.log").map_err(|e| e.to_string())?,
     ));
     let child = cmd.spawn().map_err(|e| format!("spawn easy-hypervisor: {e}"))?;
     let mut guard = d.vm.lock().unwrap();
@@ -557,7 +560,7 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     cmd.arg("--cpus").arg(format!("boot={cpus}"));
     cmd.arg("--memory").arg(format!("size={mem}M"));
     cmd.arg("--vnc").arg(format!("127.0.0.1:{vnc_port}"));
-    cmd.arg("--serial").arg("file=/tmp/easyvm-daemon-console.log");
+    cmd.arg("--serial").arg("file=/tmp/easy-hypervisor-console.log");
     cmd.arg("--console").arg("off");
     if let Some(t) = &tap {
         let mut netspec = format!("tap={t}");
@@ -569,7 +572,7 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::from(
-        std::fs::File::create("/tmp/easyvm-daemon-hypervisor.log").map_err(|e| e.to_string())?,
+        std::fs::File::create("/tmp/easy-hypervisor-hypervisor.log").map_err(|e| e.to_string())?,
     ));
     let child = cmd.spawn().map_err(|e| format!("spawn easy-hypervisor: {e}"))?;
 
@@ -816,7 +819,7 @@ fn record_loop(stop: Arc<AtomicBool>, vnc_port: u16, path: &str, fps: u32) -> Re
                     }
                     Err(e) => {
                         // A single bad frame must not kill the recording; skip it.
-                        eprintln!("easyvm-daemon: recording frame {frames} encode error: {e}");
+                        eprintln!("easy-hypervisor: recording frame {frames} encode error: {e}");
                     }
                 }
             }
@@ -828,7 +831,7 @@ fn record_loop(stop: Arc<AtomicBool>, vnc_port: u16, path: &str, fps: u32) -> Re
                         return RecResult { frames: 0, error: Some(format!("no frame within 60s: {e}")) };
                     }
                 } else {
-                    eprintln!("easyvm-daemon: recording grab error (stopping): {e}");
+                    eprintln!("easy-hypervisor: recording grab error (stopping): {e}");
                     break;
                 }
             }

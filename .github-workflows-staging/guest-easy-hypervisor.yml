@@ -1,8 +1,7 @@
 name: guest-easy-hypervisor
 
-# Boot a published guest with easy-hypervisor (the Cloud Hypervisor fork) via easyvm-daemon, which is a
-# drop-in for `easyemu serve --config`: the existing .github/easyemu_launch.py drives it unchanged by
-# pointing EASYEMU_BIN at easyvm-daemon and EASY_HYPERVISOR_BIN at easy-hypervisor.
+# Boot a published guest with easy-hypervisor (the Cloud Hypervisor fork) via its own `serve` mode: the existing .github/easyemu_launch.py drives it unchanged by
+# pointing EASYEMU_BIN and EASY_HYPERVISOR_BIN at the one easy-hypervisor binary.
 #
 # This is the migration probe: same guests/recipes as guest-easyemu, different VMM underneath.
 on:
@@ -62,8 +61,8 @@ jobs:
             curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/easydev-org/easy-hypervisor/actions/artifacts/$aid/zip" -o a.zip
             python3 -c "import zipfile;zipfile.ZipFile('a.zip').extractall('.')"
           fi
+          # ONE binary: the VMM AND its `serve` control plane are both easy-hypervisor now.
           install -m755 "$(find /tmp/eh -type f -name easy-hypervisor | head -1)" /usr/local/bin/easy-hypervisor
-          install -m755 "$(find /tmp/eh -type f -name easyvm-daemon | head -1)" /usr/local/bin/easyvm-daemon
           /usr/local/bin/easy-hypervisor --version
           mkdir -p "$RUNNER_TEMP/ee"
 
@@ -79,14 +78,14 @@ jobs:
           esac
           python3 .github/easyemu_pull.py --work "$RUNNER_TEMP/ee" --tags $assets --keep-zst
 
-      - name: boot on easy-hypervisor (via easyvm-daemon)
+      - name: boot on easy-hypervisor (serve mode of the same binary)
         env:
           EASYVM_WORK: ${{ runner.temp }}/ee
           EASYVM_DAEMON_WORK: ${{ runner.temp }}/ee
           EASYVM_HTTP: http://127.0.0.1:18080
-          # The existing driver runs `<EASYEMU_BIN> serve --config ... --listen ...`; point both bins at
-          # our daemon + hypervisor. easyvm-daemon translates and spawns easy-hypervisor.
-          EASYEMU_BIN: /usr/local/bin/easyvm-daemon
+          # The driver runs `<EASYEMU_BIN> serve --config ... --listen ...`; easy-hypervisor's own
+          # `serve` mode is the control plane, and it spawns ITSELF (the same binary) with VM flags.
+          EASYEMU_BIN: /usr/local/bin/easy-hypervisor
           EASY_HYPERVISOR_BIN: /usr/local/bin/easy-hypervisor
           EASYEMU_NO_TAP: ${{ inputs.no_tap }}
           EASYEMU_SMP: ${{ inputs.smp }}
@@ -95,7 +94,7 @@ jobs:
           set -eu; set -o pipefail
           python3 .github/easyemu_run.py "prepare/${RECIPE}/walkthrough.py" \
             --work "$RUNNER_TEMP/ee" --daemon http://127.0.0.1:18080 \
-            --easyemu /usr/local/bin/easyvm-daemon 2>&1 | tee "$RUNNER_TEMP/ee/boot.log"
+            --easyemu /usr/local/bin/easy-hypervisor 2>&1 | tee "$RUNNER_TEMP/ee/boot.log"
           echo "===== guest serial (console.log) ====="
           tail -80 "$RUNNER_TEMP/ee/console.log" 2>/dev/null || echo "(none)"
           echo "===== serve.log ====="
@@ -113,7 +112,7 @@ jobs:
             echo '```'
             tail -40 "$RUNNER_TEMP/ee/console.log" 2>/dev/null || echo "(no console.log)"
             echo '```'
-            echo "### easyvm-daemon serve tail"
+            echo "### easy-hypervisor serve tail"
             echo '```'
             tail -15 "$RUNNER_TEMP/ee/serve.log" 2>/dev/null || echo "(no serve.log)"
             echo '```'

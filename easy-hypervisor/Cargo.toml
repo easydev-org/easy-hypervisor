@@ -42,6 +42,20 @@ zbus = { workspace = true, features = [
   "blocking-api",
 ], optional = true }
 
+
+# easy-hypervisor `serve` mode (the easyvm-compatible control plane merged into this binary):
+# HTTP /api/command, VNC screenshot, MP4 recording (openh264+mp4), reverse easyvm-agent (prost), share.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+base64 = "0.22"
+openh264 = "0.9"
+mp4 = "0.14"
+bytes = "1"
+prost = "0.14"
+
+[build-dependencies]
+prost-build = "0.14"
+protoc-bin-vendored = "3"
+
 [dev-dependencies]
 block = { path = "../block" }
 dirs = { workspace = true }

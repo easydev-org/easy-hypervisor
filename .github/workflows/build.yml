@@ -1,8 +1,8 @@
 name: build
 
-# Build easy-hypervisor (the VMM) and easyvm-daemon (the easyvm-compatible control plane) as release
-# binaries on ubuntu-24.04, and publish them as an artifact the easyvm-microvm CI can fetch — the same
-# shape as easyemu's build.yml.
+# Build easy-hypervisor as ONE release binary on ubuntu-24.04 and publish it as an artifact the
+# easyvm-microvm CI can fetch — the same shape as easyemu's build.yml. The VMM and the
+# easyvm-compatible control plane (`serve` mode) are the same binary now.
 on:
   push:
     branches: [main, master]
@@ -44,13 +44,15 @@ jobs:
           key: ${{ runner.os }}-cargo-eh-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-eh-
 
-      - name: build easy-hypervisor + easyvm-daemon
+      - name: build easy-hypervisor (VMM + serve control plane in ONE binary)
         run: |
           set -eu
-          cargo build --release --bin easy-hypervisor --bin easyvm-daemon
+          # `serve` mode (the easyvm-compatible control plane: /api/command, screenshot, recording,
+          # reverse agent, share) now lives IN the easy-hypervisor binary, so there is no separate
+          # easyvm-daemon to build or ship. `easy-hypervisor serve --config …` is the daemon.
+          cargo build --release --bin easy-hypervisor
           mkdir -p dist
           cp target/release/easy-hypervisor dist/
-          cp target/release/easyvm-daemon dist/
           ./dist/easy-hypervisor --version
           ls -la dist
 
