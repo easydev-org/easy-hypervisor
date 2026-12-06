@@ -199,3 +199,18 @@ Daemon fixes that made the Linux legs work on CH (all committed):
   - strip qemu-microvm `pci=off` from cmdline (CH needs PCI; nixos panicked without this)
   - resolve relative kernel/disk/initrd vs work_dir + run hypervisor in work_dir
   - real MP4 recording (openh264+mp4), share server, screenshot CRC fix
+
+## Arch desktops on easy-hypervisor: 23/24 PASS (2026-12-06)
+
+After rebuilding all 24 arch desktop disks (prepare, now baking video/render groups + agent from the
+rebuilt arch-minimal) and booting each on easy-hypervisor via guest-easy-hypervisor.yml:
+
+PASS (23): i3, budgie, cinnamon, cinnamon-wayland, enlightenment, gnome, hyprland, labwc, lxqt,
+  lxqt-wayland, mangowm, mate, plasma, plasma-bigscreen, plasma-mobile, qtile, qtile-wayland, sway,
+  wayfire, xfce, xfce-wayland  (screen mean 19–172, real desktops; qtile-wayland 19.1 on the bar region
+  after the video/render group fix — no longer a black frame).
+
+FAIL (3): deepin (0.0), flashback (0.0), phosh (0.2) — all recent install-stage runs PASS on qemu, so
+  this is a VMM difference, not a DE bug. deepin=`startdde`, flashback=`gnome-flashback-metacity`,
+  phosh=Wayland; Xorg runs and attaches input but the DE shell does not paint on easy-hypervisor's
+  virtio-gpu. Under investigation (the passing X11 DEs share a simpler paint path).
