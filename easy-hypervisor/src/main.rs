@@ -306,8 +306,8 @@ impl From<CliSeccompAction> for SeccompAction {
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "cloud-hypervisor",
-    about = "Launch a cloud-hypervisor VMM",
+    name = "easy-hypervisor",
+    about = "Launch an easy-hypervisor VMM (Cloud Hypervisor based)",
     arg_required_else_help = true
 )]
 #[command(group(ArgGroup::new("vm-config").multiple(true).requires("vm-payload")))]
@@ -1139,7 +1139,7 @@ fn main() {
     let (api_socket_path, api_socket_fd) = match parse_api_socket(&cmd_arguments) {
         Ok(p) => p,
         Err(top_error) => {
-            cloud_hypervisor::cli_print_error_chain(&top_error, "Cloud Hypervisor", |_, _, _| None);
+            easy_hypervisor::cli_print_error_chain(&top_error, "Cloud Hypervisor", |_, _, _| None);
             process::exit(1);
         }
     };
@@ -1152,7 +1152,7 @@ fn main() {
             0
         }
         Err(top_error) => {
-            cloud_hypervisor::cli_print_error_chain(&top_error, "Cloud Hypervisor", |_, _, _| None);
+            easy_hypervisor::cli_print_error_chain(&top_error, "Cloud Hypervisor", |_, _, _| None);
             1
         }
     };

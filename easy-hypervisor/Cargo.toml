@@ -1,12 +1,12 @@
 [package]
 authors = ["The Cloud Hypervisor Authors"]
 build = "build.rs"
-default-run = "cloud-hypervisor"
+default-run = "easy-hypervisor"
 description = "Open source Virtual Machine Monitor (VMM) that runs on top of KVM & MSHV"
 edition = "2024"
 homepage = "https://github.com/cloud-hypervisor/cloud-hypervisor"
 license = "Apache-2.0 AND BSD-3-Clause"
-name = "cloud-hypervisor"
+name = "easy-hypervisor"
 rust-version.workspace = true
 version = "56.0.0"
 
