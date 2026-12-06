@@ -102,6 +102,34 @@ pub(crate) fn run() {
             // driver passes; else derive <bridge>:47590 from the config's [net] (the guest dials the
             // bridge, 172.30.0.1). If there is no net there is no agent path, so skip it.
             let cfg_text = std::fs::read_to_string(cfg).unwrap_or_default();
+            // = BRING UP THE HOST NETWORK FIRST (bridge 172.30.0.1/24 + tap + DHCP) =========
+            //
+            // The agent listener and the share bind to 172.30.0.1, so the bridge MUST already have
+            // that address, and the guest needs the tap + a dhcp lease of 172.30.0.2. easyvm's daemon
+            // did all this (`easyvmnet.Up()`); do it here so `serve --config` is a full drop-in and
+            // does not depend on an external `net_up`. Parse [net] tap/mac from the config.
+            let (net_tap, net_mac) = {
+                let mut tap = None;
+                let mut mac = None;
+                let mut in_net = false;
+                for l in cfg_text.lines() {
+                    let t = l.trim();
+                    if t == "[net]" { in_net = true; continue; }
+                    if t.starts_with('[') { in_net = false; }
+                    if in_net {
+                        if let Some(v) = t.strip_prefix("tap").and_then(|v| v.trim_start().strip_prefix('=')) {
+                            tap = Some(v.trim().trim_matches('"').to_string());
+                        }
+                        if let Some(v) = t.strip_prefix("mac").and_then(|v| v.trim_start().strip_prefix('=')) {
+                            mac = Some(v.trim().trim_matches('"').to_string());
+                        }
+                    }
+                }
+                (tap, mac)
+            };
+            if let Some(t) = &net_tap {
+                bootstrap_host_net(t, net_mac.as_deref());
+            }
             let listen_addr = agent_listen.clone().or_else(|| {
                 // The bridge the guest dials. easyemu/easyvm fix it at 172.30.0.1; use that when [net]
                 // is present so a config without an explicit --agent-listen still gets a listener.
@@ -343,6 +371,67 @@ fn strip_pci_off(cmdline: &str) -> String {
         .join(" ")
 }
 
+/// Bootstrap the HOST side of the private network the guest dials, the same way easyvm's daemon does
+/// (`easyvmnet.Up()` in Go): a bridge at 172.30.0.1/24, the tap named in the config attached to it,
+/// and dnsmasq leasing 172.30.0.2 to the guest's MAC. This makes `easy-hypervisor serve` a full
+/// drop-in for the easyvm daemon: without it, `serve --config` had nobody creating the tap or handing
+/// out 172.30.0.2, so the guest's reverse agent never connected (MEASURED on NetBSD). Idempotent and
+/// non-fatal: a leftover tap is removed first; any failure is logged but still lets the VM boot.
+fn bootstrap_host_net(tap: &str, mac: Option<&str>) {
+    const BRIDGE: &str = "br-ee0";
+    const BRIDGE_CIDR: &str = "172.30.0.1/24";
+    const GUEST_IP: &str = "172.30.0.2";
+    let run = |prog: &str, args: &[&str]| -> bool {
+        match Command::new(prog).args(args).output() {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                if !(err.contains("File exists") || err.contains("already") || err.is_empty()) {
+                    eprintln!("easy-hypervisor: net: {} {}: {}", prog, args.join(" "), err.trim());
+                }
+                false
+            }
+            Err(e) => {
+                eprintln!("easy-hypervisor: net: cannot run {prog}: {e}");
+                false
+            }
+        }
+    };
+    run("ip", &["link", "add", "dev", BRIDGE, "type", "bridge"]);
+    run("ip", &["address", "add", BRIDGE_CIDR, "dev", BRIDGE]);
+    run("ip", &["link", "set", BRIDGE, "up"]);
+    run("ip", &["link", "set", tap, "down"]);
+    run("ip", &["link", "del", "dev", tap]);
+    run("ip", &["tuntap", "add", "dev", tap, "mode", "tap"]);
+    run("ip", &["link", "set", tap, "up"]);
+    run("ip", &["link", "set", tap, "master", BRIDGE]);
+    if let Some(mac) = mac {
+        run("pkill", &["-f", &format!("dnsmasq.*{BRIDGE}")]);
+        let conf = format!(
+            "interface={BRIDGE}\nbind-dynamic\nport=0\n\
+             dhcp-range={GUEST_IP},{GUEST_IP},255.255.255.0,24h\n\
+             dhcp-host={mac},{GUEST_IP}\n\
+             dhcp-option=3,172.30.0.1\ndhcp-option=6,172.30.0.1\n"
+        );
+        let path = "/tmp/easy-hypervisor-dnsmasq.conf";
+        if std::fs::write(path, conf).is_ok() {
+            let _ = std::fs::remove_file("/tmp/easy-hypervisor-dnsmasq.log");
+            match Command::new("dnsmasq")
+                .args(["-C", path, "--pid-file=/tmp/easy-hypervisor-dnsmasq.pid",
+                       "--log-facility=/tmp/easy-hypervisor-dnsmasq.log"])
+                .output()
+            {
+                Ok(o) if o.status.success() => eprintln!(
+                    "easy-hypervisor: net: dnsmasq DHCP on {BRIDGE} leasing {GUEST_IP} to {mac}"
+                ),
+                Ok(o) => eprintln!("easy-hypervisor: net: dnsmasq: {}",
+                                   String::from_utf8_lossy(&o.stderr).trim()),
+                Err(e) => eprintln!("easy-hypervisor: net: dnsmasq not run: {e}"),
+            }
+        }
+    }
+}
+
 fn toml_scalar(text: &str, key: &str) -> Option<String> {
     for l in text.lines() {
         let l = l.trim();
@@ -412,9 +501,10 @@ fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
     }
     let disk = disk.ok_or("config has no [[disks]] path")?;
     let disk = resolve(&disk);
-    let disk = resolve(&disk);
 
-    // [net] tap=..., mac=... (the harness creates the tap on a bridge with 172.30.0.1/24)
+    // [net] tap=..., mac=... — the HOST network (bridge 172.30.0.1/24 + tap + DHCP) is created by
+    // bootstrap_host_net() in run() BEFORE this launch, so the agent listener and share can bind
+    // 172.30.0.1. Here we only extract tap/mac to build the --net spec for the VM.
     let mut tap = None;
     let mut mac = None;
     let mut in_net = false;
@@ -428,15 +518,11 @@ fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
             in_net = false;
         }
         if in_net {
-            if let Some(v) = t.strip_prefix("tap") {
-                if let Some(v) = v.trim_start().strip_prefix('=') {
-                    tap = Some(v.trim().trim_matches('"').to_string());
-                }
+            if let Some(v) = t.strip_prefix("tap").and_then(|v| v.trim_start().strip_prefix('=')) {
+                tap = Some(v.trim().trim_matches('"').to_string());
             }
-            if let Some(v) = t.strip_prefix("mac") {
-                if let Some(v) = v.trim_start().strip_prefix('=') {
-                    mac = Some(v.trim().trim_matches('"').to_string());
-                }
+            if let Some(v) = t.strip_prefix("mac").and_then(|v| v.trim_start().strip_prefix('=')) {
+                mac = Some(v.trim().trim_matches('"').to_string());
             }
         }
     }
