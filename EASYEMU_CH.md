@@ -376,3 +376,21 @@ did on qemu MMIO), leaving the guest addressless. Moved to DHCP: the daemon's dn
 `ifconfig vioif0 DHCP` → 'usage: ifconfig ...'), so vioif0 never came up for dhcpcd. Fixed to
 `dhcpcd=YES` with NO ifconfig_vioif0 line (dhcpcd brings the NIC up and takes the lease). Rebuilding
 the disk to verify.
+
+## Root cause narrowed: BSDs fail on CH virtio-PCI MSI-X DELIVERY, not addressing (2026-12-06)
+
+NetBSD now boots to login on CH (PCI kernel), root ffs mounts, dhcpcd starts — but dnsmasq sees NO
+DHCPDISCOVER and `ip -s link show ee0tap` shows RX 0 / TX 0 packets: the guest's vioif0 transmits
+NOTHING. So it is not an addressing bug — the NIC data path is dead. The boot log shows
+`virtio1: config interrupting at msix1 vec 0 / queues at msix1 vec 1` but ALSO `virtio2: couldn't map
+interrupt / failed to allocate interrupts` (the entropy device). Block (virtio0, root) works; net
+(virtio1) and entropy (virtio2) do not deliver.
+
+Together with FreeBSD (virtio_pci 'exhausted all interrupt allocation attempts' even with ACPI MADT
+active and a dedicated MSI-X BAR), the common cause is CH's virtio-PCI MSI-X: delivering interrupts to
+MULTIPLE devices / multi-vector devices on one PCI segment is failing (the 3rd device cannot map, and
+NetBSD's net queue never fires). This is a VMM interrupt-controller/MSI-X limit, not guest config.
+
+What IS done and verified: Linux (9 minimals agent status=0; 23/24 arch desktops), the one-binary
+serve (VMM + control plane), MP4 recording, host-net bootstrap (DHCP 172.30.0.2 by MAC), dedicated
+MSI-X BAR. The BSD remainder is this CH MSI-X multi-device delivery issue.
