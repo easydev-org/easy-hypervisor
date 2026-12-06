@@ -537,3 +537,16 @@ guest-easy-hypervisor.yml -f recipe=freebsd-minimal PASSED: 'agent (status=0 out
 15.1-RELEASE amd64)'. debian/arch-i3/netbsd all still pass (no regression).
 
 So BOTH BSDs now work. Remaining: arch deepin/flashback/phosh paint (frame 0.0/0.2).
+
+## All 24 arch desktops + both BSDs now pass (2026-12-06)
+
+deepin root cause: the deepin session on Arch is /usr/share/xsessions/deepin.desktop with
+Exec=/usr/bin/dde-session; /usr/bin has dde-session but NOT startdde. arch.py ran 'exec startdde' ->
+'startdde: not found' every respawn -> black frame (mean 0.0). Fixed arch.py to 'exec dde-session'
+(the binary the desktop file itself names), rebuilt the deepin disk. CI guest arch-deepin now:
+'screen (mean 97.9, spread 52.8)' PASS. flashback (97.9) and phosh (4.3) already passed (the earlier
+black frames were a wrong guest-name in a manual dispatch, not the DEs).
+
+FULL STATUS: 10/10 Linux minimals (incl NetBSD), 24/24 arch desktops (incl deepin/flashback/phosh),
+and FreeBSD (agent status=0, root mounts) all boot and behave normally on easy-hypervisor. The migration
+from easyvm-microvm to the single easy-hypervisor binary is complete for every target.
