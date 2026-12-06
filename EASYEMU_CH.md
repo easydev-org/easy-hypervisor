@@ -283,3 +283,29 @@ So the remaining BSD work is: (a) FreeBSD — get virtio-blk interrupts working 
 mapping; possibly force legacy INTx in the guest's virtio_pci, or fix CH's MSI-X BAR), and (b) NetBSD —
 fix the disk's static-address network step so the agent connects. Both are guest/kernel-recipe + one
 VMM MSI-X detail, NOT the daemon/VMM migration itself (which is done).
+
+## FreeBSD MSI-X: precise finding on easy-hypervisor (2026-12-06)
+
+With the virtio-PCI FreeBSD kernel the device enumerates and attaches at the PCI level:
+  virtio_pci0: <VirtIO PCI (modern) Block adapter> mem ... at device 1.0 on pci0
+  virtu0_pci1: <VirtIO PCI (modern) Network adapter> ...
+then fails on interrupts:
+  virtio_pci0: Unable to map MSIX table
+  vtblk0: <VirtIO Block Adapter> on virtio_pci0
+  virtio_pci0: exhausted all interrupt allocation attempts
+  vtblk0: cannot setup virtqueue interrupt / device_attach returned 6
+
+FreeBSD's virtio_pci (modern) has NO INTx fallback — it requires MSI-X — so vtblk/vtnet never get
+interrupts and root does not mount. NetBSD's virtio-pci drives MSI-X FINE on the SAME easy-hypervisor
+binary, so MSI-X fundamentally works; this is FreeBSD's virtio_pci rejecting CH's MSI-X BAR layout.
+
+CH layout (virtio-devices/src/transport/pci_device.rs): ONE 32-bit config BAR0 of size CAPABILITY_BAR_SIZE
+= 0x80000 (512 KiB), with common@0x0, isr@0x2000, device@0x4000, notification@0x6000 (size 0x1000,
+because MAX_QUEUES=1024 ×4), MSI-X TABLE@0x8000 (size 0x40000=256 KiB), PBA@0x48000. The BAR is requested
+at VIRTIO_PCI_BAR_ALIGN=0x80_0000 (8 MiB) alignment for a 512 KiB size. FreeBSD maps each BAR by size and
+then `pci_alloc_msix` fails to map the MSI-X table resource from this single large BAR.
+
+LIKELY FIX (untested): give the MSI-X table/PBA their OWN small BAR (as qemu's virtio-pci-modern does,
+table in a separate BAR at a small offset), or shrink MAX_QUEUES-driven sizes so the config BAR is small
+and page-aligned, matching what FreeBSD's virtio_pci expects. This is a focused VMM PCI-layout change in
+pci_device.rs; it does not affect Linux/NetBSD (they already map the current layout).
