@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+mod agent_reverse;
+use agent_reverse::AgentListener;
+
 struct Vm {
     child: Option<Child>,
     vnc_port: u16,
@@ -36,6 +39,9 @@ struct Daemon {
     easy_hypervisor: String,
     vm: Mutex<Option<Vm>>,
     recording: Mutex<Option<Recorder>>,
+    /// The reverse agent listener (guest dials 172.30.0.1:47590). Set in serve mode when the config has
+    /// a net; the `agent` command proxies to whatever session is currently connected.
+    agent: Mutex<Option<Arc<AgentListener>>>,
 }
 
 /// A recording in progress: a background thread samples the VNC framebuffer at `1/fps`, encodes
@@ -57,6 +63,7 @@ fn main() {
     let mut listen = "127.0.0.1:18080".to_string();
     let mut easy = std::env::var("EASY_HYPERVISOR_BIN").unwrap_or_else(|_| "easy-hypervisor".into());
     let mut config: Option<String> = None;
+    let mut agent_listen: Option<String> = None;
     let mut serve = false;
     let mut it = std::env::args().skip(1).peekable();
     if it.peek().map(|s| s.as_str()) == Some("serve") {
@@ -67,12 +74,10 @@ fn main() {
         match a.as_str() {
             "--listen" => listen = it.next().unwrap_or(listen),
             "--config" => config = it.next(),
-            "--agent-listen" => {
-                let _ = it.next();
-            }
+            "--agent-listen" => agent_listen = it.next(),
             "--easy-hypervisor" => easy = it.next().unwrap_or(easy),
             "--help" | "-h" => {
-                println!("easyvm-daemon [serve] --listen <addr> [--config <toml>] [--easy-hypervisor <path>]");
+                println!("easyvm-daemon [serve] --listen <addr> [--config <toml>] [--agent-listen <addr>] [--easy-hypervisor <path>]");
                 return;
             }
             other => {
@@ -85,12 +90,36 @@ fn main() {
         easy_hypervisor: easy,
         vm: Mutex::new(None),
         recording: Mutex::new(None),
+        agent: Mutex::new(None),
     });
     if serve {
         if let Some(cfg) = &config {
+            // Start the REVERSE AGENT LISTENER before the guest boots: the guest's easyvm-agent dials
+            // this address at boot (-connect 172.30.0.1:47590). Prefer the explicit --agent-listen the
+            // driver passes; else derive <bridge>:47590 from the config's [net] (the guest dials the
+            // bridge, 172.30.0.1). If there is no net there is no agent path, so skip it.
+            let cfg_text = std::fs::read_to_string(cfg).unwrap_or_default();
+            let listen_addr = agent_listen.clone().or_else(|| {
+                // The bridge the guest dials. easyemu/easyvm fix it at 172.30.0.1; use that when [net]
+                // is present so a config without an explicit --agent-listen still gets a listener.
+                if cfg_text.lines().any(|l| l.trim() == "[net]") {
+                    Some(format!("172.30.0.1:{}", agent_reverse::DEFAULT_REVERSE_PORT))
+                } else {
+                    None
+                }
+            });
+            if let Some(addr) = listen_addr {
+                match AgentListener::bind(&addr, String::new()) {
+                    Ok(l) => {
+                        eprintln!("easyvm-daemon: agent reverse listening on {}", l.local_addr());
+                        *d.agent.lock().unwrap() = Some(Arc::new(l));
+                    }
+                    Err(e) => eprintln!("easyvm-daemon: agent reverse bind {addr} failed: {e}"),
+                }
+            }
             // Serve <work_dir>/shared on 172.30.0.1:8080 BEFORE the guest boots, so its bootstrap
             // fetch gets a real answer (404 when there is nothing to run, never a refused connect).
-            match toml_scalar(&std::fs::read_to_string(cfg).unwrap_or_default(), "work_dir") {
+            match toml_scalar(&cfg_text, "work_dir") {
                 Some(wd) => match spawn_share(&wd) {
                     Ok(addr) => eprintln!("easyvm-daemon: share listening on {addr} (dir {wd}/shared)"),
                     Err(e) => eprintln!("easyvm-daemon: share bind failed: {e}"),
@@ -142,6 +171,92 @@ fn handle(mut s: TcpStream, d: Arc<Daemon>) -> std::io::Result<()> {
     respond(&mut s, 404, "text/plain", b"not found")
 }
 
+/// The `/api/command {"command":"agent", ...}` handler. The client speaks the easyvm `/api` shape —
+/// the path in `text` (or `agent_path`), the body in `agent_body` (JSON string) or `body`, the timeout
+/// in `timeout_sec` — and this maps it onto the reverse channel's protocol-v2 ops. Returns a JSON
+/// document with `ok` and (for /exec) `status` + `output`, matching how easyvm's client reads it.
+fn agent_cmd(d: &Daemon, v: &Value) -> String {
+    let path = v.get("text").and_then(|x| x.as_str())
+        .or_else(|| v.get("agent_path").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let body = if let Some(s) = v.get("agent_body").and_then(|x| x.as_str()) {
+        s.to_string()
+    } else {
+        match v.get("body") {
+            Some(Value::String(s)) => s.clone(),
+            Some(x) if !x.is_null() => serde_json::to_string(x).unwrap_or_default(),
+            _ => String::new(),
+        }
+    };
+    let timeout = v.get("timeout_sec").and_then(|x| x.as_u64()).unwrap_or(120).max(1);
+
+    let listener = match d.agent.lock().unwrap().clone() {
+        Some(l) => l,
+        None => return format!("{{\"ok\":false,\"error\":{}}}",
+            json!("no agent channel: start `serve` with a [net] or --agent-listen so the guest's easyvm-agent can connect")),
+    };
+    let sess = match listener.session() {
+        Some(s) => s,
+        None => return format!("{{\"ok\":false,\"error\":{}}}",
+            json!("the guest agent has not connected yet (it must run `easyvm-agent -connect 172.30.0.1:47590` at boot)")),
+    };
+
+    let p = if path.starts_with('/') { path } else { format!("/{path}") };
+    let t = std::time::Duration::from_secs(timeout);
+    match p.as_str() {
+        "/healthz" | "/ping" => match sess.ping() {
+            Ok(_) => "{\"ok\":true,\"output\":\"{\\\"ok\\\":true}\",\"status\":200}".to_string(),
+            Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e.to_string())),
+        },
+        "/info" => match sess.info() {
+            Ok(i) => format!(
+                "{{\"ok\":true,\"status\":200,\"output\":{}}}",
+                json!(format!("{{\"version\":\"{}\",\"protocol\":{},\"os\":\"{}\",\"arch\":\"{}\",\"privileged\":{}}}",
+                    i.version, i.protocol, i.os, i.arch, i.privileged))),
+            Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e.to_string())),
+        },
+        "/exec" => {
+            let (sh, argv) = match parse_exec_body(&body) {
+                Ok(x) => x,
+                Err(e) => return format!("{{\"ok\":false,\"error\":{}}}", json!(e)),
+            };
+            match sess.exec(&sh, &argv, t) {
+                Ok(r) => {
+                    let mut out = r.stdout;
+                    out.extend_from_slice(&r.stderr);
+                    format!("{{\"ok\":true,\"status\":{},\"output\":{}}}", r.code,
+                            json!(String::from_utf8_lossy(&out)))
+                }
+                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e.to_string())),
+            }
+        }
+        "/shutdown" => match sess.shutdown() {
+            Ok(()) => "{\"ok\":true,\"output\":\"{\\\"shutting_down\\\":true}\",\"status\":200}".to_string(),
+            Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e.to_string())),
+        },
+        other => format!("{{\"ok\":false,\"error\":{}}}",
+            json!(format!("`agent` serves /healthz, /info, /exec, /shutdown (not {other})"))),
+    }
+}
+
+/// Parse an `/exec` body: `{"sh":"..."}` or `{"argv":["prog",...]}` (exactly one).
+fn parse_exec_body(body: &str) -> Result<(String, Vec<String>), String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("the /exec body is not JSON: {e}"))?;
+    let sh = v.get("sh").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let argv: Vec<String> = v.get("argv").and_then(|a| a.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if sh.is_empty() && argv.is_empty() {
+        // Also accept {"cmd": "..."} which some callers use for a shell line.
+        if let Some(cmd) = v.get("cmd").and_then(|s| s.as_str()) {
+            return Ok((cmd.to_string(), Vec::new()));
+        }
+        return Err("the /exec body has neither `sh` nor `argv`".into());
+    }
+    Ok((sh, argv))
+}
+
 fn dispatch(d: &Daemon, v: &Value) -> String {
     let cmd = v.get("command").and_then(|c| c.as_str()).unwrap_or("");
     match cmd {
@@ -159,16 +274,28 @@ fn dispatch(d: &Daemon, v: &Value) -> String {
             let running = d.vm.lock().unwrap().as_ref().and_then(|v| v.child.as_ref()).is_some();
             if running { "{\"ok\":true,\"status\":\"running\"}".into() } else { "{\"ok\":true,\"status\":\"not_started\"}".into() }
         }
-        "agent" => {
-            // The reverse agent channel is not implemented yet on easy-hypervisor (needs
-            // virtio-serial/vsock + the connect-only agent). Report honestly.
-            "{\"ok\":false,\"error\":\"agent channel not yet wired on easy-hypervisor\"}".to_string()
-        }
+        "agent" => agent_cmd(d, v),
         "qga" => {
-            // Diagnostics the desktop walks pull when a session did not mark (Xorg.0.log, journal).
-            // The guest-agent channel is not wired yet, so answer with the same JSON shape a real
-            // `qga exec` would: status 0 and an explanatory output, never a transport error.
-            "{\"ok\":true,\"status\":0,\"output\":\"qga not wired on easy-hypervisor (desktop runs via the baked disk, not guest-agent exec)\"}".to_string()
+            // qemu-guest-agent exec is a QGA/virtio-serial path we do not speak; but the SAME in-guest
+            // command execution is available over the reverse easyvm-agent channel, so `qga exec ...`
+            // is served by the agent's /exec. (The desktop walks use this only for diagnostics.)
+            let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            let sh = text.strip_prefix("exec ").unwrap_or(text);
+            if let Some(listener) = d.agent.lock().unwrap().clone() {
+                if let Some(sess) = listener.session() {
+                    return match sess.exec(sh, &[], std::time::Duration::from_secs(
+                        v.get("timeout_sec").and_then(|x| x.as_u64()).unwrap_or(120))) {
+                        Ok(r) => {
+                            let mut out = r.stdout; out.extend_from_slice(&r.stderr);
+                            format!("{{\"ok\":true,\"status\":{},\"output\":{}}}", r.code,
+                                    json!(String::from_utf8_lossy(&out)))
+                        }
+                        Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e.to_string())),
+                    };
+                }
+            }
+            format!("{{\"ok\":false,\"error\":{}}}",
+                    json!("no guest agent connected (the reverse agent channel is not up)"))
         }
         "screenshot" => {
             // Some clients ask for a screenshot over /api/command; mirror /api/screen.png.
