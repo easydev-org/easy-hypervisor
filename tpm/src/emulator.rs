@@ -1,0 +1,494 @@
+// Copyright © 2022, Microsoft Corporation
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+use std::io::{self, Read, Write};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::result;
+use std::time::Duration;
+
+use log::{debug, error};
+use thiserror::Error;
+
+use crate::socket::{self, SocketDev};
+use crate::{
+    Commands, Ptm, PtmCap, PtmEst, PtmInit, PtmResult, PtmSetBufferSize, TPM_CRB_BUFFER_MAX,
+    TPM_SUCCESS,
+};
+
+const TPM_REQ_HDR_SIZE: usize = 10;
+const TPM_DATA_SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(100);
+const TPM_RC_INITIALIZE: u32 = 0x100;
+const TPM2_STARTUP_CLEAR: [u8; 12] = [
+    0x80, 0x01, // TPM_ST_NO_SESSIONS
+    0x00, 0x00, 0x00, 0x0c, // commandSize
+    0x00, 0x00, 0x01, 0x44, // TPM_CC_Startup
+    0x00, 0x00, // TPM_SU_CLEAR
+];
+
+fn startup_response_is_ok(response_code: u32) -> bool {
+    response_code == TPM_SUCCESS || response_code == TPM_RC_INITIALIZE
+}
+
+/* capability flags returned by PTM_GET_CAPABILITY */
+const PTM_CAP_INIT: u64 = 1;
+const PTM_CAP_SHUTDOWN: u64 = 1 << 1;
+const PTM_CAP_GET_TPMESTABLISHED: u64 = 1 << 2;
+const PTM_CAP_SET_LOCALITY: u64 = 1 << 3;
+const PTM_CAP_CANCEL_TPM_CMD: u64 = 1 << 5;
+const PTM_CAP_RESET_TPMESTABLISHED: u64 = 1 << 7;
+const PTM_CAP_STOP: u64 = 1 << 10;
+const PTM_CAP_SET_DATAFD: u64 = 1 << 12;
+const PTM_CAP_SET_BUFFERSIZE: u64 = 1 << 13;
+
+///Check if the input command is selftest
+pub fn is_selftest(input: &[u8]) -> bool {
+    if input.len() >= TPM_REQ_HDR_SIZE {
+        let ordinal: &[u8; 4] = input[6..6 + 4]
+            .as_array()
+            .expect("slice with incorrect length");
+
+        return u32::from_ne_bytes(*ordinal).to_be() == 0x143;
+    }
+    false
+}
+
+#[derive(Error, Debug)]
+pub enum Error {
+    #[error("TPM socket path {} does not exist", .0.display())]
+    SocketPathMissing(PathBuf),
+    #[error("Could not initialise TPM emulator socket")]
+    InitializeSocket(#[source] socket::Error),
+    #[error("Required capabilities not supported by TPM backend")]
+    MissingCapabilities,
+    #[error("Emulator does not support cancel command capability")]
+    CancelUnsupported,
+    #[error("Failed to create data fd to pass to swtpm")]
+    PrepareDataFd(#[source] io::Error),
+    #[error("Failed to write control command {cmd:?}")]
+    ControlCmdWrite {
+        cmd: Commands,
+        #[source]
+        source: socket::Error,
+    },
+    #[error("Truncated write for control command {0:?}")]
+    ControlCmdTruncatedWrite(Commands),
+    #[error("Response size too large for control command {cmd:?}: max 16, wanted {wanted}")]
+    ControlCmdResponseTooLarge { cmd: Commands, wanted: usize },
+    #[error("Failed to read response for control command {cmd:?}")]
+    ControlCmdRead {
+        cmd: Commands,
+        #[source]
+        source: socket::Error,
+    },
+    #[error("Control command {cmd:?} returned error code {code:#X}")]
+    ControlCmdFailed { cmd: Commands, code: u32 },
+    #[error("Failed to convert response for control command {cmd:?} to PTM")]
+    ControlCmdConvertPtm {
+        cmd: Commands,
+        #[source]
+        source: crate::Error,
+    },
+    #[error("TPM data socket has not been prepared")]
+    DataSocketNotPrepared,
+    #[error("Failed to send TPM command over data fd")]
+    SendCommand(#[source] io::Error),
+    #[error("Failed to receive TPM response over data fd")]
+    ReceiveResponse(#[source] io::Error),
+    #[error("Self test response should have at least 10 bytes, got {0}")]
+    SelfTestShortResponse(usize),
+    #[error("TPM2_Startup(CLEAR) returned error code {0:#X}")]
+    StartupClearFailed(u32),
+}
+
+type Result<T> = result::Result<T, Error>;
+
+pub struct BackendCmd<'a> {
+    // This buffer is used for both input and output.
+    // When used for input, the length of the data is input_len.
+    pub buffer: &'a mut [u8],
+    pub input_len: usize,
+}
+
+pub struct Emulator {
+    caps: PtmCap, /* capabilities of the TPM */
+    control_socket: SocketDev,
+    data_socket: Option<UnixStream>,
+    established_bit_cached: bool,
+    established_bit: bool,
+}
+
+impl Emulator {
+    /// Create Emulator Instance
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - A path to the Unix Domain Socket swtpm is listening on
+    pub fn new(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Err(Error::SocketPathMissing(path.to_path_buf()));
+        }
+        let mut socket = SocketDev::new();
+        socket.init(path).map_err(Error::InitializeSocket)?;
+
+        let mut emulator = Self {
+            caps: 0,
+            control_socket: socket,
+            data_socket: None,
+            established_bit_cached: false,
+            established_bit: false,
+        };
+
+        emulator.prepare_data_fd()?;
+
+        emulator.probe_caps()?;
+        if !emulator.check_caps() {
+            return Err(Error::MissingCapabilities);
+        }
+
+        // Note: The TPM establishment flag can only be queried after the TPM
+        // has been initialized via CMD_INIT. swtpm rejects most control
+        // commands (returning PTM_BAD_ORDINAL = 0x0A) before initialization,
+        // so we defer the establishment-flag check to `get_established_flag()`
+        // which is invoked later (e.g. on guest reads of CRB_LOC_STATE) after
+        // `Tpm::reset()` has issued CMD_INIT.
+
+        Ok(emulator)
+    }
+
+    /// Create socketpair, assign one socket/FD as data_fd to Control Socket
+    /// The other socket/FD will be assigned to msg_fd, which will be sent to swtpm
+    /// via CmdSetDatafd control command
+    fn prepare_data_fd(&mut self) -> Result<()> {
+        let mut res: PtmResult = 0;
+
+        let (data_socket, swtpm_socket) = UnixStream::pair().map_err(Error::PrepareDataFd)?;
+        debug!(
+            "data fd to be configured in swtpm = {:?}",
+            swtpm_socket.as_raw_fd()
+        );
+        self.control_socket.set_msgfd(swtpm_socket.into());
+        self.run_control_cmd(Commands::CmdSetDatafd, &mut res, 0, size_of::<u32>())?;
+        debug!(
+            "data fd in cloud-hypervisor = {:?}",
+            data_socket.as_raw_fd()
+        );
+
+        data_socket
+            .set_read_timeout(Some(TPM_DATA_SOCKET_READ_TIMEOUT))
+            .map_err(Error::PrepareDataFd)?;
+        self.control_socket.set_datafd(data_socket.as_raw_fd());
+        self.data_socket = Some(data_socket);
+        Ok(())
+    }
+
+    /// Gather TPM Capabilities and cache them in Emulator
+    fn probe_caps(&mut self) -> Result<()> {
+        let mut caps: u64 = 0;
+        self.run_control_cmd(Commands::CmdGetCapability, &mut caps, 0, size_of::<u64>())?;
+        self.caps = caps;
+        Ok(())
+    }
+
+    /// Check if minimum set of capabilities are supported
+    fn check_caps(&mut self) -> bool {
+        /* min. required capabilities for TPM 2.0*/
+        let caps: PtmCap = PTM_CAP_INIT
+            | PTM_CAP_SHUTDOWN
+            | PTM_CAP_GET_TPMESTABLISHED
+            | PTM_CAP_SET_LOCALITY
+            | PTM_CAP_RESET_TPMESTABLISHED
+            | PTM_CAP_SET_DATAFD
+            | PTM_CAP_STOP
+            | PTM_CAP_SET_BUFFERSIZE;
+
+        (self.caps & caps) == caps
+    }
+
+    /// # Arguments
+    ///
+    /// * `cmd` - Control Command to run
+    /// * `msg` - Optional msg to be sent along with Control Command
+    /// * `msg_len_in` - len of 'msg' in bytes, if passed
+    /// * `msg_len_out` - length of expected output from Control Command in bytes
+    fn run_control_cmd(
+        &mut self,
+        cmd: Commands,
+        msg: &mut dyn Ptm,
+        msg_len_in: usize,
+        msg_len_out: usize,
+    ) -> Result<()> {
+        debug!("Control Cmd to send : {cmd:02X?}");
+
+        let cmd_no = (cmd as u32).to_be_bytes();
+        let n = size_of::<u32>() + msg_len_in;
+
+        let converted_req = msg.ptm_to_request();
+        debug!("converted request: {converted_req:02X?}");
+
+        let mut buf = Vec::<u8>::with_capacity(n);
+
+        buf.extend(cmd_no);
+        buf.extend(converted_req);
+        debug!("full Control request {buf:02X?}");
+
+        let written = self
+            .control_socket
+            .write(&buf)
+            .map_err(|source| Error::ControlCmdWrite { cmd, source })?;
+
+        if written < buf.len() {
+            return Err(Error::ControlCmdTruncatedWrite(cmd));
+        }
+
+        // The largest response is 16 bytes so far.
+        if msg_len_out > 16 {
+            return Err(Error::ControlCmdResponseTooLarge {
+                cmd,
+                wanted: msg_len_out,
+            });
+        }
+
+        let mut output = [0u8; 16];
+
+        // Every Control Cmd gets at least a result code (4 bytes) in response.
+        // The full response length is given by `msg_len_out`. On a SOCK_STREAM
+        // socket the response may arrive in more than one chunk, so we cannot
+        // rely on a single `read()` returning the full payload.
+        //
+        // Additionally, when swtpm encounters an error processing a control
+        // command, the swtpm control protocol returns only the 4-byte result
+        // code (e.g. before CMD_INIT some commands return PTM_BAD_ORDINAL =
+        // 0x0A). In that case we must not block waiting for more bytes, so we
+        // first read the 4-byte result code, and only read the remainder of
+        // `msg_len_out` if the command succeeded.
+        let result_len = size_of::<u32>();
+        self.control_socket
+            .read_exact(&mut output, result_len)
+            .map_err(|source| Error::ControlCmdRead { cmd, source })?;
+
+        let result_code = u32::from_be_bytes(*output[0..result_len].as_array().unwrap());
+        if result_code != TPM_SUCCESS {
+            // swtpm returns only the 4-byte result code on error. Propagate
+            // the failure without attempting to read or parse a payload that
+            // will never arrive.
+            msg.set_result_code(result_code);
+            return Err(Error::ControlCmdFailed {
+                cmd,
+                code: result_code,
+            });
+        }
+
+        let read_size = if msg_len_out > result_len {
+            self.control_socket
+                .read_exact(&mut output[result_len..], msg_len_out - result_len)
+                .map_err(|source| Error::ControlCmdRead { cmd, source })?;
+            msg_len_out
+        } else {
+            result_len
+        };
+
+        if msg_len_out != 0 {
+            msg.update_ptm_with_response(&output[0..read_size])
+                .map_err(|source| Error::ControlCmdConvertPtm { cmd, source })?;
+        }
+
+        if msg.get_result_code() != TPM_SUCCESS {
+            return Err(Error::ControlCmdFailed {
+                cmd,
+                code: msg.get_result_code(),
+            });
+        }
+        debug!("Control Cmd Response : {:02X?}", &output[0..read_size]);
+        Ok(())
+    }
+
+    /// Returns the value of the TPM Establishment bit as defined by the
+    /// TCG PC Client Platform TPM Profile (PTP) specification:
+    ///   * `true`  - a TPM2_Startup from Locality 3 or 4 has occurred
+    ///   * `false` - default state after a cold reset
+    ///
+    /// The value is cached on first successful query.
+    pub fn get_established_bit(&mut self) -> bool {
+        let mut est: PtmEst = PtmEst::new();
+
+        if self.established_bit_cached {
+            return self.established_bit;
+        }
+
+        if let Err(e) = self.run_control_cmd(
+            Commands::CmdGetTpmEstablished,
+            &mut est,
+            0,
+            2 * size_of::<u32>(),
+        ) {
+            error!("Failed to run CmdGetTpmEstablished control command: {e}");
+            return false;
+        }
+
+        self.established_bit_cached = true;
+        self.established_bit = est.resp.bit != 0;
+
+        self.established_bit
+    }
+
+    /// Function to write to data socket and read the response from it
+    fn deliver_request(&mut self, cmd: &mut BackendCmd) -> Result<()> {
+        let isselftest = is_selftest(&cmd.buffer[0..cmd.input_len]);
+
+        debug!(
+            "Send cmd: {:02X?}  of len {:?} on data_ioc ",
+            cmd.buffer, cmd.input_len
+        );
+
+        let mut data_socket = self
+            .data_socket
+            .as_ref()
+            .ok_or(Error::DataSocketNotPrepared)?;
+        data_socket
+            .write_all(&cmd.buffer[..cmd.input_len])
+            .map_err(Error::SendCommand)?;
+
+        let output_len = data_socket
+            .read(cmd.buffer)
+            .map_err(Error::ReceiveResponse)?;
+        debug!(
+            "response = {:02X?} len = {:?} selftest = {:?}",
+            cmd.buffer, output_len, isselftest
+        );
+
+        if isselftest && output_len < 10 {
+            return Err(Error::SelfTestShortResponse(output_len));
+        }
+
+        Ok(())
+    }
+
+    /// Sends a command without waiting for its response.
+    pub fn send_request(&mut self, cmd: &[u8]) -> Result<()> {
+        let mut data_socket = self
+            .data_socket
+            .as_ref()
+            .ok_or(Error::DataSocketNotPrepared)?;
+        data_socket.write_all(cmd).map_err(Error::SendCommand)
+    }
+
+    /// Reads the part of a response that has arrived, without blocking.
+    pub fn receive_response(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        let mut data_socket = self
+            .data_socket
+            .as_ref()
+            .ok_or(Error::DataSocketNotPrepared)?;
+        match data_socket.read(buffer) {
+            Ok(0) if !buffer.is_empty() => {
+                Err(Error::ReceiveResponse(io::ErrorKind::UnexpectedEof.into()))
+            }
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+            Err(e) => Err(Error::ReceiveResponse(e)),
+        }
+    }
+
+    pub fn cancel_cmd(&mut self) -> Result<()> {
+        let mut res: PtmResult = 0;
+
+        // Check if emulator implements Cancel Cmd
+        if (self.caps & PTM_CAP_CANCEL_TPM_CMD) != PTM_CAP_CANCEL_TPM_CMD {
+            return Err(Error::CancelUnsupported);
+        }
+        self.run_control_cmd(Commands::CmdCancelTpmCmd, &mut res, 0, size_of::<u32>())?;
+        Ok(())
+    }
+
+    /// Configure buffersize to use while communicating with swtpm
+    fn set_buffer_size(&mut self, wantedsize: usize) -> Result<usize> {
+        let mut psbs: PtmSetBufferSize = PtmSetBufferSize::new(wantedsize as u32);
+
+        self.stop_tpm()?;
+
+        self.run_control_cmd(
+            Commands::CmdSetBufferSize,
+            &mut psbs,
+            size_of::<u32>(),
+            4 * size_of::<u32>(),
+        )?;
+
+        Ok(psbs.get_bufsize() as usize)
+    }
+
+    pub fn startup_tpm(&mut self, buffersize: usize) -> Result<()> {
+        let mut init: PtmInit = PtmInit::new();
+
+        if buffersize != 0 {
+            let actual_size = self.set_buffer_size(buffersize)?;
+            debug!("set tpm buffersize to {actual_size:?} during Startup");
+        }
+
+        self.run_control_cmd(
+            Commands::CmdInit,
+            &mut init,
+            size_of::<u32>(),
+            size_of::<u32>(),
+        )?;
+
+        self.tpm2_startup_clear()?;
+
+        // Guest commands are answered with receive_response(), which must not block.
+        self.data_socket
+            .as_ref()
+            .ok_or(Error::DataSocketNotPrepared)?
+            .set_nonblocking(true)
+            .map_err(Error::PrepareDataFd)?;
+
+        Ok(())
+    }
+
+    fn tpm2_startup_clear(&mut self) -> Result<()> {
+        let mut buffer = TPM2_STARTUP_CLEAR;
+        let mut cmd = BackendCmd {
+            buffer: &mut buffer,
+            input_len: TPM2_STARTUP_CLEAR.len(),
+        };
+
+        self.deliver_request(&mut cmd)?;
+
+        let response_code = u32::from_be_bytes(*buffer[6..10].as_array().unwrap());
+        if !startup_response_is_ok(response_code) {
+            return Err(Error::StartupClearFailed(response_code));
+        }
+
+        Ok(())
+    }
+
+    fn stop_tpm(&mut self) -> Result<()> {
+        let mut res: PtmResult = 0;
+
+        self.run_control_cmd(Commands::CmdStop, &mut res, 0, size_of::<u32>())?;
+
+        Ok(())
+    }
+
+    pub fn get_buffer_size(&mut self) -> usize {
+        self.set_buffer_size(0).unwrap_or(TPM_CRB_BUFFER_MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_startup_response_accepts_success_and_initialized() {
+        assert!(startup_response_is_ok(TPM_SUCCESS));
+        assert!(startup_response_is_ok(TPM_RC_INITIALIZE));
+    }
+
+    #[test]
+    fn test_startup_response_rejects_other_errors() {
+        assert!(!startup_response_is_ok(0x101));
+    }
+}

@@ -1,0 +1,33 @@
+[package]
+authors = ["The Cloud Hypervisor Authors"]
+edition.workspace = true
+name = "vhost_user_net"
+version = "0.1.0"
+
+[dependencies]
+clap = { workspace = true, features = [
+  "color",
+  "derive",
+  "error-context",
+  "help",
+  "std",
+  "suggestions",
+  "usage",
+  "wrap_help",
+] }
+env_logger = { workspace = true, features = ["auto-color", "humantime"] }
+epoll = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
+net_util = { path = "../net_util" }
+option_parser = { path = "../option_parser" }
+thiserror = { workspace = true }
+vhost = { workspace = true, features = ["vhost-user-backend"] }
+vhost-user-backend = { workspace = true, features = ["postcopy"] }
+virtio-bindings = { workspace = true }
+vm-memory = { workspace = true, features = ["backend-atomic", "backend-mmap"] }
+vmm-sys-util = { workspace = true }
+zerocopy = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

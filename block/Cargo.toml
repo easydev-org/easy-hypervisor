@@ -1,0 +1,42 @@
+[package]
+authors = ["The Chromium OS Authors", "The Cloud Hypervisor Authors"]
+edition.workspace = true
+name = "block"
+rust-version.workspace = true
+version = "0.1.0"
+
+[features]
+default = []
+io_uring = ["dep:io-uring"]
+test-utils = []
+
+[dependencies]
+bitflags = { workspace = true }
+crc-any = { workspace = true, features = ["std"] }
+flate2 = { version = "1.1", default-features = false, features = [
+  "rust_backend",
+] }
+io-uring = { version = "0.7.12", optional = true }
+libc = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+virtio-bindings = { workspace = true }
+virtio-queue = { workspace = true }
+vm-memory = { workspace = true, features = [
+  "backend-atomic",
+  "backend-bitmap",
+  "backend-mmap",
+] }
+vm-virtio = { path = "../vm-virtio" }
+vmm-sys-util = { workspace = true }
+zerocopy = { workspace = true, features = ["derive"] }
+zstd = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+vm-allocator = { path = "../vm-allocator" }
+
+[lints]
+workspace = true

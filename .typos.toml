@@ -1,0 +1,29 @@
+# Configuration for https://github.com/crate-ci/typos
+
+[files]
+extend-exclude = [
+  "hypervisor/src/kvm/x86_64/mod.rs",
+  "resources/linux-config-*",
+]
+
+[default.extend-words]
+AER = "AER" # PCI capability Advanced Error Reporting
+CLASSE = "CLASSE"
+Dake = "Dake"
+EXTINT = "EXTINT"
+INOUT = "INOUT"
+MSIS = "MSIS" # MSIs (Message Signaled Interrupt)
+SME = "SME" # Secure Memory Encryption
+THR = "THR" # Transmitter Holding Register
+TRANSLATER = "TRANSLATER"
+ba = "ba"
+conectix = "conectix"
+liness = "liness"
+outout = "outout"
+
+[default.extend-identifiers]
+consts = "consts"
+fo = "fo"
+fpr = "fpr"
+# Public Linux API
+msg_controllen = "msg_controllen"

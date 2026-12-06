@@ -1,0 +1,28 @@
+[package]
+authors = ["The Cloud Hypervisor Authors"]
+edition.workspace = true
+name = "performance-metrics"
+version = "0.1.0"
+
+[dependencies]
+block = { path = "../block", features = ["io_uring", "test-utils"] }
+clap = { workspace = true, features = [
+  "color",
+  "derive",
+  "error-context",
+  "help",
+  "std",
+  "suggestions",
+  "usage",
+  "wrap_help",
+] }
+libc = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc", "std"] }
+serde_json = { workspace = true }
+test_infra = { path = "../test_infra" }
+thiserror = { workspace = true }
+vm-memory = { workspace = true, features = ["backend-mmap"] }
+vmm-sys-util = { workspace = true }
+
+[lints]
+workspace = true

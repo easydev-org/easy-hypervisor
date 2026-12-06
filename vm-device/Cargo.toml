@@ -1,0 +1,16 @@
+[package]
+authors = ["The Cloud Hypervisor Authors"]
+edition.workspace = true
+name = "vm-device"
+rust-version.workspace = true
+version = "0.1.0"
+
+[dependencies]
+hypervisor = { path = "../hypervisor" }
+serde = { workspace = true, features = ["derive", "rc", "std"] }
+thiserror = { workspace = true }
+vm-memory = { workspace = true, features = ["backend-bitmap", "backend-mmap"] }
+vmm-sys-util = { workspace = true }
+
+[lints]
+workspace = true

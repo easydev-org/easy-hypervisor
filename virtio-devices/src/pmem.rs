@@ -1,0 +1,460 @@
+// Copyright 2019 The Chromium OS Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+//
+// Copyright © 2019 Intel Corporation
+//
+// SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+
+use std::fs::File;
+use std::ops::Deref;
+use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
+use std::{io, result};
+
+use anyhow::{Context, anyhow};
+use event_monitor::event;
+use log::{error, info, warn};
+use seccompiler::SeccompAction;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use virtio_queue::{DescriptorChain, Queue, QueueT};
+use vm_allocator::GuestRegion;
+use vm_memory::{
+    Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryError,
+};
+use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
+use vm_virtio::AccessPlatform;
+use vm_virtio::checked_descriptor::DescriptorChainExt;
+use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
+
+use super::{
+    ActivateError, ActivateResult, EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError,
+    EpollHelperHandler, Error as DeviceError, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1,
+    VirtioCommon, VirtioDevice, VirtioDeviceType,
+};
+use crate::device::ActivationContext;
+use crate::seccomp_filters::Thread;
+use crate::thread_helper::PauseCommon;
+use crate::{GuestMemory, VirtioInterrupt, VirtioInterruptType};
+
+const QUEUE_SIZE: u16 = 256;
+const QUEUE_SIZES: &[u16] = &[QUEUE_SIZE];
+
+const VIRTIO_PMEM_REQ_TYPE_FLUSH: u32 = 0;
+const VIRTIO_PMEM_RESP_TYPE_OK: u32 = 0;
+const VIRTIO_PMEM_RESP_TYPE_EIO: u32 = 1;
+
+// New descriptors are pending on the virtio queue.
+const QUEUE_AVAIL_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
+
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, FromBytes, Immutable, IntoBytes)]
+#[repr(C)]
+struct VirtioPmemConfig {
+    start: u64,
+    size: u64,
+}
+
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
+#[repr(C)]
+struct VirtioPmemReq {
+    type_: u32,
+}
+
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
+#[repr(C)]
+struct VirtioPmemResp {
+    ret: u32,
+}
+
+#[derive(Error, Debug)]
+enum Error {
+    #[error("Bad guest memory addresses")]
+    GuestMemory(#[source] GuestMemoryError),
+    #[error("Unexpected write-only descriptor")]
+    UnexpectedWriteOnlyDescriptor,
+    #[error("Unexpected read-only descriptor")]
+    UnexpectedReadOnlyDescriptor,
+    #[error("Descriptor chain too short")]
+    DescriptorChainTooShort,
+    #[error("Buffer length too small")]
+    BufferLengthTooSmall,
+    #[error("Invalid request")]
+    InvalidRequest,
+    #[error("Failed adding used index")]
+    QueueAddUsed(#[source] virtio_queue::Error),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RequestType {
+    Flush,
+    Unknown(u32),
+}
+
+struct Request {
+    type_: RequestType,
+    status_addr: GuestAddress,
+}
+
+impl Request {
+    fn parse<M>(
+        desc_chain: &mut DescriptorChain<M>,
+        access_platform: Option<&dyn AccessPlatform>,
+    ) -> result::Result<Request, Error>
+    where
+        M: Deref,
+        M::Target: GuestMemoryBackend,
+    {
+        let desc = desc_chain
+            .next_checked(access_platform)
+            .map_err(|addr| Error::GuestMemory(GuestMemoryError::InvalidGuestAddress(addr)))?
+            .ok_or(Error::DescriptorChainTooShort)?;
+        // The descriptor contains the request type which MUST be readable.
+        if desc.is_write_only() {
+            return Err(Error::UnexpectedWriteOnlyDescriptor);
+        }
+
+        if (desc.len() as usize) < size_of::<VirtioPmemReq>() {
+            return Err(Error::InvalidRequest);
+        }
+
+        let mut request = VirtioPmemReq::new_zeroed();
+        desc_chain
+            .memory()
+            .read_slice(request.as_mut_bytes(), desc.addr())
+            .map_err(Error::GuestMemory)?;
+
+        let request_type = match request.type_ {
+            VIRTIO_PMEM_REQ_TYPE_FLUSH => RequestType::Flush,
+            t => RequestType::Unknown(t),
+        };
+
+        let status_desc = desc_chain
+            .next_checked(access_platform)
+            .map_err(|addr| Error::GuestMemory(GuestMemoryError::InvalidGuestAddress(addr)))?
+            .ok_or(Error::DescriptorChainTooShort)?;
+
+        // The status MUST always be writable
+        if !status_desc.is_write_only() {
+            return Err(Error::UnexpectedReadOnlyDescriptor);
+        }
+
+        if (status_desc.len() as usize) < size_of::<VirtioPmemResp>() {
+            return Err(Error::BufferLengthTooSmall);
+        }
+
+        Ok(Request {
+            type_: request_type,
+            status_addr: status_desc.addr(),
+        })
+    }
+}
+
+struct PmemEpollHandler {
+    mem: GuestMemory,
+    queue: Queue,
+    disk: File,
+    interrupt_cb: Arc<dyn VirtioInterrupt>,
+    queue_evt: EventFd,
+    kill_evt: EventFd,
+    pause_evt: EventFd,
+    access_platform: Option<Arc<dyn AccessPlatform>>,
+}
+
+impl PmemEpollHandler {
+    fn process_queue(&mut self) -> result::Result<bool, Error> {
+        let mut used_descs = false;
+        while let Some(mut desc_chain) = self.queue.pop_descriptor_chain(self.mem.memory()) {
+            let len = match Request::parse(&mut desc_chain, self.access_platform.as_deref()) {
+                Ok(ref req) => {
+                    let status_code = match req.type_ {
+                        RequestType::Flush => match self.disk.sync_all() {
+                            Ok(()) => VIRTIO_PMEM_RESP_TYPE_OK,
+                            Err(e) => {
+                                error!("Failed flushing disk image: {e}");
+                                VIRTIO_PMEM_RESP_TYPE_EIO
+                            }
+                        },
+                        RequestType::Unknown(t) => {
+                            warn!("Unknown request type: {t}");
+                            VIRTIO_PMEM_RESP_TYPE_EIO
+                        }
+                    };
+
+                    let resp = VirtioPmemResp { ret: status_code };
+                    match desc_chain
+                        .memory()
+                        .write_slice(resp.as_bytes(), req.status_addr)
+                    {
+                        Ok(_) => size_of::<VirtioPmemResp>() as u32,
+                        Err(e) => {
+                            error!("bad guest memory address: {e}");
+                            0
+                        }
+                    }
+                }
+                Err(e) => {
+                    error!("Failed to parse available descriptor chain: {e}");
+                    0
+                }
+            };
+
+            self.queue
+                .add_used(desc_chain.memory(), desc_chain.head_index(), len)
+                .map_err(Error::QueueAddUsed)?;
+            used_descs = true;
+        }
+
+        Ok(used_descs)
+    }
+
+    fn signal_used_queue(&self) -> result::Result<(), DeviceError> {
+        self.interrupt_cb
+            .trigger(VirtioInterruptType::Queue(0))
+            .map_err(|e| {
+                error!("Failed to signal used queue: {e}");
+                DeviceError::FailedSignalingUsedQueue(e)
+            })
+    }
+
+    fn run(&mut self, pause_common: &PauseCommon) -> result::Result<(), EpollHelperError> {
+        let mut helper = EpollHelper::new(&self.kill_evt, &self.pause_evt)?;
+        helper.add_event(self.queue_evt.as_raw_fd(), QUEUE_AVAIL_EVENT)?;
+        helper.run(pause_common, self)?;
+
+        Ok(())
+    }
+}
+
+impl EpollHelperHandler for PmemEpollHandler {
+    fn handle_event(
+        &mut self,
+        _helper: &mut EpollHelper,
+        event: &epoll::Event,
+    ) -> result::Result<(), EpollHelperError> {
+        let ev_type = event.data as u16;
+        match ev_type {
+            QUEUE_AVAIL_EVENT => {
+                self.queue_evt
+                    .read()
+                    .context("Failed to get queue event")
+                    .map_err(EpollHelperError::HandleEvent)?;
+
+                let needs_notification = self
+                    .process_queue()
+                    .context("Failed to process queue")
+                    .map_err(EpollHelperError::HandleEvent)?;
+
+                if needs_notification {
+                    self.signal_used_queue()
+                        .context("Failed to signal used queue")
+                        .map_err(EpollHelperError::HandleEvent)?;
+                }
+            }
+            _ => {
+                return Err(EpollHelperError::HandleEvent(anyhow!(
+                    "Unexpected event: {ev_type}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Pmem {
+    common: VirtioCommon,
+    id: String,
+    disk: Option<File>,
+    config: VirtioPmemConfig,
+    _mapping: GuestRegion,
+    seccomp_action: SeccompAction,
+    exit_evt: EventFd,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PmemState {
+    avail_features: u64,
+    acked_features: u64,
+    config: VirtioPmemConfig,
+}
+
+impl Pmem {
+    #[expect(clippy::too_many_arguments)]
+    pub fn new(
+        id: String,
+        disk: File,
+        addr: GuestAddress,
+        mapping: GuestRegion,
+        access_platform_enabled: bool,
+        seccomp_action: SeccompAction,
+        exit_evt: EventFd,
+        state: Option<PmemState>,
+    ) -> io::Result<Pmem> {
+        let (avail_features, acked_features, config, paused) = if let Some(state) = state {
+            info!("Restoring virtio-pmem {id}");
+            let size = u64::from_le(state.config.size);
+            if size != mapping.size() as u64 {
+                return Err(io::Error::other(format!(
+                    "Size {:#x} differs from the restored size {size:#x}",
+                    mapping.size()
+                )));
+            }
+            (
+                state.avail_features,
+                state.acked_features,
+                state.config,
+                true,
+            )
+        } else {
+            let config = VirtioPmemConfig {
+                start: addr.raw_value().to_le(),
+                size: (mapping.size() as u64).to_le(),
+            };
+
+            let mut avail_features = 1u64 << VIRTIO_F_VERSION_1;
+
+            if access_platform_enabled {
+                avail_features |= 1u64 << VIRTIO_F_ACCESS_PLATFORM;
+            }
+            (avail_features, 0, config, false)
+        };
+
+        Ok(Pmem {
+            common: VirtioCommon {
+                device_type: VirtioDeviceType::Pmem as u32,
+                queue_sizes: QUEUE_SIZES.to_vec(),
+                avail_features,
+                acked_features,
+                min_queues: 1,
+                ..VirtioCommon::new(paused)?
+            },
+            id,
+            disk: Some(disk),
+            config,
+            _mapping: mapping,
+            seccomp_action,
+            exit_evt,
+        })
+    }
+
+    fn state(&self) -> PmemState {
+        PmemState {
+            avail_features: self.common.avail_features,
+            acked_features: self.common.acked_features,
+            config: self.config,
+        }
+    }
+
+    #[cfg(fuzzing)]
+    pub fn wait_for_epoll_threads(&mut self) {
+        self.common.wait_for_epoll_threads();
+    }
+}
+
+impl VirtioDevice for Pmem {
+    fn device_type(&self) -> u32 {
+        self.common.device_type
+    }
+
+    fn queue_max_sizes(&self) -> &[u16] {
+        &self.common.queue_sizes
+    }
+
+    fn features(&self) -> u64 {
+        self.common.avail_features
+    }
+
+    fn ack_features(&mut self, value: u64) {
+        self.common.ack_features(value);
+    }
+
+    fn read_config(&self, offset: u64, data: &mut [u8]) {
+        self.read_config_from_slice(self.config.as_bytes(), offset, data);
+    }
+
+    fn activate(&mut self, context: ActivationContext) -> ActivateResult {
+        let ActivationContext {
+            mem,
+            interrupt_cb,
+            mut queues,
+            device_status,
+            ..
+        } = context;
+        self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
+        let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
+        if let Some(disk) = self.disk.as_ref() {
+            let disk = disk.try_clone().map_err(|e| {
+                error!("failed cloning pmem disk: {e}");
+                ActivateError::BadActivate
+            })?;
+
+            let (_, queue, queue_evt) = queues.remove(0);
+
+            let mut handler = PmemEpollHandler {
+                mem,
+                queue,
+                disk,
+                interrupt_cb: Arc::clone(&interrupt_cb),
+                queue_evt,
+                kill_evt,
+                pause_evt,
+                access_platform: self.common.access_platform(),
+            };
+
+            self.common.spawn_worker(
+                &self.id,
+                &self.seccomp_action,
+                Thread::VirtioPmem,
+                &self.exit_evt,
+                Arc::clone(&device_status),
+                Arc::clone(&interrupt_cb),
+                move |pause_common| handler.run(pause_common),
+            )?;
+
+            event!("virtio-device", "activated", "id", &self.id);
+            return Ok(());
+        }
+        Err(ActivateError::BadActivate)
+    }
+
+    fn reset(&mut self) {
+        self.common.reset();
+        event!("virtio-device", "reset", "id", &self.id);
+    }
+
+    fn set_access_platform(&mut self, access_platform: Arc<dyn AccessPlatform>) {
+        self.common.set_access_platform(access_platform);
+    }
+
+    fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
+        self.common.access_platform()
+    }
+
+    fn is_removable(&self) -> bool {
+        true
+    }
+}
+
+impl Pausable for Pmem {
+    fn pause(&mut self) -> result::Result<(), MigratableError> {
+        self.common.pause()
+    }
+
+    fn resume(&mut self) -> result::Result<(), MigratableError> {
+        self.common.resume()
+    }
+}
+
+impl Snapshottable for Pmem {
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
+        Snapshot::new_from_state(&self.state())
+    }
+}
+
+impl Transportable for Pmem {}
+impl Migratable for Pmem {}
