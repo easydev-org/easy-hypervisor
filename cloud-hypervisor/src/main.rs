@@ -632,6 +632,8 @@ struct Cli {
     vsock: Option<String>,
     #[arg(long, help = "Enable virtio-watchdog device", group = "vm-config")]
     watchdog: bool,
+    #[arg(long, help = "Enable virtio-gpu device (easyemu-ch)", group = "vm-config")]
+    gpu: bool,
 }
 
 impl Cli {
@@ -679,6 +681,7 @@ impl<'a> From<&'a Cli> for VmParams<'a> {
             pvpanic: cli.pvpanic,
             numa: cli.numa.iter().map(String::as_str).collect(),
             watchdog: cli.watchdog,
+            gpu: cli.gpu,
             rtc: cli.rtc.as_deref(),
             #[cfg(feature = "guest_debug")]
             gdb: cli.gdb.is_some(),
@@ -1456,6 +1459,7 @@ mod tests {
             iommu: false,
             numa: Box::new([]),
             watchdog: false,
+            gpu: false,
             rtc: None,
             #[cfg(feature = "guest_debug")]
             gdb: false,

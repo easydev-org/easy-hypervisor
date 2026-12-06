@@ -1347,6 +1347,8 @@ pub struct VmConfig {
     #[serde(default)]
     pub watchdog: bool,
     #[serde(default)]
+    pub gpu: bool,
+    #[serde(default)]
     pub rtc: Option<RtcConfig>,
     #[cfg(feature = "guest_debug")]
     #[serde(default)]

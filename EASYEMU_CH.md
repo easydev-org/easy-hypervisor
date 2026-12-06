@@ -36,3 +36,11 @@ cloud-hypervisor \
   --cpus boot=2 --memory size=1024M \
   --serial file=console.log --console off
 ```
+
+## Progress log
+- 2026-12-06: **virtio-gpu works.** Added `virtio-devices/src/gpu.rs` (2D subset: control queue
+  GET_DISPLAY_INFO / RESOURCE_CREATE_2D / ATTACH_BACKING / TRANSFER_TO_HOST_2D / SET_SCANOUT /
+  RESOURCE_FLUSH, cursor queue drained), a `--gpu` flag, and wired it through `device_manager`
+  (`make_virtio_gpu_device`). Verified in-guest: `[drm] number of scanouts: 1`, `[drm] Initialized
+  virtio_gpu 0.1.0 ... on minor 0`, `Console: switching to colour frame buffer device 128x48`, guest
+  reaches login with no crash. The device exposes a shared BGRA framebuffer for a future VNC backend.

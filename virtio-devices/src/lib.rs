@@ -21,6 +21,7 @@ use vmm_sys_util::errno::Error as ErrnoError;
 mod device;
 pub mod balloon;
 pub mod block;
+pub mod gpu;
 mod console;
 pub mod epoll_helper;
 mod iommu;
@@ -44,6 +45,7 @@ use vm_virtio::VirtioDeviceType;
 
 pub use self::balloon::{Balloon, BalloonStats, BalloonStatsSnapshot};
 pub use self::block::{Block, BlockState};
+pub use self::gpu::{Framebuffer, Gpu, SharedFb};
 pub use self::console::{Console, ConsoleResizer, Endpoint};
 pub use self::device::{
     ActivationContext, DmaRemapping, VirtioCommon, VirtioDevice, VirtioInterrupt,

@@ -180,6 +180,7 @@ const GPIO_DEVICE_NAME: &str = "__gpio";
 const SMMUV3_DEVICE_NAME: &str = "__smmuv3";
 const RNG_DEVICE_NAME: &str = "__rng";
 const RTC_DEVICE_NAME: &str = "__rtc";
+const GPU_DEVICE_NAME: &str = "__gpu";
 #[cfg(not(target_arch = "riscv64"))]
 const VMGENID_DEVICE_NAME: &str = "__vmgenid";
 const IOMMU_DEVICE_NAME: &str = "__iommu";
@@ -252,6 +253,8 @@ pub enum DeviceManagerError {
     /// Cannot create virtio-rtc device
     #[error("Cannot create virtio-rtc device")]
     CreateVirtioRtc(#[source] io::Error),
+    #[error("Cannot create virtio-gpu device")]
+    CreateVirtioGpu(#[source] io::Error),
 
     /// Cannot create generic vhost-user device
     #[error("Cannot create generic vhost-user device")]
@@ -3106,6 +3109,9 @@ impl DeviceManager {
         // Add virtio-rtc device
         self.make_virtio_rtc_devices(snapshot)?;
 
+        // Add virtio-gpu device (easyemu-ch)
+        self.make_virtio_gpu_device(snapshot)?;
+
         Ok(())
     }
     /// Creates a [`MetaVirtioDevice`] from the provided [`DiskConfig`].
@@ -3555,6 +3561,37 @@ impl DeviceManager {
                 .insert(id.clone(), device_node!(id, virtio_rng_device));
         }
 
+        Ok(())
+    }
+
+    fn make_virtio_gpu_device(&mut self, _snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
+        if !self.config.lock().unwrap().gpu {
+            return Ok(());
+        }
+        info!("Creating virtio-gpu device");
+        let id = GPU_DEVICE_NAME.to_string();
+        let virtio_gpu = Arc::new(Mutex::new(
+            virtio_devices::Gpu::new(
+                id.clone(),
+                self.force_access_platform,
+                self.seccomp_action.clone(),
+                self.exit_evt
+                    .try_clone()
+                    .map_err(DeviceManagerError::EventFd)?,
+            )
+            .map_err(DeviceManagerError::CreateVirtioGpu)?,
+        ));
+        let mut pci_common = PciDeviceCommonConfig::default();
+        pci_common.id = Some(id.clone());
+        self.virtio_devices.push(MetaVirtioDevice {
+            virtio_device: Arc::clone(&virtio_gpu) as Arc<Mutex<dyn virtio_devices::VirtioDevice>>,
+            pci_common,
+            dma_handler: None,
+        });
+        self.device_tree
+            .lock()
+            .unwrap()
+            .insert(id.clone(), device_node!(id, virtio_gpu));
         Ok(())
     }
 

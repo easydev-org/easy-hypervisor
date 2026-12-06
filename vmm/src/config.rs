@@ -644,6 +644,7 @@ pub struct VmParams<'a> {
     pub pvpanic: bool,
     pub numa: Vec<&'a str>,
     pub watchdog: bool,
+    pub gpu: bool,
     pub rtc: Option<&'a str>,
     #[cfg(feature = "guest_debug")]
     pub gdb: bool,
@@ -4208,6 +4209,7 @@ impl VmConfig {
             iommu: false, // updated in VmConfig::validate()
             numa,
             watchdog: vm_params.watchdog,
+            gpu: vm_params.gpu,
             rtc,
             #[cfg(feature = "guest_debug")]
             gdb,
@@ -7191,6 +7193,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             iommu: false,
             numa: Box::new([]),
             watchdog: false,
+            gpu: false,
             rtc: None,
             #[cfg(feature = "guest_debug")]
             gdb: false,
@@ -7402,6 +7405,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             iommu: false,
             numa: Box::new([]),
             watchdog: false,
+            gpu: false,
             rtc: None,
             #[cfg(feature = "guest_debug")]
             gdb: false,
@@ -7735,6 +7739,7 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             iommu: false,
             numa: Box::new([]),
             watchdog: false,
+            gpu: false,
             rtc: None,
             #[cfg(feature = "guest_debug")]
             gdb: false,
