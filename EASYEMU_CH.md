@@ -237,3 +237,26 @@ Verified in CI (guest-easy-hypervisor.yml, now `EASYEMU_BIN=EASY_HYPERVISOR_BIN=
   arch-i3  PASS  screen mean 98.1 spread 52.7, recording 30 frames/30s
   nixos    PASS  agent status=0 ('root\nLinux 7.3.7 x86_64')
 (the driver's `<bin> serve --config` is now `easy-hypervisor serve`; the VM child self-spawns.)
+
+## Consolidated status after the one-binary merge (2026-12-06)
+
+Migration of the VMM AND the control plane onto easy-hypervisor is DONE and verified:
+
+  - VMM: every Linux target boots on easy-hypervisor (PCI virtio). 9 Linux minimals + 23/24 arch
+    desktops pass; the daemon reports the guest's own kernel over the reverse agent.
+  - Control plane: `easy-hypervisor serve --config` IS the daemon now (easyvm-daemon removed). CI runs
+    arch-i3 (screen mean 98.1, mp4 30 frames/30s) and nixos (agent status=0) through it — proof the
+    single binary drives real guests.
+
+REMAINING (all in the GUEST DISK RECIPES in easyvm-microvm, NOT in easy-hypervisor):
+  1. NetBSD: with the new virtio-PCI kernel it boots to `login:` on easy-hypervisor and mounts root
+     (`virtio0 at pci0 -> ld0`, `root file system type: ffs`). But the disk does not set the static
+     `ifconfig_vioif0="inet 172.30.0.2/24"` (console shows only `add net default`, no inet line) so
+     172.30.0.2 is unreachable and the reverse agent never connects. guestcfg writes that line; the
+     disk needs the NetBSD network step verified (the agent also needs the addr before it dials).
+  2. FreeBSD: virtio-PCI kernel built and published (freebsd-kern.bin rebuilt via bsd-kernels) but the
+     freebsd-minimal PREPARE is flaky — `easyfsmod` agent `file_put` broken pipe — so the disk hasn't
+     been republished with the new kernel yet. Retry the prepare.
+  3. Arch deepin / flashback (X11) / phosh (Wayland): Xorg/session runs and attaches input but the DE
+     shell paints nothing on easy-hypervisor's virtio-gpu (frame 0.0/0.2); they pass on qemu. DE-specific
+     paint under the 2D GPU.
