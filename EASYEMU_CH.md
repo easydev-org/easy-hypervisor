@@ -341,3 +341,29 @@ them into the 512 KiB config BAR0. Verified:
 
 Remaining on the goal: FreeBSD MSI-X vector-allocation (one more PCI/MSI-X detail), NetBSD disk network
 (172.30.0.2 not applied at boot), and 3 arch DEs (deepin/flashback/phosh paint) — all guest/kernel-layer.
+
+## serve now builds the host network itself (172.30.0.2 / tap / DHCP) + FreeBSD ACPI (2026-12-06)
+
+The question "172.30.0.2 was easyvm's job (it ran scripts to make the tap) — does easy-hypervisor do
+it?" was exactly right: it did NOT. easyvm's daemon runs `easyvmnet.Up()` (bridge 172.30.0.1/24 + tap +
+dnsmasq leasing 172.30.0.2 by MAC); our `serve --config` relied on an external `net_up` (the CI driver
+provides one) but had nothing itself — so a guest booted through serve with no external net_up got no
+address and the agent never connected.
+
+FIX: `serve` now runs `bootstrap_host_net()` BEFORE binding the agent listener / share (which bind
+172.30.0.1): bridge br-ee0 at 172.30.0.1/24, the config's tap (leftover removed first), and dnsmasq
+leasing 172.30.0.2 to the guest MAC. Verified on kvmdev with NO pre-made tap/bridge, booting nixos via
+`easy-hypervisor serve --config`: dnsmasq 'DHCPACK 172.30.0.2 52:54:00:56:4d:01 easyvm-nixos', the
+reverse agent 'connected and pinged', 172.30.0.2:22 OPEN. One binary is now a full drop-in, prepare
+stage included.
+
+FreeBSD ACPI: the FreeBSD microvm kernel hardcoded `hint.acpi.0.disabled=1` (Firecracker heritage) so
+it used MPTable; but MPTable has no MSI-X routing. Rebuilt the kernel with ACPI enabled — the boot now
+shows `ACPI APIC Table: <CLOUDH CHMADT>` and `pci0: <ACPI PCI bus> on pcib0` (FreeBSD uses CH's MADT).
+It still hits `exhausted all interrupt allocation attempts` — so ACPI alone did not fix virtio-pci
+MSI-X allocation; a further FreeBSD-PCI/KVM detail (vector allocation) remains.
+
+NetBSD: with serve now creating the bridge+tap+dnsmasq, the guest still does not get 172.30.0.2 — its
+disk denies dhcpcd and relies on the static ifconfig_vioif0, which does not take on CH's PCI vioif0
+(works on qemu MMIO). Next: let the NetBSD disk use DHCP (we now have a working dnsmasq) or fix the
+static apply.
