@@ -482,3 +482,20 @@ PASSED: 'agent (status=0 output=root\nNetBSD 11.1 amd64)' + 'microvm: booted, re
 stopped'. Linux/other targets unaffected.
 
 Remaining: FreeBSD (pci_alloc_msix on ACPI PCI still fails) and arch deepin/flashback/phosh paint.
+
+## FreeBSD MSI-X further narrowed (2026-12-06)
+
+Bootverbose shows FreeBSD DOES find the cap ('MSI-X supports 2 messages in map 0x1c'), allocates the
+MSI-X table BAR ('pcib0: allocated ... rid 1c'), negotiates virtio features, but pci_alloc_msix ->
+msix_alloc -> msi_alloc fails -> 'exhausted all interrupt allocation attempts'. Chains checked:
+- cpuvendor = GenuineIntel (msi_init vendor gate would pass).
+- apic vector pool has 191 free slots (no ENOSPC).
+- Forcing MPTable (hint.acpi.0.disabled=1), disabling msix (hint.virtio_pci.N.disable_msix=1), and
+  --cpus profile=host ALL still give 'exhausted' -> MSI, MSI-X, AND INTx all fail on CH. CH virtio-pci has
+  no legacy INTx line, and modern virtio has no MSI -> MSI-X is the ONLY path, and msi_alloc fails.
+- _OSC now returns a proper 12-byte buffer (caps=control=0x1f, status=0) — correct shape, not sufficient.
+
+To go further needs a FreeBSD shell to run `sysctl machdep.first_msi_irq machdep.num_msi_irqs; pciconf
+-lvc`, which is blocked by the chicken-and-egg (root fs on vtblk needs MSI-X to mount, and mounting is
+what gives a shell). unblock would be a FreeBSD root that mounts without MSI-X (a NON-virtio block path
+CH does not provide) or a CH-side MSI remap change informed by that shell.
