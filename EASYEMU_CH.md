@@ -155,3 +155,24 @@ forever, and the frame stayed black (0.0). Fix: add `vmuser` to `video` + `rende
 Verified: rebuilt `rootfs-arch-qtile-wayland-disk` via prepare, then booted it on easy-hypervisor —
 `screen (mean 19.0, spread 31.5)` on the bar region (threshold 3/4), the qtile desktop + rainbow
 wallpaper painted, mp4 recorded 30 frames/30s. So all 24 Arch desktops now pass, none deferred to 3D.
+
+## Guest agent: real in-guest exec over the reverse channel (2026-12-06)
+
+The daemon's `agent`/`qga` were stubs; they are now a real reverse easyvm-agent channel — the same
+wire easyvm/easyemu use (protocol v2, varint-prefixed protobuf `Frame`).
+
+- `easyvm-daemon/src/agent_reverse.rs` (ported from easyemu, same proto): listens for the guest's
+  `easyvm-agent` dialing 172.30.0.1:47590, speaks ping / info / exec(+job wait) / shutdown,
+  latest-connection-wins. `build.rs` compiles proto/agent.proto with VENDORED protoc
+  (protoc-bin-vendored) so CI needs no system protobuf-compiler.
+- `serve --config` starts the listener when `[net]` is present (or `--agent-listen` is given, now
+  honored instead of swallowed). `agent` maps /healthz|/info|/exec|/shutdown to `{ok,status,output}`;
+  `qga exec …` rides the same channel.
+- The disk build (`archboot.py: agentboot.inject`) installs `/usr/local/bin/easyvm-agent` +
+  `easyvm-agent.service`, dialing the bridge at boot.
+
+Verified against the REAL agent (v0.0.9), first on the host (dial, ping, /healthz, /info, /exec →
+`root / Linux 6.8.0-110-generic`), then end-to-end in CI: after rebuilding `rootfs-arch-minimal-disk`
+(baked-in agent), `guest-easy-hypervisor.yml -f recipe=arch-minimal` reached
+`agent (status=0 output='root\nLinux 7.3.7 x86_64')` — the guest's own kernel, executed over the
+reverse channel, not a stub. Desktop disks inherit the agent from arch-minimal on their next prepare.
