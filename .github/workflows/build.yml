@@ -1,0 +1,62 @@
+name: build
+
+# Build easy-hypervisor (the VMM) and easyvm-daemon (the easyvm-compatible control plane) as release
+# binaries on ubuntu-24.04, and publish them as an artifact the easyvm-microvm CI can fetch — the same
+# shape as easyemu's build.yml.
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-x86_64-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: apt build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+            libssl-dev libcap-ng-dev libglib2.0-dev libpixman-1-dev
+
+      - name: rust toolchain
+        run: |
+          set -eu
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-eh-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-eh-
+
+      - name: build easy-hypervisor + easyvm-daemon
+        run: |
+          set -eu
+          cargo build --release --bin easy-hypervisor --bin easyvm-daemon
+          mkdir -p dist
+          cp target/release/easy-hypervisor dist/
+          cp target/release/easyvm-daemon dist/
+          ./dist/easy-hypervisor --version
+          ls -la dist
+
+      - name: upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: easy-hypervisor-x86_64
+          path: dist/*
+          if-no-files-found: error

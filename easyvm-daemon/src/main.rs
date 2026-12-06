@@ -37,13 +37,23 @@ struct Daemon {
 fn main() {
     let mut listen = "127.0.0.1:18080".to_string();
     let mut easy = std::env::var("EASY_HYPERVISOR_BIN").unwrap_or_else(|_| "easy-hypervisor".into());
-    let mut it = std::env::args().skip(1);
+    let mut config: Option<String> = None;
+    let mut serve = false;
+    let mut it = std::env::args().skip(1).peekable();
+    if it.peek().map(|s| s.as_str()) == Some("serve") {
+        serve = true;
+        it.next();
+    }
     while let Some(a) = it.next() {
         match a.as_str() {
             "--listen" => listen = it.next().unwrap_or(listen),
+            "--config" => config = it.next(),
+            "--agent-listen" => {
+                let _ = it.next();
+            }
             "--easy-hypervisor" => easy = it.next().unwrap_or(easy),
             "--help" | "-h" => {
-                println!("easyvm-daemon --listen <addr> [--easy-hypervisor <path>]");
+                println!("easyvm-daemon [serve] --listen <addr> [--config <toml>] [--easy-hypervisor <path>]");
                 return;
             }
             other => {
@@ -56,6 +66,14 @@ fn main() {
         easy_hypervisor: easy,
         vm: Mutex::new(None),
     });
+    if serve {
+        if let Some(cfg) = &config {
+            match launch_from_toml(&d, cfg) {
+                Ok(()) => eprintln!("easyvm-daemon: booted from {cfg}"),
+                Err(e) => eprintln!("easyvm-daemon: launch from config failed: {e}"),
+            }
+        }
+    }
     let listener = TcpListener::bind(&listen).unwrap_or_else(|e| {
         eprintln!("bind {listen}: {e}");
         std::process::exit(1);
@@ -117,6 +135,77 @@ fn dispatch(d: &Daemon, v: &Value) -> String {
         }
         _ => format!("{{\"ok\":false,\"error\":{}}}", json!(format!("unknown command {cmd}"))),
     }
+}
+
+fn toml_scalar(text: &str, key: &str) -> Option<String> {
+    for l in text.lines() {
+        let l = l.trim();
+        if let Some(rest) = l.strip_prefix(key) {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let v = rest.trim();
+                let v = v.trim_matches('"');
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Launch directly from an easyemu-style MachineConfig TOML (what the CI driver renders and passes to
+/// `easyemu serve --config`). We translate the subset we need into easy-hypervisor flags + VNC.
+fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(cfg_path).map_err(|e| format!("read {cfg_path}: {e}"))?;
+    let kernel = toml_scalar(&text, "kernel").ok_or("config has no kernel")?;
+    let cmdline = toml_scalar(&text, "cmdline").unwrap_or_default();
+    let mem = toml_scalar(&text, "memory_mib").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1024);
+    let cpus = toml_scalar(&text, "vcpus").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
+    let serial = toml_scalar(&text, "serial_log").unwrap_or_else(|| "/tmp/easyvm-daemon-console.log".into());
+    let initrd = toml_scalar(&text, "initrd");
+    // First disk path under [[disks]]
+    let mut disk = None;
+    let mut in_disk = false;
+    for l in text.lines() {
+        let t = l.trim();
+        if t == "[[disks]]" {
+            in_disk = true;
+            continue;
+        }
+        if t.starts_with('[') {
+            in_disk = false;
+        }
+        if in_disk {
+            if let Some(v) = t.strip_prefix("path") {
+                if let Some(v) = v.trim_start().strip_prefix('=') {
+                    disk = Some(v.trim().trim_matches('"').to_string());
+                }
+            }
+        }
+    }
+    let disk = disk.ok_or("config has no [[disks]] path")?;
+
+    let vnc_port = free_port()?;
+    let mut cmd = Command::new(&d.easy_hypervisor);
+    cmd.arg("--kernel").arg(&kernel);
+    if let Some(i) = &initrd {
+        cmd.arg("--initramfs").arg(i);
+    }
+    cmd.arg("--disk").arg(format!("path={disk},image_type=raw"));
+    cmd.arg("--cmdline").arg(cmdline);
+    cmd.arg("--cpus").arg(format!("boot={cpus}"));
+    cmd.arg("--memory").arg(format!("size={mem}M"));
+    cmd.arg("--vnc").arg(format!("127.0.0.1:{vnc_port}"));
+    cmd.arg("--serial").arg(format!("file={serial}"));
+    cmd.arg("--console").arg("off");
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::from(
+        std::fs::File::create("/tmp/easyvm-daemon-hypervisor.log").map_err(|e| e.to_string())?,
+    ));
+    let child = cmd.spawn().map_err(|e| format!("spawn easy-hypervisor: {e}"))?;
+    let mut guard = d.vm.lock().unwrap();
+    *guard = Some(Vm { child: Some(child), vnc_port });
+    Ok(())
 }
 
 fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
