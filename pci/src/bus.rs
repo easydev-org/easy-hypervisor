@@ -28,7 +28,20 @@ pub const PCI_ROOT_DEVICE_ID: u8 = 0;
 pub const NUM_DEVICE_IDS: u8 = 32;
 
 const VENDOR_ID_INTEL: u16 = 0x8086;
-const DEVICE_ID_INTEL_VIRT_PCIE_HOST: u16 = 0x0d57;
+// = THE HOST-BRIDGE ID IS LOAD-BEARING FOR BSD MSI/MSI-X =================================
+//
+// FreeBSD's `pci_msi_blacklisted()` (sys/dev/pci/pci.c) blacklists MSI/MSI-X on EVERY non-PCIe,
+// non-PCI-X chipset when running in a VM: it only whitelists the QEMU i440FX host bridge id
+// 0x12378086 via PCI_QUIRK_ENABLE_MSI_VM ("older chipset in a VM where MSI works"). Our virtio-pci
+// devices carry no PCI-Express extended capability, so FreeBSD never sets pcie_chipset, and with any
+// other host-bridge id MSI-X is blacklisted -> pci_alloc_msix() returns ENXIO -> virtio-pci prints
+// "exhausted all interrupt allocation attempts" and vtblk0 cannot mount root (MEASURED: with
+// hw.pci.honor_msi_blacklist=0 the same guest allocates MSI-X and mounts root; with the default it
+// does not). qemu's q35 works because it is a real PCIe chipset; qemu's microvm works because it
+// uses host bridge 8086:1237, which is the whitelisted id. Report the same whitelisted id so FreeBSD
+// (and any guest applying that quirk) treats this host bridge as a VM whose MSI works. The device is
+// still a host bridge (class 0x0600) and nothing else keys off the exact id.
+const DEVICE_ID_INTEL_VIRT_HOST: u16 = 0x1237;
 
 /// Errors for device manager.
 #[derive(Error, Debug)]
@@ -60,7 +73,7 @@ impl PciRoot {
             PciRoot {
                 config: PciConfiguration::new(
                     VENDOR_ID_INTEL,
-                    DEVICE_ID_INTEL_VIRT_PCIE_HOST,
+                    DEVICE_ID_INTEL_VIRT_HOST,
                     0,
                     PciClassCode::BridgeDevice,
                     &PciBridgeSubclass::HostBridge,

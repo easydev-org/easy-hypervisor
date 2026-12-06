@@ -574,8 +574,16 @@ impl MsixCap {
     ) -> Self {
         assert!(table_size < MAX_MSIX_VECTORS_PER_DEVICE);
 
-        // Set the table size and enable MSI-X.
-        let msg_ctl: u16 = 0x8000u16 + table_size - 1;
+        // = THE MESSAGE CONTROL MUST START DISABLED ======================================
+        //
+        // Per the PCI spec (and qemu) an MSI-X capability is reportable but NOT enabled at
+        // power-on / reset: bit 15 (Enable) is 0 and bit 14 (Function Mask) is 0, leaving only the
+        // 11-bit Table Size. The old code set 0x8000, i.e. advertised MSI-X as ALREADY ENABLED while
+        // `MsixConfig.enabled` was still false — an inconsistent state. Linux's virtio driver
+        // re-programs Message Control unconditionally so it never noticed, but FreeBSD's virtio_pci
+        // reads the capability, and its msi/pci layer behaves differently when the capability claims
+        // to be enabled before the driver enabled it. Start at 0 (table size only), matching qemu.
+        let msg_ctl: u16 = table_size - 1;
 
         MsixCap {
             msg_ctl,
