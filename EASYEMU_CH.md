@@ -441,3 +441,25 @@ So two independent NetBSD problems (NOT one):
      early traffic happened, but steady-state TX does not reach the tap.
 FreeBSD remains: MSI-X alloc fails even with _OSC + ACPI MADT + dedicated MSI-X BAR ('exhausted all
 interrupt allocation attempts', vtblk0 attach 6) — pci_alloc_msix on the ACPI PCI bus still fails.
+
+## CONCLUSIVE NetBSD finding (2026-12-06): agent is fine; vioif0 Ipkts/Opkts=0
+
+In-guest (root shell via --serial socket): 
+  /usr/local/bin/easyvm-agent  EXISTS (4.1 MB) and RUNS; /var/log/easyvm-agent.log shows it
+  dialing 172.30.0.1:47590 and getting 'i/o timeout' on every retry.
+  netstat -i | grep vioif:  Ipkts 0, Ierrs 0, Opkts 0, Oerrs 0, Colls 0
+  ping 172.30.0.1: 'sendto: Host is down'  (and Opkts stays 0)
+
+So the agent autostart and the disk are CORRECT. The blocking defect is that **vioif0 transmits and
+receives NOTHING** on easy-hypervisor — a CH virtio-net <-> NetBSD vioif data-path incompatibility
+(project 0, transmit 0), NOT configuration. Linux virtio-net on the SAME CH works (all Linux legs get
+DHCP + the reverse agent). The agent's i/o timeout is a downstream symptom of vioif0 not moving packets.
+
+FreeBSD: pci_alloc_msix on the ACPI PCI bus still fails ('exhausted all interrupt allocation attempts',
+vtblk0 attach 6) even with _OSC + ACPI MADT + dedicated MSI-X BAR. CH's virtio-pci MSI-X allocation is
+not accepted by FreeBSD's ACPI PCI MSI-X path.
+
+These two VMM<->BSD-virtio-driver data/interrupt-path incompatibilities are the entire remaining
+blocker for BSD. Each needs dedicated driver-level work (compare vioif's virtqueue kick/used-ring
+against Linux's; and FreeBSD's pci_alloc_msix against what ACPI MSI support it requires) with a
+reliable serial and ~30-min kernel-rebuild iteration cycles.
