@@ -514,3 +514,26 @@ This is a FreeBSD-kernel interrupt-framework-on-CH issue deeper than ACPI _OSC /
 queue programming (all already fixed/correct). Progress needs either a FreeBSD root that mounts without
 MSI-X (a NON-virtio block path CH doesn't provide) to get a debug shell, or dedicated FreeBSD-kernel MSI
 tracing. Not solvable by a bounded CH change without that visibility.
+
+## FreeBSD NOW PASSES on easy-hypervisor (host-bridge id fix) (2026-12-06)
+
+ROOT CAUSE (definitive, from FreeBSD source + a working qemu reference): FreeBSD's
+pci_msi_blacklisted() (sys/dev/pci/pci.c) REFUSES MSI/MSI-X on every non-PCIe/non-PCI-X chipset when
+running in a VM, UNLESS the host bridge id is its whitelisted 0x12378086 (QEMU i440FX, marked
+PCI_QUIRK_ENABLE_MSI_VM = "older chipset in a VM where MSI works"). CH's virtio-pci devices have no
+PCI-Express extended capability, so FreeBSD never sets pcie_chipset, and with CH's host bridge
+8086:0d57 MSI-X was blacklisted -> pci_alloc_msix() ENXIO -> "exhausted all interrupt allocation
+attempts" -> vtblk0 attach 6 -> no root. qemu q35 is a real PCIe chipset so it passed; qemu microvm
+uses 8086:1237 (the whitelisted id) so it passed. The _OSC / MSI-X BAR / msg_ctl work was all correct
+but could not matter while FreeBSD blacklisted MSI-X wholesale.
+
+FIX (pci/src/bus.rs): report host bridge id 0x1237 (vendor 8086), still class 0x0600 host bridge, so
+guests that apply the VM-MSI quirk treat it as a VM whose MSI works — exactly what qemu-microvm does.
+
+VERIFIED: (a) kvmdev FreeBSD with the DEFAULT blacklist now prints 'attempting to allocate 2 MSI-X
+vectors', 'msi: routing MSI-X IRQ 24/25', vtblk0 131072MB, 'Trying to mount root from ufs:/dev/vtbd0'
+-> login:, vtnet0 up (add net default: gateway 172.30.0.1), 172.30.0.2:22 OPEN. (b) CI
+guest-easy-hypervisor.yml -f recipe=freebsd-minimal PASSED: 'agent (status=0 output=root\nFreeBSD
+15.1-RELEASE amd64)'. debian/arch-i3/netbsd all still pass (no regression).
+
+So BOTH BSDs now work. Remaining: arch deepin/flashback/phosh paint (frame 0.0/0.2).
