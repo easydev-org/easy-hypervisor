@@ -45,7 +45,6 @@ struct Recorder {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<RecResult>>,
     path: String,
-    fps: u32,
     started: Instant,
 }
 
@@ -554,45 +553,38 @@ fn share_respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std:
 /// Start recording the VNC framebuffer to `path` (an H.264 MP4) at `fps`. Returns immediately; the
 /// sampling thread runs until `stop_recording` sets its flag. If a recording is already running it is
 /// stopped first (one recording at a time, like the reference daemon).
+///
+/// IT DOES NOT TOUCH THE VNC HERE. The walk calls this right after `launch`, before easy-hypervisor's
+/// VNC server is necessarily listening; grabbing a frame now would fail the whole recording on a race.
+/// The thread instead retries its first grab until the VNC answers and takes its geometry from that
+/// first frame.
 fn start_recording(d: &Daemon, path: &str, fps: u32) -> Result<(), String> {
     // Finish any previous recording before starting a new one.
     let _ = stop_recording(d);
-    // Confirm there is a VM to record, and grab one frame up front to get the geometry the encoder
-    // needs (and to fail fast with a clear error if the VNC is not answering).
-    let (w, h, _) = grab_rgb(d).map_err(|e| format!("cannot read a frame to record: {e}"))?;
-    if w == 0 || h == 0 {
-        return Err("the framebuffer reported a zero size".into());
-    }
-    // H.264 4:2:0 needs even dimensions; the guest draws 1024x768 but be defensive.
-    let ew = (w & !1).max(2);
-    let eh = (h & !1).max(2);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let path_owned = path.to_string();
-    let stop_thread = stop.clone();
-    // The sampler must call grab_rgb, which needs the Daemon; share it as an Arc. `dispatch` gives us
-    // `&Daemon`, not `Arc<Daemon>`, so hand the thread the fields it needs via a fresh Arc clone of the
-    // VNC port accessor. Simplest: clone the VNC port now (it is stable for the VM's life).
     let vnc_port = {
         let g = d.vm.lock().unwrap();
         g.as_ref().map(|v| v.vnc_port).ok_or("no VM running")?
     };
 
-    let handle = std::thread::spawn(move || record_loop(stop_thread, vnc_port, &path_owned, fps, ew, eh));
+    let stop = Arc::new(AtomicBool::new(false));
+    let path_owned = path.to_string();
+    let stop_thread = stop.clone();
+    let handle = std::thread::spawn(move || record_loop(stop_thread, vnc_port, &path_owned, fps));
 
     *d.recording.lock().unwrap() = Some(Recorder {
         stop,
         handle: Some(handle),
         path: path.to_string(),
-        fps,
         started: Instant::now(),
     });
     Ok(())
 }
 
 /// The recording thread: every `1/fps` seconds grab a frame, encode it, and append to the MP4. Stops
-/// when `stop` is set; finalises the file (write_end) so the moov atom is present.
-fn record_loop(stop: Arc<AtomicBool>, vnc_port: u16, path: &str, fps: u32, w: u32, h: u32) -> RecResult {
+/// when `stop` is set; finalises the file (write_end) so the moov atom is present. Geometry is taken
+/// from the FIRST successfully grabbed frame (the VNC may not be up yet at start time).
+fn record_loop(stop: Arc<AtomicBool>, vnc_port: u16, path: &str, fps: u32) -> RecResult {
     use bytes::Bytes;
     use mp4::{AvcConfig, MediaConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig, TrackType};
     use openh264::encoder::Encoder;
@@ -602,29 +594,34 @@ fn record_loop(stop: Arc<AtomicBool>, vnc_port: u16, path: &str, fps: u32, w: u3
     let interval = Duration::from_micros(1_000_000 / fps as u64);
     let mut frames = 0usize;
 
-    // Accumulate encoded samples, then mux at the end. Frames are collected as (avcc_bytes, is_sync);
-    // writing the MP4 needs the SPS/PPS which we only see in the first (IDR) frame, so we buffer all
-    // frames and mux once on stop. A run is ~1 fps for minutes; at 1024x768 the encoded frames are
-    // small enough that buffering is fine (and matches what a recorder must do to recover a failed run).
-    let mut enc = match Encoder::new() {
-        Ok(e) => e,
-        Err(e) => return RecResult { frames: 0, error: Some(format!("openh264 init: {e}")) },
-    };
+    // Geometry, encoder, and SPS/PPS are resolved from the first frame that comes back.
+    let mut dims: Option<(u32, u32)> = None;
+    let mut enc: Option<Encoder> = None;
     let mut sps: Option<Vec<u8>> = None;
     let mut pps: Option<Vec<u8>> = None;
     let mut samples: Vec<(Vec<u8>, bool)> = Vec::new();
 
+    // The first grab may race the VNC server coming up; give it a generous window before giving up.
+    let start_wait = Instant::now();
     while !stop.load(Ordering::SeqCst) {
         let t0 = Instant::now();
         match grab_rgb_port(vnc_port) {
             Ok((fw, fh, rgb)) => {
-                // The recorder's geometry is fixed (the encoder is initialised for w×h); if the guest
-                // changed size mid-run, scale by nearest-neighbour to fit. Zero-diff frames are still
-                // encoded (H.264 inter-prediction makes them tiny).
-                let (sw, sh) = (fw as usize, fh as usize);
-                let fitted = fit_rgb(&rgb, sw, sh, w as usize, h as usize);
+                if fw == 0 || fh == 0 {
+                    continue;
+                }
+                // First frame fixes the encoder size (even dimensions for 4:2:0). Later frames that
+                // differ are scaled to fit, so a mid-run resolution change cannot corrupt the stream.
+                let (w, h) = *dims.get_or_insert_with(|| ((fw & !1).max(2), (fh & !1).max(2)));
+                if enc.is_none() {
+                    match Encoder::new() {
+                        Ok(e) => enc = Some(e),
+                        Err(e) => return RecResult { frames: 0, error: Some(format!("openh264 init: {e}")) },
+                    }
+                }
+                let fitted = fit_rgb(&rgb, fw as usize, fh as usize, w as usize, h as usize);
                 let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&fitted, (w as usize, h as usize)));
-                match enc.encode(&yuv) {
+                match enc.as_mut().unwrap().encode(&yuv) {
                     Ok(bs) => {
                         let mut avcc = Vec::new();
                         let mut has_idr = false;
@@ -655,9 +652,16 @@ fn record_loop(stop: Arc<AtomicBool>, vnc_port: u16, path: &str, fps: u32, w: u3
                 }
             }
             Err(e) => {
-                // The VM may have shut down mid-recording; stop cleanly rather than spin.
-                eprintln!("easyvm-daemon: recording grab error (stopping): {e}");
-                break;
+                // Before the first frame, keep retrying (VNC may still be coming up). After it, a grab
+                // failure means the VM went away — stop cleanly rather than spin.
+                if frames == 0 {
+                    if start_wait.elapsed() > Duration::from_secs(60) {
+                        return RecResult { frames: 0, error: Some(format!("no frame within 60s: {e}")) };
+                    }
+                } else {
+                    eprintln!("easyvm-daemon: recording grab error (stopping): {e}");
+                    break;
+                }
             }
         }
         // Sleep the rest of the interval; keep the cadence even if a grab took a while.
@@ -667,7 +671,11 @@ fn record_loop(stop: Arc<AtomicBool>, vnc_port: u16, path: &str, fps: u32, w: u3
         }
     }
 
-    // Mux. If we never saw SPS/PPS (zero frames, or no IDR), there is nothing playable to write.
+    let (w, h) = match dims {
+        Some(d) => d,
+        None => return RecResult { frames, error: Some("no frames were captured".into()) },
+    };
+    // Mux. If we never saw SPS/PPS (no IDR), there is nothing playable to write.
     let (sps, pps) = match (sps, pps) {
         (Some(s), Some(p)) => (s, p),
         _ => {
