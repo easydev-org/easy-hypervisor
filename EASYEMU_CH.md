@@ -214,3 +214,26 @@ FAIL (3): deepin (0.0), flashback (0.0), phosh (0.2) — all recent install-stag
   this is a VMM difference, not a DE bug. deepin=`startdde`, flashback=`gnome-flashback-metacity`,
   phosh=Wayland; Xorg runs and attaches input but the DE shell does not paint on easy-hypervisor's
   virtio-gpu. Under investigation (the passing X11 DEs share a simpler paint path).
+
+## One binary: easy-hypervisor now owns `serve` (easyvm-daemon merged in) (2026-12-06)
+
+The pipeline used a separate `easyvm-daemon` binary for its control plane. It is merged INTO the
+easy-hypervisor binary as the `serve` subcommand, so the pipeline ships/drives ONE executable:
+
+    easy-hypervisor serve --config <toml> [--listen <addr>] [--agent-listen <addr>]   # control plane
+    easy-hypervisor <vm flags...>                                                     # the VMM
+
+- The daemon module (`easy-hypervisor/src/daemon/`): /api/command + /api/screen.png + MP4 recording
+  (openh264+mp4) + reverse easyvm-agent (prost; proto vendored via build.rs) + the <work>/shared server.
+- The VM child is the SAME binary re-invoked with VM flags — no second executable anywhere.
+- main() routes on `args[1] == "serve"` before clap; the plain invocation is the VMM as before.
+- `easyvm-daemon` crate removed from the workspace; build.yml builds only easy-hypervisor.
+
+Verified on kvmdev: `easy-hypervisor serve --config … --listen 18123` booted the guest to login,
+/api/state=running, /api/screen.png=200 (1024x768 PNG), reverse agent connected+pinged; `--version`
+still v56.0.0.
+
+Verified in CI (guest-easy-hypervisor.yml, now `EASYEMU_BIN=EASY_HYPERVISOR_BIN=/usr/local/bin/easy-hypervisor`):
+  arch-i3  PASS  screen mean 98.1 spread 52.7, recording 30 frames/30s
+  nixos    PASS  agent status=0 ('root\nLinux 7.3.7 x86_64')
+(the driver's `<bin> serve --config` is now `easy-hypervisor serve`; the VM child self-spawns.)
