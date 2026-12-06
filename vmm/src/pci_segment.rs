@@ -490,6 +490,15 @@ impl Aml for PciOscMethod {
         uuid_buf.extend(uuid_d2.to_le_bytes());
         uuid_buf.extend(uuid_d3.to_le_bytes());
         uuid_buf.extend(uuid_d4);
+        // _OSC returns a 12-byte buffer: [capabilities, control, status]. FreeBSD's ACPI PCI bus
+        // reads the CONTROL dword (bytes 4..8) to decide whether MSI/MSI-X is granted; echoing only
+        // the guest's Arg3 (control=0) reads as "granted nothing" and makes pci_alloc_msix fail.
+        // Grant the standard PCI host-bridge feature set (PCIe, SHPC, PCIe hotplug/AER) with status=0
+        // (no errors) when the UUID matches. caps=control=0x1f, status=0.
+        let mut good = vec![0u8; 12];
+        good[0] = 0x1f; // capabilities dword
+        good[4] = 0x1f; // control dword = grant them
+        // status dword (8..12) stays 0 = all capabilities successfully controlled.
         aml::Method::new(
             "_OSC".into(),
             4,
@@ -497,10 +506,9 @@ impl Aml for PciOscMethod {
             vec![
                 &aml::If::new(
                     &aml::Equal::new(&aml::Arg(0), &aml::BufferData::new(uuid_buf)),
-                    vec![&aml::Return::new(&aml::Arg(3))],
+                    vec![&aml::Return::new(&aml::BufferData::new(good))],
                 ),
-                // Not our UUID: return a 4-byte zero buffer (no capabilities).
-                &aml::Return::new(&aml::BufferData::new(vec![0, 0, 0, 0])),
+                &aml::Return::new(&aml::BufferData::new(vec![0u8; 12])),
             ],
         )
         .to_aml_bytes(sink);
