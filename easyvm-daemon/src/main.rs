@@ -600,8 +600,8 @@ fn write_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(tag);
     out.extend_from_slice(data);
-    let mut crc = crc32(&[tag.as_slice(), data].concat());
-    crc ^= 0xffff_ffff;
+    // crc32() already applies the final XOR (standard CRC-32); do NOT invert again here.
+    let crc = crc32(&[tag.as_slice(), data].concat());
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
