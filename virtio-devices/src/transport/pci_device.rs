@@ -288,20 +288,33 @@ const DEVICE_CONFIG_BAR_OFFSET: u64 = next_bar_addr(ISR_CONFIG_BAR_OFFSET, ISR_C
 const DEVICE_CONFIG_SIZE: u64 = 0x1000;
 const NOTIFICATION_BAR_OFFSET: u64 = next_bar_addr(DEVICE_CONFIG_BAR_OFFSET, DEVICE_CONFIG_SIZE);
 const NOTIFICATION_SIZE: u64 = MAX_QUEUES as u64 * NOTIFY_OFF_MULTIPLIER as u64;
-const MSIX_TABLE_BAR_OFFSET: u64 = next_bar_addr(NOTIFICATION_BAR_OFFSET, NOTIFICATION_SIZE);
 
-// The size is 256KiB because the table can hold up to 2048 entries, with each
-// entry being 128 bits (4 DWORDS).
-const MSIX_TABLE_SIZE: u64 = 0x40000;
-const MSIX_PBA_BAR_OFFSET: u64 = next_bar_addr(MSIX_TABLE_BAR_OFFSET, MSIX_TABLE_SIZE);
-// The size is 2KiB because the Pending Bit Array has one bit per vector and it
-// can support up to 2048 vectors.
-const MSIX_PBA_SIZE: u64 = 0x800;
-// The BAR size must be a power of 2.
-const CAPABILITY_BAR_SIZE: u64 = (MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE).next_power_of_two();
+// = MSI-X TABLE + PBA LIVE IN THEIR OWN BAR (qemu's modern virtio-pci layout) ===========
+//
+// CH used to pack common/isr/device/notify AND the MSI-X table+PBA into ONE 512 KiB config BAR0,
+// with the table at offset 0x8000. FreeBSD's virtio_pci (which has NO INTx fallback — it can only
+// use MSI-X) then failed with `virtio_pci0: Unable to map MSIX table`, so its virtio-blk/net never
+// got interrupts and root could not mount (MEASURED on easy-hypervisor). qemu puts the MSI-X table in
+// its OWN small BAR, which is what FreeBSD's virtio_pci expects. So give the table+PBA a dedicated
+// MMIO BAR (BAR index 1), a page in size, table at 0 and PBA at 0x1000 (both 8-byte aligned as the
+// MSI-X cap requires). Linux and NetBSD follow the MSI-X capability's BIR, so moving the table to a
+// new BAR is transparent to them.
+const MSIX_TABLE_BAR_OFFSET: u64 = 0x0000;
+// The MSI-X table takes 16 bytes per entry; CH sizes it for the max vector count it can advertise.
+const MSIX_TABLE_SIZE: u64 = 0x1000;
+const MSIX_PBA_BAR_OFFSET: u64 = 0x1000; // next page, PBA is 1 bit/vector
+const MSIX_PBA_SIZE: u64 = 0x1000;
+// The dedicated MSI-X BAR is one power-of-two page holding both the table and the PBA.
+const MSIX_BAR_SIZE: u64 = MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE;
+// The config BAR carries only common/isr/device/notify now (no MSI-X).
+const CAPABILITY_BAR_SIZE: u64 = (NOTIFICATION_BAR_OFFSET + NOTIFICATION_SIZE).next_power_of_two();
 // Align larger than natural alignment to work around Windows driver issues
 const VIRTIO_PCI_BAR_ALIGN: u64 = 0x80_0000;
 pub const VIRTIO_CONFIG_BAR_INDEX: usize = 0;
+// MSI-X BAR index 3: BAR0/1 are the config BAR (a 64-bit config BAR occupies indices 0 AND 1 for
+// net/etc.), index 2 is the shared-memory BAR. 3 is always free, so the dedicated MSI-X BAR never
+// collides with a 64-bit config BAR.
+const VIRTIO_MSIX_BAR_INDEX: usize = 3;
 pub const VIRTIO_SHM_BAR_INDEX: usize = 2;
 
 const NOTIFY_OFF_MULTIPLIER: u32 = 4; // A dword per notification address.
@@ -780,10 +793,10 @@ impl VirtioPciDevice {
         self.cap_pci_cfg_info.cap = configuration_cap;
 
         let msix_cap = MsixCap::new(
-            VIRTIO_CONFIG_BAR_INDEX as u8,
+            VIRTIO_MSIX_BAR_INDEX as u8,
             self.msix_num,
             MSIX_TABLE_BAR_OFFSET as u32,
-            VIRTIO_CONFIG_BAR_INDEX as u8,
+            VIRTIO_MSIX_BAR_INDEX as u8,
             MSIX_PBA_BAR_OFFSET as u32,
         );
         self.configuration
@@ -1156,6 +1169,34 @@ impl PciDevice for VirtioPciDevice {
 
         bars.push(bar);
 
+        // = DEDICATED MSI-X BAR (BAR1): table + PBA, so FreeBSD's virtio_pci can map MSI-X =====
+        //
+        // A small MMIO BAR holding the MSI-X table (offset 0) and PBA (offset 0x1000). The MSI-X
+        // capability above points its BIR at this BAR. Linux/NetBSD read the BIR and follow it; they
+        // are unaffected by the move. Allocated at natural alignment (its own size).
+        let (msix_bar_addr, msix_region_type) = if use_64bit_bar {
+            let addr = mmio64_allocator
+                .allocate(None, MSIX_BAR_SIZE, Some(MSIX_BAR_SIZE))
+                .ok_or(PciDeviceError::IoAllocationFailed(MSIX_BAR_SIZE))?;
+            (addr, PciBarRegionType::Memory64BitRegion)
+        } else {
+            let addr = mmio32_allocator
+                .allocate(None, MSIX_BAR_SIZE, Some(MSIX_BAR_SIZE))
+                .ok_or(PciDeviceError::IoAllocationFailed(MSIX_BAR_SIZE))?;
+            (addr, PciBarRegionType::Memory32BitRegion)
+        };
+        let msix_bar = PciBarConfiguration::default()
+            .set_index(VIRTIO_MSIX_BAR_INDEX)
+            .set_address(msix_bar_addr.raw_value())
+            .set_size(MSIX_BAR_SIZE)
+            .set_region_type(msix_region_type);
+        if !restoring {
+            self.configuration.add_pci_bar(&msix_bar).map_err(|e| {
+                PciDeviceError::IoRegistrationFailed(msix_bar_addr.raw_value(), e)
+            })?;
+        }
+        bars.push(msix_bar);
+
         // Allocate a dedicated BAR if there are some shared memory regions.
         if let Some(shm_list) = device.get_shm_regions() {
             let mapping = shm_list.mapping.lock().unwrap();
@@ -1263,6 +1304,27 @@ impl PciDevice for VirtioPciDevice {
     }
 
     fn read_bar(&mut self, bar_idx: usize, offset: u64, data: &mut [u8]) {
+        // The MSI-X table + PBA live in their own BAR (BAR1); a read there is relative to that BAR.
+        if bar_idx == VIRTIO_MSIX_BAR_INDEX {
+            match offset {
+                o if (MSIX_TABLE_BAR_OFFSET..MSIX_TABLE_BAR_OFFSET + MSIX_TABLE_SIZE)
+                    .contains(&o) =>
+                {
+                    self.msix_config
+                        .lock()
+                        .unwrap()
+                        .read_table(o - MSIX_TABLE_BAR_OFFSET, data);
+                }
+                o if (MSIX_PBA_BAR_OFFSET..MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE).contains(&o) => {
+                    self.msix_config
+                        .lock()
+                        .unwrap()
+                        .read_pba(o - MSIX_PBA_BAR_OFFSET, data);
+                }
+                _ => (),
+            }
+            return;
+        }
         if bar_idx != VIRTIO_CONFIG_BAR_INDEX {
             return;
         }
@@ -1289,23 +1351,32 @@ impl PciDevice for VirtioPciDevice {
             {
                 // Handled with ioeventfds.
             }
-            o if (MSIX_TABLE_BAR_OFFSET..MSIX_TABLE_BAR_OFFSET + MSIX_TABLE_SIZE).contains(&o) => {
-                self.msix_config
-                    .lock()
-                    .unwrap()
-                    .read_table(o - MSIX_TABLE_BAR_OFFSET, data);
-            }
-            o if (MSIX_PBA_BAR_OFFSET..MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE).contains(&o) => {
-                self.msix_config
-                    .lock()
-                    .unwrap()
-                    .read_pba(o - MSIX_PBA_BAR_OFFSET, data);
-            }
             _ => (),
         }
     }
 
     fn write_bar(&mut self, bar_idx: usize, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
+        // The MSI-X table + PBA live in their own BAR (BAR1); a write there is relative to that BAR.
+        if bar_idx == VIRTIO_MSIX_BAR_INDEX {
+            match offset {
+                o if (MSIX_TABLE_BAR_OFFSET..MSIX_TABLE_BAR_OFFSET + MSIX_TABLE_SIZE)
+                    .contains(&o) =>
+                {
+                    self.msix_config
+                        .lock()
+                        .unwrap()
+                        .write_table(o - MSIX_TABLE_BAR_OFFSET, data);
+                }
+                o if (MSIX_PBA_BAR_OFFSET..MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE).contains(&o) => {
+                    self.msix_config
+                        .lock()
+                        .unwrap()
+                        .write_pba(o - MSIX_PBA_BAR_OFFSET, data);
+                }
+                _ => (),
+            }
+            return None;
+        }
         if bar_idx != VIRTIO_CONFIG_BAR_INDEX {
             return None;
         }
@@ -1351,18 +1422,6 @@ impl PciDevice for VirtioPciDevice {
                 } else {
                     debug!("Notification BAR write matched no queue: offset = 0x{o:x}");
                 }
-            }
-            o if (MSIX_TABLE_BAR_OFFSET..MSIX_TABLE_BAR_OFFSET + MSIX_TABLE_SIZE).contains(&o) => {
-                self.msix_config
-                    .lock()
-                    .unwrap()
-                    .write_table(o - MSIX_TABLE_BAR_OFFSET, data);
-            }
-            o if (MSIX_PBA_BAR_OFFSET..MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE).contains(&o) => {
-                self.msix_config
-                    .lock()
-                    .unwrap()
-                    .write_pba(o - MSIX_PBA_BAR_OFFSET, data);
             }
             _ => (),
         }
