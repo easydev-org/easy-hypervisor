@@ -463,3 +463,22 @@ These two VMM<->BSD-virtio-driver data/interrupt-path incompatibilities are the 
 blocker for BSD. Each needs dedicated driver-level work (compare vioif's virtqueue kick/used-ring
 against Linux's; and FreeBSD's pci_alloc_msix against what ACPI MSI support it requires) with a
 reliable serial and ~30-min kernel-rebuild iteration cycles.
+
+## NetBSD NOW PASSES on easy-hypervisor (queue-preservation fix) (2026-12-06)
+
+ROOT CAUSE of NetBSD vioif TX=0: vioif does full init -> DRIVER_OK -> write status=0 (reset) -> rewrite
+DRIVER_OK WITHOUT re-programming queues. CH snapshotted queue addresses/ready at activate() and
+`Queue::reset()` on the reset wiped that, so the keepalive DRIVER_OK left any_queue_ready=false ->
+needs_activation()=false -> the NIC was never re-activated (tap RX/TX 0, no DHCP, agent i/o timeout).
+qemu reads queue regs at use time so vioif works there.
+
+FIX (virtio-devices/src/transport/pci_device.rs): on the driver reset, do NOT reset the queues' addr/
+size/ready (nor renegotiate features). The follow-up DRIVER_OK then re-activates against the still-valid
+rings.
+
+VERIFIED: kvmdev NetBSD tap RX 2248B/26pkts TX 2204B/24pkts + dnsmasq 'DHCPACK 172.30.0.2'; debug log
+shows the re-init '0xf needs activation -> activated'. CI guest-easy-hypervisor.yml -f recipe=netbsd-minimal
+PASSED: 'agent (status=0 output=root\nNetBSD 11.1 amd64)' + 'microvm: booted, reached its console, and
+stopped'. Linux/other targets unaffected.
+
+Remaining: FreeBSD (pci_alloc_msix on ACPI PCI still fails) and arch deepin/flashback/phosh paint.
