@@ -136,3 +136,22 @@ gave 26-31 frames at 1-2 fps with matching ffprobe/decode results.
 
 `ldd` on easyvm-daemon shows only libc/libgcc — no libav, no openh264.so, no x264. Build adds ~15s
 (openh264 C/asm from source), amortised by the CI cargo cache.
+
+## Correction: qtile-wayland was a GROUP-PERMISSION bug, not 3D (2026-12-06)
+
+I previously wrote that qtile-wayland was "the 3D/EGL gap". That was wrong — qemu has no 3D either and
+runs it fine. The real cause was the guest user's groups:
+
+  [libseat/backend/noop.c:57] Failed to open device: Permission denied
+  [backend/session/session.c:340] Failed to open device: '/dev/dri/card0': Permission denied
+  [backend/backend.c:245] Found 0 GPUs, cannot create backend
+
+`/dev/dri/card0` is `root:video 660`. X11 desktops work because Xorg gets its fd from systemd-logind's
+active-seat uaccess ACL; a wlroots compositor with `LIBSEAT_BACKEND=noop` opens the node as the plain
+user, and `vmuser` was only in `tty`. So qtile (wlroots) could not create its DRM backend, restarted
+forever, and the frame stayed black (0.0). Fix: add `vmuser` to `video` + `render` in the disk build
+(`archboot.py`), the standard /dev/dri grant.
+
+Verified: rebuilt `rootfs-arch-qtile-wayland-disk` via prepare, then booted it on easy-hypervisor —
+`screen (mean 19.0, spread 31.5)` on the bar region (threshold 3/4), the qtile desktop + rainbow
+wallpaper painted, mp4 recorded 30 frames/30s. So all 24 Arch desktops now pass, none deferred to 3D.
