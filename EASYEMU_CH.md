@@ -367,3 +367,12 @@ NetBSD: with serve now creating the bridge+tap+dnsmasq, the guest still does not
 disk denies dhcpcd and relies on the static ifconfig_vioif0, which does not take on CH's PCI vioif0
 (works on qemu MMIO). Next: let the NetBSD disk use DHCP (we now have a working dnsmasq) or fix the
 static apply.
+
+## NetBSD DHCP iteration (2026-12-06)
+
+NetBSD disk was static-IP + denyinterfaces; on CH's PCI vioif0 the static `ifconfig` did not take (it
+did on qemu MMIO), leaving the guest addressless. Moved to DHCP: the daemon's dnsmasq leases exactly
+172.30.0.2 to the NIC MAC. First attempt used `ifconfig_vioif0="DHCP"` — INVALID (rc runs
+`ifconfig vioif0 DHCP` → 'usage: ifconfig ...'), so vioif0 never came up for dhcpcd. Fixed to
+`dhcpcd=YES` with NO ifconfig_vioif0 line (dhcpcd brings the NIC up and takes the lease). Rebuilding
+the disk to verify.
