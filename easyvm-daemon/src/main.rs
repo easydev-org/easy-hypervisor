@@ -184,6 +184,33 @@ fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
     }
     let disk = disk.ok_or("config has no [[disks]] path")?;
 
+    // [net] tap=..., mac=... (the harness creates the tap on a bridge with 172.30.0.1/24)
+    let mut tap = None;
+    let mut mac = None;
+    let mut in_net = false;
+    for l in text.lines() {
+        let t = l.trim();
+        if t == "[net]" {
+            in_net = true;
+            continue;
+        }
+        if t.starts_with('[') {
+            in_net = false;
+        }
+        if in_net {
+            if let Some(v) = t.strip_prefix("tap") {
+                if let Some(v) = v.trim_start().strip_prefix('=') {
+                    tap = Some(v.trim().trim_matches('"').to_string());
+                }
+            }
+            if let Some(v) = t.strip_prefix("mac") {
+                if let Some(v) = v.trim_start().strip_prefix('=') {
+                    mac = Some(v.trim().trim_matches('"').to_string());
+                }
+            }
+        }
+    }
+
     let vnc_port = free_port()?;
     let mut cmd = Command::new(&d.easy_hypervisor);
     cmd.arg("--kernel").arg(&kernel);
@@ -197,6 +224,13 @@ fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
     cmd.arg("--vnc").arg(format!("127.0.0.1:{vnc_port}"));
     cmd.arg("--serial").arg(format!("file={serial}"));
     cmd.arg("--console").arg("off");
+    if let Some(t) = tap {
+        let mut netspec = format!("tap={t}");
+        if let Some(m) = mac {
+            netspec.push_str(&format!(",mac={m}"));
+        }
+        cmd.arg("--net").arg(netspec);
+    }
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::from(
@@ -220,6 +254,8 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     let mut disk = None;
     let mut mem = 1024u32;
     let mut cpus = 1u32;
+    let mut tap: Option<String> = None;
+    let mut mac: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -253,6 +289,24 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
                 }
                 i += 2;
             }
+            "-netdev" => {
+                if let Some(spec) = nx.as_deref() {
+                    if let Some(f) = spec.split(',').find_map(|kv| kv.strip_prefix("ifname=")) {
+                        tap = Some(f.to_string());
+                    }
+                }
+                i += 2;
+            }
+            "-device" => {
+                if let Some(spec) = nx.as_deref() {
+                    if spec.contains("virtio-net") {
+                        if let Some(m) = spec.split(',').find_map(|kv| kv.strip_prefix("mac=")) {
+                            mac = Some(m.to_string());
+                        }
+                    }
+                }
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -273,6 +327,13 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     cmd.arg("--vnc").arg(format!("127.0.0.1:{vnc_port}"));
     cmd.arg("--serial").arg("file=/tmp/easyvm-daemon-console.log");
     cmd.arg("--console").arg("off");
+    if let Some(t) = &tap {
+        let mut netspec = format!("tap={t}");
+        if let Some(m) = &mac {
+            netspec.push_str(&format!(",mac={m}"));
+        }
+        cmd.arg("--net").arg(netspec);
+    }
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::from(
