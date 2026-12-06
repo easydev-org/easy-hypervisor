@@ -210,10 +210,13 @@ fn agent_cmd(d: &Daemon, v: &Value) -> String {
             Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e.to_string())),
         },
         "/info" => match sess.info() {
-            Ok(i) => format!(
-                "{{\"ok\":true,\"status\":200,\"output\":{}}}",
-                json!(format!("{{\"version\":\"{}\",\"protocol\":{},\"os\":\"{}\",\"arch\":\"{}\",\"privileged\":{}}}",
-                    i.version, i.protocol, i.os, i.arch, i.privileged))),
+            Ok(i) => {
+                let ops: Vec<String> = i.ops.iter().map(|o| format!("\"{}\"", o.replace('"', "\\\""))).collect();
+                format!(
+                    "{{\"ok\":true,\"status\":200,\"output\":{}}}",
+                    json!(format!("{{\"version\":\"{}\",\"protocol\":{},\"os\":\"{}\",\"arch\":\"{}\",\"privileged\":{},\"ops\":[{}]}}",
+                        i.version, i.protocol, i.os, i.arch, i.privileged, ops.join(","))))
+            }
             Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e.to_string())),
         },
         "/exec" => {
@@ -327,6 +330,16 @@ fn dispatch(d: &Daemon, v: &Value) -> String {
     }
 }
 
+/// Remove a `pci=off` token from a kernel cmdline (Cloud Hypervisor needs PCI on; qemu-microvm recipes
+/// set `pci=off` for their MMIO virtio). Other `pci=…` arguments are left untouched.
+fn strip_pci_off(cmdline: &str) -> String {
+    cmdline
+        .split_whitespace()
+        .filter(|t| *t != "pci=off")
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn toml_scalar(text: &str, key: &str) -> Option<String> {
     for l in text.lines() {
         let l = l.trim();
@@ -362,6 +375,14 @@ fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
     };
     let kernel = resolve(&toml_scalar(&text, "kernel").ok_or("config has no kernel")?);
     let cmdline = toml_scalar(&text, "cmdline").unwrap_or_default();
+    // = qemu-microvm's `pci=off` IS WRONG FOR CLOUD HYPERVISOR =========================
+    //
+    // The Linux/BSD recipes boot qemu's `-machine microvm`, which puts virtio on the MMIO bus, so they
+    // pass `pci=off` (e.g. nixos: `... pci=off`). Cloud Hypervisor has NO virtio-MMIO transport — every
+    // virtio device is PCI — so with `pci=off` the kernel never enumerates the PCI disk and panics
+    // `VFS: Unable to mount root fs on unknown-block(0,0)` (MEASURED on nixos). Strip it: on this VMM
+    // PCI must stay on. The recipe keeps `pci=off` for easyemu; the translation lives here.
+    let cmdline = strip_pci_off(&cmdline);
     let mem = toml_scalar(&text, "memory_mib").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1024);
     let cpus = toml_scalar(&text, "vcpus").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
     let serial = resolve(&toml_scalar(&text, "serial_log").unwrap_or_else(|| "console.log".into()));
