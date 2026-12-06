@@ -416,3 +416,28 @@ block fails where NetBSD's succeeds. This is per-BSD-virtio-driver incompatibili
 delivery (MSI-X table/PBA semantics or per-vector routing each BSD driver reads differently), which
 needs driver-specific work against each BSD's virtio source with a live debug loop — not a config fix.
 The Linux virtio drivers (9 minimals + 23 desktops) are all fine on the same device.
+
+## Interactive BSD serial WORKS + NetBSD in-guest diagnosis (2026-12-06)
+
+The requested debug unlock: `easy-hypervisor --serial socket=<path>` binds a UnixListener and accepts a
+client; a Python client connects, and root logs in (`vmpass`). NOTE: the first byte after a newline is
+dropped by this serial path — prepend a space to every command. (Earlier `--serial pty` gave 0 bytes and
+`socket` without a real bind failed; `socket=<path>` with a client connect is the working form.)
+
+In-guest findings (NetBSD, root shell), all measured:
+  /sbin/ifconfig vioif0:
+     flags=0x8b43<UP,BROADCAST,RUNNING,PROMISC,...,MULTICAST> ... status: active
+     inet 172.30.0.2/24  + inet 169.254.100.123/16 (link-local)
+  /sbin/ping 172.30.0.1:  "ping: sendto: Host is down"   <- frames do not reach the gateway
+  /bin/ps aux | grep agent: (EMPTY)                     <- the easyvm-agent is NOT running
+  /etc/rc.d/local exists, rc=0; rc.conf has rc_local=YES and rc.local has the agent start line.
+
+So two independent NetBSD problems (NOT one):
+  1. The easyvm-agent does not start (rc.local is present+enabled but the agent process is absent; the
+     injected /usr/local/bin/easyvm-agent binary is not in the first 60 MiB of the FFS either — the
+     inject may not have landed, or rc.local is not actually executed by this base's rc).
+  2. vioif0 sends nothing usable (ping -> EHOSTDOWN even with UP/active/172.30.0.2): a CH-virtio-net <->
+     NetBSD-vioif data-path issue (tap TX stays 0). dhcpcd did log "vioif0: DHCP lease expired", so some
+     early traffic happened, but steady-state TX does not reach the tap.
+FreeBSD remains: MSI-X alloc fails even with _OSC + ACPI MADT + dedicated MSI-X BAR ('exhausted all
+interrupt allocation attempts', vtblk0 attach 6) — pci_alloc_msix on the ACPI PCI bus still fails.
