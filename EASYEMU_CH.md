@@ -326,3 +326,18 @@ Tally against the objective ("easyvm-microvm driven entirely by easy-hypervisor,
     rc/network-ordering issue on the disk; CH virtio-net MSI-X works for block/net, entropy dev fails).
   FreeBSD: PCI enumerates; virtio_pci MSI-X 'Unable to map MSIX table' (FreeBSD has no INTx fallback);
     needs the CH MSI-X BAR layout reworked (separate small MSI-X BAR) or guest-kernel change.
+
+## Dedicated MSI-X BAR committed + regression-tested (2026-12-06)
+
+virtio-pci now puts the MSI-X table+PBA in their OWN MMIO BAR (index 3), qemu-style, instead of packing
+them into the 512 KiB config BAR0. Verified:
+  - FreeBSD: previously 'virtio_pci0: Unable to map MSIX table' (no INTx fallback -> dead). Now the two
+    BARs map (`mem ...,0x...`) and the table-mapping error is GONE; it advances to 'exhausted all
+    interrupt allocation attempts' (MSI-X table maps, but the guest still cannot allocate the vectors —
+    a remaining FreeBSD PCI/MSI-X enumeration detail).
+  - NetBSD (no regression): virtio0/1 'config interrupting at msix0/1', root ffs, login.
+  - Linux (no regression): boots to login, reverse agent connected+pinged.
+  - CI (arch-i3 screen mean 97.9, nixos agent status=0) PASS through the merged easy-hypervisor serve.
+
+Remaining on the goal: FreeBSD MSI-X vector-allocation (one more PCI/MSI-X detail), NetBSD disk network
+(172.30.0.2 not applied at boot), and 3 arch DEs (deepin/flashback/phosh paint) — all guest/kernel-layer.
