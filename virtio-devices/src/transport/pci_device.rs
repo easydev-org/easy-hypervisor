@@ -1381,6 +1381,7 @@ impl PciDevice for VirtioPciDevice {
             return None;
         }
         let initial_ready = self.is_driver_ready();
+        let initial_status = self.common_config.driver_status.load(Ordering::SeqCst);
         match offset {
             o if o < COMMON_CONFIG_BAR_OFFSET + COMMON_CONFIG_SIZE => {
                 self.common_config
@@ -1427,6 +1428,16 @@ impl PciDevice for VirtioPciDevice {
         }
 
         // Try and activate the device if the driver status has changed (from unready to ready)
+        if self.common_config.driver_status.load(Ordering::SeqCst) != initial_status {
+            debug!(
+                "{}: device_status write -> {:#x} (activated={} any_queue_ready={} driver_ready={})",
+                self.id,
+                self.common_config.driver_status.load(Ordering::SeqCst),
+                self.device_activated.load(Ordering::SeqCst),
+                self.queues.iter().any(|q| q.ready()),
+                self.is_driver_ready()
+            );
+        }
         if !initial_ready && self.needs_activation() {
             let barrier = Arc::new(Barrier::new(2));
             let activator = self.prepare_activator(Some(Arc::clone(&barrier)), false);
@@ -1448,10 +1459,21 @@ impl PciDevice for VirtioPciDevice {
                 device.reset();
             }
 
-            // Reset queue readiness, the common configuration and ISR status
-            self.queues.iter_mut().for_each(Queue::reset);
-            self.common_config.reset();
-            self.interrupt_status.store(0, Ordering::Release);
+            // = PRESERVE THE QUEUE PROGRAMMING ACROSS THIS RESET ==========================
+            //
+            // NetBSD's vioif does: full init -> DRIVER_OK (activate) -> write status=0 (reset)
+            // -> rewrite ACK|DRIVER|FEATURES_OK|DRIVER_OK WITHOUT re-programming queue addresses
+            // (it assumes the rings it already set up remain valid). CH snapshots the queue
+            // addresses/ready into `Queue` objects at activate() time (qemu instead reads them from
+            // the guest at use time, which is why vioif works on qemu). If we `Queue::reset()` here
+            // the snapshot is wiped -> any_queue_ready=false -> CH refuses to re-activate and vioif's
+            // keepalive DRIVER_OK leaves the NIC dead (MEASURED: net1 re-reaches 0xf with
+            // any_queue_ready=false, then no TX forever; netstat Opkts 0, agent i/o timeout).
+            //
+            // So on reset keep the queue configuration (addresses/size/ready) so the follow-up
+            // DRIVER_OK re-activates against the still-valid rings. We still mark the device
+            // not-activated and let the device's own reset() run. (common_config is NOT fully reset
+            // either: vioif does not renegotiate features after this reset, it only rewrites status.)
         }
 
         None
