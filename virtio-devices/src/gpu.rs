@@ -60,8 +60,12 @@ const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 const CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
 const CMD_GET_EDID: u32 = 0x010a;
+const CMD_GET_CAPSET: u32 = 0x0109;
 const CMD_GET_CAPSET_INFO: u32 = 0x0108;
-const CMD_RESOURCE_UNREF: u32 = 0x0109;
+// RESOURCE_UNREF is 0x0102 (virtio-gpu spec, linux/virtio_gpu.h VIRTIO_GPU_CMD_RESOURCE_UNREF).
+// It was incorrectly 0x0109 (which is GET_CAPSET), so every unref answered ERR_UNSPEC — that is the
+// `command 0x102` ERROR in dmesg on every X server start.
+const CMD_RESOURCE_UNREF: u32 = 0x0102;
 
 // response types
 const RESP_OK_NODATA: u32 = 0x1100;

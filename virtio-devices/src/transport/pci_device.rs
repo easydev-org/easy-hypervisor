@@ -243,6 +243,21 @@ impl PciSubclass for PciVirtioSubclass {
     }
 }
 
+/// Subclasses of the DisplayController class (0x03). virtio-gpu is a VGA-compatible display
+/// controller (0x0300), which is what qemu reports and what Xorg's DRM/modeset path requires to
+/// acquire DRM master. Reporting PciClassCode::Other (0xff) made Xorg answer
+/// `drmSetMaster failed: Permission denied` / `AddScreen/ScreenInit failed` on every start.
+#[derive(Copy, Clone)]
+pub(super) enum PciDisplaySubclass {
+    VgaController = 0x00,
+}
+
+impl PciSubclass for PciDisplaySubclass {
+    fn get_register_value(&self) -> u8 {
+        *self as u8
+    }
+}
+
 /// Max number of virtio queues Cloud Hypervisor supports.
 /// This is set by the current size of the notification BAR.
 const MAX_QUEUES: u16 = 0x400;
@@ -507,6 +522,10 @@ impl VirtioPciDevice {
             VirtioDeviceType::Block => (
                 PciClassCode::MassStorage,
                 &PciMassStorageSubclass::MassStorage as &dyn PciSubclass,
+            ),
+            VirtioDeviceType::Gpu => (
+                PciClassCode::DisplayController,
+                &PciDisplaySubclass::VgaController as &dyn PciSubclass,
             ),
             _ => (
                 PciClassCode::Other,
