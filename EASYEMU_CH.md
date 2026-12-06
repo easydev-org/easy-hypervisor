@@ -309,3 +309,20 @@ LIKELY FIX (untested): give the MSI-X table/PBA their OWN small BAR (as qemu's v
 table in a separate BAR at a small offset), or shrink MAX_QUEUES-driven sizes so the config BAR is small
 and page-aligned, matching what FreeBSD's virtio_pci expects. This is a focused VMM PCI-layout change in
 pci_device.rs; it does not affect Linux/NetBSD (they already map the current layout).
+
+## Final re-verification through the merged binary (2026-12-06, run after all changes)
+
+guest-easy-hypervisor.yml with EASYEMU_BIN=EASY_HYPERVISOR_BIN=/usr/local/bin/easy-hypervisor
+(i.e. `easy-hypervisor serve` is the whole control plane, no easyvm-daemon):
+  debian      PASS  agent status=0 ('root\nLinux 7.3.7 x86_64')
+  arch-sway   PASS  screen mean 95.5, recording 29 frames/29s
+  arch-i3     PASS  screen mean 43.7, recording 30 frames/30s
+
+Tally against the objective ("easyvm-microvm driven entirely by easy-hypervisor, behaves normally"):
+  VMM + control plane on easy-hypervisor: DONE (one binary; easyvm-daemon removed).
+  Linux minimals (9): PASS.  Arch desktops (24): 23 PASS (deepin/flashback/phosh DE-paint remain).
+  NetBSD: boots to login + mounts root via virtio-PCI on CH; agent doesn't connect because the guest
+    never brings up 172.30.0.2 (rc.conf has the line, but the address is absent at boot — a NetBSD
+    rc/network-ordering issue on the disk; CH virtio-net MSI-X works for block/net, entropy dev fails).
+  FreeBSD: PCI enumerates; virtio_pci MSI-X 'Unable to map MSIX table' (FreeBSD has no INTx fallback);
+    needs the CH MSI-X BAR layout reworked (separate small MSI-X BAR) or guest-kernel change.
