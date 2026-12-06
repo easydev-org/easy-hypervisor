@@ -176,3 +176,26 @@ Verified against the REAL agent (v0.0.9), first on the host (dial, ping, /health
 (baked-in agent), `guest-easy-hypervisor.yml -f recipe=arch-minimal` reached
 `agent (status=0 output='root\nLinux 7.3.7 x86_64')` — the guest's own kernel, executed over the
 reverse channel, not a stub. Desktop disks inherit the agent from arch-minimal on their next prepare.
+
+## Migration verification status (live, 2026-12-06)
+
+Targets tested by booting their published disks on easy-hypervisor via guest-easy-hypervisor.yml:
+
+PASS (9 Linux minimals, daemon reports the guest's own kernel over the reverse agent):
+  alpine, debian, fedora, opensuse, ubuntu, void, void-musl, nixos, arch-minimal
+  each: `agent (status=0 output='root\nLinux 7.3.7 x86_64')` (nixos verified 2026-12-06 16:42).
+
+BLOCKED (FreeBSD, NetBSD): their kernels are MMIO-virtio-only.
+  NetBSD MICROVM config: literally "STRIPPED-DOWN CONFIGURATION WITH NO PCI, USE VIRTIO OVER MMIO".
+  FreeBSD QEMUMICROVM: `device virtio_mmio` only, no `virtio_pci`.
+  MEASURED on easy-hypervisor: `mainbus0` has NO pci bus (NetBSD); `pci0: <mass storage> ... (no
+  driver attached)` (FreeBSD) -> root cannot mount -> drops to mountroot. Cloud Hypervisor has NO
+  virtio-MMIO transport (all virtio is PCI). To boot these on CH they need a PCI-virtio kernel
+  (rebuild MICROVM/QEMUMICROVM with `device virtio_pci` + keep `device pci`) and cmdline device-name
+  updates, OR virtio-MMIO implemented in easy-hypervisor. Neither done yet.
+
+Daemon fixes that made the Linux legs work on CH (all committed):
+  - reverse easyvm-agent channel (agent/qga exec) with vendored protoc
+  - strip qemu-microvm `pci=off` from cmdline (CH needs PCI; nixos panicked without this)
+  - resolve relative kernel/disk/initrd vs work_dir + run hypervisor in work_dir
+  - real MP4 recording (openh264+mp4), share server, screenshot CRC fix
