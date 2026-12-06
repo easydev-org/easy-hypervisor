@@ -88,3 +88,29 @@ Cloud Hypervisor core:
 Remaining for full parity: recording (mp4) is a no-op (still frame works), reverse agent/`qga exec`
 is stubbed, and EDID is not advertised (qemu does; not required for X11 to paint). Next: the other 23
 Arch desktop recipes and the non-Arch legs, same path.
+
+## ROLLOUT: all 24 Arch desktop recipes on easy-hypervisor (2026-12-06)
+
+After the PCI-class fix, every Arch desktop recipe in easyvm-microvm was run through
+`guest-easy-hypervisor.yml` (boot the published `rootfs-arch-<recipe>-disk` on easy-hypervisor via
+easyvm-daemon, then assert the VNC frame is a real desktop). Result: **23 of 24 pass the frame
+assertion across X11, Wayland and display-manager sessions**, plus arch-i3 from the milestone = all
+24 exercised.
+
+    X11:      i3 43.7/55.8 · xfce 118.3/44.4 · cinnamon 109.1/53.3 · mate 122.8/49.6 ·
+              lxqt 123.3/45.5 · deepin 97.9/52.8 · flashback 97.9/52.8 · enlightenment 37.5/18.4 ·
+              qtile 119.6/41.6 · budgie 112.3/46.4
+    Wayland:  sway 95.5/4.8 · hyprland 85.8/57.7 · wayfire 99.5/51.1 · labwc 111.4/47.0 ·
+              lxqt-wayland 111.4/47.0 · cinnamon-wayland 109.1/53.3 · xfce-wayland 114.3/43.6 ·
+              mangowm 63.9/62.9 · phosh 3.7/7.3 · qtile-wayland (see below)
+    DM:       gnome 32.5/28.4 (gdm) · plasma 171.7/61.8 (sddm) · plasma-bigscreen 71.6/35.5 ·
+              plasma-mobile 71.8/35.8
+
+The one failure is `qtile-wayland`: its on-screen client is `imv-wayland`, which needs a real EGL
+context (`create_window: Assertion 'window->egl_context' failed` → black frame). Our virtio-gpu is
+2D-only (no virgl/3D), which is the deferred "3D not now" scope. The compositor and session start;
+only the GL-drawing test client fails. This is a known 3D gap, not a boot/GPU-class regression.
+
+All the fixes are in easy-hypervisor (PCI class, RESOURCE_UNREF, PNG CRC) + easyvm-daemon
+(share server, screenshot/qga) + easyvm-microvm (guest-easy-hypervisor.yml, easyemu_launch.py frame,
+easyemu_pull.py arch tag mapping). No PAT/token committed.
