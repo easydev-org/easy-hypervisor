@@ -11,7 +11,10 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -32,6 +35,23 @@ impl Drop for Vm {
 struct Daemon {
     easy_hypervisor: String,
     vm: Mutex<Option<Vm>>,
+    recording: Mutex<Option<Recorder>>,
+}
+
+/// A recording in progress: a background thread samples the VNC framebuffer at `1/fps`, encodes
+/// each frame with openh264 (H.264), and appends the samples to an MP4. `stop()` sets `stop`, joins
+/// the thread, and finalises the MP4 (writes the moov index) so the file is playable.
+struct Recorder {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<RecResult>>,
+    path: String,
+    fps: u32,
+    started: Instant,
+}
+
+struct RecResult {
+    frames: usize,
+    error: Option<String>,
 }
 
 fn main() {
@@ -65,6 +85,7 @@ fn main() {
     let d = Arc::new(Daemon {
         easy_hypervisor: easy,
         vm: Mutex::new(None),
+        recording: Mutex::new(None),
     });
     if serve {
         if let Some(cfg) = &config {
@@ -130,6 +151,8 @@ fn dispatch(d: &Daemon, v: &Value) -> String {
             Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e)),
         },
         "stop" => {
+            // Stop any recording first so its MP4 is finalised, then drop the VM (which kills it).
+            let _ = stop_recording(d);
             *d.vm.lock().unwrap() = None;
             "{\"ok\":true}".to_string()
         }
@@ -159,6 +182,21 @@ fn dispatch(d: &Daemon, v: &Value) -> String {
                 Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e)),
             }
         }
+        "startrecording" => {
+            let path = v.get("path").and_then(|p| p.as_str()).unwrap_or("/tmp/easyvm-recording.mp4");
+            let fps = v.get("fps").and_then(|f| f.as_u64()).unwrap_or(1).max(1) as u32;
+            match start_recording(d, path, fps) {
+                Ok(()) => "{\"ok\":true,\"recording\":true}".to_string(),
+                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e)),
+            }
+        }
+        "stoprecording" => match stop_recording(d) {
+            Ok((path, frames, seconds)) => format!(
+                "{{\"ok\":true,\"recording\":{{\"path\":{},\"frames\":{},\"seconds\":{:.3}}}}}",
+                json!(path), frames, seconds
+            ),
+            Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e)),
+        },
         _ => format!("{{\"ok\":false,\"error\":{}}}", json!(format!("unknown command {cmd}"))),
     }
 }
@@ -511,7 +549,296 @@ fn share_respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std:
 }
 
 /// Grab one frame from the VM's VNC and encode it as PNG (BGRA -> RGB).
-fn screenshot(d: &Daemon) -> Result<Vec<u8>, String> {
+/// Connect to the VM's VNC and grab one full frame as RGB (w, h, rgb-bytes). Shared by the
+/// screenshot endpoint and the recorder, so both read the SAME framebuffer the same way.
+/// Start recording the VNC framebuffer to `path` (an H.264 MP4) at `fps`. Returns immediately; the
+/// sampling thread runs until `stop_recording` sets its flag. If a recording is already running it is
+/// stopped first (one recording at a time, like the reference daemon).
+fn start_recording(d: &Daemon, path: &str, fps: u32) -> Result<(), String> {
+    // Finish any previous recording before starting a new one.
+    let _ = stop_recording(d);
+    // Confirm there is a VM to record, and grab one frame up front to get the geometry the encoder
+    // needs (and to fail fast with a clear error if the VNC is not answering).
+    let (w, h, _) = grab_rgb(d).map_err(|e| format!("cannot read a frame to record: {e}"))?;
+    if w == 0 || h == 0 {
+        return Err("the framebuffer reported a zero size".into());
+    }
+    // H.264 4:2:0 needs even dimensions; the guest draws 1024x768 but be defensive.
+    let ew = (w & !1).max(2);
+    let eh = (h & !1).max(2);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let path_owned = path.to_string();
+    let stop_thread = stop.clone();
+    // The sampler must call grab_rgb, which needs the Daemon; share it as an Arc. `dispatch` gives us
+    // `&Daemon`, not `Arc<Daemon>`, so hand the thread the fields it needs via a fresh Arc clone of the
+    // VNC port accessor. Simplest: clone the VNC port now (it is stable for the VM's life).
+    let vnc_port = {
+        let g = d.vm.lock().unwrap();
+        g.as_ref().map(|v| v.vnc_port).ok_or("no VM running")?
+    };
+
+    let handle = std::thread::spawn(move || record_loop(stop_thread, vnc_port, &path_owned, fps, ew, eh));
+
+    *d.recording.lock().unwrap() = Some(Recorder {
+        stop,
+        handle: Some(handle),
+        path: path.to_string(),
+        fps,
+        started: Instant::now(),
+    });
+    Ok(())
+}
+
+/// The recording thread: every `1/fps` seconds grab a frame, encode it, and append to the MP4. Stops
+/// when `stop` is set; finalises the file (write_end) so the moov atom is present.
+fn record_loop(stop: Arc<AtomicBool>, vnc_port: u16, path: &str, fps: u32, w: u32, h: u32) -> RecResult {
+    use bytes::Bytes;
+    use mp4::{AvcConfig, MediaConfig, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig, TrackType};
+    use openh264::encoder::Encoder;
+    use openh264::formats::{RgbSliceU8, YUVBuffer};
+    use std::io::Cursor;
+
+    let interval = Duration::from_micros(1_000_000 / fps as u64);
+    let mut frames = 0usize;
+
+    // Accumulate encoded samples, then mux at the end. Frames are collected as (avcc_bytes, is_sync);
+    // writing the MP4 needs the SPS/PPS which we only see in the first (IDR) frame, so we buffer all
+    // frames and mux once on stop. A run is ~1 fps for minutes; at 1024x768 the encoded frames are
+    // small enough that buffering is fine (and matches what a recorder must do to recover a failed run).
+    let mut enc = match Encoder::new() {
+        Ok(e) => e,
+        Err(e) => return RecResult { frames: 0, error: Some(format!("openh264 init: {e}")) },
+    };
+    let mut sps: Option<Vec<u8>> = None;
+    let mut pps: Option<Vec<u8>> = None;
+    let mut samples: Vec<(Vec<u8>, bool)> = Vec::new();
+
+    while !stop.load(Ordering::SeqCst) {
+        let t0 = Instant::now();
+        match grab_rgb_port(vnc_port) {
+            Ok((fw, fh, rgb)) => {
+                // The recorder's geometry is fixed (the encoder is initialised for w×h); if the guest
+                // changed size mid-run, scale by nearest-neighbour to fit. Zero-diff frames are still
+                // encoded (H.264 inter-prediction makes them tiny).
+                let (sw, sh) = (fw as usize, fh as usize);
+                let fitted = fit_rgb(&rgb, sw, sh, w as usize, h as usize);
+                let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&fitted, (w as usize, h as usize)));
+                match enc.encode(&yuv) {
+                    Ok(bs) => {
+                        let mut avcc = Vec::new();
+                        let mut has_idr = false;
+                        for l in 0..bs.num_layers() {
+                            if let Some(layer) = bs.layer(l) {
+                                for n in 0..layer.nal_count() {
+                                    if let Some(nal) = layer.nal_unit(n) {
+                                        let raw = strip_start_code(nal);
+                                        if raw.is_empty() { continue; }
+                                        match raw[0] & 0x1f {
+                                            7 => sps = Some(raw.to_vec()),
+                                            8 => pps = Some(raw.to_vec()),
+                                            5 => { has_idr = true; push_avcc(&mut avcc, raw); }
+                                            _ => push_avcc(&mut avcc, raw),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let sync = frames == 0 || has_idr;
+                        samples.push((avcc, sync));
+                        frames += 1;
+                    }
+                    Err(e) => {
+                        // A single bad frame must not kill the recording; skip it.
+                        eprintln!("easyvm-daemon: recording frame {frames} encode error: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                // The VM may have shut down mid-recording; stop cleanly rather than spin.
+                eprintln!("easyvm-daemon: recording grab error (stopping): {e}");
+                break;
+            }
+        }
+        // Sleep the rest of the interval; keep the cadence even if a grab took a while.
+        let elapsed = t0.elapsed();
+        if elapsed < interval {
+            std::thread::sleep(interval - elapsed);
+        }
+    }
+
+    // Mux. If we never saw SPS/PPS (zero frames, or no IDR), there is nothing playable to write.
+    let (sps, pps) = match (sps, pps) {
+        (Some(s), Some(p)) => (s, p),
+        _ => {
+            return RecResult {
+                frames,
+                error: Some(if frames == 0 { "no frames were captured".into() } else { "no SPS/PPS in the encoded stream".into() }),
+            }
+        }
+    };
+    let mut out = Cursor::new(Vec::new());
+    let cfg = Mp4Config {
+        major_brand: "isom".parse().unwrap(),
+        minor_version: 512,
+        compatible_brands: vec![
+            "isom".parse().unwrap(),
+            "iso2".parse().unwrap(),
+            "avc1".parse().unwrap(),
+        ],
+        timescale: 1000,
+    };
+    let mut wr = match Mp4Writer::write_start(&mut out, &cfg) {
+        Ok(w) => w,
+        Err(e) => return RecResult { frames, error: Some(format!("mp4 write_start: {e}")) },
+    };
+    let avc = AvcConfig {
+        width: w as u16,
+        height: h as u16,
+        seq_param_set: sps,
+        pic_param_set: pps,
+    };
+    let tc = TrackConfig {
+        track_type: TrackType::Video,
+        timescale: 1000,
+        language: "und".to_string(),
+        media_conf: MediaConfig::AvcConfig(avc),
+    };
+    if let Err(e) = wr.add_track(&tc) {
+        return RecResult { frames, error: Some(format!("mp4 add_track: {e}")) };
+    }
+    let dur = 1000 / fps;
+    for (i, (bytes, sync)) in samples.iter().enumerate() {
+        let sample = Mp4Sample {
+            start_time: (i as u32).saturating_mul(dur) as u64,
+            duration: dur,
+            rendering_offset: 0,
+            is_sync: *sync,
+            bytes: Bytes::copy_from_slice(bytes),
+        };
+        if let Err(e) = wr.write_sample(1, &sample) {
+            return RecResult { frames, error: Some(format!("mp4 write_sample: {e}")) };
+        }
+    }
+    if let Err(e) = wr.write_end() {
+        return RecResult { frames, error: Some(format!("mp4 write_end: {e}")) };
+    }
+    let data = out.into_inner();
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(path, &data) {
+        return RecResult { frames, error: Some(format!("write {path}: {e}")) };
+    }
+    RecResult { frames, error: None }
+}
+
+/// Stop the running recording (if any), join its thread, and return (path, frames, seconds).
+fn stop_recording(d: &Daemon) -> Result<(String, usize, f64), String> {
+    let mut rec = d.recording.lock().unwrap();
+    let Some(mut r) = rec.take() else {
+        return Err("no recording is running".into());
+    };
+    r.stop.store(true, Ordering::SeqCst);
+    let seconds = r.started.elapsed().as_secs_f64();
+    let res = match r.handle.take() {
+        Some(h) => h.join().unwrap_or(RecResult { frames: 0, error: Some("recording thread panicked".into()) }),
+        None => RecResult { frames: 0, error: Some("no recording thread".into()) },
+    };
+    if let Some(e) = res.error {
+        return Err(e);
+    }
+    Ok((r.path, res.frames, seconds))
+}
+
+/// Connect to a VNC port and grab one RGB frame (used by the recorder thread, which cannot see the
+/// Daemon). Mirrors `grab_rgb`'s handshake but takes the port directly.
+fn grab_rgb_port(port: u16) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    let mut ver = [0u8; 12];
+    s.read_exact(&mut ver).map_err(|e| e.to_string())?;
+    s.write_all(b"RFB 003.008\n").map_err(|e| e.to_string())?;
+    let mut n = [0u8; 1];
+    s.read_exact(&mut n).map_err(|e| e.to_string())?;
+    let mut types = vec![0u8; n[0] as usize];
+    s.read_exact(&mut types).map_err(|e| e.to_string())?;
+    s.write_all(&[1]).map_err(|e| e.to_string())?;
+    let mut res = [0u8; 4];
+    s.read_exact(&mut res).map_err(|e| e.to_string())?;
+    s.write_all(&[1]).map_err(|e| e.to_string())?;
+    let mut init = [0u8; 24];
+    s.read_exact(&mut init).map_err(|e| e.to_string())?;
+    let w = u16::from_be_bytes([init[0], init[1]]) as u32;
+    let h = u16::from_be_bytes([init[2], init[3]]) as u32;
+    let nl = u32::from_be_bytes([init[20], init[21], init[22], init[23]]) as usize;
+    let mut name = vec![0u8; nl];
+    s.read_exact(&mut name).map_err(|e| e.to_string())?;
+    s.write_all(&[2, 0, 0, 1]).map_err(|e| e.to_string())?;
+    s.write_all(&0i32.to_be_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(&[3, 0]).map_err(|e| e.to_string())?;
+    s.write_all(&(w as u16).to_be_bytes()).ok();
+    s.write_all(&(h as u16).to_be_bytes()).ok();
+    s.write_all(&0u16.to_be_bytes()).ok();
+    s.write_all(&0u16.to_be_bytes()).ok();
+    let mut hdr = [0u8; 4];
+    s.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+    let nrect = u16::from_be_bytes([hdr[2], hdr[3]]);
+    if nrect == 0 {
+        return Err("no rectangles".into());
+    }
+    let mut rect = [0u8; 12];
+    s.read_exact(&mut rect).map_err(|e| e.to_string())?;
+    let rw = u16::from_be_bytes([rect[4], rect[5]]) as usize;
+    let rh = u16::from_be_bytes([rect[6], rect[7]]) as usize;
+    let need = rw * rh * 4;
+    let mut px = vec![0u8; need];
+    s.read_exact(&mut px).map_err(|e| e.to_string())?;
+    let mut rgb = vec![0u8; rw * rh * 3];
+    for i in 0..rw * rh {
+        rgb[i * 3] = px[i * 4 + 2];
+        rgb[i * 3 + 1] = px[i * 4 + 1];
+        rgb[i * 3 + 2] = px[i * 4];
+    }
+    Ok((rw as u32, rh as u32, rgb))
+}
+
+/// Strip the Annex-B start code (00 00 01 / 00 00 00 01) from a NAL unit.
+fn strip_start_code(nal: &[u8]) -> &[u8] {
+    if nal.len() >= 4 && &nal[..4] == [0, 0, 0, 1] {
+        &nal[4..]
+    } else if nal.len() >= 3 && &nal[..3] == [0, 0, 1] {
+        &nal[3..]
+    } else {
+        nal
+    }
+}
+
+/// Append one NAL (raw, without start code) as a 4-byte-length-prefixed AVCC sample component.
+fn push_avcc(dst: &mut Vec<u8>, raw: &[u8]) {
+    dst.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+    dst.extend_from_slice(raw);
+}
+
+/// Nearest-neighbour scale `rgb` from src to dst dimensions (only when they differ).
+fn fit_rgb(rgb: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        return rgb.to_vec();
+    }
+    let mut out = vec![0u8; dw * dh * 3];
+    for y in 0..dh {
+        let sy = y * sh / dh;
+        for x in 0..dw {
+            let sx = x * sw / dw;
+            let si = (sy * sw + sx) * 3;
+            let di = (y * dw + x) * 3;
+            out[di..di + 3].copy_from_slice(&rgb[si..si + 3]);
+        }
+    }
+    out
+}
+
+fn grab_rgb(d: &Daemon) -> Result<(u32, u32, Vec<u8>), String> {
     let port = {
         let g = d.vm.lock().unwrap();
         g.as_ref().map(|v| v.vnc_port).ok_or("no VM running")?
@@ -566,7 +893,12 @@ fn screenshot(d: &Daemon) -> Result<Vec<u8>, String> {
         rgb[i * 3 + 1] = px[i * 4 + 1];
         rgb[i * 3 + 2] = px[i * 4];
     }
-    Ok(encode_png(rw as u32, rh as u32, &rgb))
+    Ok((rw as u32, rh as u32, rgb))
+}
+
+fn screenshot(d: &Daemon) -> Result<Vec<u8>, String> {
+    let (w, h, rgb) = grab_rgb(d)?;
+    Ok(encode_png(w, h, &rgb))
 }
 
 /// Minimal PNG encoder (8-bit RGB, filter 0, single zlib stream via flate2).

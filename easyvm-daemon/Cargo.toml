@@ -11,6 +11,13 @@ serde_json = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 base64 = "0.22"
+# Recording: sample the VNC framebuffer at 1/fps and encode it to an H.264 MP4 with no external
+# tools. openh264 compiles the Cisco codec FROM SOURCE (no system libav/openh264 shared library), and
+# mp4 muxes the Annex-B stream into an MP4 container. Together they keep the daemon a self-contained
+# static-ish binary — the whole reason we did not shell out to ffmpeg the way easyvm does.
+openh264 = "0.9"
+mp4 = "0.14"
+bytes = "1"
 
 [[bin]]
 name = "easyvm-daemon"
