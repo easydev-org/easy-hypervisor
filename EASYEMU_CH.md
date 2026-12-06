@@ -499,3 +499,18 @@ To go further needs a FreeBSD shell to run `sysctl machdep.first_msi_irq machdep
 -lvc`, which is blocked by the chicken-and-egg (root fs on vtblk needs MSI-X to mount, and mounting is
 what gives a shell). unblock would be a FreeBSD root that mounts without MSI-X (a NON-virtio block path
 CH does not provide) or a CH-side MSI remap change informed by that shell.
+
+## FreeBSD MSI-X: final diagnosis this session (2026-12-06)
+
+FreeBSD msi_init() runs unconditionally at SI_SUB_INTR (lapic.c) after apic_setup_io, gated only on a
+MADT/MPTable enum being present (it is) and a recognized CPU vendor (GenuineIntel) — so msi_enabled=1.
+Yet pci_alloc_msix fails with no 'msi: Assigning' verbose line, i.e. it dies in msi_alloc's
+intr_lookup_source/msi_create_source (the FreeBSD interrupt-source framework) or in pcib_alloc_msix
+before that. CH virtio-pci has NO legacy INTx line at all, and modern virtio has no MSI, so MSI-X is the
+only viable path — and knock-on, if MSI-X doesn't allocate, vtblk can't mount root, so there is no shell
+to run `sysctl machdep.first_msi_irq; pciconf -lvc` to see WHY msi_alloc fails (chicken-and-egg).
+
+This is a FreeBSD-kernel interrupt-framework-on-CH issue deeper than ACPI _OSC / MSI-X BAR layout /
+queue programming (all already fixed/correct). Progress needs either a FreeBSD root that mounts without
+MSI-X (a NON-virtio block path CH doesn't provide) to get a debug shell, or dedicated FreeBSD-kernel MSI
+tracing. Not solvable by a bounded CH change without that visibility.
