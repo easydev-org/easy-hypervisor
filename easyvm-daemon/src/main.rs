@@ -68,6 +68,15 @@ fn main() {
     });
     if serve {
         if let Some(cfg) = &config {
+            // Serve <work_dir>/shared on 172.30.0.1:8080 BEFORE the guest boots, so its bootstrap
+            // fetch gets a real answer (404 when there is nothing to run, never a refused connect).
+            match toml_scalar(&std::fs::read_to_string(cfg).unwrap_or_default(), "work_dir") {
+                Some(wd) => match spawn_share(&wd) {
+                    Ok(addr) => eprintln!("easyvm-daemon: share listening on {addr} (dir {wd}/shared)"),
+                    Err(e) => eprintln!("easyvm-daemon: share bind failed: {e}"),
+                },
+                None => eprintln!("easyvm-daemon: config has no work_dir; share not started"),
+            }
             match launch_from_toml(&d, cfg) {
                 Ok(()) => eprintln!("easyvm-daemon: booted from {cfg}"),
                 Err(e) => eprintln!("easyvm-daemon: launch from config failed: {e}"),
@@ -351,6 +360,138 @@ fn free_port() -> Result<u16, String> {
     let p = l.local_addr().map_err(|e| e.to_string())?.port();
     drop(l);
     Ok(p)
+}
+
+/// The host HTTP share the guest fetches from: `http://172.30.0.1:8080/shared/<name>`, the same shape
+/// easyemu serves. The guest's `easyvm-bootstrap` runner curls this URL; a **missing** file must answer
+/// `404` (the runner treats that as "nothing to do" and exits 0) — a connection refusal (`000`) makes
+/// it retry and fail. We serve `<work_dir>/shared` and read-only GET/PUT, confined to that directory.
+///
+/// BOUND ON THE BRIDGE (`172.30.0.1:8080`) because that is the address the guest dials; if the bridge
+/// is not up yet we fall back to all interfaces so the endpoint still exists for a later lease.
+fn spawn_share(work_dir: &str) -> std::io::Result<std::net::SocketAddr> {
+    use std::path::PathBuf;
+    let dir = PathBuf::from(work_dir).join("shared");
+    let _ = std::fs::create_dir_all(&dir);
+    let listener = TcpListener::bind("172.30.0.1:8080")
+        .or_else(|_| TcpListener::bind("0.0.0.0:8080"))?;
+    let addr = listener.local_addr()?;
+    let root = Arc::new(std::fs::canonicalize(&dir).unwrap_or(dir));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if let Ok(mut s) = stream {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let _ = serve_share(&mut s, &root);
+                });
+            }
+        }
+    });
+    Ok(addr)
+}
+
+fn serve_share(s: &mut TcpStream, root: &std::path::Path) -> std::io::Result<()> {
+    // Read the request head (small cap).
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = s.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        head.extend_from_slice(&buf[..n]);
+        if find_subsequence(&head, b"\r\n\r\n").is_some() {
+            break;
+        }
+        if head.len() > 64 * 1024 {
+            return share_respond(s, 413, "text/plain", b"head too large");
+        }
+    }
+    let text = String::from_utf8_lossy(&head);
+    let mut lines = text.split("\r\n");
+    let mut parts = lines.next().unwrap_or("").split(' ');
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let norm: &str = target.split(['?', '#']).next().unwrap_or(target);
+
+    if norm == "/healthz" || norm == "/healthz/" {
+        return share_respond(s, 200, "text/plain", b"ok\n");
+    }
+    // /shared/<name>  (index at /shared/ or /shared)
+    let name = norm
+        .strip_prefix("/shared/")
+        .or_else(|| norm.strip_prefix("/shared"))
+        .unwrap_or("");
+    if name.is_empty() || name == "/" {
+        // Index: one name per line. Never leaks beyond the share dir.
+        if method != "GET" {
+            return share_respond(s, 405, "text/plain", b"method not allowed\n");
+        }
+        let mut listing = String::new();
+        if let Ok(rd) = std::fs::read_dir(root) {
+            for e in rd.flatten() {
+                if let Some(f) = e.file_name().to_str() {
+                    listing.push_str(f);
+                    listing.push('\n');
+                }
+            }
+        }
+        return share_respond(s, 200, "text/plain", listing.as_bytes());
+    }
+    // Confine to the share dir: reject `..` and absolute escapes.
+    let rel = std::path::Path::new(name);
+    if rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir)) {
+        return share_respond(s, 400, "text/plain", b"bad path\n");
+    }
+    let path = root.join(rel);
+    match method {
+        "GET" => match std::fs::read(&path) {
+            Ok(bytes) => share_respond(s, 200, "application/octet-stream", &bytes),
+            Err(_) => share_respond(s, 404, "text/plain", b"not found\n"),
+        },
+        "PUT" | "POST" => {
+            // Body is everything after the header block; for our small scripts that is enough.
+            let hdr_end = find_subsequence(&head, b"\r\n\r\n").map(|p| p + 4).unwrap_or(head.len());
+            let mut body = head[hdr_end..].to_vec();
+            let clen = text
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while body.len() < clen {
+                let n = s.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buf[..n]);
+            }
+            match std::fs::write(&path, &body) {
+                Ok(()) => share_respond(s, 200, "text/plain", b"ok\n"),
+                Err(e) => share_respond(s, 500, "text/plain", e.to_string().as_bytes()),
+            }
+        }
+        _ => share_respond(s, 405, "text/plain", b"method not allowed\n"),
+    }
+}
+
+fn share_respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        _ => "OK",
+    };
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes())?;
+    s.write_all(body)?;
+    s.flush()
 }
 
 /// Grab one frame from the VM's VNC and encode it as PNG (BGRA -> RGB).
