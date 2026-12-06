@@ -260,3 +260,26 @@ REMAINING (all in the GUEST DISK RECIPES in easyvm-microvm, NOT in easy-hypervis
   3. Arch deepin / flashback (X11) / phosh (Wayland): Xorg/session runs and attaches input but the DE
      shell paints nothing on easy-hypervisor's virtio-gpu (frame 0.0/0.2); they pass on qemu. DE-specific
      paint under the 2D GPU.
+
+## BSD deep-dive: virtio-PCI reaches the guest but FreeBSD needs MSI-X CH maps differently (2026-12-06)
+
+With the virtio-PCI kernels the devices now ENUMERATE on easy-hypervisor (previously invisible):
+
+  NetBSD:  virtio0 at pci0 -> ld0 (128 GB), root ffs mounts, boots to login, `add net default`.
+  FreeBSD: pci0: <PCI bus> on pcib0; virtio_pci0: <VirtIO PCI (modern) Block adapter> -> vtblk0;
+           virtio_pci1 Network -> vtnet0.
+
+But FreeBSD then fails: `virtio_pci0: Unable to map MSIX table` / `exhausted all interrupt allocation
+attempts`, so vtblk0 never gets interrupts and root does not mount. NetBSD's virtio-pci drives MSI-X
+fine on the SAME easy-hypervisor, so this is a FreeBSD-virtio_pci-vs-CH MSI-X mapping difference (the
+MSI-X table BAR location CH exposes vs what FreeBSD's virtio_pci expects), not a missing capability.
+
+NetBSD additionally: the disk boots with vioif0 + default route but the static `ifconfig_vioif0` address
+(172.30.0.2) does not take at rc time (console shows only `add net default`, no inet line), so 172.30.0.2
+is unreachable and the reverse agent never dials. This is a netbsd.py/guestcfg rc.conf network-step
+issue on the disk, separate from the VMM.
+
+So the remaining BSD work is: (a) FreeBSD — get virtio-blk interrupts working on CH (MSI-X table
+mapping; possibly force legacy INTx in the guest's virtio_pci, or fix CH's MSI-X BAR), and (b) NetBSD —
+fix the disk's static-address network step so the agent connects. Both are guest/kernel-recipe + one
+VMM MSI-X detail, NOT the daemon/VMM migration itself (which is done).
