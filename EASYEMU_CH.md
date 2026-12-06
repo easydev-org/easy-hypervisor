@@ -394,3 +394,25 @@ NetBSD's net queue never fires). This is a VMM interrupt-controller/MSI-X limit,
 What IS done and verified: Linux (9 minimals agent status=0; 23/24 arch desktops), the one-binary
 serve (VMM + control plane), MP4 recording, host-net bootstrap (DHCP 172.30.0.2 by MAC), dedicated
 MSI-X BAR. The BSD remainder is this CH MSI-X multi-device delivery issue.
+
+## MSI-X deep-dive result (2026-12-06): per-BSD-driver, not one switch
+
+Investigated CH's virtio-PCI MSI-X end to end:
+- GSI pool is MAX_GUEST_IRQS(4096) - 24 = 4072 (NOT 19 — the 19 is only the legacy IRQ pool). Not exhausted.
+- MMIO32 aperture = 640 MiB. Not exhausted.
+- The dedicated MSI-X BAR maps correctly at distinct 8 KiB-aligned addresses (FreeBSD shows block
+  `mem 0xe7ff8000-0xe7ffffff,0xe7ff6000-0xe7ff7fff`, net `0x3fffff800000,0x3fffffeee000`).
+- CH's MSI-X table writes DO route: the debug trace shows block (dev 0x8) and net (dev 0x10)
+  'MSI-X enabled', guest writing msg addr 0xfee00000 / data 0x60,0x61,0x62 (LAPIC vectors).
+
+Per-driver outcome on the SAME easy-hypervisor:
+- NetBSD block: WORKS (root ffs mounts, ld0 interrupts at msix0 vec0/1).
+- NetBSD net (vioif0): vectors claim (msix1 vec0/1) but tap shows RX 0 / TX 0 — data path dead.
+- NetBSD entropy (virtio2): 'couldn't map interrupt' — the 3rd device never enables MSI-X.
+- FreeBSD block: 'cannot setup virtqueue interrupt' (queue vector), no root mount.
+
+So it is NOT one CH switch: NetBSD's block driver is fine while its net/entropy fail, and FreeBSD's
+block fails where NetBSD's succeeds. This is per-BSD-virtio-driver incompatibility with CH's MSI-X
+delivery (MSI-X table/PBA semantics or per-vector routing each BSD driver reads differently), which
+needs driver-specific work against each BSD's virtio source with a live debug loop — not a config fix.
+The Linux virtio drivers (9 minimals + 23 desktops) are all fine on the same device.
