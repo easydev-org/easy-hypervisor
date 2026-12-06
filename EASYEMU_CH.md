@@ -114,3 +114,25 @@ only the GL-drawing test client fails. This is a known 3D gap, not a boot/GPU-cl
 All the fixes are in easy-hypervisor (PCI class, RESOURCE_UNREF, PNG CRC) + easyvm-daemon
 (share server, screenshot/qga) + easyvm-microvm (guest-easy-hypervisor.yml, easyemu_launch.py frame,
 easyemu_pull.py arch tag mapping). No PAT/token committed.
+
+## Recording: real MP4, pure Rust (2026-12-06)
+
+The desktop walks record the session to an MP4. This was a no-op; it is now real and produces a
+playable H.264 video **with no external ffmpeg** — the daemon stays a self-contained binary.
+
+- Implementation: `easyvm-daemon` `startrecording`/`stoprecording`. A background thread samples the
+  VNC framebuffer at `1/fps`, encodes with the `openh264` crate (Cisco's codec, compiled FROM SOURCE —
+  no system libav/openh264 shared lib), and muxes an MP4 with the `mp4` crate. `stoprecording` joins
+  the thread, writes the moov atom, and returns `{path, frames, seconds}`. `stop` finalises first.
+- The recorder does NOT grab a frame at start: the walk calls it right after `launch`, before the VNC
+  is listening, so the thread retries its first grab (up to 60s) and takes geometry from that frame.
+- `easyemu_launch.py`: `start_recording`/`stop_recording` drive the daemon (were a no-op). CI stages
+  the mp4 + logs into `runner.temp/art` and uploads that directory as the run's artifact.
+
+Verified end to end in CI (`guest-easy-hypervisor.yml -f recipe=arch-i3`): `recording (arch-i3.mp4,
+28 frames, 28s)`, artifact downloaded and `ffprobe` = h264 1024x768 yuv420p 28 frames 28s; a decoded
+frame shows the i3 desktop (mean 43.1, spread 54.9), not black. Locally on kvmdev the same recorder
+gave 26-31 frames at 1-2 fps with matching ffprobe/decode results.
+
+`ldd` on easyvm-daemon shows only libc/libgcc — no libav, no openh264.so, no x264. Build adds ~15s
+(openh264 C/asm from source), amortised by the CI cargo cache.
