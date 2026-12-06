@@ -50,3 +50,14 @@ cloud-hypervisor \
   the VNC input queue on an eventfd wake). Verified in-guest: `input: easyemu-keyboard ... input0`,
   `input: easyemu-tablet ... input1`; a VNC client receives a full 1024x768 frame; RFB key events are
   delivered into the guest's virtio-input event buffers. Guest reaches login, no BUG/panic.
+
+## Migration status (easy-hypervisor replaces easyemu)
+- CI: `.github/workflows/build.yml` publishes `easy-hypervisor` + `easyvm-daemon` artifacts;
+  guest-easy-hypervisor.yml in easyvm-microvm fetches them and drives a recipe through
+  `.github/easyemu_launch.py` unchanged (EASYEMU_BIN=easyvm-daemon, EASY_HYPERVISOR_BIN=easy-hypervisor).
+- arch-i3 (real Arch desktop rootfs) boots fully on easy-hypervisor: systemd, sshd, `easyvm-arch login:`,
+  virtio-gpu/virtio-input active.
+- Remaining gap to a live desktop: the guest's `easyvm-bootstrap` curls a host-served bootstrap payload
+  and gets `code=000` (no host HTTP/agent service in easyvm-daemon yet). This is the easyvm host-side
+  bootstrap/agent surface (serve a payload HTTP endpoint the guest fetches, and the reverse agent),
+  not a VMM capability. Next: implement that in easyvm-daemon.
