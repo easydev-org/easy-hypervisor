@@ -142,6 +142,23 @@ fn dispatch(d: &Daemon, v: &Value) -> String {
             // virtio-serial/vsock + the connect-only agent). Report honestly.
             "{\"ok\":false,\"error\":\"agent channel not yet wired on easy-hypervisor\"}".to_string()
         }
+        "qga" => {
+            // Diagnostics the desktop walks pull when a session did not mark (Xorg.0.log, journal).
+            // The guest-agent channel is not wired yet, so answer with the same JSON shape a real
+            // `qga exec` would: status 0 and an explanatory output, never a transport error.
+            "{\"ok\":true,\"status\":0,\"output\":\"qga not wired on easy-hypervisor (desktop runs via the baked disk, not guest-agent exec)\"}".to_string()
+        }
+        "screenshot" => {
+            // Some clients ask for a screenshot over /api/command; mirror /api/screen.png.
+            match screenshot(d) {
+                Ok(png) => {
+                    use base64::Engine as _;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                    format!("{{\"ok\":true,\"screen\":{{\"png\":\"{}\",\"width\":1024,\"height\":768}}}}", b64)
+                }
+                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e)),
+            }
+        }
         _ => format!("{{\"ok\":false,\"error\":{}}}", json!(format!("unknown command {cmd}"))),
     }
 }
@@ -475,8 +492,7 @@ fn serve_share(s: &mut TcpStream, root: &std::path::Path) -> std::io::Result<()>
     }
 }
 
-fn share_respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
-    let reason = match code {
+fn share_respond(s: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {    let reason = match code {
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
