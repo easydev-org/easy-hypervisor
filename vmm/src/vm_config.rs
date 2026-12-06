@@ -1348,6 +1348,8 @@ pub struct VmConfig {
     pub watchdog: bool,
     #[serde(default)]
     pub gpu: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vnc: Option<String>,
     #[serde(default)]
     pub rtc: Option<RtcConfig>,
     #[cfg(feature = "guest_debug")]

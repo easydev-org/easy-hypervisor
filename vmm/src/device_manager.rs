@@ -3565,22 +3565,26 @@ impl DeviceManager {
     }
 
     fn make_virtio_gpu_device(&mut self, _snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
-        if !self.config.lock().unwrap().gpu {
+        let (gpu_enabled, vnc_addr) = {
+            let cfg = self.config.lock().unwrap();
+            (cfg.gpu, cfg.vnc.clone())
+        };
+        if !gpu_enabled {
             return Ok(());
         }
         info!("Creating virtio-gpu device");
         let id = GPU_DEVICE_NAME.to_string();
-        let virtio_gpu = Arc::new(Mutex::new(
-            virtio_devices::Gpu::new(
-                id.clone(),
-                self.force_access_platform,
-                self.seccomp_action.clone(),
-                self.exit_evt
-                    .try_clone()
-                    .map_err(DeviceManagerError::EventFd)?,
-            )
-            .map_err(DeviceManagerError::CreateVirtioGpu)?,
-        ));
+        let gpu = virtio_devices::Gpu::new(
+            id.clone(),
+            self.force_access_platform,
+            self.seccomp_action.clone(),
+            self.exit_evt
+                .try_clone()
+                .map_err(DeviceManagerError::EventFd)?,
+        )
+        .map_err(DeviceManagerError::CreateVirtioGpu)?;
+        let gpu_fb = gpu.shared_fb();
+        let virtio_gpu = Arc::new(Mutex::new(gpu));
         let mut pci_common = PciDeviceCommonConfig::default();
         pci_common.id = Some(id.clone());
         self.virtio_devices.push(MetaVirtioDevice {
@@ -3592,6 +3596,59 @@ impl DeviceManager {
             .lock()
             .unwrap()
             .insert(id.clone(), device_node!(id, virtio_gpu));
+
+        // If VNC was requested, create keyboard + tablet virtio-input devices sharing an input queue,
+        // then spawn the VNC server bound to the gpu framebuffer, whose input goes onto that queue and
+        // wakes the input devices.
+        if let Some(addr) = vnc_addr {
+            let input: virtio_devices::vnc::InputQueue =
+                Arc::new(Mutex::new(std::collections::VecDeque::new()));
+            let wake_evt = Arc::new(
+                EventFd::new(libc::EFD_NONBLOCK).map_err(DeviceManagerError::EventFd)?,
+            );
+            let mut input_ids = Vec::new();
+            for (kind, name) in [
+                (virtio_devices::InputKind::Keyboard, "input-kbd"),
+                (virtio_devices::InputKind::Tablet, "input-tab"),
+            ] {
+                let dev = virtio_devices::Input::new(
+                    name.to_string(),
+                    kind,
+                    input.clone(),
+                    wake_evt.clone(),
+                    self.force_access_platform,
+                    self.seccomp_action.clone(),
+                    self.exit_evt.try_clone().map_err(DeviceManagerError::EventFd)?,
+                )
+                .map_err(DeviceManagerError::CreateVirtioGpu)?;
+                let dev = Arc::new(Mutex::new(dev));
+                let _node_id = name.to_string();
+                let mut pc = PciDeviceCommonConfig::default();
+                pc.id = Some(name.to_string());
+                self.virtio_devices.push(MetaVirtioDevice {
+                    virtio_device: Arc::clone(&dev)
+                        as Arc<Mutex<dyn virtio_devices::VirtioDevice>>,
+                    pci_common: pc,
+                    dma_handler: None,
+                });
+                self.device_tree
+                    .lock()
+                    .unwrap()
+                    .insert(_node_id.clone(), device_node!(_node_id, dev));
+                input_ids.push(_node_id);
+            }
+            let _ = input_ids;
+            let wake = {
+                let w = wake_evt.clone();
+                Arc::new(move || {
+                    let _ = w.write(1);
+                }) as Arc<dyn Fn() + Send + Sync>
+            };
+            match virtio_devices::vnc::spawn(&addr, gpu_fb, input, wake) {
+                Ok(a) => info!("VNC listening on {a}"),
+                Err(e) => warn!("VNC bind {addr} failed: {e}"),
+            }
+        }
         Ok(())
     }
 

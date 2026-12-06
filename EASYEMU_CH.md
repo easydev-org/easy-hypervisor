@@ -44,3 +44,9 @@ cloud-hypervisor \
   (`make_virtio_gpu_device`). Verified in-guest: `[drm] number of scanouts: 1`, `[drm] Initialized
   virtio_gpu 0.1.0 ... on minor 0`, `Console: switching to colour frame buffer device 128x48`, guest
   reaches login with no crash. The device exposes a shared BGRA framebuffer for a future VNC backend.
+- 2026-12-06: **VNC + virtio-input work.** Added `virtio-devices/src/vnc.rs` (RFB 3.8 server, Raw
+  encoding, reads the gpu SharedFb; key/pointer events go onto a shared input queue), `--vnc` flag,
+  and `virtio-devices/src/input.rs` (virtio-input keyboard + absolute tablet, event queue filled from
+  the VNC input queue on an eventfd wake). Verified in-guest: `input: easyemu-keyboard ... input0`,
+  `input: easyemu-tablet ... input1`; a VNC client receives a full 1024x768 frame; RFB key events are
+  delivered into the guest's virtio-input event buffers. Guest reaches login, no BUG/panic.
