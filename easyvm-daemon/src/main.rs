@@ -346,12 +346,26 @@ fn toml_scalar(text: &str, key: &str) -> Option<String> {
 /// `easyemu serve --config`). We translate the subset we need into easy-hypervisor flags + VNC.
 fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
     let text = std::fs::read_to_string(cfg_path).map_err(|e| format!("read {cfg_path}: {e}"))?;
-    let kernel = toml_scalar(&text, "kernel").ok_or("config has no kernel")?;
+    let work_dir = toml_scalar(&text, "work_dir").unwrap_or_else(|| ".".into());
+    // Resolve a config path against work_dir when it is not absolute. The easyvm driver renders the
+    // simple names the walk uses (`freebsd-kern.bin`, `freebsd.raw`) that the walk's `_daemon_paths`
+    // maps to absolute — but if any arrives relative, the daemon (whose CWD is not the work dir) would
+    // spawn the hypervisor unable to find it, and the guest would produce NO console at all. Resolving
+    // here is the safety net that made nixos/freebsd/netbsd fail with an empty console.
+    let resolve = |p: &str| -> String {
+        let path = std::path::Path::new(p);
+        if path.is_absolute() {
+            p.to_string()
+        } else {
+            std::path::Path::new(&work_dir).join(path).to_string_lossy().into_owned()
+        }
+    };
+    let kernel = resolve(&toml_scalar(&text, "kernel").ok_or("config has no kernel")?);
     let cmdline = toml_scalar(&text, "cmdline").unwrap_or_default();
     let mem = toml_scalar(&text, "memory_mib").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1024);
     let cpus = toml_scalar(&text, "vcpus").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
-    let serial = toml_scalar(&text, "serial_log").unwrap_or_else(|| "/tmp/easyvm-daemon-console.log".into());
-    let initrd = toml_scalar(&text, "initrd");
+    let serial = resolve(&toml_scalar(&text, "serial_log").unwrap_or_else(|| "console.log".into()));
+    let initrd = toml_scalar(&text, "initrd").map(|p| resolve(&p));
     // First disk path under [[disks]]
     let mut disk = None;
     let mut in_disk = false;
@@ -373,6 +387,8 @@ fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
         }
     }
     let disk = disk.ok_or("config has no [[disks]] path")?;
+    let disk = resolve(&disk);
+    let disk = resolve(&disk);
 
     // [net] tap=..., mac=... (the harness creates the tap on a bridge with 172.30.0.1/24)
     let mut tap = None;
@@ -403,6 +419,11 @@ fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
 
     let vnc_port = free_port()?;
     let mut cmd = Command::new(&d.easy_hypervisor);
+    // Run the hypervisor in the config's work dir, so any path it resolves itself (and any relative
+    // reference that slipped through) lands where the files actually are.
+    if std::path::Path::new(&work_dir).is_dir() {
+        cmd.current_dir(&work_dir);
+    }
     cmd.arg("--kernel").arg(&kernel);
     if let Some(i) = &initrd {
         cmd.arg("--initramfs").arg(i);
