@@ -43,6 +43,9 @@ struct Daemon {
     /// The reverse agent listener (guest dials 172.30.0.1:47590). Set in serve mode when the config has
     /// a net; the `agent` command proxies to whatever session is currently connected.
     agent: Mutex<Option<Arc<AgentListener>>>,
+    /// The daemon's work directory (from the config's `work_dir`, else the config's dir), used to serve
+    /// the `/shared/<name>` file exchange the easyvm client and the guest steps rely on.
+    work_dir: Mutex<String>,
 }
 
 /// A recording in progress: a background thread samples the VNC framebuffer at `1/fps`, encodes
@@ -94,6 +97,7 @@ pub(crate) fn run() {
         vm: Mutex::new(None),
         recording: Mutex::new(None),
         agent: Mutex::new(None),
+        work_dir: Mutex::new(work_dir_for_share(&config)),
     });
     if serve {
         if let Some(cfg) = &config {
@@ -183,18 +187,51 @@ pub(crate) fn run() {
 
 fn handle(mut s: TcpStream, d: Arc<Daemon>) -> std::io::Result<()> {
     let req = read_request(&mut s)?;
-    if req.path == "/api/state" {
-        let running = d.vm.lock().unwrap().as_ref().and_then(|v| v.child.as_ref()).is_some();
-        let body = if running { "{\"status\":\"running\"}" } else { "{\"status\":\"not_started\"}" };
-        return respond(&mut s, 200, "application/json", body.as_bytes());
+    // The easyvm client (what drives the easyvm-linux/bsd/solaris walkthroughs) speaks a slightly
+    // different shape than this daemon's native one. These aliases make `serve` a drop-in:
+    //   - GET /healthz   -> the literal body "ok" (the client waits for exactly that)
+    //   - GET /screen.png AND /api/screen.png -> a PNG of the current framebuffer
+    //   - GET /api/state -> {"status": ...} AND {"state": {...}} (some callers read `.state`)
+    //   - /shared/<name> POST/GET -> the work-dir share (routes to the share server below)
+    let path_only = req.path.split('?').next().unwrap_or(&req.path).to_string();
+    if path_only == "/healthz" || path_only == "/healthz/" || path_only == "/ping" {
+        return respond(&mut s, 200, "text/plain", b"ok");
     }
-    if req.path == "/api/screen.png" {
+    if path_only == "/screen.png" || path_only == "/api/screen.png" || path_only == "/api/screen" {
         return match screenshot(&d) {
             Ok(png) => respond(&mut s, 200, "image/png", &png),
             Err(e) => respond(&mut s, 500, "text/plain", e.to_string().as_bytes()),
         };
     }
-    if req.path == "/api/command" && req.method == "POST" {
+    if path_only == "/api/state" {
+        let running = d.vm.lock().unwrap().as_ref().and_then(|v| v.child.as_ref()).is_some();
+        let status = if running { "running" } else { "not_started" };
+        // Both keys so a caller reading `.status` (this daemon's native) or `.state` (easyvm's) works.
+        let body = format!(
+            "{{\"status\":\"{status}\",\"state\":{{\"status\":\"{status}\",\"running\":{running}}}}}"
+        );
+        return respond(&mut s, 200, "application/json", body.as_bytes());
+    }
+    // /shared/<name>: the guest (and the client) fetch/put files the steps exchange. Serve from the
+    // configured work dir's `shared/` subdir, read for GET, write for POST.
+    if let Some(rest) = path_only.strip_prefix("/shared/") {
+        let name = rest.replace("..", "_");
+        let work = d.work_dir.lock().unwrap().clone();
+        let dir = format!("{work}/shared");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = format!("{dir}/{name}");
+        if req.method == "POST" || req.method == "PUT" {
+            if std::fs::write(&path, &req.body).is_ok() {
+                return respond(&mut s, 200, "application/json", b"{\"ok\":true}");
+            }
+            return respond(&mut s, 500, "text/plain", b"write failed");
+        }
+        return match std::fs::read(&path) {
+            Ok(data) => respond(&mut s, 200, "application/octet-stream", &data),
+            Err(_) => respond(&mut s, 404, "text/plain", b"not found"),
+        };
+    }
+    if path_only == "/api/command" && req.method == "POST" {
         let v: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
         let out = dispatch(&d, &v);
         return respond(&mut s, 200, "application/json", out.as_bytes());
@@ -306,7 +343,23 @@ fn dispatch(d: &Daemon, v: &Value) -> String {
         }
         "state" => {
             let running = d.vm.lock().unwrap().as_ref().and_then(|v| v.child.as_ref()).is_some();
-            if running { "{\"ok\":true,\"status\":\"running\"}".into() } else { "{\"ok\":true,\"status\":\"not_started\"}".into() }
+            let status = if running { "running" } else { "not_started" };
+            // easyvm's client reads `.state` (a dict); this daemon's native readers use `.status`.
+            format!(
+                "{{\"ok\":true,\"status\":\"{status}\",\"state\":{{\"status\":\"{status}\",\"running\":{running}}}}}"
+            )
+        }
+        "snapshot" => {
+            // easyvm's `snapshot(path)` writes a frame to `path` in the daemon's work dir. We mirror it
+            // by saving a PNG of the current framebuffer there.
+            let path = v.get("path").and_then(|p| p.as_str()).unwrap_or("/tmp/easy-hypervisor-snapshot.png");
+            match screenshot(d) {
+                Ok(png) => match std::fs::write(path, &png) {
+                    Ok(()) => format!("{{\"ok\":true,\"path\":{}}}", json!(path)),
+                    Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(format!("write {path}: {e}"))),
+                },
+                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e)),
+            }
         }
         "agent" => agent_cmd(d, v),
         "qga" => {
@@ -586,12 +639,18 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
     let mut kernel = None;
+    let mut initrd = None;
     let mut cmdline = None;
     let mut disk = None;
     let mut mem = 1024u32;
     let mut cpus = 1u32;
     let mut tap: Option<String> = None;
     let mut mac: Option<String> = None;
+    // Graphics: `-machine ...,graphics=on` or any `-device virtio-vga|virtio-gpu` means the guest wants
+    // a display. The easyvm desktop walks (and the Alpine console walk) set these; a microvm console
+    // guest sets `graphics=off`. We translate either into easy-hypervisor's `--vnc` (which implies a
+    // virtio-gpu) so the client's `/screen.png` and input actually reach a framebuffer.
+    let mut graphics = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -599,6 +658,18 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
         match a {
             "-kernel" => {
                 kernel = nx.clone();
+                i += 2;
+            }
+            "-initrd" => {
+                initrd = nx.clone();
+                i += 2;
+            }
+            "-machine" => {
+                if let Some(spec) = nx.as_deref() {
+                    if spec.contains("graphics=on") {
+                        graphics = true;
+                    }
+                }
                 i += 2;
             }
             "-append" => {
@@ -640,6 +711,14 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
                             mac = Some(m.to_string());
                         }
                     }
+                    // A display adapter (virtio-vga / virtio-gpu / virtio-gpu-gl, possibly with -pci /
+                    // -device suffix) is the signal that this guest wants a framebuffer.
+                    if spec.split(',').next().map(|d| d.trim()).is_some_and(|d| {
+                        d == "virtio-vga" || d == "virtio-gpu" || d == "virtio-vga-gl"
+                            || d == "virtio-gpu-pci" || d == "virtio-vga-gl-pci" || d.starts_with("virtio-gpu")
+                    }) {
+                        graphics = true;
+                    }
                 }
                 i += 2;
             }
@@ -656,12 +735,23 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     let vnc_port = free_port()?;
     let mut cmd = Command::new(&d.easy_hypervisor);
     cmd.arg("--kernel").arg(&kernel);
+    if let Some(rd) = &initrd {
+        cmd.arg("--initramfs").arg(rd);
+    }
     cmd.arg("--disk").arg(format!("path={disk},image_type=raw"));
     cmd.arg("--cmdline").arg(cmdline.unwrap_or_default());
     cmd.arg("--cpus").arg(format!("boot={cpus}"));
     cmd.arg("--memory").arg(format!("size={mem}M"));
+    // `--vnc` implies a virtio-gpu framebuffer. Enable it whenever the guest asked for graphics OR
+    // always (harmless: a console-only guest ignores it, and it is what makes `/screen.png` valid).
+    // The console-timeout stretch of a run needs a non-erroring screenshot, so enable unconditionally.
+    let _ = graphics;
     cmd.arg("--vnc").arg(format!("127.0.0.1:{vnc_port}"));
-    cmd.arg("--serial").arg("file=/tmp/easy-hypervisor-console.log");
+    // = THE CONSOLE GOES WHERE EASYVM'S CLIENT LOOKS ==================================
+    // easyvm's `/api/state` contract (and every walkthrough) reads `<work>/console.log` for the
+    // guest's serial output. Write the serial there, not to a fixed /tmp path.
+    let console_path = format!("{}/console.log", d.work_dir.lock().unwrap());
+    cmd.arg("--serial").arg(format!("file={console_path}"));
     cmd.arg("--console").arg("off");
     if let Some(t) = &tap {
         let mut netspec = format!("tap={t}");
@@ -1273,6 +1363,25 @@ fn read_request(s: &mut TcpStream) -> std::io::Result<Req> {
         body.extend_from_slice(&tmp[..n]);
     }
     Ok(Req { method, path, body })
+}
+
+/// The work directory to serve `/shared/<name>` from: the config's `work_dir`, else the config file's
+/// own directory, else the current directory. So the easyvm client's `put_share`/`share_url` and the
+/// guest's `curl <bridge>:8080/shared/x` land on the same files the steps exchange.
+fn work_dir_for_share(config: &Option<String>) -> String {
+    if let Some(cfg) = config {
+        if let Ok(text) = std::fs::read_to_string(cfg) {
+            if let Some(w) = toml_scalar(&text, "work_dir") {
+                return w;
+            }
+        }
+        if let Some(parent) = std::path::Path::new(cfg).parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_string_lossy().into_owned();
+            }
+        }
+    }
+    std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into())
 }
 
 fn find_subsequence(hay: &[u8], needle: &[u8]) -> Option<usize> {
