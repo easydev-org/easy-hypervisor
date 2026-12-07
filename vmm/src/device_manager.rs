@@ -2408,8 +2408,12 @@ impl DeviceManager {
         {
             // Legacy i8254 PIT at the fixed PC ports 0x40-0x43. Cloud Hypervisor
             // uses a split irqchip (no in-kernel i8254), so guests such as OpenBSD
-            // need a userspace counter to calibrate their delay loops at boot.
-            let pit_device = devices::i8254::I8254Pit::new();
+            // need a userspace counter to calibrate their delay loops, and legacy
+            // illumos uses the PIT as its system clock via periodic IRQ0 ticks.
+            let irq0_group = interrupt_manager
+                .create_group(LegacyIrqGroupConfig { irq: 0 })
+                .map_err(DeviceManagerError::CreateInterruptGroup)?;
+            let pit_device = devices::i8254::I8254Pit::new(Some(irq0_group));
             let pit_pio_address: u16 = 0x40;
             self.address_manager
                 .allocator
