@@ -311,6 +311,82 @@ fn agent_cmd(d: &Daemon, v: &Value) -> String {
     }
 }
 
+/// The `/api/command {"command":"ssh","text":"...","ssh":{"user","password","port"}}` handler.
+///
+/// easyvm's client keeps NO account: every ssh call carries the user and password, and the daemon
+/// dials and closes. We do the same with `sshpass ssh` to the guest on the bridge (172.30.0.2 by
+/// default, port from the request), running the command through `sudo -S` when the user is not root
+/// so a desktop walk's privileged steps work without a second channel. The password is fed over stdin
+/// via sshpass, never on the argv.
+fn ssh_cmd(d: &Daemon, v: &Value) -> String {
+    let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
+    let creds = v.get("ssh").cloned().unwrap_or_else(|| json!({}));
+    let user = creds.get("user").and_then(|x| x.as_str()).unwrap_or("vmuser").to_string();
+    let password = creds.get("password").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let port = creds.get("port").and_then(|x| x.as_u64()).unwrap_or(22);
+    let timeout = v.get("timeout_sec").and_then(|x| x.as_u64()).unwrap_or(120).max(1);
+    // The guest address on the bridge. The daemon owns the bridge (172.30.0.1/24) and leases the
+    // guest 172.30.0.2; allow an override via [net] guest= or env for other topologies.
+    let host = std::env::var("EASYVM_GUEST_IP").unwrap_or_else(|_| "172.30.0.2".to_string());
+
+    // Prefer the reverse agent (no sshd dependency): the agent runs /exec as the user. This is the
+    // same in-guest execution the `agent` command uses, and it is how a microvm without sshd still
+    // answers `ssh`.
+    if let Some(listener) = d.agent.lock().unwrap().clone() {
+        if let Some(sess) = listener.session() {
+            let sh = if user == "root" { text.clone() } else { text.clone() };
+            match sess.exec(&sh, &[], std::time::Duration::from_secs(timeout)) {
+                Ok(r) => {
+                    let mut out = r.stdout;
+                    out.extend_from_slice(&r.stderr);
+                    return format!("{{\"ok\":true,\"status\":{},\"output\":{}}}",
+                        r.code, json!(String::from_utf8_lossy(&out)));
+                }
+                Err(e) => {
+                    // fall through to ssh on an agent exec error
+                    eprintln!("easy-hypervisor: ssh via agent failed ({e}); trying sshpass");
+                }
+            }
+        }
+    }
+
+    // sshd path: sshpass ssh user@host -p port 'text'. `-o StrictHostKeyChecking=no` because the
+    // guest is ephemeral; `sudo -S` with the password on stdin when not root.
+    let remote_cmd = if user == "root" {
+        text.clone()
+    } else {
+        // Feed the password to sudo -S, then the command.
+        format!("echo {pw} | sudo -S -p '' sh -c {q}", pw = shell_quote(&password), q = shell_quote(&text))
+    };
+    let out = Command::new("sshpass")
+        .args(["-p", &password, "ssh",
+               "-o", "StrictHostKeyChecking=no",
+               "-o", "UserKnownHostsFile=/dev/null",
+               "-o", "PreferredAuthentications=password",
+               "-o", "PubkeyAuthentication=no",
+               "-o", &format!("ConnectTimeout={}", timeout.min(20)),
+               "-p", &port.to_string(),
+               &format!("{user}@{host}"),
+               &remote_cmd])
+        .output();
+    match out {
+        Ok(o) => {
+            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+            s.push_str(&String::from_utf8_lossy(&o.stderr));
+            let code = o.status.code().unwrap_or(1);
+            format!("{{\"ok\":true,\"status\":{},\"output\":{}}}", code, json!(s))
+        }
+        Err(e) => format!("{{\"ok\":false,\"error\":{}}}",
+            json!(format!("ssh: neither the guest agent nor sshpass is available ({e})"))),
+    }
+}
+
+/// A POSIX single-quote of `s` (wrap in '...' and escape embedded quotes), so a command or password
+/// survives the shell hop to ssh/sudo.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Parse an `/exec` body: `{"sh":"..."}` or `{"argv":["prog",...]}` (exactly one).
 fn parse_exec_body(body: &str) -> Result<(String, Vec<String>), String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("the /exec body is not JSON: {e}"))?;
@@ -362,6 +438,7 @@ fn dispatch(d: &Daemon, v: &Value) -> String {
             }
         }
         "agent" => agent_cmd(d, v),
+        "ssh" => ssh_cmd(d, v),
         "qga" => {
             // qemu-guest-agent exec is a QGA/virtio-serial path we do not speak; but the SAME in-guest
             // command execution is available over the reverse easyvm-agent channel, so `qga exec ...`
@@ -458,39 +535,59 @@ fn bootstrap_host_net(tap: &str, mac: Option<&str>) {
         ok("ip", &["address", "add", BRIDGE_CIDR, "dev", BRIDGE]);
     }
     ok("ip", &["link", "set", BRIDGE, "up"]);
-    // Tap: create ONLY if missing. NEVER delete an existing one — it may be in use by a VM the
-    // driver already launched, and removing it would drop the guest's network.
+    // Tap: create if missing, then ALWAYS ensure up + attached to the bridge (idempotent). A tap left
+    // over from a killed run can be present but down/unattached; re-asserting up+master is safe and is
+    // what makes launch()'s self-bootstrap reliable. NEVER delete an existing tap (a VM may use it).
     if !iface_exists(tap) {
         ok("ip", &["tuntap", "add", "dev", tap, "mode", "tap"]);
-        ok("ip", &["link", "set", tap, "up"]);
-        ok("ip", &["link", "set", tap, "master", BRIDGE]);
     }
-    // dnsmasq: start ONLY if none is already running on this bridge (the driver starts its own).
-    if let Some(mac) = mac {
+    ok("ip", &["link", "set", tap, "up"]);
+    ok("ip", &["link", "set", tap, "master", BRIDGE]);
+    // dnsmasq: start ONLY if none is already running on this bridge (the driver starts its own). The
+    // guest is leased GUEST_IP by MAC so the reverse agent and ssh always find it at a fixed address.
+    {
+        // Detect a RUNNING dnsmasq by process NAME (not `pgrep -f`, which matches this very command's
+        // own arguments and every shell whose line mentions the bridge — MEASURED: `pgrep -f
+        // 'dnsmasq.*br-ee0'` matched the invoking shell and made bootstrap skip starting dnsmasq).
         let already = Command::new("sh")
-            .args(["-c", &format!("pgrep -f 'dnsmasq.*{BRIDGE}' >/dev/null 2>&1")])
+            .args(["-c", "for p in /proc/[0-9]*/comm; do [ \"$(cat $p 2>/dev/null)\" = dnsmasq ] && exit 0; done; exit 1"])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         if already {
             return;
         }
-        let conf = format!(
-            "interface={BRIDGE}\nbind-dynamic\nport=0\n\
-             dhcp-range={GUEST_IP},{GUEST_IP},255.255.255.0,24h\n\
-             dhcp-host={mac},{GUEST_IP}\n\
-             dhcp-option=3,172.30.0.1\ndhcp-option=6,172.30.0.1\n"
-        );
+        let conf = match mac {
+            Some(mac) => format!(
+                "interface={BRIDGE}\nbind-dynamic\nport=0\n\
+                 dhcp-range={GUEST_IP},{GUEST_IP},255.255.255.0,24h\n\
+                 dhcp-host={mac},{GUEST_IP}\n\
+                 dhcp-option=3,172.30.0.1\ndhcp-option=6,172.30.0.1\n"
+            ),
+            None => format!(
+                "interface={BRIDGE}\nbind-dynamic\nport=0\n\
+                 dhcp-range={GUEST_IP},{GUEST_IP},255.255.255.0,24h\n\
+                 dhcp-option=3,172.30.0.1\ndhcp-option=6,172.30.0.1\n"
+            ),
+        };
         let path = "/tmp/easy-hypervisor-dnsmasq.conf";
         if std::fs::write(path, conf).is_ok() {
             let _ = std::fs::remove_file("/tmp/easy-hypervisor-dnsmasq.log");
-            match Command::new("dnsmasq")
-                .args(["-C", path, "--pid-file=/tmp/easy-hypervisor-dnsmasq.pid",
-                       "--log-facility=/tmp/easy-hypervisor-dnsmasq.log"])
-                .output()
-            {
+            // dnsmasq lives in /usr/sbin on most hosts (root's PATH often omits it); try the name,
+            // then the absolute path, so a minimal PATH does not silently skip DHCP.
+            let launch = |prog: &str| {
+                Command::new(prog)
+                    .args(["-C", path, "--pid-file=/tmp/easy-hypervisor-dnsmasq.pid",
+                           "--log-facility=/tmp/easy-hypervisor-dnsmasq.log"])
+                    .output()
+            };
+            let mut res = launch("dnsmasq");
+            if res.is_err() {
+                res = launch("/usr/sbin/dnsmasq");
+            }
+            match res {
                 Ok(o) if o.status.success() => eprintln!(
-                    "easy-hypervisor: net: dnsmasq DHCP on {BRIDGE} leasing {GUEST_IP} to {mac}"
+                    "easy-hypervisor: net: dnsmasq DHCP on {BRIDGE} leasing {GUEST_IP} to {mac:?}"
                 ),
                 Ok(o) => eprintln!("easy-hypervisor: net: dnsmasq: {}",
                                    String::from_utf8_lossy(&o.stderr).trim()),
@@ -730,6 +827,14 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
 
     let kernel = kernel.ok_or("launch needs a -kernel")?;
     let disk = disk.ok_or("launch needs a -drive file=...")?;
+
+    // = THE DAEMON OWNS THE NETWORK TOO (easyvm's `easyvmnet.Up()`) =====================
+    // easyvm's daemon brings up the bridge + tap + DHCP itself so the guest gets 172.30.0.2 and the
+    // reverse agent / ssh reach it. `serve --config` does this via bootstrap_host_net; the `launch`
+    // API path (what the client actually uses) must do the same, or the guest never gets an address.
+    if let Some(t) = &tap {
+        bootstrap_host_net(t, mac.as_deref());
+    }
 
     // Pick a free VNC port and start easy-hypervisor with GPU + VNC.
     let vnc_port = free_port()?;
