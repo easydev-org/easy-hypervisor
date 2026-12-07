@@ -2404,6 +2404,29 @@ impl DeviceManager {
                 Some(GenericAddress::io_port_address::<u32>(pm_timer_pio_address));
         }
 
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Legacy i8254 PIT at the fixed PC ports 0x40-0x43. Cloud Hypervisor
+            // uses a split irqchip (no in-kernel i8254), so guests such as OpenBSD
+            // need a userspace counter to calibrate their delay loops at boot.
+            let pit_device = devices::i8254::I8254Pit::new();
+            let pit_pio_address: u16 = 0x40;
+            self.address_manager
+                .allocator
+                .lock()
+                .unwrap()
+                .allocate_io_addresses(Some(GuestAddress(pit_pio_address.into())), 0x4, None)
+                .ok_or(DeviceManagerError::AllocateIoPort)?;
+            // The bus holds only weak references, so keep the device alive in
+            // `bus_devices` (as every other device does) before inserting.
+            self.bus_devices
+                .push(Arc::clone(&pit_device) as Arc<dyn BusDeviceSync>);
+            self.address_manager
+                .io_bus
+                .insert(pit_device, pit_pio_address.into(), 0x4)
+                .map_err(DeviceManagerError::BusError)?;
+        }
+
         Ok(Some(ged_device))
     }
 

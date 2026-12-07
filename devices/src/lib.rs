@@ -16,6 +16,8 @@ pub mod aia;
 pub mod debug_console;
 #[cfg(target_arch = "aarch64")]
 pub mod gic;
+#[cfg(target_arch = "x86_64")]
+pub mod i8254;
 pub mod interrupt_controller;
 #[cfg(target_arch = "x86_64")]
 pub mod ioapic;
