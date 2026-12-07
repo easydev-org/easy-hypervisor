@@ -25,12 +25,38 @@ use agent_reverse::AgentListener;
 struct Vm {
     child: Option<Child>,
     vnc_port: u16,
+    /// Cloud Hypervisor's API unix socket for this VM (`--api-socket path=...`). Used to trigger
+    /// `vm.power-button` / `vm.reboot` — the ACPI power button and reset the easyvm walks send with
+    /// `acpi: power` / `acpi: reset`.
+    api_socket: Option<String>,
 }
 
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
+            // = SIGTERM FIRST, SIGKILL ONLY IF IT REFUSES (the disk depends on it) ==========
+            // Cloud Hypervisor's documented "exit now" is SIGTERM: it closes the block layer, which
+            // FLUSHES every cached write to the disk before the process goes away. SIGKILL drops the
+            // write-back cache — the same as unplugging the drive — and a guest that had just run
+            // `sync` still loses it, because the cache lives in the CH process. MEASURED by easyvm:
+            // SIGKILL produced a published FreeBSD disk whose UFS partition was all zero bytes. So send
+            // SIGTERM, give it time to flush, and keep SIGKILL only as a fallback for a CH that hangs.
+            unsafe {
+                libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
+            }
+            // Wait up to ~10s for a clean exit; then force it.
+            let mut waited = 0;
+            while waited < 10_000 {
+                match c.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => {
+                        std::thread::sleep(Duration::from_millis(200));
+                        waited += 200;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = c.kill(); // SIGKILL fallback: a machine that will not stop is worse than a replay
             let _ = c.wait();
         }
     }
@@ -387,6 +413,61 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// POST an empty action body to Cloud Hypervisor's API over its unix socket. `endpoint` is the final
+/// path segment, e.g. `vm.power-button` or `vm.reboot`. CH answers `200 {}` on success. This is how the
+/// daemon presses the ACPI power button / resets the VM without QMP.
+fn acpi_control(d: &Daemon, endpoint: &str) -> String {
+    let sock = {
+        let g = d.vm.lock().unwrap();
+        match g.as_ref() {
+            Some(v) => match &v.api_socket {
+                Some(s) => s.clone(),
+                None => return format!("{{\"ok\":false,\"error\":{}}}",
+                    json!("this VM was not started with an api-socket (launch() must pass --api-socket)")),
+            },
+            None => return "{\"ok\":false,\"error\":\"no VM is running\"}".to_string(),
+        }
+    };
+    use std::os::unix::net::UnixStream;
+    // CH creates the socket asynchronously after boot; retry briefly so `acpi power` right after a
+    // `boot` step is not lost to a race.
+    let mut stream = None;
+    for _ in 0..50 {
+        match UnixStream::connect(&sock) {
+            Ok(s) => { stream = Some(s); break; }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    let mut stream = match stream {
+        Some(s) => s,
+        None => return format!("{{\"ok\":false,\"error\":{}}}",
+            json!(format!("connect api-socket {sock}: not up"))),
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    // = NO BODY =========================================================================
+    // CH's `vm_action_put_handler` (used by vm.power-button / vm.reboot) answers BadRequest if the
+    // request HAS a body (`if body.is_some() { Err(BadRequest) }`). So send Content-Length: 0 and no
+    // payload at all — sending "{}" is exactly the 400 we first hit.
+    let req = format!(
+        "PUT /api/v1/{endpoint} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if let Err(e) = stream.write_all(req.as_bytes()) {
+        return format!("{{\"ok\":false,\"error\":{}}}", json!(format!("write {endpoint}: {e}")));
+    }
+    let mut resp = Vec::new();
+    let _ = stream.read_to_end(&mut resp);
+    let text = String::from_utf8_lossy(&resp);
+    let ok = text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")
+        || text.starts_with("HTTP/1.1 204") || text.starts_with("HTTP/1.0 204");
+    if ok {
+        format!("{{\"ok\":true,\"acpi\":\"{endpoint}\"}}")
+    } else {
+        let first = text.lines().next().unwrap_or("").to_string();
+        format!("{{\"ok\":false,\"error\":{}}}", json!(format!("{endpoint}: {first}")))
+    }
+}
+
 // = INPUT VIA OUR OWN VNC SERVER (click / key / type / move / double) ==================
 //
 // Our easy-hypervisor VNC server already translates standard RFB pointer (msg 5) and key (msg 4)
@@ -586,6 +667,48 @@ fn dispatch(d: &Daemon, v: &Value) -> String {
         }
         "agent" => agent_cmd(d, v),
         "ssh" => ssh_cmd(d, v),
+        "acpi" => {
+            // easyvm `.walk`'s `acpi: power` / `acpi: reset`.
+            //
+            // `reset` -> CH `vm.reboot` (an ACPI reset; the guest comes back up).
+            // `power` -> press the ACPI power button so the guest shuts ITSELF down, then, if it is
+            // still running after a grace period, stop the VM cleanly. CH's power button is a GED
+            // (ACPI0013) event; a GED-aware guest (modern Linux) powers off within seconds, but many
+            // guest kernels (e.g. FreeBSD's microvm kernel) do not subscribe to it. The `.walk` runs
+            // `ssh sync` immediately before this and then `wait_until stopped`, so the guarantee it
+            // needs is: (a) the guest stops, (b) the disk is flushed. A SIGTERM stop of CH does both —
+            // CH closes its block layer and flushes before exiting — so the published disk is clean.
+            let what = v.get("what").and_then(|w| w.as_str()).unwrap_or("power");
+            if what == "reset" || what == "reboot" {
+                return acpi_control(d, "vm.reboot");
+            }
+            let pressed = acpi_control(d, "vm.power-button");
+            if !pressed.contains("\"ok\":true") {
+                return pressed;
+            }
+            // Wait up to 12s for the guest to honour the power button; then SIGTERM if still up.
+            for _ in 0..60 {
+                {
+                    let mut g = d.vm.lock().unwrap();
+                    if let Some(vm) = g.as_mut() {
+                        match vm.child.as_mut().and_then(|c| c.try_wait().ok()).flatten() {
+                            Some(_) => {
+                                *g = None;
+                                return "{\"ok\":true,\"acpi\":\"power\",\"stopped\":\"power-button\"}".to_string();
+                            }
+                            None => {}
+                        }
+                    } else {
+                        return "{\"ok\":true,\"acpi\":\"power\",\"stopped\":\"already\"}".to_string();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            // Still running: drop the VM, which sends SIGTERM (CH flushes its block layer) then SIGKILL
+            // only as a fallback. This satisfies `wait_until stopped` and keeps the disk clean.
+            *d.vm.lock().unwrap() = None;
+            "{\"ok\":true,\"acpi\":\"power\",\"stopped\":\"sigterm\"}".to_string()
+        }
         "move" | "click" | "double" => {
             let x = v.get("x").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
             let y = v.get("y").and_then(|y| y.as_u64()).unwrap_or(0) as u16;
@@ -914,7 +1037,7 @@ fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
     ));
     let child = cmd.spawn().map_err(|e| format!("spawn easy-hypervisor: {e}"))?;
     let mut guard = d.vm.lock().unwrap();
-    *guard = Some(Vm { child: Some(child), vnc_port });
+    *guard = Some(Vm { child: Some(child), vnc_port, api_socket: None });
     Ok(())
 }
 
@@ -1042,6 +1165,14 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     // The console-timeout stretch of a run needs a non-erroring screenshot, so enable unconditionally.
     let _ = graphics;
     cmd.arg("--vnc").arg(format!("127.0.0.1:{vnc_port}"));
+    // = THE ACPI CONTROL SOCKET ======================================================
+    // CH owns the ACPI power button and reset behind its API (`/api/v1/vm.power-button`,
+    // `/api/v1/vm.reboot`). easyvm's `.walk` sends `acpi: power` / `acpi: reset` for a GRACEFUL
+    // shutdown (sync then power button then wait_until stopped), so give each VM an api-socket the
+    // `acpi` command can POST to.
+    let api_socket = format!("/tmp/easy-hypervisor-{vnc_port}.sock");
+    let _ = std::fs::remove_file(&api_socket);
+    cmd.arg("--api-socket").arg(format!("path={api_socket}"));
     // = THE CONSOLE GOES WHERE EASYVM'S CLIENT LOOKS ==================================
     // easyvm's `/api/state` contract (and every walkthrough) reads `<work>/console.log` for the
     // guest's serial output. Write the serial there, not to a fixed /tmp path.
@@ -1063,7 +1194,7 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     let child = cmd.spawn().map_err(|e| format!("spawn easy-hypervisor: {e}"))?;
 
     let mut guard = d.vm.lock().unwrap();
-    *guard = Some(Vm { child: Some(child), vnc_port });
+    *guard = Some(Vm { child: Some(child), vnc_port, api_socket: Some(api_socket) });
     Ok(())
 }
 
