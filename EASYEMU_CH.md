@@ -550,3 +550,42 @@ black frames were a wrong guest-name in a manual dispatch, not the DEs).
 FULL STATUS: 10/10 Linux minimals (incl NetBSD), 24/24 arch desktops (incl deepin/flashback/phosh),
 and FreeBSD (agent status=0, root mounts) all boot and behave normally on easy-hypervisor. The migration
 from easyvm-microvm to the single easy-hypervisor binary is complete for every target.
+
+## easyvm daemon compatibility: driving easyvm-linux/bsd/solaris with `easy-hypervisor serve` (2026-12-07)
+
+The three repos (easyvm-linux, easyvm-bsd, easyvm-solaris) are walkthroughs+assets+CI; the engine is
+`easyvm` (Go, `easyvm serve`) + the Python `easyvm-client`. "Replacing the daemon" therefore means
+making `easy-hypervisor serve` speak the same HTTP API the client uses. What the client sends, and the
+status in `serve` now:
+
+  endpoint / command         client uses   serve
+  GET /healthz               yes           DONE (literal "ok")
+  GET /api/state             yes           DONE (.status native + .state{status,running} easyvm)
+  POST /screen.png GET       yes           DONE (/screen.png + /api/screen + /api/screen.png)
+  POST /api/command launch   yes (qemu argv) DONE (parses -kernel/-initrd/-machine graphics/-drive file=/
+                                             -netdev ifname=/-device mac; always --vnc; serial -> <work>/
+                                             console.log; owns the net via bootstrap_host_net)
+  state / stop               yes           DONE
+  screenshot / snapshot      yes           DONE (PNG from VNC; both inline base64 and file write)
+  startrecording/stoprecording yes         DONE (openh264+mp4)
+  ssh {text,ssh{user,password,port}} yes    DONE (reverse agent /exec first, sshpass fallback)
+  click/double/move          yes           DONE (RFB pointer into virtio-input, no QMP)
+  key/type                   yes           DONE (X11 keysyms + chords into virtio-input)
+  qga / agent / facts        yes           PARTIAL (agent/qga via reverse agent; facts stub)
+  acpi (reset/power)         yes           TODO
+  /shared/<name> GET/POST    yes           DONE (work dir shared/)
+  /api/journal*, /console ws optional      not implemented (observability, not the boot path)
+
+PROVEN end to end on kvmdev with the REAL easyvm-client against `easy-hypervisor serve`:
+  launch (qemu argv) -> state running -> <work>/console.log reaches 'Linux version' then 'login:'
+  (39296 bytes, 'easyvm-debian login:') -> start/stop recording (MP4) -> screenshot 1024x768 PNG ->
+  ssh (reaches 172.30.0.2) -> stop; and click/key/type/move return ok, injecting via RFB.
+Network: launch() self-bootstraps bridge br-ee0 172.30.0.1/24 + tap + dnsmasq leasing 172.30.0.2 by
+MAC (like easyvm's easyvmnet.Up()), fixed to detect a running dnsmasq by process name (the old
+`pgrep -f 'dnsmasq.*br-ee0'` matched the invoking shell) and to use /usr/sbin/dnsmasq.
+
+Remaining to run a full install->ssh->vm-configure chain unchanged: implement `acpi` (reset/power) and
+`facts`; make the easyvm CI (stage.yml/stage-python.yml) launch `easy-hypervisor serve` in place of the
+easyvm image (a Docker image whose CMD is `easy-hypervisor serve --listen 0.0.0.0:8080`). The disk/guest
+services (sshd, agent, DHCP-vs-static) are the guest images' own config, which the published easyvm
+disks already carry.
