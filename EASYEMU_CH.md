@@ -620,3 +620,24 @@ NOT YET BOOTING on CH — illumos (omnios-ssh.qcow2):
 
 So: Linux and FreeBSD installed disks boot on easy-hypervisor; illumos does not yet, for the two
 structural reasons above.
+
+## Direct installed-disk boot test on easy-hypervisor — per-distro evidence (2026-12-07)
+
+Booted each distro's PUBLISHED installed qcow2 directly on easy-hypervisor (no installer). Boot TYPE
+matters: CH has UEFI (its edk2 CLOUDHV.fd) and direct-kernel only — NO SeaBIOS and NO std-VGA.
+
+| disk (from easyvm-*)              | boot type | on CH |
+|-----------------------------------|-----------|-------|
+| linux-anduinos-vm (Linux)         | GPT/UEFI  | BOOTS -> full desktop (VNC screenshot: AnduinOS "Welcome Home" wizard, dock, wallpaper) |
+| bsd-freebsd-vm (FreeBSD)          | GPT/UEFI  | BOOTS -> serial "FreeBSD/amd64 (easyvm-freebsd) login:", lightdm started |
+| bsd-openbsd-ssh (OpenBSD)         | GPT/UEFI  | loader BOOTX64 runs, "booting hd0a:/bsd ... entry point at 0x1010", then HANGS (CPU 0%, no serial/VGA/DHCP) |
+| bsd-netbsd-install (NetBSD)       | BIOS/MBR (0xa9) | CANNOT: CH has no SeaBIOS; the disk is BIOS-boot (nb: NetBSD itself DOES support UEFI; this easyvm disk is deliberately MBR per its install.walk) |
+| omnios-ssh (illumos)              | UEFI loader | loader+kernel banner, opens rpool, but console is std-VGA (CH has none) and virtio is legacy vs CH's modern-only; never reaches multi-user |
+
+Evidence kept: /tmp/la.png (AnduinOS desktop), FreeBSD login on serial, OpenBSD 'entry point' hang,
+illumos on qemu shows 'omnios console login:' on VGA (proving console=VGA not serial).
+
+So on CH: Linux and FreeBSD installed disks boot directly; OpenBSD hangs at kernel entry; NetBSD needs
+a UEFI disk or SeaBIOS; illumos needs std-VGA + transitional virtio. Full "all distros boot" needs
+CH to gain (a) SeaBIOS/legacy boot, (b) a std-VGA-compatible console device, and (c) investigation of
+the OpenBSD early-entry hang — sizeable VMM work, not config.
