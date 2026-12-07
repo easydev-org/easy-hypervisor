@@ -3712,7 +3712,7 @@ impl DeviceManager {
             self.pci_resources(&id, pci_segment_id, None)?;
 
         // Match the UEFI PciBusDxe deterministic BAR assignment (window base).
-        let fb_base: u64 = arch::layout::MEM_32BIT_DEVICES_START.0; // 0xc0000000
+        let fb_base: u64 = 0xc000_0000;
         let mmio_base: u64 = 0xc100_a000;
         {
             let mut alloc = self.pci_segments[pci_segment_id as usize]
@@ -3732,52 +3732,25 @@ impl DeviceManager {
 
         let mut dev = virtio_devices::std_vga::StdVga::new(pci_device_bdf, fb.clone());
         dev.set_bar_bases(fb_base, mmio_base);
-
-        // Register a 16 MiB memfd as guest RAM at the BAR0 address so CPU/MMIO
-        // accesses to the framebuffer hit RAM directly (no exit).
-        let fd = unsafe {
-            let name = c"easystdvgafb";
-            libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC as u32)
-        };
-        if fd < 0 {
-            return Err(DeviceManagerError::PmemFileSetLen {
-                path: std::path::PathBuf::from("memfd:easystdvgafb"),
-                source: std::io::Error::last_os_error(),
-            });
-        }
-        // SAFETY: fd is a valid memfd we just created.
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"easystdvgafb".as_ptr(), libc::MFD_CLOEXEC as u32) };
+        if fd < 0 { return Err(DeviceManagerError::PmemFileSetLen { path: std::path::PathBuf::from("memfd:easystdvgafb"), source: std::io::Error::last_os_error() }); }
         let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
-        file.set_len(PCI_VGA_FB_SIZE)
-            .map_err(|e| DeviceManagerError::PmemFileSetLen {
-                path: std::path::PathBuf::from("memfd:easystdvgafb"),
-                source: e,
-            })?;
+        file.set_len(PCI_VGA_FB_SIZE).map_err(|e| DeviceManagerError::PmemFileSetLen { path: std::path::PathBuf::from("memfd:easystdvgafb"), source: e })?;
         let cloned_file = file.try_clone().map_err(DeviceManagerError::CloneFile)?;
-        let mmap_region = MmapRegion::build(
-            Some(FileOffset::new(cloned_file, 0)),
-            PCI_VGA_FB_SIZE as usize,
-            PROT_READ | PROT_WRITE,
-            MAP_NORESERVE | MAP_SHARED,
-        )
-        .map_err(DeviceManagerError::NewMmapRegion)?;
-        let mapping = GuestRegion::from_mmap(
-            mmap_region,
-            GuestAddress(fb_base),
-            Arc::clone(&self.address_manager.vm),
-            Arc::clone(self.memory_manager.lock().unwrap().memory_slot_allocator()),
-            false,
-            false,
-            false,
-            hypervisor::MemoryVisibility::Shared,
-        )
-        .map_err(DeviceManagerError::RegisterGuestRegion)?;
+        let mmap_region = MmapRegion::build(Some(FileOffset::new(cloned_file, 0)), PCI_VGA_FB_SIZE as usize, PROT_READ | PROT_WRITE, MAP_NORESERVE | MAP_SHARED).map_err(DeviceManagerError::NewMmapRegion)?;
+        let mapping = GuestRegion::from_mmap(mmap_region, GuestAddress(fb_base), Arc::clone(&self.address_manager.vm), Arc::clone(self.memory_manager.lock().unwrap().memory_slot_allocator()), false, false, false, hypervisor::MemoryVisibility::Shared).map_err(DeviceManagerError::RegisterGuestRegion)?;
         mapping.register().map_err(DeviceManagerError::RegisterGuestRegion)?;
-        eprintln!("EASYSTDVGA memfd region at BAR0={fb_base:#x}");
-
         {
-            let rf = file.try_clone().map_err(DeviceManagerError::CloneFile)?;
-            dev.spawn_repaint(rf, PCI_VGA_FB_SIZE);
+            use vm_memory::GuestAddressSpace;
+            let g = self.memory_manager.lock().unwrap().guest_memory();
+            let guard = g.memory();
+            use vm_memory::GuestMemoryRegion;
+            for r in guard.iter() {
+                eprintln!("EASYSTDVGA post-region {:x}..{:x}", r.start_addr().0, r.start_addr().0+r.len());
+            }
         }
+        let rf = file.try_clone().map_err(DeviceManagerError::CloneFile)?;
+        dev.spawn_repaint_memfd(rf, PCI_VGA_FB_SIZE);
         let std_vga = Arc::new(Mutex::new(dev));
 
         let (bars, new_resources) = self.allocate_pci_bars(

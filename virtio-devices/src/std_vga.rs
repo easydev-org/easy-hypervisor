@@ -66,6 +66,7 @@ const VBE_DISPI_INDEX_XRES: u16 = 1;
 const VBE_DISPI_INDEX_YRES: u16 = 2;
 const VBE_DISPI_INDEX_BPP: u16 = 3;
 const VBE_DISPI_INDEX_ENABLE: u16 = 4;
+const VBE_DISPI_INDEX_VIDEO_MEMORY_64K: u16 = 0x0a;
 const VBE_DISPI_ENABLED: u16 = 0x01;
 const VBE_DISPI_ID5: u16 = 0xb0c5;
 
@@ -128,6 +129,7 @@ pub struct StdVga {
     config: PciConfiguration,
     pub vga: Arc<Mutex<VgaRegs>>,
     fb: SharedFb,
+    vram: Arc<Mutex<Vec<u8>>>,
     running: Arc<AtomicBool>,
     bdf: pci::PciBdf,
     fb_bar_base: Option<u64>,
@@ -154,6 +156,7 @@ impl StdVga {
             config,
             vga: Arc::new(Mutex::new(VgaRegs::default())),
             fb,
+            vram: Arc::new(Mutex::new(vec![0u8; PCI_VGA_FB_SIZE as usize])),
             running: Arc::new(AtomicBool::new(true)),
             bdf,
             fb_bar_base: None,
@@ -166,61 +169,69 @@ impl StdVga {
         self.mmio_bar_base = Some(mmio_base);
     }
 
-    /// Repaint thread: independently mmap the framebuffer memfd and copy it into
-    /// the shared VNC framebuffer at the VBE-selected resolution.
-    pub fn spawn_repaint(&self, file: std::fs::File, size: u64) {
+    /// Repaint thread: copy the VRAM backing into the shared VNC framebuffer.
+    pub fn spawn_repaint(&self) {
         let fb = self.fb.clone();
         let vga = self.vga.clone();
+        let vram = self.vram.clone();
         let running = self.running.clone();
         thread::Builder::new()
             .name("std-vga-repaint".into())
             .spawn(move || {
-                // SAFETY: mmap of a valid memfd we own; unmapped before return.
-                let ptr = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        size as usize,
-                        libc::PROT_READ,
-                        libc::MAP_SHARED,
-                        std::os::fd::AsRawFd::as_raw_fd(&file),
-                        0,
-                    )
-                };
-                if ptr == libc::MAP_FAILED {
-                    return;
-                }
-                let base = ptr as *const u8;
                 while running.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(33));
                     let (w, h) = {
                         let r = vga.lock().unwrap_or_else(|e| e.into_inner());
                         if r.vbe_xres > 0 && r.vbe_yres > 0 {
                             (r.vbe_xres as usize, r.vbe_yres as usize)
-                        } else {
-                            (1024, 768)
-                        }
+                        } else { (1024, 768) }
                     };
                     let need = w * h * 4;
-                    if need as u64 > size {
-                        continue;
-                    }
-                    // SAFETY: reading `need` bytes from our own mmap of the memfd.
-                    let slice = unsafe { std::slice::from_raw_parts(base, need) };
+                    let v = vram.lock().unwrap_or_else(|e| e.into_inner());
+                    if need > v.len() { continue; }
                     let mut f = fb.lock().unwrap_or_else(|e| e.into_inner());
                     if f.width as usize != w || f.height as usize != h {
-                        f.width = w as u32;
-                        f.height = h as u32;
+                        f.width = w as u32; f.height = h as u32;
                     }
-                    if f.pixels.len() != need || f.pixels[..] != slice[..] {
+                    if f.pixels.len() != need || f.pixels[..] != v[..need] {
                         f.pixels.clear();
-                        f.pixels.extend_from_slice(slice);
+                        f.pixels.extend_from_slice(&v[..need]);
                         f.generation = f.generation.wrapping_add(1);
                     }
                 }
-                // SAFETY: matching munmap.
-                unsafe { libc::munmap(ptr, size as usize) };
             })
             .expect("spawn std-vga repaint");
+    }
+
+    /// Repaint from a memfd-backed framebuffer (BAR0 is KVM RAM).
+    pub fn spawn_repaint_memfd(&self, file: std::fs::File, size: u64) {
+        let fb = self.fb.clone();
+        let vga = self.vga.clone();
+        let running = self.running.clone();
+        thread::Builder::new().name("std-vga-repaint".into()).spawn(move || {
+            let ptr = unsafe { libc::mmap(std::ptr::null_mut(), size as usize, libc::PROT_READ,
+                libc::MAP_SHARED, std::os::fd::AsRawFd::as_raw_fd(&file), 0) };
+            if ptr == libc::MAP_FAILED { return; }
+            let base = ptr as *const u8;
+            while running.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(33));
+                let (w, h) = { let r = vga.lock().unwrap_or_else(|e| e.into_inner());
+                    if r.vbe_xres > 0 && r.vbe_yres > 0 { (r.vbe_xres as usize, r.vbe_yres as usize) } else { (1024, 768) } };
+                let need = w * h * 4;
+                if need as u64 > size { continue; }
+                let slice = unsafe { std::slice::from_raw_parts(base, need) };
+                static RC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let rc = RC.fetch_add(1, Ordering::Relaxed);
+                if rc % 90 == 0 { let nz = slice.iter().filter(|&&b| b!=0).count();
+                    eprintln!("EASYSTDVGA repaint nz={nz} {w}x{h}"); }
+                let mut f = fb.lock().unwrap_or_else(|e| e.into_inner());
+                if f.width as usize != w || f.height as usize != h { f.width=w as u32; f.height=h as u32; }
+                if f.pixels.len() != need || f.pixels[..] != slice[..] {
+                    f.pixels.clear(); f.pixels.extend_from_slice(slice); f.generation=f.generation.wrapping_add(1);
+                }
+            }
+            unsafe { libc::munmap(ptr, size as usize); }
+        }).expect("spawn std-vga repaint");
     }
 }
 
@@ -309,6 +320,16 @@ impl PciDevice for StdVga {
         if rc < 30 && bar_idx == 0 {
             eprintln!("EASYSTDVGA read_bar ENTRY bar={bar_idx} off={offset:#x} len={}", data.len());
         }
+        if bar_idx == PCI_VGA_FB_BAR {
+            static R0: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let c=R0.fetch_add(1,Ordering::Relaxed); if c%500==0 { eprintln!("EASYSTDVGA read_bar0 count={c}"); }
+            let v = self.vram.lock().unwrap_or_else(|e| e.into_inner());
+            let off = offset as usize;
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = v.get(off + i).copied().unwrap_or(0);
+            }
+            return;
+        }
         if bar_idx != PCI_VGA_MMIO_BAR {
             return;
         }
@@ -324,6 +345,8 @@ impl PciDevice for StdVga {
                     VBE_DISPI_INDEX_YRES => r.vbe_yres,
                     VBE_DISPI_INDEX_BPP => r.vbe_bpp,
                     VBE_DISPI_INDEX_ENABLE => r.vbe_enable,
+                    // Report available VRAM in 64 KiB units (16 MiB => 256).
+                    VBE_DISPI_INDEX_VIDEO_MEMORY_64K => (PCI_VGA_FB_SIZE / 65536) as u16,
                     _ => 0,
                 };
                 data.copy_from_slice(&val.to_le_bytes());
@@ -374,7 +397,7 @@ impl PciDevice for StdVga {
     }
 
     fn id(&self) -> Option<String> {
-        Some("std-vga".to_string())
+        Some("__std_vga".to_string())
     }
 
     fn bdf(&self) -> pci::PciBdf {
