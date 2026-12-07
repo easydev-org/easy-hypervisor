@@ -630,7 +630,7 @@ matters: CH has UEFI (its edk2 CLOUDHV.fd) and direct-kernel only — NO SeaBIOS
 |-----------------------------------|-----------|-------|
 | linux-anduinos-vm (Linux)         | GPT/UEFI  | BOOTS -> full desktop (VNC screenshot: AnduinOS "Welcome Home" wizard, dock, wallpaper) |
 | bsd-freebsd-vm (FreeBSD)          | GPT/UEFI  | BOOTS -> serial "FreeBSD/amd64 (easyvm-freebsd) login:", lightdm started |
-| bsd-openbsd-ssh (OpenBSD)         | GPT/UEFI  | loader BOOTX64 runs, "booting hd0a:/bsd ... entry point at 0x1010", then HANGS (CPU 0%, no serial/VGA/DHCP) |
+| bsd-openbsd-ssh (OpenBSD)         | GPT/UEFI  | **BOOTS** -> serial "OpenBSD 7.8 GENERIC.MP ... cpu0/cpu1 at mainbus0, pvbus0: KVM, root on sd0a, login:". Root cause of the earlier cpu0 hang was a missing i8254 PIT (added; see below). |
 | bsd-netbsd-install (NetBSD)       | BIOS/MBR (0xa9) | CANNOT: CH has no SeaBIOS; the disk is BIOS-boot (nb: NetBSD itself DOES support UEFI; this easyvm disk is deliberately MBR per its install.walk) |
 | omnios-ssh (illumos)              | UEFI loader | loader+kernel banner, opens rpool, but console is std-VGA (CH has none) and virtio is legacy vs CH's modern-only; never reaches multi-user |
 
@@ -641,3 +641,27 @@ So on CH: Linux and FreeBSD installed disks boot directly; OpenBSD hangs at kern
 a UEFI disk or SeaBIOS; illumos needs std-VGA + transitional virtio. Full "all distros boot" needs
 CH to gain (a) SeaBIOS/legacy boot, (b) a std-VGA-compatible console device, and (c) investigation of
 the OpenBSD early-entry hang — sizeable VMM work, not config.
+
+### OpenBSD fix (2026-12-07): missing i8254 PIT
+
+The OpenBSD "hang at entry / cpu0" was not a kernel-entry problem: with `set tty com0` at the loader
+the kernel printed its full dmesg and stalled exactly at `cpu0 at mainbus0: apid 0 (boot processor)`.
+A KVM exit trace while stuck showed the vCPU looping on `IO_INSTRUCTION` at ports 0x40/0x43 only:
+that is OpenBSD's i8254 PIT delay-loop calibration. Cloud Hypervisor uses a split irqchip (userspace
+PIC/IOAPIC, no in-kernel i8254) and had no PIT device, so `inb(0x40)` returned a constant and the
+counter never advanced -> infinite spin at 0% CPU. qemu always emulates a PIT, which is why the disk
+booted there.
+
+Fix: `devices/src/i8254.rs` adds a userspace 8254 on ports 0x40-0x43 (1.193182 MHz counter, control
+word / latch / lo-hi access), kept alive in `bus_devices` (the I/O bus only holds weak refs). With it,
+OpenBSD 7.8 reaches `root on sd0a ... login:` on easy-hypervisor.
+
+## Update (2026-12-07)
+
+| disk            | on CH after i8254 PIT |
+|-----------------|------------------------|
+| linux-anduinos-vm | BOOTS -> full desktop |
+| bsd-freebsd-vm  | BOOTS -> login |
+| bsd-openbsd-ssh | **BOOTS -> login** (`cpu0/cpu1`, `pvbus0: KVM`, `root on sd0a`) |
+| bsd-netbsd-install | BIOS/MBR disk; still needs SeaBIOS (NetBSD supports UEFI, this disk is MBR) |
+| omnios-ssh (illumos) | reaches kernel banner then HLTs (waits on a timer/RTC interrupt it never gets; virtio-rng modern-capability loop); not multi-user yet |
