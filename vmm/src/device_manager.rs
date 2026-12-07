@@ -3517,6 +3517,20 @@ impl DeviceManager {
     }
 
     fn make_virtio_rng_devices(&mut self, snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
+        // = ALLOW DISABLING THE RNG DEVICE (illumos cannot drive CH's modern virtio-rng) =========
+        //
+        // CH always creates a virtio-rng on /dev/urandom. Its PCI transport is modern (virtio 1.0,
+        // device id 0x1044), and illumos's `viorand` driver only understands legacy virtio: it logs
+        // `viorand0: Did not find required PCI capabilities for a modern VirtIO device` and RETRIES
+        // forever, which stalls boot before rpool is mounted (MEASURED: OmniOS stays in the viorand
+        // loop, no ZFS mount, no network, no login). qemu does not hit this only because it can expose
+        // transitional virtio. When the guest cannot cope with a modern-only rng, the right thing is
+        // to not offer one; /dev/random still works from the kernel pool. EASY_NO_RNG=1 (set by the
+        // daemon for such guests) skips the device entirely.
+        if std::env::var_os("EASY_NO_RNG").is_some() {
+            info!("EASY_NO_RNG set: skipping virtio-rng device");
+            return Ok(());
+        }
         // Add virtio-rng if required
         let mut rng_config = self.config.lock().unwrap().rng.clone();
         if let Some(rng_path) = rng_config.src.to_str() {

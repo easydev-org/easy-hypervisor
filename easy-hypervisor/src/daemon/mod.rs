@@ -1230,6 +1230,11 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     // The console-timeout stretch of a run needs a non-erroring screenshot, so enable unconditionally.
     let _ = graphics;
     cmd.arg("--vnc").arg(format!("127.0.0.1:{vnc_port}"));
+    // A guest that cannot drive CH's MODERN virtio-rng (illumos's viorand is legacy-only and spins
+    // forever on it, stalling boot) asks launch() for no rng; pass EASY_NO_RNG so the child skips it.
+    if v.get("no_rng").and_then(|b| b.as_bool()).unwrap_or(false) {
+        cmd.env("EASY_NO_RNG", "1");
+    }
     // = THE ACPI CONTROL SOCKET ======================================================
     // CH owns the ACPI power button and reset behind its API (`/api/v1/vm.power-button`,
     // `/api/v1/vm.reboot`). easyvm's `.walk` sends `acpi: power` / `acpi: reset` for a GRACEFUL
