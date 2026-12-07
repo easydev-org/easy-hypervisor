@@ -665,3 +665,27 @@ OpenBSD 7.8 reaches `root on sd0a ... login:` on easy-hypervisor.
 | bsd-openbsd-ssh | **BOOTS -> login** (`cpu0/cpu1`, `pvbus0: KVM`, `root on sd0a`) |
 | bsd-netbsd-install | BIOS/MBR disk; still needs SeaBIOS (NetBSD supports UEFI, this disk is MBR) |
 | omnios-ssh (illumos) | reaches kernel banner then HLTs (waits on a timer/RTC interrupt it never gets; virtio-rng modern-capability loop); not multi-user yet |
+
+## NetBSD the UEFI way (2026-12-07): GPT/ESP install, not MBR
+
+The published `bsd-netbsd-install` disk is MBR (partition type 0xa9) and therefore cannot boot on
+CH's UEFI-only firmware (no SeaBIOS). NetBSD *does* support UEFI; the MBR choice was the easyvm
+walk's GPT path having a boot-block bug, not an OS limitation.
+
+Reproduced a correct UEFI install:
+1. Booted the official `NetBSD-11.1-amd64.iso` under qemu+OVMF (UEFI) with a blank 8 GiB qcow2 target.
+   sysinst writes **GPT** with `a: 128 MB MSDOS` (the ESP) + `b: FFSv2 /` + swap.
+2. Drove sysinst over the VGA console (QMP send-key + screendump + OCR): English -> US kbd ->
+   Install to hard disk -> GPT -> default sizes -> Full installation from CD -> root password ->
+   enable sshd -> finished. Sets unpacked; "installation complete".
+3. Rebooted with the CD removed: UEFI `NetBSD/x86 EFI Boot (x64)` loads the kernel from the FFSv2
+   root and reaches multi-user: ssh-keygen, `Starting sshd`, `Starting cron`,
+   `NetBSD/amd64 (Amnesiac) (constty)` `login:`.
+
+Result disk: **GPT/UEFI** (`0xee` protective MBR), boots to `login:` under qemu+OVMF.
+
+On Cloud Hypervisor: the CH UEFI firmware (CLOUDHV_gpu.fd) DOES load the disk's `bootx64.efi`, prints
+the NetBSD EFI boot menu, loads the kernel and reads `/var/db/entropy-file`, then the kernel idles
+(CPU 0%, HLT). A KVM-exit trace shows the same shape as qemu's steady state (HLT + MSR_WRITE, no
+PIT/HPET programming); the remaining gap is the same early-boot interrupt/clock issue seen with
+illumos, not a UEFI/GPT problem. The UEFI boot chain itself works on CH.
