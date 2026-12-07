@@ -3740,13 +3740,12 @@ impl DeviceManager {
         let mmap_region = MmapRegion::build(Some(FileOffset::new(cloned_file, 0)), PCI_VGA_FB_SIZE as usize, PROT_READ | PROT_WRITE, MAP_NORESERVE | MAP_SHARED).map_err(DeviceManagerError::NewMmapRegion)?;
         let mapping = GuestRegion::from_mmap(mmap_region, GuestAddress(fb_base), Arc::clone(&self.address_manager.vm), Arc::clone(self.memory_manager.lock().unwrap().memory_slot_allocator()), false, false, false, hypervisor::MemoryVisibility::Shared).map_err(DeviceManagerError::RegisterGuestRegion)?;
         mapping.register().map_err(DeviceManagerError::RegisterGuestRegion)?;
+        let mapping = Arc::new(mapping);
         {
-            use vm_memory::GuestAddressSpace;
-            let g = self.memory_manager.lock().unwrap().guest_memory();
-            let guard = g.memory();
-            use vm_memory::GuestMemoryRegion;
-            for r in guard.iter() {
-                eprintln!("EASYSTDVGA post-region {:x}..{:x}", r.start_addr().0, r.start_addr().0+r.len());
+            let mm = self.memory_manager.lock().unwrap();
+            match mm.guest_memory().add_region(&mapping) {
+                Ok(()) => eprintln!("EASYSTDVGA memfd region {fb_base:#x} added to guest_memory"),
+                Err(e) => eprintln!("EASYSTDVGA add_region failed: {e:?}"),
             }
         }
         let rf = file.try_clone().map_err(DeviceManagerError::CloneFile)?;
