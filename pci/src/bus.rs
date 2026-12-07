@@ -41,7 +41,7 @@ const VENDOR_ID_INTEL: u16 = 0x8086;
 // uses host bridge 8086:1237, which is the whitelisted id. Report the same whitelisted id so FreeBSD
 // (and any guest applying that quirk) treats this host bridge as a VM whose MSI works. The device is
 // still a host bridge (class 0x0600) and nothing else keys off the exact id.
-const DEVICE_ID_INTEL_VIRT_HOST: u16 = 0x1237;
+const DEVICE_ID_INTEL_VIRT_HOST: u16 = 0x0d57;
 
 /// Errors for device manager.
 #[derive(Error, Debug)]

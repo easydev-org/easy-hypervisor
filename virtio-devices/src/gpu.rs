@@ -138,7 +138,12 @@ impl Gpu {
                 queue_sizes: QUEUE_SIZES.to_vec(),
                 avail_features,
                 acked_features: 0,
-                min_queues: 2,
+                // The virtio-gpu spec makes the CURSOR queue OPTIONAL: a 2D framebuffer (a GOP /
+                // fbcon, and the UEFI firmware's VirtioGpuDxe) drives the control queue only. Requiring
+                // 2 queues here rejected that activation ("Enabled 1 queues but the device requires at
+                // least 2") and the UEFI GOP never came up. activate() already tolerates a missing
+                // cursor queue (it synthesises one), so the minimum is 1 (control).
+                min_queues: 1,
                 ..VirtioCommon::new(false)?
             },
             id,

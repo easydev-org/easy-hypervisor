@@ -243,13 +243,26 @@ impl PciSubclass for PciVirtioSubclass {
     }
 }
 
-/// Subclasses of the DisplayController class (0x03). virtio-gpu is a VGA-compatible display
-/// controller (0x0300), which is what qemu reports and what Xorg's DRM/modeset path requires to
-/// acquire DRM master. Reporting PciClassCode::Other (0xff) made Xorg answer
-/// `drmSetMaster failed: Permission denied` / `AddScreen/ScreenInit failed` on every start.
+/// Subclasses of the DisplayController class (0x03).
+///
+/// = 0x03 / 0x80 IS `virtio-gpu-pci`, NOT `virtio-vga`, AND IT IS WHAT UEFI NEEDS =========
+///
+/// Reported as VgaController (0x0300) before, which is what qemu's `virtio-vga` reports. But
+/// EDK2's `Virtio10BindingSupported()` deliberately REFUSES a device that is DeviceId 0x1050 AND
+/// `IS_PCI_VGA`, handing it to QemuVideoDxe (a driver the CloudHv firmware does NOT include). So a
+/// VGA-class virtio-gpu is never bound by Virtio10Dxe at UEFI boot -> VirtioGpuDxe never runs -> the
+/// GOP never paints -> a UEFI installer (BSD/Solaris) shows a black screen (MEASURED: 0 virtio-gpu
+/// commands from the firmware, vs 308 from a Linux guest).
+///
+/// 0x0380 is the standard `virtio-gpu-pci` subclass: NOT VGA, so EDK2's Virtio10 binds it and
+/// VirtioGpuDxe drives the GOP. Linux's `virtio_gpu` driver binds by PCI device id (0x1050), not by
+/// this subclass, so it is unaffected; and Xorg only needs the DisplayController CLASS (0x03) to take
+/// DRM master, not the VGA subclass, so the Xorg reason above still holds.
 #[derive(Copy, Clone)]
 pub(super) enum PciDisplaySubclass {
     VgaController = 0x00,
+    /// Other display controller (0x80) — the virtio-gpu-pci subclass UEFI can bind.
+    OtherDisplay = 0x80,
 }
 
 impl PciSubclass for PciDisplaySubclass {
@@ -538,7 +551,7 @@ impl VirtioPciDevice {
             ),
             VirtioDeviceType::Gpu => (
                 PciClassCode::DisplayController,
-                &PciDisplaySubclass::VgaController as &dyn PciSubclass,
+                &PciDisplaySubclass::OtherDisplay as &dyn PciSubclass,
             ),
             _ => (
                 PciClassCode::Other,

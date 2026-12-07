@@ -1051,41 +1051,43 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     let mut kernel = None;
     let mut initrd = None;
     let mut cmdline = None;
-    let mut disk = None;
+    // = DISKS, FIRMWARE, AND BOOT ORDER (the UEFI installer shape) ==========================
+    // A .walk/.py installer boots two drives: an ISO (cdrom, bootindex 0) and the target disk
+    // (bootindex 1), behind UEFI firmware (OVMF pflash). CH takes `--firmware <blob>` and repeatable
+    // `--disk path=...,readonly=...,image_type=...`. We collect every `-drive` (with its bootindex /
+    // media / format) and every `-drive if=pflash ... file=` (firmware), then emit CH's form.
+    #[derive(Clone)]
+    struct Drv {
+        file: String,
+        image_type: String,
+        readonly: bool,
+        is_cdrom: bool,
+        bootindex: Option<u32>,
+    }
+    let mut drives: Vec<Drv> = Vec::new();
+    // OVMF CODE (read-only) is the firmware CH loads; OVMF VARS is the writable varstore. CH's
+    // --firmware takes ONE blob (CODE); it manages the writable store itself. We capture the CODE fd.
+    let mut firmware: Option<String> = None;
     let mut mem = 1024u32;
     let mut cpus = 1u32;
     let mut tap: Option<String> = None;
     let mut mac: Option<String> = None;
-    // Graphics: `-machine ...,graphics=on` or any `-device virtio-vga|virtio-gpu` means the guest wants
-    // a display. The easyvm desktop walks (and the Alpine console walk) set these; a microvm console
-    // guest sets `graphics=off`. We translate either into easy-hypervisor's `--vnc` (which implies a
-    // virtio-gpu) so the client's `/screen.png` and input actually reach a framebuffer.
     let mut graphics = false;
+    // The easyvm desktop/console distinction is carried by `graphics=on` / a virtio-gpu device.
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         let nx = args.get(i + 1).cloned();
         match a {
-            "-kernel" => {
-                kernel = nx.clone();
-                i += 2;
-            }
-            "-initrd" => {
-                initrd = nx.clone();
-                i += 2;
-            }
+            "-kernel" => { kernel = nx.clone(); i += 2; }
+            "-initrd" => { initrd = nx.clone(); i += 2; }
             "-machine" => {
                 if let Some(spec) = nx.as_deref() {
-                    if spec.contains("graphics=on") {
-                        graphics = true;
-                    }
+                    if spec.contains("graphics=on") { graphics = true; }
                 }
                 i += 2;
             }
-            "-append" => {
-                cmdline = nx.clone();
-                i += 2;
-            }
+            "-append" => { cmdline = nx.clone(); i += 2; }
             "-m" => {
                 if let Some(m) = nx.as_deref().map(|s| s.trim_end_matches(|c: char| !c.is_ascii_digit())) {
                     mem = m.parse().unwrap_or(mem);
@@ -1100,8 +1102,25 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
             }
             "-drive" => {
                 if let Some(spec) = nx.as_deref() {
-                    if let Some(f) = spec.split(',').find_map(|kv| kv.strip_prefix("file=")) {
-                        disk = Some(f.to_string());
+                    let kv = |k: &str| spec.split(',').find_map(|p| p.strip_prefix(&format!("{k}="))).map(String::from);
+                    let file = kv("file");
+                    let is_pflash = spec.contains("if=pflash");
+                    if let Some(file) = file {
+                        if is_pflash {
+                            // UEFI firmware. The read-only CODE blob is the one CH loads; the writable
+                            // VARS is managed by CH itself, so we keep only the CODE (readonly=on).
+                            if spec.contains("readonly=on") || firmware.is_none() {
+                                firmware = Some(file);
+                            }
+                        } else {
+                            let image_type = kv("format").unwrap_or_else(|| "raw".into());
+                            let readonly = spec.contains("readonly=on");
+                            // CD-ROM is `media=cdrom`, NOT `if=none` — the target disk is ALSO `if=none`
+                            // (both are wired with a separate -device). Read-only images are CDs too.
+                            let is_cdrom = spec.contains("media=cdrom");
+                            let bootindex = kv("bootindex").and_then(|b| b.parse().ok());
+                            drives.push(Drv { file, image_type, readonly, is_cdrom, bootindex });
+                        }
                     }
                 }
                 i += 2;
@@ -1121,12 +1140,9 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
                             mac = Some(m.to_string());
                         }
                     }
-                    // A display adapter (virtio-vga / virtio-gpu / virtio-gpu-gl, possibly with -pci /
-                    // -device suffix) is the signal that this guest wants a framebuffer.
-                    if spec.split(',').next().map(|d| d.trim()).is_some_and(|d| {
+                    if spec.split(',').next().map(|d| d.trim()).is_some_and(|d|
                         d == "virtio-vga" || d == "virtio-gpu" || d == "virtio-vga-gl"
-                            || d == "virtio-gpu-pci" || d == "virtio-vga-gl-pci" || d.starts_with("virtio-gpu")
-                    }) {
+                            || d == "virtio-gpu-pci" || d == "virtio-vga-gl-pci" || d.starts_with("virtio-gpu")) {
                         graphics = true;
                     }
                 }
@@ -1138,8 +1154,18 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     let _ = v.get("memory_mib").and_then(|x| x.as_u64()).map(|m| mem = m as u32);
     let _ = v.get("vcpus").and_then(|x| x.as_u64()).map(|c| cpus = c as u32);
 
-    let kernel = kernel.ok_or("launch needs a -kernel")?;
-    let disk = disk.ok_or("launch needs a -drive file=...")?;
+    // Direct-kernel boot needs -kernel; UEFI boot needs firmware + at least one drive. A `.walk`
+    // path walk also names a `disk` field, but the argv is authoritative for the drive set.
+    if kernel.is_none() && firmware.is_none() {
+        return Err("launch needs a -kernel (direct boot) or an OVMF pflash -drive (UEFI boot)".into());
+    }
+    if drives.is_empty() {
+        return Err("launch needs at least one -drive file=...".into());
+    }
+    // Boot order: if the caller gave bootindex, honour it; otherwise order as given. CH's UEFI firmware
+    // probes removable (CD) media first when the NVRAM is empty, but we still pass disks in bootindex
+    // order so the target disk is a stable device.
+    drives.sort_by_key(|d| d.bootindex.unwrap_or(u32::MAX));
 
     // = THE DAEMON OWNS THE NETWORK TOO (easyvm's `easyvmnet.Up()`) =====================
     // easyvm's daemon brings up the bridge + tap + DHCP itself so the guest gets 172.30.0.2 and the
@@ -1152,12 +1178,27 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     // Pick a free VNC port and start easy-hypervisor with GPU + VNC.
     let vnc_port = free_port()?;
     let mut cmd = Command::new(&d.easy_hypervisor);
-    cmd.arg("--kernel").arg(&kernel);
-    if let Some(rd) = &initrd {
-        cmd.arg("--initramfs").arg(rd);
+    if let Some(fw) = &firmware {
+        // UEFI boot: CH loads this firmware blob (CLOUDHV.fd / OVMF CODE) and manages the writable
+        // varstore itself. No --kernel/--cmdline in this mode.
+        cmd.arg("--firmware").arg(fw);
+    } else if let Some(k) = &kernel {
+        cmd.arg("--kernel").arg(k);
+        if let Some(rd) = &initrd {
+            cmd.arg("--initramfs").arg(rd);
+        }
+        cmd.arg("--cmdline").arg(cmdline.clone().unwrap_or_default());
     }
-    cmd.arg("--disk").arg(format!("path={disk},image_type=raw"));
-    cmd.arg("--cmdline").arg(cmdline.unwrap_or_default());
+    // One CH --disk per qemu -drive, in bootindex order. ISO/raw/qcow2 all map; readonly and
+    // image_type carry over. CH's firmware picks the boot device from its (empty) NVRAM, which probes
+    // the removable CD first — so the installer ISO boots before the empty target disk.
+    for d in &drives {
+        let mut spec = format!("path={},image_type={}", d.file, d.image_type);
+        if d.readonly || d.is_cdrom {
+            spec.push_str(",readonly=on");
+        }
+        cmd.arg("--disk").arg(spec);
+    }
     cmd.arg("--cpus").arg(format!("boot={cpus}"));
     cmd.arg("--memory").arg(format!("size={mem}M"));
     // `--vnc` implies a virtio-gpu framebuffer. Enable it whenever the guest asked for graphics OR
