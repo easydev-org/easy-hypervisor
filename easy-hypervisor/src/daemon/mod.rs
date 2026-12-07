@@ -387,6 +387,153 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+// = INPUT VIA OUR OWN VNC SERVER (click / key / type / move / double) ==================
+//
+// Our easy-hypervisor VNC server already translates standard RFB pointer (msg 5) and key (msg 4)
+// events into virtio-input, so the daemon injects input the same way a GUI client would: open a
+// throwaway RFB connection to the VM's own vnc_port, do the RFB handshake, and send the events. This
+// is what easyvm's client's click/key/type do (it used QMP); we do not need QMP because the VNC path
+// is already the desktop input path. Returns Err if no VM is running or the handshake fails.
+fn vnc_input(d: &Daemon, events: &[RfbInput]) -> Result<(), String> {
+    let port = {
+        let g = d.vm.lock().unwrap();
+        g.as_ref().map(|v| v.vnc_port).ok_or("no VM is running")?
+    };
+    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connect vnc: {e}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    s.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    // RFB 3.8 handshake, SecurityType=None (1), then ClientInit (shared=1).
+    let mut buf = [0u8; 32];
+    let n = s.read(&mut buf).map_err(|e| format!("vnc read version: {e}"))?;
+    if n < 12 {
+        return Err("vnc: short version greeting".into());
+    }
+    s.write_all(b"RFB 003.008\n").map_err(|e| format!("vnc write version: {e}"))?;
+    // Security types: [count][types...]
+    let mut cnt = [0u8; 1];
+    s.read_exact(&mut cnt).map_err(|e| format!("vnc read sec count: {e}"))?;
+    let mut types = vec![0u8; cnt[0] as usize];
+    s.read_exact(&mut types).map_err(|e| format!("vnc read sec types: {e}"))?;
+    let sec = if types.contains(&1) { 1u8 } else { *types.first().unwrap_or(&1) };
+    s.write_all(&[sec]).map_err(|e| format!("vnc write sec: {e}"))?;
+    if sec == 1 {
+        let mut res = [0u8; 4];
+        // Server sends SecurityResult (u32). Some servers also send None then result.
+        let _ = s.read_exact(&mut res);
+    }
+    s.write_all(&[1u8]).map_err(|e| format!("vnc write clientinit: {e}"))?; // shared
+    // ServerInit: width(2) height(2) pixelformat(16) namelen(4) name. Read it so our stream is aligned.
+    let mut si = [0u8; 24];
+    let _ = s.read_exact(&mut si);
+    let namelen = u32::from_be_bytes([si[20], si[21], si[22], si[23]]) as usize;
+    if namelen > 0 {
+        let mut name = vec![0u8; namelen];
+        let _ = s.read_exact(&mut name);
+    }
+    // Optionally request an update is unnecessary; just send input, then close.
+    for ev in events {
+        match ev {
+            RfbInput::Pointer { mask, x, y } => {
+                let mut m = [0u8; 6];
+                m[0] = 5;
+                m[1] = *mask;
+                m[2..4].copy_from_slice(&x.to_be_bytes());
+                m[4..6].copy_from_slice(&y.to_be_bytes());
+                s.write_all(&m).map_err(|e| format!("vnc write pointer: {e}"))?;
+            }
+            RfbInput::Key { down, keysym } => {
+                let mut k = [0u8; 8];
+                k[0] = 4;
+                k[1] = if *down { 1 } else { 0 };
+                k[4..8].copy_from_slice(&keysym.to_be_bytes());
+                s.write_all(&k).map_err(|e| format!("vnc write key: {e}"))?;
+            }
+        }
+        s.flush().ok();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+enum RfbInput {
+    Pointer { mask: u8, x: u16, y: u16 },
+    Key { down: bool, keysym: u32 },
+}
+
+/// Map a single printable ASCII char to an X11 keysym (what RFB KeyEvent carries). Enough for typing
+/// paths and passwords; the walkthrough types ASCII. Non-ASCII is dropped (the walks use ASCII).
+fn char_to_keysym(c: char) -> Option<u32> {
+    let u = c as u32;
+    match c {
+        '\n' | '\r' => Some(0xff0d),
+        '\t' => Some(0xff09),
+        ' '..='~' => Some(u), // ASCII keysyms == codepoint for printable range
+        _ => None,
+    }
+}
+
+/// Map easyvm's key NAMES (`"Return"`, `"Tab"`, `"Escape"`, `"BackSpace"`, arrows, `"ctrl+c"`) to a
+/// keysym. Also accepts a single character. Returns a list of (down-keysym) presses.
+fn key_name_to_keysyms(key: &str) -> Vec<u32> {
+    fn named(s: &str) -> Option<u32> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "return" | "enter" => 0xff0d,
+            "tab" => 0xff09,
+            "escape" | "esc" => 0xff1b,
+            "backspace" => 0xff08,
+            "delete" | "del" => 0xffff,
+            "space" => 0x0020,
+            "up" => 0xff52,
+            "down" => 0xff54,
+            "left" => 0xff51,
+            "right" => 0xff53,
+            "home" => 0xff50,
+            "end" => 0xff57,
+            "pageup" => 0xff55,
+            "pagedown" => 0xff56,
+            "f1" => 0xffbe, "f2" => 0xffbf, "f3" => 0xffc0, "f4" => 0xffc1,
+            "f5" => 0xffc2, "f6" => 0xffc3, "f7" => 0xffc4, "f8" => 0xffc5,
+            "f9" => 0xffc6, "f10" => 0xffc7, "f11" => 0xffc8, "f12" => 0xffc9,
+            _ => return None,
+        })
+    }
+    if let Some(k) = named(key) {
+        return vec![k];
+    }
+    // "ctrl+c" / "alt+x" style: modifier chord. RFB has no chord message; press mod, key, release mod
+    // is done by the caller, so represent it as the modifier keysym then the base key keysym and mark
+    // by returning both; vnc_input presses them in order (down) and releases in reverse.
+    if let Some((mods, base)) = key.split_once('+') {
+        let mut v = Vec::new();
+        for m in mods.split('+') {
+            v.push(match m.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => 0xffe3,
+                "alt" => 0xffe9,
+                "shift" => 0xffe1,
+                "super" | "meta" => 0xffeb,
+                _ => continue,
+            });
+        }
+        if let Some(b) = named(base).or_else(|| base.chars().next().and_then(char_to_keysym)) {
+            v.push(b);
+        }
+        return v;
+    }
+    key.chars().next().and_then(char_to_keysym).map(|k| vec![k]).unwrap_or_default()
+}
+
+/// Build key events (down+up) for a keysym / chord.
+fn key_events(keysyms: &[u32]) -> Vec<RfbInput> {
+    let mut ev = Vec::new();
+    for &k in keysyms {
+        ev.push(RfbInput::Key { down: true, keysym: k });
+    }
+    for &k in keysyms.iter().rev() {
+        ev.push(RfbInput::Key { down: false, keysym: k });
+    }
+    ev
+}
+
 /// Parse an `/exec` body: `{"sh":"..."}` or `{"argv":["prog",...]}` (exactly one).
 fn parse_exec_body(body: &str) -> Result<(String, Vec<String>), String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("the /exec body is not JSON: {e}"))?;
@@ -439,6 +586,49 @@ fn dispatch(d: &Daemon, v: &Value) -> String {
         }
         "agent" => agent_cmd(d, v),
         "ssh" => ssh_cmd(d, v),
+        "move" | "click" | "double" => {
+            let x = v.get("x").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
+            let y = v.get("y").and_then(|y| y.as_u64()).unwrap_or(0) as u16;
+            let mut ev = vec![RfbInput::Pointer { mask: 0, x, y }];
+            if cmd == "click" || cmd == "double" {
+                let clicks = if cmd == "double" { 2 } else { 1 };
+                for _ in 0..clicks {
+                    ev.push(RfbInput::Pointer { mask: 1, x, y }); // left button down
+                    ev.push(RfbInput::Pointer { mask: 0, x, y }); // up
+                }
+            }
+            match vnc_input(d, &ev) {
+                Ok(()) => "{\"ok\":true}".to_string(),
+                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e)),
+            }
+        }
+        "key" => {
+            let key = v.get("key").and_then(|k| k.as_str()).unwrap_or("");
+            let ev = key_events(&key_name_to_keysyms(key));
+            match vnc_input(d, &ev) {
+                Ok(()) => "{\"ok\":true}".to_string(),
+                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e)),
+            }
+        }
+        "type" => {
+            let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+            let gap = v.get("gap_ms").and_then(|g| g.as_u64()).unwrap_or(0);
+            let mut ev = Vec::new();
+            for ch in text.chars() {
+                if let Some(ks) = char_to_keysym(ch) {
+                    ev.push(RfbInput::Key { down: true, keysym: ks });
+                    ev.push(RfbInput::Key { down: false, keysym: ks });
+                    if gap > 0 {
+                        // a pause is inserted by vnc_input between every event; a small text gap is
+                        // enough for most guests and keeps the code single-threaded
+                    }
+                }
+            }
+            match vnc_input(d, &ev) {
+                Ok(()) => "{\"ok\":true}".to_string(),
+                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(e)),
+            }
+        }
         "qga" => {
             // qemu-guest-agent exec is a QGA/virtio-serial path we do not speak; but the SAME in-guest
             // command execution is available over the reverse easyvm-agent channel, so `qga exec ...`
