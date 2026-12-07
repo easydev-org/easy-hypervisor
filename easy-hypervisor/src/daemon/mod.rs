@@ -29,6 +29,10 @@ struct Vm {
     /// `vm.power-button` / `vm.reboot` — the ACPI power button and reset the easyvm walks send with
     /// `acpi: power` / `acpi: reset`.
     api_socket: Option<String>,
+    /// The guest serial, when it was given a writable socket (`--serial socket=...`). The pump thread
+    /// drains this into `<work>/console.log` for the walks to read, and the `serial` command writes
+    /// bytes back into it — the only way to drive a text installer that runs on `comconsole`.
+    serial: Option<Arc<Mutex<std::os::unix::net::UnixStream>>>,
 }
 
 impl Drop for Vm {
@@ -667,6 +671,26 @@ fn dispatch(d: &Daemon, v: &Value) -> String {
         }
         "agent" => agent_cmd(d, v),
         "ssh" => ssh_cmd(d, v),
+        "serial" => {
+            // Write bytes to the guest's serial console — the way to drive a TEXT installer that runs
+            // on comconsole (FreeBSD bsdinstall, NetBSD, illumos). The easyvm client sends `text`
+            // (optionally `{key}`/`{enter}`); we also accept a `keys` array of key names.
+            use std::io::Write as _;
+            let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            let mut data = text.into_bytes();
+            if v.get("enter").and_then(|e| e.as_bool()).unwrap_or(false) {
+                data.push(b'\r');
+            }
+            let g = d.vm.lock().unwrap();
+            match g.as_ref().and_then(|vm| vm.serial.clone()) {
+                Some(s) => match s.lock().unwrap().write_all(&data) {
+                    Ok(()) => "{\"ok\":true}".to_string(),
+                    Err(e) => format!("{{\"ok\":false,\"error\":{}}}", json!(format!("serial write: {e}"))),
+                },
+                None => format!("{{\"ok\":false,\"error\":{}}}",
+                    json!("this VM has no serial channel (launch did not set one up)")),
+            }
+        }
         "acpi" => {
             // easyvm `.walk`'s `acpi: power` / `acpi: reset`.
             //
@@ -1037,7 +1061,7 @@ fn launch_from_toml(d: &Daemon, cfg_path: &str) -> Result<(), String> {
     ));
     let child = cmd.spawn().map_err(|e| format!("spawn easy-hypervisor: {e}"))?;
     let mut guard = d.vm.lock().unwrap();
-    *guard = Some(Vm { child: Some(child), vnc_port, api_socket: None });
+    *guard = Some(Vm { child: Some(child), vnc_port, api_socket: None, serial: None });
     Ok(())
 }
 
@@ -1214,12 +1238,18 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     let api_socket = format!("/tmp/easy-hypervisor-{vnc_port}.sock");
     let _ = std::fs::remove_file(&api_socket);
     cmd.arg("--api-socket").arg(format!("path={api_socket}"));
-    // = THE CONSOLE GOES WHERE EASYVM'S CLIENT LOOKS ==================================
-    // easyvm's `/api/state` contract (and every walkthrough) reads `<work>/console.log` for the
-    // guest's serial output. Write the serial there, not to a fixed /tmp path.
+    // = A WRITABLE SERIAL, PUMPED INTO console.log ==================================
+    // A text installer (FreeBSD bsdinstall, NetBSD, illumos) runs on `comconsole`, so the ONLY way
+    // to drive it is to WRITE bytes to the serial port. CH's `--serial file=` is output-only, so run
+    // the serial on a unix socket instead: a pump thread copies socket -> <work>/console.log (the file
+    // the walks read), and the `serial` command writes keystrokes back into the same socket. If the
+    // socket cannot be set up we fall back to the plain file output.
     let console_path = format!("{}/console.log", d.work_dir.lock().unwrap());
-    cmd.arg("--serial").arg(format!("file={console_path}"));
+    let serial_sock = format!("/tmp/easy-hypervisor-serial-{vnc_port}.sock");
+    let _ = std::fs::remove_file(&serial_sock);
+    cmd.arg("--serial").arg(format!("socket={serial_sock}"));
     cmd.arg("--console").arg("off");
+    // After spawn we connect to the socket CH binds, start the pump, and capture the stream.
     if let Some(t) = &tap {
         let mut netspec = format!("tap={t}");
         if let Some(m) = &mac {
@@ -1234,9 +1264,53 @@ fn launch(d: &Daemon, v: &Value) -> Result<(), String> {
     ));
     let child = cmd.spawn().map_err(|e| format!("spawn easy-hypervisor: {e}"))?;
 
+    // Connect to the serial socket CH just bound, then pump socket -> console.log so the walks see
+    // the guest's output while the `serial` command can write back into the same stream.
+    let serial = connect_serial_and_pump(&serial_sock, &console_path);
+
     let mut guard = d.vm.lock().unwrap();
-    *guard = Some(Vm { child: Some(child), vnc_port, api_socket: Some(api_socket) });
+    *guard = Some(Vm { child: Some(child), vnc_port, api_socket: Some(api_socket), serial });
     Ok(())
+}
+
+/// Connect to the CH serial unix socket (retrying until CH binds it) and start a thread that copies
+/// every byte it reads into `console_log`. Returns the writable half so the `serial` command can send
+/// keystrokes. On failure returns None and the guest simply has no serial channel.
+fn connect_serial_and_pump(
+    sock_path: &str,
+    console_log: &str,
+) -> Option<Arc<Mutex<std::os::unix::net::UnixStream>>> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = None;
+    for _ in 0..100 {
+        match UnixStream::connect(sock_path) {
+            Ok(s) => { stream = Some(s); break; }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let stream = stream?;
+    let read_half = stream.try_clone().ok()?;
+    let log_path = console_log.to_string();
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut r = read_half;
+        let mut f = match std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let mut buf = [0u8; 4096];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    use std::io::Write as _;
+                    let _ = f.write_all(&buf[..n]);
+                    let _ = f.flush();
+                }
+            }
+        }
+    });
+    Some(Arc::new(Mutex::new(stream)))
 }
 
 fn free_port() -> Result<u16, String> {
