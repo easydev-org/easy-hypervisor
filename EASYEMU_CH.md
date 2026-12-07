@@ -701,3 +701,23 @@ console there. Everything else is black and the vCPUs idle.
 So the CH NetBSD "hang" is a console/framebuffer incompatibility, not a kernel crash: the same GPT
 UEFI disk booted to `login:` under qemu with `-vga std` (a real Bochs VGA). The fix direction is to
 force NetBSD onto a serial console (`consdev com0`, bypassing virtio-gpu) or to give CH a std-VGA.
+
+## 2026-12-07 (cont.): NetBSD disk repaired + std-VGA GOP works; CH still stalls at entropy-file
+
+Findings, all with evidence:
+- The installed GPT NetBSD disk was DIRTY from repeated hard-kills: qemu boot stopped at
+  "UNEXPECTED INCONSISTENCY / fsck_ffs" (a *fsck prompt*, which looked like a hang). Repaired
+  with `fsck -y /dev/rdk1`; the repaired disk then reaches
+  `NetBSD/amd64 (Amnesiac) (constty) login:` on qemu (VGA console).
+- qemu reaches that login even with `hpet=off` AND with `kernel_irqchip=split` (i.e. CH's exact
+  irqchip model). So HPET and split-irqchip are NOT the cause.
+- On CH the same (repaired) disk STILL stalls at `Loading /var/db/entropy-file` with CPU 0%
+  (HLT). This is the kernel reading /var/db/entropy-file over virtio-blk/ffs; it never completes.
+  The bootloader + kernel load succeed (progress bars), so this is an early kernel virtio-blk
+  I/O completion / interrupt issue on CH, not the disk and not the display.
+
+std-VGA (for a graphical GOP, useful for guests that want efifb) — verified working end-to-end
+in the firmware: QemuVideoDxe detects it, BochsID ok, FrameBufferBltConfigure SUCCESS, SetMode ok,
+GOP installed (`>00YkG` probe trace). Remaining: framebuffer pixels not observed in the repaint
+(the UEFI console renders to serial here, so nothing is drawn); and the NetBSD kernel stall above
+is the actual boot blocker, independent of display.
