@@ -689,3 +689,15 @@ the NetBSD EFI boot menu, loads the kernel and reads `/var/db/entropy-file`, the
 (CPU 0%, HLT). A KVM-exit trace shows the same shape as qemu's steady state (HLT + MSR_WRITE, no
 PIT/HPET programming); the remaining gap is the same early-boot interrupt/clock issue seen with
 illumos, not a UEFI/GPT problem. The UEFI boot chain itself works on CH.
+
+### CH NetBSD: the screen actually reads `Error: invalid pixel format (3)` (2026-12-07)
+
+Grabbing CH's VNC framebuffer for the booted GPT NetBSD disk and OCR-ing it shows the ONLY text on
+screen is a single line: `Error: invalid pixel format (3)`. That is NetBSD's own framebuffer console
+code (genfb) refusing the virtio-gpu pixel format Cloud Hypervisor exposes — CH has only virtio-gpu
+(no std-VGA/Bochs), and NetBSD's genfb does not accept that pixel format, so it cannot set up a text
+console there. Everything else is black and the vCPUs idle.
+
+So the CH NetBSD "hang" is a console/framebuffer incompatibility, not a kernel crash: the same GPT
+UEFI disk booted to `login:` under qemu with `-vga std` (a real Bochs VGA). The fix direction is to
+force NetBSD onto a serial console (`consdev com0`, bypassing virtio-gpu) or to give CH a std-VGA.
