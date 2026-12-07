@@ -35,7 +35,7 @@ use vm_memory::{Address, GuestAddress, GuestAddressSpace};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vm_virtio::AccessPlatform;
 use vmm_sys_util::eventfd::EventFd;
-use zerocopy::little_endian::U32 as Le32;
+use zerocopy::little_endian::{U16 as Le16, U32 as Le32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use super::pci_common_config::VirtioPciCommonConfigState;
@@ -62,6 +62,56 @@ enum PciCapabilityType {
 // as they are already handled through add_capability(). These 2 bytes are the
 // fields cap_vndr (1 byte) and cap_next (1 byte) defined in the virtio spec.
 const VIRTIO_PCI_CAP_OFFSET: usize = 2;
+
+/// A minimal PCI Express Capability (cap ID 0x10), version 1, endpoint type, no link.
+///
+/// Its ONLY purpose is to make the guest's PCI layer see a PCI-Express chipset. FreeBSD refuses
+/// MSI/MSI-X when no device carries a PCIY_EXPRESS capability (see the long note in
+/// `add_pci_capabilities`). We do not fake real PCIe link/ASPM behaviour; the fields are the
+/// spec-shaped defaults for an endpoint with no downstream port. The bytes after the generic
+/// `[cap_id][next]` header are the capability payload `add_capability` copies at cap_offset+2.
+#[repr(C, packed)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes)]
+struct PcieCapability {
+    // PCI Express Capabilities Register (2 bytes): version=1 (bits 0-3), device/port type=0
+    // (PCI Express Endpoint, bits 4-7), slot implemented=0 (bit 8), interrupt message number=0.
+    cap_reg: Le16,
+    // Device Capabilities (4 bytes): all zero is valid for a plain endpoint.
+    dev_cap: Le32,
+    // Device Control (2 bytes).
+    dev_ctl: Le16,
+    // Device Status (2 bytes).
+    dev_status: Le16,
+    // Link Capabilities (4 bytes).
+    link_cap: Le32,
+    // Link Control (2 bytes).
+    link_ctl: Le16,
+    // Link Status (2 bytes).
+    link_status: Le16,
+}
+
+impl PcieCapability {
+    fn new() -> Self {
+        PcieCapability {
+            cap_reg: Le16::from(0x0001u16), // version 1, PCI Express Endpoint
+            dev_cap: Le32::from(0u32),
+            dev_ctl: Le16::from(0u16),
+            dev_status: Le16::from(0u16),
+            link_cap: Le32::from(0u32),
+            link_ctl: Le16::from(0u16),
+            link_status: Le16::from(0u16),
+        }
+    }
+}
+
+impl PciCapability for PcieCapability {
+    fn bytes(&self) -> &[u8] {
+        self.as_bytes()
+    }
+    fn id(&self) -> PciCapabilityId {
+        PciCapabilityId::PciExpress
+    }
+}
 
 #[repr(C, packed)]
 #[derive(Clone, Copy, Default, FromBytes, Immutable, IntoBytes)]
@@ -753,6 +803,24 @@ impl VirtioPciDevice {
         &mut self,
         device_config_size: u64,
     ) -> result::Result<(), PciDeviceError> {
+        // = A MINIMAL PCI EXPRESS CAPABILITY, SO THE GUEST SEES A PCIe CHIPSET ================
+        //
+        // FreeBSD's `pci_msi_blacklisted()` (sys/dev/pci/pci.c) refuses MSI/MSI-X on a guest when
+        // `pcie_chipset` is false, which it is unless SOME PCI device advertises a PCI-Express
+        // capability (PCIY_EXPRESS). Without it, FreeBSD blacklists MSI on CH and virtio-blk's
+        // vtblk0 cannot get its virtqueue interrupt -> the disk never attaches -> an empty GEOM ->
+        // the UEFI-installed/ISO root cannot mount (MEASURED: `exhausted all interrupt allocation`,
+        // `vtblk0 attach returned 6`, `List of GEOM managed disk devices:` empty). Declaring the
+        // virtio devices PCIe (which they are driven by, on a virtio-1.0 modern transport) makes
+        // FreeBSD set pcie_chipset and allocate MSI normally — the same fix qemu effectively has by
+        // presenting a PCIe root complex. Version 1, endpoint type, no link (an endpoint with no
+        // downstream port needs no Link Capabilities to be a valid PCIe cap for this purpose, but we
+        // still provide the dwords FreeBSD reads).
+        let pcie_cap = PcieCapability::new();
+        self.configuration
+            .add_capability(&pcie_cap)
+            .map_err(PciDeviceError::CapabilitiesSetup)?;
+
         // Add pointers to the different configuration structures from the PCI capabilities.
         let common_cap = VirtioPciCap::new(
             PciCapabilityType::Common,
