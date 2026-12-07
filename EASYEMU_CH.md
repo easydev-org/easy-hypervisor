@@ -589,3 +589,34 @@ Remaining to run a full install->ssh->vm-configure chain unchanged: implement `a
 easyvm image (a Docker image whose CMD is `easy-hypervisor serve --listen 0.0.0.0:8080`). The disk/guest
 services (sshd, agent, DHCP-vs-static) are the guest images' own config, which the published easyvm
 disks already carry.
+
+## Installed-disk boot verification matrix on easy-hypervisor (2026-12-07)
+
+Objective: every Linux/BSD/illumos distro's PUBLISHED installed disk boots on easy-hypervisor.
+Judged by the guest reaching a usable state (login / desktop / agent), booted from its own qcow2.
+
+VERIFIED BOOT OK on CH:
+  * Linux: 9 minimals (alpine/debian/fedora/nixos/opensuse/ubuntu/void/void-musl/arch-minimal) and
+    24 Arch desktops, via guest-easy-hypervisor.yml -> agent status=0 / desktop mean ~98. (CI, repeated)
+  * FreeBSD installed disk (bsd-freebsd-vm.qcow2) under CLOUDHV+VirtioGpu firmware: serial shows
+    "FreeBSD/amd64 (easyvm-freebsd) login:" and lightdm started. (kvmdev, direct)
+
+NOT YET BOOTING on CH — illumos (omnios-ssh.qcow2):
+  The loader runs (BdsDxe -> EDK II -> illumos loader -> Loading unix -> kernel banner), the ZFS root
+  pool can be opened (NOTICE vdev_disk_open /dev/dsk/c5t0d0s1), but the kernel then goes silent and
+  never reaches multi-user (no DHCP, no :2222, CPU 0%). Two concrete CH-vs-illumos gaps, both MEASURED:
+   1. modern-only virtio. CH's PCI transport is virtio-1.0 (device id 0x1040+, VIRTIO_PCI_DEVICE_ID_BASE
+      = 0x1040, always). illumos's virtio drivers are legacy: `viorand0: Did not find required PCI
+      capabilities for a modern VirtIO device` repeats forever and stalls boot. EASY_NO_RNG=1 removes
+      the rng device (committed) but the kernel still does not proceed — the block/net drivers have the
+      same legacy expectation. qemu works because it exposes transitional virtio (legacy+modern).
+   2. console on standard VGA. illumos's kernel console is the std VGA / framebuffer; CH offers only
+      virtio-gpu, which illumos does not drive, so the console is invisible AND the kernel may block
+      bringing it up. qemu uses `-device VGA` (Bochs), which CH does not implement.
+
+  To boot illumos on CH requires either CH gaining TRANSITIONAL virtio-pci (legacy IO BAR + legacy
+  virtqueue notify + legacy ISR, device id 0x1000-0x103f) and a std-VGA-compatible device, or illumos
+  being forced to serial console + modern virtio. Both are sizeable VMM/guest work, not a config tweak.
+
+So: Linux and FreeBSD installed disks boot on easy-hypervisor; illumos does not yet, for the two
+structural reasons above.
