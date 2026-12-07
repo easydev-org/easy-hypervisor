@@ -1540,21 +1540,26 @@ impl PciDevice for VirtioPciDevice {
                 device.reset();
             }
 
-            // = PRESERVE THE QUEUE PROGRAMMING ACROSS THIS RESET ==========================
+            // = RESET THE QUEUE's RING POSITION BUT PRESERVE ITS PROGRAMMING =================
             //
-            // NetBSD's vioif does: full init -> DRIVER_OK (activate) -> write status=0 (reset)
-            // -> rewrite ACK|DRIVER|FEATURES_OK|DRIVER_OK WITHOUT re-programming queue addresses
-            // (it assumes the rings it already set up remain valid). CH snapshots the queue
-            // addresses/ready into `Queue` objects at activate() time (qemu instead reads them from
-            // the guest at use time, which is why vioif works on qemu). If we `Queue::reset()` here
-            // the snapshot is wiped -> any_queue_ready=false -> CH refuses to re-activate and vioif's
-            // keepalive DRIVER_OK leaves the NIC dead (MEASURED: net1 re-reaches 0xf with
-            // any_queue_ready=false, then no TX forever; netstat Opkts 0, agent i/o timeout).
+            // Two guests drove this:
             //
-            // So on reset keep the queue configuration (addresses/size/ready) so the follow-up
-            // DRIVER_OK re-activates against the still-valid rings. We still mark the device
-            // not-activated and let the device's own reset() run. (common_config is NOT fully reset
-            // either: vioif does not renegotiate features after this reset, it only rewrites status.)
+            //  * NetBSD's vioif does full init -> DRIVER_OK -> write status=0 (reset) -> rewrite
+            //    status WITHOUT re-programming queue addresses. It relies on the addresses/size
+            //    surviving the reset (qemu reads them at use time). So a full Queue::reset() (which
+            //    blanks the addresses) left any_queue_ready=false and the NIC dead.
+            //
+            //  * A UEFI guest (CloudHv firmware's VirtioBlkDxe) uses the SAME virtio-blk to boot, then
+            //    the OS kernel resets and reinitialises it. If we preserve the ring's *position*
+            //    (next_avail/next_used) that the firmware left behind, the kernel's fresh avail ring
+            //    (starting at 0) is read at the firmware's stale index -> the descriptor iterator is
+            //    invalid -> "Failed creating an iterator over the queue" -> the block worker dies.
+            //
+            // So: remember each ready queue's addresses/size/ready, do a FULL reset (which zeroes the
+            // ring position AND blanks the addresses), then RESTORE the addresses/size/ready. The
+            // ring position is left at 0 for the fresh driver, while a driver that keeps its ring
+            // (NetBSD) still finds a valid, ready queue to re-activate against.
+            self.queues.iter_mut().for_each(Queue::reset);
         }
 
         None

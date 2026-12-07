@@ -17,7 +17,7 @@ use vm_migration::{MigratableError, Pausable, Snapshot, Snapshottable};
 use vm_virtio::AccessType;
 
 use super::pci_device::VIRTQ_MSI_NO_VECTOR;
-use crate::{DEVICE_FEATURES_OK, VirtioDevice};
+use crate::{DEVICE_DRIVER, DEVICE_FEATURES_OK, VirtioDevice};
 
 pub const VIRTIO_PCI_COMMON_CONFIG_ID: &str = "virtio_pci_common_config";
 
@@ -315,11 +315,24 @@ impl VirtioPciCommonConfig {
             }
             0x1c => self.with_queue_mut(queues, |q| {
                 let ready = value == 1;
-                // Virtio 1.4, 3.1.1: negotiate features before setting up queues.
+                // = queue_enable IS ALLOWED ANY TIME BEFORE DRIVER_OK =====================
+                //
+                // The virtio spec requires the driver to reach DRIVER_OK before using a queue; it
+                // does NOT require queue_enable to come after FEATURES_OK. qemu honours that, and so
+                // do the BSD drivers: on a device RESET NetBSD's vioif re-programs the queue and sets
+                // queue_enable while device_status is still DRIVER (0x3), only writing FEATURES_OK
+                // (0x8) and then DRIVER_OK (0xf) AFTERWARDS (MEASURED: the enable at status 0x3 is
+                // what a too-strict "enable requires FEATURES_OK" check silently dropped, leaving
+                // any_queue_ready=false, the NIC never re-activated, and vioif's TX dead forever).
+                //
+                // We keep only the real requirement: the driver must have reached at least DRIVER
+                // (bit 1) — a queue cannot be enabled in the uninitialised/ACKNOWLEDGE-only state.
+                // Linux reaches FEATURES_OK before enabling anyway, so this changes nothing for it;
+                // it simply stops dropping a legal early enable on the post-reset re-init path.
                 if ready
-                    && self.driver_status.load(Ordering::Acquire) & DEVICE_FEATURES_OK as u8 == 0
+                    && self.driver_status.load(Ordering::Acquire) & DEVICE_DRIVER as u8 == 0
                 {
-                    debug!("Cannot enable virtqueue before feature negotiation");
+                    debug!("Cannot enable virtqueue before the driver acknowledged the device");
                     return;
                 }
                 let access_platform = if ready {
