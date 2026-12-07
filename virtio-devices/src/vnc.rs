@@ -186,6 +186,14 @@ fn send_framebuffer(s: &mut TcpStream, fb: &SharedFb) -> std::io::Result<()> {
         let fb = fb.lock().unwrap_or_else(|e| e.into_inner());
         (fb.pixels.clone(), fb.width, fb.height)
     };
+    {
+        static C: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let c = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if c % 20 == 0 {
+            let nz = pixels.iter().filter(|&&b| b != 0).count();
+            eprintln!("EASYVNC send: {}x{} len={} nz={} ptr={:p}", w, h, pixels.len(), nz, Arc::as_ptr(fb));
+        }
+    }
     s.write_all(&[0u8, 0, 0, 1])?; // FramebufferUpdate, 1 rect
     s.write_all(&0u16.to_be_bytes())?;
     s.write_all(&0u16.to_be_bytes())?;

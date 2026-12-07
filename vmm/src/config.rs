@@ -645,6 +645,7 @@ pub struct VmParams<'a> {
     pub numa: Vec<&'a str>,
     pub watchdog: bool,
     pub gpu: bool,
+    pub std_vga: bool,
     pub vnc: Option<String>,
     pub rtc: Option<&'a str>,
     #[cfg(feature = "guest_debug")]
@@ -4211,6 +4212,7 @@ impl VmConfig {
             numa,
             watchdog: vm_params.watchdog,
             gpu: vm_params.gpu,
+            std_vga: vm_params.std_vga,
             vnc: vm_params.vnc.clone(),
             rtc,
             #[cfg(feature = "guest_debug")]

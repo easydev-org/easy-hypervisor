@@ -160,6 +160,7 @@ impl Gpu {
 
     /// Shared framebuffer for a display backend (VNC) to read from another thread.
     pub fn shared_fb(&self) -> SharedFb {
+        eprintln!("EASYFB shared_fb ptr={:p}", Arc::as_ptr(&self.fb));
         self.fb.clone()
     }
 }
@@ -235,6 +236,7 @@ impl VirtioDevice for Gpu {
             fb_w: DEFAULT_W,
             fb_h: DEFAULT_H,
         };
+        eprintln!("EASYFB activate handler ptr={:p}", Arc::as_ptr(&handler.fb));
 
         self.common.spawn_worker(
             &self.id,
@@ -482,6 +484,7 @@ impl GpuEpollHandler {
         fb.width = w;
         fb.height = h;
         fb.generation = fb.generation.wrapping_add(1);
+        eprintln!("EASYFB publish ptr={:p} {}x{} len={}", Arc::as_ptr(&self.fb), w, h, fb.pixels.len());
     }
 
     fn drain_cursor(&mut self) -> bool {
@@ -498,7 +501,17 @@ impl GpuEpollHandler {
         let mut helper = EpollHelper::new(&self.kill_evt, &self.pause_evt)?;
         helper.add_event(self.control_evt.as_raw_fd(), QUEUE_AVAIL_EVENT)?;
         helper.add_event(self.cursor_evt.as_raw_fd(), CURSOR_AVAIL_EVENT)?;
-        helper.run(pause_common, self)?;
+        // [EASYHYPERVISOR] Poll periodically so guests that write the linear
+        // framebuffer directly (without virtio-gpu TRANSFER_TO_HOST_2D/FLUSH,
+        // e.g. NetBSD genfb) still make it to the shared VNC framebuffer.
+        #[cfg(not(fuzzing))]
+        {
+            helper.run_with_timeout(pause_common, self, 33, false)?;
+        }
+        #[cfg(fuzzing)]
+        {
+            helper.run(pause_common, self)?;
+        }
         Ok(())
     }
 }
@@ -532,6 +545,44 @@ impl EpollHelperHandler for GpuEpollHandler {
                     "unexpected gpu event {}",
                     ev_type
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    // [EASYHYPERVISOR] Periodic repaint: copy the current scanout resource's
+    // backing store (the guest's linear framebuffer) into the shared VNC
+    // framebuffer. This lets guests that never issue TRANSFER_TO_HOST_2D/FLUSH
+    // (NetBSD genfb, illumos) display their console. We only mark a new
+    // generation when the pixels actually changed, to avoid needless VNC wakeups.
+    fn handle_timeout(&mut self, _helper: &mut EpollHelper) -> result::Result<(), EpollHelperError> {
+        let rid = self.scanouts[0];
+        static ONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let c = ONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if c % 60 == 0 {
+            let rnz = self
+                .resources
+                .get(&rid)
+                .map(|r| r.pixels.iter().filter(|&&b| b != 0).count())
+                .unwrap_or(0);
+            let f = self.fb.lock().unwrap_or_else(|e| e.into_inner());
+            let fbnz = f.pixels.iter().filter(|&&b| b != 0).count();
+            eprintln!(
+                "EASYGPU: rid={rid} r_nz={rnz} fb_nz={fbnz} fb_len={} fb={}x{}",
+                f.pixels.len(),
+                f.width,
+                f.height
+            );
+        }
+        if rid == 0 {
+            return Ok(());
+        }
+        if let Some(r) = self.resources.get_mut(&rid) {
+            let old = r.pixels.clone();
+            copy_backing_to_pixels(self.mem.memory(), r);
+            if r.pixels != old {
+                let (w, h, px) = (r.width, r.height, r.pixels.clone());
+                self.publish(&px, w, h);
             }
         }
         Ok(())

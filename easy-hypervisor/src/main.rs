@@ -635,6 +635,8 @@ struct Cli {
     watchdog: bool,
     #[arg(long, help = "Enable virtio-gpu device (easyemu-ch)", group = "vm-config")]
     gpu: bool,
+    #[arg(long, help = "Enable a standard Bochs-compatible VGA PCI device (linear framebuffer in BAR0)", group = "vm-config")]
+    std_vga: bool,
     #[arg(long, help = "VNC listen address for the virtio-gpu framebuffer (implies --gpu), e.g. 0.0.0.0:5900", group = "vm-config")]
     vnc: Option<String>,
 }
@@ -684,7 +686,8 @@ impl<'a> From<&'a Cli> for VmParams<'a> {
             pvpanic: cli.pvpanic,
             numa: cli.numa.iter().map(String::as_str).collect(),
             watchdog: cli.watchdog,
-            gpu: cli.gpu || cli.vnc.is_some(),
+            gpu: (cli.gpu || cli.vnc.is_some()) && !cli.std_vga,
+            std_vga: cli.std_vga,
             vnc: cli.vnc.clone(),
             rtc: cli.rtc.as_deref(),
             #[cfg(feature = "guest_debug")]
@@ -1477,6 +1480,7 @@ mod tests {
             numa: Box::new([]),
             watchdog: false,
             gpu: false,
+            std_vga: false,
             vnc: None,
             rtc: None,
             #[cfg(feature = "guest_debug")]

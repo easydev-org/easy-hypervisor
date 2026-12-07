@@ -3105,6 +3105,10 @@ impl DeviceManager {
     }
 
     fn make_virtio_devices(&mut self, snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
+        // Create the standard VGA first so it obtains the low PCI MMIO window
+        // (0xc0000000) that the UEFI PciBusDxe also deterministically picks.
+        self.make_std_vga_device(snapshot)?;
+
         // Create "standard" virtio devices (net/block/rng)
         self.make_virtio_block_devices(snapshot)?;
         self.make_virtio_net_devices(snapshot)?;
@@ -3688,6 +3692,131 @@ impl DeviceManager {
             match virtio_devices::vnc::spawn(&addr, gpu_fb, input, wake) {
                 Ok(a) => info!("VNC listening on {a}"),
                 Err(e) => warn!("VNC bind {addr} failed: {e}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn make_std_vga_device(&mut self, _snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
+        use virtio_devices::std_vga::{PCI_VGA_FB_SIZE, PCI_VGA_MMIO_SIZE};
+        let (std_vga_enabled, vnc_addr) = {
+            let cfg = self.config.lock().unwrap();
+            (cfg.std_vga, cfg.vnc.clone())
+        };
+        if !std_vga_enabled {
+            return Ok(());
+        }
+        let id = "__std_vga".to_string();
+        let pci_segment_id = 0u16;
+        let (pci_segment_id, pci_device_bdf, resources) =
+            self.pci_resources(&id, pci_segment_id, None)?;
+
+        // Match the UEFI PciBusDxe deterministic BAR assignment (window base).
+        let fb_base: u64 = arch::layout::MEM_32BIT_DEVICES_START.0; // 0xc0000000
+        let mmio_base: u64 = 0xc100_a000;
+        {
+            let mut alloc = self.pci_segments[pci_segment_id as usize]
+                .mem32_allocator
+                .lock()
+                .unwrap();
+            let _ = alloc.allocate(Some(GuestAddress(fb_base)), PCI_VGA_FB_SIZE, None);
+            let _ = alloc.allocate(Some(GuestAddress(mmio_base)), PCI_VGA_MMIO_SIZE, None);
+        }
+
+        let fb = Arc::new(Mutex::new(virtio_devices::Framebuffer {
+            pixels: vec![0u8; (1024 * 768 * 4) as usize],
+            width: 1024,
+            height: 768,
+            generation: 0,
+        }));
+
+        let mut dev = virtio_devices::std_vga::StdVga::new(pci_device_bdf, fb.clone());
+        dev.set_bar_bases(fb_base, mmio_base);
+
+        // Register a 16 MiB memfd as guest RAM at the BAR0 address so CPU/MMIO
+        // accesses to the framebuffer hit RAM directly (no exit).
+        let fd = unsafe {
+            let name = c"easystdvgafb";
+            libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC as u32)
+        };
+        if fd < 0 {
+            return Err(DeviceManagerError::PmemFileSetLen {
+                path: std::path::PathBuf::from("memfd:easystdvgafb"),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        // SAFETY: fd is a valid memfd we just created.
+        let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
+        file.set_len(PCI_VGA_FB_SIZE)
+            .map_err(|e| DeviceManagerError::PmemFileSetLen {
+                path: std::path::PathBuf::from("memfd:easystdvgafb"),
+                source: e,
+            })?;
+        let cloned_file = file.try_clone().map_err(DeviceManagerError::CloneFile)?;
+        let mmap_region = MmapRegion::build(
+            Some(FileOffset::new(cloned_file, 0)),
+            PCI_VGA_FB_SIZE as usize,
+            PROT_READ | PROT_WRITE,
+            MAP_NORESERVE | MAP_SHARED,
+        )
+        .map_err(DeviceManagerError::NewMmapRegion)?;
+        let mapping = GuestRegion::from_mmap(
+            mmap_region,
+            GuestAddress(fb_base),
+            Arc::clone(&self.address_manager.vm),
+            Arc::clone(self.memory_manager.lock().unwrap().memory_slot_allocator()),
+            false,
+            false,
+            false,
+            hypervisor::MemoryVisibility::Shared,
+        )
+        .map_err(DeviceManagerError::RegisterGuestRegion)?;
+        mapping.register().map_err(DeviceManagerError::RegisterGuestRegion)?;
+        eprintln!("EASYSTDVGA memfd region at BAR0={fb_base:#x}");
+
+        {
+            let rf = file.try_clone().map_err(DeviceManagerError::CloneFile)?;
+            dev.spawn_repaint(rf, PCI_VGA_FB_SIZE);
+        }
+        let std_vga = Arc::new(Mutex::new(dev));
+
+        let (bars, new_resources) = self.allocate_pci_bars(
+            Arc::clone(&std_vga) as Arc<Mutex<dyn PciDevice>>,
+            pci_segment_id,
+            resources,
+        )?;
+        for b in &bars {
+            eprintln!("EASYSTDVGA bar idx={} addr={:#x} size={:#x}", b.idx(), b.addr(), b.size());
+        }
+
+        let mut node = device_node!(id);
+        node.resources = new_resources;
+        node.pci_bdf = Some(pci_device_bdf);
+        node.pci_device_handle = None;
+        self.device_tree.lock().unwrap().insert(id, node);
+
+        self.commit_pci_device(
+            Arc::clone(&std_vga) as Arc<Mutex<dyn PciDevice>>,
+            pci_segment_id,
+            pci_device_bdf,
+            bars,
+        )?;
+
+        if let Some(addr) = vnc_addr {
+            let input: virtio_devices::vnc::InputQueue =
+                Arc::new(Mutex::new(std::collections::VecDeque::new()));
+            let wake_evt = Arc::new(
+                EventFd::new(libc::EFD_NONBLOCK).map_err(DeviceManagerError::EventFd)?,
+            );
+            let wake = {
+                let w = wake_evt.clone();
+                Arc::new(move || {
+                    let _ = w.write(1);
+                }) as Arc<dyn Fn() + Send + Sync>
+            };
+            match virtio_devices::vnc::spawn(&addr, fb, input, wake) {
+                Ok(a) => info!("std-vga VNC listening on {a}"),
+                Err(e) => warn!("std-vga VNC bind {addr} failed: {e}"),
             }
         }
         Ok(())

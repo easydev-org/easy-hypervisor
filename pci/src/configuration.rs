@@ -104,6 +104,22 @@ pub trait PciSubclass {
     fn get_register_value(&self) -> u8;
 }
 
+/// Subclasses of the DisplayController class.
+#[expect(dead_code)]
+#[derive(Copy, Clone)]
+pub enum PciDisplaySubclass {
+    VgaCompatible = 0x00,
+    XgaCompatible = 0x01,
+    ThreeDController = 0x02,
+    Other = 0x80,
+}
+
+impl PciSubclass for PciDisplaySubclass {
+    fn get_register_value(&self) -> u8 {
+        *self as u8
+    }
+}
+
 /// Subclasses of the MultimediaController class.
 #[expect(dead_code)]
 #[derive(Copy, Clone)]

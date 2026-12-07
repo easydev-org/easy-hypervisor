@@ -29,6 +29,7 @@ pub use self::configuration::{
     PciBarRegionType, PciCapability, PciCapabilityId, PciClassCode, PciConfiguration,
     PciExpressCapability, PciExpressCapabilityId, PciHeaderType, PciMassStorageSubclass,
     PciNetworkControllerSubclass, PciProgrammingInterface, PciSerialBusSubClass, PciSubclass,
+    PciDisplaySubclass,
 };
 pub use self::device::{
     BarReprogrammingParams, DeviceRelocation, Error as PciDeviceError, PciBarRegion, PciDevice,

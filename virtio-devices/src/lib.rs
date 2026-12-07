@@ -22,6 +22,7 @@ mod device;
 pub mod balloon;
 pub mod block;
 pub mod gpu;
+pub mod std_vga;
 pub mod input;
 pub mod vnc;
 mod console;

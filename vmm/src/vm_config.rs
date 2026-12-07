@@ -1348,6 +1348,9 @@ pub struct VmConfig {
     pub watchdog: bool,
     #[serde(default)]
     pub gpu: bool,
+    /// Emulate a standard Bochs-compatible VGA PCI device (linear framebuffer).
+    #[serde(default)]
+    pub std_vga: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vnc: Option<String>,
     #[serde(default)]
