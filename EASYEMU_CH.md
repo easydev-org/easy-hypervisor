@@ -744,6 +744,8 @@ Verified on CH (firmware /tmp/CLOUDHV_vga_probe.fd = CloudHv edk2 + QemuVideoDxe
 | linux-manjaro-vm (Linux) | auto-logged-in Plasma desktop (VNC) |
 | linux-endeavour-vm (Linux) | SDDM/Plasma Wayland login (VNC) |
 | linux-pearos-vm (Linux) | graphical login "vmuser / Touch ID or Enter Password" (VNC) |
+| linux-ubuntu-vm (Linux) | GNOME "Welcome to Ubuntu 26.04.1 LTS" desktop, auto-login (VNC) |
+| linux-cachyos-vm (Linux) | SDDM/Plasma graphical login (VNC) |
 | bsd-freebsd-vm (FreeBSD) | serial login + lightdm |
 | bsd-openbsd-ssh (OpenBSD) | serial "login:" (i8254 PIT fix) |
 | bsd-netbsd-uefi (GPT/UEFI, fsck-repaired) | "NetBSD/amd64 (Amnesiac) (constty) login:" (VNC), full multi-user (inetd/cron/postfix) |
