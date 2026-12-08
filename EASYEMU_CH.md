@@ -737,6 +737,13 @@ Verified on CH (firmware /tmp/CLOUDHV_vga_probe.fd = CloudHv edk2 + QemuVideoDxe
 | disk | on CH result |
 |------|--------------|
 | linux-anduinos-vm (Linux) | full desktop (VNC) |
+| linux-opensuse-leap-16.1 (Linux) | "Welcome to openSUSE Leap 16.1 ... localhost login:" (VNC) |
+| linux-mint-vm (Linux) | LightDM graphical login (VNC) |
+| linux-nixos-vm (Linux) | GDM graphical login (vmuser) (VNC) |
+| linux-kubuntu-vm (Linux) | Plasma desktop/login (VNC) |
+| linux-manjaro-vm (Linux) | auto-logged-in Plasma desktop (VNC) |
+| linux-endeavour-vm (Linux) | SDDM/Plasma Wayland login (VNC) |
+| linux-pearos-vm (Linux) | graphical login "vmuser / Touch ID or Enter Password" (VNC) |
 | bsd-freebsd-vm (FreeBSD) | serial login + lightdm |
 | bsd-openbsd-ssh (OpenBSD) | serial "login:" (i8254 PIT fix) |
 | bsd-netbsd-uefi (GPT/UEFI, fsck-repaired) | "NetBSD/amd64 (Amnesiac) (constty) login:" (VNC), full multi-user (inetd/cron/postfix) |
@@ -744,6 +751,11 @@ Verified on CH (firmware /tmp/CLOUDHV_vga_probe.fd = CloudHv edk2 + QemuVideoDxe
 | tribblix-ssh (illumos) | "tribblix console login:" (VNC) |
 | smartos-ssh (illumos) | svc.startd multi-user (VNC) |
 | openindiana-ssh (illumos) | multi-user (VNC, bright console) |
+
+Linux MX (`linux-mx-vm`) reaches the GRUB menu via shim (`BdsDxe: starting ... shimx64.efi`) but its
+GRUB then falls back to legacy VGA text mode (0xB8000), which the Bochs std-VGA device does not
+emulate as a text buffer, so nothing renders on VNC. (Fedora-workstation is no longer a supported
+easyvm-linux distro; it also booted to GDM in testing.)
 
 Chain: std-VGA Bochs device (0x1234:0x1111, BAR0 16M fb @0xc0000000 via memfd guest RAM,
 BAR2 VBE 0x500, progIF=0x01) + QemuVideoDxe in firmware (linear GOP) + framebuffer memfd added
