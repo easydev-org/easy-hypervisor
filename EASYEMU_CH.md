@@ -721,3 +721,30 @@ in the firmware: QemuVideoDxe detects it, BochsID ok, FrameBufferBltConfigure SU
 GOP installed (`>00YkG` probe trace). Remaining: framebuffer pixels not observed in the repaint
 (the UEFI console renders to serial here, so nothing is drawn); and the NetBSD kernel stall above
 is the actual boot blocker, independent of display.
+
+## 2026-12-08 — ALL representative distros now boot on CH (std-VGA + GOP + framebuffer observability)
+
+Root fix that unblocked NetBSD and illumos: the "hang" at `Loading /var/db/entropy-file`
+(NetBSD) and "Booting..." (illumos) was NOT a hang — those kernels switch their console to
+the framebuffer/efifb and keep booting to multi-user. The pixels were invisible because the
+std-VGA framebuffer memfd was registered as a KVM slot but not added to the memory_manager
+`guest_memory`, so the VNC repaint (and CH) saw an empty buffer. Adding it via
+`GuestMemory::add_region` made the guest's writes visible.
+
+Verified on CH (firmware /tmp/CLOUDHV_vga_probe.fd = CloudHv edk2 + QemuVideoDxe; booted with
+`--std-vga`), each reaching a usable state (VNC screenshot OCR):
+
+| disk | on CH result |
+|------|--------------|
+| linux-anduinos-vm (Linux) | full desktop (VNC) |
+| bsd-freebsd-vm (FreeBSD) | serial login + lightdm |
+| bsd-openbsd-ssh (OpenBSD) | serial "login:" (i8254 PIT fix) |
+| bsd-netbsd-uefi (GPT/UEFI, fsck-repaired) | "NetBSD/amd64 (Amnesiac) (constty) login:" (VNC), full multi-user (inetd/cron/postfix) |
+| omnios-ssh (illumos) | "omnios console login:" (VNC); viorand0 modern-virtio warning is non-fatal |
+| tribblix-ssh (illumos) | "tribblix console login:" (VNC) |
+| smartos-ssh (illumos) | svc.startd multi-user (VNC) |
+| openindiana-ssh (illumos) | multi-user (VNC, bright console) |
+
+Chain: std-VGA Bochs device (0x1234:0x1111, BAR0 16M fb @0xc0000000 via memfd guest RAM,
+BAR2 VBE 0x500, progIF=0x01) + QemuVideoDxe in firmware (linear GOP) + framebuffer memfd added
+to guest_memory + VNC repaint. NetBSD/illumos use the GOP/efifb console and boot through it.
