@@ -763,3 +763,18 @@ is no longer a supported easyvm-linux distro; it also booted to GDM in testing.)
 Chain: std-VGA Bochs device (0x1234:0x1111, BAR0 16M fb @0xc0000000 via memfd guest RAM,
 BAR2 VBE 0x500, progIF=0x01) + QemuVideoDxe in firmware (linear GOP) + framebuffer memfd added
 to guest_memory + VNC repaint. NetBSD/illumos use the GOP/efifb console and boot through it.
+
+## 2026-12-08 — 持续观察（稳定性，非一次性启动）
+
+对已跑通的代表发行版做长时间连续采样（每 25-30s 一次，检查进程存活 / CPU / framebuffer nz / 截图），
+确认不是"起来一下就挂"，而是持续运行、画面持续有效：
+
+| 发行版 | 采样 | 存活 | CPU 趋势 | framebuffer | 结论 |
+|--------|------|------|----------|-------------|------|
+| MX Linux (Xfce) | 6 次 / ~2.5min | 全程 up | 32%→6.6% | nz 稳定 3145442 | 稳定，桌面时钟实时走动 |
+| Ubuntu 26.04 GNOME | 6 次 / ~3min | 全程 up | 9.9%→3.0% | nz 稳定 3145728 | 稳定，桌面时钟实时走动 |
+| NetBSD | 5 次 / ~2min | 全程 up | 5.4%→2.0% | nz 稳定 105659 | 稳定，login: 持续 |
+| OmniOS (illumos) | 5 次 / ~2.5min | 全程 up | 13.9%→6.8% | nz 稳定 40836 | 稳定到 console login，串口无 panic/服务重启 |
+
+CPU 逐步下降后趋稳 = 启动完成后进入正常空闲，无忙循环、无重启、无 panic。
+framebuffer nz 恒定 = 画面持续有效（VNC repaint 稳定读到）。
