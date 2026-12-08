@@ -796,3 +796,23 @@ framebuffer nz 恒定 = 画面持续有效（VNC repaint 稳定读到）。
 => CH 让 OpenBSD 每 tick 走 SELF_IPI+HLT 忙循环（~7.5k/s），qemu 走 TSC_DEADLINE 单次 timer。
 根因在 CH 的 KVM x2APIC/timer 交互（guest 没走 TSC-deadline 快速路径），不是 std-VGA、不是 CPUID 模型。
 属待修的真实缺陷，但 guest 仍可用（login 可达、网络/服务正常）。
+
+## 2026-12-08 — 根因定位：CH 给 guest 的 TSC 频率错误（OpenBSD 卡在 virtio0 / 忙循环的源头）
+
+在上一节把 OpenBSD 忙循环定位到 SELF_IPI(0x838=x2APIC TIMER_INIT_COUNT)+HLT 风暴后，进一步挖到**底层根因**：
+
+**证据链（全部实测）**：
+1. CH 的 guest dmesg 报告 TSC 频率**每次启动都不同且荒谬**：
+   `18084.65 MHz` / `103.41 MHz` / `15.89 MHz` / `7.87 MHz` / `43.65 MHz` —— 真实应为 ~2300 MHz。
+2. 但 KVM 内部频率是对的：`KVM_GET_TSC_KHZ` 返回 `2294609 kHz`（=2294.6 MHz，CH 日志 `EASYTSC` 实测）。
+   `KVM_SET_TSC_KHZ(2294609)` 调用成功返回 Ok——但 guest 仍看到乱数。
+3. KVM 的 `KVM_GET_SUPPORTED_CPUID` 返回 **leaf 0x15 和 0x16 全零**（实测日志 `EASYCPUIDKVM leaf=0x15 ... eax=0`，`0x16 eax=0`）。
+4. 在 CH 的 `generate_common_cpuid` 里把这些 leaf 从宿主 `__cpuid` 补齐（push 进 cpuid 表，实测最终 leaf 0x16.eax=2300）——**guest 仍看到乱数**：
+   KVM 在 `KVM_SET_CPUID2`/vCPU init 之后用自身的 TSC-scaling 重写了 guest 的 0x15/0x16。
+
+**qemu 对照（同 host、同 split-irqchip、同 -cpu host / Skylake-Client-v4）**：OpenBSD 稳态 CPU 仅 2.6-3.4%，能到 `root on sd0a`，guest 看到正确 TSC。
+qemu 通过 `KVM_SET_TSC_KHZ` + 让 guest 的 0x15/0x16 与 TSC-scaling 自洽做到；CH 未对齐。
+
+**因果链**：错误的 guest TSC 频率 → OpenBSD timecounter 失控 → 不用 TSC_DEADLINE(0x6e0)，退回 x2APIC APIC timer(0x838 每 tick 重设)+HLT 忙循环（~10k/s）→ virtio-blk 中断被饿死 → **卡在 `virtio0 at pci0` 探测**（本轮之前偶尔“到 login”是乱数碰巧让超时够长穿过 virtio 探测，非真正稳定）。
+
+**这是需要修的真实缺陷**：需在 KVM TSC-scaling 层面让 guest 0x15/0x16 自洽（应用层直接改 CPUID 被 KVM 覆盖）。已排除：CPU 模型、split vs in-kernel irqchip、MADT xAPIC/x2APIC、std-VGA。所有实验改动均已回退，仓库干净（HEAD a190621）。
