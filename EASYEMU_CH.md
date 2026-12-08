@@ -797,22 +797,26 @@ framebuffer nz 恒定 = 画面持续有效（VNC repaint 稳定读到）。
 根因在 CH 的 KVM x2APIC/timer 交互（guest 没走 TSC-deadline 快速路径），不是 std-VGA、不是 CPUID 模型。
 属待修的真实缺陷，但 guest 仍可用（login 可达、网络/服务正常）。
 
-## 2026-12-08 — 根因定位：CH 给 guest 的 TSC 频率错误（OpenBSD 卡在 virtio0 / 忙循环的源头）
+## 2026-12-08 — 根因修正：OpenBSD 卡在 CH 的 virtio-blk attach（不是 TSC/HPET）
 
-在上一节把 OpenBSD 忙循环定位到 SELF_IPI(0x838=x2APIC TIMER_INIT_COUNT)+HLT 风暴后，进一步挖到**底层根因**：
+（更正上一版草率结论）用 qemu 逐项对照后，真正的分叉点如下：
 
-**证据链（全部实测）**：
-1. CH 的 guest dmesg 报告 TSC 频率**每次启动都不同且荒谬**：
-   `18084.65 MHz` / `103.41 MHz` / `15.89 MHz` / `7.87 MHz` / `43.65 MHz` —— 真实应为 ~2300 MHz。
-2. 但 KVM 内部频率是对的：`KVM_GET_TSC_KHZ` 返回 `2294609 kHz`（=2294.6 MHz，CH 日志 `EASYTSC` 实测）。
-   `KVM_SET_TSC_KHZ(2294609)` 调用成功返回 Ok——但 guest 仍看到乱数。
-3. KVM 的 `KVM_GET_SUPPORTED_CPUID` 返回 **leaf 0x15 和 0x16 全零**（实测日志 `EASYCPUIDKVM leaf=0x15 ... eax=0`，`0x16 eax=0`）。
-4. 在 CH 的 `generate_common_cpuid` 里把这些 leaf 从宿主 `__cpuid` 补齐（push 进 cpuid 表，实测最终 leaf 0x16.eax=2300）——**guest 仍看到乱数**：
-   KVM 在 `KVM_SET_CPUID2`/vCPU init 之后用自身的 TSC-scaling 重写了 guest 的 0x15/0x16。
+**共同现象（不是根因）**：
+- guest 报告的 TSC MHz 在 **qemu 和 CH 上都是错的**（qemu guest dmesg 实测 `239.01 MHz`，
+  CH 上随机 4.98/7.87/15.89/43.65/103/18084 MHz；真实 ~2300）。但 **qemu guest 照常工作、
+  稳态 CPU ~3%**，所以"TSC 显示错误"**不是**忙循环/卡住的原因。
+- HPET 也不是关键：`qemu -machine q35,hpet=off` 的 guest 虽然 `acpihpet0` 消失、
+  `apic clock running at 1000MHz`，但 **照样过 virtio0 attach、到 `root on sd0a`、fsck、CPU 8.3%**。
 
-**qemu 对照（同 host、同 split-irqchip、同 -cpu host / Skylake-Client-v4）**：OpenBSD 稳态 CPU 仅 2.6-3.4%，能到 `root on sd0a`，guest 看到正确 TSC。
-qemu 通过 `KVM_SET_TSC_KHZ` + 让 guest 的 0x15/0x16 与 TSC-scaling 自洽做到；CH 未对齐。
+**真正的差异（qemu dmesg 实测 vs CH 卡住）**：
+- qemu 上 OpenBSD 的 virtio 探测完整走完：
+  `virtio0 at pci0 dev 3 ... "Qumranet Virtio 1.x Storage"` →
+  `vioblk0 at virtio0` → `virtio0: msix per-VQ` → `scsibus1 at vioblk0` → `sd0 ... <VirtIO, Block Device>` → `root on sd0a`。
+- CH 上 OpenBSD 停在 `virtio0 at pci0 dev 2 function 0 "Qumranet Virtio 1.x Storage"`
+  之后**再没有 `vioblk0 at virtio0`**——即卡在 **virtio-pci 设备 attach / feature 协商 / MSI-X 建立**阶段。
 
-**因果链**：错误的 guest TSC 频率 → OpenBSD timecounter 失控 → 不用 TSC_DEADLINE(0x6e0)，退回 x2APIC APIC timer(0x838 每 tick 重设)+HLT 忙循环（~10k/s）→ virtio-blk 中断被饿死 → **卡在 `virtio0 at pci0` 探测**（本轮之前偶尔“到 login”是乱数碰巧让超时够长穿过 virtio 探测，非真正稳定）。
-
-**这是需要修的真实缺陷**：需在 KVM TSC-scaling 层面让 guest 0x15/0x16 自洽（应用层直接改 CPUID 被 KVM 覆盖）。已排除：CPU 模型、split vs in-kernel irqchip、MADT xAPIC/x2APIC、std-VGA。所有实验改动均已回退，仓库干净（HEAD a190621）。
+**结论**：CH 的 virtio-pci（modern-only 0x1040，MSI-X 表放专用 BAR3）在 OpenBSD 的
+virtio_pci 驱动 attach 阶段不兼容/挂起（同类问题 CH 注释里提到过 FreeBSD 的
+`Unable to map MSIX table`）。这需要针对 OpenBSD 调整 CH virtio-pci 的 BAR/MSI-X 布局。
+已排除：CPU 模型、TSC 频率、HPET、split vs in-kernel irqchip、MADT xAPIC/x2APIC、std-VGA。
+所有实验改动已回退，仓库干净。
