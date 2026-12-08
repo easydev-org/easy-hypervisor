@@ -778,3 +778,21 @@ to guest_memory + VNC repaint. NetBSD/illumos use the GOP/efifb console and boot
 
 CPU 逐步下降后趋稳 = 启动完成后进入正常空闲，无忙循环、无重启、无 panic。
 framebuffer nz 恒定 = 画面持续有效（VNC repaint 稳定读到）。
+
+## 2026-12-08 — OpenBSD 空闲 CPU 忙循环（持续观察发现的真实缺陷）
+
+持续观察（每 25-40s 采样）发现：OpenBSD 到 `login:` 后 **CPU 稳定占用 ~80-100%**（不崩、login 可达，
+但空转）。对照 qemu（`-cpu host` 或 `-cpu Skylake-Client-v4`，都 split-irqchip）**稳态仅 2.6-3.4%**。
+
+已排除（逐项实测，非推测）：
+- CPU 模型：qemu host 与 Skylake-Client-v4 稳态都 ~3%，**不是 CPU 模型**。
+- split-irqchip：qemu split 也 ~3%，CH 换 in-kernel irqchip 仍 77%。
+- MADT xAPIC vs x2APIC：改 LocalApic(type0) 无改善（仍 ~87%）。
+- KVM 参数：`-cpu host` 无 hyperv 也是 3%。
+
+决定性 trace（kvm_msr / kvm_exit）：
+- CH 稳态 5s：`msr_write 0x838`(x2APIC SELF_IPI) **37434 次** + `reason HLT` **33785 次**。
+- qemu 稳态 5s：`msr_write 0x838` 仅 **1543 次**，主要是 `msr_write 0x6e0`(TSC_DEADLINE) 438 次。
+=> CH 让 OpenBSD 每 tick 走 SELF_IPI+HLT 忙循环（~7.5k/s），qemu 走 TSC_DEADLINE 单次 timer。
+根因在 CH 的 KVM x2APIC/timer 交互（guest 没走 TSC-deadline 快速路径），不是 std-VGA、不是 CPUID 模型。
+属待修的真实缺陷，但 guest 仍可用（login 可达、网络/服务正常）。
