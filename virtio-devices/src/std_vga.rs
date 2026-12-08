@@ -66,6 +66,10 @@ const VBE_DISPI_INDEX_XRES: u16 = 1;
 const VBE_DISPI_INDEX_YRES: u16 = 2;
 const VBE_DISPI_INDEX_BPP: u16 = 3;
 const VBE_DISPI_INDEX_ENABLE: u16 = 4;
+const VBE_DISPI_INDEX_VIRT_WIDTH: u16 = 6;
+const VBE_DISPI_INDEX_VIRT_HEIGHT: u16 = 7;
+const VBE_DISPI_INDEX_X_OFFSET: u16 = 8;
+const VBE_DISPI_INDEX_Y_OFFSET: u16 = 9;
 const VBE_DISPI_INDEX_VIDEO_MEMORY_64K: u16 = 0x0a;
 const VBE_DISPI_ENABLED: u16 = 0x01;
 const VBE_DISPI_ID5: u16 = 0xb0c5;
@@ -87,6 +91,10 @@ pub struct VgaRegs {
     vbe_yres: u16,
     vbe_bpp: u16,
     vbe_enable: u16,
+    vbe_virt_width: u16,
+    vbe_virt_height: u16,
+    vbe_x_offset: u16,
+    vbe_y_offset: u16,
 }
 
 impl VgaRegs {
@@ -180,24 +188,38 @@ impl StdVga {
             .spawn(move || {
                 while running.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(33));
-                    let (w, h) = {
+                    let (w, h, stride) = {
                         let r = vga.lock().unwrap_or_else(|e| e.into_inner());
-                        if r.vbe_xres > 0 && r.vbe_yres > 0 {
-                            (r.vbe_xres as usize, r.vbe_yres as usize)
-                        } else { (1024, 768) }
+                        let w = r.vbe_xres as usize;
+                        let h = r.vbe_yres as usize;
+                        let sw = if r.vbe_virt_width as usize > w { r.vbe_virt_width as usize } else { w };
+                        (w, h, sw)
                     };
+                    if w == 0 || h == 0 { continue; }
                     let need = w * h * 4;
+                    let src_len = stride * h * 4;
                     let v = vram.lock().unwrap_or_else(|e| e.into_inner());
-                    if need > v.len() { continue; }
+                    if need > v.len() || src_len > v.len() { continue; }
                     let mut f = fb.lock().unwrap_or_else(|e| e.into_inner());
                     if f.width as usize != w || f.height as usize != h {
                         f.width = w as u32; f.height = h as u32;
                     }
-                    if f.pixels.len() != need || f.pixels[..] != v[..need] {
-                        f.pixels.clear();
-                        f.pixels.extend_from_slice(&v[..need]);
-                        f.generation = f.generation.wrapping_add(1);
+                    // Copy row by row honouring the VBE virtual stride.
+                    let row_bytes = w * 4;
+                    let stride_bytes = stride * 4;
+                    if f.pixels.len() != need {
+                        f.pixels.resize(need, 0);
                     }
+                    let mut changed = false;
+                    for y in 0..h {
+                        let s0 = y * stride_bytes;
+                        let d0 = y * row_bytes;
+                        if f.pixels[d0..d0 + row_bytes] != v[s0..s0 + row_bytes] {
+                            f.pixels[d0..d0 + row_bytes].copy_from_slice(&v[s0..s0 + row_bytes]);
+                            changed = true;
+                        }
+                    }
+                    if changed { f.generation = f.generation.wrapping_add(1); }
                 }
             })
             .expect("spawn std-vga repaint");
@@ -215,20 +237,33 @@ impl StdVga {
             let base = ptr as *const u8;
             while running.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(33));
-                let (w, h) = { let r = vga.lock().unwrap_or_else(|e| e.into_inner());
-                    if r.vbe_xres > 0 && r.vbe_yres > 0 { (r.vbe_xres as usize, r.vbe_yres as usize) } else { (1024, 768) } };
-                let need = w * h * 4;
-                if need as u64 > size { continue; }
-                let slice = unsafe { std::slice::from_raw_parts(base, need) };
+                let (w, h, stride, xoff, yoff) = { let r = vga.lock().unwrap_or_else(|e| e.into_inner());
+                    let w = r.vbe_xres as usize; let h = r.vbe_yres as usize;
+                    let sw = if r.vbe_virt_width as usize > w { r.vbe_virt_width as usize } else { w };
+                    (w, h, sw, r.vbe_x_offset as usize, r.vbe_y_offset as usize) };
+                if w == 0 || h == 0 { continue; }
+                let row_bytes = w * 4;
+                let stride_bytes = stride * 4;
+                let need = row_bytes * h;
+                let src_len = (stride_bytes * (yoff + h)).max(stride_bytes * h);
+                if (src_len as u64) > size { continue; }
+                let slice = unsafe { std::slice::from_raw_parts(base, src_len) };
+                let row0 = yoff * stride_bytes + xoff * 4;
                 static RC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let rc = RC.fetch_add(1, Ordering::Relaxed);
                 if rc % 90 == 0 { let nz = slice.iter().filter(|&&b| b!=0).count();
-                    eprintln!("EASYSTDVGA repaint nz={nz} {w}x{h}"); }
+                    eprintln!("EASYSTDVGA repaint nz={nz} {w}x{h} stride={stride}"); }
                 let mut f = fb.lock().unwrap_or_else(|e| e.into_inner());
                 if f.width as usize != w || f.height as usize != h { f.width=w as u32; f.height=h as u32; }
-                if f.pixels.len() != need || f.pixels[..] != slice[..] {
-                    f.pixels.clear(); f.pixels.extend_from_slice(slice); f.generation=f.generation.wrapping_add(1);
+                if f.pixels.len() != need { f.pixels.resize(need, 0); }
+                let mut changed = false;
+                for y in 0..h {
+                    let s0 = row0 + y * stride_bytes; let d0 = y * row_bytes;
+                    if s0 + row_bytes <= slice.len() && f.pixels[d0..d0+row_bytes] != slice[s0..s0+row_bytes] {
+                        f.pixels[d0..d0+row_bytes].copy_from_slice(&slice[s0..s0+row_bytes]); changed = true;
+                    }
                 }
+                if changed { f.generation = f.generation.wrapping_add(1); }
             }
             unsafe { libc::munmap(ptr, size as usize); }
         }).expect("spawn std-vga repaint");
@@ -345,6 +380,10 @@ impl PciDevice for StdVga {
                     VBE_DISPI_INDEX_YRES => r.vbe_yres,
                     VBE_DISPI_INDEX_BPP => r.vbe_bpp,
                     VBE_DISPI_INDEX_ENABLE => r.vbe_enable,
+                    VBE_DISPI_INDEX_VIRT_WIDTH => r.vbe_virt_width,
+                    VBE_DISPI_INDEX_VIRT_HEIGHT => r.vbe_virt_height,
+                    VBE_DISPI_INDEX_X_OFFSET => r.vbe_x_offset,
+                    VBE_DISPI_INDEX_Y_OFFSET => r.vbe_y_offset,
                     // Report available VRAM in 64 KiB units (16 MiB => 256).
                     VBE_DISPI_INDEX_VIDEO_MEMORY_64K => (PCI_VGA_FB_SIZE / 65536) as u16,
                     _ => 0,
@@ -381,6 +420,10 @@ impl PciDevice for StdVga {
                     VBE_DISPI_INDEX_YRES => r.vbe_yres = val,
                     VBE_DISPI_INDEX_BPP => r.vbe_bpp = val,
                     VBE_DISPI_INDEX_ENABLE => r.vbe_enable = val,
+                    VBE_DISPI_INDEX_VIRT_WIDTH => r.vbe_virt_width = val,
+                    VBE_DISPI_INDEX_VIRT_HEIGHT => r.vbe_virt_height = val,
+                    VBE_DISPI_INDEX_X_OFFSET => r.vbe_x_offset = val,
+                    VBE_DISPI_INDEX_Y_OFFSET => r.vbe_y_offset = val,
                     _ => {}
                 }
                 let _ = VBE_DISPI_ENABLED;
