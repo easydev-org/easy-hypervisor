@@ -752,10 +752,11 @@ Verified on CH (firmware /tmp/CLOUDHV_vga_probe.fd = CloudHv edk2 + QemuVideoDxe
 | smartos-ssh (illumos) | svc.startd multi-user (VNC) |
 | openindiana-ssh (illumos) | multi-user (VNC, bright console) |
 
-Linux MX (`linux-mx-vm`) reaches the GRUB menu via shim (`BdsDxe: starting ... shimx64.efi`) but its
-GRUB then falls back to legacy VGA text mode (0xB8000), which the Bochs std-VGA device does not
-emulate as a text buffer, so nothing renders on VNC. (Fedora-workstation is no longer a supported
-easyvm-linux distro; it also booted to GDM in testing.)
+Linux MX (`linux-mx-vm`) now renders its full Xfce desktop (VNC) after implementing the Bochs VBE
+virtual-resolution/panning registers (VIRT_WIDTH/VIRT_HEIGHT/X_OFFSET/Y_OFFSET). MX's kernel
+bochs-drm driver double-buffers into a 1024-wide virtual scanout with a 640/800 visible window; without
+those registers the repaint used the wrong row stride and showed horizontal stripes. (Fedora-workstation
+is no longer a supported easyvm-linux distro; it also booted to GDM in testing.)
 
 Chain: std-VGA Bochs device (0x1234:0x1111, BAR0 16M fb @0xc0000000 via memfd guest RAM,
 BAR2 VBE 0x500, progIF=0x01) + QemuVideoDxe in firmware (linear GOP) + framebuffer memfd added
