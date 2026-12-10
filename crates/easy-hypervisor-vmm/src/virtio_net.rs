@@ -323,7 +323,7 @@ impl VirtioNetMmio {
     }
 
     /// Transmit queue: read frames the guest sent, queue them for loopback RX.
-    fn process_tx(&mut self, mem: &GuestMemoryMmap) {
+    pub(crate) fn process_tx(&mut self, mem: &GuestMemoryMmap) {
         let mut ring = std::mem::take(&mut self.queues[1]);
         let _ = ring.drain(mem, |_head, chain| {
             // Skip the virtio-net header (first descriptor), gather the frame body.
@@ -657,7 +657,7 @@ impl VirtioNetMmio {
     }
 
     /// Receive queue: hand queued frames to the guest buffers.
-    fn process_rx(&mut self, mem: &GuestMemoryMmap) {
+    pub(crate) fn process_rx(&mut self, mem: &GuestMemoryMmap) {
         // NOTE: do NOT gate on `queues[0].num == 0`. A modern virtio device fixes the queue size
         // (QUEUE_MAX) and the driver need not write QUEUE_NUM; NetBSD's vioif in particular leaves it,
         // so `num` stays 0 while the underlying queue is already QUEUE_MAX-sized. Gating on num==0 made
@@ -777,7 +777,7 @@ impl VirtioNetMmio {
 }
 
 impl VirtioNetMmio {
-    fn raise_interrupt(&mut self) {
+    pub(crate) fn raise_interrupt(&mut self) {
         self.interrupt_status |= 1;
         self.irq_pending = true;
     }

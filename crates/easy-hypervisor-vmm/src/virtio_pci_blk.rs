@@ -146,14 +146,31 @@ pub struct VirtioPciBlk {
     legacy_cfg_vector: u16,
     /// Legacy MSI-X queue vector (port 0x16 when MSI-X is enabled).
     legacy_queue_vector: u16,
+    /// PURE LEGACY/TRANSITIONAL mode (EASYEMU_BLK_LEGACY=1): expose a legacy 0.9.5 I/O-port BAR0
+    /// (device id 0x1001, revision 0, INTx) instead of the modern-only memory transport. This is what
+    /// qemu presents by default and what a legacy-only driver (DragonFly's virtio_pci, which binds
+    /// device ids 0x1000..0x103F with revision 0) requires. Default off so the modern path (used by
+    /// FreeBSD/Linux/NetBSD/OpenBSD) is byte-for-byte unchanged.
+    legacy_mode: bool,
+    /// GSI the legacy INTx line asserts on (mapped via the ACPI _PRT for dev 2 pin INTA).
+    gsi: u32,
+    /// Legacy INTx assert pending (set when a request completes, cleared when the guest reads ISR).
+    legacy_irq: bool,
+    /// Whether the level INTx line is currently asserted (so we can emit a deassert edge on ack).
+    legacy_irq_asserted: bool,
 }
 
+/// Legacy virtio-0.9.5 I/O-port BAR size: the register window (0x00..) plus the device config
+/// (struct virtio_blk_config from 0x14). 0x80 is the next power of two above 0x64.
+const LEGACY_IO_BAR_SIZE: u64 = 0x80;
+
 impl VirtioPciBlk {
-    pub fn new(disk: Box<dyn crate::disk::Disk>, _gsi: u32) -> std::io::Result<Self> {
+    pub fn new(disk: Box<dyn crate::disk::Disk>, gsi: u32) -> std::io::Result<Self> {
         // Capacity MUST be the guest-visible virtual size (qcow2 virtual_size), not the host file
         // length: for a qcow2 the file is the compressed container, and OVMF/the guest address the
         // virtual disk. The Disk trait hides which format backs it.
         let len = disk.len();
+        let legacy_mode = std::env::var_os("EASYEMU_BLK_LEGACY").is_some();
         Ok(VirtioPciBlk {
             disk,
             capacity_sectors: len / SECTOR,
@@ -180,6 +197,10 @@ impl VirtioPciBlk {
             legacy_isr: 0,
             legacy_cfg_vector: 0xffff,
             legacy_queue_vector: 0xffff,
+            legacy_mode,
+            gsi,
+            legacy_irq: false,
+            legacy_irq_asserted: false,
         })
     }
 
@@ -219,31 +240,50 @@ impl PciDevice for VirtioPciBlk {
         0x1AF4
     } // Red Hat / virtio
     fn device_id(&self) -> u16 {
+        if self.legacy_mode {
+            return 0x1001; // virtio-blk TRANSITIONAL/legacy id (0x1000 + type 2)
+        }
         0x1042
     } // virtio-blk MODERN (0x1040 + type 2), revision 1 below. Cloud Hypervisor uses modern-only
       // virtio-pci; OVMF's Virtio10Dxe (id 0x1040..0x107F, rev>=1) and FreeBSD's modern driver bind it.
     fn revision(&self) -> u8 {
+        if self.legacy_mode {
+            return 0; // legacy/transitional devices MUST report revision 0 (DragonFly checks this)
+        }
         1 // modern-only virtio-pci (the virtio spec mandates revision 1 for modern devices)
     }
     fn class(&self) -> (u8, u8, u8) {
         (0x01, 0x00, 0x00)
     } // mass storage, SCSI, prog-if 0
     fn subsystem_id(&self) -> u16 {
+        if self.legacy_mode {
+            // Transitional devices use the virtio subsystem device id = the block virtio id (2).
+            return 2;
+        }
         // For modern virtio-pci, Cloud Hypervisor sets the subsystem id to the device id (0x1042).
         // OVMF's Virtio10Dxe additionally requires SubsystemID >= 0x40 to bind (Virtio10.c), so the
         // old legacy value of 2 blocked the modern driver. The legacy VirtioBlkDxe path is gone.
         0x1042
     }
     fn bars(&self) -> Vec<Bar> {
+        if self.legacy_mode {
+            // Pure legacy virtio-0.9.5: ONE I/O-port BAR0 holding the 0.9.5 register window + the
+            // device config (struct virtio_blk_config). No memory windows, no MSI-X. This is the
+            // shape qemu presents as a transitional device and the only one a legacy-only driver
+            // (DragonFly's virtio_pci: device id 0x1000..0x103F, revision 0, BAR0 as I/O space) binds.
+            return vec![Bar::io(LEGACY_IO_BAR_SIZE)];
+        }
         // Pure modern virtio-pci (device id 0x1042, revision 1), like Cloud Hypervisor:
         // BAR0 = modern windows (common/notify/isr/device), BAR1 = dedicated MSI-X table+PBA.
-        // No legacy I/O BAR: OVMF's Virtio10Dxe and FreeBSD's modern virtio_pci driver both bind
-        // this, the same proven path as our virtio-net device. The transitional legacy path was
-        // corrupting guest memory on large transfers, so it is gone.
         vec![Bar::mem(MODERN_BAR_SIZE), Bar::mem(MSIX_BAR_SIZE)]
     }
 
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
+        // LEGACY mode: the only BAR is an I/O-port window; serve the 0.9.5 register image.
+        if self.legacy_mode {
+            self.legacy_read(offset, data);
+            return;
+        }
         // BAR1 is the MSI-X table (offset 0..0x1000) + PBA (0x1000..0x2000).
         if bar as usize == MSIX_TABLE_BAR_INDEX {
             if offset < MSIX_TABLE_SIZE {
@@ -300,6 +340,11 @@ impl PciDevice for VirtioPciBlk {
     }
 
     fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
+        // LEGACY mode: the only BAR is an I/O-port window; serve the 0.9.5 register image.
+        if self.legacy_mode {
+            self.legacy_write(offset, data, mem);
+            return;
+        }
         if bar as usize == MSIX_TABLE_BAR_INDEX {
             if offset < MSIX_TABLE_SIZE {
                 let bytes = unsafe {
@@ -333,7 +378,11 @@ impl PciDevice for VirtioPciBlk {
     }
 
     fn config_caps(&self) -> Option<Vec<u8>> {
-        // Capability chain layout (offsets in config space, starting after the 0x40 header):
+        // Legacy/transitional devices expose NO virtio vendor capabilities (the driver uses the
+        // legacy BAR0 register window) and NO MSI-X.
+        if self.legacy_mode {
+            return None;
+        }
         //   COMMON(0x40,16) -> NOTIFY(0x50,20) -> ISR(0x64,16) -> DEVICE(0x74,16) -> MSI-X(0x84,12)
         // The virtio vendor capabilities come FIRST, exactly like our working virtio-net device.
         // FreeBSD's modern virtio_pci driver walks PCIY_VENDOR caps; putting the MSI-X cap at the
@@ -394,7 +443,32 @@ impl PciDevice for VirtioPciBlk {
     }
 
     fn gsi(&self) -> Option<u32> {
+        if self.legacy_mode {
+            return Some(self.gsi); // legacy INTx line, routed via ACPI _PRT (dev 2, pin INTA)
+        }
         None // MSI-X only: no legacy INTx line.
+    }
+    fn interrupt_pin(&self) -> u8 {
+        if self.legacy_mode {
+            return 1; // INTA
+        }
+        0
+    }
+    fn irq_actions(&mut self) -> (bool, bool) {
+        if self.legacy_mode {
+            // Level INTx with a proper assert/deassert edge (see virtio_pci_net for rationale): assert
+            // once when a completion is pending, deassert once the guest acks via the ISR read.
+            if self.legacy_irq && !self.legacy_irq_asserted {
+                self.legacy_irq_asserted = true;
+                return (true, false);
+            }
+            if !self.legacy_irq && self.legacy_irq_asserted {
+                self.legacy_irq_asserted = false;
+                return (false, true);
+            }
+            return (false, false);
+        }
+        (false, false)
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         self.pending_msi.take()
@@ -403,6 +477,9 @@ impl PciDevice for VirtioPciBlk {
     /// Serve the live MSI-X capability bytes (esp. the Message Control enable/function-mask bits the
     /// OS writes) and accept writes to them. The rest of the capability chain is static (config_caps).
     fn config_read(&self, off: u8) -> Option<u8> {
+        if self.legacy_mode {
+            return None; // no MSI-X cap in legacy mode
+        }
         let msix_at: u8 = 0x84;
         if off >= msix_at && off < msix_at + 12 {
             let mut c = [0u8; 12];
@@ -612,6 +689,7 @@ impl VirtioPciBlk {
             0x13 => {
                 img[0x13] = self.legacy_isr;
                 self.legacy_isr = 0; // read clears ISR
+                self.legacy_irq = false; // reading ISR deasserts the level INTx line
             }
             0x14..=0x63 => {
                 // With legacy MSI-X enabled, ports 0x14 (config vector) and 0x16 (queue vector)
@@ -678,7 +756,14 @@ impl VirtioPciBlk {
                 // Queue notify: service the legacy queue (only queue 0 exists).
                 self.queue.ready = true;
                 self.process(mem);
-                self.raise_queue_msix();
+                if self.legacy_mode {
+                    // Legacy INTx: a completed request sets the ISR used bit and asserts INTA. The
+                    // run loop's irq_actions()/drive_irq_lines delivers it; reading ISR deasserts it.
+                    self.legacy_isr |= 1;
+                    self.legacy_irq = true;
+                } else {
+                    self.raise_queue_msix();
+                }
             }
             0x14..=0x15 if self.msix_enable => {
                 // Legacy MSI-X config-change vector selector.
@@ -807,6 +892,9 @@ impl VirtioPciBlk {
     /// queue (queue_msix_vector != NO_VECTOR). Reads the table entry and arms pending_msi for the run
     /// loop to inject via KVM_SIGNAL_MSI.
     fn raise_queue_msix(&mut self) {
+        if self.legacy_mode {
+            return; // legacy INTx path handled in legacy_write (ISR + legacy_irq)
+        }
         if !self.msix_enable || self.msix_function_mask {
             return;
         }

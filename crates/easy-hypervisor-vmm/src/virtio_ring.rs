@@ -101,6 +101,25 @@ impl Ring {
         }
     }
 
+    /// Configure this queue from a virtio-0.9.5 Guest Page Frame Number (legacy transport). The ring
+    /// layout is fixed by the legacy spec: desc at pfn<<12, avail right after the descriptor table,
+    /// and used at the next 4096-byte boundary after the avail ring. This lets a legacy-only driver
+    /// (DragonFly's virtio_pci) drive the SAME `Ring`-based core as the modern transport.
+    pub fn set_legacy_pfn(&mut self, pfn: u32, queue_size: u16) {
+        let qsz = queue_size.min(QUEUE_MAX) as u64;
+        // Establish the queue size first (this resizes the underlying virtio-queue).
+        self.set_num(qsz as u32);
+        let desc = (pfn as u64) << 12;
+        let avail = desc + 16 * qsz;
+        // Used ring starts at the next page boundary after the avail ring (2 flags + 2 idx + 2*size).
+        let used = (avail + 4 + 2 * qsz + 4095) & !4095u64;
+        self.desc = desc;
+        self.avail = avail;
+        self.used = used;
+        self.q.set_ready(true);
+        self.ready = true;
+    }
+
     /// Apply the (possibly partially) programmed addresses to the queue. Called before every drain.
     fn sync(&mut self) {
         let _ = self

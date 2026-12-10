@@ -65,7 +65,30 @@ pub struct VirtioPciNet {
     /// answers on the RX queue while the guest notified TX), and a single Option dropped whichever
     /// fired first (the RX/DHCP-OFFER interrupt), starving the guest.
     pending_msi: Vec<(u64, u32)>,
+    /// LEGACY/TRANSITIONAL mode (EASYEMU_NET_LEGACY=1): expose a legacy 0.9.5 I/O-port BAR0 (device id
+    /// 0x1000, revision 0, INTx) so a legacy-only driver (DragonFly's virtio_pci, which binds ids
+    /// 0x1000..0x103F with revision 0) can drive the NIC. The same `VirtioNetMmio` core is reused; the
+    /// legacy PFN writes are translated into the core's desc/avail/used ring addresses.
+    legacy_mode: bool,
+    /// Legacy INTx assert pending (a completed TX/RX sets ISR bit 0; reading ISR clears it).
+    legacy_irq: bool,
+    /// Whether we currently have the level INTx line asserted (so we can emit a deassert edge once the
+    /// guest acks via the ISR read; without this the level line stays high and storms the guest).
+    legacy_irq_asserted: bool,
+    /// Legacy ISR status byte.
+    legacy_isr: u8,
+    /// Legacy Device Features read toggle (0 => low 32, 1 => high 32).
+    legacy_devfeat_read: u8,
+    /// Legacy Guest Features write toggle.
+    legacy_guestfeat_write: u8,
+    /// Legacy guest features (negotiated).
+    legacy_guest_features: u64,
+    /// Legacy queue-select register.
+    legacy_queue_select: u16,
 }
+
+/// Legacy virtio-0.9.5 I/O-port BAR size: register window (0x00..) + virtio_net_config from 0x14.
+const LEGACY_IO_BAR_SIZE: u64 = 0x100;
 
 impl VirtioPciNet {
     pub fn new(gsi: u32) -> Self {
@@ -77,6 +100,14 @@ impl VirtioPciNet {
             msix_table: [MsixEntry::default(); MSIX_ENTRIES],
             queue_msix_vector: [0xffff; NUM_QUEUES as usize],
             pending_msi: Vec::new(),
+            legacy_mode: std::env::var_os("EASYEMU_NET_LEGACY").is_some(),
+            legacy_irq: false,
+            legacy_irq_asserted: false,
+            legacy_isr: 0,
+            legacy_devfeat_read: 0,
+            legacy_guestfeat_write: 0,
+            legacy_guest_features: 0,
+            legacy_queue_select: 0,
         }
     }
 
@@ -227,6 +258,108 @@ impl VirtioPciNet {
             self.pending_msi.push((addr, e.msg_data));
         }
     }
+
+    /// Legacy virtio-0.9.5 device-features low 32 bits: the net feature set without the modern-only
+    /// VIRTIO_F_VERSION_1 (bit 32). Matches the modern base (MAC + STATUS) so the same slirp path runs.
+    fn legacy_device_features(&self) -> u64 {
+        (1u64 << 5) | (1u64 << 16) // NET_F_MAC | NET_F_STATUS
+    }
+
+    /// Serve the legacy 0.9.5 I/O-window register image. Device config (struct virtio_net_config)
+    /// begins at 0x14 (no MSI-X vector registers in legacy mode).
+    fn legacy_read(&mut self, offset: u64, data: &mut [u8]) {
+        let mut img = [0u8; 0x100];
+        match offset {
+            0x00..=0x03 => {
+                let v = if self.legacy_devfeat_read == 0 {
+                    (self.legacy_device_features() & 0xffff_ffff) as u32
+                } else {
+                    (self.legacy_device_features() >> 32) as u32
+                };
+                self.legacy_devfeat_read ^= 1;
+                img[0..4].copy_from_slice(&v.to_le_bytes());
+            }
+            0x04..=0x07 => {
+                let v = if self.legacy_guestfeat_write == 0 {
+                    (self.legacy_guest_features & 0xffff_ffff) as u32
+                } else {
+                    (self.legacy_guest_features >> 32) as u32
+                };
+                img[4..8].copy_from_slice(&v.to_le_bytes());
+            }
+            // 0x08 Guest Page Frame (per-queue, set via Queue Select; read 0)
+            0x0c..=0x0d => img[12..14].copy_from_slice(&(QUEUE_MAX as u16).to_le_bytes()),
+            0x0e..=0x0f => img[14..16].copy_from_slice(&self.legacy_queue_select.to_le_bytes()),
+            0x12 => img[0x12] = self.core.status as u8,
+            0x13 => {
+                img[0x13] = self.legacy_isr;
+                self.legacy_isr = 0; // read clears ISR
+                self.legacy_irq = false; // ...and deasserts the level INTx line
+            }
+            0x14..=0xff => {
+                // Legacy device-specific config: struct virtio_net_config (mac[6], status u16, ...).
+                let cfg = self.core.config_bytes();
+                let i = (offset - 0x14) as usize;
+                for (k, b) in data.iter_mut().enumerate() {
+                    *b = cfg.get(i + k).copied().unwrap_or(0);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let o = offset as usize;
+        for (k, b) in data.iter_mut().enumerate() {
+            *b = img.get(o + k).copied().unwrap_or(0);
+        }
+    }
+
+    /// Apply a legacy 0.9.5 I/O-window write: guest features, per-queue PFN (translates to the core
+    /// ring addresses), queue-select, queue-notify (drives TX/RX), status, and ISR-ack.
+    fn legacy_write(&mut self, offset: u64, data: &[u8], mem: &GuestMem) {
+        let v32 = || Self::u32_at(data);
+        match offset {
+            0x04..=0x07 => {
+                if self.legacy_guestfeat_write == 0 {
+                    self.legacy_guest_features =
+                        (self.legacy_guest_features & !0xffff_ffff) | v32() as u64;
+                } else {
+                    self.legacy_guest_features =
+                        (self.legacy_guest_features & 0xffff_ffff) | ((v32() as u64) << 32);
+                }
+                self.legacy_guestfeat_write ^= 1;
+                // Mirror into the core so device_features()/driver_features agree.
+                self.core.driver_features = self.legacy_guest_features;
+            }
+            0x08..=0x0b => {
+                // Guest Page Frame Number for the currently-selected queue.
+                let pfn = v32();
+                let qi = (self.legacy_queue_select as usize).min(NUM_QUEUES as usize - 1);
+                self.core.queues[qi].set_legacy_pfn(pfn, QUEUE_MAX as u16);
+            }
+            0x0e..=0x0f => self.legacy_queue_select = Self::u16_at(data),
+            0x10..=0x11 => {
+                // Queue notify: 0 = receiveq, 1 = transmitq.
+                match self.legacy_queue_select {
+                    1 => self.core.process_tx(mem),
+                    _ => self.core.process_rx(mem),
+                }
+                // A TX may have produced an in-process reply (DHCP/ARP/forwarder) on RX; a completed
+                // request sets the used bit and asserts INTA.
+                self.legacy_isr |= 1;
+                self.legacy_irq = true;
+            }
+            0x12 => {
+                if !data.is_empty() {
+                    self.core.status = data[0] as u32;
+                    if self.core.status == 0 {
+                        self.core.queues = [crate::virtio_net::Queue::new(), crate::virtio_net::Queue::new()];
+                        self.legacy_queue_select = 0;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl PciDevice for VirtioPciNet {
@@ -234,22 +367,39 @@ impl PciDevice for VirtioPciNet {
         0x1AF4
     }
     fn device_id(&self) -> u16 {
+        if self.legacy_mode {
+            return 0x1000; // virtio-net TRANSITIONAL/legacy id (type 1 -> 0x1000)
+        }
         0x1041
     } // virtio-net modern (0x1040 + 0x01)
     fn revision(&self) -> u8 {
+        if self.legacy_mode {
+            return 0; // legacy/transitional devices MUST report revision 0
+        }
         1
     }
     fn subsystem_id(&self) -> u16 {
+        if self.legacy_mode {
+            return 1; // transitional devices use the virtio subsystem id = net (1)
+        }
         0x1041
     }
     fn class(&self) -> (u8, u8, u8) {
         (0x02, 0x00, 0x00)
     } // network, ethernet
     fn bars(&self) -> Vec<Bar> {
+        if self.legacy_mode {
+            // One legacy 0.9.5 I/O-port BAR0 (register window + virtio_net_config). No MSI-X.
+            return vec![Bar::io(LEGACY_IO_BAR_SIZE)];
+        }
         vec![Bar::mem(BAR0_SIZE), Bar::mem(MSIX_BAR_SIZE)]
     }
 
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
+        if self.legacy_mode {
+            self.legacy_read(offset, data);
+            return;
+        }
         // BAR1 is the MSI-X table (0..0x1000) + PBA (0x1000..0x2000).
         if bar as usize == MSIX_TABLE_BAR_INDEX {
             if offset < MSIX_TABLE_SIZE {
@@ -313,6 +463,10 @@ impl PciDevice for VirtioPciNet {
     }
 
     fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
+        if self.legacy_mode {
+            self.legacy_write(offset, data, mem);
+            return;
+        }
         if bar as usize == MSIX_TABLE_BAR_INDEX {
             if offset < MSIX_TABLE_SIZE {
                 let bytes = unsafe {
@@ -352,6 +506,9 @@ impl PciDevice for VirtioPciNet {
     }
 
     fn config_caps(&self) -> Option<Vec<u8>> {
+        if self.legacy_mode {
+            return None; // legacy: no virtio vendor caps, no MSI-X
+        }
         let cap = |cfg_type: u8, off: u32, len: u32, next: u8| {
             let mut c = vec![0u8; 16];
             c[0] = 0x09; // PCI_CAP_ID_VNDR
@@ -400,6 +557,9 @@ impl PciDevice for VirtioPciNet {
     }
 
     fn config_read(&self, off: u8) -> Option<u8> {
+        if self.legacy_mode {
+            return None;
+        }
         if off >= MSIX_CAP_AT && off < MSIX_CAP_AT + 12 {
             let mut c = [0u8; 12];
             c[0] = 0x11;
@@ -430,6 +590,9 @@ impl PciDevice for VirtioPciNet {
     }
 
     fn gsi(&self) -> Option<u32> {
+        if self.legacy_mode {
+            return Some(self.core.gsi); // legacy INTx line (ACPI _PRT dev 5 pin INTA)
+        }
         // Keep an INTx GSI as a fallback; when the guest enables MSI-X it is unused.
         Some(self.core.gsi)
     }
@@ -437,6 +600,20 @@ impl PciDevice for VirtioPciNet {
         1
     } // INTA
     fn irq_actions(&mut self) -> (bool, bool) {
+        if self.legacy_mode {
+            // Level INTx with a proper assert/deassert edge: assert once when a completion is pending,
+            // then deassert once the guest acks (reads ISR -> legacy_irq cleared). Without the deassert
+            // edge the level line stays high and livelocks the guest's interrupt handler.
+            if self.legacy_irq && !self.legacy_irq_asserted {
+                self.legacy_irq_asserted = true;
+                return (true, false);
+            }
+            if !self.legacy_irq && self.legacy_irq_asserted {
+                self.legacy_irq_asserted = false;
+                return (false, true);
+            }
+            return (false, false);
+        }
         if self.msix_enable {
             return (false, false); // MSI-X in use; INTx line stays quiet.
         }
@@ -465,9 +642,15 @@ impl PciDevice for VirtioPciNet {
             delivered = true;
         }
         if delivered {
-            // Asynchronous host->guest delivery (allocated without a guest TX notify): raise the
-            // receiveq completion ourselves when MSI-X is in use.
-            self.raise_queue_msix(0);
+            if self.legacy_mode {
+                // Legacy INTx: a delivered RX frame must raise the used bit + assert INTA.
+                self.legacy_isr |= 1;
+                self.legacy_irq = true;
+            } else {
+                // Asynchronous host->guest delivery (allocated without a guest TX notify): raise the
+                // receiveq completion ourselves when MSI-X is in use.
+                self.raise_queue_msix(0);
+            }
         }
         delivered
     }
