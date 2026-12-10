@@ -26,10 +26,10 @@ Key fixes needed to make it work (all committed):
 |----------|------------------|------------|----------------------|-----------------|
 | freebsd  | ✅ (QEMU_AGENT_CONNECTED) | ✅ login   | ✅ /info + /exec uname -a | — |
 | linux    | (uses same path) | ✅         | ✅ /info + /exec uname -a | — |
-| netbsd   | n/a              | ✅ login   | ❌ | vioif: "Qumranet Virtio Network ... not configured" (no driver binds our modern virtio-net) |
+| netbsd   | n/a              | ✅ login   | ✅ /info + /exec uname -a | — (fixed: subsystem_id, no num==0 RX gate, ARP only gw/dns) |
 | openbsd  | n/a              | ❌         | ❌ | ACPI panic at acpi_attach_common (bios_attach) |
 | dragonfly| n/a              | ❌ (halt)  | ❌ | "hardclock missed > 1 sec" — TSC-deadline freq reported 2294 Hz (TSC leaf wrong) |
-| illumos  | n/a              | ✅ boot    | ❌ | vioif0: DL_ATTACH_REQ failed errno 22 (virtio-net not accepted) |
+| illumos  | n/a              | ✅ boot    | ⚠️ connects, no data | vioif0: DL_ATTACH_REQ failed errno 22 (DLPI attach EINVAL) |
 | solaris  | n/a              | ✅ boot    | ❌ | vtionet: "failed to setup virtio device" — Solaris vtionet needs e1000, not virtio-net |
 
 ## Evidence (freebsd, ehyp)
