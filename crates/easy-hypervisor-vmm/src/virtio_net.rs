@@ -555,8 +555,8 @@ impl VirtioNetMmio {
         let mut f = vec![0u8; 14];
         let chaddr = &req[28..34];
         // Canonical slirp form: L2-unicast the reply to the client's chaddr (the client already has
-        // its NIC programmed), IP-broadcast it (the client has no IP yet). This is what the other
-        // four appliances accept.
+        // its NIC programmed), IP-broadcast it (the client has no IP yet). This is what the four
+        // working appliances accept.
         f[0..6].copy_from_slice(chaddr);
         f[6..12].copy_from_slice(&GATEWAY_MAC);
         f[12] = 0x08;
