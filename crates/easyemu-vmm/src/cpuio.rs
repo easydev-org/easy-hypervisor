@@ -230,6 +230,41 @@ pub async fn service_neutral_exit<C: NeutralCpuIo + ?Sized>(
     io.service(ex).await
 }
 
+/// Reconstruct the KVM-shaped exit the (unchanged) `Devices::handle_exit` dispatcher understands from a
+/// hypervisor-neutral [`HvExit`]. This is the one place the neutral loop re-enters KVM-typed code; a
+/// non-KVM backend would instead call its own device dispatcher here. Returns `None` for exits the
+/// device model does not service (MSR reads/writes handled by the run loop, backend `Other`).
+pub fn neutral_to_kvm<'a>(ex: HvExit<'a>) -> Option<kvm_ioctls::VcpuExit<'a>> {
+    use crate::hv::IoAccess;
+    Some(match ex {
+        HvExit::Io(IoAccess::PioIn { port, data }) => kvm_ioctls::VcpuExit::IoIn(port, data),
+        HvExit::Io(IoAccess::PioOut { port, data }) => kvm_ioctls::VcpuExit::IoOut(port, data),
+        HvExit::Io(IoAccess::MmioRead { addr, data }) => kvm_ioctls::VcpuExit::MmioRead(addr, data),
+        HvExit::Io(IoAccess::MmioWrite { addr, data }) => {
+            kvm_ioctls::VcpuExit::MmioWrite(addr, data)
+        }
+        HvExit::Hlt => kvm_ioctls::VcpuExit::Hlt,
+        HvExit::Shutdown => kvm_ioctls::VcpuExit::Shutdown,
+        HvExit::Yield => kvm_ioctls::VcpuExit::IrqWindowOpen,
+        HvExit::InternalError(_) => kvm_ioctls::VcpuExit::InternalError,
+        HvExit::MsrWrite { .. } | HvExit::MsrRead { .. } | HvExit::Other(_) => return None,
+    })
+}
+
+/// The device set's neutral service entry used by the run loops: convert the neutral exit back to the
+/// KVM shape the existing dispatcher handles and route it (with the live `DevCtx`). Awaitable so the
+/// loop is written identically whether the device set services synchronously or awaits real I/O.
+pub async fn service_devices_neutral(
+    d: &mut Devices,
+    ex: HvExit<'_>,
+    ctx: &DevCtx,
+) -> ExitAction {
+    match neutral_to_kvm(ex) {
+        Some(k) => d.handle_exit(k, ctx),
+        None => ExitAction::Continue,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

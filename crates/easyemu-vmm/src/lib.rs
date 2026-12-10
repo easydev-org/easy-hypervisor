@@ -4249,10 +4249,13 @@ impl MicroVm {
                                     cpuio::ExitClass::Other => {}
                                 }
                                 let mut d = devs_ap.lock().unwrap_or_else(|e| e.into_inner());
-                                let mut io = cpuio::DevicesCpuIo::new(&mut d);
-                                // AP exits carry no stop semantics; ignore the returned action.
-                                let _ = exec::block_on(cpuio::service_exit(&mut io, ex, &ctx_ap));
-                                drop(io);
+                                // Same hypervisor-neutral boundary as the BSP loop.
+                                let hv_exit = crate::hv_kvm::from_kvm(ex);
+                                let _ = exec::block_on(cpuio::service_devices_neutral(
+                                    &mut d,
+                                    hv_exit,
+                                    &ctx_ap,
+                                ));
                                 d.drive_irq_lines(&ctx_ap);
                             }
                             Ok(VcpuExit::Hlt) => {
@@ -4965,17 +4968,15 @@ impl MicroVm {
                 None
             };
             let wrmsr = if let VcpuExit::X86Wrmsr(ref w) = ex { Some((w.index, w.data)) } else { None };
-            // = ASYNC DEVICE-I/O BOUNDARY (OpenVMM pattern) ==============================
-            // Route the exit through the async `CpuIo` interface instead of calling
-            // `Devices::handle_exit` directly. Phase 1's `DevicesCpuIo` completes each transfer
-            // immediately (it wraps the same synchronous handler), so behaviour is identical — but the
-            // loop is now written the way the final async version will be: obtain the device set,
-            // build a `CpuIo`, `block_on` the per-exit service future. Later phases can make a device's
-            // future return Pending (real io_uring/net/GPU I/O) with no change to this loop.
+            // = HYPERVISOR-NEUTRAL DEVICE-I/O BOUNDARY ===================================
+            // The loop no longer names KVM types at the device boundary: the KVM exit is mapped to the
+            // neutral `hv::Exit` and dispatched through `service_devices_neutral`. The existing
+            // dispatcher is reused behind the adapter, so behaviour is identical — but the calling
+            // convention here is backend-agnostic (a second VMX backend supplies its own Exit).
+            let hv_exit = hv_kvm::from_kvm(ex);
             let action = {
                 let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-                let mut io = cpuio::DevicesCpuIo::new(&mut d);
-                exec::block_on(cpuio::service_exit(&mut io, ex, &self.ctx))
+                exec::block_on(cpuio::service_devices_neutral(&mut d, hv_exit, &self.ctx))
             };
             if action == ExitAction::Stop {
                 return Ok(());
