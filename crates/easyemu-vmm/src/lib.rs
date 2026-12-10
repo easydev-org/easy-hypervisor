@@ -46,6 +46,7 @@ pub type GuestMem = GuestMemoryMmap;
 pub mod agent_reverse;
 pub mod bus;
 pub mod cpumodel;
+pub mod defer;
 pub mod device_io;
 pub mod devices;
 pub use devices::{DevCtx, Devices};
