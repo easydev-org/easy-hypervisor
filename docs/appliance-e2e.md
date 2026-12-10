@@ -44,8 +44,8 @@ Key fixes that made the bridge work:
 | freebsd  | ✅ QEMU_AGENT_CONNECTED   | ✅         | ✅ /exec uname -a   | — |
 | linux    | ✅ QEMU_AGENT_CONNECTED   | ✅         | ✅ /exec uname -a   | — |
 | netbsd   | ✅ QEMU_AGENT_CONNECTED   | ✅         | ✅ /exec uname -a   | — |
+| openbsd  | ✅ QEMU_AGENT_CONNECTED   | ✅         | ✅ /exec uname -a   | — (fixed: virtio-net hdr num_buffers=1) |
 | illumos  | ✅ QEMU_AGENT_CONNECTED   | ✅ login   | ❌                  | `vioif0: DL_ATTACH_REQ failed errno 22` (virtio-net not accepted) |
-| openbsd  | ✅ QEMU_AGENT_CONNECTED   | ✅ login   | ❌                  | boots fully (vio0/sd0); DHCP completes once but `dhcpleased` mostly stays in DISCOVER |
 | dragonfly| ✅ QEMU_AGENT_CONNECTED   | ✅ (TSC OK)| ❌                  | boots past timer; `virtio_pci` is legacy-only (id 0x1000-0x103f, rev 0) so it rejects our modern-only 0x1042 blk |
 | solaris  | ✅ QEMU_AGENT_CONNECTED (e1000) | ✅ login | ❌             | `vtionet` does not attach virtio-net-pci; needs an e1000 NIC |
 
@@ -69,7 +69,14 @@ All ehyp boots use `overlay = true`; every disk's md5 was verified unchanged (`U
 freebsd  /exec uname -a -> FreeBSD fileos-freebsd 15.0-RELEASE ... GENERIC amd64
 linux    /exec uname -a -> Linux easyfsmod-debian 6.12.117+deb13-amd64 ... GNU/Linux
 netbsd   /exec uname -a -> NetBSD fileos-netbsd 11.1 ... amd64
+openbsd  /exec uname -a -> OpenBSD easyfsmod-openbsd.my.domain 7.8 GENERIC#54 amd64
 ```
+
+### The virtio-net `num_buffers` fix (OpenBSD)
+Per virtio 1.x a modern device MUST report `num_buffers` in the RX header even without
+`MRG_RXBUF`. OpenBSD's `vio` drops every RX frame whose `num_buffers == 0`, so its `dhcpleased`
+never got an OFFER and the agent never dialed. Setting `num_buffers = 1` (header bytes 10..12)
+made OpenBSD complete DHCP and connect.
 
 ## Remaining work (each needs distinct device emulation)
 - **illumos**: `vioif` DL_ATTACH fails (errno 22). qemu presents a *transitional* virtio-net-pci
