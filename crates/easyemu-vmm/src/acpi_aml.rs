@@ -1,0 +1,689 @@
+//! Hand-emitted AML for the pc DSDT, split out of acpi.rs.
+
+#![allow(unused_imports)]
+use crate::acpi::*;
+
+/// AML for one virtio-mmio device, hand-emitted with the exact ACPI encodings (no builder crate).
+/// `Device(Vxxx){ Name(_HID,"LNRO0005"); Name(_UID,n); Name(_CCA,1);
+///               Name(_CRS, ResourceTemplate{ Memory32Fixed(rw, base, len);
+///                                            Interrupt(consumer, level, active-high, exclusive, gsi) }) }`
+/// A PCI host bridge Device (\_SB.PCI0) with _HID PNP0A03 and a _CRS of bus range + MMIO/IO windows.
+/// Linux's ACPI PCI root driver instantiates the root bus from this device; without it the kernel
+/// prints "PCI: System does not support PCI" and never enumerates even with a valid MCFG.
+pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
+    // _CRS: BusNumber(0,0), WordBusNumber resource (large item 0x88), Memory32Fixed windows for MMIO,
+    // and an I/O port range. A minimal but valid set that Linux accepts:
+    //   QWordMemory? use Memory32Fixed for the 32-bit PCI MMIO window (0xC0000000, 256MiB) and the
+    //   ECAM window; plus WordIO (0xCF8..0xCFF is legacy config, not a BAR window, so give a small IO).
+    let mut res = Vec::new();
+    // BusNumber (large item 0x88): len 5 => flags u8, bus_start u8, bus_end u8, reserved u16 (actually
+    // the ACPI "Bus Number" resource is: tag 0x88, len 0x0005, then 3 bytes: bus_start, bus_end, flags
+    // -- but the standard length is 5 incl. the 2 length bytes? Use the iasl-known layout:
+    //   0x88, len=0x05, [bus_start, bus_end, flags, ...]. We emit the 3-byte body padded.
+    // Simpler and universally accepted: WordBusNumber (0x88).
+    // WordBusNumber (large item 0x88), 13-byte body, exactly as iasl emits:
+    //   tag(1) len(2)=0x0d  resource_type(1)=2  gen_flags(1)=0x0c  type_flags(1)=0
+    //   gran u16=0  min u16=0  max u16=bus_end  translation u16=0  length u16=(bus_end+1)
+    res.push(0x88);
+    res.extend_from_slice(&0x0Du16.to_le_bytes());
+    res.push(0x02); // resource type: bus number
+    res.push(0x0C); // general flags: consume? producer, min/max fixed, pos decode
+    res.push(0x00); // type-specific flags
+    res.extend_from_slice(&0u16.to_le_bytes()); // granularity
+    res.extend_from_slice(&0u16.to_le_bytes()); // min bus = 0
+    res.extend_from_slice(&(ecam.bus_end as u16).to_le_bytes()); // max bus
+    res.extend_from_slice(&0u16.to_le_bytes()); // translation
+    res.extend_from_slice(&((ecam.bus_end as u16) + 1).to_le_bytes()); // length = number of buses
+                                                                       // NOTE: the ECAM window is described by MCFG, NOT here. Listing it as a _CRS memory window would
+                                                                       // make Linux allocate device BARs into it (MEASURED: BAR0 landed at 0xb0000000, overlapping ECAM).
+                                                                       // The PCI MMIO window for device BARs MUST be a movable BRIDGE resource (DWord Memory, tag 0x87,
+                                                                       // POS_DECODE|MIN_FIXED|MAX_FIXED), exactly as qemu's build_crs emits, NOT Memory32Fixed (0x86,
+                                                                       // tag = a fixed non-relocatable window). MEASURED: firmware's PCI resource allocator needs the
+                                                                       // bridge form to place BARs into the window; with a fixed window it re-enumerates the bus forever
+                                                                       // (BARs assigned outside the declared range). Window: 0x80000000..0xFEBFFFFF (the 32-bit PCI hole
+                                                                       // below the firmware flash at 0xFFC00000), granularity 0, translation 0.
+    {
+        // DWord Memory (large item 0x87), exactly as qemu aml_dword_memory(AML_POS_DECODE,
+        // AML_MIN_FIXED, AML_MAX_FIXED, AML_NON_CACHEABLE, AML_READ_WRITE, 0, min, max, 0, len):
+        //   tag(0x87) len u16 LE(=23)  type(=0 memory) flags(=0x0c: min_fixed|max_fixed|pos) type_flags(=0x01 RW)
+        //   gran u32 min u32 max u32 trans u32 len u32
+        // The window must NOT overlap RAM. easyemu maps guest RAM as one contiguous low block up to
+        // PC_RAM_MAX (0xC0000000); declaring the window from 0x80000000 made firmware/OS advertise BARs
+        // down inside RAM, and a guest (macOS) that picks a BAR in 0xC0008000 lands in a hole we neither
+        // EPT-map nor service -> EPT_MISCONFIG storm. Start the window at the RAM ceiling. Env-overridable
+        // for A/B (EASYEMU_PCI_WIN_LOW=0x80000000 restores the old value).
+        let win_min: u32 = std::env::var("EASYEMU_PCI_WIN_LOW")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0xC000_0000);
+        let win_max: u32 = 0xFEBF_FFFF;
+        let win_len: u32 = win_max - win_min + 1;
+        res.push(0x87);
+        res.extend_from_slice(&23u16.to_le_bytes()); // desc length (2 bytes LE)
+        res.push(0x00); // resource type: memory range
+        res.push(0x0C); // general flags: min_fixed(0x04)|max_fixed(0x08)|pos_decode(0x00)
+        res.push(0x01); // type-specific flags: read/write (bit0), non-cacheable (bit1=0)
+                        // MEASURED: the DWord Memory descriptor's granularity is a UINT32 (4 bytes), not UINT16. Emitting
+                        // only 2 bytes made the descriptor 21 bytes while its length field said 23, so ACPICA consumed 2
+                        // bytes of the following WordIO descriptor and `_CRS` parsing failed with error -5
+                        // ("failed to parse _CRS method" / "no secondary bus range in _CRS"), leaving the root bus with
+                        // no bus-number window and no usable INTx routing.
+        res.extend_from_slice(&0u32.to_le_bytes()); // granularity (UINT32)
+        res.extend_from_slice(&win_min.to_le_bytes());
+        res.extend_from_slice(&win_max.to_le_bytes());
+        res.extend_from_slice(&0u32.to_le_bytes()); // translation
+        res.extend_from_slice(&win_len.to_le_bytes());
+    }
+    // I/O port range: the whole 16-bit ISA I/O space 0x0000..0xFFFF. A PCI host bridge must declare an
+    // I/O window that COVERS every legacy ISA/COM1 port a child device claims (COM1 at 0x3F8, i8042 at
+    // 0x60, PIT at 0x40 ...). The old code declared min=0x1000, max=0xFFFF with length=1, so FreeBSD's
+    // ACPI host bridge rejected COM1 (0x3F8 < 0x1000) as "unknown: I/O range not supported" and never
+    // attached uart0 -> /dev/ttyu0 missing -> rc/getty stalled.
+    // IO small item (tag 0x47), 7 data bytes: decode(1) min u16 max u16 align u8 len u8.
+    res.push(0x47);
+    res.push(0x01); // decode: 16-bit I/O
+    res.extend_from_slice(&0x0000u16.to_le_bytes()); // min
+    res.extend_from_slice(&0xFFFFu16.to_le_bytes()); // max
+    res.push(0x01); // alignment
+    res.push(0x00); // length 0 => whole [min,max] window
+    res.push(0x79);
+    res.push(0x00); // EndTag
+
+    // _CRS as a Buffer(BytePrefix size, data). AML BufferOp encoding:
+    //   0x11 <PkgLength> 0x0A <size> <data...>
+    // PkgLength counts everything AFTER the PkgLength byte(s): BytePrefix(1) + size(1) + data(res.len()).
+    // MEASURED: this was off by one (emitted res.len()+3 instead of res.len()+2), so Linux's ACPI parser
+    // failed "_CRS method, error code -5", could not read the bus-number resource, reported
+    // "Bus 0000:00 not present in PCI namespace", and the NVMe probe failed with -EINVAL.
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+                    // PkgLength counts the PkgLength bytes THEMSELVES plus everything after them. Bytes after the
+                    // PkgLength field here are: BytePrefix(0x0A) + size byte + resource bytes = res.len() + 2. Use the
+                    // shared encoder (which adds its own length bytes) instead of hand-packing a single byte.
+                    // MEASURED: hand-packing `res.len()+2` as the raw PkgLength byte made the package one byte SHORT,
+                    // so the trailing EndTag 0x00 fell outside the Buffer and was parsed as a stray AML `Zero` term
+                    // right before _PRT. That corrupted ACPICA namespace loading, `_PRT` was never registered, and
+                    // Linux logged "can't derive routing for PCI INT A" / "PCI INT A: no GSI" for every PCI INTx
+                    // device (virtio-gpu then failed virtio_find_vqs with no IRQ: "failed to find virt queues").
+    crs.extend_from_slice(&aml_pkg_length(res.len() + 2));
+    crs.push(0x0A); // BytePrefix: the buffer size is one byte
+    crs.push(res.len() as u8); // buffer size
+    crs.extend_from_slice(&res);
+
+    let mut body = Vec::new();
+    // Name(_HID, "PNP0A03")
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"PNP0A03");
+    body.push(0x00);
+    // Name(_CID, "PNP0A03") - optional; skip
+    // Name(_UID, 0)
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    push_aml_int(&mut body, 0);
+    // Name(_CRS, Buffer)
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
+    // Name(_PRT, Package) - PCI IRQ routing table. Each entry is a Package of 4 integers:
+    //   { Address(dev<<16|fn), Pin (0=INTA..3=INTD), Source (0 = routed to GSI directly), SourceIndex(GSI) }
+    // MEASURED: without _PRT Linux logs "acpi PNP0A03:00: Bus 0000:00 not present in PCI namespace"
+    // and devices probe with -EINVAL / stale IRQs. _PRT gives each PCI function its INTx->GSI mapping.
+    body.push(0x08);
+    body.extend_from_slice(b"_PRT");
+    body.extend_from_slice(&aml_pci_prt(pci_irqs));
+    // LPC/ISA bridge at PCI 0x1F.0 with COM1 nested inside it (qemu q35 does the same). See
+    // aml_lpc_with_serial: a bare \_SB.COM1 has no parent I/O window and FreeBSD rejects its _CRS.
+    if std::env::var_os("EASYEMU_NO_COM1").is_none()
+        && std::env::var_os("EASYEMU_TOP_COM1").is_none() {
+        body.extend_from_slice(&aml_lpc_with_serial());
+    }
+
+    let name = b"PCI0";
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B);
+    dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
+}
+
+/// Build the `_PRT` Package: Package { Package{ dev/pin/src/srcidx } ... }.
+/// Each inner Package is a 4-element Package (AML PackageOp 0x12, one BytePrefix element count).
+pub(crate) fn aml_pci_prt(pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
+    // Build each entry Package{Address, Pin, Source(0), SourceIndex(GSI)}.
+    let mut entries = Vec::new();
+    for &(dev, pin, gsi) in pci_irqs {
+        let mut e = Vec::new();
+        let address: u32 = (dev as u32) << 16; // function 0
+        push_aml_int(&mut e, address as u64);
+        push_aml_int(&mut e, pin as u64);
+        push_aml_int(&mut e, 0); // Source = 0: route to the GSI in SourceIndex
+        push_aml_int(&mut e, gsi as u64);
+        // Package(4): 0x12, PkgLength, NumElements=4, body
+        let mut pkg = Vec::new();
+        pkg.push(0x12);
+        let mut pkg_len_content = 1 /*NumElements*/ + e.len();
+        let pl = aml_pkg_length(pkg_len_content);
+        pkg.extend_from_slice(&pl);
+        // aml_pkg_length includes the length of its own bytes; recompute body: NumElements + e
+        pkg.push(0x04); // 4 elements
+        pkg.extend_from_slice(&e);
+        let _ = &mut pkg_len_content;
+        entries.extend_from_slice(&pkg);
+    }
+    // Outer Package: 0x12, PkgLength, NumElements, entries...
+    let mut out = Vec::new();
+    out.push(0x12);
+    let n = pci_irqs.len();
+    // PkgLength for outer: NumElements byte (1 if n<256) + entries
+    let nelem_bytes = if n < 256 { 1 } else { 2 };
+    let outer_content = nelem_bytes + entries.len();
+    out.extend_from_slice(&aml_pkg_length(outer_content));
+    if n < 256 {
+        out.push(n as u8);
+    } else {
+        out.push(0xFF);
+        out.push((n - 256) as u8);
+    }
+    out.extend_from_slice(&entries);
+    out
+}
+
+/// AML for the TPM 2.0 TIS device: `Device(TPM){ Name(_HID,"MSFT0101"); Name(_UID,0); _CRS{...} }`.
+/// HID `MSFT0101` is what Linux's `tpm_tis`/`tpm_crb` match (qemu's tpm-tis uses it too), so the
+/// guest binds the TIS driver and probes the FIFO at `base`. The _CRS is a Memory32Fixed window plus
+/// the interrupt line, the same shape as the virtio-mmio devices.
+pub(crate) fn aml_tpm(base: u32, len: u32, gsi: u32) -> Vec<u8> {
+    let mut res = Vec::new();
+    // Memory32Fixed (0x86) over the TIS register window.
+    res.push(0x86);
+    res.extend_from_slice(&9u16.to_le_bytes());
+    res.push(0x01); // read/write
+    res.extend_from_slice(&base.to_le_bytes());
+    res.extend_from_slice(&len.to_le_bytes());
+    // Extended Interrupt (0x89): level, active-high, exclusive, one IRQ.
+    res.push(0x89);
+    res.extend_from_slice(&6u16.to_le_bytes());
+    res.push(0x01);
+    res.push(0x01);
+    res.extend_from_slice(&gsi.to_le_bytes());
+    res.push(0x79);
+    res.push(0x00);
+
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+    let total = 2 + res.len();
+    assert!(total + 1 < 0x40, "tpm _CRS too big for 1-byte pkglen");
+    crs.push((total + 1) as u8);
+    crs.push(0x0A);
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+
+    let mut body = Vec::new();
+    // Name(_HID, "MSFT0101")
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"MSFT0101");
+    body.push(0x00);
+    // Name(_UID, 0)
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    push_aml_int(&mut body, 0);
+    // Name(_STA, 0x0F): present + enabled + shown + functioning.
+    body.push(0x08);
+    body.extend_from_slice(b"_STA");
+    body.push(0x0A);
+    body.push(0x0F);
+    // Name(_CRS, Buffer{...})
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
+
+    let name = b"TPM_";
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B);
+    dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
+}
+
+pub(crate) fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {
+    // ---- _CRS resource template body ----
+    let mut res = Vec::new();
+    // Memory32Fixed (LARGE resource item, tag 0x86): tag, LENGTH u16 LE (=9), info u8, base u32, len u32
+    res.push(0x86);
+    res.extend_from_slice(&9u16.to_le_bytes()); // payload length
+    res.push(0x01); // info: bit0 = read/write
+    res.extend_from_slice(&(d.addr as u32).to_le_bytes());
+    res.extend_from_slice(&(d.len as u32).to_le_bytes());
+    // Extended Interrupt (LARGE item, tag 0x89): tag, LENGTH u16 LE (=6), flags u8, count u8, irq u32...
+    res.push(0x89);
+    res.extend_from_slice(&6u16.to_le_bytes()); // payload length (flags+count+one u32 = 6)
+                                                // flags: bit0 consumer=1, bit1 edge=0 (level), bit2 active-low=0 (active-high), bit3 shared=0
+    res.push(0x01);
+    res.push(0x01); // count = 1
+    res.extend_from_slice(&d.gsi.to_le_bytes());
+    // EndTag (small item 0x79, 0x00)
+    res.push(0x79);
+    res.push(0x00);
+
+    // ResourceTemplate is a Buffer(0x11): BufferOp, PkgLength, <integer BufferSize>, bytes.
+    // THE BUFFER SIZE IS AN AML INTEGER OBJECT, NOT A RAW BYTE: it carries the 0x0A BytePrefix.
+    // MEASURED: writing it as a bare byte made both iasl and the kernel read the buffer contents as
+    // AML opcodes ("Notify (Zero, One)"), so `_CRS` failed AE_TYPE and the device never appeared.
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+    let size_obj_len = 2; // 0x0A + byte
+    let total = size_obj_len + res.len(); // content after the PkgLength bytes
+                                          // 1-byte PkgLength holds values < 0x40 and includes itself: value = total + 1.
+    assert!(total + 1 < 0x40, "buffer too big for 1-byte pkglen");
+    crs.push((total + 1) as u8); // PkgLength
+    crs.push(0x0A); // BytePrefix for the BufferSize integer
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+
+    // ---- the Device body: four Name(...) objects ----
+    let mut body = Vec::new();
+    // Name(_HID, "LNRO0005")
+    body.push(0x08); // NameOp
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D); // StringPrefix
+    body.extend_from_slice(b"LNRO0005");
+    body.push(0x00);
+    // Name(_UID, n)
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    push_aml_int(&mut body, d.uid as u64);
+    // Name(_CCA, 1)
+    body.push(0x08);
+    body.extend_from_slice(b"_CCA");
+    push_aml_int(&mut body, 1);
+    // Name(_STA, 0x0F): present + enabled + shown + functioning. Without a _STA an ACPI device is
+    // treated as absent, and the kernel never creates its platform device.
+    body.push(0x08);
+    body.extend_from_slice(b"_STA");
+    body.push(0x0A); // BytePrefix
+    body.push(0x0F);
+    // Name(_CRS, Buffer{...})
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
+
+    // ---- DeviceOp (0x5B 0x82) + PkgLength + NameString + body ----
+    let name = format!("V{:03}", d.uid);
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B);
+    dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name.as_bytes());
+    dev.extend_from_slice(&body);
+    dev
+}
+
+/// Build the ACPI Generic Event Device `\_SB.GED` (ACPI0013), mirroring qemu microvm's
+/// `build_ged_aml`. Hardware-reduced microvm has no PM1 control block; poweroff/reset go through the
+/// GED. The guest's `acpi_ged` driver binds ACPI0013, walks `_CRS` for its IRQ, and calls `_EVT(sel)`
+/// on an interrupt. Our `_EVT` notifies the power button (PWRB) so a GED power-down event triggers the
+/// normal button path. IRQ line = GED_GSI (9), matching qemu microvm's GED_MMIO_IRQ.
+pub(crate) fn aml_ged(ged_gsi: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    // Name(_HID, "ACPI0013")
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"ACPI0013");
+    body.push(0x00);
+    // Name(_UID, "GED")
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    body.push(0x0D);
+    body.extend_from_slice(b"GED");
+    body.push(0x00);
+    // Name(_CRS, Buffer{ Interrupt(IRQ ged_gsi) })  — same shape as qemu (interrupt only).
+    let mut res = Vec::new();
+    // Extended Interrupt (0x89): len 6, flags consumer+level+active-high+exclusive, count 1, irq u32.
+    res.push(0x89);
+    res.extend_from_slice(&6u16.to_le_bytes());
+    res.push(0x01); // flags: consumer, level, active-high, exclusive
+    res.push(0x01); // count = 1
+    res.extend_from_slice(&ged_gsi.to_le_bytes());
+    res.push(0x79);
+    res.push(0x00); // EndTag
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+    crs.extend_from_slice(&aml_pkg_length(2 + res.len())); // BytePrefix+size + data
+    crs.push(0x0A);
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
+    // Method(_EVT, 1) { }  — the guest's acpi_ged driver requires an _EVT method to exist (it looks
+    // it up and errors otherwise). We don't generate dynamic GED events (hotplug/power-button IRQs) in
+    // this model; poweroff/reset are guest-initiated writes to SLEEP_CTL/RESET, handled by the GED MMIO
+    // device directly, so an empty _EVT is correct and sufficient.
+    {
+        let mut meth = Vec::new();
+        meth.push(0x14); // MethodOp
+        let name = b"_EVT";
+        let flags = 0x08u8 | 0x01; // Serialized, 1 argument
+        let content = name.len() + 1 /*flags*/ + 0 /*body*/;
+        meth.extend_from_slice(&aml_pkg_length(content));
+        meth.extend_from_slice(name);
+        meth.push(flags);
+        body.extend_from_slice(&meth);
+    }
+    let name = b"GED_"; // AML NameSeg is exactly 4 bytes; qemu's GED_DEVICE is "GED", padded to "GED_".
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B);
+    dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
+}
+
+/// Build the COM1 serial device `\_SB.COM1` (PNP0501) at I/O 0x3F8-0x3FF, IRQ4, mirroring qemu
+/// microvm's serial ACPI description. The kernel's serial8250 driver binds it and creates /dev/ttyS0,
+/// which systemd's serial-getty@ttyS0 needs.
+pub(crate) fn aml_serial() -> Vec<u8> {
+    let mut body = Vec::new();
+    // Name(_HID, "PNP0501") as a STRING (StringPrefix 0x0D). Our power button with a string _HID
+    // attaches fine; the integer EISAID form did not match FreeBSD's uart HID table, so uart0 never
+    // bound. Use the string form (ACPICA accepts either; FreeBSD's acpi_match_hid matches both, but
+    // the string path is the one proven to attach on this guest).
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"PNP0501");
+    body.push(0x00);
+    // Name(_STA, 0x0F): device present, enabled, shown in UI, functioning. Without an explicit _STA,
+    // some ACPI drivers treat a device with only _HID/_CRS as not-present and skip binding uart.
+    body.push(0x08);
+    body.extend_from_slice(b"_STA");
+    body.push(0x0A);
+    body.push(0x0F);
+    // Name(_UID, 1)
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    body.push(0x0A);
+    body.push(0x01);
+    // _CRS: IO(0x3F8-0x3FF) + IRQ(4)
+    let mut res = Vec::new();
+    // IO Port Descriptor is a SMALL resource item: tag 0x47 = 0b0100_0111 (bit7=0 small; bits6:3=1000
+    // = IO Port type; bits2:0=7 = 7 data bytes). Payload: decode(1) min(2) max(2) align(1) len(1).
+    // Generic I/O Port Descriptor (small item tag 0x47, 7 data bytes): decode(1) min(2) max(2)
+    // align(1) len(1). decode=0 (16-bit), align=1, len=8 => the standard fixed 8-byte COM1 range that
+    // FreeBSD's acpi_io_range()/qemu both use. (10-bit decode, or align/len=0, are rejected.)
+    // EXACT qemu/ACPICA form for COM1: IO(Decode16, min=0x3F8, max=0x3F8, align=1, len=8). Note min
+    // == max == base (the range length is the separate Len field), NOT min=0x3F8/max=0x3FF. ACPI's
+    // resource validator requires Min==Max for a fixed base; min<max made FreeBSD reject the device
+    // ("unknown: I/O range not supported") and never attach uart0.
+    res.push(0x47);
+    res.push(0x01); // Information: bit0=1 => 16-bit I/O decode
+    res.extend_from_slice(&0x3F8u16.to_le_bytes()); // min (MinBase)
+    res.extend_from_slice(&0x3F8u16.to_le_bytes()); // max (MaxBase) == min
+    res.push(0x01); // alignment
+    res.push(0x08); // length = 8
+                    // IRQ descriptor (0x22 = IRQNoFlags small resource): a 2-byte IRQ MASK, not an IRQ number.
+                    // IRQ4 => mask (1 << 4) = 0x0010. (Writing 4 here sets bit 2 = IRQ2, the PIC cascade — which is
+                    // exactly the bogus "irq = 2" the kernel logged for ttyS0.)
+    res.push(0x22);
+    res.extend_from_slice(&(1u16 << 4).to_le_bytes());
+    res.push(0x79);
+    res.push(0x00); // EndTag
+    // _CRS = Buffer { resource-template }. AML BufferOp grammar is:
+    //   0x11 PkgLength BufferSize ByteList
+    // so we MUST include the BufferSize term (0x0A <len> = one-byte integer constant) before the raw
+    // resource bytes; PkgLength covers BufferSize + ByteList. Two earlier bugs broke COM1: the IO
+    // descriptor used the wrong tag (0x47, a small-resource header) instead of the Large IO Port tag
+    // (0x87, len 7), and PkgLength omitted the BufferSize term. FreeBSD's strict ACPI parser then
+    // logged "unknown: I/O range not supported" + "AE_AML_..." and never attached uart0.
+    //   0x87 0x07 0x01 <min u16> <max u16> <align> <len>   (IO Port Descriptor, 16-bit decode)
+    //   0x22 0x10 0x00                                     (IRQNoFlags{4}, 2-byte IRQ mask)
+    //   0x79 0x00                                          (EndTag)
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+    crs.extend_from_slice(&aml_pkg_length(2 + res.len())); // BufferSize (0x0A+byte) + ByteList
+    crs.push(0x0A); // BytePrefix for the BufferSize integer constant
+    crs.push(res.len() as u8); // BufferSize = number of resource bytes
+    crs.extend_from_slice(&res);
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
+    let name = b"COM1";
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B);
+    dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
+}
+
+/// Wrap a set of already-encoded child Device nodes in a parent Device node `name` with extra `body`
+/// items (e.g. `_ADR`, `_HID`). Mirrors the AML `Device(name) { body children }` shape.
+pub(crate) fn aml_device(name: &[u8], body: &[u8], children: &[u8]) -> Vec<u8> {
+    let mut content = Vec::new();
+    content.extend_from_slice(body);
+    content.extend_from_slice(children);
+    let mut dev = Vec::new();
+    dev.push(0x5B);
+    dev.push(0x82); // ExtOp Device
+    dev.extend_from_slice(&aml_pkg_length(name.len() + content.len()));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&content);
+    dev
+}
+
+/// Build the LPC/ISA bridge device `\_SB.PCI0.LPCB` (PCI device 0x1F.0, `_ADR 0x001F0000`) and nest
+/// COM1 under it, exactly as qemu's q35 DSDT does. WHY NEST: a serial device declared directly under
+/// \_SB has no parent I/O-space window, so FreeBSD's acpi_io_range() rejects its _CRS with "unknown:
+/// I/O range not supported" and never attaches uart0 (-> /dev/ttyu0 missing -> getty/rc stalls). Under
+/// the LPC bridge (which owns the legacy I/O window) the range is valid and uart0 attaches.
+pub(crate) fn aml_lpc_with_serial() -> Vec<u8> {
+    let mut body = Vec::new();
+    // Name(_ADR, 0x001F0000)  -- PCI device 0x1F function 0 (the ICH9 LPC bridge)
+    body.push(0x08);
+    body.extend_from_slice(b"_ADR");
+    body.extend_from_slice(&0x001F_0000u32.to_le_bytes());
+    // Name(_HID, "PNP0A06") -- generic ISA bridge so FreeBSD creates an ISA bus under it.
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"PNP0A06");
+    body.push(0x00);
+    // Name(_CRS): the legacy I/O window this bridge owns (0x0000..0xFFFF). A child device (COM1) may
+    // only claim an I/O range that lies inside a parent bridge's window; this is what makes FreeBSD's
+    // acpi_io_range() accept COM1's _CRS. Small IO descriptor 0x47: decode, min, max, align, len.
+    let mut res = Vec::new();
+    res.push(0x47);
+    res.push(0x01); // decode: 1 = 16-bit I/O
+    res.extend_from_slice(&0x0000u16.to_le_bytes());
+    res.extend_from_slice(&0x03FFu16.to_le_bytes()); // covers COM1 (0x3F8..0x3FF)
+    res.push(0x01); // align
+    res.push(0x00); // len 0 => whole [min,max] window (0x0..0x3FF)
+    res.push(0x79);
+    res.push(0x00); // EndTag
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+    crs.extend_from_slice(&aml_pkg_length(2 + res.len()));
+    crs.push(0x0A);
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
+    let mut children = aml_serial();
+    children.extend_from_slice(&aml_rtc());
+    aml_device(b"LPCB", &body, &children)
+}
+
+/// MC146818 RTC (PNP0B00) under LPCB, matching qemu q35's DSDT RTC node. MEASURED (both BlissOS
+/// and the Android-x86 kernel): without an ACPI RTC device, Linux's `rtc_cmos` platform driver fails
+/// to probe ("rtc_cmos 00:04: probe of rtc_cmos failed with error -22") and never sets the system
+/// clock, which stalls Android userspace init. qemu declares this node with _CRS = IO(0x70..0x71) +
+/// IRQ(8); the driver then registers rtc0 and sets the system clock. This is the one ACPI device the
+/// easyemu DSDT was missing relative to qemu q35.
+pub(crate) fn aml_rtc() -> Vec<u8> {
+    let mut body = Vec::new();
+    // Name(_HID, "PNP0B00") as a STRING (DeviceID for the CMOS RTC).
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"PNP0B00");
+    body.push(0x00);
+    // Name(_STA, 0x0F): present, enabled, functioning.
+    body.push(0x08);
+    body.extend_from_slice(b"_STA");
+    body.push(0x0A);
+    body.push(0x0F);
+    // _CRS: IO(0x70..0x71) + IRQ(8). Same exact form as the COM1 descriptor: Large IO Port (0x87)
+    // with Min==Max==0x70, len=2; then IRQNoFlags small item (0x22) with IRQ mask (1<<8).
+    let mut res = Vec::new();
+    res.push(0x87); // IO Port Descriptor (large item)
+    res.push(0x07); // length of descriptor
+    res.push(0x01); // decode: 16-bit I/O
+    res.extend_from_slice(&0x0070u16.to_le_bytes()); // min
+    res.extend_from_slice(&0x0070u16.to_le_bytes()); // max == min
+    res.push(0x01); // align
+    res.push(0x02); // len = 2 (0x70..0x71)
+    res.push(0x22); // IRQNoFlags small resource
+    res.extend_from_slice(&(1u16 << 8).to_le_bytes()); // IRQ8 => mask bit8
+    res.push(0x79); // EndTag
+    res.push(0x00);
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+    crs.extend_from_slice(&aml_pkg_length(2 + res.len()));
+    crs.push(0x0A);
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
+    let name = b"RTC";
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B);
+    dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
+}
+/// microvm's `acpi_dsdt_add_power_button`. The kernel's acpi button driver binds it and routes the
+/// PM1 power-button event (handled by `acpi_pm`) to systemd-logind for a clean poweroff.
+pub(crate) fn aml_power_button() -> Vec<u8> {
+    let mut body = Vec::new();
+    // Name(_HID, "PNP0C0C")
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"PNP0C0C");
+    body.push(0x00);
+    // Name(_UID, 0)
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    push_aml_int(&mut body, 0);
+    // Name(_STA, 0x0F): present+enabled+shown+functioning so the ACPI button driver binds it.
+    body.push(0x08);
+    body.extend_from_slice(b"_STA");
+    body.push(0x0A);
+    body.push(0x0F);
+    let name = b"PWRB";
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B);
+    dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
+}
+
+/// Build the root `\_S5` System State package (ACPI 5.0 Table 7-209): Package{ SLP_TYP_S5=0, 0, 0, 0 }.
+/// qemu microvm wraps this in `Scope(\) { Name(_S5, ...) }`; a bare top-level Name is not valid AML.
+pub(crate) fn aml_s5() -> Vec<u8> {
+    // Name(_S5, Package(4){0,0,0,0})
+    let mut name = Vec::new();
+    name.push(0x08); // NameOp
+    name.extend_from_slice(b"_S5_");
+    name.push(0x12); // PackageOp
+    name.extend_from_slice(&aml_pkg_length(1 + 4)); // NumElements + 4 Zero bytes
+    name.push(0x04);
+    name.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    // Scope(\) { Name(...) } : ScopeOp, PkgLength, RootChar(0x5C) + NullName(0x00)
+    let mut scope = Vec::new();
+    scope.push(0x10); // ScopeOp
+    let name_str_len = 2; // '\' + NullName
+    scope.extend_from_slice(&aml_pkg_length(name_str_len + name.len()));
+    scope.push(0x5C); // RootChar '\'
+    scope.push(0x00); // NullName terminates the scope NameString
+    scope.extend_from_slice(&name);
+    scope
+}
+
+/// Encode an AML PkgLength for a package whose CONTENTS after the PkgLength are `content_len` bytes.
+/// The encoded value includes its own length.
+pub(crate) fn aml_pkg_length(content_len: usize) -> Vec<u8> {
+    let mut nbytes = 1;
+    loop {
+        let total = content_len + nbytes;
+        let need = if total < 0x40 {
+            1
+        } else if total < 0x1000 {
+            2
+        } else if total < 0x10_0000 {
+            3
+        } else {
+            4
+        };
+        if need <= nbytes {
+            let total = content_len + nbytes;
+            let mut out = Vec::new();
+            if nbytes == 1 {
+                out.push((total & 0x3f) as u8);
+            } else {
+                out.push((((nbytes as u8) - 1) << 6) | ((total & 0x0f) as u8));
+                let mut v = total >> 4;
+                for _ in 1..nbytes {
+                    out.push((v & 0xff) as u8);
+                    v >>= 8;
+                }
+            }
+            return out;
+        }
+        nbytes = need;
+    }
+}
+
+/// AML integer encoding: Zero/One opcodes for 0/1, else Byte/Word/DWord prefix.
+pub(crate) fn push_aml_int(out: &mut Vec<u8>, v: u64) {
+    match v {
+        0 => out.push(0x00),
+        1 => out.push(0x01),
+        _ if v < 0x100 => {
+            out.push(0x0A);
+            out.push(v as u8);
+        }
+        _ if v < 0x10000 => {
+            out.push(0x0B);
+            out.extend_from_slice(&(v as u16).to_le_bytes());
+        }
+        _ => {
+            out.push(0x0C);
+            out.extend_from_slice(&(v as u32).to_le_bytes());
+        }
+    }
+}

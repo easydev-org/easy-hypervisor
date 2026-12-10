@@ -21,6 +21,8 @@
 //! (screenshot), and a stop flag (via `easyemu_vmm::request_stop`). The HTTP thread never blocks.
 
 use std::io::{Read, Write};
+use crate::input_map::*;
+use crate::png::*;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -674,7 +676,7 @@ fn state_json(ctl: &Arc<VmControl>) -> String {
     format!("{{{}}}", fields.join(","))
 }
 
-fn fb_dims(ctl: &Arc<VmControl>) -> (u32, u32) {
+pub(crate) fn fb_dims(ctl: &Arc<VmControl>) -> (u32, u32) {
     match &ctl.fb {
         Some(fb) => {
             let f = fb.lock().unwrap_or_else(|e| e.into_inner());
@@ -701,159 +703,6 @@ fn screenshot_png(ctl: &Arc<VmControl>) -> Option<Vec<u8>> {
 
 /// Map an easyvm-style key token (`ret`, `esc`, `ctrl+alt+t`, `a`) to (keysym, down) pairs. We emit
 /// the modifier press, the key press, then the releases in reverse — a well-formed key chord.
-fn key_to_keysym(spec: &str) -> Option<Vec<(u16, bool)>> {
-    let mut mods: Vec<u16> = Vec::new();
-    let mut key: Option<u16> = None;
-    for part in spec.split('+') {
-        let p = part.trim().to_ascii_lowercase();
-        let m = match p.as_str() {
-            "ctrl" | "control" => Some(29u16),
-            "shift" => Some(42),
-            "alt" => Some(56),
-            "super" | "meta" | "win" => Some(125),
-            _ => None,
-        };
-        if let Some(mc) = m {
-            mods.push(mc);
-        } else {
-            key = token_to_keycode(&p);
-        }
-    }
-    let kc = key?;
-    let mut out: Vec<(u16, bool)> = Vec::new();
-    for mc in &mods {
-        out.push((*mc, true));
-    }
-    out.push((kc, true));
-    out.push((kc, false));
-    for mc in mods.iter().rev() {
-        out.push((*mc, false));
-    }
-    Some(out)
-}
-
-/// A single key token -> Linux KEY code (a small table; letters/digits via the same layout as VNC).
-fn token_to_keycode(tok: &str) -> Option<u16> {
-    let one = |c: char| -> Option<u16> {
-        match c {
-            'a'..='z' => Some(match c {
-                'a' => 30,
-                'b' => 48,
-                'c' => 46,
-                'd' => 32,
-                'e' => 18,
-                'f' => 33,
-                'g' => 34,
-                'h' => 35,
-                'i' => 23,
-                'j' => 36,
-                'k' => 37,
-                'l' => 38,
-                'm' => 50,
-                'n' => 49,
-                'o' => 24,
-                'p' => 25,
-                'q' => 16,
-                'r' => 19,
-                's' => 31,
-                't' => 20,
-                'u' => 22,
-                'v' => 47,
-                'w' => 17,
-                'x' => 45,
-                'y' => 21,
-                'z' => 44,
-                _ => return None,
-            }),
-            '1'..='9' => Some(2 + (c as u16 - '1' as u16)),
-            '0' => Some(11),
-            ' ' => Some(57),
-            _ => None,
-        }
-    };
-    match tok {
-        "ret" | "return" | "enter" => Some(28),
-        "esc" | "escape" => Some(1),
-        "tab" => Some(15),
-        "space" => Some(57),
-        "backspace" | "bs" => Some(14),
-        "del" | "delete" => Some(111),
-        "up" => Some(103),
-        "down" => Some(108),
-        "left" => Some(105),
-        "right" => Some(106),
-        "home" => Some(102),
-        "end" => Some(107),
-        "pageup" | "pgup" => Some(104),
-        "pagedown" | "pgdn" => Some(109),
-        _ if tok.chars().count() == 1 => one(tok.chars().next().unwrap()),
-        _ => None,
-    }
-}
-
-fn type_text(ctl: &Arc<VmControl>, text: &str, _gap_ms: u64) {
-    let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
-    for ch in text.chars() {
-        // Uppercase letters need Shift held.
-        let (code, shift) = if ch.is_ascii_uppercase() {
-            (token_to_keycode(&ch.to_ascii_lowercase().to_string()), true)
-        } else {
-            (token_to_keycode(&ch.to_string()), false)
-        };
-        let Some(code) = code else { continue };
-        if shift {
-            q.push_back(InputEvent::key(42, true));
-        }
-        q.push_back(InputEvent::key(code, true));
-        q.push_back(InputEvent::key(code, false));
-        if shift {
-            q.push_back(InputEvent::key(42, false));
-        }
-        q.push_back(InputEvent::syn());
-    }
-}
-
-fn click(ctl: &Arc<VmControl>, x: i64, y: i64, times: usize) {
-    let (w, h) = fb_dims(ctl);
-    let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
-    let ax = scale(x, w);
-    let ay = scale(y, h);
-    for _ in 0..times {
-        q.push_back(InputEvent::abs(0x00, ax));
-        q.push_back(InputEvent::abs(0x01, ay));
-        q.push_back(InputEvent::key(0x110, true)); // BTN_LEFT
-        q.push_back(InputEvent::syn());
-        q.push_back(InputEvent::key(0x110, false));
-        q.push_back(InputEvent::syn());
-    }
-}
-
-fn move_to(ctl: &Arc<VmControl>, x: i64, y: i64) {
-    let (w, h) = fb_dims(ctl);
-    let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
-    q.push_back(InputEvent::abs(0x00, scale(x, w)));
-    q.push_back(InputEvent::abs(0x01, scale(y, h)));
-    q.push_back(InputEvent::syn());
-}
-
-fn scale(v: i64, dim: u32) -> u32 {
-    let d = dim.max(1) as i64;
-    ((v.clamp(0, d - 1) as i64) * 32767 / (d - 1).max(1)) as u32
-}
-
-/// The `/api/command {"command":"agent", ...}` handler. The client speaks the easyvm `/api` shape —
-/// `agent_path` (`/healthz`, `/info`, `/exec`, `/shutdown`) plus an optional `agent_body` JSON — and
-/// this maps it onto the reverse channel's protocol-v2 ops (the same mapping easyvm's daemon does).
-///
-/// PREFERS THE REVERSE CHANNEL: if `serve` was started with `--agent-listen`, the guest's
-/// `easyvm-agent -connect` is already connected and we send the request over that accepted socket.
-/// Only when there is no listener do we fall back to the older forward HTTP client (a guest that runs
-/// an HTTP agent on :47590), so both deployments keep working.
-/// `agent` when there may be no VM slot: uses only the daemon-wide listener (or the forward fallback
-/// without a guest address). Used by `dispatch` before the needs-a-VM guard.
-/// Parse an easyvm `agent` request: the PATH is in `text` (easyvm client) or `agent_path` (legacy),
-/// the BODY in `agent_body` (JSON string) or `body` (JSON string or value → serialized), the timeout
-/// in `timeout_sec`. Returns (path, body, timeout_secs).
 fn parse_agent_request(req: &serde_json::Value) -> (String, String, u64) {
     let path = req
         .get("text")
@@ -959,88 +808,6 @@ fn parse_exec_body(body: &str) -> Result<(String, Vec<String>), String> {
 }
 
 // ---- PNG encoder (store-only deflate; no external deps) ------------------------------------
-
-fn encode_png_rgb(bgra: &[u8], w: u32, h: u32) -> Vec<u8> {
-    // Build raw scanlines: filter byte 0 + RGB triples from BGRA.
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
-    for y in 0..h as usize {
-        raw.push(0u8); // filter: none
-        for x in 0..w as usize {
-            let o = (y * w as usize + x) * 4;
-            let (b, g, r) = if o + 2 < bgra.len() {
-                (bgra[o], bgra[o + 1], bgra[o + 2])
-            } else {
-                (0, 0, 0)
-            };
-            raw.push(r);
-            raw.push(g);
-            raw.push(b);
-        }
-    }
-    let idat = zlib_store(&raw);
-    let mut png = Vec::new();
-    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
-    let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit, colour type 2 (RGB), deflate, filter 0, no interlace
-    write_chunk(&mut png, b"IHDR", &ihdr);
-    write_chunk(&mut png, b"IDAT", &idat);
-    write_chunk(&mut png, b"IEND", &[]);
-    png
-}
-
-fn write_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(tag);
-    out.extend_from_slice(data);
-    let mut crc = crc32(&tag[..]);
-    crc = crc32_update(crc, data);
-    out.extend_from_slice(&(crc ^ 0xffff_ffff).to_be_bytes());
-}
-
-fn zlib_store(data: &[u8]) -> Vec<u8> {
-    // zlib header (0x78 0x01) + deflate stored blocks + adler32.
-    let mut out = vec![0x78, 0x01];
-    let mut i = 0;
-    while i < data.len() {
-        let n = (data.len() - i).min(0xffff);
-        let last = i + n >= data.len();
-        out.push(if last { 1 } else { 0 });
-        out.extend_from_slice(&(n as u16).to_le_bytes());
-        out.extend_from_slice(&(!(n as u16)).to_le_bytes());
-        out.extend_from_slice(&data[i..i + n]);
-        i += n;
-    }
-    out.extend_from_slice(&adler32(data).to_be_bytes());
-    out
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &x in data {
-        a = (a + x as u32) % 65521;
-        b = (b + a) % 65521;
-    }
-    (b << 16) | a
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    crc32_update(0xffff_ffff, data)
-}
-fn crc32_update(crc: u32, data: &[u8]) -> u32 {
-    let mut c = crc;
-    for &byte in data {
-        c ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (c & 1).wrapping_neg();
-            c = (c >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    c
-}
-
-// ---- json/content helpers ------------------------------------------------------------------
 
 fn json_str(s: &str) -> String {
     // Minimal JSON string escaping.

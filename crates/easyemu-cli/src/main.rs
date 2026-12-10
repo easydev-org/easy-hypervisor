@@ -10,6 +10,8 @@ use std::process::ExitCode;
 use easyemu_config::MachineConfig;
 
 mod daemon;
+mod png;
+mod input_map;
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()

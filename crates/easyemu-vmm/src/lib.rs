@@ -16,6 +16,7 @@
 //!      the segments for 64-bit long mode.
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
 pub mod acpi;
+pub mod acpi_aml;
 pub mod acpi_pm;
 pub mod cpuio;
 pub mod exec;
