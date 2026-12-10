@@ -350,7 +350,7 @@ impl VirtioNetMmio {
                     let pr = if et==0x0800 && frame.len()>=24 { frame[14+9] } else {0};
                     let dp = if et==0x0800 && pr==6 && frame.len()>=38 { let ihl=((frame[14]&0xf) as usize)*4; if frame.len()>=14+ihl+4 { u16::from_be_bytes([frame[14+ihl+2],frame[14+ihl+3]]) } else {0} } else {0};
                     let atpa = if et==0x0806 && frame.len()>=42 { format!("{}.{}.{}.{}",frame[38],frame[39],frame[40],frame[41]) } else {String::new()};
-                    tracing::info!(len=frame.len(), et=format!("{:#x}",et), proto=pr, dport=dp, arp_tpa=%atpa, "TXFRAME");
+                    tracing::debug!(len=frame.len(), et=format!("{:#x}",et), proto=pr, dport=dp, arp_tpa=%atpa, "TXFRAME");
                 }
                 crate::metrics::global()
                     .net_tx_frames
@@ -543,7 +543,7 @@ impl VirtioNetMmio {
             3 => 5, // REQUEST  -> ACK
             _ => return None,
         };
-        tracing::info!(msg_type, reply_type, "DHCP reply");
+        tracing::debug!(msg_type, reply_type, "DHCP reply");
         Some(self.build_dhcp_reply(&dhcp[..240], &dhcp[4..8], reply_type))
     }
 
@@ -620,15 +620,14 @@ impl VirtioNetMmio {
         ip[8] = 64; // TTL
         ip[9] = 17; // UDP
         ip[12..16].copy_from_slice(&NET_GATEWAY_IP); // src
-        // Slirp-correct IP dest: broadcast if the client set the BOOTP broadcast flag (it has no IP
-        // yet), else unicast to the address we're offering (yiaddr). OpenBSD's dhcpleased sends its
-        // DISCOVER with the flag CLEAR and expects the OFFER unicast to 10.0.2.15.
-        let ip_dst: [u8; 4] = if broadcast {
-            [255, 255, 255, 255]
-        } else {
-            NET_GUEST_IP
-        };
+        // Before it has a lease the client has NO IP configured, so a unicast IP destination to
+        // 10.0.2.15 is silently dropped by its stack (address not yet assigned) — only an IP
+        // BROADCAST is accepted. MEASURED (OpenBSD): unicast-to-yiaddr made dhcpleased ignore the
+        // OFFER ~7/8 of the time and retry with backoff. Always IP-broadcast the reply (the client
+        // is address-less); L2 is unicast to the client's NIC MAC.
+        let ip_dst: [u8; 4] = [255, 255, 255, 255];
         ip[16..20].copy_from_slice(&ip_dst);
+        let _ = broadcast;
         let ip_csum = checksum(&ip);
         ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
         // UDP checksum (pseudo-header + UDP header + payload). MEASURED (OpenBSD): dhcpleased's
@@ -714,7 +713,7 @@ impl VirtioNetMmio {
             Some(written)
         });
         self.queues[0] = ring;
-        tracing::info!(pending_before=before, delivered, still_pending=self.rx_pending.len(), "PROC_RX");
+        tracing::debug!(pending_before=before, delivered, still_pending=self.rx_pending.len(), "PROC_RX");
         self.raise_interrupt();
     }
 

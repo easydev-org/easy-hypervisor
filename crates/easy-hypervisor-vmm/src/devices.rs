@@ -498,5 +498,11 @@ impl Devices {
                 self.inject_irq(gsi, true, ctx);
             }
         }
+        // Deliver any MSI-X a PCI device raised DURING THIS LOOP (not from a BAR-write exit). The
+        // per-loop `poll_net` flushes a DHCP OFFER / forwarder reply and raises the RX queue's MSI-X
+        // vector while the guest may be parked in HLT with no BAR write in flight; without draining
+        // here that MSI sat in pending_msi until the guest's NEXT MMIO exit, so an idle guest never
+        // saw its RX completion (OpenBSD's dhcpleased ignored ~7/8 OFFERs and re-DISCOVERed).
+        self.drain_pci_msi(ctx);
     }
 }
