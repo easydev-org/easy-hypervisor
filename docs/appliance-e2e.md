@@ -79,12 +79,10 @@ Per virtio 1.x a modern device MUST report `num_buffers` in the RX header even w
 never got an OFFER and the agent never dialed. Setting `num_buffers = 1` (header bytes 10..12)
 made OpenBSD complete DHCP and connect.
 
-## Remaining work (each needs distinct device emulation)
-- **illumos**: `vioif` DL_ATTACH fails (errno 22). qemu presents a *transitional* virtio-net-pci
-  (legacy I/O BAR + modern caps); our device is modern-only. Needs a transitional transport (or the
-  exact config/cap layout vioif validates).
-- **dragonfly**: boots past the timer (CPUID.15H ECZ fixed) but `virtio_pci` is legacy-only
-  (id 0x1000-0x103f, rev 0). Needs a legacy/transitional virtio-pci transport for blk+net.
-- **openbsd**: boots fully; DHCP nearly works (one REQUEST→ACK) but `dhcpleased` mostly retries.
-  Likely a reply-timing/format nuance in its BPF path.
-- **solaris**: needs an e1000 NIC device model (`vtionet` will not drive virtio-net-pci).
+## Remaining work
+- **illumos**: boots fully, but `vioif0: DL_ATTACH_REQ failed errno 22`. `vioif` attaches the device
+  (both modern 0x1041 and legacy 0x1000) yet `DL_ATTACH` (MAC dlpi) fails at `mac_register`. Needs
+  its exact cap/config expectations (likely full MSI-X vector delivery + ring caps) satisfied.
+- **solaris**: boots fully; `vtionet` prints "legacy virtio device detected" but
+  `vtionet_attach: failed to setup virtio device` for BOTH modern and legacy virtio-net. Confirmed
+  (matching easyfsmod's own note) that Solaris needs an **e1000** NIC device model instead.
