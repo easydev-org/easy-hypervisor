@@ -17,6 +17,8 @@
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
 pub mod acpi;
 pub mod acpi_pm;
+pub mod cpuio;
+pub mod exec;
 pub mod ahci;
 pub mod cmos;
 pub mod dma;
@@ -178,7 +180,7 @@ static BSP_ENTERED_GUEST: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 /// Result of servicing one vCPU exit.
 #[derive(PartialEq, Eq, Clone, Copy)]
-enum ExitAction {
+pub enum ExitAction {
     Continue,
     Stop,
 }
@@ -1704,6 +1706,9 @@ pub struct MicroVm {
     devices: std::sync::Arc<std::sync::Mutex<Devices>>,
     /// Immutable context the device manager needs (vm fd, memory, IRQ layout).
     ctx: DevCtx,
+    /// Cooperative yield request for the per-VP loop (OpenVMM's `NeedsYield`). Pause/snapshot/stop and
+    /// future device notifications request a yield here; the loop honours it at the top of each iteration.
+    vp_yield: cpuio::NeedsYield,
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {
@@ -2647,6 +2652,7 @@ impl MicroVm {
                 ecam_base: PCI_ECAM_ADDR,
                 serial_path_for_tick: config.serial_log.clone(),
             },
+            vp_yield: cpuio::NeedsYield::new(),
         })
     }
 
@@ -3009,6 +3015,7 @@ impl MicroVm {
                 ecam_base: PC_ECAM_ADDR,
                 serial_path_for_tick: config.serial_log.clone(),
             },
+            vp_yield: cpuio::NeedsYield::new(),
         })
     }
 
@@ -3260,6 +3267,7 @@ impl MicroVm {
                 ecam_base: PC_ECAM_ADDR,
                 serial_path_for_tick: config.serial_log.clone(),
             },
+            vp_yield: cpuio::NeedsYield::new(),
         })
     }
 
@@ -4584,6 +4592,16 @@ impl MicroVm {
         }
         let mut mpstate = String::new();
         loop {
+            // = COOPERATIVE YIELD POINT (OpenVMM pattern) ==============================
+            // At the top of every VP iteration the run loop offers a yield point, exactly like
+            // OpenVMM's `run_vp` (`self.inner.needs_yield.maybe_yield().await;`). Today nothing
+            // requests it except pause/stop, but it is the *cooperative* control edge that replaces
+            // "kill a thread parked in KVM_RUN": a requester flips the flag and this loop returns
+            // Pending once, so the executor can run other work (snapshot servicing, device tasks).
+            // The existing SIGUSR1 wake still covers the case where the vCPU is parked *inside* KVM_RUN
+            //; `maybe_yield` only fires between runs, and its Pending/self-wake still lets pause and
+            // stop take effect promptly when the loop is busy. `block_on` drives it to completion.
+            exec::block_on(self.vp_yield.maybe_yield());
             // Drive the level-triggered virtio IRQ lines BEFORE entering the guest. Doing this at the
             // TOP of the iteration is essential: an MMIO ISR read acks the interrupt and marks the line
             // for deassert, but the MMIO arms `continue` straight back to vcpu.run(), skipping any
@@ -4942,11 +4960,18 @@ impl MicroVm {
                 None
             };
             let wrmsr = if let VcpuExit::X86Wrmsr(ref w) = ex { Some((w.index, w.data)) } else { None };
-            let action = self
-                .devices
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .handle_exit(ex, &self.ctx);
+            // = ASYNC DEVICE-I/O BOUNDARY (OpenVMM pattern) ==============================
+            // Route the exit through the async `CpuIo` interface instead of calling
+            // `Devices::handle_exit` directly. Phase 1's `DevicesCpuIo` completes each transfer
+            // immediately (it wraps the same synchronous handler), so behaviour is identical — but the
+            // loop is now written the way the final async version will be: obtain the device set,
+            // build a `CpuIo`, `block_on` the per-exit service future. Later phases can make a device's
+            // future return Pending (real io_uring/net/GPU I/O) with no change to this loop.
+            let action = {
+                let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                let mut io = cpuio::DevicesCpuIo::new(&mut d);
+                exec::block_on(cpuio::service_exit(&mut io, ex, &self.ctx))
+            };
             if action == ExitAction::Stop {
                 return Ok(());
             }

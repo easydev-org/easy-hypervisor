@@ -1,0 +1,59 @@
+# Async rewrite (parallel to `main`)
+
+This branch (`async-rewrite`) of `easydev-org/easy-hypervisor` starts from easyemu's standalone
+source and incrementally adopts **OpenVMM's async architecture**. `main` keeps the Cloud Hypervisor
+v56 fork; this branch is the "rewrite easyemu with the modern model" track.
+
+## Why OpenVMM's model (verified from its source)
+
+OpenVMM (microsoft/openvmm) drives the VMM as ordinary `async fn`s on its *own* runtime (`pal_async`,
+built on `async-task`/`io_uring`/`epoll` — **not tokio**). The properties worth copying, each read
+directly from the source:
+
+1. **Device I/O is a `Future`.** `virt/src/io.rs`:
+   `fn read_mmio(.., data: &mut [u8]) -> impl Future<Output = ()>` (same for `write_mmio`, `read_io`,
+   `write_io`). A slow device returns `Pending`; the vCPU task keeps making progress.
+2. **The per-VP loop is `async fn run_vp`.** `virt_kvm/src/arch/x86_64/mod.rs`:
+   ```rust
+   loop {
+       self.inner.needs_yield.maybe_yield().await;   // cooperative yield
+       match self.runner.run() {                      // KVM_RUN
+           kvm::Exit::IoIn { port, data, .. } => dev.read_io(self.vpindex, port, data).await,
+           kvm::Exit::MmioWrite { address, data } => dev.write_mmio(self.vpindex, address, data).await,
+           ...
+       }
+   }
+   ```
+3. **Cooperative pause/stop.** `virt/src/generic.rs` `NeedsYield` (an `AtomicBool` + `poll_fn` that
+   returns `Pending` once after a request), so pause/snapshot/stop flip a flag instead of killing a
+   thread parked in `KVM_RUN`. A separate signal (`CANCEL_KVM_RUN`) covers the parked case.
+
+## What we do here (easyemu-specific constraints)
+
+- easyemu is a **single static binary with no async deps and no tokio**. Rather than pull tokio, we
+  implement the same *shape* in `crates/easyemu-vmm/src/exec.rs` (`block_on`, ~100 lines, condvar-park)
+  and `crates/easyemu-vmm/src/cpuio.rs` (`CpuIo` trait + `NeedsYield`).
+- **KVM_RUN stays blocking** (it is an ioctl). Async's value here is the IO boundary and cooperative
+  control, not merging vCPU threads — OpenVMM also runs one thread per VP.
+
+## Phase 1 (this commit): the async interface is the real loop path
+
+- Added `exec::block_on` (single-future executor, condvar park, cross-thread wake) and
+  `cpuio::{CpuIo, DevicesCpuIo, NeedsYield, classify, service_exit}`.
+- The BSP loop now:
+  - calls `exec::block_on(self.vp_yield.maybe_yield())` at the top of each iteration, and
+  - services every exit through `exec::block_on(cpuio::service_exit(&mut io, ex, &ctx))`
+    where `DevicesCpuIo` wraps the existing synchronous `Devices::handle_exit`.
+- `DevicesCpuIo` returns immediately-ready futures (it runs the same handler), so **behaviour is
+  identical** — but the loop is now written the way the final async version will be.
+- Tests: `exec` (immediate ready, yield-once, cross-thread wake) and `cpuio`
+  (classify, `NeedsYield` edge semantics, `maybe_yield` under `block_on`). 161 lib tests pass.
+
+## Next phases
+
+1. Real async block I/O: move `virtio_blk` io_uring completions onto the `CpuIo` future path so the
+   VP task `await`s a completion instead of the current kick-and-recheck.
+2. Same for virtio-net (tap RX) and virtio-gpu (frame copy).
+3. Convert the AP `KVM_RUN` thread body to the same `service_exit` path.
+4. Drive `pause`/`stop`/`snapshot` through `vp_yield` end-to-end (retire the sleep-spin hold).
+5. Verify the boot matrix (Linux/BSD/illumos/Windows/macOS) after each step.
