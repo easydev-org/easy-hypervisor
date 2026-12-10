@@ -469,7 +469,19 @@ impl PciBridge {
                 let width = if bar.is_64 && !bar.is_io { 8u32 } else { 4u32 };
                 if (reg as u32) >= byte_off && (reg as u32) < byte_off + width {
                     let shift = ((reg as u32) - byte_off) * 8;
-                    if val == 0xFFFF_FFFF {
+                    // Sizing probe detection. A guest writes all-ones to a BAR to read back its size
+                    // (PCI 3.0 6.2.5.1). But it does NOT write a raw 0xFFFFFFFF: the low type/decode
+                    // bits are forced to the BAR's type, so a MEMORY BAR's probe value is 0xFFFFFFF0
+                    // and an I/O BAR's is 0xFFFFFFFD/0xFFFFFFFF. MEASURED (OpenBSD): matching only
+                    // exact 0xFFFFFFFF missed its 0xFFFFFFF0 memory probe, so we stored 0xfffffff0 as
+                    // the base, OpenBSD read back a bogus size, and vioblk_attach faulted on a bad
+                    // device-config mapping. Match the masked form.
+                    let is_probe = if bar.is_io {
+                        (val & !0x3) == 0xFFFF_FFFC
+                    } else {
+                        (val & !0xf) == 0xFFFF_FFF0
+                    };
+                    if is_probe {
                         bar.probe = true; // next read reports the size mask
                     } else {
                         bar.probe = false;
@@ -477,6 +489,14 @@ impl PciBridge {
                         let w = (val & 0xFFFF_FFFF) as u64;
                         let clear = !((0xFFFF_FFFFu64) << shift);
                         bar.base = (bar.base & clear) | ((w & !0xf) << shift);
+                        tracing::info!(
+                            dev,
+                            reg = format!("{:#x}", reg),
+                            base = format!("{:#x}", bar.base),
+                            is64 = bar.is_64,
+                            is_io = bar.is_io,
+                            "BAR programmed"
+                        );
                     }
                     return;
                 }
