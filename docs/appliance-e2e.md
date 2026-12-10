@@ -5,6 +5,19 @@ illumos, solaris), (1) confirm qemu boots them and reaches the guest, and (2) �
 the disks — boot each with ehyp and reach the guest (easyvm-agent over the reverse channel, driven
 via `POST /api/command`).
 
+## CRITICAL: "不改盘" (do not modify the published disks)
+
+Earlier testing booted the raw disks with `overlay = false`, which let OVMF/the guest write to the
+**published images** (ESP, boot blocks, fs journal) and corrupted them. This is fixed:
+
+- **ehyp**: `[[disks]] overlay = true` makes a per-boot copy-on-write copy (reflink, else a
+  sparse copy) in `work_dir`; the source is opened read-only and never written. VERIFIED: the
+  disk's md5 is byte-identical before and after a boot (`UNCHANGED_OK`).
+- **qemu**: `-drive ...,snapshot=on` gives the same guarantee. VERIFIED for all 7.
+
+All 7 disks were re-downloaded from `ghcr.io/easydev-org/easyfsmod` after the corruption was found,
+so they are pristine.
+
 ## Mechanism (how ehyp reaches the guest agent)
 
 easyfsmod appliances run `easyvm-agent -connect 10.0.2.2:47590` at boot. qemu's user-net maps
@@ -12,52 +25,58 @@ easyfsmod appliances run `easyvm-agent -connect 10.0.2.2:47590` at boot. qemu's 
 `crates/easy-hypervisor-vmm/src/net_forward.rs` — a slirp-style TCP forwarder that proxies the
 guest's TCP to `10.0.2.2:47590` onto host `127.0.0.1:47590`, where ehyp's `AgentListener`
 (`serve --agent-listen 0.0.0.0:47590`) accepts the agent and speaks protocol v2. `/api/command`
-`{"command":"agent","agent_path":"/exec",...}` then runs commands in the guest.
+`{"command":"agent","agent_path":"/exec","agent_body":"{\"sh\":\"uname -a\"}"}` runs commands.
 
-Key fixes needed to make it work (all committed):
+Key fixes that made the bridge work:
 - Distinct **gateway MAC** (52:55:0a:00:02:02) vs the NIC/guest MAC, else the guest drops ARP
-  replies that look like they come from itself and never resolves 10.0.2.2.
-- TCP frames to the guest use the **guest NIC MAC** as Ethernet dst (broadcast was dropped).
-- Periodic `pump_forwarder` (per run-loop iteration) so host->guest data reaches an idle guest.
+  replies that look like they came from itself.
+- ARP replies only for gateway/DNS (not the guest's own IP) so NetBSD's DAD doesn't see a conflict.
+- TCP frames to the guest use the guest NIC MAC as Ethernet dst.
+- Per-loop `pump_forwarder`/`flush_rx` so host→guest data reaches an idle guest.
+- MSI-X on virtio-net, with `pending_msi` as a queue and per-loop `drain_pci_msi` so an idle guest
+  still gets its RX completion.
+- DHCP reply: gateway src MAC, computed UDP checksum, ≥300-byte payload, L2-unicast to chaddr.
 
-## qemu baseline (all 7 boot + reach the guest) — VERIFIED
+## Status matrix — VERIFIED (2026-12-10)
 
-Ran each appliance with qemu (q35+OVMF, user-net) + a host `0.0.0.0:47590` listener; qemu maps the
-guest's `10.0.2.2:47590` dial to the host listener. All 7 connected:
-- freebsd, linux, netbsd, dragonfly, illumos, openbsd (virtio-net-pci): `QEMU_AGENT_CONNECTED`
-- solaris (e1000): `QEMU_AGENT_CONNECTED`
-So the disks are good and reachable via qemu.
+| OS       | qemu boots+reaches guest | ehyp boots | ehyp reaches guest | ehyp blocker |
+|----------|--------------------------|------------|--------------------|--------------|
+| freebsd  | ✅ QEMU_AGENT_CONNECTED   | ✅         | ✅ /exec uname -a   | — |
+| linux    | ✅ QEMU_AGENT_CONNECTED   | ✅         | ✅ /exec uname -a   | — |
+| netbsd   | ✅ QEMU_AGENT_CONNECTED   | ✅         | ✅ /exec uname -a   | — |
+| illumos  | ✅ QEMU_AGENT_CONNECTED   | ✅ login   | ❌                  | `vioif0: DL_ATTACH_REQ failed errno 22` (virtio-net not accepted) |
+| openbsd  | ✅ QEMU_AGENT_CONNECTED   | ✅ login   | ❌                  | boots fully (vio0/sd0); DHCP completes once but `dhcpleased` mostly stays in DISCOVER |
+| dragonfly| ✅ QEMU_AGENT_CONNECTED   | ✅ (TSC OK)| ❌                  | boots past timer; `virtio_pci` is legacy-only (id 0x1000-0x103f, rev 0) so it rejects our modern-only 0x1042 blk |
+| solaris  | ✅ QEMU_AGENT_CONNECTED (e1000) | ✅ login | ❌             | `vtionet` does not attach virtio-net-pci; needs an e1000 NIC |
 
-## Status matrix (ehyp)
+All ehyp boots use `overlay = true`; every disk's md5 was verified unchanged (`UNCHANGED_OK`).
 
-| OS       | qemu boots+agent | ehyp boots | ehyp agent reachable | blocker on ehyp |
-|----------|------------------|------------|----------------------|-----------------|
-| freebsd  | ✅ (QEMU_AGENT_CONNECTED) | ✅ login   | ✅ /info + /exec uname -a | — |
-| linux    | (uses same path) | ✅         | ✅ /info + /exec uname -a | — |
-| netbsd   | n/a              | ✅ login   | ✅ /info + /exec uname -a | — (fixed: subsystem_id, no num==0 RX gate, ARP only gw/dns) |
-| openbsd  | n/a              | ❌         | ❌ | ACPI panic at acpi_attach_common (bios_attach) |
-| dragonfly| n/a              | ❌ (halt)  | ❌ | "hardclock missed > 1 sec" — TSC-deadline freq reported 2294 Hz (TSC leaf wrong) |
-| illumos  | n/a              | ✅ boot    | ⚠️ connects, no data | vioif0: DL_ATTACH_REQ failed errno 22 (DLPI attach EINVAL) |
-| solaris  | n/a              | ✅ boot    | ❌ | vtionet: "failed to setup virtio device" — Solaris vtionet needs e1000, not virtio-net |
+## Evidence
 
-## Evidence (freebsd, ehyp)
+### qemu (all 7, `-snapshot`, disks byte-identical)
 ```
-$ curl -s -X POST 127.0.0.1:8090/api/command -d '{"command":"agent","agent_path":"/exec",
-    "agent_body":"{\"sh\":\"uname -a\"}","timeout_sec":15}'
-{"ok":true,"output":"FreeBSD fileos-freebsd 15.0-RELEASE FreeBSD 15.0-RELEASE ... GENERIC amd64\n","status":0}
-```
-## Evidence (linux, ehyp)
-```
-{"ok":true,"output":"Linux easyfsmod-debian 6.12.117+deb13-amd64 ... GNU/Linux\n","status":0}
-```
-## Evidence (qemu baseline, freebsd)
-```
-QEMU_AGENT_CONNECTED from ('127.0.0.1', 46534)   # guest's 10.0.2.2:47590 -> host 127.0.0.1:47590
+== freebsd  :: QEMU_AGENT_CONNECTED ('127.0.0.1', 57712) :: disk=UNCHANGED_OK
+== linux    :: QEMU_AGENT_CONNECTED ('127.0.0.1', 44360) :: disk=UNCHANGED_OK
+== netbsd   :: QEMU_AGENT_CONNECTED ('127.0.0.1', 57246) :: disk=UNCHANGED_OK
+== illumos  :: QEMU_AGENT_CONNECTED ('127.0.0.1', 46200) :: disk=UNCHANGED_OK
+== openbsd  :: QEMU_AGENT_CONNECTED ('127.0.0.1', 49948) :: disk=UNCHANGED_OK
+== dragonfly:: QEMU_AGENT_CONNECTED ('127.0.0.1', 52378) :: disk=UNCHANGED_OK
+== solaris  :: QEMU_AGENT_CONNECTED ('127.0.0.1', 37348) :: disk=UNCHANGED_OK   (e1000)
 ```
 
-## Remaining work per OS
-- netbsd: make our virtio-net PCI bind under NetBSD vioif (check device_id/caps vioif requires).
-- openbsd: ACPI — fix the acpi_attach_common panic (our DSDT/ACPI shape).
-- dragonfly: TSC frequency (report real TSC kHz in CPUID 0x15/0x16 so the LAPIC-deadline timer arms).
-- illumos: virtio-net not accepted; needs e1000 (like Solaris) or a vioif-compatible fix.
-- solaris: needs an e1000 NIC device model (vtionet does not attach virtio-net-pci).
+### ehyp (reachable, `overlay=true`, disk UNCHANGED_OK)
+```
+freebsd  /exec uname -a -> FreeBSD fileos-freebsd 15.0-RELEASE ... GENERIC amd64
+linux    /exec uname -a -> Linux easyfsmod-debian 6.12.117+deb13-amd64 ... GNU/Linux
+netbsd   /exec uname -a -> NetBSD fileos-netbsd 11.1 ... amd64
+```
+
+## Remaining work (each needs distinct device emulation)
+- **illumos**: `vioif` DL_ATTACH fails (errno 22). qemu presents a *transitional* virtio-net-pci
+  (legacy I/O BAR + modern caps); our device is modern-only. Needs a transitional transport (or the
+  exact config/cap layout vioif validates).
+- **dragonfly**: boots past the timer (CPUID.15H ECZ fixed) but `virtio_pci` is legacy-only
+  (id 0x1000-0x103f, rev 0). Needs a legacy/transitional virtio-pci transport for blk+net.
+- **openbsd**: boots fully; DHCP nearly works (one REQUEST→ACK) but `dhcpleased` mostly retries.
+  Likely a reply-timing/format nuance in its BPF path.
+- **solaris**: needs an e1000 NIC device model (`vtionet` will not drive virtio-net-pci).
