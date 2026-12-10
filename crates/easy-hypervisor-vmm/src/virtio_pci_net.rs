@@ -455,7 +455,13 @@ impl PciDevice for VirtioPciNet {
     }
 
     fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {
-        let delivered = self.core.pump_forwarder(mem);
+        let mut delivered = self.core.pump_forwarder(mem);
+        // Flush any frames stranded in rx_pending (e.g. a DHCP OFFER produced during TX while the
+        // guest's RX ring was momentarily empty). Without this they wait for the guest's NEXT
+        // transmit, which starves DHCP: the guest is waiting for exactly this reply.
+        if self.core.flush_rx(mem) {
+            delivered = true;
+        }
         if delivered {
             // Asynchronous host->guest delivery (allocated without a guest TX notify): raise the
             // receiveq completion ourselves when MSI-X is in use.

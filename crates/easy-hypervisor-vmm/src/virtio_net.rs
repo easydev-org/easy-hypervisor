@@ -543,6 +543,7 @@ impl VirtioNetMmio {
             3 => 5, // REQUEST  -> ACK
             _ => return None,
         };
+        tracing::info!(msg_type, reply_type, "DHCP reply");
         Some(self.build_dhcp_reply(&dhcp[..240], &dhcp[4..8], reply_type))
     }
 
@@ -570,6 +571,7 @@ impl VirtioNetMmio {
         // Echo the client's broadcast flag (slirp does this): a client that asked for a unicast reply
         // must not get a broadcast-flagged one, and vice versa.
         dhcp[10..12].copy_from_slice(&req[10..12]);
+        let broadcast = req[10] & 0x80 != 0; // BOOTP flags high bit = BROADCAST
         dhcp[16..20].copy_from_slice(&NET_GUEST_IP); // yiaddr
         dhcp[20..24].copy_from_slice(&NET_GATEWAY_IP); // siaddr
         dhcp[28..34].copy_from_slice(chaddr); // chaddr
@@ -618,7 +620,14 @@ impl VirtioNetMmio {
         ip[8] = 64; // TTL
         ip[9] = 17; // UDP
         ip[12..16].copy_from_slice(&NET_GATEWAY_IP); // src
-        let ip_dst: [u8; 4] = [255, 255, 255, 255]; // client has no IP yet -> IP broadcast
+        // Slirp-correct IP dest: broadcast if the client set the BOOTP broadcast flag (it has no IP
+        // yet), else unicast to the address we're offering (yiaddr). OpenBSD's dhcpleased sends its
+        // DISCOVER with the flag CLEAR and expects the OFFER unicast to 10.0.2.15.
+        let ip_dst: [u8; 4] = if broadcast {
+            [255, 255, 255, 255]
+        } else {
+            NET_GUEST_IP
+        };
         ip[16..20].copy_from_slice(&ip_dst);
         let ip_csum = checksum(&ip);
         ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
@@ -728,6 +737,19 @@ impl VirtioNetMmio {
         }
         self.process_rx(mem);
         true
+    }
+
+    /// Flush any frames left in `rx_pending` (e.g. a DHCP OFFER produced during TX while the guest's
+    /// RX ring was momentarily empty). Called every run-loop iteration so a reply is delivered as soon
+    /// as the guest posts an RX buffer, without waiting for its NEXT transmit. Returns true if it
+    /// delivered anything (so the caller raises the net IRQ).
+    pub fn flush_rx(&mut self, mem: &GuestMemoryMmap) -> bool {
+        if self.rx_pending.is_empty() {
+            return false;
+        }
+        let before = self.rx_pending.len();
+        self.process_rx(mem);
+        self.rx_pending.len() < before
     }
 
     pub fn pump_tap_rx(&mut self, mem: &GuestMemoryMmap) -> bool {
