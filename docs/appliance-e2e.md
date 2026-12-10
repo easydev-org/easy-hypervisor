@@ -20,7 +20,15 @@ Key fixes needed to make it work (all committed):
 - TCP frames to the guest use the **guest NIC MAC** as Ethernet dst (broadcast was dropped).
 - Periodic `pump_forwarder` (per run-loop iteration) so host->guest data reaches an idle guest.
 
-## Status matrix (ehyp, qemu baseline)
+## qemu baseline (all 7 boot + reach the guest) — VERIFIED
+
+Ran each appliance with qemu (q35+OVMF, user-net) + a host `0.0.0.0:47590` listener; qemu maps the
+guest's `10.0.2.2:47590` dial to the host listener. All 7 connected:
+- freebsd, linux, netbsd, dragonfly, illumos, openbsd (virtio-net-pci): `QEMU_AGENT_CONNECTED`
+- solaris (e1000): `QEMU_AGENT_CONNECTED`
+So the disks are good and reachable via qemu.
+
+## Status matrix (ehyp)
 
 | OS       | qemu boots+agent | ehyp boots | ehyp agent reachable | blocker on ehyp |
 |----------|------------------|------------|----------------------|-----------------|
