@@ -51,12 +51,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "easyemu-cli"
+name = "easy-hypervisor-cli"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "easyemu-config",
- "easyemu-vmm",
+ "easy-hypervisor-config",
+ "easy-hypervisor-vmm",
  "serde",
  "serde_json",
  "tracing",
@@ -64,7 +64,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "easyemu-config"
+name = "easy-hypervisor-config"
 version = "0.0.1"
 dependencies = [
  "anyhow",
@@ -73,12 +73,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "easyemu-vmm"
+name = "easy-hypervisor-vmm"
 version = "0.0.1"
 dependencies = [
  "acpi_tables",
  "anyhow",
- "easyemu-config",
+ "easy-hypervisor-config",
  "io-uring",
  "kvm-bindings",
  "kvm-ioctls",

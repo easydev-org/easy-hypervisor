@@ -35,6 +35,13 @@ impl VirtioPciNet {
         }
     }
 
+    /// Enable the in-process slirp-style TCP forwarder so the guest can reach a host-local TCP service
+    /// at `10.0.2.2:<host_port>` (used for the reverse agent on 47590). No real tap needed.
+    pub fn enable_forwarder(&mut self, host_port: u16) {
+        let mac = self.core.mac_for_forwarder();
+        self.core.forwarder = Some(crate::net_forward::TcpForwarder::new(host_port, mac));
+    }
+
     fn u16_at(data: &[u8]) -> u16 {
         u16::from_le_bytes([data[0], *data.get(1).unwrap_or(&0)])
     }

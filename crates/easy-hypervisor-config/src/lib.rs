@@ -197,7 +197,7 @@ pub struct MachineConfig {
     pub display: Option<Display>,
 
     /// Host-side HTTP file share, serving a directory to the guest over `/shared/` (curl/Invoke-WebRequest,
-    /// no mount). Modelled on easyvm's share; see `easyemu_vmm::share`.
+    /// no mount). Modelled on easyvm's share; see `easy_hypervisor_vmm::share`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<Share>,
 

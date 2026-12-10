@@ -1,7 +1,7 @@
 //! Keyboard/mouse input mapping helpers, split out of daemon.rs.
 
 use std::sync::Arc;
-use easyemu_vmm::virtio_input::InputEvent;
+use easy_hypervisor_vmm::virtio_input::InputEvent;
 use crate::daemon::*;
 
 pub(crate) fn key_to_keysym(spec: &str) -> Option<Vec<(u16, bool)>> {

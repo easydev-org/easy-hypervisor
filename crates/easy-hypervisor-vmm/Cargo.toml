@@ -1,5 +1,5 @@
 [package]
-name = "easyemu-vmm"
+name = "easy-hypervisor-vmm"
 description = "KVM-backed x86_64 machine: memory, vCPU threads, microvm/pc machine types."
 version.workspace = true
 edition.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-easyemu-config = { path = "../easyemu-config" }
+easy-hypervisor-config = { path = "../easy-hypervisor-config" }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

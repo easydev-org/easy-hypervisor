@@ -1,16 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/easyemu-config",
-    "crates/easyemu-vmm",
-    "crates/easyemu-cli",
+    "crates/easy-hypervisor-config",
+    "crates/easy-hypervisor-vmm",
+    "crates/easy-hypervisor-cli",
 ]
 
 [workspace.package]
 version = "0.0.1"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/easydev-org/easyemu"
+repository = "https://github.com/easydev-org/easy-hypervisor"
 
 # Release: optimized, stripped, single-codegen-unit for a small self-contained binary.
 # Following Cloud Hypervisor: release does NOT set panic=abort (so the default unwind runs destructors

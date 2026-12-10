@@ -131,6 +131,9 @@ pub struct VirtioNetMmio {
     /// Frames received from the tap by the reader thread, waiting for `process_rx` to hand them to the
     /// guest. Shared with the reader thread (Arc<Mutex>); when tap is None this stays empty.
     pub(super) rx_inbox: Option<std::sync::Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>>,
+    /// Host-service TCP forwarder (slirp-style): bridges guest 10.0.2.2:<port> to host
+    /// 127.0.0.1:<port> so the reverse agent (47590) can connect without a real tap. None disables it.
+    pub(super) forwarder: Option<crate::net_forward::TcpForwarder>,
     /// The NIC's MAC. Defaults to a fixed locally-administered address, but MUST be overridden per
     /// instance when many VMs share one host/network (otherwise ARP collides). Fed from
     /// `config.net.mac`. Used in the virtio-net config space and as the source MAC of slirp replies.
@@ -154,12 +157,18 @@ impl VirtioNetMmio {
             deassert: false,
             tap: None,
             rx_inbox: None,
+            forwarder: None,
             mac: MAC,
         }
     }
 
     /// Override the NIC MAC (from config). Call before the guest runs; harmless if changed later but the
     /// guest only reads it at probe time.
+    /// The NIC MAC (for the TCP forwarder's synthesized Ethernet headers).
+    pub fn mac_for_forwarder(&self) -> [u8; 6] {
+        self.mac
+    }
+
     pub fn set_mac(&mut self, mac: [u8; 6]) {
         self.mac = mac;
     }
@@ -347,6 +356,20 @@ impl VirtioNetMmio {
                         "NET TX frame"
                     );
                 }
+                if tracing::enabled!(tracing::Level::DEBUG) || frame.len()>=14 {
+                }
+                if frame.len() >= 34 && frame[12]==0x08 && frame[13]==0x00 {
+                    let ip=&frame[14..];
+                    let proto=ip.get(9).copied().unwrap_or(0);
+                    if proto==6 {
+                        let ihl=((ip[0]&0xf) as usize)*4;
+                        if ip.len()>=ihl+20 {
+                            let t=&ip[ihl..];
+                            let dport=u16::from_be_bytes([t[2],t[3]]);
+                            tracing::info!(fwd=self.forwarder.is_some(), sport=u16::from_be_bytes([t[0],t[1]]), dport, dst=format!("{}.{}.{}.{}",ip[16],ip[17],ip[18],ip[19]), flags=t[13], "TX TCP");
+                        }
+                    }
+                }
                 if let Some(tap) = self.tap.as_ref() {
                     // REAL TAP: the host bridge is the wire. Send the frame out; the reader thread
                     // brings replies back. We do NOT synthesise DHCP/ARP here — a real DHCP server
@@ -360,6 +383,20 @@ impl VirtioNetMmio {
                         }
                         Err(e) => tracing::warn!(err = %e, "NET tap write failed"),
                     }
+                } else if self
+                    .forwarder
+                    .as_mut()
+                    .map(|f| f.on_guest_frame(&frame))
+                    .filter(|r| r.handled)
+                    .map(|r| {
+                        for f in r.frames {
+                            self.rx_pending.push_back(f);
+                        }
+                    })
+                    .is_some()
+                {
+                    // Host-service TCP bridge handled it (guest 10.0.2.2:<port> -> host 127.0.0.1:<port>);
+                    // replies were queued on rx_pending above.
                 } else if let Some(reply) = self.respond(&frame) {
                     // LOOPBACK (no tap): answer DHCP/ARP in-process so a privileges-free guest still
                     // brings its interface up (slirp-like; no real connectivity).

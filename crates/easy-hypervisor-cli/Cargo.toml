@@ -1,5 +1,5 @@
 [package]
-name = "easyemu-cli"
+name = "easy-hypervisor-cli"
 description = "The easyemu daemon binary: `easyemu run --config machine.toml`."
 version.workspace = true
 edition.workspace = true
@@ -7,12 +7,12 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "easyemu"
+name = "ehyp"
 path = "src/main.rs"
 
 [dependencies]
-easyemu-config = { path = "../easyemu-config" }
-easyemu-vmm = { path = "../easyemu-vmm" }
+easy-hypervisor-config = { path = "../easy-hypervisor-config" }
+easy-hypervisor-vmm = { path = "../easy-hypervisor-vmm" }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

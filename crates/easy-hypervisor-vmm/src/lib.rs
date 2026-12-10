@@ -59,6 +59,7 @@ pub mod machine_pc;
 pub mod machine_run;
 pub mod metrics;
 pub mod multiboot;
+pub mod net_forward;
 pub mod share;
 pub mod snapshot;
 pub mod tap;
@@ -79,7 +80,7 @@ use std::sync::Arc;
 use kvm_ioctls::{Kvm, VcpuExit};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
-use easyemu_config::{MachineConfig, MachineKind};
+use easy_hypervisor_config::{MachineConfig, MachineKind};
 use virtio_blk::VirtioBlkMmio;
 use virtio_gpu::VirtioGpuMmio;
 use virtio_net::VirtioNetMmio;
@@ -416,7 +417,7 @@ fn setup_irqchip(
     max_vcpu_id: u64,
     cfg: &MachineConfig,
 ) -> Result<(), VmmError> {
-    let use_split = cfg.irqchip == easyemu_config::Irqchip::Split;
+    let use_split = cfg.irqchip == easy_hypervisor_config::Irqchip::Split;
     // in-kernel irqchip + IOAPIC + PIT. THE PIT IS NOT OPTIONAL: MEASURED, without it the kernel
     // stalls at `tsc: Unable to calibrate against PIT` / `No reference (HPET/PMTIMER) available`
     // and never reaches userspace - it needs a timer to calibrate the TSC.

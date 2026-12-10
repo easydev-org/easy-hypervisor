@@ -666,7 +666,7 @@ impl MicroVm {
             vm: vm_arc.clone(),
             memory: mem,
             _fw_memory: None,
-            split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+            split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
             virtio_irq_base: virtio_irq_base,
             ecam_base: PCI_ECAM_ADDR,
             serial_path_for_tick: config.serial_log.clone(),
@@ -715,7 +715,7 @@ impl MicroVm {
             ctx: DevCtx {
                 vm: vm_arc.clone(),
                 memory: mem_arc,
-                split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+                split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
                 virtio_irq_base: virtio_irq_base,
                 ecam_base: PCI_ECAM_ADDR,
                 serial_path_for_tick: config.serial_log.clone(),

@@ -7,7 +7,7 @@
 
 use std::process::ExitCode;
 
-use easyemu_config::MachineConfig;
+use easy_hypervisor_config::MachineConfig;
 
 mod daemon;
 mod png;
@@ -93,7 +93,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // the moment it boots, so a listener that appeared later would miss the first connect.
     let agent_listener = match &agent_listen {
         Some(addr) => {
-            let l = easyemu_vmm::agent_reverse::AgentListener::bind(addr, agent_token)
+            let l = easy_hypervisor_vmm::agent_reverse::AgentListener::bind(addr, agent_token)
                 .map_err(|e| anyhow::anyhow!("--agent-listen {addr}: {e}"))?;
             tracing::info!(addr = %l.local_addr(), "agent reverse listener bound (guest dials out here)");
             Some(std::sync::Arc::new(l))
@@ -116,15 +116,15 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             None
         }
     };
-    easyemu_vmm::install_signal_handlers();
+    easy_hypervisor_vmm::install_signal_handlers();
     if let Some(config) = &config {
-        if config.machine != easyemu_config::MachineKind::Microvm
-            && config.machine != easyemu_config::MachineKind::Pc
+        if config.machine != easy_hypervisor_config::MachineKind::Microvm
+            && config.machine != easy_hypervisor_config::MachineKind::Pc
         {
             anyhow::bail!("unsupported machine");
         }
     }
-    if !easyemu_vmm::kvm_available() {
+    if !easy_hypervisor_vmm::kvm_available() {
         anyhow::bail!("KVM is not available (/dev/kvm missing)");
     }
     // The startup machine (initial slot), if --config was given; otherwise the daemon starts EMPTY
@@ -132,7 +132,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // control handles (shared with the daemon).
     let control = match &config {
         Some(c) => {
-            if !easyemu_vmm::kvm_available() {
+            if !easy_hypervisor_vmm::kvm_available() {
                 anyhow::bail!("KVM is not available (/dev/kvm missing)");
             }
             let mut ctl = daemon::spawn_vm(c)?;
@@ -154,7 +154,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     {
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(secs));
-            tracing::info!(status = %easyemu_vmm::metrics::global().render_status().trim_end(), "metrics");
+            tracing::info!(status = %easy_hypervisor_vmm::metrics::global().render_status().trim_end(), "metrics");
         });
     }
 
@@ -163,7 +163,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     tracing::info!("ready");
     // Serve until SIGTERM/SIGINT. A running VM is stopped cleanly by the signal handler (SHUTDOWN);
     // `launch`/`stop` replace the slot independently while the daemon keeps serving.
-    while !easyemu_vmm::is_shutdown() {
+    while !easy_hypervisor_vmm::is_shutdown() {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     tracing::info!("stopped");
@@ -182,7 +182,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
 ///   easyemu agent --host 172.30.1.2 shutdown
 ///   easyemu agent --host 172.30.1.2 health --wait 60
 fn agent(args: Vec<String>) -> anyhow::Result<i32> {
-    use easyemu_vmm::guest_agent::AgentClient;
+    use easy_hypervisor_vmm::guest_agent::AgentClient;
     use std::time::Duration;
     let mut host = String::new();
     let mut port: u16 = 0;
@@ -350,21 +350,21 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
 
     // Install SIGTERM/SIGINT handling before creating the VM, so a stop request during setup is
     // honoured (the run loop sees SHUTDOWN and returns cleanly) instead of default-terminating.
-    easyemu_vmm::install_signal_handlers();
+    easy_hypervisor_vmm::install_signal_handlers();
 
-    if !easyemu_vmm::kvm_available() {
+    if !easy_hypervisor_vmm::kvm_available() {
         anyhow::bail!("KVM is not available (/dev/kvm missing) - cannot boot a guest here");
     }
 
     let mut vm = match config.machine {
-        easyemu_config::MachineKind::Pc => {
+        easy_hypervisor_config::MachineKind::Pc => {
             if config.kernel.is_some() {
-                easyemu_vmm::MicroVm::create_pc_kernel(&config)?
+                easy_hypervisor_vmm::MicroVm::create_pc_kernel(&config)?
             } else {
-                easyemu_vmm::MicroVm::create_pc(&config)?
+                easy_hypervisor_vmm::MicroVm::create_pc(&config)?
             }
         }
-        easyemu_config::MachineKind::Microvm => easyemu_vmm::MicroVm::create(&config)?,
+        easy_hypervisor_config::MachineKind::Microvm => easy_hypervisor_vmm::MicroVm::create(&config)?,
     };
     tracing::info!(
         "guest created; running until it halts (serial -> {:?})",
@@ -380,7 +380,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     }
     if let Some(disp) = &config.display {
         match vm.display_fb() {
-            Some(fb) => match easyemu_vmm::vnc::spawn_with_input(&disp.vnc, fb, vm.input_queue()) {
+            Some(fb) => match easy_hypervisor_vmm::vnc::spawn_with_input(&disp.vnc, fb, vm.input_queue()) {
                 Ok(addr) => {
                     tracing::info!(vnc = %addr, "built-in VNC server listening (with input)")
                 }
@@ -390,7 +390,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         }
     }
     if let Some(sh) = &config.share {
-        match easyemu_vmm::share::spawn(&sh.listen, std::path::PathBuf::from(&sh.dir)) {
+        match easy_hypervisor_vmm::share::spawn(&sh.listen, std::path::PathBuf::from(&sh.dir)) {
             Ok(addr) => tracing::info!(share = %addr, dir = %sh.dir,
                 "host HTTP share listening (guest: curl http://<host>:<port>/shared/<name>)"),
             Err(e) => tracing::warn!(err = %e, listen = %sh.listen, "share bind failed"),
@@ -399,7 +399,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     // Standalone metrics/status endpoint. Reuses the share server (which serves /metrics, /status,
     // /healthz regardless of the directory), pointed at the work_dir.
     if let Some(m) = &config.metrics {
-        match easyemu_vmm::share::spawn(&m.listen, std::path::PathBuf::from(&config.work_dir)) {
+        match easy_hypervisor_vmm::share::spawn(&m.listen, std::path::PathBuf::from(&config.work_dir)) {
             Ok(addr) => {
                 tracing::info!(metrics = %addr, "metrics endpoint listening (/metrics, /status)")
             }
@@ -410,7 +410,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     if let Some(secs) = config.metrics_interval_secs.filter(|s| *s > 0) {
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(secs));
-            tracing::info!(status = %easyemu_vmm::metrics::global().render_status().trim_end(), "metrics");
+            tracing::info!(status = %easy_hypervisor_vmm::metrics::global().render_status().trim_end(), "metrics");
         });
     }
     // Readiness: all listeners are bound and the VMM is about to enter the run loop. A supervisor

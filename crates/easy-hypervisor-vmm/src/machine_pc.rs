@@ -170,12 +170,12 @@ impl MicroVm {
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
         // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
         if std::env::var_os("EASYEMU_NO_NIC").is_none() {
-            br.add(
-                0,
-                5,
-                0,
-                Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)),
-            );
+            {
+                let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
+                // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
+                n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                br.add(0, 5, 0, Box::new(n));
+            }
         }
         if let Some(seed) = &config.cloud_seed {
             let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
@@ -310,7 +310,7 @@ impl MicroVm {
             memory: mem,
             _fw_memory: Some(fw_mem),
             ecam_base: PC_ECAM_ADDR,
-            split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+            split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
             virtio_irq_base: VIRTIO_IRQ_BASE,
             serial_path_for_tick: config.serial_log.clone(),
             kernel_format: KernelFormat::Uefi,
@@ -358,7 +358,7 @@ impl MicroVm {
             ctx: DevCtx {
                 vm: vm_arc.clone(),
                 memory: mem_arc,
-                split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+                split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
                 virtio_irq_base: VIRTIO_IRQ_BASE,
                 ecam_base: PC_ECAM_ADDR,
                 serial_path_for_tick: config.serial_log.clone(),
@@ -447,12 +447,12 @@ impl MicroVm {
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
         // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
         if std::env::var_os("EASYEMU_NO_NIC").is_none() {
-            br.add(
-                0,
-                5,
-                0,
-                Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)),
-            );
+            {
+                let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
+                // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
+                n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                br.add(0, 5, 0, Box::new(n));
+            }
         }
         if let Some(seed) = &config.cloud_seed {
             let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
@@ -562,7 +562,7 @@ impl MicroVm {
             memory: mem,
             _fw_memory: None,
             ecam_base: PC_ECAM_ADDR,
-            split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+            split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
             virtio_irq_base: VIRTIO_IRQ_BASE,
             serial_path_for_tick: config.serial_log.clone(),
             kernel_format: KernelFormat::BzImage,
@@ -610,7 +610,7 @@ impl MicroVm {
             ctx: DevCtx {
                 vm: vm_arc.clone(),
                 memory: mem_arc,
-                split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+                split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
                 virtio_irq_base: VIRTIO_IRQ_BASE,
                 ecam_base: PC_ECAM_ADDR,
                 serial_path_for_tick: config.serial_log.clone(),

@@ -18,7 +18,7 @@
 //!
 //! CONCURRENCY: `MicroVm::run()` blocks the calling thread, so the daemon spawns it on a worker thread
 //! and shares three already-`Arc` handles with it: the input queue (key/mouse), the framebuffer
-//! (screenshot), and a stop flag (via `easyemu_vmm::request_stop`). The HTTP thread never blocks.
+//! (screenshot), and a stop flag (via `easy_hypervisor_vmm::request_stop`). The HTTP thread never blocks.
 
 use std::io::{Read, Write};
 use crate::input_map::*;
@@ -27,11 +27,11 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use easyemu_config::{MachineConfig, MachineKind};
-use easyemu_vmm::agent_reverse::{AgentListener, AgentSession};
-use easyemu_vmm::guest_agent::AgentClient;
-use easyemu_vmm::virtio_gpu::SharedFb;
-use easyemu_vmm::virtio_input::InputEvent;
+use easy_hypervisor_config::{MachineConfig, MachineKind};
+use easy_hypervisor_vmm::agent_reverse::{AgentListener, AgentSession};
+use easy_hypervisor_vmm::guest_agent::AgentClient;
+use easy_hypervisor_vmm::virtio_gpu::SharedFb;
+use easy_hypervisor_vmm::virtio_input::InputEvent;
 
 /// Shared control handles for one running VM. Cheap to clone into the HTTP threads.
 pub struct VmControl {
@@ -122,12 +122,12 @@ pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
     let mut vm = match config.machine {
         MachineKind::Pc => {
             if config.kernel.is_some() {
-                easyemu_vmm::MicroVm::create_pc_kernel(config)?
+                easy_hypervisor_vmm::MicroVm::create_pc_kernel(config)?
             } else {
-                easyemu_vmm::MicroVm::create_pc(config)?
+                easy_hypervisor_vmm::MicroVm::create_pc(config)?
             }
         }
-        MachineKind::Microvm => easyemu_vmm::MicroVm::create(config)?,
+        MachineKind::Microvm => easy_hypervisor_vmm::MicroVm::create(config)?,
     };
     let input = vm.input_queue();
     let fb = vm.display_fb();
@@ -150,14 +150,14 @@ pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
     });
     if let Some(disp) = &config.display {
         if let Some(fb) = &fb {
-            let _ = easyemu_vmm::vnc::spawn_with_input(&disp.vnc, fb.clone(), input.clone());
+            let _ = easy_hypervisor_vmm::vnc::spawn_with_input(&disp.vnc, fb.clone(), input.clone());
         }
     }
     if let Some(sh) = &config.share {
-        let _ = easyemu_vmm::share::spawn(&sh.listen, std::path::PathBuf::from(&sh.dir));
+        let _ = easy_hypervisor_vmm::share::spawn(&sh.listen, std::path::PathBuf::from(&sh.dir));
     }
     if let Some(m) = &config.metrics {
-        let _ = easyemu_vmm::share::spawn(&m.listen, std::path::PathBuf::from(&config.work_dir));
+        let _ = easy_hypervisor_vmm::share::spawn(&m.listen, std::path::PathBuf::from(&config.work_dir));
     }
     std::thread::spawn(move || {
         if let Err(e) = vm.run() {
@@ -391,7 +391,7 @@ fn launch_vm(req: &serde_json::Value) -> String {
     // Replace the current VM: stop the old one, wait for its run thread to leave KVM_RUN and drop, then
     // build the new one. `request_vm_stop` stops only that guest, not the daemon.
     if current().is_some() {
-        easyemu_vmm::request_vm_stop();
+        easy_hypervisor_vmm::request_vm_stop();
         for _ in 0..50 {
             if current().is_none_or(|c| !c.running.load(Ordering::SeqCst)) {
                 break;
@@ -400,7 +400,7 @@ fn launch_vm(req: &serde_json::Value) -> String {
         }
         clear_current();
     }
-    easyemu_vmm::install_signal_handlers();
+    easy_hypervisor_vmm::install_signal_handlers();
     match spawn_vm(&config) {
         Ok(ctl) => {
             set_current(ctl);
@@ -467,7 +467,7 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
         ),
         "state" | "status" => format!("{{\"ok\":true,\"state\":{}}}", state_json(ctl)),
         "stop" | "shutdown" | "destroy" => {
-            easyemu_vmm::request_vm_stop();
+            easy_hypervisor_vmm::request_vm_stop();
             ctl.running.store(false, Ordering::SeqCst);
             // Return the daemon to the "not_started" state so the next `state` reflects no VM and a
             // subsequent `launch` starts fresh (easyvm's stop teardown frees the slot).
@@ -531,7 +531,7 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             if path.is_empty() {
                 return err("hotplug needs path");
             }
-            easyemu_vmm::request_hotplug(path);
+            easy_hypervisor_vmm::request_hotplug(path);
             // Guest-side rescan: Linux's virtio-mmio is not a hotplug bus, so the pre-declared slot-6
             // ACPI node (LNRO0005) starts with no driver and must be (re)bound after the device appears.
             // virtio-mmio binds devices in ACPI order, so the unbound node is the one without a driver —
@@ -570,15 +570,15 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             ok(&format!(",\"hotplug\":{}", json_str(path)))
         }
         "hotunplug" | "remove_disk" => {
-            easyemu_vmm::request_hotplug("");
+            easy_hypervisor_vmm::request_hotplug("");
             ok(",\"hotunplug\":true")
         }
         "pause" => {
-            easyemu_vmm::pause_vm();
+            easy_hypervisor_vmm::pause_vm();
             ok("")
         }
         "resume" => {
-            easyemu_vmm::resume_vm();
+            easy_hypervisor_vmm::resume_vm();
             ok("")
         }
         "restore" => {
@@ -589,19 +589,19 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             let Some((host, len)) = ctl.ram.clone() else {
                 return err("no RAM region to restore");
             };
-            easyemu_vmm::pause_vm();
-            easyemu_vmm::snapshot::request_load(path, (host, len));
+            easy_hypervisor_vmm::pause_vm();
+            easy_hypervisor_vmm::snapshot::request_load(path, (host, len));
             let mut waited = 0;
             loop {
-                if let Some(r) = easyemu_vmm::snapshot::take_result() {
-                    easyemu_vmm::resume_vm();
+                if let Some(r) = easy_hypervisor_vmm::snapshot::take_result() {
+                    easy_hypervisor_vmm::resume_vm();
                     return match r {
                         Ok(()) => ok(",\"restored\":true"),
                         Err(e) => err(&format!("restore: {e}")),
                     };
                 }
                 if waited >= 10000 {
-                    easyemu_vmm::resume_vm();
+                    easy_hypervisor_vmm::resume_vm();
                     return err("restore timed out");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -618,19 +618,19 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             };
             // Pause so the run loop leaves KVM_RUN; it then services request_save on its own thread
             // (which owns the vcpu). Poll for the result, then resume.
-            easyemu_vmm::pause_vm();
-            easyemu_vmm::snapshot::request_save(path, (host, len));
+            easy_hypervisor_vmm::pause_vm();
+            easy_hypervisor_vmm::snapshot::request_save(path, (host, len));
             let mut waited = 0;
             loop {
-                if let Some(r) = easyemu_vmm::snapshot::take_result() {
-                    easyemu_vmm::resume_vm();
+                if let Some(r) = easy_hypervisor_vmm::snapshot::take_result() {
+                    easy_hypervisor_vmm::resume_vm();
                     return match r {
                         Ok(()) => ok(&format!(",\"snapshot\":{}", json_str(path))),
                         Err(e) => err(&format!("snapshot: {e}")),
                     };
                 }
                 if waited >= 10000 {
-                    easyemu_vmm::resume_vm();
+                    easy_hypervisor_vmm::resume_vm();
                     return err("snapshot timed out");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -943,7 +943,7 @@ mod tests {
         assert_eq!(cfg.vcpus, 2);
         assert_eq!(cfg.smp, true, "vcpus>1 must enable SMP AP bring-up");
         assert!(
-            matches!(cfg.irqchip, easyemu_config::Irqchip::Split),
+            matches!(cfg.irqchip, easy_hypervisor_config::Irqchip::Split),
             "microvm defaults to split-irqchip (qemu parity); FreeBSD -smp 2 needs it"
         );
 
