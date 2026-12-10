@@ -1,0 +1,33 @@
+[package]
+name = "easyemu-vmm"
+description = "KVM-backed x86_64 machine: memory, vCPU threads, microvm/pc machine types."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+easyemu-config = { path = "../easyemu-config" }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+kvm-ioctls = { workspace = true }
+kvm-bindings = { workspace = true }
+vm-memory = { workspace = true }
+linux-loader = { workspace = true }
+libc = "0.2"
+acpi_tables = { workspace = true }
+virtio-queue = { workspace = true }
+vmm-sys-util = { workspace = true }
+vm-superio = { workspace = true }
+zerocopy = { workspace = true }
+prost = { workspace = true }
+io-uring = { version = "0.7.17", default-features = false }
+# ruzstd: pure-Rust zstd decoder for qcow2 compressed clusters (published disks use zstd).
+ruzstd = "0.9"
+
+[build-dependencies]
+prost-build = { workspace = true }
+
+[lints]
+workspace = true

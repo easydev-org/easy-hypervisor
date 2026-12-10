@@ -1,0 +1,73 @@
+name: dev-console
+
+# A LIVE CONSOLE INTO A RUNNING JOB, driven by ghactrl v0.0.8 (easydev-org/ghactrl/action@main).
+#
+# Canonical shape (see ghactrl action/examples/console-one.yml): the action runs the agent in the
+# FOREGROUND, so that step IS the console and blocks until the job ends / max-seconds. Everything the
+# machine needs (KVM, toolchain) is set up in the steps BEFORE it. The operator drives it with
+# `ghactrl-cli operator --job <jobname>` (every command is an async job; output by `task logs/get`).
+#
+# NO SECRETS IN THIS REPO: the action reads jobname/secret/server from the DISPATCH INPUTS; the secret is
+# minted per dispatch and single-use. The relay is a public endpoint.
+#
+# MANUAL ONLY: the action refuses any non-dispatch run and any dispatch missing jobname/secret/server.
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "runner label (exactly one runner); defaults to ubuntu-24.04"
+        required: false
+        type: string
+        default: ubuntu-24.04
+      jobname:
+        description: "console name (required by the action)"
+        required: true
+        type: string
+      secret:
+        description: "one-time secret (minted by ghactrl-cli dispatch)"
+        required: true
+        type: string
+      server:
+        description: "wss://<relay>/ws"
+        required: true
+        type: string
+      proxy-target:
+        description: "optional local service to publish, e.g. http://localhost:8080"
+        required: false
+        type: string
+
+permissions:
+  contents: write   # the console may commit+push; drop it if this repo should be read-only
+
+concurrency:
+  group: dev-console-${{ github.event.inputs.jobname }}
+  cancel-in-progress: false
+
+jobs:
+  console:
+    runs-on: ${{ inputs.os }}
+    name: ${{ inputs.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true   # so `git push` from the console works
+
+      - name: runner prerequisites (KVM + toolchain)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          echo "runner: $(uname -a)"; echo "cpus: $(nproc)"
+          ls -l /dev/kvm || { echo "::error::/dev/kvm missing on this runner"; exit 1; }
+          sudo chmod 666 /dev/kvm
+          command -v cargo || (curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal)
+          grep -q '. "$HOME/.cargo/env"' "$HOME/.bashrc" 2>/dev/null || echo '. "$HOME/.cargo/env"' >> "$HOME/.bashrc"
+          command -v protoc || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends protobuf-compiler qemu-system-x86)
+
+      - name: ghactrl console (FOREGROUND; this step IS the console until max-seconds)
+        uses: easydev-org/ghactrl/action@main
+        with:
+          release: v0.0.8
+          proxy-target: ${{ inputs.proxy-target }}
+          max-seconds: "10500"   # ends ~15 min before the 180-min job timeout

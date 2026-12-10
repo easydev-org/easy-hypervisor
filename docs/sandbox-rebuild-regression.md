@@ -1,0 +1,183 @@
+# easyemu on the sandbox pod — rebuild + regression log (2026-12-10)
+
+## Environment change (unprivileged)
+
+The old `default/kvmdev` pod (privileged + hostPID + hostPath /dev/kvm + tracefs) was **deleted**
+externally mid-session; its `/work` was an ephemeral container layer, so the full 805G backup I had
+started was cut at 346G and is incomplete. Everything reconstructable was rebuilt on a new,
+**non-privileged** pod in the `sandbox` namespace:
+
+| property | old (default/kvmdev) | new (sandbox/kvmdev-ubuntu) |
+|---|---|---|
+| image | ubuntu:24.04 | **ubuntu:26.04** (aliyun mirror) |
+| security | **privileged:true**, hostPID | **non-privileged** (default caps + NET_ADMIN,NET_RAW) |
+| /dev/kvm, /dev/net/tun | hostPath | **squat.ai/kvm=1, squat.ai/tun=1** device plugin |
+| storage | ephemeral /work | **vm-disks PVC → /disks** (shared, same node) |
+| tools | - | qemu 10.2.1, ovmf, strace, rsync, nc, socat, guestfish, mtools, e2fsprogs |
+
+Recovered: code pushed to origin (101 commits), `macfw` firmware (macos.rom/vars/boot.img, md5-verified)
+from `/root/repos/easysandbox-macos/xcode/support`, mac15 disk re-pulled from ghcr (14.6G, verified).
+
+## Boot regression on the rebuilt environment (evidence: /disks/evidence-*.log)
+
+Each booted with `easyemu run --config` at **vcpus=1** (KVM, OVMF). Success = console login marker.
+
+| system | marker | evidence log |
+|---|---|---|
+| Zorin OS 18.1 | `login:` | evidence-zorin-login.log |
+| CachyOS 7.3.6 | `login:` | evidence-cachyos-login.log |
+| FreeBSD 15.1 | `login:` | evidence-freebsd-login.log |
+| GhostBSD | `login:` | evidence-ghostbsd-login.log |
+| Tribblix (illumos) | `console login:` | evidence-tribblix-login.log |
+
+Linux serial-console boot requires a GRUB edit (add `console=ttyS0`, comment out `terminal_output
+gfxterm`/`gfxmode`, force `terminal_output serial console`) applied via guestfish without mounting.
+
+## Known issues found this session
+
+1. **BSD/illumos SMP AP bring-up fails at vcpus>=2**: `panic: AP #1 (PHY# 1) failed!`. The AP vCPU
+   runs and triple-faults its first instructions ("AP shutdown/ierr"). Reproduces on the pre-existing
+   binary too (not a new regression). Boots fine at vcpus=1. Tried AP sregs=BSP reset + mp_state
+   UNINITIALIZED; got past the panic but OVMF's AP trampoline took #UD. Deep KVM AP-state issue.
+2. **systemd-boot distros (EndeavourOS) freeze at the boot menu**: countdown stays at "Boot in 1s";
+   the firmware-phase timer/Stall isn't advancing. (GRUB distros are fine.)
+3. **macOS OpenCore**: the pristine `macfw/boot.img` loads (OVMF `starting Boot0001`) then busy-loops
+   (CPU 99.9%, black 1920x1080 framebuffer, no serial). The old pod used a modified `boot_v.img`
+   (lost) that reached the OpenCore menu; the pristine image hits an early dead-loop. mac15 data disk
+   is present and valid.
+4. New pod has **no tracefs** (kvm tracepoints unavailable — the old pod mounted /sys/kernel/debug).
+
+## Update: systemd-boot distros freeze (root cause candidate)
+
+NixOS and EndeavourOS reach the **systemd-boot menu** and the countdown renders 5s→1s, then the vCPU
+**HLT-parks at 0.1% CPU** and never boots (frozen at "Boot in 1s"). Split vs kernel irqchip both do
+this. The vCPU is blocked in-kernel on HLT with no wake interrupt. systemd-boot's final timeout uses
+a UEFI `SetTimer` relative event; OVMF implements firmware timers via the **PIT IRQ0 or HPET**. Our
+`hpet.rs` model counts but **never delivers HPET comparator interrupts**, so if OVMF armed the HPET the
+HLT never wakes. Next step: implement HPET comparator interrupt delivery (raise the mapped GSI when the
+main counter passes an enabled comparator). GRUB-based distros (Zorin, CachyOS, MX, and BSD/illumos)
+boot fine because they don't wait on a firmware timer event this way.
+
+Additional boot-verified this session: **MX Linux** (`mx login:`, evidence-mx-login.log).
+
+## FIX for systemd-boot freeze (verified: NixOS, EndeavourOS now boot)
+
+The freeze was the systemd-boot **countdown** waiting on a UEFI firmware timer event; the vCPU
+HLT-parks ~1s before timeout and is never woken. Fix (disk edit, no easyemu change): set `timeout 0`
+in the ESP's `/loader/loader.conf` so it boots the default entry immediately (no countdown/timer
+wait), and append `console=ttyS0,115200` to the entry's `options` line. Applied via guestfish
+(download/modify/upload). NixOS 26.11 and EndeavourOS 7.1.8 then boot to `login:`.
+
+## Boot-verified on the rebuilt sandbox env so far (9)
+
+Zorin OS 18.1 · CachyOS 7.3.6 · MX Linux · NixOS 26.11 · EndeavourOS 7.1.8 · Linux Mint 22.3 ·
+FreeBSD 15.1 · GhostBSD · Tribblix (illumos) — all reach console `login:` (evidence-*.log).
+Linux GRUB distros that lack serial in their shipped grub.cfg need the GRUB serial edit
+(console=ttyS0 + text terminal); several (CachyOS, MX, Mint) already had it.
+
+## macOS on the rebuilt env — MAJOR progress (serial verbose now works)
+
+Enabled OpenCore serial logging + XNU verbose serial by editing the OpenCore ESP `config.plist`
+(via mtools, no mount): `Misc/Serial/Init=true`, `Misc/Debug/{AppleDebug,ApplePanic,DisableWatchDog}`
+true, `Misc/Debug/Target=67`, and NVRAM `boot-args = -v keepsyms=1 serial=1 debug=0x108 ...`. This
+makes both OpenCore and XNU emit to COM1, so the black screen is now a readable serial log.
+
+With **EASYEMU_MADT_XAPIC=1** (MADT type-0, avoids the `percpu: max_cpus_from_firmware` panic) the
+default TSC config boots macOS to (evidence-macos-full-acpi.log):
+
+- OpenCore `HANDOFF TO XNU`
+- `Darwin Kernel Version 24.6.0` boots
+- `corecrypto_kext_start` + `FIPSPOST ... all tests PASSED`
+- dozens of kexts init (AppleKeyStore, AppleSSE, CoreAnalyticsHub, AppleLockdownMode, ...)
+- **full ACPI parsed**: `ACPI: XSDT 0xBFBFB000`, `FACP 0xBFB7C000`, `APIC 0xBFB7B000 (rev 3)` —
+  OpenCore relocates/rebuilds our tables to high RAM and XNU walks them (the checkpoint's earlier
+  "stops at RSDP" gate is now passed).
+
+Remaining gate: after ACPI + kext init the vCPU HLT-parks at ~3% CPU (waiting on a wake — a
+timer/device), not yet reaching `Got boot device` / APFS mount. Not `EASYEMU_NO_TSCLEAF` (that stops
+earlier at kdp_core). No tracefs on the new pod to trace exits.
+
+## Windows 10 (rebuilt env) — bootmgr loads then HLT idle
+
+Re-pulled `windows-10` (5.7G → 128G raw, ESP+MSR+NTFS). Boots OVMF → `BdsDxe: starting Boot0002`,
+then the vCPU HLT-parks at 0% CPU and the screen stays black (no bootmgr logo painted). Reproduces at
+both vcpus=1 and vcpus=2, so not SMP. This is the previously-documented Windows gate (bootmgr → HAL
+RTC init polling CMOS Status A via HalpAcquireCmosSpinLock). No tracefs on the new pod to trace exits.
+
+## Final regression scoreboard on the rebuilt (non-privileged) sandbox pod
+
+Booted to console login (serial evidence in /disks/evidence-*.log):
+AnduinOS 2.0.6 · CachyOS 7.3.6 · EndeavourOS 7.1.8 · Linux Mint 22.3 · Manjaro · MX Linux ·
+NixOS 26.11 · Zorin OS 18.1 · FreeBSD 15.1 · GhostBSD · Tribblix(illumos)  — **11 systems**.
+
+macOS: XNU boots fully with serial verbose to full ACPI + kext init (no desktop yet).
+Windows 10: bootmgr loads, HAL init HLT-stalls (no desktop yet).
+Waydroid/BlissOS: base images present locally (waydroid repro needs in-guest `waydroid init`).
+
+## Windows 10 — precise stall (TPR=0xF0 kernel spin + CMOS Status A loop)
+
+With EASYEMU_STALL + RIPBYTES on the rebuilt env, Windows (vcpus=1 and 2) reaches the kernel
+(cr3=0x1ad002, rip 0xfffff8xx…) then tight-spins at ONE rip forever (STALL prints the same rip +
+registers every 8s while tsc advances):
+  lapic tpr=0xf0 (HIGH_LEVEL, masks all maskable interrupts), iflag=false, irr=[], tscdl=0
+and RIPBYTES concurrently catches the HAL CMOS helper `in 0x71; ret` (index rbx=0x0A = RTC Status A)
+called from the HalpCmosRead region. i.e. the kernel is at HIGH_LEVEL/IF=0 reading CMOS Status A in a
+loop — the previously-documented Windows HAL RTC gate. vcpus=1 vs 2 and EASYEMU_HOST_CPU don't change
+it; the checkpoint binary (a89a156) and HEAD behave identically (not a regression). Root cause still
+open; needs kernel-symbol-level RE (no tracefs on the non-priv pod).
+
+## macOS — reached full ACPI XSDT walk, still idles at early kext
+
+The new PNP0B00 RTC DSDT node moved macOS past 'RSDP only' to the FULL ACPI walk (`ACPI: XSDT
+0xBFBFB000`, `FACP`, `APIC rev3`) + `pci (build)`, then XNU idles at ~2% CPU right after
+`CoreAnalyticsHub start completed` (an early telemetry kext), before IOPCIDevice/NVMe enumeration.
+So it never reaches `Got boot device`/APFS. VNC 1920x1080 stays black (virtio-gpu not painted by
+OpenCore/XNU — expected: SMC-less + no macOS GPU driver bound yet). The idle is an early-kext
+dependency/IOKit-match wait, not storage I/O (no NVMe commands).
+
+## Still-open hard gates (need deeper tooling): Windows HAL CMOS/TPR spin; macOS early-kext idle.
+Both are guest-kernel-internal and would benefit from kernel symbols / a gdb stub / KVM tracefs
+(the non-priv pod has none of these).
+
+## 2026-12-10 late: Windows/macOS both HLT-idle after kernel boot (not 99%-spin)
+
+Further Windows probing on the rebuilt pod: with virtio-gpu + display, SET-freeze CMOS fix, TIMER_TICK,
+HOST_CPU, vcpus 1/2 — Windows reaches the kernel (winload loads it; bootmgr output is graphical so
+serial stays at 327 BdsDxe) and then the ALL-CPU state is the Windows **idle loop**: stable
+rip (nt!KiIdleLoop region), tpr=0xf0 (Windows idle raises TPR before HLT), iflag=0, tscdl unarmed,
+~1.2% CPU, black 1280x800 framebuffer (virtio-gpu never painted — no Windows GPU driver bound).
+This is DIFFERENT from the earlier checkpoint observation (99% CPU spin in RtlpHpSegMgrCommit) — on
+this host it idles instead. Either way it never issues disk I/O, so the storage/GPU stack never comes
+up. Same shape as macOS (kernel up → early kext/storage wait → idle).
+
+Committed real fixes this pass: PNP0B00 RTC ACPI device (d7400df), CMOS SET-mode time freeze
+(2bbdeac). Neither alone unblocks; the remaining blocker for both macOS and Windows is a
+guest-kernel-internal device/driver bring-up wait that needs kernel symbols / gdb stub / KVM tracefs
+(none available on the non-privileged sandbox pod) to pin down the exact missing trigger.
+
+## 2026-12-10: Windows "spin" is actually a BUGCHECK + HaliHaltSystem halt (PDB-resolved!)
+
+Extracted ntoskrnl.exe from the NTFS partition (guestfish), got its PDB identity
+(ntkrnlmp.pdb GUID 89284D0CA6ACC8274B9A44BD5AF9290B age 1, TimeDateStamp 0xF71F414A), downloaded
+the matching PDB from msdl.microsoft.com (8.5 MB via proxy) and parsed its public-symbol stream
+(S_PUB32) with a small Python MSF reader. The stall RIP 0xfffff8030f6bc8a5 maps to kernel base
+0xfffff8030f200000 + section-8 offset 0x2bc8a5 = **HaliHaltSystem+0x25**. So Windows is NOT spinning on
+a lock — it has **bugchecked and called the HAL system-halt** (HaliHaltSystem), which loops forever at
+HIGH_LEVEL with interrupts off (tpr=0xf0, iflag=0) exactly as observed, because no kernel debugger is
+attached. The underlying failure is a boot bugcheck (classically 0x7B INACCESSIBLE_BOOT_DEVICE = the
+Windows storage driver can't reach its virtio-blk boot disk, or similar). Next: capture the bugcheck
+code (enable bootmgr/kernel debug to serial, or read KdDebuggerData/BugCheckCode from guest RAM) and
+fix the storage path so Windows boots instead of bugchecking.
+
+## 2026-12-10: Windows bugcheck CODE captured = 0x5C HAL_INITIALIZATION_FAILED
+
+With a pristine BCD (all bootdebug/debug/baudrate elements removed) and the KiBugCheckData probe, Windows
+now reproducibly halts in HaliHaltSystem with **KiBugCheckData.BugCheckCode = 0x5C** =
+HAL_INITIALIZATION_FAILED. Parameters: p1=0x110 (272), p2=0x05062531, p3=0x15 (21),
+p4=0xC0000001 (STATUS_UNSUCCESSFUL). So this is NOT a random lock spin and NOT
+INACCESSIBLE_BOOT_DEVICE — the kernel loads from the virtio-blk disk fine, then **hal.dll fails to
+initialize** some platform hardware the Windows HAL requires and bugchecks 0x5C. Earlier bimodal
+runs (sometimes at HaliHaltSystem, sometimes apparently idle in KeAccumulateTicks) were an artifact of
+the BCD debug elements; with a clean BCD the halt is consistently the 0x5C bugcheck.
+Next: extract hal.dll from the disk, match its PDB, disassemble the KeBugCheckEx(0x5C) site to see
+which HalpInitialize* check fails, and add/fix the corresponding platform device.

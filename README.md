@@ -1,384 +1,129 @@
-# 1. What is Cloud Hypervisor?
+# easyemu
 
-Cloud Hypervisor is an open source Virtual Machine Monitor (VMM) that runs on
-top of the [KVM](https://www.kernel.org/doc/Documentation/virtual/kvm/api.txt)
-hypervisor and the Microsoft Hypervisor (MSHV).
+A KVM-backed virtual machine monitor for **x86_64 on x86_64, Linux only** — built on the
+[rust-vmm](https://github.com/rust-vmm) ecosystem, with **desktop interaction as a first-class
+citizen**.
 
-The project focuses on running modern, _Cloud Workloads_, on specific, common,
-hardware architectures. In this case _Cloud Workloads_ refers to those that are
-run by customers inside a Cloud Service Provider. This means modern operating
-systems with most I/O handled by
-paravirtualised devices (e.g. _virtio_), no requirement for legacy devices, and
-64-bit CPUs.
+Unlike bhyve and Firecracker, which are headless, easyemu is built to *show* and *drive* a desktop:
+a `virtio-gpu` framebuffer served over noVNC, and keyboard/mouse/pointer input injected into the
+guest. It also boots the **UEFI** guests that a Linux `-kernel` microvm cannot: **Windows** (OVMF +
+q35 + TPM) and **macOS** (OpenCore + AppleSMC).
 
-Cloud Hypervisor is implemented in [Rust](https://www.rust-lang.org/) and is
-based on the [Rust VMM](https://github.com/rust-vmm) crates.
+## Status
 
-## Objectives
+The `microvm` machine **boots real guests on KVM with no firmware**: a bzImage kernel via the Linux
+64-bit boot protocol, and ELF/PVH kernels (NetBSD, FreeBSD) via the x86/HVM direct boot ABI. It
+serves a `virtio-mmio` block device, synthesizes its own ACPI (RSDP/XSDT/FADT/MADT/DSDT) for Linux
+and an Intel MP table for the non-ACPI BSD kernels, and presents a fixed **Skylake-Client-v4** CPU
+model.
 
-### High Level
+**Multi-vCPU (SMP):** 1 vCPU boots fully to `login:`. 2 vCPUs now also boot to `login:` reliably
+(virtio completions are delivered via KVM irqfd on GSI<24, the Firecracker/CH model, plus a tiny 2 ms
+BSP heartbeat so a HLT-ed vCPU re-checks due events). Measured 2-vCPU 20/20 and 1-vCPU 3/3 against the
+published `microvm-bzImage` + Debian rootfs. See `docs/architecture.md` § "SMP 已稳定".
 
-- Runs on KVM or MSHV
-- Minimal emulation
-- Low latency
-- Low memory footprint
-- Low complexity
-- High performance
-- Small attack surface
-- 64-bit support only
-- CPU, memory, PCI hotplug
-- Machine to machine migration
+## Machine configuration
 
-### Architectures
+The machine shape is described entirely in the TOML config — there are no `EASYEMU_*` environment
+variables. See `examples/net-tap.toml` for a complete file. The knobs:
 
-Cloud Hypervisor's main supported architectures are `x86-64` and `AArch64`,
-with functionality varying across these platforms. The `riscv64`
-architecture support is experimental and offers limited functionality. For
-more details and instructions, please refer to [riscv
-documentation](docs/riscv.md).
+| key | default | meaning |
+|---|---|---|
+| `acpi` | `true` | build ACPI (RSDP/XSDT/FADT/MADT/DSDT); `false` = acpi=off MP-table layout for BSD kernels |
+| `mptable` | `true` | also emit a legacy Intel MP table |
+| `pit` | `true` | in-kernel 8254 PIT (TSC calibration on the in-kernel irqchip) |
+| `irqchip` | `"kernel"` | `"kernel"` (in-kernel PIC/IOAPIC/PIT) or `"split"` (userspace PIC/IOAPIC, qemu microvm default) |
+| `smp` | `false` | bring up secondary vCPUs (APIC INIT/SIPI) |
+| `pci` | `false` | PCIe host bridge (ECAM/MCFG) |
+| `nvme` / `ahci` | `false` | NVMe / SATA controllers (imply `pci = true`) |
+| `input` | `false` | virtio-input keyboard+tablet over virtio-mmio (guest needs `CONFIG_VIRTIO_INPUT`) |
 
-### Guest OS
+`[net]` / `[share]` / `[display]` describe the TAP, host HTTP share and VNC; see `docs/network.md`.
 
-Cloud Hypervisor supports `64-bit Linux` and Windows guests, such as Windows
-Server 2025 and Windows 11. See the [Windows documentation](docs/windows.md)
-for the tested versions.
+Measured boot depth (this checkout):
 
-# 2. Getting Started
+| Guest | Kernel format | Reaches |
+|---|---|---|
+| Linux | bzImage | `Run /sbin/init`, systemd to multi-user, `serial-getty@ttyS0`, virtio-blk `vda` |
+| NetBSD 11 (MICROVM) | ELF/PVH | `mainbus0: Intel MP Specification`, `ioapic0`, `virtio0 at pv0`, `root on ld0a` |
+| FreeBSD 15 (FIRECRACKER) | ELF/PVH | `FreeBSD 15.1-RELEASE`, `kvmclock`+`TSC` timecounters, `virtio_mmio0`/`vtblk0`, mounts root, reaches **`login:`** |
 
-The following sections describe how to build and run Cloud Hypervisor.
+FreeBSD boots fully to the `login:` prompt on a UFS1 root filesystem built with
+`scripts/build-freebsd-ufs1-rootfs.sh` (Debian `makefs -o version=1`, the CI path): it mounts
+`/dev/vtbd0`, runs `/etc/rc`, and presents `FreeBSD/amd64 (easyemu-fbsd) (ttyu0) login:`. An earlier
+hand-made UFS2 test image failed only because its superblock sat at `fs_sblockloc 0x2000` instead of
+`SBLOCK_UFS2 0x10000` — a disk artifact, not a VMM issue.
 
-## Prerequisites for AArch64
+The desktop layer (virtio-gpu + VNC + input) and the `q35`/UEFI path (Windows/macOS) are next.
 
-- AArch64 servers (recommended) or development boards equipped with the GICv3
-  interrupt controller.
+## It is one static binary (no apt package, no libc dependency)
 
-## Host OS
-
-For required KVM functionality and adequate performance the minimum supported
-host kernel version is 6.8. Cloud Hypervisor supports recent Linux
-distributions that ship this kernel version or a newer one.
-
-## Use Pre-built Binaries
-
-The recommended approach to getting started with Cloud Hypervisor is by using a
-pre-built binary. Binaries are available for the [latest
-release](https://github.com/cloud-hypervisor/cloud-hypervisor/releases/latest).
-Use `cloud-hypervisor-static` for `x86-64` or `cloud-hypervisor-static-aarch64`
-for `AArch64` platform.
-
-## Packages
-
-For convenience, packages are also available targeting some popular Linux
-distributions. This is thanks to the [Open Build
-Service](https://build.opensuse.org). The [OBS
-README](https://github.com/cloud-hypervisor/obs-packaging) explains how to
-enable the repository in a supported Linux distribution and install Cloud Hypervisor
-and accompanying packages. Please report any packaging issues in the
-[obs-packaging](https://github.com/cloud-hypervisor/obs-packaging) repository.
-
-## Building from Source
-
-Please see the [instructions for building from source](docs/building.md) if you
-do not wish to use the pre-built binaries.
-
-## Booting Linux
-
-Cloud Hypervisor boots guests in one of two ways. The first is direct
-kernel boot, where a kernel image is passed to `--kernel`. The x86-64
-kernel must be built with PVH support or be a bzImage. The second is
-firmware boot, where a firmware image is passed to `--firmware` and
-brings up the guest's normal boot loader.
-
-Two firmware options are supported, and which one works best depends
-on the guest OS. [Rust Hypervisor
-Firmware](https://github.com/cloud-hypervisor/rust-hypervisor-firmware)
-is a lightweight Rust-based PVH firmware. The edk2 UEFI firmware is
-called `CLOUDHV.fd` for x86-64 and `CLOUDHV_EFI.fd` for AArch64.
-Prebuilt binaries for both are available at their respective releases
-pages, [Rust Hypervisor
-Firmware](https://github.com/cloud-hypervisor/rust-hypervisor-firmware/releases/latest)
-and [our edk2
-fork](https://github.com/cloud-hypervisor/edk2/releases/latest).
-The edk2 fork carries customizations required to boot AArch64 guests
-on cloud-hypervisor. See [docs/uefi.md](docs/uefi.md) for differences
-with upstream tianocore/edk2.
-
-### Firmware Booting
-
-Cloud Hypervisor supports booting disk images containing all needed components
-to run cloud workloads, a.k.a. cloud images.
-
-The following sample commands will download a recent Ubuntu cloud image,
-converting it into a format that Cloud Hypervisor can use and a firmware to
-boot the image with. Cloud images of other recent distributions work as well.
-
-```shell
-$ wget -O cloudimg-amd64.img \
-  https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
-$ qemu-img convert -p -f qcow2 -O raw cloudimg-amd64.img cloudimg-amd64.raw
-$ wget https://github.com/cloud-hypervisor/rust-hypervisor-firmware/releases/latest/download/hypervisor-fw
+```sh
+scripts/build-static.sh        # -> dist/easyemu  (~1.8 MiB, static-pie, stripped)
+scp dist/easyemu host:/usr/local/bin/easyemu   # copy to ANY x86_64 Linux, run it
 ```
 
-The Ubuntu cloud images do not ship with a default password so it necessary to
-use a `cloud-init` disk image to customise the image on the first boot. A basic
-`cloud-init` image is generated by this [script](scripts/create-cloud-init.sh),
-which must be run from the repository root.
-This seeds the image with a default username/password of `cloud/cloud123`. It
-is only necessary to add this disk image on the first boot. The script also
-assigns the static guest IP address `192.168.249.2` from
-`test_data/cloud-init/ubuntu/local/network-config` to the interface with the MAC
-address `12:34:56:78:90:ab`. The `--net` option below matches this MAC address
-and assigns the host side IP address `192.168.249.1`.
+`dist/easyemu` is **statically linked against musl** — a `static-pie` ELF with **zero shared-library
+dependencies** (no `libc.so.6`, no `libgcc_s`, no dynamic loader). The same file runs on Debian,
+Arch, Alpine, a distroless container, etc. There is no `.deb`/apt package and nothing to install.
 
-```shell
-$ sudo setcap cap_net_admin+ep ./cloud-hypervisor
-$ ./scripts/create-cloud-init.sh
-$ ./cloud-hypervisor \
-	--firmware ./hypervisor-fw \
-	--disk path=cloudimg-amd64.raw,image_type=raw \
-		path=/tmp/ubuntu-cloudinit.img,image_type=raw \
-	--cpus boot=4 \
-	--memory size=1024M \
-	--net "tap=,mac=12:34:56:78:90:ab,ip=192.168.249.1,mask=255.255.255.0"
+What it *does* need is **kernel** interfaces, checked at runtime with a clear error, not libraries:
+
+| needs | when | error if missing |
+|---|---|---|
+| `/dev/kvm` | always (it is a KVM VMM) | "KVM is not available (/dev/kvm missing)" |
+| `/dev/net/tun` | `[net].up = true` (a real TAP) | names `/dev/net/tun` and the fix |
+| `CAP_NET_ADMIN` | the TAP / `scripts/net-up.sh` | names `CAP_NET_ADMIN` |
+
+You also supply the guest artifacts (a kernel `bzImage`, a root disk, and for the pc machine OVMF) —
+easyemu is the VMM, not the images. The static binary is the whole program: machine model, ACPI/MP
+tables, virtio-blk/net/gpu/input, NVMe/AHCI, the built-in VNC server, the host HTTP share and the
+guest-agent client all live in it.
+
+## Reference parity
+
+easyemu follows **qemu as the reference implementation**. The rule that keeps it honest: the device
+and CPU surfaces a guest sees are a **closed, declared model**, not the host passed through, and any
+gap is either modeled or *loud* (a throttled warning), never a silent constant.
+
+What is pinned by unit tests (`cargo test`, 30 tests):
+
+- **CPU (Skylake-Client-v4)** — identity (family 6 / model 0x5e / stepping 3, 1 logical processor),
+  max basic leaf 0x16, feature masks (leaf 1/7), leaf 4 single-CPU cache topology, leaf 0x6 ARAT,
+  TSC leaves 0x15/0x16, AMD leaves zeroed, and a **host-leak guard** that zeroes any CPUID leaf above
+  the model bounds (the class of bug that leaked LA57 to FreeBSD). Leaf 0xD is passed through
+  because it must match KVM's real XSAVE area.
+- **UART (16550A)** — reset state copied value-for-value from `qemu hw/char/serial.c`
+  (IIR=0x01, LSR=0x60, MSR=0xB0, MCR=0x04, divider 0x0C), DLAB banking, FIFO/IIR, loopback MSR bit
+  math, THR=console. Replaces the old "0xFF for the whole bank" that made FreeBSD's probe spin.
+- **virtio-mmio** — magic/version(2)/device-id, `VIRTIO_F_VERSION_1`, `QueueReady=0` full queue
+  reset (spec 4.2.3.4), `STATUS=0` device reset, `INTERRUPT_ACK`.
+
+These bugs were each only discoverable by a guest that *probes* the chip (FreeBSD), which is exactly
+why the model is tested against the reference instead of "works for Linux".
+
+## Machine families
+
+| Machine | Boot | For |
+|---|---|---|
+| `microvm` | `-kernel` + virtio-MMIO | Linux desktops, minimal guests (the fast path) |
+| `q35` | OVMF (UEFI) + PCIe + ACPI | Windows, macOS (via OpenCore) |
+
+## Workspace
+
+| crate | what it is |
+|---|---|
+| `easyemu-protocol` | the `Request`/`Response`/`State` JSON contract — a drop-in for the Go daemon's `internal/protocol` |
+| `easyemu-vmm` | the KVM machine: memory, vCPU threads, `microvm`/`q35` machine types |
+| `easyemu-cli` | the daemon binary: `easyemu serve --work DIR --http :8080` |
+
+## Build
+
+```sh
+cargo build
+cargo test
 ```
 
-If access to the firmware messages or interaction with the boot loader (e.g.
-GRUB) is required then enable the serial console with `--serial tty`. It is
-independent of `virtio-console`, which is enabled by default.
+## License
 
-## Booting: `--firmware` vs `--kernel`
-
-The following scenarios are supported by Cloud Hypervisor to bootstrap a VM, i.e.,
-to load a payload/bootitem(s):
-
-- Provide firmware
-- Provide kernel \[+ cmdline\]\ [+ initrd\]
-
-Please note that our Cloud Hypervisor firmware (`hypervisor-fw`) has a Xen PVH
-boot entry, therefore it can also be booted via the `--kernel` parameter, as
-seen in some examples.
-
-### Custom Kernel and Disk Image
-
-#### Building your Kernel
-
-Cloud Hypervisor also supports direct kernel boot. For x86-64, a `vmlinux` ELF kernel (compiled with PVH support) or a regular bzImage are supported. In order to support development there is a custom branch; however provided the required options are enabled any recent kernel will suffice.
-
-To build the kernel:
-
-```shell
-# Clone the Cloud Hypervisor Linux branch
-$ git clone --depth 1 https://github.com/cloud-hypervisor/linux.git -b ch-7.2.8 linux-cloud-hypervisor
-$ pushd linux-cloud-hypervisor
-$ make ch_defconfig
-# Do native build of the x86-64 kernel
-$ KCFLAGS="-Wa,-mx86-used-note=no" make bzImage -j `nproc`
-# Do native build of the AArch64 kernel
-$ make -j `nproc`
-$ popd
-```
-
-For x86-64, the `vmlinux` kernel image will then be located at
-`linux-cloud-hypervisor/arch/x86/boot/compressed/vmlinux.bin`.
-For AArch64, the `Image` kernel image will then be located at
-`linux-cloud-hypervisor/arch/arm64/boot/Image`.
-
-#### Disk image
-
-For the disk image the same Ubuntu image as before can be used. This contains
-an `ext4` root filesystem.
-
-```shell
-# x86-64
-$ wget -O cloudimg-amd64.img \
-  https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
-$ qemu-img convert -p -f qcow2 -O raw cloudimg-amd64.img cloudimg-amd64.raw
-# AArch64
-$ wget -O cloudimg-arm64.img \
-  https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-arm64.img
-$ qemu-img convert -p -f qcow2 -O raw cloudimg-arm64.img cloudimg-arm64.raw
-```
-
-#### Booting the guest VM
-
-These sample commands boot the disk image using the custom kernel whilst also
-supplying the desired kernel command line.
-
-- x86-64
-
-```shell
-$ sudo setcap cap_net_admin+ep ./cloud-hypervisor
-$ ./scripts/create-cloud-init.sh
-$ ./cloud-hypervisor \
-	--kernel ./linux-cloud-hypervisor/arch/x86/boot/compressed/vmlinux.bin \
-	--disk path=cloudimg-amd64.raw,image_type=raw \
-		path=/tmp/ubuntu-cloudinit.img,image_type=raw \
-	--cmdline "console=hvc0 root=/dev/vda1 rw" \
-	--cpus boot=4 \
-	--memory size=1024M \
-	--net "tap=,mac=12:34:56:78:90:ab,ip=192.168.249.1,mask=255.255.255.0"
-```
-
-- AArch64
-
-```shell
-$ sudo setcap cap_net_admin+ep ./cloud-hypervisor
-$ ./scripts/create-cloud-init.sh
-$ ./cloud-hypervisor \
-	--kernel ./linux-cloud-hypervisor/arch/arm64/boot/Image \
-	--disk path=cloudimg-arm64.raw,image_type=raw \
-		path=/tmp/ubuntu-cloudinit.img,image_type=raw \
-	--cmdline "console=hvc0 root=/dev/vda1 rw" \
-	--cpus boot=4 \
-	--memory size=1024M \
-	--net "tap=,mac=12:34:56:78:90:ab,ip=192.168.249.1,mask=255.255.255.0"
-```
-
-If earlier kernel messages are required the serial console should be used instead of `virtio-console`.
-
-- x86-64
-
-```shell
-$ ./cloud-hypervisor \
-	--kernel ./linux-cloud-hypervisor/arch/x86/boot/compressed/vmlinux.bin \
-	--console off \
-	--serial tty \
-	--disk path=cloudimg-amd64.raw,image_type=raw \
-	--cmdline "console=ttyS0 root=/dev/vda1 rw" \
-	--cpus boot=4 \
-	--memory size=1024M \
-	--net "tap=,mac=12:34:56:78:90:ab,ip=192.168.249.1,mask=255.255.255.0"
-```
-
-- AArch64
-
-```shell
-$ ./cloud-hypervisor \
-	--kernel ./linux-cloud-hypervisor/arch/arm64/boot/Image \
-	--console off \
-	--serial tty \
-	--disk path=cloudimg-arm64.raw,image_type=raw \
-	--cmdline "console=ttyAMA0 root=/dev/vda1 rw" \
-	--cpus boot=4 \
-	--memory size=1024M \
-	--net "tap=,mac=12:34:56:78:90:ab,ip=192.168.249.1,mask=255.255.255.0"
-```
-
-# 3. Status
-
-Cloud Hypervisor is under active development. The following stability
-guarantees are currently made:
-
-* The API (including command line options) will not be removed or changed in a
-  breaking way without a minimum of 2 major releases notice. Where possible
-  warnings will be given about the use of deprecated functionality and the
-  deprecations will be documented in the release notes.
-
-* Point releases will be made between individual releases where there are
-  substantial bug fixes or security issues that need to be fixed. These point
-  releases will only include bug fixes.
-
-* Starting with `v54`, snapshot/restore and live migration from the previous
-  two major releases to the current release ("n-2")  is guaranteed to work,
-  excluding experimental features listed below. See
-  [Version Compatibility](docs/live_migration.md#version-compatibility) for
-  details. **Beware** that reliable usage in a **heterogeneous fleet** need the
-  use of a matching **CPU profile**, which are available since `v55`. 
-
-Currently the following items and experimental features are **not** guaranteed
-across updates because:
-
-* Devices: vfio-user, vDPA
-* Snapshot/Restore or migration: CPU profiles, postcopy.
-
-Further details can be found in the [release documentation](docs/releases.md).
-
-Firmware boot works with the cloud images of recent distributions, for example
-Ubuntu and Windows Server, see [Windows](docs/windows.md). Linux guests with
-Linux 5.18 or newer support all features that Cloud Hypervisor offers, such as
-virtio-mem on AArch64 and the VM Generation ID device, except reading the clock
-from the ACPI Time and Alarm Device, which needs Linux 7.1. Direct kernel boot
-to userspace should work with a rootfs from most distributions, although you may
-need to enable exotic filesystem types in the reference kernel configuration
-(e.g. XFS or btrfs.)
-
-## Hot Plug
-
-Cloud Hypervisor supports hotplug of CPUs, passthrough devices (VFIO),
-`virtio-{net,block,pmem,fs,vsock}` and memory resizing. This
-[document](docs/hotplug.md) details how to add devices to a running VM.
-
-## Device Model
-
-Details of the device model can be found in this
-[documentation](docs/device_model.md).
-
-## Roadmap
-
-The project roadmap is tracked through a [GitHub
-project](https://github.com/orgs/cloud-hypervisor/projects/6).
-
-# 4. Relationship with _Rust VMM_ Project
-
-In order to satisfy the design goal of having a high-performance,
-security-focused hypervisor the decision was made to use the
-[Rust](https://www.rust-lang.org/) programming language. The language's strong
-focus on memory and thread safety makes it an ideal candidate for implementing
-VMMs.
-
-Instead of implementing the VMM components from scratch, Cloud Hypervisor is
-importing the [Rust VMM](https://github.com/rust-vmm) crates, and sharing code
-and architecture together with other VMMs like e.g. Amazon's
-[Firecracker](https://firecracker-microvm.github.io/) and Google's
-[crosvm](https://chromium.googlesource.com/chromiumos/platform/crosvm/).
-
-Cloud Hypervisor embraces the _Rust VMM_ project's goals, which is to be able
-to share and re-use as many virtualization crates as possible.
-
-## Differences with Firecracker and crosvm
-
-A large part of the Cloud Hypervisor code is based on either the Firecracker or
-the crosvm project's implementations. Both of these are VMMs written in Rust
-with a focus on safety and security, like Cloud Hypervisor.
-
-The goal of the Cloud Hypervisor project differs from the aforementioned
-projects in that it aims to be a general purpose VMM for _Cloud Workloads_ and
-not limited to container/serverless or client workloads.
-
-The Cloud Hypervisor community thanks the communities of both the Firecracker
-and crosvm projects for their excellent work.
-
-# 5. Community
-
-The Cloud Hypervisor project follows the governance, and community guidelines
-described in the [Community](https://github.com/cloud-hypervisor/community)
-repository.
-
-## Contribute
-
-The project strongly believes in building a global, diverse and collaborative
-community around the Cloud Hypervisor project. Anyone who is interested in
-[contributing](CONTRIBUTING.md) to the project is welcome to participate.
-
-Contributing to a open source project like Cloud Hypervisor covers a lot more
-than just sending code. Testing, documentation, pull request
-reviews, bug reports, feature requests, project improvement suggestions, etc,
-are all equal and welcome means of contribution. See the
-[CONTRIBUTING](CONTRIBUTING.md) document for more details.
-
-## Slack
-
-Get an [invite to our Slack channel](https://join.slack.com/t/cloud-hypervisor/shared_invite/enQtNjY3MTE3MDkwNDQ4LWQ1MTA1ZDVmODkwMWQ1MTRhYzk4ZGNlN2UwNTI3ZmFlODU0OTcwOWZjMTkwZDExYWE3YjFmNzgzY2FmNDAyMjI),
- [join us on Slack](https://cloud-hypervisor.slack.com/), and [participate in our community activities](https://cloud-hypervisor.slack.com/archives/C04R5DUQVBN).
-
-## Mailing list
-
-Please report bugs using the [GitHub issue
-tracker](https://github.com/cloud-hypervisor/cloud-hypervisor/issues) but for
-broader community discussions you may use our [mailing
-list](https://lists.cloudhypervisor.org/g/dev/).
-
-## Security issues
-
-Please report security issues as described in [SECURITY.md](SECURITY.md).
-Do not file a public issue for them.
+Apache-2.0.
