@@ -184,20 +184,22 @@ pub(crate) fn apply_cpu_model_n(
             }
             0x15 => {
                 have_tsc_leaf = true;
-                // TSC/crystal ratio: TSC_MHz = crystal_MHz * EBX / EAX. Report the vCPU's REAL TSC
-                // frequency (tsc_khz) when known, because in split-irqchip there is no in-kernel PIT to
-                // calibrate against, so the guest derives its TSC rate from THIS leaf. A wrong value
-                // makes every TSC-deadline arm late and the idle vCPU never wakes. With crystal=1 MHz,
-                // EAX=1, EBX=tsc_khz/1000 (= TSC MHz). Fall back to the old 24/2/192 (2304 MHz).
+                // TSC/crystal ratio: TSC_Hz = ECX * EBX / EAX, where ECX is the crystal clock in **Hz**
+                // (CPUID.15H ECX is Hertz per Intel SDM — NOT MHz). Report the vCPU's REAL TSC frequency
+                // (tsc_khz) when known: in split-irqchip there is no in-kernel PIT to calibrate against, so
+                // the guest derives its TSC rate from THIS leaf, and a wrong value makes every TSC-deadline
+                // arm late so the idle vCPU never wakes. MEASURED: with ECX=1 (MHz) DragonFly computed
+                // TSC = 1*2294/1 = 2294 Hz and stalled ("hardclock missed > 1 sec"); ECX must be 1_000_000
+                // Hz so TSC = 1e6 * (tsc_khz/1000) = tsc_khz*1000 Hz, i.e. the true rate.
                 if tsc_khz > 0 {
                     e.eax = 1; // denominator
-                    e.ebx = tsc_khz / 1000; // numerator: crystal(1MHz) * ebx = TSC MHz
-                    e.ecx = 1; // crystal MHz
+                    e.ebx = tsc_khz / 1000; // numerator: 1e6 Hz * (tsc_khz/1e3) = tsc_khz*1e3 Hz
+                    e.ecx = 1_000_000; // crystal clock in Hz (1 MHz)
                     e.edx = 0;
                 } else {
                     e.eax = 2; // denominator
-                    e.ebx = 192; // numerator -> 24MHz * 192/2 = 2304 MHz
-                    e.ecx = 24; // nominal crystal MHz
+                    e.ebx = 192; // numerator -> 24e6 * 192/2 = 2.304e9 Hz = 2304 MHz
+                    e.ecx = 24_000_000; // nominal crystal clock in Hz (24 MHz)
                     e.edx = 0;
                 }
             }
