@@ -267,6 +267,10 @@ impl PciDevice for VirtioPciNet {
         }
         (assert, deassert)
     }
+
+    fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {
+        self.core.pump_forwarder(mem)
+    }
 }
 
 #[cfg(test)]

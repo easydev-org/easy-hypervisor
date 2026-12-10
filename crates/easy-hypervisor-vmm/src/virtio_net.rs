@@ -80,6 +80,10 @@ pub(crate) const QUEUE_MAX: u32 = virtio_ring::QUEUE_MAX as u32;
 const NET_HDR_LEN: usize = 12;
 /// Default MAC (locally administered), matching the shape qemu gives a microvm NIC.
 const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x56, 0x4d, 0x01];
+/// The virtual gateway (10.0.2.2) MAC — MUST differ from the NIC/guest MAC, else the guest drops
+/// ARP replies that appear to come from itself and never resolves the gateway (slirp uses a distinct
+/// gateway MAC too).
+const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
 
 // qemu's slirp default network: guest 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3. Serving DHCP on
 // these addresses makes systemd-networkd (default DHCP=yes) bring enp0s5 up, so
@@ -166,7 +170,7 @@ impl VirtioNetMmio {
     /// guest only reads it at probe time.
     /// The NIC MAC (for the TCP forwarder's synthesized Ethernet headers).
     pub fn mac_for_forwarder(&self) -> [u8; 6] {
-        self.mac
+        GATEWAY_MAC
     }
 
     pub fn set_mac(&mut self, mac: [u8; 6]) {
@@ -341,6 +345,13 @@ impl VirtioNetMmio {
                 }
             }
             if !frame.is_empty() {
+                {
+                    let et = if frame.len()>=14 { u16::from_be_bytes([frame[12],frame[13]]) } else {0};
+                    let pr = if et==0x0800 && frame.len()>=24 { frame[14+9] } else {0};
+                    let dp = if et==0x0800 && pr==6 && frame.len()>=38 { let ihl=((frame[14]&0xf) as usize)*4; if frame.len()>=14+ihl+4 { u16::from_be_bytes([frame[14+ihl+2],frame[14+ihl+3]]) } else {0} } else {0};
+                    let atpa = if et==0x0806 && frame.len()>=42 { format!("{}.{}.{}.{}",frame[38],frame[39],frame[40],frame[41]) } else {String::new()};
+                    tracing::info!(len=frame.len(), et=format!("{:#x}",et), proto=pr, dport=dp, arp_tpa=%atpa, "TXFRAME");
+                }
                 crate::metrics::global()
                     .net_tx_frames
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -424,7 +435,7 @@ impl VirtioNetMmio {
         }
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
         match ethertype {
-            0x0806 => self.arp_reply(frame),  // ARP
+            0x0806 => { let r = self.arp_reply(frame); if let Some(ref rep) = r { tracing::info!(req=%frame.iter().take(42).map(|b|format!("{:02x}",b)).collect::<String>(), rep=%rep.iter().take(42).map(|b|format!("{:02x}",b)).collect::<String>(), "ARPRESP"); } r }
             0x0800 => self.ipv4_reply(frame), // IPv4 (DHCP)
             _ => None,
         }
@@ -463,7 +474,7 @@ impl VirtioNetMmio {
         }
         let mut r = vec![0u8; 42];
         r[0..6].copy_from_slice(sha); // dst = requester MAC
-        r[6..12].copy_from_slice(&self.mac); // src = our MAC
+        r[6..12].copy_from_slice(&GATEWAY_MAC); // src = GATEWAY MAC (distinct from guest)
         r[12] = 0x08;
         r[13] = 0x06; // ARP
         r[14..16].copy_from_slice(&1u16.to_be_bytes()); // htype Ethernet
@@ -471,7 +482,7 @@ impl VirtioNetMmio {
         r[18] = 6;
         r[19] = 4; // hlen, plen
         r[20..22].copy_from_slice(&2u16.to_be_bytes()); // opcode 2 = reply
-        r[22..28].copy_from_slice(&self.mac); // SHA = our MAC
+        r[22..28].copy_from_slice(&GATEWAY_MAC); // SHA = gateway MAC
         r[28..32].copy_from_slice(&tpa); // SPA = the address asked about
         r[32..38].copy_from_slice(sha); // THA = requester MAC
         r[38..42].copy_from_slice(&spa); // TPA = requester IP
@@ -607,6 +618,8 @@ impl VirtioNetMmio {
         // `break`-ed on the extras — silently destroying them so the guest never got them back and RX
         // stalled after the first few packets. `drain_limited` leaves the surplus buffers in the ring.
         let limit = self.rx_pending.len();
+        let before = self.rx_pending.len();
+        let mut delivered = 0u32;
         let _ = ring.drain_limited(mem, limit, |_head, chain| {
             let Some(frame) = self.rx_pending.pop_front() else {
                 return None;
@@ -643,15 +656,35 @@ impl VirtioNetMmio {
                     break;
                 }
             }
+            delivered += 1;
             Some(written)
         });
         self.queues[0] = ring;
+        tracing::info!(pending_before=before, delivered, still_pending=self.rx_pending.len(), "PROC_RX");
         self.raise_interrupt();
     }
 
     /// Pull frames the tap reader thread has received into the guest RX queue and deliver them.
     /// Called from the run loop's `drive_irq_lines` (which also wakes a HLT-parked vCPU). Returns true
     /// if any frame was queued for delivery (so the caller raises the net IRQ line / MSI).
+    /// Drain the TCP forwarder's host->guest buffers into the guest RX queue and deliver. Called
+    /// periodically by the run loop so a reply from the host service reaches an idle guest even when it
+    /// isn't transmitting. Returns true if any frame was queued.
+    pub fn pump_forwarder(&mut self, mem: &GuestMemoryMmap) -> bool {
+        let frames = match self.forwarder.as_mut() {
+            Some(f) => f.pump(),
+            None => return false,
+        };
+        if frames.is_empty() {
+            return false;
+        }
+        for f in frames {
+            self.rx_pending.push_back(f);
+        }
+        self.process_rx(mem);
+        true
+    }
+
     pub fn pump_tap_rx(&mut self, mem: &GuestMemoryMmap) -> bool {
         let inbox = match self.rx_inbox.as_ref() {
             Some(i) => i.clone(),

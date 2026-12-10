@@ -249,6 +249,12 @@ pub trait PciDevice: Send {
     }
     /// If the device has a pending MSI to deliver (address, data), return and clear it. The run loop
     /// calls `Kvm::signal_msi` with it. Used by the NVMe controller, which needs a real interrupt.
+    /// Periodic device poll for devices that do background work (e.g. virtio-net's slirp TCP
+    /// forwarder draining host->guest data). Default: nothing. Returns true if it queued RX frames.
+    fn poll_net(&mut self, _mem: &crate::GuestMem) -> bool {
+        false
+    }
+
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         None
     }

@@ -44,6 +44,8 @@ struct Conn {
     guest_window: u16,
     /// Four-tuple key back to this connection.
     guest_port: u16,
+    /// The guest NIC MAC (learned from the SYN's ethernet src) — dst for frames we send to the guest.
+    guest_mac: [u8; 6],
 }
 
 /// The forwarder: owns live connections keyed by (guest_ip,guest_port → 10.0.2.2:host_port).
@@ -131,6 +133,7 @@ impl TcpForwarder {
         let window = u16::from_be_bytes([tcp[14], tcp[15]]);
         let payload: &[u8] = if tcp.len() > data_off { &tcp[data_off..] } else { &[] };
 
+        let guest_mac: [u8;6] = [frame[6],frame[7],frame[8],frame[9],frame[10],frame[11]];
         let syn = flags & 0x02 != 0;
         let fin = flags & 0x01 != 0;
         let rst = flags & 0x04 != 0;
@@ -180,6 +183,7 @@ impl TcpForwarder {
                         to_guest,
                         guest_window: window.max(1024),
                         guest_port: sport,
+                        guest_mac,
                     };
                     // Emit SYN-ACK.
                     let f = Self::build_tcp_static(self.host_port, self.mac, &conn, my_isn, seq.wrapping_add(1), 0x12, &[]); // SYN|ACK
@@ -198,6 +202,7 @@ impl TcpForwarder {
                         to_guest: Arc::new(Mutex::new(Vec::new())),
                         guest_window: 1024,
                         guest_port: sport,
+                        guest_mac,
                     };
                     let f = Self::build_tcp_static(self.host_port, self.mac, &conn, 0, seq.wrapping_add(1), 0x14, &[]); // RST|ACK
                     out.frames.push(f);
@@ -247,7 +252,7 @@ impl TcpForwarder {
         let mut f = vec![0u8; 14 + 20 + 20 + payload.len()];
         // Ethernet: dst = guest MAC is unknown here; use broadcast (device will retarget to the guest MAC
         // via its slirp responder conventions). src = our MAC.
-        f[0..6].copy_from_slice(&[0xff; 6]);
+        f[0..6].copy_from_slice(&c.guest_mac);
         f[6..12].copy_from_slice(&mac);
         f[12] = 0x08;
         f[13] = 0x00;
@@ -285,5 +290,28 @@ impl TcpForwarder {
         let ck = Self::checksum(&pseudo);
         f[34 + 16..34 + 18].copy_from_slice(&ck.to_be_bytes());
         f
+    }
+}
+
+impl TcpForwarder {
+    /// Drain every live connection's host->guest buffer and synthesize data frames to deliver to the
+    /// guest. Called periodically from the run loop (the guest may be idle waiting for a reply, so we
+    /// can't wait for the next guest TX to flush). Returns Ethernet frames to enqueue on RX.
+    pub fn pump(&mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let host_port = self.host_port;
+        let mac = self.mac;
+        for (_port, conn) in self.conns.iter_mut() {
+            let pending: Vec<u8> = {
+                let mut tg = conn.to_guest.lock().unwrap_or_else(|e| e.into_inner());
+                tg.drain(..).collect()
+            };
+            if !pending.is_empty() {
+                let seq = conn.my_seq.next_seq;
+                conn.my_seq.next_seq = seq.wrapping_add(pending.len() as u32);
+                out.push(Self::build_tcp_static(host_port, mac, conn, seq, conn.peer.next_seq, 0x18, &pending));
+            }
+        }
+        out
     }
 }

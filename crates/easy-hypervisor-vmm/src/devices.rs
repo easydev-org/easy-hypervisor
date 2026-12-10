@@ -329,6 +329,16 @@ impl Devices {
                 }
             }
         }
+        // Pump the PCI virtio-net's slirp TCP forwarder (pc machine): deliver host->guest data even
+        // when the guest is idle, so the reverse agent's replies reach it.
+        if let Some(br) = self.pci.as_mut() {
+            let mem = ctx.memory.clone();
+            for slot in br.slots.iter_mut() {
+                if slot.dev_obj.poll_net(&mem) {
+                    // frame queued; the PCI MSI/INTx path raises the IRQ via drain_pci_msi.
+                }
+            }
+        }
         // Drain VNC input events into the virtio-input devices and deliver them to the guest.
         if self.input_kbd.is_some() || self.input_tab.is_some() {
             let evs: Vec<virtio_input::InputEvent> = {
