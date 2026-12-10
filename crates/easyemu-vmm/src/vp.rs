@@ -105,26 +105,70 @@ where
     F: FnMut(&mut V, &crate::hv::OwnedExit),
     D: FnMut(&mut V, crate::hv::OwnedExit) -> (Dispatch, Option<ServicedRead>),
 {
+    run_vp_owned_with(vcpu, |_v| Dispatch::Continue, on_exit, dispatch)
+}
+
+/// [`run_vp_owned`] with a `before_run(&mut V)` hook called at the top of each iteration (before the
+/// next `run()`), used by the BSP loop for pause/snapshot/timer-publication and top-of-loop IRQ drive.
+/// `before_run` returns [`Dispatch::Stop`] to end the loop (shutdown/pause requested).
+pub fn run_vp_owned_with<V, B, F, D>(
+    vcpu: &mut V,
+    mut before_run: B,
+    mut on_exit: F,
+    mut dispatch: D,
+) -> VpExit
+where
+    V: Vcpu,
+    B: FnMut(&mut V) -> Dispatch,
+    F: FnMut(&mut V, &crate::hv::OwnedExit),
+    D: FnMut(&mut V, crate::hv::OwnedExit) -> (Dispatch, Option<ServicedRead>),
+{
+    run_vp_hooked(vcpu, before_run, |_v| {}, on_exit, dispatch)
+}
+
+/// Full-featured generic loop: `before_run` (may stop), `on_interrupt` (called when `run` was
+/// signal-interrupted, before re-entering — used by the BSP STALL dump), `on_exit` (per-exit observe),
+/// and `dispatch` (service + optional read write-back).
+pub fn run_vp_hooked<V, B, I, F, D>(
+    vcpu: &mut V,
+    mut before_run: B,
+    mut on_interrupt: I,
+    mut on_exit: F,
+    mut dispatch: D,
+) -> VpExit
+where
+    V: Vcpu,
+    B: FnMut(&mut V) -> Dispatch,
+    I: FnMut(&mut V),
+    F: FnMut(&mut V, &crate::hv::OwnedExit),
+    D: FnMut(&mut V, crate::hv::OwnedExit) -> (Dispatch, Option<ServicedRead>),
+{
     use crate::hv::OwnedExit;
     loop {
+        if let Dispatch::Stop = before_run(vcpu) {
+            return VpExit::Shutdown;
+        }
         let ex = match vcpu.run_owned() {
             Ok(ex) => ex,
             Err(HvError::NotReady) => {
                 std::thread::sleep(std::time::Duration::from_micros(200));
                 continue;
             }
-            Err(HvError::Interrupted) => continue,
+            Err(HvError::Interrupted) => {
+                on_interrupt(vcpu);
+                continue;
+            }
             Err(HvError::Unavailable(msg)) => {
-                tracing::warn!(%msg, "run_vp_owned: backend unavailable");
+                tracing::warn!(%msg, "run_vp: backend unavailable");
                 return VpExit::Failed;
             }
             Err(HvError::Backend(msg)) => {
-                tracing::warn!(%msg, "run_vp_owned: backend error");
+                tracing::warn!(%msg, "run_vp: backend error");
                 return VpExit::Failed;
             }
         };
         on_exit(vcpu, &ex);
-        let stop_now = matches!(ex, OwnedExit::Shutdown);
+        let stop_now = matches!(ex, OwnedExit::Shutdown | OwnedExit::InternalError);
         let (d, serviced) = dispatch(vcpu, ex);
         if let Some(sr) = serviced {
             vcpu.commit_read(&sr.data);
