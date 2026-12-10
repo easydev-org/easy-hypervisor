@@ -652,11 +652,11 @@ impl MicroVm {
         let bsp_devices2 = self.devices.clone();
         let bsp_ctx2 = self.ctx.clone();
         let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu);
-        let _ = crate::vp::run_vp_with(
+        let _ = exec::block_on(crate::vp::run_vp_async_borrowed(
             &mut bsp_hv,
             // before_run: cooperative yield, stop, pause + snapshot, top-of-loop IRQ drive, timer publish.
             move |v| {
-                exec::block_on(bsp_yield.maybe_yield());
+                let _ = bsp_yield.take(); // cooperative yield (async loop already yields via yield_now)
                 if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
                     || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
                 {
@@ -742,7 +742,7 @@ impl MicroVm {
                     .drive_irq_lines(&bsp_ctx2);
                 crate::vp::dispatch_from_action(action)
             },
-        );
+        ));
         Ok(())
     }
 }

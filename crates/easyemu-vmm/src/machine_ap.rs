@@ -212,7 +212,7 @@ impl MicroVm {
                     let mut ap_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(ap_vcpu);
                     let devs = devs_ap.clone();
                     let ctx = ctx_ap.clone();
-                    let _ = crate::vp::run_vp_with(
+                    let _ = exec::block_on(crate::vp::run_vp_async_borrowed(
                         &mut ap_hv,
                         |_v| crate::vp::Dispatch::Continue,
                         || {},
@@ -229,7 +229,7 @@ impl MicroVm {
                                 .drive_irq_lines(&ctx);
                             crate::vp::dispatch_from_action(action)
                         },
-                    );
+                    ));
                 });
                 tracing::info!(ap, "AP vCPU thread started");
             }

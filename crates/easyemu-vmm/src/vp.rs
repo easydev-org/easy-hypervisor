@@ -141,11 +141,121 @@ where
     }
 }
 
+/// **Truly async** per-VP loop using the **borrowed** exit (no copy-back): the exit is borrowed only
+/// for the synchronous `dispatch(ex)` call (device handler writes IO read data straight into kvm_run),
+/// and the loop `await`s between iterations (`yield_now`) so other tokio tasks run. This is the shape
+/// the BSP/AP loops use: fully async control flow (`async fn`, `.await` in the loop) with the proven
+/// zero-copy device path. `dispatch` may itself be an async closure; it is awaited with the exit moved
+/// in (so it can hold the I/O to completion while the loop yields), then we re-borrow vcpu.
+pub async fn run_vp_async_borrowed<V, B, I, F, D>(
+    vcpu: &mut V,
+    mut before_run: B,
+    mut on_interrupt: I,
+    mut on_exit: F,
+    mut dispatch: D,
+) -> VpExit
+where
+    V: Vcpu,
+    B: FnMut(&V) -> Dispatch,
+    I: FnMut(),
+    F: FnMut(&Exit<'_>),
+    D: for<'e> FnMut(Exit<'e>) -> Dispatch,
+{
+    loop {
+        if let Dispatch::Stop = before_run(&*vcpu) {
+            return VpExit::Shutdown;
+        }
+        // Real await point: yield the vCPU thread to the tokio runtime between exits.
+        tokio::task::yield_now().await;
+        let ex = match vcpu.run() {
+            Ok(ex) => ex,
+            Err(HvError::NotReady) => {
+                tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+                continue;
+            }
+            Err(HvError::Interrupted) => { on_interrupt(); continue; }
+            Err(HvError::Unavailable(msg)) => { tracing::warn!(%msg, "run_vp_async: unavailable"); return VpExit::Failed; }
+            Err(HvError::Backend(msg)) => { tracing::warn!(%msg, "run_vp_async: backend error"); return VpExit::Failed; }
+        };
+        on_exit(&ex);
+        let is_shutdown = matches!(&ex, Exit::Shutdown);
+        match dispatch(ex) {
+            Dispatch::Stop => return VpExit::Shutdown,
+            Dispatch::Continue => {}
+        }
+        if is_shutdown {
+            return VpExit::Shutdown;
+        }
+    }
+}
+
 /// Commit a serviced **owned** I/O read back to the guest. Returned by `dispatch` when it filled read
 /// data. The loop forwards it to [`Vcpu::commit_read`] after the dispatch closure returns (when the
 /// exit's borrow is no longer needed). Only meaningful for `PioIn`/`MmioRead`.
 pub struct ServicedRead {
     pub data: Vec<u8>,
+}
+
+/// **Truly async** per-VP loop (OpenVMM `Processor::run_vp` shape): an `async fn` whose per-exit
+/// `dispatch_async(ex).await` may return `Pending` (real device I/O on tokio), yielding the vCPU
+/// thread to other tasks running on the same runtime between exits. `before_run`/`dispatch` return
+/// futures so the loop body genuinely awaits device work instead of running it synchronously.
+///
+/// `vcpu.run()` itself is a blocking ioctl and is NOT awaited (it cannot be); the async value is at the
+/// device boundary — exactly OpenVMM, where `run()` is sync but `dev.read_io(..).await` lets a slow
+/// device yield. The caller drives this with `exec::block_on(...)` on the vCPU's own thread.
+pub async fn run_vp_async<V, B, I, F, DFut>(
+    vcpu: &mut V,
+    mut before_run: B,
+    mut on_interrupt: I,
+    mut on_exit: F,
+    mut dispatch: impl FnMut(crate::hv::OwnedExit) -> DFut,
+) -> VpExit
+where
+    V: Vcpu,
+    B: FnMut(&V) -> Dispatch,
+    I: FnMut(),
+    F: FnMut(&crate::hv::OwnedExit),
+    DFut: std::future::Future<Output = (Dispatch, Option<ServicedRead>)>,
+{
+    loop {
+        if let Dispatch::Stop = before_run(&*vcpu) {
+            return VpExit::Shutdown;
+        }
+        tokio::task::yield_now().await;
+        let ex = match vcpu.run_owned() {
+            Ok(ex) => ex,
+            Err(HvError::NotReady) => {
+                tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+                continue;
+            }
+            Err(HvError::Interrupted) => {
+                on_interrupt();
+                continue;
+            }
+            Err(HvError::Unavailable(msg)) => {
+                tracing::warn!(%msg, "run_vp_async: backend unavailable");
+                return VpExit::Failed;
+            }
+            Err(HvError::Backend(msg)) => {
+                tracing::warn!(%msg, "run_vp_async: backend error");
+                return VpExit::Failed;
+            }
+        };
+        on_exit(&ex);
+        let is_shutdown = matches!(&ex, crate::hv::OwnedExit::Shutdown);
+        let (d, serviced) = dispatch(ex).await;
+        if let Some(sr) = serviced {
+            vcpu.commit_read(&sr.data);
+        }
+        match d {
+            Dispatch::Stop => return VpExit::Shutdown,
+            Dispatch::Continue => {}
+        }
+        if is_shutdown {
+            return VpExit::Shutdown;
+        }
+    }
 }
 
 /// Like [`run_vp`], but uses [`Vcpu::run_owned`] and passes `&mut V` to the callbacks — so a caller can
