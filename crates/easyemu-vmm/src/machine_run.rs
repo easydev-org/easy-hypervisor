@@ -484,73 +484,57 @@ impl MicroVm {
             let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
             if efd >= 0 {
                 let _ = WAKE_FD.set(efd);
-                // SAFETY: epoll_create1 takes only a flags word and returns a new fd (or -1).
-                let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-                if ep >= 0 {
-                    let mut ev = libc::epoll_event {
-                        events: libc::EPOLLIN as u32,
-                        u64: efd as u64,
-                    };
-                    // SAFETY: registering `efd` on the epoll fd; `ev` is a valid event on the stack.
-                    unsafe {
-                        libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, efd, &mut ev);
-                    }
-                    // Register the virtio-blk io_uring COMPLETION eventfd too: a finished read/write
-                    // wakes this thread so it kicks the vCPU out of KVM_RUN and `poll()` posts the used
-                    // entry + IRQ. Without this an I/O-bound guest parked in HLT would wait for its
-                    // timer tick instead of waking the instant its I/O completed.
-                    let blk_fd = {
-                        let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-                        d.blk.as_mut().and_then(|b| {
-                            b.init_async();
-                            b.wake_fd()
-                        })
-                    };
-                    if let Some(bfd) = blk_fd {
-                        let mut bev = libc::epoll_event {
-                            events: libc::EPOLLIN as u32,
-                            u64: bfd as u64,
+                // Tokio reactor: one task awaits readiness on the wake eventfd AND the virtio-blk
+                // completion eventfd (registered with io_uring) via tokio::io::unix::AsyncFd, then
+                // kicks the BSP out of KVM_RUN. Replaces the hand-written epoll loop with tokio; the
+                // wake is still a signal because KVM_RUN is a blocking ioctl on the vCPU thread.
+                let blk_fd = {
+                    let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                    d.blk.as_mut().and_then(|b| {
+                        b.init_async();
+                        b.wake_fd()
+                    })
+                };
+                let wake_efd = efd;
+                std::thread::Builder::new()
+                    .name("easyemu-reactor".into())
+                    .spawn(move || {
+                        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                            Ok(r) => r,
+                            Err(_) => return,
                         };
-                        // SAFETY: registering the blk completion eventfd on the same epoll fd.
-                        unsafe {
-                            libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, bfd, &mut bev);
-                        }
-                    }
-                    std::thread::spawn(move || {
-                        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
-                        loop {
-                            // Block indefinitely until a producer notifies; no CPU while idle.
-                            // SAFETY: `events` is an 8-element array on the stack; epoll_wait writes at
-                            // most that many events and blocks for -1 ms (forever).
-                            let n = unsafe { libc::epoll_wait(ep, events.as_mut_ptr(), 8, -1) };
-                            if n <= 0 {
-                                continue;
-                            }
-                            // Drain EVERY fd that fired (wake eventfd and/or blk completion eventfd).
-                            // Eventfds are level-triggered on epoll, so a retained counter keeps firing:
-                            // read each one back to zero.
-                            for evf in events.iter().take(n as usize) {
-                                let fd = evf.u64 as libc::c_int;
-                                let mut buf = [0u8; 8];
-                                // SAFETY: `buf` is 8 bytes and `fd` is a registered eventfd.
-                                unsafe {
-                                    libc::read(fd, buf.as_mut_ptr() as *mut _, 8);
+                        rt.block_on(async move {
+                            use tokio::io::unix::AsyncFd;
+                            // SAFETY: wake_efd is our eventfd (valid for the process lifetime).
+                            let wfile = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(wake_efd) };
+                            let wafd = match AsyncFd::new(wfile) { Ok(a) => a, Err(_) => return };
+                            let bafd = blk_fd.and_then(|fd| {
+                                // SAFETY: blk_fd is the io_uring completion eventfd (process lifetime).
+                                let f = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
+                                AsyncFd::new(f).ok()
+                            });
+                            loop {
+                                if let Some(b) = &bafd {
+                                    tokio::select! {
+                                        r = wafd.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
+                                        r = b.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
+                                    }
+                                } else {
+                                    let _ = wafd.readable().await.map(|mut g| g.clear_ready());
+                                }
+                                let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+                                if t != 0 {
+                                    // SAFETY: t is the BSP pthread_t; signal only.
+                                    unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
                                 }
                             }
-                            let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
-                            if t != 0 {
-                                // SAFETY: `t` is a pthread_t from BSP_TID (pthread_self); pthread_kill only signals it.
-                                unsafe {
-                                    libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
-                                }
-                            }
-                        }
-                    });
-                }
-            }
+                        });
+                    })
+                    .ok();
             // Keep the input queue handle alive for the VNC path (VNC calls `notify_wake` after pushing;
             // we also expose the queue itself). No polling thread — the epoll thread above handles wake.
             let _ = &self.devices;
+        }
         }
         // = HOST TIMER THREAD (qemu/CH-parity): a dedicated thread delivers the guest's LAPIC-timer
         // interrupt to an idle (HLT) vCPU. WHY A THREAD: when the guest goes tickless the vCPU parks

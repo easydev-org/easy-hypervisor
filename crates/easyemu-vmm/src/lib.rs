@@ -22,7 +22,6 @@ pub mod cpuio;
 pub mod exec;
 pub mod hv;
 pub mod hv_kvm;
-pub mod runtime;
 pub mod vp;
 pub mod ahci;
 pub mod cmos;
