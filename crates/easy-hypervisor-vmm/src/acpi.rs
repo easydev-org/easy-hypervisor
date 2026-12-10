@@ -377,10 +377,13 @@ pub fn build_with_pci(
     // listed in the XSDT.
     let hpet_present = pm_tmr.is_some() && std::env::var_os("EASYEMU_NO_HPET").is_none();
     let hpet_tbl: Option<Vec<u8>> = if hpet_present {
-        // struct acpi_hpet: 4 reserved bytes + event_timer_block_id (u32) + base_address GAS (12
-        // bytes: space_id=0 (memory), bit_width=0, bit_offset=0, access_size=0, address u64).
+        // struct acpi_hpet (ACPI spec, and Linux's struct acpi_hpet): the header is followed DIRECTLY
+        // by event_timer_block_id (u32) then the base_address GAS (12 bytes:
+        // space_id, bit_width, bit_offset, access_size, address u64). MEASURED (OpenBSD): an earlier
+        // version emitted a spurious 4-byte "reserved" word BEFORE timer_block_id, which shifted the
+        // GAS by 4 bytes so OpenBSD parsed the HPET base as 0xfed00000<<32 = 0xfed0000000000000 and
+        // panicked ("extent_do_alloc_region: region lies outside extent"). There is NO reserved word.
         let mut body = Vec::new();
-        body.extend_from_slice(&0u32.to_le_bytes()); // reserved (block id low)
         body.extend_from_slice(&0x8086_A201u32.to_le_bytes()); // event_timer_block_id (qemu value)
         body.push(0); // GAS space id = system memory
         body.push(0); // bit width

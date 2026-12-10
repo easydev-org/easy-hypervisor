@@ -573,3 +573,28 @@ mod rtc_probe_test {
         assert!(found, "DSDT must contain PNP0B00 RTC node");
     }
 }
+
+#[cfg(test)]
+mod pc_dump {
+    use super::*;
+    #[test]
+    fn dump_pc_dsdt() {
+        let pci_irqs: [(u8, u8, u32); 5] = [(2,0,24),(3,0,25),(4,0,26),(5,0,27),(6,0,28)];
+        let a = build_with_pci(
+            1, 24, &[],
+            Some(Ecam { base: 0xB000_0000, bus_end: 0xff }),
+            Some(0x608), &pci_irqs, false,
+        );
+        let t = &a.tables;
+        let mut off = 0;
+        while off + 36 <= t.len() {
+            let sig = &t[off..off+4];
+            let len = u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
+            if sig == b"DSDT" {
+                std::fs::write("/tmp/pc-dsdt.aml", &t[off..off+len]).unwrap();
+                eprintln!("wrote /tmp/pc-dsdt.aml len={}", len);
+            }
+            off += len;
+        }
+    }
+}
