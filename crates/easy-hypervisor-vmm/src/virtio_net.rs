@@ -299,13 +299,12 @@ impl VirtioNetMmio {
                     // be dropped — ARP/IPv6-ND still worked, which masked the cause.)
                     base
                 } else {
-                    // LOOPBACK (slirp-like): the in-process responder parses raw frames and never needs
-                    // real checksums, and the guest with no real link benefits from the same features
-                    // qemu's user-mode net advertises.
-                    base | (1u32 << NET_F_CSUM)
-                        | (1u32 << NET_F_HOST_TSO4)
-                        | (1u32 << NET_F_HOST_TSO6)
-                        | (1u32 << NET_F_HOST_ECN)
+                    // LOOPBACK (slirp-like): advertise ONLY MAC+STATUS (+VERSION_1 in sel 1). MEASURED:
+                    // advertising CSUM/TSO/ECN here makes NetBSD's vioif reject the device ("interface
+                    // not found"); FreeBSD/Linux tolerate them, but a minimal feature set is accepted by
+                    // every driver and the in-process responder parses raw frames anyway (no csum/GSO
+                    // offload needed).
+                    base
                 }
             }
             1 => 1, // VIRTIO_F_VERSION_1
@@ -468,8 +467,10 @@ impl VirtioNetMmio {
                 "NET ARP"
             );
         }
-        // Reply for any 10.0.2.x address the guest asks about (gateway, dns, etc).
-        if tpa[0..3] != NET_GUEST_IP[0..3] {
+        // Reply ONLY for the gateway (10.0.2.2) and DNS (10.0.2.3). Crucially, do NOT answer for the
+        // guest's OWN address (10.0.2.15) — NetBSD's DAD ARPs its own IP and would see our reply as a
+        // duplicate-address conflict (from the gateway MAC), refusing the address and breaking DHCP.
+        if tpa != NET_GATEWAY_IP && tpa != NET_DNS_IP {
             return None;
         }
         let mut r = vec![0u8; 42];
@@ -609,7 +610,12 @@ impl VirtioNetMmio {
 
     /// Receive queue: hand queued frames to the guest buffers.
     fn process_rx(&mut self, mem: &GuestMemoryMmap) {
-        if self.queues[0].num == 0 || self.rx_pending.is_empty() {
+        // NOTE: do NOT gate on `queues[0].num == 0`. A modern virtio device fixes the queue size
+        // (QUEUE_MAX) and the driver need not write QUEUE_NUM; NetBSD's vioif in particular leaves it,
+        // so `num` stays 0 while the underlying queue is already QUEUE_MAX-sized. Gating on num==0 made
+        // every RX delivery a no-op there (ARP replies never reached the guest). Only skip when there is
+        // genuinely nothing queued.
+        if self.rx_pending.is_empty() {
             return;
         }
         let mut ring = std::mem::take(&mut self.queues[0]);
@@ -834,7 +840,7 @@ mod tests {
             .expect("ARP request for gateway must be answered");
         // Reply: opcode=2, SHA=our MAC, SPA=gateway 10.0.2.2, TPA=sender 10.0.2.15.
         assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 2, "ARP reply");
-        assert_eq!(&reply[6..12], &MAC, "src MAC is ours");
+        assert_eq!(&reply[6..12], &GATEWAY_MAC, "src MAC is the gateway MAC (distinct from guest)");
         assert_eq!(&reply[28..32], &NET_GATEWAY_IP, "SPA = gateway asked about");
         assert_eq!(&reply[38..42], &NET_GUEST_IP, "TPA = sender IP");
     }

@@ -161,6 +161,12 @@ impl PciDevice for VirtioPciNet {
     fn device_id(&self) -> u16 {
         0x1041
     } // virtio-net modern (0x1040 + 0x01)
+    fn revision(&self) -> u8 {
+        1
+    }
+    fn subsystem_id(&self) -> u16 {
+        0x1041
+    }
     fn class(&self) -> (u8, u8, u8) {
         (0x02, 0x00, 0x00)
     } // network, ethernet
