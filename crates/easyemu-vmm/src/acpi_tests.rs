@@ -559,9 +559,6 @@ mod serial_check {
     }
 }
 
-
-
-
 #[cfg(test)]
 mod rtc_probe_test {
     #[test]

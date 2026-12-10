@@ -183,7 +183,7 @@ where
 }
 
 /// Full-featured generic loop: `before_run` (may stop), `on_interrupt` (called when `run` was
-/// signal-interrupted, before re-entering — used by the BSP STALL dump), `on_exit` (per-exit observe),
+/// signal-interrupted, before re-entering), `on_exit` (per-exit observe),
 /// and `dispatch` (service + optional read write-back).
 pub fn run_vp_hooked<V, B, I, F, D>(
     vcpu: &mut V,

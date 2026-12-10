@@ -177,7 +177,6 @@ impl Devices {
         self.input_events.clone()
     }
 
-
     /// Single IRQ-delivery primitive (the `InterruptManager` of this VMM). Given a GSI and its
     /// desired level, pick the one transport that can reach the guest:
     ///  * GSI >= 24  -> userspace IOAPIC2 RTE -> KVM_SIGNAL_MSI (in-kernel irqchip has no route)

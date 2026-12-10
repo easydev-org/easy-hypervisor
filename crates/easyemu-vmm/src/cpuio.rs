@@ -315,8 +315,6 @@ mod tests {
     use super::*;
     use kvm_ioctls::VcpuExit;
 
-
-
     #[test]
     fn classify_maps_exit_kinds() {
         assert_eq!(classify(&VcpuExit::Hlt), ExitClass::Other);

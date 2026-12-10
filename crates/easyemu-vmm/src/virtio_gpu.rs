@@ -514,7 +514,6 @@ impl GpuCore {
     }
 }
 
-
 /// Build a 128-byte EDID 1.3 base block advertising a single detailed timing of `w`x`h` at ~60 Hz.
 /// OVMF's QemuVideoDxe (and Windows' boot manager GOP path) parse this to learn the native mode.
 /// A real EDID has a specific fixed layout; this fills the required fields plus one detailed timing

@@ -339,7 +339,6 @@ enum KernelFormat {
     Uefi,
 }
 
-
 pub struct MicroVm {
     pub(crate) _kvm: Kvm,
     pub(crate) vm: std::sync::Arc<kvm_ioctls::VmFd>,
@@ -646,7 +645,6 @@ fn signal_msi_raw(vm: &kvm_ioctls::VmFd, addr: u64, data: u32) -> Result<(), kvm
     };
     vm.signal_msi(msi).map(|_| ())
 }
-
 
 /// Process-wide ACPI PM timer base. ONE instant for ALL readers (the PM1a status overflow check and
 /// the PM_TMR value at 0x608) so both handlers derive the same monotonic 3.579545 MHz counter. Two
