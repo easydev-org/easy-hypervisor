@@ -162,8 +162,20 @@ impl Vcpu for KvmVcpu {
     fn run(&mut self) -> Result<crate::hv::Exit<'_>, HvError> {
         match self.vcpu.run() {
             Ok(ex) => Ok(from_kvm(ex)),
-            Err(e) if e.errno() == libc::EINTR => Ok(crate::hv::Exit::Yield),
+            Err(e) if e.errno() == libc::EINTR => Err(HvError::Interrupted),
+            Err(e) if e.errno() == libc::EAGAIN => Err(HvError::NotReady),
             Err(e) => Err(HvError::Backend(format!("KVM_RUN: {e}"))),
         }
+    }
+
+    fn debug_snapshot(&self) -> Option<crate::hv::VcpuDebug> {
+        let r = self.vcpu.get_regs().ok()?;
+        let sr = self.vcpu.get_sregs().ok()?;
+        Some(crate::hv::VcpuDebug {
+            rip: r.rip,
+            rsp: r.rsp,
+            cr3: sr.cr3,
+            rflags: r.rflags,
+        })
     }
 }

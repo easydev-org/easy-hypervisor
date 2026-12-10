@@ -68,6 +68,11 @@ impl Exit<'_> {
 pub enum HvError {
     /// The backend is not available on this machine (e.g. `/dev/kvm` missing, VT-x absent).
     Unavailable(String),
+    /// The vCPU is not yet runnable (e.g. an x86 AP before INIT/SIPI). The loop should back off and
+    /// retry rather than treating this as fatal.
+    NotReady,
+    /// `run` was interrupted by a signal; the loop should simply re-enter.
+    Interrupted,
     /// An operation failed; the string is the backend's message.
     Backend(String),
 }
@@ -76,6 +81,8 @@ impl std::fmt::Display for HvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HvError::Unavailable(s) => write!(f, "hypervisor unavailable: {s}"),
+            HvError::NotReady => write!(f, "vCPU not ready"),
+            HvError::Interrupted => write!(f, "vCPU run interrupted"),
             HvError::Backend(s) => write!(f, "hypervisor error: {s}"),
         }
     }
@@ -107,8 +114,24 @@ pub trait Vm {
 /// A virtual CPU on some backend.
 pub trait Vcpu {
     /// Run until the next exit; return the neutral [`Exit`]. The returned borrow points into the
-    /// backend's shared run page and is valid until the next `run`.
+    /// backend's shared run page and is valid until the next `run`. Return [`HvError::NotReady`] /
+    /// [`HvError::Interrupted`] for the retry/re-enter conditions so the generic loop handles them.
     fn run(&mut self) -> Result<Exit<'_>, HvError>;
+
+    /// A short diagnostic snapshot (RIP/CR3/RSP/etc.) for the stall/stack watchdog. Returns `None`
+    /// when the backend has no such registers (default). Backends that can fill it should.
+    fn debug_snapshot(&self) -> Option<VcpuDebug> {
+        None
+    }
+}
+
+/// Backend-neutral debug snapshot for the stall watchdog (all optional).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VcpuDebug {
+    pub rip: u64,
+    pub rsp: u64,
+    pub cr3: u64,
+    pub rflags: u64,
 }
 
 /// A boxed future, so trait methods that are async can stay object-safe if needed later.
