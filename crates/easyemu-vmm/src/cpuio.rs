@@ -230,10 +230,55 @@ pub async fn service_neutral_exit<C: NeutralCpuIo + ?Sized>(
     io.service(ex).await
 }
 
+/// Service a hypervisor-neutral **owned** exit against the device set, returning the action and (for a
+/// read) the serviced bytes to write back to the guest. This is the owned-exit sibling of
+/// [`service_devices_neutral`], used by the generic [`crate::vp::run_vp_owned`] loops. It rebuilds the
+/// KVM-shaped exit (with a mutable data buffer for reads) that the unchanged dispatcher understands.
+pub fn service_owned_devices(
+    d: &mut Devices,
+    ex: crate::hv::OwnedExit,
+    ctx: &DevCtx,
+) -> (ExitAction, Option<Vec<u8>>) {
+    use crate::hv::OwnedExit as O;
+    // For reads, the dispatcher mutates a buffer we then hand back; for writes, it reads a buffer that
+    // must outlive the `handle_exit` call. Use two owned buffers declared here so they live long enough.
+    let mut rbuf: Vec<u8> = Vec::new();
+    let mut wbuf: Vec<u8> = Vec::new();
+    let (kvm_exit, is_read) = match ex {
+        O::PioIn { port, data } => {
+            rbuf = data;
+            (kvm_ioctls::VcpuExit::IoIn(port, &mut rbuf), true)
+        }
+        O::PioOut { port, data } => {
+            wbuf = data;
+            (kvm_ioctls::VcpuExit::IoOut(port, &wbuf), false)
+        }
+        O::MmioRead { addr, data } => {
+            rbuf = data;
+            (kvm_ioctls::VcpuExit::MmioRead(addr, &mut rbuf), true)
+        }
+        O::MmioWrite { addr, data } => {
+            wbuf = data;
+            (kvm_ioctls::VcpuExit::MmioWrite(addr, &wbuf), false)
+        }
+        O::Hlt => (kvm_ioctls::VcpuExit::Hlt, false),
+        O::Shutdown => (kvm_ioctls::VcpuExit::Shutdown, false),
+        O::Yield => (kvm_ioctls::VcpuExit::IrqWindowOpen, false),
+        O::InternalError => (kvm_ioctls::VcpuExit::InternalError, false),
+        O::MsrWrite { .. } | O::MsrRead { .. } | O::Other(_) => {
+            return (ExitAction::Continue, None)
+        }
+    };
+    let action = d.handle_exit(kvm_exit, ctx);
+    if is_read {
+        (action, Some(rbuf))
+    } else {
+        (action, None)
+    }
+}
+
 /// Reconstruct the KVM-shaped exit the (unchanged) `Devices::handle_exit` dispatcher understands from a
-/// hypervisor-neutral [`HvExit`]. This is the one place the neutral loop re-enters KVM-typed code; a
-/// non-KVM backend would instead call its own device dispatcher here. Returns `None` for exits the
-/// device model does not service (MSR reads/writes handled by the run loop, backend `Other`).
+/// hypervisor-neutral [`HvExit`]. Returns `None` for exits the device model does not service.
 pub fn neutral_to_kvm<'a>(ex: HvExit<'a>) -> Option<kvm_ioctls::VcpuExit<'a>> {
     use crate::hv::IoAccess;
     Some(match ex {

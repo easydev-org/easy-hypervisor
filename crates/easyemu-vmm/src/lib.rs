@@ -4167,189 +4167,51 @@ impl MicroVm {
                     while !BSP_ENTERED_GUEST.load(std::sync::atomic::Ordering::SeqCst) {
                         std::thread::sleep(std::time::Duration::from_micros(100));
                     }
-                    let mut cnt = [0u64; 8];
                     let stall_dbg = dbg_env("EASYEMU_STALL");
-                    let mut last_dump = std::time::Instant::now();
-                    loop {
-                        if stall_dbg && last_dump.elapsed().as_secs() >= 6 {
-                            last_dump = std::time::Instant::now();
-                            if let (Ok(r), Ok(sr)) = (ap_vcpu.get_regs(), ap_vcpu.get_sregs()) {
-                                let mp = ap_vcpu.get_mp_state().map(|m| m.mp_state).unwrap_or(9999);
-                                let stack = dump_kernel_stack_mem(&smem_ap, sr.cr3, r.rsp, r.rip)
-                                    .unwrap_or_default();
-                                use kvm_bindings::{kvm_msr_entry, Msrs};
-                                let rd = |idx: u32| -> u64 {
-                                    Msrs::new(1)
-                                        .ok()
-                                        .and_then(|mut m| {
-                                            m.as_mut_slice()[0] = kvm_msr_entry {
-                                                index: idx,
-                                                reserved: 0,
-                                                data: 0,
-                                            };
-                                            ap_vcpu
-                                                .get_msrs(&mut m)
-                                                .ok()
-                                                .map(|_| m.as_slice()[0].data)
-                                        })
-                                        .unwrap_or(0)
-                                };
-                                let tscdl = rd(0x6e0);
-                                let tsc = rd(0x10);
-                                let lapic_timer = ap_vcpu.get_lapic().ok().map(|l| {
-                                    let g = |o: usize| {
-                                        u32::from_le_bytes([
-                                            l.regs[o] as u8,
-                                            l.regs[o + 1] as u8,
-                                            l.regs[o + 2] as u8,
-                                            l.regs[o + 3] as u8,
-                                        ])
-                                    };
-                                    (g(0x320), g(0x380), g(0x390)) // LVT timer, initial count, current count
-                                });
-                                // SVR(0xF0: bit8 = APIC software enable), TPR(0x80), ISR/IRR presence, ESR(0x280).
-                                let ap_svr = ap_vcpu.get_lapic().ok().map(|l| {
-                                    let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
-                                    let irr_pending = (0..8).any(|w| g(0x200+w*0x10) != 0);
-                                    format!("svr={:#x}(en={}) tpr={:#x} id={:#x} irr_pending={} esr={:#x}", g(0xF0), g(0xF0)&0x100!=0, g(0x80), g(0x20)>>24, irr_pending, g(0x280))
-                                }).unwrap_or_default();
-                                tracing::warn!(ap, rip=format!("{:#x}",r.rip), iflag=(r.rflags&0x200!=0), mp,
-                                    tsc=format!("{:#x}",tsc), tscdl=format!("{:#x}",tscdl),
-                                    tscdl_past=(tscdl!=0 && tscdl<=tsc), lapic=?lapic_timer, ap_svr=%ap_svr, stack=%stack, "AP PERIODIC STACK");
-                            }
-                        }
-                        LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
-                        match ap_vcpu.run() {
-                            Ok(VcpuExit::Shutdown) | Ok(VcpuExit::InternalError) => {
-                                tracing::warn!(ap, "AP shutdown/ierr");
-                                break;
-                            }
-                            // CH-style: the AP services its OWN MMIO/PIO exit directly against the
-                            // shared device set (behind a short mutex). No forwarding to the BSP, no
-                            // round-trip, no cross-vCPU stall — exactly Cloud Hypervisor's model.
-                            // The exit is now dispatched through the SAME async `CpuIo` boundary the BSP
-                            // loop uses (cpuio::service_exit + exec::block_on), so every VP — BSP and AP
-                            // alike — drives one `run_vp`-shaped path, as in OpenVMM. Phase-1
-                            // DevicesCpuIo completes synchronously, so behaviour is unchanged.
-                            // After servicing, run drive_irq_lines on THIS thread so the completion the
-                            // exit produced is delivered level-based (re-asserted until the guest ACKs),
-                            // exactly as the BSP loop does — a single-shot inline MSI could be lost.
-                            Ok(ex @ (VcpuExit::MmioRead(..)
-                            | VcpuExit::MmioWrite(..)
-                            | VcpuExit::IoIn(..)
-                            | VcpuExit::IoOut(..))) => {
-                                match cpuio::classify(&ex) {
-                                    cpuio::ExitClass::Mmio => match &ex {
-                                        VcpuExit::MmioRead(..) => cnt[2] += 1,
-                                        _ => cnt[3] += 1,
-                                    },
-                                    cpuio::ExitClass::Pio => match &ex {
-                                        VcpuExit::IoIn(..) => cnt[1] += 1,
-                                        _ => cnt[0] += 1,
-                                    },
-                                    cpuio::ExitClass::Other => {}
+                    let last_dump = std::sync::Mutex::new(std::time::Instant::now());
+                    // Run the AP through the SAME generic loop as the BSP (vp::run_vp_owned), so every
+                    // VP shares one run_vp shape across any hypervisor backend. KVM-specific diagnostics
+                    // live in the on_exit callback (which gets &mut KvmVcpu via vcpu_fd()).
+                    let mut ap_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(ap_vcpu);
+                    let smem = smem_ap.clone();
+                    let devs = devs_ap.clone();
+                    let ctx = ctx_ap.clone();
+                    let _ = crate::vp::run_vp_owned(
+                        &mut ap_hv,
+                        move |vcpu, _ex| {
+                            if stall_dbg
+                                && last_dump
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .elapsed()
+                                    .as_secs()
+                                    >= 6
+                            {
+                                *last_dump.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    std::time::Instant::now();
+                                let fd = vcpu.vcpu_fd();
+                                if let (Ok(r), Ok(sr)) = (fd.get_regs(), fd.get_sregs()) {
+                                    let mp = fd.get_mp_state().map(|m| m.mp_state).unwrap_or(9999);
+                                    let stack = dump_kernel_stack_mem(&smem, sr.cr3, r.rsp, r.rip)
+                                        .unwrap_or_default();
+                                    tracing::warn!(ap, rip=format!("{:#x}",r.rip),
+                                        rsp=format!("{:#x}",r.rsp), iflag=(r.rflags&0x200!=0), mp,
+                                        stack=%stack, "AP PERIODIC STACK");
                                 }
-                                let mut d = devs_ap.lock().unwrap_or_else(|e| e.into_inner());
-                                // Same hypervisor-neutral boundary as the BSP loop.
-                                let hv_exit = crate::hv_kvm::from_kvm(ex);
-                                let _ = exec::block_on(cpuio::service_devices_neutral(
-                                    &mut d,
-                                    hv_exit,
-                                    &ctx_ap,
-                                ));
-                                d.drive_irq_lines(&ctx_ap);
                             }
-                            Ok(VcpuExit::Hlt) => {
-                                cnt[4] += 1;
-                            }
-                            Ok(_) => {
-                                cnt[7] += 1;
-                            }
-                            Err(e) => {
-                                // KVM returns EAGAIN when an AP isn't runnable yet (MP_STATE_UNINITIALIZED
-                                // before the BSP's INIT/SIPI). Sleep briefly and retry rather than exiting.
-                                if e.errno() == libc::EAGAIN {
-                                    std::thread::sleep(std::time::Duration::from_micros(200));
-                                    continue;
-                                }
-                                if e.errno() == libc::EINTR {
-                                    if let (Ok(r), Ok(sr)) =
-                                        (ap_vcpu.get_regs(), ap_vcpu.get_sregs())
-                                    {
-                                        let stack =
-                                            dump_kernel_stack_mem(&smem_ap, sr.cr3, r.rsp, r.rip)
-                                                .unwrap_or_default();
-                                        let tscdl = {
-                                            use kvm_bindings::{kvm_msr_entry, Msrs};
-                                            Msrs::new(1)
-                                                .ok()
-                                                .and_then(|mut m| {
-                                                    m.as_mut_slice()[0] = kvm_msr_entry {
-                                                        index: 0x6e0,
-                                                        reserved: 0,
-                                                        data: 0,
-                                                    };
-                                                    ap_vcpu
-                                                        .get_msrs(&mut m)
-                                                        .ok()
-                                                        .map(|_| m.as_slice()[0].data)
-                                                })
-                                                .unwrap_or(0)
-                                        };
-                                        let tscnow = {
-                                            use kvm_bindings::{kvm_msr_entry, Msrs};
-                                            Msrs::new(1)
-                                                .ok()
-                                                .and_then(|mut m| {
-                                                    m.as_mut_slice()[0] = kvm_msr_entry {
-                                                        index: 0x10,
-                                                        reserved: 0,
-                                                        data: 0,
-                                                    };
-                                                    ap_vcpu
-                                                        .get_msrs(&mut m)
-                                                        .ok()
-                                                        .map(|_| m.as_slice()[0].data)
-                                                })
-                                                .unwrap_or(0)
-                                        };
-                                        tracing::info!(ap, rip=format!("{:#x}",r.rip), rsp=format!("{:#x}",r.rsp),
-                                            iflag=(r.rflags&0x200!=0), tsc=format!("{:#x}",tscnow), tscdl=format!("{:#x}",tscdl),
-                                            stack=%stack, "AP STALL STACK");
-                                    }
-                                    continue;
-                                }
-                                tracing::warn!(ap, err = %e, "AP run err");
-                                break;
-                            }
-                        }
-                        static REPORT: std::sync::atomic::AtomicU64 =
-                            std::sync::atomic::AtomicU64::new(0);
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            let n = REPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if n % 100 == 0 {
-                                let (rip, iflag) = ap_vcpu
-                                    .get_regs()
-                                    .ok()
-                                    .map(|r| (r.rip, r.rflags & 0x200 != 0))
-                                    .unwrap_or((0, false));
-                                let mp = ap_vcpu.get_mp_state().map(|m| m.mp_state).unwrap_or(9999);
-                                tracing::info!(
-                                    ap,
-                                    ioout = cnt[0],
-                                    ioin = cnt[1],
-                                    mmior = cnt[2],
-                                    mmiow = cnt[3],
-                                    hlt = cnt[4],
-                                    other = cnt[7],
-                                    rip = format!("{:#x}", rip),
-                                    iflag,
-                                    mp,
-                                    "AP exits"
-                                );
-                            }
-                        }
-                    }
+                            LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+                        },
+                        move |_vcpu, ex| {
+                            let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
+                            let (action, serviced) =
+                                cpuio::service_owned_devices(&mut d, ex, &ctx);
+                            d.drive_irq_lines(&ctx);
+                            (
+                                crate::vp::dispatch_from_action(action),
+                                serviced.map(|data| crate::vp::ServicedRead { data }),
+                            )
+                        },
+                    );
                 });
                 tracing::info!(ap, "AP vCPU thread started");
             }
