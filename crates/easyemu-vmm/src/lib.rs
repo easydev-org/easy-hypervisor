@@ -222,20 +222,6 @@ fn dbg_env(name: &str) -> bool {
     }
 }
 
-/// Like [`dbg_env`] but returns the string value (debug builds only; release always None).
-#[inline]
-fn dbg_env_var(name: &str) -> Option<String> {
-    #[cfg(debug_assertions)]
-    {
-        std::env::var(name).ok()
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        let _ = name;
-        None
-    }
-}
-
 /// Set by the SIGTERM/SIGINT handler. The run loop checks it each iteration and exits cleanly so the
 /// MicroVm's destructors run (fds close, the disk overlay flushes) — this is what lets an external
 /// supervisor stop a VM without a dirty overlay or a half-serviced virtio queue.
@@ -338,85 +324,6 @@ extern "C" fn sigterm_handler(_sig: libc::c_int) {
             libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
         }
     }
-}
-
-/// Read up to `n` bytes of guest virtual memory at `va` by walking the page table from `cr3`.
-fn read_guest_va(mem: &GuestMemoryMmap, cr3: u64, va: u64, n: usize) -> Vec<u8> {
-    let read8 = |pa: u64| -> Option<u64> {
-        let mut b = [0u8; 8];
-        mem.read_slice(&mut b, GuestAddress(pa)).ok()?;
-        Some(u64::from_le_bytes(b))
-    };
-    let cr3 = cr3 & !0xfff;
-    let v2p = |va: u64| -> Option<u64> {
-        let e1 = read8(cr3 + (((va >> 39) & 0x1ff) * 8))?;
-        if e1 & 1 == 0 { return None; }
-        let e2 = read8((e1 & 0x000f_ffff_ffff_f000) + (((va >> 30) & 0x1ff) * 8))?;
-        if e2 & 1 == 0 { return None; }
-        if e2 & 0x80 != 0 { return Some((e2 & 0x000f_ffff_c000_0000) + (va & 0x3fff_ffff)); }
-        let e3 = read8((e2 & 0x000f_ffff_ffff_f000) + (((va >> 21) & 0x1ff) * 8))?;
-        if e3 & 1 == 0 { return None; }
-        if e3 & 0x80 != 0 { return Some((e3 & 0x000f_ffff_ffe0_0000) + (va & 0x1f_ffff)); }
-        let e4 = read8((e3 & 0x000f_ffff_ffff_f000) + (((va >> 12) & 0x1ff) * 8))?;
-        if e4 & 1 == 0 { return None; }
-        Some((e4 & 0x000f_ffff_ffff_f000) + (va & 0xfff))
-    };
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n as u64 {
-        match v2p(va.wrapping_add(i)) {
-            Some(pa) => {
-                let mut b = [0u8; 1];
-                if mem.read_slice(&mut b, GuestAddress(pa)).is_ok() { out.push(b[0]); } else { break; }
-            }
-            None => break,
-        }
-    }
-    out
-}
-
-/// Walk the guest 4-level page table from `cr3` and read up to 40 qwords of the kernel stack at `rsp`.
-fn dump_kernel_stack_mem(mem: &GuestMemoryMmap, cr3: u64, rsp: u64, _rip: u64) -> Option<String> {
-    let read8 = |pa: u64| -> Option<u64> {
-        let mut b = [0u8; 8];
-        mem.read_slice(&mut b, GuestAddress(pa)).ok()?;
-        Some(u64::from_le_bytes(b))
-    };
-    let v2p = |va: u64| -> Option<u64> {
-        let cr3 = cr3 & !0xfff;
-        let e1 = read8(cr3 + (((va >> 39) & 0x1ff) * 8))?;
-        if e1 & 1 == 0 {
-            return None;
-        }
-        let e2 = read8((e1 & 0x000f_ffff_ffff_f000) + (((va >> 30) & 0x1ff) * 8))?;
-        if e2 & 1 == 0 {
-            return None;
-        }
-        if e2 & 0x80 != 0 {
-            return Some((e2 & 0x000f_ffff_c000_0000) + (va & 0x3fff_ffff));
-        }
-        let e3 = read8((e2 & 0x000f_ffff_ffff_f000) + (((va >> 21) & 0x1ff) * 8))?;
-        if e3 & 1 == 0 {
-            return None;
-        }
-        if e3 & 0x80 != 0 {
-            return Some((e3 & 0x000f_ffff_ffe0_0000) + (va & 0x1f_ffff));
-        }
-        let e4 = read8((e3 & 0x000f_ffff_ffff_f000) + (((va >> 12) & 0x1ff) * 8))?;
-        if e4 & 1 == 0 {
-            return None;
-        }
-        Some((e4 & 0x000f_ffff_ffff_f000) + (va & 0xfff))
-    };
-    let mut words = Vec::new();
-    for i in 0..192u64 {
-        let va = rsp.wrapping_add(i * 8);
-        if let Some(pa) = v2p(va) {
-            if let Some(w) = read8(pa) {
-                words.push(format!("{:x}", w));
-            }
-        }
-    }
-    Some(words.join(" "))
 }
 
 /// How the guest kernel is entered: the Linux bzImage boot protocol (64-bit entry, %rsi=zero page)

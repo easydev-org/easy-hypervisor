@@ -35,15 +35,6 @@ pub struct BuiltAcpi {
     pub tables: Vec<u8>,
 }
 
-fn checksum(bytes: &mut [u8]) {
-    // Retained for the AML/embedded paths; the generic table header+checksum now goes through
-    // acpi_tables::sdt::Sdt (see `table`). This simple closure-of-sum is still used for the RSDP
-    // (which is not an Sdt) and for tests that poke raw table bytes.
-    let sum: u8 = bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b));
-    let fix = (!sum).wrapping_add(1);
-    bytes[9] = fix;
-}
-
 /// A 36-byte ACPI table header followed by `body`, checksummed — built by the rust-vmm
 /// `acpi_tables` crate's `Sdt` (header layout, OEM fields, and checksum), then the raw body appended.
 fn table(sig: &[u8; 4], oem_id: &[u8; 6], oem_table: &[u8; 8], rev: u8, body: &[u8]) -> Vec<u8> {

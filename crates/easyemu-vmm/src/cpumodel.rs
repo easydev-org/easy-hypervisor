@@ -31,6 +31,7 @@ pub(crate) fn add_tsc_timing_leaf(entries: &mut Vec<kvm_bindings::kvm_cpuid_entr
     }
 }
 
+#[cfg(test)]
 fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool) {
     apply_cpu_model_n(entries, tsc_deadline, 0, 1, 0)
 }

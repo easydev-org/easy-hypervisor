@@ -30,15 +30,6 @@ impl MicroVm {
                     .clone();
                 serial_sink.as_ref().and_then(|arc| {
                     use std::os::unix::io::AsRawFd;
-                    // AP_SERFILE: capture the AP's serial output to its own file so it can be read in
-                    // isolation from the BSP's (diagnostic for the 2-vCPU stall).
-                    if let Some(path) = dbg_env_var("AP_SERFILE") {
-                        return std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(path)
-                            .ok();
-                    }
                     let f = arc.lock().ok()?;
                     // SAFETY: `f` is a live File behind an acquired lock; dup() takes no user pointer.
                     let fd = unsafe { libc::dup(f.as_raw_fd()) };
@@ -216,49 +207,27 @@ impl MicroVm {
                     while !BSP_ENTERED_GUEST.load(std::sync::atomic::Ordering::SeqCst) {
                         std::thread::sleep(std::time::Duration::from_micros(100));
                     }
-                    let stall_dbg = dbg_env("EASYEMU_STALL");
-                    let last_dump = std::sync::Mutex::new(std::time::Instant::now());
-                    // Run the AP through the SAME generic loop as the BSP (vp::run_vp_owned), so every
-                    // VP shares one run_vp shape across any hypervisor backend. KVM-specific diagnostics
-                    // live in the on_exit callback (which gets &mut KvmVcpu via vcpu_fd()).
+                    // Run the AP through the SAME generic loop as the BSP (vp::run_vp_with): the
+                    // borrowed-exit form (no copy-back), so IO reads write straight into kvm_run.
                     let mut ap_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(ap_vcpu);
-                    let smem = smem_ap.clone();
                     let devs = devs_ap.clone();
                     let ctx = ctx_ap.clone();
-                    let _ = crate::vp::run_vp_owned(
+                    let _ = crate::vp::run_vp_with(
                         &mut ap_hv,
-                        move |vcpu, _ex| {
-                            if stall_dbg
-                                && last_dump
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .elapsed()
-                                    .as_secs()
-                                    >= 6
-                            {
-                                *last_dump.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    std::time::Instant::now();
-                                let fd = vcpu.vcpu_fd();
-                                if let (Ok(r), Ok(sr)) = (fd.get_regs(), fd.get_sregs()) {
-                                    let mp = fd.get_mp_state().map(|m| m.mp_state).unwrap_or(9999);
-                                    let stack = dump_kernel_stack_mem(&smem, sr.cr3, r.rsp, r.rip)
-                                        .unwrap_or_default();
-                                    tracing::warn!(ap, rip=format!("{:#x}",r.rip),
-                                        rsp=format!("{:#x}",r.rsp), iflag=(r.rflags&0x200!=0), mp,
-                                        stack=%stack, "AP PERIODIC STACK");
-                                }
-                            }
+                        |_v| crate::vp::Dispatch::Continue,
+                        || {},
+                        |_ex| {
                             LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
                         },
-                        move |_vcpu, ex| {
-                            let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
-                            let (action, serviced) =
-                                cpuio::service_owned_devices(&mut d, ex, &ctx);
-                            d.drive_irq_lines(&ctx);
-                            (
-                                crate::vp::dispatch_from_action(action),
-                                serviced.map(|data| crate::vp::ServicedRead { data }),
-                            )
+                        move |ex| {
+                            let action = {
+                                let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
+                                exec::block_on(cpuio::service_devices_neutral(&mut d, ex, &ctx))
+                            };
+                            devs.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .drive_irq_lines(&ctx);
+                            crate::vp::dispatch_from_action(action)
                         },
                     );
                 });
