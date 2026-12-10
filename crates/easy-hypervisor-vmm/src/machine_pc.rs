@@ -170,7 +170,13 @@ impl MicroVm {
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
         // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
         if std::env::var_os("EASYEMU_NO_NIC").is_none() {
-            {
+            if std::env::var("EASYEMU_NIC").as_deref() == Ok("e1000") {
+                // Intel 82540EM NIC for guests whose virtio-net driver rejects our device (Solaris
+                // vtionet). Same slirp network + reverse-agent bridge as virtio-net.
+                let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
+                n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                br.add(0, 5, 0, Box::new(n));
+            } else {
                 let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
                 // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
@@ -447,7 +453,13 @@ impl MicroVm {
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
         // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
         if std::env::var_os("EASYEMU_NO_NIC").is_none() {
-            {
+            if std::env::var("EASYEMU_NIC").as_deref() == Ok("e1000") {
+                // Intel 82540EM NIC for guests whose virtio-net driver rejects our device (Solaris
+                // vtionet). Same slirp network + reverse-agent bridge as virtio-net.
+                let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
+                n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                br.add(0, 5, 0, Box::new(n));
+            } else {
                 let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
                 // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
