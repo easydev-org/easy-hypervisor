@@ -25,6 +25,8 @@ prost = { workspace = true }
 io-uring = { version = "0.7.17", default-features = false }
 # ruzstd: pure-Rust zstd decoder for qcow2 compressed clusters (published disks use zstd).
 ruzstd = "0.9"
+# tokio: the async runtime that replaces the hand-written epoll executor/reactor.
+tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util", "macros"] }
 
 [build-dependencies]
 prost-build = { workspace = true }
