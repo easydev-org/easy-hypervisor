@@ -1,0 +1,621 @@
+//! The `pc` (UEFI/q35) machine constructors, split out of lib.rs.
+
+#![allow(unused_imports)]
+use crate::*;
+
+impl MicroVm {
+    /// Build the `pc` machine: a UEFI (OVMF) PC. RAM at 0, OVMF firmware mapped in the top 4 MiB, a
+    /// PCIe host bridge with an NVMe disk (and optional AHCI + virtio), ACPI with MCFG. The vCPU is
+    /// entered at the x86 reset vector and runs the firmware, which finds and boots the disk.
+    pub fn create_pc(config: &MachineConfig) -> Result<Self, VmmError> {
+        if config.machine != MachineKind::Pc {
+            return Err(VmmError::NotMicrovm(config.machine.clone()));
+        }
+        let fw = config
+            .firmware
+            .as_ref()
+            .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
+
+        // RAM must stay below the PCI MMIO hole / ECAM. This pc machine maps guest RAM as ONE contiguous
+        // low range at guest-physical 0, and the 32-bit PCI MMIO window (ACPI DWord Memory) +
+        // ECAM (0xE0000000) + firmware (0xFFC00000) live in the hole above it. Requesting >=4 GiB made
+        // RAM overlap ECAM/firmware: KVM_SET_USER_MEMORY_REGION then failed with EEXIST ("KVM is not
+        // available: File exists") and the VM never started (MEASURED at exactly 4096 MiB). Clamp the
+        // contiguous low RAM to end below the 3 GiB PCI hole (0xC0000000). A q35 machine splits RAM
+        // around the hole; until that is implemented, a denser low map is the safe bound and every guest
+        // that asks for more simply sees the clamped amount and still boots.
+        const PC_RAM_MAX: u64 = 0xC000_0000; // 3 GiB, below the 32-bit PCI MMIO window
+        let mut mem_size: u64 = (config.memory_mib as u64) << 20;
+        if mem_size > PC_RAM_MAX {
+            tracing::warn!(requested_mib = config.memory_mib, clamped_mib = PC_RAM_MAX >> 20,
+                "pc: clamping RAM below the PCI hole (contiguous low map)");
+            mem_size = PC_RAM_MAX;
+        }
+        let mem = Arc::new(
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_size as usize)])
+                .map_err(|e| VmmError::Memory(e.to_string()))?,
+        );
+
+        let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        tracing::info!(
+            max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
+            max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
+            "KVM caps"
+        );
+        let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        setup_irqchip(&vm, config.vcpus.max(1) as u64, config)?;
+
+        // slot 0: RAM
+        let region = kvm_bindings::kvm_userspace_memory_region {
+            slot: 0,
+            guest_phys_addr: 0,
+            memory_size: mem_size,
+            userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
+            flags: 0,
+        };
+        // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
+        unsafe {
+            vm.set_user_memory_region(region)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?
+        };
+
+        // slot 1: firmware at the top of the 32-bit address space. UEFI (OVMF) is a split VARS|CODE
+        // 4 MiB image at 0xFFC00000; a legacy BIOS (SeaBIOS) is a flat image placed so its last byte
+        // is 0xFFFFFFFF (reset vector inside its final 16 bytes). Both enter at 0xFFFFFFF0 in real mode.
+        let (fw_image, fw_base) = if fw.is_bios() {
+            let (img, base) = firmware::load_bios(&fw.code)
+                .map_err(|e| VmmError::Load(format!("bios firmware: {e}")))?;
+            tracing::info!(path = %fw.code, base = format!("{:#x}", base), len = img.len(), "loading legacy BIOS image");
+            (img, base)
+        } else {
+            let (img, base) = firmware::load_sized(&fw.code, &fw.vars)
+                .map_err(|e| VmmError::Load(format!("firmware: {e}")))?;
+            tracing::info!(code = %fw.code, base = format!("{:#x}", base), len = img.len(), "loading UEFI firmware (size-aware)");
+            (img, base)
+        };
+        let fw_mem: Arc<GuestMemoryMmap> = Arc::new(
+            GuestMemoryMmap::from_ranges(&[(
+                GuestAddress(fw_base),
+                fw_image.len(),
+            )])
+            .map_err(|e| VmmError::Memory(e.to_string()))?,
+        );
+        fw_mem
+            .write_slice(&fw_image, GuestAddress(fw_base))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+        let fw_region = kvm_bindings::kvm_userspace_memory_region {
+            slot: 1,
+            guest_phys_addr: fw_base,
+            memory_size: fw_image.len() as u64,
+            userspace_addr: fw_mem
+                .get_host_address(GuestAddress(fw_base))
+                .unwrap() as u64,
+            flags: 0,
+        };
+        // SAFETY: `fw_region` describes the owned firmware mapping; KVM reads it during the call only.
+        unsafe {
+            vm.set_user_memory_region(fw_region)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?
+        };
+
+        // PCI host bridge: NVMe (primary), AHCI (optional), all over ECAM (MCFG) placed in the PCIe
+        // MMIO window just below the firmware (32-bit, non-overlapping with RAM at load).
+        const PC_ECAM_ADDR: u64 = 0xE000_0000; // 0xE0000000..0xE0FFFFFF (16 MiB), below firmware
+        let mut br = pci::PciBridge::new();
+        let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
+        // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
+        // first slot reads all-ones).
+        br.add(0, 0, 0, Box::new(pci::HostBridge::new()));
+        // ICH9 LPC bridge at 0:1f.0: OVMF finds the ACPI PM base here (PMBASE/ACPI_CTRL registers).
+        br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
+        if let Some(d) = config.disks.first() {
+            tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
+            // Boot disk exposed ONLY as modern virtio-blk at dev2 (MSI-X). NVMe is not attached: it
+            // cannot obtain an MSI here and FreeBSD's NVMe driver page-faults without one; virtio-blk
+            // over MSI-X is the single, specification-clean storage path.
+            let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open disk (virtio) {}: {e}", d.path)))?;
+            br.add(
+                0,
+                2,
+                0,
+                Box::new(
+                    virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
+                        .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
+                ),
+            );
+        }
+        // A SECOND disk at dev4. macOS's boot flow is OpenCore on one disk + the macOS APFS data disk
+        // on another. macOS has NO virtio-blk driver, so attach the data disk as NVMe (Apple's native
+        // NVMe driver). If EASYEMU_DISK2_VIRTIO is set, fall back to virtio-blk (other multi-disk guests).
+        if let Some(d) = config.disks.get(1) {
+            if std::env::var_os("EASYEMU_DISK2_VIRTIO").is_some() {
+                let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
+                    .map_err(|e| VmmError::Load(format!("open 2nd disk {}: {e}", d.path)))?;
+                br.add(
+                    0,
+                    4,
+                    0,
+                    Box::new(
+                        virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_NVME_GSI)
+                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk-2: {e}")))?,
+                    ),
+                );
+            } else {
+                // NVMe with a plain File (macOS data disks are raw .raw images).
+                let nfile = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&d.path)
+                    .map_err(|e| VmmError::Load(format!("open 2nd disk (nvme) {}: {e}", d.path)))?;
+                br.add(
+                    0,
+                    4,
+                    0,
+                    Box::new(
+                        nvme::Nvme::new(nfile, PCI_NVME_GSI)
+                            .map_err(|e| VmmError::Load(format!("nvme-2: {e}")))?,
+                    ),
+                );
+            }
+        }
+        // and the OS's virtio-gpu DRM driver drives it later. Same modern transport as virtio-pci-blk.
+        if config.display.is_some() {
+            let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
+            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
+            pc_display_fb = Some(gpu.shared_fb());
+            br.add(0, 3, 0, Box::new(gpu));
+        }
+        // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
+        // systemd-networkd-wait-online does not block forever on a NIC-less machine.
+        // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
+        if std::env::var_os("EASYEMU_NO_NIC").is_none() {
+            br.add(
+                0,
+                5,
+                0,
+                Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)),
+            );
+        }
+        if let Some(seed) = &config.cloud_seed {
+            let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
+            let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
+            let dev = virtio_pci_blk::VirtioPciBlk::new(sd, PCI_SEED_GSI)
+                .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
+            br.add(0, 6, 0, Box::new(dev));
+        }
+        let pci_bridge = Some(br);
+
+        // ACPI: MADT + MCFG (ECAM). Linux needs MCFG to use ECAM for PCI config; without it the kernel
+        // prints "PCI: Fatal: No config space access function found" and never sees the NVMe disk.
+        // OVMF installs ACPI ONLY through the etc/table-loader script (QemuFwCfgAcpiPlatform), so build
+        // a loader-compatible payload: etc/acpi/tables (XSDT first, internal pointers relative),
+        // etc/table-loader (allocate + AddPointer + AddChecksum + WritePointer), etc/acpi/rsdp.
+        let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
+        let _ = &mut mmio_devs;
+        // PCI IRQ routing table (_PRT): (dev, INTx pin, GSI). virtio-blk @dev2 -> 15,
+        // virtio-gpu @dev3 -> 16, NVMe @dev4 -> 17 (legacy INTx; it also uses MSI). This lets Linux
+        // route IRQs and resolves "Bus 0000:00 not present in PCI namespace".
+        let pci_irqs: [(u8, u8, u32); 5] = [
+            (2, 0, PCI_BLK_GSI),
+            (3, 0, PCI_GPU_GSI),
+            (4, 0, PCI_NVME_GSI),
+            (5, 0, PCI_NET_GSI),
+            (6, 0, PCI_SEED_GSI),
+        ];
+        let lacpi = acpi::build_loader(
+            config.vcpus,
+            IOAPIC_GSI_BASE,
+            &mmio_devs,
+            Some(acpi::Ecam {
+                base: PC_ECAM_ADDR,
+                bus_end: 0xff,
+            }),
+            Some(0x608),
+            &pci_irqs,
+            config.tpm,
+        );
+        // Also leave an RSDP+tables in RAM (harmless; the loader path puts them in OVMF-allocated NVS).
+        let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
+        let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
+
+        // fw_cfg: OVMF's boot inputs. e820: low 640K RAM, 1MiB..top-of-RAM as RAM, ACPI area reserved,
+        // and the top-of-4GiB firmware region reserved.
+        let mut fwc = fw_cfg::FwCfg::new();
+        fwc.set_ram_size(mem_size);
+        // Firmware console selection (FW_CFG_NOGRAPHIC): no display -> serial console on COM1.
+        fwc.set_nographic(config.display.is_none());
+        // edk2 OvmfPkg reads "etc/sercon-port" (u16 LE I/O port) to add a serial console to ConOut.
+        // We add it ONLY when there is no graphics display (nographic). With a display present we want
+        // OVMF to use the VIRTIO-GPU graphics console so its GOP (and the Windows boot manager's early
+        // graphical output) actually renders to our framebuffer; adding sercon alongside graphics made
+        // OVMF prefer the serial console and never paint the GPU (measured: UEFI Shell + Windows both
+        // drawn nothing to the 1920x1080 framebuffer -> black). Keep serial output for the log by ALSO
+        // keeping the debug console where possible, but graphics must be the ConOut head.
+        if config.display.is_none() {
+            fwc.add_file("etc/sercon-port", 0x03F8u16.to_le_bytes().to_vec());
+        }
+        fwc.set_e820(&[
+            (0, 0x9_FC00, 1),                                      // low RAM
+            (0x9_FC00, 0x400, 2),                                  // EBDA/BIOS reserved
+            (0x10_0000, mem_size - 0x10_0000, 1),                  // RAM from 1MiB
+            (0xE000_0000, 0x1000_0000, 2),                         // ECAM reserved (256 MiB, matches MCFG)
+            (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // OVMF flash reserved
+        ]);
+        // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
+        // SMBIOS/DMI tables (OVMF SmbiosPlatformDxe reads etc/smbios/smbios-tables directly). Gives
+        // Linux/Windows a populated DMI (otherwise "DMI not present or invalid").
+        let smbios_tables = smbios::build_table();
+        fwc.add_file(
+            "etc/smbios/smbios-anchor",
+            smbios::build_anchor(smbios_tables.len()),
+        );
+        fwc.add_file("etc/smbios/smbios-tables", smbios_tables);
+        fwc.add_file("etc/acpi/tables", lacpi.tables.clone());
+        fwc.add_file("etc/acpi/rsdp", lacpi.rsdp.clone());
+        fwc.add_file("etc/table-loader", lacpi.loader.clone());
+        let serial = config
+            .serial_log
+            .as_ref()
+            .and_then(|p| std::fs::File::create(p).ok())
+            .map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
+        let serial_rx = Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::<u8>::new(),
+        ));
+        // COM1 RX for the pc/UEFI machine: tail serial_in (a fifo/socket path) into the RX queue the
+        // COM1 IoIn handler drains, so a person or test can type into the UEFI Shell / guest console.
+        if let Some(path) = config.serial_in.as_ref() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(path)
+            {
+                let q = serial_rx.clone();
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match f.read(&mut buf) {
+                            Ok(0) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                            Ok(n) => {
+                                let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+                                for &b in &buf[..n] {
+                                    g.push_back(b);
+                                }
+                                drop(g);
+                                notify_wake();
+                            }
+                            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                        }
+                    }
+                });
+            } else if let Some(p) = config.serial_in.as_ref() {
+                tracing::warn!("could not open serial_in {p}");
+            }
+        }
+
+        tracing::info!(
+            mem_mib = config.memory_mib,
+            fw = firmware::FIRMWARE_BASE,
+            ecam = PC_ECAM_ADDR,
+            "pc (UEFI) machine created; entering at reset vector"
+        );
+        let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
+        let vm_arc = std::sync::Arc::new(vm);
+        let mem_arc = mem.clone();
+        Ok(MicroVm {
+            _kvm: kvm,
+            vm: vm_arc.clone(),
+            memory: mem,
+            _fw_memory: Some(fw_mem),
+            ecam_base: PC_ECAM_ADDR,
+            split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+            virtio_irq_base: VIRTIO_IRQ_BASE,
+            serial_path_for_tick: config.serial_log.clone(),
+            kernel_format: KernelFormat::Uefi,
+            entry_rip: firmware::RESET_VECTOR,
+            vcpus: config.vcpus.max(1),
+            smp: config.smp,
+            devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
+                serial: serial,
+                blk: None,
+                net: None,
+                gpu: None,
+                input_kbd: None,
+                input_tab: None,
+                balloon: None,
+                tpm: None,
+                hot_blk: None,
+                input_events: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::new(),
+                )),
+                display_fb: pc_display_fb,
+                pci: pci_bridge,
+                fw_cfg: Some(fwc),
+                cmos: cmos::Cmos::new(mem_size),
+                dma: dma::Dma8237::new(),
+                acpi_pm: acpi_pm::AcpiPm::new(),
+                ged: ged::Ged::new(),
+                ioapic2: ioapic::IoApic2::new(),
+                hpet: hpet::Hpet::new(),
+                hpet_enabled: true,
+                legacy_pci_config: config.legacy_pci_config,
+                ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
+                split_last_tick: std::time::Instant::now(),
+                pit_pic: pit_pic::PitPic::new(),
+                i8042: i8042::I8042::new(),
+                virtio_msi_latch: [false; 48],
+                serial_rx: serial_rx,
+                blk_irqfd: None,
+                net_irqfd: None,
+                gpu_irqfd: None,
+                pci_irqfd: None,
+                uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
+                    uart_sink,
+                ))),
+            })),
+            ctx: DevCtx {
+                vm: vm_arc.clone(),
+                memory: mem_arc,
+                split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+                virtio_irq_base: VIRTIO_IRQ_BASE,
+                ecam_base: PC_ECAM_ADDR,
+                serial_path_for_tick: config.serial_log.clone(),
+            },
+            vp_yield: cpuio::NeedsYield::new(),
+        })
+    }
+
+    /// The pc machine with DIRECT Linux kernel boot (no OVMF): same PCI host bridge, NVMe, optional
+    /// virtio-gpu, ACPI (with MCFG so the kernel uses ECAM), ACPI PM block, serial, CMOS and DMA as
+    /// `create_pc`, but the vCPU starts at a bzImage's 64-bit entry with the caller's cmdline (+initrd).
+    /// This is the path that lets us inject arbitrary kernel parameters (e.g. systemd.log_target=console)
+    /// and directly observe the guest.
+    pub fn create_pc_kernel(config: &MachineConfig) -> Result<Self, VmmError> {
+        if config.machine != MachineKind::Pc {
+            return Err(VmmError::NotMicrovm(config.machine.clone()));
+        }
+        let kernel_path = config
+            .kernel
+            .as_ref()
+            .ok_or_else(|| VmmError::Load("create_pc_kernel needs `kernel`".into()))?;
+        const PC_RAM_MAX: u64 = 0xC000_0000;
+        let mut mem_size: u64 = (config.memory_mib as u64) << 20;
+        if mem_size > PC_RAM_MAX { mem_size = PC_RAM_MAX; }
+        let mem = Arc::new(
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_size as usize)])
+                .map_err(|e| VmmError::Memory(e.to_string()))?,
+        );
+        let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        tracing::info!(
+            max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
+            max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
+            "KVM caps"
+        );
+        let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        setup_irqchip(&vm, config.vcpus.max(1) as u64, config)?;
+        let region = kvm_bindings::kvm_userspace_memory_region {
+            slot: 0,
+            guest_phys_addr: 0,
+            memory_size: mem_size,
+            userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
+            flags: 0,
+        };
+        // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
+        unsafe {
+            vm.set_user_memory_region(region)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?
+        };
+
+        const PC_ECAM_ADDR: u64 = 0xE000_0000;
+        let mut br = pci::PciBridge::new();
+        let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
+        br.add(0, 0, 0, Box::new(pci::HostBridge::new()));
+        br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
+        if let Some(d) = config.disks.first() {
+            tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
+            let file = diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
+            br.add(
+                0,
+                4,
+                0,
+                Box::new(nvme::Nvme::new(file, PCI_NVME_GSI).map_err(|e| VmmError::Load(format!("nvme: {e}")))?),
+            );
+            // Also expose the same disk as modern virtio-blk at dev2 so Linux drives it over PCI
+            // MSI-X (/dev/vda). Re-open the backing file for the second device.
+            let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open disk (virtio) {}: {e}", d.path)))?;
+            br.add(
+                0,
+                2,
+                0,
+                Box::new(
+                    virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
+                        .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
+                ),
+            );
+        }
+        if config.display.is_some() {
+            let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
+            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
+            pc_display_fb = Some(gpu.shared_fb());
+            br.add(0, 3, 0, Box::new(gpu));
+        }
+        // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
+        // systemd-networkd-wait-online does not block forever on a NIC-less machine.
+        // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
+        if std::env::var_os("EASYEMU_NO_NIC").is_none() {
+            br.add(
+                0,
+                5,
+                0,
+                Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)),
+            );
+        }
+        if let Some(seed) = &config.cloud_seed {
+            let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
+            let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
+            let dev = virtio_pci_blk::VirtioPciBlk::new(sd, PCI_SEED_GSI)
+                .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
+            br.add(0, 6, 0, Box::new(dev));
+        }
+        let pci_bridge = Some(br);
+
+        // ACPI with absolute pointers, placed in low RAM at TABLES_ADDR (the kernel finds the RSDP via
+        // boot_params.acpi_rsdp_addr). MCFG makes Linux use ECAM for PCI config.
+        let pci_irqs: [(u8, u8, u32); 5] = [
+            (2, 0, PCI_BLK_GSI),
+            (3, 0, PCI_GPU_GSI),
+            (4, 0, PCI_NVME_GSI),
+            (5, 0, PCI_NET_GSI),
+            (6, 0, PCI_SEED_GSI),
+        ];
+        let acpi = acpi::build_with_pci(
+            config.vcpus,
+            IOAPIC_GSI_BASE,
+            &[],
+            Some(acpi::Ecam {
+                base: PC_ECAM_ADDR,
+                bus_end: 0xff,
+            }),
+            Some(0x608),
+            &pci_irqs,
+            config.tpm,
+        );
+        mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+        mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+
+        // Load the bzImage at 1 MiB.
+        let mut image = std::fs::File::open(kernel_path)
+            .map_err(|e| VmmError::Load(format!("open kernel {kernel_path}: {e}")))?;
+        use linux_loader::loader::KernelLoader;
+        let loaded = linux_loader::loader::BzImage::load(
+            &*mem,
+            Some(GuestAddress(KERNEL_LOAD_ADDR)),
+            &mut image,
+            Some(GuestAddress(0)),
+        )
+        .map_err(|e| VmmError::Load(format!("BzImage::load: {e:?}")))?;
+        let setup_header = loaded
+            .setup_header
+            .ok_or_else(|| VmmError::Load("bzImage missing setup header".into()))?;
+
+        let cmdline = config.cmdline.clone().unwrap_or_default();
+        let mut params = linux_loader::loader::bootparam::boot_params {
+            hdr: setup_header,
+            ..Default::default()
+        };
+        params.hdr.type_of_loader = 0xff;
+        params.hdr.cmd_line_ptr = CMDLINE_ADDR as u32;
+        params.hdr.boot_flag = 0xAA55;
+        params.acpi_rsdp_addr = acpi::RSDP_ADDR;
+        add_e820(&mut params, 0, 0x9_FC00, 1)?;
+        add_e820(
+            &mut params,
+            KERNEL_LOAD_ADDR,
+            mem_size - KERNEL_LOAD_ADDR,
+            1,
+        )?;
+        if !cmdline.is_empty() {
+            mem.write_slice(cmdline.as_bytes(), GuestAddress(CMDLINE_ADDR))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+            mem.write_obj(0u8, GuestAddress(CMDLINE_ADDR + cmdline.len() as u64))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+        }
+        if let Some(ipath) = &config.initrd {
+            let initrd =
+                std::fs::read(ipath).map_err(|e| VmmError::Load(format!("initrd {ipath}: {e}")))?;
+            let size = initrd.len() as u64;
+            let addr = ((mem_size - size - 0x20_0000) & !0xFFFu64) & 0xFFFF_FFFFu64;
+            mem.write_slice(&initrd, GuestAddress(addr))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+            params.hdr.ramdisk_image = addr as u32;
+            params.hdr.ramdisk_size = size as u32;
+            tracing::info!(addr = format!("{:#x}", addr), size, "loaded initrd");
+        }
+        mem.write_obj(params, GuestAddress(ZERO_PAGE_START))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+
+        let serial = config
+            .serial_log
+            .as_ref()
+            .and_then(|p| std::fs::File::create(p).ok())
+            .map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
+        let serial_rx = Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::<u8>::new(),
+        ));
+        tracing::info!(
+            mem_mib = config.memory_mib,
+            ecam = PC_ECAM_ADDR,
+            "pc (direct-kernel) machine created; entering bzImage 64-bit entry"
+        );
+        let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
+        let vm_arc = std::sync::Arc::new(vm);
+        let mem_arc = mem.clone();
+        Ok(MicroVm {
+            _kvm: kvm,
+            vm: vm_arc.clone(),
+            memory: mem,
+            _fw_memory: None,
+            ecam_base: PC_ECAM_ADDR,
+            split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+            virtio_irq_base: VIRTIO_IRQ_BASE,
+            serial_path_for_tick: config.serial_log.clone(),
+            kernel_format: KernelFormat::BzImage,
+            entry_rip: KERNEL_LOAD_ADDR + 0x200,
+            vcpus: config.vcpus.max(1),
+            smp: config.smp,
+            devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
+                serial: serial,
+                blk: None,
+                net: None,
+                gpu: None,
+                input_kbd: None,
+                input_tab: None,
+                balloon: None,
+                tpm: None,
+                hot_blk: None,
+                input_events: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::new(),
+                )),
+                display_fb: pc_display_fb,
+                pci: pci_bridge,
+                fw_cfg: None,
+                cmos: cmos::Cmos::new(mem_size),
+                dma: dma::Dma8237::new(),
+                acpi_pm: acpi_pm::AcpiPm::new(),
+                ged: ged::Ged::new(),
+                ioapic2: ioapic::IoApic2::new(),
+                hpet: hpet::Hpet::new(),
+                hpet_enabled: true,
+                legacy_pci_config: config.legacy_pci_config,
+                ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
+                split_last_tick: std::time::Instant::now(),
+                pit_pic: pit_pic::PitPic::new(),
+                i8042: i8042::I8042::new(),
+                virtio_msi_latch: [false; 48],
+                serial_rx: serial_rx,
+                blk_irqfd: None,
+                net_irqfd: None,
+                gpu_irqfd: None,
+                pci_irqfd: None,
+                uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
+                    uart_sink,
+                ))),
+            })),
+            ctx: DevCtx {
+                vm: vm_arc.clone(),
+                memory: mem_arc,
+                split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+                virtio_irq_base: VIRTIO_IRQ_BASE,
+                ecam_base: PC_ECAM_ADDR,
+                serial_path_for_tick: config.serial_log.clone(),
+            },
+            vp_yield: cpuio::NeedsYield::new(),
+        })
+    }
+}

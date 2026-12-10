@@ -1,0 +1,493 @@
+//! The emulated device set (`Devices`) and `DevCtx`, split out of lib.rs.
+
+#![allow(unused_imports)]
+use crate::*;
+
+/// The set of emulated devices plus their transient state. Everything an MMIO/PIO exit can touch
+/// lives here, behind the `MicroVm::devices` mutex, so ALL vCPUs (BSP and APs) service their own exits
+/// against the same instance — Cloud Hypervisor's shared-`Bus` model, without cross-vCPU forwarding.
+pub struct Devices {
+    /// QEMU fw_cfg (firmware config) for the pc/UEFI machine; None for microvm.
+    pub(crate) fw_cfg: Option<fw_cfg::FwCfg>,
+    /// CMOS/RTC at 0x70/0x71 (memory-size regs that UEFI/SeaBIOS read at boot).
+    pub(crate) cmos: cmos::Cmos,
+    /// ISA DMA controller (8237 master+slave) at 0x00-0x0F / 0xC0-0xDF / page regs.
+    pub(crate) dma: dma::Dma8237,
+    /// ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604); pc machine's ACPI init uses it.
+    pub(crate) acpi_pm: acpi_pm::AcpiPm,
+    /// ACPI Generic Event Device (microvm): poweroff/reset via the hw-reduced ACPI path.
+    pub(crate) ged: ged::Ged,
+    /// Second IOAPIC (microvm): userspace-emulated at 0xfed00000; its RTEs deliver GSI 24+ as MSI.
+    pub(crate) ioapic2: ioapic::IoApic2,
+    /// ACPI HPET at 0xfed00000 (pc machine), matching qemu q35. Shares the address with ioapic2, which
+    /// is only instantiated for the microvm, so the two never coexist.
+    pub(crate) hpet: hpet::Hpet,
+    /// True when the pc machine should service HPET at 0xfed00000 (microvm uses ioapic2 there instead).
+    pub(crate) hpet_enabled: bool,
+    /// Answer legacy PCI CF8 reads (opt-in; see MachineConfig::legacy_pci_config).
+    pub(crate) legacy_pci_config: bool,
+    /// Userspace IOAPIC0 at 0xfec00000 for split-irqchip (KVM drops the in-kernel one). Serviced via
+    /// MMIO below; drives GSI 0-23 (PIT timer GSI2, GED GSI9, ...). Always present but only read/written
+    /// when split is enabled (otherwise KVM's in-kernel IOAPIC handles it).
+    pub(crate) ioapic0: ioapic::IoApic2,
+    /// Last time we injected a split-mode GSI2 (8254) tick via IOAPIC0's RTE.
+    pub(crate) split_last_tick: std::time::Instant,
+    /// Userspace i8254 PIT + i8259 PIC for split-irqchip mode (KVM's are not in the kernel under
+    /// split). The run loop advances it and injects its IRQ0 to the in-kernel LAPIC.
+    pub(crate) pit_pic: pit_pic::PitPic,
+    /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
+    /// the guest acks (device deasserts).
+    /// Per-GSI MSI edge latch: a level assert injects one MSI; cleared when the device deasserts.
+    /// Keyed by GSI (0..48) so the single delivery primitive can guard every MSI-routed line.
+    pub(crate) virtio_msi_latch: [bool; 48],
+    pub(crate) serial: Option<uart8250::SharedSink>,
+    /// The virtio-blk device behind the mmio transport, if a disk was given.
+    pub(crate) blk: Option<VirtioBlkMmio>,
+    /// virtio-net over a second virtio-mmio transport, if config.net is set.
+    pub(crate) net: Option<VirtioNetMmio>,
+    /// virtio-gpu over a third virtio-mmio transport, if config.display is set.
+    pub(crate) gpu: Option<VirtioGpuMmio>,
+    /// Optional virtio-input devices (keyboard + tablet) over extra virtio-mmio slots, fed from VNC.
+    /// Gated behind EASYEMU_INPUT because the guest kernel must have CONFIG_VIRTIO_INPUT to bind them.
+    pub(crate) input_kbd: Option<virtio_input::VirtioInput>,
+    pub(crate) input_tab: Option<virtio_input::VirtioInput>,
+    /// virtio-balloon, when machine.balloon. Holds the RAM host base for madvise.
+    pub(crate) balloon: Option<virtio_balloon::VirtioBalloonMmio>,
+    /// TPM 2.0 TIS over MMIO, when machine.tpm. Relays TPM commands to an external swtpm socket.
+    pub(crate) tpm: Option<tpm_tis::TpmTis>,
+    /// A block device hot-added at runtime on slot 6 (machine.hotplug reserves the ACPI slot).
+    pub(crate) hot_blk: Option<VirtioBlkMmio>,
+    /// Shared queue of VNC input events (key/pointer) drained into the input devices each loop.
+    pub(crate) input_events:
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>,
+    /// Shared framebuffer of the display device (mmio or pci), for the built-in VNC backend.
+    pub(crate) display_fb: Option<virtio_gpu::SharedFb>,
+    /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASYEMU_PCI.
+    pub(crate) pci: Option<pci::PciBridge>,
+    /// The eventfd registered on the virtio GSI; writing it raises the virtio IRQ (KVM_IRQFD).
+    pub(crate) blk_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    pub(crate) net_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    pub(crate) gpu_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    pub(crate) pci_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
+    pub(crate) serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+    /// The 16550A model behind COM1 (full register set, so probing guests see a sane chip).
+    pub(crate) uart: std::sync::Arc<std::sync::Mutex<uart8250::Uart8250>>,
+    /// Minimal i8042 keyboard controller (ports 0x64 status / 0x60 data) so atkbdc/atkbd and the
+    /// kernel's status-poll DELAY loops both terminate promptly.
+    pub(crate) i8042: i8042::I8042,
+}
+
+/// Immutable context a device-manager method needs. Cheap to `Clone` (two `Arc` bumps) so an AP
+/// thread can own its own copy.
+#[derive(Clone)]
+pub struct DevCtx {
+    pub vm: std::sync::Arc<kvm_ioctls::VmFd>,
+    pub memory: std::sync::Arc<GuestMemoryMmap>,
+    pub split_irqchip: bool,
+    pub virtio_irq_base: u32,
+    pub ecam_base: u64,
+    pub serial_path_for_tick: Option<String>,
+}
+
+impl Devices {
+    /// Deliver any MSI a PCI device raised (e.g. NVMe completing a command) by injecting it into the
+    /// guest via KVM's signal_msi. This models the device's MSI interrupt without needing ACPI _PRT or
+    /// a level-triggered GSI wire: the driver programmed the MSI address (LAPIC) + data (vector) into
+    /// the device's MSI capability, and we reproduce exactly that message.
+    pub(crate) fn drain_pci_msi(&mut self, ctx: &DevCtx) {
+        let mut msgs: Vec<(u64, u32)> = Vec::new();
+        if let Some(br) = self.pci.as_mut() {
+            for slot in br.slots.iter_mut() {
+                if let Some((addr, data)) = slot.dev_obj.take_pending_msi() {
+                    msgs.push((addr, data));
+                }
+            }
+        }
+        for (addr, data) in msgs {
+            if let Err(e) = signal_msi_raw(&ctx.vm, addr, data) {
+                tracing::warn!(err = %e, "signal_msi failed");
+            }
+        }
+    }
+
+    /// Shared framebuffer of the display device (if a display is configured), for a VNC backend.
+    pub fn display_fb(&self) -> Option<virtio_gpu::SharedFb> {
+        self.display_fb.clone()
+    }
+
+    /// Ask the guest to give back `pages` pages via virtio-balloon (no-op if balloon is disabled).
+    /// This writes config `num_pages` and raises a config interrupt; the guest's balloon driver then
+    /// inflates on its own. Drive it from a host loop / metrics threshold for memory overcommit.
+    pub fn request_balloon(&mut self, pages: u32) {
+        if let Some(b) = self.balloon.as_mut() {
+            b.request_inflate(pages);
+        }
+    }
+
+    /// Pages the guest has currently ballooned (returned to the host).
+    pub fn balloon_actual(&self) -> u32 {
+        self.balloon.as_ref().map(|b| b.actual_pages()).unwrap_or(0)
+    }
+
+    /// HOT-ADD a block device at the spare slot 6 (requires `machine.hotplug` so the ACPI node exists).
+    /// The guest's virtio-mmio driver discovers the new device on its next bus scan / GED event. Returns
+    /// an error if hotplug wasn't reserved at boot or a device is already attached.
+    pub fn hotplug_disk(
+        &mut self,
+        ctx: &DevCtx,
+        path: &str,
+        work_dir: &str,
+    ) -> Result<(), VmmError> {
+        if self.hot_blk.is_some() {
+            return Err(VmmError::Load("hotplug slot 6 already occupied".into()));
+        }
+        let file = diskfile::open_disk(path, false, work_dir)
+            .map_err(|e| VmmError::Load(format!("hotplug open {path}: {e}")))?;
+        let dev = VirtioBlkMmio::new(file, ctx.virtio_irq_base + 6)
+            .map_err(|e| VmmError::Load(format!("hotplug blk: {e}")))?;
+        self.hot_blk = Some(dev);
+        // Nudge the guest to rescan the virtio-mmio bus: raise a GED device-hotplug event (bit 2) and
+        // IRQ9, matching qemu's ACPI hotplug notify. The guest's acpi_ged handler reads it.
+        self.ged.set_event(1 << 2);
+        let _ = ctx.vm.set_irq_line(9, true);
+        tracing::info!(path = %path, "hotplug: virtio-blk attached at slot 6");
+        Ok(())
+    }
+
+    /// HOT-REMOVE the slot-6 block device (the guest should unmount first; we detach the device and the
+    /// next MMIO access to the slot returns all-ones as an absent device would).
+    pub fn hotunplug_disk(&mut self, ctx: &DevCtx) -> bool {
+        if self.hot_blk.take().is_some() {
+            self.ged.set_event(1 << 2);
+            let _ = ctx.vm.set_irq_line(9, true);
+            tracing::info!("hotplug: virtio-blk at slot 6 removed");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Shared queue that the VNC backend pushes keyboard/pointer events into; the run loop drains it
+    /// into the virtio-input devices. Returned even when input is disabled (pushes are then ignored).
+    pub fn input_queue(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>
+    {
+        self.input_events.clone()
+    }
+
+
+    /// Single IRQ-delivery primitive (the `InterruptManager` of this VMM). Given a GSI and its
+    /// desired level, pick the one transport that can reach the guest:
+    ///  * GSI >= 24  -> userspace IOAPIC2 RTE -> KVM_SIGNAL_MSI (in-kernel irqchip has no route)
+    ///  * split       -> userspace IOAPIC0 RTE -> KVM_SIGNAL_MSI (no in-kernel IOAPIC0)
+    ///  * otherwise   -> KVM_IRQ_LINE (in-kernel IOAPIC0/PIC)
+    /// MSI-routed lines are edge latched (a level that stays high injects one MSI; the guest ACKs and
+    /// the device deasserts), so a level re-asserted every loop does not storm the guest. This replaces
+    /// the four hand-written copies of the same logic that used to live at each device site.
+    pub(crate) fn inject_irq(&mut self, gsi: u32, level: bool, ctx: &DevCtx) {
+        if level {
+            let routed_msi = if gsi >= 24 {
+                Some(self.ioapic2.msi_for_gsi(gsi, true))
+            } else if ctx.split_irqchip {
+                Some(self.ioapic0.msi_for_gsi(gsi, true))
+            } else {
+                None
+            };
+            match routed_msi {
+                Some(Some((addr, data))) => {
+                    let idx = gsi as usize;
+                    if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
+                        if signal_msi_raw(&ctx.vm, addr, data).is_ok() {
+                            self.virtio_msi_latch[idx] = true;
+                        }
+                    }
+                }
+                Some(None) => { /* RTE not programmed yet; nothing to deliver */ }
+                None => {
+                    // In-kernel IOAPIC/PIC (gsi<24): a LEVEL line. Only assert when it is not already
+                    // asserted, so we do not flood KVM with KVM_IRQ_LINE every loop iteration.
+                    // MEASURED: without this dedup easyemu issued ~393k KVM_IRQ_LINE vs 106k KVM_RUN
+                    // (3.7x per run; qemu keeps ~1:1) -- a re-assert storm that starves the vCPU.
+                    let idx = gsi as usize;
+                    if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
+                        let _ = ctx.vm.set_irq_line(gsi, true);
+                        self.virtio_msi_latch[idx] = true;
+                    }
+                }
+            }
+        } else {
+            match self.virtio_msi_latch.get_mut(gsi as usize) {
+                Some(latched) if *latched => {
+                    *latched = false;
+                    // MSI lines are edge triggered: lowering is just clearing the latch. A KVM_IRQ_LINE
+                    // (level) line needs an explicit deassert when we were the ones asserting it.
+                    if gsi < 24 && !ctx.split_irqchip {
+                        let _ = ctx.vm.set_irq_line(gsi, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Apply pending assert/deassert actions for every interrupt-capable device to the KVM irq lines.
+    /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
+    /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
+    /// Advance the userspace i8254 PIT by the wall-clock elapsed since the last call and, if IRQ0
+    /// fired, deliver it as the guest's timer interrupt (GSI2 via IOAPIC0 under split). This is called
+    /// from BOTH the vCPU run loop (on every exit) AND a dedicated host tick thread: the run-loop call
+    /// alone starves a guest that fully HLTs on the i8254 (FreeBSD's attimer0), because with no vCPU
+    /// exit the PIT would never advance and IRQ0 would never fire, leaving the halted vCPU asleep
+    /// forever. Linux masks this with the in-kernel LAPIC TSC-deadline timer; FreeBSD's i8254 does not.
+    /// Advance the userspace i8254 PIT by the wall-clock elapsed since the last call and, if IRQ0
+    /// fired, deliver it as the guest's timer interrupt. Called from BOTH the vCPU run loop (on every
+    /// exit) AND a dedicated host tick thread (split-irqchip): the run-loop call alone starves a guest
+    /// that fully HLTs on the i8254 (FreeBSD's attimer0), because with no vCPU exit the PIT would never
+    /// advance and IRQ0 would never fire. Linux masks this with the in-kernel LAPIC TSC-deadline timer;
+    /// a PIC-routed i8254 has no such backstop.
+    pub fn advance_pit(&mut self, ctx: &DevCtx) {
+        let now = std::time::Instant::now();
+        let ns = now.duration_since(self.split_last_tick).as_nanos() as u64;
+        self.split_last_tick = now;
+        if ns == 0 {
+            return;
+        }
+        let ticks = self.pit_pic.advance(ns);
+        for _ in 0..ticks {
+            if ctx.split_irqchip {
+                // Split mode: deliver a PIC-routed IRQ0 as an MSI to the BSP LAPIC. This is the only
+                // consumer of pending_vector().
+                if let Some(vec) = self.pit_pic.pending_vector() {
+                    let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
+                }
+            }
+            // Also offer it on the IOAPIC0 RTE2 route for guests that route the timer there.
+            if self.ioapic0.msi_for_gsi(2, true).is_some() {
+                self.inject_irq(2, true, ctx);
+                self.inject_irq(2, false, ctx);
+            } else if !ctx.split_irqchip {
+                // KERNEL-irqchip: the in-kernel IOAPIC owns GSI2. We still must deliver the userspace
+                // PIT tick, otherwise the guest gets NO periodic timer interrupt (MEASURED: qemu
+                // injects IRQ 0x20/GIS2 3319x, easyemu 0x -> macOS/Windows never advance). Drive it
+                // through inject_irq, which in kernel mode does KVM_IRQ_LINE(GSI2) to the in-kernel
+                // IOAPIC (edge pulse high then low).
+                self.inject_irq(2, true, ctx);
+                self.inject_irq(2, false, ctx);
+            }
+        }
+    }
+
+    pub(crate) fn drive_irq_lines(&mut self, ctx: &DevCtx) {
+        // ASYNC virtio-blk: reap any io_uring completions that finished since the last loop, post their
+        // used entries, and submit any requests the guest queued while we were in KVM_RUN. This is what
+        // lets queue depth form; doing it before KVM_RUN means a completed read raises its IRQ and
+        // wakes the guest on the very next entry. Cheap and non-blocking when nothing is pending.
+        if let Some(b) = self.blk.as_mut() {
+            b.poll(&ctx.memory);
+        }
+        // Advance the userspace i8254 PIT by the wall-clock elapsed since the last call, so its
+        // counters actually decrement and IRQ0 fires. NetBSD's `delay()` polls the PIT counter; if
+        // the counter never decreases (because we never advanced it), delay() spins forever writing
+        // to the PIT control port (0x43) — the observed NetBSD freeze. Linux/FreeBSD use TSC/LAPIC
+        // for delay and are unaffected. Under split there is no in-kernel PIT, so this userspace
+        // model is the only source of IRQ0.
+        self.advance_pit(ctx);
+        // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off).
+        if let Some(t) = self.tpm.as_mut() {
+            if std::mem::take(&mut t.deassert) {
+                self.inject_irq(TPM_TIS_GSI, false, ctx);
+            } else if t.irq_pending {
+                self.inject_irq(TPM_TIS_GSI, true, ctx);
+            }
+        }
+        // Service a pending hotplug request (the daemon can't touch `&mut MicroVm`; the run loop can).
+        if let Some(path) = HOTPLUG_REQ.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let wd = ctx
+                .serial_path_for_tick
+                .clone()
+                .and_then(|p| {
+                    std::path::Path::new(&p)
+                        .parent()
+                        .map(|d| d.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| "/tmp".into());
+            if path.is_empty() {
+                self.hotunplug_disk(ctx);
+            } else if let Err(e) = self.hotplug_disk(ctx, &path, &wd) {
+                tracing::warn!(err = %e, "hotplug failed");
+            }
+        }
+        // Pump frames the TAP reader thread received into the guest RX queue. This must run before the
+        // net IRQ delivery below so a freshly-queued frame asserts the line in the same pass. When
+        // there is no tap backend this is a cheap no-op.
+        if self.net.is_some() {
+            let mem = ctx.memory.clone();
+            if let Some(n) = self.net.as_mut() {
+                if n.pump_tap_rx(&mem) {
+                    n.irq_pending = true;
+                }
+            }
+        }
+        // Drain VNC input events into the virtio-input devices and deliver them to the guest.
+        if self.input_kbd.is_some() || self.input_tab.is_some() {
+            let evs: Vec<virtio_input::InputEvent> = {
+                let mut q = self.input_events.lock().unwrap_or_else(|e| e.into_inner());
+                q.drain(..).collect()
+            };
+            for ev in evs {
+                // Pointer/ABS events go to the tablet; key events to the keyboard.
+                if ev.type_ == 0x03 /* EV_ABS */ || ev.type_ == 0x02
+                /* EV_REL */
+                {
+                    if let Some(t) = self.input_tab.as_mut() {
+                        t.pending.push_back(ev);
+                    }
+                    if let Some(k) = self.input_kbd.as_mut() {
+                        k.pending.push_back(ev);
+                    }
+                } else {
+                    if let Some(k) = self.input_kbd.as_mut() {
+                        k.pending.push_back(ev);
+                    }
+                    if let Some(t) = self.input_tab.as_mut() {
+                        t.pending.push_back(ev);
+                    }
+                }
+            }
+            let mem = ctx.memory.clone();
+            let mut kbd_irq = false;
+            let mut tab_irq = false;
+            if let Some(k) = self.input_kbd.as_mut() {
+                kbd_irq = k.flush_events(&mem);
+            }
+            if let Some(t) = self.input_tab.as_mut() {
+                tab_irq = t.flush_events(&mem);
+            }
+            // Deliver a level interrupt on the input GSIs. GSI<24 (acpi=off, in-kernel IOAPIC0) uses
+            // KVM_IRQ_LINE; GSI>=24 (ACPI-on, our ioapic2) must be injected as an MSI through the
+            // guest-programmed IOAPIC2 redirection entry, exactly like blk/net/gpu — KVM's in-kernel
+            // irqchip has no route for those. The latch avoids re-injecting while the level is high.
+            let kbd_gsi = ctx.virtio_irq_base + 3;
+            let tab_gsi = ctx.virtio_irq_base + 4;
+            let kbd_deassert = self.input_kbd.as_ref().map(|k| k.deassert).unwrap_or(false);
+            let tab_deassert = self.input_tab.as_ref().map(|t| t.deassert).unwrap_or(false);
+            if let Some(k) = self.input_kbd.as_mut() {
+                k.deassert = false;
+            }
+            if let Some(t) = self.input_tab.as_mut() {
+                t.deassert = false;
+            }
+            if kbd_irq {
+                self.inject_irq(kbd_gsi, true, ctx);
+            } else if kbd_deassert {
+                self.inject_irq(kbd_gsi, false, ctx);
+            }
+            if tab_irq {
+                self.inject_irq(tab_gsi, true, ctx);
+            } else if tab_deassert {
+                self.inject_irq(tab_gsi, false, ctx);
+            }
+        }
+        // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
+        // IRQ4 ~21k times per boot). vm-superio's Trigger sets `uart.irq`; drive the level line here
+        // and it is lowered when the guest reads IIR. Without this the console write blocks the guest.
+        {
+            static SER_IRQ: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let want = self
+                .uart
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .irq
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let had = SER_IRQ.swap(want, std::sync::atomic::Ordering::SeqCst);
+            if want != had {
+                // Route the serial IRQ through the unified delivery primitive: split -> userspace
+                // IOAPIC0 MSI (no in-kernel IOAPIC0), kernel -> KVM_IRQ_LINE.
+                self.inject_irq(4, want, ctx);
+            }
+        }
+
+        // (The userspace i8254 PIT / i8259 PIC tick is serviced in the run loop, not here, so it can
+        // inject a real IRQ0 via signal_msi and wake an idle vCPU — see the PIT block before vcpu.run().)
+
+        // = VIRTIO-mmio IRQ DELIVERY (ONE path for all three layouts) ===================
+        // Every virtio-mmio device signals its completion through the single `inject_irq` primitive,
+        // which picks the transport (IOAPIC2 MSI for GSI>=24, IOAPIC0 MSI under split, else
+        // KVM_IRQ_LINE) and edge-latches MSI lines. The old code had a separate hand-written block for
+        // each layout, which is exactly how a completion path went missing under split before.
+        let base = ctx.virtio_irq_base;
+        {
+            // (blk_gsi, net_gsi, gpu_gsi, balloon_gsi, hot_gsi) -> (present, pending, deassert)
+            let blk_worker_irq = self.blk.as_mut().map(|b| b.take_worker_irq()).unwrap_or(false);
+            if blk_worker_irq {
+                let gsi = ctx.virtio_irq_base;
+                self.inject_irq(gsi, true, ctx);
+            }
+            let blk = self.blk.as_mut().map(|b| {
+                let p = b.irq_pending;
+                let d = std::mem::take(&mut b.deassert);
+                (p, d)
+            });
+            let net = self.net.as_mut().map(|n| {
+                let p = n.irq_pending;
+                let d = std::mem::take(&mut n.deassert);
+                (p, d)
+            });
+            let gpu = self.gpu.as_mut().map(|g| {
+                let p = g.core.irq_pending;
+                let d = std::mem::take(&mut g.core.deassert);
+                (p, d)
+            });
+            let bal = self.balloon.as_mut().map(|b| {
+                let p = b.irq_pending;
+                let d = std::mem::take(&mut b.deassert);
+                (p, d)
+            });
+            let hot = self.hot_blk.as_mut().map(|b| {
+                let p = b.irq_pending;
+                let d = std::mem::take(&mut b.deassert);
+                (p, d)
+            });
+            let devs: [(u32, Option<(bool, bool)>); 5] = [
+                (base, blk),
+                (base + 1, net),
+                (base + 2, gpu),
+                (base + 5, bal),
+                (base + 6, hot),
+            ];
+            for (gsi, sig) in devs {
+                if let Some((pending, deassert)) = sig {
+                    if deassert {
+                        self.inject_irq(gsi, false, ctx);
+                    } else if pending {
+                        self.inject_irq(gsi, true, ctx);
+                    }
+                }
+            }
+        }
+
+        let pci_irqs: Vec<(u32, bool, bool)> = self
+            .pci
+            .as_mut()
+            .map(|br| {
+                br.slots
+                    .iter_mut()
+                    .map(|slot| {
+                        let (assert, deassert) = slot.dev_obj.irq_actions();
+                        (slot.dev_obj.gsi().unwrap_or(PCI_BLK_GSI), assert, deassert)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (gsi, assert, deassert) in pci_irqs {
+            if deassert {
+                self.inject_irq(gsi, false, ctx);
+            } else if assert {
+                self.inject_irq(gsi, true, ctx);
+            }
+        }
+    }
+}
