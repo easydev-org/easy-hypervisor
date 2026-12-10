@@ -19,6 +19,9 @@ pub mod acpi;
 pub mod acpi_pm;
 pub mod cpuio;
 pub mod exec;
+pub mod hv;
+pub mod hv_kvm;
+pub mod runtime;
 pub mod ahci;
 pub mod cmos;
 pub mod dma;
@@ -179,7 +182,7 @@ static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 static BSP_ENTERED_GUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Result of servicing one vCPU exit.
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum ExitAction {
     Continue,
     Stop,

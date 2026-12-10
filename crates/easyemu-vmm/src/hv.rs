@@ -1,0 +1,164 @@
+//! Hypervisor abstraction (the OpenVMM `virt` crate shape).
+//!
+//! easyemu today runs on KVM only, but the architecture must not *require* KVM: the goal is that a
+//! different VMX backend — Microsoft Hypervisor (mshv), WHPX, a bare-metal VMX driver, or an
+//! easyos-style `SYS_VCPU_*` capability backend — can be dropped in later **without touching the
+//! vCPU loop, the device model, or `CpuIo`**.
+//!
+//! This module is the seam. It defines:
+//!   * [`Exit`] — a hypervisor-neutral description of why the guest returned to the host (an I/O or
+//!     MMIO access, HLT, shutdown, an MSR access, an internal error, ...). Devices and the run loop
+//!     are written against *this*, not against `kvm_ioctls::VcpuExit`.
+//!   * [`Hypervisor`] — opens the backend (`/dev/kvm` today; an MSR/ioctl handle or a capability
+//!     endpoint tomorrow) and creates a [`Vm`].
+//!   * [`Vm`] / [`Vcpu`] — the minimal mechanism a driver needs: create a vCPU, run it, and read back
+//!     the `Exit`.
+//!
+//! The KVM implementation lives in `hv_kvm.rs` behind these traits; the rest of the VMM depends only
+//! on this file. A second backend is a new file implementing the same traits — nothing else changes.
+//!
+//! Deliberately small: this is a *seam*, not a full port. The concrete device model still calls the
+//! existing KVM-specific code through an adapter until the neutral traits are gradually adopted; the
+//! point is that the boundary (`Exit`, the traits) exists and is tested, so "swap the backend" is a
+//! future file, not a future rewrite.
+
+use std::future::Future;
+
+/// One MMIO or PIO access the guest asked the host to service.
+#[derive(Debug)]
+pub enum IoAccess<'a> {
+    /// `KVM_EXIT_IO` in/out: `port` is the x86 I/O port, `data` the bytes transferred.
+    PioIn { port: u16, data: &'a mut [u8] },
+    PioOut { port: u16, data: &'a [u8] },
+    /// `KVM_EXIT_MMIO` read/write: `addr` is the guest-physical address.
+    MmioRead { addr: u64, data: &'a mut [u8] },
+    MmioWrite { addr: u64, data: &'a [u8] },
+}
+
+/// A hypervisor-neutral vCPU exit. Deliberately a small, closed set covering what the device model and
+/// run loop must react to; backend-specific oddities are folded into [`Exit::Other`].
+#[derive(Debug)]
+pub enum Exit<'a> {
+    /// A port or memory-mapped I/O access to service (the common case on x86).
+    Io(IoAccess<'a>),
+    /// The guest executed HLT.
+    Hlt,
+    /// The guest requested shutdown (triple fault / poweroff).
+    Shutdown,
+    /// The guest wrote/read an MSR the backend forwarded to userspace.
+    MsrWrite { index: u32, data: u64 },
+    MsrRead { index: u32, error: u32 },
+    /// The guest is halted / an interrupt window opened / a spurious wake — no device action.
+    Yield,
+    /// A backend-internal error with a printable reason.
+    InternalError(&'a str),
+    /// Anything else (backend-specific); carries the raw reason code for diagnostics.
+    Other(u32),
+}
+
+impl Exit<'_> {
+    /// True if this exit carries an I/O access (so the loop should route it to `CpuIo`).
+    pub fn is_io(&self) -> bool {
+        matches!(self, Exit::Io(_))
+    }
+}
+
+/// Errors a hypervisor backend can return. Backend-neutral.
+#[derive(Debug)]
+pub enum HvError {
+    /// The backend is not available on this machine (e.g. `/dev/kvm` missing, VT-x absent).
+    Unavailable(String),
+    /// An operation failed; the string is the backend's message.
+    Backend(String),
+}
+
+impl std::fmt::Display for HvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HvError::Unavailable(s) => write!(f, "hypervisor unavailable: {s}"),
+            HvError::Backend(s) => write!(f, "hypervisor error: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for HvError {}
+
+/// A named hypervisor backend (KVM, mshv, whpx, native-vmx, ...). Opening one yields a [`Vm`].
+pub trait Hypervisor {
+    /// The VM type this backend creates.
+    type Vm: Vm;
+
+    /// Human-readable backend name (for logs / choosing a backend).
+    fn name(&self) -> &'static str;
+
+    /// Create a VM with `mem_bytes` of guest RAM.
+    fn create_vm(&self, mem_bytes: u64) -> Result<Self::Vm, HvError>;
+}
+
+/// A virtual machine on some backend.
+pub trait Vm {
+    /// The vCPU type.
+    type Vcpu: Vcpu;
+
+    /// Create vCPU number `id` (0 = BSP).
+    fn create_vcpu(&self, id: u32) -> Result<Self::Vcpu, HvError>;
+}
+
+/// A virtual CPU on some backend.
+pub trait Vcpu {
+    /// Run until the next exit; return the neutral [`Exit`]. The returned borrow points into the
+    /// backend's shared run page and is valid until the next `run`.
+    fn run(&mut self) -> Result<Exit<'_>, HvError>;
+}
+
+/// A boxed future, so trait methods that are async can stay object-safe if needed later.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A do-nothing backend proving the traits are implementable without KVM — i.e. the seam is real.
+    struct NullVm;
+    struct NullVcpu;
+    struct NullHv;
+
+    impl Hypervisor for NullHv {
+        type Vm = NullVm;
+        fn name(&self) -> &'static str {
+            "null"
+        }
+        fn create_vm(&self, _mem: u64) -> Result<NullVm, HvError> {
+            Ok(NullVm)
+        }
+    }
+    impl Vm for NullVm {
+        type Vcpu = NullVcpu;
+        fn create_vcpu(&self, _id: u32) -> Result<NullVcpu, HvError> {
+            Ok(NullVcpu)
+        }
+    }
+    impl Vcpu for NullVcpu {
+        fn run(&mut self) -> Result<Exit<'_>, HvError> {
+            Ok(Exit::Hlt)
+        }
+    }
+
+    #[test]
+    fn traits_are_backend_agnostic() {
+        // A non-KVM backend implements the same three traits and drives the same neutral Exit.
+        let hv: Box<dyn Hypervisor<Vm = NullVm>> = Box::new(NullHv);
+        assert_eq!(hv.name(), "null");
+        let vm = hv.create_vm(0x1000).unwrap();
+        let mut vcpu = vm.create_vcpu(0).unwrap();
+        assert!(matches!(vcpu.run().unwrap(), Exit::Hlt));
+    }
+
+    #[test]
+    fn io_classification_is_neutral() {
+        let mut buf = [0u8; 4];
+        let e = Exit::Io(IoAccess::PioIn { port: 0x3f8, data: &mut buf });
+        assert!(e.is_io());
+        assert!(!Exit::Hlt.is_io());
+    }
+}
