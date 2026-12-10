@@ -685,6 +685,10 @@ impl VirtioNetMmio {
             // writable descriptors.
             let mut hdr = [0u8; NET_HDR_LEN];
             hdr[0] = 0; // flags: no csum needed
+            // virtio 1.x: a modern device MUST set num_buffers (bytes 10..12) to the number of RX
+            // buffers used, even without MRG_RXBUF. Setting it to 1 is the correct single-buffer value;
+            // a driver that validates it (strict stacks) otherwise sees a zero count.
+            hdr[10..12].copy_from_slice(&1u16.to_le_bytes());
             let mut written: u32 = 0;
             // First writable descriptor gets header+frame.
             let mut placed_hdr = false;
