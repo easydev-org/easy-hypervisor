@@ -85,6 +85,11 @@ pub struct VirtioPciNet {
     legacy_guest_features: u64,
     /// Legacy queue-select register.
     legacy_queue_select: u16,
+    /// MODERN-with-INTx mode (EASYEMU_NET_NO_MSIX=1): a modern (0x1041, rev 1) single-memory-BAR
+    /// device with NO MSI-X capability, delivering completion via the level INTx line. This is the
+    /// shape illumos's vioif accepted earlier (it attaches but its mac_register fails when MSI-X is
+    /// offered); the modern virtio vendor caps + config are unchanged, only the MSI-X cap/BAR is dropped.
+    no_msix: bool,
 }
 
 /// Legacy virtio-0.9.5 I/O-port BAR size: register window (0x00..) + virtio_net_config from 0x14.
@@ -108,6 +113,7 @@ impl VirtioPciNet {
             legacy_guestfeat_write: 0,
             legacy_guest_features: 0,
             legacy_queue_select: 0,
+            no_msix: std::env::var_os("EASYEMU_NET_NO_MSIX").is_some(),
         }
     }
 
@@ -392,6 +398,10 @@ impl PciDevice for VirtioPciNet {
             // One legacy 0.9.5 I/O-port BAR0 (register window + virtio_net_config). No MSI-X.
             return vec![Bar::io(LEGACY_IO_BAR_SIZE)];
         }
+        if self.no_msix {
+            // Modern single-memory-BAR device, INTx only (no MSI-X table BAR).
+            return vec![Bar::mem(BAR0_SIZE)];
+        }
         vec![Bar::mem(BAR0_SIZE), Bar::mem(MSIX_BAR_SIZE)]
     }
 
@@ -533,6 +543,11 @@ impl PciDevice for VirtioPciNet {
         let notify_next_pos = 0x50 - 0x40 + 1;
         caps[notify_next_pos] = isr_at as u8;
         caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, dev_at as u8));
+        if self.no_msix {
+            // Terminate the chain at the device cap (next = 0): no MSI-X capability at all.
+            caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, 0x00));
+            return Some(caps);
+        }
         caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, MSIX_CAP_AT));
         // MSI-X capability (PCI 3.0 6.8.2), LAST in the chain.
         {
@@ -557,8 +572,8 @@ impl PciDevice for VirtioPciNet {
     }
 
     fn config_read(&self, off: u8) -> Option<u8> {
-        if self.legacy_mode {
-            return None;
+        if self.legacy_mode || self.no_msix {
+            return None; // no MSI-X cap in these modes
         }
         if off >= MSIX_CAP_AT && off < MSIX_CAP_AT + 12 {
             let mut c = [0u8; 12];
