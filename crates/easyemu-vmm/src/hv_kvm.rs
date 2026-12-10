@@ -70,3 +70,100 @@ mod tests {
         assert!(matches!(from_kvm(VcpuExit::IrqWindowOpen), Exit::Yield));
     }
 }
+
+// ============================================================================================
+// KVM as one concrete backend of the hv traits
+// ============================================================================================
+//
+// This is what "KVM is just one backend" means in code: `KvmHv`/`KvmVm`/`KvmVcpu` implement the
+// neutral `crate::hv::{Hypervisor, Vm, Vcpu}` traits. A second VMX backend (mshv/whpx/bare-VMX/easyos)
+// implements the SAME traits in a sibling file; the run loop and device model are already written
+// against the traits, so nothing else changes. This wrapper is intentionally thin: it owns a
+// `kvm_ioctls::VmFd` (the existing device setup continues to hold the rich KVM objects), and exists to
+// *prove the seam* and to be the drop-in point when the neutral traits are adopted incrementally.
+
+use crate::hv::{HvError, Hypervisor, Vcpu, Vm};
+use kvm_ioctls::{VmFd, VcpuFd};
+
+/// A KVM backend conforming to the neutral [`Hypervisor`] trait.
+pub struct KvmHv {
+    kvm: kvm_ioctls::Kvm,
+}
+
+impl KvmHv {
+    /// Open `/dev/kvm`.
+    pub fn open() -> Result<Self, HvError> {
+        kvm_ioctls::Kvm::new()
+            .map(|kvm| KvmHv { kvm })
+            .map_err(|e| match e.errno() {
+                libc::ENOENT | libc::ENODEV => {
+                    HvError::Unavailable(format!("/dev/kvm unavailable: {e}"))
+                }
+                _ => HvError::Backend(format!("open /dev/kvm: {e}")),
+            })
+    }
+}
+
+impl Hypervisor for KvmHv {
+    type Vm = KvmVm;
+
+    fn name(&self) -> &'static str {
+        "kvm"
+    }
+
+    fn create_vm(&self, _mem_bytes: u64) -> Result<KvmVm, HvError> {
+        self.kvm
+            .create_vm()
+            .map(|vm| KvmVm { vm })
+            .map_err(|e| HvError::Backend(format!("KVM_CREATE_VM: {e}")))
+    }
+}
+
+/// A KVM VM conforming to [`Vm`].
+pub struct KvmVm {
+    vm: VmFd,
+}
+
+impl KvmVm {
+    /// Borrow the underlying KVM VM fd (for the existing device-setup path that needs it).
+    pub fn vm_fd(&self) -> &VmFd {
+        &self.vm
+    }
+}
+
+impl Vm for KvmVm {
+    type Vcpu = KvmVcpu;
+
+    fn create_vcpu(&self, id: u32) -> Result<KvmVcpu, HvError> {
+        self.vm
+            .create_vcpu(id as u64)
+            .map(|vcpu| KvmVcpu { vcpu })
+            .map_err(|e| HvError::Backend(format!("KVM_CREATE_VCPU: {e}")))
+    }
+}
+
+/// A KVM vCPU conforming to [`Vcpu`].
+pub struct KvmVcpu {
+    vcpu: VcpuFd,
+}
+
+impl KvmVcpu {
+    /// Borrow the underlying KVM vCPU fd.
+    pub fn vcpu_fd(&self) -> &VcpuFd {
+        &self.vcpu
+    }
+    /// Mutable borrow, for setup (regs/sregs/cpuid) by the existing path.
+    pub fn vcpu_fd_mut(&mut self) -> &mut VcpuFd {
+        &mut self.vcpu
+    }
+}
+
+impl Vcpu for KvmVcpu {
+    fn run(&mut self) -> Result<crate::hv::Exit<'_>, HvError> {
+        match self.vcpu.run() {
+            Ok(ex) => Ok(from_kvm(ex)),
+            Err(e) if e.errno() == libc::EINTR => Ok(crate::hv::Exit::Yield),
+            Err(e) => Err(HvError::Backend(format!("KVM_RUN: {e}"))),
+        }
+    }
+}

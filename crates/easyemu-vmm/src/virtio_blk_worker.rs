@@ -81,41 +81,48 @@ fn worker_main(
             return;
         }
     };
+    // Event-driven completions: register an eventfd that io_uring signals (async form, so it fires per
+    // CQE without an extra userspace-read step) whenever a completion lands. The worker then blocks on
+    // poll(notify, wake, cq) with NO timeout — a pure edge-driven loop, no 1ms polling. This is the
+    // 'device truly awaits I/O' model; latency is the interrupt, not a timer tick.
+    let cq_efd = match vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
+        Ok(e) => {
+            use std::os::unix::io::AsRawFd;
+            if ring.submitter().register_eventfd_async(e.as_raw_fd()).is_ok() {
+                Some(e)
+            } else {
+                None
+            }
+        }
+        Err(_) => None,
+    };
+    let cq_fd = cq_efd.as_ref().map(|e| {
+        use std::os::unix::io::AsRawFd;
+        e.as_raw_fd()
+    });
     let mut q = virtio_queue::Queue::new(QUEUE_MAX).expect("valid");
     let mut first = true;
     let mut inflight: Vec<(u16, u64, bool, u32)> = Vec::new();
 
     loop {
-        // Wait for a kick (notify_fd) or a geometry nudge (wake_fd), but with a SHORT timeout so we also
-        // poll io_uring completions regularly even if the guest is quiet.
-        if let Some(w) = wake_fd {
-            let mut b = [0u8; 8];
-            // SAFETY: nonblocking eventfd read; drains the counter.
-            unsafe {
-                libc::read(w, b.as_mut_ptr() as *mut _, 8);
-            }
-        }
-        {
-            let mut fds = [
-                libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: -1, events: 0, revents: 0 },
-            ];
-            let nf = if let Some(w) = wake_fd {
-                fds[1] = libc::pollfd { fd: w, events: libc::POLLIN, revents: 0 };
-                2
-            } else {
-                1
-            };
-            // SAFETY: valid array; short 1ms timeout bounds completion-reap latency.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), nf as libc::nfds_t, 1) };
-            if rc > 0 {
-                for pfd in fds.iter().take(nf) {
-                    if pfd.revents & libc::POLLIN != 0 {
-                        let mut b = [0u8; 8];
-                        // SAFETY: eventfd counter read.
-                        unsafe {
-                            libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8);
-                        }
+        // Block until the guest kicks the queue (notify_fd), the geometry changes (wake_fd), or an
+        // io_uring completion lands (cq_fd). No timeout: with a completion eventfd registered the loop
+        // is fully edge-driven. If no cq eventfd could be registered, fall back to a 1ms bound.
+        let mut fds = [
+            libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: cq_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+        ];
+        let timeout = if cq_fd.is_some() { -1 } else { 1 };
+        // SAFETY: valid 3-element array; poll writes at most 3 revents and blocks for `timeout` ms.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
+        if rc > 0 {
+            for pfd in fds.iter() {
+                if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
+                    let mut b = [0u8; 8];
+                    // SAFETY: eventfd counter read on a valid registered eventfd.
+                    unsafe {
+                        libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8);
                     }
                 }
             }
