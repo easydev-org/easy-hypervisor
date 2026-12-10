@@ -655,218 +655,110 @@ impl MicroVm {
         let mut cnt = [0u64; 8];
         let mut last_report = std::time::Instant::now();
         let mut mpstate = String::new();
-        loop {
-            // = COOPERATIVE YIELD POINT (OpenVMM pattern) ==============================
-            // At the top of every VP iteration the run loop offers a yield point, exactly like
-            // OpenVMM's `run_vp` (`self.inner.needs_yield.maybe_yield().await;`). Today nothing
-            // requests it except pause/stop, but it is the *cooperative* control edge that replaces
-            // "kill a thread parked in KVM_RUN": a requester flips the flag and this loop returns
-            // Pending once, so the executor can run other work (snapshot servicing, device tasks).
-            // The existing SIGUSR1 wake still covers the case where the vCPU is parked *inside* KVM_RUN
-            //; `maybe_yield` only fires between runs, and its Pending/self-wake still lets pause and
-            // stop take effect promptly when the loop is busy. `block_on` drives it to completion.
-            exec::block_on(self.vp_yield.maybe_yield());
-            // Drive the level-triggered virtio IRQ lines BEFORE entering the guest. Doing this at the
-            // TOP of the iteration is essential: an MMIO ISR read acks the interrupt and marks the line
-            // for deassert, but the MMIO arms `continue` straight back to vcpu.run(), skipping any
-            // bottom-of-loop drive. With the drive only at the bottom, the still-high level INTx was
-            // re-injected on the very next KVM_RUN before we ever dropped it -> an endless spurious
-            // interrupt storm (~100k ISR reads, 99.9% isr=0, for a few hundred real notifications), and
-            // guests crashed at random kernel addresses. Drive here so the deassert lands first.
-            // Graceful stop: an external supervisor's SIGTERM/SIGINT set SHUTDOWN. Return Ok so the
-            // MicroVm drops, running destructors (fds close, overlay flushes) — a clean stop, not a
-            // SIGABRT that skips cleanup.
-            if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
-                || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
-            {
-                tracing::info!("stop requested; stopping VM cleanly");
-                return Ok(());
-            }
-            // PAUSE: hold here (OUTSIDE KVM_RUN) so the full vCPU state is stable and readable. The
-            // state setter for `PAUSED_BY` is written by pause_vm(); we simply spin-sleep until resumed.
-            while PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
-                if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Ok(());
+        // The BSP drives its vCPU through the SAME generic loop as the AP (vp::run_vp_with): the loop
+        // only knows hv::Vcpu and the neutral hv::Exit. before_run = pause/snapshot/IRQ-drive/idle-timer
+        // publish; on_exit = metrics+profile; dispatch = neutral device service + bottom IRQ drive.
+        let profile = tracing::enabled!(tracing::Level::DEBUG);
+        let mut cnt = [0u64; 8];
+        let mut last_report = std::time::Instant::now();
+        let mut mpstate = String::new();
+        let bsp_yield = self.vp_yield.clone();
+        let bsp_devices = self.devices.clone();
+        let bsp_ctx = self.ctx.clone();
+        let bsp_devices2 = self.devices.clone();
+        let bsp_ctx2 = self.ctx.clone();
+        let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu);
+        let _ = crate::vp::run_vp_with(
+            &mut bsp_hv,
+            // before_run: cooperative yield, stop, pause + snapshot, top-of-loop IRQ drive, timer publish.
+            move |v| {
+                exec::block_on(bsp_yield.maybe_yield());
+                if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
+                    || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    tracing::info!("stop requested; stopping VM cleanly");
+                    return crate::vp::Dispatch::Stop;
                 }
-                // Service a pending snapshot op HERE: this thread owns `vcpu`, and we are outside
-                // KVM_RUN, so its full state is stable for KVM_GET_*/SET_*.
-                snapshot::service(&vcpu);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
-            self.devices
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drive_irq_lines(&self.ctx);
-            // (No per-iteration get_lapic here: KVM_GET_LAPIC can mutate LAPIC state, and reading it
-            // every loop iteration stole/clobbered the pending timer interrupt. The optional host
-            // timer thread is disabled by default; split relies on the in-kernel LAPIC timer.)
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                static SD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let n = SD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n % 4000 == 0 {
-                    if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
-                        tracing::info!(
-                            n,
-                            rip = format!("{:#x}", r.rip),
-                            cr0 = format!("{:#x}", sr.cr0),
-                            cr4 = format!("{:#x}", sr.cr4),
-                            efer = format!("{:#x}", sr.efer),
-                            rflags = format!("{:#x}", r.rflags),
-                            "STATE"
-                        );
+                while PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
+                    if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                        return crate::vp::Dispatch::Stop;
                     }
+                    snapshot::service(v.vcpu_fd());
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-            }
-            // OWNFREEZE probe: when EASYEMU_OWNFREEZE is set, every ~60000 loop exits print the BSP
-            // RIP/CR0/CR4/EFER so we can see where firmware/loader code is stuck (e.g. OVMF Bm hang).
-            // Publish the guest's current LAPIC LVT-timer vector into BSP_TIMER_VEC so the host
-            // TIMER_TICK thread can re-inject it to wake a parked (HLT) idle vCPU. Needed because the
-            // RIPBYTES: sample the BSP RIP + the raw instruction bytes at RIP (via page-table walk)
-            // every ~200k iterations. Used to identify an unknown guest kernel spin (e.g. macOS XNU,
-            // Windows ntoskrnl) by its machine code when no symbol table is available.
-            if std::env::var_os("EASYEMU_TIMER_TICK").is_some() {
-                if let Ok(l) = vcpu.get_lapic() {
-                    let lvt = u32::from_le_bytes([
-                        l.regs[0x320] as u8, l.regs[0x321] as u8, l.regs[0x322] as u8, l.regs[0x323] as u8,
-                    ]);
-                    let vec = (lvt & 0xff) as u8;
-                    if vec >= 0x20 {
-                        BSP_TIMER_VEC.store(vec, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
-            // DEADLINE-AWARE HOST TIMER INJECTION (EASYEMU_TSD_INJECT): bypass APICv's undelivered
-            // virtual-APIC timer by injecting the guest's own LVT-timer vector via KVM_SIGNAL_MSI once
-            // its TSC-deadline has actually elapsed. MEASURED: with APICv on, KVM accepts the timer
-            // vector into the virtual-APIC IRR but never injects it to the guest. Only fires when the
-            // deadline genuinely passed (tsc >= tscdl) and is still armed (tscdl != 0), once per arming.
-            // LAPIC/TIMER SNAPSHOT (EASYEMU_LAPICLOG): dump the BSP LVT-timer / initial / current count
-            // and TSC-deadline MSR every ~2000 iterations, to compare LAPIC timer programming between a
-            // working boot (illumos) and a stalled one (FreeBSD: idle cpu0 waiting for a tick).
-            let run_result = vcpu.run();
-            if let Err(e) = &run_result {
-                if e.errno() == libc::EINTR {
-                    continue;
-                }
-            }
-            let ex = run_result?;
-            let is_internal_err = matches!(&ex, VcpuExit::InternalError);
-            // Always-on exit accounting (one relaxed atomic bump; negligible on the exit path).
-            metrics::global().record_exit(match &ex {
-                VcpuExit::IoIn(..) => metrics::ExitKind::IoIn,
-                VcpuExit::IoOut(..) => metrics::ExitKind::IoOut,
-                VcpuExit::MmioRead(..) => metrics::ExitKind::MmioRead,
-                VcpuExit::MmioWrite(..) => metrics::ExitKind::MmioWrite,
-                VcpuExit::Hlt => metrics::ExitKind::Hlt,
-                VcpuExit::Shutdown => metrics::ExitKind::Shutdown,
-                VcpuExit::Intr => metrics::ExitKind::Intr,
-                _ => metrics::ExitKind::Other,
-            });
-            let kind = if profile {
-                Some(match &ex {
-                    VcpuExit::IoOut(..) => 0,
-                    VcpuExit::IoIn(..) => 1,
-                    VcpuExit::MmioRead(..) => 2,
-                    VcpuExit::MmioWrite(..) => 3,
-                    VcpuExit::Hlt => 4,
-                    VcpuExit::Shutdown => 5,
-                    VcpuExit::Intr => 6,
-                    _ => 7,
-                })
-            } else {
-                None
-            };
-            // = HYPERVISOR-NEUTRAL DEVICE-I/O BOUNDARY ===================================
-            // The loop no longer names KVM types at the device boundary: the KVM exit is mapped to the
-            // neutral `hv::Exit` and dispatched through `service_devices_neutral`. The existing
-            // dispatcher is reused behind the adapter, so behaviour is identical — but the calling
-            // convention here is backend-agnostic (a second VMX backend supplies its own Exit).
-            let hv_exit = hv_kvm::from_kvm(ex);
-            let action = {
-                let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-                exec::block_on(cpuio::service_devices_neutral(&mut d, hv_exit, &self.ctx))
-            };
-            if action == ExitAction::Stop {
-                return Ok(());
-            }
-            if is_internal_err {
-                static IE_LOGGED: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let n = IE_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n < 8 {
-                    // Read the raw kvm_run.internal fields: suberror names the failure class
-                    // (1=EMULATION, 2=UNSUPPORTED, 3=HYPERV, 4=IRQ_WINDOW...), ndata+data carry detail.
-                    let (suberror, ndata, d0, d1) = {
-                        let kr = vcpu.get_kvm_run();
-                        // SAFETY: `kr` is the vcpu's own kvm_run mmap; reading its `internal` union is
-                        // valid when exit_reason == KVM_EXIT_INTERNAL_ERROR (which we are handling).
-                        unsafe {
-                            let int = &kr.__bindgen_anon_1.internal;
-                            (int.suberror, int.ndata, int.data[0], int.data[1])
+                LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+                bsp_devices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drive_irq_lines(&bsp_ctx);
+                // Publish the guest's LVT-timer vector for the host TIMER_TICK thread (split mode wake).
+                if std::env::var_os("EASYEMU_TIMER_TICK").is_some() {
+                    if let Ok(l) = v.vcpu_fd().get_lapic() {
+                        let lvt = u32::from_le_bytes([
+                            l.regs[0x320] as u8,
+                            l.regs[0x321] as u8,
+                            l.regs[0x322] as u8,
+                            l.regs[0x323] as u8,
+                        ]);
+                        let vec = (lvt & 0xff) as u8;
+                        if vec >= 0x20 {
+                            BSP_TIMER_VEC.store(vec, std::sync::atomic::Ordering::Relaxed);
                         }
+                    }
+                }
+                crate::vp::Dispatch::Continue
+            },
+            // on_interrupt: a signal-interrupted run just re-enters.
+            || {},
+            // on_exit: metrics + debug exit profile.
+            |ex| {
+                metrics::global().record_exit(match ex {
+                    crate::hv::Exit::Io(crate::hv::IoAccess::PioIn { .. }) => metrics::ExitKind::IoIn,
+                    crate::hv::Exit::Io(crate::hv::IoAccess::PioOut { .. }) => metrics::ExitKind::IoOut,
+                    crate::hv::Exit::Io(crate::hv::IoAccess::MmioRead { .. }) => metrics::ExitKind::MmioRead,
+                    crate::hv::Exit::Io(crate::hv::IoAccess::MmioWrite { .. }) => metrics::ExitKind::MmioWrite,
+                    crate::hv::Exit::Hlt => metrics::ExitKind::Hlt,
+                    crate::hv::Exit::Shutdown => metrics::ExitKind::Shutdown,
+                    crate::hv::Exit::Yield => metrics::ExitKind::Intr,
+                    _ => metrics::ExitKind::Other,
+                });
+                if profile {
+                    let idx = match ex {
+                        crate::hv::Exit::Io(crate::hv::IoAccess::PioOut { .. }) => 0,
+                        crate::hv::Exit::Io(crate::hv::IoAccess::PioIn { .. }) => 1,
+                        crate::hv::Exit::Io(crate::hv::IoAccess::MmioRead { .. }) => 2,
+                        crate::hv::Exit::Io(crate::hv::IoAccess::MmioWrite { .. }) => 3,
+                        crate::hv::Exit::Hlt => 4,
+                        crate::hv::Exit::Shutdown => 5,
+                        crate::hv::Exit::Yield => 6,
+                        _ => 7,
                     };
-                    if let Ok(r) = vcpu.get_regs() {
-                        let sr = vcpu.get_sregs().ok();
-                        tracing::warn!(
-                            rip = format!("{:#x}", r.rip),
-                            rsp = format!("{:#x}", r.rsp),
-                            rax = format!("{:#x}", r.rax),
-                            rbx = format!("{:#x}", r.rbx),
-                            rdx = format!("{:#x}", r.rdx),
-                            suberror,
-                            ndata,
-                            d0 = format!("{:#x}", d0),
-                            d1 = format!("{:#x}", d1),
-                            cr0 = sr
-                                .as_ref()
-                                .map(|s| format!("{:#x}", s.cr0))
-                                .unwrap_or_default(),
-                            cr3 = sr
-                                .as_ref()
-                                .map(|s| format!("{:#x}", s.cr3))
-                                .unwrap_or_default(),
-                            cr4 = sr
-                                .as_ref()
-                                .map(|s| format!("{:#x}", s.cr4))
-                                .unwrap_or_default(),
-                            efer = sr
-                                .as_ref()
-                                .map(|s| format!("{:#x}", s.efer))
-                                .unwrap_or_default(),
-                            cs = sr.as_ref().map(|s| format!("sel={:#x} base={:#x} l={} db={} type={:#x}", s.cs.selector, s.cs.base, s.cs.l, s.cs.db, s.cs.type_)).unwrap_or_default(),
-                            ss = sr.as_ref().map(|s| format!("sel={:#x} base={:#x}", s.ss.selector, s.ss.base)).unwrap_or_default(),
-                            ds = sr.as_ref().map(|s| format!("sel={:#x}", s.ds.selector)).unwrap_or_default(),
-                            tr = sr.as_ref().map(|s| format!("sel={:#x} type={:#x}", s.tr.selector, s.tr.type_)).unwrap_or_default(),
-                            idt = sr.as_ref().map(|s| format!("base={:#x} lim={:#x}", s.idt.base, s.idt.limit)).unwrap_or_default(),
-                            gdt = sr.as_ref().map(|s| format!("base={:#x} lim={:#x}", s.gdt.base, s.gdt.limit)).unwrap_or_default(),
-                            cr2 = sr.as_ref().map(|s| format!("{:#x}", s.cr2)).unwrap_or_default(),
-                            "KVM_EXIT_INTERNAL_ERROR"
+                    cnt[idx] += 1;
+                    if last_report.elapsed().as_secs() >= 1 {
+                        let _ = &mpstate;
+                        tracing::debug!(
+                            ioout = cnt[0], ioin = cnt[1], mmior = cnt[2], mmiow = cnt[3],
+                            hlt = cnt[4], shutdown = cnt[5], intr = cnt[6], other = cnt[7],
+                            "EXIT PROFILE"
                         );
+                        cnt = [0u64; 8];
+                        last_report = std::time::Instant::now();
                     }
                 }
-            }
-            if let Some(idx) = kind {
-                cnt[idx] += 1;
-                if last_report.elapsed().as_secs() >= 1 {
-                    if let Ok(s) = vcpu.get_mp_state() {
-                        mpstate = format!("{:?}", s.mp_state);
-                    }
-                    tracing::debug!(
-                        ioout=cnt[0], ioin=cnt[1], mmior=cnt[2], mmiow=cnt[3],
-                        hlt=cnt[4], shutdown=cnt[5], intr=cnt[6], other=cnt[7],
-                        mp = %mpstate, "EXIT PROFILE"
-                    );
-                    cnt = [0u64; 8];
-                    last_report = std::time::Instant::now();
-                }
-            }
-            // Also drive at the bottom so device work done during this exit (e.g. a queue notify that
-            // raised a new interrupt) is asserted before the next iteration's top-of-loop drive.
-            self.devices
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drive_irq_lines(&self.ctx);
-        }
+            },
+            // dispatch: neutral device service + bottom-of-loop IRQ drive.
+            |ex| {
+                let action = {
+                    let mut d = bsp_devices2.lock().unwrap_or_else(|e| e.into_inner());
+                    exec::block_on(cpuio::service_devices_neutral(&mut d, ex, &bsp_ctx2))
+                };
+                bsp_devices2
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drive_irq_lines(&bsp_ctx2);
+                crate::vp::dispatch_from_action(action)
+            },
+        );
+        Ok(())
     }
 }

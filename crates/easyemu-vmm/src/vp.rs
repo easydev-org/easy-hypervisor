@@ -85,6 +85,62 @@ pub fn dispatch_from_action(a: ExitAction) -> Dispatch {
     }
 }
 
+/// Borrowed-exit variant of [`run_vp`] with a `before_run` hook (top of each iteration; returns
+/// [`Dispatch::Stop`] to end the loop) and an `on_interrupt` hook (called when `run` was
+/// signal-interrupted, before re-entering). Unlike [`run_vp_hooked`], it does NOT pass `&mut V` to the
+/// callbacks: the exit stays borrowed from `vcpu` exactly like the classic loop, and the IO read data
+/// is written straight into `kvm_run` by the device handler (no `commit_read` copy-back). This is the
+/// form the BSP loop uses — it needs `before_run` (pause/snapshot/IRQ-drive/idle-timer publish) but no
+/// per-exit vCPU access, so the borrowed path is both correct and zero-copy.
+pub fn run_vp_with<V, B, I, F, D>(
+    vcpu: &mut V,
+    mut before_run: B,
+    mut on_interrupt: I,
+    mut on_exit: F,
+    mut dispatch: D,
+) -> VpExit
+where
+    V: Vcpu,
+    B: FnMut(&V) -> Dispatch,
+    I: FnMut(),
+    F: FnMut(&Exit<'_>),
+    D: FnMut(Exit<'_>) -> Dispatch,
+{
+    loop {
+        if let Dispatch::Stop = before_run(&*vcpu) {
+            return VpExit::Shutdown;
+        }
+        let ex = match vcpu.run() {
+            Ok(ex) => ex,
+            Err(HvError::NotReady) => {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                continue;
+            }
+            Err(HvError::Interrupted) => {
+                on_interrupt();
+                continue;
+            }
+            Err(HvError::Unavailable(msg)) => {
+                tracing::warn!(%msg, "run_vp: backend unavailable");
+                return VpExit::Failed;
+            }
+            Err(HvError::Backend(msg)) => {
+                tracing::warn!(%msg, "run_vp: backend error");
+                return VpExit::Failed;
+            }
+        };
+        on_exit(&ex);
+        let is_shutdown = matches!(&ex, Exit::Shutdown);
+        match dispatch(ex) {
+            Dispatch::Stop => return VpExit::Shutdown,
+            Dispatch::Continue => {}
+        }
+        if is_shutdown {
+            return VpExit::Shutdown;
+        }
+    }
+}
+
 /// Commit a serviced **owned** I/O read back to the guest. Returned by `dispatch` when it filled read
 /// data. The loop forwards it to [`Vcpu::commit_read`] after the dispatch closure returns (when the
 /// exit's borrow is no longer needed). Only meaningful for `PioIn`/`MmioRead`.

@@ -463,7 +463,7 @@ pub struct MicroVm {
     pub(crate) ctx: DevCtx,
     /// Cooperative yield request for the per-VP loop (OpenVMM's `NeedsYield`). Pause/snapshot/stop and
     /// future device notifications request a yield here; the loop honours it at the top of each iteration.
-    pub(crate) vp_yield: cpuio::NeedsYield,
+    pub(crate) vp_yield: std::sync::Arc<cpuio::NeedsYield>,
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {

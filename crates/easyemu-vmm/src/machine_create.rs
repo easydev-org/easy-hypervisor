@@ -720,7 +720,7 @@ impl MicroVm {
                 ecam_base: PCI_ECAM_ADDR,
                 serial_path_for_tick: config.serial_log.clone(),
             },
-            vp_yield: cpuio::NeedsYield::new(),
+            vp_yield: std::sync::Arc::new(cpuio::NeedsYield::new()),
         })
     }
 
