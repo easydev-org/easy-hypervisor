@@ -118,10 +118,92 @@ pub trait Vcpu {
     /// [`HvError::Interrupted`] for the retry/re-enter conditions so the generic loop handles them.
     fn run(&mut self) -> Result<Exit<'_>, HvError>;
 
+    /// Run and return an **owned** exit (no borrow of `self`), with the I/O bytes copied out. After the
+    /// caller services a read (PioIn/MmioRead) it must call [`Vcpu::commit_read`] with the same data so
+    /// the backend writes it back to the guest. This is the form a generic loop uses when it needs to
+    /// pass `&mut self` to callbacks while the exit is live (which `run`'s borrow forbids).
+    ///
+    /// Default impl: bridges `run()` by copying the exit — backends that can produce an owned exit
+    /// directly (KVM) should override for zero-copy + correct read write-back.
+    fn run_owned(&mut self) -> Result<OwnedExit, HvError> {
+        let ex = self.run()?;
+        Ok(OwnedExit::from_exit(&ex))
+    }
+
+    /// Write serviced read data back to the guest for the most recent [`Vcpu::run_owned`] exit. Only
+    /// meaningful for PioIn/MmioRead. Default: no-op (backends that copy out must override).
+    fn commit_read(&mut self, _data: &[u8]) {}
+
     /// A short diagnostic snapshot (RIP/CR3/RSP/etc.) for the stall/stack watchdog. Returns `None`
     /// when the backend has no such registers (default). Backends that can fill it should.
     fn debug_snapshot(&self) -> Option<VcpuDebug> {
         None
+    }
+}
+
+/// An owned, backend-neutral vCPU exit (I/O bytes copied out), used by [`Vcpu::run_owned`].
+#[derive(Debug)]
+pub enum OwnedExit {
+    PioIn { port: u16, data: Vec<u8> },
+    PioOut { port: u16, data: Vec<u8> },
+    MmioRead { addr: u64, data: Vec<u8> },
+    MmioWrite { addr: u64, data: Vec<u8> },
+    Hlt,
+    Shutdown,
+    MsrWrite { index: u32, data: u64 },
+    MsrRead { index: u32, error: u32 },
+    Yield,
+    InternalError,
+    Other(u32),
+}
+
+impl OwnedExit {
+    /// Copy a borrowed [`Exit`] into an owned form (default `run_owned` path).
+    pub fn from_exit(ex: &Exit<'_>) -> Self {
+        match ex {
+            Exit::Io(IoAccess::PioIn { port, data }) => OwnedExit::PioIn {
+                port: *port,
+                data: data.to_vec(),
+            },
+            Exit::Io(IoAccess::PioOut { port, data }) => OwnedExit::PioOut {
+                port: *port,
+                data: data.to_vec(),
+            },
+            Exit::Io(IoAccess::MmioRead { addr, data }) => OwnedExit::MmioRead {
+                addr: *addr,
+                data: data.to_vec(),
+            },
+            Exit::Io(IoAccess::MmioWrite { addr, data }) => OwnedExit::MmioWrite {
+                addr: *addr,
+                data: data.to_vec(),
+            },
+            Exit::Hlt => OwnedExit::Hlt,
+            Exit::Shutdown => OwnedExit::Shutdown,
+            Exit::MsrWrite { index, data } => OwnedExit::MsrWrite {
+                index: *index,
+                data: *data,
+            },
+            Exit::MsrRead { index, error } => OwnedExit::MsrRead {
+                index: *index,
+                error: *error,
+            },
+            Exit::Yield => OwnedExit::Yield,
+            Exit::InternalError(_) => OwnedExit::InternalError,
+            Exit::Other(c) => OwnedExit::Other(*c),
+        }
+    }
+
+    /// True if this is an I/O exit with mutable read data that must be committed back.
+    pub fn is_read(&self) -> bool {
+        matches!(self, OwnedExit::PioIn { .. } | OwnedExit::MmioRead { .. })
+    }
+
+    /// The read bytes (empty for non-read exits).
+    pub fn read_data(&self) -> &[u8] {
+        match self {
+            OwnedExit::PioIn { data, .. } | OwnedExit::MmioRead { data, .. } => data,
+            _ => &[],
+        }
     }
 }
 

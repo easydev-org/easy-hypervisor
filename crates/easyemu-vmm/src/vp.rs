@@ -85,6 +85,59 @@ pub fn dispatch_from_action(a: ExitAction) -> Dispatch {
     }
 }
 
+/// Commit a serviced **owned** I/O read back to the guest. Returned by `dispatch` when it filled read
+/// data. The loop forwards it to [`Vcpu::commit_read`] after the dispatch closure returns (when the
+/// exit's borrow is no longer needed). Only meaningful for `PioIn`/`MmioRead`.
+pub struct ServicedRead {
+    pub data: Vec<u8>,
+}
+
+/// Like [`run_vp`], but uses [`Vcpu::run_owned`] and passes `&mut V` to the callbacks — so a caller can
+/// run *backend-specific* per-exit work (read KVM regs/MSRs, inject MSRs) *inside* the loop without
+/// the vCPU borrow conflict `run()`'s borrowed exit creates. This is the form that lets the BSP loop's
+/// diagnostics live in a callback while the loop itself stays generic.
+///
+/// `on_exit(&mut V, &OwnedExit)` runs before dispatch and may read the vCPU (e.g. debug regs).
+/// `dispatch(&mut V, OwnedExit) -> (Dispatch, Option<ServicedRead>)` services the exit.
+pub fn run_vp_owned<V, F, D>(vcpu: &mut V, mut on_exit: F, mut dispatch: D) -> VpExit
+where
+    V: Vcpu,
+    F: FnMut(&mut V, &crate::hv::OwnedExit),
+    D: FnMut(&mut V, crate::hv::OwnedExit) -> (Dispatch, Option<ServicedRead>),
+{
+    use crate::hv::OwnedExit;
+    loop {
+        let ex = match vcpu.run_owned() {
+            Ok(ex) => ex,
+            Err(HvError::NotReady) => {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                continue;
+            }
+            Err(HvError::Interrupted) => continue,
+            Err(HvError::Unavailable(msg)) => {
+                tracing::warn!(%msg, "run_vp_owned: backend unavailable");
+                return VpExit::Failed;
+            }
+            Err(HvError::Backend(msg)) => {
+                tracing::warn!(%msg, "run_vp_owned: backend error");
+                return VpExit::Failed;
+            }
+        };
+        on_exit(vcpu, &ex);
+        let stop_now = matches!(ex, OwnedExit::Shutdown);
+        let (d, serviced) = dispatch(vcpu, ex);
+        if let Some(sr) = serviced {
+            vcpu.commit_read(&sr.data);
+        }
+        if let Dispatch::Stop = d {
+            return VpExit::Shutdown;
+        }
+        if stop_now {
+            return VpExit::Shutdown;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +234,48 @@ mod tests {
             }
         }
         let _ = Nv.name();
+    }
+
+    #[test]
+    fn run_vp_owned_dispatch_and_commit() {
+        use crate::hv::{OwnedExit, Vcpu};
+        // Backend: one MmioRead then Shutdown. Records that commit_read received the serviced bytes.
+        struct RdVcpu {
+            step: u32,
+            committed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        }
+        impl Vcpu for RdVcpu {
+            fn run(&mut self) -> Result<Exit<'_>, HvError> {
+                unreachable!("owned path only")
+            }
+            fn run_owned(&mut self) -> Result<OwnedExit, HvError> {
+                self.step += 1;
+                Ok(match self.step {
+                    1 => OwnedExit::MmioRead { addr: 0x1000, data: vec![0, 0, 0, 0] },
+                    _ => OwnedExit::Shutdown,
+                })
+            }
+            fn commit_read(&mut self, data: &[u8]) {
+                *self.committed.lock().unwrap() = data.to_vec();
+            }
+        }
+        let committed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut v = RdVcpu {
+            step: 0,
+            committed: committed.clone(),
+        };
+        let rc = run_vp_owned(
+            &mut v,
+            |_v, _ex| {},
+            |_v, ex| {
+                if let OwnedExit::MmioRead { .. } = ex {
+                    (Dispatch::Continue, Some(ServicedRead { data: vec![1, 2, 3, 4] }))
+                } else {
+                    (Dispatch::Continue, None)
+                }
+            },
+        );
+        assert_eq!(rc, VpExit::Shutdown);
+        assert_eq!(*committed.lock().unwrap(), vec![1, 2, 3, 4]);
     }
 }

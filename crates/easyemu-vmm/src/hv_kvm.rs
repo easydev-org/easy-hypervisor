@@ -148,6 +148,10 @@ pub struct KvmVcpu {
 }
 
 impl KvmVcpu {
+    /// Wrap an existing KVM vCPU fd (used to run an already-configured AP through the generic loop).
+    pub fn from_vcpu_fd(vcpu: VcpuFd) -> Self {
+        KvmVcpu { vcpu }
+    }
     /// Borrow the underlying KVM vCPU fd.
     pub fn vcpu_fd(&self) -> &VcpuFd {
         &self.vcpu
@@ -165,6 +169,67 @@ impl Vcpu for KvmVcpu {
             Err(e) if e.errno() == libc::EINTR => Err(HvError::Interrupted),
             Err(e) if e.errno() == libc::EAGAIN => Err(HvError::NotReady),
             Err(e) => Err(HvError::Backend(format!("KVM_RUN: {e}"))),
+        }
+    }
+
+    fn run_owned(&mut self) -> Result<crate::hv::OwnedExit, HvError> {
+        use crate::hv::OwnedExit;
+        // Run, copy the exit out (data borrowed from kvm_run's mmap), release the borrow, return owned.
+        let owned = match self.vcpu.run() {
+            Ok(kvm_ioctls::VcpuExit::IoIn(port, data)) => {
+                OwnedExit::PioIn { port, data: data.to_vec() }
+            }
+            Ok(kvm_ioctls::VcpuExit::IoOut(port, data)) => {
+                OwnedExit::PioOut { port, data: data.to_vec() }
+            }
+            Ok(kvm_ioctls::VcpuExit::MmioRead(addr, data)) => {
+                OwnedExit::MmioRead { addr, data: data.to_vec() }
+            }
+            Ok(kvm_ioctls::VcpuExit::MmioWrite(addr, data)) => {
+                OwnedExit::MmioWrite { addr, data: data.to_vec() }
+            }
+            Ok(kvm_ioctls::VcpuExit::Hlt) => OwnedExit::Hlt,
+            Ok(kvm_ioctls::VcpuExit::Shutdown) => OwnedExit::Shutdown,
+            Ok(kvm_ioctls::VcpuExit::X86Wrmsr(w)) => {
+                OwnedExit::MsrWrite { index: w.index, data: w.data }
+            }
+            Ok(kvm_ioctls::VcpuExit::X86Rdmsr(r)) => {
+                OwnedExit::MsrRead { index: r.index, error: *r.error as u32 }
+            }
+            Ok(kvm_ioctls::VcpuExit::IrqWindowOpen)
+            | Ok(kvm_ioctls::VcpuExit::Intr)
+            | Ok(kvm_ioctls::VcpuExit::Debug(_)) => OwnedExit::Yield,
+            Ok(kvm_ioctls::VcpuExit::InternalError) => OwnedExit::InternalError,
+            Ok(_) => OwnedExit::Other(255),
+            Err(e) if e.errno() == libc::EINTR => return Err(HvError::Interrupted),
+            Err(e) if e.errno() == libc::EAGAIN => return Err(HvError::NotReady),
+            Err(e) => return Err(HvError::Backend(format!("KVM_RUN: {e}"))),
+        };
+        Ok(owned)
+    }
+
+    fn commit_read(&mut self, data: &[u8]) {
+        // Write serviced read bytes back into the kvm_run MMIO/IO data buffer so the guest sees them on
+        // VM re-entry. The buffer lives in the kvm_run anonymous union (`.io` / `.mmio`).
+        let kr = self.vcpu.get_kvm_run();
+        // SAFETY: reading the exit-specific union; the `run()` that produced the read set this variant.
+        unsafe {
+            match kr.exit_reason {
+                kvm_bindings::KVM_EXIT_IO => {
+                    let io = &kr.__bindgen_anon_1.io;
+                    let size = io.count as usize * io.size as usize;
+                    let n = size.min(data.len());
+                    let base = (&raw const kr.__bindgen_anon_1.io as *const u8)
+                        .add(io.data_offset as usize) as *mut u8;
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), base, n);
+                }
+                kvm_bindings::KVM_EXIT_MMIO => {
+                    let mmio = &mut kr.__bindgen_anon_1.mmio;
+                    let n = (mmio.len as usize).min(data.len()).min(mmio.data.len());
+                    mmio.data[..n].copy_from_slice(&data[..n]);
+                }
+                _ => {}
+            }
         }
     }
 
