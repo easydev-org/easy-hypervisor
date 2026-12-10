@@ -146,22 +146,19 @@ pub struct VirtioPciBlk {
     legacy_cfg_vector: u16,
     /// Legacy MSI-X queue vector (port 0x16 when MSI-X is enabled).
     legacy_queue_vector: u16,
-    /// PURE LEGACY/TRANSITIONAL mode (EASYEMU_BLK_LEGACY=1): expose a legacy 0.9.5 I/O-port BAR0
-    /// (device id 0x1001, revision 0, INTx) instead of the modern-only memory transport. This is what
-    /// qemu presents by default and what a legacy-only driver (DragonFly's virtio_pci, which binds
-    /// device ids 0x1000..0x103F with revision 0) requires. Default off so the modern path (used by
-    /// FreeBSD/Linux/NetBSD/OpenBSD) is byte-for-byte unchanged.
+    /// Legacy/transitional mode (EASYEMU_BLK_LEGACY=1): a 0.9.5 I/O-port BAR0 (devid 0x1001, rev 0,
+    /// INTx) instead of the modern-only memory transport, for legacy-only drivers (DragonFly)
+    /// that bind ids 0x1000..0x103F/rev 0. Off by default so the modern path is unchanged.
     legacy_mode: bool,
-    /// GSI the legacy INTx line asserts on (mapped via the ACPI _PRT for dev 2 pin INTA).
+    /// GSI the legacy INTx line asserts on (ACPI _PRT dev 2 pin INTA).
     gsi: u32,
-    /// Legacy INTx assert pending (set when a request completes, cleared when the guest reads ISR).
+    /// Legacy INTx pending (set on completion; cleared when the guest reads ISR).
     legacy_irq: bool,
-    /// Whether the level INTx line is currently asserted (so we can emit a deassert edge on ack).
+    /// Whether the level INTx line is currently asserted (emit a deassert edge on ack).
     legacy_irq_asserted: bool,
 }
 
-/// Legacy virtio-0.9.5 I/O-port BAR size: the register window (0x00..) plus the device config
-/// (struct virtio_blk_config from 0x14). 0x80 is the next power of two above 0x64.
+/// Legacy virtio-0.9.5 I/O-port BAR size (register window + device config from 0x14).
 const LEGACY_IO_BAR_SIZE: u64 = 0x80;
 
 impl VirtioPciBlk {
@@ -646,8 +643,7 @@ impl VirtioPciBlk {
         }
     }
 
-    /// Legacy virtio-0.9.5 device-features low 32 bits: the blk feature bitmask without the
-    /// modern-only VIRTIO_F_VERSION_1 (which lives at bit 32 and is not advertised in legacy mode).
+    /// Legacy 0.9.5 device features (blk bitmask, no modern-only VERSION_1 bit 32).
     fn legacy_device_features(&self) -> u64 {
         // Legacy low-32 feature set = the modern blk feature bits (VERSION_1 is bit 32, not legacy).
         (1u64 << BLK_F_SEG_MAX)
@@ -660,10 +656,9 @@ impl VirtioPciBlk {
     }
 
     fn legacy_read(&mut self, offset: u64, data: &mut [u8]) {
-        // Build a legacy register image; device-specific config (blk) begins at 0x14.
-        let mut img = [0u8; 0x64];
+        let mut img = [0u8; 0x64]; // legacy register + blk config image (config from 0x14)
         match offset {
-            0x00..=0x03 => {
+            0x00..=0x03 => { // device features (low/high toggle)
                 let v = if self.legacy_devfeat_read == 0 {
                     (self.legacy_device_features() & 0xffff_ffff) as u32
                 } else {
@@ -692,10 +687,7 @@ impl VirtioPciBlk {
                 self.legacy_irq = false; // reading ISR deasserts the level INTx line
             }
             0x14..=0x63 => {
-                // With legacy MSI-X enabled, ports 0x14 (config vector) and 0x16 (queue vector)
-                // are the per-vector selector registers and the device-specific config shifts to
-                // 0x18 (VIRTIO_PCI_CONFIG_OFF: 24 with MSI-X, else 20). Without MSI-X, device config
-                // starts at 0x14. Serve those two 16-bit vector registers plus the config window.
+                // Config starts at 0x14 (no MSI-X) or 0x18 (MSI-X, after the two vector-select regs).
                 let cfg_off: u64 = if self.msix_enable { 0x18 } else { 0x14 };
                 if self.msix_enable {
                     if offset == 0x14 {
@@ -738,13 +730,10 @@ impl VirtioPciBlk {
             }
             0x08..=0x0b => {
                 self.legacy_pfn = v32();
-                // Legacy queue layout: desc at pfn<<12, avail = desc + 16*size, used = avail + 6 + 2*size.
+                // 0.9.5 layout: desc at pfn<<12; used ring page-aligned after the avail ring.
                 let qsz = QUEUE_MAX as u64;
                 let desc = (self.legacy_pfn as u64) << 12;
                 let avail = desc + 16 * qsz;
-                // Legacy virtio (0.9.5) 2.3.2: the used ring begins at the next 4096-byte boundary
-                // after the avail ring (which is flags 2 + idx 2 + ring 2*size bytes). Without the
-                // page alignment the guest polls the wrong address and never sees completions.
                 let used = (avail + 4 + 2 * qsz + 4095) & !4095u64;
                 self.queue.num = QUEUE_MAX;
                 self.queue.desc = desc;
@@ -766,12 +755,10 @@ impl VirtioPciBlk {
                 }
             }
             0x14..=0x15 if self.msix_enable => {
-                // Legacy MSI-X config-change vector selector.
-                self.legacy_cfg_vector = Self::u16_at(data);
+                self.legacy_cfg_vector = Self::u16_at(data); // legacy MSI-X config-change vector
             }
             0x16..=0x17 if self.msix_enable => {
-                // Legacy MSI-X queue vector selector. This vector is what the queue raises on
-                // completion; map it onto queue_msix_vector so raise_queue_msix() delivers it.
+                // Legacy MSI-X queue vector selector -> the vector the queue raises on completion.
                 self.legacy_queue_vector = Self::u16_at(data);
                 self.queue_msix_vector = self.legacy_queue_vector;
             }
