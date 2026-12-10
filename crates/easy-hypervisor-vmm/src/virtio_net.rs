@@ -92,6 +92,7 @@ const NET_GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 const NET_GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 const NET_DNS_IP: [u8; 4] = [10, 0, 2, 3];
 const NET_NETMASK: [u8; 4] = [255, 255, 255, 0];
+const NET_BROADCAST_IP: [u8; 4] = [10, 0, 2, 255];
 
 /// Internet checksum (RFC 1071) over a byte slice, zero-padding a trailing odd byte.
 fn checksum(data: &[u8]) -> u16 {
@@ -542,15 +543,25 @@ impl VirtioNetMmio {
             3 => 5, // REQUEST  -> ACK
             _ => return None,
         };
+        tracing::info!(
+            msg_type, reply_type,
+            flags = u16::from_be_bytes([dhcp[10], dhcp[11]]),
+            eth_dst = %frame[0..6].iter().map(|b|format!("{:02x}",b)).collect::<String>(),
+            ip_src = format!("{}.{}.{}.{}", ip[12],ip[13],ip[14],ip[15]),
+            ip_dst = format!("{}.{}.{}.{}", ip[16],ip[17],ip[18],ip[19]),
+            "DHCP reply");
         Some(self.build_dhcp_reply(&dhcp[..240], &dhcp[4..8], reply_type))
     }
 
     fn build_dhcp_reply(&self, req: &[u8], xid: &[u8], msg_type: u8) -> Vec<u8> {
-        // Ethernet header: dst = guest MAC (req chaddr), src = our MAC, IPv4.
+        // Ethernet header: dst = guest MAC (req chaddr), src = GATEWAY MAC. MEASURED (OpenBSD): using
+        // the NIC/guest MAC as src made the OFFER look like it came from the guest itself, so the guest
+        // dropped it and re-DISCOVERed forever (same class as the ARP bug). The DHCP server is the
+        // gateway (10.0.2.2), so its frames must carry the distinct gateway MAC.
         let mut f = vec![0u8; 14];
         let chaddr = &req[28..34];
         f[0..6].copy_from_slice(chaddr);
-        f[6..12].copy_from_slice(&self.mac);
+        f[6..12].copy_from_slice(&GATEWAY_MAC);
         f[12] = 0x08;
         f[13] = 0x00;
         // BOOTP/DHCP payload (240 bytes fixed + options).
@@ -560,7 +571,9 @@ impl VirtioNetMmio {
         dhcp[2] = 6;
         dhcp[3] = 0;
         dhcp[4..8].copy_from_slice(xid);
-        dhcp[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // broadcast flag
+        // Echo the client's broadcast flag (slirp does this): a client that asked for a unicast reply
+        // must not get a broadcast-flagged one, and vice versa.
+        dhcp[10..12].copy_from_slice(&req[10..12]);
         dhcp[16..20].copy_from_slice(&NET_GUEST_IP); // yiaddr
         dhcp[20..24].copy_from_slice(&NET_GATEWAY_IP); // siaddr
         dhcp[28..34].copy_from_slice(chaddr); // chaddr
@@ -584,6 +597,9 @@ impl VirtioNetMmio {
         dhcp.push(6);
         dhcp.push(4);
         dhcp.extend_from_slice(&NET_DNS_IP); // dns
+        dhcp.push(28); // broadcast address (some clients, e.g. OpenBSD dhcpleased, require it)
+        dhcp.push(4);
+        dhcp.extend_from_slice(&NET_BROADCAST_IP);
         dhcp.push(255); // end
                         // UDP header.
         let udp_len = 8 + dhcp.len();
@@ -602,6 +618,25 @@ impl VirtioNetMmio {
         ip[16..20].copy_from_slice(&[255, 255, 255, 255]); // dst broadcast
         let ip_csum = checksum(&ip);
         ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        // UDP checksum (pseudo-header + UDP header + payload). MEASURED (OpenBSD): dhcpleased's
+        // kernel receive path verifies the UDP checksum; sending 0 (meaning "not computed", legal but
+        // only for senders) made every OFFER get dropped, so the guest re-DISCOVERed forever. Compute
+        // the full checksum over the IPv4 pseudo-header (src, dst, 0, proto=17, udp_len).
+        {
+            let mut pseudo = Vec::with_capacity(12 + udp_len);
+            pseudo.extend_from_slice(&NET_GATEWAY_IP);
+            pseudo.extend_from_slice(&[255, 255, 255, 255]);
+            pseudo.push(0);
+            pseudo.push(17); // UDP
+            pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
+            pseudo.extend_from_slice(&udp); // checksum field is 0 here
+            pseudo.extend_from_slice(&dhcp);
+            let mut ck = checksum(&pseudo);
+            if ck == 0 {
+                ck = 0xFFFF; // 0 means "no checksum"; a computed 0 must be sent as 0xFFFF (RFC 768)
+            }
+            udp[6..8].copy_from_slice(&ck.to_be_bytes());
+        }
         f.extend_from_slice(&ip);
         f.extend_from_slice(&udp);
         f.extend_from_slice(&dhcp);
