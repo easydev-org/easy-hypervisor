@@ -488,4 +488,66 @@ mod tests {
         assert_eq!(rc, VpExit::Shutdown);
         assert_eq!(*committed.lock().unwrap(), vec![1, 2, 3, 4]);
     }
+
+    #[test]
+    fn async_loop_awaits_device_defer() {
+        // OpenVMM pattern: the device defers an I/O (returns a PollToken), and run_vp_async's dispatch
+        // future AWAITS that token inside the loop before the guest re-enters. Prove the defer is
+        // honoured: the loop must not finish until the token completes (from another thread).
+        use crate::defer::PollToken;
+        use crate::hv::{OwnedExit, Vcpu};
+        use std::future::poll_fn;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DeferVcpu {
+            step: u32,
+        }
+        impl Vcpu for DeferVcpu {
+            fn run(&mut self) -> Result<Exit<'_>, HvError> {
+                unreachable!()
+            }
+            fn run_owned(&mut self) -> Result<OwnedExit, HvError> {
+                self.step += 1;
+                Ok(match self.step {
+                    1 => OwnedExit::MmioRead { addr: 0x1000, data: vec![0; 4] },
+                    _ => OwnedExit::Shutdown,
+                })
+            }
+            fn commit_read(&mut self, _d: &[u8]) {}
+        }
+
+        let tok = PollToken::new();
+        let completed_before_resume = std::sync::Arc::new(AtomicBool::new(false));
+        let cb = completed_before_resume.clone();
+        // Complete the token from another thread after a short delay.
+        let t2 = tok.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            t2.complete_read(vec![9, 9, 9, 9]);
+        });
+
+        let mut v = DeferVcpu { step: 0 };
+        let rc = crate::exec::block_on(run_vp_async(
+            &mut v,
+            |_v| Dispatch::Continue,
+            || {},
+            |_ex| {},
+            move |ex| {
+                let waiter = tok.waiter();
+                let cb = cb.clone();
+                async move {
+                    if let OwnedExit::MmioRead { .. } = ex {
+                        let mut buf = [0u8; 4];
+                        // Await the device completion inside the loop, exactly like OpenVMM's
+                        // `poll_fn(|cx| token.poll_read(cx, bytes)).await`.
+                        let _ = poll_fn(|cx| waiter.poll_read(cx, &mut buf)).await;
+                        cb.store(true, Ordering::SeqCst);
+                    }
+                    (Dispatch::Continue, None)
+                }
+            },
+        ));
+        assert_eq!(rc, VpExit::Shutdown);
+        assert!(completed_before_resume.load(Ordering::SeqCst));
+    }
 }
