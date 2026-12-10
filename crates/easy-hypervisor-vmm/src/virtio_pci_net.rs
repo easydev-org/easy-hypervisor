@@ -58,8 +58,11 @@ pub struct VirtioPciNet {
     msix_table: [MsixEntry; MSIX_ENTRIES],
     /// Per-queue MSI-X vector the driver mapped (0xffff = none).
     queue_msix_vector: [u16; NUM_QUEUES as usize],
-    /// Pending MSI (address, data) to deliver via KVM_SIGNAL_MSI; drained by the run loop.
-    pending_msi: Option<(u64, u32)>,
+    /// Pending MSIs (address, data) to deliver via KVM_SIGNAL_MSI; drained by the run loop. A QUEUE,
+    /// not a single slot: one notify can raise the RX and TX vectors in the same pass (the slirp path
+    /// answers on the RX queue while the guest notified TX), and a single Option dropped whichever
+    /// fired first (the RX/DHCP-OFFER interrupt), starving the guest.
+    pending_msi: Vec<(u64, u32)>,
 }
 
 impl VirtioPciNet {
@@ -71,7 +74,7 @@ impl VirtioPciNet {
             msix_function_mask: false,
             msix_table: [MsixEntry::default(); MSIX_ENTRIES],
             queue_msix_vector: [0xffff; NUM_QUEUES as usize],
-            pending_msi: None,
+            pending_msi: Vec::new(),
         }
     }
 
@@ -219,7 +222,7 @@ impl VirtioPciNet {
         }
         let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
         if addr != 0 {
-            self.pending_msi = Some((addr, e.msg_data));
+            self.pending_msi.push((addr, e.msg_data));
         }
     }
 }
@@ -333,7 +336,14 @@ impl PciDevice for VirtioPciNet {
                 let idx = Self::u16_at(data) as u32;
                 self.core.queue_sel = idx;
                 let _ = self.core.write(0x050, &idx.to_le_bytes(), mem);
-                self.raise_queue_msix((idx as usize).min(NUM_QUEUES as usize - 1));
+                // The loopback/slirp path answers DHCP/ARP during TX processing by enqueueing
+                // replies on the RECEIVE queue (0). Under MSI-X the guest only gets woken by the
+                // vector of a queue whose used ring advanced, so raising only the notified (TX)
+                // queue's vector left RX completions un-interrupted and the guest rarely polled
+                // them (OpenBSD re-DISCOVERed forever, Linux/BSD merely slow). Raise BOTH queues'
+                // vectors after a notify: harmless if one didn't advance, correct when it did.
+                self.raise_queue_msix(0);
+                self.raise_queue_msix(1);
             }
             _ => {}
         }
@@ -437,7 +447,11 @@ impl PciDevice for VirtioPciNet {
     }
 
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
-        self.pending_msi.take()
+        if self.pending_msi.is_empty() {
+            None
+        } else {
+            Some(self.pending_msi.remove(0))
+        }
     }
 
     fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {

@@ -99,7 +99,7 @@ impl Devices {
         let mut msgs: Vec<(u64, u32)> = Vec::new();
         if let Some(br) = self.pci.as_mut() {
             for slot in br.slots.iter_mut() {
-                if let Some((addr, data)) = slot.dev_obj.take_pending_msi() {
+                while let Some((addr, data)) = slot.dev_obj.take_pending_msi() {
                     msgs.push((addr, data));
                 }
             }

@@ -543,13 +543,6 @@ impl VirtioNetMmio {
             3 => 5, // REQUEST  -> ACK
             _ => return None,
         };
-        tracing::info!(
-            msg_type, reply_type,
-            flags = u16::from_be_bytes([dhcp[10], dhcp[11]]),
-            eth_dst = %frame[0..6].iter().map(|b|format!("{:02x}",b)).collect::<String>(),
-            ip_src = format!("{}.{}.{}.{}", ip[12],ip[13],ip[14],ip[15]),
-            ip_dst = format!("{}.{}.{}.{}", ip[16],ip[17],ip[18],ip[19]),
-            "DHCP reply");
         Some(self.build_dhcp_reply(&dhcp[..240], &dhcp[4..8], reply_type))
     }
 
@@ -560,6 +553,9 @@ impl VirtioNetMmio {
         // gateway (10.0.2.2), so its frames must carry the distinct gateway MAC.
         let mut f = vec![0u8; 14];
         let chaddr = &req[28..34];
+        // Canonical slirp form: L2-unicast the reply to the client's chaddr (the client already has
+        // its NIC programmed), IP-broadcast it (the client has no IP yet). This is what the other
+        // four appliances accept.
         f[0..6].copy_from_slice(chaddr);
         f[6..12].copy_from_slice(&GATEWAY_MAC);
         f[12] = 0x08;
@@ -601,6 +597,13 @@ impl VirtioNetMmio {
         dhcp.push(4);
         dhcp.extend_from_slice(&NET_BROADCAST_IP);
         dhcp.push(255); // end
+        // RFC 2131 2: a DHCP message that a client sends/serves SHOULD be at least 300 octets
+        // (BOOTP min). MEASURED (OpenBSD dhcpleased): rejecting our short (~280-byte) OFFER/ACK.
+        // Pad with zero bytes after the END option so the DHCP payload is >= 300 bytes (240 fixed +
+        // options must reach 300 total). The IP/UDP lengths follow dhcp.len(), so pad before framing.
+        while 240 + (dhcp.len() - 240) < 300 {
+            dhcp.push(0);
+        }
                         // UDP header.
         let udp_len = 8 + dhcp.len();
         let mut udp = vec![0u8; 8];
@@ -615,7 +618,8 @@ impl VirtioNetMmio {
         ip[8] = 64; // TTL
         ip[9] = 17; // UDP
         ip[12..16].copy_from_slice(&NET_GATEWAY_IP); // src
-        ip[16..20].copy_from_slice(&[255, 255, 255, 255]); // dst broadcast
+        let ip_dst: [u8; 4] = [255, 255, 255, 255]; // client has no IP yet -> IP broadcast
+        ip[16..20].copy_from_slice(&ip_dst);
         let ip_csum = checksum(&ip);
         ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
         // UDP checksum (pseudo-header + UDP header + payload). MEASURED (OpenBSD): dhcpleased's
@@ -625,7 +629,7 @@ impl VirtioNetMmio {
         {
             let mut pseudo = Vec::with_capacity(12 + udp_len);
             pseudo.extend_from_slice(&NET_GATEWAY_IP);
-            pseudo.extend_from_slice(&[255, 255, 255, 255]);
+            pseudo.extend_from_slice(&ip_dst);
             pseudo.push(0);
             pseudo.push(17); // UDP
             pseudo.extend_from_slice(&(udp_len as u16).to_be_bytes());
