@@ -4223,31 +4223,33 @@ impl MicroVm {
                             // CH-style: the AP services its OWN MMIO/PIO exit directly against the
                             // shared device set (behind a short mutex). No forwarding to the BSP, no
                             // round-trip, no cross-vCPU stall — exactly Cloud Hypervisor's model.
+                            // The exit is now dispatched through the SAME async `CpuIo` boundary the BSP
+                            // loop uses (cpuio::service_exit + exec::block_on), so every VP — BSP and AP
+                            // alike — drives one `run_vp`-shaped path, as in OpenVMM. Phase-1
+                            // DevicesCpuIo completes synchronously, so behaviour is unchanged.
                             // After servicing, run drive_irq_lines on THIS thread so the completion the
                             // exit produced is delivered level-based (re-asserted until the guest ACKs),
                             // exactly as the BSP loop does — a single-shot inline MSI could be lost.
-                            Ok(ex @ VcpuExit::MmioRead(..)) => {
-                                cnt[2] += 1;
+                            Ok(ex @ (VcpuExit::MmioRead(..)
+                            | VcpuExit::MmioWrite(..)
+                            | VcpuExit::IoIn(..)
+                            | VcpuExit::IoOut(..))) => {
+                                match cpuio::classify(&ex) {
+                                    cpuio::ExitClass::Mmio => match &ex {
+                                        VcpuExit::MmioRead(..) => cnt[2] += 1,
+                                        _ => cnt[3] += 1,
+                                    },
+                                    cpuio::ExitClass::Pio => match &ex {
+                                        VcpuExit::IoIn(..) => cnt[1] += 1,
+                                        _ => cnt[0] += 1,
+                                    },
+                                    cpuio::ExitClass::Other => {}
+                                }
                                 let mut d = devs_ap.lock().unwrap_or_else(|e| e.into_inner());
-                                d.handle_exit(ex, &ctx_ap);
-                                d.drive_irq_lines(&ctx_ap);
-                            }
-                            Ok(ex @ VcpuExit::MmioWrite(..)) => {
-                                cnt[3] += 1;
-                                let mut d = devs_ap.lock().unwrap_or_else(|e| e.into_inner());
-                                d.handle_exit(ex, &ctx_ap);
-                                d.drive_irq_lines(&ctx_ap);
-                            }
-                            Ok(ex @ VcpuExit::IoIn(..)) => {
-                                cnt[1] += 1;
-                                let mut d = devs_ap.lock().unwrap_or_else(|e| e.into_inner());
-                                d.handle_exit(ex, &ctx_ap);
-                                d.drive_irq_lines(&ctx_ap);
-                            }
-                            Ok(ex @ VcpuExit::IoOut(..)) => {
-                                cnt[0] += 1;
-                                let mut d = devs_ap.lock().unwrap_or_else(|e| e.into_inner());
-                                d.handle_exit(ex, &ctx_ap);
+                                let mut io = cpuio::DevicesCpuIo::new(&mut d);
+                                // AP exits carry no stop semantics; ignore the returned action.
+                                let _ = exec::block_on(cpuio::service_exit(&mut io, ex, &ctx_ap));
+                                drop(io);
                                 d.drive_irq_lines(&ctx_ap);
                             }
                             Ok(VcpuExit::Hlt) => {
