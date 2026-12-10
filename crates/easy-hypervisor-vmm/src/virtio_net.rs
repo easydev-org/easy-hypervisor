@@ -543,7 +543,8 @@ impl VirtioNetMmio {
             3 => 5, // REQUEST  -> ACK
             _ => return None,
         };
-        tracing::debug!(msg_type, reply_type, "DHCP reply");
+        let xid = u32::from_be_bytes([dhcp[4],dhcp[5],dhcp[6],dhcp[7]]);
+        tracing::debug!(msg_type, reply_type, xid=format!("{:#x}",xid), "DHCP reply");
         Some(self.build_dhcp_reply(&dhcp[..240], &dhcp[4..8], reply_type))
     }
 
