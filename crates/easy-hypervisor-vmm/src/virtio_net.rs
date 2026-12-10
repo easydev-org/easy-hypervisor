@@ -950,10 +950,11 @@ mod tests {
             .unwrap()
             .push_back(frame.clone());
         assert!(d.pump_tap_rx(&mem), "pump should report a delivered frame");
-        // verify header (12 zero bytes) + frame in the guest buffer
+        // verify header (first 10 bytes zero; bytes 10..12 = num_buffers=1 per virtio 1.x) + frame
         let mut got = vec![0u8; buflen as usize + 4];
         mem.read_slice(&mut got, GuestAddress(BUF)).unwrap();
-        assert_eq!(&got[0..12], &[0u8; 12], "virtio-net header");
+        assert_eq!(&got[0..10], &[0u8; 10], "virtio-net header flags/gso/csum");
+        assert_eq!(&got[10..12], &[1u8, 0u8], "num_buffers=1");
         assert_eq!(&got[12..12 + 60], &frame[..], "frame body delivered");
         // used idx advanced to 1
         let mut u = [0u8; 2];
