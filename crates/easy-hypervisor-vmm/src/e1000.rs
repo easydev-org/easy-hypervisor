@@ -88,6 +88,14 @@ pub struct E1000 {
     /// Register file (32 KiB covers every modeled register offset; indexed by off>>2, bounds-checked).
     regs: Vec<u32>,
     mac: [u8; 6],
+    /// 64-word EEPROM (qemu's e1000_eeprom_template with the MAC + device id + checksum patched in).
+    eeprom: [u16; 64],
+    /// Microwire EEPROM bit-bang state (CS/SK/DI sequence; see qemu's set_eecd/get_eecd).
+    eecd_old: u32,
+    eecd_val_in: u32,
+    eecd_bitnum_in: u16,
+    eecd_bitnum_out: u16,
+    eecd_reading: bool,
     forwarder: Option<TcpForwarder>,
     rx_pending: VecDeque<Vec<u8>>,
     /// Pending interrupt cause bits (ICR) and level INTx assert state.
@@ -141,6 +149,12 @@ impl E1000 {
         E1000 {
             regs: vec![0u32; 0x2000], // 32 KiB register file (covers up to 0x7FFF), zeroed
             mac,
+            eeprom: Self::build_eeprom(mac),
+            eecd_old: 0,
+            eecd_val_in: 0,
+            eecd_bitnum_in: 0,
+            eecd_bitnum_out: 0,
+            eecd_reading: false,
             forwarder: None,
             rx_pending: VecDeque::new(),
             icr: ICR_LSC, // start with link-status-change pending so the driver notices the link
@@ -162,6 +176,31 @@ impl E1000 {
         }
     }
 
+    /// qemu's e1000_eeprom_template with the MAC (words 0..2), device id (words 11,13) and the
+    /// checksum word (0x3F, so sum == 0xBABA) patched in — exactly e1000x_core_prepare_eeprom().
+    /// Linux bit-bangs this via EECD and validates the checksum, so the exact template matters.
+    fn build_eeprom(mac: [u8; 6]) -> [u16; 64] {
+        let mut e: [u16; 64] = [
+            0x0000, 0x0000, 0x0000, 0x0000, 0xffff, 0x0000, 0x0000, 0x0000, 0x3000, 0x1000, 0x6403,
+            0x0000, 0x8086, 0x0000, 0x8086, 0x3040, 0x0008, 0x2000, 0x7e14, 0x0048, 0x1000, 0x00d8,
+            0x0000, 0x2700, 0x6cc9, 0x3150, 0x0722, 0x040b, 0x0984, 0x0000, 0xc000, 0x0706, 0x1008,
+            0x0000, 0x0f04, 0x7fff, 0x4d01, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+            0xffff, 0xffff, 0xffff, 0xffff, 0x0100, 0x4000, 0x121c, 0xffff, 0xffff, 0xffff, 0xffff,
+            0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0x0000,
+        ];
+        for i in 0..3 {
+            e[i] = ((mac[2 * i + 1] as u16) << 8) | mac[2 * i] as u16;
+        }
+        e[11] = 0x100E; // dev id
+        e[13] = 0x100E;
+        let mut checksum: u16 = 0;
+        for i in 0..0x3F {
+            checksum = checksum.wrapping_add(e[i]);
+        }
+        e[0x3F] = (0xBABAu16).wrapping_sub(checksum);
+        e
+    }
+
     pub fn enable_forwarder(&mut self, host_port: u16) {
         self.forwarder = Some(TcpForwarder::new(host_port, GATEWAY_MAC));
     }
@@ -171,37 +210,120 @@ impl E1000 {
         self.regs.get(i).copied().unwrap_or(0)
     }
 
-    /// Synthetic 82540-style EEPROM: word0 = MAC[0..2] (with the 0x?? signature high byte convention),
-    /// word1 = MAC[2..4], word2 = MAC[4..6], word3 = compat/config, others 0xFFFF (empty). The 82540
-    /// auto-reads words 0..2 into RAL/RAH at reset; e1000g also does explicit EERD reads to validate.
-    fn eeprom_word(&self, addr: u16) -> u16 {
-        // 82540 EEPROM byte layout: w0=signature|mac0, w1=mac1|mac2<<8, w2=mac3|mac4<<8,
-        // w3=mac5|signature<<8. The e1000g driver also validates the EEPROM checksum: the 16-bit sum
-        // of words 0x00..0x3E plus the checksum word at 0x3F must equal 0xBABA. Returning 0xFFFF for
-        // all other words made that check fail and the driver aborted after a few retries.
-        let m = self.mac;
-        if addr == 0x3F {
-            // Compute the checksum word so the total sum is 0xBABA.
-            let mut sum: u32 = 0;
-            for a in 0..0x3Fu16 {
-                sum += self.eeprom_word_base(a) as u32;
-            }
-            return (0xBABAu32.wrapping_sub(sum) & 0xFFFF) as u16;
-        }
-        self.eeprom_word_base(addr)
-    }
-
-    fn eeprom_word_base(&self, addr: u16) -> u16 {
-        let m = self.mac;
-        match addr {
-            0 => (0x00u16) | ((m[0] as u16) << 8),
-            1 => (m[1] as u16) | ((m[2] as u16) << 8),
-            2 => (m[3] as u16) | ((m[4] as u16) << 8),
-            3 => (m[5] as u16) | (0x00u16 << 8),
-            0x0A => 0x0001, // some plausible config words (non-0xFFFF so "programmed")
+    /// 82540EM PHY register init (qemu's phy_reg_init[], with PHY ID2 = 0xC20 for the 82540).
+    fn phy_read(&self, reg: u8) -> u16 {
+        match reg {
+            0 => 0x1140,                    // BMCR: speed1000|FD|AUTOEN
+            1 => 0x796d,                    // BMSR: link up, autoneg-capable, 10/100 FD+HD
+            2 => 0x0141,                    // PHYID1
+            3 => 0x0c20,                    // PHYID2 (8254xx default) -> full id 0x01410c20
+            4 => 0x0de1,                    // ANAR
+            5 => 0x45e1,                    // ANLPAR (10/10FD/TX/TXFD + ACK)
+            6 => 0x0005,                    // ANER
+            9 => 0x0e00,                    // CTRL1000: FULL|PORT|MASTER
+            10 => 0x3c00,                   // STAT1000
+            16 => 0x0360,                   // M88E1000_PHY_SPEC_CTRL (0x10)
+            17 => 0xac00,                   // M88E1000_PHY_SPEC_STATUS (0x11)
+            20 => 0x0d60,                   // M88E1000_EXT_PHY_SPEC_CTRL (0x14)
             _ => 0x0000,
         }
     }
+
+    /// Which PHY registers can be read (qemu's phy_regcap[] & PHY_R). Must include 0x10 (16), else
+    /// the driver's copper_link_mgp_setup read of M88E1000_PHY_SPEC_CTRL fails -> "Hardware Error".
+    fn phy_readable(reg: u8) -> bool {
+        matches!(reg, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 9 | 10 | 16 | 17 | 20)
+    }
+
+    /// EECD read: qemu's get_eecd(). Reports EEPROM present + grant, plus the current data-out bit
+    /// while a microwire read is in progress. Linux bit-bangs CS/SK/DI and samples DO.
+    fn get_eecd(&self) -> u32 {
+        let mut ret = 0x0100u32 | 0x0080u32 | self.eecd_old; // EECD_PRES | EECD_GNT | old
+        let bit = if !self.eecd_reading {
+            true
+        } else {
+            let idx = ((self.eecd_bitnum_out >> 4) & 0x3f) as usize;
+            let shift = (self.eecd_bitnum_out & 0xf) ^ 0xf;
+            ((self.eeprom.get(idx).copied().unwrap_or(0) >> shift) & 1) != 0
+        };
+        if bit {
+            ret |= 0x0008; // EECD_DO
+        }
+        ret
+    }
+
+    /// EECD write: qemu's set_eecd() microwire state machine. Tracks CS/SK/DI edges to (a) clock out
+    /// the read opcode+address and (b) drive bitnum_out for get_eecd's DO sampling.
+    fn set_eecd(&mut self, val: u32) {
+        const SK: u32 = 0x1;
+        const CS: u32 = 0x2;
+        const DI: u32 = 0x4;
+        const FWE_MASK: u32 = 0x30;
+        const REQ: u32 = 0x40;
+        let old = self.eecd_old;
+        self.eecd_old = val & (SK | CS | DI | FWE_MASK | REQ);
+        if CS & val == 0 {
+            return; // chip select inactive
+        }
+        if CS & (val ^ old) != 0 {
+            // CS rising edge: reset the shift state.
+            self.eecd_val_in = 0;
+            self.eecd_bitnum_in = 0;
+            self.eecd_bitnum_out = 0;
+            self.eecd_reading = false;
+        }
+        if SK & (val ^ old) == 0 {
+            return; // no clock edge
+        }
+        if SK & val == 0 {
+            // falling edge
+            self.eecd_bitnum_out = self.eecd_bitnum_out.wrapping_add(1);
+            return;
+        }
+        // rising edge: shift in a DI bit
+        self.eecd_val_in = (self.eecd_val_in << 1) | ((val & DI != 0) as u32);
+        self.eecd_bitnum_in = self.eecd_bitnum_in.wrapping_add(1);
+        if self.eecd_bitnum_in == 9 && !self.eecd_reading {
+            self.eecd_bitnum_out = (((self.eecd_val_in & 0x3f) << 4).wrapping_sub(1)) as u16;
+            self.eecd_reading = ((self.eecd_val_in >> 6) & 7) == 0x6; // EEPROM_READ_OPCODE_MICROWIRE
+        }
+    }
+
+    /// EERD read: qemu's flash_eerd_read(). DONE|data<<16 when START is set; the word comes from the
+    /// EEPROM array.
+    fn read_eerd(&self) -> u32 {
+        let r = self.regs.get((REG_EERD as usize) >> 2).copied().unwrap_or(0);
+        if r & 1 == 0 {
+            return r;
+        }
+        let r = r & !1;
+        let index = (r >> 8) as usize;
+        if index > 0x3F {
+            return 0x10 | r;
+        }
+        ((self.eeprom[index] as u32) << 16) | 0x10 | r
+    }
+
+    /// MDIC read: qemu's set_mdic() result. Returns READY|data for a readable PHY reg, else READY|ERROR.
+    fn read_mdic(&self) -> u32 {
+        let req = self.regs.get((REG_MDIC as usize) >> 2).copied().unwrap_or(0);
+        let addr = ((req & 0x001F_0000) >> 16) as u8;
+        let phy = (req & 0x03E0_0000) >> 21;
+        let mut val = req;
+        if phy != 1 {
+            val |= 0x4000_0000; // MDIC_ERROR
+        } else if req & 0x0800_0000 != 0 {
+            // op read
+            if !Self::phy_readable(addr) {
+                val |= 0x4000_0000;
+            } else {
+                let data = req & 0xFFFF;
+                val = (val ^ data) | self.phy_read(addr) as u32;
+            }
+        }
+        val | 0x1000_0000 // MDIC_READY
+    }
+
     fn set_reg(&mut self, off: u64, v: u32) {
         let i = (off as usize) >> 2;
         if i < self.regs.len() {
@@ -489,39 +611,22 @@ impl E1000 {
     fn read_mmio(&mut self, offset: u64, data: &mut [u8]) {
         let v: u32 = match offset {
             REG_CTRL => self.reg(REG_CTRL) | CTRL_SLU | CTRL_ASDE,
-            REG_STATUS => self.reg(REG_STATUS) | STATUS_LU,
-            REG_EECD => {
-                // EEPROM/Flash Control. EE_PRES (bit 8) = EEPROM present; AUTO_READ (bit 12) = the
-                // controller auto-loaded the MAC into RAL/RAH at reset, so the driver uses RAL/RAH
-                // instead of bit-banging SK/CS/DI/DO (which we don't model). Without AUTO_READ the
-                // driver probes the EEPROM type via bit-bang and gives up.
-                0x0000_1000 | 0x0000_0100 | 0x0000_0010 // AUTO_READ | EE_PRES | EE_DONE
+            REG_STATUS => {
+                // qemu reset value: GIO_MASTER_ENABLE|ASDV|MTXCKOK|SPEED_1000|FD|LU (+ the top bit).
+                0x8000_0000
+                    | 0x0008_0000 // GIO_MASTER_ENABLE
+                    | 0x0000_0080 // SPEED_1000
+                    | 0x0000_0001 // FD
+                    | 0x0000_0002 // LU
             }
+            REG_EECD => self.get_eecd(),
             REG_ICR => {
                 let v = self.icr;
                 self.icr = 0;
-                // Deassert is emitted by irq_actions() (want=false while intx_asserted=true).
                 v
             }
-            REG_EERD => {
-                // 82540 EERD: guest writes START(bit0) | (addr<<8); we return DONE(bit4) | (word<<16).
-                let req = self.reg(REG_EERD);
-                let addr = ((req >> 8) & 0xFF) as u16;
-                let word = self.eeprom_word(addr);
-                EERD_DONE | ((word as u32) << 16)
-            }
-            REG_MDIC => {
-                // MDI/PHY control: bit 28 = READY. The e1000g driver spins here until READY is set
-                // (it was looping 15k+ times because we never set it). Always report READY; for a read
-                // command (opcode 2) return a plausible MII status word with LINK_UP so link check passes.
-                let req = self.reg(REG_MDIC);
-                let data = if ((req >> 26) & 0x3) == 0x2 {
-                    0x796Du32 // MII BMSR: link up + autoneg complete capable
-                } else {
-                    req & 0xFFFF
-                };
-                0x1000_0000 | data // MDIC_READY (bit 28)
-            }
+            REG_EERD => self.read_eerd(),
+            REG_MDIC => self.read_mdic(),
             REG_RAL => {
                 let m = self.mac;
                 u32::from_le_bytes([m[0], m[1], m[2], m[3]])
@@ -545,6 +650,13 @@ impl E1000 {
         }
         let val = u32::from_le_bytes(v);
         match offset {
+            REG_EECD => {
+                // Microwire EEPROM bit-bang (Linux drives CS/SK/DI here).
+                self.set_eecd(val);
+                self.set_reg(offset, val);
+            }
+            REG_EERD => self.set_reg(offset, val), // read handler drives the word
+            REG_MDIC => self.set_reg(offset, val), // read handler computes READY+data
             REG_ICR => { /* write-1-to-clear: clear the written cause bits */ self.icr &= !val; }
             REG_IMS => self.ims |= val,
             REG_IMC => self.ims &= !val,
@@ -563,10 +675,15 @@ impl E1000 {
                 self.process_tx(mem);
                 self.process_rx(mem);
             }
-            REG_RCTL | REG_TCTL | REG_CTRL => {
+            REG_RCTL => self.set_reg(offset, val),
+            REG_TCTL => {
                 self.set_reg(offset, val);
-                if offset == REG_CTRL && (val & CTRL_LRST) != 0 {
-                    // Link reset: report link up immediately.
+                self.process_tx(mem);
+            }
+            REG_CTRL => {
+                // RST is self-clearing; LRST reports link up.
+                self.set_reg(offset, val & !(1 << 26));
+                if (val & CTRL_LRST) != 0 {
                     self.icr |= ICR_LSC;
                 }
             }
