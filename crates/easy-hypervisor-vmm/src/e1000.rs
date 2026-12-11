@@ -34,6 +34,7 @@ const REG_CTRL: u64 = 0x0000;
 const REG_STATUS: u64 = 0x0008;
 const REG_EECD: u64 = 0x0010; // EEPROM read
 const REG_EERD: u64 = 0x0014; // EEPROM read (82540)
+const REG_MDIC: u64 = 0x0020; // MDI/PHY control (bit 28 = READY)
 const REG_ICR: u64 = 0x00C0;
 const REG_ITR: u64 = 0x00C4;
 const REG_IMS: u64 = 0x00D0;
@@ -168,6 +169,38 @@ impl E1000 {
     fn reg(&self, off: u64) -> u32 {
         let i = (off as usize) >> 2;
         self.regs.get(i).copied().unwrap_or(0)
+    }
+
+    /// Synthetic 82540-style EEPROM: word0 = MAC[0..2] (with the 0x?? signature high byte convention),
+    /// word1 = MAC[2..4], word2 = MAC[4..6], word3 = compat/config, others 0xFFFF (empty). The 82540
+    /// auto-reads words 0..2 into RAL/RAH at reset; e1000g also does explicit EERD reads to validate.
+    fn eeprom_word(&self, addr: u16) -> u16 {
+        // 82540 EEPROM byte layout: w0=signature|mac0, w1=mac1|mac2<<8, w2=mac3|mac4<<8,
+        // w3=mac5|signature<<8. The e1000g driver also validates the EEPROM checksum: the 16-bit sum
+        // of words 0x00..0x3E plus the checksum word at 0x3F must equal 0xBABA. Returning 0xFFFF for
+        // all other words made that check fail and the driver aborted after a few retries.
+        let m = self.mac;
+        if addr == 0x3F {
+            // Compute the checksum word so the total sum is 0xBABA.
+            let mut sum: u32 = 0;
+            for a in 0..0x3Fu16 {
+                sum += self.eeprom_word_base(a) as u32;
+            }
+            return (0xBABAu32.wrapping_sub(sum) & 0xFFFF) as u16;
+        }
+        self.eeprom_word_base(addr)
+    }
+
+    fn eeprom_word_base(&self, addr: u16) -> u16 {
+        let m = self.mac;
+        match addr {
+            0 => (0x00u16) | ((m[0] as u16) << 8),
+            1 => (m[1] as u16) | ((m[2] as u16) << 8),
+            2 => (m[3] as u16) | ((m[4] as u16) << 8),
+            3 => (m[5] as u16) | (0x00u16 << 8),
+            0x0A => 0x0001, // some plausible config words (non-0xFFFF so "programmed")
+            _ => 0x0000,
+        }
     }
     fn set_reg(&mut self, off: u64, v: u32) {
         let i = (off as usize) >> 2;
@@ -457,6 +490,13 @@ impl E1000 {
         let v: u32 = match offset {
             REG_CTRL => self.reg(REG_CTRL) | CTRL_SLU | CTRL_ASDE,
             REG_STATUS => self.reg(REG_STATUS) | STATUS_LU,
+            REG_EECD => {
+                // EEPROM/Flash Control. EE_PRES (bit 8) = EEPROM present; AUTO_READ (bit 12) = the
+                // controller auto-loaded the MAC into RAL/RAH at reset, so the driver uses RAL/RAH
+                // instead of bit-banging SK/CS/DI/DO (which we don't model). Without AUTO_READ the
+                // driver probes the EEPROM type via bit-bang and gives up.
+                0x0000_1000 | 0x0000_0100 | 0x0000_0010 // AUTO_READ | EE_PRES | EE_DONE
+            }
             REG_ICR => {
                 let v = self.icr;
                 self.icr = 0;
@@ -464,8 +504,23 @@ impl E1000 {
                 v
             }
             REG_EERD => {
-                // Return a word from a tiny synthetic EEPROM (enough for the MAC address auto-read).
-                self.reg(REG_EERD) | EERD_DONE
+                // 82540 EERD: guest writes START(bit0) | (addr<<8); we return DONE(bit4) | (word<<16).
+                let req = self.reg(REG_EERD);
+                let addr = ((req >> 8) & 0xFF) as u16;
+                let word = self.eeprom_word(addr);
+                EERD_DONE | ((word as u32) << 16)
+            }
+            REG_MDIC => {
+                // MDI/PHY control: bit 28 = READY. The e1000g driver spins here until READY is set
+                // (it was looping 15k+ times because we never set it). Always report READY; for a read
+                // command (opcode 2) return a plausible MII status word with LINK_UP so link check passes.
+                let req = self.reg(REG_MDIC);
+                let data = if ((req >> 26) & 0x3) == 0x2 {
+                    0x796Du32 // MII BMSR: link up + autoneg complete capable
+                } else {
+                    req & 0xFFFF
+                };
+                0x1000_0000 | data // MDIC_READY (bit 28)
             }
             REG_RAL => {
                 let m = self.mac;
@@ -554,8 +609,10 @@ impl PciDevice for E1000 {
         (0x02, 0x00, 0x00) // network, ethernet
     }
     fn bars(&self) -> Vec<Bar> {
-        // BAR0: 128 KiB memory-mapped register window (the real 82540EM BAR0 is a 32-bit memory BAR).
-        vec![Bar::mem(0x20000)]
+        // Match qemu's e1000 exactly: BAR0 = 32-bit memory register window (128 KiB), BAR1 = a small
+        // I/O-port window. Solaris e1000g expects BOTH BARs present (it probes the I/O BAR too); a
+        // device with only BAR0 is declined.
+        vec![Bar::mem(0x20000), Bar::io(0x40)]
     }
     fn interrupt_pin(&self) -> u8 {
         1 // INTA

@@ -644,7 +644,8 @@ impl Devices {
                         pb.slots[si].dev_obj.mmio_write(bar, off, data, &ctx.memory);
                     }
                     if tracing::enabled!(tracing::Level::DEBUG) {
-                        tracing::info!(bar, off = format!("{:#x}", off), "BAR WR");
+                        let did = self.pci.as_ref().and_then(|br| br.slots.get(si)).map(|s| s.dev_obj.device_id()).unwrap_or(0);
+                        tracing::info!(slot = si, devid = format!("{:#x}", did), bar, off = format!("{:#x}", off), val = format!("{:#x}", u32::from_le_bytes([data[0], *data.get(1).unwrap_or(&0), *data.get(2).unwrap_or(&0), *data.get(3).unwrap_or(&0)])), "BAR WR");
                     }
                     // A BAR write can complete a device command and raise an MSI (e.g. NVMe
                     // doorbell -> command done). Inject it now.
