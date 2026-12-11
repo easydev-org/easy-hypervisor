@@ -184,12 +184,14 @@ impl MicroVm {
                 let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
                 tracing::info!("NIC: e1000 (82540EM) at dev 5");
-                br.add(0, 5, 0, Box::new(n));
+                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                br.add(0, nd, 0, Box::new(n));
             } else {
                 let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
                 // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                br.add(0, 5, 0, Box::new(n));
+                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                br.add(0, nd, 0, Box::new(n));
             }
         }
         if let Some(seed) = &config.cloud_seed {
@@ -211,11 +213,12 @@ impl MicroVm {
         // PCI IRQ routing table (_PRT): (dev, INTx pin, GSI). virtio-blk @dev2 -> 15,
         // virtio-gpu @dev3 -> 16, NVMe @dev4 -> 17 (legacy INTx; it also uses MSI). This lets Linux
         // route IRQs and resolves "Bus 0000:00 not present in PCI namespace".
+        let net_dev: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
         let pci_irqs: [(u8, u8, u32); 5] = [
             (2, 0, PCI_BLK_GSI),
             (3, 0, PCI_GPU_GSI),
             (4, 0, PCI_NVME_GSI),
-            (5, 0, PCI_NET_GSI),
+            (net_dev, 0, PCI_NET_GSI),
             (6, 0, PCI_SEED_GSI),
         ];
         let lacpi = acpi::build_loader(
@@ -476,12 +479,14 @@ impl MicroVm {
                 let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
                 tracing::info!("NIC: e1000 (82540EM) at dev 5");
-                br.add(0, 5, 0, Box::new(n));
+                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                br.add(0, nd, 0, Box::new(n));
             } else {
                 let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
                 // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                br.add(0, 5, 0, Box::new(n));
+                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                br.add(0, nd, 0, Box::new(n));
             }
         }
         if let Some(seed) = &config.cloud_seed {
@@ -495,11 +500,12 @@ impl MicroVm {
 
         // ACPI with absolute pointers, placed in low RAM at TABLES_ADDR (the kernel finds the RSDP via
         // boot_params.acpi_rsdp_addr). MCFG makes Linux use ECAM for PCI config.
+        let net_dev: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
         let pci_irqs: [(u8, u8, u32); 5] = [
             (2, 0, PCI_BLK_GSI),
             (3, 0, PCI_GPU_GSI),
             (4, 0, PCI_NVME_GSI),
-            (5, 0, PCI_NET_GSI),
+            (net_dev, 0, PCI_NET_GSI),
             (6, 0, PCI_SEED_GSI),
         ];
         let acpi = acpi::build_with_pci(
