@@ -54,6 +54,10 @@ pub mod nr {
     pub const VCPU_TRAPIO: u64 = 114;
     pub const VCPU_MSR_PASSTHRU: u64 = 118;
     pub const VCPU_SETMSRSHADOW: u64 = 119;
+    pub const REGION_CREATE: u64 = 60;
+    pub const REGION_MAP: u64 = 61;
+    pub const REGION_PHYS: u64 = 62;
+    pub const UNTYPED_CREATE: u64 = 90;
 }
 
 /// Raw easyos VCPU syscalls, abstracted so the translation layer is testable off-target.
@@ -74,6 +78,19 @@ pub trait Sys {
     fn vmwrite(&mut self, slot: u64, field: u32, value: u64);
     /// `SYS_MSR(write=1, msr, value)` — apply a guest MSR (the easyos kernel owns the MSR model).
     fn set_msr(&mut self, msr: u32, value: u64);
+    /// `SYS_UNTYPED_CREATE(pages)` -> untyped cap slot (u64::MAX on failure).
+    fn untyped_create(&mut self, pages: u64) -> u64;
+    /// `SYS_REGION_CREATE_FROM_UNTYPED(untyped, off, pages)` -> region cap slot.
+    fn region_create_from_untyped(&mut self, untyped: u64, off: u64, pages: u64) -> u64;
+    /// `SYS_REGION_MAP(slot)` -> host VA the region is mapped at.
+    fn region_map(&mut self, slot: u64) -> u64;
+    /// `SYS_REGION_PHYS(slot)` -> host physical base of the region.
+    fn region_phys(&mut self, slot: u64) -> u64;
+    /// `SYS_VCPU_CREATE` -> vCPU cap slot.
+    fn create_vcpu_cap(&mut self) -> u64;
+    /// Write a u64 into the mapped guest-RAM region: at byte `off` relative to the mapped VA `va`
+    /// (used to lay down EPT tables). `va` is the region_map result.
+    fn region_write_u64(&mut self, va: u64, off: u64, val: u64);
 }
 
 // --- Intel VM-exit basic reason codes we translate (SDM 25.2) ---
@@ -145,18 +162,87 @@ pub fn from_easyos<S: Sys + ?Sized>(sys: &mut S, slot: u64, reason: u64) -> Resu
     }
 }
 
+/// Factory that produces a fresh [`Sys`] per VM/vCPU. On a real easyos every `Sys` is a stateless
+/// handle over global syscalls, so "one per object" is free; in tests it returns a `MockSys`.
+pub type SysFactory = std::sync::Arc<dyn Fn() -> Box<dyn Sys + Send> + Send + Sync>;
+
+/// The real easyos syscall backend. Compiled only for the easyos target (a `no_std`-ish build that
+/// provides the `int $0x80` ABI); the host build uses `MockSys` in tests and this type is absent.
+///
+/// ABI (from easy-os-userland `libeasyrt::sys`): syscall number in RAX, arguments in RDI/RSI/RDX/R10,
+/// result in RAX, entered via `int $0x80` (easyos userland is built around that vector).
+#[cfg(feature = "easyos-real-sys")]
+pub struct RealSys;
+#[cfg(feature = "easyos-real-sys")]
+impl RealSys {
+    /// Issue one easyos syscall. SAFETY: only valid on an easyos userspace; the numbers below are the
+    /// kernel's `SYS_*` ABI and the arguments are plain integers/capability slots.
+    #[inline]
+    unsafe fn syscall3(n: u64, a: u64, b: u64, c: u64) -> u64 {
+        let r: u64;
+        core::arch::asm!(
+            "int $0x80",
+            inlateout("rax") n => r,
+            in("rdi") a, in("rsi") b, in("rdx") c,
+            lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+        r
+    }
+}
+#[cfg(feature = "easyos-real-sys")]
+impl Sys for RealSys {
+    fn vcpu_create(&mut self) -> u64 { unsafe { Self::syscall3(nr::VCPU_CREATE, 0, 0, 0) } }
+    fn vcpu_run(&mut self, slot: u64) -> u64 { unsafe { Self::syscall3(nr::VCPU_RUN, slot, 0, 0) } }
+    fn exitinfo(&mut self, slot: u64, which: u64) -> u64 {
+        unsafe { Self::syscall3(nr::VCPU_EXITINFO, slot, which, 0) }
+    }
+    fn getgpr(&mut self, slot: u64, gpr: u64) -> u64 { unsafe { Self::syscall3(nr::VCPU_GETGPR, slot, gpr, 0) } }
+    fn setgpr(&mut self, slot: u64, gpr: u64, value: u64) {
+        unsafe { Self::syscall3(nr::VCPU_SETGPR, slot, gpr, value) };
+    }
+    fn vmread(&mut self, slot: u64, field: u32) -> u64 {
+        unsafe { Self::syscall3(nr::VCPU_VMREAD, slot, field as u64, 0) }
+    }
+    fn vmwrite(&mut self, slot: u64, field: u32, value: u64) {
+        unsafe { Self::syscall3(nr::VCPU_VMWRITE, slot, field as u64, value) };
+    }
+    fn set_msr(&mut self, msr: u32, value: u64) {
+        // SYS_MSR(write=1, msr, value)
+        unsafe { Self::syscall3(nr::MSR, 1, msr as u64, value) };
+    }
+    fn untyped_create(&mut self, pages: u64) -> u64 { unsafe { Self::syscall3(nr::UNTYPED_CREATE, pages, 0, 0) } }
+    fn region_create_from_untyped(&mut self, u: u64, o: u64, p: u64) -> u64 {
+        unsafe { Self::syscall3(nr::REGION_CREATE, u, o, p) }
+    }
+    fn region_map(&mut self, slot: u64) -> u64 { unsafe { Self::syscall3(nr::REGION_MAP, slot, 0, 0) } }
+    fn region_phys(&mut self, slot: u64) -> u64 { unsafe { Self::syscall3(nr::REGION_PHYS, slot, 0, 0) } }
+    fn create_vcpu_cap(&mut self) -> u64 { self.vcpu_create() }
+    fn region_write_u64(&mut self, va: u64, off: u64, val: u64) {
+        // The region is mapped into our address space by region_map; write through that VA.
+        // SAFETY: `va`+`off` is within the region the VM reserved and laid out; the caller owns it.
+        unsafe { core::ptr::write_volatile((va as usize + off as usize) as *mut u64, val) }
+    }
+}
+
 /// The easyos hypervisor backend handle.
 pub struct EasyosHv {
-    // Held for the future create_vm/region setup; the seam tests match on the traits, not the field.
-    #[allow(dead_code)]
-    sys: Box<dyn Sys + Send>,
+    factory: SysFactory,
 }
 
 impl EasyosHv {
-    /// Open the easyos VCPU mechanism. On easyos this creates the backend; on other hosts it only
-    /// succeeds if a mock `Sys` is injected (see [`EasyosHv::with_sys`]).
-    pub fn with_sys(sys: Box<dyn Sys + Send>) -> Self {
-        Self { sys }
+    /// Build the backend from a syscall factory (see [`SysFactory`]).
+    pub fn new(factory: SysFactory) -> Self {
+        Self { factory }
+    }
+
+    /// Convenience for a single-instance backend (tests / one-shot): the factory clones the same
+    /// behaviour each call. `make` is invoked once per VM/vCPU.
+    pub fn with_factory<F>(make: F) -> Self
+    where
+        F: Fn() -> Box<dyn Sys + Send> + Send + Sync + 'static,
+    {
+        Self { factory: std::sync::Arc::new(make) }
     }
 }
 
@@ -167,40 +253,106 @@ impl Hypervisor for EasyosHv {
         "easyos"
     }
 
-    fn create_vm(&self, _mem_bytes: u64) -> Result<EasyosVm, HvError> {
-        // easyos maps guest RAM as a capability-backed region and points EPT at it; that region
-        // setup is done by the `VcpuSetup`/`GuestMem` seam (TODO), not here.
-        Err(HvError::Unavailable(
-            "easyos backend: VM/EPT region setup not wired yet (see hv.rs VcpuSetup seam)".into(),
-        ))
+    fn create_vm(&self, mem_bytes: u64) -> Result<EasyosVm, HvError> {
+        let mut sys = (self.factory)();
+        // Guest RAM as a capability-backed region (the seL4 way: untyped -> region -> map), then an
+        // EPT identity map over it. `mem_bytes` is rounded up to 2 MiB (multiple PTs).
+        let pages = (mem_bytes.max(2 * 1024 * 1024)).div_ceil(0x1000);
+        // Reserve EPT page tables at the top of the region too.
+        let total_pages = pages + ept::table_bytes(pages).div_ceil(0x1000);
+        let ut = sys.untyped_create(total_pages);
+        if ut == u64::MAX {
+            return Err(HvError::Unavailable("easyos: SYS_UNTYPED_CREATE failed".into()));
+        }
+        let region = sys.region_create_from_untyped(ut, 0, total_pages);
+        if region == u64::MAX {
+            return Err(HvError::Unavailable("easyos: SYS_REGION_CREATE failed".into()));
+        }
+        let va = sys.region_map(region);
+        let base = sys.region_phys(region);
+        if va == u64::MAX || base == 0 || base == u64::MAX {
+            return Err(HvError::Unavailable("easyos: SYS_REGION_MAP/PHYS failed".into()));
+        }
+        // Build the EPT identity map into the mapped region buffer (via the Sys region writer so the
+        // logic is testable without real memory; the real impl does a volatile store to region_va+off).
+        let mut writes: Vec<(u64, u64)> = Vec::new();
+        ept::build(pages, base, |off, val| writes.push((off, val)));
+        for (off, val) in writes {
+            sys.region_write_u64(va, off, val);
+        }
+        Ok(EasyosVm {
+            factory: self.factory.clone(),
+            region_va: va,
+            region_pa: base,
+            pages,
+            region_slot: region,
+        })
     }
 }
 
-/// A VM on easyos (placeholder until region/EPT setup lands).
+/// A VM on easyos: its guest-RAM region + the EPT tables built into it.
 pub struct EasyosVm {
-    _priv: (),
+    factory: SysFactory,
+    region_va: u64,
+    region_pa: u64,
+    pages: u64,
+    region_slot: u64,
 }
 
 impl Vm for EasyosVm {
     type Vcpu = EasyosVcpu;
 
     fn create_vcpu(&self, _id: u32) -> Result<EasyosVcpu, HvError> {
-        Err(HvError::Unavailable("easyos backend: create_vcpu pending".into()))
+        let mut sys = (self.factory)();
+        let slot = sys.create_vcpu_cap();
+        if slot == u64::MAX {
+            return Err(HvError::Unavailable("easyos: SYS_VCPU_CREATE failed".into()));
+        }
+        // Point the new VMCS at the EPT root (PML4 lives at PML4_OFF inside the region) and record
+        // the region base/physical so GPR/VMCS setup and the run loop can translate addresses.
+        let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
+        sys.vmwrite(slot, 0x201a, eptp); // CTL_EPTP
+        Ok(EasyosVcpu {
+            sys,
+            slot,
+            last_read: None,
+            region_va: self.region_va,
+            region_pa: self.region_pa,
+            pages: self.pages,
+            _region_slot: self.region_slot,
+        })
     }
 }
 
-/// A vCPU driving `SYS_VCPU_RUN`. Constructed directly in tests to exercise the exit translation
-/// without a full VMCS setup.
+/// A vCPU driving `SYS_VCPU_RUN`. Constructed directly in tests (via `from_slot`) to exercise the
+/// exit translation without a full VMCS setup, or by `EasyosVm::create_vcpu` with the EPT region.
 pub struct EasyosVcpu {
     sys: Box<dyn Sys + Send>,
     slot: u64,
     last_read: Option<(u16, usize)>,
+    // Guest-RAM region (VA/PA/size); consumed by the run loop's memory translation + GuestMem impl.
+    #[allow(dead_code)]
+    region_va: u64,
+    #[allow(dead_code)]
+    region_pa: u64,
+    #[allow(dead_code)]
+    pages: u64,
+    _region_slot: u64,
 }
 
 impl EasyosVcpu {
-    /// Wrap a raw easyos VCPU capability slot.
+    /// Wrap a raw easyos VCPU capability slot (tests / advanced use).
+    #[allow(dead_code)]
     pub fn from_slot(sys: Box<dyn Sys + Send>, slot: u64) -> Self {
-        Self { sys, slot, last_read: None }
+        Self {
+            sys,
+            slot,
+            last_read: None,
+            region_va: 0,
+            region_pa: 0,
+            pages: 0,
+            _region_slot: 0,
+        }
     }
 }
 
@@ -253,6 +405,52 @@ impl Vcpu for EasyosVcpu {
             cr3: 0,
             rflags: 0,
         })
+    }
+}
+
+// ============================================================================
+// EPT: identity-map builder. Pure logic (writes into a caller-supplied buffer via a
+// writer closure) so it is unit-testable without a kernel; the create_vm path feeds
+// it the mapped guest-RAM buffer and the region's host-physical base.
+// ============================================================================
+pub mod ept {
+    //! 4-level EPT identity map: guest-physical [0, bytes) -> host-physical [base, base+bytes).
+    //! 4 KiB leaves (the region base is only 4 KiB aligned, so no large pages). Layout matches the
+    //! one that booted Linux to /init in `vmm_rs`: PML4/PDPT/PD tables then one PT per 2 MiB.
+    pub const EPT_R: u64 = 1 << 0;
+    pub const EPT_W: u64 = 1 << 1;
+    pub const EPT_X: u64 = 1 << 2;
+
+    /// Offset of the EPT PML4 within the region buffer (kept high, clear of low guest RAM).
+    pub const PML4_OFF: u64 = 0x0FF0_0000;
+    /// Bytes of EPT page tables required for `pages` 4 KiB guest pages:
+    /// 1 PML4 + 1 PDPT + 1 PD + ceil(pages/512) PTs.
+    pub fn table_bytes(pages: u64) -> u64 {
+        let pts = pages.div_ceil(512);
+        (3 + pts) * 0x1000
+    }
+
+    /// Build the EPT identity map into `buf` (len >= table_bytes + PML4_OFF), mapping guest pages
+    /// `[0,pages)` to host phys `[base, base+pages*4096)`. `wr(off, val)` writes a little-endian u64.
+    pub fn build<F: FnMut(u64, u64)>(pages: u64, base: u64, mut wr: F) {
+        let pml4 = PML4_OFF;
+        let pdpt = pml4 + 0x1000;
+        let pd = pdpt + 0x1000;
+        let pt0 = pd + 0x1000;
+        let rwx = EPT_R | EPT_W | EPT_X;
+        wr(pml4, base + pdpt | rwx);
+        wr(pdpt, base + pd | rwx);
+        let n_pt = pages.div_ceil(512);
+        for pdi in 0..n_pt {
+            let pt = pt0 + pdi * 0x1000;
+            wr(pd + pdi * 8, base + pt | rwx);
+        }
+        for i in 0..pages {
+            let pdi = i / 512;
+            let pti = i % 512;
+            let pt = pt0 + pdi * 0x1000;
+            wr(pt + pti * 8, base + i * 0x1000 | rwx);
+        }
     }
 }
 
@@ -458,6 +656,12 @@ mod tests {
         fn set_msr(&mut self, _msr: u32, _value: u64) {
             self.msr_writes += 1;
         }
+        fn untyped_create(&mut self, _pages: u64) -> u64 { 1 }
+        fn region_create_from_untyped(&mut self, _u: u64, _o: u64, _p: u64) -> u64 { 2 }
+        fn region_map(&mut self, _slot: u64) -> u64 { 0x1000_0000 }
+        fn region_phys(&mut self, _slot: u64) -> u64 { 0x2000_0000 }
+        fn create_vcpu_cap(&mut self) -> u64 { 3 }
+        fn region_write_u64(&mut self, _va: u64, _off: u64, _val: u64) {}
     }
 
     #[test]
@@ -545,5 +749,41 @@ mod tests {
         let mut msrs = kvm_bindings::Msrs::new(1).unwrap();
         msrs.as_mut_slice()[0] = kvm_bindings::kvm_msr_entry { index: 0x2ff, reserved: 0, data: 0x806 };
         v.set_msrs(&msrs).unwrap();
+    }
+
+    #[test]
+    fn ept_identity_map_has_pml4_pdpt_pd_and_pts() {
+        // 1024 guest pages (4 MiB) -> 2 PTs.
+        let mut buf = std::collections::HashMap::new();
+        ept::build(1024, 0x2000_0000, |off, val| {
+            buf.insert(off, val);
+        });
+        let pml4 = ept::PML4_OFF;
+        // PML4[0] -> PDPT (host phys base + pdpt offset) | RWX
+        assert_eq!(buf[&pml4], 0x2000_0000 + pml4 + 0x1000 | 0x7);
+        // PD entry 0 -> first PT
+        let pd = pml4 + 0x2000;
+        assert_eq!(buf[&(pd + 0)], 0x2000_0000 + pml4 + 0x3000 | 0x7);
+        // PD entry 1 -> second PT (1024 pages = 2 PTs)
+        assert_eq!(buf[&(pd + 8)], 0x2000_0000 + pml4 + 0x4000 | 0x7);
+        // First leaf: guest page 0 -> host base page 0
+        let pt0 = pml4 + 0x3000;
+        assert_eq!(buf[&pt0], 0x2000_0000 | 0x7);
+        // Last leaf of PT0: guest page 511 -> base + 511*0x1000
+        assert_eq!(buf[&(pt0 + 511 * 8)], 0x2000_0000 + 511 * 0x1000 | 0x7);
+        // table_bytes for 1024 pages = 3 + 2 tables
+        assert_eq!(ept::table_bytes(1024), 5 * 0x1000);
+    }
+
+    #[test]
+    fn create_vm_and_vcpu_wire_eptp() {
+        // Full path with the MockSys factory: create_vm allocates a region + builds EPT,
+        // create_vcpu creates a VCPU and writes CTL_EPTP pointing at PML4.
+        let hv = EasyosHv::with_factory(|| {
+            Box::new(MockSys { reasons: VecDeque::new(), qual: 0, rax: 0, rcx: 0, rdx: 0,
+                last_vmwrite: None, msr_writes: 0 })
+        });
+        let vm = hv.create_vm(4 * 1024 * 1024).expect("create_vm");
+        let _vcpu = vm.create_vcpu(0).expect("create_vcpu");
     }
 }

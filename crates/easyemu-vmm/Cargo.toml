@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Opt in to the real easyos `int $0x80` syscall backend (built for the easyos target). Off on the
+# host build, where hv_easyos is exercised via MockSys in unit tests.
+easyos-real-sys = []
+
 [dependencies]
 easyemu-config = { path = "../easyemu-config" }
 anyhow = { workspace = true }
