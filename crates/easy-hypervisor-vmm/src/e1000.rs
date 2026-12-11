@@ -93,6 +93,12 @@ pub struct E1000 {
     icr: u32,
     ims: u32,
     intx_asserted: bool,
+    /// MSI capability state (qemu's e1000 exposes one; guests that prefer MSI program msg addr/data).
+    msi_enable: bool,
+    msi_addr: u32,
+    msi_data: u16,
+    /// Pending MSI (address, data) to inject via KVM_SIGNAL_MSI; drained by the run loop.
+    pending_msi: Option<(u64, u32)>,
     gsi: u32,
     // RX ring state
     rx_base: u64,
@@ -139,6 +145,10 @@ impl E1000 {
             icr: ICR_LSC, // start with link-status-change pending so the driver notices the link
             ims: 0,
             intx_asserted: false,
+            msi_enable: false,
+            msi_addr: 0,
+            msi_data: 0,
+            pending_msi: None,
             gsi,
             rx_base: 0,
             rx_len: 0,
@@ -168,8 +178,12 @@ impl E1000 {
 
     fn raise(&mut self, cause: u32) {
         self.icr |= cause;
-        // The actual INTx assert is driven by irq_actions() based on (icr & ims), so it emits a single
-        // assert edge and a matching deassert edge when the guest reads ICR.
+        // If MSI is enabled by the guest, deliver the interrupt as an MSI message (qemu's e1000 does
+        // this once the driver programs the MSI capability); otherwise the level INTx path in
+        // irq_actions() drives it.
+        if self.msi_enable && self.msi_addr != 0 {
+            self.pending_msi = Some((self.msi_addr as u64, self.msi_data as u32));
+        }
     }
 
     /// Answer ARP requests for the gateway/DNS, and DHCP DISCOVER/REQUEST (slirp semantics).
@@ -526,14 +540,21 @@ impl PciDevice for E1000 {
         0x100E // 82540EM
     }
     fn revision(&self) -> u8 {
-        0x02
+        // The real 82540EM reports revision 0x03; qemu's `-device e1000` does too, and Solaris's
+        // e1000g keys off it. (My earlier 0x02 made the probe decline to attach.)
+        0x03
+    }
+    fn subsystem_id(&self) -> u16 {
+        // Match the PCI subsystem the e1000g driver expects: qemu's e1000 uses subsystem vendor
+        // 0x1af4 / subsystem device 0x1100. The bridge synthesizes subsystem vendor = vendor, so set
+        // the subsystem device id explicitly to the value the driver matches.
+        0x1100
     }
     fn class(&self) -> (u8, u8, u8) {
         (0x02, 0x00, 0x00) // network, ethernet
     }
     fn bars(&self) -> Vec<Bar> {
-        // BAR0: 128 KiB memory-mapped register window. (The real device also has a small I/O BAR
-        // and a flash BAR; Solaris's e1000g uses the memory BAR, so we expose only that.)
+        // BAR0: 128 KiB memory-mapped register window (the real 82540EM BAR0 is a 32-bit memory BAR).
         vec![Bar::mem(0x20000)]
     }
     fn interrupt_pin(&self) -> u8 {
@@ -543,6 +564,15 @@ impl PciDevice for E1000 {
         Some(self.gsi)
     }
     fn irq_actions(&mut self) -> (bool, bool) {
+        // With MSI enabled the driver uses the MSI message (take_pending_msi); keep INTx quiet, but
+        // emit one deassert edge if we had it asserted before the guest enabled MSI.
+        if self.msi_enable {
+            if self.intx_asserted {
+                self.intx_asserted = false;
+                return (false, true);
+            }
+            return (false, false);
+        }
         // Level INTx with an assert/deassert edge: assert once when ICR has unmasked causes; deassert
         // once the guest acks (reads ICR -> intx_asserted cleared). Without the edge the level line
         // stays high every loop and livelocks the guest's interrupt handler.
@@ -557,11 +587,74 @@ impl PciDevice for E1000 {
         }
         (false, false)
     }
+    fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
+        self.pending_msi.take()
+    }
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
         self.read_mmio(offset, data);
     }
     fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
         self.write_mmio(offset, data, mem);
+    }
+    fn config_caps(&self) -> Option<Vec<u8>> {
+        // Capability chain like qemu's e1000: a Power Management cap (0x01) then a Message Signaled
+        // Interrupt cap (0x05). Solaris's e1000g inspects the capability list; without it the probe
+        // declines to attach. Both are static (no live state the guest pokes is required to bind).
+        let mut caps = Vec::new();
+        // PM capability (PCI_CAP_ID_PM=0x01), 8 bytes: id, next, PMC(u16), PMCSR(u16), bridge(u8), pad.
+        let pm_at = 0x40u8;
+        let mut pm = vec![0u8; 8];
+        pm[0] = 0x01; // CAP_ID_PM
+        pm[1] = pm_at + 8; // next -> MSI cap
+        pm[2..4].copy_from_slice(&0x0003u16.to_le_bytes()); // PMC: version 3
+        pm[4..6].copy_from_slice(&0x0000u16.to_le_bytes()); // PMCSR
+        caps.extend_from_slice(&pm);
+        // MSI capability (PCI_CAP_ID_MSI=0x05), 10 bytes: id, next, msgctl(u16), msgaddr(u32),
+        // msgdata(u16). 64-bit capable bit clear; enable bit clear initially.
+        let mut msi = vec![0u8; 10];
+        msi[0] = 0x05;
+        msi[1] = 0x00; // end of chain
+        msi[2..4].copy_from_slice(&0x0080u16.to_le_bytes()); // Message Control (64-bit off, disabled)
+        caps.extend_from_slice(&msi);
+        Some(caps)
+    }
+    fn config_read(&self, off: u8) -> Option<u8> {
+        // Serve the PM and MSI capability bytes (Message Control enable bit is what the guest sets).
+        let pm_at = 0x40u8;
+        if off >= pm_at && off < pm_at + 8 {
+            let mut pm = [0u8; 8];
+            pm[0] = 0x01;
+            pm[1] = pm_at + 8;
+            pm[2..4].copy_from_slice(&0x0003u16.to_le_bytes());
+            return Some(pm[(off - pm_at) as usize]);
+        }
+        if off >= pm_at + 8 && off < pm_at + 18 {
+            let mut msi = [0u8; 10];
+            msi[0] = 0x05;
+            msi[1] = 0x00;
+            let mut mc: u16 = 0x0080; // 64-bit off
+            if self.msi_enable {
+                mc |= 1 << 0; // MSI enable
+            }
+            msi[2..4].copy_from_slice(&mc.to_le_bytes());
+            msi[4..8].copy_from_slice(&self.msi_addr.to_le_bytes());
+            msi[8..10].copy_from_slice(&self.msi_data.to_le_bytes());
+            return Some(msi[(off - (pm_at + 8)) as usize]);
+        }
+        None
+    }
+    fn config_write(&mut self, off: u8, val: u8) {
+        let msi_at = 0x40u8 + 8;
+        // MSI Message Control low byte at msi_at+2 (enable bit 0), high byte +3 (64-bit capable RO).
+        if off == msi_at + 2 {
+            self.msi_enable = val & 0x01 != 0;
+        } else if (msi_at + 4..msi_at + 8).contains(&off) {
+            let shift = ((off - (msi_at + 4)) as u32) * 8;
+            self.msi_addr = (self.msi_addr & !(0xFF << shift)) | ((val as u32) << shift);
+        } else if (msi_at + 8..msi_at + 10).contains(&off) {
+            let shift = ((off - (msi_at + 8)) as u32) * 8;
+            self.msi_data = (self.msi_data & !(0xFF << shift)) | (val as u16) << shift;
+        }
     }
     fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {
         // Drain host→guest TCP-forwarder replies into the RX ring even when the guest is idle.
