@@ -54,6 +54,8 @@ impl MsixEntry {
 pub struct VirtioPciNet {
     core: VirtioNetMmio,
     queue_select: u16,
+    /// MSI-X vector the driver assigned to the CONFIG (device config change) source (0xffff=none).
+    msix_config: u16,
     // MSI-X state. This device offers MSI-X and keeps INTx as a fallback; the guest driver chooses.
     msix_enable: bool,
     msix_function_mask: bool,
@@ -100,6 +102,7 @@ impl VirtioPciNet {
         VirtioPciNet {
             core: VirtioNetMmio::new(gsi),
             queue_select: 0,
+            msix_config: 0xffff,
             msix_enable: false,
             msix_function_mask: false,
             msix_table: [MsixEntry::default(); MSIX_ENTRIES],
@@ -153,7 +156,7 @@ impl VirtioPciNet {
             (self.core.driver_features >> 32) as u32
         };
         img[0x0c..0x10].copy_from_slice(&df.to_le_bytes());
-        img[0x10..0x12].copy_from_slice(&0u16.to_le_bytes()); // msix_config
+        img[0x10..0x12].copy_from_slice(&self.msix_config.to_le_bytes()); // msix_config
         let num_q: u16 = if std::env::var_os("EASYEMU_NET_NO_CTRL_VQ").is_none() { 3 } else { 2 };
         img[0x12..0x14].copy_from_slice(&num_q.to_le_bytes()); // num_queues
         img[0x14] = self.core.status as u8;
@@ -199,7 +202,23 @@ impl VirtioPciNet {
                         self.core.queues = [Queue::new(), Queue::new(), Queue::new()];
                         // Device reset clears event->vector mappings (virtio 1.2 4.1.5.1.2.1).
                         self.queue_msix_vector = [0xffff; NUM_QUEUES as usize];
+                        self.msix_config = 0xffff;
                     }
+                }
+            }
+            0x10 => {
+                // A guest may write the 16-bit vector as one u16 or two byte stores. Handle both:
+                // low byte at 0x10, high byte at 0x11, preserving the other half.
+                if data.len() >= 2 {
+                    let v = Self::u16_at(data);
+                    self.msix_config = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
+                } else if let Some(b) = data.first() {
+                    self.msix_config = (self.msix_config & 0xff00) | *b as u16;
+                }
+            }
+            0x11 => {
+                if let Some(b) = data.first() {
+                    self.msix_config = (self.msix_config & 0x00ff) | ((*b as u16) << 8);
                 }
             }
             0x16 => self.queue_select = Self::u16_at(data).min(NUM_QUEUES - 1),
@@ -277,7 +296,6 @@ impl VirtioPciNet {
         !self.legacy_mode
             && !self.no_msix
             && std::env::var_os("EASYEMU_NET_MODERN").is_none()
-            && std::env::var_os("EASYEMU_NET_REV1").is_none()
     }
     /// BAR index that holds the modern virtio windows (common/notify/isr/device). In the transitional
     /// shape BAR0 is the legacy I/O window, so the modern windows live at BAR1; a modern-only device
@@ -326,8 +344,26 @@ impl VirtioPciNet {
                 self.legacy_isr = 0; // read clears ISR
                 self.legacy_irq = false; // ...and deasserts the level INTx line
             }
+            0x14..=0x15 if self.msix_enable => {
+                // Transitional legacy layout with MSI-X enabled (virtio 0.9.5 A): 0x14 = config
+                // vector, 0x16 = queue vector, device config starts at 0x18. NetBSD's legacy
+                // virtio_pci writes/reads these here and aborts attach if they don't round-trip.
+                img[0x14..0x16].copy_from_slice(&self.msix_config.to_le_bytes());
+            }
+            0x16..=0x17 if self.msix_enable => {
+                let qi = (self.legacy_queue_select as usize).min(NUM_QUEUES as usize - 1);
+                img[0x16..0x18].copy_from_slice(&self.queue_msix_vector[qi].to_le_bytes());
+            }
+            _ if self.msix_enable && offset >= 0x18 => {
+                let cfg = self.core.config_bytes();
+                let i = (offset - 0x18) as usize;
+                for (k, b) in data.iter_mut().enumerate() {
+                    *b = cfg.get(i + k).copied().unwrap_or(0);
+                }
+                return;
+            }
             0x14..=0xff => {
-                // Legacy device-specific config: struct virtio_net_config (mac[6], status u16, ...).
+                // Legacy device-specific config (no MSI-X): struct virtio_net_config begins at 0x14.
                 let cfg = self.core.config_bytes();
                 let i = (offset - 0x14) as usize;
                 for (k, b) in data.iter_mut().enumerate() {
@@ -373,10 +409,35 @@ impl VirtioPciNet {
                     1 => self.core.process_tx(mem),
                     _ => self.core.process_rx(mem),
                 }
-                // A TX may have produced an in-process reply (DHCP/ARP/forwarder) on RX; a completed
-                // request sets the used bit and asserts INTA.
-                self.legacy_isr |= 1;
-                self.legacy_irq = true;
+                if self.msix_enable {
+                    // MSI-X enabled from the legacy I/O BAR (transitional + NetBSD): raise the
+                    // per-queue vectors instead of the level INTx line.
+                    self.raise_queue_msix(0);
+                    self.raise_queue_msix(1);
+                    if self.msix_config < MSIX_ENTRIES as u16 {
+                        let e = self.msix_table[self.msix_config as usize];
+                        if !e.masked() {
+                            let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
+                            if addr != 0 {
+                                self.pending_msi.push((addr, e.msg_data));
+                            }
+                        }
+                    }
+                } else {
+                    // A TX may have produced an in-process reply (DHCP/ARP/forwarder) on RX; a
+                    // completed request sets the used bit and asserts INTA.
+                    self.legacy_isr |= 1;
+                    self.legacy_irq = true;
+                }
+            }
+            0x14..=0x15 if self.msix_enable => {
+                let v = Self::u16_at(data);
+                self.msix_config = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
+            }
+            0x16..=0x17 if self.msix_enable => {
+                let v = Self::u16_at(data);
+                let qi = (self.legacy_queue_select as usize).min(NUM_QUEUES as usize - 1);
+                self.queue_msix_vector[qi] = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
             }
             0x12 => {
                 if !data.is_empty() {
@@ -406,9 +467,6 @@ impl PciDevice for VirtioPciNet {
         0x1041
     }
     fn revision(&self) -> u8 {
-        if std::env::var_os("EASYEMU_NET_REV1").is_some() {
-            return 1;
-        }
         if self.legacy_mode || std::env::var_os("EASYEMU_NET_MODERN").is_none() {
             return 0;
         }
