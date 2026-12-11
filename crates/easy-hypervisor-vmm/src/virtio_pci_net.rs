@@ -310,7 +310,20 @@ impl VirtioPciNet {
 
     /// VIRTIO_F_VERSION_1 (bit 32). Matches the modern base (MAC + STATUS) so the same slirp path runs.
     fn legacy_device_features(&self) -> u64 {
-        (1u64 << 5) | (1u64 << 16) // NET_F_MAC | NET_F_STATUS
+        // Legacy (0.9.5) drivers see the SAME low-32 feature set as modern ones. In particular Solaris
+        // 11.4's `vtionet` takes the legacy path on our transitional id (pci1af4,1000) and REFUSES to
+        // attach unless INDIRECT_DESC (bit 28) is offered ("vtio_pcil_init: indirect descriptors are
+        // not available (negotiated features: 0) -> vtionet_attach: failed to setup virtio device").
+        // It also wants the control-vq MAC set. Reuse the modern low-32 set so legacy vtionet binds
+        // exactly like illumos's vioif does. (VERSION_1/bit 32 is modern-only, so it's excluded here.)
+        // NET_F_MAC=5, NET_F_STATUS=16, VIRTIO_F_RING_INDIRECT_DESC=28.
+        let low = (1u32 << 5) | (1u32 << 16) | (1u32 << 28);
+        let low = if std::env::var_os("EASYEMU_NET_NO_CTRL_VQ").is_none() {
+            low | (1u32 << 15) | (1u32 << 17) | (1u32 << 18) | (1u32 << 22) | (1u32 << 23)
+        } else {
+            low
+        };
+        low as u64
     }
 
     /// Serve the legacy 0.9.5 I/O-window register image. Device config (struct virtio_net_config)
