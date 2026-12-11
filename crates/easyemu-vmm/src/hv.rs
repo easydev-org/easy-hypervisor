@@ -139,6 +139,13 @@ pub trait Vcpu {
     fn debug_snapshot(&self) -> Option<VcpuDebug> {
         None
     }
+
+    /// Queue a virtual interrupt (x86 vector) for delivery on the next guest entry. This is the
+    /// backend-neutral inject path that replaces KVM's irqfd/KVM_INTERRUPT: the device model (PIT,
+    /// IOAPIC, virtio) calls this with a vector, and the backend arranges delivery. Default: no-op
+    /// (backends that don't model interrupts yet). Easyos maps it to the VMCS VM-entry interrupt-info
+    /// field (0x4016); KVM maps it to KVM_INTERRUPT / an irqfd.
+    fn inject_interrupt(&mut self, _vector: u8) {}
 }
 
 /// An owned, backend-neutral vCPU exit (I/O bytes copied out), used by [`Vcpu::run_owned`].

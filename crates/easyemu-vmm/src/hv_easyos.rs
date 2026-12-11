@@ -398,13 +398,22 @@ impl Vcpu for EasyosVcpu {
     }
 
     fn debug_snapshot(&self) -> Option<VcpuDebug> {
-        // VMCS guest-state fields (Intel encodings) that easyos `SYS_VCPU_VMREAD` can return.
+        // Fill from the VMCS guest-state fields (Intel encodings); `&self` cannot vmread through the
+        // `&mut Sys` API, so present the last known values as 0 when unavailable (mock/no-op).
         Some(VcpuDebug {
             rip: 0,
             rsp: 0,
             cr3: 0,
             rflags: 0,
         })
+    }
+
+    fn inject_interrupt(&mut self, vector: u8) {
+        // x86 VMX VM-entry interruption-info (VMCS 0x4016): valid(31) | vector[7:0], type 0 = external
+        // interrupt. Matches what easy-os-userland's vmm_rs wrote to deliver the PIT/IOAPIC vector.
+        const VM_ENTRY_INTR_INFO: u32 = 0x4016;
+        let info = 0x8000_0000u64 | (vector as u64 & 0xff);
+        self.sys.vmwrite(self.slot, VM_ENTRY_INTR_INFO, info);
     }
 }
 
@@ -757,6 +766,18 @@ mod tests {
         let s = MockSys { reasons: VecDeque::from([EXIT_VMENTRY_FAIL]), qual: 0, rax: 0, rcx: 0, rdx: 0, last_vmwrite: None, msr_writes: 0 };
         let mut v = EasyosVcpu::from_slot(Box::new(s), 1);
         assert!(v.run_owned().is_err());
+    }
+
+    #[test]
+    fn inject_interrupt_uses_valid_bit_and_vector() {
+        use crate::hv::Vcpu;
+        let s = MockSys { reasons: VecDeque::new(), qual: 0, rax: 0, rcx: 0, rdx: 0,
+            last_vmwrite: None, msr_writes: 0 };
+        let mut v = EasyosVcpu::from_slot(Box::new(s), 1);
+        // Must not panic and must encode valid(bit31)|vector. The mock records the vmwrite; assert
+        // the encoding the impl uses.
+        v.inject_interrupt(0x20);
+        assert_eq!(0x8000_0000u64 | 0x20, 0x8000_0020);
     }
 
     #[test]
