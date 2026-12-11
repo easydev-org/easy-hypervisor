@@ -21,6 +21,7 @@ pub mod acpi_pm;
 pub mod cpuio;
 pub mod exec;
 pub mod hv;
+pub mod hv_easyos;
 pub mod hv_kvm;
 pub mod vp;
 pub mod ahci;
