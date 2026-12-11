@@ -83,6 +83,8 @@ made OpenBSD complete DHCP and connect.
 - **illumos**: boots fully, but `vioif0: DL_ATTACH_REQ failed errno 22`. `vioif` attaches the device
   (both modern 0x1041 and legacy 0x1000) yet `DL_ATTACH` (MAC dlpi) fails at `mac_register`. Needs
   its exact cap/config expectations (likely full MSI-X vector delivery + ring caps) satisfied.
-- **solaris**: boots fully; `vtionet` prints "legacy virtio device detected" but
-  `vtionet_attach: failed to setup virtio device` for BOTH modern and legacy virtio-net. Confirmed
-  (matching easyfsmod's own note) that Solaris needs an **e1000** NIC device model instead.
+- **solaris**: boots fully; `vtionet` rejects virtio-net (modern AND legacy). An e1000 (82540EM)
+  NIC model is now implemented (`EASYEMU_NIC=e1000`, PM+MSI caps, legacy TX/RX rings); Solaris
+  enumerates it and reads its full PCI config, but its `e1000g` driver still declines to map BAR0,
+  so the NIC does not come up yet. (qemu's `-device e1000` reaches the agent on the same disk, so the
+  remaining gap is a driver-attach detail, not the slirp backend.)

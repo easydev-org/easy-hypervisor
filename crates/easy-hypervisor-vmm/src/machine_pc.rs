@@ -175,6 +175,7 @@ impl MicroVm {
                 // vtionet). Same slirp network + reverse-agent bridge as virtio-net.
                 let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                tracing::info!("NIC: e1000 (82540EM) at dev 5");
                 br.add(0, 5, 0, Box::new(n));
             } else {
                 let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
@@ -458,6 +459,7 @@ impl MicroVm {
                 // vtionet). Same slirp network + reverse-agent bridge as virtio-net.
                 let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                tracing::info!("NIC: e1000 (82540EM) at dev 5");
                 br.add(0, 5, 0, Box::new(n));
             } else {
                 let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
