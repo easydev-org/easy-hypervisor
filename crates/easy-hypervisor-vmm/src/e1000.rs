@@ -73,6 +73,7 @@ const EERD_DONE: u32 = 1 << 4;
 const TXD_CMD_EOP: u8 = 1;
 const TXD_CMD_IFCS: u8 = 2;
 const TXD_CMD_RS: u8 = 8;
+const TXD_CMD_RPS: u8 = 0x10; // Report Packet Sent (also requests status writeback, like RS)
 const TXD_STATUS_DD: u8 = 1;
 const RXD_STATUS_DD: u8 = 1;
 const RXD_STATUS_EOP: u8 = 2;
@@ -624,8 +625,11 @@ impl E1000 {
                     self.on_guest_frame(&frame);
                 }
             }
-            // Write back status DD (descriptor-written-back).
-            if cmd & TXD_CMD_RS != 0 {
+            // Write back status DD (descriptor-written-back). qemu's e1000 writes DD when EITHER
+            // RS (bit27) or RPS (bit28) is set (txdesc_writeback: `if (!(lower & (RS|RPS))) return;`).
+            // A driver that requests completion via RPS only (Solaris e1000g can) would otherwise never
+            // see DD set, time out waiting for TX completion, and reset the NIC in a loop.
+            if cmd & (TXD_CMD_RS | TXD_CMD_RPS) != 0 {
                 let mut st = [d[12]];
                 st[0] |= TXD_STATUS_DD;
                 let _ = mem.write_slice(&st, GuestAddress(daddr + 12));
@@ -714,6 +718,7 @@ impl E1000 {
             }
             REG_EERD => self.read_eerd(),
             REG_MDIC => self.read_mdic(),
+            REG_IMS | REG_IMC => self.ims, // read returns the current interrupt mask (IMS==IMC on read)
             REG_RAL => {
                 let m = self.mac;
                 u32::from_le_bytes([m[0], m[1], m[2], m[3]])
