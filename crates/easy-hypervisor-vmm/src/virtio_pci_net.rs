@@ -417,9 +417,13 @@ impl VirtioPciNet {
             }
             0x0e..=0x0f => self.legacy_queue_select = Self::u16_at(data),
             0x10..=0x11 => {
-                // Queue notify: 0 = receiveq, 1 = transmitq.
+                // Queue notify: 0 = receiveq, 1 = transmitq, 2 = control queue. Solaris's vtionet and
+                // illumos's vioif issue VIRTIO_NET_CTRL_MAC_ADDR_SET on queue 2 during bring-up; a legacy
+                // guest must have that notify serviced (process_ctrl) or the MAC set never completes and
+                // the interface stays unconfigured.
                 match self.legacy_queue_select {
                     1 => self.core.process_tx(mem),
+                    2 => self.core.process_ctrl(mem),
                     _ => self.core.process_rx(mem),
                 }
                 if self.msix_enable {
