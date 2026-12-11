@@ -525,18 +525,25 @@ impl E1000 {
             let r = f.on_guest_frame(frame);
             if r.handled {
                 for f in r.frames {
-                    if self.rx_pending.len() < 4096 {
-                        self.rx_pending.push_back(f);
-                    }
+                    self.queue_rx(f);
                 }
                 return;
             }
         }
         if let Some(reply) = self.respond(frame) {
-            tracing::debug!(len = reply.len(), "e1000 enqueued reply");
-            if self.rx_pending.len() < 4096 {
-                self.rx_pending.push_back(reply);
-            }
+            self.queue_rx(reply);
+        }
+    }
+
+    /// Enqueue an outbound Ethernet frame for the guest RX ring, padding to the 60-byte Ethernet
+    /// minimum (a real NIC pads runts; a 42-byte ARP reply is otherwise dropped by strict drivers,
+    /// which made Solaris re-ARP forever).
+    fn queue_rx(&mut self, mut frame: Vec<u8>) {
+        if frame.len() >= 14 && frame.len() < 60 {
+            frame.resize(60, 0);
+        }
+        if self.rx_pending.len() < 4096 {
+            self.rx_pending.push_back(frame);
         }
     }
 
@@ -856,7 +863,7 @@ impl PciDevice for E1000 {
         // Drain host→guest TCP-forwarder replies into the RX ring even when the guest is idle.
         if let Some(f) = self.forwarder.as_mut() {
             for fr in f.pump() {
-                self.rx_pending.push_back(fr);
+                self.queue_rx(fr);
             }
         }
         let had = !self.rx_pending.is_empty();
