@@ -178,12 +178,14 @@ impl MicroVm {
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
         // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
         if std::env::var_os("EASYEMU_NO_NIC").is_none() {
-            if std::env::var("EASYEMU_NIC").as_deref() == Ok("e1000") {
-                // Intel 82540EM NIC for guests whose virtio-net driver rejects our device (Solaris
-                // vtionet). Same slirp network + reverse-agent bridge as virtio-net.
-                let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
+            if matches!(std::env::var("EASYEMU_NIC").as_deref(), Ok("e1000") | Ok("e1000e")) {
+                // Intel 82574L "e1000e" (PCIe + MSI-X): used for guests whose virtio-net driver
+                // rejects our device (Solaris 11.4's vtionet does not attach virtio-net). e1000e is
+                // MSI-X-only (no INTx) and qemu shows it connects Solaris reliably (3/3) whereas the
+                // pure-INTx 82540EM path flaked. EASYEMU_NIC=e1000 selects it.
+                let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                tracing::info!("NIC: e1000 (82540EM) at dev 5");
+                tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
                 let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
                 br.add(0, nd, 0, Box::new(n));
             } else {
@@ -474,12 +476,14 @@ impl MicroVm {
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
         // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
         if std::env::var_os("EASYEMU_NO_NIC").is_none() {
-            if std::env::var("EASYEMU_NIC").as_deref() == Ok("e1000") {
-                // Intel 82540EM NIC for guests whose virtio-net driver rejects our device (Solaris
-                // vtionet). Same slirp network + reverse-agent bridge as virtio-net.
-                let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
+            if matches!(std::env::var("EASYEMU_NIC").as_deref(), Ok("e1000") | Ok("e1000e")) {
+                // Intel 82574L "e1000e" (PCIe + MSI-X): used for guests whose virtio-net driver
+                // rejects our device (Solaris 11.4's vtionet does not attach virtio-net). e1000e is
+                // MSI-X-only (no INTx) and qemu shows it connects Solaris reliably (3/3) whereas the
+                // pure-INTx 82540EM path flaked. EASYEMU_NIC=e1000 selects it.
+                let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                tracing::info!("NIC: e1000 (82540EM) at dev 5");
+                tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
                 let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
                 br.add(0, nd, 0, Box::new(n));
             } else {
