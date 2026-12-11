@@ -121,6 +121,7 @@ pub struct E1000 {
     tx_tail: u32,
     rx_dbg: u32,
     rx_dbg2: u32,
+    diag: u32,
 }
 
 impl E1000 {
@@ -177,6 +178,7 @@ impl E1000 {
             tx_tail: 0,
             rx_dbg: 0,
             rx_dbg2: 0,
+            diag: 0,
         }
     }
 
@@ -490,7 +492,16 @@ impl E1000 {
         ip[8] = 64;
         ip[9] = 17;
         ip[12..16].copy_from_slice(&NET_GATEWAY_IP);
-        let ip_dst = [255u8, 255, 255, 255];
+        // Honor the BOOTP broadcast flag: if the client did NOT set the broadcast bit (flags & 0x8000
+        // == 0, which Solaris's dhcpagent does), it expects a UNICAST reply to the address it is
+        // being offered (yiaddr). Sending an IP-broadcast reply to a flags=0 client made Solaris
+        // ignore the ACK and re-REQUEST forever. L2 stays unicast to the client's chaddr.
+        let broadcast = req[10] & 0x80 != 0;
+        let ip_dst = if broadcast {
+            [255u8, 255, 255, 255]
+        } else {
+            NET_GUEST_IP
+        };
         ip[16..20].copy_from_slice(&ip_dst);
         let ipck = Self::checksum(&ip);
         ip[10..12].copy_from_slice(&ipck.to_be_bytes());
@@ -517,10 +528,6 @@ impl E1000 {
 
     /// Handle one guest→wire Ethernet frame (called from TX descriptor processing).
     fn on_guest_frame(&mut self, frame: &[u8]) {
-        if frame.len() >= 14 {
-            let et = u16::from_be_bytes([frame[12], frame[13]]);
-            tracing::debug!(len = frame.len(), ethertype = format!("{:#x}", et), "e1000 on_guest_frame");
-        }
         if let Some(f) = self.forwarder.as_mut() {
             let r = f.on_guest_frame(frame);
             if r.handled {
@@ -593,8 +600,12 @@ impl E1000 {
         let n_desc = (self.rx_len / RX_DESC_LEN as u32).max(1);
         let mut delivered = false;
         while !self.rx_pending.is_empty() {
-            // RDH chases RDT: one free descriptor is between head and tail.
-            if self.rx_head.wrapping_add(1) % n_desc == self.rx_tail % n_desc {
+            // e1000 ring semantics (qemu e1000_has_rxbufs): the NIC may fill descriptors from RDH up
+            // to (not including) RDT. A free descriptor exists iff RDH != RDT. The previous
+            // `(head+1)%n == tail%n` check kept one descriptor free and, for the common RDT=1/RDH=0
+            // case, blocked BEFORE delivering anything -> DHCP ACK/TCP replies never reached the
+            // guest (Solaris re-REQUESTed forever). Match qemu: deliver while head != tail.
+            if self.rx_head % n_desc == self.rx_tail % n_desc {
                 break;
             }
             let idx = (self.rx_head % n_desc) as u64;
