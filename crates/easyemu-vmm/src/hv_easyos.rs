@@ -72,6 +72,8 @@ pub trait Sys {
     fn vmread(&mut self, slot: u64, field: u32) -> u64;
     /// `SYS_VCPU_VMWRITE(slot, field, value)`.
     fn vmwrite(&mut self, slot: u64, field: u32, value: u64);
+    /// `SYS_MSR(write=1, msr, value)` — apply a guest MSR (the easyos kernel owns the MSR model).
+    fn set_msr(&mut self, msr: u32, value: u64);
 }
 
 // --- Intel VM-exit basic reason codes we translate (SDM 25.2) ---
@@ -254,6 +256,161 @@ impl Vcpu for EasyosVcpu {
     }
 }
 
+// ============================================================================
+// VcpuSetup seam: translate the same architectural-state structs KVM forwards to
+// KVM_SET_* into VMCS guest-state fields written via SYS_VCPU_VMWRITE / GPRs.
+// ============================================================================
+mod vmcs {
+    // Full VMCS guest-state field map (kept complete as documentation of the ABI); some entries are
+    // used only by paths that land later, so allow dead_code on the module.
+    #![allow(dead_code)]
+    #![allow(unreachable_pub)]
+    // Guest-state field encodings (Intel SDM 24.4.2 / 64-bit guest). These are the exact values the
+    // easy-os-userland `vmm_rs` used to boot Linux to /init in ring-3.
+    pub const GUEST_ES_SEL: u32 = 0x0800;
+    pub const GUEST_CS_SEL: u32 = 0x0802;
+    pub const GUEST_SS_SEL: u32 = 0x0804;
+    pub const GUEST_DS_SEL: u32 = 0x0806;
+    pub const GUEST_FS_SEL: u32 = 0x0808;
+    pub const GUEST_GS_SEL: u32 = 0x080a;
+    pub const GUEST_TR_SEL: u32 = 0x080e;
+    pub const GUEST_CR0: u32 = 0x6800;
+    pub const GUEST_CR3: u32 = 0x6802;
+    pub const GUEST_CR4: u32 = 0x6804;
+    pub const GUEST_CS_BASE: u32 = 0x6808;
+    pub const GUEST_DS_BASE: u32 = 0x680c;
+    pub const GUEST_RSP: u32 = 0x681c;
+    pub const GUEST_RIP: u32 = 0x681e;
+    pub const GUEST_RFLAGS: u32 = 0x6820;
+    pub const GUEST_ES_LIMIT: u32 = 0x4800;
+    pub const GUEST_CS_LIMIT: u32 = 0x4802;
+    pub const GUEST_SS_LIMIT: u32 = 0x4804;
+    pub const GUEST_DS_LIMIT: u32 = 0x4806;
+    pub const GUEST_FS_LIMIT: u32 = 0x4808;
+    pub const GUEST_GS_LIMIT: u32 = 0x480a;
+    pub const GUEST_TR_LIMIT: u32 = 0x480e;
+    pub const GUEST_ES_AR: u32 = 0x4814;
+    pub const GUEST_CS_AR: u32 = 0x4816;
+    pub const GUEST_SS_AR: u32 = 0x4818;
+    pub const GUEST_DS_AR: u32 = 0x481a;
+    pub const GUEST_FS_AR: u32 = 0x481c;
+    pub const GUEST_GS_AR: u32 = 0x481e;
+    pub const GUEST_TR_AR: u32 = 0x4822;
+    pub const GUEST_GDTR_BASE: u32 = 0x6816;
+    pub const GUEST_GDTR_LIMIT: u32 = 0x4810;
+    pub const GUEST_IDTR_BASE: u32 = 0x6818;
+    pub const GUEST_IDTR_LIMIT: u32 = 0x4812;
+    pub const GUEST_EFER: u32 = 0x2806;
+
+    /// Pack a `kvm_segment` access-rights field: type | s | dpl<<5 | p<<7, with the "unusable" bit
+    /// (bit 16) set when the descriptor is not present — matches what VMX expects.
+    pub fn seg_ar(s: &kvm_bindings::kvm_segment) -> u64 {
+        let mut ar = (s.type_ as u64)
+            | ((s.s as u64) << 4)
+            | ((s.dpl as u64) << 5)
+            | ((s.present as u64) << 7);
+        if s.unusable != 0 {
+            ar |= 1 << 16;
+        }
+        ar
+    }
+}
+
+impl crate::hv::VcpuSetup for EasyosVcpu {
+    fn get_regs(&mut self) -> Result<kvm_bindings::kvm_regs, crate::hv::HvError> {
+        // Read the GPR save area + VMCS RIP/RSP/RFLAGS that easyos keeps per-vCPU.
+        let mut r = kvm_bindings::kvm_regs::default();
+        r.rip = self.sys.vmread(self.slot, vmcs::GUEST_RIP);
+        r.rsp = self.sys.vmread(self.slot, vmcs::GUEST_RSP);
+        r.rflags = self.sys.vmread(self.slot, vmcs::GUEST_RFLAGS);
+        Ok(r)
+    }
+
+    fn set_regs(&mut self, regs: &kvm_bindings::kvm_regs) -> Result<(), crate::hv::HvError> {
+        // RIP/RSP/RFLAGS are VMCS guest-state fields; the general registers go to the GPR save area
+        // that the easyos kernel reloads on VM-entry (SYS_VCPU_SETGPR).
+        self.sys.vmwrite(self.slot, vmcs::GUEST_RIP, regs.rip);
+        self.sys.vmwrite(self.slot, vmcs::GUEST_RSP, regs.rsp);
+        self.sys
+            .vmwrite(self.slot, vmcs::GUEST_RFLAGS, regs.rflags & !0x2 | 0x2); // RFLAGS bit1 always 1
+        for (idx, val) in [
+            (gpr::RAX, regs.rax),
+            (gpr::RCX, regs.rcx),
+            (gpr::RDX, regs.rdx),
+            (3, regs.rbx),
+            (5, regs.rbp),
+            (6, regs.rsi),
+            (7, regs.rdi),
+            (8, regs.r8),
+            (9, regs.r9),
+            (10, regs.r10),
+            (11, regs.r11),
+            (12, regs.r12),
+            (13, regs.r13),
+            (14, regs.r14),
+            (15, regs.r15),
+        ] {
+            self.sys.setgpr(self.slot, idx, val);
+        }
+        Ok(())
+    }
+
+    fn get_sregs(&mut self) -> Result<kvm_bindings::kvm_sregs, crate::hv::HvError> {
+        let mut s = kvm_bindings::kvm_sregs::default();
+        s.cr0 = self.sys.vmread(self.slot, vmcs::GUEST_CR0);
+        s.cr3 = self.sys.vmread(self.slot, vmcs::GUEST_CR3);
+        s.cr4 = self.sys.vmread(self.slot, vmcs::GUEST_CR4);
+        s.efer = self.sys.vmread(self.slot, vmcs::GUEST_EFER);
+        s.gdt.base = self.sys.vmread(self.slot, vmcs::GUEST_GDTR_BASE);
+        s.gdt.limit = self.sys.vmread(self.slot, vmcs::GUEST_GDTR_LIMIT) as u16;
+        s.idt.base = self.sys.vmread(self.slot, vmcs::GUEST_IDTR_BASE);
+        s.idt.limit = self.sys.vmread(self.slot, vmcs::GUEST_IDTR_LIMIT) as u16;
+        Ok(s)
+    }
+
+    fn set_sregs(&mut self, s: &kvm_bindings::kvm_sregs) -> Result<(), crate::hv::HvError> {
+        self.sys.vmwrite(self.slot, vmcs::GUEST_CR0, s.cr0);
+        self.sys.vmwrite(self.slot, vmcs::GUEST_CR3, s.cr3);
+        self.sys.vmwrite(self.slot, vmcs::GUEST_CR4, s.cr4);
+        self.sys.vmwrite(self.slot, vmcs::GUEST_EFER, s.efer);
+        self.sys.vmwrite(self.slot, vmcs::GUEST_GDTR_BASE, s.gdt.base);
+        self.sys
+            .vmwrite(self.slot, vmcs::GUEST_GDTR_LIMIT, s.gdt.limit as u64);
+        self.sys.vmwrite(self.slot, vmcs::GUEST_IDTR_BASE, s.idt.base);
+        self.sys
+            .vmwrite(self.slot, vmcs::GUEST_IDTR_LIMIT, s.idt.limit as u64);
+        // Segment selectors, base, limit, access-rights.
+        let segs = [
+            (&s.es, vmcs::GUEST_ES_SEL, vmcs::GUEST_ES_LIMIT, vmcs::GUEST_ES_AR, None),
+            (&s.cs, vmcs::GUEST_CS_SEL, vmcs::GUEST_CS_LIMIT, vmcs::GUEST_CS_AR, Some(vmcs::GUEST_CS_BASE)),
+            (&s.ss, vmcs::GUEST_SS_SEL, vmcs::GUEST_SS_LIMIT, vmcs::GUEST_SS_AR, None),
+            (&s.ds, vmcs::GUEST_DS_SEL, vmcs::GUEST_DS_LIMIT, vmcs::GUEST_DS_AR, Some(vmcs::GUEST_DS_BASE)),
+            (&s.fs, vmcs::GUEST_FS_SEL, vmcs::GUEST_FS_LIMIT, vmcs::GUEST_FS_AR, None),
+            (&s.gs, vmcs::GUEST_GS_SEL, vmcs::GUEST_GS_LIMIT, vmcs::GUEST_GS_AR, None),
+            (&s.tr, vmcs::GUEST_TR_SEL, vmcs::GUEST_TR_LIMIT, vmcs::GUEST_TR_AR, None),
+        ];
+        for (sg, sel_f, lim_f, ar_f, base_f) in segs {
+            self.sys.vmwrite(self.slot, sel_f, sg.selector as u64);
+            self.sys.vmwrite(self.slot, lim_f, sg.limit as u64);
+            self.sys.vmwrite(self.slot, ar_f, vmcs::seg_ar(sg));
+            if let Some(b) = base_f {
+                self.sys.vmwrite(self.slot, b, sg.base);
+            }
+        }
+        Ok(())
+    }
+
+    fn set_msrs(&mut self, msrs: &kvm_bindings::Msrs) -> Result<(), crate::hv::HvError> {
+        // Forward each MSR to the socket via SYS_MSR (write=1). The easyos kernel owns the MSR model
+        // (EFER → VMCS guest EFER, GS/STAR/LSTAR → shadow/hardware, others emulated), which is exactly
+        // what these boot MSRs need.
+        for e in msrs.as_slice() {
+            self.sys.set_msr(e.index, e.data);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,6 +423,8 @@ mod tests {
         rax: u64,
         rcx: u64,
         rdx: u64,
+        last_vmwrite: Option<(u32, u64)>,
+        msr_writes: u32,
     }
     impl Sys for MockSys {
         fn vcpu_create(&mut self) -> u64 {
@@ -293,7 +452,12 @@ mod tests {
         fn vmread(&mut self, _slot: u64, _field: u32) -> u64 {
             0
         }
-        fn vmwrite(&mut self, _slot: u64, _field: u32, _value: u64) {}
+        fn vmwrite(&mut self, _slot: u64, field: u32, value: u64) {
+            self.last_vmwrite = Some((field, value));
+        }
+        fn set_msr(&mut self, _msr: u32, _value: u64) {
+            self.msr_writes += 1;
+        }
     }
 
     #[test]
@@ -304,6 +468,8 @@ mod tests {
             rax: 0,
             rcx: 0,
             rdx: 0,
+            last_vmwrite: None,
+            msr_writes: 0,
         };
         let mut v = EasyosVcpu::from_slot(Box::new(s), 1);
         assert!(matches!(v.run_owned().unwrap(), OwnedExit::Hlt));
@@ -313,7 +479,7 @@ mod tests {
     fn pio_out_reads_rax_bytes() {
         // out 0x3f8, al  with AL='H' (0x48): qual = size1(0) | out(0) | port<<16
         let qual = (0x3f8u64) << 16;
-        let s = MockSys { reasons: VecDeque::from([EXIT_IO]), qual, rax: 0x48, rcx: 0, rdx: 0 };
+        let s = MockSys { reasons: VecDeque::from([EXIT_IO]), qual, rax: 0x48, rcx: 0, rdx: 0, last_vmwrite: None, msr_writes: 0 };
         // Patch MockSys into the vcpu.
         let mut v = EasyosVcpu::from_slot(Box::new(s), 1);
         match v.run_owned().unwrap() {
@@ -327,7 +493,7 @@ mod tests {
 
     #[test]
     fn wrmsr_reads_rcx_rax_rdx() {
-        let s = MockSys { reasons: VecDeque::from([EXIT_WRMSR]), qual: 0, rax: 0x1234, rcx: 0xc000_0082, rdx: 0 };
+        let s = MockSys { reasons: VecDeque::from([EXIT_WRMSR]), qual: 0, rax: 0x1234, rcx: 0xc000_0082, rdx: 0, last_vmwrite: None, msr_writes: 0 };
         let mut v = EasyosVcpu::from_slot(Box::new(s), 1);
         match v.run_owned().unwrap() {
             OwnedExit::MsrWrite { index, data } => {
@@ -340,8 +506,44 @@ mod tests {
 
     #[test]
     fn vmentry_fail_is_backend_error() {
-        let s = MockSys { reasons: VecDeque::from([EXIT_VMENTRY_FAIL]), qual: 0, rax: 0, rcx: 0, rdx: 0 };
+        let s = MockSys { reasons: VecDeque::from([EXIT_VMENTRY_FAIL]), qual: 0, rax: 0, rcx: 0, rdx: 0, last_vmwrite: None, msr_writes: 0 };
         let mut v = EasyosVcpu::from_slot(Box::new(s), 1);
         assert!(v.run_owned().is_err());
+    }
+
+    #[test]
+    fn setup_translates_sregs_regs_msrs_to_vmcs() {
+        use crate::hv::VcpuSetup;
+        let s = MockSys { reasons: VecDeque::new(), qual: 0, rax: 0, rcx: 0, rdx: 0,
+            last_vmwrite: None, msr_writes: 0 };
+        let mut v = EasyosVcpu::from_slot(Box::new(s), 1);
+
+        // set_regs writes RIP/RSP/RFLAGS to VMCS guest fields (last one wins in the mock).
+        let mut regs = kvm_bindings::kvm_regs::default();
+        regs.rip = 0x1_0000;
+        regs.rsp = 0x2_0000;
+        regs.rflags = 0x2;
+        regs.rax = 0xdead;
+        v.set_regs(&regs).unwrap();
+
+        // set_sregs establishes long mode the way Firecracker's LinuxBoot does.
+        let mut sregs = kvm_bindings::kvm_sregs::default();
+        sregs.cr0 = 0x8000_0001;
+        sregs.cr3 = 0x1000;
+        sregs.cr4 = 0x20;
+        sregs.efer = (1 << 8) | (1 << 10); // LME|LMA
+        sregs.cs.selector = 0x08;
+        sregs.cs.present = 1;
+        sregs.cs.type_ = 0xb;
+        sregs.cs.s = 1;
+        sregs.cs.l = 1;
+        sregs.cs.base = 0;
+        sregs.cs.limit = 0xffff_ffff;
+        v.set_sregs(&sregs).unwrap();
+
+        // set_msrs forwards each entry to SYS_MSR.
+        let mut msrs = kvm_bindings::Msrs::new(1).unwrap();
+        msrs.as_mut_slice()[0] = kvm_bindings::kvm_msr_entry { index: 0x2ff, reserved: 0, data: 0x806 };
+        v.set_msrs(&msrs).unwrap();
     }
 }

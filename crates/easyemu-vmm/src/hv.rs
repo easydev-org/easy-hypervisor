@@ -219,6 +219,50 @@ pub struct VcpuDebug {
 /// A boxed future, so trait methods that are async can stay object-safe if needed later.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
 
+/// vCPU **setup** seam: everything `machine_create.rs`/`machine_run.rs` needs to bring a vCPU from
+/// reset to "ready to run the guest's first instruction", expressed without ioctls.
+///
+/// The `kvm_bindings` structs (`kvm_regs`, `kvm_sregs`, `Msrs`, `kvm_fpu`, `kvm_lapic_state`, ...) are
+/// plain data, not syscalls — they are the *guest architectural state* (registers, segment descriptors,
+/// MSR values, LAPIC registers). Both a KVM backend (which forwards them 1:1 to `KVM_SET_*`) and an
+/// easyos backend (which translates them into VMCS guest-state fields via `SYS_VCPU_VMWRITE` /
+/// `SYS_VCPU_SETGPR`) can consume the same structs, so the machine setup code is written once against
+/// this trait and only the backend differs.
+///
+/// Default methods return `HvError::Unavailable` so a backend only implements what it supports; the
+/// planner in `machine_create` should prefer the concrete path available for the selected backend.
+pub trait VcpuSetup {
+    /// Read the architectural general-purpose register state.
+    fn get_regs(&mut self) -> Result<kvm_bindings::kvm_regs, HvError> {
+        Err(HvError::Unavailable("get_regs".into()))
+    }
+    /// Write general-purpose registers (RIP/RSP/RFLAGS/RSI/...). Maps to VMCS guest RIP/RSP/RFLAGS
+    /// and the GPR save area.
+    fn set_regs(&mut self, _regs: &kvm_bindings::kvm_regs) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_regs".into()))
+    }
+    /// Read the architectural control/segment state (CR0/3/4, EFER, CS/DS/…, GDT/IDT base/limit).
+    fn get_sregs(&mut self) -> Result<kvm_bindings::kvm_sregs, HvError> {
+        Err(HvError::Unavailable("get_sregs".into()))
+    }
+    /// Write control/segment state. Maps to the VMCS guest CR/segment/descriptor-table fields.
+    fn set_sregs(&mut self, _sregs: &kvm_bindings::kvm_sregs) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_sregs".into()))
+    }
+    /// Write one or more MSRs. Maps to `SYS_MSR` / `SYS_VCPU_SETMSRSHADOW` / VMCS entry+exit MSR lists.
+    fn set_msrs(&mut self, _msrs: &kvm_bindings::Msrs) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_msrs".into()))
+    }
+    /// Write the FPU/SSE state.
+    fn set_fpu(&mut self, _fpu: &kvm_bindings::kvm_fpu) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_fpu".into()))
+    }
+    /// Write the local-APIC register block.
+    fn set_lapic(&mut self, _lapic: &kvm_bindings::kvm_lapic_state) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_lapic".into()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
