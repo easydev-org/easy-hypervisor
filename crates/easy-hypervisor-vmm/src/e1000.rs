@@ -119,6 +119,8 @@ pub struct E1000 {
     tx_len: u32,
     tx_head: u32,
     tx_tail: u32,
+    rx_dbg: u32,
+    rx_dbg2: u32,
 }
 
 impl E1000 {
@@ -173,6 +175,8 @@ impl E1000 {
             tx_len: 0,
             tx_head: 0,
             tx_tail: 0,
+            rx_dbg: 0,
+            rx_dbg2: 0,
         }
     }
 
@@ -513,17 +517,26 @@ impl E1000 {
 
     /// Handle one guest→wire Ethernet frame (called from TX descriptor processing).
     fn on_guest_frame(&mut self, frame: &[u8]) {
+        if frame.len() >= 14 {
+            let et = u16::from_be_bytes([frame[12], frame[13]]);
+            tracing::debug!(len = frame.len(), ethertype = format!("{:#x}", et), "e1000 on_guest_frame");
+        }
         if let Some(f) = self.forwarder.as_mut() {
             let r = f.on_guest_frame(frame);
             if r.handled {
                 for f in r.frames {
-                    self.rx_pending.push_back(f);
+                    if self.rx_pending.len() < 4096 {
+                        self.rx_pending.push_back(f);
+                    }
                 }
                 return;
             }
         }
         if let Some(reply) = self.respond(frame) {
-            self.rx_pending.push_back(reply);
+            tracing::debug!(len = reply.len(), "e1000 enqueued reply");
+            if self.rx_pending.len() < 4096 {
+                self.rx_pending.push_back(reply);
+            }
         }
     }
 
@@ -594,17 +607,26 @@ impl E1000 {
                 break;
             }
             self.rx_pending.pop_front();
-            // Descriptor: length(u16), csum(u16), status(u8), errors(u8), special(u16).
-            let mut desc = [0u8; 16];
-            desc[8..10].copy_from_slice(&(n as u16).to_le_bytes());
-            desc[12] = RXD_STATUS_DD | RXD_STATUS_EOP;
-            let _ = mem.write_slice(&desc, GuestAddress(daddr));
+            // e1000 RX legacy descriptor: buffer_addr(0..8) [PRESERVE - driver reads it],
+            // length(8..10), checksum(10..12), status(12), errors(13), special(14..16).
+            // Only overwrite length/status; keep the descriptor's buffer_addr intact.
+            let _ = mem.write_slice(&(n as u16).to_le_bytes(), GuestAddress(daddr + 8));
+            let _ = mem.write_obj(0u16, GuestAddress(daddr + 10)); // checksum
+            let _ = mem.write_obj(RXD_STATUS_DD | RXD_STATUS_EOP, GuestAddress(daddr + 12));
+            let _ = mem.write_obj(0u8, GuestAddress(daddr + 13)); // errors
             self.rx_head = self.rx_head.wrapping_add(1);
             delivered = true;
         }
         if delivered {
             self.set_reg(REG_RDH, self.rx_head);
             self.raise(ICR_RXT0);
+            if self.rx_dbg < 20 {
+                self.rx_dbg += 1;
+                tracing::info!(delivered = true, head = self.rx_head, tail = self.rx_tail, pending = self.rx_pending.len(), msi = self.msi_enable, "e1000 RX delivered");
+            }
+        } else if self.rx_dbg2 < 20 && !self.rx_pending.is_empty() {
+            self.rx_dbg2 += 1;
+            tracing::info!(head = self.rx_head, tail = self.rx_tail, len = self.rx_len, base = format!("{:#x}", self.rx_base), pending = self.rx_pending.len(), "e1000 RX BLOCKED (no free desc)");
         }
     }
 
