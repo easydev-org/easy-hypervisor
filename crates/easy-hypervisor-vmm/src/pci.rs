@@ -258,6 +258,13 @@ pub trait PciDevice: Send {
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         None
     }
+
+    /// VGA dispi register hook (Bochs VBE). `is_index` true for a write to the index port 0x1CE
+    /// (select register), false for data port 0x1CF. `write` distinguishes direction. Returns the
+    /// value for a data read; ignored otherwise. Default: the device is not a VGA.
+    fn vga_dispi(&mut self, _is_index: bool, _write: bool, _val: u16) -> Option<u16> {
+        None
+    }
 }
 
 /// A registered device at (bus, dev, fn).

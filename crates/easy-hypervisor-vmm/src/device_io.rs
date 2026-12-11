@@ -10,6 +10,19 @@ impl Devices {
     pub(crate) fn handle_exit(&mut self, ex: VcpuExit, ctx: &DevCtx) -> ExitAction {
         match ex {
             VcpuExit::IoOut(addr, data) => {
+                // = Bochs VBE dispi ports (0x1CE index / 0x1CF data), for the VGA console =========
+                if addr == crate::vga::VGA_DISPI_INDEX || addr == crate::vga::VGA_DISPI_DATA {
+                    let is_index = addr == crate::vga::VGA_DISPI_INDEX;
+                    let val = data.iter().rev().fold(0u16, |a, &b| (a << 8) | b as u16);
+                    if let Some(br) = self.pci.as_mut() {
+                        for slot in br.slots.iter_mut() {
+                            if slot.dev_obj.vga_dispi(is_index, true, val).is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    return ExitAction::Continue;
+                }
                 // = isa-debugcon (0x402): OVMF writes DEBUG()/assert output here ======
                 if addr == 0x402 {
                     if let Some(arc) = self.serial.as_ref() {
@@ -224,6 +237,24 @@ impl Devices {
                 }
             }
             VcpuExit::IoIn(addr, data) => {
+                // Bochs VBE dispi read (index 0x1CE / data 0x1CF).
+                if addr == crate::vga::VGA_DISPI_INDEX || addr == crate::vga::VGA_DISPI_DATA {
+                    let is_index = addr == crate::vga::VGA_DISPI_INDEX;
+                    let mut v = 0u16;
+                    if let Some(br) = self.pci.as_mut() {
+                        for slot in br.slots.iter_mut() {
+                            if let Some(r) = slot.dev_obj.vga_dispi(is_index, false, 0) {
+                                v = r;
+                                break;
+                            }
+                        }
+                    }
+                    let bytes = v.to_le_bytes();
+                    for (i, b) in data.iter_mut().enumerate() {
+                        *b = *bytes.get(i).unwrap_or(&0);
+                    }
+                    return ExitAction::Continue;
+                }
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

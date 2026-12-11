@@ -161,10 +161,18 @@ impl MicroVm {
         }
         // and the OS's virtio-gpu DRM driver drives it later. Same modern transport as virtio-pci-blk.
         if config.display.is_some() {
-            let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
-            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
-            pc_display_fb = Some(gpu.shared_fb());
-            br.add(0, 3, 0, Box::new(gpu));
+            if std::env::var_os("EASYEMU_VGA").is_some() {
+                // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
+                // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
+                let vga = crate::vga::Vga::new();
+                pc_display_fb = Some(vga.fb());
+                br.add(0, 3, 0, Box::new(vga));
+            } else {
+                let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
+                let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
+                pc_display_fb = Some(gpu.shared_fb());
+                br.add(0, 3, 0, Box::new(gpu));
+            }
         }
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
@@ -445,10 +453,18 @@ impl MicroVm {
             );
         }
         if config.display.is_some() {
-            let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
-            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
-            pc_display_fb = Some(gpu.shared_fb());
-            br.add(0, 3, 0, Box::new(gpu));
+            if std::env::var_os("EASYEMU_VGA").is_some() {
+                // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
+                // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
+                let vga = crate::vga::Vga::new();
+                pc_display_fb = Some(vga.fb());
+                br.add(0, 3, 0, Box::new(vga));
+            } else {
+                let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
+                let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
+                pc_display_fb = Some(gpu.shared_fb());
+                br.add(0, 3, 0, Box::new(gpu));
+            }
         }
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.

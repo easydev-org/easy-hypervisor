@@ -40,6 +40,7 @@ pub mod smbios;
 pub mod virtio_pci_blk;
 pub mod virtio_pci_gpu;
 pub mod virtio_pci_net;
+pub mod vga;
 pub mod e1000;
 /// The guest memory type used throughout the device models.
 pub type GuestMem = GuestMemoryMmap;
