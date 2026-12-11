@@ -1,0 +1,15 @@
+machine = "microvm"
+memory_mib = 512
+vcpus = 1
+work_dir = "/tmp/emu/fbsd-work"
+serial_log = "/tmp/emu/fbsd-console.log"
+kernel = "/tmp/emu/freebsd-kern.bin"
+cmdline = "vfs.root.mountfrom=ufs:/dev/vtbd0"
+acpi = false
+mptable = true
+pit = true
+irqchip = "kernel"
+smp = false
+[[disks]]
+path = "/tmp/emu/freebsd-disk.img"
+overlay = false
