@@ -163,3 +163,4 @@ mod msix_e2e {
         assert_eq!(dev.take_pending_msi(), None);
     }
 }
+

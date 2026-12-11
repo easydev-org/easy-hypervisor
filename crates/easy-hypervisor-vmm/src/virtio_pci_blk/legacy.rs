@@ -12,13 +12,13 @@ impl VirtioPciBlk {
 pub(crate) fn legacy_read_impl(&mut self, offset: u64, data: &mut [u8]) {
     let mut img = [0u8; 0x64]; // legacy register + blk config image (config from 0x14)
     match offset {
-        0x00..=0x03 => { // device features (low/high toggle)
-            let v = if self.legacy_devfeat_read == 0 {
-                (self.legacy_device_features() & 0xffff_ffff) as u32
-            } else {
-                (self.legacy_device_features() >> 32) as u32
-            };
-            self.legacy_devfeat_read ^= 1;
+        0x00..=0x03 => {
+            // Device features (low 32 bits). virtio-blk's entire feature set (SEG_MAX, GEOMETRY,
+            // BLK_SIZE, FLUSH, TOPOLOGY, DISCARD, CONFIG_WCE, and mirrored INDIRECT_DESC) lives in the
+            // low 32 bits, so we return them unconditionally rather than toggling low/high per read:
+            // a driver that reads 0x00 more than once (e.g. NetBSD's generic probe) would otherwise
+            // take the second read as the HIGH half (always 0) and negotiate no features at all.
+            let v = (self.legacy_device_features() & 0xffff_ffff) as u32;
             img[0..4].copy_from_slice(&v.to_le_bytes());
         }
         0x04..=0x07 => {

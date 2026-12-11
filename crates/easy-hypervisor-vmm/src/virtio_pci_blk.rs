@@ -170,7 +170,9 @@ impl VirtioPciBlk {
     /// the legacy window; modern drivers (Linux/NetBSD/FreeBSD/OpenBSD/illumos/OVMF's Virtio10Dxe) take
     /// the modern windows via the vendor capabilities. One device, no per-OS configuration.
     fn is_transitional(&self) -> bool {
-        !self.legacy_mode && std::env::var_os("EASYEMU_BLK_MODERN").is_none()
+        // The universal shape is always transitional (qemu's virtio-blk-pci): legacy I/O BAR0 +
+        // modern windows + MSI-X. Each guest's own driver picks its transport; no per-OS knob.
+        !self.legacy_mode
     }
     /// Memory BAR index of the modern windows (transitional: BAR1 after legacy I/O BAR0; modern: BAR0).
     fn modern_bar_index(&self) -> u8 {

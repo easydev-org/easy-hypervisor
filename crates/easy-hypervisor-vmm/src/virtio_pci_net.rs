@@ -293,9 +293,9 @@ impl VirtioPciNet {
     /// modern windows via the PCI vendor capabilities. This is exactly what qemu's `virtio-net-pci`
     /// advertises, so it is the single universal shape.
     fn is_transitional(&self) -> bool {
-        !self.legacy_mode
-            && !self.no_msix
-            && std::env::var_os("EASYEMU_NET_MODERN").is_none()
+        // The universal shape is always transitional (qemu's virtio-net-pci): legacy I/O BAR0 +
+        // modern windows + MSI-X. Each guest's own driver picks its transport; there is no per-OS knob.
+        !self.legacy_mode && !self.no_msix
     }
     /// BAR index that holds the modern virtio windows (common/notify/isr/device). In the transitional
     /// shape BAR0 is the legacy I/O window, so the modern windows live at BAR1; a modern-only device
@@ -461,19 +461,19 @@ impl PciDevice for VirtioPciNet {
         // qemu presents virtio-net-pci as the TRANSITIONAL id 0x1000, revision 0 (with I/O BAR0 +
         // modern BAR1). Solaris-family drivers (illumos vioif) bind pci1af4,1000. Match that when
         // EASYEMU_NET_TRADITIONAL is set, keeping the modern memory transport/caps.
-        if self.legacy_mode || std::env::var_os("EASYEMU_NET_MODERN").is_none() {
+        if self.legacy_mode || self.is_transitional() {
             return 0x1000;
         }
         0x1041
     }
     fn revision(&self) -> u8 {
-        if self.legacy_mode || std::env::var_os("EASYEMU_NET_MODERN").is_none() {
+        if self.legacy_mode || self.is_transitional() {
             return 0;
         }
         1
     }
     fn subsystem_id(&self) -> u16 {
-        if self.legacy_mode || std::env::var_os("EASYEMU_NET_MODERN").is_none() {
+        if self.legacy_mode || self.is_transitional() {
             return 1;
         }
         0x1041
