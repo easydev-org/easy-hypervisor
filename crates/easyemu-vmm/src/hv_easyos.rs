@@ -609,6 +609,50 @@ impl crate::hv::VcpuSetup for EasyosVcpu {
     }
 }
 
+/// `GuestMem` over an easyos guest-RAM region: a flat buffer mapped at `va`. Writes go straight to the
+/// mapped memory (the same buffer the EPT maps and the guest sees as physical RAM), so the boot
+/// page-table writers (`setup_long_mode` etc.) work unchanged against the easyos backend.
+pub struct EasyosGuestMem {
+    va: u64,
+    size: u64,
+}
+
+impl EasyosGuestMem {
+    /// Wrap a region mapped at host `va` covering `size` bytes of guest physical memory.
+    pub fn new(va: u64, size: u64) -> Self {
+        Self { va, size }
+    }
+}
+
+impl crate::hv::GuestMem for EasyosGuestMem {
+    fn write_u64(&self, gpa: u64, value: u64) -> Result<(), crate::hv::HvError> {
+        if gpa + 8 > self.size {
+            return Err(crate::hv::HvError::Backend(format!(
+                "easyos: guest write_u64 @{gpa:#x} out of region (size {:#x})",
+                self.size
+            )));
+        }
+        // SAFETY: `gpa` is bounds-checked against the mapped region size; the region is guest RAM the
+        // VMM owns. Volatile keeps the store from being elided (the guest reads it via EPT).
+        unsafe {
+            core::ptr::write_volatile((self.va as usize + gpa as usize) as *mut u64, value);
+        }
+        Ok(())
+    }
+    fn write_u8(&self, gpa: u64, b: u8) -> Result<(), crate::hv::HvError> {
+        if gpa + 1 > self.size {
+            return Err(crate::hv::HvError::Backend(format!(
+                "easyos: guest write_u8 @{gpa:#x} out of region"
+            )));
+        }
+        // SAFETY: bounds-checked as above.
+        unsafe {
+            core::ptr::write_volatile((self.va as usize + gpa as usize) as *mut u8, b);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,6 +793,22 @@ mod tests {
         let mut msrs = kvm_bindings::Msrs::new(1).unwrap();
         msrs.as_mut_slice()[0] = kvm_bindings::kvm_msr_entry { index: 0x2ff, reserved: 0, data: 0x806 };
         v.set_msrs(&msrs).unwrap();
+    }
+
+    #[test]
+    fn easyos_guestmem_writes_flat_region() {
+        use crate::hv::GuestMem;
+        // A tiny real buffer standing in for a mapped guest-RAM region.
+        let mut buf = vec![0u8; 0x10000];
+        let va = buf.as_mut_ptr() as u64;
+        let mem = EasyosGuestMem::new(va, buf.len() as u64);
+        mem.write_u64(0x9000, 0xdead_beef).unwrap();
+        mem.write_u8(0x9008, 0x7f).unwrap();
+        // Re-read through the Vec to prove the bytes landed at gpa.
+        assert_eq!(u64::from_le_bytes(buf[0x9000..0x9008].try_into().unwrap()), 0xdead_beef);
+        assert_eq!(buf[0x9008], 0x7f);
+        // Out-of-region write is a clean error, not UB.
+        assert!(mem.write_u64(0x1_0000, 1).is_err());
     }
 
     #[test]

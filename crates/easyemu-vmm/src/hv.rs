@@ -263,6 +263,26 @@ pub trait VcpuSetup {
     }
 }
 
+/// Guest **memory** seam: byte access to guest physical memory, backend-neutral. KVM's guest RAM is a
+/// `GuestMemoryMmap`; easyos's is a capability-backed region mapped at a known VA. The boot page-table
+/// writers (`setup_long_mode`/`setup_pvh_boot`/`setup_uefi_reset`) need only "write this value at this
+/// GPA", so that is the whole trait.
+pub trait GuestMem {
+    /// Write `value` as a little-endian u64 at guest physical address `gpa`.
+    fn write_u64(&self, gpa: u64, value: u64) -> Result<(), HvError>;
+    /// Write `bytes` at guest physical address `gpa`.
+    fn write_bytes(&self, gpa: u64, bytes: &[u8]) -> Result<(), HvError> {
+        for (i, b) in bytes.iter().enumerate() {
+            self.write_u8(gpa + i as u64, *b)?;
+        }
+        Ok(())
+    }
+    /// Write a single byte at `gpa`. Default: unsupported (backends override write_u64/write_bytes).
+    fn write_u8(&self, _gpa: u64, _b: u8) -> Result<(), HvError> {
+        Err(HvError::Unavailable("write_u8".into()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

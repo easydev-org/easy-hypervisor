@@ -175,6 +175,14 @@ pub enum VmmError {
     Memory(String),
     #[error(transparent)]
     KvmIo(#[from] kvm_ioctls::Error),
+    #[error("vCPU setup: {0}")]
+    Setup(String),
+}
+
+impl From<crate::hv::HvError> for VmmError {
+    fn from(e: crate::hv::HvError) -> Self {
+        VmmError::Setup(e.to_string())
+    }
 }
 
 /// A booted-or-bootable microvm.
@@ -407,6 +415,19 @@ fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
         | ((u64::from(limit) & 0x000f_0000) << (48 - 16))
         | ((u64::from(base) & 0x00ff_ffff) << 16)
         | (u64::from(limit) & 0x0000_ffff)
+}
+
+/// `GuestMem` over a KVM `GuestMemoryMmap`: the main path's guest RAM. The `vm-memory` write already
+/// validates the GPA range, so an out-of-range write becomes an `HvError`.
+impl crate::hv::GuestMem for GuestMemoryMmap {
+    fn write_u64(&self, gpa: u64, value: u64) -> Result<(), crate::hv::HvError> {
+        self.write_obj(value, GuestAddress(gpa))
+            .map_err(|e| crate::hv::HvError::Backend(format!("guest write_u64 @{gpa:#x}: {e}")))
+    }
+    fn write_bytes(&self, gpa: u64, bytes: &[u8]) -> Result<(), crate::hv::HvError> {
+        self.write_slice(bytes, GuestAddress(gpa))
+            .map_err(|e| crate::hv::HvError::Backend(format!("guest write_bytes @{gpa:#x}: {e}")))
+    }
 }
 
 /// Set up the in-kernel irqchip, x2APIC caps, PIT and GSI routing. Shared by the microvm and pc
