@@ -299,6 +299,32 @@ pub struct EasyosVm {
     region_slot: u64,
 }
 
+impl EasyosVm {
+    /// Wrap the easyos guest-RAM region as a standard `vm_memory::GuestMemoryMmap` so easyemu's
+    /// device model (virtio rings, UART, PIT — all written against `GuestMemoryMmap`) runs on easyos
+    /// **unchanged**. The region VA from `SYS_REGION_MAP` is already mapped; `MmapRegionBuilder`'s
+    /// `with_raw_mmap_pointer` adopts it without another mmap (which easyos does not provide).
+    ///
+    /// Only `[0, pages*4096)` is guest RAM; the EPT page tables live at `PML4_OFF` inside the same
+    /// region but are not part of the guest's physical address space, so the map stops before them.
+    pub fn guest_memory(&self) -> Result<std::sync::Arc<vm_memory::GuestMemoryMmap>, HvError> {
+        let len = (self.pages * 0x1000) as usize;
+        // SAFETY: `region_va` is the base of a region the VM reserved and `SYS_REGION_MAP` mapped,
+        // covering at least `len` bytes (pages + EPT tables). We adopt exactly the RAM prefix.
+        let region = unsafe {
+            vm_memory::mmap::MmapRegionBuilder::new(len)
+                .with_raw_mmap_pointer(self.region_va as *mut u8)
+                .build()
+                .map_err(|e| HvError::Backend(format!("easyos: MmapRegion over region VA: {e}")))?
+        };
+        let gregion = vm_memory::mmap::GuestRegionMmap::new(region, vm_memory::GuestAddress(0))
+            .ok_or_else(|| HvError::Backend("easyos: GuestRegionMmap::new failed".into()))?;
+        let mem = vm_memory::GuestMemoryMmap::from_regions(vec![gregion])
+            .map_err(|e| HvError::Backend(format!("easyos: GuestMemoryMmap::from_regions: {e}")))?;
+        Ok(std::sync::Arc::new(mem))
+    }
+}
+
 impl Vm for EasyosVm {
     type Vcpu = EasyosVcpu;
 
@@ -830,6 +856,42 @@ mod tests {
         assert_eq!(buf[0x9008], 0x7f);
         // Out-of-region write is a clean error, not UB.
         assert!(mem.write_u64(0x1_0000, 1).is_err());
+    }
+
+    #[test]
+    fn easyosvm_guest_memory_wraps_region_as_guest_memory_mmap() {
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend};
+        // MockSys region_map returns 0x1000_0000 as the VA; back it with a real buffer so the
+        // MmapRegionBuilder::with_raw_mmap_pointer path is valid.
+        // Real easyos region VAs are page-aligned (kernel maps whole pages). Align the test buffer.
+        let backing = vec![0u8; 4 * 1024 * 1024 + 0x1000];
+        let raw = backing.as_ptr() as u64;
+        let va = (raw + 0xfff) & !0xfff;
+        // Build a VM whose region VA is our real buffer and check guest_memory() wraps it as a
+        // standard GuestMemoryMmap the device model can read/write.
+        let vm = EasyosVm {
+            factory: std::sync::Arc::new(move || {
+                Box::new(MockSys {
+                    reasons: VecDeque::new(),
+                    qual: 0,
+                    rax: 0,
+                    rcx: 0,
+                    rdx: 0,
+                    last_vmwrite: None,
+                    msr_writes: 0,
+                })
+            }),
+            region_va: va,
+            region_pa: 0x2000_0000 + 0,
+            pages: 256, // 1 MiB guest RAM (<= backing 4 MiB)
+            region_slot: 2,
+        };
+        let mem = vm.guest_memory().expect("guest_memory");
+        mem.write_obj(0x1122_3344_5566_7788u64, GuestAddress(0x1000)).unwrap();
+        let mut got = [0u8; 8];
+        mem.read_slice(&mut got, GuestAddress(0x1000)).unwrap();
+        assert_eq!(u64::from_le_bytes(got), 0x1122_3344_5566_7788);
+        let _ = &backing;
     }
 
     #[test]
