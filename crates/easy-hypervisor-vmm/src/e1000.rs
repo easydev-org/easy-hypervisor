@@ -90,6 +90,10 @@ pub struct E1000 {
     mac: [u8; 6],
     /// 64-word EEPROM (qemu's e1000_eeprom_template with the MAC + device id + checksum patched in).
     eeprom: [u16; 64],
+    /// Live PHY register file (32 regs), seeded from phy_init(); a driver that writes a PHY reg
+    /// (e.g. M88E1000_PHY_SPEC_CTRL / BMCR) and reads it back must see the written value, else its
+    /// link-config verification fails and carrier never comes up.
+    phy: [u16; 32],
     /// Microwire EEPROM bit-bang state (CS/SK/DI sequence; see qemu's set_eecd/get_eecd).
     eecd_old: u32,
     eecd_val_in: u32,
@@ -153,6 +157,7 @@ impl E1000 {
             regs: vec![0u32; 0x2000], // 32 KiB register file (covers up to 0x7FFF), zeroed
             mac,
             eeprom: Self::build_eeprom(mac),
+            phy: Self::phy_init(),
             eecd_old: 0,
             eecd_val_in: 0,
             eecd_bitnum_in: 0,
@@ -217,7 +222,13 @@ impl E1000 {
     }
 
     /// 82540EM PHY register init (qemu's phy_reg_init[], with PHY ID2 = 0xC20 for the 82540).
-    fn phy_read(&self, reg: u8) -> u16 {
+    fn phy_init() -> [u16; 32] {
+        let mut p = [0u16; 32];
+        for r in 0..32u8 { p[r as usize] = Self::phy_default(r); }
+        p
+    }
+
+    fn phy_default(reg: u8) -> u16 {
         match reg {
             0 => 0x1140,                    // BMCR: speed1000|FD|AUTOEN
             1 => 0x796d,                    // BMSR: link up, autoneg-capable, 10/100 FD+HD
@@ -310,24 +321,42 @@ impl E1000 {
         ((self.eeprom[index] as u32) << 16) | 0x10 | r
     }
 
-    /// MDIC read: qemu's set_mdic() result. Returns READY|data for a readable PHY reg, else READY|ERROR.
+    /// MDIC read: qemu semantics — the write handler (set_mdic) already computed the result and
+    /// stored `result | READY` in the register; a read returns it as-is.
     fn read_mdic(&self) -> u32 {
-        let req = self.regs.get((REG_MDIC as usize) >> 2).copied().unwrap_or(0);
-        let addr = ((req & 0x001F_0000) >> 16) as u8;
-        let phy = (req & 0x03E0_0000) >> 21;
-        let mut val = req;
+        self.regs.get((REG_MDIC as usize) >> 2).copied().unwrap_or(0)
+    }
+
+    /// MDIC write (qemu set_mdic): a PHY-register write updates the live PHY array so a later read
+    /// returns the value the driver set (BMCR autoneg-restart, PHY_SPEC_CTRL, ...). Self-clearing
+    /// bits (BMCR.RESET/ANRESTART) are masked off like qemu's set_phy_ctrl.
+    fn set_mdic(&mut self, val: u32) {
+        // qemu set_mdic(): result carries READY; for a read op the data word is placed in bits 0..16.
+        let data = val & 0xFFFF;
+        let addr = ((val & 0x001F_0000) >> 16) as u8;
+        let phy = (val & 0x03E0_0000) >> 21;
+        let mut v = val;
         if phy != 1 {
-            val |= 0x4000_0000; // MDIC_ERROR
-        } else if req & 0x0800_0000 != 0 {
-            // op read
+            v |= 0x4000_0000; // MDIC_ERROR
+        } else if val & 0x0800_0000 != 0 {
+            // op READ
             if !Self::phy_readable(addr) {
-                val |= 0x4000_0000;
+                v |= 0x4000_0000;
             } else {
-                let data = req & 0xFFFF;
-                val = (val ^ data) | self.phy_read(addr) as u32;
+                v = (v ^ data) | self.phy[addr as usize] as u32;
+            }
+        } else if val & 0x0400_0000 != 0 {
+            // op WRITE
+            if Self::phy_readable(addr) {
+                let mut d = data as u16;
+                if addr == 0 {
+                    // BMCR: RESET(15)/ANRESTART(9) self-clear.
+                    d &= !((1u16 << 15) | (1u16 << 9));
+                }
+                self.phy[addr as usize] = d;
             }
         }
-        val | 0x1000_0000 // MDIC_READY
+        self.set_reg(REG_MDIC, v | 0x1000_0000); // READY
     }
 
     fn set_reg(&mut self, off: u64, v: u32) {
@@ -696,9 +725,18 @@ impl E1000 {
                 self.set_reg(offset, val);
             }
             REG_EERD => self.set_reg(offset, val), // read handler drives the word
-            REG_MDIC => self.set_reg(offset, val), // read handler computes READY+data
+            REG_MDIC => self.set_mdic(val),
             REG_ICR => { /* write-1-to-clear: clear the written cause bits */ self.icr &= !val; }
-            REG_IMS => self.ims |= val,
+            REG_IMS => {
+                self.ims |= val;
+                // Announce the initial link-status-change so the driver's interrupt handler runs
+                // e1000_check_for_link() and calls netif_carrier_on (real hardware raises LSC when the
+                // link comes up; without a fresh LSC the interface can stay carrier-off, blocking
+                // systemd-networkd-wait-online and thus the agent).
+                if val & 0x04 != 0 {
+                    self.icr |= 0x04; // ICR_LSC
+                }
+            }
             REG_IMC => self.ims &= !val,
             REG_RDBAL => self.rx_base = (self.rx_base & 0xFFFF_FFFF_0000_0000) | val as u64,
             REG_RDBAH => self.rx_base = (self.rx_base & 0xFFFF_FFFF) | ((val as u64) << 32),

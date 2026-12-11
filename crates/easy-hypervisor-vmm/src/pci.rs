@@ -394,7 +394,7 @@ impl PciBridge {
                     0x00
                 }
             } // status low: CAPABILITIES_LIST (bit4)
-            0x3c => 0x00, // interrupt line (filled by guest / ACPI)
+            0x3c => slot.dev_obj.gsi().map(|g| g as u8).unwrap_or(0x00), // interrupt line (INTx = GSI)
             0x3d => slot.dev_obj.interrupt_pin(), // interrupt pin (INTA..D)
             0x3e => 0x00,
             0x3f => 0x00,
