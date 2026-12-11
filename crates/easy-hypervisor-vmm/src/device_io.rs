@@ -510,7 +510,10 @@ impl Devices {
                         pb.slots[si].dev_obj.mmio_read(bar, off, &mut data[..]);
                     }
                     if tracing::enabled!(tracing::Level::DEBUG) {
+                        let did = self.pci.as_ref().and_then(|br| br.slots.get(si)).map(|s| s.dev_obj.device_id()).unwrap_or(0);
                         tracing::info!(
+                            slot = si,
+                            devid = format!("{:#x}", did),
                             bar,
                             off = format!("{:#x}", off),
                             len = data.len(),
