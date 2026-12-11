@@ -120,7 +120,7 @@ pub struct VirtioNetMmio {
     pub(crate) driver_features_sel: u32,
     pub(crate) queue_sel: u32,
     /// queue 0 = receive, queue 1 = transmit.
-    pub(crate) queues: [Queue; 2],
+    pub(crate) queues: [Queue; 3],
     pub(crate) interrupt_status: u32,
     pub(crate) status: u32,
     pub(crate) config_generation: u32,
@@ -152,7 +152,7 @@ impl VirtioNetMmio {
             driver_features: 0,
             driver_features_sel: 0,
             queue_sel: 0,
-            queues: [Queue::new(), Queue::new()],
+            queues: [Queue::new(), Queue::new(), Queue::new()],
             interrupt_status: 0,
             status: 0,
             config_generation: 0,
@@ -219,7 +219,7 @@ impl VirtioNetMmio {
             v[i] = *b;
         }
         let val = u32::from_le_bytes(v);
-        let q = (self.queue_sel as usize).min(1);
+        let q = (self.queue_sel as usize).min(2);
         match offset {
             DEVICE_FEATURES_SEL => self.device_features_sel = val,
             DRIVER_FEATURES => {
@@ -261,11 +261,11 @@ impl VirtioNetMmio {
                 *u = (*u & 0xffff_ffff) | ((val as u64) << 32);
             }
             QUEUE_NOTIFY => {
-                // queue 1 = transmit: consume frames from the TX ring and loop them back to RX.
-                if self.queue_sel == 1 {
-                    self.process_tx(mem);
-                } else {
-                    self.process_rx(mem);
+                // queue 0 = receive, 1 = transmit, 2 = control (only present when CTRL_VQ offered).
+                match self.queue_sel {
+                    1 => self.process_tx(mem),
+                    2 => self.process_ctrl(mem),
+                    _ => self.process_rx(mem),
                 }
                 return true;
             }
@@ -279,7 +279,7 @@ impl VirtioNetMmio {
             STATUS => {
                 self.status = val;
                 if val == 0 {
-                    self.queues = [Queue::new(), Queue::new()];
+                    self.queues = [Queue::new(), Queue::new(), Queue::new()];
                 }
             }
             _ => {}
@@ -295,8 +295,17 @@ impl VirtioNetMmio {
                 // free. MEASURED (Solaris): its `vtionet` refuses to attach unless the device offers
                 // indirect descriptors ("indirect descriptors are not available"), so a virtio-net
                 // without it fails vtionet_attach. Offer it so vtionet (and other strict drivers) bind.
-                let base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28);
-                let _ = &self.tap;
+                let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28);
+                if std::env::var_os("EASYEMU_NET_CTRL_VQ").is_some() {
+                    // Solaris-family drivers (illumos vioif, Solaris vtionet) set the primary MAC via the
+                    // control virtqueue (MAC_ADDR_SET) during bring-up; offer CTRL_VQ+CTRL_RX+CTRL_MAC_ADDR+
+                    // MRG_RXBUF (bits 15,17,18,22,23), matching qemu's virtio-net-pci feature set.
+                    base |= (1u32 << 15)   // MRG_RXBUF
+                        | (1u32 << 17)     // CTRL_VQ
+                        | (1u32 << 18)     // CTRL_RX
+                        | (1u32 << 22)     // CTRL_VLAN
+                        | (1u32 << 23);    // CTRL_MAC_ADDR
+                }
                 base
             }
             1 => 1, // VIRTIO_F_VERSION_1
@@ -309,8 +318,43 @@ impl VirtioNetMmio {
         c[CFG_MAC as usize..CFG_MAC as usize + 6].copy_from_slice(&self.mac);
         c[CFG_STATUS as usize..CFG_STATUS as usize + 2]
             .copy_from_slice(&VIRTIO_NET_S_LINK_UP.to_le_bytes());
-        // max_virtqueue_pairs (MQ not offered -> 0), mtu (0 = unspecified), speed/duplex/rss 0.
+        // max_virtqueue_pairs: when CTRL_VQ is offered, Solaris-family vioif requires a valid,
+        // non-zero pairs count (it MANDATES MQ with CTRL_VQ per virtio-net: "MQ requires CTRL_VQ") and
+        // fails attach with "invalid max_virtqueue_pairs (0)" otherwise. We serve one pair.
+        if std::env::var_os("EASYEMU_NET_CTRL_VQ").is_some() {
+            c[8..10].copy_from_slice(&1u16.to_le_bytes()); // max_virtqueue_pairs = 1
+        }
         c
+    }
+
+    /// Control virtqueue (queue 2): apply VIRTIO_NET_CTRL_MAC_ADDR_SET (Solaris-family drivers set the
+    /// unicast MAC here) and ACK every command (used_len=0). Present only when CTRL_VQ is offered.
+    pub(crate) fn process_ctrl(&mut self, mem: &GuestMemoryMmap) {
+        let mut ring = std::mem::take(&mut self.queues[2]);
+        let mut new_mac = self.mac;
+        let _ = ring.drain(mem, |_head, chain| {
+            // Gather the command bytes (class u8, command u8, then command-specific data).
+            let mut buf = Vec::new();
+            for d in chain.iter() {
+                let mut b = vec![0u8; d.len as usize];
+                if mem.read_slice(&mut b, GuestAddress(d.addr)).is_ok() {
+                    buf.extend_from_slice(&b);
+                }
+            }
+            if buf.len() >= 2 {
+                let class = buf[0];
+                let cmd = buf[1];
+                // VIRTIO_NET_CTRL_MAC (1) / VIRTIO_NET_CTRL_MAC_ADDR_SET (1): bytes 2..8 are the MAC.
+                if class == 1 && cmd == 1 && buf.len() >= 8 {
+                    new_mac.copy_from_slice(&buf[2..8]);
+                }
+                // VIRTIO_NET_CTRL_RX (0) etc.: nothing to do, just ACK below.
+            }
+            Some(0) // ack: used_len = 0
+        });
+        self.queues[2] = ring;
+        self.mac = new_mac;
+        self.raise_interrupt();
     }
 
     /// Transmit queue: read frames the guest sent, queue them for loopback RX.

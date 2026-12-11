@@ -36,7 +36,7 @@ const MSIX_BAR_SIZE: u64 = MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE;
 // Where the MSI-X capability lives in config space (last in the vendor cap chain).
 const MSIX_CAP_AT: u8 = 0x84;
 
-const NUM_QUEUES: u16 = 2;
+const NUM_QUEUES: u16 = 3; // rx, tx, control (control only advertised when EASYEMU_NET_CTRL_VQ)
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct MsixEntry {
@@ -154,7 +154,8 @@ impl VirtioPciNet {
         };
         img[0x0c..0x10].copy_from_slice(&df.to_le_bytes());
         img[0x10..0x12].copy_from_slice(&0u16.to_le_bytes()); // msix_config
-        img[0x12..0x14].copy_from_slice(&NUM_QUEUES.to_le_bytes()); // num_queues
+        let num_q: u16 = if std::env::var_os("EASYEMU_NET_CTRL_VQ").is_some() { 3 } else { 2 };
+        img[0x12..0x14].copy_from_slice(&num_q.to_le_bytes()); // num_queues
         img[0x14] = self.core.status as u8;
         img[0x15] = self.core.config_generation as u8;
         img[0x16..0x18].copy_from_slice(&self.queue_select.to_le_bytes());
@@ -195,7 +196,7 @@ impl VirtioPciNet {
                 if !data.is_empty() {
                     self.core.status = data[0] as u32;
                     if self.core.status == 0 {
-                        self.core.queues = [Queue::new(), Queue::new()];
+                        self.core.queues = [Queue::new(), Queue::new(), Queue::new()];
                         // Device reset clears event->vector mappings (virtio 1.2 4.1.5.1.2.1).
                         self.queue_msix_vector = [0xffff; NUM_QUEUES as usize];
                     }
@@ -358,7 +359,7 @@ impl VirtioPciNet {
                 if !data.is_empty() {
                     self.core.status = data[0] as u32;
                     if self.core.status == 0 {
-                        self.core.queues = [crate::virtio_net::Queue::new(), crate::virtio_net::Queue::new()];
+                        self.core.queues = [crate::virtio_net::Queue::new(), crate::virtio_net::Queue::new(), crate::virtio_net::Queue::new()];
                         self.legacy_queue_select = 0;
                     }
                 }
@@ -373,20 +374,23 @@ impl PciDevice for VirtioPciNet {
         0x1AF4
     }
     fn device_id(&self) -> u16 {
-        if self.legacy_mode {
-            return 0x1000; // virtio-net TRANSITIONAL/legacy id (type 1 -> 0x1000)
+        // qemu presents virtio-net-pci as the TRANSITIONAL id 0x1000, revision 0 (with I/O BAR0 +
+        // modern BAR1). Solaris-family drivers (illumos vioif) bind pci1af4,1000. Match that when
+        // EASYEMU_NET_TRADITIONAL is set, keeping the modern memory transport/caps.
+        if self.legacy_mode || std::env::var_os("EASYEMU_NET_TRADITIONAL").is_some() {
+            return 0x1000;
         }
         0x1041
-    } // virtio-net modern (0x1040 + 0x01)
+    }
     fn revision(&self) -> u8 {
-        if self.legacy_mode {
-            return 0; // legacy/transitional devices MUST report revision 0
+        if self.legacy_mode || std::env::var_os("EASYEMU_NET_TRADITIONAL").is_some() {
+            return 0;
         }
         1
     }
     fn subsystem_id(&self) -> u16 {
-        if self.legacy_mode {
-            return 1; // transitional devices use the virtio subsystem id = net (1)
+        if self.legacy_mode || std::env::var_os("EASYEMU_NET_TRADITIONAL").is_some() {
+            return 1;
         }
         0x1041
     }

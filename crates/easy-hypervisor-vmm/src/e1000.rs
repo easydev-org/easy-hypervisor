@@ -154,7 +154,25 @@ impl E1000 {
             }
         }
         E1000 {
-            regs: vec![0u32; 0x2000], // 32 KiB register file (covers up to 0x7FFF), zeroed
+            regs: {
+                // Seed the register file with qemu's e1000 reset values (mac_reg_init[]): PBA 0x1000,
+                // LEDCTL 0x602, CTRL SWDPIN2|SWDPIN0|SPD_1000|SLU (0x140240), STATUS
+                // GIO_MASTER_ENABLE|ASDV|MTXCKOK|SPEED_1000|FD|LU (0x80080083), MANC 0x... . e1000g's
+                // id_led_init reads PBA/LEDCTL; leaving them 0 can make setup_link abort.
+                let mut r = vec![0u32; 0x2000];
+                let mut set = |off: u64, v: u32| {
+                    let i = (off as usize) >> 2;
+                    if i < r.len() {
+                        r[i] = v;
+                    }
+                };
+                set(0x1000, 0x00100030); // PBA
+                set(0x0E00, 0x00000602); // LEDCTL
+                set(0x0000, 0x0014_0240); // CTRL: SWDPIN2|SWDPIN0|SPD_1000|SLU
+                set(0x0008, 0x8008_0083); // STATUS: GIO_MASTER_ENABLE|ASDV|MTXCKOK|SPEED_1000|FD|LU
+                set(0x5800, 0x0050_0188); // MANC: EN_MNG2HOST|RCV_TCO_EN|ARP_EN|0298_EN|RMCP_EN
+                r
+            }, // 32 KiB register file (covers up to 0x7FFF), seeded with qemu reset values
             mac,
             eeprom: Self::build_eeprom(mac),
             phy: Self::phy_init(),
