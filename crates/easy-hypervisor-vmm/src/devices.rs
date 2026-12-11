@@ -279,6 +279,26 @@ impl Devices {
     }
 
     pub(crate) fn drive_irq_lines(&mut self, ctx: &DevCtx) {
+        // Pump typed serial input into the UART RX FIFO every loop (not only when the guest happens to
+        // read the UART). A getty blocked in read() waits for the RX-data-available interrupt; if we
+        // only fed bytes on a guest read, the guest would be asleep and never read -> deadlock, so
+        // typing into a serial console login never worked. Draining here raises LSR.DR + the IRQ so a
+        // parked vCPU wakes, reads the byte, and the console receives keystrokes.
+        {
+            let incoming: Vec<u8> = {
+                let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());
+                if q.is_empty() {
+                    Vec::new()
+                } else {
+                    q.drain(..).collect()
+                }
+            };
+            if !incoming.is_empty() {
+                if let Ok(mut u) = self.uart.lock() {
+                    u.enqueue_input(&incoming);
+                }
+            }
+        }
         // ASYNC virtio-blk: reap any io_uring completions that finished since the last loop, post their
         // used entries, and submit any requests the guest queued while we were in KVM_RUN. This is what
         // lets queue depth form; doing it before KVM_RUN means a completed read raises its IRQ and

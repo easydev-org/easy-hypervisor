@@ -231,6 +231,16 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
                 None => respond(&mut s, 404, "text/plain", b"no framebuffer\n"),
             }
         }
+        ("GET", "/api/text") | ("GET", "/text") => {
+            // Decode the legacy VGA text buffer (0xB8000, 80x25, char+attr pairs) straight out of
+            // guest physical RAM, so a text-mode guest console (e.g. Solaris's VGA console) can be
+            // read without a full VGA device: the guest writes there as ordinary RAM.
+            let txt = match current() {
+                Some(c) => vga_text(&c),
+                None => String::new(),
+            };
+            respond(&mut s, 200, "text/plain", txt.as_bytes())
+        }
         ("POST", "/api/command") | ("POST", "/api/state") => {
             let req = match serde_json::from_slice::<serde_json::Value>(body) {
                 Ok(v) => v,
@@ -697,6 +707,36 @@ fn screenshot_png(ctl: &Arc<VmControl>) -> Option<Vec<u8>> {
         return None;
     }
     Some(encode_png_rgb(&px, w, h))
+}
+
+/// Decode the legacy VGA text buffer (guest phys 0xB8000: 80x25 cells, each a char byte then an
+/// attribute byte) out of the guest RAM host mapping. A text-mode guest console (Solaris/illumos VGA
+/// console) writes plain ASCII here as ordinary RAM, so this reads the screen without a VGA device.
+fn vga_text(ctl: &Arc<VmControl>) -> String {
+    let (host, len) = match ctl.ram {
+        Some(x) => x,
+        None => return String::new(),
+    };
+    const B8000: usize = 0xB_8000;
+    if host == 0 || (B8000 as u64) + 80 * 25 * 2 > len {
+        return String::new();
+    }
+    let mut out = String::new();
+    // SAFETY: guest RAM is a live host mapping of `len` bytes at `host`; we only read the 80x25 text
+    // region and bounds-check it above.
+    let base = unsafe { (host as *const u8).add(B8000) };
+    for row in 0..25 {
+        for col in 0..80 {
+            let cell = unsafe { base.add((row * 80 + col) * 2) };
+            let ch = unsafe { *cell };
+            // Trim trailing blanks per line for readability.
+            out.push(if ch == 0 || ch == 0x20 { ' ' } else if (0x20..0x7f).contains(&ch) { ch as char } else { '.' });
+        }
+        let line = out.trim_end().len();
+        out.truncate(line);
+        out.push('\n');
+    }
+    out
 }
 
 // ---- input helpers -------------------------------------------------------------------------
