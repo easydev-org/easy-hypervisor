@@ -317,12 +317,12 @@ impl VirtioPciNet {
         // It also wants the control-vq MAC set. Reuse the modern low-32 set so legacy vtionet binds
         // exactly like illumos's vioif does. (VERSION_1/bit 32 is modern-only, so it's excluded here.)
         // NET_F_MAC=5, NET_F_STATUS=16, VIRTIO_F_RING_INDIRECT_DESC=28.
+        // Legacy 0.9.5 transport: MAC | STATUS | INDIRECT_DESC. Deliberately NOT CTRL_VQ: FreeBSD's
+        // vtnet, NetBSD and DragonFly, when they take the legacy transport, mis-handle the extra
+        // control virtqueue and fail DHCP ("No DHCPOFFERS received"). Devices that need the control
+        // virtqueue (illumos vioif, Solaris vtionet) use the MODERN windows and read device_features()
+        // instead, which still advertises CTRL_VQ.
         let low = (1u32 << 5) | (1u32 << 16) | (1u32 << 28);
-        let low = if std::env::var_os("EASYEMU_NET_NO_CTRL_VQ").is_none() {
-            low | (1u32 << 15) | (1u32 << 17) | (1u32 << 18) | (1u32 << 22) | (1u32 << 23)
-        } else {
-            low
-        };
         low as u64
     }
 
