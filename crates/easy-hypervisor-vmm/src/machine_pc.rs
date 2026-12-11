@@ -166,12 +166,12 @@ impl MicroVm {
                 // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
                 let vga = crate::vga::Vga::new();
                 pc_display_fb = Some(vga.fb());
-                br.add(0, 3, 0, Box::new(vga));
+                br.add(0, 1, 0, Box::new(vga));
             } else {
                 let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
                 let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
                 pc_display_fb = Some(gpu.shared_fb());
-                br.add(0, 3, 0, Box::new(gpu));
+                br.add(0, 1, 0, Box::new(gpu));
             }
         }
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
@@ -184,13 +184,13 @@ impl MicroVm {
                 let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
                 tracing::info!("NIC: e1000 (82540EM) at dev 5");
-                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
                 br.add(0, nd, 0, Box::new(n));
             } else {
                 let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
                 // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
                 br.add(0, nd, 0, Box::new(n));
             }
         }
@@ -210,17 +210,18 @@ impl MicroVm {
         // etc/table-loader (allocate + AddPointer + AddChecksum + WritePointer), etc/acpi/rsdp.
         let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
         let _ = &mut mmio_devs;
-        // PCI IRQ routing table (_PRT): (dev, INTx pin, GSI). virtio-blk @dev2 -> 15,
-        // virtio-gpu @dev3 -> 16, NVMe @dev4 -> 17 (legacy INTx; it also uses MSI). This lets Linux
-        // route IRQs and resolves "Bus 0000:00 not present in PCI namespace".
-        let net_dev: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-        let pci_irqs: [(u8, u8, u32); 5] = [
-            (2, 0, PCI_BLK_GSI),
-            (3, 0, PCI_GPU_GSI),
-            (4, 0, PCI_NVME_GSI),
-            (net_dev, 0, PCI_NET_GSI),
-            (6, 0, PCI_SEED_GSI),
-        ];
+        // PCI IRQ routing table (_PRT): one row per PRESENT device only, and never two rows for the
+        // same device number. A fixed table that always listed dev 3 (GPU), 4 (NVMe) and 6 (seed)
+        // even when those devices were absent produced DUPLICATE rows for dev 3 once the NIC was moved
+        // to slot 3 (qemu's reference slot for virtio-net), which broke INTx routing for guests that use
+        // it (e.g. DragonFly) while MSI-X guests were unaffected. Build it from what is actually added.
+        let net_dev: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        let mut pci_irqs: Vec<(u8, u8, u32)> = Vec::new();
+        if config.disks.first().is_some() { pci_irqs.push((2, 0, PCI_BLK_GSI)); }
+        if config.disks.get(1).is_some() { pci_irqs.push((4, 0, PCI_NVME_GSI)); }
+        if config.display.is_some() { pci_irqs.push((1, 0, PCI_GPU_GSI)); }
+        if std::env::var_os("EASYEMU_NO_NIC").is_none() { pci_irqs.push((net_dev, 0, PCI_NET_GSI)); }
+        if config.cloud_seed.is_some() { pci_irqs.push((6, 0, PCI_SEED_GSI)); }
         let lacpi = acpi::build_loader(
             config.vcpus,
             IOAPIC_GSI_BASE,
@@ -230,7 +231,7 @@ impl MicroVm {
                 bus_end: 0xff,
             }),
             Some(0x608),
-            &pci_irqs,
+            &pci_irqs[..],
             config.tpm,
         );
         // Also leave an RSDP+tables in RAM (harmless; the loader path puts them in OVMF-allocated NVS).
@@ -461,12 +462,12 @@ impl MicroVm {
                 // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
                 let vga = crate::vga::Vga::new();
                 pc_display_fb = Some(vga.fb());
-                br.add(0, 3, 0, Box::new(vga));
+                br.add(0, 1, 0, Box::new(vga));
             } else {
                 let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
                 let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
                 pc_display_fb = Some(gpu.shared_fb());
-                br.add(0, 3, 0, Box::new(gpu));
+                br.add(0, 1, 0, Box::new(gpu));
             }
         }
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
@@ -479,13 +480,13 @@ impl MicroVm {
                 let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
                 tracing::info!("NIC: e1000 (82540EM) at dev 5");
-                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
                 br.add(0, nd, 0, Box::new(n));
             } else {
                 let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
                 // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
                 br.add(0, nd, 0, Box::new(n));
             }
         }
@@ -500,14 +501,12 @@ impl MicroVm {
 
         // ACPI with absolute pointers, placed in low RAM at TABLES_ADDR (the kernel finds the RSDP via
         // boot_params.acpi_rsdp_addr). MCFG makes Linux use ECAM for PCI config.
-        let net_dev: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-        let pci_irqs: [(u8, u8, u32); 5] = [
-            (2, 0, PCI_BLK_GSI),
-            (3, 0, PCI_GPU_GSI),
-            (4, 0, PCI_NVME_GSI),
-            (net_dev, 0, PCI_NET_GSI),
-            (6, 0, PCI_SEED_GSI),
-        ];
+        let net_dev: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        let mut pci_irqs: Vec<(u8, u8, u32)> = Vec::new();
+        if config.disks.first().is_some() { pci_irqs.push((2, 0, PCI_BLK_GSI)); pci_irqs.push((4, 0, PCI_NVME_GSI)); }
+        if config.display.is_some() { pci_irqs.push((1, 0, PCI_GPU_GSI)); }
+        if std::env::var_os("EASYEMU_NO_NIC").is_none() { pci_irqs.push((net_dev, 0, PCI_NET_GSI)); }
+        if config.cloud_seed.is_some() { pci_irqs.push((6, 0, PCI_SEED_GSI)); }
         let acpi = acpi::build_with_pci(
             config.vcpus,
             IOAPIC_GSI_BASE,
@@ -517,7 +516,7 @@ impl MicroVm {
                 bus_end: 0xff,
             }),
             Some(0x608),
-            &pci_irqs,
+            &pci_irqs[..],
             config.tpm,
         );
         mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))

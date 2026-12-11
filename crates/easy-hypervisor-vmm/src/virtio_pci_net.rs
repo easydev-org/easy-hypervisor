@@ -154,7 +154,7 @@ impl VirtioPciNet {
         };
         img[0x0c..0x10].copy_from_slice(&df.to_le_bytes());
         img[0x10..0x12].copy_from_slice(&0u16.to_le_bytes()); // msix_config
-        let num_q: u16 = if std::env::var_os("EASYEMU_NET_CTRL_VQ").is_some() { 3 } else { 2 };
+        let num_q: u16 = if std::env::var_os("EASYEMU_NET_NO_CTRL_VQ").is_none() { 3 } else { 2 };
         img[0x12..0x14].copy_from_slice(&num_q.to_le_bytes()); // num_queues
         img[0x14] = self.core.status as u8;
         img[0x15] = self.core.config_generation as u8;
@@ -267,6 +267,29 @@ impl VirtioPciNet {
     }
 
     /// Legacy virtio-0.9.5 device-features low 32 bits: the net feature set without the modern-only
+    /// A TRUE transitional virtio-net-pci (qemu's default shape): device id 0x1000, revision 0, with
+    /// BOTH a legacy 0.9.5 I/O BAR0 *and* the modern memory windows + MSI-X. Each guest's virtio driver
+    /// picks its preferred transport from the same device without any per-OS configuration: FreeBSD's
+    /// vtnet / DragonFly take the legacy I/O BAR, while Linux / NetBSD / OpenBSD / illumos take the
+    /// modern windows via the PCI vendor capabilities. This is exactly what qemu's `virtio-net-pci`
+    /// advertises, so it is the single universal shape.
+    fn is_transitional(&self) -> bool {
+        !self.legacy_mode
+            && !self.no_msix
+            && std::env::var_os("EASYEMU_NET_MODERN").is_none()
+            && std::env::var_os("EASYEMU_NET_REV1").is_none()
+    }
+    /// BAR index that holds the modern virtio windows (common/notify/isr/device). In the transitional
+    /// shape BAR0 is the legacy I/O window, so the modern windows live at BAR1; a modern-only device
+    /// keeps them at BAR0.
+    fn modern_bar_index(&self) -> u8 {
+        if self.is_transitional() { 1 } else { 0 }
+    }
+    /// BAR index that holds the MSI-X table+PBA. Transitional: BAR2 (after legacy BAR0 + modern BAR1).
+    fn msix_bar_index(&self) -> u8 {
+        if self.is_transitional() { MSIX_TABLE_BAR_INDEX as u8 + 1 } else { MSIX_TABLE_BAR_INDEX as u8 }
+    }
+
     /// VIRTIO_F_VERSION_1 (bit 32). Matches the modern base (MAC + STATUS) so the same slirp path runs.
     fn legacy_device_features(&self) -> u64 {
         (1u64 << 5) | (1u64 << 16) // NET_F_MAC | NET_F_STATUS
@@ -377,19 +400,22 @@ impl PciDevice for VirtioPciNet {
         // qemu presents virtio-net-pci as the TRANSITIONAL id 0x1000, revision 0 (with I/O BAR0 +
         // modern BAR1). Solaris-family drivers (illumos vioif) bind pci1af4,1000. Match that when
         // EASYEMU_NET_TRADITIONAL is set, keeping the modern memory transport/caps.
-        if self.legacy_mode || std::env::var_os("EASYEMU_NET_TRADITIONAL").is_some() {
+        if self.legacy_mode || std::env::var_os("EASYEMU_NET_MODERN").is_none() {
             return 0x1000;
         }
         0x1041
     }
     fn revision(&self) -> u8 {
-        if self.legacy_mode || std::env::var_os("EASYEMU_NET_TRADITIONAL").is_some() {
+        if std::env::var_os("EASYEMU_NET_REV1").is_some() {
+            return 1;
+        }
+        if self.legacy_mode || std::env::var_os("EASYEMU_NET_MODERN").is_none() {
             return 0;
         }
         1
     }
     fn subsystem_id(&self) -> u16 {
-        if self.legacy_mode || std::env::var_os("EASYEMU_NET_TRADITIONAL").is_some() {
+        if self.legacy_mode || std::env::var_os("EASYEMU_NET_MODERN").is_none() {
             return 1;
         }
         0x1041
@@ -406,6 +432,14 @@ impl PciDevice for VirtioPciNet {
             // Modern single-memory-BAR device, INTx only (no MSI-X table BAR).
             return vec![Bar::mem(BAR0_SIZE)];
         }
+        if self.is_transitional() {
+            // TRUE transitional (qemu virtio-net-pci): legacy I/O BAR0 + modern memory BAR1 + MSI-X BAR2.
+            return vec![
+                Bar::io(LEGACY_IO_BAR_SIZE),
+                Bar::mem(BAR0_SIZE),
+                Bar::mem(MSIX_BAR_SIZE),
+            ];
+        }
         vec![Bar::mem(BAR0_SIZE), Bar::mem(MSIX_BAR_SIZE)]
     }
 
@@ -414,8 +448,13 @@ impl PciDevice for VirtioPciNet {
             self.legacy_read(offset, data);
             return;
         }
-        // BAR1 is the MSI-X table (0..0x1000) + PBA (0x1000..0x2000).
-        if bar as usize == MSIX_TABLE_BAR_INDEX {
+        // Transitional: BAR0 is the legacy 0.9.5 I/O window (a legacy guest drives it here).
+        if self.is_transitional() && bar == 0 {
+            self.legacy_read(offset, data);
+            return;
+        }
+        // The MSI-X table (0..0x1000) + PBA (0x1000..0x2000) live on their own BAR.
+        if bar as usize == self.msix_bar_index() as usize {
             if offset < MSIX_TABLE_SIZE {
                 let bytes = unsafe {
                     core::slice::from_raw_parts(self.msix_table.as_ptr() as *const u8, MSIX_ENTRIES * 16)
@@ -481,7 +520,11 @@ impl PciDevice for VirtioPciNet {
             self.legacy_write(offset, data, mem);
             return;
         }
-        if bar as usize == MSIX_TABLE_BAR_INDEX {
+        if self.is_transitional() && bar == 0 {
+            self.legacy_write(offset, data, mem);
+            return;
+        }
+        if bar as usize == self.msix_bar_index() as usize {
             if offset < MSIX_TABLE_SIZE {
                 let bytes = unsafe {
                     core::slice::from_raw_parts_mut(self.msix_table.as_mut_ptr() as *mut u8, MSIX_ENTRIES * 16)
@@ -523,13 +566,15 @@ impl PciDevice for VirtioPciNet {
         if self.legacy_mode {
             return None; // legacy: no virtio vendor caps, no MSI-X
         }
+        let vbar = self.modern_bar_index();
+        let mbar = self.msix_bar_index();
         let cap = |cfg_type: u8, off: u32, len: u32, next: u8| {
             let mut c = vec![0u8; 16];
             c[0] = 0x09; // PCI_CAP_ID_VNDR
             c[1] = next;
             c[2] = 16;
             c[3] = cfg_type;
-            c[4] = 0; // BAR 0
+            c[4] = vbar; // BAR that holds the modern windows
             c[8..12].copy_from_slice(&off.to_le_bytes());
             c[12..16].copy_from_slice(&len.to_le_bytes());
             c
@@ -566,9 +611,9 @@ impl PciDevice for VirtioPciNet {
                 mc |= 1 << 15;
             }
             c[2..4].copy_from_slice(&mc.to_le_bytes());
-            let tbl: u32 = (MSIX_TABLE_BAR_INDEX as u32) | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
+            let tbl: u32 = (mbar as u32) | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
             c[4..8].copy_from_slice(&tbl.to_le_bytes());
-            let pba: u32 = (MSIX_TABLE_BAR_INDEX as u32) | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
+            let pba: u32 = (mbar as u32) | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
             c[8..12].copy_from_slice(&pba.to_le_bytes());
             caps.extend_from_slice(&c);
         }
@@ -579,6 +624,7 @@ impl PciDevice for VirtioPciNet {
         if self.legacy_mode || self.no_msix {
             return None; // no MSI-X cap in these modes
         }
+        let mbar = self.msix_bar_index();
         if off >= MSIX_CAP_AT && off < MSIX_CAP_AT + 12 {
             let mut c = [0u8; 12];
             c[0] = 0x11;
@@ -591,9 +637,9 @@ impl PciDevice for VirtioPciNet {
                 mc |= 1 << 15;
             }
             c[2..4].copy_from_slice(&mc.to_le_bytes());
-            let tbl: u32 = (MSIX_TABLE_BAR_INDEX as u32) | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
+            let tbl: u32 = (mbar as u32) | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
             c[4..8].copy_from_slice(&tbl.to_le_bytes());
-            let pba: u32 = (MSIX_TABLE_BAR_INDEX as u32) | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
+            let pba: u32 = (mbar as u32) | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
             c[8..12].copy_from_slice(&pba.to_le_bytes());
             return Some(c[(off - MSIX_CAP_AT) as usize]);
         }
@@ -619,7 +665,9 @@ impl PciDevice for VirtioPciNet {
         1
     } // INTA
     fn irq_actions(&mut self) -> (bool, bool) {
-        if self.legacy_mode {
+        // In the transitional shape a guest that took the LEGACY I/O BAR (e.g. FreeBSD's vtnet when it
+        // sees revision 0) expects level INTx from the legacy ISR path, exactly like pure legacy mode.
+        if self.legacy_mode || (self.is_transitional() && !self.msix_enable) {
             // Level INTx with a proper assert/deassert edge: assert once when a completion is pending,
             // then deassert once the guest acks (reads ISR -> legacy_irq cleared). Without the deassert
             // edge the level line stays high and livelocks the guest's interrupt handler.
@@ -682,11 +730,12 @@ mod tests {
 
     #[test]
     fn ids_and_caps() {
+        // Default is qemu's virtio-net-pci shape: transitional id 0x1000, rev 0.
         let mut br = PciBridge::new();
         br.add(0, 5, 0, Box::new(VirtioPciNet::new(18)));
         let id = br.read_config(0, 5, 0, 0x00, 4);
         assert_eq!(id & 0xffff, 0x1AF4);
-        assert_eq!((id >> 16) & 0xffff, 0x1041, "virtio-net modern");
+        assert_eq!((id >> 16) & 0xffff, 0x1000, "virtio-net transitional (qemu default)");
         let cls = br.read_config(0, 5, 0, 0x0a, 2);
         assert_eq!(cls & 0xff, 0x00, "subclass ethernet");
         assert_eq!((cls >> 8) & 0xff, 0x02, "class network");
