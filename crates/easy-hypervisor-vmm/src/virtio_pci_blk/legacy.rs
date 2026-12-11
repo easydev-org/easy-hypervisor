@@ -1,0 +1,135 @@
+//! Legacy virtio-0.9.5 I/O-window transport for virtio-blk (the transitional device's BAR0).
+//!
+//! Kept in its own module so the device file stays under the 1000-line budget. These are the exact
+//! register semantics a legacy-only driver (e.g. DragonFly's virtio_pci) needs: feature toggles,
+//! guest-page-frame queues, queue-select/notify, status, ISR, and the legacy MSI-X vector registers
+//! at 0x14/0x16 that follow the config region when MSI-X is enabled.
+
+use super::{Queue, VirtioPciBlk, QUEUE_MAX};
+use crate::GuestMem;
+
+impl VirtioPciBlk {
+pub(crate) fn legacy_read_impl(&mut self, offset: u64, data: &mut [u8]) {
+    let mut img = [0u8; 0x64]; // legacy register + blk config image (config from 0x14)
+    match offset {
+        0x00..=0x03 => { // device features (low/high toggle)
+            let v = if self.legacy_devfeat_read == 0 {
+                (self.legacy_device_features() & 0xffff_ffff) as u32
+            } else {
+                (self.legacy_device_features() >> 32) as u32
+            };
+            self.legacy_devfeat_read ^= 1;
+            img[0..4].copy_from_slice(&v.to_le_bytes());
+        }
+        0x04..=0x07 => {
+            // Guest features readback (low/high).
+            let v = if self.legacy_guestfeat_write == 0 {
+                (self.legacy_guest_features & 0xffff_ffff) as u32
+            } else {
+                (self.legacy_guest_features >> 32) as u32
+            };
+            img[4..8].copy_from_slice(&v.to_le_bytes());
+        }
+        0x08..=0x0b => img[8..12].copy_from_slice(&self.legacy_pfn.to_le_bytes()),
+        0x0c..=0x0d => img[12..14].copy_from_slice(&QUEUE_MAX.to_le_bytes()),
+        0x0e..=0x0f => img[14..16].copy_from_slice(&self.legacy_queue_select.to_le_bytes()),
+        0x10..=0x11 => { /* notify: read 0 */ }
+        0x12 => img[0x12] = self.device_status,
+        0x13 => {
+            img[0x13] = self.legacy_isr;
+            self.legacy_isr = 0; // read clears ISR
+            self.legacy_irq = false; // reading ISR deasserts the level INTx line
+        }
+        0x14..=0x63 => {
+            // Config starts at 0x14 (no MSI-X) or 0x18 (MSI-X, after the two vector-select regs).
+            let cfg_off: u64 = if self.msix_enable { 0x18 } else { 0x14 };
+            if self.msix_enable {
+                if offset == 0x14 {
+                    img[0x14..0x16].copy_from_slice(&self.legacy_cfg_vector.to_le_bytes());
+                } else if offset == 0x16 {
+                    img[0x16..0x18]
+                        .copy_from_slice(&self.legacy_queue_vector.to_le_bytes());
+                }
+            }
+            if offset >= cfg_off {
+                let cfg = self.device_config_bytes();
+                let i = (offset - cfg_off) as usize;
+                for k in 0..data.len() {
+                    if let Some(dst) = img.get_mut(offset as usize + k) {
+                        *dst = cfg.get(i + k).copied().unwrap_or(0);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let o = offset as usize;
+    for (k, b) in data.iter_mut().enumerate() {
+        *b = img.get(o + k).copied().unwrap_or(0);
+    }
+}
+
+pub(crate) fn legacy_write_impl(&mut self, offset: u64, data: &[u8], mem: &GuestMem) {
+    let v32 = || Self::u32_at(data);
+    match offset {
+        0x04..=0x07 => {
+            if self.legacy_guestfeat_write == 0 {
+                self.legacy_guest_features =
+                    (self.legacy_guest_features & !0xffff_ffff) | v32() as u64;
+            } else {
+                self.legacy_guest_features =
+                    (self.legacy_guest_features & 0xffff_ffff) | ((v32() as u64) << 32);
+            }
+            self.legacy_guestfeat_write ^= 1;
+        }
+        0x08..=0x0b => {
+            self.legacy_pfn = v32();
+            // 0.9.5 layout: desc at pfn<<12; used ring page-aligned after the avail ring.
+            let qsz = QUEUE_MAX as u64;
+            let desc = (self.legacy_pfn as u64) << 12;
+            let avail = desc + 16 * qsz;
+            let used = (avail + 4 + 2 * qsz + 4095) & !4095u64;
+            self.queue.num = QUEUE_MAX;
+            self.queue.desc = desc;
+            self.queue.avail = avail;
+            self.queue.used = used;
+        }
+        0x0e..=0x0f => self.legacy_queue_select = Self::u16_at(data),
+        0x10..=0x11 => {
+            // Queue notify: service the legacy queue (only queue 0 exists).
+            self.queue.ready = true;
+            self.process(mem);
+            if self.legacy_mode {
+                // Legacy INTx: a completed request sets the ISR used bit and asserts INTA. The
+                // run loop's irq_actions()/drive_irq_lines delivers it; reading ISR deasserts it.
+                self.legacy_isr |= 1;
+                self.legacy_irq = true;
+            } else {
+                self.raise_queue_msix();
+            }
+        }
+        0x14..=0x15 if self.msix_enable => {
+            self.legacy_cfg_vector = Self::u16_at(data); // legacy MSI-X config-change vector
+        }
+        0x16..=0x17 if self.msix_enable => {
+            // Legacy MSI-X queue vector selector -> the vector the queue raises on completion.
+            self.legacy_queue_vector = Self::u16_at(data);
+            self.queue_msix_vector = self.legacy_queue_vector;
+        }
+        0x12 => {
+            if !data.is_empty() {
+                self.device_status = data[0];
+                if self.device_status == 0 {
+                    self.legacy_pfn = 0;
+                    self.queue = Queue {
+                        notify_off: 0,
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+}

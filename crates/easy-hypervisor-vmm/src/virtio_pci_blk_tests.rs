@@ -34,9 +34,9 @@ mod tests {
         assert_eq!(msix[0], 0x11, "MSI-X cap id");
         assert_eq!(msix[1], 0x00, "MSI-X next = end");
         let tbl = u32::from_le_bytes([msix[4], msix[5], msix[6], msix[7]]);
-        assert_eq!(tbl & 7, 1, "MSI-X table BIR = BAR1");
+        assert_eq!(tbl & 7, 2, "MSI-X table BIR = BAR2 (transitional: after legacy I/O BAR0 + modern BAR1)");
         let pba = u32::from_le_bytes([msix[8], msix[9], msix[10], msix[11]]);
-        assert_eq!(pba & 7, 1, "MSI-X PBA BIR = BAR1");
+        assert_eq!(pba & 7, 2, "MSI-X PBA BIR = BAR2");
     }
 
     fn tempfile_file() -> Box<dyn crate::disk::Disk> {

@@ -17,6 +17,8 @@ use crate::pci::{Bar, PciDevice};
 use crate::virtio_ring;
 use crate::GuestMem;
 
+mod legacy;
+
 const SECTOR: u64 = 512;
 
 // virtio-blk feature bits (same set as the mmio transport).
@@ -162,6 +164,23 @@ pub struct VirtioPciBlk {
 const LEGACY_IO_BAR_SIZE: u64 = 0x80;
 
 impl VirtioPciBlk {
+    /// A TRUE transitional virtio-blk-pci (qemu's default shape): device id 0x1001, revision 0, with
+    /// BOTH a legacy 0.9.5 I/O BAR0 *and* the modern memory windows + MSI-X. A legacy-only driver (e.g.
+    /// DragonFly's virtio_pci, which binds ids 0x1000..0x103F at revision 0 and maps BAR0 as I/O) takes
+    /// the legacy window; modern drivers (Linux/NetBSD/FreeBSD/OpenBSD/illumos/OVMF's Virtio10Dxe) take
+    /// the modern windows via the vendor capabilities. One device, no per-OS configuration.
+    fn is_transitional(&self) -> bool {
+        !self.legacy_mode && std::env::var_os("EASYEMU_BLK_MODERN").is_none()
+    }
+    /// Memory BAR index of the modern windows (transitional: BAR1 after legacy I/O BAR0; modern: BAR0).
+    fn modern_bar_index(&self) -> u8 {
+        if self.is_transitional() { 1 } else { 0 }
+    }
+    /// BAR index of the MSI-X table+PBA (transitional: BAR2; modern: BAR1).
+    fn msix_bar_index(&self) -> u8 {
+        if self.is_transitional() { MSIX_TABLE_BAR_INDEX as u8 + 1 } else { MSIX_TABLE_BAR_INDEX as u8 }
+    }
+
     pub fn new(disk: Box<dyn crate::disk::Disk>, gsi: u32) -> std::io::Result<Self> {
         // Capacity MUST be the guest-visible virtual size (qcow2 virtual_size), not the host file
         // length: for a qcow2 the file is the compressed container, and OVMF/the guest address the
@@ -237,15 +256,15 @@ impl PciDevice for VirtioPciBlk {
         0x1AF4
     } // Red Hat / virtio
     fn device_id(&self) -> u16 {
-        if self.legacy_mode {
-            return 0x1001; // virtio-blk TRANSITIONAL/legacy id (0x1000 + type 2)
+        if self.legacy_mode || self.is_transitional() {
+            return 0x1001; // virtio-blk transitional id (0x1000 + type 2)
         }
         0x1042
     } // virtio-blk MODERN (0x1040 + type 2), revision 1 below. Cloud Hypervisor uses modern-only
       // virtio-pci; OVMF's Virtio10Dxe (id 0x1040..0x107F, rev>=1) and FreeBSD's modern driver bind it.
     fn revision(&self) -> u8 {
-        if self.legacy_mode {
-            return 0; // legacy/transitional devices MUST report revision 0 (DragonFly checks this)
+        if self.legacy_mode || self.is_transitional() {
+            return 0; // transitional devices MUST report revision 0 (DragonFly checks this)
         }
         1 // modern-only virtio-pci (the virtio spec mandates revision 1 for modern devices)
     }
@@ -253,8 +272,11 @@ impl PciDevice for VirtioPciBlk {
         (0x01, 0x00, 0x00)
     } // mass storage, SCSI, prog-if 0
     fn subsystem_id(&self) -> u16 {
-        if self.legacy_mode {
-            // Transitional devices use the virtio subsystem device id = the block virtio id (2).
+        if self.legacy_mode || self.is_transitional() {
+            // A transitional (or pure-legacy) device uses the virtio subsystem id = the block virtio
+            // type id (2). OVMF's legacy VirtioPciDeviceDxe binds ids 0x1000..0x103F at revision 0 and
+            // looks up the child driver by THIS subsystem id, so it must be 2 (not 0x1042) or the
+            // firmware won't attach the block driver and falls through to PXE.
             return 2;
         }
         // For modern virtio-pci, Cloud Hypervisor sets the subsystem id to the device id (0x1042).
@@ -270,6 +292,14 @@ impl PciDevice for VirtioPciBlk {
             // (DragonFly's virtio_pci: device id 0x1000..0x103F, revision 0, BAR0 as I/O space) binds.
             return vec![Bar::io(LEGACY_IO_BAR_SIZE)];
         }
+        if self.is_transitional() {
+            // TRUE transitional (qemu virtio-blk-pci): legacy I/O BAR0 + modern memory BAR1 + MSI-X BAR2.
+            return vec![
+                Bar::io(LEGACY_IO_BAR_SIZE),
+                Bar::mem(MODERN_BAR_SIZE),
+                Bar::mem(MSIX_BAR_SIZE),
+            ];
+        }
         // Pure modern virtio-pci (device id 0x1042, revision 1), like Cloud Hypervisor:
         // BAR0 = modern windows (common/notify/isr/device), BAR1 = dedicated MSI-X table+PBA.
         vec![Bar::mem(MODERN_BAR_SIZE), Bar::mem(MSIX_BAR_SIZE)]
@@ -281,8 +311,13 @@ impl PciDevice for VirtioPciBlk {
             self.legacy_read(offset, data);
             return;
         }
-        // BAR1 is the MSI-X table (offset 0..0x1000) + PBA (0x1000..0x2000).
-        if bar as usize == MSIX_TABLE_BAR_INDEX {
+        // Transitional: BAR0 is the legacy 0.9.5 I/O window (a legacy guest drives it here).
+        if self.is_transitional() && bar == 0 {
+            self.legacy_read(offset, data);
+            return;
+        }
+        // The MSI-X table (offset 0..0x1000) + PBA (0x1000..0x2000) live on their own BAR.
+        if bar as usize == self.msix_bar_index() as usize {
             if offset < MSIX_TABLE_SIZE {
                 let bytes = unsafe {
                     // SAFETY: MsixEntry is #[repr-free POD of 4 u32]; we read it as bytes only.
@@ -342,7 +377,11 @@ impl PciDevice for VirtioPciBlk {
             self.legacy_write(offset, data, mem);
             return;
         }
-        if bar as usize == MSIX_TABLE_BAR_INDEX {
+        if self.is_transitional() && bar == 0 {
+            self.legacy_write(offset, data, mem);
+            return;
+        }
+        if bar as usize == self.msix_bar_index() as usize {
             if offset < MSIX_TABLE_SIZE {
                 let bytes = unsafe {
                     // SAFETY: MsixEntry is POD of 4 u32; writing bytes into our own table only.
@@ -375,8 +414,9 @@ impl PciDevice for VirtioPciBlk {
     }
 
     fn config_caps(&self) -> Option<Vec<u8>> {
-        // Legacy/transitional devices expose NO virtio vendor capabilities (the driver uses the
-        // legacy BAR0 register window) and NO MSI-X.
+        // Pure legacy mode exposes NO virtio vendor capabilities (the driver uses the legacy BAR0
+        // register window) and NO MSI-X. A TRANSITIONAL device exposes BOTH the legacy I/O BAR and the
+        // modern vendor caps + MSI-X, so modern drivers pick the memory windows.
         if self.legacy_mode {
             return None;
         }
@@ -398,7 +438,7 @@ impl PciDevice for VirtioPciBlk {
             c[1] = next;
             c[2] = 16; // cap_len
             c[3] = cfg_type;
-            c[4] = MODERN_BAR as u8; // modern windows live in the MODERN_BAR memory BAR
+            c[4] = self.modern_bar_index(); // modern windows live in this memory BAR
             c[8..12].copy_from_slice(&off.to_le_bytes());
             c[12..16].copy_from_slice(&len.to_le_bytes());
             c
@@ -428,11 +468,10 @@ impl PciDevice for VirtioPciBlk {
                 mc |= 1 << 15;
             }
             c[2..4].copy_from_slice(&mc.to_le_bytes());
-            let tbl: u32 = (MSIX_TABLE_BAR_INDEX as u32)
-                | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
+            let mbar = self.msix_bar_index() as u32;
+            let tbl: u32 = mbar | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
             c[4..8].copy_from_slice(&tbl.to_le_bytes());
-            let pba: u32 = (MSIX_TABLE_BAR_INDEX as u32)
-                | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
+            let pba: u32 = mbar | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
             c[8..12].copy_from_slice(&pba.to_le_bytes());
             caps.extend_from_slice(&c);
         }
@@ -440,19 +479,21 @@ impl PciDevice for VirtioPciBlk {
     }
 
     fn gsi(&self) -> Option<u32> {
-        if self.legacy_mode {
-            return Some(self.gsi); // legacy INTx line, routed via ACPI _PRT (dev 2, pin INTA)
+        // Legacy and transitional both keep an INTx line available (a legacy guest that doesn't use
+        // MSI-X drives it); modern-only devices are MSI-X only.
+        if self.legacy_mode || self.is_transitional() {
+            return Some(self.gsi); // INTx line, routed via ACPI _PRT (dev 2, pin INTA)
         }
         None // MSI-X only: no legacy INTx line.
     }
     fn interrupt_pin(&self) -> u8 {
-        if self.legacy_mode {
+        if self.legacy_mode || self.is_transitional() {
             return 1; // INTA
         }
         0
     }
     fn irq_actions(&mut self) -> (bool, bool) {
-        if self.legacy_mode {
+        if self.legacy_mode || (self.is_transitional() && !self.msix_enable) {
             // Level INTx with a proper assert/deassert edge (see virtio_pci_net for rationale): assert
             // once when a completion is pending, deassert once the guest acks via the ISR read.
             if self.legacy_irq && !self.legacy_irq_asserted {
@@ -490,11 +531,10 @@ impl PciDevice for VirtioPciBlk {
                 mc |= 1 << 15;
             }
             c[2..4].copy_from_slice(&mc.to_le_bytes());
-            let tbl: u32 = (MSIX_TABLE_BAR_INDEX as u32)
-                | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
+            let mbar = self.msix_bar_index() as u32;
+            let tbl: u32 = mbar | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
             c[4..8].copy_from_slice(&tbl.to_le_bytes());
-            let pba: u32 = (MSIX_TABLE_BAR_INDEX as u32)
-                | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
+            let pba: u32 = mbar | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
             c[8..12].copy_from_slice(&pba.to_le_bytes());
             return Some(c[(off - msix_at) as usize]);
         }
@@ -656,127 +696,13 @@ impl VirtioPciBlk {
     }
 
     fn legacy_read(&mut self, offset: u64, data: &mut [u8]) {
-        let mut img = [0u8; 0x64]; // legacy register + blk config image (config from 0x14)
-        match offset {
-            0x00..=0x03 => { // device features (low/high toggle)
-                let v = if self.legacy_devfeat_read == 0 {
-                    (self.legacy_device_features() & 0xffff_ffff) as u32
-                } else {
-                    (self.legacy_device_features() >> 32) as u32
-                };
-                self.legacy_devfeat_read ^= 1;
-                img[0..4].copy_from_slice(&v.to_le_bytes());
-            }
-            0x04..=0x07 => {
-                // Guest features readback (low/high).
-                let v = if self.legacy_guestfeat_write == 0 {
-                    (self.legacy_guest_features & 0xffff_ffff) as u32
-                } else {
-                    (self.legacy_guest_features >> 32) as u32
-                };
-                img[4..8].copy_from_slice(&v.to_le_bytes());
-            }
-            0x08..=0x0b => img[8..12].copy_from_slice(&self.legacy_pfn.to_le_bytes()),
-            0x0c..=0x0d => img[12..14].copy_from_slice(&QUEUE_MAX.to_le_bytes()),
-            0x0e..=0x0f => img[14..16].copy_from_slice(&self.legacy_queue_select.to_le_bytes()),
-            0x10..=0x11 => { /* notify: read 0 */ }
-            0x12 => img[0x12] = self.device_status,
-            0x13 => {
-                img[0x13] = self.legacy_isr;
-                self.legacy_isr = 0; // read clears ISR
-                self.legacy_irq = false; // reading ISR deasserts the level INTx line
-            }
-            0x14..=0x63 => {
-                // Config starts at 0x14 (no MSI-X) or 0x18 (MSI-X, after the two vector-select regs).
-                let cfg_off: u64 = if self.msix_enable { 0x18 } else { 0x14 };
-                if self.msix_enable {
-                    if offset == 0x14 {
-                        img[0x14..0x16].copy_from_slice(&self.legacy_cfg_vector.to_le_bytes());
-                    } else if offset == 0x16 {
-                        img[0x16..0x18]
-                            .copy_from_slice(&self.legacy_queue_vector.to_le_bytes());
-                    }
-                }
-                if offset >= cfg_off {
-                    let cfg = self.device_config_bytes();
-                    let i = (offset - cfg_off) as usize;
-                    for k in 0..data.len() {
-                        if let Some(dst) = img.get_mut(offset as usize + k) {
-                            *dst = cfg.get(i + k).copied().unwrap_or(0);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        let o = offset as usize;
-        for (k, b) in data.iter_mut().enumerate() {
-            *b = img.get(o + k).copied().unwrap_or(0);
-        }
+        self.legacy_read_impl(offset, data)
     }
 
     fn legacy_write(&mut self, offset: u64, data: &[u8], mem: &GuestMem) {
-        let v32 = || Self::u32_at(data);
-        match offset {
-            0x04..=0x07 => {
-                if self.legacy_guestfeat_write == 0 {
-                    self.legacy_guest_features =
-                        (self.legacy_guest_features & !0xffff_ffff) | v32() as u64;
-                } else {
-                    self.legacy_guest_features =
-                        (self.legacy_guest_features & 0xffff_ffff) | ((v32() as u64) << 32);
-                }
-                self.legacy_guestfeat_write ^= 1;
-            }
-            0x08..=0x0b => {
-                self.legacy_pfn = v32();
-                // 0.9.5 layout: desc at pfn<<12; used ring page-aligned after the avail ring.
-                let qsz = QUEUE_MAX as u64;
-                let desc = (self.legacy_pfn as u64) << 12;
-                let avail = desc + 16 * qsz;
-                let used = (avail + 4 + 2 * qsz + 4095) & !4095u64;
-                self.queue.num = QUEUE_MAX;
-                self.queue.desc = desc;
-                self.queue.avail = avail;
-                self.queue.used = used;
-            }
-            0x0e..=0x0f => self.legacy_queue_select = Self::u16_at(data),
-            0x10..=0x11 => {
-                // Queue notify: service the legacy queue (only queue 0 exists).
-                self.queue.ready = true;
-                self.process(mem);
-                if self.legacy_mode {
-                    // Legacy INTx: a completed request sets the ISR used bit and asserts INTA. The
-                    // run loop's irq_actions()/drive_irq_lines delivers it; reading ISR deasserts it.
-                    self.legacy_isr |= 1;
-                    self.legacy_irq = true;
-                } else {
-                    self.raise_queue_msix();
-                }
-            }
-            0x14..=0x15 if self.msix_enable => {
-                self.legacy_cfg_vector = Self::u16_at(data); // legacy MSI-X config-change vector
-            }
-            0x16..=0x17 if self.msix_enable => {
-                // Legacy MSI-X queue vector selector -> the vector the queue raises on completion.
-                self.legacy_queue_vector = Self::u16_at(data);
-                self.queue_msix_vector = self.legacy_queue_vector;
-            }
-            0x12 => {
-                if !data.is_empty() {
-                    self.device_status = data[0];
-                    if self.device_status == 0 {
-                        self.legacy_pfn = 0;
-                        self.queue = Queue {
-                            notify_off: 0,
-                            ..Default::default()
-                        };
-                    }
-                }
-            }
-            _ => {}
-        }
+        self.legacy_write_impl(offset, data, mem)
     }
+
 
     fn read_desc(&self, mem: &GuestMem, idx: u16) -> Desc {
         let base = self.queue.desc + (idx as u64) * 16;
