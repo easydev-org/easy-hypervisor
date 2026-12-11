@@ -290,23 +290,14 @@ impl VirtioNetMmio {
     pub(crate) fn device_features(&self) -> u32 {
         match self.device_features_sel {
             0 => {
-                let base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS);
-                if self.tap.is_some() {
-                    // REAL TAP, no IFF_VNET_HDR: the tap hands/takes plain Ethernet frames, so it cannot
-                    // complete checksums/GSO for us. Advertise ONLY MAC+STATUS — the guest computes full
-                    // TCP/UDP checksums itself and never sends GSO-sized frames, so the frames we write
-                    // to the tap are already correct and the host accepts them. (Advertising CSUM/TSO
-                    // here without TUNSETOFFLOAD made every TCP segment arrive with a bad checksum and
-                    // be dropped — ARP/IPv6-ND still worked, which masked the cause.)
-                    base
-                } else {
-                    // LOOPBACK (slirp-like): advertise ONLY MAC+STATUS (+VERSION_1 in sel 1). MEASURED:
-                    // advertising CSUM/TSO/ECN here makes NetBSD's vioif reject the device ("interface
-                    // not found"); FreeBSD/Linux tolerate them, but a minimal feature set is accepted by
-                    // every driver and the in-process responder parses raw frames anyway (no csum/GSO
-                    // offload needed).
-                    base
-                }
+                // VIRTIO_F_RING_INDIRECT_DESC (bit 28): the rust-vmm `virtio_queue::DescriptorChain`
+                // the ring walker uses expands indirect tables transparently, so advertising this is
+                // free. MEASURED (Solaris): its `vtionet` refuses to attach unless the device offers
+                // indirect descriptors ("indirect descriptors are not available"), so a virtio-net
+                // without it fails vtionet_attach. Offer it so vtionet (and other strict drivers) bind.
+                let base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28);
+                let _ = &self.tap;
+                base
             }
             1 => 1, // VIRTIO_F_VERSION_1
             _ => 0,
