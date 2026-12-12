@@ -460,11 +460,12 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             };
             tsc = c.tsc;
             n += 1;
-            if !handled && n < 60 {
+            if n < 40 {
                 libeasyrt::log(0xC780u64 | ((gpa & 0xffff) << 16));
                 libeasyrt::log(0xC781u64 | (((gpa >> 16) & 0xffff) << 16));
                 libeasyrt::log(0xC782u64 | ((gva & 0xffff) << 16));
                 libeasyrt::log(0xC783u64 | (((gva >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xC784u64 | (((rpa==u64::MAX) as u64) << 16));
             }
             if !handled {
                 // Could not decode (e.g. RIP page not walkable / unknown opcode). Acknowledge with a
