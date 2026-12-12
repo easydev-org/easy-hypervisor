@@ -694,12 +694,13 @@ fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
     let ra = |gpa: u64| unsafe { core::ptr::read_volatile((rv + gpa) as *const u8) };
     // Decode a 32-bit MOV between a GPR and [disp32] (the only form Linux uses for the IOAPIC).
     let mut b0 = ra(rip);
-    let mut pfx = 0u64; let mut rexw = false;
-    if b0 & 0xf0 == 0x40 { rexw = b0 & 0x08 != 0; pfx = 1; b0 = ra(rip + 1); }
+    let mut pfx = 0u64; let mut rexw = false; let mut rex_r = 0u8;
+    if b0 & 0xf0 == 0x40 { rexw = b0 & 0x08 != 0; rex_r = (b0 >> 2) & 1; pfx = 1; b0 = ra(rip + 1); }
     let b1 = ra(rip + pfx + 1);
+    let reg3 = |m: u8| -> u64 { (((m >> 3) & 7) as u64) | ((rex_r as u64) << 3) };
     let (is_write, reg_field) = match b0 {
-        0x89 => (true, ((b1 >> 3) & 7) as u64),  // mov r/m32, r32
-        0x8b => (false, ((b1 >> 3) & 7) as u64), // mov r32, r/m32
+        0x89 => (true, reg3(b1)),  // mov r/m32, r32
+        0x8b => (false, reg3(b1)), // mov r32, r/m32
         _ => return false,
     };
     let ilen = mov_len(b0, b1, false, if rexw { 8 } else { 4 }) + pfx;
@@ -731,13 +732,19 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
     let mut b0 = read_u8(rip);
     let mut pfx = 0u64;
     let mut rexw = false;
-    if b0 & 0xf0 == 0x40 { rexw = b0 & 0x08 != 0; pfx = 1; b0 = read_u8(rip + 1); }
+    let mut rex_r = 0u8;
+    if b0 & 0xf0 == 0x40 {
+        rexw = b0 & 0x08 != 0;
+        rex_r = (b0 >> 2) & 1; // REX.R extends ModRM.reg to R8-R15
+        pfx = 1; b0 = read_u8(rip + 1);
+    }
     let b1 = read_u8(rip + pfx + 1);
+    let reg3 = |m: u8| -> u64 { (((m >> 3) & 7) as u64) | ((rex_r as u64) << 3) };
     let (is_write, size, reg_field, is_imm) = match b0 {
-        0x88 => (true, 1usize, (b1 >> 3) & 7, false),
-        0x8a => (false, 1usize, (b1 >> 3) & 7, false),
-        0x89 => (true, if rexw { 8 } else { 4 }, (b1 >> 3) & 7, false),
-        0x8b => (false, if rexw { 8 } else { 4 }, (b1 >> 3) & 7, false),
+        0x88 => (true, 1usize, reg3(b1), false),
+        0x8a => (false, 1usize, reg3(b1), false),
+        0x89 => (true, if rexw { 8 } else { 4 }, reg3(b1), false),
+        0x8b => (false, if rexw { 8 } else { 4 }, reg3(b1), false),
         0xc6 => (true, 1usize, 0u8, true),
         0xc7 => (true, 4usize, 0u8, true),
         0xa0 => (false, 1usize, 0u8, false),
