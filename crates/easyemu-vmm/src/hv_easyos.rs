@@ -123,6 +123,12 @@ pub trait Sys {
             core::hint::spin_loop();
         }
     }
+    /// Find the kernel-granted guest-RAM region capability (vmm_rs's `find_region`), or `None`.
+    /// When present, the VMM adopts it (the kernel staged the guest image into it) instead of
+    /// allocating a fresh untyped region. Default `None` (mock backends, or self-allocating path).
+    fn find_region(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 // --- Intel VM-exit basic reason codes we translate (SDM 25.2) ---
@@ -312,6 +318,38 @@ impl EasyosHv {
         F: Fn() -> Box<dyn Sys + Send> + Send + Sync + 'static,
     {
         Self { factory: alloc::sync::Arc::new(make) }
+    }
+
+    /// Adopt the kernel-granted guest-RAM region `slot` (vmm_rs's `find_region` model), rather than
+    /// allocating a fresh untyped region. The kernel stages the guest image into this region; the VMM
+    /// maps it, reads its physical base, and builds the EPT over it — exactly what vmm_rs does.
+    pub fn adopt_region(&self, slot: u64) -> Result<EasyosVm, HvError> {
+        let mut sys = (self.factory)();
+        let va = sys.region_map(slot);
+        let base = sys.region_phys(slot);
+        if va == u64::MAX || base == 0 || base == u64::MAX {
+            return Err(HvError::Unavailable("easyos: adopt region_map/phys failed".into()));
+        }
+        // Size: the kernel region is 256 MiB (65536 pages) in vmm_rs's model; adopt that.
+        let pages: u64 = 65536;
+        // Build the EPT identity map into the region (vmm_rs does this itself; the kernel only hands
+        // over memory). Guest-physical [0,pages) -> host-physical [base, base+pages*4096). Write
+        // directly through the mapped VA (no temp Vec: 256 MiB needs ~65k writes, far past a small
+        // bump heap; vmm_rs likewise writes EPT entries in place).
+        let va_cell = core::cell::Cell::new(va);
+        ept::build(pages, base, |off, val| {
+            let dst = (va_cell.get() as usize + off as usize) as *mut u64;
+            // SAFETY: `off` is within the EPT table area of the region the kernel granted and mapped;
+            // EPT tables live above guest RAM (PML4_OFF .. ), inside the region buffer.
+            unsafe { core::ptr::write_volatile(dst, val) };
+        });
+        Ok(EasyosVm {
+            factory: self.factory.clone(),
+            region_va: va,
+            region_pa: base,
+            pages,
+            region_slot: slot,
+        })
     }
 }
 
