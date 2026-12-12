@@ -386,7 +386,7 @@ impl VirtioBlkMmio {
     }
 
     /// Walk a descriptor chain from `head`, expanding indirect tables — delegated to the shared
-    /// `virtio_ring` adapter (which uses the rust-vmm `virtio-queue` crate's `DescriptorChain`).
+    /// `virtio_ring` adapter (backend-neutral split-queue walker over `GuestMem`).
     fn collect_chain(&mut self, mem: &GuestMemoryMmap, head: u16) -> Vec<virtio_ring::Desc> {
         self.queue.collect_chain(mem, head)
     }

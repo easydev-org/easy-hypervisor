@@ -15,6 +15,11 @@
 //!   4. Build identity page tables (first 1 GiB, 2 MiB pages) and a boot GDT; set CR0/CR3/CR4/EFER and
 //!      the segments for 64-bit long mode.
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
+
+// `alloc` is available on both the std (Linux/KVM) and the planned `no_std` (easyos) builds, so
+// shared, backend-neutral code can `use alloc::…` directly. Under std this is a no-op re-export.
+extern crate alloc;
+
 pub mod acpi;
 pub mod acpi_aml;
 pub mod acpi_pm;

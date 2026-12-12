@@ -22,7 +22,6 @@ vm-memory = { workspace = true }
 linux-loader = { workspace = true }
 libc = "0.2"
 acpi_tables = { workspace = true }
-virtio-queue = { workspace = true }
 vmm-sys-util = { workspace = true }
 vm-superio = { workspace = true }
 zerocopy = { workspace = true }
