@@ -405,6 +405,25 @@ snapshot. Caveats stated honestly:
   `-incoming` migration hit "section footer" errors, so those two are **excluded from the snapshot
   table** rather than reported with an invalid number.
 
+## Guest-RAM memory policy (THP), and why prefault was rejected
+
+`apply_memory_policy()` applies `MADV_HUGEPAGE` over the guest RAM mmap at all three RAM-creation
+sites (microvm + both pc paths): the kernel then prefers 2 MiB transparent huge pages. It is free —
+idempotent under `THP=always` hosts and the enabler under the common `THP=madvise` default; it never
+fails (falls back to 4 KiB).
+
+**Honest measurements on this host** (`/sys/.../transparent_hugepage/enabled = [always]`):
+- 512 MiB / 1 GiB cold start, THP-on vs HEAD: no regression (349 vs 373 ms; 397 vs 406 ms) — and no
+  gain either, because this host already uses THP=always for anonymous memory. On a `THP=madvise`
+  host the `MADV_HUGEPAGE` is what turns THP on, so it is a zero-cost portability win.
+- **Prefault (`MADV_WILLNEED`) was tried and REJECTED.** A micro-VM guest touches only a fraction of
+  its RAM during boot, so eagerly faulting every page is pure cost (RSS bloat, wasted work). It was
+  removed. (Caveat, for honesty: a 4 GiB guest is slow to reach BENCHREADY in this initramfs *on the
+  unmodified HEAD binary too*, so prefault's harm at 4 GiB was not cleanly isolated — it is removed on
+  first-principles grounds, not on a clean A/B.)
+
+Takeaway: THP is kept as a cheap, safe default; eager prefault is wrong for sparse-touch micro-VMs.
+
 ## Why async is still the right architecture
 
 The async model (one thread per vCPU + a reactor thread, tokio) is what lets io_uring/eventfd/VNC/net
