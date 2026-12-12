@@ -561,7 +561,16 @@ pub extern "C" fn _start() -> ! {
     libeasyrt::console_write(if pvh_mode { b"[easyemu] setup ok (PVH), running\n" } else { b"[easyemu] setup ok (Linux), running\n" });
     libeasyrt::log(0xDE20);
     libeasyrt::log(LOG_RUN);
-
+    libeasyrt::log(0xC760u64 | ((rva & 0xffff) << 16));
+    libeasyrt::log(0xC761u64 | (((rva >> 16) & 0xffff) << 16));
+    libeasyrt::log(0xC762u64 | (((rva >> 32) & 0xffff) << 16));
+    libeasyrt::log(0xC763u64 | ((rpa & 0xffff) << 16));
+    libeasyrt::log(0xC764u64 | (((rpa >> 16) & 0xffff) << 16));
+    let q = |off: u64| -> u64 { unsafe { core::ptr::read_volatile((rva + off) as *const u64) } };
+    libeasyrt::log(0xC765u64 | ((q(0x200000) & 0xffff) << 16));
+    libeasyrt::log(0xC766u64 | (((q(0x200000) >> 16) & 0xffff) << 16));
+    libeasyrt::log(0xC767u64 | ((q(0x93b000) & 0xffff) << 16));
+    libeasyrt::log(0xC768u64 | (((q(0x93b000) >> 16) & 0xffff) << 16));
     // Map the kernel-granted disk region (region cap #1) and read the virtio-mmio base from RAM.
     let virt_base = unsafe { core::ptr::read_volatile((rva + 0x1020) as *const u64) };
     let virt_base = if virt_base == 0 { VIRT_MMIO_BASE_DEFAULT } else { virt_base };
