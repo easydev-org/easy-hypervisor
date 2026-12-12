@@ -99,7 +99,15 @@ impl ExitCtx for XCtx<'_> {
             unsafe { core::ptr::write_volatile(dst, *b) };
         }
     }
-    fn tsc(&mut self) -> u64 { self.tsc = self.tsc.wrapping_add(1000); self.tsc }
+    fn tsc(&mut self) -> u64 {
+        // Return the real host TSC, matching the guest's native RDTSC (which is not trapped). A fake
+        // per-exit counter breaks guest timekeeping/calibration (RDMSR IA32_TSC is used in TSC
+        // verification/watchdog paths) and mis-scales the TSC-deadline timer emulation.
+        let lo: u32; let hi: u32;
+        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+        self.tsc = ((hi as u64) << 32) | lo as u64;
+        self.tsc
+    }
     fn pio(&mut self, port: u16, _size: u8, is_write: bool, val: u64) -> u64 {
         if port == 0x3f8 && is_write {
             libeasyrt::console_put(val as u8);
@@ -200,6 +208,10 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     let mut tsc_deadline: u64 = 0;
     let mut want_tick = false;
     let mut iw_on = false;
+    let mut virtio_pending = false;
+    let mut virtio_vec: u64 = 0;
+    let mut timer_ready = false;
+    let mut last_host_tick: u64 = 0;
     const LAPIC_BUS_HZ: u64 = 100_000_000;
     const HOST_TSC_HZ: u64 = 2_900_000_000;
     // kvmclock GPA (set by the guest via MSR_KVM_SYSTEM_TIME_NEW); we fill it periodically.
@@ -293,38 +305,42 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             if kvmclock_on && n % 8 == 0 && kvmclock_gpa != 0 && kvmclock_gpa < 0x0fff_0000 {
                 update_kvmclock(region_va, kvmclock_gpa);
             }
-            // virtio-mmio IRQ: if a virtio-blk I/O completed (service() set interrupt_status), inject the
-            // vector the guest programmed for GSI 10 so blk-mq's completion path runs, then ack. Without
-            // this the kernel polls forever at the partition-table read.
+            // virtio-mmio IRQ: a virtio-blk I/O completed (service() set interrupt_status). Route it
+            // through interrupt-window exiting (like the LAPIC tick) rather than a raw 0x4016 write,
+            // because a raw external-interrupt injection isn't reliably delivered to the guest here.
             if unsafe { (*blk).irq_pending() } {
                 const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
                 let vec = unsafe { core::ptr::read_volatile((region_va + VEC10_SCRATCH) as *const u32) } as u64;
-                let guest_if = (sys.vmread(slot, 0x6820) & (1 << 9)) != 0;
-                if vec >= 0x20 && vec < 0xff && guest_if {
-                    sys.vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
-                    unsafe { (*blk).ack_interrupt(); }
+                if vec >= 0x20 && vec < 0xff {
+                    virtio_pending = true;
+                    virtio_vec = vec;
                 }
             }
         }
 
-        // Also request frequent ticks independent of the (very long) LAPIC period while the timer is
-        // armed, so the guest actually advances (each tick does little work); otherwise the period is so
-        // long the guest barely moves.
+        // Ticks are driven by the guest's own TSC_DEADLINE (MSR 0x6E0): when the host TSC reaches the
+        // armed deadline, deliver a LAPIC tick (interrupt-window, vector 0xEC). Linux re-arms 0x6E0 from
+        // lapic_next_deadline after each tick, giving a real 100 Hz-ish tick stream tied to guest time.
+        // (A separate 'tick every 500 exits' rule was removed: it caused a reason-7 interrupt-window
+        // exit storm - 469/562 samples - that starved real guest execution.)
         {
-            let lb = region_va + EptScratch::LAPIC;
-            let lvt = unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) };
-            if (lvt & 0xff) != 0 && n % 500 == 0 { want_tick = true; }
-            // IA32_TSC_DEADLINE emulation: when the guest arms MSR 0x6E0 and the host TSC reaches it,
-            // request a tick (delivered via interrupt-window as LOCAL_TIMER_VECTOR 0xEC). Linux re-arms
-            // 0x6E0 from its lapic_next_deadline handler after each tick.
             if tsc_deadline != 0 && read_tsc() >= tsc_deadline {
                 want_tick = true;
                 tsc_deadline = 0;
             }
+            // Host-TSC-driven ~1 kHz tick while the clockevent is up: guarantees a steady tick stream
+            // (guest jiffies advance ~1:1 with wall) regardless of how sparsely the guest re-arms 0x6E0.
+            if timer_ready {
+                let now = read_tsc();
+                if now.wrapping_sub(last_host_tick) >= HOST_TSC_HZ / 1000 {
+                    last_host_tick = now;
+                    want_tick = true;
+                }
+            }
         }
-        // Interrupt-window exiting: if a LAPIC tick is pending, enable it so we VM-exit at the next
-        // IF=1 / non-blocking guest point and inject the tick there (reliable delivery).
-        if want_tick && !iw_on {
+        // Interrupt-window exiting: if a LAPIC tick or a virtio completion is pending, enable it so we
+        // VM-exit at the next IF=1 / non-blocking guest point and inject there (reliable delivery).
+        if (want_tick || virtio_pending) && !iw_on {
             let pri = vcpu.sys_mut().vmread(slot, 0x4002);
             vcpu.sys_mut().vmwrite(slot, 0x4002, pri | (1u64 << 2));
             iw_on = true;
@@ -397,19 +413,42 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         if n == 0 { libeasyrt::log(0xDE01); }
         if n % 1000 == 0 { libeasyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
+        if r16 == 52 {
+            // VMX preemption-timer exit. It fires regularly even after the guest switches clocksource to
+            // tsc (when it stops re-arming MSR 0x6E0). Use it as the tick source: request a LAPIC tick so
+            // the guest keeps getting timer interrupts (need_resched etc.). Re-arm the preemption timer so
+            // it keeps firing (it's one-shot and stays expired otherwise).
+            // Only tick once Linux has armed the TSC-deadline timer (clockevent handler registered); a
+            // tick before that is reported as 'Spurious LAPIC timer interrupt' and shuts the timer down.
+            if timer_ready {
+                let lb = region_va + EptScratch::LAPIC;
+                let lvt_vec = (unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) } & 0xff) as u64;
+                let vec = if lvt_vec != 0 { lvt_vec } else { 0xEC };
+                // Direct VM-entry external-interrupt injection (event_handler is registered after the
+                // guest arms 0x6E0, so this is accepted, not spurious). Avoids an extra interrupt-window
+                // exit per tick, roughly halving the per-tick VM-exit cost.
+                vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+            }
+            vcpu.sys_mut().vmwrite(slot, 0x482E, 0x800);
+        }
         if r16 == 7 && iw_on {
-            // Interrupt-window exit: the guest is at an IF=1, non-blocking point. Deliver the pending
-            // LAPIC tick now (0x4016 is 0 from the clear above; set the vector) and disable the window.
+            // Interrupt-window exit: the guest is at an IF=1, non-blocking point. Deliver a pending
+            // virtio-blk completion first (if any), else the LAPIC tick; 0x4016 is 0 from the clear above.
             let lb = region_va + EptScratch::LAPIC;
-            let lvt_vec = (unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) } & 0xff) as u64;
-            // LOCAL_TIMER_VECTOR (0xEC) is the timer vector; use LVT if set else 0xEC (TSC-deadline mode
-            // leaves LVT vector bits as configured but be safe).
-            let vec = if lvt_vec != 0 { lvt_vec } else { 0xEC };
+            let vec = if virtio_pending {
+                let v = virtio_vec;
+                virtio_pending = false;
+                unsafe { (*blk).ack_interrupt(); }
+                v
+            } else {
+                let lvt_vec = (unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) } & 0xff) as u64;
+                want_tick = false;
+                if lvt_vec != 0 { lvt_vec } else { 0xEC }
+            };
             vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
             let pri = vcpu.sys_mut().vmread(slot, 0x4002);
             vcpu.sys_mut().vmwrite(slot, 0x4002, pri & !(1u64 << 2));
             iw_on = false;
-            want_tick = false;
             n += 1;
             continue;
         }
@@ -463,7 +502,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 libeasyrt::log(0xC705u64 | (((cr2 >> 16) & 0xffff) << 16));
             }
             n += 1;
-            if n >= 4_000_000 { break; }
+            if n >= 400_000_000 { break; }
             continue;
         }
         if r16 == 2 {
@@ -579,7 +618,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             c.advance_rip(2);
             tsc = c.tsc;
             n += 1;
-            if n >= 4_000_000 { break; }
+            if n >= 400_000_000 { break; }
             continue;
         }
         if r16 == 12 && n < 64 { libeasyrt::log(0xDE02 | (12u64 << 16)); }
@@ -608,7 +647,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             }
             vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
             n += 1;
-            if n >= 4_000_000 { break; }
+            if n >= 400_000_000 { break; }
             continue;
         }
 
@@ -655,7 +694,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 c.set_gpr(0, 0);
                 c.advance_rip(3);
             }
-            if n >= 4_000_000 { break; }
+            if n >= 400_000_000 { break; }
             continue;
         }
 
@@ -689,7 +728,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 0xc000_0100 => vcpu.sys_mut().vmwrite(slot, 0x680e, *data), // FS_BASE
                 0xc000_0101 => vcpu.sys_mut().vmwrite(slot, 0x6810, *data), // GS_BASE
                 0xc000_0102 => { let _ = data; } // KERNEL_GS_BASE: shadow (kernel owns)
-                0x6e0 => { tsc_deadline = *data; } // IA32_TSC_DEADLINE: emulate (see loop-top tick)
+                0x6e0 => { tsc_deadline = *data; timer_ready = true; } // IA32_TSC_DEADLINE: emulate
                 _ => {}
             }
         }
@@ -708,7 +747,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             Outcome::Shutdown | Outcome::Error => break,
             Outcome::Continue => {}
         }
-        if n >= 4_000_000 { break; }
+        if n >= 400_000_000 { break; }
     }
     libeasyrt::log(0xDE0B | (((n.min(0xffff)) as u64) << 16));
 }
