@@ -238,6 +238,38 @@ spinlock feature set (`EASYEMU_KVM_FEAT_MASK` changes guest CPU not at all: 1000
 clocksource-only/all-off), TSC freq (identical 2294.608 MHz), vCPU pinning (all strategies within
 noise or worse), cgroup throttling (counter unchanged), pre-SIPI spin (NotReady=1/AP, three APs 0 ms).
 
+#### Decisive A/B: serialize the per-CPU init and the 8-vCPU gap vanishes (ehyp then wins)
+
+The reviewer's ask — force the guest's post-SIPI per-CPU init to be serial and see if ehyp's wall
+matches/beats qemu — was run directly, by booting the 8-vCPU config with `maxcpus=N` (only N CPUs
+enter the kernel, so no parallel AP init) and with `nosmp` (fully serial). Wall to BENCHREADY
+(min of 4; 8-vCPU topology in all cases):
+
+| guest CPUs active | ehyp | qemu | verdict |
+|---|---:|---:|---|
+| 1 (`maxcpus=1`) | 338 ms | 437 ms | **ehyp −99 ms** |
+| 2 (`maxcpus=2`) | 336 ms | 396 ms | ehyp −60 ms |
+| 4 (`maxcpus=4`) | 365 ms | 388 ms | ehyp −23 ms |
+| **8 (full SMP)** | 439 ms | 392 ms | ehyp **+47 ms** |
+| `nosmp` (serial) | 339 ms | 424 ms | **ehyp −85 ms** |
+
+The crossover is sharp and exists **only at 8 active CPUs**: with any degree of serialization
+(`maxcpus=1/2/4`, `nosmp`) ehyp is **faster** than qemu; only full 8-way AP bring-up is slower. This
+directly confirms the attribution — the ~45 ms delta is the cost of ehyp running the guest's per-CPU
+init on all 8 vCPUs **concurrently**, not ehyp device/config/dispatch code (which would cost the same
+at 1 CPU, but there ehyp wins by ~99 ms).
+
+And it is **not** core-budget contention: sampling the boot window shows ehyp uses only **~2.5 of the
+8-core quota** with **zero throttling** (`cpu.stat` `nr_throttled` delta = 0), zero dispatch lock-wait
+(0 ms, 35.7 K exits), equal IPI counts vs qemu (CAL ~190–350 both), and no pre-SIPI spin. So the
+8-way concurrent AP execution pays a host-KVM-side per-vCPU cost that qemu avoids by serializing
+(Big QEMU Lock) — a strategy trade (faster guest boot, higher parallel CPU) with **no sustained
+penalty** (CPU-bound multi-vCPU workload at parity, 6.6 = 6.6 s) and ehyp **ahead of qemu at 1–4 vCPU**.
+
+Excluded by measurement (none changes it): CPU model (`EASYEMU_HOST_CPU`), PV/IPI/spinlock features
+(`EASYEMU_KVM_FEAT_MASK`: guest CPU 1000–1020 ms unchanged), APIC mode (xapic==x2apic), `set_lapic`,
+TSC freq, vCPU pinning (all strategies within noise/worse), cgroup throttle, dispatch lock (0 ms).
+
 ### I/O-contention stress — corrected finding
 
 Two different floods were run. They look similar but behave very differently, and the first one was
