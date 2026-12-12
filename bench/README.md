@@ -66,6 +66,43 @@ Measured (20 runs each, clean pod):
 freebsd/linux/netbsd/openbsd/dragonfly/illumos all `uname -a` CONNECTED, solaris boots to
 `console login:`, **all disks md5 UNCHANGED_OK** — zero behavioural change.
 
+## Multi-vCPU scaling (and the one real killer)
+
+### Cold start vs vCPU count (ms, host wall, 512 MiB)
+
+| vCPUs | ehyp | qemu | firecracker |
+|------:|-----:|-----:|------------:|
+| 1 | 422 | 440 | 327 |
+| 2 | 360 | 383 | 356 |
+| 4 | **434** | 378 | 294 |
+| 8 | **467** | 394 | 295 |
+
+Cold start is fine up to 2 vCPUs; at 4–8 ehyp starts to trail (the kernel does per-CPU init in
+parallel, so all VMMs get *faster* with more cores — except ehyp stops improving, a first hint of
+contention).
+
+### I/O-contention stress — the real problem
+
+An initramfs that spawns `ncpu` workers all writing to COM1 concurrently (one PIO exit per byte)
+through the shared device model. Metric: wall time to drain the flood.
+
+| vCPUs | ehyp | qemu | firecracker |
+|------:|-----:|-----:|------------:|
+| 1 | 26 ms | 316 ms | 241 ms |
+| 2 | 26 ms | 413 ms | 318 ms |
+| 4 | **>40 s (hangs)** | 1.65 s | 1.18 s |
+
+**This is a genuine architectural defect, not noise.** With ≥4 vCPUs doing sustained PIO, ehyp's
+throughput collapses by ~30× and the run effectively livelocks (the serial flood stops advancing),
+while qemu and Firecracker just slow down gracefully. Root cause: **every vCPU takes the single
+`Mutex<Devices>` twice per exit** (once to service the exit, once to drive IRQ lines) — and
+`std::sync::Mutex` is unfair, so under sustained 4-way contention the vCPUs convoy/starve each other.
+Single-vCPU guests (all 7 OS we test) never hit it, which is why it went unnoticed.
+
+Fix (planned, larger refactor): split the device lock — a dedicated `Arc<Mutex<Uart>>`/serial sink
+locked on its own for the COM1 hot path, separate locks for virtio/fw_cfg/etc., and drive IRQ lines
+from one designated thread rather than every vCPU. Validate against an SMP guest.
+
 ## Snapshot restore (memory snapshot → guest live again)
 
 Method (`bench/bench_snapshot.py`): boot a guest that prints `BENCHREADY` then `TICK <n>` every
