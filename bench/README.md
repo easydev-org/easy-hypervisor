@@ -105,6 +105,20 @@ ehyp is **faster than qemu at 1–2 vCPUs** and level at 4; it **trails qemu at 
 brought 1-vCPU to 352 and 4-vCPU to 356.) Firecracker stays ahead across the board (its 8-vCPU
 cold-start ≈ 1-vCPU — near-zero per-vCPU bring-up cost).
 
+#### 8-vCPU gap: investigated, it is exit-bound (not AP setup)
+
+The initial hypothesis was serial per-AP vCPU setup before boot: `spawn_ap_vcpus` measured
+**51 ms** at 8 vCPU, 47 ms of it the per-AP CPUID/TSC/XSAVE/LAPIC/MSR state programming done in the
+main thread. Moving that setup into the spawned AP threads (parallel, overlapped with BSP boot) cut
+the spawn loop to **3 ms** — but the 8-vCPU end-to-end cold start did **not** move (449 → 444 ms).
+Phase timing explains why: phase timing showed `pre_ap`→`post_ap`→`bsp_loop_start` all at **≤9 ms** at
+8 vCPU, i.e. the AP setup was already overlapped and never on the critical path. The 8-vCPU gap is
+the same story as the serial flood: guest-internal boot is at parity (0.173 s vs qemu 0.167 s) and the
+extra host wall is **KVM-exit handling during SMP bring-up** (SIPI/IPI/timer exits), i.e. the
+per-`KVM_RUN` floor again. The parallel-AP refactor is kept (it removes serial setup and is
+correctness-neutral: 8 CPUs brought up, 191 tests, 7-OS sweep unchanged) but it is not the lever for
+this number.
+
 ### I/O-contention stress — corrected finding
 
 Two different floods were run. They look similar but behave very differently, and the first one was
