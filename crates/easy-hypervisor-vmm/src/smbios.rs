@@ -61,7 +61,7 @@ pub fn build_table() -> Vec<u8> {
     // Type 0: BIOS Information
     {
         let mut s = StrBuf::new();
-        let vendor = s.add("EASYEMU");
+        let vendor = s.add("EASY-HYPERVISOR");
         let ver = s.add("1.0.0");
         // Type 0 fields (SMBIOS 2.4+): 0x04 Vendor, 0x05 Version, 0x06-0x07 StartingAddrSeg,
         // 0x08 ReleaseDate, 0x09 ROMSize, 0x0A-0x11 Characteristics (u64), ...
@@ -79,8 +79,8 @@ pub fn build_table() -> Vec<u8> {
     // Type 1: System Information
     {
         let mut s = StrBuf::new();
-        let mfr = s.add("EASYEMU");
-        let prod = s.add("EasyEmu Virtual Machine");
+        let mfr = s.add("EASY-HYPERVISOR");
+        let prod = s.add("Easy Hypervisor Virtual Machine");
         let ver = s.add("1.0");
         let sn = s.add("0000-0000");
         let mut f = vec![0u8; 0x1B - 4]; // len 0x1B
@@ -97,8 +97,8 @@ pub fn build_table() -> Vec<u8> {
     // Type 2: Baseboard Information
     {
         let mut s = StrBuf::new();
-        let mfr = s.add("EASYEMU");
-        let prod = s.add("EasyEmu");
+        let mfr = s.add("EASY-HYPERVISOR");
+        let prod = s.add("Easy Hypervisor");
         let ver = s.add("1.0");
         let mut f = vec![0u8; 8];
         f[0x04 - 4] = mfr;
@@ -113,7 +113,7 @@ pub fn build_table() -> Vec<u8> {
     // Type 3: System Enclosure / Chassis
     {
         let mut s = StrBuf::new();
-        let mfr = s.add("EASYEMU");
+        let mfr = s.add("EASY-HYPERVISOR");
         let mut f = vec![0u8; 0x15 - 4];
         f[0x04 - 4] = mfr; // Manufacturer
         f[0x05 - 4] = 0x03; // Type: desktop

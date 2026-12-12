@@ -104,7 +104,7 @@ pub(crate) fn apply_cpu_model_n(
             // not actually enable it. MEASURED: every early rc binary (kenv, sysctl, dumpon) exited on
             // signal 4 with the host's 0xf; qemu with the masked 0x7 boots to login on the same disk.
             0xd if e.index == 1 => {
-                if std::env::var_os("EASYEMU_RAW_XSAVE").is_none() {
+                if std::env::var_os("EASY_HYPERVISOR_RAW_XSAVE").is_none() {
                     e.eax &= !(1 << 3); // clear XSAVES
                 }
             }
@@ -114,10 +114,10 @@ pub(crate) fn apply_cpu_model_n(
             // KVM_CAP_PMU/enable_pmu), so EVERY RDPMC is a VM exit that we do not handle -> the vCPU
             // re-runs the same RDPMC forever (kvm_exit trace: reason RDPMC rip 0x...74c6cb repeated),
             // which is the real 'waiting for root device' spin. Zeroing arch-perfmon makes XNU use its
-            // TSC/HPET clocksource path instead (as qemu does without a PMU). EASYEMU_RAW_PMU keeps the
+            // TSC/HPET clocksource path instead (as qemu does without a PMU). EASY_HYPERVISOR_RAW_PMU keeps the
             // host value for A/B.
             0xa if e.index == 0 => {
-                if std::env::var_os("EASYEMU_RAW_PMU").is_none() {
+                if std::env::var_os("EASY_HYPERVISOR_RAW_PMU").is_none() {
                     e.eax = 0;
                     e.ebx = 0;
                     e.ecx = 0;
@@ -129,7 +129,7 @@ pub(crate) fn apply_cpu_model_n(
             // backs, so a UEFI app (e.g. NetBSD's bootx64.efi) that enables those in XCR0 and then runs
             // XSAVE/XRSTOR faults #UD. Clamp to exactly x87|SSE|AVX (bits 0,1,2), matching XCR0=0x7.
             0xd if e.index == 0 => {
-                if std::env::var_os("EASYEMU_RAW_XSAVE").is_none() {
+                if std::env::var_os("EASY_HYPERVISOR_RAW_XSAVE").is_none() {
                     e.eax &= 0x7; // supported XCR0 low: x87|SSE|AVX only
                     e.edx = 0;    // high XCR0 bits (incl. AVX-512) unsupported
                 }
@@ -152,10 +152,10 @@ pub(crate) fn apply_cpu_model_n(
                 e.ebx = 0x0000_0800 | ((ncpus.max(1) & 0xff) << 16) | ((apic_id & 0xff) << 24);
                 // ECX: Skylake-Client set, AND'd with KVM's, plus OSXSAVE + (gated) TSC_DEADLINE.
                 let mut model_ecx: u32 = 0x7ffa_3203 & !(if tsc_deadline { 0 } else { 1 << 24 });
-                // DIAG: EASYEMU_NO_AVX2 also clears AVX(28)/FMA(12)/F16C(29)/XSAVE(26)/OSXSAVE(27)
+                // DIAG: EASY_HYPERVISOR_NO_AVX2 also clears AVX(28)/FMA(12)/F16C(29)/XSAVE(26)/OSXSAVE(27)
                 // to drop the guest to an SSE2 baseline, testing whether the early-rc SIGILLs are
                 // AVX/YMM-state related (KVM XCR0/leaf-0xD mismatch under our Skylake model).
-                if std::env::var_os("EASYEMU_NO_AVX2").is_some() {
+                if std::env::var_os("EASY_HYPERVISOR_NO_AVX2").is_some() {
                     model_ecx &= !((1 << 28) | (1 << 12) | (1 << 29) | (1 << 26) | (1 << 27));
                 }
                 e.ecx = (e.ecx & model_ecx) | (1 << 31) /* hypervisor present */;
@@ -231,23 +231,23 @@ pub(crate) fn apply_cpu_model_n(
                     continue;
                 }
                 if e.index == 0 {
-                    // EBX: Skylake-Client v4 (no HLE/RTM), AND'd with KVM's. DIAG: EASYEMU_NO_AVX2
+                    // EBX: Skylake-Client v4 (no HLE/RTM), AND'd with KVM's. DIAG: EASY_HYPERVISOR_NO_AVX2
                     // also clears AVX2(bit5)/BMI1(bit3)/BMI2(bit8) to test whether the guest's SIGILL
                     // in early rc binaries (kenv, dumpon) is due to an AVX2/BMI instruction faulting.
                     let mut mask = 0x001c_07a9u32;
-                    if std::env::var_os("EASYEMU_NO_AVX2").is_some() {
+                    if std::env::var_os("EASY_HYPERVISOR_NO_AVX2").is_some() {
                         mask &= !((1 << 5) | (1 << 3) | (1 << 8));
                     }
-                    // DIAG: EASYEMU_NO_FSGSBASE clears FSGSBASE (bit0) — FreeBSD libc may use
+                    // DIAG: EASY_HYPERVISOR_NO_FSGSBASE clears FSGSBASE (bit0) — FreeBSD libc may use
                     // RDFSBASE/WRFSBASE for TLS; if the vCPU advertises it but KVM can't execute it,
                     // every dynamic binary faults with SIGILL.
-                    if std::env::var_os("EASYEMU_NO_FSGSBASE").is_some() {
+                    if std::env::var_os("EASY_HYPERVISOR_NO_FSGSBASE").is_some() {
                         mask &= !(1 << 0);
                     }
-                    // DIAG: EASYEMU_SAFE_CPU drops leaf7 EBX to 0 (no BMI/AVX2/SMEP/SMAP/INVPCID/
+                    // DIAG: EASY_HYPERVISOR_SAFE_CPU drops leaf7 EBX to 0 (no BMI/AVX2/SMEP/SMAP/INVPCID/
                     // RDSEED/ADX/FSGSBASE) to reach a baseline where a SIGILLing rc binary can be
                     // bisected against.
-                    if std::env::var_os("EASYEMU_SAFE_CPU").is_some() {
+                    if std::env::var_os("EASY_HYPERVISOR_SAFE_CPU").is_some() {
                         mask = 0;
                     }
                     e.ebx &= mask;
@@ -297,9 +297,9 @@ pub(crate) fn apply_cpu_model_n(
                 // IPIs via KVM's paravirt MSR instead of the LAPIC ICR. If our MSR plumbing mishandles
                 // that, the AP never sees the IPI ("Watchdog remote CPU 1 read timed out"). Gate it off
                 // to test falling back to the plain ICR path.
-                // DIAGNOSTIC (debug builds only): disable PV IPI with EASYEMU_NO_PV_IPI.
+                // DIAGNOSTIC (debug builds only): disable PV IPI with EASY_HYPERVISOR_NO_PV_IPI.
                 #[cfg(debug_assertions)]
-                let no_pv_ipi = std::env::var("EASYEMU_NO_PV_IPI").is_ok();
+                let no_pv_ipi = std::env::var("EASY_HYPERVISOR_NO_PV_IPI").is_ok();
                 #[cfg(not(debug_assertions))]
                 let no_pv_ipi = false;
                 if no_pv_ipi {

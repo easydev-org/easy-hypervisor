@@ -300,7 +300,7 @@ pub struct EasyosVm {
 }
 
 impl EasyosVm {
-    /// Wrap the easyos guest-RAM region as a standard `vm_memory::GuestMemoryMmap` so easyemu's
+    /// Wrap the easyos guest-RAM region as a standard `vm_memory::GuestMemoryMmap` so easy-hypervisor's
     /// device model (virtio rings, UART, PIT — all written against `GuestMemoryMmap`) runs on easyos
     /// **unchanged**. The region VA from `SYS_REGION_MAP` is already mapped; `MmapRegionBuilder`'s
     /// `with_raw_mmap_pointer` adopts it without another mmap (which easyos does not provide).

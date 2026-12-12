@@ -6,7 +6,7 @@
 //! yields to the runtime until the device's I/O actually completes, then resumes without the
 //! "kick the vCPU out of KVM_RUN" round-trip.
 //!
-//! This module provides that mechanism for easyemu:
+//! This module provides that mechanism for easy-hypervisor:
 //!   * [`PollToken`] — a clonable, awaitable completion handle. The device holds one end (wakes it when
 //!     the I/O finishes, possibly on another thread), the loop awaits the other.
 //!   * [`PollTokenWaiter`] — what the loop polls: `poll_read(cx, buf)` / `poll_write(cx)` return

@@ -47,12 +47,12 @@ pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Ve
         // AML_MIN_FIXED, AML_MAX_FIXED, AML_NON_CACHEABLE, AML_READ_WRITE, 0, min, max, 0, len):
         //   tag(0x87) len u16 LE(=23)  type(=0 memory) flags(=0x0c: min_fixed|max_fixed|pos) type_flags(=0x01 RW)
         //   gran u32 min u32 max u32 trans u32 len u32
-        // The window must NOT overlap RAM. easyemu maps guest RAM as one contiguous low block up to
+        // The window must NOT overlap RAM. easy-hypervisor maps guest RAM as one contiguous low block up to
         // PC_RAM_MAX (0xC0000000); declaring the window from 0x80000000 made firmware/OS advertise BARs
         // down inside RAM, and a guest (macOS) that picks a BAR in 0xC0008000 lands in a hole we neither
         // EPT-map nor service -> EPT_MISCONFIG storm. Start the window at the RAM ceiling. Env-overridable
-        // for A/B (EASYEMU_PCI_WIN_LOW=0x80000000 restores the old value).
-        let win_min: u32 = std::env::var("EASYEMU_PCI_WIN_LOW")
+        // for A/B (EASY_HYPERVISOR_PCI_WIN_LOW=0x80000000 restores the old value).
+        let win_min: u32 = std::env::var("EASY_HYPERVISOR_PCI_WIN_LOW")
             .ok()
             .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
             .unwrap_or(0xC000_0000);
@@ -135,8 +135,8 @@ pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Ve
     body.extend_from_slice(&aml_pci_prt(pci_irqs));
     // LPC/ISA bridge at PCI 0x1F.0 with COM1 nested inside it (qemu q35 does the same). See
     // aml_lpc_with_serial: a bare \_SB.COM1 has no parent I/O window and FreeBSD rejects its _CRS.
-    if std::env::var_os("EASYEMU_NO_COM1").is_none()
-        && std::env::var_os("EASYEMU_TOP_COM1").is_none() {
+    if std::env::var_os("EASY_HYPERVISOR_NO_COM1").is_none()
+        && std::env::var_os("EASY_HYPERVISOR_TOP_COM1").is_none() {
         body.extend_from_slice(&aml_lpc_with_serial());
     }
 
@@ -540,7 +540,7 @@ pub(crate) fn aml_lpc_with_serial() -> Vec<u8> {
 /// to probe ("rtc_cmos 00:04: probe of rtc_cmos failed with error -22") and never sets the system
 /// clock, which stalls Android userspace init. qemu declares this node with _CRS = IO(0x70..0x71) +
 /// IRQ(8); the driver then registers rtc0 and sets the system clock. This is the one ACPI device the
-/// easyemu DSDT was missing relative to qemu q35.
+/// easy-hypervisor DSDT was missing relative to qemu q35.
 pub(crate) fn aml_rtc() -> Vec<u8> {
     let mut body = Vec::new();
     // Name(_HID, "PNP0B00") as a STRING (DeviceID for the CMOS RTC).

@@ -189,16 +189,16 @@ impl VirtioInput {
         match self.cfg_select {
             CFG_ID_NAME => {
                 let name = match self.kind {
-                    InputKind::Keyboard => b"easyemu-keyboard".as_slice(),
-                    InputKind::Tablet => b"easyemu-tablet".as_slice(),
-                    InputKind::Mouse => b"easyemu-mouse".as_slice(),
+                    InputKind::Keyboard => b"easy-hypervisor-keyboard".as_slice(),
+                    InputKind::Tablet => b"easy-hypervisor-tablet".as_slice(),
+                    InputKind::Mouse => b"easy-hypervisor-mouse".as_slice(),
                 };
                 let n = name.len().min(127);
                 u[..n].copy_from_slice(&name[..n]);
                 c[2] = (n + 1) as u8; // size includes NUL
             }
             CFG_ID_SERIAL => {
-                let s = b"easyemu";
+                let s = b"easy-hypervisor";
                 u[..s.len()].copy_from_slice(s);
                 c[2] = (s.len() + 1) as u8;
             }

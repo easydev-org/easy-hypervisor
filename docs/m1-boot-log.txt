@@ -1,7 +1,7 @@
-easyemu M1 — verified boot of the shared microvm-bzImage on a KVM host
+easy-hypervisor M1 — verified boot of the shared microvm-bzImage on a KVM host
 =====================================================================
 
-Command:  easyemu run --config m1.toml   (machine=microvm, kernel=microvm-bzImage,
+Command:  easy-hypervisor run --config m1.toml   (machine=microvm, kernel=microvm-bzImage,
           cmdline="console=ttyS0 earlyprintk=serial nokaslr")
 
 console.log:

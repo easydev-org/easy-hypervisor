@@ -586,9 +586,9 @@ fn build_edid(w: u32, h: u32) -> Vec<u8> {
     e[81] = 148; // max pixel clock / 10 MHz
     e[82] = 0x00;
     e[83] = 0x0A;
-    // Descriptor 3: monitor name "easyemu" (0x5A..0x6C = 84..102).
+    // Descriptor 3: monitor name "easy-hypervisor" (0x5A..0x6C = 84..102).
     e[84..89].copy_from_slice(&[0x00, 0x00, 0x00, 0xFC, 0x00]);
-    let name = b"easyemu 1080p\n";
+    let name = b"easy-hypervisor 1080p\n";
     for (i, b) in name.iter().enumerate() {
         if 89 + i < 102 { e[89 + i] = *b; }
     }

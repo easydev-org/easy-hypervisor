@@ -1,8 +1,8 @@
 # Async rewrite (parallel to `main`)
 
-This branch (`async-rewrite`) of `easydev-org/easy-hypervisor` starts from easyemu's standalone
+This branch (`async-rewrite`) of `easydev-org/easy-hypervisor` starts from easy-hypervisor's standalone
 source and incrementally adopts **OpenVMM's async architecture**. `main` keeps the Cloud Hypervisor
-v56 fork; this branch is the "rewrite easyemu with the modern model" track.
+v56 fork; this branch is the "rewrite easy-hypervisor with the modern model" track.
 
 ## Why OpenVMM's model (verified from its source)
 
@@ -28,11 +28,11 @@ directly from the source:
    returns `Pending` once after a request), so pause/snapshot/stop flip a flag instead of killing a
    thread parked in `KVM_RUN`. A separate signal (`CANCEL_KVM_RUN`) covers the parked case.
 
-## What we do here (easyemu-specific constraints)
+## What we do here (easy-hypervisor-specific constraints)
 
-- easyemu is a **single static binary with no async deps and no tokio**. Rather than pull tokio, we
-  implement the same *shape* in `crates/easyemu-vmm/src/exec.rs` (`block_on`, ~100 lines, condvar-park)
-  and `crates/easyemu-vmm/src/cpuio.rs` (`CpuIo` trait + `NeedsYield`).
+- easy-hypervisor is a **single static binary with no async deps and no tokio**. Rather than pull tokio, we
+  implement the same *shape* in `crates/easy-hypervisor-vmm/src/exec.rs` (`block_on`, ~100 lines, condvar-park)
+  and `crates/easy-hypervisor-vmm/src/cpuio.rs` (`CpuIo` trait + `NeedsYield`).
 - **KVM_RUN stays blocking** (it is an ioctl). Async's value here is the IO boundary and cooperative
   control, not merging vCPU threads — OpenVMM also runs one thread per VP.
 

@@ -1,6 +1,6 @@
 //! The asynchronous device-I/O boundary between a vCPU run loop and the platform device set.
 //!
-//! This is the easyemu equivalent of OpenVMM's `virt::io::CpuIo` trait. The design points, taken from
+//! This is the easy-hypervisor equivalent of OpenVMM's `virt::io::CpuIo` trait. The design points, taken from
 //! OpenVMM and explained in `docs/async-rewrite.md`:
 //!
 //! * MMIO/PIO transfers are returned as `Future`s, so a device that must do real work (an io_uring

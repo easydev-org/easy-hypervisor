@@ -1,6 +1,6 @@
 # microvm direct-kernel boot: verified configs (Linux / FreeBSD / NetBSD)
 
-These three configs **boot to `login:` on real KVM** with easyemu (verified 2026-12-11 on
+These three configs **boot to `login:` on real KVM** with easy-hypervisor (verified 2026-12-11 on
 `kerneldev-ubuntu`, Xeon + /dev/kvm). They are the reference the easyos `hv_easyos` backend must
 reproduce: same guest kernels, same machine shape, same cmdlines.
 
@@ -40,15 +40,15 @@ NetBSD  -> NetBSD/amd64 (easyvm-netbsd) (console)    /   login:
 crane manifest ghcr.io/easydev-org/easyvm-microvm:microvm-bzImage   # get layer digest
 crane blob   ghcr.io/easydev-org/easyvm-microvm@sha256:...  > microvm-bzImage
 # ...same for the disk/rootfs layers (zstd -d) and the BSD kernels...
-easyemu run --config examples/microvm/linux.toml   # -> login:
-easyemu run --config examples/microvm/fbsd.toml     # -> login:
-easyemu run --config examples/microvm/nbsd.toml     # -> login:
+easy-hypervisor run --config examples/microvm/linux.toml   # -> login:
+easy-hypervisor run --config examples/microvm/fbsd.toml     # -> login:
+easy-hypervisor run --config examples/microvm/nbsd.toml     # -> login:
 ```
 
 ## Why this is the target for the easyos port
 
 This is the exact surface the `feat/easyos` branch's `hv_easyos` backend must drive on the easyos
-microkernel: `SYS_VCPU_*` for the CPU, and easyemu's device model (virtio-mmio blk, uart, PIT,
+microkernel: `SYS_VCPU_*` for the CPU, and easy-hypervisor's device model (virtio-mmio blk, uart, PIT,
 ioapic) for the rest. The remaining gap is the device model's dependence on Linux mmap-backed
 `GuestMemoryMmap` (see the branch notes) — the CPU/VMCS/EPT path and the `VcpuSetup`/`GuestMem`
 seams are already in place.

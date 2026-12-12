@@ -13,7 +13,7 @@ ESP_START=$OLD_SECTORS                # ESP appended after the old disk
 ESP_SECTORS=$((256*1024*1024/512))    # 256 MiB ESP (FAT32 comfortable)
 TOTAL_SECTORS=$((ESP_START+ESP_SECTORS))
 
-pkill -9 easyemu 2>/dev/null || true
+pkill -9 easy-hypervisor 2>/dev/null || true
 
 # --- ESP image (256 MiB FAT32) ---
 rm -f "$ESP_IMG"

@@ -42,7 +42,7 @@ mod tests {
     fn tempfile_file() -> Box<dyn crate::disk::Disk> {
         // 1 MiB sparse temp file standing in for a disk.
         let mut path = std::env::temp_dir();
-        path.push(format!("easyemu-vpblk-test-{}", std::process::id()));
+        path.push(format!("easy-hypervisor-vpblk-test-{}", std::process::id()));
         let f = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -64,7 +64,7 @@ mod msix_e2e {
 
     fn tmp_disk() -> Box<dyn crate::disk::Disk> {
         let mut path = std::env::temp_dir();
-        path.push(format!("easyemu-vpblk-e2e-{}", std::process::id()));
+        path.push(format!("easy-hypervisor-vpblk-e2e-{}", std::process::id()));
         let f = std::fs::OpenOptions::new()
             .create(true).read(true).write(true).truncate(true).open(&path).unwrap();
         // 4 KiB disk so a 512-byte read is valid.

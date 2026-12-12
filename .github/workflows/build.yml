@@ -1,7 +1,7 @@
 name: build
 
 # x86_64 Linux, one platform, ONE static binary. The point of this workflow is the artifact:
-# dist/easyemu is a static-pie ELF with zero shared-library dependencies, so it runs on any x86_64
+# dist/ehyp is a static-pie ELF with zero shared-library dependencies, so it runs on any x86_64
 # Linux with /dev/kvm — see scripts/build-static.sh and the "It is one static binary" README section.
 #
 # No matrix: we build exactly x86_64-unknown-linux-musl, because that is the only target the project
@@ -60,14 +60,14 @@ jobs:
         # non-portable; fail loudly instead.
         run: |
           set -eu
-          file dist/easyemu
-          if readelf -d dist/easyemu | grep -q NEEDED; then
-            echo "ERROR: dist/easyemu has shared-library dependencies:" >&2
-            readelf -d dist/easyemu | grep NEEDED >&2
+          file dist/ehyp
+          if readelf -d dist/ehyp | grep -q NEEDED; then
+            echo "ERROR: dist/ehyp has shared-library dependencies:" >&2
+            readelf -d dist/ehyp | grep NEEDED >&2
             exit 1
           fi
           echo "no shared-library dependencies"
-          dist/easyemu --help || true
+          dist/ehyp --help || true
 
       - name: name the artifact
         id: name
@@ -75,13 +75,13 @@ jobs:
           set -eu
           ver="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)"/\1/')"
           ref="${GITHUB_REF_NAME:-local}"
-          echo "file=easyemu-${ver}-x86_64-linux-${ref}" >> "$GITHUB_OUTPUT"
+          echo "file=easy-hypervisor-${ver}-x86_64-linux-${ref}" >> "$GITHUB_OUTPUT"
 
       - name: upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.name.outputs.file }}
-          path: dist/easyemu
+          path: dist/ehyp
           if-no-files-found: error
           retention-days: 30
 
@@ -89,5 +89,5 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/easyemu
+          files: dist/ehyp
           fail_on_unmatched_files: true

@@ -1,6 +1,6 @@
 //! Hypervisor abstraction (the OpenVMM `virt` crate shape).
 //!
-//! easyemu today runs on KVM only, but the architecture must not *require* KVM: the goal is that a
+//! easy-hypervisor today runs on KVM only, but the architecture must not *require* KVM: the goal is that a
 //! different VMX backend — Microsoft Hypervisor (mshv), WHPX, a bare-metal VMX driver, or an
 //! easyos-style `SYS_VCPU_*` capability backend — can be dropped in later **without touching the
 //! vCPU loop, the device model, or `CpuIo`**.

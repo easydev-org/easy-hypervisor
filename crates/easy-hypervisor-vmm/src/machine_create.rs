@@ -193,7 +193,7 @@ impl MicroVm {
                 let entry = match loaded.pvh_boot_cap {
                 linux_loader::loader::elf::PvhBootCapability::PvhEntryPresent(addr) => addr.0,
                 other => return Err(VmmError::Load(format!(
-                    "ELF kernel has no PVH entry point ({other}); easyemu requires PVH for ELF kernels"))),
+                    "ELF kernel has no PVH entry point ({other}); easy-hypervisor requires PVH for ELF kernels"))),
             };
                 tracing::info!(
                     pvh_entry = format!("{:#x}", entry),

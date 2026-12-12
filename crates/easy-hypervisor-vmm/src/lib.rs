@@ -139,7 +139,7 @@ const VIRTIO_NET_ADDR: u64 = VIRTIO_MMIO_BASE + 1 * VIRTIO_MMIO_LEN;
 const VIRTIO_NET_GSI: u32 = VIRTIO_IRQ_BASE + 1;
 // Slot 2: virtio-gpu.
 const VIRTIO_GPU_ADDR: u64 = VIRTIO_MMIO_BASE + 2 * VIRTIO_MMIO_LEN;
-// Slots 3/4: virtio-input keyboard + tablet (only when EASYEMU_INPUT + display).
+// Slots 3/4: virtio-input keyboard + tablet (only when EASY_HYPERVISOR_INPUT + display).
 const VIRTIO_INPUT_KBD_ADDR: u64 = VIRTIO_MMIO_BASE + 3 * VIRTIO_MMIO_LEN;
 const VIRTIO_INPUT_TAB_ADDR: u64 = VIRTIO_MMIO_BASE + 4 * VIRTIO_MMIO_LEN;
 // Slot 5: virtio-balloon (only when machine.balloon).
@@ -221,7 +221,7 @@ pub enum ExitAction {
 
 
 /// Read a DIAGNOSTIC env switch. These are escape hatches used only while debugging a specific guest
-/// on a specific host (e.g. EASYEMU_NO_X2APIC, EASYEMU_NO_TSD) to A/B one hypothesis at a time. They
+/// on a specific host (e.g. EASY_HYPERVISOR_NO_X2APIC, EASY_HYPERVISOR_NO_TSD) to A/B one hypothesis at a time. They
 /// are honoured ONLY in debug builds: a release binary ignores them, so production behaviour is fixed
 /// and cannot be silently altered by a stray environment variable (Cloud Hypervisor / Firecracker have
 /// no such runtime behaviour switches either). A real feature is a Config field or a compile feature.
@@ -244,7 +244,7 @@ fn dbg_env(name: &str) -> bool {
 static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set by `request_vm_stop()`: stops the CURRENT VM only, WITHOUT marking the whole process as shutting
 /// down. The daemon uses this for its `stop` command (tear down the guest, keep serving); SIGTERM uses
-/// `SHUTDOWN` instead, which also ends `easyemu serve`'s loop.
+/// `SHUTDOWN` instead, which also ends `easy-hypervisor serve`'s loop.
 static VM_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set by `pause_vm()`; the run loop stops entering KVM_RUN and spin-holds (sleeping) until cleared.
 /// Snapshot, and the daemon's pause, use this: the vCPU must be OUTSIDE KVM_RUN so its full state can be
@@ -351,7 +351,7 @@ enum KernelFormat {
     /// Multiboot v1 (Unikraft etc.): 32-bit protected mode, %eax=0x2BADB002, %ebx=&multiboot_info.
     Multiboot,
     /// UEFI: the vCPU is entered at the x86 reset vector and runs OVMF (the `pc` machine). No kernel
-    /// is loaded by easyemu - the firmware finds and boots the disk.
+    /// is loaded by easy-hypervisor - the firmware finds and boots the disk.
     Uefi,
 }
 
@@ -507,7 +507,7 @@ fn setup_irqchip(
                 .map_err(|e| VmmError::Kvm(e.to_string()))?;
         }
         // = MODERN x2APIC ONLY: no legacy xAPIC/MMIO path =============================
-        // easyemu targets only the modern interrupt model. Enable KVM's x2APIC API with 32-bit
+        // easy-hypervisor targets only the modern interrupt model. Enable KVM's x2APIC API with 32-bit
         // IDs so the guest's `x2apic enabled` mode is fully supported, and pin the max APIC id
         // to our single vCPU (id 0) so CPUID, MADT and the vCPUs all agree.
         {
@@ -515,7 +515,7 @@ fn setup_irqchip(
             cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
             // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
             cap.args[0] = 0b11;
-            if dbg_env("EASYEMU_NO_X2APIC") {
+            if dbg_env("EASY_HYPERVISOR_NO_X2APIC") {
                 tracing::warn!("KVM_CAP_X2APIC_API SKIPPED (exp)");
             } else {
                 match vm.enable_cap(&cap) {
@@ -543,7 +543,7 @@ fn setup_irqchip(
             // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
             // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
             if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0
-                && std::env::var_os("EASYEMU_NO_TSD").is_none()
+                && std::env::var_os("EASY_HYPERVISOR_NO_TSD").is_none()
             {
                 tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
                 TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -625,7 +625,7 @@ fn setup_irqchip(
             for (slot, ent) in routing.as_mut_slice().iter_mut().zip(entries.iter()) {
                 *slot = *ent;
             }
-            if dbg_env("EASYEMU_NO_SPLIT_ROUTING") {
+            if dbg_env("EASY_HYPERVISOR_NO_SPLIT_ROUTING") {
                 tracing::info!("split gsi routing SKIPPED (exp)");
             } else {
                 vm.set_gsi_routing(&routing)
@@ -796,7 +796,7 @@ pub fn request_stop() {
 }
 
 /// Ask the running VM to stop WITHOUT stopping the daemon process. Used by the daemon `stop` command:
-/// the current guest is torn down (destructors flush the overlay) but `easyemu serve` keeps accepting
+/// the current guest is torn down (destructors flush the overlay) but `easy-hypervisor serve` keeps accepting
 /// requests, so the slot returns to `not_started` and a later `launch` can start a new guest.
 pub fn request_vm_stop() {
     VM_STOP.store(true, std::sync::atomic::Ordering::SeqCst);

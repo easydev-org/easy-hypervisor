@@ -1,4 +1,4 @@
-# easyemu on the sandbox pod — rebuild + regression log (2026-12-10)
+# easy-hypervisor on the sandbox pod — rebuild + regression log (2026-12-10)
 
 ## Environment change (unprivileged)
 
@@ -20,7 +20,7 @@ from `/root/repos/easysandbox-macos/xcode/support`, mac15 disk re-pulled from gh
 
 ## Boot regression on the rebuilt environment (evidence: /disks/evidence-*.log)
 
-Each booted with `easyemu run --config` at **vcpus=1** (KVM, OVMF). Success = console login marker.
+Each booted with `easy-hypervisor run --config` at **vcpus=1** (KVM, OVMF). Success = console login marker.
 
 | system | marker | evidence log |
 |---|---|---|
@@ -63,7 +63,7 @@ Additional boot-verified this session: **MX Linux** (`mx login:`, evidence-mx-lo
 ## FIX for systemd-boot freeze (verified: NixOS, EndeavourOS now boot)
 
 The freeze was the systemd-boot **countdown** waiting on a UEFI firmware timer event; the vCPU
-HLT-parks ~1s before timeout and is never woken. Fix (disk edit, no easyemu change): set `timeout 0`
+HLT-parks ~1s before timeout and is never woken. Fix (disk edit, no easy-hypervisor change): set `timeout 0`
 in the ESP's `/loader/loader.conf` so it boots the default entry immediately (no countdown/timer
 wait), and append `console=ttyS0,115200` to the entry's `options` line. Applied via guestfish
 (download/modify/upload). NixOS 26.11 and EndeavourOS 7.1.8 then boot to `login:`.
@@ -82,7 +82,7 @@ Enabled OpenCore serial logging + XNU verbose serial by editing the OpenCore ESP
 true, `Misc/Debug/Target=67`, and NVRAM `boot-args = -v keepsyms=1 serial=1 debug=0x108 ...`. This
 makes both OpenCore and XNU emit to COM1, so the black screen is now a readable serial log.
 
-With **EASYEMU_MADT_XAPIC=1** (MADT type-0, avoids the `percpu: max_cpus_from_firmware` panic) the
+With **EASY_HYPERVISOR_MADT_XAPIC=1** (MADT type-0, avoids the `percpu: max_cpus_from_firmware` panic) the
 default TSC config boots macOS to (evidence-macos-full-acpi.log):
 
 - OpenCore `HANDOFF TO XNU`
@@ -94,7 +94,7 @@ default TSC config boots macOS to (evidence-macos-full-acpi.log):
   "stops at RSDP" gate is now passed).
 
 Remaining gate: after ACPI + kext init the vCPU HLT-parks at ~3% CPU (waiting on a wake — a
-timer/device), not yet reaching `Got boot device` / APFS mount. Not `EASYEMU_NO_TSCLEAF` (that stops
+timer/device), not yet reaching `Got boot device` / APFS mount. Not `EASY_HYPERVISOR_NO_TSCLEAF` (that stops
 earlier at kdp_core). No tracefs on the new pod to trace exits.
 
 ## Windows 10 (rebuilt env) — bootmgr loads then HLT idle
@@ -116,13 +116,13 @@ Waydroid/BlissOS: base images present locally (waydroid repro needs in-guest `wa
 
 ## Windows 10 — precise stall (TPR=0xF0 kernel spin + CMOS Status A loop)
 
-With EASYEMU_STALL + RIPBYTES on the rebuilt env, Windows (vcpus=1 and 2) reaches the kernel
+With EASY_HYPERVISOR_STALL + RIPBYTES on the rebuilt env, Windows (vcpus=1 and 2) reaches the kernel
 (cr3=0x1ad002, rip 0xfffff8xx…) then tight-spins at ONE rip forever (STALL prints the same rip +
 registers every 8s while tsc advances):
   lapic tpr=0xf0 (HIGH_LEVEL, masks all maskable interrupts), iflag=false, irr=[], tscdl=0
 and RIPBYTES concurrently catches the HAL CMOS helper `in 0x71; ret` (index rbx=0x0A = RTC Status A)
 called from the HalpCmosRead region. i.e. the kernel is at HIGH_LEVEL/IF=0 reading CMOS Status A in a
-loop — the previously-documented Windows HAL RTC gate. vcpus=1 vs 2 and EASYEMU_HOST_CPU don't change
+loop — the previously-documented Windows HAL RTC gate. vcpus=1 vs 2 and EASY_HYPERVISOR_HOST_CPU don't change
 it; the checkpoint binary (a89a156) and HEAD behave identically (not a regression). Root cause still
 open; needs kernel-symbol-level RE (no tracefs on the non-priv pod).
 

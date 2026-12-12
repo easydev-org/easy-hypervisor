@@ -2,7 +2,7 @@
 //!
 //! WHY HAND-BUILT, NOT A CRATE: the tables a microvm needs are tiny and their layouts are fixed by
 //! the ACPI spec (RSDP, XSDT, FADT hardware-reduced, MADT, DSDT). Hand-writing the few hundred bytes
-//! is more auditable than bending a general AML builder, and it keeps easyemu's dependency surface
+//! is more auditable than bending a general AML builder, and it keeps easy-hypervisor's dependency surface
 //! small. Each table's checksum is computed so all bytes sum to 0 mod 256 (the classic first bug).
 //!
 //! WHY ACPI AT ALL: the shared `microvm-bzImage` (Firecracker config) has `CONFIG_VIRTIO_MMIO=y` but
@@ -66,7 +66,7 @@ struct X2Apic {
 /// TYPE 0 PROCESSOR LOCAL APIC (8 bytes): ACPI processor id, 8-bit APIC id, flags. macOS's XNU
 /// `max_cpus_from_firmware` (mp_desc.c) only counts type-0 entries; a MADT with only type-9 (x2APIC)
 /// made it see 0 CPUs -> 'percpu: max_cpus_from_firmware not yet initialized' panic and kext load
-/// skipped. Emitted behind EASYEMU_MADT_XAPIC for the macOS experiment.
+/// skipped. Emitted behind EASY_HYPERVISOR_MADT_XAPIC for the macOS experiment.
 #[repr(C, packed)]
 #[derive(Clone, Copy, zerocopy::IntoBytes, zerocopy::Immutable)]
 struct LocalApic {
@@ -137,13 +137,13 @@ pub fn build_with_pci(
         1,
         acpi_tables::madt::LocalInterruptController::Address(0xFEE0_0000),
     );
-    let madt_xapic = std::env::var_os("EASYEMU_MADT_XAPIC").is_some();
-    let madt_both = std::env::var_os("EASYEMU_MADT_BOTH").is_some();
+    let madt_xapic = std::env::var_os("EASY_HYPERVISOR_MADT_XAPIC").is_some();
+    let madt_both = std::env::var_os("EASY_HYPERVISOR_MADT_BOTH").is_some();
     for cpu in 0..ncpus {
         // TYPE 9 PROCESSOR LOCAL x2APIC. MEASURED: only type-0 (xAPIC) while the guest runs x2APIC
         // means the LAPIC timer never fires and boot parks in HLT. qemu emits type 9 in x2apic mode.
-        // macOS (EASYEMU_MADT_XAPIC): also/only emit type 0 so XNU's max_cpus_from_firmware counts CPUs.
-        // EASYEMU_MADT_BOTH: emit BOTH type-0 (so XNU's max_cpus_from_firmware counts CPUs) AND type-9
+        // macOS (EASY_HYPERVISOR_MADT_XAPIC): also/only emit type 0 so XNU's max_cpus_from_firmware counts CPUs.
+        // EASY_HYPERVISOR_MADT_BOTH: emit BOTH type-0 (so XNU's max_cpus_from_firmware counts CPUs) AND type-9
         // (so the OS is told x2APIC exists and can switch to x2APIC mode, which makes KVM handle the
         // TSC-deadline MSR 0x6e0 in-kernel instead of a per-arm vmexit storm).
         if madt_both {
@@ -209,9 +209,9 @@ pub fn build_with_pci(
     // qemu-microvm does NOT emit this (apic_xrupt_override is pc-only); keeping IRQ0=IRQ0 lets the
     // guest use the in-kernel LAPIC TSC-deadline, whereas forcing IRQ0->GSI2 in split points the legacy
     // timer at a GSI nothing delivers. Gate it off in split (no in-kernel PIT) for the experiment.
-    // DIAGNOSTIC (debug builds only): skip the IRQ0->GSI2 ISO override with EASYEMU_NO_IRQ0_OVERRIDE.
+    // DIAGNOSTIC (debug builds only): skip the IRQ0->GSI2 ISO override with EASY_HYPERVISOR_NO_IRQ0_OVERRIDE.
     #[cfg(debug_assertions)]
-    let skip_irq0 = std::env::var("EASYEMU_NO_IRQ0_OVERRIDE").is_ok();
+    let skip_irq0 = std::env::var("EASY_HYPERVISOR_NO_IRQ0_OVERRIDE").is_ok();
     #[cfg(not(debug_assertions))]
     let skip_irq0 = false;
     if !skip_irq0 {
@@ -291,8 +291,8 @@ pub fn build_with_pci(
         // COM1 16550A UART (PNP0501). For the pc/PCI machine it is nested under PCI0.LPCB (see
         // aml_lpc_with_serial) so FreeBSD's acpi_io_range accepts its _CRS; for the microvm (no PCI
         // host bridge) keep a direct \_SB.COM1 so Linux's serial8250 still finds /dev/ttyS0.
-        if std::env::var_os("EASYEMU_NO_COM1").is_none()
-            && (ecam.is_none() || std::env::var_os("EASYEMU_TOP_COM1").is_some()) {
+        if std::env::var_os("EASY_HYPERVISOR_NO_COM1").is_none()
+            && (ecam.is_none() || std::env::var_os("EASY_HYPERVISOR_TOP_COM1").is_some()) {
             inner.extend_from_slice(&aml_serial());
         }
         // Fixed-feature power button (PNP0C0C), matching qemu microvm's acpi_dsdt_add_power_button.
@@ -377,12 +377,12 @@ pub fn build_with_pci(
 
     // ---- HPET (High Precision Event Timer) ACPI table + FADT HPET_BLK pointer, matching qemu q35.
     // MEASURED: qemu's q35 ACPI exposes an HPET table at 0xFED00000 and the FADT points to it; both
-    // the Windows 10 HAL and Linux pick/fall back to HPET as a clocksource/clockevent. easyemu
+    // the Windows 10 HAL and Linux pick/fall back to HPET as a clocksource/clockevent. easy-hypervisor
     // shipped none, so a guest that programs HPET could stall in timer/HAL init. Only for the PC
     // machine (pm_tmr set). WAET ("Windows ACPI Emulated Timer") is a small signature-only table that
     // tells Windows the FADT PM timer is reliable (qemu emits it); it is found by signature scan, not
     // listed in the XSDT.
-    let hpet_present = pm_tmr.is_some() && std::env::var_os("EASYEMU_NO_HPET").is_none();
+    let hpet_present = pm_tmr.is_some() && std::env::var_os("EASY_HYPERVISOR_NO_HPET").is_none();
     let hpet_tbl: Option<Vec<u8>> = if hpet_present {
         // struct acpi_hpet (ACPI spec, and Linux's struct acpi_hpet): the header is followed DIRECTLY
         // by event_timer_block_id (u32) then the base_address GAS (12 bytes:

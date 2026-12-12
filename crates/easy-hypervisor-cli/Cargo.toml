@@ -1,6 +1,6 @@
 [package]
 name = "easy-hypervisor-cli"
-description = "The easyemu daemon binary: `easyemu run --config machine.toml`."
+description = "The easy-hypervisor daemon binary: `easy-hypervisor run --config machine.toml`."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

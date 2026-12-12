@@ -383,7 +383,7 @@ impl Nvme {
             } else {
                 self.io_cmd(opcode, prp1, prp2, cdw10, cdw11, cdw12, mem)
             };
-            if std::env::var_os("EASYEMU_NVMETR").is_some() {
+            if std::env::var_os("EASY_HYPERVISOR_NVMETR").is_some() {
                 eprintln!("NVME q={} op={:#x} cdw10={:#x} status={}", qid, opcode, cdw10, status);
             }
             let cqid = cqid.unwrap_or(self.sqs[qi].cqid);
@@ -407,8 +407,8 @@ impl Nvme {
                     // Identify Controller: fill VID/SSVID/MN/SN/ONCS/etc.
                     buf[0..2].copy_from_slice(&0x1b36u16.to_le_bytes());
                     buf[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
-                    buf[4..24].copy_from_slice(b"EASYEMU NVME CTRL   ");
-                    buf[24..44].copy_from_slice(b"EASYEMU0000000000001");
+                    buf[4..24].copy_from_slice(b"EASY-HYPERVISOR CTRL");
+                    buf[24..44].copy_from_slice(b"EHYP0000000000000001");
                     // FR (firmware revision) at 64, RAB at 72, IEEE at 73..76.
                     buf[73..76].copy_from_slice(&[0x00, 0x1b, 0x36]);
                     // OACS/MDTS at 256... leave 0. SGLS at 536: 0 (PRP only). SQES/CQES at 512:
@@ -419,7 +419,7 @@ impl Nvme {
                     buf[516..520].copy_from_slice(&1u32.to_le_bytes());
                     // SUBNQN at offset 768 (256 bytes): a valid NQN so Linux doesn't warn
                     // "missing or invalid SUBNQN field". Format: nqn.<domain>:<identifier>.
-                    let nqn = b"nqn.2014-08.org.nvmexpress:EASYEMU-NVME0";
+                    let nqn = b"nqn.2014-08.org.nvmexpress:EASY-HYPERVISOR-NVME0";
                     buf[768..768 + nqn.len()].copy_from_slice(nqn);
                     let _ = mem.write_bytes(prp1, &buf);
                 } else if cns == 0 {
@@ -651,11 +651,11 @@ impl Nvme {
         self.irq_pending = true;
         if self.msi_enabled {
             self.pending_msi = Some((self.msi_addr, self.msi_data));
-            if std::env::var_os("EASYEMU_NVMSI").is_some() { eprintln!("NVCOMP MSI addr={:#x} data={:#x}", self.msi_addr, self.msi_data); }
+            if std::env::var_os("EASY_HYPERVISOR_NVMSI").is_some() { eprintln!("NVCOMP MSI addr={:#x} data={:#x}", self.msi_addr, self.msi_data); }
         } else {
             // No MSI: assert the level INTx line so a guest using the PCI interrupt (macOS NVMe) wakes.
             self.intx_asserted = true;
-            if std::env::var_os("EASYEMU_NVMSI").is_some() { eprintln!("NVCOMP INTX qid={}", cqi); }
+            if std::env::var_os("EASY_HYPERVISOR_NVMSI").is_some() { eprintln!("NVCOMP INTX qid={}", cqi); }
         }
     }
 }

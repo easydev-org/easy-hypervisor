@@ -1,9 +1,9 @@
-# easyemu 部件取舍方案：哪些替换成 Cloud Hypervisor 成熟实现
+# easy-hypervisor 部件取舍方案：哪些替换成 Cloud Hypervisor 成熟实现
 
-> 结论先行：**easyemu 不是 Cloud Hypervisor（CH）的 fork**，是一个基于 rust-vmm 的独立精简 VMM。
+> 结论先行：**easy-hypervisor 不是 Cloud Hypervisor（CH）的 fork**，是一个基于 rust-vmm 的独立精简 VMM。
 > 它在"qemu 兼容层"上（固定 Skylake CPU 模型、i8254 PIT/PIC、第二 IOAPIC、modern virtio-pci、
 > ACPI/MP table、CMOS/UART/fw_cfg/ACPI-PM）**大多已经自研实现，且思路大体正确**。
-> 真正需要换成 CH 的，是**那些 CH 已经因为真实 bug 演进而成熟、而 easyemu 仍停留在旧/简化版
+> 真正需要换成 CH 的，是**那些 CH 已经因为真实 bug 演进而成熟、而 easy-hypervisor 仍停留在旧/简化版
 > 的通用件**，尤其集中在：**PCI 配置空间、MSI-X 表布局、virtio 设备 IO 后端、设备/内存/中断抽象**。
 
 判定原则：**"搬数据/协议编码"这类通用件优先用 CH；"兼容语义/机器拓扑/qemu 对齐"这类自研保留。**
@@ -14,57 +14,57 @@
 ## 一、应当舍弃自研 → 换成 CH crate（有代码证据）
 
 ### 1. `pci.rs`（674 行自研 PCI 桥）→ 用 CH `pci` crate（`PciConfiguration` / `PciBus` / `pci/msix.rs`）
-**证据**：easyemu `pci.rs` 自己手写 type-0 config、BAR sizing 探测（`write 0xFFFFFFFF 读 ~(size-1)`）、
+**证据**：easy-hypervisor `pci.rs` 自己手写 type-0 config、BAR sizing 探测（`write 0xFFFFFFFF 读 ~(size-1)`）、
 capability 链。这是极其容易写错、且**已经被无数真实 guest 打磨过的**通用件。
 **CH `pci` crate 更成熟之处**：完整 `PciConfiguration`（BAR 重定位/64-bit BAR/`move_bar`/capability
 链/`BarReprogrammingParams`）、`msix.rs`（MSI-X table/PBA 作为**独立 BAR**、`MsixConfig` 中断状态机）、
 `bus.rs`（MMIO/PIO 总线 + 地址路由）。我这几轮在 CH 上验证的就是这套，Linux/BSD/illumos 都能枚举。
-**动作**：用 CH `pci` crate 替换 `pci.rs` 的 config/BAR/capability 层；easyemu 只保留"设备注册表 +
+**动作**：用 CH `pci` crate 替换 `pci.rs` 的 config/BAR/capability 层；easy-hypervisor 只保留"设备注册表 +
 把设备换成 `PciDevice` trait"的薄壳。
 
 ### 2. `virtio_pci_blk.rs` / `virtio_pci_gpu.rs` / `virtio_pci_net.rs`（各一套手写 modern transport）→ 用 CH `virtio-devices` + `virtio-devices/src/transport/pci_device.rs`
-**证据（决定性）**：easyemu 的 `virtio_pci_blk.rs` 把 **MSI-X 表塞在 BAR0 偏移 `MSIX_OFF=0x4000`**
+**证据（决定性）**：easy-hypervisor 的 `virtio_pci_blk.rs` 把 **MSI-X 表塞在 BAR0 偏移 `MSIX_OFF=0x4000`**
 （`const MSIX_OFF: u64 = 0x4000;`，`Bar::mem(BAR0_SIZE=0x8000)`，vendor cap BAR 字段写死 `c[4]=0`）。
 **这正是 CH 后来因为 FreeBSD `Unable to map MSIX table` 而修掉的旧布局**——CH 现在把 MSI-X 表/PBA 放进
 **专用 BAR3**（见 `virtio-devices/src/transport/pci_device.rs` 的注释 `MSIX_TABLE_BAR_OFFSET` /
-`VIRTIO_MSIX_BAR_INDEX=3`）。easyemu 停在旧布局，正是"自研反而不如 CH 成熟"的典型。
+`VIRTIO_MSIX_BAR_INDEX=3`）。easy-hypervisor 停在旧布局，正是"自研反而不如 CH 成熟"的典型。
 **另外**：三套 transport（blk/gpu/net）是**近重复代码**，各自维护 cap 链/queue notify/MSI-X 状态机，
 极易漂移；CH 用一套 `VirtioPciDevice` 泛型 transport 复用所有 virtio 设备。
 **动作**：virtio-pci 传输层整体换 CH `VirtioPciDevice`；设备逻辑（下面第 7 点）尽量也换。
 
-### 3. `virtio_ring.rs`（370 行自研 split-queue 适配器）→ 用 CH `virtio-queue`（rust-vmm，easyemu 已依赖）
-**证据**：easyemu 的 `virtio_ring.rs` 自己也说是"以前三份近重复 walker，现在收敛成对
+### 3. `virtio_ring.rs`（370 行自研 split-queue 适配器）→ 用 CH `virtio-queue`（rust-vmm，easy-hypervisor 已依赖）
+**证据**：easy-hypervisor 的 `virtio_ring.rs` 自己也说是"以前三份近重复 walker，现在收敛成对
 `virtio_queue::{Queue,DescriptorChain}` 的适配器"。既然底层已是 rust-vmm `virtio-queue`，那这层
 **package 逻辑**可以直接用 CH `virtio-devices` 里同样的封装（它把 Queue 生命周期、indirect desc、
 notify 全处理好了），省掉自研适配器的维护。
 
 ### 4. MSI-X / 中断抽象 → 用 CH `pci/msix.rs` 的 `MsixConfig`
-**证据**：easyemu 每个 `virtio_pci_*.rs` 各自维护 `msix_table: [MsixEntry; N]`、`msix_enable`、
+**证据**：easy-hypervisor 每个 `virtio_pci_*.rs` 各自维护 `msix_table: [MsixEntry; N]`、`msix_enable`、
 `queue_msix_vector`、`irq_pending/deassert` 状态机（见 `virtio_pci_blk.rs` 的若干字段）。三份重复、
 且是中断相关的高风险代码。CH `MsixConfig` 是统一实现（mask/pending/PBA/vector 路由），被所有 CH
 设备共用。
 
 ### 5. 设备/总线/地址抽象 → 用 CH `vm-device` + `vm-allocator`
-**证据**：easyemu 在 `lib.rs`（4709 行）里**手写** bus（`bus.rs` 208 行）、MMIO/PIO 路由、
+**证据**：easy-hypervisor 在 `lib.rs`（4709 行）里**手写** bus（`bus.rs` 208 行）、MMIO/PIO 路由、
 设备 exit 分发（`handle_exit` 一大坨 match）、BAR 地址分配散落。CH 把这些拆成 `vm-device`（Bus/
 BusDevice/Resource/IoeventFd 抽象）与 `vm-allocator`（`SystemAllocator`/`AddressAllocator`，PCI MMIO
 窗口分配、`move_bar` 地址管理）。这是"机械管线"，CH 版本经受过热插拔/多段 PCI/重定位考验。
-**动作**：保留 easyemu 的 `MicroVm::run` 主循环外壳，但**总线/地址分配/设备注册**用 `vm-device`/`vm-allocator`。
+**动作**：保留 easy-hypervisor 的 `MicroVm::run` 主循环外壳，但**总线/地址分配/设备注册**用 `vm-device`/`vm-allocator`。
 
 ### 6. KVM 封装 → 用 CH `hypervisor` crate 的 KVM 后端
-**证据**：easyemu 直接用 `kvm-ioctls`/`kvm-bindings`，在 `lib.rs` 里散落地做 CPUID（`cpumodel.rs`）、
+**证据**：easy-hypervisor 直接用 `kvm-ioctls`/`kvm-bindings`，在 `lib.rs` 里散落地做 CPUID（`cpumodel.rs`）、
 irqchip 建立、MSR、vcpu run。CH `hypervisor` crate 把这些**统一成 trait**（`Vm`/`Vcpu`/`Hypervisor`），
 并且**正确处理了若干 KVM 边界**（我这几轮在 CH 里验证过的：`enable_split_irq`、`enable_x2apic_api`、
 GIC/APIC helper、`get/set_tsc_khz`、MSR 列表）。但见文末：CH 的 CPUID 生成有坑，**CPUID 部分仍自研**。
-**动作**：用 CH `hypervisor` crate 的 KVM 后端做 ioctl 封装；**CPU 模型/CPUID 用 easyemu 自己的
+**动作**：用 CH `hypervisor` crate 的 KVM 后端做 ioctl 封装；**CPU 模型/CPUID 用 easy-hypervisor 自己的
 `cpumodel.rs`**（它反而比 CH 对——已固定 Skylake + 回填 0x15/0x16 + 门控 TSC_DEADLINE，见第二节）。
 
 ### 7. virtio 设备 IO 后端（blk/net/console/fs）→ 用 CH `virtio-devices` + `block`/`net_util`/`rate_limiter` crate
-**证据**：easyemu `virtio_blk.rs`（1084）+ `virtio_blk_worker.rs`（296）自己实现 io_uring 异步后端、
+**证据**：easy-hypervisor `virtio_blk.rs`（1084）+ `virtio_blk_worker.rs`（296）自己实现 io_uring 异步后端、
 请求解析、used-ring；`virtio_net.rs`（822）自实现 tap/队列。CH `virtio-devices/src/block.rs` +
 `block/`（io_uring/epoll 后端）+ `net_util`（tap/vhost）+ `rate_limiter`（限速）是**同一套 rust-vmm 血统、
 但成熟得多**（多队列、限速、vhost-user、热插拔）。
-**动作**：virtio-blk/net 的**设备逻辑与 IO 后端**换 CH `virtio-devices`；easyemu 保留"把设备挂到
+**动作**：virtio-blk/net 的**设备逻辑与 IO 后端**换 CH `virtio-devices`；easy-hypervisor 保留"把设备挂到
 自己的机器拓扑 + VNC/输入接线"这一层。
 
 ---
@@ -73,38 +73,38 @@ GIC/APIC helper、`get/set_tsc_khz`、MSR 列表）。但见文末：CH 的 CPUI
 
 ### 8. `cpumodel.rs`（固定 Skylake-Client-v4 + CPUID 0x15/0x16 回填 + TSC_DEADLINE 门控）★保留★
 **证据**：CH 没有命名 CPU 模型，且 `get_supported_cpuid` 的 leaf 0x15/0x16 是全零、CH 不回填
-（我实测 CH guest 报 4.98/7.87/43.65/18084 MHz）。easyemu 的 `cpumodel.rs` **恰恰做了 CH 没做的事**：
+（我实测 CH guest 报 4.98/7.87/43.65/18084 MHz）。easy-hypervisor 的 `cpumodel.rs` **恰恰做了 CH 没做的事**：
 `add_tsc_timing_leaf(tsc_khz)`、`apply_cpu_model_n(..., tsc_khz)` 把 0x15/0x16 写对，还有
-"host leaf 越界清零（LA57 泄漏防护）"。**这是 easyemu 比 CH 成熟的地方，必须保留，不要被"换成 CH"误伤。**
+"host leaf 越界清零（LA57 泄漏防护）"。**这是 easy-hypervisor 比 CH 成熟的地方，必须保留，不要被"换成 CH"误伤。**
 
 ### 9. `pit_pic.rs`（i8254 PIT + i8259）、`ioapic.rs`（第二 IOAPIC + MSI 注入）★保留/合并★
 **证据**：CH 本身**没有** i8254 PIT、没有第二 IOAPIC（我这几轮在 CH 上踩的 OpenBSD/illumos 忙循环、
-早期 PIT 死循环都要我另补）。easyemu 这两块是**为了 split-irqchip 下 qemu 等价拓扑**专门写的，逻辑合理。
+早期 PIT 死循环都要我另补）。easy-hypervisor 这两块是**为了 split-irqchip 下 qemu 等价拓扑**专门写的，逻辑合理。
 **动作**：保留。仅建议把 PIT/PIC/IOAPIC 的寄存器模型与 CH `devices` crate 的 `i8042`/`serial` 等
 放同一套 IO 抽象里（接口统一），不必改算法。**可参考 CH `devices` crate 做代码风格对齐，但别替换实现。**
 
 ### 10. `acpi.rs` / `mptable.rs` / `smbios.rs` / `acpi_pm.rs` / `cmos.rs` / `uart8250.rs` / `fw_cfg.rs` / `tpm_tis.rs` ★保留★
 **证据**：这些是"机器拓扑/固件契约"，CH 的版本绑死它的 CloudHv 平台假设（极简 DSDT、无 QemuVideoDxe、
-LocalX2APIC-only）。easyemu 为 q35/OVMF/BSD 兼容手写的这些小表反而更可控、可审计。
+LocalX2APIC-only）。easy-hypervisor 为 q35/OVMF/BSD 兼容手写的这些小表反而更可控、可审计。
 **动作**：保留。可选：用 CH `acpi` crate 的 `Sdt` 序列化小工具替代手写 byte 操作（纯工具，不涉及语义）。
 
 ### 11. `microvm` / `pc` 机器定义、`MicroVm::create*`、启动协议（`setup_long_mode`/`setup_pvh_boot`/UEFI reset）★保留★
-**证据**：这是 easyemu 的产品核心（microvm + q35/UEFI 双机器、PVH/Linux/UEFI 多启动路径、Windows/macOS
+**证据**：这是 easy-hypervisor 的产品核心（microvm + q35/UEFI 双机器、PVH/Linux/UEFI 多启动路径、Windows/macOS
 目标）。CH 的机器类型是它自己的（CloudHv/无 UEFI 桌面），替换等于重造。保留主循环外壳，只把
 内部总线/设备/内存换 CH crate。
 
 ### 12. `virtio_gpu.rs` + `vnc.rs` + `virtio_input.rs` ★保留（但评估借 CH 设备核）★
-**证据**：这是 easyemu 的**目标特性**（桌面：virtio-gpu→VNC、键鼠注入）。CH 有 `virtio-devices/src/gpu.rs`
-+ `vnc.rs`，血统相同。**权衡**：easyemu 版已能跑 UEFI GOP；CH 版多了 `std_vga`（我这几轮加的）但
-其 virtio-gpu GOP 是 `PixelBltOnly`（NetBSD 拒收）。**建议保留 easyemu 的 2D 核 + VNC，把 CH 的
+**证据**：这是 easy-hypervisor 的**目标特性**（桌面：virtio-gpu→VNC、键鼠注入）。CH 有 `virtio-devices/src/gpu.rs`
++ `vnc.rs`，血统相同。**权衡**：easy-hypervisor 版已能跑 UEFI GOP；CH 版多了 `std_vga`（我这几轮加的）但
+其 virtio-gpu GOP 是 `PixelBltOnly`（NetBSD 拒收）。**建议保留 easy-hypervisor 的 2D 核 + VNC，把 CH 的
 `std_vga.rs`（Bochs VBE，我本轮写的）作为**额外**显示后端**并入**，而不是替换。**
 
 ### 13. `snapshot.rs` / `metrics.rs` / `guest_agent.rs` / `agent_reverse.rs` / `share.rs` / `tap.rs` / `disk.rs` / `diskfile.rs` ★保留★
 **证据**：产品/运营向（快照、指标、guest agent 反向通道、9p/fuse 共享、tap 管理、qcow2/raw 磁盘）。
-CH 有对应件（`vm-migration`、`vm-device`），但接口与 easyemu 的产品语义不同，替换收益低。保留。
+CH 有对应件（`vm-migration`、`vm-device`），但接口与 easy-hypervisor 的产品语义不同，替换收益低。保留。
 
 ### 14. `virtio_balloon.rs` / `nvme.rs` / `ahci.rs` ★保留（可选借 CH）★
-easyemu 自研够用。若要更成熟可换 CH `virtio-devices/balloon.rs` 与 CH `devices` 的 NVMe/AHCI，但优先级低。
+easy-hypervisor 自研够用。若要更成熟可换 CH `virtio-devices/balloon.rs` 与 CH `devices` 的 NVMe/AHCI，但优先级低。
 
 ---
 
@@ -120,7 +120,7 @@ CH 是 MSI-X-only（我这几轮 OpenBSD 卡在 virtio0 attach 的可能诱因�
 给 virtio-pci 一个 INTx 回退路径（qemu 有）。这是"CH 不如 qemu"的点，换 CH 也补不上，需自研补。
 
 ### 17. HPET ← **可选补**
-qemu q35 有 HPET（`acpihpet0`）；easyemu 无。实测 qemu `hpet=off` 也能过，所以非致命，但某些 guest
+qemu q35 有 HPET（`acpihpet0`）；easy-hypervisor 无。实测 qemu `hpet=off` 也能过，所以非致命，但某些 guest
 的时钟源选择更稳。作为 acpi 拓扑的一部分自研补（CH 也没有，不能靠 CH）。
 
 ---
@@ -131,25 +131,25 @@ qemu q35 有 HPET（`acpihpet0`）；easyemu 无。实测 qemu `hpet=off` 也能
   `pci`、`vm-device`、`vm-allocator`、`virtio-devices`、`hypervisor`、`block`、`net_util`、`rate_limiter`。
 - `virtio-devices` 依赖 `net_util`/`block`/`rate_limiter`/`vm-migration`/`tracer` 等，会带入一棵依赖树；
   先做**一个设备（virtio-blk）的端到端替换**验证可行性，再推广。virtio-blk 是最独立、最安全的试点。
-- easyemu 已有 clippy 策略（`panic=deny`、`undocumented_unsafe_blocks=deny`）——CH 代码风格接近（它就是这个策略的来源），合并摩擦小。
+- easy-hypervisor 已有 clippy 策略（`panic=deny`、`undocumented_unsafe_blocks=deny`）——CH 代码风格接近（它就是这个策略的来源），合并摩擦小。
 
 ## 五、"CH 也有坑"——复用时要剥离的假设（本轮实测）
 
 复用 CH crate 时，**只取机械件，别把它们对"云/无头/现代 Linux"的假设一起搬进来**：
-1. **CPUID**：不要用 CH 的 `generate_common_cpuid`（0x15/0x16 全零、无命名模型）→ 用 easyemu `cpumodel.rs`。
+1. **CPUID**：不要用 CH 的 `generate_common_cpuid`（0x15/0x16 全零、无命名模型）→ 用 easy-hypervisor `cpumodel.rs`。
 2. **irqchip**：CH 默认 split，且对 x2APIC timer 的处理会让 OpenBSD 走 SELF_IPI 忙循环（我实测 80% CPU）。
-   → 保留 easyemu 的 PIT/IOAPIC2，并按 guest 验证 TSC_DEADLINE 真的生效。
+   → 保留 easy-hypervisor 的 PIT/IOAPIC2，并按 guest 验证 TSC_DEADLINE 真的生效。
 3. **virtio**：CH modern-only、MSI-X-only、无 INTx → 如需 BSD/legacy，自研补 INTx。
-4. **显示**：CH 的 virtio-gpu GOP 是 PixelBltOnly（NetBSD 拒收）、且 CH 无 std-VGA → 用 easyemu 的 2D 核 +
+4. **显示**：CH 的 virtio-gpu GOP 是 PixelBltOnly（NetBSD 拒收）、且 CH 无 std-VGA → 用 easy-hypervisor 的 2D 核 +
    CH `std_vga`（Bochs VBE）作补充后端。
-5. **固件/ACPI**：别用 CH 的 CLOUDHV.fd 假设；easyemu 自己的 ACPI/MP table 更适合 q35/OVMF。
+5. **固件/ACPI**：别用 CH 的 CLOUDHV.fd 假设；easy-hypervisor 自己的 ACPI/MP table 更适合 q35/OVMF。
 
 ---
 
 ## 六、推荐落地顺序（最小风险）
 
 1. **试点**：把 **virtio-blk** 的设备逻辑 + IO 后端换成 CH `virtio-devices/block.rs` + `block/`，
-   复用 easyemu 的 virtio-pci transport（先不改 transport，仅换设备核），跑通一个 Linux 盘。验证可行。
+   复用 easy-hypervisor 的 virtio-pci transport（先不改 transport，仅换设备核），跑通一个 Linux 盘。验证可行。
 2. **换 transport**：把 virtio-pci 传输层换成 CH `VirtioPciDevice`（顺带修第 15 条 MSI-X 布局）。
    验证 Linux + FreeBSD + NetBSD + OpenBSD（BSD 是 transport 的真正试金石）。
 3. **换 pci/bus/内存**：`pci.rs` → CH `pci`；bus/地址分配 → `vm-device`/`vm-allocator`。
@@ -161,7 +161,7 @@ qemu q35 有 HPET（`acpihpet0`）；easyemu 无。实测 qemu `hpet=off` 也能
 
 ### 一句话总结
 **换 CH 的：PCI 配置空间、MSI-X、virtio 设备与 IO 后端、总线/地址/内存抽象、KVM ioctl 封装。**
-**留 easyemu 的：CPU 模型/CPUID、PIT/PIC/IOAPIC、ACPI/MP/SMBIOS/CMOS/UART/fw_cfg、机器拓扑与启动路径、
+**留 easy-hypervisor 的：CPU 模型/CPUID、PIT/PIC/IOAPIC、ACPI/MP/SMBIOS/CMOS/UART/fw_cfg、机器拓扑与启动路径、
 虚拟显示(VNC/输入)、快照/指标/agent 等产品件。**
 **必修：virtio-pci 的 MSI-X 旧布局（BAR0 内嵌）→ 专用 BAR；可选补 INTx 与 HPET。**
 
@@ -178,10 +178,10 @@ qemu q35 有 HPET（`acpihpet0`）；easyemu 无。实测 qemu `hpet=off` 也能
 - `virtio_pci0 <VirtIO PCI (modern) Block adapter> mem 0x80008000,0x8000c000 at device 2.0`
   —— BAR0 + 独立 MSI-X BAR1 **都被 FreeBSD 正确枚举**（说明 MSI-X 布局 OK）。
 - 但 `virtio_pci0: exhausted all interrupt allocation attempts`；**同机 NVMe 也 `unable to allocate MSI`**。
-  → FreeBSD 在 easyemu pc 机上整体分配不到 MSI/MSI-X，是所有 PCI 设备的问题，不是 virtio 布局。
+  → FreeBSD 在 easy-hypervisor pc 机上整体分配不到 MSI/MSI-X，是所有 PCI 设备的问题，不是 virtio 布局。
 
 根因（实测定位）：
-- easyemu 的 host bridge 是 **conventional PCI**（无 PCIe），所有设备是无 PCIe capability 的端点。
+- easy-hypervisor 的 host bridge 是 **conventional PCI**（无 PCIe），所有设备是无 PCIe capability 的端点。
 - qemu q35 给设备带 PCIe capability、且 host bridge 是 PCIe root complex，FreeBSD 才走 PCIe MSI-X。
 - 尝试 1：在 virtio 设备 config 链**末尾**加 PCIe cap（v2 + link caps）→ OVMF 枚举时直接挂（串口 0 字节）。
 - 尝试 2：照抄 Cloud Hypervisor 的精确字节（`PcieCapability`：**v1, endpoint, 其余全 0**，CH 注释明确写
@@ -215,7 +215,7 @@ MSI-X 全局黑名单。
 - 崩溃栈是 `nvme_ns_construct` → `nvme_ctrlr_start` 页错误。**是 NVMe(dev4) 崩的**：NVMe 只有 MSI、没有
   INTx，在此平台拿不到 MSI → `nvme_ctrlr_start` 空指针。
 - 若把 NVMe 去掉、只留 virtio-blk(dev2)，OVMF 进 UEFI Shell 却**找不到可启动卷**——即 **OVMF 的
-  VirtioBlkDxe 一直没能绑定 easyemu 的 virtio-blk**（pre-existing，之前都是靠 NVMe 启动才没暴露）。
+  VirtioBlkDxe 一直没能绑定 easy-hypervisor 的 virtio-blk**（pre-existing，之前都是靠 NVMe 启动才没暴露）。
   FreeBSD 自己的 vtblk 驱动能 attach，但 OVMF 的 VirtioBlkDxe 不行。
 
 **下一步**：
@@ -303,7 +303,7 @@ VirtioPciDeviceDxe）跑 pc+UEFI：
   → VirtioBlkDxe 没有设备可绑 → BDS 只有 "EFI Internal Shell"，`map` 无 FS。
 - 即“Supported 匹配条件均满足，但驱动仍未 Start”。这是 OVMF 驱动派发/绑定的最后一环。
 
-**旁证/待办**：我们自己用 edk2 源码 `build -p OvmfPkg/OvmfPkgX64.dsc -b RELEASE` 产出的 OVMF 在 easyemu 上
+**旁证/待办**：我们自己用 edk2 源码 `build -p OvmfPkg/OvmfPkgX64.dsc -b RELEASE` 产出的 OVMF 在 easy-hypervisor 上
 **早期就 KVM_EXIT_INTERNAL_ERROR（suberror=3，invalid guest state）**，而 Ubuntu 的 OVMF 能跑——说明我们的
 VMM 对自编 OVMF 的早期 PEI 状态/指令支持有缺口（另一条线）。
 
@@ -331,7 +331,7 @@ UEFI Shell 现在能接收并执行命令（已实测成功，提交 00becb6）�
 VirtioPciDevice 之间的绑定/独占打开（BY_DRIVER）或 Start 阶段的问题，需 OVMF 内部调试进一步确认。
 
 **下一步**：用自编 OVMF（含驱动、可加日志）——但自编 OVMF 目前早期 KVM_EXIT_INTERNAL_ERROR(suberror=3,
-invalid guest state)，需先让 easyemu 能跑自编 OVMF；或在 VirtioBlkDxe/VirtioPciDevice 里加打印重编 OVMF。
+invalid guest state)，需先让 easy-hypervisor 能跑自编 OVMF；或在 VirtioBlkDxe/VirtioPciDevice 里加打印重编 OVMF。
 
 ### 阶段 3：virtio-blk 改为纯 modern（device 0x1042/rev1/subsystem 0x1042）——重大突破
 
@@ -371,12 +371,12 @@ queue_size**。我们的 `process()` 因 `queue.num==0` 早退 → OVMF 首次�
 实测：guest 仍在做大量磁盘读（加载 `/etc/rc.d` 模块，`atkbdc` 探测 0x60/0x64 等），即**内核已进用户态且在跑
 rc**；但内核消息（`lo0/vtnet0 up`）之后 **userland 输出不再出现在串口**。对比 qemu：同一块盘 qemu 打印
 `Setting hostuuid → fsck → Mounting local filesystems → Starting Network → login:`。
-差异点在**控制台路由**：easyemu 暴露了 legacy ISA VGA（FreeBSD 挂 `vtvga0`/`vga0 PNP0900`），`/dev/console`
+差异点在**控制台路由**：easy-hypervisor 暴露了 legacy ISA VGA（FreeBSD 挂 `vtvga0`/`vga0 PNP0900`），`/dev/console`
 用户态输出走 VGA（我们看不到），而 qemu 走串口。已排除：磁盘（换 pristine 盘一样）、SMP（1 vCPU 一样）、
 PIT/PIC（guest 掩掉 PIC 用 LAPIC timer）、定时器唤醒（已有 SIGUSR1 看门狗）。
 
 **下一步**：改 FreeBSD 控制台到纯串口（loader `console=comconsole` / `boot.config` 或 `hint.uart`），或让
-easyemu 不提供 legacy VGA 探测点，使 `/dev/console` 回落串口；同时验证 guest 是否其实已达 login（可读 VGA
+easy-hypervisor 不提供 legacy VGA 探测点，使 `/dev/console` 回落串口；同时验证 guest 是否其实已达 login（可读 VGA
 文本 framebuffer 取证）。
 
 **顺带**：split-irqchip 下新增独立 host PIT tick 线程 + PIC 向量经 MSI 投递到 BSP LAPIC（i8254 作为时钟源
@@ -385,9 +385,9 @@ easyemu 不提供 legacy VGA 探测点，使 `/dev/console` 回落串口；同�
 **补充诊断（阶段 3 剩余问题定位）**：
 - **排除“VGA 抢占控制台”**：用 qemu `-vga std`（带 legacy VGA）跑同一块盘，FreeBSD **仍**能在串口打印
   `Starting Network … login:`（ttyu0）。所以“有 VGA 就把 userland 输出重定向到 VGA”是**错的**——qemu 有 VGA 也走串口。
-  真正是 easyemu 侧 guest 停在 init/rc 交接。
-- **loader 倒计时异常**：easyemu 下 FreeBSD 引导菜单显示 `Autoboot in -86390 seconds`（负数/巨大），qemu 正常。
-  说明 **loader 的时间源（PM timer @0x608 / TSC 差值）在 easyemu 下算出的 delta 不对**（虽仍能 autoboot）。
+  真正是 easy-hypervisor 侧 guest 停在 init/rc 交接。
+- **loader 倒计时异常**：easy-hypervisor 下 FreeBSD 引导菜单显示 `Autoboot in -86390 seconds`（负数/巨大），qemu 正常。
+  说明 **loader 的时间源（PM timer @0x608 / TSC 差值）在 easy-hypervisor 下算出的 delta 不对**（虽仍能 autoboot）。
   这是我们 AMI/ACPI PM timer 或 TSC 语义与 OVMF `MicroSecondDelay` 期望不一致的旁证，值得单独查。
 - 已排除：磁盘（pristine 盘同样停）、SMP（1 vCPU 同样停）、PIT/PIC（guest 掩 PIC 用 LAPIC）、看门狗唤醒（已有）。
 - **待验证**：guest 是否卡在 `init` 打开 `/dev/console` 或某个 early-rc 设备探测；COM1 的 IRQ4 在 split 下若走
@@ -395,16 +395,16 @@ easyemu 不提供 legacy VGA 探测点，使 `/dev/console` 回落串口；同�
 
 **阶段 3 深挖（init 交接停顿的精确取证）**：
 - 实现 `VIRTIO_BLK_T_GET_ID`(type 8)：此前返回 UNSUPP，FreeBSD 记录 `error getting device identifier: 45`
-  （非致命，但补齐）。现已返回 "easyemu-vblk0"。
+  （非致命，但补齐）。现已返回 "easy-hypervisor-vblk0"。
 - **关键对比（同一块“全新 convert”盘）**：
   - qemu 打印 `Starting file system checks: /dev/vtbd0p2: FILE SYSTEM CLEAN; SKIPPING CHECKS` → 直接 login。
-  - easyemu **根本不打印** `Starting file system checks`，卡在 `Dual Console`/`lo0 up` 之后；同时
+  - easy-hypervisor **根本不打印** `Starting file system checks`，卡在 `Dual Console`/`lo0 up` 之后；同时
     guest **持续大量写盘**（frozen `in`、增长 `out`），写的是 **UFS 目录项**（peek 出 `.`/`..`=0x2e/0x2e，
     d_reclen=12/d_type=4/d_namlen=1），即 fsck/rc 在改写目录。
 - **逐字节核对**：我们的 superblock 读取前 512 字节与磁盘**完全一致**（magic 0x19540119 正确、fs_fsmnt="/"），
   排除“读数据损坏”。差异仅在时间戳/校验区（guest 自己写的）。
-- 用 `EASYEMU_NO_NIC` 去掉网卡后停顿点从 `vtnet0` 变为 `lo0`——只是改了最后打印的接口，**根因非网卡**。
-- 用 `EASYEMU_RIP`（SIGUSR1 采样 RIP）取不到样本：BSP 线程不在可中断的 KVM_RUN 驻留点（在跑），AP 才是忙的。
+- 用 `EASY_HYPERVISOR_NO_NIC` 去掉网卡后停顿点从 `vtnet0` 变为 `lo0`——只是改了最后打印的接口，**根因非网卡**。
+- 用 `EASY_HYPERVISOR_RIP`（SIGUSR1 采样 RIP）取不到样本：BSP 线程不在可中断的 KVM_RUN 驻留点（在跑），AP 才是忙的。
 
 **结论/下一步**：guest 在内核/userland 里**静默运行并改写目录**但串口无 userland 输出——需要 (a) 抓 VGA 文本
 framebuffer 或 (b) 用 FreeBSD kgdb 连上取 RIP/符号，判断到底是 `init/rc` 死循环还是静默 panic 后 dumping core。
@@ -413,13 +413,13 @@ framebuffer 或 (b) 用 FreeBSD kgdb 连上取 RIP/符号，判断到底是 `ini
 **最终取证结论（fs_clean 确认 clean，但仍 fsck）**：
 - 逐字节确认 pristine 镜像 superblock `fs_clean=0x01`（clean），qemu 正确 `SKIPPING CHECKS`。
 - 我们的 superblock 读取前 512 字节与磁盘**完全一致**，所以不是“读坏”。
-- 但 easyemu 下 guest 不打印 `Starting file system checks` 就直接进目录改写风暴、伪装成 fsck。
+- 但 easy-hypervisor 下 guest 不打印 `Starting file system checks` 就直接进目录改写风暴、伪装成 fsck。
 - 输入无回显（ttyu0 无 getty），确认**未到多用户 login**。
 → 强烈指向：guest 在 rc 早期**静默**走了异常路径（panic/trap 后 dumping，或 init 死循环），需要 VGA 文本
 framebuffer 抓屏或 kgdb 才能定论。这是与 virtio-blk 解耦的独立深水区。
 
-**阶段 3 决胜取证（EASYEMU_RIP 采样 + 反汇编）**：
-- 用 `EASYEMU_RIP` 在 run loop 每次退出采样 guest RIP（注意：`dbg_env` 在 release 下恒 false，改用真实 env 检查）。
+**阶段 3 决胜取证（EASY_HYPERVISOR_RIP 采样 + 反汇编）**：
+- 用 `EASY_HYPERVISOR_RIP` 在 run loop 每次退出采样 guest RIP（注意：`dbg_env` 在 release 下恒 false，改用真实 env 检查）。
 - 停顿点：BSP 100% 停在 **`rip=0xffffffff8099fe67`，cs=0x20、ring=0、IF=1（内核、中断开）**，rsp 在内核栈
   `0xfffffe00...`，多次采样 rsp 略有不同 = 在内核里**循环执行**（非 spinlock、非 HLT）。
 - 从磁盘镜像提取内核 ELF（成员在 ~0x61a25000，基址 0xffffffff80200000），反汇编该函数：

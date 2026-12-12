@@ -1,6 +1,6 @@
-//! easyemu daemon entry point.
+//! easy-hypervisor daemon entry point.
 //!
-//! M1: `easyemu run --config FILE` loads easyemu's own machine config (TOML), validates it, builds a
+//! M1: `easy-hypervisor run --config FILE` loads easy-hypervisor's own machine config (TOML), validates it, builds a
 //! microvm on KVM, and runs the vCPU until the guest halts — capturing serial to `console.log`. This
 //! is the first milestone that BOOTS a guest. The built-in VNC/display and the input protocol land in
 //! later milestones; the pc/UEFI machine is its own path.
@@ -25,28 +25,28 @@ fn main() -> ExitCode {
         Some("run") => match run(args.collect()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("easyemu run: {e:#}");
+                eprintln!("easy-hypervisor run: {e:#}");
                 ExitCode::FAILURE
             }
         },
         Some("serve") => match serve(args.collect()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("easyemu serve: {e:#}");
+                eprintln!("easy-hypervisor serve: {e:#}");
                 ExitCode::FAILURE
             }
         },
         Some("supervise") => match supervise(args.collect()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("easyemu supervise: {e:#}");
+                eprintln!("easy-hypervisor supervise: {e:#}");
                 ExitCode::FAILURE
             }
         },
         Some("agent") => match agent(args.collect()) {
             Ok(code) => ExitCode::from(code as u8),
             Err(e) => {
-                eprintln!("easyemu agent: {e:#}");
+                eprintln!("easy-hypervisor agent: {e:#}");
                 ExitCode::FAILURE
             }
         },
@@ -55,14 +55,14 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(other) => {
-            eprintln!("easyemu: unknown command {other:?}");
+            eprintln!("easy-hypervisor: unknown command {other:?}");
             print_usage();
             ExitCode::FAILURE
         }
     }
 }
 
-/// `easyemu serve --config machine.toml --listen 127.0.0.1:8080` — run the VM and expose an HTTP
+/// `easy-hypervisor serve --config machine.toml --listen 127.0.0.1:8080` — run the VM and expose an HTTP
 /// control plane (a drop-in-shaped subset of easyvm's daemon API: POST /api/command, GET /api/state,
 /// /api/screen.png). The VM runs on a worker thread; the HTTP thread drives it via shared handles.
 fn serve(args: Vec<String>) -> anyhow::Result<()> {
@@ -166,7 +166,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     }
 
     let d = daemon::Daemon::serve(&listen, control)?;
-    tracing::info!(addr = %d.addr, "easyemu serve: control API listening (POST /api/command, GET /api/state, /api/screen.png)");
+    tracing::info!(addr = %d.addr, "easy-hypervisor serve: control API listening (POST /api/command, GET /api/state, /api/screen.png)");
     tracing::info!("ready");
     // Serve until SIGTERM/SIGINT. A running VM is stopped cleanly by the signal handler (SHUTDOWN);
     // `launch`/`stop` replace the slot independently while the daemon keeps serving.
@@ -177,17 +177,17 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `easyemu agent` — drive the in-guest easyvm-agent over HTTP (the guest must be reachable on the
+/// `easy-hypervisor agent` — drive the in-guest easyvm-agent over HTTP (the guest must be reachable on the
 /// bridge, which our real TAP provides). Subcommands: exec, get, put, health.
 ///
-///   easyemu agent --host 172.30.1.2 exec -- uname -a
-///   easyemu agent --host 172.30.1.2 exec --sh "curl -fsS http://172.30.1.1:8080/shared/x"
-///   easyemu agent --host 172.30.1.2 get /etc/os-release
-///   easyemu agent --host 172.30.1.2 put /tmp/x ./local-file
-///   easyemu agent --host 172.30.1.2 ls /var/log
-///   easyemu agent --host 172.30.1.2 rm /tmp/x
-///   easyemu agent --host 172.30.1.2 shutdown
-///   easyemu agent --host 172.30.1.2 health --wait 60
+///   easy-hypervisor agent --host 172.30.1.2 exec -- uname -a
+///   easy-hypervisor agent --host 172.30.1.2 exec --sh "curl -fsS http://172.30.1.1:8080/shared/x"
+///   easy-hypervisor agent --host 172.30.1.2 get /etc/os-release
+///   easy-hypervisor agent --host 172.30.1.2 put /tmp/x ./local-file
+///   easy-hypervisor agent --host 172.30.1.2 ls /var/log
+///   easy-hypervisor agent --host 172.30.1.2 rm /tmp/x
+///   easy-hypervisor agent --host 172.30.1.2 shutdown
+///   easy-hypervisor agent --host 172.30.1.2 health --wait 60
 fn agent(args: Vec<String>) -> anyhow::Result<i32> {
     use easy_hypervisor_vmm::guest_agent::AgentClient;
     use std::time::Duration;
@@ -334,13 +334,13 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
 
 fn print_usage() {
     println!(
-        "easyemu — a KVM microvm/pc daemon\n\nUSAGE:\n  easyemu run --config machine.toml [--no-boot]\n  easyemu supervise --config machine.toml   # leader + isolated VM child (fault isolation)\n  easyemu serve --config machine.toml --listen 127.0.0.1:8080   # HTTP control plane\n  easyemu agent --host <guest-ip> exec|get|put|ls|rm|shutdown|health ...\n"
+        "easy-hypervisor — a KVM microvm/pc daemon\n\nUSAGE:\n  easy-hypervisor run --config machine.toml [--no-boot]\n  easy-hypervisor supervise --config machine.toml   # leader + isolated VM child (fault isolation)\n  easy-hypervisor serve --config machine.toml --listen 127.0.0.1:8080   # HTTP control plane\n  easy-hypervisor agent --host <guest-ip> exec|get|put|ls|rm|shutdown|health ...\n"
     );
 }
 
-/// `easyemu supervise --config machine.toml` — process-isolation skeleton (mesh/OpenVMM-style
+/// `easy-hypervisor supervise --config machine.toml` — process-isolation skeleton (mesh/OpenVMM-style
 /// leader + VM-child). The leader stays resident and supervises the VM as a SEPARATE CHILD PROCESS
-/// (`easyemu run`). If the child crashes / panics / is killed, the LEADER SURVIVES and reports it,
+/// (`easy-hypervisor run`). If the child crashes / panics / is killed, the LEADER SURVIVES and reports it,
 /// which is the fault-isolation property a long-running multi-tenant VMM needs (a guest or
 /// device-model fault must not take down the control plane). The VM hot path is untouched: the child
 /// runs the exact same `run` loop, so there is zero per-exit cost versus a plain `run`.

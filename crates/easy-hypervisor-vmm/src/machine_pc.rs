@@ -127,9 +127,9 @@ impl MicroVm {
         }
         // A SECOND disk at dev4. macOS's boot flow is OpenCore on one disk + the macOS APFS data disk
         // on another. macOS has NO virtio-blk driver, so attach the data disk as NVMe (Apple's native
-        // NVMe driver). If EASYEMU_DISK2_VIRTIO is set, fall back to virtio-blk (other multi-disk guests).
+        // NVMe driver). If EASY_HYPERVISOR_DISK2_VIRTIO is set, fall back to virtio-blk (other multi-disk guests).
         if let Some(d) = config.disks.get(1) {
-            if std::env::var_os("EASYEMU_DISK2_VIRTIO").is_some() {
+            if std::env::var_os("EASY_HYPERVISOR_DISK2_VIRTIO").is_some() {
                 let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
                     .map_err(|e| VmmError::Load(format!("open 2nd disk {}: {e}", d.path)))?;
                 br.add(
@@ -161,7 +161,7 @@ impl MicroVm {
         }
         // and the OS's virtio-gpu DRM driver drives it later. Same modern transport as virtio-pci-blk.
         if config.display.is_some() {
-            if std::env::var_os("EASYEMU_VGA").is_some() {
+            if std::env::var_os("EASY_HYPERVISOR_VGA").is_some() {
                 // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
                 // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
                 let vga = crate::vga::Vga::new();
@@ -176,23 +176,23 @@ impl MicroVm {
         }
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
-        // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
-        if std::env::var_os("EASYEMU_NO_NIC").is_none() {
-            if matches!(std::env::var("EASYEMU_NIC").as_deref(), Ok("e1000") | Ok("e1000e")) {
+        // EASY_HYPERVISOR_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
+        if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() {
+            if matches!(std::env::var("EASY_HYPERVISOR_NIC").as_deref(), Ok("e1000") | Ok("e1000e")) {
                 // Intel 82574L "e1000e" (PCIe + MSI-X): used for guests whose virtio-net driver
                 // rejects our device (Solaris 11.4's vtionet does not attach virtio-net). e1000e is
                 // MSI-X-only (no INTx) and qemu shows it connects Solaris reliably (3/3) whereas the
-                // pure-INTx 82540EM path flaked. EASYEMU_NIC=e1000 selects it.
+                // pure-INTx 82540EM path flaked. EASY_HYPERVISOR_NIC=e1000 selects it.
                 let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
                 tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
-                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+                let nd: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
                 br.add(0, nd, 0, Box::new(n));
             } else {
                 let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
                 // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+                let nd: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
                 br.add(0, nd, 0, Box::new(n));
             }
         }
@@ -217,12 +217,12 @@ impl MicroVm {
         // even when those devices were absent produced DUPLICATE rows for dev 3 once the NIC was moved
         // to slot 3 (qemu's reference slot for virtio-net), which broke INTx routing for guests that use
         // it (e.g. DragonFly) while MSI-X guests were unaffected. Build it from what is actually added.
-        let net_dev: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        let net_dev: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
         let mut pci_irqs: Vec<(u8, u8, u32)> = Vec::new();
         if config.disks.first().is_some() { pci_irqs.push((2, 0, PCI_BLK_GSI)); }
         if config.disks.get(1).is_some() { pci_irqs.push((4, 0, PCI_NVME_GSI)); }
         if config.display.is_some() { pci_irqs.push((1, 0, PCI_GPU_GSI)); }
-        if std::env::var_os("EASYEMU_NO_NIC").is_none() { pci_irqs.push((net_dev, 0, PCI_NET_GSI)); }
+        if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() { pci_irqs.push((net_dev, 0, PCI_NET_GSI)); }
         if config.cloud_seed.is_some() { pci_irqs.push((6, 0, PCI_SEED_GSI)); }
         let lacpi = acpi::build_loader(
             config.vcpus,
@@ -459,7 +459,7 @@ impl MicroVm {
             );
         }
         if config.display.is_some() {
-            if std::env::var_os("EASYEMU_VGA").is_some() {
+            if std::env::var_os("EASY_HYPERVISOR_VGA").is_some() {
                 // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
                 // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
                 let vga = crate::vga::Vga::new();
@@ -474,23 +474,23 @@ impl MicroVm {
         }
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
-        // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
-        if std::env::var_os("EASYEMU_NO_NIC").is_none() {
-            if matches!(std::env::var("EASYEMU_NIC").as_deref(), Ok("e1000") | Ok("e1000e")) {
+        // EASY_HYPERVISOR_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
+        if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() {
+            if matches!(std::env::var("EASY_HYPERVISOR_NIC").as_deref(), Ok("e1000") | Ok("e1000e")) {
                 // Intel 82574L "e1000e" (PCIe + MSI-X): used for guests whose virtio-net driver
                 // rejects our device (Solaris 11.4's vtionet does not attach virtio-net). e1000e is
                 // MSI-X-only (no INTx) and qemu shows it connects Solaris reliably (3/3) whereas the
-                // pure-INTx 82540EM path flaked. EASYEMU_NIC=e1000 selects it.
+                // pure-INTx 82540EM path flaked. EASY_HYPERVISOR_NIC=e1000 selects it.
                 let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
                 tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
-                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+                let nd: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
                 br.add(0, nd, 0, Box::new(n));
             } else {
                 let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
                 // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                let nd: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+                let nd: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
                 br.add(0, nd, 0, Box::new(n));
             }
         }
@@ -505,11 +505,11 @@ impl MicroVm {
 
         // ACPI with absolute pointers, placed in low RAM at TABLES_ADDR (the kernel finds the RSDP via
         // boot_params.acpi_rsdp_addr). MCFG makes Linux use ECAM for PCI config.
-        let net_dev: u8 = std::env::var("EASYEMU_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        let net_dev: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
         let mut pci_irqs: Vec<(u8, u8, u32)> = Vec::new();
         if config.disks.first().is_some() { pci_irqs.push((2, 0, PCI_BLK_GSI)); pci_irqs.push((4, 0, PCI_NVME_GSI)); }
         if config.display.is_some() { pci_irqs.push((1, 0, PCI_GPU_GSI)); }
-        if std::env::var_os("EASYEMU_NO_NIC").is_none() { pci_irqs.push((net_dev, 0, PCI_NET_GSI)); }
+        if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() { pci_irqs.push((net_dev, 0, PCI_NET_GSI)); }
         if config.cloud_seed.is_some() { pci_irqs.push((6, 0, PCI_SEED_GSI)); }
         let acpi = acpi::build_with_pci(
             config.vcpus,

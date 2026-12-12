@@ -1,10 +1,10 @@
-# easyemu
+# easy-hypervisor
 
 A KVM-backed virtual machine monitor for **x86_64 on x86_64, Linux only** — built on the
 [rust-vmm](https://github.com/rust-vmm) ecosystem, with **desktop interaction as a first-class
 citizen**.
 
-Unlike bhyve and Firecracker, which are headless, easyemu is built to *show* and *drive* a desktop:
+Unlike bhyve and Firecracker, which are headless, easy-hypervisor is built to *show* and *drive* a desktop:
 a `virtio-gpu` framebuffer served over noVNC, and keyboard/mouse/pointer input injected into the
 guest. It also boots the **UEFI** guests that a Linux `-kernel` microvm cannot: **Windows** (OVMF +
 q35 + TPM) and **macOS** (OpenCore + AppleSMC).
@@ -24,7 +24,7 @@ published `microvm-bzImage` + Debian rootfs. See `docs/architecture.md` § "SMP 
 
 ## Machine configuration
 
-The machine shape is described entirely in the TOML config — there are no `EASYEMU_*` environment
+The machine shape is described entirely in the TOML config — there are no `EASY_HYPERVISOR_*` environment
 variables. See `examples/net-tap.toml` for a complete file. The knobs:
 
 | key | default | meaning |
@@ -50,7 +50,7 @@ Measured boot depth (this checkout):
 
 FreeBSD boots fully to the `login:` prompt on a UFS1 root filesystem built with
 `scripts/build-freebsd-ufs1-rootfs.sh` (Debian `makefs -o version=1`, the CI path): it mounts
-`/dev/vtbd0`, runs `/etc/rc`, and presents `FreeBSD/amd64 (easyemu-fbsd) (ttyu0) login:`. An earlier
+`/dev/vtbd0`, runs `/etc/rc`, and presents `FreeBSD/amd64 (easy-hypervisor-fbsd) (ttyu0) login:`. An earlier
 hand-made UFS2 test image failed only because its superblock sat at `fs_sblockloc 0x2000` instead of
 `SBLOCK_UFS2 0x10000` — a disk artifact, not a VMM issue.
 
@@ -59,11 +59,11 @@ The desktop layer (virtio-gpu + VNC + input) and the `q35`/UEFI path (Windows/ma
 ## It is one static binary (no apt package, no libc dependency)
 
 ```sh
-scripts/build-static.sh        # -> dist/easyemu  (~1.8 MiB, static-pie, stripped)
-scp dist/easyemu host:/usr/local/bin/easyemu   # copy to ANY x86_64 Linux, run it
+scripts/build-static.sh        # -> dist/easy-hypervisor  (~1.8 MiB, static-pie, stripped)
+scp dist/easy-hypervisor host:/usr/local/bin/easy-hypervisor   # copy to ANY x86_64 Linux, run it
 ```
 
-`dist/easyemu` is **statically linked against musl** — a `static-pie` ELF with **zero shared-library
+`dist/easy-hypervisor` is **statically linked against musl** — a `static-pie` ELF with **zero shared-library
 dependencies** (no `libc.so.6`, no `libgcc_s`, no dynamic loader). The same file runs on Debian,
 Arch, Alpine, a distroless container, etc. There is no `.deb`/apt package and nothing to install.
 
@@ -76,13 +76,13 @@ What it *does* need is **kernel** interfaces, checked at runtime with a clear er
 | `CAP_NET_ADMIN` | the TAP / `scripts/net-up.sh` | names `CAP_NET_ADMIN` |
 
 You also supply the guest artifacts (a kernel `bzImage`, a root disk, and for the pc machine OVMF) —
-easyemu is the VMM, not the images. The static binary is the whole program: machine model, ACPI/MP
+easy-hypervisor is the VMM, not the images. The static binary is the whole program: machine model, ACPI/MP
 tables, virtio-blk/net/gpu/input, NVMe/AHCI, the built-in VNC server, the host HTTP share and the
 guest-agent client all live in it.
 
 ## Reference parity
 
-easyemu follows **qemu as the reference implementation**. The rule that keeps it honest: the device
+easy-hypervisor follows **qemu as the reference implementation**. The rule that keeps it honest: the device
 and CPU surfaces a guest sees are a **closed, declared model**, not the host passed through, and any
 gap is either modeled or *loud* (a throttled warning), never a silent constant.
 
@@ -113,9 +113,9 @@ why the model is tested against the reference instead of "works for Linux".
 
 | crate | what it is |
 |---|---|
-| `easyemu-protocol` | the `Request`/`Response`/`State` JSON contract — a drop-in for the Go daemon's `internal/protocol` |
-| `easyemu-vmm` | the KVM machine: memory, vCPU threads, `microvm`/`q35` machine types |
-| `easyemu-cli` | the daemon binary: `easyemu serve --work DIR --http :8080` |
+| `easy-hypervisor-protocol` | the `Request`/`Response`/`State` JSON contract — a drop-in for the Go daemon's `internal/protocol` |
+| `easy-hypervisor-vmm` | the KVM machine: memory, vCPU threads, `microvm`/`q35` machine types |
+| `easy-hypervisor-cli` | the daemon binary: `easy-hypervisor serve --work DIR --http :8080` |
 
 ## Build
 

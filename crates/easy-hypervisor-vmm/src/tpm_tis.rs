@@ -595,7 +595,7 @@ mod tests {
     #[test]
     #[ignore]
     fn real_backend_get_capability() {
-        let dir = format!("/tmp/easyemu-tpmtest-{}", std::process::id());
+        let dir = format!("/tmp/easy-hypervisor-tpmtest-{}", std::process::id());
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sock = format!("{dir}/sock");

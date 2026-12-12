@@ -82,68 +82,68 @@ impl Metrics {
             ));
         };
         metric(
-            "easyemu_vcpu_exits_total",
+            "easy_hypervisor_vcpu_exits_total",
             "Total vCPU exits (KVM_RUN returns)",
             g(&self.vcpu_exits),
         );
         metric(
-            "easyemu_vcpu_exit_io_in_total",
+            "easy_hypervisor_vcpu_exit_io_in_total",
             "vCPU exits: PIO in",
             g(&self.exit_io_in),
         );
         metric(
-            "easyemu_vcpu_exit_io_out_total",
+            "easy_hypervisor_vcpu_exit_io_out_total",
             "vCPU exits: PIO out",
             g(&self.exit_io_out),
         );
         metric(
-            "easyemu_vcpu_exit_mmio_read_total",
+            "easy_hypervisor_vcpu_exit_mmio_read_total",
             "vCPU exits: MMIO read",
             g(&self.exit_mmio_read),
         );
         metric(
-            "easyemu_vcpu_exit_mmio_write_total",
+            "easy_hypervisor_vcpu_exit_mmio_write_total",
             "vCPU exits: MMIO write",
             g(&self.exit_mmio_write),
         );
         metric(
-            "easyemu_vcpu_exit_hlt_total",
+            "easy_hypervisor_vcpu_exit_hlt_total",
             "vCPU exits: HLT",
             g(&self.exit_hlt),
         );
         metric(
-            "easyemu_vcpu_exit_shutdown_total",
+            "easy_hypervisor_vcpu_exit_shutdown_total",
             "vCPU exits: shutdown/triple-fault",
             g(&self.exit_shutdown),
         );
         metric(
-            "easyemu_io_errors_total",
+            "easy_hypervisor_io_errors_total",
             "Device IO errors (logged, not fatal)",
             g(&self.io_errors),
         );
         metric(
-            "easyemu_serial_tx_bytes_total",
+            "easy_hypervisor_serial_tx_bytes_total",
             "Serial bytes written by the guest",
             g(&self.serial_tx_bytes),
         );
         metric(
-            "easyemu_net_rx_frames_total",
+            "easy_hypervisor_net_rx_frames_total",
             "Frames delivered to the guest RX queue",
             g(&self.net_rx_frames),
         );
         metric(
-            "easyemu_net_tx_frames_total",
+            "easy_hypervisor_net_tx_frames_total",
             "Frames the guest transmitted",
             g(&self.net_tx_frames),
         );
         metric(
-            "easyemu_blk_requests_total",
+            "easy_hypervisor_blk_requests_total",
             "virtio-blk requests served",
             g(&self.blk_requests),
         );
         // vcpu_run_ns is a gauge-like accumulated duration, not a counter.
         s.push_str(&format!(
-            "# HELP easyemu_vcpu_run_nanoseconds Accumulated time vCPUs spent in KVM_RUN\n# TYPE easyemu_vcpu_run_nanoseconds counter\neasyemu_vcpu_run_nanoseconds {}\n",
+            "# HELP easy_hypervisor_vcpu_run_nanoseconds Accumulated time vCPUs spent in KVM_RUN\n# TYPE easy_hypervisor_vcpu_run_nanoseconds counter\neasy_hypervisor_vcpu_run_nanoseconds {}\n",
             g(&self.vcpu_run_ns)
         ));
         s
@@ -211,8 +211,8 @@ mod tests {
         assert_eq!(m.vcpu_exits.load(Ordering::Relaxed), 3);
         assert_eq!(m.exit_io_out.load(Ordering::Relaxed), 2);
         let p = m.render_prometheus();
-        assert!(p.contains("easyemu_vcpu_exits_total 3"));
-        assert!(p.contains("easyemu_vcpu_exit_io_out_total 2"));
+        assert!(p.contains("easy_hypervisor_vcpu_exits_total 3"));
+        assert!(p.contains("easy_hypervisor_vcpu_exit_io_out_total 2"));
         let s = m.render_status();
         assert!(s.contains("vcpu_exits=3"));
     }

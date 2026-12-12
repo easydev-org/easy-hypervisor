@@ -36,7 +36,7 @@ const MSIX_BAR_SIZE: u64 = MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE;
 // Where the MSI-X capability lives in config space (last in the vendor cap chain).
 const MSIX_CAP_AT: u8 = 0x84;
 
-const NUM_QUEUES: u16 = 3; // rx, tx, control (control only advertised when EASYEMU_NET_CTRL_VQ)
+const NUM_QUEUES: u16 = 3; // rx, tx, control (control only advertised when EASY_HYPERVISOR_NET_CTRL_VQ)
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct MsixEntry {
@@ -67,7 +67,7 @@ pub struct VirtioPciNet {
     /// answers on the RX queue while the guest notified TX), and a single Option dropped whichever
     /// fired first (the RX/DHCP-OFFER interrupt), starving the guest.
     pending_msi: Vec<(u64, u32)>,
-    /// LEGACY/TRANSITIONAL mode (EASYEMU_NET_LEGACY=1): expose a legacy 0.9.5 I/O-port BAR0 (device id
+    /// LEGACY/TRANSITIONAL mode (EASY_HYPERVISOR_NET_LEGACY=1): expose a legacy 0.9.5 I/O-port BAR0 (device id
     /// 0x1000, revision 0, INTx) so a legacy-only driver (DragonFly's virtio_pci, which binds ids
     /// 0x1000..0x103F with revision 0) can drive the NIC. The same `VirtioNetMmio` core is reused; the
     /// legacy PFN writes are translated into the core's desc/avail/used ring addresses.
@@ -87,7 +87,7 @@ pub struct VirtioPciNet {
     legacy_guest_features: u64,
     /// Legacy queue-select register.
     legacy_queue_select: u16,
-    /// MODERN-with-INTx mode (EASYEMU_NET_NO_MSIX=1): a modern (0x1041, rev 1) single-memory-BAR
+    /// MODERN-with-INTx mode (EASY_HYPERVISOR_NET_NO_MSIX=1): a modern (0x1041, rev 1) single-memory-BAR
     /// device with NO MSI-X capability, delivering completion via the level INTx line. This is the
     /// shape illumos's vioif accepted earlier (it attaches but its mac_register fails when MSI-X is
     /// offered); the modern virtio vendor caps + config are unchanged, only the MSI-X cap/BAR is dropped.
@@ -108,7 +108,7 @@ impl VirtioPciNet {
             msix_table: [MsixEntry::default(); MSIX_ENTRIES],
             queue_msix_vector: [0xffff; NUM_QUEUES as usize],
             pending_msi: Vec::new(),
-            legacy_mode: std::env::var_os("EASYEMU_NET_LEGACY").is_some(),
+            legacy_mode: std::env::var_os("EASY_HYPERVISOR_NET_LEGACY").is_some(),
             legacy_irq: false,
             legacy_irq_asserted: false,
             legacy_isr: 0,
@@ -116,7 +116,7 @@ impl VirtioPciNet {
             legacy_guestfeat_write: 0,
             legacy_guest_features: 0,
             legacy_queue_select: 0,
-            no_msix: std::env::var_os("EASYEMU_NET_NO_MSIX").is_some(),
+            no_msix: std::env::var_os("EASY_HYPERVISOR_NET_NO_MSIX").is_some(),
         }
     }
 
@@ -157,7 +157,7 @@ impl VirtioPciNet {
         };
         img[0x0c..0x10].copy_from_slice(&df.to_le_bytes());
         img[0x10..0x12].copy_from_slice(&self.msix_config.to_le_bytes()); // msix_config
-        let num_q: u16 = if std::env::var_os("EASYEMU_NET_NO_CTRL_VQ").is_none() { 3 } else { 2 };
+        let num_q: u16 = if std::env::var_os("EASY_HYPERVISOR_NET_NO_CTRL_VQ").is_none() { 3 } else { 2 };
         img[0x12..0x14].copy_from_slice(&num_q.to_le_bytes()); // num_queues
         img[0x14] = self.core.status as u8;
         img[0x15] = self.core.config_generation as u8;
@@ -478,7 +478,7 @@ impl PciDeviceInfo for VirtioPciNet {
     fn device_id(&self) -> u16 {
         // qemu presents virtio-net-pci as the TRANSITIONAL id 0x1000, revision 0 (with I/O BAR0 +
         // modern BAR1). Solaris-family drivers (illumos vioif) bind pci1af4,1000. Match that when
-        // EASYEMU_NET_TRADITIONAL is set, keeping the modern memory transport/caps.
+        // EASY_HYPERVISOR_NET_TRADITIONAL is set, keeping the modern memory transport/caps.
         if self.legacy_mode || self.is_transitional() {
             return 0x1000;
         }

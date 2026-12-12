@@ -5,7 +5,7 @@
 //! LSR/MSR/SCR/DLL/DLM) so that a probing guest driver (Linux, FreeBSD's `ns8250`, ...) would see a
 //! sane chip instead of a per-guest constant hack. `vm-superio` provides exactly that model — the
 //! documented 16550A programming interface with the correct reset state, loopback semantics and (here
-//! unused) interrupt triggering. We keep only the glue specific to easyemu:
+//! unused) interrupt triggering. We keep only the glue specific to easy-hypervisor:
 //!   * the console sink is an `Arc<Mutex<File>>` shared with the `isa-debugcon` (0x402) path, so both
 //!     the UART's THR writes and OVMF's debug port land in the same serial log;
 //!   * input is fed from the `serial_rx` queue via `enqueue_raw_bytes` (the crate owns the RX FIFO and
@@ -57,12 +57,12 @@ impl Write for MutexFile {
         // synchronous flush() on EVERY byte starves the guest (it spends all time in io_serial_out and
         // never reaches login — MEASURED). Write to the file buffer only; the OS flushes on its own.
         f.write_all(buf)?;
-        // Optional per-write flush (EASYEMU_SERIAL_FLUSH=1) so a diagnostic run can see a guest that
+        // Optional per-write flush (EASY_HYPERVISOR_SERIAL_FLUSH=1) so a diagnostic run can see a guest that
         // floods its console (macOS XNU) actually advance; off by default to avoid starving the guest
         // (see the note above).
         // Cached: this runs on EVERY console byte; std::env::var_os would take the env lock each time.
         static FLUSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *FLUSH.get_or_init(|| std::env::var_os("EASYEMU_SERIAL_FLUSH").is_some()) {
+        if *FLUSH.get_or_init(|| std::env::var_os("EASY_HYPERVISOR_SERIAL_FLUSH").is_some()) {
             let _ = f.flush();
         }
         Ok(buf.len())
@@ -136,7 +136,7 @@ pub fn null_sink() -> SharedSink {
         .write(true)
         .open("/dev/null")
         .or_else(|_| {
-            let p = std::env::temp_dir().join(format!("easyemu-null-{}.log", std::process::id()));
+            let p = std::env::temp_dir().join(format!("easy-hypervisor-null-{}.log", std::process::id()));
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -151,7 +151,7 @@ mod tests {
     use super::*;
 
     fn sink() -> SharedSink {
-        let p = std::env::temp_dir().join(format!("easyemu-uart-test-{}.log", std::process::id()));
+        let p = std::env::temp_dir().join(format!("easy-hypervisor-uart-test-{}.log", std::process::id()));
         Arc::new(Mutex::new(std::fs::File::create(p).unwrap()))
     }
 

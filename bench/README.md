@@ -81,10 +81,10 @@ Beyond the async→sync switch, profiling the serial-flood path (300 K exits) at
    locks) with nothing changed since the previous dispatch.
 2. **Dead `LAST_EXIT_MS.store(now_millis())` per exit** — written on every exit, never read.
    `now_millis()` is `SystemTime::now()`; under 4 vCPUs all cores contended on it. Removed.
-3. **`std::env::var_os("EASYEMU_NO_UART")` on every UART PIO exit** and
-   **`EASYEMU_SERIAL_FLUSH` on every console byte** — `env::var_os` takes the process env lock and
+3. **`std::env::var_os("EASY_HYPERVISOR_NO_UART")` on every UART PIO exit** and
+   **`EASY_HYPERVISOR_SERIAL_FLUSH` on every console byte** — `env::var_os` takes the process env lock and
    walks the environment. Cached in `OnceLock`.
-4. **`std::env::var_os("EASYEMU_TIMER_TICK")` on every `before_run`** — same trap. Cached.
+4. **`std::env::var_os("EASY_HYPERVISOR_TIMER_TICK")` on every `before_run`** — same trap. Cached.
 
 Together: cold-start guest-internal ~0.29 s → ~0.18 s; serial-flood 1-vCPU 1600 → 1145 ms (→ ~1090 ms after the DSDT fix). Every
 change re-verified with the 7-OS sweep (all disks md5 unchanged, all guests CONNECTED).
@@ -136,7 +136,7 @@ Everything ehyp-side was measured and **excluded** as the cause:
   packages (0,16,…,112), and 8–15 with helper threads moved to 120/121 all landed within noise of
   no-pin (min 437–449 ms vs 441 ms; **none closed the gap**, two made it worse). Implementation was
   reverted.
-- **host timer kick:** `EASYEMU_TIMER_TICK` made it worse.
+- **host timer kick:** `EASY_HYPERVISOR_TIMER_TICK` made it worse.
 - Capacity is a fixed **8-CPU read-only cgroup quota** over cpuset 0–127; a single boot averages ~2.8
   cores, so it does not hit the quota cap — the delta is work-volume, not throttling.
 
@@ -234,7 +234,7 @@ fixed 8-core budget costs ~50 ms wall versus qemu serializing it, with **no sust
 CPU-bound multi-vCPU workload is at parity, 6.6 vs 6.6 s).
 
 Excluded as non-causes, each by measurement: per-exit host cost (guest vs host split above), PV/IPI/
-spinlock feature set (`EASYEMU_KVM_FEAT_MASK` changes guest CPU not at all: 1000–1020 ms across full/
+spinlock feature set (`EASY_HYPERVISOR_KVM_FEAT_MASK` changes guest CPU not at all: 1000–1020 ms across full/
 clocksource-only/all-off), TSC freq (identical 2294.608 MHz), vCPU pinning (all strategies within
 noise or worse), cgroup throttling (counter unchanged), pre-SIPI spin (NotReady=1/AP, three APs 0 ms).
 
@@ -266,8 +266,8 @@ And it is **not** core-budget contention: sampling the boot window shows ehyp us
 (Big QEMU Lock) — a strategy trade (faster guest boot, higher parallel CPU) with **no sustained
 penalty** (CPU-bound multi-vCPU workload at parity, 6.6 = 6.6 s) and ehyp **ahead of qemu at 1–4 vCPU**.
 
-Excluded by measurement (none changes it): CPU model (`EASYEMU_HOST_CPU`), PV/IPI/spinlock features
-(`EASYEMU_KVM_FEAT_MASK`: guest CPU 1000–1020 ms unchanged), APIC mode (xapic==x2apic), `set_lapic`,
+Excluded by measurement (none changes it): CPU model (`EASY_HYPERVISOR_HOST_CPU`), PV/IPI/spinlock features
+(`EASY_HYPERVISOR_KVM_FEAT_MASK`: guest CPU 1000–1020 ms unchanged), APIC mode (xapic==x2apic), `set_lapic`,
 TSC freq, vCPU pinning (all strategies within noise/worse), cgroup throttle, dispatch lock (0 ms).
 
 #### APICv and dual-IOAPIC — the two remaining VM-config levers — tested and excluded
@@ -281,7 +281,7 @@ ehyp) were tested directly:
   exits — there are none. So ehyp's guest runs with the same in-kernel APICv as qemu's.
 - **Irqchip mode:** ehyp `irqchip=kernel` vs `split` (qemu-microvm's default) — identical (min 437 vs
   436 ms). APICv being inhibited under split would have shown here; it does not.
-- **Second IOAPIC:** forcing ehyp to advertise IOAPIC1 (GSI 24+, `EASYEMU_FORCE_IOAPIC2`, guest sees 2
+- **Second IOAPIC:** forcing ehyp to advertise IOAPIC1 (GSI 24+, `EASY_HYPERVISOR_FORCE_IOAPIC2`, guest sees 2
   IOAPICs) vs 1 — identical (min 441 vs 441 ms). The dual-IOAPIC layout is not a factor.
 
 With both reviewer-named VM-config levers excluded by direct measurement, plus the serialization A/B
@@ -428,8 +428,8 @@ worth taking are (measured here, not assumed):
    it turns ns inline access into µs round-trips. OpenVMM's own default is inline too; its
    `chipset_device_worker` (PioProxy/MmioProxy) is the *opt-in isolation* path, not the hot path.
 
-2. **Fault isolation by process boundary** — `easyemu supervise --config X` runs the leader resident
-   and the VM as a **separate child process** (`easyemu run`), mesh/OpenVMM leader+vm split in spirit.
+2. **Fault isolation by process boundary** — `easy-hypervisor supervise --config X` runs the leader resident
+   and the VM as a **separate child process** (`easy-hypervisor run`), mesh/OpenVMM leader+vm split in spirit.
    Measured: `kill -9` the VM child → **the leader survives** and logs `VM child CRASHED; leader
    staying alive (fault isolated)`. Hot path untouched (the child runs the identical `run` loop, zero
    per-exit cost). This is the skeleton a `chipset_device_worker`-style shared-memory DeviceProxy and

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build a FreeBSD UFS1 root filesystem that FreeBSD mounts at boot (reaches `login:` under easyemu).
+# Build a FreeBSD UFS1 root filesystem that FreeBSD mounts at boot (reaches `login:` under easy-hypervisor).
 #
 # WHY UFS1: Debian's `makefs` only writes UFS1 (superblock magic 0x011954 at SBLOCK_UFS1 0x2000), and
 # FreeBSD mounts UFS1 fine. A UFS2 image from this makefs puts the UFS2 magic (0x19540119) at 0x2000
@@ -19,7 +19,7 @@ cat > "$ROOT/etc/fstab" <<FSTAB
 /dev/vtbd0 / ufs rw 1 1
 FSTAB
 cat > "$ROOT/etc/rc.conf" <<RCCONF
-hostname="easyemu-fbsd"
+hostname="easy-hypervisor-fbsd"
 sshd_enable="NO"
 sendmail_enable="NONE"
 RCCONF

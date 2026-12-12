@@ -80,7 +80,7 @@ fn serve(
     s.write_all(&[0, 255, 0, 255, 0, 255])?; // rmax,gmax,bmax
     s.write_all(&[16, 8, 0])?; // rshift,gshift,bshift
     s.write_all(&[0, 0, 0])?; // padding
-    let name = b"easyemu";
+    let name = b"easy-hypervisor";
     s.write_all(&(name.len() as u32).to_be_bytes())?;
     s.write_all(name)?;
 

@@ -68,10 +68,10 @@ impl MicroVm {
                 e.ecx |= 1 << 31;
             }
         }
-        // DIAG: EASYEMU_HOST_CPU skips the forced Skylake model and passes the host-supported CPUID
+        // DIAG: EASY_HYPERVISOR_HOST_CPU skips the forced Skylake model and passes the host-supported CPUID
         // straight through (qemu `-cpu host` equivalent), to A/B whether the forced model breaks the
         // guest. Only the hypervisor bit is kept (set above).
-        if std::env::var_os("EASYEMU_HOST_CPU").is_none() {
+        if std::env::var_os("EASY_HYPERVISOR_HOST_CPU").is_none() {
             cpumodel::apply_cpu_model_n(
                 entries,
                 TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed),
@@ -89,7 +89,7 @@ impl MicroVm {
         // and the idle vCPU never wakes — the hard freeze at "clk: Disabling unused clocks". This is
         // the split-irqchip-only bug that FC (full irqchip + PIT) and CH (this leaf) never hit.
         if let Some(khz) = tsc_khz {
-            if std::env::var_os("EASYEMU_NO_TSCLEAF").is_none() {
+            if std::env::var_os("EASY_HYPERVISOR_NO_TSCLEAF").is_none() {
             let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().to_vec();
             cpumodel::add_tsc_timing_leaf(&mut v, khz);
             if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
@@ -191,8 +191,8 @@ impl MicroVm {
         // qemu additionally round-trips EVERY supported MSR (GET+SET of all ~135). Cloud Hypervisor
         // does NOT — it sets only boot_msr_entries. The full round-trip reads each MSR then writes it
         // back (including IA32_TSC = the live host value), which can perturb the TSC-deadline priming.
-        // Default OFF (CH parity); opt in with EASYEMU_MSR_RT.
-        if dbg_env("EASYEMU_MSR_RT") {
+        // Default OFF (CH parity); opt in with EASY_HYPERVISOR_MSR_RT.
+        if dbg_env("EASY_HYPERVISOR_MSR_RT") {
             use kvm_bindings::{kvm_msr_entry, Msrs};
             if let Ok(list) = self._kvm.get_msr_index_list() {
                 let n = list.as_slice().len();
@@ -244,7 +244,7 @@ impl MicroVm {
                     }
                 };
                 // APIC_LVT0=0x350 (delivery mode bits 8-10: 0b111=ExtINT), APIC_LVT1=0x360 (NMI=0b100).
-                if !dbg_env("EASYEMU_NO_LVT_FORCE") {
+                if !dbg_env("EASY_HYPERVISOR_NO_LVT_FORCE") {
                     let l0 = get(&lapic, 0x350) & !0x700 | (0x7 << 8);
                     let l1 = get(&lapic, 0x360) & !0x700 | (0x4 << 8);
                     set(&mut lapic, 0x350, l0);
@@ -256,7 +256,7 @@ impl MicroVm {
             // we never did. With split-irqchip KVM keeps an in-kernel LAPIC; wiring a vAPIC page is
             // what qemu (and CH) do. Give it a scratch page in the low reserved area. Gated so we can
             // A/B it. KVM_SET_VAPIC_ADDR = _IO(KVMIO, 0x93) = 0xae93; arg is a u64 guest-physical addr.
-            if self.split_irqchip && dbg_env("EASYEMU_VAPIC") {
+            if self.split_irqchip && dbg_env("EASY_HYPERVISOR_VAPIC") {
                 use std::os::unix::io::AsRawFd;
                 const KVM_SET_VAPIC_ADDR: libc::c_ulong = 0xae93;
                 let vapic_addr: u64 = 0xfffbc000; // reuse the identity-map page qemu/CH reserve
@@ -426,7 +426,7 @@ impl MicroVm {
                 std::thread::sleep(std::time::Duration::from_micros(800));
             });
         }
-        if std::env::var_os("EASYEMU_BLK_WORKER").is_some() {
+        if std::env::var_os("EASY_HYPERVISOR_BLK_WORKER").is_some() {
             let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
             let fds = d.blk.as_ref().and_then(|b| b.worker_fds());
             if let Some((fd_buf, fd_dir)) = fds {
@@ -497,7 +497,7 @@ impl MicroVm {
                 };
                 let wake_efd = efd;
                 std::thread::Builder::new()
-                    .name("easyemu-reactor".into())
+                    .name("easy-hypervisor-reactor".into())
                     .spawn(move || {
                         let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                             Ok(r) => r,
@@ -551,7 +551,7 @@ impl MicroVm {
             // SAFETY: dup of a valid fd; the copy is independently owned by the timer thread.
             let dup_fd = unsafe { libc::dup(vm_fd) };
             if dup_fd >= 0 {
-                // EASYEMU_TIMER_TICK (microseconds): how often the host thread wakes a PARKED vCPU so
+                // EASY_HYPERVISOR_TIMER_TICK (microseconds): how often the host thread wakes a PARKED vCPU so
                 // the run loop iterates and advances the userspace 8254 PIT (advance_pit -> IRQ0/GSI2).
                 // WHY THIS MATTERS FOR OVMF: OVMF's DXE timer events (used by the boot manager's
                 // WaitForEvent / systemd-boot's auto-select) advance on the 8254 IRQ0. Our PIT is a
@@ -559,7 +559,7 @@ impl MicroVm {
                 // timer, the loop never iterates and the PIT never ticks -> the timer event never fires
                 // -> the boot manager hangs (0 disk reads, vCPU parked). Default to a 1 kHz KICK (wake
                 // only; the loop injects the real GSI2) in split mode so a parked firmware vCPU is driven.
-                let mut us: u64 = std::env::var("EASYEMU_TIMER_TICK")
+                let mut us: u64 = std::env::var("EASY_HYPERVISOR_TIMER_TICK")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
@@ -586,8 +586,8 @@ impl MicroVm {
                             // Default: KICK ONLY (wake the vCPU); the run loop's advance_pit then
                             // injects the real 8254 IRQ0 via IOAPIC0 GSI2. Injecting a synthetic guest
                             // LVT vector here is unsafe (it does not update LAPIC timer state). Opt
-                            // INTO the synthetic injection only with EASYEMU_TICK_MSI.
-                            if std::env::var_os("EASYEMU_TICK_MSI").is_none() {
+                            // INTO the synthetic injection only with EASY_HYPERVISOR_TICK_MSI.
+                            if std::env::var_os("EASY_HYPERVISOR_TICK_MSI").is_none() {
                                 continue;
                             }
                             let vec = BSP_TIMER_VEC.load(std::sync::atomic::Ordering::Relaxed);
@@ -675,10 +675,10 @@ impl MicroVm {
                 // one. Removed; the dispatch-time drive is the correct single point.
                 // Publish the guest's LVT-timer vector for the host TIMER_TICK thread (split mode wake).
                 // Cache the env lookup: this runs on EVERY vCPU exit; std::env::var_os takes the env
-                // lock / walks the environment each time (same hot-path trap as EASYEMU_NO_UART).
+                // lock / walks the environment each time (same hot-path trap as EASY_HYPERVISOR_NO_UART).
                 {
                     static TIMER_TICK_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    if *TIMER_TICK_ON.get_or_init(|| std::env::var_os("EASYEMU_TIMER_TICK").is_some()) {
+                    if *TIMER_TICK_ON.get_or_init(|| std::env::var_os("EASY_HYPERVISOR_TIMER_TICK").is_some()) {
                     if let Ok(l) = v.vcpu_fd().get_lapic() {
                         let lvt = u32::from_le_bytes([
                             l.regs[0x320] as u8,

@@ -23,7 +23,7 @@ use crate::VmmError;
 const SMP_MAGIC_IDENT: [u8; 4] = *b"_MP_";
 const MPC_SIGNATURE: [u8; 4] = *b"PCMP";
 const MPC_SPEC: u8 = 4;
-const MPC_OEM: [u8; 8] = *b"EASYEMU ";
+const MPC_OEM: [u8; 8] = *b"EASYHIP ";
 const MPC_PRODUCT_ID: [u8; 12] = *b"000000000000";
 
 const MP_PROCESSOR: u8 = 0;

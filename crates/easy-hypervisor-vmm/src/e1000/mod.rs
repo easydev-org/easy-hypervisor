@@ -1,6 +1,6 @@
 //! A minimal Intel 82540EM (e1000) NIC model for guests whose virtio-net driver does not attach
 //! (notably Oracle Solaris 11.4's `vtionet`, which rejects virtio-net-pci entirely and needs a real
-//! `e1000g`). The device is selected with `EASYEMU_NIC=e1000`; the default remains virtio-net, so the
+//! `e1000g`). The device is selected with `EASY_HYPERVISOR_NIC=e1000`; the default remains virtio-net, so the
 //! OSes that already reach the guest are unaffected.
 //!
 //! Scope: enough of the 82540EM to let an in-guest e1000 driver bring the link up, DHCP via the
@@ -167,8 +167,8 @@ impl E1000 {
 
     fn build(gsi: u32, e1000e: bool) -> Self {
         let mut mac = NIC_MAC;
-        // Honor EASYEMU_NIC_MAC=<hex> if provided (e.g. 525400123456).
-        if let Some(h) = std::env::var_os("EASYEMU_NIC_MAC") {
+        // Honor EASY_HYPERVISOR_NIC_MAC=<hex> if provided (e.g. 525400123456).
+        if let Some(h) = std::env::var_os("EASY_HYPERVISOR_NIC_MAC") {
             if let Some(v) = parse_mac(&h.to_string_lossy()) {
                 mac = v;
             }

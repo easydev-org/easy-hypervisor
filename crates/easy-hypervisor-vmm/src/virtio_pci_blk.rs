@@ -148,7 +148,7 @@ pub struct VirtioPciBlk {
     legacy_cfg_vector: u16,
     /// Legacy MSI-X queue vector (port 0x16 when MSI-X is enabled).
     legacy_queue_vector: u16,
-    /// Legacy/transitional mode (EASYEMU_BLK_LEGACY=1): a 0.9.5 I/O-port BAR0 (devid 0x1001, rev 0,
+    /// Legacy/transitional mode (EASY_HYPERVISOR_BLK_LEGACY=1): a 0.9.5 I/O-port BAR0 (devid 0x1001, rev 0,
     /// INTx) instead of the modern-only memory transport, for legacy-only drivers (DragonFly)
     /// that bind ids 0x1000..0x103F/rev 0. Off by default so the modern path is unchanged.
     legacy_mode: bool,
@@ -188,7 +188,7 @@ impl VirtioPciBlk {
         // length: for a qcow2 the file is the compressed container, and OVMF/the guest address the
         // virtual disk. The Disk trait hides which format backs it.
         let len = disk.len();
-        let legacy_mode = std::env::var_os("EASYEMU_BLK_LEGACY").is_some();
+        let legacy_mode = std::env::var_os("EASY_HYPERVISOR_BLK_LEGACY").is_some();
         Ok(VirtioPciBlk {
             disk,
             capacity_sectors: len / SECTOR,
@@ -906,7 +906,7 @@ impl VirtioPciBlk {
                 // FreeBSD's vtblk calls this during attach; returning UNSUPP makes it log
                 // "error getting device identifier" and (in some paths) retry. Give it a stable id.
                 if let Some(d) = data_descs.first() {
-                    let id = b"easyemu-vblk0";
+                    let id = b"easy-hypervisor-vblk0";
                     let mut buf = vec![0u8; d.len as usize];
                     let n = id.len().min(buf.len());
                     buf[..n].copy_from_slice(&id[..n]);

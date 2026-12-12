@@ -1,6 +1,6 @@
 # Dual-backend proof: backend-neutral core + a real device model
 
-These harnesses compile and run the **unmodified** `crates/easyemu-vmm/src/` sources against a
+These harnesses compile and run the **unmodified** `crates/easy-hypervisor-vmm/src/` sources against a
 non-`vm-memory` backend, proving the shared stack is backend-neutral.
 
 ## 1. `virtio_ring.rs` — split-queue walker
@@ -30,15 +30,15 @@ Build:
 
 ## 2. Feature split (`kvm` vs neutral core)
 
-`easyemu-vmm` builds two ways:
+`easy-hypervisor-vmm` builds two ways:
 - `--features kvm` (default): the full Linux VMM (KVM backend, machine drivers, devices, tokio,
   io_uring, fs/sockets).
 - `--no-default-features`: only the backend-neutral core (`hv` seam + `virtio_ring`), with
   kvm-ioctls / kvm-bindings / vm-memory / libc / tokio deps **entirely absent**.
 
 Verified:
-    cargo check -p easyemu-vmm --offline                    # kvm, 186 tests pass
-    cargo check -p easyemu-vmm --offline --no-default-features   # neutral core, no KVM deps
+    cargo check -p easy-hypervisor-vmm --offline                    # kvm, 186 tests pass
+    cargo check -p easy-hypervisor-vmm --offline --no-default-features   # neutral core, no KVM deps
 
 The device models (balloon/blk/net/gpu/input) and the PCI family (pci/ahci/nvme/virtio-pci-*)
 are generic over `M: GuestMem`, so the *same source* runs on `GuestMemoryMmap` (KVM) and an

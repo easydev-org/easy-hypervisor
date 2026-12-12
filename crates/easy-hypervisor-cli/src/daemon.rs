@@ -1,8 +1,8 @@
-//! easyemu daemon control plane — a drop-in-shaped subset of easyvm's daemon HTTP API.
+//! easy-hypervisor daemon control plane — a drop-in-shaped subset of easyvm's daemon HTTP API.
 //!
 //! THE SHAPE (modelled on easyvm's `internal/daemon`): one process owns one VM and exposes an HTTP
 //! control surface so a supervisor or client drives it with `POST /api/command {json}` instead of
-//! re-launching `easyemu run` each time. This is the piece that lets easyemu replace `easyvm daemon +
+//! re-launching `easy-hypervisor run` each time. This is the piece that lets easy-hypervisor replace `easyvm daemon +
 //! qemu` for the operations a walkthrough uses: launch/stop, state, and the interactive surface
 //! (screenshot/key/click/type).
 //!
@@ -59,7 +59,7 @@ pub struct Daemon {
 
 /// The CURRENT VM slot: `launch` replaces it, `stop` clears it. The startup `--config` VM is the initial
 /// occupant. VM-specific commands (state/screenshot/key/…/stop/snapshot) act on whatever is current.
-/// (`easyemu serve` is one-VM-at-a-time, like easyvm's single slot.)
+/// (`easy-hypervisor serve` is one-VM-at-a-time, like easyvm's single slot.)
 static CURRENT: Mutex<Option<Arc<VmControl>>> = Mutex::new(None);
 
 /// The daemon-wide reverse agent listener, shared by every VM slot (a `launch` replaces the VM but the
@@ -348,7 +348,7 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
     toml.push_str("machine = \"microvm\"\n");
     // qemu's `microvm` machine defaults to split-irqchip (default_kernel_irqchip_split=true), and that
     // is the only irqchip mode that boots a FreeBSD -smp 2 guest here (the in-kernel irqchip path
-    // stalls at smp_init / the AP bring-up). easyemu's config default is `kernel`, so a daemon that
+    // stalls at smp_init / the AP bring-up). easy-hypervisor's config default is `kernel`, so a daemon that
     // relied on the default ran the wrong irqchip; emit `split` explicitly to match qemu/CH.
     toml.push_str("irqchip = \"split\"\n");
     toml.push_str(&format!("kernel = {}\n", json_str(&kernel)));
@@ -362,7 +362,7 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
     let vcpus = vcpus.unwrap_or(1);
     toml.push_str(&format!("vcpus = {vcpus}\n"));
     // `smp` is inferred from vcpus>1 in MachineConfig::from_toml, so it need not be emitted here.
-    let work_dir = s("work_dir").unwrap_or_else(|| "/tmp/easyemu-daemon".into());
+    let work_dir = s("work_dir").unwrap_or_else(|| "/tmp/easy-hypervisor-daemon".into());
     toml.push_str(&format!("work_dir = {}\n", json_str(&work_dir)));
     // Expose the serial console at <work_dir>/console.log (like easyvm) unless the caller overrides it.
     let serial = s("serial_log").unwrap_or_else(|| format!("{work_dir}/console.log"));
@@ -595,7 +595,7 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             let path = req
                 .get("path")
                 .and_then(|v| v.as_str())
-                .unwrap_or("/tmp/easyemu.snap");
+                .unwrap_or("/tmp/easy-hypervisor.snap");
             let Some((host, len)) = ctl.ram.clone() else {
                 return err("no RAM region to restore");
             };
@@ -622,7 +622,7 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             let path = req
                 .get("path")
                 .and_then(|v| v.as_str())
-                .unwrap_or("/tmp/easyemu.snap");
+                .unwrap_or("/tmp/easy-hypervisor.snap");
             let Some((host, len)) = ctl.ram.clone() else {
                 return err("no RAM region to snapshot");
             };

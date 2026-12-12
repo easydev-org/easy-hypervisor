@@ -1,7 +1,7 @@
-# easyemu — Rust VMM 架构设计（基于 rust-vmm 生态）
+# easy-hypervisor — Rust VMM 架构设计（基于 rust-vmm 生态）
 
 > 目标：一个 **x86_64-on-x86_64、KVM-only、Linux-only、现代 virtio、桌面交互优先** 的 VMM，替代当前 Go+QEMU 的 easyvm daemon。
-> 差异化：bhyve/Firecracker 是 headless 的；**easyemu 原生把「桌面交互」（virtio-gpu 显示 + 键鼠输入 + 帧缓冲/录屏 + noVNC）当一等公民**，并且**支持 UEFI 生态（OVMF 引导 Windows 与 OpenCore 引导 macOS）**，而 Firecracker/bhyve 都不做这两类 guest。
+> 差异化：bhyve/Firecracker 是 headless 的；**easy-hypervisor 原生把「桌面交互」（virtio-gpu 显示 + 键鼠输入 + 帧缓冲/录屏 + noVNC）当一等公民**，并且**支持 UEFI 生态（OVMF 引导 Windows 与 OpenCore 引导 macOS）**，而 Firecracker/bhyve 都不做这两类 guest。
 
 > **两条机型线**：`microvm`（Linux 极简、virtio-mmio、-kernel 直启）与 `q35`（完整 PCIe + UEFI，Windows/macOS）。
 
@@ -9,10 +9,10 @@
 
 ## 产品定位（最重要的一条，决定一切取舍）
 
-**easyemu 是为「非 headless + 有桌面」设计的 VMM。这是它和 Cloud Hypervisor (CH) / Firecracker (FC) 的根本区别。**
+**easy-hypervisor 是为「非 headless + 有桌面」设计的 VMM。这是它和 Cloud Hypervisor (CH) / Firecracker (FC) 的根本区别。**
 
 - CH / FC 是**纯 headless 的云端 hypervisor**：CH 全仓 **0 个显示设备**（无 virtio-gpu、无 VGA、无 framebuffer）；FC 同理。它们优化的是"无显卡服务器 VM"。
-- easyemu **把「能显示、能远程看/操作桌面」当一等公民**：`virtio_gpu.rs`（virtio-gpu 2D）+ `vnc.rs`（内置 RFB 3.8 显示服务器 + 键鼠输入转发）。这是 easyvm 的 Arch/i3 等桌面场景实际依赖的，也是 CH/FC 结构性做不到的（不是它们功能缺失，是定位不要）。
+- easy-hypervisor **把「能显示、能远程看/操作桌面」当一等公民**：`virtio_gpu.rs`（virtio-gpu 2D）+ `vnc.rs`（内置 RFB 3.8 显示服务器 + 键鼠输入转发）。这是 easyvm 的 Arch/i3 等桌面场景实际依赖的，也是 CH/FC 结构性做不到的（不是它们功能缺失，是定位不要）。
 
 ### 能力边界（务必如实表述，别夸大成"支持 GPU"）
 - 我们有的是 **virtio-gpu 2D framebuffer + 内置 VNC**：能显示桌面、能 VNC 远程看/操作、OVMF/Linux 能拿到 linear framebuffer、Xorg/Xfce 等用 **guest 内软件渲染（llvmpipe）** 能起图形。
@@ -20,18 +20,18 @@
 - 所以对外应说"**支持虚拟 2D 显示 + 远程桌面**"，**不要说"支持 GPU"**。真 3D 加速需要接 virglrenderer（独立大工程，qemu 有，我们和 CH 都没有）。
 
 ### 各 guest 支持现状（核实过源码/实测）
-| Guest | easyemu | CH | FC | 说明 |
+| Guest | easy-hypervisor | CH | FC | 说明 |
 |---|---|---|---|---|
 | Linux server (headless) | ✅ | ✅ | ✅ | 三者都强 |
-| Linux 桌面 (i3/Xfce, 软件渲染) | ✅ 到登录/桌面 | ❌ 无显示起不来 | ❌ 无显示 | **easyemu 差异化** |
-| FreeBSD / NetBSD | ✅ split 到 login | ✅/部分 | ❌/部分 | easyemu 实测更全 |
-| Unikraft / WAMR (multiboot) | ✅ 执行 wasm | ❌ | ❌ | **easyemu 差异化** |
+| Linux 桌面 (i3/Xfce, 软件渲染) | ✅ 到登录/桌面 | ❌ 无显示起不来 | ❌ 无显示 | **easy-hypervisor 差异化** |
+| FreeBSD / NetBSD | ✅ split 到 login | ✅/部分 | ❌/部分 | easy-hypervisor 实测更全 |
+| Unikraft / WAMR (multiboot) | ✅ 执行 wasm | ❌ | ❌ | **easy-hypervisor 差异化** |
 | Windows (UEFI) | ⚠️ 理论可 (pc+OVMF)，缺 TPM2/没 CI | ✅ 成熟 (UEFI+TPM2+CI) | ❌ | CH 领先 |
 | macOS | ❌ 缺 AppleSMC/OSK（有 GPU 无 SMC） | ❌ 无 GPU/无 SMC | ❌ | 双方都缺 |
 | illumos | ❌ 缺传统 SATA/VGA 设备层 | ❌ 缺 | ❌ | 双方都缺 |
 
 ### 为什么 qemu 能做 macOS/illumos 而 CH 不能（架构层差异）
-qemu 是"全架构、全设备、带 BIOS/SeaBIOS 的通用模拟器"（~12457 文件、hw/ 下 1531 个设备、支持 21 架构、62 个显示设备、68 个 USB 文件）；CH 是"UEFI + virtio-only + PCIe"的极简云端 VM（~609 文件、41 个设备、仅 x86_64/aarch64/riscv64；**无 BIOS 引导**、**无 VGA/USB/音频/SATA**、**无传统设备层**）。macOS/illumos 恰好全落在 CH 的这些设计边界之外。easyemu 定位贴近 CH/FC（极简），但**多做了 2D 显示 + multiboot**，所以在"桌面 + unikernel"上领先、在"Windows UEFI 成熟度"上落后于 CH、在 macOS/illumos 上和 CH 同样不支持。
+qemu 是"全架构、全设备、带 BIOS/SeaBIOS 的通用模拟器"（~12457 文件、hw/ 下 1531 个设备、支持 21 架构、62 个显示设备、68 个 USB 文件）；CH 是"UEFI + virtio-only + PCIe"的极简云端 VM（~609 文件、41 个设备、仅 x86_64/aarch64/riscv64；**无 BIOS 引导**、**无 VGA/USB/音频/SATA**、**无传统设备层**）。macOS/illumos 恰好全落在 CH 的这些设计边界之外。easy-hypervisor 定位贴近 CH/FC（极简），但**多做了 2D 显示 + multiboot**，所以在"桌面 + unikernel"上领先、在"Windows UEFI 成熟度"上落后于 CH、在 macOS/illumos 上和 CH 同样不支持。
 
 ---
 
@@ -49,7 +49,7 @@ qemu 是"全架构、全设备、带 BIOS/SeaBIOS 的通用模拟器"（~12457 �
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│ easyemu daemon (1 process, 1 VM)                          │
+│ easy-hypervisor daemon (1 process, 1 VM)                          │
 │                                                           │
 │  ┌──────────────┐   ┌──────────────┐   ┌───────────────┐  │
 │  │ api task      │   │ vmm task     │   │ console task  │  │
@@ -80,7 +80,7 @@ qemu 是"全架构、全设备、带 BIOS/SeaBIOS 的通用模拟器"（~12457 �
 | virtio 队列 | `virtio-queue` | rust-vmm | split/packed ring、descriptor 链、feature negotiation |
 | virtio 设备实现 | `virtio-devices` (Cloud Hypervisor) 或自研 | cloud-hypervisor | blk/net/console/fs 可复用；**gpu/input 自研** |
 | 事件/异步 | `event-manager` (rust-vmm) + `epoll` | rust-vmm | epoll 事件循环、eventfd |
-| VNC server | 自研（RFB 3.8，内置 5900） | — | 把 virtio-gpu 帧缓冲编码成 RFB；**easyemu 自带，不依赖 qemu** |
+| VNC server | 自研（RFB 3.8，内置 5900） | — | 把 virtio-gpu 帧缓冲编码成 RFB；**easy-hypervisor 自带，不依赖 qemu** |
 | 输入协议 | 自研（unix socket + JSON 行） | — | click/key/type/drag → virtio-input |
 | 日志/指标 | `tracing` + `metrics` | — | 结构化日志 |
 | 序列化 | `serde` + `serde_json` | — | 输入协议 / 状态 |
@@ -90,37 +90,37 @@ qemu 是"全架构、全设备、带 BIOS/SeaBIOS 的通用模拟器"（~12457 �
 | **UEFI 固件** | 预编译 OVMF（不重写） | EDK2 | `/usr/share/OVMF/*.fd` 当 pflash 加载 |
 | **TPM** | `swtpm`（外部进程） | — | Windows 11 需要；VMM 只连它的 socket |
 
-**关键决策**：virtio-blk / virtio-net / virtio-console / virtio-vsock 用 `virtio-devices` 的成熟实现；**virtio-gpu + virtio-input 自研**（这正是 easyemu 的差异化，也是 rust-vmm 没有的）。
+**关键决策**：virtio-blk / virtio-net / virtio-console / virtio-vsock 用 `virtio-devices` 的成熟实现；**virtio-gpu + virtio-input 自研**（这正是 easy-hypervisor 的差异化，也是 rust-vmm 没有的）。
 
 ---
 
 ## 3. 模块划分
 
 ```
-easyemu/
+easy-hypervisor/
 ├── crates/
-│   ├── easyemu-vmm/        # KVM 初始化、内存布局、vCPU 线程、机型(microvm/q35)
-│   ├── easyemu-devices/    # virtio 设备装配 (复用 virtio-devices + 自研 gpu/input)
-│   ├── easyemu-display/    # virtio-gpu 帧缓冲采集 + 内置 VNC(RFB 3.8) 服务器
-│   ├── easyemu-input/      # 自定义输入协议 (unix socket) → virtio-input 事件注入
-│   ├── easyemu-net/        # tap 创建、vhost 可选
-│   ├── easyemu-block/      # raw/qcow2 后端, overlay 支持
-│   ├── easyemu-config/     # easyemu 自己的机器配置 (TOML/flag)，不是 qemu argv
-│   └── easyemu-cli/        # 二进制入口 `easyemu run --config ...`
+│   ├── easy-hypervisor-vmm/        # KVM 初始化、内存布局、vCPU 线程、机型(microvm/q35)
+│   ├── easy-hypervisor-devices/    # virtio 设备装配 (复用 virtio-devices + 自研 gpu/input)
+│   ├── easy-hypervisor-display/    # virtio-gpu 帧缓冲采集 + 内置 VNC(RFB 3.8) 服务器
+│   ├── easy-hypervisor-input/      # 自定义输入协议 (unix socket) → virtio-input 事件注入
+│   ├── easy-hypervisor-net/        # tap 创建、vhost 可选
+│   ├── easy-hypervisor-block/      # raw/qcow2 后端, overlay 支持
+│   ├── easy-hypervisor-config/     # easy-hypervisor 自己的机器配置 (TOML/flag)，不是 qemu argv
+│   └── easy-hypervisor-cli/        # 二进制入口 `easy-hypervisor run --config ...`
 └── Cargo.toml (workspace)
 ```
 
-> 不再有 `easyemu-protocol`(REST 兼容) crate —— 那是 M0 的误判。easyemu 用**自己的** `easyemu-config`（启动）与 `easyemu-input`（交互）。
+> 不再有 `easy-hypervisor-protocol`(REST 兼容) crate —— 那是 M0 的误判。easy-hypervisor 用**自己的** `easy-hypervisor-config`（启动）与 `easy-hypervisor-input`（交互）。
 
-### 3.1 easyemu-vmm（核心）
+### 3.1 easy-hypervisor-vmm（核心）
 - `Vm::new(kvm, config)`：`KVM_CREATE_VM`，内存 region 映射（`vm-memory`），IRQ chip（`KVM_CREATE_IRQCHIP`，microvm 用 IOAPIC/PIC 视需要）。
 - `Vcpu::run()`：注册 `kvm_run` mmap，`KVM_RUN` 循环，处理 `KVM_EXIT_IO`（PIO）、`KVM_EXIT_MMIO`、`KVM_EXIT_IRQ_WINDOW_OPEN`、`KVM_EXIT_SHUTDOWN`。
 - **microvm 机型**：只实现 `-machine microvm` 这一种（virtio-mmio 总线），不做 q35/i440fx/ISA/PCI 全集。桌面需要 PCIe（virtio-vga 是 PCI 设备）→ 实现 **PCIe host bridge 的最小集** 或直接用 `virtio-gpu` over MMIO+qemu 的 `virtio-vga` 等价物。**MVP 先用 virtio-mmio（无 GPU），桌面阶段加最小 PCIe**。
 - **ACPI**：microvm 用最小 ACPI 表（RSDP/XSDT/MADT，可参考 Firecracker/Cloud Hypervisor 的实现），或 `acpi_tables` crate。
 
-### 3.2 easyemu-devices
+### 3.2 easy-hypervisor-devices
 - `virtio-blk`：`virtio-devices` 的 `Block`（mmap 后端 + 可选 io_uring）。
-- `virtio-net`：`virtio-devices` 的 `Net` + tap（`easyemu-net`）。MVP 可先 no-net。
+- `virtio-net`：`virtio-devices` 的 `Net` + tap（`easy-hypervisor-net`）。MVP 可先 no-net。
 - `virtio-console` / `virtio-serial`：guest agent、串口日志（CI walks 依赖 `console.log`）。
 - `virtio-gpu`（自研）：virtio-gpu 规范 1.0+，2D 资源 + 帧缓冲；virgl/3D 后期。
 - `virtio-input`（自研）：键盘/鼠标/tablet 事件注入（桌面交互）。
@@ -163,7 +163,7 @@ easyemu/
 
 **新增 crate / 依赖**：
 - `acpi_tables`（rust-vmm/cloud-hypervisor）生成 ACPI 表。
-- 自研 `easyemu-firmware`（加载 OVMF CODE+VARS 到 pflash、注入 OSK 到 fw_cfg）。
+- 自研 `easy-hypervisor-firmware`（加载 OVMF CODE+VARS 到 pflash、注入 OSK 到 fw_cfg）。
 - 自研 q35 最小 PCIe（或用 cloud-hypervisor 的 `pci` 模块参考）。
 - TPM：接 `swtpm`（外部进程，qemu 也这么做），不内嵌 TPM 实现。
 
@@ -171,30 +171,30 @@ easyemu/
 - **M6 — UEFI + q35 + Windows**：OVMF 加载、q35 PCIe、AHCI、TPM2、stdvga，boot Windows 到桌面，noVNC 可见。约 6–8 周。
 - **M7 — macOS/OpenCore**：AppleSMC + OSK + cpuid 伪装 + NVMe，OpenCore 引导 macOS。约 6–10 周（macOS 对 CPU/ACPI 极敏感，调试成本高）。
 
-### 3.3 easyemu-console（桌面交互的核心）
+### 3.3 easy-hypervisor-console（桌面交互的核心）
 - 从 virtio-gpu 输出采集帧（共享内存/scanout buffer）。
 - 编码成 **RFB (VNC) 协议** 供 noVNC 页显示（替代 qemu 的 `-vnc` + websockify）。
 - 复用现有 `/usr/share/novnc` 静态页 + `/websockify` ws 桥。
 - 录屏：定时采样帧 → ffmpeg（`-f rawvideo`）或直接编 mp4。
 
-### 3.4 easyemu-input
+### 3.4 easy-hypervisor-input
 - 把 `/api/click` `{x,y}`、`/api/key` `{key}`、`/api/type` `{text}`、`/api/drag` 翻译成 virtio-input（evdev）事件，注入 guest。
-- **这是 easyemu 的卖点**：不只是「能显示」，而是「能像人一样操作」。
+- **这是 easy-hypervisor 的卖点**：不只是「能显示」，而是「能像人一样操作」。
 
 ---
 
-## 4. easyemu 自己的接口（不是 QEMU 仿制品）
+## 4. easy-hypervisor 自己的接口（不是 QEMU 仿制品）
 
-**决策：easyemu 是一个独立 VMM 后端，不复刻 QEMU 的 CLI argv，也不实现 QMP server。** 它有自己的配置入口、自己的输入协议、内置 VNC。目标是「替代 QEMU 在栈里的位置」，而不是「冒充 QEMU」。
+**决策：easy-hypervisor 是一个独立 VMM 后端，不复刻 QEMU 的 CLI argv，也不实现 QMP server。** 它有自己的配置入口、自己的输入协议、内置 VNC。目标是「替代 QEMU 在栈里的位置」，而不是「冒充 QEMU」。
 
-### 4.1 启动配置（easyemu 自己的）
+### 4.1 启动配置（easy-hypervisor 自己的）
 
 用**结构化配置**（TOML/JSON 或命令行 flag），不是 qemu 那种 `-drive file=...,if=none,id=tgt` 字符串拼装：
 
 ```
-easyemu run --config machine.toml
+easy-hypervisor run --config machine.toml
 # 或命令行：
-easyemu run \
+easy-hypervisor run \
   --machine microvm \                # microvm | q35
   --memory 1536 --vcpus 4 \
   --disk /disks/arch.raw --disk-overlay \
@@ -205,11 +205,11 @@ easyemu run \
   --work /work
 ```
 
-`q35` 加：`--firmware /usr/share/OVMF/OVMF_CODE_4M.fd --vars ...`、`--tpm ...`、`--ahci`/`--nvme` 等。这些是 **easyemu 的 flag 名**，与 qemu 无关。
+`q35` 加：`--firmware /usr/share/OVMF/OVMF_CODE_4M.fd --vars ...`、`--tpm ...`、`--ahci`/`--nvme` 等。这些是 **easy-hypervisor 的 flag 名**，与 qemu 无关。
 
-### 4.2 自定义输入协议（easyemu 原生）
+### 4.2 自定义输入协议（easy-hypervisor 原生）
 
-一个**小而稳定的自有协议**，用于桌面交互（这是 easyemu 的卖点）。可以是同进程 API、unix socket，或 HTTP：
+一个**小而稳定的自有协议**，用于桌面交互（这是 easy-hypervisor 的卖点）。可以是同进程 API、unix socket，或 HTTP：
 
 ```
 input.pointer_move  { x, y }              # 绝对坐标（tablet），像素
@@ -220,29 +220,29 @@ input.text          { text }              # 逐字符
 input.reset
 ```
 
-- 语义由 easyemu 定义，**直接映射到 virtio-input 事件**（不是 QEMU 的 `input-send-event`/`send-key` 那套 union）。
-- 传输层可以是本地 unix socket（`<work>/easyemu.sock`）或一个极薄的 HTTP；**先做 unix socket + JSON 行协议**，简单、无依赖。
+- 语义由 easy-hypervisor 定义，**直接映射到 virtio-input 事件**（不是 QEMU 的 `input-send-event`/`send-key` 那套 union）。
+- 传输层可以是本地 unix socket（`<work>/easy-hypervisor.sock`）或一个极薄的 HTTP；**先做 unix socket + JSON 行协议**，简单、无依赖。
 
 ### 4.3 内置 VNC 服务器
 
-- easyemu **自己跑 VNC（RFB 3.8）服务器**，监听 `127.0.0.1:5900`（或配置）。
+- easy-hypervisor **自己跑 VNC（RFB 3.8）服务器**，监听 `127.0.0.1:5900`（或配置）。
 - 帧来源是 **virtio-gpu 的 scanout 帧缓冲**（不是 qemu 的 `-vnc`）。
-- noVNC 页（`/usr/share/novnc`）连的仍是 VNC，但现在是 easyemu 的 VNC，不是 qemu 的。
-- 若将来要浏览器直连，easyemu 也可内置 websockify（把 RFB 包成 WebSocket）——但那属于显示层，不是输入协议。
+- noVNC 页（`/usr/share/novnc`）连的仍是 VNC，但现在是 easy-hypervisor 的 VNC，不是 qemu 的。
+- 若将来要浏览器直连，easy-hypervisor 也可内置 websockify（把 RFB 包成 WebSocket）——但那属于显示层，不是输入协议。
 
 ### 4.4 与 easyvm Go daemon 的关系
 
-**暂不兼容。** easyemu 先做成一个能独立 `run` 起 microvm/q35、能 noVNC 看画面、能收发输入协议的进程。将来 Go daemon 若要驱动它，再在 easyemu 上加一层适配即可（那时契约已稳定）。**现在不背 easyvm 的 REST 包袱。**
+**暂不兼容。** easy-hypervisor 先做成一个能独立 `run` 起 microvm/q35、能 noVNC 看画面、能收发输入协议的进程。将来 Go daemon 若要驱动它，再在 easy-hypervisor 上加一层适配即可（那时契约已稳定）。**现在不背 easyvm 的 REST 包袱。**
 
-> 这与我 M0 早先误做的「复制 daemon 的 Request/Response/State REST」正相反：那部分要删，换成 easyemu 自身的配置 + 输入协议。
+> 这与我 M0 早先误做的「复制 daemon 的 Request/Response/State REST」正相反：那部分要删，换成 easy-hypervisor 自身的配置 + 输入协议。
 
 ---
 
 ## 5. 里程碑（MVP → 生产）
 
 ### M0 — 骨架（1 周）
-- workspace + crate 划分；`easyemu serve --work/--http` 起 axum；`/healthz`、`/api/state`。
-- `easyemu-protocol` 完整 serde 定义 + 单测（与 Go 的 JSON 对拍）。
+- workspace + crate 划分；`easy-hypervisor serve --work/--http` 起 axum；`/healthz`、`/api/state`。
+- `easy-hypervisor-protocol` 完整 serde 定义 + 单测（与 Go 的 JSON 对拍）。
 
 ### M1 — 能 boot（2–3 周）
 - KVM + `vm-memory` + 内存布局 + `KVM_RUN` 循环（PIO/MMIO）。
@@ -300,7 +300,7 @@ input.reset
 | macOS（AppleSMC+OSK+cpuid 伪装+收尾）| +0.5–1 万 |
 | **全量合计** | **6–9.5 万行 Rust** |
 
-> 对比：Firecracker（headless microvm，无 GPU/无 UEFI/无 Windows/macOS）~5–6 万行 Rust。easyemu 在它之上加了**桌面交互 + UEFI/Windows/macOS**，多出约 1–3 万行是合理的。
+> 对比：Firecracker（headless microvm，无 GPU/无 UEFI/无 Windows/macOS）~5–6 万行 Rust。easy-hypervisor 在它之上加了**桌面交互 + UEFI/Windows/macOS**，多出约 1–3 万行是合理的。
 
 
 ---
@@ -321,15 +321,15 @@ input.reset
 ## 7. 与现有架构的关系
 
 - **保留**：发行版构建（`sd-microvm` 的 nixos/arch/bootdistro 等）、盘/内核产物、CI walkthrough、easyvm-client 的 `easyvm` Python 包（它只调 HTTP API，Rust 版协议兼容即可）。
-- **替换**：只替换 **daemon 进程**（Go+QEMU 的 `easyvm serve`）为 `easyemu serve`。镜像 tag 换新即可。
+- **替换**：只替换 **daemon 进程**（Go+QEMU 的 `easyvm serve`）为 `easy-hypervisor serve`。镜像 tag 换新即可。
 - **收益**：单二进制、无 qemu 依赖、原生桌面交互、Rust 内存安全、更小的攻击面/体积；且 virgl/llvmpipe 直接内置，解决 GNOME Wayland 的 render node 问题。
 
 ---
 
 ## 8. 下一步（可执行 PoC）
 
-1. 建 workspace + `easyemu-protocol`（serde 对拍现 daemon JSON）。
-2. `easyemu-vmm` 起 KVM microvm，`KVM_RUN` 循环打印 `KVM_EXIT_*`。
+1. 建 workspace + `easy-hypervisor-protocol`（serde 对拍现 daemon JSON）。
+2. `easy-hypervisor-vmm` 起 KVM microvm，`KVM_RUN` 循环打印 `KVM_EXIT_*`。
 3. virtio-blk + 串口，boot `microvm-bzImage` 到 login（**第一里程碑证明**）。
 4. 然后 M3 桌面线。
 
@@ -344,7 +344,7 @@ input.reset
 > 但 systemd 的**每个操作仍固定卡 ~30.7 秒**才推进（未到 login），这是与设备访问独立的**跨核同步/超时**
 > 缺陷，尚未修复。下面各节是历史调查记录（自相矛盾处按其时间先后自洽），最权威的是文末「最新进展」。
 
-microvm 单 vCPU 可完整启动到 systemd/登录。多 vCPU(`EASYEMU_SMP=1`)已能创建 AP 并经 INIT/SIPI
+microvm 单 vCPU 可完整启动到 systemd/登录。多 vCPU(`EASY_HYPERVISOR_SMP=1`)已能创建 AP 并经 INIT/SIPI
 拉起(客机 `smp: Brought up N CPUs`)，但随后 **BSP 在 `kernel_init_freeable`(约 `clk: Disabling unused
 clocks` 后)park 在 KVM_RUN**，只有 1 次 blk notify，BSP 心跳冻结，未到达用户态。
 
@@ -357,7 +357,7 @@ clocks` 后)park 在 KVM_RUN**，只有 1 次 blk notify，BSP 心跳冻结，�
 
 **结论**:本 pod 的嵌套 KVM 无法经"内核 IOAPIC/LAPIC"路径把 microvm 启动推过 `clk`(**qemu 同样如此**,
 与 CPU 数无关)。我们的用户态 MSI 让 1-vCPU 可用;但 >1-vCPU 需要每 vCPU 的 LAPIC timer/IPI 广播,在本环境
-内存取不到,故 SMP 仍为实验性(`EASYEMU_SMP=1`),默认单 vCPU 可用。这不是可在此环境内修复的 VMM 缺陷,
+内存取不到,故 SMP 仍为实验性(`EASY_HYPERVISOR_SMP=1`),默认单 vCPU 可用。这不是可在此环境内修复的 VMM 缺陷,
 而是宿主/嵌套虚拟化的中断投递限制;要在裸机 KVM 上验证 SMP 才更有意义。
 
 ### 更正 (2026-12, 后续验证)
@@ -366,8 +366,8 @@ clocks` 后)park 在 KVM_RUN**，只有 1 次 blk notify，BSP 心跳冻结，�
 `easyvm-arch login: vmuser (automatic login)`**(638 行、134 行 systemd)。所以多 vCPU 的卡死**是
 in-kernel-irqchip 的问题,split-irqchip 才是正确路径**。
 
-已实现 `EASYEMU_SPLIT=1`(启用 `KVM_CAP_SPLIT_IRQCHIP`,替代 `KVM_CREATE_IRQCHIP`;跳过会 ENOENT 的
-IRQCHIP GSI 路由与 create_pit2)。实测 `EASYEMU_SMP=1 EASYEMU_SPLIT=1` 的 2-vCPU 已能**越过 `clk`,
+已实现 `EASY_HYPERVISOR_SPLIT=1`(启用 `KVM_CAP_SPLIT_IRQCHIP`,替代 `KVM_CREATE_IRQCHIP`;跳过会 ENOENT 的
+IRQCHIP GSI 路由与 create_pit2)。实测 `EASY_HYPERVISOR_SMP=1 EASY_HYPERVISOR_SPLIT=1` 的 2-vCPU 已能**越过 `clk`,
 挂载 root、`Pivoted into new rootfs`、启动 systemd**(2 核活跃),目前停在 systemd 首个服务的 exec
 (split 模式下还缺用户态 PIC/IOAPIC0——GSI 0-23 的 legacy 中断)。下一步:实现用户态 IOAPIC0(复用
 `ioapic.rs`)接管 GSI 0-23 + 用户态 PIT tick,即可推进到登录。
@@ -396,9 +396,9 @@ IRQCHIP GSI 路由与 create_pit2)。实测 `EASYEMU_SMP=1 EASYEMU_SPLIT=1` 的 
 故 IOAPIC0/PIT 方向**已被实测证伪**;真正的剩余点是 2-vCPU 的 virtio-blk 完成中断在密集 I/O 后停止送达。
 
 ### 更正:latch 并未楔死;2-vCPU 卡点仍未定位到可修的单点
-后续插桩(`EASYEMU_MSIDBG` VSIG)显示 virtio MSI latch **正常循环**(pending=true→deassert→latch=false,4075 次),**没有楔死**。进一步实测:
+后续插桩(`EASY_HYPERVISOR_MSIDBG` VSIG)显示 virtio MSI latch **正常循环**(pending=true→deassert→latch=false,4075 次),**没有楔死**。进一步实测:
 - 增大内存(2048MiB)仍 414 卡 systemd;**不是分页 I/O 量**。
-- 在 QUEUE_NOTIFY 的 MMIO 处理里**同步注入** blk 完成 MSI(`EASYEMU_SYNC_BLK_IRQ`)仍 414;**不是注入时机**。
+- 在 QUEUE_NOTIFY 的 MMIO 处理里**同步注入** blk 完成 MSI(`EASY_HYPERVISOR_SYNC_BLK_IRQ`)仍 414;**不是注入时机**。
 - 用户态 IOAPIC0+PIT 反而回归到 386(见上)。
 
 所以此前"virtio-blk 完成中断楔死"的判断也被证伪。2-vCPU 卡在 `Hostname set` 后是 **BSP+AP 同时 park**,且 1-vCPU 全好、时钟/IOAPIC/TSD/split 都已在 1-vCPU 验证可用。剩余只能靠**给 qemu 打桩导出其 AP 首次运行时的 KVM_GET_LAPIC/SREGS/MSR**,逐字段对比我们的 AP 初始化——需要在 pod 内拉 qemu 源码并重编译(较重),或换裸机 KVM。这是当前唯一未做、有据可依的路径。
@@ -410,7 +410,7 @@ IRQCHIP GSI 路由与 create_pit2)。实测 `EASYEMU_SMP=1 EASYEMU_SPLIT=1` 的 
 可运行 qemu。
 
 同时静态阅读 qemu 源码确认:**qemu 在正常 AP 启动时并不调用 `KVM_SET_LAPIC`**(只在迁移/状态加载时),
-AP 走内核 INIT/SIPI——与 easyemu 相同。故"缺 AP LAPIC seed"假设**不成立**。
+AP 走内核 INIT/SIPI——与 easy-hypervisor 相同。故"缺 AP LAPIC seed"假设**不成立**。
 
 实测复核:2-vCPU split 稳定到 `Hostname set` 后 BSP+AP 双 park(非偶发:vda 每次都出现,hostname 大多数到)。
 已排除的全部方向:IOAPIC0/PIT(回归)、MSI latch(正常循环)、RAM/注入时机、TSC/TSD/nohz/idle/APICBASE/
@@ -429,8 +429,8 @@ I/O(0x3f8/0x3f9/0x3fd)上自旋约 15000 次**(在跑用户态 serial/getty 代�
 串口循环就再不能被 IPI 抢占/唤醒,导致 systemd 跨 CPU 同步死锁。
 
 这与 qemu 的差异无法在本 pod 用运行期对照确定:打桩 qemu 源码构建被缺 pc-bios blobs 阻塞;而静态阅读 qemu
-源码确认它在正常 AP 启动时**不调用 `KVM_SET_LAPIC`**(与 easyemu 相同)。故根因指向**宿主/嵌套 KVM 对二级
-vCPU 的中断投递**,而非 easyemu 缺少某段初始化。
+源码确认它在正常 AP 启动时**不调用 `KVM_SET_LAPIC`**(与 easy-hypervisor 相同)。故根因指向**宿主/嵌套 KVM 对二级
+vCPU 的中断投递**,而非 easy-hypervisor 缺少某段初始化。
 
 ### qemu AP 初始化实测(upstream v9.0.0 打桩,已成功构建)
 用代理 clone upstream qemu(--depth1, roms 子模块)并打桩(`kvm_arch_put_registers` 里对 AP 做
@@ -444,11 +444,11 @@ AP1 EVENTS: sipi=0 intr_inj=0 nmi_pend=0 flags=3d
 AP1 MPSTATE=1 (UNINITIALIZED)
 ```
 即 **qemu 的 AP 在 reset 态(实模式 / MP_STATE=UNINITIALIZED),与 KVM 默认 AP reset 一致**;
-qemu 只是显式设置一遍。在 easyemu 里同样显式设置 SREGS(cs.base=0xffff0000/sel=0xf000/cr0=0x60000010/efer=0)
+qemu 只是显式设置一遍。在 easy-hypervisor 里同样显式设置 SREGS(cs.base=0xffff0000/sel=0xf000/cr0=0x60000010/efer=0)
 + MP_STATE=UNINITIALIZED 后:仍 409(与基线相同)——说明**这不是差异点**(KVM 默认已给相同状态)。
 同理 MSR/APICBASE 也不必设置(qemu 的 MTRRdefType=0=reset 默认;我们的 E011 反而有害)。
 
-**结论**:AP 初始化(MSR/SREGS/MP_STATE/APICBASE)qemu 与 easyemu 等价,**不是 2-vCPU 卡点**。
+**结论**:AP 初始化(MSR/SREGS/MP_STATE/APICBASE)qemu 与 easy-hypervisor 等价,**不是 2-vCPU 卡点**。
 AP 卡点仍是:AP 进用户态串口循环、IF=0、不响应 IPI(客机 watchdog 自证),而这是运行期中断投递,
 非初始化差异。至此 qemu 源码级别的 AP 初始化对照**已完成并排除**,剩余只在对运行期 AP 中断投递的进一步
 内核级追踪或换裸机环境。
@@ -459,7 +459,7 @@ AP 卡点仍是:AP 进用户态串口循环、IF=0、不响应 IPI(客机 watchd
 AP LAPIC: svr=1ff tpr=10 lvt_timer=400ec(periodic,vec ec) ticr=0(未装载) isr=0 irr=0
 mp_state=0(RUNNABLE) iflag=false(IF=0) cpl=0 rip=固定(port in/out 指令)
 ```
-把 AP 串口输出单独落盘(`EASYEMU_AP_SERFILE`),AP 的 **15408 字节全部是同一段
+把 AP 串口输出单独落盘(`EASY_HYPERVISOR_AP_SERFILE`),AP 的 **15408 字节全部是同一段
 `WARNING: ... cpuid-deps.c:127 at do_clear_cpu_cap CPU#1 swapper/1` 的 backtrace ×4**——
 即 AP 卡在 **`start_secondary` → `early_init_intel` → `setup_clear_cpu_cap` → `do_clear_cpu_cap`
 的 WARN**,并在 **IF=0 下不停把该 backtrace 刷到串口**(串口回放死循环),所以既收不到 IPI 也无法推进。
@@ -484,15 +484,15 @@ leaf1:    eax=606a6 ebx=20800(logical=2,apic=0) ecx=f7fab227 edx=1fabfbff
 leaf7.0:  eax=0 ebx=f1bf07ab ecx=415f4e edx=bc000410
 80000001: eax=606a6 ecx=121 edx=2c100800
 ```
-easyemu 合成 Skylake:leaf1 ebx=10800(logical=1)、leaf7 ecx/edx=0、80000001 edx=28100800。
+easy-hypervisor 合成 Skylake:leaf1 ebx=10800(logical=1)、leaf7 ecx/edx=0、80000001 edx=28100800。
 按 qemu 修正 **leaf1 EBX 逻辑核数=ncpus、初始 APIC id=本 vCPU、EDX bit28 HTT**:2-vCPU 下 **仍 409,`do_clear_cpu_cap` 警告仍 10 次**——leaf1 计数/HTT 不是根因。
 
-再次确认:AP `ioout` 在 ~13000 **停住(t8==t18 不再增长)**,即 AP 写完 4 段 WARN backtrace 后**在固定 RIP + IF=0 自旋(锁)**;且 `EASYEMU_RAW_CPUID`(宿主 CPUID,与 qemu 同源)仍触发该 WARN,而 qemu `-cpu host` 0 次。故差异不在 CPUID 内容(host vs host 应相同),而在**我们给 AP 施加的某个非 CPUID 内容的状态**或 qemu 对 CPUID 的额外规范化,导致 guest 7.3.7 内核在 AP 上判定某 feature 越界(WARN_ON(feature>=MAX_FEATURE_BITS))并自旋。
+再次确认:AP `ioout` 在 ~13000 **停住(t8==t18 不再增长)**,即 AP 写完 4 段 WARN backtrace 后**在固定 RIP + IF=0 自旋(锁)**;且 `EASY_HYPERVISOR_RAW_CPUID`(宿主 CPUID,与 qemu 同源)仍触发该 WARN,而 qemu `-cpu host` 0 次。故差异不在 CPUID 内容(host vs host 应相同),而在**我们给 AP 施加的某个非 CPUID 内容的状态**或 qemu 对 CPUID 的额外规范化,导致 guest 7.3.7 内核在 AP 上判定某 feature 越界(WARN_ON(feature>=MAX_FEATURE_BITS))并自旋。
 
 已穷尽的可控项:AP MSR/SREGS/MP_STATE/LAPIC(等价 qemu)、leaf1 计数/HTT、IOAPIC0/PIT、TSC、latch、idle/nohz。剩余需对 guest 内核在 AP 上 `do_clear_cpu_cap` 的**确切 feature 号**做内核级定位(需对该内核反汇编/符号化,当前 bzImage 提取的 vmlinux 已 strip),或换裸机 KVM 验证。
 
 ### CPUID 特征二分结果(2026-12,按任务方法实测)
-加了 env 掩码(`EASYEMU_MASK_7EBX/7ECX/7EDX/81ECX/81EDX/1ECX/1EDX`,十六进制位掩码清除对应 CPUID 位)
+加了 env 掩码(`EASY_HYPERVISOR_MASK_7EBX/7ECX/7EDX/81ECX/81EDX/1ECX/1EDX`,十六进制位掩码清除对应 CPUID 位)
 在 2-vCPU split 下逐项二分 `do_clear_cpu_cap` 警告:
 ```
 mask 7ECX=全清  -> warns=10 lines=409
@@ -522,7 +522,7 @@ mask 81EDX=全清 -> warns=0 lines=0(破坏长模式 LM bit29)
   feature 已被 BSP 清过 → 重复清除触发 `do_clear_cpu_cap` 的 WARN(依赖表越界),AP 在串口 printk 自旋**。
 
 ### 关键可行配置:isolcpus=1 让 2-vCPU 到达登录
-`2-vCPU + EASYEMU_SPLIT=1 + cmdline isolcpus=1`:两核都在线(`Brought up 1 node, 2 CPUs`),但调度器不使用
+`2-vCPU + EASY_HYPERVISOR_SPLIT=1 + cmdline isolcpus=1`:两核都在线(`Brought up 1 node, 2 CPUs`),但调度器不使用
 CPU1(被楔死的 AP),于是 systemd 在 BSP 上正常走完:
 ```
 lines≈468-579  vmuser session_open ×4  unit=desktop res=success ×2  serial-getty@ttyS0 res=success ×8
@@ -574,7 +574,7 @@ log 打印出来后停在同一 io_serial_in。
 - `maxcpus=1`(AP 离线)、`isolcpus=1`(AP 不调度)均到登录;仅 AP 在线且被调度时卡住。
 
 ### 已逐一排除(本轮)
-- TSC-deadline vs LAPIC 周期定时器:`EASYEMU_NO_TSD` 仍停同处。
+- TSC-deadline vs LAPIC 周期定时器:`EASY_HYPERVISOR_NO_TSD` 仍停同处。
 - `nohz=off` / `highres=off`:仍停同处(289-294 行)。
 - 用户态 IOAPIC0 模拟(含/不含 tick):回归到 267 → KVM split 已内建处理,排除。
 - `console=tty0`(不走串口):仍停同处 → 非串口锁竞争。
@@ -587,7 +587,7 @@ AP-offline/isolcpus 均正常。真正的修复需让 AP 在 IF=0 串口自旋�
 ### 用 SIGUSR1 打断 KVM_RUN 抓栈(2026-12,突破 ioctl 阻塞)
 外部 GET_REGS 对 parked vCPU 会阻塞。改为:主循环记录最近退出时间;看门狗检测到 >8s 无退出时,
 `pthread_kill` 给 BSP/AP 线程发 SIGUSR1,KVM_RUN 返回 EINTR,随后**在同线程内** `get_regs/get_sregs`,
-按 CR3 走页表读 RSP 处内核栈,符号化(`/tmp/kx/vmlinux.sym`)。实现见 `EASYEMU_STALL`。
+按 CR3 走页表读 RSP 处内核栈,符号化(`/tmp/kx/vmlinux.sym`)。实现见 `EASY_HYPERVISOR_STALL`。
 
 抓到的**两核栈**(卡点 ~systemd `bpf-restrict-fs`)均落在 **CPU idle 路径**:
 ```
@@ -601,7 +601,7 @@ AP : 同上 + start_secondary/common_startup_64 在底
 关键对照:同一 VM `init=/bin/bash` 在 2-vCPU **能完整运行并退出**(313 行) → **用户态 fork/exec 正常**,
 问题**systemd 专有**。且 qemu 同内核同参数 `bpf-restrict-fs → Queued start job` 仅 0.1s。
 
-### 尝试 `EASYEMU_SPLIT_TICK`(split 下用 MSI 注入 LAPIC 定时器向量 0xec)
+### 尝试 `EASY_HYPERVISOR_SPLIT_TICK`(split 下用 MSI 注入 LAPIC 定时器向量 0xec)
 split 跳过 GSI0 IRQFD 路由,原 paced-PIT 无效。改为 1kHz 向 BSP LAPIC 注入向量 0xec:行数 290→409
 (有可测提升),但仍在 `bpf-restrict-fs` 停住(409),未到登录。注入 0xfb(重调度 IPI)反而 290。
 
@@ -610,13 +610,13 @@ split 跳过 GSI0 IRQFD 路由,原 paced-PIT 无效。改为 1kHz 向 BSP LAPIC 
 task list/等待队列读取 PID1 的 stack,而非 idle CPU 的栈),或对 qemu 同点做 task 状态对比。
 
 ### 定时器注入实验与"spurious LAPIC timer"发现(2026-12)
-`EASYEMU_SPLIT_TICK` 用 KVM_SIGNAL_MSI 向 BSP LAPIC 注入向量 0xec(LVT timer 向量):
+`EASY_HYPERVISOR_SPLIT_TICK` 用 KVM_SIGNAL_MSI 向 BSP LAPIC 注入向量 0xec(LVT timer 向量):
 - 1kHz:行数 290→409(但仍在 bpf-restrict-fs 停)。
-- 10kHz(`EASYEMU_TICKUS=100`):暴增到 **55669 行**,但内容是 `Spurious LAPIC timer interrupt on cpu 0`
+- 10kHz(`EASY_HYPERVISOR_TICKUS=100`):暴增到 **55669 行**,但内容是 `Spurious LAPIC timer interrupt on cpu 0`
   刷屏——说明**向量 0xec 确为 LAPIC timer 向量,但注入时 LAPIC 定时器并未计数,故被判为 spurious**。
   即客机实际用 **TSC-deadline**(不是 LVT 周期计数),注入 0xec 无效/有害。
 - 注入 0xfb(重调度 IPI)干净(无 spurious)但不推进(294)。
-- `EASYEMU_NO_TSD`(关 TSC-deadline)、`nohz=off`、`nohlt`、`irqaffinity=0`、`lsm=capability`(跳过 bpf-restrict-fs)
+- `EASY_HYPERVISOR_NO_TSD`(关 TSC-deadline)、`nohz=off`、`nohlt`、`irqaffinity=0`、`lsm=capability`(跳过 bpf-restrict-fs)
   均仍不到登录;`lsm=capability` 能让 systemd 走到 udev(6.18s,~4× 慢)但仍停。
 
 结论:卡点是 systemd 在首个 fork 后等待某个**事件**(非定时器、非调度),而两核 idle、TSC-deadline 在很远的
@@ -648,12 +648,12 @@ task list/等待队列读取 PID1 的 stack,而非 idle CPU 的栈),或对 qemu 
 要全部可用需要：各 OS 的可引导镜像/内核 + NetBSD 串口引导修正 + Windows(TPM/XHCI/stdvga) + macOS(AppleSMC/OSK/cpuid)。
 
 ### BSD 实测进展（2026-12，用 ghcr.io/easydev-org/easyfsmod 发布的三个内核/磁盘）
-从 ghcr 拉取 `easyfsmod-{debian,freebsd,netbsd}-kernel` 与 `-disk`，用 easyemu microvm 启动：
+从 ghcr 拉取 `easyfsmod-{debian,freebsd,netbsd}-kernel` 与 `-disk`，用 easy-hypervisor microvm 启动：
 - **Linux(debian appliance 内核)**: `acpi=on`(默认) → virtio_blk vda + ext4 挂载成功(与 easyfsmod launch.py 一致,该内核未开 VIRTIO_MMIO_CMDLINE_DEVICES,必须靠 ACPI 发现)。
-- **FreeBSD(freebsd-kern.bin, PVH)**: `EASYEMU_ACPI=0` → `virtio_mmio0 at iomem 0xfeb00000 irq 5`, `vtblk0 8192MB`, `Trying to mount root from ufs:/dev/vtbd0` → **UFS2 根挂载成功**,进入 userspace rc(`Setting hostuuid`, `lo0 up`)。卡点:rc 输出在 lo0-up 后停(磁盘写仍在进行),疑似用户态 console/事件在 LAPIC one-shot 下推进停滞;`interrupting`/LAPIC 定时器已确认在跑(lvt_timer=0xef)。
+- **FreeBSD(freebsd-kern.bin, PVH)**: `EASY_HYPERVISOR_ACPI=0` → `virtio_mmio0 at iomem 0xfeb00000 irq 5`, `vtblk0 8192MB`, `Trying to mount root from ufs:/dev/vtbd0` → **UFS2 根挂载成功**,进入 userspace rc(`Setting hostuuid`, `lo0 up`)。卡点:rc 输出在 lo0-up 后停(磁盘写仍在进行),疑似用户态 console/事件在 LAPIC one-shot 下推进停滞;`interrupting`/LAPIC 定时器已确认在跑(lvt_timer=0xef)。
 - **NetBSD(netbsd-MICROVM)**: 必须 `console=com`(非 com0)。`virtio_mmio.device=512@0xfeb00000:5` → `virtio0 ld0`, `root on ld0a`、`root file system type: ffs`、`kernel boot time: 120ms`(进入 init/userspace),但 `interrupting on -1`(IRQ5 intr_establish 失败)导致 rc 事件循环停。改用 `:24` 则 `interrupting on 24` 有效、ld0 绑定成功,但 probe 后停在 "waiting for devices"。**剩余:让 NetBSD 同时拿到有效中断并完成设备/根挂载。**
 
-关键实现(已提交):microvm `EASYEMU_ACPI=0` 走 qemu 的 acpi=off 布局——MP 表 + virtio IRQ base=5 + 自动追加 `virtio_mmio.device=512@0x<base>:<irq>`;用户显式给了 hint 则不重复追加。
+关键实现(已提交):microvm `EASY_HYPERVISOR_ACPI=0` 走 qemu 的 acpi=off 布局——MP 表 + virtio IRQ base=5 + 自动追加 `virtio_mmio.device=512@0x<base>:<irq>`;用户显式给了 hint 则不重复追加。
 
 ### 用 ghcr easyfsmod 内核实测：Linux/FreeBSD/NetBSD 到"挂根+进入 userspace"后 stall 的共同点
 - **Linux(debian appliance 内核)+ACPI on**: systemd 257 起来、挂 ext4 根、跑完 journald/modprobe/多个 mount,
@@ -661,18 +661,18 @@ task list/等待队列读取 PID1 的 stack,而非 idle CPU 的栈),或对 qemu 
 - LAPIC 诊断(stall 时):`lvt_timer=0x400ec`(周期、未屏蔽)但 **`ticr=0`(计数为 0,不触发)**、`tdcr=0`(TSC-deadline 未装载)、
   `irr=isr=0`(无 pending)。即客机进 idle 等待一个**被期待会来却不来的定时器** → vCPU 停在 KVM_RUN(HLT)。
 - 对照:**Arch i3 自定义内核能到登录**(login=10),说明本 stall 与内核的 clockevent 选择相关;appliance 用
-  TSC-deadline/percpu tick,Arch 不同。`EASYEMU_NO_TSD`、`nohz=off`、`highres=off` 均不能解。
-- **qemu 对照**:qemu 跑同一 NetBSD 内核能到 `/etc/rc` + fsck(随后因磁盘 dirty 崩),比 easyemu(停在 init)走得远。
+  TSC-deadline/percpu tick,Arch 不同。`EASY_HYPERVISOR_NO_TSD`、`nohz=off`、`highres=off` 均不能解。
+- **qemu 对照**:qemu 跑同一 NetBSD 内核能到 `/etc/rc` + fsck(随后因磁盘 dirty 崩),比 easy-hypervisor(停在 init)走得远。
 - **结论**:Linux appliance / FreeBSD rc / NetBSD init 三者都卡在"userspace 并行启动后的 idle 唤醒"。根因是
   **TSC-deadline(以及 idle 定时器)在 kernel 使用它时不投递**,与之前多 vCPU 调查发现的同一类缺陷一致。
   这是当前三 OS 一起到登录/rc 的最后一道系统性障碍。
 
-### 决定性对照：同一 kernel+disk+config，qemu 到 `easyfsmod login:`，easyemu stall
+### 决定性对照：同一 kernel+disk+config，qemu 到 `easyfsmod login:`，easy-hypervisor stall
 用 ghcr 的 debian appliance 内核 + 磁盘，`-M microvm,acpi=on`：
 - **qemu**：跑完 systemd-random-seed/sysctl，启动 serial-getty，**到达 `easyfsmod login:`**。
-- **easyemu**：同一 config 在 `systemd-random-seed`/`systemd-sysctl` 并行启动点冻结(guest 时间 ~1.1s);
+- **easy-hypervisor**：同一 config 在 `systemd-random-seed`/`systemd-sysctl` 并行启动点冻结(guest 时间 ~1.1s);
   LAPIC `lvt_timer=0x400ec` 但 `ticr=0`、`tdcr=0`、无 pending → vCPU 停在 KVM_RUN 等一个不来的定时器。
-- 试过 `EASYEMU_SPLIT=1`、`EASYEMU_PIT=0`、`EASYEMU_NO_TSD=1`(现已真正生效)、`nohz=off`、`highres=off`——都不解。
+- 试过 `EASY_HYPERVISOR_SPLIT=1`、`EASY_HYPERVISOR_PIT=0`、`EASY_HYPERVISOR_NO_TSD=1`(现已真正生效)、`nohz=off`、`highres=off`——都不解。
 - 结论：**这是我们 VMM 在"userspace idle 后 TSC-deadline/idle 定时器唤醒"上的系统性缺陷**（qemu 同环境正常）。
   一旦修好，Linux appliance + FreeBSD rc + NetBSD init 三者会一起推进——这是当前最关键的单一修复点。
 
@@ -692,20 +692,20 @@ NetBSD init 仍在 userspace 并行启动点冻结**（同 qemu 能到 `easyfsmo
 没有把它唤醒。这仍是我们 VMM 与 qemu 在某处的运行期差异,尚未定位到;已排除:MTRR/FPU/LINT/TSC=0/CPUID 模型/
 split/PIT=0/NO_TSD/nohz/highres/clocksource。
 
-### 逐字段对比 qemu(工作时)与 easyemu(stall 时)的 vCPU 状态 —— 结论
+### 逐字段对比 qemu(工作时)与 easy-hypervisor(stall 时)的 vCPU 状态 —— 结论
 用 QMP `info lapic` / `info registers` dump qemu(--M microvm acpi=on, 到 `easyfsmod login:`)、
-对比 easyemu 的 `EASYEMU_STATEDBG` / LAPIC watchdog:
+对比 easy-hypervisor 的 `EASY_HYPERVISOR_STATEDBG` / LAPIC watchdog:
 - **LAPIC 完全相同**:`LVTT=0x400ec`(tsc-deadline, vec 0xec)、`Timer initial=0 current=0`、
   `SPIV=0x1ff`、`TPR=0x10`、`ISR/IRR=none`。qemu 登录后也是 **HLT=1 空闲**。
-- **vCPU 状态**:用 `EASYEMU_RAW_CPUID=1`(host 模型,对齐 qemu `-cpu host`)后 **CR0/CR4/EFER 与 qemu 完全一致**
+- **vCPU 状态**:用 `EASY_HYPERVISOR_RAW_CPUID=1`(host 模型,对齐 qemu `-cpu host`)后 **CR0/CR4/EFER 与 qemu 完全一致**
   (CR4=0x771eb0, EFER=0xd01)。默认 Skylake 模型缺 LA57/PKE/UMIP(CR4 少 0x400000 等)但不影响登录。
 - **CPU 占用**:stall 时 vCPU 线程 utime 冻结(0% CPU,阻塞在 KVM_RUN)——确认是**halted 等中断/定时器**。
-- **强制唤醒无效**:`EASYEMU_WAKE`(1kHz 注入 0xfb 重调度 IPI)仍停同处;从开机就敲 GSI0 定时器直接 0 行(破坏早期 boot)。
+- **强制唤醒无效**:`EASY_HYPERVISOR_WAKE`(1kHz 注入 0xfb 重调度 IPI)仍停同处;从开机就敲 GSI0 定时器直接 0 行(破坏早期 boot)。
 - **屏蔽 random-seed/sysctl/rdinit=sh** 仍停同处(非某服务专有)。
 - 唯一没复刻的 qemu 项:**split irqchip 下的 userspace i8254 PIT**(qemu `default_kernel_irqchip_split=true` + 非内核 PIT);
-  但 EASYEMU_SPLIT 路径(无 in-kernel PIT)也停同处,故非单纯 PIT。
+  但 EASY_HYPERVISOR_SPLIT 路径(无 in-kernel PIT)也停同处,故非单纯 PIT。
 
-**当前判断**:vCPU 进入 HLT 等一个本应到来的定时器/事件,qemu 会来、easyemu 不来;已排除 CPUID 模型/CR4/EFER/FPU/LINT/
+**当前判断**:vCPU 进入 HLT 等一个本应到来的定时器/事件,qemu 会来、easy-hypervisor 不来;已排除 CPUID 模型/CR4/EFER/FPU/LINT/
 MTRR/TSC=0/LAPIC 配置/TSC-deadline vs periodic/时钟源/nohz/highres/split/PIT/强制 IPI/服务屏蔽。这是**运行期 KVM 中断/定时器
 投递**上仍未定位的差异。三 OS(Linux appliance/FreeBSD rc/NetBSD init)与 Windows/macOS 都卡在它之后。
 
@@ -726,10 +726,10 @@ MTRR/TSC=0/LAPIC 配置/TSC-deadline vs periodic/时钟源/nohz/highres/split/PI
 首批 fork 后卡)共有的最后障碍。Windows/macOS/BlissOS 在此之后。
 
 ### 决定性对照(续):qemu 必须用 split-irqchip;full 也停
-- qemu `-M microvm,kernel-irqchip=on`(full in-kernel irqchip) 与 easyemu 一样**停在 `clk:`**;
+- qemu `-M microvm,kernel-irqchip=on`(full in-kernel irqchip) 与 easy-hypervisor 一样**停在 `clk:`**;
   qemu 默认的 **split-irqchip**(`default_kernel_irqchip_split=true` + userspace IOAPIC/PIT/PIC)才能到 login。
   → 结论:**full-irqchip 路径在本嵌套 KVM 下本身就坏**;split 是唯一可行路径,但要**完整**的 userspace 设备模型。
-- easyemu split 已启用 `KVM_CAP_SPLIT_IRQCHIP`(24 行)、跳过 create_irq_chip、模拟 IOAPIC0 MMIO;
+- easy-hypervisor split 已启用 `KVM_CAP_SPLIT_IRQCHIP`(24 行)、跳过 create_irq_chip、模拟 IOAPIC0 MMIO;
   默认 GSI2 定时器经 IOAPIC0 RTE→MSI 注入,已把 stall 从 343 行推进到 **352 行**(接近 qemu 但未到)。
 - 缺:完整的 userspace **i8254 PIT + i8259 PIC + IOAPIC0 全 RTE 投递 + EOI(电平 deassert)**。
   qemu 的 microvm 在 split 下拥有这可工作的整套;我们目前只做了 IOAPIC0 MMIO 存储 + GSI2 注入。
@@ -745,7 +745,7 @@ MTRR/TSC=0/LAPIC 配置/TSC-deadline vs periodic/时钟源/nohz/highres/split/PI
 
 ### 最终结论(本轮)
 同一 kernel+disk:vCPU/LAPIC/IOAPIC 状态与 qemu **完全一致**(CR4/EFER/LVTT/timer count/TPR/ISR/IRR);
-qemu full-irqchip 也停、仅 split 到 login;easyemu split 也停且客机不用 IOAPIC0。所有可从 userspace 配置的项
+qemu full-irqchip 也停、仅 split 到 login;easy-hypervisor split 也停且客机不用 IOAPIC0。所有可从 userspace 配置的项
 (MTRR/FPU/LINT/TSC/CPUID/kvmclock/split/PIT/UART/clocksource/nohz/路由)均已对齐或排除。**剩差异在 KVM 内核对
 halted vCPU 的 LAPIC 一次性/TSC-deadline 定时器唤醒**,疑似与**嵌套 KVM** 相关——需要裸机 KVM 复验或 KVM 内核侧
 插桩才能定位,超出 userspace 配置可控范围。Linux appliance / FreeBSD rc / NetBSD init 均卡在此(LAPIC 唤醒)之后。
@@ -783,7 +783,7 @@ IRQ0->GSI2 override 把定时器放 GSI2 → GSI2 **没有任何路由**,8254/PI
 (注:debian-appliance 客机用 LAPIC tsc-deadline 非 PIT,故此修复不改变它的 stall;但对 PIT/legacy 客机必要且正确。)
 
 ### wchan 探针(新增证据)
-- easyemu vCPU 线程:`wchan=kvm_vcpu_block`(标准 HLT 阻塞);另有 tick/rx 线程 `hrtimer_nanosleep`。
+- easy-hypervisor vCPU 线程:`wchan=kvm_vcpu_block`(标准 HLT 阻塞);另有 tick/rx 线程 `hrtimer_nanosleep`。
 - qemu vCPU 线程:**同样 `wchan=kvm_vcpu_block`**;qemu 另有主线程在 `do_poll`(事件循环)。
 - 关键:stall 后客机仍以 ~0.4Hz 醒来做 virtio I/O(journald)— **定时器在工作**(journald 的 timerfd 能唤醒)。
   故"LAPIC 定时器完全不投递"的假设错误;PID1 是阻塞在**非定时器等待**(futex/子进程),子进程 fork 后卡住。
@@ -824,7 +824,7 @@ Found device dev-ttyS0.device - /dev/ttyS0
 easyfsmod login:                                  # 到达登录
 easyfsmod login: root → Password:                 # 串口输入可交互
 ```
-**效果**:debian appliance 内核 + 磁盘在 easyemu microvm(ACPI)下**完整启动到 `easyfsmod login:`(373 行),
+**效果**:debian appliance 内核 + 磁盘在 easy-hypervisor microvm(ACPI)下**完整启动到 `easyfsmod login:`(373 行),
 并且串口可交互登录**。Arch i3 microvm 也更好(520 行 login=7)。之前所有"停在 journald/系统的 systemd 排序、
 KVM 定时器"判断,本质是这个 **IRQ 位掩码写错**导致的 ttyS0 故障。102 测试通过。
 
@@ -841,7 +841,7 @@ sysinit 阻塞。改成 IRQ4 后三 OS 的串口 getty 全部正常,block 全解
 
 ### virtio-input(mmio)键鼠 + VNC 输入转发(已完成,端到端验证通过)
 microvm 支持键鼠没有架构障碍:virtio-input 与 virtio-gpu 一样传输无关,走 virtio-mmio 即可(非 PC 专属)。
-环境变量 `EASYEMU_INPUT=1` + 有 display 时启用。
+环境变量 `EASY_HYPERVISOR_INPUT=1` + 有 display 时启用。
 - 新模块 `virtio_input.rs`:标准 virtio-input 设备(MMIO transport, device_id 18),键盘 + tablet 两种;
   事件队列为只读事件队列(客机投空 buffer,设备仅在**有事件时**填充并 post used;空 buffer 保持 pending,
   用自管 `last_avail` 游标,不能用 drain 一次性消费)。
@@ -867,7 +867,7 @@ microvm 支持键鼠没有架构障碍:virtio-input 与 virtio-gpu 一样传输�
 **端到端验证(实测):**
 - 客机内核已加 `CONFIG_INPUT=y CONFIG_INPUT_EVDEV=y CONFIG_VIRTIO_INPUT=y`(见 sd-microvm `.github/kernel.py`),
   本地重编 7.3.7 `microvm-bzImage`。
-- `EASYEMU_INPUT=1` 启动 i3 桌面:`input: easyemu-keyboard as .../input0`、`easyemu-tablet as .../input1`,
+- `EASY_HYPERVISOR_INPUT=1` 启动 i3 桌面:`input: easy-hypervisor-keyboard as .../input0`、`easy-hypervisor-tablet as .../input1`,
   **libinput/Xorg 零报错**;不带 INPUT 时无输入设备(无回归)。
 - VNC 发 `abc`+点击 → 客机 `/dev/input/event0` 收到 `EV_KEY 30/31/32` 按下+抬起,`event1` 收到
   `EV_ABS ABS_X=16399 ABS_Y=16404`、`BTN_LEFT` 按下+抬起。
@@ -913,7 +913,7 @@ guest 垃圾数据，是早期偶发卡死的来源之一），改为重踢 BSP 
 **早期竞态的进一步定位（复验）：** 卡住时内核打印 `clocksource: Watchdog remote CPU 1 read timed out`
 （clocksource watchdog 向 CPU1=AP 发跨核读 IPI 超时）——即 **AP 不响应 IPI**。抓 AP 状态：`rip` 固定、
 `IF=0`、`mp=RUNNABLE`、`tscdl=0`（未装载），即 **AP 在 guest 内核里 IF=0 忙等/自旋，不再取中断**。
-排除项：AP 的 IO 转发并**未**超时（forward-timeouts=0），`EASYEMU_AP_NOFWD`（关转发）直接 0/8 到 login
+排除项：AP 的 IO 转发并**未**超时（forward-timeouts=0），`EASY_HYPERVISOR_AP_NOFWD`（关转发）直接 0/8 到 login
 （转发是必需的）；`cpuidle.off`/`nmi_watchdog=1` 不改善。表现为**时序敏感**（`RUST_LOG=info` 每轮多干活
 即极少复现）。已加的两处缓解保留：AP 等 BSP 先进入 guest 的屏障；forward 不再短超时返回陈旧数据。
 真正确定化需定位 AP 为何在早期 IF=0 自旋（guest 侧 vs LAPIC 投递），留作后续（需可靠符号化或换裸机）。
@@ -928,7 +928,7 @@ guest 垃圾数据，是早期偶发卡死的来源之一），改为重踢 BSP 
 即 **guest 侧 8250 串口的 SMP 锁竞争**：BSP 在 `tty_port_open`(设 DTR/RTS，持端口锁)↔ AP 在处理
 同一 UART 的中断，两者争串口锁；BSP 用 pv-qspinlock 自旋失败后 `kvm_wait` 休眠，等待 AP 释放锁并发
 IPI 唤醒——而这个唤醒在嵌套 KVM 下没送达，BSP 永久 halt。属**时序敏感**（info 级每轮多干活即极少复现）。
-已验证 **uart IRQ 是必需的**（`EASYEMU_NO_UART_IRQ` 直接 0/8），`irqaffinity=0`(5/8)/`cpuidle.off`(3/6)
+已验证 **uart IRQ 是必需的**（`EASY_HYPERVISOR_NO_UART_IRQ` 直接 0/8），`irqaffinity=0`(5/8)/`cpuidle.off`(3/6)
 均无改善。下一步：减少 8250 TX-empty 中断风暴（只保留 RX/错误中断，TX 走轮询），或让 guest 的串口 IRQ
 亲和性固定、避免 tty open 与中断跨核抢锁。
 
@@ -939,7 +939,7 @@ IPI 唤醒——而这个唤醒在嵌套 KVM 下没送达，BSP 永久 halt。�
 
 - **Firecracker**（`src/vmm/src/vstate/vcpu.rs`）：`handle_kvm_exit` 在每个 vCPU 线程**内部**把 `MmioRead/Write`、`IoOut/IoIn` 分派到 `peripherals.mmio_bus`（`Arc<Bus>`）；串口等 legacy 设备是 `BusDevice`，由**发生该 exit 的 vCPU 线程直接服务**，设备自身持有 `EventFdTrigger`/`IrqTrigger` 触发中断。AP 从不离开 KVM_RUN 去等别的 CPU。
 - **Cloud Hypervisor**（`hypervisor/src/kvm/mod.rs` + `vmm/src/vm.rs`）：同样，`Vcpu::run()` 内 `vm_ops.mmio_read/pio_write` 分派到共享 `Arc<Bus>`（设备各自 `Mutex`）；串口 `Serial` 是 `BusDevice`，自带 `Arc<dyn InterruptSourceGroup>` 触发 IRQ。每个 vCPU 线程独立服务。
-- **easyemu（我们，错误设计）**：只有 BSP 拥有真实设备（`&mut self`）；AP 遇到 IO exit 时**把请求入队给 BSP 并阻塞等待**（`forward_io_to_bsp`）。于是 **AP 在为设备 IO 而离开 KVM_RUN、阻塞**，期间无法处理 guest 中断/IPI——这与我们观测到的"AP 不响应 clocksource-watchdog IPI / 8250 串口锁跨核死锁"完全吻合。这是**架构缺陷**，不是宿主限制。
+- **easy-hypervisor（我们，错误设计）**：只有 BSP 拥有真实设备（`&mut self`）；AP 遇到 IO exit 时**把请求入队给 BSP 并阻塞等待**（`forward_io_to_bsp`）。于是 **AP 在为设备 IO 而离开 KVM_RUN、阻塞**，期间无法处理 guest 中断/IPI——这与我们观测到的"AP 不响应 clocksource-watchdog IPI / 8250 串口锁跨核死锁"完全吻合。这是**架构缺陷**，不是宿主限制。
 
 **正确修法**：把设备改为 `Arc<Mutex<...>>`（或统一的 `Arc<Bus>`），让**每个 vCPU 线程自己服务自己的 MMIO/PIO exit**，设备自己触发 IRQ——即回到 FC/CH 的模型，取消 AP→BSP 转发与阻塞。这是把 SMP 确定化的唯一正确路径。当前提交（`b8021c3`/`6d3d1c4`）的转发+加固只是让 2-vCPU **多数情况下**能到 login 的过渡方案。
 
@@ -980,7 +980,7 @@ IPI 唤醒——而这个唤醒在嵌套 KVM 下没送达，BSP 永久 halt。�
   guest 定时器/中断没有唤醒它**（本宿主嵌套环境下的 HLT 唤醒缺陷）。用**极轻量的 BSP 心跳**（默认每 2ms
   SIGUSR1 一次，让 KVM_RUN 返回 EINTR 后重新进入、重检查到期事件）解决——相当于 “halt polling”。
 
-**实测**：2-vCPU **20/20** 到 `easyvm-debian login:`（纯 irqfd 时 26/30）；1-vCPU 3/3。`EASYEMU_BSP_TICK`
+**实测**：2-vCPU **20/20** 到 `easyvm-debian login:`（纯 irqfd 时 26/30）；1-vCPU 3/3。`EASY_HYPERVISOR_BSP_TICK`
 可调心跳间隔（微秒，0 关闭）。147 测试、clippy 0。
 
 > ⚠️ **修正（见下文 "D：2ms 心跳的根因调查"）**：上述 20/20 是在**被污染的共享 `debian.raw`** 上测得的
@@ -1020,12 +1020,12 @@ OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker
 
 > ⚠️ **重要修正（不要把锅甩给宿主）**：上一版把 "qemu 也挂（`kernel-irqchip=on` 0/4）" 当成"宿主缺陷"的
 > 铁证，这是**错的比较**——那是**手动强制 full** 的非默认模式。真实情况是：**qemu 的实际用法一直正常**
-> （见所有 easyemu issue：都是 qemu 正常、easyemu 异常）。根因是**我们选错了默认 irqchip**：
+> （见所有 easy-hypervisor issue：都是 qemu 正常、easy-hypervisor 异常）。根因是**我们选错了默认 irqchip**：
 > - qemu `-machine microvm` 的默认就是 **split-irqchip**（源码 `hw/i386/microvm.c:649`
 >   `mc->default_kernel_irqchip_split = true;`）
 > - easyvm 生产实跑的 qemu 是 `-machine microvm,accel=kvm,acpi=on,pic=on,rtc=on,pcie=off,graphics=off
 >   -cpu Skylake-Client-v4 -smp 4 -m 2048`（`easyvm-microvm/.github/bootdistro.py`）→ **无 `kernel-irqchip=`，即 split**
-> - **easyemu 默认 `irqchip = Kernel`（full）**，且 `daemon.rs::translate_launch` 解析了 `-kernel/-append/-m/
+> - **easy-hypervisor 默认 `irqchip = Kernel`（full）**，且 `daemon.rs::translate_launch` 解析了 `-kernel/-append/-m/
 >   -smp/-drive` 却**漏解析 `-machine`**，把 easyvm 传的 `-machine microvm,...` 静默丢弃 → 我们实际跑 full。
 >
 > 也就是说：**qemu/CH 都用 split 且稳定；我们默认 full 且不稳，且我们的 split 实现是坏的（0/x）。**
@@ -1061,7 +1061,7 @@ OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker
   (c) split 下不依赖 BSP 循环投递 timer（用 irqfd 或内核 LAPIC 的 TSC-deadline 直投）；
   (d) MADT 的 IRQ0/GSI2 override 仅在确有 legacy PIT 时保留，split 默认不发。
 - 另外要修 `daemon.rs::translate_launch`：解析 `-machine microvm,...`（尤其 `kernel-irqchip`/`acpi`/`pic`），
-  不能静默丢弃，让 easyemu 的默认与 easyvm 传的 qemu 语义一致。
+  不能静默丢弃，让 easy-hypervisor 的默认与 easyvm 传的 qemu 语义一致。
 - 待办：按上面 (a)-(d) + daemon 修复重写 split，设默认，删心跳，用全新镜像在 runner 上验证 ≥ qemu-split 的
   稳定性（目标 8/8+）。
 
@@ -1085,7 +1085,7 @@ OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker
 - full 1-vCPU 6/6、full 2-vCPU 6/6
 - 全部到 `easyvm-debian login:`；144 测试、clippy 干净。
 - **2ms BSP 心跳已删除**（CH/qemu 均无此机制，纯开销）。删除后干净全矩阵（裸金属，注意先清掉残留
-  easyemu 进程——它占 /dev/kvm 和 CPU 会污染结果）：
+  easy-hypervisor 进程——它占 /dev/kvm 和 CPU 会污染结果）：
   - **split 1-vCPU 8/8、split 2-vCPU 8/8**；full 1-vCPU 6/6、full 2-vCPU 6/6，全部到 login。
   - 真正让 guest 跑起来的是 split 下的中断路由修复，不是心跳。
 
@@ -1095,7 +1095,7 @@ rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wai
 
 ## 全 5 guest split 模式实测 + NetBSD 根因（本轮，裸金属 KVM kvmdev）
 
-在 `kvmdev`（/dev/kvm 裸金属）上用当前 HEAD（P0–P4 重构后，`easyemu.final`）以 **split-irqchip** 实测全部 5 类 guest：
+在 `kvmdev`（/dev/kvm 裸金属）上用当前 HEAD（P0–P4 重构后，`easy-hypervisor.final`）以 **split-irqchip** 实测全部 5 类 guest：
 
 | Guest | 配置 | 结果 | 证据 |
 |---|---|---|---|
@@ -1117,9 +1117,9 @@ rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wai
   - 盘里的 `MAKEDEV` 是正常的（`mkdev console c 0 0`、`name=ld; blk=19; chr=69`，占位符已替换）。
     即内核拒绝了 `mknod` 的 `ld` 块设备 major 19 / 或 console major 0 —— 该 MICROVM 内核的设备主号表问题。
 - **对照参考 qemu**：`qemu-system-x86_64 -M microvm ... -kernel netbsd-MICROVM -append "...:5"` 跑**同一镜像/同一磁盘**，
-  同样进 `unknown device major 0xffffffffffffffff` 循环、同样不到 login；easyemu 反而多走到「挂根 ffs + 进 userspace」。
+  同样进 `unknown device major 0xffffffffffffffff` 循环、同样不到 login；easy-hypervisor 反而多走到「挂根 ffs + 进 userspace」。
 - 结论：NetBSD 到 login 的阻塞在**镜像/内核侧（MAKEDEV 创建设备节点时内核拒绝 major）**，与 VMM 无关；
-  easyemu 在该镜像上的行为与 qemu 一致或更好。若要 NetBSD 登录，需要换用 `/dev` 已预填充（或带 devfs）的
+  easy-hypervisor 在该镜像上的行为与 qemu 一致或更好。若要 NetBSD 登录，需要换用 `/dev` 已预填充（或带 devfs）的
   NetBSD 镜像，而不是本 ghcr 的 `rootfs-netbsd-minimal-*`（其 `/dev` 依赖运行时 MAKEDEV，而该内核拒绝）。
 
 ### 本轮代码改动（split 全 guest 无回归）
@@ -1127,7 +1127,7 @@ rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wai
 - P1 统一 `inject_irq(gsi,level)` 中断投递（替代 4 处手写传输选择）。
 - P2 拆 `cpumodel.rs`/`diskfile.rs`（lib.rs 5266→4570）。
 - P3 串口事件驱动唤醒 + split 模式不再空转 1kHz PIT 线程。
-- P4 诊断用 `EASYEMU_*` 开关仅在 debug 构建生效。
+- P4 诊断用 `EASY_HYPERVISOR_*` 开关仅在 debug 构建生效。
 - mptable 声明第二个 IOAPIC（GSI≥24 时，匹配 qemu microvm），`virtio_irq_base` 可随 cmdline hint。
 - 147 单元测试通过、clippy 干净；磁盘 1/2cpu、kernel 1/2cpu、FreeBSD 全部实测回归通过。
 
@@ -1143,13 +1143,13 @@ rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wai
    跑 `/sbin/init`（日志出现 `exec /sbin/init` 链）。但 **init 以 exit 1 退出 → 内核 `panic: init died` +
    `Mutex: locking against myself`**。关键：**原盘用 `init=/bin/sh` 也复现同样的 mutex panic** ——
    与 makefs/我改的镜像无关，是 guest 内核在 userspace exec 路径上的行为。
-3. **RIP 抓取（决定性）**：用 `EASYEMU_RIPDBG` 采样 guest RIP：
+3. **RIP 抓取（决定性）**：用 `EASY_HYPERVISOR_RIPDBG` 采样 guest RIP：
    - 原盘默认 init：RIP 一次停在 `bus_space_read_1`（`0x3fd` LSR 轮询）或 `x86_stihlt`（**idle，系统已起来**）。
    - 读取 IO OUT 端口统计：NetBSD **完全不写 8254 PIT（0x40/0x43）**，只用串口 → NetBSD 用 LAPIC 定时器，
      不是 PIT（推翻了我先前"PIT 未 tick"的假设；给 split 加 PIT tick 反而**破坏 FreeBSD**，已回退）。
    - 结论：NetBSD 能挂根 ffs、跑 init、最终到 `x86_stihlt` 空闲（系统是"起来"的），但 **userspace 的 `/dev/console`
      输出到不了 com0，且强注入 `init=/bin/sh` 会触发 guest 内核 mutex panic**。这是 guest 内核/镜像侧的
-     console 与 init 交互缺陷，原盘与重建盘、qemu 与 easyemu 均复现或更差。
+     console 与 init 交互缺陷，原盘与重建盘、qemu 与 easy-hypervisor 均复现或更差。
 
 （附：本轮还验证了给 split 加 8254 tick 会**回归 FreeBSD**（boot 无输出），已完整回退；当前 HEAD 干净，
 147 测试通过，4/5 guest split 正常。）
@@ -1248,7 +1248,7 @@ SMP 请求。早期 daemon 只解析 `-kernel/-initrd/-append/-m/-smp/-drive`，
 2. **`irqchip` 缺省为 `kernel`** → qemu 的 `microvm` 机器默认是 split-irqchip
    (`default_kernel_irqchip_split=true`)，也是这里唯一能让 FreeBSD `-smp 2` 走到 login 的模式。现在
    `translate_launch` 显式输出 `irqchip="split"`。
-3. **`-smp 2` 只设了 `vcpus=2` 没设 `smp=true`** → easyemu 的 AP bring-up 由 `smp` 门控（默认 false），
+3. **`-smp 2` 只设了 `vcpus=2` 没设 `smp=true`** → easy-hypervisor 的 AP bring-up 由 `smp` 门控（默认 false），
    于是只跑 BSP 而 MP table 却宣告 2 个 CPU，FreeBSD 直接 `AP #1 failed!`。现在 `vcpus>1` 自动
    `smp=true`。
 
@@ -1263,16 +1263,16 @@ irqchip=Split）。
 
 ### 4.6 最终修复（#7/#10）：`smp` 在 config 层按 `vcpus>1` 推断
 
-CI 的真正入口是 `easyvm-microvm/.github/easyemu_launch.py`：它**自己渲染 TOML** 再
-`easyemu serve --config`，根本不走 `translate_launch`。它对 `-smp 2` 只写 `vcpus = 2`，既不写
+CI 的真正入口是 `easyvm-microvm/.github/easy_hypervisor_launch.py`：它**自己渲染 TOML** 再
+`easy-hypervisor serve --config`，根本不走 `translate_launch`。它对 `-smp 2` 只写 `vcpus = 2`，既不写
 `smp` 也不写 `irqchip`（`irqchip` 默认已是 `Split`，没问题；`smp` 默认 false 才是真凶）。
 
-所以在 **config 层**（`easyemu-config` 的 `MachineConfig::from_toml`）修：`vcpus > 1` 时自动
+所以在 **config 层**（`easy-hypervisor-config` 的 `MachineConfig::from_toml`）修：`vcpus > 1` 时自动
 `smp = true`。这样**所有**入口（daemon `launch`、`serve --config`、直接 `run`）都正确，不依赖调用方
 是否走 `translate_launch`。`smp` 标志最初只是 pre-split-irqchip 时代 AP 卡死时的逃生阀；在默认
 split-irqchip 下 AP 可以正常起来，无需再手动关。
 
-**最终 CI 实测（真实 ubuntu-24.04 runner，dispatch `guest-easyemu.yml`）**：
+**最终 CI 实测（真实 ubuntu-24.04 runner，dispatch `guest-easy-hypervisor.yml`）**：
 ```
 freebsd  run 47613122886 -> success   agent status=0 'root\nFreeBSD 15.1-RELEASE amd64'
                                       serial: cpu0 <legacy CPU>, cpu1 <legacy CPU>, login:
@@ -1288,7 +1288,7 @@ FreeBSD/NetBSD 均带真实 TAP（virtio-net on virtio-mmio）且真正起了 2 
 目标为 rootfs 上一个 512 MiB 文件的 256 MiB 区域（绕过页缓存，EE/CH 完全等价）。1 vCPU / 1 GiB。
 EE 用 split-irqchip；CH v55 默认。取两轮。
 
-| 测试 | easyemu | cloud-hypervisor | 差距 |
+| 测试 | easy-hypervisor | cloud-hypervisor | 差距 |
 |---|---|---|---|
 | seqread 1M qd16 | ~3.5 GiB/s (280 µs) | ~10.9 GiB/s (25 µs) | **3.1×** |
 | seqwrite 1M qd16 | ~1.8 GiB/s (547 µs) | ~3.7 GiB/s (57 µs) | **2.0×** |
@@ -1299,7 +1299,7 @@ EE 用 split-irqchip；CH v55 默认。取两轮。
 
 **关键结论（修正了此前"每请求 exit/syscall 是主因"的假设）**：
 - **qd=1 时几乎打平（1.1–1.25×）** → 单请求的 KVM exit + pread 开销**不是**主要瓶颈。
-- 差距只在 **qd≥16** 时出现（3–6×）→ 根因是 **easyemu 串行服务 virtqueue**：`process()` 一次只
+- 差距只在 **qd≥16** 时出现（3–6×）→ 根因是 **easy-hypervisor 串行服务 virtqueue**：`process()` 一次只
   发一个 pread/pwrite，深度队列完全无并发；CH 用运行时（io_uring）让多请求同时在飞。
 - qd16 的 avg 延迟 280 µs vs 25 µs，正是串行排队的直接后果：第 16 个请求要等前 15 个做完。
 
@@ -1310,7 +1310,7 @@ EE 用 split-irqchip；CH v55 默认。取两轮。
 ### 6. virtio-blk 异步完成（io_uring）——P1 实测
 
 第 5 节结论：qd1 打平、qd≥16 差 3–6×。chains-per-notify 直方图揭示真正原因：guest 几乎总是
-**每次 QUEUE_NOTIFY 只交 1 个链**——因为 easyemu 在 notify 里**同步**做完 pread，vCPU 线程被
+**每次 QUEUE_NOTIFY 只交 1 个链**——因为 easy-hypervisor 在 notify 里**同步**做完 pread，vCPU 线程被
 阻塞，guest 根本攒不出队列深度。所以瓶颈不是「每请求 exit/syscall」，而是**完全没有 I/O 并发**。
 
 修复（`1cec071`）：给 virtio-blk 一个 io_uring，完成 eventfd 注册进 VM 已有的 epoll；**大请求
@@ -1368,7 +1368,7 @@ used）。它把 avg 降到 38µs，但端到端带宽不变（~5 GiB/s）——
 - `vm.register_ioevent(efd, Mmio(0xfeb00050), NoDatamatch)` 注册成功；用 NoDatamatch 时 guest 的 kick
   被内核吸收（guest 在首个磁盘 I/O 处停住 → 证明拦截生效；datamatch=0xFFFFFFFF 时不拦截、guest 正常
   启动 → 证明只对匹配写生效）。
-- `EASYEMU_BLK_IRQFD` 实验：blk 完成用 irqfd 注入（而非 signal_msi），guest 正常跑到 login + fio 完成
+- `EASY_HYPERVISOR_BLK_IRQFD` 实验：blk 完成用 irqfd 注入（而非 signal_msi），guest 正常跑到 login + fio 完成
   （6123 MiB/s），证明 **split 模式下 irqfd 能投递**。
 
 **完整 pipeline（下一步，需较大重构且已定位清楚）**：
@@ -1436,9 +1436,9 @@ blk-mq 认为队列仍未空出。
 ### 12. 决定性对比：guest 侧并发相同（qd32），差距全在 VMM 每 I/O 处理速度
 
 用**完全相同**的 Debian 镜像 + fio 脚本（`--direct=1 --ioengine=libaio --rw=read --bs=1M --iodepth=32`，单 vCPU），
-分别跑 cloud-hypervisor 和 easyemu，读 guest 内 fio 打印的 `IO depths`：
+分别跑 cloud-hypervisor 和 easy-hypervisor，读 guest 内 fio 打印的 `IO depths`：
 
-| | easyemu (mmio) | easyemu (pci) | cloud-hypervisor |
+| | easy-hypervisor (mmio) | easy-hypervisor (pci) | cloud-hypervisor |
 |---|---|---|---|
 | READ bw | ~4.9–5.7 GiB/s | 5.66 GiB/s | **19.3 GiB/s** |
 | IOPS | ~4900–5659 | 5659 | **19800** |
@@ -1478,7 +1478,7 @@ MSI-X 向量）。这是追平 CH 单 vCPU ~19 GiB/s 的关键，而非继续在
 virtio-mmio **没有 MSI-X**，所以这条往返在 mmio 上无法消除。cloud-hypervisor 用 **virtio-PCI + MSI-X**
 （每队列独立向量，完成一次性 `KVM_SIGNAL_MSI`，无 ISR/ACK 往返），因此单 vCPU 能到 ~19 GiB/s。
 
-**已交付（默认关闭、零风险）**：可选异步 io_uring worker（`EASYEMU_BLK_WORKER=1`）把 I/O 移出 vCPU 线程，
+**已交付（默认关闭、零风险）**：可选异步 io_uring worker（`EASY_HYPERVISOR_BLK_WORKER=1`）把 I/O 移出 vCPU 线程，
 实测把单 vCPU seqread qd32 从 ~4.9 提到 ~5.8–6.2 GiB/s（+25%）；Linux/FreeBSD 均正常 boot；147 测试通过。
 
 **要真正追平 CH 的路径（架构级，未做）**：让 microvm 的磁盘走 **virtio-PCI + 实现 MSI-X**（现有

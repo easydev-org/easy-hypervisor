@@ -755,7 +755,7 @@ impl VirtioBlkMmio {
             }
             VIRTIO_BLK_T_GET_ID => {
                 if let Some(d) = data_descs.first() {
-                    let id = b"easyemu-blk\0";
+                    let id = b"easy-hypervisor-blk\0";
                     let n = id.len().min(d.len as usize);
                     let _ = mem.write_bytes(d.addr, &id[..n]);
                 }

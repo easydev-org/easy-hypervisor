@@ -6,7 +6,7 @@ use crate::*;
 impl MicroVm {
     /// Spawn the secondary vCPUs (INIT/SIPI + per-AP setup), each driving the generic loop.
     pub(crate) fn spawn_ap_vcpus(&self, cpuid: &kvm_bindings::CpuId, host_is_intel: bool) {
-        // = AP vCPUs (SMP) — OPT-IN (EASYEMU_SMP=1) ===========================================
+        // = AP vCPUs (SMP) — OPT-IN (EASY_HYPERVISOR_SMP=1) ===========================================
         // run() historically created/ran only vCPU 0, so >1 vCPU produced "CPU1 failed to report
         // alive state". The AP bring-up below now DOES create the AP vCPUs and gets them through
         // INIT/SIPI (guest reports "smp: Brought up N CPUs"), which fixes that specific symptom.
@@ -14,7 +14,7 @@ impl MicroVm {
         // smp_init and the guest never reaches userspace — the IPI/timer wakeup for the parked AP is
         // not delivered (qemu sidesteps this with split-irqchip / a userspace LAPIC). Because that is
         // not yet resolved, SMP is left OFF by default so multi-vCPU configs still boot (as a single
-        // active CPU). Set EASYEMU_SMP=1 to exercise the real AP bring-up for further debugging.
+        // active CPU). Set EASY_HYPERVISOR_SMP=1 to exercise the real AP bring-up for further debugging.
         let smp_enabled = self.smp;
         if self.vcpus > 1 && smp_enabled {
             let cpuid_for_ap = cpuid.clone();

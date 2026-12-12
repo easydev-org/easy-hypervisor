@@ -1,16 +1,16 @@
 # Network + share: real TAP and host HTTP share
 
-easyemu's `microvm` network is now a **real host TAP** (qemu `-netdev tap`) plus a **host HTTP
+easy-hypervisor's `microvm` network is now a **real host TAP** (qemu `-netdev tap`) plus a **host HTTP
 file share** — both verified end-to-end (guest fetched a file from the host share over a real tap,
 and the host reached a listener inside the guest).
 
 ## Model
 
 ```
-guest virtio-net ──(raw frames)── easyemu TAP fd ── TAP iface ── Linux bridge ── host IP
+guest virtio-net ──(raw frames)── easy-hypervisor TAP fd ── TAP iface ── Linux bridge ── host IP
                                                                      │
                                             dnsmasq (DHCP/DNS) ──────┤
-                                            easyemu HTTP share :8080 ┤  /shared/<file>
+                                            easy-hypervisor HTTP share :8080 ┤  /shared/<file>
 ```
 
 The VMM only moves frames. The **host** owns IP services on the bridge (dnsmasq for DHCP/DNS,
@@ -32,7 +32,7 @@ Then provision the host side and start the guest:
 scripts/net-up.sh 0 --share-dir /root/shared
 
 # 2. put the printed block into your machine toml, then:
-easyemu run --config machine.toml
+easy-hypervisor run --config machine.toml
 
 # 3. inside the guest (any OS with curl):
 curl -fsS http://172.30.1.1:8080/shared/<file> -o /tmp/x
@@ -46,7 +46,7 @@ Teardown: `scripts/net-down.sh 0`.
   same bridge/tap/subnet names because each netns isolates them. Zero coordination.
 - **B — many instances sharing ONE host netns (dozens–hundreds).** Every resource below must be
   unique per instance. `net-up.sh <id>` already derives distinct names/subnets from `<id>`
-  (`id=0 → br-ee0, 172.30.1.0/24`; `id=1 → br-ee1, 172.30.2.0/24`; …), and easyemu derives a
+  (`id=0 → br-ee0, 172.30.1.0/24`; `id=1 → br-ee1, 172.30.2.0/24`; …), and easy-hypervisor derives a
   **unique MAC from the tap name** when `net.mac` is empty (so NICs never collide on a shared L2).
 
 | Resource | Where it comes from | B: unique per instance? |
@@ -80,17 +80,17 @@ dir = "/root/shared"         # served at /shared/<name>
 
 With a real TAP the guest has a reachable IP, so the host drives the in-guest
 [`easyvm-agent`](https://github.com/easydev-org/easyvm-agent) over plain HTTP (`:47590`) — no reverse
-channel needed. `easyemu agent` is the client:
+channel needed. `easy-hypervisor agent` is the client:
 
 ```sh
-easyemu agent --host 172.30.0.2 health --wait 30     # wait until the agent answers
-easyemu agent --host 172.30.0.2 exec -- uname -a      # run an argv, print stdout, exit with its code
-easyemu agent --host 172.30.0.2 exec --sh "curl -fsS http://172.30.1.1:8080/shared/x"
-easyemu agent --host 172.30.0.2 get /etc/os-release   # download a guest file to stdout (binary-safe)
-easyemu agent --host 172.30.0.2 put /tmp/x ./local    # upload a file into the guest
-easyemu agent --host 172.30.0.2 ls /var/log           # list a directory (type/size/name)
-easyemu agent --host 172.30.0.2 rm /tmp/x             # delete a file (missing file is not an error)
-easyemu agent --host 172.30.0.2 shutdown              # power the guest off
+easy-hypervisor agent --host 172.30.0.2 health --wait 30     # wait until the agent answers
+easy-hypervisor agent --host 172.30.0.2 exec -- uname -a      # run an argv, print stdout, exit with its code
+easy-hypervisor agent --host 172.30.0.2 exec --sh "curl -fsS http://172.30.1.1:8080/shared/x"
+easy-hypervisor agent --host 172.30.0.2 get /etc/os-release   # download a guest file to stdout (binary-safe)
+easy-hypervisor agent --host 172.30.0.2 put /tmp/x ./local    # upload a file into the guest
+easy-hypervisor agent --host 172.30.0.2 ls /var/log           # list a directory (type/size/name)
+easy-hypervisor agent --host 172.30.0.2 rm /tmp/x             # delete a file (missing file is not an error)
+easy-hypervisor agent --host 172.30.0.2 shutdown              # power the guest off
 ```
 
 The agent is a single static Go binary (`easyvm-agent-linux-amd64` from its releases). Deliver it to a
@@ -110,8 +110,8 @@ guest's bridge IP.
 - **Real Arch i3 desktop** (not just a probe init): booted with `net-up.sh 0 --subnet 172.30.0.0/24`
   + a bootstrap script served from the share; the desktop fetched a file from the host share over the
   real tap (`BOOTSTRAP-FETCHED: SHARE-FETCH-...`), fetched the `easyvm-agent` binary from the share,
-  and started it. From the host: `easyemu agent --host 172.30.0.2 health` → reachable; and
-  `easyemu agent exec --sh "cat /tmp/fetched.txt; uname -r; id -un"` → the share content, `kernel=7.3.7`,
+  and started it. From the host: `easy-hypervisor agent --host 172.30.0.2 health` → reachable; and
+  `easy-hypervisor agent exec --sh "cat /tmp/fetched.txt; uname -r; id -un"` → the share content, `kernel=7.3.7`,
   `root` — i.e. the host drove the real desktop through the agent end to end.
 - Full agent API verified against the real guest agent: `health` → `root=true version=v0.1.0`;
   `ls /tmp` lists entries; `put` writes then `get` returns the exact bytes; `rm` deletes (gone from

@@ -1,4 +1,4 @@
-//! A minimal Multiboot v1 loader (qemu `hw/i386/multiboot.c` reference), so easyemu can boot
+//! A minimal Multiboot v1 loader (qemu `hw/i386/multiboot.c` reference), so easy-hypervisor can boot
 //! unikernels like Unikraft's `CONFIG_KVM_BOOT_PROTO_MULTIBOOT` image.
 //!
 //! WHY IT EXISTS: linux-loader's `Elf::load` only accepts ELF64 with a PVH note and rejects a

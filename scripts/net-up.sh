@@ -1,8 +1,8 @@
 #!/bin/sh
-# net-up.sh — bring up the host side of an easyemu guest's network (real TAP).
+# net-up.sh — bring up the host side of an easy-hypervisor guest's network (real TAP).
 #
 # THE MODEL (qemu `-netdev tap` / easyvm `internal/net`): a Linux bridge owns the host IP and all
-# services (DHCP/DNS/NAT); a TAP is attached to it; easyemu opens that TAP (Net.up=true) and passes
+# services (DHCP/DNS/NAT); a TAP is attached to it; easy-hypervisor opens that TAP (Net.up=true) and passes
 # raw Ethernet frames. This script creates the bridge + tap + dnsmasq + NAT and prints the values to
 # put in the guest's config. `net-down.sh` undoes it.
 #
@@ -118,7 +118,7 @@ if [ "$DRY" = 1 ] || ! ip addr show dev "$BRIDGE" | grep -q "inet ${HOST_IP}/"; 
     run ip addr add "${HOST_IP}/${MASK}" dev "$BRIDGE"
 fi
 
-# 2. TAP (idempotent): create owned by us, attach to the bridge, up. TUNSETIFF in easyemu will just
+# 2. TAP (idempotent): create owned by us, attach to the bridge, up. TUNSETIFF in easy-hypervisor will just
 #    attach to this persistent interface.
 if [ "$DRY" = 1 ] || ! ip link show "$TAP" >/dev/null 2>&1; then
     run ip tuntap add dev "$TAP" mode tap user "$(id -u)"

@@ -3,7 +3,7 @@
 //!
 //! WHY: MEASURED against a qemu q35 boot of the same Windows/BlissOS disks, qemu's ACPI includes an
 //! HPET table pointing at 0xFED00000, and both the Windows 10 HAL and the Linux kernel pick HPET (or
-//! fall back to it) as a clocksource/clockevent. easyemu exposed no HPET at all, so a guest that
+//! fall back to it) as a clocksource/clockevent. easy-hypervisor exposed no HPET at all, so a guest that
 //! programs HPET (or probes it and finds nothing) can stall in its timer/HAL init. This model reports
 //! the standard capabilities, a free-running main counter derived from the host monotonic clock, and
 //! three comparators (enough for the "3 timers, 64-bit, 1 comparator each" qemu default: GCAP says

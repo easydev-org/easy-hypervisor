@@ -8,7 +8,7 @@ mod tests {
     fn dev() -> VirtioBlkMmio {
         // An empty temp file used as the backing disk; capacity is irrelevant to register semantics.
         let f = std::fs::File::create(
-            std::env::temp_dir().join(format!("easyemu-vblk-test-{}.img", std::process::id())),
+            std::env::temp_dir().join(format!("easy-hypervisor-vblk-test-{}.img", std::process::id())),
         )
         .unwrap();
         VirtioBlkMmio::new(Box::new(crate::disk::RawDisk::new(f).unwrap()), 12).unwrap()
@@ -120,7 +120,7 @@ mod tests {
     fn config_space_matches_qemu_layout() {
         // Backing file sized to a known number of 512-byte sectors.
         let path =
-            std::env::temp_dir().join(format!("easyemu-vblk-cfg-{}.img", std::process::id()));
+            std::env::temp_dir().join(format!("easy-hypervisor-vblk-cfg-{}.img", std::process::id()));
         let f = std::fs::File::create(&path).unwrap();
         f.set_len(4096).unwrap(); // 8 sectors
         let d = VirtioBlkMmio::new(Box::new(crate::disk::RawDisk::new(f).unwrap()), 12).unwrap();
@@ -191,7 +191,7 @@ mod tests {
     fn indirect_descriptor_chain_reads_disk() {
         use vm_memory::Bytes;
         // Backing disk with a known 512-byte sector at LBA 1.
-        let path = std::env::temp_dir().join(format!("easyemu-ind-{}.img", std::process::id()));
+        let path = std::env::temp_dir().join(format!("easy-hypervisor-ind-{}.img", std::process::id()));
         {
             let mut f = std::fs::File::create(&path).unwrap();
             use std::io::Write;

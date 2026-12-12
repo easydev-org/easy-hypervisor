@@ -83,7 +83,7 @@ mod tests {
             let sig = &t[off..off + 4];
             let len = u32::from_le_bytes([t[off + 4], t[off + 5], t[off + 6], t[off + 7]]) as usize;
             if sig == b"DSDT" {
-                std::fs::write("/tmp/easyemu-dsdt.aml", &t[off..off + len]).unwrap();
+                std::fs::write("/tmp/easy-hypervisor-dsdt.aml", &t[off..off + len]).unwrap();
             }
             off += len;
         }
@@ -116,11 +116,11 @@ mod tests {
         while off + 36 <= t.len() {
             let sig = String::from_utf8_lossy(&t[off..off + 4]).to_string();
             let len = u32::from_le_bytes([t[off + 4], t[off + 5], t[off + 6], t[off + 7]]) as usize;
-            let path = format!("/tmp/easyemu-{}.aml", sig.trim());
+            let path = format!("/tmp/easy-hypervisor-{}.aml", sig.trim());
             std::fs::write(&path, &t[off..off + len]).unwrap();
             off += len;
         }
-        std::fs::write("/tmp/easyemu-rsdp.bin", &a.rsdp).unwrap();
+        std::fs::write("/tmp/easy-hypervisor-rsdp.bin", &a.rsdp).unwrap();
     }
 
     #[test]
@@ -267,10 +267,10 @@ mod tests {
             let sig = &t[off..off + 4];
             let len = u32::from_le_bytes([t[off + 4], t[off + 5], t[off + 6], t[off + 7]]) as usize;
             if sig == b"DSDT" {
-                std::fs::write("/tmp/easyemu-pci-dsdt.aml", &t[off..off + len]).unwrap();
+                std::fs::write("/tmp/easy-hypervisor-pci-dsdt.aml", &t[off..off + len]).unwrap();
             }
             if sig == b"MCFG" {
-                std::fs::write("/tmp/easyemu-mcfg.aml", &t[off..off + len]).unwrap();
+                std::fs::write("/tmp/easy-hypervisor-mcfg.aml", &t[off..off + len]).unwrap();
             }
             off += len;
         }

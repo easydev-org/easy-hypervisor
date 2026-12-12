@@ -1,6 +1,6 @@
-//! easyemu's OWN machine configuration.
+//! easy-hypervisor's OWN machine configuration.
 //!
-//! THIS IS NOT QEMU'S `-drive file=...,if=none,id=tgt` STRING LANGUAGE. easyemu is a standalone VMM
+//! THIS IS NOT QEMU'S `-drive file=...,if=none,id=tgt` STRING LANGUAGE. easy-hypervisor is a standalone VMM
 //! backend with its own typed, structured config (TOML or flags), so nothing here is a reimplementation
 //! of qemu's parser. The shape is chosen to describe the two machine families this daemon owns:
 //!
@@ -52,7 +52,7 @@ pub struct Disk {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Net {
-    /// The tap interface name on the host (e.g. `qemutap0`). easyemu creates and configures it.
+    /// The tap interface name on the host (e.g. `qemutap0`). easy-hypervisor creates and configures it.
     /// MUST be unique per instance when many VMs share one network namespace (density mode B).
     pub tap: String,
     /// The NIC MAC (e.g. `52:54:00:56:4d:01`). MUST be unique per instance on a shared L2 segment,
@@ -91,7 +91,7 @@ pub struct Share {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Display {
-    /// The VNC listen address easyemu's BUILT-IN VNC server binds (e.g. `127.0.0.1:5900`).
+    /// The VNC listen address easy-hypervisor's BUILT-IN VNC server binds (e.g. `127.0.0.1:5900`).
     pub vnc: String,
     #[serde(default = "default_width")]
     pub width: u32,
@@ -113,7 +113,7 @@ pub enum Irqchip {
     /// KVM's in-kernel PIC/IOAPIC/PIT.
     Kernel,
     /// KVM_CAP_SPLIT_IRQCHIP: in-kernel LAPIC, userspace PIC/IOAPIC/PIT. This is qemu's `-M microvm`
-    /// default (`default_kernel_irqchip_split=true`) and Cloud Hypervisor's only mode, so easyemu
+    /// default (`default_kernel_irqchip_split=true`) and Cloud Hypervisor's only mode, so easy-hypervisor
     /// defaults to it to match the reference behaviour for microvm guests.
     #[default]
     Split,
@@ -128,7 +128,7 @@ pub struct MachineConfig {
     #[serde(default = "default_vcpus")]
     pub vcpus: u8,
 
-    // --- machine shape (these used to be EASYEMU_* env vars; now config) ------------
+    // --- machine shape (these used to be EASY_HYPERVISOR_* env vars; now config) ------------
     /// Build ACPI tables (RSDP/XSDT/FADT/MADT/DSDT) and describe devices in the DSDT. Off = the
     /// acpi=off layout (MP table + virtio on GSI 5.., for BSD/MICROVM kernels). Default true.
     #[serde(default = "default_true")]
@@ -224,7 +224,7 @@ pub struct MachineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_log: Option<String>,
     /// A path (fifo/file) read as COM1 input, so a person or test can type into the guest console.
-    /// easyemu forwards bytes read here into the guest's 8250 RX register.
+    /// easy-hypervisor forwards bytes read here into the guest's 8250 RX register.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_in: Option<String>,
 }

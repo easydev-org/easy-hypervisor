@@ -48,7 +48,7 @@ pub struct Devices {
     /// virtio-gpu over a third virtio-mmio transport, if config.display is set.
     pub(crate) gpu: Option<VirtioGpuMmio>,
     /// Optional virtio-input devices (keyboard + tablet) over extra virtio-mmio slots, fed from VNC.
-    /// Gated behind EASYEMU_INPUT because the guest kernel must have CONFIG_VIRTIO_INPUT to bind them.
+    /// Gated behind EASY_HYPERVISOR_INPUT because the guest kernel must have CONFIG_VIRTIO_INPUT to bind them.
     pub(crate) input_kbd: Option<virtio_input::VirtioInput>,
     pub(crate) input_tab: Option<virtio_input::VirtioInput>,
     /// virtio-balloon, when machine.balloon. Holds the RAM host base for madvise.
@@ -62,7 +62,7 @@ pub struct Devices {
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>,
     /// Shared framebuffer of the display device (mmio or pci), for the built-in VNC backend.
     pub(crate) display_fb: Option<virtio_gpu::SharedFb>,
-    /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASYEMU_PCI.
+    /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASY_HYPERVISOR_PCI.
     pub(crate) pci: Option<pci::PciBridge>,
     /// The eventfd registered on the virtio GSI; writing it raises the virtio IRQ (KVM_IRQFD).
     pub(crate) blk_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
@@ -207,7 +207,7 @@ impl Devices {
                 None => {
                     // In-kernel IOAPIC/PIC (gsi<24): a LEVEL line. Only assert when it is not already
                     // asserted, so we do not flood KVM with KVM_IRQ_LINE every loop iteration.
-                    // MEASURED: without this dedup easyemu issued ~393k KVM_IRQ_LINE vs 106k KVM_RUN
+                    // MEASURED: without this dedup easy-hypervisor issued ~393k KVM_IRQ_LINE vs 106k KVM_RUN
                     // (3.7x per run; qemu keeps ~1:1) -- a re-assert storm that starves the vCPU.
                     let idx = gsi as usize;
                     if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
@@ -269,7 +269,7 @@ impl Devices {
             } else if !ctx.split_irqchip {
                 // KERNEL-irqchip: the in-kernel IOAPIC owns GSI2. We still must deliver the userspace
                 // PIT tick, otherwise the guest gets NO periodic timer interrupt (MEASURED: qemu
-                // injects IRQ 0x20/GIS2 3319x, easyemu 0x -> macOS/Windows never advance). Drive it
+                // injects IRQ 0x20/GIS2 3319x, easy-hypervisor 0x -> macOS/Windows never advance). Drive it
                 // through inject_irq, which in kernel mode does KVM_IRQ_LINE(GSI2) to the in-kernel
                 // IOAPIC (edge pulse high then low).
                 self.inject_irq(2, true, ctx);

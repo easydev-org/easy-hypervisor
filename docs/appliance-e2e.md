@@ -46,7 +46,7 @@ Key fixes that made the bridge work:
 | netbsd   | ✅ QEMU_AGENT_CONNECTED   | ✅         | ✅ /exec uname -a   | — |
 | openbsd  | ✅ QEMU_AGENT_CONNECTED   | ✅         | ✅ /exec uname -a   | — (fixed: virtio-net hdr num_buffers=1) |
 | illumos  | ✅ QEMU_AGENT_CONNECTED   | ✅ login   | ❌                  | `vioif0: DL_ATTACH_REQ failed errno 22` (virtio-net not accepted) |
-| dragonfly| ✅ QEMU_AGENT_CONNECTED   | ✅         | ✅ /exec uname -a   | — (fixed: legacy 0.9.5 virtio transport for blk+net via EASYEMU_{BLK,NET}_LEGACY=1) |
+| dragonfly| ✅ QEMU_AGENT_CONNECTED   | ✅         | ✅ /exec uname -a   | — (fixed: legacy 0.9.5 virtio transport for blk+net via EASY_HYPERVISOR_{BLK,NET}_LEGACY=1) |
 | solaris  | ✅ QEMU_AGENT_CONNECTED (e1000/e1000e) | ✅ login | ⚠️ early-boot | q35: virtio-net never gets a devi instance (ddi_get_instance=-1) → vtionet attach fails; i440fx works. Use e1000/e1000e on ehyp |
 
 All ehyp boots use `overlay = true`; every disk's md5 was verified unchanged (`UNCHANGED_OK`).
@@ -92,7 +92,7 @@ freebsd  /exec uname -a -> FreeBSD fileos-freebsd 15.0-RELEASE ... GENERIC amd64
 linux    /exec uname -a -> Linux easyfsmod-debian 6.12.117+deb13-amd64 ... GNU/Linux
 netbsd   /exec uname -a -> NetBSD fileos-netbsd 11.1 ... amd64
 openbsd  /exec uname -a -> OpenBSD easyfsmod-openbsd.my.domain 7.8 GENERIC#54 amd64
-dragonfly /exec uname -a -> DragonFly easyfsmod-dragonfly 6.4-RELEASE ... #11 ... amd64  (EASYEMU_{BLK,NET}_LEGACY=1)
+dragonfly /exec uname -a -> DragonFly easyfsmod-dragonfly 6.4-RELEASE ... #11 ... amd64  (EASY_HYPERVISOR_{BLK,NET}_LEGACY=1)
 ```
 
 ### The virtio-net `num_buffers` fix (OpenBSD)
