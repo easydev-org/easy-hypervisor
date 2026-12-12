@@ -25,14 +25,44 @@ def pctl(xs, p):
     return xs[f] + (xs[c]-xs[f])*(k-f)
 
 def rss_mb(pid):
+    """Total resident memory (MiB) of the process GROUP led by `pid`: sum VmRSS across the leader and
+    all its descendants. VMMs like OpenVMM run the VM in a child process (`openvmm-vm`), so sampling
+    only the leader undercounts badly (16 MB vs the real ~100 MB). Uses /proc/<pid>/stat to walk the
+    parent links so it works even if new sessions/threads are used."""
     try:
-        with open(f"/proc/{pid}/status") as f:
-            for l in f:
-                if l.startswith("VmRSS:"):
-                    return int(l.split()[1])/1024.0
+        # Build pid -> ppid map for all processes once.
+        ppid = {}
+        for ent in os.listdir("/proc"):
+            if not ent.isdigit(): continue
+            try:
+                with open(f"/proc/{ent}/stat", "rb") as f:
+                    data = f.read()
+                # stat format: pid (comm) state ppid ...
+                rp = data.rfind(b")")
+                fields = data[rp+2:].split()
+                ppid[int(ent)] = int(fields[1])
+            except Exception:
+                pass
+        # Descendants of `pid`.
+        group = {pid}
+        changed = True
+        while changed:
+            changed = False
+            for c, pp in ppid.items():
+                if pp in group and c not in group:
+                    group.add(c); changed = True
+        total = 0.0; seen = False
+        for c in group:
+            try:
+                with open(f"/proc/{c}/status") as f:
+                    for l in f:
+                        if l.startswith("VmRSS:"):
+                            total += int(l.split()[1])/1024.0; seen = True
+            except Exception:
+                pass
+        return total if seen else float('nan')
     except Exception:
-        pass
-    return float('nan')
+        return float('nan')
 
 def wait_stream(proc, deadline=10.0, marker=b"BENCHREADY"):
     """Read proc stdout+stderr until marker; return (elapsed_since_caller_t0, rss, output_tail)."""

@@ -28,9 +28,13 @@ comparison is apples-to-apples (see "CPU model" below).
 |-----|-------------------:|---------:|---------:|----:|
 | **Firecracker 1.18** (C3) | ~0.18 s | **~382 ms** | ~388 ms | 71 MB |
 | QEMU 10.2 `-M microvm -cpu Skylake-Client` | ~0.23 s | ~457 ms | ~460 ms | 115 MB |
-| Cloud Hypervisor 55 (host) | ~0.25 s | ~490 ms | ~500 ms | 82 MB |
-| **ehyp `-machine microvm`** | ~0.27 s | **~466 ms** | ~507 ms | 72 MB |
-| OpenVMM 0.6 (`--hv`, VMBus) | ~0.25 s | ~570 ms | ~583 ms | 16 MB |
+| Cloud Hypervisor 55 (host) | ~0.25 s | ~490 ms | ~500 ms | 84 MB |
+| **ehyp `-machine microvm`** | ~0.27 s | **~466 ms** | ~507 ms | 73 MB |
+| OpenVMM 0.6 (`--hv`, VMBus) | ~0.25 s | ~486 ms | ~564 ms | 100 MB |
+
+RSS is the **whole process group** (leader + descendants). OpenVMM runs the VM in a child
+(`openvmm-vm`): leader 16 MB + child ~86 MB ≈ **100 MB** — a naive single-PID sample badly
+undercounts it. qemu/CH/FC/ehyp are single-process for the VM, so their RSS is unchanged.
 
 `guest-internal` is the kernel's own `[ t ]` at BENCHREADY (pure device-model + kernel, excludes host
 process startup). `host` is end-to-end wall clock.
@@ -61,6 +65,28 @@ Measured (20 runs each, clean pod):
 ≈ **-24 ms guest / -25 ms host**, and tighter tail. 7-OS regression re-run after the change:
 freebsd/linux/netbsd/openbsd/dragonfly/illumos all `uname -a` CONNECTED, solaris boots to
 `console login:`, **all disks md5 UNCHANGED_OK** — zero behavioural change.
+
+## Snapshot restore (memory snapshot → guest live again)
+
+Method (`bench/bench_snapshot.py`): boot a guest that prints `BENCHREADY` then `TICK <n>` every
+~100 ms to the serial console; once it is ticking (~30 ticks), pause + snapshot CPU+RAM to files;
+then **load the snapshot in a FRESH process** (no re-boot) and measure wall-clock until the guest's
+next `TICK` appears — i.e. "how fast can we bring a pre-warmed guest back to running".
+
+| VMM | restore → guest executing (p50) | p99 |
+|-----|--------------------------------:|----:|
+| **ehyp** (in-process restore) | **86 ms** | 87 ms |
+| **Firecracker 1.18** (fresh-process `LoadSnapshot`) | **109 ms** | 110 ms |
+
+Both are **4–5× faster than cold boot** (ehyp ~466 ms, FC ~382 ms) — the whole point of a memory
+snapshot. Caveats stated honestly:
+- ehyp's snapshot/restore is **in-process** (the daemon keeps the VM and reloads state on the run
+  thread); Firecracker restores into a brand-new process. So ehyp's 86 ms does not pay a fresh
+  process/loader cost that FC's 109 ms does — the two are close but not perfectly identical in shape.
+- Snapshot semantics differ per VMM (FC two files snap+mem; ehyp one 128 MB file; CH a directory).
+  CH `--restore` re-boots in this environment (memory-state compatibility), and QEMU-microvm
+  `-incoming` migration hit "section footer" errors, so those two are **excluded from the snapshot
+  table** rather than reported with an invalid number.
 
 ## Why async is still the right architecture
 
