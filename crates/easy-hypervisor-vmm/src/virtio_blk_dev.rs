@@ -44,7 +44,9 @@ const CONFIG_GENERATION: u64 = 0x0fc;
 const CONFIG: u64 = 0x100; // virtio_blk_config: capacity(u64) @0, ... blk_size(u32) @20
 
 // Feature bits we advertise: VERSION_1 (bit 32) so a modern driver takes the MMIO v2 path.
-const FEATURES_LO: u64 = 0;
+// Offer standard virtio-blk features FreeBSD's vtblk expects (harmless for Linux):
+// SIZE_MAX(1), SEG_MAX(2), BLK_SIZE(6), FLUSH(9). Version1 set via FEATURES_HI bit0 (bit32).
+const FEATURES_LO: u64 = (1 << 1) | (1 << 2) | (1 << 6) | (1 << 9);
 const FEATURES_HI: u64 = 1 << 0; // bit 32 overall = VIRTIO_F_VERSION_1
 
 /// A virtio-blk device over a flat disk image (`&[u8]`), serviced from the shared [`Ring`].
