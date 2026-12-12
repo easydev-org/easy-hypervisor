@@ -335,6 +335,12 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             libeasyrt::log(0xC716u64 | (((e2 >> 16) & 0xffff) << 16));
             libeasyrt::log(0xC717u64 | (((va >> 32) & 0xffff) << 16)); // VA high bits
             let _ = i1;
+            let ie = vcpu.sys_mut().exitinfo(slot, 0); // VM-instruction-error (on VM-entry failure)
+            let efer = vcpu.sys_mut().vmread(slot, 0x2806);
+            let pat = vcpu.sys_mut().vmread(slot, 0x2804);
+            libeasyrt::log(0xC720u64 | ((ie & 0xffff) << 16));        // VM-instruction-error
+            libeasyrt::log(0xC721u64 | ((efer & 0xffff) << 16));      // EFER
+            libeasyrt::log(0xC722u64 | ((pat & 0xffff) << 16));       // PAT low
             libeasyrt::console_write(b"[easyemu] TRIPLE FAULT at mov cr0 (paging enable)\n");
             return;
         }

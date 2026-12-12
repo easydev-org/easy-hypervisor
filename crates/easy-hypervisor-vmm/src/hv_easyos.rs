@@ -672,6 +672,10 @@ impl EasyosVcpu {
         self.sys.vmwrite(s, 0x4810, 0xFFFF);
         self.sys.vmwrite(s, 0x6818, 0); // IDTR base
         self.sys.vmwrite(s, 0x4812, 0xFFFF);
+        // GUEST_IA32_PAT: architectural default. Leaving it 0 (the VMCS reset value) is an INVALID
+        // PAT and fails VM-entry as soon as the guest enables paging/uses PAT -> the guest triple-
+        // faults on `mov cr0` (PG). vmm_rs sets this for exactly this reason.
+        self.sys.vmwrite(s, 0x2804, 0x0007_0406_0007_0406);
 
         // Entry: RIP = 32-bit ELF entry; %rbx = start_info (PVH contract); rsp/rbp/rsi = 0.
         self.sys.vmwrite(s, GUEST_RIP, entry);
