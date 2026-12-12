@@ -520,8 +520,16 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // (EFER → 0x2806, FS_BASE → 0x680e, GS_BASE → 0x6810), otherwise a later VM-entry has an
             // inconsistent EFER (e.g. guest set LME but VMCS EFER=0) → VM-instruction-error 7.
             match *index {
-                0xc000_0080 => { // EFER: LMA (bit10) is hardware-managed (= PG&&LME); never take it from the guest write.
-                    let efer = (*data & !(1u64 << 10)) | 0; vcpu.sys_mut().vmwrite(slot, 0x2806, efer); }
+                0xc000_0080 => { // EFER: LMA (bit10) is hardware-managed = (CR0.PG && EFER.LME); never take
+                    // it from the guest write, and force it consistent with the CURRENT CR0.PG so the
+                    // VMCS never holds the invalid LMA=1/PG=0 combination. Read back to confirm.
+                    let cr0 = vcpu.sys_mut().vmread(slot, 0x6800);
+                    let pg = (cr0 & (1u64 << 31)) != 0;
+                    let efer = if pg { *data } else { *data & !(1u64 << 10) };
+                    vcpu.sys_mut().vmwrite(slot, 0x2806, efer);
+                    let back = vcpu.sys_mut().vmread(slot, 0x2806);
+                    if back != efer { libeasyrt::log(0xE0F0 | ((back & 0xffff) << 16)); }
+                }
                 0xc000_0100 => vcpu.sys_mut().vmwrite(slot, 0x680e, *data), // FS_BASE
                 0xc000_0101 => vcpu.sys_mut().vmwrite(slot, 0x6810, *data), // GS_BASE
                 0xc000_0102 => { let _ = data; } // KERNEL_GS_BASE: shadow (kernel owns)
