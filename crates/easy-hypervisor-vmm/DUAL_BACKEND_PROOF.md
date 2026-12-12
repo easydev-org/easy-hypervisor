@@ -382,3 +382,17 @@ pause; call ...) waiting for a virtio-blk I/O completion (partition-table read) 
 service must drain the avail ring, write the used ring, and signal completion (interrupt_status / used
 idx) so the poll loop in blk-mq sees it. Next: make service() complete the read and the kernel reach
 'Run /init' -> mount vda -> userspace.
+
+## 21. GSI10->vector captured + virtio IRQ injection wired; vector 0x20 collides with timer
+
+service_ioapic records the vector Linux programs for GSI 10 (virtio-mmio IRQ) from the IOAPIC
+redirection-table writes; the run loop injects it on blk.irq_pending(). Verified the guest programs
+GSI10 -> vector 0x20. But the kernel still spins at 0xffffffff827459b5 (blk_mq poll: mov rax,[rbx];
+test al,0x10; pause; call need_resched) waiting for the partition-table read to complete.
+
+Likely cause: vector 0x20 collides with the LAPIC timer vector (our LAPIC model injects the timer LVT
+vector, and the early timer IRQ is 0x20). Injecting 0x20 delivers to the guest's timer ISR, not the
+virtio handler, so blk completion never runs. On real hardware the IOAPIC GSI gets a dynamically
+allocated vector distinct from the timer. Next: make the guest allocate a distinct virtio vector (proper
+MADT/IOAPIC + no vector collision), or deliver the virtio completion another way (e.g. ensure the used
+ring idx is what blk-mq polls). This is the last step for /dev/vda partition read -> mount -> userspace.
