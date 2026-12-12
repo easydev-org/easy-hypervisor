@@ -199,22 +199,34 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     // kvmclock GPA (set by the guest via MSR_KVM_SYSTEM_TIME_NEW); we fill it periodically.
     let mut kvmclock_gpa: u64 = 0;
     let mut kvmclock_on = false;
+    let mut long_locked = false;
     let read_tsc = || -> u64 {
         let lo: u32; let hi: u32;
         unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
         ((hi as u64) << 32) | lo as u64
     };
     loop {
-        // --- LAPIC timer + long-mode reconcile (PVH), before each entry ---
+        // --- LAPIC timer + long-mode handling (PVH), before each entry ---
         {
             let sys = vcpu.sys_mut();
-            // EFER.LMA and entry IA-32e must equal (CR0.PG && EFER.LME) at VM-entry (SDM 26.3.1.4).
-            // The guest's WRMSR(EFER) masks out LMA (hardware-managed), and CR0 is guest-owned, so we
-            // derive both consistently here each entry. This is the one piece hardware does not do for
-            // us in a VMCS. (Deriving from live PG/LME avoids the invalid LMA=1/PG=0 state.)
-            let cr0 = sys.vmread(slot, 0x6800);
+            // EFER.LMA and entry-control IA-32e must equal (CR0.PG && EFER.LME) at VM-entry
+            // (SDM 26.3.1.4). The guest's WRMSR(EFER) masks out LMA (hardware-managed), and CR0 is
+            // guest-owned, so we derive both here. BUT during FreeBSD's 32->64 pmap trampoline there
+            // is a window where CR0.PG briefly reads 0 while the guest is already a 64-bit code
+            // segment (CS.L=1) with LMA=1; re-deriving then would clear LMA/IA-32e and make the next
+            // VM-entry fail (error 7). So once we have SEEN the guest in long mode (LMA=1 && CS.L=1),
+            // LOCK it: keep LMA=1 + IA-32e=1 for all later entries and never flip them again.
+            let cs_ar = sys.vmread(slot, 0x4816);        // GUEST_CS access rights
+            let cs_l = (cs_ar & (1u64 << 13)) != 0;      // code segment L bit (64-bit)
             let efer = sys.vmread(slot, 0x2806);
-            let want64 = (cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0;
+            let lma = (efer & (1u64 << 10)) != 0;
+            if !long_locked && lma && cs_l {
+                long_locked = true;
+                libeasyrt::log(0xC7A0); // long mode locked
+            }
+            let cr0 = sys.vmread(slot, 0x6800);
+            let want64 = long_locked
+                || ((cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0);
             let entc = sys.vmread(slot, 0x4012u32);
             let efer_now = if want64 { efer | (1u64 << 10) } else { efer & !(1u64 << 10) };
             if efer_now != efer { sys.vmwrite(slot, 0x2806, efer_now); }
