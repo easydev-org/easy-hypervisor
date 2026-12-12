@@ -745,12 +745,12 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
         0x8a => (false, 1usize, reg3(b1), false),
         0x89 => (true, if rexw { 8 } else { 4 }, reg3(b1), false),
         0x8b => (false, if rexw { 8 } else { 4 }, reg3(b1), false),
-        0xc6 => (true, 1usize, 0u8, true),
-        0xc7 => (true, 4usize, 0u8, true),
-        0xa0 => (false, 1usize, 0u8, false),
-        0xa1 => (false, 4usize, 0u8, false),
-        0xa2 => (true, 1usize, 0u8, false),
-        0xa3 => (true, 4usize, 0u8, false),
+        0xc6 => (true, 1usize, 0u64, true),
+        0xc7 => (true, 4usize, 0u64, true),
+        0xa0 => (false, 1usize, 0u64, false),
+        0xa1 => (false, 4usize, 0u64, false),
+        0xa2 => (true, 1usize, 0u64, false),
+        0xa3 => (true, 4usize, 0u64, false),
         _ => return false,
     };
     let ilen = mov_len(b0, b1, is_imm, size) + pfx;
@@ -794,7 +794,10 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    libeasyrt::console_write(b"[easyemu] enter\n");
+    libeasyrt::console_write(b"[easyemu] enter BUILD=2026a\n");
+    // Unique build marker (allowed tag 0xE1xx) so we can prove the running server binary is the freshly
+    // built one (guards against the intermittent 'can't find crate core' leaving a stale binary).
+    libeasyrt::log(0xE1AAu64 | ((0xBEEFu64) << 16));
     libeasyrt::log(LOG_UP);
 
     let hv = EasyosHv::with_factory(|| Box::new(easy_hypervisor_vmm::hv_easyos::RealSys));
