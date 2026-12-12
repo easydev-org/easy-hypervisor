@@ -416,3 +416,22 @@ kernel .data global at 0xffffffff83a10000 (initial 0, runtime 0x80040) for bit4.
 needs the symbol (kallsyms/System.map); it is likely a blk-mq/init state flag. Next: name
 0xffffffff83a10000 (with a symbol-bearing vmlinux or kallsyms in the image) to know what bit4 tracks,
 then satisfy it (or find which device/init completion sets it) so the partition read proceeds.
+
+## 23. Identified the spin global: current_task (per-CPU); kernel is in the idle schedule loop
+
+Parsed BTF .data..percpu DATASEC (base 0xffffffff8440a000): `gs:[0xffffffff84422018]` = **current_task**
+(per-CPU current task pointer). The disassembled spin function at 0xffffffff82745990:
+    mov rbx, gs:[current_task]      ; = 0xffffffff83a10000 (swapper/PID0 task_struct in .data)
+    mov rax,[rbx]; test al,0x10; jne done; pause
+    mov eax,[0xffffffff83ecc314]; test; jne pause   ; some global flag
+    call need_resched
+    ...
+    bt [cpu_online_mask 0xffffffff83ecbee0], rax
+This is the x86 **idle / schedule loop**: the CPU is running the idle task and waiting to be rescheduled
+into the initramfs `/init`. With `idle=poll`, rescheduling requires `need_resched` to be set by a timer
+tick (the LAPIC timer IRQ). If the LAPIC timer never fires, the idle task never yields -> /init never
+runs -> the kernel appears to hang right after [vda].
+
+So the remaining blocker is the periodic LAPIC timer tick (need_resched). Next: verify/repair the LAPIC
+timer injection (SVR APIC-enable bit, LVT vector/mask, periodic mode) so ticks fire, need_resched gets
+set, and the scheduler switches to /init -> userspace.
