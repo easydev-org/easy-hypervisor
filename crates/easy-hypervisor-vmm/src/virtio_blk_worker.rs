@@ -199,8 +199,18 @@ fn worker_main(
                                 };
                                 if glen >= d.len as usize {
                                     let off = sector * SECTOR;
-                                    let aligned = ptr % 4096 == 0 && (d.len as u64) % 4096 == 0 && off % 4096 == 0;
-                                    let fd = if aligned { fd_dir.unwrap_or(fd_buf) } else { fd_buf };
+                                    // O_DIRECT (fd_dir) is deliberately NOT used here. io_uring + O_DIRECT
+                                    // on a reflink overlay / sparse file can leave a request permanently
+                                    // pending (no CQE) for a non-4K-aligned or past-EOF access, hanging the
+                                    // guest (MEASURED: overlay=true + worker + O_DIRECT = deadlock; forcing the
+                                    // buffered fd = completes). The buffered `fd_buf` is still fully
+                                    // asynchronous via io_uring (requests overlap), which is the throughput
+                                    // win; O_DIRECT's extra page-cache bypass is not worth a hang. The aligned
+                                    // computation is kept for callers that may re-enable a safe O_DIRECT path.
+                                    let _aligned = ptr % 4096 == 0 && (d.len as u64) % 4096 == 0 && off % 4096 == 0;
+                                    let _ = fd_dir;
+                                    let _ = _aligned;
+                                    let fd = fd_buf;
                                     let f = io_uring::types::Fd(fd);
                                     let entry = if is_out {
                                         io_uring::opcode::Write::new(f, ptr as *const u8, d.len).offset(off).build()
