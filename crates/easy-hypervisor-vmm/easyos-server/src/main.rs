@@ -197,6 +197,8 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     let mut lapic_init_seen: u32 = 0;
     let mut lapic_base_tsc: u64 = 0;
     let mut lapic_fired: u32 = 0;
+    let mut want_tick = false;
+    let mut iw_on = false;
     const LAPIC_BUS_HZ: u64 = 100_000_000;
     const HOST_TSC_HZ: u64 = 2_900_000_000;
     // kvmclock GPA (set by the guest via MSR_KVM_SYSTEM_TIME_NEW); we fill it periodically.
@@ -277,7 +279,11 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     let should_fire = !masked && (svr & (1 << 8)) != 0 && guest_if && idt_ok
                         && vec >= 0x20 && vec < 0xff && (periods as u32) != lapic_fired;
                     if should_fire {
-                        sys.vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+                        // Request a tick; deliver it via interrupt-window exiting so the external
+                        // interrupt is injected only at an IF=1, non-blocking guest point (a raw
+                        // VM-entry 0x4016 external-interrupt injection is not reliably delivered while
+                        // the guest sits in cpu_idle_poll).
+                        want_tick = true;
                         lapic_fired = periods as u32;
                     }
                 }
@@ -298,6 +304,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     unsafe { (*blk).ack_interrupt(); }
                 }
             }
+        }
+
+        // Interrupt-window exiting: if a LAPIC tick is pending, enable it so we VM-exit at the next
+        // IF=1 / non-blocking guest point and inject the tick there (reliable delivery).
+        if want_tick && !iw_on {
+            let pri = vcpu.sys_mut().vmread(slot, 0x4002);
+            vcpu.sys_mut().vmwrite(slot, 0x4002, pri | (1u64 << 2));
+            iw_on = true;
         }
 
         let raw = vcpu.sys_mut().vcpu_run(slot);
@@ -367,6 +381,21 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         if n == 0 { libeasyrt::log(0xDE01); }
         if n % 1000 == 0 { libeasyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
+        if r16 == 7 && iw_on {
+            // Interrupt-window exit: the guest is at an IF=1, non-blocking point. Deliver the pending
+            // LAPIC tick now (0x4016 is 0 from the clear above; set the vector) and disable the window.
+            let lb = region_va + EptScratch::LAPIC;
+            let vec = (unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) } & 0xff) as u64;
+            if vec != 0 {
+                vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+            }
+            let pri = vcpu.sys_mut().vmread(slot, 0x4002);
+            vcpu.sys_mut().vmwrite(slot, 0x4002, pri & !(1u64 << 2));
+            iw_on = false;
+            want_tick = false;
+            n += 1;
+            continue;
+        }
         if r16 == 0xFFFF {
             // VM-entry FAILED. The kernel stashed the VM-instruction-error in last_exit_qual
             // (exitinfo(slot,0)). Log it + RIP so we can see which VMCS field is invalid.
