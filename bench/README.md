@@ -139,6 +139,29 @@ shown not to be on the critical path: parallelising it 51→3 ms left the wall u
 heavily-loaded shared host (loadavg ≈ 17–20 during tests) the parked-vCPU wake latency is simply
 where the ~40 ms lives.
 
+#### The "2× host CPU" is real parallel vCPU execution (not waste) — per-vCPU measurement
+
+At 8 vCPU the whole-process CPU was ~2× qemu (ehyp ≈1.03 s vs qemu ≈0.51 s) even though ehyp has
+*fewer* exits. Breaking it down per vCPU thread (CPU ticks during boot) explains it completely:
+
+| | per-vCPU CPU ticks | total |
+|---|---|---:|
+| ehyp | `41, 16, 14, 12, 12, 7, 6, 5` | 113 (≈1.1 s) |
+| qemu | `30, 6, 4, 2, 2, 2, 2, 1, 1` | 50 (≈0.5 s) |
+
+**qemu's CPU is concentrated on one thread (30/50) — its vCPUs are effectively serialized (the Big
+QEMU Lock); ehyp's CPU is spread across all 8 vCPU threads.** So ehyp's extra CPU is **genuine
+concurrent guest execution**, and it shows up as a benefit: ehyp's guest-internal SMP boot is
+*faster* (0.160 s vs qemu 0.180 s at 8 vCPU, 0.145 vs 0.163 at 4). It is not wasted work — every
+ehyp-side hypothesis for "spinning CPU" was excluded: post-boot idle CPU is identical (13–14 ticks/2 s
+both), there are no HLT exits, no MSR/PV-IPI explosion, APIC mode (xapic/x2apic) makes no difference,
+`set_lapic` makes no difference, no lock-wait, no cgroup throttle, no helper-thread burn.
+
+So the 8-vCPU end-to-end wall being ≈45 ms higher is the cost of ehyp driving the guest's SMP init
+**in parallel** (higher CPU density, faster guest boot) on a host where qemu serializes it — not a
+defect to "fix". The residual is host-side scheduling of concurrently-executing vCPUs, bounded to
+the boot window, and absent at 1–2 vCPU (where the two are equal at 0.37/0.39 s CPU).
+
 ### I/O-contention stress — corrected finding
 
 Two different floods were run. They look similar but behave very differently, and the first one was
