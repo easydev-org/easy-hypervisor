@@ -519,8 +519,9 @@ impl EasyosVcpu {
         let entry_msr = self.sys.capmsr(s, 0x490);
         let sec_msr = self.sys.capmsr(s, 0x48B);
 
-        // Primary: use MSR bitmaps + HLT exiting + 64-bit host. Secondary: EPT + unrestricted guest.
-        let pri = ctl((1 << 31) | (1 << 7), pri_msr);
+        // Primary: use MSR bitmaps + HLT exiting + 64-bit host + USE_IO_BITMAPS (bit8) so the guest's
+        // serial (0x3f8) writes trap to us and reach the console. Secondary: EPT + unrestricted guest.
+        let pri = ctl((1 << 31) | (1 << 7) | (1 << 8), pri_msr);
         let sec = ctl((1 << 1) | (1 << 7), sec_msr);
         let pin = ctl(1 << 6, pin_msr); // preemption timer
         let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
@@ -649,7 +650,7 @@ impl EasyosVcpu {
 
         let ctl = |desired: u32, msr: u64| -> u32 { (desired | msr as u32) & (msr >> 32) as u32 };
         let pin = ctl(1 << 6, self.sys.capmsr(s, 0x48D));
-        let pri = ctl((1 << 31) | (1 << 7), self.sys.capmsr(s, 0x48E));
+        let pri = ctl((1 << 31) | (1 << 7) | (1 << 8), self.sys.capmsr(s, 0x48E)); // +USE_IO_BITMAPS
         let sec = ctl((1 << 1) | (1 << 7), self.sys.capmsr(s, 0x48B));
         let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), self.sys.capmsr(s, 0x48F));
         let ent = ctl((1 << 9) | (1 << 15), self.sys.capmsr(s, 0x490));
@@ -828,7 +829,7 @@ impl EasyosVcpu {
         let s = self.slot;
         const BOOT_PARAMS: u64 = 0x90000;
         let ctl = |desired: u32, msr: u64| -> u32 { (desired | msr as u32) & (msr >> 32) as u32 };
-        let pri = ctl((1 << 31) | (1 << 7), self.sys.capmsr(s, 0x48E));
+        let pri = ctl((1 << 31) | (1 << 7) | (1 << 8), self.sys.capmsr(s, 0x48E)); // +USE_IO_BITMAPS
         let sec = ctl((1 << 1) | (1 << 7), self.sys.capmsr(s, 0x48B));
         let pin = ctl(0, self.sys.capmsr(s, 0x48D)); // no preempt timer during stub
         let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), self.sys.capmsr(s, 0x48F));

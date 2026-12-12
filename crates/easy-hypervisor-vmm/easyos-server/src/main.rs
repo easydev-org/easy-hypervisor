@@ -711,6 +711,16 @@ pub extern "C" fn _start() -> ! {
         libeasyrt::log(0xEE_0003);
         libeasyrt::exit(3);
     }
+    // Trap the COM1 serial port so the guest's console writes reach our console model. The VMCS IO
+    // bitmap was programmed by the kernel at vcpu creation (VMCS 0x2000/0x2002); the setup_* primary
+    // controls now set USE_IO_BITMAPS (bit8) to activate it. Without trapping 0x3f8 the kernel's
+    // console output is silently lost and the guest appears to never boot.
+    {
+        let slot = vcpu.slot();
+        vcpu.sys_mut().trapio(slot, 0x3f8, true);
+        // Trap the 16550 UART's other registers too (0x3f8..0x3ff) so init/IRQ probing behaves.
+        for p in 0x3f8u16..=0x3ffu16 { vcpu.sys_mut().trapio(slot, p, true); }
+    }
     libeasyrt::console_write(if pvh_mode { b"[easyemu] setup ok (PVH), running\n" } else { b"[easyemu] setup ok (Linux), running\n" });
     // Read back the VMCS guest state right after setup (before the run loop mutates anything), to
     // confirm what setup_vmcs_linux actually programmed (esp. CR0.PG).
