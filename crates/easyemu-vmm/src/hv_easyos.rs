@@ -686,6 +686,31 @@ impl crate::hv::GuestMem for EasyosGuestMem {
         }
         Ok(())
     }
+    fn read_u8(&self, gpa: u64) -> Result<u8, crate::hv::HvError> {
+        if gpa + 1 > self.size {
+            return Err(crate::hv::HvError::Backend(format!(
+                "easyos: guest read_u8 @{gpa:#x} out of region"
+            )));
+        }
+        // SAFETY: bounds-checked; the region is guest RAM the VMM owns. Volatile keeps the load
+        // from being elided (the guest writes it via EPT between our accesses).
+        Ok(unsafe { core::ptr::read_volatile((self.va as usize + gpa as usize) as *const u8) })
+    }
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), crate::hv::HvError> {
+        if gpa + buf.len() as u64 > self.size {
+            return Err(crate::hv::HvError::Backend(format!(
+                "easyos: guest read_bytes @{gpa:#x} len {} out of region",
+                buf.len()
+            )));
+        }
+        // SAFETY: bounds-checked; volatile per-byte to observe guest writes.
+        let base = (self.va as usize + gpa as usize) as *const u8;
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = unsafe { core::ptr::read_volatile(base.add(i)) };
+        }
+        Ok(())
+    }
+    fn size(&self) -> u64 { self.size }
 }
 
 #[cfg(test)]

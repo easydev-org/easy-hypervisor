@@ -428,6 +428,15 @@ impl crate::hv::GuestMem for GuestMemoryMmap {
         self.write_slice(bytes, GuestAddress(gpa))
             .map_err(|e| crate::hv::HvError::Backend(format!("guest write_bytes @{gpa:#x}: {e}")))
     }
+    fn read_u8(&self, gpa: u64) -> Result<u8, crate::hv::HvError> {
+        self.read_obj(GuestAddress(gpa))
+            .map_err(|e| crate::hv::HvError::Backend(format!("guest read_u8 @{gpa:#x}: {e}")))
+    }
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), crate::hv::HvError> {
+        self.read_slice(buf, GuestAddress(gpa))
+            .map_err(|e| crate::hv::HvError::Backend(format!("guest read_bytes @{gpa:#x}: {e}")))
+    }
+    fn size(&self) -> u64 { self.last_addr().0.saturating_add(1) }
 }
 
 /// Set up the in-kernel irqchip, x2APIC caps, PIT and GSI routing. Shared by the microvm and pc

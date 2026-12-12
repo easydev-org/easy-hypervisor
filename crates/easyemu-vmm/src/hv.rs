@@ -288,6 +288,25 @@ pub trait GuestMem {
     fn write_u8(&self, _gpa: u64, _b: u8) -> Result<(), HvError> {
         Err(HvError::Unavailable("write_u8".into()))
     }
+    /// Read a little-endian u64 at `gpa`.
+    fn read_u64(&self, gpa: u64) -> Result<u64, HvError> {
+        let mut b = [0u8; 8];
+        self.read_bytes(gpa, &mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    /// Read exactly `buf.len()` bytes from `gpa`.
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), HvError> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = self.read_u8(gpa + i as u64)?;
+        }
+        Ok(())
+    }
+    /// Read a single byte at `gpa`. Default: unsupported (backends override read_bytes).
+    fn read_u8(&self, _gpa: u64) -> Result<u8, HvError> {
+        Err(HvError::Unavailable("read_u8".into()))
+    }
+    /// Total guest RAM size in bytes (for bounds checks / device config).
+    fn size(&self) -> u64;
 }
 
 #[cfg(test)]
