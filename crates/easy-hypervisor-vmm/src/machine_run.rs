@@ -217,10 +217,10 @@ impl MicroVm {
             }
         }
         match self.kernel_format {
-            KernelFormat::BzImage => self.setup_long_mode(&vcpu, self.entry_rip)?,
-            KernelFormat::Pvh => self.setup_pvh_boot(&vcpu, self.entry_rip, false)?,
-            KernelFormat::Multiboot => self.setup_pvh_boot(&vcpu, self.entry_rip, true)?,
-            KernelFormat::Uefi => self.setup_uefi_reset(&vcpu)?,
+            KernelFormat::BzImage => self.setup_long_mode(&mut vcpu, self.memory.as_ref(), self.entry_rip)?,
+            KernelFormat::Pvh => self.setup_pvh_boot(&mut vcpu, self.memory.as_ref(), self.entry_rip, false)?,
+            KernelFormat::Multiboot => self.setup_pvh_boot(&mut vcpu, self.memory.as_ref(), self.entry_rip, true)?,
+            KernelFormat::Uefi => self.setup_uefi_reset(&mut vcpu)?,
         }
         // = KVM_SET_LAPIC MUST COME AFTER SET_SREGS/SET_REGS (Cloud Hypervisor ordering) =====
         // CH set_state() does set_sregs BEFORE set_lapic because "SET_LAPIC must come after SET_SREGS,

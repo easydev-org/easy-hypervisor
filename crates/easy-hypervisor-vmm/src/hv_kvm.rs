@@ -244,3 +244,33 @@ impl Vcpu for KvmVcpu {
         })
     }
 }
+
+/// KVM implements the vCPU setup seam by forwarding the architectural-state structs 1:1 to the
+/// corresponding `KVM_SET_*` ioctls — no translation needed, which is why KVM stays the reference.
+impl crate::hv::VcpuSetup for VcpuFd {
+    fn get_regs(&mut self) -> Result<kvm_bindings::kvm_regs, crate::hv::HvError> {
+        VcpuFd::get_regs(self).map_err(|e| crate::hv::HvError::Backend(format!("get_regs: {e}")))
+    }
+    fn set_regs(&mut self, regs: &kvm_bindings::kvm_regs) -> Result<(), crate::hv::HvError> {
+        VcpuFd::set_regs(self, regs).map_err(|e| crate::hv::HvError::Backend(format!("set_regs: {e}")))
+    }
+    fn get_sregs(&mut self) -> Result<kvm_bindings::kvm_sregs, crate::hv::HvError> {
+        VcpuFd::get_sregs(self).map_err(|e| crate::hv::HvError::Backend(format!("get_sregs: {e}")))
+    }
+    fn set_sregs(&mut self, sregs: &kvm_bindings::kvm_sregs) -> Result<(), crate::hv::HvError> {
+        VcpuFd::set_sregs(self, sregs)
+            .map_err(|e| crate::hv::HvError::Backend(format!("set_sregs: {e}")))
+    }
+    fn set_msrs(&mut self, msrs: &kvm_bindings::Msrs) -> Result<(), crate::hv::HvError> {
+        VcpuFd::set_msrs(self, msrs)
+            .map(|_| ())
+            .map_err(|e| crate::hv::HvError::Backend(format!("set_msrs: {e}")))
+    }
+    fn set_fpu(&mut self, fpu: &kvm_bindings::kvm_fpu) -> Result<(), crate::hv::HvError> {
+        VcpuFd::set_fpu(self, fpu).map_err(|e| crate::hv::HvError::Backend(format!("set_fpu: {e}")))
+    }
+    fn set_lapic(&mut self, lapic: &kvm_bindings::kvm_lapic_state) -> Result<(), crate::hv::HvError> {
+        VcpuFd::set_lapic(self, lapic)
+            .map_err(|e| crate::hv::HvError::Backend(format!("set_lapic: {e}")))
+    }
+}

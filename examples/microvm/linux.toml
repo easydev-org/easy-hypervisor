@@ -1,0 +1,15 @@
+machine = "microvm"
+memory_mib = 1024
+vcpus = 1
+work_dir = "/tmp/emu/linux-work"
+serial_log = "/tmp/emu/linux-console.log"
+kernel = "/tmp/emu/microvm-bzImage"
+cmdline = "console=ttyS0 root=/dev/vda rw"
+acpi = true
+mptable = true
+pit = true
+irqchip = "kernel"
+smp = false
+[[disks]]
+path = "/tmp/emu/debian-disk.img"
+overlay = false

@@ -731,7 +731,8 @@ impl MicroVm {
     /// the kernel then switches itself to long mode.
     pub(crate) fn setup_pvh_boot(
         &self,
-        vcpu: &kvm_ioctls::VcpuFd,
+        vcpu: &mut impl crate::hv::VcpuSetup,
+        mem: &impl crate::hv::GuestMem,
         entry: u64,
         multiboot: bool,
     ) -> Result<(), VmmError> {
@@ -742,15 +743,11 @@ impl MicroVm {
             gdt_entry(0x008b, 0, 0x67),        // TSS: 32-bit available, limit 0x67
         ];
         for (i, e) in gdt_table.iter().enumerate() {
-            self.memory
-                .write_obj(*e, GuestAddress(BOOT_GDT_OFFSET + (i as u64) * 8))
-                .map_err(|e| VmmError::Memory(e.to_string()))?;
+            mem.write_u64(BOOT_GDT_OFFSET + (i as u64) * 8, *e)?;
         }
         // A real (zeroed) TSS body at the GDT's TSS base 0 is not needed because tr.base stays 0; but
         // the descriptor must be present. Write a zeroed IDT slot as Firecracker does (limit 7).
-        self.memory
-            .write_obj(0u64, GuestAddress(BOOT_IDT_OFFSET))
-            .map_err(|e| VmmError::Memory(e.to_string()))?;
+        mem.write_u64(BOOT_IDT_OFFSET, 0u64)?;
 
         let code_seg = kvm_segment_from_gdt(gdt_table[1], 1);
         let data_seg = kvm_segment_from_gdt(gdt_table[2], 2);
@@ -821,7 +818,7 @@ impl MicroVm {
     /// vector: real mode, CS.base = 0xFFFF0000, CS.selector = 0xF000, EIP = 0xFFF0 (=> linear
     /// 0xFFFFFFF0), CR0 = 0 (PE=0), paging off, all data segments flat. This is exactly what a real
     /// x86 does out of reset, and it is how OVMF's reset stub (`jmp` into 32/64-bit setup) runs.
-    pub(crate) fn setup_uefi_reset(&self, vcpu: &kvm_ioctls::VcpuFd) -> Result<(), VmmError> {
+    pub(crate) fn setup_uefi_reset(&self, vcpu: &mut impl crate::hv::VcpuSetup) -> Result<(), VmmError> {
         let mut sregs = vcpu.get_sregs()?;
         // Real-mode code segment at the reset base with a 64 KiB limit.
         sregs.cs = kvm_bindings::kvm_segment {
@@ -881,19 +878,13 @@ impl MicroVm {
         Ok(())
     }
 
-    pub(crate) fn setup_long_mode(&self, vcpu: &kvm_ioctls::VcpuFd, rip: u64) -> Result<(), VmmError> {
+    pub(crate) fn setup_long_mode(&self, vcpu: &mut impl crate::hv::VcpuSetup, mem: &impl crate::hv::GuestMem, rip: u64) -> Result<(), VmmError> {
         // = EXACTLY FIRECRACKER'S LinuxBoot sregs/regs (arch/x86_64/regs.rs) ==================
         // Identity-page [0,1GiB) with 2MiB pages.
-        self.memory
-            .write_obj(PDPTE_START | 0x03, GuestAddress(PML4_START))
-            .map_err(|e| VmmError::Memory(e.to_string()))?;
-        self.memory
-            .write_obj(PDE_START | 0x03, GuestAddress(PDPTE_START))
-            .map_err(|e| VmmError::Memory(e.to_string()))?;
+        mem.write_u64(PML4_START, PDPTE_START | 0x03)?;
+        mem.write_u64(PDPTE_START, PDE_START | 0x03)?;
         for i in 0..512u64 {
-            self.memory
-                .write_obj((i << 21) | 0x83, GuestAddress(PDE_START + i * 8))
-                .map_err(|e| VmmError::Memory(e.to_string()))?;
+            mem.write_u64(PDE_START + i * 8, (i << 21) | 0x83)?;
         }
         // GDT: [null, CODE 0xa09b, DATA 0xc093, TSS 0x808b] -> cs=0x08, ds=0x10, tr=0x18.
         let gdt: [u64; 4] = [
@@ -903,14 +894,10 @@ impl MicroVm {
             gdt_entry(0x808b, 0, 0xfffff),
         ];
         for (i, e) in gdt.iter().enumerate() {
-            self.memory
-                .write_obj(*e, GuestAddress(BOOT_GDT_OFFSET + (i as u64) * 8))
-                .map_err(|e| VmmError::Memory(e.to_string()))?;
+            mem.write_u64(BOOT_GDT_OFFSET + (i as u64) * 8, *e)?;
         }
         // A real 8-byte IDT at BOOT_IDT_OFFSET (0x520), like Firecracker (idt.limit = 7).
-        self.memory
-            .write_obj(0u64, GuestAddress(BOOT_IDT_OFFSET))
-            .map_err(|e| VmmError::Memory(e.to_string()))?;
+        mem.write_u64(BOOT_IDT_OFFSET, 0u64)?;
 
         let code = kvm_segment_from_gdt(gdt[1], 1);
         let data = kvm_segment_from_gdt(gdt[2], 2);
