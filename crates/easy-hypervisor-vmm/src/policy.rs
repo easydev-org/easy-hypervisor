@@ -49,10 +49,11 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         c &= !(1 << 26); // XSAVE
         c &= !(1 << 27); // OSXSAVE
         c &= !(1 << 28); // AVX
-        // TSC_DEADLINE (ECX[24]): clear it so Linux uses the LAPIC periodic timer we model. If the
-        // guest sees TSC-deadline it programs MSR 0x6E0 and never arms the LAPIC timer (LVT INIT=0),
-        // so no tick fires and the idle task never reschedules into /init (observed hang after [vda]).
-        c &= !(1 << 24);
+        // Keep TSC_DEADLINE (ECX[24]) advertised: masking it makes calibrate_APIC_clock() fail on a
+        // single CPU (no PIT/tick to calibrate against), so setup_boot_APIC_clock() never registers the
+        // LAPIC clockevent -> lapic_events.event_handler stays NULL -> every injected tick is reported as
+        // 'Spurious LAPIC timer interrupt'. With TSC-deadline advertised, calibrate returns 0 and the
+        // handler (lapic_next_deadline) is registered. We then emulate MSR 0x6E0 (see server).
         if pvh {
             b = (b & 0x0000_ffff) | (1 << 16); // logical processor count -> 1 for the fast path
         }

@@ -197,6 +197,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     let mut lapic_init_seen: u32 = 0;
     let mut lapic_base_tsc: u64 = 0;
     let mut lapic_fired: u32 = 0;
+    let mut tsc_deadline: u64 = 0;
     let mut want_tick = false;
     let mut iw_on = false;
     const LAPIC_BUS_HZ: u64 = 100_000_000;
@@ -313,6 +314,13 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let lb = region_va + EptScratch::LAPIC;
             let lvt = unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) };
             if (lvt & 0xff) != 0 && n % 500 == 0 { want_tick = true; }
+            // IA32_TSC_DEADLINE emulation: when the guest arms MSR 0x6E0 and the host TSC reaches it,
+            // request a tick (delivered via interrupt-window as LOCAL_TIMER_VECTOR 0xEC). Linux re-arms
+            // 0x6E0 from its lapic_next_deadline handler after each tick.
+            if tsc_deadline != 0 && read_tsc() >= tsc_deadline {
+                want_tick = true;
+                tsc_deadline = 0;
+            }
         }
         // Interrupt-window exiting: if a LAPIC tick is pending, enable it so we VM-exit at the next
         // IF=1 / non-blocking guest point and inject the tick there (reliable delivery).
@@ -393,10 +401,11 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // Interrupt-window exit: the guest is at an IF=1, non-blocking point. Deliver the pending
             // LAPIC tick now (0x4016 is 0 from the clear above; set the vector) and disable the window.
             let lb = region_va + EptScratch::LAPIC;
-            let vec = (unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) } & 0xff) as u64;
-            if vec != 0 {
-                vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
-            }
+            let lvt_vec = (unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) } & 0xff) as u64;
+            // LOCAL_TIMER_VECTOR (0xEC) is the timer vector; use LVT if set else 0xEC (TSC-deadline mode
+            // leaves LVT vector bits as configured but be safe).
+            let vec = if lvt_vec != 0 { lvt_vec } else { 0xEC };
+            vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
             let pri = vcpu.sys_mut().vmread(slot, 0x4002);
             vcpu.sys_mut().vmwrite(slot, 0x4002, pri & !(1u64 << 2));
             iw_on = false;
@@ -680,6 +689,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 0xc000_0100 => vcpu.sys_mut().vmwrite(slot, 0x680e, *data), // FS_BASE
                 0xc000_0101 => vcpu.sys_mut().vmwrite(slot, 0x6810, *data), // GS_BASE
                 0xc000_0102 => { let _ = data; } // KERNEL_GS_BASE: shadow (kernel owns)
+                0x6e0 => { tsc_deadline = *data; } // IA32_TSC_DEADLINE: emulate (see loop-top tick)
                 _ => {}
             }
         }
