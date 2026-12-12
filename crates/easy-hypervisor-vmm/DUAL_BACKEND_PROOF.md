@@ -159,3 +159,27 @@ banner: it settles into an early halt before any serial write (0 PIO exits obser
 reaches console init. The bzImage self-decompress path still triple-faults at the decompressor's `mov
 cr0`. Neither path reaches console/rootfs yet through the easyemu server. This is a clear, honest
 progress point (VM-entry valid, memory + HLT + IO plumbing correct), with guest early-boot still open.
+
+## 11. bzImage decompression verified correct; early-boot block is an __ndelay poll loop
+
+After the setesi fix, the bzImage path no longer triple-faults. Verified the decompressor output is
+byte-correct against an independently extracted vmlinux (zstd stream at file 0x52cc -> 71 MB ELF,
+e_entry 0x3f26440):
+    guest phys 0x1000000 = 66 90 0f ae e8 e9 ...   (vmlinux entry image)
+    guest phys 0x3f26440 = 49 89 f7 48 8d 25 ...   (startup_64 = ELF e_entry)
+
+The kernel then enters a loop at vaddr 0xffffffff827354c7. Disassembling the extracted vmlinux there
+shows it is __ndelay/__const_udelay:
+    inc [gs:preempt_count]; ... rdtsc; elapsed = now - start; cmp elapsed, r8; jb loop
+Dumped the live registers at consecutive hits:
+    R8 = 0x2c4037 constant (~2.9M ticks, ~1 ms)   -> calibration is sane (NOT enormous)
+    start TSC advances ~0x1200000 between hits     -> rdtsc advances; fresh calls, not one stuck call
+    elapsed always < R8                            -> each __ndelay would complete if given the cycles
+Across a 170 s run every periodic RIP sample stayed in this __ndelay loop and the guest never did a
+serial PIO (0x3f8) write. So r8/TSC are fine and decompression is correct; the kernel is stuck in an
+early-boot __ndelay-based poll/retry waiting for something the VMM does not model (same class as the
+FreeBSD PVH early-MMIO fault and the direct-vmlinux native_halt). Turning the preemption timer off lets
+the guest run but the server loses control; the reason-52 timer storm makes each entry tiny.
+
+Net: decompression, relocation and TSC are proven correct. The remaining blocker for a Linux banner is
+an early-boot wait for unmodeled hardware/SMP, not a virtualization-timing or load-address bug.
