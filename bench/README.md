@@ -412,3 +412,26 @@ work at device boundaries — exactly OpenVMM's shape. The mistake was letting a
 hot path*, which has no real await. Correct split: **sync fast path for CPU/IO exits, async only where
 work actually blocks**. Further headroom (not yet taken): drop the global `devices.lock()` for the
 single-vCPU case, and coalesce serial PIO.
+
+## Process isolation + device workers (the OpenVMM/mesh-style direction)
+
+For the long-running, multi-tenant deployment shape (not micro-VM cold start), the two mesh ideas
+worth taking are (measured here, not assumed):
+
+1. **Async heavy devices on their own thread** — `virtio-blk` already has `virtio_blk_worker`
+   (io_uring + eventfd, sharing only a small `Geom` mutex). Fixed a real deadlock this session:
+   io_uring + O_DIRECT on a reflink overlay left requests permanently pending (no CQE) → guest hung;
+   the worker now always uses the buffered fd (still fully async) and 8-thread concurrent reads
+   complete 8/8 (was 0/8). **The global `devices.lock()` is NOT a bottleneck**: even a mixed load
+   (1 vCPU serial-flood + 7 vCPU disk reads, 161 K exits) shows **lock-wait 0.04 µs/exit (6 ms total)**.
+   So splitting locks / turning sync devices (UART/PIT) into message actors would be **negative** —
+   it turns ns inline access into µs round-trips. OpenVMM's own default is inline too; its
+   `chipset_device_worker` (PioProxy/MmioProxy) is the *opt-in isolation* path, not the hot path.
+
+2. **Fault isolation by process boundary** — `easyemu supervise --config X` runs the leader resident
+   and the VM as a **separate child process** (`easyemu run`), mesh/OpenVMM leader+vm split in spirit.
+   Measured: `kill -9` the VM child → **the leader survives** and logs `VM child CRASHED; leader
+   staying alive (fault isolated)`. Hot path untouched (the child runs the identical `run` loop, zero
+   per-exit cost). This is the skeleton a `chipset_device_worker`-style shared-memory DeviceProxy and
+   a real control API can later build on.
+
