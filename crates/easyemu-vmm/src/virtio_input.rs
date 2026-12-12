@@ -13,7 +13,7 @@
 //! `virtio_input` driver then creates /dev/input/eventN. NOTE: that requires CONFIG_VIRTIO_INPUT in the
 //! guest kernel — a kernel-side prerequisite tracked separately.
 
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use crate::hv::GuestMem;
 
 use crate::virtio_ring::{self, Ring, QUEUE_MAX};
 
@@ -331,7 +331,7 @@ impl VirtioInput {
         }
     }
 
-    pub fn write(&mut self, offset: u64, data: &[u8], mem: &GuestMemoryMmap) -> bool {
+    pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
         let mut v = [0u8; 4];
         for (i, b) in data.iter().take(4).enumerate() {
             v[i] = *b;
@@ -443,22 +443,20 @@ impl VirtioInput {
 
     /// Deliver pending events into guest-posted event buffers. Advances `last_avail` only for buffers
     /// we fill. Leftover empty buffers stay pending. Returns true if any used entry was posted.
-    pub fn flush_events(&mut self, mem: &GuestMemoryMmap) -> bool {
+    pub fn flush_events<M: GuestMem>(&mut self, mem: &M) -> bool {
         if !self.ring.ready || self.ring.num == 0 || self.pending.is_empty() {
             return false;
         }
         let num = self.ring.num as u16;
         // Read avail idx.
         let mut b = [0u8; 2];
-        mem.read_slice(&mut b, GuestAddress(self.ring.avail + 2))
-            .ok();
+        mem.read_bytes(self.ring.avail + 2, &mut b).ok();
         let avail_idx = u16::from_le_bytes(b);
         let mut posted = false;
         while self.last_avail != avail_idx && !self.pending.is_empty() {
             let slot = (self.last_avail % num) as u64;
             let mut hb = [0u8; 2];
-            mem.read_slice(&mut hb, GuestAddress(self.ring.avail + 4 + slot * 2))
-                .ok();
+            mem.read_bytes(self.ring.avail + 4 + slot * 2, &mut hb).ok();
             let head = u16::from_le_bytes(hb);
             // Collect the writable descriptors of this chain.
             let chain = self.collect_chain(mem, head);
@@ -488,10 +486,7 @@ impl VirtioInput {
                     }
                     let ev = self.pending.pop_front().unwrap();
                     let rec = event_bytes(&ev);
-                    if mem
-                        .write_slice(&rec, GuestAddress(d.addr + off as u64))
-                        .is_err()
-                    {
+                    if mem.write_bytes(d.addr + off as u64, &rec).is_err() {
                         break 'fill;
                     }
                     off += 8;
@@ -509,7 +504,7 @@ impl VirtioInput {
                     if let Some((addr, off, cap)) = last_desc {
                         if off < cap {
                             let syn = event_bytes(&InputEvent::syn());
-                            let _ = mem.write_slice(&syn, GuestAddress(addr + off as u64));
+                            let _ = mem.write_bytes(addr + off as u64, &syn);
                             written += 8;
                         }
                     }
@@ -526,15 +521,12 @@ impl VirtioInput {
         posted
     }
 
-    fn collect_chain(&self, mem: &GuestMemoryMmap, head: u16) -> Vec<Desc> {
+    fn collect_chain<M: GuestMem>(&self, mem: &M, head: u16) -> Vec<Desc> {
         let mut out = Vec::new();
         let mut idx = head;
         for _ in 0..QUEUE_MAX {
             let mut b = [0u8; 16];
-            if mem
-                .read_slice(&mut b, GuestAddress(self.ring.desc + (idx as u64) * 16))
-                .is_err()
-            {
+            if mem.read_bytes(self.ring.desc + (idx as u64) * 16, &mut b).is_err() {
                 break;
             }
             let Some(addr) = virtio_ring::le_u64(&b, 0) else {
@@ -558,15 +550,14 @@ impl VirtioInput {
         out
     }
 
-    fn post_used(&mut self, mem: &GuestMemoryMmap, head: u16, len: u32) {
+    fn post_used<M: GuestMem>(&mut self, mem: &M, head: u16, len: u32) {
         let mut b = [0u8; 2];
-        mem.read_slice(&mut b, GuestAddress(self.ring.used + 2))
-            .ok();
+        mem.read_bytes(self.ring.used + 2, &mut b).ok();
         let used_idx = u16::from_le_bytes(b);
         let entry = self.ring.used + 4 + (used_idx as u64 % self.ring.num as u64) * 8;
-        let _ = mem.write_obj(head as u32, GuestAddress(entry));
-        let _ = mem.write_obj(len, GuestAddress(entry + 4));
-        let _ = mem.write_obj(used_idx.wrapping_add(1), GuestAddress(self.ring.used + 2));
+        let _ = mem.write_obj(head as u32, entry);
+        let _ = mem.write_obj(len, entry + 4);
+        let _ = mem.write_obj(used_idx.wrapping_add(1), self.ring.used + 2);
     }
 }
 
@@ -587,7 +578,7 @@ fn event_bytes(e: &InputEvent) -> [u8; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vm_memory::Bytes;
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
     const DESC: u64 = 0x1000; // descriptor table (16 bytes each)
     const AVAIL: u64 = 0x4000; // avail ring

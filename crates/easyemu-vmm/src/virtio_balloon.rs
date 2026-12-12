@@ -312,7 +312,7 @@ fn refault_page<M: GuestMem>(mem: &M, pa: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vm_memory::{GuestAddress, GuestMemoryMmap};
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
     fn rd(d: &VirtioBalloonMmio, off: u64) -> u32 {
         let mut b = [0u8; 4];
