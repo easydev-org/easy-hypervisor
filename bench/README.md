@@ -106,33 +106,38 @@ and level at 4; it **trails qemu at 8 vCPU** (435 vs 393)
 brought 1-vCPU to 352 and 4-vCPU to 356.) Firecracker stays ahead across the board (its 8-vCPU
 cold-start ≈ 1-vCPU — near-zero per-vCPU bring-up cost).
 
-#### 8-vCPU gap: measured per-vCPU — it is KVM_RUN-bound (not AP setup)
+#### 8-vCPU gap: directly measured — ehyp emits FEWER exits, so it is KVM_RUN wake latency (not exits)
 
-Two separate measurements rule out AP setup and pin it on KVM_RUN:
+This was re-derived with the DSDT-fix build and **direct, drop-proof exit counting** (`-D file`
+log backend for qemu) on the identical 8-vCPU boot to BENCHREADY:
 
-**(a) Parallel-AP experiment.** `spawn_ap_vcpus` measured **51 ms** at 8 vCPU (47 ms of it per-AP
-CPUID/TSC/XSAVE/LAPIC/MSR programming in the main thread). Moving that setup into the spawned AP
-threads cut the spawn loop to **3 ms** — yet the 8-vCPU end-to-end cold start did **not** move
-(449 → 444 ms). Phase timing: `pre_ap`/`post_ap`/`bsp_loop_start` all ≤**9 ms** at 8 vCPU, so AP setup
-was never on the critical path. (Refactor kept — correctness-neutral, 8 CPUs up, 191 tests, 7-OS ok.)
+| | KVM exits to BENCHREADY | host wall | guest-internal | guest probe |
+|---|---:|---:|---:|---|
+| ehyp | **35,597** | 446 ms | **161 ms** | `00:00: ttyS0 … irq = 25` |
+| qemu | 39,466 | 393 ms | 170 ms | `00:00: ttyS0 … irq = 49` |
 
-**(b) Per-vCPU KVM_RUN accounting** (`KvmVcpu::run` instrumented per vCPU id, dumped at BENCHREADY),
-8 vCPU, one boot:
+So the earlier "ehyp takes more exits on the SMP path" idea is **wrong**: ehyp takes **fewer** exits
+and its guest-internal boot is **faster**, yet host wall is ~40–50 ms higher. The gap is therefore not
+exit count. Every ehyp-side hypothesis was then measured and **excluded**:
 
-| vCPU | exits | KVM_RUN time | per-exit |
-|-----:|------:|-------------:|---------:|
-| v0 (BSP) | 22,639 | **370 ms** | 16.4 µs |
-| v4 | 12,345 | 422 ms | 34 µs |
-| v1,v2 | 100–800 | 364–406 ms | parked (long waits) |
-| v3,v5,v6,v7 | ~1 | 193–424 ms | parked in KVM_RUN the whole boot |
+- **lock contention:** dispatch lock-wait = **0 ms** total; work-under-lock = **21 ms** (8 vCPU).
+- **dispatch/device work:** `handle_exit`+`drive_irq_lines` = 21 ms aggregate.
+- **HLT round-trips:** ehyp has **zero** HLT exits (reasons: In 17,633 / Out 17,998 / other 7); qemu
+  also zero. Both are pure PIO.
+- **cgroup throttling:** `cpu.stat` throttled counter unchanged (quota 8 CPUs, not exceeded).
+- **thread oversubscription:** during boot only the 8 vCPUs consume CPU (vCPU0 ~97 %, others ramping);
+  no helper thread burning a core.
+- **host timer kick:** `EASYEMU_TIMER_TICK` (1 kHz / 250 µs) made it **worse**, not better.
+- **CPU vs wall inside `KVM_RUN`:** at 8 vCPU the vCPUs accumulate **2799 ms aggregate wall** inside
+  `vcpu.run()` but only **785 ms aggregate CPU** → **cpu/wall = 0.28**. That is, **72 % of the time a
+  vCPU "spends in KVM_RUN" it is parked in the kernel** (napping until an IPI/timer), not executing.
 
-Host wall = 460 ms; **the BSP alone is 370 ms inside `KVM_RUN`** (80% of wall), and the APs are
-parked in `KVM_RUN` (1 exit = the entire SIPI wait). Guest-internal is 152 ms — the wall >> virtual
-clock precisely because vCPUs block in `KVM_RUN` on SMP IPI/timer exits, and per-exit cost at 8 vCPU
-(BSP 16.4 µs) is ~1.7× the 1-vCPU figure (9.5 µs) because each SMP exit does more in-kernel work.
-**So the 8-vCPU gap is KVM_RUN-bound** (same floor as the serial flood), not ehyp device or AP-setup
-work. At 1 vCPU the same probe gives BSP 34,664 exits / 331 ms / 9.5 µs — matching the standalone
-serial measurement.
+This is the same per-`KVM_RUN` kernel latency measured on the serial path: at equal/fewer exits, the
+residual is time the vCPUs are blocked in the kernel waiting for timer/IPI wakeups during SMP idle.
+It is **not** an ehyp device, exit-count, lock, dispatch, or AP-setup defect. (AP setup was separately
+shown not to be on the critical path: parallelising it 51→3 ms left the wall unchanged.) On this
+heavily-loaded shared host (loadavg ≈ 17–20 during tests) the parked-vCPU wake latency is simply
+where the ~40 ms lives.
 
 ### I/O-contention stress — corrected finding
 
@@ -152,7 +157,7 @@ Measured wall time to drain a fixed per-CPU workload:
 | vCPUs | ehyp (orig) | ehyp (per-exit fixes) | ehyp + DSDT fix | qemu | firecracker |
 |------:|------------:|----------------------:|----------------:|-----:|------------:|
 | 1 | 1600 ms | 1145 ms | **~1090 ms** | 960 ms | 734 ms |
-| 4 | 1345 ms | 1010 ms | (pending) | 832 ms | 663 ms |
+| 4 | 1345 ms | 1010 ms | **~1057 ms** | 1261 ms | 663 ms |
 
 Corrected conclusions (each measured): ehyp scales fine with vCPUs (**no collapse**). Three real
 costs were found and fixed: (a) two per-exit taxes — a dead `SystemTime::now()` per exit and an
