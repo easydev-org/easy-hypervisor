@@ -801,13 +801,10 @@ pub extern "C" fn _start() -> ! {
         vcpu.sys_mut().trapio(slot, 0x3f8, true);
         // Trap the 16550 UART's other registers too (0x3f8..0x3ff) so init/IRQ probing behaves.
         for p in 0x3f8u16..=0x3ffu16 { vcpu.sys_mut().trapio(slot, p, true); }
-        // Let L0 virtualize the GS/FS base MSRs natively so the guest's `wrmsr` and `swapgs` work
-        // correctly. Emulating GS_BASE into the VMCS field alone is not enough: swapgs swaps the
-        // physical GS_BASE<->KERNEL_GS_BASE MSRs (hardware), and if KERNEL_GS_BASE writes are swallowed
-        // the per-CPU base becomes wrong after swapgs -> this_cpu_ptr faults in the page allocator.
-        vcpu.sys_mut().msr_passthru(slot, 0xc000_0100); // FS_BASE
-        vcpu.sys_mut().msr_passthru(slot, 0xc000_0101); // GS_BASE
-        vcpu.sys_mut().msr_passthru(slot, 0xc000_0102); // KERNEL_GS_BASE
+        // GS_BASE is emulated into the VMCS guest-GS field (0x6810) by the RDMSR/WRMSR handler, NOT
+        // passed through: under nested VMX a passthrough leaves the VMCS guest-GS at 0 and VM-entry
+        // reloads GS=0. KERNEL_GS_BASE is passed through so the guest's swapgs swaps the hardware MSRs.
+        vcpu.sys_mut().msr_passthru(slot, 0xc000_0102); // KERNEL_GS_BASE (swapgs partner)
     }
     libeasyrt::console_write(if pvh_mode { b"[easyemu] setup ok (PVH), running\n" } else { b"[easyemu] setup ok (Linux), running\n" });
     // Read back the VMCS guest state right after setup (before the run loop mutates anything), to

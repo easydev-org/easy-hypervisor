@@ -236,3 +236,25 @@ So the Linux kernel boots the entire early init, ACPI, SMP-topology, zones, perc
 the page allocator because the per-CPU base / zone per_cpu_pageset is not usable. This is now a precise,
 actionable target (per-CPU/GS-base handling in the nested VMX + MMIO/MSR model), not "the kernel does
 not boot". The same earlyprintk technique will surface the FreeBSD/NetBSD early faults too.
+
+## 14. mem_init crash root: GS/per-CPU base not applied at VM-entry (VMCS 0x6810 set but GS=0)
+
+Dumped GUEST_GS_BASE (VMCS 0x6810) and confirmed the WRMSR(GS_BASE) handler DOES fire and writes the
+right value: the guest writes 0x88808b3f6000 and vmread(0x6810) reads back 0x6000 (low16) correctly.
+So the VMCS guest-GS field holds the per-CPU base. Nevertheless at the __rmqueue_pcplist fault the CPU
+runs with GS:0000, and the faulting `this_cpu_ptr(zone->per_cpu_pageset)` resolves to a bad pcp whose
+list->next is 0 -> `mov rax,[rsi+8]` with rsi=0 -> CR2=0x8.
+
+Also tested: passthrough of 0xc0000101/0102 (L0 native) instead of emulation -> VMCS 0x6810 stays 0
+(handler no longer fires) and the crash is identical. So both "emulate into VMCS 0x6810" and "passthru"
+leave the running CPU with GS=0 under nested VMX. This is the nested-VMX per-CPU/GS-base application
+problem: setting the VMCS guest-GS field is not sufficient for L0 to reload it on VM-entry here, and
+swapgs interacts with KERNEL_GS_BASE in hardware.
+
+Precise remaining target: make the guest actually run with GS = the per-CPU base (0x88808b3f6000) at
+mem_init. Options: (a) confirm L0 nested VM-entry loads GUEST_GS_BASE and find why not (maybe it is
+reloaded but the oops dump's GS:0000 is post-fault), (b) model the per-cpu pageset another way, or
+(c) investigate whether this is really the pcp list being empty (zone_pcp_init ordering) rather than GS.
+
+The Linux guest otherwise boots the entire early init (e820/ACPI/IOAPIC/MADT/TSC/zones/setup_percpu)
+and only dies in the page allocator's per-CPU fast path.
