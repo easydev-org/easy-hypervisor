@@ -33,6 +33,7 @@ extern crate alloc;
 pub mod hv;
 pub mod hv_easyos;
 pub mod hv_regs;
+pub mod policy;
 pub mod virtio_ring;
 
 // ---- KVM backend + full Linux VMM: `kvm` feature only ----------------------------------
