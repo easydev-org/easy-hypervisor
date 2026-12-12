@@ -62,6 +62,13 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         b &= !(1 << 10); // INVPCID (nested VMX #UD)
         b &= !(1 << 0); // FSGSBASE (rdfsbase/rdgsbase #UD)
         c &= !(1 << 16); // LA57 (our EPT/tables are 4-level)
+        // SMEP/SMAP/PKE off: under this (EPT-emulated) nested setup, kernel access to user pages
+        // (copy_to/from_user, and the double-fault handler reading the user RIP) trips SMAP/SMEP and
+        // escalates to a double fault right as init starts. Clearing them keeps user/kernel transitions
+        // working for the emulated memory model.
+        b &= !(1 << 7);  // SMEP
+        b &= !(1 << 20); // SMAP
+        c &= !(1 << 22); // PKE (leaf7 ECX[22])
     }
     // Extended topology leaves: "not present" so detect_extended_topology terminates.
     if leaf == 0xb || leaf == 0x1f || leaf == 0x21 {
