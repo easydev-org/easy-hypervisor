@@ -311,6 +311,20 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             libeasyrt::log(0xDB05u64 | (((rip >> 16) & 0xffff) << 16));
             libeasyrt::log(0xDB06u64 | (((rip >> 32) & 0xffff) << 16));
         }
+        // One-shot: after decompression should have written the kernel to guest phys 0x1000000, dump
+        // the first bytes there and at the ELF entry (0x3f26440) to confirm the decompressed image is
+        // correct (expect 66 90 0f ae e8 at 0x1000000, 49 89 f7 ... at 0x3f26440).
+        if n == 3000 {
+            let rd = |gpa: u64| -> u64 { unsafe { core::ptr::read_volatile((region_va + (gpa & 0x0fff_ffff)) as *const u64) } };
+            let p0 = rd(0x1000000);
+            let p1 = rd(0x3f26440);
+            libeasyrt::log(0xDB70u64 | ((p0 & 0xffff) << 16));
+            libeasyrt::log(0xDB71u64 | (((p0 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xDB72u64 | (((p0 >> 32) & 0xffff) << 16));
+            libeasyrt::log(0xDB73u64 | ((p1 & 0xffff) << 16));
+            libeasyrt::log(0xDB74u64 | (((p1 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xDB75u64 | (((p1 >> 32) & 0xffff) << 16));
+        }
         if raw == u64::MAX {
             libeasyrt::console_write(b"[easyemu] vcpu_run u64::MAX\n");
             return;
