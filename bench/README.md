@@ -66,6 +66,24 @@ Measured (20 runs each, clean pod):
 freebsd/linux/netbsd/openbsd/dragonfly/illumos all `uname -a` CONNECTED, solaris boots to
 `console login:`, **all disks md5 UNCHANGED_OK** — zero behavioural change.
 
+### Per-exit hot-path cleanup (cumulative)
+
+Beyond the async→sync switch, profiling the serial-flood path (300 K exits) attributed ~390 ms to
+`before_run` and more to dispatch. Four more per-exit costs were eliminated:
+
+1. **`drive_irq_lines` ran twice per exit** (top-of-loop *and* post-dispatch). Removed the redundant
+   top-of-loop call — it re-ran the full IRQ drive (serial_rx/uart/io_uring-reap/PCI-MSI scan, several
+   locks) with nothing changed since the previous dispatch.
+2. **Dead `LAST_EXIT_MS.store(now_millis())` per exit** — written on every exit, never read.
+   `now_millis()` is `SystemTime::now()`; under 4 vCPUs all cores contended on it. Removed.
+3. **`std::env::var_os("EASYEMU_NO_UART")` on every UART PIO exit** and
+   **`EASYEMU_SERIAL_FLUSH` on every console byte** — `env::var_os` takes the process env lock and
+   walks the environment. Cached in `OnceLock`.
+4. **`std::env::var_os("EASYEMU_TIMER_TICK")` on every `before_run`** — same trap. Cached.
+
+Together: cold-start guest-internal ~0.29 s → ~0.18 s; serial-flood 1-vCPU 1600 → 1145 ms. Every
+change re-verified with the 7-OS sweep (all disks md5 unchanged, all guests CONNECTED).
+
 ## Multi-vCPU scaling
 
 ### Cold start vs vCPU count (ms, host wall, 512 MiB)
@@ -95,19 +113,20 @@ red herring.
 **`/dev/kmsg` flood (real printk → 8250 → UART PIO).** This actually drives the serial PIO path.
 Measured wall time to drain a fixed per-CPU workload:
 
-| vCPUs | ehyp | qemu | firecracker |
-|------:|-----:|-----:|------------:|
-| 1 | 1600 ms | 960 ms | 734 ms |
-| 4 | 1024 ms | 832 ms | 663 ms |
-| 8 | 1035 ms | — | — |
+| vCPUs | ehyp (before) | ehyp (after fixes) | qemu | firecracker |
+|------:|--------------:|-------------------:|-----:|------------:|
+| 1 | 1600 ms | 1145 ms | 960 ms | 734 ms |
+| 4 | 1024 ms | 1010 ms | 832 ms | 663 ms |
 
-Corrected conclusion: **ehyp scales fine with vCPUs (no collapse) but is ~1.5–1.7× slower than
-qemu/FC on a serial-heavy workload.** Per-exit profile (350 K exits, 1 vCPU): lock ≈ 9 ms, `handle_exit`
-≈ 194 ms, `drive_irq_lines` ≈ 41 ms, and the remaining ~1.35 s is **KVM_RUN round-trip cost** — the
-guest emits ~2 PIO exits per character (LSR read + THR write) and each is a full VM exit. Buffering
-the serial sink did not help (cost is the exits, not the file syscall); wiring GSI4 through an irqfd
-regressed the 4-vCPU case. So the serial gap is **exit-rate bound and mostly inherent**; the one safe
-win was merging the per-exit double `Devices` lock into one (kept).
+Corrected conclusion: ehyp scales fine with vCPUs (**no collapse**) but is slower than qemu/FC on a
+serial-heavy workload. Two real per-exit costs were found and fixed (see the "per-exit hot-path"
+section): a dead `SystemTime::now()` per exit and an `std::env::var_os` per exit — together they
+took 1-vCPU serial flood from **1600 → 1145 ms** (~1.65× → ~1.19× qemu). The residual is per-exit
+profile (300 K exits, 1 vCPU): `before_run` ≈ 8 ms (was 390 ms), `handle_exit`+`drive` ≈ 193 ms, and
+**`vcpu.run()` (KVM_RUN) ≈ 1091 ms** — the guest emits ~2 PIO exits per character (LSR read + THR
+write) and each is a full VM exit, so the rest is exit-rate-bound and mostly inherent. Buffering the
+serial sink did not help (cost is the exits, not the file syscall); wiring GSI4 through an irqfd
+regressed the 4-vCPU case.
 
 The earlier "≥4 vCPUs → 30× collapse / livelock" claim was wrong and is retracted: it was the guest
 tty path, not ehyp.
