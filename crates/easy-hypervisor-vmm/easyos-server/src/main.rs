@@ -552,7 +552,22 @@ pub extern "C" fn _start() -> ! {
     let (rva, rpa, _pg) = vcpu.region();
     let region_len = 256u64 * 1024 * 1024;
     let pvh_mode = unsafe { core::ptr::read_volatile((rva + 0x1008) as *const u8) } == 1;
-    let setup = if pvh_mode { vcpu.setup_vmcs_pvh().map(|_| ()) } else { vcpu.setup_vmcs(0x10_0000) };
+    let setup = if pvh_mode {
+        vcpu.setup_vmcs_pvh().map(|_| ())
+    } else {
+        // Linux boot protocol: the kernel stashed the real entry at rgn+0x1000 (bzImage entry or
+        // Firecracker vmlinux entry, e.g. 0x255f270 — NOT always 0x100000). ESI must point at
+        // boot_params (0x90000). Using the wrong entry runs garbage and faults immediately.
+        let entry = unsafe { core::ptr::read_volatile((rva + 0x1000) as *const u64) };
+        let entry = if entry == 0 { 0x10_0000 } else { entry };
+        let r = vcpu.setup_vmcs(entry).map(|_| ());
+        // Linux boot protocol: ESI (RSI, GPR 6) = boot_params (0x90000).
+        if r.is_ok() {
+            let slot = vcpu.slot();
+            vcpu.sys_mut().setgpr(slot, 6, 0x90000);
+        }
+        r
+    };
     if setup.is_err() {
         libeasyrt::console_write(b"[easyemu] setup fail\n");
         libeasyrt::log(0xEE_0003);
