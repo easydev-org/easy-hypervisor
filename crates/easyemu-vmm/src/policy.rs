@@ -1,9 +1,15 @@
 //! Guest-facing **policy**: what a guest OS sees for CPUID and the handful of MSRs we virtualize.
 //!
 //! This is the "policy" half of the mechanism/policy split. It is pure (`core`-only, no syscalls,
-//! no `std`), so it is identical for every backend and unit-testable on the host:
-//!   * the KVM driver (`machine_run.rs`) applies it to `KVM_SET_CPUID2` and MSR exits,
-//!   * the easyos ring-3 VMM applies it to CPUID/MSR VM-exits via `SYS_VCPU_SETGPR`/`SYS_MSR`.
+//! no `std`), so it is identical for every backend and unit-testable on the host.
+//!
+//! WHERE IT RUNS:
+//!   * the easyos ring-3 VMM applies it **per VM-exit** (CPUID/MSR exits) via
+//!     `SYS_VCPU_SETGPR`/`SYS_MSR` — this is exactly vmm_rs's model, folded into the shared crate;
+//!   * the KVM driver does CPUID **once at setup** via `KVM_SET_CPUID2` (`cpumodel.rs`), which is a
+//!     cheaper in-kernel mechanism for the same goal, so it does not call this per-exit. The two
+//!     intentionally differ in *mechanism* but must agree on the *resulting guest view*; this module
+//!     is the reference for that view and is the one the easyos server uses.
 //!
 //! The rules are lifted verbatim from the working easy-os-userland `vmm_rs` (the reference that
 //! boots Linux/FreeBSD/NetBSD on ring-3 VT-x) so both backends present the same guest view. Keeping

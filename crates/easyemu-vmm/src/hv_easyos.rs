@@ -597,6 +597,17 @@ impl EasyosVcpu {
         (self.region_va, self.region_pa, self.pages)
     }
 
+    /// The vCPU's capability slot (for direct `Sys` operations in a run loop).
+    pub fn slot(&self) -> u64 {
+        self.slot
+    }
+
+    /// Mutable access to the underlying `Sys`, so a run loop can drive the vCPU's mechanism
+    /// (getgpr/setgpr/vmread/vmwrite) while holding the exit type the shared dispatcher expects.
+    pub fn sys_mut(&mut self) -> &mut dyn Sys {
+        self.sys.as_mut()
+    }
+
     /// Test-only: read a VMCS field through this vCPU's Sys (used to assert setup_vmcs).
     #[cfg(test)]
     fn vmread_for_test(&mut self, field: u32) -> u64 {

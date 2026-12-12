@@ -30,6 +30,7 @@ extern crate alloc;
 // `hv` holds the hypervisor seam (Exit/IoAccess, HvError, GuestMem, the backend traits);
 // `virtio_ring` is the backend-neutral split-virtqueue walker. Both are generic over `GuestMem`
 // and pull in no KVM/vm-memory/libc/tokio. This is the "same code" the easyos build compiles.
+pub mod dispatch;
 pub mod hv;
 pub mod hv_easyos;
 pub mod hv_regs;
