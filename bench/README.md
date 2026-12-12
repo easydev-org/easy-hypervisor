@@ -184,9 +184,26 @@ Same guest, same 128,034 bytes, but ehyp takes **1.65× more KVM exits**. The po
 ehyp generates **~1 LSR read + 1 THR write per character (≈2 exits/char)** — it does *not* use the
 16550 FIFO path the Linux console driver uses for bulk TX — whereas qemu's guest runs the
 `serial8250_console_fifo_write` path (~1 LSR poll per ~16 bytes), giving ~1.74 exits/char. The excess
-is therefore **real, ehyp-side UART-model behaviour, and reducible**: advertise/emulate the TX FIFO so
-the guest's console write coalesces several bytes per LSR poll instead of polling per character. This
-is the concrete next lever (not yet implemented).
+is therefore **real, ehyp-side behaviour, and reducible**: the guest must take the
+`serial8250_console_fifo_write` path (write a burst per one LSR poll) instead of per-char polling.
+
+**Root cause, pinned from the guest boot log:**
+
+| | guest 8250 probe line | port path |
+|---|---|---|
+| qemu | `00:00: ttyS0 I/O:0x3f8 (irq = 49)` | **ACPI/platform-probed** → `serial8250_config_port` → `fifosize=16` → FIFO console write |
+| ehyp | `serial8250: ttyS0 I/O:0x3f8 (irq = 4)` | **legacy ISA fallback** → `fifosize=1` → per-char `serial8250_console_putchar` |
+
+Both detect a 16550A, and ehyp's IIR read returns the FIFO bits (0xC1/0xC2, verified), but the guest
+still uses the legacy ISA port (`serial8250:` prefix, `irq = 4`) rather than the ACPI platform device
+(`00:00:`, `irq = 49` as qemu's DSDT gives COM1 a high GSI). The platform-probe path is what runs the
+FIFO autoconfig and sets `fifosize=16`. So the fix is a **firmware/ACPI change** on ehyp: present
+COM1 as a platform device whose `_CRS` IRQ is a non-ISA/virtual GSI (qemu uses 49), with the UART IRQ
+routed to that GSI (MADT interrupt-source-override / IOAPIC2), so Linux's `serial8250_acpi` probes it
+and enables the FIFO console write. That touches ACPI `_CRS` + MADT ISO + IRQ routing together and
+must be validated against all 7 OSes (a wrong ISO hangs every guest's serial), so it is a **larger
+firmware change, not implemented in this step** — this note records the exact cause and target so it
+can be done safely next.
 
 ## Snapshot restore (memory snapshot → guest live again)
 
