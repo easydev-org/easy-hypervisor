@@ -296,6 +296,38 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         if n == 0 { libeasyrt::log(0xDE01); }
         if n % 1000 == 0 { libeasyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
+        if r16 == 0xFFFF {
+            // VM-entry FAILED. The kernel stashed the VM-instruction-error in last_exit_qual
+            // (exitinfo(slot,0)). Log it + RIP so we can see which VMCS field is invalid.
+            let ie = vcpu.sys_mut().exitinfo(slot, 0);
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            let cr0 = vcpu.sys_mut().vmread(slot, 0x6800);
+            let cr4 = vcpu.sys_mut().vmread(slot, 0x6804);
+            let efer = vcpu.sys_mut().vmread(slot, 0x2806);
+            let intr = vcpu.sys_mut().vmread(slot, 0x4016);
+            libeasyrt::log(0xC720u64 | ((ie & 0xffff) << 16));      // VM-instruction-error
+            libeasyrt::log(0xC701u64 | ((rip & 0xffff) << 16));
+            libeasyrt::log(0xC702u64 | (((rip >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC706u64 | ((cr0 & 0xffff) << 16));
+            libeasyrt::log(0xC708u64 | ((cr4 & 0xffff) << 16));
+            libeasyrt::log(0xC721u64 | ((efer & 0xffff) << 16));
+            libeasyrt::log(0xC730u64 | ((intr & 0xffff) << 16));     // 0x4016 intr-info
+            // Control fields (error 7 = invalid control field). Log ENTRY/EXIT/PRIMARY/SECONDARY/PIN.
+            let ent = vcpu.sys_mut().vmread(slot, 0x4012);
+            let exi = vcpu.sys_mut().vmread(slot, 0x400c);
+            let pri = vcpu.sys_mut().vmread(slot, 0x4002);
+            let sec = vcpu.sys_mut().vmread(slot, 0x401e);
+            let pin = vcpu.sys_mut().vmread(slot, 0x4000);
+            let eptp = vcpu.sys_mut().vmread(slot, 0x201a);
+            libeasyrt::log(0xC731u64 | ((ent & 0xffff) << 16));
+            libeasyrt::log(0xC732u64 | ((exi & 0xffff) << 16));
+            libeasyrt::log(0xC733u64 | ((pri & 0xffff) << 16));
+            libeasyrt::log(0xC734u64 | ((sec & 0xffff) << 16));
+            libeasyrt::log(0xC735u64 | ((pin & 0xffff) << 16));
+            libeasyrt::log(0xC736u64 | ((eptp & 0xffff) << 16));
+            libeasyrt::console_write(b"[easyemu] VMFAIL (VM-entry failed)\n");
+            return;
+        }
         if r16 == 0 {
             // Exception exit (we trap #PF/#GP via the exception bitmap). Reinject faithfully so the
             // guest's own IDT handler runs (VM-entry interruption info 0x4016 + error code 0x4018).
