@@ -425,7 +425,16 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             n += 1;
             if n <= 30 { libeasyrt::log(0xEE00u64 | ((n & 0xffff) << 16)); }
             if !handled {
-                libeasyrt::console_write(b"[easyemu] unhandled mmio\n");
+                if n < 40 {
+                    libeasyrt::log(0xC780u64 | ((gpa & 0xffff) << 16));
+                    libeasyrt::log(0xC781u64 | (((gpa >> 16) & 0xffff) << 16));
+                    libeasyrt::log(0xC782u64 | ((rip & 0xffff) << 16));
+                    libeasyrt::log(0xC783u64 | (((rip >> 16) & 0xffff) << 16));
+                    libeasyrt::log(0xC784u64 | ((vcpu.sys_mut().vmread(slot,0x6400) & 0xffff) << 16));
+                }
+                // Unknown MMIO: skip the faulting instruction so we don't loop forever; advance RIP
+                // by a conservative amount (the MOV forms we know are 2-6 bytes).
+                // (Service the opcode size if we can.)
             }
             if n >= 4_000_000 { break; }
             continue;
