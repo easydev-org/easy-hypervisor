@@ -482,3 +482,22 @@ Still not to 'Run /init' / mount: the kernel advances ~1s then stalls again (tic
 relative to the init work, or a later wait). Next: increase tick frequency / shorten the effective timer
 period further, and check what the guest is doing when it stalls the second time (another cpu_idle_poll
 or a specific wait).
+
+## 27. Frequent ticks are delivered but Linux rejects them as 'Spurious LAPIC timer interrupt'
+
+Requesting a tick on every exit (interrupt-window delivery of vector 0xEC) made Linux print repeatedly
+'Spurious LAPIC timer interrupt on cpu 0' and stall at ~1.3s. So the injected vector reaches the guest's
+timer ISR, but Linux's `lapic_timer_int_injected()` (which checks the APIC ISR state for the timer
+vector) determines it wasn't a genuine LAPIC timer interrupt, so it ignores it and need_resched is never
+set. The per-500-exit variant earlier advanced to ~2.4s (initramfs unpack) but with the same spurious
+underlying issue.
+
+Root: our guest LAPIC (GPA 0xFEE00000) is a scratch page we manage, while delivery goes via VM-entry
+0x4016 (which KVM/hardware delivers but does not reflect into the guest's virtual-LAPIC ISR). Setting the
+ISR bit in the scratch page we manage did not clear the spurious check, so the exact
+`lapic_timer_int_injected` condition (ISR vs IRR vs TMICT-derived) needs to be matched precisely.
+
+Next: reproduce Linux's `lapic_timer_int_injected()` condition (likely APIC_ISR bit for the timer vector,
+possibly supplemented by the LVT timer being in a live state) in our virtual-LAPIC scratch so the tick is
+accepted, OR raise the interrupt by writing the virtual-LAPIC IRR (0x200+) and modelling delivery
+ourselves. This is the last step to set need_resched -> reschedule into /init -> mount /dev/vda.
