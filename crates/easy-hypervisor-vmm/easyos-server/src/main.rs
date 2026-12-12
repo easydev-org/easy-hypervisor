@@ -429,7 +429,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 // exit per tick, roughly halving the per-tick VM-exit cost.
                 vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
             }
-            vcpu.sys_mut().vmwrite(slot, 0x482E, 0x800);
+            vcpu.sys_mut().vmwrite(slot, 0x482E, 0x4000);
         }
         if r16 == 7 && iw_on {
             // Interrupt-window exit: the guest is at an IF=1, non-blocking point. Deliver a pending
