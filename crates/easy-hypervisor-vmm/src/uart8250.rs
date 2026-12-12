@@ -60,7 +60,9 @@ impl Write for MutexFile {
         // Optional per-write flush (EASYEMU_SERIAL_FLUSH=1) so a diagnostic run can see a guest that
         // floods its console (macOS XNU) actually advance; off by default to avoid starving the guest
         // (see the note above).
-        if std::env::var_os("EASYEMU_SERIAL_FLUSH").is_some() {
+        // Cached: this runs on EVERY console byte; std::env::var_os would take the env lock each time.
+        static FLUSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FLUSH.get_or_init(|| std::env::var_os("EASYEMU_SERIAL_FLUSH").is_some()) {
             let _ = f.flush();
         }
         Ok(buf.len())

@@ -647,8 +647,6 @@ impl MicroVm {
         let mut last_report = std::time::Instant::now();
         let mut mpstate = String::new();
         let bsp_yield = self.vp_yield.clone();
-        let bsp_devices = self.devices.clone();
-        let bsp_ctx = self.ctx.clone();
         let bsp_devices2 = self.devices.clone();
         let bsp_ctx2 = self.ctx.clone();
         let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu);
@@ -671,10 +669,11 @@ impl MicroVm {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
-                bsp_devices
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drive_irq_lines(&bsp_ctx);
+                // NOTE: drive_irq_lines runs once per exit in the dispatch closure below (right after
+                // servicing the exit). It used to ALSO run here at the top of the loop — double the
+                // per-exit IRQ-drive cost (locks + io_uring reap + PCI MSI scan) for no benefit, since
+                // nothing changes between the top of one iteration and the dispatch of the previous
+                // one. Removed; the dispatch-time drive is the correct single point.
                 // Publish the guest's LVT-timer vector for the host TIMER_TICK thread (split mode wake).
                 if std::env::var_os("EASYEMU_TIMER_TICK").is_some() {
                     if let Ok(l) = v.vcpu_fd().get_lapic() {

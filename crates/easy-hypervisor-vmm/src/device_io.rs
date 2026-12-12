@@ -3,6 +3,21 @@
 #![allow(unused_imports)]
 use crate::*;
 
+// Cached once at first use: std::env::var_os takes the process env lock and walks the environment,
+// which is far too heavy to call on the PIO hot path (the UART is probed on every serial character —
+// tens of thousands of times per boot). Read once into a static.
+fn env_flag(name: &str) -> bool {
+    static NO_UART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static CMOS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static CMOS_WRITE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match name {
+        "EASYEMU_NO_UART" => *NO_UART.get_or_init(|| std::env::var_os(name).is_some()),
+        "EASYEMU_CMOSTR" => *CMOS_TRACE.get_or_init(|| std::env::var_os(name).is_some()),
+        "EASYEMU_CMOSW" => *CMOS_WRITE_TRACE.get_or_init(|| std::env::var_os(name).is_some()),
+        _ => std::env::var_os(name).is_some(),
+    }
+}
+
 impl Devices {
     /// Service one vCPU exit against the devices. Called with `&mut self` (the shared machine) from
     /// the vCPU thread that took the exit — the Firecracker/Cloud Hypervisor model: every vCPU thread
@@ -98,14 +113,14 @@ impl Devices {
                 // = CMOS/RTC index (0x70) / data (0x71) =================================
                 if addr == 0x70 {
                     if let Some(&b) = data.first() {
-                        if std::env::var_os("EASYEMU_CMOSTR").is_some() { eprintln!("CMOSIDX b={:#x}", b); }
+                        if env_flag("EASYEMU_CMOSTR") { eprintln!("CMOSIDX b={:#x}", b); }
                         self.cmos.write_index(b);
                     }
                     return ExitAction::Continue;
                 }
                 if addr == 0x71 {
                     if let Some(&b) = data.first() {
-                        if std::env::var_os("EASYEMU_CMOSW").is_some() { eprintln!("CMOSWR rawidx={:#x} idx={:#x} v={:#x}", self.cmos.peek_raw_index(), self.cmos.peek_index(), b); }
+                        if env_flag("EASYEMU_CMOSW") { eprintln!("CMOSWR rawidx={:#x} idx={:#x} v={:#x}", self.cmos.peek_raw_index(), self.cmos.peek_index(), b); }
                         self.cmos.write_data(b);
                     }
                     return ExitAction::Continue;
@@ -205,7 +220,7 @@ impl Devices {
                 // 0, not DLAB) is forwarded by the crate to the shared serial-log sink; every other
                 // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
                 // sees a consistent chip.
-                if let Some(off) = if std::env::var_os("EASYEMU_NO_UART").is_some() { None } else { uart8250::port_offset(addr) } {
+                if let Some(off) = if env_flag("EASYEMU_NO_UART") { None } else { uart8250::port_offset(addr) } {
                     if tracing::enabled!(tracing::Level::DEBUG) {
                         // Polled 16550A: THR (offset 0) -> serial file; all else ignored. Forces a
                         // driver that would use IRQs onto pure polling (IER always reads 0).
@@ -318,7 +333,7 @@ impl Devices {
                 // = CMOS/RTC data read (0x71) ==========================================
                 if addr == 0x71 {
                     let v = self.cmos.read_data();
-                    if std::env::var_os("EASYEMU_CMOSTR").is_some() { eprintln!("CMOSRD v={:#x}", v); }
+                    if env_flag("EASYEMU_CMOSTR") { eprintln!("CMOSRD v={:#x}", v); }
                     for b in data.iter_mut() {
                         *b = v;
                     }
@@ -414,7 +429,7 @@ impl Devices {
                     }
                     return ExitAction::Continue;
                 }
-                if let Some(off) = if std::env::var_os("EASYEMU_NO_UART").is_some() { None } else { uart8250::port_offset(addr) } {
+                if let Some(off) = if env_flag("EASYEMU_NO_UART") { None } else { uart8250::port_offset(addr) } {
                     if tracing::enabled!(tracing::Level::DEBUG) {
                         // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
                         // IIR(2)=no-int; else 0.
