@@ -46,3 +46,37 @@ easyos region backend — proven above for the ring + balloon.
 
 (`src/*.rs` under `nostd_ring/`/`balloonrun/` are verbatim copies of the crate files at the time
 of writing; re-copy after editing the crate to re-check.)
+
+## 3. The whole easyos backend: builds no_std AND runs
+
+The register seam (`hv::VcpuSetup`) is now expressed in the backend-neutral `hv_regs` POD types
+(`Regs`/`Sregs`/`Segment`/`Dtable`/`Fpu`/`LapicState`/`Msrs`), not `kvm-bindings`. So the crate has
+two real builds:
+
+    cargo build -p easyemu-vmm --features kvm         # full Linux VMM (KVM)
+    cargo build -p easyemu-vmm --no-default-features --target x86_64-unknown-none
+                                                       # easyos backend, #![no_std], no KVM deps
+
+The second produces `target/x86_64-unknown-none/debug/libeasyemu_vmm.rlib` — the actual easyos
+backend compiled `no_std` with **zero** kvm-ioctls/kvm-bindings/vm-memory/libc/tokio dependencies.
+
+A driver (`easyos_driver/`) links that rlib into a bare `x86_64-unknown-none` binary and exercises
+the real code end-to-end against a mock `Sys`:
+`EasyosHv::create_vm` (untyped/region/map/EPT) → `create_vcpu` → `VcpuSetup` regs/sregs/msrs
+round-trip through VMCS fields → `EasyosGuestMem` read/write → `virtio_ring::Ring::drain` (advancing
+`used.idx`) → `vcpu.run_owned()` → HLT exit.
+
+- Bare-target **link**: `rustc --target x86_64-unknown-none ... --extern easyemu_vmm=<rlib>` produces
+  a static no_std ELF (proves the artifact + the driver are no_std-clean).
+- **Run** (same driver logic, native, against the `--no-default-features` host rlib):
+
+      VcpuSetup: regs/sregs/msrs roundtrip OK
+      EasyosGuestMem: u64 + bytes OK
+      virtio_ring: drain + used.idx OK
+      vCPU run -> HLT exit OK
+      ALL-OK
+
+This is the "same easyemu source runs on both systems by swapping only the backend" goal, concretely:
+`cargo build --features kvm` (KVM) and `cargo build --no-default-features --target
+x86_64-unknown-none` (easyos) share the `hv`/`hv_regs`/`virtio_ring`/device-model source.
+

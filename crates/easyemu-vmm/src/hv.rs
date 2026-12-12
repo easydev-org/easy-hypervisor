@@ -22,7 +22,11 @@
 //! point is that the boundary (`Exit`, the traits) exists and is tested, so "swap the backend" is a
 //! future file, not a future rewrite.
 
-use std::future::Future;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::future::Future;
+
 
 /// One MMIO or PIO access the guest asked the host to service.
 #[derive(Debug)]
@@ -77,8 +81,8 @@ pub enum HvError {
     Backend(String),
 }
 
-impl std::fmt::Display for HvError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for HvError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             HvError::Unavailable(s) => write!(f, "hypervisor unavailable: {s}"),
             HvError::NotReady => write!(f, "vCPU not ready"),
@@ -88,6 +92,7 @@ impl std::fmt::Display for HvError {
     }
 }
 
+#[cfg(feature = "kvm")]
 impl std::error::Error for HvError {}
 
 /// A named hypervisor backend (KVM, mshv, whpx, native-vmx, ...). Opening one yields a [`Vm`].
@@ -224,7 +229,7 @@ pub struct VcpuDebug {
 }
 
 /// A boxed future, so trait methods that are async can stay object-safe if needed later.
-pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
+pub type BoxFuture<'a, T> = core::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
 
 /// vCPU **setup** seam: everything `machine_create.rs`/`machine_run.rs` needs to bring a vCPU from
 /// reset to "ready to run the guest's first instruction", expressed without ioctls.

@@ -18,6 +18,12 @@
 
 // `alloc` is available on both the std (Linux/KVM) and the planned `no_std` (easyos) builds, so
 // shared, backend-neutral code can `use alloc::…` directly. Under std this is a no-op re-export.
+//
+// Without the `kvm` feature this crate is `no_std` (the easyos build): the remaining modules --
+// `hv` (seam), `hv_regs` (architectural state), `virtio_ring` (split-virtqueue), `hv_easyos` (the
+// easyos SYS_VCPU_* backend) -- use only `core` + `alloc`. The `kvm` feature re-enables std for the
+// full Linux VMM.
+#![cfg_attr(not(feature = "kvm"), no_std)]
 extern crate alloc;
 
 // ---- Backend-neutral core: always built ------------------------------------------------
