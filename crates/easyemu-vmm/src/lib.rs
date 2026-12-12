@@ -83,7 +83,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use kvm_ioctls::{Kvm, VcpuExit};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 use easyemu_config::{MachineConfig, MachineKind};
 use virtio_blk::VirtioBlkMmio;
@@ -442,6 +442,28 @@ impl crate::hv::GuestMem for GuestMemoryMmap {
             .map_err(|e| crate::hv::HvError::Backend(format!("guest read_bytes @{gpa:#x}: {e}")))
     }
     fn size(&self) -> u64 { self.last_addr().0.saturating_add(1) }
+    fn host_slice(&self, gpa: u64, len: usize) -> Option<&[u8]> {
+        // Expose a raw host view only when the range lies in one region (a stable mmap). Multi-region
+        // straddles fall back to the copy path by returning None.
+        let addr = GuestAddress(gpa);
+        let region = self.find_region(addr)?;
+        if gpa.saturating_sub(region.start_addr().0).saturating_add(len as u64) > region.len() {
+            return None;
+        }
+        let host = self.get_host_address(addr).ok()? as *const u8;
+        // SAFETY: the range is within one region's mapped host memory, and the region outlives `self`.
+        Some(unsafe { core::slice::from_raw_parts(host, len) })
+    }
+    fn host_slice_mut(&self, gpa: u64, len: usize) -> Option<&mut [u8]> {
+        let addr = GuestAddress(gpa);
+        let region = self.find_region(addr)?;
+        if gpa.saturating_sub(region.start_addr().0).saturating_add(len as u64) > region.len() {
+            return None;
+        }
+        let host = self.get_host_address(addr).ok()? as *mut u8;
+        // SAFETY: as above; devices own the guest buffer for the duration of the call.
+        Some(unsafe { core::slice::from_raw_parts_mut(host, len) })
+    }
 }
 
 /// Set up the in-kernel irqchip, x2APIC caps, PIT and GSI routing. Shared by the microvm and pc

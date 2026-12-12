@@ -332,6 +332,20 @@ pub trait GuestMem {
     }
     /// Total guest RAM size in bytes (for bounds checks / device config).
     fn size(&self) -> u64;
+
+    /// A contiguous host view of the guest bytes at `gpa` (`len` bytes), for zero-copy paths such as
+    /// io_uring / O_DIRECT that need a raw pointer into guest RAM. Returns `None` when the range is
+    /// not (or not known to be) contiguous, or the backend cannot expose a stable host pointer
+    /// (e.g. easyos, where the region is mapped but a device may prefer the copy path). Callers MUST
+    /// treat `None` as "fall back to read_bytes/write_bytes" — never as an error. The returned slice
+    /// is valid only while the `GuestMem` (and its backing mapping) is alive.
+    fn host_slice(&self, _gpa: u64, _len: usize) -> Option<&[u8]> {
+        None
+    }
+    /// Mutable variant of [`GuestMem::host_slice`] for device-writable (guest-read) buffers.
+    fn host_slice_mut(&self, _gpa: u64, _len: usize) -> Option<&mut [u8]> {
+        None
+    }
 }
 
 /// Devices are often handed a shared `Arc` of the backend's guest memory (e.g. `&ctx.memory` is
@@ -364,6 +378,12 @@ impl<T: GuestMem + ?Sized> GuestMem for alloc::sync::Arc<T> {
     }
     fn size(&self) -> u64 {
         (**self).size()
+    }
+    fn host_slice(&self, gpa: u64, len: usize) -> Option<&[u8]> {
+        (**self).host_slice(gpa, len)
+    }
+    fn host_slice_mut(&self, gpa: u64, len: usize) -> Option<&mut [u8]> {
+        (**self).host_slice_mut(gpa, len)
     }
 }
 
