@@ -307,13 +307,77 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             libeasyrt::log(0xC703u64 | (((rip >> 32) & 0xffff) << 16));
             libeasyrt::log(0xC704u64 | ((cr2 & 0xffff) << 16));       // CR2 (faulting addr)
             libeasyrt::log(0xC705u64 | (((cr2 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC709u64 | (((cr2 >> 32) & 0xffff) << 16));
+            libeasyrt::log(0xC70Au64 | (((cr2 >> 48) & 0xffff) << 16));
+            libeasyrt::log(0xC70Bu64 | (((rip >> 32) & 0xffff) << 16));
+            libeasyrt::log(0xC70Cu64 | (((rip >> 48) & 0xffff) << 16));
             libeasyrt::log(0xC706u64 | ((cr0 & 0xffff) << 16));
             libeasyrt::log(0xC707u64 | ((cr3 & 0xffff) << 16));       // CR3 lo
             libeasyrt::log(0xC708u64 | ((cr4 & 0xffff) << 16));
+            // Walk the guest's page tables (CR3) for the faulting VA to see if the walk target is
+            // outside the 256 MiB region/EPT. Dump PML4E/PDPTE/PDE/PTE (tags C710..C717).
+            let va = cr2;
+            let rdw = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((region_va + (g & 0x0fff_ffff)) as *const u64) } };
+            let c3 = cr3 & !0xfff;
+            let i4 = (va >> 39) & 0x1ff;
+            let i3 = (va >> 30) & 0x1ff;
+            let i2 = (va >> 21) & 0x1ff;
+            let i1 = (va >> 12) & 0x1ff;
+            let e4 = rdw(c3 + i4 * 8);
+            let e3 = rdw((e4 & 0x000f_ffff_ffff_f000) + i3 * 8);
+            let e2 = rdw((e3 & 0x000f_ffff_ffff_f000) + i2 * 8);
+            libeasyrt::log(0xC710u64 | ((c3 & 0xffff) << 16));       // CR3 low (region offset)
+            libeasyrt::log(0xC711u64 | ((e4 & 0xffff) << 16));       // PML4E low
+            libeasyrt::log(0xC712u64 | (((e4 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC713u64 | ((e3 & 0xffff) << 16));       // PDPTE low
+            libeasyrt::log(0xC714u64 | (((e3 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC715u64 | ((e2 & 0xffff) << 16));       // PDE low
+            libeasyrt::log(0xC716u64 | (((e2 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC717u64 | (((va >> 32) & 0xffff) << 16)); // VA high bits
+            let _ = i1;
             libeasyrt::console_write(b"[easyemu] TRIPLE FAULT at mov cr0 (paging enable)\n");
             return;
         }
-        if r16 == 10 { libeasyrt::log(0xDE0A); }
+        if r16 == 10 {
+            libeasyrt::log(0xDE0A);
+            // CPUID VM-exit: leaf=EAX, subleaf=ECX. Execute host CPUID, apply the shared guest policy,
+            // write EAX:EBX:ECX:EDX back, advance RIP by 2 (CPUID length).
+            let mut c = XCtx {
+                sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
+                disk_va, disk_len, virt_base, blk, tsc, kind: GuestKind::Linux,
+            };
+            let leaf = c.get_gpr(0) as u32; // RAX
+            let sub = c.get_gpr(1) as u32;  // RCX
+            if n < 30 {
+                let rr = c.vmread(0x681e);
+                libeasyrt::log(0xDB10u64 | ((rr & 0xffff) << 16));
+                libeasyrt::log(0xDB11u64 | (((rr >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xDB12u64 | ((leaf as u64 & 0xffff) << 16)); // leaf
+            }
+            let (a, b, cc, d);
+            unsafe {
+                core::arch::asm!(
+                    "push rbx",
+                    "cpuid",
+                    "mov {ebx:e}, ebx",
+                    "pop rbx",
+                    inout("eax") leaf => a,
+                    inout("ecx") sub => cc,
+                    ebx = out(reg) b,
+                    out("edx") d,
+                );
+            }
+            let r = easy_hypervisor_vmm::policy::cpuid(leaf, sub, [a, b, cc, d], GuestKind::Linux);
+            c.set_gpr(0, r[0] as u64); // EAX
+            c.set_gpr(3, r[1] as u64); // EBX
+            c.set_gpr(1, r[2] as u64); // ECX
+            c.set_gpr(2, r[3] as u64); // EDX
+            c.advance_rip(2);
+            tsc = c.tsc;
+            n += 1;
+            if n >= 4_000_000 { break; }
+            continue;
+        }
         if r16 == 12 && n < 64 { libeasyrt::log(0xDE02 | (12u64 << 16)); }
 
         // MMIO (EPT violation) exits: service the virtio-mmio block device, then advance RIP.
