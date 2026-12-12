@@ -189,6 +189,8 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     let mut tsc: u64 = 0;
     let mut n: u64 = 0;
     let mut hlt_seen = false;
+    let mut tsc_loop_seen = false;
+    let mut tsc_hits = 0;
     // LAPIC timer model state (mirrors vmm_rs): decrement current-count from init-count at a fixed
     // bus rate so the guest's TSC calibration / callout wheel sees time advance, and inject the
     // LVT timer vector periodically so early-boot wait loops terminate.
@@ -310,6 +312,25 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             libeasyrt::log(0xDB04u64 | ((rip & 0xffff) << 16));
             libeasyrt::log(0xDB05u64 | (((rip >> 16) & 0xffff) << 16));
             libeasyrt::log(0xDB06u64 | (((rip >> 32) & 0xffff) << 16));
+        }
+        // One-shot at the TSC delay/wait loop: dump R8 (tick threshold), RDI (start TSC), RAX:RDX
+        // (current rdtsc at the last exit), plus RSP, to tell "r8 enormous" from "rdtsc frozen".
+        if tsc_hits < 8 {
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            if rip == 0xffff_ffff_8273_54c7 || rip == 0xffff_ffff_8273_54bc || rip == 0xffff_ffff_8273_54f2 {
+                tsc_hits += 1;
+                let emit = |base: u64, v: u64| {
+                    libeasyrt::log(base | ((v & 0xffff) << 16));
+                    libeasyrt::log(base + 1 | (((v >> 16) & 0xffff) << 16));
+                    libeasyrt::log(base + 2 | (((v >> 32) & 0xffff) << 16));
+                    libeasyrt::log(base + 3 | (((v >> 48) & 0xffff) << 16));
+                };
+                emit(0xDBA0, vcpu.sys_mut().getgpr(slot, 8)); // R8 threshold
+                emit(0xDBA4, vcpu.sys_mut().getgpr(slot, 7)); // RDI start TSC
+                emit(0xDBA8, vcpu.sys_mut().getgpr(slot, 0)); // RAX
+                emit(0xDBAC, vcpu.sys_mut().getgpr(slot, 2)); // RDX
+                emit(0xDBB0, vcpu.sys_mut().getgpr(slot, 9)); // R9
+            }
         }
         // One-shot: after decompression should have written the kernel to guest phys 0x1000000, dump
         // the first bytes there and at the ELF entry (0x3f26440) to confirm the decompressed image is
