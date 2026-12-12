@@ -672,9 +672,13 @@ impl EasyosVcpu {
         let cr0_fixed1 = self.sys.capmsr(s, 0x487);
         let cr4_fixed0 = self.sys.capmsr(s, 0x488);
         let cr4_fixed1 = self.sys.capmsr(s, 0x489);
-        let cr0 = (0xe000_0011u64 | cr0_fixed0) & cr0_fixed1;
+        let cr0 = (0x8000_0021u64 | cr0_fixed0) & cr0_fixed1; // FIX: no CD/NW (fixed1 forbids them under VMX)
         // CR4.VMXE (bit13) is host-owned via the CR4 mask; keep it out of the guest-visible CR4.
-        let cr4 = ((0x20u64 | cr4_fixed0) & cr4_fixed1) & !(1u64 << 13);
+        // CR4: PAE (for IA-32e) + VMXE. Under nested VMX the L0 hypervisor requires CR4.VMXE=1
+        // (its cr4_fixed0 = X86_CR4_VMXE) or VM-entry fails as invalid guest state. VMXE is
+        // host-owned via the CR4 guest/host mask (CTL_CR4_MASK = 1<<13) so the guest itself never
+        // observes or modifies it, but the VMCS guest-CR4 field MUST contain it.
+        let cr4 = (0x20u64 | cr4_fixed0) & cr4_fixed1;
         self.sys.vmwrite(s, GUEST_CR0, cr0);
         self.sys.vmwrite(s, CTL_CR0_MASK, 0);
         self.sys.vmwrite(s, CTL_CR0_SHADOW, 0);
