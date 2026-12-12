@@ -749,10 +749,9 @@ impl EasyosVcpu {
         let exit_msr = self.sys.capmsr(s, 0x48F);
         let entry_msr = self.sys.capmsr(s, 0x490);
         let sec_msr = self.sys.capmsr(s, 0x48B);
-        let pri = ctl((1 << 31) | (1 << 7), pri_msr); // 2nd controls + HLT exiting
+        let pri = ctl((1 << 31) | (1 << 7) | (1 << 8), pri_msr); // +USE_IO_BITMAPS so FreeBSD's COM1 outb/inb reaches the UART model (else console init spins on a dead UART forever with no VM-exit).
         let sec = ctl((1 << 1) | (1 << 7), sec_msr); // EPT + unrestricted guest (32-bit prot, PG=0)
-        // PVH must NOT use the preemption timer during the 32->64-bit transition: it livelocks the
-        // stub (every exit is the timer at the same RIP). vmm_rs disables it for PVH for this reason.
+        // PVH: preemption timer OFF (it livelocks the 32->64-bit stub at 0x93b013).
         let pin = ctl(0, pin_msr);
         let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
         // IA-32e mode OFF for 32-bit protected-mode PVH (clear bit 9); keep bit 15 (ack intr on exit).
