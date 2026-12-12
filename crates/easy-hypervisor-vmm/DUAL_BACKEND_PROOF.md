@@ -435,3 +435,19 @@ runs -> the kernel appears to hang right after [vda].
 So the remaining blocker is the periodic LAPIC timer tick (need_resched). Next: verify/repair the LAPIC
 timer injection (SVR APIC-enable bit, LVT vector/mask, periodic mode) so ticks fire, need_resched gets
 set, and the scheduler switches to /init -> userspace.
+
+## 24. TSC-deadline masked -> LAPIC periodic timer now arms and the server injects 0xEC
+
+Masking CPUID.1:ECX bit24 (TSC_DEADLINE) made Linux fall back from the TSC-deadline timer (MSR 0x6E0,
+which we don't model) to the LAPIC periodic timer. Verified at runtime: LVT timer INIT is now programmed
+(0xffff/0x8684/0xae84/0xaf6c over time), SVR=0x1ff (enabled), LVT=0xEC, and the server injects vector
+0xEC every period (all gates true: !masked, SVR.en, guest IF, IDT ok). Before this, INIT stayed 0 and no
+tick fired at all.
+
+However the kernel still stalls at [vda] with frozen log timestamps, i.e. it does not visibly advance
+past the idle/schedule wait even though ticks are injected. So either the injected VM-entry interrupt-
+info is not being delivered/accepted by the guest in the idle path (e.g. overwritten by the reason-52
+VMX preemption-timer exits, or the guest's IF state), or the timer ISR runs but need_resched is set and
+the scheduler still doesn't switch to init. Next: confirm the guest actually enters its 0xEC timer ISR
+(capture guest RIP in the 0xEC handler) and that the VM-entry intr-info survives to VM-entry given the
+reason-52 exits; that is the last step to schedule /init and mount /dev/vda.
