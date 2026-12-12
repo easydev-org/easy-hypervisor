@@ -468,3 +468,17 @@ injected via the 0x4016 field the way we do), or the clearing of 0x4016 after ev
 the injection. Options to try: set the LAPIC's pending-IRQ via the virtual APIC (TPR/ISR) model instead of
 0x4016 injection, or ensure IF=1 at a clean injection point, or use the "interrupt-window exiting"
 control to inject when safe. This is the final step to schedule /init and mount /dev/vda.
+
+## 26. Interrupt-window tick delivery makes progress (initramfs unpack reached)
+
+Raw 0x4016 external-interrupt injection was not delivered while the guest sat in cpu_idle_poll. Switched
+to interrupt-window exiting: when a LAPIC tick is due, enable primary control bit2; on the reason-7 exit
+(guest at IF=1, non-blocking) inject the LVT vector (0xEC) into 0x4016 and clear the window. Also request
+a tick every 500 exits (the LAPIC period is huge: INIT 0x8000..0xffff). Result: the guest now advances
+past [vda] - timestamps move from 1.36s to ~2.4s, and it reaches 'Trying to unpack rootfs image as
+initramfs...' and 'Switched to clocksource tsc'. So the tick reaches the guest and idle->progress works.
+
+Still not to 'Run /init' / mount: the kernel advances ~1s then stalls again (ticks still too sparse
+relative to the init work, or a later wait). Next: increase tick frequency / shorten the effective timer
+period further, and check what the guest is doing when it stalls the second time (another cpu_idle_poll
+or a specific wait).
