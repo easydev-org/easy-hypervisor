@@ -206,3 +206,33 @@ the message store or is unmapped in the walk. Getting the reason requires either
 that we can capture (e.g. make the guest write the panic via 0x3f8 early_printk - i.e. add
 `earlyprintk=serial,ttyS0,115200` to the cmdline and ensure early serial works), or (b) locating
 `__log_buf`/`panic_message` precisely from a symbol map.
+
+## 13. BREAKTHROUGH: earlyprintk reveals Linux boots to the memory allocator
+
+Adding `earlyprintk=serial,ttyS0,115200` to the kernel cmdline (kernel staging) makes the guest's early
+serial writes hit COM1, which the easyemu server traps (0x3f8) -> we finally see the Linux console.
+The bzImage now boots a LONG way through start_kernel and prints, before any panic:
+
+    Linux version 7.0.0-48-generic ... #48-Ubuntu SMP PREEMPT_DYNAMIC
+    Command line: earlyprintk=serial,...  (our full cmdline)
+    e820: [0..0x9efff] RAM, [0x100000..0xfefffff] RAM
+    ACPI: RSDP/XSDT/APIC/FACP/DSDT at 0xe0000..
+    IOAPIC[0] apic_id 0, GSI 0-0 ; ACPI MADT -> SMP config
+    TSC deadline timer available; CPU topo: 1 package/1 core/1 thread
+    Zone ranges: DMA/DMA32/Normal ; Built 1 zonelists, Total pages 65182
+    setup_percpu: NR_CPUS:8192 nr_cpumask_bits:1 ; percpu: Embedded 85 pages/cpu
+    ...
+    [0.061836] BUG: kernel NULL pointer dereference, address: 0x0000000000000008
+    [0.062983] #PF: supervisor read access in kernel mode
+    [0.065470] RIP: 0010:__rmqueue_pcplist+0x49/0x2e0
+    [0.090024] Kernel panic - not syncing: Attempted to kill the idle task!
+
+Register dump at the Oops: GS:0000 (per-CPU base is zero), R12=0xffffff800000007c, R13=0xffffffff844383a0.
+__rmqueue_pcplist does `struct per_cpu_pages *pcp = this_cpu_ptr(zone->per_cpu_pageset)` and then
+dereferences pcp->lists — with the per-CPU base unresolved (GS=0 / zone->per_cpu_pageset==0) it faults
+reading [rsi+8] where rsi=0.
+
+So the Linux kernel boots the entire early init, ACPI, SMP-topology, zones, percpu setup, then dies in
+the page allocator because the per-CPU base / zone per_cpu_pageset is not usable. This is now a precise,
+actionable target (per-CPU/GS-base handling in the nested VMX + MMIO/MSR model), not "the kernel does
+not boot". The same earlyprintk technique will surface the FreeBSD/NetBSD early faults too.
