@@ -727,7 +727,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 }
                 0xc000_0100 => vcpu.sys_mut().vmwrite(slot, 0x680e, *data), // FS_BASE
                 0xc000_0101 => vcpu.sys_mut().vmwrite(slot, 0x6810, *data), // GS_BASE
-                0xc000_0102 => { let _ = data; } // KERNEL_GS_BASE: shadow (kernel owns)
+                0xc000_0102 => vcpu.sys_mut().setmsrshadow(slot, 1, *data), // KERNEL_GS_BASE: shadow -> physical MSR on entry (guest swapgs)
                 0x6e0 => { tsc_deadline = *data; timer_ready = true; } // IA32_TSC_DEADLINE: emulate
                 _ => {}
             }
