@@ -212,7 +212,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // entry control must have IA-32e (bit 9) and EFER.LMA (bit 10) set, else VM-entry fails.
             let cr0 = sys.vmread(slot, 0x6800);
             let efer = sys.vmread(slot, 0x2806);
-            let want64 = false && (cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0; // DISABLED for test
+            let want64 = (cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0;
             let entc = sys.vmread(slot, 0x4012u32);
             if want64 {
                 if entc & (1u64 << 9) == 0 { sys.vmwrite(slot, 0x4012u32, entc | (1u64 << 9)); }
@@ -444,7 +444,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // The faulting guest-physical address is VMCS GUEST_PHYSICAL_ADDRESS (0x2400), NOT the
             // exit-qualification (which is EPT-violation detail). With paging on, the RIP is a guest
             // VIRTUAL address -> translate via the guest page tables (CR3) to fetch the instruction.
-            let gpa = vcpu.sys_mut().vmread(slot, 0x2400);
+            let gpa = vcpu.sys_mut().exitinfo(slot, 0); // kernel now stores GUEST_PHYSICAL_ADDRESS(0x2400) for reason 48
             let cr3 = vcpu.sys_mut().vmread(slot, 0x6802);
             let gva = vcpu.sys_mut().vmread(slot, 0x681e); // RIP (guest virtual)
             let cr0 = vcpu.sys_mut().vmread(slot, 0x6800);
@@ -492,6 +492,16 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 kvmclock_gpa = gpa & !0x1;
                 kvmclock_on = (*index == 0x4b56_4d00) || (gpa & 0x1) != 0;
                 libeasyrt::log(0xE001 | ((kvmclock_gpa & 0xffff) << 16));
+            }
+            // Apply guest MSRs that live in VMCS guest state. WRMSR to these must update the VMCS
+            // (EFER → 0x2806, FS_BASE → 0x680e, GS_BASE → 0x6810), otherwise a later VM-entry has an
+            // inconsistent EFER (e.g. guest set LME but VMCS EFER=0) → VM-instruction-error 7.
+            match *index {
+                0xc000_0080 => vcpu.sys_mut().vmwrite(slot, 0x2806, *data), // EFER
+                0xc000_0100 => vcpu.sys_mut().vmwrite(slot, 0x680e, *data), // FS_BASE
+                0xc000_0101 => vcpu.sys_mut().vmwrite(slot, 0x6810, *data), // GS_BASE
+                0xc000_0102 => { let _ = data; } // KERNEL_GS_BASE: shadow (kernel owns)
+                _ => {}
             }
         }
         let (out, new_tsc) = {
