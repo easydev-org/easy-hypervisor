@@ -450,3 +450,16 @@ worth taking are (measured here, not assumed):
    Linux / recent FreeBSD, while NetBSD/OpenBSD/DragonFly/illumos/Solaris — our other targets — have
    no vsock driver, so TCP reverse-agent is the only channel that works across all 7 OSes.
 
+4. **Fault-isolated HTTP daemon (`serve --fork`) and multi-VM leader (`serve --multi`)** — the
+   practical subset of OpenVMM's multi-VM model on ONE host (no distributed mesh / leader election):
+   - `serve --fork`: the HTTP control plane (leader) runs the VM in an isolated `supervise` child
+     (which spawns `run`); a VM crash cannot take down the daemon. Verified: kill the VM child →
+     auto-restart, `GET /api/state` reports the new child pid, the leader keeps answering.
+   - `serve --multi`: a leader manages **N isolated VM children keyed by `vm_id`** (`launch {vm_id}`
+     spawns one; `state`/`list`/`stop`/`agent` take `vm_id`; `state` without id = summary). Verified:
+     launch vm1+vm2 → two distinct pids, `list=[vm1,vm2]`, per-id `state=running`, `state(all)=count:2`;
+     `stop vm1` leaves vm2 running (isolated). Each VM is a separate `supervise` process (fault
+     isolation), per-VM work_dir avoids socket/log collisions. This is OpenVMM's "one leader, N VM
+     subprocesses" without the cluster machinery; the distributed mesh/leader-election layer is not
+     needed for single-host multi-tenancy.
+
