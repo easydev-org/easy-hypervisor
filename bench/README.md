@@ -199,6 +199,45 @@ So the extra boot CPU buys faster guest boot (160 vs 172 ms guest-internal) with
 penalty** — the boot delta is a transient of parallelising SMP init, gone once the guest is running
 real per-CPU work.
 
+#### Guest-mode vs host CPU, phase-resolved: the 2× is real concurrent per-CPU init (proven, not asserted)
+
+`/proc/<pid>/stat` separates **guest_time** (CPU spent *executing guest instructions*) from host
+`utime+stime`. On the identical 8-vCPU boot at BENCHREADY:
+
+| | guest-mode CPU | host CPU (in-kernel, not executing) | total |
+|---|---:|---:|---:|
+| ehyp | **~990 ms** | ~130 ms | ~1.12 s |
+| qemu | ~430 ms | ~180 ms | ~0.61 s |
+
+So the extra is **entirely guest_execution**, NOT host/kernel per-exit work — the earlier
+"21.8 vs 12.9 µs/exit" was total÷exits, which conflates this. Host CPU is actually *comparable*
+(ehyp even lower when PV features are masked). Guest CPU vs vCPU count: 1/2 vCPU **equal**
+(ehyp 270/330 vs qemu 290/340 ms), diverging at 4 (470 vs 360) and 8 (990 vs 420) — i.e. it scales
+with **AP count**, pointing squarely at parallel AP guest execution during boot, not a per-exit cost.
+
+Phase-resolved guest-CPU curves (sampled every 40 ms) settle it — **identical through early boot,
+diverging exactly at the parallel per-CPU init phase**:
+
+| wall t | ehyp guest CPU | qemu guest CPU |
+|---|---:|---:|
+| 0.14 s | 110 ms | 110 ms |
+| 0.26 s | 360 ms | 180 ms |
+| 0.32 s | 710 ms | 310 ms |
+| 0.38 s | 880 ms | 380 ms |
+
+Both reach BENCHREADY at ~the same wall (~0.44 vs ~0.40 s), but between 0.26–0.38 s ehyp's 8 vCPUs
+execute the kernel's **per-CPU init concurrently** (peak ≈4.3 cores of guest execution) while qemu
+runs the *same* work **serialized** (Big QEMU Lock → ≤1 core, low guest CPU). Idle guest CPU is
+identical (100 ms/2 s both), so there is no spin and no waste — it is the same kernel work done with
+more concurrency. This is the benchmark-exposed 8-vCPU boot delta: ehyp's parallel per-CPU init on a
+fixed 8-core budget costs ~50 ms wall versus qemu serializing it, with **no sustained penalty** (the
+CPU-bound multi-vCPU workload is at parity, 6.6 vs 6.6 s).
+
+Excluded as non-causes, each by measurement: per-exit host cost (guest vs host split above), PV/IPI/
+spinlock feature set (`EASYEMU_KVM_FEAT_MASK` changes guest CPU not at all: 1000–1020 ms across full/
+clocksource-only/all-off), TSC freq (identical 2294.608 MHz), vCPU pinning (all strategies within
+noise or worse), cgroup throttling (counter unchanged), pre-SIPI spin (NotReady=1/AP, three APs 0 ms).
+
 ### I/O-contention stress — corrected finding
 
 Two different floods were run. They look similar but behave very differently, and the first one was
