@@ -632,7 +632,11 @@ impl EasyosVcpu {
         self.sys.vmwrite(s, CTL_ENTRY, ent as u64);
         let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
         self.sys.vmwrite(s, CTL_EPTP, eptp);
-        self.sys.vmwrite(s, 0x4004, 0); // exception bitmap
+        // Trap #PF(14) and #GP(13) so an early fault surfaces to the VMM as reason 0 (exception) and
+        // can be REINJECTED faithfully into the guest's own IDT — instead of silently triple-faulting
+        // (which is what happens if these fault straight to a not-yet-installed IDT). vmm_rs does this
+        // for PVH early boot.
+        self.sys.vmwrite(s, 0x4004, (1 << 14) | (1 << 13)); // exception bitmap #PF|#GP
 
         // 32-bit protected mode: CR0 = PE|ET|NE, CR4 = VMXE only, EFER = 0.
         self.sys.vmwrite(s, GUEST_CR0, 0x31);

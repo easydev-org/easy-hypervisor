@@ -296,6 +296,27 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         if n == 0 { libeasyrt::log(0xDE01); }
         if n % 1000 == 0 { libeasyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
+        if r16 == 0 {
+            // Exception exit (we trap #PF/#GP via the exception bitmap). Reinject faithfully so the
+            // guest's own IDT handler runs (VM-entry interruption info 0x4016 + error code 0x4018).
+            let info = vcpu.sys_mut().vmread(slot, 0x4404); // VM-exit interruption info
+            let errc = vcpu.sys_mut().vmread(slot, 0x4406); // VM-exit interruption error code
+            let ei = (info & 0x7ff) | (1u64 << 31); // keep vector/type/deliver-err, set valid
+            vcpu.sys_mut().vmwrite(slot, 0x4016, ei);
+            if info & (1 << 11) != 0 {
+                vcpu.sys_mut().vmwrite(slot, 0x4018, errc & 0xffff_ffff);
+            }
+            if n < 30 {
+                let vec = info & 0xff;
+                let cr2 = vcpu.sys_mut().exitinfo(slot, 30);
+                libeasyrt::log(0xC701u64 | ((vec & 0xffff) << 16));       // vector (C7 allowed)
+                libeasyrt::log(0xC704u64 | ((cr2 & 0xffff) << 16));       // CR2 lo
+                libeasyrt::log(0xC705u64 | (((cr2 >> 16) & 0xffff) << 16));
+            }
+            n += 1;
+            if n >= 4_000_000 { break; }
+            continue;
+        }
         if r16 == 2 {
             let rip = vcpu.sys_mut().vmread(slot, 0x681e);
             let cr2 = vcpu.sys_mut().exitinfo(slot, 30);
