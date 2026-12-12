@@ -736,6 +736,8 @@ impl EasyosVcpu {
         use vmcs::*;
         let s = self.slot;
         let va = self.region_va;
+        // PVH: EPT-map the IOAPIC page (FreeBSD accesses it via DMAP early). Linux keeps it trapped.
+        ept::map_ioapic_pvh(va);
         // Read the staged boot parameters from the mapped region.
         let entry = unsafe { core::ptr::read_volatile((va + 0x1000) as *const u64) } & 0xffff_ffff;
         let si = unsafe { core::ptr::read_volatile((va + 0x1010) as *const u64) };
@@ -1131,6 +1133,34 @@ pub mod ept {
         // guest access cause an EPT violation -> VM-exit reason 48 -> the ring-3 VMM's service_mmio
         // serves the VirtioBlkMmio registers/queue (MAGIC 0x74726976, etc.).
         let _ = (mmio_pt_i, IOAPIC_SCRATCH, mmio_pt_v, VIRTIO_SCRATCH);
+    }
+
+    /// PVH-only: EPT-map IOAPIC (0xFEC00000) -> IOAPIC_SCRATCH, writing the EPT entries directly
+    /// through the guest region `va` (the EPT tables live in the region at PML4_OFF..). Also seeds the
+    /// scratch page with IOAPIC version/ID so a plain read at IOREGSEL-relevant offsets looks valid.
+    /// Linux intentionally keeps IOAPIC trap-to-model; only PVH (FreeBSD) needs it mapped because it
+    /// accesses the IOAPIC via its DMAP during early boot and would otherwise take a #PF.
+    pub fn map_ioapic_pvh(va: u64) {
+        let rwx = EPT_R | EPT_W | EPT_X;
+        let pml4 = PML4_OFF;
+        let pdpt = pml4 + 0x1000;
+        let mmio_pd = 0x0FE0_0000u64;
+        let mmio_pt_i = 0x0FE0_2000u64;
+        let w = |off: u64, val: u64| unsafe { core::ptr::write_volatile((va + off) as *mut u64, val) };
+        // PDPT[3] already -> mmio_pd (from build). Point mmio_pd's IOAPIC PD entry at mmio_pt_i.
+        let pd_i = ((IOAPIC_BASE >> 21) & 0x1ff) as u64;
+        // base_pa for EPT page-table entries: the tables are physical = region_pa + off. We don't have
+        // region_pa here, so read the existing PDPT[3] to recover it.
+        let pdpte = unsafe { core::ptr::read_volatile((va + pdpt + 3*8) as *const u64) };
+        let base_pa = (pdpte & 0x000f_ffff_ffff_f000) - mmio_pd;
+        w(mmio_pd + pd_i * 8, base_pa + mmio_pt_i | rwx);
+        let pte = base_pa + IOAPIC_SCRATCH | rwx;
+        for k in 0..512u64 { w(mmio_pt_i + k * 8, pte); }
+        // Seed the scratch page as a minimal IOAPIC: IOREGSEL at +0, IOWIN at +0x10, version reg.
+        let sb = va + IOAPIC_SCRATCH;
+        let ws = |o: u64, v: u32| unsafe { core::ptr::write_volatile((sb + o) as *mut u32, v) };
+        // version (sel 0) = 0x00170011 (24 redir pins); id (sel 1) = 0.
+        ws(0x00, 0); ws(0x10, 0x0017_0011);
     }
 }
 
