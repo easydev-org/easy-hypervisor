@@ -1304,6 +1304,42 @@ mod tests {
     }
 
     #[test]
+    fn ept_maps_lapic_ioapic_virtio_mmio_to_scratch() {
+        // Build a full 256 MiB guest EPT and walk GPA 0xFEE00000 (LAPIC), 0xFEC00000 (IOAPIC),
+        // 0xF0000000 (virtio) to confirm they resolve to the scratch backing pages, not RAM.
+        let mut buf = std::collections::HashMap::new();
+        let base = 0x2000_0000u64;
+        ept::build(65536, base, |off, val| { buf.insert(off, val); });
+        let rwx = 0x7u64;
+        let rd = |gpa: u64| -> u64 {
+            let pml4i = (gpa >> 39) & 0x1ff;
+            let pdpti = (gpa >> 30) & 0x1ff;
+            let pdi = (gpa >> 21) & 0x1ff;
+            let pti = (gpa >> 12) & 0x1ff;
+            let pml4e = buf[&(ept::PML4_OFF + pml4i * 8)];
+            assert!(pml4e & 1 != 0, "pml4e present for {gpa:#x}");
+            let pdpt = pml4e & 0x000f_ffff_ffff_f000;
+            let pdpte = buf[&(pdpt - base + pdpti * 8)];
+            assert!(pdpte & 1 != 0, "pdpte present for {gpa:#x}");
+            let pdp = pdpte & 0x000f_ffff_ffff_f000;
+            let pde = buf[&(pdp - base + pdi * 8)];
+            assert!(pde & 1 != 0, "pde present for {gpa:#x}");
+            let pd = pde & 0x000f_ffff_ffff_f000;
+            let pte = buf[&(pd - base + pti * 8)];
+            assert!(pte & 1 != 0, "pte present for {gpa:#x}");
+            pte & 0x000f_ffff_ffff_f000
+        };
+        // LAPIC page -> LAPIC_SCRATCH backing
+        assert_eq!(rd(0xFEE0_0000), base + ept::LAPIC_SCRATCH, "LAPIC MMIO backed by scratch");
+        assert_eq!(rd(0xFEE0_0F00), base + ept::LAPIC_SCRATCH, "LAPIC range 2MiB backed");
+        assert_eq!(rd(0xFEC0_0000), base + ept::IOAPIC_SCRATCH, "IOAPIC MMIO backed by scratch");
+        assert_eq!(rd(0xF000_0000), base + ept::VIRTIO_SCRATCH, "virtio MMIO backed by scratch");
+        // Low RAM still identity: GPA 0x200000 -> base+0x200000
+        assert_eq!(rd(0x20_0000), base + 0x20_0000, "RAM identity");
+        let _ = rwx;
+    }
+
+    #[test]
     fn ept_identity_map_has_pml4_pdpt_pd_and_pts() {
         // 1024 guest pages (4 MiB) -> 2 PTs.
         let mut buf = std::collections::HashMap::new();
