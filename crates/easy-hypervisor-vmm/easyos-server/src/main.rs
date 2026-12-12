@@ -188,6 +188,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     let slot = vcpu.slot();
     let mut tsc: u64 = 0;
     let mut n: u64 = 0;
+    let mut hlt_seen = false;
     // LAPIC timer model state (mirrors vmm_rs): decrement current-count from init-count at a fixed
     // bus rate so the guest's TSC calibration / callout wheel sees time advance, and inject the
     // LVT timer vector periodically so early-boot wait loops terminate.
@@ -467,6 +468,23 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // (observed: 21k identical entries at the kernel's halt). Advance RIP past the HLT (1 byte)
             // so it makes progress; if a real interrupt is pending it will still be delivered first.
             let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            if !hlt_seen {
+                hlt_seen = true;
+                // First halt: dump guest state (cleanly spaced tags) to tell panic-halt from idle-wait.
+                let emit = |base: u64, v: u64| {
+                    libeasyrt::log(base | ((v & 0xffff) << 16));
+                    libeasyrt::log(base + 1 | (((v >> 16) & 0xffff) << 16));
+                    libeasyrt::log(base + 2 | (((v >> 32) & 0xffff) << 16));
+                };
+                emit(0xDB40, rip);
+                emit(0xDB44, vcpu.sys_mut().getgpr(slot, 7)); // RDI
+                emit(0xDB48, vcpu.sys_mut().getgpr(slot, 6)); // RSI
+                emit(0xDB4C, vcpu.sys_mut().getgpr(slot, 5)); // RBP
+                emit(0xDB50, vcpu.sys_mut().getgpr(slot, 2)); // RDX
+                emit(0xDB54, vcpu.sys_mut().getgpr(slot, 0)); // RAX
+                emit(0xDB58, vcpu.sys_mut().vmread(slot, 0x681c)); // RSP
+                emit(0xDB5C, vcpu.sys_mut().vmread(slot, 0x6802)); // CR3
+            }
             vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
             n += 1;
             if n >= 4_000_000 { break; }
