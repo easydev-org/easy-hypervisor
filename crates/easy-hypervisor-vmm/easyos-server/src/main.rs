@@ -569,7 +569,13 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 disk_va, disk_len, virt_base, blk, tsc, kind,
             };
             let handled = if rpa != u64::MAX {
-                service_mmio(&mut c, rpa, gpa.wrapping_sub(virt_base))
+                // IOAPIC MMIO (0xFEC00000) is EPT-scratch-mapped (blank page -> version 0 -> 0 GSI).
+                // Route it to a minimal IOAPIC model so Linux learns 24 GSI pins and can route IRQs.
+                if (0xFEC0_0000..0xFEC0_1000).contains(&gpa) {
+                    service_ioapic(&mut c, rpa, gpa)
+                } else {
+                    service_mmio(&mut c, rpa, gpa.wrapping_sub(virt_base))
+                }
             } else {
                 false
             };
@@ -678,6 +684,48 @@ fn gva_to_gpa(region_va: u64, cr3: u64, va: u64) -> u64 {
 
 /// Service one MMIO MOV at guest-physical `rip` touching virtio-mmio offset `off`. Returns true if
 /// handled. (For MMIO outside the virtio page, the caller decides; this returns false.)
+/// Minimal IOAPIC model: Linux accesses it via IOREGSEL (0xFEC00000, write index) + IOWIN
+/// (0xFEC00010, read/write selected register). We latch the selected index in a scratch word inside the
+/// region (persists across exits) and serve the register array; the version register (index 1) reports
+/// 0x00170011 => 24 GSI pins so Linux routes IRQs (e.g. virtio IRQ 10). Returns true if handled.
+fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
+    const SEL_SCRATCH: u64 = 0x0FE0_7F00; // spare scratch word in the region for the IOREGSEL latch
+    let rv = c.region_va;
+    let ra = |gpa: u64| unsafe { core::ptr::read_volatile((rv + gpa) as *const u8) };
+    // Decode a 32-bit MOV between a GPR and [disp32] (the only form Linux uses for the IOAPIC).
+    let mut b0 = ra(rip);
+    let mut pfx = 0u64; let mut rexw = false;
+    if b0 & 0xf0 == 0x40 { rexw = b0 & 0x08 != 0; pfx = 1; b0 = ra(rip + 1); }
+    let b1 = ra(rip + pfx + 1);
+    let (is_write, reg_field) = match b0 {
+        0x89 => (true, ((b1 >> 3) & 7) as u64),  // mov r/m32, r32
+        0x8b => (false, ((b1 >> 3) & 7) as u64), // mov r32, r/m32
+        _ => return false,
+    };
+    let ilen = mov_len(b0, b1, false, if rexw { 8 } else { 4 }) + pfx;
+    let reg_off = (gpa & 0xfff) as u64;
+    let sel = unsafe { core::ptr::read_volatile((rv + SEL_SCRATCH) as *const u32) };
+    if reg_off == 0x00 {
+        if is_write {
+            let v = c.get_gpr(reg_field) as u32;
+            unsafe { core::ptr::write_volatile((rv + SEL_SCRATCH) as *mut u32, v); }
+        } else {
+            c.set_gpr(reg_field, sel as u64);
+        }
+    } else if reg_off == 0x10 {
+        if is_write {
+            let _ = c.get_gpr(reg_field); // IOWIN write: accepted/ignored
+        } else {
+            // version(1) -> 0x00170011 (24 pins), everything else 0.
+            let v: u32 = if sel == 1 { 0x0017_0011 } else { 0 };
+            c.set_gpr(reg_field, v as u64);
+        }
+    }
+    c.advance_rip(ilen);
+    true
+}
+
+
 fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
     let read_u8 = |gpa: u64| unsafe { core::ptr::read_volatile((c.region_va + gpa) as *const u8) };
     let mut b0 = read_u8(rip);
