@@ -153,13 +153,28 @@ impl Daemon {
             set_current(c.clone());
         }
         std::thread::spawn(move || {
+            // Bound live connection threads so a flood (or clients that connect and stall) can never
+            // exhaust the process pid/thread limit. MEASURED LEAK: a client opening connections that
+            // hung in a no-timeout `read` grew the daemon to ~9800 threads and hit the pod pids cap.
+            static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            use std::sync::atomic::Ordering;
+            const MAX_CONN: usize = 64;
             for stream in listener.incoming() {
                 match stream {
-                    Ok(s) => {
+                    Ok(mut s) => {
+                        let n = LIVE.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n > MAX_CONN {
+                            LIVE.fetch_sub(1, Ordering::SeqCst);
+                            let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            let _ = s.shutdown(std::net::Shutdown::Both);
+                            tracing::warn!(live = MAX_CONN, "daemon control: connection cap reached; rejecting");
+                            continue;
+                        }
                         std::thread::spawn(move || {
                             if let Err(e) = handle_conn(s) {
                                 tracing::debug!(err = %e, "daemon control connection closed");
                             }
+                            LIVE.fetch_sub(1, Ordering::SeqCst);
                         });
                     }
                     Err(e) => tracing::debug!(err = %e, "daemon accept failed"),
@@ -225,6 +240,18 @@ pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
 }
 
 fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
+    // Bound every connection's blocking IO so a client that connects then stalls (or never completes a
+    // request) can NEVER pin a thread forever — that was the thread-leak root cause (no read timeout =>
+    // threads piled up to the pids limit). 30s is far longer than any daemon client needs per request.
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+    let r = handle_conn_inner(&mut s);
+    // Explicitly close both directions so the peer's fd is released promptly, not on thread drop.
+    let _ = s.shutdown(std::net::Shutdown::Both);
+    r
+}
+
+fn handle_conn_inner(s: &mut TcpStream) -> std::io::Result<()> {
     let mut head = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -237,7 +264,7 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
             break;
         }
         if head.len() > 1 << 20 {
-            return respond(&mut s, 431, "text/plain", b"head too large");
+            return respond(s, 431, "text/plain", b"head too large");
         }
     }
     let split = head
@@ -272,7 +299,7 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
 
     // Routes.
     match (method, path) {
-        ("GET", "/healthz") => respond(&mut s, 200, "text/plain", b"ok\n"),
+        ("GET", "/healthz") => respond(s, 200, "text/plain", b"ok\n"),
         ("GET", "/api/state") | ("GET", "/api/status") => {
             // Fork mode: report the child's state; else the in-process VM slot.
             let st = if let Some(fb) = fork_backend() {
@@ -283,12 +310,12 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
                     None => state_absent(),
                 }
             };
-            respond(&mut s, 200, "application/json", st.as_bytes())
+            respond(s, 200, "application/json", st.as_bytes())
         }
         ("GET", "/api/screen.png") | ("GET", "/screen.png") => {
             match current().as_ref().and_then(screenshot_png) {
-                Some(png) => respond(&mut s, 200, "image/png", &png),
-                None => respond(&mut s, 404, "text/plain", b"no framebuffer\n"),
+                Some(png) => respond(s, 200, "image/png", &png),
+                None => respond(s, 404, "text/plain", b"no framebuffer\n"),
             }
         }
         ("GET", "/api/text") | ("GET", "/text") => {
@@ -299,14 +326,14 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
                 Some(c) => vga_text(&c),
                 None => String::new(),
             };
-            respond(&mut s, 200, "text/plain", txt.as_bytes())
+            respond(s, 200, "text/plain", txt.as_bytes())
         }
         ("POST", "/api/command") | ("POST", "/api/state") => {
             let req = match serde_json::from_slice::<serde_json::Value>(body) {
                 Ok(v) => v,
                 Err(e) => {
                     return respond(
-                        &mut s,
+                        s,
                         400,
                         "application/json",
                         format!("{{\"ok\":false,\"error\":\"bad json: {e}\"}}").as_bytes(),
@@ -314,9 +341,9 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
                 }
             };
             let resp = dispatch(current(), &req);
-            respond(&mut s, 200, "application/json", resp.as_bytes())
+            respond(s, 200, "application/json", resp.as_bytes())
         }
-        _ => respond(&mut s, 404, "text/plain", b"not found\n"),
+        _ => respond(s, 404, "text/plain", b"not found\n"),
     }
 }
 

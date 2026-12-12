@@ -13,6 +13,7 @@ mod daemon;
 mod png;
 mod input_map;
 mod agent_service;
+mod seccomp;
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -73,6 +74,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     let mut agent_token = String::new();
     let mut fork = false;
     let mut multi = false;
+    let mut seccomp = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -82,6 +84,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("--listen needs a value"))?
             }
+            "--seccomp" => seccomp = true,
             // Fault isolation: run the VM in a separate child process (leader + child), so a VM/device
             // crash cannot take down the HTTP control plane. The VM commands route to the child.
             "--fork" => fork = true,
@@ -103,6 +106,12 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             }
             other => anyhow::bail!("unknown flag {other:?}"),
         }
+    }
+    // Seccomp: propagate to child VMs via the env var (children read EASY_HYPERVISOR_SECCOMP in
+    // seccomp::requested()). In-process serve has no child; it does not filter itself (the leader is
+    // long-lived and needs broad syscalls), the filter belongs to the VM/data-plane process.
+    if seccomp {
+        std::env::set_var("EASY_HYPERVISOR_SECCOMP", "1");
     }
     // Bind the reverse agent listener (if requested) BEFORE the VM starts: the guest's agent dials out
     // the moment it boots, so a listener that appeared later would miss the first connect.
@@ -203,12 +212,22 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
                 if !easy_hypervisor_vmm::kvm_available() {
                     anyhow::bail!("KVM is not available (/dev/kvm missing)");
                 }
-                let mut ctl = daemon::spawn_vm(c)?;
-                // Share the reverse listener with the VM's control so the `agent` command can use it.
-                if let Some(l) = &agent_listener {
-                    std::sync::Arc::get_mut(&mut ctl).map(|v| v.agent = Some(l.clone()));
+                // A failed initial VM must NOT take the whole daemon down: the control plane should keep
+                // serving (so an operator can see the error / issue a corrected `launch`). Log and start
+                // with no VM slot instead of `?`-propagating (which exited the process).
+                match daemon::spawn_vm(c) {
+                    Ok(mut ctl) => {
+                        // Share the reverse listener with the VM's control so `agent` can use it.
+                        if let Some(l) = &agent_listener {
+                            std::sync::Arc::get_mut(&mut ctl).map(|v| v.agent = Some(l.clone()));
+                        }
+                        Some(ctl)
+                    }
+                    Err(e) => {
+                        tracing::error!(err = %e, "serve: initial VM failed to start; control plane stays up (state=not_started)");
+                        None
+                    }
                 }
-                Some(ctl)
             }
             None => None,
         }
@@ -657,11 +676,13 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     let mut no_boot = false;
     let mut agent_listen: Option<String> = None;
     let mut agent_token = String::new();
+    let mut seccomp = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config_path = it.next(),
             "--no-boot" => no_boot = true,
+            "--seccomp" => seccomp = true,
             // DATA-PLANE agent channel: the VM child (this process) owns the guest-facing TCP
             // listener and the live session, and serves the leader over <work_dir>/agent.sock.
             "--agent-listen" => {
@@ -674,6 +695,14 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         }
     }
     let path = config_path.ok_or_else(|| anyhow::anyhow!("run: --config is required"))?;
+    // Install the optional seccomp denylist BEFORE any worker threads are spawned, so every vCPU /
+    // device thread inherits it. Opt-in; a filter failure is logged and does not abort the VM.
+    if crate::seccomp::requested(seccomp) {
+        match crate::seccomp::install_default_filter() {
+            Ok(()) => tracing::info!("seccomp: denylist filter installed (before worker threads)"),
+            Err(e) => tracing::warn!(err = %e, "seccomp: filter NOT installed (continuing)"),
+        }
+    }
     let text = std::fs::read_to_string(&path)?;
     let config = MachineConfig::from_toml(&text)?;
     tracing::info!(machine = ?config.machine, memory_mib = config.memory_mib, vcpus = config.vcpus,
