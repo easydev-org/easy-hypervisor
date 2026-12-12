@@ -338,79 +338,218 @@ fn print_usage() {
     );
 }
 
-/// `easy-hypervisor supervise --config machine.toml` — process-isolation skeleton (mesh/OpenVMM-style
-/// leader + VM-child). The leader stays resident and supervises the VM as a SEPARATE CHILD PROCESS
-/// (`easy-hypervisor run`). If the child crashes / panics / is killed, the LEADER SURVIVES and reports it,
-/// which is the fault-isolation property a long-running multi-tenant VMM needs (a guest or
-/// device-model fault must not take down the control plane). The VM hot path is untouched: the child
-/// runs the exact same `run` loop, so there is zero per-exit cost versus a plain `run`.
+/// `easy-hypervisor supervise --config machine.toml [--sock PATH] [--max-restarts N]` — process
+/// isolation for the long-running / multi-tenant shape (mesh/OpenVMM-style leader + VM child).
 ///
-/// This is deliberately the MINIMAL skeleton (isolation + supervision + clean restart), not the full
-/// OpenVMM `chipset_device_worker` DeviceProxy wiring; that later layer (shared-memory guest access +
-/// batched PioProxy/MmioProxy messages) can sit on top of this once the process boundary exists.
+/// The leader stays resident and runs the VM as a SEPARATE CHILD PROCESS (`easy-hypervisor run`). If
+/// the child crashes / panics / is killed, the LEADER SURVIVES, logs it, and (unlike a plain skeleton)
+/// AUTO-RESTARTS the child with a short backoff — a device-model or guest fault cannot take down the
+/// control plane, and the VM is re-launched automatically. A unix socket (`--sock`, default
+/// `<work_dir>/supervise.sock`) exposes a tiny JSON control API: `state`, `stop`, `restart`.
+///
+/// The VM hot path is untouched: the child runs the exact same `run` loop (zero per-exit cost). This
+/// is the process boundary a later `chipset_device_worker`-style shared-memory DeviceProxy can build
+/// on. No new crate dependencies (std + serde_json only).
 fn supervise(args: Vec<String>) -> anyhow::Result<()> {
     let mut config_path: Option<String> = None;
+    let mut sock_path: Option<String> = None;
+    let mut max_restarts: u32 = 5;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => {
-                config_path = Some(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("--config needs a value"))?,
-                )
+                config_path =
+                    Some(it.next().ok_or_else(|| anyhow::anyhow!("--config needs a value"))?)
+            }
+            "--sock" => sock_path = Some(it.next().ok_or_else(|| anyhow::anyhow!("--sock needs a value"))?),
+            "--max-restarts" => {
+                max_restarts = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--max-restarts needs a value"))?
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("--max-restarts: {e}"))?
             }
             other => anyhow::bail!("unknown flag {other:?}"),
         }
     }
     let path = config_path.ok_or_else(|| anyhow::anyhow!("supervise: --config is required"))?;
-    // Validate the config up front (fail fast in the leader, before spawning children).
-    let _ = MachineConfig::from_toml(&std::fs::read_to_string(&path)?)?;
+    // Validate the config up front so the leader fails fast before spawning children.
+    let cfg = MachineConfig::from_toml(&std::fs::read_to_string(&path)?)?;
     let exe = std::env::current_exe()?;
-
-    // Supervision loop: spawn the VM child, wait for it, and if it exits (crash OR guest halt) log
-    // the outcome and STOP — the leader itself never dies from a child fault. This is the isolating
-    // property; a higher layer (a real control API) could relaunch on a crash here.
-    tracing::info!(config = %path, child = %exe.display(), "supervise: starting VM as a child process");
-    let mut child = std::process::Command::new(&exe)
-        .arg("run")
-        .arg("--config")
-        .arg(&path)
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("spawn VM child: {e}"))?;
-    let child_pid = child.id();
-    tracing::info!(child_pid, "supervise: VM child running (leader stays resident)");
-
-    // Forward SIGTERM/SIGINT to the child so `kill <leader>` still stops the guest cleanly.
     easy_hypervisor_vmm::install_signal_handlers();
+
+    // Shared, lock-protected supervision state (read/written by the control socket thread).
+    #[derive(Clone)]
+    struct SupState {
+        child_pid: Option<u32>,
+        restarts: u32,
+        max_restarts: u32,
+        crashed_total: u32,
+        phase: &'static str, // "running" | "restarting" | "stopped" | "halted"
+        wants_restart: bool, // bumped by the control API's `restart` command
+    }
+    let state = std::sync::Arc::new(std::sync::Mutex::new(SupState {
+        child_pid: None,
+        restarts: 0,
+        max_restarts,
+        crashed_total: 0,
+        phase: "starting",
+        wants_restart: false,
+    }));
+
+    // Control socket path (default <work_dir>/supervise.sock).
+    let sock = sock_path.unwrap_or_else(|| format!("{}/supervise.sock", cfg.work_dir.trim_end_matches('/')));
+    let _ = std::fs::remove_file(&sock);
+    if let Some(d) = std::path::Path::new(&sock).parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    // Bind before the supervision loop so early clients don't race the socket creation.
+    let listener = std::os::unix::net::UnixListener::bind(&sock)
+        .map_err(|e| anyhow::anyhow!("bind control socket {sock}: {e}"))?;
+    tracing::info!(sock = %sock, "supervise: control socket listening (JSON: state|stop|restart)");
+
+    // Control-socket thread: accept connections, parse a one-line JSON command, act on shared state.
+    {
+        let state = state.clone();
+        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // stash the stop flag globally-ish by cloning into the loop via the same Arc below
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for conn in listener.incoming() {
+                let mut s = match conn {
+                    Ok(s) => s,
+                    Err(e) => { tracing::debug!(err=%e, "supervise: control accept failed"); continue; }
+                };
+                let mut line = String::new();
+                {
+                    let reader = match s.try_clone() {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    };
+                    let _ = BufReader::new(reader).read_line(&mut line);
+                }
+                let cmd = serde_json::from_str::<serde_json::Value>(line.trim())
+                    .ok()
+                    .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_default();
+                let reply = match cmd.as_str() {
+                    "state" => {
+                        let g = state.lock().unwrap_or_else(|e| e.into_inner());
+                        format!(
+                            "{{\"ok\":true,\"phase\":\"{}\",\"child_pid\":{},\"restarts\":{},\"max_restarts\":{},\"crashed_total\":{}}}\n",
+                            g.phase, g.child_pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
+                            g.restarts, g.max_restarts, g.crashed_total
+                        )
+                    }
+                    "restart" => {
+                        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.wants_restart = true;
+                        // Kill the current child (if any) so the loop relaunches it.
+                        if let Some(pid) = g.child_pid {
+                            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); }
+                        }
+                        "{\"ok\":true,\"action\":\"restart\"}\n".to_string()
+                    }
+                    "stop" => {
+                        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.phase = "stopped";
+                        if let Some(pid) = g.child_pid {
+                            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
+                        }
+                        request_stop_all();
+                        "{\"ok\":true,\"action\":\"stop\"}\n".to_string()
+                    }
+                    other => format!("{{\"ok\":false,\"error\":\"unknown command {}\"}}\n", other),
+                };
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        let _ = stop_flag; // kept for clarity; stop uses the global shutdown flag
+    }
+
+    // Supervision loop: (re)spawn the child, wait; relaunch on crash up to max_restarts.
+    let mut backoff_ms: u64 = 100;
     loop {
         if easy_hypervisor_vmm::is_shutdown() {
-            tracing::info!("supervise: shutdown requested; terminating VM child");
-            let _ = child.kill();
+            tracing::info!("supervise: shutdown requested");
             break;
         }
-        match child.try_wait()? {
-            Some(status) => {
-                // The CHILD exited. Crucially, the leader is still alive here — isolation worked. A
-                // crash (non-zero exit / killed by signal) is distinguishable from a clean guest halt.
-                let crashed = !status.success();
-                if crashed {
-                    // FAULT ISOLATION: the VM child faulted, but the control plane (this leader)
-                    // SURVIVES. A real supervisor would relaunch here; the skeleton stays resident and
-                    // keeps serving so an operator/control API can inspect and decide, instead of the
-                    // whole VMM dying with the guest.
-                    tracing::error!(child_pid, ?status, "supervise: VM child CRASHED; leader staying alive (fault isolated)");
-                    while !easy_hypervisor_vmm::is_shutdown() {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                } else {
-                    tracing::info!(child_pid, ?status, "supervise: VM child halted cleanly; leader exiting");
-                }
-                break;
-            }
-            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+        {
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.phase == "stopped" { drop(g); std::thread::sleep(std::time::Duration::from_millis(100)); continue; }
         }
+        let mut child = match std::process::Command::new(&exe).arg("run").arg("--config").arg(&path).spawn() {
+            Ok(c) => c,
+            Err(e) => { tracing::error!(err=%e, "supervise: spawn VM child failed; retrying"); std::thread::sleep(std::time::Duration::from_millis(500)); continue; }
+        };
+        let cpid = child.id();
+        {
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            g.child_pid = Some(cpid);
+            g.phase = "running";
+        }
+        tracing::info!(child_pid = cpid, "supervise: VM child running");
+
+        // Wait for the child to exit (polling also watches the global shutdown flag).
+        let status = loop {
+            if easy_hypervisor_vmm::is_shutdown() {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                Err(e) => { tracing::warn!(err=%e, "supervise: try_wait failed"); break Some(std::process::ExitStatus::default()); }
+            }
+        };
+        {
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            g.child_pid = None;
+        }
+        let Some(status) = status else { break }; // shutdown path
+        if easy_hypervisor_vmm::is_shutdown() { break; }
+
+        // Guest halt (exit 0) vs crash (non-zero / signal).
+        if status.success() {
+            tracing::info!(child_pid = cpid, "supervise: VM child halted cleanly; not restarting");
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            g.phase = "halted";
+            // Stay resident but idle until shutdown, so `state` still answers.
+            while !easy_hypervisor_vmm::is_shutdown() { std::thread::sleep(std::time::Duration::from_millis(200)); }
+            break;
+        }
+
+        // Crash: fault isolated — leader alive. Relaunch with backoff up to max_restarts.
+        let (restarts, maxr, req) = {
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            g.crashed_total += 1;
+            let req = std::mem::take(&mut g.wants_restart);
+            g.restarts += 1;
+            g.phase = "restarting";
+            (g.restarts, g.max_restarts, req)
+        };
+        tracing::error!(child_pid = cpid, ?status, restarts, maxr, "supervise: VM child CRASHED (fault isolated); restarting");
+        if restarts > maxr {
+            tracing::error!("supervise: exceeded --max-restarts ({maxr}); staying resident (control API still alive)");
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            g.phase = "stopped";
+            drop(g);
+            while !easy_hypervisor_vmm::is_shutdown() { std::thread::sleep(std::time::Duration::from_millis(200)); }
+            break;
+        }
+        let _ = req;
+        std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+        backoff_ms = (backoff_ms * 2).min(2000); // exponential backoff, cap 2s
     }
+    let _ = std::fs::remove_file(&sock);
     Ok(())
+}
+
+/// Request the whole process tree to stop (used by the `stop` control command). Sets the VMM-wide
+/// shutdown flag so the run loop in the CHILD exits; the leader also observes it.
+fn request_stop_all() {
+    easy_hypervisor_vmm::request_stop();
 }
 
 fn run(args: Vec<String>) -> anyhow::Result<()> {

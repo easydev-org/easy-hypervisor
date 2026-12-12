@@ -57,6 +57,7 @@ dependencies = [
  "anyhow",
  "easy-hypervisor-config",
  "easy-hypervisor-vmm",
+ "libc",
  "serde",
  "serde_json",
  "tracing",
