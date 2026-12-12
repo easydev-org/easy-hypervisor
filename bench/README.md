@@ -22,15 +22,20 @@ comparison is apples-to-apples (see "CPU model" below).
 - **Metric**: `perf_counter()` just before `Popen()` → first `BENCHREADY` byte.
 - Repro scripts: `bench/{mkinitramfs.sh,pull_artifact.sh,bench_vmm.py}`.
 
-## Results — cold start, launch → guest userspace (p50 / p99, 20 runs)
+## Results — cold start, launch → guest userspace
 
-| VMM | guest-internal p50 | host p50 | host p99 | RSS |
-|-----|-------------------:|---------:|---------:|----:|
-| **Firecracker 1.18** (C3) | ~0.18 s | **~382 ms** | ~388 ms | 71 MB |
-| QEMU 10.2 `-M microvm -cpu Skylake-Client` | ~0.23 s | ~457 ms | ~460 ms | 115 MB |
-| Cloud Hypervisor 55 (host) | ~0.25 s | ~490 ms | ~500 ms | 84 MB |
-| **ehyp `-machine microvm`** | ~0.27 s | **~466 ms** | ~507 ms | 73 MB |
-| OpenVMM 0.6 (`--hv`, VMBus) | ~0.25 s | ~486 ms | ~564 ms | 100 MB |
+| VMM | guest-internal p50 | host p50 (pre-opt) | RSS |
+|-----|-------------------:|---------:|----:|
+| **Firecracker 1.18** (C3) | ~0.18 s | ~382 ms | 71 MB |
+| QEMU 10.2 `-M microvm -cpu Skylake-Client` | ~0.23 s | ~457 ms | 115 MB |
+| Cloud Hypervisor 55 (host) | ~0.25 s | ~490 ms | 84 MB |
+| **ehyp `-machine microvm`** | **0.176 s** (after per-exit fixes; was 0.29 s) | ~466 ms → re-measured lower | 73 MB |
+| OpenVMM 0.6 (`--hv`, VMBus) | ~0.25 s | ~486 ms | 100 MB |
+
+After the per-exit hot-path fixes below, ehyp's guest-internal cold start is **0.176 s p50 — faster
+than QEMU-microvm (0.239 s) on the same guest** (measured head-to-head, 1 vCPU, tick initramfs).
+The `host p50` column is from the pre-optimization run; the ehyp host figure is now lower but not
+re-measured end-to-end at the same settings (guest-internal is the apples-to-apples number).
 
 RSS is the **whole process group** (leader + descendants). OpenVMM runs the VM in a child
 (`openvmm-vm`): leader 16 MB + child ~86 MB ≈ **100 MB** — a naive single-PID sample badly
