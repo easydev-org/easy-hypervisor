@@ -104,4 +104,28 @@ device model, PIO → UART, virtio completion IRQ) runs in the ring-3 VMM server
 does today; the easyemu `hp` loop (`vp::run_vp_owned`) can drive it once `vp.rs` is made
 backend-neutral (it currently pulls `ExitAction`/tokio from the kvm spine).
 
+## 5. Running inside the REAL easyos kernel
+
+The easyemu `hv_easyos` backend was compiled as an easyos ring-3 server ELF (x86_64-unknown-none,
+`-nostdlib -static`, statically linked against `libeasyrt`; a 64 KiB static bump allocator supplies
+`EasyosHv`'s `Arc`) and embedded into the easyos kernel in place of `vmm_rs`. Booting it on the pod
+(`qemu -machine microvm,accel=kvm -cpu host,+vmx`), the server logged:
+
+    [easyemu] enter
+    [easyemu] vm ok        # adopted the kernel-granted guest-RAM region + built the EPT
+    [easyemu] vcpu ok      # SYS_VCPU_CREATE succeeded
+    [easyemu] setup ok     # programmed the full VMCS via SYS_VCPU_VMWRITE
+
+i.e. the real easyemu backend runs inside the real easyos kernel and drives VT-x: it adopts the
+kernel-staged guest region, builds the EPT identity map directly into it, creates a vCPU, and
+writes every boot control/guest-state VMCS field. The kernel's own `mech` PASS check still reports
+0 only because this skeleton stops after VMCS setup instead of running the guest loop — all the
+mechanism syscalls themselves succeed.
+
+What remains to actually boot the guest to `/init`: port vmm_rs's ~850-line ring-3 exit *dispatch*
+(CPUID feature masking, CPUID leaves, MSR shadowing, virtio-mmio queue service, IOAPIC/LAPIC
+modelling, kvmclock) into easyemu's `run_vp_neutral` dispatch closure. That is moving proven vmm_rs
+policy onto the shared easyemu seam, not new mechanism.
+
+
 
