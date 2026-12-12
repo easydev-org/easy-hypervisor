@@ -183,3 +183,26 @@ the guest run but the server loses control; the reason-52 timer storm makes each
 
 Net: decompression, relocation and TSC are proven correct. The remaining blocker for a Linux banner is
 an early-boot wait for unmodeled hardware/SMP, not a virtualization-timing or load-address bug.
+
+## 12. The early "hang" is actually an early KERNEL PANIC (before console_init)
+
+Unwound the guest stack at the 0xffffffff827354c7 __ndelay loop. The frame above __ndelay is
+0xffffffff81214ae3, which is inside the kernel's `panic()` tail:
+    ... printk("---[ end Kernel panic - not syncing: %s ]---\n", panic_message)
+    ... if panic_timeout: printk("Rebooting in %d seconds..\n")
+    loop: __ndelay(0x418958 ns) x100 ; `restart` countdown
+(the rodata at 0xffffffff82ee14b0 = "---[ end Kernel panic - not syncing: %s ]---", and
+ 0xffffffff82fd460c = "Rebooting in %d seconds..\n"). So the kernel did NOT hang: it PANICKED very
+early (before console_init, so no banner / no serial PIO was emitted), printed the panic to the
+(pre-console) log, and is now spinning in the panic "reboot in N seconds" delay loop.
+
+This unifies all three Linux observations (bzImage decompress OK then loop, direct-vmlinux native_halt)
+as "early panic" and is the same class as the FreeBSD PVH early-MMIO fault: an exhaustive early-boot
+failure that needs the actual panic reason string to fix.
+
+Next: recover the panic reason. The message buffer address the panic printk uses (0xffffffff844b5c60)
+did not read back as text through the guest page walk (all zero), likely because that BSS page is not
+the message store or is unmapped in the walk. Getting the reason requires either (a) an early console
+that we can capture (e.g. make the guest write the panic via 0x3f8 early_printk - i.e. add
+`earlyprintk=serial,ttyS0,115200` to the cmdline and ensure early serial works), or (b) locating
+`__log_buf`/`panic_message` precisely from a symbol map.
