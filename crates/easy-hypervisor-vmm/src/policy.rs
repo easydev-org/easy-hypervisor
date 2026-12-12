@@ -69,6 +69,8 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         b &= !(1 << 7);  // SMEP
         b &= !(1 << 20); // SMAP
         c &= !(1 << 22); // PKE (leaf7 ECX[22])
+        c &= !(1 << 2);  // UMIP: userspace SGDT/SIDT/SLDT/STR/SMSW fault with UMIP; libc/busybox may
+                         // execute them -> #GP -> (handler) -> double fault when init starts.
     }
     // Extended topology leaves: "not present" so detect_extended_topology terminates.
     if leaf == 0xb || leaf == 0x1f || leaf == 0x21 {
