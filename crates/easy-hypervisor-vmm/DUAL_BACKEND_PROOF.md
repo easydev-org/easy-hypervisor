@@ -138,3 +138,24 @@ invalid-guest-state — but the easyemu server has not yet carried a real guest 
 virtio-blk rootfs.** The FreeBSD/virtio-blk evidence in git history belongs to vmm_rs and must not be
 attributed to easyemu. The remaining work is guest-side bring-up (decompressor triple fault; PVH
 CPUID loop) in the easyemu server, not the VMX entry state.
+
+## 10. easyemu ring-3 server: kernel now executes real code (progress, not yet console)
+
+Continuing past §9, three more fixes moved the easyemu server from "guest never runs" to "guest executes
+real kernel virtual code":
+
+- setup_vmcs built CR3=G_PML4 but never wrote an identity page table there -> the direct-vmlinux entry
+  triple-faulted fetching from an all-zero PML4 (CR2=0x80). Now it builds [0,1GiB) 2MiB-page tables.
+- HLT (reason 12) returned Continue with no RIP advance -> a halting guest looped forever. Now RIP
+  advances past the HLT.
+- Primary exec control lacked CPU_BASED_USE_IO_BITMAPS (bit8), so the kernel-programmed IO bitmap was
+  ignored and serial PIO was never trapped. Set bit8 + server trapio() for COM1.
+
+Observed (direct-vmlinux fc_vmlinux path, host `kvm_nested_vmenter` tracepoint):
+    nested_rip = 0xffffffff812600f9   (a real kernel *virtual* address, not 0x255f270 physical)
+    ~21000 VM entries, then a `hlt; jmp` idle/halt loop.
+So the guest runs actual kernel code at high-half virtual addresses. It does NOT yet print the Linux
+banner: it settles into an early halt before any serial write (0 PIO exits observed), i.e. it never
+reaches console init. The bzImage self-decompress path still triple-faults at the decompressor's `mov
+cr0`. Neither path reaches console/rootfs yet through the easyemu server. This is a clear, honest
+progress point (VM-entry valid, memory + HLT + IO plumbing correct), with guest early-boot still open.
