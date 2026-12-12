@@ -123,8 +123,8 @@ impl ExitCtx for XCtx<'_> {
                 let mut b = [0u8; 8];
                 for i in 0..size.min(8) as usize { b[i] = (val >> (i * 8)) as u8; }
                 blk.write(off, &b[..size as usize]);
-                // A QUEUE_NOTIFY (0x050) triggers servicing against the disk region.
-                if off == 0x050 {
+                // Service after any write in the virtio window (see service_mmio for why).
+                if off < 0x200 {
                     let disk = unsafe {
                         core::slice::from_raw_parts(self.disk_va as *const u8, self.disk_len as usize)
                     };
@@ -363,6 +363,15 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     ARMED = true;
                 } }
             }
+        }
+        // Poll the virtio-blk queue each iteration: FreeBSD's vtblk_poll_request polls the used ring
+        // and may never issue a QUEUE_NOTIFY MMIO write, so relying on the notify path alone would
+        // leave its request unserviced (root-mount read hangs). service() is a cheap no-op when the
+        // avail ring has no new descriptors.
+        {
+            let disk = unsafe { core::slice::from_raw_parts(disk_va as *const u8, disk_len as usize) };
+            let view = RegionMem { base: region_va, len: region_len };
+            unsafe { (*blk).service(&view, disk); }
         }
         let raw = vcpu.sys_mut().vcpu_run(slot);
         if n < 12 { libeasyrt::log(0xDB00u64 | ((raw & 0xffff) << 16)); }
@@ -912,7 +921,11 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
         let mut b = [0u8; 8];
         for i in 0..size { b[i] = (v >> (i * 8)) as u8; }
         blk.write(off, &b[..size]);
-        if off == 0x050 {
+        // Service the queue after ANY virtio-mmio write (not only when the offset decodes to
+        // QUEUE_NOTIFY 0x50): FreeBSD's notify write may use an instruction form whose offset we don't
+        // decode to 0x50, in which case the request would never be serviced and its vtblk_poll would
+        // hang. service() is a cheap no-op when the avail ring has no new descriptors.
+        if off < 0x200 {
             let disk = unsafe { core::slice::from_raw_parts(c.disk_va as *const u8, c.disk_len as usize) };
             let view = RegionMem { base: c.region_va, len: c.region_len };
             blk.service(&view, disk);
