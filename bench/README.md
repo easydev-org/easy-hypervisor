@@ -95,13 +95,13 @@ change re-verified with the 7-OS sweep (all disks md5 unchanged, all guests CONN
 
 | vCPUs | ehyp | qemu | firecracker |
 |------:|-----:|-----:|------------:|
-| 1 | **350** | 416 | 333 |
-| 2 | **329** | 399 | 308 |
-| 4 | 362 | 383 | 292 |
-| 8 | **435** | 393 | 300 |
+| 1 | **337** | 426 | 333 |
+| 2 | **334** | 395 | 308 |
+| 4 | **362** | 388 | 292 |
+| 8 | 442 | **394** | 300 |
 
-(median of 6, measured with the DSDT-fix build.) ehyp is **faster than qemu at 1–2 vCPUs**
-and level at 4; it **trails qemu at 8 vCPU** (435 vs 393)
+(median of 6, measured with the DSDT-fix build on a quiet host, loadavg ≈3.) ehyp is **faster than
+qemu at 1–4 vCPUs**; it **trails qemu only at 8 vCPU** (442 vs 394)
 — the remaining scaling gap. (Earlier this table read 422/360/434/467 for ehyp; the per-exit fixes
 brought 1-vCPU to 352 and 4-vCPU to 356.) Firecracker stays ahead across the board (its 8-vCPU
 cold-start ≈ 1-vCPU — near-zero per-vCPU bring-up cost).
@@ -159,8 +159,30 @@ both), there are no HLT exits, no MSR/PV-IPI explosion, APIC mode (xapic/x2apic)
 
 So the 8-vCPU end-to-end wall being ≈45 ms higher is the cost of ehyp driving the guest's SMP init
 **in parallel** (higher CPU density, faster guest boot) on a host where qemu serializes it — not a
-defect to "fix". The residual is host-side scheduling of concurrently-executing vCPUs, bounded to
-the boot window, and absent at 1–2 vCPU (where the two are equal at 0.37/0.39 s CPU).
+defect to "fix" and, as the next section shows, not host scheduling/affinity contention either. The
+residual is parked-vCPU wake latency during SMP idle, bounded to the boot window, and absent at
+1–4 vCPU (where ehyp is now faster than qemu).
+
+#### vCPU pinning / affinity was tested — it does not close the 8-vCPU gap (and hurts)
+
+The remaining hypothesis — that the ~45 ms at 8 vCPU is host **scheduler contention** among the 8
+vCPU threads + helper threads on a shared cgroup — was tested directly by adding opt-in
+`sched_setaffinity` pinning (`EASYEMU_PIN_VCPU=1`: vCPU i → CPU i). Result on a quiet host (8 runs
+each, interleaved):
+
+| | min | median |
+|---|---:|---:|
+| no pin | 441 ms | 443 ms |
+| pin vCPU i → CPU i | 570 ms | 716 ms |
+
+Pinning made it **much worse** (the pod's cpuset is 0–127 with an 8-CPU *quota*, so pinning to a
+narrow 0..7 core set fights the other tenants; the scheduler's free placement is better). Per-thread
+sampling also shows **no contention to relieve**: during the boot window only the 8 vCPU threads run
+(96 %, 47 %, 40 %, 30 %, 27 %, 20 %, 13 %, 7 % of a core), total ≈2.8 cores of an 8-core quota, and the
+`easyemu-reactor`/helper threads are **idle (0 % CPU)**. So the 8-vCPU wall delta is **not** vCPU
+scheduling/affinity or helper-thread starvation; it is the parked-vCPU wake latency during SMP idle,
+bounded to boot and absent at 1–4 vCPU (where ehyp is now faster than qemu). Pinning was reverted
+(it is not a win).
 
 ### I/O-contention stress — corrected finding
 
