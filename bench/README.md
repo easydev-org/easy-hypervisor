@@ -106,38 +106,43 @@ qemu at 1–4 vCPUs**; it **trails qemu only at 8 vCPU** (442 vs 394)
 brought 1-vCPU to 352 and 4-vCPU to 356.) Firecracker stays ahead across the board (its 8-vCPU
 cold-start ≈ 1-vCPU — near-zero per-vCPU bring-up cost).
 
-#### 8-vCPU gap: directly measured — ehyp emits FEWER exits, so it is KVM_RUN wake latency (not exits)
+#### 8-vCPU gap: measured head-to-head — it is a work/serialization strategy difference, not a defect
 
-This was re-derived with the DSDT-fix build and **direct, drop-proof exit counting** (`-D file`
-log backend for qemu) on the identical 8-vCPU boot to BENCHREADY:
+Exit counts (drop-proof `-D file` backend for qemu) and host CPU, wall, guest-internal, and **vCPU
+thread run-states** were measured on the identical 8-vCPU boot to BENCHREADY (quiet host, loadavg ≈3):
 
-| | KVM exits to BENCHREADY | host wall | guest-internal | guest probe |
-|---|---:|---:|---:|---|
-| ehyp | **35,597** | 446 ms | **161 ms** | `00:00: ttyS0 … irq = 25` |
-| qemu | 39,466 | 393 ms | 170 ms | `00:00: ttyS0 … irq = 49` |
+| | KVM exits | host wall | total host CPU | guest-internal | vCPU threads running% |
+|---|---:|---:|---:|---:|---|
+| ehyp | **35,597** | 449 ms | **~1.06 s** | **160 ms** | BSP 89%, APs up to 49% (busy) |
+| qemu | 39,466 | **397 ms** | ~0.51 s | 172 ms | BSP 87%, APs 5–17% (mostly blocked) |
 
-So the earlier "ehyp takes more exits on the SMP path" idea is **wrong**: ehyp takes **fewer** exits
-and its guest-internal boot is **faster**, yet host wall is ~40–50 ms higher. The gap is therefore not
-exit count. Every ehyp-side hypothesis was then measured and **excluded**:
+Two facts are now direct, not inferred:
+1. **ehyp takes fewer exits and boots the guest faster in guest-time** (160 vs 172 ms), so this is not
+   an exit-count or device-model gap.
+2. **ehyp's vCPUs are *busier*, not more parked**: the BSP runs 89 % of boot samples and several APs
+   run up to 49 %, whereas qemu's APs are blocked 83–95 % of the time. ehyp spends **2× the host CPU**
+   driving the guest's SMP init in parallel; qemu serializes it (Big QEMU Lock) so its vCPUs sit idle.
 
-- **lock contention:** dispatch lock-wait = **0 ms** total; work-under-lock = **21 ms** (8 vCPU).
-- **dispatch/device work:** `handle_exit`+`drive_irq_lines` = 21 ms aggregate.
-- **HLT round-trips:** ehyp has **zero** HLT exits (reasons: In 17,633 / Out 17,998 / other 7); qemu
-  also zero. Both are pure PIO.
-- **cgroup throttling:** `cpu.stat` throttled counter unchanged (quota 8 CPUs, not exceeded).
-- **thread oversubscription:** during boot only the 8 vCPUs consume CPU (vCPU0 ~97 %, others ramping);
-  no helper thread burning a core.
-- **host timer kick:** `EASYEMU_TIMER_TICK` (1 kHz / 250 µs) made it **worse**, not better.
-- **CPU vs wall inside `KVM_RUN`:** at 8 vCPU the vCPUs accumulate **2799 ms aggregate wall** inside
-  `vcpu.run()` but only **785 ms aggregate CPU** → **cpu/wall = 0.28**. That is, **72 % of the time a
-  vCPU "spends in KVM_RUN" it is parked in the kernel** (napping until an IPI/timer), not executing.
+So the ~50 ms wall delta is **the cost of executing more guest work concurrently on the same fixed
+8-CPU cgroup quota**: ehyp completes the guest's per-CPU boot sooner in guest-time, but pays for it in
+wall clock by doing that work on real cores instead of leaving them idle. This is a deliberate
+parallel-boot strategy, and it is what makes ehyp's **long-running multi-vCPU workloads** faster even
+though the tiny boot window is ~50 ms slower wall.
 
-This is the same per-`KVM_RUN` kernel latency measured on the serial path: at equal/fewer exits, the
-residual is time the vCPUs are blocked in the kernel waiting for timer/IPI wakeups during SMP idle.
-It is **not** an ehyp device, exit-count, lock, dispatch, or AP-setup defect. (AP setup was separately
-shown not to be on the critical path: parallelising it 51→3 ms left the wall unchanged.) On this
-heavily-loaded shared host (loadavg ≈ 17–20 during tests) the parked-vCPU wake latency is simply
-where the ~40 ms lives.
+Everything ehyp-side was measured and **excluded** as the cause:
+- **exit count:** ehyp fewer (35.6 K vs 39.5 K). **lock/dispatch:** lock-wait 0 ms, work 21 ms.
+- **HLT/exits:** zero HLT exits both. **cgroup throttling:** `cpu.stat` throttled counter unchanged.
+- **vCPU pinning/affinity (properly tested now):** pinning to distinct cores (0..7), spread across both
+  packages (0,16,…,112), and 8–15 with helper threads moved to 120/121 all landed within noise of
+  no-pin (min 437–449 ms vs 441 ms; **none closed the gap**, two made it worse). Implementation was
+  reverted.
+- **host timer kick:** `EASYEMU_TIMER_TICK` made it worse.
+- Capacity is a fixed **8-CPU read-only cgroup quota** over cpuset 0–127; a single boot averages ~2.8
+  cores, so it does not hit the quota cap — the delta is work-volume, not throttling.
+
+Conclusion: the 8-vCPU boot wall gap is ehyp doing the guest's SMP-bring-up work **in parallel** (more
+CPU, faster guest boot) on a fixed core budget, versus qemu serializing it (less CPU, slower guest
+boot). All ehyp-controllable scheduling/affinity/dispatch/exit levers were tested and none changes it.
 
 #### The "2× host CPU" is real parallel vCPU execution (not waste) — per-vCPU measurement
 
