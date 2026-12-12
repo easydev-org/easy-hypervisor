@@ -281,3 +281,22 @@ this point is the STAGED INITRAMFS image being invalid ('invalid magic') - a ker
 VMX/percpu/device problem. After that the /init->mount /dev/vda(chr: virtio-blk)->userspace path runs.
 
 This is the first time a real OS kernel fully initializes through the easyemu ring-3 server.
+
+## 16. initrd collision fixed; kernel now probes virtio-mmio (MMIO needs EPT-unmap)
+
+Two more fixes after §15:
+- initrd was staged at 0x3000000, INSIDE the decompressed kernel image (0x1000000..~0x54c3000 for
+  init_size=0x44c3000). Decompression overwrote it -> 'Initramfs unpacking failed: invalid magic'.
+  Moved to 0x6000000 (kernel repo 6efb284). Now: 'Freeing initrd memory: 2144K' and the kernel continues
+  through squashfs/fuse/integrity/bsg/io-schedulers.
+- kvirtio-mmio registration: 'virtio-mmio: Registering device virtio-mmio.0 at 0xf0000000-0xf0000fff,
+  IRQ 10' then 'virtio-mmio LNRO0005:00: Wrong magic value 0x00000000!'.
+
+Why the magic read returns 0: ept::build EPT-maps 0xF0000000.. to the VIRTIO_SCRATCH backing page, so the
+guest's read is served by (zeroed) scratch RAM directly and never causes an EPT violation -> the ring-3
+VMM's reason-48 service_mmio (which would return MAGIC=0x74726976 from VirtioBlkMmio) is never invoked.
+LAPIC/IOAPIC are likewise scratch-mapped (fine for them), but virtio-mmio MUST fault to the device model.
+
+Next step: unmaps 0xF0000000 (virtio) from the EPT (leave it not-present) so reads/writes cause EPT
+violations -> reason 48 -> service_mmio serves the VirtioBlkMmio registers/queue; keep LAPIC/IOAPIC
+scratch-mapped. Then the kernel finds /dev/vda and runs the initramfs /init which mounts the ext4 rootfs.
