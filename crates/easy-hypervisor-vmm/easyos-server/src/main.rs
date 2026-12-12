@@ -208,19 +208,18 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         // --- LAPIC timer + long-mode reconcile (PVH), before each entry ---
         {
             let sys = vcpu.sys_mut();
-            // Long-mode reconcile: when the guest transitions 32->64 (CR0.PG && EFER.LME), the VMCS
-            // entry control must have IA-32e (bit 9) and EFER.LMA (bit 10) set, else VM-entry fails.
+            // EFER.LMA and entry IA-32e must equal (CR0.PG && EFER.LME) at VM-entry (SDM 26.3.1.4).
+            // The guest's WRMSR(EFER) masks out LMA (hardware-managed), and CR0 is guest-owned, so we
+            // derive both consistently here each entry. This is the one piece hardware does not do for
+            // us in a VMCS. (Deriving from live PG/LME avoids the invalid LMA=1/PG=0 state.)
             let cr0 = sys.vmread(slot, 0x6800);
             let efer = sys.vmread(slot, 0x2806);
             let want64 = (cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0;
             let entc = sys.vmread(slot, 0x4012u32);
-            if want64 {
-                if entc & (1u64 << 9) == 0 { sys.vmwrite(slot, 0x4012u32, entc | (1u64 << 9)); }
-                if efer & (1u64 << 10) == 0 { sys.vmwrite(slot, 0x2806, efer | (1u64 << 10)); }
-            } else {
-                if entc & (1u64 << 9) != 0 { sys.vmwrite(slot, 0x4012u32, entc & !(1u64 << 9)); }
-                if efer & (1u64 << 10) != 0 { sys.vmwrite(slot, 0x2806, efer & !(1u64 << 10)); }
-            }
+            let efer_now = if want64 { efer | (1u64 << 10) } else { efer & !(1u64 << 10) };
+            if efer_now != efer { sys.vmwrite(slot, 0x2806, efer_now); }
+            let ent_now = if want64 { entc | (1u64 << 9) } else { entc & !(1u64 << 9) };
+            if ent_now != entc { sys.vmwrite(slot, 0x4012u32, ent_now); }
             // LAPIC backing page inside the region.
             let lb = region_va + EptScratch::LAPIC;
             let rd = |o: u64| -> u32 { unsafe { core::ptr::read_volatile((lb + o) as *const u32) } };
@@ -497,7 +496,8 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // (EFER → 0x2806, FS_BASE → 0x680e, GS_BASE → 0x6810), otherwise a later VM-entry has an
             // inconsistent EFER (e.g. guest set LME but VMCS EFER=0) → VM-instruction-error 7.
             match *index {
-                0xc000_0080 => vcpu.sys_mut().vmwrite(slot, 0x2806, *data), // EFER
+                0xc000_0080 => { // EFER: LMA (bit10) is hardware-managed (= PG&&LME); never take it from the guest write.
+                    let efer = (*data & !(1u64 << 10)) | 0; vcpu.sys_mut().vmwrite(slot, 0x2806, efer); }
                 0xc000_0100 => vcpu.sys_mut().vmwrite(slot, 0x680e, *data), // FS_BASE
                 0xc000_0101 => vcpu.sys_mut().vmwrite(slot, 0x6810, *data), // GS_BASE
                 0xc000_0102 => { let _ = data; } // KERNEL_GS_BASE: shadow (kernel owns)
