@@ -461,6 +461,17 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             continue;
         }
         if r16 == 12 && n < 64 { libeasyrt::log(0xDE02 | (12u64 << 16)); }
+        if r16 == 12 {
+            // HLT: the guest is idle-waiting. The shared dispatch returns Continue but does not advance
+            // RIP, so a guest that HLTs without a pending timer IRQ would re-enter the same HLT forever
+            // (observed: 21k identical entries at the kernel's halt). Advance RIP past the HLT (1 byte)
+            // so it makes progress; if a real interrupt is pending it will still be delivered first.
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
+            n += 1;
+            if n >= 4_000_000 { break; }
+            continue;
+        }
 
         // MMIO (EPT violation) exits: service the virtio-mmio/IOAPIC/LAPIC backing, advance RIP.
         if r16 == 48 {
@@ -673,6 +684,12 @@ pub extern "C" fn _start() -> ! {
     let region_len = 256u64 * 1024 * 1024;
     let pvh_mode = unsafe { core::ptr::read_volatile((rva + 0x1008) as *const u8) } == 1;
     let elf_entry = unsafe { core::ptr::read_volatile((rva + 0x1000) as *const u64) };
+    { let p4 = unsafe { core::ptr::read_volatile((rva + 0x4000) as *const u64) }; let p5 = unsafe { core::ptr::read_volatile((rva + 0x5000) as *const u64) }; let p6 = unsafe { core::ptr::read_volatile((rva + 0x6000) as *const u64) };
+      libeasyrt::log(0xE020u64 | ((p4 & 0xffff) << 16)); libeasyrt::log(0xE021u64 | ((p5 & 0xffff) << 16)); libeasyrt::log(0xE022u64 | ((p6 & 0xffff) << 16)); }
+    libeasyrt::log(0xE010u64 | ((elf_entry & 0xffff) << 16));
+    libeasyrt::log(0xE011u64 | (((elf_entry >> 16) & 0xffff) << 16));
+    libeasyrt::log(0xE012u64 | (((elf_entry >> 32) & 0xffff) << 16));
+    libeasyrt::log(0xE013u64 | ((pvh_mode as u64) << 16));
     let setup = if pvh_mode {
         vcpu.setup_vmcs_pvh().map(|_| ())
     } else if elf_entry != 0 {

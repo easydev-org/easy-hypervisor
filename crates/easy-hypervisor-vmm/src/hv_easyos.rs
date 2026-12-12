@@ -572,6 +572,24 @@ impl EasyosVcpu {
         self.sys.vmwrite(s, GUEST_CR4, (1 << 5) | (1 << 13));
         self.sys.vmwrite(s, CTL_CR4_MASK, 1 << 13);
         self.sys.vmwrite(s, 0x6006, 0);
+        // Build an identity page table [0,1GiB) with 2MiB pages at G_PML4 so the guest can run with
+        // CR0.PG=1 and CR3=G_PML4. Without this the PML4 is all-zero and the very first fetch after
+        // enabling paging faults (this is what triple-faulted the direct-vmlinux entry at 0x255f270:
+        // CR2=0x80 into an unmapped low page). Mirrors setup_vmcs_linux's tables.
+        unsafe {
+            let va = self.region_va;
+            if va != 0 {
+            let wr = |gpa: u64, val: u64| core::ptr::write_volatile((va + gpa) as *mut u64, val);
+            const PML4: u64 = crate::hv_easyos::vmcs::G_PML4; // 0x4000
+            const PDPTE: u64 = 0x5000;
+            const PDE: u64 = 0x6000;
+            wr(PML4, PDPTE | 0x03);
+            wr(PDPTE, PDE | 0x03);
+            for i in 0..512u64 {
+                wr(PDE + i * 8, (i << 21) | 0x83); // 2 MiB pages, present|rw|ps
+            }
+            }
+        }
         // CR3 = guest PML4 GPA (EPT translates it).
         self.sys.vmwrite(s, GUEST_CR3, crate::hv_easyos::vmcs::G_PML4);
         self.sys.vmwrite(s, 0x4004, 0); // exception bitmap
