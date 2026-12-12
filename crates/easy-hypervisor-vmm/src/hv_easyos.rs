@@ -1126,7 +1126,11 @@ pub mod ept {
         };
         map_page(&mut wr, mmio_pt_l, LAPIC_BASE, LAPIC_SCRATCH);
         map_page(&mut wr, mmio_pt_i, IOAPIC_BASE, IOAPIC_SCRATCH);
-        map_page(&mut wr, mmio_pt_v, VIRTIO_BASE, VIRTIO_SCRATCH);
+        // Do NOT EPT-map the virtio-mmio page (0xF0000000): leaving its PDE not-present makes every
+        // guest access cause an EPT violation -> VM-exit reason 48 -> the ring-3 VMM's service_mmio
+        // serves the VirtioBlkMmio registers/queue (MAGIC 0x74726976, etc.). If it were scratch-mapped
+        // the guest would read zeroed scratch RAM directly and see 'Wrong magic value 0x0'.
+        let _ = (mmio_pt_v, VIRTIO_SCRATCH);
     }
 }
 
@@ -1535,7 +1539,18 @@ mod tests {
         assert_eq!(rd(0xFEE0_0000), base + ept::LAPIC_SCRATCH, "LAPIC MMIO backed by scratch");
         assert_eq!(rd(0xFEE0_0F00), base + ept::LAPIC_SCRATCH, "LAPIC range 2MiB backed");
         assert_eq!(rd(0xFEC0_0000), base + ept::IOAPIC_SCRATCH, "IOAPIC MMIO backed by scratch");
-        assert_eq!(rd(0xF000_0000), base + ept::VIRTIO_SCRATCH, "virtio MMIO backed by scratch");
+        // virtio-mmio (0xF0000000) is intentionally NOT mapped: its PDE must be not-present so guest
+        // MMIO traps to the VMM (reason 48) and the device model serves it.
+        {
+            let pdpti = (0xF000_0000u64 >> 30) & 0x1ff;
+            let pdi = (0xF000_0000u64 >> 21) & 0x1ff;
+            let pml4e = buf[&(ept::PML4_OFF)];
+            let pdpt = pml4e & 0x000f_ffff_ffff_f000;
+            let pdpte = buf[&(pdpt - base + pdpti * 8)];
+            let pdp = pdpte & 0x000f_ffff_ffff_f000;
+            let pde = *buf.get(&(pdp - base + pdi * 8)).unwrap_or(&0);
+            assert_eq!(pde & 1, 0, "virtio 0xF0000000 PDE must be not-present (MMIO traps to VMM)");
+        }
         // Low RAM still identity: GPA 0x200000 -> base+0x200000
         assert_eq!(rd(0x20_0000), base + 0x20_0000, "RAM identity");
         let _ = rwx;
