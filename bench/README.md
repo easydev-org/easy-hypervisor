@@ -66,7 +66,7 @@ Measured (20 runs each, clean pod):
 freebsd/linux/netbsd/openbsd/dragonfly/illumos all `uname -a` CONNECTED, solaris boots to
 `console login:`, **all disks md5 UNCHANGED_OK** — zero behavioural change.
 
-## Multi-vCPU scaling (and the one real killer)
+## Multi-vCPU scaling
 
 ### Cold start vs vCPU count (ms, host wall, 512 MiB)
 
@@ -74,34 +74,43 @@ freebsd/linux/netbsd/openbsd/dragonfly/illumos all `uname -a` CONNECTED, solaris
 |------:|-----:|-----:|------------:|
 | 1 | 422 | 440 | 327 |
 | 2 | 360 | 383 | 356 |
-| 4 | **434** | 378 | 294 |
-| 8 | **467** | 394 | 295 |
+| 4 | 434 | 378 | 294 |
+| 8 | 467 | 394 | 295 |
 
-Cold start is fine up to 2 vCPUs; at 4–8 ehyp starts to trail (the kernel does per-CPU init in
-parallel, so all VMMs get *faster* with more cores — except ehyp stops improving, a first hint of
-contention).
+Cold start is fine up to 2 vCPUs; from 4 onward ehyp trails qemu/FC (they keep getting faster with
+more cores because the kernel parallelizes per-CPU init; ehyp plateaus — extra vCPU-per-exit overhead).
 
-### I/O-contention stress — the real problem
+### I/O-contention stress — corrected finding
 
-An initramfs that spawns `ncpu` workers all writing to COM1 concurrently (one PIO exit per byte)
-through the shared device model. Metric: wall time to drain the flood.
+Two different floods were run. They look similar but behave very differently, and the first one was
+a **methodology trap**:
+
+**`cat /payload > /dev/console` (guest tty path).** With ≥2 concurrent writers this hangs (guest
+vCPUs park in HLT). But this is a **guest-tty / console-line-discipline behaviour, NOT ehyp's device
+model**: writing `/dev/console` or `/dev/ttyS0` from a userspace process in this initramfs produces
+**no UART output at all** (verified: only `/dev/kmsg` writes reach the serial log), and `nohlt` makes
+the hang vanish. Since the writes never even reach our UART, this measures nothing about ehyp. A
+red herring.
+
+**`/dev/kmsg` flood (real printk → 8250 → UART PIO).** This actually drives the serial PIO path.
+Measured wall time to drain a fixed per-CPU workload:
 
 | vCPUs | ehyp | qemu | firecracker |
 |------:|-----:|-----:|------------:|
-| 1 | 26 ms | 316 ms | 241 ms |
-| 2 | 26 ms | 413 ms | 318 ms |
-| 4 | **>40 s (hangs)** | 1.65 s | 1.18 s |
+| 1 | 1600 ms | 960 ms | 734 ms |
+| 4 | 1024 ms | 832 ms | 663 ms |
+| 8 | 1035 ms | — | — |
 
-**This is a genuine architectural defect, not noise.** With ≥4 vCPUs doing sustained PIO, ehyp's
-throughput collapses by ~30× and the run effectively livelocks (the serial flood stops advancing),
-while qemu and Firecracker just slow down gracefully. Root cause: **every vCPU takes the single
-`Mutex<Devices>` twice per exit** (once to service the exit, once to drive IRQ lines) — and
-`std::sync::Mutex` is unfair, so under sustained 4-way contention the vCPUs convoy/starve each other.
-Single-vCPU guests (all 7 OS we test) never hit it, which is why it went unnoticed.
+Corrected conclusion: **ehyp scales fine with vCPUs (no collapse) but is ~1.5–1.7× slower than
+qemu/FC on a serial-heavy workload.** Per-exit profile (350 K exits, 1 vCPU): lock ≈ 9 ms, `handle_exit`
+≈ 194 ms, `drive_irq_lines` ≈ 41 ms, and the remaining ~1.35 s is **KVM_RUN round-trip cost** — the
+guest emits ~2 PIO exits per character (LSR read + THR write) and each is a full VM exit. Buffering
+the serial sink did not help (cost is the exits, not the file syscall); wiring GSI4 through an irqfd
+regressed the 4-vCPU case. So the serial gap is **exit-rate bound and mostly inherent**; the one safe
+win was merging the per-exit double `Devices` lock into one (kept).
 
-Fix (planned, larger refactor): split the device lock — a dedicated `Arc<Mutex<Uart>>`/serial sink
-locked on its own for the COM1 hot path, separate locks for virtio/fw_cfg/etc., and drive IRQ lines
-from one designated thread rather than every vCPU. Validate against an SMP guest.
+The earlier "≥4 vCPUs → 30× collapse / livelock" claim was wrong and is retracted: it was the guest
+tty path, not ehyp.
 
 ## Snapshot restore (memory snapshot → guest live again)
 

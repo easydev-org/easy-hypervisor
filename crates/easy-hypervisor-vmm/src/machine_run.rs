@@ -731,21 +731,15 @@ impl MicroVm {
             },
             // dispatch: neutral device service + bottom-of-loop IRQ drive.
             |ex| {
-                let action = {
-                    let mut d = bsp_devices2.lock().unwrap_or_else(|e| e.into_inner());
-                    // Fast path: handle_exit is fully synchronous (it never awaits). Calling it
-                    // directly avoids a per-exit `block_on` (enter/leave the tokio runtime) that the
-                    // async wrapper added for no benefit — measured ~25% of cold-start time on a
-                    // serial-heavy boot. Real async work (io_uring/eventfd) stays on the reactor thread.
-                    match cpuio::neutral_to_kvm(ex) {
-                        Some(k) => d.handle_exit(k, &bsp_ctx2),
-                        None => crate::ExitAction::Continue,
-                    }
+                // One lock for both the exit service and the IRQ drive (both operate on the same
+                // `Devices`; taking the mutex twice per exit just doubled the lock traffic).
+                let mut d = bsp_devices2.lock().unwrap_or_else(|e| e.into_inner());
+                let action = match cpuio::neutral_to_kvm(ex) {
+                    Some(k) => d.handle_exit(k, &bsp_ctx2),
+                    None => crate::ExitAction::Continue,
                 };
-                bsp_devices2
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drive_irq_lines(&bsp_ctx2);
+                d.drive_irq_lines(&bsp_ctx2);
+                drop(d);
                 crate::vp::dispatch_from_action(action)
             },
         );
