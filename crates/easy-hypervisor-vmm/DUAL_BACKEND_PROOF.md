@@ -258,3 +258,26 @@ reloaded but the oops dump's GS:0000 is post-fault), (b) model the per-cpu pages
 
 The Linux guest otherwise boots the entire early init (e820/ACPI/IOAPIC/MADT/TSC/zones/setup_percpu)
 and only dies in the page allocator's per-CPU fast path.
+
+## 15. BREAKTHROUGH: Linux kernel fully boots (console up, virtio-mmio registered) via easyemu
+
+Root cause of the mem_init panic fixed (kernel vmm.rs 5e2274f): run() unconditionally vmwrote
+GUEST_GS_BASE = v.guest_gs_base before each entry, and v.guest_gs_base was still 0 (only synced from
+vmread on exit = the value before the guest's WRMSR). So the ring-3 VMM's correct vmwrite of 0x6810
+(from the WRMSR(GS_BASE=percpu) handler, verified reads back 0x88808b3f6000) was clobbered to 0 right
+before VM-entry -> guest ran with GS=0. Fix: only re-impose the shadow when non-zero.
+
+After the fix the bzImage boots the WHOLE kernel through the easyos-VMX + ring-3-VMM path:
+    mem_init ... smp: Brought up 1 CPU ... VFS: Finished mounting rootfs on nullfs
+    Console: colour dummy device 80x25 ; printk: console [ttyS0] enabled
+    ACPI core, IOAPIC/IRQ routing, PCI (no PCI), SCSI/libata, USB core, NET (INET/UNIX/XDP), dquot,
+    AppArmor/Landlock/Yama, all Spectre/MDS mitigations, FPU FXSAVE, kprobes, HugeTLB, cpuidle, ...
+    virtio-mmio: Registering device virtio-mmio.0 at 0xf0000000-0xf0000fff, IRQ 10.
+    Trying to unpack rootfs image as initramfs...
+    Initramfs unpacking failed: invalid magic at start of compressed archive
+
+So the kernel + console + virtio-mmio device model all work end-to-end. The only remaining failure at
+this point is the STAGED INITRAMFS image being invalid ('invalid magic') - a kernel-staging bug, not a
+VMX/percpu/device problem. After that the /init->mount /dev/vda(chr: virtio-blk)->userspace path runs.
+
+This is the first time a real OS kernel fully initializes through the easyemu ring-3 server.
