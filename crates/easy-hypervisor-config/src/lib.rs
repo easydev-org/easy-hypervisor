@@ -281,6 +281,12 @@ impl MachineConfig {
         Ok(())
     }
 
+    /// Serialize this config back to TOML (used by the multi-VM leader to hand a per-VM config file to
+    /// a child `run` process). Round-trips with [`from_toml`].
+    pub fn to_toml(&self) -> anyhow::Result<String> {
+        Ok(toml::to_string(self)?)
+    }
+
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         let mut cfg: MachineConfig = toml::from_str(text)?;
         // vcpus>1 MEANS the caller wants SMP (qemu `-smp N`). The `smp` gate exists only as an escape
@@ -331,6 +337,7 @@ serial_log = "/tmp/c.log"
             mptable: true,
             pit: true,
             irqchip: Irqchip::Kernel,
+            legacy_pci_config: false,
             smp: false,
             pci: false,
             nvme: false,
@@ -362,6 +369,7 @@ serial_log = "/tmp/c.log"
         bad.firmware = Some(Firmware {
             code: "a".into(),
             vars: "b".into(),
+            kind: None,
         });
         assert!(bad.validate().is_err());
     }
@@ -376,6 +384,7 @@ serial_log = "/tmp/c.log"
             mptable: true,
             pit: true,
             irqchip: Irqchip::Kernel,
+            legacy_pci_config: false,
             smp: false,
             pci: false,
             nvme: false,
@@ -390,6 +399,7 @@ serial_log = "/tmp/c.log"
             firmware: Some(Firmware {
                 code: "/OVMF_CODE.fd".into(),
                 vars: "/OVMF_VARS.fd".into(),
+                kind: None,
             }),
             disks: vec![Disk {
                 path: "/d.raw".into(),

@@ -72,6 +72,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     let mut agent_listen: Option<String> = None;
     let mut agent_token = String::new();
     let mut fork = false;
+    let mut multi = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -84,6 +85,8 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             // Fault isolation: run the VM in a separate child process (leader + child), so a VM/device
             // crash cannot take down the HTTP control plane. The VM commands route to the child.
             "--fork" => fork = true,
+            // Multi-VM: one leader manages N isolated VM children, keyed by vm_id in the control API.
+            "--multi" => multi = true,
             // Reverse agent listener: bind this (usually the bridge IP, e.g. 172.30.0.1:47590) so the
             // guest's `easyvm-agent -connect` can dial OUT to us. Optional; without it the `agent`
             // command falls back to the forward HTTP client.
@@ -158,7 +161,13 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // The startup machine (initial slot), if --config was given; otherwise the daemon starts EMPTY
     // ("not_started") and a client issues `launch`. `spawn_vm` builds + runs a VM and returns its
     // control handles (shared with the daemon).
-    let control = if fork {
+    let control: Option<std::sync::Arc<daemon::VmControl>> = if multi {
+        // MULTI-VM MODE: the leader manages N isolated VM children; each `launch {vm_id}` spawns one.
+        // No initial VM is created here (start with `serve --multi` then POST launch per vm_id).
+        daemon::enable_multi(None);
+        tracing::info!("serve --multi: multi-VM leader ready (POST launch with vm_id to add VMs)");
+        None
+    } else if fork {
         // FORK MODE: run the VM in an isolated child process (leader + child) for fault isolation.
         // The child is a `supervise` invocation which itself spawns `run` and exposes both sockets:
         //   <work_dir>/supervise.sock  (state/restart/stop)   <work_dir>/agent.sock (agent data plane)
