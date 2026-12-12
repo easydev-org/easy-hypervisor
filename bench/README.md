@@ -86,7 +86,7 @@ Beyond the async→sync switch, profiling the serial-flood path (300 K exits) at
    walks the environment. Cached in `OnceLock`.
 4. **`std::env::var_os("EASYEMU_TIMER_TICK")` on every `before_run`** — same trap. Cached.
 
-Together: cold-start guest-internal ~0.29 s → ~0.18 s; serial-flood 1-vCPU 1600 → 1145 ms. Every
+Together: cold-start guest-internal ~0.29 s → ~0.18 s; serial-flood 1-vCPU 1600 → 1145 ms (→ ~1090 ms after the DSDT fix). Every
 change re-verified with the 7-OS sweep (all disks md5 unchanged, all guests CONNECTED).
 
 ## Multi-vCPU scaling
@@ -149,20 +149,18 @@ red herring.
 **`/dev/kmsg` flood (real printk → 8250 → UART PIO).** This actually drives the serial PIO path.
 Measured wall time to drain a fixed per-CPU workload:
 
-| vCPUs | ehyp (before) | ehyp (after fixes) | qemu | firecracker |
-|------:|--------------:|-------------------:|-----:|------------:|
-| 1 | 1600 ms | 1145 ms | 960 ms | 734 ms |
-| 4 | 1024 ms | 1010 ms | 832 ms | 663 ms |
+| vCPUs | ehyp (orig) | ehyp (per-exit fixes) | ehyp + DSDT fix | qemu | firecracker |
+|------:|------------:|----------------------:|----------------:|-----:|------------:|
+| 1 | 1600 ms | 1145 ms | **~1090 ms** | 960 ms | 734 ms |
+| 4 | 1345 ms | 1010 ms | (pending) | 832 ms | 663 ms |
 
-Corrected conclusion: ehyp scales fine with vCPUs (**no collapse**) but is slower than qemu/FC on a
-serial-heavy workload. Two real per-exit costs were found and fixed (see the "per-exit hot-path"
-section): a dead `SystemTime::now()` per exit and an `std::env::var_os` per exit — together they
-took 1-vCPU serial flood from **1600 → 1145 ms** (~1.65× → ~1.19× qemu). The residual is per-exit
-profile (300 K exits, 1 vCPU): `before_run` ≈ 8 ms (was 390 ms), `handle_exit`+`drive` ≈ 193 ms, and
-**`vcpu.run()` (KVM_RUN) ≈ 1091 ms** — the guest emits ~2 PIO exits per character (LSR read + THR
-write) and each is a full VM exit, so the rest is exit-rate-bound and mostly inherent. Buffering the
-serial sink did not help (cost is the exits, not the file syscall); wiring GSI4 through an irqfd
-regressed the 4-vCPU case.
+Corrected conclusions (each measured): ehyp scales fine with vCPUs (**no collapse**). Three real
+costs were found and fixed: (a) two per-exit taxes — a dead `SystemTime::now()` per exit and an
+`std::env::var_os` per exit — cold-start 0.29→0.18 s; (b) the **empty-DSDT bug** (see below) that made
+the guest use the legacy per-char ISA console instead of the FIFO path: 1-vCPU flood **1513→~1090 ms,
+366,661→218,240 KVM exits** (matching qemu's 222,758). After (a)+(b) the residual vs qemu is
+per-`KVM_RUN` cost at equal exit count. (Buffering the serial sink and irqfd-wiring GSI4 were tried;
+neither helped — reverted.)
 
 The earlier "≥4 vCPUs → 30× collapse / livelock" claim was wrong and is retracted: it was the guest
 tty path, not ehyp.
