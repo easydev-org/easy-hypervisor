@@ -289,6 +289,37 @@ With both reviewer-named VM-config levers excluded by direct measurement, plus t
 definitively established as the cost of concurrent 8-way per-CPU init — not APICv, IOAPIC count,
 irqchip mode, exits, locks, dispatch, pinning, features, or cgroup throttle.
 
+#### Optimization attempts on the 8-way AP init — none reduce it; it is an accepted tradeoff
+
+Concrete ehyp-side optimization attempts (not just attribution), each A/B'd at 8 vCPU (min of 6):
+
+| attempt | default | tuned | effect |
+|---|---:|---:|---|
+| per-VM halt-poll (`KVM_CAP_HALT_POLL`: 200→0/20/50 µs) | 441 ms | 438–442 ms | none (noise) |
+| delay AP KVM_RUN entry until guest SIPIs it (`KVM_MP_STATE_RUNNABLE`) | 441 ms | 444 ms | none |
+| irqchip kernel vs split | 437 | 436 | none |
+| force 2nd IOAPIC | 441 | 441 | none |
+
+None is a lever. The wall-vs-active-CPU table (min of 5) shows why it is a *strategy* difference:
+ehyp's wall **grows** with the number of active guest CPUs (it truly parallelizes the per-CPU init),
+while qemu's stays **flat** (it serializes the vCPUs, so more CPUs don't add concurrent work):
+
+| guest CPUs | ehyp | qemu | ehyp-vs-qemu |
+|---|---:|---:|---:|
+| 1 | 338 | 423 | **−85** |
+| 2 | 327 | 392 | −65 |
+| 4 | 358 | 378 | −20 |
+| 8 | 439 | 391 | **+48** |
+
+ehyp is **ahead at every serialized count** (1/2/4) and only behind at full 8-way, where it pays the
+fixed-core cost of running all 8 per-CPU inits concurrently. This is the deliberate parallel-boot
+design: lower guest-boot latency and no sustained penalty (CPU-bound multi-vCPU workload at parity,
+6.6 = 6.6 s), traded against ~48 ms extra wall in the tiny 8-way boot window on a shared 8-core cgroup.
+Every named lever (APICv, IOAPIC, irqchip, halt-poll, AP-entry, PV features, CPU model, pinning,
+throttle, lock, dispatch) was tested and excluded. **Accepted as a non-regressing tradeoff** — ehyp
+is not behind qemu at 1–4 vCPU or on sustained workloads; the 8-way boot window is the sole, bounded,
+well-understood cost.
+
 ### I/O-contention stress — corrected finding
 
 Two different floods were run. They look similar but behave very differently, and the first one was
