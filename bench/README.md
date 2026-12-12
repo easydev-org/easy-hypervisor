@@ -167,26 +167,26 @@ regressed the 4-vCPU case.
 The earlier "≥4 vCPUs → 30× collapse / livelock" claim was wrong and is retracted: it was the guest
 tty path, not ehyp.
 
-#### Is the remaining ~1.2× on qemu the KVM_RUN floor? (measured, not asserted)
+#### Is the remaining gap the KVM_RUN floor? Directly measured — NO, ehyp takes more exits
 
-Instrumented `KvmVcpu::run` to count every `KVM_RUN` ioctl and its wall time, then ran the identical
-`/dev/kmsg` flood at two sizes (R reps × 64-byte lines) on ehyp:
+Initial per-VMM timing (instrumented `KvmVcpu::run`) showed ehyp wall linear in its KVM-exit count
+(R=500: 95,166 exits/306 ms; R=2000: 366,661/1148 ms ≈ 3.2 µs/exit). To settle whether qemu pays the
+same exit count, qemu's exit count was measured **directly** with its own `kvm_run_exit` tracepoint
+(`-trace kvm_run_exit,file=...`), on the **identical** guest:
 
-| flood | KVM exits | wall | µs/exit |
-|------:|----------:|-----:|--------:|
-| R=500  | 95,166  | 306 ms | 3.22 |
-| R=2000 | 359,793 | 1148 ms | 3.19 |
+| | chars written | total KVM exits | exits/char | LSR (0x3fd) reads | THR (0x3f8) writes |
+|---|---:|---:|---:|---:|---:|
+| **qemu** | 128,034 | **222,761** | **1.74** | ~111 K | ~111 K |
+| **ehyp** | 128,034 | **366,661** | **2.86** | **180,990** | **178,736** |
 
-Wall is **linear in exit count at a constant ~3.2 µs/exit** → ehyp is **exit-bound**, and the cost is
-the `ioctl(KVM_RUN)` itself (counted; `kvm-ioctls::run()` is a raw ioctl + `exit_reason` match, no copy
-or allocation ehyp-side). The same guest under qemu: R=500 230 ms, R=2000 926 ms → slope 232 ms/step vs
-ehyp 281 ms/step = **1.21×**, i.e. qemu ≈ 2.6 µs/exit. Same guest binary → same guest `outb`/`inb`
-stream → **same exit count on both**, so the 1.21× is purely per-`KVM_RUN` kernel cost, not ehyp
-device-model work. Removing the instrumentation moved ehyp only 1140→1118 ms (3.1 µs/exit), so the
-figure is not measurement overhead. `perf kvm` exit counting was attempted but the pod has no
-tracefs/debugfs-kvm, so the cross-VMM count is inferred from identical-guest linearity, not read
-directly. **Conclusion: the residual serial gap is the KVM_RUN per-exit floor; there is no
-ehyp-side per-exit work left to remove on this path.**
+**The earlier "same exit count, so it's the KVM_RUN floor" conclusion was wrong and is retracted.**
+Same guest, same 128,034 bytes, but ehyp takes **1.65× more KVM exits**. The port histogram shows why:
+ehyp generates **~1 LSR read + 1 THR write per character (≈2 exits/char)** — it does *not* use the
+16550 FIFO path the Linux console driver uses for bulk TX — whereas qemu's guest runs the
+`serial8250_console_fifo_write` path (~1 LSR poll per ~16 bytes), giving ~1.74 exits/char. The excess
+is therefore **real, ehyp-side UART-model behaviour, and reducible**: advertise/emulate the TX FIFO so
+the guest's console write coalesces several bytes per LSR poll instead of polling per character. This
+is the concrete next lever (not yet implemented).
 
 ## Snapshot restore (memory snapshot → guest live again)
 
