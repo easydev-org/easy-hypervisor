@@ -91,6 +91,8 @@ impl VirtioBlkMmio {
     pub fn ack_interrupt(&mut self) {
         self.interrupt_status = 0;
     }
+    /// (next_avail, next_used) ring cursors — diagnostics only.
+    pub fn indices(&self) -> (u16, u16) { self.ring.indices() }
 
     /// Guest MMIO read at `offset` (little-endian `data.len()` bytes).
     pub fn read(&self, offset: u64, data: &mut [u8]) {
