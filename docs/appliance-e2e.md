@@ -51,6 +51,28 @@ Key fixes that made the bridge work:
 
 All ehyp boots use `overlay = true`; every disk's md5 was verified unchanged (`UNCHANGED_OK`).
 
+### Re-verified after the feat/easyos seam merge (2026-12-12)
+
+Merged the `feat/easyos` backend-neutral seams (`VcpuSetup`/`GuestMem`/`inject_interrupt`)
+and the `hv_easyos` backend into `easy-hypervisor-vmm` as a **pure-incremental** change
+(no device-model edits; `machine_create`/`machine_run` only changed `setup_*` signatures from
+`&VcpuFd`+`self.memory.write_obj` to `&mut impl VcpuSetup`+`&impl GuestMem`, semantic-identical).
+
+Re-ran the 7-OS `ehyp` sweep (overlay=true, md5-checked) on the merged binary:
+
+| OS | agent `/exec uname -a` | disk |
+|----|------------------------|------|
+| freebsd   | ✅ CONNECTED t=8s  | UNCHANGED_OK |
+| linux     | ✅ CONNECTED t=12s | UNCHANGED_OK |
+| netbsd    | ✅ CONNECTED t=12s | UNCHANGED_OK |
+| openbsd   | ✅ CONNECTED t=22s | UNCHANGED_OK |
+| dragonfly | ✅ CONNECTED t=30s | UNCHANGED_OK |
+| illumos   | ✅ CONNECTED t=26s | UNCHANGED_OK |
+| solaris   | ✅ boots to `solaris console login:` on serial (e1000e); agent not connected (known: q35 virtio-net / e1000e DHCP gap, unchanged by merge) | UNCHANGED_OK |
+
+Unit tests: 187 pass (incl. 10 `hv_easyos`). Disk md5s identical to pre-sweep baseline for all 7.
+The merge therefore changes **zero** runtime behaviour on the KVM/7-OS path.
+
 ## Evidence
 
 ### qemu (all 7, `-snapshot`, disks byte-identical)
