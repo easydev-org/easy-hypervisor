@@ -673,6 +673,21 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 emit(0xDB58, vcpu.sys_mut().vmread(slot, 0x681c)); // RSP
                 emit(0xDB5C, vcpu.sys_mut().vmread(slot, 0x6802)); // CR3
             }
+            // PVH: deliver the LAPIC timer interrupt to wake the halted (idle) CPU. FreeBSD's idle
+            // is `sti; hlt`; it programmed the LAPIC periodic timer (LVT 0x320, e.g. vector 0xEF) but
+            // our tick gate is the Linux TSC-deadline MSR, so nothing wakes it. Inject the LVT vector
+            // via VM-entry external-interrupt so the timer ISR runs and the kernel keeps progressing.
+            if kind == GuestKind::Pvh {
+                // Delivery of a pending interrupt at the HLT exit fails VM-entry (invalid guest state:
+                // interrupt pending but IF=0 from the preceding `sti; hlt` shadow). Instead advance RIP
+                // past the HLT (hlt is 1 byte) and request a tick; the interrupt-window path (reason 7)
+                // then injects the LAPIC timer vector at the next IF=1 point, which is valid.
+                want_tick = true;
+                vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
+                n += 1;
+                if n >= 400_000_000 { break; }
+                continue;
+            }
             vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
             n += 1;
             if n >= 400_000_000 { break; }
