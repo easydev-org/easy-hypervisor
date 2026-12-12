@@ -67,3 +67,23 @@ correct; the KVM machine model boots this bzImage to user space.
 This is the reference: the easyos `hv_easyos` server runs the SAME image and triple-faults at
 RIP=0x10025a. The remaining work is a field-by-field diff of the KVM SREGS/REGS at the 0x100200 entry
 (via KVM_GET_SREGS/REGS) against the easyos VMCS our server programs, to find the exact VMCS delta.
+
+## 7. KVM entry ground truth (REGS/SREGS/mem at 0x100200), for the easyos diff
+
+Captured from the working KVM baseline (ehyp run) right after setup_long_mode via KVM_GET_REGS/SREGS
+and a guest-memory peek:
+
+    regs:  rip=0x100200 rsp=0x8ff0 rsi=0x7000 rflags=0x2
+    sregs: cr0=0xe0000011 cr3=0x9000 cr4=0x20 efer=0x500
+           cs.ar=0xa09b cs.sel=0x8 cs.base=0x0
+           gdt.base=0x500 gdt.limit=0x1f  idt.base=0x520 idt.limit=0x7  tr.ar=0x8b
+    mem@0x100000: fc fa 8d a6 e8 01 00 00 e8 00 00 00 00 5d 83 ed   (32-bit decompressor stub)
+    mem@0x100200: fc fa 31 c0 8e d8 8e c0 8e d0 8e e0 8e e8 48 8d   (entry bytes; mixed 32/64)
+
+KVM enters 0x100200 with CS.L=1 (64-bit) and boots this image to userspace. Our easyos
+setup_vmcs_linux now programs the SAME sregs (verified by post-setup VMCS readback: CR0=0xe0000011,
+CR4=0x20, EFER=0x500, RIP=0x100200) with the SAME guest memory. Yet the easyos guest executes one
+exit then its CR0 reads 0x11 (PG cleared) and the next VM-entry fails (ie=5). Since the guest state
+and memory match KVM at entry, the remaining delta is a VMCS control/execution detail KVM sets
+implicitly (e.g. a control bit derived from KVM_SET_SREGS/REGS) or the guest executing differently due
+to that. Isolated to: what does the guest do on its first run that clears CR0.PG on easyos but not KVM.

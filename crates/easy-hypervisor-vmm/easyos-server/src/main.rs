@@ -230,6 +230,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 libeasyrt::log(0xC7B1u64 | ((efer & 0xffff) << 16));
                 libeasyrt::log(0xC7B2u64 | (((efer >> 16) & 0xffff) << 16));
             }
+            // EXPERIMENT: re-assert full 64-bit CR0 on the first entry (setup set 0xe0000011 but it
+            // somehow reads 0x11 here). If this makes entry succeed, the field is being clobbered
+            // between setup and the loop and we re-assert.
+            let cr0 = if n == 0 {
+                sys.vmwrite(slot, 0x6800, 0xe000_0011);
+                0xe000_0011u64
+            } else { cr0 };
+            let _ = &cr0;
             let want64 = (cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0;
             let _ = long_locked;
             let entc = sys.vmread(slot, 0x4012u32);
@@ -695,6 +703,21 @@ pub extern "C" fn _start() -> ! {
         libeasyrt::exit(3);
     }
     libeasyrt::console_write(if pvh_mode { b"[easyemu] setup ok (PVH), running\n" } else { b"[easyemu] setup ok (Linux), running\n" });
+    // Read back the VMCS guest state right after setup (before the run loop mutates anything), to
+    // confirm what setup_vmcs_linux actually programmed (esp. CR0.PG).
+    {
+        let slot = vcpu.slot();
+        let sc0 = vcpu.sys_mut().vmread(slot, 0x6800);
+        let sc4 = vcpu.sys_mut().vmread(slot, 0x6804);
+        let sefer = vcpu.sys_mut().vmread(slot, 0x2806);
+        let srip = vcpu.sys_mut().vmread(slot, 0x681e);
+        libeasyrt::log(0xC7C0u64 | ((sc0 & 0xffff) << 16));
+        libeasyrt::log(0xC7C1u64 | (((sc0 >> 16) & 0xffff) << 16));
+        libeasyrt::log(0xC7C2u64 | ((sc4 & 0xffff) << 16));
+        libeasyrt::log(0xC7C3u64 | ((sefer & 0xffff) << 16));
+        libeasyrt::log(0xC7C4u64 | ((srip & 0xffff) << 16));
+        libeasyrt::log(0xC7C5u64 | (((srip >> 16) & 0xffff) << 16));
+    }
     libeasyrt::log(0xDE20);
     libeasyrt::log(LOG_RUN);
     libeasyrt::log(0xC760u64 | ((rva & 0xffff) << 16));
