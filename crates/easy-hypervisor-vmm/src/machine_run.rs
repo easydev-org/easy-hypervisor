@@ -674,7 +674,11 @@ impl MicroVm {
                 // nothing changes between the top of one iteration and the dispatch of the previous
                 // one. Removed; the dispatch-time drive is the correct single point.
                 // Publish the guest's LVT-timer vector for the host TIMER_TICK thread (split mode wake).
-                if std::env::var_os("EASYEMU_TIMER_TICK").is_some() {
+                // Cache the env lookup: this runs on EVERY vCPU exit; std::env::var_os takes the env
+                // lock / walks the environment each time (same hot-path trap as EASYEMU_NO_UART).
+                {
+                    static TIMER_TICK_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *TIMER_TICK_ON.get_or_init(|| std::env::var_os("EASYEMU_TIMER_TICK").is_some()) {
                     if let Ok(l) = v.vcpu_fd().get_lapic() {
                         let lvt = u32::from_le_bytes([
                             l.regs[0x320] as u8,
@@ -686,6 +690,7 @@ impl MicroVm {
                         if vec >= 0x20 {
                             BSP_TIMER_VEC.store(vec, std::sync::atomic::Ordering::Relaxed);
                         }
+                    }
                     }
                 }
                 crate::vp::Dispatch::Continue
