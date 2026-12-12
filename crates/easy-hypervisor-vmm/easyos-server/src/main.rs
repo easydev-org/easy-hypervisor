@@ -728,6 +728,15 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 0xc000_0100 => vcpu.sys_mut().vmwrite(slot, 0x680e, *data), // FS_BASE
                 0xc000_0101 => vcpu.sys_mut().vmwrite(slot, 0x6810, *data), // GS_BASE
                 0xc000_0102 => vcpu.sys_mut().setmsrshadow(slot, 1, *data), // KERNEL_GS_BASE: shadow -> physical MSR on entry (guest swapgs)
+                // SYSCALL/SYSRET MSRs: shadow into the guest_* fields so run() loads them into the physical
+                // MSRs before entry. Without this the guest kernel's WRMSR to LSTAR/STAR was silently
+                // dropped by the `_ => {}` arm, so a userspace `syscall` jumped to easyos's own syscall
+                // entry (wrong address/CR3) instead of the guest kernel's -> fault/paranoid loop. Exceptions
+                // (int3/#PF) worked because they don't use these MSRs, which is why only syscall hung.
+                0xc000_0081 => vcpu.sys_mut().setmsrshadow(slot, 3, *data), // STAR
+                0xc000_0082 => vcpu.sys_mut().setmsrshadow(slot, 4, *data), // LSTAR
+                0xc000_0083 => vcpu.sys_mut().setmsrshadow(slot, 5, *data), // CSTAR
+                0xc000_0084 => vcpu.sys_mut().setmsrshadow(slot, 6, *data), // FMASK
                 0x6e0 => { tsc_deadline = *data; timer_ready = true; } // IA32_TSC_DEADLINE: emulate
                 _ => {}
             }
