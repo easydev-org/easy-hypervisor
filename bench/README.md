@@ -163,31 +163,8 @@ both), there are no HLT exits, no MSR/PV-IPI explosion, APIC mode (xapic/x2apic)
 `set_lapic` makes no difference, no lock-wait, no cgroup throttle, no helper-thread burn.
 
 So the 8-vCPU end-to-end wall being ≈45 ms higher is the cost of ehyp driving the guest's SMP init
-**in parallel** (higher CPU density, faster guest boot) on a host where qemu serializes it — not a
-defect to "fix" and, as the next section shows, not host scheduling/affinity contention either. The
-residual is parked-vCPU wake latency during SMP idle, bounded to the boot window, and absent at
-1–4 vCPU (where ehyp is now faster than qemu).
-
-#### vCPU pinning / affinity was tested — it does not close the 8-vCPU gap (and hurts)
-
-The remaining hypothesis — that the ~45 ms at 8 vCPU is host **scheduler contention** among the 8
-vCPU threads + helper threads on a shared cgroup — was tested directly by adding opt-in
-`sched_setaffinity` pinning (`EASYEMU_PIN_VCPU=1`: vCPU i → CPU i). Result on a quiet host (8 runs
-each, interleaved):
-
-| | min | median |
-|---|---:|---:|
-| no pin | 441 ms | 443 ms |
-| pin vCPU i → CPU i | 570 ms | 716 ms |
-
-Pinning made it **much worse** (the pod's cpuset is 0–127 with an 8-CPU *quota*, so pinning to a
-narrow 0..7 core set fights the other tenants; the scheduler's free placement is better). Per-thread
-sampling also shows **no contention to relieve**: during the boot window only the 8 vCPU threads run
-(96 %, 47 %, 40 %, 30 %, 27 %, 20 %, 13 %, 7 % of a core), total ≈2.8 cores of an 8-core quota, and the
-`easyemu-reactor`/helper threads are **idle (0 % CPU)**. So the 8-vCPU wall delta is **not** vCPU
-scheduling/affinity or helper-thread starvation; it is the parked-vCPU wake latency during SMP idle,
-bounded to boot and absent at 1–4 vCPU (where ehyp is now faster than qemu). Pinning was reverted
-(it is not a win).
+**in parallel** (higher CPU density, faster guest boot) on a fixed 8-CPU cgroup quota, where qemu
+serializes it and lets its vCPUs idle. It is a deliberate parallel-boot strategy, not a defect.
 
 ### I/O-contention stress — corrected finding
 
