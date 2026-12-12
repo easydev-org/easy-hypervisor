@@ -494,7 +494,21 @@ fn dispatch_multi(cmd: &str, req: &serde_json::Value) -> String {
             };
             relay_agent(&fb, req)
         }
-        other => err_json(&format!("multi mode: command {other} not supported yet")),
+        "restart" => {
+            let fb = {
+                let g = map.lock().unwrap_or_else(|e| e.into_inner());
+                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
+            };
+            match crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"restart"})) {
+                Ok(r) => r.trim().to_string(),
+                Err(e) => err_json(&format!("vm {vm_id} supervise socket: {e}")),
+            }
+        }
+        other => err_json(&format!(
+            "command '{}' is not available in --multi mode; it needs the in-process VM. \
+             --multi supports: ping, launch, list, state, stop, restart, agent",
+            other
+        )),
     }
 }
 
@@ -629,25 +643,27 @@ fn dispatch_fork(fb: &ForkBackend, cmd: &str, req: &serde_json::Value) -> String
         }
         "agent" | "qga" => {
             // Relay the agent request to the child's DATA-PLANE agent socket. Same op/sh/argv fields.
-            let relay = serde_json::json!({
-                "op": fork_agent_op(req),
-                "sh": req.get("agent_body").and_then(|b| b.as_str()).and_then(|b| {
-                    serde_json::from_str::<serde_json::Value>(b).ok()
-                }).and_then(|v| v.get("sh").cloned()).unwrap_or(serde_json::Value::Null),
-                "argv": req.get("agent_body").and_then(|b| b.as_str()).and_then(|b| {
-                    serde_json::from_str::<serde_json::Value>(b).ok()
-                }).and_then(|v| v.get("argv").cloned()).unwrap_or(serde_json::Value::Null),
-                "timeout_sec": req.get("timeout_sec").cloned().unwrap_or(serde_json::Value::Null),
-            });
-            match crate::agent_service::request_via_socket(&fb.agent_sock, &relay) {
-                Ok(r) => r,
-                Err(e) => err_json(&format!("agent.sock: {e}")),
+            relay_agent(fb, req)
+        }
+        "restart" => {
+            // Ask the child supervisor to restart the VM (kill + relaunch); it auto-restarts on crash
+            // already, this is the explicit ask.
+            match crate::agent_service::request_via_socket(
+                &fb.ctrl_sock,
+                &serde_json::json!({"command":"restart"}),
+            ) {
+                Ok(r) => r.trim().to_string(),
+                Err(e) => err_json(&format!("supervise socket: {e}")),
             }
         }
         "launch" => err_json(
-            "launch/replace is not supported in --fork mode yet; restart the daemon with the desired config",
+            "launch/replace is not supported in --fork mode; restart the daemon with the desired config",
         ),
-        other => err_json(&format!("command {other} is not supported in --fork mode yet")),
+        other => err_json(&format!(
+            "command '{}' is not available in --fork mode; it needs the in-process VM (screenshot/input/pause/snapshot). \
+             --fork supports: ping, state, stop, restart, agent",
+            other
+        )),
     }
 }
 
