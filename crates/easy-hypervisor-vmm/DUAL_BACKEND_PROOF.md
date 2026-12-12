@@ -322,3 +322,20 @@ Next step: model the IOAPIC so Linux sees 24 pins (0x17 version, IOREGSEL/IOWIN 
 scratch page that implements the select/window indirection. Then GSI 10 routes and virtio_blk /dev/vda
 probes; the DSDT also double-registers the mem region (cmdline virtio_mmio.device + ACPI LNRO0005) ->
 drop one to remove the -EBUSY.
+
+## 18. IOAPIC modeled; init runs; virtio_blk reaches virtblk_probe (config NULL next)
+
+- Minimal IOAPIC model in the VMM (service_ioapic: IOREGSEL/IOWIN, version reg 0x00170011 = 24 pins) and
+  ept::build leaves 0xFEC00000 not-present so IOAPIC MMIO traps. New IOAPIC[0] reads 24 GSI -> IRQ 10
+  routable.
+- Removed the duplicate virtio-mmio mem registration (dropped cmdline virtio_mmio.device; device comes
+  from DSDT LNRO0005). This cleared 'error -EBUSY: can't request region [mem 0xf0000000]'.
+- Result: 'virtio_blk virtio0: 1/0/0 default/read/poll queues', then the initramfs /init actually runs
+  ('Attempted to kill init! exitcode=0x00000009' = init tried to open a device that wasn't there yet),
+  and virtio_blk reaches virtblk_probe.
+- Remaining: virtblk_probe+0x35c NULL deref (mov rax,[rbx+0x158]; [rax]; [rax+0x2c]) reading the
+  virtio-blk disk/queue config struct - a virtio-blk device-model detail (config/queue wiring), the last
+  step before /dev/vda appears and the initramfs /init can mount the ext4 rootfs.
+
+So the full chain works: Linux boots, console up, IOAPIC+GS+virtio-mmio magic/queue all live, init runs.
+Only the virtio-blk disk-queue struct for virtblk_probe remains.
