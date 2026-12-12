@@ -88,6 +88,30 @@ fn clear_current() {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+// ---- fork backend: the VM runs in an isolated CHILD process (serve --fork) --------------------
+//
+// When `serve --fork` is used, the leader does NOT own an in-process VM. Instead it supervises a
+// child `run` process (same logic as `supervise`) and routes VM commands to it over the child's
+// unix sockets. This gives the HTTP control plane FAULT ISOLATION: a VM/device crash cannot take
+// down the daemon. The in-process path (no --fork) is completely untouched.
+pub struct ForkBackend {
+    /// The `agent.sock` exposed by the child (data-plane reverse-agent interface).
+    pub agent_sock: String,
+    /// The `supervise.sock` exposed by the child supervisor (state/restart/stop).
+    pub ctrl_sock: String,
+    /// The child supervisor pid, so `stop` can signal it.
+    pub pid: u32,
+}
+static FORK: Mutex<Option<Arc<ForkBackend>>> = Mutex::new(None);
+
+/// Install the fork backend (`serve --fork`). Once set, dispatch routes VM commands to the child.
+pub fn set_fork_backend(b: Option<Arc<ForkBackend>>) {
+    *FORK.lock().unwrap_or_else(|e| e.into_inner()) = b;
+}
+fn fork_backend() -> Option<Arc<ForkBackend>> {
+    FORK.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 impl Daemon {
     /// Start the control HTTP server on `listen`, driving `control`. Returns once the listener is bound;
     /// the accept loop runs on a background thread.
@@ -219,9 +243,14 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
     match (method, path) {
         ("GET", "/healthz") => respond(&mut s, 200, "text/plain", b"ok\n"),
         ("GET", "/api/state") | ("GET", "/api/status") => {
-            let st = match current() {
-                Some(c) => state_json(&c),
-                None => state_absent(),
+            // Fork mode: report the child's state; else the in-process VM slot.
+            let st = if let Some(fb) = fork_backend() {
+                dispatch_fork(&fb, "state", &serde_json::json!({"command":"state"}))
+            } else {
+                match current() {
+                    Some(c) => state_json(&c),
+                    None => state_absent(),
+                }
             };
             respond(&mut s, 200, "application/json", st.as_bytes())
         }
@@ -384,6 +413,83 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
 
 /// Handle `{"command":"launch", ...}`: build a `MachineConfig`, tear down any current VM, start the new
 /// one in the slot, and return the JSON response. Does not require a pre-existing VM.
+/// Fork-mode dispatch: relay VM commands to the isolated child process over its unix sockets.
+/// The daemon stays alive regardless of child health (fault isolation). Returns the SAME JSON shapes
+/// the in-process path returns, so clients (and the 7-OS sweep) can't tell the difference.
+fn dispatch_fork(fb: &ForkBackend, cmd: &str, req: &serde_json::Value) -> String {
+    match cmd {
+        "ping" => "{\"ok\":true,\"pong\":true}".to_string(),
+        "state" | "status" => {
+            // Ask the child supervisor for its phase; map to the same {status,qemu:{running}} shape.
+            match crate::agent_service::request_via_socket(
+                &fb.ctrl_sock,
+                &serde_json::json!({"command":"state"}),
+            ) {
+                Ok(line) => {
+                    let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                    let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
+                    let running = matches!(phase, "running" | "restarting");
+                    let status = if running { "running" } else { "not_started" };
+                    format!(
+                        "{{\"ok\":true,\"state\":{{\"status\":\"{}\",\"qemu\":{{\"running\":{}}},\"child_pid\":{},\"restarts\":{}}}}}",
+                        status,
+                        running,
+                        v.get("child_pid").cloned().unwrap_or(serde_json::Value::Null),
+                        v.get("restarts").cloned().unwrap_or(serde_json::Value::Null)
+                    )
+                }
+                Err(e) => err_json(&format!("supervise socket: {e}")),
+            }
+        }
+        "stop" | "shutdown" | "destroy" => {
+            // Ask the child supervisor to stop, and signal it so the child exits too.
+            let r = crate::agent_service::request_via_socket(
+                &fb.ctrl_sock,
+                &serde_json::json!({"command":"stop"}),
+            );
+            unsafe {
+                libc::kill(fb.pid as libc::pid_t, libc::SIGTERM);
+            }
+            match r {
+                Ok(_) => "{\"ok\":true}".to_string(),
+                Err(e) => err_json(&format!("supervise socket: {e}")),
+            }
+        }
+        "agent" | "qga" => {
+            // Relay the agent request to the child's DATA-PLANE agent socket. Same op/sh/argv fields.
+            let relay = serde_json::json!({
+                "op": fork_agent_op(req),
+                "sh": req.get("agent_body").and_then(|b| b.as_str()).and_then(|b| {
+                    serde_json::from_str::<serde_json::Value>(b).ok()
+                }).and_then(|v| v.get("sh").cloned()).unwrap_or(serde_json::Value::Null),
+                "argv": req.get("agent_body").and_then(|b| b.as_str()).and_then(|b| {
+                    serde_json::from_str::<serde_json::Value>(b).ok()
+                }).and_then(|v| v.get("argv").cloned()).unwrap_or(serde_json::Value::Null),
+                "timeout_sec": req.get("timeout_sec").cloned().unwrap_or(serde_json::Value::Null),
+            });
+            match crate::agent_service::request_via_socket(&fb.agent_sock, &relay) {
+                Ok(r) => r,
+                Err(e) => err_json(&format!("agent.sock: {e}")),
+            }
+        }
+        "launch" => err_json(
+            "launch/replace is not supported in --fork mode yet; restart the daemon with the desired config",
+        ),
+        other => err_json(&format!("command {other} is not supported in --fork mode yet")),
+    }
+}
+
+/// Map the daemon `agent_path` (/exec,/healthz,/info,/shutdown) to the data-plane `op` field.
+fn fork_agent_op(req: &serde_json::Value) -> &'static str {
+    let p = req.get("agent_path").and_then(|v| v.as_str()).unwrap_or("/exec");
+    match p.trim_start_matches('/') {
+        "healthz" | "health" => "healthz",
+        "info" => "info",
+        "shutdown" => "shutdown",
+        _ => "exec",
+    }
+}
+
 fn launch_vm(req: &serde_json::Value) -> String {
     let ok = |extra: &str| format!("{{\"ok\":true{extra}}}");
     let err = |m: &str| format!("{{\"ok\":false,\"error\":{}}}", json_str(m));
@@ -422,6 +528,12 @@ fn launch_vm(req: &serde_json::Value) -> String {
 
 fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String {
     let cmd = req.get("command").and_then(|c| c.as_str()).unwrap_or("");
+    // FORK MODE: the VM runs in an isolated child. Route everything to the child's unix sockets so the
+    // daemon (this process) stays alive even if the VM crashes. This is checked FIRST and short-circuits
+    // the in-process path entirely (which is only used without --fork).
+    if let Some(fb) = fork_backend() {
+        return dispatch_fork(&fb, cmd, req);
+    }
     let ok = |extra: &str| format!("{{\"ok\":true{extra}}}");
     let err = |m: &str| format!("{{\"ok\":false,\"error\":{}}}", json_str(m));
     // `launch` builds/replaces the VM slot, so it does NOT need a current VM. Handle it before the

@@ -71,6 +71,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     let mut listen = "127.0.0.1:8080".to_string();
     let mut agent_listen: Option<String> = None;
     let mut agent_token = String::new();
+    let mut fork = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -80,6 +81,9 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("--listen needs a value"))?
             }
+            // Fault isolation: run the VM in a separate child process (leader + child), so a VM/device
+            // crash cannot take down the HTTP control plane. The VM commands route to the child.
+            "--fork" => fork = true,
             // Reverse agent listener: bind this (usually the bridge IP, e.g. 172.30.0.1:47590) so the
             // guest's `easyvm-agent -connect` can dial OUT to us. Optional; without it the `agent`
             // command falls back to the forward HTTP client.
@@ -99,20 +103,25 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     }
     // Bind the reverse agent listener (if requested) BEFORE the VM starts: the guest's agent dials out
     // the moment it boots, so a listener that appeared later would miss the first connect.
-    let agent_listener = match &agent_listen {
-        Some(addr) => {
-            let l = easy_hypervisor_vmm::agent_reverse::AgentListener::bind(addr, agent_token)
-                .map_err(|e| anyhow::anyhow!("--agent-listen {addr}: {e}"))?;
-            tracing::info!(addr = %l.local_addr(), "agent reverse listener bound (guest dials out here)");
-            Some(std::sync::Arc::new(l))
+    // In --fork mode the CHILD owns this listener (data plane), so the leader does NOT bind it.
+    let agent_listener = if fork {
+        None
+    } else {
+        match &agent_listen {
+            Some(addr) => {
+                let l = easy_hypervisor_vmm::agent_reverse::AgentListener::bind(addr, agent_token.clone())
+                    .map_err(|e| anyhow::anyhow!("--agent-listen {addr}: {e}"))?;
+                tracing::info!(addr = %l.local_addr(), "agent reverse listener bound (guest dials out here)");
+                Some(std::sync::Arc::new(l))
+            }
+            None => None,
         }
-        None => None,
     };
     // --config is OPTIONAL: without it the daemon starts with NO VM ("not_started") and a client issues
     // POST /api/command {"command":"launch", ...} to start one. With it, that VM is the initial occupant.
-    let config = match config_path {
+    let config = match &config_path {
         Some(path) => {
-            let text = std::fs::read_to_string(&path)?;
+            let text = std::fs::read_to_string(path)?;
             let c = MachineConfig::from_toml(&text)?;
             tracing::info!(machine = ?c.machine, "serve: loaded initial config");
             Some(c)
@@ -126,10 +135,13 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     };
     // Expose the guest session over the SAME data-plane unix-socket interface the child (`run`) uses
     // under `supervise`, so clients see one uniform `agent.sock` regardless of in-process vs child VM.
-    if let (Some(l), Some(c)) = (&agent_listener, &config) {
-        let sock = format!("{}/agent.sock", c.work_dir.trim_end_matches('/'));
-        if let Err(e) = crate::agent_service::AgentService::serve_socket(l.clone(), sock) {
-            tracing::warn!(err = %e, "serve: agent.sock exposure failed (in-process agent still works)");
+    // (In --fork mode the CHILD serves agent.sock; the leader must NOT bind it.)
+    if !fork {
+        if let (Some(l), Some(c)) = (&agent_listener, &config) {
+            let sock = format!("{}/agent.sock", c.work_dir.trim_end_matches('/'));
+            if let Err(e) = crate::agent_service::AgentService::serve_socket(l.clone(), sock) {
+                tracing::warn!(err = %e, "serve: agent.sock exposure failed (in-process agent still works)");
+            }
         }
     }
     easy_hypervisor_vmm::install_signal_handlers();
@@ -146,19 +158,51 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // The startup machine (initial slot), if --config was given; otherwise the daemon starts EMPTY
     // ("not_started") and a client issues `launch`. `spawn_vm` builds + runs a VM and returns its
     // control handles (shared with the daemon).
-    let control = match &config {
-        Some(c) => {
-            if !easy_hypervisor_vmm::kvm_available() {
-                anyhow::bail!("KVM is not available (/dev/kvm missing)");
+    let control = if fork {
+        // FORK MODE: run the VM in an isolated child process (leader + child) for fault isolation.
+        // The child is a `supervise` invocation which itself spawns `run` and exposes both sockets:
+        //   <work_dir>/supervise.sock  (state/restart/stop)   <work_dir>/agent.sock (agent data plane)
+        // The leader only relays. This is delegated to retain auto-restart-on-crash too.
+        if let Some(c) = &config {
+            let wd = c.work_dir.trim_end_matches('/').to_string();
+            let exe = std::env::current_exe()?;
+            let cfg_path = config_path.clone().ok_or_else(|| anyhow::anyhow!("--fork needs --config"))?;
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("supervise").arg("--config").arg(&cfg_path)
+                .arg("--sock").arg(format!("{wd}/supervise.sock"));
+            if let Some(al) = &agent_listen {
+                cmd.arg("--agent-listen").arg(al);
+                if !agent_token.is_empty() {
+                    cmd.arg("--agent-token").arg(&agent_token);
+                }
             }
-            let mut ctl = daemon::spawn_vm(c)?;
-            // Share the reverse listener with the VM's control so the `agent` command can use it.
-            if let Some(l) = &agent_listener {
-                std::sync::Arc::get_mut(&mut ctl).map(|v| v.agent = Some(l.clone()));
-            }
-            Some(ctl)
+            let child = cmd.spawn().map_err(|e| anyhow::anyhow!("serve --fork: spawn supervise child: {e}"))?;
+            let pid = child.id();
+            tracing::info!(pid, "serve --fork: VM runs in isolated child (fault isolation)");
+            daemon::set_fork_backend(Some(std::sync::Arc::new(daemon::ForkBackend {
+                agent_sock: format!("{wd}/agent.sock"),
+                ctrl_sock: format!("{wd}/supervise.sock"),
+                pid,
+            })));
+        } else {
+            tracing::warn!("serve --fork: no --config; nothing to launch (fork mode needs an initial VM)");
         }
-        None => None,
+        None
+    } else {
+        match &config {
+            Some(c) => {
+                if !easy_hypervisor_vmm::kvm_available() {
+                    anyhow::bail!("KVM is not available (/dev/kvm missing)");
+                }
+                let mut ctl = daemon::spawn_vm(c)?;
+                // Share the reverse listener with the VM's control so the `agent` command can use it.
+                if let Some(l) = &agent_listener {
+                    std::sync::Arc::get_mut(&mut ctl).map(|v| v.agent = Some(l.clone()));
+                }
+                Some(ctl)
+            }
+            None => None,
+        }
     };
     // The daemon-wide listener, so a VM started later by `launch` also gets the agent channel.
     daemon::set_agent_listener(agent_listener.clone());
