@@ -164,7 +164,7 @@ pub fn from_easyos<S: Sys + ?Sized>(sys: &mut S, slot: u64, reason: u64) -> Resu
 
 /// Factory that produces a fresh [`Sys`] per VM/vCPU. On a real easyos every `Sys` is a stateless
 /// handle over global syscalls, so "one per object" is free; in tests it returns a `MockSys`.
-pub type SysFactory = std::sync::Arc<dyn Fn() -> Box<dyn Sys + Send> + Send + Sync>;
+pub type SysFactory = alloc::sync::Arc<dyn Fn() -> Box<dyn Sys + Send> + Send + Sync>;
 
 /// The real easyos syscall backend. Compiled only for the easyos target (a `no_std`-ish build that
 /// provides the `int $0x80` ABI); the host build uses `MockSys` in tests and this type is absent.
@@ -242,7 +242,7 @@ impl EasyosHv {
     where
         F: Fn() -> Box<dyn Sys + Send> + Send + Sync + 'static,
     {
-        Self { factory: std::sync::Arc::new(make) }
+        Self { factory: alloc::sync::Arc::new(make) }
     }
 }
 
@@ -307,6 +307,11 @@ impl EasyosVm {
     ///
     /// Only `[0, pages*4096)` is guest RAM; the EPT page tables live at `PML4_OFF` inside the same
     /// region but are not part of the guest's physical address space, so the map stops before them.
+    ///
+    /// KVM-only: this is a convenience for the host-side tests and any KVM-shaped consumer. The real
+    /// easyos path hands device models `EasyosGuestMem` directly (they are generic over `GuestMem`),
+    /// so the easyos build never needs `vm-memory`/mmap.
+    #[cfg(feature = "kvm")]
     pub fn guest_memory(&self) -> Result<std::sync::Arc<vm_memory::GuestMemoryMmap>, HvError> {
         let len = (self.pages * 0x1000) as usize;
         // SAFETY: `region_va` is the base of a region the VM reserved and `SYS_REGION_MAP` mapped,
@@ -537,7 +542,7 @@ mod vmcs {
 
     /// Pack a `kvm_segment` access-rights field: type | s | dpl<<5 | p<<7, with the "unusable" bit
     /// (bit 16) set when the descriptor is not present — matches what VMX expects.
-    pub fn seg_ar(s: &kvm_bindings::kvm_segment) -> u64 {
+    pub fn seg_ar(s: &crate::hv_regs::Segment) -> u64 {
         let mut ar = (s.type_ as u64)
             | ((s.s as u64) << 4)
             | ((s.dpl as u64) << 5)
@@ -550,16 +555,16 @@ mod vmcs {
 }
 
 impl crate::hv::VcpuSetup for EasyosVcpu {
-    fn get_regs(&mut self) -> Result<kvm_bindings::kvm_regs, crate::hv::HvError> {
+    fn get_regs(&mut self) -> Result<crate::hv_regs::Regs, crate::hv::HvError> {
         // Read the GPR save area + VMCS RIP/RSP/RFLAGS that easyos keeps per-vCPU.
-        let mut r = kvm_bindings::kvm_regs::default();
+        let mut r = crate::hv_regs::Regs::default();
         r.rip = self.sys.vmread(self.slot, vmcs::GUEST_RIP);
         r.rsp = self.sys.vmread(self.slot, vmcs::GUEST_RSP);
         r.rflags = self.sys.vmread(self.slot, vmcs::GUEST_RFLAGS);
         Ok(r)
     }
 
-    fn set_regs(&mut self, regs: &kvm_bindings::kvm_regs) -> Result<(), crate::hv::HvError> {
+    fn set_regs(&mut self, regs: &crate::hv_regs::Regs) -> Result<(), crate::hv::HvError> {
         // RIP/RSP/RFLAGS are VMCS guest-state fields; the general registers go to the GPR save area
         // that the easyos kernel reloads on VM-entry (SYS_VCPU_SETGPR).
         self.sys.vmwrite(self.slot, vmcs::GUEST_RIP, regs.rip);
@@ -588,8 +593,8 @@ impl crate::hv::VcpuSetup for EasyosVcpu {
         Ok(())
     }
 
-    fn get_sregs(&mut self) -> Result<kvm_bindings::kvm_sregs, crate::hv::HvError> {
-        let mut s = kvm_bindings::kvm_sregs::default();
+    fn get_sregs(&mut self) -> Result<crate::hv_regs::Sregs, crate::hv::HvError> {
+        let mut s = crate::hv_regs::Sregs::default();
         s.cr0 = self.sys.vmread(self.slot, vmcs::GUEST_CR0);
         s.cr3 = self.sys.vmread(self.slot, vmcs::GUEST_CR3);
         s.cr4 = self.sys.vmread(self.slot, vmcs::GUEST_CR4);
@@ -601,7 +606,7 @@ impl crate::hv::VcpuSetup for EasyosVcpu {
         Ok(s)
     }
 
-    fn set_sregs(&mut self, s: &kvm_bindings::kvm_sregs) -> Result<(), crate::hv::HvError> {
+    fn set_sregs(&mut self, s: &crate::hv_regs::Sregs) -> Result<(), crate::hv::HvError> {
         self.sys.vmwrite(self.slot, vmcs::GUEST_CR0, s.cr0);
         self.sys.vmwrite(self.slot, vmcs::GUEST_CR3, s.cr3);
         self.sys.vmwrite(self.slot, vmcs::GUEST_CR4, s.cr4);
@@ -633,7 +638,7 @@ impl crate::hv::VcpuSetup for EasyosVcpu {
         Ok(())
     }
 
-    fn set_msrs(&mut self, msrs: &kvm_bindings::Msrs) -> Result<(), crate::hv::HvError> {
+    fn set_msrs(&mut self, msrs: &crate::hv_regs::Msrs) -> Result<(), crate::hv::HvError> {
         // Forward each MSR to the socket via SYS_MSR (write=1). The easyos kernel owns the MSR model
         // (EFER → VMCS guest EFER, GS/STAR/LSTAR → shadow/hardware, others emulated), which is exactly
         // what these boot MSRs need.
@@ -686,6 +691,31 @@ impl crate::hv::GuestMem for EasyosGuestMem {
         }
         Ok(())
     }
+    fn read_u8(&self, gpa: u64) -> Result<u8, crate::hv::HvError> {
+        if gpa + 1 > self.size {
+            return Err(crate::hv::HvError::Backend(format!(
+                "easyos: guest read_u8 @{gpa:#x} out of region"
+            )));
+        }
+        // SAFETY: bounds-checked; the region is guest RAM the VMM owns. Volatile keeps the load
+        // from being elided (the guest writes it via EPT between our accesses).
+        Ok(unsafe { core::ptr::read_volatile((self.va as usize + gpa as usize) as *const u8) })
+    }
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), crate::hv::HvError> {
+        if gpa + buf.len() as u64 > self.size {
+            return Err(crate::hv::HvError::Backend(format!(
+                "easyos: guest read_bytes @{gpa:#x} len {} out of region",
+                buf.len()
+            )));
+        }
+        // SAFETY: bounds-checked; volatile per-byte to observe guest writes.
+        let base = (self.va as usize + gpa as usize) as *const u8;
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = unsafe { core::ptr::read_volatile(base.add(i)) };
+        }
+        Ok(())
+    }
+    fn size(&self) -> u64 { self.size }
 }
 
 #[cfg(test)]
@@ -814,7 +844,7 @@ mod tests {
         let mut v = EasyosVcpu::from_slot(Box::new(s), 1);
 
         // set_regs writes RIP/RSP/RFLAGS to VMCS guest fields (last one wins in the mock).
-        let mut regs = kvm_bindings::kvm_regs::default();
+        let mut regs = crate::hv_regs::Regs::default();
         regs.rip = 0x1_0000;
         regs.rsp = 0x2_0000;
         regs.rflags = 0x2;
@@ -822,7 +852,7 @@ mod tests {
         v.set_regs(&regs).unwrap();
 
         // set_sregs establishes long mode the way Firecracker's LinuxBoot does.
-        let mut sregs = kvm_bindings::kvm_sregs::default();
+        let mut sregs = crate::hv_regs::Sregs::default();
         sregs.cr0 = 0x8000_0001;
         sregs.cr3 = 0x1000;
         sregs.cr4 = 0x20;
@@ -837,8 +867,8 @@ mod tests {
         v.set_sregs(&sregs).unwrap();
 
         // set_msrs forwards each entry to SYS_MSR.
-        let mut msrs = kvm_bindings::Msrs::new(1).unwrap();
-        msrs.as_mut_slice()[0] = kvm_bindings::kvm_msr_entry { index: 0x2ff, reserved: 0, data: 0x806 };
+        let mut msrs = crate::hv_regs::Msrs::new(1);
+        msrs.as_mut_slice()[0] = crate::hv_regs::MsrEntry { index: 0x2ff, reserved: 0, data: 0x806 };
         v.set_msrs(&msrs).unwrap();
     }
 

@@ -13,9 +13,9 @@ use std::os::unix::fs::FileExt;
 
 use vm_memory::{Bytes, GuestAddress};
 
-use crate::pci::{Bar, PciDevice};
+use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_ring;
-use crate::GuestMem;
+use crate::hv::GuestMem;
 
 mod legacy;
 
@@ -253,7 +253,7 @@ impl VirtioPciBlk {
     }
 }
 
-impl PciDevice for VirtioPciBlk {
+impl PciDeviceInfo for VirtioPciBlk {
     fn vendor_id(&self) -> u16 {
         0x1AF4
     } // Red Hat / virtio
@@ -370,48 +370,6 @@ impl PciDevice for VirtioPciBlk {
         }
         for b in data.iter_mut() {
             *b = 0;
-        }
-    }
-
-    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
-        // LEGACY mode: the only BAR is an I/O-port window; serve the 0.9.5 register image.
-        if self.legacy_mode {
-            self.legacy_write(offset, data, mem);
-            return;
-        }
-        if self.is_transitional() && bar == 0 {
-            self.legacy_write(offset, data, mem);
-            return;
-        }
-        if bar as usize == self.msix_bar_index() as usize {
-            if offset < MSIX_TABLE_SIZE {
-                let bytes = unsafe {
-                    // SAFETY: MsixEntry is POD of 4 u32; writing bytes into our own table only.
-                    core::slice::from_raw_parts_mut(
-                        self.msix_table.as_mut_ptr() as *mut u8,
-                        MSIX_ENTRIES * 16,
-                    )
-                };
-                let o = offset as usize;
-                for (k, b) in data.iter().enumerate() {
-                    if let Some(slot) = bytes.get_mut(o + k) {
-                        *slot = *b;
-                    }
-                }
-            }
-            return;
-        }
-        match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
-                self.write_common(o - COMMON_OFF, data);
-            }
-            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
-                // Queue notify: value is the queue index (we have one queue, index 0). After
-                // servicing, raise the queue's MSI-X vector if the guest armed one.
-                self.process(mem);
-                self.raise_queue_msix();
-            }
-            _ => {}
         }
     }
 
@@ -551,6 +509,50 @@ impl PciDevice for VirtioPciBlk {
         } else if off == msix_at + 3 {
             self.msix_enable = val & 0x80 != 0;
             self.msix_function_mask = val & 0x40 != 0;
+        }
+    }
+}
+
+impl<M: GuestMem> PciDevice<M> for VirtioPciBlk {
+    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
+        // LEGACY mode: the only BAR is an I/O-port window; serve the 0.9.5 register image.
+        if self.legacy_mode {
+            self.legacy_write(offset, data, mem);
+            return;
+        }
+        if self.is_transitional() && bar == 0 {
+            self.legacy_write(offset, data, mem);
+            return;
+        }
+        if bar as usize == self.msix_bar_index() as usize {
+            if offset < MSIX_TABLE_SIZE {
+                let bytes = unsafe {
+                    // SAFETY: MsixEntry is POD of 4 u32; writing bytes into our own table only.
+                    core::slice::from_raw_parts_mut(
+                        self.msix_table.as_mut_ptr() as *mut u8,
+                        MSIX_ENTRIES * 16,
+                    )
+                };
+                let o = offset as usize;
+                for (k, b) in data.iter().enumerate() {
+                    if let Some(slot) = bytes.get_mut(o + k) {
+                        *slot = *b;
+                    }
+                }
+            }
+            return;
+        }
+        match offset {
+            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
+                self.write_common(o - COMMON_OFF, data);
+            }
+            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
+                // Queue notify: value is the queue index (we have one queue, index 0). After
+                // servicing, raise the queue's MSI-X vector if the guest armed one.
+                self.process(mem);
+                self.raise_queue_msix();
+            }
+            _ => {}
         }
     }
 }
@@ -701,15 +703,15 @@ impl VirtioPciBlk {
         self.legacy_read_impl(offset, data)
     }
 
-    fn legacy_write(&mut self, offset: u64, data: &[u8], mem: &GuestMem) {
+    fn legacy_write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) {
         self.legacy_write_impl(offset, data, mem)
     }
 
 
-    fn read_desc(&self, mem: &GuestMem, idx: u16) -> Desc {
+    fn read_desc<M: GuestMem>(&self, mem: &M, idx: u16) -> Desc {
         let base = self.queue.desc + (idx as u64) * 16;
         let mut b = [0u8; 16];
-        mem.read_slice(&mut b, GuestAddress(base)).ok();
+        mem.read_bytes(base, &mut b).ok();
         Desc {
             addr: virtio_ring::le_u64(&b, 0).unwrap_or(0),
             len: virtio_ring::le_u32(&b, 8).unwrap_or(0),
@@ -718,7 +720,7 @@ impl VirtioPciBlk {
         }
     }
 
-    fn collect_chain(&self, mem: &GuestMem, head: u16) -> Vec<Desc> {
+    fn collect_chain<M: GuestMem>(&self, mem: &M, head: u16) -> Vec<Desc> {
         let mut chain = Vec::new();
         let mut idx = head;
         let mut guard = 0;
@@ -744,7 +746,7 @@ impl VirtioPciBlk {
                     }
                     let mut b = [0u8; 16];
                     if mem
-                        .read_slice(&mut b, GuestAddress(d.addr + (j as u64) * 16))
+                        .read_bytes(d.addr + (j as u64) * 16, &mut b)
                         .is_err()
                     {
                         break;
@@ -775,28 +777,28 @@ impl VirtioPciBlk {
         chain
     }
 
-    fn process(&mut self, mem: &GuestMem) {
+    fn process<M: GuestMem>(&mut self, mem: &M) {
         let q = self.queue;
         if !q.ready || q.num == 0 {
             return;
         }
         let mut idx_b = [0u8; 2];
-        mem.read_slice(&mut idx_b, GuestAddress(q.avail + 2)).ok();
+        mem.read_bytes(q.avail + 2, &mut idx_b).ok();
         let avail_idx = u16::from_le_bytes(idx_b);
         while self.queue.last_avail != avail_idx {
             let slot = (self.queue.last_avail % q.num) as u64;
             let mut hb = [0u8; 2];
-            mem.read_slice(&mut hb, GuestAddress(q.avail + 4 + slot * 2))
+            mem.read_bytes(q.avail + 4 + slot * 2, &mut hb)
                 .ok();
             let head = u16::from_le_bytes(hb);
             let written = self.handle_chain(mem, head);
             let mut uidx_b = [0u8; 2];
-            mem.read_slice(&mut uidx_b, GuestAddress(q.used + 2)).ok();
+            mem.read_bytes(q.used + 2, &mut uidx_b).ok();
             let used_idx = u16::from_le_bytes(uidx_b);
             let entry = q.used + 4 + (used_idx as u64 % q.num as u64) * 8;
-            let _ = mem.write_obj(head as u32, GuestAddress(entry));
-            let _ = mem.write_obj(written, GuestAddress(entry + 4));
-            let _ = mem.write_obj(used_idx.wrapping_add(1), GuestAddress(q.used + 2));
+            let _ = mem.write_obj(head as u32, entry);
+            let _ = mem.write_obj(written, entry + 4);
+            let _ = mem.write_obj(used_idx.wrapping_add(1), q.used + 2);
             self.queue.last_avail = self.queue.last_avail.wrapping_add(1);
         }
         // MSI-X only: the queue-completion interrupt is delivered by raising the queue's MSI-X vector
@@ -828,13 +830,13 @@ impl VirtioPciBlk {
         }
     }
 
-    fn handle_chain(&mut self, mem: &GuestMem, head: u16) -> u32 {
+    fn handle_chain<M: GuestMem>(&mut self, mem: &M, head: u16) -> u32 {
         let chain = self.collect_chain(mem, head);
         if chain.len() < 2 {
             return 0;
         }
         let mut hdr = [0u8; 16];
-        mem.read_slice(&mut hdr, GuestAddress(chain[0].addr)).ok();
+        mem.read_bytes(chain[0].addr, &mut hdr).ok();
         let Some(req_type) = virtio_ring::le_u32(&hdr, 0) else {
             return 0;
         };
@@ -855,7 +857,7 @@ impl VirtioPciBlk {
                         status = 1;
                         break;
                     }
-                    let _ = mem.write_slice(&buf, GuestAddress(d.addr));
+                    let _ = mem.write_bytes(d.addr, &buf);
                     off += d.len as u64;
                 }
             }
@@ -864,7 +866,7 @@ impl VirtioPciBlk {
                 let mut off = sector * SECTOR;
                 for d in data_descs {
                     let mut buf = vec![0u8; d.len as usize];
-                    let _ = mem.read_slice(&mut buf, GuestAddress(d.addr));
+                    let _ = mem.read_bytes(d.addr, &mut buf);
                     if self.disk.write_at(&buf, off).is_err() {
                         status = 1;
                         break;
@@ -882,7 +884,7 @@ impl VirtioPciBlk {
                     for i in 0..n {
                         let mut rec = [0u8; 16];
                         if mem
-                            .read_slice(&mut rec, GuestAddress(d.addr + (i as u64) * 16))
+                            .read_bytes(d.addr + (i as u64) * 16, &mut rec)
                             .is_err()
                         {
                             break;
@@ -908,13 +910,13 @@ impl VirtioPciBlk {
                     let mut buf = vec![0u8; d.len as usize];
                     let n = id.len().min(buf.len());
                     buf[..n].copy_from_slice(&id[..n]);
-                    let _ = mem.write_slice(&buf, GuestAddress(d.addr));
+                    let _ = mem.write_bytes(d.addr, &buf);
                 }
             }
             _ => status = 2,
         }
         if status_desc.flags & VIRTQ_DESC_F_WRITE != 0 {
-            let _ = mem.write_obj(status, GuestAddress(status_desc.addr));
+            let _ = mem.write_obj(status, status_desc.addr);
         }
         if req_type == VIRTIO_BLK_T_IN {
             data_descs.iter().map(|d| d.len).sum::<u32>() + 1

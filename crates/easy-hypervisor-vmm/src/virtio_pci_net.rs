@@ -12,9 +12,9 @@
 //! 1 = transmitq), so num_queues = 2.
 
 #![allow(clippy::absurd_extreme_comparisons)] // virtio-pci caps range starts at COMMON_OFF=0
-use crate::pci::{Bar, PciDevice};
+use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_net::{Queue, VirtioNetMmio, QUEUE_MAX};
-use crate::GuestMem;
+use crate::hv::GuestMem;
 
 // BAR0 layout (same silicon as the gpu/blk transports).
 const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg
@@ -394,7 +394,7 @@ impl VirtioPciNet {
 
     /// Apply a legacy 0.9.5 I/O-window write: guest features, per-queue PFN (translates to the core
     /// ring addresses), queue-select, queue-notify (drives TX/RX), status, and ISR-ack.
-    fn legacy_write(&mut self, offset: u64, data: &[u8], mem: &GuestMem) {
+    fn legacy_write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) {
         let v32 = || Self::u32_at(data);
         match offset {
             0x04..=0x07 => {
@@ -470,7 +470,8 @@ impl VirtioPciNet {
     }
 }
 
-impl PciDevice for VirtioPciNet {
+impl PciDeviceInfo for VirtioPciNet {
+
     fn vendor_id(&self) -> u16 {
         0x1AF4
     }
@@ -587,53 +588,6 @@ impl PciDevice for VirtioPciNet {
         }
         for b in data.iter_mut() {
             *b = 0;
-        }
-    }
-
-    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
-        if self.legacy_mode {
-            self.legacy_write(offset, data, mem);
-            return;
-        }
-        if self.is_transitional() && bar == 0 {
-            self.legacy_write(offset, data, mem);
-            return;
-        }
-        if bar as usize == self.msix_bar_index() as usize {
-            if offset < MSIX_TABLE_SIZE {
-                let bytes = unsafe {
-                    core::slice::from_raw_parts_mut(self.msix_table.as_mut_ptr() as *mut u8, MSIX_ENTRIES * 16)
-                };
-                let o = offset as usize;
-                for (k, b) in data.iter().enumerate() {
-                    if let Some(slot) = bytes.get_mut(o + k) {
-                        *slot = *b;
-                    }
-                }
-            }
-            return;
-        }
-        match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
-                self.write_common(o - COMMON_OFF, data)
-            }
-            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
-                // Queue notify: the written u16 value is the virtqueue index (0=rx, 1=tx). After
-                // servicing, raise that queue's MSI-X vector if the guest enabled MSI-X + mapped one
-                // (otherwise the INTx path in irq_actions delivers it).
-                let idx = Self::u16_at(data) as u32;
-                self.core.queue_sel = idx;
-                let _ = self.core.write(0x050, &idx.to_le_bytes(), mem);
-                // The loopback/slirp path answers DHCP/ARP during TX processing by enqueueing
-                // replies on the RECEIVE queue (0). Under MSI-X the guest only gets woken by the
-                // vector of a queue whose used ring advanced, so raising only the notified (TX)
-                // queue's vector left RX completions un-interrupted and the guest rarely polled
-                // them (OpenBSD re-DISCOVERed forever, Linux/BSD merely slow). Raise BOTH queues'
-                // vectors after a notify: harmless if one didn't advance, correct when it did.
-                self.raise_queue_msix(0);
-                self.raise_queue_msix(1);
-            }
-            _ => {}
         }
     }
 
@@ -798,6 +752,57 @@ impl PciDevice for VirtioPciNet {
     }
 }
 
+impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
+    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
+        if self.legacy_mode {
+            self.legacy_write(offset, data, mem);
+            return;
+        }
+        if self.is_transitional() && bar == 0 {
+            self.legacy_write(offset, data, mem);
+            return;
+        }
+        if bar as usize == self.msix_bar_index() as usize {
+            if offset < MSIX_TABLE_SIZE {
+                let bytes = unsafe {
+                    core::slice::from_raw_parts_mut(self.msix_table.as_mut_ptr() as *mut u8, MSIX_ENTRIES * 16)
+                };
+                let o = offset as usize;
+                for (k, b) in data.iter().enumerate() {
+                    if let Some(slot) = bytes.get_mut(o + k) {
+                        *slot = *b;
+                    }
+                }
+            }
+            return;
+        }
+        match offset {
+            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
+                self.write_common(o - COMMON_OFF, data)
+            }
+            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
+                // Queue notify: the written u16 value is the virtqueue index (0=rx, 1=tx). After
+                // servicing, raise that queue's MSI-X vector if the guest enabled MSI-X + mapped one
+                // (otherwise the INTx path in irq_actions delivers it).
+                let idx = Self::u16_at(data) as u32;
+                self.core.queue_sel = idx;
+                let _ = self.core.write(0x050, &idx.to_le_bytes(), mem);
+                // The loopback/slirp path answers DHCP/ARP during TX processing by enqueueing
+                // replies on the RECEIVE queue (0). Under MSI-X the guest only gets woken by the
+                // vector of a queue whose used ring advanced, so raising only the notified (TX)
+                // queue's vector left RX completions un-interrupted and the guest rarely polled
+                // them (OpenBSD re-DISCOVERed forever, Linux/BSD merely slow). Raise BOTH queues'
+                // vectors after a notify: harmless if one didn't advance, correct when it did.
+                self.raise_queue_msix(0);
+                self.raise_queue_msix(1);
+            }
+            _ => {}
+        }
+    }
+
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,7 +811,7 @@ mod tests {
     #[test]
     fn ids_and_caps() {
         // Default is qemu's virtio-net-pci shape: transitional id 0x1000, rev 0.
-        let mut br = PciBridge::new();
+        let mut br: PciBridge = PciBridge::new();
         br.add(0, 5, 0, Box::new(VirtioPciNet::new(18)));
         let id = br.read_config(0, 5, 0, 0x00, 4);
         assert_eq!(id & 0xffff, 0x1AF4);

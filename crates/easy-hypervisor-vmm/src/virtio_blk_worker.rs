@@ -12,9 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
-use virtio_queue::{QueueOwnedT as _, QueueT as _};
 
-use crate::virtio_ring::{Desc, QUEUE_MAX};
+use crate::virtio_ring::{Desc, Ring, QUEUE_MAX};
 
 const SECTOR: u64 = 512;
 
@@ -100,7 +99,7 @@ fn worker_main(
         use std::os::unix::io::AsRawFd;
         e.as_raw_fd()
     });
-    let mut q = virtio_queue::Queue::new(QUEUE_MAX).expect("valid");
+    let mut q = Ring::new();
     let mut first = true;
     let mut inflight: Vec<(u16, u64, bool, u32)> = Vec::new();
 
@@ -131,10 +130,10 @@ fn worker_main(
         {
             let mut g = shared.geom.lock().unwrap_or_else(|e| e.into_inner());
             if g.dirty || first {
-                let _ = q.try_set_size(g.size.max(1).min(QUEUE_MAX));
-                let _ = q.try_set_desc_table_address(GuestAddress(g.desc));
-                let _ = q.try_set_avail_ring_address(GuestAddress(g.avail));
-                let _ = q.try_set_used_ring_address(GuestAddress(g.used));
+                q.num = g.size.max(1).min(QUEUE_MAX) as u32;
+                q.desc = g.desc;
+                q.avail = g.avail;
+                q.used = g.used;
                 q.set_ready(g.ready);
                 g.dirty = false;
                 first = false;
@@ -157,7 +156,7 @@ fn worker_main(
                     if sw {
                         let _ = mem.write_obj(if ok { 0u8 } else { 1u8 }, GuestAddress(addr));
                     }
-                    let _ = q.add_used(&*mem, h, used);
+                    let _ = q.post_used(&*mem, h, used);
                     posted = true;
                 }
             }
@@ -166,21 +165,13 @@ fn worker_main(
         // 2) Drain all currently-available chains and SUBMIT them (no wait) — the guest keeps running and
         //    adding more, so this batch can be large. Non-overlappable chains served inline.
         let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
-        if let Ok(iter) = q.iter(&*mem) {
-            for chain in iter {
-                let head = chain.head_index();
-                let descs: Vec<Desc> = chain
-                    .map(|d| Desc { addr: d.addr().0, len: d.len(), flags: d.flags(), next: d.next() })
-                    .collect();
-                chains.push((head, descs));
-            }
-        }
+        q.collect_avail(&*mem, &mut chains);
         if !chains.is_empty() {
             {
                 let mut sq = ring.submission();
                 for (head, chain) in &chains {
                     if chain.len() < 2 {
-                        let _ = q.add_used(&*mem, *head, 0);
+                        let _ = q.post_used(&*mem, *head, 0);
                         posted = true;
                         continue;
                     }
@@ -232,7 +223,7 @@ fn worker_main(
                         if status_desc.flags & 2 != 0 {
                             let _ = mem.write_obj(0u8, GuestAddress(status_desc.addr));
                         }
-                        let _ = q.add_used(&*mem, *head, used);
+                        let _ = q.post_used(&*mem, *head, used);
                         posted = true;
                     }
                 }

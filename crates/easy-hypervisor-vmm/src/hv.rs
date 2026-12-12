@@ -238,34 +238,39 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
 ///
 /// Default methods return `HvError::Unavailable` so a backend only implements what it supports; the
 /// planner in `machine_create` should prefer the concrete path available for the selected backend.
+///
+/// Gated behind the `kvm` feature: its register vocabulary is `kvm_bindings`, which is std-only. The
+/// backend-neutral core (`GuestMem`, `Exit`, device models) does not need it.
+// (The seam now speaks the neutral `crate::hv_regs` types, so it builds without `kvm_bindings`; it
+//  is kept available on every build that includes a vCPU setup backend.)
 pub trait VcpuSetup {
     /// Read the architectural general-purpose register state.
-    fn get_regs(&mut self) -> Result<kvm_bindings::kvm_regs, HvError> {
+    fn get_regs(&mut self) -> Result<crate::hv_regs::Regs, HvError> {
         Err(HvError::Unavailable("get_regs".into()))
     }
     /// Write general-purpose registers (RIP/RSP/RFLAGS/RSI/...). Maps to VMCS guest RIP/RSP/RFLAGS
     /// and the GPR save area.
-    fn set_regs(&mut self, _regs: &kvm_bindings::kvm_regs) -> Result<(), HvError> {
+    fn set_regs(&mut self, _regs: &crate::hv_regs::Regs) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_regs".into()))
     }
     /// Read the architectural control/segment state (CR0/3/4, EFER, CS/DS/…, GDT/IDT base/limit).
-    fn get_sregs(&mut self) -> Result<kvm_bindings::kvm_sregs, HvError> {
+    fn get_sregs(&mut self) -> Result<crate::hv_regs::Sregs, HvError> {
         Err(HvError::Unavailable("get_sregs".into()))
     }
     /// Write control/segment state. Maps to the VMCS guest CR/segment/descriptor-table fields.
-    fn set_sregs(&mut self, _sregs: &kvm_bindings::kvm_sregs) -> Result<(), HvError> {
+    fn set_sregs(&mut self, _sregs: &crate::hv_regs::Sregs) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_sregs".into()))
     }
     /// Write one or more MSRs. Maps to `SYS_MSR` / `SYS_VCPU_SETMSRSHADOW` / VMCS entry+exit MSR lists.
-    fn set_msrs(&mut self, _msrs: &kvm_bindings::Msrs) -> Result<(), HvError> {
+    fn set_msrs(&mut self, _msrs: &crate::hv_regs::Msrs) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_msrs".into()))
     }
     /// Write the FPU/SSE state.
-    fn set_fpu(&mut self, _fpu: &kvm_bindings::kvm_fpu) -> Result<(), HvError> {
+    fn set_fpu(&mut self, _fpu: &crate::hv_regs::Fpu) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_fpu".into()))
     }
     /// Write the local-APIC register block.
-    fn set_lapic(&mut self, _lapic: &kvm_bindings::kvm_lapic_state) -> Result<(), HvError> {
+    fn set_lapic(&mut self, _lapic: &crate::hv_regs::LapicState) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_lapic".into()))
     }
 }
@@ -287,6 +292,103 @@ pub trait GuestMem {
     /// Write a single byte at `gpa`. Default: unsupported (backends override write_u64/write_bytes).
     fn write_u8(&self, _gpa: u64, _b: u8) -> Result<(), HvError> {
         Err(HvError::Unavailable("write_u8".into()))
+    }
+    /// Read a little-endian u64 at `gpa`.
+    fn read_u64(&self, gpa: u64) -> Result<u64, HvError> {
+        let mut b = [0u8; 8];
+        self.read_bytes(gpa, &mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    /// Read exactly `buf.len()` bytes from `gpa`.
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), HvError> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = self.read_u8(gpa + i as u64)?;
+        }
+        Ok(())
+    }
+    /// Read a single byte at `gpa`. Default: unsupported (backends override read_bytes).
+    fn read_u8(&self, _gpa: u64) -> Result<u8, HvError> {
+        Err(HvError::Unavailable("read_u8".into()))
+    }
+    /// Read a `T` (a POD `Copy` type, e.g. `u32`, `u64`, a repr(C) header) from `gpa`, little-endian
+    /// byte order as stored. Mirrors `vm_memory::Bytes::read_obj` so device code is backend-neutral.
+    fn read_obj<T: Copy>(&self, gpa: u64) -> Result<T, HvError> {
+        let mut buf = [0u8; 16];
+        let n = core::mem::size_of::<T>();
+        // T is used by devices only for scalar/header types; guard against an outsized T.
+        if n > buf.len() {
+            return Err(HvError::Unavailable("read_obj: object too large".into()));
+        }
+        self.read_bytes(gpa, &mut buf[..n])?;
+        // SAFETY: `buf[..n]` was fully initialized by read_bytes and n == size_of::<T>(); T is Copy
+        // POD, so reading it out of the byte buffer is a plain copy with no drop obligation.
+        Ok(unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const T) })
+    }
+    /// Write `value` (a POD `Copy` type) at `gpa`. Mirrors `vm_memory::Bytes::write_obj`.
+    fn write_obj<T: Copy>(&self, value: T, gpa: u64) -> Result<(), HvError> {
+        let n = core::mem::size_of::<T>();
+        let mut buf = [0u8; 16];
+        if n > buf.len() {
+            return Err(HvError::Unavailable("write_obj: object too large".into()));
+        }
+        // SAFETY: source is a valid T; we copy exactly size_of::<T>() bytes into the byte buffer.
+        unsafe { core::ptr::copy_nonoverlapping(&value as *const T as *const u8, buf.as_mut_ptr(), n) };
+        self.write_bytes(gpa, &buf[..n])
+    }
+    /// Total guest RAM size in bytes (for bounds checks / device config).
+    fn size(&self) -> u64;
+
+    /// A contiguous host view of the guest bytes at `gpa` (`len` bytes), for zero-copy paths such as
+    /// io_uring / O_DIRECT that need a raw pointer into guest RAM. Returns `None` when the range is
+    /// not (or not known to be) contiguous, or the backend cannot expose a stable host pointer
+    /// (e.g. easyos, where the region is mapped but a device may prefer the copy path). Callers MUST
+    /// treat `None` as "fall back to read_bytes/write_bytes" — never as an error. The returned slice
+    /// is valid only while the `GuestMem` (and its backing mapping) is alive.
+    fn host_slice(&self, _gpa: u64, _len: usize) -> Option<&[u8]> {
+        None
+    }
+    /// Mutable variant of [`GuestMem::host_slice`] for device-writable (guest-read) buffers.
+    fn host_slice_mut(&self, _gpa: u64, _len: usize) -> Option<&mut [u8]> {
+        None
+    }
+}
+
+/// Devices are often handed a shared `Arc` of the backend's guest memory (e.g. `&ctx.memory` is
+/// `&Arc<GuestMemoryMmap>`). Forward the whole `GuestMem` surface through the `Arc` so a generic
+/// `M: GuestMem` bound accepts it unchanged on both backends.
+impl<T: GuestMem + ?Sized> GuestMem for alloc::sync::Arc<T> {
+    fn write_u64(&self, gpa: u64, value: u64) -> Result<(), HvError> {
+        (**self).write_u64(gpa, value)
+    }
+    fn write_bytes(&self, gpa: u64, bytes: &[u8]) -> Result<(), HvError> {
+        (**self).write_bytes(gpa, bytes)
+    }
+    fn write_u8(&self, gpa: u64, b: u8) -> Result<(), HvError> {
+        (**self).write_u8(gpa, b)
+    }
+    fn read_u64(&self, gpa: u64) -> Result<u64, HvError> {
+        (**self).read_u64(gpa)
+    }
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), HvError> {
+        (**self).read_bytes(gpa, buf)
+    }
+    fn read_u8(&self, gpa: u64) -> Result<u8, HvError> {
+        (**self).read_u8(gpa)
+    }
+    fn read_obj<T2: Copy>(&self, gpa: u64) -> Result<T2, HvError> {
+        (**self).read_obj(gpa)
+    }
+    fn write_obj<T2: Copy>(&self, value: T2, gpa: u64) -> Result<(), HvError> {
+        (**self).write_obj(value, gpa)
+    }
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
+    fn host_slice(&self, gpa: u64, len: usize) -> Option<&[u8]> {
+        (**self).host_slice(gpa, len)
+    }
+    fn host_slice_mut(&self, gpa: u64, len: usize) -> Option<&mut [u8]> {
+        (**self).host_slice_mut(gpa, len)
     }
 }
 

@@ -774,7 +774,7 @@ impl MicroVm {
 
         let regs = if multiboot {
             // MULTIBOOT v1: %eax = 0x2BADB002, %ebx = &multiboot_info; 32-bit PM, paging off.
-            kvm_bindings::kvm_regs {
+            crate::hv_regs::Regs {
                 rflags: 0x2,
                 rax: multiboot::MULTIBOOT_BOOT_MAGIC as u64,
                 rbx: multiboot::MB_INFO_ADDR,
@@ -790,7 +790,7 @@ impl MicroVm {
             // the kernel subtract twice, leaving a raw physical pointer used as virtual -> bogus memory
             // map -> CR3 far outside RAM -> #PF (KVM_EXIT_INTERNAL_ERROR DELIVERY_EV). NetBSD reads the raw
             // address directly. Both want the raw physical value, so there is no bias to apply.
-            kvm_bindings::kvm_regs {
+            crate::hv_regs::Regs {
                 rflags: 0x2,
                 rbx: PVH_START_INFO_ADDR,
                 rip: entry,
@@ -821,7 +821,7 @@ impl MicroVm {
     pub(crate) fn setup_uefi_reset(&self, vcpu: &mut impl crate::hv::VcpuSetup) -> Result<(), VmmError> {
         let mut sregs = vcpu.get_sregs()?;
         // Real-mode code segment at the reset base with a 64 KiB limit.
-        sregs.cs = kvm_bindings::kvm_segment {
+        sregs.cs = crate::hv_regs::Segment {
             base: 0xFFFF_0000,
             limit: 0xFFFF,
             selector: 0xF000,
@@ -837,7 +837,7 @@ impl MicroVm {
             padding: 0,
         };
         // Real-mode data segments, flat base 0.
-        let data = kvm_bindings::kvm_segment {
+        let data = crate::hv_regs::Segment {
             base: 0,
             limit: 0xFFFF,
             selector: 0,
@@ -868,7 +868,7 @@ impl MicroVm {
         sregs.idt.limit = 0xFFFF;
         vcpu.set_sregs(&sregs)?;
         // EIP = 0xFFF0; CS:base 0xFFFF0000 => linear 0xFFFFFFF0.
-        let regs = kvm_bindings::kvm_regs {
+        let regs = crate::hv_regs::Regs {
             rip: 0xFFF0,
             rflags: 0x2,
             ..Default::default()
@@ -921,7 +921,7 @@ impl MicroVm {
         sregs.efer |= EFER_LME | EFER_LMA;
         vcpu.set_sregs(&sregs)?;
 
-        let regs = kvm_bindings::kvm_regs {
+        let regs = crate::hv_regs::Regs {
             rflags: 0x2,
             rip,
             rsp: BOOT_STACK_POINTER,

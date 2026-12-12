@@ -15,11 +15,15 @@
 //!   4. Build identity page tables (first 1 GiB, 2 MiB pages) and a boot GDT; set CR0/CR3/CR4/EFER and
 //!      the segments for 64-bit long mode.
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
-pub mod acpi;
-pub mod acpi_aml;
-pub mod acpi_pm;
-pub mod cpuio;
-pub mod exec;
+
+// `alloc` is available on both the std (Linux/KVM) and the planned `no_std` (easyos) builds, so
+// shared, backend-neutral code can `use alloc::…` directly. Under std this is a no-op re-export.
+extern crate alloc;
+
+// ---- Backend-neutral core: always built ------------------------------------------------
+// `hv` holds the hypervisor seam (Exit/IoAccess, HvError, GuestMem, the backend traits);
+// `virtio_ring` is the backend-neutral split-virtqueue walker. Both are generic over `GuestMem`
+// and pull in no KVM/vm-memory/libc/tokio. This is the "same code" the easyos build compiles.
 pub mod hv;
 pub mod hv_easyos;
 pub mod hv_kvm;
@@ -37,6 +41,13 @@ pub mod mptable;
 pub mod nvme;
 pub mod pci;
 pub mod pit_pic;
+pub mod hv_regs;
+pub mod acpi;
+pub mod acpi_aml;
+pub mod acpi_pm;
+pub mod cpuio;
+pub mod exec;
+pub mod vnc;
 pub mod smbios;
 pub mod virtio_pci_blk;
 pub mod virtio_pci_gpu;
@@ -75,13 +86,13 @@ pub mod virtio_gpu;
 pub mod virtio_input;
 pub mod virtio_net;
 pub mod virtio_ring;
-pub mod vnc;
+
 
 use std::io::Write;
 use std::sync::Arc;
 
 use kvm_ioctls::{Kvm, VcpuExit};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 use easy_hypervisor_config::{MachineConfig, MachineKind};
 use virtio_blk::VirtioBlkMmio;
@@ -384,7 +395,7 @@ pub struct MicroVm {
     pub(crate) vp_yield: std::sync::Arc<cpuio::NeedsYield>,
 }
 
-fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {
+fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> crate::hv_regs::Segment {
     let get = |v: u64, shift: u64, mask: u64| ((v & mask) >> shift) as u32;
     let base: u64 = ((entry & 0xFF00_0000_0000_0000) >> 32)
         | ((entry & 0x0000_00FF_0000_0000) >> 16)
@@ -395,7 +406,7 @@ fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segmen
         limit = (limit << 12) | 0xFFF;
     }
     let p = ((entry >> 47) & 1) as u8;
-    kvm_bindings::kvm_segment {
+    crate::hv_regs::Segment {
         base,
         limit,
         selector: (table_index as u16) * 8,
@@ -424,12 +435,43 @@ fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
 /// validates the GPA range, so an out-of-range write becomes an `HvError`.
 impl crate::hv::GuestMem for GuestMemoryMmap {
     fn write_u64(&self, gpa: u64, value: u64) -> Result<(), crate::hv::HvError> {
-        self.write_obj(value, GuestAddress(gpa))
+        vm_memory::Bytes::write_obj(self, value, GuestAddress(gpa))
             .map_err(|e| crate::hv::HvError::Backend(format!("guest write_u64 @{gpa:#x}: {e}")))
     }
     fn write_bytes(&self, gpa: u64, bytes: &[u8]) -> Result<(), crate::hv::HvError> {
         self.write_slice(bytes, GuestAddress(gpa))
             .map_err(|e| crate::hv::HvError::Backend(format!("guest write_bytes @{gpa:#x}: {e}")))
+    }
+    fn read_u8(&self, gpa: u64) -> Result<u8, crate::hv::HvError> {
+        vm_memory::Bytes::read_obj(self, GuestAddress(gpa))
+            .map_err(|e| crate::hv::HvError::Backend(format!("guest read_u8 @{gpa:#x}: {e}")))
+    }
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), crate::hv::HvError> {
+        self.read_slice(buf, GuestAddress(gpa))
+            .map_err(|e| crate::hv::HvError::Backend(format!("guest read_bytes @{gpa:#x}: {e}")))
+    }
+    fn size(&self) -> u64 { self.last_addr().0.saturating_add(1) }
+    fn host_slice(&self, gpa: u64, len: usize) -> Option<&[u8]> {
+        // Expose a raw host view only when the range lies in one region (a stable mmap). Multi-region
+        // straddles fall back to the copy path by returning None.
+        let addr = GuestAddress(gpa);
+        let region = self.find_region(addr)?;
+        if gpa.saturating_sub(region.start_addr().0).saturating_add(len as u64) > region.len() {
+            return None;
+        }
+        let host = self.get_host_address(addr).ok()? as *const u8;
+        // SAFETY: the range is within one region's mapped host memory, and the region outlives `self`.
+        Some(unsafe { core::slice::from_raw_parts(host, len) })
+    }
+    fn host_slice_mut(&self, gpa: u64, len: usize) -> Option<&mut [u8]> {
+        let addr = GuestAddress(gpa);
+        let region = self.find_region(addr)?;
+        if gpa.saturating_sub(region.start_addr().0).saturating_add(len as u64) > region.len() {
+            return None;
+        }
+        let host = self.get_host_address(addr).ok()? as *mut u8;
+        // SAFETY: as above; devices own the guest buffer for the duration of the call.
+        Some(unsafe { core::slice::from_raw_parts_mut(host, len) })
     }
 }
 

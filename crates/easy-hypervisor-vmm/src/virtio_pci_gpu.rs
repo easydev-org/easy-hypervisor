@@ -9,9 +9,9 @@
 #![allow(clippy::absurd_extreme_comparisons)] // virtio-pci caps range starts at COMMON_OFF=0
 use vm_memory::GuestAddress;
 
-use crate::pci::{Bar, PciDevice};
+use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_gpu::{GpuCore, Queue, QUEUE_MAX};
-use crate::GuestMem;
+use crate::hv::GuestMem;
 
 // BAR0 layout (same silicon as the blk transport).
 const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg
@@ -241,7 +241,7 @@ impl VirtioPciGpu {
     }
 }
 
-impl PciDevice for VirtioPciGpu {
+impl PciDeviceInfo for VirtioPciGpu {
     fn vendor_id(&self) -> u16 {
         0x1AF4
     }
@@ -338,70 +338,7 @@ impl PciDevice for VirtioPciGpu {
         }
     }
 
-    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
-        if bar == 1 {
-            if offset < 0x1000 {
-                // MSI-X table entry writes: byte-granular into the u32 fields of entry `idx`.
-                let o = offset as usize;
-                let idx = o / 16;
-                let field = o % 16;
-                if idx < MSIX_ENTRIES {
-                    let mut b = [0u8; 16];
-                    {
-                        let e = &self.msix_table[idx];
-                        b[0..4].copy_from_slice(&e.msg_addr_lo.to_le_bytes());
-                        b[4..8].copy_from_slice(&e.msg_addr_hi.to_le_bytes());
-                        b[8..12].copy_from_slice(&e.msg_data.to_le_bytes());
-                        b[12..16].copy_from_slice(&e.vector_ctl.to_le_bytes());
-                    }
-                    for (k, &v) in data.iter().enumerate() {
-                        if field + k < 16 {
-                            b[field + k] = v;
-                        }
-                    }
-                    let e = &mut self.msix_table[idx];
-                    e.msg_addr_lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                    e.msg_addr_hi = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-                    e.msg_data = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
-                    e.vector_ctl = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
-                }
-            }
-            return;
-        }
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            let v = data.iter().rev().fold(0u64, |a, &b| (a << 8) | b as u64);
-            tracing::debug!(
-                off = format!("{:#x}", offset),
-                val = format!("{:#x}", v),
-                len = data.len(),
-                "VWR RAW"
-            );
-        }
-        match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
-                self.write_common(o - COMMON_OFF, data)
-            }
-            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
-                // Queue notify: the written u16 value is the virtqueue index. Service the ring, then
-                // deliver the completion MSI-X (Windows' virtio-gpu driver blocks on it).
-                let idx = Self::u16_at(data) as u32;
-                self.core.notify(idx, mem);
-                if (idx as usize) < 2 {
-                    self.raise_queue_msix(idx as usize);
-                }
-            }
-            o if o >= DEVICE_CFG_OFF && o < DEVICE_CFG_OFF + 0x100 => {
-                let coff = o - DEVICE_CFG_OFF;
-                if coff == 4 {
-                    // events_clear
-                    if let Some(&b) = data.first() {
-                        self.core.clear_events(b as u32);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+
 
     fn config_caps(&self) -> Option<Vec<u8>> {
         // Capability chain laid out EXACTLY like the working virtio-blk device:
@@ -508,6 +445,72 @@ impl PciDevice for VirtioPciGpu {
     }
 }
 
+impl<M: GuestMem> PciDevice<M> for VirtioPciGpu {    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
+        if bar == 1 {
+            if offset < 0x1000 {
+                // MSI-X table entry writes: byte-granular into the u32 fields of entry `idx`.
+                let o = offset as usize;
+                let idx = o / 16;
+                let field = o % 16;
+                if idx < MSIX_ENTRIES {
+                    let mut b = [0u8; 16];
+                    {
+                        let e = &self.msix_table[idx];
+                        b[0..4].copy_from_slice(&e.msg_addr_lo.to_le_bytes());
+                        b[4..8].copy_from_slice(&e.msg_addr_hi.to_le_bytes());
+                        b[8..12].copy_from_slice(&e.msg_data.to_le_bytes());
+                        b[12..16].copy_from_slice(&e.vector_ctl.to_le_bytes());
+                    }
+                    for (k, &v) in data.iter().enumerate() {
+                        if field + k < 16 {
+                            b[field + k] = v;
+                        }
+                    }
+                    let e = &mut self.msix_table[idx];
+                    e.msg_addr_lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    e.msg_addr_hi = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                    e.msg_data = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+                    e.vector_ctl = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+                }
+            }
+            return;
+        }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let v = data.iter().rev().fold(0u64, |a, &b| (a << 8) | b as u64);
+            tracing::debug!(
+                off = format!("{:#x}", offset),
+                val = format!("{:#x}", v),
+                len = data.len(),
+                "VWR RAW"
+            );
+        }
+        match offset {
+            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
+                self.write_common(o - COMMON_OFF, data)
+            }
+            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
+                // Queue notify: the written u16 value is the virtqueue index. Service the ring, then
+                // deliver the completion MSI-X (Windows' virtio-gpu driver blocks on it).
+                let idx = Self::u16_at(data) as u32;
+                self.core.notify(idx, mem);
+                if (idx as usize) < 2 {
+                    self.raise_queue_msix(idx as usize);
+                }
+            }
+            o if o >= DEVICE_CFG_OFF && o < DEVICE_CFG_OFF + 0x100 => {
+                let coff = o - DEVICE_CFG_OFF;
+                if coff == 4 {
+                    // events_clear
+                    if let Some(&b) = data.first() {
+                        self.core.clear_events(b as u32);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,7 +518,7 @@ mod tests {
 
     #[test]
     fn ids_and_caps() {
-        let mut br = PciBridge::new();
+        let mut br = PciBridge::<vm_memory::GuestMemoryMmap>::new();
         br.add(0, 5, 0, Box::new(VirtioPciGpu::new(16)));
         let id = br.read_config(0, 5, 0, 0x00, 4);
         assert_eq!(id & 0xffff, 0x1AF4);

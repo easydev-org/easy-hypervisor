@@ -10,6 +10,7 @@
 //! config reads/writes for (bus,dev,fn) and routes BAR MMIO to the device via `Device::mmio_read`
 //! / `Device::mmio_write` (the device decides which BAR offset was hit).
 
+use crate::hv::GuestMem;
 use tracing;
 
 /// PCI configuration address/data ports (legacy mechanism, PCI 3.0 3.2.2.3.2).
@@ -84,7 +85,7 @@ impl LpcBridge {
         }
     }
 }
-impl PciDevice for LpcBridge {
+impl PciDeviceInfo for LpcBridge {
     fn vendor_id(&self) -> u16 {
         0x8086
     }
@@ -102,7 +103,7 @@ impl PciDevice for LpcBridge {
             *b = 0;
         }
     }
-    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &crate::GuestMem) {}
+
     fn config_read(&self, off: u8) -> Option<u8> {
         match off {
             0x40..=0x43 => Some((self.pmbase >> ((off - 0x40) * 8)) as u8),
@@ -120,6 +121,9 @@ impl PciDevice for LpcBridge {
             _ => {}
         }
     }
+}
+
+impl<M: GuestMem> PciDevice<M> for LpcBridge {    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &M) {}
 }
 
 /// A PCI host bridge function at bus 0, device 0, function 0. MEASURED: OVMF's PCI enumeration
@@ -145,7 +149,7 @@ impl HostBridge {
     /// True when config offset `off` is in the PAM range.
     fn is_pam(off: u8) -> bool { (0x80..=0x92).contains(&off) }
 }
-impl PciDevice for HostBridge {
+impl PciDeviceInfo for HostBridge {
     fn config_read(&self, off: u8) -> Option<u8> {
         if Self::is_pam(off) { Some(self.pam[(off - 0x80) as usize]) } else { None }
     }
@@ -172,7 +176,7 @@ impl PciDevice for HostBridge {
             *b = 0;
         }
     }
-    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &crate::GuestMem) {}
+
     /// Expose a PCI Express Root Complex capability (cap id 0x10, type 0x4) on the host bridge at
     /// config 0x40. FreeBSD's pci_alloc_msix() blacklists MSI-X system-wide unless at least one PCI
     /// function carries a PCIY_EXPRESS capability ("assume a PCI-express chipset if we have at least
@@ -194,8 +198,16 @@ impl PciDevice for HostBridge {
     }
 }
 
+impl<M: GuestMem> PciDevice<M> for HostBridge {    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &M) {}
+}
+
 /// A PCI function attached to the bridge.
-pub trait PciDevice: Send {
+///
+/// Generic over the guest-memory backend `M` (defaulting to `GuestMemoryMmap`, the KVM path) so the
+/// same PCI device source — chipset functions, virtio-pci transports, AHCI, NVMe — runs on either
+/// backend. On KVM `PciDevice` with the default parameter keeps working as `Box<dyn PciDevice>`; on
+/// easyos the bus is `PciDevice<EasyosGuestMem>`.
+pub trait PciDeviceInfo: Send {
     fn vendor_id(&self) -> u16;
     fn device_id(&self) -> u16;
     fn class(&self) -> (u8, u8, u8); // (class, subclass, prog-if)
@@ -216,8 +228,6 @@ pub trait PciDevice: Send {
     fn bars(&self) -> Vec<Bar>;
     /// Read `len` bytes from the function's MMIO BAR region `bar` at `offset`.
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]);
-    /// Write `data` to the function's MMIO BAR region `bar` at `offset`.
-    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &crate::GuestMem);
     /// Optional raw byte of configuration space at `off` (0x00..0xFF) beyond the standard type-0
     /// header fields the bridge synthesizes. Used by chipset functions (e.g. the LPC bridge's PMBASE
     /// register at 0x40) whose registers live in config space but are not vendor capabilities.
@@ -267,12 +277,21 @@ pub trait PciDevice: Send {
     }
 }
 
+/// A PCI function's MMIO write path. Only this method needs the guest-memory backend `M`, so the
+/// rest of the device surface lives on the non-generic [`PciDeviceInfo`] supertrait — keeping calls
+/// like `dev.vendor_id()` unambiguous on both backends. `M` defaults to `GuestMemoryMmap` (KVM), so
+/// `Box<dyn PciDevice>` continues to mean the KVM path.
+pub trait PciDevice<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap>: PciDeviceInfo {
+    /// Write `data` to the function's MMIO BAR region `bar` at `offset`.
+    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M);
+}
+
 /// A registered device at (bus, dev, fn).
-pub struct Slot {
+pub struct Slot<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap> {
     pub bus: u8,
     pub dev: u8,
     pub func: u8,
-    pub dev_obj: Box<dyn PciDevice>,
+    pub dev_obj: Box<dyn PciDevice<M>>,
     /// BARs live alongside the device; the bridge owns the guest-programmed addresses.
     pub bars: Vec<Bar>,
     /// PCI command register (config 0x04). Persisted so pci_enable_device()/reads see the bits the
@@ -282,13 +301,13 @@ pub struct Slot {
 }
 
 /// The host bridge: a flat list of slots (single bus, like a microvm's one PCI bus).
-pub struct PciBridge {
-    pub slots: Vec<Slot>,
+pub struct PciBridge<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap> {
+    pub slots: Vec<Slot<M>>,
     /// The legacy config-address latch (written to 0xCF8).
     pub addr_latch: u32,
 }
 
-impl PciBridge {
+impl<M: crate::hv::GuestMem> PciBridge<M> {
     pub fn new() -> Self {
         PciBridge {
             slots: Vec::new(),
@@ -296,7 +315,7 @@ impl PciBridge {
         }
     }
 
-    pub fn add(&mut self, bus: u8, dev: u8, func: u8, dev_obj: Box<dyn PciDevice>) {
+    pub fn add(&mut self, bus: u8, dev: u8, func: u8, dev_obj: Box<dyn PciDevice<M>>) {
         let bars = dev_obj.bars();
         self.slots.push(Slot {
             bus,
@@ -308,12 +327,12 @@ impl PciBridge {
         });
     }
 
-    fn find(&mut self, bus: u8, dev: u8, func: u8) -> Option<&mut Slot> {
+    fn find(&mut self, bus: u8, dev: u8, func: u8) -> Option<&mut Slot<M>> {
         self.slots
             .iter_mut()
             .find(|s| s.bus == bus && s.dev == dev && s.func == func)
     }
-    fn find_ref(&self, bus: u8, dev: u8, func: u8) -> Option<&Slot> {
+    fn find_ref(&self, bus: u8, dev: u8, func: u8) -> Option<&Slot<M>> {
         self.slots
             .iter()
             .find(|s| s.bus == bus && s.dev == dev && s.func == func)
@@ -344,7 +363,7 @@ impl PciBridge {
     }
 
     /// One byte of type-0 config space for a function.
-    fn config_byte(&self, slot: &Slot, off: u8) -> u8 {
+    fn config_byte(&self, slot: &Slot<M>, off: u8) -> u8 {
         // Device-specific config bytes (e.g. the LPC bridge's PMBASE at 0x40) take precedence for
         // offsets beyond the standard header. They never overlap vendor caps (those devices don't
         // also set config_read).
@@ -419,7 +438,7 @@ impl PciBridge {
     /// BAR bytes, including the "size probe" behavior: writing all-ones and reading back tells the
     /// guest the BAR size (PCI 3.0 6.2.5.1). We don't track the all-ones probe explicitly; instead
     /// we report the BAR base, and on a size-probe (write 0xFFFFFFFF) we return ~(size-1) mask.
-    fn bar_byte(&self, slot: &Slot, off: u8) -> u8 {
+    fn bar_byte(&self, slot: &Slot<M>, off: u8) -> u8 {
         // BAR index by walking slot.bars and their slot widths.
         let mut byte_off = 0x10u32;
         for (bi, bar) in slot.bars.iter().enumerate() {
@@ -459,7 +478,7 @@ impl PciBridge {
 
     /// Capability pointer (offset of first capability in config space). We place vendor caps after
     /// the 64-byte header. Devices that need caps implement `cap_pointer` via this default of 0x40.
-    fn cap_pointer(&self, _slot: &Slot) -> u8 {
+    fn cap_pointer(&self, _slot: &Slot<M>) -> u8 {
         0x40
     }
 
@@ -578,10 +597,10 @@ impl PciBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GuestMem;
+    type M = vm_memory::GuestMemoryMmap;
 
     struct Dummy;
-    impl PciDevice for Dummy {
+    impl PciDeviceInfo for Dummy {
         fn vendor_id(&self) -> u16 {
             0x1AF4
         }
@@ -599,14 +618,17 @@ mod tests {
                 *b = 0xAB;
             }
         }
-        fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &GuestMem) {}
+
     }
+
+impl<M: GuestMem> PciDevice<M> for Dummy {        fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &M) {}
+}
 
     #[test]
     fn decode_addr_fields() {
         // enable | bus 0 | dev 2 | func 0 | reg 0
         let a = 0x8000_0000u32 | (2 << 11);
-        let (en, bus, dev, func, reg) = PciBridge::decode_addr(a);
+        let (en, bus, dev, func, reg) = PciBridge::<M>::decode_addr(a);
         assert!(en);
         assert_eq!(bus, 0);
         assert_eq!(dev, 2);
@@ -616,13 +638,13 @@ mod tests {
 
     #[test]
     fn absent_function_reads_all_ones() {
-        let mut br = PciBridge::new();
+        let mut br = PciBridge::<M>::new();
         assert_eq!(br.read_config(0, 5, 0, 0, 4), 0xFFFF_FFFF);
     }
 
     #[test]
     fn vendor_device_and_class() {
-        let mut br = PciBridge::new();
+        let mut br = PciBridge::<M>::new();
         br.add(0, 2, 0, Box::new(Dummy));
         let id = br.read_config(0, 2, 0, 0x00, 4);
         assert_eq!(id & 0xffff, 0x1AF4, "vendor id");
@@ -635,7 +657,7 @@ mod tests {
 
     #[test]
     fn bar_size_probe_and_assignment() {
-        let mut br = PciBridge::new();
+        let mut br = PciBridge::<M>::new();
         br.add(0, 2, 0, Box::new(Dummy));
         // Size probe: write all-ones to BAR0, read back ~(size-1).
         br.write_config(0, 2, 0, 0x10, 4, 0xFFFF_FFFF);
@@ -657,9 +679,10 @@ mod tests {
 #[cfg(test)]
 mod cap_tests {
     use super::*;
+    type M = vm_memory::GuestMemoryMmap;
     #[test]
     fn virtio_pci_cap_chain() {
-        let mut br = PciBridge::new();
+        let mut br = PciBridge::<M>::new();
         let f = std::fs::File::create(
             std::env::temp_dir().join(format!("pci-cap-{}.img", std::process::id())),
         )
@@ -698,7 +721,7 @@ mod cap_tests {
 
     #[test]
     fn read_0x40_single_byte() {
-        let mut br = PciBridge::new();
+        let mut br = PciBridge::<M>::new();
         let f = std::fs::File::create(
             std::env::temp_dir().join(format!("pci-40-{}.img", std::process::id())),
         )
@@ -718,9 +741,10 @@ mod cap_tests {
 #[cfg(test)]
 mod hostbridge_tests {
     use super::*;
+    type M = vm_memory::GuestMemoryMmap;
     #[test]
     fn host_bridge_present_at_0_0_0() {
-        let mut br = PciBridge::new();
+        let mut br = PciBridge::<M>::new();
         br.add(0, 0, 0, Box::new(HostBridge::new()));
         let id = br.read_config(0, 0, 0, 0x00, 4);
         assert_eq!(id, 0x29C0_8086, "vendor 8086 device 29c0");
@@ -732,9 +756,10 @@ mod hostbridge_tests {
 #[cfg(test)]
 mod read_width_tests {
     use super::*;
+    type M = vm_memory::GuestMemoryMmap;
     #[test]
     fn host_bridge_word_read_at_2_is_device_id() {
-        let mut br = PciBridge::new();
+        let mut br = PciBridge::<M>::new();
         br.add(0, 0, 0, Box::new(HostBridge::new()));
         // 16-bit read at 0x2 should be 0x29c0 (device id).
         assert_eq!(br.read_config(0, 0, 0, 0x02, 2) & 0xffff, 0x29c0);
@@ -748,9 +773,10 @@ mod read_width_tests {
 #[cfg(test)]
 mod gpucap_test {
     use super::*;
+    type M = vm_memory::GuestMemoryMmap;
     #[test]
     fn gpu_common_cap_4byte_read() {
-        let mut br = PciBridge::new();
+        let mut br = PciBridge::<M>::new();
         br.add(
             0,
             3,
@@ -769,9 +795,10 @@ mod gpucap_test {
 #[cfg(test)]
 mod nvme_class_test {
     use super::*;
+    type M = vm_memory::GuestMemoryMmap;
     #[test]
     fn nvme_classcode_3byte_at_0x09() {
-        let mut br = PciBridge::new();
+        let mut br = PciBridge::<M>::new();
         let f = std::fs::File::create(
             std::env::temp_dir().join(format!("nvme-cls-{}.img", std::process::id())),
         )

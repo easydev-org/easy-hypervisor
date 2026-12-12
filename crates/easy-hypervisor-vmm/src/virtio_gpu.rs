@@ -17,7 +17,7 @@
 //!
 //! NOT MODELED (and not advertised): VIRGL/3D, RESOURCE_BLOB, UUID, CONTEXT_INIT, RSS.
 
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use crate::hv::GuestMem;
 
 use crate::virtio_ring;
 
@@ -270,7 +270,7 @@ impl GpuCore {
     }
 
     /// Dispatch a queue notification (virtio 1.2 4.2.2.2: the VALUE is the virtqueue index).
-    pub fn notify(&mut self, index: u32, mem: &GuestMemoryMmap) {
+    pub fn notify<M: GuestMem>(&mut self, index: u32, mem: &M) {
         if index == 0 {
             self.process_control(mem);
         } else {
@@ -278,7 +278,7 @@ impl GpuCore {
         }
     }
 
-    fn process_cursor(&mut self, mem: &GuestMemoryMmap) {
+    fn process_cursor<M: GuestMem>(&mut self, mem: &M) {
         if self.queues[1].num == 0 {
             return;
         }
@@ -288,7 +288,7 @@ impl GpuCore {
         self.raise_interrupt();
     }
 
-    fn process_control(&mut self, mem: &GuestMemoryMmap) {
+    fn process_control<M: GuestMem>(&mut self, mem: &M) {
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(
                 ready = self.queues[0].ready,
@@ -306,7 +306,7 @@ impl GpuCore {
             if let Some(resp) = self.handle_cmd(mem, &chain) {
                 if let Some(w) = chain.iter().find(|d| d.flags & VIRTQ_DESC_F_WRITE != 0) {
                     let n = resp.len().min(w.len as usize);
-                    let _ = mem.write_slice(&resp[..n], GuestAddress(w.addr));
+                    let _ = mem.write_bytes(w.addr, &resp[..n]);
                     used_len = n as u32;
                 }
             }
@@ -322,7 +322,7 @@ impl GpuCore {
         self.deassert = false;
     }
 
-    fn read_cmd(&self, mem: &GuestMemoryMmap, chain: &[Desc]) -> Vec<u8> {
+    fn read_cmd<M: GuestMem>(&self, mem: &M, chain: &[Desc]) -> Vec<u8> {
         // The device-readable part of a virtio-gpu control chain can span MULTIPLE descriptors: the
         // fixed-size command header (24 bytes) is in the first one, and variable-length payloads such
         // as the RESOURCE_ATTACH_BACKING mem_entry array are in following read-only descriptors.
@@ -335,7 +335,7 @@ impl GpuCore {
                 continue; // stop at the device-writable (response) descriptor
             }
             let mut chunk = vec![0u8; d.len as usize];
-            if mem.read_slice(&mut chunk, GuestAddress(d.addr)).is_err() {
+            if mem.read_bytes(d.addr, &mut chunk).is_err() {
                 break;
             }
             buf.extend_from_slice(&chunk);
@@ -343,7 +343,7 @@ impl GpuCore {
         buf
     }
 
-    fn handle_cmd(&mut self, mem: &GuestMemoryMmap, chain: &[Desc]) -> Option<Vec<u8>> {
+    fn handle_cmd<M: GuestMem>(&mut self, mem: &M, chain: &[Desc]) -> Option<Vec<u8>> {
         let cmd = self.read_cmd(mem, chain);
         if cmd.len() < 4 {
             return None;
@@ -602,17 +602,14 @@ fn build_edid(w: u32, h: u32) -> Vec<u8> {
     e
 }
 
-fn copy_backing_to_pixels(mem: &GuestMemoryMmap, r: &mut Resource2D) {
+fn copy_backing_to_pixels<M: GuestMem>(mem: &M, r: &mut Resource2D) {
     let mut written = 0usize;
     for &(addr, len) in &r.backing {
         if written >= r.pixels.len() {
             break;
         }
         let n = (len as usize).min(r.pixels.len() - written);
-        if mem
-            .read_slice(&mut r.pixels[written..written + n], GuestAddress(addr))
-            .is_err()
-        {
+        if mem.read_bytes(addr, &mut r.pixels[written..written + n]).is_err() {
             break;
         }
         written += n;
@@ -665,7 +662,7 @@ impl VirtioGpuMmio {
         }
     }
 
-    pub fn write(&mut self, offset: u64, data: &[u8], mem: &GuestMemoryMmap) -> bool {
+    pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
         let mut v = [0u8; 4];
         for (i, b) in data.iter().take(4).enumerate() {
             v[i] = *b;
@@ -730,7 +727,7 @@ impl VirtioGpuMmio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vm_memory::{GuestAddress, GuestMemoryMmap};
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
     fn dev() -> VirtioGpuMmio {
         VirtioGpuMmio::new(14)
@@ -794,10 +791,10 @@ mod tests {
         };
         wd(desc, cmd_addr, cmd.len() as u32, VIRTQ_DESC_F_NEXT, 1);
         wd(desc + 16, resp_addr, 0x1000, VIRTQ_DESC_F_WRITE, 0);
-        m.write_obj(0u16, GuestAddress(avail)).unwrap();
-        m.write_obj(1u16, GuestAddress(avail + 2)).unwrap();
-        m.write_obj(0u16, GuestAddress(avail + 4)).unwrap();
-        m.write_obj(0u16, GuestAddress(used + 2)).unwrap();
+        vm_memory::Bytes::write_obj(m, 0u16, GuestAddress(avail)).unwrap();
+        vm_memory::Bytes::write_obj(m, 1u16, GuestAddress(avail + 2)).unwrap();
+        vm_memory::Bytes::write_obj(m, 0u16, GuestAddress(avail + 4)).unwrap();
+        vm_memory::Bytes::write_obj(m, 0u16, GuestAddress(used + 2)).unwrap();
         d.write(QUEUE_SEL, &0u32.to_le_bytes(), m);
         d.write(QUEUE_READY, &0u32.to_le_bytes(), m);
         d.write(QUEUE_DESC_LOW, &(desc as u32).to_le_bytes(), m);

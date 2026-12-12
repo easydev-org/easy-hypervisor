@@ -19,7 +19,7 @@
 
 use std::collections::VecDeque;
 
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use crate::hv::GuestMem;
 
 use crate::virtio_ring;
 
@@ -213,7 +213,7 @@ impl VirtioNetMmio {
         }
     }
 
-    pub fn write(&mut self, offset: u64, data: &[u8], mem: &GuestMemoryMmap) -> bool {
+    pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
         let mut v = [0u8; 4];
         for (i, b) in data.iter().take(4).enumerate() {
             v[i] = *b;
@@ -329,7 +329,7 @@ impl VirtioNetMmio {
 
     /// Control virtqueue (queue 2): apply VIRTIO_NET_CTRL_MAC_ADDR_SET (Solaris-family drivers set the
     /// unicast MAC here) and ACK every command (used_len=0). Present only when CTRL_VQ is offered.
-    pub(crate) fn process_ctrl(&mut self, mem: &GuestMemoryMmap) {
+    pub(crate) fn process_ctrl<M: GuestMem>(&mut self, mem: &M) {
         let mut ring = std::mem::take(&mut self.queues[2]);
         let mut new_mac = self.mac;
         let _ = ring.drain(mem, |_head, chain| {
@@ -337,7 +337,7 @@ impl VirtioNetMmio {
             let mut buf = Vec::new();
             for d in chain.iter() {
                 let mut b = vec![0u8; d.len as usize];
-                if mem.read_slice(&mut b, GuestAddress(d.addr)).is_ok() {
+                if mem.read_bytes(d.addr, &mut b).is_ok() {
                     buf.extend_from_slice(&b);
                 }
             }
@@ -358,7 +358,7 @@ impl VirtioNetMmio {
     }
 
     /// Transmit queue: read frames the guest sent, queue them for loopback RX.
-    pub(crate) fn process_tx(&mut self, mem: &GuestMemoryMmap) {
+    pub(crate) fn process_tx<M: GuestMem>(&mut self, mem: &M) {
         let mut ring = std::mem::take(&mut self.queues[1]);
         let _ = ring.drain(mem, |_head, chain| {
             // Skip the virtio-net header (first descriptor), gather the frame body.
@@ -368,14 +368,14 @@ impl VirtioNetMmio {
                     // first descriptor holds the 12-byte header; body may follow in same buffer
                     if d.len as usize > NET_HDR_LEN {
                         let mut buf = vec![0u8; d.len as usize];
-                        if mem.read_slice(&mut buf, GuestAddress(d.addr)).is_ok() {
+                        if mem.read_bytes(d.addr, &mut buf).is_ok() {
                             frame.extend_from_slice(&buf[NET_HDR_LEN..]);
                         }
                     }
                     continue;
                 }
                 let mut buf = vec![0u8; d.len as usize];
-                if mem.read_slice(&mut buf, GuestAddress(d.addr)).is_ok() {
+                if mem.read_bytes(d.addr, &mut buf).is_ok() {
                     frame.extend_from_slice(&buf);
                 }
             }
@@ -692,7 +692,7 @@ impl VirtioNetMmio {
     }
 
     /// Receive queue: hand queued frames to the guest buffers.
-    pub(crate) fn process_rx(&mut self, mem: &GuestMemoryMmap) {
+    pub(crate) fn process_rx<M: GuestMem>(&mut self, mem: &M) {
         // NOTE: do NOT gate on `queues[0].num == 0`. A modern virtio device fixes the queue size
         // (QUEUE_MAX) and the driver need not write QUEUE_NUM; NetBSD's vioif in particular leaves it,
         // so `num` stays 0 while the underlying queue is already QUEUE_MAX-sized. Gating on num==0 made
@@ -734,7 +734,7 @@ impl VirtioNetMmio {
                 let mut off = 0usize;
                 if !placed_hdr {
                     let hl = NET_HDR_LEN.min(d.len as usize);
-                    let _ = mem.write_slice(&hdr[..hl], GuestAddress(d.addr));
+                    let _ = mem.write_bytes(d.addr, &hdr[..hl]);
                     off = hl;
                     written += hl as u32;
                     placed_hdr = true;
@@ -742,7 +742,7 @@ impl VirtioNetMmio {
                 let space = d.len as usize - off;
                 let n = frame.len().min(space);
                 if n > 0 {
-                    let _ = mem.write_slice(&frame[..n], GuestAddress(d.addr + off as u64));
+                    let _ = mem.write_bytes(d.addr + off as u64, &frame[..n]);
                     written += n as u32;
                 }
                 if written >= NET_HDR_LEN as u32 + frame.len() as u32 {
@@ -763,7 +763,7 @@ impl VirtioNetMmio {
     /// Drain the TCP forwarder's host->guest buffers into the guest RX queue and deliver. Called
     /// periodically by the run loop so a reply from the host service reaches an idle guest even when it
     /// isn't transmitting. Returns true if any frame was queued.
-    pub fn pump_forwarder(&mut self, mem: &GuestMemoryMmap) -> bool {
+    pub fn pump_forwarder<M: GuestMem>(&mut self, mem: &M) -> bool {
         let frames = match self.forwarder.as_mut() {
             Some(f) => f.pump(),
             None => return false,
@@ -782,7 +782,7 @@ impl VirtioNetMmio {
     /// RX ring was momentarily empty). Called every run-loop iteration so a reply is delivered as soon
     /// as the guest posts an RX buffer, without waiting for its NEXT transmit. Returns true if it
     /// delivered anything (so the caller raises the net IRQ).
-    pub fn flush_rx(&mut self, mem: &GuestMemoryMmap) -> bool {
+    pub fn flush_rx<M: GuestMem>(&mut self, mem: &M) -> bool {
         if self.rx_pending.is_empty() {
             return false;
         }
@@ -791,7 +791,7 @@ impl VirtioNetMmio {
         self.rx_pending.len() < before
     }
 
-    pub fn pump_tap_rx(&mut self, mem: &GuestMemoryMmap) -> bool {
+    pub fn pump_tap_rx<M: GuestMem>(&mut self, mem: &M) -> bool {
         let inbox = match self.rx_inbox.as_ref() {
             Some(i) => i.clone(),
             None => return false,
@@ -821,7 +821,7 @@ impl VirtioNetMmio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vm_memory::{GuestAddress, GuestMemoryMmap};
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
     fn dev() -> VirtioNetMmio {
         VirtioNetMmio::new(13)

@@ -10,8 +10,8 @@
 
 use vm_memory::{Bytes, GuestAddress};
 
-use crate::pci::{Bar, PciDevice};
-use crate::GuestMem;
+use crate::pci::{Bar, PciDevice, PciDeviceInfo};
+use crate::hv::GuestMem;
 
 // Generic host control (offset in ABAR).
 const CAP: u64 = 0x00;
@@ -71,7 +71,7 @@ impl Ahci {
     }
 }
 
-impl PciDevice for Ahci {
+impl PciDeviceInfo for Ahci {
     fn vendor_id(&self) -> u16 {
         0x8086
     } // Intel
@@ -122,7 +122,14 @@ impl PciDevice for Ahci {
         }
     }
 
-    fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], _mem: &GuestMem) {
+
+
+    fn gsi(&self) -> Option<u32> {
+        Some(self.gsi)
+    }
+}
+
+impl<M: GuestMem> PciDevice<M> for Ahci {    fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], _mem: &M) {
         let mut v = [0u8; 4];
         for (i, b) in data.iter().take(4).enumerate() {
             v[i] = *b;
@@ -157,22 +164,17 @@ impl PciDevice for Ahci {
             _ => {}
         }
     }
-
-    fn gsi(&self) -> Option<u32> {
-        Some(self.gsi)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GuestMem;
     use vm_memory::{GuestAddress, GuestMemoryMmap};
 
     fn dev() -> Ahci {
         Ahci::new(16)
     }
-    fn mem() -> GuestMem {
+    fn mem() -> vm_memory::GuestMemoryMmap {
         GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap()
     }
     fn rd(d: &mut Ahci, off: u64) -> u32 {

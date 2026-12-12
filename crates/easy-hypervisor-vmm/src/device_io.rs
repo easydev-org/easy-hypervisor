@@ -170,7 +170,7 @@ impl Devices {
                         return ExitAction::Continue;
                     }
                     if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
-                        let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
+                        let (en, bus, dev, func, reg) = pci::PciBridge::<vm_memory::GuestMemoryMmap>::decode_addr(br.addr_latch);
                         if en {
                             // Fold the byte lane (0xCFC..0xCFF) into the config offset and shift
                             // the written value into place, so `outw 0xCFE` targets DeviceID etc.
@@ -374,7 +374,7 @@ impl Devices {
                 // = PCI legacy config data read (0xCFC..0xCFF) ==========================
                 if let Some(br) = self.pci.as_mut() {
                     if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
-                        let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
+                        let (en, bus, dev, func, reg) = pci::PciBridge::<vm_memory::GuestMemoryMmap>::decode_addr(br.addr_latch);
                         // The port address within 0xCFC..0xCFF selects the byte lane inside the
                         // 32-bit config DWORD. OVMF reads the DeviceID with `inw 0xCFE` (lane 2);
                         // ignoring the lane returned the VendorID instead (measured: it looped

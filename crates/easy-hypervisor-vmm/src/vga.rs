@@ -14,7 +14,7 @@
 //! /api/text. This is a diagnostic-console device, not a gaming VGA.
 
 
-use crate::pci::{Bar, PciDevice};
+use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 
 pub const VGA_DISPI_INDEX: u16 = 0x1CE;
 pub const VGA_DISPI_DATA: u16 = 0x1CF;
@@ -183,7 +183,8 @@ impl Default for Vga {
     }
 }
 
-impl PciDevice for Vga {
+impl PciDeviceInfo for Vga {
+
     fn vendor_id(&self) -> u16 {
         0x1234 // qemu stdvga vendor
     }
@@ -208,16 +209,6 @@ impl PciDevice for Vga {
             *b = self.lfb.get(o + k).copied().unwrap_or(0);
         }
     }
-    fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], _mem: &crate::GuestMem) {
-        let o = offset as usize;
-        for (k, b) in data.iter().enumerate() {
-            if let Some(s) = self.lfb.get_mut(o + k) {
-                *s = *b;
-            }
-        }
-        // Reflect LFB writes into the readable framebuffer so /api/screen.png shows the console.
-        self.sync_fb();
-    }
     fn vga_dispi(&mut self, is_index: bool, write: bool, val: u16) -> Option<u16> {
         if is_index {
             if write {
@@ -234,3 +225,17 @@ impl PciDevice for Vga {
         }
     }
 }
+
+impl PciDevice for Vga {
+    fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], _mem: &crate::GuestMem) {
+        let o = offset as usize;
+        for (k, b) in data.iter().enumerate() {
+            if let Some(s) = self.lfb.get_mut(o + k) {
+                *s = *b;
+            }
+        }
+        // Reflect LFB writes into the readable framebuffer so /api/screen.png shows the console.
+        self.sync_fb();
+    }
+}
+

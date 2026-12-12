@@ -94,30 +94,30 @@ mod msix_e2e {
         let status_addr = 0x6000u64;
 
         // desc[0]: request header (device-readable), next=1
-        mem.write_obj(req_addr, GuestAddress(desc_base)).unwrap();
-        mem.write_obj(16u32, GuestAddress(desc_base + 8)).unwrap();
-        mem.write_obj(VIRTQ_DESC_F_NEXT, GuestAddress(desc_base + 12)).unwrap();
-        mem.write_obj(1u16, GuestAddress(desc_base + 14)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, req_addr, GuestAddress(desc_base)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, 16u32, GuestAddress(desc_base + 8)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, VIRTQ_DESC_F_NEXT, GuestAddress(desc_base + 12)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, 1u16, GuestAddress(desc_base + 14)).unwrap();
         // desc[1]: data buffer (device-writable, 512 bytes), next=2
-        mem.write_obj(data_addr, GuestAddress(desc_base + 16)).unwrap();
-        mem.write_obj(512u32, GuestAddress(desc_base + 24)).unwrap();
-        mem.write_obj(VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE, GuestAddress(desc_base + 28)).unwrap();
-        mem.write_obj(2u16, GuestAddress(desc_base + 30)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, data_addr, GuestAddress(desc_base + 16)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, 512u32, GuestAddress(desc_base + 24)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE, GuestAddress(desc_base + 28)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, 2u16, GuestAddress(desc_base + 30)).unwrap();
         // desc[2]: status (device-writable, 1 byte), end
-        mem.write_obj(status_addr, GuestAddress(desc_base + 32)).unwrap();
-        mem.write_obj(1u32, GuestAddress(desc_base + 40)).unwrap();
-        mem.write_obj(VIRTQ_DESC_F_WRITE, GuestAddress(desc_base + 44)).unwrap();
-        mem.write_obj(0u16, GuestAddress(desc_base + 46)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, status_addr, GuestAddress(desc_base + 32)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, 1u32, GuestAddress(desc_base + 40)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, VIRTQ_DESC_F_WRITE, GuestAddress(desc_base + 44)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, 0u16, GuestAddress(desc_base + 46)).unwrap();
 
         // request header: type = T_IN at req_addr
-        mem.write_obj(VIRTIO_BLK_T_IN, GuestAddress(req_addr)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, VIRTIO_BLK_T_IN, GuestAddress(req_addr)).unwrap();
 
         // avail ring: flags=0, idx=1, ring[0]=0 (head)
-        mem.write_obj(0u16, GuestAddress(avail_base)).unwrap();
-        mem.write_obj(1u16, GuestAddress(avail_base + 2)).unwrap();
-        mem.write_obj(0u16, GuestAddress(avail_base + 4)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, 0u16, GuestAddress(avail_base)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, 1u16, GuestAddress(avail_base + 2)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, 0u16, GuestAddress(avail_base + 4)).unwrap();
         // used ring idx starts at 0
-        mem.write_obj(0u16, GuestAddress(used_base + 2)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, 0u16, GuestAddress(used_base + 2)).unwrap();
 
         // --- program device common cfg via write_common (private) ---
         // queue_size = 8

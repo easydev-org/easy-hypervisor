@@ -17,10 +17,7 @@
 //! mmap, so `MADV_DONTNEED` on a page-aligned address inside that mapping is sound and simply drops the
 //! backing page. We bounds-check the PFN against the RAM size first.
 
-use std::sync::Arc;
-
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
-
+use crate::hv::GuestMem;
 use crate::virtio_ring;
 
 const MAGIC: u64 = 0x000;
@@ -80,8 +77,6 @@ pub struct VirtioBalloonMmio {
     /// Page-aligned host base address of guest RAM (for madvise) and its length.
     ram_host: usize,
     ram_len: u64,
-    /// Also keep an Arc to keep the mapping alive while this device holds the pointer.
-    _mem: Option<Arc<GuestMemoryMmap>>,
     /// The host physical mapping's base offset: guest phys 0 maps to `ram_host`.
     pub gsi: u32,
     pub irq_pending: bool,
@@ -104,7 +99,6 @@ impl VirtioBalloonMmio {
             actual: 0,
             ram_host,
             ram_len,
-            _mem: None,
             gsi,
             irq_pending: false,
             deassert: false,
@@ -170,7 +164,7 @@ impl VirtioBalloonMmio {
         }
     }
 
-    pub fn write(&mut self, offset: u64, data: &[u8], mem: &GuestMemoryMmap) -> bool {
+    pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
         let mut v = [0u8; 4];
         for (i, b) in data.iter().take(4).enumerate() {
             v[i] = *b;
@@ -245,7 +239,7 @@ impl VirtioBalloonMmio {
 
     /// Serve one balloon queue: each chain carries a list of u32 PFNs. Queue 0 = inflate (return the
     /// host page, MADV_DONTNEED), queue 1 = deflate (re-fault the page). Used length is 0 (no data out).
-    fn process_queue(&mut self, mem: &GuestMemoryMmap, q: usize) {
+    fn process_queue<M: GuestMem>(&mut self, mem: &M, q: usize) {
         if !self.queues[q].ready || self.queues[q].num == 0 {
             return;
         }
@@ -259,10 +253,7 @@ impl VirtioBalloonMmio {
                 let n = (d.len / 4) as usize;
                 for i in 0..n {
                     let mut b = [0u8; 4];
-                    if mem
-                        .read_slice(&mut b, GuestAddress(d.addr + (i as u64) * 4))
-                        .is_err()
-                    {
+                    if mem.read_bytes(d.addr + (i as u64) * 4, &mut b).is_err() {
                         continue;
                     }
                     let pfn = u32::from_le_bytes(b);
@@ -314,13 +305,14 @@ fn return_page_to_host(addr: usize) -> bool {
 }
 
 /// Re-fault a page the guest gave back: write one zero byte so the mapping is populated again.
-fn refault_page(mem: &GuestMemoryMmap, pa: u64) -> bool {
-    mem.write_obj(0u8, GuestAddress(pa)).is_ok()
+fn refault_page<M: GuestMem>(mem: &M, pa: u64) -> bool {
+    mem.write_obj(0u8, pa).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
     fn rd(d: &VirtioBalloonMmio, off: u64) -> u32 {
         let mut b = [0u8; 4];

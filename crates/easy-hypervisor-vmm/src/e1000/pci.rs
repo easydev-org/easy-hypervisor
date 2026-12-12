@@ -9,7 +9,8 @@
 use super::*;
 use crate::e1000::e1000_e as e;
 
-impl PciDevice for E1000 {
+impl PciDeviceInfo for E1000 {
+
     fn vendor_id(&self) -> u16 {
         0x8086
     }
@@ -122,26 +123,6 @@ impl PciDevice for E1000 {
         }
         self.read_mmio(offset, data);
     }
-    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
-        if self.e1000e && bar == e::MSIX_BAR_INDEX {
-            if offset < e::MSIX_PBA_OFF {
-                let tbl = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        self.msix_table.as_mut_ptr() as *mut u8,
-                        e::MSIX_VEC_NUM as usize * 16,
-                    )
-                };
-                let o = offset as usize;
-                for (k, b) in data.iter().enumerate() {
-                    if let Some(slot) = tbl.get_mut(o + k) {
-                        *slot = *b;
-                    }
-                }
-            }
-            return;
-        }
-        self.write_mmio(offset, data, mem);
-    }
     fn config_caps(&self) -> Option<Vec<u8>> {
         if self.e1000e {
             // PM + PCIe + MSI-X chain.
@@ -230,3 +211,27 @@ impl PciDevice for E1000 {
         had
     }
 }
+
+impl PciDevice for E1000 {
+    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
+        if self.e1000e && bar == e::MSIX_BAR_INDEX {
+            if offset < e::MSIX_PBA_OFF {
+                let tbl = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        self.msix_table.as_mut_ptr() as *mut u8,
+                        e::MSIX_VEC_NUM as usize * 16,
+                    )
+                };
+                let o = offset as usize;
+                for (k, b) in data.iter().enumerate() {
+                    if let Some(slot) = tbl.get_mut(o + k) {
+                        *slot = *b;
+                    }
+                }
+            }
+            return;
+        }
+        self.write_mmio(offset, data, mem);
+    }
+}
+

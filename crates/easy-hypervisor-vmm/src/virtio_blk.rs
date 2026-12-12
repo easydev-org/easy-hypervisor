@@ -26,8 +26,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
-
+use crate::hv::GuestMem;
 use crate::virtio_ring;
 
 // virtio-mmio register offsets
@@ -251,7 +250,7 @@ impl VirtioBlkMmio {
 
     /// Write an MMIO register. Returns true when the driver kicked the queue (QUEUE_NOTIFY), so the
     /// caller can process it and schedule an IRQ.
-    pub fn write(&mut self, offset: u64, data: &[u8], mem: &GuestMemoryMmap) -> bool {
+    pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
         let mut v = [0u8; 4];
         for (i, b) in data.iter().take(4).enumerate() {
             v[i] = *b;
@@ -386,8 +385,8 @@ impl VirtioBlkMmio {
     }
 
     /// Walk a descriptor chain from `head`, expanding indirect tables — delegated to the shared
-    /// `virtio_ring` adapter (which uses the rust-vmm `virtio-queue` crate's `DescriptorChain`).
-    fn collect_chain(&mut self, mem: &GuestMemoryMmap, head: u16) -> Vec<virtio_ring::Desc> {
+    /// `virtio_ring` adapter (backend-neutral split-queue walker over `GuestMem`).
+    fn collect_chain<M: GuestMem>(&mut self, mem: &M, head: u16) -> Vec<virtio_ring::Desc> {
         self.queue.collect_chain(mem, head)
     }
 
@@ -399,7 +398,7 @@ impl VirtioBlkMmio {
         self.disk.discard(off, len)
     }
 
-    fn process(&mut self, mem: &GuestMemoryMmap) {
+    fn process<M: GuestMem>(&mut self, mem: &M) {
         if !self.queue.ready || self.queue.num == 0 {
             return;
         }
@@ -453,7 +452,7 @@ impl VirtioBlkMmio {
     }
 
     /// Synchronous drain (the pre-async path): serve every available chain inline, then mark used+IRQ.
-    fn process_sync(&mut self, mem: &GuestMemoryMmap) {
+    fn process_sync<M: GuestMem>(&mut self, mem: &M) {
         let mut ring = std::mem::take(&mut self.queue);
         let drained = ring.drain(mem, |_head, chain| Some(self.handle_chain(mem, chain)));
         self.queue = ring;
@@ -466,7 +465,7 @@ impl VirtioBlkMmio {
     /// Reap io_uring completions (non-blocking), post used entries + IRQ, and if the ring has room,
     /// submit any chains the guest posted while we were in KVM_RUN. Called each run-loop iteration.
     /// Returns true if it did any work (useful to skip a pointless KVM_RUN).
-    pub fn poll(&mut self, mem: &GuestMemoryMmap) -> bool {
+    pub fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
         if self.worker.is_some() { return false; }
         let Some(ring) = self.uring.as_mut() else {
             return false;
@@ -494,7 +493,7 @@ impl VirtioBlkMmio {
             let mut rq = std::mem::take(&mut self.queue);
             for (head, used, status_addr, status_writable, ok) in completed {
                 if status_writable {
-                    let _ = mem.write_obj(if ok { 0u8 } else { 1u8 }, GuestAddress(status_addr));
+                    let _ = mem.write_obj(if ok { 0u8 } else { 1u8 }, status_addr);
                 }
                 let _ = crate::virtio_ring::virtio_ring_add_used(&mut rq, mem, head, used);
             }
@@ -513,7 +512,7 @@ impl VirtioBlkMmio {
     }
 
     /// True if the guest has posted new avail entries we have not yet consumed.
-    fn queue_has_avail(&self, mem: &GuestMemoryMmap) -> bool {
+    fn queue_has_avail<M: GuestMem>(&self, mem: &M) -> bool {
         let mut rq = self.queue.clone();
         rq.has_avail(mem)
     }
@@ -521,7 +520,7 @@ impl VirtioBlkMmio {
     /// Submit all currently-available IN/OUT chains to io_uring without waiting. Anything we cannot do
     /// as a single overlapped pread/pwrite (multi-desc, fragmented, flush/discard/get-id) is served
     /// synchronously and completed immediately.
-    fn submit_async(&mut self, mem: &GuestMemoryMmap) {
+    fn submit_async<M: GuestMem>(&mut self, mem: &M) {
         // Collect the avail chains first (with a head list), then push SQEs.
         let mut chains: Vec<(u16, Vec<virtio_ring::Desc>)> = Vec::new();
         {
@@ -536,7 +535,7 @@ impl VirtioBlkMmio {
                 continue;
             }
             let mut hdr = [0u8; 16];
-            mem.read_slice(&mut hdr, GuestAddress(chain[0].addr)).ok();
+            mem.read_bytes(chain[0].addr, &mut hdr).ok();
             let req_type = virtio_ring::le_u32(&hdr, 0).unwrap_or(u32::MAX);
             let sector = virtio_ring::le_u64(&hdr, 8).unwrap_or(0);
             let status_desc = *chain.last().unwrap();
@@ -553,20 +552,17 @@ impl VirtioBlkMmio {
                 && data_descs[0].len >= 16 * 1024;
             if overlappable {
                 let d = data_descs[0];
-                // One contiguous guest slice spanning the whole descriptor.
-                let mut slices = mem.get_slices(GuestAddress(d.addr), d.len as usize);
-                let first = slices.next();
-                let single = matches!((&first, slices.next()), (Some(Ok(_)), None));
-                if single {
-                    if let Some(Ok(vs)) = first {
-                        let (ptr, glen) = if req_type == VIRTIO_BLK_T_OUT {
-                            let g = vs.ptr_guard();
-                            (g.as_ptr() as *mut u8, g.len())
-                        } else {
-                            let g = vs.ptr_guard_mut();
-                            (g.as_ptr(), g.len())
-                        };
-                        if glen >= d.len as usize {
+                // One contiguous host view spanning the whole descriptor (only if it lies in a single
+                // region). Backends that cannot expose a raw pointer return None -> inline copy path.
+                let host: Option<(*mut u8, usize)> = if req_type == VIRTIO_BLK_T_OUT {
+                    mem.host_slice(d.addr, d.len as usize)
+                        .map(|s| (s.as_ptr() as *mut u8, s.len()))
+                } else {
+                    mem.host_slice_mut(d.addr, d.len as usize)
+                        .map(|s| (s.as_mut_ptr(), s.len()))
+                };
+                if let Some((ptr, glen)) = host {
+                    if glen >= d.len as usize {
                             let used = if req_type == VIRTIO_BLK_T_IN { d.len + 1 } else { 1 };
                             // Prefer the O_DIRECT fd when EVERYTHING is 4 KiB aligned (buffer, length,
                             // file offset) — O_DIRECT then bypasses the page cache and the batch runs
@@ -599,7 +595,6 @@ impl VirtioBlkMmio {
                             }
                         }
                     }
-                }
             }
             // Non-overlappable: serve inline (correct, not overlapped).
             let used = self.handle_chain(mem, &chain);
@@ -636,7 +631,7 @@ impl VirtioBlkMmio {
     }
 
     /// Post a used entry immediately (for chains served synchronously inside submit_async/poll).
-    fn complete_inline(&mut self, mem: &GuestMemoryMmap, head: u16, used: u32) {
+    fn complete_inline<M: GuestMem>(&mut self, mem: &M, head: u16, used: u32) {
         let mut rq = std::mem::take(&mut self.queue);
         let _ = crate::virtio_ring::virtio_ring_add_used(&mut rq, mem, head, used);
         self.queue = rq;
@@ -645,7 +640,7 @@ impl VirtioBlkMmio {
     }
 
     /// Original synchronous drain (kept for the qcow2 / no-io_uring path).
-    fn _unused_old_process(&mut self, mem: &GuestMemoryMmap) {
+    fn _unused_old_process<M: GuestMem>(&mut self, mem: &M) {
         let mut ring = std::mem::take(&mut self.queue);
         let drained = ring.drain(mem, |_head, chain| Some(self.handle_chain(mem, chain)));
         self.queue = ring;
@@ -656,7 +651,7 @@ impl VirtioBlkMmio {
     }
 
     /// Serve one descriptor chain: header / data / status, per the virtio-blk request layout.
-    fn handle_chain(&mut self, mem: &GuestMemoryMmap, chain: &[virtio_ring::Desc]) -> u32 {
+    fn handle_chain<M: GuestMem>(&mut self, mem: &M, chain: &[virtio_ring::Desc]) -> u32 {
         crate::metrics::global()
             .blk_requests
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -665,7 +660,7 @@ impl VirtioBlkMmio {
         }
         // header: {type u32, reserved u32, sector u64}
         let mut hdr = [0u8; 16];
-        mem.read_slice(&mut hdr, GuestAddress(chain[0].addr)).ok();
+        mem.read_bytes(chain[0].addr, &mut hdr).ok();
         let Some(req_type) = virtio_ring::le_u32(&hdr, 0) else {
             return 0;
         };
@@ -687,25 +682,24 @@ impl VirtioBlkMmio {
                 let mut off = sector * SECTOR;
                 'outer_in: for d in data_descs {
                     // ZERO-COPY: read straight into the guest memory pages backing this descriptor
-                    // (usually one contiguous slice; fragmented only across region borders). This
-                    // removes the per-request heap `vec![]` and the second copy that dominated the
-                    // virtio-blk hot path (CH/FC read into guest memory directly).
+                    // when the backend exposes a contiguous host view; otherwise fall back to a
+                    // bounce buffer written back through the copy path.
                     let dlen = d.len as usize;
-                    let mut done = 0usize;
-                    for vs in mem.get_slices(GuestAddress(d.addr), dlen) {
-                        let Ok(vs) = vs else { status = 1; break 'outer_in; };
-                        let guard = vs.ptr_guard_mut();
-                        let glen = guard.len();
-                        // SAFETY: `guard` keeps the guest mapping alive for the duration of this
-                        // block; as_ptr()/glen describe exactly this contiguous guest region.
-                        let host: &mut [u8] = unsafe {
-                            std::slice::from_raw_parts_mut(guard.as_ptr(), glen)
-                        };
-                        if self.disk.read_into(host, off + done as u64).is_err() {
+                    if let Some(host) = mem.host_slice_mut(d.addr, dlen) {
+                        if self.disk.read_into(host, off).is_err() {
                             status = 1;
                             break 'outer_in;
                         }
-                        done += glen;
+                    } else {
+                        let mut buf = vec![0u8; dlen];
+                        if self.disk.read_into(&mut buf, off).is_err() {
+                            status = 1;
+                            break 'outer_in;
+                        }
+                        if mem.write_bytes(d.addr, &buf).is_err() {
+                            status = 1;
+                            break 'outer_in;
+                        }
                     }
                     off += d.len as u64;
                 }
@@ -714,21 +708,21 @@ impl VirtioBlkMmio {
                 let mut off = sector * SECTOR;
                 'outer_out: for d in data_descs {
                     let dlen = d.len as usize;
-                    let mut done = 0usize;
-                    for vs in mem.get_slices(GuestAddress(d.addr), dlen) {
-                        let Ok(vs) = vs else { status = 1; break 'outer_out; };
-                        let guard = vs.ptr_guard();
-                        let glen = guard.len();
-                        // SAFETY: `guard` keeps the guest mapping alive; as_ptr()/glen describe the
-                        // contiguous guest region for this descriptor chunk.
-                        let host: &[u8] = unsafe {
-                            std::slice::from_raw_parts(guard.as_ptr(), glen)
-                        };
-                        if self.disk.write_from(host, off + done as u64).is_err() {
+                    if let Some(host) = mem.host_slice(d.addr, dlen) {
+                        if self.disk.write_from(host, off).is_err() {
                             status = 1;
                             break 'outer_out;
                         }
-                        done += glen;
+                    } else {
+                        let mut buf = vec![0u8; dlen];
+                        if mem.read_bytes(d.addr, &mut buf).is_err() {
+                            status = 1;
+                            break 'outer_out;
+                        }
+                        if self.disk.write_from(&buf, off).is_err() {
+                            status = 1;
+                            break 'outer_out;
+                        }
                     }
                     off += d.len as u64;
                 }
@@ -746,7 +740,7 @@ impl VirtioBlkMmio {
                     for i in 0..n {
                         let base = d.addr + (i as u64) * 16;
                         let mut rec = [0u8; 16];
-                        if mem.read_slice(&mut rec, GuestAddress(base)).is_err() {
+                        if mem.read_bytes(base, &mut rec).is_err() {
                             break;
                         }
                         let Some(sec) = virtio_ring::le_u64(&rec, 0) else {
@@ -763,7 +757,7 @@ impl VirtioBlkMmio {
                 if let Some(d) = data_descs.first() {
                     let id = b"easyemu-blk\0";
                     let n = id.len().min(d.len as usize);
-                    let _ = mem.write_slice(&id[..n], GuestAddress(d.addr));
+                    let _ = mem.write_bytes(d.addr, &id[..n]);
                 }
             }
             _ => status = 2, // UNSUPP
@@ -781,7 +775,7 @@ impl VirtioBlkMmio {
             );
         }
         if status_desc.flags & VIRTQ_DESC_F_WRITE != 0 {
-            let _ = mem.write_obj(status, GuestAddress(status_desc.addr));
+            let _ = mem.write_obj(status, status_desc.addr);
         }
         // used length: for an IN request, the data bytes written; else the status byte.
         let used = if req_type == VIRTIO_BLK_T_IN {

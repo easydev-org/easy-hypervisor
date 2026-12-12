@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use vm_memory::{Bytes, GuestAddress};
 
 use crate::net_forward::TcpForwarder;
-use crate::pci::{Bar, PciDevice};
+use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::GuestMem;
 
 // slirp network (identical to virtio_net so the same agent bridge applies).

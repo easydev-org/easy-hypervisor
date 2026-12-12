@@ -6,7 +6,7 @@
 //! at 0x14/0x16 that follow the config region when MSI-X is enabled.
 
 use super::{Queue, VirtioPciBlk, QUEUE_MAX};
-use crate::GuestMem;
+use crate::hv::GuestMem;
 
 impl VirtioPciBlk {
 pub(crate) fn legacy_read_impl(&mut self, offset: u64, data: &mut [u8]) {
@@ -69,7 +69,7 @@ pub(crate) fn legacy_read_impl(&mut self, offset: u64, data: &mut [u8]) {
     }
 }
 
-pub(crate) fn legacy_write_impl(&mut self, offset: u64, data: &[u8], mem: &GuestMem) {
+pub(crate) fn legacy_write_impl<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) {
     let v32 = || Self::u32_at(data);
     match offset {
         0x04..=0x07 => {

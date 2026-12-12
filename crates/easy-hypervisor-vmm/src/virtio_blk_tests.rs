@@ -241,19 +241,19 @@ mod tests {
         hdr[8..16].copy_from_slice(&1u64.to_le_bytes());
         m.write_slice(&hdr, GuestAddress(0x2000)).unwrap();
         // status init to 0xff
-        m.write_obj(0xffu8, GuestAddress(0x4000)).unwrap();
+        vm_memory::Bytes::write_obj(&m, 0xffu8, GuestAddress(0x4000)).unwrap();
         // The real descriptor ring: desc[0] = INDIRECT pointing at table (len 48 = 3*16)
         let desc_ring = 0x6000u64;
         write_desc(desc_ring + 0, ind, 48, VIRTQ_DESC_F_INDIRECT, 0);
         let avail = 0x7000u64;
         let used = 0x8000u64;
         // avail: flags=0, idx=1, ring[0]=0
-        m.write_obj(0u16, GuestAddress(avail)).unwrap();
-        m.write_obj(1u16, GuestAddress(avail + 2)).unwrap();
-        m.write_obj(0u16, GuestAddress(avail + 4)).unwrap();
+        vm_memory::Bytes::write_obj(&m, 0u16, GuestAddress(avail)).unwrap();
+        vm_memory::Bytes::write_obj(&m, 1u16, GuestAddress(avail + 2)).unwrap();
+        vm_memory::Bytes::write_obj(&m, 0u16, GuestAddress(avail + 4)).unwrap();
         // used: flags=0, idx=0
-        m.write_obj(0u16, GuestAddress(used)).unwrap();
-        m.write_obj(0u16, GuestAddress(used + 2)).unwrap();
+        vm_memory::Bytes::write_obj(&m, 0u16, GuestAddress(used)).unwrap();
+        vm_memory::Bytes::write_obj(&m, 0u16, GuestAddress(used + 2)).unwrap();
 
         // Program the queue.
         let mm = mem();
@@ -279,9 +279,9 @@ mod tests {
             data.iter().all(|&b| b == 0xAB),
             "indirect data read from sector 1"
         );
-        let status: u8 = m.read_obj(GuestAddress(0x4000)).unwrap();
+        let status: u8 = vm_memory::Bytes::read_obj(&m, GuestAddress(0x4000)).unwrap();
         assert_eq!(status, 0, "status OK");
-        let used_idx: u16 = m.read_obj(GuestAddress(used + 2)).unwrap();
+        let used_idx: u16 = vm_memory::Bytes::read_obj(&m, GuestAddress(used + 2)).unwrap();
         assert_eq!(used_idx, 1, "used ring advanced");
         let _ = std::fs::remove_file(&path);
     }
