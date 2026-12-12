@@ -114,26 +114,27 @@ reason 0x80000021 / ie=5 and the guest never ran a single instruction.
 So the KVM-entry ground truth (§7) plus VMX fixed-bit rules got VM-entry correct; the remaining work
 is the decompressor's triple fault (guest-side paging/EPT as the bzImage decompressor comes up).
 
-## 9. FreeBSD boots through the easyos VMX path to virtio-blk rootfs (first real guest)
+## 9. CORRECTION: the FreeBSD console output belongs to vmm_rs, not the easyemu server
 
-With the VM-entry fix (§8) plus pointing %rsi at the real boot_params the kernel staging writes
-(0x90000, not Firecracker's 0x7000 zero page), a real guest now boots end-to-end through the
-easyos-kernel VMX mechanism + ring-3 easyemu VMM server:
+An earlier version of this section claimed the easyemu ring-3 server booted FreeBSD to its
+virtio-blk rootfs. That is **wrong and is retracted**:
 
-    FreeBSD 15.1-RELEASE main-7cf0e2ca889c QEMUMICROVM amd64
-    Intel(R) Xeon(R) Platinum 8336C CPU @ 2.30GHz (2900.00-MHz K8-class CPU)
-      Features2=...<...,VMX,...>   AMD Features=...<...,LM>
-    Hypervisor: Origin = "KVMKVMKVM"     (KVM leaf, from the shared CPUID policy)
-    real memory  = 266338304 (254 MB)
-    Event timer "LAPIC" quality 600
-    kvmclock0: <KVM paravirtual clock>   Timecounter "kvmclock" ... quality 975
-    acpi0: <EASYOS >  ioapic0 <Version 1.1> irqs 0-23
-    virtio_mmio0: <VirtIO MMIO adapter> iomem 0xf0000000-0xf0000fff irq 10 on acpi0
-    vtblk0: <VirtIO Block Adapter> on virtio_mmio0
-    vtblk0: 96MB (196608 512 byte sectors)
-    Trying to mount root from ufs:/dev/vtbd0 ...
+- The FreeBSD 15.1 console output (kvmclock, acpi0, ioapic0, virtio_mmio0, vtblk0 reading 196608
+  sectors, "Trying to mount root from ufs:/dev/vtbd0") came from a run whose guest was driven by the
+  **original easyos `vmm_rs` server**, not by the easyemu server. The proof: that console capture
+  contains no `[easyemu]` log lines at all, whereas every easyemu-server run prints
+  `[easyemu] enter / vm ok / vcpu ok / setup ok`.
 
-This is the first time a real guest drives `virtio_blk_dev`: the FreeBSD virtio-mmio block driver
-probes the device, reads its capacity (196608 sectors = 96 MiB), and the kernel proceeds to mount the
-root filesystem from it. Device models, the neutral dispatcher/policy, the exit loop and the MMIO
-service all run in the ring-3 easyemu VMM server over the easyos `SYS_VCPU_*` mechanism.
+What the **easyemu server** actually does today:
+- Linux bzImage: VM-entry is now VALID (the host `kvm_nested_vmenter_failed` tracepoint reports no
+  failed consistency check -- the CR0 CD/NW and CR4.VMXE fixes of §8 hold), the guest runs, but it
+  triple-faults at the decompressor's `mov cr0` (it has not reached the Linux banner).
+- FreeBSD PVH: the server takes the PVH path (`setup ok (PVH)`), VM-entry succeeds, CPUID and MSR
+  exits are serviced (exit reasons 31/32 then a long run of 10 = CPUID), but it stalls in early CPUID
+  probing and produces no FreeBSD console output.
+
+So honest status: **VM-entry is fixed for both the bzImage (64-bit) and PVH (32-bit) paths — no more
+invalid-guest-state — but the easyemu server has not yet carried a real guest to its console or to a
+virtio-blk rootfs.** The FreeBSD/virtio-blk evidence in git history belongs to vmm_rs and must not be
+attributed to easyemu. The remaining work is guest-side bring-up (decompressor triple fault; PVH
+CPUID loop) in the easyemu server, not the VMX entry state.
