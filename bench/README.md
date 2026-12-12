@@ -430,8 +430,13 @@ worth taking are (measured here, not assumed):
 
 2. **Fault isolation by process boundary** — `easy-hypervisor supervise --config X` runs the leader resident
    and the VM as a **separate child process** (`easy-hypervisor run`), mesh/OpenVMM leader+vm split in spirit.
-   Measured: `kill -9` the VM child → **the leader survives** and logs `VM child CRASHED; leader
-   staying alive (fault isolated)`. Hot path untouched (the child runs the identical `run` loop, zero
-   per-exit cost). This is the skeleton a `chipset_device_worker`-style shared-memory DeviceProxy and
-   a real control API can later build on.
+   Measured end-to-end on the pod:
+   - `kill -9` the VM child → **leader survives** and **auto-restarts** the child (exponential backoff
+     100 ms..2 s, up to `--max-restarts`, default 5); the control `state` shows the NEW child pid with
+     `restarts=1, crashed_total=1`. A clean guest halt (exit 0) is *not* restarted.
+   - **Control API** on a unix socket (`--sock`, default `<work_dir>/supervise.sock`), one-line JSON:
+     `{"command":"state"|"restart"|"stop"}` → state returns `phase/child_pid/restarts/max_restarts/
+     crashed_total`; `restart` kills+relaunches; `stop` terminates the tree and exits the leader.
+   Hot path untouched (the child runs the identical `run` loop, zero per-exit cost). This is the
+   process boundary a `chipset_device_worker`-style shared-memory DeviceProxy can later build on.
 
