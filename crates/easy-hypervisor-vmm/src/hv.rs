@@ -22,7 +22,11 @@
 //! point is that the boundary (`Exit`, the traits) exists and is tested, so "swap the backend" is a
 //! future file, not a future rewrite.
 
-use std::future::Future;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::future::Future;
+
 
 /// One MMIO or PIO access the guest asked the host to service.
 #[derive(Debug)]
@@ -77,8 +81,8 @@ pub enum HvError {
     Backend(String),
 }
 
-impl std::fmt::Display for HvError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for HvError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             HvError::Unavailable(s) => write!(f, "hypervisor unavailable: {s}"),
             HvError::NotReady => write!(f, "vCPU not ready"),
@@ -88,6 +92,7 @@ impl std::fmt::Display for HvError {
     }
 }
 
+#[cfg(feature = "kvm")]
 impl std::error::Error for HvError {}
 
 /// A named hypervisor backend (KVM, mshv, whpx, native-vmx, ...). Opening one yields a [`Vm`].
@@ -223,8 +228,56 @@ pub struct VcpuDebug {
     pub rflags: u64,
 }
 
+/// Outcome of a [`run_vp_neutral`] dispatch decision.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoopControl {
+    Continue,
+    Stop,
+}
+
+/// Result of [`run_vp_neutral`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VpResult {
+    Shutdown,
+    Failed,
+}
+
+/// The single per-vCPU execution loop, expressed only against [`Vcpu`] and `core` — no std, no
+/// tokio, no `tracing`. It drives *any* backend vCPU (KVM or easyos) identically: `run_owned` →
+/// classify the neutral [`OwnedExit`] → hand it to the caller's `dispatch` → stop on shutdown.
+///
+/// This is the "same loop, swapped backend" seam: the same `run_vp_neutral` that drives an easyos
+/// `EasyosVcpu` drives a KVM vCPU. (`crate::vp` is the richer std/tokio loop used by the KVM driver;
+/// this is the minimal neutral core an easyos `no_std` build uses.)
+///
+/// `dispatch` services one exit; returning `LoopControl::Stop` (or the exit being `Shutdown`) ends
+/// the loop. `on_exit` observes each exit without consuming it (diagnostics).
+pub fn run_vp_neutral<V, F, D>(vcpu: &mut V, mut on_exit: F, mut dispatch: D) -> VpResult
+where
+    V: Vcpu,
+    F: FnMut(&OwnedExit),
+    D: FnMut(OwnedExit) -> LoopControl,
+{
+    loop {
+        let ex = match vcpu.run_owned() {
+            Ok(ex) => ex,
+            Err(HvError::NotReady) | Err(HvError::Interrupted) => continue,
+            Err(HvError::Unavailable(_)) | Err(HvError::Backend(_)) => return VpResult::Failed,
+        };
+        on_exit(&ex);
+        let is_shutdown = matches!(ex, OwnedExit::Shutdown);
+        match dispatch(ex) {
+            LoopControl::Stop => return VpResult::Shutdown,
+            LoopControl::Continue => {}
+        }
+        if is_shutdown {
+            return VpResult::Shutdown;
+        }
+    }
+}
+
 /// A boxed future, so trait methods that are async can stay object-safe if needed later.
-pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
+pub type BoxFuture<'a, T> = core::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
 
 /// vCPU **setup** seam: everything `machine_create.rs`/`machine_run.rs` needs to bring a vCPU from
 /// reset to "ready to run the guest's first instruction", expressed without ioctls.
@@ -438,5 +491,55 @@ mod tests {
         let e = Exit::Io(IoAccess::PioIn { port: 0x3f8, data: &mut buf });
         assert!(e.is_io());
         assert!(!Exit::Hlt.is_io());
+    }
+
+    /// A backend whose vCPU yields a scripted sequence of owned exits, to exercise run_vp_neutral.
+    struct ScriptVcpu {
+        seq: alloc::vec::Vec<OwnedExit>,
+        i: usize,
+    }
+    impl Vcpu for ScriptVcpu {
+        fn run(&mut self) -> Result<Exit<'_>, HvError> {
+            Ok(Exit::Yield)
+        }
+        fn run_owned(&mut self) -> Result<OwnedExit, HvError> {
+            if self.i < self.seq.len() {
+                // Move out a clone-able equivalent (OwnedExit isn't Clone; rebuild per variant).
+                let e = match &self.seq[self.i] {
+                    OwnedExit::PioOut { port, data } => OwnedExit::PioOut { port: *port, data: data.clone() },
+                    OwnedExit::Hlt => OwnedExit::Hlt,
+                    OwnedExit::Shutdown => OwnedExit::Shutdown,
+                    _ => OwnedExit::Yield,
+                };
+                self.i += 1;
+                Ok(e)
+            } else {
+                Ok(OwnedExit::Shutdown)
+            }
+        }
+    }
+
+    #[test]
+    fn run_vp_neutral_drives_any_backend() {
+        // Same loop drives a non-KVM vCPU: dispatch sees the PIO then stops on HLT.
+        let mut v = ScriptVcpu {
+            seq: alloc::vec![
+                OwnedExit::PioOut { port: 0x3f8, data: alloc::vec![b'M'] },
+                OwnedExit::Hlt,
+            ],
+            i: 0,
+        };
+        let mut got = alloc::vec::Vec::new();
+        let r = run_vp_neutral(
+            &mut v,
+            |_e| {},
+            |ex| match ex {
+                OwnedExit::PioOut { data, .. } => { got.push(data[0]); LoopControl::Continue }
+                OwnedExit::Hlt => LoopControl::Stop,
+                _ => LoopControl::Continue,
+            },
+        );
+        assert_eq!(r, VpResult::Shutdown);
+        assert_eq!(got, alloc::vec![b'M']);
     }
 }

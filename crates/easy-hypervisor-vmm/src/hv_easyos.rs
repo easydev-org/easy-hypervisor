@@ -40,6 +40,10 @@
 //! produces the same neutral `Exit`, which is the whole point of the seam.
 
 use crate::hv::{HvError, Hypervisor, OwnedExit, Vcpu, VcpuDebug, Vm};
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 
 /// easyos syscall numbers this backend uses (mirrors easy-os-kernel `src/idt.rs`).
 pub mod nr {
@@ -48,12 +52,15 @@ pub mod nr {
     pub const VCPU_VMREAD: u64 = 106;
     pub const VCPU_RUN: u64 = 107;
     pub const VCPU_EXITINFO: u64 = 108;
+    pub const VCPU_CAPMSR: u64 = 109;
+    pub const VCPU_SETESI: u64 = 110;
     pub const VCPU_GETGPR: u64 = 111;
     pub const VCPU_SETGPR: u64 = 112;
     pub const MSR: u64 = 113;
     pub const VCPU_TRAPIO: u64 = 114;
     pub const VCPU_MSR_PASSTHRU: u64 = 118;
     pub const VCPU_SETMSRSHADOW: u64 = 119;
+    pub const EXIT: u64 = 2;
     pub const REGION_CREATE: u64 = 60;
     pub const REGION_MAP: u64 = 61;
     pub const REGION_PHYS: u64 = 62;
@@ -91,6 +98,37 @@ pub trait Sys {
     /// Write a u64 into the mapped guest-RAM region: at byte `off` relative to the mapped VA `va`
     /// (used to lay down EPT tables). `va` is the region_map result.
     fn region_write_u64(&mut self, va: u64, off: u64, val: u64);
+
+    // ---- VMCS control-field capability helpers (vmm_rs's e::vcpu_capmsr / trapio / ...) ----
+    /// `SYS_VCPU_CAPMSR(slot, msr)` -> allowed-1 / must-be-1 capability bits for a VMX control MSR.
+    /// Default 0 (no constraints) so a mock backend need not implement it.
+    fn capmsr(&mut self, _slot: u64, _msr: u32) -> u64 {
+        0
+    }
+    /// Trap or pass an I/O port in the VMCS I/O bitmap. Default: no-op.
+    fn trapio(&mut self, _slot: u64, _port: u16, _trap: bool) {}
+    /// Stop intercepting `msr` so L0 virtualizes it natively. Default: no-op.
+    fn msr_passthru(&mut self, _slot: u64, _msr: u32) {}
+    /// Set guest GS/KERNEL_GS/FS base shadow (0=GS,1=KERNEL_GS,2=FS). Default: no-op.
+    fn setmsrshadow(&mut self, _slot: u64, _which: u32, _val: u64) {}
+    /// `SYS_VCPU_SETESI` — set ESI (some exits carry a pointer in ESI). Default: no-op.
+    fn setesi(&mut self, _slot: u64, _val: u64) {}
+    /// Generic host MSR read (write=0) / write (write=1). Default: 0 / no-op.
+    fn msr(&mut self, _write: u64, _msr: u32, _val: u64) -> u64 {
+        0
+    }
+    /// Terminate this VMM task with an exit code. Default: spin forever.
+    fn exit(&mut self, _code: u64) -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    /// Find the kernel-granted guest-RAM region capability (vmm_rs's `find_region`), or `None`.
+    /// When present, the VMM adopts it (the kernel staged the guest image into it) instead of
+    /// allocating a fresh untyped region. Default `None` (mock backends, or self-allocating path).
+    fn find_region(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 // --- Intel VM-exit basic reason codes we translate (SDM 25.2) ---
@@ -175,8 +213,7 @@ pub type SysFactory = alloc::sync::Arc<dyn Fn() -> Box<dyn Sys + Send> + Send + 
 pub struct RealSys;
 #[cfg(feature = "easyos-real-sys")]
 impl RealSys {
-    /// Issue one easyos syscall. SAFETY: only valid on an easyos userspace; the numbers below are the
-    /// kernel's `SYS_*` ABI and the arguments are plain integers/capability slots.
+    /// Issue one easyos syscall with 3 args (RAX=nr, RDI/RSI/RDX=args). SAFETY: easyos userspace only.
     #[inline]
     unsafe fn syscall3(n: u64, a: u64, b: u64, c: u64) -> u64 {
         let r: u64;
@@ -184,6 +221,19 @@ impl RealSys {
             "int $0x80",
             inlateout("rax") n => r,
             in("rdi") a, in("rsi") b, in("rdx") c,
+            lateout("rcx") _, lateout("r11") _,
+            options(nostack),
+        );
+        r
+    }
+    /// Issue one easyos syscall with 4 args (RAX=nr, RDI/RSI/RDX/R10=args). SAFETY: easyos only.
+    #[inline]
+    unsafe fn syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+        let r: u64;
+        core::arch::asm!(
+            "int $0x80",
+            inlateout("rax") n => r,
+            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d,
             lateout("rcx") _, lateout("r11") _,
             options(nostack),
         );
@@ -213,7 +263,8 @@ impl Sys for RealSys {
     }
     fn untyped_create(&mut self, pages: u64) -> u64 { unsafe { Self::syscall3(nr::UNTYPED_CREATE, pages, 0, 0) } }
     fn region_create_from_untyped(&mut self, u: u64, o: u64, p: u64) -> u64 {
-        unsafe { Self::syscall3(nr::REGION_CREATE, u, o, p) }
+        // Matches libeasyrt::region_create_from_untyped: raw4(REGION_CREATE, pages, untyped, offset, 0).
+        unsafe { Self::syscall4(nr::REGION_CREATE, p, u, o, 0) }
     }
     fn region_map(&mut self, slot: u64) -> u64 { unsafe { Self::syscall3(nr::REGION_MAP, slot, 0, 0) } }
     fn region_phys(&mut self, slot: u64) -> u64 { unsafe { Self::syscall3(nr::REGION_PHYS, slot, 0, 0) } }
@@ -222,6 +273,30 @@ impl Sys for RealSys {
         // The region is mapped into our address space by region_map; write through that VA.
         // SAFETY: `va`+`off` is within the region the VM reserved and laid out; the caller owns it.
         unsafe { core::ptr::write_volatile((va as usize + off as usize) as *mut u64, val) }
+    }
+    fn capmsr(&mut self, slot: u64, msr: u32) -> u64 {
+        unsafe { Self::syscall3(nr::VCPU_CAPMSR, slot, msr as u64, 0) }
+    }
+    fn trapio(&mut self, slot: u64, port: u16, trap: bool) {
+        unsafe { Self::syscall3(nr::VCPU_TRAPIO, slot, port as u64, trap as u64) };
+    }
+    fn msr_passthru(&mut self, slot: u64, msr: u32) {
+        unsafe { Self::syscall3(nr::VCPU_MSR_PASSTHRU, slot, msr as u64, 0) };
+    }
+    fn setmsrshadow(&mut self, slot: u64, which: u32, val: u64) {
+        unsafe { Self::syscall3(nr::VCPU_SETMSRSHADOW, slot, which as u64, val) };
+    }
+    fn setesi(&mut self, slot: u64, val: u64) {
+        unsafe { Self::syscall3(nr::VCPU_SETESI, slot, val, 0) };
+    }
+    fn msr(&mut self, write: u64, msr: u32, val: u64) -> u64 {
+        unsafe { Self::syscall3(nr::MSR, write, msr as u64, val) }
+    }
+    fn exit(&mut self, code: u64) -> ! {
+        unsafe { Self::syscall3(nr::EXIT, code, 0, 0) };
+        loop {
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -243,6 +318,38 @@ impl EasyosHv {
         F: Fn() -> Box<dyn Sys + Send> + Send + Sync + 'static,
     {
         Self { factory: alloc::sync::Arc::new(make) }
+    }
+
+    /// Adopt the kernel-granted guest-RAM region `slot` (vmm_rs's `find_region` model), rather than
+    /// allocating a fresh untyped region. The kernel stages the guest image into this region; the VMM
+    /// maps it, reads its physical base, and builds the EPT over it — exactly what vmm_rs does.
+    pub fn adopt_region(&self, slot: u64) -> Result<EasyosVm, HvError> {
+        let mut sys = (self.factory)();
+        let va = sys.region_map(slot);
+        let base = sys.region_phys(slot);
+        if va == u64::MAX || base == 0 || base == u64::MAX {
+            return Err(HvError::Unavailable("easyos: adopt region_map/phys failed".into()));
+        }
+        // Size: the kernel region is 256 MiB (65536 pages) in vmm_rs's model; adopt that.
+        let pages: u64 = 65536;
+        // Build the EPT identity map into the region (vmm_rs does this itself; the kernel only hands
+        // over memory). Guest-physical [0,pages) -> host-physical [base, base+pages*4096). Write
+        // directly through the mapped VA (no temp Vec: 256 MiB needs ~65k writes, far past a small
+        // bump heap; vmm_rs likewise writes EPT entries in place).
+        let va_cell = core::cell::Cell::new(va);
+        ept::build(pages, base, |off, val| {
+            let dst = (va_cell.get() as usize + off as usize) as *mut u64;
+            // SAFETY: `off` is within the EPT table area of the region the kernel granted and mapped;
+            // EPT tables live above guest RAM (PML4_OFF .. ), inside the region buffer.
+            unsafe { core::ptr::write_volatile(dst, val) };
+        });
+        Ok(EasyosVm {
+            factory: self.factory.clone(),
+            region_va: va,
+            region_pa: base,
+            pages,
+            region_slot: slot,
+        })
     }
 }
 
@@ -387,6 +494,215 @@ impl EasyosVcpu {
     }
 }
 
+impl EasyosVcpu {
+    /// Program the VMCS control fields + initial guest state so the vCPU is ready to `run`. This
+    /// mirrors the working sequence in easy-os-userland `vmm_rs/src/main.rs` (the reference that
+    /// boots Linux/BSD): execution controls derived from the capability MSRs, EPTP, 64-bit long
+    /// mode flat segments, CR0/CR4/EFER, initial RIP/RSP/RFLAGS. `entry` is the guest's first RIP.
+    ///
+    /// `region_va`/`region_pa`/`pages` are set by `create_vm` (via `EasyosVm::create_vcpu`). The EPT
+    /// identity map was already built into the region by `create_vm`, so EPTP just points at it.
+    pub fn setup_vmcs(&mut self, entry: u64) -> Result<(), HvError> {
+        use vmcs::*;
+        let s = self.slot;
+        let ctl = |desired: u32, msr: u64| -> u32 {
+            // VMX control = (desired | must-be-1) & may-be-1, from the capability MSR.
+            let must = msr as u32;
+            let may = (msr >> 32) as u32;
+            (desired | must) & may
+        };
+        let pin_msr = self.sys.capmsr(s, 0x48D);
+        let pri_msr = self.sys.capmsr(s, 0x48E);
+        let exit_msr = self.sys.capmsr(s, 0x48F);
+        let entry_msr = self.sys.capmsr(s, 0x490);
+        let sec_msr = self.sys.capmsr(s, 0x48B);
+
+        // Primary: use MSR bitmaps + HLT exiting + 64-bit host. Secondary: EPT + unrestricted guest.
+        let pri = ctl((1 << 31) | (1 << 7), pri_msr);
+        let sec = ctl((1 << 1) | (1 << 7), sec_msr);
+        let pin = ctl(1 << 6, pin_msr); // preemption timer
+        let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
+        let ent = ctl((1 << 9) | (1 << 15), entry_msr); // IA-32e mode
+
+        self.sys.vmwrite(s, CTL_PIN, pin as u64);
+        self.sys.vmwrite(s, 0x482E, 0x4000); // preempt timer value
+        self.sys.vmwrite(s, CTL_PRIMARY, pri as u64);
+        self.sys.vmwrite(s, CTL_SECONDARY, sec as u64);
+        self.sys.vmwrite(s, CTL_EXIT, exi as u64);
+        self.sys.vmwrite(s, CTL_ENTRY, ent as u64);
+        // EPTP = EPT PML4 host-physical | WB(6) | walk-length-3 (bits 3-5 = 3).
+        let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
+        self.sys.vmwrite(s, CTL_EPTP, eptp);
+
+        // Guest 64-bit long mode, flat segments.
+        let ar_data: u64 = 0xC093;
+        let ar_code: u64 = 0xA09B; // 64-bit L
+        for f in [GUEST_CS_LIMIT, GUEST_DS_LIMIT, GUEST_ES_LIMIT, GUEST_SS_LIMIT, GUEST_FS_LIMIT, GUEST_GS_LIMIT] {
+            self.sys.vmwrite(s, f, 0xFFFF_FFFF);
+        }
+        self.sys.vmwrite(s, GUEST_TR_LIMIT, 0x67);
+        self.sys.vmwrite(s, GUEST_CS_AR, ar_code);
+        for f in [GUEST_DS_AR, GUEST_ES_AR, GUEST_SS_AR, GUEST_FS_AR, GUEST_GS_AR] {
+            self.sys.vmwrite(s, f, ar_data);
+        }
+        self.sys.vmwrite(s, GUEST_TR_AR, 0x8B);
+        self.sys.vmwrite(s, 0x4820, 0x0001_0002); // LDTR_AR unusable
+        self.sys.vmwrite(s, 0x2800, 0xFFFF_FFFF_FFFF_FFFF); // VMCS link pointer = none
+        self.sys.vmwrite(s, GUEST_CS_SEL, 0x8);
+        for f in [GUEST_DS_SEL, GUEST_ES_SEL, GUEST_SS_SEL, GUEST_FS_SEL, GUEST_GS_SEL] {
+            self.sys.vmwrite(s, f, 0x10);
+        }
+        self.sys.vmwrite(s, GUEST_TR_SEL, 0x18);
+        for f in [0x6814u32, GUEST_CS_BASE, GUEST_DS_BASE, 0x6806, 0x680a, 0x680e, 0x6810, 0x6812] {
+            self.sys.vmwrite(s, f, 0);
+        }
+        self.sys.vmwrite(s, 0x480C, 0xFFFF); // LDTR_LIMIT
+        self.sys.vmwrite(s, 0x080C, 0); // LDTR_SEL
+        self.sys.vmwrite(s, 0x2802, 0); // DEBUGCTL
+        self.sys.vmwrite(s, 0x482A, 0); // SYSENTER_CS
+        self.sys.vmwrite(s, 0x6826, 0); // SYSENTER_EIP
+        self.sys.vmwrite(s, 0x6824, 0); // SYSENTER_ESP
+        self.sys.vmwrite(s, 0x6822, 0); // PENDING_DBG
+        self.sys.vmwrite(s, 0x4828, 0); // SMBASE
+        // CR0 = PE|NE|PG; guest owns CR0.
+        self.sys.vmwrite(s, GUEST_CR0, 0x8000_0021);
+        self.sys.vmwrite(s, CTL_CR0_MASK, 0);
+        self.sys.vmwrite(s, CTL_CR0_SHADOW, 0);
+        // CR4 = PAE|VMXE; host-own VMXE so the guest can't clear it.
+        self.sys.vmwrite(s, GUEST_CR4, (1 << 5) | (1 << 13));
+        self.sys.vmwrite(s, CTL_CR4_MASK, 1 << 13);
+        self.sys.vmwrite(s, 0x6006, 0);
+        // CR3 = guest PML4 GPA (EPT translates it).
+        self.sys.vmwrite(s, GUEST_CR3, crate::hv_easyos::vmcs::G_PML4);
+        self.sys.vmwrite(s, 0x4004, 0); // exception bitmap
+        self.sys.vmwrite(s, 0x2806, (1 << 8) | (1 << 10)); // EFER LME|LMA
+        self.sys.vmwrite(s, 0x2804, 0x0007_0406_0007_0406); // IA32_PAT
+        self.sys.vmwrite(s, GUEST_RFLAGS, 0x2);
+        self.sys.vmwrite(s, 0x681A, 0x400); // DR7
+        self.sys.vmwrite(s, GUEST_INTR, 0);
+        self.sys.vmwrite(s, GUEST_ACTIVITY, 0);
+        self.sys.vmwrite(s, 0x6816, 0); // GDTR base
+        self.sys.vmwrite(s, 0x4810, 0xFFFF); // GDTR limit
+        self.sys.vmwrite(s, 0x6818, 0); // IDTR base
+        self.sys.vmwrite(s, 0x4812, 0xFFFF); // IDTR limit
+
+        // Entry state.
+        self.sys.vmwrite(s, GUEST_RIP, entry);
+        self.sys.vmwrite(s, GUEST_RSP, 0);
+        Ok(())
+    }
+
+    /// Program the VMCS for a **32-bit PVH/ELF guest** (FreeBSD/NetBSD, Linux vmlinux). The kernel
+    /// stages: region+0x1000 = ELF entry (32-bit), region+0x1008 = 1 (mode byte), region+0x1010 =
+    /// start_info (hvm_start_info GPA). This mirrors vmm_rs: CR0 = PE|ET|NE (no paging), CR4 = VMXE
+    /// only (no PAE), EFER = 0, 32-bit flat code/data segments, entry control without IA-32e, and
+    /// %rbx = start_info. Returns the entry read from the region.
+    pub fn setup_vmcs_pvh(&mut self) -> Result<u64, HvError> {
+        use vmcs::*;
+        let s = self.slot;
+        let va = self.region_va;
+        // Read the staged boot parameters from the mapped region.
+        let entry = unsafe { core::ptr::read_volatile((va + 0x1000) as *const u64) } & 0xffff_ffff;
+        let si = unsafe { core::ptr::read_volatile((va + 0x1010) as *const u64) };
+        let ctl = |desired: u32, msr: u64| -> u32 {
+            let must = msr as u32;
+            let may = (msr >> 32) as u32;
+            (desired | must) & may
+        };
+        let pin_msr = self.sys.capmsr(s, 0x48D);
+        let pri_msr = self.sys.capmsr(s, 0x48E);
+        let exit_msr = self.sys.capmsr(s, 0x48F);
+        let entry_msr = self.sys.capmsr(s, 0x490);
+        let sec_msr = self.sys.capmsr(s, 0x48B);
+        let pri = ctl((1 << 31) | (1 << 7), pri_msr); // 2nd controls + HLT exiting
+        let sec = ctl((1 << 1) | (1 << 7), sec_msr); // EPT + unrestricted guest (32-bit prot, PG=0)
+        let pin = ctl(1 << 6, pin_msr); // preemption timer (drives timer/MSR progress)
+        let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
+        // IA-32e mode OFF for 32-bit protected-mode PVH (clear bit 9); keep bit 15 (ack intr on exit).
+        let ent = ctl(1 << 15, entry_msr) & !(1 << 9);
+
+        self.sys.vmwrite(s, CTL_PIN, pin as u64);
+        self.sys.vmwrite(s, 0x482E, 0x4000); // preempt timer value
+        self.sys.vmwrite(s, CTL_PRIMARY, pri as u64);
+        self.sys.vmwrite(s, CTL_SECONDARY, sec as u64);
+        self.sys.vmwrite(s, CTL_EXIT, exi as u64);
+        self.sys.vmwrite(s, CTL_ENTRY, ent as u64);
+        let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
+        self.sys.vmwrite(s, CTL_EPTP, eptp);
+        self.sys.vmwrite(s, 0x4004, 0); // exception bitmap
+
+        // 32-bit protected mode: CR0 = PE|ET|NE, CR4 = VMXE only, EFER = 0.
+        self.sys.vmwrite(s, GUEST_CR0, 0x31);
+        self.sys.vmwrite(s, CTL_CR0_MASK, 0);
+        self.sys.vmwrite(s, CTL_CR0_SHADOW, 0);
+        self.sys.vmwrite(s, GUEST_CR4, 1 << 13); // VMXE
+        self.sys.vmwrite(s, CTL_CR4_MASK, 1 << 13);
+        self.sys.vmwrite(s, 0x6006, 0);
+        self.sys.vmwrite(s, GUEST_EFER, 0); // no LME/LMA
+        self.sys.vmwrite(s, GUEST_CR3, 0);
+        // 32-bit flat code/data segments: D/B=1 (0xC09B code, 0xC093 data), limits 4 GiB.
+        self.sys.vmwrite(s, GUEST_CS_AR, 0xC09B);
+        for f in [GUEST_DS_AR, GUEST_ES_AR, GUEST_SS_AR, GUEST_FS_AR, GUEST_GS_AR] {
+            self.sys.vmwrite(s, f, 0xC093);
+        }
+        self.sys.vmwrite(s, GUEST_TR_AR, 0x8B);
+        self.sys.vmwrite(s, 0x4820, 0x0001_0002); // LDTR_AR unusable
+        for f in [GUEST_CS_LIMIT, GUEST_DS_LIMIT, GUEST_ES_LIMIT, GUEST_SS_LIMIT, GUEST_FS_LIMIT, GUEST_GS_LIMIT] {
+            self.sys.vmwrite(s, f, 0xFFFF_FFFF);
+        }
+        self.sys.vmwrite(s, GUEST_TR_LIMIT, 0x67);
+        self.sys.vmwrite(s, GUEST_CS_SEL, 0x8);
+        for f in [GUEST_DS_SEL, GUEST_ES_SEL, GUEST_SS_SEL, GUEST_FS_SEL, GUEST_GS_SEL] {
+            self.sys.vmwrite(s, f, 0x10);
+        }
+        self.sys.vmwrite(s, GUEST_TR_SEL, 0x18);
+        for f in [0x6814u32, GUEST_CS_BASE, GUEST_DS_BASE, 0x6806, 0x680a, 0x680e, 0x6810, 0x6812, 0x080c] {
+            self.sys.vmwrite(s, f, 0);
+        }
+        self.sys.vmwrite(s, 0x480C, 0xFFFF); // LDTR_LIMIT
+        self.sys.vmwrite(s, 0x2800, 0xFFFF_FFFF_FFFF_FFFF); // no VMCS link
+        self.sys.vmwrite(s, GUEST_RFLAGS, 0x2);
+        self.sys.vmwrite(s, 0x681A, 0x400); // DR7
+        self.sys.vmwrite(s, GUEST_INTR, 0);
+        self.sys.vmwrite(s, GUEST_ACTIVITY, 0);
+        self.sys.vmwrite(s, 0x6816, 0); // GDTR base
+        self.sys.vmwrite(s, 0x4810, 0xFFFF);
+        self.sys.vmwrite(s, 0x6818, 0); // IDTR base
+        self.sys.vmwrite(s, 0x4812, 0xFFFF);
+
+        // Entry: RIP = 32-bit ELF entry; %rbx = start_info (PVH contract); rsp/rbp/rsi = 0.
+        self.sys.vmwrite(s, GUEST_RIP, entry);
+        self.sys.vmwrite(s, GUEST_RSP, 0);
+        self.sys.setgpr(s, 3, si); // RBX = start_info
+        self.sys.setgpr(s, 4, 0); // RSP
+        self.sys.setgpr(s, 5, 0); // RBP
+        self.sys.setgpr(s, 6, 0); // RSI
+        Ok(entry)
+    }
+
+    /// Guest-RAM region base VA / PA / page count (set by create_vm).
+    pub fn region(&self) -> (u64, u64, u64) {
+        (self.region_va, self.region_pa, self.pages)
+    }
+
+    /// The vCPU's capability slot (for direct `Sys` operations in a run loop).
+    pub fn slot(&self) -> u64 {
+        self.slot
+    }
+
+    /// Mutable access to the underlying `Sys`, so a run loop can drive the vCPU's mechanism
+    /// (getgpr/setgpr/vmread/vmwrite) while holding the exit type the shared dispatcher expects.
+    pub fn sys_mut(&mut self) -> &mut dyn Sys {
+        self.sys.as_mut()
+    }
+
+    /// Test-only: read a VMCS field through this vCPU's Sys (used to assert setup_vmcs).
+    #[cfg(test)]
+    fn vmread_for_test(&mut self, field: u32) -> u64 {
+        self.sys.vmread(self.slot, field)
+    }
+}
+
 impl Vcpu for EasyosVcpu {
     fn run(&mut self) -> Result<crate::hv::Exit<'_>, HvError> {
         // The shared-buffer borrow form is not useful for easyos (data is copied via GPRs), so we
@@ -449,6 +765,76 @@ impl Vcpu for EasyosVcpu {
 }
 
 // ============================================================================
+// VMCS field encodings (Intel SDM), mirroring easy-os-userland `vmm_rs` so the
+// control/guest-state programming in `EasyosVcpu::setup_vmcs` matches the working
+// reference byte-for-byte.
+// ============================================================================
+pub mod vmcs {
+    // Execution controls.
+    pub const CTL_PIN: u32 = 0x4000;
+    pub const CTL_PRIMARY: u32 = 0x4002;
+    pub const CTL_EXIT: u32 = 0x400C;
+    pub const CTL_ENTRY: u32 = 0x4012;
+    pub const CTL_SECONDARY: u32 = 0x401E;
+    pub const CTL_EPTP: u32 = 0x201A;
+    pub const CTL_CR0_MASK: u32 = 0x6000;
+    pub const CTL_CR4_MASK: u32 = 0x6002;
+    pub const CTL_CR0_SHADOW: u32 = 0x6004;
+    // Guest state.
+    pub const GUEST_CR0: u32 = 0x6800;
+    pub const GUEST_CR3: u32 = 0x6802;
+    pub const GUEST_CR4: u32 = 0x6804;
+    pub const GUEST_CS_BASE: u32 = 0x6808;
+    pub const GUEST_DS_BASE: u32 = 0x680C;
+    pub const GUEST_RSP: u32 = 0x681C;
+    pub const GUEST_RIP: u32 = 0x681E;
+    pub const GUEST_RFLAGS: u32 = 0x6820;
+    pub const GUEST_ES_SEL: u32 = 0x0800;
+    pub const GUEST_CS_SEL: u32 = 0x0802;
+    pub const GUEST_SS_SEL: u32 = 0x0804;
+    pub const GUEST_DS_SEL: u32 = 0x0806;
+    pub const GUEST_FS_SEL: u32 = 0x0808;
+    pub const GUEST_GS_SEL: u32 = 0x080A;
+    pub const GUEST_TR_SEL: u32 = 0x080E;
+    pub const GUEST_ES_LIMIT: u32 = 0x4800;
+    pub const GUEST_CS_LIMIT: u32 = 0x4802;
+    pub const GUEST_SS_LIMIT: u32 = 0x4804;
+    pub const GUEST_DS_LIMIT: u32 = 0x4806;
+    pub const GUEST_FS_LIMIT: u32 = 0x4808;
+    pub const GUEST_GS_LIMIT: u32 = 0x480A;
+    pub const GUEST_TR_LIMIT: u32 = 0x480E;
+    pub const GUEST_ES_AR: u32 = 0x4814;
+    pub const GUEST_CS_AR: u32 = 0x4816;
+    pub const GUEST_SS_AR: u32 = 0x4818;
+    pub const GUEST_DS_AR: u32 = 0x481A;
+    pub const GUEST_FS_AR: u32 = 0x481C;
+    pub const GUEST_GS_AR: u32 = 0x481E;
+    pub const GUEST_TR_AR: u32 = 0x4822;
+    pub const GUEST_INTR: u32 = 0x4824;
+    pub const GUEST_ACTIVITY: u32 = 0x4826;
+    pub const GUEST_EFER: u32 = 0x2806;
+    pub const GUEST_GDTR_BASE: u32 = 0x6816;
+    pub const GUEST_GDTR_LIMIT: u32 = 0x4810;
+    pub const GUEST_IDTR_BASE: u32 = 0x6818;
+    pub const GUEST_IDTR_LIMIT: u32 = 0x4812;
+    /// Guest PML4 GPA inside the region (EPT translates it to the host physical page).
+    pub const G_PML4: u64 = 0x4000;
+
+    /// Pack a segment access-rights field: type | s | dpl<<5 | p<<7, with the "unusable" bit
+    /// (bit 16) set when the descriptor is not present — matches what VMX expects.
+    pub fn seg_ar(s: &crate::hv_regs::Segment) -> u64 {
+        let mut ar = (s.type_ as u64)
+            | ((s.s as u64) << 4)
+            | ((s.dpl as u64) << 5)
+            | ((s.present as u64) << 7);
+        if s.unusable != 0 {
+            ar |= 1 << 16;
+        }
+        ar
+    }
+}
+
+// ============================================================================
 // EPT: identity-map builder. Pure logic (writes into a caller-supplied buffer via a
 // writer closure) so it is unit-testable without a kernel; the create_vm path feeds
 // it the mapped guest-RAM buffer and the region's host-physical base.
@@ -498,61 +884,6 @@ pub mod ept {
 // VcpuSetup seam: translate the same architectural-state structs KVM forwards to
 // KVM_SET_* into VMCS guest-state fields written via SYS_VCPU_VMWRITE / GPRs.
 // ============================================================================
-mod vmcs {
-    // Full VMCS guest-state field map (kept complete as documentation of the ABI); some entries are
-    // used only by paths that land later, so allow dead_code on the module.
-    #![allow(dead_code)]
-    #![allow(unreachable_pub)]
-    // Guest-state field encodings (Intel SDM 24.4.2 / 64-bit guest). These are the exact values the
-    // easy-os-userland `vmm_rs` used to boot Linux to /init in ring-3.
-    pub const GUEST_ES_SEL: u32 = 0x0800;
-    pub const GUEST_CS_SEL: u32 = 0x0802;
-    pub const GUEST_SS_SEL: u32 = 0x0804;
-    pub const GUEST_DS_SEL: u32 = 0x0806;
-    pub const GUEST_FS_SEL: u32 = 0x0808;
-    pub const GUEST_GS_SEL: u32 = 0x080a;
-    pub const GUEST_TR_SEL: u32 = 0x080e;
-    pub const GUEST_CR0: u32 = 0x6800;
-    pub const GUEST_CR3: u32 = 0x6802;
-    pub const GUEST_CR4: u32 = 0x6804;
-    pub const GUEST_CS_BASE: u32 = 0x6808;
-    pub const GUEST_DS_BASE: u32 = 0x680c;
-    pub const GUEST_RSP: u32 = 0x681c;
-    pub const GUEST_RIP: u32 = 0x681e;
-    pub const GUEST_RFLAGS: u32 = 0x6820;
-    pub const GUEST_ES_LIMIT: u32 = 0x4800;
-    pub const GUEST_CS_LIMIT: u32 = 0x4802;
-    pub const GUEST_SS_LIMIT: u32 = 0x4804;
-    pub const GUEST_DS_LIMIT: u32 = 0x4806;
-    pub const GUEST_FS_LIMIT: u32 = 0x4808;
-    pub const GUEST_GS_LIMIT: u32 = 0x480a;
-    pub const GUEST_TR_LIMIT: u32 = 0x480e;
-    pub const GUEST_ES_AR: u32 = 0x4814;
-    pub const GUEST_CS_AR: u32 = 0x4816;
-    pub const GUEST_SS_AR: u32 = 0x4818;
-    pub const GUEST_DS_AR: u32 = 0x481a;
-    pub const GUEST_FS_AR: u32 = 0x481c;
-    pub const GUEST_GS_AR: u32 = 0x481e;
-    pub const GUEST_TR_AR: u32 = 0x4822;
-    pub const GUEST_GDTR_BASE: u32 = 0x6816;
-    pub const GUEST_GDTR_LIMIT: u32 = 0x4810;
-    pub const GUEST_IDTR_BASE: u32 = 0x6818;
-    pub const GUEST_IDTR_LIMIT: u32 = 0x4812;
-    pub const GUEST_EFER: u32 = 0x2806;
-
-    /// Pack a `kvm_segment` access-rights field: type | s | dpl<<5 | p<<7, with the "unusable" bit
-    /// (bit 16) set when the descriptor is not present — matches what VMX expects.
-    pub fn seg_ar(s: &crate::hv_regs::Segment) -> u64 {
-        let mut ar = (s.type_ as u64)
-            | ((s.s as u64) << 4)
-            | ((s.dpl as u64) << 5)
-            | ((s.present as u64) << 7);
-        if s.unusable != 0 {
-            ar |= 1 << 16;
-        }
-        ar
-    }
-}
 
 impl crate::hv::VcpuSetup for EasyosVcpu {
     fn get_regs(&mut self) -> Result<crate::hv_regs::Regs, crate::hv::HvError> {
@@ -958,5 +1289,50 @@ mod tests {
         });
         let vm = hv.create_vm(4 * 1024 * 1024).expect("create_vm");
         let _vcpu = vm.create_vcpu(0).expect("create_vcpu");
+    }
+
+    /// Records every VMCS field written, for asserting setup_vmcs programs the boot controls.
+    struct RecSys {
+        writes: std::collections::HashMap<u32, u64>,
+        capmsr: std::collections::HashMap<u32, u64>,
+    }
+    impl Sys for RecSys {
+        fn vcpu_create(&mut self) -> u64 { 1 }
+        fn vcpu_run(&mut self, _s: u64) -> u64 { EXIT_HLT }
+        fn exitinfo(&mut self, _s: u64, _w: u64) -> u64 { 0 }
+        fn getgpr(&mut self, _s: u64, _g: u64) -> u64 { 0 }
+        fn setgpr(&mut self, _s: u64, _g: u64, _v: u64) {}
+        fn vmread(&mut self, _s: u64, f: u32) -> u64 { *self.writes.get(&f).unwrap_or(&0) }
+        fn vmwrite(&mut self, _s: u64, f: u32, v: u64) { self.writes.insert(f, v); }
+        fn set_msr(&mut self, _m: u32, _v: u64) {}
+        fn untyped_create(&mut self, _p: u64) -> u64 { 1 }
+        fn region_create_from_untyped(&mut self, _u: u64, _o: u64, _p: u64) -> u64 { 2 }
+        fn region_map(&mut self, _s: u64) -> u64 { 0x1000_0000 }
+        fn region_phys(&mut self, _s: u64) -> u64 { 0x2000_0000 }
+        fn create_vcpu_cap(&mut self) -> u64 { 3 }
+        fn region_write_u64(&mut self, _va: u64, _off: u64, _val: u64) {}
+        fn capmsr(&mut self, _slot: u64, msr: u32) -> u64 { *self.capmsr.get(&msr).unwrap_or(&u64::MAX) }
+    }
+
+    #[test]
+    fn setup_vmcs_programs_boot_controls() {
+        // allow-all capability MSRs (must=low32=all1, may=high32=all1) so ctl() keeps the bits.
+        let mut cap = std::collections::HashMap::new();
+        for m in [0x48Du32, 0x48E, 0x48F, 0x490, 0x48B] {
+            cap.insert(m, 0xFFFF_FFFF_FFFF_FFFFu64);
+        }
+        let s = RecSys { writes: std::collections::HashMap::new(), capmsr: cap };
+        let mut v = EasyosVcpu::from_slot(Box::new(s), 1);
+        v.setup_vmcs(0x10_0000).expect("setup_vmcs");
+        // Reach into the recorded writes via vmread.
+        let eptp = v.vmread_for_test(vmcs::CTL_EPTP);
+        // from_slot starts with region_pa = 0, so EPTP = PML4_OFF | (3<<3) | 6.
+        assert_eq!(eptp, ept::PML4_OFF | (3 << 3) | 6, "EPTP");
+        assert_eq!(v.vmread_for_test(vmcs::GUEST_CR0), 0x8000_0021, "CR0 PE|NE|PG");
+        assert_eq!(v.vmread_for_test(vmcs::GUEST_CR4), (1 << 5) | (1 << 13), "CR4 PAE|VMXE");
+        assert_eq!(v.vmread_for_test(vmcs::CTL_CR4_MASK), 1 << 13, "host-own VMXE");
+        assert_eq!(v.vmread_for_test(vmcs::GUEST_CS_AR), 0xA09B, "64-bit code AR");
+        assert_eq!(v.vmread_for_test(vmcs::GUEST_RIP), 0x10_0000, "entry RIP");
+        assert_eq!(v.vmread_for_test(0x2806), (1 << 8) | (1 << 10), "EFER LME|LMA");
     }
 }
