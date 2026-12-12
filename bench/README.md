@@ -95,29 +95,44 @@ change re-verified with the 7-OS sweep (all disks md5 unchanged, all guests CONN
 
 | vCPUs | ehyp | qemu | firecracker |
 |------:|-----:|-----:|------------:|
-| 1 | **352** | 417 | 329 |
-| 2 | **325** | 385 | 308 |
-| 4 | 356 | 381 | 290 |
-| 8 | **435** | 400 | 297 |
+| 1 | **351** | 414 | 329 |
+| 2 | **322** | 403 | 308 |
+| 4 | 355 | 376 | 294 |
+| 8 | **434** | 388 | 298 |
 
-ehyp is **faster than qemu at 1–2 vCPUs** and level at 4; it **trails qemu at 8 vCPU** (435 vs 400)
+(median of 6, measured with the final parallel-AP build.) ehyp is **faster than qemu at 1–2 vCPUs**
+and level at 4; it **trails qemu at 8 vCPU** (434 vs 388)
 — the remaining scaling gap. (Earlier this table read 422/360/434/467 for ehyp; the per-exit fixes
 brought 1-vCPU to 352 and 4-vCPU to 356.) Firecracker stays ahead across the board (its 8-vCPU
 cold-start ≈ 1-vCPU — near-zero per-vCPU bring-up cost).
 
-#### 8-vCPU gap: investigated, it is exit-bound (not AP setup)
+#### 8-vCPU gap: measured per-vCPU — it is KVM_RUN-bound (not AP setup)
 
-The initial hypothesis was serial per-AP vCPU setup before boot: `spawn_ap_vcpus` measured
-**51 ms** at 8 vCPU, 47 ms of it the per-AP CPUID/TSC/XSAVE/LAPIC/MSR state programming done in the
-main thread. Moving that setup into the spawned AP threads (parallel, overlapped with BSP boot) cut
-the spawn loop to **3 ms** — but the 8-vCPU end-to-end cold start did **not** move (449 → 444 ms).
-Phase timing explains why: phase timing showed `pre_ap`→`post_ap`→`bsp_loop_start` all at **≤9 ms** at
-8 vCPU, i.e. the AP setup was already overlapped and never on the critical path. The 8-vCPU gap is
-the same story as the serial flood: guest-internal boot is at parity (0.173 s vs qemu 0.167 s) and the
-extra host wall is **KVM-exit handling during SMP bring-up** (SIPI/IPI/timer exits), i.e. the
-per-`KVM_RUN` floor again. The parallel-AP refactor is kept (it removes serial setup and is
-correctness-neutral: 8 CPUs brought up, 191 tests, 7-OS sweep unchanged) but it is not the lever for
-this number.
+Two separate measurements rule out AP setup and pin it on KVM_RUN:
+
+**(a) Parallel-AP experiment.** `spawn_ap_vcpus` measured **51 ms** at 8 vCPU (47 ms of it per-AP
+CPUID/TSC/XSAVE/LAPIC/MSR programming in the main thread). Moving that setup into the spawned AP
+threads cut the spawn loop to **3 ms** — yet the 8-vCPU end-to-end cold start did **not** move
+(449 → 444 ms). Phase timing: `pre_ap`/`post_ap`/`bsp_loop_start` all ≤**9 ms** at 8 vCPU, so AP setup
+was never on the critical path. (Refactor kept — correctness-neutral, 8 CPUs up, 191 tests, 7-OS ok.)
+
+**(b) Per-vCPU KVM_RUN accounting** (`KvmVcpu::run` instrumented per vCPU id, dumped at BENCHREADY),
+8 vCPU, one boot:
+
+| vCPU | exits | KVM_RUN time | per-exit |
+|-----:|------:|-------------:|---------:|
+| v0 (BSP) | 22,639 | **370 ms** | 16.4 µs |
+| v4 | 12,345 | 422 ms | 34 µs |
+| v1,v2 | 100–800 | 364–406 ms | parked (long waits) |
+| v3,v5,v6,v7 | ~1 | 193–424 ms | parked in KVM_RUN the whole boot |
+
+Host wall = 460 ms; **the BSP alone is 370 ms inside `KVM_RUN`** (80% of wall), and the APs are
+parked in `KVM_RUN` (1 exit = the entire SIPI wait). Guest-internal is 152 ms — the wall >> virtual
+clock precisely because vCPUs block in `KVM_RUN` on SMP IPI/timer exits, and per-exit cost at 8 vCPU
+(BSP 16.4 µs) is ~1.7× the 1-vCPU figure (9.5 µs) because each SMP exit does more in-kernel work.
+**So the 8-vCPU gap is KVM_RUN-bound** (same floor as the serial flood), not ehyp device or AP-setup
+work. At 1 vCPU the same probe gives BSP 34,664 exits / 331 ms / 9.5 µs — matching the standalone
+serial measurement.
 
 ### I/O-contention stress — corrected finding
 
