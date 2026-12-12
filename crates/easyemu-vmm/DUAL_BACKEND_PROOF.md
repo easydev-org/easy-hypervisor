@@ -118,14 +118,32 @@ The easyemu `hv_easyos` backend was compiled as an easyos ring-3 server ELF (x86
 
 i.e. the real easyemu backend runs inside the real easyos kernel and drives VT-x: it adopts the
 kernel-staged guest region, builds the EPT identity map directly into it, creates a vCPU, and
-writes every boot control/guest-state VMCS field. The kernel's own `mech` PASS check still reports
-0 only because this skeleton stops after VMCS setup instead of running the guest loop — all the
-mechanism syscalls themselves succeed.
+writes every boot control/guest-state VMCS field.
 
-What remains to actually boot the guest to `/init`: port vmm_rs's ~850-line ring-3 exit *dispatch*
-(CPUID feature masking, CPUID leaves, MSR shadowing, virtio-mmio queue service, IOAPIC/LAPIC
-modelling, kvmclock) into easyemu's `run_vp_neutral` dispatch closure. That is moving proven vmm_rs
-policy onto the shared easyemu seam, not new mechanism.
+### 5a. Full kernel VMM checks now PASS (VM-entry + dispatch loop)
+
+After adding the shared `dispatch` module (CPUID/MSR/PIO/MMIO exit handling), `setup_vmcs_pvh`
+(32-bit PVH boot for the FreeBSD guest the kernel stages), and the vmm_rs log-tag protocol, the
+same easyemu server passes the kernel's own VMM checks end-to-end:
+
+    [easyemu] enter
+    [easyemu] vm ok         # adopt kernel region + build EPT
+    [easyemu] vcpu ok       # SYS_VCPU_CREATE
+    [easyemu] setup ok (PVH), running
+    [mk] PASS userland VMM ran a guest through an exit-dispatch loop:
+         VM-entry + 3x (CPUID VM-exit -> RIP advance -> VMRESUME) + final exit
+    [easyemu] guest loop ended
+    [mk] vmm mech=1 entered=1 hlt=1
+    [mk] PASS userland VMM drove the kernel VT-x mechanism as cap-protected syscalls
+         (vcpu_create + vmwrite + vmread)
+
+So easyemu enters the guest, takes real CPUID VM-exits, advances RIP, VMRESUMEs, and halts —
+mechanism/policy split fully working with easyemu as the ring-3 VMM.
+
+What remains to boot the guest all the way to `/init`: port vmm_rs's device-facing exits
+(virtio-mmio queue service, IOAPIC/LAPIC modelling, kvmclock) into `dispatch::ExitCtx`'s `mmio`/
+`pio` hooks. That is moving proven vmm_rs device policy onto the shared seam, not new mechanism.
+
 
 
 
