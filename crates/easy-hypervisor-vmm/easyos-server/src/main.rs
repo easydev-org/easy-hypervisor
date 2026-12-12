@@ -407,34 +407,41 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         }
         if r16 == 12 && n < 64 { libeasyrt::log(0xDE02 | (12u64 << 16)); }
 
-        // MMIO (EPT violation) exits: service the virtio-mmio block device, then advance RIP.
+        // MMIO (EPT violation) exits: service the virtio-mmio/IOAPIC/LAPIC backing, advance RIP.
         if r16 == 48 {
-            let gpa = vcpu.sys_mut().exitinfo(slot, 0); // guest physical address of the access
-            // Which direction/size? Reuse dispatch by modelling as an mmio read/write on RAX.
-            // For simplicity: treat all virtio-mmio accesses as 32-bit; reads return into RAX.
-            let off = gpa.wrapping_sub(virt_base);
+            // The faulting guest-physical address is VMCS GUEST_PHYSICAL_ADDRESS (0x2400), NOT the
+            // exit-qualification (which is EPT-violation detail). With paging on, the RIP is a guest
+            // VIRTUAL address -> translate via the guest page tables (CR3) to fetch the instruction.
+            let gpa = vcpu.sys_mut().vmread(slot, 0x2400);
+            let cr3 = vcpu.sys_mut().vmread(slot, 0x6802);
+            let gva = vcpu.sys_mut().vmread(slot, 0x681e); // RIP (guest virtual)
+            let cr0 = vcpu.sys_mut().vmread(slot, 0x6800);
+            let rpa = if cr0 & (1u64 << 31) == 0 { gva } else { gva_to_gpa(region_va, cr3, gva) };
             let mut c = XCtx {
                 sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
                 disk_va, disk_len, virt_base, blk, tsc, kind: GuestKind::Linux,
             };
-            // Determine read vs write from the exit qualification bit pattern is host-specific; we
-            // detect by the instruction opcode at RIP (MOV to/from mem).
-            let rip = c.vmread(0x681e);
-            let handled = service_mmio(&mut c, rip, off);
+            let handled = if rpa != u64::MAX {
+                service_mmio(&mut c, rpa, gpa.wrapping_sub(virt_base))
+            } else {
+                false
+            };
             tsc = c.tsc;
             n += 1;
-            if n <= 30 { libeasyrt::log(0xEE00u64 | ((n & 0xffff) << 16)); }
+            if !handled && n < 60 {
+                libeasyrt::log(0xC780u64 | ((gpa & 0xffff) << 16));
+                libeasyrt::log(0xC781u64 | (((gpa >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xC782u64 | ((gva & 0xffff) << 16));
+                libeasyrt::log(0xC783u64 | (((gva >> 16) & 0xffff) << 16));
+            }
             if !handled {
-                if n < 40 {
-                    libeasyrt::log(0xC780u64 | ((gpa & 0xffff) << 16));
-                    libeasyrt::log(0xC781u64 | (((gpa >> 16) & 0xffff) << 16));
-                    libeasyrt::log(0xC782u64 | ((rip & 0xffff) << 16));
-                    libeasyrt::log(0xC783u64 | (((rip >> 16) & 0xffff) << 16));
-                    libeasyrt::log(0xC784u64 | ((vcpu.sys_mut().vmread(slot,0x6400) & 0xffff) << 16));
-                }
-                // Unknown MMIO: skip the faulting instruction so we don't loop forever; advance RIP
-                // by a conservative amount (the MOV forms we know are 2-6 bytes).
-                // (Service the opcode size if we can.)
+                // Could not decode (e.g. RIP page not walkable / unknown opcode). Acknowledge with a
+                // zero read and skip the instruction so we don't livelock on an unmodelled MMIO page
+                // (LAPIC/IOAPIC/etc.). Best-effort length: assume a 2-byte MOV skeleton is too short;
+                // advance by 3 (opcode+modrm+short disp) and zero RAX.
+                let _ = &mut c;
+                c.set_gpr(0, 0);
+                c.advance_rip(3);
             }
             if n >= 4_000_000 { break; }
             continue;
@@ -475,6 +482,35 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
 }
 
 /// Service one MMIO MOV at guest RIP touching virtio-mmio offset `off`. Returns true if handled.
+/// Walk the guest's 4-level page tables (CR3) for virtual `va`, returning the guest-physical address,
+/// or u64::MAX if unmapped. Reads tables from the identity region view.
+fn gva_to_gpa(region_va: u64, cr3: u64, va: u64) -> u64 {
+    let rdq = |gpa: u64| -> u64 {
+        unsafe { core::ptr::read_volatile((region_va + (gpa & 0x0fff_ffff)) as *const u64) }
+    };
+    let c = cr3 & !0xfffu64;
+    let pml4e = rdq(c + ((va >> 39) & 0x1ff) * 8);
+    if pml4e & 1 == 0 { return u64::MAX; }
+    let pdpt = pml4e & 0x000f_ffff_ffff_f000;
+    let pdpte = rdq(pdpt + ((va >> 30) & 0x1ff) * 8);
+    if pdpte & 1 == 0 { return u64::MAX; }
+    if pdpte & 0x80 != 0 { // 1 GiB page
+        return (pdpte & 0x000f_ffff_c000_0000) | (va & 0x3fff_ffff);
+    }
+    let pd = pdpte & 0x000f_ffff_ffff_f000;
+    let pde = rdq(pd + ((va >> 21) & 0x1ff) * 8);
+    if pde & 1 == 0 { return u64::MAX; }
+    if pde & 0x80 != 0 { // 2 MiB page
+        return (pde & 0x000f_ffff_ffe0_0000) | (va & 0x1f_ffff);
+    }
+    let pt = pde & 0x000f_ffff_ffff_f000;
+    let pte = rdq(pt + ((va >> 12) & 0x1ff) * 8);
+    if pte & 1 == 0 { return u64::MAX; }
+    (pte & 0x000f_ffff_ffff_f000) | (va & 0xfff)
+}
+
+/// Service one MMIO MOV at guest-physical `rip` touching virtio-mmio offset `off`. Returns true if
+/// handled. (For MMIO outside the virtio page, the caller decides; this returns false.)
 fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
     let read_u8 = |gpa: u64| unsafe { core::ptr::read_volatile((c.region_va + gpa) as *const u8) };
     let mut b0 = read_u8(rip);
