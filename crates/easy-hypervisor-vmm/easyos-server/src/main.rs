@@ -225,8 +225,8 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 libeasyrt::log(0xC7A0); // long mode locked
             }
             let cr0 = sys.vmread(slot, 0x6800);
-            let want64 = long_locked
-                || ((cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0);
+            let want64 = (cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0;
+            let _ = long_locked;
             let entc = sys.vmread(slot, 0x4012u32);
             let efer_now = if want64 { efer | (1u64 << 10) } else { efer & !(1u64 << 10) };
             if efer_now != efer { sys.vmwrite(slot, 0x2806, efer_now); }
