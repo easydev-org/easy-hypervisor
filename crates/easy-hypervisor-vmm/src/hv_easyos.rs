@@ -718,7 +718,12 @@ impl EasyosVcpu {
         self.sys.vmwrite(s, GUEST_RIP, rip);
         self.sys.vmwrite(s, GUEST_RSP, BOOT_STACK);
         self.sys.setgpr(s, 5, BOOT_STACK); // RBP
-        self.sys.setgpr(s, 6, 0x90000); // RSI = boot_params (kernel staging writes setup_header here)
+        // RSI must be boot_params. On the FIRST VMLAUNCH the kernel's vmx_enter loads RSI from the
+        // guest_esi field (Vcpu+96), not the general guest RSI slot -- setgpr(6,..) only sets guest_rsi
+        // which is used on VMRESUME. So set BOTH: setesi() drives the first-launch RSI, setgpr(6) the
+        // resumes. Without setesi the decompressor sees RSI=0 and computes a wild RSP (push faults).
+        self.sys.setesi(s, 0x90000);
+        self.sys.setgpr(s, 6, 0x90000); // RSI = boot_params
         Ok(())
     }
 

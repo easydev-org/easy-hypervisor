@@ -298,7 +298,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 libeasyrt::log(0xBE33u64 | (((q >> 32) & 0xffff) << 16));
             }
         }
-        if n < 12 {
+        if n < 400 {
             let rip = vcpu.sys_mut().vmread(slot, 0x681e);
             libeasyrt::log(0xDB01u64 | ((rip & 0xffff) << 16));
             libeasyrt::log(0xDB02u64 | (((rip >> 16) & 0xffff) << 16));
@@ -418,6 +418,34 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             libeasyrt::log(0xC720u64 | ((ie & 0xffff) << 16));        // VM-instruction-error
             libeasyrt::log(0xC721u64 | ((efer & 0xffff) << 16));      // EFER
             libeasyrt::log(0xC722u64 | ((pat & 0xffff) << 16));       // PAT low
+            {
+                // Post-fault guest memory: did the decompressor's `add [0x118a002],rax` GDT-base
+                // patch take effect (base should be 0x118a010)? And what is RSP? And entry bytes?
+                let rd = |gpa: u64| -> u64 { unsafe { core::ptr::read_volatile((region_va + (gpa & 0x0fff_ffff)) as *const u64) } };
+                let gdt_base = rd(0x118a002);   // patched GDT base field
+                let gdt2 = rd(0x118a020);       // GDT selector 0x10 target
+                let rsp = vcpu.sys_mut().vmread(slot, 0x681c);
+                libeasyrt::log(0xC730u64 | ((gdt_base & 0xffff) << 16));
+                libeasyrt::log(0xC731u64 | (((gdt_base >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xC732u64 | (((gdt_base >> 32) & 0xffff) << 16));
+                libeasyrt::log(0xC733u64 | ((gdt2 & 0xffff) << 16));
+                libeasyrt::log(0xC734u64 | (((gdt2 >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xC735u64 | (((gdt2 >> 32) & 0xffff) << 16));
+                libeasyrt::log(0xC736u64 | ((rsp & 0xffff) << 16));
+                libeasyrt::log(0xC737u64 | (((rsp >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xC738u64 | (((rsp >> 32) & 0xffff) << 16));
+                // The decompressor computes RSP from [rsi+0x260](init_size) and [rsi+0x230](align)
+                // with rsi=boot_params=0x90000. RSP at fault was 0x1fff99000 (huge) -> init_size or
+                // alignment is being read wrong. Dump what's actually at boot_params+0x230/+0x260.
+                let a230 = rd(0x90230);
+                let a260 = rd(0x90260);
+                libeasyrt::log(0xC740u64 | ((a230 & 0xffff) << 16));
+                libeasyrt::log(0xC741u64 | ((a260 & 0xffff) << 16));
+                libeasyrt::log(0xC742u64 | (((a260 >> 16) & 0xffff) << 16));
+                // entry bytes at 0x100200 to confirm the staged image
+                let e0 = rd(0x100200);
+                libeasyrt::log(0xC743u64 | ((e0 & 0xffff) << 16));
+            }
             libeasyrt::console_write(b"[easyemu] TRIPLE FAULT at mov cr0 (paging enable)\n");
             return;
         }
