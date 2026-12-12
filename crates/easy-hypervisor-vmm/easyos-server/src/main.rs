@@ -164,18 +164,112 @@ fn mov_len(op: u8, modrm: u8, is_imm: bool, size: usize) -> u64 {
     len
 }
 
+struct EptScratch;
+impl EptScratch { const LAPIC: u64 = 0x0FE0_3000; }
+
+/// Fill the KVM pvclock struct at guest physical `gpa` so the guest's clocksource advances.
+fn update_kvmclock(region_va: u64, gpa: u64) {
+    let mul: u32 = (((1_000_000_000u128) << 32) / 2_900_000_000u128) as u32;
+    let base = region_va + gpa;
+    let w32 = |o: u64, v: u32| unsafe { core::ptr::write_volatile((base + o) as *mut u32, v) };
+    let w64 = |o: u64, v: u64| unsafe { core::ptr::write_volatile((base + o) as *mut u64, v) };
+    w32(0, 0);          // version 0 (even, stable)
+    w64(8, 0);          // tsc_timestamp
+    w64(16, 0);         // system_time (ns at tsc_timestamp=0)
+    w32(24, mul);       // tsc_to_system_mul
+    unsafe { core::ptr::write_volatile((base + 28) as *mut u8, 0u8); } // tsc_shift
+    unsafe { core::ptr::write_volatile((base + 29) as *mut u8, 0u8); } // flags
+    unsafe { core::ptr::write_volatile((base + 30) as *mut u8, 0u8); }
+    unsafe { core::ptr::write_volatile((base + 31) as *mut u8, 0u8); }
+}
+
 fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
        disk_va: u64, disk_len: u64, virt_base: u64, blk: *mut VirtioBlkMmio) {
     let slot = vcpu.slot();
     let mut tsc: u64 = 0;
     let mut n: u64 = 0;
+    // LAPIC timer model state (mirrors vmm_rs): decrement current-count from init-count at a fixed
+    // bus rate so the guest's TSC calibration / callout wheel sees time advance, and inject the
+    // LVT timer vector periodically so early-boot wait loops terminate.
+    let mut lapic_init_seen: u32 = 0;
+    let mut lapic_base_tsc: u64 = 0;
+    let mut lapic_fired: u32 = 0;
+    const LAPIC_BUS_HZ: u64 = 100_000_000;
+    const HOST_TSC_HZ: u64 = 2_900_000_000;
+    // kvmclock GPA (set by the guest via MSR_KVM_SYSTEM_TIME_NEW); we fill it periodically.
+    let mut kvmclock_gpa: u64 = 0;
+    let mut kvmclock_on = false;
+    let read_tsc = || -> u64 {
+        let lo: u32; let hi: u32;
+        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+        ((hi as u64) << 32) | lo as u64
+    };
     loop {
+        // --- LAPIC timer + long-mode reconcile (PVH), before each entry ---
+        {
+            let sys = vcpu.sys_mut();
+            // Long-mode reconcile: when the guest transitions 32->64 (CR0.PG && EFER.LME), the VMCS
+            // entry control must have IA-32e (bit 9) and EFER.LMA (bit 10) set, else VM-entry fails.
+            let cr0 = sys.vmread(slot, 0x6800);
+            let efer = sys.vmread(slot, 0x2806);
+            let want64 = (cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0;
+            let entc = sys.vmread(slot, 0x4012u32);
+            if want64 {
+                if entc & (1u64 << 9) == 0 { sys.vmwrite(slot, 0x4012u32, entc | (1u64 << 9)); }
+                if efer & (1u64 << 10) == 0 { sys.vmwrite(slot, 0x2806, efer | (1u64 << 10)); }
+            } else {
+                if entc & (1u64 << 9) != 0 { sys.vmwrite(slot, 0x4012u32, entc & !(1u64 << 9)); }
+                if efer & (1u64 << 10) != 0 { sys.vmwrite(slot, 0x2806, efer & !(1u64 << 10)); }
+            }
+            // LAPIC backing page inside the region.
+            let lb = region_va + EptScratch::LAPIC;
+            let rd = |o: u64| -> u32 { unsafe { core::ptr::read_volatile((lb + o) as *const u32) } };
+            let wr = |o: u64, v: u32| unsafe { core::ptr::write_volatile((lb + o) as *mut u32, v) };
+            let init = rd(0x380);
+            let lvt = rd(0x320);
+            if init != lapic_init_seen { libeasyrt::log(0xBE20u64 | ((init as u64 & 0xffff) << 16)); }
+            if n % 2000 == 0 { libeasyrt::log(0xBE21u64 | ((lvt as u64 & 0xffff) << 16)); }
+            let periodic = (lvt & (1u32 << 17)) != 0;
+            let masked = (lvt & (1u32 << 16)) != 0;
+            if init != lapic_init_seen { lapic_init_seen = init; lapic_base_tsc = read_tsc(); }
+            if init != 0 {
+                let now = read_tsc();
+                let elapsed = (now.wrapping_sub(lapic_base_tsc) as u128 * LAPIC_BUS_HZ as u128 / HOST_TSC_HZ as u128) as u64;
+                let initv = init as u64;
+                if elapsed < initv {
+                    wr(0x390, (initv - elapsed) as u32);
+                } else {
+                    let periods = if periodic { elapsed / initv } else { 1 };
+                    let adv = ((periods * initv) as u128 * HOST_TSC_HZ as u128 / LAPIC_BUS_HZ as u128) as u64;
+                    lapic_base_tsc = lapic_base_tsc.wrapping_add(adv);
+                    let rem = (now.wrapping_sub(lapic_base_tsc) as u128 * LAPIC_BUS_HZ as u128 / HOST_TSC_HZ as u128) as u64;
+                    wr(0x390, if rem < initv { (initv - rem) as u32 } else { init as u32 });
+                    let svr = rd(0xF0);
+                    let vec = (lvt & 0xff) as u64;
+                    let guest_if = (sys.vmread(slot, 0x6820) & (1 << 9)) != 0;
+                    let idt_ok = sys.vmread(slot, 0x6818) != 0;
+                    let should_fire = !masked && (svr & (1 << 8)) != 0 && guest_if && idt_ok
+                        && vec >= 0x20 && vec < 0xff && (periods as u32) != lapic_fired;
+                    if should_fire {
+                        sys.vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+                        lapic_fired = periods as u32;
+                    }
+                }
+            }
+            // kvmclock: fill the pvclock struct every 8th exit so the guest's clocksource advances.
+            if kvmclock_on && n % 8 == 0 && kvmclock_gpa != 0 && kvmclock_gpa < 0x0fff_0000 {
+                update_kvmclock(region_va, kvmclock_gpa);
+            }
+        }
+
         let raw = vcpu.sys_mut().vcpu_run(slot);
-        if n < 40 { libeasyrt::log(0xDD00u64 | ((raw & 0xffff) << 16)); }
+        if n < 200 { libeasyrt::log(0xDB00u64 | ((raw & 0xffff) << 16)); }
         if raw == u64::MAX {
             libeasyrt::console_write(b"[easyemu] vcpu_run u64::MAX\n");
             return;
         }
+        // Clear the VM-entry interrupt-info slot after each exit (nested KVM doesn't clear it).
+        vcpu.sys_mut().vmwrite(slot, 0x4016, 0);
         if n == 0 { libeasyrt::log(0xDE01); }
         if n % 1000 == 0 { libeasyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
@@ -210,6 +304,16 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             Ok(e) => e,
             Err(_) => { libeasyrt::console_write(b"[easyemu] from_easyos err\n"); libeasyrt::log(0xEE_0010); return; }
         };
+        // Capture kvmclock MSR setup (SYSTEM_TIME_NEW 0x4b564d01, WALL_CLOCK 0x4b564d00) so we can
+        // fill the pvclock struct each exit. EAX:EDX hold the GPA (| enable bit for SYSTEM_TIME).
+        if let easy_hypervisor_vmm::hv::OwnedExit::MsrWrite { index, data } = &ex {
+            if *index == 0x4b56_4d00 || *index == 0x4b56_4d01 {
+                let gpa = *data;
+                kvmclock_gpa = gpa & !0x1;
+                kvmclock_on = (*index == 0x4b56_4d00) || (gpa & 0x1) != 0;
+                libeasyrt::log(0xE001 | ((kvmclock_gpa & 0xffff) << 16));
+            }
+        }
         let (out, new_tsc) = {
             let mut c = XCtx {
                 sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,

@@ -841,24 +841,37 @@ pub mod vmcs {
 // it the mapped guest-RAM buffer and the region's host-physical base.
 // ============================================================================
 pub mod ept {
-    //! 4-level EPT identity map: guest-physical [0, bytes) -> host-physical [base, base+bytes).
+    //! 4-level EPT identity map: guest-physical [0, pages*4K) -> host-physical [base, base+..).
     //! 4 KiB leaves (the region base is only 4 KiB aligned, so no large pages). Layout matches the
-    //! one that booted Linux to /init in `vmm_rs`: PML4/PDPT/PD tables then one PT per 2 MiB.
+    //! one that booted Linux to /init in `vmm_rs`. Also maps the LAPIC/IOAPIC/virtio-mmio MMIO pages
+    //! to scratch backing pages inside the region so the guest's timer/APIC/virtio register accesses
+    //! land natively (the run loop then models the LAPIC counter and polls the virtio page).
     pub const EPT_R: u64 = 1 << 0;
     pub const EPT_W: u64 = 1 << 1;
     pub const EPT_X: u64 = 1 << 2;
 
     /// Offset of the EPT PML4 within the region buffer (kept high, clear of low guest RAM).
     pub const PML4_OFF: u64 = 0x0FF0_0000;
+
+    // Fixed scratch offsets inside the region for the MMIO backing pages (mirror vmm_rs).
+    pub const LAPIC_SCRATCH: u64 = 0x0FE0_3000; // backing for gpa 0xFEE00000 (LAPIC)
+    pub const IOAPIC_SCRATCH: u64 = 0x0FE0_5000; // backing for gpa 0xFEC00000 (IOAPIC)
+    pub const VIRTIO_SCRATCH: u64 = 0x0FE0_7000; // backing for gpa 0xF0000000 (virtio-mmio)
+    pub const VIRTIO_BASE: u64 = 0xF000_0000;
+    pub const LAPIC_BASE: u64 = 0xFEE0_0000;
+    pub const IOAPIC_BASE: u64 = 0xFEC0_0000;
+
     /// Bytes of EPT page tables required for `pages` 4 KiB guest pages:
-    /// 1 PML4 + 1 PDPT + 1 PD + ceil(pages/512) PTs.
+    /// 1 PML4 + 1 PDPT + 1 PD + ceil(pages/512) PTs (+ spares for MMIO the caller carves).
     pub fn table_bytes(pages: u64) -> u64 {
         let pts = pages.div_ceil(512);
         (3 + pts) * 0x1000
     }
 
-    /// Build the EPT identity map into `buf` (len >= table_bytes + PML4_OFF), mapping guest pages
-    /// `[0,pages)` to host phys `[base, base+pages*4096)`. `wr(off, val)` writes a little-endian u64.
+    /// Build the EPT identity map: guest pages `[0,pages)` -> host phys `[base, base+pages*4096)`,
+    /// plus MMIO pages (LAPIC 0xFEE00000, IOAPIC 0xFEC00000, virtio-mmio 0xF0000000) -> scratch
+    /// pages inside `[base, base+pages*4096)`. `wr(off, val)` writes a little-endian u64 at `off`
+    /// bytes into the region.
     pub fn build<F: FnMut(u64, u64)>(pages: u64, base: u64, mut wr: F) {
         let pml4 = PML4_OFF;
         let pdpt = pml4 + 0x1000;
@@ -866,6 +879,8 @@ pub mod ept {
         let pt0 = pd + 0x1000;
         let rwx = EPT_R | EPT_W | EPT_X;
         wr(pml4, base + pdpt | rwx);
+
+        // Low RAM: PDPT[0e] -> `pd`, one PT per 2 MiB.
         wr(pdpt, base + pd | rwx);
         let n_pt = pages.div_ceil(512);
         for pdi in 0..n_pt {
@@ -878,6 +893,28 @@ pub mod ept {
             let pt = pt0 + pdi * 0x1000;
             wr(pt + pti * 8, base + i * 0x1000 | rwx);
         }
+
+        // MMIO: LAPIC (0xFEE00000) and IOAPIC (0xFEC00000) live in PDPT idx 3 ([3G,4G)); virtio
+        // (0xF0000000) is just below 4 GiB in PDPT idx 3 too. Carve a private PD + one PT page per
+        // target, and point the covered 2 MiB ranges at scratch backing pages so accesses are native.
+        let mmio_pd = 0x0FE0_0000u64;
+        let mmio_pt_l = 0x0FE0_1000u64;
+        let mmio_pt_i = 0x0FE0_2000u64;
+        let mmio_pt_v = 0x0FE0_4000u64;
+        let pdpt_i = ((LAPIC_BASE >> 30) & 0x1ff) as u64; // 3
+        wr(pdpt + pdpt_i * 8, base + mmio_pd | rwx);
+        let map_page = |wr: &mut F, pt: u64, base_gpa: u64, scratch: u64| {
+            let pd_i = ((base_gpa >> 21) & 0x1ff) as u64;
+            wr(mmio_pd + pd_i * 8, base + pt | rwx);
+            // Map the whole 2 MiB range at `base_gpa & !0x1f_ffff` to the single scratch page.
+            let pte = base + scratch | rwx;
+            for k in 0..512u64 {
+                wr(pt + k * 8, pte);
+            }
+        };
+        map_page(&mut wr, mmio_pt_l, LAPIC_BASE, LAPIC_SCRATCH);
+        map_page(&mut wr, mmio_pt_i, IOAPIC_BASE, IOAPIC_SCRATCH);
+        map_page(&mut wr, mmio_pt_v, VIRTIO_BASE, VIRTIO_SCRATCH);
     }
 }
 
