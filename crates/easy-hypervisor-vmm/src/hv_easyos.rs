@@ -787,7 +787,76 @@ impl EasyosVcpu {
         Ok(entry)
     }
 
-    /// Guest-RAM region base VA / PA / page count (set by create_vm).
+    /// Program the VMCS to enter a Linux **bzImage via its 32-bit protected-mode stub** at `entry`
+    /// (code32_start, normally 0x100000). The stub sets up its own early GDT/page tables, decompresses
+    /// and relocates the kernel, then enters 64-bit startup_64. Linux boot protocol (32-bit entry):
+    /// %esi = boot_params (0x90000), flat 32-bit CS/DS, CR0=PE|ET (no PG), CR4=VMXE, EFER=0.
+    /// (Entering 0x100200 directly in 64-bit is wrong — that GPA is still 32-bit real-mode stub code.)
+    pub fn setup_vmcs_bzimage32(&mut self, entry: u64) -> Result<(), HvError> {
+        use vmcs::*;
+        let s = self.slot;
+        const BOOT_PARAMS: u64 = 0x90000;
+        let ctl = |desired: u32, msr: u64| -> u32 { (desired | msr as u32) & (msr >> 32) as u32 };
+        let pri = ctl((1 << 31) | (1 << 7), self.sys.capmsr(s, 0x48E));
+        let sec = ctl((1 << 1) | (1 << 7), self.sys.capmsr(s, 0x48B));
+        let pin = ctl(0, self.sys.capmsr(s, 0x48D)); // no preempt timer during stub
+        let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), self.sys.capmsr(s, 0x48F));
+        let ent = ctl(1 << 15, self.sys.capmsr(s, 0x490)) & !(1 << 9); // no IA-32e
+        self.sys.vmwrite(s, CTL_PIN, pin as u64);
+        self.sys.vmwrite(s, CTL_PRIMARY, pri as u64);
+        self.sys.vmwrite(s, CTL_SECONDARY, sec as u64);
+        self.sys.vmwrite(s, CTL_EXIT, exi as u64);
+        self.sys.vmwrite(s, CTL_ENTRY, ent as u64);
+        let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
+        self.sys.vmwrite(s, CTL_EPTP, eptp);
+        self.sys.vmwrite(s, 0x4004, 0);
+        // 32-bit protected mode.
+        self.sys.vmwrite(s, GUEST_CR0, 0x31);
+        self.sys.vmwrite(s, CTL_CR0_MASK, 0);
+        self.sys.vmwrite(s, CTL_CR0_SHADOW, 0);
+        self.sys.vmwrite(s, GUEST_CR4, 1 << 13);
+        self.sys.vmwrite(s, CTL_CR4_MASK, 1 << 13);
+        self.sys.vmwrite(s, 0x6006, 0);
+        self.sys.vmwrite(s, GUEST_EFER, 0);
+        self.sys.vmwrite(s, GUEST_CR3, 0);
+        self.sys.vmwrite(s, GUEST_CS_AR, 0xC09B);
+        for f in [GUEST_DS_AR, GUEST_ES_AR, GUEST_SS_AR, GUEST_FS_AR, GUEST_GS_AR] {
+            self.sys.vmwrite(s, f, 0xC093);
+        }
+        self.sys.vmwrite(s, GUEST_TR_AR, 0x8B);
+        self.sys.vmwrite(s, 0x4820, 0x0001_0002);
+        for f in [GUEST_CS_LIMIT, GUEST_DS_LIMIT, GUEST_ES_LIMIT, GUEST_SS_LIMIT, GUEST_FS_LIMIT, GUEST_GS_LIMIT] {
+            self.sys.vmwrite(s, f, 0xFFFF_FFFF);
+        }
+        self.sys.vmwrite(s, GUEST_TR_LIMIT, 0x67);
+        self.sys.vmwrite(s, GUEST_CS_SEL, 0x8);
+        for f in [GUEST_DS_SEL, GUEST_ES_SEL, GUEST_SS_SEL, GUEST_FS_SEL, GUEST_GS_SEL] {
+            self.sys.vmwrite(s, f, 0x10);
+        }
+        self.sys.vmwrite(s, GUEST_TR_SEL, 0x18);
+        for f in [0x6814u32, GUEST_CS_BASE, GUEST_DS_BASE, 0x6806, 0x680a, 0x680e, 0x6810, 0x6812, 0x080c] {
+            self.sys.vmwrite(s, f, 0);
+        }
+        self.sys.vmwrite(s, 0x480C, 0xFFFF);
+        self.sys.vmwrite(s, 0x2800, 0xFFFF_FFFF_FFFF_FFFF);
+        self.sys.vmwrite(s, GUEST_RFLAGS, 0x2);
+        self.sys.vmwrite(s, 0x681A, 0x400);
+        self.sys.vmwrite(s, GUEST_INTR, 0);
+        self.sys.vmwrite(s, GUEST_ACTIVITY, 0);
+        self.sys.vmwrite(s, 0x6816, 0);
+        self.sys.vmwrite(s, 0x4810, 0xFFFF);
+        self.sys.vmwrite(s, 0x6818, 0);
+        self.sys.vmwrite(s, 0x4812, 0xFFFF);
+        self.sys.vmwrite(s, 0x2804, 0x0007_0406_0007_0406);
+        // Entry: 32-bit stub at `entry`; %esi = boot_params. Give it a stack at 0x7FFF0.
+        self.sys.vmwrite(s, GUEST_RIP, entry & 0xffff_ffff);
+        self.sys.vmwrite(s, GUEST_RSP, 0x7FFF0);
+        self.sys.setgpr(s, 4, 0x7FFF0); // RSP
+        self.sys.setgpr(s, 5, 0x7FFF0); // RBP
+        self.sys.setgpr(s, 6, BOOT_PARAMS); // RSI = boot_params
+        Ok(())
+    }
+
     pub fn region(&self) -> (u64, u64, u64) {
         (self.region_va, self.region_pa, self.pages)
     }

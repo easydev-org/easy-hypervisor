@@ -234,7 +234,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let _ = long_locked;
             let entc = sys.vmread(slot, 0x4012u32);
             let efer_now = if want64 { efer | (1u64 << 10) } else { efer & !(1u64 << 10) };
-            if efer_now != efer { sys.vmwrite(slot, 0x2806, efer_now); }
+            if efer_now != efer {
+                sys.vmwrite(slot, 0x2806, efer_now);
+                if n < 30 {
+                    let back = sys.vmread(slot, 0x2806);
+                    libeasyrt::log(0xC7B3u64 | ((back & 0xffff) << 16));
+                    libeasyrt::log(0xC7B4u64 | (((back >> 16) & 0xffff) << 16));
+                }
+            }
             let ent_now = if want64 { entc | (1u64 << 9) } else { entc & !(1u64 << 9) };
             if ent_now != entc { sys.vmwrite(slot, 0x4012u32, ent_now); }
             // LAPIC backing page inside the region.
@@ -669,9 +676,10 @@ pub extern "C" fn _start() -> ! {
         }
         r
     } else {
-        // Linux bzImage: 64-bit kernel entry at KERNEL_LOAD_ADDR+0x200 = 0x100200, with identity page
-        // tables + boot GDT/IDT built in guest RAM (Firecracker/Easyemu setup_long_mode recipe).
-        vcpu.setup_vmcs_linux(0x100200)
+        // Linux bzImage: enter via the real 32-bit protected-mode stub at code32_start (0x100000);
+        // it builds its own early GDT/page tables, decompresses+relocates, then enters 64-bit.
+        // (0x100200 is still 32-bit stub code -- entering it in 64-bit runs garbage.)
+        vcpu.setup_vmcs_bzimage32(0x100000)
     };
     if setup.is_err() {
         libeasyrt::console_write(b"[easyemu] setup fail\n");
