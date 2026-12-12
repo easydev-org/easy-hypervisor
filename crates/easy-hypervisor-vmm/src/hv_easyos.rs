@@ -636,7 +636,7 @@ impl EasyosVcpu {
         // can be REINJECTED faithfully into the guest's own IDT — instead of silently triple-faulting
         // (which is what happens if these fault straight to a not-yet-installed IDT). vmm_rs does this
         // for PVH early boot.
-        self.sys.vmwrite(s, 0x4004, (1 << 14) | (1 << 13)); // exception bitmap #PF|#GP
+        self.sys.vmwrite(s, 0x4004, 0); // exception bitmap: 0 (guest handles its own faults; avoids reinject VMFAIL)
 
         // 32-bit protected mode: CR0 = PE|ET|NE, CR4 = VMXE only, EFER = 0.
         self.sys.vmwrite(s, GUEST_CR0, 0x31);
