@@ -184,7 +184,7 @@ fn update_kvmclock(region_va: u64, gpa: u64) {
 }
 
 fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
-       disk_va: u64, disk_len: u64, virt_base: u64, blk: *mut VirtioBlkMmio) {
+       disk_va: u64, disk_len: u64, virt_base: u64, blk: *mut VirtioBlkMmio, kind: GuestKind) {
     let slot = vcpu.slot();
     let mut tsc: u64 = 0;
     let mut n: u64 = 0;
@@ -426,7 +426,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // write EAX:EBX:ECX:EDX back, advance RIP by 2 (CPUID length).
             let mut c = XCtx {
                 sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
-                disk_va, disk_len, virt_base, blk, tsc, kind: GuestKind::Linux,
+                disk_va, disk_len, virt_base, blk, tsc, kind,
             };
             let leaf = c.get_gpr(0) as u32; // RAX
             let sub = c.get_gpr(1) as u32;  // RCX
@@ -449,7 +449,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     out("edx") d,
                 );
             }
-            let r = easy_hypervisor_vmm::policy::cpuid(leaf, sub, [a, b, cc, d], GuestKind::Linux);
+            let r = easy_hypervisor_vmm::policy::cpuid(leaf, sub, [a, b, cc, d], kind);
             c.set_gpr(0, r[0] as u64); // EAX
             c.set_gpr(3, r[1] as u64); // EBX
             c.set_gpr(1, r[2] as u64); // ECX
@@ -474,7 +474,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let rpa = if cr0 & (1u64 << 31) == 0 { gva } else { gva_to_gpa(region_va, cr3, gva) };
             let mut c = XCtx {
                 sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
-                disk_va, disk_len, virt_base, blk, tsc, kind: GuestKind::Linux,
+                disk_va, disk_len, virt_base, blk, tsc, kind,
             };
             let handled = if rpa != u64::MAX {
                 service_mmio(&mut c, rpa, gpa.wrapping_sub(virt_base))
@@ -539,7 +539,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         let (out, new_tsc) = {
             let mut c = XCtx {
                 sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
-                disk_va, disk_len, virt_base, blk, tsc, kind: GuestKind::Linux,
+                disk_va, disk_len, virt_base, blk, tsc, kind,
             };
             let o = dispatch::handle(&mut c, ex);
             (o, c.tsc)
@@ -747,7 +747,8 @@ pub extern "C" fn _start() -> ! {
     let blk_ptr: *mut VirtioBlkMmio = &mut blk;
 
     let mut vcpu2 = vcpu;
-    run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr);
+    let guest_kind = if pvh_mode { GuestKind::Pvh } else { GuestKind::Linux };
+    run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr, guest_kind);
 
     libeasyrt::console_write(b"[easyemu] guest loop ended\n");
     libeasyrt::log(LOG_OK);
