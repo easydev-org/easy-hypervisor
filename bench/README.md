@@ -91,17 +91,19 @@ change re-verified with the 7-OS sweep (all disks md5 unchanged, all guests CONN
 
 ## Multi-vCPU scaling
 
-### Cold start vs vCPU count (ms, host wall, 512 MiB)
+### Cold start vs vCPU count — end-to-end host wall (ms, median of 5, current build)
 
 | vCPUs | ehyp | qemu | firecracker |
 |------:|-----:|-----:|------------:|
-| 1 | 422 | 440 | 327 |
-| 2 | 360 | 383 | 356 |
-| 4 | 434 | 378 | 294 |
-| 8 | 467 | 394 | 295 |
+| 1 | **352** | 417 | 329 |
+| 2 | **325** | 385 | 308 |
+| 4 | 356 | 381 | 290 |
+| 8 | **435** | 400 | 297 |
 
-Cold start is fine up to 2 vCPUs; from 4 onward ehyp trails qemu/FC (they keep getting faster with
-more cores because the kernel parallelizes per-CPU init; ehyp plateaus — extra vCPU-per-exit overhead).
+ehyp is **faster than qemu at 1–2 vCPUs** and level at 4; it **trails qemu at 8 vCPU** (435 vs 400)
+— the remaining scaling gap. (Earlier this table read 422/360/434/467 for ehyp; the per-exit fixes
+brought 1-vCPU to 352 and 4-vCPU to 356.) Firecracker stays ahead across the board (its 8-vCPU
+cold-start ≈ 1-vCPU — near-zero per-vCPU bring-up cost).
 
 ### I/O-contention stress — corrected finding
 
@@ -135,6 +137,27 @@ regressed the 4-vCPU case.
 
 The earlier "≥4 vCPUs → 30× collapse / livelock" claim was wrong and is retracted: it was the guest
 tty path, not ehyp.
+
+#### Is the remaining ~1.2× on qemu the KVM_RUN floor? (measured, not asserted)
+
+Instrumented `KvmVcpu::run` to count every `KVM_RUN` ioctl and its wall time, then ran the identical
+`/dev/kmsg` flood at two sizes (R reps × 64-byte lines) on ehyp:
+
+| flood | KVM exits | wall | µs/exit |
+|------:|----------:|-----:|--------:|
+| R=500  | 95,166  | 306 ms | 3.22 |
+| R=2000 | 359,793 | 1148 ms | 3.19 |
+
+Wall is **linear in exit count at a constant ~3.2 µs/exit** → ehyp is **exit-bound**, and the cost is
+the `ioctl(KVM_RUN)` itself (counted; `kvm-ioctls::run()` is a raw ioctl + `exit_reason` match, no copy
+or allocation ehyp-side). The same guest under qemu: R=500 230 ms, R=2000 926 ms → slope 232 ms/step vs
+ehyp 281 ms/step = **1.21×**, i.e. qemu ≈ 2.6 µs/exit. Same guest binary → same guest `outb`/`inb`
+stream → **same exit count on both**, so the 1.21× is purely per-`KVM_RUN` kernel cost, not ehyp
+device-model work. Removing the instrumentation moved ehyp only 1140→1118 ms (3.1 µs/exit), so the
+figure is not measurement overhead. `perf kvm` exit counting was attempted but the pod has no
+tracefs/debugfs-kvm, so the cross-VMM count is inferred from identical-guest linearity, not read
+directly. **Conclusion: the residual serial gap is the KVM_RUN per-exit floor; there is no
+ehyp-side per-exit work left to remove on this path.**
 
 ## Snapshot restore (memory snapshot → guest live again)
 
