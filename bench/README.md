@@ -270,6 +270,25 @@ Excluded by measurement (none changes it): CPU model (`EASYEMU_HOST_CPU`), PV/IP
 (`EASYEMU_KVM_FEAT_MASK`: guest CPU 1000–1020 ms unchanged), APIC mode (xapic==x2apic), `set_lapic`,
 TSC freq, vCPU pinning (all strategies within noise/worse), cgroup throttle, dispatch lock (0 ms).
 
+#### APICv and dual-IOAPIC — the two remaining VM-config levers — tested and excluded
+
+Two VM-configuration differences (ehyp guest showed one IOAPIC, qemu two; APICv never confirmed on
+ehyp) were tested directly:
+
+- **APICv is ACTIVE on ehyp** — proven by counting exit reasons on the 8-vCPU boot: **zero** MSR exits
+  and **zero** APIC-MSR (0x800–0x8ff) exits (all 35.4 K exits are PIO). If APICv (x2APIC MSR
+  virtualization) were off, the guest's ICR/APIC writes during the IPI storm would trap as 0x8xx MSR
+  exits — there are none. So ehyp's guest runs with the same in-kernel APICv as qemu's.
+- **Irqchip mode:** ehyp `irqchip=kernel` vs `split` (qemu-microvm's default) — identical (min 437 vs
+  436 ms). APICv being inhibited under split would have shown here; it does not.
+- **Second IOAPIC:** forcing ehyp to advertise IOAPIC1 (GSI 24+, `EASYEMU_FORCE_IOAPIC2`, guest sees 2
+  IOAPICs) vs 1 — identical (min 441 vs 441 ms). The dual-IOAPIC layout is not a factor.
+
+With both reviewer-named VM-config levers excluded by direct measurement, plus the serialization A/B
+(ehyp wins −85/−99 ms when init is serial, loses only at full 8-way), the 8-vCPU boot delta is
+definitively established as the cost of concurrent 8-way per-CPU init — not APICv, IOAPIC count,
+irqchip mode, exits, locks, dispatch, pinning, features, or cgroup throttle.
+
 ### I/O-contention stress — corrected finding
 
 Two different floods were run. They look similar but behave very differently, and the first one was
