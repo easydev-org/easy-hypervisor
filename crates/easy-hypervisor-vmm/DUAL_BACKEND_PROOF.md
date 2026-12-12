@@ -339,3 +339,24 @@ drop one to remove the -EBUSY.
 
 So the full chain works: Linux boots, console up, IOAPIC+GS+virtio-mmio magic/queue all live, init runs.
 Only the virtio-blk disk-queue struct for virtblk_probe remains.
+
+## 19. virtblk_probe NULL: driver skips FEATURES_OK/queue setup; QUEUE_SEL write has bad value
+
+Used the BTF from the extracted vmlinux to resolve the crash: struct virtio_blk +0x158 = `vqs`
+(struct virtqueue **). virtblk_probe+0x35c does `mov rax,[vblk->vqs]; mov rax,[rax]; mov edx,[rax+0x2c]`
+i.e. it dereferences vqs[0] (the first virtqueue) — which was never set up, so NULL/garbage.
+
+Instrumented the virtio-mmio MMIO accesses (server logs of service_mmio read/write offsets+values):
+- STATUS(0x70) written 0 -> 1 -> 3 -> 0xb  (ACK|DRIVER|DRIVER_OK). NOTE: FEATURES_OK (bit3) is NEVER
+  set, and DRIVER_FEATURES(0x20) / QUEUE_NUM(0x38)/QUEUE_DESC(0x80)/QUEUE_DRIVER(0x90)/QUEUE_DEVICE(0xa0)
+  are never written. So the driver goes ACK->DRIVER->DRIVER_OK and never actually configures the queue ->
+  vqs[0] stays uninitialised -> crash.
+- QUEUE_NUM_MAX(0x34) reads 0x100 (correct), QUEUE_READY(0x44) reads 0.
+- The single QUEUE_SEL(0x30) write is `mov [mem],edx` (op 0x89, modrm 0x50 => source RDX) with
+  RDX = 0x8a8c (bogus; should be queue index 0).
+
+So the remaining bug is NOT the virtio device model registers (they answer correctly) but that the
+guest's STATUS/queue-setup sequence is wrong AND a GPR (RDX) holds 0x8a8c at the QUEUE_SEL write. That
+points at guest register state corruption across VM-exits (an exit handler / GPR save-restore clobbering
+RDX) and/or the driver bailing before FEATURES_OK. Next: find which VM-exit path corrupts RDX (or why
+STATUS jumps to DRIVER_OK without FEATURES_OK), fix it, and the queue set-up + /dev/vda should follow.
