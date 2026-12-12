@@ -470,17 +470,27 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // Interrupt-window exit: the guest is at an IF=1, non-blocking point. Deliver a pending
             // virtio-blk completion first (if any), else the LAPIC tick; 0x4016 is 0 from the clear above.
             let lb = region_va + EptScratch::LAPIC;
-            let vec = if virtio_pending {
+            let vec_opt: Option<u64> = if virtio_pending {
                 let v = virtio_vec;
                 virtio_pending = false;
-                // Level-triggered: leave InterruptStatus=1 until the guest writes InterruptACK (0x64).
-                v
+                Some(v)
             } else {
-                let lvt_vec = (unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) } & 0xff) as u64;
+                let lvt_raw = unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) };
+                let lvt_vec = (lvt_raw & 0xff) as u64;
+                let masked = (lvt_raw & (1 << 16)) != 0;
                 want_tick = false;
-                if lvt_vec != 0 { lvt_vec } else { 0xEC }
+                if kind == GuestKind::Pvh {
+                    // PVH: only inject the vector the guest actually programmed into LVT Timer, and only
+                    // if unmasked. Injecting a bogus 0xEC when LVT is 0 made NetBSD take a #GP in its
+                    // idle `ret` (no IDT entry for it). If unset/masked, skip injection entirely.
+                    if !masked && lvt_vec >= 0x20 && lvt_vec < 0xff { Some(lvt_vec) } else { None }
+                } else {
+                    Some(if lvt_vec != 0 { lvt_vec } else { 0xEC })
+                }
             };
-            vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+            if let Some(vec) = vec_opt {
+                vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+            }
             let pri = vcpu.sys_mut().vmread(slot, 0x4002);
             vcpu.sys_mut().vmwrite(slot, 0x4002, pri & !(1u64 << 2));
             iw_on = false;
@@ -529,13 +539,16 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             if info & (1 << 11) != 0 {
                 vcpu.sys_mut().vmwrite(slot, 0x4018, errc & 0xffff_ffff);
             }
-            if n < 30 {
+            { static mut EX: u64=0; unsafe { EX+=1; if EX<=80 || (kind==GuestKind::Pvh && EX<=2000) {
                 let vec = info & 0xff;
                 let cr2 = vcpu.sys_mut().exitinfo(slot, 30);
-                libeasyrt::log(0xC701u64 | ((vec & 0xffff) << 16));       // vector (C7 allowed)
+                let rif = vcpu.sys_mut().vmread(slot, 0x681e);
+                libeasyrt::log(0xC701u64 | ((vec & 0xffff) << 16));       // vector
                 libeasyrt::log(0xC704u64 | ((cr2 & 0xffff) << 16));       // CR2 lo
                 libeasyrt::log(0xC705u64 | (((cr2 >> 16) & 0xffff) << 16));
-            }
+                libeasyrt::log(0xC706u64 | (((cr2 >> 32) & 0xffff) << 16)); // CR2 hi
+                libeasyrt::log(0xC707u64 | ((rif & 0xffff) << 16));       // faulting RIP lo
+            } } }
             n += 1;
             if n >= 400_000_000 { break; }
             continue;
