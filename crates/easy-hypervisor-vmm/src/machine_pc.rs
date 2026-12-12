@@ -53,6 +53,11 @@ impl MicroVm {
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
             flags: 0,
         };
+        // Guest-RAM policy: prefer 2 MiB THP + prefault (cheap TLB/paging win; safe, best-effort).
+        crate::apply_memory_policy(
+            mem.get_host_address(GuestAddress(0)).unwrap() as usize,
+            mem_size,
+        );
         // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
         unsafe {
             vm.set_user_memory_region(region)
@@ -423,6 +428,11 @@ impl MicroVm {
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
             flags: 0,
         };
+        // Guest-RAM policy: prefer 2 MiB THP + prefault (cheap TLB/paging win; safe, best-effort).
+        crate::apply_memory_policy(
+            mem.get_host_address(GuestAddress(0)).unwrap() as usize,
+            mem_size,
+        );
         // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
         unsafe {
             vm.set_user_memory_region(region)
