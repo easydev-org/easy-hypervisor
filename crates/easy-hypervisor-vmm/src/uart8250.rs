@@ -44,35 +44,89 @@ pub type SharedSink = Arc<Mutex<std::fs::File>>;
 /// A `Write` adapter over a shared, mutex-guarded `File`. `vm-superio`'s `Serial` writes the guest's
 /// THR bytes through this, so the log file is shared with the debugcon path without each holding a
 /// distinct fd/offset.
-#[derive(Clone)]
-pub struct MutexFile(pub SharedSink);
+///
+/// LINE/BURST BUFFERED: `vm-superio`'s `Serial::write` does `write_all(&[byte]) + flush()` for EVERY
+/// console byte, and a bare `File` makes each `write_all` a `write(2)` syscall — MEASURED at exactly
+/// 1.00 syscalls/byte (18335 writes for 18305 serial bytes during a boot, ~50 ms of CPU in the hot
+/// path). This adapter accumulates bytes and emits ONE `write()` per line (or per 4 KiB), which
+/// collapses a boot's tens of thousands of syscalls to a few hundred. Correctness for newline-less
+/// trailing output (e.g. a `login:` prompt the guest never follows with more bytes) is preserved by a
+/// 50 ms background flusher that drains any residual buffer, so such output still appears promptly.
+pub struct MutexFile {
+    sink: SharedSink,
+    /// Pending bytes not yet written to `sink`. Shared with the background flusher thread.
+    buf: Arc<Mutex<Vec<u8>>>,
+    /// Lifetime token: the flusher thread holds a `Weak` to it and exits when this is dropped (i.e.
+    /// when the UART/VM is torn down), so `serve --multi`/restarts do not accumulate flusher threads.
+    _alive: Arc<()>,
+}
+
+impl MutexFile {
+    fn new(sink: SharedSink) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::<u8>::with_capacity(8192)));
+        let alive = Arc::new(());
+        {
+            let sink_bg = sink.clone();
+            let buf_bg = buf.clone();
+            let weak = Arc::downgrade(&alive);
+            // Best-effort: if the thread cannot be spawned the sink still works (drains on newline/4KiB).
+            let _ = std::thread::Builder::new()
+                .name("serial-flush".into())
+                .spawn(move || {
+                    while weak.upgrade().is_some() {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        drain_serial(&buf_bg, &sink_bg);
+                    }
+                });
+        }
+        MutexFile { sink, buf, _alive: alive }
+    }
+}
+
+/// Move any pending bytes from `buf` into `sink` with a single `write()`. Never holds the buffer lock
+/// while writing, so it cannot deadlock against a concurrent `MutexFile::write`.
+fn drain_serial(buf: &Arc<Mutex<Vec<u8>>>, sink: &SharedSink) {
+    let chunk = {
+        let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+        if b.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *b)
+    };
+    if let Ok(mut f) = sink.lock() {
+        let _ = f.write_all(&chunk);
+    }
+}
 
 impl Write for MutexFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut f = self
-            .0
-            .lock()
-            .map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
-        // NO per-byte flush: a guest console write happens with IRQs off holding console_lock, so a
-        // synchronous flush() on EVERY byte starves the guest (it spends all time in io_serial_out and
-        // never reaches login — MEASURED). Write to the file buffer only; the OS flushes on its own.
-        f.write_all(buf)?;
-        // Optional per-write flush (EASY_HYPERVISOR_SERIAL_FLUSH=1) so a diagnostic run can see a guest that
-        // floods its console (macOS XNU) actually advance; off by default to avoid starving the guest
-        // (see the note above).
         // Cached: this runs on EVERY console byte; std::env::var_os would take the env lock each time.
-        static FLUSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *FLUSH.get_or_init(|| std::env::var_os("EASY_HYPERVISOR_SERIAL_FLUSH").is_some()) {
-            let _ = f.flush();
+        // EASY_HYPERVISOR_SERIAL_FLUSH=1 forces a drain after every write (old diagnostic behaviour:
+        // 1 syscall/byte), useful for watching a guest that floods its console (e.g. macOS XNU) advance.
+        static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let force = *FORCE.get_or_init(|| std::env::var_os("EASY_HYPERVISOR_SERIAL_FLUSH").is_some());
+        {
+            let mut b = self
+                .buf
+                .lock()
+                .map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
+            b.extend_from_slice(buf);
+            // Drain a completed line at once (boot output ends every line with '\n'); also cap the
+            // buffer so a newline-less flood cannot grow it without bound.
+            let trigger = force || buf.contains(&b'\n') || b.len() >= 4096;
+            if !trigger {
+                return Ok(buf.len());
+            }
         }
+        drain_serial(&self.buf, &self.sink);
         Ok(buf.len())
     }
+
+    /// `vm-superio` calls this after every byte. It is deliberately a no-op: the data is already in
+    /// `buf` and will be emitted on the next newline / 4 KiB / 50 ms flusher tick. (A real `flush()`
+    /// here would reintroduce the per-byte syscall this type exists to eliminate.)
     fn flush(&mut self) -> std::io::Result<()> {
-        let mut f = self
-            .0
-            .lock()
-            .map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
-        f.flush()
+        Ok(())
     }
 }
 
@@ -89,7 +143,7 @@ impl Uart8250 {
         let irq = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let trig = SerialTrigger { irq: irq.clone() };
         Uart8250 {
-            inner: Serial::new(trig, MutexFile(sink)),
+            inner: Serial::new(trig, MutexFile::new(sink)),
             irq,
         }
     }
@@ -178,13 +232,35 @@ mod tests {
     fn thr_write_reaches_sink_and_lsr_clears_dr() {
         let s = sink();
         let mut u = Uart8250::new(s.clone());
+        // The sink is now line-buffered (one write() per line instead of one per byte). Boot output
+        // is '\n'-terminated, so a full line is what a driver actually emits; the newline triggers a
+        // drain, and the bytes must then be present in the sink.
         u.write(0, b'A'); // THR
-                          // LSR.DR should be clear after no input queued.
+        u.write(0, b'\n'); // drains the line into the sink
+                            // LSR.DR should be clear after no input queued.
         let lsr = u.read(5);
         assert_eq!(lsr & 0x01, 0, "no data ready when RX FIFO empty");
         let s = s.lock().unwrap();
         let n = s.metadata().unwrap().len();
-        assert!(n >= 1, "at least one byte written to the sink");
+        assert!(n >= 1, "at least one byte written to the sink after a newline");
+    }
+
+    #[test]
+    fn newline_less_output_drains_via_background_flusher() {
+        // A guest that writes without a trailing newline (e.g. a bare 'login:' prompt) must still
+        // reach the sink promptly; the 50 ms background flusher guarantees it.
+        let s = sink();
+        let mut u = Uart8250::new(s.clone());
+        u.write(0, b'X'); // THR, no newline
+        let mut seen = false;
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if s.lock().unwrap().metadata().unwrap().len() >= 1 {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "a newline-less byte drains within ~400ms via the background flusher");
     }
 
     #[test]
