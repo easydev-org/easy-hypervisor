@@ -161,12 +161,23 @@ where
     F: FnMut(&Exit<'_>),
     D: for<'e> FnMut(Exit<'e>) -> Dispatch,
 {
+    // Yield to the tokio runtime periodically, NOT on every exit. A booting/mostly-idle guest can take
+    // tens of thousands of I/O exits per second (a serial console is one exit per character); a
+    // `yield_now().await` after each one is pure scheduler overhead on the hot path. Yielding every
+    // YIELD_EVERY exits keeps the runtime live (timers, io_uring completions on this thread) while
+    // removing the per-exit tax. The device dispatch itself is synchronous (see BSP/AP callers), so
+    // nothing here actually needs to await on a per-exit basis.
+    const YIELD_EVERY: u32 = 64;
+    let mut since_yield: u32 = 0;
     loop {
         if let Dispatch::Stop = before_run(&*vcpu) {
             return VpExit::Shutdown;
         }
-        // Real await point: yield the vCPU thread to the tokio runtime between exits.
-        tokio::task::yield_now().await;
+        since_yield += 1;
+        if since_yield >= YIELD_EVERY {
+            since_yield = 0;
+            tokio::task::yield_now().await;
+        }
         let ex = match vcpu.run() {
             Ok(ex) => ex,
             Err(HvError::NotReady) => {

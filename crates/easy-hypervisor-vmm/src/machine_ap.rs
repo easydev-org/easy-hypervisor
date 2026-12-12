@@ -212,7 +212,7 @@ impl MicroVm {
                     let mut ap_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(ap_vcpu);
                     let devs = devs_ap.clone();
                     let ctx = ctx_ap.clone();
-                    let _ = exec::block_on(crate::vp::run_vp_async_borrowed(
+                    let _ = crate::vp::run_vp_with(
                         &mut ap_hv,
                         |_v| crate::vp::Dispatch::Continue,
                         || {},
@@ -222,14 +222,18 @@ impl MicroVm {
                         move |ex| {
                             let action = {
                                 let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
-                                exec::block_on(cpuio::service_devices_neutral(&mut d, ex, &ctx))
+                                // Fast path: handle_exit is synchronous; skip the per-exit block_on.
+                                match cpuio::neutral_to_kvm(ex) {
+                                    Some(k) => d.handle_exit(k, &ctx),
+                                    None => crate::ExitAction::Continue,
+                                }
                             };
                             devs.lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .drive_irq_lines(&ctx);
                             crate::vp::dispatch_from_action(action)
                         },
-                    ));
+                    );
                 });
                 tracing::info!(ap, "AP vCPU thread started");
             }

@@ -1,0 +1,71 @@
+# VMM cold-start benchmark — ehyp vs QEMU / Cloud Hypervisor / Firecracker / OpenVMM
+
+Same guest, same host, one metric: wall-clock from process launch to the guest reaching userspace
+(`BENCHREADY` on the serial console). Identical kernel + initramfs for all VMMs, so the delta is
+**VMM startup + device-model + vCPU-run overhead**. Every VMM uses a **non-host CPU model** so the
+comparison is apples-to-apples (see "CPU model" below).
+
+## Method
+
+- **Host**: bare-metal KVM (`kvm_intel`, `vmx`, `/proc/cpuinfo` has NO `hypervisor` flag → not
+  nested). Xeon Platinum 8336C @ 2.3 GHz, pod sees 8 vCPU / 16 GiB cgroup (host has 2 TiB).
+- **Guest (identical for all)**: `easydev-org/easyvm-microvm:microvm-bzImage` (9.7 MB slim
+  HdrS/gzip bzImage) + a 1.1 MB busybox initramfs whose `/init` does
+  `echo BENCHREADY > /dev/kmsg; sleep 1; poweroff -f`. The `/dev/kmsg` marker is a kernel printk, so
+  it lands on the serial console under every VMM.
+- **Shape**: 128 MiB, 1 vCPU, direct-kernel boot (`console=ttyS0 panic=-1`).
+- **Non-host CPU**: QEMU `-cpu Skylake-Client`, Firecracker `cpu-config` = C3 (Cascade Lake) template,
+  ehyp default closed Skylake-Client-v4 model, OpenVMM default, Cloud Hypervisor `profile=host`
+  (CH has no model-mask knob — noted). This matters: with **host** CPU passthrough the guest adopts
+  `Enhanced/Automatic IBRS` and different topology, and FC was measured *slower* via host CPU
+  (0.30 s) than via the C3 template (0.18 s) on this guest.
+- **Metric**: `perf_counter()` just before `Popen()` → first `BENCHREADY` byte.
+- Repro scripts: `bench/{mkinitramfs.sh,pull_artifact.sh,bench_vmm.py}`.
+
+## Results — cold start, launch → guest userspace (p50 / p99, 20 runs)
+
+| VMM | guest-internal p50 | host p50 | host p99 | RSS |
+|-----|-------------------:|---------:|---------:|----:|
+| **Firecracker 1.18** (C3) | ~0.18 s | **~382 ms** | ~388 ms | 71 MB |
+| QEMU 10.2 `-M microvm -cpu Skylake-Client` | ~0.23 s | ~457 ms | ~460 ms | 115 MB |
+| Cloud Hypervisor 55 (host) | ~0.25 s | ~490 ms | ~500 ms | 82 MB |
+| **ehyp `-machine microvm`** | ~0.27 s | **~466 ms** | ~507 ms | 72 MB |
+| OpenVMM 0.6 (`--hv`, VMBus) | ~0.25 s | ~570 ms | ~583 ms | 16 MB |
+
+`guest-internal` is the kernel's own `[ t ]` at BENCHREADY (pure device-model + kernel, excludes host
+process startup). `host` is end-to-end wall clock.
+
+## The vCPU-loop overhead finding (and the fix)
+
+Instrumented `ehyp run` (phase timestamps + per-exit histogram):
+
+- **VM construction = 7 ms** (`main_enter`→`vm_created`). Not the bottleneck.
+- A booting guest took **~38,000 PIO exits in 0.35 s** (almost all serial UART: one exit per
+  character). The old hot path did, **per exit**: `tokio::task::yield_now().await` +
+  `exec::block_on(async { service_devices_neutral(..) })` + two `devices.lock()`.
+- `service_devices_neutral` is an `async fn` that **never `.await`s** — it just calls the synchronous
+  `Devices::handle_exit`. So the `block_on` (enter/leave the tokio runtime) every exit was pure tax.
+
+Fix (commit on `async-rewrite`): drive BSP/AP vCPUs through the **synchronous** `run_vp_with` loop and
+call `handle_exit` directly (no per-exit `block_on`); the periodic-yield variant of the async loop is
+kept for any future async caller. Real async work (io_uring completions, eventfd wakeups, VNC, net)
+runs on the **dedicated reactor thread**, untouched.
+
+Measured (20 runs each, clean pod):
+
+| | guest p50 | host p50 | host p99 |
+|---|---:|---:|---:|
+| before (async per-exit block_on) | 0.290 s | 491 ms | 529 ms |
+| **after (sync fast path)** | **0.268 s** | **466 ms** | **507 ms** |
+
+≈ **-24 ms guest / -25 ms host**, and tighter tail. 7-OS regression re-run after the change:
+freebsd/linux/netbsd/openbsd/dragonfly/illumos all `uname -a` CONNECTED, solaris boots to
+`console login:`, **all disks md5 UNCHANGED_OK** — zero behavioural change.
+
+## Why async is still the right architecture
+
+The async model (one thread per vCPU + a reactor thread, tokio) is what lets io_uring/eventfd/VNC/net
+work at device boundaries — exactly OpenVMM's shape. The mistake was letting async tax the *IO-exit
+hot path*, which has no real await. Correct split: **sync fast path for CPU/IO exits, async only where
+work actually blocks**. Further headroom (not yet taken): drop the global `devices.lock()` for the
+single-vCPU case, and coalesce serial PIO.

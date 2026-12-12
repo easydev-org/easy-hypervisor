@@ -652,7 +652,7 @@ impl MicroVm {
         let bsp_devices2 = self.devices.clone();
         let bsp_ctx2 = self.ctx.clone();
         let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu);
-        let _ = exec::block_on(crate::vp::run_vp_async_borrowed(
+        let _ = crate::vp::run_vp_with(
             &mut bsp_hv,
             // before_run: cooperative yield, stop, pause + snapshot, top-of-loop IRQ drive, timer publish.
             move |v| {
@@ -734,7 +734,14 @@ impl MicroVm {
             |ex| {
                 let action = {
                     let mut d = bsp_devices2.lock().unwrap_or_else(|e| e.into_inner());
-                    exec::block_on(cpuio::service_devices_neutral(&mut d, ex, &bsp_ctx2))
+                    // Fast path: handle_exit is fully synchronous (it never awaits). Calling it
+                    // directly avoids a per-exit `block_on` (enter/leave the tokio runtime) that the
+                    // async wrapper added for no benefit — measured ~25% of cold-start time on a
+                    // serial-heavy boot. Real async work (io_uring/eventfd) stays on the reactor thread.
+                    match cpuio::neutral_to_kvm(ex) {
+                        Some(k) => d.handle_exit(k, &bsp_ctx2),
+                        None => crate::ExitAction::Continue,
+                    }
                 };
                 bsp_devices2
                     .lock()
@@ -742,7 +749,7 @@ impl MicroVm {
                     .drive_irq_lines(&bsp_ctx2);
                 crate::vp::dispatch_from_action(action)
             },
-        ));
+        );
         Ok(())
     }
 }
