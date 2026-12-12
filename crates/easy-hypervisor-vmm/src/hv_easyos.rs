@@ -134,6 +134,7 @@ pub trait Sys {
 // --- Intel VM-exit basic reason codes we translate (SDM 25.2) ---
 const EXIT_EXCEPTION_OR_NMI: u64 = 0;
 const EXIT_EXTERNAL_INT: u64 = 1;
+const EXIT_TRIPLE_FAULT: u64 = 2;
 const EXIT_CPUID: u64 = 10;
 const EXIT_HLT: u64 = 12;
 const EXIT_IO: u64 = 30;
@@ -165,6 +166,7 @@ pub fn from_easyos<S: Sys + ?Sized>(sys: &mut S, slot: u64, reason: u64) -> Resu
         EXIT_EPT_VIOLATION => Ok(OwnedExit::Shutdown),
         EXIT_CPUID => Ok(OwnedExit::Other(EXIT_CPUID as u32)),
         EXIT_EXTERNAL_INT | EXIT_EXCEPTION_OR_NMI => Ok(OwnedExit::Yield),
+        EXIT_TRIPLE_FAULT => Ok(OwnedExit::Shutdown),
         EXIT_VMENTRY_FAIL => Err(HvError::Backend("easyos: VM-entry failed".into())),
         EXIT_IO => {
             let qual = sys.exitinfo(slot, 0);

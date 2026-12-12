@@ -212,7 +212,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // entry control must have IA-32e (bit 9) and EFER.LMA (bit 10) set, else VM-entry fails.
             let cr0 = sys.vmread(slot, 0x6800);
             let efer = sys.vmread(slot, 0x2806);
-            let want64 = (cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0;
+            let want64 = false && (cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0; // DISABLED for test
             let entc = sys.vmread(slot, 0x4012u32);
             if want64 {
                 if entc & (1u64 << 9) == 0 { sys.vmwrite(slot, 0x4012u32, entc | (1u64 << 9)); }
@@ -263,7 +263,30 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         }
 
         let raw = vcpu.sys_mut().vcpu_run(slot);
-        if n < 200 { libeasyrt::log(0xDB00u64 | ((raw & 0xffff) << 16)); }
+        if n < 12 { libeasyrt::log(0xDB00u64 | ((raw & 0xffff) << 16)); }
+        {
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            if rip == 0x93b08a && n < 20 {
+                let q = vcpu.sys_mut().exitinfo(slot, 0);
+                libeasyrt::log(0xBE30u64 | ((raw & 0xffff) << 16));
+                libeasyrt::log(0xBE31u64 | ((q & 0xffff) << 16));
+                libeasyrt::log(0xBE32u64 | (((q >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xBE33u64 | (((q >> 32) & 0xffff) << 16));
+            }
+        }
+        if n < 12 {
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            libeasyrt::log(0xDB01u64 | ((rip & 0xffff) << 16));
+            libeasyrt::log(0xDB02u64 | (((rip >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xDB03u64 | (((rip >> 32) & 0xffff) << 16));
+        }
+        // Periodic RIP sample (allowed tag 0xDB04/05/06) every 5000 exits to see progress/spin.
+        if n % 5000 == 0 {
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            libeasyrt::log(0xDB04u64 | ((rip & 0xffff) << 16));
+            libeasyrt::log(0xDB05u64 | (((rip >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xDB06u64 | (((rip >> 32) & 0xffff) << 16));
+        }
         if raw == u64::MAX {
             libeasyrt::console_write(b"[easyemu] vcpu_run u64::MAX\n");
             return;
@@ -273,6 +296,23 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         if n == 0 { libeasyrt::log(0xDE01); }
         if n % 1000 == 0 { libeasyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
+        if r16 == 2 {
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            let cr2 = vcpu.sys_mut().exitinfo(slot, 30);
+            let cr0 = vcpu.sys_mut().vmread(slot, 0x6800);
+            let cr3 = vcpu.sys_mut().vmread(slot, 0x6802);
+            let cr4 = vcpu.sys_mut().vmread(slot, 0x6804);
+            libeasyrt::log(0xC701u64 | ((rip & 0xffff) << 16));       // RIP lo (C7 allowed)
+            libeasyrt::log(0xC702u64 | (((rip >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC703u64 | (((rip >> 32) & 0xffff) << 16));
+            libeasyrt::log(0xC704u64 | ((cr2 & 0xffff) << 16));       // CR2 (faulting addr)
+            libeasyrt::log(0xC705u64 | (((cr2 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC706u64 | ((cr0 & 0xffff) << 16));
+            libeasyrt::log(0xC707u64 | ((cr3 & 0xffff) << 16));       // CR3 lo
+            libeasyrt::log(0xC708u64 | ((cr4 & 0xffff) << 16));
+            libeasyrt::console_write(b"[easyemu] TRIPLE FAULT at mov cr0 (paging enable)\n");
+            return;
+        }
         if r16 == 10 { libeasyrt::log(0xDE0A); }
         if r16 == 12 && n < 64 { libeasyrt::log(0xDE02 | (12u64 << 16)); }
 
