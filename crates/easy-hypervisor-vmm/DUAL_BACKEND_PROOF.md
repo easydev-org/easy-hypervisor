@@ -360,3 +360,25 @@ guest's STATUS/queue-setup sequence is wrong AND a GPR (RDX) holds 0x8a8c at the
 points at guest register state corruption across VM-exits (an exit handler / GPR save-restore clobbering
 RDX) and/or the driver bailing before FEATURES_OK. Next: find which VM-exit path corrupts RDX (or why
 STATUS jumps to DRIVER_OK without FEATURES_OK), fix it, and the queue set-up + /dev/vda should follow.
+
+## 20. /dev/vda appears! (virtio-blk fully probes through easyemu)
+
+Two obstacles cleared:
+1. Stale-binary trap: server rustc intermittently failed ('can't find crate for core') and the harness
+   silently ran an old binary, hiding fixes. Added a BUILD=2026a console marker + tag 0xE1AA=0xBEEF and
+   switched the build to `-L <target-lib-dir>` (instead of --sysroot). Verified BUILD=0xBEEF at runtime.
+2. MMIO MOV decode: the immediate-form match arms used 0u8 (type mismatch -> whole server wouldn't build);
+   changed to u64. Plus the earlier REX.R fix (R8-R15 operand decode).
+
+Result (fresh server, verified marker): Linux configures the virtio-mmio queue completely
+(QUEUE_NUM=0x100, QUEUE_DESC=0x4000, QUEUE_DRIVER=0x5000, QUEUE_DEVICE=0x6000, QUEUE_READY=1,
+STATUS=0xf=ACK|DRIVER|FEATURES_OK|DRIVER_OK) and virtio_blk probes successfully:
+    virtio_blk virtio0: 1/0/0 default/read/poll queues
+    virtio_blk virtio0: [vda] 32768 512-byte logical blocks (16.8 MB/16.0 MiB)
+So /dev/vda now EXISTS through the easyos-VMX + ring-3-VMM path.
+
+Remaining: the kernel then spins at vaddr 0xffffffff827459b5 (loop: mov rax,[rbx]; test al,0x10; jne;
+pause; call ...) waiting for a virtio-blk I/O completion (partition-table read) — the QUEUE_NOTIFY-driven
+service must drain the avail ring, write the used ring, and signal completion (interrupt_status / used
+idx) so the poll loop in blk-mq sees it. Next: make service() complete the read and the kernel reach
+'Run /init' -> mount vda -> userspace.
