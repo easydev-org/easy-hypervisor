@@ -238,6 +238,10 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
 ///
 /// Default methods return `HvError::Unavailable` so a backend only implements what it supports; the
 /// planner in `machine_create` should prefer the concrete path available for the selected backend.
+///
+/// Gated behind the `kvm` feature: its register vocabulary is `kvm_bindings`, which is std-only. The
+/// backend-neutral core (`GuestMem`, `Exit`, device models) does not need it.
+#[cfg(feature = "kvm")]
 pub trait VcpuSetup {
     /// Read the architectural general-purpose register state.
     fn get_regs(&mut self) -> Result<kvm_bindings::kvm_regs, HvError> {

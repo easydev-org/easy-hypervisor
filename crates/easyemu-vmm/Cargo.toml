@@ -7,30 +7,54 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+default = ["kvm"]
+# KVM backend + the full Linux VMM (machine drivers, devices, tokio runtime, io_uring, fs/socket
+# plumbing). This is the host build. Turning it off leaves only the backend-neutral core
+# (`hv` traits, `virtio_ring`, and device models that don't need std/OS services) plus the chosen
+# backend — the shape an easyos `no_std` build compiles.
+kvm = [
+    "dep:kvm-ioctls",
+    "dep:kvm-bindings",
+    "dep:vm-memory",
+    "dep:linux-loader",
+    "dep:libc",
+    "dep:acpi_tables",
+    "dep:vmm-sys-util",
+    "dep:vm-superio",
+    "dep:zerocopy",
+    "dep:prost",
+    "dep:io-uring",
+    "dep:ruzstd",
+    "dep:tokio",
+    "easyemu-config",
+    "anyhow",
+    "thiserror",
+    "tracing",
+]
 # Opt in to the real easyos `int $0x80` syscall backend (built for the easyos target). Off on the
 # host build, where hv_easyos is exercised via MockSys in unit tests.
 easyos-real-sys = []
 
 [dependencies]
-easyemu-config = { path = "../easyemu-config" }
-anyhow = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
-kvm-ioctls = { workspace = true }
-kvm-bindings = { workspace = true }
-vm-memory = { workspace = true }
-linux-loader = { workspace = true }
-libc = "0.2"
-acpi_tables = { workspace = true }
-vmm-sys-util = { workspace = true }
-vm-superio = { workspace = true }
-zerocopy = { workspace = true }
-prost = { workspace = true }
-io-uring = { version = "0.7.17", default-features = false }
+easyemu-config = { path = "../easyemu-config", optional = true }
+anyhow = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+kvm-ioctls = { workspace = true, optional = true }
+kvm-bindings = { workspace = true, optional = true }
+vm-memory = { workspace = true, optional = true }
+linux-loader = { workspace = true, optional = true }
+libc = { version = "0.2", optional = true }
+acpi_tables = { workspace = true, optional = true }
+vmm-sys-util = { workspace = true, optional = true }
+vm-superio = { workspace = true, optional = true }
+zerocopy = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+io-uring = { version = "0.7.17", default-features = false, optional = true }
 # ruzstd: pure-Rust zstd decoder for qcow2 compressed clusters (published disks use zstd).
-ruzstd = "0.9"
+ruzstd = { version = "0.9", optional = true }
 # tokio: the async runtime that replaces the hand-written epoll executor/reactor.
-tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util", "macros"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util", "macros"], optional = true }
 
 [build-dependencies]
 prost-build = { workspace = true }
