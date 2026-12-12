@@ -177,18 +177,25 @@ impl EptScratch { const LAPIC: u64 = 0x0FE0_3000; }
 
 /// Fill the KVM pvclock struct at guest physical `gpa` so the guest's clocksource advances.
 fn update_kvmclock(region_va: u64, gpa: u64) {
+    // tsc_to_system_mul for 2.9 GHz -> ns.
     let mul: u32 = (((1_000_000_000u128) << 32) / 2_900_000_000u128) as u32;
     let base = region_va + gpa;
     let w32 = |o: u64, v: u32| unsafe { core::ptr::write_volatile((base + o) as *mut u32, v) };
     let w64 = |o: u64, v: u64| unsafe { core::ptr::write_volatile((base + o) as *mut u64, v) };
-    w32(0, 0);          // version 0 (even, stable)
-    w64(8, 0);          // tsc_timestamp
-    w64(16, 0);         // system_time (ns at tsc_timestamp=0)
-    w32(24, mul);       // tsc_to_system_mul
+    let lo: u32; let hi: u32;
+    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+    let tsc = ((hi as u64) << 32) | lo as u64;
+    // system_time = ns at tsc_timestamp. Use real host time so the guest's kvmclock ADVANCES.
+    let ns = (tsc as u128 * 1_000_000_000u128 / 2_900_000_000u128) as u64;
+    w32(0, 0xffff_ffff); // version odd (updating)
+    w64(8, tsc);         // tsc_timestamp = current TSC
+    w64(16, ns);         // system_time (ns at tsc_timestamp)
+    w32(24, mul);        // tsc_to_system_mul
     unsafe { core::ptr::write_volatile((base + 28) as *mut u8, 0u8); } // tsc_shift
     unsafe { core::ptr::write_volatile((base + 29) as *mut u8, 0u8); } // flags
     unsafe { core::ptr::write_volatile((base + 30) as *mut u8, 0u8); }
     unsafe { core::ptr::write_volatile((base + 31) as *mut u8, 0u8); }
+    w32(0, 0);           // version 0 (stable, even)
 }
 
 fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
@@ -302,7 +309,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 }
             }
             // kvmclock: fill the pvclock struct every 8th exit so the guest's clocksource advances.
-            if kvmclock_on && n % 8 == 0 && kvmclock_gpa != 0 && kvmclock_gpa < 0x0fff_0000 {
+            if kvmclock_on && n % 8 == 0 && kvmclock_gpa < 0x0fff_0000 {
                 update_kvmclock(region_va, kvmclock_gpa);
             }
             // virtio-mmio IRQ: a virtio-blk I/O completed (service() set interrupt_status). Route it
