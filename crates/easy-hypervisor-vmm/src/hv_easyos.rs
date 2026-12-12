@@ -664,13 +664,21 @@ impl EasyosVcpu {
         }
         self.sys.vmwrite(s, 0x480C, 0xFFFF);
         self.sys.vmwrite(s, 0x2800, 0xFFFF_FFFF_FFFF_FFFF);
-        // CR0/CR4 exactly as KVM hands this entry (KVM_GET_SREGS: cr0=0xe0000011, cr4=0x20). CR4.VMXE
-        // (bit13) is host-owned via the CR4 mask so the guest sees 0x20 while the real register keeps
-        // VMXE (nested VMX requires it).
-        self.sys.vmwrite(s, GUEST_CR0, 0xe000_0011);
+        // VMX requires CR0 = (desired | CR0_FIXED0) & CR0_FIXED1 and likewise CR4, or VM-entry fails
+        // as invalid guest state (basic reason 33 / 0x80000021). KVM_SET_SREGS does this implicitly;
+        // we must apply the fixed bits (capability MSRs 0x486/0x487 = CR0_FIXED0/1, 0x488/0x489 =
+        // CR4_FIXED0/1) ourselves. Start from KVM's desired CR0/CR4 (0xe0000011 / 0x20).
+        let cr0_fixed0 = self.sys.capmsr(s, 0x486);
+        let cr0_fixed1 = self.sys.capmsr(s, 0x487);
+        let cr4_fixed0 = self.sys.capmsr(s, 0x488);
+        let cr4_fixed1 = self.sys.capmsr(s, 0x489);
+        let cr0 = (0xe000_0011u64 | cr0_fixed0) & cr0_fixed1;
+        // CR4.VMXE (bit13) is host-owned via the CR4 mask; keep it out of the guest-visible CR4.
+        let cr4 = ((0x20u64 | cr4_fixed0) & cr4_fixed1) & !(1u64 << 13);
+        self.sys.vmwrite(s, GUEST_CR0, cr0);
         self.sys.vmwrite(s, CTL_CR0_MASK, 0);
         self.sys.vmwrite(s, CTL_CR0_SHADOW, 0);
-        self.sys.vmwrite(s, GUEST_CR4, 1 << 5);
+        self.sys.vmwrite(s, GUEST_CR4, cr4);
         self.sys.vmwrite(s, CTL_CR4_MASK, 1 << 13);
         self.sys.vmwrite(s, 0x6006, 0);
         self.sys.vmwrite(s, GUEST_CR3, PML4);

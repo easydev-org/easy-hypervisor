@@ -717,6 +717,16 @@ pub extern "C" fn _start() -> ! {
         libeasyrt::log(0xC7C3u64 | ((sefer & 0xffff) << 16));
         libeasyrt::log(0xC7C4u64 | ((srip & 0xffff) << 16));
         libeasyrt::log(0xC7C5u64 | (((srip >> 16) & 0xffff) << 16));
+        let sent = vcpu.sys_mut().vmread(slot, 0x4012);
+        let spar = vcpu.sys_mut().vmread(slot, 0x4002);
+        let ssec = vcpu.sys_mut().vmread(slot, 0x401e);
+        let scsar = vcpu.sys_mut().vmread(slot, 0x4816);
+        let srfl = vcpu.sys_mut().vmread(slot, 0x6820);
+        libeasyrt::log(0xC7C6u64 | ((sent & 0xffff) << 16));
+        libeasyrt::log(0xC7C7u64 | ((spar & 0xffff) << 16));
+        libeasyrt::log(0xC7C8u64 | ((ssec & 0xffff) << 16));
+        libeasyrt::log(0xC7C9u64 | ((scsar & 0xffff) << 16));
+        libeasyrt::log(0xC7CAu64 | ((srfl & 0xffff) << 16));
     }
     libeasyrt::log(0xDE20);
     libeasyrt::log(LOG_RUN);
