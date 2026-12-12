@@ -426,7 +426,7 @@ fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
 /// validates the GPA range, so an out-of-range write becomes an `HvError`.
 impl crate::hv::GuestMem for GuestMemoryMmap {
     fn write_u64(&self, gpa: u64, value: u64) -> Result<(), crate::hv::HvError> {
-        self.write_obj(value, GuestAddress(gpa))
+        vm_memory::Bytes::write_obj(self, value, GuestAddress(gpa))
             .map_err(|e| crate::hv::HvError::Backend(format!("guest write_u64 @{gpa:#x}: {e}")))
     }
     fn write_bytes(&self, gpa: u64, bytes: &[u8]) -> Result<(), crate::hv::HvError> {
@@ -434,7 +434,7 @@ impl crate::hv::GuestMem for GuestMemoryMmap {
             .map_err(|e| crate::hv::HvError::Backend(format!("guest write_bytes @{gpa:#x}: {e}")))
     }
     fn read_u8(&self, gpa: u64) -> Result<u8, crate::hv::HvError> {
-        self.read_obj(GuestAddress(gpa))
+        vm_memory::Bytes::read_obj(self, GuestAddress(gpa))
             .map_err(|e| crate::hv::HvError::Backend(format!("guest read_u8 @{gpa:#x}: {e}")))
     }
     fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), crate::hv::HvError> {

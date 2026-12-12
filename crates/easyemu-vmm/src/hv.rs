@@ -305,8 +305,66 @@ pub trait GuestMem {
     fn read_u8(&self, _gpa: u64) -> Result<u8, HvError> {
         Err(HvError::Unavailable("read_u8".into()))
     }
+    /// Read a `T` (a POD `Copy` type, e.g. `u32`, `u64`, a repr(C) header) from `gpa`, little-endian
+    /// byte order as stored. Mirrors `vm_memory::Bytes::read_obj` so device code is backend-neutral.
+    fn read_obj<T: Copy>(&self, gpa: u64) -> Result<T, HvError> {
+        let mut buf = [0u8; 16];
+        let n = core::mem::size_of::<T>();
+        // T is used by devices only for scalar/header types; guard against an outsized T.
+        if n > buf.len() {
+            return Err(HvError::Unavailable("read_obj: object too large".into()));
+        }
+        self.read_bytes(gpa, &mut buf[..n])?;
+        // SAFETY: `buf[..n]` was fully initialized by read_bytes and n == size_of::<T>(); T is Copy
+        // POD, so reading it out of the byte buffer is a plain copy with no drop obligation.
+        Ok(unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const T) })
+    }
+    /// Write `value` (a POD `Copy` type) at `gpa`. Mirrors `vm_memory::Bytes::write_obj`.
+    fn write_obj<T: Copy>(&self, value: T, gpa: u64) -> Result<(), HvError> {
+        let n = core::mem::size_of::<T>();
+        let mut buf = [0u8; 16];
+        if n > buf.len() {
+            return Err(HvError::Unavailable("write_obj: object too large".into()));
+        }
+        // SAFETY: source is a valid T; we copy exactly size_of::<T>() bytes into the byte buffer.
+        unsafe { core::ptr::copy_nonoverlapping(&value as *const T as *const u8, buf.as_mut_ptr(), n) };
+        self.write_bytes(gpa, &buf[..n])
+    }
     /// Total guest RAM size in bytes (for bounds checks / device config).
     fn size(&self) -> u64;
+}
+
+/// Devices are often handed a shared `Arc` of the backend's guest memory (e.g. `&ctx.memory` is
+/// `&Arc<GuestMemoryMmap>`). Forward the whole `GuestMem` surface through the `Arc` so a generic
+/// `M: GuestMem` bound accepts it unchanged on both backends.
+impl<T: GuestMem + ?Sized> GuestMem for alloc::sync::Arc<T> {
+    fn write_u64(&self, gpa: u64, value: u64) -> Result<(), HvError> {
+        (**self).write_u64(gpa, value)
+    }
+    fn write_bytes(&self, gpa: u64, bytes: &[u8]) -> Result<(), HvError> {
+        (**self).write_bytes(gpa, bytes)
+    }
+    fn write_u8(&self, gpa: u64, b: u8) -> Result<(), HvError> {
+        (**self).write_u8(gpa, b)
+    }
+    fn read_u64(&self, gpa: u64) -> Result<u64, HvError> {
+        (**self).read_u64(gpa)
+    }
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), HvError> {
+        (**self).read_bytes(gpa, buf)
+    }
+    fn read_u8(&self, gpa: u64) -> Result<u8, HvError> {
+        (**self).read_u8(gpa)
+    }
+    fn read_obj<T2: Copy>(&self, gpa: u64) -> Result<T2, HvError> {
+        (**self).read_obj(gpa)
+    }
+    fn write_obj<T2: Copy>(&self, value: T2, gpa: u64) -> Result<(), HvError> {
+        (**self).write_obj(value, gpa)
+    }
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
 }
 
 #[cfg(test)]
