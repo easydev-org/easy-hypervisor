@@ -113,3 +113,27 @@ reason 0x80000021 / ie=5 and the guest never ran a single instruction.
 
 So the KVM-entry ground truth (§7) plus VMX fixed-bit rules got VM-entry correct; the remaining work
 is the decompressor's triple fault (guest-side paging/EPT as the bzImage decompressor comes up).
+
+## 9. FreeBSD boots through the easyos VMX path to virtio-blk rootfs (first real guest)
+
+With the VM-entry fix (§8) plus pointing %rsi at the real boot_params the kernel staging writes
+(0x90000, not Firecracker's 0x7000 zero page), a real guest now boots end-to-end through the
+easyos-kernel VMX mechanism + ring-3 easyemu VMM server:
+
+    FreeBSD 15.1-RELEASE main-7cf0e2ca889c QEMUMICROVM amd64
+    Intel(R) Xeon(R) Platinum 8336C CPU @ 2.30GHz (2900.00-MHz K8-class CPU)
+      Features2=...<...,VMX,...>   AMD Features=...<...,LM>
+    Hypervisor: Origin = "KVMKVMKVM"     (KVM leaf, from the shared CPUID policy)
+    real memory  = 266338304 (254 MB)
+    Event timer "LAPIC" quality 600
+    kvmclock0: <KVM paravirtual clock>   Timecounter "kvmclock" ... quality 975
+    acpi0: <EASYOS >  ioapic0 <Version 1.1> irqs 0-23
+    virtio_mmio0: <VirtIO MMIO adapter> iomem 0xf0000000-0xf0000fff irq 10 on acpi0
+    vtblk0: <VirtIO Block Adapter> on virtio_mmio0
+    vtblk0: 96MB (196608 512 byte sectors)
+    Trying to mount root from ufs:/dev/vtbd0 ...
+
+This is the first time a real guest drives `virtio_blk_dev`: the FreeBSD virtio-mmio block driver
+probes the device, reads its capacity (196608 sectors = 96 MiB), and the kernel proceeds to mount the
+root filesystem from it. Device models, the neutral dispatcher/policy, the exit loop and the MMIO
+service all run in the ring-3 easyemu VMM server over the easyos `SYS_VCPU_*` mechanism.

@@ -699,7 +699,7 @@ impl EasyosVcpu {
         self.sys.vmwrite(s, GUEST_RIP, rip);
         self.sys.vmwrite(s, GUEST_RSP, BOOT_STACK);
         self.sys.setgpr(s, 5, BOOT_STACK); // RBP
-        self.sys.setgpr(s, 6, ZERO_PAGE); // RSI
+        self.sys.setgpr(s, 6, 0x90000); // RSI = boot_params (kernel staging writes setup_header here)
         Ok(())
     }
 
