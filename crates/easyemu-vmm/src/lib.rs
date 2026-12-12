@@ -25,6 +25,8 @@ extern crate alloc;
 // `virtio_ring` is the backend-neutral split-virtqueue walker. Both are generic over `GuestMem`
 // and pull in no KVM/vm-memory/libc/tokio. This is the "same code" the easyos build compiles.
 pub mod hv;
+pub mod hv_easyos;
+pub mod hv_regs;
 pub mod virtio_ring;
 
 // ---- KVM backend + full Linux VMM: `kvm` feature only ----------------------------------
@@ -41,8 +43,6 @@ pub mod acpi_pm;
 pub mod cpuio;
 #[cfg(feature = "kvm")]
 pub mod exec;
-#[cfg(feature = "kvm")]
-pub mod hv_easyos;
 #[cfg(feature = "kvm")]
 pub mod hv_kvm;
 #[cfg(feature = "kvm")]
@@ -526,7 +526,7 @@ pub struct MicroVm {
 }
 #[cfg(feature = "kvm")]
 
-fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {
+fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> crate::hv_regs::Segment {
     let get = |v: u64, shift: u64, mask: u64| ((v & mask) >> shift) as u32;
     let base: u64 = ((entry & 0xFF00_0000_0000_0000) >> 32)
         | ((entry & 0x0000_00FF_0000_0000) >> 16)
@@ -537,7 +537,7 @@ fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segmen
         limit = (limit << 12) | 0xFFF;
     }
     let p = ((entry >> 47) & 1) as u8;
-    kvm_bindings::kvm_segment {
+    crate::hv_regs::Segment {
         base,
         limit,
         selector: (table_index as u16) * 8,

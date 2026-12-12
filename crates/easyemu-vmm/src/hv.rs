@@ -241,35 +241,36 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
 ///
 /// Gated behind the `kvm` feature: its register vocabulary is `kvm_bindings`, which is std-only. The
 /// backend-neutral core (`GuestMem`, `Exit`, device models) does not need it.
-#[cfg(feature = "kvm")]
+// (The seam now speaks the neutral `crate::hv_regs` types, so it builds without `kvm_bindings`; it
+//  is kept available on every build that includes a vCPU setup backend.)
 pub trait VcpuSetup {
     /// Read the architectural general-purpose register state.
-    fn get_regs(&mut self) -> Result<kvm_bindings::kvm_regs, HvError> {
+    fn get_regs(&mut self) -> Result<crate::hv_regs::Regs, HvError> {
         Err(HvError::Unavailable("get_regs".into()))
     }
     /// Write general-purpose registers (RIP/RSP/RFLAGS/RSI/...). Maps to VMCS guest RIP/RSP/RFLAGS
     /// and the GPR save area.
-    fn set_regs(&mut self, _regs: &kvm_bindings::kvm_regs) -> Result<(), HvError> {
+    fn set_regs(&mut self, _regs: &crate::hv_regs::Regs) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_regs".into()))
     }
     /// Read the architectural control/segment state (CR0/3/4, EFER, CS/DS/…, GDT/IDT base/limit).
-    fn get_sregs(&mut self) -> Result<kvm_bindings::kvm_sregs, HvError> {
+    fn get_sregs(&mut self) -> Result<crate::hv_regs::Sregs, HvError> {
         Err(HvError::Unavailable("get_sregs".into()))
     }
     /// Write control/segment state. Maps to the VMCS guest CR/segment/descriptor-table fields.
-    fn set_sregs(&mut self, _sregs: &kvm_bindings::kvm_sregs) -> Result<(), HvError> {
+    fn set_sregs(&mut self, _sregs: &crate::hv_regs::Sregs) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_sregs".into()))
     }
     /// Write one or more MSRs. Maps to `SYS_MSR` / `SYS_VCPU_SETMSRSHADOW` / VMCS entry+exit MSR lists.
-    fn set_msrs(&mut self, _msrs: &kvm_bindings::Msrs) -> Result<(), HvError> {
+    fn set_msrs(&mut self, _msrs: &crate::hv_regs::Msrs) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_msrs".into()))
     }
     /// Write the FPU/SSE state.
-    fn set_fpu(&mut self, _fpu: &kvm_bindings::kvm_fpu) -> Result<(), HvError> {
+    fn set_fpu(&mut self, _fpu: &crate::hv_regs::Fpu) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_fpu".into()))
     }
     /// Write the local-APIC register block.
-    fn set_lapic(&mut self, _lapic: &kvm_bindings::kvm_lapic_state) -> Result<(), HvError> {
+    fn set_lapic(&mut self, _lapic: &crate::hv_regs::LapicState) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_lapic".into()))
     }
 }

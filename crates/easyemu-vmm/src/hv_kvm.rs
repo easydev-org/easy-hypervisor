@@ -248,29 +248,39 @@ impl Vcpu for KvmVcpu {
 /// KVM implements the vCPU setup seam by forwarding the architectural-state structs 1:1 to the
 /// corresponding `KVM_SET_*` ioctls — no translation needed, which is why KVM stays the reference.
 impl crate::hv::VcpuSetup for VcpuFd {
-    fn get_regs(&mut self) -> Result<kvm_bindings::kvm_regs, crate::hv::HvError> {
-        VcpuFd::get_regs(self).map_err(|e| crate::hv::HvError::Backend(format!("get_regs: {e}")))
+    fn get_regs(&mut self) -> Result<crate::hv_regs::Regs, crate::hv::HvError> {
+        let k = VcpuFd::get_regs(self)
+            .map_err(|e| crate::hv::HvError::Backend(format!("get_regs: {e}")))?;
+        Ok((&k).into())
     }
-    fn set_regs(&mut self, regs: &kvm_bindings::kvm_regs) -> Result<(), crate::hv::HvError> {
-        VcpuFd::set_regs(self, regs).map_err(|e| crate::hv::HvError::Backend(format!("set_regs: {e}")))
+    fn set_regs(&mut self, regs: &crate::hv_regs::Regs) -> Result<(), crate::hv::HvError> {
+        let k: kvm_bindings::kvm_regs = regs.into();
+        VcpuFd::set_regs(self, &k).map_err(|e| crate::hv::HvError::Backend(format!("set_regs: {e}")))
     }
-    fn get_sregs(&mut self) -> Result<kvm_bindings::kvm_sregs, crate::hv::HvError> {
-        VcpuFd::get_sregs(self).map_err(|e| crate::hv::HvError::Backend(format!("get_sregs: {e}")))
+    fn get_sregs(&mut self) -> Result<crate::hv_regs::Sregs, crate::hv::HvError> {
+        let k = VcpuFd::get_sregs(self)
+            .map_err(|e| crate::hv::HvError::Backend(format!("get_sregs: {e}")))?;
+        Ok((&k).into())
     }
-    fn set_sregs(&mut self, sregs: &kvm_bindings::kvm_sregs) -> Result<(), crate::hv::HvError> {
-        VcpuFd::set_sregs(self, sregs)
+    fn set_sregs(&mut self, sregs: &crate::hv_regs::Sregs) -> Result<(), crate::hv::HvError> {
+        let k: kvm_bindings::kvm_sregs = sregs.into();
+        VcpuFd::set_sregs(self, &k)
             .map_err(|e| crate::hv::HvError::Backend(format!("set_sregs: {e}")))
     }
-    fn set_msrs(&mut self, msrs: &kvm_bindings::Msrs) -> Result<(), crate::hv::HvError> {
-        VcpuFd::set_msrs(self, msrs)
+    fn set_msrs(&mut self, msrs: &crate::hv_regs::Msrs) -> Result<(), crate::hv::HvError> {
+        let k = crate::hv_regs::msrs_to_kvm(msrs)
+            .ok_or_else(|| crate::hv::HvError::Backend("set_msrs: alloc".into()))?;
+        VcpuFd::set_msrs(self, &k)
             .map(|_| ())
             .map_err(|e| crate::hv::HvError::Backend(format!("set_msrs: {e}")))
     }
-    fn set_fpu(&mut self, fpu: &kvm_bindings::kvm_fpu) -> Result<(), crate::hv::HvError> {
-        VcpuFd::set_fpu(self, fpu).map_err(|e| crate::hv::HvError::Backend(format!("set_fpu: {e}")))
+    fn set_fpu(&mut self, fpu: &crate::hv_regs::Fpu) -> Result<(), crate::hv::HvError> {
+        let k: kvm_bindings::kvm_fpu = fpu.into();
+        VcpuFd::set_fpu(self, &k).map_err(|e| crate::hv::HvError::Backend(format!("set_fpu: {e}")))
     }
-    fn set_lapic(&mut self, lapic: &kvm_bindings::kvm_lapic_state) -> Result<(), crate::hv::HvError> {
-        VcpuFd::set_lapic(self, lapic)
+    fn set_lapic(&mut self, lapic: &crate::hv_regs::LapicState) -> Result<(), crate::hv::HvError> {
+        let k: kvm_bindings::kvm_lapic_state = lapic.into();
+        VcpuFd::set_lapic(self, &k)
             .map_err(|e| crate::hv::HvError::Backend(format!("set_lapic: {e}")))
     }
 }
