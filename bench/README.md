@@ -440,3 +440,13 @@ worth taking are (measured here, not assumed):
    Hot path untouched (the child runs the identical `run` loop, zero per-exit cost). This is the
    process boundary a `chipset_device_worker`-style shared-memory DeviceProxy can later build on.
 
+3. **Reverse-agent channel lives in the DATA PLANE (leader relays)** — aligning with OpenVMM's
+   "channel belongs to the data plane": with `--agent-listen`, the **VM child** (`run`) binds the
+   guest-facing TCP listener (guest `vm-agent` dials out) and a unix socket `<work_dir>/agent.sock`;
+   the **leader** (`supervise`) passes the flag through and relays `{"command":"agent",...}` to that
+   socket — it never holds the guest session. Verified: the child logs `agent channel (data plane)`,
+   binds both sockets, and a leader `agent` request returns the data-plane's "guest agent not
+   connected" (confirming the hop). This is why we keep TCP (not virtio-vsock): vsock exists only on
+   Linux / recent FreeBSD, while NetBSD/OpenBSD/DragonFly/illumos/Solaris — our other targets — have
+   no vsock driver, so TCP reverse-agent is the only channel that works across all 7 OSes.
+
