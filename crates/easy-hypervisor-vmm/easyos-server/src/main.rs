@@ -684,10 +684,10 @@ pub extern "C" fn _start() -> ! {
         }
         r
     } else {
-        // Linux bzImage: enter via the real 32-bit protected-mode stub at code32_start (0x100000);
-        // it builds its own early GDT/page tables, decompresses+relocates, then enters 64-bit.
-        // (0x100200 is still 32-bit stub code -- entering it in 64-bit runs garbage.)
-        vcpu.setup_vmcs_bzimage32(0x100000)
+        // Linux bzImage: enter at KERNEL_LOAD_ADDR+0x200 = 0x100200 in 64-bit long mode, exactly as the
+        // working KVM baseline does (machine_create.rs entry_rip = KERNEL_LOAD_ADDR + 0x200, entered via
+        // setup_long_mode). CR0/CR4/EFER/GDT/IDT match KVM's KVM_GET_SREGS at that entry.
+        vcpu.setup_vmcs_linux(0x100200)
     };
     if setup.is_err() {
         libeasyrt::console_write(b"[easyemu] setup fail\n");

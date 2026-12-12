@@ -566,11 +566,9 @@ impl EasyosVcpu {
         self.sys.vmwrite(s, 0x6824, 0); // SYSENTER_ESP
         self.sys.vmwrite(s, 0x6822, 0); // PENDING_DBG
         self.sys.vmwrite(s, 0x4828, 0); // SMBASE
-        // CR0 = PE|NE|PG; guest owns CR0.
         self.sys.vmwrite(s, GUEST_CR0, 0x8000_0021);
         self.sys.vmwrite(s, CTL_CR0_MASK, 0);
         self.sys.vmwrite(s, CTL_CR0_SHADOW, 0);
-        // CR4 = PAE|VMXE; host-own VMXE so the guest can't clear it.
         self.sys.vmwrite(s, GUEST_CR4, (1 << 5) | (1 << 13));
         self.sys.vmwrite(s, CTL_CR4_MASK, 1 << 13);
         self.sys.vmwrite(s, 0x6006, 0);
@@ -666,10 +664,13 @@ impl EasyosVcpu {
         }
         self.sys.vmwrite(s, 0x480C, 0xFFFF);
         self.sys.vmwrite(s, 0x2800, 0xFFFF_FFFF_FFFF_FFFF);
-        self.sys.vmwrite(s, GUEST_CR0, 0x8000_0021);
+        // CR0/CR4 exactly as KVM hands this entry (KVM_GET_SREGS: cr0=0xe0000011, cr4=0x20). CR4.VMXE
+        // (bit13) is host-owned via the CR4 mask so the guest sees 0x20 while the real register keeps
+        // VMXE (nested VMX requires it).
+        self.sys.vmwrite(s, GUEST_CR0, 0xe000_0011);
         self.sys.vmwrite(s, CTL_CR0_MASK, 0);
         self.sys.vmwrite(s, CTL_CR0_SHADOW, 0);
-        self.sys.vmwrite(s, GUEST_CR4, (1 << 5) | (1 << 13));
+        self.sys.vmwrite(s, GUEST_CR4, 1 << 5);
         self.sys.vmwrite(s, CTL_CR4_MASK, 1 << 13);
         self.sys.vmwrite(s, 0x6006, 0);
         self.sys.vmwrite(s, GUEST_CR3, PML4);

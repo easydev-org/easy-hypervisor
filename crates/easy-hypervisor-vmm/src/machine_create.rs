@@ -930,6 +930,9 @@ impl MicroVm {
             ..Default::default()
         };
         vcpu.set_regs(&regs)?;
+        let s2 = vcpu.get_sregs()?;
+        tracing::info!("KVM setup_long_mode sregs: cr0={:#x} cr3={:#x} cr4={:#x} efer={:#x} cs.ar={:#x} cs.sel={:#x} cs.base={:#x} gdt.base={:#x} gdt.limit={:#x} idt.base={:#x} idt.limit={:#x} tr.ar={:#x}",
+            s2.cr0, s2.cr3, s2.cr4, s2.efer, s2.cs.type_ as u64 | ((s2.cs.s as u64)<<4) | ((s2.cs.dpl as u64)<<5)|((s2.cs.present as u64)<<7)|((s2.cs.l as u64)<<13)|((s2.cs.db as u64)<<14)|((s2.cs.g as u64)<<15), s2.cs.selector, s2.cs.base, s2.gdt.base, s2.gdt.limit, s2.idt.base, s2.idt.limit, s2.tr.type_ as u64 |((s2.tr.s as u64)<<4)|((s2.tr.present as u64)<<7));
         Ok(())
     }
 }
