@@ -451,3 +451,20 @@ VMX preemption-timer exits, or the guest's IF state), or the timer ISR runs but 
 the scheduler still doesn't switch to init. Next: confirm the guest actually enters its 0xEC timer ISR
 (capture guest RIP in the 0xEC handler) and that the VM-entry intr-info survives to VM-entry given the
 reason-52 exits; that is the last step to schedule /init and mount /dev/vda.
+
+## 25. Guest is live in cpu_idle_poll; injected 0xEC does not set need_resched
+
+Periodic RIP sampling (n%5000, 44 samples) after [vda] shows the guest is NOT hung - it is actively
+cycling the x86 cpu_idle_poll loop at 0xffffffff827459b5/b8/bc/b3 (mov rax,[rbx]; test al,0x10;
+mov eax,[0xffffffff83ecc314]; pause; need_resched), exiting to the VMM only via the reason-52 VMX
+preemption timer (~219k exits). The LAPIC timer vector 0xEC IS being injected by the server each period
+(all gates true), and TSC_DEADLINE is masked so the LAPIC periodic timer is armed - yet need_resched is
+never set, so the CPU never reschedules into initramfs /init.
+
+So the last gap is interrupt DELIVERY of the injected external interrupt (vector 0xEC) into the guest's
+idle loop: either the VM-entry interruption-info for an external interrupt isn't being recognized
+(possibly because IF=0 at the injection point, or because external interrupts can't practically be
+injected via the 0x4016 field the way we do), or the clearing of 0x4016 after every reason-52 exit races
+the injection. Options to try: set the LAPIC's pending-IRQ via the virtual APIC (TPR/ISR) model instead of
+0x4016 injection, or ensure IF=1 at a clean injection point, or use the "interrupt-window exiting"
+control to inject when safe. This is the final step to schedule /init and mount /dev/vda.
