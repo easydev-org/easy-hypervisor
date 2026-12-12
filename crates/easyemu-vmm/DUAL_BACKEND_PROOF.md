@@ -80,3 +80,28 @@ This is the "same easyemu source runs on both systems by swapping only the backe
 `cargo build --features kvm` (KVM) and `cargo build --no-default-features --target
 x86_64-unknown-none` (easyos) share the `hv`/`hv_regs`/`virtio_ring`/device-model source.
 
+## 4. Boot path: setup_vmcs + exit-dispatch loop
+
+`EasyosVcpu::setup_vmcs(entry)` programs the VMCS execution controls (from the capability MSRs
+via `SYS_VCPU_CAPMSR`), EPTP, 64-bit flat segments, CR0/CR4/EFER/PAT/GDTR/IDTR, and entry RIP/RSP —
+mirroring the working easy-os-userland `vmm_rs`. `RealSys` now implements the full syscall surface
+vmm_rs uses (`VCPU_CAPMSR`, `VCPU_TRAPIO`, `VCPU_MSR_PASSTHRU`, `VCPU_SETMSRSHADOW`, `VCPU_SETESI`,
+generic `MSR`, `EXIT`), and `REGION_CREATE` matches libeasyrt's `raw4(pages, untyped, offset, 0)`.
+
+`easyos_driver/boot_driver.rs` drives the REAL backend through `setup_vmcs` + a run/dispatch loop
+over a scripted mock `Sys`, running vmm_rs's MECH_TEST guest (`out 0x3f8,'M'; cpuid; out 0x3f8,'D';
+hlt`):
+
+    PIO out port=0x3f8 data=[77]     # 'M'
+    CPUID exit
+    PIO out port=0x3f8 data=[68]     # 'D'
+    HLT exit -> done
+    ALL-OK: burned 'MD' to COM1 after setup_vmcs, then HLT (exit-dispatch loop works)
+
+So the easyos backend's boot setup + run + exit translation are all exercised end-to-end. What is
+still backend-platform work (not device/loop logic): on a real easyos the exit *dispatch* (MMIO →
+device model, PIO → UART, virtio completion IRQ) runs in the ring-3 VMM server exactly as vmm_rs
+does today; the easyemu `hp` loop (`vp::run_vp_owned`) can drive it once `vp.rs` is made
+backend-neutral (it currently pulls `ExitAction`/tokio from the kvm spine).
+
+
