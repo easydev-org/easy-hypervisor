@@ -286,6 +286,18 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             if kvmclock_on && n % 8 == 0 && kvmclock_gpa != 0 && kvmclock_gpa < 0x0fff_0000 {
                 update_kvmclock(region_va, kvmclock_gpa);
             }
+            // virtio-mmio IRQ: if a virtio-blk I/O completed (service() set interrupt_status), inject the
+            // vector the guest programmed for GSI 10 so blk-mq's completion path runs, then ack. Without
+            // this the kernel polls forever at the partition-table read.
+            if unsafe { (*blk).irq_pending() } {
+                const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
+                let vec = unsafe { core::ptr::read_volatile((region_va + VEC10_SCRATCH) as *const u32) } as u64;
+                let guest_if = (sys.vmread(slot, 0x6820) & (1 << 9)) != 0;
+                if vec >= 0x20 && vec < 0xff && guest_if {
+                    sys.vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+                    unsafe { (*blk).ack_interrupt(); }
+                }
+            }
         }
 
         let raw = vcpu.sys_mut().vcpu_run(slot);
@@ -715,7 +727,24 @@ fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
         }
     } else if reg_off == 0x10 {
         if is_write {
-            let _ = c.get_gpr(reg_field); // IOWIN write: accepted/ignored
+            let val = c.get_gpr(reg_field) as u32;
+            // IOAPIC redirection table entries occupy IOWIN indices 0x10..0x3F (two 32-bit words per
+            // pin: index 0x10+2*gsi = low word with vector in bits[7:0]). Record the vector the guest
+            // programmed for GSI 10 (the virtio-mmio IRQ) into a region scratch word so the run loop
+            // can inject that vector when virtio-blk has a completion pending.
+            if (0x10..0x40).contains(&sel) && (sel & 1) == 0 {
+                let gsi = (sel - 0x10) / 2;
+                if gsi == 10 {
+                    // Keep the most recent non-zero, unmasked vector (ignore later mask/0 writes that
+                    // would otherwise disable our injection). Linux programmed GSI10 -> 0x20.
+                    let mask = (val & 0x1_0000) != 0;
+                    let vec = val & 0xff;
+                    if !mask && vec != 0 {
+                        const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
+                        unsafe { core::ptr::write_volatile((rv + VEC10_SCRATCH) as *mut u32, vec); }
+                    }
+                }
+            }
         } else {
             // version(1) -> 0x00170011 (24 pins), everything else 0.
             let v: u32 = if sel == 1 { 0x0017_0011 } else { 0 };
