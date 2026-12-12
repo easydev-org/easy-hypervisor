@@ -592,6 +592,94 @@ impl EasyosVcpu {
         Ok(())
     }
 
+    /// Program the VMCS for a **32-bit PVH/ELF guest** (FreeBSD/NetBSD, Linux vmlinux). The kernel
+    /// stages: region+0x1000 = ELF entry (32-bit), region+0x1008 = 1 (mode byte), region+0x1010 =
+    /// start_info (hvm_start_info GPA). This mirrors vmm_rs: CR0 = PE|ET|NE (no paging), CR4 = VMXE
+    /// only (no PAE), EFER = 0, 32-bit flat code/data segments, entry control without IA-32e, and
+    /// %rbx = start_info. Returns the entry read from the region.
+    pub fn setup_vmcs_pvh(&mut self) -> Result<u64, HvError> {
+        use vmcs::*;
+        let s = self.slot;
+        let va = self.region_va;
+        // Read the staged boot parameters from the mapped region.
+        let entry = unsafe { core::ptr::read_volatile((va + 0x1000) as *const u64) } & 0xffff_ffff;
+        let si = unsafe { core::ptr::read_volatile((va + 0x1010) as *const u64) };
+        let ctl = |desired: u32, msr: u64| -> u32 {
+            let must = msr as u32;
+            let may = (msr >> 32) as u32;
+            (desired | must) & may
+        };
+        let pin_msr = self.sys.capmsr(s, 0x48D);
+        let pri_msr = self.sys.capmsr(s, 0x48E);
+        let exit_msr = self.sys.capmsr(s, 0x48F);
+        let entry_msr = self.sys.capmsr(s, 0x490);
+        let sec_msr = self.sys.capmsr(s, 0x48B);
+        let pri = ctl((1 << 31) | (1 << 7), pri_msr); // 2nd controls + HLT exiting
+        let sec = ctl((1 << 1) | (1 << 7), sec_msr); // EPT + unrestricted guest (32-bit prot, PG=0)
+        let pin = ctl(1 << 6, pin_msr); // preemption timer (drives timer/MSR progress)
+        let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
+        // IA-32e mode OFF for 32-bit protected-mode PVH (clear bit 9); keep bit 15 (ack intr on exit).
+        let ent = ctl(1 << 15, entry_msr) & !(1 << 9);
+
+        self.sys.vmwrite(s, CTL_PIN, pin as u64);
+        self.sys.vmwrite(s, 0x482E, 0x4000); // preempt timer value
+        self.sys.vmwrite(s, CTL_PRIMARY, pri as u64);
+        self.sys.vmwrite(s, CTL_SECONDARY, sec as u64);
+        self.sys.vmwrite(s, CTL_EXIT, exi as u64);
+        self.sys.vmwrite(s, CTL_ENTRY, ent as u64);
+        let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
+        self.sys.vmwrite(s, CTL_EPTP, eptp);
+        self.sys.vmwrite(s, 0x4004, 0); // exception bitmap
+
+        // 32-bit protected mode: CR0 = PE|ET|NE, CR4 = VMXE only, EFER = 0.
+        self.sys.vmwrite(s, GUEST_CR0, 0x31);
+        self.sys.vmwrite(s, CTL_CR0_MASK, 0);
+        self.sys.vmwrite(s, CTL_CR0_SHADOW, 0);
+        self.sys.vmwrite(s, GUEST_CR4, 1 << 13); // VMXE
+        self.sys.vmwrite(s, CTL_CR4_MASK, 1 << 13);
+        self.sys.vmwrite(s, 0x6006, 0);
+        self.sys.vmwrite(s, GUEST_EFER, 0); // no LME/LMA
+        self.sys.vmwrite(s, GUEST_CR3, 0);
+        // 32-bit flat code/data segments: D/B=1 (0xC09B code, 0xC093 data), limits 4 GiB.
+        self.sys.vmwrite(s, GUEST_CS_AR, 0xC09B);
+        for f in [GUEST_DS_AR, GUEST_ES_AR, GUEST_SS_AR, GUEST_FS_AR, GUEST_GS_AR] {
+            self.sys.vmwrite(s, f, 0xC093);
+        }
+        self.sys.vmwrite(s, GUEST_TR_AR, 0x8B);
+        self.sys.vmwrite(s, 0x4820, 0x0001_0002); // LDTR_AR unusable
+        for f in [GUEST_CS_LIMIT, GUEST_DS_LIMIT, GUEST_ES_LIMIT, GUEST_SS_LIMIT, GUEST_FS_LIMIT, GUEST_GS_LIMIT] {
+            self.sys.vmwrite(s, f, 0xFFFF_FFFF);
+        }
+        self.sys.vmwrite(s, GUEST_TR_LIMIT, 0x67);
+        self.sys.vmwrite(s, GUEST_CS_SEL, 0x8);
+        for f in [GUEST_DS_SEL, GUEST_ES_SEL, GUEST_SS_SEL, GUEST_FS_SEL, GUEST_GS_SEL] {
+            self.sys.vmwrite(s, f, 0x10);
+        }
+        self.sys.vmwrite(s, GUEST_TR_SEL, 0x18);
+        for f in [0x6814u32, GUEST_CS_BASE, GUEST_DS_BASE, 0x6806, 0x680a, 0x680e, 0x6810, 0x6812, 0x080c] {
+            self.sys.vmwrite(s, f, 0);
+        }
+        self.sys.vmwrite(s, 0x480C, 0xFFFF); // LDTR_LIMIT
+        self.sys.vmwrite(s, 0x2800, 0xFFFF_FFFF_FFFF_FFFF); // no VMCS link
+        self.sys.vmwrite(s, GUEST_RFLAGS, 0x2);
+        self.sys.vmwrite(s, 0x681A, 0x400); // DR7
+        self.sys.vmwrite(s, GUEST_INTR, 0);
+        self.sys.vmwrite(s, GUEST_ACTIVITY, 0);
+        self.sys.vmwrite(s, 0x6816, 0); // GDTR base
+        self.sys.vmwrite(s, 0x4810, 0xFFFF);
+        self.sys.vmwrite(s, 0x6818, 0); // IDTR base
+        self.sys.vmwrite(s, 0x4812, 0xFFFF);
+
+        // Entry: RIP = 32-bit ELF entry; %rbx = start_info (PVH contract); rsp/rbp/rsi = 0.
+        self.sys.vmwrite(s, GUEST_RIP, entry);
+        self.sys.vmwrite(s, GUEST_RSP, 0);
+        self.sys.setgpr(s, 3, si); // RBX = start_info
+        self.sys.setgpr(s, 4, 0); // RSP
+        self.sys.setgpr(s, 5, 0); // RBP
+        self.sys.setgpr(s, 6, 0); // RSI
+        Ok(entry)
+    }
+
     /// Guest-RAM region base VA / PA / page count (set by create_vm).
     pub fn region(&self) -> (u64, u64, u64) {
         (self.region_va, self.region_pa, self.pages)
