@@ -46,3 +46,24 @@ easyos region backend — proven above for the ring + balloon.
 
 (`src/*.rs` under `nostd_ring/`/`balloonrun/` are verbatim copies of the crate files at the time
 of writing; re-copy after editing the crate to re-check.)
+
+## 6. KVM baseline boots the exact bzImage (ground truth for the easyos delta)
+
+Built `easy-hypervisor-cli` (KVM backend) with cargo 1.100 in the `ftrace-debug` pod (has /dev/kvm),
+ran `ehyp run --config m.toml` with the SAME bzImage + rootfs the easyos kernel embeds and the SAME
+cmdline. Result — KVM boots the image all the way to userspace:
+
+    Linux version 7.0.0-48-generic ...
+    Hypervisor detected: KVM
+    kvm-clock: Using msrs 4b564d01 and 4b564d00
+    ACPI: RSDP ... BIOS-e820: [mem 0x100000-0x3fffffff] System RAM
+    ...
+    Kernel panic - not syncing: Attempted to kill init! exitcode=0x00002a00
+
+(The panic is only because the supplied rootfs is the *easyos* test image, whose /init is not a Linux
+init — the kernel itself reached userspace and exec'd /init.) So the config, image and cmdline are
+correct; the KVM machine model boots this bzImage to user space.
+
+This is the reference: the easyos `hv_easyos` server runs the SAME image and triple-faults at
+RIP=0x10025a. The remaining work is a field-by-field diff of the KVM SREGS/REGS at the 0x100200 entry
+(via KVM_GET_SREGS/REGS) against the easyos VMCS our server programs, to find the exact VMCS delta.
