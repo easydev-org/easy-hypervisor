@@ -9,9 +9,9 @@
 //! virtio-net has TWO virtqueues (0 = receiveq, 1 = transmitq), so num_queues = 2.
 
 #![allow(clippy::absurd_extreme_comparisons)] // virtio-pci caps range starts at COMMON_OFF=0
-use crate::pci::{Bar, PciDevice};
+use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_net::{Queue, VirtioNetMmio, QUEUE_MAX};
-use crate::GuestMem;
+use crate::hv::GuestMem;
 
 // BAR0 layout (same silicon as the gpu/blk transports).
 const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg
@@ -147,7 +147,7 @@ impl VirtioPciNet {
     }
 }
 
-impl PciDevice for VirtioPciNet {
+impl PciDeviceInfo for VirtioPciNet {
     fn vendor_id(&self) -> u16 {
         0x1AF4
     }
@@ -202,20 +202,7 @@ impl PciDevice for VirtioPciNet {
         }
     }
 
-    fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
-        match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
-                self.write_common(o - COMMON_OFF, data)
-            }
-            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
-                // Queue notify: the written u16 value is the virtqueue index (0=rx, 1=tx).
-                let idx = Self::u16_at(data) as u32;
-                self.core.queue_sel = idx;
-                let _ = self.core.write(0x050, &idx.to_le_bytes(), mem);
-            }
-            _ => {}
-        }
-    }
+
 
     fn config_caps(&self) -> Option<Vec<u8>> {
         let cap = |cfg_type: u8, off: u32, len: u32, next: u8| {
@@ -262,6 +249,22 @@ impl PciDevice for VirtioPciNet {
     }
 }
 
+impl<M: GuestMem> PciDevice<M> for VirtioPciNet {    fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], mem: &M) {
+        match offset {
+            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
+                self.write_common(o - COMMON_OFF, data)
+            }
+            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
+                // Queue notify: the written u16 value is the virtqueue index (0=rx, 1=tx).
+                let idx = Self::u16_at(data) as u32;
+                self.core.queue_sel = idx;
+                let _ = self.core.write(0x050, &idx.to_le_bytes(), mem);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,7 +272,7 @@ mod tests {
 
     #[test]
     fn ids_and_caps() {
-        let mut br = PciBridge::new();
+        let mut br = PciBridge::<vm_memory::GuestMemoryMmap>::new();
         br.add(0, 5, 0, Box::new(VirtioPciNet::new(18)));
         let id = br.read_config(0, 5, 0, 0x00, 4);
         assert_eq!(id & 0xffff, 0x1AF4);

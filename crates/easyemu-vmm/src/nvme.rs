@@ -14,9 +14,9 @@ use std::os::unix::fs::FileExt;
 
 use vm_memory::{Bytes, GuestAddress};
 
-use crate::pci::{Bar, PciDevice};
+use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_ring;
-use crate::GuestMem;
+use crate::hv::GuestMem;
 
 const SECTOR: u64 = 512;
 
@@ -167,7 +167,7 @@ impl Nvme {
     }
 }
 
-impl PciDevice for Nvme {
+impl PciDeviceInfo for Nvme {
     fn vendor_id(&self) -> u16 {
         0x1b36
     } // Red Hat / QEMU (nvme uses 0x1b36:0x0010 typically)
@@ -275,7 +275,10 @@ impl PciDevice for Nvme {
         }
     }
 
-    fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
+
+}
+
+impl<M: GuestMem> PciDevice<M> for Nvme {    fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], mem: &M) {
         let mut v = [0u8; 8];
         for (i, b) in data.iter().take(8).enumerate() {
             v[i] = *b;
@@ -341,7 +344,7 @@ impl PciDevice for Nvme {
 }
 
 impl Nvme {
-    fn process_queue(&mut self, qid: u16, mem: &GuestMem) {
+    fn process_queue<M: GuestMem>(&mut self, qid: u16, mem: &M) {
         let qi = qid as usize;
         if qi > MAX_Q as usize {
             return;
@@ -360,7 +363,7 @@ impl Nvme {
             let idx = sq.head as u64 % sq.size as u64;
             let mut c = [0u8; 64];
             if mem
-                .read_slice(&mut c, GuestAddress(sq.base + idx * 64))
+                .read_bytes(sq.base + idx * 64, &mut c)
                 .is_err()
             {
                 return;
@@ -388,13 +391,13 @@ impl Nvme {
         }
     }
 
-    fn admin_cmd(
+    fn admin_cmd<M: GuestMem>(
         &mut self,
         opcode: u8,
         prp1: u64,
         cdw10: u32,
         cdw11: u32,
-        mem: &GuestMem,
+        mem: &M,
     ) -> (u16, u32, Option<u16>) {
         match opcode {
             ADM_IDENTIFY => {
@@ -418,7 +421,7 @@ impl Nvme {
                     // "missing or invalid SUBNQN field". Format: nqn.<domain>:<identifier>.
                     let nqn = b"nqn.2014-08.org.nvmexpress:EASYEMU-NVME0";
                     buf[768..768 + nqn.len()].copy_from_slice(nqn);
-                    let _ = mem.write_slice(&buf, GuestAddress(prp1));
+                    let _ = mem.write_bytes(prp1, &buf);
                 } else if cns == 0 {
                     // Identify Namespace: NSZE/NCAP/NUSE at 0,8,16 (in LBAs), FLBAS at 26,
                     // LBADS at 128 (log2 bytes-per-lba = 9), NPWG etc.
@@ -434,7 +437,7 @@ impl Nvme {
                     buf[129] = 0; // Ms high
                     buf[130] = 9; // Lbads
                     buf[131] = 0; // Rp
-                    let _ = mem.write_slice(&buf, GuestAddress(prp1));
+                    let _ = mem.write_bytes(prp1, &buf);
                 } else if cns == 2 {
                     // Identify Active Namespace ID List (CNS 0x02): a u32 array of active NSIDs,
                     // terminated by 0. MEASURED: Linux nvme_scan_ns issues this (cdw10=0x2); without
@@ -442,7 +445,7 @@ impl Nvme {
                     // namespace, NSID 1.
                     buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // NSID 1
                                                                     // rest is 0 terminator
-                    let _ = mem.write_slice(&buf, GuestAddress(prp1));
+                    let _ = mem.write_bytes(prp1, &buf);
                 } else if cns == 3 {
                     // Identify Namespace Identification Descriptor List (CNS 0x03): for a single NS,
                     // one NID (type 0x01 EUI64 or type 0x04 UUID). Linux tolerates an empty list but
@@ -455,7 +458,7 @@ impl Nvme {
                     buf[off..off + 4].copy_from_slice(&8u32.to_le_bytes());
                     off += 4;
                     buf[off..off + 8].copy_from_slice(&[0x01, 0, 0, 0, 0, 0, 0, 0u8]); // eui64 = 1
-                    let _ = mem.write_slice(&buf, GuestAddress(prp1));
+                    let _ = mem.write_bytes(prp1, &buf);
                 }
                 (0, 0, None)
             }
@@ -518,7 +521,7 @@ impl Nvme {
         }
     }
 
-    fn io_cmd(
+    fn io_cmd<M: GuestMem>(
         &mut self,
         opcode: u8,
         prp1: u64,
@@ -526,7 +529,7 @@ impl Nvme {
         cdw10: u32,
         cdw11: u32,
         cdw12: u32,
-        mem: &GuestMem,
+        mem: &M,
     ) -> (u16, u32, Option<u16>) {
         let lba = ((cdw11 as u64) << 32) | cdw10 as u64;
         let nlb = (cdw12 & 0xffff) as u64 + 1; // number of logical blocks
@@ -557,7 +560,7 @@ impl Nvme {
                         // Read the next entry from the PRP list at `prp`.
                         let mut b = [0u8; 8];
                         if mem
-                            .read_slice(&mut b, GuestAddress(prp + (list_idx as u64) * 8))
+                            .read_bytes(prp + (list_idx as u64) * 8, &mut b)
                             .is_err()
                         {
                             return (1, 0, None);
@@ -586,9 +589,9 @@ impl Nvme {
                     {
                         return (1, 0, None);
                     }
-                    let _ = mem.write_slice(&gbuf[off..off + len], GuestAddress(addr));
+                    let _ = mem.write_bytes(addr, &gbuf[off..off + len]);
                 } else {
-                    let _ = mem.read_slice(&mut gbuf[off..off + len], GuestAddress(addr));
+                    let _ = mem.read_bytes(addr, &mut gbuf[off..off + len]);
                     if self
                         .disk
                         .write_all_at(&gbuf[off..off + len], lba * SECTOR + off as u64)
@@ -605,7 +608,7 @@ impl Nvme {
         (0, 0, None)
     }
 
-    fn finish_cq(
+    fn finish_cq<M: GuestMem>(
         &mut self,
         cqid: u16,
         sq_head: u16,
@@ -613,7 +616,7 @@ impl Nvme {
         cid: u16,
         status: u16,
         result: u32,
-        mem: &GuestMem,
+        mem: &M,
     ) {
         let cqi = cqid as usize;
         if cqi > MAX_Q as usize {
@@ -639,7 +642,7 @@ impl Nvme {
                                                        // DW3 upper half: bit16 = Phase (P), bits17.. = Status -> (status<<1 | phase) in bits 16..32.
         let st: u16 = ((status << 1) | (self.cqs[cqi].phase & 1)) as u16;
         e[14..16].copy_from_slice(&st.to_le_bytes());
-        let _ = mem.write_slice(&e, GuestAddress(self.cqs[cqi].base + idx * 16));
+        let _ = mem.write_bytes(self.cqs[cqi].base + idx * 16, &e);
         self.cqs[cqi].tail = self.cqs[cqi].tail.wrapping_add(1);
         if self.cqs[cqi].tail == self.cqs[cqi].size {
             self.cqs[cqi].tail = 0;
@@ -660,7 +663,6 @@ impl Nvme {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GuestMem;
     use vm_memory::{GuestAddress, GuestMemoryMmap};
 
     fn dev() -> Nvme {
@@ -671,7 +673,7 @@ mod tests {
         f.set_len(1 << 20).unwrap();
         Nvme::new(f, 17).unwrap()
     }
-    fn mem() -> GuestMem {
+    fn mem() -> vm_memory::GuestMemoryMmap {
         GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x100_000)]).unwrap()
     }
     fn rd64(d: &mut Nvme, off: u64) -> u64 {
@@ -684,7 +686,7 @@ mod tests {
         d.mmio_read(0, off, &mut b);
         u32::from_le_bytes(b)
     }
-    fn wr(d: &mut Nvme, off: u64, v: u64, m: &GuestMem, len: usize) {
+    fn wr(d: &mut Nvme, off: u64, v: u64, m: &vm_memory::GuestMemoryMmap, len: usize) {
         d.mmio_write(0, off, &v.to_le_bytes()[..len], m);
     }
 

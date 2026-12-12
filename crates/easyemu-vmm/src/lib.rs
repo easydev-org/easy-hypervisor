@@ -46,8 +46,6 @@ pub mod smbios;
 pub mod virtio_pci_blk;
 pub mod virtio_pci_gpu;
 pub mod virtio_pci_net;
-/// The guest memory type used throughout the device models.
-pub type GuestMem = GuestMemoryMmap;
 
 pub mod agent_reverse;
 pub mod bus;
