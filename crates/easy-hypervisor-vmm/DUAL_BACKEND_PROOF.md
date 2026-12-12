@@ -87,3 +87,29 @@ exit then its CR0 reads 0x11 (PG cleared) and the next VM-entry fails (ie=5). Si
 and memory match KVM at entry, the remaining delta is a VMCS control/execution detail KVM sets
 implicitly (e.g. a control bit derived from KVM_SET_SREGS/REGS) or the guest executing differently due
 to that. Isolated to: what does the guest do on its first run that clears CR0.PG on easyos but not KVM.
+
+## 8. Linux bzImage now VM-ENTERS and runs (was: immediate invalid-guest-state)
+
+Root cause of the long-standing failure found with KVM's own diagnostic tracepoint. Because easyos
+itself runs under QEMU/KVM and drives VMX, the easyemu guest is an **L2 under nested VMX**, so the
+host KVM's `kvm_nested_vmenter_failed` tracepoint names the exact consistency check that rejects our
+VMCS. Enabled it (/sys/kernel/tracing/events/kvm/kvm_nested_vmenter_failed) and fixed the two causes
+one at a time:
+
+1. `!nested_guest_cr0_valid(vcpu, vmcs12->guest_cr0)`
+   A leftover loop-top experiment in easyos-server rewrote GUEST_CR0 to 0xe0000011 (CD|NW) on the
+   first entry. Under VMX, CR0_FIXED1 forbids CR0.CD (bit30) / NW (bit29), so L0 rejected it.
+   Removed the re-assert; setup now writes CR0 = (0x80000021 | CR0_FIXED0) & CR0_FIXED1.
+
+2. `!nested_guest_cr4_valid(vcpu, vmcs12->guest_cr4)`
+   L0's CR4_FIXED0 = X86_CR4_VMXE, so the VMCS guest-CR4 field MUST contain VMXE (bit13). We had
+   masked it out to "match KVM's 0x20". Restored VMXE (guest still cannot see it: host-owned via
+   CTL_CR4_MASK = 1<<13).
+
+After both fixes the tracepoint reports **no failed check**, and the guest actually executes: the
+exit log shows reason 52 (preemption timer) followed by reason 2 (triple fault) at RIP 0x255f270,
+CR0=0x21 (the decompressor's own 32-bit CR0). Before this change VM-entry failed instantly with
+reason 0x80000021 / ie=5 and the guest never ran a single instruction.
+
+So the KVM-entry ground truth (§7) plus VMX fixed-bit rules got VM-entry correct; the remaining work
+is the decompressor's triple fault (guest-side paging/EPT as the bzImage decompressor comes up).
