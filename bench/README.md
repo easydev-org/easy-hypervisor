@@ -166,6 +166,39 @@ So the 8-vCPU end-to-end wall being ≈45 ms higher is the cost of ehyp driving 
 **in parallel** (higher CPU density, faster guest boot) on a fixed 8-CPU cgroup quota, where qemu
 serializes it and lets its vCPUs idle. It is a deliberate parallel-boot strategy, not a defect.
 
+#### AP CPU isolated: no pre-SIPI spin; sustained compute is at parity
+
+To rule out "APs burning CPU in an idle/pre-SIPI loop", each vCPU's `run()` was instrumented
+(per-vCPU call count, EAGAIN/NotReady count, thread CPU), dumped at BENCHREADY for the 8-vCPU boot:
+
+| vCPU | run() calls | NotReady(EAGAIN) | run() CPU | µs/exit |
+|-----:|------------:|-----------------:|----------:|--------:|
+| s0 (BSP) | 22,644 | 0 | 417 ms | 18.4 |
+| s3 | 11,954 | 1 | 139 ms | 11.6 |
+| s2 | 823 | 1 | 84 ms | 102 |
+| s6 | 119 | 1 | 63 ms | 529 |
+| s7 | 56 | 1 | 72 ms | 1286 |
+| s1,s4,s5 | 1 | 1 | **0 ms** | — |
+
+Total `run()` calls = **35,599** = the 35,597 KVM exits (exact match); total `run()` CPU = **775 ms**
+of the ~1.06 s process CPU (the rest is VM setup + post-boot; not per-exit). **Every AP has exactly
+one EAGAIN then sleeps — there is NO pre-SIPI spin** (three APs did literally 0 ms). Post-SIPI the
+busy APs run at normal 12–18 µs/exit (s3); the few-call high-µs ones (s6/s7) are parked APs that a
+long single KVM_RUN dwell wakes rarely — normal, not spin. So the 2× CPU is **real, exit-attributed
+guest execution** across BSP + APs, not idle-loop waste.
+
+And on a **sustained CPU-bound multi-vCPU workload** (ncpu workers × 4 M iterations, guest-internal
+time from BENCHREADY to CPUALL, 3 runs) ehyp is at **parity with qemu**, not behind:
+
+| vCPUs | ehyp compute | qemu compute |
+|---:|---:|---:|
+| 4 | 6.26 s | 6.24 s |
+| 8 | 6.6 s | 6.6 s |
+
+So the extra boot CPU buys faster guest boot (160 vs 172 ms guest-internal) with **no sustained-work
+penalty** — the boot delta is a transient of parallelising SMP init, gone once the guest is running
+real per-CPU work.
+
 ### I/O-contention stress — corrected finding
 
 Two different floods were run. They look similar but behave very differently, and the first one was
