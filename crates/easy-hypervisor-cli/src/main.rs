@@ -12,6 +12,7 @@ use easy_hypervisor_config::MachineConfig;
 mod daemon;
 mod png;
 mod input_map;
+mod agent_service;
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -354,6 +355,8 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
     let mut config_path: Option<String> = None;
     let mut sock_path: Option<String> = None;
     let mut max_restarts: u32 = 5;
+    let mut agent_listen: Option<String> = None;
+    let mut agent_token = String::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -362,6 +365,13 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
                     Some(it.next().ok_or_else(|| anyhow::anyhow!("--config needs a value"))?)
             }
             "--sock" => sock_path = Some(it.next().ok_or_else(|| anyhow::anyhow!("--sock needs a value"))?),
+            // Passed straight to the VM child: the child (data plane) owns the agent channel.
+            "--agent-listen" => {
+                agent_listen = Some(it.next().ok_or_else(|| anyhow::anyhow!("--agent-listen needs a value"))?)
+            }
+            "--agent-token" => {
+                agent_token = it.next().ok_or_else(|| anyhow::anyhow!("--agent-token needs a value"))?
+            }
             "--max-restarts" => {
                 max_restarts = it
                     .next()
@@ -406,11 +416,15 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
     // Bind before the supervision loop so early clients don't race the socket creation.
     let listener = std::os::unix::net::UnixListener::bind(&sock)
         .map_err(|e| anyhow::anyhow!("bind control socket {sock}: {e}"))?;
-    tracing::info!(sock = %sock, "supervise: control socket listening (JSON: state|stop|restart)");
+    tracing::info!(sock = %sock, "supervise: control socket listening (JSON: state|stop|restart|agent)");
+
+    // The VM child's data-plane agent socket (same work_dir) that `agent` requests are relayed to.
+    let agent_sock = format!("{}/agent.sock", cfg.work_dir.trim_end_matches('/'));
 
     // Control-socket thread: accept connections, parse a one-line JSON command, act on shared state.
     {
         let state = state.clone();
+        let agent_sock = agent_sock.clone();
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // stash the stop flag globally-ish by cloning into the loop via the same Arc below
         std::thread::spawn(move || {
@@ -428,8 +442,10 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
                     };
                     let _ = BufReader::new(reader).read_line(&mut line);
                 }
-                let cmd = serde_json::from_str::<serde_json::Value>(line.trim())
-                    .ok()
+                let parsed = serde_json::from_str::<serde_json::Value>(line.trim()).ok();
+                let last_req = parsed.clone().unwrap_or(serde_json::Value::Null);
+                let cmd = parsed
+                    .as_ref()
                     .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(|s| s.to_string()))
                     .unwrap_or_default();
                 let reply = match cmd.as_str() {
@@ -459,6 +475,20 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
                         request_stop_all();
                         "{\"ok\":true,\"action\":\"stop\"}\n".to_string()
                     }
+                    "agent" => {
+                        // Relay the agent request to the VM child's DATA-PLANE agent socket. The
+                        // leader never touches the guest session directly. The request line is the
+                        // same JSON we parsed; forward it verbatim (it already carries op/sh/argv).
+                        match crate::agent_service::request_via_socket(&agent_sock, &serde_json::json!({
+                            "op": last_req.get("op").cloned().unwrap_or(serde_json::Value::Null),
+                            "sh": last_req.get("sh").cloned().unwrap_or(serde_json::Value::Null),
+                            "argv": last_req.get("argv").cloned().unwrap_or(serde_json::Value::Null),
+                            "timeout_sec": last_req.get("timeout_sec").cloned().unwrap_or(serde_json::Value::Null),
+                        })) {
+                            Ok(r) => format!("{}\n", r),
+                            Err(e) => format!("{{\"ok\":false,\"error\":{}}}\n", crate::agent_service::json_str_pub(&e)),
+                        }
+                    }
                     other => format!("{{\"ok\":false,\"error\":\"unknown command {}\"}}\n", other),
                 };
                 let _ = s.write_all(reply.as_bytes());
@@ -478,7 +508,16 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
             let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
             if g.phase == "stopped" { drop(g); std::thread::sleep(std::time::Duration::from_millis(100)); continue; }
         }
-        let mut child = match std::process::Command::new(&exe).arg("run").arg("--config").arg(&path).spawn() {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("run").arg("--config").arg(&path);
+        // The VM child (data plane) owns the agent channel: hand it the guest-facing listen address.
+        if let Some(al) = &agent_listen {
+            cmd.arg("--agent-listen").arg(al);
+            if !agent_token.is_empty() {
+                cmd.arg("--agent-token").arg(&agent_token);
+            }
+        }
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => { tracing::error!(err=%e, "supervise: spawn VM child failed; retrying"); std::thread::sleep(std::time::Duration::from_millis(500)); continue; }
         };
@@ -555,11 +594,21 @@ fn request_stop_all() {
 fn run(args: Vec<String>) -> anyhow::Result<()> {
     let mut config_path: Option<String> = None;
     let mut no_boot = false;
+    let mut agent_listen: Option<String> = None;
+    let mut agent_token = String::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config_path = it.next(),
             "--no-boot" => no_boot = true,
+            // DATA-PLANE agent channel: the VM child (this process) owns the guest-facing TCP
+            // listener and the live session, and serves the leader over <work_dir>/agent.sock.
+            "--agent-listen" => {
+                agent_listen = Some(it.next().ok_or_else(|| anyhow::anyhow!("--agent-listen needs a value"))?)
+            }
+            "--agent-token" => {
+                agent_token = it.next().ok_or_else(|| anyhow::anyhow!("--agent-token needs a value"))?
+            }
             other => anyhow::bail!("unknown flag {other:?}"),
         }
     }
@@ -599,6 +648,25 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             std::thread::sleep(std::time::Duration::from_secs(3600));
         }
     }
+    // DATA-PLANE agent: this VM child owns the guest-facing reverse-agent TCP listener + live session
+    // and serves the leader over <work_dir>/agent.sock (see agent_service). Started before the run
+    // loop so the guest's agent can dial out the moment it boots.
+    let _agent_service = if let Some(addr) = &agent_listen {
+        let sock_path = format!("{}/agent.sock", config.work_dir.trim_end_matches('/'));
+        match crate::agent_service::AgentService::start(addr, agent_token.clone(), sock_path.clone()) {
+            Ok(svc) => {
+                tracing::info!(listen = %svc.listen_addr, sock = %svc.sock_path,
+                    "agent channel (data plane): guest dials out here; leader talks over agent.sock");
+                Some(svc)
+            }
+            Err(e) => {
+                tracing::warn!(err = %e, "agent channel bind failed; continuing without it");
+                None
+            }
+        }
+    } else {
+        None
+    };
     if let Some(disp) = &config.display {
         match vm.display_fb() {
             Some(fb) => match easy_hypervisor_vmm::vnc::spawn_with_input(&disp.vnc, fb, vm.input_queue()) {
