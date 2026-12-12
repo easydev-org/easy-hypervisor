@@ -309,11 +309,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // through interrupt-window exiting (like the LAPIC tick) rather than a raw 0x4016 write,
             // because a raw external-interrupt injection isn't reliably delivered to the guest here.
             if unsafe { (*blk).irq_pending() } {
+                // Level-triggered, but re-raise periodically while the line stays asserted: a driver may
+                // drain the used ring without writing InterruptACK (0x64), leaving irq_pending() true.
+                // Re-pulsing every few exits guarantees each batch of completions gets an interrupt so
+                // the block layer keeps issuing the next read (needed to mount ext4 sector-by-sector).
                 const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
                 let vec = unsafe { core::ptr::read_volatile((region_va + VEC10_SCRATCH) as *const u32) } as u64;
-                if vec >= 0x20 && vec < 0xff {
-                    virtio_pending = true;
-                    virtio_vec = vec;
+                if vec >= 0x20 && vec < 0xff && !virtio_pending {
+                    virtio_pending = true; virtio_vec = vec;
                 }
             }
         }
@@ -438,7 +441,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let vec = if virtio_pending {
                 let v = virtio_vec;
                 virtio_pending = false;
-                unsafe { (*blk).ack_interrupt(); }
+                // Level-triggered: leave InterruptStatus=1 until the guest writes InterruptACK (0x64).
                 v
             } else {
                 let lvt_vec = (unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) } & 0xff) as u64;
