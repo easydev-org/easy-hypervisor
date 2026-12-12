@@ -25,6 +25,45 @@ pub struct AgentService {
 }
 
 impl AgentService {
+    /// Serve the leader-facing unix socket around an ALREADY-bound `AgentListener` (e.g. the one the
+    /// in-process `serve` daemon owns). Used to expose the SAME data-plane `agent.sock` interface
+    /// whether the VM runs in-process (`serve`) or in a child (`supervise`), so clients are identical.
+    pub fn serve_socket(listener: Arc<AgentListener>, sock_path: String) -> std::io::Result<()> {
+        let listen_addr = listener.local_addr();
+        let _ = std::fs::remove_file(&sock_path);
+        if let Some(d) = std::path::Path::new(&sock_path).parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let unix = std::os::unix::net::UnixListener::bind(&sock_path)?;
+        let sock_for_thread = sock_path.clone();
+        std::thread::Builder::new()
+            .name("agent-rpc".into())
+            .spawn(move || {
+                for conn in unix.incoming() {
+                    let mut s = match conn {
+                        Ok(s) => s,
+                        Err(_) => continue,
+                    };
+                    let mut line = String::new();
+                    {
+                        let rd = match s.try_clone() {
+                            Ok(c) => c,
+                            Err(_) => continue,
+                        };
+                        if BufReader::new(rd).read_line(&mut line).is_err() {
+                            continue;
+                        }
+                    }
+                    let reply = handle_request(&listener, line.trim());
+                    let _ = s.write_all(reply.as_bytes());
+                }
+                let _ = std::fs::remove_file(&sock_for_thread);
+            })?;
+        tracing::info!(listen = %listen_addr, sock = %sock_path,
+            "agent channel (data plane interface) served over unix socket");
+        Ok(())
+    }
+
     /// Bind the guest-facing TCP listener AND the leader-facing unix socket. Spawns the accept loop
     /// (already inside `AgentListener::bind`) and the unix-socket RPC loop. Returns the handles.
     pub fn start(

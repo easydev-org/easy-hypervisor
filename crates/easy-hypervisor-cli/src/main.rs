@@ -124,6 +124,14 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             None
         }
     };
+    // Expose the guest session over the SAME data-plane unix-socket interface the child (`run`) uses
+    // under `supervise`, so clients see one uniform `agent.sock` regardless of in-process vs child VM.
+    if let (Some(l), Some(c)) = (&agent_listener, &config) {
+        let sock = format!("{}/agent.sock", c.work_dir.trim_end_matches('/'));
+        if let Err(e) = crate::agent_service::AgentService::serve_socket(l.clone(), sock) {
+            tracing::warn!(err = %e, "serve: agent.sock exposure failed (in-process agent still works)");
+        }
+    }
     easy_hypervisor_vmm::install_signal_handlers();
     if let Some(config) = &config {
         if config.machine != easy_hypervisor_config::MachineKind::Microvm
