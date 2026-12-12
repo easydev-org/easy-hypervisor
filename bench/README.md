@@ -167,43 +167,37 @@ regressed the 4-vCPU case.
 The earlier "≥4 vCPUs → 30× collapse / livelock" claim was wrong and is retracted: it was the guest
 tty path, not ehyp.
 
-#### Is the remaining gap the KVM_RUN floor? Directly measured — NO, ehyp takes more exits
+#### The serial gap was an EMPTY DSDT (fixed) — not a KVM_RUN floor
 
-Initial per-VMM timing (instrumented `KvmVcpu::run`) showed ehyp wall linear in its KVM-exit count
-(R=500: 95,166 exits/306 ms; R=2000: 366,661/1148 ms ≈ 3.2 µs/exit). To settle whether qemu pays the
-same exit count, qemu's exit count was measured **directly** with its own `kvm_run_exit` tracepoint
-(`-trace kvm_run_exit,file=...`), on the **identical** guest:
+First retraction: the original "same exit count, so it's the KVM_RUN floor" claim was inferred, not
+measured for qemu. Measuring qemu's exits directly with its `kvm_run_exit` tracepoint (using the
+**log backend** `-D file`, which — unlike the default `,file=` simple backend — does not drop records
+under burst; the simple backend undercounted ~40% on the fast run) on the identical `/dev/kmsg` flood
+gave, at the marginal rate (fast minus slow flood, removing fixed boot exits):
 
-| | chars written | total KVM exits | exits/char | LSR (0x3fd) reads | THR (0x3f8) writes |
-|---|---:|---:|---:|---:|---:|
-| **qemu** | 128,034 | **222,761** | **1.74** | ~111 K | ~111 K |
-| **ehyp** | 128,034 | **366,661** | **2.86** | **180,990** | **178,736** |
+| | marginal KVM exits/byte | guest 8250 probe |
+|---|---:|---|
+| qemu | **1.135** | `00:00: ttyS0 I/O:0x3f8 (irq = 49)` — ACPI/platform port, `fifosize=16` |
+| ehyp (before) | **2.049** | `serial8250: ttyS0 I/O:0x3f8 (irq = 4)` — legacy ISA port, `fifosize=1` |
 
-**The earlier "same exit count, so it's the KVM_RUN floor" conclusion was wrong and is retracted.**
-Same guest, same 128,034 bytes, but ehyp takes **1.65× more KVM exits**. The port histogram shows why:
-ehyp generates **~1 LSR read + 1 THR write per character (≈2 exits/char)** — it does *not* use the
-16550 FIFO path the Linux console driver uses for bulk TX — whereas qemu's guest runs the
-`serial8250_console_fifo_write` path (~1 LSR poll per ~16 bytes), giving ~1.74 exits/char. The excess
-is therefore **real, ehyp-side behaviour, and reducible**: the guest must take the
-`serial8250_console_fifo_write` path (write a burst per one LSR poll) instead of per-char polling.
+ehyp genuinely emitted ~1 LSR read + 1 THR write per character (2 exits/byte) while qemu's guest used
+`serial8250_console_fifo_write` (~1 poll per burst). **Root cause: ehyp's DSDT was empty.** The DSDT
+body (COM1 PNP0501, power button, GED, `_S5`) was gated on `ecam.is_some() || !mmio.is_empty()`; for a
+**serial-only microvm (no PCI, no virtio-mmio)** both were false → a **36-byte header-only DSDT** with
+**no ACPI devices at all** (verified: guest `/sys/bus/acpi/devices/` empty; with `8250.nr_uarts=0` the
+guest produced **zero** serial output, proving it was using only the kernel's legacy ISA table entry).
 
-**Root cause, pinned from the guest boot log:**
+**Fix (commit):** emit the DSDT body whenever ACPI is built (drop the ecam/mmio gate). The guest now
+binds the platform port:
 
-| | guest 8250 probe line | port path |
-|---|---|---|
-| qemu | `00:00: ttyS0 I/O:0x3f8 (irq = 49)` | **ACPI/platform-probed** → `serial8250_config_port` → `fifosize=16` → FIFO console write |
-| ehyp | `serial8250: ttyS0 I/O:0x3f8 (irq = 4)` | **legacy ISA fallback** → `fifosize=1` → per-char `serial8250_console_putchar` |
+| | wall (R=2000 flood) | KVM exits | probe line |
+|---|---:|---:|---|
+| ehyp before | 1513 ms | 366,661 | `serial8250: ttyS0 ... irq = 4` |
+| **ehyp after** | **~1090 ms** | **218,240** | **`00:00: ttyS0 ... irq = 25`** (platform, FIFO) |
+| qemu | 926 ms | 222,758 | `00:00: ttyS0 ... irq = 49` |
 
-Both detect a 16550A, and ehyp's IIR read returns the FIFO bits (0xC1/0xC2, verified), but the guest
-still uses the legacy ISA port (`serial8250:` prefix, `irq = 4`) rather than the ACPI platform device
-(`00:00:`, `irq = 49` as qemu's DSDT gives COM1 a high GSI). The platform-probe path is what runs the
-FIFO autoconfig and sets `fifosize=16`. So the fix is a **firmware/ACPI change** on ehyp: present
-COM1 as a platform device whose `_CRS` IRQ is a non-ISA/virtual GSI (qemu uses 49), with the UART IRQ
-routed to that GSI (MADT interrupt-source-override / IOAPIC2), so Linux's `serial8250_acpi` probes it
-and enables the FIFO console write. That touches ACPI `_CRS` + MADT ISO + IRQ routing together and
-must be validated against all 7 OSes (a wrong ISO hangs every guest's serial), so it is a **larger
-firmware change, not implemented in this step** — this note records the exact cause and target so it
-can be done safely next.
+That is **-28% wall and -40% KVM exits**, and ehyp's exit count now matches qemu's. The remaining wall
+difference (≈1090 vs 926 ms) is per-`KVM_RUN` cost at equal exit count.
 
 ## Snapshot restore (memory snapshot → guest live again)
 

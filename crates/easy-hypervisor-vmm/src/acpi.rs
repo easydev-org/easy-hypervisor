@@ -262,9 +262,16 @@ pub fn build_with_pci(
         madt_tbl[9] = (!sum).wrapping_add(1);
     }
 
-    // ---- DSDT: the PCI host bridge + one Device per virtio-mmio ----
+    // ---- DSDT: the PCI host bridge + one Device per virtio-mmio + the always-present devices ----
+    // This whole builder is only called when the caller wants ACPI, so the DSDT must always carry its
+    // mandatory device set (COM1, power button, GED, S5), even for a machine with no PCI bus and no
+    // virtio-mmio devices (e.g. the serial-only microvm used for cold-start/console benchmarks).
+    // MEASURED BUG: gating the body on `ecam.is_some() || !mmio.is_empty()` emitted a 36-byte EMPTY
+    // DSDT (header only) for a serial-only microvm, so the guest saw NO ACPI devices and fell back to
+    // the legacy ISA ttyS0 (0x3f8/IRQ4, fifosize=1, per-char console, ~2 KVM exits/byte) instead of
+    // binding our PNP0501 platform port (fifosize=16, serial8250_console_fifo_write, ~1.1 exits/byte).
     let mut dsdt_body = Vec::new();
-    if ecam.is_some() || !mmio.is_empty() {
+    {
         // Devices live under \_SB so the OS/firmware PnP enumerates them.
         let mut inner = Vec::new();
         // A PCI host bridge (\_SB.PCI0, PNP0A03) so the guest creates a PCI root bus and its firmware
