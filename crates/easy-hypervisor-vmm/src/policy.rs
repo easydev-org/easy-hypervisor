@@ -49,6 +49,10 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         c &= !(1 << 26); // XSAVE
         c &= !(1 << 27); // OSXSAVE
         c &= !(1 << 28); // AVX
+        // TSC_DEADLINE (ECX[24]): clear it so Linux uses the LAPIC periodic timer we model. If the
+        // guest sees TSC-deadline it programs MSR 0x6E0 and never arms the LAPIC timer (LVT INIT=0),
+        // so no tick fires and the idle task never reschedules into /init (observed hang after [vda]).
+        c &= !(1 << 24);
         if pvh {
             b = (b & 0x0000_ffff) | (1 << 16); // logical processor count -> 1 for the fast path
         }
