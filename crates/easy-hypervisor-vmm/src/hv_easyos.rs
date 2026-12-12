@@ -749,7 +749,7 @@ impl EasyosVcpu {
         let exit_msr = self.sys.capmsr(s, 0x48F);
         let entry_msr = self.sys.capmsr(s, 0x490);
         let sec_msr = self.sys.capmsr(s, 0x48B);
-        let pri = ctl((1 << 31) | (1 << 7) | (1 << 8), pri_msr); // +USE_IO_BITMAPS so FreeBSD's COM1 outb/inb reaches the UART model (else console init spins on a dead UART forever with no VM-exit).
+        let pri = ctl((1 << 31) | (1 << 7) | (1 << 8) | (1 << 28), pri_msr); // +USE_IO_BITMAPS +USE_MSR_BITMAPS (trap EFER/GS/STAR etc. into VMCS guest state; native host WRMSR otherwise leaves them stale and FreeBSD's 64-bit entry faults)
         let sec = ctl((1 << 1) | (1 << 7), sec_msr); // EPT + unrestricted guest (32-bit prot, PG=0)
         // PVH: preemption timer OFF (it livelocks the 32->64-bit stub at 0x93b013).
         let pin = ctl(0, pin_msr);
