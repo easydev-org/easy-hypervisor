@@ -390,9 +390,11 @@ redirection-table writes; the run loop injects it on blk.irq_pending(). Verified
 GSI10 -> vector 0x20. But the kernel still spins at 0xffffffff827459b5 (blk_mq poll: mov rax,[rbx];
 test al,0x10; pause; call need_resched) waiting for the partition-table read to complete.
 
-Likely cause: vector 0x20 collides with the LAPIC timer vector (our LAPIC model injects the timer LVT
-vector, and the early timer IRQ is 0x20). Injecting 0x20 delivers to the guest's timer ISR, not the
-virtio handler, so blk completion never runs. On real hardware the IOAPIC GSI gets a dynamically
-allocated vector distinct from the timer. Next: make the guest allocate a distinct virtio vector (proper
-MADT/IOAPIC + no vector collision), or deliver the virtio completion another way (e.g. ensure the used
-ring idx is what blk-mq polls). This is the last step for /dev/vda partition read -> mount -> userspace.
+Correction: the LAPIC timer vector is 0xEC (not 0x20), so GSI10->0x20 does NOT collide with the timer.
+Instrumentation shows service() is invoked exactly once during boot (one QUEUE_NOTIFY) and drains 1
+request (used ring written, interrupt_status set), yet the kernel never advances past the blk_mq poll at
+0xffffffff827459b5 (test al,0x10 on [rbx]; pause; need_resched). So the request submitted after [vda]
+(partition-table read) is either not reaching a second NOTIFY, or the completion flag blk_mq polls
+([rbx] bit 0x10) is not the used-ring idx we update. Next: determine whether the guest submits the
+partition read at all (second NOTIFY) and what [rbx]&0x10 tracks (request state vs used idx), then make
+the completion visible (correct used-ring publication / blk_mq poll callback). Last step to mount.
