@@ -594,6 +594,102 @@ impl EasyosVcpu {
         Ok(())
     }
 
+    /// Program the VMCS to enter a Linux **bzImage** 64-bit kernel, replicating easyemu/Firecracker
+    /// `setup_long_mode`: build identity page tables [0,1GiB) with 2 MiB pages in guest RAM, a boot
+    /// GDT/IDT, then CR0=PE|PG, CR4=PAE, EFER=LME|LMA, 64-bit flat CS/DS/TR, RIP=`rip`
+    /// (0x100200 = KERNEL_LOAD_ADDR+0x200), RSP/RBP=boot stack, RSI=zero_page(0x7000).
+    pub fn setup_vmcs_linux(&mut self, rip: u64) -> Result<(), HvError> {
+        use vmcs::*;
+        let s = self.slot;
+        let va = self.region_va;
+        let wr = |gpa: u64, val: u64| unsafe {
+            core::ptr::write_volatile((va + gpa) as *mut u64, val);
+        };
+        const PML4: u64 = 0x9000;
+        const PDPTE: u64 = 0xA000;
+        const PDE: u64 = 0xB000;
+        const GDT: u64 = 0x500;
+        const IDT: u64 = 0x520;
+        const BOOT_STACK: u64 = 0x8FF0;
+        const ZERO_PAGE: u64 = 0x7000;
+        wr(PML4, PDPTE | 0x03);
+        wr(PDPTE, PDE | 0x03);
+        for i in 0..512u64 {
+            wr(PDE + i * 8, (i << 21) | 0x83);
+        }
+        let gdt_entry = |flags: u16, base: u32, limit: u32| -> u64 {
+            (limit as u64 & 0xffff)
+                | ((base as u64 & 0xffffff) << 16)
+                | ((flags as u64 & 0xf0ff) << 40)
+                | ((base as u64 & 0xff000000) << 32)
+                | (((limit as u64) >> 16 & 0xf) << 48)
+                | (((base as u64) >> 24 & 0xff) << 56)
+        };
+        wr(GDT, gdt_entry(0, 0, 0));
+        wr(GDT + 8, gdt_entry(0xa09b, 0, 0xfffff));
+        wr(GDT + 16, gdt_entry(0xc093, 0, 0xfffff));
+        wr(GDT + 24, gdt_entry(0x808b, 0, 0xfffff));
+        wr(IDT, 0);
+
+        let ctl = |desired: u32, msr: u64| -> u32 { (desired | msr as u32) & (msr >> 32) as u32 };
+        let pin = ctl(1 << 6, self.sys.capmsr(s, 0x48D));
+        let pri = ctl((1 << 31) | (1 << 7), self.sys.capmsr(s, 0x48E));
+        let sec = ctl((1 << 1) | (1 << 7), self.sys.capmsr(s, 0x48B));
+        let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), self.sys.capmsr(s, 0x48F));
+        let ent = ctl((1 << 9) | (1 << 15), self.sys.capmsr(s, 0x490));
+        self.sys.vmwrite(s, CTL_PIN, pin as u64);
+        self.sys.vmwrite(s, 0x482E, 0x4000);
+        self.sys.vmwrite(s, CTL_PRIMARY, pri as u64);
+        self.sys.vmwrite(s, CTL_SECONDARY, sec as u64);
+        self.sys.vmwrite(s, CTL_EXIT, exi as u64);
+        self.sys.vmwrite(s, CTL_ENTRY, ent as u64);
+        let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
+        self.sys.vmwrite(s, CTL_EPTP, eptp);
+        self.sys.vmwrite(s, 0x4004, 0);
+        for f in [GUEST_CS_LIMIT, GUEST_DS_LIMIT, GUEST_ES_LIMIT, GUEST_SS_LIMIT, GUEST_FS_LIMIT, GUEST_GS_LIMIT] {
+            self.sys.vmwrite(s, f, 0xFFFF_FFFF);
+        }
+        self.sys.vmwrite(s, GUEST_TR_LIMIT, 0x67);
+        self.sys.vmwrite(s, GUEST_CS_AR, 0xA09B);
+        for f in [GUEST_DS_AR, GUEST_ES_AR, GUEST_SS_AR, GUEST_FS_AR, GUEST_GS_AR] {
+            self.sys.vmwrite(s, f, 0xC093);
+        }
+        self.sys.vmwrite(s, GUEST_TR_AR, 0x8B);
+        self.sys.vmwrite(s, 0x4820, 0x0001_0002);
+        self.sys.vmwrite(s, GUEST_CS_SEL, 0x8);
+        for f in [GUEST_DS_SEL, GUEST_ES_SEL, GUEST_SS_SEL, GUEST_FS_SEL, GUEST_GS_SEL] {
+            self.sys.vmwrite(s, f, 0x10);
+        }
+        self.sys.vmwrite(s, GUEST_TR_SEL, 0x18);
+        for f in [0x6814u32, GUEST_CS_BASE, GUEST_DS_BASE, 0x6806, 0x680a, 0x680e, 0x6810, 0x6812, 0x080c] {
+            self.sys.vmwrite(s, f, 0);
+        }
+        self.sys.vmwrite(s, 0x480C, 0xFFFF);
+        self.sys.vmwrite(s, 0x2800, 0xFFFF_FFFF_FFFF_FFFF);
+        self.sys.vmwrite(s, GUEST_CR0, 0x8000_0021);
+        self.sys.vmwrite(s, CTL_CR0_MASK, 0);
+        self.sys.vmwrite(s, CTL_CR0_SHADOW, 0);
+        self.sys.vmwrite(s, GUEST_CR4, (1 << 5) | (1 << 13));
+        self.sys.vmwrite(s, CTL_CR4_MASK, 1 << 13);
+        self.sys.vmwrite(s, 0x6006, 0);
+        self.sys.vmwrite(s, GUEST_CR3, PML4);
+        self.sys.vmwrite(s, GUEST_EFER, (1 << 8) | (1 << 10));
+        self.sys.vmwrite(s, 0x2804, 0x0007_0406_0007_0406);
+        self.sys.vmwrite(s, GUEST_RFLAGS, 0x2);
+        self.sys.vmwrite(s, 0x681A, 0x400);
+        self.sys.vmwrite(s, GUEST_INTR, 0);
+        self.sys.vmwrite(s, GUEST_ACTIVITY, 0);
+        self.sys.vmwrite(s, 0x6816, GDT);
+        self.sys.vmwrite(s, 0x4810, (4 * 8 - 1) as u64);
+        self.sys.vmwrite(s, 0x6818, IDT);
+        self.sys.vmwrite(s, 0x4812, 7);
+        self.sys.vmwrite(s, GUEST_RIP, rip);
+        self.sys.vmwrite(s, GUEST_RSP, BOOT_STACK);
+        self.sys.setgpr(s, 5, BOOT_STACK); // RBP
+        self.sys.setgpr(s, 6, ZERO_PAGE); // RSI
+        Ok(())
+    }
+
     /// Program the VMCS for a **32-bit PVH/ELF guest** (FreeBSD/NetBSD, Linux vmlinux). The kernel
     /// stages: region+0x1000 = ELF entry (32-bit), region+0x1008 = 1 (mode byte), region+0x1010 =
     /// start_info (hvm_start_info GPA). This mirrors vmm_rs: CR0 = PE|ET|NE (no paging), CR4 = VMXE
