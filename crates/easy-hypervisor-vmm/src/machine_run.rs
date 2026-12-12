@@ -668,7 +668,6 @@ impl MicroVm {
                     snapshot::service(v.vcpu_fd());
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
                 // NOTE: drive_irq_lines runs once per exit in the dispatch closure below (right after
                 // servicing the exit). It used to ALSO run here at the top of the loop — double the
                 // per-exit IRQ-drive cost (locks + io_uring reap + PCI MSI scan) for no benefit, since

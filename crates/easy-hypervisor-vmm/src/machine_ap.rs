@@ -217,8 +217,7 @@ impl MicroVm {
                         |_v| crate::vp::Dispatch::Continue,
                         || {},
                         |_ex| {
-                            LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
-                        },
+                                    },
                         move |ex| {
                             // One lock for exit service + IRQ drive (same `Devices`).
                             let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());

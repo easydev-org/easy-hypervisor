@@ -208,7 +208,6 @@ static BSP_TIMER_VEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 /// vCPU thread ids for the stall watchdog (diagnostic).
 static AP_TIDS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 /// Millisecond timestamp of the last vCPU exit, for the stall watchdog (diagnostic).
-static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Set by the BSP just before it first enters the guest (KVM_RUN). AP threads wait for it so they do
 /// not hammer KVM_RUN during the BSP's guest setup, which was one source of an early-boot race.
 static BSP_ENTERED_GUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -220,12 +219,6 @@ pub enum ExitAction {
     Stop,
 }
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 /// Read a DIAGNOSTIC env switch. These are escape hatches used only while debugging a specific guest
 /// on a specific host (e.g. EASYEMU_NO_X2APIC, EASYEMU_NO_TSD) to A/B one hypothesis at a time. They
