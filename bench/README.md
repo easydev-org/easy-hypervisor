@@ -95,13 +95,13 @@ change re-verified with the 7-OS sweep (all disks md5 unchanged, all guests CONN
 
 | vCPUs | ehyp | qemu | firecracker |
 |------:|-----:|-----:|------------:|
-| 1 | **351** | 414 | 329 |
-| 2 | **322** | 403 | 308 |
-| 4 | 355 | 376 | 294 |
-| 8 | **434** | 388 | 298 |
+| 1 | **350** | 416 | 333 |
+| 2 | **329** | 399 | 308 |
+| 4 | 362 | 383 | 292 |
+| 8 | **435** | 393 | 300 |
 
-(median of 6, measured with the final parallel-AP build.) ehyp is **faster than qemu at 1–2 vCPUs**
-and level at 4; it **trails qemu at 8 vCPU** (434 vs 388)
+(median of 6, measured with the DSDT-fix build.) ehyp is **faster than qemu at 1–2 vCPUs**
+and level at 4; it **trails qemu at 8 vCPU** (435 vs 393)
 — the remaining scaling gap. (Earlier this table read 422/360/434/467 for ehyp; the per-exit fixes
 brought 1-vCPU to 352 and 4-vCPU to 356.) Firecracker stays ahead across the board (its 8-vCPU
 cold-start ≈ 1-vCPU — near-zero per-vCPU bring-up cost).
