@@ -300,3 +300,25 @@ LAPIC/IOAPIC are likewise scratch-mapped (fine for them), but virtio-mmio MUST f
 Next step: unmaps 0xF0000000 (virtio) from the EPT (leave it not-present) so reads/writes cause EPT
 violations -> reason 48 -> service_mmio serves the VirtioBlkMmio registers/queue; keep LAPIC/IOAPIC
 scratch-mapped. Then the kernel finds /dev/vda and runs the initramfs /init which mounts the ext4 rootfs.
+
+## 17. virtio-mmio magic works (EPT-unmap); blockers now IOAPIC GSI range + virtio IRQ
+
+With ept::build leaving 0xF0000000 not-present (commit ff838e1), guest virtio-mmio accesses now trap to
+service_mmio and the magic/version reads succeed. The Linux boot now reaches:
+    virtio-mmio: Registering device virtio-mmio.0 at 0xf0000000-0xf0000fff, IRQ 10.
+    virtio-mmio virtio-mmio.0: error -EBUSY: can't request region for resource [mem 0xf0000000-...]
+    virtio_blk virtio0: 1/0/0 default/read/poll queues      <-- blk driver set up its queue!
+    virtio-mmio LNRO0005:00: error -EINVAL: IRQ index 0 not found
+    virtio_blk virtio0: probe with driver virtio_blk failed with error -22
+
+So magic/version/queue all work; the blocker is now IRQ routing. Root cause: the IOAPIC MMIO page
+(0xFEC00000) is EPT-mapped to a blank scratch page, so when Linux reads the IOAPIC version register it
+gets 0 -> 0 GSI pins -> 'IOAPIC[0]: ... GSI 0-0' and 'Unable to locate IOAPIC for GSI 10'. Adding MADT
+Interrupt Source Overrides for IRQ0-15 alone made it worse ('Unable to locate IOAPIC for GSI 7..15')
+because the IOAPIC still reports 0 pins.
+
+Next step: model the IOAPIC so Linux sees 24 pins (0x17 version, IOREGSEL/IOWIN indirect registers at
+0xFEC00000/0xFEC00010), either by trapping 0xFEC00000 to a small IOAPIC model in service_mmio or by a
+scratch page that implements the select/window indirection. Then GSI 10 routes and virtio_blk /dev/vda
+probes; the DSDT also double-registers the mem region (cmdline virtio_mmio.device + ACPI LNRO0005) ->
+drop one to remove the -EBUSY.
