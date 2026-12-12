@@ -616,13 +616,14 @@ impl EasyosVcpu {
         let sec_msr = self.sys.capmsr(s, 0x48B);
         let pri = ctl((1 << 31) | (1 << 7), pri_msr); // 2nd controls + HLT exiting
         let sec = ctl((1 << 1) | (1 << 7), sec_msr); // EPT + unrestricted guest (32-bit prot, PG=0)
-        let pin = ctl(1 << 6, pin_msr); // preemption timer (drives timer/MSR progress)
+        // PVH must NOT use the preemption timer during the 32->64-bit transition: it livelocks the
+        // stub (every exit is the timer at the same RIP). vmm_rs disables it for PVH for this reason.
+        let pin = ctl(0, pin_msr);
         let exi = ctl((1 << 9) | (1 << 20) | (1 << 21), exit_msr); // 64-bit host + save/load EFER
         // IA-32e mode OFF for 32-bit protected-mode PVH (clear bit 9); keep bit 15 (ack intr on exit).
         let ent = ctl(1 << 15, entry_msr) & !(1 << 9);
 
         self.sys.vmwrite(s, CTL_PIN, pin as u64);
-        self.sys.vmwrite(s, 0x482E, 0x4000); // preempt timer value
         self.sys.vmwrite(s, CTL_PRIMARY, pri as u64);
         self.sys.vmwrite(s, CTL_SECONDARY, sec as u64);
         self.sys.vmwrite(s, CTL_EXIT, exi as u64);
