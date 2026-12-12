@@ -398,3 +398,21 @@ request (used ring written, interrupt_status set), yet the kernel never advances
 ([rbx] bit 0x10) is not the used-ring idx we update. Next: determine whether the guest submits the
 partition read at all (second NOTIFY) and what [rbx]&0x10 tracks (request state vs used idx), then make
 the completion visible (correct used-ring publication / blk_mq poll callback). Last step to mount.
+
+## 22. blk_mq spin waits on a fixed .data global (0xffffffff83a10000 bit4), not the used ring
+
+Instrumented the virtio_blk service path with blk internal state dumps + the spin site:
+- The virtio-mmio queue addresses Linux programs are correct and distinct, e.g. desc=0x6ca4000,
+  avail=0x6ca5000, used=0x6ca6000 (they vary per boot but are always distinct; an earlier run showed
+  all three equal 0x6c60000 which was a transient/再次确认 address mixup - the E1C0 dump confirms distinct).
+- service() runs on the single QUEUE_NOTIFY, drains 1 request (next_avail=1, next_used=1, qsize=256,
+  ready=1), i.e. the used ring IS published (used.idx=1).
+- The kernel still spins at 0xffffffff827459b5: `mov rax,[rbx]; test al,0x10; jne done; pause; call
+  need_resched`. Dumped live: RBX = 0xffffffff83a10000 (a fixed .data global, same every boot),
+  [rbx] = 0x80040 -> al=0x40, bit4(0x10)=0, so the loop waits for bit 4 to become 1 in that global.
+
+So the stall is NOT the virtio used ring (that is correctly published) - it's a busy-wait on a fixed
+kernel .data global at 0xffffffff83a10000 (initial 0, runtime 0x80040) for bit4. Identifying this global
+needs the symbol (kallsyms/System.map); it is likely a blk-mq/init state flag. Next: name
+0xffffffff83a10000 (with a symbol-bearing vmlinux or kallsyms in the image) to know what bit4 tracks,
+then satisfy it (or find which device/init completion sets it) so the partition read proceeds.
