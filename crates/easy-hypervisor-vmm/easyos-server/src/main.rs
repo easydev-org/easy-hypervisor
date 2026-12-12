@@ -349,6 +349,21 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             iw_on = true;
         }
 
+        if kind == GuestKind::Pvh {
+            // Watchdog: once the guest runs 64-bit kernel code (RIP > 4GiB), enable the VMX preemption
+            // timer so a no-exit spin still yields a reason-52 exit that reveals the stall RIP.
+            // (Enabling it earlier livelocks the 32-bit PVH stub at 0x93b013.)
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            if rip > 0x1_0000_0000 {
+                static mut ARMED: bool = false;
+                unsafe { if !ARMED {
+                    let pin = vcpu.sys_mut().vmread(slot, 0x4000);
+                    vcpu.sys_mut().vmwrite(slot, 0x4000, pin | (1u64 << 6));
+                    vcpu.sys_mut().vmwrite(slot, 0x482E, 0x4000);
+                    ARMED = true;
+                } }
+            }
+        }
         let raw = vcpu.sys_mut().vcpu_run(slot);
         if n < 12 { libeasyrt::log(0xDB00u64 | ((raw & 0xffff) << 16)); }
         {
@@ -417,6 +432,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         if n % 1000 == 0 { libeasyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
         if r16 == 52 {
+            if kind == GuestKind::Pvh { static mut W: u64=0; unsafe { W+=1; if W<=8 { let rp=vcpu.sys_mut().vmread(slot,0x681e); libeasyrt::log(0xE0C5u64|((rp&0xffff)<<16)); libeasyrt::log(0xE0C6u64|(((rp>>16)&0xffff)<<16)); libeasyrt::log(0xE0C7u64|(((rp>>32)&0xffff)<<16)); } } }
             // VMX preemption-timer exit. It fires regularly even after the guest switches clocksource to
             // tsc (when it stops re-arming MSR 0x6E0). Use it as the tick source: request a LAPIC tick so
             // the guest keeps getting timer interrupts (need_resched etc.). Re-arm the preemption timer so
