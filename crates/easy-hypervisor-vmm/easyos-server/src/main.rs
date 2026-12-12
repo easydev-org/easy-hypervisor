@@ -306,6 +306,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             }
         }
 
+        // Also request frequent ticks independent of the (very long) LAPIC period while the timer is
+        // armed, so the guest actually advances (each tick does little work); otherwise the period is so
+        // long the guest barely moves.
+        {
+            let lb = region_va + EptScratch::LAPIC;
+            let lvt = unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) };
+            if (lvt & 0xff) != 0 && n % 500 == 0 { want_tick = true; }
+        }
         // Interrupt-window exiting: if a LAPIC tick is pending, enable it so we VM-exit at the next
         // IF=1 / non-blocking guest point and inject the tick there (reliable delivery).
         if want_tick && !iw_on {
