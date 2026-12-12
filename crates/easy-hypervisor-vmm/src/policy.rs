@@ -155,6 +155,18 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         c = 0;
         d = 0;
     }
+    // CPUID max-leaf probing: FreeBSD (PVH) walks leaves upward from 0 until CPUID stops returning a
+    // "sane" value (max basic leaf). The host returns garbage (echoes the leaf / junk) for leaves it
+    // does not support, so without clamping the walk never terminates (observed: infinite CPUID loop
+    // at FreeBSD PVH entry, leaves 0xc8..0xdf incrementing). Real hardware returns all-zero for any
+    // leaf above the advertised max basic / extended leaf. Zero any leaf we do not explicitly model.
+    // Modelled ranges: 0x0-0x1f (basic), 0x4000_0000..0x4000_0010 (KVM), 0x8000_0000..0x8000_0008 (ext).
+    let modelled = leaf <= 0x1f
+        || (0x4000_0000..=0x4000_0010).contains(&leaf)
+        || (0x8000_0000..=0x8000_0008).contains(&leaf);
+    if !modelled {
+        a = 0; b = 0; c = 0; d = 0;
+    }
     [a, b, c, d]
 }
 
