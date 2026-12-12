@@ -35,6 +35,7 @@ pub mod hv_kvm;
 pub mod hv_regs;
 pub mod policy;
 pub mod dispatch;
+pub mod virtio_blk_dev;
 #[cfg(feature = "kvm")]
 pub mod vp;
 #[cfg(feature = "kvm")]
