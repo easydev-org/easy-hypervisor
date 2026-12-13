@@ -96,6 +96,40 @@ GET_ID).
 
 ## Next steps (need FreeBSD-internal tracing)
 
+### 2026-06 BIG BREAKTHROUGH — FreeBSD now MOUNTS root and runs /sbin/init
+
+Two real fixes landed this session (both committed, Linux unaffected):
+
+1. **LAPIC in-service register modeling** (`0799171`): FreeBSD's `lapic_handle_intr`
+   bit-scans the LAPIC ISR (MMIO 0x100..) to identify the vector; a vector whose ISR
+   bit is clear is dropped as spurious. Our EPT-mapped LAPIC scratch never set ISR, so
+   every injected virtio completion vector (0x30) was dropped → async mount bio never
+   got biodone → GEOM taste slept → root mount stalled after the disklabel probe.
+   Fix: before VM-entry-injecting a vector at the reason-7 window, set its ISR bit in
+   the scratch LAPIC. **Result:** FreeBSD mounts UFS: `Trying to mount root from
+   ufs:/dev/vtbd0` → `start_init: trying /sbin/init`.
+
+2. **Trap+shadow KERNEL_GS_BASE for PVH** (`da904b8`): it was passed through, so the
+   guest's KERNEL_GS_BASE stayed 0; FreeBSD syscall entry `swapgs` → GS=0 → double
+   fault in `cpu_fetch_syscall_args` (kgsbase=0). Dropping the passthru (keep it trapped
+   like Linux) makes the shadow mechanism load the physical KERNEL_GS_BASE per entry.
+   **Result:** no more double fault; real static FreeBSD 14.5 `/sbin/init` runs
+   userspace syscalls through to `random: unblocking device`.
+
+So FreeBSD: **mounts UFS root + execs real /sbin/init + runs userspace**. Remaining to
+get an interactive shell: the test rootfs lacks a `/dev/console` device node (the build
+container blocks `mknod` for major 0), so init blocks opening the console. Need a rootfs
+with baked-in /dev nodes (real FreeBSD installmedia) or devfs auto-mounted before init
+opens console.
+
+### NetBSD
+Separate issue: NetBSD prints `boot device:` then `unknown device major 0xffff...` (NODEV)
+repeatedly — it fails to resolve its root/boot device before issuing virtio reads. Needs
+the PVH start_info / boot device wiring for NetBSD (`root=ld0a`) fixed.
+
+## Older context
+
+
 ROOT CAUSE (latest, most precise): **external-interrupt injection via VM-entry
 (VMCS 0x4016) is written at a valid IF=1 interrupt-window exit, but the guest never
 takes the interrupt — RIP stays at the idle `hlt;pop;ret` (0x8091b8ef) for 20+
