@@ -697,7 +697,7 @@ impl MicroVm {
             smp: config.smp,
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 fw_cfg: None,
-                cmos: cmos::Cmos::new(mem_size),
+                cmos: cmos::Cmos::new(mem_size, 0),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),
                 ged: ged::Ged::new(),

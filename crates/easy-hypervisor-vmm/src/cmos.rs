@@ -25,8 +25,13 @@ pub struct Cmos {
 }
 
 impl Cmos {
-    /// Build the CMOS with qemu's memory-size registers filled from the low RAM size.
-    pub fn new(below_4g: u64) -> Self {
+    /// Build the CMOS with qemu's memory-size registers filled from the RAM sizes below/above 4 GiB.
+    /// `below_4g` is the RAM below 4 GiB (qemu's `below_4g_mem_size`), `above_4g` the RAM above 4 GiB
+    /// (`above_4g_mem_size`, placed at 4 GiB). qemu's `pc_cmos_init` writes both: regs 0x34/0x35 for
+    /// memory between 16 MiB and 4 GiB, and regs 0x5b/0x5c/0x5d for memory above 4 GiB. Modern OVMF
+    /// reads the above-4GiB register to learn the high memory window; leaving it 0 (as a flat layout
+    /// did) makes OVMF mis-size RAM and place its IDT into the PCI hole, which then faults.
+    pub fn new(below_4g: u64, above_4g: u64) -> Self {
         let mut regs = [0u8; 128];
         // Status registers: a valid RTC/CMOS state so OVMF does not think it is broken.
         regs[0x0A] = 0x26; // UIP=0, DV=010, RS=0110
@@ -39,7 +44,7 @@ impl Cmos {
                            //   0x17/0x18: extended memory (next 64 MiB) in KiB, clamped 0xffff
                            //   0x30/0x31: same value (duplicate)
                            //   0x34/0x35: memory 16MiB..4GiB in 64 KiB units
-                           //   0x5b/0x5c: memory above 4 GiB in 64 KiB units  (0 here - we map no RAM above 4GiB)
+                           //   0x5b/0x5c/0x5d: memory above 4 GiB in 64 KiB units (from `above_4g`)
         let kib64 = if below_4g > 1 * 1024 * 1024 {
             ((below_4g - 1 * 1024 * 1024) / 1024).min(0xffff)
         } else {
@@ -56,8 +61,11 @@ impl Cmos {
         };
         regs[0x34] = (m16_4g & 0xff) as u8;
         regs[0x35] = ((m16_4g >> 8) & 0xff) as u8;
-        regs[0x5b] = 0; // above-4GiB mem / 64KiB = 0
-        regs[0x5c] = 0;
+        // Memory above 4 GiB, in 64 KiB units (qemu pc_cmos_init regs 0x5b/0x5c/0x5d).
+        let above64k = (above_4g / (64 * 1024)).min(0xff_ffff) as u32;
+        regs[0x5b] = (above64k & 0xff) as u8;
+        regs[0x5c] = ((above64k >> 8) & 0xff) as u8;
+        regs[0x5d] = ((above64k >> 16) & 0xff) as u8;
         // Base memory in KiB at 0x15/0x16 (640).
         regs[0x15] = 0x80;
         regs[0x16] = 0x02; // 0x0280 = 640 KiB
@@ -267,7 +275,7 @@ mod tests {
 
     #[test]
     fn busdevice_index_and_data_ports() {
-        let mut c = Cmos::new(1 << 30);
+        let mut c = Cmos::new(1 << 30, 0);
         // Read of index port 0x70 returns 0xFF (write-only).
         let mut buf = [0u8; 1];
         c.read(0x70, 0, &mut buf);
@@ -287,7 +295,7 @@ mod tests {
     fn cmos_through_generic_bus() {
         use std::sync::{Arc, RwLock};
         let bus = crate::bus::Bus::new();
-        let dev: Arc<RwLock<dyn BusDevice>> = Arc::new(RwLock::new(Cmos::new(1 << 30)));
+        let dev: Arc<RwLock<dyn BusDevice>> = Arc::new(RwLock::new(Cmos::new(1 << 30, 0)));
         bus.insert(dev.clone(), 0x70, 2).unwrap(); // owns 0x70..0x72
         // Select reg 0x15 then read 0x71 over the bus.
         bus.write(0x70, &[0x15]).unwrap();
@@ -306,7 +314,7 @@ mod tests {
     #[test]
     fn extended_memory_kib_for_1gib() {
         // below_4g = 1 GiB -> extended memory = (1GiB - 1MiB)/1KiB = 1047552 -> clamped 0xffff.
-        let mut c = Cmos::new(1 << 30);
+        let mut c = Cmos::new(1 << 30, 0);
         let hi = rd(&mut c, 0x30) as u16 | ((rd(&mut c, 0x31) as u16) << 8);
         assert_eq!(hi, 0xffff, "ext mem clamped to 0xffff");
     }
@@ -314,21 +322,31 @@ mod tests {
     #[test]
     fn mem_16m_4g_units_for_1gib() {
         // (1GiB - 16MiB)/64KiB = 16128 = 0x3F00.
-        let mut c = Cmos::new(1 << 30);
+        let mut c = Cmos::new(1 << 30, 0);
         let v = rd(&mut c, 0x34) as u16 | ((rd(&mut c, 0x35) as u16) << 8);
         assert_eq!(v, 0x3f00);
     }
 
     #[test]
     fn above_4g_is_zero() {
-        let mut c = Cmos::new(1 << 30);
+        let mut c = Cmos::new(1 << 30, 0);
         assert_eq!(rd(&mut c, 0x5b), 0);
         assert_eq!(rd(&mut c, 0x5c), 0);
+        assert_eq!(rd(&mut c, 0x5d), 0);
+    }
+
+    #[test]
+    fn above_4g_size_in_64k_units() {
+        // 1 GiB above 4 GiB -> 1GiB/64KiB = 0x4000 -> regs 0x5b=0x00, 0x5c=0x40, 0x5d=0x00.
+        let mut c = Cmos::new(2 << 30, 1 << 30);
+        assert_eq!(rd(&mut c, 0x5b), 0x00);
+        assert_eq!(rd(&mut c, 0x5c), 0x40);
+        assert_eq!(rd(&mut c, 0x5d), 0x00);
     }
 
     #[test]
     fn base_memory_640k() {
-        let mut c = Cmos::new(1 << 30);
+        let mut c = Cmos::new(1 << 30, 0);
         let v = rd(&mut c, 0x15) as u16 | ((rd(&mut c, 0x16) as u16) << 8);
         assert_eq!(v, 640);
     }

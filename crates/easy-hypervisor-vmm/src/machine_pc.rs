@@ -16,20 +16,20 @@ impl MicroVm {
             .as_ref()
             .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
 
-        // RAM must stay below the PCI MMIO hole / ECAM. This pc machine maps guest RAM as ONE contiguous
-        // low range at guest-physical 0, and the 32-bit PCI MMIO window (ACPI DWord Memory) +
-        // ECAM (0xE0000000) + firmware (0xFFC00000) live in the hole above it. Requesting >=4 GiB made
-        // RAM overlap ECAM/firmware: KVM_SET_USER_MEMORY_REGION then failed with EEXIST ("KVM is not
-        // available: File exists") and the VM never started (MEASURED at exactly 4096 MiB). Clamp the
-        // contiguous low RAM to end below the 3 GiB PCI hole (0xC0000000). A q35 machine splits RAM
-        // around the hole; until that is implemented, a denser low map is the safe bound and every guest
-        // that asks for more simply sees the clamped amount and still boots.
-        const PC_RAM_MAX: u64 = 0xC000_0000; // 3 GiB, below the 32-bit PCI MMIO window
+        // Guest RAM is ONE contiguous range at guest-physical 0. The 32-bit PCI MMIO window (ACPI DWord
+        // Memory) + ECAM (0xE0000000) + firmware (0xFFC00000) live in the hole above it, so RAM must not
+        // reach past 0xC0000000 (>=4 GiB overlaps ECAM/firmware and KVM_SET_USER_MEMORY_REGION fails with
+        // EEXIST). Clamp to 3 GiB below the PCI hole; guests asking for more simply see the clamped size.
+        // NOTE: do NOT split low RAM around the hole (2 GiB low + high@4GiB): MEASURED that the split
+        // regresses OpenBSD (boot stalls, never reaches login), while a flat map + the single-entry e820
+        // below boots both the old AND new OVMF. The real OVMF fix is the contiguous-from-0 e820, not a
+        // memory split.
+        const LOW_RAM_MAX: u64 = 0xC000_0000; // 3 GiB: below the 32-bit PCI/ECAM window
         let mut mem_size: u64 = (config.memory_mib as u64) << 20;
-        if mem_size > PC_RAM_MAX {
-            tracing::warn!(requested_mib = config.memory_mib, clamped_mib = PC_RAM_MAX >> 20,
+        if mem_size > LOW_RAM_MAX {
+            tracing::warn!(requested_mib = config.memory_mib, clamped_mib = LOW_RAM_MAX >> 20,
                 "pc: clamping RAM below the PCI hole (contiguous low map)");
-            mem_size = PC_RAM_MAX;
+            mem_size = LOW_RAM_MAX;
         }
         let mem = Arc::new(
             GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_size as usize)])
@@ -245,10 +245,10 @@ impl MicroVm {
         let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
         let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
 
-        // fw_cfg: OVMF's boot inputs. e820: low 640K RAM, 1MiB..top-of-RAM as RAM, ACPI area reserved,
-        // and the top-of-4GiB firmware region reserved.
+        // fw_cfg: OVMF's boot inputs. e820 is a single contiguous [0..RAM) RAM entry plus the top-of-4GiB
+        // firmware flash reserved (see the set_e820 call below for why contiguity is load-bearing).
         let mut fwc = fw_cfg::FwCfg::new();
-        fwc.set_ram_size(mem_size);
+        fwc.set_ram_size(mem_size); // FW_CFG_RAM_SIZE = total guest RAM
         // Firmware console selection (FW_CFG_NOGRAPHIC): no display -> serial console on COM1.
         fwc.set_nographic(config.display.is_none());
         // edk2 OvmfPkg reads "etc/sercon-port" (u16 LE I/O port) to add a serial console to ConOut.
@@ -261,12 +261,20 @@ impl MicroVm {
         if config.display.is_none() {
             fwc.add_file("etc/sercon-port", 0x03F8u16.to_le_bytes().to_vec());
         }
+        // e820. CRITICAL: low RAM is ONE contiguous entry starting at address 0 —
+        //   e820_add_entry(0, below_4g_mem_size, E820_RAM)
+        // — exactly as qemu q35 does, NOT split around the EBDA/BIOS gap. This is THE fix that lets the
+        // newer OVMF boot: OVMF's PlatformGetLowMemoryCB only accumulates RAM entries whose BaseAddr
+        // equals the running LowMemory, starting from 0. Splitting low RAM into (0,0x9FC00)+(0x100000,..)
+        // makes OVMF's LowMemory stop at 640 KiB (the 0x9FC00..0x100000 reserved hole breaks
+        // contiguity), so it mis-sizes RAM and places its permanent PEI memory / IDT / stack into the PCI
+        // hole at 0xfc07xxxx (MEASURED: rep-stos fill dest 0xfc074c00, IDTR.base 0xfc073b58), then the
+        // first #PF reads an unbacked IDT entry -> KVM_INTERNAL_ERROR_DELIVERY_EV / EPT misconfig
+        // (suberror 3, reason 0x31, gpa 0xfc073c38). The single contiguous entry fixes it for both the
+        // old and new OVMF. We additionally reserve the top 4 MiB flash so the OS does not use it.
         fwc.set_e820(&[
-            (0, 0x9_FC00, 1),                                      // low RAM
-            (0x9_FC00, 0x400, 2),                                  // EBDA/BIOS reserved
-            (0x10_0000, mem_size - 0x10_0000, 1),                  // RAM from 1MiB
-            (0xE000_0000, 0x1000_0000, 2),                         // ECAM reserved (256 MiB, matches MCFG)
-            (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // OVMF flash reserved
+            (0, mem_size, 1),                                      // low RAM: single contiguous entry from 0
+            (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // flash reserved (top 4 MiB)
         ]);
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
         // SMBIOS/DMI tables (OVMF SmbiosPlatformDxe reads etc/smbios/smbios-tables directly). Gives
@@ -359,7 +367,7 @@ impl MicroVm {
                 display_fb: pc_display_fb,
                 pci: pci_bridge,
                 fw_cfg: Some(fwc),
-                cmos: cmos::Cmos::new(mem_size),
+                cmos: cmos::Cmos::new(mem_size, 0),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),
                 ged: ged::Ged::new(),
@@ -634,7 +642,7 @@ impl MicroVm {
                 display_fb: pc_display_fb,
                 pci: pci_bridge,
                 fw_cfg: None,
-                cmos: cmos::Cmos::new(mem_size),
+                cmos: cmos::Cmos::new(mem_size, 0),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),
                 ged: ged::Ged::new(),
