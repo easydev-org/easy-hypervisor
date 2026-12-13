@@ -14,6 +14,7 @@ use std::os::unix::fs::FileExt;
 use vm_memory::{Bytes, GuestAddress};
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
+use crate::virtio_pci_common::{self as pc, CommonCfg, CommonWrite, QueueSnap};
 use crate::virtio_ring;
 use crate::hv::GuestMem;
 
@@ -571,119 +572,64 @@ impl VirtioPciBlk {
     }
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
-        // struct virtio_pci_common_cfg, REAL byte offsets (linux/virtio_pci.h): msix_config@0x10(u16),
-        // num_queues@0x12(u16), device_status@0x14(u8), config_generation@0x15(u8),
-        // queue_select@0x16(u16), queue_size@0x18(u16), queue_msix_vector@0x1a, queue_enable@0x1c,
-        // queue_notify_off@0x1e, queue_desc@0x20(u64), queue_driver@0x28(u64), queue_device@0x30(u64).
-        // Build a full image so every field lands at its true offset (the old 4-byte-per-register
-        // assumption put num_queues at 0x10, so a driver reading 0x12 saw 0 queues and could not set up
-        // virtqueues).
-        let mut img = [0u8; 0x40];
-        img[0x00..0x04].copy_from_slice(&self.device_feature_select.to_le_bytes());
-        img[0x04..0x08].copy_from_slice(&self.device_features().to_le_bytes());
-        img[0x08..0x0c].copy_from_slice(&self.guest_feature_select.to_le_bytes());
-        let df = if self.guest_feature_select == 0 {
-            (self.driver_features & 0xffff_ffff) as u32
-        } else {
-            (self.driver_features >> 32) as u32
+        let st = CommonCfg {
+            device_feature_select: self.device_feature_select,
+            driver_feature_select: self.guest_feature_select,
+            driver_features: self.driver_features,
+            msix_config: 0, // config vector = 0
+            device_status: self.device_status,
+            config_generation: self.config_generation as u8,
+            queue_select: 0, // single queue
         };
-        img[0x0c..0x10].copy_from_slice(&df.to_le_bytes());
-        // msix_config@0x10 = 0 (config vector = 0).
-        // num_queues@0x12 = 1.
-        img[0x12..0x14].copy_from_slice(&1u16.to_le_bytes());
-        img[0x14] = self.device_status;
-        img[0x15] = self.config_generation as u8;
-        // queue_select@0x16 = 0 (single queue)
-        // queue_size@0x18: before the driver programs it (num == 0) report the device's max queue size,
-        // exactly like the gpu transport. MEASURED: returning 0 here made virtio_blk's find_vqs read a
-        // zero-size queue and fail probe with -ENOENT ("probe of virtio2 failed with error -2").
-        let qsize = if self.queue.num == 0 {
-            QUEUE_MAX
-        } else {
-            self.queue.num as u16
+        let snap = QueueSnap {
+            size: self.queue.num as u32,
+            ready: self.queue.ready,
+            msix_vector: self.queue_msix_vector,
+            notify_off: self.queue.notify_off,
+            desc: self.queue.desc,
+            avail: self.queue.avail,
+            used: self.queue.used,
         };
-        img[0x18..0x1a].copy_from_slice(&qsize.to_le_bytes());
-        // queue_msix_vector@0x1a: echo the vector the driver mapped (0xffff = none).
-        img[0x1a..0x1c].copy_from_slice(&self.queue_msix_vector.to_le_bytes());
-        img[0x1c..0x1e].copy_from_slice(&(self.queue.ready as u16).to_le_bytes());
-        img[0x1e..0x20].copy_from_slice(&self.queue.notify_off.to_le_bytes());
-        img[0x20..0x28].copy_from_slice(&self.queue.desc.to_le_bytes());
-        img[0x28..0x30].copy_from_slice(&self.queue.avail.to_le_bytes());
-        img[0x30..0x38].copy_from_slice(&self.queue.used.to_le_bytes());
-        let o = off as usize;
-        for (k, b) in data.iter_mut().enumerate() {
-            *b = img.get(o + k).copied().unwrap_or(0);
-        }
+        pc::read_common(&st, self.device_features(), 1, snap, off, data);
     }
 
     fn write_common(&mut self, off: u64, data: &[u8]) {
-        match off as usize {
-            0x00 => self.device_feature_select = Self::u32_at(data),
-            0x08 => self.guest_feature_select = Self::u32_at(data),
-            0x0c => {
+        match pc::write_common(off, data) {
+            CommonWrite::SetDeviceFeatureSelect(v) => self.device_feature_select = v,
+            CommonWrite::SetDriverFeatureSelect(v) => self.guest_feature_select = v,
+            CommonWrite::SetDriverFeatures { word, .. } => {
                 if self.guest_feature_select == 0 {
-                    self.driver_features =
-                        (self.driver_features & !0xffff_ffff) | Self::u32_at(data) as u64;
+                    self.driver_features = (self.driver_features & !0xffff_ffff) | word as u64;
                 } else {
-                    self.driver_features =
-                        (self.driver_features & 0xffff_ffff) | ((Self::u32_at(data) as u64) << 32);
+                    self.driver_features = (self.driver_features & 0xffff_ffff) | ((word as u64) << 32);
                 }
             }
-            0x14 => {
-                if !data.is_empty() {
-                    self.device_status = data[0];
-                    if self.device_status == 0 {
-                        self.queue = Queue {
-                            notify_off: 0,
-                            ..Default::default()
-                        };
-                        // Device reset clears all event->vector mappings (virtio 1.2 4.1.5.1.2.1).
-                        self.queue_msix_vector = 0xffff;
-                    }
+            CommonWrite::SetDeviceStatus(v) => {
+                self.device_status = v;
+                if v == 0 {
+                    self.queue = Queue { notify_off: 0, ..Default::default() };
+                    self.queue_msix_vector = 0xffff;
                 }
             }
-            0x10 => { /* config_msix_vector: we always use vector 0 for config; ignore */ }
-            0x1a => {
-                let v = Self::u16_at(data);
-                // Accept vector 0 (config) or 1 (queue); NO_VECTOR unmap otherwise.
-                self.queue_msix_vector = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
-            }
-            0x16 => { /* queue_select: only queue 0 exists */ }
-            0x18 => self.queue.num = Self::u16_at(data).min(QUEUE_MAX),
-            0x1c => {
-                let en = Self::u16_at(data) != 0;
+            CommonWrite::SetQueueSelect(_) => {} // single queue; ignore
+            CommonWrite::SetQueueSize(n) => self.queue.num = n.min(QUEUE_MAX),
+            CommonWrite::SetQueueReady(en) => {
                 if en {
-                    // Some drivers (OVMF's Virtio10Dxe) read queue_size to learn the max and then
-                    // only write queue_enable, never writing queue_size back. Per virtio 1.2 the
-                    // driver SHOULD write queue_size, but a compliant device must tolerate it being
-                    // left at the maximum, so default to QUEUE_MAX when the guest did not choose one.
-                    if self.queue.num == 0 {
-                        self.queue.num = QUEUE_MAX;
-                    }
+                    if self.queue.num == 0 { self.queue.num = QUEUE_MAX; }
                     self.queue.ready = true;
                 } else {
-                    self.queue = Queue {
-                        notify_off: 0,
-                        ..Default::default()
-                    };
+                    self.queue = Queue { notify_off: 0, ..Default::default() };
                 }
             }
-            0x20 => self.queue.desc = (self.queue.desc & !0xFFFFFFFF) | Self::u32_at(data) as u64,
-            0x24 => {
-                self.queue.desc =
-                    (self.queue.desc & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32)
+            CommonWrite::SetQueueMsixVector(v) => {
+                self.queue_msix_vector = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
             }
-            0x28 => self.queue.avail = (self.queue.avail & !0xFFFFFFFF) | Self::u32_at(data) as u64,
-            0x2c => {
-                self.queue.avail =
-                    (self.queue.avail & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32)
+            CommonWrite::SetQueueAddr { which, high, word } => {
+                let (mut d, mut a, mut u) = (self.queue.desc, self.queue.avail, self.queue.used);
+                pc::apply_queue_addr(&mut d, &mut a, &mut u, which, high, word);
+                self.queue.desc = d; self.queue.avail = a; self.queue.used = u;
             }
-            0x30 => self.queue.used = (self.queue.used & !0xFFFFFFFF) | Self::u32_at(data) as u64,
-            0x34 => {
-                self.queue.used =
-                    (self.queue.used & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32)
-            }
-            _ => {}
+            CommonWrite::None => {}
         }
     }
 

@@ -10,6 +10,7 @@
 use vm_memory::GuestAddress;
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
+use crate::virtio_pci_common::{self as pc, CommonCfg, CommonWrite, QueueSnap};
 use crate::virtio_gpu::{GpuCore, Queue, QUEUE_MAX};
 use crate::hv::GuestMem;
 
@@ -111,132 +112,63 @@ impl VirtioPciGpu {
     }
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
-        // Build the full struct virtio_pci_common_cfg image and slice it, so EVERY field is at its real
-        // offset (u16/u8/u32/u64 fields do NOT line up with the 4-byte reads the old code assumed).
-        // Real layout (linux/virtio_pci.h): device_feature_select@0x00, device_feature@0x04,
-        // driver_feature_select@0x08, driver_feature@0x0c, msix_config@0x10 (u16), num_queues@0x12
-        // (u16), device_status@0x14 (u8), config_generation@0x15 (u8), queue_select@0x16 (u16),
-        // queue_size@0x18 (u16), queue_msix_vector@0x1a, queue_enable@0x1c, queue_notify_off@0x1e,
-        // queue_desc@0x20 (u64), queue_driver@0x28 (u64), queue_device@0x30 (u64), queue_notify_data@0x38,
-        // queue_reset@0x3a.
-        // MEASURED: reporting num_queues at 0x10 (instead of 0x12) made Linux read 0 at 0x12 -> 0 queues
-        // -> "failed to find virt queues" (-22), and OVMF's VirtioGpuDxe likewise.
-        let q = &self.core.queues[(self.queue_select as usize).min(1)];
-        let mut img = [0u8; 0x40];
-        img[0x00..0x04].copy_from_slice(&self.core.tp.device_features_sel.to_le_bytes());
-        img[0x04..0x08].copy_from_slice(
-            &self
-                .core
-                .device_features(self.core.tp.device_features_sel)
-                .to_le_bytes(),
-        );
-        img[0x08..0x0c].copy_from_slice(&self.core.tp.driver_features_sel.to_le_bytes());
-        let df = if self.core.tp.driver_features_sel == 0 {
-            (self.core.tp.driver_features & 0xffff_ffff) as u32
-        } else {
-            (self.core.tp.driver_features >> 32) as u32
+        let st = CommonCfg {
+            device_feature_select: self.core.tp.device_features_sel,
+            driver_feature_select: self.core.tp.driver_features_sel,
+            driver_features: self.core.tp.driver_features,
+            msix_config: 0,
+            device_status: self.core.tp.status as u8,
+            config_generation: self.core.tp.config_generation as u8,
+            queue_select: self.queue_select,
         };
-        img[0x0c..0x10].copy_from_slice(&df.to_le_bytes());
-        img[0x10..0x12].copy_from_slice(&0u16.to_le_bytes()); // msix_config
-        img[0x12..0x14].copy_from_slice(&NUM_QUEUES.to_le_bytes()); // num_queues
-        img[0x14] = self.core.tp.status as u8;
-        img[0x15] = self.core.tp.config_generation as u8;
-        img[0x16..0x18].copy_from_slice(&self.queue_select.to_le_bytes());
-        let qsize = if q.num == 0 {
-            QUEUE_MAX as u16
-        } else {
-            q.num as u16
+        let qi = (self.queue_select as usize).min(1);
+        let q = &self.core.queues[qi];
+        let snap = QueueSnap {
+            size: q.num,
+            ready: q.ready,
+            msix_vector: self.queue_msix_vector[qi],
+            notify_off: self.queue_select,
+            desc: q.desc,
+            avail: q.avail,
+            used: q.used,
         };
-        img[0x18..0x1a].copy_from_slice(&qsize.to_le_bytes());
-        // queue_msix_vector: echo the vector the driver mapped for the selected queue (0xffff = none).
-        let qv = self.queue_msix_vector[(self.queue_select as usize).min(1)];
-        img[0x1a..0x1c].copy_from_slice(&qv.to_le_bytes());
-        img[0x1c..0x1e].copy_from_slice(&(q.ready as u16).to_le_bytes());
-        img[0x1e..0x20].copy_from_slice(&(self.queue_select).to_le_bytes()); // queue_notify_off
-        img[0x20..0x28].copy_from_slice(&q.desc.to_le_bytes());
-        img[0x28..0x30].copy_from_slice(&q.avail.to_le_bytes());
-        img[0x30..0x38].copy_from_slice(&q.used.to_le_bytes());
-        let o = off as usize;
-        for (k, b) in data.iter_mut().enumerate() {
-            *b = img.get(o + k).copied().unwrap_or(0);
-        }
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!(off = format!("{:#x}", off), len = data.len(), "VGRD");
-        }
+        let dfw = self.core.device_features(self.core.tp.device_features_sel);
+        pc::read_common(&st, dfw, NUM_QUEUES, snap, off, data);
     }
 
     fn write_common(&mut self, off: u64, data: &[u8]) {
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            let v = data.iter().rev().fold(0u32, |a, &b| (a << 8) | b as u32);
-            tracing::debug!(
-                off = format!("{:#x}", off),
-                val = format!("{:#x}", v),
-                len = data.len(),
-                "VGWR"
-            );
-        }
         let qi = (self.queue_select as usize).min(1);
-        // Fields are at their true struct offsets; writes are usually word/dword aligned to them.
-        let off = off as usize;
-        match off {
-            0x00 => self.core.tp.device_features_sel = Self::u32_at(data),
-            0x08 => self.core.tp.driver_features_sel = Self::u32_at(data),
-            0x0c => self
+        match pc::write_common(off, data) {
+            CommonWrite::SetDeviceFeatureSelect(v) => self.core.tp.device_features_sel = v,
+            CommonWrite::SetDriverFeatureSelect(v) => self.core.tp.driver_features_sel = v,
+            CommonWrite::SetDriverFeatures { word, .. } => self
                 .core
-                .set_driver_features(self.core.tp.driver_features_sel, Self::u32_at(data)),
-            0x14 => {
-                if !data.is_empty() {
-                    self.core.set_status(data[0] as u32);
-                }
-            }
-            0x16 => self.queue_select = Self::u16_at(data).min(NUM_QUEUES - 1),
-            0x18 => {
-                let n = Self::u16_at(data);
+                .set_driver_features(self.core.tp.driver_features_sel, word),
+            CommonWrite::SetDeviceStatus(v) => self.core.set_status(v as u32),
+            CommonWrite::SetQueueSelect(v) => self.queue_select = v.min(NUM_QUEUES - 1),
+            CommonWrite::SetQueueSize(n) => {
                 self.core.queues[qi].set_num((n as u32).min(QUEUE_MAX));
             }
-            0x1c => {
-                let en = Self::u16_at(data) != 0;
-                // MEASURED: OVMF reads queue_size (0x18, reported as QUEUE_MAX while unset) and then
-                // enables the queue WITHOUT writing queue_size back, then rings the doorbell. Our
-                // queue stayed at num==0 so process_control() returned early and no GPU command was
-                // ever handled -> black screen. Adopt the reported max when enabling an unsized queue.
+            CommonWrite::SetQueueReady(en) => {
                 if en && self.core.queues[qi].num == 0 {
                     self.core.queues[qi].set_num(QUEUE_MAX);
                 }
                 self.core.queues[qi].set_ready(en);
             }
-            // queue_notify_off (0x1e) is read-only; skip.
-            0x1a => {
-                // queue_msix_vector: which MSI-X vector this queue raises on completion. 0xffff = none.
+            CommonWrite::SetQueueMsixVector(v) => {
                 if qi < 2 {
-                    self.queue_msix_vector[qi] = Self::u16_at(data);
+                    self.queue_msix_vector[qi] = v;
                 }
             }
-            0x20 => {
+            CommonWrite::SetQueueAddr { which, high, word } => {
                 let q = &mut self.core.queues[qi];
-                q.desc = (q.desc & !0xFFFFFFFF) | Self::u32_at(data) as u64;
+                let (mut d, mut a, mut u) = (q.desc, q.avail, q.used);
+                pc::apply_queue_addr(&mut d, &mut a, &mut u, which, high, word);
+                q.desc = d;
+                q.avail = a;
+                q.used = u;
             }
-            0x24 => {
-                let q = &mut self.core.queues[qi];
-                q.desc = (q.desc & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32);
-            }
-            0x28 => {
-                let q = &mut self.core.queues[qi];
-                q.avail = (q.avail & !0xFFFFFFFF) | Self::u32_at(data) as u64;
-            }
-            0x2c => {
-                let q = &mut self.core.queues[qi];
-                q.avail = (q.avail & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32);
-            }
-            0x30 => {
-                let q = &mut self.core.queues[qi];
-                q.used = (q.used & !0xFFFFFFFF) | Self::u32_at(data) as u64;
-            }
-            0x34 => {
-                let q = &mut self.core.queues[qi];
-                q.used = (q.used & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32);
-            }
-            _ => {}
+            CommonWrite::None => {}
         }
     }
 }

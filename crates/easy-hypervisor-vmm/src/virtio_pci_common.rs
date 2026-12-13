@@ -1,0 +1,258 @@
+//! Shared PCI virtio (modern, virtio 1.x) transport pieces.
+//!
+//! The three PCI virtio devices (blk, net, gpu) each carried their own copy of the same modern-PCI
+//! transport: the `COMMON_OFF/NOTIFY_OFF/ISR_OFF/DEVICE_CFG_OFF` window offsets, `MsixEntry`, the
+//! `u16_at/u32_at` helpers, and — most of all — a byte-for-byte re-implementation of the
+//! `struct virtio_pci_common_cfg` image layout in `read_common`/`write_common` (the exact same field
+//! offsets at 0x00..0x38, differing only in how many queues and where the feature/config bytes come
+//! from). That layout is ABI and easy to get subtly wrong (a field at the wrong offset makes the driver
+//! see 0 queues).
+//!
+//! This module owns that decode ONCE, in [`CommonCfg`] + [`read_common`] + [`write_common`], over a
+//! neutral [`QueueSnap`] (a device builds it from whichever queue the driver selected). The device keeps
+//! only its device-specific parts: the feature words, the config space bytes, and what a common-cfg
+//! write means for its own queue/feature/status state — returned as a [`CommonWrite`] outcome so the
+//! device applies it to its real fields. Behaviour matches the old per-device code exactly.
+
+/// The modern-PCI virtio window offsets within the memory BAR.
+pub const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg
+pub const NOTIFY_OFF: u64 = 0x1000; // queue notify (u16 per queue)
+pub const ISR_OFF: u64 = 0x2000; // interrupt status (u8)
+pub const DEVICE_CFG_OFF: u64 = 0x3000; // device-specific config space
+
+/// The `queue_size` we report before the driver programs one. `0` would make Linux's find_vqs read a
+/// zero-size queue and fail probe; QEMU/Firecracker report the device max.
+pub const DEFAULT_QUEUE_MAX: u16 = 128;
+
+/// One MSI-X table entry (PCI MSI-X, 16 bytes). `masked()` reflects the vector-control mask bit.
+#[derive(Clone, Copy, Default)]
+pub struct MsixEntry {
+    pub msg_addr_lo: u32,
+    pub msg_addr_hi: u32,
+    pub msg_data: u32,
+    pub vector_ctl: u32,
+}
+
+impl MsixEntry {
+    /// Read the 16-byte table entry from an MSI-X BAR byte image at `off` (little-endian fields).
+    pub fn parse(bytes: &[u8]) -> Self {
+        MsixEntry {
+            msg_addr_lo: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            msg_addr_hi: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            msg_data: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            vector_ctl: u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+        }
+    }
+    /// True if the function-mask bit (bit 31) or the per-vector mask bit (bit 0) is set.
+    pub fn masked(&self) -> bool {
+        self.vector_ctl & 1 != 0
+    }
+    /// The MSI message `(address, data)` this entry programs.
+    pub fn message(&self) -> (u64, u32) {
+        (((self.msg_addr_hi as u64) << 32) | self.msg_addr_lo as u64, self.msg_data)
+    }
+}
+
+pub fn u16_at(data: &[u8]) -> u16 {
+    u16::from_le_bytes([data[0], *data.get(1).unwrap_or(&0)])
+}
+pub fn u32_at(data: &[u8]) -> u32 {
+    u32::from_le_bytes([
+        data[0],
+        *data.get(1).unwrap_or(&0),
+        *data.get(2).unwrap_or(&0),
+        *data.get(3).unwrap_or(&0),
+    ])
+}
+
+/// The selected queue's transport words, snapshotted by the device for the common-cfg image.
+#[derive(Clone, Copy, Default)]
+pub struct QueueSnap {
+    /// Driver-set queue size (0 before the driver programs it -> we report DEFAULT_QUEUE_MAX).
+    pub size: u32,
+    pub ready: bool,
+    /// MSI-X vector the driver mapped for this queue (0xFFFF = none).
+    pub msix_vector: u16,
+    pub notify_off: u16,
+    pub desc: u64,
+    pub avail: u64,
+    pub used: u64,
+}
+
+/// The transport state the common-cfg decode reads/writes.
+#[derive(Clone, Copy, Default)]
+pub struct CommonCfg {
+    pub device_feature_select: u32,
+    pub driver_feature_select: u32,
+    pub driver_features: u64,
+    pub msix_config: u16,
+    pub device_status: u8,
+    pub config_generation: u8,
+    pub queue_select: u16,
+}
+
+/// Build the 0x40-byte `virtio_pci_common_cfg` image and serve `data` from `off`.
+/// `device_features` is the word for the current `device_feature_select` (device supplies it).
+pub fn read_common(
+    st: &CommonCfg,
+    device_features: u32,
+    num_queues: u16,
+    q: QueueSnap,
+    off: u64,
+    data: &mut [u8],
+) {
+    let mut img = [0u8; 0x40];
+    img[0x00..0x04].copy_from_slice(&st.device_feature_select.to_le_bytes());
+    img[0x04..0x08].copy_from_slice(&device_features.to_le_bytes());
+    img[0x08..0x0c].copy_from_slice(&st.driver_feature_select.to_le_bytes());
+    let df = if st.driver_feature_select == 0 {
+        (st.driver_features & 0xffff_ffff) as u32
+    } else {
+        (st.driver_features >> 32) as u32
+    };
+    img[0x0c..0x10].copy_from_slice(&df.to_le_bytes());
+    img[0x10..0x12].copy_from_slice(&st.msix_config.to_le_bytes());
+    img[0x12..0x14].copy_from_slice(&num_queues.to_le_bytes());
+    img[0x14] = st.device_status;
+    img[0x15] = st.config_generation;
+    img[0x16..0x18].copy_from_slice(&st.queue_select.to_le_bytes());
+    let qsize = if q.size == 0 { DEFAULT_QUEUE_MAX } else { q.size as u16 };
+    img[0x18..0x1a].copy_from_slice(&qsize.to_le_bytes());
+    img[0x1a..0x1c].copy_from_slice(&q.msix_vector.to_le_bytes());
+    img[0x1c..0x1e].copy_from_slice(&(q.ready as u16).to_le_bytes());
+    img[0x1e..0x20].copy_from_slice(&q.notify_off.to_le_bytes());
+    img[0x20..0x28].copy_from_slice(&q.desc.to_le_bytes());
+    img[0x28..0x30].copy_from_slice(&q.avail.to_le_bytes());
+    img[0x30..0x38].copy_from_slice(&q.used.to_le_bytes());
+    let o = off as usize;
+    for (k, b) in data.iter_mut().enumerate() {
+        *b = img.get(o + k).copied().unwrap_or(0);
+    }
+}
+
+/// What a common-cfg write means for the device (applied against its own fields/queues).
+pub enum CommonWrite {
+    /// Nothing (unknown / read-only offset).
+    None,
+    SetDeviceFeatureSelect(u32),
+    SetDriverFeatureSelect(u32),
+    /// Driver negotiated `word`; `sel` picks which 32-bit half.
+    SetDriverFeatures { sel: u32, word: u32 },
+    SetDeviceStatus(u8),
+    SetQueueSelect(u16),
+    SetQueueSize(u16),
+    SetQueueReady(bool),
+    SetQueueMsixVector(u16),
+    /// Program one of the queue address registers: (which 0=desc,1=avail,2=used, high_half, word).
+    SetQueueAddr { which: u8, high: bool, word: u32 },
+}
+
+/// Decode a common-cfg write at `off` into a [`CommonWrite`] the device applies.
+pub fn write_common(off: u64, data: &[u8]) -> CommonWrite {
+    match off as usize {
+        0x00 => CommonWrite::SetDeviceFeatureSelect(u32_at(data)),
+        0x08 => CommonWrite::SetDriverFeatureSelect(u32_at(data)),
+        0x0c => CommonWrite::SetDriverFeatures {
+            sel: 0, // device supplies the current select when applying
+            word: u32_at(data),
+        },
+        0x14 => {
+            if data.is_empty() {
+                CommonWrite::None
+            } else {
+                CommonWrite::SetDeviceStatus(data[0])
+            }
+        }
+        0x16 => CommonWrite::SetQueueSelect(u16_at(data)),
+        0x18 => CommonWrite::SetQueueSize(u16_at(data)),
+        0x1a => CommonWrite::SetQueueMsixVector(u16_at(data)),
+        0x1c => CommonWrite::SetQueueReady(u16_at(data) != 0),
+        0x20 => CommonWrite::SetQueueAddr { which: 0, high: false, word: u32_at(data) },
+        0x24 => CommonWrite::SetQueueAddr { which: 0, high: true, word: u32_at(data) },
+        0x28 => CommonWrite::SetQueueAddr { which: 1, high: false, word: u32_at(data) },
+        0x2c => CommonWrite::SetQueueAddr { which: 1, high: true, word: u32_at(data) },
+        0x30 => CommonWrite::SetQueueAddr { which: 2, high: false, word: u32_at(data) },
+        0x34 => CommonWrite::SetQueueAddr { which: 2, high: true, word: u32_at(data) },
+        _ => CommonWrite::None,
+    }
+}
+
+/// Apply a queue-address register write to a `(desc, avail, used)` triple.
+pub fn apply_queue_addr(desc: &mut u64, avail: &mut u64, used: &mut u64, which: u8, high: bool, word: u32) {
+    let slot = match which {
+        0 => desc,
+        1 => avail,
+        _ => used,
+    };
+    if high {
+        *slot = (*slot & 0xFFFF_FFFF) | ((word as u64) << 32);
+    } else {
+        *slot = (*slot & !0xFFFF_FFFF) | word as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_image_places_fields_at_real_offsets() {
+        let st = CommonCfg {
+            device_feature_select: 0,
+            driver_feature_select: 0,
+            driver_features: 0xdead_beef_0000_0042,
+            msix_config: 0,
+            device_status: 0x0f,
+            config_generation: 3,
+            queue_select: 1,
+        };
+        let q = QueueSnap { size: 0, ready: true, msix_vector: 0xffff, notify_off: 1, desc: 0x1000, avail: 0x2000, used: 0x3000 };
+        let mut b = [0u8; 4];
+        // num_queues@0x12
+        read_common(&st, 0xABCD, 3, q, 0x12, &mut b);
+        assert_eq!(u16::from_le_bytes([b[0], b[1]]), 3);
+        // device_status@0x14
+        read_common(&st, 0, 3, q, 0x14, &mut b);
+        assert_eq!(b[0], 0x0f);
+        // queue_size@0x18 reports DEFAULT_QUEUE_MAX when size==0
+        read_common(&st, 0, 3, q, 0x18, &mut b);
+        assert_eq!(u16::from_le_bytes([b[0], b[1]]), DEFAULT_QUEUE_MAX);
+        // queue_desc@0x20 (u64)
+        let mut b8 = [0u8; 8];
+        read_common(&st, 0, 3, q, 0x20, &mut b8);
+        assert_eq!(u64::from_le_bytes(b8), 0x1000);
+        // driver_features word (sel 0 -> low 32 = 0x42)
+        read_common(&st, 0, 3, q, 0x0c, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 0x42);
+    }
+
+    #[test]
+    fn write_decode_maps_offsets() {
+        assert!(matches!(write_common(0x00, &1u32.to_le_bytes()), CommonWrite::SetDeviceFeatureSelect(1)));
+        assert!(matches!(write_common(0x14, &[0x0f]), CommonWrite::SetDeviceStatus(0x0f)));
+        assert!(matches!(write_common(0x16, &2u16.to_le_bytes()), CommonWrite::SetQueueSelect(2)));
+        assert!(matches!(write_common(0x1c, &1u16.to_le_bytes()), CommonWrite::SetQueueReady(true)));
+        assert!(matches!(write_common(0x38, &0u32.to_le_bytes()), CommonWrite::None));
+        assert!(matches!(write_common(0x20, &0u32.to_le_bytes()), CommonWrite::SetQueueAddr { which: 0, high: false, .. }));
+    }
+
+    #[test]
+    fn queue_addr_write_splits_low_high() {
+        let (mut d, mut a, mut u) = (0u64, 0u64, 0u64);
+        apply_queue_addr(&mut d, &mut a, &mut u, 0, false, 0x1234_5678);
+        apply_queue_addr(&mut d, &mut a, &mut u, 0, true, 0x9abc_def0);
+        assert_eq!(d, 0x9abc_def0_1234_5678);
+    }
+
+    #[test]
+    fn msix_entry_message_and_mask() {
+        let mut b = [0u8; 16];
+        b[0..4].copy_from_slice(&0x1000u32.to_le_bytes());
+        b[4..8].copy_from_slice(&0x2u32.to_le_bytes());
+        b[8..12].copy_from_slice(&0x41u32.to_le_bytes());
+        b[12..16].copy_from_slice(&0u32.to_le_bytes());
+        let e = MsixEntry::parse(&b);
+        assert_eq!(e.message(), (0x2_0000_1000, 0x41));
+        assert!(!e.masked());
+    }
+}
