@@ -399,9 +399,16 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 // drain the used ring without writing InterruptACK (0x64), leaving irq_pending() true.
                 // Re-pulsing every few exits guarantees each batch of completions gets an interrupt so
                 // the block layer keeps issuing the next read (needed to mount ext4 sector-by-sector).
+                // Level-triggered line, but raise only ONE pending injection per new used element. A
+                // per-loop repulse armed interrupt-window continuously and re-injected an external
+                // interrupt into a guest that was mid-sequence, stampeding it into a bogus RIP
+                // (FreeBSD jumped to a DMAP address and never progressed). Debounce on used.idx.
                 const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
                 let vec = unsafe { core::ptr::read_volatile((region_va + VEC10_SCRATCH) as *const u32) } as u64;
-                if vec >= 0x20 && vec < 0xff && !virtio_pending {
+                let (_na, nu) = unsafe { (*blk).indices() };
+                static mut LAST_NU: u16 = 0xFFFF;
+                let is_new = unsafe { let n=LAST_NU; LAST_NU = nu; n != nu };
+                if is_new && vec >= 0x20 && vec < 0xff && !virtio_pending {
                     virtio_pending = true; virtio_vec = vec;
                 }
             }
