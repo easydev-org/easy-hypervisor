@@ -525,8 +525,19 @@ impl MicroVm {
                                 let f = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
                                 AsyncFd::new(f).ok()
                             });
+                            // io_uring's completion eventfd is NOT reliable per-completion: it coalesces
+                            // and can miss a completion that lands after the vCPU has HLT-ed (MEASURED
+                            // vCPU stuck in kvm_vcpu_block with the reactor never woken). So when io_uring
+                            // is active we ALSO kick the BSP on a short fixed cadence — a halt-poll style
+                            // safety net (only in this opt-in path; the default inline path uses no
+                            // reactor). 1 ms bounds the worst-case completion latency to a millisecond.
                             loop {
                                 if let Some(b) = &bafd {
+                                    // Event-driven: wake on the shared wake eventfd or an io_uring
+                                    // completion. The completion-reap correctness no longer depends on
+                                    // this notification: on EINTR the run loop's on_interrupt() services
+                                    // devices (drive_irq_lines -> blk.poll) so a missed/coalesced eventfd
+                                    // is still handled the next time the vCPU is kicked for any reason.
                                     tokio::select! {
                                         r = wafd.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
                                         r = b.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
@@ -661,6 +672,10 @@ impl MicroVm {
         let bsp_yield = self.vp_yield.clone();
         let bsp_devices2 = self.devices.clone();
         let bsp_ctx2 = self.ctx.clone();
+        // Separate handles for on_interrupt (EINTR wake) so it can service devices/poll io_uring
+        // without competing with the dispatch closure for ownership.
+        let int_devices = self.devices.clone();
+        let int_ctx = self.ctx.clone();
         let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu);
         let _ = crate::vp::run_vp_with(
             &mut bsp_hv,
@@ -707,8 +722,16 @@ impl MicroVm {
                 }
                 crate::vp::Dispatch::Continue
             },
-            // on_interrupt: a signal-interrupted run just re-enters.
-            || {},
+            // on_interrupt: a signal (reactor kick / wake) interrupted KVM_RUN. This is the ONLY point
+            // that runs after an EINTR — dispatch is skipped on Interrupted (see vp.rs), so without
+            // doing device work here a completion that arrived while the vCPU was HLT-parked (io_uring
+            // async block I/O) is never reaped and the completion IRQ never fires: MEASURED as a vCPU
+            // frozen in kvm_vcpu_block forever waiting for its root-fs read. Reap io_uring completions
+            // and drive IRQ lines so the guest is woken with the interrupt it is waiting for.
+            move || {
+                let mut d = int_devices.lock().unwrap_or_else(|e| e.into_inner());
+                d.drive_irq_lines(&int_ctx);
+            },
             // on_exit: metrics + debug exit profile.
             |ex| {
                 metrics::global().record_exit(match ex {

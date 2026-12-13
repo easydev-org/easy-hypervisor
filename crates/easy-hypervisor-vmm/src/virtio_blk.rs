@@ -420,13 +420,14 @@ impl VirtioBlkMmio {
 
     /// Lazily create the io_uring if the disk is a raw file. qcow2 (raw_fd()==None) stays synchronous.
     fn ensure_uring(&mut self) {
-        // io_uring is OPT-IN (EHYP_URING=1). It is OFF by default because its completion-eventfd wake
-        // path can miss the reactor (a HLT-parked vCPU then waits forever on an I/O completion that did
-        // fire): MEASURED as Linux distro boots freezing at a random systemd I/O (guest clock stuck,
-        // vCPU in kvm_vcpu_block, reactor in ep_poll). The synchronous inline path is CORRECT and, on
-        // this host, already matches qemu (4.06s vs 4.09s, 5/5 boots) for boot-shaped 4 KiB I/O; the
-        // async path only wins on large bulk transfers. Enable it explicitly once the wake race is fixed.
-        if std::env::var_os("EHYP_URING").is_none() { return; }
+        // io_uring async block I/O is ENABLED by default (overlapping pread/pwrite gives queue depth
+        // for bulk sequential I/O). It is correct now that the HLT-vCPU wake is fixed: on an io_uring
+        // completion the reactor kicks the vCPU, KVM_RUN returns EINTR, and the run loop's on_interrupt()
+        // services devices (drive_irq_lines -> blk.poll) to reap the completion and raise its IRQ.
+        // Before that fix a completion landing while the vCPU was HLT-parked was never reaped (guest
+        // stuck in kvm_vcpu_block) — that was a run-loop EINTR bug, not an io_uring one.
+        // Set EHYP_NO_URING=1 to force the fully-synchronous inline path (e.g. debugging).
+        if std::env::var_os("EHYP_NO_URING").is_some() { return; }
         if self.uring.is_some() {
             return;
         }
