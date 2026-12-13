@@ -67,7 +67,6 @@ const MODERN_BAR_SIZE: u64 = 0x4000;
 // drivers (notably FreeBSD's virtio_pci and some UEFI paths) fail to map the table. Linux/NetBSD
 // follow the BIR, so a dedicated BAR is transparent to them. Table at offset 0, PBA at 0x1000 (both
 // 8-byte aligned as the MSI-X cap requires).
-const MSIX_TABLE_BAR_INDEX: usize = 1;
 const MSIX_PBA_BAR_OFFSET: u64 = 0x1000;
 const MSIX_ENTRIES: usize = 2; // vector 0 = config, vector 1 = the (single) virtqueue
 const MSIX_PBA_SIZE: u64 = 0x1000;
@@ -158,13 +157,13 @@ impl VirtioPciBlk {
         // modern windows + MSI-X. Each guest's own driver picks its transport; no per-OS knob.
         !self.legacy_mode
     }
-    /// Memory BAR index of the modern windows (transitional: BAR1 after legacy I/O BAR0; modern: BAR0).
+    /// Memory BAR index of the modern windows (shared layout rule; see virtio_pci_common).
     fn modern_bar_index(&self) -> u8 {
-        if self.is_transitional() { 1 } else { 0 }
+        pc::modern_bar_index(self.is_transitional())
     }
-    /// BAR index of the MSI-X table+PBA (transitional: BAR2; modern: BAR1).
+    /// BAR index of the MSI-X table+PBA (shared layout rule; see virtio_pci_common).
     fn msix_bar_index(&self) -> u8 {
-        if self.is_transitional() { MSIX_TABLE_BAR_INDEX as u8 + 1 } else { MSIX_TABLE_BAR_INDEX as u8 }
+        pc::msix_bar_index(self.is_transitional())
     }
 
     pub fn new(disk: Box<dyn crate::disk::Disk>, gsi: u32) -> std::io::Result<Self> {

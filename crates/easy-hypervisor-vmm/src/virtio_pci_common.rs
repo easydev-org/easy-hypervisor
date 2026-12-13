@@ -403,6 +403,27 @@ pub fn msix_cap(msix_bar: u8, msix_entries: u16, msix_enable: bool, msix_functio
     c
 }
 
+/// The PCI BAR index holding the modern virtio windows (common/notify/isr/device). In the transitional
+/// shape the legacy 0.9.5 I/O window takes BAR0, so the modern windows live at BAR1; a modern-only
+/// (or legacy-only) device keeps them at BAR0. Shared by blk and net, whose layouts are identical here.
+pub fn modern_bar_index(transitional: bool) -> u8 {
+    if transitional {
+        1
+    } else {
+        0
+    }
+}
+
+/// The PCI BAR index holding the MSI-X table+PBA: BAR2 when transitional (after the legacy I/O BAR0 and
+/// the modern windows BAR1), otherwise BAR1. Shared by blk and net.
+pub fn msix_bar_index(transitional: bool) -> u8 {
+    if transitional {
+        2
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +576,16 @@ mod tests {
         assert_ne!(mc & (1 << 14), 0); // function mask
         assert_eq!(u32::from_le_bytes([c[4], c[5], c[6], c[7]]), 1); // table BAR1 off 0
         assert_eq!(u32::from_le_bytes([c[8], c[9], c[10], c[11]]), 1 | 0x1000); // PBA BAR1 off 0x1000
+    }
+
+    #[test]
+    fn bar_indices_by_shape() {
+        // Transitional: legacy BAR0, modern BAR1, MSI-X BAR2.
+        assert_eq!(modern_bar_index(true), 1);
+        assert_eq!(msix_bar_index(true), 2);
+        // Modern-only / legacy-only: modern windows BAR0, MSI-X BAR1.
+        assert_eq!(modern_bar_index(false), 0);
+        assert_eq!(msix_bar_index(false), 1);
     }
 
 }

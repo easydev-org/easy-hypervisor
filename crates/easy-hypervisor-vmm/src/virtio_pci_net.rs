@@ -25,7 +25,6 @@ const BAR0_SIZE: u64 = 0x4000;
 // BAR1: MSI-X table (offset 0) + PBA (0x1000). Offer extra vectors (config + rx + tx + spare) so a
 // driver that wants a dedicated config vector plus one per queue (illumos vioif, OpenBSD vio) has
 // enough; queue_msix_vector only indexes 0/1 so unused entries are harmless.
-const MSIX_TABLE_BAR_INDEX: usize = 1;
 const MSIX_PBA_BAR_OFFSET: u64 = 0x1000;
 const MSIX_ENTRIES: usize = 4;
 const MSIX_PBA_SIZE: u64 = 0x1000;
@@ -218,15 +217,13 @@ impl VirtioPciNet {
         // modern windows + MSI-X. Each guest's own driver picks its transport; there is no per-OS knob.
         !self.legacy_mode && !self.no_msix
     }
-    /// BAR index that holds the modern virtio windows (common/notify/isr/device). In the transitional
-    /// shape BAR0 is the legacy I/O window, so the modern windows live at BAR1; a modern-only device
-    /// keeps them at BAR0.
+    /// BAR index that holds the modern virtio windows (shared layout rule; see virtio_pci_common).
     fn modern_bar_index(&self) -> u8 {
-        if self.is_transitional() { 1 } else { 0 }
+        pc::modern_bar_index(self.is_transitional())
     }
-    /// BAR index that holds the MSI-X table+PBA. Transitional: BAR2 (after legacy BAR0 + modern BAR1).
+    /// BAR index that holds the MSI-X table+PBA (shared layout rule; see virtio_pci_common).
     fn msix_bar_index(&self) -> u8 {
-        if self.is_transitional() { MSIX_TABLE_BAR_INDEX as u8 + 1 } else { MSIX_TABLE_BAR_INDEX as u8 }
+        pc::msix_bar_index(self.is_transitional())
     }
 
     /// VIRTIO_F_VERSION_1 (bit 32). Matches the modern base (MAC + STATUS) so the same slirp path runs.
