@@ -1,0 +1,79 @@
+name: regress-openbsd
+
+# MANUAL-ONLY regression that boots OpenBSD (pc/UEFI) on a DEDICATED self-hosted KVM runner.
+# This is one of EIGHT independent regression workflows, each pinned to its own runner label
+# (`kvm-openbsd`) so a run of one OS never shares a machine (or its CPU/RAM/kernel variance) with another.
+# It only runs on explicit `workflow_dispatch` — never on push/PR.
+#
+# Requires a self-hosted runner labelled `kvm-openbsd` with: /dev/kvm, the ehyp binary (built here unless
+# EHYP_BIN is set as a repo variable), and the easyfsmod asset(s) under /disks/fileos (+ /opt/bsdkern).
+# The guest disk is opened with overlay=true, so the source image is never written; the job PROVES this
+# by md5-comparing the disk before/after (DISK UNCHANGED_OK).
+on:
+  workflow_dispatch:
+    inputs:
+      ehyp_bin:
+        description: "path to a prebuilt ehyp (blank = build from source)"
+        required: false
+        default: ""
+      timeout_sec:
+        description: "per-OS boot timeout (seconds)"
+        required: false
+        default: "150"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regress-openbsd
+  cancel-in-progress: false
+
+jobs:
+  regress:
+    name: "OpenBSD (pc/UEFI)"
+    runs-on: [self-hosted, linux, kvm, kvm-openbsd]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify KVM
+        run: |
+          test -c /dev/kvm || { echo "::error::/dev/kvm missing on this runner"; exit 1; }
+          ls -l /dev/kvm; nproc; uname -a
+
+      - name: Resolve ehyp binary
+        id: bin
+        run: |
+          set -euo pipefail
+          if [ -n "${{ github.event.inputs.ehyp_bin }}" ]; then
+            echo "bin=${{ github.event.inputs.ehyp_bin }}" >> "$GITHUB_OUTPUT"
+          elif [ -x /usr/local/bin/ehyp ]; then
+            echo "bin=/usr/local/bin/ehyp" >> "$GITHUB_OUTPUT"
+          else
+            echo "bin=${{ github.workspace }}/target/x86_64-unknown-linux-musl/release/ehyp" >> "$GITHUB_OUTPUT"
+            echo "build=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build ehyp (if not prebuilt)
+        if: steps.bin.outputs.build == '1'
+        run: |
+          command -v protoc >/dev/null || { echo "::error::protoc required to build (apt-get install protobuf-compiler)"; exit 1; }
+          rustup target add x86_64-unknown-linux-musl
+          sh scripts/build-static.sh
+
+      - name: Boot + assert openbsd (disk pristine)
+        env:
+          EHYP_BIN: ${{ steps.bin.outputs.bin }}
+          REGRESS_TIMEOUT: ${{ github.event.inputs.timeout_sec }}
+        run: |
+          set -euo pipefail
+          bash scripts/regress-one.sh openbsd
+
+      - name: Upload serial + serve log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regress-openbsd-serial
+          path: /disks/fileos/s7-openbsd.log
+          if-no-files-found: ignore
+          retention-days: 7
