@@ -2,6 +2,7 @@
 
 #![allow(unused_imports)]
 use crate::*;
+use crate::mmio_device::MmioDevice;
 
 // Hot-path env switches go through the crate-wide cache in `envcfg` (a single memoised read per
 // variable for the process lifetime); see that module for why a bare `env::var_os` is too heavy here.
@@ -555,25 +556,24 @@ impl Devices {
                 // One declarative map instead of an order-sensitive if-chain; see mmio_map::route.
                 match crate::mmio_map::route(addr, self.hpet_enabled, ctx.split_irqchip) {
                     Some(crate::mmio_map::MmioDev::Ged) => {
-                        self.ged.read(addr, &mut data[..]);
+                        self.ged.dev_read(addr, &mut data[..]);
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::Hpet) => {
-                        self.hpet.read(addr - hpet::HPET_BASE, &mut data[..]);
+                        self.hpet.dev_read(addr, &mut data[..]);
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::IoApic2) => {
-                        self.ioapic2.read(addr, &mut data[..]);
+                        self.ioapic2.dev_read(addr, &mut data[..]);
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::IoApic0) => {
-                        self.ioapic0.read(addr, &mut data[..]);
+                        self.ioapic0.dev_read(addr, &mut data[..]);
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::Tpm) => {
-                        let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
                         if let Some(t) = self.tpm.as_mut() {
-                            t.read(tpm_off, data);
+                            t.dev_read(addr, data);
                         }
                         return ExitAction::Continue;
                     }
@@ -630,7 +630,7 @@ impl Devices {
                 // = Fixed-MMIO devices (GED / HPET / IOAPIC0 / IOAPIC2 / TPM): route by address ====
                 match crate::mmio_map::route(addr, self.hpet_enabled, ctx.split_irqchip) {
                     Some(crate::mmio_map::MmioDev::Ged) => {
-                        self.ged.write(addr, data);
+                        self.ged.dev_write(addr, data);
                         if self.ged.power_off {
                             tracing::info!("guest requested poweroff via ACPI GED");
                             return ExitAction::Stop;
@@ -642,15 +642,15 @@ impl Devices {
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::Hpet) => {
-                        self.hpet.write(addr - hpet::HPET_BASE, data);
+                        self.hpet.dev_write(addr, data);
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::IoApic2) => {
-                        self.ioapic2.write(addr, data);
+                        self.ioapic2.dev_write(addr, data);
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::IoApic0) => {
-                        self.ioapic0.write(addr, data);
+                        self.ioapic0.dev_write(addr, data);
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             let v = data
                                 .iter()
@@ -667,9 +667,8 @@ impl Devices {
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::Tpm) => {
-                        let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
                         if let Some(t) = self.tpm.as_mut() {
-                            t.write(tpm_off, data);
+                            t.dev_write(addr, data);
                         }
                         return ExitAction::Continue;
                     }
