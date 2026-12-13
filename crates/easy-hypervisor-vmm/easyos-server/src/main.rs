@@ -197,7 +197,7 @@ fn mov_len(op: u8, modrm: u8, is_imm: bool, size: usize) -> u64 {
 }
 
 struct EptScratch;
-impl EptScratch { const LAPIC: u64 = 0x0FE0_3000; }
+impl EptScratch { const LAPIC: u64 = 0x0FE0_3000; const IOAPIC: u64 = 0x0FE0_5000; }
 
 /// Fill the KVM pvclock struct at guest physical `gpa` so the guest's clocksource advances.
 fn update_kvmclock(region_va: u64, gpa: u64) {
@@ -377,6 +377,23 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // virtio-mmio IRQ: a virtio-blk I/O completed (service() set interrupt_status). Route it
             // through interrupt-window exiting (like the LAPIC tick) rather than a raw 0x4016 write,
             // because a raw external-interrupt injection isn't reliably delivered to the guest here.
+            // With the IOAPIC EPT-mapped (FreeBSD/NetBSD), the guest's IOREGSEL/IOWIN writes land in the
+            // IOAPIC scratch page, not a trapped model, so service_ioapic never sees them. Poll the
+            // scratch: [0]=last IOREGSEL, [0x10]=last IOWIN. When the selector is the low word of the
+            // GSI-5 (0x10+2*5=0x1A) or GSI-10 (0x24) redirection entry, latch the vector so virtio
+            // completions can be injected on it.
+            {
+                let sb = region_va + EptScratch::IOAPIC;
+                let sel = unsafe { core::ptr::read_volatile((sb) as *const u32) };
+                let win = unsafe { core::ptr::read_volatile((sb + 0x10) as *const u32) };
+                if (sel == 0x10 + 2*5 || sel == 0x10 + 2*10) {
+                    let vec = (win & 0xff) as u32;
+                    if vec >= 0x20 && vec < 0xff {
+                        const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
+                        unsafe { core::ptr::write_volatile((region_va + VEC10_SCRATCH) as *mut u32, vec); }
+                    }
+                }
+            }
             if unsafe { (*blk).irq_pending() } {
                 // Level-triggered, but re-raise periodically while the line stays asserted: a driver may
                 // drain the used ring without writing InterruptACK (0x64), leaving irq_pending() true.
