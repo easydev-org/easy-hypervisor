@@ -379,6 +379,30 @@ pub fn msi_for(
     Some((addr, e.msg_data))
 }
 
+/// The 12-byte PCI MSI-X capability image (PCI 3.0 6.8.2), with the LIVE Message Control bits
+/// (enable / function-mask) and the table/PBA BAR+offset encoding. Devices serve this from a byte
+/// offset within the capability (`off - 0x84`); it must match what [`build_caps`] emits. All three PCI
+/// virtio devices re-built this identical image in their `config_read`.
+pub fn msix_cap(msix_bar: u8, msix_entries: u16, msix_enable: bool, msix_function_mask: bool) -> [u8; 12] {
+    let mut c = [0u8; 12];
+    c[0] = 0x11; // PCI_CAP_ID_MSIX
+    c[1] = 0x00; // next: end of chain
+    let mut mc: u16 = msix_entries.saturating_sub(1); // Table Size = N-1
+    if msix_function_mask {
+        mc |= 1 << 14;
+    }
+    if msix_enable {
+        mc |= 1 << 15;
+    }
+    c[2..4].copy_from_slice(&mc.to_le_bytes());
+    // Table at msix_bar offset 0, PBA at msix_bar offset 0x1000 (8-byte aligned, as required).
+    let tbl: u32 = msix_bar as u32;
+    let pba: u32 = msix_bar as u32 | 0x1000;
+    c[4..8].copy_from_slice(&tbl.to_le_bytes());
+    c[8..12].copy_from_slice(&pba.to_le_bytes());
+    c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +543,18 @@ mod tests {
         let mut masked = table;
         masked[1].vector_ctl = 1;
         assert_eq!(msi_for(&masked, &vectors, 0, true, false), None); // masked entry
+    }
+
+    #[test]
+    fn msix_cap_live_bits_and_bar() {
+        let c = msix_cap(1, 2, true, true);
+        assert_eq!(c[0], 0x11);
+        let mc = u16::from_le_bytes([c[2], c[3]]);
+        assert_eq!(mc & 0x07ff, 1); // Table Size = 2-1
+        assert_ne!(mc & (1 << 15), 0); // enable
+        assert_ne!(mc & (1 << 14), 0); // function mask
+        assert_eq!(u32::from_le_bytes([c[4], c[5], c[6], c[7]]), 1); // table BAR1 off 0
+        assert_eq!(u32::from_le_bytes([c[8], c[9], c[10], c[11]]), 1 | 0x1000); // PBA BAR1 off 0x1000
     }
 
 }

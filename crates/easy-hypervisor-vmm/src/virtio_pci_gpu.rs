@@ -234,19 +234,8 @@ impl PciDeviceInfo for VirtioPciGpu {
     fn config_read(&self, off: u8) -> Option<u8> {
         let msix_at: u8 = 0x84;
         if off >= msix_at && off < msix_at + 12 {
-            let mut c = [0u8; 12];
-            c[0] = 0x11; // PCI_CAP_ID_MSIX
-            c[1] = 0x00;
-            let mut mc: u16 = (MSIX_ENTRIES as u16) - 1;
-            if self.msix_function_mask {
-                mc |= 1 << 14;
-            }
-            if self.msix_enable {
-                mc |= 1 << 15;
-            }
-            c[2..4].copy_from_slice(&mc.to_le_bytes());
-            c[4..8].copy_from_slice(&(1u32).to_le_bytes()); // BAR1, table offset 0
-            c[8..12].copy_from_slice(&(1u32 | 0x1000u32).to_le_bytes()); // BAR1, PBA offset 0x1000
+            // MSI-X table+PBA live in BAR1 (offset 0 / 0x1000), matching build_caps.
+            let c = pc::msix_cap(1, MSIX_ENTRIES as u16, self.msix_enable, self.msix_function_mask);
             return Some(c[(off - msix_at) as usize]);
         }
         None

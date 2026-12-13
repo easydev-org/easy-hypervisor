@@ -509,21 +509,7 @@ impl PciDeviceInfo for VirtioPciNet {
         }
         let mbar = self.msix_bar_index();
         if off >= MSIX_CAP_AT && off < MSIX_CAP_AT + 12 {
-            let mut c = [0u8; 12];
-            c[0] = 0x11;
-            c[1] = 0x00;
-            let mut mc: u16 = (MSIX_ENTRIES as u16) - 1;
-            if self.msix_function_mask {
-                mc |= 1 << 14;
-            }
-            if self.msix_enable {
-                mc |= 1 << 15;
-            }
-            c[2..4].copy_from_slice(&mc.to_le_bytes());
-            let tbl: u32 = (mbar as u32) | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
-            c[4..8].copy_from_slice(&tbl.to_le_bytes());
-            let pba: u32 = (mbar as u32) | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
-            c[8..12].copy_from_slice(&pba.to_le_bytes());
+            let c = pc::msix_cap(mbar, MSIX_ENTRIES as u16, self.msix_enable, self.msix_function_mask);
             return Some(c[(off - MSIX_CAP_AT) as usize]);
         }
         None
