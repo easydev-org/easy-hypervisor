@@ -1,0 +1,13 @@
+machine = "pc"
+memory_mib = 3072
+vcpus = 1
+pci = true
+irqchip = "kernel"
+work_dir = "/tmp/ehyp-ovl"
+serial_log = "/tmp/ehyp-s7-dragonfly.log"
+[firmware]
+code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
+vars = "/tmp/ehyp-s7-dragonfly.fd"
+[[disks]]
+path = "/tmp/ehyp-dragonfly.raw"
+overlay = true
