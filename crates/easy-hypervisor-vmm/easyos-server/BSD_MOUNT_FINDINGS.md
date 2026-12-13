@@ -96,6 +96,33 @@ GET_ID).
 
 ## Next steps (need FreeBSD-internal tracing)
 
+LATEST (with the stride fix in place): the virtio device is provably fully correct —
+FreeBSD's GET_ID (type 8) and its last-sector disklabel READ both complete
+(`next_used == 2`), and the guest then idles at `hlt` (RIP 0x8091b8e3 = `sched_ule_idletd`/
+hlt). BUT: FreeBSD **never reads INTERRUPT_STATUS (0x60) nor writes INTERRUPT_ACK (0x64)**
+during or after those completions — i.e. its `vtblk_vq_intr` ISR never runs. We DO inject
+the latched vector 0x30 (FreeBSD's `intpin 10 -> vector 48` from `ioapic0`) via the
+interrupt-window (reason-7) path, and there is NO VM-entry failure (`VMFAIL` absent). The
+LAPIC **timer** vector injected the same way does wake the CPU (time advances), so IDT
+delivery works in general.
+
+=> The remaining bug is narrow: **the virtio completion IRQ (vector 0x30, IOAPIC GSI-10)
+is not being dispatched to FreeBSD's `vtblk_vq_intr` handler**, so the async mount bio
+never gets `biodone()`, the GEOM taste thread sleeps, and root mount stalls. Likely
+causes to investigate next:
+  - FreeBSD's `intr`/IOAPIC layer expects the interrupt through the EPT-mapped IOAPIC
+    (level-triggered pin 10) with proper IRR/ISR/EOI bookkeeping; a raw VM-entry vector
+    injection may be treated as spurious (no IOAPIC EOI source). Try delivering via the
+    IOAPIC page (assert the redirection-entry remote-IRR / model the IOAPIC so its
+    interrupt flows through FreeBSD's normal GSI path).
+  - Or `virtqueue_enable_intr`/`disable_intr` state: FreeBSD may have the queue interrupt
+    disabled after its initial `vtblk_poll_request` (GET_ID) path and only re-enables on a
+    path we don't trigger.
+  - Verify FreeBSD actually installed IDT[0x30] with the vtblk handler at that point.
+
+## Earlier next steps (still valid)
+
+
 
 
 This is past what can be cracked by observing MMIO alone. Suggested:
