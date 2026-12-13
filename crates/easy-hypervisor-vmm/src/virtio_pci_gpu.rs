@@ -123,24 +123,24 @@ impl VirtioPciGpu {
         // -> "failed to find virt queues" (-22), and OVMF's VirtioGpuDxe likewise.
         let q = &self.core.queues[(self.queue_select as usize).min(1)];
         let mut img = [0u8; 0x40];
-        img[0x00..0x04].copy_from_slice(&self.core.device_features_sel.to_le_bytes());
+        img[0x00..0x04].copy_from_slice(&self.core.tp.device_features_sel.to_le_bytes());
         img[0x04..0x08].copy_from_slice(
             &self
                 .core
-                .device_features(self.core.device_features_sel)
+                .device_features(self.core.tp.device_features_sel)
                 .to_le_bytes(),
         );
-        img[0x08..0x0c].copy_from_slice(&self.core.driver_features_sel.to_le_bytes());
-        let df = if self.core.driver_features_sel == 0 {
-            (self.core.driver_features & 0xffff_ffff) as u32
+        img[0x08..0x0c].copy_from_slice(&self.core.tp.driver_features_sel.to_le_bytes());
+        let df = if self.core.tp.driver_features_sel == 0 {
+            (self.core.tp.driver_features & 0xffff_ffff) as u32
         } else {
-            (self.core.driver_features >> 32) as u32
+            (self.core.tp.driver_features >> 32) as u32
         };
         img[0x0c..0x10].copy_from_slice(&df.to_le_bytes());
         img[0x10..0x12].copy_from_slice(&0u16.to_le_bytes()); // msix_config
         img[0x12..0x14].copy_from_slice(&NUM_QUEUES.to_le_bytes()); // num_queues
-        img[0x14] = self.core.status as u8;
-        img[0x15] = self.core.config_generation as u8;
+        img[0x14] = self.core.tp.status as u8;
+        img[0x15] = self.core.tp.config_generation as u8;
         img[0x16..0x18].copy_from_slice(&self.queue_select.to_le_bytes());
         let qsize = if q.num == 0 {
             QUEUE_MAX as u16
@@ -179,11 +179,11 @@ impl VirtioPciGpu {
         // Fields are at their true struct offsets; writes are usually word/dword aligned to them.
         let off = off as usize;
         match off {
-            0x00 => self.core.device_features_sel = Self::u32_at(data),
-            0x08 => self.core.driver_features_sel = Self::u32_at(data),
+            0x00 => self.core.tp.device_features_sel = Self::u32_at(data),
+            0x08 => self.core.tp.driver_features_sel = Self::u32_at(data),
             0x0c => self
                 .core
-                .set_driver_features(self.core.driver_features_sel, Self::u32_at(data)),
+                .set_driver_features(self.core.tp.driver_features_sel, Self::u32_at(data)),
             0x14 => {
                 if !data.is_empty() {
                     self.core.set_status(data[0] as u32);
@@ -314,7 +314,7 @@ impl PciDeviceInfo for VirtioPciGpu {
                     // INTx. MEASURED: only clearing interrupt_status here left irq_pending set, so
                     // irq_actions() kept re-asserting GSI16 forever (100k+ ISR reads = an interrupt
                     // storm that corrupted timing and crashed guests at random kernel addresses).
-                    let v = self.core.interrupt_status;
+                    let v = self.core.tp.interrupt_status;
                     self.core.ack_interrupt(v);
                     data[0] = v as u8;
                     for b in data.iter_mut().skip(1) {

@@ -20,6 +20,7 @@
 use crate::hv::GuestMem;
 
 use crate::virtio_ring;
+use crate::virtio_mmio;
 
 // virtio-mmio register offsets (same layout as the other devices).
 const MAGIC: u64 = 0x000;
@@ -141,14 +142,8 @@ pub type SharedFb = std::sync::Arc<std::sync::Mutex<Framebuffer>>;
 
 /// The transport-independent virtio-gpu device state and command logic.
 pub struct GpuCore {
-    pub device_features_sel: u32,
-    pub driver_features: u64,
-    pub driver_features_sel: u32,
-    pub queue_sel: u32,
+    pub tp: virtio_mmio::Transport,
     pub queues: [Queue; 2], // 0 = control, 1 = cursor
-    pub interrupt_status: u32,
-    pub status: u32,
-    pub config_generation: u32,
     pub events_read: u32,
     resources: std::collections::BTreeMap<u32, Resource2D>,
     /// scanout id -> resource id (0 = none).
@@ -174,14 +169,8 @@ impl GpuCore {
             generation: 0,
         }));
         GpuCore {
-            device_features_sel: 0,
-            driver_features: 0,
-            driver_features_sel: 0,
-            queue_sel: 0,
+            tp: virtio_mmio::Transport::new(),
             queues: [Queue::new(), Queue::new()],
-            interrupt_status: 0,
-            status: 0,
-            config_generation: 0,
             events_read: 0,
             resources: std::collections::BTreeMap::new(),
             scanouts: [0; MAX_SCANOUTS],
@@ -244,22 +233,22 @@ impl GpuCore {
 
     pub fn set_driver_features(&mut self, sel: u32, val: u32) {
         if sel == 0 {
-            self.driver_features = (self.driver_features & !0xffff_ffff) | val as u64;
+            self.tp.driver_features = (self.tp.driver_features & !0xffff_ffff) | val as u64;
         } else {
-            self.driver_features = (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
+            self.tp.driver_features = (self.tp.driver_features & 0xffff_ffff) | ((val as u64) << 32);
         }
     }
 
     pub fn set_status(&mut self, val: u32) {
-        self.status = val;
+        self.tp.status = val;
         if val == 0 {
             self.queues = [Queue::new(), Queue::new()];
         }
     }
 
     pub fn ack_interrupt(&mut self, val: u32) {
-        self.interrupt_status &= !val;
-        if self.interrupt_status == 0 {
+        self.tp.interrupt_status &= !val;
+        if self.tp.interrupt_status == 0 {
             self.irq_pending = false;
             self.deassert = true;
         }
@@ -317,7 +306,7 @@ impl GpuCore {
     }
 
     fn raise_interrupt(&mut self) {
-        self.interrupt_status |= 1;
+        self.tp.interrupt_status |= 1;
         self.irq_pending = true;
         self.deassert = false;
     }
@@ -634,93 +623,45 @@ impl VirtioGpuMmio {
     }
 
     pub fn read(&self, offset: u64, data: &mut [u8]) {
-        let val: u32 = match offset {
-            MAGIC => MAGIC_VIRT,
-            VERSION => 2,
-            DEVICE_ID => DEVICE_ID_GPU,
-            VENDOR_ID => VENDOR,
-            QUEUE_NUM_MAX => QUEUE_MAX,
-            // qemu virtio-mmio returns -1 for SHM length = "no shared-memory region".
-            SHM_LEN_LOW | SHM_LEN_HIGH => 0xFFFF_FFFF,
-            INTERRUPT_STATUS => self.core.interrupt_status,
-            STATUS => self.core.status,
-            CONFIG_GENERATION => self.core.config_generation,
-            DEVICE_FEATURES => self.core.device_features(self.core.device_features_sel),
-            _ if offset >= CONFIG_SPACE => {
-                let cfg = self.core.config_bytes();
-                let i = (offset - CONFIG_SPACE) as usize;
-                for (k, b) in data.iter_mut().enumerate() {
-                    *b = cfg.get(i + k).copied().unwrap_or(0);
-                }
-                return;
+        // qemu virtio-mmio returns 0xFFFFFFFF for the SHM length ("no shared-memory region"); this is a
+        // gpu-specific register pair, handled here before the shared decode.
+        if offset == SHM_LEN_LOW || offset == SHM_LEN_HIGH {
+            for (k, b) in data.iter_mut().enumerate() {
+                *b = 0xFFu32.to_le_bytes().get(k).copied().unwrap_or(0);
             }
-            _ => 0,
-        };
-        let bytes = val.to_le_bytes();
-        for (k, b) in data.iter_mut().enumerate() {
-            *b = bytes.get(k).copied().unwrap_or(0);
+            return;
         }
+        virtio_mmio::read(&self.core.tp, &self.core, &self.core.queues, offset, data);
     }
 
     pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
-        let mut v = [0u8; 4];
-        for (i, b) in data.iter().take(4).enumerate() {
-            v[i] = *b;
-        }
-        let val = u32::from_le_bytes(v);
-        let q = (self.core.queue_sel as usize).min(1);
-        match offset {
-            DEVICE_FEATURES_SEL => self.core.device_features_sel = val,
-            DRIVER_FEATURES => self
-                .core
-                .set_driver_features(self.core.driver_features_sel, val),
-            DRIVER_FEATURES_SEL => self.core.driver_features_sel = val,
-            QUEUE_SEL => self.core.queue_sel = val,
-            QUEUE_NUM => self.core.queues[q].set_num(val),
-            QUEUE_READY => {
-                self.core.queues[q].set_ready(val != 0);
-            }
-            QUEUE_DESC_LOW => {
-                let d = &mut self.core.queues[q].desc;
-                *d = (*d & !0xffff_ffff) | val as u64;
-            }
-            QUEUE_DESC_HIGH => {
-                let d = &mut self.core.queues[q].desc;
-                *d = (*d & 0xffff_ffff) | ((val as u64) << 32);
-            }
-            QUEUE_DRIVER_LOW => {
-                let a = &mut self.core.queues[q].avail;
-                *a = (*a & !0xffff_ffff) | val as u64;
-            }
-            QUEUE_DRIVER_HIGH => {
-                let a = &mut self.core.queues[q].avail;
-                *a = (*a & 0xffff_ffff) | ((val as u64) << 32);
-            }
-            QUEUE_DEVICE_LOW => {
-                let u = &mut self.core.queues[q].used;
-                *u = (*u & !0xffff_ffff) | val as u64;
-            }
-            QUEUE_DEVICE_HIGH => {
-                let u = &mut self.core.queues[q].used;
-                *u = (*u & 0xffff_ffff) | ((val as u64) << 32);
-            }
-            QUEUE_NOTIFY => {
-                self.core.notify(val, mem);
+        let outcome = virtio_mmio::write(&mut self.core.tp, &mut self.core.queues, 2, offset, data);
+        match outcome {
+            virtio_mmio::WriteOutcome::Notify(idx) => {
+                self.core.notify(idx as u32, mem);
                 return true;
             }
-            INTERRUPT_ACK => self.core.ack_interrupt(val),
-            STATUS => self.core.set_status(val),
-            _ if offset >= CONFIG_SPACE => {
-                let coff = offset - CONFIG_SPACE;
-                if coff == CFG_EVENTS_CLEAR {
-                    if let Some(&b) = data.first() {
-                        self.core.clear_events(b as u32);
-                    }
+            virtio_mmio::WriteOutcome::InterruptAck(val) => self.core.ack_interrupt(val),
+            virtio_mmio::WriteOutcome::StatusReset => self.core.set_status(0),
+            virtio_mmio::WriteOutcome::Extra(off, _) => {
+                // CONFIG writes: only events_clear is writable (virtio-gpu spec).
+                if off >= CONFIG_SPACE && (off - CONFIG_SPACE) == CFG_EVENTS_CLEAR {
+                    if let Some(&b) = data.first() { self.core.clear_events(b as u32); }
                 }
             }
-            _ => {}
+            virtio_mmio::WriteOutcome::None => {}
         }
         false
+    }
+}
+
+
+impl crate::virtio_mmio::DevInfo for GpuCore {
+    fn device_id(&self) -> u32 { DEVICE_ID_GPU }
+    fn features_word(&self, sel: u32) -> u32 { self.device_features(sel) }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        let c = GpuCore::config_bytes(self);
+        out.extend_from_slice(&c);
     }
 }
 
