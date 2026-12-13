@@ -21,6 +21,7 @@
 //! `virtio_mmio`; this file keeps only the balloon-specific parts.
 
 use crate::hv::GuestMem;
+use crate::virtio_dev::MmioVirtio;
 use crate::virtio_mmio::{self, DevInfo, Transport, WriteOutcome};
 use crate::virtio_ring;
 
@@ -207,6 +208,16 @@ fn return_page_to_host(addr: usize) -> bool {
 /// Re-fault a page the guest gave back: write one zero byte so the mapping is populated again.
 fn refault_page<M: GuestMem>(mem: &M, pa: u64) -> bool {
     mem.write_obj(0u8, pa).is_ok()
+}
+
+
+impl MmioVirtio for VirtioBalloonMmio {
+    fn device_id(&self) -> u32 { 5 }
+    fn read(&self, off: u64, data: &mut [u8]) { VirtioBalloonMmio::read(self, off, data) }
+    fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioBalloonMmio::write(self, off, data, mem); }
+    fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
+    fn request_inflate(&mut self, pages: u32) { VirtioBalloonMmio::request_inflate(self, pages) }
+    fn balloon_actual(&self) -> u32 { VirtioBalloonMmio::actual_pages(self) }
 }
 
 #[cfg(test)]

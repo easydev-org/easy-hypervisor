@@ -29,6 +29,7 @@ use std::sync::Arc;
 use crate::hv::GuestMem;
 use crate::virtio_ring;
 use crate::virtio_mmio;
+use crate::virtio_dev::MmioVirtio;
 
 // virtio-mmio register offsets
 const MAGIC: u64 = 0x000;
@@ -780,6 +781,20 @@ impl crate::virtio_mmio::DevInfo for VirtioBlkMmio {
         }).unwrap_or(false);
         tval | u32::from(pending)
     }
+}
+
+
+impl MmioVirtio for VirtioBlkMmio {
+    fn device_id(&self) -> u32 { 2 }
+    fn install_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) { VirtioBlkMmio::install_worker(self, w) }
+    fn read(&self, off: u64, data: &mut [u8]) { VirtioBlkMmio::read(self, off, data) }
+    fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioBlkMmio::write(self, off, data, mem); }
+    fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
+    fn take_worker_irq(&mut self) -> bool { VirtioBlkMmio::take_worker_irq(self) }
+    fn poll(&mut self, mem: &vm_memory::GuestMemoryMmap) { VirtioBlkMmio::poll(self, mem); }
+    fn wake_fd(&self) -> Option<std::os::unix::io::RawFd> { VirtioBlkMmio::wake_fd(self) }
+    fn worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> { VirtioBlkMmio::worker_fds(self) }
+    fn init_async(&mut self) { VirtioBlkMmio::init_async(self) }
 }
 
 #[cfg(test)]

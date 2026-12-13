@@ -42,21 +42,18 @@ pub struct Devices {
     pub(crate) virtio_msi_latch: [bool; 48],
     pub(crate) serial: Option<uart8250::SharedSink>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
-    pub(crate) blk: Option<VirtioBlkMmio>,
+    /// virtio-mmio device registry: (guest-physical base, device). One uniform path dispatches MMIO,
+    /// drives IRQs (iterate), and polls async completions for every virtio-mmio device. Adding one is
+    /// `virtio.push((base, Box::new(dev)))`; see virtio_dev::MmioVirtio.
+    pub(crate) virtio: Vec<(u64, Box<dyn crate::virtio_dev::MmioVirtio>)>,
     /// virtio-net over a second virtio-mmio transport, if config.net is set.
-    pub(crate) net: Option<VirtioNetMmio>,
     /// virtio-gpu over a third virtio-mmio transport, if config.display is set.
-    pub(crate) gpu: Option<VirtioGpuMmio>,
     /// Optional virtio-input devices (keyboard + tablet) over extra virtio-mmio slots, fed from VNC.
     /// Gated behind EASY_HYPERVISOR_INPUT because the guest kernel must have CONFIG_VIRTIO_INPUT to bind them.
-    pub(crate) input_kbd: Option<virtio_input::VirtioInput>,
-    pub(crate) input_tab: Option<virtio_input::VirtioInput>,
     /// virtio-balloon, when machine.balloon. Holds the RAM host base for madvise.
-    pub(crate) balloon: Option<virtio_balloon::VirtioBalloonMmio>,
     /// TPM 2.0 TIS over MMIO, when machine.tpm. Relays TPM commands to an external swtpm socket.
     pub(crate) tpm: Option<tpm_tis::TpmTis>,
     /// A block device hot-added at runtime on slot 6 (machine.hotplug reserves the ACPI slot).
-    pub(crate) hot_blk: Option<VirtioBlkMmio>,
     /// Shared queue of VNC input events (key/pointer) drained into the input devices each loop.
     pub(crate) input_events:
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>,
@@ -116,18 +113,31 @@ impl Devices {
         self.display_fb.clone()
     }
 
+    /// True if a virtio-mmio device with this id (blk=2, net=1, gpu=16, input=18, balloon=5) exists.
+    pub fn virtio_has(&self, device_id: u32) -> bool {
+        self.virtio.iter().any(|(_, d)| d.device_id() == device_id)
+    }
+
+    /// The first virtio-mmio device with this id (mutable), for run-loop wiring (e.g. blk async setup).
+    pub fn virtio_find_mut(&mut self, device_id: u32) -> Option<&mut (dyn crate::virtio_dev::MmioVirtio + 'static)> {
+        self.virtio
+            .iter_mut()
+            .find(|(_, d)| d.device_id() == device_id)
+            .map(|(_, d)| d.as_mut())
+    }
+
     /// Ask the guest to give back `pages` pages via virtio-balloon (no-op if balloon is disabled).
     /// This writes config `num_pages` and raises a config interrupt; the guest's balloon driver then
     /// inflates on its own. Drive it from a host loop / metrics threshold for memory overcommit.
     pub fn request_balloon(&mut self, pages: u32) {
-        if let Some(b) = self.balloon.as_mut() {
-            b.request_inflate(pages);
+        for (_, d) in self.virtio.iter_mut() {
+            d.request_inflate(pages);
         }
     }
 
     /// Pages the guest has currently ballooned (returned to the host).
     pub fn balloon_actual(&self) -> u32 {
-        self.balloon.as_ref().map(|b| b.actual_pages()).unwrap_or(0)
+        self.virtio.iter().map(|(_, d)| d.balloon_actual()).sum()
     }
 
     /// HOT-ADD a block device at the spare slot 6 (requires `machine.hotplug` so the ACPI node exists).
@@ -139,14 +149,15 @@ impl Devices {
         path: &str,
         work_dir: &str,
     ) -> Result<(), VmmError> {
-        if self.hot_blk.is_some() {
+        const HOT_BASE: u64 = crate::VIRTIO_MMIO_BASE + 6 * crate::virtio_dev::VIRTIO_MMIO_WINDOW;
+        if self.virtio.iter().any(|(b, _)| *b == HOT_BASE) {
             return Err(VmmError::Load("hotplug slot 6 already occupied".into()));
         }
         let file = diskfile::open_disk(path, false, work_dir)
             .map_err(|e| VmmError::Load(format!("hotplug open {path}: {e}")))?;
         let dev = VirtioBlkMmio::new(file, ctx.virtio_irq_base + 6)
             .map_err(|e| VmmError::Load(format!("hotplug blk: {e}")))?;
-        self.hot_blk = Some(dev);
+        self.virtio.push((HOT_BASE, Box::new(dev)));
         // Nudge the guest to rescan the virtio-mmio bus: raise a GED device-hotplug event (bit 2) and
         // IRQ9, matching qemu's ACPI hotplug notify. The guest's acpi_ged handler reads it.
         self.ged.set_event(1 << 2);
@@ -158,7 +169,9 @@ impl Devices {
     /// HOT-REMOVE the slot-6 block device (the guest should unmount first; we detach the device and the
     /// next MMIO access to the slot returns all-ones as an absent device would).
     pub fn hotunplug_disk(&mut self, ctx: &DevCtx) -> bool {
-        if self.hot_blk.take().is_some() {
+        let hot_base = crate::VIRTIO_MMIO_BASE + 6 * crate::virtio_dev::VIRTIO_MMIO_WINDOW;
+        if let Some(pos) = self.virtio.iter().position(|(b, _)| *b == hot_base) {
+            self.virtio.remove(pos);
             self.ged.set_event(1 << 2);
             let _ = ctx.vm.set_irq_line(9, true);
             tracing::info!("hotplug: virtio-blk at slot 6 removed");
@@ -345,8 +358,8 @@ impl Devices {
         // used entries, and submit any requests the guest queued while we were in KVM_RUN. This is what
         // lets queue depth form; doing it before KVM_RUN means a completed read raises its IRQ and
         // wakes the guest on the very next entry. Cheap and non-blocking when nothing is pending.
-        if let Some(b) = self.blk.as_mut() {
-            b.poll(&ctx.memory);
+        for (_, d) in self.virtio.iter_mut() {
+            d.poll(&ctx.memory);
         }
         // Advance the userspace i8254 PIT by the wall-clock elapsed since the last call, so its
         // counters actually decrement and IRQ0 fires. NetBSD's `delay()` polls the PIT counter; if
@@ -383,13 +396,8 @@ impl Devices {
         // Pump frames the TAP reader thread received into the guest RX queue. This must run before the
         // net IRQ delivery below so a freshly-queued frame asserts the line in the same pass. When
         // there is no tap backend this is a cheap no-op.
-        if self.net.is_some() {
-            let mem = ctx.memory.clone();
-            if let Some(n) = self.net.as_mut() {
-                if n.pump_tap_rx(&mem) {
-                    n.irq_pending = true;
-                }
-            }
+        for (_, d) in self.virtio.iter_mut() {
+            d.pump_rx(&ctx.memory);
         }
         // Pump the PCI virtio-net's slirp TCP forwarder (pc machine): deliver host->guest data even
         // when the guest is idle, so the reverse agent's replies reach it.
@@ -402,63 +410,18 @@ impl Devices {
             }
         }
         // Drain VNC input events into the virtio-input devices and deliver them to the guest.
-        if self.input_kbd.is_some() || self.input_tab.is_some() {
+        {
             let evs: Vec<virtio_input::InputEvent> = {
                 let mut q = self.input_events.lock().unwrap_or_else(|e| e.into_inner());
                 q.drain(..).collect()
             };
             for ev in evs {
-                // Pointer/ABS events go to the tablet; key events to the keyboard.
-                if ev.type_ == 0x03 /* EV_ABS */ || ev.type_ == 0x02
-                /* EV_REL */
-                {
-                    if let Some(t) = self.input_tab.as_mut() {
-                        t.pending.push_back(ev);
-                    }
-                    if let Some(k) = self.input_kbd.as_mut() {
-                        k.pending.push_back(ev);
-                    }
-                } else {
-                    if let Some(k) = self.input_kbd.as_mut() {
-                        k.pending.push_back(ev);
-                    }
-                    if let Some(t) = self.input_tab.as_mut() {
-                        t.pending.push_back(ev);
-                    }
+                for (_, d) in self.virtio.iter_mut() {
+                    d.push_input(ev.clone());
                 }
             }
-            let mem = ctx.memory.clone();
-            let mut kbd_irq = false;
-            let mut tab_irq = false;
-            if let Some(k) = self.input_kbd.as_mut() {
-                kbd_irq = k.flush_events(&mem);
-            }
-            if let Some(t) = self.input_tab.as_mut() {
-                tab_irq = t.flush_events(&mem);
-            }
-            // Deliver a level interrupt on the input GSIs. GSI<24 (acpi=off, in-kernel IOAPIC0) uses
-            // KVM_IRQ_LINE; GSI>=24 (ACPI-on, our ioapic2) must be injected as an MSI through the
-            // guest-programmed IOAPIC2 redirection entry, exactly like blk/net/gpu — KVM's in-kernel
-            // irqchip has no route for those. The latch avoids re-injecting while the level is high.
-            let kbd_gsi = ctx.virtio_irq_base + 3;
-            let tab_gsi = ctx.virtio_irq_base + 4;
-            let kbd_deassert = self.input_kbd.as_ref().map(|k| k.deassert).unwrap_or(false);
-            let tab_deassert = self.input_tab.as_ref().map(|t| t.deassert).unwrap_or(false);
-            if let Some(k) = self.input_kbd.as_mut() {
-                k.deassert = false;
-            }
-            if let Some(t) = self.input_tab.as_mut() {
-                t.deassert = false;
-            }
-            if kbd_irq {
-                self.inject_irq(kbd_gsi, true, ctx);
-            } else if kbd_deassert {
-                self.inject_irq(kbd_gsi, false, ctx);
-            }
-            if tab_irq {
-                self.inject_irq(tab_gsi, true, ctx);
-            } else if tab_deassert {
-                self.inject_irq(tab_gsi, false, ctx);
+            for (_, d) in self.virtio.iter_mut() {
+                d.flush_input(&ctx.memory);
             }
         }
         // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
@@ -489,54 +452,26 @@ impl Devices {
         // which picks the transport (IOAPIC2 MSI for GSI>=24, IOAPIC0 MSI under split, else
         // KVM_IRQ_LINE) and edge-latches MSI lines. The old code had a separate hand-written block for
         // each layout, which is exactly how a completion path went missing under split before.
-        let base = ctx.virtio_irq_base;
-        {
-            // (blk_gsi, net_gsi, gpu_gsi, balloon_gsi, hot_gsi) -> (present, pending, deassert)
-            let blk_worker_irq = self.blk.as_mut().map(|b| b.take_worker_irq()).unwrap_or(false);
-            if blk_worker_irq {
-                let gsi = ctx.virtio_irq_base;
-                self.inject_irq(gsi, true, ctx);
+        // = VIRTIO-mmio IRQ DELIVERY (ONE path for every device and every layout) =========
+        // Each device reports its completion edge (pending, deassert) and any async-worker IRQ; convert
+        // its base to a slot -> GSI (virtio_irq_base + slot) and inject via the single primitive.
+        let vbase = ctx.virtio_irq_base;
+        let mmio_base = crate::VIRTIO_MMIO_BASE;
+        let slot_of = |base: u64| ((base.wrapping_sub(mmio_base)) / crate::virtio_dev::VIRTIO_MMIO_WINDOW) as u32;
+        let mut edges: Vec<(u32, bool, bool)> = Vec::with_capacity(self.virtio.len());
+        for (base, d) in self.virtio.iter_mut() {
+            let gsi = vbase + slot_of(*base);
+            if d.take_worker_irq() {
+                edges.push((gsi, true, false));
             }
-            let blk = self.blk.as_mut().map(|b| {
-                let p = b.irq_pending;
-                let d = std::mem::take(&mut b.deassert);
-                (p, d)
-            });
-            let net = self.net.as_mut().map(|n| {
-                let p = n.irq_pending;
-                let d = std::mem::take(&mut n.deassert);
-                (p, d)
-            });
-            let gpu = self.gpu.as_mut().map(|g| {
-                let p = g.core.irq_pending;
-                let d = std::mem::take(&mut g.core.deassert);
-                (p, d)
-            });
-            let bal = self.balloon.as_mut().map(|b| {
-                let p = b.irq_pending;
-                let d = std::mem::take(&mut b.deassert);
-                (p, d)
-            });
-            let hot = self.hot_blk.as_mut().map(|b| {
-                let p = b.irq_pending;
-                let d = std::mem::take(&mut b.deassert);
-                (p, d)
-            });
-            let devs: [(u32, Option<(bool, bool)>); 5] = [
-                (base, blk),
-                (base + 1, net),
-                (base + 2, gpu),
-                (base + 5, bal),
-                (base + 6, hot),
-            ];
-            for (gsi, sig) in devs {
-                if let Some((pending, deassert)) = sig {
-                    if deassert {
-                        self.inject_irq(gsi, false, ctx);
-                    } else if pending {
-                        self.inject_irq(gsi, true, ctx);
-                    }
-                }
+            let (pending, deassert) = d.irq_state();
+            edges.push((gsi, pending, deassert));
+        }
+        for (gsi, pending, deassert) in edges {
+            if deassert {
+                self.inject_irq(gsi, false, ctx);
+            } else if pending {
+                self.inject_irq(gsi, true, ctx);
             }
         }
 

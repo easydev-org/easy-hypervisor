@@ -353,14 +353,8 @@ impl MicroVm {
             smp: config.smp,
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
-                blk: None,
-                net: None,
-                gpu: None,
-                input_kbd: None,
-                input_tab: None,
-                balloon: None,
+                virtio: Vec::new(),
                 tpm: None,
-                hot_blk: None,
                 input_events: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::VecDeque::new(),
                 )),
@@ -628,14 +622,8 @@ impl MicroVm {
             smp: config.smp,
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
-                blk: None,
-                net: None,
-                gpu: None,
-                input_kbd: None,
-                input_tab: None,
-                balloon: None,
+                virtio: Vec::new(),
                 tpm: None,
-                hot_blk: None,
                 input_events: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::VecDeque::new(),
                 )),

@@ -93,7 +93,8 @@ pub mod virtio_gpu;
 pub mod virtio_input;
 pub mod virtio_net;
 pub mod virtio_ring;// ring + desc walker
-pub mod virtio_mmio; // shared virtio-mmio transport (register decode once)
+pub mod virtio_mmio;
+pub mod virtio_dev; // unified virtio-mmio device trait + registry
 
 
 use std::io::Write;
@@ -136,7 +137,7 @@ const E820_RESERVED: u32 = 2;
 // GSIs 24..47 (virtio_irq_base = IO_APIC_SECONDARY_IRQBASE = 24). KVM's in-kernel irqchip only models
 // IOAPIC0, so we emulate IOAPIC2 in userspace (module ioapic) at 0xfed00000 and inject its vectors via
 // KVM_SIGNAL_MSI — giving the guest the same topology as qemu (two IOAPICs, virtio on 24+).
-const VIRTIO_MMIO_BASE: u64 = 0xFEB0_0000;
+pub(crate) const VIRTIO_MMIO_BASE: u64 = 0xFEB0_0000;
 const VIRTIO_MMIO_LEN: u64 = 0x200;
 const VIRTIO_IRQ_BASE: u32 = 24;
 // Slot 0: virtio-blk.

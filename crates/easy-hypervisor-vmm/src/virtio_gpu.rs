@@ -21,6 +21,7 @@ use crate::hv::GuestMem;
 
 use crate::virtio_ring;
 use crate::virtio_mmio;
+use crate::virtio_dev::MmioVirtio;
 
 // virtio-mmio register offsets (same layout as the other devices).
 const MAGIC: u64 = 0x000;
@@ -662,6 +663,17 @@ impl crate::virtio_mmio::DevInfo for GpuCore {
     fn config_bytes(&self, out: &mut Vec<u8>) {
         let c = GpuCore::config_bytes(self);
         out.extend_from_slice(&c);
+    }
+}
+
+
+impl MmioVirtio for VirtioGpuMmio {
+    fn device_id(&self) -> u32 { 16 }
+    fn read(&self, off: u64, data: &mut [u8]) { VirtioGpuMmio::read(self, off, data) }
+    fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioGpuMmio::write(self, off, data, mem); }
+    fn irq_state(&mut self) -> (bool, bool) {
+        let d = std::mem::take(&mut self.core.deassert);
+        (self.core.irq_pending, d)
     }
 }
 

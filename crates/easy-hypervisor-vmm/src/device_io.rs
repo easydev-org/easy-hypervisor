@@ -588,59 +588,10 @@ impl Devices {
                     }
                     None => {}
                 }
-                let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
-                let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
-                let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
-                let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
-                let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
-                let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
-                let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
-                if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
-                    if let Some(g) = self.gpu.as_ref() {
-                        g.read(gpu_off, data);
-                    }
-                } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
-                    if let Some(k) = self.input_kbd.as_ref() {
-                        k.read(kbd_off, data);
-                    }
-                } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
-                    if let Some(t) = self.input_tab.as_ref() {
-                        t.read(tab_off, data);
-                    }
-                } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
-                    if let Some(b) = self.balloon.as_ref() {
-                        b.read(balloon_off, data);
-                    }
-                } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
-                    if let Some(b) = self.hot_blk.as_ref() {
-                        b.read(hot_off, data);
-                    }
-                } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
-                    if let Some(n) = self.net.as_ref() {
-                        n.read(net_off, data);
-                    }
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        tracing::info!(
-                            off = format!("{:#x}", net_off),
-                            val = format!(
-                                "{:#x}",
-                                data.iter().rev().fold(0u32, |a, &b| (a << 8) | b as u32)
-                            ),
-                            "NET RD"
-                        );
-                    }
-                } else if blk_off < VIRTIO_MMIO_LEN {
-                    if let Some(blk) = self.blk.as_ref() {
-                        blk.read(blk_off, data);
-                    } else {
-                        for b in data.iter_mut() {
-                            *b = 0;
-                        }
-                    }
+                if let Some((off, d)) = crate::virtio_dev::resolve(&mut self.virtio, addr) {
+                    d.read(off, data);
                 } else {
-                    for b in data.iter_mut() {
-                        *b = 0xff;
-                    }
+                    for b in data.iter_mut() { *b = 0xff; }
                 }
             }
             HvExit::Io(IoAccess::MmioWrite { addr, data }) => {
@@ -733,53 +684,8 @@ impl Devices {
                     }
                     None => {}
                 }
-                let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
-                let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
-                let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
-                let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
-                let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
-                let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
-                let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
-                if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        let v = if data.len() >= 4 {
-                            u32::from_le_bytes([data[0], data[1], data[2], data[3]])
-                        } else {
-                            data[0] as u32
-                        };
-                        tracing::info!(
-                            off = format!("{:#x}", gpu_off),
-                            val = format!("{:#x}", v),
-                            "GPU WR"
-                        );
-                    }
-                    if let Some(g) = self.gpu.as_mut() {
-                        g.write(gpu_off, data, &ctx.memory);
-                    }
-                } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
-                    if let Some(k) = self.input_kbd.as_mut() {
-                        k.write(kbd_off, data, &ctx.memory);
-                    }
-                } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
-                    if let Some(t) = self.input_tab.as_mut() {
-                        t.write(tab_off, data, &ctx.memory);
-                    }
-                } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
-                    if let Some(b) = self.balloon.as_mut() {
-                        b.write(balloon_off, data, &ctx.memory);
-                    }
-                } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
-                    if let Some(b) = self.hot_blk.as_mut() {
-                        b.write(hot_off, data, &ctx.memory);
-                    }
-                } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
-                    if let Some(n) = self.net.as_mut() {
-                        n.write(net_off, data, &ctx.memory);
-                    }
-                } else if blk_off < VIRTIO_MMIO_LEN {
-                    if let Some(b) = self.blk.as_mut() {
-                        b.write(blk_off, data, &ctx.memory);
-                    }
+                if let Some((off, d)) = crate::virtio_dev::resolve(&mut self.virtio, addr) {
+                    d.write(off, data, &ctx.memory);
                 }
             }
             HvExit::Shutdown => {

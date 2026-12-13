@@ -1,0 +1,102 @@
+//! Unified virtio-mmio device trait + registry.
+//!
+//! WHY: every virtio-mmio device (blk, net, gpu, input, balloon) was a separate `Option<ConcreteType>`
+//! field on `Devices`, with its own hand-written branch in `device_io`'s MMIO read and write arms, its
+//! own entry in the `drive_irq_lines` IRQ tuple, its own hardcoded base constant in `lib.rs`, and its
+//! own construction wiring. Adding a device meant editing ~6 places, and the read/write/IRQ paths could
+//! drift out of sync.
+//!
+//! This trait makes a device a single object behind a `Box<dyn MmioVirtio>` stored in one registry,
+//! keyed by its guest-physical base. The dispatcher finds the device whose `[base, base+WINDOW)` holds
+//! the address and calls `read`/`write`; the IRQ driver iterates for completion edges; the run loop
+//! iterates for async eventfds. **Adding a virtio-mmio device = implement this trait + push it into the
+//! registry — no dispatcher, IRQ, or constant edits.**
+//!
+//! The trait is object-safe (`dyn MmioVirtio`): its memory parameter is the VMM's concrete
+//! `GuestMemoryMmap` (the only type the machine uses), not a generic `M: GuestMem` (that would make the
+//! trait non-dispatchable). Async/control methods default to no-ops / None, so a simple synchronous
+//! device only implements `read`/`write`.
+
+use crate::hv::GuestMem;
+use std::os::unix::io::RawFd;
+use vm_memory::GuestMemoryMmap;
+
+/// The MMIO window length of one virtio-mmio transport (virtio 1.2 §4.2.2).
+pub const VIRTIO_MMIO_WINDOW: u64 = 0x200;
+
+/// A virtio-mmio device living at a fixed guest-physical base (the base is the registry key).
+pub trait MmioVirtio: Send {
+    /// The virtio device id (blk=2, net=1, gpu=16, input=18, balloon=5). Used by the run loop to find a
+    /// specific device (e.g. the blk for async-worker wiring). Default 0 (unknown).
+    fn device_id(&self) -> u32 {
+        0
+    }
+    /// Service an MMIO read at `off` (already relative to the base, `< VIRTIO_MMIO_WINDOW`).
+    fn read(&self, off: u64, data: &mut [u8]);
+    /// Service an MMIO write at `off`.
+    fn write(&mut self, off: u64, data: &[u8], mem: &GuestMemoryMmap);
+
+    // ---- completion IRQ (default: none) --------------------------------------------------------
+    /// This device's pending completion edge as `(assert, deassert)`, CLEARING the level so a
+    /// re-asserted level is injected once. Default: no IRQ.
+    fn irq_state(&mut self) -> (bool, bool) {
+        (false, false)
+    }
+    /// True once if an async worker posted a completion (blk's worker writes the irqfd directly; this
+    /// is the fallback signal). Default: none.
+    fn take_worker_irq(&mut self) -> bool {
+        false
+    }
+
+    // ---- per-loop async work (default: none) ---------------------------------------------------
+    /// Reap async completions and submit newly-available requests (blk io_uring). Called each loop.
+    fn poll(&mut self, _mem: &GuestMemoryMmap) {}
+    /// Pump host-side RX (net tap) into the guest. True if a frame was queued (raise IRQ).
+    fn pump_rx(&mut self, _mem: &GuestMemoryMmap) -> bool {
+        false
+    }
+    /// Queue an input event (virtio-input). Default: ignore.
+    fn push_input(&mut self, _ev: crate::virtio_input::InputEvent) {}
+    /// Deliver queued input events into guest buffers. True if any used entry was posted.
+    fn flush_input(&mut self, _mem: &GuestMemoryMmap) -> bool {
+        false
+    }
+
+    // ---- host control (default: none) ----------------------------------------------------------
+    /// Ask the guest to return `pages` pages (virtio-balloon). Default: ignore.
+    fn request_inflate(&mut self, _pages: u32) {}
+    /// Pages currently ballooned. Default: 0.
+    fn balloon_actual(&self) -> u32 {
+        0
+    }
+
+    // ---- async eventfds + one-time init (default: none) ----------------------------------------
+    /// An eventfd the run-loop reactor should watch for this device's async completions.
+    fn wake_fd(&self) -> Option<RawFd> {
+        None
+    }
+    /// `(completion_eventfd, o_direct_fd)` for a blk worker, if any.
+    fn worker_fds(&self) -> Option<(RawFd, Option<RawFd>)> {
+        None
+    }
+    /// One-time async setup (open the io_uring / start the worker). Default: nothing.
+    fn init_async(&mut self) {}
+    /// Install a dedicated async block worker (virtio-blk only; other devices ignore it). Default: none.
+    fn install_worker(&mut self, _w: crate::virtio_blk_worker::BlkWorker) {}
+}
+
+/// Find the registry entry whose `[base, base+VIRTIO_MMIO_WINDOW)` contains `addr`, returning
+/// `(offset, &mut device)`.
+pub fn resolve<'a>(
+    reg: &'a mut Vec<(u64, Box<dyn MmioVirtio>)>,
+    addr: u64,
+) -> Option<(u64, &'a mut Box<dyn MmioVirtio>)> {
+    reg.iter_mut().find_map(|(base, d)| {
+        let off = addr.wrapping_sub(*base);
+        if off < VIRTIO_MMIO_WINDOW {
+            Some((off, d))
+        } else {
+            None
+        }
+    })
+}

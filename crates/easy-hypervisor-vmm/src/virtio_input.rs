@@ -17,6 +17,7 @@ use crate::hv::GuestMem;
 
 use crate::virtio_ring::{self, Ring, QUEUE_MAX};
 use crate::virtio_mmio;
+use crate::virtio_dev::MmioVirtio;
 
 pub const MAGIC_VIRT: u32 = 0x7472_6976;
 pub const DEVICE_ID_INPUT: u32 = 18;
@@ -494,6 +495,16 @@ impl crate::virtio_mmio::DevInfo for VirtioInput {
     fn config_bytes(&self, out: &mut Vec<u8>) {
         *out = self.config_bytes_inner();
     }
+}
+
+
+impl MmioVirtio for VirtioInput {
+    fn device_id(&self) -> u32 { 18 }
+    fn read(&self, off: u64, data: &mut [u8]) { VirtioInput::read(self, off, data) }
+    fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioInput::write(self, off, data, mem); }
+    fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
+    fn push_input(&mut self, ev: crate::virtio_input::InputEvent) { self.pending.push_back(ev); }
+    fn flush_input(&mut self, mem: &vm_memory::GuestMemoryMmap) -> bool { self.flush_events(mem) }
 }
 
 #[cfg(test)]

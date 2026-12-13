@@ -383,12 +383,12 @@ impl MicroVm {
                     }
                 }
                 // virtio-net completion on its own GSI (only when a NIC is configured).
-                if d.net.is_some() && net_gsi < 24 {
+                if d.virtio_has(1) && net_gsi < 24 {
                     if let Some(vfd) = mk(net_gsi) {
                         d.net_irqfd = Some(vfd);
                     }
                 }
-                if d.gpu.is_some() && gpu_gsi < 24 {
+                if d.virtio_has(16) && gpu_gsi < 24 {
                     if let Some(vfd) = mk(gpu_gsi) {
                         d.gpu_irqfd = Some(vfd);
                     }
@@ -433,7 +433,7 @@ impl MicroVm {
         let blk_worker_wanted = std::env::var_os("EASY_HYPERVISOR_BLK_SYNC").is_none();
         if blk_worker_wanted {
             let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-            let fds = d.blk.as_ref().and_then(|b| b.worker_fds());
+            let fds = d.virtio.iter().find(|(_,x)| x.device_id()==2).and_then(|(_,b)| b.worker_fds());
             if let Some((fd_buf, fd_dir)) = fds {
                 use std::os::unix::io::AsRawFd;
                 use vmm_sys_util::eventfd::EventFd;
@@ -459,7 +459,7 @@ impl MicroVm {
                         };
                         match crate::virtio_blk_worker::spawn(self.memory.clone(), fd_buf, fd_dir, notify.as_raw_fd(), shared.clone(), irq_fd) {
                             Ok(w) => {
-                                if let Some(b) = d.blk.as_mut() { b.install_worker(w); }
+                                if let Some(b) = d.virtio_find_mut(2) { b.install_worker(w); }
                                 std::mem::forget(notify);
                             }
                             Err(e) => tracing::warn!(err = %e, "blk worker spawn failed"),
@@ -507,7 +507,7 @@ impl MicroVm {
                 // wake is still a signal because KVM_RUN is a blocking ioctl on the vCPU thread.
                 let blk_fd = {
                     let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-                    d.blk.as_mut().and_then(|b| {
+                    d.virtio_find_mut(2).and_then(|b| {
                         b.init_async();
                         b.wake_fd()
                     })

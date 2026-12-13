@@ -23,6 +23,7 @@ use crate::hv::GuestMem;
 
 use crate::virtio_ring;
 use crate::virtio_mmio;
+use crate::virtio_dev::MmioVirtio;
 
 // virtio-mmio register offsets (same layout as virtio_blk).
 const MAGIC: u64 = 0x000;
@@ -761,6 +762,15 @@ impl crate::virtio_mmio::DevInfo for VirtioNetMmio {
     fn config_bytes(&self, out: &mut Vec<u8>) {
         self.config_bytes_into(out);
     }
+}
+
+
+impl MmioVirtio for VirtioNetMmio {
+    fn device_id(&self) -> u32 { 1 }
+    fn read(&self, off: u64, data: &mut [u8]) { VirtioNetMmio::read(self, off, data) }
+    fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioNetMmio::write(self, off, data, mem); }
+    fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
+    fn pump_rx(&mut self, mem: &vm_memory::GuestMemoryMmap) -> bool { self.pump_tap_rx(mem) }
 }
 
 #[cfg(test)]

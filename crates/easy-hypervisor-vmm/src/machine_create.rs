@@ -711,14 +711,17 @@ impl MicroVm {
                 i8042: i8042::I8042::new(),
                 virtio_msi_latch: [false; 48],
                 serial: serial,
-                blk: blk,
-                net: net,
-                gpu: gpu_dev,
-                input_kbd: input_kbd,
-                input_tab: input_tab,
-                balloon: balloon,
+                virtio: {
+                    let mut v: Vec<(u64, Box<dyn crate::virtio_dev::MmioVirtio>)> = Vec::new();
+                    if let Some(b) = blk { v.push((VIRTIO_MMIO_ADDR, Box::new(b))); }
+                    if let Some(n) = net { v.push((VIRTIO_NET_ADDR, Box::new(n))); }
+                    if let Some(g) = gpu_dev { v.push((VIRTIO_GPU_ADDR, Box::new(g))); }
+                    if let Some(k) = input_kbd { v.push((VIRTIO_INPUT_KBD_ADDR, Box::new(k))); }
+                    if let Some(t) = input_tab { v.push((VIRTIO_INPUT_TAB_ADDR, Box::new(t))); }
+                    if let Some(b) = balloon { v.push((VIRTIO_BALLOON_ADDR, Box::new(b))); }
+                    v
+                },
                 tpm: tpm,
-                hot_blk: None,
                 input_events: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::VecDeque::new(),
                 )),
