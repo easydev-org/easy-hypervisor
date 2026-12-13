@@ -10,7 +10,7 @@
 use vm_memory::GuestAddress;
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
-use crate::virtio_pci_common::{self as pc, CommonCfg, CommonWrite, QueueSnap};
+use crate::virtio_pci_common::{self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap};
 use crate::virtio_gpu::{GpuCore, Queue, QUEUE_MAX};
 use crate::hv::GuestMem;
 
@@ -24,20 +24,6 @@ const MSIX_BAR_SIZE: u64 = 0x2000;
 const MSIX_ENTRIES: usize = 2;
 
 const NUM_QUEUES: u16 = 2;
-
-/// One MSI-X table entry (16 bytes: msg_addr_lo, msg_addr_hi, msg_data, vector_ctl).
-#[derive(Clone, Copy, Default)]
-struct MsixEntry {
-    msg_addr_lo: u32,
-    msg_addr_hi: u32,
-    msg_data: u32,
-    vector_ctl: u32,
-}
-impl MsixEntry {
-    fn masked(&self) -> bool {
-        self.vector_ctl & 1 == 1
-    }
-}
 
 pub struct VirtioPciGpu {
     core: GpuCore,

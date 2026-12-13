@@ -14,7 +14,7 @@ use std::os::unix::fs::FileExt;
 use vm_memory::{Bytes, GuestAddress};
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
-use crate::virtio_pci_common::{self as pc, CommonCfg, CommonWrite, QueueSnap};
+use crate::virtio_pci_common::{self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap};
 use crate::virtio_ring;
 use crate::hv::GuestMem;
 
@@ -85,19 +85,6 @@ struct Desc {
     len: u32,
     flags: u16,
     next: u16,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-struct MsixEntry {
-    msg_addr_lo: u32,
-    msg_addr_hi: u32,
-    msg_data: u32,
-    vector_ctl: u32,
-}
-impl MsixEntry {
-    fn masked(&self) -> bool {
-        self.vector_ctl & 1 == 1
-    }
 }
 
 #[derive(Default, Clone, Copy)]

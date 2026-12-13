@@ -13,7 +13,7 @@
 
 #![allow(clippy::absurd_extreme_comparisons)] // virtio-pci caps range starts at COMMON_OFF=0
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
-use crate::virtio_pci_common::{self as pc, CommonCfg, CommonWrite, QueueSnap};
+use crate::virtio_pci_common::{self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap};
 use crate::virtio_net::{Queue, VirtioNetMmio, QUEUE_MAX};
 use crate::hv::GuestMem;
 
@@ -38,19 +38,6 @@ const MSIX_BAR_SIZE: u64 = MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE;
 const MSIX_CAP_AT: u8 = 0x84;
 
 const NUM_QUEUES: u16 = 3; // rx, tx, control (control only advertised when EASY_HYPERVISOR_NET_CTRL_VQ)
-
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-struct MsixEntry {
-    msg_addr_lo: u32,
-    msg_addr_hi: u32,
-    msg_data: u32,
-    vector_ctl: u32,
-}
-impl MsixEntry {
-    fn masked(&self) -> bool {
-        self.vector_ctl & 1 == 1
-    }
-}
 
 pub struct VirtioPciNet {
     core: VirtioNetMmio,
