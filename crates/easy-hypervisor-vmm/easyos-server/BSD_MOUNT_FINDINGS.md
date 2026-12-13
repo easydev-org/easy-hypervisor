@@ -213,3 +213,18 @@ init), NOT a spin: init is blocked reading its console (headless, no input), so 
 idles and context-switches. So the kernel/VMM is correct through init execution; a
 freebsd image with an interactive console (or a serial console fed input) reaches a
 shell. This is a rootfs/console-input matter, not a virtualization bug.
+
+### NetBSD update (this session)
+NetBSD under easyos **does** fully probe the virtio-mmio device: it reads MAGIC(0x0),
+VERSION(0x4)=2, DEVICE_ID(0x8)=2 (block), DEVICE_FEATURES(0x10)=0x246, QUEUE_NUM_MAX
+(0x34)=256, and the whole block config (size_max/seg_max/blk_size/capacity 0x100..), and
+drives STATUS. So `virtio0` attaches at `pv0`. BUT: it issues **0 block requests**
+(virtio used-ring never advances) and reports `boot device: <unknown>` /
+`unknown device major 0xffff...` — the `ld0` disk doesn't register, so root mount fails
+with NODEV. Next: find why NetBSD's `ld`/`vioblk` child doesn't complete attach (feature
+negotiation / STATUS DRIVER_OK sequencing vs our device model). Not a CONFIG/capacity bug
+(capacity reads 131072 correctly; the earlier "0" was just low-16-bit truncation in the log).
+
+FreeBSD: unchanged from prior — mounts UFS root + runs /sbin/init; blocks on console tty
+(byte-sink COM1 is not a full tty; needs devfs+uart-as-tty). COM1 RX injection added
+(d69d16f) so a scripted console feed is possible once init reaches a getty/shell.
