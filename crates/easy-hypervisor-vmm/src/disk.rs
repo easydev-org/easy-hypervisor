@@ -300,7 +300,10 @@ impl Qcow2Disk {
             let mut raw = vec![0u8; l1_size as usize * 8];
             file.read_exact_at(&mut raw, l1_table_offset)?;
             for i in 0..l1_size as usize {
-                l1[i] = u64::from_be_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+                l1[i] = u64::from_be_bytes([
+                    raw[i * 8], raw[i * 8 + 1], raw[i * 8 + 2], raw[i * 8 + 3],
+                    raw[i * 8 + 4], raw[i * 8 + 5], raw[i * 8 + 6], raw[i * 8 + 7],
+                ]);
             }
         }
         Ok(Qcow2Disk {
@@ -323,6 +326,22 @@ impl Qcow2Disk {
         self.cluster_size / 8
     }
 
+    /// Borrow the cached L2 table, or an io error if it is not loaded. NEVER panics: a missing L2 cache
+    /// is a guest-triggerable edge (a read/write whose `load_l2` did not run), so it must not crash the
+    /// VMM. Callers hold the invariant that `load_l2` ran, but this makes a broken invariant an error.
+    fn l2_ref(&self) -> std::io::Result<&L2Cache> {
+        self.l2.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "qcow2: L2 table not loaded")
+        })
+    }
+
+    /// Mutable variant of [`l2_ref`].
+    fn l2_mut(&mut self) -> std::io::Result<&mut L2Cache> {
+        self.l2.as_mut().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "qcow2: L2 table not loaded")
+        })
+    }
+
     /// Load (and cache) the L2 table for `l1_index`. Returns false if the L1 entry is unallocated.
     fn load_l2(&mut self, l1_index: u64) -> std::io::Result<bool> {
         if let Some(c) = &self.l2 {
@@ -340,7 +359,10 @@ impl Qcow2Disk {
         self.file.read_exact_at(&mut raw, host_cluster)?;
         let mut table = vec![0u64; n];
         for i in 0..n {
-            table[i] = u64::from_be_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+            table[i] = u64::from_be_bytes([
+                raw[i * 8], raw[i * 8 + 1], raw[i * 8 + 2], raw[i * 8 + 3],
+                raw[i * 8 + 4], raw[i * 8 + 5], raw[i * 8 + 6], raw[i * 8 + 7],
+            ]);
         }
         self.l2 = Some(L2Cache {
             l1_index,
@@ -413,7 +435,11 @@ impl Qcow2Disk {
         if !self.load_l2(l1_index)? {
             return Ok(()); // unallocated: zeros
         }
-        let e = self.l2.as_ref().unwrap().table[l2_index as usize];
+        let e = *self
+            .l2_ref()?
+            .table
+            .get(l2_index as usize)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "qcow2: L2 index OOB"))?;
         // COMPRESSED cluster (bit62). Per the qcow2 spec, "Compressed Clusters Descriptor"
         // (x = 62 - (cluster_bits - 8)):
         //   bits 0..x-1  : host file offset (NOT cluster/sector aligned)
@@ -529,7 +555,11 @@ impl Disk for Qcow2Disk {
                 self.load_l2(l1)?;
             }
             // Ensure the data cluster exists (COW: allocate a new one on first write).
-            let e = self.l2.as_ref().unwrap().table[l2 as usize];
+            let e = *self
+                .l2_ref()?
+                .table
+                .get(l2 as usize)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "qcow2: L2 index OOB"))?;
             let old_host = e & L2_OFFSET_MASK;
             let old_allocated = old_host != 0 && e & L2_ZERO_FLAG == 0 && e & L2_E_COMPRESSED == 0;
             // If writing the WHOLE cluster, we can overwrite in place (allocating if needed) without
@@ -556,8 +586,13 @@ impl Disk for Qcow2Disk {
                     self.file.write_all_at(&buf[done..done + n], host)?;
                 }
                 let newe = host | L2_E_OFLAG;
-                self.l2.as_mut().unwrap().table[l2 as usize] = newe;
-                let l2_off = self.l2.as_ref().unwrap().host_cluster;
+                let l2_off = {
+                    let t = self.l2_mut()?;
+                    *t.table.get_mut(l2 as usize).ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "qcow2: L2 index OOB")
+                    })? = newe;
+                    t.host_cluster
+                };
                 self.file
                     .write_all_at(&newe.to_be_bytes(), l2_off + l2 * 8)?;
             } else if !whole {
