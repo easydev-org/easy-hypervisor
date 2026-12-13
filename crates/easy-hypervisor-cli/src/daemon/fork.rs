@@ -1,0 +1,244 @@
+//! Fork / multi-VM dispatch for the daemon: relay VM commands to isolated child processes over their
+//! unix sockets. The daemon stays alive regardless of child health (fault isolation), returning the
+//! same JSON shapes as the in-process path. Split out of daemon.rs to stay under the file-size budget.
+
+use std::sync::Arc;
+
+use crate::daemon::{multi_base, multi_map, translate_launch, ForkBackend};
+use easy_hypervisor_config::MachineConfig;
+use super::wire::err_json;
+
+/// Fork-mode dispatch: relay VM commands to the isolated child process over its unix sockets.
+/// The daemon stays alive regardless of child health (fault isolation). Returns the SAME JSON shapes
+/// the in-process path returns, so clients (and the 7-OS sweep) can't tell the difference.
+/// Multi-VM dispatch: one leader, N isolated VM children keyed by `vm_id`.
+pub(crate) fn dispatch_multi(cmd: &str, req: &serde_json::Value) -> String {
+    let map = match multi_map() {
+        Some(m) => m,
+        None => return err_json("multi mode not enabled"),
+    };
+    let vm_id = req.get("vm_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match cmd {
+        "ping" => "{\"ok\":true,\"pong\":true}".to_string(),
+        "launch" => multi_launch(&map, &vm_id, req),
+        "list" => {
+            let g = map.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<String> = g.keys().map(|k| format!("\"{}\"", k)).collect();
+            format!("{{\"ok\":true,\"vms\":[{}]}}", ids.join(","))
+        }
+        "state" | "status" => {
+            if vm_id.is_empty() {
+                // Summary of all VMs.
+                let g = map.lock().unwrap_or_else(|e| e.into_inner());
+                let entries: Vec<String> = g.iter().map(|(id, fb)| {
+                    let running = std::path::Path::new(&fb.ctrl_sock).exists();
+                    format!("{{\"vm_id\":\"{}\",\"pid\":{},\"running\":{}}}", id, fb.pid, running)
+                }).collect();
+                return format!("{{\"ok\":true,\"count\":{},\"vms\":[{}]}}", entries.len(), entries.join(","));
+            }
+            let fb = {
+                let g = map.lock().unwrap_or_else(|e| e.into_inner());
+                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
+            };
+            relay_state(&fb, &vm_id)
+        }
+        "stop" | "shutdown" | "destroy" => {
+            let fb = {
+                let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+                match g.remove(&vm_id) { Some(f) => f, None => return err_json(&format!("no such vm_id {vm_id}")) }
+            };
+            let r = crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"stop"}));
+            unsafe { libc::kill(fb.pid as libc::pid_t, libc::SIGTERM); }
+            match r { Ok(_) => format!("{{\"ok\":true,\"stopped\":\"{vm_id}\"}}"), Err(_) => format!("{{\"ok\":true,\"stopped\":\"{vm_id}\"}}") }
+        }
+        "agent" | "qga" => {
+            let fb = {
+                let g = map.lock().unwrap_or_else(|e| e.into_inner());
+                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
+            };
+            relay_agent(&fb, req)
+        }
+        "restart" => {
+            let fb = {
+                let g = map.lock().unwrap_or_else(|e| e.into_inner());
+                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
+            };
+            match crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"restart"})) {
+                Ok(r) => r.trim().to_string(),
+                Err(e) => err_json(&format!("vm {vm_id} supervise socket: {e}")),
+            }
+        }
+        other => err_json(&format!(
+            "command '{}' is not available in --multi mode; it needs the in-process VM. \
+             --multi supports: ping, launch, list, state, stop, restart, agent",
+            other
+        )),
+    }
+}
+
+pub(crate) fn relay_state(fb: &ForkBackend, vm_id: &str) -> String {
+    match crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"state"})) {
+        Ok(line) => {
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
+            let running = matches!(phase, "running" | "restarting");
+            let status = if running { "running" } else { "not_started" };
+            format!(
+                "{{\"ok\":true,\"vm_id\":\"{}\",\"state\":{{\"status\":\"{}\",\"qemu\":{{\"running\":{}}},\"child_pid\":{},\"restarts\":{}}}}}",
+                vm_id, status, running,
+                v.get("child_pid").cloned().unwrap_or(serde_json::Value::Null),
+                v.get("restarts").cloned().unwrap_or(serde_json::Value::Null))
+        }
+        Err(e) => err_json(&format!("vm {vm_id} supervise socket: {e}")),
+    }
+}
+
+pub(crate) fn relay_agent(fb: &ForkBackend, req: &serde_json::Value) -> String {
+    let body = req.get("agent_body").and_then(|b| b.as_str())
+        .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
+    let relay = serde_json::json!({
+        "op": fork_agent_op(req),
+        "sh": body.as_ref().and_then(|v| v.get("sh").cloned()).unwrap_or(serde_json::Value::Null),
+        "argv": body.as_ref().and_then(|v| v.get("argv").cloned()).unwrap_or(serde_json::Value::Null),
+        "timeout_sec": req.get("timeout_sec").cloned().unwrap_or(serde_json::Value::Null),
+    });
+    match crate::agent_service::request_via_socket(&fb.agent_sock, &relay) {
+        Ok(r) => r,
+        Err(e) => err_json(&format!("agent.sock: {e}")),
+    }
+}
+
+/// Spawn a NEW isolated VM child for `vm_id` (multi mode). Per-VM work dir keeps sockets separate.
+pub(crate) fn multi_launch(map: &Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>>, vm_id: &str, req: &serde_json::Value) -> String {
+    if vm_id.is_empty() {
+        return err_json("launch in multi mode needs vm_id");
+    }
+    {
+        let g = map.lock().unwrap_or_else(|e| e.into_inner());
+        if g.contains_key(vm_id) {
+            return err_json(&format!("vm_id {vm_id} already exists; stop it first"));
+        }
+    }
+    // Build a per-VM config TOML. Keep the caller's config but force a distinct work_dir + serial_log.
+    let base = format!("{}/{}", multi_base(), vm_id);
+    let _ = std::fs::create_dir_all(&base);
+    let mut cfg = match req.get("config").and_then(|v| v.as_str()) {
+        Some(t) => match MachineConfig::from_toml(t) {
+            Ok(c) => c,
+            Err(e) => return err_json(&format!("bad config: {e}")),
+        },
+        None => match translate_launch(req) {
+            Ok(c) => c,
+            Err(e) => return err_json(&e),
+        },
+    };
+    // Distinct per-VM work dir + serial log so sockets/logs never collide across VMs.
+    cfg.work_dir = base.clone();
+    cfg.serial_log = Some(format!("{base}/console.log"));
+    let toml = match cfg.to_toml() {
+        Ok(t) => t,
+        Err(e) => return err_json(&format!("serialize config: {e}")),
+    };
+    let cfg_path = format!("{base}/machine.toml");
+    if let Err(e) = std::fs::write(&cfg_path, &toml) {
+        return err_json(&format!("write config: {e}"));
+    }
+    let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => return err_json(&format!("current_exe: {e}")) };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("supervise").arg("--config").arg(&cfg_path)
+        .arg("--sock").arg(format!("{base}/supervise.sock"));
+    // Agent listen: allocate a per-VM port? For simplicity the caller may pass agent_listen; else skip.
+    if let Some(al) = req.get("agent_listen").and_then(|v| v.as_str()) {
+        let al = al.replace("{vm_id}", vm_id);
+        cmd.arg("--agent-listen").arg(al);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            let fb = std::sync::Arc::new(ForkBackend {
+                agent_sock: format!("{base}/agent.sock"),
+                ctrl_sock: format!("{base}/supervise.sock"),
+                pid: child.id(),
+            });
+            map.lock().unwrap_or_else(|e| e.into_inner()).insert(vm_id.to_string(), fb);
+            format!("{{\"ok\":true,\"launched\":true,\"vm_id\":\"{vm_id}\"}}")
+        }
+        Err(e) => err_json(&format!("spawn vm {vm_id}: {e}")),
+    }
+}
+
+pub(crate) fn dispatch_fork(fb: &ForkBackend, cmd: &str, req: &serde_json::Value) -> String {
+    match cmd {
+        "ping" => "{\"ok\":true,\"pong\":true}".to_string(),
+        "state" | "status" => {
+            // Ask the child supervisor for its phase; map to the same {status,qemu:{running}} shape.
+            match crate::agent_service::request_via_socket(
+                &fb.ctrl_sock,
+                &serde_json::json!({"command":"state"}),
+            ) {
+                Ok(line) => {
+                    let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                    let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
+                    let running = matches!(phase, "running" | "restarting");
+                    let status = if running { "running" } else { "not_started" };
+                    format!(
+                        "{{\"ok\":true,\"state\":{{\"status\":\"{}\",\"qemu\":{{\"running\":{}}},\"child_pid\":{},\"restarts\":{}}}}}",
+                        status,
+                        running,
+                        v.get("child_pid").cloned().unwrap_or(serde_json::Value::Null),
+                        v.get("restarts").cloned().unwrap_or(serde_json::Value::Null)
+                    )
+                }
+                Err(e) => err_json(&format!("supervise socket: {e}")),
+            }
+        }
+        "stop" | "shutdown" | "destroy" => {
+            // Ask the child supervisor to stop, and signal it so the child exits too.
+            let r = crate::agent_service::request_via_socket(
+                &fb.ctrl_sock,
+                &serde_json::json!({"command":"stop"}),
+            );
+            unsafe {
+                libc::kill(fb.pid as libc::pid_t, libc::SIGTERM);
+            }
+            match r {
+                Ok(_) => "{\"ok\":true}".to_string(),
+                Err(e) => err_json(&format!("supervise socket: {e}")),
+            }
+        }
+        "agent" | "qga" => {
+            // Relay the agent request to the child's DATA-PLANE agent socket. Same op/sh/argv fields.
+            relay_agent(fb, req)
+        }
+        "restart" => {
+            // Ask the child supervisor to restart the VM (kill + relaunch); it auto-restarts on crash
+            // already, this is the explicit ask.
+            match crate::agent_service::request_via_socket(
+                &fb.ctrl_sock,
+                &serde_json::json!({"command":"restart"}),
+            ) {
+                Ok(r) => r.trim().to_string(),
+                Err(e) => err_json(&format!("supervise socket: {e}")),
+            }
+        }
+        "launch" => err_json(
+            "launch/replace is not supported in --fork mode; restart the daemon with the desired config",
+        ),
+        other => err_json(&format!(
+            "command '{}' is not available in --fork mode; it needs the in-process VM (screenshot/input/pause/snapshot). \
+             --fork supports: ping, state, stop, restart, agent",
+            other
+        )),
+    }
+}
+
+/// Map the daemon `agent_path` (/exec,/healthz,/info,/shutdown) to the data-plane `op` field.
+pub(crate) fn fork_agent_op(req: &serde_json::Value) -> &'static str {
+    let p = req.get("agent_path").and_then(|v| v.as_str()).unwrap_or("/exec");
+    match p.trim_start_matches('/') {
+        "healthz" | "health" => "healthz",
+        "info" => "info",
+        "shutdown" => "shutdown",
+        _ => "exec",
+    }
+}
+

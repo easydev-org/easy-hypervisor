@@ -33,6 +33,11 @@ use easy_hypervisor_vmm::guest_agent::AgentClient;
 use easy_hypervisor_vmm::virtio_gpu::SharedFb;
 use easy_hypervisor_vmm::virtio_input::InputEvent;
 
+mod wire;
+use wire::{agent_cmd_standalone, agent_reverse_dispatch, base64, err_json, json_str, now_secs, parse_agent_request, parse_exec_body, respond};
+mod fork;
+use fork::{dispatch_fork, dispatch_multi, fork_agent_op};
+
 /// Shared control handles for one running VM. Cheap to clone into the HTTP threads.
 pub struct VmControl {
     pub input: Arc<Mutex<std::collections::VecDeque<InputEvent>>>,
@@ -71,7 +76,7 @@ static AGENT_LISTENER: Mutex<Option<Arc<AgentListener>>> = Mutex::new(None);
 pub fn set_agent_listener(l: Option<Arc<AgentListener>>) {
     *AGENT_LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = l;
 }
-fn agent_listener() -> Option<Arc<AgentListener>> {
+pub(crate) fn agent_listener() -> Option<Arc<AgentListener>> {
     AGENT_LISTENER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -124,10 +129,10 @@ pub fn enable_multi(base_dir: Option<String>) {
     *MULTI.lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
     *MULTI_BASE.lock().unwrap_or_else(|e| e.into_inner()) = base_dir;
 }
-fn multi_map() -> Option<Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>>> {
+pub(crate) fn multi_map() -> Option<Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>>> {
     MULTI.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
-fn multi_base() -> String {
+pub(crate) fn multi_base() -> String {
     MULTI_BASE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -352,7 +357,7 @@ fn handle_conn_inner(s: &mut TcpStream) -> std::io::Result<()> {
 /// `memory_mib`, `vcpus`, `work_dir`, `acpi`, and easyvm's verbatim `args` (a qemu argv) — we parse the
 /// `-kernel/-initrd/-append/-m/-smp/-machine microvm,…` subset and any `-drive file=…` as the disk.
 /// Shape 1 (`config` TOML) is handled by the caller before reaching here.
-fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
+pub(crate) fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
     let s = |k: &str| req.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
     let u32v = |k: &str| req.get(k).and_then(|v| v.as_u64()).map(|n| n as u32);
     let mut kernel = s("kernel");
@@ -471,239 +476,6 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
 
 /// Handle `{"command":"launch", ...}`: build a `MachineConfig`, tear down any current VM, start the new
 /// one in the slot, and return the JSON response. Does not require a pre-existing VM.
-/// Fork-mode dispatch: relay VM commands to the isolated child process over its unix sockets.
-/// The daemon stays alive regardless of child health (fault isolation). Returns the SAME JSON shapes
-/// the in-process path returns, so clients (and the 7-OS sweep) can't tell the difference.
-/// Multi-VM dispatch: one leader, N isolated VM children keyed by `vm_id`.
-fn dispatch_multi(cmd: &str, req: &serde_json::Value) -> String {
-    let map = match multi_map() {
-        Some(m) => m,
-        None => return err_json("multi mode not enabled"),
-    };
-    let vm_id = req.get("vm_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    match cmd {
-        "ping" => "{\"ok\":true,\"pong\":true}".to_string(),
-        "launch" => multi_launch(&map, &vm_id, req),
-        "list" => {
-            let g = map.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<String> = g.keys().map(|k| format!("\"{}\"", k)).collect();
-            format!("{{\"ok\":true,\"vms\":[{}]}}", ids.join(","))
-        }
-        "state" | "status" => {
-            if vm_id.is_empty() {
-                // Summary of all VMs.
-                let g = map.lock().unwrap_or_else(|e| e.into_inner());
-                let entries: Vec<String> = g.iter().map(|(id, fb)| {
-                    let running = std::path::Path::new(&fb.ctrl_sock).exists();
-                    format!("{{\"vm_id\":\"{}\",\"pid\":{},\"running\":{}}}", id, fb.pid, running)
-                }).collect();
-                return format!("{{\"ok\":true,\"count\":{},\"vms\":[{}]}}", entries.len(), entries.join(","));
-            }
-            let fb = {
-                let g = map.lock().unwrap_or_else(|e| e.into_inner());
-                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
-            };
-            relay_state(&fb, &vm_id)
-        }
-        "stop" | "shutdown" | "destroy" => {
-            let fb = {
-                let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-                match g.remove(&vm_id) { Some(f) => f, None => return err_json(&format!("no such vm_id {vm_id}")) }
-            };
-            let r = crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"stop"}));
-            unsafe { libc::kill(fb.pid as libc::pid_t, libc::SIGTERM); }
-            match r { Ok(_) => format!("{{\"ok\":true,\"stopped\":\"{vm_id}\"}}"), Err(_) => format!("{{\"ok\":true,\"stopped\":\"{vm_id}\"}}") }
-        }
-        "agent" | "qga" => {
-            let fb = {
-                let g = map.lock().unwrap_or_else(|e| e.into_inner());
-                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
-            };
-            relay_agent(&fb, req)
-        }
-        "restart" => {
-            let fb = {
-                let g = map.lock().unwrap_or_else(|e| e.into_inner());
-                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
-            };
-            match crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"restart"})) {
-                Ok(r) => r.trim().to_string(),
-                Err(e) => err_json(&format!("vm {vm_id} supervise socket: {e}")),
-            }
-        }
-        other => err_json(&format!(
-            "command '{}' is not available in --multi mode; it needs the in-process VM. \
-             --multi supports: ping, launch, list, state, stop, restart, agent",
-            other
-        )),
-    }
-}
-
-fn relay_state(fb: &ForkBackend, vm_id: &str) -> String {
-    match crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"state"})) {
-        Ok(line) => {
-            let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
-            let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
-            let running = matches!(phase, "running" | "restarting");
-            let status = if running { "running" } else { "not_started" };
-            format!(
-                "{{\"ok\":true,\"vm_id\":\"{}\",\"state\":{{\"status\":\"{}\",\"qemu\":{{\"running\":{}}},\"child_pid\":{},\"restarts\":{}}}}}",
-                vm_id, status, running,
-                v.get("child_pid").cloned().unwrap_or(serde_json::Value::Null),
-                v.get("restarts").cloned().unwrap_or(serde_json::Value::Null))
-        }
-        Err(e) => err_json(&format!("vm {vm_id} supervise socket: {e}")),
-    }
-}
-
-fn relay_agent(fb: &ForkBackend, req: &serde_json::Value) -> String {
-    let body = req.get("agent_body").and_then(|b| b.as_str())
-        .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok());
-    let relay = serde_json::json!({
-        "op": fork_agent_op(req),
-        "sh": body.as_ref().and_then(|v| v.get("sh").cloned()).unwrap_or(serde_json::Value::Null),
-        "argv": body.as_ref().and_then(|v| v.get("argv").cloned()).unwrap_or(serde_json::Value::Null),
-        "timeout_sec": req.get("timeout_sec").cloned().unwrap_or(serde_json::Value::Null),
-    });
-    match crate::agent_service::request_via_socket(&fb.agent_sock, &relay) {
-        Ok(r) => r,
-        Err(e) => err_json(&format!("agent.sock: {e}")),
-    }
-}
-
-/// Spawn a NEW isolated VM child for `vm_id` (multi mode). Per-VM work dir keeps sockets separate.
-fn multi_launch(map: &Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>>, vm_id: &str, req: &serde_json::Value) -> String {
-    if vm_id.is_empty() {
-        return err_json("launch in multi mode needs vm_id");
-    }
-    {
-        let g = map.lock().unwrap_or_else(|e| e.into_inner());
-        if g.contains_key(vm_id) {
-            return err_json(&format!("vm_id {vm_id} already exists; stop it first"));
-        }
-    }
-    // Build a per-VM config TOML. Keep the caller's config but force a distinct work_dir + serial_log.
-    let base = format!("{}/{}", multi_base(), vm_id);
-    let _ = std::fs::create_dir_all(&base);
-    let mut cfg = match req.get("config").and_then(|v| v.as_str()) {
-        Some(t) => match MachineConfig::from_toml(t) {
-            Ok(c) => c,
-            Err(e) => return err_json(&format!("bad config: {e}")),
-        },
-        None => match translate_launch(req) {
-            Ok(c) => c,
-            Err(e) => return err_json(&e),
-        },
-    };
-    // Distinct per-VM work dir + serial log so sockets/logs never collide across VMs.
-    cfg.work_dir = base.clone();
-    cfg.serial_log = Some(format!("{base}/console.log"));
-    let toml = match cfg.to_toml() {
-        Ok(t) => t,
-        Err(e) => return err_json(&format!("serialize config: {e}")),
-    };
-    let cfg_path = format!("{base}/machine.toml");
-    if let Err(e) = std::fs::write(&cfg_path, &toml) {
-        return err_json(&format!("write config: {e}"));
-    }
-    let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => return err_json(&format!("current_exe: {e}")) };
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("supervise").arg("--config").arg(&cfg_path)
-        .arg("--sock").arg(format!("{base}/supervise.sock"));
-    // Agent listen: allocate a per-VM port? For simplicity the caller may pass agent_listen; else skip.
-    if let Some(al) = req.get("agent_listen").and_then(|v| v.as_str()) {
-        let al = al.replace("{vm_id}", vm_id);
-        cmd.arg("--agent-listen").arg(al);
-    }
-    match cmd.spawn() {
-        Ok(child) => {
-            let fb = std::sync::Arc::new(ForkBackend {
-                agent_sock: format!("{base}/agent.sock"),
-                ctrl_sock: format!("{base}/supervise.sock"),
-                pid: child.id(),
-            });
-            map.lock().unwrap_or_else(|e| e.into_inner()).insert(vm_id.to_string(), fb);
-            format!("{{\"ok\":true,\"launched\":true,\"vm_id\":\"{vm_id}\"}}")
-        }
-        Err(e) => err_json(&format!("spawn vm {vm_id}: {e}")),
-    }
-}
-
-fn dispatch_fork(fb: &ForkBackend, cmd: &str, req: &serde_json::Value) -> String {
-    match cmd {
-        "ping" => "{\"ok\":true,\"pong\":true}".to_string(),
-        "state" | "status" => {
-            // Ask the child supervisor for its phase; map to the same {status,qemu:{running}} shape.
-            match crate::agent_service::request_via_socket(
-                &fb.ctrl_sock,
-                &serde_json::json!({"command":"state"}),
-            ) {
-                Ok(line) => {
-                    let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
-                    let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
-                    let running = matches!(phase, "running" | "restarting");
-                    let status = if running { "running" } else { "not_started" };
-                    format!(
-                        "{{\"ok\":true,\"state\":{{\"status\":\"{}\",\"qemu\":{{\"running\":{}}},\"child_pid\":{},\"restarts\":{}}}}}",
-                        status,
-                        running,
-                        v.get("child_pid").cloned().unwrap_or(serde_json::Value::Null),
-                        v.get("restarts").cloned().unwrap_or(serde_json::Value::Null)
-                    )
-                }
-                Err(e) => err_json(&format!("supervise socket: {e}")),
-            }
-        }
-        "stop" | "shutdown" | "destroy" => {
-            // Ask the child supervisor to stop, and signal it so the child exits too.
-            let r = crate::agent_service::request_via_socket(
-                &fb.ctrl_sock,
-                &serde_json::json!({"command":"stop"}),
-            );
-            unsafe {
-                libc::kill(fb.pid as libc::pid_t, libc::SIGTERM);
-            }
-            match r {
-                Ok(_) => "{\"ok\":true}".to_string(),
-                Err(e) => err_json(&format!("supervise socket: {e}")),
-            }
-        }
-        "agent" | "qga" => {
-            // Relay the agent request to the child's DATA-PLANE agent socket. Same op/sh/argv fields.
-            relay_agent(fb, req)
-        }
-        "restart" => {
-            // Ask the child supervisor to restart the VM (kill + relaunch); it auto-restarts on crash
-            // already, this is the explicit ask.
-            match crate::agent_service::request_via_socket(
-                &fb.ctrl_sock,
-                &serde_json::json!({"command":"restart"}),
-            ) {
-                Ok(r) => r.trim().to_string(),
-                Err(e) => err_json(&format!("supervise socket: {e}")),
-            }
-        }
-        "launch" => err_json(
-            "launch/replace is not supported in --fork mode; restart the daemon with the desired config",
-        ),
-        other => err_json(&format!(
-            "command '{}' is not available in --fork mode; it needs the in-process VM (screenshot/input/pause/snapshot). \
-             --fork supports: ping, state, stop, restart, agent",
-            other
-        )),
-    }
-}
-
-/// Map the daemon `agent_path` (/exec,/healthz,/info,/shutdown) to the data-plane `op` field.
-fn fork_agent_op(req: &serde_json::Value) -> &'static str {
-    let p = req.get("agent_path").and_then(|v| v.as_str()).unwrap_or("/exec");
-    match p.trim_start_matches('/') {
-        "healthz" | "health" => "healthz",
-        "info" => "info",
-        "shutdown" => "shutdown",
-        _ => "exec",
-    }
-}
 
 fn launch_vm(req: &serde_json::Value) -> String {
     let ok = |extra: &str| format!("{{\"ok\":true{extra}}}");
@@ -1074,178 +846,6 @@ fn vga_text(ctl: &Arc<VmControl>) -> String {
 
 /// Map an easyvm-style key token (`ret`, `esc`, `ctrl+alt+t`, `a`) to (keysym, down) pairs. We emit
 /// the modifier press, the key press, then the releases in reverse — a well-formed key chord.
-fn parse_agent_request(req: &serde_json::Value) -> (String, String, u64) {
-    let path = req
-        .get("text")
-        .and_then(|v| v.as_str())
-        .or_else(|| req.get("agent_path").and_then(|v| v.as_str()))
-        .unwrap_or("")
-        .to_string();
-    let body = if let Some(s) = req.get("agent_body").and_then(|v| v.as_str()) {
-        s.to_string()
-    } else {
-        match req.get("body") {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(v) if !v.is_null() => serde_json::to_string(v).unwrap_or_default(),
-            _ => String::new(),
-        }
-    };
-    let timeout = req
-        .get("timeout_sec")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(120);
-    (path, body, timeout)
-}
-
-fn agent_cmd_standalone(req: &serde_json::Value) -> String {
-    let (path, body, timeout) = parse_agent_request(req);
-    match agent_listener() {
-        Some(listener) => match listener.session() {
-            Some(sess) => match agent_reverse_dispatch(&sess, &path, &body, timeout) {
-                Ok((output, status)) => format!(
-                    "{{\"ok\":true,\"output\":{},\"status\":{}}}", json_str(&output), status),
-                Err(e) => err_json(&e),
-            },
-            None => err_json("the guest agent has not connected yet (it must run `easyvm-agent -connect <host>:<port>` at boot)"),
-        },
-        None => err_json("no agent channel: start `serve` with --agent-listen <bridge-ip:47590> so the guest's easyvm-agent can connect out"),
-    }
-}
-
-fn err_json(m: &str) -> String {
-    format!("{{\"ok\":false,\"error\":{}}}", json_str(m))
-}
-
-/// Map the easyvm `/api` agent path onto a protocol-v2 op over the reverse session. Returns
-/// `(output, status)` where `status` is the exec exit code (or 200 for non-exec ops), matching how
-/// easyvm's `Response{Output, Status}` is read by clients.
-fn agent_reverse_dispatch(
-    sess: &AgentSession,
-    path: &str,
-    body: &str,
-    timeout_secs: u64,
-) -> Result<(String, i32), String> {
-    let path = if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("/{path}")
-    };
-    let t = std::time::Duration::from_secs(timeout_secs.max(1));
-    match path.as_str() {
-        "/healthz" => { sess.ping().map_err(|e| e.to_string())?; Ok((r#"{"ok":true}"#.to_string(), 200)) }
-        "/info" => {
-            let i = sess.info().map_err(|e| e.to_string())?;
-            let ops: Vec<String> = i.ops.iter().map(|o| format!("\"{}\"", o.replace('"', "\\\""))).collect();
-            Ok((format!(
-                "{{\"version\":{},\"protocol\":{},\"os\":{},\"arch\":{},\"privileged\":{},\"ops\":[{}]}}",
-                json_str(&i.version), i.protocol, json_str(&i.os), json_str(&i.arch), i.privileged, ops.join(",")),
-                200))
-        }
-        "/exec" => {
-            let (sh, argv) = parse_exec_body(body)?;
-            let r = sess.exec(&sh, &argv, t).map_err(|e| e.to_string())?;
-            let mut out = r.stdout;
-            out.extend_from_slice(&r.stderr);
-            Ok((String::from_utf8_lossy(&out).into_owned(), r.code))
-        }
-        "/shutdown" => { sess.shutdown().map_err(|e| e.to_string())?; Ok((r#"{"shutting_down":true}"#.to_string(), 200)) }
-        other => Err(format!(
-            "`agent` does not serve {other} over the reverse channel; it serves /healthz, /info, /exec, /shutdown")),
-    }
-}
-
-/// Parse an `/exec` body: `{"sh":"..."}` or `{"argv":["prog",...]}` (exactly one).
-fn parse_exec_body(body: &str) -> Result<(String, Vec<String>), String> {
-    let v: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("the /exec body is not JSON: {e}"))?;
-    let sh = v
-        .get("sh")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
-    let argv: Vec<String> = v
-        .get("argv")
-        .and_then(|a| a.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    if sh.is_empty() && argv.is_empty() {
-        return Err("`/exec` needs `sh` or `argv`".into());
-    }
-    Ok((sh, argv))
-}
-
-// ---- PNG encoder (store-only deflate; no external deps) ------------------------------------
-
-fn json_str(s: &str) -> String {
-    // Minimal JSON string escaping.
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut o = String::with_capacity((data.len() + 2) / 3 * 4);
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        o.push(T[((n >> 18) & 63) as usize] as char);
-        o.push(T[((n >> 12) & 63) as usize] as char);
-        o.push(if chunk.len() > 1 {
-            T[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        o.push(if chunk.len() > 2 {
-            T[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    o
-}
-
-fn respond(s: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        404 => "Not Found",
-        431 => "Request Header Fields Too Large",
-        _ => "OK",
-    };
-    let head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    s.write_all(head.as_bytes())?;
-    s.write_all(body)?;
-    s.flush()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
