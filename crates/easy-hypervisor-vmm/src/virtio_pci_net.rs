@@ -26,7 +26,6 @@ const BAR0_SIZE: u64 = 0x4000;
 // driver that wants a dedicated config vector plus one per queue (illumos vioif, OpenBSD vio) has
 // enough; queue_msix_vector only indexes 0/1 so unused entries are harmless.
 const MSIX_TABLE_BAR_INDEX: usize = 1;
-const MSIX_TABLE_BAR_OFFSET: u64 = 0x0000;
 const MSIX_PBA_BAR_OFFSET: u64 = 0x1000;
 const MSIX_ENTRIES: usize = 4;
 const MSIX_PBA_SIZE: u64 = 0x1000;

@@ -68,7 +68,6 @@ const MODERN_BAR_SIZE: u64 = 0x4000;
 // follow the BIR, so a dedicated BAR is transparent to them. Table at offset 0, PBA at 0x1000 (both
 // 8-byte aligned as the MSI-X cap requires).
 const MSIX_TABLE_BAR_INDEX: usize = 1;
-const MSIX_TABLE_BAR_OFFSET: u64 = 0x0000;
 const MSIX_PBA_BAR_OFFSET: u64 = 0x1000;
 const MSIX_ENTRIES: usize = 2; // vector 0 = config, vector 1 = the (single) virtqueue
 const MSIX_PBA_SIZE: u64 = 0x1000;
