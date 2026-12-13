@@ -60,21 +60,14 @@ impl VirtioPciGpu {
     /// completion interrupt after each control command. Without this the driver hung after the first
     /// few commands (20 commands then a black screen, 100% CPU spin).
     fn raise_queue_msix(&mut self, qidx: usize) {
-        if !self.msix_enable || self.msix_function_mask {
-            return;
-        }
-        let v = self.queue_msix_vector[qidx] as usize;
-        if v >= MSIX_ENTRIES {
-            return; // NO_VECTOR
-        }
-        let e = self.msix_table[v];
-        if e.masked() {
-            return;
-        }
-        let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
-        let data = e.msg_data;
-        if addr != 0 {
-            self.pending_msi = Some((addr, data));
+        if let Some(msg) = pc::msi_for(
+            &self.msix_table,
+            &self.queue_msix_vector,
+            qidx,
+            self.msix_enable,
+            self.msix_function_mask,
+        ) {
+            self.pending_msi = Some(msg);
         }
     }
 

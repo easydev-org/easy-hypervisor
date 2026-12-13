@@ -196,23 +196,14 @@ impl VirtioPciNet {
     /// Deliver the completion MSI-X for `queue`, if the guest enabled MSI-X and mapped a vector to it.
     /// Reads the table entry and arms `pending_msi` for the run loop to inject via KVM_SIGNAL_MSI.
     fn raise_queue_msix(&mut self, queue: usize) {
-        if !self.msix_enable || self.msix_function_mask {
-            return;
-        }
-        let v = match self.queue_msix_vector.get(queue) {
-            Some(&v) => v as usize,
-            None => return,
-        };
-        if v >= MSIX_ENTRIES {
-            return; // NO_VECTOR
-        }
-        let e = self.msix_table[v];
-        if e.masked() {
-            return;
-        }
-        let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
-        if addr != 0 {
-            self.pending_msi.push((addr, e.msg_data));
+        if let Some(msg) = pc::msi_for(
+            &self.msix_table,
+            &self.queue_msix_vector,
+            queue,
+            self.msix_enable,
+            self.msix_function_mask,
+        ) {
+            self.pending_msi.push(msg);
         }
     }
 

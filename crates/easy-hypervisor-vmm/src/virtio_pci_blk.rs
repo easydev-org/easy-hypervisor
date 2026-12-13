@@ -631,21 +631,15 @@ impl VirtioPciBlk {
         if self.legacy_mode {
             return; // legacy INTx path handled in legacy_write (ISR + legacy_irq)
         }
-        if !self.msix_enable || self.msix_function_mask {
-            return;
-        }
-        let v = self.queue_msix_vector as usize;
-        if v >= MSIX_ENTRIES {
-            return; // NO_VECTOR
-        }
-        let e = self.msix_table[v];
-        if e.masked() {
-            return;
-        }
-        let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
-        let data = e.msg_data;
-        if addr != 0 {
-            self.pending_msi = Some((addr, data));
+        let vectors = [self.queue_msix_vector];
+        if let Some(msg) = pc::msi_for(
+            &self.msix_table,
+            &vectors,
+            0,
+            self.msix_enable,
+            self.msix_function_mask,
+        ) {
+            self.pending_msi = Some(msg);
         }
     }
 

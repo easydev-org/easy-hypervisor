@@ -350,6 +350,35 @@ pub fn serve_bytes(cfg: &[u8], i: usize, data: &mut [u8]) {
     }
 }
 
+/// Resolve the MSI message to raise for virtqueue `qidx`: look up the vector the driver mapped for that
+/// queue, index the MSI-X table, skip NO_VECTOR / masked / unprogrammed entries, and return the
+/// `(address, data)` to deliver. Returns `None` when nothing should be raised (MSI-X disabled or
+/// function masked). This is the shared core of every device's `raise_queue_msix`.
+pub fn msi_for(
+    table: &[MsixEntry],
+    queue_vectors: &[u16],
+    qidx: usize,
+    msix_enable: bool,
+    msix_function_mask: bool,
+) -> Option<(u64, u32)> {
+    if !msix_enable || msix_function_mask {
+        return None;
+    }
+    let v = *queue_vectors.get(qidx)? as usize;
+    if v >= table.len() {
+        return None; // NO_VECTOR
+    }
+    let e = &table[v];
+    if e.masked() {
+        return None;
+    }
+    let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
+    if addr == 0 {
+        return None;
+    }
+    Some((addr, e.msg_data))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,6 +506,19 @@ mod tests {
         let mut out = [0xffu8; 5];
         serve_bytes(&cfg, 1, &mut out);
         assert_eq!(out, [2, 3, 0, 0, 0]);
+    }
+
+    #[test]
+    fn msi_for_resolves_vector() {
+        let mut table = [MsixEntry::default(); 2];
+        table[1] = MsixEntry { msg_addr_lo: 0x1000, msg_addr_hi: 0, msg_data: 0x41, vector_ctl: 0 };
+        let vectors = [1u16, 0xffff];
+        assert_eq!(msi_for(&table, &vectors, 0, true, false), Some((0x1000, 0x41)));
+        assert_eq!(msi_for(&table, &vectors, 1, true, false), None); // NO_VECTOR
+        assert_eq!(msi_for(&table, &vectors, 0, false, false), None); // MSI-X off
+        let mut masked = table;
+        masked[1].vector_ctl = 1;
+        assert_eq!(msi_for(&masked, &vectors, 0, true, false), None); // masked entry
     }
 
 }
