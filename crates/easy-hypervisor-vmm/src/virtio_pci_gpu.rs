@@ -189,27 +189,7 @@ impl PciDeviceInfo for VirtioPciGpu {
 
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
         if bar == 1 {
-            // MSI-X table (0..0x1000) / PBA (0x1000..0x2000). Entries are 16 bytes: four u32s.
-            if offset < 0x1000 {
-                let idx = (offset as usize) / 16;
-                let field = (offset as usize) % 16;
-                let bytes: [u8; 16] = if idx < MSIX_ENTRIES {
-                    let e = &self.msix_table[idx];
-                    let mut b = [0u8; 16];
-                    b[0..4].copy_from_slice(&e.msg_addr_lo.to_le_bytes());
-                    b[4..8].copy_from_slice(&e.msg_addr_hi.to_le_bytes());
-                    b[8..12].copy_from_slice(&e.msg_data.to_le_bytes());
-                    b[12..16].copy_from_slice(&e.vector_ctl.to_le_bytes());
-                    b
-                } else {
-                    [0u8; 16]
-                };
-                for (k, b) in data.iter_mut().enumerate() {
-                    *b = bytes.get(field + k).copied().unwrap_or(0);
-                }
-            } else {
-                for b in data.iter_mut() { *b = 0; }
-            }
+            pc::msix_bar_read(&self.msix_table, offset, data);
             return;
         }
         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -365,32 +345,7 @@ impl PciDeviceInfo for VirtioPciGpu {
 
 impl<M: GuestMem> PciDevice<M> for VirtioPciGpu {    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
         if bar == 1 {
-            if offset < 0x1000 {
-                // MSI-X table entry writes: byte-granular into the u32 fields of entry `idx`.
-                let o = offset as usize;
-                let idx = o / 16;
-                let field = o % 16;
-                if idx < MSIX_ENTRIES {
-                    let mut b = [0u8; 16];
-                    {
-                        let e = &self.msix_table[idx];
-                        b[0..4].copy_from_slice(&e.msg_addr_lo.to_le_bytes());
-                        b[4..8].copy_from_slice(&e.msg_addr_hi.to_le_bytes());
-                        b[8..12].copy_from_slice(&e.msg_data.to_le_bytes());
-                        b[12..16].copy_from_slice(&e.vector_ctl.to_le_bytes());
-                    }
-                    for (k, &v) in data.iter().enumerate() {
-                        if field + k < 16 {
-                            b[field + k] = v;
-                        }
-                    }
-                    let e = &mut self.msix_table[idx];
-                    e.msg_addr_lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                    e.msg_addr_hi = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-                    e.msg_data = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
-                    e.vector_ctl = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
-                }
-            }
+            pc::msix_bar_write(&mut self.msix_table, offset, data);
             return;
         }
         if tracing::enabled!(tracing::Level::DEBUG) {

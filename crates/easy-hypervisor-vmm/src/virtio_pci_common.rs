@@ -191,6 +191,52 @@ pub fn apply_queue_addr(desc: &mut u64, avail: &mut u64, used: &mut u64, which: 
     }
 }
 
+/// Serve a read of `data.len()` bytes at MSI-X BAR `offset` from a table of `entries` (table occupies
+/// `[0, entries*16)`, PBA after that reads as all-zero because these devices use only edge-triggered
+/// vectors and never set a pending bit). This replaces the same hand-rolled (and in two devices
+/// `unsafe` POD-cast) MSI-X BAR read each PCI virtio device carried.
+pub fn msix_bar_read(entries: &[MsixEntry], offset: u64, data: &mut [u8]) {
+    for (i, b) in data.iter_mut().enumerate() {
+        let o = offset as usize + i;
+        let idx = o / 16;
+        let field = o % 16;
+        *b = if idx < entries.len() {
+            let e = &entries[idx];
+            let word = match field / 4 {
+                0 => e.msg_addr_lo,
+                1 => e.msg_addr_hi,
+                2 => e.msg_data,
+                _ => e.vector_ctl,
+            };
+            (word >> (8 * (field % 4))) as u8
+        } else {
+            0
+        };
+    }
+}
+
+/// Serve a write of `data` at MSI-X BAR `offset` into a table of `entries` (byte-granular, like the real
+/// table). Writes past the table are ignored. Safe replacement for the `unsafe` POD-cast writes.
+pub fn msix_bar_write(entries: &mut [MsixEntry], offset: u64, data: &[u8]) {
+    for (i, &v) in data.iter().enumerate() {
+        let o = offset as usize + i;
+        let idx = o / 16;
+        if idx >= entries.len() {
+            continue;
+        }
+        let field = o % 16;
+        let e = &mut entries[idx];
+        let word = match field / 4 {
+            0 => &mut e.msg_addr_lo,
+            1 => &mut e.msg_addr_hi,
+            2 => &mut e.msg_data,
+            _ => &mut e.vector_ctl,
+        };
+        let shift = 8 * (field % 4);
+        *word = (*word & !(0xFFu32 << shift)) | ((v as u32) << shift);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,4 +301,24 @@ mod tests {
         assert_eq!(e.message(), (0x2_0000_1000, 0x41));
         assert!(!e.masked());
     }
+    #[test]
+    fn msix_bar_read_write_roundtrip() {
+        let mut tbl = [MsixEntry::default(); 2];
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0x2u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&0x41u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&0u32.to_le_bytes());
+        msix_bar_write(&mut tbl, 16, &bytes);
+        // PBA area (>= entries*16) writes are ignored.
+        msix_bar_write(&mut tbl, 0x1000, &[0xff; 4]);
+        let mut out = [0u8; 16];
+        msix_bar_read(&tbl, 16, &mut out);
+        assert_eq!(out, bytes);
+        assert_eq!(tbl[1].msg_data, 0x41);
+        let mut one = [0u8; 1];
+        msix_bar_read(&tbl, 0, &mut one);
+        assert_eq!(one[0], 0);
+    }
+
 }

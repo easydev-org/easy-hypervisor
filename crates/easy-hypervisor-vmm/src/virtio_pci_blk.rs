@@ -73,7 +73,6 @@ const MSIX_TABLE_BAR_INDEX: usize = 1;
 const MSIX_TABLE_BAR_OFFSET: u64 = 0x0000;
 const MSIX_PBA_BAR_OFFSET: u64 = 0x1000;
 const MSIX_ENTRIES: usize = 2; // vector 0 = config, vector 1 = the (single) virtqueue
-const MSIX_TABLE_SIZE: u64 = 0x1000;
 const MSIX_PBA_SIZE: u64 = 0x1000;
 const MSIX_BAR_SIZE: u64 = MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE;
 
@@ -308,24 +307,7 @@ impl PciDeviceInfo for VirtioPciBlk {
         }
         // The MSI-X table (offset 0..0x1000) + PBA (0x1000..0x2000) live on their own BAR.
         if bar as usize == self.msix_bar_index() as usize {
-            if offset < MSIX_TABLE_SIZE {
-                let bytes = unsafe {
-                    // SAFETY: MsixEntry is #[repr-free POD of 4 u32]; we read it as bytes only.
-                    core::slice::from_raw_parts(
-                        self.msix_table.as_ptr() as *const u8,
-                        MSIX_ENTRIES * 16,
-                    )
-                };
-                let o = offset as usize;
-                for (k, b) in data.iter_mut().enumerate() {
-                    *b = bytes.get(o + k).copied().unwrap_or(0);
-                }
-            } else {
-                // PBA: all vectors are edge, no pending bit ever set.
-                for b in data.iter_mut() {
-                    *b = 0;
-                }
-            }
+            pc::msix_bar_read(&self.msix_table, offset, data);
             return;
         }
         match offset {
@@ -513,21 +495,7 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciBlk {
             return;
         }
         if bar as usize == self.msix_bar_index() as usize {
-            if offset < MSIX_TABLE_SIZE {
-                let bytes = unsafe {
-                    // SAFETY: MsixEntry is POD of 4 u32; writing bytes into our own table only.
-                    core::slice::from_raw_parts_mut(
-                        self.msix_table.as_mut_ptr() as *mut u8,
-                        MSIX_ENTRIES * 16,
-                    )
-                };
-                let o = offset as usize;
-                for (k, b) in data.iter().enumerate() {
-                    if let Some(slot) = bytes.get_mut(o + k) {
-                        *slot = *b;
-                    }
-                }
-            }
+            pc::msix_bar_write(&mut self.msix_table, offset, data);
             return;
         }
         match offset {
