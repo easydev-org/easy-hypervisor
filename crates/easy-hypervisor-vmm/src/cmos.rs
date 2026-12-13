@@ -133,7 +133,7 @@ impl Cmos {
         // Optional frozen clock (EASY_HYPERVISOR_RTC_FREEZE): every register read returns the SAME instant, so a
         // driver that reads the time block twice and retries until two reads match cannot see a
         // second-boundary mismatch. Diagnostic for the Windows HAL RTC retry loop.
-        let secs = if std::env::var_os("EASY_HYPERVISOR_RTC_FREEZE").is_some() {
+        let secs = if crate::envcfg::flag("EASY_HYPERVISOR_RTC_FREEZE") {
             1_700_000_000 // fixed instant (2023-11-14)
         } else {
             SystemTime::now()
@@ -155,8 +155,8 @@ impl Cmos {
         // "read time then verify UIP unchanged" loop retry forever (Status A 0x0A polled 21713x) --
         // the bit flipped mid-read every time. Report UIP set only for the first 2 ms of each second
         // so a read that starts when UIP=0 sees it stay 0 for the whole (~microsecond) register read.
-        if std::env::var_os("EASY_HYPERVISOR_NO_UIP").is_some() { return false; }
-        if std::env::var_os("EASY_HYPERVISOR_UIP_ALWAYS").is_some() { return true; }
+        if crate::envcfg::flag("EASY_HYPERVISOR_NO_UIP") { return false; }
+        if crate::envcfg::flag("EASY_HYPERVISOR_UIP_ALWAYS") { return true; }
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.subsec_millis() < 2)

@@ -3,19 +3,10 @@
 #![allow(unused_imports)]
 use crate::*;
 
-// Cached once at first use: std::env::var_os takes the process env lock and walks the environment,
-// which is far too heavy to call on the PIO hot path (the UART is probed on every serial character —
-// tens of thousands of times per boot). Read once into a static.
+// Hot-path env switches go through the crate-wide cache in `envcfg` (a single memoised read per
+// variable for the process lifetime); see that module for why a bare `env::var_os` is too heavy here.
 fn env_flag(name: &str) -> bool {
-    static NO_UART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static CMOS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static CMOS_WRITE_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    match name {
-        "EASY_HYPERVISOR_NO_UART" => *NO_UART.get_or_init(|| std::env::var_os(name).is_some()),
-        "EASY_HYPERVISOR_CMOSTR" => *CMOS_TRACE.get_or_init(|| std::env::var_os(name).is_some()),
-        "EASY_HYPERVISOR_CMOSW" => *CMOS_WRITE_TRACE.get_or_init(|| std::env::var_os(name).is_some()),
-        _ => std::env::var_os(name).is_some(),
-    }
+    crate::envcfg::flag(name)
 }
 
 impl Devices {

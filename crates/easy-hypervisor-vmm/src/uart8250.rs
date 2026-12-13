@@ -103,8 +103,7 @@ impl Write for MutexFile {
         // Cached: this runs on EVERY console byte; std::env::var_os would take the env lock each time.
         // EASY_HYPERVISOR_SERIAL_FLUSH=1 forces a drain after every write (old diagnostic behaviour:
         // 1 syscall/byte), useful for watching a guest that floods its console (e.g. macOS XNU) advance.
-        static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let force = *FORCE.get_or_init(|| std::env::var_os("EASY_HYPERVISOR_SERIAL_FLUSH").is_some());
+        let force = crate::envcfg::serial_flush();
         {
             let mut b = self
                 .buf
