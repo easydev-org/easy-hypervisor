@@ -236,10 +236,7 @@ impl MicroVm {
                         move |ex| {
                             // One lock for exit service + IRQ drive (same `Devices`).
                             let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
-                            let action = match cpuio::neutral_to_kvm(ex) {
-                                Some(k) => d.handle_exit(k, &ctx),
-                                None => crate::ExitAction::Continue,
-                            };
+                            let action = d.handle_exit(ex, &ctx);
                             d.drive_irq_lines(&ctx);
                             drop(d);
                             crate::vp::dispatch_from_action(action)

@@ -13,9 +13,10 @@ impl Devices {
     /// Service one vCPU exit against the devices. Called with `&mut self` (the shared machine) from
     /// the vCPU thread that took the exit — the Firecracker/Cloud Hypervisor model: every vCPU thread
     /// services its OWN MMIO/PIO exits against the same devices, no forwarding to another thread.
-    pub(crate) fn handle_exit(&mut self, ex: VcpuExit, ctx: &DevCtx) -> ExitAction {
+    pub(crate) fn handle_exit(&mut self, ex: crate::hv::Exit<'_>, ctx: &DevCtx) -> ExitAction {
+        use crate::hv::{Exit as HvExit, IoAccess};
         match ex {
-            VcpuExit::IoOut(addr, data) => {
+            HvExit::Io(IoAccess::PioOut { port: addr, data }) => {
                 // = Bochs VBE dispi ports (0x1CE index / 0x1CF data), for the VGA console =========
                 if addr == crate::vga::VGA_DISPI_INDEX || addr == crate::vga::VGA_DISPI_DATA {
                     let is_index = addr == crate::vga::VGA_DISPI_INDEX;
@@ -242,7 +243,7 @@ impl Devices {
                     warn_unmodeled_io("out", addr);
                 }
             }
-            VcpuExit::IoIn(addr, data) => {
+            HvExit::Io(IoAccess::PioIn { port: addr, data }) => {
                 // Bochs VBE dispi read (index 0x1CE / data 0x1CF).
                 if addr == crate::vga::VGA_DISPI_INDEX || addr == crate::vga::VGA_DISPI_DATA {
                     let is_index = addr == crate::vga::VGA_DISPI_INDEX;
@@ -498,7 +499,7 @@ impl Devices {
                     }
                 }
             }
-            VcpuExit::MmioRead(addr, data) => {
+            HvExit::Io(IoAccess::MmioRead { addr, data }) => {
                 // = PCI ECAM window (MCFG): addr encodes bus/dev/fn/reg ==================
                 if addr >= ctx.ecam_base && addr < ctx.ecam_base + PCI_ECAM_SIZE {
                     if let Some(br) = self.pci.as_mut() {
@@ -642,7 +643,7 @@ impl Devices {
                     }
                 }
             }
-            VcpuExit::MmioWrite(addr, data) => {
+            HvExit::Io(IoAccess::MmioWrite { addr, data }) => {
                 // = PCI ECAM window write =============================================
                 if addr >= ctx.ecam_base && addr < ctx.ecam_base + PCI_ECAM_SIZE {
                     if let Some(br) = self.pci.as_mut() {
@@ -781,11 +782,11 @@ impl Devices {
                     }
                 }
             }
-            VcpuExit::Shutdown => {
+            HvExit::Shutdown => {
                 tracing::warn!("guest shutdown (triple fault)");
                 return ExitAction::Stop;
             }
-            VcpuExit::Hlt => {
+            HvExit::Hlt => {
                 // KVM normally blocks a HLT-ed vCPU in-kernel (kvm_vcpu_block) and wakes it on the next
                 // interrupt; a userspace HLT exit is the rare case where it returned instead. Cloud
                 // Hypervisor treats this as "KVM should handle it" and does NOT stop the guest. We must
@@ -793,18 +794,15 @@ impl Devices {
                 // delivered and the guest resumes. Stopping here froze any guest that HLT-ed at "clk:".
                 tracing::debug!("guest HLT exit; re-entering KVM_RUN");
             }
-            VcpuExit::Debug(_) => {
-                // No guest-debug (single-step/HW breakpoints) is armed in normal operation, so
-                // this exit should not occur; if it does, just continue.
+            HvExit::Yield => {
+                // Halted / interrupt-window / spurious wake: nothing to do, re-enter.
+                tracing::debug!("neutral yield exit");
             }
-            VcpuExit::IrqWindowOpen => {
-                tracing::debug!("irq window open");
-            }
-            VcpuExit::Intr => {
-                tracing::debug!("guest interrupt window");
-            }
-            other => {
-                let _ = &other;
+            // MSR accesses and backend-internal errors are handled by the backend-specific run loop,
+            // not the device model, so they never reach here in the KVM path; treat defensively.
+            HvExit::MsrWrite { .. } | HvExit::MsrRead { .. }
+            | HvExit::InternalError(_) | HvExit::Other(_) => {
+                tracing::debug!("neutral non-I/O exit; nothing for devices to do");
             }
         }
         ExitAction::Continue

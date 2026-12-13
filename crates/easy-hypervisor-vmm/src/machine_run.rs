@@ -778,10 +778,7 @@ impl MicroVm {
                 // One lock for both the exit service and the IRQ drive (both operate on the same
                 // `Devices`; taking the mutex twice per exit just doubled the lock traffic).
                 let mut d = bsp_devices2.lock().unwrap_or_else(|e| e.into_inner());
-                let action = match cpuio::neutral_to_kvm(ex) {
-                    Some(k) => d.handle_exit(k, &bsp_ctx2),
-                    None => crate::ExitAction::Continue,
-                };
+                let action = d.handle_exit(ex, &bsp_ctx2);
                 d.drive_irq_lines(&bsp_ctx2);
                 drop(d);
                 crate::vp::dispatch_from_action(action)
