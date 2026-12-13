@@ -95,27 +95,31 @@ impl Devices {
                 if addr == 0x92 {
                     return ExitAction::Continue;
                 }
-                // = ISA DMA controller (8237) ==========================================
-                if dma::Dma8237::owns(addr) {
-                    for &b in data {
-                        self.dma.write(addr, b);
+                // = Legacy PIO devices (DMA / PIT+PIC / CMOS / i8042) via the declarative port map ===
+                // One map + a match instead of an order-sensitive if-chain; see pio_map::route.
+                match crate::pio_map::route(addr) {
+                    Some(crate::pio_map::PioDev::Dma) => {
+                        for &b in data { self.dma.write(addr, b); }
+                        return ExitAction::Continue;
                     }
-                    return ExitAction::Continue;
-                }
-                // = CMOS/RTC index (0x70) / data (0x71) =================================
-                if addr == 0x70 {
-                    if let Some(&b) = data.first() {
-                        if env_flag("EASY_HYPERVISOR_CMOSTR") { eprintln!("CMOSIDX b={:#x}", b); }
-                        self.cmos.write_index(b);
+                    Some(crate::pio_map::PioDev::PitPic) => {
+                        self.pit_pic.write(addr, data.first().copied().unwrap_or(0));
+                        return ExitAction::Continue;
                     }
-                    return ExitAction::Continue;
-                }
-                if addr == 0x71 {
-                    if let Some(&b) = data.first() {
-                        if env_flag("EASY_HYPERVISOR_CMOSW") { eprintln!("CMOSWR rawidx={:#x} idx={:#x} v={:#x}", self.cmos.peek_raw_index(), self.cmos.peek_index(), b); }
-                        self.cmos.write_data(b);
+                    Some(crate::pio_map::PioDev::Cmos) => {
+                        if let Some(&b) = data.first() {
+                            if addr == 0x70 {
+                                if env_flag("EASY_HYPERVISOR_CMOSTR") { eprintln!("CMOSIDX b={:#x}", b); }
+                                self.cmos.write_index(b);
+                            } else {
+                                if env_flag("EASY_HYPERVISOR_CMOSW") { eprintln!("CMOSWR rawidx={:#x} idx={:#x} v={:#x}", self.cmos.peek_raw_index(), self.cmos.peek_index(), b); }
+                                self.cmos.write_data(b);
+                            }
+                        }
+                        return ExitAction::Continue;
                     }
-                    return ExitAction::Continue;
+                    Some(crate::pio_map::PioDev::I8042) => {} // i8042 handled below (serial-first ordering)
+                    None => {}
                 }
                 // = fw_cfg selector port (0x510): the guest `outw`s the key, so the bytes arrive
                 // little-endian (LSB first). Parse LE, not BE. ==========================
@@ -203,11 +207,6 @@ impl Devices {
                         return ExitAction::Continue;
                     }
                 }
-                // = i8254 PIT + i8259 PIC (userspace, split-irqchip) ====================
-                if pit_pic::PitPic::owns(addr) {
-                    self.pit_pic.write(addr, data.first().copied().unwrap_or(0));
-                    return ExitAction::Continue;
-                }
                 // Route COM1 (0x3F8..0x3FF) through the vm-superio 16550A model. A THR write (offset
                 // 0, not DLAB) is forwarded by the crate to the shared serial-log sink; every other
                 // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
@@ -244,6 +243,40 @@ impl Devices {
                 }
             }
             HvExit::Io(IoAccess::PioIn { port: addr, data }) => {
+                // = Legacy PIO device reads (DMA / PIT+PIC / CMOS) via the declarative port map =======
+                match crate::pio_map::route(addr) {
+                    Some(crate::pio_map::PioDev::Dma) => {
+                        if addr == 0x0 {
+                            // OVMF early delay loop: two reads of port 0x0 must differ; return a
+                            // free-running counter byte (not gated behind DEBUG).
+                            static CTR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                            let v = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            for b in data.iter_mut() { *b = v; }
+                        } else {
+                            let v = self.dma.read(addr);
+                            for b in data.iter_mut() { *b = v; }
+                        }
+                        return ExitAction::Continue;
+                    }
+                    Some(crate::pio_map::PioDev::PitPic) => {
+                        let v = self.pit_pic.read(addr);
+                        for b in data.iter_mut() { *b = v; }
+                        return ExitAction::Continue;
+                    }
+                    Some(crate::pio_map::PioDev::Cmos) => {
+                        if addr == 0x71 {
+                            let v = self.cmos.read_data();
+                            if env_flag("EASY_HYPERVISOR_CMOSTR") { eprintln!("CMOSRD v={:#x}", v); }
+                            for b in data.iter_mut() { *b = v; }
+                        } else {
+                            // 0x70 index port reads 0xFF (write-only).
+                            for b in data.iter_mut() { *b = 0xFF; }
+                        }
+                        return ExitAction::Continue;
+                    }
+                    Some(crate::pio_map::PioDev::I8042) => {} // handled below (serial-first ordering)
+                    None => {}
+                }
                 // Bochs VBE dispi read (index 0x1CE / data 0x1CF).
                 if addr == crate::vga::VGA_DISPI_INDEX || addr == crate::vga::VGA_DISPI_DATA {
                     let is_index = addr == crate::vga::VGA_DISPI_INDEX;
@@ -295,39 +328,6 @@ impl Devices {
                     let bytes = ticks.to_le_bytes();
                     for (i, b) in data.iter_mut().enumerate() {
                         *b = bytes.get(i).copied().unwrap_or(0);
-                    }
-                    return ExitAction::Continue;
-                }
-                // = ISA DMA controller (8237) read =====================================
-                if dma::Dma8237::owns(addr) {
-                    // Port 0x0 (DMA chan0 address) is used by OVMF's early delay loop: it reads the
-                    // port twice and needs the two reads to differ. Return a free-running counter
-                    // byte for 0x0 so a two-read diff advances; other DMA ports use the device.
-                    if addr == 0x0 {
-                        // OVMF's early delay loop reads port 0x0 twice and needs the two reads to
-                        // differ. Always return a free-running counter byte (previously this was
-                        // mistakenly gated behind DEBUG logging, so at INFO level the delay loop did
-                        // not advance and OVMF behaved differently/broke).
-                        static CTR: std::sync::atomic::AtomicU8 =
-                            std::sync::atomic::AtomicU8::new(0);
-                        let v = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        for b in data.iter_mut() {
-                            *b = v;
-                        }
-                        return ExitAction::Continue;
-                    }
-                    let v = self.dma.read(addr);
-                    for b in data.iter_mut() {
-                        *b = v;
-                    }
-                    return ExitAction::Continue;
-                }
-                // = CMOS/RTC data read (0x71) ==========================================
-                if addr == 0x71 {
-                    let v = self.cmos.read_data();
-                    if env_flag("EASY_HYPERVISOR_CMOSTR") { eprintln!("CMOSRD v={:#x}", v); }
-                    for b in data.iter_mut() {
-                        *b = v;
                     }
                     return ExitAction::Continue;
                 }
@@ -412,15 +412,6 @@ impl Devices {
                 // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER (the decompressor once polled
                 // 0x1021 two million times). COM1 is answered by the 16550A model; every other port
                 // returns 0xFF ("nothing there") - the honest value of an absent device - and we
-                // warn (throttled) so a model gap is observable instead of a silent stall.
-                // i8254 PIT + i8259 PIC reads (userspace, split-irqchip): service via the model.
-                if pit_pic::PitPic::owns(addr) {
-                    let v = self.pit_pic.read(addr);
-                    for b in data.iter_mut() {
-                        *b = v;
-                    }
-                    return ExitAction::Continue;
-                }
                 if let Some(off) = if env_flag("EASY_HYPERVISOR_NO_UART") { None } else { uart8250::port_offset(addr) } {
                     if tracing::enabled!(tracing::Level::DEBUG) {
                         // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
