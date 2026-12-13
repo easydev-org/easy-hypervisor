@@ -961,7 +961,7 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
         0xa3 => (true, 4usize, 0u64, false),
         _ => return false,
     };
-    let ilen = mov_len(b0, b1, is_imm, size) + pfx; }
+    let ilen = mov_len(b0, b1, is_imm, size) + pfx;
     let blk = unsafe { &mut *c.blk };
     if is_write {
         let v = if is_imm {

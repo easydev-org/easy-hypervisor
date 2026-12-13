@@ -69,6 +69,9 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         b &= !(1 << 7);  // SMEP
         b &= !(1 << 20); // SMAP
         c &= !(1 << 22); // PKE (leaf7 ECX[22])
+        c &= !(1 << 3);  // PKU (leaf7 ECX[3]): XSAVE/OSXSAVE are masked in leaf 1, so advertising PKU
+                         // makes Linux pick a PKU-enabled path whose XSAVE backing is disabled -> it
+                         // jumps to a NULL pkey handler (RIP=0). Clear PKU with XSAVE off.
         c &= !(1 << 2);  // UMIP: userspace SGDT/SIDT/SLDT/STR/SMSW fault with UMIP; libc/busybox may
                          // execute them -> #GP -> (handler) -> double fault when init starts.
     }
