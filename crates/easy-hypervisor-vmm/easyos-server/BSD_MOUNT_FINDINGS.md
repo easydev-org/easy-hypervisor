@@ -194,3 +194,13 @@ This is past what can be cracked by observing MMIO alone. Suggested:
 3. Consider whether the async bio completion depends on an **IPI or timer delivered to a
    specific LAPIC mode** we model slightly wrong, even though the value readback looks
    right.
+
+### Where FreeBSD userspace currently sits (RIP sampling)
+After the two fixes, FreeBSD mounts and runs /sbin/init; the last visible message is
+`random: unblocking device` and then init blocks. RIP sampling shows the dominant PC is
+`ld_gsbase: wrmsr` (kernel GS-base reload). This is consistent with init blocked on
+opening /dev/console (no baked-in device node in the test UFS image; the build container
+blocks mknod for major 0) — i.e. a rootfs-completeness gap, not a VMM fault. A real
+FreeBSD install/VM image (with /dev nodes and a full userland) is expected to reach a
+login/init prompt. To finish: embed such an image (or mount devfs before init opens the
+console).
