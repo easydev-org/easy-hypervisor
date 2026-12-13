@@ -581,6 +581,15 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 }
             };
             if let Some(vec) = vec_opt {
+                // Model the LAPIC in-service register in our EPT-mapped scratch page so FreeBSD's
+                // lapic_handle_intr (which bit-scans ISR to find the vector) accepts the interrupt
+                // instead of treating it as spurious. ISR occupies 0x100..0x170 (256 bits, one/vector).
+                // Set the bit for `vec`; FreeBSD clears it by writing EOI (0xB0) which we model below.
+                let lb = region_va + EptScratch::LAPIC;
+                let isr_word = 0x100u64 + (vec / 32) * 0x10;
+                let bit = 1u32 << (vec % 32);
+                let cur = unsafe { core::ptr::read_volatile((lb + isr_word) as *const u32) };
+                unsafe { core::ptr::write_volatile((lb + isr_word) as *mut u32, cur | bit); }
                 vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
             }
             let pri = vcpu.sys_mut().vmread(slot, 0x4002);
