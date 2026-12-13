@@ -11,17 +11,15 @@
 //! MSI-X (NetBSD/FreeBSD/Linux bind and work through it). virtio-net has TWO virtqueues (0 = receiveq,
 //! 1 = transmitq), so num_queues = 2.
 
-#![allow(clippy::absurd_extreme_comparisons)] // virtio-pci caps range starts at COMMON_OFF=0
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
-use crate::virtio_pci_common::{self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap};
+use crate::virtio_pci_common::{
+    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap, COMMON_OFF, DEVICE_CFG_OFF, ISR_OFF,
+    NOTIFY_OFF,
+};
 use crate::virtio_net::{Queue, VirtioNetMmio, QUEUE_MAX};
 use crate::hv::GuestMem;
 
 // BAR0 layout (same silicon as the gpu/blk transports).
-const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg
-const NOTIFY_OFF: u64 = 0x1000; // queue notify (u16 per queue)
-const ISR_OFF: u64 = 0x2000; // interrupt status (u8)
-const DEVICE_CFG_OFF: u64 = 0x3000; // virtio-net config space
 const BAR0_SIZE: u64 = 0x4000;
 
 // BAR1: MSI-X table (offset 0) + PBA (0x1000). Offer extra vectors (config + rx + tx + spare) so a
@@ -467,18 +465,9 @@ impl PciDeviceInfo for VirtioPciNet {
             pc::msix_bar_read(&self.msix_table, offset, data);
             return;
         }
-        match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
-                self.read_common(o - COMMON_OFF, data);
-                return;
-            }
-            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
-                for b in data.iter_mut() {
-                    *b = 0;
-                }
-                return;
-            }
-            o if o >= ISR_OFF && o < ISR_OFF + 0x100 => {
+        match pc::classify(offset) {
+            pc::Window::Common(o) => self.read_common(o, data),
+            pc::Window::Isr(_) => {
                 if !data.is_empty() {
                     if self.msix_enable {
                         // MSI-X in use: the ISR byte is unused (virtio 1.2 4.1.5.1.2).
@@ -495,20 +484,17 @@ impl PciDeviceInfo for VirtioPciNet {
                         *b = 0;
                     }
                 }
-                return;
             }
-            o if o >= DEVICE_CFG_OFF && o < DEVICE_CFG_OFF + 0x100 => {
+            pc::Window::DeviceCfg(i) => {
                 let cfg = self.core.config_bytes();
-                let i = (o - DEVICE_CFG_OFF) as usize;
-                for (k, b) in data.iter_mut().enumerate() {
-                    *b = cfg.get(i + k).copied().unwrap_or(0);
-                }
-                return;
+                pc::serve_bytes(&cfg, i as usize, data);
             }
-            _ => {}
-        }
-        for b in data.iter_mut() {
-            *b = 0;
+            // NOTIFY reads as zero; unknown offsets 0.
+            _ => {
+                for b in data.iter_mut() {
+                    *b = 0;
+                }
+            }
         }
     }
 
@@ -643,11 +629,11 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
             pc::msix_bar_write(&mut self.msix_table, offset, data);
             return;
         }
-        match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
-                self.write_common(o - COMMON_OFF, data)
+        match pc::classify(offset) {
+            pc::Window::Common(o) => {
+                self.write_common(o, data)
             }
-            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
+            pc::Window::Notify(_) => {
                 // Queue notify: the written u16 value is the virtqueue index (0=rx, 1=tx). After
                 // servicing, raise that queue's MSI-X vector if the guest enabled MSI-X + mapped one
                 // (otherwise the INTx path in irq_actions delivers it).

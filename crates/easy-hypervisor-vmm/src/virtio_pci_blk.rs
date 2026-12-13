@@ -7,14 +7,16 @@
 //! caps, programs the common-cfg queue registers, and drives the queue - so this is a real PCI virtio
 //! device, not a stub.
 
-#![allow(clippy::absurd_extreme_comparisons)] // virtio-pci caps range starts at COMMON_OFF=0
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use vm_memory::{Bytes, GuestAddress};
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
-use crate::virtio_pci_common::{self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap};
+use crate::virtio_pci_common::{
+    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap, COMMON_OFF, DEVICE_CFG_OFF, ISR_OFF,
+    NOTIFY_OFF,
+};
 use crate::virtio_ring;
 use crate::hv::GuestMem;
 
@@ -57,10 +59,6 @@ const VIRTQ_DESC_F_INDIRECT: u16 = 4;
 // I/O). qemu's transitional virtio does exactly this. BAR1 is a MEMORY BAR holding the modern windows;
 // BAR2 is a MEMORY BAR holding the MSI-X table+PBA.
 const MODERN_BAR: usize = 0; // memory (modern 1.x windows)
-const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg (within MODERN_BAR)
-const NOTIFY_OFF: u64 = 0x1000; // queue notify (u16 per queue)
-const ISR_OFF: u64 = 0x2000; // interrupt status (u8)
-const DEVICE_CFG_OFF: u64 = 0x3000; // virtio-blk config space
 const MODERN_BAR_SIZE: u64 = 0x4000;
 
 // MSI-X lives in its OWN BAR (BAR index 1), NOT embedded in the config BAR. This matches qemu's
@@ -310,36 +308,18 @@ impl PciDeviceInfo for VirtioPciBlk {
             pc::msix_bar_read(&self.msix_table, offset, data);
             return;
         }
-        match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
-                self.read_common(o - COMMON_OFF, data);
-                return;
-            }
-            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
-                for b in data.iter_mut() {
-                    *b = 0;
-                }
-                return;
-            }
-            o if o >= ISR_OFF && o < ISR_OFF + 0x100 => {
-                // MSI-X is enabled: the ISR status byte is unused (virtio 1.2 4.1.5.1.2). Return 0.
-                for b in data.iter_mut() {
-                    *b = 0;
-                }
-                return;
-            }
-            o if o >= DEVICE_CFG_OFF && o < DEVICE_CFG_OFF + 0x100 => {
+        match pc::classify(offset) {
+            pc::Window::Common(o) => self.read_common(o, data),
+            pc::Window::DeviceCfg(i) => {
                 let cfg = self.device_config_bytes();
-                let i = (o - DEVICE_CFG_OFF) as usize;
-                for (k, b) in data.iter_mut().enumerate() {
-                    *b = cfg.get(i + k).copied().unwrap_or(0);
-                }
-                return;
+                pc::serve_bytes(&cfg, i as usize, data);
             }
-            _ => {}
-        }
-        for b in data.iter_mut() {
-            *b = 0;
+            // NOTIFY reads as zero; ISR is unused under MSI-X (virtio 1.2 4.1.5.1.2); anything else 0.
+            _ => {
+                for b in data.iter_mut() {
+                    *b = 0;
+                }
+            }
         }
     }
 
@@ -449,11 +429,9 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciBlk {
             pc::msix_bar_write(&mut self.msix_table, offset, data);
             return;
         }
-        match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
-                self.write_common(o - COMMON_OFF, data);
-            }
-            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
+        match pc::classify(offset) {
+            pc::Window::Common(o) => self.write_common(o, data),
+            pc::Window::Notify(_) => {
                 // Queue notify: value is the queue index (we have one queue, index 0). After
                 // servicing, raise the queue's MSI-X vector if the guest armed one.
                 self.process(mem);

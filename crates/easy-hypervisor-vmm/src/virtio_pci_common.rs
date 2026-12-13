@@ -308,6 +308,48 @@ pub fn build_caps(
     caps
 }
 
+/// Which modern-PCI window a BAR `offset` falls in, with the offset within that window (0..0x100).
+/// The four windows are laid out back-to-back at COMMON/NOTIFY/ISR/DEVICE_CFG_OFF. Every PCI virtio
+/// device repeated these exact four range guards in both its read and write arm; this names them once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Window {
+    Common(u64),
+    Notify(u64),
+    Isr(u64),
+    DeviceCfg(u64),
+    /// Anything outside the four windows.
+    Other,
+}
+
+pub fn classify(offset: u64) -> Window {
+    let win = |base: u64| -> Option<u64> {
+        if offset >= base && offset < base + 0x100 {
+            Some(offset - base)
+        } else {
+            None
+        }
+    };
+    if let Some(o) = win(COMMON_OFF) {
+        Window::Common(o)
+    } else if let Some(o) = win(NOTIFY_OFF) {
+        Window::Notify(o)
+    } else if let Some(o) = win(ISR_OFF) {
+        Window::Isr(o)
+    } else if let Some(o) = win(DEVICE_CFG_OFF) {
+        Window::DeviceCfg(o)
+    } else {
+        Window::Other
+    }
+}
+
+/// Serve `data` read at `i` from a device-config byte image `cfg` (zero past the end). All three PCI
+/// virtio devices had this identical device-config read body.
+pub fn serve_bytes(cfg: &[u8], i: usize, data: &mut [u8]) {
+    for (k, b) in data.iter_mut().enumerate() {
+        *b = cfg.get(i + k).copied().unwrap_or(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +458,25 @@ mod tests {
         let caps = build_caps(0, 0, 3, false, false, false);
         assert_eq!(caps.len(), 52 + 16); // COMMON+NOTIFY+ISR+DEVICE, no MSI-X
         assert_eq!(&caps[52..56], &[0x09, 0x00, 16, 4]); // DEVICE next=0 terminates the chain
+    }
+
+    #[test]
+    fn classify_windows() {
+        assert_eq!(classify(COMMON_OFF), Window::Common(0));
+        assert_eq!(classify(COMMON_OFF + 0x0c), Window::Common(0x0c));
+        assert_eq!(classify(NOTIFY_OFF + 2), Window::Notify(2));
+        assert_eq!(classify(ISR_OFF), Window::Isr(0));
+        assert_eq!(classify(DEVICE_CFG_OFF + 4), Window::DeviceCfg(4));
+        assert_eq!(classify(0x0800), Window::Other); // gap between windows
+        assert_eq!(classify(0x4000), Window::Other);
+    }
+
+    #[test]
+    fn serve_bytes_zero_pads() {
+        let cfg = [1u8, 2, 3];
+        let mut out = [0xffu8; 5];
+        serve_bytes(&cfg, 1, &mut out);
+        assert_eq!(out, [2, 3, 0, 0, 0]);
     }
 
 }

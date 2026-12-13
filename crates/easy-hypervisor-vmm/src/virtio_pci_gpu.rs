@@ -6,19 +6,17 @@
 //! CAP_ISR_CFG / CAP_DEVICE_CFG windows, with four PCI vendor capabilities in config space starting at
 //! 0x40. virtio-gpu has TWO virtqueues (controlq 0 + cursorq 1), so num_queues = 2.
 
-#![allow(clippy::absurd_extreme_comparisons)] // virtio-pci caps range starts at COMMON_OFF=0
 use vm_memory::GuestAddress;
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
-use crate::virtio_pci_common::{self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap};
+use crate::virtio_pci_common::{
+    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap, COMMON_OFF, DEVICE_CFG_OFF, ISR_OFF,
+    NOTIFY_OFF,
+};
 use crate::virtio_gpu::{GpuCore, Queue, QUEUE_MAX};
 use crate::hv::GuestMem;
 
 // BAR0 layout (same silicon as the blk transport).
-const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg
-const NOTIFY_OFF: u64 = 0x1000; // queue notify (u16 per queue)
-const ISR_OFF: u64 = 0x2000; // interrupt status (u8)
-const DEVICE_CFG_OFF: u64 = 0x3000; // virtio-gpu config space
 const BAR0_SIZE: u64 = 0x4000;
 const MSIX_BAR_SIZE: u64 = 0x2000;
 const MSIX_ENTRIES: usize = 2;
@@ -184,18 +182,18 @@ impl PciDeviceInfo for VirtioPciGpu {
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(off = format!("{:#x}", offset), len = data.len(), "VRD RAW");
         }
-        match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
-                self.read_common(o - COMMON_OFF, data);
+        match pc::classify(offset) {
+            pc::Window::Common(o) => {
+                self.read_common(o, data);
                 return;
             }
-            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
+            pc::Window::Notify(_) => {
                 for b in data.iter_mut() {
                     *b = 0;
                 }
                 return;
             }
-            o if o >= ISR_OFF && o < ISR_OFF + 0x100 => {
+            pc::Window::Isr(_) => {
                 if !data.is_empty() {
                     // Reading ISR is the interrupt-acknowledge: clear the status AND deassert the level
                     // INTx. MEASURED: only clearing interrupt_status here left irq_pending set, so
@@ -210,12 +208,9 @@ impl PciDeviceInfo for VirtioPciGpu {
                 }
                 return;
             }
-            o if o >= DEVICE_CFG_OFF && o < DEVICE_CFG_OFF + 0x100 => {
+            pc::Window::DeviceCfg(i) => {
                 let cfg = self.core.config_bytes();
-                let i = (o - DEVICE_CFG_OFF) as usize;
-                for (k, b) in data.iter_mut().enumerate() {
-                    *b = cfg.get(i + k).copied().unwrap_or(0);
-                }
+                pc::serve_bytes(&cfg, i as usize, data);
                 return;
             }
             _ => {}
@@ -307,11 +302,11 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciGpu {    fn mmio_write(&mut self, ba
                 "VWR RAW"
             );
         }
-        match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
-                self.write_common(o - COMMON_OFF, data)
+        match pc::classify(offset) {
+            pc::Window::Common(o) => {
+                self.write_common(o, data)
             }
-            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
+            pc::Window::Notify(_) => {
                 // Queue notify: the written u16 value is the virtqueue index. Service the ring, then
                 // deliver the completion MSI-X (Windows' virtio-gpu driver blocks on it).
                 let idx = pc::u16_at(data) as u32;
@@ -320,8 +315,7 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciGpu {    fn mmio_write(&mut self, ba
                     self.raise_queue_msix(idx as usize);
                 }
             }
-            o if o >= DEVICE_CFG_OFF && o < DEVICE_CFG_OFF + 0x100 => {
-                let coff = o - DEVICE_CFG_OFF;
+            pc::Window::DeviceCfg(coff) => {
                 if coff == 4 {
                     // events_clear
                     if let Some(&b) = data.first() {
