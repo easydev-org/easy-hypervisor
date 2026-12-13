@@ -115,6 +115,29 @@ impl Ring {
     }
 
     /// Driver wrote QueueReady (virtio 1.2 4.2.3.4: writing 0 resets the queue state).
+    /// Align the device cursors to the guest's *current* published indices. The dedicated worker
+    /// thread owns its own Ring instance, created fresh (next_used=0, next_avail=0), but the guest may
+    /// have already consumed/used entries before the worker took over (virtio init probe, or the
+    /// synchronous path serving early requests). If the worker starts its used.idx at 0 while the guest
+    /// expects continuation from its own last_used_idx, every completion the worker posts lands at the
+    /// wrong used slot and the guest never observes it (MEASURED: worker posts + writes the irqfd, guest
+    /// stays stuck). Call this once when the worker first sees a ready queue.
+    pub fn align_cursors<M: GuestMem>(&mut self, mem: &M) {
+        if !self.ready {
+            return;
+        }
+        if self.avail != 0 {
+            if let Some(a) = read_u16(mem, self.avail + 2) {
+                self.next_avail = a;
+            }
+        }
+        if self.used != 0 {
+            if let Some(u) = read_u16(mem, self.used + 2) {
+                self.next_used = u;
+            }
+        }
+    }
+
     pub fn set_ready(&mut self, ready: bool) {
         if ready {
             self.ready = true;

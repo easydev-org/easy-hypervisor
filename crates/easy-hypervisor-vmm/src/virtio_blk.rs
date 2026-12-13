@@ -225,7 +225,19 @@ impl VirtioBlkMmio {
             DEVICE_ID => DEVICE_ID_BLOCK,
             VENDOR_ID => VENDOR,
             QUEUE_NUM_MAX => QUEUE_MAX,
-            INTERRUPT_STATUS => self.interrupt_status,
+            INTERRUPT_STATUS => {
+                // Bit0 = "used ring updated". The dedicated I/O worker posts completions and sets
+                // shared.irq_req from its own thread; the run loop's take_worker_irq() only folds that
+                // into self.interrupt_status when it iterates — which it does NOT while the guest is
+                // HLT-ed. Report the worker's pending flag directly so the guest's ISR sees the
+                // completion it was just interrupted for.
+                let worker_pending = self
+                    .worker
+                    .as_ref()
+                    .map(|w| w.shared.irq_req.load(std::sync::atomic::Ordering::SeqCst))
+                    .unwrap_or(false);
+                self.interrupt_status | if worker_pending { 1 } else { 0 }
+            }
             STATUS => self.status,
             CONFIG_GENERATION => self.config_generation,
             DEVICE_FEATURES => self.device_features(),
@@ -293,6 +305,13 @@ impl VirtioBlkMmio {
                 return true;
             }
             INTERRUPT_ACK => {
+                // Clear the worker's completion flag too: the guest just acknowledged bit0 (used-ring
+                // updated), so the edge that shared.irq_req represents has been consumed.
+                if val & 1 != 0 {
+                    if let Some(w) = self.worker.as_ref() {
+                        w.shared.irq_req.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
                 self.interrupt_status &= !val;
                 // LEVEL semantics: once the guest acknowledges, the line may drop. The machine reads
                 // `irq_pending` each loop; we set it false here so the caller deasserts.
@@ -450,12 +469,24 @@ impl VirtioBlkMmio {
     /// completion kicks the vCPU out of KVM_RUN. `None` on the synchronous (qcow2/no-uring) path.
     pub fn wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
         use std::os::unix::io::AsRawFd;
+        // A worker owns its own io_uring and injects completion IRQs via the GSI irqfd from its thread,
+        // so the reactor must NOT also watch a completion eventfd (there is none). None = reactor only
+        // waits on the generic wake eventfd.
+        if self.worker.is_some() {
+            return None;
+        }
         self.pod.as_ref().map(|e| e.as_raw_fd())
     }
 
     /// Create the io_uring + completion eventfd now (called once at VM start, before the epoll thread is
     /// set up, so the device's eventfd can be registered with it). No-op if already created or qcow2.
     pub fn init_async(&mut self) {
+        // When the dedicated worker thread owns the io_uring, the device must NOT open a second ring
+        // on the same fd. The worker writes the GSI irqfd directly on completion, so the reactor does
+        // not need a blk completion eventfd at all (wake_fd returns None in that case).
+        if self.worker.is_some() {
+            return;
+        }
         self.ensure_uring();
     }
 

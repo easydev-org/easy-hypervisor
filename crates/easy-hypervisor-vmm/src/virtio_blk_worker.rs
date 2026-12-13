@@ -86,10 +86,17 @@ fn worker_main(
     // CQE without an extra userspace-read step) whenever a completion lands. The worker then blocks on
     // poll(notify, wake, cq) with NO timeout — a pure edge-driven loop, no 1ms polling. This is the
     // 'device truly awaits I/O' model; latency is the interrupt, not a timer tick.
+    // Use register_eventfd (FULL notify), NOT register_eventfd_async. The async variant only signals for
+    // IOs that complete asynchronously in the kernel; an IO that completes INLINE (e.g. a read that hits
+    // the page cache) posts a CQE but does NOT signal the eventfd. This worker drains the CQ to empty
+    // every iteration, so with register_eventfd every CQE (inline OR async) re-arms the edge and wakes
+    // us. With _async, an inline-completed CQE while the guest is HLT-ed left us blocked in poll(-1) with
+    // a CQE forever unread (MEASURED: the "worker hangs at mount" deadlock — mount re-reads metadata the
+    // boot already cached, so those reads complete inline and never signalled).
     let cq_efd = match vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
         Ok(e) => {
             use std::os::unix::io::AsRawFd;
-            if ring.submitter().register_eventfd_async(e.as_raw_fd()).is_ok() {
+            if ring.submitter().register_eventfd(e.as_raw_fd()).is_ok() {
                 Some(e)
             } else {
                 None
@@ -139,6 +146,11 @@ fn worker_main(
                 q.set_ready(g.ready);
                 g.dirty = false;
                 first = false;
+                // The worker's Ring is fresh; sync its cursors to where the guest already is so the
+                // first completion is posted at the used slot the guest expects (see align_cursors).
+                if g.ready {
+                    q.align_cursors(&*mem);
+                }
             }
             if !g.ready {
                 continue;

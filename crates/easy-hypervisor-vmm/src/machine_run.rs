@@ -426,7 +426,12 @@ impl MicroVm {
                 std::thread::sleep(std::time::Duration::from_micros(800));
             });
         }
-        if std::env::var_os("EASY_HYPERVISOR_BLK_WORKER").is_some() {
+        // virtio-blk runs on a dedicated I/O thread by default (the same model qemu/Firecracker/CH use:
+        // one thread waits for completions, reaps them, and injects the IRQ via KVM_IRQFD — no reactor
+        // round-trip, no completion-notify race). This is the correct async path for raw disks. Opt out
+        // with EASY_HYPERVISOR_BLK_SYNC=1 (forces the synchronous inline path, e.g. for debugging).
+        let blk_worker_wanted = std::env::var_os("EASY_HYPERVISOR_BLK_SYNC").is_none();
+        if blk_worker_wanted {
             let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
             let fds = d.blk.as_ref().and_then(|b| b.worker_fds());
             if let Some((fd_buf, fd_dir)) = fds {
