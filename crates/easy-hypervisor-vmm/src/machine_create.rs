@@ -98,193 +98,8 @@ impl MicroVm {
         let net_gsi = virtio_irq_base + 1;
         let gpu_gsi = virtio_irq_base + 2;
 
-        // 1. DETECT THE KERNEL FORMAT AND LOAD IT ============================================
-        // Linux publishes a bzImage (MZ header) entered per the 64-bit Linux boot protocol. NetBSD and
-        // FreeBSD publish an ELF kernel with a PVH note (XEN_ELFNOTE_PHYS32_ENTRY) entered per the PVH
-        // x86/HVM direct boot ABI. Both are firmware-free; we pick by magic number.
-        use linux_loader::loader::KernelLoader;
-        let mut image = std::fs::File::open(kernel)
-            .map_err(|e| VmmError::Load(format!("open {kernel}: {e}")))?;
-        let mut magic = [0u8; 4];
-        {
-            use std::io::Read;
-            image
-                .read_exact(&mut magic)
-                .map_err(|e| VmmError::Load(format!("read {kernel} magic: {e}")))?;
-        }
-        // Rewind so the loader reads the whole file from the start.
-        {
-            use std::io::Seek;
-            image
-                .seek(std::io::SeekFrom::Start(0))
-                .map_err(|e| VmmError::Load(format!("seek {kernel}: {e}")))?;
-        }
-        let is_elf = magic == [0x7f, b'E', b'L', b'F'];
-        // An ELF may be a PVH kernel (NetBSD/FreeBSD) or a Multiboot kernel (Unikraft). Multiboot is
-        // detected by its header magic+checksum in the first 8 KiB; it is checked FIRST because
-        // linux-loader's Elf::load rejects a multiboot ELF32 (`InvalidProgramHeaderSize`).
-        let mb_header = if is_elf {
-            use std::io::{Read, Seek};
-            let mut all = Vec::new();
-            let _ = image.seek(std::io::SeekFrom::Start(0));
-            let _ = image.read_to_end(&mut all);
-            let _ = image.seek(std::io::SeekFrom::Start(0));
-            if multiboot::find_header(&all).is_ok() {
-                Some(all)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let (kernel_format, setup_header, pvh_entry) = if is_elf && mb_header.is_some() {
-            // MULTIBOOT: load PT_LOAD segments (ELF32/64) and build multiboot_info.
-            let all = mb_header.as_ref().unwrap();
-            // Load the initrd high in RAM (page-aligned, below 4G) and pass it as mods[0], because
-            // Unikraft's CONFIG_KVM_BOOT_PROTO_MULTIBOOT expects its .cpio initrd as a multiboot module.
-            let mut initrd_loc: Option<(u64, u64)> = None;
-            if let Some(ipath) = &config.initrd {
-                let initrd = std::fs::read(ipath)
-                    .map_err(|e| VmmError::Load(format!("initrd {ipath}: {e}")))?;
-                let size = initrd.len() as u64;
-                if size > 0 {
-                    let addr = ((mem_size.saturating_sub(size).saturating_sub(0x10_0000))
-                        & !0xFFFu64)
-                        & 0xFFFF_FFFFu64;
-                    mem.write_slice(&initrd, GuestAddress(addr))
-                        .map_err(|e| VmmError::Memory(e.to_string()))?;
-                    tracing::info!(
-                        addr = format!("{:#x}", addr),
-                        size,
-                        "loaded multiboot initrd module"
-                    );
-                    initrd_loc = Some((addr, size));
-                }
-            }
-            // qemu multiboot parity (hw/i386/multiboot.c): the multiboot cmdline is
-            // "<kernel_filename> <kernel_cmdline>" — the kernel path becomes argv[0], and the user
-            // cmdline tokens follow. Unikraft's ukboot/uk_argnparse treats argv[0] as the program
-            // name and passes argv[1..] to the app; without the kernel-name prefix a single-token
-            // cmdline like "/main.wasm" would land in argv[0] and the WAMR iwasm app sees argc==0
-            // (prints usage). Prepending the kernel path restores qemu behavior.
-            let user_cmdline = config.cmdline.as_deref().unwrap_or("");
-            let mb_cmdline = format!("{} {}", kernel, user_cmdline);
-            let entry = multiboot::load(
-                &mem,
-                all,
-                &mb_cmdline,
-                mem_size,
-                initrd_loc,
-            )
-            .map_err(|e| VmmError::Load(format!("multiboot: {e}")))?;
-            tracing::info!(
-                entry = format!("{:#x}", entry),
-                info = format!("{:#x}", multiboot::MB_INFO_ADDR),
-                mods = initrd_loc.is_some(),
-                "loaded Multiboot kernel"
-            );
-            (KernelFormat::Multiboot, None, Some(entry))
-        } else if is_elf {
-            // Detect ELFCLASS32 up front: linux-loader's Elf::load requires ELF64 and rejects ELF32
-            // (`InvalidProgramHeaderSize`), but qemu boots a 32-bit PVH kernel (e.g. a `gcc -m32`
-            // unikernel with a Xen PHYS32_ENTRY note). Handle ELF32 ourselves via multiboot::load_pvh32.
-            let elf32 = {
-                use std::io::{Read, Seek, SeekFrom};
-                let _ = image.seek(SeekFrom::Start(0));
-                let mut h = [0u8; 6];
-                let r = image.read_exact(&mut h).is_ok();
-                let _ = image.seek(SeekFrom::Start(0));
-                r && h[4] == 1
-            };
-            let entry = if elf32 {
-                use std::io::{Read, Seek, SeekFrom};
-                let _ = image.seek(SeekFrom::Start(0));
-                let mut all = Vec::new();
-                let _ = image.read_to_end(&mut all);
-                let e = multiboot::load_pvh32(&mem, &all)
-                    .map_err(|e| VmmError::Load(format!("PVH32 load: {e}")))?;
-                tracing::info!(pvh_entry = format!("{:#x}", e), "loaded ELF32/PVH kernel");
-                e
-            } else {
-                // PVH/ELF: the loader copies each PT_LOAD segment to its p_paddr and reports the PVH
-                // 32-bit entry point parsed from the ELF note.
-                let loaded = linux_loader::loader::Elf::load(&*mem, None, &mut image, None)
-                    .map_err(|e| VmmError::Load(format!("Elf::load: {e:?}")))?;
-                let entry = match loaded.pvh_boot_cap {
-                linux_loader::loader::elf::PvhBootCapability::PvhEntryPresent(addr) => addr.0,
-                other => return Err(VmmError::Load(format!(
-                    "ELF kernel has no PVH entry point ({other}); easy-hypervisor requires PVH for ELF kernels"))),
-            };
-                tracing::info!(
-                    pvh_entry = format!("{:#x}", entry),
-                    kernel_load = format!("{:#x}", loaded.kernel_load.0),
-                    "loaded ELF/PVH kernel"
-                );
-                // = ZERO THE .bss TAIL OF EVERY PT_LOAD ==========================================
-                // linux-loader copies only p_filesz bytes per segment; the trailing p_memsz-p_filesz
-                // region (.bss) is left as whatever was in guest RAM. MEASURED on FreeBSD: its global
-                // `kenvp` (char **) lives in .bss; a non-zero garbage value made kenv_acquire() walk an
-                // unterminated environment array and strtoq() spin parsing garbage digits forever - the
-                // "100% CPU, no exits" hang. A real loader zeroes BSS; we must too.
-                {
-                    use std::io::{Read, Seek, SeekFrom};
-                    let _ = image.seek(SeekFrom::Start(0));
-                    let mut hdr = [0u8; 64];
-                    if image.read_exact(&mut hdr).is_ok() && hdr[4] == 2
-                    /* ELFCLASS64 */
-                    {
-                        let e_phoff = virtio_ring::le_u64(&hdr, 32).unwrap_or(0);
-                        let e_phentsize = virtio_ring::le_u16(&hdr, 54).unwrap_or(0) as u64;
-                        let e_phnum = virtio_ring::le_u16(&hdr, 56).unwrap_or(0) as u64;
-                        for i in 0..e_phnum {
-                            let mut ph = [0u8; 56];
-                            if image
-                                .seek(SeekFrom::Start(e_phoff + i * e_phentsize))
-                                .is_err()
-                            {
-                                break;
-                            }
-                            if image.read_exact(&mut ph).is_err() {
-                                break;
-                            }
-                            let p_type = virtio_ring::le_u32(&ph, 0).unwrap_or(0);
-                            if p_type != 1 {
-                                continue;
-                            } // PT_LOAD
-                            let p_offset = virtio_ring::le_u64(&ph, 8).unwrap_or(0);
-                            let p_paddr = virtio_ring::le_u64(&ph, 24).unwrap_or(0);
-                            let p_filesz = virtio_ring::le_u64(&ph, 32).unwrap_or(0);
-                            let p_memsz = virtio_ring::le_u64(&ph, 40).unwrap_or(0);
-                            if p_memsz > p_filesz {
-                                let start = p_paddr + p_filesz;
-                                let len = p_memsz - p_filesz;
-                                let _ =
-                                    mem.write_slice(&vec![0u8; len as usize], GuestAddress(start));
-                            }
-                            let _ = p_offset;
-                        }
-                        tracing::info!("zeroed ELF .bss tails");
-                    }
-                }
-                entry // value of the 64-bit (else) branch
-            }; // end elf32/elf64 split; `entry` is now the PVH entry either way
-            (KernelFormat::Pvh, None, Some(entry))
-        } else {
-            // bzImage (MZ). Load per the Linux boot protocol at 1 MiB.
-            let loaded = linux_loader::loader::BzImage::load(
-                &*mem,
-                Some(GuestAddress(KERNEL_LOAD_ADDR)),
-                &mut image,
-                Some(GuestAddress(0)),
-            )
-            .map_err(|e| VmmError::Load(format!("BzImage::load: {e:?}")))?;
-            let sh = loaded
-                .setup_header
-                .ok_or_else(|| VmmError::Load("bzImage did not return a setup header".into()))?;
-            tracing::info!("loaded bzImage kernel");
-            (KernelFormat::BzImage, Some(sh), None)
-        };
+        // 1. DETECT THE KERNEL FORMAT AND LOAD IT (named step; see load_kernel).
+        let (kernel_format, setup_header, pvh_entry) = load_kernel(config, kernel, &mem, mem_size)?;
 
         // = VIRTIO-MMIO DEVICES + TPM (one named step; see build_virtio_devices) =============
         let VdevBundle { blk, net, gpu_dev, input_kbd, input_tab, balloon, tpm, mmio_devs, pci_bridge } =
@@ -992,4 +807,204 @@ fn build_virtio_devices(
         }
         tracing::info!(mmio = mmio_devs.len(), uids = ?mmio_devs.iter().map(|d| d.uid).collect::<Vec<_>>(), "create: mmio devices");
     Ok(VdevBundle { blk, net, gpu_dev, input_kbd, input_tab, balloon, tpm, mmio_devs, pci_bridge })
+}
+
+/// Load the guest kernel into `mem`, detecting its format (Linux bzImage / ELF PVH [+ Multiboot /
+/// ELF32-PVH]) and returning the format plus the loader outputs the caller needs (the bzImage setup
+/// header, or the PVH/multiboot 32-bit entry point). Extracted from `create()` so the constructor reads
+/// as named steps; this is a self-contained ~190-line format-detection + load routine.
+fn load_kernel(
+    config: &MachineConfig,
+    kernel: &str,
+    mem: &GuestMemoryMmap,
+    mem_size: u64,
+) -> Result<(KernelFormat, Option<linux_loader::loader::bootparam::setup_header>, Option<u64>), VmmError> {
+        // 1. DETECT THE KERNEL FORMAT AND LOAD IT ============================================
+        // Linux publishes a bzImage (MZ header) entered per the 64-bit Linux boot protocol. NetBSD and
+        // FreeBSD publish an ELF kernel with a PVH note (XEN_ELFNOTE_PHYS32_ENTRY) entered per the PVH
+        // x86/HVM direct boot ABI. Both are firmware-free; we pick by magic number.
+        use linux_loader::loader::KernelLoader;
+        let mut image = std::fs::File::open(kernel)
+            .map_err(|e| VmmError::Load(format!("open {kernel}: {e}")))?;
+        let mut magic = [0u8; 4];
+        {
+            use std::io::Read;
+            image
+                .read_exact(&mut magic)
+                .map_err(|e| VmmError::Load(format!("read {kernel} magic: {e}")))?;
+        }
+        // Rewind so the loader reads the whole file from the start.
+        {
+            use std::io::Seek;
+            image
+                .seek(std::io::SeekFrom::Start(0))
+                .map_err(|e| VmmError::Load(format!("seek {kernel}: {e}")))?;
+        }
+        let is_elf = magic == [0x7f, b'E', b'L', b'F'];
+        // An ELF may be a PVH kernel (NetBSD/FreeBSD) or a Multiboot kernel (Unikraft). Multiboot is
+        // detected by its header magic+checksum in the first 8 KiB; it is checked FIRST because
+        // linux-loader's Elf::load rejects a multiboot ELF32 (`InvalidProgramHeaderSize`).
+        let mb_header = if is_elf {
+            use std::io::{Read, Seek};
+            let mut all = Vec::new();
+            let _ = image.seek(std::io::SeekFrom::Start(0));
+            let _ = image.read_to_end(&mut all);
+            let _ = image.seek(std::io::SeekFrom::Start(0));
+            if multiboot::find_header(&all).is_ok() {
+                Some(all)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (kernel_format, setup_header, pvh_entry) = if is_elf && mb_header.is_some() {
+            // MULTIBOOT: load PT_LOAD segments (ELF32/64) and build multiboot_info.
+            let all = mb_header.as_ref().unwrap();
+            // Load the initrd high in RAM (page-aligned, below 4G) and pass it as mods[0], because
+            // Unikraft's CONFIG_KVM_BOOT_PROTO_MULTIBOOT expects its .cpio initrd as a multiboot module.
+            let mut initrd_loc: Option<(u64, u64)> = None;
+            if let Some(ipath) = &config.initrd {
+                let initrd = std::fs::read(ipath)
+                    .map_err(|e| VmmError::Load(format!("initrd {ipath}: {e}")))?;
+                let size = initrd.len() as u64;
+                if size > 0 {
+                    let addr = ((mem_size.saturating_sub(size).saturating_sub(0x10_0000))
+                        & !0xFFFu64)
+                        & 0xFFFF_FFFFu64;
+                    mem.write_slice(&initrd, GuestAddress(addr))
+                        .map_err(|e| VmmError::Memory(e.to_string()))?;
+                    tracing::info!(
+                        addr = format!("{:#x}", addr),
+                        size,
+                        "loaded multiboot initrd module"
+                    );
+                    initrd_loc = Some((addr, size));
+                }
+            }
+            // qemu multiboot parity (hw/i386/multiboot.c): the multiboot cmdline is
+            // "<kernel_filename> <kernel_cmdline>" — the kernel path becomes argv[0], and the user
+            // cmdline tokens follow. Unikraft's ukboot/uk_argnparse treats argv[0] as the program
+            // name and passes argv[1..] to the app; without the kernel-name prefix a single-token
+            // cmdline like "/main.wasm" would land in argv[0] and the WAMR iwasm app sees argc==0
+            // (prints usage). Prepending the kernel path restores qemu behavior.
+            let user_cmdline = config.cmdline.as_deref().unwrap_or("");
+            let mb_cmdline = format!("{} {}", kernel, user_cmdline);
+            let entry = multiboot::load(
+                &mem,
+                all,
+                &mb_cmdline,
+                mem_size,
+                initrd_loc,
+            )
+            .map_err(|e| VmmError::Load(format!("multiboot: {e}")))?;
+            tracing::info!(
+                entry = format!("{:#x}", entry),
+                info = format!("{:#x}", multiboot::MB_INFO_ADDR),
+                mods = initrd_loc.is_some(),
+                "loaded Multiboot kernel"
+            );
+            (KernelFormat::Multiboot, None, Some(entry))
+        } else if is_elf {
+            // Detect ELFCLASS32 up front: linux-loader's Elf::load requires ELF64 and rejects ELF32
+            // (`InvalidProgramHeaderSize`), but qemu boots a 32-bit PVH kernel (e.g. a `gcc -m32`
+            // unikernel with a Xen PHYS32_ENTRY note). Handle ELF32 ourselves via multiboot::load_pvh32.
+            let elf32 = {
+                use std::io::{Read, Seek, SeekFrom};
+                let _ = image.seek(SeekFrom::Start(0));
+                let mut h = [0u8; 6];
+                let r = image.read_exact(&mut h).is_ok();
+                let _ = image.seek(SeekFrom::Start(0));
+                r && h[4] == 1
+            };
+            let entry = if elf32 {
+                use std::io::{Read, Seek, SeekFrom};
+                let _ = image.seek(SeekFrom::Start(0));
+                let mut all = Vec::new();
+                let _ = image.read_to_end(&mut all);
+                let e = multiboot::load_pvh32(&mem, &all)
+                    .map_err(|e| VmmError::Load(format!("PVH32 load: {e}")))?;
+                tracing::info!(pvh_entry = format!("{:#x}", e), "loaded ELF32/PVH kernel");
+                e
+            } else {
+                // PVH/ELF: the loader copies each PT_LOAD segment to its p_paddr and reports the PVH
+                // 32-bit entry point parsed from the ELF note.
+                let loaded = linux_loader::loader::Elf::load(&*mem, None, &mut image, None)
+                    .map_err(|e| VmmError::Load(format!("Elf::load: {e:?}")))?;
+                let entry = match loaded.pvh_boot_cap {
+                linux_loader::loader::elf::PvhBootCapability::PvhEntryPresent(addr) => addr.0,
+                other => return Err(VmmError::Load(format!(
+                    "ELF kernel has no PVH entry point ({other}); easy-hypervisor requires PVH for ELF kernels"))),
+            };
+                tracing::info!(
+                    pvh_entry = format!("{:#x}", entry),
+                    kernel_load = format!("{:#x}", loaded.kernel_load.0),
+                    "loaded ELF/PVH kernel"
+                );
+                // = ZERO THE .bss TAIL OF EVERY PT_LOAD ==========================================
+                // linux-loader copies only p_filesz bytes per segment; the trailing p_memsz-p_filesz
+                // region (.bss) is left as whatever was in guest RAM. MEASURED on FreeBSD: its global
+                // `kenvp` (char **) lives in .bss; a non-zero garbage value made kenv_acquire() walk an
+                // unterminated environment array and strtoq() spin parsing garbage digits forever - the
+                // "100% CPU, no exits" hang. A real loader zeroes BSS; we must too.
+                {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let _ = image.seek(SeekFrom::Start(0));
+                    let mut hdr = [0u8; 64];
+                    if image.read_exact(&mut hdr).is_ok() && hdr[4] == 2
+                    /* ELFCLASS64 */
+                    {
+                        let e_phoff = virtio_ring::le_u64(&hdr, 32).unwrap_or(0);
+                        let e_phentsize = virtio_ring::le_u16(&hdr, 54).unwrap_or(0) as u64;
+                        let e_phnum = virtio_ring::le_u16(&hdr, 56).unwrap_or(0) as u64;
+                        for i in 0..e_phnum {
+                            let mut ph = [0u8; 56];
+                            if image
+                                .seek(SeekFrom::Start(e_phoff + i * e_phentsize))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if image.read_exact(&mut ph).is_err() {
+                                break;
+                            }
+                            let p_type = virtio_ring::le_u32(&ph, 0).unwrap_or(0);
+                            if p_type != 1 {
+                                continue;
+                            } // PT_LOAD
+                            let p_offset = virtio_ring::le_u64(&ph, 8).unwrap_or(0);
+                            let p_paddr = virtio_ring::le_u64(&ph, 24).unwrap_or(0);
+                            let p_filesz = virtio_ring::le_u64(&ph, 32).unwrap_or(0);
+                            let p_memsz = virtio_ring::le_u64(&ph, 40).unwrap_or(0);
+                            if p_memsz > p_filesz {
+                                let start = p_paddr + p_filesz;
+                                let len = p_memsz - p_filesz;
+                                let _ =
+                                    mem.write_slice(&vec![0u8; len as usize], GuestAddress(start));
+                            }
+                            let _ = p_offset;
+                        }
+                        tracing::info!("zeroed ELF .bss tails");
+                    }
+                }
+                entry // value of the 64-bit (else) branch
+            }; // end elf32/elf64 split; `entry` is now the PVH entry either way
+            (KernelFormat::Pvh, None, Some(entry))
+        } else {
+            // bzImage (MZ). Load per the Linux boot protocol at 1 MiB.
+            let loaded = linux_loader::loader::BzImage::load(
+                &*mem,
+                Some(GuestAddress(KERNEL_LOAD_ADDR)),
+                &mut image,
+                Some(GuestAddress(0)),
+            )
+            .map_err(|e| VmmError::Load(format!("BzImage::load: {e:?}")))?;
+            let sh = loaded
+                .setup_header
+                .ok_or_else(|| VmmError::Load("bzImage did not return a setup header".into()))?;
+            tracing::info!("loaded bzImage kernel");
+            (KernelFormat::BzImage, Some(sh), None)
+        };
+    Ok((kernel_format, setup_header, pvh_entry))
 }
