@@ -733,11 +733,23 @@ impl EasyosVcpu {
     /// only (no PAE), EFER = 0, 32-bit flat code/data segments, entry control without IA-32e, and
     /// %rbx = start_info. Returns the entry read from the region.
     pub fn setup_vmcs_pvh(&mut self) -> Result<u64, HvError> {
+        self.setup_vmcs_pvh_inner(true)
+    }
+
+    /// PVH setup that leaves the IOAPIC EPT-UNMAPPED so every access traps (reason 48) to the
+    /// ring-3 `service_ioapic` model. NetBSD needs this: it wires the virtio-mmio IRQ to GSI 5 and the
+    /// VMM only learns the vector from the guest's IOAPIC redirection-table write, which it can only
+    /// observe if that MMIO exit reaches service_ioapic.
+    pub fn setup_vmcs_pvh_no_ioapic_map(&mut self) -> Result<u64, HvError> {
+        self.setup_vmcs_pvh_inner(false)
+    }
+
+    fn setup_vmcs_pvh_inner(&mut self, map_ioapic: bool) -> Result<u64, HvError> {
         use vmcs::*;
         let s = self.slot;
         let va = self.region_va;
-        // PVH: EPT-map the IOAPIC page (FreeBSD accesses it via DMAP early). Linux keeps it trapped.
-        ept::map_ioapic_pvh(va);
+        // PVH: EPT-map the IOAPIC page (FreeBSD accesses it via DMAP early). NetBSD keeps it trapped.
+        if map_ioapic { ept::map_ioapic_pvh(va); }
         // Read the staged boot parameters from the mapped region.
         let entry = unsafe { core::ptr::read_volatile((va + 0x1000) as *const u64) } & 0xffff_ffff;
         let si = unsafe { core::ptr::read_volatile((va + 0x1010) as *const u64) };

@@ -114,11 +114,21 @@ impl VirtioBlkMmio {
             },
             _ if offset >= CONFIG => {
                 // virtio_blk_config: capacity (u64) at 0, blk_size (u32) at 20.
+                // virtio_blk_config: capacity(u64)@0, size_max(u32)@8, seg_max(u32)@12,
+                // blk_size(u32)@20. NetBSD's vtblk rejects seg_max==0 ("Invalid SEG_MAX 0"), so a
+                // real value for seg_max (and size_max, advertised via SIZE_MAX) is required.
                 let off = offset - CONFIG;
+                let word = |base_off: u64, val: u64| -> u64 {
+                    if off >= base_off && off < base_off + 4 { val >> ((off - base_off) * 8) } else { 0 }
+                };
                 if off < 8 {
                     self.capacity_sectors >> (off * 8)
+                } else if off >= 8 && off < 12 {
+                    word(8, 0x0200_0000)      // size_max = 32 MiB (one request segment cap)
+                } else if off >= 12 && off < 16 {
+                    word(12, 128)             // seg_max = 128 segments
                 } else if off >= 20 && off < 24 {
-                    512 >> ((off - 20) * 8)
+                    512 >> ((off - 20) * 8)   // blk_size = 512
                 } else {
                     0
                 }

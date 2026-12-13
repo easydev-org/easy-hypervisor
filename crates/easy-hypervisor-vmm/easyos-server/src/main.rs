@@ -117,14 +117,17 @@ impl ExitCtx for XCtx<'_> {
     }
     fn mmio(&mut self, gpa: u64, size: u8, is_write: bool, val: u64) -> u64 {
         let off = gpa.wrapping_sub(self.virt_base);
-        if off < 0x200 {
+        if off < 0x1000 {
             let blk = unsafe { &mut *self.blk };
             if is_write {
+                // Only transport 0 (off<0x200) is real; ignore writes to transports 1-7 so a probe of
+                // an absent transport does not clobber the block device's registers.
+                if off >= 0x200 { return 0; }
                 let mut b = [0u8; 8];
                 for i in 0..size.min(8) as usize { b[i] = (val >> (i * 8)) as u8; }
                 blk.write(off, &b[..size as usize]);
                 // Service after any write in the virtio window (see service_mmio for why).
-                if off < 0x200 {
+                if off < 0x1000 {
                     let disk = unsafe {
                         core::slice::from_raw_parts(self.disk_va as *const u8, self.disk_len as usize)
                     };
@@ -133,6 +136,18 @@ impl ExitCtx for XCtx<'_> {
                 }
                 0
             } else {
+                // Only transport 0 (off<0x200) is a real device. QEMU microvm creates 8 virtio-mmio
+                // transports; an unused one still reports the virtio magic+version but DEVICE_ID 0, and
+                // NetBSD follows exactly that to detect "virtio present but no device here" and skip it.
+                // Mirror QEMU: MAGIC(0x0)=0x74726976, VERSION(0x4)=2, DEVICE_ID(0x8)=0 for off>=0x200.
+                if off >= 0x200 {
+                    let rel = off - 0x200; // register index within the absent transport
+                    return match rel & 0x1ff {
+                        0x000 => 0x7472_6976, // MAGIC "virt"
+                        0x004 => 2,           // VERSION
+                        _ => 0,               // DEVICE_ID 0, etc -> absent
+                    };
+                }
                 let mut b = [0u8; 8];
                 blk.read(off, &mut b[..size as usize]);
                 let mut v = 0u64;
@@ -444,11 +459,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         }
         // Clear the VM-entry interrupt-info slot after each exit (nested KVM doesn't clear it).
         vcpu.sys_mut().vmwrite(slot, 0x4016, 0);
-        if n == 0 { libeasyrt::log(0xDE01); }
+        if n == 0 { libeasyrt::log(0xDE01);
+            unsafe {
+            }
+        }
         if n % 1000 == 0 { libeasyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
         if r16 == 52 {
-            if kind == GuestKind::Pvh { static mut W: u64=0; unsafe { W+=1; if W<=8 { let rp=vcpu.sys_mut().vmread(slot,0x681e); libeasyrt::log(0xE0C5u64|((rp&0xffff)<<16)); libeasyrt::log(0xE0C6u64|(((rp>>16)&0xffff)<<16)); libeasyrt::log(0xE0C7u64|(((rp>>32)&0xffff)<<16)); } } }
+            if kind == GuestKind::Pvh { static mut W: u64=0; unsafe { W+=1; if W%500==0 && W<=30000 { let rp=vcpu.sys_mut().vmread(slot,0x681e); libeasyrt::log(0xE0C5u64|((rp&0xffff)<<16)); libeasyrt::log(0xE0C6u64|(((rp>>16)&0xffff)<<16)); libeasyrt::log(0xE0C7u64|(((rp>>32)&0xffff)<<16)); } } }
             // VMX preemption-timer exit. It fires regularly even after the guest switches clocksource to
             // tsc (when it stops re-arming MSR 0x6E0). Use it as the tick source: request a LAPIC tick so
             // the guest keeps getting timer interrupts (need_resched etc.). Re-arm the preemption timer so
@@ -741,13 +759,6 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             };
             tsc = c.tsc;
             n += 1;
-            if n < 40 {
-                libeasyrt::log(0xC780u64 | ((gpa & 0xffff) << 16));
-                libeasyrt::log(0xC781u64 | (((gpa >> 16) & 0xffff) << 16));
-                libeasyrt::log(0xC782u64 | ((gva & 0xffff) << 16));
-                libeasyrt::log(0xC783u64 | (((gva >> 16) & 0xffff) << 16));
-                libeasyrt::log(0xC784u64 | (((rpa==u64::MAX) as u64) << 16));
-            }
             if !handled {
                 // Could not decode (e.g. RIP page not walkable / unknown opcode). Acknowledge with a
                 // zero read and skip the instruction so we don't livelock on an unmodelled MMIO page
@@ -892,7 +903,12 @@ fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
             // can inject that vector when virtio-blk has a completion pending.
             if (0x10..0x40).contains(&sel) && (sel & 1) == 0 {
                 let gsi = (sel - 0x10) / 2;
-                if gsi == 10 {
+                // Capture the vector for whichever GSI the guest actually wires the virtio-mmio IRQ to.
+                // Linux puts it on GSI 10; NetBSD (QEMU-microvm cmdline "...:5") puts it on IRQ/GSI 5.
+                // Recording any unmasked vector lets the completion be injected on both.
+                // GSI 10 = Linux (DSDT ExtendedInterrupt irq=10); GSI 5 = NetBSD (QEMU-microvm cmdline
+                // virtio_mmio.device=...:5). Capture whichever the guest wires the virtio IRQ to.
+                if gsi == 10 || gsi == 5 {
                     // Keep the most recent non-zero, unmasked vector (ignore later mask/0 writes that
                     // would otherwise disable our injection). Linux programmed GSI10 -> 0x20.
                     let mask = (val & 0x1_0000) != 0;
@@ -940,7 +956,7 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
         0xa3 => (true, 4usize, 0u64, false),
         _ => return false,
     };
-    let ilen = mov_len(b0, b1, is_imm, size) + pfx;
+    let ilen = mov_len(b0, b1, is_imm, size) + pfx; }
     let blk = unsafe { &mut *c.blk };
     if is_write {
         let v = if is_imm {
@@ -953,6 +969,8 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
             let mask = if size == 1 { 0xff } else if size == 8 { !0u64 } else { 0xffff_ffff };
             c.get_gpr(reg_field as u64) & mask
         };
+        // Only transport 0 (off<0x200) is real; ignore writes to transports 1-7 (absent devices).
+        if off >= 0x200 { c.advance_rip(ilen); return true; }
         let mut b = [0u8; 8];
         for i in 0..size { b[i] = (v >> (i * 8)) as u8; }
         blk.write(off, &b[..size]);
@@ -960,16 +978,23 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
         // QUEUE_NOTIFY 0x50): FreeBSD's notify write may use an instruction form whose offset we don't
         // decode to 0x50, in which case the request would never be serviced and its vtblk_poll would
         // hang. service() is a cheap no-op when the avail ring has no new descriptors.
-        if off < 0x200 {
+        if off < 0x1000 {
             let disk = unsafe { core::slice::from_raw_parts(c.disk_va as *const u8, c.disk_len as usize) };
             let view = RegionMem { base: c.region_va, len: c.region_len };
             blk.service(&view, disk);
         }
     } else {
-        let mut b = [0u8; 8];
-        blk.read(off, &mut b[..size]);
+        // Only transport 0 is real; transports 1-7 read as an EMPTY virtio-mmio transport
+        // (MAGIC "virt", VERSION 2, DEVICE_ID 0) so NetBSD probes and skips them, exactly like QEMU.
         let mut v = 0u64;
-        for i in 0..size { v |= (b[i] as u64) << (i * 8); }
+        if off < 0x200 {
+            let mut b = [0u8; 8];
+            blk.read(off, &mut b[..size]);
+            for i in 0..size { v |= (b[i] as u64) << (i * 8); }
+        } else {
+            let rel = off - 0x200;
+            v = match rel & 0x1ff { 0x000 => 0x7472_6976, 0x004 => 2, _ => 0 };
+        }
         if size == 8 {
             c.set_gpr(reg_field as u64, v);
         } else if reg_field == 0 {
@@ -1020,8 +1045,12 @@ pub extern "C" fn _start() -> ! {
     libeasyrt::log(0xE011u64 | (((elf_entry >> 16) & 0xffff) << 16));
     libeasyrt::log(0xE012u64 | (((elf_entry >> 32) & 0xffff) << 16));
     libeasyrt::log(0xE013u64 | ((pvh_mode as u64) << 16));
+    // NetBSD flag (region+0x1030): 1 => keep the IOAPIC TRAPPED so service_ioapic captures the vector
+    // NetBSD wires the virtio IRQ to (GSI 5). FreeBSD leaves it 0: the IOAPIC is EPT-mapped (set up in
+    // setup_vmcs_pvh via ept::map_ioapic_pvh) because FreeBSD walks its DMAP to the IOAPIC early.
+    let netbsd_mode = unsafe { core::ptr::read_volatile((rva + 0x1030) as *const u64) } != 0;
     let setup = if pvh_mode {
-        vcpu.setup_vmcs_pvh().map(|_| ())
+        if netbsd_mode { vcpu.setup_vmcs_pvh_no_ioapic_map().map(|_| ()) } else { vcpu.setup_vmcs_pvh().map(|_| ()) }
     } else if elf_entry != 0 {
         // Direct vmlinux/ELF: entry stashed at rgn+0x1000; it's a pre-set 64-bit image.
         let r = vcpu.setup_vmcs(elf_entry).map(|_| ());
@@ -1050,6 +1079,10 @@ pub extern "C" fn _start() -> ! {
         vcpu.sys_mut().trapio(slot, 0x3f8, true);
         // Trap the 16550 UART's other registers too (0x3f8..0x3ff) so init/IRQ probing behaves.
         for p in 0x3f8u16..=0x3ffu16 { vcpu.sys_mut().trapio(slot, p, true); }
+        // DIAG: for PVH also trap common ISA/PCI-config ports NetBSD may poll during device probe.
+        if pvh_mode {
+            for p in 0x0000u16..=0x0FFFu16 { vcpu.sys_mut().trapio(slot, p, true); }
+        }
         // GS_BASE is emulated into the VMCS guest-GS field (0x6810) by the RDMSR/WRMSR handler, NOT
         // passed through: under nested VMX a passthrough leaves the VMCS guest-GS at 0 and VM-entry
         // reloads GS=0. KERNEL_GS_BASE is passed through so the guest's swapgs swaps the hardware MSRs.
