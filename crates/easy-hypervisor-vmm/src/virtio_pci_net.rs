@@ -527,58 +527,14 @@ impl PciDeviceInfo for VirtioPciNet {
         if self.legacy_mode {
             return None; // legacy: no virtio vendor caps, no MSI-X
         }
-        let vbar = self.modern_bar_index();
-        let mbar = self.msix_bar_index();
-        let cap = |cfg_type: u8, off: u32, len: u32, next: u8| {
-            let mut c = vec![0u8; 16];
-            c[0] = 0x09; // PCI_CAP_ID_VNDR
-            c[1] = next;
-            c[2] = 16;
-            c[3] = cfg_type;
-            c[4] = vbar; // BAR that holds the modern windows
-            c[8..12].copy_from_slice(&off.to_le_bytes());
-            c[12..16].copy_from_slice(&len.to_le_bytes());
-            c
-        };
-        let mut caps = Vec::new();
-        caps.extend_from_slice(&cap(1, COMMON_OFF as u32, 0x40, 0x50));
-        {
-            let mut c = cap(2, NOTIFY_OFF as u32, 0x100, 0x60);
-            c[2] = 20;
-            c.extend_from_slice(&1u32.to_le_bytes()); // notify_off_multiplier
-            caps.extend_from_slice(&c);
-        }
-        let isr_at = 0x50 + 20; // 0x64
-        let dev_at = isr_at + 16; // 0x74
-        let notify_next_pos = 0x50 - 0x40 + 1;
-        caps[notify_next_pos] = isr_at as u8;
-        caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, dev_at as u8));
-        if self.no_msix {
-            // Terminate the chain at the device cap (next = 0): no MSI-X capability at all.
-            caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, 0x00));
-            return Some(caps);
-        }
-        caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, MSIX_CAP_AT));
-        // MSI-X capability (PCI 3.0 6.8.2), LAST in the chain.
-        {
-            let mut c = vec![0u8; 12];
-            c[0] = 0x11; // PCI_CAP_ID_MSIX
-            c[1] = 0x00; // next: end of chain
-            let mut mc: u16 = (MSIX_ENTRIES as u16) - 1;
-            if self.msix_function_mask {
-                mc |= 1 << 14;
-            }
-            if self.msix_enable {
-                mc |= 1 << 15;
-            }
-            c[2..4].copy_from_slice(&mc.to_le_bytes());
-            let tbl: u32 = (mbar as u32) | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
-            c[4..8].copy_from_slice(&tbl.to_le_bytes());
-            let pba: u32 = (mbar as u32) | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
-            c[8..12].copy_from_slice(&pba.to_le_bytes());
-            caps.extend_from_slice(&c);
-        }
-        Some(caps)
+        Some(pc::build_caps(
+            self.modern_bar_index(),
+            self.msix_bar_index(),
+            MSIX_ENTRIES as u16,
+            self.msix_enable,
+            self.msix_function_mask,
+            !self.no_msix,
+        ))
     }
 
     fn config_read(&self, off: u8) -> Option<u8> {

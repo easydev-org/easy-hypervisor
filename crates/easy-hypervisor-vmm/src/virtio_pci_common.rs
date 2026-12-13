@@ -237,6 +237,77 @@ pub fn msix_bar_write(entries: &mut [MsixEntry], offset: u64, data: &[u8]) {
     }
 }
 
+/// Build the modern-PCI virtio capability chain (virtio vendor caps + optional MSI-X), placed at the
+/// qemu-compatible offsets COMMON@0x40 -> NOTIFY@0x50 -> ISR@0x64 -> DEVICE_CFG@0x74 -> MSI-X@0x84.
+///
+/// Every PCI virtio device hand-built this exact chain (three near-identical ~55-line bodies with
+/// different BAR numbers). The layout is ABI: OVMF's VirtioPciDeviceDxe and the Linux/BSD modern
+/// drivers walk it, and a wrong `next` offset or a mis-stated table BAR breaks binding. This owns it
+/// once.
+///
+/// - `modern_bar`: PCI BAR index holding the common/notify/isr/device windows.
+/// - `msix_bar`:   PCI BAR index holding the MSI-X table (offset 0) and PBA (offset 0x1000).
+/// - `include_msix`: when false the chain terminates at the device cap (net's no-MSI-X shape).
+pub fn build_caps(
+    modern_bar: u8,
+    msix_bar: u8,
+    msix_entries: u16,
+    msix_enable: bool,
+    msix_function_mask: bool,
+    include_msix: bool,
+) -> Vec<u8> {
+    let common_at: u8 = 0x40;
+    let notify_at: u8 = common_at + 16; // 0x50
+    let isr_at: u8 = notify_at + 20; // 0x64
+    let device_at: u8 = isr_at + 16; // 0x74
+    let msix_at: u8 = device_at + 16; // 0x84
+
+    let cap = |cfg_type: u8, off: u32, len: u32, next: u8| {
+        let mut c = vec![0u8; 16];
+        c[0] = 0x09; // PCI_CAP_ID_VNDR
+        c[1] = next;
+        c[2] = 16; // cap_len
+        c[3] = cfg_type;
+        c[4] = modern_bar;
+        c[8..12].copy_from_slice(&off.to_le_bytes());
+        c[12..16].copy_from_slice(&len.to_le_bytes());
+        c
+    };
+
+    let mut caps: Vec<u8> = Vec::new();
+    caps.extend_from_slice(&cap(1, COMMON_OFF as u32, 0x40, notify_at));
+    {
+        let mut c = cap(2, NOTIFY_OFF as u32, 0x100, isr_at);
+        c[2] = 20; // cap_len (notify_cap = cap + u32 multiplier)
+        c.extend_from_slice(&1u32.to_le_bytes()); // notify_off_multiplier
+        caps.extend_from_slice(&c);
+    }
+    caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, device_at));
+    let device_next = if include_msix { msix_at } else { 0 };
+    caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, device_next));
+
+    if include_msix {
+        let mut c = vec![0u8; 12];
+        c[0] = 0x11; // PCI_CAP_ID_MSIX
+        c[1] = 0x00; // next: end of chain
+        let mut mc: u16 = msix_entries.saturating_sub(1); // Table Size = N-1
+        if msix_function_mask {
+            mc |= 1 << 14;
+        }
+        if msix_enable {
+            mc |= 1 << 15;
+        }
+        c[2..4].copy_from_slice(&mc.to_le_bytes());
+        // Table at msix_bar offset 0, PBA at msix_bar offset 0x1000 (both 8-byte aligned).
+        let tbl: u32 = msix_bar as u32;
+        let pba: u32 = msix_bar as u32 | 0x1000;
+        c[4..8].copy_from_slice(&tbl.to_le_bytes());
+        c[8..12].copy_from_slice(&pba.to_le_bytes());
+        caps.extend_from_slice(&c);
+    }
+    caps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +390,32 @@ mod tests {
         let mut one = [0u8; 1];
         msix_bar_read(&tbl, 0, &mut one);
         assert_eq!(one[0], 0);
+    }
+
+    #[test]
+    fn cap_chain_layout_and_termination() {
+        // The blob is the packed concatenation the PCI layer drops at config offset 0x40:
+        //   COMMON(16) NOTIFY(20) ISR(16) DEVICE(16) MSI-X(12) = 80 bytes.
+        // Each cap's `next` byte is the ABSOLUTE config-space offset of the following cap.
+        let caps = build_caps(0, 1, 2, false, false, true);
+        assert_eq!(caps.len(), 80);
+        assert_eq!(&caps[0..4], &[0x09, 0x50, 16, 1]); // COMMON id, next=0x50, len, cfg_type=1
+        assert_eq!(&caps[16..20], &[0x09, 0x64, 20, 2]); // NOTIFY next=0x64, len 20, cfg_type=2
+        assert_eq!(&caps[36..40], &[0x09, 0x74, 16, 3]); // ISR next=0x74
+        assert_eq!(&caps[52..56], &[0x09, 0x84, 16, 4]); // DEVICE next=0x84
+        assert_eq!(caps[68], 0x11); // MSI-X id
+        assert_eq!(caps[69], 0x00); // end of chain
+        // MSI-X: table BAR1 offset 0, PBA BAR1 offset 0x1000, Table Size = N-1 = 1.
+        assert_eq!(caps[72], 1); // table BAR index
+        assert_eq!(u32::from_le_bytes([caps[76], caps[77], caps[78], caps[79]]), 1 | 0x1000);
+        assert_eq!(u16::from_le_bytes([caps[70], caps[71]]) & 0x07ff, 1);
+    }
+
+    #[test]
+    fn cap_chain_without_msix_terminates_at_device() {
+        let caps = build_caps(0, 0, 3, false, false, false);
+        assert_eq!(caps.len(), 52 + 16); // COMMON+NOTIFY+ISR+DEVICE, no MSI-X
+        assert_eq!(&caps[52..56], &[0x09, 0x00, 16, 4]); // DEVICE next=0 terminates the chain
     }
 
 }

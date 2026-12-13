@@ -239,48 +239,9 @@ impl PciDeviceInfo for VirtioPciGpu {
 
 
     fn config_caps(&self) -> Option<Vec<u8>> {
-        // Capability chain laid out EXACTLY like the working virtio-blk device:
-        //   COMMON(0x40,16) -> NOTIFY(0x50,20) -> ISR(0x64,16) -> DEVICE_CFG(0x74,16)
-        // All vendor caps live in BAR0. OVMF's VirtioPciDeviceDxe walks this chain; a correct,
-        // non-overlapping chain is required for it to bind the device. (The previous hand-packed
-        // chain had inconsistent next-offsets and could confuse the walker.)
-        let common_at: u8 = 0x40;
-        let notify_at: u8 = common_at + 16; // 0x50
-        let isr_at: u8 = notify_at + 20;    // 0x64
-        let device_at: u8 = isr_at + 16;    // 0x74
-        let cap = |cfg_type: u8, off: u32, len: u32, next: u8| {
-            let mut c = vec![0u8; 16];
-            c[0] = 0x09; // PCI_CAP_ID_VNDR
-            c[1] = next;
-            c[2] = 16;
-            c[3] = cfg_type;
-            c[4] = 0; // BAR 0
-            c[8..12].copy_from_slice(&off.to_le_bytes());
-            c[12..16].copy_from_slice(&len.to_le_bytes());
-            c
-        };
-        let mut caps: Vec<u8> = Vec::new();
-        caps.extend_from_slice(&cap(1, COMMON_OFF as u32, 0x40, notify_at));
-        {
-            let mut c = cap(2, NOTIFY_OFF as u32, 0x100, isr_at);
-            c[2] = 20;
-            c.extend_from_slice(&1u32.to_le_bytes()); // notify_off_multiplier
-            caps.extend_from_slice(&c);
-        }
-        caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, device_at));
-        let msix_at = device_at + 16; // 0x84
-        caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, msix_at));
-        // MSI-X capability (id 0x11), LAST in the chain; table in BAR1 offset 0, PBA at 0x1000.
-        {
-            let mut c = vec![0u8; 12];
-            c[0] = 0x11;
-            c[1] = 0x00;
-            c[2..4].copy_from_slice(&((MSIX_ENTRIES as u16) - 1).to_le_bytes());
-            c[4..8].copy_from_slice(&(1u32).to_le_bytes()); // BAR1, offset 0
-            c[8..12].copy_from_slice(&(1u32 | 0x1000u32).to_le_bytes()); // BAR1, offset 0x1000
-            caps.extend_from_slice(&c);
-        }
-        Some(caps)
+        // Chain laid out exactly like virtio-blk: COMMON@0x40 -> NOTIFY@0x50 -> ISR@0x64 ->
+        // DEVICE_CFG@0x74 -> MSI-X@0x84, all vendor caps in BAR0, MSI-X table+PBA in BAR1.
+        Some(pc::build_caps(0, 1, MSIX_ENTRIES as u16, false, false, true))
     }
 
     fn gsi(&self) -> Option<u32> {
