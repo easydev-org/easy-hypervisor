@@ -205,14 +205,22 @@ impl Devices {
                 }
                 Some(None) => { /* RTE not programmed yet; nothing to deliver */ }
                 None => {
-                    // In-kernel IOAPIC/PIC (gsi<24): a LEVEL line. Only assert when it is not already
-                    // asserted, so we do not flood KVM with KVM_IRQ_LINE every loop iteration.
-                    // MEASURED: without this dedup easy-hypervisor issued ~393k KVM_IRQ_LINE vs 106k KVM_RUN
-                    // (3.7x per run; qemu keeps ~1:1) -- a re-assert storm that starves the vCPU.
+                    // In-kernel IOAPIC/PIC (gsi<24): a LEVEL line. Prefer a registered KVM_IRQFD for
+                    // this GSI — MEASURED that KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on
+                    // HLT, while a KVM_IRQFD write does. That was THE bug: a virtio-blk completion
+                    // raised while the guest was halted waiting for it (e.g. mounting an ext4/UFS root
+                    // over virtio-blk) asserted KVM_IRQ_LINE into a blocked vCPU and never woke it, so
+                    // the I/O timed out and the guest re-issued the same read forever. Writing the
+                    // irqfd lets KVM inject the interrupt AND kick the parked vCPU, exactly like qemu.
+                    // The latch keying below still stops a re-assert storm.
                     let idx = gsi as usize;
                     if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
-                        let _ = ctx.vm.set_irq_line(gsi, true);
                         self.virtio_msi_latch[idx] = true;
+                        if !self.raise_via_irqfd(gsi, ctx) {
+                            // No irqfd for this GSI: fall back to KVM_IRQ_LINE (works when the vCPU
+                            // is running; the dedup latch stops a re-assert storm).
+                            let _ = ctx.vm.set_irq_line(gsi, true);
+                        }
                     }
                 }
             }
@@ -228,6 +236,36 @@ impl Devices {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Raise `gsi` by writing its registered KVM_IRQFD (which also wakes a HLT-parked vCPU). Returns
+    /// true if an eventfd is registered for this GSI and was written; false means "no irqfd, caller
+    /// should use KVM_IRQ_LINE". An irqfd write delivers an EDGE on that GSI, which is what a virtio
+    /// completion needs.
+    fn raise_via_irqfd(&mut self, gsi: u32, ctx: &DevCtx) -> bool {
+        let base = ctx.virtio_irq_base;
+        let fd = if gsi == base {
+            self.blk_irqfd.as_ref()
+        } else if gsi == base + 1 {
+            self.net_irqfd.as_ref()
+        } else if gsi == base + 2 {
+            self.gpu_irqfd.as_ref()
+        } else if self.pci.is_some() && gsi == PCI_BLK_GSI {
+            self.pci_irqfd.as_ref()
+        } else {
+            None
+        };
+        match fd {
+            Some(efd) => {
+                // An eventfd write is 8 bytes of a u64; ignore errors (best-effort raise).
+                let one = 1u64.to_ne_bytes();
+                use std::os::unix::io::AsRawFd;
+                // SAFETY: efd is a live eventfd owned by this Devices; write of 8 bytes is the protocol.
+                let rc = unsafe { libc::write(efd.as_raw_fd(), one.as_ptr() as *const _, 8) };
+                rc == 8
+            }
+            None => false,
         }
     }
 
