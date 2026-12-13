@@ -7,7 +7,6 @@
 //! virtio-mmio transport register layout is handled by the caller (it maps MMIO writes into
 //! [`VirtioBlkMmio::write`]); the queue walk + request service lives here so it is shared and testable.
 
-use alloc::vec::Vec;
 use crate::hv::GuestMem;
 use crate::virtio_ring::{self, Desc, Ring, QUEUE_MAX};
 
@@ -229,17 +228,32 @@ fn serve<M: GuestMem>(chain: &[Desc], mem: &M, disk: &[u8]) -> u32 {
     let mut off = sector * SECTOR;
     match req_type {
         VIRTIO_BLK_T_IN => {
+            // Zero-alloc: stream the disk bytes to the guest descriptor in a fixed 4 KiB stack
+            // chunk. The no_std easyos allocator cannot reliably satisfy a single large (e.g. a
+            // 32 KiB guest readahead) `Vec`, and when that allocation failed the request was never
+            // completed — so a guest `read()` of a big (multi-block, indirect-mapped) file hung
+            // forever while small single-block reads (open/exec of tiny files) worked. Copying in
+            // bounded chunks needs no heap at all, so every request size completes.
+            const CHUNK: usize = 4096;
+            let mut chunk = [0u8; CHUNK];
             for d in data {
                 let len = d.len as usize;
-                let mut buf: Vec<u8> = alloc::vec![0u8; len];
-                let start = off as usize;
-                let end = start.saturating_add(len);
-                if start < disk.len() {
-                    let n = end.min(disk.len()) - start;
-                    buf[..n].copy_from_slice(&disk[start..start + n]);
+                let mut written = 0usize;
+                while written < len {
+                    let n = (len - written).min(CHUNK);
+                    let start = off as usize;
+                    let end = start.saturating_add(n);
+                    if start < disk.len() {
+                        let m = end.min(disk.len()) - start;
+                        chunk[..m].copy_from_slice(&disk[start..start + m]);
+                        for b in chunk[m..n].iter_mut() { *b = 0; } // short read past EOF -> zero fill
+                    } else {
+                        for b in chunk[..n].iter_mut() { *b = 0; }
+                    }
+                    let _ = mem.write_bytes(d.addr + written as u64, &chunk[..n]);
+                    off += n as u64;
+                    written += n;
                 }
-                virtio_ring::write_desc(mem, d, &buf);
-                off += len as u64;
             }
         }
         VIRTIO_BLK_T_OUT => {
