@@ -147,20 +147,20 @@ impl VirtioPciNet {
         let qi = (self.queue_select as usize).min(NUM_QUEUES as usize - 1);
         let q = &self.core.queues[qi];
         let mut img = [0u8; 0x40];
-        img[0x00..0x04].copy_from_slice(&self.core.device_features_sel.to_le_bytes());
+        img[0x00..0x04].copy_from_slice(&self.core.tp.device_features_sel.to_le_bytes());
         img[0x04..0x08].copy_from_slice(&self.core.device_features().to_le_bytes());
-        img[0x08..0x0c].copy_from_slice(&self.core.driver_features_sel.to_le_bytes());
-        let df = if self.core.driver_features_sel == 0 {
-            (self.core.driver_features & 0xffff_ffff) as u32
+        img[0x08..0x0c].copy_from_slice(&self.core.tp.driver_features_sel.to_le_bytes());
+        let df = if self.core.tp.driver_features_sel == 0 {
+            (self.core.tp.driver_features & 0xffff_ffff) as u32
         } else {
-            (self.core.driver_features >> 32) as u32
+            (self.core.tp.driver_features >> 32) as u32
         };
         img[0x0c..0x10].copy_from_slice(&df.to_le_bytes());
         img[0x10..0x12].copy_from_slice(&self.msix_config.to_le_bytes()); // msix_config
         let num_q: u16 = if std::env::var_os("EASY_HYPERVISOR_NET_NO_CTRL_VQ").is_none() { 3 } else { 2 };
         img[0x12..0x14].copy_from_slice(&num_q.to_le_bytes()); // num_queues
-        img[0x14] = self.core.status as u8;
-        img[0x15] = self.core.config_generation as u8;
+        img[0x14] = self.core.tp.status as u8;
+        img[0x15] = self.core.tp.config_generation as u8;
         img[0x16..0x18].copy_from_slice(&self.queue_select.to_le_bytes());
         let qsize = if q.num == 0 {
             QUEUE_MAX as u16
@@ -184,21 +184,21 @@ impl VirtioPciNet {
         let qi = (self.queue_select as usize).min(NUM_QUEUES as usize - 1);
         let off = off as usize;
         match off {
-            0x00 => self.core.device_features_sel = Self::u32_at(data),
-            0x08 => self.core.driver_features_sel = Self::u32_at(data),
+            0x00 => self.core.tp.device_features_sel = Self::u32_at(data),
+            0x08 => self.core.tp.driver_features_sel = Self::u32_at(data),
             0x0c => {
-                if self.core.driver_features_sel == 0 {
-                    self.core.driver_features =
-                        (self.core.driver_features & !0xffff_ffff) | Self::u32_at(data) as u64;
+                if self.core.tp.driver_features_sel == 0 {
+                    self.core.tp.driver_features =
+                        (self.core.tp.driver_features & !0xffff_ffff) | Self::u32_at(data) as u64;
                 } else {
-                    self.core.driver_features = (self.core.driver_features & 0xffff_ffff)
+                    self.core.tp.driver_features = (self.core.tp.driver_features & 0xffff_ffff)
                         | ((Self::u32_at(data) as u64) << 32);
                 }
             }
             0x14 => {
                 if !data.is_empty() {
-                    self.core.status = data[0] as u32;
-                    if self.core.status == 0 {
+                    self.core.tp.status = data[0] as u32;
+                    if self.core.tp.status == 0 {
                         self.core.queues = [Queue::new(), Queue::new(), Queue::new()];
                         // Device reset clears event->vector mappings (virtio 1.2 4.1.5.1.2.1).
                         self.queue_msix_vector = [0xffff; NUM_QUEUES as usize];
@@ -351,7 +351,7 @@ impl VirtioPciNet {
             // 0x08 Guest Page Frame (per-queue, set via Queue Select; read 0)
             0x0c..=0x0d => img[12..14].copy_from_slice(&(QUEUE_MAX as u16).to_le_bytes()),
             0x0e..=0x0f => img[14..16].copy_from_slice(&self.legacy_queue_select.to_le_bytes()),
-            0x12 => img[0x12] = self.core.status as u8,
+            0x12 => img[0x12] = self.core.tp.status as u8,
             0x13 => {
                 img[0x13] = self.legacy_isr;
                 self.legacy_isr = 0; // read clears ISR
@@ -407,7 +407,7 @@ impl VirtioPciNet {
                 }
                 self.legacy_guestfeat_write ^= 1;
                 // Mirror into the core so device_features()/driver_features agree.
-                self.core.driver_features = self.legacy_guest_features;
+                self.core.tp.driver_features = self.legacy_guest_features;
             }
             0x08..=0x0b => {
                 // Guest Page Frame Number for the currently-selected queue.
@@ -458,8 +458,8 @@ impl VirtioPciNet {
             }
             0x12 => {
                 if !data.is_empty() {
-                    self.core.status = data[0] as u32;
-                    if self.core.status == 0 {
+                    self.core.tp.status = data[0] as u32;
+                    if self.core.tp.status == 0 {
                         self.core.queues = [crate::virtio_net::Queue::new(), crate::virtio_net::Queue::new(), crate::virtio_net::Queue::new()];
                         self.legacy_queue_select = 0;
                     }
@@ -564,8 +564,8 @@ impl PciDeviceInfo for VirtioPciNet {
                         data[0] = 0;
                     } else {
                         // Reading ISR acks and deasserts the level INTx (see virtio_pci_gpu for the storm).
-                        let v = self.core.interrupt_status;
-                        self.core.interrupt_status = 0;
+                        let v = self.core.tp.interrupt_status;
+                        self.core.tp.interrupt_status = 0;
                         self.core.irq_pending = false;
                         self.core.deassert = true;
                         data[0] = v as u8;
@@ -785,7 +785,7 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
                 // servicing, raise that queue's MSI-X vector if the guest enabled MSI-X + mapped one
                 // (otherwise the INTx path in irq_actions delivers it).
                 let idx = Self::u16_at(data) as u32;
-                self.core.queue_sel = idx;
+                self.core.tp.queue_sel = idx;
                 let _ = self.core.write(0x050, &idx.to_le_bytes(), mem);
                 // The loopback/slirp path answers DHCP/ARP during TX processing by enqueueing
                 // replies on the RECEIVE queue (0). Under MSI-X the guest only gets woken by the

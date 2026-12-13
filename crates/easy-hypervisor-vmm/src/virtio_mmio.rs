@@ -78,11 +78,22 @@ impl Transport {
 pub trait DevInfo {
     /// The virtio device id (blk=2, net=1, gpu=16, input=18, balloon=5).
     fn device_id(&self) -> u32;
+    /// The PCI/MMIO vendor id the device reports (ours is "EASY"; a device that must match a real
+    /// vendor, e.g. virtio-input's 0x1af4, overrides this).
+    fn vendor_id(&self) -> u32 {
+        VENDOR_EASY
+    }
     /// Feature word selected by `DEVICE_FEATURES_SEL` (0 or 1). Word 1 bit 0 must be
     /// VIRTIO_F_VERSION_1 for a modern device (the kernel rejects a device without it).
     fn features_word(&self, sel: u32) -> u32;
     /// Append the device's config-space bytes (little-endian, per the device spec).
     fn config_bytes(&self, out: &mut Vec<u8>);
+    /// The value to return for INTERRUPT_STATUS. Default: the transport's `interrupt_status`. A device
+    /// whose IRQ-status word is more than the transport flag (e.g. virtio-blk ORs in a worker-pending
+    /// bit derived from its async completion counters) overrides this.
+    fn interrupt_status(&self, transport_value: u32) -> u32 {
+        transport_value
+    }
 }
 
 fn le_u32(data: &[u8]) -> u32 {
@@ -113,15 +124,18 @@ pub fn read<D: DevInfo>(t: &Transport, dev: &D, rings: &[Ring], offset: u64, dat
         }
         return;
     }
-    let qsel = (t.queue_sel as usize).min(rings.len().saturating_sub(1));
-    let q = rings.get(qsel);
+    // Select the queue EXACTLY as the driver set QUEUE_SEL. Out-of-range -> None (no-op): a device
+    // that models fewer rings than it advertises (e.g. virtio-input has 2 queues but we model only the
+    // event queue) must IGNORE register writes for the unmodelled queue, not clamp them onto queue 0.
+    // Reads of an unmodelled queue return 0, matching the old per-device behaviour.
+    let q = rings.get(t.queue_sel as usize);
     let val: u32 = match offset {
         MAGIC => MAGIC_VIRT,
         VERSION => MMIO_VERSION,
         DEVICE_ID => dev.device_id(),
-        VENDOR_ID => VENDOR_EASY,
+        VENDOR_ID => dev.vendor_id(),
         QUEUE_NUM_MAX => crate::virtio_ring::QUEUE_MAX as u32,
-        INTERRUPT_STATUS => t.interrupt_status,
+        INTERRUPT_STATUS => dev.interrupt_status(t.interrupt_status),
         STATUS => t.status,
         CONFIG_GENERATION => t.config_generation,
         DEVICE_FEATURES => dev.features_word(t.device_features_sel),
@@ -149,8 +163,10 @@ pub enum WriteOutcome {
     StatusReset,
     /// INTERRUPT_ACK wrote `val`: the device may do extra ack bookkeeping (e.g. advance acked seq).
     InterruptAck(u32),
-    /// A device-private register write the transport does not decode; the device handles it.
-    Extra(u32),
+    /// A device-private register write the transport does not decode; the device handles it. Carries
+    /// the offset (so a device can distinguish config-space bytes, e.g. virtio-input select/subsel)
+    /// and the decoded 32-bit little-endian value.
+    Extra(u64, u32),
 }
 
 /// The `write` decode for `offset`, in one place. Programmes the selected queue's address/ready/num
@@ -159,7 +175,10 @@ pub enum WriteOutcome {
 /// with the queue borrow). `num_queues` bounds the queue index for both QUEUE_SEL and QUEUE_NOTIFY.
 pub fn write(t: &mut Transport, rings: &mut [Ring], num_queues: usize, offset: u64, data: &[u8]) -> WriteOutcome {
     let val = le_u32(data);
-    let qsel = (t.queue_sel as usize).min(num_queues.saturating_sub(1)).min(rings.len().saturating_sub(1));
+    // Program the queue the driver selected (QUEUE_SEL), NOT clamped: out-of-range -> no ring -> the
+    // queue-register writes below are no-ops, so a device modelling only some of its queues ignores
+    // the others (virtio-input: 2 queues advertised, only the event queue modelled).
+    let qsel = t.queue_sel as usize;
     match offset {
         DEVICE_FEATURES_SEL => t.device_features_sel = val,
         DRIVER_FEATURES => {
@@ -230,7 +249,7 @@ pub fn write(t: &mut Transport, rings: &mut [Ring], num_queues: usize, offset: u
                 return WriteOutcome::StatusReset;
             }
         }
-        _ => return WriteOutcome::Extra(val),
+        _ => return WriteOutcome::Extra(offset, val),
     }
     WriteOutcome::None
 }
@@ -309,5 +328,23 @@ mod tests {
             _ => panic!("expected InterruptAck"),
         }
         assert_eq!(t.interrupt_status, 0);
+    }
+
+    #[test]
+    fn interrupt_status_hook_overrides() {
+        // A device can override the INTERRUPT_STATUS word (e.g. virtio-blk ORs in a worker-pending
+        // bit); the default passthrough returns the transport value unchanged.
+        struct Over;
+        impl DevInfo for Over {
+            fn device_id(&self) -> u32 { 0 }
+            fn features_word(&self, _: u32) -> u32 { 0 }
+            fn config_bytes(&self, _: &mut Vec<u8>) {}
+            fn interrupt_status(&self, v: u32) -> u32 { v | 0x1 }
+        }
+        let t = Transport { interrupt_status: 0x2, ..Transport::new() };
+        let rings = [Ring::new()];
+        let mut b = [0u8; 4];
+        read(&t, &Over, &rings, INTERRUPT_STATUS, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 0x3);
     }
 }

@@ -22,6 +22,7 @@ use std::collections::VecDeque;
 use crate::hv::GuestMem;
 
 use crate::virtio_ring;
+use crate::virtio_mmio;
 
 // virtio-mmio register offsets (same layout as virtio_blk).
 const MAGIC: u64 = 0x000;
@@ -115,15 +116,10 @@ fn checksum(data: &[u8]) -> u16 {
 pub(crate) type Queue = virtio_ring::Ring;
 
 pub struct VirtioNetMmio {
-    pub(crate) device_features_sel: u32,
-    pub(crate) driver_features: u64,
-    pub(crate) driver_features_sel: u32,
-    pub(crate) queue_sel: u32,
-    /// queue 0 = receive, queue 1 = transmit.
+    /// Shared virtio-mmio transport state (feature negotiation, queue select, status, IRQ status).
+    pub(crate) tp: crate::virtio_mmio::Transport,
+    /// queue 0 = receive, queue 1 = transmit, 2 = control.
     pub(crate) queues: [Queue; 3],
-    pub(crate) interrupt_status: u32,
-    pub(crate) status: u32,
-    pub(crate) config_generation: u32,
     /// Loopback frames waiting to be delivered on the receive queue.
     pub(crate) rx_pending: VecDeque<Vec<u8>>,
     pub gsi: u32,
@@ -148,14 +144,8 @@ pub struct VirtioNetMmio {
 impl VirtioNetMmio {
     pub fn new(gsi: u32) -> Self {
         VirtioNetMmio {
-            device_features_sel: 0,
-            driver_features: 0,
-            driver_features_sel: 0,
-            queue_sel: 0,
+            tp: virtio_mmio::Transport::new(),
             queues: [Queue::new(), Queue::new(), Queue::new()],
-            interrupt_status: 0,
-            status: 0,
-            config_generation: 0,
             rx_pending: VecDeque::new(),
             gsi,
             irq_pending: false,
@@ -187,108 +177,41 @@ impl VirtioNetMmio {
     }
 
     pub fn read(&self, offset: u64, data: &mut [u8]) {
-        let val: u32 = match offset {
-            MAGIC => MAGIC_VIRT,
-            VERSION => 2,
-            DEVICE_ID => DEVICE_ID_NET,
-            VENDOR_ID => VENDOR,
-            QUEUE_NUM_MAX => QUEUE_MAX,
-            INTERRUPT_STATUS => self.interrupt_status,
-            STATUS => self.status,
-            CONFIG_GENERATION => self.config_generation,
-            DEVICE_FEATURES => self.device_features(),
-            _ if offset >= CONFIG_SPACE => {
-                let cfg = self.config_bytes();
-                let i = (offset - CONFIG_SPACE) as usize;
-                for (k, b) in data.iter_mut().enumerate() {
-                    *b = cfg.get(i + k).copied().unwrap_or(0);
-                }
-                return;
-            }
-            _ => 0,
-        };
-        let bytes = val.to_le_bytes();
-        for (k, b) in data.iter_mut().enumerate() {
-            *b = bytes.get(k).copied().unwrap_or(0);
-        }
+        virtio_mmio::read(&self.tp, self, &self.queues, offset, data);
     }
 
     pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
-        let mut v = [0u8; 4];
-        for (i, b) in data.iter().take(4).enumerate() {
-            v[i] = *b;
-        }
-        let val = u32::from_le_bytes(v);
-        let q = (self.queue_sel as usize).min(2);
-        match offset {
-            DEVICE_FEATURES_SEL => self.device_features_sel = val,
-            DRIVER_FEATURES => {
-                if self.driver_features_sel == 0 {
-                    self.driver_features = (self.driver_features & !0xffff_ffff) | val as u64;
-                } else {
-                    self.driver_features =
-                        (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
-                }
-            }
-            DRIVER_FEATURES_SEL => self.driver_features_sel = val,
-            QUEUE_SEL => self.queue_sel = val,
-            QUEUE_NUM => self.queues[q].set_num(val),
-            QUEUE_READY => {
-                self.queues[q].set_ready(val != 0);
-            }
-            QUEUE_DESC_LOW => {
-                let d = &mut self.queues[q].desc;
-                *d = (*d & !0xffff_ffff) | val as u64;
-            }
-            QUEUE_DESC_HIGH => {
-                let d = &mut self.queues[q].desc;
-                *d = (*d & 0xffff_ffff) | ((val as u64) << 32);
-            }
-            QUEUE_DRIVER_LOW => {
-                let a = &mut self.queues[q].avail;
-                *a = (*a & !0xffff_ffff) | val as u64;
-            }
-            QUEUE_DRIVER_HIGH => {
-                let a = &mut self.queues[q].avail;
-                *a = (*a & 0xffff_ffff) | ((val as u64) << 32);
-            }
-            QUEUE_DEVICE_LOW => {
-                let u = &mut self.queues[q].used;
-                *u = (*u & !0xffff_ffff) | val as u64;
-            }
-            QUEUE_DEVICE_HIGH => {
-                let u = &mut self.queues[q].used;
-                *u = (*u & 0xffff_ffff) | ((val as u64) << 32);
-            }
-            QUEUE_NOTIFY => {
-                // queue 0 = receive, 1 = transmit, 2 = control (only present when CTRL_VQ offered).
-                match self.queue_sel {
+        let outcome = virtio_mmio::write(&mut self.tp, &mut self.queues, 3, offset, data);
+        match outcome {
+            virtio_mmio::WriteOutcome::Notify(_) => {
+                // NOTE: virtio-net dispatches the notified queue by QUEUE_SEL (not the written value),
+                // matching the pre-refactor behaviour; the written queue index is therefore ignored here.
+                match self.tp.queue_sel {
                     1 => self.process_tx(mem),
                     2 => self.process_ctrl(mem),
                     _ => self.process_rx(mem),
                 }
-                return true;
+                true
             }
-            INTERRUPT_ACK => {
-                self.interrupt_status &= !val;
-                if self.interrupt_status == 0 {
+            virtio_mmio::WriteOutcome::InterruptAck(_) => {
+                if self.tp.interrupt_status == 0 {
                     self.irq_pending = false;
                     self.deassert = true;
                 }
+                false
             }
-            STATUS => {
-                self.status = val;
-                if val == 0 {
-                    self.queues = [Queue::new(), Queue::new(), Queue::new()];
-                }
-            }
-            _ => {}
+            virtio_mmio::WriteOutcome::StatusReset => false,
+            virtio_mmio::WriteOutcome::None => false,
+            virtio_mmio::WriteOutcome::Extra(_, _) => false,
         }
-        false
     }
 
     pub(crate) fn device_features(&self) -> u32 {
-        match self.device_features_sel {
+        self.features_word_impl(self.tp.device_features_sel)
+    }
+
+    fn features_word_impl(&self, sel: u32) -> u32 {
+        match sel {
             0 => {
                 // VIRTIO_F_RING_INDIRECT_DESC (bit 28): the rust-vmm `virtio_queue::DescriptorChain`
                 // the ring walker uses expands indirect tables transparently, so advertising this is
@@ -314,6 +237,15 @@ impl VirtioNetMmio {
     }
 
     pub(crate) fn config_bytes(&self) -> [u8; CFG_LEN as usize] {
+        let mut out = Vec::with_capacity(CFG_LEN as usize);
+        self.config_bytes_into(&mut out);
+        let mut c = [0u8; CFG_LEN as usize];
+        let n = out.len().min(c.len());
+        c[..n].copy_from_slice(&out[..n]);
+        c
+    }
+
+    fn config_bytes_into(&self, out: &mut Vec<u8>) {
         let mut c = [0u8; CFG_LEN as usize];
         c[CFG_MAC as usize..CFG_MAC as usize + 6].copy_from_slice(&self.mac);
         c[CFG_STATUS as usize..CFG_STATUS as usize + 2]
@@ -324,7 +256,7 @@ impl VirtioNetMmio {
         if std::env::var_os("EASY_HYPERVISOR_NET_NO_CTRL_VQ").is_none() {
             c[8..10].copy_from_slice(&1u16.to_le_bytes()); // max_virtqueue_pairs = 1
         }
-        c
+        out.extend_from_slice(&c);
     }
 
     /// Control virtqueue (queue 2): apply VIRTIO_NET_CTRL_MAC_ADDR_SET (Solaris-family drivers set the
@@ -813,8 +745,21 @@ impl VirtioNetMmio {
 
 impl VirtioNetMmio {
     pub(crate) fn raise_interrupt(&mut self) {
-        self.interrupt_status |= 1;
+        self.tp.interrupt_status |= 1;
         self.irq_pending = true;
+    }
+}
+
+
+impl crate::virtio_mmio::DevInfo for VirtioNetMmio {
+    fn device_id(&self) -> u32 {
+        DEVICE_ID_NET
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        self.features_word_impl(sel)
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        self.config_bytes_into(out);
     }
 }
 

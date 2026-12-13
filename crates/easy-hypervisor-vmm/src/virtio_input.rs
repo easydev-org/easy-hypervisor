@@ -16,6 +16,7 @@
 use crate::hv::GuestMem;
 
 use crate::virtio_ring::{self, Ring, QUEUE_MAX};
+use crate::virtio_mmio;
 
 pub const MAGIC_VIRT: u32 = 0x7472_6976;
 pub const DEVICE_ID_INPUT: u32 = 18;
@@ -126,14 +127,9 @@ pub enum InputKind {
 
 pub struct VirtioInput {
     kind: InputKind,
-    device_features_sel: u32,
-    driver_features: u64,
-    driver_features_sel: u32,
-    queue_sel: u32,
+    /// Shared virtio-mmio transport state (feature negotiation, queue select, status, IRQ status).
+    tp: virtio_mmio::Transport,
     pub ring: Ring,
-    interrupt_status: u32,
-    status: u32,
-    config_generation: u32,
     /// The driver-written config selector/subsel (virtio_input_config.select/subsel).
     cfg_select: u8,
     cfg_subsel: u8,
@@ -150,14 +146,8 @@ impl VirtioInput {
     pub fn new(kind: InputKind, gsi: u32) -> Self {
         VirtioInput {
             kind,
-            device_features_sel: 0,
-            driver_features: 0,
-            driver_features_sel: 0,
-            queue_sel: 0,
+            tp: virtio_mmio::Transport::new(),
             ring: Ring::new(),
-            interrupt_status: 0,
-            status: 0,
-            config_generation: 0,
             cfg_select: 0,
             cfg_subsel: 0,
             pending: std::collections::VecDeque::new(),
@@ -165,6 +155,57 @@ impl VirtioInput {
             gsi,
             irq_pending: false,
             deassert: false,
+        }
+    }
+
+    pub fn read(&self, offset: u64, data: &mut [u8]) {
+        virtio_mmio::read(&self.tp, self, std::slice::from_ref(&self.ring), offset, data);
+    }
+
+    pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
+        // virtio-input advertises two queues (events=0, status=1) but models only the event queue; the
+        // generic transport indexes rings by QUEUE_SEL, so passing a single ring makes every register
+        // write for queue 1 a no-op (the old per-device code enforced the same with `if queue_sel==0`).
+        let outcome = virtio_mmio::write(
+            &mut self.tp,
+            std::slice::from_mut(&mut self.ring),
+            1,
+            offset,
+            data,
+        );
+        match outcome {
+            virtio_mmio::WriteOutcome::Notify(q) => {
+                if q == 0 {
+                    self.flush_events(mem);
+                    return true;
+                }
+                false
+            }
+            virtio_mmio::WriteOutcome::InterruptAck(_) => {
+                if self.tp.interrupt_status == 0 {
+                    self.irq_pending = false;
+                    self.deassert = true;
+                }
+                false
+            }
+            virtio_mmio::WriteOutcome::StatusReset => {
+                self.ring = Ring::new();
+                self.last_avail = 0;
+                false
+            }
+            virtio_mmio::WriteOutcome::Extra(off, val) => {
+                // Driver writes select (byte 0) and subsel (byte 1) of virtio_input_config.
+                if off >= virtio_mmio::CONFIG_SPACE {
+                    let coff = (off - virtio_mmio::CONFIG_SPACE) as usize;
+                    match coff {
+                        0 => self.cfg_select = val as u8,
+                        1 => self.cfg_subsel = val as u8,
+                        _ => {}
+                    }
+                }
+                false
+            }
+            virtio_mmio::WriteOutcome::None => false,
         }
     }
 
@@ -178,7 +219,7 @@ impl VirtioInput {
     }
 
     /// Build the 136-byte virtio_input_config for the current (select, subsel).
-    fn config_bytes(&self) -> Vec<u8> {
+    fn config_bytes_inner(&self) -> Vec<u8> {
         let mut c = vec![0u8; 136];
         // select/subsel/size are returned from the *device's* copy of what the driver selected; the
         // driver writes select/subsel to config space (handled in `write`), then reads this.
@@ -304,143 +345,6 @@ impl VirtioInput {
         c
     }
 
-    pub fn read(&self, offset: u64, data: &mut [u8]) {
-        let val: u32 = match offset {
-            MAGIC => MAGIC_VIRT,
-            VERSION => 2,
-            DEVICE_ID_REG => DEVICE_ID_INPUT,
-            VENDOR_ID => VENDOR,
-            QUEUE_NUM_MAX => QUEUE_MAX as u32,
-            INTERRUPT_STATUS => self.interrupt_status,
-            STATUS => self.status,
-            CONFIG_GENERATION => self.config_generation,
-            DEVICE_FEATURES => self.device_features(self.device_features_sel),
-            _ if offset >= CONFIG_SPACE => {
-                let cfg = self.config_bytes();
-                let i = (offset - CONFIG_SPACE) as usize;
-                for (k, b) in data.iter_mut().enumerate() {
-                    *b = cfg.get(i + k).copied().unwrap_or(0);
-                }
-                return;
-            }
-            _ => 0,
-        };
-        let bytes = val.to_le_bytes();
-        for (k, b) in data.iter_mut().enumerate() {
-            *b = bytes.get(k).copied().unwrap_or(0);
-        }
-    }
-
-    pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
-        let mut v = [0u8; 4];
-        for (i, b) in data.iter().take(4).enumerate() {
-            v[i] = *b;
-        }
-        let val = u32::from_le_bytes(v);
-        match offset {
-            DEVICE_FEATURES_SEL => self.device_features_sel = val,
-            DRIVER_FEATURES => {
-                if self.driver_features_sel == 0 {
-                    self.driver_features = (self.driver_features & !0xffff_ffff) | val as u64;
-                } else {
-                    self.driver_features =
-                        (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
-                }
-            }
-            DRIVER_FEATURES_SEL => self.driver_features_sel = val,
-            QUEUE_SEL => self.queue_sel = val,
-            // virtio-input has TWO virtqueues: 0 = events (device->guest), 1 = status (guest->device).
-            // We model ONLY the event queue; the status queue (LED/force-feedback reports) is accepted
-            // but its transport register writes must NOT touch the event ring, or programming queue 1
-            // wipes the event queue's descriptors and QueueReady. So every queue register below is
-            // applied only when queue_sel == 0.
-            QUEUE_NUM => {
-                if self.queue_sel == 0 {
-                    self.ring.set_num(val)
-                }
-            }
-            QUEUE_READY => {
-                if self.queue_sel == 0 {
-                    self.ring.set_ready(val != 0)
-                }
-            }
-            QUEUE_DESC_LOW => {
-                if self.queue_sel == 0 {
-                    let d = &mut self.ring.desc;
-                    *d = (*d & !0xffff_ffff) | val as u64;
-                }
-            }
-            QUEUE_DESC_HIGH => {
-                if self.queue_sel == 0 {
-                    let d = &mut self.ring.desc;
-                    *d = (*d & 0xffff_ffff) | ((val as u64) << 32);
-                }
-            }
-            QUEUE_DRIVER_LOW => {
-                if self.queue_sel == 0 {
-                    let a = &mut self.ring.avail;
-                    *a = (*a & !0xffff_ffff) | val as u64;
-                }
-            }
-            QUEUE_DRIVER_HIGH => {
-                if self.queue_sel == 0 {
-                    let a = &mut self.ring.avail;
-                    *a = (*a & 0xffff_ffff) | ((val as u64) << 32);
-                }
-            }
-            QUEUE_DEVICE_LOW => {
-                if self.queue_sel == 0 {
-                    let u = &mut self.ring.used;
-                    *u = (*u & !0xffff_ffff) | val as u64;
-                }
-            }
-            QUEUE_DEVICE_HIGH => {
-                if self.queue_sel == 0 {
-                    let u = &mut self.ring.used;
-                    *u = (*u & 0xffff_ffff) | ((val as u64) << 32);
-                }
-            }
-            // QueueNotify's written VALUE is the index of the queue being notified (virtio 1.2
-            // §4.2.3.2), NOT queue_sel. Only queue 0 (events) carries buffers we fill.
-            QUEUE_NOTIFY => {
-                if val == 0 {
-                    self.flush_events(mem);
-                    return true;
-                }
-                return false;
-            }
-            INTERRUPT_ACK => {
-                self.interrupt_status &= !val;
-                if self.interrupt_status == 0 {
-                    self.irq_pending = false;
-                    self.deassert = true;
-                }
-            }
-            STATUS => {
-                self.status = val;
-                if val == 0 {
-                    self.ring = Ring::new();
-                    self.last_avail = 0;
-                }
-            }
-            _ if offset >= CONFIG_SPACE => {
-                // Driver writes select (byte 0) and subsel (byte 1) of virtio_input_config.
-                let coff = (offset - CONFIG_SPACE) as usize;
-                if coff < 2 {
-                    if let Some(&b) = data.first() {
-                        if coff == 0 {
-                            self.cfg_select = b;
-                        } else {
-                            self.cfg_subsel = b;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        false
-    }
-
     /// Deliver pending events into guest-posted event buffers. Advances `last_avail` only for buffers
     /// we fill. Leftover empty buffers stay pending. Returns true if any used entry was posted.
     pub fn flush_events<M: GuestMem>(&mut self, mem: &M) -> bool {
@@ -515,7 +419,7 @@ impl VirtioInput {
             self.last_avail = self.last_avail.wrapping_add(1);
         }
         if posted {
-            self.interrupt_status |= 1;
+            self.tp.interrupt_status |= 1;
             self.irq_pending = true;
         }
         posted
@@ -573,6 +477,23 @@ fn event_bytes(e: &InputEvent) -> [u8; 8] {
     b[2..4].copy_from_slice(&e.code.to_le_bytes());
     b[4..8].copy_from_slice(&e.value.to_le_bytes());
     b
+}
+
+
+impl crate::virtio_mmio::DevInfo for VirtioInput {
+    fn device_id(&self) -> u32 {
+        DEVICE_ID_INPUT
+    }
+    fn vendor_id(&self) -> u32 {
+        // virtio-input's real vendor; matches qemu's virtio devices (0x1af4).
+        VENDOR
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        self.device_features(sel)
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        *out = self.config_bytes_inner();
+    }
 }
 
 #[cfg(test)]

@@ -112,7 +112,7 @@ impl VirtioBalloonMmio {
                 self.actual = 0;
                 false
             }
-            WriteOutcome::None | WriteOutcome::Extra(_) => false,
+            WriteOutcome::None | WriteOutcome::Extra(..) => false,
         }
     }
 
