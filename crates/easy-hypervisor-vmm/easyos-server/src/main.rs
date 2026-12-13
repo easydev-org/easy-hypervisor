@@ -109,11 +109,20 @@ impl ExitCtx for XCtx<'_> {
         self.tsc
     }
     fn pio(&mut self, port: u16, _size: u8, is_write: bool, val: u64) -> u64 {
-        if port == 0x3f8 && is_write {
-            libeasyrt::console_put(val as u8);
+        // 16550 UART (COM1). Writes to THR (0x3f8) go to our console; reads must report a transmitter
+        // that is always ready (LSR bit5 THRE, bit6 TEMT) or Linux's serial driver times out and returns
+        // EIO on write(2), so a userspace /init cannot print. IIR (0x3fa) reports "no interrupt".
+        if is_write {
+            if port == 0x3f8 { libeasyrt::console_put(val as u8); }
             return 0;
         }
-        0
+        match port {
+            0x3fd => 0x60, // LSR: THRE | TEMT (transmit empty) -> write() succeeds immediately
+            0x3fa => 0x01, // IIR: no pending interrupt
+            0x3f8 => 0x00, // RBR: no received byte
+            0x3fe => 0xb0, // MSR: CTS|DSR|DCD|RI asserted
+            _ => 0,
+        }
     }
     fn mmio(&mut self, gpa: u64, size: u8, is_write: bool, val: u64) -> u64 {
         let off = gpa.wrapping_sub(self.virt_base);
