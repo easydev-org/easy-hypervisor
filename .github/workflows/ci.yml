@@ -37,6 +37,10 @@ jobs:
 
       - name: apt deps (protoc for build.rs, C toolchain for musl link)
         run: |
+          # The GitHub runner image ships a Microsoft apt source that intermittently returns 403 and
+          # fails `apt-get update` (unrelated to us). Neutralize any non-Ubuntu source first so the
+          # toolchain install is deterministic.
+          sudo rm -f /etc/apt/sources.list.d/microsoft* /etc/apt/sources.list.d/azure* || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             protobuf-compiler build-essential pkg-config

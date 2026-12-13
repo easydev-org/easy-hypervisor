@@ -53,7 +53,9 @@ jobs:
             exit 1
           fi
           ls -l /dev/kvm
-          # A quick KVM sanity check so a broken KVM fails here, not mid-boot.
+          # Neutralize any non-Ubuntu apt source that intermittently 403s on the runner image, then a
+          # quick KVM sanity check so a broken KVM fails here, not mid-boot.
+          sudo rm -f /etc/apt/sources.list.d/microsoft* /etc/apt/sources.list.d/azure* || true
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-x86 >/dev/null
           qemu-system-x86_64 -accel kvm -cpu host -m 64 -display none -monitor none -serial none \
@@ -96,14 +98,23 @@ jobs:
         run: |
           set -euo pipefail
           # Pick a kernel: prefer a provisioned /opt/bsdkern (self-hosted), else Ubuntu's /boot kernel.
+          # /boot/vmlinuz-* on a GitHub runner is root-only (mode 0600), so copy it out with sudo into
+          # a world-readable path before booting it.
+          mkdir -p "$RUNNER_TEMP/ehyp-kernel"
           KERNEL=""
           if [ -f /opt/bsdkern/microvm-bzImage ]; then
-            KERNEL=/opt/bsdkern/microvm-bzImage
+            cp /opt/bsdkern/microvm-bzImage "$RUNNER_TEMP/ehyp-kernel/kernel" && KERNEL="$RUNNER_TEMP/ehyp-kernel/kernel"
           else
-            KERNEL="$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -1 || true)"
+            SRC="$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -1 || true)"
+            if [ -n "${SRC}" ] && [ -f "${SRC}" ]; then
+              sudo cp "${SRC}" "$RUNNER_TEMP/ehyp-kernel/kernel"
+              sudo chmod 0644 "$RUNNER_TEMP/ehyp-kernel/kernel"
+              KERNEL="$RUNNER_TEMP/ehyp-kernel/kernel"
+              echo "copied kernel from ${SRC}"
+            fi
           fi
-          if [ -z "${KERNEL}" ] || [ ! -f "${KERNEL}" ]; then
-            echo "::error::no bzImage kernel available to boot (no /opt/bsdkern, no /boot/vmlinuz-*)"
+          if [ -z "${KERNEL}" ] || [ ! -r "${KERNEL}" ]; then
+            echo "::error::no readable bzImage kernel available (no /opt/bsdkern, no /boot/vmlinuz-*)"
             exit 1
           fi
           echo "using kernel: ${KERNEL}"
