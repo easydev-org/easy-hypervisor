@@ -286,151 +286,9 @@ impl MicroVm {
             (KernelFormat::BzImage, Some(sh), None)
         };
 
-        // virtio-blk over the first disk, described in ACPI so the guest finds it (no CMDLINE_DEVICES).
-        let mut blk: Option<VirtioBlkMmio> = None;
-        let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
-        if let Some(d) = config.disks.first() {
-            tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
-            let file = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
-                .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
-            blk = Some(
-                VirtioBlkMmio::new(file, blk_gsi)
-                    .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?,
-            );
-            mmio_devs.push(acpi::MmioDev {
-                uid: 0,
-                addr: VIRTIO_MMIO_ADDR,
-                len: VIRTIO_MMIO_LEN,
-                gsi: blk_gsi,
-            });
-        }
-        // = PCI host bridge (q35 prerequisite) — one named step; see build_pci_bridge(). =====
-        let pci_bridge: Option<pci::PciBridge> = build_pci_bridge(config)?;
-        // virtio-net over a second virtio-mmio transport, if the config asks for a NIC.
-        let mut gpu_dev: Option<VirtioGpuMmio> = None;
-        if config.display.is_some() {
-            let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
-            gpu_dev = Some(VirtioGpuMmio::with_size(gpu_gsi, dw, dh));
-            mmio_devs.push(acpi::MmioDev {
-                uid: 2,
-                addr: VIRTIO_GPU_ADDR,
-                len: VIRTIO_MMIO_LEN,
-                gsi: gpu_gsi,
-            });
-        }
-        // Optional virtio-input (keyboard + tablet) as extra virtio-mmio slots, only when a display is
-        // configured AND `machine.input` is set (the guest kernel needs CONFIG_VIRTIO_INPUT to bind them).
-        let mut input_kbd: Option<virtio_input::VirtioInput> = None;
-        let mut input_tab: Option<virtio_input::VirtioInput> = None;
-        if config.display.is_some() && config.input {
-            let kbd = virtio_input::VirtioInput::new(
-                virtio_input::InputKind::Keyboard,
-                virtio_irq_base + 3,
-            );
-            let tab = virtio_input::VirtioInput::new(
-                virtio_input::InputKind::Tablet,
-                virtio_irq_base + 4,
-            );
-            mmio_devs.push(acpi::MmioDev {
-                uid: 3,
-                addr: VIRTIO_INPUT_KBD_ADDR,
-                len: VIRTIO_MMIO_LEN,
-                gsi: virtio_irq_base + 3,
-            });
-            mmio_devs.push(acpi::MmioDev {
-                uid: 4,
-                addr: VIRTIO_INPUT_TAB_ADDR,
-                len: VIRTIO_MMIO_LEN,
-                gsi: virtio_irq_base + 4,
-            });
-            input_kbd = Some(kbd);
-            input_tab = Some(tab);
-        }
-        // virtio-balloon over slot 5, when requested. Needs the RAM host base (for madvise) and len.
-        let mut balloon: Option<virtio_balloon::VirtioBalloonMmio> = None;
-        if config.balloon {
-            let ram_host = mem
-                .get_host_address(GuestAddress(0))
-                .map(|p| p as usize)
-                .unwrap_or(0);
-            let dev =
-                virtio_balloon::VirtioBalloonMmio::new(virtio_irq_base + 5, ram_host, mem_size);
-            mmio_devs.push(acpi::MmioDev {
-                uid: 5,
-                addr: VIRTIO_BALLOON_ADDR,
-                len: VIRTIO_MMIO_LEN,
-                gsi: virtio_irq_base + 5,
-            });
-            balloon = Some(dev);
-        }
-        // TPM 2.0 TIS over MMIO, when requested. The TPM implementation is external (swtpm); the VMM
-        // connects to its unix socket at <work_dir>/swtpm.sock. The guest's tpm_tis driver binds the
-        // MMIO region at 0xFED40000 (described in the DSDT) and drives commands through the FIFO.
-        let mut tpm: Option<tpm_tis::TpmTis> = None;
-        if config.tpm {
-            let sock = format!("{}/swtpm.sock", config.work_dir.trim_end_matches('/'));
-            tpm = Some(
-                tpm_tis::TpmTis::connect(&sock, TPM_TIS_GSI)
-                    .map_err(|e| VmmError::Load(format!("tpm: {e}")))?,
-            );
-            mmio_devs.push(acpi::MmioDev {
-                uid: 7,
-                addr: TPM_TIS_ADDR,
-                len: TPM_TIS_LEN,
-                gsi: TPM_TIS_GSI,
-            });
-            tracing::info!(sock = %sock, "TPM 2.0 TIS attached (swtpm backend)");
-        }
-        // Reserve slot 6 in the DSDT for a runtime hot-added block device (no device attached yet).
-        if config.hotplug {
-            mmio_devs.push(acpi::MmioDev {
-                uid: 6,
-                addr: VIRTIO_HOTPLUG_ADDR,
-                len: VIRTIO_MMIO_LEN,
-                gsi: virtio_irq_base + 6,
-            });
-        }
-        let mut net: Option<VirtioNetMmio> = None;
-        if let Some(ncfg) = config.net.as_ref() {
-            let mut nd = VirtioNetMmio::new(net_gsi);
-            // MAC: from config if set, else derive deterministically from the tap name so two instances
-            // never share a MAC by accident (the fixed default would collide on a shared L2 segment).
-            let mac = if !ncfg.mac.is_empty() {
-                parse_mac(&ncfg.mac).unwrap_or_else(|| {
-                    tracing::warn!(mac = %ncfg.mac, "invalid MAC in config; deriving from tap name");
-                    derive_mac(&ncfg.tap)
-                })
-            } else {
-                derive_mac(&ncfg.tap)
-            };
-            nd.set_mac(mac);
-            tracing::info!(mac = %format_mac(&mac), tap = %ncfg.tap, "virtio-net MAC");
-            if ncfg.up {
-                // REAL TAP: open the host interface and start the RX reader thread. The reader pushes
-                // frames into an inbox and wakes the vCPU; the run loop drains it in drive_irq_lines.
-                match tap::Tap::open(&ncfg.tap) {
-                    Ok(t) => {
-                        tracing::info!(tap = %ncfg.tap, "virtio-net: attached real TAP backend");
-                        nd.attach_tap(t);
-                        let inbox = nd.rx_inbox.clone().unwrap();
-                        nd.tap.as_ref().unwrap().spawn_reader(inbox, wake_bsp);
-                    }
-                    Err(e) => {
-                        // LOUD, not silent: a guest that boots with an unopened tap has no network and
-                        // the reason must be in the log, not a hang later.
-                        tracing::warn!(tap = %ncfg.tap, err = %e, "virtio-net: could not open TAP; falling back to loopback (no connectivity)");
-                    }
-                }
-            }
-            net = Some(nd);
-            mmio_devs.push(acpi::MmioDev {
-                uid: 1,
-                addr: VIRTIO_NET_ADDR,
-                len: VIRTIO_MMIO_LEN,
-                gsi: net_gsi,
-            });
-        }
-        tracing::info!(mmio = mmio_devs.len(), uids = ?mmio_devs.iter().map(|d| d.uid).collect::<Vec<_>>(), "create: mmio devices");
+        // = VIRTIO-MMIO DEVICES + TPM (one named step; see build_virtio_devices) =============
+        let VdevBundle { blk, net, gpu_dev, input_kbd, input_tab, balloon, tpm, mmio_devs, pci_bridge } =
+            build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, wake_bsp)?;
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if config.acpi {
             let ecam = if pci_bridge.is_some() {
@@ -958,4 +816,180 @@ fn build_pci_bridge(config: &MachineConfig) -> Result<Option<pci::PciBridge>, Vm
         br.add(0, 4, 0, Box::new(dev));
     }
     Ok(Some(br))
+}
+
+/// The virtio-mmio devices + TPM built in `create`, plus the ACPI MMIO descriptor list advertising them.
+struct VdevBundle {
+    blk: Option<VirtioBlkMmio>,
+    net: Option<VirtioNetMmio>,
+    gpu_dev: Option<VirtioGpuMmio>,
+    input_kbd: Option<virtio_input::VirtioInput>,
+    input_tab: Option<virtio_input::VirtioInput>,
+    balloon: Option<virtio_balloon::VirtioBalloonMmio>,
+    tpm: Option<tpm_tis::TpmTis>,
+    mmio_devs: Vec<acpi::MmioDev>,
+    pci_bridge: Option<pci::PciBridge>,
+}
+
+/// Build every virtio-mmio device (blk/gpu/input/balloon/net) and the TPM from `config`, together with
+/// the ACPI MMIO descriptors that advertise them (and the reserved hotplug slot). Extracted from
+/// `create()` so the constructor reads as named steps and this cohesive ~145-line device-wiring block
+/// lives on its own.
+#[allow(clippy::too_many_arguments)]
+fn build_virtio_devices(
+    config: &MachineConfig,
+    mem: &std::sync::Arc<GuestMemoryMmap>,
+    mem_size: u64,
+    virtio_irq_base: u32,
+    blk_gsi: u32,
+    net_gsi: u32,
+    gpu_gsi: u32,
+    wake_bsp: impl Fn() + Send + 'static,
+) -> Result<VdevBundle, VmmError> {
+        // virtio-blk over the first disk, described in ACPI so the guest finds it (no CMDLINE_DEVICES).
+        let mut blk: Option<VirtioBlkMmio> = None;
+        let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
+        if let Some(d) = config.disks.first() {
+            tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
+            let file = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
+            blk = Some(
+                VirtioBlkMmio::new(file, blk_gsi)
+                    .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?,
+            );
+            mmio_devs.push(acpi::MmioDev {
+                uid: 0,
+                addr: VIRTIO_MMIO_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: blk_gsi,
+            });
+        }
+        // = PCI host bridge (q35 prerequisite) — one named step; see build_pci_bridge(). =====
+        let pci_bridge: Option<pci::PciBridge> = build_pci_bridge(config)?;
+        // virtio-net over a second virtio-mmio transport, if the config asks for a NIC.
+        let mut gpu_dev: Option<VirtioGpuMmio> = None;
+        if config.display.is_some() {
+            let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
+            gpu_dev = Some(VirtioGpuMmio::with_size(gpu_gsi, dw, dh));
+            mmio_devs.push(acpi::MmioDev {
+                uid: 2,
+                addr: VIRTIO_GPU_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: gpu_gsi,
+            });
+        }
+        // Optional virtio-input (keyboard + tablet) as extra virtio-mmio slots, only when a display is
+        // configured AND `machine.input` is set (the guest kernel needs CONFIG_VIRTIO_INPUT to bind them).
+        let mut input_kbd: Option<virtio_input::VirtioInput> = None;
+        let mut input_tab: Option<virtio_input::VirtioInput> = None;
+        if config.display.is_some() && config.input {
+            let kbd = virtio_input::VirtioInput::new(
+                virtio_input::InputKind::Keyboard,
+                virtio_irq_base + 3,
+            );
+            let tab = virtio_input::VirtioInput::new(
+                virtio_input::InputKind::Tablet,
+                virtio_irq_base + 4,
+            );
+            mmio_devs.push(acpi::MmioDev {
+                uid: 3,
+                addr: VIRTIO_INPUT_KBD_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: virtio_irq_base + 3,
+            });
+            mmio_devs.push(acpi::MmioDev {
+                uid: 4,
+                addr: VIRTIO_INPUT_TAB_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: virtio_irq_base + 4,
+            });
+            input_kbd = Some(kbd);
+            input_tab = Some(tab);
+        }
+        // virtio-balloon over slot 5, when requested. Needs the RAM host base (for madvise) and len.
+        let mut balloon: Option<virtio_balloon::VirtioBalloonMmio> = None;
+        if config.balloon {
+            let ram_host = mem
+                .get_host_address(GuestAddress(0))
+                .map(|p| p as usize)
+                .unwrap_or(0);
+            let dev =
+                virtio_balloon::VirtioBalloonMmio::new(virtio_irq_base + 5, ram_host, mem_size);
+            mmio_devs.push(acpi::MmioDev {
+                uid: 5,
+                addr: VIRTIO_BALLOON_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: virtio_irq_base + 5,
+            });
+            balloon = Some(dev);
+        }
+        // TPM 2.0 TIS over MMIO, when requested. The TPM implementation is external (swtpm); the VMM
+        // connects to its unix socket at <work_dir>/swtpm.sock. The guest's tpm_tis driver binds the
+        // MMIO region at 0xFED40000 (described in the DSDT) and drives commands through the FIFO.
+        let mut tpm: Option<tpm_tis::TpmTis> = None;
+        if config.tpm {
+            let sock = format!("{}/swtpm.sock", config.work_dir.trim_end_matches('/'));
+            tpm = Some(
+                tpm_tis::TpmTis::connect(&sock, TPM_TIS_GSI)
+                    .map_err(|e| VmmError::Load(format!("tpm: {e}")))?,
+            );
+            mmio_devs.push(acpi::MmioDev {
+                uid: 7,
+                addr: TPM_TIS_ADDR,
+                len: TPM_TIS_LEN,
+                gsi: TPM_TIS_GSI,
+            });
+            tracing::info!(sock = %sock, "TPM 2.0 TIS attached (swtpm backend)");
+        }
+        // Reserve slot 6 in the DSDT for a runtime hot-added block device (no device attached yet).
+        if config.hotplug {
+            mmio_devs.push(acpi::MmioDev {
+                uid: 6,
+                addr: VIRTIO_HOTPLUG_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: virtio_irq_base + 6,
+            });
+        }
+        let mut net: Option<VirtioNetMmio> = None;
+        if let Some(ncfg) = config.net.as_ref() {
+            let mut nd = VirtioNetMmio::new(net_gsi);
+            // MAC: from config if set, else derive deterministically from the tap name so two instances
+            // never share a MAC by accident (the fixed default would collide on a shared L2 segment).
+            let mac = if !ncfg.mac.is_empty() {
+                parse_mac(&ncfg.mac).unwrap_or_else(|| {
+                    tracing::warn!(mac = %ncfg.mac, "invalid MAC in config; deriving from tap name");
+                    derive_mac(&ncfg.tap)
+                })
+            } else {
+                derive_mac(&ncfg.tap)
+            };
+            nd.set_mac(mac);
+            tracing::info!(mac = %format_mac(&mac), tap = %ncfg.tap, "virtio-net MAC");
+            if ncfg.up {
+                // REAL TAP: open the host interface and start the RX reader thread. The reader pushes
+                // frames into an inbox and wakes the vCPU; the run loop drains it in drive_irq_lines.
+                match tap::Tap::open(&ncfg.tap) {
+                    Ok(t) => {
+                        tracing::info!(tap = %ncfg.tap, "virtio-net: attached real TAP backend");
+                        nd.attach_tap(t);
+                        let inbox = nd.rx_inbox.clone().unwrap();
+                        nd.tap.as_ref().unwrap().spawn_reader(inbox, wake_bsp);
+                    }
+                    Err(e) => {
+                        // LOUD, not silent: a guest that boots with an unopened tap has no network and
+                        // the reason must be in the log, not a hang later.
+                        tracing::warn!(tap = %ncfg.tap, err = %e, "virtio-net: could not open TAP; falling back to loopback (no connectivity)");
+                    }
+                }
+            }
+            net = Some(nd);
+            mmio_devs.push(acpi::MmioDev {
+                uid: 1,
+                addr: VIRTIO_NET_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: net_gsi,
+            });
+        }
+        tracing::info!(mmio = mmio_devs.len(), uids = ?mmio_devs.iter().map(|d| d.uid).collect::<Vec<_>>(), "create: mmio devices");
+    Ok(VdevBundle { blk, net, gpu_dev, input_kbd, input_tab, balloon, tpm, mmio_devs, pci_bridge })
 }
