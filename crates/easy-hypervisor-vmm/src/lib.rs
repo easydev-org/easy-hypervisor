@@ -105,7 +105,9 @@ pub mod control;
 pub mod envcfg;
     #[cfg(feature="kvm")]
 pub mod mmio_map;
+    #[cfg(feature="kvm")]
 pub mod mmio_device;
+    #[cfg(feature="kvm")]
 pub mod pio_map;
 // Re-export the control plane so existing `crate::request_stop`, `crate::SHUTDOWN`, ... keep working.
 #[cfg(feature="kvm")]
@@ -162,10 +164,16 @@ pub mod virtio_gpu;
 pub mod virtio_input;
     #[cfg(feature="kvm")]
 pub mod virtio_net;
-pub mod virtio_ring;// ring + desc walker
+pub mod virtio_ring; // ring + desc walker (core+alloc, used by BOTH KVM and easyos)
+#[cfg(feature="kvm")]
 pub mod virtio_mmio;
-pub mod virtio_dev;
-pub mod virtio_pci_common; // unified virtio-mmio device trait + registry
+#[cfg(feature="kvm")]
+pub mod virtio_dev; // unified virtio-mmio device trait + registry (std-only)
+#[cfg(feature="kvm")]
+pub mod virtio_pci_common; // shared virtio-pci transport codec (std-only)
+pub mod dispatch;
+pub mod policy;
+pub mod virtio_blk_dev;
 
 
 #[cfg(feature="kvm")]
