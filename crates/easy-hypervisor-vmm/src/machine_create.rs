@@ -304,37 +304,8 @@ impl MicroVm {
                 gsi: blk_gsi,
             });
         }
-        // = PCI host bridge (q35 prerequisite) ============================================
-        // Enabled by `machine.pci`. Exposes a modern virtio-pci-blk on bus 0, dev 2, fn 0, so a guest's
-        // PCI core enumerates a real function over legacy 0xCF8/0xCFC.
-        let mut pci_bridge: Option<pci::PciBridge> = None;
-        if config.pci {
-            let mut br = pci::PciBridge::new();
-            if let Some(d) = config.disks.first() {
-                tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
-                let file = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
-                    .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
-                let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
-                    .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
-                br.add(0, 2, 0, Box::new(dev));
-            }
-            if config.ahci {
-                br.add(0, 3, 0, Box::new(ahci::Ahci::new(16)));
-            }
-            if config.nvme {
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open("/disks/nvme.raw")
-                    .map_err(|e| {
-                        VmmError::Load(format!("open /disks/nvme.raw (set by machine.nvme): {e}"))
-                    })?;
-                let dev =
-                    nvme::Nvme::new(file, PCI_NVME_GSI).map_err(|e| VmmError::Load(format!("nvme: {e}")))?;
-                br.add(0, 4, 0, Box::new(dev));
-            }
-            pci_bridge = Some(br);
-        }
+        // = PCI host bridge (q35 prerequisite) — one named step; see build_pci_bridge(). =====
+        let pci_bridge: Option<pci::PciBridge> = build_pci_bridge(config)?;
         // virtio-net over a second virtio-mmio transport, if the config asks for a NIC.
         let mut gpu_dev: Option<VirtioGpuMmio> = None;
         if config.display.is_some() {
@@ -956,4 +927,35 @@ impl MicroVm {
         vcpu.set_regs(&regs)?;
         Ok(())
     }
+}
+
+/// Assemble the q35 PCI host bridge from `config` (machine.pci): a modern virtio-pci-blk on 0:2.0, plus
+/// optional AHCI (0:3.0) and NVMe (0:4.0). Returns `None` when `machine.pci` is off. Extracted from
+/// `create` so the constructor reads as named steps.
+fn build_pci_bridge(config: &MachineConfig) -> Result<Option<pci::PciBridge>, VmmError> {
+    if !config.pci {
+        return Ok(None);
+    }
+    let mut br = pci::PciBridge::new();
+    if let Some(d) = config.disks.first() {
+        tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
+        let file = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
+            .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
+        let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
+            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
+        br.add(0, 2, 0, Box::new(dev));
+    }
+    if config.ahci {
+        br.add(0, 3, 0, Box::new(ahci::Ahci::new(16)));
+    }
+    if config.nvme {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/disks/nvme.raw")
+            .map_err(|e| VmmError::Load(format!("open /disks/nvme.raw (set by machine.nvme): {e}")))?;
+        let dev = nvme::Nvme::new(file, PCI_NVME_GSI).map_err(|e| VmmError::Load(format!("nvme: {e}")))?;
+        br.add(0, 4, 0, Box::new(dev));
+    }
+    Ok(Some(br))
 }
