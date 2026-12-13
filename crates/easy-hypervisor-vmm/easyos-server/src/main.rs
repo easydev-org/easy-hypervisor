@@ -236,7 +236,24 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     let mut timer_ready = false;
     let mut last_host_tick: u64 = 0;
     const LAPIC_BUS_HZ: u64 = 100_000_000;
-    const HOST_TSC_HZ: u64 = 2_900_000_000;
+    // Real host TSC frequency from CPUID at run start (leaf 0x16 base MHz, else leaf 0x15 ratio),
+    // falling back to 2.9 GHz. Hardcoding a wrong value mis-scales the LAPIC timer model and the tick
+    // throttle so guest time races ahead of wall-clock (measured ~7x off with a 2.9 GHz constant on a
+    // 2.3 GHz host).
+    let HOST_TSC_HZ: u64 = unsafe {
+        let mut a=0u32; let mut bx=0u32; let mut cx=0u32; let mut dx=0u32;
+        core::arch::asm!("mov {t}, rbx", "cpuid", "mov {o:e}, ebx", "mov rbx, {t}",
+            t = out(reg) _, o = out(reg) bx, inout("eax") 0x16u32 => a, inout("ecx") 0u32 => cx, out("edx") dx);
+        let base_mhz = (a & 0xffff) as u64;
+        if base_mhz > 0 {
+            base_mhz * 1_000_000
+        } else {
+            let mut a2=0u32; let mut b2=0u32; let mut c2=0u32; let mut d2=0u32;
+            core::arch::asm!("mov {t}, rbx", "cpuid", "mov {o:e}, ebx", "mov rbx, {t}",
+                t = out(reg) _, o = out(reg) b2, inout("eax") 0x15u32 => a2, inout("ecx") 0u32 => c2, out("edx") d2);
+            if a2 != 0 && b2 != 0 { (c2 as u64).saturating_mul(b2 as u64) / a2 as u64 } else { 2_900_000_000 }
+        }
+    };
     // kvmclock GPA (set by the guest via MSR_KVM_SYSTEM_TIME_NEW); we fill it periodically.
     let mut kvmclock_gpa: u64 = 0;
     let mut kvmclock_on = false;
@@ -740,7 +757,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 // keeps running to complete deferred config (NetBSD ld0 config_interrupts). Unthrottled
                 // per-HLT ticking raced guest time ~70x; no ticking at all left it idle forever.
                 let nowt = read_tsc();
-                if nowt.wrapping_sub(lapic_last_tick) >= HOST_TSC_HZ / 1000 {
+                if nowt.wrapping_sub(lapic_last_tick) >= HOST_TSC_HZ / 100 {
                     lapic_last_tick = nowt;
                     want_tick = true;
                 }
