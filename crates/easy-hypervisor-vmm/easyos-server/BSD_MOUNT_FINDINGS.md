@@ -228,3 +228,22 @@ negotiation / STATUS DRIVER_OK sequencing vs our device model). Not a CONFIG/cap
 FreeBSD: unchanged from prior — mounts UFS root + runs /sbin/init; blocks on console tty
 (byte-sink COM1 is not a full tty; needs devfs+uart-as-tty). COM1 RX injection added
 (d69d16f) so a scripted console feed is possible once init reaches a getty/shell.
+
+### NetBSD deeper trace (this turn)
+Instrumented virtio-mmio MMIO. Findings:
+- A good NetBSD run fully probes the device: reads MAGIC(0x0)=0x74726976 (=correct; earlier
+  "0x6976" was low-16 log truncation), VERSION(0x4)=2, DEVICE_ID(0x8)=2(block),
+  DEVICE_FEATURES(0x10)=0x246, QUEUE_NUM_MAX(0x34)=256, and the whole block config
+  (size_max/seg_max/blk_size/CAPACITY=131072 — capacity is correct). STATUS is read back as
+  0xb = ACK(1)|DRIVER(2)|FEATURES_OK(8) — **DRIVER_OK(4) is never set**.
+- Yet it issues 0 block requests (used ring never advances), so `ld0` never gets a disk and
+  root mount fails with `boot device: <unknown>` / `unknown device major 0xffff…` (NODEV).
+- Some boots only do 3 MMIO reads (MAGIC/VERSION/DEVICE_ID) then stop — boot-path dependent.
+
+Conclusion: STATUS stalls at FEATURES_OK (never DRIVER_OK) and no queue is ever exercised.
+DRIVER_OK is set by NetBSD only after `virtio_setup_virtqueue` succeeds (writing QUEUE_NUM and
+the DESC/AVAIL/USED addresses 0x80..0xa4). So the remaining gap is the **queue-setup path** —
+either an MMIO write instruction-form our `service_mmio` decodes into a dropped write, or a
+feature the driver requires before it will bring the queue live. Needs a clean (un-interleaved)
+NetBSD serial capture + NetBSD viommio source to pin the exact stalled register write. This is
+guest-driver-level; the device model serves read/config correctly (capacity/features all right).
