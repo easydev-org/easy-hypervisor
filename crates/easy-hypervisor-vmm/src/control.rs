@@ -1,0 +1,197 @@
+//! Process-wide VM control: stop/pause/resume/wake signalling and signal-handler installation.
+//!
+//! These are the "control plane" of a running VM. They intentionally live behind process-global
+//! statics (single-VM-per-process model): a supervisor or the daemon's control API flips a flag and
+//! kicks the BSP vCPU out of `KVM_RUN` (SIGUSR1) so the run loop notices promptly. `lib.rs` re-exports
+//! everything here (`pub use control::*`) so existing callers (`crate::request_stop`, ...) are
+//! unchanged — this module is a pure move, not a behaviour change.
+//!
+//! Split out of `lib.rs` so the god-module stops carrying the control plane inline. When/if the VMM
+//! grows multi-VM support, this state moves into a per-VM handle; until then it stays process-global.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+
+// ---- shared signalling state ----------------------------------------------------------------
+
+/// The BSP vCPU's pthread id (set by the run loop from its own `pthread_self()`). `0` = not yet running.
+/// Control functions below signal it to leave `KVM_RUN`.
+pub(crate) static BSP_TID: AtomicU64 = AtomicU64::new(0);
+/// Whether KVM_CAP_TSC_DEADLINE_TIMER is usable (set once at VM creation).
+pub(crate) static TSC_DEADLINE_OK: AtomicBool = AtomicBool::new(false);
+/// The guest's current LAPIC-timer vector (from LAPIC reg 0x320), published by the run loop for the
+/// host timer thread to inject. 0 = not yet programmed.
+pub(crate) static BSP_TIMER_VEC: AtomicU8 = AtomicU8::new(0);
+/// vCPU thread ids for the stall watchdog (diagnostic).
+pub(crate) static AP_TIDS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+/// Set by the BSP just before it first enters the guest (KVM_RUN). AP threads wait for it so they do
+/// not hammer KVM_RUN during the BSP's guest setup, which was one source of an early-boot race.
+pub(crate) static BSP_ENTERED_GUEST: AtomicBool = AtomicBool::new(false);
+
+/// Set by the SIGTERM/SIGINT handler. The run loop checks it each iteration and exits cleanly so the
+/// MicroVm's destructors run (fds close, the disk overlay flushes) — this is what lets an external
+/// supervisor stop a VM without a dirty overlay or a half-serviced virtio queue.
+pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+/// Set by `request_vm_stop()`: stops the CURRENT VM only, WITHOUT marking the whole process as shutting
+/// down. The daemon uses this for its `stop` command (tear down the guest, keep serving); SIGTERM uses
+/// `SHUTDOWN` instead, which also ends `easy-hypervisor serve`'s loop.
+pub static VM_STOP: AtomicBool = AtomicBool::new(false);
+/// Set by `pause_vm()`; the run loop stops entering KVM_RUN and spin-holds (sleeping) until cleared.
+/// Snapshot, and the daemon's pause, use this: the vCPU must be OUTSIDE KVM_RUN so its full state can be
+/// read/restored consistently.
+pub static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// A pending hotplug request, serviced by the run loop (which holds `&mut MicroVm`). `Some(path)` = add,
+/// `Some("")` = remove. The daemon sets it; the loop applies it in `drive_irq_lines` and clears it.
+pub static HOTPLUG_REQ: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Event-driven wake: an eventfd that any producer thread (VNC input, tap RX, serial RX) writes to.
+/// A single epoll thread waits on it (blocking, no polling sleep) and kicks the BSP out of KVM_RUN so
+/// the run loop drains the queues. This replaces the old `sleep(5ms)` watcher loops.
+pub static WAKE_FD: std::sync::OnceLock<std::os::unix::io::RawFd> = std::sync::OnceLock::new();
+
+// ---- accessors used elsewhere in the crate -------------------------------------------------
+
+// ---- wake / hotplug ------------------------------------------------------------------------
+
+/// Notify the VMM that an input/net/serial event is pending. Cheap: one 8-byte write to the eventfd.
+pub fn notify_wake() {
+    if let Some(&fd) = WAKE_FD.get() {
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: fd is a valid eventfd owned by the process; write of 8 bytes is the eventfd protocol.
+        unsafe {
+            libc::write(fd, one.as_ptr() as *const _, 8);
+        }
+    }
+}
+
+/// Dispatch to notify_wake (used by the input queue from VNC etc.).
+pub fn wake() {
+    notify_wake();
+}
+
+/// Ask the run loop to hot-add a disk at the spare slot (empty path = hot-remove).
+pub fn request_hotplug(path: &str) {
+    *HOTPLUG_REQ.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
+}
+
+/// Wake the BSP vCPU out of KVM_RUN (so the run loop re-enters and drains device queues). Used by the
+/// tap reader thread and the input watcher. A no-op before the run loop has published its thread id.
+pub(crate) fn wake_bsp() {
+    // Route through the event-driven wake (tap reader uses this): the epoll thread kicks the BSP.
+    notify_wake();
+}
+
+// ---- signals -------------------------------------------------------------------------------
+
+/// A no-op SIGUSR1 handler. Installed by the run loop so the `pthread_kill(SIGUSR1)` wakes used to kick
+/// the vCPU out of `KVM_RUN` do not take the default action (terminate); the signal's only job is to
+/// interrupt `KVM_RUN` (EINTR).
+#[cfg(unix)]
+pub(crate) extern "C" fn sigusr1_noop(_sig: libc::c_int) {}
+
+/// SIGTERM/SIGINT handler: mark shutdown and kick the BSP out of KVM_RUN (same SIGUSR1 wake the
+/// input watcher uses) so a HLT-parked vCPU notices promptly. Async-signal-safe: only an atomic store
+/// and pthread_kill.
+#[cfg(unix)]
+extern "C" fn sigterm_handler(_sig: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    let t = BSP_TID.load(Ordering::Relaxed);
+    if t != 0 {
+        // SAFETY: `t` is a pthread_t the run loop stored from its own pthread_self(); pthread_kill only
+        // sends a signal to that thread and takes no user pointer.
+        unsafe {
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+        }
+    }
+}
+
+// ---- control API ---------------------------------------------------------------------------
+
+/// Kick the BSP out of KVM_RUN with a direct SIGUSR1 so it re-enters the run loop (reaps devices,
+/// injects pending IRQs). Unlike the shared wake eventfd (which coalesces and whose reactor thread can
+/// miss the edge), this is a per-call signal to the BSP thread: the worker's virtio-blk completion path
+/// uses it so a HLT-parked vCPU is woken for EVERY completion, not just when the coalesced eventfd
+/// happens to fire. No-op before the run loop records its tid.
+pub fn kick_bsp() {
+    let t = BSP_TID.load(Ordering::Relaxed);
+    if t != 0 {
+        // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
+        unsafe {
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+        }
+    }
+}
+
+/// Ask a running `MicroVm::run()` to stop cleanly (same flag SIGTERM sets). Used by the daemon's
+/// `stop` command. The run loop returns Ok and destructors flush the overlay.
+pub fn request_stop() {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    let t = BSP_TID.load(Ordering::Relaxed);
+    if t != 0 {
+        // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
+        unsafe {
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+        }
+    }
+}
+
+/// Ask the running VM to stop WITHOUT stopping the daemon process. Used by the daemon `stop` command:
+/// the current guest is torn down (destructors flush the overlay) but `easy-hypervisor serve` keeps accepting
+/// requests, so the slot returns to `not_started` and a later `launch` can start a new guest.
+pub fn request_vm_stop() {
+    VM_STOP.store(true, Ordering::SeqCst);
+    let t = BSP_TID.load(Ordering::Relaxed);
+    if t != 0 {
+        // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
+        unsafe {
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+        }
+    }
+}
+
+/// Pause the running VM: the run loop stops re-entering KVM_RUN and holds until `resume_vm()`. The
+/// vCPU is kicked out of KVM_RUN (SIGUSR1) so the pause takes effect promptly. Used by snapshot and the
+/// daemon's pause; the caller should poll `is_paused()` (or sleep briefly) before reading vCPU state.
+pub fn pause_vm() {
+    PAUSED.store(true, Ordering::SeqCst);
+    let t = BSP_TID.load(Ordering::Relaxed);
+    if t != 0 {
+        // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
+        unsafe {
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+        }
+    }
+}
+
+/// Resume after `pause_vm()`.
+pub fn resume_vm() {
+    PAUSED.store(false, Ordering::SeqCst);
+}
+
+/// Whether the VM is currently paused (the run loop is holding outside KVM_RUN).
+pub fn is_paused() -> bool {
+    PAUSED.load(Ordering::SeqCst)
+}
+
+/// Whether a SIGTERM/SIGINT has requested shutdown (used by the daemon's serve loop).
+pub fn is_shutdown() -> bool {
+    SHUTDOWN.load(Ordering::SeqCst)
+}
+
+/// Install the SIGTERM/SIGINT handler early (before VM creation), so a supervisor's stop request during
+/// setup is not the default terminate action but sets `SHUTDOWN`: the run loop then sees it and returns
+/// Ok, letting destructors flush the overlay and close fds. Safe to call more than once.
+pub fn install_signal_handlers() {
+    SHUTDOWN.store(false, Ordering::SeqCst);
+    PAUSED.store(false, Ordering::SeqCst);
+    // SAFETY: `sa` is a zeroed, fully-initialized sigaction for SIGTERM/SIGINT; sigaction reads it for
+    // the duration of the call only. The handler is async-signal-safe (atomic store + pthread_kill).
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = sigterm_handler as usize;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
