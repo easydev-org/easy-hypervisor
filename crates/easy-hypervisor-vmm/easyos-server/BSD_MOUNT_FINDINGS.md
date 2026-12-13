@@ -96,6 +96,30 @@ GET_ID).
 
 ## Next steps (need FreeBSD-internal tracing)
 
+ROOT CAUSE (latest, most precise): **external-interrupt injection via VM-entry
+(VMCS 0x4016) is written at a valid IF=1 interrupt-window exit, but the guest never
+takes the interrupt — RIP stays at the idle `hlt;pop;ret` (0x8091b8ef) for 20+
+injections with IF=1.** So FreeBSD's `vtblk_vq_intr` (and likely its whole interrupt
+subsystem) never runs; only time advances (via kvmclock reads, not real IRQs).
+
+Why injection is dropped under nested VMX: the guest's LAPIC page (0xFEE00000) is
+**EPT-mapped to our scratch** (`EptScratch::LAPIC`), so FreeBSD's TPR/LVT/EOI writes go
+to OUR memory, while the **real, nested LAPIC** on the physical CPU (which actually
+gates VM-entry interrupt injection via its IRR/PPR/TPR state) is separate. Injecting
+vector 0x30 via 0x4016 does not raise the real LAPIC's IRR, so delivery is dropped (TPR/
+priority or no pending IRR on the real APIC).
+
+To actually fix BSD mounts, implement proper LAPIC interrupt virtualization:
+  - Model the LAPIC IRR/ISR/TPR in our scratch; when a device completion occurs, set
+    IRR[vec]; then inject via 0x4016 ONLY when our-modeled TPR/PPR allows it, and also
+    keep the guest-visible ISR bit set until it writes EOI to our LAPIC page.
+  - OR switch to APICv / a model where the real LAPIC delivers (e.g. signal the IRQ
+    through KVM's LAPIC via a mechanism the nested layer honors).
+  - Verify the real LAPIC TPR is 0 (not masking) for the injected vector.
+
+## Earlier findings (context)
+
+
 LATEST (with the stride fix in place): the virtio device is provably fully correct —
 FreeBSD's GET_ID (type 8) and its last-sector disklabel READ both complete
 (`next_used == 2`), and the guest then idles at `hlt` (RIP 0x8091b8e3 = `sched_ule_idletd`/
