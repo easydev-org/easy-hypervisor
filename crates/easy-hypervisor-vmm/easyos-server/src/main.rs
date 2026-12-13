@@ -227,6 +227,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     let mut lapic_init_seen: u32 = 0;
     let mut lapic_base_tsc: u64 = 0;
     let mut lapic_fired: u32 = 0;
+    let mut lapic_last_tick: u64 = 0;
     let mut tsc_deadline: u64 = 0;
     let mut want_tick = false;
     let mut iw_on = false;
@@ -311,15 +312,29 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     let vec = (lvt & 0xff) as u64;
                     let guest_if = (sys.vmread(slot, 0x6820) & (1 << 9)) != 0;
                     let idt_ok = sys.vmread(slot, 0x6818) != 0;
+                    // For a one-shot timer the guest re-arms with the same init each tick, so
+                    // (periods != lapic_fired) never re-fires. Gate one-shot on "this armed period has
+                    // elapsed" (elapsed >= initv) and reset the phase on each fire; periodic keeps the
+                    // (periods != lapic_fired) gate.
+                    let fire_gate = if periodic { (periods as u32) != lapic_fired } else { elapsed >= initv };
                     let should_fire = !masked && (svr & (1 << 8)) != 0 && guest_if && idt_ok
-                        && vec >= 0x20 && vec < 0xff && (periods as u32) != lapic_fired;
+                        && vec >= 0x20 && vec < 0xff && fire_gate;
                     if should_fire {
-                        // Request a tick; deliver it via interrupt-window exiting so the external
-                        // interrupt is injected only at an IF=1, non-blocking guest point (a raw
-                        // VM-entry 0x4016 external-interrupt injection is not reliably delivered while
-                        // the guest sits in cpu_idle_poll).
-                        want_tick = true;
+                        // Throttle LAPIC-driven ticks to at most ~1 kHz of REAL time so guest callout
+                        // /softclock timing tracks wall-clock (a per-HLT tick made it race ~70x).
+                        let now2 = read_tsc();
+                        if now2.wrapping_sub(lapic_last_tick) >= HOST_TSC_HZ / 500 {
+                            lapic_last_tick = now2;
+                            want_tick = true;
+                        }
                         lapic_fired = periods as u32;
+                        if !periodic {
+                            // One-shot: NetBSD re-arms LVT/init with the SAME value each tick, so the
+                            // (periods != lapic_fired) gate would never fire again. Reset the phase so
+                            // the next armed period counts from scratch and fires.
+                            lapic_base_tsc = read_tsc();
+                            lapic_fired = 0;
+                        }
                     }
                 }
             }
@@ -717,10 +732,18 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // via VM-entry external-interrupt so the timer ISR runs and the kernel keeps progressing.
             if kind == GuestKind::Pvh {
                 // Delivery of a pending interrupt at the HLT exit fails VM-entry (invalid guest state:
-                // interrupt pending but IF=0 from the preceding `sti; hlt` shadow). Instead advance RIP
-                // past the HLT (hlt is 1 byte) and request a tick; the interrupt-window path (reason 7)
-                // then injects the LAPIC timer vector at the next IF=1 point, which is valid.
-                want_tick = true;
+                // interrupt pending but IF=0 from the preceding `sti; hlt` shadow). Advance RIP past the
+                // HLT (1 byte). Do NOT request a tick here: NetBSD idles (sti;hlt) continuously and an
+                // unconditional per-HLT tick made guest time race ~70x (every idle poll counted as a
+                // timer tick). The LAPIC timer model above delivers the real, wall-clock-throttled tick.
+                // Wake the idle CPU at ~1 kHz of REAL time (throttled) so guest callout/softclock
+                // keeps running to complete deferred config (NetBSD ld0 config_interrupts). Unthrottled
+                // per-HLT ticking raced guest time ~70x; no ticking at all left it idle forever.
+                let nowt = read_tsc();
+                if nowt.wrapping_sub(lapic_last_tick) >= HOST_TSC_HZ / 1000 {
+                    lapic_last_tick = nowt;
+                    want_tick = true;
+                }
                 vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
                 n += 1;
                 if n >= 400_000_000 { break; }
