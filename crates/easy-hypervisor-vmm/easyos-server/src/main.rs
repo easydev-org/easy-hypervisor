@@ -920,8 +920,13 @@ fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
                 }
             }
         } else {
-            // version(1) -> 0x00170011 (24 pins), everything else 0.
-            let v: u32 = if sel == 1 { 0x0017_0011 } else { 0 };
+            // Minimal IOAPIC register file reads. IOAPIC ID (sel 0) must match the MP-table ioapic id (2)
+            // or a guest may reject the IOAPIC; version (sel 1) = 0x00170011 (24 pins). RTEs read back 0.
+            let v: u32 = match sel {
+                0 => 2u32 << 24,        // IOAPIC ID = 2 (bits 27:24), matches the MP table entry
+                1 => 0x0017_0011,       // version 0x17, max redir 0x17 (24 pins)
+                _ => 0,
+            };
             c.set_gpr(reg_field, v as u64);
         }
     }
