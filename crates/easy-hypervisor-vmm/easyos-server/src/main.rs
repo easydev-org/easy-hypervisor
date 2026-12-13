@@ -49,6 +49,13 @@ unsafe impl core::alloc::GlobalAlloc for Bump {
 static ALLOC: Bump = Bump;
 
 /// `ExitCtx` over the vCPU's `Sys` + the mapped guest region + the virtio-blk device.
+/// Console RX injection: bytes fed to the guest's COM1 (RBR 0x3f8 / LSR 0x3fd) so a headless
+/// FreeBSD/NetBSD single-user shell can be driven to prove userspace execution. RX_IDX is the next
+/// byte to hand out; LSR reports DATA-READY while bytes remain so the guest's tty reads them.
+static mut RX_BUF: [u8; 512] = [0; 512];
+static mut RX_LEN: usize = 0;
+static mut RX_IDX: usize = 0;
+
 struct XCtx<'a> {
     sys: &'a mut dyn Sys,
     slot: u64,
@@ -117,9 +124,16 @@ impl ExitCtx for XCtx<'_> {
             return 0;
         }
         match port {
-            0x3fd => 0x60, // LSR: THRE | TEMT (transmit empty) -> write() succeeds immediately
+            0x3fd => { // LSR: THRE|TEMT always; add DATA-READY(bit0) while RX bytes remain.
+                let dr = unsafe { RX_IDX < RX_LEN };
+                if dr { 0x61 } else { 0x60 }
+            }
             0x3fa => 0x01, // IIR: no pending interrupt
-            0x3f8 => 0x00, // RBR: no received byte
+            0x3f8 => { // RBR: hand out the next injected byte, else 0.
+                unsafe {
+                    if RX_IDX < RX_LEN { let b = RX_BUF[RX_IDX]; RX_IDX += 1; b as u64 } else { 0 }
+                }
+            }
             0x3fe => 0xb0, // MSR: CTS|DSR|DCD|RI asserted
             _ => 0,
         }
@@ -1254,6 +1268,16 @@ pub extern "C" fn _start() -> ! {
 
     let mut vcpu2 = vcpu;
     let guest_kind = if pvh_mode { GuestKind::Pvh } else { GuestKind::Linux };
+    // Seed the COM1 RX buffer with a script so a headless BSD single-user shell is driven to
+    // prove userspace execution. Harmless for Linux (its init doesn't read the console as a script).
+    unsafe {
+        let script: &[u8] = if pvh_mode {
+            b"echo FREEBSD-SHELL-RUNNING\nuname -a\necho SHELL-EXEC-OK\n"
+        } else { b"" };
+        let n = script.len().min(RX_BUF.len());
+        RX_BUF[..n].copy_from_slice(&script[..n]);
+        RX_LEN = n; RX_IDX = 0;
+    }
     run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr, guest_kind);
 
     libeasyrt::console_write(b"[easyemu] guest loop ended\n");
