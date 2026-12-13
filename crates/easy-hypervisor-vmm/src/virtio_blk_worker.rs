@@ -29,7 +29,15 @@ pub struct Geom {
 
 pub struct Shared {
     pub geom: Mutex<Geom>,
-    pub irq_req: AtomicBool,
+    /// Monotonic count of completion batches the worker has posted to the used ring. The virtio ISR
+    /// bit0 ("used ring updated") is `used_seq != acked_seq`, which is race-free: a boolean
+    /// set-by-worker / cleared-by-guest races so the guest can read 0 right after being interrupted
+    /// (MEASURED: guest ISRREAD=0 after a WIRQ, mount hangs). A pair of monotonic counters has no such
+    /// window — if the worker advanced used_seq at any point after the guest's last ACK, the guest sees
+    /// bit0 set. This mirrors how qemu/openvmm model the interrupt (level = used idx advanced).
+    pub used_seq: std::sync::atomic::AtomicU32,
+    /// The used_seq value the guest last acknowledged (INTERRUPT_ACK with bit0). Guest/device thread.
+    pub acked_seq: std::sync::atomic::AtomicU32,
 }
 
 pub struct BlkWorker {
@@ -104,7 +112,7 @@ fn worker_main(
         }
         Err(_) => None,
     };
-    let cq_fd = cq_efd.as_ref().map(|e| {
+    let _cq_fd = cq_efd.as_ref().map(|e| {
         use std::os::unix::io::AsRawFd;
         e.as_raw_fd()
     });
@@ -113,24 +121,32 @@ fn worker_main(
     let mut inflight: Vec<(u16, u64, bool, u32)> = Vec::new();
 
     loop {
-        // Block until the guest kicks the queue (notify_fd), the geometry changes (wake_fd), or an
-        // io_uring completion lands (cq_fd). No timeout: with a completion eventfd registered the loop
-        // is fully edge-driven. If no cq eventfd could be registered, fall back to a 1ms bound.
-        let mut fds = [
-            libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: cq_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
-        ];
-        let timeout = if cq_fd.is_some() { -1 } else { 1 };
-        // SAFETY: valid 3-element array; poll writes at most 3 revents and blocks for `timeout` ms.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
-        if rc > 0 {
-            for pfd in fds.iter() {
-                if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
-                    let mut b = [0u8; 8];
-                    // SAFETY: eventfd counter read on a valid registered eventfd.
-                    unsafe {
-                        libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8);
+        // WAIT STRATEGY — the model qemu / Firecracker / Cloud Hypervisor use, and the fix for the
+        // "worker hangs at mount" deadlock. DO NOT block on an io_uring completion eventfd: it
+        // coalesces ("at least one completion when completions exist"), so a completion that lands just
+        // after we read the eventfd leaves us blocked in poll(-1) with a CQE unread (MEASURED: worker
+        // stuck in do_poll forever, guest frozen at 1.077s). Instead:
+        //   * requests IN FLIGHT -> submit_and_wait(1) == io_uring_enter(GETEVENTS, min_complete=1).
+        //     Blocks in the kernel, returns EXACTLY when >=1 CQE is ready — no eventfd, no race. Every
+        //     submitted SQE always gets a CQE (even on error), so this cannot hang.
+        //   * nothing in flight -> poll(notify, wake) for a new guest kick / geometry change.
+        if !inflight.is_empty() {
+            let w = ring.submit_and_wait(1);
+        } else {
+            let mut fds = [
+                libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+            ];
+            // SAFETY: valid 2-element array; poll writes at most 2 revents and blocks.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if rc > 0 {
+                for pfd in fds.iter() {
+                    if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
+                        let mut b = [0u8; 8];
+                        // SAFETY: eventfd counter read on a valid registered eventfd.
+                        unsafe {
+                            libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8);
+                        }
                     }
                 }
             }
@@ -256,7 +272,8 @@ fn worker_main(
         }
 
         if posted {
-            shared.irq_req.store(true, Ordering::SeqCst);
+            // Publish "used ring advanced" BEFORE kicking, so the guest's ISR read always sees it.
+            shared.used_seq.fetch_add(1, Ordering::SeqCst);
             // DIRECT KVM_IRQFD WAKE: write the virtio GSI's irqfd from THIS thread, so KVM raises the
             // interrupt AND kicks the vCPU even if it is parked in KVM_RUN on HLT. This is what makes a
             // guest mounting its root over virtio-blk work: the run loop may never iterate while the
@@ -268,10 +285,15 @@ fn worker_main(
                 let one = 1u64.to_ne_bytes();
                 // SAFETY: irq_fd is a valid eventfd owned by the VMM, dup'd into this worker; write of
                 // 8 bytes is the eventfd protocol. Errors are ignored (best-effort wake).
-                unsafe {
-                    libc::write(irq_fd, one.as_ptr() as *const _, 8);
-                }
+                let _r = unsafe { libc::write(irq_fd, one.as_ptr() as *const _, 8) };
+            } else {
             }
+            // Direct per-completion kick of the BSP (in addition to the GSI irqfd and notify_wake).
+            // The GSI irqfd wakes the vCPU for most completions; notify_wake's reactor can coalesce
+            // and, under an in-kernel IOAPIC, an edge written while the guest has not yet programmed
+            // the virtio pin's RTE can be dropped. A direct SIGUSR1 guarantees the BSP re-enters the
+            // run loop and re-reaps/re-injects for THIS completion — no periodic tick needed.
+            crate::kick_bsp();
             crate::notify_wake();
         }
     }

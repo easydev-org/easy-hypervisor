@@ -813,6 +813,21 @@ pub fn kvm_available() -> bool {
 /// Ok, letting destructors flush the overlay and close fds. Safe to call more than once.
 /// Ask a running `MicroVm::run()` to stop cleanly (same flag SIGTERM sets). Used by the daemon's
 /// `stop` command. The run loop returns Ok and destructors flush the overlay.
+/// Kick the BSP out of KVM_RUN with a direct SIGUSR1 so it re-enters the run loop (reaps devices,
+/// injects pending IRQs). Unlike the shared wake eventfd (which coalesces and whose reactor thread can
+/// miss the edge), this is a per-call signal to the BSP thread: the worker's virtio-blk completion path
+/// uses it so a HLT-parked vCPU is woken for EVERY completion, not just when the coalesced eventfd
+/// happens to fire. No-op before the run loop records its tid.
+pub fn kick_bsp() {
+    let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+    if t != 0 {
+        // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
+        unsafe {
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+        }
+    }
+}
+
 pub fn request_stop() {
     SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
     let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);

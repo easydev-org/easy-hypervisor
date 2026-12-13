@@ -203,8 +203,15 @@ impl VirtioBlkMmio {
         self.worker = Some(w);
     }
     pub fn take_worker_irq(&mut self) -> bool {
+        // Report an unacked completion (used_seq != acked_seq). Do NOT clear it here: the guest clears
+        // by ACKing (INTERRUPT_ACK advances acked_seq). The worker also writes the GSI irqfd directly
+        // on completion; this run-loop path is only the running-vCPU bookkeeping and is deduped by the
+        // level latch in inject_irq.
         let pending = match self.worker.as_ref() {
-            Some(w) => w.shared.irq_req.swap(false, std::sync::atomic::Ordering::SeqCst),
+            Some(w) => {
+                w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
+                    != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
+            }
             None => false,
         };
         if pending { self.interrupt_status |= 1; }
@@ -226,17 +233,19 @@ impl VirtioBlkMmio {
             VENDOR_ID => VENDOR,
             QUEUE_NUM_MAX => QUEUE_MAX,
             INTERRUPT_STATUS => {
-                // Bit0 = "used ring updated". The dedicated I/O worker posts completions and sets
-                // shared.irq_req from its own thread; the run loop's take_worker_irq() only folds that
-                // into self.interrupt_status when it iterates — which it does NOT while the guest is
-                // HLT-ed. Report the worker's pending flag directly so the guest's ISR sees the
-                // completion it was just interrupted for.
-                let worker_pending = self
+                // Bit0 = "used ring updated": set iff the worker has posted a completion the guest has
+                // not yet acknowledged. A monotonic (used_seq vs acked_seq) comparison is race-free;
+                // a boolean the worker sets and the guest clears races (guest reads 0 right after the
+                // kick). See Shared::used_seq.
+                let pending = self
                     .worker
                     .as_ref()
-                    .map(|w| w.shared.irq_req.load(std::sync::atomic::Ordering::SeqCst))
+                    .map(|w| {
+                        w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
+                            != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
+                    })
                     .unwrap_or(false);
-                self.interrupt_status | if worker_pending { 1 } else { 0 }
+                self.interrupt_status | if pending { 1 } else { 0 }
             }
             STATUS => self.status,
             CONFIG_GENERATION => self.config_generation,
@@ -305,11 +314,12 @@ impl VirtioBlkMmio {
                 return true;
             }
             INTERRUPT_ACK => {
-                // Clear the worker's completion flag too: the guest just acknowledged bit0 (used-ring
-                // updated), so the edge that shared.irq_req represents has been consumed.
+                // Acknowledge bit0 by advancing acked_seq to the worker's current used_seq: this closes
+                // the completion the guest just serviced, without a separate clear that could race.
                 if val & 1 != 0 {
                     if let Some(w) = self.worker.as_ref() {
-                        w.shared.irq_req.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let cur = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
+                        w.shared.acked_seq.store(cur, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
                 self.interrupt_status &= !val;

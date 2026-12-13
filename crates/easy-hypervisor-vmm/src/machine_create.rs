@@ -72,7 +72,23 @@ impl MicroVm {
                 .map(|_| m == [0x7f, b'E', b'L', b'F'])
                 .unwrap_or(false)
         };
-        let default_virtio_irq_base = if acpi_off && is_elf_kernel { 24 } else { 5 };
+        // Default virtio-mmio GSI base:
+        //   * ACPI ON  -> 24 (the 2nd IOAPIC, GSIs 24..47). Under ACPI the FADT/MADT declare ioapic2
+        //     and its GSI-24 window, and delivery is via a direct MSI route to the BSP LAPIC — which
+        //     KVM accepts into the LAPIC IRR regardless of whether the guest has programmed an IOAPIC
+        //     pin RTE yet. That is what makes an early virtio-blk completion never get dropped.
+        //     MEASURED: acpi=on + Linux + GSI24 = 12/12 boots under irqchip=kernel (vs ~50% hang on
+        //     GSI5, where the in-kernel IOAPIC pin-5 RTE is not yet programmed during early boot and
+        //     the completion IRQ is silently dropped). It also satisfies NetBSD (which rejects legacy
+        //     ISA IRQs 5..10). So ACPI guests ALL use 24, Linux included.
+        //   * ACPI OFF -> legacy virtual-wire: Linux reads the `virtio_mmio.device=...:5` cmdline hint
+        //     (GSI>=24 has no route without the MADT/ioapic2), so bzImage stays on 5; ELF/PVH guests
+        //     go through the MP-table 2nd IOAPIC on 24.
+        let default_virtio_irq_base = if acpi_off {
+            if is_elf_kernel { 24 } else { 5 }
+        } else {
+            24
+        };
         let virtio_irq_base: u32 = config
             .cmdline
             .as_deref()

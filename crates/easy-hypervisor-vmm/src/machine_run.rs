@@ -439,7 +439,8 @@ impl MicroVm {
                 use vmm_sys_util::eventfd::EventFd;
                 let shared = std::sync::Arc::new(crate::virtio_blk_worker::Shared {
                     geom: std::sync::Mutex::new(Default::default()),
-                    irq_req: std::sync::atomic::AtomicBool::new(false),
+                    used_seq: std::sync::atomic::AtomicU32::new(0),
+                    acked_seq: std::sync::atomic::AtomicU32::new(0),
                 });
                 if let Ok(notify) = EventFd::new(libc::EFD_NONBLOCK) {
                     let addr = VIRTIO_MMIO_ADDR + 0x50;
@@ -459,7 +460,6 @@ impl MicroVm {
                         match crate::virtio_blk_worker::spawn(self.memory.clone(), fd_buf, fd_dir, notify.as_raw_fd(), shared.clone(), irq_fd) {
                             Ok(w) => {
                                 if let Some(b) = d.blk.as_mut() { b.install_worker(w); }
-                                tracing::info!(addr = format!("{:#x}", addr), gsi = self.virtio_irq_base, irq_fd, "virtio-blk worker active");
                                 std::mem::forget(notify);
                             }
                             Err(e) => tracing::warn!(err = %e, "blk worker spawn failed"),
