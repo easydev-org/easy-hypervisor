@@ -228,6 +228,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     let mut lapic_base_tsc: u64 = 0;
     let mut lapic_fired: u32 = 0;
     let mut lapic_last_tick: u64 = 0;
+    let mut hlt_last_tick: u64 = 0;
     let mut tsc_deadline: u64 = 0;
     let mut want_tick = false;
     let mut iw_on = false;
@@ -264,6 +265,11 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         ((hi as u64) << 32) | lo as u64
     };
     loop {
+        // VMX auto-clears the interrupt-window-exiting control on every VM-exit, so our cached flag
+        // must be reset at the top of each iteration (before the enable block) or we stop re-arming it
+        // and an idle (sti;hlt) guest never receives another tick. reason-7 sets it back to false after
+        // consuming the pending interrupt; other exits fall through here with it cleared.
+        iw_on = false;
         // --- LAPIC timer + long-mode handling (PVH), before each entry ---
         {
             let sys = vcpu.sys_mut();
@@ -757,8 +763,12 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 // keeps running to complete deferred config (NetBSD ld0 config_interrupts). Unthrottled
                 // per-HLT ticking raced guest time ~70x; no ticking at all left it idle forever.
                 let nowt = read_tsc();
-                if nowt.wrapping_sub(lapic_last_tick) >= HOST_TSC_HZ / 100 {
-                    lapic_last_tick = nowt;
+                // Wake the idle CPU at ~100 Hz (NetBSD hardclock rate). Advance RIP past the HLT; the
+                // interrupt-window path (reason 7) delivers the timer vector at the next IF=1 point. A
+                // direct VM-entry 0x4016 injection at the HLT exit fails VM-entry (invalid guest state,
+                // reason 33) under nested VMX, so we rely on interrupt-window exiting.
+                if nowt.wrapping_sub(hlt_last_tick) >= HOST_TSC_HZ / 100 {
+                    hlt_last_tick = nowt;
                     want_tick = true;
                 }
                 vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));

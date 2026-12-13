@@ -95,6 +95,8 @@ impl VirtioBlkMmio {
     }
     /// (next_avail, next_used) ring cursors — diagnostics only.
     pub fn indices(&self) -> (u16, u16) { self.ring.indices() }
+    /// (avail_gpa, used_gpa, desc_gpa) — diagnostics.
+    pub fn ring_addrs(&self) -> (u64, u64, u64) { (self.avail, self.used, self.desc) }
 
     /// Guest MMIO read at `offset` (little-endian `data.len()` bytes).
     pub fn read(&self, offset: u64, data: &mut [u8]) {
