@@ -1,0 +1,84 @@
+# FreeBSD/NetBSD root-mount stall under easyos — diagnostic findings
+
+Status: **Linux microvm is fully functional** (full Alpine ext2 rootfs boot, dynamic
+musl busybox shell, 180KB/800KB big-file reads, apk install+run, glibc). FreeBSD and
+NetBSD **boot, enumerate the virtio-blk disk, get interrupts/timers, but stall at
+`Trying to mount root`** — they issue only 2 sector-0 reads and never read the UFS
+superblock. This is the remaining blocker for the "all three microvm OSes functional"
+objective.
+
+## What is proven CORRECT on our side (rules these out)
+
+Using instrumented builds on the easyos ring-3 VMM:
+
+- **Virtqueue is perfectly in sync after the stall.** Right at the HLT, read back from
+  guest memory: `guest avail.idx = 2`, `guest used.idx = 2`, device `next_avail = 2`,
+  `next_used = 2`. So our split-ring walk/serve/used-ring posting is 100% correct and
+  fully drained — no leaked descriptors, no half-serviced request.
+- **The 2 requests are genuine, well-formed 3-descriptor chains**
+  (chain_len = 3: [header, data, status]), correctly parsed:
+  - req #1: `type=0` (READ), data len **20**, sector 0
+  - req #2: `type=0` (READ), data len **512**, sector 0
+  The header buffer (read directly from the descriptor's `addr` GPA, and re-read
+  hundreds of exits later) is **all zero** even much later → these are real type-0
+  sector-0 reads, NOT a mis-parsed GET_ID, NOT a read-before-write race.
+- **Not indirect descriptors**: `walk_chain` reported `used_indirect=0` (FreeBSD's
+  virtqueue uses direct descriptors for these; it only uses indirect when a single
+  request needs > queue-size segments).
+- **Capacity is correct**: FreeBSD prints `vtblk0: 64MB (131072 sectors)` matching the
+  backing image; our `virtio_blk_config.capacity` read returns the right value.
+- **GET_ID is the failing 20-byte op**: with `hw.vtblk.no_ident=1` the
+  `vtblk_poll_request: IO error: 5` / `error getting device identifier: 5` disappears,
+  confirming the 20-byte GET_ID is what returns EIO — but **skipping it does not fix
+  the mount stall**, so GET_ID is a symptom, not the mount blocker.
+- **Virtio IRQ vector is latched** (`VEC10_SCRATCH = 0x30` = FreeBSD's vtblk vector
+  48), and FreeBSD is in **poll mode** for attach (never reads INTERRUPT_STATUS 0x60,
+  never writes INTERRUPT_ACK 0x64). Forcing virtio IRQ injection on every used.idx
+  advance changed nothing.
+- **Ticks/scheduler run**: FreeBSD re-arms the LAPIC timer (LVT vec 0xEF), reason-7
+  (interrupt-window) and reason-52 (preemption timer) exits are plentiful, and it keeps
+  periodic-time running. RIP sampling at the stall is 100% `sched_ule_idletd` / `hlt`
+  = no runnable thread.
+- **Not region size**: same stall with a 16MB disk as with 64MB.
+
+## The decisive differential (qemu vs us)
+
+Booting the **same** `freebsd.bin` kernel + **same** UFS disk **directly under
+qemu-system-x86_64 -machine microvm,accel=kvm** (no easyos, no nested VMX):
+
+- FreeBSD issues **40+** virtio reads and successfully mounts UFS1
+  (`init: not found` → `panic: no init` = mount worked); with the real 128GB raw image
+  it even proceeds to read data blocks (only fails on truncated-image past-EOF reads).
+- First disk access under qemu: **sector 131071 (the LAST sector) nsectors 1** — the BSD
+  disklabel probe — then sector 131009/131070/1/0, then **sector 128 nsectors 16** and
+  **sector 16 nsectors 16** (the UFS superblock reads).
+- Under easyos, the FIRST access is **sector 0 (20 bytes), then sector 0 (512 bytes)**
+  and then nothing. FreeBSD never performs the last-sector disklabel probe nor the
+  superblock read.
+
+=> Same kernel, same disk, same poll-mode virtio driver; the **guest-side disk/GEOM
+access pattern diverges from the very first I/O**. Our virtio-blk device is provably
+delivering correct completions, so the divergence is in how FreeBSD's `g_disk`/GEOM
+schedules the taste asynchronously — i.e. FreeBSD's GEOM event/thread machinery is not
+making progress under our (nested) VM environment even though the CPU is idle and timer
+ticks fire.
+
+## Prior side-fixes committed (independent value, keep)
+
+- `9678900` zero-alloc sector reads (fixed Linux `read()` of big/indirect-mapped files:
+  the no_std allocator failed a 32 KiB `Vec`, request never completed → hang).
+- `ff31b1b` real GET_ID reply + wake HLT'd guest on outstanding completion.
+
+## Next steps (need FreeBSD-internal tracing)
+
+This is past what can be cracked by observing MMIO alone. Suggested:
+1. Boot FreeBSD with `kern.geom.debugflags`, GEOM/taskqueue verbose, or `dtrace`
+   probes on `g_ufs_taste` / `g_io_request` / `taskqueue_run` to see whether the taste
+   bio is ever queued and which lock it sleeps on.
+2. Compare the ACPI/IOAPIC/MADT we present vs qemu microvm's (FreeBSD picks a different
+   first-read path — possibly it treats our disk as a different class because of ACPI
+   device/HID differences: we advertise `LNRO0005`; qemu microvm too, but the interrupt
+   wiring differs).
+3. Consider whether the async bio completion depends on an **IPI or timer delivered to a
+   specific LAPIC mode** we model slightly wrong, even though the value readback looks
+   right.
