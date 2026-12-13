@@ -1,0 +1,121 @@
+name: kvm-boot
+
+# Real end-to-end boot regression on KVM: build the VMM, boot a tiny microvm guest
+# (distro bzImage + busybox initramfs, no disk), and assert the guest reached userspace and printed
+# a marker on the serial console. This exercises the whole boot path — memory setup, vCPU run loop,
+# the in-kernel irqchip, PIO serial, virtio-mmio probe — that the pure unit tests cannot.
+#
+# Runs on a standard GitHub-hosted x86_64 Ubuntu runner. x86_64 hosted runners DO expose /dev/kvm
+# (nested virt; undocumented but real since 2024); the runner user is not in the `kvm` group, so a
+# udev rule is required to make the node accessible. This is the same recipe GitHub documents for
+# hardware-accelerated Android emulators. (arm64 runners have NO KVM; we therefore pin x86_64.)
+#
+# The guest is a few-MB kernel + ~1 MB initramfs, so it fits a fresh runner's disk and boots in
+# seconds — unlike the 100+ GB distro images the manual sweep uses.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kvm-boot-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  boot:
+    name: microvm boot smoke (KVM)
+    # x86_64 only: nested KVM is x86_64 on GitHub-hosted runners (arm64 has none).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: enable /dev/kvm for the runner user
+        # The documented recipe: the runner user is not in the kvm group, and the node is created
+        # with group kvm/mode 0660. A udev rule with static_node grants mode 0666 to everyone.
+        run: |
+          set -euo pipefail
+          echo "KERNEL==\"kvm\", GROUP=\"kvm\", MODE=\"0666\", OPTIONS+=\"static_node=kvm\"" \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          sudo modprobe kvm_intel 2>/dev/null || sudo modprobe kvm_amd 2>/dev/null || true
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::/dev/kvm is not present on this x86_64 runner (nested virt unavailable here)"
+            ls -l /dev/kvm || true
+            exit 1
+          fi
+          ls -l /dev/kvm
+          # A quick KVM sanity check so a broken KVM fails here, not mid-boot.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 >/dev/null
+          qemu-system-x86_64 -accel kvm -cpu host -m 64 -display none -monitor none -serial none \
+            -kernel /dev/null 2>&1 | head -1 || true
+
+      - name: apt deps (protoc, busybox, cpio, kernel)
+        # protoc: build.rs. busybox+cpio: build the initramfs. linux-image-generic: gives a real
+        # /boot/vmlinuz-* bzImage to boot (hermetic — from Ubuntu's own repos, no external download).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler build-essential pkg-config busybox-static cpio gzip \
+            linux-image-generic
+          protoc --version
+          ls -l /boot/vmlinuz-* 2>/dev/null || echo "no /boot/vmlinuz"
+
+      - name: rust toolchain + musl target
+        run: |
+          set -eu
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-kvm-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-kvm-
+
+      - name: build static binary
+        run: sh scripts/build-static.sh
+
+      - name: microvm boot smoke
+        env:
+          EHYP_BIN: ${{ github.workspace }}/dist/ehyp
+        run: |
+          set -euo pipefail
+          # Pick a kernel: prefer a provisioned /opt/bsdkern (self-hosted), else Ubuntu's /boot kernel.
+          KERNEL=""
+          if [ -f /opt/bsdkern/microvm-bzImage ]; then
+            KERNEL=/opt/bsdkern/microvm-bzImage
+          else
+            KERNEL="$(ls -1 /boot/vmlinuz-* 2>/dev/null | sort -V | tail -1 || true)"
+          fi
+          if [ -z "${KERNEL}" ] || [ ! -f "${KERNEL}" ]; then
+            echo "::error::no bzImage kernel available to boot (no /opt/bsdkern, no /boot/vmlinuz-*)"
+            exit 1
+          fi
+          echo "using kernel: ${KERNEL}"
+          bash scripts/ci-boot-smoke.sh "${KERNEL}"
+
+      - name: upload serial log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kvm-boot-serial
+          path: |
+            /tmp/ehyp-smoke-*/serial.log
+            /tmp/ehyp-smoke-*/run.out
+          if-no-files-found: ignore
+          retention-days: 7

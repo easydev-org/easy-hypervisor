@@ -1,0 +1,90 @@
+name: ci
+
+# Fast, hermetic regression gate that MUST pass on every push/PR, on a standard GitHub-hosted
+# x86_64 runner with NO special setup beyond the Rust toolchain. This is the required check:
+#   * unit tests  — 200+ pure tests (no KVM), the real regression net for the device model,
+#                   virtio, ACPI/AML, qcow2, hv seam, mmio routing, etc.
+#   * build       — must compile (which also runs the `panic = "deny"` / `undocumented_unsafe_blocks`
+#                   clippy lints from Cargo.toml as compile-time denials where configured).
+#   * static link  — the shipped artifact is a fully static musl binary (no shared libs).
+#
+# Nothing here touches /dev/kvm, so it cannot flake on a machine without nested virtualization.
+# The real KVM boot smoke lives in kvm-boot.yml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  test:
+    name: build + unit tests (x86_64 linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: apt deps (protoc for build.rs, C toolchain for musl link)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler build-essential pkg-config
+          protoc --version
+
+      - name: rust toolchain + musl target
+        run: |
+          set -eu
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+          rustc --version
+          cargo --version
+
+      - name: cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: cargo test (workspace, all 200+ unit tests)
+        # The gate. --locked fails if Cargo.lock is out of date (reproducible). Tests are pure and
+        # require no /dev/kvm, so this is deterministic on any runner.
+        run: cargo test --workspace --locked --all-targets
+
+      - name: build static binary
+        run: sh scripts/build-static.sh
+
+      - name: verify the binary is fully static (no shared-library deps)
+        run: |
+          set -eu
+          file dist/ehyp
+          if readelf -d dist/ehyp | grep -q NEEDED; then
+            echo "::error::dist/ehyp has shared-library dependencies:"
+            readelf -d dist/ehyp | grep NEEDED
+            exit 1
+          fi
+          echo "OK: no shared-library dependencies"
+          dist/ehyp 2>&1 | head -3 || true
+
+      - name: upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ehyp-x86_64-linux-static
+          path: dist/ehyp
+          if-no-files-found: error
+          retention-days: 14

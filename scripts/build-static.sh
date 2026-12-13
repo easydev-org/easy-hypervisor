@@ -33,7 +33,7 @@ chmod +x dist/ehyp
 
 # Prove it: a static binary must report "statically linked" with no NEEDED entries.
 echo "--- dist/ehyp ---"
-file dist/ehyp
+command -v file >/dev/null 2>&1 && file dist/ehyp || true
 if command -v readelf >/dev/null 2>&1; then
     if readelf -d dist/ehyp 2>/dev/null | grep -q NEEDED; then
         echo "ERROR: still has shared-library deps:" >&2

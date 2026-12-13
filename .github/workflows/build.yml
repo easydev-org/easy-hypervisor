@@ -6,11 +6,13 @@ name: build
 #
 # No matrix: we build exactly x86_64-unknown-linux-musl, because that is the only target the project
 # supports (KVM on x86_64) and the one that produces a portable, dependency-free file.
+#
+# Triggers: the artifact is published for RELEASES (tags) and by hand. `main`/PR pushes run the
+# `ci` (tests) + `kvm-boot` (boot smoke) workflows instead, so a normal push never does this heavier
+# artifact build on top of them — only an actual release tag produces the published binary here.
 on:
   push:
-    branches: [main, master]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
