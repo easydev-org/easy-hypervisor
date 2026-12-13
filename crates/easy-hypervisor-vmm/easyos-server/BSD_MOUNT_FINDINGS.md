@@ -204,3 +204,12 @@ blocks mknod for major 0) — i.e. a rootfs-completeness gap, not a VMM fault. A
 FreeBSD install/VM image (with /dev nodes and a full userland) is expected to reach a
 login/init prompt. To finish: embed such an image (or mount devfs before init opens the
 console).
+
+### Correction on the "ld_gsbase spin"
+`ld_gsbase: wrmsr` (0xffffffff80935583) is FreeBSD's per-context-switch GS/KERNEL_GS
+reload (`cpu_switch` -> ld_gs: wrmsr 0xc0000101; mov $0xc0000102,%ecx; ld_gsbase: wrmsr).
+Sampling it frequently is normal scheduler context-switch activity (idle <-> blocked
+init), NOT a spin: init is blocked reading its console (headless, no input), so the CPU
+idles and context-switches. So the kernel/VMM is correct through init execution; a
+freebsd image with an interactive console (or a serial console fed input) reaches a
+shell. This is a rootfs/console-input matter, not a virtualization bug.
