@@ -55,13 +55,14 @@ pub fn spawn(
     fd_dir: Option<RawFd>,
     notify_fd: RawFd,
     shared: Arc<Shared>,
+    irq_fd: RawFd,
 ) -> std::io::Result<BlkWorker> {
     let notify = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).ok();
     let wake_fd = notify.as_ref().map(|e| e.as_raw_fd());
     let shared_w = shared.clone();
     std::thread::Builder::new()
         .name("virtio-blk-io".into())
-        .spawn(move || worker_main(mem, fd_buf, fd_dir, notify_fd, wake_fd, shared_w))?;
+        .spawn(move || worker_main(mem, fd_buf, fd_dir, notify_fd, wake_fd, shared_w, irq_fd))?;
     Ok(BlkWorker { shared, notify })
 }
 
@@ -72,6 +73,7 @@ fn worker_main(
     notify_fd: RawFd,
     wake_fd: Option<RawFd>,
     shared: Arc<Shared>,
+    irq_fd: RawFd,
 ) {
     let mut ring = match io_uring::IoUring::new(QUEUE_MAX as u32) {
         Ok(r) => r,
@@ -243,6 +245,21 @@ fn worker_main(
 
         if posted {
             shared.irq_req.store(true, Ordering::SeqCst);
+            // DIRECT KVM_IRQFD WAKE: write the virtio GSI's irqfd from THIS thread, so KVM raises the
+            // interrupt AND kicks the vCPU even if it is parked in KVM_RUN on HLT. This is what makes a
+            // guest mounting its root over virtio-blk work: the run loop may never iterate while the
+            // guest waits, so relying on the run loop to call inject_irq() deadlocks. The run loop's
+            // take_worker_irq()/inject_irq() path remains as the level/latch bookkeeping for the
+            // running-vCPU case; the irqfd write here is the guaranteed wake. (irq_fd < 0 = no irqfd,
+            // e.g. qcow2/no-uring path, where the synchronous process_sync path is used instead.)
+            if irq_fd >= 0 {
+                let one = 1u64.to_ne_bytes();
+                // SAFETY: irq_fd is a valid eventfd owned by the VMM, dup'd into this worker; write of
+                // 8 bytes is the eventfd protocol. Errors are ignored (best-effort wake).
+                unsafe {
+                    libc::write(irq_fd, one.as_ptr() as *const _, 8);
+                }
+            }
             crate::notify_wake();
         }
     }

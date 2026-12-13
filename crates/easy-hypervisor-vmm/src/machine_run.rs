@@ -439,10 +439,22 @@ impl MicroVm {
                 if let Ok(notify) = EventFd::new(libc::EFD_NONBLOCK) {
                     let addr = VIRTIO_MMIO_ADDR + 0x50;
                     if self.vm.register_ioevent(&notify, &kvm_ioctls::IoEventAddress::Mmio(addr), 0u32).is_ok() {
-                        match crate::virtio_blk_worker::spawn(self.memory.clone(), fd_buf, fd_dir, notify.as_raw_fd(), shared.clone()) {
+                        // Give the worker a dup of the virtio GSI's irqfd so it can wake a HLT-parked
+                        // vCPU directly at completion (the run loop may never iterate while the guest
+                        // waits). -1 means no irqfd (fall back to the run loop's inject_irq path).
+                        let irq_fd = {
+                            use std::os::unix::io::AsRawFd;
+                            let mut fd = -1i32;
+                            if let Some(ifd) = d.blk_irqfd.as_ref() {
+                                // SAFETY: dup of a live eventfd; the worker owns its copy.
+                                fd = unsafe { libc::dup(ifd.as_raw_fd()) };
+                            }
+                            fd
+                        };
+                        match crate::virtio_blk_worker::spawn(self.memory.clone(), fd_buf, fd_dir, notify.as_raw_fd(), shared.clone(), irq_fd) {
                             Ok(w) => {
                                 if let Some(b) = d.blk.as_mut() { b.install_worker(w); }
-                                tracing::info!(addr = format!("{:#x}", addr), gsi = self.virtio_irq_base, "virtio-blk worker active");
+                                tracing::info!(addr = format!("{:#x}", addr), gsi = self.virtio_irq_base, irq_fd, "virtio-blk worker active");
                                 std::mem::forget(notify);
                             }
                             Err(e) => tracing::warn!(err = %e, "blk worker spawn failed"),
