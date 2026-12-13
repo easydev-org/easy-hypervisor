@@ -69,7 +69,34 @@ ticks fire.
   the no_std allocator failed a 32 KiB `Vec`, request never completed → hang).
 - `ff31b1b` real GET_ID reply + wake HLT'd guest on outstanding completion.
 
+## 2026-06 update: per-region VA stride bug FIXED (kernel commit 5b352cd)
+
+`map_region_with_rights` placed each region at `REGION_VA_BASE + (id&0xffff)*16MiB`.
+The guest-RAM region is **256 MiB**, spanning 16 stride slots; the disk region (mapped
+at the next slot) landed **inside RAM's VA span** and overwrote RAM's PTEs there. The
+ring-3 VMM reads guest RAM through this same region VA, so its access to high guest RAM
+(≥16 MiB — e.g. FreeBSD's virtio request header at GPA ~0x2358250 = 37 MiB) resolved to
+a clobbered/zero page.
+
+**Before the fix**, FreeBSD's first virtio request header read back **all zeros**, so
+GET_ID (type 8) was mis-parsed as a type-0 sector-0 read, and FreeBSD logged
+`vtblk_poll_request: IO error: 5 / error getting device identifier: 5`.
+
+**After the fix** (256 MiB stride ≥ largest region):
+- FreeBSD's first request is now correctly parsed as **GET_ID (type=8, 20-byte data)**.
+- `error getting device identifier` is **gone**.
+- FreeBSD now issues the **last-sector disklabel probe** (like qemu) instead of two
+  sector-0 reads.
+- Linux is unaffected (its virtio buffers are low); full Alpine rootfs still boots.
+
+So one concrete root cause is fixed. The root **mount** still stalls: after GET_ID + the
+disklabel probe, FreeBSD does not proceed to the UFS superblock read. That remaining
+stall is the FreeBSD GEOM async/taste progress issue described below (now with a correct
+GET_ID).
+
 ## Next steps (need FreeBSD-internal tracing)
+
+
 
 This is past what can be cracked by observing MMIO alone. Suggested:
 1. Boot FreeBSD with `kern.geom.debugflags`, GEOM/taskqueue verbose, or `dtrace`
