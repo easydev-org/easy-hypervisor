@@ -262,14 +262,28 @@ fn serve<M: GuestMem>(chain: &[Desc], mem: &M, disk: &[u8]) -> u32 {
                 off += d.len as u64;
             }
         }
-        VIRTIO_BLK_T_FLUSH | VIRTIO_BLK_T_GET_ID => {}
+        VIRTIO_BLK_T_GET_ID => {
+            // Return a NUL-terminated device serial in the data buffer (virtio spec 5.2.5). FreeBSD's
+            // vtblk issues GET_ID at attach; returning an empty buffer made it log "IO error" and can
+            // leave the disk half-initialized. Fill "easyos-vda" and zero the rest.
+            const ID: &[u8] = b"easyos-vda";
+            for d in data {
+                let len = d.len as usize;
+                let mut buf = [0u8; 256];
+                let n = len.min(256);
+                let c = ID.len().min(n);
+                buf[..c].copy_from_slice(&ID[..c]);
+                let _ = mem.write_bytes(d.addr, &buf[..n]);
+            }
+        }
+        VIRTIO_BLK_T_FLUSH => {}
         _ => status = 2, // unsupported
     }
     let _ = mem.write_obj(status, status_desc.addr);
     if req_type == VIRTIO_BLK_T_IN {
         data.iter().map(|d| d.len).sum::<u32>() + 1
     } else if req_type == VIRTIO_BLK_T_GET_ID {
-        21
+        11 // "easyos-vda\0"
     } else {
         1
     }

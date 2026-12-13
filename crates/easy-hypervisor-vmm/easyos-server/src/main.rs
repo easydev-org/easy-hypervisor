@@ -807,6 +807,16 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     hlt_last_tick = nowt;
                     want_tick = true;
                 }
+                // If a virtio-blk completion is outstanding (irq_pending still set because the guest
+                // never ACKed it — it HLTed waiting for exactly this interrupt), wake it with the
+                // virtio completion vector. Without this the idle CPU HLTs forever while the block
+                // layer sleeps on the read it already completed -> root mount hangs. Level-triggered:
+                // re-assert each HLT until the guest services and ACKs the line.
+                if unsafe { (*blk).irq_pending() } {
+                    const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
+                    let v = unsafe { core::ptr::read_volatile((region_va + VEC10_SCRATCH) as *const u32) } as u64;
+                    if v >= 0x20 && v < 0xff { virtio_pending = true; virtio_vec = v; }
+                }
                 vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
                 n += 1;
                 if n >= 400_000_000 { break; }
