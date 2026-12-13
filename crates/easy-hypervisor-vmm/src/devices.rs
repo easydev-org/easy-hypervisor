@@ -205,20 +205,24 @@ impl Devices {
                 }
                 Some(None) => { /* RTE not programmed yet; nothing to deliver */ }
                 None => {
-                    // In-kernel IOAPIC/PIC (gsi<24): a LEVEL line. Prefer a registered KVM_IRQFD for
-                    // this GSI — MEASURED that KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on
-                    // HLT, while a KVM_IRQFD write does. That was THE bug: a virtio-blk completion
-                    // raised while the guest was halted waiting for it (e.g. mounting an ext4/UFS root
-                    // over virtio-blk) asserted KVM_IRQ_LINE into a blocked vCPU and never woke it, so
-                    // the I/O timed out and the guest re-issued the same read forever. Writing the
-                    // irqfd lets KVM inject the interrupt AND kick the parked vCPU, exactly like qemu.
-                    // The latch keying below still stops a re-assert storm.
-                    let idx = gsi as usize;
-                    if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
-                        self.virtio_msi_latch[idx] = true;
-                        if !self.raise_via_irqfd(gsi, ctx) {
-                            // No irqfd for this GSI: fall back to KVM_IRQ_LINE (works when the vCPU
-                            // is running; the dedup latch stops a re-assert storm).
+                    // In-kernel IOAPIC/PIC (gsi<24). Prefer a registered KVM_IRQFD for this GSI —
+                    // MEASURED that KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on HLT, while a
+                    // KVM_IRQFD write does. That was THE bug: a virtio-blk completion raised while the
+                    // guest was halted waiting for it (mounting an ext4/UFS root over virtio-blk)
+                    // asserted KVM_IRQ_LINE into a blocked vCPU and never woke it.
+                    //
+                    // The irqfd write MUST NOT be gated by the level-dedup latch. That latch exists to
+                    // stop a KVM_IRQ_LINE re-assert storm, but a KVM_IRQFD is EDGE-triggered: each write
+                    // is one interrupt the guest services independently, and KVM coalesces redundant
+                    // edges. Gating an edge on a level-latch loses every completion that lands while
+                    // the latch is still set (the guest's ack and drive_irq_lines' clear can interleave)
+                    // — MEASURED as a vCPU frozen in HLT (guest clock stuck, e.g. 1.079s) waiting for a
+                    // rootfs read completion that was silently dropped. So: always write the edge for
+                    // the irqfd path; use the latch only for the KVM_IRQ_LINE fallback (no irqfd).
+                    if !self.raise_via_irqfd(gsi, ctx) {
+                        let idx = gsi as usize;
+                        if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
+                            self.virtio_msi_latch[idx] = true;
                             let _ = ctx.vm.set_irq_line(gsi, true);
                         }
                     }
