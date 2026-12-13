@@ -92,7 +92,8 @@ pub mod virtio_blk_worker;
 pub mod virtio_gpu;
 pub mod virtio_input;
 pub mod virtio_net;
-pub mod virtio_ring;
+pub mod virtio_ring;// ring + desc walker
+pub mod virtio_mmio; // shared virtio-mmio transport (register decode once)
 
 
 use std::io::Write;

@@ -16,43 +16,17 @@
 //! SAFETY of madvise: the guest gave us a PFN that it has already released; the VMM owns the whole RAM
 //! mmap, so `MADV_DONTNEED` on a page-aligned address inside that mapping is sound and simply drops the
 //! backing page. We bounds-check the PFN against the RAM size first.
+//!
+//! The virtio-mmio register decode (feature negotiation, queue programming, status machine) lives in
+//! `virtio_mmio`; this file keeps only the balloon-specific parts.
 
 use crate::hv::GuestMem;
+use crate::virtio_mmio::{self, DevInfo, Transport, WriteOutcome};
 use crate::virtio_ring;
-
-const MAGIC: u64 = 0x000;
-const VERSION: u64 = 0x004;
-const DEVICE_ID: u64 = 0x008;
-const VENDOR_ID: u64 = 0x00c;
-const DEVICE_FEATURES: u64 = 0x010;
-const DEVICE_FEATURES_SEL: u64 = 0x014;
-const DRIVER_FEATURES: u64 = 0x020;
-const DRIVER_FEATURES_SEL: u64 = 0x024;
-const QUEUE_SEL: u64 = 0x030;
-const QUEUE_NUM_MAX: u64 = 0x034;
-const QUEUE_NUM: u64 = 0x038;
-const QUEUE_READY: u64 = 0x044;
-const QUEUE_NOTIFY: u64 = 0x050;
-const INTERRUPT_STATUS: u64 = 0x060;
-const INTERRUPT_ACK: u64 = 0x064;
-const STATUS: u64 = 0x070;
-const QUEUE_DESC_LOW: u64 = 0x080;
-const QUEUE_DESC_HIGH: u64 = 0x084;
-const QUEUE_DRIVER_LOW: u64 = 0x090;
-const QUEUE_DRIVER_HIGH: u64 = 0x094;
-const QUEUE_DEVICE_LOW: u64 = 0x0a0;
-const QUEUE_DEVICE_HIGH: u64 = 0x0a4;
-const CONFIG_GENERATION: u64 = 0x0fc;
-const CONFIG_SPACE: u64 = 0x100;
-
-const MAGIC_VIRT: u32 = 0x7472_6976; // "virt"
-const DEVICE_ID_BALLOON: u32 = 5;
-const VENDOR: u32 = 0x4541_5359; // "EASY"
 
 // virtio_balloon_config (linux/virtio_balloon.h): num_pages u32, actual u32, [cmd u32, poison u32].
 const CFG_NUM_PAGES: u64 = 0;
 const CFG_ACTUAL: u64 = 4;
-const CFG_LEN: u64 = 16;
 
 const PAGE_SIZE: u64 = 4096;
 const VIRTIO_BALLOON_PFN_SHIFT: u32 = 12;
@@ -61,15 +35,10 @@ const VIRTIO_BALLOON_PFN_SHIFT: u32 = 12;
 type Queue = virtio_ring::Ring;
 
 pub struct VirtioBalloonMmio {
-    pub(crate) device_features_sel: u32,
-    driver_features: u64,
-    driver_features_sel: u32,
-    queue_sel: u32,
+    /// Shared virtio-mmio transport state (feature negotation, queue select, status, IRQ status).
+    tp: Transport,
     /// inflate = queue 0, deflate = queue 1.
     pub(crate) queues: [Queue; 2],
-    pub(crate) interrupt_status: u32,
-    status: u32,
-    config_generation: u32,
     /// Pages the host is asking the guest to give back (config `num_pages`).
     num_pages: u32,
     /// Pages the guest has handed back (credited). Reported as `actual`.
@@ -87,14 +56,8 @@ impl VirtioBalloonMmio {
     /// `ram_host`/`ram_len` describe the contiguous guest-RAM mapping (phys 0 .. ram_len).
     pub fn new(gsi: u32, ram_host: usize, ram_len: u64) -> Self {
         VirtioBalloonMmio {
-            device_features_sel: 0,
-            driver_features: 0,
-            driver_features_sel: 0,
-            queue_sel: 0,
+            tp: Transport::new(),
             queues: [Queue::new(), Queue::new()],
-            interrupt_status: 0,
-            status: 0,
-            config_generation: 0,
             num_pages: 0,
             actual: 0,
             ram_host,
@@ -110,8 +73,8 @@ impl VirtioBalloonMmio {
     /// it posts PFNs to the inflate queue.
     pub fn request_inflate(&mut self, pages: u32) {
         self.num_pages = pages;
-        self.config_generation = self.config_generation.wrapping_add(1);
-        self.interrupt_status |= 1;
+        self.tp.config_generation = self.tp.config_generation.wrapping_add(1);
+        self.tp.interrupt_status |= 1;
         self.irq_pending = true;
     }
 
@@ -120,121 +83,37 @@ impl VirtioBalloonMmio {
         self.actual
     }
 
-    fn device_features(&self) -> u32 {
-        match self.device_features_sel {
-            // No MUST_TELL_HOST, no STATS/FREE_PAGE_HINT/REPORTING: base balloon only.
-            0 => 0,
-            1 => 1, // VIRTIO_F_VERSION_1 (modern device)
-            _ => 0,
-        }
-    }
-
-    fn config_bytes(&self) -> [u8; CFG_LEN as usize] {
-        let mut c = [0u8; CFG_LEN as usize];
-        c[CFG_NUM_PAGES as usize..CFG_NUM_PAGES as usize + 4]
-            .copy_from_slice(&self.num_pages.to_le_bytes());
-        c[CFG_ACTUAL as usize..CFG_ACTUAL as usize + 4].copy_from_slice(&self.actual.to_le_bytes());
-        c
-    }
-
     pub fn read(&self, offset: u64, data: &mut [u8]) {
-        let val: u32 = match offset {
-            MAGIC => MAGIC_VIRT,
-            VERSION => 2,
-            DEVICE_ID => DEVICE_ID_BALLOON,
-            VENDOR_ID => VENDOR,
-            QUEUE_NUM_MAX => virtio_ring::QUEUE_MAX as u32,
-            INTERRUPT_STATUS => self.interrupt_status,
-            STATUS => self.status,
-            CONFIG_GENERATION => self.config_generation,
-            DEVICE_FEATURES => self.device_features(),
-            _ if offset >= CONFIG_SPACE => {
-                let cfg = self.config_bytes();
-                let i = (offset - CONFIG_SPACE) as usize;
-                for (k, b) in data.iter_mut().enumerate() {
-                    *b = cfg.get(i + k).copied().unwrap_or(0);
-                }
-                return;
-            }
-            _ => 0,
-        };
-        let bytes = val.to_le_bytes();
-        for (k, b) in data.iter_mut().enumerate() {
-            *b = bytes.get(k).copied().unwrap_or(0);
-        }
+        virtio_mmio::read(&self.tp, self, &self.queues, offset, data);
     }
 
     pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
-        let mut v = [0u8; 4];
-        for (i, b) in data.iter().take(4).enumerate() {
-            v[i] = *b;
-        }
-        let val = u32::from_le_bytes(v);
-        let q = (self.queue_sel as usize).min(1);
-        match offset {
-            DEVICE_FEATURES_SEL => self.device_features_sel = val,
-            DRIVER_FEATURES => {
-                if self.driver_features_sel == 0 {
-                    self.driver_features = (self.driver_features & !0xffff_ffff) | val as u64;
-                } else {
-                    self.driver_features =
-                        (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
-                }
-            }
-            DRIVER_FEATURES_SEL => self.driver_features_sel = val,
-            QUEUE_SEL => self.queue_sel = val,
-            QUEUE_NUM => self.queues[q].set_num(val),
-            QUEUE_READY => self.queues[q].set_ready(val != 0),
-            QUEUE_DESC_LOW => {
-                let d = &mut self.queues[q].desc;
-                *d = (*d & !0xffff_ffff) | val as u64;
-            }
-            QUEUE_DESC_HIGH => {
-                let d = &mut self.queues[q].desc;
-                *d = (*d & 0xffff_ffff) | ((val as u64) << 32);
-            }
-            QUEUE_DRIVER_LOW => {
-                let a = &mut self.queues[q].avail;
-                *a = (*a & !0xffff_ffff) | val as u64;
-            }
-            QUEUE_DRIVER_HIGH => {
-                let a = &mut self.queues[q].avail;
-                *a = (*a & 0xffff_ffff) | ((val as u64) << 32);
-            }
-            QUEUE_DEVICE_LOW => {
-                let u = &mut self.queues[q].used;
-                *u = (*u & !0xffff_ffff) | val as u64;
-            }
-            QUEUE_DEVICE_HIGH => {
-                let u = &mut self.queues[q].used;
-                *u = (*u & 0xffff_ffff) | ((val as u64) << 32);
-            }
-            QUEUE_NOTIFY => {
+        let outcome = virtio_mmio::write(&mut self.tp, &mut self.queues, 2, offset, data);
+        match outcome {
+            WriteOutcome::Notify(q) => {
                 // The written value is the queue index being notified.
-                if val == 0 {
+                if q == 0 {
                     self.process_queue(mem, 0);
-                } else if val == 1 {
+                } else if q == 1 {
                     self.process_queue(mem, 1);
                 }
-                return true;
+                true
             }
-            INTERRUPT_ACK => {
-                self.interrupt_status &= !val;
-                if self.interrupt_status == 0 {
+            WriteOutcome::InterruptAck(_) => {
+                // LEVEL semantics: once the guest acknowledges, the line may drop.
+                if self.tp.interrupt_status == 0 {
                     self.irq_pending = false;
                     self.deassert = true;
                 }
+                false
             }
-            STATUS => {
-                self.status = val;
-                if val == 0 {
-                    self.queues = [Queue::new(), Queue::new()];
-                    self.actual = 0;
-                }
+            WriteOutcome::StatusReset => {
+                // The transport already reset the queues; reset balloon bookkeeping too.
+                self.actual = 0;
+                false
             }
-            _ => {}
+            WriteOutcome::None | WriteOutcome::Extra(_) => false,
         }
-        false
     }
 
     /// Serve one balloon queue: each chain carries a list of u32 PFNs. Queue 0 = inflate (return the
@@ -279,9 +158,30 @@ impl VirtioBalloonMmio {
         }
         if delta != 0 {
             self.actual = (self.actual as i64 + delta).max(0) as u32;
-            self.config_generation = self.config_generation.wrapping_add(1);
+            self.tp.config_generation = self.tp.config_generation.wrapping_add(1);
             self.irq_pending = true;
         }
+    }
+}
+
+impl DevInfo for VirtioBalloonMmio {
+    fn device_id(&self) -> u32 {
+        5 // VIRTIO_ID_BALLOON
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        match sel {
+            // No MUST_TELL_HOST, no STATS/FREE_PAGE_HINT/REPORTING: base balloon only.
+            0 => 0,
+            1 => 1, // VIRTIO_F_VERSION_1 (modern device)
+            _ => 0,
+        }
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        out.resize(16, 0);
+        out[CFG_NUM_PAGES as usize..CFG_NUM_PAGES as usize + 4]
+            .copy_from_slice(&self.num_pages.to_le_bytes());
+        out[CFG_ACTUAL as usize..CFG_ACTUAL as usize + 4]
+            .copy_from_slice(&self.actual.to_le_bytes());
     }
 }
 
@@ -323,12 +223,12 @@ mod tests {
     #[test]
     fn probe_registers_and_config() {
         let d = VirtioBalloonMmio::new(27, 0, 0);
-        assert_eq!(rd(&d, MAGIC), MAGIC_VIRT);
-        assert_eq!(rd(&d, DEVICE_ID), 5); // VIRTIO_ID_BALLOON
-        assert_eq!(rd(&d, QUEUE_NUM_MAX), virtio_ring::QUEUE_MAX as u32);
+        assert_eq!(rd(&d, virtio_mmio::MAGIC), virtio_mmio::MAGIC_VIRT);
+        assert_eq!(rd(&d, virtio_mmio::DEVICE_ID), 5); // VIRTIO_ID_BALLOON
+        assert_eq!(rd(&d, virtio_mmio::QUEUE_NUM_MAX), virtio_ring::QUEUE_MAX as u32);
         // num_pages/actual start at 0
         let mut cfg = [0u8; 8];
-        d.read(CONFIG_SPACE, &mut cfg);
+        d.read(virtio_mmio::CONFIG_SPACE, &mut cfg);
         assert_eq!(&cfg[0..4], &0u32.to_le_bytes());
         assert_eq!(&cfg[4..8], &0u32.to_le_bytes());
     }
@@ -338,9 +238,9 @@ mod tests {
         let mut d = VirtioBalloonMmio::new(27, 0, 0);
         d.request_inflate(128);
         let mut cfg = [0u8; 4];
-        d.read(CONFIG_SPACE + CFG_NUM_PAGES, &mut cfg);
+        d.read(virtio_mmio::CONFIG_SPACE + CFG_NUM_PAGES, &mut cfg);
         assert_eq!(u32::from_le_bytes(cfg), 128);
-        assert_eq!(d.config_generation, 1);
+        assert_eq!(d.tp.config_generation, 1);
     }
 
     #[test]
