@@ -63,6 +63,7 @@ pub mod cpumodel;
 pub mod defer;
 pub mod control;
 pub mod envcfg;
+pub mod mmio_map;
 // Re-export the control plane so existing `crate::request_stop`, `crate::SHUTDOWN`, ... keep working.
 pub use control::{kick_bsp, request_stop, request_vm_stop, pause_vm, resume_vm, is_paused, is_shutdown, install_signal_handlers, notify_wake, wake, request_hotplug};
 pub use control::{SHUTDOWN, VM_STOP, PAUSED, HOTPLUG_REQ, WAKE_FD};

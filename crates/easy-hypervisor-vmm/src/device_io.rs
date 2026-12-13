@@ -559,38 +559,33 @@ impl Devices {
                     }
                     return ExitAction::Continue;
                 }
-                // = ACPI GED (microvm) MMIO: EVT selector + sleep/reset regs ==========
-                if ged::Ged::owns(addr) {
-                    self.ged.read(addr, &mut data[..]);
-                    return ExitAction::Continue;
-                }
-                // = ACPI HPET (pc machine) at 0xfed00000 ===============================
-                // MUST precede the ioapic2 check: both live at 0xfed00000, but HPET is only enabled on
-                // the pc machine while ioapic2 only exists for the microvm, so the flags are exclusive.
-                if self.hpet_enabled && hpet::Hpet::owns(addr) {
-                    self.hpet.read(addr - hpet::HPET_BASE, &mut data[..]);
-                    return ExitAction::Continue;
-                }
-                // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
-                if ioapic::IoApic2::owns(addr) {
-                    self.ioapic2.read(addr, &mut data[..]);
-                    return ExitAction::Continue;
-                }
-                // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
-                // KVM's split irqchip has no in-kernel IOAPIC0, so the guest's IOAPIC0 MMIO would
-                // otherwise read all-ones and be skipped (no route for GSI 0-23, incl. the PIT
-                // timer on GSI2). Service the RTE/IOREGSEL window here like qemu does.
-                if ctx.split_irqchip && self.ioapic0.owns_addr(addr) {
-                    self.ioapic0.read(addr, &mut data[..]);
-                    return ExitAction::Continue;
-                }
-                // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
-                let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
-                if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
-                    if let Some(t) = self.tpm.as_mut() {
-                        t.read(tpm_off, data);
+                // = Fixed-MMIO devices (GED / HPET / IOAPIC0 / IOAPIC2 / TPM): route by address ====
+                // One declarative map instead of an order-sensitive if-chain; see mmio_map::route.
+                match crate::mmio_map::route(addr, self.hpet_enabled, ctx.split_irqchip) {
+                    Some(crate::mmio_map::MmioDev::Ged) => {
+                        self.ged.read(addr, &mut data[..]);
+                        return ExitAction::Continue;
                     }
-                    return ExitAction::Continue;
+                    Some(crate::mmio_map::MmioDev::Hpet) => {
+                        self.hpet.read(addr - hpet::HPET_BASE, &mut data[..]);
+                        return ExitAction::Continue;
+                    }
+                    Some(crate::mmio_map::MmioDev::IoApic2) => {
+                        self.ioapic2.read(addr, &mut data[..]);
+                        return ExitAction::Continue;
+                    }
+                    Some(crate::mmio_map::MmioDev::IoApic0) => {
+                        self.ioapic0.read(addr, &mut data[..]);
+                        return ExitAction::Continue;
+                    }
+                    Some(crate::mmio_map::MmioDev::Tpm) => {
+                        let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
+                        if let Some(t) = self.tpm.as_mut() {
+                            t.read(tpm_off, data);
+                        }
+                        return ExitAction::Continue;
+                    }
+                    None => {}
                 }
                 let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                 let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
@@ -689,53 +684,53 @@ impl Devices {
                     self.drain_pci_msi(ctx);
                     return ExitAction::Continue;
                 }
-                // = ACPI GED (microvm) MMIO: EVT selector + sleep/reset regs ==========
-                if ged::Ged::owns(addr) {
-                    self.ged.write(addr, data);
-                    if self.ged.power_off {
-                        tracing::info!("guest requested poweroff via ACPI GED");
-                        return ExitAction::Stop;
+                // = Fixed-MMIO devices (GED / HPET / IOAPIC0 / IOAPIC2 / TPM): route by address ====
+                match crate::mmio_map::route(addr, self.hpet_enabled, ctx.split_irqchip) {
+                    Some(crate::mmio_map::MmioDev::Ged) => {
+                        self.ged.write(addr, data);
+                        if self.ged.power_off {
+                            tracing::info!("guest requested poweroff via ACPI GED");
+                            return ExitAction::Stop;
+                        }
+                        if self.ged.reset {
+                            tracing::info!("guest requested reset via ACPI GED (unsupported)");
+                            self.ged.reset = false;
+                        }
+                        return ExitAction::Continue;
                     }
-                    if self.ged.reset {
-                        tracing::info!("guest requested reset via ACPI GED (unsupported)");
-                        self.ged.reset = false;
+                    Some(crate::mmio_map::MmioDev::Hpet) => {
+                        self.hpet.write(addr - hpet::HPET_BASE, data);
+                        return ExitAction::Continue;
                     }
-                    return ExitAction::Continue;
-                }
-                // = ACPI HPET (pc machine) at 0xfed00000 ===============================
-                if self.hpet_enabled && hpet::Hpet::owns(addr) {
-                    self.hpet.write(addr - hpet::HPET_BASE, data);
-                    return ExitAction::Continue;
-                }
-                // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
-                if ioapic::IoApic2::owns(addr) {
-                    self.ioapic2.write(addr, data);
-                    return ExitAction::Continue;
-                }
-                // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
-                if ctx.split_irqchip && self.ioapic0.owns_addr(addr) {                    self.ioapic0.write(addr, data);
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        let v = data
-                            .iter()
-                            .take(4)
-                            .enumerate()
-                            .fold(0u32, |a, (i, b)| a | ((*b as u32) << (8 * i)));
-                        tracing::info!(
-                            addr = format!("{:#x}", addr),
-                            val = format!("{:#x}", v),
-                            sel = self.ioapic0.sel(),
-                            "IOAPIC0 WR"
-                        );
+                    Some(crate::mmio_map::MmioDev::IoApic2) => {
+                        self.ioapic2.write(addr, data);
+                        return ExitAction::Continue;
                     }
-                    return ExitAction::Continue;
-                }
-                // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
-                let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
-                if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
-                    if let Some(t) = self.tpm.as_mut() {
-                        t.write(tpm_off, data);
+                    Some(crate::mmio_map::MmioDev::IoApic0) => {
+                        self.ioapic0.write(addr, data);
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            let v = data
+                                .iter()
+                                .take(4)
+                                .enumerate()
+                                .fold(0u32, |a, (i, b)| a | ((*b as u32) << (8 * i)));
+                            tracing::info!(
+                                addr = format!("{:#x}", addr),
+                                val = format!("{:#x}", v),
+                                sel = self.ioapic0.sel(),
+                                "IOAPIC0 WR"
+                            );
+                        }
+                        return ExitAction::Continue;
                     }
-                    return ExitAction::Continue;
+                    Some(crate::mmio_map::MmioDev::Tpm) => {
+                        let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
+                        if let Some(t) = self.tpm.as_mut() {
+                            t.write(tpm_off, data);
+                        }
+                        return ExitAction::Continue;
+                    }
+                    None => {}
                 }
                 let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                 let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
