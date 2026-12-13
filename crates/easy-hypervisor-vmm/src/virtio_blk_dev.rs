@@ -180,9 +180,14 @@ impl VirtioBlkMmio {
             STATUS => {
                 self.status = v as u32;
                 if self.status == 0 {
-                    // device reset
+                    // Device reset (virtio 4.2.2.2): the driver re-inits from QueueSel=0. Reset the
+                    // whole queue state INCLUDING the ring's next_avail/next_used cursors. Without this,
+                    // a driver that resets the device then re-publishes avail.idx from 0 finds our
+                    // next_avail stuck at the old value, so its new requests are never consumed.
                     self.interrupt_status = 0;
                     self.driver_features = 0;
+                    self.ring = crate::virtio_ring::Ring::new();
+                    self.desc = 0; self.avail = 0; self.used = 0; self.last_avail = 0;
                 }
             }
             QUEUE_NOTIFY => { /* serviced by the run loop via `service` */ }
