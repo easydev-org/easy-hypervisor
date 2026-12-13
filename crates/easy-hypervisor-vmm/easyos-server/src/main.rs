@@ -1193,10 +1193,12 @@ pub extern "C" fn _start() -> ! {
         if pvh_mode {
             for p in 0x0000u16..=0x0FFFu16 { vcpu.sys_mut().trapio(slot, p, true); }
         }
-        // GS_BASE is emulated into the VMCS guest-GS field (0x6810) by the RDMSR/WRMSR handler, NOT
-        // passed through: under nested VMX a passthrough leaves the VMCS guest-GS at 0 and VM-entry
-        // reloads GS=0. KERNEL_GS_BASE is passed through so the guest's swapgs swaps the hardware MSRs.
-        vcpu.sys_mut().msr_passthru(slot, 0xc000_0102); // KERNEL_GS_BASE (swapgs partner)
+        // GS_BASE is emulated into the VMCS guest-GS field (0x6810) by the RDMSR/WRMSR handler. For
+        // KERNEL_GS_BASE we DO NOT passthrough: a passthrough under nested VMX leaves the guest's
+        // KERNEL_GS_BASE un-shadowed (kgsbase=0), so the guest's syscall `swapgs` lands on GS=0 and
+        // double-faults in syscall entry (exactly what FreeBSD's cpu_fetch_syscall_args hit). Keep it
+        // TRAPPED so the WRMSR handler shadows it (setmsrshadow which=1) and run() loads the physical
+        // KERNEL_GS_BASE per entry — the same mechanism that fixed Linux glibc. (Was passthrough.)
     }
     libeasyrt::console_write(if pvh_mode { b"[easyemu] setup ok (PVH), running\n" } else { b"[easyemu] setup ok (Linux), running\n" });
     // Read back the VMCS guest state right after setup (before the run loop mutates anything), to
