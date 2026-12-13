@@ -114,17 +114,6 @@ impl VirtioPciNet {
         self.core.forwarder = Some(crate::net_forward::TcpForwarder::new(host_port, mac));
     }
 
-    fn u16_at(data: &[u8]) -> u16 {
-        u16::from_le_bytes([data[0], *data.get(1).unwrap_or(&0)])
-    }
-    fn u32_at(data: &[u8]) -> u32 {
-        u32::from_le_bytes([
-            data[0],
-            *data.get(1).unwrap_or(&0),
-            *data.get(2).unwrap_or(&0),
-            *data.get(3).unwrap_or(&0),
-        ])
-    }
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
         let qi = (self.queue_select as usize).min(NUM_QUEUES as usize - 1);
@@ -339,7 +328,7 @@ impl VirtioPciNet {
     /// Apply a legacy 0.9.5 I/O-window write: guest features, per-queue PFN (translates to the core
     /// ring addresses), queue-select, queue-notify (drives TX/RX), status, and ISR-ack.
     fn legacy_write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) {
-        let v32 = || Self::u32_at(data);
+        let v32 = || pc::u32_at(data);
         match offset {
             0x04..=0x07 => {
                 if self.legacy_guestfeat_write == 0 {
@@ -359,7 +348,7 @@ impl VirtioPciNet {
                 let qi = (self.legacy_queue_select as usize).min(NUM_QUEUES as usize - 1);
                 self.core.queues[qi].set_legacy_pfn(pfn, QUEUE_MAX as u16);
             }
-            0x0e..=0x0f => self.legacy_queue_select = Self::u16_at(data),
+            0x0e..=0x0f => self.legacy_queue_select = pc::u16_at(data),
             0x10..=0x11 => {
                 // Queue notify: 0 = receiveq, 1 = transmitq, 2 = control queue. Solaris's vtionet and
                 // illumos's vioif issue VIRTIO_NET_CTRL_MAC_ADDR_SET on queue 2 during bring-up; a legacy
@@ -392,11 +381,11 @@ impl VirtioPciNet {
                 }
             }
             0x14..=0x15 if self.msix_enable => {
-                let v = Self::u16_at(data);
+                let v = pc::u16_at(data);
                 self.msix_config = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
             }
             0x16..=0x17 if self.msix_enable => {
-                let v = Self::u16_at(data);
+                let v = pc::u16_at(data);
                 let qi = (self.legacy_queue_select as usize).min(NUM_QUEUES as usize - 1);
                 self.queue_msix_vector[qi] = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
             }
@@ -662,7 +651,7 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
                 // Queue notify: the written u16 value is the virtqueue index (0=rx, 1=tx). After
                 // servicing, raise that queue's MSI-X vector if the guest enabled MSI-X + mapped one
                 // (otherwise the INTx path in irq_actions delivers it).
-                let idx = Self::u16_at(data) as u32;
+                let idx = pc::u16_at(data) as u32;
                 self.core.tp.queue_sel = idx;
                 let _ = self.core.write(0x050, &idx.to_le_bytes(), mem);
                 // The loopback/slirp path answers DHCP/ARP during TX processing by enqueueing

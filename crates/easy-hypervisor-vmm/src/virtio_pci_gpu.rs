@@ -85,17 +85,6 @@ impl VirtioPciGpu {
         self.core.shared_fb()
     }
 
-    fn u16_at(data: &[u8]) -> u16 {
-        u16::from_le_bytes([data[0], *data.get(1).unwrap_or(&0)])
-    }
-    fn u32_at(data: &[u8]) -> u32 {
-        u32::from_le_bytes([
-            data[0],
-            *data.get(1).unwrap_or(&0),
-            *data.get(2).unwrap_or(&0),
-            *data.get(3).unwrap_or(&0),
-        ])
-    }
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
         let st = CommonCfg {
@@ -325,7 +314,7 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciGpu {    fn mmio_write(&mut self, ba
             o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
                 // Queue notify: the written u16 value is the virtqueue index. Service the ring, then
                 // deliver the completion MSI-X (Windows' virtio-gpu driver blocks on it).
-                let idx = Self::u16_at(data) as u32;
+                let idx = pc::u16_at(data) as u32;
                 self.core.notify(idx, mem);
                 if (idx as usize) < 2 {
                     self.raise_queue_msix(idx as usize);

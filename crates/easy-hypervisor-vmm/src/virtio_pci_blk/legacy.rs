@@ -7,6 +7,7 @@
 
 use super::{Queue, VirtioPciBlk, QUEUE_MAX};
 use crate::hv::GuestMem;
+use crate::virtio_pci_common as pc;
 
 impl VirtioPciBlk {
 pub(crate) fn legacy_read_impl(&mut self, offset: u64, data: &mut [u8]) {
@@ -70,7 +71,7 @@ pub(crate) fn legacy_read_impl(&mut self, offset: u64, data: &mut [u8]) {
 }
 
 pub(crate) fn legacy_write_impl<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) {
-    let v32 = || Self::u32_at(data);
+    let v32 = || pc::u32_at(data);
     match offset {
         0x04..=0x07 => {
             if self.legacy_guestfeat_write == 0 {
@@ -94,7 +95,7 @@ pub(crate) fn legacy_write_impl<M: GuestMem>(&mut self, offset: u64, data: &[u8]
             self.queue.avail = avail;
             self.queue.used = used;
         }
-        0x0e..=0x0f => self.legacy_queue_select = Self::u16_at(data),
+        0x0e..=0x0f => self.legacy_queue_select = pc::u16_at(data),
         0x10..=0x11 => {
             // Queue notify: service the legacy queue (only queue 0 exists).
             self.queue.ready = true;
@@ -109,11 +110,11 @@ pub(crate) fn legacy_write_impl<M: GuestMem>(&mut self, offset: u64, data: &[u8]
             }
         }
         0x14..=0x15 if self.msix_enable => {
-            self.legacy_cfg_vector = Self::u16_at(data); // legacy MSI-X config-change vector
+            self.legacy_cfg_vector = pc::u16_at(data); // legacy MSI-X config-change vector
         }
         0x16..=0x17 if self.msix_enable => {
             // Legacy MSI-X queue vector selector -> the vector the queue raises on completion.
-            self.legacy_queue_vector = Self::u16_at(data);
+            self.legacy_queue_vector = pc::u16_at(data);
             self.queue_msix_vector = self.legacy_queue_vector;
         }
         0x12 => {

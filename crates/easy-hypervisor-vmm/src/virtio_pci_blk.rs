@@ -465,17 +465,6 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciBlk {
 }
 
 impl VirtioPciBlk {
-    fn u16_at(data: &[u8]) -> u16 {
-        u16::from_le_bytes([data[0], *data.get(1).unwrap_or(&0)])
-    }
-    fn u32_at(data: &[u8]) -> u32 {
-        u32::from_le_bytes([
-            data[0],
-            *data.get(1).unwrap_or(&0),
-            *data.get(2).unwrap_or(&0),
-            *data.get(3).unwrap_or(&0),
-        ])
-    }
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
         let st = CommonCfg {
