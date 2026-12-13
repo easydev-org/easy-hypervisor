@@ -1,0 +1,1241 @@
+//! easyemu_vmm_rs — the easyemu VMM as an easyos ring-3 server.
+//!
+//! Links the real easyemu library (built `--no-default-features`, the `hv_easyos` backend over
+//! SYS_VCPU_*) and drives it from an easyos user program. The per-exit *policy* (CPUID/MSR) and the
+//! neutral exit dispatch live in the shared crate (`easy_hypervisor_vmm::policy`/`dispatch`); the
+//! block device is the shared `easy_hypervisor_vmm::virtio_blk_dev`. This file is only platform glue:
+//! entry, static heap, the `ExitCtx` impl over `SYS_VCPU_*`, MMIO MOV decode, and the run loop.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+extern crate easy_hypervisor_vmm;
+extern crate libeasyrt;
+
+use alloc::boxed::Box;
+use easy_hypervisor_vmm::dispatch::{self, ExitCtx, Outcome};
+use easy_hypervisor_vmm::hv::{Hypervisor, Vcpu, Vm};
+use easy_hypervisor_vmm::hv_easyos::{EasyosHv, EasyosVcpu, Sys};
+use easy_hypervisor_vmm::policy::GuestKind;
+use easy_hypervisor_vmm::virtio_blk_dev::VirtioBlkMmio;
+
+const LOG_UP: u64 = 0xE0_0000;
+const LOG_OK: u64 = 0xE0_0001;
+const LOG_VM: u64 = 0xE0_0002;
+const LOG_VC: u64 = 0xE0_0003;
+const LOG_RUN: u64 = 0xE0_0004;
+const LOG_BLK: u64 = 0xE0_0005;
+
+// virtio-mmio block MMIO base GPA, stashed by the kernel at region+0x1020.
+const VIRT_MMIO_BASE_DEFAULT: u64 = 0xF000_0000;
+
+// ---- static bump allocator (no extra region: the guest RAM region is the kernel's) ----
+struct Bump;
+static mut HEAP: [u8; 1 << 16] = [0u8; 1 << 16];
+static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+unsafe impl core::alloc::GlobalAlloc for Bump {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;
+        let cur = NEXT.load(core::sync::atomic::Ordering::Relaxed);
+        let aligned = (cur + layout.align() - 1) & !(layout.align() - 1);
+        let end = aligned + layout.size();
+        if end > (1 << 16) { return core::ptr::null_mut(); }
+        NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
+        base.add(aligned)
+    }
+    unsafe fn dealloc(&self, _p: *mut u8, _l: core::alloc::Layout) {}
+}
+#[global_allocator]
+static ALLOC: Bump = Bump;
+
+/// `ExitCtx` over the vCPU's `Sys` + the mapped guest region + the virtio-blk device.
+struct XCtx<'a> {
+    sys: &'a mut dyn Sys,
+    slot: u64,
+    region_va: u64,
+    region_pa: u64,
+    region_len: u64,
+    disk_va: u64,
+    disk_len: u64,
+    virt_base: u64,
+    blk: *mut VirtioBlkMmio,
+    tsc: u64,
+    kind: GuestKind,
+}
+
+impl XCtx<'_> {
+    /// Translate a guest virtual RIP to guest physical by walking the guest page tables (CR3). Only
+    /// the identity-ish low mapping the PVH trampoline uses is needed at entry; returns `rip`
+    /// unchanged (identity) if the walk fails. `passthru` low-memory is identity-mapped in EPT.
+    fn gva_to_gpa(&mut self, va: u64) -> u64 {
+        // The PVH 32-bit trampoline runs with paging off (CR0.PG=0), so VA == PA. For the 64-bit
+        // Linux path paging is on and CR3 walks are needed; the kernel's staged bzImage path boots
+        // with identity EPT and the loader's own tables. We only decode MMIO MOVs, which occur at
+        // low identity addresses in both paths before the guest installs its own mapping.
+        let _ = self;
+        va
+    }
+
+    fn guest_read_u8(&self, gpa: u64) -> u8 {
+        unsafe { core::ptr::read_volatile((self.region_va + gpa) as *const u8) }
+    }
+    fn gpr(&mut self, idx: u64) -> u64 { self.sys.getgpr(self.slot, idx) }
+    fn setgpr(&mut self, idx: u64, v: u64) { self.sys.setgpr(self.slot, idx, v); }
+}
+
+impl ExitCtx for XCtx<'_> {
+    fn guest_kind(&self) -> GuestKind { self.kind }
+    fn get_gpr(&mut self, idx: u64) -> u64 { self.sys.getgpr(self.slot, idx) }
+    fn set_gpr(&mut self, idx: u64, val: u64) { self.sys.setgpr(self.slot, idx, val); }
+    fn advance_rip(&mut self, n: u64) {
+        let rip = self.sys.vmread(self.slot, 0x681e);
+        self.sys.vmwrite(self.slot, 0x681e, rip.wrapping_add(n));
+    }
+    fn vmread(&mut self, field: u32) -> u64 { self.sys.vmread(self.slot, field) }
+    fn vmwrite(&mut self, field: u32, val: u64) { self.sys.vmwrite(self.slot, field, val); }
+    fn guest_write(&mut self, gpa: u64, bytes: &[u8]) {
+        for (i, b) in bytes.iter().enumerate() {
+            let dst = (self.region_va + gpa + i as u64) as *mut u8;
+            unsafe { core::ptr::write_volatile(dst, *b) };
+        }
+    }
+    fn tsc(&mut self) -> u64 {
+        // Return the real host TSC, matching the guest's native RDTSC (which is not trapped). A fake
+        // per-exit counter breaks guest timekeeping/calibration (RDMSR IA32_TSC is used in TSC
+        // verification/watchdog paths) and mis-scales the TSC-deadline timer emulation.
+        let lo: u32; let hi: u32;
+        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+        self.tsc = ((hi as u64) << 32) | lo as u64;
+        self.tsc
+    }
+    fn pio(&mut self, port: u16, _size: u8, is_write: bool, val: u64) -> u64 {
+        // 16550 UART (COM1). Writes to THR (0x3f8) go to our console; reads must report a transmitter
+        // that is always ready (LSR bit5 THRE, bit6 TEMT) or Linux's serial driver times out and returns
+        // EIO on write(2), so a userspace /init cannot print. IIR (0x3fa) reports "no interrupt".
+        if is_write {
+            if port == 0x3f8 { libeasyrt::console_put(val as u8); }
+            return 0;
+        }
+        match port {
+            0x3fd => 0x60, // LSR: THRE | TEMT (transmit empty) -> write() succeeds immediately
+            0x3fa => 0x01, // IIR: no pending interrupt
+            0x3f8 => 0x00, // RBR: no received byte
+            0x3fe => 0xb0, // MSR: CTS|DSR|DCD|RI asserted
+            _ => 0,
+        }
+    }
+    fn mmio(&mut self, gpa: u64, size: u8, is_write: bool, val: u64) -> u64 {
+        let off = gpa.wrapping_sub(self.virt_base);
+        if off < 0x1000 {
+            let blk = unsafe { &mut *self.blk };
+            if is_write {
+                // Only transport 0 (off<0x200) is real; ignore writes to transports 1-7 so a probe of
+                // an absent transport does not clobber the block device's registers.
+                if off >= 0x200 { return 0; }
+                let mut b = [0u8; 8];
+                for i in 0..size.min(8) as usize { b[i] = (val >> (i * 8)) as u8; }
+                blk.write(off, &b[..size as usize]);
+                // Service after any write in the virtio window (see service_mmio for why).
+                if off < 0x1000 {
+                    let disk = unsafe {
+                        core::slice::from_raw_parts(self.disk_va as *const u8, self.disk_len as usize)
+                    };
+                    let view = memview::RegionMem { base: self.region_va, len: self.region_len };
+                    blk.service(&view, disk);
+                }
+                0
+            } else {
+                // Only transport 0 (off<0x200) is a real device. QEMU microvm creates 8 virtio-mmio
+                // transports; an unused one still reports the virtio magic+version but DEVICE_ID 0, and
+                // NetBSD follows exactly that to detect "virtio present but no device here" and skip it.
+                // Mirror QEMU: MAGIC(0x0)=0x74726976, VERSION(0x4)=2, DEVICE_ID(0x8)=0 for off>=0x200.
+                if off >= 0x200 {
+                    let rel = off - 0x200; // register index within the absent transport
+                    return match rel & 0x1ff {
+                        0x000 => 0x7472_6976, // MAGIC "virt"
+                        0x004 => 2,           // VERSION
+                        _ => 0,               // DEVICE_ID 0, etc -> absent
+                    };
+                }
+                let mut b = [0u8; 8];
+                blk.read(off, &mut b[..size as usize]);
+                let mut v = 0u64;
+                for i in 0..size.min(8) as usize { v |= (b[i] as u64) << (i * 8); }
+                v
+            }
+        } else {
+            0
+        }
+    }
+    fn inject_irq(&mut self, vector: u8) {
+        if vector != 0 { self.sys.vmwrite(self.slot, 0x4016, 0x8000_0000u64 | (vector as u64)); }
+    }
+}
+
+// The virtio-blk device's `service` needs a `GuestMem` over the region. The easyos side already has
+/// `EasyosGuestMem`; but the disk region is the kernel's mapped region too. We build one from the
+/// vcpu's region base. To keep the server glue simple we expose a tiny view via the region VA.
+// (Handled through `Sys::mem_view` below — a `GuestMem` over the mapped guest RAM.)
+
+mod memview;
+use memview::RegionMem;
+
+/// Compute x86 instruction length for the MOV forms above (best effort; virtio-mmio uses absolute/
+/// RIP-relative 32/64-bit forms). `b1` is the ModRM byte.
+fn mov_len(op: u8, modrm: u8, is_imm: bool, size: usize) -> u64 {
+    let mut len = 2u64; // opcode + modrm
+    let md = modrm >> 6;
+    let rm = modrm & 7;
+    if md != 3 && rm == 4 { len += 1; } // SIB
+    match md {
+        1 => len += 1,       // disp8
+        2 => len += 4,       // disp32
+        _ => {}
+    }
+    if is_imm { len += if size == 1 { 1 } else { 4 }; }
+    len
+}
+
+struct EptScratch;
+impl EptScratch { const LAPIC: u64 = 0x0FE0_3000; const IOAPIC: u64 = 0x0FE0_5000; }
+
+/// Fill the KVM pvclock struct at guest physical `gpa` so the guest's clocksource advances.
+fn update_kvmclock(region_va: u64, gpa: u64) {
+    // tsc_to_system_mul for 2.9 GHz -> ns.
+    let mul: u32 = (((1_000_000_000u128) << 32) / 2_900_000_000u128) as u32;
+    let base = region_va + gpa;
+    let w32 = |o: u64, v: u32| unsafe { core::ptr::write_volatile((base + o) as *mut u32, v) };
+    let w64 = |o: u64, v: u64| unsafe { core::ptr::write_volatile((base + o) as *mut u64, v) };
+    let lo: u32; let hi: u32;
+    unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+    let tsc = ((hi as u64) << 32) | lo as u64;
+    // system_time = ns at tsc_timestamp. Use real host time so the guest's kvmclock ADVANCES.
+    let ns = (tsc as u128 * 1_000_000_000u128 / 2_900_000_000u128) as u64;
+    w32(0, 0xffff_ffff); // version odd (updating)
+    w64(8, tsc);         // tsc_timestamp = current TSC
+    w64(16, ns);         // system_time (ns at tsc_timestamp)
+    w32(24, mul);        // tsc_to_system_mul
+    unsafe { core::ptr::write_volatile((base + 28) as *mut u8, 0u8); } // tsc_shift
+    unsafe { core::ptr::write_volatile((base + 29) as *mut u8, 0u8); } // flags
+    unsafe { core::ptr::write_volatile((base + 30) as *mut u8, 0u8); }
+    unsafe { core::ptr::write_volatile((base + 31) as *mut u8, 0u8); }
+    w32(0, 0);           // version 0 (stable, even)
+}
+
+fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
+       disk_va: u64, disk_len: u64, virt_base: u64, blk: *mut VirtioBlkMmio, kind: GuestKind) {
+    let slot = vcpu.slot();
+    let mut tsc: u64 = 0;
+    let mut n: u64 = 0;
+    let mut hlt_seen = false;
+    let mut tsc_loop_seen = false;
+    let mut tsc_hits = 0;
+    // LAPIC timer model state (mirrors vmm_rs): decrement current-count from init-count at a fixed
+    // bus rate so the guest's TSC calibration / callout wheel sees time advance, and inject the
+    // LVT timer vector periodically so early-boot wait loops terminate.
+    let mut lapic_init_seen: u32 = 0;
+    let mut lapic_base_tsc: u64 = 0;
+    let mut lapic_fired: u32 = 0;
+    let mut lapic_last_tick: u64 = 0;
+    let mut hlt_last_tick: u64 = 0;
+    let mut tsc_deadline: u64 = 0;
+    let mut want_tick = false;
+    let mut iw_on = false;
+    let mut virtio_pending = false;
+    let mut virtio_vec: u64 = 0;
+    let mut timer_ready = false;
+    let mut last_host_tick: u64 = 0;
+    const LAPIC_BUS_HZ: u64 = 100_000_000;
+    // Real host TSC frequency from CPUID at run start (leaf 0x16 base MHz, else leaf 0x15 ratio),
+    // falling back to 2.9 GHz. Hardcoding a wrong value mis-scales the LAPIC timer model and the tick
+    // throttle so guest time races ahead of wall-clock (measured ~7x off with a 2.9 GHz constant on a
+    // 2.3 GHz host).
+    let HOST_TSC_HZ: u64 = unsafe {
+        let mut a=0u32; let mut bx=0u32; let mut cx=0u32; let mut dx=0u32;
+        core::arch::asm!("mov {t}, rbx", "cpuid", "mov {o:e}, ebx", "mov rbx, {t}",
+            t = out(reg) _, o = out(reg) bx, inout("eax") 0x16u32 => a, inout("ecx") 0u32 => cx, out("edx") dx);
+        let base_mhz = (a & 0xffff) as u64;
+        if base_mhz > 0 {
+            base_mhz * 1_000_000
+        } else {
+            let mut a2=0u32; let mut b2=0u32; let mut c2=0u32; let mut d2=0u32;
+            core::arch::asm!("mov {t}, rbx", "cpuid", "mov {o:e}, ebx", "mov rbx, {t}",
+                t = out(reg) _, o = out(reg) b2, inout("eax") 0x15u32 => a2, inout("ecx") 0u32 => c2, out("edx") d2);
+            if a2 != 0 && b2 != 0 { (c2 as u64).saturating_mul(b2 as u64) / a2 as u64 } else { 2_900_000_000 }
+        }
+    };
+    // kvmclock GPA (set by the guest via MSR_KVM_SYSTEM_TIME_NEW); we fill it periodically.
+    let mut kvmclock_gpa: u64 = 0;
+    let mut kvmclock_on = false;
+    let mut long_locked = false;
+    let read_tsc = || -> u64 {
+        let lo: u32; let hi: u32;
+        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+        ((hi as u64) << 32) | lo as u64
+    };
+    loop {
+        // VMX auto-clears the interrupt-window-exiting control on every VM-exit, so our cached flag
+        // must be reset at the top of each iteration (before the enable block) or we stop re-arming it
+        // and an idle (sti;hlt) guest never receives another tick. reason-7 sets it back to false after
+        // consuming the pending interrupt; other exits fall through here with it cleared.
+        iw_on = false;
+        // --- LAPIC timer + long-mode handling (PVH), before each entry ---
+        {
+            let sys = vcpu.sys_mut();
+            // EFER.LMA and entry-control IA-32e must equal (CR0.PG && EFER.LME) at VM-entry
+            // (SDM 26.3.1.4). The guest's WRMSR(EFER) masks out LMA (hardware-managed), and CR0 is
+            // guest-owned, so we derive both here. BUT during FreeBSD's 32->64 pmap trampoline there
+            // is a window where CR0.PG briefly reads 0 while the guest is already a 64-bit code
+            // segment (CS.L=1) with LMA=1; re-deriving then would clear LMA/IA-32e and make the next
+            // VM-entry fail (error 7). So once we have SEEN the guest in long mode (LMA=1 && CS.L=1),
+            // LOCK it: keep LMA=1 + IA-32e=1 for all later entries and never flip them again.
+            let cs_ar = sys.vmread(slot, 0x4816);        // GUEST_CS access rights
+            let cs_l = (cs_ar & (1u64 << 13)) != 0;      // code segment L bit (64-bit)
+            let efer = sys.vmread(slot, 0x2806);
+            let lma = (efer & (1u64 << 10)) != 0;
+            if !long_locked && lma && cs_l {
+                long_locked = true;
+                libeasyrt::log(0xC7A0); // long mode locked
+            }
+            let cr0 = sys.vmread(slot, 0x6800);
+            if n < 30 {
+                libeasyrt::log(0xC7B0u64 | ((cr0 & 0xffff) << 16));
+                libeasyrt::log(0xC7B1u64 | ((efer & 0xffff) << 16));
+                libeasyrt::log(0xC7B2u64 | (((efer >> 16) & 0xffff) << 16));
+            }
+            let want64 = (cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0;
+            let _ = long_locked;
+            let entc = sys.vmread(slot, 0x4012u32);
+            let efer_now = if want64 { efer | (1u64 << 10) } else { efer & !(1u64 << 10) };
+            if efer_now != efer {
+                sys.vmwrite(slot, 0x2806, efer_now);
+                if n < 30 {
+                    let back = sys.vmread(slot, 0x2806);
+                    libeasyrt::log(0xC7B3u64 | ((back & 0xffff) << 16));
+                    libeasyrt::log(0xC7B4u64 | (((back >> 16) & 0xffff) << 16));
+                }
+            }
+            let ent_now = if want64 { entc | (1u64 << 9) } else { entc & !(1u64 << 9) };
+            if ent_now != entc { sys.vmwrite(slot, 0x4012u32, ent_now); }
+            // LAPIC backing page inside the region.
+            let lb = region_va + EptScratch::LAPIC;
+            let rd = |o: u64| -> u32 { unsafe { core::ptr::read_volatile((lb + o) as *const u32) } };
+            let wr = |o: u64, v: u32| unsafe { core::ptr::write_volatile((lb + o) as *mut u32, v) };
+            let init = rd(0x380);
+            let lvt = rd(0x320);
+            if init != lapic_init_seen { libeasyrt::log(0xBE20u64 | ((init as u64 & 0xffff) << 16)); }
+            if n % 2000 == 0 { libeasyrt::log(0xBE21u64 | ((lvt as u64 & 0xffff) << 16)); }
+            let periodic = (lvt & (1u32 << 17)) != 0;
+            let masked = (lvt & (1u32 << 16)) != 0;
+            if init != lapic_init_seen { lapic_init_seen = init; lapic_base_tsc = read_tsc(); }
+            if init != 0 {
+                let now = read_tsc();
+                let elapsed = (now.wrapping_sub(lapic_base_tsc) as u128 * LAPIC_BUS_HZ as u128 / HOST_TSC_HZ as u128) as u64;
+                let initv = init as u64;
+                if elapsed < initv {
+                    wr(0x390, (initv - elapsed) as u32);
+                } else {
+                    let periods = if periodic { elapsed / initv } else { 1 };
+                    let adv = ((periods * initv) as u128 * HOST_TSC_HZ as u128 / LAPIC_BUS_HZ as u128) as u64;
+                    lapic_base_tsc = lapic_base_tsc.wrapping_add(adv);
+                    let rem = (now.wrapping_sub(lapic_base_tsc) as u128 * LAPIC_BUS_HZ as u128 / HOST_TSC_HZ as u128) as u64;
+                    wr(0x390, if rem < initv { (initv - rem) as u32 } else { init as u32 });
+                    let svr = rd(0xF0);
+                    let vec = (lvt & 0xff) as u64;
+                    let guest_if = (sys.vmread(slot, 0x6820) & (1 << 9)) != 0;
+                    let idt_ok = sys.vmread(slot, 0x6818) != 0;
+                    // For a one-shot timer the guest re-arms with the same init each tick, so
+                    // (periods != lapic_fired) never re-fires. Gate one-shot on "this armed period has
+                    // elapsed" (elapsed >= initv) and reset the phase on each fire; periodic keeps the
+                    // (periods != lapic_fired) gate.
+                    let fire_gate = if periodic { (periods as u32) != lapic_fired } else { elapsed >= initv };
+                    let should_fire = !masked && (svr & (1 << 8)) != 0 && guest_if && idt_ok
+                        && vec >= 0x20 && vec < 0xff && fire_gate;
+                    if should_fire {
+                        // Throttle LAPIC-driven ticks to at most ~1 kHz of REAL time so guest callout
+                        // /softclock timing tracks wall-clock (a per-HLT tick made it race ~70x).
+                        let now2 = read_tsc();
+                        if now2.wrapping_sub(lapic_last_tick) >= HOST_TSC_HZ / 500 {
+                            lapic_last_tick = now2;
+                            want_tick = true;
+                        }
+                        lapic_fired = periods as u32;
+                        if !periodic {
+                            // One-shot: NetBSD re-arms LVT/init with the SAME value each tick, so the
+                            // (periods != lapic_fired) gate would never fire again. Reset the phase so
+                            // the next armed period counts from scratch and fires.
+                            lapic_base_tsc = read_tsc();
+                            lapic_fired = 0;
+                        }
+                    }
+                }
+            }
+            // kvmclock: fill the pvclock struct every 8th exit so the guest's clocksource advances.
+            if kvmclock_on && n % 8 == 0 && kvmclock_gpa < 0x0fff_0000 {
+                update_kvmclock(region_va, kvmclock_gpa);
+            }
+            // virtio-mmio IRQ: a virtio-blk I/O completed (service() set interrupt_status). Route it
+            // through interrupt-window exiting (like the LAPIC tick) rather than a raw 0x4016 write,
+            // because a raw external-interrupt injection isn't reliably delivered to the guest here.
+            // With the IOAPIC EPT-mapped (FreeBSD/NetBSD), the guest's IOREGSEL/IOWIN writes land in the
+            // IOAPIC scratch page, not a trapped model, so service_ioapic never sees them. Poll the
+            // scratch: [0]=last IOREGSEL, [0x10]=last IOWIN. When the selector is the low word of the
+            // GSI-5 (0x10+2*5=0x1A) or GSI-10 (0x24) redirection entry, latch the vector so virtio
+            // completions can be injected on it.
+            {
+                let sb = region_va + EptScratch::IOAPIC;
+                let sel = unsafe { core::ptr::read_volatile((sb) as *const u32) };
+                let win = unsafe { core::ptr::read_volatile((sb + 0x10) as *const u32) };
+                if (sel == 0x10 + 2*5 || sel == 0x10 + 2*10) {
+                    let vec = (win & 0xff) as u32;
+                    if vec >= 0x20 && vec < 0xff {
+                        const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
+                        unsafe { core::ptr::write_volatile((region_va + VEC10_SCRATCH) as *mut u32, vec); }
+                    }
+                }
+            }
+            if unsafe { (*blk).irq_pending() } {
+                // Level-triggered, but re-raise periodically while the line stays asserted: a driver may
+                // drain the used ring without writing InterruptACK (0x64), leaving irq_pending() true.
+                // Re-pulsing every few exits guarantees each batch of completions gets an interrupt so
+                // the block layer keeps issuing the next read (needed to mount ext4 sector-by-sector).
+                // Level-triggered line, but raise only ONE pending injection per new used element. A
+                // per-loop repulse armed interrupt-window continuously and re-injected an external
+                // interrupt into a guest that was mid-sequence, stampeding it into a bogus RIP
+                // (FreeBSD jumped to a DMAP address and never progressed). Debounce on used.idx.
+                const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
+                let vec = unsafe { core::ptr::read_volatile((region_va + VEC10_SCRATCH) as *const u32) } as u64;
+                let (_na, nu) = unsafe { (*blk).indices() };
+                static mut LAST_NU: u16 = 0xFFFF;
+                let is_new = unsafe { let n=LAST_NU; LAST_NU = nu; n != nu };
+                if is_new && vec >= 0x20 && vec < 0xff && !virtio_pending {
+                    virtio_pending = true; virtio_vec = vec;
+                }
+            }
+        }
+
+        // Ticks are driven by the guest's own TSC_DEADLINE (MSR 0x6E0): when the host TSC reaches the
+        // armed deadline, deliver a LAPIC tick (interrupt-window, vector 0xEC). Linux re-arms 0x6E0 from
+        // lapic_next_deadline after each tick, giving a real 100 Hz-ish tick stream tied to guest time.
+        // (A separate 'tick every 500 exits' rule was removed: it caused a reason-7 interrupt-window
+        // exit storm - 469/562 samples - that starved real guest execution.)
+        {
+            if tsc_deadline != 0 && read_tsc() >= tsc_deadline {
+                want_tick = true;
+                tsc_deadline = 0;
+            }
+            // Host-TSC-driven ~1 kHz tick while the clockevent is up: guarantees a steady tick stream
+            // (guest jiffies advance ~1:1 with wall) regardless of how sparsely the guest re-arms 0x6E0.
+            if timer_ready {
+                let now = read_tsc();
+                if now.wrapping_sub(last_host_tick) >= HOST_TSC_HZ / 1000 {
+                    last_host_tick = now;
+                    want_tick = true;
+                }
+            }
+        }
+        // Interrupt-window exiting: if a LAPIC tick or a virtio completion is pending, enable it so we
+        // VM-exit at the next IF=1 / non-blocking guest point and inject there (reliable delivery).
+        if (want_tick || virtio_pending) && !iw_on {
+            let pri = vcpu.sys_mut().vmread(slot, 0x4002);
+            vcpu.sys_mut().vmwrite(slot, 0x4002, pri | (1u64 << 2));
+            iw_on = true;
+        }
+
+        // Enable the VMX preemption timer once the guest runs 64-bit kernel code (RIP > 4 GiB).
+        // For PVH it is a no-exit-spin watchdog; for Linux (idle=poll, which never HLTs) it is the
+        // SOLE source of periodic VM-exits, so the run loop keeps servicing the virtio-blk used ring
+        // and delivering ticks even if a driver skips a QUEUE_NOTIFY (event suppression) or the guest
+        // spins in a kernel __delay. Without it, large-ELF demand-paging reads stall. (Enabling it
+        // during the 32-bit PVH stub at 0x93b013 livelocked, hence the RIP gate.)
+        {
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            if rip > 0x1_0000_0000 {
+                static mut ARMED: bool = false;
+                unsafe { if !ARMED {
+                    let pin = vcpu.sys_mut().vmread(slot, 0x4000);
+                    vcpu.sys_mut().vmwrite(slot, 0x4000, pin | (1u64 << 6));
+                    vcpu.sys_mut().vmwrite(slot, 0x482E, 0x4000);
+                    ARMED = true;
+                } }
+            }
+        }
+        // Poll the virtio-blk queue each iteration: FreeBSD's vtblk_poll_request polls the used ring
+        // and may never issue a QUEUE_NOTIFY MMIO write, so relying on the notify path alone would
+        // leave its request unserviced (root-mount read hangs). service() is a cheap no-op when the
+        // avail ring has no new descriptors.
+        {
+            let disk = unsafe { core::slice::from_raw_parts(disk_va as *const u8, disk_len as usize) };
+            let view = RegionMem { base: region_va, len: region_len };
+            unsafe { (*blk).service(&view, disk); }
+        }
+        let raw = vcpu.sys_mut().vcpu_run(slot);
+        if n < 12 { libeasyrt::log(0xDB00u64 | ((raw & 0xffff) << 16)); }
+        {
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            if rip == 0x93b08a && n < 20 {
+                let q = vcpu.sys_mut().exitinfo(slot, 0);
+                libeasyrt::log(0xBE30u64 | ((raw & 0xffff) << 16));
+                libeasyrt::log(0xBE31u64 | ((q & 0xffff) << 16));
+                libeasyrt::log(0xBE32u64 | (((q >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xBE33u64 | (((q >> 32) & 0xffff) << 16));
+            }
+        }
+        if n < 400 {
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            libeasyrt::log(0xDB01u64 | ((rip & 0xffff) << 16));
+            libeasyrt::log(0xDB02u64 | (((rip >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xDB03u64 | (((rip >> 32) & 0xffff) << 16));
+        }
+        // Periodic RIP sample (allowed tag 0xDB04/05/06) every 5000 exits to see progress/spin.
+        if n % 5000 == 0 {
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            libeasyrt::log(0xDB04u64 | ((rip & 0xffff) << 16));
+            libeasyrt::log(0xDB05u64 | (((rip >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xDB06u64 | (((rip >> 32) & 0xffff) << 16));
+        }
+        // One-shot at the TSC delay/wait loop: dump R8 (tick threshold), RDI (start TSC), RAX:RDX
+        // (current rdtsc at the last exit), plus RSP, to tell "r8 enormous" from "rdtsc frozen".
+        if tsc_hits < 8 {
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            if rip == 0xffff_ffff_8273_54c7 || rip == 0xffff_ffff_8273_54bc || rip == 0xffff_ffff_8273_54f2 {
+                tsc_hits += 1;
+                let emit = |base: u64, v: u64| {
+                    libeasyrt::log(base | ((v & 0xffff) << 16));
+                    libeasyrt::log(base + 1 | (((v >> 16) & 0xffff) << 16));
+                    libeasyrt::log(base + 2 | (((v >> 32) & 0xffff) << 16));
+                    libeasyrt::log(base + 3 | (((v >> 48) & 0xffff) << 16));
+                };
+                emit(0xDBA0, vcpu.sys_mut().getgpr(slot, 8)); // R8 threshold
+                emit(0xDBA4, vcpu.sys_mut().getgpr(slot, 7)); // RDI start TSC
+                emit(0xDBA8, vcpu.sys_mut().getgpr(slot, 0)); // RAX
+                emit(0xDBAC, vcpu.sys_mut().getgpr(slot, 2)); // RDX
+                emit(0xDBB0, vcpu.sys_mut().getgpr(slot, 9)); // R9
+            }
+        }
+        // One-shot: after decompression should have written the kernel to guest phys 0x1000000, dump
+        // the first bytes there and at the ELF entry (0x3f26440) to confirm the decompressed image is
+        // correct (expect 66 90 0f ae e8 at 0x1000000, 49 89 f7 ... at 0x3f26440).
+        if n == 3000 {
+            let rd = |gpa: u64| -> u64 { unsafe { core::ptr::read_volatile((region_va + (gpa & 0x0fff_ffff)) as *const u64) } };
+            let p0 = rd(0x1000000);
+            let p1 = rd(0x3f26440);
+            libeasyrt::log(0xDB70u64 | ((p0 & 0xffff) << 16));
+            libeasyrt::log(0xDB71u64 | (((p0 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xDB72u64 | (((p0 >> 32) & 0xffff) << 16));
+            libeasyrt::log(0xDB73u64 | ((p1 & 0xffff) << 16));
+            libeasyrt::log(0xDB74u64 | (((p1 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xDB75u64 | (((p1 >> 32) & 0xffff) << 16));
+        }
+        if raw == u64::MAX {
+            libeasyrt::console_write(b"[easyemu] vcpu_run u64::MAX\n");
+            return;
+        }
+        // Clear the VM-entry interrupt-info slot after each exit (nested KVM doesn't clear it).
+        vcpu.sys_mut().vmwrite(slot, 0x4016, 0);
+        if n == 0 { libeasyrt::log(0xDE01);
+            unsafe {
+            }
+        }
+        if n % 1000 == 0 { libeasyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
+        let r16 = raw & 0xffff;
+        if r16 == 52 {
+            if kind == GuestKind::Pvh { static mut W: u64=0; unsafe { W+=1; if W%500==0 && W<=30000 { let rp=vcpu.sys_mut().vmread(slot,0x681e); libeasyrt::log(0xE0C5u64|((rp&0xffff)<<16)); libeasyrt::log(0xE0C6u64|(((rp>>16)&0xffff)<<16)); libeasyrt::log(0xE0C7u64|(((rp>>32)&0xffff)<<16)); } } }
+            // VMX preemption-timer exit. It fires regularly even after the guest switches clocksource to
+            // tsc (when it stops re-arming MSR 0x6E0). Use it as the tick source: request a LAPIC tick so
+            // the guest keeps getting timer interrupts (need_resched etc.). Re-arm the preemption timer so
+            // it keeps firing (it's one-shot and stays expired otherwise).
+            // Only tick once Linux has armed the TSC-deadline timer (clockevent handler registered); a
+            // tick before that is reported as 'Spurious LAPIC timer interrupt' and shuts the timer down.
+            if timer_ready {
+                let lb = region_va + EptScratch::LAPIC;
+                let lvt_vec = (unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) } & 0xff) as u64;
+                let vec = if lvt_vec != 0 { lvt_vec } else { 0xEC };
+                // Direct VM-entry external-interrupt injection (event_handler is registered after the
+                // guest arms 0x6E0, so this is accepted, not spurious). Avoids an extra interrupt-window
+                // exit per tick, roughly halving the per-tick VM-exit cost.
+                vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+            }
+            vcpu.sys_mut().vmwrite(slot, 0x482E, 0x4000);
+        }
+        if r16 == 7 && iw_on {
+            // Interrupt-window exit: the guest is at an IF=1, non-blocking point. Deliver a pending
+            // virtio-blk completion first (if any), else the LAPIC tick; 0x4016 is 0 from the clear above.
+            let lb = region_va + EptScratch::LAPIC;
+            let vec_opt: Option<u64> = if virtio_pending {
+                let v = virtio_vec;
+                virtio_pending = false;
+                Some(v)
+            } else {
+                let lvt_raw = unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) };
+                let lvt_vec = (lvt_raw & 0xff) as u64;
+                let masked = (lvt_raw & (1 << 16)) != 0;
+                want_tick = false;
+                if kind == GuestKind::Pvh {
+                    // PVH: only inject the vector the guest actually programmed into LVT Timer, and only
+                    // if unmasked. Injecting a bogus 0xEC when LVT is 0 made NetBSD take a #GP in its
+                    // idle `ret` (no IDT entry for it). If unset/masked, skip injection entirely.
+                    if !masked && lvt_vec >= 0x20 && lvt_vec < 0xff { Some(lvt_vec) } else { None }
+                } else {
+                    Some(if lvt_vec != 0 { lvt_vec } else { 0xEC })
+                }
+            };
+            if let Some(vec) = vec_opt {
+                vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+            }
+            let pri = vcpu.sys_mut().vmread(slot, 0x4002);
+            vcpu.sys_mut().vmwrite(slot, 0x4002, pri & !(1u64 << 2));
+            iw_on = false;
+            n += 1;
+            continue;
+        }
+        if r16 == 0xFFFF {
+            // VM-entry FAILED. The kernel stashed the VM-instruction-error in last_exit_qual
+            // (exitinfo(slot,0)). Log it + RIP so we can see which VMCS field is invalid.
+            let ie = vcpu.sys_mut().exitinfo(slot, 0);
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            let cr0 = vcpu.sys_mut().vmread(slot, 0x6800);
+            let cr4 = vcpu.sys_mut().vmread(slot, 0x6804);
+            let efer = vcpu.sys_mut().vmread(slot, 0x2806);
+            let intr = vcpu.sys_mut().vmread(slot, 0x4016);
+            libeasyrt::log(0xC720u64 | ((ie & 0xffff) << 16));      // VM-instruction-error
+            libeasyrt::log(0xC701u64 | ((rip & 0xffff) << 16));
+            libeasyrt::log(0xC702u64 | (((rip >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC706u64 | ((cr0 & 0xffff) << 16));
+            libeasyrt::log(0xC708u64 | ((cr4 & 0xffff) << 16));
+            libeasyrt::log(0xC721u64 | ((efer & 0xffff) << 16));
+            libeasyrt::log(0xC730u64 | ((intr & 0xffff) << 16));     // 0x4016 intr-info
+            // Control fields (error 7 = invalid control field). Log ENTRY/EXIT/PRIMARY/SECONDARY/PIN.
+            let ent = vcpu.sys_mut().vmread(slot, 0x4012);
+            let exi = vcpu.sys_mut().vmread(slot, 0x400c);
+            let pri = vcpu.sys_mut().vmread(slot, 0x4002);
+            let sec = vcpu.sys_mut().vmread(slot, 0x401e);
+            let pin = vcpu.sys_mut().vmread(slot, 0x4000);
+            let eptp = vcpu.sys_mut().vmread(slot, 0x201a);
+            libeasyrt::log(0xC731u64 | ((ent & 0xffff) << 16));
+            libeasyrt::log(0xC732u64 | ((exi & 0xffff) << 16));
+            libeasyrt::log(0xC733u64 | ((pri & 0xffff) << 16));
+            libeasyrt::log(0xC734u64 | ((sec & 0xffff) << 16));
+            libeasyrt::log(0xC735u64 | ((pin & 0xffff) << 16));
+            libeasyrt::log(0xC736u64 | ((eptp & 0xffff) << 16));
+            libeasyrt::console_write(b"[easyemu] VMFAIL (VM-entry failed)\n");
+            return;
+        }
+        if r16 == 0 {
+            // Exception exit (we trap #PF/#GP via the exception bitmap). Reinject faithfully so the
+            // guest's own IDT handler runs (VM-entry interruption info 0x4016 + error code 0x4018).
+            let info = vcpu.sys_mut().vmread(slot, 0x4404); // VM-exit interruption info
+            let errc = vcpu.sys_mut().vmread(slot, 0x4406); // VM-exit interruption error code
+            let ei = (info & 0x7ff) | (1u64 << 31); // keep vector/type/deliver-err, set valid
+            vcpu.sys_mut().vmwrite(slot, 0x4016, ei);
+            if info & (1 << 11) != 0 {
+                vcpu.sys_mut().vmwrite(slot, 0x4018, errc & 0xffff_ffff);
+            }
+            { static mut EX: u64=0; unsafe { EX+=1; if EX<=80 || (kind==GuestKind::Pvh && EX<=2000) {
+                let vec = info & 0xff;
+                let cr2 = vcpu.sys_mut().exitinfo(slot, 30);
+                let rif = vcpu.sys_mut().vmread(slot, 0x681e);
+                libeasyrt::log(0xC701u64 | ((vec & 0xffff) << 16));       // vector
+                libeasyrt::log(0xC704u64 | ((cr2 & 0xffff) << 16));       // CR2 lo
+                libeasyrt::log(0xC705u64 | (((cr2 >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xC706u64 | (((cr2 >> 32) & 0xffff) << 16)); // CR2 hi
+                libeasyrt::log(0xC707u64 | ((rif & 0xffff) << 16));       // faulting RIP lo
+            } } }
+            n += 1;
+            if n >= 400_000_000 { break; }
+            continue;
+        }
+        if r16 == 2 {
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            let cr2 = vcpu.sys_mut().exitinfo(slot, 30);
+            let cr0 = vcpu.sys_mut().vmread(slot, 0x6800);
+            let cr3 = vcpu.sys_mut().vmread(slot, 0x6802);
+            let cr4 = vcpu.sys_mut().vmread(slot, 0x6804);
+            libeasyrt::log(0xC701u64 | ((rip & 0xffff) << 16));       // RIP lo (C7 allowed)
+            libeasyrt::log(0xC702u64 | (((rip >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC703u64 | (((rip >> 32) & 0xffff) << 16));
+            libeasyrt::log(0xC704u64 | ((cr2 & 0xffff) << 16));       // CR2 (faulting addr)
+            libeasyrt::log(0xC705u64 | (((cr2 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC709u64 | (((cr2 >> 32) & 0xffff) << 16));
+            libeasyrt::log(0xC70Au64 | (((cr2 >> 48) & 0xffff) << 16));
+            libeasyrt::log(0xC70Bu64 | (((rip >> 32) & 0xffff) << 16));
+            libeasyrt::log(0xC70Cu64 | (((rip >> 48) & 0xffff) << 16));
+            libeasyrt::log(0xC706u64 | ((cr0 & 0xffff) << 16));
+            libeasyrt::log(0xC707u64 | ((cr3 & 0xffff) << 16));       // CR3 lo
+            libeasyrt::log(0xC708u64 | ((cr4 & 0xffff) << 16));
+            // Walk the guest's page tables (CR3) for the faulting VA to see if the walk target is
+            // outside the 256 MiB region/EPT. Dump PML4E/PDPTE/PDE/PTE (tags C710..C717).
+            let va = cr2;
+            let rdw = |g: u64| -> u64 { unsafe { core::ptr::read_volatile((region_va + (g & 0x0fff_ffff)) as *const u64) } };
+            let c3 = cr3 & !0xfff;
+            let i4 = (va >> 39) & 0x1ff;
+            let i3 = (va >> 30) & 0x1ff;
+            let i2 = (va >> 21) & 0x1ff;
+            let i1 = (va >> 12) & 0x1ff;
+            let e4 = rdw(c3 + i4 * 8);
+            let e3 = rdw((e4 & 0x000f_ffff_ffff_f000) + i3 * 8);
+            let e2 = rdw((e3 & 0x000f_ffff_ffff_f000) + i2 * 8);
+            libeasyrt::log(0xC710u64 | ((c3 & 0xffff) << 16));       // CR3 low (region offset)
+            libeasyrt::log(0xC711u64 | ((e4 & 0xffff) << 16));       // PML4E low
+            libeasyrt::log(0xC712u64 | (((e4 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC713u64 | ((e3 & 0xffff) << 16));       // PDPTE low
+            libeasyrt::log(0xC714u64 | (((e3 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC715u64 | ((e2 & 0xffff) << 16));       // PDE low
+            libeasyrt::log(0xC716u64 | (((e2 >> 16) & 0xffff) << 16));
+            libeasyrt::log(0xC717u64 | (((va >> 32) & 0xffff) << 16)); // VA high bits
+            let _ = i1;
+            let ie = vcpu.sys_mut().exitinfo(slot, 0); // VM-instruction-error (on VM-entry failure)
+            let efer = vcpu.sys_mut().vmread(slot, 0x2806);
+            let pat = vcpu.sys_mut().vmread(slot, 0x2804);
+            libeasyrt::log(0xC720u64 | ((ie & 0xffff) << 16));        // VM-instruction-error
+            libeasyrt::log(0xC721u64 | ((efer & 0xffff) << 16));      // EFER
+            libeasyrt::log(0xC722u64 | ((pat & 0xffff) << 16));       // PAT low
+            {
+                // Post-fault guest memory: did the decompressor's `add [0x118a002],rax` GDT-base
+                // patch take effect (base should be 0x118a010)? And what is RSP? And entry bytes?
+                let rd = |gpa: u64| -> u64 { unsafe { core::ptr::read_volatile((region_va + (gpa & 0x0fff_ffff)) as *const u64) } };
+                let gdt_base = rd(0x118a002);   // patched GDT base field
+                let gdt2 = rd(0x118a020);       // GDT selector 0x10 target
+                let rsp = vcpu.sys_mut().vmread(slot, 0x681c);
+                libeasyrt::log(0xC730u64 | ((gdt_base & 0xffff) << 16));
+                libeasyrt::log(0xC731u64 | (((gdt_base >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xC732u64 | (((gdt_base >> 32) & 0xffff) << 16));
+                libeasyrt::log(0xC733u64 | ((gdt2 & 0xffff) << 16));
+                libeasyrt::log(0xC734u64 | (((gdt2 >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xC735u64 | (((gdt2 >> 32) & 0xffff) << 16));
+                libeasyrt::log(0xC736u64 | ((rsp & 0xffff) << 16));
+                libeasyrt::log(0xC737u64 | (((rsp >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xC738u64 | (((rsp >> 32) & 0xffff) << 16));
+                // The decompressor computes RSP from [rsi+0x260](init_size) and [rsi+0x230](align)
+                // with rsi=boot_params=0x90000. RSP at fault was 0x1fff99000 (huge) -> init_size or
+                // alignment is being read wrong. Dump what's actually at boot_params+0x230/+0x260.
+                let a230 = rd(0x90230);
+                let a260 = rd(0x90260);
+                libeasyrt::log(0xC740u64 | ((a230 & 0xffff) << 16));
+                libeasyrt::log(0xC741u64 | ((a260 & 0xffff) << 16));
+                libeasyrt::log(0xC742u64 | (((a260 >> 16) & 0xffff) << 16));
+                // entry bytes at 0x100200 to confirm the staged image
+                let e0 = rd(0x100200);
+                libeasyrt::log(0xC743u64 | ((e0 & 0xffff) << 16));
+            }
+            libeasyrt::console_write(b"[easyemu] TRIPLE FAULT at mov cr0 (paging enable)\n");
+            return;
+        }
+        if r16 == 10 {
+            libeasyrt::log(0xDE0A);
+            // CPUID VM-exit: leaf=EAX, subleaf=ECX. Execute host CPUID, apply the shared guest policy,
+            // write EAX:EBX:ECX:EDX back, advance RIP by 2 (CPUID length).
+            let mut c = XCtx {
+                sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
+                disk_va, disk_len, virt_base, blk, tsc, kind,
+            };
+            let leaf = c.get_gpr(0) as u32; // RAX
+            let sub = c.get_gpr(1) as u32;  // RCX
+            if n < 30 {
+                let rr = c.vmread(0x681e);
+                libeasyrt::log(0xDB10u64 | ((rr & 0xffff) << 16));
+                libeasyrt::log(0xDB11u64 | (((rr >> 16) & 0xffff) << 16));
+                libeasyrt::log(0xDB12u64 | ((leaf as u64 & 0xffff) << 16)); // leaf
+            }
+            let (a, b, cc, d);
+            unsafe {
+                core::arch::asm!(
+                    "push rbx",
+                    "cpuid",
+                    "mov {ebx:e}, ebx",
+                    "pop rbx",
+                    inout("eax") leaf => a,
+                    inout("ecx") sub => cc,
+                    ebx = out(reg) b,
+                    out("edx") d,
+                );
+            }
+            let r = easy_hypervisor_vmm::policy::cpuid(leaf, sub, [a, b, cc, d], kind);
+            c.set_gpr(0, r[0] as u64); // EAX
+            c.set_gpr(3, r[1] as u64); // EBX
+            c.set_gpr(1, r[2] as u64); // ECX
+            c.set_gpr(2, r[3] as u64); // EDX
+            c.advance_rip(2);
+            tsc = c.tsc;
+            n += 1;
+            if n >= 400_000_000 { break; }
+            continue;
+        }
+        if r16 == 12 && n < 64 { libeasyrt::log(0xDE02 | (12u64 << 16)); }
+        if r16 == 12 {
+            // HLT: the guest is idle-waiting. The shared dispatch returns Continue but does not advance
+            // RIP, so a guest that HLTs without a pending timer IRQ would re-enter the same HLT forever
+            // (observed: 21k identical entries at the kernel's halt). Advance RIP past the HLT (1 byte)
+            // so it makes progress; if a real interrupt is pending it will still be delivered first.
+            let rip = vcpu.sys_mut().vmread(slot, 0x681e);
+            if !hlt_seen {
+                hlt_seen = true;
+                // First halt: dump guest state (cleanly spaced tags) to tell panic-halt from idle-wait.
+                let emit = |base: u64, v: u64| {
+                    libeasyrt::log(base | ((v & 0xffff) << 16));
+                    libeasyrt::log(base + 1 | (((v >> 16) & 0xffff) << 16));
+                    libeasyrt::log(base + 2 | (((v >> 32) & 0xffff) << 16));
+                };
+                emit(0xDB40, rip);
+                emit(0xDB44, vcpu.sys_mut().getgpr(slot, 7)); // RDI
+                emit(0xDB48, vcpu.sys_mut().getgpr(slot, 6)); // RSI
+                emit(0xDB4C, vcpu.sys_mut().getgpr(slot, 5)); // RBP
+                emit(0xDB50, vcpu.sys_mut().getgpr(slot, 2)); // RDX
+                emit(0xDB54, vcpu.sys_mut().getgpr(slot, 0)); // RAX
+                emit(0xDB58, vcpu.sys_mut().vmread(slot, 0x681c)); // RSP
+                emit(0xDB5C, vcpu.sys_mut().vmread(slot, 0x6802)); // CR3
+            }
+            // PVH: deliver the LAPIC timer interrupt to wake the halted (idle) CPU. FreeBSD's idle
+            // is `sti; hlt`; it programmed the LAPIC periodic timer (LVT 0x320, e.g. vector 0xEF) but
+            // our tick gate is the Linux TSC-deadline MSR, so nothing wakes it. Inject the LVT vector
+            // via VM-entry external-interrupt so the timer ISR runs and the kernel keeps progressing.
+            if kind == GuestKind::Pvh {
+                // Delivery of a pending interrupt at the HLT exit fails VM-entry (invalid guest state:
+                // interrupt pending but IF=0 from the preceding `sti; hlt` shadow). Advance RIP past the
+                // HLT (1 byte). Do NOT request a tick here: NetBSD idles (sti;hlt) continuously and an
+                // unconditional per-HLT tick made guest time race ~70x (every idle poll counted as a
+                // timer tick). The LAPIC timer model above delivers the real, wall-clock-throttled tick.
+                // Wake the idle CPU at ~1 kHz of REAL time (throttled) so guest callout/softclock
+                // keeps running to complete deferred config (NetBSD ld0 config_interrupts). Unthrottled
+                // per-HLT ticking raced guest time ~70x; no ticking at all left it idle forever.
+                let nowt = read_tsc();
+                // Wake the idle CPU at ~100 Hz (NetBSD hardclock rate). Advance RIP past the HLT; the
+                // interrupt-window path (reason 7) delivers the timer vector at the next IF=1 point. A
+                // direct VM-entry 0x4016 injection at the HLT exit fails VM-entry (invalid guest state,
+                // reason 33) under nested VMX, so we rely on interrupt-window exiting.
+                if nowt.wrapping_sub(hlt_last_tick) >= HOST_TSC_HZ / 100 {
+                    hlt_last_tick = nowt;
+                    want_tick = true;
+                }
+                vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
+                n += 1;
+                if n >= 400_000_000 { break; }
+                continue;
+            }
+            vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
+            n += 1;
+            if n >= 400_000_000 { break; }
+            continue;
+        }
+
+        // MMIO (EPT violation) exits: service the virtio-mmio/IOAPIC/LAPIC backing, advance RIP.
+        if r16 == 48 {
+            // The faulting guest-physical address is VMCS GUEST_PHYSICAL_ADDRESS (0x2400), NOT the
+            // exit-qualification (which is EPT-violation detail). With paging on, the RIP is a guest
+            // VIRTUAL address -> translate via the guest page tables (CR3) to fetch the instruction.
+            let gpa = vcpu.sys_mut().exitinfo(slot, 0); // kernel now stores GUEST_PHYSICAL_ADDRESS(0x2400) for reason 48
+            let cr3 = vcpu.sys_mut().vmread(slot, 0x6802);
+            let gva = vcpu.sys_mut().vmread(slot, 0x681e); // RIP (guest virtual)
+            let cr0 = vcpu.sys_mut().vmread(slot, 0x6800);
+            let rpa = if cr0 & (1u64 << 31) == 0 { gva } else { gva_to_gpa(region_va, cr3, gva) };
+            let mut c = XCtx {
+                sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
+                disk_va, disk_len, virt_base, blk, tsc, kind,
+            };
+            let handled = if rpa != u64::MAX {
+                // IOAPIC MMIO (0xFEC00000) is EPT-scratch-mapped (blank page -> version 0 -> 0 GSI).
+                // Route it to a minimal IOAPIC model so Linux learns 24 GSI pins and can route IRQs.
+                if (0xFEC0_0000..0xFEC0_1000).contains(&gpa) {
+                    service_ioapic(&mut c, rpa, gpa)
+                } else {
+                    service_mmio(&mut c, rpa, gpa.wrapping_sub(virt_base))
+                }
+            } else {
+                false
+            };
+            tsc = c.tsc;
+            n += 1;
+            if !handled {
+                // Could not decode (e.g. RIP page not walkable / unknown opcode). Acknowledge with a
+                // zero read and skip the instruction so we don't livelock on an unmodelled MMIO page
+                // (LAPIC/IOAPIC/etc.). Best-effort length: assume a 2-byte MOV skeleton is too short;
+                // advance by 3 (opcode+modrm+short disp) and zero RAX.
+                let _ = &mut c;
+                c.set_gpr(0, 0);
+                c.advance_rip(3);
+            }
+            if n >= 400_000_000 { break; }
+            continue;
+        }
+
+        let ex = match easy_hypervisor_vmm::hv_easyos::from_easyos(vcpu.sys_mut(), slot, raw) {
+            Ok(e) => e,
+            Err(_) => { libeasyrt::console_write(b"[easyemu] from_easyos err\n"); libeasyrt::log(0xEE_0010); return; }
+        };
+        // Capture kvmclock MSR setup (SYSTEM_TIME_NEW 0x4b564d01, WALL_CLOCK 0x4b564d00) so we can
+        // fill the pvclock struct each exit. EAX:EDX hold the GPA (| enable bit for SYSTEM_TIME).
+        if let easy_hypervisor_vmm::hv::OwnedExit::MsrWrite { index, data } = &ex {
+            if *index == 0x4b56_4d00 || *index == 0x4b56_4d01 {
+                let gpa = *data;
+                kvmclock_gpa = gpa & !0x1;
+                kvmclock_on = (*index == 0x4b56_4d00) || (gpa & 0x1) != 0;
+                libeasyrt::log(0xE001 | ((kvmclock_gpa & 0xffff) << 16));
+            }
+            // Apply guest MSRs that live in VMCS guest state. WRMSR to these must update the VMCS
+            // (EFER → 0x2806, FS_BASE → 0x680e, GS_BASE → 0x6810), otherwise a later VM-entry has an
+            // inconsistent EFER (e.g. guest set LME but VMCS EFER=0) → VM-instruction-error 7.
+            match *index {
+                0xc000_0080 => { // EFER: LMA (bit10) is hardware-managed = (CR0.PG && EFER.LME); never take
+                    // it from the guest write, and force it consistent with the CURRENT CR0.PG so the
+                    // VMCS never holds the invalid LMA=1/PG=0 combination. Read back to confirm.
+                    let cr0 = vcpu.sys_mut().vmread(slot, 0x6800);
+                    let pg = (cr0 & (1u64 << 31)) != 0;
+                    let efer = if pg { *data } else { *data & !(1u64 << 10) };
+                    vcpu.sys_mut().vmwrite(slot, 0x2806, efer);
+                    let back = vcpu.sys_mut().vmread(slot, 0x2806);
+                    if back != efer { libeasyrt::log(0xE0F0 | ((back & 0xffff) << 16)); }
+                }
+                0xc000_0100 => vcpu.sys_mut().vmwrite(slot, 0x680e, *data), // FS_BASE
+                0xc000_0101 => vcpu.sys_mut().vmwrite(slot, 0x6810, *data), // GS_BASE
+                0xc000_0102 => vcpu.sys_mut().setmsrshadow(slot, 1, *data), // KERNEL_GS_BASE: shadow -> physical MSR on entry (guest swapgs)
+                // SYSCALL/SYSRET MSRs: shadow into the guest_* fields so run() loads them into the physical
+                // MSRs before entry. Without this the guest kernel's WRMSR to LSTAR/STAR was silently
+                // dropped by the `_ => {}` arm, so a userspace `syscall` jumped to easyos's own syscall
+                // entry (wrong address/CR3) instead of the guest kernel's -> fault/paranoid loop. Exceptions
+                // (int3/#PF) worked because they don't use these MSRs, which is why only syscall hung.
+                0xc000_0081 => vcpu.sys_mut().setmsrshadow(slot, 3, *data), // STAR
+                0xc000_0082 => vcpu.sys_mut().setmsrshadow(slot, 4, *data), // LSTAR
+                0xc000_0083 => vcpu.sys_mut().setmsrshadow(slot, 5, *data), // CSTAR
+                0xc000_0084 => vcpu.sys_mut().setmsrshadow(slot, 6, *data), // FMASK
+                0x6e0 => { tsc_deadline = *data; timer_ready = true; } // IA32_TSC_DEADLINE: emulate
+                _ => {}
+            }
+        }
+        let (out, new_tsc) = {
+            let mut c = XCtx {
+                sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
+                disk_va, disk_len, virt_base, blk, tsc, kind,
+            };
+            let o = dispatch::handle(&mut c, ex);
+            (o, c.tsc)
+        };
+        tsc = new_tsc;
+        n += 1;
+        if n <= 30 || n % 5000 == 0 { libeasyrt::log(0xEE00u64 | ((n & 0xffff) << 16)); }
+        match out {
+            Outcome::Shutdown | Outcome::Error => break,
+            Outcome::Continue => {}
+        }
+        if n >= 400_000_000 { break; }
+    }
+    libeasyrt::log(0xDE0B | (((n.min(0xffff)) as u64) << 16));
+}
+
+/// Service one MMIO MOV at guest RIP touching virtio-mmio offset `off`. Returns true if handled.
+/// Walk the guest's 4-level page tables (CR3) for virtual `va`, returning the guest-physical address,
+/// or u64::MAX if unmapped. Reads tables from the identity region view.
+fn gva_to_gpa(region_va: u64, cr3: u64, va: u64) -> u64 {
+    let rdq = |gpa: u64| -> u64 {
+        unsafe { core::ptr::read_volatile((region_va + (gpa & 0x0fff_ffff)) as *const u64) }
+    };
+    let c = cr3 & !0xfffu64;
+    let pml4e = rdq(c + ((va >> 39) & 0x1ff) * 8);
+    if pml4e & 1 == 0 { return u64::MAX; }
+    let pdpt = pml4e & 0x000f_ffff_ffff_f000;
+    let pdpte = rdq(pdpt + ((va >> 30) & 0x1ff) * 8);
+    if pdpte & 1 == 0 { return u64::MAX; }
+    if pdpte & 0x80 != 0 { // 1 GiB page
+        return (pdpte & 0x000f_ffff_c000_0000) | (va & 0x3fff_ffff);
+    }
+    let pd = pdpte & 0x000f_ffff_ffff_f000;
+    let pde = rdq(pd + ((va >> 21) & 0x1ff) * 8);
+    if pde & 1 == 0 { return u64::MAX; }
+    if pde & 0x80 != 0 { // 2 MiB page
+        return (pde & 0x000f_ffff_ffe0_0000) | (va & 0x1f_ffff);
+    }
+    let pt = pde & 0x000f_ffff_ffff_f000;
+    let pte = rdq(pt + ((va >> 12) & 0x1ff) * 8);
+    if pte & 1 == 0 { return u64::MAX; }
+    (pte & 0x000f_ffff_ffff_f000) | (va & 0xfff)
+}
+
+/// Service one MMIO MOV at guest-physical `rip` touching virtio-mmio offset `off`. Returns true if
+/// handled. (For MMIO outside the virtio page, the caller decides; this returns false.)
+/// Minimal IOAPIC model: Linux accesses it via IOREGSEL (0xFEC00000, write index) + IOWIN
+/// (0xFEC00010, read/write selected register). We latch the selected index in a scratch word inside the
+/// region (persists across exits) and serve the register array; the version register (index 1) reports
+/// 0x00170011 => 24 GSI pins so Linux routes IRQs (e.g. virtio IRQ 10). Returns true if handled.
+fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
+    const SEL_SCRATCH: u64 = 0x0FE0_7F00; // spare scratch word in the region for the IOREGSEL latch
+    let rv = c.region_va;
+    let ra = |gpa: u64| unsafe { core::ptr::read_volatile((rv + gpa) as *const u8) };
+    // Decode a 32-bit MOV between a GPR and [disp32] (the only form Linux uses for the IOAPIC).
+    let mut b0 = ra(rip);
+    let mut pfx = 0u64; let mut rexw = false; let mut rex_r = 0u8;
+    if b0 & 0xf0 == 0x40 { rexw = b0 & 0x08 != 0; rex_r = (b0 >> 2) & 1; pfx = 1; b0 = ra(rip + 1); }
+    let b1 = ra(rip + pfx + 1);
+    let reg3 = |m: u8| -> u64 { (((m >> 3) & 7) as u64) | ((rex_r as u64) << 3) };
+    let (is_write, reg_field) = match b0 {
+        0x89 => (true, reg3(b1)),  // mov r/m32, r32
+        0x8b => (false, reg3(b1)), // mov r32, r/m32
+        _ => return false,
+    };
+    let ilen = mov_len(b0, b1, false, if rexw { 8 } else { 4 }) + pfx;
+    let reg_off = (gpa & 0xfff) as u64;
+    let sel = unsafe { core::ptr::read_volatile((rv + SEL_SCRATCH) as *const u32) };
+    if reg_off == 0x00 {
+        if is_write {
+            let v = c.get_gpr(reg_field) as u32;
+            unsafe { core::ptr::write_volatile((rv + SEL_SCRATCH) as *mut u32, v); }
+        } else {
+            c.set_gpr(reg_field, sel as u64);
+        }
+    } else if reg_off == 0x10 {
+        if is_write {
+            let val = c.get_gpr(reg_field) as u32;
+            // IOAPIC redirection table entries occupy IOWIN indices 0x10..0x3F (two 32-bit words per
+            // pin: index 0x10+2*gsi = low word with vector in bits[7:0]). Record the vector the guest
+            // programmed for GSI 10 (the virtio-mmio IRQ) into a region scratch word so the run loop
+            // can inject that vector when virtio-blk has a completion pending.
+            if (0x10..0x40).contains(&sel) && (sel & 1) == 0 {
+                let gsi = (sel - 0x10) / 2;
+                // Capture the vector for whichever GSI the guest actually wires the virtio-mmio IRQ to.
+                // Linux puts it on GSI 10; NetBSD (QEMU-microvm cmdline "...:5") puts it on IRQ/GSI 5.
+                // Recording any unmasked vector lets the completion be injected on both.
+                // GSI 10 = Linux (DSDT ExtendedInterrupt irq=10); GSI 5 = NetBSD (QEMU-microvm cmdline
+                // virtio_mmio.device=...:5). Capture whichever the guest wires the virtio IRQ to.
+                if gsi == 10 || gsi == 5 {
+                    // Keep the most recent non-zero, unmasked vector (ignore later mask/0 writes that
+                    // would otherwise disable our injection). Linux programmed GSI10 -> 0x20.
+                    let mask = (val & 0x1_0000) != 0;
+                    let vec = val & 0xff;
+                    if !mask && vec != 0 {
+                        const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
+                        unsafe { core::ptr::write_volatile((rv + VEC10_SCRATCH) as *mut u32, vec); }
+                    }
+                }
+            }
+        } else {
+            // Minimal IOAPIC register file reads. IOAPIC ID (sel 0) must match the MP-table ioapic id (2)
+            // or a guest may reject the IOAPIC; version (sel 1) = 0x00170011 (24 pins). RTEs read back 0.
+            let v: u32 = match sel {
+                0 => 2u32 << 24,        // IOAPIC ID = 2 (bits 27:24), matches the MP table entry
+                1 => 0x0017_0011,       // version 0x17, max redir 0x17 (24 pins)
+                _ => 0,
+            };
+            c.set_gpr(reg_field, v as u64);
+        }
+    }
+    c.advance_rip(ilen);
+    true
+}
+
+
+fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
+    let read_u8 = |gpa: u64| unsafe { core::ptr::read_volatile((c.region_va + gpa) as *const u8) };
+    let mut b0 = read_u8(rip);
+    let mut pfx = 0u64;
+    let mut rexw = false;
+    let mut rex_r = 0u8;
+    if b0 & 0xf0 == 0x40 {
+        rexw = b0 & 0x08 != 0;
+        rex_r = (b0 >> 2) & 1; // REX.R extends ModRM.reg to R8-R15
+        pfx = 1; b0 = read_u8(rip + 1);
+    }
+    let b1 = read_u8(rip + pfx + 1);
+    let reg3 = |m: u8| -> u64 { (((m >> 3) & 7) as u64) | ((rex_r as u64) << 3) };
+    let (is_write, size, reg_field, is_imm) = match b0 {
+        0x88 => (true, 1usize, reg3(b1), false),
+        0x8a => (false, 1usize, reg3(b1), false),
+        0x89 => (true, if rexw { 8 } else { 4 }, reg3(b1), false),
+        0x8b => (false, if rexw { 8 } else { 4 }, reg3(b1), false),
+        0xc6 => (true, 1usize, 0u64, true),
+        0xc7 => (true, 4usize, 0u64, true),
+        0xa0 => (false, 1usize, 0u64, false),
+        0xa1 => (false, 4usize, 0u64, false),
+        0xa2 => (true, 1usize, 0u64, false),
+        0xa3 => (true, 4usize, 0u64, false),
+        _ => return false,
+    };
+    let ilen = mov_len(b0, b1, is_imm, size) + pfx;
+    let blk = unsafe { &mut *c.blk };
+    if is_write {
+        let v = if is_imm {
+            // immediate follows opcode+modrm(+sib+disp)
+            let imm_off = mov_len(b0, b1, false, size);
+            let mut v = 0u64;
+            for i in 0..size as u64 { v |= (read_u8(rip + imm_off + i) as u64) << (i * 8); }
+            v
+        } else {
+            let mask = if size == 1 { 0xff } else if size == 8 { !0u64 } else { 0xffff_ffff };
+            c.get_gpr(reg_field as u64) & mask
+        };
+        // Only transport 0 (off<0x200) is real; ignore writes to transports 1-7 (absent devices).
+        if off >= 0x200 { c.advance_rip(ilen); return true; }
+        let mut b = [0u8; 8];
+        for i in 0..size { b[i] = (v >> (i * 8)) as u8; }
+        blk.write(off, &b[..size]);
+        // Service the queue after ANY virtio-mmio write (not only when the offset decodes to
+        // QUEUE_NOTIFY 0x50): FreeBSD's notify write may use an instruction form whose offset we don't
+        // decode to 0x50, in which case the request would never be serviced and its vtblk_poll would
+        // hang. service() is a cheap no-op when the avail ring has no new descriptors.
+        if off < 0x1000 {
+            let disk = unsafe { core::slice::from_raw_parts(c.disk_va as *const u8, c.disk_len as usize) };
+            let view = RegionMem { base: c.region_va, len: c.region_len };
+            blk.service(&view, disk);
+        }
+    } else {
+        // Only transport 0 is real; transports 1-7 read as an EMPTY virtio-mmio transport
+        // (MAGIC "virt", VERSION 2, DEVICE_ID 0) so NetBSD probes and skips them, exactly like QEMU.
+        let mut v = 0u64;
+        if off < 0x200 {
+            let mut b = [0u8; 8];
+            blk.read(off, &mut b[..size]);
+            for i in 0..size { v |= (b[i] as u64) << (i * 8); }
+        } else {
+            let rel = off - 0x200;
+            v = match rel & 0x1ff { 0x000 => 0x7472_6976, 0x004 => 2, _ => 0 };
+        }
+        if size == 8 {
+            c.set_gpr(reg_field as u64, v);
+        } else if reg_field == 0 {
+            c.set_gpr(0, v & 0xffff_ffff);
+        } else {
+            c.set_gpr(0, v & 0xffff_ffff);
+            c.set_gpr(reg_field as u64, v & 0xffff_ffff);
+        }
+    }
+    c.advance_rip(ilen);
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    libeasyrt::console_write(b"[easyemu] enter BUILD=2026a\n");
+    // Unique build marker (allowed tag 0xE1xx) so we can prove the running server binary is the freshly
+    // built one (guards against the intermittent 'can't find crate core' leaving a stale binary).
+    libeasyrt::log(0xE1AAu64 | ((0xBEEFu64) << 16));
+    libeasyrt::log(LOG_UP);
+
+    let hv = EasyosHv::with_factory(|| Box::new(easy_hypervisor_vmm::hv_easyos::RealSys));
+    let vm = match libeasyrt::find_region() {
+        Some(slot) => hv.adopt_region(slot as u64),
+        None => hv.create_vm(256 * 1024 * 1024),
+    };
+    let vm = match vm {
+        Ok(vm) => vm,
+        Err(_) => { libeasyrt::console_write(b"[easyemu] vm fail\n"); libeasyrt::log(0xEE_0001); libeasyrt::exit(1); }
+    };
+    libeasyrt::console_write(b"[easyemu] vm ok\n");
+    libeasyrt::log(LOG_VM);
+
+    let mut vcpu = match vm.create_vcpu(0) {
+        Ok(v) => v,
+        Err(_) => { libeasyrt::console_write(b"[easyemu] vcpu fail\n"); libeasyrt::log(0xEE_0002); libeasyrt::exit(2); }
+    };
+    libeasyrt::console_write(b"[easyemu] vcpu ok\n");
+    libeasyrt::log(LOG_VC);
+
+    let (rva, rpa, _pg) = vcpu.region();
+    let region_len = 256u64 * 1024 * 1024;
+    let pvh_mode = unsafe { core::ptr::read_volatile((rva + 0x1008) as *const u8) } == 1;
+    let elf_entry = unsafe { core::ptr::read_volatile((rva + 0x1000) as *const u64) };
+    { let p4 = unsafe { core::ptr::read_volatile((rva + 0x4000) as *const u64) }; let p5 = unsafe { core::ptr::read_volatile((rva + 0x5000) as *const u64) }; let p6 = unsafe { core::ptr::read_volatile((rva + 0x6000) as *const u64) };
+      libeasyrt::log(0xE020u64 | ((p4 & 0xffff) << 16)); libeasyrt::log(0xE021u64 | ((p5 & 0xffff) << 16)); libeasyrt::log(0xE022u64 | ((p6 & 0xffff) << 16)); }
+    libeasyrt::log(0xE010u64 | ((elf_entry & 0xffff) << 16));
+    libeasyrt::log(0xE011u64 | (((elf_entry >> 16) & 0xffff) << 16));
+    libeasyrt::log(0xE012u64 | (((elf_entry >> 32) & 0xffff) << 16));
+    libeasyrt::log(0xE013u64 | ((pvh_mode as u64) << 16));
+    // NetBSD flag (region+0x1030): 1 => keep the IOAPIC TRAPPED so service_ioapic captures the vector
+    // NetBSD wires the virtio IRQ to (GSI 5). FreeBSD leaves it 0: the IOAPIC is EPT-mapped (set up in
+    // setup_vmcs_pvh via ept::map_ioapic_pvh) because FreeBSD walks its DMAP to the IOAPIC early.
+    let netbsd_mode = unsafe { core::ptr::read_volatile((rva + 0x1030) as *const u64) } != 0;
+    let setup = if pvh_mode {
+        if netbsd_mode { vcpu.setup_vmcs_pvh_no_ioapic_map().map(|_| ()) } else { vcpu.setup_vmcs_pvh().map(|_| ()) }
+    } else if elf_entry != 0 {
+        // Direct vmlinux/ELF: entry stashed at rgn+0x1000; it's a pre-set 64-bit image.
+        let r = vcpu.setup_vmcs(elf_entry).map(|_| ());
+        if r.is_ok() {
+            let slot = vcpu.slot();
+            vcpu.sys_mut().setgpr(slot, 6, 0x90000); // RSI = boot_params
+        }
+        r
+    } else {
+        // Linux bzImage: enter at KERNEL_LOAD_ADDR+0x200 = 0x100200 in 64-bit long mode, exactly as the
+        // working KVM baseline does (machine_create.rs entry_rip = KERNEL_LOAD_ADDR + 0x200, entered via
+        // setup_long_mode). CR0/CR4/EFER/GDT/IDT match KVM's KVM_GET_SREGS at that entry.
+        vcpu.setup_vmcs_linux(0x100200)
+    };
+    if setup.is_err() {
+        libeasyrt::console_write(b"[easyemu] setup fail\n");
+        libeasyrt::log(0xEE_0003);
+        libeasyrt::exit(3);
+    }
+    // Trap the COM1 serial port so the guest's console writes reach our console model. The VMCS IO
+    // bitmap was programmed by the kernel at vcpu creation (VMCS 0x2000/0x2002); the setup_* primary
+    // controls now set USE_IO_BITMAPS (bit8) to activate it. Without trapping 0x3f8 the kernel's
+    // console output is silently lost and the guest appears to never boot.
+    {
+        let slot = vcpu.slot();
+        vcpu.sys_mut().trapio(slot, 0x3f8, true);
+        // Trap the 16550 UART's other registers too (0x3f8..0x3ff) so init/IRQ probing behaves.
+        for p in 0x3f8u16..=0x3ffu16 { vcpu.sys_mut().trapio(slot, p, true); }
+        // DIAG: for PVH also trap common ISA/PCI-config ports NetBSD may poll during device probe.
+        if pvh_mode {
+            for p in 0x0000u16..=0x0FFFu16 { vcpu.sys_mut().trapio(slot, p, true); }
+        }
+        // GS_BASE is emulated into the VMCS guest-GS field (0x6810) by the RDMSR/WRMSR handler, NOT
+        // passed through: under nested VMX a passthrough leaves the VMCS guest-GS at 0 and VM-entry
+        // reloads GS=0. KERNEL_GS_BASE is passed through so the guest's swapgs swaps the hardware MSRs.
+        vcpu.sys_mut().msr_passthru(slot, 0xc000_0102); // KERNEL_GS_BASE (swapgs partner)
+    }
+    libeasyrt::console_write(if pvh_mode { b"[easyemu] setup ok (PVH), running\n" } else { b"[easyemu] setup ok (Linux), running\n" });
+    // Read back the VMCS guest state right after setup (before the run loop mutates anything), to
+    // confirm what setup_vmcs_linux actually programmed (esp. CR0.PG).
+    {
+        let slot = vcpu.slot();
+        let sc0 = vcpu.sys_mut().vmread(slot, 0x6800);
+        let sc4 = vcpu.sys_mut().vmread(slot, 0x6804);
+        let sefer = vcpu.sys_mut().vmread(slot, 0x2806);
+        let srip = vcpu.sys_mut().vmread(slot, 0x681e);
+        libeasyrt::log(0xC7C0u64 | ((sc0 & 0xffff) << 16));
+        libeasyrt::log(0xC7C1u64 | (((sc0 >> 16) & 0xffff) << 16));
+        libeasyrt::log(0xC7C2u64 | ((sc4 & 0xffff) << 16));
+        libeasyrt::log(0xC7C3u64 | ((sefer & 0xffff) << 16));
+        libeasyrt::log(0xC7C4u64 | ((srip & 0xffff) << 16));
+        libeasyrt::log(0xC7C5u64 | (((srip >> 16) & 0xffff) << 16));
+        let sent = vcpu.sys_mut().vmread(slot, 0x4012);
+        let spar = vcpu.sys_mut().vmread(slot, 0x4002);
+        let ssec = vcpu.sys_mut().vmread(slot, 0x401e);
+        let scsar = vcpu.sys_mut().vmread(slot, 0x4816);
+        let srfl = vcpu.sys_mut().vmread(slot, 0x6820);
+        libeasyrt::log(0xC7C6u64 | ((sent & 0xffff) << 16));
+        libeasyrt::log(0xC7C7u64 | ((spar & 0xffff) << 16));
+        libeasyrt::log(0xC7C8u64 | ((ssec & 0xffff) << 16));
+        libeasyrt::log(0xC7C9u64 | ((scsar & 0xffff) << 16));
+        libeasyrt::log(0xC7CAu64 | ((srfl & 0xffff) << 16));
+    }
+    libeasyrt::log(0xDE20);
+    libeasyrt::log(LOG_RUN);
+    libeasyrt::log(0xC760u64 | ((rva & 0xffff) << 16));
+    libeasyrt::log(0xC761u64 | (((rva >> 16) & 0xffff) << 16));
+    libeasyrt::log(0xC762u64 | (((rva >> 32) & 0xffff) << 16));
+    libeasyrt::log(0xC763u64 | ((rpa & 0xffff) << 16));
+    libeasyrt::log(0xC764u64 | (((rpa >> 16) & 0xffff) << 16));
+    let q = |off: u64| -> u64 { unsafe { core::ptr::read_volatile((rva + off) as *const u64) } };
+    libeasyrt::log(0xC765u64 | ((q(0x200000) & 0xffff) << 16));
+    libeasyrt::log(0xC766u64 | (((q(0x200000) >> 16) & 0xffff) << 16));
+    libeasyrt::log(0xC767u64 | ((q(0x93b000) & 0xffff) << 16));
+    libeasyrt::log(0xC768u64 | (((q(0x93b000) >> 16) & 0xffff) << 16));
+    // Map the kernel-granted disk region (region cap #1) and read the virtio-mmio base from RAM.
+    let virt_base = unsafe { core::ptr::read_volatile((rva + 0x1020) as *const u64) };
+    let virt_base = if virt_base == 0 { VIRT_MMIO_BASE_DEFAULT } else { virt_base };
+    let cap_sectors = unsafe { core::ptr::read_volatile((rva + 0x1028) as *const u64) };
+    let mut disk_va = 0u64;
+    let mut disk_len = 0u64;
+    if let Some(slot) = libeasyrt::find_cap_nth(libeasyrt::CAP_REGION, 1) {
+        if let Some(va) = libeasyrt::region_map(slot) { disk_va = va as u64; }
+        disk_len = cap_sectors * 512;
+    }
+    libeasyrt::log(LOG_BLK | ((virt_base & 0xffff) << 16));
+    let mut blk = VirtioBlkMmio::new(disk_len);
+    let blk_ptr: *mut VirtioBlkMmio = &mut blk;
+
+    let mut vcpu2 = vcpu;
+    let guest_kind = if pvh_mode { GuestKind::Pvh } else { GuestKind::Linux };
+    run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr, guest_kind);
+
+    libeasyrt::console_write(b"[easyemu] guest loop ended\n");
+    libeasyrt::log(LOG_OK);
+    libeasyrt::exit(0);
+}
