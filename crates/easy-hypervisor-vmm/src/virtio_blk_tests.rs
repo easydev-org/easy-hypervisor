@@ -182,7 +182,7 @@ mod tests {
     fn interrupt_ack_clears_status() {
         let mut d = dev();
         let m = mem();
-        d.interrupt_status = 1;
+        d.tp.interrupt_status = 1;
         wr(&mut d, INTERRUPT_ACK, 1, &m);
         assert_eq!(rd(&d, INTERRUPT_STATUS), 0);
     }

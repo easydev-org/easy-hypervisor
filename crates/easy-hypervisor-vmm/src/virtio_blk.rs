@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use crate::hv::GuestMem;
 use crate::virtio_ring;
+use crate::virtio_mmio;
 
 // virtio-mmio register offsets
 const MAGIC: u64 = 0x000;
@@ -129,14 +130,8 @@ type Queue = virtio_ring::Ring;
 pub struct VirtioBlkMmio {
     disk: Box<dyn crate::disk::Disk>,
     capacity_sectors: u64,
-    device_features_sel: u32,
-    driver_features: u64,
-    driver_features_sel: u32,
-    queue_sel: u32,
+    tp: virtio_mmio::Transport,
     queue: Queue,
-    interrupt_status: u32,
-    status: u32,
-    config_generation: u32,
     /// Writeback cache enable, writable by the driver through config space (VIRTIO_BLK_F_CONFIG_WCE).
     /// qemu defaults it to the block backend's `enable_write_cache` (true for a raw file), so we do too.
     wce: bool,
@@ -176,14 +171,8 @@ impl VirtioBlkMmio {
         Ok(VirtioBlkMmio {
             disk,
             capacity_sectors: len / SECTOR,
-            device_features_sel: 0,
-            driver_features: 0,
-            driver_features_sel: 0,
-            queue_sel: 0,
+            tp: virtio_mmio::Transport::new(),
             queue: Queue::default(),
-            interrupt_status: 0,
-            status: 0,
-            config_generation: 0,
             wce: true,
             gsi,
             irq_pending: false,
@@ -214,7 +203,7 @@ impl VirtioBlkMmio {
             }
             None => false,
         };
-        if pending { self.interrupt_status |= 1; }
+        if pending { self.tp.interrupt_status |= 1; }
         pending
     }
     fn set_geometry_to(&self, w: &crate::virtio_blk_worker::BlkWorker) {
@@ -226,134 +215,65 @@ impl VirtioBlkMmio {
 
     /// Read an MMIO register (or device config) at `offset`.
     pub fn read(&self, offset: u64, data: &mut [u8]) {
-        let val: u32 = match offset {
-            MAGIC => MAGIC_VIRT,
-            VERSION => 2,
-            DEVICE_ID => DEVICE_ID_BLOCK,
-            VENDOR_ID => VENDOR,
-            QUEUE_NUM_MAX => QUEUE_MAX,
-            INTERRUPT_STATUS => {
-                // Bit0 = "used ring updated": set iff the worker has posted a completion the guest has
-                // not yet acknowledged. A monotonic (used_seq vs acked_seq) comparison is race-free;
-                // a boolean the worker sets and the guest clears races (guest reads 0 right after the
-                // kick). See Shared::used_seq.
-                let pending = self
-                    .worker
-                    .as_ref()
-                    .map(|w| {
-                        w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
-                            != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
-                    })
-                    .unwrap_or(false);
-                self.interrupt_status | if pending { 1 } else { 0 }
-            }
-            STATUS => self.status,
-            CONFIG_GENERATION => self.config_generation,
-            DEVICE_FEATURES => self.device_features(),
-            _ if offset >= CONFIG_SPACE => {
-                // virtio-blk config space (struct virtio_blk_config), little-endian, laid out exactly
-                // as linux/virtio_blk.h and qemu hw/block/virtio-blk.c virtio_blk_update_config().
-                let cfg = self.config_bytes();
-                let i = (offset - CONFIG_SPACE) as usize;
-                for (k, b) in data.iter_mut().enumerate() {
-                    *b = cfg.get(i + k).copied().unwrap_or(0);
-                }
-                return;
-            }
-            _ => 0,
-        };
-        // little-endian 32-bit for a 4-byte access; fuse for smaller.
-        let bytes = val.to_le_bytes();
-        for (k, b) in data.iter_mut().enumerate() {
-            *b = bytes.get(k).copied().unwrap_or(0);
-        }
+        virtio_mmio::read(&self.tp, self, std::slice::from_ref(&self.queue), offset, data);
     }
 
     /// Write an MMIO register. Returns true when the driver kicked the queue (QUEUE_NOTIFY), so the
     /// caller can process it and schedule an IRQ.
     pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
-        let mut v = [0u8; 4];
-        for (i, b) in data.iter().take(4).enumerate() {
-            v[i] = *b;
-        }
-        let val = u32::from_le_bytes(v);
-        match offset {
-            DEVICE_FEATURES_SEL => self.device_features_sel = val,
-            DRIVER_FEATURES => {
-                if self.driver_features_sel == 0 {
-                    self.driver_features = (self.driver_features & !0xffff_ffff) | val as u64;
-                } else {
-                    self.driver_features =
-                        (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
-                }
-            }
-            DRIVER_FEATURES_SEL => self.driver_features_sel = val,
-            QUEUE_SEL => self.queue_sel = val,
-            QUEUE_NUM => { self.queue.set_num(val); self.publish_geom(); }
-            QUEUE_READY => {
-                // virtio 1.2 4.2.3.4: writing 0 to QueueReady RESETS the queue (addresses and
-                // state), so a driver that re-programs a queue (e.g. on reset/rebind) starts clean.
-                // Ring::set_ready handles both: 1 arms it, 0 resets to a fresh state.
-                self.queue.set_ready(val != 0);
-                self.publish_geom();
-            }
-            QUEUE_DESC_LOW => { self.queue.desc = (self.queue.desc & !0xffff_ffff) | val as u64; self.publish_geom(); }
-            QUEUE_DESC_HIGH => {
-                self.queue.desc = (self.queue.desc & 0xffff_ffff) | ((val as u64) << 32); self.publish_geom();
-            }
-            QUEUE_DRIVER_LOW => { self.queue.avail = (self.queue.avail & !0xffff_ffff) | val as u64; self.publish_geom(); }
-            QUEUE_DRIVER_HIGH => {
-                self.queue.avail = (self.queue.avail & 0xffff_ffff) | ((val as u64) << 32); self.publish_geom();
-            }
-            QUEUE_DEVICE_LOW => { self.queue.used = (self.queue.used & !0xffff_ffff) | val as u64; self.publish_geom(); }
-            QUEUE_DEVICE_HIGH => {
-                self.queue.used = (self.queue.used & 0xffff_ffff) | ((val as u64) << 32); self.publish_geom();
-            }
-            QUEUE_NOTIFY => {
+        // publish_geom() runs at the SAME register points as the original write (the io_uring worker
+        // consumes the ring's num/desc/avail/used; only those writes republish geometry, NOT feature
+        // or status writes). A no-op when no worker is attached.
+        let geom_reg = matches!(
+            offset,
+            QUEUE_NUM | QUEUE_READY
+                | QUEUE_DESC_LOW | QUEUE_DESC_HIGH
+                | QUEUE_DRIVER_LOW | QUEUE_DRIVER_HIGH
+                | QUEUE_DEVICE_LOW | QUEUE_DEVICE_HIGH
+        );
+        let outcome = virtio_mmio::write(
+            &mut self.tp,
+            std::slice::from_mut(&mut self.queue),
+            1,
+            offset,
+            data,
+        );
+        if geom_reg { self.publish_geom(); }
+        match outcome {
+            virtio_mmio::WriteOutcome::Notify(_) => {
                 if self.worker.is_some() { self.publish_geom(); } else { self.process(mem); }
                 return true;
             }
-            INTERRUPT_ACK => {
-                // Acknowledge bit0 by advancing acked_seq to the worker's current used_seq: this closes
-                // the completion the guest just serviced, without a separate clear that could race.
+            virtio_mmio::WriteOutcome::InterruptAck(val) => {
                 if val & 1 != 0 {
                     if let Some(w) = self.worker.as_ref() {
                         let cur = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
                         w.shared.acked_seq.store(cur, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
-                self.interrupt_status &= !val;
-                // LEVEL semantics: once the guest acknowledges, the line may drop. The machine reads
-                // `irq_pending` each loop; we set it false here so the caller deasserts.
-                if self.interrupt_status == 0 {
+                if self.tp.interrupt_status == 0 {
                     self.irq_pending = false;
                     self.deassert = true;
                 }
+                return false;
             }
-            STATUS => {
-                self.status = val;
-                if val == 0 {
-                    // device reset: reinit the queue bookkeeping
-                    self.queue = Queue::default();
+            virtio_mmio::WriteOutcome::StatusReset => {
+                self.queue = Queue::default();
+                return false;
+            }
+            virtio_mmio::WriteOutcome::Extra(off, _) => {
+                if off >= CONFIG_SPACE && (off - CONFIG_SPACE) == CFG_WCE {
+                    if let Some(&b) = data.first() { self.wce = b & 1 != 0; }
                 }
+                return false;
             }
-            _ if offset >= CONFIG_SPACE => {
-                // Device configuration writes (virtio 1.2 2.4.4 write_config / 5.2.4). Only the wce
-                // byte is writable here (VIRTIO_BLK_F_CONFIG_WCE); everything else is read-only.
-                let coff = offset - CONFIG_SPACE;
-                if coff == CFG_WCE {
-                    if let Some(&b) = data.first() {
-                        self.wce = b & 1 != 0;
-                    }
-                }
-            }
-            _ => {}
+            virtio_mmio::WriteOutcome::None => {}
         }
         false
     }
 
     fn device_features(&self) -> u32 {
-        match self.device_features_sel {
+        match self.tp.device_features_sel {
             // Word 0: the qemu virtio-blk modern set (SEG_MAX|GEOMETRY|BLK_SIZE|FLUSH|TOPOLOGY).
             0 => {
                 (1u32 << BLK_F_SEG_MAX)
@@ -410,7 +330,7 @@ impl VirtioBlkMmio {
 
     #[allow(dead_code)]
     fn driver_ok(&self) -> bool {
-        self.status & 0x4 != 0 // DRIVER_OK bit
+        self.tp.status & 0x4 != 0 // DRIVER_OK bit
     }
 
     /// Walk a descriptor chain from `head`, expanding indirect tables — delegated to the shared
@@ -506,7 +426,7 @@ impl VirtioBlkMmio {
         let drained = ring.drain(mem, |_head, chain| Some(self.handle_chain(mem, chain)));
         self.queue = ring;
         if drained.any_used {
-            self.interrupt_status |= 1;
+            self.tp.interrupt_status |= 1;
             self.irq_pending = true;
         }
     }
@@ -547,7 +467,7 @@ impl VirtioBlkMmio {
                 let _ = crate::virtio_ring::virtio_ring_add_used(&mut rq, mem, head, used);
             }
             self.queue = rq;
-            self.interrupt_status |= 1;
+            self.tp.interrupt_status |= 1;
             self.irq_pending = true;
             did = true;
         }
@@ -684,7 +604,7 @@ impl VirtioBlkMmio {
         let mut rq = std::mem::take(&mut self.queue);
         let _ = crate::virtio_ring::virtio_ring_add_used(&mut rq, mem, head, used);
         self.queue = rq;
-        self.interrupt_status |= 1;
+        self.tp.interrupt_status |= 1;
         self.irq_pending = true;
     }
 
@@ -694,7 +614,7 @@ impl VirtioBlkMmio {
         let drained = ring.drain(mem, |_head, chain| Some(self.handle_chain(mem, chain)));
         self.queue = ring;
         if drained.any_used {
-            self.interrupt_status |= 1;
+            self.tp.interrupt_status |= 1;
             self.irq_pending = true;
         }
     }
@@ -838,6 +758,29 @@ impl VirtioBlkMmio {
 
 /// Convenience: the whole device wrapped for shared access by the MMIO exit path.
 pub type SharedBlk = Arc<std::sync::Mutex<VirtioBlkMmio>>;
+
+
+impl crate::virtio_mmio::DevInfo for VirtioBlkMmio {
+    fn device_id(&self) -> u32 { DEVICE_ID_BLOCK }
+    fn features_word(&self, sel: u32) -> u32 {
+        match sel {
+            0 => (1u32<<BLK_F_SEG_MAX)|(1u32<<BLK_F_GEOMETRY)|(1u32<<BLK_F_BLK_SIZE)|(1u32<<BLK_F_FLUSH)|(1u32<<BLK_F_TOPOLOGY)|(1u32<<VIRTIO_F_INDIRECT_DESC)|(1u32<<BLK_F_DISCARD)|(1u32<<BLK_F_CONFIG_WCE),
+            1 => 1,
+            _ => 0,
+        }
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        let c = VirtioBlkMmio::config_bytes(self);
+        out.extend_from_slice(&c);
+    }
+    fn interrupt_status(&self, tval: u32) -> u32 {
+        let pending = self.worker.as_ref().map(|w| {
+            w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
+                != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
+        }).unwrap_or(false);
+        tval | u32::from(pending)
+    }
+}
 
 #[cfg(test)]
 mod virtio_blk_tests { include!("virtio_blk_tests.rs"); }
