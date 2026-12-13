@@ -1,3 +1,4 @@
+
 //! The KVM-backed machine — M1: memory, vCPU, and a bootable `-kernel` (bzImage) guest.
 //!
 //! WHAT M1 PROVES: a microvm is created on `/dev/kvm`, its memory is mapped and registered, a bzImage
@@ -16,6 +17,11 @@
 //!      the segments for 64-bit long mode.
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
 
+
+// Without the `kvm` feature this crate is `no_std` (the easyos build): only the backend-neutral
+// core modules -- `hv`/`hv_regs`/`hv_easyos`/`virtio_ring` -- build, using just `core` + `alloc`.
+#![cfg_attr(not(feature = "kvm"), no_std)]
+
 // `alloc` is available on both the std (Linux/KVM) and the planned `no_std` (easyos) builds, so
 // shared, backend-neutral code can `use alloc::…` directly. Under std this is a no-op re-export.
 extern crate alloc;
@@ -26,73 +32,135 @@ extern crate alloc;
 // and pull in no KVM/vm-memory/libc/tokio. This is the "same code" the easyos build compiles.
 pub mod hv;
 pub mod hv_easyos;
+    #[cfg(feature="kvm")]
 pub mod hv_kvm;
+    #[cfg(feature="kvm")]
 pub mod vp;
+    #[cfg(feature="kvm")]
 pub mod ahci;
+    #[cfg(feature="kvm")]
 pub mod cmos;
+    #[cfg(feature="kvm")]
 pub mod dma;
+    #[cfg(feature="kvm")]
 pub mod firmware;
+    #[cfg(feature="kvm")]
 pub mod fw_cfg;
+    #[cfg(feature="kvm")]
 pub mod ged;
+    #[cfg(feature="kvm")]
 pub mod hpet;
+    #[cfg(feature="kvm")]
 pub mod i8042;
+    #[cfg(feature="kvm")]
 pub mod ioapic;
+    #[cfg(feature="kvm")]
 pub mod mptable;
+    #[cfg(feature="kvm")]
 pub mod nvme;
+    #[cfg(feature="kvm")]
 pub mod pci;
+    #[cfg(feature="kvm")]
 pub mod pit_pic;
 pub mod hv_regs;
+    #[cfg(feature="kvm")]
 pub mod acpi;
+    #[cfg(feature="kvm")]
 pub mod acpi_aml;
+    #[cfg(feature="kvm")]
 pub mod acpi_pm;
+    #[cfg(feature="kvm")]
 pub mod cpuio;
+    #[cfg(feature="kvm")]
 pub mod exec;
+    #[cfg(feature="kvm")]
 pub mod vnc;
+    #[cfg(feature="kvm")]
 pub mod smbios;
+    #[cfg(feature="kvm")]
 pub mod virtio_pci_blk;
+    #[cfg(feature="kvm")]
 pub mod virtio_pci_gpu;
+    #[cfg(feature="kvm")]
 pub mod virtio_pci_net;
+    #[cfg(feature="kvm")]
 pub mod vga;
+    #[cfg(feature="kvm")]
 pub mod e1000;
-/// The guest memory type used throughout the device models.
+/// The guest memory type used throughout the KVM device models.
+#[cfg(feature="kvm")]
 pub type GuestMem = GuestMemoryMmap;
 
+    #[cfg(feature="kvm")]
 pub mod agent_reverse;
+    #[cfg(feature="kvm")]
 pub mod bus;
+    #[cfg(feature="kvm")]
 pub mod cpumodel;
+    #[cfg(feature="kvm")]
 pub mod defer;
+    #[cfg(feature="kvm")]
 pub mod control;
+    #[cfg(feature="kvm")]
 pub mod envcfg;
+    #[cfg(feature="kvm")]
 pub mod mmio_map;
 pub mod mmio_device;
 pub mod pio_map;
 // Re-export the control plane so existing `crate::request_stop`, `crate::SHUTDOWN`, ... keep working.
+#[cfg(feature="kvm")]
 pub use control::{kick_bsp, request_stop, request_vm_stop, pause_vm, resume_vm, is_paused, is_shutdown, install_signal_handlers, notify_wake, wake, request_hotplug};
+#[cfg(feature="kvm")]
 pub use control::{SHUTDOWN, VM_STOP, PAUSED, HOTPLUG_REQ, WAKE_FD};
+#[cfg(feature="kvm")]
 pub(crate) use control::{BSP_TID, BSP_TIMER_VEC, BSP_ENTERED_GUEST, AP_TIDS, TSC_DEADLINE_OK, wake_bsp, sigusr1_noop};
+    #[cfg(feature="kvm")]
 pub mod device_io;
+    #[cfg(feature="kvm")]
 pub mod devices;
+#[cfg(feature="kvm")]
 pub use devices::{DevCtx, Devices};
+    #[cfg(feature="kvm")]
 pub mod disk;
+    #[cfg(feature="kvm")]
 pub mod diskfile;
+    #[cfg(feature="kvm")]
 pub mod guest_agent;
+    #[cfg(feature="kvm")]
 pub mod machine_ap;
+    #[cfg(feature="kvm")]
 pub mod machine_create;
+    #[cfg(feature="kvm")]
 pub mod machine_pc;
+    #[cfg(feature="kvm")]
 pub mod machine_run;
+    #[cfg(feature="kvm")]
 pub mod metrics;
+    #[cfg(feature="kvm")]
 pub mod multiboot;
+    #[cfg(feature="kvm")]
 pub mod net_forward;
+    #[cfg(feature="kvm")]
 pub mod share;
+    #[cfg(feature="kvm")]
 pub mod snapshot;
+    #[cfg(feature="kvm")]
 pub mod tap;
+    #[cfg(feature="kvm")]
 pub mod tpm_tis;
+    #[cfg(feature="kvm")]
 pub mod uart8250;
+    #[cfg(feature="kvm")]
 pub mod virtio_balloon;
+    #[cfg(feature="kvm")]
 pub mod virtio_blk;
+    #[cfg(feature="kvm")]
 pub mod virtio_blk_worker;
+    #[cfg(feature="kvm")]
 pub mod virtio_gpu;
+    #[cfg(feature="kvm")]
 pub mod virtio_input;
+    #[cfg(feature="kvm")]
 pub mod virtio_net;
 pub mod virtio_ring;// ring + desc walker
 pub mod virtio_mmio;
@@ -100,26 +168,43 @@ pub mod virtio_dev;
 pub mod virtio_pci_common; // unified virtio-mmio device trait + registry
 
 
+#[cfg(feature="kvm")]
 use std::io::Write;
+#[cfg(feature="kvm")]
 use std::sync::Arc;
 
+#[cfg(feature="kvm")]
 use kvm_ioctls::{Kvm, VcpuExit};
+#[cfg(feature="kvm")]
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
+#[cfg(feature="kvm")]
 use easy_hypervisor_config::{MachineConfig, MachineKind};
+#[cfg(feature="kvm")]
 use virtio_blk::VirtioBlkMmio;
+#[cfg(feature="kvm")]
 use virtio_gpu::VirtioGpuMmio;
+#[cfg(feature="kvm")]
 use virtio_net::VirtioNetMmio;
 
 // Linux boot protocol memory layout (the addresses Cloud Hypervisor and Firecracker use).
+#[cfg(feature="kvm")]
 const KERNEL_LOAD_ADDR: u64 = 0x10_0000; // 1 MiB
+#[cfg(feature="kvm")]
 const CMDLINE_ADDR: u64 = 0x2_0000;
+#[cfg(feature="kvm")]
 const ZERO_PAGE_START: u64 = 0x7000;
+#[cfg(feature="kvm")]
 const BOOT_GDT_OFFSET: u64 = 0x500;
+#[cfg(feature="kvm")]
 const BOOT_IDT_OFFSET: u64 = 0x520;
+#[cfg(feature="kvm")]
 const PML4_START: u64 = 0x9000;
+#[cfg(feature="kvm")]
 const PDPTE_START: u64 = 0xA000;
+#[cfg(feature="kvm")]
 const PDE_START: u64 = 0xB000;
+#[cfg(feature="kvm")]
 const BOOT_STACK_POINTER: u64 = 0x8FF0;
 
 // = PVH (x86/HVM direct boot ABI) layout for ELF kernels (NetBSD/FreeBSD, and Linux vmlinux) =========
@@ -127,11 +212,17 @@ const BOOT_STACK_POINTER: u64 = 0x8FF0;
 // include/hw/xen/start_info.h and qemu's pvh_main.c. Nothing is loaded at physical 0, so these low
 // addresses are free: we place the start_info, its memmap table and the kernel command line below
 // 1 MiB (where the CPU's first fetch and the 16-bit->32-bit path can reach them).
+#[cfg(feature="kvm")]
 const PVH_START_INFO_ADDR: u64 = 0x6000; // hvm_start_info struct
+#[cfg(feature="kvm")]
 const PVH_MEMMAP_ADDR: u64 = 0x7000; // hvm_memmap_table_entry array
+#[cfg(feature="kvm")]
 const PVH_CMDLINE_ADDR: u64 = 0x2_0000; // zero-terminated command line (same slot as bzImage's)
+#[cfg(feature="kvm")]
 const XEN_HVM_START_MAGIC_VALUE: u32 = 0x336e_c578;
+#[cfg(feature="kvm")]
 const E820_RAM: u32 = 1;
+#[cfg(feature="kvm")]
 const E820_RESERVED: u32 = 2;
 
 // virtio-mmio transport region and its IRQ. Aligned to qemu's microvm reference
@@ -140,54 +231,83 @@ const E820_RESERVED: u32 = 2;
 // GSIs 24..47 (virtio_irq_base = IO_APIC_SECONDARY_IRQBASE = 24). KVM's in-kernel irqchip only models
 // IOAPIC0, so we emulate IOAPIC2 in userspace (module ioapic) at 0xfed00000 and inject its vectors via
 // KVM_SIGNAL_MSI — giving the guest the same topology as qemu (two IOAPICs, virtio on 24+).
+#[cfg(feature="kvm")]
 pub(crate) const VIRTIO_MMIO_BASE: u64 = 0xFEB0_0000;
 const VIRTIO_MMIO_LEN: u64 = 0x200;
+#[cfg(feature="kvm")]
 const VIRTIO_IRQ_BASE: u32 = 24;
 // Slot 0: virtio-blk.
+#[cfg(feature="kvm")]
 const VIRTIO_MMIO_ADDR: u64 = VIRTIO_MMIO_BASE;
+#[cfg(feature="kvm")]
 const VIRTIO_GSI: u32 = VIRTIO_IRQ_BASE + 0;
 // Slot 1: virtio-net.
+#[cfg(feature="kvm")]
 const VIRTIO_NET_ADDR: u64 = VIRTIO_MMIO_BASE + 1 * VIRTIO_MMIO_LEN;
+#[cfg(feature="kvm")]
 const VIRTIO_NET_GSI: u32 = VIRTIO_IRQ_BASE + 1;
 // Slot 2: virtio-gpu.
+#[cfg(feature="kvm")]
 const VIRTIO_GPU_ADDR: u64 = VIRTIO_MMIO_BASE + 2 * VIRTIO_MMIO_LEN;
 // Slots 3/4: virtio-input keyboard + tablet (only when EASY_HYPERVISOR_INPUT + display).
+#[cfg(feature="kvm")]
 const VIRTIO_INPUT_KBD_ADDR: u64 = VIRTIO_MMIO_BASE + 3 * VIRTIO_MMIO_LEN;
+#[cfg(feature="kvm")]
 const VIRTIO_INPUT_TAB_ADDR: u64 = VIRTIO_MMIO_BASE + 4 * VIRTIO_MMIO_LEN;
 // Slot 5: virtio-balloon (only when machine.balloon).
+#[cfg(feature="kvm")]
 const VIRTIO_BALLOON_ADDR: u64 = VIRTIO_MMIO_BASE + 5 * VIRTIO_MMIO_LEN;
 /// TPM 2.0 TIS over MMIO (only when machine.tpm). The TCG TIS MMIO region lives at 0xFED40000 on x86
 /// (qemu's tpm-tis default), 4 KiB per locality; we expose locality 0 at this base.
+#[cfg(feature="kvm")]
 const TPM_TIS_ADDR: u64 = 0xFED4_0000;
+#[cfg(feature="kvm")]
 const TPM_TIS_LEN: u64 = 0x1000;
+#[cfg(feature="kvm")]
 const TPM_TIS_GSI: u32 = 8;
 // Slot 6: spare slot for a HOT-ADDED virtio-blk (machine.hotplug pre-declares it in the DSDT).
+#[cfg(feature="kvm")]
 const VIRTIO_HOTPLUG_ADDR: u64 = VIRTIO_MMIO_BASE + 6 * VIRTIO_MMIO_LEN;
+#[cfg(feature="kvm")]
 const VIRTIO_GPU_GSI: u32 = VIRTIO_IRQ_BASE + 2;
 // PCI ECAM window (MCFG). 256MB covers bus 0; a microvm/q35 bus needs far less but ECAM size for one
 // bus is 1MB; we reserve 16MB at 0xB0000000 (below the 4GiB MMIO hole, above RAM at 512MiB).
+#[cfg(feature="kvm")]
 const PCI_ECAM_ADDR: u64 = 0xB000_0000;
+#[cfg(feature="kvm")]
 const PCI_ECAM_SIZE: u64 = 0x1000_0000; // 256 MiB = 256 buses * 1MiB (ECAM covers bus 0..0xff)
+#[cfg(feature="kvm")]
 const PCI_BLK_GSI: u32 = 15;
 /// IRQ line for the pc machine's virtio-gpu (PCI function) so the firmware/OS sees its completion.
+#[cfg(feature="kvm")]
 const PCI_GPU_GSI: u32 = 16;
 /// Legacy INTx GSI advertised in _PRT for the NVMe controller (it additionally uses MSI).
+#[cfg(feature="kvm")]
 const PCI_NVME_GSI: u32 = 17;
 /// Legacy INTx GSI for the pc machine's virtio-net NIC (present so the guest has a link, matching the
 /// qemu q35 reference which always offers a virtio-net NIC).
+#[cfg(feature="kvm")]
 const PCI_NET_GSI: u32 = 18;
 /// Legacy INTx GSI for the optional NoCloud cloud-init seed disk (virtio-blk @dev6).
+#[cfg(feature="kvm")]
 const PCI_SEED_GSI: u32 = 19;
+#[cfg(feature="kvm")]
 const IOAPIC_GSI_BASE: u32 = 0;
 
 // control-register / EFER bits for long mode.
+#[cfg(feature="kvm")]
 const X86_CR0_PE: u64 = 1 << 0;
+#[cfg(feature="kvm")]
 const X86_CR0_PG: u64 = 1 << 31;
+#[cfg(feature="kvm")]
 const X86_CR4_PAE: u64 = 1 << 5;
+#[cfg(feature="kvm")]
 const EFER_LME: u64 = 1 << 8;
+#[cfg(feature="kvm")]
 const EFER_LMA: u64 = 1 << 10;
 
 #[derive(Debug, thiserror::Error)]
+#[cfg(feature="kvm")]
 pub enum VmmError {
     #[error("KVM is not available: {0}")]
     Kvm(String),
@@ -205,6 +325,7 @@ pub enum VmmError {
     Setup(String),
 }
 
+#[cfg(feature="kvm")]
 impl From<crate::hv::HvError> for VmmError {
     fn from(e: crate::hv::HvError) -> Self {
         VmmError::Setup(e.to_string())
@@ -215,6 +336,7 @@ impl From<crate::hv::HvError> for VmmError {
 
 /// Result of servicing one vCPU exit.
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
+#[cfg(feature="kvm")]
 pub enum ExitAction {
     Continue,
     Stop,
@@ -227,6 +349,7 @@ pub enum ExitAction {
 /// and cannot be silently altered by a stray environment variable (Cloud Hypervisor / Firecracker have
 /// no such runtime behaviour switches either). A real feature is a Config field or a compile feature.
 #[inline]
+#[cfg(feature="kvm")]
 fn dbg_env(name: &str) -> bool {
     #[cfg(debug_assertions)]
     {
@@ -242,6 +365,7 @@ fn dbg_env(name: &str) -> bool {
 
 
 /// Parse a `xx:xx:xx:xx:xx:xx` MAC string. Returns None on bad shape/non-hex.
+#[cfg(feature="kvm")]
 fn parse_mac(s: &str) -> Option<[u8; 6]> {
     let mut out = [0u8; 6];
     let parts: Vec<&str> = s.split(':').collect();
@@ -257,6 +381,7 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
 /// Derive a stable, locally-administered MAC from a tap name (FNV-1a hash). Deterministic, so the same
 /// instance gets the same MAC across restarts, but distinct tap names get distinct MACs. The high byte
 /// is forced to 0x52 (locally administered, unicast) to stay in the same space as qemu's defaults.
+#[cfg(feature="kvm")]
 fn derive_mac(tap: &str) -> [u8; 6] {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in tap.bytes() {
@@ -270,6 +395,7 @@ fn derive_mac(tap: &str) -> [u8; 6] {
     m
 }
 
+#[cfg(feature="kvm")]
 fn format_mac(m: &[u8; 6]) -> String {
     format!(
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -281,6 +407,7 @@ fn format_mac(m: &[u8; 6]) -> String {
 /// How the guest kernel is entered: the Linux bzImage boot protocol (64-bit entry, %rsi=zero page)
 /// or the PVH x86/HVM direct boot ABI (32-bit protected mode, %ebx=hvm_start_info).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature="kvm")]
 enum KernelFormat {
     BzImage,
     Pvh,
@@ -291,6 +418,7 @@ enum KernelFormat {
     Uefi,
 }
 
+#[cfg(feature="kvm")]
 pub struct MicroVm {
     pub(crate) _kvm: Kvm,
     pub(crate) vm: std::sync::Arc<kvm_ioctls::VmFd>,
@@ -324,6 +452,7 @@ pub struct MicroVm {
     pub(crate) vp_yield: std::sync::Arc<cpuio::NeedsYield>,
 }
 
+#[cfg(feature="kvm")]
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> crate::hv_regs::Segment {
     let get = |v: u64, shift: u64, mask: u64| ((v & mask) >> shift) as u32;
     let base: u64 = ((entry & 0xFF00_0000_0000_0000) >> 32)
@@ -352,6 +481,7 @@ fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> crate::hv_regs::Segment 
     }
 }
 
+#[cfg(feature="kvm")]
 fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
     ((u64::from(base) & 0xff00_0000) << (56 - 24))
         | ((u64::from(flags) & 0x0000_f0ff) << 40)
@@ -362,6 +492,7 @@ fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
 
 /// `GuestMem` over a KVM `GuestMemoryMmap`: the main path's guest RAM. The `vm-memory` write already
 /// validates the GPA range, so an out-of-range write becomes an `HvError`.
+#[cfg(feature="kvm")]
 impl crate::hv::GuestMem for GuestMemoryMmap {
     fn write_u64(&self, gpa: u64, value: u64) -> Result<(), crate::hv::HvError> {
         vm_memory::Bytes::write_obj(self, value, GuestAddress(gpa))
@@ -407,6 +538,7 @@ impl crate::hv::GuestMem for GuestMemoryMmap {
 /// Set up the in-kernel irqchip, x2APIC caps, PIT and GSI routing. Shared by the microvm and pc
 /// constructors. MEASURED: the PIT is required (the kernel calibrates TSC against it) and GSI routing
 /// is required (without it IRQFD/IRQ_LINE go nowhere).
+#[cfg(feature="kvm")]
 fn setup_irqchip(
     vm: &kvm_ioctls::VmFd,
     max_vcpu_id: u64,
@@ -573,6 +705,7 @@ fn setup_irqchip(
     Ok(())
 }
 
+#[cfg(feature="kvm")]
 impl MicroVm {
     /// Shared VNC input queue (delegates to the device set).
     pub fn input_queue(
@@ -622,6 +755,7 @@ impl MicroVm {
 ///
 /// (Explicit hugetlb pools are deliberately NOT used — they need pre-reserved hugepages and fail hard
 /// when none exist; THP gets most of the benefit with zero configuration.)
+#[cfg(feature="kvm")]
 pub(crate) fn apply_memory_policy(host_base: usize, len: u64) {
     if host_base == 0 || len == 0 {
         return;
@@ -645,6 +779,7 @@ pub(crate) fn apply_memory_policy(host_base: usize, len: u64) {
 /// place instead of at every device site.
 /// Parse the IRQ number from a `virtio_mmio.device=512@0xADDR:IRQ` cmdline token, if present.
 /// Lets a guest select a virtio GSI base different from the default 5 (e.g. NetBSD/MICROVM on 24).
+#[cfg(feature="kvm")]
 fn parse_virtio_mmio_irq(cmdline: &str) -> Option<u32> {
     for tok in cmdline.split_whitespace() {
         if let Some(rest) = tok.strip_prefix("virtio_mmio.device=") {
@@ -659,6 +794,7 @@ fn parse_virtio_mmio_irq(cmdline: &str) -> Option<u32> {
     None
 }
 
+#[cfg(feature="kvm")]
 fn signal_msi_raw(vm: &kvm_ioctls::VmFd, addr: u64, data: u32) -> Result<(), kvm_ioctls::Error> {
     let msi = kvm_bindings::kvm_msi {
         address_lo: (addr & 0xffff_ffff) as u32,
@@ -675,6 +811,7 @@ fn signal_msi_raw(vm: &kvm_ioctls::VmFd, addr: u64, data: u32) -> Result<(), kvm
 /// the PM_TMR value at 0x608) so both handlers derive the same monotonic 3.579545 MHz counter. Two
 /// separate OnceLock STARTs initialized at different first-call times produced mutually inconsistent
 /// PM-timer values; FreeBSD's DELAY()/timecounter reads PM_TMR in a loop and could then wait forever.
+#[cfg(feature="kvm")]
 fn pm_timer_ticks() -> u32 {
     use std::sync::OnceLock;
     static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -683,6 +820,7 @@ fn pm_timer_ticks() -> u32 {
     ((ns * 3_579_545 / 1_000_000_000) as u32) & 0x00FF_FFFF
 }
 
+#[cfg(feature="kvm")]
 fn warn_unmodeled_io(dir: &str, port: u16) {
     use std::collections::HashSet;
     use std::sync::Mutex;
@@ -722,6 +860,7 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
 /// which has no in-kernel PIT — so without it the TSC-deadline timer is armed against the wrong
 /// frequency and the idle vCPU never wakes.
 
+#[cfg(feature="kvm")]
 fn add_e820(
     params: &mut linux_loader::loader::bootparam::boot_params,
     addr: u64,
@@ -740,6 +879,7 @@ fn add_e820(
 }
 
 /// Whether this environment can run KVM — fail fast with a clear message.
+#[cfg(feature="kvm")]
 pub fn kvm_available() -> bool {
     std::path::Path::new("/dev/kvm").exists()
 }

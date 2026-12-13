@@ -40,6 +40,11 @@
 //! produces the same neutral `Exit`, which is the whole point of the seam.
 
 use crate::hv::{HvError, Hypervisor, OwnedExit, Vcpu, VcpuDebug, Vm};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use alloc::vec;
+use alloc::format;
 
 /// easyos syscall numbers this backend uses (mirrors easy-os-kernel `src/idt.rs`).
 pub mod nr {
