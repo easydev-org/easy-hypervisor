@@ -442,11 +442,13 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let wr = |o: u64, v: u32| unsafe { core::ptr::write_volatile((lb + o) as *mut u32, v) };
             let init = rd(0x380);
             let lvt = rd(0x320);
-            if init != lapic_init_seen { libeasyrt::log(0xBE20u64 | ((init as u64 & 0xffff) << 16)); }
-            if n % 2000 == 0 { libeasyrt::log(0xBE21u64 | ((lvt as u64 & 0xffff) << 16)); }
             let periodic = (lvt & (1u32 << 17)) != 0;
             let masked = (lvt & (1u32 << 16)) != 0;
-            if init != lapic_init_seen { lapic_init_seen = init; lapic_base_tsc = read_tsc(); }
+            // Restart the countdown only on a 0->nonzero arm (a fresh start), not on every init
+            // rewrite: FreeBSD's calibration rewrites init and re-basing each time made the current
+            // count never appear to decrement.
+            if init != 0 && lapic_init_seen == 0 { lapic_base_tsc = read_tsc(); }
+            lapic_init_seen = init;
             if init != 0 {
                 let now = read_tsc();
                 let elapsed = (now.wrapping_sub(lapic_base_tsc) as u128 * LAPIC_BUS_HZ as u128 / HOST_TSC_HZ as u128) as u64;
@@ -462,7 +464,10 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     let svr = rd(0xF0);
                     let vec = (lvt & 0xff) as u64;
                     let guest_if = (sys.vmread(slot, 0x6820) & (1 << 9)) != 0;
-                    let idt_ok = sys.vmread(slot, 0x6818) != 0;
+                    // Do NOT gate on VMCS GUEST_IDTR_BASE (0x6818): with descriptor-table exiting off
+                    // the guest's `lidt` never updates that VMCS field (stays 0), which suppressed the
+                    // LAPIC timer entirely. The guest programs LVT/init only once its IDT is ready.
+                    let idt_ok = true;
                     // For a one-shot timer the guest re-arms with the same init each tick, so
                     // (periods != lapic_fired) never re-fires. Gate one-shot on "this armed period has
                     // elapsed" (elapsed >= initv) and reset the phase on each fire; periodic keeps the
