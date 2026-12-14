@@ -169,8 +169,19 @@ impl Ahci {
         let mut is = PX_IS_DHRS;
 
         match command {
-            // IDENTIFY DEVICE (0xEC) / IDENTIFY PACKET (0xA1): 256-word (512-byte) response.
-            0xEC | 0xA1 => match self.disk.as_ref() {
+            // IDENTIFY PACKET DEVICE (0xA1) is ATAPI-only. SeaBIOS's ahci_port_setup() first sends
+            // 0xA1 and, if it *succeeds*, marks the drive ATAPI — then rejects it because it is not a
+            // CD-ROM (IDENTIFY-PACKET word0 device type != 0x05) and DROPS the disk entirely, so it is
+            // never registered for boot and no sector READ is ever issued. A plain SATA hard disk must
+            // therefore make 0xA1 FAIL so SeaBIOS falls through to 0xEC (IDENTIFY DEVICE).
+            // Signal that failure via the D2H-register-FIS path (PxIS bit0 only; the status byte in the
+            // received FIS carries ERR=1). We must NOT use PxIS.TFES here: that path makes SeaBIOS read
+            // PxTFD instead, which we keep at 0x50 (no error), so it would wrongly conclude success.
+            0xA1 => {
+                status = TFD_READY | TFD_ERR; // 0x51: RDY + ERR in the D2H FIS status byte
+                is = 0; // only PX_IS_DHRS (added by complete) -> SeaBIOS reads rfis[2] = status
+            }
+            0xEC => match self.disk.as_ref() {
                 Some(d) => {
                     let data = identify_block(d.len());
                     if !self.dma_write(mem, prdt_gpa, prdt_len, &data) {
