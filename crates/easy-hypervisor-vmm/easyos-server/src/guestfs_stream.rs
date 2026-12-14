@@ -167,6 +167,9 @@ pub fn stage_linux_from_vfs(
         let v = unsafe { core::ptr::read_volatile(bp.add(i)) };
         unsafe { core::ptr::write_volatile((base as *mut u8).add(i), v) };
     }
+    // Install a legacy MP table so Linux discovers the IOAPIC (no ACPI MADT here); otherwise it
+    // falls to virtual-wire with no controller and the virtio IRQ never routes -> mount stalls.
+    install_mptable(base, 1);
     // Record device wiring + entry header the server reads.
     unsafe {
         w64(base, 0x1020, virt_mmio_base);
@@ -217,4 +220,87 @@ fn dec(buf: &mut [u8], mut v: u32) -> usize {
         }
     }
     i
+}
+
+// ---- Legacy Intel MP table (for non-ACPI Linux) -------------------------------------------------
+// easyos provides no ACPI MADT, so Linux reports "ACPI MADT or MP tables are not detected" and falls
+// back to virtual-wire with NO interrupt controller, leaving the virtio-mmio IRQ unroutable (disk is
+// detected but completion IRQs never reach a handler -> mount stalls). An MP table (floating pointer
+// @0xF0000 -> config @0xF1000) declaring the LAPIC and an IOAPIC @0xFEC00000 lets Linux set up IOAPIC
+// routing for the virtio IRQ, exactly as qemu does.
+const MP_FP_ADDR: usize = 0xF_0000;
+const MP_CFG_ADDR: usize = 0xF_1000;
+
+fn mp_checksum(b: &[u8]) -> u8 {
+    let mut s: u8 = 0;
+    for &x in b { s = s.wrapping_add(x); }
+    0u8.wrapping_sub(s)
+}
+
+/// Write a minimal MPS 1.4 table: `ncpus` processors, 1 IOAPIC @0xFEC00000, ISA IRQ 0..=15 routed to
+/// IOAPIC pins 0..=15, LINT0=ExtINT / LINT1=NMI. Writes into guest RAM at `base` (region VA).
+pub fn install_mptable(base: *mut u8, ncpus: u8) -> bool {
+    let mut body = [0u8; 512];
+    let mut n = 0usize;
+    let ioapicid = ncpus.wrapping_add(1);
+    // Processor entries (20 bytes each)
+    for cpu in 0..ncpus {
+        let mut e = [0u8; 20];
+        e[0] = 0; // MP_PROCESSOR
+        e[1] = cpu; // APIC ID
+        e[2] = 0x14; // APIC version
+        e[3] = 0x01 | if cpu == 0 { 0x02 } else { 0 }; // ENABLED | BOOT
+        e[4..8].copy_from_slice(&0x600u32.to_le_bytes()); // cpufeature (family/model)
+        e[8..12].copy_from_slice(&0x201u32.to_le_bytes()); // featureflag: APIC|FPU
+        body[n..n+20].copy_from_slice(&e); n += 20;
+    }
+    // Bus entry (8 bytes): ISA
+    { let mut e=[0u8;8]; e[0]=1; e[1]=0; e[2..8].copy_from_slice(b"ISA   "); body[n..n+8].copy_from_slice(&e); n+=8; }
+    // IOAPIC entry (8 bytes)
+    { let mut e=[0u8;8]; e[0]=2; e[1]=ioapicid; e[2]=0x14; e[3]=1; e[4..8].copy_from_slice(&0xFEC0_0000u32.to_le_bytes()); body[n..n+8].copy_from_slice(&e); n+=8; }
+    // Intsrc entries IRQ0..=15 -> IOAPIC pins (8 bytes each)
+    for i in 0u8..=15 {
+        let mut e=[0u8;8];
+        e[0]=3; e[1]=0; // MP_INTSRC, MP_INT
+        e[2..4].copy_from_slice(&0u16.to_le_bytes()); // irqflag default
+        e[4]=0; // src bus id
+        e[5]=i; // src bus irq
+        e[6]=ioapicid; // dest apic
+        e[7]=i; // dest pin
+        body[n..n+8].copy_from_slice(&e); n+=8;
+    }
+    // LINT0 = ExtINT, LINT1 = NMI (8 bytes each)
+    { let mut e=[0u8;8]; e[0]=4; e[1]=3; e[4]=0; e[5]=0; e[6]=0; e[7]=0; body[n..n+8].copy_from_slice(&e); n+=8; }
+    { let mut e=[0u8;8]; e[0]=4; e[1]=1; e[4]=0; e[5]=0; e[6]=0xFF; e[7]=1; body[n..n+8].copy_from_slice(&e); n+=8; }
+
+    // Config header (44 bytes) + body
+    let total = 44 + n;
+    let mut cfg = [0u8; 44 + 512];
+    cfg[0..4].copy_from_slice(b"PCMP");
+    cfg[4..6].copy_from_slice(&(total as u16).to_le_bytes());
+    cfg[6] = 4; // spec
+    // checksum at [7]
+    cfg[8..16].copy_from_slice(b"EASYOS  ");
+    cfg[16..28].copy_from_slice(b"000000000000");
+    // oemptr(28..32)=0, oemsize(32..34)=0
+    let entry_count = ncpus as u16 + 1 + 1 + 16 + 2; // cpu + bus + ioapic + intsrc16 + lint2
+    cfg[34..36].copy_from_slice(&entry_count.to_le_bytes());
+    cfg[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes()); // LAPIC base
+    cfg[44..44+n].copy_from_slice(&body[..n]);
+    cfg[7] = mp_checksum(&cfg[..total]);
+
+    // Floating pointer (16 bytes)
+    let mut fp = [0u8; 16];
+    fp[0..4].copy_from_slice(b"_MP_");
+    fp[4..8].copy_from_slice(&(MP_CFG_ADDR as u32).to_le_bytes());
+    fp[8] = 1; // length in 16-byte units
+    fp[9] = 4; // spec
+    fp[10] = mp_checksum(&fp[..16]);
+
+    // Write into guest RAM (identity: region VA + GPA).
+    unsafe {
+        for i in 0..total { core::ptr::write_volatile(base.add(MP_CFG_ADDR + i), cfg[i]); }
+        for i in 0..16 { core::ptr::write_volatile(base.add(MP_FP_ADDR + i), fp[i]); }
+    }
+    true
 }

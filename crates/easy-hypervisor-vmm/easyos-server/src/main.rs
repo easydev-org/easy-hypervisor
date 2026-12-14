@@ -21,6 +21,11 @@ use easy_hypervisor_vmm::virtio_blk_dev::VirtioBlkMmio;
 use easy_hypervisor_vmm::virtio_net_core::{LoopbackBackend, VirtioNetCore};
 
 const LOG_UP: u64 = 0xE0_0000;
+static mut PIC_MASTER_BASE: u8 = 0x08;
+static mut PIC_SLAVE_BASE: u8 = 0x70;
+static mut PIC_MASTER_IMR: u8 = 0xFF;
+static mut PIC_SLAVE_IMR: u8 = 0xFF;
+static mut PIC_ICW: u8 = 0;
 const LOG_OK: u64 = 0xE0_0001;
 const LOG_VM: u64 = 0xE0_0002;
 const LOG_VC: u64 = 0xE0_0003;
@@ -122,6 +127,43 @@ impl ExitCtx for XCtx<'_> {
         // FreeBSD's `uart(4)` probe (which does a scratch-register (SCR 0x3ff) write/read and checks
         // DLL/DLM/LCR readback) attaches ttyu0 -- without which /dev/console never appears and init
         // blocks. Linux's serial driver is happy with the same model.
+        // --- 8259 PIC model for virtual-wire mode (no IOAPIC) ---
+        // Trap 0x20/0x21 (master) and 0xa0/0xa1 (slave) so we learn the vector base + IRQ mask the
+        // guest programs, and can deliver the virtio completion IRQ on the exact vector.
+        if port == 0x20 || port == 0x21 || port == 0xa0 || port == 0xa1 {
+            unsafe {
+                match port {
+                    0x20 | 0xa0 => {
+                        if is_write {
+                            let b = val as u8;
+                            if b & 0x10 != 0 {
+                                // ICW1: init; next write on 0x21/0xa1 is ICW2 (vector base).
+                                PIC_ICW = 1;
+                            }
+                            // OCW2/3 for EOI etc: ignore.
+                            0
+                        } else { 0 }
+                    }
+                    0x21 => {
+                        if is_write {
+                            let b = val as u8;
+                            if PIC_ICW == 1 { PIC_MASTER_BASE = b & 0xF8; PIC_ICW = 2; unsafe { libeasyrt::log(0xC8A0u64 | ((0x20u64)<<16) | ((b as u64 & 0xff)<<24)); } }
+                            else { PIC_MASTER_IMR = b; unsafe { libeasyrt::log(0xC8A2u64 | ((0x21u64)<<16) | ((b as u64 & 0xff)<<24)); } }
+                            0
+                        } else { PIC_MASTER_IMR as u64 }
+                    }
+                    0xa1 => {
+                        if is_write {
+                            let b = val as u8;
+                            if PIC_ICW == 2 { PIC_SLAVE_BASE = b & 0xF8; PIC_ICW = 3; unsafe { libeasyrt::log(0xC8A1u64 | ((0xa0u64)<<16) | ((b as u64 & 0xff)<<24)); } }
+                            else { PIC_SLAVE_IMR = b; }
+                            0
+                        } else { PIC_SLAVE_IMR as u64 }
+                    }
+                    _ => 0,
+                }
+            }
+        } else {
         // Module-level register state (single COM1).
         unsafe {
             static mut SCR: u8 = 0;      // 0x3ff scratch
@@ -170,6 +212,7 @@ impl ExitCtx for XCtx<'_> {
                 }
                 _ => 0,
             }
+        }
         }
     }
     fn mmio(&mut self, gpa: u64, size: u8, is_write: bool, val: u64) -> u64 {
@@ -505,8 +548,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 // it holds is a bogus vector (caused 'No irq handler for 0.43'). Always use the legacy
                 // PIC vector for IRQ 11 = 0x20+11 = 0x2B. (When a real IOAPIC is present the latch path
                 // below drives the LAPIC-tick model; this only affects the virtio completion line.)
-                let _ = ioapic_vec;
-                let vec = 0x20 + 11;
+                // With the MP table installed, Linux discovers the IOAPIC and programs a real vector
+                // for virtio IRQ 11 into the IOAPIC RTE (service_ioapic latches it into VEC10_SCRATCH).
+                // Prefer that exact vector; fall back to the PIC slave base only if the IOAPIC latch is
+                // empty (virtual-wire, pre-MP-table).
+                let sb = unsafe { PIC_SLAVE_BASE };
+                let vec = if ioapic_vec >= 0x20 && ioapic_vec < 0xff {
+                    ioapic_vec
+                } else if sb != 0 { (sb as u64) + 3 } else { 0x28 + 3 }.min(0xff);
                 let (_na, nu) = unsafe { (*blk).indices() };
                 static mut LAST_NU: u16 = 0xFFFF;
                 let is_new = unsafe { let n=LAST_NU; LAST_NU = nu; n != nu };
@@ -1358,6 +1407,9 @@ pub extern "C" fn _start() -> ! {
         vcpu.sys_mut().trapio(slot, 0x3f8, true);
         // Trap the 16550 UART's other registers too (0x3f8..0x3ff) so init/IRQ probing behaves.
         for p in 0x3f8u16..=0x3ffu16 { vcpu.sys_mut().trapio(slot, p, true); }
+        // Trap the 8259 PIC ports so we can model virtual-wire interrupt delivery: learn the vector
+        // base + IRQ mask the guest programs, and deliver the virtio completion IRQ on the real vector.
+        for p in [0x20u16, 0x21, 0xa0, 0xa1] { vcpu.sys_mut().trapio(slot, p, true); }
         // DIAG: for PVH also trap common ISA/PCI-config ports NetBSD may poll during device probe.
         if pvh_mode {
             for p in 0x0000u16..=0x0FFFu16 { vcpu.sys_mut().trapio(slot, p, true); }
