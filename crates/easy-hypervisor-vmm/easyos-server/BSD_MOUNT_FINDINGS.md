@@ -273,3 +273,31 @@ interrupt/wakeup class as FreeBSD. Also the test image (nb_test.img) is a raw FF
 NetBSD disklabel, so root=ld0a has no `a` partition. Next: find why virtio1 (phantom) is
 created and traced (likely a net device the MICROVM kernel expects, or a consecutive-slot
 scan), and provide a disklabeled image (or root=ld0 raw) so mountroot finds the FFS.
+
+## 2026-06 NetBSD: past virtio1, now blocked on deferred ld0 config (config_interrupts)
+
+With virtio-mmio at 0xFEB00000 (PVH_GUEST=true) + GSI 24 (kernel commit b6bfeeb), NetBSD
+now reports `interrupting on 24` (not the rejected legacy 5), gets PAST the previous
+`virtio1 at pv0` hang, and reaches:
+  virtio1 at pv0
+  waiting for devices: ld0      (every 60s at t=61,121,181...)
+i.e. NetBSD is now in `config_interrupts` deferred attach for ld0, waiting for that
+callback to run so ld0 finishes configuring and mountroot can find ld0a.
+
+Diagnostic: NetBSD arms a **one-shot LAPIC timer, LVT vec 0xC0, init=0x4240, unmasked**
+(not periodic). Our LAPIC model fires the LVT vector on one-shot expiry, so vec 0xC0 is
+delivered at least once — but NetBSD's `config_interrupts` for ld0 does not complete, so
+it keeps printing `waiting for devices: ld0`. NetBSD runs config_interrupts callbacks via
+a deferred kthread/softint once interrupts are up; that step is the last systematic
+wakeup/timer obstacle (the reference's own docs flag the same TSC-deadline/idle-timer
+class of stall for Linux-appliance/FreeBSD-rc/NetBSD-init).
+
+Also the test image (nb_labeled.img) now has a hand-built NetBSD disklabel with an `a`
+partition covering the FFS (magic 0x82564557 @sector0), so root=ld0a has a partition.
+
+Next: make NetBSD's config_interrupts run (deliver a periodic tick / ensure the deferred
+config kthread is schedulable) so ld0 config completes; then mountroot reads the FFS from
+ld0a and reaches /sbin/init.
+
+Linux (full Alpine rootfs) and FreeBSD (mounts UFS + runs /sbin/init) both remain working
+with PVH_GUEST=true (verified).
