@@ -296,6 +296,14 @@ pub trait PciDeviceInfo: Send {
     }
     /// Number of BARs this function exposes (1..=6).
     fn bars(&self) -> Vec<Bar>;
+    /// Address of this function's PCI expansion ROM (config 0x30, ROM BAR), or 0 for none. SeaBIOS
+    /// discovers and EXECUTES an option ROM (like the VGA BIOS that provides int10/VBE) by reading
+    /// config 0x30 on each device; a device with 0x30 == 0 is assumed ROM-less and its option ROM is
+    /// never run. The VGA function returns the guest-physical address its vgabios was loaded at
+    /// (0xC0000) so SeaBIOS runs it and installs the int10 VBE hooks Haiku/Redox need.
+    fn rom_bar(&self) -> u32 {
+        0
+    }
     /// Read `len` bytes from the function's MMIO BAR region `bar` at `offset`.
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]);
     /// Optional raw byte of configuration space at `off` (0x00..0xFF) beyond the standard type-0
@@ -364,6 +372,9 @@ pub struct Slot<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap> {
     pub dev_obj: Box<dyn PciDevice<M>>,
     /// BARs live alongside the device; the bridge owns the guest-programmed addresses.
     pub bars: Vec<Bar>,
+    /// Expansion-ROM sizing probe latch: set while the guest writes the all-ones probe to config
+    /// 0x30 to read back the ROM region size. Mirrors `Bar::probe` but for the ROM BAR.
+    pub rom_probe: bool,
     /// PCI command register (config 0x04). Persisted so pci_enable_device()/reads see the bits the
     /// guest set (MEM/IO/bus-master). MEASURED: returning 0 always made some drivers (nvme) fail
     /// probe with -EINVAL after "enabling device".
@@ -393,6 +404,7 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             func,
             dev_obj,
             bars,
+            rom_probe: false,
             command: 0,
         });
     }
@@ -480,6 +492,28 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             0x2d => (vid >> 8) as u8,
             0x2e => (slot.dev_obj.subsystem_id() & 0xff) as u8, // subsystem id (virtio: device type)
             0x2f => (slot.dev_obj.subsystem_id() >> 8) as u8,
+            // 0x30..0x33 = Expansion ROM base address register. Non-zero tells SeaBIOS the device
+            // has an option ROM at that address, which it then copies/executes (the vgabios that
+            // provides int10 VBE). The low 11 bits are the enable/region-size mask; SeaBIOS expects
+            // the base aligned and the enable bit set after it enables decode. We keep the base
+            // (0xC0000) visible; bit0 (enable) reads 1 so SeaBIOS treats the ROM as present.
+            0x30..=0x33 => {
+                let rb = slot.dev_obj.rom_bar();
+                if rb == 0 {
+                    0x00
+                } else if slot.rom_probe {
+                    // Sizing probe: report the alignment mask for the ROM's size. SeaBIOS writes
+                    // all-ones then expects ~(size-1) so it learns the ROM region size, assigns a
+                    // base, and runs the option ROM. vgabios-stdvga is 0x9A00 (rounded up to a power
+                    // of two 0x10000 = 64 KiB), so 0x10000-1 mask. Low (enable) bit reads 0 in probe
+                    // mode per PCI spec.
+                    let mask: u32 = 0xFFFF_0000; // size 0x10000
+                    ((mask >> (8 * (off - 0x30))) & 0xff) as u8
+                } else {
+                    let v = rb | 0x1u32;
+                    ((v >> (8 * (off - 0x30))) & 0xff) as u8
+                }
+            }
             0x34 => {
                 if caps.is_some() {
                     0x40
@@ -613,6 +647,18 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
                     slot.command = (slot.command & 0xff00) | byte as u16;
                 } else if off == 0x05 {
                     slot.command = (slot.command & 0x00ff) | ((byte as u16) << 8);
+                }
+            }
+            return;
+        }
+        // Expansion ROM BAR (0x30): latch the all-ones sizing probe, and accept an enable/base write.
+        if (0x30..=0x33).contains(&reg) {
+            if slot.dev_obj.rom_bar() != 0 {
+                let is_probe = (val & 0xFFFF_F800) == 0xFFFF_F800; // address bits all ones
+                if is_probe {
+                    slot.rom_probe = true;
+                } else {
+                    slot.rom_probe = false;
                 }
             }
             return;

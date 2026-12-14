@@ -34,6 +34,11 @@ const BOCHS_ID: u16 = 0xB0C5;
 /// Max LFB we back: 1280x1024x32 = 5 MiB, rounded to 8 MiB. The guest may request less.
 const LFB_SIZE: usize = 8 * 1024 * 1024;
 
+/// Where the machine stages the vgabios option-ROM image in guest RAM so its ROM BAR points above
+/// the low 16 MiB that SeaBIOS's map_pcirom() refuses. 240 MiB: inside the default 2 GiB RAM, well
+/// above the 20 MiB floor, and below any firmware/ACPI regions. SeaBIOS copies it down to 0xC0000.
+pub const VGA_ROM_STAGE_ADDR: u64 = 0x0F00_0000;
+
 pub struct Vga {
     fb: crate::virtio_gpu::SharedFb,
     /// Bochs dispi register file (index + data latches).
@@ -196,6 +201,13 @@ impl PciDeviceInfo for Vga {
     }
     fn revision(&self) -> u8 {
         0x02
+    }
+    fn rom_bar(&self) -> u32 {
+        // Point the ROM BAR at the HIGH staging copy of the vgabios (see VGA_ROM_STAGE_ADDR). SeaBIOS's
+        // map_pcirom() reads this, copies the ROM down to 0xC0000, and runs it to install int10/VBE.
+        // It must NOT be in the low 16 MiB: map_pcirom() explicitly rejects ROM BARs whose
+        // (base+4MiB) < 20MiB, which is exactly why pointing at 0xC0000 never worked.
+        VGA_ROM_STAGE_ADDR as u32
     }
     fn bars(&self) -> Vec<Bar> {
         // BAR0 = linear framebuffer (prefetchable memory in reality; a plain mem BAR works). BAR2 =

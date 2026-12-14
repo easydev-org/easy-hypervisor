@@ -105,17 +105,22 @@ impl MicroVm {
                 Ok(()) => tracing::info!(at = format!("{:#x}", dst_off), len = src.len(), "BIOS low shadow written"),
                 Err(e) => tracing::warn!("BIOS low shadow failed: {e}"),
             }
-            // VGA OPTION ROM: SeaBIOS scans 0xC0000..0xF0000 for option ROMs (55 AA + size) and, finding
-            // a VGA BIOS, initialises text mode and prints its boot UI. ehyp otherwise has no ROM there,
-            // so SeaBIOS booted with a blank screen. Place vgabios at 0xC0000 (stdvga matches our
-            // Bochs-VBE console). Overridable via EASY_HYPERVISOR_VGABIOS for a different VGA model.
+            // VGA OPTION ROM. SeaBIOS's vgarom_setup() does NOT scan memory for a VGA ROM; it calls
+            // map_pcirom() on the PCI VGA function, which reads config 0x30 (ROM BAR), sizes the ROM,
+            // COPIES it to 0xC0000 (BUILD_ROM_START) and executes it to install int10 + VBE. Crucially
+            // map_pcirom() REJECTS a ROM BAR in the low 16 MiB (`(orig+4MiB) < 20MiB -> fail`), so the
+            // old placement of the vgabios AT 0xC0000 with a 0xC0000 ROM BAR meant SeaBIOS never ran
+            // it (int10 stayed on SeaBIOS's own F000 handler, no VBE -> Haiku "Framebuffer not found",
+            // Redox stuck at its resolution menu). We therefore stage the ROM image HIGH in guest RAM
+            // and point the VGA function's ROM BAR (see vga.rs rom_bar()) at that staging copy; SeaBIOS
+            // copies it down to 0xC0000 and runs it.
             let vga_rom = std::env::var("EASY_HYPERVISOR_VGABIOS")
                 .unwrap_or_else(|_| "/usr/share/seabios/vgabios-stdvga.bin".to_string());
             if let Ok(rom) = std::fs::read(&vga_rom) {
                 if rom.len() >= 4 && rom[0] == 0x55 && rom[1] == 0xAA {
-                    // ROM images live in 2 KiB-aligned option-ROM space starting at 0xC0000.
-                    match mem.write_slice(&rom, GuestAddress(0xC0000)) {
-                        Ok(()) => tracing::info!(path = %vga_rom, len = rom.len(), "VGA option ROM loaded at 0xc0000"),
+                    let stage = vga::VGA_ROM_STAGE_ADDR;
+                    match mem.write_slice(&rom, GuestAddress(stage)) {
+                        Ok(()) => tracing::info!(path = %vga_rom, len = rom.len(), at = format!("{:#x}", stage), "VGA option ROM staged for SeaBIOS"),
                         Err(e) => tracing::warn!("VGA option ROM load failed: {e}"),
                     }
                 } else {
@@ -156,7 +161,13 @@ impl MicroVm {
         // pci_probe_devices()/pci_bios_init_device() — so it scans only device 0 and never sees the
         // AHCI disk ("Booting from Hard Disk... could not read the boot disk"). qemu i440fx always
         // has PIIX3 at 1.0. Mirror it with an ISA-bridge-compatible function so the scan proceeds.
-        if fw.is_bios() && config.display.is_none() {
+        // SeaBIOS needs a PIIX3-style ISA/LPC bridge at 1.0 to drive its full PCI enumeration
+        // (pci_probe_devices). This must hold whether or not a graphics display is configured: with
+        // it gated on `display.is_none()`, a DISPLAY-enabled BIOS boot (our VGA console path) had no
+        // ISA bridge, the option ROM scan / VGA init was incomplete, and Haiku/Redox got "Framebuffer
+        // not found" (no VBE mode). The VGA function itself now lives at dev 2 (see below), so it no
+        // longer collides with the PIIX3 at 1.0.
+        if fw.is_bios() {
             br.add(0, 1, 0, Box::new(pci::Piix3::new()));
         }
         if let Some(d) = config.disks.first() {
@@ -220,7 +231,9 @@ impl MicroVm {
                 // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
                 let vga = crate::vga::Vga::new();
                 pc_display_fb = Some(vga.fb());
-                br.add(0, 1, 0, Box::new(vga));
+                // dev 2 = qemu's stdvga slot. dev1 is the PIIX3/LPC bridge (added above for BIOS);
+                // putting the VGA at 1.0 shadowed/duplicated that slot and SeaBIOS never bound it.
+                br.add(0, 2, 0, Box::new(vga));
             } else {
                 let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
                 let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
@@ -277,7 +290,7 @@ impl MicroVm {
             if config.ahci { pci_irqs.push((4, 0, PCI_AHCI_GSI)); } else { pci_irqs.push((2, 0, PCI_BLK_GSI)); }
         }
         if config.disks.get(1).is_some() { pci_irqs.push((4, 0, PCI_NVME_GSI)); }
-        if config.display.is_some() { pci_irqs.push((1, 0, PCI_GPU_GSI)); }
+        if config.display.is_some() { pci_irqs.push((2, 0, PCI_GPU_GSI)); }
         if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() { pci_irqs.push((net_dev, 0, PCI_NET_GSI)); }
         if config.cloud_seed.is_some() { pci_irqs.push((6, 0, PCI_SEED_GSI)); }
         let lacpi = acpi::build_loader(
