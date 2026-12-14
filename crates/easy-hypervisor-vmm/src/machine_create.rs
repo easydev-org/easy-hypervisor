@@ -251,13 +251,35 @@ impl MicroVm {
                     mem.write_obj(*e, GuestAddress(PVH_MEMMAP_ADDR + (i as u64) * 24))
                         .map_err(|e| VmmError::Memory(e.to_string()))?;
                 }
+                // Modules: load config.initrd high in RAM as PVH module 0 (easyos reads its cpio
+                // bootstrap from PVH module 0). A one-entry hvm_modlist_entry array goes at
+                // PVH_MODLIST_ADDR; the module cmdline is empty (NUL).
+                use linux_loader::loader::elf::start_info::hvm_modlist_entry;
+                let mut nr_modules = 0u32;
+                let mut modlist_paddr = 0u64;
+                if let Some(ipath) = &config.initrd {
+                    let module = std::fs::read(ipath)
+                        .map_err(|e| VmmError::Load(format!("initrd/module {ipath}: {e}")))?;
+                    let size = module.len() as u64;
+                    // Place just below the top of RAM, page-aligned, clear of the kernel at 1 MiB.
+                    let addr = ((mem_size - size - 0x10_0000) & !0xFFFu64) & 0xFFFF_FFFFu64;
+                    mem.write_slice(&module, GuestAddress(addr))
+                        .map_err(|e| VmmError::Memory(e.to_string()))?;
+                    // Empty module cmdline: point at PVH_CMDLINE_ADDR region already NUL'd? Use 0.
+                    let entry = hvm_modlist_entry { paddr: addr, size, cmdline_paddr: 0, reserved: 0 };
+                    mem.write_obj(entry, GuestAddress(PVH_MODLIST_ADDR))
+                        .map_err(|e| VmmError::Memory(e.to_string()))?;
+                    nr_modules = 1;
+                    modlist_paddr = PVH_MODLIST_ADDR;
+                    tracing::info!(addr = format!("{:#x}", addr), size, "loaded PVH module 0");
+                }
                 // hvm_start_info: magic, version, memmap, cmdline, rsdp.
                 let mut si = hvm_start_info::default();
                 si.magic = XEN_HVM_START_MAGIC_VALUE;
                 si.version = 1;
                 si.flags = 0;
-                si.nr_modules = 0;
-                si.modlist_paddr = 0;
+                si.nr_modules = nr_modules;
+                si.modlist_paddr = modlist_paddr;
                 si.cmdline_paddr = if cmdline.is_empty() {
                     0
                 } else {
