@@ -88,6 +88,14 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         c = 0;
         d = 0;
     }
+    if leaf == 0x8000_0007 && pvh {
+        // Invariant-TSC (EDX bit 8): the guest's RDTSC is not trapped and returns the real, advancing
+        // host TSC, so it is invariant. FreeBSD's DELAY() only takes its real-TSC busy-wait path when
+        // `tsc_is_invariant` is set; otherwise it falls back to the pvclock timecounter, which our VMM
+        // never advances, and DELAY() spins forever (observed: hanging right after `uart0` attaches via
+        // ACPI, inside DELAY+0xf0). Advertise it so boot/tty setup can make timeouts.
+        d |= 1 << 8;
+    }
     if leaf == 0x8000_0008 && pvh {
         c &= !0xff; // cores-1 -> 0 (single core view)
     }
