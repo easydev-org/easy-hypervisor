@@ -44,6 +44,8 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         } else {
             c &= !(1 << 31);
         }
+        c &= !(1 << 5);  // VMX: we run nested; exposing it makes a guest VMXON #GP/#UD. Clear it.
+        c &= !(1 << 6);  // SMX
         c &= !(1 << 21); // x2APIC: not modelled
         c &= !(1 << 17); // PCID: nested VMX CR3/TLB semantics fragile
         c &= !(1 << 26); // XSAVE

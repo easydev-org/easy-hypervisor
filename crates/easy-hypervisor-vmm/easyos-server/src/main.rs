@@ -422,8 +422,11 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 libeasyrt::log(0xC7B1u64 | ((efer & 0xffff) << 16));
                 libeasyrt::log(0xC7B2u64 | (((efer >> 16) & 0xffff) << 16));
             }
-            let want64 = (cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0;
-            let _ = long_locked;
+            // Once the guest has been seen in long mode (LMA=1 && CS.L=1), LOCK it: keep LMA=1 and
+            // IA-32e entry-control set for all later entries. FreeBSD's pmap/virtio paths have windows
+            // where CR0.PG transiently reads 0 while CS.L=1; re-deriving want64 from CR0.PG there
+            // cleared LMA/IA-32e and the next VM-entry failed with error 7 (invalid control field).
+            let want64 = long_locked || ((cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0);
             let entc = sys.vmread(slot, 0x4012u32);
             let efer_now = if want64 { efer | (1u64 << 10) } else { efer & !(1u64 << 10) };
             if efer_now != efer {
@@ -615,7 +618,9 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         // during the 32-bit PVH stub at 0x93b013 livelocked, hence the RIP gate.)
         {
             let rip = vcpu.sys_mut().vmread(slot, 0x681e);
-            if rip > 0x1_0000_0000 {
+            // PVH guests idle with HLT (timer via LAPIC/IOAPIC model); the preemption timer is only
+            // needed for Linux (idle=poll). Arming it for PVH fired with no benefit.
+            if kind != GuestKind::Pvh && rip > 0x1_0000_0000 {
                 static mut ARMED: bool = false;
                 unsafe { if !ARMED {
                     let pin = vcpu.sys_mut().vmread(slot, 0x4000);
@@ -810,7 +815,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             if info & (1 << 11) != 0 {
                 vcpu.sys_mut().vmwrite(slot, 0x4018, errc & 0xffff_ffff);
             }
-            { static mut EX: u64=0; unsafe { EX+=1; if EX<=80 || (kind==GuestKind::Pvh && EX<=2000) {
+            { static mut EX: u64=0; unsafe { EX+=1; if EX<=4000 {
                 let vec = info & 0xff;
                 let cr2 = vcpu.sys_mut().exitinfo(slot, 30);
                 let rif = vcpu.sys_mut().vmread(slot, 0x681e);
@@ -1050,9 +1055,10 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 // zero read and skip the instruction so we don't livelock on an unmodelled MMIO page
                 // (LAPIC/IOAPIC/etc.). Best-effort length: assume a 2-byte MOV skeleton is too short;
                 // advance by 3 (opcode+modrm+short disp) and zero RAX.
-                let _ = &mut c;
+                let hw_len = c.sys.vmread(slot, 0x440c);
+                let n_adv = if (1..=15).contains(&hw_len) { hw_len } else { 3 };
                 c.set_gpr(0, 0);
-                c.advance_rip(3);
+                c.advance_rip(n_adv);
             }
             if n >= 400_000_000 { break; }
             continue;
@@ -1245,6 +1251,10 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
         0xa1 => (false, 4usize, 0u64, false),
         0xa2 => (true, 1usize, 0u64, false),
         0xa3 => (true, 4usize, 0u64, false),
+        // Read-modify forms FreeBSD uses on the LAPIC SVR: `and r32, r/m32` (0x23) and
+        // `or r32, r/m32` (0x0b). Both READ the MMIO operand; result applied to dest GPR below.
+        0x23 => (false, 4usize, reg3(b1), false),
+        0x0b => (false, 4usize, reg3(b1), false),
         _ => return false,
     };
     // Prefer the hardware VM-exit instruction length (VMCS 0x440C = guest-instruction-length): it is
@@ -1308,7 +1318,13 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
             let rel = off - 0x1200;
             v = match rel & 0x1ff { 0x000 => 0x7472_6976, 0x004 => 2, _ => 0 };
         }
-        if size == 8 {
+        if b0 == 0x23 {
+            let cur = c.get_gpr(reg_field as u64);
+            c.set_gpr(reg_field as u64, cur & v);
+        } else if b0 == 0x0b {
+            let cur = c.get_gpr(reg_field as u64);
+            c.set_gpr(reg_field as u64, cur | v);
+        } else if size == 8 {
             c.set_gpr(reg_field as u64, v);
         } else if reg_field == 0 {
             c.set_gpr(0, v & 0xffff_ffff);
@@ -1374,6 +1390,9 @@ pub extern "C" fn _start() -> ! {
             // Guest selection: if /guest/linux.bzImage exists stage Linux; otherwise if a PVH ELF
             // (/guest/bsd.elf or /guest/netbsd.elf) exists stage that. The netbsd flag chooses whether
             // the IOAPIC stays trapped.
+            // Record the disk sector count for the PVH path too (the Linux stager writes 0x1028 itself;
+            // PVH does not, so disk_len would stay 0 -> virtio-blk reports 0 MB -> mountroot waits).
+            unsafe { core::ptr::write_volatile((rva + 0x1028) as *mut u64, sectors); }
             if guestfs_stream::stage_linux_from_vfs(rva, VIRT_MMIO_BASE_DEFAULT, sectors, 2279000).is_none() {
                 // Not Linux: try a PVH ELF (FreeBSD first, then NetBSD). Each attempt does its own
                 // read_file which returns None cleanly when the path is absent.
@@ -1401,7 +1420,12 @@ pub extern "C" fn _start() -> ! {
     // setup_vmcs_pvh via ept::map_ioapic_pvh) because FreeBSD walks its DMAP to the IOAPIC early.
     let netbsd_mode = unsafe { core::ptr::read_volatile((rva + 0x1030) as *const u64) } != 0;
     let setup = if pvh_mode {
-        if netbsd_mode { vcpu.setup_vmcs_pvh_no_ioapic_map().map(|_| ()) } else { vcpu.setup_vmcs_pvh().map(|_| ()) }
+        // Keep the IOAPIC TRAPPED for BOTH BSDs: service_ioapic then answers IOREGSEL/IOWIN with a real
+        // 24-pin IOAPIC (version 0x180011) and latches the vector each guest wires the virtio IRQ to.
+        // EPT-mapping it to a dumb scratch page made FreeBSD see "ioapic0 <Version 0.0> irqs 0-0" (no
+        // pins) so it could not route IRQ 11 and the virtio completion was never delivered.
+        let _ = netbsd_mode;
+        vcpu.setup_vmcs_pvh_no_ioapic_map().map(|_| ())
     } else if elf_entry != 0 {
         // Direct vmlinux/ELF: entry stashed at rgn+0x1000; it's a pre-set 64-bit image.
         let r = vcpu.setup_vmcs(elf_entry).map(|_| ());
