@@ -235,6 +235,21 @@ impl Ahci {
         }
 
         self.complete(slot, status, is);
+        // Write PRDBC (bytes transferred) into the command header (offset 4). NetBSD/OpenBSD-style
+        // AHCI drivers set AT_XFDONE from cmdh_prdbc != 0; leaving it 0 makes an IDENTIFY look like it
+        // transferred nothing, so the drive's identify data is discarded ("wd0: IDENTIFY failed").
+        {
+            let xfer: u32 = match command {
+                0xEC | 0xA1 => 512,
+                0x25 | 0x24 | 0xC8 | 0x20 | 0x35 | 0x34 | 0xCA | 0x30 => count.saturating_mul(512),
+                _ => 0,
+            };
+            if xfer > 0 {
+                let mut p = [0u8; 4];
+                p.copy_from_slice(&xfer.to_le_bytes());
+                let _ = mem.write_bytes(hdr_gpa + 4, &p);
+            }
+        }
         // Write the D2H register FIS (type 0x34) to the received-FIS area so AHCI drivers that read it
         // (rather than only PxIS) see the command completed with the final status. SeaBIOS's AHCI
         // driver waits on this FIS: without it, IDENTIFY "succeeds" per PxIS but the driver never
