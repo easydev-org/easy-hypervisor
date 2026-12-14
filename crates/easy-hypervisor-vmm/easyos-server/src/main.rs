@@ -116,26 +116,55 @@ impl ExitCtx for XCtx<'_> {
         self.tsc
     }
     fn pio(&mut self, port: u16, _size: u8, is_write: bool, val: u64) -> u64 {
-        // 16550 UART (COM1). Writes to THR (0x3f8) go to our console; reads must report a transmitter
-        // that is always ready (LSR bit5 THRE, bit6 TEMT) or Linux's serial driver times out and returns
-        // EIO on write(2), so a userspace /init cannot print. IIR (0x3fa) reports "no interrupt".
-        if is_write {
-            if port == 0x3f8 { libeasyrt::console_put(val as u8); }
-            return 0;
-        }
-        match port {
-            0x3fd => { // LSR: THRE|TEMT always; add DATA-READY(bit0) while RX bytes remain.
-                let dr = unsafe { RX_IDX < RX_LEN };
-                if dr { 0x61 } else { 0x60 }
-            }
-            0x3fa => 0x01, // IIR: no pending interrupt
-            0x3f8 => { // RBR: hand out the next injected byte, else 0.
-                unsafe {
-                    if RX_IDX < RX_LEN { let b = RX_BUF[RX_IDX]; RX_IDX += 1; b as u64 } else { 0 }
+        // Minimal-but-probe-able 16550 UART (COM1 @ 0x3f8..0x3ff). Real UART register file so
+        // FreeBSD's `uart(4)` probe (which does a scratch-register (SCR 0x3ff) write/read and checks
+        // DLL/DLM/LCR readback) attaches ttyu0 -- without which /dev/console never appears and init
+        // blocks. Linux's serial driver is happy with the same model.
+        // Module-level register state (single COM1).
+        unsafe {
+            static mut SCR: u8 = 0;      // 0x3ff scratch
+            static mut DLL: u8 = 1;      // divisor low (DLAB=1 at 0x3f8)
+            static mut DLM: u8 = 0;      // divisor high (DLAB=1 at 0x3f9)
+            static mut LCR: u8 = 0x03;   // line control (8N1)
+            static mut MCR: u8 = 0x03;   // modem control (DTR|RTS)
+            static mut FCR: u8 = 0;      // FIFO control (write) / IIR (read)
+            static mut IER: u8 = 0;
+            match port & 7 {
+                0x0 => { // THR (write) / RBR (read) / DLL (when DLAB)
+                    if is_write {
+                        if LCR & 0x80 != 0 { DLL = val as u8; }
+                        else { libeasyrt::console_put(val as u8); }
+                    } else if LCR & 0x80 != 0 { return DLL as u64; }
+                    else if RX_IDX < RX_LEN { let b = RX_BUF[RX_IDX]; RX_IDX += 1; return b as u64; }
+                    else { return 0; }
+                    0
                 }
+                0x1 => { // IER / DLM
+                    if is_write { if LCR & 0x80 != 0 { DLM = val as u8; } else { IER = val as u8; } }
+                    else if LCR & 0x80 != 0 { return DLM as u64; }
+                    else { return IER as u64; }
+                    0
+                }
+                0x2 => { // IIR (read) / FCR (write)
+                    if is_write { FCR = val as u8; 0 }
+                    else {
+                        // IIR: bit0=0 => interrupt pending; report "no interrupt" (0xC1) unless RX data.
+                        let dr = RX_IDX < RX_LEN;
+                        if dr { 0x04 } else { 0xC1 } // 0xC1 = FIFOs enabled, no pending
+                    }
+                }
+                0x3 => { if is_write { LCR = val as u8; 0 } else { LCR as u64 } }
+                0x4 => { if is_write { MCR = val as u8; 0 } else { MCR as u64 } }
+                0x5 => { // LSR: THRE|TEMT (+DATA-READY)
+                    let dr = RX_IDX < RX_LEN;
+                    if dr { 0x61 } else { 0x60 }
+                }
+                0x6 => 0xb0, // MSR: CTS|DSR|DCD|RI
+                0x7 => { // SCR scratch (probe writes/reads this)
+                    if is_write { SCR = val as u8; 0 } else { SCR as u64 }
+                }
+                _ => 0,
             }
-            0x3fe => 0xb0, // MSR: CTS|DSR|DCD|RI asserted
-            _ => 0,
         }
     }
     fn mmio(&mut self, gpa: u64, size: u8, is_write: bool, val: u64) -> u64 {
