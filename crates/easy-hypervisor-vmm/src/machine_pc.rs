@@ -88,6 +88,24 @@ impl MicroVm {
         fw_mem
             .write_slice(&fw_image, GuestAddress(fw_base))
             .map_err(|e| VmmError::Memory(e.to_string()))?;
+        // LEGACY BIOS LOW SHADOW: a real PC exposes the ROM at BOTH the top (reset vector at
+        // 0xFFFFFFF0) and the classic low 1 MiB window 0xE0000..0xFFFFF. SeaBIOS's reset stub is
+        // `jmp f000:e05b` -> linear 0xFE05B, which lives in that low window; without a copy there the
+        // jump lands in empty RAM and the guest triple-faults right after reset. Mirror the image into
+        // 0xE0000..0xFFFFF (the last 128 KiB of the image, which carries the low entry code) so both
+        // the top reset vector and the low entry are backed by real bytes.
+        if fw.is_bios() {
+            const LOW_WINDOW: u64 = 0xE0000;
+            const LOW_LEN: usize = 0x2_0000; // 0xE0000..0x100000 = 128 KiB
+            let img = &fw_image;
+            // bios.bin is exactly 128 KiB -> fits. bios-256k.bin: its tail 128 KiB is the low image.
+            let src: &[u8] = if img.len() >= LOW_LEN { &img[img.len() - LOW_LEN..] } else { img };
+            let dst_off = LOW_WINDOW + (LOW_LEN - src.len()) as u64;
+            match mem.write_slice(src, GuestAddress(dst_off)) {
+                Ok(()) => tracing::info!(at = format!("{:#x}", dst_off), len = src.len(), "BIOS low shadow written"),
+                Err(e) => tracing::warn!("BIOS low shadow failed: {e}"),
+            }
+        }
         let fw_region = kvm_bindings::kvm_userspace_memory_region {
             slot: 1,
             guest_phys_addr: fw_base,
