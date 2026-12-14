@@ -247,3 +247,29 @@ either an MMIO write instruction-form our `service_mmio` decodes into a dropped 
 feature the driver requires before it will bring the queue live. Needs a clean (un-interleaved)
 NetBSD serial capture + NetBSD viommio source to pin the exact stalled register write. This is
 guest-driver-level; the device model serves read/config correctly (capacity/features all right).
+
+## 2026-06 NetBSD storage FIXED: ld0 attaches + block I/O
+
+Root cause of "ld0 never attaches / 0 block requests / unknown device major NODEV":
+the NetBSD PVH cmdline told the guest to probe virtio-mmio at 0xFEB00000, but the VMM
+backs virtio-mmio at virt_base from region 0x1020 = 0xF0000000 (PVH_GUEST=false). So
+every NetBSD virtio MMIO decoded to off = 0xFEB00000-0xF0000000 = 0xEB00000 (huge) and
+was dropped. Fixed by advertising 0xF0000000 in the cmdline (kernel commit 99edf94).
+
+With the matching base, NetBSD does the FULL virtio-blk bring-up (verified via reason-48
+GPA trace at 0xF0000000: MAGIC/VERSION/DEVICE_ID, STATUS writes, DEVICE/DRIVER_FEATURES
+0x10/0x14/0x20/0x24, config 0x108/0x10c/0x114, QUEUE_SEL/NUM 0x30/0x34/0x38, DESC
+0x80/0x84, AVAIL 0x90) and attaches the disk:
+  ld0 at virtio0: features: 0x100000246<V1,FLUSH,BLK_SIZE,SEG_MAX,SIZE_MAX>
+  virtio0: interrupting on 5
+  ld0: 65536 KB, 130 cyl, 16 head, 63 sec, 512 bytes/sect x 131072 sectors
+and issues real block requests (was 0). NetBSD storage is now functional.
+
+## Remaining (NetBSD)
+After ld0 attaches, the kernel prints `virtio1 at pv0` and then idles (RIP = x86_stihlt),
+never reaching mountroot. `virtio1` is a phantom 2nd virtio that does no MMIO; the kernel
+then sleeps. RIP confirms it is blocked in the idle loop (no runnable thread), same
+interrupt/wakeup class as FreeBSD. Also the test image (nb_test.img) is a raw FFS with NO
+NetBSD disklabel, so root=ld0a has no `a` partition. Next: find why virtio1 (phantom) is
+created and traced (likely a net device the MICROVM kernel expects, or a consecutive-slot
+scan), and provide a disklabeled image (or root=ld0 raw) so mountroot finds the FFS.
