@@ -62,7 +62,7 @@ mod tests {
             seen.push(String::from_utf8_lossy(sig).to_string());
             off += len;
         }
-        assert_eq!(seen, vec!["XSDT", "FACP", "APIC", "DSDT", "FACS"]);
+        assert_eq!(seen, vec!["XSDT", "RSDT", "FACP", "APIC", "DSDT", "FACS"]);
     }
 
     #[test]

@@ -347,7 +347,11 @@ pub fn build_with_pci_at(
     // every table address below is laid out after the final XSDT length.
     let n_xsdt = n_xsdt + if pm_tmr.is_some() { 1 } else { 0 };
     let xsdt_len = 36 + 8 * n_xsdt;
-    let fadt_addr = tables_base + xsdt_len as u64;
+    // A legacy 32-bit RSDT with the same table list (4-byte pointers). Redox's ACPI parser reads only
+    // the RSDT, so we publish one alongside the XSDT. Laid out right after the XSDT.
+    let rsdt_len = 36 + 4 * n_xsdt;
+    let rsdt_addr = tables_base + xsdt_len as u64;
+    let fadt_addr = tables_base + (xsdt_len + rsdt_len) as u64;
     // FADT is a fixed 276 bytes (36 header + 240 body).
     let fadt_total = 276usize;
     let madt_addr = fadt_addr + fadt_total as u64;
@@ -443,8 +447,21 @@ pub fn build_with_pci_at(
     let _ = n_listed;
     let xsdt_tbl = table(b"XSDT", &oem_id, b"EASYEMXS", 1, &xsdt_body);
 
+    // RSDT: same table list as the XSDT, but with 32-bit addresses (legacy parsers, e.g. Redox).
+    let mut rsdt_body = Vec::new();
+    rsdt_body.extend_from_slice(&(fadt_addr as u32).to_le_bytes());
+    rsdt_body.extend_from_slice(&(madt_addr as u32).to_le_bytes());
+    if mcfg_tbl.is_some() {
+        rsdt_body.extend_from_slice(&(mcfg_addr as u32).to_le_bytes());
+    }
+    if hpet_tbl.is_some() {
+        rsdt_body.extend_from_slice(&(hpet_addr as u32).to_le_bytes());
+    }
+    let rsdt_tbl = table(b"RSDT", &oem_id, b"EASYEMRS", 1, &rsdt_body);
+
     let mut tables = Vec::new();
     tables.extend_from_slice(&xsdt_tbl);
+    tables.extend_from_slice(&rsdt_tbl);
     tables.extend_from_slice(&fadt_tbl);
     tables.extend_from_slice(&madt_tbl);
     tables.extend_from_slice(&dsdt_tbl);
@@ -459,7 +476,7 @@ pub fn build_with_pci_at(
         tables.extend_from_slice(&w);
     }
 
-    let rsdp = build_rsdp(&oem_id, tables_base);
+    let rsdp = build_rsdp(&oem_id, rsdt_addr, tables_base);
     BuiltAcpi { rsdp, tables }
 }
 
@@ -632,7 +649,7 @@ pub fn build_loader(
 
     // RSDP with XSDT field zero (WritePointer fills it), checksums left as-is: OVMF/kernel recompute
     // or tolerate; the v1 checksum covers only bytes 0..20 which we keep valid.
-    let mut rsdp = build_rsdp(&*b"EASYEM", 0);
+    let mut rsdp = build_rsdp(&*b"EASYEM", 0, 0);
     let _ = &mut rsdp;
 
     LoaderAcpi {
@@ -759,13 +776,18 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, facs_addr: u32, pm_tmr: Option<u
     table(b"FACP", oem_id, b"EASYEMFT", 3, &b)
 }
 
-fn build_rsdp(oem_id: &[u8; 6], xsdt_addr: u64) -> Vec<u8> {
+fn build_rsdp(oem_id: &[u8; 6], rsdt_addr: u64, xsdt_addr: u64) -> Vec<u8> {
     let mut r = Vec::with_capacity(36);
     r.extend_from_slice(b"RSD PTR ");
     r.push(0); // checksum (v1) placeholder
     r.extend_from_slice(oem_id);
     r.push(2); // revision 2 (ACPI 2.0+, has XSDT)
-    r.extend_from_slice(&0u32.to_le_bytes()); // RSDT addr (0)
+    // RSDT pointer. A legacy 32-bit RSDT (4-byte table pointers) is what older ACPI parsers read;
+    // MEASURED: Redox OS's acpi crate walks the RSDT only and never looks at the XSDT, so with this
+    // field left 0 it reported "no MADT found" and could not bring up SMP/timers. qemu always emits
+    // BOTH an RSDT and an XSDT; we now do too (see build_with_pci_at). 0 means "no RSDT" (kept only
+    // for the UEFI table-loader path, which allocates tables later and fills the pointer via AddPointer).
+    r.extend_from_slice(&(rsdt_addr as u32).to_le_bytes());
     r.extend_from_slice(&36u32.to_le_bytes()); // length
     r.extend_from_slice(&xsdt_addr.to_le_bytes());
     // extended checksum placeholder
