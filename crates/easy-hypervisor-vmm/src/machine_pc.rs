@@ -115,20 +115,23 @@ impl MicroVm {
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
-            // Boot disk exposed ONLY as modern virtio-blk at dev2 (MSI-X). NVMe is not attached: it
-            // cannot obtain an MSI here and FreeBSD's NVMe driver page-faults without one; virtio-blk
-            // over MSI-X is the single, specification-clean storage path.
             let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
-                .map_err(|e| VmmError::Load(format!("open disk (virtio) {}: {e}", d.path)))?;
-            br.add(
-                0,
-                2,
-                0,
-                Box::new(
-                    virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
-                        .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
-                ),
-            );
+                .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
+            if config.ahci {
+                // Guests with NO virtio-blk driver (Redox ahcid, GNU/Hurd Mach SATA, Haiku ahci) get the
+                // boot disk on a real SATA/AHCI controller at the ICH9 slot 0:1f.2 instead.
+                br.add(0, 4, 0, Box::new(ahci::Ahci::new(PCI_AHCI_GSI, ifile)));
+            } else {
+                br.add(
+                    0,
+                    2,
+                    0,
+                    Box::new(
+                        virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
+                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
+                    ),
+                );
+            }
         }
         // A SECOND disk at dev4. macOS's boot flow is OpenCore on one disk + the macOS APFS data disk
         // on another. macOS has NO virtio-blk driver, so attach the data disk as NVMe (Apple's native
@@ -224,7 +227,9 @@ impl MicroVm {
         // it (e.g. DragonFly) while MSI-X guests were unaffected. Build it from what is actually added.
         let net_dev: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
         let mut pci_irqs: Vec<(u8, u8, u32)> = Vec::new();
-        if config.disks.first().is_some() { pci_irqs.push((2, 0, PCI_BLK_GSI)); }
+        if config.disks.first().is_some() {
+            if config.ahci { pci_irqs.push((4, 0, PCI_AHCI_GSI)); } else { pci_irqs.push((2, 0, PCI_BLK_GSI)); }
+        }
         if config.disks.get(1).is_some() { pci_irqs.push((4, 0, PCI_NVME_GSI)); }
         if config.display.is_some() { pci_irqs.push((1, 0, PCI_GPU_GSI)); }
         if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() { pci_irqs.push((net_dev, 0, PCI_NET_GSI)); }

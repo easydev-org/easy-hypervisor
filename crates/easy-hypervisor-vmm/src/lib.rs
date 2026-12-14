@@ -178,6 +178,7 @@ const PCI_NVME_GSI: u32 = 17;
 const PCI_NET_GSI: u32 = 18;
 /// Legacy INTx GSI for the optional NoCloud cloud-init seed disk (virtio-blk @dev6).
 const PCI_SEED_GSI: u32 = 19;
+const PCI_AHCI_GSI: u32 = 20;
 const IOAPIC_GSI_BASE: u32 = 0;
 
 // control-register / EFER bits for long mode.

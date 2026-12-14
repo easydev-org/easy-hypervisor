@@ -21,7 +21,7 @@ pub(crate) fn build_pci_bridge(config: &MachineConfig) -> Result<Option<pci::Pci
         br.add(0, 2, 0, Box::new(dev));
     }
     if config.ahci {
-        br.add(0, 3, 0, Box::new(ahci::Ahci::new(16)));
+        br.add(0, 3, 0, Box::new(ahci::Ahci::new_empty(16)));
     }
     if config.nvme {
         let file = std::fs::OpenOptions::new()
