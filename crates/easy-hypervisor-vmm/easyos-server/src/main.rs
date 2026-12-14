@@ -140,7 +140,10 @@ impl ExitCtx for XCtx<'_> {
                     0
                 }
                 0x1 => { // IER / DLM
-                    if is_write { if LCR & 0x80 != 0 { DLM = val as u8; } else { IER = val as u8; } }
+                    if is_write {
+                        if LCR & 0x80 != 0 { DLM = val as u8; }
+                        else { IER = val as u8; }
+                    }
                     else if LCR & 0x80 != 0 { return DLM as u64; }
                     else { return IER as u64; }
                     0
@@ -286,6 +289,8 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     let mut iw_on = false;
     let mut virtio_pending = false;
     let mut virtio_vec: u64 = 0;
+    let mut uart_pending = false;
+    let mut uart_last_tick: u64 = 0;
     let mut timer_ready = false;
     let mut last_host_tick: u64 = 0;
     const LAPIC_BUS_HZ: u64 = 100_000_000;
@@ -436,6 +441,17 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                         unsafe { core::ptr::write_volatile((region_va + VEC10_SCRATCH) as *mut u32, vec); }
                     }
                 }
+                // GSI4 = COM1 (uart). FreeBSD wires it to a vector (observed 0x31). We can't see the
+                // driver's IER (its IO passes through to qemu's 16550), but once TX is interrupt-driven
+                // (`uart0: fast interrupt`) a THRE interrupt is what drains getty's output. Latch the
+                // vector so we can deliver it while the guest idles.
+                if sel == 0x10 + 2*4 {
+                    let vec = (win & 0xff) as u32;
+                    if vec >= 0x20 && vec < 0xff {
+                        const UART_VEC_SCRATCH: u64 = 0x0FE0_7E08;
+                        unsafe { core::ptr::write_volatile((region_va + UART_VEC_SCRATCH) as *mut u32, vec); }
+                    }
+                }
             }
             if unsafe { (*blk).irq_pending() } {
                 // Level-triggered, but re-raise periodically while the line stays asserted: a driver may
@@ -479,7 +495,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         }
         // Interrupt-window exiting: if a LAPIC tick or a virtio completion is pending, enable it so we
         // VM-exit at the next IF=1 / non-blocking guest point and inject there (reliable delivery).
-        if (want_tick || virtio_pending) && !iw_on {
+        if (want_tick || virtio_pending || uart_pending) && !iw_on {
             let pri = vcpu.sys_mut().vmread(slot, 0x4002);
             vcpu.sys_mut().vmwrite(slot, 0x4002, pri | (1u64 << 2));
             iw_on = true;
@@ -605,7 +621,12 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // Interrupt-window exit: the guest is at an IF=1, non-blocking point. Deliver a pending
             // virtio-blk completion first (if any), else the LAPIC tick; 0x4016 is 0 from the clear above.
             let lb = region_va + EptScratch::LAPIC;
-            let vec_opt: Option<u64> = if virtio_pending {
+            let vec_opt: Option<u64> = if uart_pending {
+                const UART_VEC_SCRATCH: u64 = 0x0FE0_7E08;
+                let v = unsafe { core::ptr::read_volatile((region_va + UART_VEC_SCRATCH) as *const u32) } as u64;
+                uart_pending = false;
+                if v >= 0x20 && v < 0xff { Some(v) } else { None }
+            } else if virtio_pending {
                 let v = virtio_vec;
                 virtio_pending = false;
                 Some(v)
@@ -858,6 +879,17 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 if nowt.wrapping_sub(hlt_last_tick) >= HOST_TSC_HZ / 100 {
                     hlt_last_tick = nowt;
                     want_tick = true;
+                }
+                // UART THRE: while the guest idles, poke the COM1 vector so an interrupt-driven tty
+                // drains pending getty output. Only after FreeBSD wired GSI4 to a vector and actually
+                // started emitting (uart-latched vector != 0). Throttled to ~200 Hz real time.
+                {
+                    const UART_VEC_SCRATCH: u64 = 0x0FE0_7E08;
+                    let uv = unsafe { core::ptr::read_volatile((region_va + UART_VEC_SCRATCH) as *const u32) } as u64;
+                    if uv >= 0x20 && uv < 0xff && nowt.wrapping_sub(uart_last_tick) >= HOST_TSC_HZ / 200 {
+                        uart_last_tick = nowt;
+                        uart_pending = true;
+                    }
                 }
                 // If a virtio-blk completion is outstanding (irq_pending still set because the guest
                 // never ACKed it — it HLTed waiting for exactly this interrupt), wake it with the
