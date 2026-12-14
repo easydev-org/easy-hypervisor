@@ -244,6 +244,20 @@ impl Devices {
                     self.i8042.write_status(data.first().copied().unwrap_or(0));
                 } else if addr == i8042::DATA {
                     self.i8042.write_data(data.first().copied().unwrap_or(0));
+                } else if (0x3b0..=0x3df).contains(&addr) || (0xb000..=0xb02f).contains(&addr) {
+                    // Legacy VGA register set. OS loaders (Haiku) program these to finish a VBE mode.
+                    // They reach it either at the standard ports 0x3B0..0x3DF or through a legacy I/O
+                    // window whose base they treat as 0xB000 (offset 0 => 0x3B0); legacy_io() remaps
+                    // a 0x00..0x2F offset to 0x3B0.. automatically.
+                    let v = data.first().copied().unwrap_or(0);
+                    let port = if (0xb000..=0xb02f).contains(&addr) { addr - 0xb000 } else { addr };
+                    if let Some(br) = self.pci.as_mut() {
+                        for slot in br.slots.iter_mut() {
+                            if slot.dev_obj.vga_io(port, true, v).is_some() {
+                                break;
+                            }
+                        }
+                    }
                 } else {
                     // Unmodeled port write. These are absorbed (in-kernel PIT/PIC swallow the
                     // legacy ones); we only warn, throttled, so a silent model gap is visible.
@@ -502,6 +516,22 @@ impl Devices {
                         *b = v;
                     }
                 } else {
+                    if (0x3b0..=0x3df).contains(&addr) || (0xb000..=0xb02f).contains(&addr) {
+                        let port = if (0xb000..=0xb02f).contains(&addr) { addr - 0xb000 } else { addr };
+                        let mut rv = 0xffu8;
+                        if let Some(br) = self.pci.as_mut() {
+                            for slot in br.slots.iter_mut() {
+                                if let Some(r) = slot.dev_obj.vga_io(port, false, 0) {
+                                    rv = r;
+                                    break;
+                                }
+                            }
+                        }
+                        for b in data.iter_mut() {
+                            *b = rv;
+                        }
+                        return ExitAction::Continue;
+                    }
                     warn_unmodeled_io("in", addr);
                     for b in data.iter_mut() {
                         *b = 0xff;

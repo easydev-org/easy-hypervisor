@@ -3,6 +3,18 @@
 #![allow(unused_imports)]
 use crate::*;
 
+/// Read 4 bytes of guest physical memory (best-effort; None on error).
+fn read4(mem: &vm_memory::GuestMemoryMmap, addr: u64) -> Option<[u8; 4]> {
+    let mut b = [0u8; 4];
+    mem.read_slice(&mut b, vm_memory::GuestAddress(addr)).ok()?;
+    Some(b)
+}
+
+/// Write 4 bytes of guest physical memory (best-effort).
+fn write4(mem: &vm_memory::GuestMemoryMmap, addr: u64, b: [u8; 4]) -> Option<()> {
+    mem.write_slice(&b, vm_memory::GuestAddress(addr)).ok()
+}
+
 impl MicroVm {
     pub fn run(&mut self) -> Result<(), VmmError> {
         SHUTDOWN.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -343,21 +355,38 @@ impl MicroVm {
             // in-kernel LAPIC timer (armed from the guest's own MSR_IA32_TSC_DEADLINE) is the timer
             // source — spawning a 1 kHz tick thread there would just burn CPU forever. Skip it.
             if !self.split_irqchip {
+                let mem_for_tick = self.memory.clone();
                 if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
                     std::thread::spawn(move || {
-                        if !uefi_tick {
-                            loop {
-                                if let Ok(t) = std::fs::read_to_string(&cpath) {
-                                    if t.contains("Coldplug") || t.contains("Reached target") {
-                                        break;
-                                    }
-                                }
-                                std::thread::sleep(std::time::Duration::from_millis(50));
-                            }
-                        }
+                        // Start the PIT tick immediately. It used to wait for the guest's console log to
+                        // show "Coldplug"/"Reached target" (systemd), to avoid injecting IRQ0 before the
+                        // guest had an IDT. But that gate means any guest whose boot messages never
+                        // contain those exact systemd strings — e.g. Haiku's boot loader — NEVER gets a
+                        // timer tick, and a loader that polls the PIT/IRQ0 for a delay/timeout (Haiku
+                        // does this right after switching to its graphics mode, to time its splash and
+                        // device probes) spins forever: observed as Haiku frozen on its splash with ~1
+                        // I/O read/second and no disk access. Ticking at 1 kHz from the start is what
+                        // qemu effectively provides and is harmless to a guest that has not yet armed
+                        // its IDT (IRQ0 is simply a pending PIC bit serviced once interrupts are on).
+                        // (uefi_tick still bypasses this; it already ticked immediately.)
                         let _ = &cpath;
+                        let _ = uefi_tick;
+                        // BDA BIOS tick counter (linear 0x46C, i.e. 0040:006C). The Intel/BIOS timer
+                        // tick that a BIOS INT 8 handler increments on every IRQ0. Our IRQ0 is injected
+                        // via a KVM_IRQFD on GSI0, but under the in-kernel PIC that edge does not reach a
+                        // real-mode guest's INT 8 handler reliably (Haiku's loader runs in real mode,
+                        // reads 0x46C directly for timing, and busy-waits on it — MEASURED: 0x46C stayed
+                        // constant across 30s while the loader spun at 100% CPU with no I/O). So we also
+                        // advance 0x46C ourselves every PIT period. This mirrors what a hardware 8254 +
+                        // INT 8 would produce and unblocks any loader that polls it. (At the 1.193 MHz
+                        // PIT rate, 0x46C wraps at 2^32; guest only cares that it advances.)
+                        let mem = mem_for_tick.clone();
+                        let mut tick_count: u32 = u32::from_le_bytes(
+                            read4(&mem, 0x46C).unwrap_or([0, 0, 0, 0]));
                         loop {
                             let _ = tickfd.write(1);
+                            tick_count = tick_count.wrapping_add(1);
+                            let _ = write4(&mem, 0x46C, tick_count.to_le_bytes());
                             std::thread::sleep(std::time::Duration::from_micros(1000));
                         }
                     });

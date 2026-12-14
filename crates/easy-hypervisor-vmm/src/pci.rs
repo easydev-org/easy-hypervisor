@@ -353,6 +353,14 @@ pub trait PciDeviceInfo: Send {
     fn vga_dispi(&mut self, _is_index: bool, _write: bool, _val: u16) -> Option<u16> {
         None
     }
+
+    /// Legacy VGA I/O port hook for ports 0x3B0..=0x3DF (CRTC/sequencer/graphics/attribute/DAC/misc).
+    /// OS loaders program these directly to finish a VBE graphics mode. `write` distinguishes
+    /// direction. Returns Some(value) for a read or Some(0) for a consumed write, None if the device
+    /// does not decode the port. Default: not a VGA.
+    fn vga_io(&mut self, _port: u16, _write: bool, _val: u8) -> Option<u8> {
+        None
+    }
 }
 
 /// A PCI function's MMIO write path. Only this method needs the guest-memory backend `M`, so the

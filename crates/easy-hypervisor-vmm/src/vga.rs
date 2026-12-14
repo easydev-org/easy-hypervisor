@@ -50,6 +50,33 @@ pub struct Vga {
     width: u32,
     height: u32,
     bpp: u32,
+    // ==== VGA legacy register set (CRTC / sequencer / graphics / attribute / DAC / misc) ====
+    // Haiku's loader (and many OS loaders) program the VGA CRTC/DAC/sequencer directly to finish
+    // bringing up a VBE graphics mode -- the Bochs dispi alone is not enough. It writes 0x3C8/0x3C9
+    // (DAC palette), 0x3D4/0x3D5 (CRTC), 0x3C0/0x3C1 (attribute), 0x3C4/0x3C5 (sequencer),
+    // 0x3CE/0x3CF (graphics). Without these the loader's mode setup fails and it stalls after picking
+    // the mode (observed: Haiku sits on its boot splash, 0 disk reads). We model them as a plain
+    // indexed register file: reads return what was last written where the guest reads back, and the
+    // few status bits the guest polls (0x3DA vertical-retrace, 0x3C2 misc) are synthesized.
+    crtc_index: u8,
+    crtc: [u8; 0x19],
+    seq_index: u8,
+    seq: [u8; 0x05],
+    gfx_index: u8,
+    gfx: [u8; 0x09],
+    attr_index: u8,
+    /// Attribute controller index/data flip-flop (0x3C0 is index then data, toggling).
+    attr_flipflop: bool,
+    attr: [u8; 0x15],
+    /// DAC (palette) register: 0x3C8 index, 0x3C9 data, 6 bits per channel, 3 bytes/entry.
+    dac_index: u8,
+    dac_read_index: u8,
+    dac_state: u8, // 0..2 = which of R/G/B is next on 0x3C9 reads
+    dac: [[u8; 3]; 256],
+    misc_out: u8,
+    /// Feature-control latch (0x3DA/0x3BA high bits toggling): emulated via a counter so a guest that
+    /// polls bit3 (vertical retrace) to synchronize palette writes eventually sees both states.
+    retrace_toggle: bool,
 }
 
 impl Vga {
@@ -74,6 +101,150 @@ impl Vga {
             width: 640,
             height: 480,
             bpp: 32,
+            crtc_index: 0,
+            crtc: [0u8; 0x19],
+            seq_index: 0,
+            seq: [0u8; 0x05],
+            gfx_index: 0,
+            gfx: [0u8; 0x09],
+            attr_index: 0,
+            attr_flipflop: false,
+            attr: [0u8; 0x15],
+            dac_index: 0,
+            dac_read_index: 0,
+            dac_state: 0,
+            dac: [[0u8; 3]; 256],
+            misc_out: 0,
+            retrace_toggle: false,
+        }
+    }
+
+    /// Legacy VGA I/O port access for ports 0x3B0..=0x3DF (VGA standard register set). Returns Some(v)
+    /// for a read, or Some(0) for a write that was consumed, or None if this device does not decode
+    /// the port (so the machine falls through to the next device / default). This is what lets an OS
+    /// loader (e.g. Haiku) finish programming a VBE mode via the CRTC/DAC/sequencer/graphics/attr
+    /// registers after selecting it through int10/VBE.
+    pub fn legacy_io(&mut self, port: u16, write: bool, val: u8) -> Option<u8> {
+        // A VGA I/O BAR is a relocate-able window onto 0x3B0..0x3DF: offset 0 == 0x3B0.
+        let port = if (0x00..0x30).contains(&port) { 0x3B0 + port } else { port };
+        match port {
+            // Misc output write (0x3C2) / read (0x3CC).
+            0x3C2 if write => {
+                self.misc_out = val;
+                Some(0)
+            }
+            0x3CC if !write => Some(self.misc_out),
+            // Feature control / input status 0 (0x3DA mono, 0x3BA color): synthesized toggling bits.
+            0x3DA | 0x3BA if !write => {
+                self.retrace_toggle = !self.retrace_toggle;
+                // bit0 = display enable (off during retrace), bit3 = vertical retrace. Alternate so a
+                // palette-sync poll loop terminates in both directions.
+                Some(if self.retrace_toggle { 0x09 } else { 0x00 })
+            }
+            // Sequencer: index 0x3C4, data 0x3C5.
+            0x3C4 if write => {
+                self.seq_index = val;
+                Some(0)
+            }
+            0x3C5 => {
+                if write {
+                    if (self.seq_index as usize) < self.seq.len() {
+                        self.seq[self.seq_index as usize] = val;
+                    }
+                    Some(0)
+                } else {
+                    Some(self.seq.get(self.seq_index as usize).copied().unwrap_or(0))
+                }
+            }
+            // Graphics controller: index 0x3CE, data 0x3CF.
+            0x3CE if write => {
+                self.gfx_index = val;
+                Some(0)
+            }
+            0x3CF => {
+                if write {
+                    if (self.gfx_index as usize) < self.gfx.len() {
+                        self.gfx[self.gfx_index as usize] = val;
+                    }
+                    Some(0)
+                } else {
+                    Some(self.gfx.get(self.gfx_index as usize).copied().unwrap_or(0))
+                }
+            }
+            // CRTC: index 0x3D4 (or 0x3B4 mono), data 0x3D5 (or 0x3B5).
+            0x3D4 | 0x3B4 if write => {
+                self.crtc_index = val;
+                Some(0)
+            }
+            0x3D5 | 0x3B5 => {
+                if write {
+                    if (self.crtc_index as usize) < self.crtc.len() {
+                        self.crtc[self.crtc_index as usize] = val;
+                    }
+                    Some(0)
+                } else {
+                    Some(self.crtc.get(self.crtc_index as usize).copied().unwrap_or(0))
+                }
+            }
+            // Attribute controller: 0x3C0 toggles index/data; 0x3C1 data read.
+            0x3C0 => {
+                if self.attr_flipflop {
+                    // Second access = data write.
+                    if (self.attr_index as usize) < self.attr.len() {
+                        self.attr[self.attr_index as usize] = val;
+                    }
+                    self.attr_flipflop = false;
+                    Some(0)
+                } else {
+                    // First access = index write; bit5 = palette-address-source.
+                    self.attr_index = val & 0x1f;
+                    self.attr_flipflop = true;
+                    Some(0)
+                }
+            }
+            0x3C1 if !write => Some(self.attr.get(self.attr_index as usize).copied().unwrap_or(0)),
+            // DAC: 0x3C6 pixel mask, 0x3C7 write index, 0x3C8 read index, 0x3C9 data.
+            0x3C6 => Some(0xFF), // pixel mask always 0xFF
+            0x3C7 if write => {
+                self.dac_index = val;
+                self.dac_state = 0;
+                Some(0)
+            }
+            0x3C8 => {
+                // 3C8 is "read index" on write, but writers usually use 3C8 too; treat writes as
+                // read-index select for read-back compatibility.
+                if write {
+                    self.dac_read_index = val;
+                    self.dac_index = val;
+                    self.dac_state = 0;
+                }
+                Some(0)
+            }
+            0x3C9 => {
+                if write {
+                    // Write one of R/G/B (6-bit scaled to 8-bit storage).
+                    let idx = self.dac_index as usize;
+                    let ch = self.dac_state as usize;
+                    self.dac[idx][ch] = val & 0x3f;
+                    self.dac_state += 1;
+                    if self.dac_state == 3 {
+                        self.dac_state = 0;
+                        self.dac_index = self.dac_index.wrapping_add(1);
+                    }
+                    Some(0)
+                } else {
+                    let idx = self.dac_read_index as usize;
+                    let ch = self.dac_state as usize;
+                    let v = self.dac[idx][ch];
+                    self.dac_state += 1;
+                    if self.dac_state == 3 {
+                        self.dac_state = 0;
+                        self.dac_read_index = self.dac_read_index.wrapping_add(1);
+                    }
+                    Some(v)
+                }
+            }
+            _ => None,
         }
     }
 
@@ -210,12 +381,24 @@ impl PciDeviceInfo for Vga {
         VGA_ROM_STAGE_ADDR as u32
     }
     fn bars(&self) -> Vec<Bar> {
+        // BAR0 = linear framebuffer; BAR1 = legacy VGA register I/O window (0x30 bytes = 0x3B0..0x3DF).
+        // Haiku's loader maps the I/O BAR and drives the CRTC/DAC/sequencer/graphics registers through
+        // it (offset 0 => 0x3B0). Without it the loader polls non-existent ports (base+0x28 etc), gets
+        // 0xff, concludes there is no usable display hardware, and stalls on its splash.
+        // (Comment below describes BAR0.)
         // BAR0 = linear framebuffer (prefetchable memory in reality; a plain mem BAR works). BAR2 =
         // the legacy I/O register window (Bochs uses 0x1CE/0x1CF, which are NOT here — those are
         // handled by the machine's port dispatcher; this BAR is a placeholder for drivers that map it).
-        vec![Bar::mem(LFB_SIZE as u64)]
+        vec![Bar::mem(LFB_SIZE as u64), Bar::io(0x30)]
     }
-    fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
+    fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
+        // bar 1 = legacy VGA register I/O window (0x3B0..0x3DF), offset 0 == 0x3B0.
+        if bar == 1 {
+            for (k, b) in data.iter_mut().enumerate() {
+                *b = self.legacy_io((offset as u16) + k as u16, false, 0).unwrap_or(0xff);
+            }
+            return;
+        }
         let o = offset as usize;
         for (k, b) in data.iter_mut().enumerate() {
             *b = self.lfb.get(o + k).copied().unwrap_or(0);
@@ -236,10 +419,20 @@ impl PciDeviceInfo for Vga {
             Some(self.dispi_read())
         }
     }
+
+    fn vga_io(&mut self, port: u16, write: bool, val: u8) -> Option<u8> {
+        self.legacy_io(port, write, val)
+    }
 }
 
 impl PciDevice for Vga {
-    fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], _mem: &crate::GuestMem) {
+    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], _mem: &crate::GuestMem) {
+        if bar == 1 {
+            for (k, b) in data.iter().enumerate() {
+                let _ = self.legacy_io((offset as u16) + k as u16, true, *b);
+            }
+            return;
+        }
         let o = offset as usize;
         for (k, b) in data.iter().enumerate() {
             if let Some(s) = self.lfb.get_mut(o + k) {

@@ -73,6 +73,15 @@ impl I8042 {
         self.outq.pop_front().unwrap_or(0x00)
     }
 
+    /// Inject one hardware key: push make then break scancodes for the given set-1 (XT) scan code so
+    /// a guest polling 0x60 / IRQ1 sees a full keypress. Used by /api/command key/type to drive a
+    /// guest's BIOS/loader menus (e.g. Haiku's boot menu). Only meaningful once the guest has enabled
+    /// the keyboard; we always queue it.
+    pub fn push_key(&mut self, scancode: u8) {
+        self.outq.push_back(scancode); // make
+        self.outq.push_back(scancode | 0x80); // break
+    }
+
     /// Write the command port (0x64).
     pub fn write_status(&mut self, b: u8) {
         self.last_was_cmd = true;
