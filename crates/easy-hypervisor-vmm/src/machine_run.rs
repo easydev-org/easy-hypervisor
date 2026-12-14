@@ -398,6 +398,29 @@ impl MicroVm {
                         d.pci_irqfd = Some(vfd);
                     }
                 }
+                // Register a KVM_IRQFD for EVERY PCI device's INTx GSI below 24 (in-kernel IOAPIC0).
+                // KVM_IRQ_LINE cannot wake a vCPU parked in HLT; only an irqfd write does. The AHCI
+                // controller's completion IRQ (Hurd/NetBSD rumpdisk 'wd0: IDENTIFY failed' after a
+                // 3s x2 timeout) and any other PCI INTx were being injected via KVM_IRQ_LINE and lost
+                // while the guest blocked in its driver. Collect (gsi, eventfd) first, then install.
+                let mut want: Vec<u32> = Vec::new();
+                if let Some(br) = d.pci.as_ref() {
+                    for slot in &br.slots {
+                        if let Some(g) = slot.dev_obj.gsi() {
+                            if g < 24 && !want.contains(&g) {
+                                want.push(g);
+                            }
+                        }
+                    }
+                }
+                for g in want {
+                    if d.pci_irqfds.contains_key(&g) {
+                        continue;
+                    }
+                    if let Some(vfd) = mk(g) {
+                        d.pci_irqfds.insert(g, vfd);
+                    }
+                }
             }
         }
         // = HOST PIT TICK THREAD (split-irqchip only) ==================================

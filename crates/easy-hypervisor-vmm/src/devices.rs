@@ -68,6 +68,13 @@ pub struct Devices {
     pub(crate) net_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     pub(crate) gpu_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     pub(crate) pci_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    /// Per-GSI KVM_IRQFD eventfds for PCI devices whose INTx is routed onto a GSI < 24 (in-kernel
+    /// IOAPIC0). Keyed by GSI. MEASURED: KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on HLT,
+    /// but a KVM_IRQFD write does. Every PCI device that can assert an interrupt while the guest is
+    /// idle (AHCI completion while gnumach/rump blocks in ata_wait_cmd, etc.) therefore needs an irqfd
+    /// or its completion IRQ is lost and the driver times out (Hurd rump: "wd0: IDENTIFY failed" after
+    /// a 3s x2 timeout). Registered in run() from each slot's gsi().
+    pub(crate) pci_irqfds: std::collections::HashMap<u32, vmm_sys_util::eventfd::EventFd>,
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     pub(crate) serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
     /// The 16550A model behind COM1 (full register set, so probing guests see a sane chip).
@@ -270,8 +277,10 @@ impl Devices {
             self.net_irqfd.as_ref()
         } else if gsi == base + 2 {
             self.gpu_irqfd.as_ref()
-        } else if self.pci.is_some() && gsi == PCI_BLK_GSI {
+        } else if gsi == PCI_BLK_GSI && self.pci.is_some() {
             self.pci_irqfd.as_ref()
+        } else if let Some(fd) = self.pci_irqfds.get(&gsi) {
+            Some(fd)
         } else {
             None
         };

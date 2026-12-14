@@ -83,6 +83,8 @@ pub struct Ahci {
     px_is: u32,
     // Legacy INTx interrupt pending (level), drained by the run loop.
     irq_pending: bool,
+    // Last time we raised the INTx edge, for level-triggered re-assert rate limiting (see irq_actions).
+    irq_last: Option<std::time::Instant>,
 }
 
 impl Ahci {
@@ -106,6 +108,7 @@ impl Ahci {
             px_ie: 0,
             px_is: 0,
             irq_pending: false,
+            irq_last: None,
         }
     }
 
@@ -410,17 +413,46 @@ impl PciDeviceInfo for Ahci {
         Some(self.gsi)
     }
     fn irq_actions(&mut self) -> (bool, bool) {
-        if self.irq_pending && (self.px_ie & self.px_is) != 0 {
-            (true, false)
+        // AHCI legacy INTx is LEVEL-triggered: the line stays asserted while any unmasked port
+        // interrupt bit is set (PxIE & PxIS) and drops when the guest writes PxIS (write-1-to-clear).
+        // We deliver it through a KVM_IRQFD, which is EDGE-triggered, so we emulate level by
+        // re-raising the edge until the guest acknowledges (clears PxIS).
+        //
+        // Why this matters (MEASURED): delivering exactly ONE edge per completion loses the edge when
+        // a back-to-back command completes while the previous interrupt is still in service in the
+        // LAPIC (an edge on an in-service vector is dropped). That command then hung for the full
+        // 10-second ATA timeout, then the retry (issued long after EOI) succeeded — the steady
+        // "wd0d: device timeout reading fsbn ... (corrected)" every ~10s during fsck. Re-asserting the
+        // level until PxIS is cleared heals a dropped edge: after the guest EOIs, the next edge lands
+        // and the handler runs. The 500us throttle is the anti-storm guard (the earlier per-loop
+        // re-assert without a cap flooded the LAPIC).
+        if (self.px_ie & self.px_is) != 0 {
+            let now = std::time::Instant::now();
+            let due = match self.irq_last {
+                None => true,
+                Some(t) => now.duration_since(t) >= std::time::Duration::from_micros(500),
+            };
+            if due {
+                self.irq_last = Some(now);
+                self.irq_pending = false;
+                return (true, false);
+            }
         } else {
-            (false, self.irq_pending && !(self.irq_pending))
+            self.irq_pending = false;
+            self.irq_last = None;
         }
+        (false, false)
     }
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
         let v: u32 = match offset {
             CAP => CAP_S64A | CAP_SSS | CAP_SNCQ,
             GHC => self.ghc,
-            IS => 0,
+            // Global Interrupt Status: bit N = port N has an interrupt pending (if enabled). NetBSD's
+            // ahci_intr() loops `while ((is = READ(AHCI_IS)))` and ONLY then calls
+            // ahci_intr_port_common() to complete the command. Returning 0 here made ahci_intr() bail
+            // immediately, so the IDENTIFY completion was never processed and rump timed out
+            // ("wd0: IDENTIFY failed" after 3s x2). Report port 0's pending bit while we have one.
+            IS => if self.px_is != 0 { 0x1 } else { 0 },
             PI => 0x1,
             VS => 0x0001_0300,
             CCC_CTL => 0,
@@ -464,6 +496,16 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
         }
         let val = u32::from_le_bytes(v);
         match offset {
+            // The HBA Global Interrupt Status register is a read-only mirror of "some port has an
+            // unmasked interrupt pending"; it is NOT the place to acknowledge. Per the AHCI spec and
+            // qemu's ich9 model, an interrupt is cleared by writing 1 to the corresponding PORT status
+            // (PxIS), which the driver already does inside ahci_intr_port_common(). Making this write a
+            // no-op is essential: NetBSD's ahci_intr() loops and writes back the global IS value it read
+            // at the top of the loop (e.g. 0x1). If a command completed WHILE that ISR was running, it
+            // set px_is bit0; clearing px_is here would erase that fresh completion bit, so the next
+            // command's interrupt was never raised and it hung the full 10s ATA timeout -- the periodic
+            // "wd0d: device timeout reading fsbn ... (corrected)" during fsck.
+            IS => {}
             GHC => {
                 if val & GHC_HR != 0 {
                     self.ghc = 0;

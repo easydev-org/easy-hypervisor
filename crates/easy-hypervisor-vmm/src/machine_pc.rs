@@ -521,6 +521,7 @@ impl MicroVm {
                 net_irqfd: None,
                 gpu_irqfd: None,
                 pci_irqfd: None,
+                pci_irqfds: std::collections::HashMap::new(),
                 uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
                     uart_sink,
                 ))),
@@ -791,6 +792,7 @@ impl MicroVm {
                 net_irqfd: None,
                 gpu_irqfd: None,
                 pci_irqfd: None,
+                pci_irqfds: std::collections::HashMap::new(),
                 uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
                     uart_sink,
                 ))),
