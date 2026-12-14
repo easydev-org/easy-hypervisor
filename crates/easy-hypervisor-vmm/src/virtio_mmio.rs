@@ -21,6 +21,7 @@
 //! full `&mut self` after the transport borrow has ended. This is the borrow-safe way to factor the
 //! decode out and keep every device's behaviour byte-for-byte identical.
 
+use alloc::vec::Vec;
 use crate::virtio_ring::Ring;
 
 // --- shared virtio-mmio register offsets (virtio 1.2 §4.2.2) --------------------------------

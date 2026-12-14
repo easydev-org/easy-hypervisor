@@ -18,6 +18,7 @@ use easy_hypervisor_vmm::hv::{Hypervisor, Vcpu, Vm};
 use easy_hypervisor_vmm::hv_easyos::{EasyosHv, EasyosVcpu, Sys};
 use easy_hypervisor_vmm::policy::GuestKind;
 use easy_hypervisor_vmm::virtio_blk_dev::VirtioBlkMmio;
+use easy_hypervisor_vmm::virtio_net_core::{LoopbackBackend, VirtioNetCore};
 
 const LOG_UP: u64 = 0xE0_0000;
 const LOG_OK: u64 = 0xE0_0001;
@@ -66,6 +67,7 @@ struct XCtx<'a> {
     disk_len: u64,
     virt_base: u64,
     blk: *mut VirtioBlkMmio,
+    net: *mut VirtioNetCore<LoopbackBackend>,
     tsc: u64,
     kind: GuestKind,
 }
@@ -172,17 +174,35 @@ impl ExitCtx for XCtx<'_> {
     }
     fn mmio(&mut self, gpa: u64, size: u8, is_write: bool, val: u64) -> u64 {
         let off = gpa.wrapping_sub(self.virt_base);
-        if off < 0x1000 {
+        if off < 0x1200 {
+            // blk transport 0 (0x000..0x200); net transport at 0x200..0x1200.
+            if off >= 0x1000 && off < 0x1200 {
+                let net = unsafe { &mut *self.net };
+                let noff = off - 0x200;
+                if is_write {
+                    let mut b = [0u8; 8];
+                    for i in 0..size.min(8) as usize { b[i] = (val >> (i * 8)) as u8; }
+                    let view = memview::RegionMem { base: self.region_va, len: self.region_len };
+                    net.write(noff, &b[..size as usize], &view);
+                    return 0;
+                } else {
+                    let mut b = [0u8; 8];
+                    net.read(noff, &mut b[..size as usize]);
+                    let mut v = 0u64;
+                    for i in 0..size.min(8) as usize { v |= (b[i] as u64) << (i * 8); }
+                    return v;
+                }
+            }
             let blk = unsafe { &mut *self.blk };
             if is_write {
-                // Only transport 0 (off<0x200) is real; ignore writes to transports 1-7 so a probe of
+                // Only transport 0 (off<0x200) is real; ignore writes to transports 2-7 so a probe of
                 // an absent transport does not clobber the block device's registers.
                 if off >= 0x200 { return 0; }
                 let mut b = [0u8; 8];
                 for i in 0..size.min(8) as usize { b[i] = (val >> (i * 8)) as u8; }
                 blk.write(off, &b[..size as usize]);
                 // Service after any write in the virtio window (see service_mmio for why).
-                if off < 0x1000 {
+                if off < 0x200 {
                     let disk = unsafe {
                         core::slice::from_raw_parts(self.disk_va as *const u8, self.disk_len as usize)
                     };
@@ -191,12 +211,10 @@ impl ExitCtx for XCtx<'_> {
                 }
                 0
             } else {
-                // Only transport 0 (off<0x200) is a real device. QEMU microvm creates 8 virtio-mmio
-                // transports; an unused one still reports the virtio magic+version but DEVICE_ID 0, and
-                // NetBSD follows exactly that to detect "virtio present but no device here" and skip it.
-                // Mirror QEMU: MAGIC(0x0)=0x74726976, VERSION(0x4)=2, DEVICE_ID(0x8)=0 for off>=0x200.
-                if off >= 0x200 {
-                    let rel = off - 0x200; // register index within the absent transport
+                // Transports 2-7 are absent: report virtio magic+version but DEVICE_ID 0, exactly like
+                // QEMU microvm's spare virtio-mmio transports (NetBSD scans for this to skip them).
+                if off >= 0x2000 {
+                    let rel = off - 0x3000;
                     return match rel & 0x1ff {
                         0x000 => 0x7472_6976, // MAGIC "virt"
                         0x004 => 2,           // VERSION
@@ -269,7 +287,8 @@ fn update_kvmclock(region_va: u64, gpa: u64) {
 }
 
 fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
-       disk_va: u64, disk_len: u64, virt_base: u64, blk: *mut VirtioBlkMmio, kind: GuestKind) {
+       disk_va: u64, disk_len: u64, virt_base: u64, blk: *mut VirtioBlkMmio,
+       net: *mut VirtioNetCore<LoopbackBackend>, kind: GuestKind) {
     let slot = vcpu.slot();
     let mut tsc: u64 = 0;
     let mut n: u64 = 0;
@@ -805,7 +824,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // write EAX:EBX:ECX:EDX back, advance RIP by 2 (CPUID length).
             let mut c = XCtx {
                 sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
-                disk_va, disk_len, virt_base, blk, tsc, kind,
+                disk_va, disk_len, virt_base, blk, net, tsc, kind,
             };
             let leaf = c.get_gpr(0) as u32; // RAX
             let sub = c.get_gpr(1) as u32;  // RCX
@@ -929,7 +948,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let rpa = if cr0 & (1u64 << 31) == 0 { gva } else { gva_to_gpa(region_va, cr3, gva) };
             let mut c = XCtx {
                 sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
-                disk_va, disk_len, virt_base, blk, tsc, kind,
+                disk_va, disk_len, virt_base, blk, net, tsc, kind,
             };
             let handled = if rpa != u64::MAX {
                 // IOAPIC MMIO (0xFEC00000) is EPT-scratch-mapped (blank page -> version 0 -> 0 GSI).
@@ -1003,7 +1022,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         let (out, new_tsc) = {
             let mut c = XCtx {
                 sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
-                disk_va, disk_len, virt_base, blk, tsc, kind,
+                disk_va, disk_len, virt_base, blk, net, tsc, kind,
             };
             let o = dispatch::handle(&mut c, ex);
             (o, c.tsc)
@@ -1159,8 +1178,19 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
             let mask = if size == 1 { 0xff } else if size == 8 { !0u64 } else { 0xffff_ffff };
             c.get_gpr(reg_field as u64) & mask
         };
-        // Only transport 0 (off<0x200) is real; ignore writes to transports 1-7 (absent devices).
-        if off >= 0x200 { c.advance_rip(ilen); return true; }
+        // Transport 1 (0x200..0x400) = virtio-net.
+        if off >= 0x1000 && off < 0x1200 {
+            let net = unsafe { &mut *c.net };
+            let base = 0x1000u64;
+            let mut b = [0u8; 8];
+            for i in 0..size { b[i] = (v >> (i * 8)) as u8; }
+            let view = RegionMem { base: c.region_va, len: c.region_len };
+            net.write(off - base, &b[..size], &view);
+            c.advance_rip(ilen);
+            return true;
+        }
+        // Only transport 0 (off<0x200) is real; ignore writes to transports 2-7 (absent devices).
+        if off >= 0x1200 { c.advance_rip(ilen); return true; }
         let mut b = [0u8; 8];
         for i in 0..size { b[i] = (v >> (i * 8)) as u8; }
         blk.write(off, &b[..size]);
@@ -1168,21 +1198,27 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
         // QUEUE_NOTIFY 0x50): FreeBSD's notify write may use an instruction form whose offset we don't
         // decode to 0x50, in which case the request would never be serviced and its vtblk_poll would
         // hang. service() is a cheap no-op when the avail ring has no new descriptors.
-        if off < 0x1000 {
+        {
             let disk = unsafe { core::slice::from_raw_parts(c.disk_va as *const u8, c.disk_len as usize) };
             let view = RegionMem { base: c.region_va, len: c.region_len };
             blk.service(&view, disk);
         }
     } else {
-        // Only transport 0 is real; transports 1-7 read as an EMPTY virtio-mmio transport
+        // Transport 0 = blk; transport 1 = net; transports 2-7 = EMPTY virtio-mmio transport
         // (MAGIC "virt", VERSION 2, DEVICE_ID 0) so NetBSD probes and skips them, exactly like QEMU.
         let mut v = 0u64;
-        if off < 0x200 {
+        if off >= 0x1000 && off < 0x1200 {
+            let net = unsafe { &mut *c.net };
+            let base = 0x1000u64;
+            let mut b = [0u8; 8];
+            net.read(off - base, &mut b[..size]);
+            for i in 0..size { v |= (b[i] as u64) << (i * 8); }
+        } else if off < 0x200 {
             let mut b = [0u8; 8];
             blk.read(off, &mut b[..size]);
             for i in 0..size { v |= (b[i] as u64) << (i * 8); }
         } else {
-            let rel = off - 0x200;
+            let rel = off - 0x1200;
             v = match rel & 0x1ff { 0x000 => 0x7472_6976, 0x004 => 2, _ => 0 };
         }
         if size == 8 {
@@ -1331,6 +1367,12 @@ pub extern "C" fn _start() -> ! {
     libeasyrt::log(LOG_BLK | ((virt_base & 0xffff) << 16));
     let mut blk = VirtioBlkMmio::new(disk_len);
     let blk_ptr: *mut VirtioBlkMmio = &mut blk;
+    // Second virtio-mmio device: virtio-NET (transport 1), from the SHARED backend-neutral core with
+    // the in-process slirp loopback backend (DHCP/ARP answered without host privileges). This is the
+    // same `VirtioNetCore` the KVM path builds; only the NetBackend differs.
+    let mut net = VirtioNetCore::new(LoopbackBackend::new(easy_hypervisor_vmm::virtio_net_core::DEFAULT_MAC),
+                                     easy_hypervisor_vmm::virtio_net_core::DEFAULT_MAC);
+    let net_ptr: *mut VirtioNetCore<LoopbackBackend> = &mut net;
 
     let mut vcpu2 = vcpu;
     let guest_kind = if pvh_mode { GuestKind::Pvh } else { GuestKind::Linux };
@@ -1344,7 +1386,7 @@ pub extern "C" fn _start() -> ! {
         RX_BUF[..n].copy_from_slice(&script[..n]);
         RX_LEN = n; RX_IDX = 0;
     }
-    run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr, guest_kind);
+    run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr, net_ptr, guest_kind);
 
     libeasyrt::console_write(b"[easyemu] guest loop ended\n");
     libeasyrt::log(LOG_OK);

@@ -165,8 +165,7 @@ pub mod virtio_input;
     #[cfg(feature="kvm")]
 pub mod virtio_net;
 pub mod virtio_ring; // ring + desc walker (core+alloc, used by BOTH KVM and easyos)
-#[cfg(feature="kvm")]
-pub mod virtio_mmio;
+pub mod virtio_mmio; // shared virtio-mmio transport (no_std; used by blk_dev + net_core on easyos)
 #[cfg(feature="kvm")]
 pub mod virtio_dev; // unified virtio-mmio device trait + registry (std-only)
 #[cfg(feature="kvm")]
@@ -174,6 +173,7 @@ pub mod virtio_pci_common; // shared virtio-pci transport codec (std-only)
 pub mod dispatch;
 pub mod policy;
 pub mod virtio_blk_dev;
+pub mod virtio_net_core; // backend-neutral virtio-net (no_std; KVM + easyos share via NetBackend)
 
 
 #[cfg(feature="kvm")]
