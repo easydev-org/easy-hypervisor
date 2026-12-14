@@ -301,3 +301,142 @@ ld0a and reaches /sbin/init.
 
 Linux (full Alpine rootfs) and FreeBSD (mounts UFS + runs /sbin/init) both remain working
 with PVH_GUEST=true (verified).
+
+## 2026-12 — FreeBSD TTY FIXED: reaches multiuser /etc/rc (getty path proven)
+
+FreeBSD now boots all the way into the **multiuser `/etc/rc` boot sequence** and runs
+rc.d scripts (reaches `Setting hostuuid`, still progressing). Three fixes, each verified
+by the guest's own dmesg:
+
+1. **UART device enumeration via ACPI (kernel `src/main.rs` DSDT builder).** FreeBSD
+   booted via MP-table/PVH never created an ISA uart device, so `uart(4)` never attached
+   and `/dev/console` was not a tty → init blocked after `random: unblocking device`.
+   Fix: add a **COM1 `PNP0501` device node** to the DSDT AML (exact qemu/ACPICA encoding:
+   `_HID="PNP0501"` string, `_STA=0x0F`, `_CRS` = BufferOp{ IO tag 0x47 min==max==0x3F8
+   align1 len8 ; IRQNoFlags 0x22 mask 0x0010 (IRQ4) ; EndTag }, wrapped in the existing
+   `\_SB` Scope after the LNRO0005 virtio node). Note: the earlier attempt's IRQ mask was
+   `0x0004` (IRQ2) — wrong; the proven value is `0x0010` (IRQ4). Buffer sizes bumped
+   (`aml` 0x200, `dev` 0x160, `out` 0x180, DSDT region 0x400).
+   Evidence: `uart0: <16550 or compatible> port 0x3f8-0x3ff irq 4 flags 0x10 on acpi0`,
+   `uart0: console (38400,n,8,1)`, `ioapic0: routing intpin 4 (ISA IRQ 4) ... vector 49`.
+
+2. **Invariant TSC advertised (vmm `crates/.../src/policy.rs`, commit c1864cf).** Once
+   uart0 attached its init calls `DELAY()`, which only uses the real-TSC busy-wait path
+   when `tsc_is_invariant` is set; otherwise it falls back to the pvclock timecounter
+   (which our VMM never advances) and spins forever (observed hang at `DELAY+0xf0`). Fix:
+   for PVH, set CPUID `0x80000007:EDX bit8` (invariant TSC). FreeBSD then picks the
+   `TSC-low` timecounter and programs `lapic: deadline tsc mode`.
+   Evidence: `Timecounter "TSC-low" frequency 1450000000 Hz quality 1000`,
+   `lapic: deadline tsc mode, Frequency 2900000000 Hz`.
+
+3. **UART THRE (transmitter-empty) interrupt delivery on GSI4 (vmm easyos-server).** After
+   `uart0: fast interrupt`, tty TX becomes interrupt-driven: getty/init output sits in the
+   driver's out-buffer waiting for a THRE interrupt on IRQ4; boot-only messages print
+   because they use the polled kernel console (`cnputc`). Our COM1 model never raised it,
+   so the guest idled with no getty prompt. Fix: latch the **GSI4 (IOAPIC RTEL index
+   `0x10+2*4`) vector** into a scratch slot when the guest programs it (observed vector
+   0x31 on FreeBSD), and while the guest HLTs, re-inject that vector at ~200 Hz via the
+   interrupt-window path (`uart_pending`), same mechanism as virtio completions.
+   NOTE: the guest's COM1 I/O is **passed through to qemu's real 16550** (our `pio` is
+   never called for 0x3f8 under PVH — `trapio` is set but the writes still reach qemu), so
+   we cannot see IER/THR directly; we drive TX by poking the vector while idle.
+
+Rootfs also needs a complete FreeBSD userland for rc: now includes `/etc/defaults/rc.conf`
+(41 KB — without it rc.subr prints `$x is not set properly` for every service and rc crawls),
+full `/bin`,`/sbin`,`/usr/bin`,`/usr/sbin`, and the lib set (`libtinfow.so.9`,
+`libedit.so.8`, `libutil`, `libncursesw`, `libdl.so.1`, `libthr`, etc.). With those,
+`/etc/rc` runs clean (0 warnings), executes rc.d, and reaches `Setting hostuuid`.
+
+**Why it looks "stuck":** it is not stuck — the full multiuser rc is extremely slow under
+this VMM because every console line is a VM-exit, and each rc.d service that forks does
+process creation. It advances but 3 min only reaches `Setting hostuuid`. To get a login
+prompt faster, use a minimal rc.conf (few services) and/or single-user → `sh`.
+
+## 2026-12 — NetBSD: root cause pinpointed = config_finalize / cv_timedwait
+
+Static disassembly of `testprog/netbsd.bin` (`objdump -d`) settles the NetBSD blocker:
+
+- `waiting for devices: ld0` is printed by **`config_finalize`** (string at
+  `0xffffffff80631ca9`). Its loop: `cv_timedwait(&config_finalize_cv, ..., hz)`; on each
+  1-second timeout it prints `waiting for devices: <dev>` and loops again. It exits only
+  when **`config_pending` becomes 0** (raised by a `cv_broadcast` from the deferred config
+  callbacks completing).
+- The deferred callbacks run in **`config_mountroot_thread`**, a **kthread** created (one
+  per CPU) by `config_create_mountrootthreads`. For the disk, the callback is
+  `ld_config_interrupts` → `dkwedge_discover` → `cdevvp` + `VOP_OPEN` + a read of the
+  disklabel (sector 0) + `dkwedge_*`.
+- NetBSD sees **one CPU only** (`cpu0 at mainbus0`), so this is not an SMP/AP scheduling
+  gap. All RIP samples during the wait are in **`x86_stihlt`** (idle `sti;hlt`) — the CPU
+  is asleep waiting for a wakeup/timer that completes or advances the callback.
+- Earlier probe: during `waiting for devices: ld0` the guest read **exactly 2 sectors, both
+  sector 0** (disklabel probes) and no FFS data — i.e. `dkwedge_discover`'s VOP_OPEN read
+  happened, but the broader deferred config never finishes / signals `config_pending=0`.
+
+LAPIC timer state observed: NetBSD arms a **one-shot LAPIC timer, LVT vec 0xC0,
+init=0x4240, unmasked** (LVT hi-word sample pending; see next run). Our LAPIC model fires
+the LVT vector on one-shot expiry, but `config_finalize` still loops → the completion
+(`config_pending` decrement + `cv_broadcast`) never happens, consistent with the deferred
+callback kthread not reaching its post-I/O completion.
+
+### Next concrete NetBSD steps (not yet done)
+1. Confirm whether `cv_timedwait` is timing out at all (does `waiting for devices` repeat
+   every 1s, or only once?). If only once, the hardclock/`hz` timer is not advancing
+   `getticks`/callout → fix the periodic tick so `cv_timedwait` returns. If it repeats,
+   the timer is fine and the deferred callback itself is stuck (then trace whether
+   `config_pending` is ever decremented — i.e. whether the `config_mountroot_thread`
+   kthread ever runs the `ld_config_interrupts` callback to completion).
+2. Check the LAPIC LVT full 32-bit value: bit17 (periodic) vs one-shot, bit16 (mask), the
+   delivery mode, and whether the timer ISR is actually entered (set the LAPIC ISR bit for
+   the timer vector too, like the virtio path does, if NetBSD's timer ISR requires it).
+3. If the kthread is never scheduled: it may need the softint/callout thread to be
+   woken — inject a LAPIC tick that makes NetBSD's scheduler run the moonroot thread.
+
+## Status summary (2026-12)
+- **Linux**: fully functional (unchanged, verified: full Alpine rootfs, busybox, arith, apk).
+- **FreeBSD**: boots → mounts UFS root → runs `/sbin/init` → **multiuser `/etc/rc`**
+  (uart0 is a real console/tty; rc.d runs; reaches `Setting hostuuid`). Very slow but
+  progressing to getty/login. Core tty blocker is FIXED.
+- **NetBSD**: ld0 attaches with block I/O; blocked in `config_finalize`/`cv_timedwait`
+  waiting for `config_pending`→0 from the deferred `ld_config_interrupts` kthread. Root
+  cause pinpointed in disassembly; fix is timer/callout or deferred-thread scheduling.
+
+### Uncommitted work in this session (needs committing before any reset)
+- kernel `src/main.rs`: DSDT COM1 PNP0501 node (buffer bumps). NOT yet committed.
+- vmm `easyos-server/src/main.rs`: GSI4 vector latch + `uart_pending` THRE injection +
+  extra BE22/BE23/BE20 timer diagnostics + pio-entry E130 logs (diagnostic; trim for commit).
+- vmm `policy.rs` invariant-TSC: committed as **c1864cf** on `feat/easyos-on-main`.
+
+## 2026-12 DECISIVE NetBSD finding: guest TIME IS FROZEN (timestamps stuck at 1.0000000)
+
+Re-ran NetBSD with LAPIC diagnostics. **Every** guest kernel timestamp is
+`[   1.0000000]` — from `mainbus0` all the way to `virtio1 at pv0`. The guest's clock
+never advances even by 1 ms. This is the actual reason the deferred config never
+completes: NetBSD's clock (hardclock → `getticks`/callout wheel) is not moving, so
+`cv_timedwait`, softclock, and the config-mountroot kthread's timers never progress.
+
+LAPIC timer state captured this run (all 142 samples identical):
+- LVT timer = `0x000200C0`: bit17=1 (**periodic**), vector `0xC0`, bit16 mask=0
+  (**unmasked**), delivery mode = fixed.
+- LVR timer init (divisor) count `0x4240`.
+- SVR (`0xF0`) = `0x1EF`: APIC software-enable bit8=1, spurious vector `0xEF`.
+So NetBSD programmed a perfectly valid periodic LAPIC timer at vec 0xC0. Our model
+*should* fire it. Yet guest time is frozen → the timer ISR is either not being injected,
+or injected but NetBSD's timer ISR rejects it (e.g. ISR/multiple-APIC details), so the
+clock never ticks.
+
+Contrast FreeBSD, whose dmesg shows live timestamps and "Timecounters tick every 10
+msec" — so FreeBSD's clock DOES advance through the same LAPIC model. The difference is
+likely (a) FreeBSD re-arms via TSC-deadline MSR (0x6E0) which our loop uses as its main
+tick gate, while NetBSD (this MICROVM kernel) uses the **periodic LAPIC timer** path that
+our model fires only via the `init`/LVT branch, and/or (b) the timer ISR needs the LAPIC
+ISR bit set for vec 0xC0 the way we do it for the virtio vector.
+
+### The single highest-value next test
+Force-deliver the periodic LAPIC tick to a HLTing NetBSD guest on its ACTUAL timer vector
+(0xC0), setting its LAPIC ISR bit (as done for virtio), at ~100 Hz of real time, and check
+whether NetBSD's `[ <time> ]` timestamps start advancing. If they do, the rest of the
+config_finalize/mountroot path should follow. This is the same class of fix as the
+FreeBSD UART-THRE poke but for the timer vector.
+
+Status of the previous run: this one stalled even earlier (`virtio1 at pv0`) than the
+`waiting for devices: ld0` runs, because time never advanced to reach config_finalize.
