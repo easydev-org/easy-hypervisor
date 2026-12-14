@@ -1174,6 +1174,7 @@ fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
     let (is_write, reg_field) = match b0 {
         0x89 => (true, reg3(b1)),  // mov r/m32, r32
         0x8b => (false, reg3(b1)), // mov r32, r/m32
+        0xc7 => (true, 0u64),      // mov r/m32, imm32 (FreeBSD writes IOREGSEL/IOWIN this way)
         _ => return false,
     };
     let ilen = mov_len(b0, b1, false, if rexw { 8 } else { 4 }) + pfx;
@@ -1181,14 +1182,20 @@ fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
     let sel = unsafe { core::ptr::read_volatile((rv + SEL_SCRATCH) as *const u32) };
     if reg_off == 0x00 {
         if is_write {
-            let v = c.get_gpr(reg_field) as u32;
+            let v = if b0 == 0xc7 {
+                let imm_off = mov_len(b0, b1, false, 4);
+                let mut x = 0u64; for i in 0..4u64 { x |= (ra(rip+imm_off+i) as u64) << (i*8); } x as u32
+            } else { c.get_gpr(reg_field) as u32 };
             unsafe { core::ptr::write_volatile((rv + SEL_SCRATCH) as *mut u32, v); }
         } else {
             c.set_gpr(reg_field, sel as u64);
         }
     } else if reg_off == 0x10 {
         if is_write {
-            let val = c.get_gpr(reg_field) as u32;
+            let val = if b0 == 0xc7 {
+                let imm_off = mov_len(b0, b1, false, 4);
+                let mut x = 0u64; for i in 0..4u64 { x |= (ra(rip+imm_off+i) as u64) << (i*8); } x as u32
+            } else { c.get_gpr(reg_field) as u32 };
             // IOAPIC redirection table entries occupy IOWIN indices 0x10..0x3F (two 32-bit words per
             // pin: index 0x10+2*gsi = low word with vector in bits[7:0]). Record the vector the guest
             // programmed for GSI 10 (the virtio-mmio IRQ) into a region scratch word so the run loop
@@ -1215,7 +1222,7 @@ fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
             // Minimal IOAPIC register file reads. IOAPIC ID (sel 0) must match the MP-table ioapic id (2)
             // or a guest may reject the IOAPIC; version (sel 1) = 0x00180011 (25 pins, 0..24). RTEs read back 0.
             let v: u32 = match sel {
-                0 => 2u32 << 24,        // IOAPIC ID = 2 (bits 27:24), matches the MP table entry
+                0 => 0u32 << 24,        // IOAPIC ID = 0 (bits 27:24); must match the MADT IOAPIC entry id (acpi::build emits 0)
                 1 => 0x0018_0011,       // version 0x17, max redir 0x18 => 25 pins (0..24): NetBSD wires virtio to GSI 24
                 _ => 0,
             };
