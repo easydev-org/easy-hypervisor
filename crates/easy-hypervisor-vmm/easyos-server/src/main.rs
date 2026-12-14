@@ -434,7 +434,12 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 let sb = region_va + EptScratch::IOAPIC;
                 let sel = unsafe { core::ptr::read_volatile((sb) as *const u32) };
                 let win = unsafe { core::ptr::read_volatile((sb + 0x10) as *const u32) };
-                if (sel == 0x10 + 2*5 || sel == 0x10 + 2*10) {
+                // GSI 5 (old NetBSD cmdline), GSI 10 (Linux DSDT), GSI 24 (current NetBSD cmdline
+                // virtio_mmio.device=...:24) all route the virtio-mmio block IRQ. Latch whichever the
+                // guest actually programs so virtio completions can be injected on it. Without GSI24
+                // here, NetBSD's dkwedge_discover read never sees its completion -> config_pending
+                // stays non-zero -> 'waiting for devices: ld0' forever.
+                if (sel == 0x10 + 2*5 || sel == 0x10 + 2*10 || sel == 0x10 + 2*24) {
                     let vec = (win & 0xff) as u32;
                     if vec >= 0x20 && vec < 0xff {
                         const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
@@ -1048,7 +1053,7 @@ fn gva_to_gpa(region_va: u64, cr3: u64, va: u64) -> u64 {
 /// Minimal IOAPIC model: Linux accesses it via IOREGSEL (0xFEC00000, write index) + IOWIN
 /// (0xFEC00010, read/write selected register). We latch the selected index in a scratch word inside the
 /// region (persists across exits) and serve the register array; the version register (index 1) reports
-/// 0x00170011 => 24 GSI pins so Linux routes IRQs (e.g. virtio IRQ 10). Returns true if handled.
+/// 0x00180011 => 25 GSI pins (0..24) so Linux/NetBSD route IRQs (virtio on GSI 10 / GSI 24).
 fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
     const SEL_SCRATCH: u64 = 0x0FE0_7F00; // spare scratch word in the region for the IOREGSEL latch
     let rv = c.region_va;
@@ -1088,7 +1093,7 @@ fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
                 // Recording any unmasked vector lets the completion be injected on both.
                 // GSI 10 = Linux (DSDT ExtendedInterrupt irq=10); GSI 5 = NetBSD (QEMU-microvm cmdline
                 // virtio_mmio.device=...:5). Capture whichever the guest wires the virtio IRQ to.
-                if gsi == 10 || gsi == 5 {
+                if gsi == 10 || gsi == 5 || gsi == 24 {
                     // Keep the most recent non-zero, unmasked vector (ignore later mask/0 writes that
                     // would otherwise disable our injection). Linux programmed GSI10 -> 0x20.
                     let mask = (val & 0x1_0000) != 0;
@@ -1101,10 +1106,10 @@ fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
             }
         } else {
             // Minimal IOAPIC register file reads. IOAPIC ID (sel 0) must match the MP-table ioapic id (2)
-            // or a guest may reject the IOAPIC; version (sel 1) = 0x00170011 (24 pins). RTEs read back 0.
+            // or a guest may reject the IOAPIC; version (sel 1) = 0x00180011 (25 pins, 0..24). RTEs read back 0.
             let v: u32 = match sel {
                 0 => 2u32 << 24,        // IOAPIC ID = 2 (bits 27:24), matches the MP table entry
-                1 => 0x0017_0011,       // version 0x17, max redir 0x17 (24 pins)
+                1 => 0x0018_0011,       // version 0x17, max redir 0x18 => 25 pins (0..24): NetBSD wires virtio to GSI 24
                 _ => 0,
             };
             c.set_gpr(reg_field, v as u64);

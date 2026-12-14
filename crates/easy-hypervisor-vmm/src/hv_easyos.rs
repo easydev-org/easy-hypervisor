@@ -1139,7 +1139,7 @@ pub mod ept {
         };
         map_page(&mut wr, mmio_pt_l, LAPIC_BASE, LAPIC_SCRATCH);
         // Do NOT EPT-map the IOAPIC (0xFEC00000): leave its PDE not-present so the guest's IOAPIC reads
-        // (IOREGSEL/IOWIN) trap to the VMM's minimal IOAPIC model, which reports version 0x00170011
+        // (IOREGSEL/IOWIN) trap to the VMM's minimal IOAPIC model, which reports version 0x00180011
         // (24 GSI pins). If scratch-mapped the version reads 0 -> 0 GSI -> IRQs cannot be routed.
         // Do NOT EPT-map the virtio-mmio page (0xF0000000): leaving its PDE not-present makes every
         // guest access cause an EPT violation -> VM-exit reason 48 -> the ring-3 VMM's service_mmio
@@ -1171,8 +1171,8 @@ pub mod ept {
         // Seed the scratch page as a minimal IOAPIC: IOREGSEL at +0, IOWIN at +0x10, version reg.
         let sb = va + IOAPIC_SCRATCH;
         let ws = |o: u64, v: u32| unsafe { core::ptr::write_volatile((sb + o) as *mut u32, v) };
-        // version (sel 0) = 0x00170011 (24 redir pins); id (sel 1) = 0.
-        ws(0x00, 0); ws(0x10, 0x0017_0011);
+        // version (sel 0) = 0x00180011 (25 redir pins 0..24); id (sel 1) = 0.
+        ws(0x00, 0); ws(0x10, 0x0018_0011);
     }
 }
 
