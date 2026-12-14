@@ -427,6 +427,17 @@ impl Devices {
                 q.drain(..).collect()
             };
             for ev in evs {
+                // Also feed the PS/2 controller (i8042) so guests that read the keyboard through the
+                // real controller — notably a kernel debugger (Haiku KDL), a BIOS setup menu, or any
+                // text-mode prompt — actually receive keystrokes. virtio-input alone only reaches a
+                // guest that has bound the virtio-input driver; a pre-boot/BIOS/KDL context reads
+                // 0x60. Map the Linux KEY_* code to a PS/2 set-1 scan code on key-down.
+                if ev.type_ == 1 /* EV_KEY */ && ev.value != 0 {
+                    let sc = linux_keycode_to_ps2(ev.code);
+                    if sc != 0 {
+                        self.i8042.push_key(sc);
+                    }
+                }
                 for (_, d) in self.virtio.iter_mut() {
                     d.push_input(ev.clone());
                 }
@@ -512,5 +523,35 @@ impl Devices {
         // here that MSI sat in pending_msi until the guest's NEXT MMIO exit, so an idle guest never
         // saw its RX completion (OpenBSD's dhcpleased ignored ~7/8 OFFERs and re-DISCOVERed).
         self.drain_pci_msi(ctx);
+    }
+}
+
+
+/// Map a Linux input KEY_* code (as used by virtio-input events and /api/command key) to a PS/2
+/// set-1 scan code, for injecting into the emulated 8042 so BIOS/loader/KDL text input works. Only
+/// the common text-editing/menu keys are mapped; unknown keys return 0 (ignored). Extended keys
+/// (arrows etc.) would need the 0xE0 prefix, omitted here.
+fn linux_keycode_to_ps2(code: u16) -> u8 {
+    match code {
+        1 => 0x01,  // ESC
+        2..=11 => [0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b][(code-2) as usize], // 1..0
+        12 => 0x0c, // -
+        13 => 0x0d, // =
+        14 => 0x0e, // backspace
+        15 => 0x0f, // tab
+        16..=25 => [0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19][(code-16) as usize], // q..p
+        26 => 0x1a, 27 => 0x1b, 28 => 0x1c, 29 => 0x1d, // [ ] enter ctrl
+        30 => 0x1e, 31 => 0x1f, 32 => 0x20, 33 => 0x21, 34 => 0x22, // a s d f g
+        35 => 0x23, 36 => 0x24, 37 => 0x25, 38 => 0x26, // h j k l
+        39 => 0x27, 40 => 0x28, // ; '
+        41 => 0x29, 42 => 0x2a, // ` shift-l
+        43 => 0x2b, // backslash
+        44..=50 => [0x2c,0x2d,0x2e,0x2f,0x30,0x31,0x32][(code-44) as usize], // z x c v b n m
+        51 => 0x33, 52 => 0x34, 53 => 0x35, // , . /
+        55 => 0x37, // keypad *
+        56 => 0x38, // alt-l
+        57 => 0x39, // space
+        58 => 0x3a, // caps
+        _ => 0,
     }
 }
