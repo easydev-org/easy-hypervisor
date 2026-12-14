@@ -64,6 +64,7 @@ pub mod nr {
     pub const REGION_CREATE: u64 = 60;
     pub const REGION_MAP: u64 = 61;
     pub const REGION_PHYS: u64 = 62;
+    pub const REGION_FRAME: u64 = 63;
     pub const UNTYPED_CREATE: u64 = 90;
 }
 
@@ -91,8 +92,11 @@ pub trait Sys {
     fn region_create_from_untyped(&mut self, untyped: u64, off: u64, pages: u64) -> u64;
     /// `SYS_REGION_MAP(slot)` -> host VA the region is mapped at.
     fn region_map(&mut self, slot: u64) -> u64;
-    /// `SYS_REGION_PHYS(slot)` -> host physical base of the region.
+    /// `SYS_REGION_PHYS(slot)` -> host physical base of the region (page 0's frame for scatter).
     fn region_phys(&mut self, slot: u64) -> u64;
+    /// `SYS_REGION_FRAME(slot, p)` -> host physical address of page `p` in a (possibly scatter)
+    /// SharedRegion. Uniform for contiguous and scatter regions. u64::MAX on error.
+    fn region_frame(&mut self, slot: u64, p: u64) -> u64;
     /// `SYS_VCPU_CREATE` -> vCPU cap slot.
     fn create_vcpu_cap(&mut self) -> u64;
     /// Write a u64 into the mapped guest-RAM region: at byte `off` relative to the mapped VA `va`
@@ -270,6 +274,7 @@ impl Sys for RealSys {
     }
     fn region_map(&mut self, slot: u64) -> u64 { unsafe { Self::syscall3(nr::REGION_MAP, slot, 0, 0) } }
     fn region_phys(&mut self, slot: u64) -> u64 { unsafe { Self::syscall3(nr::REGION_PHYS, slot, 0, 0) } }
+    fn region_frame(&mut self, slot: u64, p: u64) -> u64 { unsafe { Self::syscall3(nr::REGION_FRAME, slot, p, 0) } }
     fn create_vcpu_cap(&mut self) -> u64 { self.vcpu_create() }
     fn region_write_u64(&mut self, va: u64, off: u64, val: u64) {
         // The region is mapped into our address space by region_map; write through that VA.
@@ -332,25 +337,35 @@ impl EasyosHv {
         if va == u64::MAX || base == 0 || base == u64::MAX {
             return Err(HvError::Unavailable("easyos: adopt region_map/phys failed".into()));
         }
-        // Size: the kernel region is 256 MiB (65536 pages) in vmm_rs's model; adopt that.
+        // Size: init mints a 256 MiB (65536 page) guest-RAM region (scatter since #13). We adopt that.
         let pages: u64 = 65536;
-        // Build the EPT identity map into the region (vmm_rs does this itself; the kernel only hands
-        // over memory). Guest-physical [0,pages) -> host-physical [base, base+pages*4096). Write
-        // directly through the mapped VA (no temp Vec: 256 MiB needs ~65k writes, far past a small
-        // bump heap; vmm_rs likewise writes EPT entries in place).
+        // Build a PAGE-LEVEL EPT: guest page i -> host frame region_frame(slot, i). This works for
+        // BOTH contiguous and scatter regions (region_frame is uniform). The EPT tables live in the
+        // top of the region at PML4_OFF; for a scatter region their host PAs are per-page frames, so
+        // we resolve the EPT root's PA via region_frame too. Write entries directly through the mapped
+        // VA (the region is contiguous in VA space even when scatter in PA space) — no temp Vec.
         let va_cell = core::cell::Cell::new(va);
-        ept::build(pages, base, |off, val| {
-            let dst = (va_cell.get() as usize + off as usize) as *mut u64;
-            // SAFETY: `off` is within the EPT table area of the region the kernel granted and mapped;
-            // EPT tables live above guest RAM (PML4_OFF .. ), inside the region buffer.
-            unsafe { core::ptr::write_volatile(dst, val) };
-        });
+        ept::build_scatter(
+            pages,
+            |i| sys.region_frame(slot, i as u64),
+            |off, val| {
+                let dst = (va_cell.get() as usize + off as usize) as *mut u64;
+                // SAFETY: `off` is within the EPT table area (PML4_OFF..) of the region the kernel
+                // granted and mapped; writes go through its contiguous VA.
+                unsafe { core::ptr::write_volatile(dst, val) };
+            },
+        );
+        let ept_pa = sys.region_frame(slot, ept::PML4_OFF / 0x1000);
+        if ept_pa == u64::MAX {
+            return Err(HvError::Unavailable("easyos: region_frame(PML4) failed".into()));
+        }
         Ok(EasyosVm {
             factory: self.factory.clone(),
             region_va: va,
             region_pa: base,
             pages,
             region_slot: slot,
+            ept_pa,
         })
     }
 }
@@ -382,19 +397,19 @@ impl Hypervisor for EasyosHv {
         if va == u64::MAX || base == 0 || base == u64::MAX {
             return Err(HvError::Unavailable("easyos: SYS_REGION_MAP/PHYS failed".into()));
         }
-        // Build the EPT identity map into the mapped region buffer (via the Sys region writer so the
-        // logic is testable without real memory; the real impl does a volatile store to region_va+off).
-        let mut writes: Vec<(u64, u64)> = Vec::new();
-        ept::build(pages, base, |off, val| writes.push((off, val)));
-        for (off, val) in writes {
-            sys.region_write_u64(va, off, val);
-        }
+        // Build the EPT identity map directly into the mapped region buffer. Do NOT buffer the entries
+        // in a Vec: at 256 MiB that is 65k+ entries, far past the server's small heap, and the
+        // allocation failure aborts the whole VMM task silently. ept::build drives a per-entry writer
+        // instead, so we write each entry in place as it is produced.
+        ept::build(pages, base, |off, val| sys.region_write_u64(va, off, val));
         Ok(EasyosVm {
             factory: self.factory.clone(),
             region_va: va,
             region_pa: base,
             pages,
             region_slot: region,
+            // create_vm allocates its own contiguous region, so the EPT PML4 is at base + PML4_OFF.
+            ept_pa: base + ept::PML4_OFF,
         })
     }
 }
@@ -406,6 +421,9 @@ pub struct EasyosVm {
     region_pa: u64,
     pages: u64,
     region_slot: u64,
+    /// Host physical address of the EPT PML4 (the EPT root). For a scatter region the tables live in
+    /// the region but their PAs are per-page frames, so this is resolved once at setup.
+    ept_pa: u64,
 }
 
 impl EasyosVm {
@@ -450,7 +468,7 @@ impl Vm for EasyosVm {
         }
         // Point the new VMCS at the EPT root (PML4 lives at PML4_OFF inside the region) and record
         // the region base/physical so GPR/VMCS setup and the run loop can translate addresses.
-        let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
+        let eptp = self.ept_pa | (3 << 3) | 6;
         sys.vmwrite(slot, 0x201a, eptp); // CTL_EPTP
         Ok(EasyosVcpu {
             sys,
@@ -460,6 +478,7 @@ impl Vm for EasyosVm {
             region_pa: self.region_pa,
             pages: self.pages,
             _region_slot: self.region_slot,
+            ept_pa: self.ept_pa,
         })
     }
 }
@@ -478,6 +497,7 @@ pub struct EasyosVcpu {
     #[allow(dead_code)]
     pages: u64,
     _region_slot: u64,
+    ept_pa: u64,
 }
 
 impl EasyosVcpu {
@@ -492,6 +512,7 @@ impl EasyosVcpu {
             region_pa: 0,
             pages: 0,
             _region_slot: 0,
+            ept_pa: ept::PML4_OFF,
         }
     }
 }
@@ -534,7 +555,7 @@ impl EasyosVcpu {
         self.sys.vmwrite(s, CTL_EXIT, exi as u64);
         self.sys.vmwrite(s, CTL_ENTRY, ent as u64);
         // EPTP = EPT PML4 host-physical | WB(6) | walk-length-3 (bits 3-5 = 3).
-        let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
+        let eptp = self.ept_pa | (3 << 3) | 6;
         self.sys.vmwrite(s, CTL_EPTP, eptp);
 
         // Guest 64-bit long mode, flat segments.
@@ -660,7 +681,7 @@ impl EasyosVcpu {
         self.sys.vmwrite(s, CTL_SECONDARY, sec as u64);
         self.sys.vmwrite(s, CTL_EXIT, exi as u64);
         self.sys.vmwrite(s, CTL_ENTRY, ent as u64);
-        let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
+        let eptp = self.ept_pa | (3 << 3) | 6;
         self.sys.vmwrite(s, CTL_EPTP, eptp);
         self.sys.vmwrite(s, 0x4004, 0);
         for f in [GUEST_CS_LIMIT, GUEST_DS_LIMIT, GUEST_ES_LIMIT, GUEST_SS_LIMIT, GUEST_FS_LIMIT, GUEST_GS_LIMIT] {
@@ -776,7 +797,7 @@ impl EasyosVcpu {
         self.sys.vmwrite(s, CTL_SECONDARY, sec as u64);
         self.sys.vmwrite(s, CTL_EXIT, exi as u64);
         self.sys.vmwrite(s, CTL_ENTRY, ent as u64);
-        let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
+        let eptp = self.ept_pa | (3 << 3) | 6;
         self.sys.vmwrite(s, CTL_EPTP, eptp);
         // Trap #PF(14) and #GP(13) so an early fault surfaces to the VMM as reason 0 (exception) and
         // can be REINJECTED faithfully into the guest's own IDT — instead of silently triple-faulting
@@ -857,7 +878,7 @@ impl EasyosVcpu {
         self.sys.vmwrite(s, CTL_SECONDARY, sec as u64);
         self.sys.vmwrite(s, CTL_EXIT, exi as u64);
         self.sys.vmwrite(s, CTL_ENTRY, ent as u64);
-        let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
+        let eptp = self.ept_pa | (3 << 3) | 6;
         self.sys.vmwrite(s, CTL_EPTP, eptp);
         self.sys.vmwrite(s, 0x4004, 0);
         // 32-bit protected mode.
@@ -1147,6 +1168,48 @@ pub mod ept {
         let _ = (mmio_pt_i, IOAPIC_SCRATCH, mmio_pt_v, VIRTIO_SCRATCH);
     }
 
+    /// Build a PAGE-LEVEL EPT over a (possibly scatter) guest-RAM region, where the host physical
+    /// address of region page `p` is `frame_of(p)` (from SYS_REGION_FRAME). The EPT page tables live
+    /// in the SAME region at byte offset `PML4_OFF..` (top 1 MiB, above guest-visible RAM), so their
+    /// host PAs are also `frame_of(page_index_of_table)`. `wr(off, val)` writes an EPT entry at region
+    /// byte offset `off` (through the region's contiguous VA). Mirror of `build` but scatter-correct.
+    pub fn build_scatter<F: FnMut(u64, u64), H: FnMut(usize) -> u64>(
+        pages: u64, mut frame_of: H, mut wr: F,
+    ) {
+        let rwx = EPT_R | EPT_W | EPT_X;
+        let pml4 = PML4_OFF;
+        let pdpt = pml4 + 0x1000;
+        let pd = pdpt + 0x1000;
+        let pt0 = pd + 0x1000;
+        // Host PA of the page containing region byte offset `off` (= frame of that page index).
+        let fpa = |fo: &mut H, off: u64| -> u64 { fo((off / 0x1000) as usize) };
+        wr(pml4, fpa(&mut frame_of, pdpt) | rwx);
+        wr(pdpt, fpa(&mut frame_of, pd) | rwx);
+        let n_pt = pages.div_ceil(512);
+        for pdi in 0..n_pt {
+            wr(pd + pdi * 8, fpa(&mut frame_of, pt0 + pdi * 0x1000) | rwx);
+        }
+        // Guest pages: guest page i -> host frame `frame_of(i)`.
+        for i in 0..pages {
+            let pdi = i / 512;
+            let pti = i % 512;
+            wr(pt0 + pdi * 0x1000 + pti * 8, frame_of(i as usize) | rwx);
+        }
+        // LAPIC MMIO: map the whole 2 MiB range at LAPIC_BASE to the single LAPIC_SCRATCH page (native
+        // reads). Same layout as `build`; only the PAs come from frame_of.
+        let mmio_pd = 0x0FE0_0000u64;
+        let mmio_pt_l = 0x0FE0_1000u64;
+        let pdpt_i = ((LAPIC_BASE >> 30) & 0x1ff) as u64;
+        wr(pdpt + pdpt_i * 8, fpa(&mut frame_of, mmio_pd) | rwx);
+        let pd_i = ((LAPIC_BASE >> 21) & 0x1ff) as u64;
+        wr(mmio_pd + pd_i * 8, fpa(&mut frame_of, mmio_pt_l) | rwx);
+        let pte = fpa(&mut frame_of, LAPIC_SCRATCH) | rwx;
+        for k in 0..512u64 {
+            wr(mmio_pt_l + k * 8, pte);
+        }
+        // IOAPIC and virtio-mmio are intentionally left not-present (trap to VMM models), as in `build`.
+    }
+
     /// PVH-only: EPT-map IOAPIC (0xFEC00000) -> IOAPIC_SCRATCH, writing the EPT entries directly
     /// through the guest region `va` (the EPT tables live in the region at PML4_OFF..). Also seeds the
     /// scratch page with IOAPIC version/ID so a plain read at IOREGSEL-relevant offsets looks valid.
@@ -1396,6 +1459,7 @@ mod tests {
         fn region_create_from_untyped(&mut self, _u: u64, _o: u64, _p: u64) -> u64 { 2 }
         fn region_map(&mut self, _slot: u64) -> u64 { 0x1000_0000 }
         fn region_phys(&mut self, _slot: u64) -> u64 { 0x2000_0000 }
+        fn region_frame(&mut self, _slot: u64, p: u64) -> u64 { 0x2000_0000 + p * 0x1000 }
         fn create_vcpu_cap(&mut self) -> u64 { 3 }
         fn region_write_u64(&mut self, _va: u64, _off: u64, _val: u64) {}
     }
@@ -1542,6 +1606,7 @@ mod tests {
             region_pa: 0x2000_0000 + 0,
             pages: 256, // 1 MiB guest RAM (<= backing 4 MiB)
             region_slot: 2,
+            ept_pa: 0x2000_0000 + ept::PML4_OFF,
         };
         let mem = vm.guest_memory().expect("guest_memory");
         mem.write_obj(0x1122_3344_5566_7788u64, GuestAddress(0x1000)).unwrap();
@@ -1651,6 +1716,7 @@ mod tests {
         fn region_create_from_untyped(&mut self, _u: u64, _o: u64, _p: u64) -> u64 { 2 }
         fn region_map(&mut self, _s: u64) -> u64 { 0x1000_0000 }
         fn region_phys(&mut self, _s: u64) -> u64 { 0x2000_0000 }
+        fn region_frame(&mut self, _s: u64, p: u64) -> u64 { 0x2000_0000 + p * 0x1000 }
         fn create_vcpu_cap(&mut self) -> u64 { 3 }
         fn region_write_u64(&mut self, _va: u64, _off: u64, _val: u64) {}
         fn capmsr(&mut self, _slot: u64, msr: u32) -> u64 { *self.capmsr.get(&msr).unwrap_or(&u64::MAX) }
