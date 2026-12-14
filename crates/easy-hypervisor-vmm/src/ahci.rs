@@ -156,7 +156,12 @@ impl Ahci {
         let count: u32 = if lba48 { (count_low as u32) | ((count_high as u32) << 8) } else { count_low as u32 };
 
         // PRDT starts at ctba + (cfl*4) + 16, 16 bytes per entry (DBA u64, resv u32, DBC u32).
-        let prdt_off = (cfl.max(5) * 4) as u64 + 16;
+        // AHCI command-table layout (spec 4.2.2): Command FIS at 0x00 (64 bytes), ACMD at 0x40
+        // (32 bytes), reserved to 0x80, then the PRDT starts at the FIXED offset 0x80. (CFL only says
+        // how many dwords of the 64-byte CFIS buffer are valid; it does NOT shift the PRDT.) The old
+        // code used cfl*4+16 (=36), reading empty memory as the PRDT, so DBA came back 0 and every
+        // DMA (IDENTIFY/READ) failed -> SeaBIOS could never read the Hurd disk.
+        let prdt_off = 0x80u64;
         let prdt_gpa = ctba + prdt_off;
         let prdt_len = ((hdr[2] as u16) | ((hdr[3] as u16) << 8)) as u64 + 1; // 0-based count
 
@@ -219,6 +224,26 @@ impl Ahci {
         }
 
         self.complete(slot, status, is);
+        // Write the D2H register FIS (type 0x34) to the received-FIS area so AHCI drivers that read it
+        // (rather than only PxIS) see the command completed with the final status. SeaBIOS's AHCI
+        // driver waits on this FIS: without it, IDENTIFY "succeeds" per PxIS but the driver never
+        // learns success and never issues the subsequent READ, so the disk is never booted. The FIS is
+        // 20 bytes: [0]=0x34 (D2H), [2]=status, [3]=error, [4..] = lba/device/count (=0 ok).
+        if self.px_fb != 0 {
+            // Write the D2H register FIS to the received-FIS area. SeaBIOS's AHCI submit helper
+            // (`0xf0f48`) returns the status byte it reads back from this area (movzbl 0x42(edi),
+            // edi = received-FIS base) — so the status MUST be present where it looks, or it sees 0
+            // and treats a plain ATA disk as an ATAPI CD-ROM (never issuing a sector READ). Emit the
+            // FIS at offset 0 (type 0x34) AND mirror the ATA status byte at 0x40+2 = 0x42 which is
+            // exactly the byte that helper reads.
+            let mut fis = [0u8; 0x48];
+            fis[0] = 0x34; // FIS type: D2H register
+            fis[1] = 0x80; // bit7 = interrupt
+            fis[2] = (status & 0xff) as u8; // STATUS (offset 2)
+            fis[3] = if status & TFD_ERR != 0 { 0x01 } else { 0x00 }; // ERROR
+            fis[0x42] = (status & 0xff) as u8; // mirror for the 0x42(edi) read
+            let _ = mem.write_bytes(self.px_fb, &fis);
+        }
     }
 
     fn read_disk(&mut self, lba: u64, bytes: u64) -> Result<Vec<u8>, ()> {
@@ -341,7 +366,19 @@ impl PciDeviceInfo for Ahci {
         1 // INTA (legacy INTx -> ACPI _PRT routes it)
     }
     fn bars(&self) -> Vec<Bar> {
-        vec![Bar::mem(ABAR_SIZE)]
+        // AHCI spec: the ABAR (HBA memory registers) lives in BAR **5** (config offset 0x24), not
+        // BAR0. SeaBIOS's ahci driver reads BAR5 to find the HBA; with ABAR in BAR0 it read BAR5=0,
+        // concluded "no AHCI controller", and never attached the driver — so the disk was never seen
+        // ("Booting from Hard Disk... could not read the boot disk"). BARs 0..=4 are unused (size 0, so
+        // find_mmio/find_io skip them); BAR5 carries the 8 KiB ABAR.
+        vec![
+            Bar::mem(0),
+            Bar::mem(0),
+            Bar::mem(0),
+            Bar::mem(0),
+            Bar::mem(0),
+            Bar::mem(ABAR_SIZE),
+        ]
     }
     fn gsi(&self) -> Option<u32> {
         Some(self.gsi)
@@ -420,14 +457,14 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                     PX_IE => self.px_ie = val,
                     PX_IS => self.px_is &= !val, // write-1-to-clear
                     PX_CMD => {
-                        let mut c = val;
-                        if c & PX_CMD_ST != 0 {
-                            c |= PX_CMD_CR;
-                        }
-                        if c & PX_CMD_FRE != 0 {
-                            c |= PX_CMD_FR;
-                        }
-                        self.port_cmd = c;
+                        // PxCMD bits ST(0)/FRE(4) are guest-writable; CR(15)/FR(14) are hardware status
+                        // bits that read 1 only WHILE a command/FIS-receive is running. Our DMA executes
+                        // synchronously inside this write (see PX_CI below), so by the time the guest
+                        // reads PxCMD back the transfer is already done and CR/FR must read 0. The old
+                        // code set CR whenever ST was programmed and never cleared it, so SeaBIOS polled
+                        // PxCMD.CR forever (10000+ reads) waiting for "command complete" that never came
+                        // -> it never read the Hurd disk. Keep the guest's ST/FRE, force CR/FR clear.
+                        self.port_cmd = val & (PX_CMD_ST | PX_CMD_FRE);
                     }
                     PX_CI => {
                         // Execute every set command slot, then clear the issue bits.

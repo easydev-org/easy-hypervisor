@@ -18,6 +18,8 @@ impl Devices {
         use crate::hv::{Exit as HvExit, IoAccess};
         match ex {
             HvExit::Io(IoAccess::PioOut { port: addr, data }) => {
+                // TRAP: catch every 0x70/0x71 OUT before any routing.
+                
                 // = Bochs VBE dispi ports (0x1CE index / 0x1CF data), for the VGA console =========
                 if addr == crate::vga::VGA_DISPI_INDEX || addr == crate::vga::VGA_DISPI_DATA {
                     let is_index = addr == crate::vga::VGA_DISPI_INDEX;
@@ -92,8 +94,11 @@ impl Devices {
                     }
                     return ExitAction::Continue;
                 }
-                // = Port 0x92 (A20 / fast reset): accept silently ======================
+                // = Port 0x92 (system control: A20 + fast reset): LATCH it =================
                 if addr == 0x92 {
+                    if let Some(&b) = data.first() {
+                        self.port92 = b;
+                    }
                     return ExitAction::Continue;
                 }
                 // = Legacy PIO devices (DMA / PIT+PIC / CMOS / i8042) via the declarative port map ===
@@ -174,12 +179,14 @@ impl Devices {
                 }
                 // = PCI legacy config mechanism (0xCF8 address latch, 0xCFC data) ==========
                 if let Some(br) = self.pci.as_mut() {
-                    if addr == pci::CONFIG_ADDRESS && data.len() == 4 {
-                        br.addr_latch = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            tracing::info!(addr = format!("{:#x}", br.addr_latch), "CF8 WR");
+                    if addr == pci::CONFIG_ADDRESS {
+                        if data.len() == 4 {
+                            br.addr_latch = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                            if tracing::enabled!(tracing::Level::DEBUG) {
+                                tracing::info!(addr = format!("{:#x}", br.addr_latch), "CF8 WR");
+                            }
+                            return ExitAction::Continue;
                         }
-                        return ExitAction::Continue;
                     }
                     if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
                         let (en, bus, dev, func, reg) = pci::PciBridge::<vm_memory::GuestMemoryMmap>::decode_addr(br.addr_latch);
@@ -244,6 +251,14 @@ impl Devices {
                 }
             }
             HvExit::Io(IoAccess::PioIn { port: addr, data }) => {
+                
+                // = Port 0x92 (system control) read: return the latched byte (A20 state) ==========
+                if addr == 0x92 {
+                    for b in data.iter_mut() {
+                        *b = self.port92;
+                    }
+                    return ExitAction::Continue;
+                }
                 // = Legacy PIO device reads (DMA / PIT+PIC / CMOS) via the declarative port map =======
                 match crate::pio_map::route(addr) {
                     Some(crate::pio_map::PioDev::Dma) => {
@@ -267,6 +282,7 @@ impl Devices {
                     Some(crate::pio_map::PioDev::Cmos) => {
                         if addr == 0x71 {
                             let v = self.cmos.read_data();
+                            
                             if env_flag("EASY_HYPERVISOR_CMOSTR") { eprintln!("CMOSRD v={:#x}", v); }
                             for b in data.iter_mut() { *b = v; }
                         } else {
@@ -337,6 +353,7 @@ impl Devices {
                     for b in data.iter_mut() {
                         *b = self.fw_cfg.as_mut().unwrap().read_data_keyed();
                     }
+                    
                     if tracing::enabled!(tracing::Level::DEBUG) {
                         let (k, off) = {
                             let f = self.fw_cfg.as_ref().unwrap();

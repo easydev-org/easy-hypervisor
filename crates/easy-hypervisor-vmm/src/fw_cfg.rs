@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 const FW_CFG_SIGNATURE: u16 = 0x00;
 const FW_CFG_ID: u16 = 0x01;
 const FW_CFG_NB_CPUS: u16 = 0x05;
+const FW_CFG_MAX_CPUS: u16 = 0x0f;
 const FW_CFG_FILE_DIR: u16 = 0x19;
 const FW_CFG_FILE_FIRST: u16 = 0x20;
 
@@ -78,6 +79,13 @@ impl FwCfg {
     /// before it has parsed any memory map. Without it OVMF assumes a huge RAM size and allocates
     /// its fw_cfg DMA descriptor at a bogus high address (measured: 0x90f18100 > our 1 GiB), so the
     /// DMA transfer fails and firmware deadloops. qemu sets it via fw_cfg_add_i64(0x0003).
+    /// Set FW_CFG_MAX_CPUS (key 0x000f). SeaBIOS's smp_setup() reads NB_CPUS (0x05) and MAX_CPUS
+    /// (0x0f) and refuses to boot if the presented CPU count exceeds the advertised max. Leaving
+    /// MAX_CPUS unset returned 0 -> SeaBIOS saw max(0) < nb(1) and spun forever in its SMP path.
+    pub fn set_max_cpus(&mut self, cpus: u32) {
+        self.items.insert(FW_CFG_MAX_CPUS, cpus.to_le_bytes().to_vec());
+    }
+
     pub fn set_ram_size(&mut self, bytes: u64) {
         self.items.insert(0x03, bytes.to_le_bytes().to_vec());
     }

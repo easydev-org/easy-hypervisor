@@ -126,6 +126,22 @@ pub fn build_with_pci(
     pci_irqs: &[(u8, u8, u32)],
     tpm: bool,
 ) -> BuiltAcpi {
+    build_with_pci_at(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs, tpm, TABLES_ADDR)
+}
+
+/// Like [`build_with_pci`] but lays the tables blob out at `tables_base` (all internal absolute
+/// pointers use that base, and the RSDP's XSDT pointer points there). Lets a legacy BIOS place the
+/// tables outside its own ROM image (0xE0000..0xFFFFF) so it does not clobber SeaBIOS code.
+pub fn build_with_pci_at(
+    ncpus: u8,
+    ioapic_gsi_base: u32,
+    mmio: &[MmioDev],
+    ecam: Option<Ecam>,
+    pm_tmr: Option<u16>,
+    pci_irqs: &[(u8, u8, u32)],
+    tpm: bool,
+    tables_base: u64,
+) -> BuiltAcpi {
     let oem_id = *b"EASYEM";
     let ncpus = ncpus.max(1);
 
@@ -331,7 +347,7 @@ pub fn build_with_pci(
     // every table address below is laid out after the final XSDT length.
     let n_xsdt = n_xsdt + if pm_tmr.is_some() { 1 } else { 0 };
     let xsdt_len = 36 + 8 * n_xsdt;
-    let fadt_addr = TABLES_ADDR + xsdt_len as u64;
+    let fadt_addr = tables_base + xsdt_len as u64;
     // FADT is a fixed 276 bytes (36 header + 240 body).
     let fadt_total = 276usize;
     let madt_addr = fadt_addr + fadt_total as u64;
@@ -443,7 +459,7 @@ pub fn build_with_pci(
         tables.extend_from_slice(&w);
     }
 
-    let rsdp = build_rsdp(&oem_id, TABLES_ADDR);
+    let rsdp = build_rsdp(&oem_id, tables_base);
     BuiltAcpi { rsdp, tables }
 }
 

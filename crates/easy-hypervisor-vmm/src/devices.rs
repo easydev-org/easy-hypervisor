@@ -9,6 +9,8 @@ use crate::*;
 pub struct Devices {
     /// QEMU fw_cfg (firmware config) for the pc/UEFI machine; None for microvm.
     pub(crate) fw_cfg: Option<fw_cfg::FwCfg>,
+    /// System control port 0x92 (A20 gate + fast-reset latch); latched and returned on read.
+    pub(crate) port92: u8,
     /// CMOS/RTC at 0x70/0x71 (memory-size regs that UEFI/SeaBIOS read at boot).
     pub(crate) cmos: cmos::Cmos,
     /// ISA DMA controller (8237 master+slave) at 0x00-0x0F / 0xC0-0xDF / page regs.

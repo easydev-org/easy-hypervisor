@@ -126,6 +126,53 @@ impl PciDeviceInfo for LpcBridge {
 impl<M: GuestMem> PciDevice<M> for LpcBridge {    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &M) {}
 }
 
+/// Minimal Intel PIIX3 ISA/LPC bridge (8086:7000) for the legacy-i440fx personality. qemu's i440fx
+/// presents PIIX3 at bus 0 device 1 function 0 (multifunction, header type 0x80) and SeaBIOS's
+/// `pci_bios_init_bus` reads its PIRQ router (config 0x60..=0x63) to set up ISA IRQ routing before it
+/// will proceed to `pci_probe_devices`. Without a PIIX3 at 1.0 the scan aborts after device 0. This
+/// serves the PIRQ router bytes (Q0..Q3) and the standard SMBus BAR sizing so the router read
+/// succeeds. Modeled only for the BIOS boot path; OVMF/real OSes use the ICH9 LPC at 1f.0.
+pub struct Piix3 {
+    /// PIRQ router registers 0x60..=0x63 (PIRQA..D -> ISA IRQ select). qemu defaults route PIRQs to
+    /// IRQs 9/10/11/11-ish; the exact values only matter to a guest that uses ISA IRQs via the router.
+    pirq: [u8; 4],
+}
+impl Default for Piix3 {
+    fn default() -> Self { Self::new() }
+}
+impl Piix3 {
+    pub fn new() -> Self {
+        // Default PIRQ routing matching qemu's piix3 defaults (PIRQA->9? actually qemu uses 10,11,9,11
+        // via pci_piix3_func; any non-0xFF value lets the router read succeed).
+        Piix3 { pirq: [0x0a, 0x0b, 0x09, 0x0b] }
+    }
+}
+impl PciDeviceInfo for Piix3 {
+    fn vendor_id(&self) -> u16 { 0x8086 }
+    fn device_id(&self) -> u16 { 0x7000 } // PIIX3 ISA bridge
+    fn class(&self) -> (u8, u8, u8) { (0x06, 0x01, 0x00) } // bridge / ISA
+    fn header_type(&self) -> u8 { 0x80 } // multifunction (PIIX3 also owns IDE/USB funcs in qemu)
+    fn revision(&self) -> u8 { 0x00 }
+    fn bars(&self) -> Vec<Bar> { Vec::new() }
+    fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) { for b in d.iter_mut() { *b = 0; } }
+    fn config_read(&self, off: u8) -> Option<u8> {
+        match off {
+            0x60..=0x63 => Some(self.pirq[(off - 0x60) as usize]),
+            // ACPI/PM base at 0x40..=0x43 mirrors the ICH9 LPC so the PM timer is found.
+            0x40..=0x43 => Some((0x0601u32 >> ((off - 0x40) * 8)) as u8),
+            0x44 => Some(0x80),
+            _ => None,
+        }
+    }
+    fn config_write(&mut self, off: u8, val: u8) {
+        if (0x60..=0x63).contains(&off) {
+            self.pirq[(off - 0x60) as usize] = val;
+        }
+    }
+}
+impl<M: GuestMem> PciDevice<M> for Piix3 {    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &M) {}
+}
+
 /// A PCI host bridge function at bus 0, device 0, function 0. MEASURED: OVMF's PCI enumeration
 /// stops at 0:00.0 if it reads all-ones there (it concludes there is no PCI bus); q35 exposes a
 /// host bridge at that slot, so we do too. It is a class-0x06 (bridge) / subclass-0x00 (host) device
@@ -135,7 +182,12 @@ pub struct HostBridge {
     /// BIOS (SeaBIOS) writes these to shadow/map the BIOS ROM area (0xC0000..0x100000) into RAM for
     /// execute-in-place. Value 0x33 = read/write RAM (shadowed); 0x00 = ROM. We latch whatever the
     /// BIOS writes and read it back, which is enough for it to believe the remap succeeded.
-    pam: [u8; 0x13],
+    pam: [u8; 0x18],
+    /// i440fx shadow control bytes (0x58..=0x5F).
+    i440fx: [u8; 8],
+    /// When true, present as an i440fx host bridge (id 0x1237) so a legacy BIOS takes the CF8 PCI
+    /// scan path; otherwise q35 (id 0x29C0) as UEFI and real OSes expect.
+    as_i440fx: bool,
 }
 impl Default for HostBridge {
     fn default() -> Self { Self::new() }
@@ -144,24 +196,42 @@ impl HostBridge {
     pub fn new() -> Self {
         // Reset default: PAM0 (0x80) reads 0x00, PAM1..6 (0x81..0x92) default to 0x00 (ROM) except
         // PAM0 upper nibble; q35 resets these to 0. Use 0x00; the BIOS programs them.
-        HostBridge { pam: [0u8; 0x13] }
+        HostBridge { pam: [0u8; 0x18], i440fx: [0u8; 8], as_i440fx: false }
+    }
+    /// Present as an i440fx host bridge (id 0x1237) instead of q35 — for a legacy BIOS boot.
+    pub fn with_i440fx() -> Self {
+        HostBridge { pam: [0u8; 0x18], i440fx: [0u8; 8], as_i440fx: true }
     }
     /// True when config offset `off` is in the PAM range.
-    fn is_pam(off: u8) -> bool { (0x80..=0x92).contains(&off) }
+    fn is_pam(off: u8) -> bool { (0x80..=0x97).contains(&off) }
+    /// i440fx PAM registers (PAM0..PAM7 at 0x59..0x5F; DRAM row boundary at 0x58). A BIOS that treats
+    /// this as i440fx (host bridge id 0x1237) programs these instead of the q35 0x80..0x97 set. Latch
+    /// them too so the shadow step succeeds regardless of which chipset profile the guest assumes.
+    fn is_i440fx_shadow(off: u8) -> bool { (0x58..=0x5F).contains(&off) }
 }
 impl PciDeviceInfo for HostBridge {
     fn config_read(&self, off: u8) -> Option<u8> {
-        if Self::is_pam(off) { Some(self.pam[(off - 0x80) as usize]) } else { None }
+        if Self::is_pam(off) {
+            Some(self.pam[(off - 0x80) as usize])
+        } else if Self::is_i440fx_shadow(off) {
+            Some(self.i440fx[(off - 0x58) as usize])
+        } else {
+            None
+        }
     }
     fn config_write(&mut self, off: u8, val: u8) {
-        if Self::is_pam(off) { self.pam[(off - 0x80) as usize] = val; }
+        if Self::is_pam(off) {
+            self.pam[(off - 0x80) as usize] = val;
+        } else if Self::is_i440fx_shadow(off) {
+            self.i440fx[(off - 0x58) as usize] = val;
+        }
     }
     fn vendor_id(&self) -> u16 {
         0x8086
     }
     fn device_id(&self) -> u16 {
-        0x29C0
-    } // qemu q35 (Intel 82G33/Q35) host bridge id
+        if self.as_i440fx { 0x1237 } else { 0x29C0 }
+    } // i440fx (0x1237) for legacy BIOS, else q35 (0x29C0)
     fn class(&self) -> (u8, u8, u8) {
         (0x06, 0x00, 0x00)
     } // bridge / host
@@ -351,6 +421,10 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
     /// Read `len` bytes of config space at `reg` for the function, synthesizing the standard type-0
     /// header (ids, class, header type, BARs) and delegating vendor-specific bytes as zero.
     pub fn read_config(&mut self, bus: u8, dev: u8, func: u8, reg: u8, len: usize) -> u32 {
+        let ret = self.read_config_inner(bus, dev, func, reg, len);
+        ret
+    }
+    fn read_config_inner(&mut self, bus: u8, dev: u8, func: u8, reg: u8, len: usize) -> u32 {
         let slot = match self.find_ref(bus, dev, func) {
             Some(s) => s,
             None => return 0xFFFF_FFFF, // no function: all ones (PCI "absent")
@@ -585,7 +659,13 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
         let addr = port as u64;
         for (si, slot) in self.slots.iter().enumerate() {
             for (bi, bar) in slot.bars.iter().enumerate() {
-                if bar.is_io && bar.size > 0 && addr >= bar.base && addr < bar.base + bar.size {
+                // Skip UNASSIGNED I/O BARs (base == 0). A legacy virtio I/O BAR starts with base 0
+                // until the guest programs it; treating base 0 as a real address makes the BAR claim
+                // every low ISA port 0x00..size — which swallowed port 0x70 (CMOS index), so SeaBIOS's
+                // get_global_cpu_count() read the RTC seconds instead of CMOS[0x5f] and spun forever in
+                // its SMP AP wait. Real PCI I/O BARs are never assigned port 0 (the lowest are near
+                // 0xc000), so base 0 unambiguously means "not yet assigned".
+                if bar.is_io && bar.base != 0 && bar.size > 0 && addr >= bar.base && addr < bar.base + bar.size {
                     return Some((si, bi as u8, addr - bar.base));
                 }
             }

@@ -147,9 +147,18 @@ impl MicroVm {
         let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
         // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
         // first slot reads all-ones).
-        br.add(0, 0, 0, Box::new(pci::HostBridge::new()));
+        br.add(0, 0, 0, Box::new(if fw.is_bios() { pci::HostBridge::with_i440fx() } else { pci::HostBridge::new() }));
         // ICH9 LPC bridge at 0:1f.0: OVMF finds the ACPI PM base here (PMBASE/ACPI_CTRL registers).
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
+        // SeaBIOS treats a host bridge with id 0x1237 as i440fx and expects its ISA/LPC bridge
+        // (PIIX3, class 0x0601) at device 1 function 0. Without a device there its pci_bios_init_bus()
+        // path bails after programming the host-bridge PAM registers and NEVER reaches
+        // pci_probe_devices()/pci_bios_init_device() — so it scans only device 0 and never sees the
+        // AHCI disk ("Booting from Hard Disk... could not read the boot disk"). qemu i440fx always
+        // has PIIX3 at 1.0. Mirror it with an ISA-bridge-compatible function so the scan proceeds.
+        if fw.is_bios() && config.display.is_none() {
+            br.add(0, 1, 0, Box::new(pci::Piix3::new()));
+        }
         if let Some(d) = config.disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
@@ -283,14 +292,53 @@ impl MicroVm {
             &pci_irqs[..],
             config.tpm,
         );
-        // Also leave an RSDP+tables in RAM (harmless; the loader path puts them in OVMF-allocated NVS).
-        let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
-        let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
+        // Also leave an RSDP+tables in RAM. A legacy BIOS (SeaBIOS) finds ACPI by scanning
+        // 0xE0000..0xFFFFF for the "RSD PTR " signature and does NOT run qemu's table-loader, so the
+        // loader payload (relative internal pointers) is unusable to it. For BIOS we must write a
+        // COMPLETE ACPI blob whose XSDT entries are ABSOLUTE addresses — otherwise SeaBIOS reads a
+        // broken XSDT, never sees MCFG, never learns the PCI ECAM window, falls back to the legacy
+        // CF8 config scan that only touches device 0, and never enumerates the AHCI disk (observed:
+        // "Booting from Hard Disk... could not read the boot disk"). OVMF keeps the loader payload.
+        if fw.is_bios() {
+            // SeaBIOS EXECUTES from bios.bin shadowed at 0xE0000..0xFFFFF, and linear 0xE1000 there is
+            // its relocation pointer table. Writing ACPI tables at acpi::TABLES_ADDR (0xE1000)
+            // clobbered that and derailed its PCI probe (it never scanned past device 0). Lay the
+            // tables out high in RAM instead; only the 36-byte RSDP stays at 0xE0000 (the spec scan
+            // window, which is zero-padding in bios.bin) and points its XSDT at the high tables.
+            const BIOS_ACPI_TABLES: u64 = 0x7F00_0000; // 126 MiB, above SeaBIOS code/data, below 2 GiB
+            let complete = acpi::build_with_pci_at(
+                config.vcpus,
+                IOAPIC_GSI_BASE,
+                &mmio_devs,
+                None,
+                Some(0x608),
+                &pci_irqs[..],
+                config.tpm,
+                BIOS_ACPI_TABLES,
+            );
+            let _ = mem.write_slice(&complete.rsdp, GuestAddress(acpi::RSDP_ADDR));
+            let _ = mem.write_slice(&complete.tables, GuestAddress(BIOS_ACPI_TABLES));
+        } else {
+            let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
+            let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
+        }
+        // Dump the whole ACPI region (RSDP + tables) to a file so we can validate the XSDT/MCFG chain
+        // (signatures, lengths, checksums) offline.
+        if fw.is_bios() {
+            if let Ok(mut f) = std::fs::File::create("/tmp/acpi_dump.bin") {
+                use std::io::Write;
+                let mut buf = vec![0u8; 0x3000];
+                let _ = mem.read_slice(&mut buf, GuestAddress(acpi::RSDP_ADDR));
+                let _ = f.write_all(&buf);
+            }
+        }
 
         // fw_cfg: OVMF's boot inputs. e820 is a single contiguous [0..RAM) RAM entry plus the top-of-4GiB
         // firmware flash reserved (see the set_e820 call below for why contiguity is load-bearing).
         let mut fwc = fw_cfg::FwCfg::new();
         fwc.set_ram_size(mem_size); // FW_CFG_RAM_SIZE = total guest RAM
+        // FW_CFG_MAX_CPUS must agree with NB_CPUS or SeaBIOS smp_setup() spins forever.
+        fwc.set_max_cpus(config.vcpus.max(1) as u32);
         // Firmware console selection (FW_CFG_NOGRAPHIC): no display -> serial console on COM1.
         fwc.set_nographic(config.display.is_none());
         // edk2 OvmfPkg reads "etc/sercon-port" (u16 LE I/O port) to add a serial console to ConOut.
@@ -318,6 +366,19 @@ impl MicroVm {
             (0, mem_size, 1),                                      // low RAM: single contiguous entry from 0
             (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // flash reserved (top 4 MiB)
         ]);
+        // For a legacy BIOS ALSO reserve the PCI ECAM/MMCONFIG window and the other MMIO regions in
+        // e820 (type 2 = reserved). SeaBIOS only enables MMCONFIG-based PCI enumeration if the ECAM
+        // window it reads from MCFG is marked reserved in the memory map; without this it ignored
+        // MCFG, fell back to the legacy CF8 scan that stopped after device 0, and never found the
+        // AHCI disk. qemu's e820 has exactly these reserved MMIO ranges on q35.
+        if fw.is_bios() {
+            fwc.set_e820(&[
+                (0, mem_size, 1),
+                (0xE000_0000, 0x1000_0000, 2), // ECAM/MMCONFIG 0xE0000000..0xEFFFFFFF
+                (0xFEC0_0000, 0x0140_0000, 2), // IOAPIC/LAPIC/HPET MMIO 0xFEC00000..0xFFD3FFFF
+                (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2),
+            ]);
+        }
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
         // SMBIOS/DMI tables (OVMF SmbiosPlatformDxe reads etc/smbios/smbios-tables directly). Gives
         // Linux/Windows a populated DMI (otherwise "DMI not present or invalid").
@@ -327,9 +388,43 @@ impl MicroVm {
             smbios::build_anchor(smbios_tables.len()),
         );
         fwc.add_file("etc/smbios/smbios-tables", smbios_tables);
-        fwc.add_file("etc/acpi/tables", lacpi.tables.clone());
-        fwc.add_file("etc/acpi/rsdp", lacpi.rsdp.clone());
-        fwc.add_file("etc/table-loader", lacpi.loader.clone());
+        // A legacy BIOS (SeaBIOS) reads ACPI through fw_cfg "etc/acpi/rsdp"+"etc/acpi/tables" and does
+        // NOT run the table-loader, so give it the COMPLETE blob (absolute XSDT pointers). OVMF wants the
+        // loader payload (relative pointers + table-loader script). Without this, SeaBIOS got an RSDP
+        // whose XSDT pointer is 0 (the loader leaves it for WritePointer), saw no MCFG, never learned the
+        // PCI ECAM window, and its PCI probe stopped after device 0 -> no AHCI -> "could not read the
+        // boot disk".
+        if fw.is_bios() {
+            let complete = acpi::build_with_pci(
+                config.vcpus,
+                IOAPIC_GSI_BASE,
+                &mmio_devs,
+                Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0x00 }),
+                Some(0x608),
+                &pci_irqs[..],
+                config.tpm,
+            );
+            fwc.add_file("etc/acpi/tables", complete.tables);
+            fwc.add_file("etc/acpi/rsdp", complete.rsdp);
+        } else if !fw.is_bios() {
+            fwc.add_file("etc/acpi/tables", lacpi.tables.clone());
+            fwc.add_file("etc/acpi/rsdp", lacpi.rsdp.clone());
+            fwc.add_file("etc/table-loader", lacpi.loader.clone());
+        }
+        // DIAGNOSTIC: SeaBIOS reads "etc/debuglevel" (one byte) and raises its own debug-printf level
+        // accordingly; level 8 dumps every boot step to the isa-debugcon port (0x402), which ehyp
+        // forwards to the serial log. Only enabled via env so production output is unchanged.
+        if let Ok(lvl) = std::env::var("EASY_HYPERVISOR_SEABIOS_DEBUG") {
+            if let Ok(v) = lvl.parse::<u8>() {
+                fwc.add_file("etc/debuglevel", vec![v]);
+            }
+        }
+        // SeaBIOS reads "etc/debugcon" (u16 LE ISO port) to choose its debug console; without it the
+        // debug port variable (0xf8a2a) stays 0 and ALL debug output past the banner is discarded.
+        // Point it at the isa-debugcon port 0x402, which ehyp forwards to the serial log.
+        if std::env::var_os("EASY_HYPERVISOR_SEABIOS_DEBUG").is_some() {
+            fwc.add_file("etc/debugcon", 0x0402u16.to_le_bytes().to_vec());
+        }
         let serial = config
             .serial_log
             .as_ref()
@@ -403,6 +498,7 @@ impl MicroVm {
                 display_fb: pc_display_fb,
                 pci: pci_bridge,
                 fw_cfg: Some(fwc),
+                port92: 0,
                 cmos: cmos::Cmos::new(mem_size, 0),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),
@@ -410,7 +506,11 @@ impl MicroVm {
                 ioapic2: ioapic::IoApic2::new(),
                 hpet: hpet::Hpet::new(),
                 hpet_enabled: true,
-                legacy_pci_config: config.legacy_pci_config,
+                // A legacy BIOS (SeaBIOS) probes PCI via config mechanism #1: it writes 0xCF8 then
+                // READS IT BACK to confirm the mechanism works before scanning devices 1..31. If the
+                // read-back returns all-ones the scan is skipped and only the already-seen device 0 is
+                // used -> no AHCI. Always answer CF8 read-back for a BIOS boot regardless of config.
+                legacy_pci_config: config.legacy_pci_config || fw.is_bios(),
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
@@ -672,6 +772,7 @@ impl MicroVm {
                 display_fb: pc_display_fb,
                 pci: pci_bridge,
                 fw_cfg: None,
+                port92: 0,
                 cmos: cmos::Cmos::new(mem_size, 0),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),
