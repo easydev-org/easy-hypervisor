@@ -160,6 +160,13 @@ pub fn stage_linux_from_vfs(
         core::ptr::write_volatile(bp.add(0x211), 0x81);
     }
 
+    // Robustness fallback: mirror the boot_params page to GPA 0 as well. Some VM-entry paths hand the
+    // decompressor RSI=0 instead of the set boot_params pointer (first-launch guest_esi vs resume
+    // guest_rsi); with a zero page at 0 the header reads ([rsi+0x230]/[rsi+0x260]) then still resolve.
+    for i in 0..4096usize {
+        let v = unsafe { core::ptr::read_volatile(bp.add(i)) };
+        unsafe { core::ptr::write_volatile((base as *mut u8).add(i), v) };
+    }
     // Record device wiring + entry header the server reads.
     unsafe {
         w64(base, 0x1020, virt_mmio_base);

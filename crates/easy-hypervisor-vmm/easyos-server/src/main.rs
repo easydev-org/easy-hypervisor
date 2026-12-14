@@ -493,7 +493,12 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 // "Switch to virtual wire mode"), the virtio IRQ is delivered via the legacy 8259 PIC,
                 // whose vectors are remapped to 0x20+irq. Our cmdline puts virtio-mmio on IRQ 11, so the
                 // vector is 0x20+11 = 0x2B. Fall back to that when the IOAPIC latch is empty.
-                let vec = if ioapic_vec >= 0x20 && ioapic_vec < 0xff { ioapic_vec } else { 0x20 + 11 };
+                // In virtual-wire mode the IOAPIC latch is meaningless (no IOAPIC); any stale value
+                // it holds is a bogus vector (caused 'No irq handler for 0.43'). Always use the legacy
+                // PIC vector for IRQ 11 = 0x20+11 = 0x2B. (When a real IOAPIC is present the latch path
+                // below drives the LAPIC-tick model; this only affects the virtio completion line.)
+                let _ = ioapic_vec;
+                let vec = 0x20 + 11;
                 let (_na, nu) = unsafe { (*blk).indices() };
                 static mut LAST_NU: u16 = 0xFFFF;
                 let is_new = unsafe { let n=LAST_NU; LAST_NU = nu; n != nu };
