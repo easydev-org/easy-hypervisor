@@ -1184,7 +1184,12 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
         0xa3 => (true, 4usize, 0u64, false),
         _ => return false,
     };
-    let ilen = mov_len(b0, b1, is_imm, size) + pfx;
+    // Prefer the hardware VM-exit instruction length (VMCS 0x440C = guest-instruction-length): it is
+    // exact for every addressing form (RIP-relative, SIB, multi-byte), so advance_rip() can never
+    // desync on an instruction the hand-written decoder doesn't cover. Fall back to the decoder only
+    // if hardware reports 0 (e.g. an exit type that doesn't populate it).
+    let hw_len = c.sys.vmread(c.slot, 0x440c);
+    let ilen = if (1..=15).contains(&hw_len) { hw_len } else { mov_len(b0, b1, is_imm, size) + pfx };
     let blk = unsafe { &mut *c.blk };
     if is_write {
         let v = if is_imm {
