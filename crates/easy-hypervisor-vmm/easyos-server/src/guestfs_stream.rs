@@ -304,3 +304,104 @@ pub fn install_mptable(base: *mut u8, ncpus: u8) -> bool {
     }
     true
 }
+
+// ---- PVH ELF guest staging (FreeBSD / NetBSD) ----------------------------------------------------
+// Route-B equivalent of the kernel's PVH staging: read the ELF kernel from the VFS, load each PT_LOAD
+// at its p_paddr, write an hvm_start_info + memory map below 1 MiB, and record the entry / start_info /
+// pvh flag in the region header the server reads (0x1000/0x1008/0x1010/0x1030).
+const PVH_START_INFO: u64 = 0x6000;
+const PVH_MEMMAP: u64 = 0x7000;
+const PVH_MAGIC: u32 = 0x336e_c578;
+
+fn rd32_at(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o],b[o+1],b[o+2],b[o+3]]) }
+fn rd16_at(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o],b[o+1]]) }
+fn rd64_at2(b: &[u8], o: usize) -> u64 {
+    let mut x=0u64; for i in 0..8 { x |= (b[o+i] as u64) << (i*8); } x
+}
+
+/// Stage a PVH ELF kernel (`kpath`) into the guest region at `region_va`; `netbsd` sets the
+/// region+0x1030 flag that keeps the IOAPIC trapped. Returns the 32-bit PVH entry, or None.
+pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, netbsd: bool) -> Option<u64> {
+    let (buf, len) = read_file(kpath)?;
+    let img = buf.as_slice();
+    if len < 64 || &img[0..4] != b"\x7fELF" { return None; }
+    let is64 = img[4] == 2;
+    if !is64 { return None; } // 64-bit ELF only here (FreeBSD/NetBSD amd64)
+    let base = region_va as *mut u8;
+    // Program headers
+    let phoff = rd64_at2(img, 0x20) as usize;
+    let phentsize = rd16_at(img, 0x36) as usize;
+    let phnum = rd16_at(img, 0x38) as usize;
+    let mut entry = rd64_at2(img, 0x18); // fallback: ELF e_entry
+    // PVH requires the 32-bit PHYS32 entry from the Xen note (type 0x12), NOT e_entry. Par[se the
+    // .note.Xen PT_NOTE / section notes for XEN_ELFNOTE_PHYS32_ENTRY and use it.
+    { let shoff = rd64_at2(img, 0x28) as usize; let shentsize = rd16_at(img, 0x3a) as usize; let shnum = rd16_at(img, 0x3c) as usize;
+      for i in 0..shnum {
+        let sh = shoff + i*shentsize; if sh+64>len { break; }
+        let sh_off = rd64_at2(img, sh+24) as usize; let sh_size = rd64_at2(img, sh+32) as usize;
+        if sh_off+sh_size>len { continue; }
+        let mut p = sh_off;
+        while p+12 <= sh_off+sh_size {
+            let namesz = rd32_at(img,p) as usize; let descsz = rd32_at(img,p+4) as usize; let ntype = rd32_at(img,p+8);
+            let name = &img[p+12..(p+12+namesz).min(len)];
+            let desc_off = p+12+((namesz+3)&!3);
+            if name.starts_with(b"Xen") && ntype==0x12 && descsz>=4 && desc_off+4<=len {
+                entry = rd32_at(img, desc_off) as u64;
+            }
+            p = desc_off + ((descsz+3)&!3);
+        }
+      }
+    }
+    for i in 0..phnum {
+        let ph = phoff + i * phentsize;
+        if ph + 56 > len { return None; }
+        let p_type = rd32_at(img, ph);
+        if p_type != 1 { continue; } // PT_LOAD
+        let p_offset = rd64_at2(img, ph + 8) as usize;
+        let p_paddr  = rd64_at2(img, ph + 24);
+        let p_filesz = rd64_at2(img, ph + 32) as usize;
+        let p_memsz  = rd64_at2(img, ph + 40) as usize;
+        if p_filesz > 0 {
+            if p_offset + p_filesz > len { return None; }
+            // SAFETY: p_paddr is a guest-physical address inside the 256 MiB region; copy from img.
+            unsafe {
+                for k in 0..p_filesz {
+                    core::ptr::write_volatile(base.add(p_paddr as usize + k), img[p_offset + k]);
+                }
+                // zero the bss tail
+                for k in p_filesz..p_memsz {
+                    core::ptr::write_volatile(base.add(p_paddr as usize + k), 0);
+                }
+            }
+        }
+    }
+    // hvm_start_info @0x6000 (56 bytes): magic, version, flags, nr_modules, modlist, cmdline, rsdp,
+    // memmap_paddr, memmap_entries.
+    let w32 = |off: u64, v: u32| unsafe { core::ptr::write_volatile(base.add(off as usize) as *mut u32, v) };
+    let w64 = |off: u64, v: u64| unsafe { core::ptr::write_volatile(base.add(off as usize) as *mut u64, v) };
+    w32(PVH_START_INFO + 0, PVH_MAGIC);
+    w32(PVH_START_INFO + 4, 1); // version
+    w32(PVH_START_INFO + 8, 0); // flags
+    w32(PVH_START_INFO + 12, 0); // nr_modules
+    w64(PVH_START_INFO + 16, 0); // modlist_paddr
+    w64(PVH_START_INFO + 24, 0); // cmdline_paddr (empty)
+    w64(PVH_START_INFO + 32, 0); // rsdp_paddr
+    w64(PVH_START_INFO + 40, PVH_MEMMAP); // memmap_paddr
+    w32(PVH_START_INFO + 48, 2); // memmap_entries
+    // memmap: [0,640K) RAM, [1M, 255M) RAM  (24 bytes each)
+    let me = |e: u64, addr: u64, size: u64, ty: u32| unsafe {
+        let p = base.add((PVH_MEMMAP + e*24) as usize);
+        core::ptr::write_volatile(p as *mut u64, addr);
+        core::ptr::write_volatile(p.add(8) as *mut u64, size);
+        core::ptr::write_volatile(p.add(16) as *mut u32, ty);
+        core::ptr::write_volatile(p.add(20) as *mut u32, 0);
+    };
+    me(0, 0, 0x9_FC00, 1);
+    me(1, 0x10_0000, 0x0FF0_0000 - 0x10_0000, 1);
+    // Region header the server reads.
+    w64(0x1000, entry & 0xffff_ffff); // 32-bit PVH entry
+    unsafe { core::ptr::write_volatile(base.add(0x1008), 1u8); } // pvh_mode = 1
+    w64(0x1010, PVH_START_INFO); // RBX = start_info
+    w64(0x1030, if netbsd { 1 } else { 0 }); // netbsd flag
+    Some(entry & 0xffff_ffff)
+}

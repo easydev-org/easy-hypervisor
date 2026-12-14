@@ -1357,11 +1357,20 @@ pub extern "C" fn _start() -> ! {
                     }
                 }
             }
-            // tsc_khz: measured by the host at boot; we don't have it here, use a safe default that
-            // matches the host used for staging (2279000 kHz ~= 2.279 GHz Xeon 8336C).
+            // Guest selection: if /guest/linux.bzImage exists stage Linux; otherwise if a PVH ELF
+            // (/guest/bsd.elf or /guest/netbsd.elf) exists stage that. The netbsd flag chooses whether
+            // the IOAPIC stays trapped.
             if guestfs_stream::stage_linux_from_vfs(rva, VIRT_MMIO_BASE_DEFAULT, sectors, 2279000).is_none() {
-                libeasyrt::console_write(b"[easyemu] route-B: guest image not found, using kernel-staged region\n");
-                libeasyrt::log(0xC832);
+                // Not Linux: try a PVH ELF (FreeBSD first, then NetBSD). Each attempt does its own
+                // read_file which returns None cleanly when the path is absent.
+                if guestfs_stream::stage_pvh_from_vfs(b"/guest/netbsd.elf", rva, true).is_some() {
+                    libeasyrt::console_write(b"[easyemu] route-B: staged NetBSD PVH guest\n");
+                } else if guestfs_stream::stage_pvh_from_vfs(b"/guest/bsd.elf", rva, false).is_some() {
+                    libeasyrt::console_write(b"[easyemu] route-B: staged FreeBSD PVH guest\n");
+                } else {
+                    libeasyrt::console_write(b"[easyemu] route-B: guest image not found, using kernel-staged region\n");
+                    libeasyrt::log(0xC832);
+                }
             }
         }
     }
