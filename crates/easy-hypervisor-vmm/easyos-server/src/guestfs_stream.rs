@@ -395,7 +395,12 @@ pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, netbsd: bool) -> Option<
     // virtio-blk disk shows up as da0; its UFS root partition is da0s1a (ffs).
     // NetBSD: its own MICROVM config documents `-append "root=ld0a console=com rw -z"`. Use console=com
     // (not com0) and give the root disk so it does not prompt.
-    let cs: &[u8] = if netbsd { b"root=ld0a console=com rw -z" } else { b"-h vfs.root.mountfrom=ufs:/dev/da0s1a" };
+    // NetBSD's pvbus parses 'virtio_mmio.device=<size>@<addr>:<irq>' kernel parameters to find the
+    // virtio-mmio transports (no ACPI/PCI in the microvm config). Without it NetBSD never probes the
+    // blk device and loops on a missing root. Base 0xF0000000 matches the staged virtio-mmio.
+    let cs: &[u8] = if netbsd {
+        b"root=ld0a console=com rw -z virtio_mmio.device=512@0xF0000000:11"
+    } else { b"-h vfs.root.mountfrom=ufs:/dev/da0s1a" };
     cmd[..cs.len()].copy_from_slice(cs);
     let cmd_gpa = 0x8_0000u64;
     unsafe { for i in 0..cmd.len() { core::ptr::write_volatile(base.add(cmd_gpa as usize + i), cmd[i]); } }
