@@ -103,6 +103,11 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
     }
     if leaf == 0x8000_0008 && pvh {
         c &= !0xff; // cores-1 -> 0 (single core view)
+        // Report 4-level paging address sizes: physical 52 bits (EAX[7:0]), virtual 48 bits
+        // (EAX[15:8]). Leaking the host's 57-bit virtual width (LA57 host) while we CLEAR the LA57
+        // feature made FreeBSD place its kernel arena at a >48-bit KVA that 4-level page tables
+        // cannot map -> PTE not-present -> page fault in kthread_add.
+        a = (a & !0xffff) | (48u32 << 8) | 52u32;
     }
     if leaf == 0xd {
         a = 0;

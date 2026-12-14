@@ -410,7 +410,13 @@ pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, netbsd: bool) -> Option<
         core::ptr::write_volatile(p.add(20) as *mut u32, 0);
     };
     me(0, 0, 0x9_FC00, 1);
-    me(1, 0x10_0000, 0x0FF0_0000 - 0x10_0000, 1);
+    // Usable RAM ends at 254 MiB (0x0FE0_0000), NOT 255 MiB: the EPT page tables and the
+    // LAPIC/IOAPIC scratch backing pages live in the top of the 256 MiB region at 0x0FE0_0000..
+    // (mmio_pd=0x0FE00000, LAPIC_SCRATCH=0x0FE03000, IOAPIC_SCRATCH=0x0FE05000, PML4_OFF=0x0FF00000).
+    // Advertising them as usable let the guest allocate/overwrite them -> EPT/LAPIC corruption ->
+    // LAPIC ICR (0xFEE00300) traps wrongly -> FreeBSD page fault in kthread_add. qemu's memory map
+    // also stops short of its control structures.
+    me(1, 0x10_0000, 0x0FE0_0000 - 0x10_0000, 1);
     // Region header the server reads.
     w64(0x1000, entry & 0xffff_ffff); // 32-bit PVH entry
     unsafe { core::ptr::write_volatile(base.add(0x1008), 1u8); } // pvh_mode = 1
