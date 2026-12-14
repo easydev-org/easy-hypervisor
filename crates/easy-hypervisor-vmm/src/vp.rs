@@ -117,6 +117,15 @@ where
                 continue;
             }
             Err(HvError::Interrupted) => {
+                // RIP sampling diagnostic: an EINTR wake (reactor kick / signal) interrupted KVM_RUN.
+                // If the guest is spinning in a CPU-bound loop with no I/O exits, this is the only
+                // place we can observe where it is executing. Gated on EHYP_RIP_SAMPLE.
+                if std::env::var_os("EHYP_RIP_SAMPLE").is_some() {
+                    if let Some(d) = vcpu.debug_snapshot() {
+                        eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
+                            d.rip, d.rsp, d.cr3, d.rflags);
+                    }
+                }
                 on_interrupt();
                 continue;
             }
