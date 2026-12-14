@@ -21,6 +21,11 @@ pub(crate) static TSC_DEADLINE_OK: AtomicBool = AtomicBool::new(false);
 /// The guest's current LAPIC-timer vector (from LAPIC reg 0x320), published by the run loop for the
 /// host timer thread to inject. 0 = not yet programmed.
 pub(crate) static BSP_TIMER_VEC: AtomicU8 = AtomicU8::new(0);
+/// Last sampled guest RIP and CR3 (diagnostic; set by the EHYP_RIP_SAMPLE hook in vp.rs). Used to
+/// page-table-walk to physical memory and dump the code a spinning guest is executing.
+pub(crate) static SAMPLE_RIP: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SAMPLE_CR3: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SAMPLE_CS: AtomicU64 = AtomicU64::new(0);
 /// vCPU thread ids for the stall watchdog (diagnostic).
 pub(crate) static AP_TIDS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 /// Set by the BSP just before it first enters the guest (KVM_RUN). AP threads wait for it so they do

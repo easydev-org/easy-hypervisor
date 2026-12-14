@@ -3,6 +3,47 @@
 #![allow(unused_imports)]
 use crate::*;
 
+/// Translate a guest virtual address to guest physical via the x86-64 4-level page tables rooted at
+/// `cr3` (physical base). Returns None if any level is not present. Reads page tables straight from
+/// guest RAM.
+fn virt_to_phys(mem: &vm_memory::GuestMemoryMmap, cr3: u64, va: u64) -> Option<u64> {
+    let cr3_base = cr3 & 0x000f_ffff_ffff_f000;
+    let pml4e = read8(mem, cr3_base + (((va >> 39) & 0x1ff) * 8))?;
+    if pml4e & 1 == 0 {
+        return None;
+    }
+    let pdpt = pml4e & 0x000f_ffff_ffff_f000;
+    let pdpte = read8(mem, pdpt + (((va >> 30) & 0x1ff) * 8))?;
+    if pdpte & 1 == 0 {
+        return None;
+    }
+    if pdpte & 0x80 != 0 {
+        // 1 GiB page
+        return Some((pdpte & 0x000f_ffff_c000_0000) | (va & 0x3fff_ffff));
+    }
+    let pd = pdpte & 0x000f_ffff_ffff_f000;
+    let pde = read8(mem, pd + (((va >> 21) & 0x1ff) * 8))?;
+    if pde & 1 == 0 {
+        return None;
+    }
+    if pde & 0x80 != 0 {
+        // 2 MiB page
+        return Some((pde & 0x000f_ffff_ffe0_0000) | (va & 0x1f_ffff));
+    }
+    let pt = pde & 0x000f_ffff_ffff_f000;
+    let pte = read8(mem, pt + (((va >> 12) & 0x1ff) * 8))?;
+    if pte & 1 == 0 {
+        return None;
+    }
+    Some((pte & 0x000f_ffff_ffff_f000) | (va & 0xfff))
+}
+
+fn read8(mem: &vm_memory::GuestMemoryMmap, addr: u64) -> Option<u64> {
+    let mut b = [0u8; 8];
+    mem.read_slice(&mut b, vm_memory::GuestAddress(addr)).ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
 /// Read 4 bytes of guest physical memory (best-effort; None on error).
 fn read4(mem: &vm_memory::GuestMemoryMmap, addr: u64) -> Option<[u8; 4]> {
     let mut b = [0u8; 4];
@@ -22,6 +63,36 @@ impl MicroVm {
         BSP_ENTERED_GUEST.store(false, std::sync::atomic::Ordering::SeqCst);
         {
             use std::os::unix::io::AsRawFd;
+        }
+        if std::env::var_os("EHYP_DUMP_RIP").is_some() {
+            let mem = self.memory.clone();
+            std::thread::spawn(move || {
+                // Wait for the guest to reach its steady spin, then sample & dump code around RIP.
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                for round in 0..20 {
+                    let rip = crate::control::SAMPLE_RIP.load(std::sync::atomic::Ordering::Relaxed);
+                    let cr3 = crate::control::SAMPLE_CR3.load(std::sync::atomic::Ordering::Relaxed);
+                    if rip != 0 {
+                        if let Some(pa) = virt_to_phys(&mem, cr3, rip) {
+                            let base = pa & !0x3f;
+                            let mut buf = vec![0u8; 256];
+                            let _ = mem.read_slice(&mut buf, vm_memory::GuestAddress(base));
+                            let path = format!("/tmp/ehyp_rip_{}.bin", round);
+                            let mut out = format!("rip={:#x} cr3={:#x} phys={:#x} base={:#x}\n", rip, cr3, pa, base);
+                            for (i, chunk) in buf.chunks(16).enumerate() {
+                                out.push_str(&format!("{:016x}: ", base + (i * 16) as u64));
+                                for b in chunk { out.push_str(&format!("{:02x} ", b)); }
+                                out.push('\n');
+                            }
+                            let _ = std::fs::write(&path, out);
+                            eprintln!("DUMP_RIP round={} rip={:#x} pa={:#x} -> {}", round, rip, pa, path);
+                        } else {
+                            eprintln!("DUMP_RIP round={} rip={:#x} cr3={:#x} NOT-MAPPED", round, rip, cr3);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                }
+            });
         }
         let mut vcpu = self.vm.create_vcpu(0)?;
         // Match qemu: pin the TSC frequency to the host's so the guest's TSC-deadline timer arms

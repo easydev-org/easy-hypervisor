@@ -158,6 +158,13 @@ pub(crate) fn apply_cpu_model_n(
                 if std::env::var_os("EASY_HYPERVISOR_NO_AVX2").is_some() {
                     model_ecx &= !((1 << 28) | (1 << 12) | (1 << 29) | (1 << 26) | (1 << 27));
                 }
+                // Optional: hide x2APIC (ECX bit 21) so the guest stays on xAPIC (MMIO LAPIC). Some
+                // OSes (Haiku) drive the LAPIC timer through x2APIC MSRs (0x832 LVTT) and spin if the
+                // timer interrupt does not arrive; forcing xAPIC uses the MMIO LVT path KVM services in
+                // kernel. Gated by EASY_HYPERVISOR_NO_X2APIC_CPUID.
+                if std::env::var_os("EASY_HYPERVISOR_NO_X2APIC_CPUID").is_some() {
+                    model_ecx &= !(1 << 21);
+                }
                 e.ecx = (e.ecx & model_ecx) | (1 << 31) /* hypervisor present */;
                 if tsc_deadline {
                     e.ecx |= 1 << 24;

@@ -122,6 +122,8 @@ where
                 // place we can observe where it is executing. Gated on EHYP_RIP_SAMPLE.
                 if std::env::var_os("EHYP_RIP_SAMPLE").is_some() {
                     if let Some(d) = vcpu.debug_snapshot() {
+                        crate::control::SAMPLE_RIP.store(d.rip, std::sync::atomic::Ordering::Relaxed);
+                        crate::control::SAMPLE_CR3.store(d.cr3, std::sync::atomic::Ordering::Relaxed);
                         eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
                             d.rip, d.rsp, d.cr3, d.rflags);
                     }
