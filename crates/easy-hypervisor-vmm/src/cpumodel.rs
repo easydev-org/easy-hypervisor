@@ -162,6 +162,13 @@ pub(crate) fn apply_cpu_model_n(
                 if tsc_deadline {
                     e.ecx |= 1 << 24;
                 }
+                // Nested virtualization: expose VMX (CPUID.1:ECX bit 5) to the guest when the host
+                // advertises it and EASY_HYPERVISOR_EXPOSE_VMX is set. The Skylake model masks VMX off
+                // (hardened against host leak), which prevents an in-guest VMM (easyos-server) from
+                // creating vCPUs. Opt-in so ordinary guests keep the hardened mask.
+                if std::env::var_os("EASY_HYPERVISOR_EXPOSE_VMX").is_some() {
+                    e.ecx |= 1 << 5; // VMX: allow an in-guest VMM (easyos-server) when opted in
+                }
                 // EDX: Skylake-Client set, AND'd with KVM's.
                 e.edx &= 0x078b_fbff;
             }
