@@ -557,9 +557,19 @@ impl Devices {
             }
             HvExit::Io(IoAccess::MmioRead { addr, data }) => {
                 // = PCI ECAM window (MCFG): addr encodes bus/dev/fn/reg ==================
-                if addr >= ctx.ecam_base && addr < ctx.ecam_base + PCI_ECAM_SIZE {
+                // Accept the advertised ECAM base AND the q35-standard MMCONFIG base 0xB0000000:
+                // Redox's pcid uses 0xB0000000 hardcoded (q35 default) instead of reading our MCFG, so
+                // without this its scan reads empty MMIO, finds zero devices and never binds ahcid.
+                const ECAM_Q35: u64 = 0xB000_0000;
+                let ecam_off = if addr >= ctx.ecam_base && addr < ctx.ecam_base + PCI_ECAM_SIZE {
+                    Some(addr - ctx.ecam_base)
+                } else if addr >= ECAM_Q35 && addr < ECAM_Q35 + PCI_ECAM_SIZE {
+                    Some(addr - ECAM_Q35)
+                } else {
+                    None
+                };
+                if let Some(o) = ecam_off {
                     if let Some(br) = self.pci.as_mut() {
-                        let o = addr - ctx.ecam_base;
                         let bus = ((o >> 20) & 0xff) as u8;
                         let dev = ((o >> 15) & 0x1f) as u8;
                         let func = ((o >> 12) & 0x7) as u8;
@@ -651,9 +661,16 @@ impl Devices {
             }
             HvExit::Io(IoAccess::MmioWrite { addr, data }) => {
                 // = PCI ECAM window write =============================================
-                if addr >= ctx.ecam_base && addr < ctx.ecam_base + PCI_ECAM_SIZE {
+                const ECAM_Q35: u64 = 0xB000_0000;
+                let ecam_off = if addr >= ctx.ecam_base && addr < ctx.ecam_base + PCI_ECAM_SIZE {
+                    Some(addr - ctx.ecam_base)
+                } else if addr >= ECAM_Q35 && addr < ECAM_Q35 + PCI_ECAM_SIZE {
+                    Some(addr - ECAM_Q35)
+                } else {
+                    None
+                };
+                if let Some(o) = ecam_off {
                     if let Some(br) = self.pci.as_mut() {
-                        let o = addr - ctx.ecam_base;
                         let bus = ((o >> 20) & 0xff) as u8;
                         let dev = ((o >> 15) & 0x1f) as u8;
                         let func = ((o >> 12) & 0x7) as u8;

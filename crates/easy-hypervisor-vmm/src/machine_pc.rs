@@ -319,11 +319,21 @@ impl MicroVm {
             // tables out high in RAM instead; only the 36-byte RSDP stays at 0xE0000 (the spec scan
             // window, which is zero-padding in bios.bin) and points its XSDT at the high tables.
             const BIOS_ACPI_TABLES: u64 = 0x7F00_0000; // 126 MiB, above SeaBIOS code/data, below 2 GiB
+            // Provide the ECAM window so a legacy-BIOS boot's ACPI ALSO carries an MCFG table. Without
+            // it, a guest that enumerates PCI via ACPI MCFG (Redox's pcid: "ACPI for enumerating the
+            // host bridges. MCFG only describes the first host bridge") finds no MCFG, gets no ECAM
+            // base, enumerates ZERO PCI devices, and so its ahcid driver never binds the AHCI disk —
+            // which is exactly why Redox logged only the pcid header row then no devices, and its
+            // redoxfs root mount failed. The UEFI path already passed Some(Ecam); the BIOS path did
+            // not. Same window the UEFI path and SeaBIOS's own MMCONFIG use.
             let complete = acpi::build_with_pci_at(
                 config.vcpus,
                 IOAPIC_GSI_BASE,
                 &mmio_devs,
-                None,
+                Some(acpi::Ecam {
+                    base: PC_ECAM_ADDR,
+                    bus_end: 0xff,
+                }),
                 Some(0x608),
                 &pci_irqs[..],
                 config.tpm,
