@@ -384,7 +384,13 @@ pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, netbsd: bool) -> Option<
     w32(PVH_START_INFO + 8, 0); // flags
     w32(PVH_START_INFO + 12, 0); // nr_modules
     w64(PVH_START_INFO + 16, 0); // modlist_paddr
-    w64(PVH_START_INFO + 24, 0); // cmdline_paddr (empty)
+    // PVH cmdline (NetBSD/FreeBSD read it): force serial console and single-user-ish boot.
+    let mut cmd = [0u8; 64];
+    let cs: &[u8] = if netbsd { b"console=com0" } else { b"-h" };
+    cmd[..cs.len()].copy_from_slice(cs);
+    let cmd_gpa = 0x8_0000u64;
+    unsafe { for i in 0..cmd.len() { core::ptr::write_volatile(base.add(cmd_gpa as usize + i), cmd[i]); } }
+    w64(PVH_START_INFO + 24, cmd_gpa); // cmdline_paddr
     w64(PVH_START_INFO + 32, 0); // rsdp_paddr
     w64(PVH_START_INFO + 40, PVH_MEMMAP); // memmap_paddr
     w32(PVH_START_INFO + 48, 2); // memmap_entries
