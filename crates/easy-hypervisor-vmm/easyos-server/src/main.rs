@@ -440,6 +440,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let lb = region_va + EptScratch::LAPIC;
             let rd = |o: u64| -> u32 { unsafe { core::ptr::read_volatile((lb + o) as *const u32) } };
             let wr = |o: u64, v: u32| unsafe { core::ptr::write_volatile((lb + o) as *mut u32, v) };
+            { static mut SEEDED: bool = false; unsafe { if !SEEDED {
+                // Seed LAPIC ID (0x20) and version (0x30) so a guest that probes the local APIC
+                // (FreeBSD's lapic(4)) sees a valid ID/version instead of 0 (which makes it reject
+                // the LAPIC and fall back to a nonexistent timer). version 0x14 = xAPIC, 6 LVT entries.
+                wr(0x20, 0u32 << 24); // APIC ID 0 (BSP), in bits 31:24
+                wr(0x30, 0x0005_0014u32); // version 0x14, max LVT 5 => 6 LVT entries
+                SEEDED = true;
+            } } }
             let init = rd(0x380);
             let lvt = rd(0x320);
             let periodic = (lvt & (1u32 << 17)) != 0;

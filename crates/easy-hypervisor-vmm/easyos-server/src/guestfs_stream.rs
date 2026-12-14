@@ -328,6 +328,9 @@ pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, netbsd: bool) -> Option<
     let is64 = img[4] == 2;
     if !is64 { return None; } // 64-bit ELF only here (FreeBSD/NetBSD amd64)
     let base = region_va as *mut u8;
+    // Install an MP table so the guest discovers the LAPIC/IOAPIC (matching what qemu's microvm
+    // provides). Without it FreeBSD falls to a no-controller path and panics "No usable event timer".
+    install_mptable(base, 1);
     // Program headers
     let phoff = rd64_at2(img, 0x20) as usize;
     let phentsize = rd16_at(img, 0x36) as usize;
