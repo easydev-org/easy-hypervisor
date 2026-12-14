@@ -328,8 +328,10 @@ impl<B: NetBackend> VirtioNetCore<B> {
     /// Guest MMIO write. On QUEUE_NOTIFY, drains the indicated queue (tx when queue_sel==1, else rx).
     pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
         match virtio_mmio::write(&mut self.tp, &mut self.queues, 2, offset, data) {
-            WriteOutcome::Notify(_) => {
-                match self.tp.queue_sel {
+            WriteOutcome::Notify(q) => {
+                // QUEUE_NOTIFY carries the notified queue index as its VALUE (q); dispatch on that,
+                // not on queue_sel (which is whatever the driver last selected).
+                match q {
                     1 => self.process_tx(mem),
                     _ => self.process_rx(mem),
                 }
@@ -450,7 +452,9 @@ impl<B: NetBackend> DevInfo for VirtioNetCore<B> {
             // MAC | STATUS | MRG_RXBUF (bit 15). The minimal modern virtio-net feature set that Linux's
             // virtio_net accepts (it does not require indirect descriptors; requiring MRG_RXBUF lets the
             // driver fill multi-frame RX buffers). VERSION_1 is in word 1.
-            0 => (1 << NET_F_MAC) | (1 << NET_F_STATUS) | (1 << 15), // |MRG_RXBUF
+            0 => (1 << NET_F_MAC) | (1 << NET_F_STATUS) | (1 << 15) // MRG_RXBUF
+                | (1 << 0) | (1 << 1)   // CSUM | GUEST_CSUM
+                | (1 << 11) | (1 << 12) | (1 << 13), // HOST_TSO4|HOST_TSO6|HOST_ECN
             1 => 1, // VIRTIO_F_VERSION_1
             _ => 0,
         }
@@ -568,27 +572,93 @@ mod tests {
     }
 
     #[test]
-    fn tx_queue_frame_reaches_backend() {
-        // Build a minimal 3-desc TX chain (header, frame body, status) in guest memory and verify
-        // process_tx reads the body and the loopback answers an ARP for the gateway.
-        let mut mem = VecMem(vec![0u8; 0x8000]);
+    fn end_to_end_tx_arp_loopback_to_rx_ring() {
+        // FULL datapath through the shared core: program both virtqueues via MMIO writes, post a
+        // 3-descriptor TX chain carrying an ARP request for the gateway, notify TX, and verify the
+        // loopback's ARP reply is delivered into a guest RX buffer — exactly what a real driver does.
+        let mem = VecMem(vec![0u8; 0x20000]);
         let mut d = VirtioNetCore::new(LoopbackBackend::new(DEFAULT_MAC), DEFAULT_MAC);
-        // We only unit-test the backend seam here; the ring walk is covered by the shared ring tests.
-        // Directly verify backend TX->RX through the trait object semantics.
-        let mut frame = vec![0u8; 42];
-        frame[6..12].copy_from_slice(&DEFAULT_MAC);
-        frame[12] = 0x08;
-        frame[13] = 0x06;
-        frame[14..16].copy_from_slice(&1u16.to_be_bytes());
-        frame[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
-        frame[18] = 6;
-        frame[19] = 4;
-        frame[20..22].copy_from_slice(&1u16.to_be_bytes()); // ARP request
-        frame[22..28].copy_from_slice(&DEFAULT_MAC);
-        frame[28..32].copy_from_slice(&NET_GUEST_IP);
-        frame[38..42].copy_from_slice(&NET_GATEWAY_IP);
-        d.backend().transmit(&frame);
-        assert_eq!(d.backend().poll_rx(4).len(), 1);
-        let _ = &mut mem;
+        // mmio register offsets (virtio-mmio modern)
+        const STATUS: u64 = 0x070;
+        const DRIVER_FEATURES: u64 = 0x020;
+        const DRIVER_FEATURES_SEL: u64 = 0x024;
+        const QUEUE_SEL: u64 = 0x030;
+        const QUEUE_NUM: u64 = 0x038;
+        const QUEUE_READY: u64 = 0x044;
+        const QUEUE_NOTIFY: u64 = 0x050;
+        const QD: u64 = 0x080;
+        const QA: u64 = 0x090;
+        const QU: u64 = 0x0a0;
+        let w = |d: &mut VirtioNetCore<LoopbackBackend>, off: u64, v: u32| {
+            d.write(off, &v.to_le_bytes(), &mem);
+        };
+        // Layout.
+        let tx_desc=0x1000u64; let tx_avail=0x2000u64; let tx_used=0x2400u64;
+        let rx_desc=0x3000u64; let rx_avail=0x4000u64; let rx_used=0x4400u64;
+        let tx_hdr=0x6000u64; let tx_body=0x6100u64;
+        let rx_buf=0x7000u64;
+        // Driver init: ACK|DRIVER, negotiate features, FEATURES_OK, DRIVER_OK.
+        w(&mut d, STATUS, 1); w(&mut d, STATUS, 3);
+        w(&mut d, DRIVER_FEATURES_SEL, 0); w(&mut d, DRIVER_FEATURES, 0xffff_ffff);
+        w(&mut d, DRIVER_FEATURES_SEL, 1); w(&mut d, DRIVER_FEATURES, 1);
+        w(&mut d, STATUS, 0xb);
+        // ---- TX queue (index 1): desc 0 = net hdr (12B), desc 1 = frame, desc 2 = status ----
+        let arp = {
+            let mut f = vec![0u8; 42];
+            f[6..12].copy_from_slice(&DEFAULT_MAC);
+            f[12]=0x08; f[13]=0x06;
+            f[14..16].copy_from_slice(&1u16.to_be_bytes());
+            f[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+            f[18]=6; f[19]=4; f[20..22].copy_from_slice(&1u16.to_be_bytes());
+            f[22..28].copy_from_slice(&DEFAULT_MAC);
+            f[28..32].copy_from_slice(&NET_GUEST_IP);
+            f[38..42].copy_from_slice(&NET_GATEWAY_IP);
+            f
+        };
+        mem.write_bytes(tx_hdr, &[0u8;12]).unwrap();
+        mem.write_bytes(tx_body, &arp).unwrap();
+        mem.write_bytes(0x6200, &[0xffu8]).unwrap(); // status byte
+        let mut dd = [0u8;16];
+        dd[0..8].copy_from_slice(&tx_hdr.to_le_bytes()); dd[8..12].copy_from_slice(&12u32.to_le_bytes());
+        dd[12..14].copy_from_slice(&1u16.to_le_bytes()); dd[14..16].copy_from_slice(&1u16.to_le_bytes());
+        mem.write_bytes(tx_desc, &dd).unwrap();
+        let mut dd=dd; dd[0..8].copy_from_slice(&tx_body.to_le_bytes()); dd[8..12].copy_from_slice(&42u32.to_le_bytes());
+        dd[12..14].copy_from_slice(&1u16.to_le_bytes()); dd[14..16].copy_from_slice(&2u16.to_le_bytes());
+        mem.write_bytes(tx_desc+16, &dd).unwrap();
+        let mut dd=dd; dd[0..8].copy_from_slice(&0x6200u64.to_le_bytes()); dd[8..12].copy_from_slice(&1u32.to_le_bytes());
+        dd[12..14].copy_from_slice(&2u16.to_le_bytes()); dd[14..16].copy_from_slice(&0u16.to_le_bytes());
+        mem.write_bytes(tx_desc+32, &dd).unwrap();
+        mem.write_bytes(tx_avail, &0u16.to_le_bytes()).unwrap();
+        mem.write_bytes(tx_avail+2, &1u16.to_le_bytes()).unwrap();
+        mem.write_bytes(tx_avail+4, &0u16.to_le_bytes()).unwrap();
+        mem.write_bytes(tx_used, &0u16.to_le_bytes()).unwrap();
+        mem.write_bytes(tx_used+2, &0u16.to_le_bytes()).unwrap();
+        w(&mut d, QUEUE_SEL, 1); w(&mut d, QUEUE_NUM, 16);
+        w(&mut d, QD, tx_desc as u32); w(&mut d, QA, tx_avail as u32); w(&mut d, QU, tx_used as u32);
+        w(&mut d, QUEUE_READY, 1);
+        // ---- RX queue (index 0): one writable buffer ----
+        let mut dd=[0u8;16];
+        dd[0..8].copy_from_slice(&rx_buf.to_le_bytes()); dd[8..12].copy_from_slice(&2048u32.to_le_bytes());
+        dd[12..14].copy_from_slice(&2u16.to_le_bytes()); dd[14..16].copy_from_slice(&0u16.to_le_bytes());
+        mem.write_bytes(rx_desc, &dd).unwrap();
+        mem.write_bytes(rx_avail, &0u16.to_le_bytes()).unwrap();
+        mem.write_bytes(rx_avail+2, &1u16.to_le_bytes()).unwrap();
+        mem.write_bytes(rx_avail+4, &0u16.to_le_bytes()).unwrap();
+        mem.write_bytes(rx_used, &0u16.to_le_bytes()).unwrap();
+        mem.write_bytes(rx_used+2, &0u16.to_le_bytes()).unwrap();
+        w(&mut d, QUEUE_SEL, 0); w(&mut d, QUEUE_NUM, 16);
+        w(&mut d, QD, rx_desc as u32); w(&mut d, QA, rx_avail as u32); w(&mut d, QU, rx_used as u32);
+        w(&mut d, QUEUE_READY, 1);
+        w(&mut d, STATUS, 0xf); // DRIVER_OK
+        // Notify TX: the core drains TX -> backend (loopback ARP reply) -> delivers to RX ring.
+        w(&mut d, QUEUE_NOTIFY, 1);
+        // Verify: TX used.idx advanced, and an ARP reply frame is in rx_buf after the 12-byte hdr.
+        let tx_used_idx = { let mut _b=[0u8;2]; mem.read_bytes(tx_used + 2, &mut _b).unwrap(); u16::from_le_bytes(_b) };
+        assert!(tx_used_idx >= 1, "TX request consumed (used.idx={tx_used_idx})");
+        let rx_used_idx = { let mut _b=[0u8;2]; mem.read_bytes(rx_used + 2, &mut _b).unwrap(); u16::from_le_bytes(_b) };
+        assert!(rx_used_idx >= 1, "RX buffer filled (used.idx={rx_used_idx})");
+        let mut op = [0u8; 2];
+        mem.read_bytes(rx_buf + 12 + 20, &mut op).unwrap(); // hdr(12) + eth/arp offset 20 = opcode
+        assert_eq!(u16::from_be_bytes(op), 2, "delivered frame is an ARP reply");
     }
 }
