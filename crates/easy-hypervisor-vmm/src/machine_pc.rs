@@ -105,6 +105,25 @@ impl MicroVm {
                 Ok(()) => tracing::info!(at = format!("{:#x}", dst_off), len = src.len(), "BIOS low shadow written"),
                 Err(e) => tracing::warn!("BIOS low shadow failed: {e}"),
             }
+            // VGA OPTION ROM: SeaBIOS scans 0xC0000..0xF0000 for option ROMs (55 AA + size) and, finding
+            // a VGA BIOS, initialises text mode and prints its boot UI. ehyp otherwise has no ROM there,
+            // so SeaBIOS booted with a blank screen. Place vgabios at 0xC0000 (stdvga matches our
+            // Bochs-VBE console). Overridable via EASY_HYPERVISOR_VGABIOS for a different VGA model.
+            let vga_rom = std::env::var("EASY_HYPERVISOR_VGABIOS")
+                .unwrap_or_else(|_| "/usr/share/seabios/vgabios-stdvga.bin".to_string());
+            if let Ok(rom) = std::fs::read(&vga_rom) {
+                if rom.len() >= 4 && rom[0] == 0x55 && rom[1] == 0xAA {
+                    // ROM images live in 2 KiB-aligned option-ROM space starting at 0xC0000.
+                    match mem.write_slice(&rom, GuestAddress(0xC0000)) {
+                        Ok(()) => tracing::info!(path = %vga_rom, len = rom.len(), "VGA option ROM loaded at 0xc0000"),
+                        Err(e) => tracing::warn!("VGA option ROM load failed: {e}"),
+                    }
+                } else {
+                    tracing::warn!(path = %vga_rom, "vgabios missing 0x55AA signature; not loaded");
+                }
+            } else {
+                tracing::warn!(path = %vga_rom, "vgabios not found; SeaBIOS will have no text console");
+            }
         }
         let fw_region = kvm_bindings::kvm_userspace_memory_region {
             slot: 1,
