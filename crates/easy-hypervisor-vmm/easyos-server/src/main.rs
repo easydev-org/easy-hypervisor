@@ -243,6 +243,7 @@ impl ExitCtx for XCtx<'_> {
 
 mod memview;
 use memview::RegionMem;
+mod guestfs_stream;
 
 /// Compute x86 instruction length for the MOV forms above (best effort; virtio-mmio uses absolute/
 /// RIP-relative 32/64-bit forms). `b1` is the ModRM byte.
@@ -458,7 +459,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 // guest actually programs so virtio completions can be injected on it. Without GSI24
                 // here, NetBSD's dkwedge_discover read never sees its completion -> config_pending
                 // stays non-zero -> 'waiting for devices: ld0' forever.
-                if (sel == 0x10 + 2*5 || sel == 0x10 + 2*10 || sel == 0x10 + 2*24) {
+                if (sel == 0x10 + 2*5 || sel == 0x10 + 2*10 || sel == 0x10 + 2*24 || sel == 0x10 + 2*11) {
                     let vec = (win & 0xff) as u32;
                     if vec >= 0x20 && vec < 0xff {
                         const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
@@ -487,7 +488,12 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 // interrupt into a guest that was mid-sequence, stampeding it into a bogus RIP
                 // (FreeBSD jumped to a DMAP address and never progressed). Debounce on used.idx.
                 const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
-                let vec = unsafe { core::ptr::read_volatile((region_va + VEC10_SCRATCH) as *const u32) } as u64;
+                let ioapic_vec = unsafe { core::ptr::read_volatile((region_va + VEC10_SCRATCH) as *const u32) } as u64;
+                // In virtual-wire mode (no ACPI MADT / no IOAPIC — the microvm guest Linux reports
+                // "Switch to virtual wire mode"), the virtio IRQ is delivered via the legacy 8259 PIC,
+                // whose vectors are remapped to 0x20+irq. Our cmdline puts virtio-mmio on IRQ 11, so the
+                // vector is 0x20+11 = 0x2B. Fall back to that when the IOAPIC latch is empty.
+                let vec = if ioapic_vec >= 0x20 && ioapic_vec < 0xff { ioapic_vec } else { 0x20 + 11 };
                 let (_na, nu) = unsafe { (*blk).indices() };
                 static mut LAST_NU: u16 = 0xFFFF;
                 let is_new = unsafe { let n=LAST_NU; LAST_NU = nu; n != nu };
@@ -1112,7 +1118,7 @@ fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
                 // Recording any unmasked vector lets the completion be injected on both.
                 // GSI 10 = Linux (DSDT ExtendedInterrupt irq=10); GSI 5 = NetBSD (QEMU-microvm cmdline
                 // virtio_mmio.device=...:5). Capture whichever the guest wires the virtio IRQ to.
-                if gsi == 10 || gsi == 5 || gsi == 24 {
+                if gsi == 10 || gsi == 5 || gsi == 24 || gsi == 11 {
                     // Keep the most recent non-zero, unmasked vector (ignore later mask/0 writes that
                     // would otherwise disable our injection). Linux programmed GSI10 -> 0x20.
                     let mask = (val & 0x1_0000) != 0;
@@ -1241,8 +1247,11 @@ pub extern "C" fn _start() -> ! {
     // built one (guards against the intermittent 'can't find crate core' leaving a stale binary).
     libeasyrt::log(0xE1AAu64 | ((0xBEEFu64) << 16));
     libeasyrt::log(LOG_UP);
+    libeasyrt::console_write(b"[easyemu] up, building hv\n");
 
     let hv = EasyosHv::with_factory(|| Box::new(easy_hypervisor_vmm::hv_easyos::RealSys));
+    libeasyrt::console_write(b"[easyemu] hv built\n");
+    libeasyrt::console_write(b"[easyemu] find_region/create_vm\n");
     let vm = match libeasyrt::find_region() {
         Some(slot) => hv.adopt_region(slot as u64),
         None => hv.create_vm(256 * 1024 * 1024),
@@ -1263,6 +1272,32 @@ pub extern "C" fn _start() -> ! {
 
     let (rva, rpa, _pg) = vcpu.region();
     let region_len = 256u64 * 1024 * 1024;
+    // Route-B self-loading: if init granted us the VFS shared page (we were started as a declared
+    // service from the easyfs rootfs), fetch the guest kernel + disk from /guest/ and stage them
+    // ourselves — the kernel staged nothing. Otherwise fall back to the kernel-staged region.
+    if libeasyrt::find_cap_nth(libeasyrt::CAP_SHAREDPAGE, 0).is_some() {
+        {
+            libeasyrt::console_write(b"[easyemu] route-B: self-loading guest from VFS\n");
+            libeasyrt::log(0xC830);
+            // Disk first (so we know the sector count to record for virtio-blk).
+            let mut sectors = unsafe { core::ptr::read_volatile((rva + 0x1028) as *const u64) };
+            if let Some(dslot) = libeasyrt::find_cap_nth(libeasyrt::CAP_REGION, 1) {
+                if let Some(dva) = libeasyrt::region_map(dslot) {
+                    let dcap = (region_len) as usize; // safety cap
+                    if let Some(dl) = guestfs_stream::load_disk_from_vfs(dva as u64, dcap) {
+                        sectors = (dl / 512) as u64;
+                        libeasyrt::log(0xC831u64 | ((((dl / 512) as u64) & 0xffff) << 16));
+                    }
+                }
+            }
+            // tsc_khz: measured by the host at boot; we don't have it here, use a safe default that
+            // matches the host used for staging (2279000 kHz ~= 2.279 GHz Xeon 8336C).
+            if guestfs_stream::stage_linux_from_vfs(rva, VIRT_MMIO_BASE_DEFAULT, sectors, 2279000).is_none() {
+                libeasyrt::console_write(b"[easyemu] route-B: guest image not found, using kernel-staged region\n");
+                libeasyrt::log(0xC832);
+            }
+        }
+    }
     let pvh_mode = unsafe { core::ptr::read_volatile((rva + 0x1008) as *const u8) } == 1;
     let elf_entry = unsafe { core::ptr::read_volatile((rva + 0x1000) as *const u64) };
     { let p4 = unsafe { core::ptr::read_volatile((rva + 0x4000) as *const u64) }; let p5 = unsafe { core::ptr::read_volatile((rva + 0x5000) as *const u64) }; let p6 = unsafe { core::ptr::read_volatile((rva + 0x6000) as *const u64) };
