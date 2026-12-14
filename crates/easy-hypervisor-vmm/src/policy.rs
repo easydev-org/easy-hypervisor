@@ -55,7 +55,10 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         // 'Spurious LAPIC timer interrupt'. With TSC-deadline advertised, calibrate returns 0 and the
         // handler (lapic_next_deadline) is registered. We then emulate MSR 0x6E0 (see server).
         if pvh {
-            b = (b & 0x0000_ffff) | (1 << 16); // logical processor count -> 1 for the fast path
+            // Report APIC ID 0 (EBX[31:24]) to match the MADT Local APIC entry (apic_id 0) and the
+            // seeded LAPIC ID. Leaking the host APIC ID made FreeBSD's madt parser panic
+            // "CPU with APIC ID <host> is not enabled".
+            b = (b & 0x00ff_ffff) | (1 << 16); // logical=1 (bits23:16), apic_id=0 (bits31:24)
         }
     }
     if leaf == 7 && sub == 0 {

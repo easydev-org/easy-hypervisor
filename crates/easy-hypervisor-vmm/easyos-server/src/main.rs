@@ -446,6 +446,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 // the LAPIC and fall back to a nonexistent timer). version 0x14 = xAPIC, 6 LVT entries.
                 wr(0x20, 0u32 << 24); // APIC ID 0 (BSP), in bits 31:24
                 wr(0x30, 0x0005_0014u32); // version 0x14, max LVT 5 => 6 LVT entries
+                wr(0xF0, 0x0000_01FFu32); // SVR: APIC software-enable (bit8) + spurious vector 0xFF
                 SEEDED = true;
             } } }
             let init = rd(0x380);

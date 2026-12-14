@@ -394,7 +394,7 @@ pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, netbsd: bool) -> Option<
     let cmd_gpa = 0x8_0000u64;
     unsafe { for i in 0..cmd.len() { core::ptr::write_volatile(base.add(cmd_gpa as usize + i), cmd[i]); } }
     w64(PVH_START_INFO + 24, cmd_gpa); // cmdline_paddr
-    w64(PVH_START_INFO + 32, 0); // rsdp_paddr
+    w64(PVH_START_INFO + 32, 0); // rsdp_paddr (no ACPI; MP table used)
     w64(PVH_START_INFO + 40, PVH_MEMMAP); // memmap_paddr
     w32(PVH_START_INFO + 48, 2); // memmap_entries
     // memmap: [0,640K) RAM, [1M, 255M) RAM  (24 bytes each)
