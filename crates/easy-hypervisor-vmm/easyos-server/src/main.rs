@@ -253,9 +253,17 @@ fn mov_len(op: u8, modrm: u8, is_imm: bool, size: usize) -> u64 {
     let rm = modrm & 7;
     if md != 3 && rm == 4 { len += 1; } // SIB
     match md {
+        0 => {
+            // mod=00: no displacement EXCEPT rm=101 = RIP-relative disp32 (and rm=100+SIB with
+            // base=101 also disp32, but that needs the SIB byte to detect; the RIP-relative case is
+            // what Linux's MMIO accessors compile to — `mov eax,[rip+disp32]`). Missing this made
+            // advance_rip skip only 2 bytes, so the guest re-executed mid-instruction and corrupted
+            // its own state right after the disk probe.
+            if rm == 5 { len += 4; }
+        }
         1 => len += 1,       // disp8
         2 => len += 4,       // disp32
-        _ => {}
+        _ => {}              // md==3: register direct, no disp
     }
     if is_imm { len += if size == 1 { 1 } else { 4 }; }
     len

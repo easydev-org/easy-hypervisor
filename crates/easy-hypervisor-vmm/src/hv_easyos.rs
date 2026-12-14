@@ -643,9 +643,15 @@ impl EasyosVcpu {
         let wr = |gpa: u64, val: u64| unsafe {
             core::ptr::write_volatile((va + gpa) as *mut u64, val);
         };
-        const PML4: u64 = 0x9000;
-        const PDPTE: u64 = 0xA000;
-        const PDE: u64 = 0xB000;
+        // NOTE: these MUST NOT overlap where Linux places early runtime structures. The virtio-blk
+        // driver allocates its virtqueue in low physical memory (observed avail ring @0x9000, used
+        // @0xA000); putting the boot PML4/PDPTE/PDE there made the driver's ring writes clobber the
+        // live page tables right after the disk was detected -> guest jumped to garbage and never
+        // issued block I/O. Keep them in the 0x4C000..0x50000 window: below the 640 KiB barrier, above
+        // the boot GDT/IDT (0x500) and the zero page (0x7000), clear of the kernel image at 1 MiB.
+        const PML4: u64 = 0x4_C000;
+        const PDPTE: u64 = 0x4_D000;
+        const PDE: u64 = 0x4_E000;
         const GDT: u64 = 0x500;
         const IDT: u64 = 0x520;
         const BOOT_STACK: u64 = 0x8FF0;
