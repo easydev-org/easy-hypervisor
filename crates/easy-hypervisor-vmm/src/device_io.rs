@@ -18,6 +18,10 @@ impl Devices {
         use crate::hv::{Exit as HvExit, IoAccess};
         match ex {
             HvExit::Io(IoAccess::PioOut { port: addr, data }) => {
+                // Legacy ATA/IDE ports: absorb writes (no IDE disk present; see pio_in).
+                if matches!(addr, 0x1f0..=0x1f7 | 0x170..=0x177 | 0x3f6 | 0x376) {
+                    return ExitAction::Continue;
+                }
                 // TRAP: catch every 0x70/0x71 OUT before any routing.
                 
                 // = Bochs VBE dispi ports (0x1CE index / 0x1CF data), for the VGA console =========
@@ -270,6 +274,19 @@ impl Devices {
                 if addr == 0x92 {
                     for b in data.iter_mut() {
                         *b = self.port92;
+                    }
+                    return ExitAction::Continue;
+                }
+                // = Legacy ATA/IDE ports: report "no device" (status 0) ===================
+                // There is no legacy IDE disk (the boot disk is on AHCI). A real absent ATA channel
+                // reads status 0 (BSY=0, DRDY=0, ERR=0) and alt-status/control as 0. Returning the
+                // unmodeled default 0xff makes the status look BUSY (bit7) forever, so a driver that
+                // probes IDE first and waits for BSY to clear (9front's sd, some BSDs) hangs instead of
+                // falling through to its SATA/AHCI path. Answer the whole primary/secondary ATA window
+                // with zeros so the probe terminates immediately.
+                if matches!(addr, 0x1f0..=0x1f7 | 0x170..=0x177 | 0x3f6 | 0x376) {
+                    for b in data.iter_mut() {
+                        *b = 0;
                     }
                     return ExitAction::Continue;
                 }
