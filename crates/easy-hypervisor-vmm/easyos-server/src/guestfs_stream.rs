@@ -393,7 +393,9 @@ pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, netbsd: bool) -> Option<
     let mut cmd = [0u8; 160];
     // FreeBSD: also tell it the root device so it doesn't drop to the mountroot prompt. The
     // virtio-blk disk shows up as da0; its UFS root partition is da0s1a (ffs).
-    let cs: &[u8] = if netbsd { b"console=com0" } else { b"-h vfs.root.mountfrom=ufs:/dev/da0s1a" };
+    // NetBSD: its own MICROVM config documents `-append "root=ld0a console=com rw -z"`. Use console=com
+    // (not com0) and give the root disk so it does not prompt.
+    let cs: &[u8] = if netbsd { b"root=ld0a console=com rw -z" } else { b"-h vfs.root.mountfrom=ufs:/dev/da0s1a" };
     cmd[..cs.len()].copy_from_slice(cs);
     let cmd_gpa = 0x8_0000u64;
     unsafe { for i in 0..cmd.len() { core::ptr::write_volatile(base.add(cmd_gpa as usize + i), cmd[i]); } }

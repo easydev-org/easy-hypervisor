@@ -620,7 +620,12 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let rip = vcpu.sys_mut().vmread(slot, 0x681e);
             // PVH guests idle with HLT (timer via LAPIC/IOAPIC model); the preemption timer is only
             // needed for Linux (idle=poll). Arming it for PVH fired with no benefit.
-            if kind != GuestKind::Pvh && rip > 0x1_0000_0000 {
+            // Arm the preemption timer for ALL guests once in 64-bit kernel code. For Linux it is the
+            // tick source; for NetBSD/FreeBSD it is a watchdog that forces periodic VM-exits so the
+            // LAPIC current-count (0x390, EPT-mapped/native) is refreshed while the guest polls it
+            // (NetBSD 'lapic timer stopped ticking' otherwise). The r16==52 handler only injects a
+            // vector when timer_ready (Linux MSR 0x6E0), so PVH gets exits without spurious IRQs.
+            if rip > 0x1_0000_0000 {
                 static mut ARMED: bool = false;
                 unsafe { if !ARMED {
                     let pin = vcpu.sys_mut().vmread(slot, 0x4000);
@@ -1431,8 +1436,14 @@ pub extern "C" fn _start() -> ! {
         // 24-pin IOAPIC (version 0x180011) and latches the vector each guest wires the virtio IRQ to.
         // EPT-mapping it to a dumb scratch page made FreeBSD see "ioapic0 <Version 0.0> irqs 0-0" (no
         // pins) so it could not route IRQ 11 and the virtio completion was never delivered.
-        let _ = netbsd_mode;
-        vcpu.setup_vmcs_pvh_no_ioapic_map().map(|_| ())
+        if netbsd_mode {
+            // NetBSD's ioapic_attach bus_space_maps 0xFEC00000 and writes registers directly; a trapped
+            // (not-present) IOAPIC makes that mapping fail (null ioreg -> uvm_fault at [0]). EPT-map it
+            // to the seeded IOAPIC scratch (version 0x180011, 24 pins) so bus_space_map succeeds.
+            vcpu.setup_vmcs_pvh().map(|_| ())
+        } else {
+            vcpu.setup_vmcs_pvh_no_ioapic_map().map(|_| ())
+        }
     } else if elf_entry != 0 {
         // Direct vmlinux/ELF: entry stashed at rgn+0x1000; it's a pre-set 64-bit image.
         let r = vcpu.setup_vmcs(elf_entry).map(|_| ());
