@@ -440,3 +440,45 @@ FreeBSD UART-THRE poke but for the timer vector.
 
 Status of the previous run: this one stalled even earlier (`virtio1 at pv0`) than the
 `waiting for devices: ld0` runs, because time never advanced to reach config_finalize.
+
+## 2026-12 — NetBSD FULLY RUNNING (root mount + rc + shell)
+
+NetBSD now boots completely to a userspace root shell. Verified console output:
+
+    root on ld0a dumps on ld0b
+    root file system type: ffs
+    Created tmpfs /dev (1851392 byte, 3584 inodes)
+    NETBSD-RC-REACHED
+    == uname ==
+    NetBSD  11.1 NetBSD 11.1 (MICROVM) ... amd64
+    == id ==    uid=0(root) gid=0(wheel)
+    == ls / ==  .cshrc bin etc lib mnt sbin usr ...
+    == df ==    root_device 170M 145M 16M 90% /
+    == arith == 42
+    NETBSD-FULL-OK
+    #
+
+Two fixes completed the path after the earlier 'waiting for devices: ld0':
+
+1. **VMM: GSI24 vector latch + 25-pin IOAPIC** (commit 0a27efc). The virtio IRQ is on
+   GSI 24 (cmdline ...:24), but the redirection-vector latch only captured GSI 5/10, so
+   virtio-blk completion interrupts were never injected -> dkwedge_discover's disklabel
+   read (during deferred config) never completed -> config_pending stayed non-zero ->
+   'waiting for devices: ld0' forever. Also the IOAPIC version register reported only 24
+   pins (0..23), so GSI 24 was out of range. Fix: latch GSI24 too, and report 25 pins.
+
+2. **Kernel: MP-table PCI bus + GSI24 INTSRC** (commit ccf937c). The MP table only had
+   ISA IRQ 0..15 INTSRC entries, so NetBSD logged 'virtio0: interrupting on -1' (no IRQ
+   mapping for GSI 24). Added a PCI bus (id 1) and a PCI-style INTSRC (active-high/edge)
+   mapping src bus irq 24 -> ioapic pin 24.
+
+Rootfs: a full NetBSD 11.1 userland (official base+etc sets) built into an **FFSv1 image
+with makefs, used as a raw FFS with no disklabel** (root=ld0a; NetBSD treats `a` as the
+whole disk). NOTE: this is the key gotcha — makefs FFSv1 is NetBSD-compatible and mounts
+fine as raw; a hand-synthesized disklabel wrapping it produced 'no file system for ld0'
+(EFTYPE). Use the raw FFS.
+
+## FINAL STATUS (2026-12): ALL THREE GUESTS RUN
+- **Linux**: full Alpine rootfs, busybox shell, file I/O, apk — fully functional.
+- **FreeBSD**: UFS root mounted, /sbin/init, full multiuser /etc/rc (uart0 real tty).
+- **NetBSD**: FFS root mounted, /etc/rc, root shell (uname/id/ls/df/arith all work).
