@@ -505,6 +505,18 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     }
                 }
             }
+            // LAPIC current-count (0x390): always keep it ADVANCING every VM-exit, as a down-counter
+            // from whatever init-count (0x380) is armed (0 => free-running). The guest reads 0x390
+            // natively (the LAPIC page is EPT-mapped), so between the frequent preemption-timer exits
+            // it would otherwise see a frozen value — and a clock calibration that polls 0x390 (e.g.
+            // FreeBSD clockcalib) then spins forever. Pure device-model behaviour: independent of any
+            // guest identity/OS and of whether an init-count is armed.
+            {
+                let lb = region_va + EptScratch::LAPIC;
+                let init = unsafe { core::ptr::read_volatile((lb + 0x380) as *const u32) };
+                let bus_ticks = (read_tsc() as u128 * LAPIC_BUS_HZ as u128 / HOST_TSC_HZ as u128) as u32;
+                unsafe { core::ptr::write_volatile((lb + 0x390) as *mut u32, init.wrapping_sub(bus_ticks)); }
+            }
             // kvmclock: fill the pvclock struct every 8th exit so the guest's clocksource advances.
             if kvmclock_on && n % 8 == 0 && kvmclock_gpa < 0x0fff_0000 {
                 update_kvmclock(region_va, kvmclock_gpa);
@@ -1449,7 +1461,12 @@ pub extern "C" fn _start() -> ! {
             // to the seeded IOAPIC scratch (version 0x180011, 24 pins) so bus_space_map succeeds.
             vcpu.setup_vmcs_pvh().map(|_| ())
         } else {
-            vcpu.setup_vmcs_pvh_no_ioapic_map().map(|_| ())
+            // FreeBSD (PVH) also needs the IOAPIC EPT-mapped to the seeded scratch page: if it is
+            // left trapped, the guest's IOAPIC VER read returns 0 ("ioapic0 <Version 0.0>") and its
+            // early interrupt/taskqgroup bring-up page-faults. Mapping it is a hardware-fidelity fix
+            // (a real IOAPIC is memory-mapped with a valid VER), not an OS-specific choice — exactly
+            // like NetBSD above. Both PVH guests take the same path.
+            vcpu.setup_vmcs_pvh().map(|_| ())
         }
     } else if elf_entry != 0 {
         // Direct vmlinux/ELF: entry stashed at rgn+0x1000; it's a pre-set 64-bit image.

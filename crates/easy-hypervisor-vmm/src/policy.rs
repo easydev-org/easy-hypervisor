@@ -110,17 +110,27 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4]) -> [u32; 4] {
         c = 0;
         d = 0;
     }
+    // TSC frequency leaves. If the host provides a usable CPUID 0x15 ratio (ecx!=0), report it
+    // as-is (the guest's untrapped RDTSC advances at that same rate). Most server CPUs expose no
+    // 0x15 crystal (ecx==0), which makes guests fall back to statistical PIT calibration — that is
+    // unreliable under nested virtualization (the PIT is not trap-able here). So when the host gives
+    // no ratio, synthesize a valid 0x15 for the REAL host TSC rate (~2.279 GHz on this target) so the
+    // guest takes the deterministic CPUID fast path instead of calibrating against a dead PIT.
     if leaf == 0x15 {
-        a = 1;
-        b = 100;
-        c = 29_000_000; // TSC = 29 MHz * 100 = 2.9 GHz
-        d = 0;
+        if c == 0 {
+            a = 1;              // denominator
+            b = 2279;          // numerator
+            c = 1_000_000;     // crystal Hz -> TSC = 1_000_000 * 2279 / 1 = 2.279 GHz
+            d = 0;
+        }
     }
     if leaf == 0x16 {
-        a = 2900;
-        b = 2900;
-        c = 100;
-        d = 0;
+        if a == 0 {
+            a = 2279; // base MHz
+            b = 2279; // max MHz
+            c = 100;  // bus MHz
+            d = 0;
+        }
     }
     if leaf == 0x8000_0001 {
         d &= !(1 << 27); // RDTSCP (nested VMX #UD)

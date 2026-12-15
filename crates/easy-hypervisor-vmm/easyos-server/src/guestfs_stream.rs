@@ -408,7 +408,7 @@ pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, netbsd: bool) -> Option<
     // blk device and loops on a missing root. Base 0xF0000000 matches the staged virtio-mmio.
     let cs: &[u8] = if netbsd {
         b"root=ld0a console=com rw -z virtio_mmio.device=512@0xF0000000:11"
-    } else { b"-h vfs.root.mountfrom=ufs:/dev/da0s1a" };
+    } else { b"vfs.root.mountfrom=ufs:/dev/vtbd0" };
     cmd[..cs.len()].copy_from_slice(cs);
     let cmd_gpa = 0x8_0000u64;
     unsafe { for i in 0..cmd.len() { core::ptr::write_volatile(base.add(cmd_gpa as usize + i), cmd[i]); } }
