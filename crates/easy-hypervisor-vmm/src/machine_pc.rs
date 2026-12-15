@@ -398,6 +398,13 @@ impl MicroVm {
             fwc.set_e820(&[
                 (0, mem_size, 1),
                 (0xE000_0000, 0x1000_0000, 2), // ECAM/MMCONFIG 0xE0000000..0xEFFFFFFF
+                // VGA linear framebuffer: the Bochs-VBE stdvga places its LFB at 0xFE000000 (BAR0).
+                // Reserve it (0xFE000000..0xFE800000) so an OS kernel treats it as device memory and
+                // maps it for userland. MEASURED: with 0xFE000000 left OUTSIDE every e820 entry, Haiku's
+                // vesa driver got no mmappable framebuffer and app_server never painted the screen
+                // (loader painted the splash with its own mapping, then stopped). qemu's e820 marks the
+                // whole PCI MMIO hole reserved.
+                (0xFE00_0000, 0x0080_0000, 2), // VGA LFB 0xFE000000..0xFE7FFFFF
                 (0xFEC0_0000, 0x0140_0000, 2), // IOAPIC/LAPIC/HPET MMIO 0xFEC00000..0xFFD3FFFF
                 (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2),
             ]);
