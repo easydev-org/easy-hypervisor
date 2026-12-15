@@ -1186,7 +1186,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
 
         let ex = match easy_hypervisor_vmm::hv_easyos::from_easyos(vcpu.sys_mut(), slot, raw) {
             Ok(e) => e,
-            Err(_) => { easyrt::console_write(b"[easyemu] from_easyos err\n"); #[cfg(target_os="linux")] easyrt::linux_kvm::kdbg_pub(0xBB02, raw, 0); easyrt::log(0xEE_0010); return; }
+            Err(_) => { easyrt::console_write(b"[easyemu] from_easyos err\n"); easyrt::log(0xEE_0010); return; }
         };
         // Capture kvmclock MSR setup (SYSTEM_TIME_NEW 0x4b564d01, WALL_CLOCK 0x4b564d00) so we can
         // fill the pvclock struct each exit. EAX:EDX hold the GPA (| enable bit for SYSTEM_TIME).
