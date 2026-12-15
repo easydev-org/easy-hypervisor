@@ -57,6 +57,9 @@ static ALLOC: Bump = Bump;
 /// Console RX injection: bytes fed to the guest's COM1 (RBR 0x3f8 / LSR 0x3fd) so a headless
 /// FreeBSD/NetBSD single-user shell can be driven to prove userspace execution. RX_IDX is the next
 /// byte to hand out; LSR reports DATA-READY while bytes remain so the guest's tty reads them.
+/// The guest disk image, held for the lifetime of the run so its contiguous VA backs virtio-blk.
+/// Owned by the VMM (any size), independent of the fixed init disk-region.
+static mut DISK_BUF: Option<easyrt::SharedBuffer> = None;
 static mut RX_BUF: [u8; 512] = [0; 512];
 static mut RX_LEN: usize = 0;
 static mut RX_IDX: usize = 0;
@@ -1409,15 +1412,13 @@ pub extern "C" fn _start() -> ! {
     if easyrt::cap_slot_named(easyrt::CAP_SHAREDPAGE, b"fs-ctl-page-rw").is_some() {
         {
             easyrt::console_write(b"[easyemu] route-B: self-loading guest from VFS\n");
-            // Disk first (so we know the sector count to record for virtio-blk).
+            // Disk first (so we know the sector count to record for virtio-blk). The backing is a
+            // VMM-owned SharedBuffer (NOT the fixed 64 MiB init disk-region), so the guest disk can be
+            // as large as guest RAM / a scatter region allows.
             let mut sectors = unsafe { core::ptr::read_volatile((rva + 0x1028) as *const u64) };
-            if let Some(dslot) = easyrt::cap_slot_named(easyrt::CAP_REGION, b"disk-region") {
-                if let Some(dva) = easyrt::region_map(dslot) {
-                    let dcap = (region_len) as usize; // safety cap
-                    if let Some(dl) = guestfs_stream::load_disk_from_vfs(dva as u64, dcap) {
-                        sectors = (dl / 512) as u64;
-                    }
-                }
+            if let Some((buf, dl)) = guestfs_stream::load_disk_from_vfs() {
+                sectors = (dl / 512) as u64;
+                unsafe { DISK_BUF = Some(buf); }
             }
             // Guest selection: if /guest/linux.bzImage exists stage Linux; otherwise if a PVH ELF
             // (/guest/bsd.elf or /guest/netbsd.elf) exists stage that. The netbsd flag chooses whether
@@ -1554,10 +1555,20 @@ pub extern "C" fn _start() -> ! {
     let cap_sectors = unsafe { core::ptr::read_volatile((rva + 0x1028) as *const u64) };
     let mut disk_va = 0u64;
     let mut disk_len = 0u64;
-    if let Some(slot) = easyrt::cap_slot_named(easyrt::CAP_REGION, b"disk-region") {
-        if let Some(va) = easyrt::region_map(slot) { disk_va = va as u64; }
-        disk_len = cap_sectors * 512;
+    // Disk backing: the VMM-owned buffer loaded above (any size), else fall back to the init
+    // disk-region if for some reason we did not self-load.
+    let disk_buf_ptr;
+    match unsafe { &DISK_BUF } {
+        Some(b) => { disk_buf_ptr = b.as_slice().as_ptr(); disk_len = b.len() as u64; disk_va = disk_buf_ptr as u64; }
+        None => {
+            if let Some(slot) = easyrt::cap_slot_named(easyrt::CAP_REGION, b"disk-region") {
+                if let Some(va) = easyrt::region_map(slot) { disk_va = va as u64; }
+                disk_len = cap_sectors * 512;
+            }
+            disk_buf_ptr = disk_va as *const u8;
+        }
     }
+    let _ = disk_buf_ptr;
     easyrt::log(LOG_BLK | ((virt_base & 0xffff) << 16));
     let mut blk = VirtioBlkMmio::new(disk_len);
     let blk_ptr: *mut VirtioBlkMmio = &mut blk;

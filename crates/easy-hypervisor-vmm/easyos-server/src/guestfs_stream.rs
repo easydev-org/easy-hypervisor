@@ -190,20 +190,12 @@ pub fn stage_linux_from_vfs(
     Some(KERNEL_LOAD_GPA + 0x200)
 }
 
-/// Load `/guest/rootfs.img` into the guest disk region at `disk_region_va`. Returns the byte
-/// length loaded (for the sector count), or None.
-pub fn load_disk_from_vfs(disk_region_va: u64, max_len: usize) -> Option<usize> {
-    if disk_region_va == 0 {
-        return None;
-    }
-    let (buf, len) = read_file(b"/guest/rootfs.img")?;
-    if len > max_len {
-        return None;
-    }
-    let dst = disk_region_va as *mut u8;
-    // SAFETY: dst is the mapped disk region (>= len bytes per max_len check); buf holds `len` bytes.
-    unsafe { core::ptr::copy_nonoverlapping(buf.as_slice().as_ptr(), dst, len) };
-    Some(len)
+/// Fetch `/guest/rootfs.img` into a VMM-owned `SharedBuffer` and return it (buffer, len). The disk
+/// backing does NOT live in the init-granted `disk-region` (fixed at 64 MiB in init); the VMM owns the
+/// buffer, so the guest disk can be as large as guest RAM / a scatter region allows. virtio-blk only
+/// needs a contiguous VA + length, which the SharedBuffer provides.
+pub fn load_disk_from_vfs() -> Option<(e::SharedBuffer, usize)> {
+    read_file(b"/guest/rootfs.img")
 }
 
 fn dec(buf: &mut [u8], mut v: u32) -> usize {
