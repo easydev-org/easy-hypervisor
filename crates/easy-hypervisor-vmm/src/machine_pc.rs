@@ -231,6 +231,31 @@ impl MicroVm {
                 // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
                 let vga = crate::vga::Vga::new();
                 pc_display_fb = Some(vga.fb());
+                // Map the LFB (BAR0 @ 0xFE000000) directly into the guest's KVM address space so
+                // pixel writes are plain memory stores (zero exits). Without this every pixel drew an
+                // MMIO exit + an 8 MiB sync_fb copy, so the guest painted at ~thousands exits/s and
+                // appeared hung after package_daemon. Only valid when the LFB does not overlap RAM.
+                {
+                    let (lfb_ptr, lfb_len) = vga.lfb_region();
+                    const LFB_GPA: u64 = 0xFE00_0000;
+                    if lfb_ptr != 0 && LFB_GPA >= mem_size {
+                        let region = kvm_bindings::kvm_userspace_memory_region {
+                            slot: 30,
+                            guest_phys_addr: LFB_GPA,
+                            memory_size: lfb_len,
+                            userspace_addr: lfb_ptr,
+                            flags: 0,
+                        };
+                        // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga); KVM reads the
+                        // region descriptor during the call only.
+                        match unsafe { vm.set_user_memory_region(region) } {
+                            Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region"),
+                            Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed; falling back to MMIO exits"),
+                        }
+                    } else if LFB_GPA < mem_size {
+                        tracing::warn!(mem_size, "VGA LFB overlaps guest RAM; keeping MMIO path");
+                    }
+                }
                 // dev 2 = qemu's stdvga slot. dev1 is the PIIX3/LPC bridge (added above for BIOS);
                 // putting the VGA at 1.0 shadowed/duplicated that slot and SeaBIOS never bound it.
                 br.add(0, 2, 0, Box::new(vga));
@@ -677,6 +702,24 @@ impl MicroVm {
                 // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
                 let vga = crate::vga::Vga::new();
                 pc_display_fb = Some(vga.fb());
+                {
+                    let (lfb_ptr, lfb_len) = vga.lfb_region();
+                    const LFB_GPA: u64 = 0xFE00_0000;
+                    if lfb_ptr != 0 && LFB_GPA >= mem_size {
+                        let region = kvm_bindings::kvm_userspace_memory_region {
+                            slot: 30,
+                            guest_phys_addr: LFB_GPA,
+                            memory_size: lfb_len,
+                            userspace_addr: lfb_ptr,
+                            flags: 0,
+                        };
+                        // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga).
+                        match unsafe { vm.set_user_memory_region(region) } {
+                            Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region (uefi path)"),
+                            Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed (uefi path)"),
+                        }
+                    }
+                }
                 br.add(0, 1, 0, Box::new(vga));
             } else {
                 let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));

@@ -64,13 +64,63 @@ const LFB_SIZE: usize = 8 * 1024 * 1024;
 /// above the 20 MiB floor, and below any firmware/ACPI regions. SeaBIOS copies it down to 0xC0000.
 pub const VGA_ROM_STAGE_ADDR: u64 = 0x0F00_0000;
 
+/// A page-aligned byte buffer for the linear framebuffer. KVM's user-memory-region requires
+/// `userspace_addr` to be page aligned, but `Vec<u8>` only guarantees the element alignment (1 byte,
+/// in practice 16 from the allocator). This allocates LFB_SIZE bytes aligned to 4096 so the LFB can be
+/// mapped directly as guest RAM (zero pixel-write exits).
+struct AlignedLfb {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl AlignedLfb {
+    fn new(len: usize) -> Self {
+        let layout = std::alloc::Layout::from_size_align(len, 4096).expect("LFB layout");
+        // SAFETY: len > 0 and align is a power of two; alloc returns a valid pointer or null.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        AlignedLfb { ptr, len }
+    }
+}
+
+impl std::ops::Deref for AlignedLfb {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: ptr/len describe an allocation we own for self's lifetime.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for AlignedLfb {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: exclusive borrow of the owned allocation.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+// SAFETY: the buffer is uniquely owned by this struct (no aliasing across threads); moving the
+// owner to another thread is sound, exactly like Vec<u8>.
+unsafe impl Send for AlignedLfb {}
+
+impl Drop for AlignedLfb {
+    fn drop(&mut self) {
+        // SAFETY: ptr/len are exactly the layout passed to alloc_zeroed in new().
+        unsafe {
+            let layout = std::alloc::Layout::from_size_align(self.len, 4096).unwrap();
+            std::alloc::dealloc(self.ptr, layout);
+        }
+    }
+}
+
 pub struct Vga {
     fb: crate::virtio_gpu::SharedFb,
     /// Bochs dispi register file (index + data latches).
     dispi_index: u16,
     dispi: [u16; 0x10],
     /// Current linear framebuffer: a host Vec the guest writes via BAR0 MMIO, in the guest's BPP.
-    lfb: Vec<u8>,
+    lfb: AlignedLfb,
     /// Current mode: width, height, bpp (bytes per pixel = bpp/8).
     width: u32,
     height: u32,
@@ -124,7 +174,7 @@ impl Vga {
             })),
             dispi_index: 0,
             dispi,
-            lfb: vec![0u8; LFB_SIZE],
+            lfb: AlignedLfb::new(LFB_SIZE),
             width: 640,
             height: 480,
             bpp: 32,
@@ -277,6 +327,23 @@ impl Vga {
 
     pub fn fb(&self) -> crate::virtio_gpu::SharedFb {
         self.fb.clone()
+    }
+
+    /// Host pointer + length of the linear framebuffer (LFB) backing store. The machine maps THIS
+    /// memory directly as a KVM user-memory-region at the LFB BAR (0xFE000000), so the guest's pixel
+    /// writes land in host RAM with zero VM exits. MEASURED: without this every pixel write was an
+    /// MMIO exit that also re-copied the whole 8 MiB LFB into the screenshot buffer via sync_fb(),
+    /// so drawing the splash/desktop took thousands of exits/sec (EXIT PROFILE mmiow≈5250/s) and the
+    /// guest appeared to hang after package_daemon. The Vec's heap buffer does not move when the Vga
+    /// is boxed, so the pointer stays valid for the VM's lifetime.
+    pub fn lfb_region(&self) -> (u64, u64) {
+        (self.lfb.as_ptr() as u64, self.lfb.len() as u64)
+    }
+
+    /// Re-copy the guest-written LFB into the readable screenshot framebuffer. Called on demand by
+    /// the daemon's screen API (no longer on every guest pixel write, which was the perf disaster).
+    pub fn refresh_screenshot(&self) {
+        self.sync_fb();
     }
 
     /// Bochs dispi index-port write (0x1CE): select a register.
@@ -503,8 +570,9 @@ impl PciDevice for Vga {
                 *s = *b;
             }
         }
-        // Reflect LFB writes into the readable framebuffer so /api/screen.png shows the console.
-        self.sync_fb();
+        // NOTE: do NOT sync_fb() here. Once the machine maps the LFB as KVM RAM this path is not
+        // reached at all; if it is (no KVM mapping), syncing the whole 8 MiB framebuffer per write is
+        // ruinous. The screenshot path calls refresh_screenshot() on demand instead.
     }
 }
 
