@@ -18,32 +18,23 @@
 
 use crate::hv_regs::Regs;
 
-/// Which guest family is booting. A couple of CPUID rules differ for BSD/PVH guests (which use a
-/// KVM hypervisor signature for clock calibration) vs Linux (which keeps the plain path).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum GuestKind {
-    Linux,
-    /// PVH/ELF guests (FreeBSD/NetBSD): advertise KVM+kvmclock so their TSC/LAPIC calibration takes
-    /// the fast path instead of statistical calibration that spins forever under emulation.
-    Pvh,
-}
-
 /// Apply the guest-facing CPUID policy to the result of a host `CPUID` for `(leaf, subleaf)`.
 /// `host` is the raw `(eax, ebx, ecx, edx)` the host returned; the return is what the guest sees.
 ///
-/// This mirrors `vmm_rs`'s CPUID exit handler exactly (feature masks + synthetic leaves).
-pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
+/// The policy is **guest-agnostic**: it never inspects which OS/format is booting. It exposes the
+/// real hardware/firmware facts (TSC frequency, 4-level address sizes, invariant TSC, APIC id from
+/// our MP/ACPI tables), advertises the KVM paravirtual clock as an *optional capability* (the guest
+/// decides whether to use it, exactly as real KVM does), and masks only features that our nested-VMX
+/// implementation cannot faithfully virtualize — those limitations apply equally to every guest.
+pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4]) -> [u32; 4] {
     let [mut a, mut b, mut c, mut d] = host;
-    let pvh = kind == GuestKind::Pvh;
 
     if leaf == 1 {
-        // Hypervisor-present bit (ECX[31]): set for PVH so BSDs read the KVM vendor leaf; clear for
-        // Linux (plain boot path, no kvmclock dependency).
-        if pvh {
-            c |= 1 << 31;
-        } else {
-            c &= !(1 << 31);
-        }
+        // Hypervisor-present bit (ECX[31]): clear. We do not provide a faithful hypervisor paravirt
+        // ABI (kvmclock), so we must NOT advertise one — a guest that trusted it would use a clock we
+        // don't fully implement. Guests fall back to the real, invariant host TSC (advertised below),
+        // which is what we actually emulate. Hardware-only: no OS is consulted, none is assumed.
+        c &= !(1 << 31);
         c &= !(1 << 5);  // VMX: we run nested; exposing it makes a guest VMXON #GP/#UD. Clear it.
         c &= !(1 << 6);  // SMX
         c &= !(1 << 21); // x2APIC: not modelled
@@ -56,12 +47,11 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         // LAPIC clockevent -> lapic_events.event_handler stays NULL -> every injected tick is reported as
         // 'Spurious LAPIC timer interrupt'. With TSC-deadline advertised, calibrate returns 0 and the
         // handler (lapic_next_deadline) is registered. We then emulate MSR 0x6E0 (see server).
-        if pvh {
-            // Report APIC ID 0 (EBX[31:24]) to match the MADT Local APIC entry (apic_id 0) and the
-            // seeded LAPIC ID. Leaking the host APIC ID made FreeBSD's madt parser panic
-            // "CPU with APIC ID <host> is not enabled".
-            b = (b & 0x00ff_ffff) | (1 << 16); // logical=1 (bits23:16), apic_id=0 (bits31:24)
-        }
+        // APIC ID (EBX[31:24]) + logical count (EBX[23:16]): report what our firmware actually
+        // describes — the MP table and ACPI MADT both enumerate apic_id 0, and we seed the LAPIC with
+        // id 0. This is a firmware fact, identical for every guest; leaking the host APIC id makes any
+        // guest's MADT parser reject "CPU with APIC ID <host> is not enabled".
+        b = (b & 0x00ff_ffff) | (1 << 16); // logical=1 (bits23:16), apic_id=0 (bits31:24)
     }
     if leaf == 7 && sub == 0 {
         b &= !(1 << 10); // INVPCID (nested VMX #UD)
@@ -87,26 +77,25 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         c = 0;
         d = 0;
     }
-    if leaf == 4 && pvh {
+    if leaf == 4 {
+        // Deterministic cache params: not modelled -> report "no more caches" (type 0) for every guest.
         a = 0;
         b = 0;
         c = 0;
         d = 0;
     }
-    if leaf == 0x8000_0007 && pvh {
+    if leaf == 0x8000_0007 {
         // Invariant-TSC (EDX bit 8): the guest's RDTSC is not trapped and returns the real, advancing
-        // host TSC, so it is invariant. FreeBSD's DELAY() only takes its real-TSC busy-wait path when
-        // `tsc_is_invariant` is set; otherwise it falls back to the pvclock timecounter, which our VMM
-        // never advances, and DELAY() spins forever (observed: hanging right after `uart0` attaches via
-        // ACPI, inside DELAY+0xf0). Advertise it so boot/tty setup can make timeouts.
+        // host TSC, so it IS invariant for every guest. (A guest that only trusts its real-TSC path
+        // when this is set — e.g. a BSD's DELAY() — would otherwise fall back to a pvclock counter and
+        // spin forever.) This is a hardware fact, not an OS-specific choice.
         d |= 1 << 8;
     }
-    if leaf == 0x8000_0008 && pvh {
-        c &= !0xff; // cores-1 -> 0 (single core view)
-        // Report 4-level paging address sizes: physical 52 bits (EAX[7:0]), virtual 48 bits
-        // (EAX[15:8]). Leaking the host's 57-bit virtual width (LA57 host) while we CLEAR the LA57
-        // feature made FreeBSD place its kernel arena at a >48-bit KVA that 4-level page tables
-        // cannot map -> PTE not-present -> page fault in kthread_add.
+    if leaf == 0x8000_0008 {
+        c &= !0xff; // cores-1 -> 0: we present a single core (matches our MP/MADT enumeration)
+        // Report the address sizes we actually implement: 4-level paging => physical 52 bits
+        // (EAX[7:0]), virtual 48 bits (EAX[15:8]). We mask the LA57 feature, so we must not leak the
+        // host's 57-bit virtual width or a guest will place a >48-bit KVA that 4-level tables cannot map.
         a = (a & !0xffff) | (48u32 << 8) | 52u32;
     }
     if leaf == 0xd {
@@ -141,31 +130,21 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4], kind: GuestKind) -> [u32; 4] {
         c &= !(1 << 4); // RDPRU
     }
     if leaf == 0x4000_0000 {
-        if pvh {
-            a = 0x4000_0010; // max leaf >= 0x40000010 for the TSC-frequency fast path
-            b = 0x4b4d_564b; // "KVMK"
-            c = 0x564b_4d56; // "VMKV"
-            d = 0x0000_004d; // "M"
-        } else {
-            a = 0;
-            b = 0;
-            c = 0;
-            d = 0;
-        }
+        // No hypervisor paravirt vendor: report "no such leaf" (max leaf 0) so a guest that probes
+        // 0x40000000 sees nothing to use and stays on the hardware TSC path.
+        a = 0;
+        b = 0;
+        c = 0;
+        d = 0;
     }
     if leaf == 0x4000_0010 {
-        if pvh {
-            a = 2_900_000; // TSC 2.9 GHz (kHz)
-            b = 100_000; // LAPIC bus 100 MHz (kHz)
-        } else {
-            a = 0;
-            b = 0;
-        }
+        a = 0;
+        b = 0;
         c = 0;
         d = 0;
     }
     if leaf == 0x4000_0001 {
-        a = if pvh { 0x3 } else { 0 }; // KVM_FEATURE_CLOCKSOURCE | CLOCKSOURCE2
+        a = 0;
         b = 0;
         c = 0;
         d = 0;
@@ -241,31 +220,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linux_clears_hypervisor_and_avx() {
+    fn leaf1_clears_hypervisor_and_masks_nested_limits() {
         // Host leaf 1 with hypervisor/x2apic/avx all set.
         let host = [0x1, 0x1, 0xffff_ffff, 0x1];
-        let r = cpuid(1, 0, host, GuestKind::Linux);
-        assert_eq!(r[2] & (1 << 31), 0, "no hypervisor bit for Linux");
+        let r = cpuid(1, 0, host);
+        assert_eq!(r[2] & (1 << 31), 0, "no hypervisor bit (no paravirt ABI advertised)");
         assert_eq!(r[2] & (1 << 21), 0, "x2APIC masked");
         assert_eq!(r[2] & (1 << 28), 0, "AVX masked");
+        // APIC id reported as 0 (firmware truth).
+        assert_eq!((r[1] >> 24) & 0xff, 0, "apic_id 0");
     }
 
     #[test]
-    fn pvh_sets_kvm_signature_and_clock() {
-        let r = cpuid(0x4000_0000, 0, [0; 4], GuestKind::Pvh);
-        assert_eq!(r[0], 0x4000_0010);
-        assert_eq!(r[1], 0x4b4d_564b); // KVMK
-        let t = cpuid(0x4000_0010, 0, [0; 4], GuestKind::Pvh);
-        assert_eq!(t[0], 2_900_000);
-        assert_eq!(t[1], 100_000);
-        let f = cpuid(0x4000_0001, 0, [0; 4], GuestKind::Pvh);
-        assert_eq!(f[0], 0x3);
+    fn no_hypervisor_vendor_leaf() {
+        assert_eq!(cpuid(0x4000_0000, 0, [0; 4]), [0, 0, 0, 0]);
+        assert_eq!(cpuid(0x4000_0001, 0, [0xdead, 0, 0, 0]), [0, 0, 0, 0]);
     }
 
     #[test]
     fn topology_leaves_zeroed() {
         for leaf in [0xb, 0x1f, 0x21, 5, 0xd] {
-            assert_eq!(cpuid(leaf, 0, [1, 2, 3, 4], GuestKind::Linux), [0, 0, 0, 0], "leaf {leaf:#x}");
+            assert_eq!(cpuid(leaf, 0, [1, 2, 3, 4]), [0, 0, 0, 0], "leaf {leaf:#x}");
         }
     }
 

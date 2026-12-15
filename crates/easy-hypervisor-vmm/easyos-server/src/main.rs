@@ -16,7 +16,6 @@ use alloc::boxed::Box;
 use easy_hypervisor_vmm::dispatch::{self, ExitCtx, Outcome};
 use easy_hypervisor_vmm::hv::{Hypervisor, Vcpu, Vm};
 use easy_hypervisor_vmm::hv_easyos::{EasyosHv, EasyosVcpu, Sys};
-use easy_hypervisor_vmm::policy::GuestKind;
 use easy_hypervisor_vmm::virtio_blk_dev::VirtioBlkMmio;
 use easy_hypervisor_vmm::virtio_net_core::{LoopbackBackend, VirtioNetCore};
 
@@ -74,7 +73,6 @@ struct XCtx<'a> {
     blk: *mut VirtioBlkMmio,
     net: *mut VirtioNetCore<LoopbackBackend>,
     tsc: u64,
-    kind: GuestKind,
 }
 
 impl XCtx<'_> {
@@ -98,7 +96,6 @@ impl XCtx<'_> {
 }
 
 impl ExitCtx for XCtx<'_> {
-    fn guest_kind(&self) -> GuestKind { self.kind }
     fn get_gpr(&mut self, idx: u64) -> u64 { self.sys.getgpr(self.slot, idx) }
     fn set_gpr(&mut self, idx: u64, val: u64) { self.sys.setgpr(self.slot, idx, val); }
     fn advance_rip(&mut self, n: u64) {
@@ -342,7 +339,7 @@ fn update_kvmclock(region_va: u64, gpa: u64) {
 
 fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
        disk_va: u64, disk_len: u64, virt_base: u64, blk: *mut VirtioBlkMmio,
-       net: *mut VirtioNetCore<LoopbackBackend>, kind: GuestKind) {
+       net: *mut VirtioNetCore<LoopbackBackend>) {
     let slot = vcpu.slot();
     let mut tsc: u64 = 0;
     let mut n: u64 = 0;
@@ -917,7 +914,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // write EAX:EBX:ECX:EDX back, advance RIP by 2 (CPUID length).
             let mut c = XCtx {
                 sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
-                disk_va, disk_len, virt_base, blk, net, tsc, kind,
+                disk_va, disk_len, virt_base, blk, net, tsc,
             };
             let leaf = c.get_gpr(0) as u32; // RAX
             let sub = c.get_gpr(1) as u32;  // RCX
@@ -940,7 +937,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     out("edx") d,
                 );
             }
-            let r = easy_hypervisor_vmm::policy::cpuid(leaf, sub, [a, b, cc, d], kind);
+            let r = easy_hypervisor_vmm::policy::cpuid(leaf, sub, [a, b, cc, d]);
             c.set_gpr(0, r[0] as u64); // EAX
             c.set_gpr(3, r[1] as u64); // EBX
             c.set_gpr(1, r[2] as u64); // ECX
@@ -978,12 +975,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // Idle-wake: the guest HLTed with no interrupt pending. Re-assert the level-triggered
             // sources it is sleeping on, driven purely by MODELLED STATE (never by guest kind), so
             // every guest is treated identically:
-            //   1. Timer: if the guest has a live clockevent (armed the TSC-deadline MSR / LVT timer),
-            //      request a tick at ~100 Hz of REAL time so its softclock keeps running. The
-            //      interrupt-window path (reason 7) delivers the tick vector at the next IF=1 point; a
-            //      direct 0x4016 injection at the HLT exit fails VM-entry (reason 33) under nested VMX.
-            //      We do NOT tick when no clockevent is live: that would race guest time (every idle
-            //      poll counted as a tick) instead of following real time.
+            //   1. Timer: if the guest has a live periodic timer — either it armed the TSC-deadline
+            //      MSR (Linux clockevent, `timer_ready`) OR it programmed an unmasked LVT timer (the
+            //      local-APIC periodic/one-shot timer BSDs, and Linux too) — request a tick at ~100 Hz
+            //      of REAL time so its softclock keeps running. Both are MODELLED STATE (what the guest
+            //      actually programmed), never a guest identity. The interrupt-window path (reason 7)
+            //      delivers the tick vector at the next IF=1 point; a direct 0x4016 injection at the HLT
+            //      exit fails VM-entry (reason 33) under nested VMX. We do NOT tick when no timer is
+            //      live: that would race guest time (every idle poll counted as a tick).
             //   2. UART THRE: an interrupt-driven 8250 console fills its xmit FIFO then enables the TX
             //      interrupt and sleeps; without the THRE interrupt the buffered userspace output
             //      (echo / shell) never drains and /dev/console writes hang. Poke the COM1 vector
@@ -991,7 +990,15 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             //   3. virtio-blk completion outstanding (guest HLTed waiting for exactly that IRQ).
             {
                 let nowt = read_tsc();
-                if timer_ready && nowt.wrapping_sub(hlt_last_tick) >= HOST_TSC_HZ / 100 {
+                // A live periodic timer exists if the guest armed the TSC-deadline MSR (Linux) or
+                // programmed an unmasked LVT timer (BSD local-APIC timer, and Linux too). Either way
+                // this is modelled guest state, not an OS check.
+                let lb = region_va + EptScratch::LAPIC;
+                let lvt_raw = unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) };
+                let lvt_vec = (lvt_raw & 0xff) as u64;
+                let lvt_masked = (lvt_raw & (1 << 16)) != 0;
+                let lvt_live = !lvt_masked && lvt_vec >= 0x20 && lvt_vec < 0xff;
+                if (timer_ready || lvt_live) && nowt.wrapping_sub(hlt_last_tick) >= HOST_TSC_HZ / 100 {
                     hlt_last_tick = nowt;
                     want_tick = true;
                 }
@@ -1025,7 +1032,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let rpa = if cr0 & (1u64 << 31) == 0 { gva } else { gva_to_gpa(region_va, cr3, gva) };
             let mut c = XCtx {
                 sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
-                disk_va, disk_len, virt_base, blk, net, tsc, kind,
+                disk_va, disk_len, virt_base, blk, net, tsc,
             };
             let handled = if rpa != u64::MAX {
                 // IOAPIC MMIO (0xFEC00000) is EPT-scratch-mapped (blank page -> version 0 -> 0 GSI).
@@ -1066,6 +1073,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 kvmclock_gpa = gpa & !0x1;
                 kvmclock_on = (*index == 0x4b56_4d00) || (gpa & 0x1) != 0;
                 easyrt::log(0xE001 | ((kvmclock_gpa & 0xffff) << 16));
+                // Fill the pvclock struct SYNCHRONOUSLY here, before resuming the guest: on the
+                // SYSTEM_TIME write the guest immediately reads tsc_to_system_mul back (e.g. Linux's
+                // kvm_get_tsc_khz -> pvclock_tsc_khz does `1e6<<32 / mul`). If mul were still 0 the
+                // guest would divide by zero. The periodic fill in the run loop is only for advancing
+                // system_time afterwards.
+                if kvmclock_on && kvmclock_gpa < 0x0fff_0000 {
+                    update_kvmclock(region_va, kvmclock_gpa);
+                }
             }
             // Apply guest MSRs that live in VMCS guest state. WRMSR to these must update the VMCS
             // (EFER → 0x2806, FS_BASE → 0x680e, GS_BASE → 0x6810), otherwise a later VM-entry has an
@@ -1100,7 +1115,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         let (out, new_tsc) = {
             let mut c = XCtx {
                 sys: vcpu.sys_mut(), slot, region_va, region_pa, region_len,
-                disk_va, disk_len, virt_base, blk, net, tsc, kind,
+                disk_va, disk_len, virt_base, blk, net, tsc,
             };
             let o = dispatch::handle(&mut c, ex);
             (o, c.tsc)
@@ -1537,7 +1552,6 @@ pub extern "C" fn _start() -> ! {
     let net_ptr: *mut VirtioNetCore<LoopbackBackend> = &mut net;
 
     let mut vcpu2 = vcpu;
-    let guest_kind = if pvh_mode { GuestKind::Pvh } else { GuestKind::Linux };
     // Seed the COM1 RX buffer with a script so a headless BSD single-user shell is driven to
     // prove userspace execution. Harmless for Linux (its init doesn't read the console as a script).
     unsafe {
@@ -1548,7 +1562,7 @@ pub extern "C" fn _start() -> ! {
         RX_BUF[..n].copy_from_slice(&script[..n]);
         RX_LEN = n; RX_IDX = 0;
     }
-    run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr, net_ptr, guest_kind);
+    run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr, net_ptr);
 
     easyrt::console_write(b"[easyemu] guest loop ended\n");
     easyrt::log(LOG_OK);

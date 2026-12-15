@@ -13,7 +13,7 @@
 
 use crate::hv::OwnedExit;
 use crate::hv_regs::Regs;
-use crate::policy::{self, GuestKind, Wrmsr};
+use crate::policy::{self, Wrmsr};
 
 /// Intel general-purpose register indices (SYS_VCPU_GETGPR/SETGPR order).
 pub mod gpr {
@@ -41,9 +41,6 @@ pub enum Outcome {
 /// The backend surface the dispatcher needs. Everything the exit handler must read/write the guest
 /// through goes here, so the dispatcher is pure and the same for all backends.
 pub trait ExitCtx {
-    /// Which guest family is booting (drives a few CPUID/MSR rules).
-    fn guest_kind(&self) -> GuestKind;
-
     /// Guest general-purpose register (Intel index, see [`gpr`]).
     fn get_gpr(&mut self, idx: u64) -> u64;
     /// Set a guest general-purpose register.
@@ -137,7 +134,7 @@ pub fn handle<C: ExitCtx>(ctx: &mut C, exit: OwnedExit) -> Outcome {
 pub fn apply_cpuid<C: ExitCtx>(ctx: &mut C, host: [u32; 4]) {
     let leaf = ctx.get_gpr(gpr::RAX) as u32;
     let sub = ctx.get_gpr(gpr::RCX) as u32;
-    let r = policy::cpuid(leaf, sub, host, ctx.guest_kind());
+    let r = policy::cpuid(leaf, sub, host);
     ctx.set_gpr(gpr::RAX, r[0] as u64);
     ctx.set_gpr(gpr::RBX, r[1] as u64);
     ctx.set_gpr(gpr::RCX, r[2] as u64);
@@ -179,7 +176,6 @@ pub fn cpuid_regs(r: &Regs) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::GuestKind;
 
     struct MockCtx {
         gprs: [u64; 16],
@@ -187,15 +183,13 @@ mod tests {
         vmcs: [u64; 40000],
         ram: [u8; 0x1000],
         pio_log: alloc::vec::Vec<(u16, u8, bool, u64)>,
-        kind: GuestKind,
     }
     impl MockCtx {
-        fn new(kind: GuestKind) -> Self {
-            MockCtx { gprs: [0; 16], rip: 0x1000, vmcs: [0; 40000], ram: [0; 0x1000], pio_log: alloc::vec::Vec::new(), kind }
+        fn new() -> Self {
+            MockCtx { gprs: [0; 16], rip: 0x1000, vmcs: [0; 40000], ram: [0; 0x1000], pio_log: alloc::vec::Vec::new() }
         }
     }
     impl ExitCtx for MockCtx {
-        fn guest_kind(&self) -> GuestKind { self.kind }
         fn get_gpr(&mut self, idx: u64) -> u64 { self.gprs[idx as usize] }
         fn set_gpr(&mut self, idx: u64, val: u64) { self.gprs[idx as usize] = val; }
         fn advance_rip(&mut self, n: u64) { self.rip += n; }
@@ -216,7 +210,7 @@ mod tests {
 
     #[test]
     fn apply_cpuid_linux_masks_and_advances() {
-        let mut c = MockCtx::new(GuestKind::Linux);
+        let mut c = MockCtx::new();
         c.set_gpr(gpr::RAX, 1); // leaf
         c.set_gpr(gpr::RCX, 0); // sub
         let host = [1, 1, 0xffff_ffff, 1];
@@ -227,7 +221,7 @@ mod tests {
 
     #[test]
     fn rdmsr_tsc_returns_and_advances() {
-        let mut c = MockCtx::new(GuestKind::Linux);
+        let mut c = MockCtx::new();
         let r = handle(&mut c, OwnedExit::MsrRead { index: 0x10, error: 0 });
         assert_eq!(r, Outcome::Continue);
         assert_eq!(c.get_gpr(gpr::RAX), 0x1234);
@@ -236,7 +230,7 @@ mod tests {
 
     #[test]
     fn rdmsr_efer_reads_vmcs() {
-        let mut c = MockCtx::new(GuestKind::Pvh);
+        let mut c = MockCtx::new();
         c.vmwrite(0x2806, 0x500); // EFER LME|LMA
         handle(&mut c, OwnedExit::MsrRead { index: 0xc000_0080, error: 0 });
         assert_eq!(c.get_gpr(gpr::RAX), 0x500);
@@ -244,7 +238,7 @@ mod tests {
 
     #[test]
     fn pio_in_sets_rax_from_device() {
-        let mut c = MockCtx::new(GuestKind::Linux);
+        let mut c = MockCtx::new();
         let r = handle(&mut c, OwnedExit::PioIn { port: 0x3f8, data: alloc::vec![0u8] });
         assert_eq!(r, Outcome::Continue);
         assert_eq!(c.get_gpr(gpr::RAX), 0x41); // device returned 'A'
@@ -253,7 +247,7 @@ mod tests {
 
     #[test]
     fn pio_out_delivers_value() {
-        let mut c = MockCtx::new(GuestKind::Linux);
+        let mut c = MockCtx::new();
         handle(&mut c, OwnedExit::PioOut { port: 0x3f8, data: alloc::vec![b'M'] });
         assert_eq!(c.pio_log.last(), Some(&(0x3f8, 1, true, b'M' as u64)));
     }

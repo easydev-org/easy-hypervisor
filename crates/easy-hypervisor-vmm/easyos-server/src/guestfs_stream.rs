@@ -46,11 +46,15 @@ fn read_file(path: &[u8]) -> Option<(e::SharedBuffer, usize)> {
     // file through the standard per-client session API.
     let open_ep = e::endpoint_named(b"fs-open-send")?;
     // The first fs access can race init finishing its last reconcile; retry the whole
-    // open+read a few times (the first attempt may transiently fail).
+    // open+read a few times on a transient failure. But a definitive "no such file"
+    // (ERR_NOENT) means the path is absent (e.g. probing for an alternative guest
+    // image) — return immediately instead of retrying 128 times.
     for _ in 0..128 {
         if let Some(sess) = e::FsSession::open(open_ep) {
-            if let Ok(v) = sess.try_read_all(path) {
-                return Some(v);
+            match sess.try_read_all(path) {
+                Ok(v) => return Some(v),
+                Err(e::fs::ERR_NOENT) => return None,
+                Err(_) => {}
             }
         }
         e::yield_now();
