@@ -127,7 +127,7 @@ impl I8042 {
         if let Some(cmd) = self.expect_ctrl_data.take() {
             match cmd {
                 0x60 => self.config = b,
-                0xD4 => self.kbd_command(b),
+                0xD4 => self.aux_command(b),
                 // 0xD2/0xD3 inject a byte into the keyboard/output path; ignore.
                 _ => {}
             }
@@ -180,6 +180,30 @@ impl I8042 {
                 self.outq.push_back(0xAA);
             }
             // Anything else: acknowledge so the driver's protocol always makes progress.
+            _ => self.outq.push_back(0xFA),
+        }
+    }
+
+    /// Handle a byte addressed to the auxiliary device (PS/2 mouse) via controller command 0xD4.
+    /// A real mouse answers reset (0xFF) with ACK 0xFA then 0xAA (self-test pass) then 0x00 (device
+    /// ID); enable (0xF4)/set-defaults(0xF6) with ACK. Without device ID 0x00 an OS's ps2 mouse driver
+    /// fails its reset/identify loop ("tried to reset mouse N times, giving up") and never gets a
+    /// pointing device. Kept minimal but protocol-correct so the driver's handshake completes.
+    fn aux_command(&mut self, b: u8) {
+        match b {
+            0xFF => {
+                // Reset: ACK, self-test OK, then mouse device id 0x00.
+                self.outq.push_back(0xFA);
+                self.outq.push_back(0xAA);
+                self.outq.push_back(0x00);
+            }
+            // Enable data reporting / set defaults / set sample rate|resolution (param follows) /
+            // set stream mode / resend: ACK.
+            0xF4 | 0xF6 | 0xF3 | 0xE8 | 0xEA | 0xFE | 0xE6 | 0xE7 | 0xE9 | 0xEB | 0xF0 | 0xF1 | 0xF2 => {
+                self.outq.push_back(0xFA);
+            }
+            // Get device id / status request: return device id 0x00.
+            0xF2 => self.outq.push_back(0x00),
             _ => self.outq.push_back(0xFA),
         }
     }
