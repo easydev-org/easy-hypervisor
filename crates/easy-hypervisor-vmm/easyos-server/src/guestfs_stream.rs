@@ -1,17 +1,12 @@
 //! VFS->region loader + Linux staging used by the easyemu VMM server on easyos.
 //!
 //! Route-B self-loading: the VMM server fetches its guest (bzImage + disk) from the squashfs rootfs
-//! via the fs server (ep50/51). It uses the DATASPACE protocol (`fs_read_all`): one PATH_OPEN to
-//! learn the size, then one READ_INTO that hands the fs server a SharedBuffer to decode the whole
-//! file into. This avoids the legacy chunk protocol entirely — the chunk READ_CHUNK copy target
-//! (P_DATA=512) overlaps the control area (P_PATH=1024), so doing it in the same control page
-//! clobbers the path/token mid-read. `fs_read_all` writes into a *separate* buffer, so the control
-//! page is never touched by file data.
+//! via the fs server using the standard per-client SESSION model (`easyrt::FsSession`). The VMM is
+//! handed the fs OPEN endpoint as a capability (manifest `IF_VMM` -> `FS_OPEN_SEND`, endpoint
+//! ordinal 0 for this role); `FsSession::open` negotiates a private session whose replies ride a
+//! private reply endpoint, so bulk reads are fully isolated from other clients.
 
-use libeasyrt as e;
-
-const FS_REQ: u64 = 50;
-const FS_REP: u64 = 51;
+use easyrt as e;
 
 const KERNEL_LOAD_GPA: u64 = 0x100000;
 const BOOT_PARAMS_GPA: u64 = 0x90000;
@@ -37,15 +32,24 @@ unsafe fn w32(p: *mut u8, off: usize, v: u32) {
     }
 }
 
-/// Fetch `path` from the fs server as one dataspace read. Returns the mapped buffer (the caller
-/// keeps it alive for as long as the copied data is needed) and its length.
+/// Fetch `path` from the fs server over a per-client session. Returns the mapped buffer (the
+/// caller keeps it alive for as long as the copied data is needed) and its length.
+///
+/// The VMM is granted the fs OPEN endpoint by init (manifest `IF_VMM` -> `FS_OPEN_SEND`); it is
+/// the first (and only) Endpoint capability in this role's grant order, so ordinal 0. We open one
+/// session and reuse it for every file (bzImage, disk, NetBSD/FreeBSD kernels).
 fn read_file(path: &[u8]) -> Option<(e::SharedBuffer, usize)> {
-    let mut ctl = e::SharedPage::map(e::find_cap_nth(e::CAP_SHAREDPAGE, 0)?, 4096)?;
-    // PATH_OPEN + READ_INTO are single-client on the fs channel; init is idle in its reconcile loop
-    // by the time the VMM runs. Retry a few times in case init is still finishing its last fs access.
-    for _ in 0..64 {
-        if let Some(r) = e::fs_read_all(FS_REQ, FS_REP, &mut ctl, path) {
-            return Some(r);
+    // The VMM declares FS_OPEN_SEND as its first endpoint-kind interface, so the fs
+    // server's OPEN/session endpoint is endpoint ordinal 0. Open a private session and
+    // read the whole file through the standard per-client session API.
+    let open_ep = e::find_endpoint_nth(0)?;
+    // The first fs access can race init finishing its last reconcile; retry the whole
+    // open+read a few times (the first attempt may transiently fail).
+    for _ in 0..128 {
+        if let Some(sess) = e::FsSession::open(open_ep) {
+            if let Ok(v) = sess.try_read_all(path) {
+                return Some(v);
+            }
         }
         e::yield_now();
     }
@@ -64,7 +68,6 @@ pub fn stage_linux_from_vfs(
 ) -> Option<u64> {
     let base = region_va as *mut u8;
     let (buf, len) = read_file(b"/guest/linux.bzImage")?;
-    e::log(0xC820 | (((len as u64) & 0xffff) << 16));
     if len < 0x220 {
         return None;
     }
@@ -119,7 +122,7 @@ pub fn stage_linux_from_vfs(
     // cmdline at 0x80000.
     let mut cmd = [0u8; 512];
     let mut cl = 0usize;
-    let prefix = b"earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 keep_bootcon nokaslr nopti clocksource=tsc tsc=reliable idle=poll nmi_watchdog=0 nohz=off ignore_loglevel nr_cpus=1 maxcpus=1 root=/dev/vda rw init=/init tsc_early_khz=";
+    let prefix = b"earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 keep_bootcon nokaslr nopti clocksource=tsc tsc=reliable nmi_watchdog=0 nohz=off ignore_loglevel nr_cpus=1 maxcpus=1 root=/dev/vda rw init=/init tsc_early_khz=";
     for &b in prefix {
         if cl < cmd.len() {
             cmd[cl] = b;
@@ -188,7 +191,6 @@ pub fn load_disk_from_vfs(disk_region_va: u64, max_len: usize) -> Option<usize> 
         return None;
     }
     let (buf, len) = read_file(b"/guest/rootfs.img")?;
-    e::log(0xC821 | (((len as u64) & 0xffff) << 16));
     if len > max_len {
         return None;
     }

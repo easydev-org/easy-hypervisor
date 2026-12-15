@@ -10,7 +10,7 @@
 
 extern crate alloc;
 extern crate easy_hypervisor_vmm;
-extern crate libeasyrt;
+extern crate easyrt;
 
 use alloc::boxed::Box;
 use easy_hypervisor_vmm::dispatch::{self, ExitCtx, Outcome};
@@ -147,15 +147,15 @@ impl ExitCtx for XCtx<'_> {
                     0x21 => {
                         if is_write {
                             let b = val as u8;
-                            if PIC_ICW == 1 { PIC_MASTER_BASE = b & 0xF8; PIC_ICW = 2; unsafe { libeasyrt::log(0xC8A0u64 | ((0x20u64)<<16) | ((b as u64 & 0xff)<<24)); } }
-                            else { PIC_MASTER_IMR = b; unsafe { libeasyrt::log(0xC8A2u64 | ((0x21u64)<<16) | ((b as u64 & 0xff)<<24)); } }
+                            if PIC_ICW == 1 { PIC_MASTER_BASE = b & 0xF8; PIC_ICW = 2; unsafe { easyrt::log(0xC8A0u64 | ((0x20u64)<<16) | ((b as u64 & 0xff)<<24)); } }
+                            else { PIC_MASTER_IMR = b; unsafe { easyrt::log(0xC8A2u64 | ((0x21u64)<<16) | ((b as u64 & 0xff)<<24)); } }
                             0
                         } else { PIC_MASTER_IMR as u64 }
                     }
                     0xa1 => {
                         if is_write {
                             let b = val as u8;
-                            if PIC_ICW == 2 { PIC_SLAVE_BASE = b & 0xF8; PIC_ICW = 3; unsafe { libeasyrt::log(0xC8A1u64 | ((0xa0u64)<<16) | ((b as u64 & 0xff)<<24)); } }
+                            if PIC_ICW == 2 { PIC_SLAVE_BASE = b & 0xF8; PIC_ICW = 3; unsafe { easyrt::log(0xC8A1u64 | ((0xa0u64)<<16) | ((b as u64 & 0xff)<<24)); } }
                             else { PIC_SLAVE_IMR = b; }
                             0
                         } else { PIC_SLAVE_IMR as u64 }
@@ -177,7 +177,9 @@ impl ExitCtx for XCtx<'_> {
                 0x0 => { // THR (write) / RBR (read) / DLL (when DLAB)
                     if is_write {
                         if LCR & 0x80 != 0 { DLL = val as u8; }
-                        else { libeasyrt::console_put(val as u8); }
+                        else {
+                            easyrt::console_put(val as u8);
+                        }
                     } else if LCR & 0x80 != 0 { return DLL as u64; }
                     else if RX_IDX < RX_LEN { let b = RX_BUF[RX_IDX]; RX_IDX += 1; return b as u64; }
                     else { return 0; }
@@ -414,13 +416,13 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let lma = (efer & (1u64 << 10)) != 0;
             if !long_locked && lma && cs_l {
                 long_locked = true;
-                libeasyrt::log(0xC7A0); // long mode locked
+                easyrt::log(0xC7A0); // long mode locked
             }
             let cr0 = sys.vmread(slot, 0x6800);
             if n < 30 {
-                libeasyrt::log(0xC7B0u64 | ((cr0 & 0xffff) << 16));
-                libeasyrt::log(0xC7B1u64 | ((efer & 0xffff) << 16));
-                libeasyrt::log(0xC7B2u64 | (((efer >> 16) & 0xffff) << 16));
+                easyrt::log(0xC7B0u64 | ((cr0 & 0xffff) << 16));
+                easyrt::log(0xC7B1u64 | ((efer & 0xffff) << 16));
+                easyrt::log(0xC7B2u64 | (((efer >> 16) & 0xffff) << 16));
             }
             // Once the guest has been seen in long mode (LMA=1 && CS.L=1), LOCK it: keep LMA=1 and
             // IA-32e entry-control set for all later entries. FreeBSD's pmap/virtio paths have windows
@@ -433,8 +435,8 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 sys.vmwrite(slot, 0x2806, efer_now);
                 if n < 30 {
                     let back = sys.vmread(slot, 0x2806);
-                    libeasyrt::log(0xC7B3u64 | ((back & 0xffff) << 16));
-                    libeasyrt::log(0xC7B4u64 | (((back >> 16) & 0xffff) << 16));
+                    easyrt::log(0xC7B3u64 | ((back & 0xffff) << 16));
+                    easyrt::log(0xC7B4u64 | (((back >> 16) & 0xffff) << 16));
                 }
             }
             let ent_now = if want64 { entc | (1u64 << 9) } else { entc & !(1u64 << 9) };
@@ -645,29 +647,29 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             unsafe { (*blk).service(&view, disk); }
         }
         let raw = vcpu.sys_mut().vcpu_run(slot);
-        if n < 12 { libeasyrt::log(0xDB00u64 | ((raw & 0xffff) << 16)); }
+        if n < 12 { easyrt::log(0xDB00u64 | ((raw & 0xffff) << 16)); }
         {
             let rip = vcpu.sys_mut().vmread(slot, 0x681e);
             if rip == 0x93b08a && n < 20 {
                 let q = vcpu.sys_mut().exitinfo(slot, 0);
-                libeasyrt::log(0xBE30u64 | ((raw & 0xffff) << 16));
-                libeasyrt::log(0xBE31u64 | ((q & 0xffff) << 16));
-                libeasyrt::log(0xBE32u64 | (((q >> 16) & 0xffff) << 16));
-                libeasyrt::log(0xBE33u64 | (((q >> 32) & 0xffff) << 16));
+                easyrt::log(0xBE30u64 | ((raw & 0xffff) << 16));
+                easyrt::log(0xBE31u64 | ((q & 0xffff) << 16));
+                easyrt::log(0xBE32u64 | (((q >> 16) & 0xffff) << 16));
+                easyrt::log(0xBE33u64 | (((q >> 32) & 0xffff) << 16));
             }
         }
         if n < 400 {
             let rip = vcpu.sys_mut().vmread(slot, 0x681e);
-            libeasyrt::log(0xDB01u64 | ((rip & 0xffff) << 16));
-            libeasyrt::log(0xDB02u64 | (((rip >> 16) & 0xffff) << 16));
-            libeasyrt::log(0xDB03u64 | (((rip >> 32) & 0xffff) << 16));
+            easyrt::log(0xDB01u64 | ((rip & 0xffff) << 16));
+            easyrt::log(0xDB02u64 | (((rip >> 16) & 0xffff) << 16));
+            easyrt::log(0xDB03u64 | (((rip >> 32) & 0xffff) << 16));
         }
         // Periodic RIP sample (allowed tag 0xDB04/05/06) every 5000 exits to see progress/spin.
         if n % 5000 == 0 {
             let rip = vcpu.sys_mut().vmread(slot, 0x681e);
-            libeasyrt::log(0xDB04u64 | ((rip & 0xffff) << 16));
-            libeasyrt::log(0xDB05u64 | (((rip >> 16) & 0xffff) << 16));
-            libeasyrt::log(0xDB06u64 | (((rip >> 32) & 0xffff) << 16));
+            easyrt::log(0xDB04u64 | ((rip & 0xffff) << 16));
+            easyrt::log(0xDB05u64 | (((rip >> 16) & 0xffff) << 16));
+            easyrt::log(0xDB06u64 | (((rip >> 32) & 0xffff) << 16));
         }
         // One-shot at the TSC delay/wait loop: dump R8 (tick threshold), RDI (start TSC), RAX:RDX
         // (current rdtsc at the last exit), plus RSP, to tell "r8 enormous" from "rdtsc frozen".
@@ -676,10 +678,10 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             if rip == 0xffff_ffff_8273_54c7 || rip == 0xffff_ffff_8273_54bc || rip == 0xffff_ffff_8273_54f2 {
                 tsc_hits += 1;
                 let emit = |base: u64, v: u64| {
-                    libeasyrt::log(base | ((v & 0xffff) << 16));
-                    libeasyrt::log(base + 1 | (((v >> 16) & 0xffff) << 16));
-                    libeasyrt::log(base + 2 | (((v >> 32) & 0xffff) << 16));
-                    libeasyrt::log(base + 3 | (((v >> 48) & 0xffff) << 16));
+                    easyrt::log(base | ((v & 0xffff) << 16));
+                    easyrt::log(base + 1 | (((v >> 16) & 0xffff) << 16));
+                    easyrt::log(base + 2 | (((v >> 32) & 0xffff) << 16));
+                    easyrt::log(base + 3 | (((v >> 48) & 0xffff) << 16));
                 };
                 emit(0xDBA0, vcpu.sys_mut().getgpr(slot, 8)); // R8 threshold
                 emit(0xDBA4, vcpu.sys_mut().getgpr(slot, 7)); // RDI start TSC
@@ -695,27 +697,27 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let rd = |gpa: u64| -> u64 { unsafe { core::ptr::read_volatile((region_va + (gpa & 0x0fff_ffff)) as *const u64) } };
             let p0 = rd(0x1000000);
             let p1 = rd(0x3f26440);
-            libeasyrt::log(0xDB70u64 | ((p0 & 0xffff) << 16));
-            libeasyrt::log(0xDB71u64 | (((p0 >> 16) & 0xffff) << 16));
-            libeasyrt::log(0xDB72u64 | (((p0 >> 32) & 0xffff) << 16));
-            libeasyrt::log(0xDB73u64 | ((p1 & 0xffff) << 16));
-            libeasyrt::log(0xDB74u64 | (((p1 >> 16) & 0xffff) << 16));
-            libeasyrt::log(0xDB75u64 | (((p1 >> 32) & 0xffff) << 16));
+            easyrt::log(0xDB70u64 | ((p0 & 0xffff) << 16));
+            easyrt::log(0xDB71u64 | (((p0 >> 16) & 0xffff) << 16));
+            easyrt::log(0xDB72u64 | (((p0 >> 32) & 0xffff) << 16));
+            easyrt::log(0xDB73u64 | ((p1 & 0xffff) << 16));
+            easyrt::log(0xDB74u64 | (((p1 >> 16) & 0xffff) << 16));
+            easyrt::log(0xDB75u64 | (((p1 >> 32) & 0xffff) << 16));
         }
         if raw == u64::MAX {
-            libeasyrt::console_write(b"[easyemu] vcpu_run u64::MAX\n");
+            easyrt::console_write(b"[easyemu] vcpu_run u64::MAX\n");
             return;
         }
         // Clear the VM-entry interrupt-info slot after each exit (nested KVM doesn't clear it).
         vcpu.sys_mut().vmwrite(slot, 0x4016, 0);
-        if n == 0 { libeasyrt::log(0xDE01);
+        if n == 0 { easyrt::log(0xDE01);
             unsafe {
             }
         }
-        if n % 1000 == 0 { libeasyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
+        if n % 1000 == 0 { easyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
         if r16 == 52 {
-            if kind == GuestKind::Pvh { static mut W: u64=0; unsafe { W+=1; if W%500==0 && W<=30000 { let rp=vcpu.sys_mut().vmread(slot,0x681e); libeasyrt::log(0xE0C5u64|((rp&0xffff)<<16)); libeasyrt::log(0xE0C6u64|(((rp>>16)&0xffff)<<16)); libeasyrt::log(0xE0C7u64|(((rp>>32)&0xffff)<<16)); } } }
+            if kind == GuestKind::Pvh { static mut W: u64=0; unsafe { W+=1; if W%500==0 && W<=30000 { let rp=vcpu.sys_mut().vmread(slot,0x681e); easyrt::log(0xE0C5u64|((rp&0xffff)<<16)); easyrt::log(0xE0C6u64|(((rp>>16)&0xffff)<<16)); easyrt::log(0xE0C7u64|(((rp>>32)&0xffff)<<16)); } } }
             // VMX preemption-timer exit. It fires regularly even after the guest switches clocksource to
             // tsc (when it stops re-arming MSR 0x6E0). Use it as the tick source: request a LAPIC tick so
             // the guest keeps getting timer interrupts (need_resched etc.). Re-arm the preemption timer so
@@ -787,13 +789,13 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let cr4 = vcpu.sys_mut().vmread(slot, 0x6804);
             let efer = vcpu.sys_mut().vmread(slot, 0x2806);
             let intr = vcpu.sys_mut().vmread(slot, 0x4016);
-            libeasyrt::log(0xC720u64 | ((ie & 0xffff) << 16));      // VM-instruction-error
-            libeasyrt::log(0xC701u64 | ((rip & 0xffff) << 16));
-            libeasyrt::log(0xC702u64 | (((rip >> 16) & 0xffff) << 16));
-            libeasyrt::log(0xC706u64 | ((cr0 & 0xffff) << 16));
-            libeasyrt::log(0xC708u64 | ((cr4 & 0xffff) << 16));
-            libeasyrt::log(0xC721u64 | ((efer & 0xffff) << 16));
-            libeasyrt::log(0xC730u64 | ((intr & 0xffff) << 16));     // 0x4016 intr-info
+            easyrt::log(0xC720u64 | ((ie & 0xffff) << 16));      // VM-instruction-error
+            easyrt::log(0xC701u64 | ((rip & 0xffff) << 16));
+            easyrt::log(0xC702u64 | (((rip >> 16) & 0xffff) << 16));
+            easyrt::log(0xC706u64 | ((cr0 & 0xffff) << 16));
+            easyrt::log(0xC708u64 | ((cr4 & 0xffff) << 16));
+            easyrt::log(0xC721u64 | ((efer & 0xffff) << 16));
+            easyrt::log(0xC730u64 | ((intr & 0xffff) << 16));     // 0x4016 intr-info
             // Control fields (error 7 = invalid control field). Log ENTRY/EXIT/PRIMARY/SECONDARY/PIN.
             let ent = vcpu.sys_mut().vmread(slot, 0x4012);
             let exi = vcpu.sys_mut().vmread(slot, 0x400c);
@@ -801,13 +803,13 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let sec = vcpu.sys_mut().vmread(slot, 0x401e);
             let pin = vcpu.sys_mut().vmread(slot, 0x4000);
             let eptp = vcpu.sys_mut().vmread(slot, 0x201a);
-            libeasyrt::log(0xC731u64 | ((ent & 0xffff) << 16));
-            libeasyrt::log(0xC732u64 | ((exi & 0xffff) << 16));
-            libeasyrt::log(0xC733u64 | ((pri & 0xffff) << 16));
-            libeasyrt::log(0xC734u64 | ((sec & 0xffff) << 16));
-            libeasyrt::log(0xC735u64 | ((pin & 0xffff) << 16));
-            libeasyrt::log(0xC736u64 | ((eptp & 0xffff) << 16));
-            libeasyrt::console_write(b"[easyemu] VMFAIL (VM-entry failed)\n");
+            easyrt::log(0xC731u64 | ((ent & 0xffff) << 16));
+            easyrt::log(0xC732u64 | ((exi & 0xffff) << 16));
+            easyrt::log(0xC733u64 | ((pri & 0xffff) << 16));
+            easyrt::log(0xC734u64 | ((sec & 0xffff) << 16));
+            easyrt::log(0xC735u64 | ((pin & 0xffff) << 16));
+            easyrt::log(0xC736u64 | ((eptp & 0xffff) << 16));
+            easyrt::console_write(b"[easyemu] VMFAIL (VM-entry failed)\n");
             return;
         }
         if r16 == 0 {
@@ -824,11 +826,11 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 let vec = info & 0xff;
                 let cr2 = vcpu.sys_mut().exitinfo(slot, 30);
                 let rif = vcpu.sys_mut().vmread(slot, 0x681e);
-                libeasyrt::log(0xC701u64 | ((vec & 0xffff) << 16));       // vector
-                libeasyrt::log(0xC704u64 | ((cr2 & 0xffff) << 16));       // CR2 lo
-                libeasyrt::log(0xC705u64 | (((cr2 >> 16) & 0xffff) << 16));
-                libeasyrt::log(0xC706u64 | (((cr2 >> 32) & 0xffff) << 16)); // CR2 hi
-                libeasyrt::log(0xC707u64 | ((rif & 0xffff) << 16));       // faulting RIP lo
+                easyrt::log(0xC701u64 | ((vec & 0xffff) << 16));       // vector
+                easyrt::log(0xC704u64 | ((cr2 & 0xffff) << 16));       // CR2 lo
+                easyrt::log(0xC705u64 | (((cr2 >> 16) & 0xffff) << 16));
+                easyrt::log(0xC706u64 | (((cr2 >> 32) & 0xffff) << 16)); // CR2 hi
+                easyrt::log(0xC707u64 | ((rif & 0xffff) << 16));       // faulting RIP lo
             } } }
             n += 1;
             if n >= 400_000_000 { break; }
@@ -840,18 +842,18 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let cr0 = vcpu.sys_mut().vmread(slot, 0x6800);
             let cr3 = vcpu.sys_mut().vmread(slot, 0x6802);
             let cr4 = vcpu.sys_mut().vmread(slot, 0x6804);
-            libeasyrt::log(0xC701u64 | ((rip & 0xffff) << 16));       // RIP lo (C7 allowed)
-            libeasyrt::log(0xC702u64 | (((rip >> 16) & 0xffff) << 16));
-            libeasyrt::log(0xC703u64 | (((rip >> 32) & 0xffff) << 16));
-            libeasyrt::log(0xC704u64 | ((cr2 & 0xffff) << 16));       // CR2 (faulting addr)
-            libeasyrt::log(0xC705u64 | (((cr2 >> 16) & 0xffff) << 16));
-            libeasyrt::log(0xC709u64 | (((cr2 >> 32) & 0xffff) << 16));
-            libeasyrt::log(0xC70Au64 | (((cr2 >> 48) & 0xffff) << 16));
-            libeasyrt::log(0xC70Bu64 | (((rip >> 32) & 0xffff) << 16));
-            libeasyrt::log(0xC70Cu64 | (((rip >> 48) & 0xffff) << 16));
-            libeasyrt::log(0xC706u64 | ((cr0 & 0xffff) << 16));
-            libeasyrt::log(0xC707u64 | ((cr3 & 0xffff) << 16));       // CR3 lo
-            libeasyrt::log(0xC708u64 | ((cr4 & 0xffff) << 16));
+            easyrt::log(0xC701u64 | ((rip & 0xffff) << 16));       // RIP lo (C7 allowed)
+            easyrt::log(0xC702u64 | (((rip >> 16) & 0xffff) << 16));
+            easyrt::log(0xC703u64 | (((rip >> 32) & 0xffff) << 16));
+            easyrt::log(0xC704u64 | ((cr2 & 0xffff) << 16));       // CR2 (faulting addr)
+            easyrt::log(0xC705u64 | (((cr2 >> 16) & 0xffff) << 16));
+            easyrt::log(0xC709u64 | (((cr2 >> 32) & 0xffff) << 16));
+            easyrt::log(0xC70Au64 | (((cr2 >> 48) & 0xffff) << 16));
+            easyrt::log(0xC70Bu64 | (((rip >> 32) & 0xffff) << 16));
+            easyrt::log(0xC70Cu64 | (((rip >> 48) & 0xffff) << 16));
+            easyrt::log(0xC706u64 | ((cr0 & 0xffff) << 16));
+            easyrt::log(0xC707u64 | ((cr3 & 0xffff) << 16));       // CR3 lo
+            easyrt::log(0xC708u64 | ((cr4 & 0xffff) << 16));
             // Walk the guest's page tables (CR3) for the faulting VA to see if the walk target is
             // outside the 256 MiB region/EPT. Dump PML4E/PDPTE/PDE/PTE (tags C710..C717).
             let va = cr2;
@@ -864,21 +866,21 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let e4 = rdw(c3 + i4 * 8);
             let e3 = rdw((e4 & 0x000f_ffff_ffff_f000) + i3 * 8);
             let e2 = rdw((e3 & 0x000f_ffff_ffff_f000) + i2 * 8);
-            libeasyrt::log(0xC710u64 | ((c3 & 0xffff) << 16));       // CR3 low (region offset)
-            libeasyrt::log(0xC711u64 | ((e4 & 0xffff) << 16));       // PML4E low
-            libeasyrt::log(0xC712u64 | (((e4 >> 16) & 0xffff) << 16));
-            libeasyrt::log(0xC713u64 | ((e3 & 0xffff) << 16));       // PDPTE low
-            libeasyrt::log(0xC714u64 | (((e3 >> 16) & 0xffff) << 16));
-            libeasyrt::log(0xC715u64 | ((e2 & 0xffff) << 16));       // PDE low
-            libeasyrt::log(0xC716u64 | (((e2 >> 16) & 0xffff) << 16));
-            libeasyrt::log(0xC717u64 | (((va >> 32) & 0xffff) << 16)); // VA high bits
+            easyrt::log(0xC710u64 | ((c3 & 0xffff) << 16));       // CR3 low (region offset)
+            easyrt::log(0xC711u64 | ((e4 & 0xffff) << 16));       // PML4E low
+            easyrt::log(0xC712u64 | (((e4 >> 16) & 0xffff) << 16));
+            easyrt::log(0xC713u64 | ((e3 & 0xffff) << 16));       // PDPTE low
+            easyrt::log(0xC714u64 | (((e3 >> 16) & 0xffff) << 16));
+            easyrt::log(0xC715u64 | ((e2 & 0xffff) << 16));       // PDE low
+            easyrt::log(0xC716u64 | (((e2 >> 16) & 0xffff) << 16));
+            easyrt::log(0xC717u64 | (((va >> 32) & 0xffff) << 16)); // VA high bits
             let _ = i1;
             let ie = vcpu.sys_mut().exitinfo(slot, 0); // VM-instruction-error (on VM-entry failure)
             let efer = vcpu.sys_mut().vmread(slot, 0x2806);
             let pat = vcpu.sys_mut().vmread(slot, 0x2804);
-            libeasyrt::log(0xC720u64 | ((ie & 0xffff) << 16));        // VM-instruction-error
-            libeasyrt::log(0xC721u64 | ((efer & 0xffff) << 16));      // EFER
-            libeasyrt::log(0xC722u64 | ((pat & 0xffff) << 16));       // PAT low
+            easyrt::log(0xC720u64 | ((ie & 0xffff) << 16));        // VM-instruction-error
+            easyrt::log(0xC721u64 | ((efer & 0xffff) << 16));      // EFER
+            easyrt::log(0xC722u64 | ((pat & 0xffff) << 16));       // PAT low
             {
                 // Post-fault guest memory: did the decompressor's `add [0x118a002],rax` GDT-base
                 // patch take effect (base should be 0x118a010)? And what is RSP? And entry bytes?
@@ -886,32 +888,32 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 let gdt_base = rd(0x118a002);   // patched GDT base field
                 let gdt2 = rd(0x118a020);       // GDT selector 0x10 target
                 let rsp = vcpu.sys_mut().vmread(slot, 0x681c);
-                libeasyrt::log(0xC730u64 | ((gdt_base & 0xffff) << 16));
-                libeasyrt::log(0xC731u64 | (((gdt_base >> 16) & 0xffff) << 16));
-                libeasyrt::log(0xC732u64 | (((gdt_base >> 32) & 0xffff) << 16));
-                libeasyrt::log(0xC733u64 | ((gdt2 & 0xffff) << 16));
-                libeasyrt::log(0xC734u64 | (((gdt2 >> 16) & 0xffff) << 16));
-                libeasyrt::log(0xC735u64 | (((gdt2 >> 32) & 0xffff) << 16));
-                libeasyrt::log(0xC736u64 | ((rsp & 0xffff) << 16));
-                libeasyrt::log(0xC737u64 | (((rsp >> 16) & 0xffff) << 16));
-                libeasyrt::log(0xC738u64 | (((rsp >> 32) & 0xffff) << 16));
+                easyrt::log(0xC730u64 | ((gdt_base & 0xffff) << 16));
+                easyrt::log(0xC731u64 | (((gdt_base >> 16) & 0xffff) << 16));
+                easyrt::log(0xC732u64 | (((gdt_base >> 32) & 0xffff) << 16));
+                easyrt::log(0xC733u64 | ((gdt2 & 0xffff) << 16));
+                easyrt::log(0xC734u64 | (((gdt2 >> 16) & 0xffff) << 16));
+                easyrt::log(0xC735u64 | (((gdt2 >> 32) & 0xffff) << 16));
+                easyrt::log(0xC736u64 | ((rsp & 0xffff) << 16));
+                easyrt::log(0xC737u64 | (((rsp >> 16) & 0xffff) << 16));
+                easyrt::log(0xC738u64 | (((rsp >> 32) & 0xffff) << 16));
                 // The decompressor computes RSP from [rsi+0x260](init_size) and [rsi+0x230](align)
                 // with rsi=boot_params=0x90000. RSP at fault was 0x1fff99000 (huge) -> init_size or
                 // alignment is being read wrong. Dump what's actually at boot_params+0x230/+0x260.
                 let a230 = rd(0x90230);
                 let a260 = rd(0x90260);
-                libeasyrt::log(0xC740u64 | ((a230 & 0xffff) << 16));
-                libeasyrt::log(0xC741u64 | ((a260 & 0xffff) << 16));
-                libeasyrt::log(0xC742u64 | (((a260 >> 16) & 0xffff) << 16));
+                easyrt::log(0xC740u64 | ((a230 & 0xffff) << 16));
+                easyrt::log(0xC741u64 | ((a260 & 0xffff) << 16));
+                easyrt::log(0xC742u64 | (((a260 >> 16) & 0xffff) << 16));
                 // entry bytes at 0x100200 to confirm the staged image
                 let e0 = rd(0x100200);
-                libeasyrt::log(0xC743u64 | ((e0 & 0xffff) << 16));
+                easyrt::log(0xC743u64 | ((e0 & 0xffff) << 16));
             }
-            libeasyrt::console_write(b"[easyemu] TRIPLE FAULT at mov cr0 (paging enable)\n");
+            easyrt::console_write(b"[easyemu] TRIPLE FAULT at mov cr0 (paging enable)\n");
             return;
         }
         if r16 == 10 {
-            libeasyrt::log(0xDE0A);
+            easyrt::log(0xDE0A);
             // CPUID VM-exit: leaf=EAX, subleaf=ECX. Execute host CPUID, apply the shared guest policy,
             // write EAX:EBX:ECX:EDX back, advance RIP by 2 (CPUID length).
             let mut c = XCtx {
@@ -922,9 +924,9 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             let sub = c.get_gpr(1) as u32;  // RCX
             if n < 30 {
                 let rr = c.vmread(0x681e);
-                libeasyrt::log(0xDB10u64 | ((rr & 0xffff) << 16));
-                libeasyrt::log(0xDB11u64 | (((rr >> 16) & 0xffff) << 16));
-                libeasyrt::log(0xDB12u64 | ((leaf as u64 & 0xffff) << 16)); // leaf
+                easyrt::log(0xDB10u64 | ((rr & 0xffff) << 16));
+                easyrt::log(0xDB11u64 | (((rr >> 16) & 0xffff) << 16));
+                easyrt::log(0xDB12u64 | ((leaf as u64 & 0xffff) << 16)); // leaf
             }
             let (a, b, cc, d);
             unsafe {
@@ -950,7 +952,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             if n >= 400_000_000 { break; }
             continue;
         }
-        if r16 == 12 && n < 64 { libeasyrt::log(0xDE02 | (12u64 << 16)); }
+        if r16 == 12 && n < 64 { easyrt::log(0xDE02 | (12u64 << 16)); }
         if r16 == 12 {
             // HLT: the guest is idle-waiting. The shared dispatch returns Continue but does not advance
             // RIP, so a guest that HLTs without a pending timer IRQ would re-enter the same HLT forever
@@ -961,9 +963,9 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 hlt_seen = true;
                 // First halt: dump guest state (cleanly spaced tags) to tell panic-halt from idle-wait.
                 let emit = |base: u64, v: u64| {
-                    libeasyrt::log(base | ((v & 0xffff) << 16));
-                    libeasyrt::log(base + 1 | (((v >> 16) & 0xffff) << 16));
-                    libeasyrt::log(base + 2 | (((v >> 32) & 0xffff) << 16));
+                    easyrt::log(base | ((v & 0xffff) << 16));
+                    easyrt::log(base + 1 | (((v >> 16) & 0xffff) << 16));
+                    easyrt::log(base + 2 | (((v >> 32) & 0xffff) << 16));
                 };
                 emit(0xDB40, rip);
                 emit(0xDB44, vcpu.sys_mut().getgpr(slot, 7)); // RDI
@@ -1071,7 +1073,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
 
         let ex = match easy_hypervisor_vmm::hv_easyos::from_easyos(vcpu.sys_mut(), slot, raw) {
             Ok(e) => e,
-            Err(_) => { libeasyrt::console_write(b"[easyemu] from_easyos err\n"); libeasyrt::log(0xEE_0010); return; }
+            Err(_) => { easyrt::console_write(b"[easyemu] from_easyos err\n"); easyrt::log(0xEE_0010); return; }
         };
         // Capture kvmclock MSR setup (SYSTEM_TIME_NEW 0x4b564d01, WALL_CLOCK 0x4b564d00) so we can
         // fill the pvclock struct each exit. EAX:EDX hold the GPA (| enable bit for SYSTEM_TIME).
@@ -1080,7 +1082,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 let gpa = *data;
                 kvmclock_gpa = gpa & !0x1;
                 kvmclock_on = (*index == 0x4b56_4d00) || (gpa & 0x1) != 0;
-                libeasyrt::log(0xE001 | ((kvmclock_gpa & 0xffff) << 16));
+                easyrt::log(0xE001 | ((kvmclock_gpa & 0xffff) << 16));
             }
             // Apply guest MSRs that live in VMCS guest state. WRMSR to these must update the VMCS
             // (EFER → 0x2806, FS_BASE → 0x680e, GS_BASE → 0x6810), otherwise a later VM-entry has an
@@ -1094,7 +1096,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     let efer = if pg { *data } else { *data & !(1u64 << 10) };
                     vcpu.sys_mut().vmwrite(slot, 0x2806, efer);
                     let back = vcpu.sys_mut().vmread(slot, 0x2806);
-                    if back != efer { libeasyrt::log(0xE0F0 | ((back & 0xffff) << 16)); }
+                    if back != efer { easyrt::log(0xE0F0 | ((back & 0xffff) << 16)); }
                 }
                 0xc000_0100 => vcpu.sys_mut().vmwrite(slot, 0x680e, *data), // FS_BASE
                 0xc000_0101 => vcpu.sys_mut().vmwrite(slot, 0x6810, *data), // GS_BASE
@@ -1122,14 +1124,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         };
         tsc = new_tsc;
         n += 1;
-        if n <= 30 || n % 5000 == 0 { libeasyrt::log(0xEE00u64 | ((n & 0xffff) << 16)); }
+        if n <= 30 || n % 5000 == 0 { easyrt::log(0xEE00u64 | ((n & 0xffff) << 16)); }
         match out {
             Outcome::Shutdown | Outcome::Error => break,
             Outcome::Continue => {}
         }
         if n >= 400_000_000 { break; }
     }
-    libeasyrt::log(0xDE0B | (((n.min(0xffff)) as u64) << 16));
+    easyrt::log(0xDE0B | (((n.min(0xffff)) as u64) << 16));
 }
 
 /// Service one MMIO MOV at guest RIP touching virtio-mmio offset `off`. Returns true if handled.
@@ -1351,51 +1353,49 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    libeasyrt::console_write(b"[easyemu] enter BUILD=2026a\n");
+    easyrt::console_write(b"[easyemu] enter BUILD=2026a\n");
     // Unique build marker (allowed tag 0xE1xx) so we can prove the running server binary is the freshly
     // built one (guards against the intermittent 'can't find crate core' leaving a stale binary).
-    libeasyrt::log(0xE1AAu64 | ((0xBEEFu64) << 16));
-    libeasyrt::log(LOG_UP);
-    libeasyrt::console_write(b"[easyemu] up, building hv\n");
+    easyrt::log(0xE1AAu64 | ((0xBEEFu64) << 16));
+    easyrt::log(LOG_UP);
+    easyrt::console_write(b"[easyemu] up, building hv\n");
 
     let hv = EasyosHv::with_factory(|| Box::new(easy_hypervisor_vmm::hv_easyos::RealSys));
-    libeasyrt::console_write(b"[easyemu] hv built\n");
-    libeasyrt::console_write(b"[easyemu] find_region/create_vm\n");
-    let vm = match libeasyrt::find_region() {
+    easyrt::console_write(b"[easyemu] hv built\n");
+    easyrt::console_write(b"[easyemu] find_region/create_vm\n");
+    let vm = match easyrt::find_region() {
         Some(slot) => hv.adopt_region(slot as u64),
         None => hv.create_vm(256 * 1024 * 1024),
     };
     let vm = match vm {
         Ok(vm) => vm,
-        Err(_) => { libeasyrt::console_write(b"[easyemu] vm fail\n"); libeasyrt::log(0xEE_0001); libeasyrt::exit(1); }
+        Err(_) => { easyrt::console_write(b"[easyemu] vm fail\n"); easyrt::log(0xEE_0001); easyrt::exit(1); }
     };
-    libeasyrt::console_write(b"[easyemu] vm ok\n");
-    libeasyrt::log(LOG_VM);
+    easyrt::console_write(b"[easyemu] vm ok\n");
+    easyrt::log(LOG_VM);
 
     let mut vcpu = match vm.create_vcpu(0) {
         Ok(v) => v,
-        Err(_) => { libeasyrt::console_write(b"[easyemu] vcpu fail\n"); libeasyrt::log(0xEE_0002); libeasyrt::exit(2); }
+        Err(_) => { easyrt::console_write(b"[easyemu] vcpu fail\n"); easyrt::log(0xEE_0002); easyrt::exit(2); }
     };
-    libeasyrt::console_write(b"[easyemu] vcpu ok\n");
-    libeasyrt::log(LOG_VC);
+    easyrt::console_write(b"[easyemu] vcpu ok\n");
+    easyrt::log(LOG_VC);
 
     let (rva, rpa, _pg) = vcpu.region();
     let region_len = 256u64 * 1024 * 1024;
     // Route-B self-loading: if init granted us the VFS shared page (we were started as a declared
     // service from the easyfs rootfs), fetch the guest kernel + disk from /guest/ and stage them
     // ourselves — the kernel staged nothing. Otherwise fall back to the kernel-staged region.
-    if libeasyrt::find_cap_nth(libeasyrt::CAP_SHAREDPAGE, 0).is_some() {
+    if easyrt::find_cap_nth(easyrt::CAP_SHAREDPAGE, 0).is_some() {
         {
-            libeasyrt::console_write(b"[easyemu] route-B: self-loading guest from VFS\n");
-            libeasyrt::log(0xC830);
+            easyrt::console_write(b"[easyemu] route-B: self-loading guest from VFS\n");
             // Disk first (so we know the sector count to record for virtio-blk).
             let mut sectors = unsafe { core::ptr::read_volatile((rva + 0x1028) as *const u64) };
-            if let Some(dslot) = libeasyrt::find_cap_nth(libeasyrt::CAP_REGION, 1) {
-                if let Some(dva) = libeasyrt::region_map(dslot) {
+            if let Some(dslot) = easyrt::find_cap_nth(easyrt::CAP_REGION, 1) {
+                if let Some(dva) = easyrt::region_map(dslot) {
                     let dcap = (region_len) as usize; // safety cap
                     if let Some(dl) = guestfs_stream::load_disk_from_vfs(dva as u64, dcap) {
                         sectors = (dl / 512) as u64;
-                        libeasyrt::log(0xC831u64 | ((((dl / 512) as u64) & 0xffff) << 16));
                     }
                 }
             }
@@ -1409,12 +1409,11 @@ pub extern "C" fn _start() -> ! {
                 // Not Linux: try a PVH ELF (FreeBSD first, then NetBSD). Each attempt does its own
                 // read_file which returns None cleanly when the path is absent.
                 if guestfs_stream::stage_pvh_from_vfs(b"/guest/netbsd.elf", rva, true).is_some() {
-                    libeasyrt::console_write(b"[easyemu] route-B: staged NetBSD PVH guest\n");
+                    easyrt::console_write(b"[easyemu] route-B: staged NetBSD PVH guest\n");
                 } else if guestfs_stream::stage_pvh_from_vfs(b"/guest/bsd.elf", rva, false).is_some() {
-                    libeasyrt::console_write(b"[easyemu] route-B: staged FreeBSD PVH guest\n");
+                    easyrt::console_write(b"[easyemu] route-B: staged FreeBSD PVH guest\n");
                 } else {
-                    libeasyrt::console_write(b"[easyemu] route-B: guest image not found, using kernel-staged region\n");
-                    libeasyrt::log(0xC832);
+                    easyrt::console_write(b"[easyemu] route-B: guest image not found, using kernel-staged region\n");
                 }
             }
         }
@@ -1422,11 +1421,11 @@ pub extern "C" fn _start() -> ! {
     let pvh_mode = unsafe { core::ptr::read_volatile((rva + 0x1008) as *const u8) } == 1;
     let elf_entry = unsafe { core::ptr::read_volatile((rva + 0x1000) as *const u64) };
     { let p4 = unsafe { core::ptr::read_volatile((rva + 0x4000) as *const u64) }; let p5 = unsafe { core::ptr::read_volatile((rva + 0x5000) as *const u64) }; let p6 = unsafe { core::ptr::read_volatile((rva + 0x6000) as *const u64) };
-      libeasyrt::log(0xE020u64 | ((p4 & 0xffff) << 16)); libeasyrt::log(0xE021u64 | ((p5 & 0xffff) << 16)); libeasyrt::log(0xE022u64 | ((p6 & 0xffff) << 16)); }
-    libeasyrt::log(0xE010u64 | ((elf_entry & 0xffff) << 16));
-    libeasyrt::log(0xE011u64 | (((elf_entry >> 16) & 0xffff) << 16));
-    libeasyrt::log(0xE012u64 | (((elf_entry >> 32) & 0xffff) << 16));
-    libeasyrt::log(0xE013u64 | ((pvh_mode as u64) << 16));
+      easyrt::log(0xE020u64 | ((p4 & 0xffff) << 16)); easyrt::log(0xE021u64 | ((p5 & 0xffff) << 16)); easyrt::log(0xE022u64 | ((p6 & 0xffff) << 16)); }
+    easyrt::log(0xE010u64 | ((elf_entry & 0xffff) << 16));
+    easyrt::log(0xE011u64 | (((elf_entry >> 16) & 0xffff) << 16));
+    easyrt::log(0xE012u64 | (((elf_entry >> 32) & 0xffff) << 16));
+    easyrt::log(0xE013u64 | ((pvh_mode as u64) << 16));
     // NetBSD flag (region+0x1030): 1 => keep the IOAPIC TRAPPED so service_ioapic captures the vector
     // NetBSD wires the virtio IRQ to (GSI 5). FreeBSD leaves it 0: the IOAPIC is EPT-mapped (set up in
     // setup_vmcs_pvh via ept::map_ioapic_pvh) because FreeBSD walks its DMAP to the IOAPIC early.
@@ -1459,9 +1458,9 @@ pub extern "C" fn _start() -> ! {
         vcpu.setup_vmcs_linux(0x100200)
     };
     if setup.is_err() {
-        libeasyrt::console_write(b"[easyemu] setup fail\n");
-        libeasyrt::log(0xEE_0003);
-        libeasyrt::exit(3);
+        easyrt::console_write(b"[easyemu] setup fail\n");
+        easyrt::log(0xEE_0003);
+        easyrt::exit(3);
     }
     // Trap the COM1 serial port so the guest's console writes reach our console model. The VMCS IO
     // bitmap was programmed by the kernel at vcpu creation (VMCS 0x2000/0x2002); the setup_* primary
@@ -1486,7 +1485,7 @@ pub extern "C" fn _start() -> ! {
         // TRAPPED so the WRMSR handler shadows it (setmsrshadow which=1) and run() loads the physical
         // KERNEL_GS_BASE per entry — the same mechanism that fixed Linux glibc. (Was passthrough.)
     }
-    libeasyrt::console_write(if pvh_mode { b"[easyemu] setup ok (PVH), running\n" } else { b"[easyemu] setup ok (Linux), running\n" });
+    easyrt::console_write(if pvh_mode { b"[easyemu] setup ok (PVH), running\n" } else { b"[easyemu] setup ok (Linux), running\n" });
     // Read back the VMCS guest state right after setup (before the run loop mutates anything), to
     // confirm what setup_vmcs_linux actually programmed (esp. CR0.PG).
     {
@@ -1495,46 +1494,46 @@ pub extern "C" fn _start() -> ! {
         let sc4 = vcpu.sys_mut().vmread(slot, 0x6804);
         let sefer = vcpu.sys_mut().vmread(slot, 0x2806);
         let srip = vcpu.sys_mut().vmread(slot, 0x681e);
-        libeasyrt::log(0xC7C0u64 | ((sc0 & 0xffff) << 16));
-        libeasyrt::log(0xC7C1u64 | (((sc0 >> 16) & 0xffff) << 16));
-        libeasyrt::log(0xC7C2u64 | ((sc4 & 0xffff) << 16));
-        libeasyrt::log(0xC7C3u64 | ((sefer & 0xffff) << 16));
-        libeasyrt::log(0xC7C4u64 | ((srip & 0xffff) << 16));
-        libeasyrt::log(0xC7C5u64 | (((srip >> 16) & 0xffff) << 16));
+        easyrt::log(0xC7C0u64 | ((sc0 & 0xffff) << 16));
+        easyrt::log(0xC7C1u64 | (((sc0 >> 16) & 0xffff) << 16));
+        easyrt::log(0xC7C2u64 | ((sc4 & 0xffff) << 16));
+        easyrt::log(0xC7C3u64 | ((sefer & 0xffff) << 16));
+        easyrt::log(0xC7C4u64 | ((srip & 0xffff) << 16));
+        easyrt::log(0xC7C5u64 | (((srip >> 16) & 0xffff) << 16));
         let sent = vcpu.sys_mut().vmread(slot, 0x4012);
         let spar = vcpu.sys_mut().vmread(slot, 0x4002);
         let ssec = vcpu.sys_mut().vmread(slot, 0x401e);
         let scsar = vcpu.sys_mut().vmread(slot, 0x4816);
         let srfl = vcpu.sys_mut().vmread(slot, 0x6820);
-        libeasyrt::log(0xC7C6u64 | ((sent & 0xffff) << 16));
-        libeasyrt::log(0xC7C7u64 | ((spar & 0xffff) << 16));
-        libeasyrt::log(0xC7C8u64 | ((ssec & 0xffff) << 16));
-        libeasyrt::log(0xC7C9u64 | ((scsar & 0xffff) << 16));
-        libeasyrt::log(0xC7CAu64 | ((srfl & 0xffff) << 16));
+        easyrt::log(0xC7C6u64 | ((sent & 0xffff) << 16));
+        easyrt::log(0xC7C7u64 | ((spar & 0xffff) << 16));
+        easyrt::log(0xC7C8u64 | ((ssec & 0xffff) << 16));
+        easyrt::log(0xC7C9u64 | ((scsar & 0xffff) << 16));
+        easyrt::log(0xC7CAu64 | ((srfl & 0xffff) << 16));
     }
-    libeasyrt::log(0xDE20);
-    libeasyrt::log(LOG_RUN);
-    libeasyrt::log(0xC760u64 | ((rva & 0xffff) << 16));
-    libeasyrt::log(0xC761u64 | (((rva >> 16) & 0xffff) << 16));
-    libeasyrt::log(0xC762u64 | (((rva >> 32) & 0xffff) << 16));
-    libeasyrt::log(0xC763u64 | ((rpa & 0xffff) << 16));
-    libeasyrt::log(0xC764u64 | (((rpa >> 16) & 0xffff) << 16));
+    easyrt::log(0xDE20);
+    easyrt::log(LOG_RUN);
+    easyrt::log(0xC760u64 | ((rva & 0xffff) << 16));
+    easyrt::log(0xC761u64 | (((rva >> 16) & 0xffff) << 16));
+    easyrt::log(0xC762u64 | (((rva >> 32) & 0xffff) << 16));
+    easyrt::log(0xC763u64 | ((rpa & 0xffff) << 16));
+    easyrt::log(0xC764u64 | (((rpa >> 16) & 0xffff) << 16));
     let q = |off: u64| -> u64 { unsafe { core::ptr::read_volatile((rva + off) as *const u64) } };
-    libeasyrt::log(0xC765u64 | ((q(0x200000) & 0xffff) << 16));
-    libeasyrt::log(0xC766u64 | (((q(0x200000) >> 16) & 0xffff) << 16));
-    libeasyrt::log(0xC767u64 | ((q(0x93b000) & 0xffff) << 16));
-    libeasyrt::log(0xC768u64 | (((q(0x93b000) >> 16) & 0xffff) << 16));
+    easyrt::log(0xC765u64 | ((q(0x200000) & 0xffff) << 16));
+    easyrt::log(0xC766u64 | (((q(0x200000) >> 16) & 0xffff) << 16));
+    easyrt::log(0xC767u64 | ((q(0x93b000) & 0xffff) << 16));
+    easyrt::log(0xC768u64 | (((q(0x93b000) >> 16) & 0xffff) << 16));
     // Map the kernel-granted disk region (region cap #1) and read the virtio-mmio base from RAM.
     let virt_base = unsafe { core::ptr::read_volatile((rva + 0x1020) as *const u64) };
     let virt_base = if virt_base == 0 { VIRT_MMIO_BASE_DEFAULT } else { virt_base };
     let cap_sectors = unsafe { core::ptr::read_volatile((rva + 0x1028) as *const u64) };
     let mut disk_va = 0u64;
     let mut disk_len = 0u64;
-    if let Some(slot) = libeasyrt::find_cap_nth(libeasyrt::CAP_REGION, 1) {
-        if let Some(va) = libeasyrt::region_map(slot) { disk_va = va as u64; }
+    if let Some(slot) = easyrt::find_cap_nth(easyrt::CAP_REGION, 1) {
+        if let Some(va) = easyrt::region_map(slot) { disk_va = va as u64; }
         disk_len = cap_sectors * 512;
     }
-    libeasyrt::log(LOG_BLK | ((virt_base & 0xffff) << 16));
+    easyrt::log(LOG_BLK | ((virt_base & 0xffff) << 16));
     let mut blk = VirtioBlkMmio::new(disk_len);
     let blk_ptr: *mut VirtioBlkMmio = &mut blk;
     // Second virtio-mmio device: virtio-NET (transport 1), from the SHARED backend-neutral core with
@@ -1558,7 +1557,7 @@ pub extern "C" fn _start() -> ! {
     }
     run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr, net_ptr, guest_kind);
 
-    libeasyrt::console_write(b"[easyemu] guest loop ended\n");
-    libeasyrt::log(LOG_OK);
-    libeasyrt::exit(0);
+    easyrt::console_write(b"[easyemu] guest loop ended\n");
+    easyrt::log(LOG_OK);
+    easyrt::exit(0);
 }
