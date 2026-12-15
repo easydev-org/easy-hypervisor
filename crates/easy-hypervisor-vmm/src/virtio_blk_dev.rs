@@ -196,16 +196,20 @@ impl VirtioBlkMmio {
 
     /// Program the ring addresses from the last MMIO writes and service every available request
     /// against `disk`. Returns the number of requests completed (0 = nothing to do).
-    pub fn service<M: GuestMem>(&mut self, mem: &M, disk: &[u8]) -> u32 {
+    pub fn service<M: GuestMem>(&mut self, mem: &M, disk: &mut [u8]) -> u32 {
         if !self.ring.ready || self.desc == 0 {
             return 0;
         }
         self.ring.desc = self.desc;
         self.ring.avail = self.avail;
         self.ring.used = self.used;
-        let disk: &[u8] = disk;
         let mut done = 0u32;
-        let drained = self.ring.drain(mem, |_head, chain| Some(serve(chain, mem, disk)));
+        let dp = disk.as_mut_ptr();
+        let dlen = disk.len();
+        let drained = self.ring.drain(mem, |_head, chain| {
+            let d = unsafe { core::slice::from_raw_parts_mut(dp, dlen) };
+            Some(serve(chain, mem, d))
+        });
         done += drained.serviced;
         if drained.any_used {
             self.interrupt_status |= 1;
@@ -215,7 +219,7 @@ impl VirtioBlkMmio {
 }
 
 /// Serve one descriptor chain: header, data buffers, status. Returns the used length.
-fn serve<M: GuestMem>(chain: &[Desc], mem: &M, disk: &[u8]) -> u32 {
+fn serve<M: GuestMem>(chain: &[Desc], mem: &M, disk: &mut [u8]) -> u32 {
     if chain.len() < 2 {
         return 0;
     }
@@ -257,9 +261,25 @@ fn serve<M: GuestMem>(chain: &[Desc], mem: &M, disk: &[u8]) -> u32 {
             }
         }
         VIRTIO_BLK_T_OUT => {
-            // Read-only rootfs: accept and ignore writes (report OK so mounting a RO fs works).
+            // Real write: copy the guest's sector data into the (RAM-backed) disk buffer so a guest
+            // that mounts its root read-write sees a consistent disk (writes ignored -> stale reads
+            // -> init loops. ehyp-kvm's writable/overlay disk completes; match it here).
             for d in data {
-                off += d.len as u64;
+                let len = d.len as usize;
+                let start = off as usize;
+                if start < disk.len() {
+                    let m = (disk.len() - start).min(len);
+                    let mut tmp = [0u8; 4096];
+                    let mut done_w = 0usize;
+                    while done_w < m {
+                        let n = (m - done_w).min(tmp.len());
+                        if mem.read_bytes(d.addr + done_w as u64, &mut tmp[..n]).is_ok() {
+                            disk[start + done_w..start + done_w + n].copy_from_slice(&tmp[..n]);
+                        }
+                        done_w += n;
+                    }
+                }
+                off += len as u64;
             }
         }
         VIRTIO_BLK_T_GET_ID => {

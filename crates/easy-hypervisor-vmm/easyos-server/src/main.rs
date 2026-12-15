@@ -112,7 +112,7 @@ fn flat_mmio(gpa: u64, len: u8, is_write: bool, val: u64) -> u64 {
             let mut b = [0u8; 8];
             for i in 0..size { b[i] = (val >> (i * 8)) as u8; }
             blk.write(off, &b[..size]);
-            let disk = unsafe { core::slice::from_raw_parts(c.disk_va as *const u8, c.disk_len as usize) };
+            let disk = unsafe { core::slice::from_raw_parts_mut(c.disk_va as *mut u8, c.disk_len as usize) };
             let view = memview::RegionMem { base: c.region_va, len: c.region_len };
             blk.service(&view, disk);
             // Deliver the completion interrupt through KVM's in-kernel IOAPIC (GSI 11 == the DSDT
@@ -357,7 +357,7 @@ impl ExitCtx for XCtx<'_> {
                 // Service after any write in the virtio window (see service_mmio for why).
                 if off < 0x200 {
                     let disk = unsafe {
-                        core::slice::from_raw_parts(self.disk_va as *const u8, self.disk_len as usize)
+                        core::slice::from_raw_parts_mut(self.disk_va as *mut u8, self.disk_len as usize)
                     };
                     let view = memview::RegionMem { base: self.region_va, len: self.region_len };
                     blk.service(&view, disk);
@@ -762,7 +762,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         // leave its request unserviced (root-mount read hangs). service() is a cheap no-op when the
         // avail ring has no new descriptors.
         {
-            let disk = unsafe { core::slice::from_raw_parts(disk_va as *const u8, disk_len as usize) };
+            let disk = unsafe { core::slice::from_raw_parts_mut(disk_va as *mut u8, disk_len as usize) };
             let view = RegionMem { base: region_va, len: region_len };
             unsafe { (*blk).service(&view, disk); }
         }
@@ -1440,7 +1440,7 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
         // decode to 0x50, in which case the request would never be serviced and its vtblk_poll would
         // hang. service() is a cheap no-op when the avail ring has no new descriptors.
         {
-            let disk = unsafe { core::slice::from_raw_parts(c.disk_va as *const u8, c.disk_len as usize) };
+            let disk = unsafe { core::slice::from_raw_parts_mut(c.disk_va as *mut u8, c.disk_len as usize) };
             let view = RegionMem { base: c.region_va, len: c.region_len };
             blk.service(&view, disk);
         }
