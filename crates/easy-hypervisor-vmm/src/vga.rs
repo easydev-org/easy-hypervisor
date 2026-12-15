@@ -103,6 +103,8 @@ impl std::ops::DerefMut for AlignedLfb {
 // SAFETY: the buffer is uniquely owned by this struct (no aliasing across threads); moving the
 // owner to another thread is sound, exactly like Vec<u8>.
 unsafe impl Send for AlignedLfb {}
+// SAFETY: only shared read-only with the sync thread; mutation stays on the owning Vga/vCPU thread.
+unsafe impl Sync for AlignedLfb {}
 
 impl Drop for AlignedLfb {
     fn drop(&mut self) {
@@ -125,6 +127,7 @@ pub struct Vga {
     width: u32,
     height: u32,
     bpp: u32,
+    sync_mode: std::sync::Arc<std::sync::Mutex<(u32, u32, u32)>>,
     // ==== VGA legacy register set (CRTC / sequencer / graphics / attribute / DAC / misc) ====
     // Haiku's loader (and many OS loaders) program the VGA CRTC/DAC/sequencer directly to finish
     // bringing up a VBE graphics mode -- the Bochs dispi alone is not enough. It writes 0x3C8/0x3C9
@@ -165,8 +168,7 @@ impl Vga {
         dispi[DISPI_VIRT_WIDTH as usize] = 640;
         dispi[DISPI_VIRT_HEIGHT as usize] = 480;
         dispi[DISPI_VIDEO_MEMORY_64K as usize] = (LFB_SIZE / (64 * 1024)) as u16; // 8 MiB -> 128
-        Vga {
-            fb: std::sync::Arc::new(std::sync::Mutex::new(crate::virtio_gpu::Framebuffer {
+        let vga = Vga {            fb: std::sync::Arc::new(std::sync::Mutex::new(crate::virtio_gpu::Framebuffer {
                 pixels: vec![0u8; 640 * 480 * 4],
                 width: 640,
                 height: 480,
@@ -193,7 +195,37 @@ impl Vga {
             dac: [[0u8; 3]; 256],
             misc_out: 0,
             retrace_toggle: false,
+            sync_mode: std::sync::Arc::new(std::sync::Mutex::new((640, 480, 32))),
+        };
+
+        // Periodic screenshot sync: the LFB is now KVM RAM (guest writes it with no exits), so nothing
+        // copies pixels into the readable framebuffer. A light 100ms thread mirrors LFB -> fb so
+        // /api/screen.png shows the live screen.
+        {
+            let (lfb_ptr, lfb_len) = vga.lfb_region();
+            let fb = vga.fb.clone();
+            let mode = vga.sync_mode.clone();
+            std::thread::Builder::new().name("vga-fb-sync".into()).spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let (w, h, bpp) = *mode.lock().unwrap_or_else(|e| e.into_inner());
+                if w == 0 || h == 0 { continue; }
+                // SAFETY: lfb_ptr/lfb_len describe the Vga-owned LFB, which outlives this
+                // thread (the thread is only spawned while the Vga is alive for the VM lifetime).
+                let lfb: &[u8] = unsafe { std::slice::from_raw_parts(lfb_ptr as *const u8, lfb_len as usize) };
+                let mut g = fb.lock().unwrap_or_else(|e| e.into_inner());
+                let need = (w * h * 4) as usize;
+                if g.pixels.len() != need { g.pixels.resize(need, 0); }
+                g.width = w; g.height = h;
+                let px = &mut g.pixels;
+                match bpp {
+                    32 => { let n = need.min(lfb.len()); px[..n].copy_from_slice(&lfb[..n]); }
+                    24 => { for i in 0..(w*h) as usize { let so=i*3; if so+2>=lfb.len(){break;} let d=i*4; px[d]=lfb[so+2]; px[d+1]=lfb[so+1]; px[d+2]=lfb[so]; px[d+3]=0xff; } }
+                    16 => { for i in 0..(w*h) as usize { let so=i*2; if so+1>=lfb.len(){break;} let v=u16::from_le_bytes([lfb[so],lfb[so+1]]); let r=((v>>11)&0x1f) as u8; let gg=((v>>5)&0x3f) as u8; let b=(v&0x1f) as u8; let d=i*4; px[d]=(b<<3)|(b>>2); px[d+1]=(gg<<2)|(gg>>4); px[d+2]=(r<<3)|(r>>2); px[d+3]=0xff; } }
+                    _ => {}
+                }
+            }).ok();
         }
+        vga
     }
 
     /// Legacy VGA I/O port access for ports 0x3B0..=0x3DF (VGA standard register set). Returns Some(v)
@@ -404,6 +436,7 @@ impl Vga {
             f.pixels = vec![0u8; (w * h * 4) as usize];
             f.generation = f.generation.wrapping_add(1);
         }
+        if let Ok(mut m) = self.sync_mode.lock() { *m = (w, h, bpp); }
         tracing::info!(w, h, bpp, "VGA: Bochs VBE mode set");
     }
 
