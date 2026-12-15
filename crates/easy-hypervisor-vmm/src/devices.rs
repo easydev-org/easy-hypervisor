@@ -446,6 +446,18 @@ impl Devices {
                 d.flush_input(&ctx.memory);
             }
         }
+        // PS/2 keyboard IRQ (IRQ1 = GSI1): assert while the i8042 has an unread byte (OBF), deassert
+        // when the guest has drained 0x60. This is what a BIOS/loader/9front boot prompt waits on to
+        // accept "press Enter"; without the interrupt they park and never read the queued key.
+        {
+            static KBD_IRQ: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let want = self.i8042.has_output();
+            let had = KBD_IRQ.swap(want, std::sync::atomic::Ordering::SeqCst);
+            if want != had {
+                self.inject_irq(1, want, ctx);
+            }
+        }
         // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
         // IRQ4 ~21k times per boot). vm-superio's Trigger sets `uart.irq`; drive the level line here
         // and it is lowered when the guest reads IIR. Without this the console write blocks the guest.

@@ -73,6 +73,12 @@ impl I8042 {
         self.outq.pop_front().unwrap_or(0x00)
     }
 
+    /// True while there is a byte for the guest to read on 0x60 (OBF). Used to drive IRQ1 (the PS/2
+    /// keyboard interrupt) so a guest that waits on the interrupt — not just polls 0x60 — sees keys.
+    pub fn has_output(&self) -> bool {
+        !self.outq.is_empty()
+    }
+
     /// Inject one hardware key: push make then break scancodes for the given set-1 (XT) scan code so
     /// a guest polling 0x60 / IRQ1 sees a full keypress. Used by /api/command key/type to drive a
     /// guest's BIOS/loader menus (e.g. Haiku's boot menu). Only meaningful once the guest has enabled
