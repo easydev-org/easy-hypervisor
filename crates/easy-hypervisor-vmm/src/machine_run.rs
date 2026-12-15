@@ -818,6 +818,22 @@ impl MicroVm {
             &mut bsp_hv,
             // before_run: cooperative yield, stop, pause + snapshot, top-of-loop IRQ drive, timer publish.
             move |v| {
+                // RIP sampler for the daemon/BSP path (diagnostic). A guest spinning in a pure CPU
+                // loop emits no exits, so the only way to observe it is to land back here after an
+                // external SIGUSR1 kicks KVM_RUN. Gated on EHYP_RIP_SAMPLE; prints the guest's
+                // RIP/RSP/CR3 so a stall can be symbolised offline (page-table-walk its phys addr and
+                // disassemble). This was the tool that pinned Haiku's stall to a kernel scheduler loop
+                // (RIP 0xffffffff81559d6f: `and r13d,[rdi+0x34]; bt r13d,ebx; call ...` iterating a
+                // thread/bitmap list) with zero I/O and zero MMIO — i.e. an in-kernel spin, not a
+                // device wait. Cheap (reads regs only when the env is set).
+                if std::env::var_os("EHYP_RIP_SAMPLE").is_some() {
+                    if let Ok(r) = v.vcpu_fd().get_regs() {
+                        let cr3 = v.vcpu_fd().get_sregs().map(|s| s.cr3).unwrap_or(0);
+                        crate::control::SAMPLE_RIP.store(r.rip, std::sync::atomic::Ordering::Relaxed);
+                        crate::control::SAMPLE_CR3.store(cr3, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}", r.rip, r.rsp, cr3, r.rflags);
+                    }
+                }
                 let _ = bsp_yield.take(); // cooperative yield (async loop already yields via yield_now)
                 if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
                     || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
