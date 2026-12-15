@@ -26,7 +26,14 @@ const DISPI_YRES: u16 = 0x2;
 const DISPI_BPP: u16 = 0x3;
 const DISPI_ENABLE: u16 = 0x4;
 const DISPI_BANK: u16 = 0x5;
-const DISPI_LFB_WIDTH: u16 = 0x0A;
+// Per SeaBIOS vgasrc/bochsvga.h: 0x6 = VIRT_WIDTH, 0x7 = VIRT_HEIGHT, 0xA = VIDEO_MEMORY_64K.
+// We previously mislabelled 0xA as "LFB width" and left 0x6/0x7 unimplemented (read 0), so vgabios
+// computed a zero virtual pitch/size and FILTERED OUT the larger VBE modes (0x143/0x144/...), which is
+// why 9front reported "vesa@1024x768x16 not in vesa bios" and Haiku's loader/kernel-vesa path never
+// got a usable framebuffer boot item. Implemented correctly below.
+const DISPI_VIRT_WIDTH: u16 = 0x6;
+const DISPI_VIRT_HEIGHT: u16 = 0x7;
+const DISPI_VIDEO_MEMORY_64K: u16 = 0x0A;
 
 // Bochs VBE interface signature read from DISPI_ID (low 16 bits = 0xB0C0..0xB0C5 for VBE 1.0..2.0).
 const BOCHS_ID: u16 = 0xB0C5;
@@ -87,7 +94,9 @@ impl Vga {
         dispi[DISPI_YRES as usize] = 480;
         dispi[DISPI_BPP as usize] = 32;
         dispi[DISPI_ENABLE as usize] = 0;
-        dispi[DISPI_LFB_WIDTH as usize] = 640;
+        dispi[DISPI_VIRT_WIDTH as usize] = 640;
+        dispi[DISPI_VIRT_HEIGHT as usize] = 480;
+        dispi[DISPI_VIDEO_MEMORY_64K as usize] = (LFB_SIZE / (64 * 1024)) as u16; // 8 MiB -> 128
         Vga {
             fb: std::sync::Arc::new(std::sync::Mutex::new(crate::virtio_gpu::Framebuffer {
                 pixels: vec![0u8; 640 * 480 * 4],
@@ -284,7 +293,9 @@ impl Vga {
         self.width = w;
         self.height = h;
         self.bpp = bpp;
-        self.dispi[DISPI_LFB_WIDTH as usize] = w as u16;
+        self.dispi[DISPI_VIRT_WIDTH as usize] = w as u16;
+        self.dispi[DISPI_VIRT_HEIGHT as usize] = h as u16;
+        self.dispi[DISPI_VIDEO_MEMORY_64K as usize] = (LFB_SIZE / (64 * 1024)) as u16;
         if let Ok(mut f) = self.fb.lock() {
             f.width = w;
             f.height = h;

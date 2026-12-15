@@ -446,16 +446,37 @@ impl Devices {
                 d.flush_input(&ctx.memory);
             }
         }
-        // PS/2 keyboard IRQ (IRQ1 = GSI1): assert while the i8042 has an unread byte (OBF), deassert
-        // when the guest has drained 0x60. This is what a BIOS/loader/9front boot prompt waits on to
-        // accept "press Enter"; without the interrupt they park and never read the queued key.
+        // PS/2 keyboard IRQ (IRQ1 = GSI1). Delivery is via an EDGE (KVM_IRQFD on GSI1), but a PS/2
+        // controller holds OBF high until the guest drains 0x60, and a multi-byte burst (e.g. typing
+        // "640x480x8") leaves several bytes queued. A single edge only makes the guest read ONE byte;
+        // the rest stall because the level stays high and an edge irqfd does not re-fire on a steady
+        // level. So while output is pending we RE-RAISE the IRQ1 edge on a short cadence (throttled to
+        // ~2 kHz) until the guest drains the queue. MEASURED: with one-edge-only, "640x480x8" arrived
+        // as "640x48" (trailing chars lost) and 9front's vgasize prompt got a truncated mode.
         {
-            static KBD_IRQ: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            let want = self.i8042.has_output();
-            let had = KBD_IRQ.swap(want, std::sync::atomic::Ordering::SeqCst);
-            if want != had {
-                self.inject_irq(1, want, ctx);
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static KBD_ARMED: AtomicBool = AtomicBool::new(false);
+            static KBD_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            let has = self.i8042.has_output();
+            if has {
+                let due = {
+                    let mut g = KBD_LAST.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = std::time::Instant::now();
+                    let d = match *g {
+                        None => true,
+                        Some(t) => now.duration_since(t) >= std::time::Duration::from_micros(500),
+                    };
+                    if d {
+                        *g = Some(now);
+                    }
+                    d
+                };
+                if due {
+                    KBD_ARMED.store(true, Ordering::SeqCst);
+                    self.inject_irq(1, true, ctx);
+                }
+            } else if KBD_ARMED.swap(false, Ordering::SeqCst) {
+                self.inject_irq(1, false, ctx);
             }
         }
         // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
