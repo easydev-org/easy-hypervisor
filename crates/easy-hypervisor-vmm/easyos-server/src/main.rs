@@ -1390,6 +1390,13 @@ pub extern "C" fn __easyrt_syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u6
 
 fn main() -> ! {
     easyrt::console_write(b"[easyemu] enter BUILD=2026a\n");
+    // base-linux: install the VMM's CPUID policy onto every KVM vCPU, so the guest sees the
+    // masked feature set (LA57/SMAP/SMEP/AVX512 cleared) exactly as under the microkernel —
+    // that masking is what lets these kernels boot. (No-op on the microkernel target.)
+    #[cfg(target_os = "linux")]
+    easyrt::linux_kvm::set_cpuid_policy(|function, index, host| {
+        easy_hypervisor_vmm::policy::cpuid(function, index, host)
+    });
     // Unique build marker (allowed tag 0xE1xx) so we can prove the running server binary is the freshly
     // built one (guards against the intermittent 'can't find crate core' leaving a stale binary).
     easyrt::log(0xE1AAu64 | ((0xBEEFu64) << 16));
