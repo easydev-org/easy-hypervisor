@@ -85,6 +85,15 @@ pub struct Ahci {
     irq_pending: bool,
     // Last time we raised the INTx edge, for level-triggered re-assert rate limiting (see irq_actions).
     irq_last: Option<std::time::Instant>,
+    // MSI capability (PCI cap id 0x05 at config 0x40). qemu's ich9-ahci exposes MSI and Haiku binds
+    // it ("using MSI vector 24"); our INTx/IOAPIC path re-asserts a level on a KVM edge irqfd and a
+    // completion could be lost, leaving AHCIPort::WaitForTransfer blocked on fResponseSem for the
+    // full 20s (0x1312d00) timeout in a loop. Exposing MSI lets Haiku take the same edge-vector path
+    // as qemu. Delivered via take_pending_msi -> Kvm::signal_msi (like the NVMe controller).
+    msi_enabled: bool,
+    msi_addr: u64,
+    msi_data: u32,
+    pending_msi: Option<(u64, u32)>,
 }
 
 impl Ahci {
@@ -109,6 +118,10 @@ impl Ahci {
             px_is: 0,
             irq_pending: false,
             irq_last: None,
+            msi_enabled: false,
+            msi_addr: 0,
+            msi_data: 0,
+            pending_msi: None,
         }
     }
 
@@ -342,6 +355,13 @@ impl Ahci {
         // poll PxCI/PxIS anyway. Keep the slot clear so the port looks idle.
         self.port_cmd &= !PX_CMD_CR; // command list no longer running after synchronous completion
         self.irq_pending = true;
+        // If the guest programmed MSI, raise an MSI edge with the message it wrote into the capability;
+        // the run loop drains it via take_pending_msi -> Kvm::signal_msi. This mirrors qemu's ich9-ahci,
+        // which Haiku drives with "using MSI vector 24"; the INTx level re-assert path is kept as a
+        // fallback for guests that don't enable MSI.
+        if self.msi_enabled && self.msi_addr != 0 {
+            self.pending_msi = Some((self.msi_addr, self.msi_data));
+        }
         let _ = slot;
     }
 }
@@ -409,6 +429,58 @@ impl PciDeviceInfo for Ahci {
             Bar::mem(ABAR_SIZE),
         ]
     }
+    fn config_caps(&self) -> Option<Vec<u8>> {
+        // A single MSI capability (PCI 3.0 6.8.1) at 0x40, 64-bit address capable — same layout the
+        // NVMe controller uses. qemu's ich9-ahci also exposes MSI; Haiku binds it and uses an MSI
+        // vector instead of the INTx/IOAPIC GSI. The AHCI HBA has no vendor cap chain otherwise.
+        let mut c = vec![0u8; 14];
+        c[0] = 0x05; // PCI_CAP_ID_MSI
+        c[1] = 0x00; // next cap
+        let ctrl: u16 = 0x0080; // bit7 = 64-bit capable, 1 vector
+        c[2..4].copy_from_slice(&ctrl.to_le_bytes());
+        Some(c)
+    }
+
+    fn config_read(&self, off: u8) -> Option<u8> {
+        if !(0x40..0x4E).contains(&off) {
+            return None;
+        }
+        let mut c = vec![0u8; 14];
+        c[0] = 0x05;
+        c[1] = 0x00;
+        let mut ctrl: u16 = 0x0080;
+        if self.msi_enabled {
+            ctrl |= 0x0001;
+        }
+        c[2..4].copy_from_slice(&ctrl.to_le_bytes());
+        c[4..12].copy_from_slice(&self.msi_addr.to_le_bytes());
+        c[12..14].copy_from_slice(&(self.msi_data as u16).to_le_bytes());
+        Some(c[(off - 0x40) as usize])
+    }
+
+    fn config_write(&mut self, off: u8, val: u8) {
+        if !(0x40..0x4E).contains(&off) {
+            return;
+        }
+        let mut c = vec![0u8; 14];
+        let mut ctrl: u16 = 0x0080;
+        if self.msi_enabled {
+            ctrl |= 0x0001;
+        }
+        c[2..4].copy_from_slice(&ctrl.to_le_bytes());
+        c[4..12].copy_from_slice(&self.msi_addr.to_le_bytes());
+        c[12..14].copy_from_slice(&(self.msi_data as u16).to_le_bytes());
+        c[(off - 0x40) as usize] = val;
+        let nctrl = u16::from_le_bytes([c[2], c[3]]);
+        self.msi_enabled = nctrl & 0x0001 != 0;
+        self.msi_addr = u64::from_le_bytes(c[4..12].try_into().unwrap());
+        self.msi_data = u16::from_le_bytes([c[12], c[13]]) as u32;
+    }
+
+    fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
+        self.pending_msi.take()
+    }
+
     fn gsi(&self) -> Option<u32> {
         Some(self.gsi)
     }
