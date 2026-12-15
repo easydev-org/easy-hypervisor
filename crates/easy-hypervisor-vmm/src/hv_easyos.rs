@@ -222,28 +222,30 @@ impl RealSys {
     /// Issue one easyos syscall with 3 args (RAX=nr, RDI/RSI/RDX=args). SAFETY: easyos userspace only.
     #[inline]
     unsafe fn syscall3(n: u64, a: u64, b: u64, c: u64) -> u64 {
-        let r: u64;
-        core::arch::asm!(
-            "int $0x80",
-            inlateout("rax") n => r,
-            in("rdi") a, in("rsi") b, in("rdx") c,
-            lateout("rcx") _, lateout("r11") _,
-            options(nostack),
-        );
-        r
+        #[cfg(not(target_os = "linux"))]
+        {
+            let r: u64;
+            core::arch::asm!("int $0x80", inlateout("rax") n => r,
+                in("rdi") a, in("rsi") b, in("rdx") c,
+                lateout("rcx") _, lateout("r11") _, options(nostack));
+            r
+        }
+        #[cfg(target_os = "linux")]
+        { extern "C" { fn __easyrt_syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64; } __easyrt_syscall(n, a, b, c, 0) }
     }
     /// Issue one easyos syscall with 4 args (RAX=nr, RDI/RSI/RDX/R10=args). SAFETY: easyos only.
     #[inline]
     unsafe fn syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
-        let r: u64;
-        core::arch::asm!(
-            "int $0x80",
-            inlateout("rax") n => r,
-            in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d,
-            lateout("rcx") _, lateout("r11") _,
-            options(nostack),
-        );
-        r
+        #[cfg(not(target_os = "linux"))]
+        {
+            let r: u64;
+            core::arch::asm!("int $0x80", inlateout("rax") n => r,
+                in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d,
+                lateout("rcx") _, lateout("r11") _, options(nostack));
+            r
+        }
+        #[cfg(target_os = "linux")]
+        { extern "C" { fn __easyrt_syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64; } __easyrt_syscall(n, a, b, c, d) }
     }
 }
 #[cfg(feature = "easyos-real-sys")]
@@ -401,7 +403,14 @@ impl Hypervisor for EasyosHv {
         // in a Vec: at 256 MiB that is 65k+ entries, far past the server's small heap, and the
         // allocation failure aborts the whole VMM task silently. ept::build drives a per-entry writer
         // instead, so we write each entry in place as it is produced.
+        //
+        // base-linux (KVM flattening): there is no EPT — the guest RAM is a KVM memory slot and L0 KVM
+        // owns the second-level translation. Building an EPT here would write through `va` needlessly
+        // (and `base` is not a host physical address), so skip it when compiled for the Linux target.
+        #[cfg(not(target_os = "linux"))]
         ept::build(pages, base, |off, val| sys.region_write_u64(va, off, val));
+        #[cfg(target_os = "linux")]
+        let _ = (&sys, base); // EPT unused under KVM; guest RAM is a memslot
         Ok(EasyosVm {
             factory: self.factory.clone(),
             region_va: va,

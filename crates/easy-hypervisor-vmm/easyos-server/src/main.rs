@@ -1373,8 +1373,22 @@ fn service_mmio(c: &mut XCtx, rip: u64, off: u64) -> bool {
     true
 }
 
+// Entry: `easy_entry!` emits the right `_start` for BOTH worlds. On the microkernel
+// it forwards straight to `main` (the kernel jumps in with a ready stack). On
+// base-linux it emits a stack-realigning `_start` shim + `adopt()` (Linux starts a
+// process with RSP%16==8 and no return address, which faults an aligned `movaps`).
+easyrt::easy_entry!(main);
+
+// Bridge for the hv_easyos RealSys backend on base-linux: the core VMM crate cannot depend
+// on easyrt, so it calls this symbol; here we forward to easyrt's syscall ABI, which is
+// `int 0x80` on the microkernel and the Linux dispatcher (KVM-flattened VCPU) on base-linux.
+#[cfg(target_os = "linux")]
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
+pub extern "C" fn __easyrt_syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    unsafe { easyrt::sys::raw4(n, a, b, c, d) }
+}
+
+fn main() -> ! {
     easyrt::console_write(b"[easyemu] enter BUILD=2026a\n");
     // Unique build marker (allowed tag 0xE1xx) so we can prove the running server binary is the freshly
     // built one (guards against the intermittent 'can't find crate core' leaving a stale binary).
@@ -1387,11 +1401,11 @@ pub extern "C" fn _start() -> ! {
     easyrt::console_write(b"[easyemu] find_region/create_vm\n");
     // Resolve the guest-RAM region BY NAME (init grants it tagged "guest-ram-region").
     let vm = match easyrt::cap_slot_named(easyrt::CAP_REGION, b"guest-ram-region") {
-        Some(slot) => hv.adopt_region(slot as u64),
-        None => hv.create_vm(256 * 1024 * 1024),
+        Some(slot) => { easyrt::console_write(b"[easyemu] path=adopt_region\n"); hv.adopt_region(slot as u64) },
+        None => { easyrt::console_write(b"[easyemu] path=create_vm\n"); hv.create_vm(256 * 1024 * 1024) },
     };
     let vm = match vm {
-        Ok(vm) => vm,
+        Ok(vm) => { easyrt::console_write(b"[easyemu] vm=Ok\n"); vm },
         Err(_) => { easyrt::console_write(b"[easyemu] vm fail\n"); easyrt::log(0xEE_0001); easyrt::exit(1); }
     };
     easyrt::console_write(b"[easyemu] vm ok\n");
@@ -1404,18 +1418,37 @@ pub extern "C" fn _start() -> ! {
     easyrt::console_write(b"[easyemu] vcpu ok\n");
     easyrt::log(LOG_VC);
 
+    easyrt::console_write(b"[easyemu] A: before region()\n");
     let (rva, rpa, _pg) = vcpu.region();
+    easyrt::console_write(b"[easyemu] B: after region()\n");
     let region_len = 256u64 * 1024 * 1024;
     // Route-B self-loading: if init granted us the VFS shared page (we were started as a declared
     // service from the easyfs rootfs), fetch the guest kernel + disk from /guest/ and stage them
     // ourselves — the kernel staged nothing. Otherwise fall back to the kernel-staged region.
-    if easyrt::cap_slot_named(easyrt::CAP_SHAREDPAGE, b"fs-ctl-page-rw").is_some() {
+    // Route-B (self-load guest from a filesystem) is selected when init granted us the VFS
+    // control page — OR, on base-linux, whenever we can read the guest images off the host
+    // filesystem (no easyos fs server in a bare native run).
+    #[cfg(target_os = "linux")]
+    let route_b = {
+        easyrt::console_write(b"[easyemu] C: probe host images\n");
+        let h = guestfs_stream::host_guest_images_present();
+        easyrt::console_write(if h { b"[easyemu] D: host images present\n" } else { b"[easyemu] D: no host images\n" });
+        h
+    };
+    #[cfg(not(target_os = "linux"))]
+    let route_b = easyrt::cap_slot_named(easyrt::CAP_SHAREDPAGE, b"fs-ctl-page-rw").is_some();
+    if route_b {
         {
             easyrt::console_write(b"[easyemu] route-B: self-loading guest from VFS\n");
+            easyrt::log(0xE300_0001 | ((rva & 0xffff) << 16));
+            easyrt::log(0xE300_0002 | (((rva >> 16) & 0xffff) << 16));
+            easyrt::log(0xE300_0003 | (((rva >> 32) & 0xffff) << 16));
+            easyrt::log(0xE300_0004 | (((rva >> 48) & 0xffff) << 16));
             // Disk first (so we know the sector count to record for virtio-blk). The backing is a
             // VMM-owned SharedBuffer (NOT the fixed 64 MiB init disk-region), so the guest disk can be
             // as large as guest RAM / a scatter region allows.
             let mut sectors = unsafe { core::ptr::read_volatile((rva + 0x1028) as *const u64) };
+            easyrt::console_write(b"[easyemu] loading disk\n");
             if let Some((buf, dl)) = guestfs_stream::load_disk_from_vfs() {
                 sectors = (dl / 512) as u64;
                 unsafe { DISK_BUF = Some(buf); }
@@ -1426,6 +1459,7 @@ pub extern "C" fn _start() -> ! {
             // Record the disk sector count for the PVH path too (the Linux stager writes 0x1028 itself;
             // PVH does not, so disk_len would stay 0 -> virtio-blk reports 0 MB -> mountroot waits).
             unsafe { core::ptr::write_volatile((rva + 0x1028) as *mut u64, sectors); }
+            easyrt::console_write(b"[easyemu] staging linux\n");
             if guestfs_stream::stage_linux_from_vfs(rva, VIRT_MMIO_BASE_DEFAULT, sectors, 2279000).is_none() {
                 // Not Linux: try a PVH ELF (FreeBSD first, then NetBSD). Each attempt does its own
                 // read_file which returns None cleanly when the path is absent.

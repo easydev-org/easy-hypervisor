@@ -39,6 +39,16 @@ unsafe fn w32(p: *mut u8, off: usize, v: u32) {
 /// the first (and only) Endpoint capability in this role's grant order, so ordinal 0. We open one
 /// session and reuse it for every file (bzImage, disk, NetBSD/FreeBSD kernels).
 fn read_file(path: &[u8]) -> Option<(e::SharedBuffer, usize)> {
+    // base-linux: there is no easyos fs server when the VMM runs as a native host
+    // process (the launcher's init provides one only in a full easyos boot). Fall
+    // back to reading the path straight off the host filesystem, so a real guest
+    // image placed at e.g. /guest/linux.bzImage (or an absolute host path) loads.
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(v) = read_host_file(path) { return Some(v); }
+    }
+    let _ = path;
+
     // Resolve the fs server's OPEN/session endpoint BY NAME. init grants the VMM the
     // fs OPEN endpoint tagged with the interface name `fs-open-send`
     // (manifest::iface_name(FS_OPEN_SEND)); capability lookup is by name, so the grant
@@ -60,6 +70,45 @@ fn read_file(path: &[u8]) -> Option<(e::SharedBuffer, usize)> {
         e::yield_now();
     }
     None
+}
+
+/// base-linux: read `path` from the host filesystem into a VMM-owned SharedBuffer.
+/// `path` is used verbatim (so "guest/linux.bzImage" maps to ./guest/linux.bzImage or
+/// an absolute path). Returns None if the file is absent/unreadable.
+#[cfg(target_os = "linux")]
+fn read_host_file(path: &[u8]) -> Option<(e::SharedBuffer, usize)> {
+    // Fixed stack buffers only — the no_std bump heap is tiny and never freed, and a
+    // Vec here (plus read_host_file's size) overflows it and segfaults.
+    if path.len() + 1 > 160 { return None; }
+    let mut cstr = [0u8; 160];
+    cstr[..path.len()].copy_from_slice(path);
+    let mut fd = e::linux::host_open(&cstr[..path.len() + 1], false);
+    if fd.is_none() && path.first() == Some(&b'/') {
+        let rel = &path[1..];
+        if rel.len() + 1 <= 160 {
+            let mut c2 = [0u8; 160];
+            c2[..rel.len()].copy_from_slice(rel);
+            fd = e::linux::host_open(&c2[..rel.len() + 1], false);
+        }
+    }
+    let fd = fd?;
+    let size = e::linux::host_size(fd) as usize;
+    if size == 0 { return None; }
+    let mut buf = e::SharedBuffer::create(size)?;
+    let _ = e::linux::host_pread(fd, buf.as_mut_slice(), 0);
+    Some((buf, size))
+}
+
+/// base-linux: whether a guest image is readable from the host filesystem.
+#[cfg(target_os = "linux")]
+pub fn host_guest_images_present() -> bool {
+    for p in [&b"guest/linux.bzImage"[..], b"/guest/linux.bzImage", b"guest/netbsd.elf", b"guest/bsd.elf"] {
+        let mut c = [0u8; 64];
+        if p.len() + 1 > c.len() { continue; }
+        c[..p.len()].copy_from_slice(p);
+        if e::linux::host_open(&c[..p.len() + 1], false).is_some() { return true; }
+    }
+    false
 }
 
 /// Fetch `/guest/linux.bzImage` from the fs server and stage it into the guest-RAM region
