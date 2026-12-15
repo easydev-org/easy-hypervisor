@@ -578,14 +578,22 @@ impl Devices {
                         // Supported()), and a 3-byte read at 0x09 must return pi/sub/cls. Masking
                         // to 0xFC turned 0x09 into 0x08 and returned rev/pi/sub, making the NVMe
                         // class code wrong -> the driver returned UNSUPPORTED and never bound.
-                        let reg = (o & 0xfff) as u8;
-                        let v = br.read_config(bus, dev, func, reg, data.len());
+                        let reg_full = (o & 0xfff) as usize;
+                        // PCIe extended config space (offset >= 256) needs 4 KiB per device. Our devices
+                        // expose only the 256-byte legacy config; return 0 for the extended region so a
+                        // guest (Haiku) reading offset 256 gets "no PCIe extended capability" instead of
+                        // a truncated register (reg as u8 wrapped 256->0), which corrupted its probe.
+                        let v = if reg_full >= 256 {
+                            0
+                        } else {
+                            br.read_config(bus, dev, func, reg_full as u8, data.len())
+                        };
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             tracing::info!(
                                 b = bus,
                                 d = dev,
                                 f = func,
-                                off = format!("{:#x}", reg),
+                                off = format!("{:#x}", reg_full),
                                 val = format!("{:#x}", v),
                                 "ECAM RD"
                             );
