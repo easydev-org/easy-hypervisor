@@ -158,11 +158,21 @@ pub(crate) fn apply_cpu_model_n(
                 if std::env::var_os("EASY_HYPERVISOR_NO_AVX2").is_some() {
                     model_ecx &= !((1 << 28) | (1 << 12) | (1 << 29) | (1 << 26) | (1 << 27));
                 }
-                // Optional: hide x2APIC (ECX bit 21) so the guest stays on xAPIC (MMIO LAPIC). Some
-                // OSes (Haiku) drive the LAPIC timer through x2APIC MSRs (0x832 LVTT) and spin if the
-                // timer interrupt does not arrive; forcing xAPIC uses the MMIO LVT path KVM services in
-                // kernel. Gated by EASY_HYPERVISOR_NO_X2APIC_CPUID.
-                if std::env::var_os("EASY_HYPERVISOR_NO_X2APIC_CPUID").is_some() {
+                // Hide x2APIC (ECX bit 21) so the guest stays on xAPIC (MMIO LAPIC).
+                // MEASURED (Haiku): the MADT we publish with EASY_HYPERVISOR_MADT_XAPIC carries only a
+                // type-0 xAPIC processor entry. If CPUID STILL advertises x2APIC (bit 21), Haiku picks
+                // x2APIC mode (CPUID wins) and drives the LAPIC timer through the x2APIC MSRs, but with
+                // no type-9 MADT entry KVM's x2APIC timer setup is inconsistent, the timer IRQ never
+                // arrives, and the kernel busy-spins after package_daemon (vCPU 100%, no I/O). Clearing
+                // bit 21 makes CPUID agree with the xAPIC MADT: Haiku then uses the MMIO LAPIC path and
+                // its APIC timer fires ("arch_init_timer: using APIC timer", matching qemu). So the two
+                // must be consistent: a type-0 xAPIC MADT implies x2APIC must not be advertised.
+                // EASY_HYPERVISOR_NO_X2APIC_CPUID forces it explicitly; otherwise it follows MADT_XAPIC.
+                let madt_is_xapic = std::env::var_os("EASY_HYPERVISOR_MADT_XAPIC").is_some()
+                    && std::env::var_os("EASY_HYPERVISOR_MADT_BOTH").is_none();
+                if madt_is_xapic
+                    || std::env::var_os("EASY_HYPERVISOR_NO_X2APIC_CPUID").is_some()
+                {
                     model_ecx &= !(1 << 21);
                 }
                 e.ecx = (e.ecx & model_ecx) | (1 << 31) /* hypervisor present */;
