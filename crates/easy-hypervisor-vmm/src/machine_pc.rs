@@ -425,17 +425,44 @@ impl MicroVm {
         // PCI ECAM window, and its PCI probe stopped after device 0 -> no AHCI -> "could not read the
         // boot disk".
         if fw.is_bios() {
-            let complete = acpi::build_with_pci(
-                config.vcpus,
-                IOAPIC_GSI_BASE,
-                &mmio_devs,
-                Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0x00 }),
-                Some(0x608),
-                &pci_irqs[..],
-                config.tpm,
-            );
+            let fseg_rsdp_pre = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
+            // When publishing the RSDP into FSEG for GNU Mach, build the fw_cfg blob with the SAME
+            // absolute base (0x7F000000) as the RAM tables, so the copied RSDP's XSDT points at real
+            // tables. Default path (Redox) keeps build_with_pci's original base.
+            let complete = if fseg_rsdp_pre {
+                acpi::build_with_pci_at(
+                    config.vcpus,
+                    IOAPIC_GSI_BASE,
+                    &mmio_devs,
+                    Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0x00 }),
+                    Some(0x608),
+                    &pci_irqs[..],
+                    config.tpm,
+                    0x7F00_0000,
+                )
+            } else {
+                acpi::build_with_pci(
+                    config.vcpus,
+                    IOAPIC_GSI_BASE,
+                    &mmio_devs,
+                    Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0x00 }),
+                    Some(0x608),
+                    &pci_irqs[..],
+                    config.tpm,
+                )
+            };
+            // Default (Redox and most BIOS guests read ACPI directly at 0xE0000/RSDP.xsdt): publish the
+            // absolute ACPl blob as-is. Opt-in (EASY_HYPERVISOR_SEABIOS_FSEG_RSDP) ALSO give SeaBIOS an
+            // etc/table-loader that copies the RSDP into FSEGMENT, which is the only place GNU Mach's
+            // acpi_get_rsdp scans (EBDA + 0xE0000..0xFFFFF are SeaBIOS ROM shadow / EBDA and hold no
+            // RSDP). That is what lets Hurd get past acpi_apic_init (-3 -> OK). Kept opt-in so the
+            // default single-blob path Redox depends on is unchanged.
+            let fseg_rsdp = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
             fwc.add_file("etc/acpi/tables", complete.tables);
             fwc.add_file("etc/acpi/rsdp", complete.rsdp);
+            if fseg_rsdp {
+                fwc.add_file("etc/table-loader", acpi::build_rsdp_fseg_loader());
+            }
         } else if !fw.is_bios() {
             fwc.add_file("etc/acpi/tables", lacpi.tables.clone());
             fwc.add_file("etc/acpi/rsdp", lacpi.rsdp.clone());

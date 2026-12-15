@@ -516,6 +516,22 @@ fn put_name(dst: &mut [u8], name: &str) {
     dst[..n].copy_from_slice(&b[..n]);
 }
 
+/// Minimal SeaBIOS table-loader: ALLOCATE an already-absolute RSDP into FSEGMENT verbatim (no pointer or
+/// checksum fixups). Used for guests (GNU Mach/Hurd) whose ACPI scan only looks at the EBDA and
+/// 0xE0000..0xFFFFF: SeaBIOS publishes ACPI only via etc/table-loader -> find_acpi_rsdp() over the
+/// F-segment. The caller passes an RSDP whose XSDT already points at the absolute tables (0x7F000000),
+/// so a plain FSEG copy is sufficient.
+pub fn build_rsdp_fseg_loader() -> Vec<u8> {
+    let mut loader = Vec::new();
+    let mut e = loader_entry(CMD_ALLOCATE);
+    put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/rsdp");
+    e[4 + QEMU_LOADER_FNAME_SIZE..4 + QEMU_LOADER_FNAME_SIZE + 4]
+        .copy_from_slice(&16u32.to_le_bytes());
+    e[4 + QEMU_LOADER_FNAME_SIZE + 4] = 2; // ALLOC_FSEG
+    loader.extend_from_slice(&e);
+    loader
+}
+
 /// Build the tables + table-loader + RSDP for the qemu ACPI loader interface.
 pub fn build_loader(
     ncpus: u8,
