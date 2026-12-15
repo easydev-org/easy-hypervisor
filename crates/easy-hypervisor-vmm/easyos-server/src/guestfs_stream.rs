@@ -102,7 +102,7 @@ fn read_host_file(path: &[u8]) -> Option<(e::SharedBuffer, usize)> {
 /// base-linux: whether a guest image is readable from the host filesystem.
 #[cfg(target_os = "linux")]
 pub fn host_guest_images_present() -> bool {
-    for p in [&b"guest/linux.bzImage"[..], b"/guest/linux.bzImage", b"guest/netbsd.elf", b"guest/bsd.elf"] {
+    for p in [&b"guest/linux.bzImage"[..], b"/guest/linux.bzImage", b"guest/linux.elf", b"guest/netbsd.elf", b"guest/bsd.elf"] {
         let mut c = [0u8; 64];
         if p.len() + 1 > c.len() { continue; }
         c[..p.len()].copy_from_slice(p);
@@ -185,25 +185,12 @@ pub fn stage_linux_from_vfs(
         }
     }
     cl += dec(&mut cmd[cl..], tsc_khz);
-    // virtio-mmio device hint: the block device sits at exactly `virt_mmio_base` (service_mmio treats
-    // offset 0 as the block transport). Format: virtio_mmio.device=<size>@<base>:<irq>.
-    {
-        let sep = b" virtio_mmio.device=512@0x";
-        for &b in sep {
-            if cl < cmd.len() { cmd[cl] = b; cl += 1; }
-        }
-        // hex-print virt_mmio_base (no leading zeros)
-        let mut hx = [0u8; 16];
-        let mut n = 0usize;
-        let mut v = virt_mmio_base;
-        if v == 0 { hx[0] = b'0'; n = 1; }
-        else {
-            while v > 0 { let d = (v & 0xf) as u8; hx[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 }; n += 1; v >>= 4; }
-        }
-        while n > 0 { n -= 1; if cl < cmd.len() { cmd[cl] = hx[n]; cl += 1; } }
-        let tail = b":11";
-        for &b in tail { if cl < cmd.len() { cmd[cl] = b; cl += 1; } }
-    }
+    // NOTE: no `virtio_mmio.device=` hint here. The ACPI DSDT (installed below) already declares the
+    // virtio-mmio block device _HID LNRO0005 at 0xF0000000 / IRQ 11. Passing BOTH the cmdline hint
+    // AND the DSDT makes the virtio_mmio driver register the same MMIO region twice -> the second
+    // probe fails "-EBUSY: can't request region" and the console/root path misbehaves. The microvm
+    // (ehyp-kvm) bzImage path likewise relies on DSDT only. `virt_mmio_base` still drives the RAM
+    // header the server reads (region+0x1020) and the device model offset, just not the cmdline.
     if cl < cmd.len() {
         cmd[cl] = 0;
         cl += 1;
@@ -225,9 +212,18 @@ pub fn stage_linux_from_vfs(
         let v = unsafe { core::ptr::read_volatile(bp.add(i)) };
         unsafe { core::ptr::write_volatile((base as *mut u8).add(i), v) };
     }
-    // Install a legacy MP table so Linux discovers the IOAPIC (no ACPI MADT here); otherwise it
-    // falls to virtual-wire with no controller and the virtio IRQ never routes -> mount stalls.
-    install_mptable(base, 1);
+    // Install ACPI (RSDP@0xE0000 + XSDT/FADT/MADT/DSDT@0xE1000). The DSDT declares the virtio-mmio
+    // block device _HID LNRO0005 at 0xF0000000 with ExtendedInterrupt IRQ 11 -- this is the ONLY way
+    // the Linux virtio_mmio driver learns the transport (matches the working ehyp-kvm acpi=true
+    // config; the old MP-table path left Linux with no ACPI DSDT, so virtio-mmio never attached and
+    // root=/dev/vda was never found). Also publish the RSDP pointer in boot_params (0x70) so the
+    // kernel finds ACPI early without a full BIOS scan.
+    let rsdp = install_acpi(base, 1);
+    unsafe {
+        // boot_params.acpi_rsdp_addr is at offset 0x70 (u64).
+        core::ptr::write_volatile(bp.add(0x70) as *mut u32, rsdp as u32);
+        core::ptr::write_volatile(bp.add(0x74) as *mut u32, (rsdp >> 32) as u32);
+    }
     // Record device wiring + entry header the server reads.
     unsafe {
         w64(base, 0x1020, virt_mmio_base);
@@ -373,7 +369,9 @@ fn rd64_at2(b: &[u8], o: usize) -> u64 {
 
 /// Stage a PVH ELF kernel (`kpath`) into the guest region at `region_va`; `netbsd` sets the
 /// region+0x1030 flag that keeps the IOAPIC trapped. Returns the 32-bit PVH entry, or None.
-pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, netbsd: bool) -> Option<u64> {
+pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, mode: u8) -> Option<u64> {
+    let netbsd = mode == 1;
+    let linux = mode == 2;
     let (buf, len) = read_file(kpath)?;
     let img = buf.as_slice();
     if len < 64 || &img[0..4] != b"\x7fELF" { return None; }
@@ -450,9 +448,11 @@ pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, netbsd: bool) -> Option<
     // NetBSD's pvbus parses 'virtio_mmio.device=<size>@<addr>:<irq>' kernel parameters to find the
     // virtio-mmio transports (no ACPI/PCI in the microvm config). Without it NetBSD never probes the
     // blk device and loops on a missing root. Base 0xF0000000 matches the staged virtio-mmio.
-    let cs: &[u8] = if netbsd {
+    let cs: &[u8] = if linux {
+        b"console=ttyS0 root=/dev/vda rw init=/init"
+    } else if netbsd {
         b"root=ld0a console=com rw -z virtio_mmio.device=512@0xF0000000:11"
-    } else { b"vfs.root.mountfrom=ufs:/dev/vtbd0" };
+    } else { b"console=comconsole vfs.root.mountfrom=ufs:/dev/vtbd0" };
     cmd[..cs.len()].copy_from_slice(cs);
     let cmd_gpa = 0x8_0000u64;
     unsafe { for i in 0..cmd.len() { core::ptr::write_volatile(base.add(cmd_gpa as usize + i), cmd[i]); } }

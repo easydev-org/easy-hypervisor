@@ -184,11 +184,14 @@ pub fn from_easyos<S: Sys + ?Sized>(sys: &mut S, slot: u64, reason: u64) -> Resu
                     data: vec![0u8; size as usize],
                 })
             } else {
-                let rax = sys.getgpr(slot, gpr::RAX) as u32;
+                // Use the full 64-bit RAX (an OUT can be up to a qword; a 32-bit truncation made
+                // `bytes[..size]` index past a [u8;4] for size 5..8 -> panic on wide port writes).
+                let rax = sys.getgpr(slot, gpr::RAX);
                 let bytes = rax.to_le_bytes();
+                let n = (size as usize).min(8);
                 Ok(OwnedExit::PioOut {
                     port,
-                    data: bytes[..size as usize].to_vec(),
+                    data: bytes[..n].to_vec(),
                 })
             }
         }

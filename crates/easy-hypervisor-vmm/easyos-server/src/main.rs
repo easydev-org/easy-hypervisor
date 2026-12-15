@@ -36,7 +36,10 @@ const VIRT_MMIO_BASE_DEFAULT: u64 = 0xF000_0000;
 
 // ---- static bump allocator (no extra region: the guest RAM region is the kernel's) ----
 struct Bump;
-static mut HEAP: [u8; 1 << 16] = [0u8; 1 << 16];
+// Bump allocator never releases, and the guest makes many short-lived Vecs (every PioOut does
+// to_vec(), virtio service allocates). 64 KiB exhausted mid-boot -> alloc_error panic. 16 MiB is
+// plenty for a single-VM server and comfortably fits in the static BSS image.
+static mut HEAP: [u8; 16 << 20] = [0u8; 16 << 20];
 static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 unsafe impl core::alloc::GlobalAlloc for Bump {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
@@ -44,7 +47,7 @@ unsafe impl core::alloc::GlobalAlloc for Bump {
         let cur = NEXT.load(core::sync::atomic::Ordering::Relaxed);
         let aligned = (cur + layout.align() - 1) & !(layout.align() - 1);
         let end = aligned + layout.size();
-        if end > (1 << 16) { return core::ptr::null_mut(); }
+        if end > (16 << 20) { return core::ptr::null_mut(); }
         NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
         base.add(aligned)
     }
@@ -60,6 +63,74 @@ static ALLOC: Bump = Bump;
 /// The guest disk image, held for the lifetime of the run so its contiguous VA backs virtio-blk.
 /// Owned by the VMM (any size), independent of the fixed init disk-region.
 static mut DISK_BUF: Option<easyrt::SharedBuffer> = None;
+
+// ---- Flat (base-linux KVM) virtio-mmio MMIO service hook ---------------------
+// Under flattened KVM the backend gets KVM_EXIT_MMIO for any GPA that is not RAM (our virtio-mmio
+// transports at virt_base). KVM has already decoded the instruction and advanced RIP, so we serve
+// the device model directly from the resolved GPA -- no `region_va + rip` instruction re-fetch
+// (that path faults for the kernel's high-half VA and was the cause of the mid-boot panic).
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct MmioCtx {
+    region_va: u64, region_len: u64, virt_base: u64, disk_va: u64, disk_len: u64,
+    blk: *mut VirtioBlkMmio, net: *mut VirtioNetCore<LoopbackBackend>,
+}
+#[cfg(target_os = "linux")]
+static mut MMIO_CTX: Option<MmioCtx> = None;
+
+#[cfg(target_os = "linux")]
+fn flat_mmio(gpa: u64, len: u8, is_write: bool, val: u64) -> u64 {
+    let c = match unsafe { MMIO_CTX } { Some(c) => c, None => return 0 };
+    let off = gpa.wrapping_sub(c.virt_base);
+    // virtio-mmio transports: blk at 0x000..0x200, net at 0x1000..0x1200, spare 2..7 at 0x2000+.
+    if off >= 0x1200 && off < 0x2000 { return 0; } // gap
+    if off >= 0x2000 {
+        // Absent spare transports: report magic+version, DEVICE_ID 0 (NetBSD/qemu behaviour).
+        let rel = off - 0x3000;
+        return match rel & 0x1ff { 0x000 => 0x7472_6976, 0x004 => 2, _ => 0 };
+    }
+    let size = len.min(8) as usize;
+    if off >= 0x1000 {
+        // net transport
+        let net = unsafe { &mut *c.net };
+        let noff = off - 0x200;
+        if is_write {
+            let mut b = [0u8; 8];
+            for i in 0..size { b[i] = (val >> (i * 8)) as u8; }
+            let view = memview::RegionMem { base: c.region_va, len: c.region_len };
+            net.write(noff, &b[..size], &view);
+            0
+        } else {
+            let mut b = [0u8; 8];
+            net.read(noff, &mut b[..size]);
+            let mut v = 0u64; for i in 0..size { v |= (b[i] as u64) << (i * 8); } v
+        }
+    } else {
+        let blk = unsafe { &mut *c.blk };
+        if is_write {
+            if off >= 0x200 { return 0; }
+            let mut b = [0u8; 8];
+            for i in 0..size { b[i] = (val >> (i * 8)) as u8; }
+            blk.write(off, &b[..size]);
+            let disk = unsafe { core::slice::from_raw_parts(c.disk_va as *const u8, c.disk_len as usize) };
+            let view = memview::RegionMem { base: c.region_va, len: c.region_len };
+            blk.service(&view, disk);
+            // Deliver the completion interrupt through KVM's in-kernel IOAPIC (GSI 11 == the DSDT
+            // ExtendedInterrupt). Assert then deassert (edge) so the LAPIC sees the level line; the
+            // guest reads INTERRUPT_STATUS at off 0x60 and acks. This replaces the microkernel's
+            // VMCS-0x4016 injection, which is a shadow field under flattened KVM.
+            if blk.irq_pending() {
+                let _ = easyrt::linux_kvm::irq_line(0, 11, 1);
+                let _ = easyrt::linux_kvm::irq_line(0, 11, 0);
+            }
+            0
+        } else {
+            let mut b = [0u8; 8];
+            blk.read(off, &mut b[..size]);
+            let mut v = 0u64; for i in 0..size { v |= (b[i] as u64) << (i * 8); } v
+        }
+    }
+}
 static mut RX_BUF: [u8; 512] = [0; 512];
 static mut RX_LEN: usize = 0;
 static mut RX_IDX: usize = 0;
@@ -1078,7 +1149,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
 
         let ex = match easy_hypervisor_vmm::hv_easyos::from_easyos(vcpu.sys_mut(), slot, raw) {
             Ok(e) => e,
-            Err(_) => { easyrt::console_write(b"[easyemu] from_easyos err\n"); easyrt::log(0xEE_0010); return; }
+            Err(_) => { easyrt::console_write(b"[easyemu] from_easyos err\n"); #[cfg(target_os="linux")] easyrt::linux_kvm::kdbg_pub(0xBB02, raw, 0); easyrt::log(0xEE_0010); return; }
         };
         // Capture kvmclock MSR setup (SYSTEM_TIME_NEW 0x4b564d01, WALL_CLOCK 0x4b564d00) so we can
         // fill the pvclock struct each exit. EAX:EDX hold the GPA (| enable bit for SYSTEM_TIME).
@@ -1481,9 +1552,11 @@ fn main() -> ! {
             if guestfs_stream::stage_linux_from_vfs(rva, VIRT_MMIO_BASE_DEFAULT, sectors, 2279000).is_none() {
                 // Not Linux: try a PVH ELF (FreeBSD first, then NetBSD). Each attempt does its own
                 // read_file which returns None cleanly when the path is absent.
-                if guestfs_stream::stage_pvh_from_vfs(b"/guest/netbsd.elf", rva, true).is_some() {
+                if guestfs_stream::stage_pvh_from_vfs(b"/guest/linux.elf", rva, 2).is_some() {
+                    easyrt::console_write(b"[easyemu] route-B: staged Linux PVH guest\n");
+                } else if guestfs_stream::stage_pvh_from_vfs(b"/guest/netbsd.elf", rva, 1).is_some() {
                     easyrt::console_write(b"[easyemu] route-B: staged NetBSD PVH guest\n");
-                } else if guestfs_stream::stage_pvh_from_vfs(b"/guest/bsd.elf", rva, false).is_some() {
+                } else if guestfs_stream::stage_pvh_from_vfs(b"/guest/bsd.elf", rva, 0).is_some() {
                     easyrt::console_write(b"[easyemu] route-B: staged FreeBSD PVH guest\n");
                 } else {
                     easyrt::console_write(b"[easyemu] route-B: guest image not found, using kernel-staged region\n");
@@ -1630,6 +1703,11 @@ fn main() -> ! {
     let mut net = VirtioNetCore::new(LoopbackBackend::new(easy_hypervisor_vmm::virtio_net_core::DEFAULT_MAC),
                                      easy_hypervisor_vmm::virtio_net_core::DEFAULT_MAC);
     let net_ptr: *mut VirtioNetCore<LoopbackBackend> = &mut net;
+    #[cfg(target_os = "linux")]
+    unsafe {
+        MMIO_CTX = Some(MmioCtx { region_va: rva, region_len, virt_base, disk_va, disk_len, blk: blk_ptr, net: net_ptr });
+        easyrt::linux_kvm::set_mmio_hook(flat_mmio);
+    }
 
     let mut vcpu2 = vcpu;
     // Seed the COM1 RX buffer with a script so a headless BSD single-user shell is driven to
