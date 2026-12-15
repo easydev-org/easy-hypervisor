@@ -358,6 +358,24 @@ impl Vga {
                     px[d + 3] = 0xff;
                 }
             }
+            8 => {
+                // 8-bit indexed: each LFB byte is a DAC palette index. Resolve through the 6-bit DAC
+                // table (0..63 scaled to 8-bit) that the guest programs via 0x3C8/0x3C9. Without this
+                // the 640x480x8 mode that 9front's rio selects renders black.
+                for i in 0..(w * h) as usize {
+                    if i >= self.lfb.len() {
+                        break;
+                    }
+                    let idx = self.lfb[i] as usize;
+                    let e = &self.dac[idx & 0xff];
+                    let d = i * 4;
+                    // DAC channels are 6-bit; replicate high bits to fill 8 bits.
+                    px[d] = (e[2] << 2) | (e[2] >> 4); // B
+                    px[d + 1] = (e[1] << 2) | (e[1] >> 4); // G
+                    px[d + 2] = (e[0] << 2) | (e[0] >> 4); // R
+                    px[d + 3] = 0xff;
+                }
+            }
             _ => {}
         }
         guard.generation = guard.generation.wrapping_add(1);
