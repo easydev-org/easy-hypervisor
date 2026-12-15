@@ -498,6 +498,15 @@ impl MicroVm {
                         d.pci_irqfd = Some(vfd);
                     }
                 }
+                // GSI 2 = i8254 PIT IRQ0 (in-kernel IOAPIC0). Register an irqfd so advance_pit can WAKE
+                // a HLT-parked guest with the timer tick. KVM_IRQ_LINE does not wake a vCPU parked in
+                // KVM_RUN; Haiku's kernel idles in `hlt` and never received IRQ0, so its scheduler
+                // never advanced to userland. An irqfd write is edge-triggered and wakes the vCPU.
+                if self.split_irqchip == false {
+                    if let Some(vfd) = mk(2) {
+                        d.pit_irqfd = Some(vfd);
+                    }
+                }
                 // Register a KVM_IRQFD for EVERY PCI device's INTx GSI below 24 (in-kernel IOAPIC0).
                 // KVM_IRQ_LINE cannot wake a vCPU parked in HLT; only an irqfd write does. The AHCI
                 // controller's completion IRQ (Hurd/NetBSD rumpdisk 'wd0: IDENTIFY failed' after a

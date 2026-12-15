@@ -68,6 +68,10 @@ pub struct Devices {
     pub(crate) net_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     pub(crate) gpu_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     pub(crate) pci_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    /// KVM_IRQFD registered on GSI 2 (the i8254 PIT's IRQ0 route). A guest that fully HLTs waiting
+    /// for its timer (Haiku's kernel idles in `hlt`) is only woken by an irqfd write, not by
+    /// KVM_IRQ_LINE, so advance_pit must raise IRQ0 through this fd in kernel-irqchip mode.
+    pub(crate) pit_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// Per-GSI KVM_IRQFD eventfds for PCI devices whose INTx is routed onto a GSI < 24 (in-kernel
     /// IOAPIC0). Keyed by GSI. MEASURED: KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on HLT,
     /// but a KVM_IRQFD write does. Every PCI device that can assert an interrupt while the guest is
@@ -279,6 +283,8 @@ impl Devices {
             self.gpu_irqfd.as_ref()
         } else if gsi == PCI_BLK_GSI && self.pci.is_some() {
             self.pci_irqfd.as_ref()
+        } else if gsi == 2 {
+            self.pit_irqfd.as_ref()
         } else if let Some(fd) = self.pci_irqfds.get(&gsi) {
             Some(fd)
         } else {
