@@ -26,6 +26,20 @@ const DISPI_YRES: u16 = 0x2;
 const DISPI_BPP: u16 = 0x3;
 const DISPI_ENABLE: u16 = 0x4;
 const DISPI_BANK: u16 = 0x5;
+
+// VBE_DISPI_ENABLE bits (Bochs/QEMU vbe.h). GETCAPS is set by SeaBIOS's bochsvga_init to probe the
+// card's maximum XRES/YRES/BPP before it validates (and prunes) its VBE mode table: any mode whose
+// width exceeds the reported max, or whose depth exceeds the reported max BPP, is removed from the
+// int10 mode list. If we echo back the *current* mode (e.g. 640) for those reads, vgabios deletes
+// every larger mode (0x143..0x14c), Haiku's loader finds no usable framebuffer mode, and its vesa
+// driver never publishes /dev/graphics/vesa -> app_server paints nothing.
+// SeaBIOS (vgasrc/bochsvga.h) uses 0x02 for VBE_DISPI_GETCAPS, unlike QEMU where 0x20 is the
+// 8-bit-DAC bit and 0x02 is unused. We emulate for vgabios, so match SeaBIOS.
+const DISPI_GETCAPS: u16 = 0x02;
+// VBE_DISPI_MAX_* values QEMU/bochs report for the stdvga (hw/display + bochs vgabios vbe.h).
+const DISPI_MAX_XRES: u16 = 2560;
+const DISPI_MAX_YRES: u16 = 1600;
+const DISPI_MAX_BPP: u16 = 32;
 // Per SeaBIOS vgasrc/bochsvga.h: 0x6 = VIRT_WIDTH, 0x7 = VIRT_HEIGHT, 0xA = VIDEO_MEMORY_64K.
 // We previously mislabelled 0xA as "LFB width" and left 0x6/0x7 unimplemented (read 0), so vgabios
 // computed a zero virtual pitch/size and FILTERED OUT the larger VBE modes (0x143/0x144/...), which is
@@ -38,7 +52,11 @@ const DISPI_VIDEO_MEMORY_64K: u16 = 0x0A;
 // Bochs VBE interface signature read from DISPI_ID (low 16 bits = 0xB0C0..0xB0C5 for VBE 1.0..2.0).
 const BOCHS_ID: u16 = 0xB0C5;
 
-/// Max LFB we back: 1280x1024x32 = 5 MiB, rounded to 8 MiB. The guest may request less.
+/// Max LFB we back: enough for 1280x1024x32 (5 MiB) with headroom, rounded to 8 MiB. SeaBIOS still
+/// assigns this BAR dynamically inside the PCI hole; keeping it at 8 MiB means the base lands at
+/// 0xFE000000 (the top of the hole), which the e820 map below already reserves. The GETCAPS fix (see
+/// DISPI_GETCAPS) is what stops vgabios pruning the 1024x768x32 / 1280x1024x32 VBE modes, so 8 MiB is
+/// sufficient for Haiku's loader to pick a usable framebuffer mode.
 const LFB_SIZE: usize = 8 * 1024 * 1024;
 
 /// Where the machine stages the vgabios option-ROM image in guest RAM so its ROM BAR points above
@@ -268,6 +286,23 @@ impl Vga {
 
     /// Bochs dispi data-port read (0x1CF): current register value.
     pub fn dispi_read(&self) -> u16 {
+        // When the guest sets VBE_DISPI_GETCAPS in the ENABLE register, reads of XRES/YRES/BPP must
+        // report the card's *maxima*, not the current mode (this is exactly what QEMU does in
+        // vbe_ioport_read_data). SeaBIOS relies on it to decide which VBE modes to keep; echoing the
+        // current mode back would make it prune every larger mode (see DISPI_GETCAPS above).
+        let enable = self
+            .dispi
+            .get(DISPI_ENABLE as usize)
+            .copied()
+            .unwrap_or(0);
+        if enable & DISPI_GETCAPS != 0 {
+            match self.dispi_index {
+                DISPI_XRES => return DISPI_MAX_XRES,
+                DISPI_YRES => return DISPI_MAX_YRES,
+                DISPI_BPP => return DISPI_MAX_BPP,
+                _ => {}
+            }
+        }
         self.dispi.get(self.dispi_index as usize).copied().unwrap_or(0)
     }
 
