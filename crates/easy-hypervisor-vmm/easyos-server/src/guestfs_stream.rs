@@ -39,10 +39,12 @@ unsafe fn w32(p: *mut u8, off: usize, v: u32) {
 /// the first (and only) Endpoint capability in this role's grant order, so ordinal 0. We open one
 /// session and reuse it for every file (bzImage, disk, NetBSD/FreeBSD kernels).
 fn read_file(path: &[u8]) -> Option<(e::SharedBuffer, usize)> {
-    // The VMM declares FS_OPEN_SEND as its first endpoint-kind interface, so the fs
-    // server's OPEN/session endpoint is endpoint ordinal 0. Open a private session and
-    // read the whole file through the standard per-client session API.
-    let open_ep = e::find_endpoint_nth(0)?;
+    // Resolve the fs server's OPEN/session endpoint BY NAME. init grants the VMM the
+    // fs OPEN endpoint tagged with the interface name `fs-open-send`
+    // (manifest::iface_name(FS_OPEN_SEND)); capability lookup is by name, so the grant
+    // order in the cap table never matters. Open a private session and read the whole
+    // file through the standard per-client session API.
+    let open_ep = e::endpoint_named(b"fs-open-send")?;
     // The first fs access can race init finishing its last reconcile; retry the whole
     // open+read a few times (the first attempt may transiently fail).
     for _ in 0..128 {

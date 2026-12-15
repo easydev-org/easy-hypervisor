@@ -1363,7 +1363,8 @@ pub extern "C" fn _start() -> ! {
     let hv = EasyosHv::with_factory(|| Box::new(easy_hypervisor_vmm::hv_easyos::RealSys));
     easyrt::console_write(b"[easyemu] hv built\n");
     easyrt::console_write(b"[easyemu] find_region/create_vm\n");
-    let vm = match easyrt::find_region() {
+    // Resolve the guest-RAM region BY NAME (init grants it tagged "guest-ram-region").
+    let vm = match easyrt::cap_slot_named(easyrt::CAP_REGION, b"guest-ram-region") {
         Some(slot) => hv.adopt_region(slot as u64),
         None => hv.create_vm(256 * 1024 * 1024),
     };
@@ -1386,12 +1387,12 @@ pub extern "C" fn _start() -> ! {
     // Route-B self-loading: if init granted us the VFS shared page (we were started as a declared
     // service from the easyfs rootfs), fetch the guest kernel + disk from /guest/ and stage them
     // ourselves — the kernel staged nothing. Otherwise fall back to the kernel-staged region.
-    if easyrt::find_cap_nth(easyrt::CAP_SHAREDPAGE, 0).is_some() {
+    if easyrt::cap_slot_named(easyrt::CAP_SHAREDPAGE, b"fs-ctl-page-rw").is_some() {
         {
             easyrt::console_write(b"[easyemu] route-B: self-loading guest from VFS\n");
             // Disk first (so we know the sector count to record for virtio-blk).
             let mut sectors = unsafe { core::ptr::read_volatile((rva + 0x1028) as *const u64) };
-            if let Some(dslot) = easyrt::find_cap_nth(easyrt::CAP_REGION, 1) {
+            if let Some(dslot) = easyrt::cap_slot_named(easyrt::CAP_REGION, b"disk-region") {
                 if let Some(dva) = easyrt::region_map(dslot) {
                     let dcap = (region_len) as usize; // safety cap
                     if let Some(dl) = guestfs_stream::load_disk_from_vfs(dva as u64, dcap) {
@@ -1529,7 +1530,7 @@ pub extern "C" fn _start() -> ! {
     let cap_sectors = unsafe { core::ptr::read_volatile((rva + 0x1028) as *const u64) };
     let mut disk_va = 0u64;
     let mut disk_len = 0u64;
-    if let Some(slot) = easyrt::find_cap_nth(easyrt::CAP_REGION, 1) {
+    if let Some(slot) = easyrt::cap_slot_named(easyrt::CAP_REGION, b"disk-region") {
         if let Some(va) = easyrt::region_map(slot) { disk_va = va as u64; }
         disk_len = cap_sectors * 512;
     }
