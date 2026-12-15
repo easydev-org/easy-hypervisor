@@ -717,21 +717,23 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         if n % 1000 == 0 { easyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
         if r16 == 52 {
-            if kind == GuestKind::Pvh { static mut W: u64=0; unsafe { W+=1; if W%500==0 && W<=30000 { let rp=vcpu.sys_mut().vmread(slot,0x681e); easyrt::log(0xE0C5u64|((rp&0xffff)<<16)); easyrt::log(0xE0C6u64|(((rp>>16)&0xffff)<<16)); easyrt::log(0xE0C7u64|(((rp>>32)&0xffff)<<16)); } } }
             // VMX preemption-timer exit. It fires regularly even after the guest switches clocksource to
-            // tsc (when it stops re-arming MSR 0x6E0). Use it as the tick source: request a LAPIC tick so
-            // the guest keeps getting timer interrupts (need_resched etc.). Re-arm the preemption timer so
-            // it keeps firing (it's one-shot and stays expired otherwise).
-            // Only tick once Linux has armed the TSC-deadline timer (clockevent handler registered); a
-            // tick before that is reported as 'Spurious LAPIC timer interrupt' and shuts the timer down.
+            // tsc (when it stops re-arming MSR 0x6E0). Use it as the tick source: deliver the guest's own
+            // LVT-timer vector so it keeps getting timer interrupts (need_resched etc.), then re-arm the
+            // one-shot preemption timer.
+            // State-gated: only tick once the guest has a live clockevent (timer_ready) AND an unmasked
+            // LVT-timer vector. A tick before the clockevent handler is registered is reported as
+            // 'Spurious LAPIC timer interrupt' and shuts the timer down; we never invent a vector.
             if timer_ready {
                 let lb = region_va + EptScratch::LAPIC;
-                let lvt_vec = (unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) } & 0xff) as u64;
-                let vec = if lvt_vec != 0 { lvt_vec } else { 0xEC };
-                // Direct VM-entry external-interrupt injection (event_handler is registered after the
-                // guest arms 0x6E0, so this is accepted, not spurious). Avoids an extra interrupt-window
-                // exit per tick, roughly halving the per-tick VM-exit cost.
-                vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | vec);
+                let lvt_raw = unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) };
+                let lvt_vec = (lvt_raw & 0xff) as u64;
+                let masked = (lvt_raw & (1 << 16)) != 0;
+                if !masked && lvt_vec >= 0x20 && lvt_vec < 0xff {
+                    // Direct VM-entry external-interrupt injection (the handler is registered by now,
+                    // so this is accepted, not spurious). Avoids an extra interrupt-window exit per tick.
+                    vcpu.sys_mut().vmwrite(slot, 0x4016, 0x8000_0000u64 | lvt_vec);
+                }
             }
             vcpu.sys_mut().vmwrite(slot, 0x482E, 0x4000);
         }
@@ -749,18 +751,15 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 virtio_pending = false;
                 Some(v)
             } else {
+                // Tick: deliver the vector the guest actually programmed into its LVT timer, and only
+                // if the timer is unmasked. This is purely state-driven — injecting a bogus 0xEC when
+                // the guest has no LVT-timer vector makes a guest take a #GP in an idle `ret` (no IDT
+                // entry), so we never invent a vector: if the LVT timer is unset/masked, skip.
                 let lvt_raw = unsafe { core::ptr::read_volatile((lb + 0x320) as *const u32) };
                 let lvt_vec = (lvt_raw & 0xff) as u64;
                 let masked = (lvt_raw & (1 << 16)) != 0;
                 want_tick = false;
-                if kind == GuestKind::Pvh {
-                    // PVH: only inject the vector the guest actually programmed into LVT Timer, and only
-                    // if unmasked. Injecting a bogus 0xEC when LVT is 0 made NetBSD take a #GP in its
-                    // idle `ret` (no IDT entry for it). If unset/masked, skip injection entirely.
-                    if !masked && lvt_vec >= 0x20 && lvt_vec < 0xff { Some(lvt_vec) } else { None }
-                } else {
-                    Some(if lvt_vec != 0 { lvt_vec } else { 0xEC })
-                }
+                if !masked && lvt_vec >= 0x20 && lvt_vec < 0xff { Some(lvt_vec) } else { None }
             };
             if let Some(vec) = vec_opt {
                 // Model the LAPIC in-service register in our EPT-mapped scratch page so FreeBSD's
@@ -976,53 +975,37 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 emit(0xDB58, vcpu.sys_mut().vmread(slot, 0x681c)); // RSP
                 emit(0xDB5C, vcpu.sys_mut().vmread(slot, 0x6802)); // CR3
             }
-            // PVH: deliver the LAPIC timer interrupt to wake the halted (idle) CPU. FreeBSD's idle
-            // is `sti; hlt`; it programmed the LAPIC periodic timer (LVT 0x320, e.g. vector 0xEF) but
-            // our tick gate is the Linux TSC-deadline MSR, so nothing wakes it. Inject the LVT vector
-            // via VM-entry external-interrupt so the timer ISR runs and the kernel keeps progressing.
-            if kind == GuestKind::Pvh {
-                // Delivery of a pending interrupt at the HLT exit fails VM-entry (invalid guest state:
-                // interrupt pending but IF=0 from the preceding `sti; hlt` shadow). Advance RIP past the
-                // HLT (1 byte). Do NOT request a tick here: NetBSD idles (sti;hlt) continuously and an
-                // unconditional per-HLT tick made guest time race ~70x (every idle poll counted as a
-                // timer tick). The LAPIC timer model above delivers the real, wall-clock-throttled tick.
-                // Wake the idle CPU at ~1 kHz of REAL time (throttled) so guest callout/softclock
-                // keeps running to complete deferred config (NetBSD ld0 config_interrupts). Unthrottled
-                // per-HLT ticking raced guest time ~70x; no ticking at all left it idle forever.
+            // Idle-wake: the guest HLTed with no interrupt pending. Re-assert the level-triggered
+            // sources it is sleeping on, driven purely by MODELLED STATE (never by guest kind), so
+            // every guest is treated identically:
+            //   1. Timer: if the guest has a live clockevent (armed the TSC-deadline MSR / LVT timer),
+            //      request a tick at ~100 Hz of REAL time so its softclock keeps running. The
+            //      interrupt-window path (reason 7) delivers the tick vector at the next IF=1 point; a
+            //      direct 0x4016 injection at the HLT exit fails VM-entry (reason 33) under nested VMX.
+            //      We do NOT tick when no clockevent is live: that would race guest time (every idle
+            //      poll counted as a tick) instead of following real time.
+            //   2. UART THRE: an interrupt-driven 8250 console fills its xmit FIFO then enables the TX
+            //      interrupt and sleeps; without the THRE interrupt the buffered userspace output
+            //      (echo / shell) never drains and /dev/console writes hang. Poke the COM1 vector
+            //      (latched from the guest's IOAPIC GSI4 RTE) at ~200 Hz real time.
+            //   3. virtio-blk completion outstanding (guest HLTed waiting for exactly that IRQ).
+            {
                 let nowt = read_tsc();
-                // Wake the idle CPU at ~100 Hz (NetBSD hardclock rate). Advance RIP past the HLT; the
-                // interrupt-window path (reason 7) delivers the timer vector at the next IF=1 point. A
-                // direct VM-entry 0x4016 injection at the HLT exit fails VM-entry (invalid guest state,
-                // reason 33) under nested VMX, so we rely on interrupt-window exiting.
-                if nowt.wrapping_sub(hlt_last_tick) >= HOST_TSC_HZ / 100 {
+                if timer_ready && nowt.wrapping_sub(hlt_last_tick) >= HOST_TSC_HZ / 100 {
                     hlt_last_tick = nowt;
                     want_tick = true;
                 }
-                // UART THRE: while the guest idles, poke the COM1 vector so an interrupt-driven tty
-                // drains pending getty output. Only after FreeBSD wired GSI4 to a vector and actually
-                // started emitting (uart-latched vector != 0). Throttled to ~200 Hz real time.
-                {
-                    const UART_VEC_SCRATCH: u64 = 0x0FE0_7E08;
-                    let uv = unsafe { core::ptr::read_volatile((region_va + UART_VEC_SCRATCH) as *const u32) } as u64;
-                    if uv >= 0x20 && uv < 0xff && nowt.wrapping_sub(uart_last_tick) >= HOST_TSC_HZ / 200 {
-                        uart_last_tick = nowt;
-                        uart_pending = true;
-                    }
+                const UART_VEC_SCRATCH: u64 = 0x0FE0_7E08;
+                let uv = unsafe { core::ptr::read_volatile((region_va + UART_VEC_SCRATCH) as *const u32) } as u64;
+                if uv >= 0x20 && uv < 0xff && nowt.wrapping_sub(uart_last_tick) >= HOST_TSC_HZ / 200 {
+                    uart_last_tick = nowt;
+                    uart_pending = true;
                 }
-                // If a virtio-blk completion is outstanding (irq_pending still set because the guest
-                // never ACKed it — it HLTed waiting for exactly this interrupt), wake it with the
-                // virtio completion vector. Without this the idle CPU HLTs forever while the block
-                // layer sleeps on the read it already completed -> root mount hangs. Level-triggered:
-                // re-assert each HLT until the guest services and ACKs the line.
                 if unsafe { (*blk).irq_pending() } {
                     const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
                     let v = unsafe { core::ptr::read_volatile((region_va + VEC10_SCRATCH) as *const u32) } as u64;
                     if v >= 0x20 && v < 0xff { virtio_pending = true; virtio_vec = v; }
                 }
-                vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
-                n += 1;
-                if n >= 400_000_000 { break; }
-                continue;
             }
             vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
             n += 1;
@@ -1214,14 +1197,23 @@ fn service_ioapic(c: &mut XCtx, rip: u64, gpa: u64) -> bool {
                 // Recording any unmasked vector lets the completion be injected on both.
                 // GSI 10 = Linux (DSDT ExtendedInterrupt irq=10); GSI 5 = NetBSD (QEMU-microvm cmdline
                 // virtio_mmio.device=...:5). Capture whichever the guest wires the virtio IRQ to.
+                let mask = (val & 0x1_0000) != 0;
+                let vec = val & 0xff;
                 if gsi == 10 || gsi == 5 || gsi == 24 || gsi == 11 {
                     // Keep the most recent non-zero, unmasked vector (ignore later mask/0 writes that
                     // would otherwise disable our injection). Linux programmed GSI10 -> 0x20.
-                    let mask = (val & 0x1_0000) != 0;
-                    let vec = val & 0xff;
                     if !mask && vec != 0 {
                         const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
                         unsafe { core::ptr::write_volatile((rv + VEC10_SCRATCH) as *mut u32, vec); }
+                    }
+                }
+                if gsi == 4 {
+                    // GSI4 = COM1 (8250 ttyS0). Latch the vector the guest wired the UART IRQ to, so the
+                    // idle-wake path can deliver a THRE interrupt and drain buffered userspace console
+                    // output (echo/shell). Without this Linux's tty output never leaves the xmit FIFO.
+                    if !mask && vec != 0 {
+                        const UART_VEC_SCRATCH: u64 = 0x0FE0_7E08;
+                        unsafe { core::ptr::write_volatile((rv + UART_VEC_SCRATCH) as *mut u32, vec); }
                     }
                 }
             }
