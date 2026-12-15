@@ -120,7 +120,13 @@ fn flat_mmio(gpa: u64, len: u8, is_write: bool, val: u64) -> u64 {
             // guest reads INTERRUPT_STATUS at off 0x60 and acks. This replaces the microkernel's
             // VMCS-0x4016 injection, which is a shadow field under flattened KVM.
             if blk.irq_pending() {
+                // Assert the level line and HOLD it; the guest acks by writing INTERRUPT_ACK (0x64),
+                // handled just below -> deassert. A level-triggered virtio IRQ dropped immediately may
+                // never be observed by the LAPIC, so we keep it high until the driver clears it.
                 let _ = easyrt::linux_kvm::irq_line(0, 11, 1);
+            }
+            // INTERRUPT_ACK (0x64): the driver cleared interrupt_status -> drop the level line.
+            if off == 0x64 {
                 let _ = easyrt::linux_kvm::irq_line(0, 11, 0);
             }
             0
@@ -194,6 +200,37 @@ impl ExitCtx for XCtx<'_> {
         self.tsc
     }
     fn pio(&mut self, port: u16, _size: u8, is_write: bool, val: u64) -> u64 {
+        // MC146818 CMOS/RTC at 0x70 (index) / 0x71 (data). FreeBSD/NetBSD read the RTC at boot;
+        // an unmodelled port returns 0 -> "preposterous TOD clock time" / "no time-of-day clock",
+        // and their init can stall on a sane wall clock. Inline minimal model (the vmm crate's
+        // full cmos is feature="kvm"-gated and absent from the easyos-real-sys build): a valid
+        // binary time block with a plausible fixed date and the status regs BSD checks.
+        if port == 0x70 || port == 0x71 {
+            static mut CMOS_IDX: u8 = 0;
+            unsafe {
+                if port == 0x70 {
+                    if is_write { CMOS_IDX = val as u8 & 0x7f; }
+                    return CMOS_IDX as u64;
+                } else {
+                    if is_write { return 0; }
+                    // Binary (not BCD), 24h. A fixed but sane date so TOD is not "preposterous".
+                    return match CMOS_IDX {
+                        0x00 => 0x00, // seconds
+                        0x02 => 0x00, // minutes
+                        0x04 => 0x12, // hours
+                        0x06 => 0x03, // day of week
+                        0x07 => 0x15, // day of month
+                        0x08 => 0x12, // month
+                        0x09 => 0x26, // year (2026)
+                        0x0A => 0x26, // status A: UIP=0, DV=010, RS=0110
+                        0x0B => 0x02, // status B: 24h, binary (DM=0)
+                        0x0D => 0x80, // status D: valid RAM and time
+                        0x32 => 0x00, // century (binary)
+                        _ => 0,
+                    } as u64;
+                }
+            }
+        }
         // Minimal-but-probe-able 16550 UART (COM1 @ 0x3f8..0x3ff). Real UART register file so
         // FreeBSD's `uart(4)` probe (which does a scratch-register (SCR 0x3ff) write/read and checks
         // DLL/DLM/LCR readback) attaches ttyu0 -- without which /dev/console never appears and init
