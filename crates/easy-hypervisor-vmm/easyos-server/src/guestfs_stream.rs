@@ -170,7 +170,7 @@ pub fn stage_linux_from_vfs(
         w32(e0, 16, 1);
         let e1 = bp.add(0x2d0 + 20);
         w64(e1, 0, 0x100000);
-        w64(e1, 8, 0x0FF00000 - 0x100000);
+        w64(e1, 8, 0x1FF00000 - 0x100000);
         w32(e1, 16, 1);
     }
 
@@ -232,7 +232,10 @@ pub fn stage_linux_from_vfs(
     unsafe {
         w64(base, 0x1020, virt_mmio_base);
         w64(base, 0x1028, disk_sectors);
-        w64(base, 0x1000, KERNEL_LOAD_GPA + 0x200);
+        // elf_entry=0 -> main takes the Linux bzImage branch (setup_vmcs_linux, 64-bit long mode,
+        // matching the working KVM baseline). A nonzero 0x1000 would select the generic PVH/ELF
+        // 32-bit entry, which is wrong for a bzImage.
+        w64(base, 0x1000, 0);
         core::ptr::write_volatile(base.add(0x1008), 0);
     }
     // Keep the dataspace alive until we've copied everything out (it is; buf drops at fn end).

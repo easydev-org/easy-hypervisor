@@ -1397,6 +1397,17 @@ fn main() -> ! {
     easyrt::linux_kvm::set_cpuid_policy(|function, index, host| {
         easy_hypervisor_vmm::policy::cpuid(function, index, host)
     });
+    // base-linux: KVM takes an IN result from kvm_run.io.data, not RAX, so register the device
+    // model's port-read here. Early boot only needs a 16550 LSR that reports THRE|TEMT (0x60) so
+    // the kernel's polled serial write proceeds; RBR/IIR/other regs return simple values.
+    #[cfg(target_os = "linux")]
+    easyrt::linux_kvm::set_pio_in(|port, _size| {
+        match port & 7 {
+            0x5 => 0x60, // LSR: THRE|TEMT (no RX data)
+            0x2 => 0xC1, // IIR: FIFOs enabled, no pending interrupt
+            _ => 0,
+        }
+    });
     // Unique build marker (allowed tag 0xE1xx) so we can prove the running server binary is the freshly
     // built one (guards against the intermittent 'can't find crate core' leaving a stale binary).
     easyrt::log(0xE1AAu64 | ((0xBEEFu64) << 16));
@@ -1409,7 +1420,7 @@ fn main() -> ! {
     // Resolve the guest-RAM region BY NAME (init grants it tagged "guest-ram-region").
     let vm = match easyrt::cap_slot_named(easyrt::CAP_REGION, b"guest-ram-region") {
         Some(slot) => { easyrt::console_write(b"[easyemu] path=adopt_region\n"); hv.adopt_region(slot as u64) },
-        None => { easyrt::console_write(b"[easyemu] path=create_vm\n"); hv.create_vm(256 * 1024 * 1024) },
+        None => { easyrt::console_write(b"[easyemu] path=create_vm\n"); hv.create_vm(512 * 1024 * 1024) },
     };
     let vm = match vm {
         Ok(vm) => { easyrt::console_write(b"[easyemu] vm=Ok\n"); vm },
