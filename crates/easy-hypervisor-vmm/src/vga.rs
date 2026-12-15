@@ -126,7 +126,7 @@ impl Vga {
     /// registers after selecting it through int10/VBE.
     pub fn legacy_io(&mut self, port: u16, write: bool, val: u8) -> Option<u8> {
         // A VGA I/O BAR is a relocate-able window onto 0x3B0..0x3DF: offset 0 == 0x3B0.
-        let port = if (0x00..0x30).contains(&port) { 0x3B0 + port } else { port };
+        let port = if (0x00..0x40).contains(&port) { 0x3B0 + port } else { port };
         match port {
             // Misc output write (0x3C2) / read (0x3CC).
             0x3C2 if write => {
@@ -389,7 +389,7 @@ impl PciDeviceInfo for Vga {
         // BAR0 = linear framebuffer (prefetchable memory in reality; a plain mem BAR works). BAR2 =
         // the legacy I/O register window (Bochs uses 0x1CE/0x1CF, which are NOT here — those are
         // handled by the machine's port dispatcher; this BAR is a placeholder for drivers that map it).
-        vec![Bar::mem(LFB_SIZE as u64), Bar::io(0x30)]
+        vec![Bar::mem(LFB_SIZE as u64), Bar::io(0x40)]
     }
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
         // bar 1 = legacy VGA register I/O window (0x3B0..0x3DF), offset 0 == 0x3B0.
