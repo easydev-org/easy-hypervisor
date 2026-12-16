@@ -571,8 +571,8 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         #[cfg(target_os = "linux")]
         #[cfg(target_os = "linux")]
         #[cfg(target_os = "linux")]
+        #[cfg(target_os = "linux")]
         if bsd_guest && n > 4500 && unsafe { easyrt::linux_kvm::LAPIC_INIT_ENABLE } {
-            easyrt::linux_kvm::setup_msi_routing(slot);
             easyrt::linux_kvm::start_ticker(slot);
         }
         iw_on = false;
