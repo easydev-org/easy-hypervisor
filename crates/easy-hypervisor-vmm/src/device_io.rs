@@ -257,15 +257,13 @@ impl Devices {
                             .unwrap_or_else(|e| e.into_inner())
                             .write(off, b);
                     }
-                    if off == 0 {
-                        if let Some(arc) = self.serial.as_ref() {
-                            if let Ok(mut f) = arc.lock() {
-                                use std::io::Write;
-                                let _ = f.write_all(&data);
-                                let _ = f.flush();
-                            }
-                        }
-                    }
+                    // No second write to the sink here. `Uart8250::write(0, b)` already forwards THR
+                    // bytes to the shared serial-log sink; writing `data` again duplicated every line
+                    // in the console log. MEASURED on ReactOS: 66 log lines of which only 43 were
+                    // unique, with every kernel line doubled (`kdb:> kdb:>`, `Eip: Eip:`), which read
+                    // as "the debugger echoed each key twice" and sent several rounds chasing a
+                    // keyboard bug that did not exist. The i8042 side was verified clean at the same
+                    // time: one key event -> one PUSH_KEY -> one 0x60 read -> OBF back to 0.
                 } else if addr == i8042::STATUS {
                     self.i8042.write_status(data.first().copied().unwrap_or(0));
                 } else if addr == i8042::DATA {
