@@ -852,7 +852,19 @@ impl MicroVm {
                 // device wait. Cheap (reads regs only when the env is set).
                 if std::env::var_os("EHYP_RIP_SAMPLE").is_some() {
                     if let Ok(r) = v.vcpu_fd().get_regs() {
-                        let cr3 = v.vcpu_fd().get_sregs().map(|s| s.cr3).unwrap_or(0);
+                        let sregs = v.vcpu_fd().get_sregs().ok();
+                        let cr3 = sregs.as_ref().map(|s| s.cr3).unwrap_or(0);
+                        // With paging off, RIP is not a flat address: real mode executes at
+                        // CS.base + EIP, and a 16-bit segment base can put that anywhere in the low
+                        // 1 MiB (BIOS at 0xF0000, vgabios at 0xC0000, loader at 0x0). MEASURED on
+                        // ReactOS, sampling RIP without CS made 56k samples of SeaBIOS ROM code at
+                        // CS.base=0xF0000 look like a flat address and produced a string of wrong
+                        // conclusions about where the guest was. Report CS so a real-mode point can be
+                        // disassembled at CS.base+IP instead.
+                        let (cs_sel, cs_base) = match sregs.as_ref() {
+                            Some(s) => (s.cs.selector, s.cs.base),
+                            None => (0, 0),
+                        };
                         crate::control::SAMPLE_RIP.store(r.rip, std::sync::atomic::Ordering::Relaxed);
                         crate::control::SAMPLE_CR3.store(cr3, std::sync::atomic::Ordering::Relaxed);
                         // Resolve RIP to a physical address inline, trying 4-level x86_64 paging and then
@@ -867,12 +879,12 @@ impl MicroVm {
                         };
                         match phys {
                             Some(pa) => eprintln!(
-                                "RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x} phys={:#x}",
-                                r.rip, r.rsp, cr3, r.rflags, pa
+                                "RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x} cs={:#x} csbase={:#x} phys={:#x}",
+                                r.rip, r.rsp, cr3, r.rflags, cs_sel, cs_base, pa
                             ),
                             None => eprintln!(
-                                "RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x} phys=-",
-                                r.rip, r.rsp, cr3, r.rflags
+                                "RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x} cs={:#x} csbase={:#x} phys=-",
+                                r.rip, r.rsp, cr3, r.rflags, cs_sel, cs_base
                             ),
                         }
                     }
