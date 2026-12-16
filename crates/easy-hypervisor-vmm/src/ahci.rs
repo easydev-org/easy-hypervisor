@@ -271,10 +271,13 @@ impl Ahci {
                 0xA0 => {
                     // The ATAPI byte-count limit lives in the FIS (lba_mid/lba_high), not the PRDT.
                     let byte_limit = ((fis[5] as u32) | ((fis[6] as u32) << 8)) as usize;
+                    // Bit 0 of the features byte is "DMA": set for the DMA-capable PACKET protocol.
+                    // It decides how the transfer is paced (see cd_read).
+                    let dma = fis[3] & 0x01 != 0;
                     let mut cdb = [0u8; 16];
                     let _ = mem.read_bytes(ctba + 0x40, &mut cdb);
-                    tracing::debug!(op = format!("{:02x?}", &cdb[..12]), byte_limit, "ATAPI CDB");
-                    match self.atapi_packet(cdb, byte_limit, mem, prdt_gpa, prdt_len) {
+                    tracing::debug!(op = format!("{:02x?}", &cdb[..12]), byte_limit, dma, "ATAPI CDB");
+                    match self.atapi_packet(cdb, byte_limit, dma, mem, prdt_gpa, prdt_len) {
                         Ok(n) => {
                             tracing::debug!(op = format!("{:#04x}", cdb[0]), n, limit = byte_limit, "ATAPI packet ok");
                             xfer = n as u32
@@ -412,6 +415,7 @@ impl Ahci {
         &mut self,
         cdb: [u8; 16],
         byte_limit: usize,
+        dma: bool,
         mem: &M,
         prdt_gpa: u64,
         prdt_len: u64,
@@ -499,13 +503,13 @@ impl Ahci {
             0x28 => {
                 let lba = be32(&cdb[2..6]) as u64;
                 let n = be16(&cdb[7..9]) as u64;
-                self.cd_read(lba, n, byte_limit, mem, prdt_gpa, prdt_len)
+                self.cd_read(lba, n, byte_limit, dma, mem, prdt_gpa, prdt_len)
             }
             // READ(12): lba at 2..6, block count at 6..10.
             0xA8 => {
                 let lba = be32(&cdb[2..6]) as u64;
                 let n = be32(&cdb[6..10]) as u64;
-                self.cd_read(lba, n, byte_limit, mem, prdt_gpa, prdt_len)
+                self.cd_read(lba, n, byte_limit, dma, mem, prdt_gpa, prdt_len)
             }
             // START STOP UNIT / PREVENT ALLOW MEDIUM REMOVAL / READ TOC / everything else: succeed with
             // no data. A boot loader only needs the reads above; answering these keeps probes happy.
@@ -517,16 +521,28 @@ impl Ahci {
         &mut self,
         lba: u64,
         blocks: u64,
-        _byte_limit: usize,
+        byte_limit: usize,
+        dma: bool,
         mem: &M,
         prdt_gpa: u64,
         prdt_len: u64,
     ) -> Result<usize, ()> {
-        // In DMA mode the transfer length is the CDB's block count, NOT the ATAPI byte-count limit
-        // in the FIS (that field is a per-DRQ ceiling for PIO). SeaBIOS sets it to the 2048-byte block
-        // size while asking for 32 blocks at once; clamping to it truncated every multi-block read and
-        // stalled a CD boot right after the boot sector. The real ceiling is the PRDT's total buffer.
+        // ATAPI PACING: a real device transfers at most `byte_limit` bytes per PACKET command (the
+        // byte-count limit in the H2D FIS), then raises DRQ and waits. It does NOT dump the whole CDB
+        // request in one go. Reporting more than the limit is a protocol violation that corrupts the
+        // consumer's buffer arithmetic — MEASURED with AROS: it asked for 16 blocks with limit=2048
+        // and we answered n=32768, after which its loader gave up with "Waiting for bootable media"
+        // even though every byte it read was correct.
+        //
+        // SeaBIOS also sets limit=2048 while asking for 32 blocks; it issues the reads as a PRDT with
+        // a large buffer and consumes whatever arrives, so honouring the limit is safe for it too.
         let mut bytes = (blocks * CD_SECTOR) as usize;
+        // In DMA mode the transfer length is the CDB's block count and the byte-count field is not a
+        // per-command ceiling (SeaBIOS sets it to one block while asking for 32 and consumes whatever
+        // arrives). In PIO mode the byte-count field IS the transfer size and must be honoured.
+        if !dma && byte_limit != 0 && byte_limit < bytes {
+            bytes = byte_limit;
+        }
         let prdt_cap = self.prdt_bytes(mem, prdt_gpa, prdt_len);
         if prdt_cap != 0 && prdt_cap < bytes {
             bytes = prdt_cap;
