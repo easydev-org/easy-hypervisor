@@ -766,44 +766,15 @@ impl MicroVm {
                             if std::env::var_os("EASY_HYPERVISOR_TICK_MSI").is_none() {
                                 continue;
                             }
-                            let vec = BSP_TIMER_VEC.load(std::sync::atomic::Ordering::Relaxed);
-                            if vec < 0x20 {
-                                continue;
-                            }
-                            // struct kvm_msi { __u32 address_lo, address_hi, data, flags, devid; __u8 pad[12]; }
-                            // = 4*5 + 12 = 32 bytes.
-                            #[repr(C)]
-                            struct Msi {
-                                alo: u32,
-                                ahi: u32,
-                                data: u32,
-                                flags: u32,
-                                devid: u32,
-                                pad: [u8; 12],
-                            }
-                            let msi = Msi {
-                                alo: 0xFEE0_0000,
-                                ahi: 0,
-                                data: vec as u32,
-                                flags: 0,
-                                devid: 0,
-                                pad: [0; 12],
-                            };
-                            // SAFETY: dup_fd is a valid vm fd owned by this thread; KVM_SIGNAL_MSI reads the struct.
-                            let rc = unsafe {
-                                libc::ioctl(dup_fd, KVM_SIGNAL_MSI as _, &msi as *const Msi)
-                            };
-                            static LOGGED: std::sync::atomic::AtomicBool =
-                                std::sync::atomic::AtomicBool::new(false);
-                            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                                tracing::warn!(
-                                    vec = format!("{:#x}", vec),
-                                    rc = rc,
-                                    errno =
-                                        std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
-                                    "SPLIT TIMER MSI inject"
-                                );
-                            }
+                            // Hand the tick to the run loop, which owns a fresh LAPIC state and can
+                            // raise the IRR bit of the guest's own LVT vector. See control.rs.
+                            // Hand the tick to the run loop, which owns a fresh LAPIC state and raises
+                            // the IRR bit of the guest's own LVT vector. KVM_SIGNAL_MSI does NOT deliver
+                            // this synthetic vector on the in-kernel-irqchip path (MEASURED rc=1), so
+                            // the IRR route below is the one that works. See control.rs.
+                            crate::control::TIMER_IRQ_PENDING
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            let _ = dup_fd;
                         }
                     });
                 }
@@ -872,6 +843,24 @@ impl MicroVm {
                 // Publish the guest's LVT-timer vector for the host TIMER_TICK thread (split mode wake).
                 // Cache the env lookup: this runs on EVERY vCPU exit; std::env::var_os takes the env
                 // lock / walks the environment each time (same hot-path trap as EASY_HYPERVISOR_NO_UART).
+                // Deliver a host-scheduled LVT-timer interrupt by raising its IRR bit. The guest is
+                // parked in `sti; hlt` (AROS reaches exactly that) and only an IRR-visible interrupt
+                // wakes it; KVM_SIGNAL_MSI does not deliver this synthetic vector (MEASURED rc=1).
+                if crate::control::TIMER_IRQ_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    let vec = crate::control::BSP_TIMER_VEC.load(std::sync::atomic::Ordering::Relaxed);
+                    if vec >= 0x20 {
+                        if let Ok(mut l) = v.vcpu_fd().get_lapic() {
+                            // APIC register layout (arch/x86/kvm/lapic.c): IRR is 0x200..0x20F,
+                            // one bit per vector, little-endian byte order.
+                            let idx = 0x200 + (vec as usize) / 8;
+                            if idx < l.regs.len() {
+                                l.regs[idx] |= 1 << (vec % 8);
+                                let r = v.vcpu_fd().set_lapic(&l);
+                                let _ = r;
+                            }
+                        }
+                    }
+                }
                 {
                     static TIMER_TICK_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     if *TIMER_TICK_ON.get_or_init(|| std::env::var_os("EASY_HYPERVISOR_TIMER_TICK").is_some()) {

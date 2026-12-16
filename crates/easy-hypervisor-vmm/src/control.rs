@@ -21,6 +21,12 @@ pub(crate) static TSC_DEADLINE_OK: AtomicBool = AtomicBool::new(false);
 /// The guest's current LAPIC-timer vector (from LAPIC reg 0x320), published by the run loop for the
 /// host timer thread to inject. 0 = not yet programmed.
 pub(crate) static BSP_TIMER_VEC: AtomicU8 = AtomicU8::new(0);
+/// Set by the host timer thread when the guest owes one LVT-timer interrupt. The run loop consumes
+/// it in `before_run` (where it owns a fresh LAPIC state) and raises the IRR bit for
+/// `BSP_TIMER_VEC`. This is the delivery path that actually wakes a guest parked in `sti; hlt`
+/// waiting on its LAPIC timer — MEASURED: KVM_SIGNAL_MSI answers 1 (not delivered) for the same
+/// vector, so AROS idled forever at rip=0x17ce198 while never touching the PIT.
+pub(crate) static TIMER_IRQ_PENDING: AtomicBool = AtomicBool::new(false);
 /// Last sampled guest RIP and CR3 (diagnostic; set by the EHYP_RIP_SAMPLE hook in vp.rs). Used to
 /// page-table-walk to physical memory and dump the code a spinning guest is executing.
 pub(crate) static SAMPLE_RIP: AtomicU64 = AtomicU64::new(0);
