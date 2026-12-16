@@ -569,12 +569,12 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     };
     loop {
         #[cfg(target_os = "linux")]
-        if false && bsd_guest && n > 2500 {
+        #[cfg(target_os = "linux")]
+        #[cfg(target_os = "linux")]
+        if bsd_guest && n > 4500 && unsafe { easyrt::linux_kvm::LAPIC_INIT_ENABLE } {
             easyrt::linux_kvm::start_ticker(slot);
         }
         iw_on = false;
-        #[cfg(target_os = "linux")]
-        if bsd_guest && n > 1500 { let _ = easyrt::linux_kvm::irq_line(slot, 2, 1); }
         // --- LAPIC timer + long-mode handling (PVH), before each entry ---
         {
             let sys = vcpu.sys_mut();
@@ -1632,6 +1632,8 @@ fn main() -> ! {
     // NetBSD wires the virtio IRQ to (GSI 5). FreeBSD leaves it 0: the IOAPIC is EPT-mapped (set up in
     // setup_vmcs_pvh via ept::map_ioapic_pvh) because FreeBSD walks its DMAP to the IOAPIC early.
     let netbsd_mode = unsafe { core::ptr::read_volatile((rva + 0x1030) as *const u64) } != 0;
+    #[cfg(target_os = "linux")]
+    easyrt::linux_kvm::set_lapic_init(netbsd_mode); // only NetBSD needs the forced SVR-enable/LINT init
     let setup = if pvh_mode {
         // Keep the IOAPIC TRAPPED for BOTH BSDs: service_ioapic then answers IOREGSEL/IOWIN with a real
         // 24-pin IOAPIC (version 0x180011) and latches the vector each guest wires the virtio IRQ to.
