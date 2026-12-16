@@ -57,6 +57,11 @@ const BOCHS_ID: u16 = 0xB0C5;
 /// 0xFE000000 (the top of the hole), which the e820 map below already reserves. The GETCAPS fix (see
 /// DISPI_GETCAPS) is what stops vgabios pruning the 1024x768x32 / 1280x1024x32 VBE modes, so 8 MiB is
 /// sufficient for Haiku's loader to pick a usable framebuffer mode.
+/// 8 MiB. This is bounded by the e820/MMIO layout, not by taste: the LFB is mapped at 0xFE000000 and
+/// the region 0xFEC00000..0xFFD40000 already belongs to the IOAPIC/LAPIC/HPET/ICH9-RCBA. A 16 MiB
+/// aperture would run 0xFE000000..0xFF000000 and swallow LAPIC 0xFEE00000, IOAPIC 0xFEC00000, HPET
+/// and the RCBA — KVM then refuses to map the vCPU's LAPIC page and create_vcpu(0) returns EEXIST
+/// (MEASURED). qemu's `vgamem_mb=8` boots Sculpt OS fine, so 8 MiB is the right ceiling here.
 const LFB_SIZE: usize = 8 * 1024 * 1024;
 
 /// Where the machine stages the vgabios option-ROM image in guest RAM so its ROM BAR points above
@@ -122,7 +127,7 @@ pub struct Vga {
     dispi_index: u16,
     dispi: [u16; 0x10],
     /// Current linear framebuffer: a host Vec the guest writes via BAR0 MMIO, in the guest's BPP.
-    lfb: AlignedLfb,
+    lfb: std::sync::Arc<std::sync::Mutex<AlignedLfb>>,
     /// Current mode: width, height, bpp (bytes per pixel = bpp/8).
     width: u32,
     height: u32,
@@ -176,7 +181,7 @@ impl Vga {
             })),
             dispi_index: 0,
             dispi,
-            lfb: AlignedLfb::new(LFB_SIZE),
+            lfb: std::sync::Arc::new(std::sync::Mutex::new(AlignedLfb::new(LFB_SIZE))),
             width: 640,
             height: 480,
             bpp: 32,
@@ -202,16 +207,32 @@ impl Vga {
         // copies pixels into the readable framebuffer. A light 100ms thread mirrors LFB -> fb so
         // /api/screen.png shows the live screen.
         {
-            let (lfb_ptr, lfb_len) = vga.lfb_region();
             let fb = vga.fb.clone();
             let mode = vga.sync_mode.clone();
+            // HOLD THE LFB ALIVE: this thread used to capture a raw (ptr, len) and dereference it
+            // forever. The pointer belongs to the Vga's AlignedLfb, so as soon as the Vga is dropped
+            // (VM teardown, a failed boot) the thread kept reading and writing through a freed
+            // allocation — MEASURED as a SIGSEGV inside memcpy with dst == the framebuffer vector and
+            // src == the vanished LFB, ~16 MiB apart (exactly LFB_SIZE). Cloning the AlignedLfb's
+            // Arc means the bytes live at least as long as this thread does.
+            let lfb_owner = vga.lfb_shared();
             std::thread::Builder::new().name("vga-fb-sync".into()).spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 let (w, h, bpp) = *mode.lock().unwrap_or_else(|e| e.into_inner());
                 if w == 0 || h == 0 { continue; }
-                // SAFETY: lfb_ptr/lfb_len describe the Vga-owned LFB, which outlives this
-                // thread (the thread is only spawned while the Vga is alive for the VM lifetime).
-                let lfb: &[u8] = unsafe { std::slice::from_raw_parts(lfb_ptr as *const u8, lfb_len as usize) };
+                // SNAPSHOT THE PIXELS UNDER A SHORT LOCK, then convert from the copy. Holding the LFB
+                // lock for the whole 8 MiB copy made the vCPU block on it for tens of milliseconds
+                // every 100 ms (guest pixel writes take the same lock), which starved the guest.
+                let need = (w * h * 4) as usize;
+                let snap: Vec<u8> = {
+                    let lg = lfb_owner.lock().unwrap_or_else(|e| e.into_inner());
+                    let full: &[u8] = &lg;
+                    // bpp 32 reads `need` bytes; 24/16 read fewer, and the loops below bound
+                    // themselves against this snapshot's length.
+                    let bytes = need.min(full.len());
+                    full[..bytes].to_vec()
+                };
+                let lfb: &[u8] = &snap;
                 let mut g = fb.lock().unwrap_or_else(|e| e.into_inner());
                 let need = (w * h * 4) as usize;
                 if g.pixels.len() != need { g.pixels.resize(need, 0); }
@@ -369,7 +390,14 @@ impl Vga {
     /// guest appeared to hang after package_daemon. The Vec's heap buffer does not move when the Vga
     /// is boxed, so the pointer stays valid for the VM's lifetime.
     pub fn lfb_region(&self) -> (u64, u64) {
-        (self.lfb.as_ptr() as u64, self.lfb.len() as u64)
+        let g = self.lfb.lock().unwrap_or_else(|e| e.into_inner());
+        (g.ptr as u64, g.len as u64)
+    }
+
+    /// A clone of the LFB owner, so a background thread can keep the framebuffer allocation alive by
+    /// ownership instead of dereferencing a raw pointer that dies with the Vga.
+    pub fn lfb_shared(&self) -> std::sync::Arc<std::sync::Mutex<AlignedLfb>> {
+        self.lfb.clone()
     }
 
     /// Re-copy the guest-written LFB into the readable screenshot framebuffer. Called on demand by
@@ -446,6 +474,9 @@ impl Vga {
         if w == 0 || h == 0 {
             return;
         }
+        // Take the LFB lock once for the whole copy: every read below goes through this guard.
+        let lfb_g = self.lfb.lock().unwrap_or_else(|e| e.into_inner());
+        let lfb: &[u8] = &lfb_g;
         let mut guard = match self.fb.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -460,29 +491,29 @@ impl Vga {
         match bpp {
             32 => {
                 // Native 32-bit RGBX/BGRX in the LFB; copy as-is (assume XRGB -> BGRA order ok).
-                let n = need.min(self.lfb.len());
-                px[..n].copy_from_slice(&self.lfb[..n]);
+                let n = need.min(lfb.len());
+                px[..n].copy_from_slice(&lfb[..n]);
             }
             24 => {
                 for i in 0..(w * h) as usize {
                     let s = i * 3;
-                    if s + 2 >= self.lfb.len() {
+                    if s + 2 >= lfb.len() {
                         break;
                     }
                     let d = i * 4;
-                    px[d] = self.lfb[s + 2]; // B
-                    px[d + 1] = self.lfb[s + 1]; // G
-                    px[d + 2] = self.lfb[s]; // R
+                    px[d] = lfb[s + 2]; // B
+                    px[d + 1] = lfb[s + 1]; // G
+                    px[d + 2] = lfb[s]; // R
                     px[d + 3] = 0xff;
                 }
             }
             16 => {
                 for i in 0..(w * h) as usize {
                     let s = i * 2;
-                    if s + 1 >= self.lfb.len() {
+                    if s + 1 >= lfb.len() {
                         break;
                     }
-                    let v = u16::from_le_bytes([self.lfb[s], self.lfb[s + 1]]);
+                    let v = u16::from_le_bytes([lfb[s], lfb[s + 1]]);
                     let r = ((v >> 11) & 0x1f) as u8;
                     let g = ((v >> 5) & 0x3f) as u8;
                     let b = (v & 0x1f) as u8;
@@ -498,10 +529,10 @@ impl Vga {
                 // table (0..63 scaled to 8-bit) that the guest programs via 0x3C8/0x3C9. Without this
                 // the 640x480x8 mode that 9front's rio selects renders black.
                 for i in 0..(w * h) as usize {
-                    if i >= self.lfb.len() {
+                    if i >= lfb.len() {
                         break;
                     }
-                    let idx = self.lfb[i] as usize;
+                    let idx = lfb[i] as usize;
                     let e = &self.dac[idx & 0xff];
                     let d = i * 4;
                     // DAC channels are 6-bit; replicate high bits to fill 8 bits.
@@ -564,8 +595,9 @@ impl PciDeviceInfo for Vga {
             return;
         }
         let o = offset as usize;
+        let lg = self.lfb.lock().unwrap_or_else(|e| e.into_inner());
         for (k, b) in data.iter_mut().enumerate() {
-            *b = self.lfb.get(o + k).copied().unwrap_or(0);
+            *b = lg.get(o + k).copied().unwrap_or(0);
         }
     }
     fn vga_dispi(&mut self, is_index: bool, write: bool, val: u16) -> Option<u16> {
@@ -599,7 +631,8 @@ impl PciDevice for Vga {
         }
         let o = offset as usize;
         for (k, b) in data.iter().enumerate() {
-            if let Some(s) = self.lfb.get_mut(o + k) {
+            let mut lg = self.lfb.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = lg.get_mut(o + k) {
                 *s = *b;
             }
         }

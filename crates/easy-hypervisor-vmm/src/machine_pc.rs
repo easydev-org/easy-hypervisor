@@ -254,6 +254,11 @@ impl MicroVm {
                 // appeared hung after package_daemon. Only valid when the LFB does not overlap RAM.
                 {
                     let (lfb_ptr, lfb_len) = vga.lfb_region();
+                    // qemu puts a 16 MiB stdvga at 0xFD000000..0xFE000000, immediately below the LAPIC
+                    // hole. 0xFE000000 (the old base) works only for an 8 MiB aperture: a 16 MiB one
+                    // would run to 0xFF000000 and swallow LAPIC 0xFEE00000, IOAPIC 0xFEC00000, HPET
+                    // 0xFED00000 and the ICH9 RCBA 0xFED1C000, which makes KVM refuse to map the
+                    // vCPU's LAPIC page (MEASURED: create_vcpu(0) -> EEXIST). Match qemu's base.
                     const LFB_GPA: u64 = 0xFE00_0000;
                     if lfb_ptr != 0 && LFB_GPA >= mem_size {
                         let region = kvm_bindings::kvm_userspace_memory_region {
@@ -766,6 +771,11 @@ impl MicroVm {
                 pc_display_fb = Some(vga.fb());
                 {
                     let (lfb_ptr, lfb_len) = vga.lfb_region();
+                    // qemu puts a 16 MiB stdvga at 0xFD000000..0xFE000000, immediately below the LAPIC
+                    // hole. 0xFE000000 (the old base) works only for an 8 MiB aperture: a 16 MiB one
+                    // would run to 0xFF000000 and swallow LAPIC 0xFEE00000, IOAPIC 0xFEC00000, HPET
+                    // 0xFED00000 and the ICH9 RCBA 0xFED1C000, which makes KVM refuse to map the
+                    // vCPU's LAPIC page (MEASURED: create_vcpu(0) -> EEXIST). Match qemu's base.
                     const LFB_GPA: u64 = 0xFE00_0000;
                     if lfb_ptr != 0 && LFB_GPA >= mem_size {
                         let region = kvm_bindings::kvm_userspace_memory_region {

@@ -94,7 +94,10 @@ impl MicroVm {
                 }
             });
         }
-        let mut vcpu = self.vm.create_vcpu(0)?;
+        let mut vcpu = self
+            .vm
+            .create_vcpu(0)
+            .map_err(|e| VmmError::Kvm(format!("create_vcpu(0): {e}")))?;
         // Match qemu: pin the TSC frequency to the host's so the guest's TSC-deadline timer arms
         // against a correct rate. MEASURED: qemu does KVM_GET_TSC_KHZ/KVM_SET_TSC_KHZ; without a
         // sane TSC rate the deadline timer mis-arms. Remember it so CPUID 0x15/0x16 (the guest's own
