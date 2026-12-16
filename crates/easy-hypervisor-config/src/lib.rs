@@ -191,6 +191,11 @@ pub struct MachineConfig {
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disks: Vec<Disk>,
+    /// Read-only CD-ROM media attached as SATAPI devices on the AHCI controller. Each entry is a path
+    /// to an ISO 9660 / El Torito image; the guest sees a SATA CD-ROM, not a legacy IDE one. Guests
+    /// that ship only as a bootable CD (KolibriOS, AROS, ReactOS, ToaruOS's hybrid) need this.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cdroms: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<Net>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,8 +277,16 @@ impl MachineConfig {
                 }
             }
         }
-        if self.disks.is_empty() && self.machine == MachineKind::Pc {
-            anyhow::bail!("the pc machine needs at least one disk");
+        if self.disks.is_empty() && self.cdroms.is_empty() && self.machine == MachineKind::Pc {
+            anyhow::bail!("the pc machine needs at least one disk (or a `cdroms` entry)");
+        }
+        if !self.cdroms.is_empty() {
+            if !self.ahci {
+                anyhow::bail!("`cdroms` attach as SATAPI devices on the AHCI controller; set `ahci = true`");
+            }
+            if self.cdroms.len() > 1 {
+                anyhow::bail!("at most one `cdroms` entry is supported today");
+            }
         }
         if (self.nvme || self.ahci) && !self.pci {
             anyhow::bail!("nvme/ahci attach to the PCI bus; set `pci = true` as well");

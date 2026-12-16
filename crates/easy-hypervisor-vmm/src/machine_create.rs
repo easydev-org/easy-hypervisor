@@ -378,6 +378,7 @@ impl MicroVm {
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,
+                kbd_irqfd: None,
                 net_irqfd: None,
                 gpu_irqfd: None,
                 pci_irqfd: None,

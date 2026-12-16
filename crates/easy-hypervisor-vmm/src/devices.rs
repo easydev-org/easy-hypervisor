@@ -72,6 +72,11 @@ pub struct Devices {
     /// for its timer (Haiku's kernel idles in `hlt`) is only woken by an irqfd write, not by
     /// KVM_IRQ_LINE, so advance_pit must raise IRQ0 through this fd in kernel-irqchip mode.
     pub(crate) pit_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    /// PS/2 keyboard IRQ (GSI1) irqfd. The i8042 holds OBF high until the guest drains port 0x60, and
+    /// a guest that has HLTed waiting for a keystroke is only woken by an irqfd write, not by
+    /// KVM_IRQ_LINE. KolibriOS's boot menu sits in `hlt` polling for a key or its 5s timeout and never
+    /// saw IRQ1, so the menu froze forever. Registered in run() alongside the PIT/serial lines.
+    pub(crate) kbd_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// COM1 serial IRQ (GSI4) irqfd. KVM_IRQ_LINE cannot wake a HLT-parked vCPU, and Hurd's console/
     /// syslogd block waiting on the serial IRQ while idle -> we must wake via an irqfd edge, exactly
     /// like the PIT (GSI2). Without this, Hurd's console server RPCs time out at runlevel 2.
@@ -289,6 +294,8 @@ impl Devices {
             self.pci_irqfd.as_ref()
         } else if gsi == 2 {
             self.pit_irqfd.as_ref()
+        } else if gsi == 1 {
+            self.kbd_irqfd.as_ref()
         } else if gsi == 4 {
             self.serial_irqfd.as_ref()
         } else if let Some(fd) = self.pci_irqfds.get(&gsi) {
@@ -332,14 +339,35 @@ impl Devices {
             return;
         }
         let ticks = self.pit_pic.advance(ns);
-        for _ in 0..ticks {
-            if ctx.split_irqchip {
-                // Split mode: deliver a PIC-routed IRQ0 as an MSI to the BSP LAPIC. This is the only
-                // consumer of pending_vector().
-                if let Some(vec) = self.pit_pic.pending_vector() {
-                    let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
+        // In split mode the userspace 8259 is the ONLY PIC, so ANY PIC-routed line (the timer on IRQ0
+        // and the keyboard on IRQ1) is delivered here by draining `pending_vector()` — not just on a
+        // timer tick. SeaBIOS's 16-bit int16 handler waits on IRQ1; with the drain gated on `ticks`
+        // a keystroke could sit in the i8042 until the next timer tick, or forever when the guest had
+        // not programmed a PIT divisor.
+        if ctx.split_irqchip {
+            while let Some(vec) = self.pit_pic.pending_vector() {
+                let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
+            }
+        }
+        // The BIOS DATA AREA tick counter at linear 0x46C (0040:006C) is what a real BIOS INT 8 handler
+        // increments ~18.2x/s, and it is how a firmware/bootloader measures elapsed time when it POLLS
+        // memory rather than taking IRQ0. FreeLoader (ReactOS) draws "Seconds until highlighted choice
+        // will be started automatically: 3" and then never counts down unless 0x46C advances, so the
+        // menu sits forever even though its IDT is up (MEASURED: RIP spinning at 0xbdd5, rflags IF=1).
+        // Advanced here for EVERY PIT tick in BOTH irqchip modes; the old kernel-mode-only tick thread
+        // left split guests with a frozen clock.
+        if ticks > 0 {
+            use vm_memory::{Bytes, GuestAddress};
+            let mut raw = [0u8; 4];
+            if ctx.memory.read_slice(&mut raw, GuestAddress(0x46C)).is_ok() {
+                let b = u32::from_le_bytes(raw).wrapping_add(ticks as u32);
+                let _ = ctx.memory.write_slice(&b.to_le_bytes(), GuestAddress(0x46C));
+                if b % 18 == 0 {
+                    tracing::debug!(bda_ticks = b, ticks, "0x46C advanced");
                 }
             }
+        }
+        for _ in 0..ticks {
             // Also offer it on the IOAPIC0 RTE2 route for guests that route the timer there.
             if self.ioapic0.msi_for_gsi(2, true).is_some() {
                 self.inject_irq(2, true, ctx);
@@ -485,10 +513,24 @@ impl Devices {
                 };
                 if due {
                     KBD_ARMED.store(true, Ordering::SeqCst);
+                    // The userspace 8259 (pit_pic) owns the PIC lines in split mode; SeaBIOS's 16-bit
+                    // int16 handler hooks IRQ1 through THAT PIC, not the IOAPIC. Raise it there too.
+                    self.pit_pic.set_line(1, true);
                     self.inject_irq(1, true, ctx);
+                    // ALSO assert the line through KVM_IRQ_LINE, which sets BOTH the in-kernel 8259
+                    // PIC and the IOAPIC ("Not possible to detect if the guest uses the PIC or the
+                    // IOAPIC. So set the bit in both" — kvm/irq_comm.c). A KVM_IRQFD only follows the
+                    // IOAPIC routing entry, so it can never reach the PIC. SeaBIOS's int16 handler runs
+                    // in 16-bit real mode and hooks IRQ1 through the PIC; with the irqfd alone the
+                    // scancode sat in the i8042 and the guest spun forever in `dequeue_key`'s
+                    // yield_toirq() (MEASURED: KolibriOS and ReactOS both stuck at cs=0xf000
+                    // rip=0xbdd5, IF=1, never reading 0x60). This is the PIC half.
+                    let _ = ctx.vm.set_irq_line(1, true);
                 }
             } else if KBD_ARMED.swap(false, Ordering::SeqCst) {
+                self.pit_pic.set_line(1, false);
                 self.inject_irq(1, false, ctx);
+                let _ = ctx.vm.set_irq_line(1, false);
             }
         }
         // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives

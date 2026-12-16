@@ -600,11 +600,17 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             let k = req.get("key").and_then(|v| v.as_str()).unwrap_or("");
             match key_to_keysym(k) {
                 Some(codes) => {
-                    let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
-                    for (sym, down) in codes {
-                        q.push_back(InputEvent::key(sym, down));
+                    {
+                        let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
+                        for (sym, down) in codes {
+                            q.push_back(InputEvent::key(sym, down));
+                        }
+                        q.push_back(InputEvent::syn());
                     }
-                    q.push_back(InputEvent::syn());
+                    // A guest sitting in HLT (a boot menu, a text prompt, a desktop login) is parked in
+                    // KVM_RUN and only wakes on an eventfd/SIGUSR1 kick. The VNC input thread does this;
+                    // the HTTP `key` path must too, or the keystroke sits in the queue forever.
+                    easy_hypervisor_vmm::notify_wake();
                     ok("")
                 }
                 None => err("unknown key"),

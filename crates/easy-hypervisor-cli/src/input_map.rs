@@ -114,6 +114,9 @@ pub(crate) fn type_text(ctl: &Arc<VmControl>, text: &str, _gap_ms: u64) {
         }
         q.push_back(InputEvent::syn());
     }
+    drop(q);
+    // A guest parked in HLT only wakes on an eventfd/SIGUSR1 kick; see the `key` command.
+    easy_hypervisor_vmm::notify_wake();
 }
 
 pub(crate) fn click(ctl: &Arc<VmControl>, x: i64, y: i64, times: usize) {
@@ -129,6 +132,8 @@ pub(crate) fn click(ctl: &Arc<VmControl>, x: i64, y: i64, times: usize) {
         q.push_back(InputEvent::key(0x110, false));
         q.push_back(InputEvent::syn());
     }
+    drop(q);
+    easy_hypervisor_vmm::notify_wake();
 }
 
 pub(crate) fn move_to(ctl: &Arc<VmControl>, x: i64, y: i64) {
@@ -137,6 +142,8 @@ pub(crate) fn move_to(ctl: &Arc<VmControl>, x: i64, y: i64) {
     q.push_back(InputEvent::abs(0x00, scale(x, w)));
     q.push_back(InputEvent::abs(0x01, scale(y, h)));
     q.push_back(InputEvent::syn());
+    drop(q);
+    easy_hypervisor_vmm::notify_wake();
 }
 
 pub(crate) fn scale(v: i64, dim: u32) -> u32 {

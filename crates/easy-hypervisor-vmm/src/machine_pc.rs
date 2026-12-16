@@ -176,8 +176,17 @@ impl MicroVm {
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             if config.ahci {
                 // Guests with NO virtio-blk driver (Redox ahcid, GNU/Hurd Mach SATA, Haiku ahci) get the
-                // boot disk on a real SATA/AHCI controller at the ICH9 slot 0:1f.2 instead.
-                br.add(0, 4, 0, Box::new(ahci::Ahci::new(PCI_AHCI_GSI, ifile)));
+                // boot disk on a real SATA/AHCI controller at the ICH9 slot 0:1f.2 instead. When the
+                // machine also carries CD media, the CD becomes port 1 of the SAME controller (qemu's
+                // `ide-hd` + `ide-cd` on one AHCI), so a guest can boot from either.
+                if let Some(cd) = config.cdroms.first() {
+                    tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI port 1)");
+                    let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
+                        .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
+                    br.add(0, 4, 0, Box::new(ahci::Ahci::new_with_cdrom(PCI_AHCI_GSI, ifile, cdfile)));
+                } else {
+                    br.add(0, 4, 0, Box::new(ahci::Ahci::new(PCI_AHCI_GSI, ifile)));
+                }
             } else {
                 br.add(
                     0,
@@ -189,6 +198,12 @@ impl MicroVm {
                     ),
                 );
             }
+        } else if let Some(cd) = config.cdroms.first() {
+            // CD-only guest: the media is the boot device, so it is port 0 of the AHCI controller.
+            tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI port 0; no target disk)");
+            let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
+            br.add(0, 4, 0, Box::new(ahci::Ahci::new_cdrom(PCI_AHCI_GSI, cdfile)));
         }
         // A SECOND disk at dev4. macOS's boot flow is OpenCore on one disk + the macOS APFS data disk
         // on another. macOS has NO virtio-blk driver, so attach the data disk as NVMe (Apple's native
@@ -317,7 +332,7 @@ impl MicroVm {
         // it (e.g. DragonFly) while MSI-X guests were unaffected. Build it from what is actually added.
         let net_dev: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
         let mut pci_irqs: Vec<(u8, u8, u32)> = Vec::new();
-        if config.disks.first().is_some() {
+        if config.disks.first().is_some() || !config.cdroms.is_empty() {
             if config.ahci { pci_irqs.push((4, 0, PCI_AHCI_GSI)); } else { pci_irqs.push((2, 0, PCI_BLK_GSI)); }
         }
         if config.disks.get(1).is_some() { pci_irqs.push((4, 0, PCI_NVME_GSI)); }
@@ -645,6 +660,7 @@ impl MicroVm {
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,
+                kbd_irqfd: None,
                 net_irqfd: None,
                 gpu_irqfd: None,
                 pci_irqfd: None,
@@ -936,6 +952,7 @@ impl MicroVm {
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,
+                kbd_irqfd: None,
                 net_irqfd: None,
                 gpu_irqfd: None,
                 pci_irqfd: None,

@@ -1,10 +1,14 @@
-//! A working AHCI (SATA AHCI 1.3) controller over PCI for the pc machine, backed by a real disk.
+//! A working AHCI (SATA AHCI 1.3) controller over PCI for the pc machine, backed by a real disk
+//! and/or a real CD-ROM image.
 //!
-//! SCOPE: one SATA port that a guest's `ahci`/`ata` driver binds, plus REAL command execution for the
+//! SCOPE: SATA ports that a guest's `ahci`/`ata` driver binds, plus REAL command execution for the
 //! commands a bootloader/kernel needs to find a root filesystem: IDENTIFY DEVICE, READ DMA EXT, WRITE
-//! DMA EXT (and their non-EXT forms). Data moves between the guest's PRDT-listed buffers and the
-//! backing `Disk` (raw/qcow2), so Redox (ahcid), GNU/Hurd (Mach SATA), and Haiku (ahci) can mount and
-//! boot from it — no IDE/PIIX legacy controller required.
+//! DMA EXT (and their non-EXT forms), and — for a SATAPI (SATA ATAPI) CD-ROM — IDENTIFY PACKET DEVICE
+//! plus the SCSI PACKET command set (INQUIRY / TEST UNIT READY / READ CAPACITY / READ(10) / MODE SENSE).
+//! Data moves between the guest's PRDT-listed buffers and the backing `Disk` (raw/qcow2), so Redox
+//! (ahcid), GNU/Hurd (Mach SATA), Haiku (ahci), and the CD-only guests (KolibriOS, AROS, ReactOS —
+//! which ship El Torito / ISO9660 media) can boot from it. This is the SATA/AHCI path: no IDE/PIIX
+//! legacy controller and no ISA DMA are involved, including for the CD.
 //!
 //! Register layout per AHCI 1.3: generic host control at BAR+0x00..0x2F, port registers from BAR+0x100
 //! (stride 0x80). The command list / FIS / PRDT structures live in guest RAM (pointed to by
@@ -27,7 +31,8 @@ const CCC_CTL: u64 = 0x14;
 const CCC_PORTS: u64 = 0x18;
 
 // Port register block base + per-register offsets (stride 0x80).
-const PORT0: u64 = 0x100;
+const PORT_BASE: u64 = 0x100;
+const PORT_STRIDE: u64 = 0x80;
 const PX_CLB: u64 = 0x00;
 const PX_CLBU: u64 = 0x04;
 const PX_FB: u64 = 0x08;
@@ -52,8 +57,9 @@ const GHC_AE: u32 = 1 << 31;
 const GHC_HR: u32 = 1 << 0;
 // PxSSTS: DET(3=present) | IPM(1=active).
 const SSTS_PRESENT_ACTIVE: u32 = 0x0000_0123;
-// PxSIG for a SATA drive (ATA) = 0x00000101.
+// PxSIG for a SATA drive (ATA) = 0x00000101; for a SATAPI (ATAPI) device = 0xEB140101.
 const SIG_ATA: u32 = 0x0000_0101;
+const SIG_ATAPI: u32 = 0xEB14_0101;
 // PxTFD bits.
 const TFD_READY: u32 = 0x0000_0050;
 const TFD_ERR: u32 = 0x0000_0001;
@@ -70,21 +76,66 @@ const PX_IS_DPS: u32 = 1 << 5;
 
 const ABAR_SIZE: u64 = 0x2000;
 const SECTOR: u64 = 512;
+/// The CD-ROM block size the SCSI layer reports and reads in.
+const CD_SECTOR: u64 = 2048;
+
+/// Per-port AHCI state. A port is either a SATA hard disk or a SATAPI CD-ROM; both are backed by a
+/// `Disk`, the CD's media being a 2048-byte-block ISO image.
+struct Port {
+    disk: Option<Box<dyn Disk>>,
+    /// True for a SATAPI (ATAPI packet) device — a CD-ROM. PxSIG says so, and the ATA command set is
+    /// replaced by IDENTIFY PACKET DEVICE (0xA1) + PACKET (0xA0) carrying a SCSI CDB.
+    atapi: bool,
+    clb: u64,
+    fb: u64,
+    cmd: u32,
+    ie: u32,
+    is: u32,
+    /// Last time this port raised its level INTx edge, for the re-assert throttle (see irq_actions).
+    irq_last: Option<std::time::Instant>,
+}
+
+impl Port {
+    fn new(disk: Box<dyn Disk>, atapi: bool) -> Self {
+        Port {
+            disk: Some(disk),
+            atapi,
+            clb: 0,
+            fb: 0,
+            cmd: 0,
+            ie: 0,
+            is: 0,
+            irq_last: None,
+        }
+    }
+
+    fn empty(atapi: bool) -> Self {
+        Port {
+            disk: None,
+            atapi,
+            clb: 0,
+            fb: 0,
+            cmd: 0,
+            ie: 0,
+            is: 0,
+            irq_last: None,
+        }
+    }
+
+    /// The signature the guest reads from PxSIG: a hard disk reports 0x101, a CD-ROM 0xEB140101.
+    fn sig(&self) -> u32 {
+        if self.atapi {
+            SIG_ATAPI
+        } else {
+            SIG_ATA
+        }
+    }
+}
 
 pub struct Ahci {
     ghc: u32,
     gsi: u32,
-    disk: Option<Box<dyn Disk>>,
-    // Port state.
-    px_clb: u64,
-    px_fb: u64,
-    port_cmd: u32,
-    px_ie: u32,
-    px_is: u32,
-    // Legacy INTx interrupt pending (level), drained by the run loop.
-    irq_pending: bool,
-    // Last time we raised the INTx edge, for level-triggered re-assert rate limiting (see irq_actions).
-    irq_last: Option<std::time::Instant>,
+    ports: Vec<Port>,
     // MSI capability (PCI cap id 0x05 at config 0x40). qemu's ich9-ahci exposes MSI and Haiku binds
     // it ("using MSI vector 24"); our INTx/IOAPIC path re-asserts a level on a KVM edge irqfd and a
     // completion could be lost, leaving AHCIPort::WaitForTransfer blocked on fResponseSem for the
@@ -97,27 +148,35 @@ pub struct Ahci {
 }
 
 impl Ahci {
+    /// One SATA port carrying the boot hard disk (the long-standing single-disk shape).
     pub fn new(gsi: u32, disk: Box<dyn Disk>) -> Self {
-        Ahci::with_disk(gsi, Some(disk))
+        Ahci::build(gsi, vec![Port::new(disk, false)])
     }
 
     /// A controller with no media attached (the device enumerates, the port reports no drive).
     pub fn new_empty(gsi: u32) -> Self {
-        Ahci::with_disk(gsi, None)
+        Ahci::build(gsi, vec![Port::empty(false)])
     }
 
-    fn with_disk(gsi: u32, disk: Option<Box<dyn Disk>>) -> Self {
+    /// A hard disk on port 0 plus a SATAPI CD-ROM on port 1 — the shape a machine with both a target
+    /// disk and an installer/live CD presents (qemu `ide-hd` + `ide-cd` on one AHCI controller).
+    pub fn new_with_cdrom(gsi: u32, disk: Box<dyn Disk>, cdrom: Box<dyn Disk>) -> Self {
+        Ahci::build(
+            gsi,
+            vec![Port::new(disk, false), Port::new(cdrom, true)],
+        )
+    }
+
+    /// A CD-ROM alone on port 0 (a live CD with no target disk).
+    pub fn new_cdrom(gsi: u32, cdrom: Box<dyn Disk>) -> Self {
+        Ahci::build(gsi, vec![Port::new(cdrom, true)])
+    }
+
+    fn build(gsi: u32, ports: Vec<Port>) -> Self {
         Ahci {
             ghc: 0,
             gsi,
-            disk,
-            px_clb: 0,
-            px_fb: 0,
-            port_cmd: 0,
-            px_ie: 0,
-            px_is: 0,
-            irq_pending: false,
-            irq_last: None,
+            ports,
             msi_enabled: false,
             msi_addr: 0,
             msi_data: 0,
@@ -125,21 +184,37 @@ impl Ahci {
         }
     }
 
-    /// Execute the command in slot `slot` (identified by the bit written to PxCI). Reads the command
-    /// table header + FIS from guest RAM, performs the ATA operation against the disk via DMA over the
-    /// PRDT, then writes a D2H register FIS to the received-FIS area and raises an interrupt.
-    fn execute<M: GuestMem>(&mut self, slot: u32, mem: &M) {
-        let cl_base = self.px_clb;
+    fn port_index(offset: u64) -> Option<usize> {
+        if offset < PORT_BASE {
+            return None;
+        }
+        let idx = ((offset - PORT_BASE) / PORT_STRIDE) as usize;
+        let within = (offset - PORT_BASE) % PORT_STRIDE;
+        if within < 0x80 {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// Execute the command in slot `slot` of port `p` (identified by the bit written to PxCI). Reads
+    /// the command table header + FIS from guest RAM, performs the ATA/ATAPI operation against the
+    /// backing media via DMA over the PRDT, then writes a D2H register FIS to the received-FIS area
+    /// and raises an interrupt.
+    fn execute<M: GuestMem>(&mut self, p: usize, slot: u32, mem: &M) {
+        let (clb, atapi) = match self.ports.get(p) {
+            Some(port) => (port.clb, port.atapi),
+            None => return,
+        };
         // Command header is 32 bytes per slot.
-        let hdr_gpa = cl_base + (slot as u64) * 32;
+        let hdr_gpa = clb + (slot as u64) * 32;
         let mut hdr = [0u8; 32];
         if mem.read_bytes(hdr_gpa, &mut hdr).is_err() {
-            self.complete(slot, TFD_ERR, PX_IS_TFES);
+            self.complete(p, TFD_ERR, PX_IS_TFES);
             return;
         }
         let cfl = (hdr[0] & 0x1f) as usize; // command FIS length in dwords (min 5)
         let ctba = u64::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15]]);
-        // Command table: [0..cfl*4) = CFIS, [cfl*4 .. cfl*4+16) = ACMD, then PRDT entries.
         let cfis_gpa = ctba;
         let mut fis = [0u8; 64];
         let cfis_len = (cfl.max(5) * 4).min(64);
@@ -171,130 +246,326 @@ impl Ahci {
         };
         let count: u32 = if lba48 { (count_low as u32) | ((count_high as u32) << 8) } else { count_low as u32 };
 
-        // PRDT starts at ctba + (cfl*4) + 16, 16 bytes per entry (DBA u64, resv u32, DBC u32).
-        // AHCI command-table layout (spec 4.2.2): Command FIS at 0x00 (64 bytes), ACMD at 0x40
-        // (32 bytes), reserved to 0x80, then the PRDT starts at the FIXED offset 0x80. (CFL only says
-        // how many dwords of the 64-byte CFIS buffer are valid; it does NOT shift the PRDT.) The old
-        // code used cfl*4+16 (=36), reading empty memory as the PRDT, so DBA came back 0 and every
-        // DMA (IDENTIFY/READ) failed -> SeaBIOS could never read the Hurd disk.
-        let prdt_off = 0x80u64;
-        let prdt_gpa = ctba + prdt_off;
+        // PRDT starts at ctba + 0x80 (FIXED offset per AHCI 4.2.2), 16 bytes per entry.
+        let prdt_gpa = ctba + 0x80u64;
         let prdt_len = ((hdr[2] as u16) | ((hdr[3] as u16) << 8)) as u64 + 1; // 0-based count
 
         let mut status = TFD_READY;
         let mut is = PX_IS_DHRS;
+        let mut xfer: u32 = 0;
+        tracing::debug!(port = p, atapi, cmd = format!("{:#04x}", command), lba, count, "AHCI command");
 
-        match command {
-            // IDENTIFY PACKET DEVICE (0xA1) is ATAPI-only. SeaBIOS's ahci_port_setup() first sends
-            // 0xA1 and, if it *succeeds*, marks the drive ATAPI — then rejects it because it is not a
-            // CD-ROM (IDENTIFY-PACKET word0 device type != 0x05) and DROPS the disk entirely, so it is
-            // never registered for boot and no sector READ is ever issued. A plain SATA hard disk must
-            // therefore make 0xA1 FAIL so SeaBIOS falls through to 0xEC (IDENTIFY DEVICE).
-            // Signal that failure via the D2H-register-FIS path (PxIS bit0 only; the status byte in the
-            // received FIS carries ERR=1). We must NOT use PxIS.TFES here: that path makes SeaBIOS read
-            // PxTFD instead, which we keep at 0x50 (no error), so it would wrongly conclude success.
-            0xA1 => {
-                status = TFD_READY | TFD_ERR; // 0x51: RDY + ERR in the D2H FIS status byte
-                is = 0; // only PX_IS_DHRS (added by complete) -> SeaBIOS reads rfis[2] = status
-            }
-            0xEC => match self.disk.as_ref() {
-                Some(d) => {
-                    let data = identify_block(d.len());
+        if atapi {
+            // A SATAPI device answers IDENTIFY PACKET DEVICE, then everything else arrives as the
+            // PACKET command (0xA0) carrying a SCSI CDB in the command table's ACMD area (offset 0x40).
+            match command {
+                0xA1 => {
+                    let data = identify_packet();
                     if !self.dma_write(mem, prdt_gpa, prdt_len, &data) {
                         status = TFD_READY | TFD_ERR;
                         is = PX_IS_TFES;
+                    } else {
+                        xfer = 512;
                     }
                 }
-                None => {
-                    status = TFD_READY | TFD_ERR;
-                    is = PX_IS_TFES;
+                0xA0 => {
+                    // The ATAPI byte-count limit lives in the FIS (lba_mid/lba_high), not the PRDT.
+                    let byte_limit = ((fis[5] as u32) | ((fis[6] as u32) << 8)) as usize;
+                    let mut cdb = [0u8; 16];
+                    let _ = mem.read_bytes(ctba + 0x40, &mut cdb);
+                    tracing::debug!(op = format!("{:02x?}", &cdb[..12]), byte_limit, "ATAPI CDB");
+                    match self.atapi_packet(cdb, byte_limit, mem, prdt_gpa, prdt_len) {
+                        Ok(n) => {
+                            tracing::debug!(op = format!("{:#04x}", cdb[0]), n, limit = byte_limit, "ATAPI packet ok");
+                            xfer = n as u32
+                        }
+                        Err(()) => {
+                            tracing::debug!(op = format!("{:#04x}", cdb[0]), "ATAPI packet ERR");
+                            status = TFD_READY | TFD_ERR;
+                            is = PX_IS_TFES;
+                        }
+                    }
                 }
-            },
-            // READ DMA EXT (0x25) / READ SECTORS EXT (0x24) / READ DMA (0xC8) / READ SECTORS (0x20)
-            0x25 | 0x24 | 0xC8 | 0x20 => {
-                let bytes = count as u64 * SECTOR;
-                if let Ok(mut buf) = self.read_disk(lba, bytes) {
-                    if !self.dma_write(mem, prdt_gpa, prdt_len, &buf) {
+                // SET FEATURES / FLUSH / everything else on a CD: succeed as a no-op.
+                _ => {
+                    let _ = (feat_low, lba, count);
+                }
+            }
+        } else {
+            match command {
+                // IDENTIFY PACKET DEVICE (0xA1) is ATAPI-only. SeaBIOS's ahci_port_setup() first sends
+                // 0xA1 and, if it *succeeds*, marks the drive ATAPI — then rejects it because it is not a
+                // CD-ROM (IDENTIFY-PACKET word0 device type != 0x05) and DROPS the disk entirely, so it is
+                // never registered for boot and no sector READ is ever issued. A plain SATA hard disk must
+                // therefore make 0xA1 FAIL so SeaBIOS falls through to 0xEC (IDENTIFY DEVICE).
+                // Signal that failure via the D2H-register-FIS path (PxIS bit0 only; the status byte in the
+                // received FIS carries ERR=1). We must NOT use PxIS.TFES here: that path makes SeaBIOS read
+                // PxTFD instead, which we keep at 0x50 (no error), so it would wrongly conclude success.
+                0xA1 => {
+                    status = TFD_READY | TFD_ERR; // 0x51: RDY + ERR in the D2H FIS status byte
+                    is = 0; // only PX_IS_DHRS (added by complete) -> SeaBIOS reads rfis[2] = status
+                }
+                0xEC => match self.ports.get(p).and_then(|x| x.disk.as_ref()) {
+                    Some(d) => {
+                        let data = identify_block(d.len());
+                        if !self.dma_write(mem, prdt_gpa, prdt_len, &data) {
+                            status = TFD_READY | TFD_ERR;
+                            is = PX_IS_TFES;
+                        } else {
+                            xfer = 512;
+                        }
+                    }
+                    None => {
                         status = TFD_READY | TFD_ERR;
                         is = PX_IS_TFES;
                     }
-                    buf.clear();
-                } else {
-                    status = TFD_READY | TFD_ERR;
-                    is = PX_IS_TFES;
+                },
+                // READ DMA EXT (0x25) / READ SECTORS EXT (0x24) / READ DMA (0xC8) / READ SECTORS (0x20)
+                0x25 | 0x24 | 0xC8 | 0x20 => {
+                    let bytes = count as u64 * SECTOR;
+                    match self.read_media(p, lba, SECTOR, bytes) {
+                        Some(buf) => {
+                            if !self.dma_write(mem, prdt_gpa, prdt_len, &buf) {
+                                status = TFD_READY | TFD_ERR;
+                                is = PX_IS_TFES;
+                            } else {
+                                xfer = bytes as u32;
+                            }
+                        }
+                        None => {
+                            status = TFD_READY | TFD_ERR;
+                            is = PX_IS_TFES;
+                        }
+                    }
                 }
-            }
-            // WRITE DMA EXT (0x35) / WRITE SECTORS EXT (0x34) / WRITE DMA (0xCA) / WRITE SECTORS (0x30)
-            0x35 | 0x34 | 0xCA | 0x30 => {
-                let bytes = count as u64 * SECTOR;
-                let mut buf = vec![0u8; bytes as usize];
-                if self.dma_read(mem, prdt_gpa, prdt_len, &mut buf) {
-                    let wrote = match self.disk.as_mut() {
-                        Some(d) => d.write_at(&buf, lba * SECTOR).is_ok(),
-                        None => false,
-                    };
-                    if !wrote {
+                // WRITE DMA EXT (0x35) / WRITE SECTORS EXT (0x34) / WRITE DMA (0xCA) / WRITE SECTORS (0x30)
+                0x35 | 0x34 | 0xCA | 0x30 => {
+                    let bytes = count as u64 * SECTOR;
+                    let mut buf = vec![0u8; bytes as usize];
+                    if self.dma_read(mem, prdt_gpa, prdt_len, &mut buf) {
+                        let wrote = match self.ports.get_mut(p).and_then(|x| x.disk.as_mut()) {
+                            Some(d) => d.write_at(&buf, lba * SECTOR).is_ok(),
+                            None => false,
+                        };
+                        if wrote {
+                            xfer = bytes as u32;
+                        } else {
+                            status = TFD_READY | TFD_ERR;
+                            is = PX_IS_TFES;
+                        }
+                    } else {
                         status = TFD_READY | TFD_ERR;
                         is = PX_IS_TFES;
                     }
-                } else {
-                    status = TFD_READY | TFD_ERR;
-                    is = PX_IS_TFES;
                 }
-            }
-            // FLUSH CACHE (0xE7 / 0xEA) and everything else: succeed as a no-op.
-            _ => {
-                let _ = feat_low; // silence unused on some command paths
-                if let Some(d) = self.disk.as_mut() { let _ = d.sync(); }
-                let _ = PX_IS_DPS;
+                // FLUSH CACHE (0xE7 / 0xEA) and everything else: succeed as a no-op.
+                _ => {
+                    if let Some(d) = self.ports.get_mut(p).and_then(|x| x.disk.as_mut()) {
+                        let _ = d.sync();
+                    }
+                    let _ = PX_IS_DPS;
+                }
             }
         }
 
-        self.complete(slot, status, is);
+        self.complete(p, status, is);
         // Write PRDBC (bytes transferred) into the command header (offset 4). NetBSD/OpenBSD-style
         // AHCI drivers set AT_XFDONE from cmdh_prdbc != 0; leaving it 0 makes an IDENTIFY look like it
         // transferred nothing, so the drive's identify data is discarded ("wd0: IDENTIFY failed").
-        {
-            let xfer: u32 = match command {
-                0xEC | 0xA1 => 512,
-                0x25 | 0x24 | 0xC8 | 0x20 | 0x35 | 0x34 | 0xCA | 0x30 => count.saturating_mul(512),
-                _ => 0,
-            };
-            if xfer > 0 {
-                let mut p = [0u8; 4];
-                p.copy_from_slice(&xfer.to_le_bytes());
-                let _ = mem.write_bytes(hdr_gpa + 4, &p);
-            }
+        if xfer > 0 {
+            let mut pr = [0u8; 4];
+            pr.copy_from_slice(&xfer.to_le_bytes());
+            let _ = mem.write_bytes(hdr_gpa + 4, &pr);
         }
         // Write the D2H register FIS (type 0x34) to the received-FIS area so AHCI drivers that read it
         // (rather than only PxIS) see the command completed with the final status. SeaBIOS's AHCI
         // driver waits on this FIS: without it, IDENTIFY "succeeds" per PxIS but the driver never
-        // learns success and never issues the subsequent READ, so the disk is never booted. The FIS is
-        // 20 bytes: [0]=0x34 (D2H), [2]=status, [3]=error, [4..] = lba/device/count (=0 ok).
-        if self.px_fb != 0 {
-            // Write the D2H register FIS to the received-FIS area. SeaBIOS's AHCI submit helper
-            // (`0xf0f48`) returns the status byte it reads back from this area (movzbl 0x42(edi),
-            // edi = received-FIS base) — so the status MUST be present where it looks, or it sees 0
-            // and treats a plain ATA disk as an ATAPI CD-ROM (never issuing a sector READ). Emit the
-            // FIS at offset 0 (type 0x34) AND mirror the ATA status byte at 0x40+2 = 0x42 which is
-            // exactly the byte that helper reads.
-            let mut fis = [0u8; 0x48];
-            fis[0] = 0x34; // FIS type: D2H register
-            fis[1] = 0x80; // bit7 = interrupt
-            fis[2] = (status & 0xff) as u8; // STATUS (offset 2)
-            fis[3] = if status & TFD_ERR != 0 { 0x01 } else { 0x00 }; // ERROR
-            fis[0x42] = (status & 0xff) as u8; // mirror for the 0x42(edi) read
-            let _ = mem.write_bytes(self.px_fb, &fis);
+        // learns success and never issues the subsequent READ, so the disk is never booted. The status
+        // MUST also be mirrored at 0x40+2 = 0x42, which is exactly the byte SeaBIOS's submit helper
+        // (movzbl 0x42(edi)) reads.
+        let fb = self.ports.get(p).map(|x| x.fb).unwrap_or(0);
+        if fb != 0 {
+            let mut rfis = [0u8; 0x48];
+            rfis[0] = 0x34; // FIS type: D2H register
+            rfis[1] = 0x80; // bit7 = interrupt
+            rfis[2] = (status & 0xff) as u8; // STATUS (offset 2)
+            rfis[3] = if status & TFD_ERR != 0 { 0x01 } else { 0x00 }; // ERROR
+            rfis[0x42] = (status & 0xff) as u8; // mirror for the 0x42(edi) read
+            let _ = mem.write_bytes(fb, &rfis);
         }
     }
 
-    fn read_disk(&mut self, lba: u64, bytes: u64) -> Result<Vec<u8>, ()> {
+    /// Read `bytes` of media starting at block `lba`, where one block is `block` bytes. The CD path
+    /// uses 2048-byte blocks. Returns None on a host I/O error.
+    fn read_media(&mut self, p: usize, lba: u64, block: u64, bytes: u64) -> Option<Vec<u8>> {
         let mut buf = vec![0u8; bytes as usize];
-        match self.disk.as_mut() {
-            Some(d) => d.read_at(&mut buf, lba * SECTOR).map_err(|_| ())?,
-            None => return Err(()),
+        match self.ports.get_mut(p).and_then(|x| x.disk.as_mut()) {
+            Some(d) => d.read_at(&mut buf, lba * block).ok()?,
+            None => return None,
         }
-        Ok(buf)
+        Some(buf)
+    }
+
+    /// Serve one SCSI CDB arriving in an ATAPI PACKET command. Returns the number of bytes transferred
+    /// (for PRDBC), or Err to complete the command with an error status.
+    fn atapi_packet<M: GuestMem>(
+        &mut self,
+        cdb: [u8; 16],
+        byte_limit: usize,
+        mem: &M,
+        prdt_gpa: u64,
+        prdt_len: u64,
+    ) -> Result<usize, ()> {
+        let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        let be16 = |b: &[u8]| u16::from_be_bytes([b[0], b[1]]);
+        match cdb[0] {
+            // INQUIRY: a 36-byte standard response with peripheral device type 0x05 (CD-ROM), which is
+            // exactly what scsi_drive_setup() reads to classify the drive as a CD.
+            0x12 => {
+                let alloc = be16(&cdb[3..5]) as usize;
+                let mut d = vec![0u8; 36];
+                d[0] = 0x05; // PDT: CD-ROM
+                d[1] = 0x80; // removable
+                d[2] = 0x02; // SCSI-2
+                d[3] = 0x02; // response data format
+                d[4] = 31; // additional length
+                d[8..16].copy_from_slice(b"QEMU    ");
+                d[16..32].copy_from_slice(b"QEMU DVD-ROM    ");
+                d[32..36].copy_from_slice(b"2.5+");
+                let n = alloc.clamp(36, d.len());
+                if !self.dma_write(mem, prdt_gpa, prdt_len, &d[..n]) {
+                    return Err(());
+                }
+                Ok(n)
+            }
+            // TEST UNIT READY: no data, always ready.
+            0x00 => Ok(0),
+            // REQUEST SENSE: 18 bytes of "no sense".
+            0x03 => {
+                let d = [0u8; 18];
+                if !self.dma_write(mem, prdt_gpa, prdt_len, &d) {
+                    return Err(());
+                }
+                Ok(d.len())
+            }
+            // READ CAPACITY(10): last LBA and 2048-byte block size, big-endian.
+            0x25 => {
+                let blocks = self
+                    .ports
+                    .iter()
+                    .find_map(|p| p.disk.as_ref().filter(|_| p.atapi).map(|d| d.len() / CD_SECTOR))
+                    .unwrap_or(0);
+                let last = blocks.saturating_sub(1).min(u32::MAX as u64) as u32;
+                let mut d = [0u8; 8];
+                d[0..4].copy_from_slice(&last.to_be_bytes());
+                d[4..8].copy_from_slice(&(CD_SECTOR as u32).to_be_bytes());
+                if !self.dma_write(mem, prdt_gpa, prdt_len, &d) {
+                    return Err(());
+                }
+                Ok(8)
+            }
+            // SERVICE ACTION IN(16) / READ CAPACITY(16): 32 bytes, last LBA and block size.
+            0x9E => {
+                let blocks = self
+                    .ports
+                    .iter()
+                    .find_map(|p| p.disk.as_ref().filter(|_| p.atapi).map(|d| d.len() / CD_SECTOR))
+                    .unwrap_or(0);
+                let last = blocks.saturating_sub(1);
+                let mut d = [0u8; 32];
+                d[0..8].copy_from_slice(&last.to_be_bytes());
+                d[8..12].copy_from_slice(&(CD_SECTOR as u32).to_be_bytes());
+                if !self.dma_write(mem, prdt_gpa, prdt_len, &d) {
+                    return Err(());
+                }
+                Ok(32)
+            }
+            // MODE SENSE(6)/(10): a short header with no pages. Enough for a probe to succeed.
+            0x1A => {
+                let d = [0u8; 4];
+                if !self.dma_write(mem, prdt_gpa, prdt_len, &d) {
+                    return Err(());
+                }
+                Ok(4)
+            }
+            0x5A => {
+                let d = [0u8; 8];
+                if !self.dma_write(mem, prdt_gpa, prdt_len, &d) {
+                    return Err(());
+                }
+                Ok(8)
+            }
+            // READ(10): lba at 2..6, block count at 7..9.
+            0x28 => {
+                let lba = be32(&cdb[2..6]) as u64;
+                let n = be16(&cdb[7..9]) as u64;
+                self.cd_read(lba, n, byte_limit, mem, prdt_gpa, prdt_len)
+            }
+            // READ(12): lba at 2..6, block count at 6..10.
+            0xA8 => {
+                let lba = be32(&cdb[2..6]) as u64;
+                let n = be32(&cdb[6..10]) as u64;
+                self.cd_read(lba, n, byte_limit, mem, prdt_gpa, prdt_len)
+            }
+            // START STOP UNIT / PREVENT ALLOW MEDIUM REMOVAL / READ TOC / everything else: succeed with
+            // no data. A boot loader only needs the reads above; answering these keeps probes happy.
+            _ => Ok(0),
+        }
+    }
+
+    fn cd_read<M: GuestMem>(
+        &mut self,
+        lba: u64,
+        blocks: u64,
+        _byte_limit: usize,
+        mem: &M,
+        prdt_gpa: u64,
+        prdt_len: u64,
+    ) -> Result<usize, ()> {
+        // In DMA mode the transfer length is the CDB's block count, NOT the ATAPI byte-count limit
+        // in the FIS (that field is a per-DRQ ceiling for PIO). SeaBIOS sets it to the 2048-byte block
+        // size while asking for 32 blocks at once; clamping to it truncated every multi-block read and
+        // stalled a CD boot right after the boot sector. The real ceiling is the PRDT's total buffer.
+        let mut bytes = (blocks * CD_SECTOR) as usize;
+        let prdt_cap = self.prdt_bytes(mem, prdt_gpa, prdt_len);
+        if prdt_cap != 0 && prdt_cap < bytes {
+            bytes = prdt_cap;
+        }
+        if bytes == 0 {
+            return Ok(0);
+        }
+        let cd = self
+            .ports
+            .iter()
+            .position(|p| p.atapi && p.disk.is_some())
+            .ok_or(())?;
+        let buf = match self.ports.get_mut(cd).and_then(|x| x.disk.as_mut()) {
+            Some(d) => {
+                let mut b = vec![0u8; bytes];
+                d.read_at(&mut b, lba * CD_SECTOR).map_err(|_| ())?;
+                b
+            }
+            None => return Err(()),
+        };
+        if !self.dma_write(mem, prdt_gpa, prdt_len, &buf) {
+            return Err(());
+        }
+        Ok(bytes)
+    }
+
+    /// Total capacity described by the PRDT entries, in bytes.
+    fn prdt_bytes<M: GuestMem>(&self, mem: &M, prdt_gpa: u64, prdt_len: u64) -> usize {
+        let mut total = 0usize;
+        for i in 0..prdt_len {
+            let e_gpa = prdt_gpa + i * 16;
+            let mut e = [0u8; 16];
+            if mem.read_bytes(e_gpa, &mut e).is_err() {
+                break;
+            }
+            let dbc = (u32::from_le_bytes([e[12], e[13], e[14], e[15]]) & 0x3f_ffff) as usize + 1;
+            total += dbc;
+        }
+        total
     }
 
     /// Copy `data` into guest memory across the PRDT entries (device -> guest). Returns false on a
@@ -344,17 +615,13 @@ impl Ahci {
         off >= buf.len()
     }
 
-    /// Finish a command: clear the PxCI slot bit, write the D2H register FIS (success) to the
-    /// received-FIS area, set PxIS, and assert the interrupt if enabled.
-    fn complete(&mut self, slot: u32, status: u32, is: u32) {
-        self.px_is |= is | PX_IS_DHRS;
-        let _ = status;
-        // Write a D2H register FIS to px_fb so the driver sees completion (status register = 0x50).
-        // We can't touch guest mem here (complete is non-generic); the FIS is written by the caller
-        // path holding mem. For the common case a zeroed FIS with the status byte is enough; drivers
-        // poll PxCI/PxIS anyway. Keep the slot clear so the port looks idle.
-        self.port_cmd &= !PX_CMD_CR; // command list no longer running after synchronous completion
-        self.irq_pending = true;
+    /// Finish a command on port `p`: set PxIS and assert the interrupt if enabled. The slot is cleared
+    /// implicitly because PxCI always reads 0 after a synchronous completion.
+    fn complete(&mut self, p: usize, _status: u32, is: u32) {
+        if let Some(port) = self.ports.get_mut(p) {
+            port.is |= is | PX_IS_DHRS;
+            port.cmd &= !PX_CMD_CR; // command list is idle again after synchronous completion
+        }
         // If the guest programmed MSI, raise an MSI edge with the message it wrote into the capability;
         // the run loop drains it via take_pending_msi -> Kvm::signal_msi. This mirrors qemu's ich9-ahci,
         // which Haiku drives with "using MSI vector 24"; the INTx level re-assert path is kept as a
@@ -362,7 +629,6 @@ impl Ahci {
         if self.msi_enabled && self.msi_addr != 0 {
             self.pending_msi = Some((self.msi_addr, self.msi_data));
         }
-        let _ = slot;
     }
 }
 
@@ -393,6 +659,34 @@ fn identify_block(len: u64) -> Vec<u8> {
     w[103] = ((s48 >> 48) & 0xffff) as u16;
     // Word 88: ultra DMA modes.
     w[88] = 0x20;
+    words_to_bytes(&w)
+}
+
+/// 512-byte IDENTIFY PACKET DEVICE response for a SATAPI CD-ROM. Word 0 = 0x8580: bits 15..12 = 0x8
+/// (ATAPI), bit 7 = removable, and device type 0x05 in bits 12..8 — which is the exact test SeaBIOS's
+/// `ahci_port_setup()` applies (`((buffer[0] >> 8) & 0x1f) == 0x05`) before it registers the drive as
+/// a CD. Words 27..46 carry the model and 47..62 the firmware revision.
+fn identify_packet() -> Vec<u8> {
+    let mut w = [0u16; 256];
+    w[0] = 0x8580; // ATAPI, removable, device type 5 (CD-ROM)
+    w[1] = 0; // no geometry for a packet device
+    let put = |w: &mut [u16; 256], start: usize, s: &[u8]| {
+        // ATA strings are byte-swapped words, space padded to their field width.
+        for i in 0..s.len() / 2 {
+            w[start + i] = u16::from_be_bytes([s[i * 2], s[i * 2 + 1]]);
+        }
+    };
+    put(&mut w, 27, b"QEMU DVD-ROM    ");
+    put(&mut w, 47, b"2.5+            ");
+    // Word 49 bit 9: LBA supported (packet devices use LBA).
+    w[49] = 1 << 9;
+    // Word 63/88: report DMA/UDMA capability so a driver picks DMA.
+    w[63] = 0x0007;
+    w[88] = 0x20;
+    words_to_bytes(&w)
+}
+
+fn words_to_bytes(w: &[u16; 256]) -> Vec<u8> {
     let mut out = vec![0u8; 512];
     for (i, v) in w.iter().enumerate() {
         out[i * 2] = (*v & 0xff) as u8;
@@ -498,20 +792,25 @@ impl PciDeviceInfo for Ahci {
         // level until PxIS is cleared heals a dropped edge: after the guest EOIs, the next edge lands
         // and the handler runs. The 500us throttle is the anti-storm guard (the earlier per-loop
         // re-assert without a cap flooded the LAPIC).
-        if (self.px_ie & self.px_is) != 0 {
-            let now = std::time::Instant::now();
-            let due = match self.irq_last {
-                None => true,
-                Some(t) => now.duration_since(t) >= std::time::Duration::from_micros(500),
-            };
-            if due {
-                self.irq_last = Some(now);
-                self.irq_pending = false;
-                return (true, false);
+        let now = std::time::Instant::now();
+        let mut due = false;
+        for port in self.ports.iter_mut() {
+            if (port.ie & port.is) != 0 {
+                let ready = match port.irq_last {
+                    None => true,
+                    Some(t) => now.duration_since(t) >= std::time::Duration::from_micros(500),
+                };
+                if ready {
+                    port.irq_last = Some(now);
+                    due = true;
+                }
+            } else {
+                port.irq_last = None;
             }
-        } else {
-            self.irq_pending = false;
-            self.irq_last = None;
+        }
+        // MSI is edge-delivered directly (take_pending_msi), so the level re-assert is INTx-only.
+        if due && !(self.msi_enabled && self.msi_addr != 0) {
+            return (true, false);
         }
         (false, false)
     }
@@ -523,30 +822,54 @@ impl PciDeviceInfo for Ahci {
             // ahci_intr() loops `while ((is = READ(AHCI_IS)))` and ONLY then calls
             // ahci_intr_port_common() to complete the command. Returning 0 here made ahci_intr() bail
             // immediately, so the IDENTIFY completion was never processed and rump timed out
-            // ("wd0: IDENTIFY failed" after 3s x2). Report port 0's pending bit while we have one.
-            IS => if self.px_is != 0 { 0x1 } else { 0 },
-            PI => 0x1,
+            // ("wd0: IDENTIFY failed" after 3s x2). Report the pending port bits while we have them.
+            IS => {
+                let mut bits = 0u32;
+                for (i, p) in self.ports.iter().enumerate() {
+                    if p.is != 0 {
+                        bits |= 1 << i;
+                    }
+                }
+                bits
+            }
+            PI => {
+                let mut bits = 0u32;
+                for i in 0..self.ports.len() {
+                    bits |= 1 << i;
+                }
+                bits
+            }
             VS => 0x0001_0300,
             CCC_CTL => 0,
             CCC_PORTS => 0,
-            o if o >= PORT0 && o < PORT0 + 0x80 => {
-                let r = o - PORT0;
-                match r {
-                    PX_CLB => self.px_clb as u32,
-                    PX_CLBU => (self.px_clb >> 32) as u32,
-                    PX_FB => self.px_fb as u32,
-                    PX_FBU => (self.px_fb >> 32) as u32,
-                    PX_IS => self.px_is,
-                    PX_IE => self.px_ie,
-                    PX_CMD => self.port_cmd,
-                    PX_TFD => TFD_READY,
-                    PX_SIG => SIG_ATA,
-                    PX_SSTS => if self.disk.is_some() { SSTS_PRESENT_ACTIVE } else { 0 },
-                    PX_SCTL => 0,
-                    PX_SERR => 0,
-                    PX_SACT => 0,
-                    PX_CI => 0,
-                    _ => 0,
+            o if Self::port_index(o).is_some() => {
+                let idx = Self::port_index(o).unwrap();
+                let r = o - (PORT_BASE + idx as u64 * PORT_STRIDE);
+                match self.ports.get(idx) {
+                    Some(port) => match r {
+                        PX_CLB => port.clb as u32,
+                        PX_CLBU => (port.clb >> 32) as u32,
+                        PX_FB => port.fb as u32,
+                        PX_FBU => (port.fb >> 32) as u32,
+                        PX_IS => port.is,
+                        PX_IE => port.ie,
+                        PX_CMD => port.cmd,
+                        PX_TFD => TFD_READY,
+                        PX_SIG => port.sig(),
+                        PX_SSTS => {
+                            if port.disk.is_some() {
+                                SSTS_PRESENT_ACTIVE
+                            } else {
+                                0
+                            }
+                        }
+                        PX_SCTL => 0,
+                        PX_SERR => 0,
+                        PX_SACT => 0,
+                        PX_CI => 0,
+                        _ => 0,
+                    },
+                    None => 0,
                 }
             }
             _ => 0,
@@ -581,21 +904,39 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
             GHC => {
                 if val & GHC_HR != 0 {
                     self.ghc = 0;
-                    self.port_cmd = 0;
-                    self.px_is = 0;
+                    for p in self.ports.iter_mut() {
+                        p.cmd = 0;
+                        p.is = 0;
+                    }
                 } else {
                     self.ghc = val;
                 }
             }
-            o if o >= PORT0 && o < PORT0 + 0x80 => {
-                let r = o - PORT0;
+            o if Self::port_index(o).is_some() => {
+                let idx = Self::port_index(o).unwrap();
+                let r = o - (PORT_BASE + idx as u64 * PORT_STRIDE);
+                if idx >= self.ports.len() {
+                    return;
+                }
                 match r {
-                    PX_CLB => self.px_clb = (self.px_clb & 0xffff_ffff_0000_0000) | val as u64,
-                    PX_CLBU => self.px_clb = (self.px_clb & 0xffff_ffff) | ((val as u64) << 32),
-                    PX_FB => self.px_fb = (self.px_fb & 0xffff_ffff_0000_0000) | val as u64,
-                    PX_FBU => self.px_fb = (self.px_fb & 0xffff_ffff) | ((val as u64) << 32),
-                    PX_IE => self.px_ie = val,
-                    PX_IS => self.px_is &= !val, // write-1-to-clear
+                    PX_CLB => {
+                        let p = &mut self.ports[idx];
+                        p.clb = (p.clb & 0xffff_ffff_0000_0000) | val as u64;
+                    }
+                    PX_CLBU => {
+                        let p = &mut self.ports[idx];
+                        p.clb = (p.clb & 0xffff_ffff) | ((val as u64) << 32);
+                    }
+                    PX_FB => {
+                        let p = &mut self.ports[idx];
+                        p.fb = (p.fb & 0xffff_ffff_0000_0000) | val as u64;
+                    }
+                    PX_FBU => {
+                        let p = &mut self.ports[idx];
+                        p.fb = (p.fb & 0xffff_ffff) | ((val as u64) << 32);
+                    }
+                    PX_IE => self.ports[idx].ie = val,
+                    PX_IS => self.ports[idx].is &= !val, // write-1-to-clear
                     PX_CMD => {
                         // PxCMD bits ST(0)/FRE(4) are guest-writable; CR(15)/FR(14) are hardware status
                         // bits that read 1 only WHILE a command/FIS-receive is running. Our DMA executes
@@ -604,14 +945,14 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                         // code set CR whenever ST was programmed and never cleared it, so SeaBIOS polled
                         // PxCMD.CR forever (10000+ reads) waiting for "command complete" that never came
                         // -> it never read the Hurd disk. Keep the guest's ST/FRE, force CR/FR clear.
-                        self.port_cmd = val & (PX_CMD_ST | PX_CMD_FRE);
+                        self.ports[idx].cmd = val & (PX_CMD_ST | PX_CMD_FRE);
                     }
                     PX_CI => {
                         // Execute every set command slot, then clear the issue bits.
                         let mut bits = val;
                         while bits != 0 {
                             let slot = bits.trailing_zeros();
-                            self.execute(slot, mem);
+                            self.execute(idx, slot, mem);
                             bits &= bits - 1;
                         }
                         // CI is cleared by completion (level register, read returns 0).
@@ -628,14 +969,14 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
 mod tests {
     use super::*;
 
-    struct MemDisk(u64);
+    struct MemDisk(u64, u8);
     impl Disk for MemDisk {
         fn len(&self) -> u64 {
             self.0
         }
         fn read_at(&mut self, buf: &mut [u8], _off: u64) -> std::io::Result<()> {
             for (i, b) in buf.iter_mut().enumerate() {
-                *b = (i & 0xff) as u8;
+                *b = ((i as u8).wrapping_add(self.1)) & 0xff;
             }
             Ok(())
         }
@@ -649,12 +990,14 @@ mod tests {
 
     #[test]
     fn reports_one_port_ata() {
-        let mut d = Ahci::new(16, Box::new(MemDisk(1 << 30)));
+        let mut d = Ahci::new(16, Box::new(MemDisk(1 << 30, 0)));
         let mut b = [0u8; 4];
         d.mmio_read(0, PI, &mut b);
         assert_eq!(u32::from_le_bytes(b), 1);
-        d.mmio_read(0, PORT0 + PX_SSTS, &mut b);
+        d.mmio_read(0, PORT_BASE + PX_SSTS, &mut b);
         assert_eq!(u32::from_le_bytes(b), 0x123);
+        d.mmio_read(0, PORT_BASE + PX_SIG, &mut b);
+        assert_eq!(u32::from_le_bytes(b), SIG_ATA);
     }
 
     #[test]
@@ -669,5 +1012,34 @@ mod tests {
         // word 83 LBA48 bit
         let w83 = u16::from_le_bytes([id[166], id[167]]);
         assert_ne!(w83 & (1 << 10), 0, "LBA48 supported");
+    }
+
+    #[test]
+    fn cdrom_port_advertises_atapi_signature_and_pi() {
+        let mut d = Ahci::new_with_cdrom(
+            16,
+            Box::new(MemDisk(1 << 30, 0)),
+            Box::new(MemDisk(8 << 20, 1)),
+        );
+        let mut b = [0u8; 4];
+        // Two ports present: the disk (0) and the CD-ROM (1).
+        d.mmio_read(0, PI, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 0b11);
+        d.mmio_read(0, PORT_BASE + PX_SIG, &mut b);
+        assert_eq!(u32::from_le_bytes(b), SIG_ATA);
+        d.mmio_read(0, PORT_BASE + PORT_STRIDE + PX_SIG, &mut b);
+        assert_eq!(u32::from_le_bytes(b), SIG_ATAPI);
+        d.mmio_read(0, PORT_BASE + PORT_STRIDE + PX_SSTS, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 0x123, "CD port reports media present");
+    }
+
+    #[test]
+    fn identify_packet_is_a_cdrom() {
+        let id = identify_packet();
+        assert_eq!(id.len(), 512);
+        let w0 = u16::from_le_bytes([id[0], id[1]]);
+        assert_eq!(w0, 0x8580, "ATAPI, removable, device type 5 (CD-ROM)");
+        // SeaBIOS's exact classification test.
+        assert_eq!((w0 >> 8) & 0x1f, 0x05);
     }
 }

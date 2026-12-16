@@ -513,6 +513,12 @@ impl MicroVm {
                     if let Some(vfd) = mk(4) {
                         d.serial_irqfd = Some(vfd);
                     }
+                    // GSI1 = PS/2 keyboard. A guest parked in HLT waiting for a keystroke (KolibriOS's
+                    // boot menu, a BIOS boot menu, Haiku's KDL) is only woken by an irqfd write, so the
+                    // line must be edge-deliverable rather than relying on KVM_IRQ_LINE.
+                    if let Some(vfd) = mk(1) {
+                        d.kbd_irqfd = Some(vfd);
+                    }
                 }
                 // Register a KVM_IRQFD for EVERY PCI device's INTx GSI below 24 (in-kernel IOAPIC0).
                 // KVM_IRQ_LINE cannot wake a vCPU parked in HLT; only an irqfd write does. The AHCI

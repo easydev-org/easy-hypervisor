@@ -521,6 +521,24 @@ fn setup_irqchip(
             for i in 0..24u32 {
                 routes.push((i, IOAPIC, i));
             }
+            // ALSO route the legacy ISA IRQs through the 8259 PICs. KVM delivers a KVM_IRQ_LINE to
+            // BOTH the in-kernel PIC and the IOAPIC only when a route exists for each: "Not possible to
+            // detect if the guest uses the PIC or the IOAPIC. So set the bit in both"
+            // (virt/kvm/irq_comm.c). With IOAPIC-only routes, a 16-bit real-mode guest — SeaBIOS's own
+            // int16 keyboard handler hooks IRQ1 through the PIC — never saw the keyboard interrupt and
+            // spun forever in `dequeue_key`'s yield_toirq() (MEASURED: KolibriOS and ReactOS both stuck
+            // at cs=0xf000 rip=0xbdd5 with IF=1 and the scancode still sitting in the i8042). qemu's
+            // kvm_irqchip_add_irq_route installs exactly this second set: IRQ 0..7 on the PIC master,
+            // 8..15 on the slave. KVM_IRQCHIP_PIC_MASTER/SLAVE are 0/1.
+            const PIC_MASTER: u32 = 0;
+            const PIC_SLAVE: u32 = 1;
+            for i in 0..16u32 {
+                if i < 8 {
+                    routes.push((i, PIC_MASTER, i));
+                } else {
+                    routes.push((i, PIC_SLAVE, i - 8));
+                }
+            }
             let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len())
                 .map_err(|e| VmmError::Kvm(e.to_string()))?;
             for (slot, &(gsi, chip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
