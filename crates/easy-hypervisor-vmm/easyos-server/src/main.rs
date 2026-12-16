@@ -896,6 +896,14 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         }
         if n % 1000 == 0 { easyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
+        if raw == 0xFFFE {
+            // KVM_RUN was interrupted (SIGALRM) while the vCPU was idle/parked. This is our flat-KVM
+            // equivalent of ehyp's VMX preemption-timer exit: it returns control to the run loop so we
+            // can service virtio/uart/timer. Just re-enter; the loop-top HLT/idle checks do the work.
+            n += 1;
+            if n >= 400_000_000 { break; }
+            continue;
+        }
         if r16 == 52 {
             // VMX preemption-timer exit. It fires regularly even after the guest switches clocksource to
             // tsc (when it stops re-arming MSR 0x6E0). Use it as the tick source: deliver the guest's own
