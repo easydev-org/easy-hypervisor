@@ -76,12 +76,27 @@ pub struct LpcBridge {
     pmbase: u32,
     /// ICH9_LPC_ACPI_CTRL (0x44): bit 7 = ACPI_EN, bits 2:0 = SCI IRQ select.
     acpi_ctrl: u8,
+    /// ICH9_LPC_RCBA (0xF0): Root Complex Register Block BAR, 16 KiB, bit 0 = enable.
+    rcrb: u32,
+    /// PIRQ[A-D] routing (0x60..=0x63) and PIRQ[E-H] (0x68..=0x6B). A q35-aware BIOS writes these to
+    /// steer the four PCI interrupt lines onto ISA IRQs before it sets up the ELCR.
+    pirq: [u8; 8],
+    /// ELCR1/ELCR2 (I/O 0x4D0/0x4D1): edge/level trigger select, one bit per ISA IRQ. The ICH9 LPC
+    /// owns them and SeaBIOS's q35 init (`mch_isa_bridge_setup`) writes them unconditionally; keeping
+    /// them unmodelled left the write with no home and the read returning 0xff.
+    elcr: [u8; 2],
 }
 impl LpcBridge {
     pub fn new() -> Self {
         LpcBridge {
+            // PBASE is a 128-byte aligned address with bit0 = RTE. 0x400 is what q35 uses (PM timer at
+            // 0x408); we report 0x600|1 to keep the existing 0x608 PM-timer model the ACPI tables
+            // advertise (see the `Some(0x608)` passed to build_loader).
             pmbase: 0x0601,
             acpi_ctrl: 0x80,
+            rcrb: 0xFED1_C001,
+            pirq: [0; 8],
+            elcr: [0; 2],
         }
     }
 }
@@ -108,6 +123,9 @@ impl PciDeviceInfo for LpcBridge {
         match off {
             0x40..=0x43 => Some((self.pmbase >> ((off - 0x40) * 8)) as u8),
             0x44 => Some(self.acpi_ctrl),
+            0x60..=0x63 => Some(self.pirq[(off - 0x60) as usize]),
+            0x68..=0x6B => Some(self.pirq[(off - 0x68) as usize + 4]),
+            0xF0..=0xF3 => Some((self.rcrb >> ((off - 0xF0) * 8)) as u8),
             _ => None,
         }
     }
@@ -118,12 +136,31 @@ impl PciDeviceInfo for LpcBridge {
                 self.pmbase = (self.pmbase & !(0xffu32 << shift)) | ((val as u32) << shift);
             }
             0x44 => self.acpi_ctrl = val,
+            0x60..=0x63 => self.pirq[(off - 0x60) as usize] = val,
+            0x68..=0x6B => self.pirq[(off - 0x68) as usize + 4] = val,
+            0xF0..=0xF3 => {
+                let shift = (off - 0xF0) * 8;
+                self.rcrb = (self.rcrb & !(0xffu32 << shift)) | ((val as u32) << shift);
+            }
             _ => {}
+        }
+    }
+    fn lpc_elcr(&self, idx: usize) -> Option<u8> {
+        self.elcr.get(idx).copied()
+    }
+    fn set_lpc_elcr(&mut self, idx: usize, val: u8) -> bool {
+        match self.elcr.get_mut(idx) {
+            Some(slot) => {
+                *slot = val;
+                true
+            }
+            None => false,
         }
     }
 }
 
-impl<M: GuestMem> PciDevice<M> for LpcBridge {    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &M) {}
+impl<M: GuestMem> PciDevice<M> for LpcBridge {
+    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &M) {}
 }
 
 /// Minimal Intel PIIX3 ISA/LPC bridge (8086:7000) for the legacy-i440fx personality. qemu's i440fx
@@ -360,6 +397,18 @@ pub trait PciDeviceInfo: Send {
     /// does not decode the port. Default: not a VGA.
     fn vga_io(&mut self, _port: u16, _write: bool, _val: u8) -> Option<u8> {
         None
+    }
+
+    /// ICH9 LPC ELCR1/ELCR2 (I/O 0x4D0/0x4D1) read: `idx` 0 = ELCR1, 1 = ELCR2. SeaBIOS's q35
+    /// initialisation writes both unconditionally and a guest may read them back. Default: this
+    /// function does not own the ELCR.
+    fn lpc_elcr(&self, _idx: usize) -> Option<u8> {
+        None
+    }
+
+    /// ICH9 LPC ELCR1/ELCR2 write. Returns true when the device owns the register.
+    fn set_lpc_elcr(&mut self, _idx: usize, _val: u8) -> bool {
+        false
     }
 }
 
@@ -730,6 +779,43 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ich9_lpc_owns_elcr_rcba_and_pirq() {
+        // SeaBIOS's q35 init (`mch_isa_bridge_setup`) writes the ELCR pair and the PIRQ router and
+        // expects to read them back; leaving these unmodelled is what wedged the q35 BIOS boot.
+        let mut lpc = LpcBridge::new();
+        assert_eq!(lpc.lpc_elcr(0), Some(0), "ELCR1 starts clear");
+        assert!(lpc.set_lpc_elcr(0, 0x0B));
+        assert!(lpc.set_lpc_elcr(1, 0x08));
+        assert_eq!(lpc.lpc_elcr(0), Some(0x0B));
+        assert_eq!(lpc.lpc_elcr(1), Some(0x08));
+        assert_eq!(lpc.lpc_elcr(2), None, "only two ELCR bytes exist");
+
+        // PIRQ[A-D] at 0x60..=0x63 and PIRQ[E-H] at 0x68..=0x6B are distinct registers, so writing
+        // one must not disturb another (an alias would collapse the two router banks).
+        for (i, off) in (0x60u8..=0x63).enumerate() {
+            lpc.config_write(off, 0x10 + i as u8);
+        }
+        for (i, off) in (0x68u8..=0x6B).enumerate() {
+            lpc.config_write(off, 0x20 + i as u8);
+        }
+        for (i, off) in (0x60u8..=0x63).enumerate() {
+            assert_eq!(lpc.config_read(off), Some(0x10 + i as u8), "PIRQA..D at {off:#x}");
+        }
+        for (i, off) in (0x68u8..=0x6B).enumerate() {
+            assert_eq!(lpc.config_read(off), Some(0x20 + i as u8), "PIRQE..H at {off:#x}");
+        }
+
+        // RCBA (0xF0) is a 32-bit little-endian BAR; q35 resets it to 0xFED1C001.
+        let mut lo = [0u8; 4];
+        for (k, b) in lo.iter_mut().enumerate() {
+            *b = lpc.config_read(0xF0 + k as u8).unwrap();
+        }
+        assert_eq!(u32::from_le_bytes(lo), 0xFED1_C001);
+        lpc.config_write(0xF0, 0x00);
+        assert_eq!(lpc.config_read(0xF0), Some(0x00));
+    }
+
     use super::*;
     type M = vm_memory::GuestMemoryMmap;
 

@@ -152,21 +152,23 @@ impl MicroVm {
         let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
         // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
         // first slot reads all-ones).
-        br.add(0, 0, 0, Box::new(if fw.is_bios() { pci::HostBridge::with_i440fx() } else { pci::HostBridge::new() }));
+        br.add(0, 0, 0, Box::new(pci::HostBridge::new()));
         // ICH9 LPC bridge at 0:1f.0: OVMF finds the ACPI PM base here (PMBASE/ACPI_CTRL registers).
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
-        // SeaBIOS treats a host bridge with id 0x1237 as i440fx and expects its ISA/LPC bridge
-        // (PIIX3, class 0x0601) at device 1 function 0. Without a device there its pci_bios_init_bus()
-        // path bails after programming the host-bridge PAM registers and NEVER reaches
-        // pci_probe_devices()/pci_bios_init_device() — so it scans only device 0 and never sees the
-        // AHCI disk ("Booting from Hard Disk... could not read the boot disk"). qemu i440fx always
-        // has PIIX3 at 1.0. Mirror it with an ISA-bridge-compatible function so the scan proceeds.
-        // SeaBIOS needs a PIIX3-style ISA/LPC bridge at 1.0 to drive its full PCI enumeration
-        // (pci_probe_devices). This must hold whether or not a graphics display is configured: with
-        // it gated on `display.is_none()`, a DISPLAY-enabled BIOS boot (our VGA console path) had no
-        // ISA bridge, the option ROM scan / VGA init was incomplete, and Haiku/Redox got "Framebuffer
-        // not found" (no VBE mode). The VGA function itself now lives at dev 2 (see below), so it no
-        // longer collides with the PIIX3 at 1.0.
+        // NOTE: the host bridge above is q35 (8086:29c0) for BOTH firmware paths. It used to be
+        // i440fx (8086:1237) whenever the firmware was a legacy BIOS, as a workaround for SeaBIOS not
+        // enumerating PCI on this bus. That workaround is gone: q35 is what the real machine is, what
+        // UEFI has always used, and what qemu's q35 reference does. The actual cause of the old BIOS
+        // failure was the ICH9 LPC being under-modelled (see LpcBridge in pci.rs: ELCR1/ELCR2 at I/O
+        // 0x4D0/0x4D1, the RCBA and the PIRQ router). SeaBIOS's q35 init writes all of them before it
+        // probes anything, so leaving them unmodelled made the guest wedge inside the firmware with an
+        // empty serial log — MEASURED, and it made Haiku triple-fault. With them modelled, Haiku boots
+        // to its desktop on q35 (First Boot 145/145) and even finds its PS/2 keyboard, which the
+        // i440fx personality never managed.
+        //
+        // The PIIX3 below is retained only as the ISA/LPC bridge that 16-bit real-mode firmware
+        // expects to find at 0:1.0 while it sets up ISA IRQ routing (qemu's i440fx has one there).
+        // The ICH9 LPC at 0:1f.0 (added above) is what the q35 init path uses.
         if fw.is_bios() {
             br.add(0, 1, 0, Box::new(pci::Piix3::new()));
         }
@@ -638,7 +640,7 @@ impl MicroVm {
                 display_fb: pc_display_fb,
                 pci: pci_bridge,
                 fw_cfg: Some(fwc),
-                port92: 0,
+                port92: 0x02, // bit1 = A20 gate enabled, as a real PC is after reset
                 cmos: cmos::Cmos::new(mem_size, 0),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),
@@ -934,7 +936,7 @@ impl MicroVm {
                 display_fb: pc_display_fb,
                 pci: pci_bridge,
                 fw_cfg: None,
-                port92: 0,
+                port92: 0x02, // bit1 = A20 gate enabled, as a real PC is after reset
                 cmos: cmos::Cmos::new(mem_size, 0),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),

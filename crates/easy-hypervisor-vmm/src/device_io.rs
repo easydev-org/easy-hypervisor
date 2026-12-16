@@ -98,10 +98,29 @@ impl Devices {
                     }
                     return ExitAction::Continue;
                 }
+                if addr == 0x4D0 || addr == 0x4D1 {
+                    let idx = (addr - 0x4D0) as usize;
+                    let v = data.first().copied().unwrap_or(0);
+                    if let Some(br) = self.pci.as_mut() {
+                        for slot in br.slots.iter_mut() {
+                            if slot.dev_obj.set_lpc_elcr(idx, v) {
+                                break;
+                            }
+                        }
+                    }
+                    return ExitAction::Continue;
+                }
                 // = Port 0x92 (system control: A20 + fast reset): LATCH it =================
                 if addr == 0x92 {
                     if let Some(&b) = data.first() {
-                        self.port92 = b;
+                        // bit0 = fast A20 / INIT_RAM, bit1 = A20 gate, bit2 = fast reset.
+                        // The guest memory map is FLAT (one KVM region covers 0..mem_size), so A20 is
+                        // physically always enabled and cannot be modelled by unmapping anything.
+                        // Report bit1 as permanently set: a real PC comes out of reset with A20 on,
+                        // and SeaBIOS's A20 probe (in $0x92 / set / verify) otherwise concludes the
+                        // gate is stuck shut and jumps to the wrap address. MEASURED: that probe
+                        // failing is what sent the q35 boot to 0xbeffbadc and triple-faulted.
+                        self.port92 = b | 0x02;
                     }
                     return ExitAction::Continue;
                 }
@@ -270,10 +289,29 @@ impl Devices {
             }
             HvExit::Io(IoAccess::PioIn { port: addr, data }) => {
                 
+                // = ELCR1/ELCR2 (0x4D0/0x4D1): ISA edge/level trigger select, owned by the ICH9 LPC
+                // (ICH9_LPC_PORT_ELCR1/2). SeaBIOS's q35 init writes them unconditionally from
+                // `mch_isa_bridge_setup`, and a guest may read them back.
+                if addr == 0x4D0 || addr == 0x4D1 {
+                    let idx = (addr - 0x4D0) as usize;
+                    let mut v = 0u8;
+                    if let Some(br) = self.pci.as_ref() {
+                        for slot in br.slots.iter() {
+                            if let Some(r) = slot.dev_obj.lpc_elcr(idx) {
+                                v = r;
+                                break;
+                            }
+                        }
+                    }
+                    for b in data.iter_mut() {
+                        *b = v;
+                    }
+                    return ExitAction::Continue;
+                }
                 // = Port 0x92 (system control) read: return the latched byte (A20 state) ==========
                 if addr == 0x92 {
                     for b in data.iter_mut() {
-                        *b = self.port92;
+                        *b = self.port92 | 0x02; // A20 is physically always on (flat memory map)
                     }
                     return ExitAction::Continue;
                 }
