@@ -612,6 +612,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         if bsd_guest && n > 4500 && unsafe { easyrt::linux_kvm::LAPIC_INIT_ENABLE } {
             easyrt::linux_kvm::setup_msi_routing(slot);
             easyrt::linux_kvm::start_ticker(slot);
+            easyrt::linux_kvm::enable_timer_inject(0xEC); // allow EINTR idle-wake to inject LVT vec
         }
         if bsd_guest && n > 4500 && n % 64 == 0 { easyrt::linux_kvm::refresh_tick_vec(slot);
         }
