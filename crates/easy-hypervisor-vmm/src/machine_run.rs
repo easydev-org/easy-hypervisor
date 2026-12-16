@@ -877,14 +877,21 @@ impl MicroVm {
                             virt_to_phys(&self.memory, cr3, r.rip)
                                 .or_else(|| virt_to_phys32(&self.memory, cr3, r.rip))
                         };
+                        // Report the general registers a stall's operands are addressed through.
+                        // MEASURED need: ReactOS stops at `cmpl $0x0,0x20(%ebp)` / `mov 0x2dc(%edx),%eax`,
+                        // where the object under test is reached through EBP or EDX. Without those
+                        // registers in the sample no address can be formed from a log, which forces a
+                        // guest debugger for what 40 bytes of output settle.
                         match phys {
                             Some(pa) => eprintln!(
-                                "RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x} cs={:#x} csbase={:#x} phys={:#x}",
-                                r.rip, r.rsp, cr3, r.rflags, cs_sel, cs_base, pa
+                                "RIP_SAMPLE rip={:#x} rsp={:#x} rbp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} cr3={:#x} rflags={:#x} cs={:#x} csbase={:#x} phys={:#x}",
+                                r.rip, r.rsp, r.rbp, r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi,
+                                cr3, r.rflags, cs_sel, cs_base, pa
                             ),
                             None => eprintln!(
-                                "RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x} cs={:#x} csbase={:#x} phys=-",
-                                r.rip, r.rsp, cr3, r.rflags, cs_sel, cs_base
+                                "RIP_SAMPLE rip={:#x} rsp={:#x} rbp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} cr3={:#x} rflags={:#x} cs={:#x} csbase={:#x} phys=-",
+                                r.rip, r.rsp, r.rbp, r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi,
+                                cr3, r.rflags, cs_sel, cs_base
                             ),
                         }
                     }
