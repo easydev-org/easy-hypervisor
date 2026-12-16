@@ -850,6 +850,51 @@ impl MicroVm {
                 // (RIP 0xffffffff81559d6f: `and r13d,[rdi+0x34]; bt r13d,ebx; call ...` iterating a
                 // thread/bitmap list) with zero I/O and zero MMIO — i.e. an in-kernel spin, not a
                 // device wait. Cheap (reads regs only when the env is set).
+                // EHYP_RIP_RING: keep the tail of the real execution sequence instead of sampling it.
+                //
+                // WHY: sampling loses the transition that matters. MEASURED on ReactOS, sampling put
+                // nearly every sample either in cr3=0 BIOS/loader code or on the one context-restore
+                // path, and never at the interrupt-entry/-return addresses; a per-exit ring of the last
+                // 64k RIPs dumped after the guest goes quiet showed exactly which instructions ran in
+                // the final seconds. It is what distinguished "we reach 0x8092f910 and leave" from
+                // qemu's "we reach 0x8092f357 (interrupt return) over and over".
+                static RIP_RING: std::sync::OnceLock<
+                    std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64)>>,
+                > = std::sync::OnceLock::new();
+                if std::env::var_os("EHYP_RIP_RING").is_some() {
+                    if let Ok(r) = v.vcpu_fd().get_regs() {
+                        let cr3 = v.vcpu_fd().get_sregs().map(|s| s.cr3).unwrap_or(0);
+                        let ring = RIP_RING.get_or_init(|| {
+                            std::sync::Mutex::new(std::collections::VecDeque::with_capacity(1 << 16))
+                        });
+                        if let Ok(mut q) = ring.lock() {
+                            if q.len() >= (1 << 16) {
+                                q.pop_front();
+                            }
+                            q.push_back((r.rip, cr3, r.rsp));
+                        }
+                        static DUMPED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_secs(90));
+                                if let Some(ring) = RIP_RING.get() {
+                                    if let Ok(q) = ring.lock() {
+                                        let mut out = String::with_capacity(q.len() * 32);
+                                        for (rip, cr3, rsp) in q.iter() {
+                                            out.push_str(&format!(
+                                                "rip={:#x} cr3={:#x} rsp={:#x}\n",
+                                                rip, cr3, rsp
+                                            ));
+                                        }
+                                        let _ = std::fs::write("/tmp/ehyp_rip_ring.txt", out);
+                                        eprintln!("RIP_RING dumped {} entries", q.len());
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
                 if std::env::var_os("EHYP_RIP_SAMPLE").is_some() {
                     if let Ok(r) = v.vcpu_fd().get_regs() {
                         let sregs = v.vcpu_fd().get_sregs().ok();
