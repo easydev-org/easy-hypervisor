@@ -476,7 +476,16 @@ pub fn build_with_pci_at(
         tables.extend_from_slice(&w);
     }
 
-    let rsdp = build_rsdp(&oem_id, rsdt_addr, tables_base);
+    // GNU Mach/Hurd's userspace acpi translator (like qemu's Hurd) only parses the 32-bit RSDT and
+    // fails to read the RSDT when the RSDP is a rev-2 XSDT-only style (it prints the RSDP but never
+    // "ACPI: RSDT"). qemu publishes an ACPI-1.0 rev-0 RSDP for Hurd. Emit a real rev-0 (20-byte,
+    // RSDT-only) RSDP when EASY_HYPERVISOR_ACPI_V1_RSDP is set; tables stay at their absolute
+    // 0x7F000000 base with absolute internal pointers, so NO ADD_POINTER relocation is involved.
+    let rsdp = if std::env::var_os("EASY_HYPERVISOR_ACPI_V1_RSDP").is_some() {
+        build_rsdp_rev0(&oem_id, rsdt_addr)
+    } else {
+        build_rsdp(&oem_id, rsdt_addr, tables_base)
+    };
     BuiltAcpi { rsdp, tables }
 }
 
@@ -790,6 +799,22 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, facs_addr: u32, pm_tmr: Option<u
     // HAL_INITIALIZATION_FAILED. Rev 3 ends at X_GPE1_BLK (276-byte table) which is what we emit, and
     // it still carries X_DSDT so the kernel prefers it. This is exactly qemu q35's FADT revision.
     table(b"FACP", oem_id, b"EASYEMFT", 3, &b)
+}
+
+/// ACPI 1.0 (rev 0) RSDP: exactly 20 bytes, RSDT pointer only, no length/XSDT/extended-checksum
+/// fields. This is the shape qemu emits for its Hurd guest and what GNU Mach's userspace acpi
+/// translator expects (a rev-2 RSDP made it print the RSDP then fail to read the RSDT). The RSDT
+/// pointer is the ABSOLUTE address of our RSDT (tables_base + xsdt_len), so no relocation is needed.
+fn build_rsdp_rev0(oem_id: &[u8; 6], rsdt_addr: u64) -> Vec<u8> {
+    let mut r = Vec::with_capacity(20);
+    r.extend_from_slice(b"RSD PTR ");
+    r.push(0); // checksum placeholder
+    r.extend_from_slice(oem_id);
+    r.push(0); // revision 0 (ACPI 1.0)
+    r.extend_from_slice(&(rsdt_addr as u32).to_le_bytes());
+    let sum: u8 = r.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+    r[8] = (!sum).wrapping_add(1);
+    r
 }
 
 fn build_rsdp(oem_id: &[u8; 6], rsdt_addr: u64, xsdt_addr: u64) -> Vec<u8> {
