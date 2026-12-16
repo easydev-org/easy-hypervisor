@@ -115,6 +115,43 @@ fn flat_mmio(gpa: u64, len: u8, is_write: bool, val: u64) -> u64 {
         }
         return 0;
     }
+    // Userspace xAPIC @ 0xFEE00000 (4KB): the guest reaches LAPIC registers via MMIO (KVM exits here
+    // for some regs). Model the essential ones so timer calibration works: ID/VER, SPIV, and crucially
+    // TMCCT (0x390, current count) as a DECREASING value derived from TSC divided by the divider; a
+    // guest polling 0x390 must see it change or its LAPIC-timer calibration spins forever and it never
+    // arms the timer (that was the blocker). TMCCT divisor from TDCR (0x3E0); init count from TMICT.
+    if gpa >= 0xFEE0_0000 && gpa < 0xFEE0_1000 {
+        let reg = (gpa - 0xFEE0_0000) & 0xfff;
+        static mut L_VER: u32 = 0x0005_0014;   // LAPIC version, 6 LVT entries
+        static mut L_SVR: u32 = 0x1FF;
+        static mut L_TDCR: u32 = 0x0B;         // divide by 1
+        static mut L_TMICT: u32 = 0;
+        static mut L_TMCCT: u32 = 0;
+        static mut L_TSC0: u64 = 0;
+        unsafe {
+            let now = { let lo:u32; let hi:u32; core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); ((hi as u64)<<32)|lo as u64 };
+            return match reg {
+                0x020 => 0x0000_0000,           // APIC ID = 0
+                0x030 => L_VER as u64,          // LVR / version
+                0x0F0 => { if is_write { L_SVR = val as u32; } L_SVR as u64 } // SPIV
+                0x3E0 => { if is_write { L_TDCR = val as u32 & 0x0f; } L_TDCR as u64 } // TDCR
+                0x380 => { // TMICT: on write, (re)base and set current count
+                    if is_write { L_TMICT = val as u32; L_TSC0 = now; L_TMCCT = val as u32; }
+                    L_TMICT as u64
+                }
+                0x390 => { // TMCCT: return a DECREASING current count from TSC (bus ~ 100MHz / divider)
+                    let div = match (L_TDCR & 0x0f) { 0=>2,1=>4,2=>8,3=>16,8=>1,9=>2,10=>4,11=>1, _=>1 } as u64;
+                    let bus = (now.wrapping_sub(L_TSC0)) as u128 * 100_000_000u128 / 2_279_000_000u128 / div as u128;
+                    let cur = (L_TMICT as u128).saturating_sub(bus) as u32;
+                    L_TMCCT = cur;
+                    cur as u64
+                }
+                0x320 => 0,                     // LVTT (guest writes; KVM keeps its own copy via MMIO? model read 0)
+                0x0B0 => { 0 }                  // EOI
+                _ => 0,
+            };
+        }
+    }
     let off = gpa.wrapping_sub(c.virt_base);
     // virtio-mmio transports: blk at 0x000..0x200, net at 0x1000..0x1200, spare 2..7 at 0x2000+.
     if off >= 0x1200 && off < 0x2000 { return 0; } // gap
