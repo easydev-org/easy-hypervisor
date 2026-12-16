@@ -57,12 +57,15 @@ const BOCHS_ID: u16 = 0xB0C5;
 /// 0xFE000000 (the top of the hole), which the e820 map below already reserves. The GETCAPS fix (see
 /// DISPI_GETCAPS) is what stops vgabios pruning the 1024x768x32 / 1280x1024x32 VBE modes, so 8 MiB is
 /// sufficient for Haiku's loader to pick a usable framebuffer mode.
-/// 8 MiB. This is bounded by the e820/MMIO layout, not by taste: the LFB is mapped at 0xFE000000 and
-/// the region 0xFEC00000..0xFFD40000 already belongs to the IOAPIC/LAPIC/HPET/ICH9-RCBA. A 16 MiB
-/// aperture would run 0xFE000000..0xFF000000 and swallow LAPIC 0xFEE00000, IOAPIC 0xFEC00000, HPET
-/// and the RCBA — KVM then refuses to map the vCPU's LAPIC page and create_vcpu(0) returns EEXIST
-/// (MEASURED). qemu's `vgamem_mb=8` boots Sculpt OS fine, so 8 MiB is the right ceiling here.
-const LFB_SIZE: usize = 8 * 1024 * 1024;
+/// 16 MiB, like qemu's `-device VGA,vgamem_mb=16` reference. The size is load-bearing: vgabios picks
+/// which VBE modes to publish from `totalmem`, and a 8 MiB aperture made it publish a mode table in
+/// which the mode Sculpt OS asks for resolves to 640x480 instead of 1024x768 — MEASURED: qemu with
+/// `vgamem_mb=8` also stops at Genode's logo (3,189 px) while `vgamem_mb=16` reaches the Leitzentrale
+/// (785,770 px). The aperture must therefore live at 0xFD000000 so that 16 MiB ends at 0xFE000000,
+/// *below* the IOAPIC hole; at the old 0xFE000000 base a 16 MiB aperture runs to 0xFF000000 and
+/// swallows LAPIC 0xFEE00000 / IOAPIC 0xFEC00000 / HPET / ICH9-RCBA, which makes KVM refuse to map
+/// the vCPU's LAPIC page (create_vcpu(0) -> EEXIST).
+const LFB_SIZE: usize = 16 * 1024 * 1024;
 
 /// Where the machine stages the vgabios option-ROM image in guest RAM so its ROM BAR points above
 /// the low 16 MiB that SeaBIOS's map_pcirom() refuses. 240 MiB: inside the default 2 GiB RAM, well
@@ -440,8 +443,29 @@ impl Vga {
             return;
         }
         self.dispi[idx] = val;
-        if self.dispi_index == DISPI_ENABLE && val & 1 != 0 {
-            self.apply_mode();
+        if self.dispi_index == DISPI_ENABLE {
+            // VBE_DISPI_ENABLED (0x01) = commit the current XRES/YRES/BPP.
+            // VBE_DISPI_GETCAPS  (0x02) = a READ-ONLY probe: vgabios writes
+            //   `ENABLE = read(ENABLE) | GETCAPS`, reads XRES/BPP to learn the maxima, then writes the
+            // original value back (bochsvga.c `stdvga_init`). Committing a mode on that write is wrong:
+            // at that moment XRES/YRES still hold the *previous* mode (640x480), so it clobbers whatever
+            // the guest is about to set, and the mode the guest then believes it has is not the one the
+            // framebuffer holds. MEASURED on Sculpt OS: it set VBE mode 0x142 (1024x768x16) and ehyp
+            // logged `Bochs VBE mode set w=640 h=480 bpp=32`, i.e. the GETCAPS probe had already
+            // overwritten the resolution; the guest then painted nothing.
+            //
+            // GETCAPS is also not state: it must not persist, or every later XRES/YRES/BPP read answers
+            // with the maxima instead of the live mode.
+            let commit = val & 0x01 != 0;
+            let probing = val & DISPI_GETCAPS != 0;
+            if commit && !probing {
+                // Keep the committed value, minus the transient probe bit.
+                self.dispi[idx] = val & !DISPI_GETCAPS;
+                self.apply_mode();
+            } else if probing {
+                // Store the probe bits so dispi_read can answer with the maxima, but do NOT commit.
+                self.dispi[idx] = val;
+            }
         }
     }
 

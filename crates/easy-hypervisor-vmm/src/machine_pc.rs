@@ -282,7 +282,7 @@ impl MicroVm {
                     // would run to 0xFF000000 and swallow LAPIC 0xFEE00000, IOAPIC 0xFEC00000, HPET
                     // 0xFED00000 and the ICH9 RCBA 0xFED1C000, which makes KVM refuse to map the
                     // vCPU's LAPIC page (MEASURED: create_vcpu(0) -> EEXIST). Match qemu's base.
-                    const LFB_GPA: u64 = 0xFE00_0000;
+                    const LFB_GPA: u64 = 0xFD00_0000;
                     if lfb_ptr != 0 && LFB_GPA >= mem_size {
                         let region = kvm_bindings::kvm_userspace_memory_region {
                             slot: 30,
@@ -480,7 +480,7 @@ impl MicroVm {
                 // vesa driver got no mmappable framebuffer and app_server never painted the screen
                 // (loader painted the splash with its own mapping, then stopped). qemu's e820 marks the
                 // whole PCI MMIO hole reserved.
-                (0xFE00_0000, 0x0080_0000, 2), // VGA LFB 0xFE000000..0xFE7FFFFF
+                (0xFD00_0000, 0x0100_0000, 2), // VGA LFB 0xFD000000..0xFDFFFFFF (16 MiB)
                 (0xFEC0_0000, 0x0140_0000, 2), // IOAPIC/LAPIC/HPET MMIO 0xFEC00000..0xFFD3FFFF
                 (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2),
             ]);
@@ -799,7 +799,7 @@ impl MicroVm {
                     // would run to 0xFF000000 and swallow LAPIC 0xFEE00000, IOAPIC 0xFEC00000, HPET
                     // 0xFED00000 and the ICH9 RCBA 0xFED1C000, which makes KVM refuse to map the
                     // vCPU's LAPIC page (MEASURED: create_vcpu(0) -> EEXIST). Match qemu's base.
-                    const LFB_GPA: u64 = 0xFE00_0000;
+                    const LFB_GPA: u64 = 0xFD00_0000;
                     if lfb_ptr != 0 && LFB_GPA >= mem_size {
                         let region = kvm_bindings::kvm_userspace_memory_region {
                             slot: 30,
