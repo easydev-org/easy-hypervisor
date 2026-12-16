@@ -555,8 +555,6 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                 PIT_LAST_NS = now_ns;
             }
         }
-        #[cfg(target_os = "linux")]
-        { if bsd_guest && n > 1500 { easyrt::linux_kvm::start_ticker(slot); } }
         iw_on = false;
         // --- LAPIC timer + long-mode handling (PVH), before each entry ---
         {
