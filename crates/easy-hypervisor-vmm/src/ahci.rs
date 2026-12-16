@@ -253,7 +253,23 @@ impl Ahci {
         let mut status = TFD_READY;
         let mut is = PX_IS_DHRS;
         let mut xfer: u32 = 0;
-        tracing::debug!(port = p, atapi, cmd = format!("{:#04x}", command), lba, count, "AHCI command");
+        if atapi {
+            // For an ATAPI (packet) device the H2D FIS "LBA" bytes are NOT an LBA: lba_mid/lba_high
+            // carry the PACKET byte-count limit and the rest are reserved. Printing the decoded `lba`
+            // for these commands produced a constant, meaningless `lba=524288` (the byte limit 2048
+            // spread across the FIS fields) that looked like an out-of-range sector number and caused
+            // several rounds of "the CD read is broken" investigation. Print what the fields mean.
+            let byte_count = ((fis[5] as u32) | ((fis[6] as u32) << 8)) as usize;
+            tracing::debug!(
+                port = p,
+                cmd = format!("{:#04x}", command),
+                atapi_bytes = byte_count,
+                dma = fis[3] & 0x01 != 0,
+                "AHCI ATAPI command"
+            );
+        } else {
+            tracing::debug!(port = p, cmd = format!("{:#04x}", command), lba, count, "AHCI ATA command");
+        }
 
         if atapi {
             // A SATAPI device answers IDENTIFY PACKET DEVICE, then everything else arrives as the
