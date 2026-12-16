@@ -60,8 +60,7 @@ pub mod mptable;
 pub mod nvme;
     #[cfg(feature="kvm")]
 pub mod pci;
-    #[cfg(feature="kvm")]
-pub mod pit_pic;
+pub mod pit_pic; // no_std, self-contained: usable from the easyos (base-linux) backend too
 pub mod hv_regs;
     #[cfg(feature="kvm")]
 pub mod acpi;

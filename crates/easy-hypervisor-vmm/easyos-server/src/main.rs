@@ -503,6 +503,9 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         ((hi as u64) << 32) | lo as u64
     };
     loop {
+        // Flat base-linux KVM: once past the boot loader phase, start a host timer thread that pulses
+        // the timer GSI (~1 kHz) through its irqfd so a guest that idles in HLT (NetBSD/FreeBSD never
+        // arm the in-kernel LAPIC timer under this backend) still receives periodic timer interrupts.
         // VMX auto-clears the interrupt-window-exiting control on every VM-exit, so our cached flag
         // must be reset at the top of each iteration (before the enable block) or we stop re-arming it
         // and an idle (sti;hlt) guest never receives another tick. reason-7 sets it back to false after
