@@ -517,6 +517,9 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
        disk_va: u64, disk_len: u64, virt_base: u64, blk: *mut VirtioBlkMmio,
        net: *mut VirtioNetCore<LoopbackBackend>, bsd_guest: bool) {
     let slot = vcpu.slot();
+    // Which hypervisor backend are we on? Flat host KVM (Linux) skips the microkernel-only VMX-shadow
+    // device models below so the vCPU takes a clean HLT and the host in-kernel LAPIC timer self-fires.
+    let flat = vcpu.sys_mut().is_flat_kvm();
     let mut tsc: u64 = 0;
     let mut n: u64 = 0;
     let mut hlt_seen = false;
@@ -640,7 +643,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             // it would otherwise see a frozen value — and a clock calibration that polls 0x390 (e.g.
             // FreeBSD clockcalib) then spins forever. Pure device-model behaviour: independent of any
             // guest identity/OS and of whether an init-count is armed.
-            {
+            if !flat {
                 let lb = region_va + EptScratch::LAPIC;
                 let init = unsafe { core::ptr::read_volatile((lb + 0x380) as *const u32) };
                 let bus_ticks = (read_tsc() as u128 * LAPIC_BUS_HZ as u128 / HOST_TSC_HZ as u128) as u32;

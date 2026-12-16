@@ -121,6 +121,14 @@ pub trait Sys {
     fn msr(&mut self, _write: u64, _msr: u32, _val: u64) -> u64 {
         0
     }
+    /// True when the backend is the FLAT host-KVM backend (Linux: guest runs directly under
+    /// /dev/kvm, no VMX shadow interpreter). This is the analogue of "which native hypervisor this
+    /// runs on" (flat KVM today; Hyper-V/WHPX or Apple Hypervisor.framework could be added later as
+    /// further backends returning true, each with its own device-model needs). The run loop uses it to
+    /// skip the microkernel-only VMX-shadow device models (e.g. the userspace LAPIC-timer scratch
+    /// model), which would otherwise stop the vCPU from taking a clean HLT that lets the host's real
+    /// in-kernel LAPIC timer self-fire. Default false (microkernel / test backends).
+    fn is_flat_kvm(&self) -> bool { false }
     /// Terminate this VMM task with an exit code. Default: spin forever.
     fn exit(&mut self, _code: u64) -> ! {
         loop {
@@ -253,6 +261,8 @@ impl RealSys {
 }
 #[cfg(feature = "easyos-real-sys")]
 impl Sys for RealSys {
+    #[inline]
+    fn is_flat_kvm(&self) -> bool { cfg!(target_os = "linux") }
     fn vcpu_create(&mut self) -> u64 { unsafe { Self::syscall3(nr::VCPU_CREATE, 0, 0, 0) } }
     fn vcpu_run(&mut self, slot: u64) -> u64 { unsafe { Self::syscall3(nr::VCPU_RUN, slot, 0, 0) } }
     fn exitinfo(&mut self, slot: u64, which: u64) -> u64 {
