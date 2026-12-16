@@ -22,6 +22,23 @@ pub enum MachineKind {
     Pc,
 }
 
+/// Which PCI host bridge this machine presents.
+///
+/// `Q35` is the default and the identity real hardware and UEFI expect (Intel 82Q35 MCH, 8086:29c0).
+/// `I440fx` (8086:1237) exists because MEASURED it is the only identity SeaBIOS 1.17 in this image
+/// will boot from: presenting 8086:29c0 makes the firmware wedge before it writes a single byte of
+/// serial console. It must therefore be requested EXPLICITLY — a config that says nothing gets q35,
+/// so nobody silently inherits the legacy personality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Chipset {
+    /// Intel 82Q35 MCH (8086:29c0). The default.
+    #[default]
+    Q35,
+    /// Intel 440FX (8086:1237) — legacy-BIOS personality; opt in with `chipset = "i440fx"`.
+    I440fx,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Firmware {
     pub code: String,
@@ -123,6 +140,9 @@ pub enum Irqchip {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineConfig {
     pub machine: MachineKind,
+    /// PCI host bridge identity. Default q35; `chipset = "i440fx"` opts into the 440FX personality.
+    #[serde(default)]
+    pub chipset: Chipset,
     #[serde(default = "default_memory")]
     pub memory_mib: u32,
     #[serde(default = "default_vcpus")]
@@ -317,6 +337,33 @@ impl MachineConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chipset_defaults_to_q35_and_i440fx_is_explicit() {
+        // q35 must be what a config that says nothing gets: the legacy 440FX personality exists only
+        // because SeaBIOS 1.17 in this image refuses to boot from 8086:29c0, and nobody should inherit
+        // that by accident.
+        let base = r#"
+machine = "pc"
+memory_mib = 1024
+vcpus = 1
+work_dir = "/tmp"
+[firmware]
+code = "/bios.bin"
+kind = "bios"
+[[disks]]
+path = "/d.img"
+"#;
+        let c = MachineConfig::from_toml(base).unwrap();
+        assert_eq!(c.chipset, Chipset::Q35, "absent chipset must be q35");
+
+        let explicit = base.replace("machine = \"pc\"", "machine = \"pc\"\nchipset = \"i440fx\"");
+        let c = MachineConfig::from_toml(&explicit).unwrap();
+        assert_eq!(c.chipset, Chipset::I440fx, "i440fx must parse when spelled out");
+
+        let q35 = base.replace("machine = \"pc\"", "machine = \"pc\"\nchipset = \"q35\"");
+        assert_eq!(MachineConfig::from_toml(&q35).unwrap().chipset, Chipset::Q35);
+    }
+
     use super::*;
 
     #[test]
@@ -344,6 +391,8 @@ serial_log = "/tmp/c.log"
     fn microvm_needs_kernel_and_rejects_firmware() {
         let c = MachineConfig {
             machine: MachineKind::Microvm,
+            chipset: Chipset::Q35,
+            cdroms: Vec::new(),
             memory_mib: 1536,
             vcpus: 4,
             acpi: true,
@@ -391,6 +440,8 @@ serial_log = "/tmp/c.log"
     fn pc_needs_firmware_and_disk() {
         let c = MachineConfig {
             machine: MachineKind::Pc,
+            chipset: Chipset::Q35,
+            cdroms: Vec::new(),
             memory_mib: 2048,
             vcpus: 4,
             acpi: true,

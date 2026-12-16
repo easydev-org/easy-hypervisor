@@ -152,7 +152,30 @@ impl MicroVm {
         let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
         // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
         // first slot reads all-ones).
-        br.add(0, 0, 0, Box::new(pci::HostBridge::new()));
+        // HOST BRIDGE IDENTITY: `config.chipset`, defaulting to q35 (8086:29c0).
+        //
+        // `chipset = "i440fx"` selects the legacy 440FX personality (8086:1237). It has to be asked for
+        // explicitly because of a MEASURED firmware fact: SeaBIOS 1.17 in this image boots from 8086:1237
+        // but wedges on 8086:29c0 before it writes a single serial byte, then triple-faults — even now
+        // that the ICH9 LPC models everything that firmware's q35 init touches (ELCR1/ELCR2 at I/O
+        // 0x4D0/0x4D1, the RCBA at config 0xF0, the PIRQ router). Same binary, same config, one variable:
+        //
+        //   0x1237 -> Haiku First Boot 145/145, 786,144-px desktop
+        //   0x29c0 -> 0 serial bytes, triple fault
+        //
+        // SeaBIOS's `make_bios_writable` takes a dedicated Q35_MCH branch (PAM0 at 0x90 instead of
+        // i440fx's 0x59) which this memory map does not satisfy. qemu only exercises that branch with a
+        // real q35 chipset behind it. So q35 stays the default identity, and a legacy-BIOS guest that
+        // needs the 440FX route says so in its config.
+        br.add(
+            0,
+            0,
+            0,
+            Box::new(match config.chipset {
+                easy_hypervisor_config::Chipset::I440fx => pci::HostBridge::with_i440fx(),
+                easy_hypervisor_config::Chipset::Q35 => pci::HostBridge::new(),
+            }),
+        );
         // ICH9 LPC bridge at 0:1f.0: OVMF finds the ACPI PM base here (PMBASE/ACPI_CTRL registers).
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         // NOTE: the host bridge above is q35 (8086:29c0) for BOTH firmware paths. It used to be
