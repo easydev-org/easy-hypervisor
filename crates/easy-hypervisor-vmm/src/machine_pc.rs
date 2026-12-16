@@ -271,13 +271,19 @@ impl MicroVm {
         // EASY_HYPERVISOR_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
         if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() {
             if matches!(std::env::var("EASY_HYPERVISOR_NIC").as_deref(), Ok("e1000") | Ok("e1000e")) {
-                // Intel 82574L "e1000e" (PCIe + MSI-X): used for guests whose virtio-net driver
-                // rejects our device (Solaris 11.4's vtionet does not attach virtio-net). e1000e is
-                // MSI-X-only (no INTx) and qemu shows it connects Solaris reliably (3/3) whereas the
-                // pure-INTx 82540EM path flaked. EASY_HYPERVISOR_NIC=e1000 selects it.
-                let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
+                // EASY_HYPERVISOR_NIC=e1000e -> 82574L (PCIe+MSI-X); =e1000 -> 82540EM (classic PCI,
+                // level INTx) which is exactly what qemu's -device e1000 exposes and the model Haiku's
+                // ipro1000 supports most maturely. Selecting 82540EM for "e1000" matches qemu's Haiku
+                // bring-up (device 8086:100e) instead of the 82574L path that needs an unwritten flash BAR.
+                let use_e1000e = matches!(std::env::var("EASY_HYPERVISOR_NIC").as_deref(), Ok("e1000e"));
+                let mut n = if use_e1000e {
+                    tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
+                    crate::e1000::E1000::new_e1000e(PCI_NET_GSI)
+                } else {
+                    tracing::info!("NIC: e1000 (82540EM, PCI, level INTx)");
+                    crate::e1000::E1000::new(PCI_NET_GSI)
+                };
                 n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
                 let nd: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
                 br.add(0, nd, 0, Box::new(n));
             } else {
