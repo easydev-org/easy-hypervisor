@@ -197,6 +197,32 @@ pub(crate) fn apply_cpu_model_n(
                     e.edx = 0;
                 } else {
                     e.eax &= 0x0000_3fff; // keep type[4:0], level[7:5], self-init[8], fully-assoc[9], 0x3fff reserved bits 13:10; zero 31:14
+                    // EASY_HYPERVISOR_CPU_CACHE_QEMU: report the caches exactly as qemu's
+                    // `-cpu Skylake-Client-v4` does, instead of the host's own descriptors.
+                    //
+                    // MEASURED (ReactOS bootcd-dbg, COM1): the host reports an L2 of ways=20 x
+                    // line=64 x sets=1024 = 1,310,720 bytes with associativity 20, where qemu
+                    // reports 4,194,304 bytes with associativity 16. Both are architecturally legal
+                    // CPUID (leaf 4) descriptions, but ReactOS stops on an ASSERT right after it
+                    // prints those numbers when it sees ours, while qemu continues and boots. This
+                    // switch lets the descriptor set be tested as the cause without touching the
+                    // identity/feature leaves (which every other guest depends on).
+                    if std::env::var_os("EASY_HYPERVISOR_CPU_CACHE_QEMU").is_some() {
+                        // qemu Skylake-Client-v4 cache descriptors, indexed by leaf-4 subleaf.
+                        // (eax, ebx, ecx) are the documented values for L1D/L1I/L2/L3.
+                        let lvl = (e.eax >> 5) & 0x7;
+                        let typ = e.eax & 0x1f;
+                        let (eax, ebx, ecx) = match (lvl, typ) {
+                            (1, 1) => (0x0000_0121, 0x00c0_003f, 0x0000_003f), // L1D 32K 8-way 64B
+                            (1, 2) => (0x0000_0122, 0x00c0_003f, 0x0000_003f), // L1I
+                            (2, 3) => (0x0000_0143, 0x01c0_003f, 0x0000_0fff), // L2 4M 16-way
+                            (3, 3) => (0x0000_0163, 0x00c0_0fff, 0x0000_3fff), // L3
+                            _ => (e.eax, e.ebx, e.ecx),
+                        };
+                        e.eax = eax;
+                        e.ebx = ebx;
+                        e.ecx = ecx;
+                    }
                 }
             }
             0x15 => {
