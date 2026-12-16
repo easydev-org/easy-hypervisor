@@ -38,6 +38,43 @@ fn virt_to_phys(mem: &vm_memory::GuestMemoryMmap, cr3: u64, va: u64) -> Option<u
     Some((pte & 0x000f_ffff_ffff_f000) | (va & 0xfff))
 }
 
+/// Resolve a virtual address through classic i386 two-level paging (32-bit, non-PAE).
+///
+/// `virt_to_phys` above walks 4-level x86_64 tables, so it can never resolve an i386 kernel or loader.
+/// MEASURED with ReactOS: RIP samples at `0x8049_4ed2`, `0x8058_36xx` and `0x8092_f9xx` with a valid
+/// `CR3=0x331e000` all reported NOT-MAPPED through the 4-level walk, which is why several earlier
+/// rounds concluded the addresses were "stale" and could not disassemble them. With this walk they
+/// resolve to physical `0x49_4ed2`, `0x58_36xx`, `0x92_f9xx` (identity mapped) and the code at each is
+/// real kernel/loader code. Any i386 guest needs this to be debuggable at all.
+fn virt_to_phys32(mem: &vm_memory::GuestMemoryMmap, cr3: u64, va: u64) -> Option<u64> {
+    if va > 0xffff_ffff {
+        return None;
+    }
+    let cr3_base = cr3 & 0x000f_ffff_ffff_f000;
+    // Page directory entry: covers a 4 MiB region.
+    let pde = read4u32(mem, cr3_base + (((va >> 22) & 0x3ff) * 4))?;
+    if pde & 1 == 0 {
+        return None;
+    }
+    if pde & 0x80 != 0 {
+        // 4 MiB page (PSE).
+        return Some(u64::from((pde & 0xffc0_0000) | ((va as u32) & 0x003f_ffff)));
+    }
+    let pt = u64::from(pde & 0xffff_f000);
+    let pte = read4u32(mem, pt + (((va >> 12) & 0x3ff) * 4))?;
+    if pte & 1 == 0 {
+        return None;
+    }
+    Some(u64::from((pte & 0xffff_f000) | ((va as u32) & 0xfff)))
+}
+
+/// Read 4 bytes of guest physical memory (best-effort; None on error).
+fn read4u32(mem: &vm_memory::GuestMemoryMmap, addr: u64) -> Option<u32> {
+    let mut b = [0u8; 4];
+    mem.read_slice(&mut b, vm_memory::GuestAddress(addr)).ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
 fn read8(mem: &vm_memory::GuestMemoryMmap, addr: u64) -> Option<u64> {
     let mut b = [0u8; 8];
     mem.read_slice(&mut b, vm_memory::GuestAddress(addr)).ok()?;
@@ -818,7 +855,26 @@ impl MicroVm {
                         let cr3 = v.vcpu_fd().get_sregs().map(|s| s.cr3).unwrap_or(0);
                         crate::control::SAMPLE_RIP.store(r.rip, std::sync::atomic::Ordering::Relaxed);
                         crate::control::SAMPLE_CR3.store(cr3, std::sync::atomic::Ordering::Relaxed);
-                        eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}", r.rip, r.rsp, cr3, r.rflags);
+                        // Resolve RIP to a physical address inline, trying 4-level x86_64 paging and then
+                        // i386 two-level paging. Reported in the sample so a spin can be disassembled
+                        // straight from the log, without a second reproduction run. With CR3=0 the CPU
+                        // is unpaged, so the RIP is already physical.
+                        let phys = if cr3 == 0 {
+                            Some(r.rip)
+                        } else {
+                            virt_to_phys(&self.memory, cr3, r.rip)
+                                .or_else(|| virt_to_phys32(&self.memory, cr3, r.rip))
+                        };
+                        match phys {
+                            Some(pa) => eprintln!(
+                                "RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x} phys={:#x}",
+                                r.rip, r.rsp, cr3, r.rflags, pa
+                            ),
+                            None => eprintln!(
+                                "RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x} phys=-",
+                                r.rip, r.rsp, cr3, r.rflags
+                            ),
+                        }
                     }
                 }
                 let _ = bsp_yield.take(); // cooperative yield (async loop already yields via yield_now)
