@@ -30,11 +30,13 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4]) -> [u32; 4] {
     let [mut a, mut b, mut c, mut d] = host;
 
     if leaf == 1 {
-        // Hypervisor-present bit (ECX[31]): clear. We do not provide a faithful hypervisor paravirt
-        // ABI (kvmclock), so we must NOT advertise one — a guest that trusted it would use a clock we
-        // don't fully implement. Guests fall back to the real, invariant host TSC (advertised below),
-        // which is what we actually emulate. Hardware-only: no OS is consulted, none is assumed.
-        c &= !(1 << 31);
+        // Hypervisor-present bit (ECX[31]): KEEP SET. On the flat base-linux KVM path KVM IS the
+        // hypervisor and provides faithful paravirt (kvmclock via 0x40000001, and the LAPIC/TSC timing
+        // leaf 0x40000010). A guest (NetBSD/FreeBSD/Linux) only probes 0x40000000..0x40000010 when this
+        // bit is set; clearing it hid the timing leaf -> BSD fell back to LAPIC-timer *calibration*,
+        // which fails here, so no clockevent/tick was installed. (ehyp-kvm ORs this bit for the same
+        // reason.) Keep KVM's native value. -- was: c &= !(1 << 31);
+        c |= 1 << 31;
         c &= !(1 << 5);  // VMX: we run nested; exposing it makes a guest VMXON #GP/#UD. Clear it.
         c &= !(1 << 6);  // SMX
         c &= !(1 << 21); // x2APIC: not modelled
@@ -139,25 +141,14 @@ pub fn cpuid(leaf: u32, sub: u32, host: [u32; 4]) -> [u32; 4] {
         c &= !(1 << 3); // INVLPGB
         c &= !(1 << 4); // RDPRU
     }
-    if leaf == 0x4000_0000 {
-        // No hypervisor paravirt vendor: report "no such leaf" (max leaf 0) so a guest that probes
-        // 0x40000000 sees nothing to use and stays on the hardware TSC path.
-        a = 0;
-        b = 0;
-        c = 0;
-        d = 0;
-    }
-    if leaf == 0x4000_0010 {
-        a = 0;
-        b = 0;
-        c = 0;
-        d = 0;
-    }
-    if leaf == 0x4000_0001 {
-        a = 0;
-        b = 0;
-        c = 0;
-        d = 0;
+    // Hypervisor leaves (0x40000000 signature / 0x40000001 features / 0x40000010 timing): PASS
+    // THROUGH KVM's values. On the flat base-linux KVM path KVM is the hypervisor and these carry
+    // kvmclock (0x40000001) and the LAPIC/TSC frequency (0x40000010) that lets NetBSD/FreeBSD skip
+    // LAPIC-timer calibration and use KVM's in-kernel timer directly (their boot prints "got lapic
+    // frequency from vmware compatible cpuid"). Zeroing them (the old microkernel-path behaviour)
+    // left BSD with no working clockevent.  (No-op block retained for clarity.)
+    if leaf == 0x4000_0016 || leaf == 0x4000_0017 {
+        // let KVM's extended KVM-leaf values through unchanged too
     }
     if leaf == 0x4000_0002 || leaf == 0x4000_0003 {
         a = 0;

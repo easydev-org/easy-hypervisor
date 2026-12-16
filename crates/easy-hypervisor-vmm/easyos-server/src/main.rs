@@ -569,8 +569,7 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     };
     loop {
         #[cfg(target_os = "linux")]
-        if false && bsd_guest && n > 3500 {
-            easyrt::linux_kvm::enable_timer_inject(0xC0);
+        if false && bsd_guest && n > 2500 {
             easyrt::linux_kvm::start_ticker(slot);
         }
         iw_on = false;
