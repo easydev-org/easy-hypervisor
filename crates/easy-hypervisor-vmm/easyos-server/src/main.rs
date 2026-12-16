@@ -98,7 +98,7 @@ fn flat_mmio(gpa: u64, len: u8, is_write: bool, val: u64) -> u64 {
                 let sel = IOAPIC2_SEL; // register index 0..0x2f
                 // IOAPIC indirect regs: 0x00=ID, 0x01=VER, 0x02=ARB, 0x10..0x2f = RTE[0..15] lo/hi pairs.
                 if sel == 0x00 { return iowin_read(is_write, val, 0x03) as u64; } // APIC id = 3 (ioapic2id)
-                if sel == 0x01 { let v: u32 = 0x0017_0011; return iowin_read(is_write, val, v) as u64; } // VER: 0x11, max redir 0x17 (=24 pins)
+                if sel == 0x01 { let v: u32 = 0x0017_0020; return iowin_read(is_write, val, v) as u64; } // VER: version 0x20, max redir 0x17 (=24 pins) -- match ehyp dmesg
                 if sel >= 0x10 && sel < 0x10 + 48 {
                     let rr = ((sel - 0x10) / 2) as usize; // RTE index (0..23)
                     let hi = (sel & 1) == 1;
@@ -898,9 +898,30 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         if n % 1000 == 0 { easyrt::log(0xDC00u64 | ((raw & 0xffff) << 16)); }
         let r16 = raw & 0xffff;
         if raw == 0xFFFE {
-            // KVM_RUN was interrupted (SIGALRM) while the vCPU was idle/parked. This is our flat-KVM
-            // equivalent of ehyp's VMX preemption-timer exit: it returns control to the run loop so we
-            // can service virtio/uart/timer. Just re-enter; the loop-top HLT/idle checks do the work.
+            // KVM_RUN was interrupted (SIGALRM) while the vCPU was idle/parked. Flat-KVM equivalent of
+            // ehyp's preemption-timer exit: returns control to the run loop so it can service devices.
+            // CRITICAL: with SIGALRM armed the vCPU returns 0xFFFE, NOT HLT(12), so the HLT branch's
+            // virtio-completion delivery never runs -> a task waiting on disk I/O (NetBSD rc's $(ls))
+            // sleeps in biowait/idle_loop forever. Service virtio here exactly like the HLT branch.
+            #[cfg(target_os = "linux")]
+            {
+                if unsafe { (*blk).irq_pending() } {
+                    let vec = (unsafe { IOAPIC2_RTE[0] } & 0xff) as u64;
+                    if vec >= 0x20 && vec < 0xff {
+                        let _ = easyrt::linux_kvm::signal_msi(slot, vec as u8);
+                    }
+                }
+                // UART THRE: drain buffered console TX/echo while idle too.
+                const UART_VEC_SCRATCH: u64 = 0x0FE0_7E08;
+                let uv = unsafe { core::ptr::read_volatile((region_va + UART_VEC_SCRATCH) as *const u32) } as u64;
+                if uv >= 0x20 && uv < 0xff {
+                    let nowt = read_tsc();
+                    if nowt.wrapping_sub(uart_last_tick) >= HOST_TSC_HZ / 200 {
+                        uart_last_tick = nowt;
+                        let _ = easyrt::linux_kvm::signal_msi(slot, uv as u8);
+                    }
+                }
+            }
             n += 1;
             if n >= 400_000_000 { break; }
             continue;
