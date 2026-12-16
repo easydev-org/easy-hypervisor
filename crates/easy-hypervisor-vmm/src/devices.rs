@@ -72,6 +72,10 @@ pub struct Devices {
     /// for its timer (Haiku's kernel idles in `hlt`) is only woken by an irqfd write, not by
     /// KVM_IRQ_LINE, so advance_pit must raise IRQ0 through this fd in kernel-irqchip mode.
     pub(crate) pit_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    /// COM1 serial IRQ (GSI4) irqfd. KVM_IRQ_LINE cannot wake a HLT-parked vCPU, and Hurd's console/
+    /// syslogd block waiting on the serial IRQ while idle -> we must wake via an irqfd edge, exactly
+    /// like the PIT (GSI2). Without this, Hurd's console server RPCs time out at runlevel 2.
+    pub(crate) serial_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// Per-GSI KVM_IRQFD eventfds for PCI devices whose INTx is routed onto a GSI < 24 (in-kernel
     /// IOAPIC0). Keyed by GSI. MEASURED: KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on HLT,
     /// but a KVM_IRQFD write does. Every PCI device that can assert an interrupt while the guest is
@@ -285,6 +289,8 @@ impl Devices {
             self.pci_irqfd.as_ref()
         } else if gsi == 2 {
             self.pit_irqfd.as_ref()
+        } else if gsi == 4 {
+            self.serial_irqfd.as_ref()
         } else if let Some(fd) = self.pci_irqfds.get(&gsi) {
             Some(fd)
         } else {

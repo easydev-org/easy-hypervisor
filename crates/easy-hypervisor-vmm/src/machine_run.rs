@@ -506,6 +506,13 @@ impl MicroVm {
                     if let Some(vfd) = mk(2) {
                         d.pit_irqfd = Some(vfd);
                     }
+                    // GSI4 = COM1 serial IRQ. Hurd's console/syslogd block on the serial IRQ while the
+                    // vCPU idles; KVM_IRQ_LINE cannot wake a HLT-parked vCPU, so register an irqfd so
+                    // the UART's TX-ready/RX IRQ actually wakes the idle guest (fixes Hurd's
+                    // "console: Connection timed out" at runlevel 2).
+                    if let Some(vfd) = mk(4) {
+                        d.serial_irqfd = Some(vfd);
+                    }
                 }
                 // Register a KVM_IRQFD for EVERY PCI device's INTx GSI below 24 (in-kernel IOAPIC0).
                 // KVM_IRQ_LINE cannot wake a vCPU parked in HLT; only an irqfd write does. The AHCI
