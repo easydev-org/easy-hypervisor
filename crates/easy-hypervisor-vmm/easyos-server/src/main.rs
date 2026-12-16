@@ -576,6 +576,8 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
             easyrt::linux_kvm::setup_msi_routing(slot);
             easyrt::linux_kvm::start_ticker(slot);
         }
+        if bsd_guest && n > 4500 && n % 64 == 0 { easyrt::linux_kvm::refresh_tick_vec(slot);
+        }
         iw_on = false;
         // --- LAPIC timer + long-mode handling (PVH), before each entry ---
         {
