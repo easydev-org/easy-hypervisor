@@ -97,8 +97,8 @@ fn flat_mmio(gpa: u64, len: u8, is_write: bool, val: u64) -> u64 {
             } else if reg >= 0x10 && reg < 0x14 { // IOWIN (indirect data)
                 let sel = IOAPIC2_SEL; // register index 0..0x2f
                 // IOAPIC indirect regs: 0x00=ID, 0x01=VER, 0x02=ARB, 0x10..0x2f = RTE[0..15] lo/hi pairs.
-                if sel == 0x00 { return iowin_read(is_write, val, 0x02) as u64; } // APIC id = 2
-                if sel == 0x01 { let v: u32 = 0x0100_0017; return iowin_read(is_write, val, v) as u64; } // VER 0x17, 24 pins
+                if sel == 0x00 { return iowin_read(is_write, val, 0x03) as u64; } // APIC id = 3 (ioapic2id)
+                if sel == 0x01 { let v: u32 = 0x0017_0011; return iowin_read(is_write, val, v) as u64; } // VER: 0x11, max redir 0x17 (=24 pins)
                 if sel >= 0x10 && sel < 0x10 + 48 {
                     let rr = ((sel - 0x10) / 2) as usize; // RTE index (0..23)
                     let hi = (sel & 1) == 1;
