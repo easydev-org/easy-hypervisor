@@ -450,7 +450,7 @@ fn update_kvmclock(region_va: u64, gpa: u64) {
 
 fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
        disk_va: u64, disk_len: u64, virt_base: u64, blk: *mut VirtioBlkMmio,
-       net: *mut VirtioNetCore<LoopbackBackend>) {
+       net: *mut VirtioNetCore<LoopbackBackend>, bsd_guest: bool) {
     let slot = vcpu.slot();
     let mut tsc: u64 = 0;
     let mut n: u64 = 0;
@@ -510,6 +510,8 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         // must be reset at the top of each iteration (before the enable block) or we stop re-arming it
         // and an idle (sti;hlt) guest never receives another tick. reason-7 sets it back to false after
         // consuming the pending interrupt; other exits fall through here with it cleared.
+        #[cfg(target_os = "linux")]
+        { if bsd_guest && n > 1500 { easyrt::linux_kvm::start_ticker(slot); } }
         iw_on = false;
         // --- LAPIC timer + long-mode handling (PVH), before each entry ---
         {
@@ -1760,7 +1762,7 @@ fn main() -> ! {
         RX_BUF[..n].copy_from_slice(&script[..n]);
         RX_LEN = n; RX_IDX = 0;
     }
-    run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr, net_ptr);
+    run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr, net_ptr, pvh_mode);
 
     easyrt::console_write(b"[easyemu] guest loop ended\n");
     easyrt::log(LOG_OK);
