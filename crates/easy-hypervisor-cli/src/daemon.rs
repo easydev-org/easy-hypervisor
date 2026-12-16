@@ -611,6 +611,11 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                     // KVM_RUN and only wakes on an eventfd/SIGUSR1 kick. The VNC input thread does this;
                     // the HTTP `key` path must too, or the keystroke sits in the queue forever.
                     easy_hypervisor_vmm::notify_wake();
+                    // Arm the i8042 trace so the next controller polls are recorded. Without this the
+                    // trace budget is consumed by boot-time polls and the post-injection window is
+                    // never observed (MEASURED: 300 entries all spent during startup).
+                    easy_hypervisor_vmm::control::PS2_INJECT_ARMED
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     ok("")
                 }
                 None => err("unknown key"),

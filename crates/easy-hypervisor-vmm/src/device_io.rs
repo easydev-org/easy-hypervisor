@@ -561,6 +561,20 @@ impl Devices {
                         *b = v;
                     }
                 } else if addr == i8042::STATUS {
+                    // EHYP_TRACE_I8042: record PS/2 controller polls ONLY after a keystroke has been
+                    // injected. ReactOS's kernel debugger (kdps2kbd.c KdbpTryGetCharKeyboard) reads
+                    // its commands from 0x64/0x60, never from COM1, so this is the only channel that
+                    // can drive `kdb:>`. Gating on PS2_INJECT_ARMED matters: a fixed budget is spent
+                    // by boot-time polls before any prompt exists.
+                    if std::env::var_os("EHYP_TRACE_I8042").is_some()
+                        && crate::control::PS2_INJECT_ARMED.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 600 {
+                            eprintln!("I8042_STATUS_RD obf={}", self.i8042.has_output());
+                        }
+                    }
                     // i8042 status: OBF (bit0) reflects whether a response byte is queued; IBF (bit1)
                     // is always clear. See crate::i8042 for why a constant byte cannot satisfy both
                     // the kernel DELAY poll and the atkbdc/atkbd command protocol.
@@ -569,6 +583,15 @@ impl Devices {
                         *b = v;
                     }
                 } else if addr == i8042::DATA {
+                    if std::env::var_os("EHYP_TRACE_I8042").is_some()
+                        && crate::control::PS2_INJECT_ARMED.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 200 {
+                            eprintln!("I8042_DATA_RD queued={}", self.i8042.has_output());
+                        }
+                    }
                     let v = self.i8042.read_data();
                     for b in data.iter_mut() {
                         *b = v;
