@@ -454,6 +454,13 @@ impl MicroVm {
             // When publishing the RSDP into FSEG for GNU Mach, build the fw_cfg blob with the SAME
             // absolute base (0x7F000000) as the RAM tables, so the copied RSDP's XSDT points at real
             // tables. Default path (Redox) keeps build_with_pci's original base.
+            // Hurd/GNU-Mach ACPI: place the tables in the e820-RESERVED flash window (0xFFC10000),
+            // which Mach does NOT hand out as RAM (so the userspace acpi translator can still read the
+            // RSDT later) and which is far from GRUB's scratch (so the multiboot load still works).
+            // MEASURED (dumpram): tables at 0x7F000000 get wiped by Mach's allocator before userspace
+            // runs; moving them to top-of-RAM / 768 MiB / F-segment broke GRUB. This reserved window is
+            // the only location that is both GRUB-safe and Mach-reserved.
+            const HURD_ACPI_TABLES: u64 = 0xFFC1_0000;
             let complete = if fseg_rsdp_pre {
                 acpi::build_with_pci_at(
                     config.vcpus,
@@ -463,7 +470,7 @@ impl MicroVm {
                     Some(0x608),
                     &pci_irqs[..],
                     config.tpm,
-                    0x7F00_0000,
+                    HURD_ACPI_TABLES,
                 )
             } else {
                 acpi::build_with_pci(
@@ -483,9 +490,39 @@ impl MicroVm {
             // RSDP). That is what lets Hurd get past acpi_apic_init (-3 -> OK). Kept opt-in so the
             // default single-blob path Redox depends on is unchanged.
             let fseg_rsdp = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
-            fwc.add_file("etc/acpi/tables", complete.tables);
-            fwc.add_file("etc/acpi/rsdp", complete.rsdp);
+            fwc.add_file("etc/acpi/tables", complete.tables.clone());
+            fwc.add_file("etc/acpi/rsdp", complete.rsdp.clone());
             if fseg_rsdp {
+                // Back the reserved flash window with our own guest memory and write the tables there,
+                // so the RSDP (which points its RSDT at HURD_ACPI_TABLES) resolves to real, surviving
+                // tables that Mach will not recycle.
+                let flash_mem: Arc<GuestMemoryMmap> = Arc::new(
+                    GuestMemoryMmap::from_ranges(&[(
+                        GuestAddress(HURD_ACPI_TABLES),
+                        0x1_0000usize,
+                    )])
+                    .map_err(|e| VmmError::Memory(e.to_string()))?,
+                );
+                flash_mem
+                    .write_slice(&complete.tables, GuestAddress(HURD_ACPI_TABLES))
+                    .map_err(|e| VmmError::Memory(e.to_string()))?;
+                let flash_region = kvm_bindings::kvm_userspace_memory_region {
+                    slot: 31,
+                    guest_phys_addr: HURD_ACPI_TABLES,
+                    memory_size: 0x1_0000,
+                    userspace_addr: flash_mem
+                        .get_host_address(GuestAddress(HURD_ACPI_TABLES))
+                        .unwrap() as u64,
+                    flags: 0,
+                };
+                // SAFETY: flash_mem is owned here and outlives the VM; KVM reads the descriptor now.
+                unsafe {
+                    vm.set_user_memory_region(flash_region)
+                        .map_err(|e| VmmError::Kvm(e.to_string()))?
+                };
+                tracing::info!(base = format!("{:#x}", HURD_ACPI_TABLES), "Hurd ACPI tables mapped in reserved flash window");
+                // Leak the Arc so the guest memory outlives the function (KVM only keeps the descriptor).
+                std::mem::forget(flash_mem);
                 fwc.add_file("etc/table-loader", acpi::build_rsdp_fseg_loader());
             }
         } else if !fw.is_bios() {
