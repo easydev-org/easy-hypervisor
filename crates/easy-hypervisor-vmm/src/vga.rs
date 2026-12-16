@@ -37,8 +37,14 @@ const DISPI_BANK: u16 = 0x5;
 // 8-bit-DAC bit and 0x02 is unused. We emulate for vgabios, so match SeaBIOS.
 const DISPI_GETCAPS: u16 = 0x02;
 // VBE_DISPI_MAX_* values QEMU/bochs report for the stdvga (hw/display + bochs vgabios vbe.h).
-const DISPI_MAX_XRES: u16 = 2560;
-const DISPI_MAX_YRES: u16 = 1600;
+// Bochs/QEMU's own limits (include/hw/display/bochs-vbe.h). They are NOT cosmetic: vgabios reads
+// these through the VBE_DISPI_GETCAPS probe and uses them to validate and scale its mode table.
+// MEASURED: with the old 2560x1600 limits, Sculpt OS's request for VBE mode 0x142 (1024x768x16) made
+// vgabios program XRES/YRES = 0x280/0x1e0 (640x480), while the identical vgabios binary under qemu —
+// whose probe answers 16000x12000 — programmed 0x400/0x300 (1024x768) for the same mode. Fixing the
+// maxima to qemu's values made the mode table resolve the way the guest expects.
+const DISPI_MAX_XRES: u16 = 16000;
+const DISPI_MAX_YRES: u16 = 12000;
 const DISPI_MAX_BPP: u16 = 32;
 // Per SeaBIOS vgasrc/bochsvga.h: 0x6 = VIRT_WIDTH, 0x7 = VIRT_HEIGHT, 0xA = VIDEO_MEMORY_64K.
 // We previously mislabelled 0xA as "LFB width" and left 0x6/0x7 unimplemented (read 0), so vgabios
@@ -167,26 +173,37 @@ pub struct Vga {
 
 impl Vga {
     pub fn new() -> Self {
+        Vga::with_size(640, 480)
+    }
+
+    /// Build the stdvga with an initial mode of `w` x `h` (bpp 32). qemu's `-device VGA,xres=..,yres=..`
+    /// does exactly this: it seeds `vbe_regs[XRES/YRES]`, and vgabios can observe that seed. MEASURED
+    /// (Sculpt OS, VBE mode 0x142): with a 640x480 seed vgabios programmed XRES/YRES = 0x280/0x1e0,
+    /// while qemu (which seeds from its xres/yres options) programmed 0x400/0x300 for the same mode,
+    /// same vgabios binary, same 16 MiB aperture. The machine therefore passes the display's requested
+    /// size in here instead of hardcoding 640x480.
+    pub fn with_size(w: u32, h: u32) -> Self {
+        let (w, h) = (w.max(640), h.max(480));
         let mut dispi = [0u16; 0x10];
         dispi[DISPI_ID as usize] = BOCHS_ID;
-        dispi[DISPI_XRES as usize] = 640;
-        dispi[DISPI_YRES as usize] = 480;
+        dispi[DISPI_XRES as usize] = w as u16;
+        dispi[DISPI_YRES as usize] = h as u16;
         dispi[DISPI_BPP as usize] = 32;
         dispi[DISPI_ENABLE as usize] = 0;
-        dispi[DISPI_VIRT_WIDTH as usize] = 640;
-        dispi[DISPI_VIRT_HEIGHT as usize] = 480;
+        dispi[DISPI_VIRT_WIDTH as usize] = w as u16;
+        dispi[DISPI_VIRT_HEIGHT as usize] = h as u16;
         dispi[DISPI_VIDEO_MEMORY_64K as usize] = (LFB_SIZE / (64 * 1024)) as u16; // 8 MiB -> 128
         let vga = Vga {            fb: std::sync::Arc::new(std::sync::Mutex::new(crate::virtio_gpu::Framebuffer {
-                pixels: vec![0u8; 640 * 480 * 4],
-                width: 640,
-                height: 480,
+                pixels: vec![0u8; (w as usize) * (h as usize) * 4],
+                width: w,
+                height: h,
                 generation: 0,
             })),
             dispi_index: 0,
             dispi,
             lfb: std::sync::Arc::new(std::sync::Mutex::new(AlignedLfb::new(LFB_SIZE))),
-            width: 640,
-            height: 480,
+            width: w,
+            height: h,
             bpp: 32,
             crtc_index: 0,
             crtc: [0u8; 0x19],
@@ -203,7 +220,7 @@ impl Vga {
             dac: [[0u8; 3]; 256],
             misc_out: 0,
             retrace_toggle: false,
-            sync_mode: std::sync::Arc::new(std::sync::Mutex::new((640, 480, 32))),
+            sync_mode: std::sync::Arc::new(std::sync::Mutex::new((w, h, 32))),
         };
 
         // Periodic screenshot sync: the LFB is now KVM RAM (guest writes it with no exits), so nothing

@@ -269,7 +269,12 @@ impl MicroVm {
             if std::env::var_os("EASY_HYPERVISOR_VGA").is_some() {
                 // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
                 // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
-                let vga = crate::vga::Vga::new();
+                let (vw, vh) = config
+                    .display
+                    .as_ref()
+                    .map(|d| (d.width, d.height))
+                    .unwrap_or((640, 480));
+                let vga = crate::vga::Vga::with_size(vw, vh);
                 pc_display_fb = Some(vga.fb());
                 // Map the LFB (BAR0 @ 0xFE000000) directly into the guest's KVM address space so
                 // pixel writes are plain memory stores (zero exits). Without this every pixel drew an
@@ -790,7 +795,12 @@ impl MicroVm {
             if std::env::var_os("EASY_HYPERVISOR_VGA").is_some() {
                 // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
                 // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
-                let vga = crate::vga::Vga::new();
+                let (vw, vh) = config
+                    .display
+                    .as_ref()
+                    .map(|d| (d.width, d.height))
+                    .unwrap_or((640, 480));
+                let vga = crate::vga::Vga::with_size(vw, vh);
                 pc_display_fb = Some(vga.fb());
                 {
                     let (lfb_ptr, lfb_len) = vga.lfb_region();
