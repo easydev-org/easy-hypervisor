@@ -1784,6 +1784,8 @@ fn main() -> ! {
         let n = script.len().min(RX_BUF.len());
         RX_BUF[..n].copy_from_slice(&script[..n]);
         RX_LEN = n; RX_IDX = 0;
+        // Flat KVM: feed the same script to the flat UART RBR so the guest console actually receives it.
+        if !script.is_empty() { easyrt::linux_kvm::uart_rx_load(script); }
     }
     run(&mut vcpu2, rva, rpa, region_len, disk_va, disk_len, virt_base, blk_ptr, net_ptr, pvh_mode);
 
