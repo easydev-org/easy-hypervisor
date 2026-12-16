@@ -569,6 +569,8 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
     };
     loop {
         iw_on = false;
+        #[cfg(target_os = "linux")]
+        if bsd_guest && n > 1500 { let _ = easyrt::linux_kvm::irq_line(slot, 2, 1); }
         // --- LAPIC timer + long-mode handling (PVH), before each entry ---
         {
             let sys = vcpu.sys_mut();
