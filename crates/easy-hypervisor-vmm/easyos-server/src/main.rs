@@ -1194,9 +1194,27 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     uart_pending = true;
                 }
                 if unsafe { (*blk).irq_pending() } {
+                    // FLAT: the guest programs the real IOAPIC2 RTE0 for GSI24 (virtio); flat_mmio stored
+                    // it in IOAPIC2_RTE[0]. The old VEC10_SCRATCH is only filled on the microkernel path,
+                    // so on flat it was always 0 -> virtio completion was never delivered while the
+                    // guest idled in HLT waiting for it (NetBSD's $(ls) disk read hangs). Use the real vec.
                     const VEC10_SCRATCH: u64 = 0x0FE0_7E00;
-                    let v = unsafe { core::ptr::read_volatile((region_va + VEC10_SCRATCH) as *const u32) } as u64;
-                    if v >= 0x20 && v < 0xff { virtio_pending = true; virtio_vec = v; }
+                    let v = if flat {
+                        (unsafe { IOAPIC2_RTE[0] } & 0xff) as u64
+                    } else {
+                        (unsafe { core::ptr::read_volatile((region_va + VEC10_SCRATCH) as *const u32) }) as u64
+                    };
+                    if v >= 0x20 && v < 0xff {
+                        if flat {
+                            // Deliver immediately via KVM_SIGNAL_MSI to the guest LAPIC (the VM ioctl works
+                            // from this thread); the 0x4016 interrupt-window path below is shadow-only on
+                            // flat KVM and does not actually inject. This is what wakes the idle guest so
+                            // its virtio read (e.g. rc $(ls)) completes.
+                            let _ = easyrt::linux_kvm::signal_msi(slot, v as u8);
+                        } else {
+                            virtio_pending = true; virtio_vec = v;
+                        }
+                    }
                 }
             }
             if !flat {
