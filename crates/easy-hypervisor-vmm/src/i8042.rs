@@ -84,8 +84,14 @@ impl I8042 {
     /// guest's BIOS/loader menus (e.g. Haiku's boot menu). Only meaningful once the guest has enabled
     /// the keyboard; we always queue it.
     pub fn push_key(&mut self, scancode: u8) {
+        // MAKE ONLY. Queueing the break code as well makes a polling consumer see the key twice:
+        // MEASURED with ReactOS's kernel debugger, whose kbdps2kbd.c KdbpTryGetCharKeyboard masks
+        // the byte with 0x7F *before* the released-check, so the break code 0xAD for 'x' (0x2D)
+        // resolves back to 'x' and echoes a second character. Typing `help` arrived as `hheellpp`
+        // and every command name was therefore invalid, which is why `cregs`/`bt` could not be run.
+        // A make-only byte is what a text consumer needs; the break only matters to a driver that
+        // tracks key state, and none of the pre-boot/loader/KDL consumers we drive do.
         self.outq.push_back(scancode); // make
-        self.outq.push_back(scancode | 0x80); // break
     }
 
     /// Write the command port (0x64).
