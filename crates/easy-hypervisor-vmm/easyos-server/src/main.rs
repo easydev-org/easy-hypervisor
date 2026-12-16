@@ -75,12 +75,46 @@ struct MmioCtx {
     region_va: u64, region_len: u64, virt_base: u64, disk_va: u64, disk_len: u64,
     blk: *mut VirtioBlkMmio, net: *mut VirtioNetCore<LoopbackBackend>,
 }
+// Userspace IOAPIC2 model (ioapic2@0xFED00000, GSI base 24). The guest (NetBSD) programs RTE24/25/26
+// here for the virtio-mmio IRQs via IOREGSEL(0x00)/IOWIN(0x10). We store the 24 redirection entries
+// and remember the vector programmed for GSI24 so a virtio completion can be delivered as an MSI.
+static mut IOAPIC2_SEL: u32 = 0;
+static mut IOAPIC2_RTE: [u64; 24] = [0; 24]; // RTE gsi24..47 (index = gsi-24)
 #[cfg(target_os = "linux")]
 static mut MMIO_CTX: Option<MmioCtx> = None;
 
 #[cfg(target_os = "linux")]
+fn iowin_read(is_write: bool, val: u64, read_val: u32) -> u32 { if is_write { val as u32 } else { read_val } }
 fn flat_mmio(gpa: u64, len: u8, is_write: bool, val: u64) -> u64 {
     let c = match unsafe { MMIO_CTX } { Some(c) => c, None => return 0 };
+    // Userspace IOAPIC2 @ 0xFED00000: indirect register file via IOREGSEL(0x00)/IOWIN(0x10).
+    if gpa >= 0xFED0_0000 && gpa < 0xFED0_1000 {
+        let reg = (gpa - 0xFED0_0000) & 0xfff;
+        unsafe {
+            if reg == 0x00 { // IOREGSEL
+                if is_write { IOAPIC2_SEL = (val as u32) & 0xff; }
+                return IOAPIC2_SEL as u64;
+            } else if reg >= 0x10 && reg < 0x14 { // IOWIN (indirect data)
+                let sel = IOAPIC2_SEL; // register index 0..0x2f
+                // IOAPIC indirect regs: 0x00=ID, 0x01=VER, 0x02=ARB, 0x10..0x2f = RTE[0..15] lo/hi pairs.
+                if sel == 0x00 { return iowin_read(is_write, val, 0x02) as u64; } // APIC id = 2
+                if sel == 0x01 { let v: u32 = 0x0100_0017; return iowin_read(is_write, val, v) as u64; } // VER 0x17, 24 pins
+                if sel >= 0x10 && sel < 0x10 + 48 {
+                    let rr = ((sel - 0x10) / 2) as usize; // RTE index (0..23)
+                    let hi = (sel & 1) == 1;
+                    if rr < 24 {
+                        if is_write {
+                            if !hi { IOAPIC2_RTE[rr] = (IOAPIC2_RTE[rr] & 0xffff_ffff_0000_0000) | (val as u32 as u64); }
+                            else { IOAPIC2_RTE[rr] = (IOAPIC2_RTE[rr] & 0xffff_ffff) | ((val as u32 as u64) << 32); }
+                        }
+                        return (if !hi { IOAPIC2_RTE[rr] & 0xffff_ffff } else { (IOAPIC2_RTE[rr] >> 32) & 0xffff_ffff }) as u64;
+                    }
+                }
+                return 0;
+            }
+        }
+        return 0;
+    }
     let off = gpa.wrapping_sub(c.virt_base);
     // virtio-mmio transports: blk at 0x000..0x200, net at 0x1000..0x1200, spare 2..7 at 0x2000+.
     if off >= 0x1200 && off < 0x2000 { return 0; } // gap
@@ -120,14 +154,20 @@ fn flat_mmio(gpa: u64, len: u8, is_write: bool, val: u64) -> u64 {
             // guest reads INTERRUPT_STATUS at off 0x60 and acks. This replaces the microkernel's
             // VMCS-0x4016 injection, which is a shadow field under flattened KVM.
             if blk.irq_pending() {
-                // Assert the level line and HOLD it; the guest acks by writing INTERRUPT_ACK (0x64),
-                // handled just below -> deassert. A level-triggered virtio IRQ dropped immediately may
-                // never be observed by the LAPIC, so we keep it high until the driver clears it.
-                let _ = easyrt::linux_kvm::irq_line(0, 11, 1);
+                // NetBSD (virtio @0xFEB00000, GSI24 via userspace IOAPIC2): deliver the vector the
+                // guest programmed into RTE24 (IOAPIC2 sel 0x10/0x11) as an MSI to the BSP LAPIC.
+                // Linux/FreeBSD (DSDT GSI11) keep the in-kernel IOAPIC GSI11 line.
+                if c.virt_base == 0xFEB0_0000 {
+                    let rte = unsafe { IOAPIC2_RTE[0] };
+                    let vec = (rte & 0xff) as u8;
+                    let masked = (rte & (1<<16)) != 0;
+                    if vec >= 0x20 && !masked { let _ = easyrt::linux_kvm::signal_msi(0, vec); }
+                } else {
+                    let _ = easyrt::linux_kvm::irq_line(0, 11, 1);
+                }
             }
-            // INTERRUPT_ACK (0x64): the driver cleared interrupt_status -> drop the level line.
             if off == 0x64 {
-                let _ = easyrt::linux_kvm::irq_line(0, 11, 0);
+                if c.virt_base != 0xFEB0_0000 { let _ = easyrt::linux_kvm::irq_line(0, 11, 0); }
             }
             0
         } else {
@@ -528,88 +568,13 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         ((hi as u64) << 32) | lo as u64
     };
     loop {
-        // Flat base-linux KVM: once past the boot loader phase, start a host timer thread that pulses
-        // the timer GSI (~1 kHz) through its irqfd so a guest that idles in HLT (NetBSD/FreeBSD never
-        // arm the in-kernel LAPIC timer under this backend) still receives periodic timer interrupts.
-        // VMX auto-clears the interrupt-window-exiting control on every VM-exit, so our cached flag
-        // must be reset at the top of each iteration (before the enable block) or we stop re-arming it
-        // and an idle (sti;hlt) guest never receives another tick. reason-7 sets it back to false after
-        // consuming the pending interrupt; other exits fall through here with it cleared.
-        #[cfg(target_os = "linux")]
-        {
-            // Advance the userspace i8254 by wall time and deliver any IRQ0 as a LAPIC MSI. This is the
-            // timer source for a tickless BSD guest that attached the i8254 (attimer) but whose in-kernel
-            // LAPIC timer is not armed.
-            unsafe {
-                let now_tsc = read_tsc();
-                let pp = PITPIC.get_or_insert_with(easy_hypervisor_vmm::pit_pic::PitPic::new);
-                let now_ns = (now_tsc as u128 * 1_000_000_000u128 / HOST_TSC_HZ as u128) as u64;
-                if PIT_LAST_NS != 0 && now_ns > PIT_LAST_NS {
-                    let ticks = pp.advance(now_ns - PIT_LAST_NS);
-                    for _ in 0..ticks.min(8) {
-                        if let Some(vec) = pp.pending_vector() {
-                            let _ = easyrt::linux_kvm::signal_msi(slot, vec);
-                        }
-                    }
-                }
-                PIT_LAST_NS = now_ns;
-            }
-        }
         iw_on = false;
         // --- LAPIC timer + long-mode handling (PVH), before each entry ---
         {
             let sys = vcpu.sys_mut();
-            // EFER.LMA and entry-control IA-32e must equal (CR0.PG && EFER.LME) at VM-entry
-            // (SDM 26.3.1.4). The guest's WRMSR(EFER) masks out LMA (hardware-managed), and CR0 is
-            // guest-owned, so we derive both here. BUT during FreeBSD's 32->64 pmap trampoline there
-            // is a window where CR0.PG briefly reads 0 while the guest is already a 64-bit code
-            // segment (CS.L=1) with LMA=1; re-deriving then would clear LMA/IA-32e and make the next
-            // VM-entry fail (error 7). So once we have SEEN the guest in long mode (LMA=1 && CS.L=1),
-            // LOCK it: keep LMA=1 + IA-32e=1 for all later entries and never flip them again.
-            let cs_ar = sys.vmread(slot, 0x4816);        // GUEST_CS access rights
-            let cs_l = (cs_ar & (1u64 << 13)) != 0;      // code segment L bit (64-bit)
-            let efer = sys.vmread(slot, 0x2806);
-            let lma = (efer & (1u64 << 10)) != 0;
-            if !long_locked && lma && cs_l {
-                long_locked = true;
-                easyrt::log(0xC7A0); // long mode locked
-            }
-            let cr0 = sys.vmread(slot, 0x6800);
-            if n < 30 {
-                easyrt::log(0xC7B0u64 | ((cr0 & 0xffff) << 16));
-                easyrt::log(0xC7B1u64 | ((efer & 0xffff) << 16));
-                easyrt::log(0xC7B2u64 | (((efer >> 16) & 0xffff) << 16));
-            }
-            // Once the guest has been seen in long mode (LMA=1 && CS.L=1), LOCK it: keep LMA=1 and
-            // IA-32e entry-control set for all later entries. FreeBSD's pmap/virtio paths have windows
-            // where CR0.PG transiently reads 0 while CS.L=1; re-deriving want64 from CR0.PG there
-            // cleared LMA/IA-32e and the next VM-entry failed with error 7 (invalid control field).
-            let want64 = long_locked || ((cr0 & (1u64 << 31)) != 0 && (efer & (1u64 << 8)) != 0);
-            let entc = sys.vmread(slot, 0x4012u32);
-            let efer_now = if want64 { efer | (1u64 << 10) } else { efer & !(1u64 << 10) };
-            if efer_now != efer {
-                sys.vmwrite(slot, 0x2806, efer_now);
-                if n < 30 {
-                    let back = sys.vmread(slot, 0x2806);
-                    easyrt::log(0xC7B3u64 | ((back & 0xffff) << 16));
-                    easyrt::log(0xC7B4u64 | (((back >> 16) & 0xffff) << 16));
-                }
-            }
-            let ent_now = if want64 { entc | (1u64 << 9) } else { entc & !(1u64 << 9) };
-            if ent_now != entc { sys.vmwrite(slot, 0x4012u32, ent_now); }
-            // LAPIC backing page inside the region.
             let lb = region_va + EptScratch::LAPIC;
             let rd = |o: u64| -> u32 { unsafe { core::ptr::read_volatile((lb + o) as *const u32) } };
             let wr = |o: u64, v: u32| unsafe { core::ptr::write_volatile((lb + o) as *mut u32, v) };
-            { static mut SEEDED: bool = false; unsafe { if !SEEDED {
-                // Seed LAPIC ID (0x20) and version (0x30) so a guest that probes the local APIC
-                // (FreeBSD's lapic(4)) sees a valid ID/version instead of 0 (which makes it reject
-                // the LAPIC and fall back to a nonexistent timer). version 0x14 = xAPIC, 6 LVT entries.
-                wr(0x20, 0u32 << 24); // APIC ID 0 (BSP), in bits 31:24
-                wr(0x30, 0x0005_0014u32); // version 0x14, max LVT 5 => 6 LVT entries
-                wr(0xF0, 0x0000_01FFu32); // SVR: APIC software-enable (bit8) + spurious vector 0xFF
-                SEEDED = true;
-            } } }
             let init = rd(0x380);
             let lvt = rd(0x320);
             let periodic = (lvt & (1u32 << 17)) != 0;

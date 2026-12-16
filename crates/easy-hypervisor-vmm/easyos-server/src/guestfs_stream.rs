@@ -287,7 +287,8 @@ fn mp_checksum(b: &[u8]) -> u8 {
 
 /// Write a minimal MPS 1.4 table: `ncpus` processors, 1 IOAPIC @0xFEC00000, ISA IRQ 0..=15 routed to
 /// IOAPIC pins 0..=15, LINT0=ExtINT / LINT1=NMI. Writes into guest RAM at `base` (region VA).
-pub fn install_mptable(base: *mut u8, ncpus: u8) -> bool {
+pub fn install_mptable(base: *mut u8, ncpus: u8) -> bool { install_mptable_n(base, ncpus, 0) }
+pub fn install_mptable_n(base: *mut u8, ncpus: u8, virtio_gsi_base: u32) -> bool {
     let mut body = [0u8; 512];
     let mut n = 0usize;
     let ioapicid = ncpus.wrapping_add(1);
@@ -320,6 +321,19 @@ pub fn install_mptable(base: *mut u8, ncpus: u8) -> bool {
         e[7]= if i==0 {2} else if i==2 {0} else {i};
         body[n..n+8].copy_from_slice(&e); n+=8;
     }
+    // Second IOAPIC (qemu microvm: ioapic2@0xFED00000, GSI base 24). NetBSD's virtio_mmio rejects
+    // ISA IRQ 5..10 and needs GSI >= 24; declaring ioapic2 lets it route the virtio IRQ there.
+    let have_ioapic2 = virtio_gsi_base >= 24;
+    let ioapic2id = ioapicid.wrapping_add(1);
+    if have_ioapic2 {
+        { let mut e=[0u8;8]; e[0]=2; e[1]=ioapic2id; e[2]=0x14; e[3]=1; e[4..8].copy_from_slice(&0xFED0_0000u32.to_le_bytes()); body[n..n+8].copy_from_slice(&e); n+=8; }
+        // Route virtio ISA IRQ (24..26) -> ioapic2 pins 0..2 (GSI 24..26), level/active-high (0b1101).
+        for k in 0u8..3 {
+            let mut e=[0u8;8]; e[0]=3; e[1]=0; e[2]=0b1101; e[3]=0;
+            e[4]=0; e[5]=virtio_gsi_base as u8 + k; e[6]=ioapic2id; e[7]=k;
+            body[n..n+8].copy_from_slice(&e); n+=8;
+        }
+    }
     // LINT0 = ExtINT, LINT1 = NMI (8 bytes each)
     { let mut e=[0u8;8]; e[0]=4; e[1]=3; e[4]=0; e[5]=0; e[6]=0; e[7]=0; body[n..n+8].copy_from_slice(&e); n+=8; }
     { let mut e=[0u8;8]; e[0]=4; e[1]=1; e[4]=0; e[5]=0; e[6]=0xFF; e[7]=1; body[n..n+8].copy_from_slice(&e); n+=8; }
@@ -334,7 +348,7 @@ pub fn install_mptable(base: *mut u8, ncpus: u8) -> bool {
     cfg[8..16].copy_from_slice(b"EASYOS  ");
     cfg[16..28].copy_from_slice(b"000000000000");
     // oemptr(28..32)=0, oemsize(32..34)=0
-    let entry_count = ncpus as u16 + 1 + 1 + 16 + 2; // cpu + bus + ioapic + intsrc16 + lint2
+    let entry_count = ncpus as u16 + 1 + 1 + 16 + 2 + if have_ioapic2 {1+3} else {0}; // +ioapic2,intsrc24-26
     cfg[34..36].copy_from_slice(&entry_count.to_le_bytes());
     cfg[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes()); // LAPIC base
     cfg[44..44+n].copy_from_slice(&body[..n]);
@@ -385,7 +399,7 @@ pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, mode: u8) -> Option<u64>
     //  * FreeBSD microvm kernel uses ACPI (MADT for LAPIC/IOAPIC + DSDT declaring the virtio-mmio
     //    device _HID LNRO0005, which is the ONLY way it learns the blk transport at 0xF0000000).
     //  * NetBSD microvm kernel has ACPI disabled and needs the legacy MP table.
-    let rsdp = if netbsd { install_mptable(base, 1); 0 } else { install_acpi(base, 1) };
+    let rsdp = if netbsd { install_mptable_n(base, 1, 24); 0 } else { install_acpi(base, 1) };
     // Program headers
     let phoff = rd64_at2(img, 0x20) as usize;
     let phentsize = rd16_at(img, 0x36) as usize;
@@ -454,7 +468,9 @@ pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, mode: u8) -> Option<u64>
     let cs: &[u8] = if linux {
         b"console=ttyS0 root=/dev/vda rw init=/init"
     } else if netbsd {
-        b"root=ld0a console=com rw -z virtio_mmio.device=512@0xF0000000:11"
+        // NetBSD's virtio_mmio intr_establish REJECTS legacy ISA IRQs 5..10; it accepts GSI >= 24
+        // (2nd IOAPIC). ehyp-kvm MEASURED exactly this. So place virtio-mmio at 0xFEB00000 with IRQ 24.
+        b"root=ld0a console=com rw -z virtio_mmio.device=512@0xFEB00000:24"
     } else { b"console=comconsole vfs.root.mountfrom=ufs:/dev/vtbd0" };
     cmd[..cs.len()].copy_from_slice(cs);
     let cmd_gpa = 0x8_0000u64;
@@ -484,6 +500,8 @@ pub fn stage_pvh_from_vfs(kpath: &[u8], region_va: u64, mode: u8) -> Option<u64>
     unsafe { core::ptr::write_volatile(base.add(0x1008), 1u8); } // pvh_mode = 1
     w64(0x1010, PVH_START_INFO); // RBX = start_info
     w64(0x1030, if netbsd { 1 } else { 0 }); // netbsd flag
+    // Virtio-mmio base the server's device model must match. NetBSD uses 0xFEB00000 (GSI24/ioapic2).
+    w64(0x1020, if netbsd { 0xFEB0_0000 } else { 0 });
     Some(entry & 0xffff_ffff)
 }
 
