@@ -923,14 +923,56 @@ impl MicroVm {
                 // wakes it; KVM_SIGNAL_MSI does not deliver this synthetic vector (MEASURED rc=1).
                 if crate::control::TIMER_IRQ_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     let vec = crate::control::BSP_TIMER_VEC.load(std::sync::atomic::Ordering::Relaxed);
+                    // EHYP_TRACE_LAPIC: report the published vector and the guest's live LVT timer
+                    // entry at every tick. This exists because "we inject the LAPIC timer" can look
+                    // fully wired while delivering nothing: if the guest has its LVT masked with
+                    // vector 0, there is no target and the whole path is a no-op. MEASURED on
+                    // ReactOS: lvt_timer=0x00010000 (masked, vec 0) for the entire run - and qemu's
+                    // `info lapic` on the same image at 75 s (fully booted, 402,753 px) reports
+                    // LVTT 0x00010000 masked and Timer count 0 as well. So a masked LVT is that
+                    // guest's NORMAL state, not a defect, and a missing timer interrupt is not a
+                    // usable explanation for its stall.
+                    if std::env::var_os("EHYP_TRACE_LAPIC").is_some() {
+                        let lvt = v
+                            .vcpu_fd()
+                            .get_lapic()
+                            .ok()
+                            .map(|l| {
+                                u32::from_le_bytes([
+                                    l.regs[0x320] as u8,
+                                    l.regs[0x321] as u8,
+                                    l.regs[0x322] as u8,
+                                    l.regs[0x323] as u8,
+                                ])
+                            })
+                            .unwrap_or(0);
+                        eprintln!("LAPIC_TICK pending vec={:#04x} lvt_timer={:#010x}", vec, lvt);
+                    }
                     if vec >= 0x20 {
                         if let Ok(mut l) = v.vcpu_fd().get_lapic() {
                             // APIC register layout (arch/x86/kvm/lapic.c): IRR is 0x200..0x20F,
                             // one bit per vector, little-endian byte order.
                             let idx = 0x200 + (vec as usize) / 8;
                             if idx < l.regs.len() {
-                                l.regs[idx] |= 1 << (vec % 8);
+                                let bit = 1 << (vec % 8);
+                                let before = l.regs[idx];
+                                l.regs[idx] |= bit;
                                 let r = v.vcpu_fd().set_lapic(&l);
+                                // Read back to prove the write took. Without this, a rejected
+                                // set_lapic or an already-serviced bit is indistinguishable from a
+                                // working injection.
+                                if std::env::var_os("EHYP_TRACE_LAPIC").is_some() {
+                                    let l2 = v.vcpu_fd().get_lapic().ok();
+                                    let after = l2.as_ref().map(|q| q.regs[idx]).unwrap_or(0);
+                                    let isr = l2
+                                        .as_ref()
+                                        .map(|q| q.regs[0x100 + (vec as usize) / 8])
+                                        .unwrap_or(0);
+                                    eprintln!(
+                                        "LAPIC_INJ vec={:#04x} irr_idx={:#05x} before={:#04x} after={:#04x} ok={:?} isr={:#04x}",
+                                        vec, idx, before, after, r.is_ok(), isr
+                                    );
+                                }
                                 let _ = r;
                             }
                         }
