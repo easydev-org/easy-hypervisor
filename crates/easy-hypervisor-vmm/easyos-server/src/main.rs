@@ -138,6 +138,11 @@ fn flat_mmio(gpa: u64, len: u8, is_write: bool, val: u64) -> u64 {
     }
 }
 static mut RX_BUF: [u8; 512] = [0; 512];
+// Userspace i8254 + i8259 for the flat base-linux backend (KVM's in-kernel PIT/PIC masked the timer
+// so NetBSD attached no clock; serving them ourselves and advancing on host time lets BSD's attimer
+// attach and tick). Shared between the PIO handler and the run-loop/ticker advance.
+static mut PITPIC: Option<easy_hypervisor_vmm::pit_pic::PitPic> = None;
+static mut PIT_LAST_NS: u64 = 0;
 static mut RX_LEN: usize = 0;
 static mut RX_IDX: usize = 0;
 
@@ -200,6 +205,26 @@ impl ExitCtx for XCtx<'_> {
         self.tsc
     }
     fn pio(&mut self, port: u16, _size: u8, is_write: bool, val: u64) -> u64 {
+        if easy_hypervisor_vmm::pit_pic::PitPic::owns(port) {
+            let pp = unsafe { PITPIC.get_or_insert_with(easy_hypervisor_vmm::pit_pic::PitPic::new) };
+            if is_write { pp.write(port, val as u8); return 0; }
+            return pp.read(port) as u64;
+        }
+        // ACPI PM timer (FADT PM_TMR_BLK=0x608): a 3.58 MHz free-running 24-bit counter. NetBSD's
+        // ACPI-attached event timer / Linux's acpi_pm read this; without it there is no ACPI clock.
+        // Derive it from the host TSC so it advances with wall time.
+        if port >= 0x600 && port <= 0x60F {
+            let tsc = self.tsc();
+            // 3.579545 MHz: tsc * 3579545 / HOST_TSC_HZ. Approx HOST_TSC_HZ ~ 2.279e9.
+            let pm = (tsc.wrapping_mul(3_579_545u64) / 2_279_000_000u64) & 0x00FF_FFFF;
+            match port {
+                0x608 | 0x609 | 0x60A | 0x60B => {
+                    let sh = ((port - 0x608) * 8) as u32;
+                    return ((pm >> sh) & 0xFF) as u64;
+                }
+                _ => return 0, // PM1_EVT/CNT: reads of status -> 0
+            }
+        }
         // MC146818 CMOS/RTC at 0x70 (index) / 0x71 (data). FreeBSD/NetBSD read the RTC at boot;
         // an unmodelled port returns 0 -> "preposterous TOD clock time" / "no time-of-day clock",
         // and their init can stall on a sane wall clock. Inline minimal model (the vmm crate's
@@ -510,6 +535,26 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         // must be reset at the top of each iteration (before the enable block) or we stop re-arming it
         // and an idle (sti;hlt) guest never receives another tick. reason-7 sets it back to false after
         // consuming the pending interrupt; other exits fall through here with it cleared.
+        #[cfg(target_os = "linux")]
+        {
+            // Advance the userspace i8254 by wall time and deliver any IRQ0 as a LAPIC MSI. This is the
+            // timer source for a tickless BSD guest that attached the i8254 (attimer) but whose in-kernel
+            // LAPIC timer is not armed.
+            unsafe {
+                let now_tsc = read_tsc();
+                let pp = PITPIC.get_or_insert_with(easy_hypervisor_vmm::pit_pic::PitPic::new);
+                let now_ns = (now_tsc as u128 * 1_000_000_000u128 / HOST_TSC_HZ as u128) as u64;
+                if PIT_LAST_NS != 0 && now_ns > PIT_LAST_NS {
+                    let ticks = pp.advance(now_ns - PIT_LAST_NS);
+                    for _ in 0..ticks.min(8) {
+                        if let Some(vec) = pp.pending_vector() {
+                            let _ = easyrt::linux_kvm::signal_msi(slot, vec);
+                        }
+                    }
+                }
+                PIT_LAST_NS = now_ns;
+            }
+        }
         #[cfg(target_os = "linux")]
         { if bsd_guest && n > 1500 { easyrt::linux_kvm::start_ticker(slot); } }
         iw_on = false;
