@@ -243,24 +243,27 @@ impl Devices {
                 // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
                 // sees a consistent chip.
                 if let Some(off) = if env_flag("EASY_HYPERVISOR_NO_UART") { None } else { uart8250::port_offset(addr) } {
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        // Polled 16550A: THR (offset 0) -> serial file; all else ignored. Forces a
-                        // driver that would use IRQs onto pure polling (IER always reads 0).
-                        if off == 0 {
-                            if let Some(arc) = self.serial.as_ref() {
-                                if let Ok(mut f) = arc.lock() {
-                                    use std::io::Write;
-                                    let _ = f.write_all(&data);
-                                    let _ = f.flush();
-                                }
+                    // The 16550A register file must ALWAYS be updated, including when debug logging is
+                    // on. This used to take a `tracing::enabled!(DEBUG)` shortcut that forwarded THR to
+                    // the serial sink and dropped every other register write. That is not just a log
+                    // detail: MEASURED with ReactOS, whose FreeLoader probes a UART by writing 0..255 to
+                    // the scratch register (port+7) and reading each value back, a dropped scratch write
+                    // makes all 256 iterations fail, so the loader concludes the port is absent. A debug
+                    // build would then take a different boot path from a release build - the worst kind
+                    // of diagnostic skew. Keep the model authoritative and only tee THR to the sink.
+                    for &b in data {
+                        self.uart
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .write(off, b);
+                    }
+                    if off == 0 {
+                        if let Some(arc) = self.serial.as_ref() {
+                            if let Ok(mut f) = arc.lock() {
+                                use std::io::Write;
+                                let _ = f.write_all(&data);
+                                let _ = f.flush();
                             }
-                        }
-                    } else {
-                        for &b in data {
-                            self.uart
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .write(off, b);
                         }
                     }
                 } else if addr == i8042::STATUS {
