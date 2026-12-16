@@ -315,10 +315,8 @@ pub fn install_mptable_n(base: *mut u8, ncpus: u8, virtio_gsi_base: u32) -> bool
         e[4]=0; // src bus id
         e[5]=i; // src bus irq
         e[6]=ioapicid; // dest apic
-        // Standard x86 ISA->IOAPIC pin mapping (qemu/mptable): IRQ0 and IRQ2 are swapped because the
-        // 8259 cascade uses IRQ2. IRQ0 (PIT timer) -> GSI2, IRQ2 -> GSI0. Getting this identity routed
-        // the timer to GSI0 which the guest's attimer/clock init rejects -> no timer attached.
-        e[7]= if i==0 {2} else if i==2 {0} else {i};
+        // Identity ISA->IOAPIC mapping (dstirq=i), matching ehyp-kvm's working mptable: IRQ0 -> GSI0.
+        e[7]=i;
         body[n..n+8].copy_from_slice(&e); n+=8;
     }
     // Second IOAPIC (qemu microvm: ioapic2@0xFED00000, GSI base 24). NetBSD's virtio_mmio rejects
