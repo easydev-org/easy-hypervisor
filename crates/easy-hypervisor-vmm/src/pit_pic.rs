@@ -197,6 +197,8 @@ impl PitPic {
             }
             let _ = remaining;
         }
+        // Advance the free-running counter used for unprogrammed-channel reads (DELAY/calibration).
+        self.free_run = self.free_run.wrapping_add(cycles as u16);
         self.acc = 0;
         if irq0 > 0 {
             self.ch0_out = true;
@@ -334,7 +336,9 @@ impl PitPic {
                     // DELAY() uses exactly this (out 0x43,0; in 0x40 twice); without latching, the
                     // counter reads never advance coherently and DELAY spins forever.
                     let c = &mut self.chan[ch];
-                    let v = c.count.min(0xffff) as u16;
+                    // Unprogrammed channel: snapshot the free-running counter (not the 0 count), so a
+                    // latch+two-read DELAY loop sees a value that changes over time.
+                    let v = if c.reload == 0 || c.count == 0 { self.free_run } else { c.count.min(0xffff) as u16 };
                     c.read_state = 1;
                     c.read_low = (v & 0xff) as u8;
                     c.read_high = (v >> 8) as u8;
