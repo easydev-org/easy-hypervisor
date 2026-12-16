@@ -131,6 +131,68 @@ impl MicroVm {
                 }
             });
         }
+        // DIAGNOSTIC: walk the guest's i386 page directory and dump every present PDE with its
+        // RW / PS bits, plus the physical base it maps. `EHYP_WALK_PD=1`.
+        //
+        // WHY: ReactOS asserts `PointerPte->Write` in two places (cpu.c KiI386PentiumLockErrataFixup
+        // and kiinit.c KiMarkPageAsReadOnly) right after KiInitMachineDependent /
+        // Ki386CreateIdentityMap build identity-map pages. A 4 MiB PSE entry that is Present but not
+        // Writable (PS=1, RW=0) is exactly the shape that would fail those asserts, and nothing else
+        // we have can see it: virt_to_phys32 resolves a single address, it cannot enumerate the PD.
+        if std::env::var_os("EHYP_WALK_PD").is_some() {
+            let mem = self.memory.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(50));
+                for round in 0..3 {
+                    let cr3 = crate::control::SAMPLE_CR3.load(std::sync::atomic::Ordering::Relaxed);
+                    if cr3 == 0 {
+                        eprintln!("WALK_PD round={} cr3=0 (paging off)", round);
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        continue;
+                    }
+                    let base = cr3 & 0xffff_f000;
+                    let mut out = format!("cr3={:#x} pd_base={:#x}\n", cr3, base);
+                    let mut present = 0usize;
+                    let mut large = 0usize;
+                    let mut large_ro = 0usize;
+                    let mut small_ro = 0usize;
+                    for i in 0..1024u64 {
+                        let pde = match read4u32(&mem, base + i * 4) {
+                            Some(v) => v,
+                            None => break,
+                        };
+                        if pde & 1 == 0 {
+                            continue;
+                        }
+                        present += 1;
+                        let rw = (pde >> 1) & 1;
+                        let ps = (pde >> 7) & 1;
+                        if ps == 1 {
+                            large += 1;
+                            if rw == 0 {
+                                large_ro += 1;
+                            }
+                        } else if rw == 0 {
+                            small_ro += 1;
+                        }
+                        // va = i << 22
+                        out.push_str(&format!(
+                            "  pde[{:4}] va={:#010x} val={:#010x} P=1 RW={} US={} PS={} base={:#x}\n",
+                            i, i << 22, pde, rw, (pde >> 2) & 1, ps,
+                            if ps == 1 { pde & 0xffc0_0000 } else { pde & 0xffff_f000 }
+                        ));
+                    }
+                    out.push_str(&format!(
+                        "SUMMARY present={} large={} large_ro={} small_ro={}\n",
+                        present, large, large_ro, small_ro
+                    ));
+                    let _ = std::fs::write(format!("/tmp/ehyp_pd_{}.txt", round), &out);
+                    eprintln!("WALK_PD round={} present={} large={} large_ro={} small_ro={}",
+                        round, present, large, large_ro, small_ro);
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                }
+            });
+        }
         let mut vcpu = self
             .vm
             .create_vcpu(0)
