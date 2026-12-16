@@ -1094,10 +1094,12 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
         }
         if r16 == 12 && n < 64 { easyrt::log(0xDE02 | (12u64 << 16)); }
         if r16 == 12 {
-            // HLT: the guest is idle-waiting. The shared dispatch returns Continue but does not advance
-            // RIP, so a guest that HLTs without a pending timer IRQ would re-enter the same HLT forever
-            // (observed: 21k identical entries at the kernel's halt). Advance RIP past the HLT (1 byte)
-            // so it makes progress; if a real interrupt is pending it will still be delivered first.
+            // HLT exit (reason 12).
+            // FLAT KVM: KVM handles HLT itself -- the vCPU blocks in the host until an interrupt (e.g.
+            // the in-kernel LAPIC timer, which ftrace proved self-fires ~100Hz and wakes HLT). We must
+            // NOT advance RIP: skipping the `hlt` byte turns it into a NOP, so the guest never actually
+            // idles and KVM's host-timer wakeup path is defeated. Just re-enter KVM_RUN; it blocks.
+            /// MICROKERNEL (VMX shadow): HLT does not auto-advance RIP, so advance past the 1-byte hlt.
             let rip = vcpu.sys_mut().vmread(slot, 0x681e);
             if !hlt_seen {
                 hlt_seen = true;
@@ -1158,7 +1160,10 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     if v >= 0x20 && v < 0xff { virtio_pending = true; virtio_vec = v; }
                 }
             }
-            vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
+            if !flat {
+                // Microkernel backend only: advance past the 1-byte `hlt` (VMX shadow does not).
+                vcpu.sys_mut().vmwrite(slot, 0x681e, rip.wrapping_add(1));
+            }
             n += 1;
             if n >= 400_000_000 { break; }
             continue;
