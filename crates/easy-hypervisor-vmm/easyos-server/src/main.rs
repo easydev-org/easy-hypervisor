@@ -911,15 +911,18 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                         let _ = easyrt::linux_kvm::signal_msi(slot, vec as u8);
                     }
                 }
-                // UART THRE: drain buffered console TX/echo while idle too.
-                const UART_VEC_SCRATCH: u64 = 0x0FE0_7E08;
-                let uv = unsafe { core::ptr::read_volatile((region_va + UART_VEC_SCRATCH) as *const u32) } as u64;
-                if uv >= 0x20 && uv < 0xff {
-                    let nowt = read_tsc();
-                    if nowt.wrapping_sub(uart_last_tick) >= HOST_TSC_HZ / 200 {
-                        uart_last_tick = nowt;
-                        let _ = easyrt::linux_kvm::signal_msi(slot, uv as u8);
-                    }
+                // UART THRE (COM1 = GSI4). On flat KVM the in-kernel IOAPIC owns GSI0..23, so the
+                // guest's GSI4 RTE never reaches service_ioapic and UART_VEC_SCRATCH stays 0. Instead we
+                // model the 16550 THR-empty condition in the UART itself (linux_kvm) and raise GSI4 through
+                // KVM's own IOAPIC via an irqfd: KVM resolves the vector the guest programmed. Without this
+                // an interrupt-driven console fills one 16-byte FIFO then sleeps forever ("=== NETBSD-UP =="
+                // is exactly 16 bytes). Rate-limited so we don't storm.
+                let nowu = read_tsc();
+                if easyrt::linux_kvm::uart_thre_pending()
+                    && nowu.wrapping_sub(uart_last_tick) >= HOST_TSC_HZ / 1000
+                {
+                    uart_last_tick = nowu;
+                    let _ = easyrt::linux_kvm::irq_line(slot, 4, 1);
                 }
             }
             n += 1;
@@ -1217,9 +1220,18 @@ fn run(vcpu: &mut EasyosVcpu, region_va: u64, region_pa: u64, region_len: u64,
                     hlt_last_tick = nowt;
                     want_tick = true;
                 }
+                #[cfg(target_os = "linux")]
+                if flat
+                    && easyrt::linux_kvm::uart_thre_pending()
+                    && nowt.wrapping_sub(uart_last_tick) >= HOST_TSC_HZ / 1000
+                {
+                    // Flat: raise the modelled THRE on GSI4 through KVM's in-kernel IOAPIC (irqfd).
+                    uart_last_tick = nowt;
+                    let _ = easyrt::linux_kvm::irq_line(slot, 4, 1);
+                }
                 const UART_VEC_SCRATCH: u64 = 0x0FE0_7E08;
                 let uv = unsafe { core::ptr::read_volatile((region_va + UART_VEC_SCRATCH) as *const u32) } as u64;
-                if uv >= 0x20 && uv < 0xff && nowt.wrapping_sub(uart_last_tick) >= HOST_TSC_HZ / 200 {
+                if !flat && uv >= 0x20 && uv < 0xff && nowt.wrapping_sub(uart_last_tick) >= HOST_TSC_HZ / 200 {
                     uart_last_tick = nowt;
                     uart_pending = true;
                 }
@@ -1727,7 +1739,11 @@ fn main() -> ! {
     // setup_vmcs_pvh via ept::map_ioapic_pvh) because FreeBSD walks its DMAP to the IOAPIC early.
     let netbsd_mode = unsafe { core::ptr::read_volatile((rva + 0x1030) as *const u64) } != 0;
     #[cfg(target_os = "linux")]
-    easyrt::linux_kvm::set_lapic_init(netbsd_mode); // only NetBSD needs the forced SVR-enable/LINT init
+    // The SIGALRM ticker (which makes KVM_RUN return 0xFFFE so the run loop can service devices while
+    // the vCPU idles in HLT) is gated on LAPIC_INIT_ENABLE. FreeBSD also parks in HLT inside KVM_RUN
+    // with no in-kernel timer wake, so it needs the same ticker -- enable it for ANY BSD guest, not
+    // just NetBSD. (set_lapic_init also force-enables SVR/LINT which is harmless for FreeBSD.)
+    easyrt::linux_kvm::set_lapic_init(netbsd_mode || pvh_mode);
     let setup = if pvh_mode {
         // Keep the IOAPIC TRAPPED for BOTH BSDs: service_ioapic then answers IOREGSEL/IOWIN with a real
         // 24-pin IOAPIC (version 0x180011) and latches the vector each guest wires the virtio IRQ to.
