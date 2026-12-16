@@ -176,8 +176,22 @@ impl MicroVm {
                 easy_hypervisor_config::Chipset::Q35 => pci::HostBridge::new(),
             }),
         );
-        // ICH9 LPC bridge at 0:1f.0: OVMF finds the ACPI PM base here (PMBASE/ACPI_CTRL registers).
-        br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
+        // PURE-PIIX3 TOPOLOGY EXPERIMENT (EASY_HYPERVISOR_PIIX3_TOPOLOGY=1).
+        // MEASURED: qemu `-machine pc` exposes ONE multifunction chipset device at 0:1 —
+        //   0:1.0 8086:7000 ISA, 0:1.1 8086:7010 IDE, 0:1.3 8086:7113 ACPI — and no ICH9 LPC at all
+        // (qemu `info pci`). We used to expose the ICH9 LPC at 0:1f.0 *and* the PIIX3 ISA bridge at
+        // 0:1.0 simultaneously, i.e. two south bridges with two PM bases, which is not a machine any
+        // OS's chipset driver was written for. ReactOS's NT kernel spins at IF=0 after enumerating the
+        // bus, so this switch lets the whole PC personality be tested against the qemu shape.
+        let piix3_topology = std::env::var_os("EASY_HYPERVISOR_PIIX3_TOPOLOGY").is_some();
+        if !piix3_topology {
+            // ICH9 LPC bridge at 0:1f.0: OVMF finds the ACPI PM base here (PMBASE/ACPI_CTRL registers).
+            br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
+        } else {
+            // qemu's PIIX3 layout: function 1 is the IDE controller, function 3 is ACPI (PM base).
+            br.add(0, 1, 1, Box::new(pci::Piix3Ide));
+            br.add(0, 1, 3, Box::new(pci::Piix4Acpi::new()));
+        }
         // NOTE: the host bridge above is q35 (8086:29c0) for BOTH firmware paths. It used to be
         // i440fx (8086:1237) whenever the firmware was a legacy BIOS, as a workaround for SeaBIOS not
         // enumerating PCI on this bus. That workaround is gone: q35 is what the real machine is, what

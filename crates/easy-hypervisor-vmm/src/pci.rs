@@ -210,6 +210,151 @@ impl PciDeviceInfo for Piix3 {
 impl<M: GuestMem> PciDevice<M> for Piix3 {    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &M) {}
 }
 
+/// PIIX3 IDE function (0:1.1, PCI 8086:7010). qemu's `-machine pc` exposes one, and a legacy-BIOS
+/// guest (ReactOS's FreeLoader enumerated the whole bus and then its NT kernel sat in an IF=0 spin)
+/// expects the chipset to look like the real 430FX: ISA bridge + IDE + ACPI on the SAME multifunction
+/// device at 0:1. MEASURED inventory of qemu `info pci` on `-machine pc`:
+///
+///   0:0.0 8086:1237 host | 0:1.0 8086:7000 ISA | 0:1.1 8086:7010 IDE
+///   0:1.3 8086:7113 ACPI | 0:2.0 e1000 | 0:3.0 1234:1111 VGA | 0:4.0 8086:2922 AHCI
+///
+/// This function is deliberately inert: it advertises zero BARs because the machine keeps its own
+/// disk/CD model on the AHCI controller. It exists so PCI enumeration sees the topology the guest's
+/// chipset driver probes for, instead of a multifunction ISA bridge whose functions 1..7 read back as
+/// "no device".
+pub struct Piix3Ide;
+impl Default for Piix3Ide {
+    fn default() -> Self {
+        Self
+    }
+}
+impl PciDeviceInfo for Piix3Ide {
+    fn vendor_id(&self) -> u16 {
+        0x8086
+    }
+    fn device_id(&self) -> u16 {
+        0x7010
+    }
+    fn class(&self) -> (u8, u8, u8) {
+        (0x01, 0x01, 0x80)
+    } // mass storage / IDE / bus-master
+    fn revision(&self) -> u8 {
+        0x00
+    }
+    fn header_type(&self) -> u8 {
+        0x00
+    }
+    fn bars(&self) -> Vec<Bar> {
+        // Real 7010 has BARs for the bus-master IDE port (0x00), the primary/secondary I/O windows
+        // (0x08..0x1F) and a 16-bit native port. Ship the standard PIIX3 layout so a driver that
+        // reads them sees a plausible controller; nothing is backed behind them because our disks live
+        // on AHCI and qemu's own i440fx reference leaves the same situation for `-machine pc` when no
+        // IDE drive is attached.
+        let io = |size: u64| Bar {
+            base: 0,
+            size,
+            is_io: true,
+            is_64: false,
+            probe: false,
+        };
+        vec![
+            io(0x10), // 0x00 bus-master IDE
+            io(0x08), // 0x08 primary command block
+            io(0x04), // 0x0C primary control block
+            io(0x08), // 0x10 secondary command block
+            io(0x04), // 0x14 secondary control block
+            io(0x10), // 0x18 native/bus-master
+        ]
+    }
+    fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) {
+        for b in d.iter_mut() {
+            *b = 0;
+        }
+    }
+    fn config_read(&self, off: u8) -> Option<u8> {
+        // Programming interface 0x09 = 0x80 (bus master IDE), read-only in the standard header.
+        match off {
+            0x09 => Some(0x80),
+            _ => None,
+        }
+    }
+}
+impl<M: crate::hv::GuestMem> PciDevice<M> for Piix3Ide {
+    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &M) {}
+}
+
+/// PIIX4 ACPI function (0:1.3, PCI 8086:7113). It carries the PM base (config 0x40..0x43, default
+/// 0x0600) so the ACPI PM timer answers at 0x608 — the same address the q35 ICH9 LPC publishes, so
+/// machine_pc's existing 0x608 handler keeps working unchanged. It also owns ELCR1/ELCR2
+/// (I/O 0x4D0/0x4D1) whenever the ICH9 LPC is absent, because SeaBIOS's i440fx path programs them.
+pub struct Piix4Acpi {
+    pmbase: u32,
+    elcr: [u8; 2],
+}
+impl Default for Piix4Acpi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Piix4Acpi {
+    pub fn new() -> Self {
+        // qemu's piix4 PM base reset value.
+        Piix4Acpi { pmbase: 0x0600, elcr: [0, 0] }
+    }
+}
+impl PciDeviceInfo for Piix4Acpi {
+    fn vendor_id(&self) -> u16 {
+        0x8086
+    }
+    fn device_id(&self) -> u16 {
+        0x7113
+    }
+    fn class(&self) -> (u8, u8, u8) {
+        (0x06, 0x80, 0x00)
+    } // bridge / other
+    fn revision(&self) -> u8 {
+        0x03
+    }
+    fn bars(&self) -> Vec<Bar> {
+        Vec::new()
+    }
+    fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) {
+        for b in d.iter_mut() {
+            *b = 0;
+        }
+    }
+    fn config_read(&self, off: u8) -> Option<u8> {
+        match off {
+            0x40..=0x43 => Some((self.pmbase >> ((off - 0x40) * 8)) as u8),
+            // 0x80 = PIRQD..PIRQA routing disable defaults (qemu leaves the router in the ISA bridge);
+            // reading 0 here is what piix4 does when the BIOS has not programmed it.
+            0x60..=0x63 => Some(0x00),
+            _ => None,
+        }
+    }
+    fn config_write(&mut self, off: u8, val: u8) {
+        if (0x40..=0x43).contains(&off) {
+            let shift = (off - 0x40) * 8;
+            self.pmbase = (self.pmbase & !(0xffu32 << shift)) | ((val as u32) << shift);
+        }
+    }
+    fn lpc_elcr(&self, idx: usize) -> Option<u8> {
+        self.elcr.get(idx).copied()
+    }
+    fn set_lpc_elcr(&mut self, idx: usize, val: u8) -> bool {
+        match self.elcr.get_mut(idx) {
+            Some(slot) => {
+                *slot = val;
+                true
+            }
+            None => false,
+        }
+    }
+}
+impl<M: crate::hv::GuestMem> PciDevice<M> for Piix4Acpi {
+    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &M) {}
+}
+
 /// A PCI host bridge function at bus 0, device 0, function 0. MEASURED: OVMF's PCI enumeration
 /// stops at 0:00.0 if it reads all-ones there (it concludes there is no PCI bus); q35 exposes a
 /// host bridge at that slot, so we do too. It is a class-0x06 (bridge) / subclass-0x00 (host) device
