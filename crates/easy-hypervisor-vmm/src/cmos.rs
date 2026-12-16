@@ -89,8 +89,41 @@ impl Cmos {
     }
 
     /// Read the selected data register.
+    /// The value this register would return, without side effects. Used only by the EHYP_TRACE_CMOS
+    /// logging path, so the trace cannot change what the guest observes (reading register C twice
+    /// would shift the sequence a polling driver sees).
+    fn peek(&self, i: u8) -> u8 {
+        match i {
+            0x00 => bcd(self.rtc_now().5 as u32),
+            0x02 => bcd(self.rtc_now().4 as u32),
+            0x04 => bcd(self.rtc_now().3 as u32),
+            0x06 => self.rtc_now().6,
+            0x07 => bcd(self.rtc_now().2 as u32),
+            0x08 => bcd(self.rtc_now().1 as u32),
+            0x09 => bcd((self.rtc_now().0 % 100) as u32),
+            0x32 => bcd((self.rtc_now().0 / 100) as u32),
+            0x0A => {
+                let uip = if Self::uip_active() { 0x80 } else { 0x00 };
+                uip | (self.regs[0x0A] & 0x7F)
+            }
+            0x0C => 0x00,
+            0x0D => 0x80,
+            _ => self.regs[i as usize],
+        }
+    }
+
     pub fn read_data(&self) -> u8 {
         let i = self.index & 0x7F;
+        // EHYP_TRACE_CMOS: report the byte handed back for every register, not just which register was
+        // selected. MEASURED need: ReactOS reads Status A/B/C/D back to back at 0x8092f90c..0x8092f949
+        // and the exact values decide whether its RTC probe passes - logging the index alone cannot
+        // answer "did Vrt read 1". (Answer for this guest: 0x0C=0x00, 0x0D=0x80, i.e. the probe
+        // succeeds, which is why it is not the stall.)
+        if std::env::var_os("EHYP_TRACE_CMOS").is_some() {
+            let v = self.peek(i);
+            eprintln!("CMOS_RD reg={:#04x} val={:#04x}", i, v);
+            return v;
+        }
         // RTC time registers are synthesized from the host clock (BCD, per register B bit2=0), so
         // firmware's PcRtc reads see a valid, advancing time. MEASURED: with static-0 time fields and
         // a writable register D, OVMF's PcRtc wrote D=0 (clearing Vrt) and then RtcWaitToUpdate failed
