@@ -193,6 +193,68 @@ impl MicroVm {
                 }
             });
         }
+        // DIAGNOSTIC: find every loaded PE image in guest RAM. `EHYP_SCAN_PE=1`.
+        //
+        // Kernel-mode images are identity mapped with offset 0x80000000 (MEASURED: virt
+        // 0x80494ed2 -> phys 0x494ed2), so an image whose physical start is X runs at
+        // 0x80000000 + X. That lets a sampled RIP be attributed to the right module instead of
+        // being guessed from two known bases.
+        if std::env::var_os("EHYP_SCAN_PE").is_some() {
+            let mem = self.memory.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(45));
+                let mut buf = vec![0u8; 0x1000];
+                let mut addr = 0u64;
+                let limit = 0x1000_0000u64;
+                while addr < limit {
+                    if mem.read_slice(&mut buf, vm_memory::GuestAddress(addr)).is_err() {
+                        break;
+                    }
+                    let mut off = 0usize;
+                    while off + 0x100 < buf.len() {
+                        if &buf[off..off + 2] == b"MZ" {
+                            let e = u32::from_le_bytes([
+                                buf[off + 0x3c],
+                                buf[off + 0x3d],
+                                buf[off + 0x3e],
+                                buf[off + 0x3f],
+                            ]) as usize;
+                            let pe = off + e;
+                            if e > 0 && pe + 0x60 < buf.len() && &buf[pe..pe + 4] == b"PE\0\0" {
+                                let opt = pe + 0x18;
+                                let magic =
+                                    u16::from_le_bytes([buf[opt], buf[opt + 1]]);
+                                if magic == 0x10b || magic == 0x20b {
+                                    let ib = u32::from_le_bytes([
+                                        buf[opt + 0x1c],
+                                        buf[opt + 0x1d],
+                                        buf[opt + 0x1e],
+                                        buf[opt + 0x1f],
+                                    ]);
+                                    let sz = u32::from_le_bytes([
+                                        buf[opt + 0x38],
+                                        buf[opt + 0x39],
+                                        buf[opt + 0x3a],
+                                        buf[opt + 0x3b],
+                                    ]);
+                                    let phys = addr + off as u64;
+                                    eprintln!(
+                                        "PE phys={:#x} runtime_base={:#x} declared_ib={:#x} size={:#x}",
+                                        phys,
+                                        phys | 0x8000_0000,
+                                        ib,
+                                        sz
+                                    );
+                                }
+                            }
+                        }
+                        off += 0x100;
+                    }
+                    addr += 0x1000;
+                }
+                eprintln!("PE scan done");
+            });
+        }
         let mut vcpu = self
             .vm
             .create_vcpu(0)
@@ -930,10 +992,18 @@ impl MicroVm {
                             std::sync::Mutex::new(std::collections::VecDeque::with_capacity(1 << 16))
                         });
                         if let Ok(mut q) = ring.lock() {
-                            if q.len() >= (1 << 16) {
-                                q.pop_front();
+                            // Record only when the RIP CHANGES. A guest parked in a poll loop emits
+                            // ~172k exits per second (MEASURED on ReactOS: port 0x64 read 690,308
+                            // times in 4 s, with zero port writes), so a per-exit ring of 64k entries
+                            // covers only the last ~0.1 s - enough to see the spin but useless for
+                            // how we got there. Deduplicating on RIP makes the same ring span the
+                            // whole boot.
+                            if q.back().map(|b: &(u64, u64, u64)| b.0) != Some(r.rip) {
+                                if q.len() >= (1 << 16) {
+                                    q.pop_front();
+                                }
+                                q.push_back((r.rip, cr3, r.rsp));
                             }
-                            q.push_back((r.rip, cr3, r.rsp));
                         }
                         static DUMPED: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
@@ -1129,7 +1199,29 @@ impl MicroVm {
                 if profile {
                     let idx = match ex {
                         crate::hv::Exit::Io(crate::hv::IoAccess::PioOut { .. }) => 0,
-                        crate::hv::Exit::Io(crate::hv::IoAccess::PioIn { .. }) => 1,
+                        crate::hv::Exit::Io(crate::hv::IoAccess::PioIn { .. }) => {
+                            if std::env::var_os("EHYP_PORT_HOT").is_some() {
+                                if let crate::hv::Exit::Io(crate::hv::IoAccess::PioIn { port, .. }) = ex {
+                                    static H: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u16, u64>>> =
+                                        std::sync::OnceLock::new();
+                                    static L: std::sync::OnceLock<std::sync::Mutex<std::time::Instant>> =
+                                        std::sync::OnceLock::new();
+                                    let h = H.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                                    let mut g = h.lock().unwrap_or_else(|e| e.into_inner());
+                                    *g.entry(*port).or_insert(0) += 1;
+                                    let l = L.get_or_init(|| std::sync::Mutex::new(std::time::Instant::now()));
+                                    let mut lg = l.lock().unwrap_or_else(|e| e.into_inner());
+                                    if lg.elapsed().as_secs() >= 4 {
+                                        let mut t: Vec<(u16, u64)> = g.drain().collect();
+                                        t.sort_by(|a, b| b.1.cmp(&a.1));
+                                        t.truncate(6);
+                                        tracing::warn!(ports = ?t.iter().map(|(p, n)| (format!("{:#06x}", p), n)).collect::<Vec<_>>(), "PORT_HOT");
+                                        *lg = std::time::Instant::now();
+                                    }
+                                }
+                            }
+                            1
+                        }
                         crate::hv::Exit::Io(crate::hv::IoAccess::MmioRead { .. }) => 2,
                         crate::hv::Exit::Io(crate::hv::IoAccess::MmioWrite { .. }) => 3,
                         crate::hv::Exit::Hlt => 4,
