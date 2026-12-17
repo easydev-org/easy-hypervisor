@@ -200,3 +200,28 @@ reaches either of them even with the ACPI fix + RSDP loader:
   0x2195cc (qemu: the ACPI table walker loop)                                -> 0 hits
 So on ehyp the ACPI DSDT is present at 0x07e00206 but bender does not walk it the same way as
 qemu walks the table at 0x3ffe2000.
+
+## After the ACPI base fix: Genode kernel + userland run, screen still black
+
+With EHYP_BIOS_RSDP_LOADER=1 (RSDP published into the F-segment) and the unified ACPI blob base:
+  * triple fault is GONE; bender maps all 14 ranges (same as qemu), including
+    0x6070000000 <- 0x2000 and 0x6030008000 <- 0x7e00000.
+  * the Genode kernel reaches its idle loop at 0xffffffc000054e2e (cr3=0x728501f / 0x70ba01b).
+  * RIP sampling over 140 s shows genuine userland execution: ~17.8k samples with cs=0x1b,
+    rips like 0x844ef/0x8465a/0x84533/0xd5fc2 (many distinct user CR3s: 0x137001, 0x16d002,
+    0x67ba004, 0x6873008, 0x6f9f00f, 0x8b6d02c ...). Userland runs for the first ~1-2 s
+    then the machine idles (kernel idle loop) for the rest of the run.
+  * the framebuffer mode is set twice by GRUB via Bochs dispi (640x480x32; VBE mode 0x142).
+  * /api/screen.png is still all black (0 non-black px): Genode never paints the LFB, or
+    paints somewhere else. There are NO PIO/MMIO exits after boot (PORT_HOT=0), and Genode
+    does not re-read the disk after GRUB's initial 39,276,032 bytes (same as qemu blockstats
+    at t=8s and t=58s: 39,339,520 bytes total read, unchanged).
+  * the LFB KVM region IS mapped at 0xfd000000 (16 MiB) - log line present.
+
+Multiboot2 framebuffer tag ehyp vs qemu (same sculpt.img, same vgabios-stdvga.bin):
+  ehyp: addr=0xfd000000 pitch=2560 640x480 bpp=32  (tag size 0x26)
+  qemu: addr=0xfd000000 pitch=5120 1280x800 bpp=32 (tag size 0x26)
+So GRUB picks / vgabios program a smaller mode on ehyp. The VBE emulation trace shows the
+GETCAPS probe answered, then XRES=0x280 YRES=0x1e0 BPP=0x20 ENABLE=0x41. Whether the 640x480
+mode is why Genode's VESA/platform driver does not paint (or whether another userland service
+fails) is the open question.
