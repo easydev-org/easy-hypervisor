@@ -99,10 +99,22 @@ struct IsoOverride {
     flags: u16,
 }
 
+/// TYPE 4 LOCAL APIC NMI (6 bytes): ACPI processor uid, flags, LINT# (1 = LINT1).
+#[repr(C, packed)]
+#[derive(Clone, Copy, zerocopy::IntoBytes, zerocopy::Immutable)]
+struct LocalApicNmi {
+    r#type: u8,
+    length: u8,
+    acpi_processor_uid: u8,
+    flags: u16,
+    lint: u8,
+}
+
 acpi_tables::aml_as_bytes!(X2Apic);
 acpi_tables::aml_as_bytes!(LocalApic);
 acpi_tables::aml_as_bytes!(IoApic);
 acpi_tables::aml_as_bytes!(IsoOverride);
+acpi_tables::aml_as_bytes!(LocalApicNmi);
 
 /// Build the tables. `mmio` are the virtio-mmio devices to expose.
 /// MCFG (PCI ECAM) description, when the machine has a PCI host bridge.
@@ -155,6 +167,15 @@ pub fn build_with_pci_at(
     );
     let madt_xapic = std::env::var_os("EASY_HYPERVISOR_MADT_XAPIC").is_some();
     let madt_both = std::env::var_os("EASY_HYPERVISOR_MADT_BOTH").is_some();
+    // EHYP_MADT_QEMU: reproduce qemu q35's MADT shape byte-for-byte in structure list:
+    //   type 0 (LAPIC: uid=cpu, apic=cpu, flags=1)   (NO type 9 x2APIC - qemu emits none)
+    //   type 1 (IOAPIC id 0, addr 0xFEC00000, gsi base)
+    //   type 2 ISO: IRQ0->GSI2 flags 0, IRQ 5/9/10/11->same GSI flags 0x000D
+    //   type 4 LAPIC NMI: uid 0xFF (all), flags 0, LINT1
+    // MEASURED: qemu's MADT (120 B, rev 3) has exactly these; ehyp's default has a type-9 x2APIC
+    // entry instead of type-0 and no type-4, and Genode's MADT walk loop (0x2195cc, seen on qemu
+    // with r14=MADT base and r13 stepping over its entries) is never taken on ehyp.
+    let madt_qemu = std::env::var_os("EHYP_MADT_QEMU").is_some();
     for cpu in 0..ncpus {
         // TYPE 9 PROCESSOR LOCAL x2APIC. MEASURED: only type-0 (xAPIC) while the guest runs x2APIC
         // means the LAPIC timer never fires and boot parks in HLT. qemu emits type 9 in x2apic mode.
@@ -162,7 +183,15 @@ pub fn build_with_pci_at(
         // EASY_HYPERVISOR_MADT_BOTH: emit BOTH type-0 (so XNU's max_cpus_from_firmware counts CPUs) AND type-9
         // (so the OS is told x2APIC exists and can switch to x2APIC mode, which makes KVM handle the
         // TSC-deadline MSR 0x6e0 in-kernel instead of a per-arm vmexit storm).
-        if madt_both {
+        if madt_qemu {
+            madt.add_structure(LocalApic {
+                r#type: 0,
+                length: 8,
+                acpi_processor_id: cpu,
+                apic_id: cpu,
+                flags: 1,
+            });
+        } else if madt_both {
             madt.add_structure(LocalApic {
                 r#type: 0,
                 length: 8,
@@ -258,6 +287,16 @@ pub fn build_with_pci_at(
                 flags: 0x000D, // active-high, level-triggered (qemu: "high level")
             });
         }
+    }
+    if madt_qemu {
+        // qemu q35: Local APIC NMI -> LINT1 for all processors (uid 0xFF, flags 0, LINT# 1).
+        madt.add_structure(LocalApicNmi {
+            r#type: 4,
+            length: 6,
+            acpi_processor_uid: 0xFF,
+            flags: 0,
+            lint: 1,
+        });
     }
     let mut madt_tbl: Vec<u8> = Vec::new();
     madt.to_aml_bytes(&mut madt_tbl);
