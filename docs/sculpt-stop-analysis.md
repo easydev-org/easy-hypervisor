@@ -225,3 +225,34 @@ So GRUB picks / vgabios program a smaller mode on ehyp. The VBE emulation trace 
 GETCAPS probe answered, then XRES=0x280 YRES=0x1e0 BPP=0x20 ENABLE=0x41. Whether the 640x480
 mode is why Genode's VESA/platform driver does not paint (or whether another userland service
 fails) is the open question.
+
+## Follow-up: forced-resolution test, and the ACPI walker now runs after the base fix
+
+1. Forced-mode test on qemu: patched the image's grub.cfg with
+   `set gfxmode=640x480x32 ; set gfxpayload=640x480x32` (and also just `gfxpayload`).
+   qemu still booted at 1024x768 and painted the desktop (785,770 px), so the
+   gfxpayload directive did not force 640x480 there; this experiment did NOT isolate
+   resolution as a cause. (Separately: on ehyp, forcing `gfxmode/gfxpayload=1280x800x32`
+   made the VBE mode become 1280x800x32 and the screenshot showed 3205 non-black px -
+   the GRUB boot.png GENODE logo - so GRUB's mode set works, but Genode still never
+   writes the LFB.)
+
+2. With EHYP_BIOS_RSDP_LOADER=1 after the ACPI base fix, HWBP on the two ACPI-walk
+   addresses shows the walker DOES now run on ehyp:
+     0x2178b0: 1 hit, rcx=0x7e00024 (the XSDT phys address) - it was 0 hits before.
+     0x2195cc: still 0 hits (qemu hits this loop; ehyp's small DSDT has no PIRQ/LNKA
+     link devices so that particular loop is not taken).
+
+3. On ehyp the only VBE mode writes come from GRUB (two `Bochs VBE mode set`s;
+   EHYP_TRACE_VGA shows 65 VGA_W all during GRUB). On qemu, after Genode boots the
+   active mode becomes 1024x768 that GRUB never set - i.e. Genode's own VESA/platform
+   driver re-programs the VGA mode there. On ehyp no third mode set ever happens: the
+   Genode VESA/platform driver never programs the mode, which is why the screen keeps
+   whatever GRUB left (black, or the boot.png after a 1280x800 force).
+
+4. ACPI blob checksum verification on ehyp (0x7e00000): XSDT/RSDT/FACP/APIC/DSDT/MCFG/HPET
+   all checksum OK; FACS is a 64-byte stub with a bad checksum (probably harmless).
+   XSDT points to FACP 0x7e00078, APIC 0x7e0018c, MCFG 0x7e003c7, HPET 0x7e00403; DSDT is
+   reached via FADT at 0x7e00206. The ehyp DSDT has a _PRT with direct GSIs
+   (0x0b,0x10,0x12) and no LNKA/PIRQ link devices; qemu's DSDT has the LNKA..LNKD/PIRQ
+   link devices and an 8.4 KB body.
