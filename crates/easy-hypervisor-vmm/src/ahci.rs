@@ -531,7 +531,13 @@ impl Ahci {
             // then one 8-byte descriptor for track 0xAA (lead-out) and/or the single data track 1.
             // Also cover format 0x02 (full TOC) by returning the same minimal descriptor list.
             0x43 => {
-                // cdb[1] bit1 = MSF; cdb[2] bits 3:0 (format 0=simple, 1=session, 2=full)
+                // READ TOC/PMA/ATIP, MMC-6 / SPC. AROS's ATA driver sends format 0 twice: first with
+                // allocation length 4 to read the TOC data length, then with 0x1a for the whole TOC.
+                // Format 0/1 layout: [data length u16 BE][first track][last track][8-byte descriptors],
+                // where the data length counts everything after the length field (first/last + descs).
+                // Each descriptor: [reserved=0][control<<4|ADR=1][TNO=0][POINT][address u32].
+                // The old reply omitted the first/last track header bytes, misaligning AROS's parser
+                // so it retried the probe every 3 s forever.
                 let msf = cdb[1] & 0x02 != 0;
                 let fmt = cdb[2] & 0x0f;
                 let blocks = self
@@ -539,65 +545,67 @@ impl Ahci {
                     .iter()
                     .find_map(|p| p.disk.as_ref().filter(|_| p.atapi).map(|d| d.len() / CD_SECTOR))
                     .unwrap_or(0);
-                // helper: convert a block address to MSF (or return raw LBA)
                 let addr = |lba: u64| -> [u8; 4] {
                     if msf {
-                        let m = lba / (60 * 75);
-                        let s = (lba / 75) % 60;
-                        let f = lba % 75;
-                        [0, m as u8, (s as u8) | 0x80, (f + 2) as u8]
+                        // MSF counts from 00:02:00 (2 s = 150 frames lead-in), like qemu's lba_to_msf.
+                        let f = lba + 150;
+                        let m = f / (60 * 75);
+                        let sec = (f / 75) % 60;
+                        let fr = f % 75;
+                        [0, m as u8, sec as u8, fr as u8]
                     } else {
                         let l = lba as u32;
                         [((l >> 24) & 0xff) as u8, ((l >> 16) & 0xff) as u8, ((l >> 8) & 0xff) as u8, (l & 0xff) as u8]
                     }
                 };
                 let mut d: Vec<u8> = Vec::new();
-                if fmt == 0x02 {
-                    // full TOC: 4-byte header [TOC data len BEs][first track][last track]
+                // MMC descriptor control byte: ADR (high nibble) = 1, CONTROL (low nibble) = 4
+                // (data track). I previously had the nibbles swapped (0x41 = ADR 4, control 1
+                // audio), so AROS parsed the TOC as an audio disc and mis-read the filesystem.
+                const DESC_ADR_CTRL: u8 = 0x14;
+                if fmt == 0x01 {
+                    // multi-session TOC (qemu cmd_read_toc_pma_atip case 1): 12 bytes, only a
+                    // single session defined. AROS sends this after two format-0 queries and
+                    // then expects the short 12-byte reply; answering with a format-0 descriptor
+                    // list made its parser fail and it retried the probe every 3 s forever.
+                    d = vec![0u8; 12];
+                    d[1] = 0x0a;
+                    d[2] = 0x01;
+                    d[3] = 0x01;
+                } else if fmt == 0x02 {
+                    // full TOC: header [len u16][first session][last session], 11-byte descriptors
                     let mut body: Vec<u8> = Vec::new();
-                    // session/track descriptor for track 1 (point 1), and lead-out (0xAA)
-                    let mut add_track = |body: &mut Vec<u8>, nr: u8, adr: [u8; 4]| {
-                        body.push(0x01); // session 1
-                        body.push((0x10 << 4) | 0x01); // ADR=1 (tracks) with control
-                        body.push(0x00); // TNO=0
+                    let mut add = |body: &mut Vec<u8>, nr: u8, adr: [u8; 4]| {
+                        body.push(1); // session
+                        body.push(DESC_ADR_CTRL); // ADR=1, control=4 (data)
+                        body.push(0); // TNO
                         body.push(nr); // POINT
-                        body.extend_from_slice(&adr);
-                        body.extend_from_slice(&[0x00, 0x00, 0x00]); // reserved
+                        body.extend_from_slice(&[adr[0], adr[1], adr[2], 0]); // MIN/SEC/FRAME/ZERO
+                        body.extend_from_slice(&[adr[0], adr[1], adr[2]]); // PMIN/PSEC/PFRAME
                     };
-                    add_track(&mut body, 0x01, addr(0));
-                    add_track(&mut body, 0xAA, addr(blocks));
-                    // full TOC header: 2 bytes length, 1 first session, 1 last session...
+                    add(&mut body, 0x01, addr(0));
+                    add(&mut body, 0xAA, addr(blocks));
                     let total = body.len() + 2;
                     d.extend_from_slice(&(total as u16).to_be_bytes());
                     d.push(1); // first session
                     d.push(1); // last session
-                    // qemu places the full-TOC header as: [len u16][first session][last session]
-                    // total length includes these 2 bytes (len counts the whole reply minus 2)
                     d.extend_from_slice(&body);
                 } else {
-                    // simple / session format
-                    let mut body: Vec<u8> = Vec::new();
-                    // descriptor for track 1 (data)
-                    let a1 = addr(0);
-                    body.push(1); // session
-                    body.push((0x10 << 4) | 0x01); // ADR/control
-                    body.push(0x00); // TNO
-                    body.push(0x01); // POINT = track 1
-                    body.extend_from_slice(&a1);
-                    body.extend_from_slice(&[0x00, 0x00, 0x00]);
-                    // descriptor for lead-out 0xAA
-                    let a2 = addr(blocks);
-                    body.push(1);
-                    body.push((0x10 << 4) | 0x01);
-                    body.push(0x00);
-                    body.push(0xAA);
-                    body.extend_from_slice(&a2);
-                    body.extend_from_slice(&[0x00, 0x00, 0x00]);
-                    let total = body.len() + 2;
-                    d.extend_from_slice(&(total as u16).to_be_bytes());
-                    d.extend_from_slice(&body);
+                    // format 0/1: header [len u16][first track][last track] + 8-byte descriptors
+                    let mut descs: Vec<u8> = Vec::new();
+                    for (nr, lba) in [(0x01u8, 0u64), (0xAAu8, blocks)] {
+                        descs.push(0); // reserved
+                        descs.push(DESC_ADR_CTRL); // ADR=1, control=4 (data)
+                        descs.push(0); // TNO
+                        descs.push(nr); // POINT
+                        descs.extend_from_slice(&addr(lba));
+                    }
+                    let len = 2 + descs.len();
+                    d.extend_from_slice(&(len as u16).to_be_bytes());
+                    d.push(1); // first track
+                    d.push(1); // last track
+                    d.extend_from_slice(&descs);
                 }
-                // respect allocation length cdb[7..9] if set
                 let alloc = be16(&cdb[7..9]) as usize;
                 let mut n = d.len();
                 if alloc != 0 && alloc < n {
@@ -608,6 +616,7 @@ impl Ahci {
                 }
                 Ok(n)
             }
+
             // READ(10): lba at 2..6, block count at 7..9.
             0x28 => {
                 let lba = be32(&cdb[2..6]) as u64;
@@ -969,10 +978,15 @@ impl PciDeviceInfo for Ahci {
                 // ehyp reports 0xc8000000 (NP=0, NCS=0, SNCQ|SSS|S64A, VS=1.3.0). AROS's AHCI driver
                 // reads CAP before/after its HBA reset; on ehyp it stops right after re-reading CAP.
                 // EHYP_AHCI_CAP / EHYP_AHCI_VS let us A/B the reported identity.
+                // DEFAULT (matching qemu ich9-ahci): CAP=0xc0141f05 = NP=5, NCS=31, SSS, S64A.
+                // MEASURED (AROS): with the old 0xc8000000 (SNCQ, NCS=0, VS=1.3.0) AROS's AHCI driver
+                // stopped after its HBA reset; with qemu's CAP/VS it enters its kernel ata.device
+                // loop, queries READ TOC and boots to the Wanderer desktop (783,886 px).
+                let default_cap: u32 = 0xc014_1f05;
                 if let Ok(v) = std::env::var("EHYP_AHCI_CAP") {
-                    u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(CAP_S64A | CAP_SSS | CAP_SNCQ)
+                    u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(default_cap)
                 } else {
-                    CAP_S64A | CAP_SSS | CAP_SNCQ
+                    default_cap
                 }
             }
             GHC => {
@@ -1005,13 +1019,19 @@ impl PciDeviceInfo for Ahci {
                 for i in 0..self.ports.len() {
                     bits |= 1 << i;
                 }
-                bits
+                if let Ok(v) = std::env::var("EHYP_AHCI_PI") {
+                    u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(bits)
+                } else {
+                    bits
+                }
             }
             VS => {
+                // DEFAULT: qemu ich9-ahci reports AHCI 1.0 (0x00010000); the old 0x00010300 (1.3)
+                // made AROS's driver reject the controller after its HBA reset.
                 if let Ok(v) = std::env::var("EHYP_AHCI_VS") {
-                    u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(0x0001_0300)
+                    u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(0x0001_0000)
                 } else {
-                    0x0001_0300
+                    0x0001_0000
                 }
             }
             CCC_CTL => 0,
@@ -1034,7 +1054,7 @@ impl PciDeviceInfo for Ahci {
                             // forced CR/FR clear, so AROS polls PxCMD forever (hundreds of reads) after the
                             // controller re-init. Under EHYP_AHCI_CMDCR we keep the guest's full PxCMD value
                             // (incl. SUD/POD) and report CR when ST is set and FR when FRE is set.
-                            if std::env::var_os("EHYP_AHCI_CMDCR").is_some() {
+                            if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() {
                                 let mut v = port.cmd;
                                 if port.cmd & PX_CMD_ST != 0 {
                                     v |= PX_CMD_CR;
@@ -1047,10 +1067,23 @@ impl PciDeviceInfo for Ahci {
                                 port.cmd
                             }
                         }
-                        PX_TFD => TFD_READY,
+                        PX_TFD => {
+                            // EHYP_AHCI_TFD: let the guest see BSY while the controller has not been
+                            // started (ST=0), as qemu does on an idle/not-started port (reads 0x170 /
+                            // 0xff depending on state). Diagnostic only.
+                            if std::env::var_os("EHYP_AHCI_TFD").is_some() && (port.cmd & PX_CMD_ST == 0) {
+                                0x170
+                            } else {
+                                TFD_READY
+                            }
+                        }
                         PX_SIG => port.sig(),
                         PX_SSTS => {
-                            if port.disk.is_some() {
+                            if std::env::var_os("EHYP_AHCI_SSTS0").is_some() {
+                                // qemu: on its CD port (port 1) SSTS=0x113 right after reset, 0
+                                // on empty ports. 0x113 = DET=3 (present) | IPM=1 (active).
+                                0x0000_0113
+                            } else if port.disk.is_some() {
                                 SSTS_PRESENT_ACTIVE
                             } else {
                                 0
@@ -1106,7 +1139,7 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                     for p in self.ports.iter_mut() {
                         // MEASURED (qemu ich9-ahci after HBA reset): PxCMD reads 0x6 (SUD|POD = bits
                         // 1|2) with ST/FRE clear. We zeroed it; AROS then wrote PxCMD=0 and stopped.
-                        p.cmd = if std::env::var_os("EHYP_AHCI_CMDCR").is_some() { 0x6 } else { 0 };
+                        p.cmd = if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() { 0x6 } else { 0 };
                         p.is = 0;
                     }
                 } else {
@@ -1146,7 +1179,7 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                         // code set CR whenever ST was programmed and never cleared it, so SeaBIOS polled
                         // PxCMD.CR forever (10000+ reads) waiting for "command complete" that never came
                         // -> it never read the Hurd disk. Keep the guest's ST/FRE, force CR/FR clear.
-                        self.ports[idx].cmd = if std::env::var_os("EHYP_AHCI_CMDCR").is_some() {
+                        self.ports[idx].cmd = if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() {
                             // qemu's ich9-ahci: a write with ICC!=0 (bits 28..31) is an HBA-initiated
                             // interface state change; it is accepted and completes with ST=1, and ICC
                             // reads back 0. MEASURED: AROS writes PxCMD=0x10000016 and then polls for
