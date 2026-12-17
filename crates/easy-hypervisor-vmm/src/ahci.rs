@@ -515,6 +515,90 @@ impl Ahci {
                 }
                 Ok(8)
             }
+            // READ TOC/PMA/ATIP (0x43): AROS's bootloader issues this right after loading the
+            // El Torito image and uses the reply to decide whether the medium is bootable (qemu
+            // answers it; the ATAPI trace on qemu shows cmd 0x43 x5 after READ(10) LBA 99414).
+            // Reply per SCSI/MMC READ TOC format 0x00 (or 0x01): 2-byte TOC data length (BE),
+            // then one 8-byte descriptor for track 0xAA (lead-out) and/or the single data track 1.
+            // Also cover format 0x02 (full TOC) by returning the same minimal descriptor list.
+            0x43 => {
+                // cdb[1] bit1 = MSF; cdb[2] bits 3:0 (format 0=simple, 1=session, 2=full)
+                let msf = cdb[1] & 0x02 != 0;
+                let fmt = cdb[2] & 0x0f;
+                let blocks = self
+                    .ports
+                    .iter()
+                    .find_map(|p| p.disk.as_ref().filter(|_| p.atapi).map(|d| d.len() / CD_SECTOR))
+                    .unwrap_or(0);
+                // helper: convert a block address to MSF (or return raw LBA)
+                let addr = |lba: u64| -> [u8; 4] {
+                    if msf {
+                        let m = lba / (60 * 75);
+                        let s = (lba / 75) % 60;
+                        let f = lba % 75;
+                        [0, m as u8, (s as u8) | 0x80, (f + 2) as u8]
+                    } else {
+                        let l = lba as u32;
+                        [((l >> 24) & 0xff) as u8, ((l >> 16) & 0xff) as u8, ((l >> 8) & 0xff) as u8, (l & 0xff) as u8]
+                    }
+                };
+                let mut d: Vec<u8> = Vec::new();
+                if fmt == 0x02 {
+                    // full TOC: 4-byte header [TOC data len BEs][first track][last track]
+                    let mut body: Vec<u8> = Vec::new();
+                    // session/track descriptor for track 1 (point 1), and lead-out (0xAA)
+                    let mut add_track = |body: &mut Vec<u8>, nr: u8, adr: [u8; 4]| {
+                        body.push(0x01); // session 1
+                        body.push((0x10 << 4) | 0x01); // ADR=1 (tracks) with control
+                        body.push(0x00); // TNO=0
+                        body.push(nr); // POINT
+                        body.extend_from_slice(&adr);
+                        body.extend_from_slice(&[0x00, 0x00, 0x00]); // reserved
+                    };
+                    add_track(&mut body, 0x01, addr(0));
+                    add_track(&mut body, 0xAA, addr(blocks));
+                    // full TOC header: 2 bytes length, 1 first session, 1 last session...
+                    let total = body.len() + 2;
+                    d.extend_from_slice(&(total as u16).to_be_bytes());
+                    d.push(1); // first session
+                    d.push(1); // last session
+                    // qemu places the full-TOC header as: [len u16][first session][last session]
+                    // total length includes these 2 bytes (len counts the whole reply minus 2)
+                    d.extend_from_slice(&body);
+                } else {
+                    // simple / session format
+                    let mut body: Vec<u8> = Vec::new();
+                    // descriptor for track 1 (data)
+                    let a1 = addr(0);
+                    body.push(1); // session
+                    body.push((0x10 << 4) | 0x01); // ADR/control
+                    body.push(0x00); // TNO
+                    body.push(0x01); // POINT = track 1
+                    body.extend_from_slice(&a1);
+                    body.extend_from_slice(&[0x00, 0x00, 0x00]);
+                    // descriptor for lead-out 0xAA
+                    let a2 = addr(blocks);
+                    body.push(1);
+                    body.push((0x10 << 4) | 0x01);
+                    body.push(0x00);
+                    body.push(0xAA);
+                    body.extend_from_slice(&a2);
+                    body.extend_from_slice(&[0x00, 0x00, 0x00]);
+                    let total = body.len() + 2;
+                    d.extend_from_slice(&(total as u16).to_be_bytes());
+                    d.extend_from_slice(&body);
+                }
+                // respect allocation length cdb[7..9] if set
+                let alloc = be16(&cdb[7..9]) as usize;
+                let mut n = d.len();
+                if alloc != 0 && alloc < n {
+                    n = alloc;
+                }
+                if !self.dma_write(mem, prdt_gpa, prdt_len, &d[..n]) {
+                    return Err(());
+                }
+                Ok(n)
+            }
             // READ(10): lba at 2..6, block count at 7..9.
             0x28 => {
                 let lba = be32(&cdb[2..6]) as u64;
@@ -553,9 +637,11 @@ impl Ahci {
         // SeaBIOS also sets limit=2048 while asking for 32 blocks; it issues the reads as a PRDT with
         // a large buffer and consumes whatever arrives, so honouring the limit is safe for it too.
         let mut bytes = (blocks * CD_SECTOR) as usize;
-        // In DMA mode the transfer length is the CDB's block count and the byte-count field is not a
-        // per-command ceiling (SeaBIOS sets it to one block while asking for 32 and consumes whatever
-        // arrives). In PIO mode the byte-count field IS the transfer size and must be honoured.
+        // EHYP_ATAPI_LIMIT_DMA: honour the byte-count limit in DMA mode too. MEASURED with AROS:
+        // its AHCI driver issues READ(10) with count=10 and a 2048-byte PACKET limit; we answer
+        // n=20480 and AROS's loader stops issuing commands after that (never sends TEST UNIT READY
+        // / READ TOC) and halts at "Waiting for bootable media". A real ATAPI device transfers at
+        // most byte_limit bytes per PACKET command.
         if !dma && byte_limit != 0 && byte_limit < bytes {
             bytes = byte_limit;
         }
