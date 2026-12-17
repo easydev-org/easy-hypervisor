@@ -327,3 +327,26 @@ already marks reserved in its e820):
     samples: 293 idle), and its Genode makes runtime pci_cfg reads of VGA 00:02.0 (id
     0x1234:0x1111, BAR0 0xfd000008) and the AHCI MSI registers right before re-setting VBE
     to 0x400x0x300 and painting.
+
+## SCULPT FIXED: HPET table was 4 bytes short (52 vs 56)
+
+The Genode component log lives in guest RAM (found with EHYP_SEARCH_MEM / EHYP_DUMP_PA):
+  EHYP_DUMP_PA=0x7a00000 EHYP_DUMP_LEN=32768  shows the `0.0 [platform] ...` transcript, incl.
+  [platform -> acpi] Found MADT / MADT IRQ 0 -> GSI 2 ... / Found MCFG / MCFG BASE 0xe0000000
+  [platform -> acpi] Error: MMIO range is unexpectedly too small
+  [platform -> acpi] Error: Uncaught exception of type 'Genode::Mmio<56ul>::Range_violation'
+
+56 bytes is the ACPI HPET table size (36 header + 20 body). Our HPET table was 52 bytes (missing
+hpet_number/minimum_tick/page_protection), so Genode's acpi component threw and the whole
+platform driver died -> no PCI enumeration, no VBE re-programme, 0 px.
+
+FIX: append the 3 trailing fields (hpet_number u8=0, minimum_tick u16=0, page_protection u8=0).
+
+RESULT (EHYP_BIOS_RSDP_LOADER=1 + EHYP_ACPI_RESERVED_PAGE=1; no other switches needed):
+  * Genode re-programs VBE to 1024x768; /api/screen.png = 1024x768, 785,770 px = Sculpt desktop
+    (Components graph: Hardware/platform/vesa_fb/ps2/ahci, gui/pointer/event_filter/global_keys/
+    leitzentrale, font, clipboard, network, ...) - identical to qemu's baseline.
+  * no triple fault.
+Minimum required switches for Sculpt on ehyp: EHYP_BIOS_RSDP_LOADER=1 (RSDP into F-segment)
+and EHYP_ACPI_RESERVED_PAGE=1 (tables in the reserved last page). EASY_HYPERVISOR_ACPI_V1_RSDP=1
+and EHYP_MADT_QEMU=1 are NOT required for the desktop (tested: without them still 785,770 px).
