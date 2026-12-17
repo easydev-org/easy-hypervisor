@@ -413,7 +413,14 @@ impl MicroVm {
             // clobbered that and derailed its PCI probe (it never scanned past device 0). Lay the
             // tables out high in RAM instead; only the 36-byte RSDP stays at 0xE0000 (the spec scan
             // window, which is zero-padding in bios.bin) and points its XSDT at the high tables.
-            const BIOS_ACPI_TABLES: u64 = 0x7F00_0000; // 126 MiB, above SeaBIOS code/data, below 2 GiB
+            // 126 MiB (0x07E0_0000). The previous value, 0x7F00_0000 (= 2032 MiB), exceeded any
+            // realistic guest RAM size (1024 MiB in the Sculpt config), so `mem.write_slice` below
+            // failed silently (its Result was discarded with `let _ =`) and NO ACPI table was ever
+            // written in the legacy-BIOS path. MEASURED: with the typo, a full-RAM search for
+            // "RSD PTR " and "FACP" found nothing; GRUB therefore emitted no multiboot2 ACPI tag
+            // and bender never mapped the ACPI DSDT page or the per-CPU 0x70... page table entry
+            // (PD[0x180]=0) that the Genode kernel entry needs for its stack -> triple fault.
+            const BIOS_ACPI_TABLES: u64 = 0x07E0_0000; // 126 MiB, above SeaBIOS code/data, below 2 GiB
             // Provide the ECAM window so a legacy-BIOS boot's ACPI ALSO carries an MCFG table. Without
             // it, a guest that enumerates PCI via ACPI MCFG (Redox's pcid: "ACPI for enumerating the
             // host bridges. MCFG only describes the first host bridge") finds no MCFG, gets no ECAM
@@ -434,8 +441,10 @@ impl MicroVm {
                 config.tpm,
                 BIOS_ACPI_TABLES,
             );
-            let _ = mem.write_slice(&complete.rsdp, GuestAddress(acpi::RSDP_ADDR));
-            let _ = mem.write_slice(&complete.tables, GuestAddress(BIOS_ACPI_TABLES));
+            mem.write_slice(&complete.rsdp, GuestAddress(acpi::RSDP_ADDR))
+                .map_err(|e| VmmError::Memory(format!("write RSDP: {e}")))?;
+            mem.write_slice(&complete.tables, GuestAddress(BIOS_ACPI_TABLES))
+                .map_err(|e| VmmError::Memory(format!("write ACPI tables at {BIOS_ACPI_TABLES:#x}: {e}")))?;
         } else {
             let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
             let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
