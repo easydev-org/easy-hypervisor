@@ -164,3 +164,21 @@ The last call is the one whose mapping covers 0xffffffe070000000 (rsi=0xffffffe0
 0x200000000 length). ehyp EHYP_SINGLESTEP run over 0x215000-0x217000 never hit 0x216160 itself
 (it hit the body 0x2167e8..0x2168b7 and the small helper 0x220d50 which returns
 0xffffffe010000000), so the list of VA regions it iterates differs.
+
+### Which 0x215c00 mappings ehyp lacks (EHYP_HWBP measurement)
+
+  qemu has, right before its last call:
+    rsi=0x6030008000 rdx=0x3ffe2000 rcx=0x1000   (phys 0x3ffe2000 = ACPI DSDT, starts "PIRQ")
+    rsi=0x6070000000 rdx=0x2000    rcx=0x10000  (PDPT 0x181 / PD 0x180 -> PD[0x180])
+    rsi=0x6070020000 rdx=0x12000   rcx=0x8000
+    rsi=0x6040000000 rdx=0x1a000   rcx=0x1000
+  ehyp has only:
+    rsi=0x6040000000 rdx=0x2000    rcx=0x1000   (then triple fault)
+
+The physical 0x3ffe2000 is inside qemu top-of-RAM reserved ACPI window (0x3ffdf000 / 0x21000).
+ehyp puts its ACPI tables at 0x7F000000 instead and its e820 has a different top-of-RAM window.
+
+Tried and did not add the missing calls (still 11 hits, still triple fault):
+  * EASY_HYPERVISOR_E820_QEMU=1
+  * EHYP_BIOS_RSDP_LOADER=1 + EASY_HYPERVISOR_ACPI_V1_RSDP=1
+  * all three together
