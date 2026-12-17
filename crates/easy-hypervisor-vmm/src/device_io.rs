@@ -35,7 +35,17 @@ impl Devices {
                 // = Bochs VBE dispi ports (0x1CE index / 0x1CF data), for the VGA console =========
                 if addr == crate::vga::VGA_DISPI_INDEX || addr == crate::vga::VGA_DISPI_DATA {
                     let is_index = addr == crate::vga::VGA_DISPI_INDEX;
+                    if std::env::var_os("EHYP_TRACE_VGA").is_some() {
+                        eprintln!("VGA_R index={}", if is_index { "idx" } else { "data" });
+                    }
                     let val = data.iter().rev().fold(0u16, |a, &b| (a << 8) | b as u16);
+                    // EHYP_TRACE_VGA: mirror qemu's `-trace vga_vbe_write` so the two register
+                    // sequences can be diffed line for line. Needed because ReactOS never sets a
+                    // graphics mode here while it does under qemu, and the probe sequence is the
+                    // only place that decision is made.
+                    if std::env::var_os("EHYP_TRACE_VGA").is_some() {
+                        eprintln!("VGA_W index={} val={:#x}", if is_index { "idx" } else { "data" }, val);
+                    }
                     if let Some(br) = self.pci.as_mut() {
                         for slot in br.slots.iter_mut() {
                             if slot.dev_obj.vga_dispi(is_index, true, val).is_some() {
@@ -277,6 +287,19 @@ impl Devices {
                 } else if addr == i8042::DATA {
                     self.i8042.write_data(data.first().copied().unwrap_or(0));
                 } else if (0x3b0..=0x3df).contains(&addr) || (0xb000..=0xb02f).contains(&addr) {
+                    if std::env::var_os("EHYP_TRACE_VGA").is_some() {
+                        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 60 {
+                            eprintln!(
+                                "VGALEG_W port={:#x} val={:#x}",
+                                addr,
+                                data.first().copied().unwrap_or(0)
+                            );
+                        } else if n == 60 {
+                            eprintln!("VGALEG_W ... (further writes suppressed)");
+                        }
+                    }
                     // Legacy VGA register set. OS loaders (Haiku) program these to finish a VBE mode.
                     // They reach it either at the standard ports 0x3B0..0x3DF or through a legacy I/O
                     // window whose base they treat as 0xB000 (offset 0 => 0x3B0); legacy_io() remaps
@@ -403,6 +426,9 @@ impl Devices {
                                 break;
                             }
                         }
+                    }
+                    if std::env::var_os("EHYP_TRACE_VGA").is_some() {
+                        eprintln!("VGA_RD index={} val={:#x}", if is_index { "idx" } else { "data" }, v);
                     }
                     let bytes = v.to_le_bytes();
                     for (i, b) in data.iter_mut().enumerate() {
