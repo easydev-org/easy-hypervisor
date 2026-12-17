@@ -490,6 +490,38 @@ impl MicroVm {
         // MCFG, fell back to the legacy CF8 scan that stopped after device 0, and never found the
         // AHCI disk. qemu's e820 has exactly these reserved MMIO ranges on q35.
         if fw.is_bios() {
+            if std::env::var_os("EASY_HYPERVISOR_E820_QEMU").is_some() {
+                // DIAGNOSTIC: reproduce qemu q35's observed BIOS e820 exactly (read out of the
+                // multiboot2 memory map qemu hands GRUB at 0x1010c8):
+                //   [0] 0x0          / 0x9fc00        RAM
+                //   [1] 0x9fc00      / 0x400          reserved (EBDA)
+                //   [2] 0xf0000      / 0x10000        reserved
+                //   [3] 0x100000     / (mem-0x21000-0x100000) RAM
+                //   [4] mem-0x21000  / 0x21000        reserved (ACPI tables at top of low RAM)
+                //   [5] 0xb0000000   / 0x10000000     reserved (PCI MMIO hole, 256 MiB)
+                //   [6] 0xfed1c000   / 0x4000         reserved
+                //   [7] 0xfeffc000   / 0x4000         reserved
+                //   [8] 0xfffc0000   / 0x40000        reserved (BIOS image)
+                //
+                // WHY: Sculpt's Genode kernel maps the per-CPU entry stack at 0xffffffe070000000
+                // using the memory map it was handed. MEASURED (EHYP_SINGLESTEP): on ehyp the
+                // kernel entry computes rsp=0xffffffe07000fff8 and the first push faults because
+                // PD[0x180] is 0 in the page table bender built; on qemu the same image boots.
+                // The only input that differs between the two is this memory map.
+                let top_reserved: u64 = 0x21000;
+                let ram_end = mem_size.saturating_sub(top_reserved);
+                fwc.set_e820(&[
+                    (0, 0x9fc00, 1),
+                    (0x9fc00, 0x400, 2),
+                    (0xF0000, 0x10000, 2),
+                    (0x100000, ram_end.saturating_sub(0x100000), 1),
+                    (ram_end, top_reserved, 2),
+                    (0xB000_0000, 0x1000_0000, 2),
+                    (0xFED1_C000, 0x4000, 2),
+                    (0xFEFF_C000, 0x4000, 2),
+                    (0xFFFC_0000, 0x40000, 2),
+                ]);
+            } else {
             fwc.set_e820(&[
                 (0, mem_size, 1),
                 (0xE000_0000, 0x1000_0000, 2), // ECAM/MMCONFIG 0xE0000000..0xEFFFFFFF
@@ -503,6 +535,7 @@ impl MicroVm {
                 (0xFEC0_0000, 0x0140_0000, 2), // IOAPIC/LAPIC/HPET MMIO 0xFEC00000..0xFFD3FFFF
                 (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2),
             ]);
+            }
         }
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
         // SMBIOS/DMI tables (OVMF SmbiosPlatformDxe reads etc/smbios/smbios-tables directly). Gives
