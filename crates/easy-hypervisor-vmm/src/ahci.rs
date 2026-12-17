@@ -307,6 +307,7 @@ impl Ahci {
                 }
                 // SET FEATURES / FLUSH / everything else on a CD: succeed as a no-op.
                 _ => {
+                    tracing::debug!(port = p, cmd = format!("{:#04x}", command), "AHCI ATAPI other cmd (unhandled)");
                     let _ = (feat_low, lba, count);
                 }
             }
@@ -648,6 +649,27 @@ impl Ahci {
         let prdt_cap = self.prdt_bytes(mem, prdt_gpa, prdt_len);
         if prdt_cap != 0 && prdt_cap < bytes {
             bytes = prdt_cap;
+        }
+        // DIAGNOSTIC (EHYP_TRACE_ATAPI): print the PRDT entries and the final transfer size for
+        // every multi-block ATAPI read (AROS's loader stalls after READ(10) LBA=99414 nb=10).
+        if std::env::var_os("EHYP_TRACE_ATAPI").is_some() {
+            let mut desc = String::new();
+            for i in 0..prdt_len.min(16) {
+                let e_gpa = prdt_gpa + i * 16;
+                let mut e = [0u8; 16];
+                if mem.read_bytes(e_gpa, &mut e).is_err() {
+                    break;
+                }
+                let dba = u64::from_le_bytes([e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]]);
+                let dbc = (u32::from_le_bytes([e[12], e[13], e[14], e[15]]) & 0x3f_ffff) as usize + 1;
+                desc.push_str(&format!(" [{}]dba={:#x} dbc={:#x}", i, dba, dbc));
+            }
+            if blocks > 1 {
+                eprintln!(
+                    "ATAPI_READ lba={} blocks={} byte_limit={} dma={} prdt_len={} prdt_cap={} bytes={}{}",
+                    lba, blocks, byte_limit, dma, prdt_len, prdt_cap, bytes, desc
+                );
+            }
         }
         if bytes == 0 {
             return Ok(0);
