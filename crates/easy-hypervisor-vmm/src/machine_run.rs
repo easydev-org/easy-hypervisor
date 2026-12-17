@@ -1114,7 +1114,7 @@ impl MicroVm {
         // in-loop dumper below only fires when RIP leaves the range, and a triple fault happens
         // inside it). Module-scope so both closures can reach it.
         static STEP_RING: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64, u64)>>,
+            std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64, u64, u64, u64, u64)>>,
         > = std::sync::OnceLock::new();
         let _ = crate::vp::run_vp_with(
             &mut bsp_hv,
@@ -1202,7 +1202,7 @@ impl MicroVm {
                                         q.pop_front();
                                     }
                                     let cr3 = v.vcpu_fd().get_sregs().map(|s| s.cr3).unwrap_or(0);
-                                    q.push_back((r.rip, r.rsp, r.rflags, r.rcx, r.rax, cr3));
+                                    q.push_back((r.rip, r.rsp, r.rflags, r.rcx, r.rax, cr3, r.rbp, r.r8, r.rsi));
                                     // EHYP_SINGLESTEP stops and dumps the first time RIP leaves the
                                     // arming range, so the interesting window is not pushed out of
                                     // the 400-entry ring by a later kernel entry. (Measured need:
@@ -1215,10 +1215,10 @@ impl MicroVm {
                                             r.rip,
                                             q.len()
                                         );
-                                        for (rip, rsp, fl, rcx, rax, cr3) in q.iter() {
+                                        for (rip, rsp, fl, rcx, rax, cr3, rbp, r8, rsi) in q.iter() {
                                             eprintln!(
-                                                "  STEP rip={:#x} rsp={:#x} rflags={:#x} rcx={:#x} rax={:#x} cr3={:#x}",
-                                                rip, rsp, fl, rcx, rax, cr3
+                                                "  STEP rip={:#x} rsp={:#x} rflags={:#x} rcx={:#x} rax={:#x} cr3={:#x} rbp={:#x} r8={:#x} rsi={:#x}",
+                                                rip, rsp, fl, rcx, rax, cr3, rbp, r8, rsi
                                             );
                                         }
                                         q.clear();
@@ -1469,8 +1469,8 @@ impl MicroVm {
                         if let Ok(q) = ring.lock() {
                             if !q.is_empty() {
                                 eprintln!("SINGLESTEP fault: last {} single-stepped RIPs:", q.len());
-                                for (rip, rsp, fl, rcx, rax, cr3) in q.iter() {
-                                    eprintln!("  STEP rip={:#x} rsp={:#x} rflags={:#x} rcx={:#x} rax={:#x} cr3={:#x}", rip, rsp, fl, rcx, rax, cr3);
+                                for (rip, rsp, fl, rcx, rax, cr3, rbp, r8, rsi) in q.iter() {
+                                    eprintln!("  STEP rip={:#x} rsp={:#x} rflags={:#x} rcx={:#x} rax={:#x} cr3={:#x} rbp={:#x} r8={:#x} rsi={:#x}", rip, rsp, fl, rcx, rax, cr3, rbp, r8, rsi);
                                 }
                             }
                         }
