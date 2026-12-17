@@ -595,6 +595,16 @@ impl MicroVm {
             let fseg_rsdp = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
             fwc.add_file("etc/acpi/tables", complete.tables.clone());
             fwc.add_file("etc/acpi/rsdp", complete.rsdp.clone());
+            // EHYP_BIOS_RSDP_LOADER: give SeaBIOS the same etc/table-loader (ALLOC_FSEG of
+            // etc/acpi/rsdp) WITHOUT moving the tables to the Hurd flash window. SeaBIOS 1.17 only
+            // builds/publishes ACPI tables when etc/table-loader is present; without it GRUB cannot
+            // find an RSDP ("RSD PTR " is absent from RAM), so it emits no multiboot2 ACPI_OLD tag.
+            // MEASURED on Sculpt: ehyp's multiboot2 tag list has 12 tags (no type-14), qemu's has 13
+            // (with ACPI_OLD), and that is what makes bender's mapping loop skip the r8=0x180 group
+            // that builds PD[0x180] for 0xffffffe070000000 (per-CPU stack).
+            if std::env::var_os("EHYP_BIOS_RSDP_LOADER").is_some() {
+                fwc.add_file("etc/table-loader", acpi::build_rsdp_fseg_loader());
+            }
             if fseg_rsdp {
                 // Back the reserved flash window with our own guest memory and write the tables there,
                 // so the RSDP (which points its RSDT at HURD_ACPI_TABLES) resolves to real, surviving
