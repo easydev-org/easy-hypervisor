@@ -182,3 +182,21 @@ Tried and did not add the missing calls (still 11 hits, still triple fault):
   * EASY_HYPERVISOR_E820_QEMU=1
   * EHYP_BIOS_RSDP_LOADER=1 + EASY_HYPERVISOR_ACPI_V1_RSDP=1
   * all three together
+
+### After the BIOS_ACPI_TABLES fix: ACPI tables present, 0x2178b0 still never called
+
+Confirmed the ACPI tables are now written: EHYP_DUMP_PA 0x07e00000 shows XSDT at 0x7e00000,
+RSDT 0x7e00044, FACP 0x7e00078, APIC 0x7e0018c, DSDT 0x7e00206, FACS 0x7e00387, MCFG 0x7e003c7,
+HPET 0x7e00403. But "RSD PTR " is still absent from RAM (the RSDP at 0xE0000 is overwritten by
+SeaBIOS shadow), and the mapping list at 0x215c00 is unchanged (11 hits; no ACPI DSDT mapping,
+no 0x6070000000/0x2000).
+
+Adding EHYP_BIOS_RSDP_LOADER=1 (table-loader, so SeaBIOS copies etc/acpi/rsdp into F-segment)
+does not change the 0x215c00 list either, and the boot still triple-faults with 0 px.
+
+Hardware breakpoints on the two spots qemu uses to build the missing mappings show ehyp never
+reaches either of them even with the ACPI fix + RSDP loader:
+  0x2178b0 (qemu: called from 0x219621 with rcx=0x3ffe2375, ACPI DSDT byte)  -> 0 hits
+  0x2195cc (qemu: the ACPI table walker loop)                                -> 0 hits
+So on ehyp the ACPI DSDT is present at 0x07e00206 but bender does not walk it the same way as
+qemu walks the table at 0x3ffe2000.
