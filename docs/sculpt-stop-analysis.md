@@ -295,3 +295,35 @@ fails) is the open question.
 Hypothesis for next step: Genode's platform driver never starts/enumerates PCI on ehyp
 (possibly because it reads the q35 MCFG at 0xB0000000 or because of the FADT/DSDT shape), so
 vesa_fb never gets a VGA platform session and never re-programs the mode.
+
+## After EHYP_ACPI_RESERVED_PAGE: ACPI survives, bender maps all 14 ranges, still no PCI enumeration
+
+With EHYP_ACPI_RESERVED_PAGE=1 + EHYP_BIOS_RSDP_LOADER=1 (tables at 0x3ffff000, the page SeaBIOS
+already marks reserved in its e820):
+
+  * EHYP_HWBP is taken at 0x2178b0 once:
+        rcx=0x3ffff024 (XSDT phys), rsi=0, rdx=0x245750, rsp=0x245688
+        return address 0x21995f
+    i.e. Genode's ACPI walker DOES run on ehyp now and sees the real XSDT.
+  * 0x2195cc: 0 hits on ehyp.
+  * qemu gdbstub: 0x2178b0 is taken once too, but from a DIFFERENT call site:
+        rcx=0x3ffe2375, ret=0x219621
+    and 0x2195cc is iterated with r13 = 0x3ffe2269, 0x3ffe2271, 0x3ffe227d, ... while
+    r14 = 0x3ffe223d = the APIC (MADT) table base. So 0x2195cc is the MADT-structure walk; qemu
+    reaches it from 0x219621 and ehyp does not (ehyp takes the 0x21995f path instead, which only
+    sees the XSDT).
+  * With the tables surviving, Genode still makes ZERO PCI config accesses at runtime: with
+    RUST_LOG=device_io=debug the counts are exactly SeaBIOS's burst in the first ~27 ms
+    (CF8 WR 185, CFC RD 179, ECAM WR 128, ECAM RD 127) and nothing afterwards. VBE mode is still
+    only GRUB's two 640x480 sets; 0 px.
+  * Combinations tried on top of the surviving tables (none change the outcome):
+      - EHYP_ECAM_Q35=1 (MCFG/e820 at 0xB0000000)
+      - EHYP_ACPI_EISA_HID=1 (PCI0._HID = 0x080AD041 DWord + _CID 0x030AD041)
+      - EASY_HYPERVISOR_ACPI_V1_RSDP=1 (RSDP rev 0, ACPI_OLD tag like qemu)
+      - EASY_HYPERVISOR_MADT_XAPIC=1 (MADT type-0 LAPIC)
+      - EASY_HYPERVISOR_E820_QEMU=1 (9-entry e820)
+      - forced 1024x768x32 grub mode (screen then shows the 3205 px boot.png only)
+  * qemu, by contrast, after boot also sits in the kernel idle loop mostly (300 info-register
+    samples: 293 idle), and its Genode makes runtime pci_cfg reads of VGA 00:02.0 (id
+    0x1234:0x1111, BAR0 0xfd000008) and the AHCI MSI registers right before re-setting VBE
+    to 0x400x0x300 and painting.
