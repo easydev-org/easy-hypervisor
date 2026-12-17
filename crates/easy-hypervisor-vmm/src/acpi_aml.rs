@@ -111,13 +111,29 @@ pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Ve
     crs.extend_from_slice(&res);
 
     let mut body = Vec::new();
-    // Name(_HID, "PNP0A03")
-    body.push(0x08);
-    body.extend_from_slice(b"_HID");
-    body.push(0x0D);
-    body.extend_from_slice(b"PNP0A03");
-    body.push(0x00);
-    // Name(_CID, "PNP0A03") - optional; skip
+    // Name(_HID, EISAID("PNP0A08")) + Name(_CID, EISAID("PNP0A03")), matching qemu q35's DSDT.
+    // MEASURED: qemu's DSDT has PCI0._HID = 0x080AD041 (DWord integer) and _CID = 0x030AD041;
+    // our old DSDT emitted the _HID as a STRING ("PNP0A03"). Genode's table_wrapper compares the
+    // _HID as an integer against 0x080AD041 / 0x030AD041, so a string ID does not match and its
+    // platform driver never recognises the PCI host bridge.
+    // EHYP_ACPI_EISA_HID gates the change so it can be A/B tested.
+    if std::env::var_os("EHYP_ACPI_EISA_HID").is_some() {
+        body.push(0x08);
+        body.extend_from_slice(b"_HID");
+        body.push(0x0C); // DWordPrefix
+        body.extend_from_slice(&0x080A_D041u32.to_le_bytes()); // PNP0A08
+        body.push(0x08);
+        body.extend_from_slice(b"_CID");
+        body.push(0x0C);
+        body.extend_from_slice(&0x030A_D041u32.to_le_bytes()); // PNP0A03
+    } else {
+        // Name(_HID, "PNP0A03")
+        body.push(0x08);
+        body.extend_from_slice(b"_HID");
+        body.push(0x0D);
+        body.extend_from_slice(b"PNP0A03");
+        body.push(0x00);
+    }
     // Name(_UID, 0)
     body.push(0x08);
     body.extend_from_slice(b"_UID");

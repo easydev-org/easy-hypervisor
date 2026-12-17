@@ -435,6 +435,15 @@ impl MicroVm {
             // and bender never mapped the ACPI DSDT page or the per-CPU 0x70... page table entry
             // (PD[0x180]=0) that the Genode kernel entry needs for its stack -> triple fault.
             const BIOS_ACPI_TABLES: u64 = 0x07E0_0000; // 126 MiB, above SeaBIOS code/data, below 2 GiB
+            // EHYP_ACPI_TOP_RESERVED: place the BIOS ACPI tables in the TOP 0x21000 of RAM and mark
+            // that window reserved in e820, exactly as qemu q35 does (qemu: tables at
+            // 0x3ffdf000..0x3fffffff, e820 entry [4] reserved 0x21000). MEASURED on Sculpt: with the
+            // tables at 0x07E00000 (inside an e820 RAM entry) Genode's memory allocator recycles
+            // that page: an EHYP_DUMP_PA of 0x7e00000 at t=12 s shows the XSDT header was zeroed, so
+            // the ACPI namespace disappears after early boot and Genode never enumerates PCI.
+            let top_reserved: u64 = 0x21000;
+            let top_tables_base = mem_size.saturating_sub(top_reserved);
+            let use_top = std::env::var_os("EHYP_ACPI_TOP_RESERVED").is_some();
             // Provide the ECAM window so a legacy-BIOS boot's ACPI ALSO carries an MCFG table. Without
             // it, a guest that enumerates PCI via ACPI MCFG (Redox's pcid: "ACPI for enumerating the
             // host bridges. MCFG only describes the first host bridge") finds no MCFG, gets no ECAM
@@ -450,7 +459,13 @@ impl MicroVm {
             // where no table exists - GRUB then could not find the ACPI tables even when the RAM
             // copy at 0x7E00000 was present.
             let fseg_rsdp_pre = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
-            let tables_base = if fseg_rsdp_pre { HURD_ACPI_TABLES } else { BIOS_ACPI_TABLES };
+            let tables_base = if fseg_rsdp_pre {
+                HURD_ACPI_TABLES
+            } else if use_top {
+                top_tables_base
+            } else {
+                BIOS_ACPI_TABLES
+            };
             let mut complete = acpi::build_with_pci_at(
                 config.vcpus,
                 IOAPIC_GSI_BASE,
@@ -490,8 +505,8 @@ impl MicroVm {
             mem.write_slice(&complete.rsdp, GuestAddress(acpi::RSDP_ADDR))
                 .map_err(|e| VmmError::Memory(format!("write RSDP: {e}")))?;
             if !fseg_rsdp_pre {
-                mem.write_slice(&complete.tables, GuestAddress(BIOS_ACPI_TABLES))
-                    .map_err(|e| VmmError::Memory(format!("write ACPI tables at {BIOS_ACPI_TABLES:#x}: {e}")))?;
+                mem.write_slice(&complete.tables, GuestAddress(tables_base))
+                    .map_err(|e| VmmError::Memory(format!("write ACPI tables at {tables_base:#x}: {e}")))?;
             }
             Some(complete)
         } else {
@@ -586,19 +601,48 @@ impl MicroVm {
             } else {
                 (0xE000_0000u64, 0x1000_0000u64)
             };
-            fwc.set_e820(&[
-                (0, mem_size, 1),
-                (ecam_e820_base, ecam_e820_len, 2), // ECAM/MMCONFIG
-                // VGA linear framebuffer: the Bochs-VBE stdvga places its LFB at 0xFE000000 (BAR0).
-                // Reserve it (0xFE000000..0xFE800000) so an OS kernel treats it as device memory and
-                // maps it for userland. MEASURED: with 0xFE000000 left OUTSIDE every e820 entry, Haiku's
-                // vesa driver got no mmappable framebuffer and app_server never painted the screen
-                // (loader painted the splash with its own mapping, then stopped). qemu's e820 marks the
-                // whole PCI MMIO hole reserved.
-                (0xFD00_0000, 0x0100_0000, 2), // VGA LFB 0xFD000000..0xFDFFFFFF (16 MiB)
-                (0xFEC0_0000, 0x0140_0000, 2), // IOAPIC/LAPIC/HPET MMIO 0xFEC00000..0xFFD3FFFF
-                (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2),
-            ]);
+            // EHYP_ACPI_TOP_RESERVED: reserve the top 0x21000 of RAM (qemu q35's ACPI window,
+            // e820 entry [4]) so the BIOS ACPI tables placed there are not recycled as free RAM.
+            let ram_entry_len: u64 = if std::env::var_os("EHYP_ACPI_TOP_RESERVED").is_some() {
+                mem_size.saturating_sub(0x21000)
+            } else {
+                mem_size
+            };
+            // EHYP_ACPI_RESERVED_WINDOW: keep the BIOS ACPI tables at 0x07E00000 (where they survive
+            // GRUB/bender - the top-of-RAM window gets overwritten by GRUB loading the module) but
+            // mark 0x07E00000..0x07E20000 RESERVED in e820 (splitting the RAM entry around it) so
+            // Genode's allocator does not recycle the tables as free RAM.
+            // MEASURED: with 0x07E00000 inside an e820 RAM entry, EHYP_DUMP_PA 0x7e00000 at t=12 s
+            // shows the XSDT header zeroed - Genode reused the page, the ACPI namespace vanished
+            // after early boot and its platform driver never enumerated PCI (no ECAM accesses at
+            // runtime, VBE mode never re-set, screen 0 px).
+            let acpi_rsv = std::env::var_os("EHYP_ACPI_RESERVED_WINDOW").is_some();
+            let mut e820: Vec<(u64, u64, u32)> = Vec::new();
+            if acpi_rsv && std::env::var_os("EHYP_ACPI_TOP_RESERVED").is_none() {
+                const WIN_BASE: u64 = 0x07E0_0000;
+                const WIN_LEN: u64 = 0x20_0000;
+                e820.push((0, WIN_BASE, 1));
+                e820.push((WIN_BASE, WIN_LEN, 2));
+                if mem_size > WIN_BASE + WIN_LEN {
+                    e820.push((WIN_BASE + WIN_LEN, mem_size - (WIN_BASE + WIN_LEN), 1));
+                }
+            } else {
+                e820.push((0, ram_entry_len, 1));
+                if std::env::var_os("EHYP_ACPI_TOP_RESERVED").is_some() {
+                    e820.push((ram_entry_len, 0x21000, 2));
+                }
+            }
+            e820.push((ecam_e820_base, ecam_e820_len, 2)); // ECAM/MMCONFIG
+            // VGA linear framebuffer: the Bochs-VBE stdvga places its LFB at 0xFE000000 (BAR0).
+            // Reserve it (0xFE000000..0xFE800000) so an OS kernel treats it as device memory and
+            // maps it for userland. MEASURED: with 0xFE000000 left OUTSIDE every e820 entry, Haiku's
+            // vesa driver got no mmappable framebuffer and app_server never painted the screen
+            // (loader painted the splash with its own mapping, then stopped). qemu's e820 marks the
+            // whole PCI MMIO hole reserved.
+            e820.push((0xFD00_0000, 0x0100_0000, 2)); // VGA LFB 0xFD000000..0xFDFFFFFF (16 MiB)
+            e820.push((0xFEC0_0000, 0x0140_0000, 2)); // IOAPIC/LAPIC/HPET MMIO 0xFEC00000..0xFFD3FFFF
+            e820.push((firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2));
+            fwc.set_e820(&e820);
             }
         }
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
