@@ -1186,8 +1186,9 @@ impl MicroVm {
                                 let n = HW_COUNT.fetch_add(1, Ordering::Relaxed);
                                 if n < 64 {
                                     eprintln!(
-                                        "HWBP hit#{} rip={:#x} rsi={:#x} rdx={:#x} rcx={:#x} rdi={:#x} r8={:#x} rsp={:#x}",
-                                        n, r.rip, r.rsi, r.rdx, r.rcx, r.rdi, r.r8, r.rsp
+                                        "HWBP hit#{} rip={:#x} rsi={:#x} rdx={:#x} rcx={:#x} rdi={:#x} r8={:#x} rsp={:#x} rbp={:#x} rbx={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} rax={:#x}",
+                                        n, r.rip, r.rsi, r.rdx, r.rcx, r.rdi, r.r8, r.rsp,
+                                        r.rbp, r.rbx, r.r12, r.r13, r.r14, r.r15, r.rax
                                     );
                                     // EHYP_HWBP_STACK: dump the first words at RSP so the CALLER's
                                     // return address is visible (needed to find which code builds
