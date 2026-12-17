@@ -884,7 +884,14 @@ impl Devices {
                 }
             }
             HvExit::Shutdown => {
-                tracing::warn!("guest shutdown (triple fault)");
+                // Report the last sampled vCPU state at the triple fault. The sampler in
+                // machine_run's before_run hook refreshes SAMPLE_RIP/SAMPLE_CR3 every iteration, so
+                // this is the closest state to the fault that is reachable from here (the device
+                // dispatch has no vCPU handle, and KVM has already reset RIP by the time this
+                // exit is delivered).
+                let rip = crate::control::SAMPLE_RIP.load(std::sync::atomic::Ordering::Relaxed);
+                let cr3 = crate::control::SAMPLE_CR3.load(std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(last_sample_rip = format!("{:#x}", rip), last_sample_cr3 = format!("{:#x}", cr3), "guest shutdown (triple fault)");
                 return ExitAction::Stop;
             }
             HvExit::Hlt => {

@@ -201,12 +201,27 @@ where
         };
         on_exit(&ex);
         let is_shutdown = matches!(&ex, Exit::Shutdown);
-        match dispatch(ex) {
+        let act = dispatch(ex);
+        if is_shutdown {
+            // DIAGNOSTIC: what did the vCPU look like at the triple fault? KVM resets RIP on
+            // shutdown, so this often shows the reset state - but the *sregs* (CR0/CR3/CR4) are
+            // still informative, and it is the only place after the fault where the vCPU object is
+            // reachable from the run loop. Printed BEFORE the Stop return: device_io answers a
+            // shutdown exit with Stop, which would otherwise short-circuit this block.
+            if std::env::var_os("EHYP_SHUTDOWN_REGS").is_some() {
+                match vcpu.debug_snapshot() {
+                    Some(d) => eprintln!(
+                        "SHUTDOWN_REGS rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
+                        d.rip, d.rsp, d.cr3, d.rflags
+                    ),
+                    None => eprintln!("SHUTDOWN_REGS (no debug_snapshot)"),
+                }
+            }
+            return VpExit::Shutdown;
+        }
+        match act {
             Dispatch::Stop => return VpExit::Shutdown,
             Dispatch::Continue => {}
-        }
-        if is_shutdown {
-            return VpExit::Shutdown;
         }
     }
 }
