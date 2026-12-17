@@ -148,6 +148,17 @@ impl MicroVm {
         // PCI host bridge: NVMe (primary), AHCI (optional), all over ECAM (MCFG) placed in the PCIe
         // MMIO window just below the firmware (32-bit, non-overlapping with RAM at load).
         const PC_ECAM_ADDR: u64 = 0xE000_0000; // 0xE0000000..0xE0FFFFFF (16 MiB), below firmware
+        // EHYP_ECAM_Q35: advertise qemu q35's standard MMCONFIG base 0xB0000000 in MCFG (and in the
+        // e820 reserved window) instead of 0xE0000000. MEASURED: qemu's MCFG on q35 is
+        // base=0xB0000000 seg=0 bus 0..255, while ehyp emitted 0xE0000000; on ehyp Genode's userland
+        // makes ZERO PCI config accesses at runtime (all ECAM/CF8 accesses are SeaBIOS's, in the
+        // first 33 ms), so it never enumerates PCI and never re-programs the VGA mode. The device
+        // dispatcher already accepts both bases (ECAM_Q35 = 0xB0000000).
+        let pc_ecam_addr: u64 = if std::env::var_os("EHYP_ECAM_Q35").is_some() {
+            0xB000_0000
+        } else {
+            PC_ECAM_ADDR
+        };
         let mut br = pci::PciBridge::new();
         let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
         // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
@@ -393,7 +404,7 @@ impl MicroVm {
             IOAPIC_GSI_BASE,
             &mmio_devs,
             Some(acpi::Ecam {
-                base: PC_ECAM_ADDR,
+                base: pc_ecam_addr,
                 bus_end: 0xff,
             }),
             Some(0x608),
@@ -440,12 +451,12 @@ impl MicroVm {
             // copy at 0x7E00000 was present.
             let fseg_rsdp_pre = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
             let tables_base = if fseg_rsdp_pre { HURD_ACPI_TABLES } else { BIOS_ACPI_TABLES };
-            let complete = acpi::build_with_pci_at(
+            let mut complete = acpi::build_with_pci_at(
                 config.vcpus,
                 IOAPIC_GSI_BASE,
                 &mmio_devs,
                 Some(acpi::Ecam {
-                    base: PC_ECAM_ADDR,
+                    base: pc_ecam_addr,
                     bus_end: 0xff,
                 }),
                 Some(0x608),
@@ -453,6 +464,29 @@ impl MicroVm {
                 config.tpm,
                 tables_base,
             );
+            // DIAGNOSTIC (EHYP_ACPI_QEMU_BLOB=<path>): replace the whole ACPI tables with a blob
+            // captured from qemu at the same physical address (0x3FFDF000) and point the RSDP's
+            // RSDT at the blob's RSDT. This tests whether the difference in ACPI table CONTENTS
+            // (FADT/DSDT/MADT shapes) is what stops Genode's platform driver from enumerating PCI.
+            if let Ok(blob_path) = std::env::var("EHYP_ACPI_QEMU_BLOB") {
+                if let Ok(blob) = std::fs::read(&blob_path) {
+                    const QEMU_BLOB_ADDR: u64 = 0x3FFD_F000;
+                    mem.write_slice(&blob, GuestAddress(QEMU_BLOB_ADDR))
+                        .map_err(|e| VmmError::Memory(format!("write qemu acpi blob: {e}")))?;
+                    let off = blob.windows(4).position(|w| w == b"RSDT").unwrap_or(0);
+                    let rsdt = QEMU_BLOB_ADDR + off as u64;
+                    let mut r = Vec::with_capacity(20);
+                    r.extend_from_slice(b"RSD PTR ");
+                    r.push(0);
+                    r.extend_from_slice(b"EASYEM");
+                    r.push(0);
+                    r.extend_from_slice(&(rsdt as u32).to_le_bytes());
+                    let sum: u8 = r.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+                    r[8] = (!sum).wrapping_add(1);
+                    complete.rsdp = r;
+                    tracing::info!(blob = %blob_path, rsdt = format!("{:#x}", rsdt), "ACPI: qemu blob injected");
+                }
+            }
             mem.write_slice(&complete.rsdp, GuestAddress(acpi::RSDP_ADDR))
                 .map_err(|e| VmmError::Memory(format!("write RSDP: {e}")))?;
             if !fseg_rsdp_pre {
@@ -547,9 +581,14 @@ impl MicroVm {
                     (0xFFFC_0000, 0x40000, 2),
                 ]);
             } else {
+            let (ecam_e820_base, ecam_e820_len) = if std::env::var_os("EHYP_ECAM_Q35").is_some() {
+                (0xB000_0000u64, 0x1000_0000u64)
+            } else {
+                (0xE000_0000u64, 0x1000_0000u64)
+            };
             fwc.set_e820(&[
                 (0, mem_size, 1),
-                (0xE000_0000, 0x1000_0000, 2), // ECAM/MMCONFIG 0xE0000000..0xEFFFFFFF
+                (ecam_e820_base, ecam_e820_len, 2), // ECAM/MMCONFIG
                 // VGA linear framebuffer: the Bochs-VBE stdvga places its LFB at 0xFE000000 (BAR0).
                 // Reserve it (0xFE000000..0xFE800000) so an OS kernel treats it as device memory and
                 // maps it for userland. MEASURED: with 0xFE000000 left OUTSIDE every e820 entry, Haiku's
@@ -697,7 +736,7 @@ impl MicroVm {
         tracing::info!(
             mem_mib = config.memory_mib,
             fw = firmware::FIRMWARE_BASE,
-            ecam = PC_ECAM_ADDR,
+            ecam = pc_ecam_addr,
             "pc (UEFI) machine created; entering at reset vector"
         );
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
@@ -708,7 +747,7 @@ impl MicroVm {
             vm: vm_arc.clone(),
             memory: mem,
             _fw_memory: Some(fw_mem),
-            ecam_base: PC_ECAM_ADDR,
+            ecam_base: pc_ecam_addr,
             split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
             virtio_irq_base: VIRTIO_IRQ_BASE,
             serial_path_for_tick: config.serial_log.clone(),
@@ -762,7 +801,7 @@ impl MicroVm {
                 memory: mem_arc,
                 split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
                 virtio_irq_base: VIRTIO_IRQ_BASE,
-                ecam_base: PC_ECAM_ADDR,
+                ecam_base: pc_ecam_addr,
                 serial_path_for_tick: config.serial_log.clone(),
             },
             vp_yield: std::sync::Arc::new(cpuio::NeedsYield::new()),
