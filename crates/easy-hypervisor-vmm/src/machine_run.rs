@@ -1189,6 +1189,38 @@ impl MicroVm {
                                         "HWBP hit#{} rip={:#x} rsi={:#x} rdx={:#x} rcx={:#x} rdi={:#x} r8={:#x} rsp={:#x}",
                                         n, r.rip, r.rsi, r.rdx, r.rcx, r.rdi, r.r8, r.rsp
                                     );
+                                    // EHYP_HWBP_STACK: dump the first words at RSP so the CALLER's
+                                    // return address is visible (needed to find which code builds
+                                    // the (virt, phys, len) list handed to the mapper: the hit
+                                    // registers alone do not say who called). Read through the live
+                                    // CR3, falling back to the raw address when the identity map is
+                                    // in effect.
+                                    if std::env::var_os("EHYP_HWBP_STACK").is_some() {
+                                        let cr3 = v.vcpu_fd().get_sregs().map(|x| x.cr3).unwrap_or(0);
+                                        let mut stack = String::new();
+                                        for i in 0..8u64 {
+                                            let va = r.rsp.wrapping_add(i * 8);
+                                            let pa = if cr3 == 0 {
+                                                Some(va)
+                                            } else {
+                                                virt_to_phys(&self.memory, cr3, va)
+                                                    .or_else(|| virt_to_phys32(&self.memory, cr3, va))
+                                            };
+                                            let val = pa.and_then(|p| {
+                                                let mut b = [0u8; 8];
+                                                self.memory
+                                                    .read_slice(&mut b, vm_memory::GuestAddress(p))
+                                                    .ok()
+                                                    .map(|_| u64::from_le_bytes(b))
+                                            });
+                                            stack.push_str(&format!(
+                                                " [{}]={:#x}",
+                                                i,
+                                                val.unwrap_or(0)
+                                            ));
+                                        }
+                                        eprintln!("HWBP_STACK{}", stack);
+                                    }
                                 }
                                 // switch to single-step for one instruction
                                 HW_STEPPING.store(true, Ordering::Relaxed);
