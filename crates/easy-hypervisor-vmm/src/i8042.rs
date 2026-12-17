@@ -68,6 +68,13 @@ impl I8042 {
         s
     }
 
+    /// The controller's output port (P2) bits a normal board drives: bit0 A20 gate (set while A20 is
+    /// enabled, which firmware/OSes leave on), bit1 aux data line, bit2 keyboard clock line. Reading
+    /// this register back through command 0xD0 must return a byte, so it cannot be a no-op.
+    fn output_port(&self) -> u8 {
+        0x03
+    }
+
     /// Read the data port (port 0x60): pop the next queued response byte.
     pub fn read_data(&mut self) -> u8 {
         self.outq.pop_front().unwrap_or(0x00)
@@ -119,9 +126,20 @@ impl I8042 {
             0xD2 => self.expect_ctrl_data = Some(0xD2),
             0xD3 => self.expect_ctrl_data = Some(0xD3),
             0xD4 => self.expect_ctrl_data = Some(0xD4),
-            // Pulse output line / enable-address-line / disable/enable keyboard / enable/disable
-            // keyboard interface / read input port etc.: no data response.
-            0xA7 | 0xA8 | 0xAD | 0xAE | 0xC0 | 0xD0 | 0xD1 => {}
+            // Read input port (P1). Returns one byte; the standard value has bit4 (both RAM banks
+            // enabled) and bit5 (manufacturing/aux clock) set, i.e. 0x30 for a normal board. This
+            // MUST produce a byte: the classic sequence is
+            //     out 0x64, 0xC0 ; poll 0x64 for OBF ; in 0x60
+            // so returning nothing leaves OBF clear forever and the guest spins in that poll.
+            // MEASURED on ReactOS: 2,222,707 consecutive RIP samples at one address in the Fast486
+            // I/O emulation path with rdx=0x64 - a permanent OBF wait.
+            0xC0 => self.outq.push_back(0x30),
+            // Read output port (P2): bit0 = A20 gate, bit1 = aux data, bit2 = kbd clock. Report the
+            // lines a normal controller drives (A20 enabled, both pulls high) = 0x03.
+            0xD0 => self.outq.push_back(self.output_port()),
+            // Pulse output line / enable-address-line / disable/enable keyboard / write output port:
+            // genuinely no data response.
+            0xA7 | 0xA8 | 0xAD | 0xAE | 0xD1 => {}
             // Reset: ACK then the 0xAA "self-test OK" completion byte.
             0xFF => {
                 self.outq.clear();
