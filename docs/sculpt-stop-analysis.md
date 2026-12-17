@@ -1,91 +1,32 @@
-# Sculpt (Genode 26.10) on ehyp — where it stops, and what it is not
 
-QEMU baseline (works): `-machine q35 -accel kvm -cpu Skylake-Client -m 1024
--drive format=raw,file=sculpt.img -netdev user,id=net0 -device e1000,netdev=net0`
-→ 1024x768 desktop, 785,770 non-black pixels.
+## bender mapping loop: call list comparison (measured)
 
-Third-party-confirmed baseline facts:
-- `/disks/osimages/sculpt.img` is byte-identical (md5 `1e2a7d74…`) to the current official
-  `https://genode.org/files/sculpt/sculpt-26-10.img`.
-- GPT: BIOSBOOT (LBA 40), GRUB2 FAT (141), GENODE ext2 (5552, 76,800 sectors).
-  `/boot/grub/grub.cfg` loads multiboot2 `/boot/bender intel_hwp_performance` + module2
-  `/boot/image-hw.elf.gz image-hw.elf`.
-- `image-hw.elf.gz` is 38 MB → 95 MiB ELF, x86-64, entry 0x200078; 3 PT_LOADs:
-  0x200000 (r-x, 0x2a1d4), 0x22b000 (rw, 0x219000), 0x444000 (r, 0x5ee6000 → ends 0x632a000).
+The mapper is at 0x215580 (and a variant at 0x215600); it takes
+  rdi = page-table page, rsi = base (physical), rcx = length, rdx = flags.
+It is entered via an indirect call at 0x215d1f (inside the function starting at 0x215c00), whose
+caller chain on the stack is 0x215d21 -> 0x21d30e.
 
-## ehyp state
+qemu gdbstub (hbreak 0x215600, all 10 calls in order):
+  rdi=0x632b000 rsi=0x10000000 rcx=0x1000
+  rdi=0x632b000 rsi=0x10001000 rcx=0x203000
+  rdi=0x632f000 rsi=0x200000   rcx=0x244000
+  rdi=0x6331000 rsi=0x30000000 rcx=0x10000     <-- builds PD[0x180]
+  rdi=0x6331000 rsi=0x30020000 rcx=0x8000
+  rdi=0x632b000 rsi=0x30000000 rcx=0x1000
+  rdi=0x632b000 rsi=0x30002000 rcx=0x1000
+  rdi=0x632b000 rsi=0x30004000 rcx=0x1000
+  rdi=0x632b000 rsi=0x30006000 rcx=0x1000
+  rdi=0x632b000 rsi=0x30008000 rcx=0x1000
+  rdi=0x6334000 rsi=0            rcx=0x12c000
+  rdi=0x6334000 rsi=0            rcx=0x1000
+  rdi=0x6334000 rsi=0x12c000     rcx=0x26c000
+  rdi=0x6331000 rsi=0            rcx=0x1000
 
-With SeaBIOS + q35 + AHCI + e1000, `EASY_HYPERVISOR_SEABIOS_FSEG_RSDP` **unset**:
+ehyp (EHYP_SINGLESTEP 0x215000-0x216000, 20545 steps):
+  first step rbp=0x10001000 r8=0x74, then one 0x215660 hit with rbp=0x10200000 r8=0x81,
+  and one 0x215898 hit with rbp=0x12c000 r8=0x0.
+  No step has rbp/rsi = 0x30000000; the 0x30000000 group never happens.
 
-1. GRUB runs, reads the whole disk (82392 sectors), commits VBE mode 0x142.
-2. bender (relocated by GRUB to 0x200000) runs in long mode and loads the kernel image.
-3. The kernel entry (at 0xffffffc000054e31, phys 0x499e31) runs:
-   ```
-   sti ; cpuid (eax=1)  -> eax=0x506e3
-   ebx>>24 & 0xff = APIC id (0)
-   rax = apic_id * 0x100000 + 0xffffffe070000000 + 0x10000 - 8
-   mov rsp, rax        -> rsp = 0xffffffe07000fff8
-   jmp 0x50ef90        -> movabs r11,0x759b0 ; push r15
-   ```
-4. `push r15` at 0x50ef9a → **#PF** (stack page `0xffffffe070000000` is unmapped in the
-   page table in use, cr3=0x100000) → no valid IDT → **triple fault**.
-
-The page-table walk for 0xffffffe07000fff8 under cr3=0x100000 (read out of guest RAM
-with EHYP_DUMP_PA):
-```
-PML4[0x1ff] = 0x632a027  present
-PDPT[0x181] = 0x6335027  present
-PD[0x180]   = 0          NOT PRESENT
-```
-QEMU, after its kernel has booted (cr3=0x6dcb00a), has PD[0x180] present
-(0x6332027 → 4K page 0x11000). So on ehyp the kernel is handed a page table that does not
-map the per-CPU stack area the kernel entry immediately switches to.
-
-## Multiboot2 memory map ehyp gives GRUB/bender vs QEMU
-
-Read out of guest RAM at 0x1010c8 (the multiboot2 info pointer; total_size 0x648 on ehyp,
-0x680 on qemu). Type-6 memory map entries:
-
-| # | ehyp base / len / type | qemu base / len / type |
-|---|---|---|
-| 0 | 0x0 / 0x9fc00 / 1 | same |
-| 1 | 0x9fc00 / 0x400 / 2 | same |
-| 2 | 0xf0000 / 0x10000 / 2 | same |
-| 3 | 0x100000 / **0x3feff000** / 1 | 0x100000 / **0x3fedf000** / 1 |
-| 4 | 0x3ffff000 / 0x1000 / 2 | 0x3ffdf000 / 0x21000 / 2 |
-| 5 | 0xb0000000 / 0x10000000 / 2 | same |
-| 6 | 0xfed1c000 / 0x4000 / 2 | same |
-| 7 | 0xffc00000 / 0x400000 / 2 | 0xfeffc000 / 0x4000 / 2 |
-| 8 | — | 0xfffc0000 / 0x40000 / 2 |
-
-So ehyp's usable RAM ends 0x21000 higher and it lacks the two high reserved windows
-(0xfeffc000, 0xfffc0000); it has one reserved entry (0xffc00000, 4 MiB) where qemu has two
-smaller ones. This is the prime suspect for why bender builds different page tables (the
-PD[0x180] entry is missing) and is the next thing to reconcile — ehyp's `fw.is_bios()`
-`fwc.set_e820` in machine_pc.rs uses:
-```
-(0, mem_size, 1)
-(0xE000_0000, 0x1000_0000, 2)
-(0xFD00_0000, 0x0100_0000, 2)
-(0xFEC0_0000, 0x0140_0000, 2)
-(0xFFC0_0000, 0x0040_0000, 2)
-```
-and SeaBIOS derives the rest.
-
-## Environment switches measured
-
-- `EASY_HYPERVISOR_SEABIOS_FSEG_RSDP=1` (a Hurd-only ACPI layout) makes Sculpt fail EARLIER:
-  bender faults at `0x21a5a3: mov eax,[rcx]` with rcx=0xffc10000 (the HURD_ACPI_TABLES
-  window). Sculpt must be run WITHOUT it.
-- `EASY_HYPERVISOR_NO_AVX2=1`, `EASY_HYPERVISOR_SAFE_CPU=1`, `EASY_HYPERVISOR_RAW_XSAVE=1`:
-  all still triple-fault.
-- `EHYP_SINGLESTEP_BLOCKIRQ=1` (KVM_GUESTDBG_BLOCKIRQ): unchanged → not a pending-interrupt-at-sti
-  problem.
-- qemu with `-cpu Skylake-Client-v4` (the model ehyp mirrors) boots Sculpt to 785,770 px,
-  and qemu with `-machine q35 + ich9-ahci + ide-hd` also does → not CPU model, not AHCI.
-
-## Instrument used
-
-`EHYP_SINGLESTEP=<lo>-<hi>` (hex) arms KVM single-step once RIP is in range and dumps the
-last 400 (rip,rsp,rflags,rcx,rax,cr3) on Shutdown. Only way to see the faulting instruction
-because KVM resets RIP before delivering KVM_EXIT_SHUTDOWN.
+So on qemu bender maps an extra region at physical 0x30000000..0x30030000 (0x180/0x181/0x182 in
+the PD/PDPT index math) which is what fills PD[0x180]. That group still has to be traced back to
+the structure the caller at 0x215c00 iterates (not yet identified).
