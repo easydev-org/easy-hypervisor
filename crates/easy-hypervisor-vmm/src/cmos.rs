@@ -22,6 +22,13 @@ pub struct Cmos {
     /// observed port-0x71 spin). We snapshot the wall clock at the 0->1 SET transition and serve it
     /// until SET clears.
     frozen_secs: Option<u64>,
+    /// Nanoseconds accumulated toward the next periodic (register A rate) interrupt. The MC146818
+    /// raises PF (register C bit6) at that rate whenever register B bit6 (PIE) is set, and drives
+    /// IRQ8 through the slave PIC.
+    periodic_acc_ns: u64,
+    /// Latched register C interrupt flags. A real chip holds these until register C is read, and
+    /// reading C clears them - that is the whole point of the register for a driver.
+    irq_flags: u8,
 }
 
 impl Cmos {
@@ -69,7 +76,14 @@ impl Cmos {
         // Base memory in KiB at 0x15/0x16 (640).
         regs[0x15] = 0x80;
         regs[0x16] = 0x02; // 0x0280 = 640 KiB
-        Cmos { regs, index: 0, raw_index: 0, frozen_secs: None }
+        Cmos {
+            regs,
+            index: 0,
+            raw_index: 0,
+            frozen_secs: None,
+            periodic_acc_ns: 0,
+            irq_flags: 0,
+        }
     }
 
     /// Write the index port 0x70. Bit 7 is the NMI-disable flag; the low 7 bits select the register.
@@ -106,13 +120,83 @@ impl Cmos {
                 let uip = if Self::uip_active() { 0x80 } else { 0x00 };
                 uip | (self.regs[0x0A] & 0x7F)
             }
-            0x0C => 0x00,
+            0x0C => self.irq_flags,
             0x0D => 0x80,
             _ => self.regs[i as usize],
         }
     }
 
-    pub fn read_data(&self) -> u8 {
+    /// Is the periodic interrupt enabled (register B bit6, PIE)?
+    pub fn periodic_enabled(&self) -> bool {
+        self.regs[0x0B] & 0x40 != 0
+    }
+
+    /// Periodic rate from register A bits RS3..RS0: `32768 >> (RS-1)` Hz; RS=0 means "off". The reset
+    /// default RS=0110 is 1024 Hz; ReactOS's HAL writes register A = 0x2D (RS=1101), i.e.
+    /// 32768 >> 12 = 8 Hz = one interrupt every 125 ms - the same number its stall calibration
+    /// divides by (`mov ecx,125000 ; RTC fires every 125 ms` in hal/halx86/generic/systimer.S).
+    fn periodic_hz(&self) -> u32 {
+        let rs = self.regs[0x0A] & 0x0F;
+        if rs == 0 {
+            return 0;
+        }
+        let shift = (rs as u32).saturating_sub(1).min(15);
+        32768u32 >> shift
+    }
+
+    /// Advance the simulated periodic-interrupt phase by `ns` and latch PF.
+    ///
+    /// WHY THIS EXISTS: `HalpCalibrateStallExecution` (hal/halx86/generic/systimer.S) programs
+    /// register B = 0x42 (PIE), register A = 0x2D, unmasks IRQ8 on the slave PIC, and then sits in a
+    /// bare register loop with interrupts enabled waiting for the RTC periodic interrupt; the second
+    /// one is where it computes the stall scale factor. MEASURED against qemu on the same release
+    /// ISO: qemu delivers it (register C reads back 0x40) and the HAL finishes in ~125 ms.
+    /// easy-hypervisor never raised IRQ8 and never latched PF, so register C read 0x00 forever, the
+    /// loop never exited, and the guest burned ~98% CPU re-reading the whole RTC block (MEASURED
+    /// ~7400 register-0x71 reads/s versus qemu's ~44/s).
+    ///
+    /// Returns true when a new periodic tick elapsed while PIE was set (caller should deliver IRQ8).
+    pub fn advance_periodic(&mut self, ns: u64) -> bool {
+        let hz = self.periodic_hz();
+        if hz == 0 {
+            self.periodic_acc_ns = 0;
+            return false;
+        }
+        let period_ns = 1_000_000_000u64 / hz as u64;
+        if period_ns == 0 {
+            return false;
+        }
+        self.periodic_acc_ns = self.periodic_acc_ns.saturating_add(ns);
+        if self.periodic_acc_ns < period_ns {
+            return false;
+        }
+        self.periodic_acc_ns %= period_ns;
+        if !self.periodic_enabled() {
+            return false;
+        }
+        self.irq_flags |= 0x40; // PF: periodic interrupt flag
+        true
+    }
+
+    /// Current latched interrupt flags (diagnostics).
+    pub fn interrupt_flags(&self) -> u8 {
+        self.irq_flags
+    }
+
+    /// Read register C: returns the latched flags and clears them, as the MC146818 does. Without the
+    /// clear, a driver that polls C for PF would see it stuck high.
+    fn take_interrupt_flags(&mut self) -> u8 {
+        let v = self.irq_flags;
+        self.irq_flags = 0;
+        v
+    }
+
+    /// Test-only: force latched flags without waiting for wall time.
+    pub fn force_interrupt_flags(&mut self, v: u8) {
+        self.irq_flags = v;
+    }
+
+    pub fn read_data(&mut self) -> u8 {
         let i = self.index & 0x7F;
         // EHYP_TRACE_CMOS: report the byte handed back for every register, not just which register was
         // selected. MEASURED need: ReactOS reads Status A/B/C/D back to back at 0x8092f90c..0x8092f949
@@ -145,8 +229,8 @@ impl Cmos {
                 let uip = if Self::uip_active() { 0x80 } else { 0x00 };
                 return uip | (self.regs[0x0A] & 0x7F);
             }
-            // Register C: interrupt flags (IRQF/PF/AF/UF). Reading clears them; we never latch any.
-            0x0C => return 0x00,
+            // Register C: latched interrupt flags (IRQF/PF/AF/UF), cleared by this read.
+            0x0C => return self.take_interrupt_flags(),
             // Register D: Vrt (bit7) is the "valid RAM and time" battery flag and MUST read 1; it is
             // read-only. OVMF clears D then re-reads it and requires Vrt=1.
             0x0D => return 0x80,
@@ -382,5 +466,66 @@ mod tests {
         let mut c = Cmos::new(1 << 30, 0);
         let v = rd(&mut c, 0x15) as u16 | ((rd(&mut c, 0x16) as u16) << 8);
         assert_eq!(v, 640);
+    }
+}
+
+#[cfg(test)]
+mod periodic_interrupt_model {
+    use super::*;
+
+    /// ReactOS's `HalpCalibrateStallExecution` (hal/halx86/generic/systimer.S) programs register B
+    /// to 0x42 (PIE) and register A to 0x2D, then waits for the RTC periodic interrupt; qemu on the
+    /// same ISO answers register C with 0x40 (PF) and the HAL proceeds. easy-hypervisor used to latch
+    /// nothing, so register C read 0x00 forever.
+    #[test]
+    fn periodic_tick_latches_pf_and_reading_c_clears_it() {
+        let mut c = Cmos::new(1024 << 20, 0);
+        // Program exactly what the HAL does.
+        c.write_index(0x0A);
+        c.write_data(0x2D); // RS=1101 -> 500 Hz
+        c.write_index(0x0B);
+        c.write_data(0x42); // PIE set
+        assert!(c.periodic_enabled());
+
+        // One full period must latch PF.
+        // RS=13 -> 32768 >> 12 = 8 Hz, i.e. a 125 ms period.
+        let period_ns = 1_000_000_000u64 / 8;
+        assert!(!c.advance_periodic(period_ns / 2), "half a period must not fire");
+        assert!(c.advance_periodic(period_ns), "a full period must fire");
+        assert_eq!(c.interrupt_flags() & 0x40, 0x40, "PF latched");
+
+        // Reading register C returns it and clears it.
+        c.write_index(0x0C);
+        let v = c.read_data();
+        assert_eq!(v & 0x40, 0x40, "register C reports PF");
+        assert_eq!(c.interrupt_flags(), 0, "reading C cleared the flags");
+        c.write_index(0x0C);
+        assert_eq!(c.read_data(), 0x00, "second read is clear");
+    }
+
+    /// With PIE clear the model must not latch anything: a driver that disables the periodic
+    /// interrupt must stop seeing PF.
+    #[test]
+    fn no_pf_without_pie() {
+        let mut c = Cmos::new(1024 << 20, 0);
+        c.write_index(0x0A);
+        c.write_data(0x2D);
+        c.write_index(0x0B);
+        c.write_data(0x02); // PIE clear
+        assert!(!c.periodic_enabled());
+        assert!(!c.advance_periodic(1_000_000_000));
+        assert_eq!(c.interrupt_flags(), 0);
+    }
+
+    /// RS=0 selects "no periodic interrupt", so no amount of elapsed time may latch PF.
+    #[test]
+    fn rs_zero_means_no_periodic() {
+        let mut c = Cmos::new(1024 << 20, 0);
+        c.write_index(0x0A);
+        c.write_data(0x20); // RS=0, DV set
+        c.write_index(0x0B);
+        c.write_data(0x42);
+        assert!(!c.advance_periodic(1_000_000_000));
+        assert_eq!(c.interrupt_flags(), 0);
     }
 }

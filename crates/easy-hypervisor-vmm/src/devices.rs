@@ -221,6 +221,37 @@ impl Devices {
     /// the device deasserts), so a level re-asserted every loop does not storm the guest. This replaces
     /// the four hand-written copies of the same logic that used to live at each device site.
     pub(crate) fn inject_irq(&mut self, gsi: u32, level: bool, ctx: &DevCtx) {
+        // EHYP_IRQ_STATS: count every raise per GSI (level=true only) and dump every 4 s. This is the
+        // only way to tell "the model raised the interrupt" from "the guest actually received it":
+        // MEASURED need on ReactOS, where the PIT/RTC models both claimed to fire while the guest
+        // behaved as if no timer interrupt ever arrived.
+        if level && std::env::var_os("EHYP_IRQ_STATS").is_some() {
+            use std::sync::{Mutex, OnceLock};
+            static COUNTS: OnceLock<Mutex<[u64; 48]>> = OnceLock::new();
+            static LAST: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
+            let c = COUNTS.get_or_init(|| Mutex::new([0u64; 48]));
+            if let Ok(mut g) = c.lock() {
+                if (gsi as usize) < g.len() {
+                    g[gsi as usize] += 1;
+                }
+                let l = LAST.get_or_init(|| Mutex::new(std::time::Instant::now()));
+                if let Ok(mut lg) = l.lock() {
+                    if lg.elapsed().as_secs() >= 4 {
+                        let mut v: Vec<String> = Vec::new();
+                        for (i, n) in g.iter().enumerate() {
+                            if *n > 0 {
+                                v.push(format!("{}:{}", i, n));
+                            }
+                        }
+                        eprintln!("IRQ_STATS {}", v.join(" "));
+                        *lg = std::time::Instant::now();
+                        for n in g.iter_mut() {
+                            *n = 0;
+                        }
+                    }
+                }
+            }
+        }
         if level {
             let routed_msi = if gsi >= 24 {
                 Some(self.ioapic2.msi_for_gsi(gsi, true))
@@ -339,6 +370,25 @@ impl Devices {
             return;
         }
         let ticks = self.pit_pic.advance(ns);
+        // RTC periodic interrupt (IRQ8). The MC146818 raises it at the register A rate whenever
+        // register B.PIE is set; ReactOS's HAL calibrates its stall loop by waiting for two of them.
+        // Delivered here (not from the vCPU exit path) so it also fires while the guest is parked in a
+        // register-only wait loop, exactly like the PIT above.
+        //
+        // WHY IT IS NEEDED: MEASURED on the release ReactOS ISO, qemu's mc146818 trace shows register
+        // C reading back 0x40 (PF set) and the guest booting; easy-hypervisor latched nothing, so
+        // HalpCalibrateStallExecution never saw its interrupt and spun at ~98% CPU while re-reading
+        // the entire RTC block (~7400 register-0x71 reads/s against qemu's ~44/s).
+        if self.cmos.advance_periodic(ns) {
+            if ctx.split_irqchip {
+                // Userspace 8259: assert IRQ8 as a level, then let pending_vector() drain it below.
+                self.pit_pic.set_line(8, true);
+            } else {
+                // In-kernel IOAPIC owns GSI8. Pulse it like the timer on GSI2.
+                self.inject_irq(8, true, ctx);
+                self.inject_irq(8, false, ctx);
+            }
+        }
         // In split mode the userspace 8259 is the ONLY PIC, so ANY PIC-routed line (the timer on IRQ0
         // and the keyboard on IRQ1) is delivered here by draining `pending_vector()` — not just on a
         // timer tick. SeaBIOS's 16-bit int16 handler waits on IRQ1; with the drain gated on `ticks`

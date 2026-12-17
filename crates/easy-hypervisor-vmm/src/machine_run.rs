@@ -983,7 +983,7 @@ impl MicroVm {
                 // the final seconds. It is what distinguished "we reach 0x8092f910 and leave" from
                 // qemu's "we reach 0x8092f357 (interrupt return) over and over".
                 static RIP_RING: std::sync::OnceLock<
-                    std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64)>>,
+                    std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64, u64)>>,
                 > = std::sync::OnceLock::new();
                 if std::env::var_os("EHYP_RIP_RING").is_some() {
                     if let Ok(r) = v.vcpu_fd().get_regs() {
@@ -991,6 +991,13 @@ impl MicroVm {
                         let ring = RIP_RING.get_or_init(|| {
                             std::sync::Mutex::new(std::collections::VecDeque::with_capacity(1 << 16))
                         });
+                        // microseconds since process start, so a ring dump can distinguish "one long
+                        // BIOS loop" from "the guest rebooted N times" without a second run.
+                        let now_us = {
+                            use std::sync::OnceLock;
+                            static T0: OnceLock<std::time::Instant> = OnceLock::new();
+                            T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+                        };
                         if let Ok(mut q) = ring.lock() {
                             // Record only when the RIP CHANGES. A guest parked in a poll loop emits
                             // ~172k exits per second (MEASURED on ReactOS: port 0x64 read 690,308
@@ -998,11 +1005,11 @@ impl MicroVm {
                             // covers only the last ~0.1 s - enough to see the spin but useless for
                             // how we got there. Deduplicating on RIP makes the same ring span the
                             // whole boot.
-                            if q.back().map(|b: &(u64, u64, u64)| b.0) != Some(r.rip) {
+                            if q.back().map(|b: &(u64, u64, u64, u64)| b.0) != Some(r.rip) {
                                 if q.len() >= (1 << 16) {
                                     q.pop_front();
                                 }
-                                q.push_back((r.rip, cr3, r.rsp));
+                                q.push_back((r.rip, cr3, r.rsp, now_us));
                             }
                         }
                         static DUMPED: std::sync::atomic::AtomicBool =
@@ -1025,10 +1032,10 @@ impl MicroVm {
                                     if let Some(ring) = RIP_RING.get() {
                                         if let Ok(q) = ring.lock() {
                                             let mut out = String::with_capacity(q.len() * 32);
-                                            for (rip, cr3, rsp) in q.iter() {
+                                            for (rip, cr3, rsp, t) in q.iter() {
                                                 out.push_str(&format!(
-                                                    "rip={:#x} cr3={:#x} rsp={:#x}\n",
-                                                    rip, cr3, rsp
+                                                    "rip={:#x} cr3={:#x} rsp={:#x} t={}us\n",
+                                                    rip, cr3, rsp, t
                                                 ));
                                             }
                                             let _ = std::fs::write("/tmp/ehyp_rip_ring.txt", out);
