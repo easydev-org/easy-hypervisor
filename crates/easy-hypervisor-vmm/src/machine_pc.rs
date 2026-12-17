@@ -407,7 +407,10 @@ impl MicroVm {
         // broken XSDT, never sees MCFG, never learns the PCI ECAM window, falls back to the legacy
         // CF8 config scan that only touches device 0, and never enumerates the AHCI disk (observed:
         // "Booting from Hard Disk... could not read the boot disk"). OVMF keeps the loader payload.
-        if fw.is_bios() {
+        // Hurd/GNU-Mach ACPI layout when EASY_HYPERVISOR_SEABIOS_FSEG_RSDP is set: tables in the
+        // e820-reserved flash window 0xFFC10000 (Mach will not recycle it).
+        const HURD_ACPI_TABLES: u64 = 0xFFC1_0000;
+        let bios_complete: Option<acpi::BuiltAcpi> = if fw.is_bios() {
             // SeaBIOS EXECUTES from bios.bin shadowed at 0xE0000..0xFFFFF, and linear 0xE1000 there is
             // its relocation pointer table. Writing ACPI tables at acpi::TABLES_ADDR (0xE1000)
             // clobbered that and derailed its PCI probe (it never scanned past device 0). Lay the
@@ -428,6 +431,15 @@ impl MicroVm {
             // which is exactly why Redox logged only the pcid header row then no devices, and its
             // redoxfs root mount failed. The UEFI path already passed Some(Ecam); the BIOS path did
             // not. Same window the UEFI path and SeaBIOS's own MMCONFIG use.
+            //
+            // The SAME blob (same base, therefore same XSDT/RSDT pointers) must be both written into
+            // RAM here and handed to SeaBIOS via fw_cfg "etc/acpi/rsdp"/"etc/acpi/tables" below.
+            // MEASURED BUG: the fw_cfg copy used to be rebuilt separately with acpi::build_with_pci()
+            // (base TABLES_ADDR = 0xE1000), so the RSDP SeaBIOS/GRUB read pointed its XSDT at 0xE1000
+            // where no table exists - GRUB then could not find the ACPI tables even when the RAM
+            // copy at 0x7E00000 was present.
+            let fseg_rsdp_pre = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
+            let tables_base = if fseg_rsdp_pre { HURD_ACPI_TABLES } else { BIOS_ACPI_TABLES };
             let complete = acpi::build_with_pci_at(
                 config.vcpus,
                 IOAPIC_GSI_BASE,
@@ -439,16 +451,20 @@ impl MicroVm {
                 Some(0x608),
                 &pci_irqs[..],
                 config.tpm,
-                BIOS_ACPI_TABLES,
+                tables_base,
             );
             mem.write_slice(&complete.rsdp, GuestAddress(acpi::RSDP_ADDR))
                 .map_err(|e| VmmError::Memory(format!("write RSDP: {e}")))?;
-            mem.write_slice(&complete.tables, GuestAddress(BIOS_ACPI_TABLES))
-                .map_err(|e| VmmError::Memory(format!("write ACPI tables at {BIOS_ACPI_TABLES:#x}: {e}")))?;
+            if !fseg_rsdp_pre {
+                mem.write_slice(&complete.tables, GuestAddress(BIOS_ACPI_TABLES))
+                    .map_err(|e| VmmError::Memory(format!("write ACPI tables at {BIOS_ACPI_TABLES:#x}: {e}")))?;
+            }
+            Some(complete)
         } else {
             let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
             let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
-        }
+            None
+        };
         // Dump the whole ACPI region (RSDP + tables) to a file so we can validate the XSDT/MCFG chain
         // (signatures, lengths, checksums) offline.
         if fw.is_bios() {
@@ -563,38 +579,9 @@ impl MicroVm {
         // boot disk".
         if fw.is_bios() {
             let fseg_rsdp_pre = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
-            // When publishing the RSDP into FSEG for GNU Mach, build the fw_cfg blob with the SAME
-            // absolute base (0x7F000000) as the RAM tables, so the copied RSDP's XSDT points at real
-            // tables. Default path (Redox) keeps build_with_pci's original base.
-            // Hurd/GNU-Mach ACPI: place the tables in the e820-RESERVED flash window (0xFFC10000),
-            // which Mach does NOT hand out as RAM (so the userspace acpi translator can still read the
-            // RSDT later) and which is far from GRUB's scratch (so the multiboot load still works).
-            // MEASURED (dumpram): tables at 0x7F000000 get wiped by Mach's allocator before userspace
-            // runs; moving them to top-of-RAM / 768 MiB / F-segment broke GRUB. This reserved window is
-            // the only location that is both GRUB-safe and Mach-reserved.
-            const HURD_ACPI_TABLES: u64 = 0xFFC1_0000;
-            let complete = if fseg_rsdp_pre {
-                acpi::build_with_pci_at(
-                    config.vcpus,
-                    IOAPIC_GSI_BASE,
-                    &mmio_devs,
-                    Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0x00 }),
-                    Some(0x608),
-                    &pci_irqs[..],
-                    config.tpm,
-                    HURD_ACPI_TABLES,
-                )
-            } else {
-                acpi::build_with_pci(
-                    config.vcpus,
-                    IOAPIC_GSI_BASE,
-                    &mmio_devs,
-                    Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0x00 }),
-                    Some(0x608),
-                    &pci_irqs[..],
-                    config.tpm,
-                )
-            };
+            // Reuse the blob built above (same base as the RAM copy) - do NOT rebuild it at another
+            // base: the RSDP published to SeaBIOS must point at the tables that actually exist.
+            let complete = bios_complete.as_ref().expect("BIOS ACPI built above");
             // Default (Redox and most BIOS guests read ACPI directly at 0xE0000/RSDP.xsdt): publish the
             // absolute ACPl blob as-is. Opt-in (EASY_HYPERVISOR_SEABIOS_FSEG_RSDP) ALSO give SeaBIOS an
             // etc/table-loader that copies the RSDP into FSEGMENT, which is the only place GNU Mach's
