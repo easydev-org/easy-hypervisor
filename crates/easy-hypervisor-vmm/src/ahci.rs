@@ -92,6 +92,9 @@ struct Port {
     cmd: u32,
     ie: u32,
     is: u32,
+    /// Command-issue bits written while PxCMD.ST=0; qemu keeps them in cmd_issue and runs them
+    /// once ST is enabled (Redox's ahcid writes PxCI before enabling ST).
+    pending_ci: u32,
     /// Last time this port raised its level INTx edge, for the re-assert throttle (see irq_actions).
     irq_last: Option<std::time::Instant>,
 }
@@ -106,6 +109,7 @@ impl Port {
             cmd: 0,
             ie: 0,
             is: 0,
+            pending_ci: 0,
             irq_last: None,
         }
     }
@@ -119,6 +123,7 @@ impl Port {
             cmd: 0,
             ie: 0,
             is: 0,
+            pending_ci: 0,
             irq_last: None,
         }
     }
@@ -254,6 +259,11 @@ impl Ahci {
         let mut status = TFD_READY;
         let mut is = PX_IS_DHRS;
         let mut xfer: u32 = 0;
+        // EHYP_AHCI_PSS / qemu semantics: a successful ATAPI command completes with a PIO Setup FIS
+        // (PxIS.PSS set, FIS type 0x3D at received-FIS offset 0x20). MEASURED (ReactOS): its AHCI
+        // driver waits for PSS / the PIO Setup FIS after IDENTIFY PACKET DEVICE and times out on
+        // 0xa1 forever when only DHRS is set. AROS boots fine with PSS too.
+        let mut atapi_pio_len: u32 = 0;
         if atapi {
             // For an ATAPI (packet) device the H2D FIS "LBA" bytes are NOT an LBA: lba_mid/lba_high
             // carry the PACKET byte-count limit and the rest are reserved. Printing the decoded `lba`
@@ -278,11 +288,16 @@ impl Ahci {
             match command {
                 0xA1 => {
                     let data = identify_packet();
-                    if !self.dma_write(mem, prdt_gpa, prdt_len, &data) {
+                    let prdt_cap = self.prdt_bytes(mem, prdt_gpa, prdt_len);
+                    let ok = self.dma_write(mem, prdt_gpa, prdt_len, &data);
+                    tracing::debug!(prdt_len, prdt_cap, ok, "AHCI 0xA1 identify packet");
+                    if !ok {
                         status = TFD_READY | TFD_ERR;
                         is = PX_IS_TFES;
                     } else {
                         xfer = 512;
+                        atapi_pio_len = 512;
+                        is |= PX_IS_PSS;
                     }
                 }
                 0xA0 => {
@@ -301,8 +316,15 @@ impl Ahci {
                             // qemu's ich9-ahci does (qemu trace: PxIS=0x3 = DHRS|PSS after ATAPI; ehyp
                             // gives 0x1). AROS's AHCI driver resets the controller after the last
                             // read; testing whether the missing PSS bit is why.
-                            if std::env::var_os("EHYP_AHCI_PSS").is_some() {
+                            // qemu only raises PSS / writes a PIO Setup FIS when the command has a
+                            // data phase (n > 0). MEASURED in qemu's ich9 trace: after a 0-byte
+                            // ATAPI command (TEST UNIT READY, 0x00) PxIS reads 0x1 (DHRS only); after
+                            // INQUIRY (36 bytes) PxIS reads 0x3 (DHRS|PSS). Marking PSS on the
+                            // zero-length TUR made ReactOS's driver think its TUR had a data phase /
+                            // got a bad PIO Setup FIS and retry TUR+REQUEST SENSE ~30,000 times.
+                            if n > 0 && std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() {
                                 is |= PX_IS_PSS;
+                                atapi_pio_len = n as u32;
                             }
                             xfer = n as u32
                         }
@@ -405,20 +427,54 @@ impl Ahci {
             pr.copy_from_slice(&xfer.to_le_bytes());
             let _ = mem.write_bytes(hdr_gpa + 4, &pr);
         }
-        // Write the D2H register FIS (type 0x34) to the received-FIS area so AHCI drivers that read it
-        // (rather than only PxIS) see the command completed with the final status. SeaBIOS's AHCI
-        // driver waits on this FIS: without it, IDENTIFY "succeeds" per PxIS but the driver never
-        // learns success and never issues the subsequent READ, so the disk is never booted. The status
-        // MUST also be mirrored at 0x40+2 = 0x42, which is exactly the byte SeaBIOS's submit helper
-        // (movzbl 0x42(edi)) reads.
+        // Received FIS structure (AHCI 1.3, section 4.2.1) layout relative to PxFB:
+        //   0x00 DMA Setup FIS
+        //   0x20 PIO Setup FIS (type 0x3D) - status at +0x22, transfer count at +0x30
+        //   0x40 D2H Register FIS (type 0x34) - status at +0x42 (the byte SeaBIOS reads via 0x42(edi))
+        //   0x58 Set Device Bits FIS
+        // MEASURED: we used to write the D2H FIS at offset 0x00 (the DMA Setup slot) and never wrote
+        // a PIO Setup FIS, so ReactOS's driver (which waits for PIO Setup/PSS after IDENTIFY PACKET)
+        // timed out on 0xa1 forever.
         let fb = self.ports.get(p).map(|x| x.fb).unwrap_or(0);
+        let port_atapi = self.ports.get(p).map(|x| x.atapi).unwrap_or(false);
         if fb != 0 {
-            let mut rfis = [0u8; 0x48];
-            rfis[0] = 0x34; // FIS type: D2H register
-            rfis[1] = 0x80; // bit7 = interrupt
-            rfis[2] = (status & 0xff) as u8; // STATUS (offset 2)
-            rfis[3] = if status & TFD_ERR != 0 { 0x01 } else { 0x00 }; // ERROR
-            rfis[0x42] = (status & 0xff) as u8; // mirror for the 0x42(edi) read
+            // Register bytes of the "device": for a SATAPI CD-ROM the signature is
+            // sector=1, lcyl=0x14, hcyl=0xeb, nsector=1 (= PxSIG 0xEB140101).
+            // MEASURED (ReactOS Uniata): after the SRST command it computes the device signature
+            // from the D2H FIS as (R[6]<<24)|(R[5]<<16)|(R[4]<<8)|R[12]; with those fields left 0
+            // it saw signature 0x0000 (ATA) instead of 0xeb14 (ATAPI), misclassified the CD-ROM and
+            // then polled IDENTIFY PACKET DEVICE (0xa1) forever.
+            let (r4, r5, r6, r7, r12) = if port_atapi {
+                (0x01u8, 0x14u8, 0xebu8, 0xa0u8, 0x01u8)
+            } else {
+                (lba0, lba1, lba2, device | 0x40, 0x01u8)
+            };
+            let mut rfis = [0u8; 0x60];
+            if atapi_pio_len > 0 {
+                let f = &mut rfis[0x20..0x40];
+                f[0] = 0x3D; // FIS type: PIO Setup
+                f[1] = 1 << 6; // interrupt bit (I)
+                f[2] = (status & 0xff) as u8; // status
+                f[3] = if status & TFD_ERR != 0 { 0x01 } else { 0x00 }; // error
+                f[4] = r4; // sector / lba low
+                f[5] = r5; // lcyl
+                f[6] = r6; // hcyl
+                f[7] = r7; // select / device
+                f[12] = r12; // nsector
+                f[15] = (status & 0xff) as u8; // E_Status
+                f[16] = (atapi_pio_len & 0xff) as u8; // transfer count lo
+                f[17] = ((atapi_pio_len >> 8) & 0xff) as u8; // transfer count hi
+            }
+            let d = &mut rfis[0x40..0x60];
+            d[0] = 0x34; // FIS type: D2H register
+            d[1] = 1 << 6; // interrupt bit
+            d[2] = (status & 0xff) as u8; // STATUS (offset 0x42)
+            d[3] = if status & TFD_ERR != 0 { 0x01 } else { 0x00 }; // ERROR
+            d[4] = r4;
+            d[5] = r5;
+            d[6] = r6;
+            d[7] = r7;
+            d[12] = r12;
             let _ = mem.write_bytes(fb, &rfis);
         }
     }
@@ -469,13 +525,21 @@ impl Ahci {
             }
             // TEST UNIT READY: no data, always ready.
             0x00 => Ok(0),
-            // REQUEST SENSE: 18 bytes of "no sense".
+            // REQUEST SENSE: qemu's cmd_request_sense reply: fixed-format sense header
+            //   [0] = 0x70 | 0x80 (current error, valid), [2] = sense key, [7] = 10,
+            //   [12] = ASC; transfer min(18, cdb[4]).
+            // MEASURED (ReactOS): with an all-zero 18-byte reply the AHCI driver looped
+            // REQUEST SENSE/TEST UNIT READY ~26,000 times per boot instead of proceeding.
             0x03 => {
-                let d = [0u8; 18];
-                if !self.dma_write(mem, prdt_gpa, prdt_len, &d) {
+                let mut d = [0u8; 18];
+                d[0] = 0x70 | 0x80;
+                d[7] = 10;
+                let max_len = cdb[4] as usize;
+                let n = if max_len == 0 { d.len() } else { max_len.min(d.len()) };
+                if !self.dma_write(mem, prdt_gpa, prdt_len, &d[..n]) {
                     return Err(());
                 }
-                Ok(d.len())
+                Ok(n)
             }
             // READ CAPACITY(10): last LBA and 2048-byte block size, big-endian.
             0x25 => {
@@ -1141,6 +1205,7 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                         // 1|2) with ST/FRE clear. We zeroed it; AROS then wrote PxCMD=0 and stopped.
                         p.cmd = if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() { 0x6 } else { 0 };
                         p.is = 0;
+                        p.pending_ci = 0;
                     }
                 } else {
                     self.ghc = val;
@@ -1180,26 +1245,46 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                         // PxCMD.CR forever (10000+ reads) waiting for "command complete" that never came
                         // -> it never read the Hurd disk. Keep the guest's ST/FRE, force CR/FR clear.
                         self.ports[idx].cmd = if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() {
-                            // qemu's ich9-ahci: a write with ICC!=0 (bits 28..31) is an HBA-initiated
-                            // interface state change; it is accepted and completes with ST=1, and ICC
-                            // reads back 0. MEASURED: AROS writes PxCMD=0x10000016 and then polls for
-                            // ST/CR (qemu reads back 0xc017). We previously dropped ST so AROS looped.
-                            let mut nv = val & !0xf000_0000;
-                            if (val >> 28) & 0xf != 0 {
-                                nv |= PX_CMD_ST;
+                            // qemu ahci_port_write: pr->cmd = (old & RO_MASK) | (val & ~(RO_MASK|ICC));
+                            // i.e. KEEP every guest-writable bit (ST, SUD, POD, FRE, ...), only force
+                            // ICC (28..31) to 0 and let CR/FR be derived read-only status. MEASURED
+                            // (ReactOS): it writes PxCMD=0x100c017 (ICC=1, SUD/POD, ST=1) and qemu reads
+                            // back 0xc017; masking to ST|FRE dropped ST and ReactOS then looped on 0xa1.
+                            let old = self.ports[idx].cmd;
+                            let newc = (old & (PX_CMD_CR | PX_CMD_FR))
+                                | (val & !0xf000_0000 & !(PX_CMD_CR | PX_CMD_FR));
+                            // qemu ahci_port_write: clearing ST discards pending cmd_issue bits.
+                            if old & PX_CMD_ST != 0 && newc & PX_CMD_ST == 0 {
+                                self.ports[idx].pending_ci = 0;
                             }
-                            nv & !(PX_CMD_CR | PX_CMD_FR)
+                            newc
                         } else {
                             val & (PX_CMD_ST | PX_CMD_FRE)
                         };
+                        // qemu calls check_cmd() after a PxCMD write: if ST is now enabled, run any
+                        // command-issue bits latched while ST was 0.
+                        if self.ports[idx].cmd & PX_CMD_ST != 0 && self.ports[idx].pending_ci != 0 {
+                            let mut bits = std::mem::take(&mut self.ports[idx].pending_ci);
+                            while bits != 0 {
+                                let slot = bits.trailing_zeros();
+                                self.execute(idx, slot, mem);
+                                bits &= bits - 1;
+                            }
+                        }
+
                     }
                     PX_CI => {
-                        // Execute every set command slot, then clear the issue bits.
-                        let mut bits = val;
-                        while bits != 0 {
-                            let slot = bits.trailing_zeros();
-                            self.execute(idx, slot, mem);
-                            bits &= bits - 1;
+                        // qemu ahci_port_write: pr->cmd_issue |= val; check_cmd() only runs them
+                        // when PxCMD.ST is set. Bits written while ST=0 are remembered and run when
+                        // ST is enabled (Redox ahcid writes PxCI first, then sets ST).
+                        self.ports[idx].pending_ci |= val;
+                        if self.ports[idx].cmd & PX_CMD_ST != 0 {
+                            let mut bits = std::mem::take(&mut self.ports[idx].pending_ci);
+                            while bits != 0 {
+                                let slot = bits.trailing_zeros();
+                                self.execute(idx, slot, mem);
+                                bits &= bits - 1;
+                            }
                         }
                         // CI is cleared by completion (level register, read returns 0).
                     }
