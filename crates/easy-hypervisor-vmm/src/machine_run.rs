@@ -1142,6 +1142,69 @@ impl MicroVm {
                 // delivering KVM_EXIT_SHUTDOWN - so ordinary sampling can only show "it was at X and
                 // then it was gone". MEASURED need: Sculpt's bender reaches 0x219a22 in long mode and
                 // then triple-faults; the exact faulting instruction is unreachable any other way.
+                // EHYP_HWBP=<hex addr>: hardware execute breakpoint (KVM_GUESTDBG_USE_HW_BP).
+                // On each hit the breakpoint is temporarily replaced by a single-step so execution
+                // advances past the instruction, then the breakpoint is re-armed once RIP moves on.
+                // Without the single-step step KVM re-delivers the same hit forever (the guest
+                // stays parked on the breakpoint instruction).
+                if let Ok(spec) = std::env::var("EHYP_HWBP") {
+                    if let Some(addr) =
+                        u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()
+                    {
+                        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+                        static HW_ARMED: AtomicBool = AtomicBool::new(false);
+                        static HW_STEPPING: AtomicBool = AtomicBool::new(false);
+                        static HW_COUNT: AtomicU64 = AtomicU64::new(0);
+                        let armed = HW_ARMED.load(Ordering::Relaxed);
+                        let stepping = HW_STEPPING.load(Ordering::Relaxed);
+                        if !armed {
+                            HW_ARMED.store(true, Ordering::Relaxed);
+                            let dbg = kvm_bindings::kvm_guest_debug {
+                                control: kvm_bindings::KVM_GUESTDBG_ENABLE
+                                    | kvm_bindings::KVM_GUESTDBG_USE_HW_BP,
+                                pad: 0,
+                                arch: kvm_bindings::kvm_guest_debug_arch {
+                                    debugreg: [addr, 0, 0, 0, 0, 0, 0, 0x1],
+                                },
+                            };
+                            let _ = v.vcpu_fd().set_guest_debug(&dbg);
+                            eprintln!("HWBP armed at {:#x}", addr);
+                        } else if let Ok(r) = v.vcpu_fd().get_regs() {
+                            if stepping && r.rip != addr {
+                                // instruction completed: re-arm the breakpoint
+                                HW_STEPPING.store(false, Ordering::Relaxed);
+                                let dbg = kvm_bindings::kvm_guest_debug {
+                                    control: kvm_bindings::KVM_GUESTDBG_ENABLE
+                                        | kvm_bindings::KVM_GUESTDBG_USE_HW_BP,
+                                    pad: 0,
+                                    arch: kvm_bindings::kvm_guest_debug_arch {
+                                        debugreg: [addr, 0, 0, 0, 0, 0, 0, 0x1],
+                                    },
+                                };
+                                let _ = v.vcpu_fd().set_guest_debug(&dbg);
+                            } else if !stepping && r.rip == addr {
+                                let n = HW_COUNT.fetch_add(1, Ordering::Relaxed);
+                                if n < 64 {
+                                    eprintln!(
+                                        "HWBP hit#{} rip={:#x} rsi={:#x} rdx={:#x} rcx={:#x} rdi={:#x} r8={:#x} rsp={:#x}",
+                                        n, r.rip, r.rsi, r.rdx, r.rcx, r.rdi, r.r8, r.rsp
+                                    );
+                                }
+                                // switch to single-step for one instruction
+                                HW_STEPPING.store(true, Ordering::Relaxed);
+                                let dbg = kvm_bindings::kvm_guest_debug {
+                                    control: kvm_bindings::KVM_GUESTDBG_ENABLE
+                                        | kvm_bindings::KVM_GUESTDBG_SINGLESTEP,
+                                    pad: 0,
+                                    arch: kvm_bindings::kvm_guest_debug_arch {
+                                        debugreg: [0; 8],
+                                    },
+                                };
+                                let _ = v.vcpu_fd().set_guest_debug(&dbg);
+                            }
+                        }
+                    }
+                }
                 if let Ok(spec) = std::env::var("EHYP_SINGLESTEP") {
                     let (lo, hi) = match spec.split_once('-') {
                         Some((a, b)) => (
