@@ -380,7 +380,12 @@ impl Devices {
         // HalpCalibrateStallExecution never saw its interrupt and spun at ~98% CPU while re-reading
         // the entire RTC block (~7400 register-0x71 reads/s against qemu's ~44/s).
         if self.cmos.advance_periodic(ns) {
-            if ctx.split_irqchip {
+            // EHYP_NO_RTC_IRQ: keep latching PF (so a polling guest sees register C change) but do
+            // NOT deliver IRQ8. Isolation switch: it distinguishes "the guest needs the interrupt"
+            // from "delivering it lands in a guest region that is holding a spinlock".
+            if std::env::var_os("EHYP_NO_RTC_IRQ").is_some() {
+                // fall through: PF stays latched, nothing is raised
+            } else if ctx.split_irqchip {
                 // Userspace 8259: assert IRQ8 as a level, then let pending_vector() drain it below.
                 self.pit_pic.set_line(8, true);
             } else {

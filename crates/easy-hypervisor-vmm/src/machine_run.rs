@@ -1246,7 +1246,43 @@ impl MicroVm {
                             }
                             1
                         }
-                        crate::hv::Exit::Io(crate::hv::IoAccess::MmioRead { .. }) => 2,
+                        crate::hv::Exit::Io(crate::hv::IoAccess::MmioRead { addr, .. }) => {
+                            // EHYP_MMIO_HOT: top MMIO read addresses per 4 s. A guest that stops doing
+                            // port I/O but keeps reading one MMIO page is polling a device register
+                            // (typically the LAPIC), which is a different stall from a port spin.
+                            if std::env::var_os("EHYP_MMIO_HOT").is_some() {
+                                static H: std::sync::OnceLock<
+                                    std::sync::Mutex<std::collections::HashMap<u64, u64>>,
+                                > = std::sync::OnceLock::new();
+                                static L: std::sync::OnceLock<std::sync::Mutex<std::time::Instant>> =
+                                    std::sync::OnceLock::new();
+                                let h = H.get_or_init(|| {
+                                    std::sync::Mutex::new(std::collections::HashMap::new())
+                                });
+                                if let Ok(mut g) = h.lock() {
+                                    // Exact address, not just the page: a LAPIC poll is almost always
+                                    // one register (ICR/IRR/ISR/EOI), and the page-level view cannot
+                                    // tell those apart.
+                                    *g.entry(*addr).or_insert(0) += 1;
+                                    let l = L.get_or_init(|| {
+                                        std::sync::Mutex::new(std::time::Instant::now())
+                                    });
+                                    if let Ok(mut lg) = l.lock() {
+                                        if lg.elapsed().as_secs() >= 4 {
+                                            let mut t: Vec<(u64, u64)> = g.drain().collect();
+                                            t.sort_by(|a, b| b.1.cmp(&a.1));
+                                            t.truncate(6);
+                                            tracing::warn!(
+                                                pages = ?t.iter().map(|(p, n)| (format!("{:#x}", p), n)).collect::<Vec<_>>(),
+                                                "MMIO_HOT"
+                                            );
+                                            *lg = std::time::Instant::now();
+                                        }
+                                    }
+                                }
+                            }
+                            2
+                        }
                         crate::hv::Exit::Io(crate::hv::IoAccess::MmioWrite { .. }) => 3,
                         crate::hv::Exit::Hlt => 4,
                         crate::hv::Exit::Shutdown => 5,
