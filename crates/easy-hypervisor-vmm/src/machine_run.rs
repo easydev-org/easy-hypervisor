@@ -193,12 +193,119 @@ impl MicroVm {
                 }
             });
         }
+        // DIAGNOSTIC: search guest RAM for an ASCII needle. `EHYP_SEARCH_MEM=<text>`.
+        //
+        // WHY: the kernel prints "Command Line: ..." from LoaderBlock->LoadOptions, and whether that
+        // string contains "DEBUG" decides EnableKd in KdInitSystem. Reading the string the kernel
+        // actually received settles that without guessing at loader behaviour.
+        if let Ok(needle) = std::env::var("EHYP_SEARCH_MEM") {
+            let mem = self.memory.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                let pat = needle.as_bytes().to_vec();
+                let mut buf = vec![0u8; 1 << 20];
+                let mut addr = 0u64;
+                let limit = 0x4000_0000u64;
+                let mut hits = 0;
+                while addr < limit {
+                    let n = buf.len();
+                    if mem.read_slice(&mut buf, vm_memory::GuestAddress(addr)).is_err() {
+                        break;
+                    }
+                    let mut i = 0usize;
+                    while i + pat.len() <= n {
+                        if &buf[i..i + pat.len()] == pat.as_slice() {
+                            let pa = addr + i as u64;
+                            // print the surrounding printable run
+                            let start = i.saturating_sub(16);
+                            let end = (i + 120).min(n);
+                            let run: String = buf[start..end]
+                                .iter()
+                                .map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' })
+                                .collect();
+                            eprintln!("SEARCH pa={:#x} ctx={:?}", pa, run);
+                            hits += 1;
+                            if hits >= 12 {
+                                eprintln!("SEARCH done");
+                                return;
+                            }
+                        }
+                        i += 1;
+                    }
+                    addr += n as u64;
+                }
+                eprintln!("SEARCH done hits={}", hits);
+            });
+        }
         // DIAGNOSTIC: find every loaded PE image in guest RAM. `EHYP_SCAN_PE=1`.
         //
         // Kernel-mode images are identity mapped with offset 0x80000000 (MEASURED: virt
         // 0x80494ed2 -> phys 0x494ed2), so an image whose physical start is X runs at
         // 0x80000000 + X. That lets a sampled RIP be attributed to the right module instead of
         // being guessed from two known bases.
+        // DIAGNOSTIC: dump guest *virtual* memory at a fixed address, translated through the live
+        // CR3. `EHYP_DUMP_VA=<hex>` (e.g. 0xaf779340) with optional `EHYP_DUMP_LEN` (default 0x100).
+        //
+        // WHY: a stall or exception loop can only be explained from the structures the kernel is
+        // looking at. MEASURED need on ReactOS: the ring showed a repeating
+        // KdpReport -> KiDispatchException -> KdExitDebugger -> KiRestoreProcessorControlState cycle,
+        // and telling which exception it was required reading the KTRAP_FRAME / EXCEPTION_RECORD that
+        // live on that stack, which a guest-physical dump cannot locate without the page walk.
+        if let Some(va) = std::env::var("EHYP_DUMP_VA").ok().and_then(|v| {
+            let t = v.trim();
+            u64::from_str_radix(t.trim_start_matches("0x"), 16).ok()
+        }) {
+            let len: u64 = std::env::var("EHYP_DUMP_LEN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0x100);
+            let mem = self.memory.clone();
+            std::thread::spawn(move || {
+                for round in 0..6 {
+                    std::thread::sleep(std::time::Duration::from_secs(12));
+                    // The vCPU's CR3 is published by the sampler when enabled; otherwise use the one
+                    // captured here (EHYP_DUMP_CR3) so the dump works without the sampler on.
+                    let cr3 = std::env::var("EHYP_DUMP_CR3")
+                        .ok()
+                        .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+                        .unwrap_or_else(|| {
+                            crate::control::SAMPLE_CR3.load(std::sync::atomic::Ordering::Relaxed)
+                        });
+                    if cr3 == 0 {
+                        eprintln!("DUMP_VA round={} cr3=0 (no paging?)", round);
+                        continue;
+                    }
+                    let mut out = String::new();
+                    out.push_str(&format!("DUMP_VA round={} va={:#x} cr3={:#x} len={:#x}\n", round, va, cr3, len));
+                    let mut off = 0u64;
+                    while off < len {
+                        let a = va + off;
+                        match virt_to_phys(&mem, cr3, a)
+                            .or_else(|| virt_to_phys32(&mem, cr3, a))
+                        {
+                            Some(pa) => {
+                                let mut b = [0u8; 16];
+                                let n = ((len - off).min(16)) as usize;
+                                if mem.read_slice(&mut b[..n], vm_memory::GuestAddress(pa)).is_ok() {
+                                    let hex: Vec<String> =
+                                        b[..n].iter().map(|x| format!("{:02x}", x)).collect();
+                                    let asc: String = b[..n]
+                                        .iter()
+                                        .map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' })
+                                        .collect();
+                                    out.push_str(&format!("  {:#010x} (pa {:#x}): {}  {}\n", a, pa, hex.join(" "), asc));
+                                }
+                            }
+                            None => {
+                                out.push_str(&format!("  {:#010x}: <unmapped>\n", a));
+                            }
+                        }
+                        off += 16;
+                    }
+                    eprintln!("{}", out);
+                }
+            });
+        }
         if std::env::var_os("EHYP_SCAN_PE").is_some() {
             let mem = self.memory.clone();
             std::thread::spawn(move || {

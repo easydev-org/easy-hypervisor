@@ -189,7 +189,7 @@ impl Uart8250 {
 pub fn port_offset(port: u16) -> Option<u8> {
     if (0x3F8..=0x3FF).contains(&port) {
         Some((port - 0x3F8) as u8)
-    } else if (0x2F8..=0x2FF).contains(&port) {
+    } else if (0x2F8..=0x2FF).contains(&port) && std::env::var_os("EHYP_NO_COM2").is_none() {
         Some((port - 0x2F8) as u8)
     } else {
         None
