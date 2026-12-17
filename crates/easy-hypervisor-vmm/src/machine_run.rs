@@ -1008,20 +1008,37 @@ impl MicroVm {
                         static DUMPED: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
                         if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            // EHYP_RIP_RING_EVERY=<secs>: re-dump every N seconds (overwriting
+                            // /tmp/ehyp_rip_ring.txt) instead of once at 90 s. Needed to see what the
+                            // guest is doing BETWEEN debugger entries: the guest only reaches the
+                            // debugger ~1x/second, so a single dump almost always lands inside the
+                            // debugger's own poll loop.
+                            let every: u64 = std::env::var("EHYP_RIP_RING_EVERY")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0);
+                            let first: u64 = if every > 0 { every } else { 90 };
                             std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_secs(90));
-                                if let Some(ring) = RIP_RING.get() {
-                                    if let Ok(q) = ring.lock() {
-                                        let mut out = String::with_capacity(q.len() * 32);
-                                        for (rip, cr3, rsp) in q.iter() {
-                                            out.push_str(&format!(
-                                                "rip={:#x} cr3={:#x} rsp={:#x}\n",
-                                                rip, cr3, rsp
-                                            ));
+                                let mut t = first;
+                                loop {
+                                    std::thread::sleep(std::time::Duration::from_secs(t));
+                                    if let Some(ring) = RIP_RING.get() {
+                                        if let Ok(q) = ring.lock() {
+                                            let mut out = String::with_capacity(q.len() * 32);
+                                            for (rip, cr3, rsp) in q.iter() {
+                                                out.push_str(&format!(
+                                                    "rip={:#x} cr3={:#x} rsp={:#x}\n",
+                                                    rip, cr3, rsp
+                                                ));
+                                            }
+                                            let _ = std::fs::write("/tmp/ehyp_rip_ring.txt", out);
+                                            eprintln!("RIP_RING dumped {} entries", q.len());
                                         }
-                                        let _ = std::fs::write("/tmp/ehyp_rip_ring.txt", out);
-                                        eprintln!("RIP_RING dumped {} entries", q.len());
                                     }
+                                    if every == 0 {
+                                        break;
+                                    }
+                                    t = every;
                                 }
                             });
                         }
