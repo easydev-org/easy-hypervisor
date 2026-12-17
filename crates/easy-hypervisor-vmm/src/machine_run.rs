@@ -101,6 +101,41 @@ impl MicroVm {
         {
             use std::os::unix::io::AsRawFd;
         }
+        if std::env::var_os("EHYP_DUMP_IRQCHIP").is_some() {
+            // DIAGNOSTIC: dump the in-kernel IOAPIC/PIC state periodically so we can see whether the
+            // guest actually programmed the GSI (e.g. AHCI INTx 11) and whether the LAPIC has pending
+            // IRR bits.
+            let vm = self.vm.clone();
+            std::thread::spawn(move || {
+                for round in 0..30 {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let mut chip: kvm_bindings::kvm_irqchip = Default::default();
+                    chip.chip_id = kvm_bindings::KVM_IRQCHIP_IOAPIC;
+                    match vm.get_irqchip(&mut chip) {
+                        Ok(()) => {
+                            // SAFETY: chip_id selects the ioapic union member.
+                            let io = unsafe { &chip.chip.ioapic };
+                            let mut out = format!("IRQCHIP round={} ioapic id={} sel={:#x}\n", round, io.id, io.ioregsel);
+                            for i in 0..24usize {
+                                let bits = unsafe { io.redirtbl[i].bits };
+                                out.push_str(&format!("  rte[{:2}]={:#018x}\n", i, bits));
+                            }
+                            out.push_str(&format!("  irr={:#x}\n", io.irr));
+                            eprint!("{}", out);
+                        }
+                        Err(e) => eprintln!("IRQCHIP get_ioapic err={}", e),
+                    }
+                    for (name, id) in [("pic0", kvm_bindings::KVM_IRQCHIP_PIC_MASTER), ("pic1", kvm_bindings::KVM_IRQCHIP_PIC_SLAVE)] {
+                        let mut c2: kvm_bindings::kvm_irqchip = Default::default();
+                        c2.chip_id = id;
+                        if vm.get_irqchip(&mut c2).is_ok() {
+                            let p = unsafe { &c2.chip.pic };
+                            eprintln!("IRQCHIP {} irr={:#x} imr={:#x} isr={:#x} elcr={:#x} base={:#x}", name, p.irr, p.imr, p.isr, p.elcr, p.irq_base);
+                        }
+                    }
+                }
+            });
+        }
         if std::env::var_os("EHYP_DUMP_RIP").is_some() {
             let mem = self.memory.clone();
             std::thread::spawn(move || {
@@ -1398,6 +1433,40 @@ impl MicroVm {
                                     t = every;
                                 }
                             });
+                        }
+                    }
+                }
+                if std::env::var_os("EHYP_DUMP_LAPIC").is_some() {
+                    // DIAGNOSTIC: periodically dump the BSP LAPIC registers relevant to legacy-PIC
+                    // delivery (LVT0 ExtINT, SVR, TPR/PPR, IRR/ISR) while the guest runs.
+                    static LAST_LAPIC: std::sync::OnceLock<
+                        std::sync::Mutex<std::time::Instant>,
+                    > = std::sync::OnceLock::new();
+                    let lm = LAST_LAPIC.get_or_init(|| std::sync::Mutex::new(std::time::Instant::now()));
+                    let due = lm
+                        .lock()
+                        .map(|mut g| {
+                            if g.elapsed().as_secs() >= 2 {
+                                *g = std::time::Instant::now();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if due {
+                        if let Ok(l) = v.vcpu_fd().get_lapic() {
+                            let rb = |off: usize| -> u32 { (l.regs[off] as u8) as u32 };
+                            let rd = |off: usize| -> u32 {
+                                rb(off) | (rb(off + 1) << 8) | (rb(off + 2) << 16) | (rb(off + 3) << 24)
+                            };
+                            let irr: u32 = (0..8).map(|i| rb(0x200 + i) << (8 * i)).fold(0, |a, b| a | b);
+                            let isr: u32 = (0..8).map(|i| rb(0x100 + i) << (8 * i)).fold(0, |a, b| a | b);
+                            eprintln!(
+                                "LAPIC lvt0={:#010x} lvt1={:#010x} lvtt={:#010x} svr={:#010x} tpr={:#010x} ppr={:#010x} apr={:#010x} irr={:#010x} isr={:#010x} id={:#010x}",
+                                rd(0x350), rd(0x360), rd(0x320), rd(0xf0), rd(0x80), rd(0xa0),
+                                rd(0x90), irr, isr, rd(0x20)
+                            );
                         }
                     }
                 }

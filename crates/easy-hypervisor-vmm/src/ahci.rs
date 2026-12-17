@@ -97,6 +97,8 @@ struct Port {
     pending_ci: u32,
     /// Last time this port raised its level INTx edge, for the re-assert throttle (see irq_actions).
     irq_last: Option<std::time::Instant>,
+    /// True while the INTx line is asserted (EHYP_AHCI_LEVEL_IRQ level-semantics mode).
+    irq_asserted: bool,
 }
 
 impl Port {
@@ -111,6 +113,7 @@ impl Port {
             is: 0,
             pending_ci: 0,
             irq_last: None,
+            irq_asserted: false,
         }
     }
 
@@ -125,6 +128,7 @@ impl Port {
             is: 0,
             pending_ci: 0,
             irq_last: None,
+            irq_asserted: false,
         }
     }
 
@@ -1029,8 +1033,40 @@ impl PciDeviceInfo for Ahci {
                 port.irq_last = None;
             }
         }
-        // MSI is edge-delivered directly (take_pending_msi), so the level re-assert is INTx-only.
-        if due && !(self.msi_enabled && self.msi_addr != 0) {
+        // MSI is edge-delivered directly (take_pending_msi), so INTx level state is only driven
+        // when MSI is off.
+        //
+        // DEFAULT: true LEVEL semantics for INTx. Assert once while (PxIE & PxIS) != 0 and deassert
+        // once the guest clears PxIS. MEASURED (ReactOS): its kernel uses the 8259 PIC with the
+        // slave ELCR marking IRQ3 (GSI11) level-triggered; KVM's irqfd path emulates a level line as
+        // a short edge pulse (set_irq(1) then set_irq(0)), which a level-triggered PIC discards
+        // before the vCPU runs, so ReactOS never saw an AHCI interrupt and spun on IDENTIFY PACKET
+        // (0xa1). With a real KVM_IRQ_LINE level (see Devices::inject_irq) ReactOS runs its full
+        // ATAPI driver (5072 READ(10)s, matching qemu's 5041). Opt out with EHYP_AHCI_EDGE_IRQ=1.
+        if self.msi_enabled && self.msi_addr != 0 {
+            for p in self.ports.iter_mut() {
+                p.irq_asserted = false;
+            }
+            return (false, false);
+        }
+        if std::env::var_os("EHYP_AHCI_EDGE_IRQ").is_none() {
+            let pending = self.ports.iter().any(|p| (p.ie & p.is) != 0);
+            let asserted = self.ports.iter().any(|p| p.irq_asserted);
+            if pending && !asserted {
+                for p in self.ports.iter_mut() {
+                    p.irq_asserted = true;
+                }
+                return (true, false);
+            }
+            if !pending && asserted {
+                for p in self.ports.iter_mut() {
+                    p.irq_asserted = false;
+                }
+                return (false, true);
+            }
+            return (false, false);
+        }
+        if due {
             return (true, false);
         }
         (false, false)

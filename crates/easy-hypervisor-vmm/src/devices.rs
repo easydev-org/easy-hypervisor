@@ -271,6 +271,13 @@ impl Devices {
                 }
                 Some(None) => { /* RTE not programmed yet; nothing to deliver */ }
                 None => {
+                    if gsi == 11 && std::env::var_os("EHYP_AHCI_EDGE_IRQ").is_none() {
+                        // Direct LEVEL line for AHCI INTx: the AHCI model reports a true level
+                        // (asserted while PxIE & PxIS != 0, deasserted when PxIS is cleared), which
+                        // level-triggered PIC/IOAPIC pins need (ReactOS 8259 slave ELCR=level).
+                        let _ = ctx.vm.set_irq_line(gsi, true);
+                        return;
+                    }
                     // In-kernel IOAPIC/PIC (gsi<24). Prefer a registered KVM_IRQFD for this GSI —
                     // MEASURED that KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on HLT, while a
                     // KVM_IRQFD write does. That was THE bug: a virtio-blk completion raised while the
@@ -295,6 +302,10 @@ impl Devices {
                 }
             }
         } else {
+            if gsi == 11 && std::env::var_os("EHYP_AHCI_EDGE_IRQ").is_none() {
+                let _ = ctx.vm.set_irq_line(gsi, false);
+                return;
+            }
             match self.virtio_msi_latch.get_mut(gsi as usize) {
                 Some(latched) if *latched => {
                     *latched = false;
