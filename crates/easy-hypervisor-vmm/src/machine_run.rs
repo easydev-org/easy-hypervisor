@@ -1192,15 +1192,45 @@ impl MicroVm {
                             // instruction of Genode kernel (0xffffffc000054e31), so gating the record
                             // on the range silently drops it.
                             if ARMED.load(std::sync::atomic::Ordering::Relaxed) {
+                                static LEFT: std::sync::atomic::AtomicBool =
+                                    std::sync::atomic::AtomicBool::new(false);
                                 let ring = STEP_RING.get_or_init(|| {
                                     std::sync::Mutex::new(std::collections::VecDeque::new())
                                 });
                                 if let Ok(mut q) = ring.lock() {
-                                    if q.len() >= 400 {
+                                    if q.len() >= 200000 {
                                         q.pop_front();
                                     }
                                     let cr3 = v.vcpu_fd().get_sregs().map(|s| s.cr3).unwrap_or(0);
                                     q.push_back((r.rip, r.rsp, r.rflags, r.rcx, r.rax, cr3));
+                                    // EHYP_SINGLESTEP stops and dumps the first time RIP leaves the
+                                    // arming range, so the interesting window is not pushed out of
+                                    // the 400-entry ring by a later kernel entry. (Measured need:
+                                    // arming on 0x215700..0x216000 to catch the page-table loop, then
+                                    // the kernel entry at 0xffffffc0... overwrote the ring.)
+                                    let left = r.rip < lo || r.rip >= hi;
+                                    if left && !LEFT.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                        eprintln!(
+                                            "SINGLESTEP left range at rip={:#x}, {} steps:",
+                                            r.rip,
+                                            q.len()
+                                        );
+                                        for (rip, rsp, fl, rcx, rax, cr3) in q.iter() {
+                                            eprintln!(
+                                                "  STEP rip={:#x} rsp={:#x} rflags={:#x} rcx={:#x} rax={:#x} cr3={:#x}",
+                                                rip, rsp, fl, rcx, rax, cr3
+                                            );
+                                        }
+                                        q.clear();
+                                        let off = kvm_bindings::kvm_guest_debug {
+                                            control: 0,
+                                            pad: 0,
+                                            arch: kvm_bindings::kvm_guest_debug_arch {
+                                                debugreg: [0; 8],
+                                            },
+                                        };
+                                        let _ = v.vcpu_fd().set_guest_debug(&off);
+                                    }
                                 }
                             }
                         }
