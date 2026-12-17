@@ -1110,6 +1110,12 @@ impl MicroVm {
         let int_devices = self.devices.clone();
         let int_ctx = self.ctx.clone();
         let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu);
+        // EHYP_SINGLESTEP ring: last single-stepped RIPs, dumped on Shutdown from on_exit (the
+        // in-loop dumper below only fires when RIP leaves the range, and a triple fault happens
+        // inside it). Module-scope so both closures can reach it.
+        static STEP_RING: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64, u64)>>,
+        > = std::sync::OnceLock::new();
         let _ = crate::vp::run_vp_with(
             &mut bsp_hv,
             // before_run: cooperative yield, stop, pause + snapshot, top-of-loop IRQ drive, timer publish.
@@ -1130,6 +1136,76 @@ impl MicroVm {
                 // 64k RIPs dumped after the guest goes quiet showed exactly which instructions ran in
                 // the final seconds. It is what distinguished "we reach 0x8092f910 and leave" from
                 // qemu's "we reach 0x8092f357 (interrupt return) over and over".
+                // EHYP_SINGLESTEP=<from>-<to> (hex): single-step the guest once RIP is inside the
+                // range, printing every step's RIP and the last instruction bytes. Needed because a
+                // fault in a guest that has no IDT becomes a triple fault, and KVM resets RIP before
+                // delivering KVM_EXIT_SHUTDOWN - so ordinary sampling can only show "it was at X and
+                // then it was gone". MEASURED need: Sculpt's bender reaches 0x219a22 in long mode and
+                // then triple-faults; the exact faulting instruction is unreachable any other way.
+                if let Ok(spec) = std::env::var("EHYP_SINGLESTEP") {
+                    let (lo, hi) = match spec.split_once('-') {
+                        Some((a, b)) => (
+                            u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).unwrap_or(0),
+                            u64::from_str_radix(b.trim().trim_start_matches("0x"), 16).unwrap_or(0),
+                        ),
+                        None => (0, 0),
+                    };
+                    if lo != 0 && hi > lo {
+                        if let Ok(r) = v.vcpu_fd().get_regs() {
+                            static ARMED: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
+                            let armed_now = ARMED.load(std::sync::atomic::Ordering::Relaxed);
+                            if r.rip >= lo && r.rip < hi && !armed_now {
+                                if ARMED.swap(true, std::sync::atomic::Ordering::Relaxed) == false {
+                                    let mut dbg = kvm_bindings::kvm_guest_debug {
+                                        control: kvm_bindings::KVM_GUESTDBG_ENABLE
+                                            | kvm_bindings::KVM_GUESTDBG_SINGLESTEP
+                                            // EHYP_SINGLESTEP_BLOCKIRQ: also mask interrupt
+                                            // injection. DIAGNOSTIC: Sculpt's bender does
+                                            // `call kernel_entry` where the first instruction is
+                                            // `sti; cpuid` while IDT is still the reset one, so a
+                                            // pending interrupt delivered at that `sti` would fault
+                                            // with no IDT -> triple fault. Blocking IRQs here tests
+                                            // exactly that.
+                                            | if std::env::var_os("EHYP_SINGLESTEP_BLOCKIRQ").is_some() {
+                                                kvm_bindings::KVM_GUESTDBG_BLOCKIRQ
+                                            } else {
+                                                0
+                                            },
+                                        pad: 0,
+                                        arch: kvm_bindings::kvm_guest_debug_arch {
+                                            debugreg: [0; 8],
+                                        },
+                                    };
+                                    dbg.pad = 0;
+                                    match v.vcpu_fd().set_guest_debug(&dbg) {
+                                        Ok(()) => eprintln!(
+                                            "SINGLESTEP armed at rip={:#x}",
+                                            r.rip
+                                        ),
+                                        Err(e) => eprintln!("SINGLESTEP set_guest_debug failed: {e}"),
+                                    }
+                                }
+                            }
+                            // Record on EVERY loop iteration while single-stepping, wherever RIP is:
+                            // the arming range is in bender, but the step that faults is the first
+                            // instruction of Genode kernel (0xffffffc000054e31), so gating the record
+                            // on the range silently drops it.
+                            if ARMED.load(std::sync::atomic::Ordering::Relaxed) {
+                                let ring = STEP_RING.get_or_init(|| {
+                                    std::sync::Mutex::new(std::collections::VecDeque::new())
+                                });
+                                if let Ok(mut q) = ring.lock() {
+                                    if q.len() >= 400 {
+                                        q.pop_front();
+                                    }
+                                    let cr3 = v.vcpu_fd().get_sregs().map(|s| s.cr3).unwrap_or(0);
+                                    q.push_back((r.rip, r.rsp, r.rflags, r.rcx, r.rax, cr3));
+                                }
+                            }
+                        }
+                    }
+                }
                 static RIP_RING: std::sync::OnceLock<
                     std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64, u64)>>,
                 > = std::sync::OnceLock::new();
@@ -1358,6 +1434,18 @@ impl MicroVm {
             },
             // on_exit: metrics + debug exit profile.
             |ex| {
+                if matches!(ex, crate::hv::Exit::Shutdown) {
+                    if let Some(ring) = STEP_RING.get() {
+                        if let Ok(q) = ring.lock() {
+                            if !q.is_empty() {
+                                eprintln!("SINGLESTEP fault: last {} single-stepped RIPs:", q.len());
+                                for (rip, rsp, fl, rcx, rax, cr3) in q.iter() {
+                                    eprintln!("  STEP rip={:#x} rsp={:#x} rflags={:#x} rcx={:#x} rax={:#x} cr3={:#x}", rip, rsp, fl, rcx, rax, cr3);
+                                }
+                            }
+                        }
+                    }
+                }
                 metrics::global().record_exit(match ex {
                     crate::hv::Exit::Io(crate::hv::IoAccess::PioIn { .. }) => metrics::ExitKind::IoIn,
                     crate::hv::Exit::Io(crate::hv::IoAccess::PioOut { .. }) => metrics::ExitKind::IoOut,
