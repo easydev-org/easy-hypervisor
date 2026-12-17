@@ -603,6 +603,16 @@ impl PciDeviceInfo for Vga {
     fn device_id(&self) -> u16 {
         0x1111 // qemu stdvga device
     }
+    /// MEASURED against qemu q35 + `-device VGA`: its PCI subsystem is 1af4:1100
+    /// (SUBSYS_11001AF4). ReactOS's vbemp/framebuf VBE driver matches that subsystem id; with our
+    /// default 1234:1111 it rejected the adapter (videoprt HwFindAdapter vpStatus=0x37) and loaded
+    /// the legacy vgaddi text driver instead, leaving the screen black.
+    fn subsystem_vendor_id(&self) -> u16 {
+        0x1af4
+    }
+    fn subsystem_id(&self) -> u16 {
+        0x1100
+    }
     fn class(&self) -> (u8, u8, u8) {
         (0x03, 0x00, 0x00) // display, VGA
     }
@@ -617,21 +627,61 @@ impl PciDeviceInfo for Vga {
         VGA_ROM_STAGE_ADDR as u32
     }
     fn bars(&self) -> Vec<Bar> {
-        // BAR0 = linear framebuffer; BAR1 = legacy VGA register I/O window (0x30 bytes = 0x3B0..0x3DF).
-        // Haiku's loader maps the I/O BAR and drives the CRTC/DAC/sequencer/graphics registers through
-        // it (offset 0 => 0x3B0). Without it the loader polls non-existent ports (base+0x28 etc), gets
-        // 0xff, concludes there is no usable display hardware, and stalls on its splash.
-        // (Comment below describes BAR0.)
-        // BAR0 = linear framebuffer (prefetchable memory in reality; a plain mem BAR works). BAR2 =
-        // the legacy I/O register window (Bochs uses 0x1CE/0x1CF, which are NOT here — those are
-        // handled by the machine's port dispatcher; this BAR is a placeholder for drivers that map it).
-        vec![Bar::mem(LFB_SIZE as u64), Bar::io(0x40)]
+        // Match qemu's `-device VGA` (stdvga) PCI layout exactly (MEASURED with `info pci`):
+        //   BAR0: 16 MiB linear framebuffer
+        //   BAR1: absent (size 0)
+        //   BAR2: 0x1000-byte MMIO window: 0x400 = legacy VGA ports remapped (port 0x3C0 + off),
+        //         0x500 = Bochs dispi registers (index = (off-0x500)>>1, 16-bit data)
+        // ReactOS's bochsmp.sys miniport REQUIRES the second access range to be a 0x1000 memory BAR
+        // and drives the dispi registers through mapped+0x500 (and the attribute controller at
+        // mapped+0x400); with the old 0x40-byte I/O BAR it logged "Bochs: invalid access ranges
+        // (size 0x40)" and the display stayed black.
+        vec![Bar::mem(LFB_SIZE as u64), Bar::mem(0), Bar::mem(0x1000)]
     }
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
-        // bar 1 = legacy VGA register I/O window (0x3B0..0x3DF), offset 0 == 0x3B0.
         if bar == 1 {
+            // Legacy I/O-window behaviour (kept for any guest that still addresses it as BAR1):
+            // offset 0 == port 0x3B0.
             for (k, b) in data.iter_mut().enumerate() {
                 *b = self.legacy_io((offset as u16) + k as u16, false, 0).unwrap_or(0xff);
+            }
+            return;
+        }
+        if bar == 2 {
+            // qemu pci_std_vga_mmio_region_init: subregions at 0x400 (VGA ports 0x3C0..) and
+            // 0x500 (Bochs dispi, index = (addr)>>1).
+            let off = offset as usize;
+            if (0x400..0x4e0).contains(&off) {
+                let base = (off - 0x400) as u16 + 0x3c0;
+                let mut val = 0u16;
+                for k in 0..data.len().min(2) {
+                    let v = self.legacy_io(base + k as u16, false, 0).unwrap_or(0xff) as u16;
+                    val |= v << (8 * k);
+                    if data.len() == 1 || k == 0 {
+                        // handled below for single bytes
+                    }
+                }
+                if data.len() == 1 {
+                    data[0] = val as u8;
+                } else {
+                    for (k, b) in data.iter_mut().enumerate() {
+                        *b = if k < 2 { (val >> (8 * k)) as u8 } else { 0 };
+                    }
+                }
+                return;
+            }
+            if (0x500..0x600).contains(&off) {
+                let index = ((off - 0x500) >> 1) as u16;
+                self.dispi_write_index(index);
+                let v = self.dispi_read();
+                let bytes = v.to_le_bytes();
+                for (k, b) in data.iter_mut().enumerate() {
+                    *b = bytes.get(k).copied().unwrap_or(0);
+                }
+                return;
+            }
+            for b in data.iter_mut() {
+                *b = 0xff;
             }
             return;
         }
@@ -667,6 +717,29 @@ impl PciDevice for Vga {
         if bar == 1 {
             for (k, b) in data.iter().enumerate() {
                 let _ = self.legacy_io((offset as u16) + k as u16, true, *b);
+            }
+            return;
+        }
+        if bar == 2 {
+            let off = offset as usize;
+            if (0x400..0x4e0).contains(&off) {
+                let base = (off - 0x400) as u16 + 0x3c0;
+                for (k, b) in data.iter().enumerate() {
+                    if k < 2 {
+                        let _ = self.legacy_io(base + k as u16, true, *b);
+                    }
+                }
+                return;
+            }
+            if (0x500..0x600).contains(&off) {
+                let index = ((off - 0x500) >> 1) as u16;
+                let mut v = [0u8; 2];
+                for (i, b) in data.iter().take(2).enumerate() {
+                    v[i] = *b;
+                }
+                self.dispi_write_index(index);
+                self.dispi_write(u16::from_le_bytes(v));
+                return;
             }
             return;
         }

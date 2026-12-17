@@ -468,6 +468,11 @@ pub trait PciDeviceInfo: Send {
     fn subsystem_id(&self) -> u16 {
         self.device_id()
     }
+    /// PCI subsystem vendor id (config 0x2c). Defaults to the device vendor id; devices that should
+    /// present a qemu-compatible subsystem (stdvga: 1af4:1100) override it.
+    fn subsystem_vendor_id(&self) -> u16 {
+        self.vendor_id()
+    }
     fn header_type(&self) -> u8 {
         0x00
     } // single-function type-0
@@ -690,8 +695,8 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             0x0f => 0x00, // BIST
             // BARs start at 0x10; each memory BAR is 4 bytes (or 8 for 64-bit), I/O 4 bytes.
             0x10..=0x27 => self.bar_byte(slot, off),
-            0x2c => (vid & 0xff) as u8, // subsystem vendor = vendor for simplicity
-            0x2d => (vid >> 8) as u8,
+            0x2c => (slot.dev_obj.subsystem_vendor_id() & 0xff) as u8, // subsystem vendor
+            0x2d => (slot.dev_obj.subsystem_vendor_id() >> 8) as u8,
             0x2e => (slot.dev_obj.subsystem_id() & 0xff) as u8, // subsystem id (virtio: device type)
             0x2f => (slot.dev_obj.subsystem_id() >> 8) as u8,
             // 0x30..0x33 = Expansion ROM base address register. Non-zero tells SeaBIOS the device
