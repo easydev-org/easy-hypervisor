@@ -193,6 +193,47 @@ impl MicroVm {
                 }
             });
         }
+        // DIAGNOSTIC: dump guest PHYSICAL memory directly. `EHYP_DUMP_PA=<hex>` (+ EHYP_DUMP_LEN),
+        // repeated every 12 s. Unlike EHYP_DUMP_VA this needs no page tables, so it works before the
+        // guest has built them - which is the case for the kernel's data segment early in boot
+        // (MEASURED: KiBugCheckData at 0x8062a4f4 walked to "<unmapped>" right when it mattered).
+        if let Some(pa) = std::env::var("EHYP_DUMP_PA").ok().and_then(|v| {
+            let t = v.trim();
+            u64::from_str_radix(t.trim_start_matches("0x"), 16).ok()
+        }) {
+            let len: u64 = std::env::var("EHYP_DUMP_LEN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0x40);
+            let mem = self.memory.clone();
+            std::thread::spawn(move || {
+                for round in 0..8 {
+                    std::thread::sleep(std::time::Duration::from_secs(12));
+                    let mut out = String::new();
+                    out.push_str(&format!("DUMP_PA round={} pa={:#x} len={:#x}\n", round, pa, len));
+                    let mut off = 0u64;
+                    while off < len {
+                        let a = pa + off;
+                        let mut b = [0u8; 16];
+                        let n = ((len - off).min(16)) as usize;
+                        match mem.read_slice(&mut b[..n], vm_memory::GuestAddress(a)) {
+                            Ok(()) => {
+                                let hex: Vec<String> =
+                                    b[..n].iter().map(|x| format!("{:02x}", x)).collect();
+                                let asc: String = b[..n]
+                                    .iter()
+                                    .map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' })
+                                    .collect();
+                                out.push_str(&format!("  {:#010x}: {}  {}\n", a, hex.join(" "), asc));
+                            }
+                            Err(_) => out.push_str(&format!("  {:#010x}: <out of RAM>\n", a)),
+                        }
+                        off += 16;
+                    }
+                    eprintln!("{}", out);
+                }
+            });
+        }
         // DIAGNOSTIC: search guest RAM for an ASCII needle. `EHYP_SEARCH_MEM=<text>`.
         //
         // WHY: the kernel prints "Command Line: ..." from LoaderBlock->LoadOptions, and whether that

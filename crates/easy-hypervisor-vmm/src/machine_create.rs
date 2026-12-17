@@ -132,7 +132,15 @@ impl MicroVm {
         }
         // Legacy MP table for non-ACPI guests (NetBSD/FreeBSD MICROVM kernels). Harmless for Linux.
         if config.mptable {
-            mptable::install(&mem, config.vcpus.max(1), virtio_irq_base)?;
+            // EASY_HYPERVISOR_NO_MPTABLE: skip the legacy MP table and leave only ACPI/MADT.
+            // DIAGNOSTIC ONLY - it exists because ReactOS bugchecks with code 0x69
+            // (MULTIPROCESSOR_CONFIGURATION_NOT_SUPPORTED) on this image, and the quickest way to
+            // test "the MP table is what it objects to" is to not publish one at all.
+            if std::env::var_os("EASY_HYPERVISOR_NO_MPTABLE").is_none() {
+                mptable::install(&mem, config.vcpus.max(1), virtio_irq_base)?;
+            } else {
+                tracing::warn!("EASY_HYPERVISOR_NO_MPTABLE: legacy MP table not installed");
+            }
         }
 
         // 2. WRITE THE BOOT PARAMETERS FOR THE CHOSEN PROTOCOL ===============================
