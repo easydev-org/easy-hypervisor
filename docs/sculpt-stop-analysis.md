@@ -256,3 +256,42 @@ fails) is the open question.
    reached via FADT at 0x7e00206. The ehyp DSDT has a _PRT with direct GSIs
    (0x0b,0x10,0x12) and no LNKA/PIRQ link devices; qemu's DSDT has the LNKA..LNKD/PIRQ
    link devices and an 8.4 KB body.
+
+## Follow-up 2: qemu re-programs VGA from userland; ehyp never touches PCI config from Genode
+
+1. qemu screendump sequence on the stock image:
+   t=1s 1280x800 (GRUB's mode), t=2s 1024x768 (!!), t=3s 1024x768 with 785,770 px desktop.
+   So on qemu Genode's userland (vesa_fb/platform) DOES change the VGA mode (1280x800 ->
+   1024x768) and then paints. On ehyp the only `Bochs VBE mode set` lines are GRUB's two
+   (640x480 by default; 1280x800 or 1024x768 when forced via grub gfxmode/gfxpayload, in
+   which case the screen shows only GRUB's boot.png = 3205 px). Genode never re-sets the mode.
+
+2. qemu after full boot is mostly idle too (300 `info registers` samples: 293 at the kernel
+   idle loop 0xffffffc000054e2e, only 1 userland sample) - so "settles in idle" is NOT the
+   difference; qemu's userland had already painted by then.
+
+3. PCI config-space accesses on ehyp (RUST_LOG=device_io=debug):
+   ALL CF8/CFC and ECAM accesses (185 CF8 + 255 ECAM) happen in the first ~33 ms after reset
+   (11:34:31.441..11:34:31.475) = SeaBIOS probing. Genode's runtime makes ZERO PCI config
+   accesses - it never enumerates PCI. qemu's Genode does (it configures the VGA).
+
+4. ACPI table diff (FADT, after 36-byte header):
+   qemu  FADT len 244 rev 3: firmware_ctrl=0x3ffe0000, dsdt=0x3ffe0040,
+        smi_cmd=0x30200, acpi_enable=2, acpi_disable=3, gpe0_blk_len=0x10,
+        flags=0x84a50000, ...
+   ehyp  FADT len 276 rev 3: firmware_ctrl=0x7e00387, dsdt=0x7e00206,
+        smi_cmd=0xf0f100, acpi_enable=0xf1, acpi_disable=0xf0, gpe0_blk_len=4,
+        flags=0x04670000, ...
+   qemu  MCFG: ECAM base 0xB0000000 seg 0 bus 0..255; ehyp MCFG: ECAM base 0xE0000000.
+   ehyp XSDT entries: FACP 0x7e00078, APIC 0x7e0018c, MCFG 0x7e003c7, HPET 0x7e00403;
+   DSDT 0x7e00206 via FADT. ehyp DSDT is 385 bytes, has _PRT with direct GSIs
+   (0x0b,0x10,0x12) and no LNKA/PIRQ link devices; qemu DSDT is 8457 bytes with
+   LNKA..LNKD/PIRQ links. ehyp FACS has a bad checksum (stub).
+
+5. Multiboot2 VBE tags (type 7) are 784 bytes identically on both; the only differences are
+   in the mode-info block (mode 0x142 on ehyp = 640x480, mode 0x17a on qemu = 1280x800);
+   the VBE controller info (VESA 3.0) is byte-identical.
+
+Hypothesis for next step: Genode's platform driver never starts/enumerates PCI on ehyp
+(possibly because it reads the q35 MCFG at 0xB0000000 or because of the FADT/DSDT shape), so
+vesa_fb never gets a VGA platform session and never re-programs the mode.
