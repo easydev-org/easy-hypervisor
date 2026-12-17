@@ -456,6 +456,15 @@ pub fn build_with_pci_at(
         body.push(0); // bit offset
         body.push(0); // access size
         body.extend_from_slice(&crate::hpet::HPET_BASE.to_le_bytes());
+        // ACPI HPET table body after the GAS: hpet_number (u8), minimum_tick (u16), page_protection
+        // (u8). Total 36 + 20 = 56 bytes = qemu's HPET table length (0x38). MEASURED (Genode
+        // platform -> acpi): with our 52-byte HPET table the acpi component throws
+        // `Genode::Mmio<56ul>::Range_violation` ("MMIO range is unexpectedly too small") right after
+        // parsing MCFG, which aborts the platform driver - so no PCI enumeration and no VBE
+        // re-programming follow. qemu emits 56 bytes; add the 4 missing bytes.
+        body.push(0); // hpet_number (0 = first HPET)
+        body.extend_from_slice(&0u16.to_le_bytes()); // minimum_tick
+        body.push(0); // page_protection
         Some(table(b"HPET", &oem_id, b"EASYEMHP", 1, &body))
     } else {
         None
