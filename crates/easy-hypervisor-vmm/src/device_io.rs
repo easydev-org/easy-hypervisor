@@ -22,6 +22,14 @@ impl Devices {
                 if matches!(addr, 0x1f0..=0x1f7 | 0x170..=0x177 | 0x3f6 | 0x376) {
                     return ExitAction::Continue;
                 }
+                // Legacy FDC (0x3F0..=0x3F7): absorb writes. There is no floppy drive, and the
+                // firmware probes for one right after it reads the ARC paths. MEASURED on ReactOS
+                // (release ISO): the last thing it writes before stopping is FDC DOR 0x3F2, i.e. it
+                // is in the middle of that probe. Reads answer "no drive" (see pio_in) so the probe
+                // completes instead of being retried.
+                if (0x3F0..=0x3F7).contains(&addr) {
+                    return ExitAction::Continue;
+                }
                 // TRAP: catch every 0x70/0x71 OUT before any routing.
                 
                 // = Bochs VBE dispi ports (0x1CE index / 0x1CF data), for the VGA console =========
@@ -326,6 +334,26 @@ impl Devices {
                 if matches!(addr, 0x1f0..=0x1f7 | 0x170..=0x177 | 0x3f6 | 0x376) {
                     for b in data.iter_mut() {
                         *b = 0;
+                    }
+                    return ExitAction::Continue;
+                }
+                // Legacy FDC (0x3F0..=0x3F7): report "no drive, not busy" instead of the unmodelled
+                // 0xFF. On a real machine with no floppy:
+                //   MSR (0x3F4) reads 0x80 (RQM set, DIO/NDMA/BUSY clear) -> a transfer request that
+                //   a driver answers with SENSE INTERRUPT and gets "invalid command" for.
+                //   DIR (0x3F7) reads 0x80 (DSKCHG set) -> "no disk in the drive".
+                //   DOR (0x3F2) reads back the last written value.
+                // Returning 0xFF here (BUSY=1 plus all status bits) is exactly the "stuck" value that
+                // makes a probe wait forever, which is why the whole window is answered.
+                if (0x3F0..=0x3F7).contains(&addr) {
+                    let v = match addr {
+                        0x3F4 => 0x80u8,
+                        0x3F5 => 0x80u8, // invalid-command result byte for the SENSE INTERRUPT reply
+                        0x3F7 => 0x80u8,
+                        _ => 0x00u8,
+                    };
+                    for b in data.iter_mut() {
+                        *b = v;
                     }
                     return ExitAction::Continue;
                 }
