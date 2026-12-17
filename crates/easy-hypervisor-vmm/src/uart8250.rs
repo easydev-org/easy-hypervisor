@@ -170,10 +170,27 @@ impl Uart8250 {
     }
 }
 
-/// Convert an absolute I/O port in the COM1 range into a bank offset, or None if outside it.
+/// Convert an absolute I/O port in the COM1/COM2 range into a bank offset, or None if outside it.
+///
+/// COM2 (0x2F8..=0x2FF) is included because a guest probes EVERY legacy serial port it knows
+/// about, and the probe is destructive when the port is absent:
+///
+///     Uart16550DoesPortExist(base):        ; ntoskrnl, release image at 0x80583690
+///         out base+7, 0..255               ; SCRATCH register
+///         in  al, base+7                   ; must read back the same byte
+///
+/// MEASURED on ReactOS (release ISO): the port it probes is COM2, not COM1 - the sampled
+/// registers at the probe are `rax=0x2f8 rbx=0x2f8 rdx=0x2ff rcx=0x2fc`. With only COM1 modelled
+/// every COM2 read returned 0xFF, so all 256 iterations mismatched, the probe reported "no port",
+/// and the guest then looped forever in it (98% CPU, RIP alternating between 0x80583699/0x8058369a
+/// for the life of the run). qemu here exposes more than one 16550, which is why the same probe
+/// succeeds there and the guest boots. Aliasing COM2 onto the same register file is the same
+/// trade the board makes for an absent second port: the probe gets a consistent chip and moves on.
 pub fn port_offset(port: u16) -> Option<u8> {
     if (0x3F8..=0x3FF).contains(&port) {
         Some((port - 0x3F8) as u8)
+    } else if (0x2F8..=0x2FF).contains(&port) {
+        Some((port - 0x2F8) as u8)
     } else {
         None
     }
@@ -204,8 +221,15 @@ mod tests {
     use super::*;
 
     fn sink() -> SharedSink {
-        let p = std::env::temp_dir().join(format!("easy-hypervisor-uart-test-{}.log", std::process::id()));
-        Arc::new(Mutex::new(std::fs::File::create(p).unwrap()))
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = format!(
+            "/tmp/ehyp_uart_test_{}_{}.log",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        );
+        let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(p).unwrap();
+        Arc::new(Mutex::new(f))
     }
 
     #[test]
@@ -263,12 +287,34 @@ mod tests {
     }
 
     #[test]
-    fn port_offset_maps_com1_range() {
+    fn port_offset_maps_com1_and_com2_ranges() {
         assert_eq!(port_offset(0x3F8), Some(0));
         assert_eq!(port_offset(0x3FD), Some(5));
         assert_eq!(port_offset(0x3FF), Some(7));
+        // COM2 aliases the same register file: a guest probes every legacy serial port it knows,
+        // and Uart16550DoesPortExist writes 0..255 to base+7 and requires each to read back. An
+        // unmodelled COM2 answers 0xFF every time, so the probe never succeeds - MEASURED as
+        // ReactOS spinning forever at 0x8058369a with rdx=0x2ff.
+        assert_eq!(port_offset(0x2F8), Some(0));
+        assert_eq!(port_offset(0x2FF), Some(7));
         assert_eq!(port_offset(0x400), None);
-        assert_eq!(port_offset(0x2F8), None);
+        assert_eq!(port_offset(0x2F0), None);
+    }
+
+    /// The exact probe ReactOS runs (release ntoskrnl 0x80583690..0x805836b4): write 0..=255 to
+    /// SCRATCH (base+7) and compare each read-back. Both com ports must round-trip all 256 values,
+    /// otherwise the guest concludes the port is absent and spins.
+    #[test]
+    fn scratch_probe_succeeds_on_both_com_ports() {
+        for base in [0x3F8u16, 0x2F8u16] {
+            let mut u = Uart8250::new(sink());
+            let off = port_offset(base + 7).expect("scratch register must be routed");
+            for v in 0u16..256 {
+                let b = v as u8;
+                u.write(off, b);
+                assert_eq!(u.read(off), b, "port {:#x} scratch {:#04x}", base, b);
+            }
+        }
     }
 
     #[test]
