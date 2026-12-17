@@ -444,6 +444,22 @@ impl MicroVm {
             let top_reserved: u64 = 0x21000;
             let top_tables_base = mem_size.saturating_sub(top_reserved);
             let use_top = std::env::var_os("EHYP_ACPI_TOP_RESERVED").is_some();
+            // EHYP_ACPI_TOP_SHADOW: SeaBIOS derives its e820 from FW_CFG_RAM_SIZE, NOT from
+            // etc/e820 (MEASURED: our etc/e820 split/reserved windows never appear in the
+            // multiboot2 memory map). So tell SeaBIOS RAM is 0x100000 smaller, put the BIOS ACPI
+            // tables in that last 1 MiB of real RAM (below mem_size, so they exist in KVM's memory
+            // region), and the memory map handed to GRUB/Genode ends at mem_size-0x100000: the
+            // tables live OUTSIDE what the guest considers RAM and cannot be recycled. Top 1 MiB
+            // is also far from GRUB's module load address (0x200000+), so it is not overwritten.
+            let use_top_shadow = std::env::var_os("EHYP_ACPI_TOP_SHADOW").is_some();
+            let shadow_tables_base = mem_size.saturating_sub(0x80_0000);
+            // EHYP_ACPI_RESERVED_PAGE: put the BIOS ACPI tables in the LAST 4 KiB page of RAM
+            // (mem_size-0x1000). SeaBIOS marks exactly that page reserved in its e820 (measured
+            // multiboot2 entry [4] base=0x3ffff000 len=0x1000 type=2), so Genode will not recycle
+            // it; all our tables total ~1.1 KiB. This is the only page the guest's memory map
+            // already calls reserved, so no e820 edit is needed.
+            let use_rsv_page = std::env::var_os("EHYP_ACPI_RESERVED_PAGE").is_some();
+            let rsv_page_tables_base = mem_size.saturating_sub(0x1000);
             // Provide the ECAM window so a legacy-BIOS boot's ACPI ALSO carries an MCFG table. Without
             // it, a guest that enumerates PCI via ACPI MCFG (Redox's pcid: "ACPI for enumerating the
             // host bridges. MCFG only describes the first host bridge") finds no MCFG, gets no ECAM
@@ -461,6 +477,10 @@ impl MicroVm {
             let fseg_rsdp_pre = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
             let tables_base = if fseg_rsdp_pre {
                 HURD_ACPI_TABLES
+            } else if use_rsv_page {
+                rsv_page_tables_base
+            } else if use_top_shadow {
+                shadow_tables_base
             } else if use_top {
                 top_tables_base
             } else {
@@ -528,7 +548,12 @@ impl MicroVm {
         // fw_cfg: OVMF's boot inputs. e820 is a single contiguous [0..RAM) RAM entry plus the top-of-4GiB
         // firmware flash reserved (see the set_e820 call below for why contiguity is load-bearing).
         let mut fwc = fw_cfg::FwCfg::new();
-        fwc.set_ram_size(mem_size); // FW_CFG_RAM_SIZE = total guest RAM
+        let ram_size_for_fw = if fw.is_bios() && std::env::var_os("EHYP_ACPI_TOP_SHADOW").is_some() {
+            mem_size.saturating_sub(0x80_0000)
+        } else {
+            mem_size
+        };
+        fwc.set_ram_size(ram_size_for_fw); // FW_CFG_RAM_SIZE = total guest RAM
         // FW_CFG_MAX_CPUS must agree with NB_CPUS or SeaBIOS smp_setup() spins forever.
         fwc.set_max_cpus(config.vcpus.max(1) as u32);
         // Firmware console selection (FW_CFG_NOGRAPHIC): no display -> serial console on COM1.
@@ -810,7 +835,14 @@ impl MicroVm {
                 pci: pci_bridge,
                 fw_cfg: Some(fwc),
                 port92: 0x02, // bit1 = A20 gate enabled, as a real PC is after reset
-                cmos: cmos::Cmos::new(mem_size, 0),
+                cmos: cmos::Cmos::new(
+                    if fw.is_bios() && std::env::var_os("EHYP_ACPI_TOP_SHADOW").is_some() {
+                        mem_size.saturating_sub(0x80_0000)
+                    } else {
+                        mem_size
+                    },
+                    0,
+                ),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),
                 ged: ged::Ged::new(),
