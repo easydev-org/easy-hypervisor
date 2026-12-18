@@ -510,15 +510,13 @@ pub(crate) fn aml_device(name: &[u8], body: &[u8], children: &[u8]) -> Vec<u8> {
 /// the LPC bridge (which owns the legacy I/O window) the range is valid and uart0 attaches.
 pub(crate) fn aml_lpc_with_serial() -> Vec<u8> {
     let mut body = Vec::new();
-    // Name(_ADR, 0x001F0000)  -- PCI device 0x1F function 0 (the ICH9 LPC bridge).
-    // MEASURED (OpenBSD): an AML integer MUST be a real integer object (0x0C DWordOp + 4 LE bytes,
-    // or 0x0A/0x0B for smaller values), NOT raw bytes. Emitting the raw 4 bytes 00 00 1F 00 made the
-    // parser read `00 00` as ZeroOp zero-op and then `0x1F` as an UNKNOWN OPCODE, so OpenBSD's strict
-    // aml_parse panicked ("panic: aml_die aml_parse") at acpi_attach_common. iasl likewise rejects the
-    // raw form ("Unknown opcode 0x1F ... AML byte code is corrupt"). Use push_aml_int.
-    body.push(0x08);
-    body.extend_from_slice(b"_ADR");
-    push_aml_int(&mut body, 0x001F_0000);
+    // NOTE: deliberately NO `_ADR` here. A node with both `_ADR` (a PCI child) and a container
+    // `_HID` (PNP0A06) is claimed by two illumos acpidev class drivers (PCI and container); both call
+    // acpica_tag_devinfo -> AcpiAttachData on the same handle, the second returns AE_ALREADY_EXISTS,
+    // and illumos' `ASSERT(ACPI_SUCCESS(status))` in osl.c acpica_tag_devinfo() panics at
+    // acpidev_boot_probe (measured: `panic: assertion failed: ACPI_SUCCESS(status), osl.c line 1600`).
+    // qemu's q35 DSDT does not declare this PCI LPC node as a container either. Keeping only the
+    // container HID + _CRS preserves the ISA parent I/O window FreeBSD's acpi_io_range() needs.
     // Name(_HID, "PNP0A06") -- generic ISA bridge so FreeBSD creates an ISA bus under it.
     body.push(0x08);
     body.extend_from_slice(b"_HID");
