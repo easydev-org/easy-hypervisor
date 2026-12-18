@@ -585,9 +585,16 @@ pub struct MachineConfig {
     /// Disks (after `disk` if both are set).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disks: Vec<Disk>,
-    /// CD-ROM media attached on AHCI (SATAPI). At most one today; requires controller = "ahci".
+    /// CD-ROM media attached on AHCI (SATAPI), one per port after any SATA disks. The AHCI
+    /// controller is added automatically when any CD-ROM or `sata_disks` entry is present, even
+    /// when the primary disk is on virtio-blk/NVMe.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cdroms: Vec<String>,
+    /// Extra disks attached as SATA drives on the ICH9 AHCI controller (ports before the CD-ROMs).
+    /// Used for guests that read SATA natively but need more than the two virtio/NVMe disk slots
+    /// (macOS: OpenCore boot disk + target on virtio-blk, Recovery + install-state on SATA).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sata_disks: Vec<String>,
 
     #[serde(default)]
     pub storage: StorageConfig,
@@ -698,16 +705,6 @@ impl MachineConfig {
         if disks.is_empty() && self.cdroms.is_empty() && self.machine == MachineKind::Pc {
             anyhow::bail!("the pc machine needs at least one disk (or a `cdroms` entry)");
         }
-        if !self.cdroms.is_empty() {
-            if self.storage.controller != StorageController::Ahci {
-                anyhow::bail!(
-                    "`cdroms` attach as SATAPI devices on AHCI; set [storage] controller = \"ahci\""
-                );
-            }
-            if self.cdroms.len() > 1 {
-                anyhow::bail!("at most one `cdroms` entry is supported today");
-            }
-        }
         if self.input.xhci && self.machine == MachineKind::Pc && !self.pci {
             anyhow::bail!("input.xhci attaches to the PCI bus");
         }
@@ -792,11 +789,12 @@ mod tests {
     }
 
     #[test]
-    fn cdrom_requires_ahci_controller() {
-        let bad = "machine = \"pc\"\nfirmware = \"bios\"\ncdroms = [\"/c.iso\"]\nwork_dir = \"/tmp\"";
-        assert!(MachineConfig::from_toml(bad).is_err());
-        let ok = "machine = \"pc\"\nfirmware = \"bios\"\ncdroms = [\"/c.iso\"]\nwork_dir = \"/tmp\"\n[storage]\ncontroller = \"ahci\"";
-        assert!(MachineConfig::from_toml(ok).is_ok());
+    fn cdroms_and_sata_disks_may_coexist_with_virtio_blk() {
+        let ok = "machine = \"pc\"\ndisk = \"/d.raw\"\ncdroms = [\"/a.iso\", \"/b.iso\", \"/c.iso\"]\nsata_disks = [\"/r.raw\"]\nwork_dir = \"/tmp\"";
+        let c = MachineConfig::from_toml(ok).unwrap();
+        assert_eq!(c.cdroms.len(), 3);
+        assert_eq!(c.sata_disks.len(), 1);
+        assert_eq!(c.storage.controller, StorageController::VirtioBlk);
     }
 
     #[test]

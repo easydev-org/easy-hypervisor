@@ -184,6 +184,15 @@ impl Ahci {
         Ahci::build(gsi, vec![Port::new(cdrom, true)])
     }
 
+    /// An arbitrary port list in port order: `(disk, is_atapi)`. Used for SATA disks followed by
+    /// one or more SATAPI CD-ROMs (Windows media, macOS Recovery + install-state share).
+    pub fn new_with_ports(gsi: u32, ports: Vec<(Box<dyn Disk>, bool)>) -> Self {
+        Ahci::build(
+            gsi,
+            ports.into_iter().map(|(d, atapi)| Port::new(d, atapi)).collect(),
+        )
+    }
+
     fn build(gsi: u32, ports: Vec<Port>) -> Self {
         Ahci {
             ghc: 0,
@@ -286,6 +295,9 @@ impl Ahci {
                 "AHCI ATAPI command"
             );
         } else {
+            if std::env::var_os("EHYP_TRACE_ATAPI").is_some() {
+                eprintln!("ATA_CMD port={} cmd={:#04x} lba={} count={} slot={}", p, command, lba, count, slot);
+            }
             tracing::debug!(port = p, cmd = format!("{:#04x}", command), lba, count, "AHCI ATA command");
         }
 
@@ -315,8 +327,11 @@ impl Ahci {
                     let dma = fis[3] & 0x01 != 0;
                     let mut cdb = [0u8; 16];
                     let _ = mem.read_bytes(ctba + 0x40, &mut cdb);
+                    if std::env::var_os("EHYP_TRACE_ATAPI").is_some() {
+                        eprintln!("ATAPI_CDB port={} op={:#04x} cdb={:02x?} limit={} dma={}", p, cdb[0], &cdb[..12], byte_limit, dma);
+                    }
                     tracing::debug!(op = format!("{:02x?}", &cdb[..12]), byte_limit, dma, "ATAPI CDB");
-                    match self.atapi_packet(cdb, byte_limit, dma, mem, prdt_gpa, prdt_len) {
+                    match self.atapi_packet(p, cdb, byte_limit, dma, mem, prdt_gpa, prdt_len) {
                         Ok(n) => {
                             tracing::debug!(op = format!("{:#04x}", cdb[0]), n, limit = byte_limit, "ATAPI packet ok");
                             // EHYP_AHCI_PSS: also report PSS (PIO Setup FIS) on ATAPI completion, as
@@ -336,6 +351,9 @@ impl Ahci {
                             xfer = n as u32
                         }
                         Err(()) => {
+                            if std::env::var_os("EHYP_TRACE_ATAPI").is_some() {
+                                eprintln!("ATAPI_ERR port={} op={:#04x} cdb={:02x?} limit={}", p, cdb[0], &cdb[..12], byte_limit);
+                            }
                             tracing::debug!(op = format!("{:#04x}", cdb[0]), "ATAPI packet ERR");
                             status = TFD_READY | TFD_ERR;
                             is = PX_IS_TFES;
@@ -501,6 +519,7 @@ impl Ahci {
     /// (for PRDBC), or Err to complete the command with an error status.
     fn atapi_packet<M: GuestMem>(
         &mut self,
+        p: usize,
         cdb: [u8; 16],
         byte_limit: usize,
         dma: bool,
@@ -552,8 +571,9 @@ impl Ahci {
             0x25 => {
                 let blocks = self
                     .ports
-                    .iter()
-                    .find_map(|p| p.disk.as_ref().filter(|_| p.atapi).map(|d| d.len() / CD_SECTOR))
+                    .get(p)
+                    .and_then(|port| port.disk.as_ref().filter(|_| port.atapi))
+                    .map(|d| d.len() / CD_SECTOR)
                     .unwrap_or(0);
                 let last = blocks.saturating_sub(1).min(u32::MAX as u64) as u32;
                 let mut d = [0u8; 8];
@@ -568,8 +588,9 @@ impl Ahci {
             0x9E => {
                 let blocks = self
                     .ports
-                    .iter()
-                    .find_map(|p| p.disk.as_ref().filter(|_| p.atapi).map(|d| d.len() / CD_SECTOR))
+                    .get(p)
+                    .and_then(|port| port.disk.as_ref().filter(|_| port.atapi))
+                    .map(|d| d.len() / CD_SECTOR)
                     .unwrap_or(0);
                 let last = blocks.saturating_sub(1);
                 let mut d = [0u8; 32];
@@ -613,8 +634,9 @@ impl Ahci {
                 let fmt = cdb[2] & 0x0f;
                 let blocks = self
                     .ports
-                    .iter()
-                    .find_map(|p| p.disk.as_ref().filter(|_| p.atapi).map(|d| d.len() / CD_SECTOR))
+                    .get(p)
+                    .and_then(|port| port.disk.as_ref().filter(|_| port.atapi))
+                    .map(|d| d.len() / CD_SECTOR)
                     .unwrap_or(0);
                 let addr = |lba: u64| -> [u8; 4] {
                     if msf {
@@ -692,13 +714,13 @@ impl Ahci {
             0x28 => {
                 let lba = be32(&cdb[2..6]) as u64;
                 let n = be16(&cdb[7..9]) as u64;
-                self.cd_read(lba, n, byte_limit, dma, mem, prdt_gpa, prdt_len)
+                self.cd_read(p, lba, n, byte_limit, dma, mem, prdt_gpa, prdt_len)
             }
             // READ(12): lba at 2..6, block count at 6..10.
             0xA8 => {
                 let lba = be32(&cdb[2..6]) as u64;
                 let n = be32(&cdb[6..10]) as u64;
-                self.cd_read(lba, n, byte_limit, dma, mem, prdt_gpa, prdt_len)
+                self.cd_read(p, lba, n, byte_limit, dma, mem, prdt_gpa, prdt_len)
             }
             // START STOP UNIT / PREVENT ALLOW MEDIUM REMOVAL / READ TOC / everything else: succeed with
             // no data. A boot loader only needs the reads above; answering these keeps probes happy.
@@ -708,6 +730,7 @@ impl Ahci {
 
     fn cd_read<M: GuestMem>(
         &mut self,
+        p: usize,
         lba: u64,
         blocks: u64,
         byte_limit: usize,
@@ -731,9 +754,13 @@ impl Ahci {
         // n=20480 and AROS's loader stops issuing commands after that (never sends TEST UNIT READY
         // / READ TOC) and halts at "Waiting for bootable media". A real ATAPI device transfers at
         // most byte_limit bytes per PACKET command.
-        if !dma && byte_limit != 0 && byte_limit < bytes {
+        // ATAPI byte-count limit: 0 and 0xFFFE/0xFFFF mean "no limit" (OVMF's AtaAtapiPassThru
+        // sends 0xFFFE when it wants a whole READ(10) of e.g. 503 blocks in one PACKET; truncating
+        // that to 64 KiB made BOOTX64.EFI load short -> BdsDxe "Unsupported").
+        if byte_limit != 0 && byte_limit < 0xFFFE && byte_limit < bytes {
             bytes = byte_limit;
         }
+        let _ = dma;
         let prdt_cap = self.prdt_bytes(mem, prdt_gpa, prdt_len);
         if prdt_cap != 0 && prdt_cap < bytes {
             bytes = prdt_cap;
@@ -762,15 +789,17 @@ impl Ahci {
         if bytes == 0 {
             return Ok(0);
         }
-        let cd = self
-            .ports
-            .iter()
-            .position(|p| p.atapi && p.disk.is_some())
-            .ok_or(())?;
-        let buf = match self.ports.get_mut(cd).and_then(|x| x.disk.as_mut()) {
+        let buf = match self.ports.get_mut(p).and_then(|x| {
+            if x.atapi { x.disk.as_mut() } else { None }
+        }) {
             Some(d) => {
                 let mut b = vec![0u8; bytes];
-                d.read_at(&mut b, lba * CD_SECTOR).map_err(|_| ())?;
+                if let Err(e) = d.read_at(&mut b, lba * CD_SECTOR) {
+                    if std::env::var_os("EHYP_TRACE_ATAPI").is_some() {
+                        eprintln!("ATAPI_READERR port={} lba={} bytes={} err={}", p, lba, bytes, e);
+                    }
+                    return Err(());
+                }
                 b
             }
             None => return Err(()),
@@ -924,6 +953,23 @@ fn words_to_bytes(w: &[u16; 256]) -> Vec<u8> {
 }
 
 impl PciDeviceInfo for Ahci {
+    fn reset(&mut self) {
+        self.ghc = 0;
+        self.msi_enabled = false;
+        self.msi_addr = 0;
+        self.msi_data = 0;
+        self.pending_msi = None;
+        for p in self.ports.iter_mut() {
+            p.clb = 0;
+            p.fb = 0;
+            p.cmd = 0x6;
+            p.ie = 0;
+            p.is = 0;
+            p.pending_ci = 0;
+            p.irq_last = None;
+            p.irq_asserted = false;
+        }
+    }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
         self.irq = policy;
         if !self.irq.allow_msi {
@@ -1113,7 +1159,11 @@ impl PciDeviceInfo for Ahci {
                 // MEASURED (AROS): with the old 0xc8000000 (SNCQ, NCS=0, VS=1.3.0) AROS's AHCI driver
                 // stopped after its HBA reset; with qemu's CAP/VS it enters its kernel ata.device
                 // loop, queries READ TOC and boots to the Wanderer desktop (783,886 px).
-                let default_cap: u32 = 0xc014_1f05;
+                // qemu ich9-ahci reports 0xc0141f05 (SNCQ set), but we do not implement NCQ
+                // (READ/WRITE FPDMA QUEUED 0x60/0x61); Windows' storahci sees SNCQ and switches to
+                // NCQ, whose commands were silently ignored -> the disk never appeared to Setup.
+                // Clear SNCQ (bit30) so the guest uses READ/WRITE DMA EXT, which we implement.
+                let default_cap: u32 = 0x8014_1f05;
                 if let Ok(v) = std::env::var("EHYP_AHCI_CAP") {
                     u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(default_cap)
                 } else {

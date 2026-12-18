@@ -356,20 +356,30 @@ impl MicroVm {
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             if layout.ahci {
                 // Guests with NO virtio-blk driver (Redox ahcid, GNU/Hurd Mach SATA, Haiku ahci) get the
-                // boot disk on a real SATA/AHCI controller at the ICH9 slot 0:1f.2 instead. When the
-                // machine also carries CD media, the CD becomes port 1 of the SAME controller (qemu's
-                // `ide-hd` + `ide-cd` on one AHCI), so a guest can boot from either.
+                // boot disk on a real SATA/AHCI controller at the ICH9 slot 0:1f.2 instead. SATA disks
+                // from `sata_disks` and every CD-ROM follow on subsequent ports of the SAME controller.
                 #[cfg(feature = "dev-ahci")]
                 {
                     let p = layout.plan.require("ahci")?;
-                    if let Some(cd) = config.cdroms.first() {
-                        tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI port 1)");
+                    let mut ports: Vec<(Box<dyn disk::Disk>, bool)> = vec![(ifile, false)];
+                    for sd in config.sata_disks.iter() {
+                        tracing::info!(path = %sd, "opening SATA disk on AHCI");
+                        let f = diskfile::open_disk(sd, true, &config.work_dir)
+                            .map_err(|e| VmmError::Load(format!("open sata disk {sd}: {e}")))?;
+                        ports.push((f, false));
+                    }
+                    for cd in config.cdroms.iter() {
+                        tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI)");
                         let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
                             .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
-                        br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new_with_cdrom(PCI_AHCI_GSI, ifile, cdfile)));
-                    } else {
-                        br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new(PCI_AHCI_GSI, ifile)));
+                        ports.push((cdfile, true));
                     }
+                    let dev: Box<dyn pci::PciDevice> = if ports.len() == 1 {
+                        Box::new(ahci::Ahci::new(PCI_AHCI_GSI, ports.pop().unwrap().0))
+                    } else {
+                        Box::new(ahci::Ahci::new_with_ports(PCI_AHCI_GSI, ports))
+                    };
+                    br.add(p.bus, p.dev, p.func, dev);
                 }
                 #[cfg(not(feature = "dev-ahci"))]
                 {
@@ -416,20 +426,54 @@ impl MicroVm {
                     return Err(crate::device_support::missing("dev-virtio-blk", "a virtio-blk disk"));
                 }
             }
-        } else if let Some(cd) = config.cdroms.first() {
-            // CD-only guest: the media is the boot device, so it is port 0 of the AHCI controller.
-            tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI port 0; no target disk)");
-            let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
-                .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
+        } else if !config.cdroms.is_empty() || !config.sata_disks.is_empty() {
+            // No primary disk: SATA disks and CD-ROMs occupy the AHCI ports in order.
             #[cfg(feature = "dev-ahci")]
             {
                 let p = layout.plan.require("ahci")?;
-                br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new_cdrom(PCI_AHCI_GSI, cdfile)));
+                let mut ports: Vec<(Box<dyn disk::Disk>, bool)> = Vec::new();
+                for sd in config.sata_disks.iter() {
+                    tracing::info!(path = %sd, "opening SATA disk on AHCI");
+                    let f = diskfile::open_disk(sd, true, &config.work_dir)
+                        .map_err(|e| VmmError::Load(format!("open sata disk {sd}: {e}")))?;
+                    ports.push((f, false));
+                }
+                for cd in config.cdroms.iter() {
+                    tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI)");
+                    let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
+                        .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
+                    ports.push((cdfile, true));
+                }
+                br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new_with_ports(PCI_AHCI_GSI, ports)));
             }
             #[cfg(not(feature = "dev-ahci"))]
             {
-                let _ = cdfile;
                 return Err(crate::device_support::missing("dev-ahci", "a CD-ROM"));
+            }
+        }
+        // Extra AHCI controller: SATA disks + CD-ROMs beside a virtio-blk/NVMe primary disk.
+        if layout.extra_ahci {
+            #[cfg(feature = "dev-ahci")]
+            {
+                let p = layout.plan.require("ahci-extra")?;
+                let mut ports: Vec<(Box<dyn disk::Disk>, bool)> = Vec::new();
+                for sd in config.sata_disks.iter() {
+                    tracing::info!(path = %sd, "opening SATA disk on AHCI (extra controller)");
+                    let f = diskfile::open_disk(sd, true, &config.work_dir)
+                        .map_err(|e| VmmError::Load(format!("open sata disk {sd}: {e}")))?;
+                    ports.push((f, false));
+                }
+                for cd in config.cdroms.iter() {
+                    tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI extra controller)");
+                    let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
+                        .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
+                    ports.push((cdfile, true));
+                }
+                br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new_with_ports(PCI_AHCI_GSI, ports)));
+            }
+            #[cfg(not(feature = "dev-ahci"))]
+            {
+                return Err(crate::device_support::missing("dev-ahci", "the AHCI controller"));
             }
         }
         // A SECOND disk. macOS's boot flow is OpenCore on one disk + the macOS APFS data disk
@@ -572,6 +616,25 @@ impl MicroVm {
                 #[cfg(feature = "dev-virtio-net")]
                 {
                     let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
+                    let ncfg = config.network.as_ref();
+                    // MAC from config (e.g. 52:54:00:56:4d:01, the published disks' expected address).
+                    if let Some(m) = ncfg.and_then(|c| crate::parse_mac(&c.mac)) {
+                        n.set_mac(m);
+                    }
+                    // REAL TAP: when [network] tap/up are set, the host bridge is the wire (DHCP/NAT
+                    // and the HTTP share live on the host side, like qemu's -netdev tap).
+                    if let Some(c) = ncfg.filter(|c| c.up && !c.tap.is_empty()) {
+                        match crate::tap::Tap::open(&c.tap) {
+                            Ok(t) => {
+                                tracing::info!(tap = %c.tap, "virtio-net: attached real TAP backend");
+                                n.attach_tap(t);
+                                n.spawn_tap_reader(crate::control::notify_wake);
+                            }
+                            Err(e) => {
+                                tracing::warn!(tap = %c.tap, err = %e, "virtio-net: could not open TAP; falling back to in-process net");
+                            }
+                        }
+                    }
                     // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                     if let Some(t) = &agent_forward {
                         n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());

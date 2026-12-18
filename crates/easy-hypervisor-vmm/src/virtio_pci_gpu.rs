@@ -387,6 +387,19 @@ impl VirtioPciGpu {
 }
 
 impl PciDeviceInfo for VirtioPciGpu {
+    /// Warm reset (0xCF9): return the virtio transport to power-on state.
+    fn reset(&mut self) {
+        self.core.set_status(0);
+        self.core.tp = crate::virtio_mmio::Transport::new();
+        self.core.irq_pending = false;
+        self.core.deassert = false;
+        self.queue_select = 0;
+        self.msix_enable = false;
+        self.msix_function_mask = false;
+        self.msix_table = [MsixEntry::default(); MSIX_ENTRIES];
+        self.queue_msix_vector = [0xffff; 2];
+        self.pending_msi = None;
+    }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
         self.irq = policy;
     }

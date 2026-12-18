@@ -109,6 +109,24 @@ impl VirtioPciNet {
         }
     }
 
+    /// Override the NIC MAC (from `[network] mac`). Must be called before the guest runs.
+    pub fn set_mac(&mut self, mac: [u8; 6]) {
+        self.core.set_mac(mac);
+    }
+
+    /// Attach a real host TAP backend (Linux bridge + DHCP/NAT on the host side).
+    pub fn attach_tap(&mut self, tap: crate::tap::Tap) {
+        self.core.attach_tap(tap);
+    }
+
+    /// Start the TAP reader thread; received frames land in the core's rx_inbox and are pumped
+    /// into the guest RX queue by `poll_net` on every run-loop pass.
+    pub fn spawn_tap_reader(&self, wake: impl Fn() + Send + 'static) {
+        if let (Some(tap), Some(inbox)) = (self.core.tap.as_ref(), self.core.rx_inbox.as_ref()) {
+            tap.spawn_reader(inbox.clone(), wake);
+        }
+    }
+
     /// Enable the in-process slirp-style TCP forwarder so the guest can reach a host-local TCP service
     /// at `10.0.2.2:<host_port>` (used for the reverse agent on 47590). No real tap needed.
     pub fn enable_forwarder(&mut self, host_port: u16) {
@@ -404,6 +422,29 @@ impl VirtioPciNet {
 }
 
 impl PciDeviceInfo for VirtioPciNet {
+    /// Warm reset (0xCF9): return to power-on state so the post-reboot driver probe starts clean.
+    fn reset(&mut self) {
+        self.core.tp = crate::virtio_mmio::Transport::new();
+        self.core.queues = [Queue::new(), Queue::new(), Queue::new()];
+        self.core.rx_pending.clear();
+        self.core.irq_pending = false;
+        self.core.deassert = false;
+        self.queue_select = 0;
+        self.msix_config = 0xffff;
+        self.msix_enable = false;
+        self.msix_function_mask = false;
+        self.msix_table = [MsixEntry::default(); MSIX_ENTRIES];
+        self.queue_msix_vector = [0xffff; NUM_QUEUES as usize];
+        self.pending_msi.clear();
+        self.legacy_irq = false;
+        self.legacy_irq_asserted = false;
+        self.legacy_isr = 0;
+        self.legacy_irq_last = None;
+        self.legacy_devfeat_read = 0;
+        self.legacy_guestfeat_write = 0;
+        self.legacy_guest_features = 0;
+        self.legacy_queue_select = 0;
+    }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
         self.irq = policy;
         if !self.irq.allow_intx {
@@ -602,6 +643,10 @@ impl PciDeviceInfo for VirtioPciNet {
 
     fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {
         let mut delivered = self.core.pump_forwarder(mem);
+        // REAL TAP: deliver frames the host reader thread received into the guest RX queue.
+        if self.core.pump_tap_rx(mem) {
+            delivered = true;
+        }
         // Flush any frames stranded in rx_pending (e.g. a DHCP OFFER produced during TX while the
         // guest's RX ring was momentarily empty). Without this they wait for the guest's NEXT
         // transmit, which starves DHCP: the guest is waiting for exactly this reply.

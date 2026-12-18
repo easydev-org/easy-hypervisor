@@ -65,6 +65,8 @@ pub struct Q35Layout {
     pub nvme_primary: bool,
     /// True when the primary boot disk is NVMe on slot 2 (for guests with only an NVMe driver).
     pub primary_nvme: bool,
+    /// True when an extra AHCI controller (SATA disks + CD-ROMs) is placed beside a non-AHCI primary.
+    pub extra_ahci: bool,
     pub cloud_seed: bool,
     pub piix3: bool,
     pub lpc: bool,
@@ -112,6 +114,7 @@ impl Q35Layout {
         let has_disk = !disks.is_empty();
         let has_cd = !config.cdroms.is_empty();
         let mut ahci = false;
+        let mut extra_ahci = false;
         let mut virtio_blk = false;
         let mut blk_legacy = false;
         let mut nvme_primary = false;
@@ -149,9 +152,14 @@ impl Q35Layout {
                     virtio_blk = true;
                 }
             }
-        } else if has_cd {
+        } else if has_cd || !config.sata_disks.is_empty() {
             plan.place_intx("ahci", Placement::new(0, SLOT_AHCI, 0), crate::PCI_AHCI_GSI)?;
             ahci = true;
+        }
+        // Extra AHCI controller for SATA disks / CD-ROMs beside a virtio-blk or NVMe primary.
+        if has_disk && !ahci && (has_cd || !config.sata_disks.is_empty()) {
+            plan.place_intx("ahci-extra", Placement::new(0, SLOT_AHCI, 0), crate::PCI_AHCI_GSI)?;
+            extra_ahci = true;
         }
 
         // ---- second disk ------------------------------------------------------------
@@ -242,6 +250,7 @@ impl Q35Layout {
             blk_legacy,
             nvme_primary,
             primary_nvme,
+            extra_ahci,
             cloud_seed,
             piix3,
             lpc,
@@ -284,6 +293,7 @@ mod tests {
             disk: None,
             disks,
             cdroms: Vec::new(),
+            sata_disks: Vec::new(),
             storage: StorageConfig { controller, second_disk: Default::default() },
             display: display.map(|device| Display {
                 device,
