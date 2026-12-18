@@ -103,6 +103,11 @@ pub struct PitPic {
     eoi_needs_slave: bool,
     /// Last vector we delivered, so `eoi()` can decide slave-vs-master from its range.
     last_vector: Option<u8>,
+    /// True in split-irqchip mode: the userspace PIT/PIC are the ONLY interrupt source, so they must
+    /// mirror qemu's i8254/i8259 (silent until the guest programs channel 0 / initializes the PIC).
+    /// In kernel-irqchip mode the in-kernel PIT/PIC own interrupts; the previous unconditional
+    /// free-running tick behavior is kept for that path.
+    pub strict: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -135,6 +140,7 @@ impl PitPic {
             pic: [Pic8259::default(); 2],
             eoi_needs_slave: false,
             last_vector: None,
+            strict: false,
         }
     }
 
@@ -211,7 +217,7 @@ impl PitPic {
         for ch in 0..3 {
             let c = &mut self.chan[ch];
             let period = if c.reload == 0 { 65536u64 } else { c.reload as u64 };
-            if !c.programmed {
+            if self.strict && !c.programmed {
                 // Unprogrammed channel: silent, like qemu's i8254 after reset.
                 continue;
             }
@@ -291,7 +297,7 @@ impl PitPic {
     /// Next vector to inject, if any. Claims the IRQ in-service so a repeat won't fire until EOI.
     pub fn pending_vector(&mut self) -> Option<u8> {
         // A never-initialized PIC has no valid vector base; do not deliver anything from it.
-        if !self.pic[0].initialized {
+        if self.strict && !self.pic[0].initialized {
             return None;
         }
         // Master first (higher priority).
@@ -581,6 +587,7 @@ mod tests {
     #[test]
     fn unprogrammed_pit_is_silent_and_next_tick_tracks_divisor() {
         let mut d = PitPic::new();
+        d.strict = true; // split-irqchip behavior: mirror qemu i8254/i8259
         // PIC initialized, unmasked, but channel 0 never loaded: no IRQ0, no scheduled tick.
         d.write(PIC1_CMD, 0x11);
         d.write(PIC1_DATA, 0x20);
@@ -603,11 +610,31 @@ mod tests {
         assert!((54_000_000..=56_000_000).contains(&ns), "18.2 Hz period, got {ns} ns");
         // A never-initialized PIC must not deliver even if the PIT fires.
         let mut fresh = PitPic::new();
+        fresh.strict = true;
         fresh.write(PIT_CMD, 0x34);
         fresh.write(PIT_CH0, 0x00);
         fresh.write(PIT_CH0, 0x00);
         fresh.advance(1_000_000_000);
         assert!(fresh.pending_vector().is_none(), "uninitialized PIC must not deliver");
+    }
+
+    #[test]
+    fn non_strict_kernel_mode_keeps_free_running_tick() {
+        // kernel-irqchip mode: the userspace PIT is a supplemental tick source and must keep its
+        // historical behavior (fires even before the guest programs channel 0).
+        let mut d = PitPic::new();
+        d.write(PIC1_CMD, 0x11);
+        d.write(PIC1_DATA, 0x20);
+        d.write(PIC1_DATA, 0x04);
+        d.write(PIC1_DATA, 0x01);
+        d.write(PIC1_DATA, 0x00);
+        for _ in 0..3 {
+            d.advance(60_000_000);
+            if d.pending_vector().is_some() {
+                return;
+            }
+        }
+        panic!("non-strict PIT should fire without a programmed divisor");
     }
 
     #[test]

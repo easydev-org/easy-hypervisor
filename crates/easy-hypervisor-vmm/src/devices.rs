@@ -400,6 +400,7 @@ impl Devices {
         if ns == 0 {
             return;
         }
+        self.pit_pic.strict = ctx.split_irqchip;
         let ticks = self.pit_pic.advance(ns);
         // RTC periodic interrupt (IRQ8). The MC146818 raises it at the register A rate whenever
         // register B.PIE is set; ReactOS's HAL calibrates its stall loop by waiting for two of them.
