@@ -1,0 +1,128 @@
+# OpenVMM 架构借鉴优先级（easy-hypervisor / ehyp）
+
+> 对照对象：OpenVMM 的官方 Guide —
+> [mesh 总览](https://openvmm.dev/guide/reference/architecture/openvmm/mesh.html)、
+> [mesh usage](https://openvmm.dev/guide/reference/architecture/openvmm/mesh/usage.html)、
+> [mesh internals](https://openvmm.dev/guide/reference/architecture/openvmm/mesh/internals.html)、
+> [Worker sandboxing](https://openvmm.dev/guide/reference/architecture/sandbox.html)、
+> [OpenHCL processes](https://openvmm.dev/guide/reference/architecture/openhcl/processes.html)。
+>
+> 约束：ehyp 是 **Linux-only、单机、KVM、静态拓扑** 的 VMM，目标仍是"一个静态二进制 + 桌面交互 + 多 OS 回归"。
+> 借鉴的是 **设计形状**，不是移植 OpenVMM 的实现（不引入 `mesh` 多 crate 体系 / ALPC / 动态端口迁移）。
+
+## 现状速览
+
+| OpenVMM 概念 | ehyp 现状 | 差距 |
+|---|---|---|
+| 统一 typed channel（`Sender/Receiver/Rpc/oneshot/pipe/Cancel`） | 没有：`supervise.sock`、`agent.sock`、`ingress.sock`、`supervise.sock` 各自一行 JSON over unix socket（`agent_service.rs`、`daemon/fork.rs`、`main.rs::supervise`） | 无统一帧/路由/取消/背压 |
+| Worker 生命周期（`Parameters/State/run`、热重启、Inspect） | `supervise` 只做崩溃后冷重启（`main.rs::supervise`）；`snapshot` 可保存/恢复 RAM+vCPU（`snapshot.rs`，仅 BSP、仅 save/load），两者未打通 | 无热重启状态、无设备级 inspect/restart |
+| 异步设备 I/O（`read_io(..).await`、`Defer/PollToken`、`PollDevice`） | 骨架已有：`vp.rs` 的 `run_vp_async*`、`defer.rs` 的 `IoResult::Defer/PollToken`、`cpuio.rs`；**主路径仍走 `run_vp_with` 同步分发**（`machine_run.rs:1204`），真正 await 设备的只有虚拟化完成路径（`virtio_blk_worker.rs` 用 eventfd） | 慢设备仍是 kick-and-recheck |
+| 进程沙箱（prepare/spawn/apply/tighten：mount ns、user/ipc/net ns、Landlock、cap drop、no_new_privs、seccomp） | 只有 `--seccomp` 的 opt-in denylist（`seccomp.rs`），无 namespace / Landlock / cap drop | 无文件系统边界、无 netns 隔离 |
+| 多 VM 控制面（`WorkerHost` + per-worker 进程） | `serve --multi` 已有 control daemon + 每 VM `supervise`→`run` 两层子进程 + 每 VM 独立 `ingress.sock`（本次完成） | 层数多（leader→supervise→run）、控制面协议仍是 ad-hoc JSON |
+| 设备 worker 进程化（OpenHCL 目前只做 TPM） | `virtio_blk_worker.rs` 是线程级 io_uring worker；TPM 已是独立的 swtpm 进程 | 进程化只对 TPM/块等少数点有意义 |
+| 快照 / 热恢复 | `snapshot.rs`（BSP 状态 + RAM，`EESNAP02`）；不覆盖 AP、设备队列、irqchip | 无法用于真热重启 |
+| 点对点跨主机 mesh | 无 | 当前单机不需要 |
+
+## 优先级列表
+
+### P0 — 统一控制面 IPC（高价值 / 低成本 / 低风险）
+
+**为什么**：ehyp 现在每加一个跨进程能力就新增一个 unix socket + 一套手写 NDJSON 解析（`agent.sock`、`supervise.sock`、`supervise` 的 control socket、多 VM 的 `ingress.sock`），没有统一的请求 id、取消、错误码和版本号。OpenVMM 的结论是"组件不直接调用、走统一 channel"，进程边界可后置——这正是 `serve --multi` 往"独立 control daemon"演进最缺的一层。
+
+**做什么**：
+- 新增一个小模块 `ehyp-ipc`（或 `vmm::ipc`）：
+  - `Frame { id: u64, op: Op, payload: Vec<u8> }`，varint 长度前缀（与 `agent_reverse` 现有帧风格一致，或直接用 `prost` 已有依赖）；
+  - `Op = Request(op, body) | Reply(id, ok, body) | Cancel(id)`；
+  - 单连接多路复用（`id` 关联、每连接最多 N in-flight，`agent_reverse` 的 `next_id` 思路可直接复用）。
+- 现有 socket 全部改成该协议的薄封装（`daemon/fork.rs`、`agent_service.rs`、`supervise`），保留 HTTP `/api/command` JSON 形状作为对外兼容层。
+- `serve --multi` 的控制面统一走它，并加入 `vm_id` 维度与 `inspect` 操作。
+- 不引入 mesh 的 Port/Node/`ChangePeer`/`Proxying`：单机静态拓扑不需要端口迁移。若未来有跨主机需求，再按 OpenVMM 的 `PointToPointMesh` 思路给同一套 `Frame` 加 TCP 传输即可。
+
+**验收**：除 `/api/command` 外的所有本地 IPC 走同一编解码；`serve --multi` 的 `launch/list/state/agent/stop/restart` 全经该协议；有单测覆盖帧编解码/乱序 id/取消。
+
+---
+
+### P1 — 设备 I/O 真正 async（性能收益最直接，已有骨架）
+
+**为什么**：这是 `docs/async-rewrite.md` 已经立过的目标，也是 OpenVMM 最核心的架构收益：设备 IO 返回 `Future`/`IoResult::Defer`，VP 循环 `await` 完成而不是"踢出 KVM_RUN → 轮询 `poll` → 再进 KVM_RUN"。ehyp 已把形状搭好（`vp.rs::run_vp_async*`、`defer.rs::IoResult::Defer/PollTokenWaiter`、`exec.rs::block_on`），但 BSP/AP 主路径仍调用同步的 `run_vp_with`，只有 virtio-blk io_uring 用新线程+eventfd 绕行，且 reactor 里还保留了"1 ms 兜底踢 BSP"的注释（`machine_run.rs:1036`）说明完成通知不可靠。
+
+**做什么**：
+1. 把 BSP 主循环切到 `run_vp_async`（先在一个设备上启用，其他设备继续返回同步 `Ok`，行为不变）。
+2. `virtio_blk`：把 `virtio_blk_worker.rs` 的 io_uring 完成改为 `PollToken::complete_read/complete_write`，由 reactor 唤醒 `PollTokenWaiter`，VP 循环 `await`；去掉 1 ms 兜底轮询。
+3. `virtio-net`：TAP RX / forwarder 的 host→guest 数据到达由 `notify_wake` 改为设备完成 future（目前靠 `notify_wake()` + `pump_forwarder`，见 `net_forward.rs`）。
+4. virtio-gpu：帧拷贝同样走 defer 路径。
+5. 每步后跑 20 OS smoke（至少 linux/freebsd/openbsd/netbsd/dragonfly/redox/hurd）防回归。
+
+**验收**：HLT 空闲 guest 的 CPU 占用下降；virtio-blk 队列深度 > 1 时不再有"submit 后等下一次 run-loop 迭代"的延迟；无 1 ms 兜底踢。
+
+---
+
+### P2 — `supervise` 生命周期升级为 Worker 模型（热重启 / 可 inspect）
+
+**为什么**：OpenVMM 的 `Worker` 有 `Parameters/State` 和 `Stop/Restart/Inspect`，OpenHCL servicing 依赖它做"不重启 VM 的热更新"。ehyp 的 `supervise` 只会"非零退出→冷启动"，而 `snapshot.rs` 已经能保存/恢复 BSP 状态+RAM，只是没有接上（且只覆盖 BSP，没有 AP、设备队列、irqchip 状态）。
+
+**做什么**：
+1. **先统一进程层数**：现在 `serve --multi` 是 leader → `supervise` → `run` 三层；可让 `run` 直接支持 supervised 模式（由 leader 直接 fork/exec，`supervise` 降级为兼容入口），减少一层 PID 与 socket。
+2. **`restart` 改为 save→respawn→restore**：把 `snapshot::request_save`/`request_load` 接到 `supervise` 的 `restart` 上（先做单 vCPU、无显示设备的 microvm），崩溃重启也保留最后状态。
+3. **`inspect` 操作**：`agent`/`state` 之外返回设备列表、队列状态、每个 vCPU 的 RIP/HLT 状态（现有 `debug_snapshot` 已提供）。
+4. **逐设备 worker 化（可选，先 TPM）**：OpenVMM 目前也只把 TPM 放独立 worker 进程；ehyp 的 TPM 已是 swtpm 进程，只需把它登记为 worker 并在 `inspect` 里可见；随后若有安全/可靠性需求再把 `virtio_blk_worker` 进程化（复用 `SCM_RIGHTS` 传 eventfd/memfd，`libc` 已有）。
+
+**验收**：`POST /api/command {"command":"restart","vm_id":"x"}` 后 guest 从暂停点继续（RAM+vCPU 状态保留）；`inspect` 返回设备与 vCPU 状态；崩溃时 leader 不重启 VM 也能恢复其最后快照。
+
+---
+
+### P3 — 把 `run` 子进程关进沙箱（安全收益 > 性能）
+
+**为什么**：OpenVMM 的 `sandbox` 明确分四步：控制进程 `prepare` → PAL 建 namespace → worker 侧 `apply`（mount ns + tmpfs + bind mounts、user/ipc/net ns、Landlock、cap drop、no_new_privs、seccomp）→ 可选 `tighten`。ehyp 当前只有 `--seccomp` 的 opt-in denylist（`seccomp.rs`），一个 VM 的 bug 或恶意设备路径可以读宿主任意文件、甚至共享宿主网络栈。
+
+**做什么**：
+1. 新增 `[sandbox]` 配置节（opt-in，默认关，避免干扰 20 OS 回归）：`strict = true` 时 `serve --multi` 的子 VM 进程用 `prepare→some sandboxing`：
+   - **mount namespace**：tmpfs 根 + 只读 bind `/dev/kvm`、`/usr/share/OVMF`、`/usr/share/seabios`、`/usr/share/seabios/vgabios*`；磁盘/固件/vars/共享目录按配置逐项 bind；其余不可见。
+   - **net namespace**：每个 VM 独立 netns——`docs/network.md` 的 density mode B（`br-ee<id>` / `ee<id>tap` / `172.30.<id+1>.0/24`）从此由内核隔离，连网段冲突和 MAC 冲突都不必手工分配。
+   - **Landlock + cap drop + no_new_privs**：补文件系统边界；KVM 所需的 `/dev/kvm` fd 与 `CAP_NET_ADMIN` 仅在需要 TAP 的 guest 上保留。
+   - **seccomp**：保留现有 denylist，只增量收紧；OpenVMM 也强调 denylist 不是完整隔离（KVM ioctl 面太大），不要追求 allowlist 以免误杀。
+2. **worker 侧 `apply` 必须在单线程启动阶段**（`run` 进入 vCPU 线程前），与 OpenVMM 一致；失败直接 `EXIT_SANDBOX_FAILED`，不降级重试。
+3. 与非沙箱路径共享同一 `MachineConfig`，只根据 `[sandbox]` 走 `prepare`。
+
+**验收**：`[sandbox] strict = true` 下 Linux/NetBSD/OpenBSD 各一例仍到 login（`run_one.py` 可加开关验证）；故意读取宿主 `/etc/passwd` 的 guest 路径返回 `EACCES`/`ENOENT`；`dhclient`/TAP 场景在独立 netns 内正常。
+
+---
+
+### P4 — 状态快照补全（为 P2 与迁移铺路）
+
+**为什么**：OpenVMM 的保存/恢复覆盖 VP 寄存器、设备状态和内存后端；ehyp 的 `snapshot.rs` 只 Save/Load BSP 的 `regs/sregs/fpu/lapic/xsave + RAM`（`EESNAP02`），没有 AP、设备（virtio 队列/PCI/MSI-X）、irqchip/PIT/PIC、framebuffer 状态；也没有版本迁移。
+
+**做什么**：
+- 给 `snapshot.rs` 加版本化头部和各设备 `save_state/restore_state` 钩子（先 virtio-blk/net 队列索引 + PCI BAR 配置，再 AHCI/NVMe/GPU）。
+- 支持多 vCPU（AP 的 `VcpuFd` 也需在各自 run 线程保存，协议同 BSP）。
+- 补一个恢复后 smoke（linux microvm 暂停→保存→新进程加载→`login:` 仍可用）。
+
+**验收**：microvm Linux 快照恢复后串口继续、agent `/exec uname -a` 可用；文件增量小（只保存 dirty RAM 可选，先用全量）。
+
+---
+
+### P5 — 设备进程隔离扩展到 virtio-blk / net（长线，按收益触发）
+
+- 仅在 P2/P3 完成后、且有安全或故障隔离诉求时做。
+- 参考 OpenVMM `chipset_device_worker` 的代理形状：主进程转发 MMIO/PIO/PCI config 到 worker，guest 内存用共享 memfd，资源用 `SCM_RIGHTS` 传 eventfd；设备状态走 P4 的 save/restore。
+- 代价：每次 I/O 多一次进程/调度跳转；对桌面和 20 OS 回归的延迟敏感，因此默认进程内，仅 TPM 和可选的块设备 worker 可切换。
+
+---
+
+## 明确不借鉴的部分
+
+| OpenVMM 设计 | 不借鉴原因 |
+|---|---|
+| `mesh` / `mesh_protobuf` / `mesh_process` / `mesh_remote` 全套 crate + 自定义 `MeshPayload` derive | 为 Windows ALPC / handle 和动态端口迁移设计；ehyp Linux-only、单机、静态 leader→child 拓扑，自研轻量帧即可 |
+| `Port` 迁移、`ChangePeer`/`Proxying`、跨进程 fd 传递通用引擎 | 没有端口搬家场景；若未来跨主机，用同一 `Frame` 加 TCP 传输（`PointToPointMesh` 思路）即可 |
+| ttrpc / gRPC 控制面 | ehyp 的 HTTP `/api/command` + unix socket 已够用，客户端（easy-vm-filemod、easy-hypervisor-vm）已适配 |
+| OpenHCL paravisor / VTL2 / sidecar / PIP（机密计算形态） | 把 VMM 放进 guest 的产品形态，与 ehyp 的 host-side VMM + guest agent 不同层 |
+| 全设备 worker 进程化 | OpenVMM 自己目前也只做 TPM；延迟与复杂度收益不匹配 |
+
+## 一页结论
+
+1. **先做 P0（统一 IPC）**：把 `serve --multi` 控制面、`supervise`、`agent.sock` 收敛到一套帧协议，再加 `inspect`；这是后续所有架构工作的地基。
+2. **P1（设备 async）已在半路**，收益最直接，优先把 `run_vp_async` 主路径 + virtio-blk/net defer 打通。
+3. **P2/P3（Worker 热重启、沙箱）** 是"多 VM / 多租户"体验的分水岭，但必须 opt-in、逐步验证，不能影响 20 OS 回归。
+4. **P4（快照补全）** 是 P2 的前提；**P5（设备进程化）** 只对 TPM/块设备按需做。
+5. mesh 的**思想**（typed channel、进程边界可后置、worker 生命周期、prepare/apply 沙箱）值得抄；mesh 的**实现**不值得移植。
