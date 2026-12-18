@@ -57,14 +57,14 @@ fn structure(type_: u8, handle: u16, fields: &[u8], strings: &StrBuf) -> Vec<u8>
 
 /// Build the full SMBIOS structure table for a small VM (1 CPU, 1024 MiB).
 pub fn build_table() -> Vec<u8> {
-    build_table_n(1, 1024)
+    build_table_n(1, 1024, false)
 }
 
 /// Build the SMBIOS table reporting `ncpus` cores and `mem_mib` MiB RAM. XNU derives "Physical
 /// memory" from SMBIOS Type-16/17; the old code hard-coded Type-17 Size = 1024 MB so macOS saw
 /// only 1024 MB regardless of config. Type-16 MaxCapacity and Type-17 Size follow `mem_mib`.
 /// Also match qemu `-smp N` in Type-4 Core Count.
-pub fn build_table_n(ncpus: u32, mem_mib: u32) -> Vec<u8> {
+pub fn build_table_n(ncpus: u32, mem_mib: u32, qemu_id: bool) -> Vec<u8> {
     let ncpus = ncpus.max(1);
     let mem_mib = mem_mib.max(1);
     let mut out = Vec::new();
@@ -91,7 +91,7 @@ pub fn build_table_n(ncpus: u32, mem_mib: u32) -> Vec<u8> {
         let mut s = StrBuf::new();
         // EASY_HYPERVISOR_SMBIOS_QEMU: match qemu's `-smbios type=1/2` identity. macOS may key
         // kext-vs-dext driver selection on the platform product name.
-        let qemu_id = std::env::var_os("EASY_HYPERVISOR_SMBIOS_QEMU").is_some();
+
         let mfr = s.add(if qemu_id { "QEMU" } else { "EASY-HYPERVISOR" });
         let prod = s.add(if qemu_id { "Standard PC (Q35 + ICH9, 2009)" } else { "Easy Hypervisor Virtual Machine" });
         let ver = s.add("1.0");

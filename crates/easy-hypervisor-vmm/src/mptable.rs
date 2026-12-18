@@ -34,7 +34,15 @@ const MP_LINTSRC: u8 = 4;
 
 const CPU_ENABLED: u8 = 1;
 const CPU_BOOTPROCESSOR: u8 = 2;
-const CPU_STEPPING: u32 = 0x600; // Skylake-Client family 6 model 94 stepping 3 -> 0x6xx
+/// CPUID EAX signature (family:model:stepping) for the MP-table CPU entry.
+fn cpu_signature(cpu: easy_hypervisor_config::CpuModel) -> u32 {
+    match cpu {
+        easy_hypervisor_config::CpuModel::SkylakeClientV4 => 0x0005_06e3,
+        easy_hypervisor_config::CpuModel::X8664V3 => 0x0003_06c1,
+        easy_hypervisor_config::CpuModel::EpycRomeV3 => 0x0083_0f10,
+        easy_hypervisor_config::CpuModel::Host => 0x0005_06e3,
+    }
+}
 const CPU_FEATURE_APIC: u32 = 0x200;
 const CPU_FEATURE_FPU: u32 = 0x001;
 const APIC_VERSION: u8 = 0x14;
@@ -153,7 +161,12 @@ fn as_bytes<T: Copy>(v: &T) -> Vec<u8> {
 /// When `virtio_gsi_base >= 24`, a SECOND IOAPIC (GSI base 24 at 0xfed00000, matching qemu microvm)
 /// is declared, so a guest that established a virtio IRQ >= 24 routes it to IOAPIC2 (which our
 /// userspace model delivers) instead of writing an out-of-range RTE on IOAPIC0.
-pub fn install(mem: &GuestMemoryMmap, ncpus: u8, virtio_gsi_base: u32) -> Result<(), VmmError> {
+pub fn install(
+    mem: &GuestMemoryMmap,
+    ncpus: u8,
+    virtio_gsi_base: u32,
+    cpu: easy_hypervisor_config::CpuModel,
+) -> Result<(), VmmError> {
     let ioapicid: u8 = ncpus.wrapping_add(1);
     let gsi_legacy_end: u8 = 15;
     let have_ioapic2 = virtio_gsi_base >= 24;
@@ -168,7 +181,7 @@ pub fn install(mem: &GuestMemoryMmap, ncpus: u8, virtio_gsi_base: u32) -> Result
             apicid: cpu_id,
             apicver: APIC_VERSION,
             cpuflag,
-            cpufeature: CPU_STEPPING,
+            cpufeature: cpu_signature(cpu),
             featureflag: CPU_FEATURE_APIC | CPU_FEATURE_FPU,
             reserved: [0; 2],
         };

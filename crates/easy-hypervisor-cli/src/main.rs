@@ -783,15 +783,15 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     if agent_listen.is_some() {
         tracing::warn!("--agent-listen ignored: this build lacks the `agent-protocol` feature");
     }
-    if let Some(disp) = &config.display {
+    if let Some(vnc_addr) = config.display.as_ref().and_then(|d| d.vnc.as_ref()) {
         match vm.display_fb() {
-            Some(fb) => match easy_hypervisor_vmm::vnc::spawn_with_input(&disp.vnc, fb, vm.input_queue()) {
+            Some(fb) => match easy_hypervisor_vmm::vnc::spawn_with_input(vnc_addr, fb, vm.input_queue()) {
                 Ok(addr) => {
                     tracing::info!(vnc = %addr, "built-in VNC server listening (with input)")
                 }
-                Err(e) => tracing::warn!(err = %e, listen = %disp.vnc, "VNC bind failed"),
+                Err(e) => tracing::warn!(err = %e, listen = %vnc_addr, "VNC bind failed"),
             },
-            None => tracing::warn!("display configured but no virtio-gpu framebuffer is available"),
+            None => tracing::warn!("display configured but no framebuffer is available"),
         }
     }
     if let Some(sh) = &config.share {

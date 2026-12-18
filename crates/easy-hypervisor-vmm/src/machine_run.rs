@@ -498,16 +498,17 @@ impl MicroVm {
                 e.ecx |= 1 << 31;
             }
         }
-        // DIAG: EASY_HYPERVISOR_HOST_CPU skips the forced Skylake model and passes the host-supported CPUID
-        // straight through (qemu `-cpu host` equivalent), to A/B whether the forced model breaks the
-        // guest. Only the hypervisor bit is kept (set above).
-        if std::env::var_os("EASY_HYPERVISOR_HOST_CPU").is_none() {
+        // Apply the configured CPU model (skylake-client-v4 | x86-64-v3 | epyc-rome-v3 | host).
+        // `host` passes KVM's supported CPUID through unchanged.
+        if self.cpu_model != easy_hypervisor_config::CpuModel::Host {
             cpumodel::apply_cpu_model_n(
                 entries,
                 TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed),
                 0,
                 self.vcpus as u32,
                 tsc_khz.unwrap_or(0),
+                self.cpu_model,
+                self.acpi_flags.madt_xapic && !self.acpi_flags.madt_both,
             );
         }
         // = KVM PV TIMING INFO (CPUID 0x40000010): TSC + local-APIC bus frequency ==========
@@ -1089,10 +1090,7 @@ impl MicroVm {
                 // timer, the loop never iterates and the PIT never ticks -> the timer event never fires
                 // -> the boot manager hangs (0 disk reads, vCPU parked). Default to a 1 kHz KICK (wake
                 // only; the loop injects the real GSI2) in split mode so a parked firmware vCPU is driven.
-                let mut us: u64 = std::env::var("EASY_HYPERVISOR_TIMER_TICK")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
+                let mut us: u64 = self.timer_tick_us;
                 if us == 0 && split_mode {
                     us = 1000; // 1 kHz default kick in split mode (userspace PIT needs host-time advance)
                 }
@@ -1162,7 +1160,7 @@ impl MicroVm {
         // Optional GDB stub (`debug-gdbstub`): EASY_HYPERVISOR_GDB=<addr> binds an RSP listener so
         // gdb/WinDbg can attach and read guest registers/memory. No-op when the feature is absent.
         #[cfg(feature = "debug-gdbstub")]
-        if let Ok(gaddr) = std::env::var("EASY_HYPERVISOR_GDB") {
+        if let Some(gaddr) = self.gdb_addr.clone() {
             if let Some(local) = crate::gdbstub::spawn(&gaddr) {
                 tracing::info!(addr = %local, "gdbstub listening (attach with gdb `target remote`)");
             } else {
@@ -1638,8 +1636,7 @@ impl MicroVm {
                     }
                 }
                 {
-                    static TIMER_TICK_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    if *TIMER_TICK_ON.get_or_init(|| std::env::var_os("EASY_HYPERVISOR_TIMER_TICK").is_some()) {
+                    if self.timer_tick_us > 0 {
                     if let Ok(l) = v.vcpu_fd().get_lapic() {
                         let lvt = u32::from_le_bytes([
                             l.regs[0x320] as u8,

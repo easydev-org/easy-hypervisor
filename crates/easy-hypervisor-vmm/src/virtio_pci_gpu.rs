@@ -38,11 +38,15 @@ pub struct VirtioPciGpu {
     queue_msix_vector: [u16; 2],
     /// A completion MSI armed for the run loop to inject via KVM's signal_msi.
     pending_msi: Option<(u64, u32)>,
+    /// Advertise the VGA-compatible class 0x0300 (BlissOS/Android-x86 DRM driver requires it).
+    vga_compat: bool,
 }
 
 impl VirtioPciGpu {
     pub fn new(gsi: u32) -> Self { Self::with_size(gsi, crate::virtio_gpu::DEFAULT_W, crate::virtio_gpu::DEFAULT_H) }
-    pub fn with_size(gsi: u32, w: u32, h: u32) -> Self {
+    pub fn with_size(gsi: u32, w: u32, h: u32) -> Self { Self::with_size_mode(gsi, w, h, false) }
+    /// `vga_compat` advertises the VGA-compatible class 0x0300.
+    pub fn with_size_mode(gsi: u32, w: u32, h: u32, vga_compat: bool) -> Self {
         VirtioPciGpu {
             core: GpuCore::with_size(w, h),
             queue_select: 0,
@@ -52,6 +56,7 @@ impl VirtioPciGpu {
             msix_function_mask: false,
             queue_msix_vector: [0xffff; 2],
             pending_msi: None,
+            vga_compat,
         }
     }
 
@@ -167,7 +172,7 @@ impl PciDeviceInfo for VirtioPciGpu {
         // Android-x86 kernel enumerates 00:01.0 [1af4:1050] but never binds a virtio-gpu driver
         // (black screen, no GPU commands); with 0x0300 it binds the DRM driver and renders the
         // lockscreen (1.1M px).
-        if std::env::var_os("EASY_HYPERVISOR_GPU_CLASS_VGA").is_some() {
+        if self.vga_compat {
             (0x03, 0x00, 0x00)
         } else {
             (0x03, 0x80, 0x00)

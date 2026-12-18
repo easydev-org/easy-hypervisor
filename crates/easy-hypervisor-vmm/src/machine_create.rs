@@ -55,7 +55,7 @@ impl MicroVm {
         // and qemu auto-appends "virtio_mmio.device=512@0x..:irq" per transport to the cmdline.
         // `machine.acpi = false` selects the acpi=off layout (MP table + virtio on GSI 5..); ACPI on
         // (default) uses ioapic2/GSI24+.
-        let acpi_off = !config.acpi;
+        let acpi_off = !config.acpi.tables;
         // Base GSI for the virtio-mmio transports. A caller may pin it with an explicit
         // `virtio_mmio.device=...:N` hint. Otherwise the default depends on the guest:
         //   * bzImage (Linux): GSI 5. Under acpi=off with no MADT/MP table parsed, Linux uses
@@ -108,7 +108,7 @@ impl MicroVm {
         let VdevBundle { #[cfg(feature = "dev-virtio-blk")] blk, #[cfg(feature = "dev-virtio-net")] net, #[cfg(feature = "dev-virtio-gpu")] gpu_dev, #[cfg(feature = "dev-virtio-input")] input_kbd, #[cfg(feature = "dev-virtio-input")] input_tab, #[cfg(feature = "dev-virtio-balloon")] balloon, #[cfg(feature = "dev-tpm")] tpm, mmio_devs, pci_bridge } =
             build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, wake_bsp)?;
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
-        if config.acpi {
+        if config.acpi.tables {
             let ecam = if pci_bridge.is_some() {
                 Some(acpi::Ecam {
                     base: PCI_ECAM_ADDR,
@@ -125,6 +125,7 @@ impl MicroVm {
                 None,
                 &[],
                 config.tpm,
+                config.acpi_flags(),
             );
             mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
                 .map_err(|e| VmmError::Memory(e.to_string()))?;
@@ -133,15 +134,7 @@ impl MicroVm {
         }
         // Legacy MP table for non-ACPI guests (NetBSD/FreeBSD MICROVM kernels). Harmless for Linux.
         if config.mptable {
-            // EASY_HYPERVISOR_NO_MPTABLE: skip the legacy MP table and leave only ACPI/MADT.
-            // DIAGNOSTIC ONLY - it exists because ReactOS bugchecks with code 0x69
-            // (MULTIPROCESSOR_CONFIGURATION_NOT_SUPPORTED) on this image, and the quickest way to
-            // test "the MP table is what it objects to" is to not publish one at all.
-            if std::env::var_os("EASY_HYPERVISOR_NO_MPTABLE").is_none() {
-                mptable::install(&mem, config.vcpus.max(1), virtio_irq_base)?;
-            } else {
-                tracing::warn!("EASY_HYPERVISOR_NO_MPTABLE: legacy MP table not installed");
-            }
+            mptable::install(&mem, config.vcpus.max(1), virtio_irq_base, config.cpu)?;
         }
 
         // 2. WRITE THE BOOT PARAMETERS FOR THE CHOSEN PROTOCOL ===============================
@@ -158,7 +151,7 @@ impl MicroVm {
                 for (i, present) in [
                     (
                         0u32,
-                        !mmio_devs.is_empty() && config.disks.first().is_some(),
+                        !mmio_devs.is_empty() && !config.resolved_disks().is_empty(),
                     ),
                     (1u32, {
                         #[cfg(feature = "dev-virtio-net")]
@@ -292,7 +285,7 @@ impl MicroVm {
                 } else {
                     PVH_CMDLINE_ADDR
                 };
-                si.rsdp_paddr = if !config.acpi { 0 } else { acpi::RSDP_ADDR };
+                si.rsdp_paddr = if !config.acpi.tables { 0 } else { acpi::RSDP_ADDR };
                 si.memmap_paddr = PVH_MEMMAP_ADDR;
                 si.memmap_entries = entries.len() as u32;
                 mem.write_obj(si, GuestAddress(PVH_START_INFO_ADDR))
@@ -374,6 +367,10 @@ impl MicroVm {
             entry_rip: entry_rip,
             vcpus: config.vcpus.max(1),
             smp: config.smp,
+            cpu_model: config.cpu,
+            acpi_flags: config.acpi_flags(),
+            timer_tick_us: config.timer_tick_us,
+            gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 fw_cfg: None,
                 port92: 0x02, // bit1 = A20 gate enabled, as a real PC is after reset

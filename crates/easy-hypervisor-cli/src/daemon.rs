@@ -218,7 +218,7 @@ pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
     let input = vm.input_queue();
     let fb = vm.display_fb();
     let (ram_host, ram_len) = vm.ram_region();
-    let vnc = config.display.as_ref().map(|d| d.vnc.clone());
+    let vnc = config.display.as_ref().and_then(|d| d.vnc.clone());
     let running = Arc::new(AtomicBool::new(true));
     let ctl = Arc::new(VmControl {
         input: input.clone(),
@@ -235,9 +235,9 @@ pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
         #[cfg(feature = "agent-protocol")]
         agent: agent_listener(),
     });
-    if let Some(disp) = &config.display {
+    if let Some(vnc_addr) = config.display.as_ref().and_then(|d| d.vnc.as_ref()) {
         if let Some(fb) = &fb {
-            let _ = easy_hypervisor_vmm::vnc::spawn_with_input(&disp.vnc, fb.clone(), input.clone());
+            let _ = easy_hypervisor_vmm::vnc::spawn_with_input(vnc_addr, fb.clone(), input.clone());
         }
     }
     if let Some(sh) = &config.share {
@@ -450,10 +450,6 @@ pub(crate) fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig,
     let kernel = kernel.ok_or("launch needs a kernel (or a -kernel in args, or a config)")?;
     let mut toml = String::new();
     toml.push_str("machine = \"microvm\"\n");
-    // qemu's `microvm` machine defaults to split-irqchip (default_kernel_irqchip_split=true), and that
-    // is the only irqchip mode that boots a FreeBSD -smp 2 guest here (the in-kernel irqchip path
-    // stalls at smp_init / the AP bring-up). easy-hypervisor's config default is `kernel`, so a daemon that
-    // relied on the default ran the wrong irqchip; emit `split` explicitly to match qemu/CH.
     toml.push_str("irqchip = \"split\"\n");
     toml.push_str(&format!("kernel = {}\n", json_str(&kernel)));
     if let Some(i) = &initrd {
@@ -465,20 +461,15 @@ pub(crate) fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig,
     toml.push_str(&format!("memory_mib = {}\n", mem.unwrap_or(1024)));
     let vcpus = vcpus.unwrap_or(1);
     toml.push_str(&format!("vcpus = {vcpus}\n"));
-    // `smp` is inferred from vcpus>1 in MachineConfig::from_toml, so it need not be emitted here.
     let work_dir = s("work_dir").unwrap_or_else(|| "/tmp/easy-hypervisor-daemon".into());
     toml.push_str(&format!("work_dir = {}\n", json_str(&work_dir)));
-    // Expose the serial console at <work_dir>/console.log (like easyvm) unless the caller overrides it.
     let serial = s("serial_log").unwrap_or_else(|| format!("{work_dir}/console.log"));
     toml.push_str(&format!("serial_log = {}\n", json_str(&serial)));
-    if acpi_off {
-        toml.push_str("acpi = false\nmptable = true\n");
-    }
     if let Some(d) = &disk {
-        toml.push_str(&format!(
-            "[[disks]]\npath = {}\noverlay = true\n",
-            json_str(d)
-        ));
+        toml.push_str(&format!("disk = {}\n", json_str(d)));
+    }
+    if acpi_off {
+        toml.push_str("mptable = true\n[acpi]\ntables = false\n");
     }
     if let Some(vnc) = s("vnc") {
         toml.push_str(&format!("[display]\nvnc = {}\n", json_str(&vnc)));
@@ -950,7 +941,7 @@ mod tests {
             ]
         });
         let cfg = translate_launch(&req).unwrap();
-        assert_eq!(cfg.acpi, false, "acpi=off from -machine must disable acpi");
+        assert!(!cfg.acpi.tables, "acpi=off from -machine must disable acpi");
         assert_eq!(cfg.mptable, true, "acpi=off implies mptable");
         assert_eq!(cfg.vcpus, 2);
         assert_eq!(cfg.smp, true, "vcpus>1 must enable SMP AP bring-up");
@@ -964,6 +955,6 @@ mod tests {
             "args": ["-machine", "microvm,acpi=on", "-kernel", "/k", "-smp", "1"]
         });
         let cfg2 = translate_launch(&req2).unwrap();
-        assert_eq!(cfg2.acpi, true);
+        assert!(cfg2.acpi.tables);
     }
 }

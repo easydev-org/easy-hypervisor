@@ -260,6 +260,7 @@ mod tests {
             None,
             &[],
             false,
+            Default::default(),
         );
         let t = &a.tables;
         let mut off = 0;
@@ -297,6 +298,7 @@ mod loader_tests {
             Some(0x608),
             &[],
             false,
+            Default::default(),
         );
         // Simulate the loader: allocate base 0x40000000, apply AddPointer, AddChecksum, WritePointer.
         let mut mem = la.tables.clone();
@@ -374,6 +376,7 @@ mod facp_check {
             Some(0x608),
             &[],
             false,
+            Default::default(),
         );
         let mut mem = la.tables.clone();
         let base: u64 = 0x3F000000;
@@ -446,6 +449,7 @@ mod loader_dump {
             Some(0x608),
             &[],
             false,
+            Default::default(),
         );
         let mut i = 0;
         let mut n = 0;
@@ -552,7 +556,7 @@ mod serial_check {
     #[test]
     fn serial_present_in_pc_dsdt() {
         let ecam = Some(Ecam { base: 0xB000_0000, bus_end: 0xff });
-        let acpi = build_with_pci(1, 24, &[], ecam, Some(0x608), &[], false);
+        let acpi = build_with_pci(1, 24, &[], ecam, Some(0x608), &[], false, Default::default());
         // COM1 _HID is the STRING "PNP0501" (the form FreeBSD's uart driver matched to attach uart0).
         let pos = acpi.tables.windows(7).position(|w| w == b"PNP0501");
         assert!(pos.is_some(), "COM1 PNP0501 string HID must be in the pc/ECAM DSDT");
@@ -566,7 +570,7 @@ mod rtc_probe_test {
         // build the pc-machine ACPI (ecam present, no mmio devs, empty PRT) and confirm the DSDT
         // carries the PNP0B00 RTC node we added under LPCB.
         let ecam = super::Ecam { base: 0xE000_0000, bus_end: 0 };
-        let a = super::build_with_pci(1, 0, &[], Some(ecam), Some(0x608), &[], false);
+        let a = super::build_with_pci(1, 0, &[], Some(ecam), Some(0x608), &[], false, Default::default());
         let hay = &a.tables;
         // RTC _HID is EISAID("PNP0B00") as a DWORD: DWordPrefix 0x0c + 0x41d00b00 LE (qemu form).
         let needle = [0x0c, 0x41, 0xd0, 0x0b, 0x00];
@@ -585,7 +589,7 @@ mod pc_dump {
         let a = build_with_pci(
             1, 24, &[],
             Some(Ecam { base: 0xB000_0000, bus_end: 0xff }),
-            Some(0x608), &pci_irqs, false,
+            Some(0x608), &pci_irqs, false, Default::default(),
         );
         let t = &a.tables;
         let mut off = 0;

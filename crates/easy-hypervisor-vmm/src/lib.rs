@@ -78,20 +78,21 @@ pub mod gdbstub;
 /// The guest memory type used throughout the device models.
 pub type GuestMem = GuestMemoryMmap;
 
-/// Build the PCI virtio-blk device: modern-only by default (`virtio-blk`, 0x1042), or the
-/// transitional `virtio-blk-legacy` (0x1001, legacy I/O BAR0 + modern BAR1) when
-/// EASY_HYPERVISOR_BLK_LEGACY is set. Both share the same block core.
+/// Build the PCI virtio-blk device: modern-only (`virtio-blk`, 0x1042), or the transitional
+/// `virtio-blk-legacy` (0x1001, legacy I/O BAR0 + modern BAR1) when `legacy` is true. Both share
+/// the same block core.
 #[cfg(feature = "dev-virtio-blk")]
 pub(crate) fn make_virtio_blk(
     disk: Box<dyn disk::Disk>,
     gsi: u32,
+    legacy: bool,
 ) -> std::io::Result<Box<dyn pci::PciDevice>> {
     #[cfg(feature = "dev-virtio-blk-legacy")]
-    if std::env::var_os("EASY_HYPERVISOR_BLK_LEGACY").is_some()
-        || std::env::var_os("EASY_HYPERVISOR_BLK_TRANSITIONAL").is_some()
-    {
+    if legacy {
         return Ok(Box::new(virtio_pci_blk_legacy::VirtioPciBlkLegacy::new(disk, gsi)?));
     }
+    #[cfg(not(feature = "dev-virtio-blk-legacy"))]
+    let _ = legacy;
     Ok(Box::new(virtio_pci_blk::VirtioPciBlk::new(disk, gsi)?))
 }
 
@@ -381,6 +382,14 @@ pub struct MicroVm {
     pub(crate) vcpus: u8,
     /// Bring up secondary vCPUs (APIC INIT/SIPI). From `machine.smp`.
     pub(crate) smp: bool,
+    /// CPU model presented to the guest (skylake-client-v4 | x86-64-v3 | epyc-rome-v3 | host).
+    pub(crate) cpu_model: easy_hypervisor_config::CpuModel,
+    /// Resolved ACPI layout switches (preset + overrides).
+    pub(crate) acpi_flags: easy_hypervisor_config::AcpiFlags,
+    /// Host timer kick period in microseconds (0 = off).
+    pub(crate) timer_tick_us: u64,
+    /// Optional GDB stub listen address (`[debug] gdb`).
+    pub(crate) gdb_addr: Option<String>,
     /// The devices and their shared state (CH-style DeviceManager): every vCPU services its own
     /// MMIO/PIO exits against this set under a short lock, so an AP never forwards to the BSP.
     pub(crate) devices: std::sync::Arc<std::sync::Mutex<Devices>>,

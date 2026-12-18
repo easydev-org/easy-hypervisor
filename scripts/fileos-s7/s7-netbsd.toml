@@ -1,13 +1,9 @@
+disk = "/tmp/ehyp-netbsd.raw"
 machine = "pc"
 memory_mib = 3072
 vcpus = 1
-pci = true
-irqchip = "kernel"
 work_dir = "/tmp/ehyp-ovl"
 serial_log = "/tmp/ehyp-s7-netbsd.log"
 [firmware]
 code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 vars = "/tmp/ehyp-s7-netbsd.fd"
-[[disks]]
-path = "/tmp/ehyp-netbsd.raw"
-overlay = true

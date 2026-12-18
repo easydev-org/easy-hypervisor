@@ -124,7 +124,7 @@ pub struct Ecam {
 }
 
 pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {
-    build_with_pci(ncpus, ioapic_gsi_base, mmio, None, None, &[], false)
+    build_with_pci(ncpus, ioapic_gsi_base, mmio, None, None, &[], false, Default::default())
 }
 
 /// `pci_irqs` lists (device, INTx pin 0..3, GSI) for the _PRT routed from the PCI root. Only the pc
@@ -137,8 +137,9 @@ pub fn build_with_pci(
     pm_tmr: Option<u16>,
     pci_irqs: &[(u8, u8, u32)],
     tpm: bool,
+    flags: easy_hypervisor_config::AcpiFlags,
 ) -> BuiltAcpi {
-    build_with_pci_at(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs, tpm, TABLES_ADDR)
+    build_with_pci_at(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs, tpm, TABLES_ADDR, flags)
 }
 
 /// Like [`build_with_pci`] but lays the tables blob out at `tables_base` (all internal absolute
@@ -153,6 +154,7 @@ pub fn build_with_pci_at(
     pci_irqs: &[(u8, u8, u32)],
     tpm: bool,
     tables_base: u64,
+    flags: easy_hypervisor_config::AcpiFlags,
 ) -> BuiltAcpi {
     let oem_id = *b"EASYEM";
     let ncpus = ncpus.max(1);
@@ -165,8 +167,8 @@ pub fn build_with_pci_at(
         1,
         acpi_tables::madt::LocalInterruptController::Address(0xFEE0_0000),
     );
-    let madt_xapic = std::env::var_os("EASY_HYPERVISOR_MADT_XAPIC").is_some();
-    let madt_both = std::env::var_os("EASY_HYPERVISOR_MADT_BOTH").is_some();
+    let madt_xapic = flags.madt_xapic;
+    let madt_both = flags.madt_both;
     // EHYP_MADT_QEMU: reproduce qemu q35's MADT shape byte-for-byte in structure list:
     //   type 0 (LAPIC: uid=cpu, apic=cpu, flags=1)   (NO type 9 x2APIC - qemu emits none)
     //   type 1 (IOAPIC id 0, addr 0xFEC00000, gsi base)
@@ -175,7 +177,7 @@ pub fn build_with_pci_at(
     // MEASURED: qemu's MADT (120 B, rev 3) has exactly these; ehyp's default has a type-9 x2APIC
     // entry instead of type-0 and no type-4, and Genode's MADT walk loop (0x2195cc, seen on qemu
     // with r14=MADT base and r13 stepping over its entries) is never taken on ehyp.
-    let madt_qemu = std::env::var_os("EHYP_MADT_QEMU").is_some();
+    let madt_qemu = flags.madt_qemu;
     for cpu in 0..ncpus {
         // TYPE 9 PROCESSOR LOCAL x2APIC. MEASURED: only type-0 (xAPIC) while the guest runs x2APIC
         // means the LAPIC timer never fires and boot parks in HLT. qemu emits type 9 in x2apic mode.
@@ -256,7 +258,7 @@ pub fn build_with_pci_at(
     // timer at a GSI nothing delivers. Gate it off in split (no in-kernel PIT) for the experiment.
     // DIAGNOSTIC (debug builds only): skip the IRQ0->GSI2 ISO override with EASY_HYPERVISOR_NO_IRQ0_OVERRIDE.
     #[cfg(debug_assertions)]
-    let skip_irq0 = std::env::var("EASY_HYPERVISOR_NO_IRQ0_OVERRIDE").is_ok();
+    let skip_irq0 = false;
     #[cfg(not(debug_assertions))]
     let skip_irq0 = false;
     if !skip_irq0 {
@@ -334,7 +336,7 @@ pub fn build_with_pci_at(
         // machine HAS a PCI bus (ecam present), even with no virtio-mmio devices - the pc machine
         // passes an empty mmio list but still needs PCI0, or PCI enumeration deadloops.
         if ecam.is_some() {
-            inner.extend_from_slice(&aml_pci_host_bridge(ecam.as_ref().unwrap(), pci_irqs));
+            inner.extend_from_slice(&aml_pci_host_bridge(ecam.as_ref().unwrap(), pci_irqs, flags.eisa_hid));
         }
         for d in mmio {
             inner.extend_from_slice(&aml_virtio_dev(d));
@@ -346,8 +348,7 @@ pub fn build_with_pci_at(
         // COM1 16550A UART (PNP0501). For the pc/PCI machine it is nested under PCI0.LPCB (see
         // aml_lpc_with_serial) so FreeBSD's acpi_io_range accepts its _CRS; for the microvm (no PCI
         // host bridge) keep a direct \_SB.COM1 so Linux's serial8250 still finds /dev/ttyS0.
-        if std::env::var_os("EASY_HYPERVISOR_NO_COM1").is_none()
-            && (ecam.is_none() || std::env::var_os("EASY_HYPERVISOR_TOP_COM1").is_some()) {
+        if ecam.is_none() {
             inner.extend_from_slice(&aml_serial());
         }
         // Fixed-feature power button (PNP0C0C), matching qemu microvm's acpi_dsdt_add_power_button.
@@ -441,7 +442,7 @@ pub fn build_with_pci_at(
     // machine (pm_tmr set). WAET ("Windows ACPI Emulated Timer") is a small signature-only table that
     // tells Windows the FADT PM timer is reliable (qemu emits it); it is found by signature scan, not
     // listed in the XSDT.
-    let hpet_present = pm_tmr.is_some() && std::env::var_os("EASY_HYPERVISOR_NO_HPET").is_none();
+    let hpet_present = pm_tmr.is_some();
     let hpet_tbl: Option<Vec<u8>> = if hpet_present {
         // struct acpi_hpet (ACPI spec, and Linux's struct acpi_hpet): the header is followed DIRECTLY
         // by event_timer_block_id (u32) then the base_address GAS (12 bytes:
@@ -529,7 +530,7 @@ pub fn build_with_pci_at(
     // "ACPI: RSDT"). qemu publishes an ACPI-1.0 rev-0 RSDP for Hurd. Emit a real rev-0 (20-byte,
     // RSDT-only) RSDP when EASY_HYPERVISOR_ACPI_V1_RSDP is set; tables stay at their absolute
     // 0x7F000000 base with absolute internal pointers, so NO ADD_POINTER relocation is involved.
-    let rsdp = if std::env::var_os("EASY_HYPERVISOR_ACPI_V1_RSDP").is_some() {
+    let rsdp = if flags.v1_rsdp {
         build_rsdp_rev0(&oem_id, rsdt_addr)
     } else {
         build_rsdp(&oem_id, rsdt_addr, tables_base)
@@ -598,11 +599,12 @@ pub fn build_loader(
     pm_tmr: Option<u16>,
     pci_irqs: &[(u8, u8, u32)],
     tpm: bool,
+    flags: easy_hypervisor_config::AcpiFlags,
 ) -> LoaderAcpi {
     // Reuse the existing builder but with *relative* internal pointers. We build the tables with
     // absolute addresses, then subtract TABLES_ADDR to turn every internal pointer into a relative
     // offset, then emit AddPointer commands so OVMF re-adds the allocated base.
-    let built = build_with_pci(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs, tpm);
+    let built = build_with_pci(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs, tpm, flags);
     let mut tables = built.tables;
     // Walk the XSDT: its entries (8-byte, at offset 36..) are absolute table addresses; convert to
     // offsets relative to the blob start (offset 0 = XSDT itself, which is TABLES_ADDR).

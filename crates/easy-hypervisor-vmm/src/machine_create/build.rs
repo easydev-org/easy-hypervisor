@@ -12,13 +12,16 @@ pub(crate) fn build_pci_bridge(config: &MachineConfig) -> Result<Option<pci::Pci
         return Ok(None);
     }
     let mut br = pci::PciBridge::new();
-    if let Some(d) = config.disks.first() {
+    let disks = config.resolved_disks();
+    if let Some(d) = disks.first() {
         tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
         let file = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
             .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
         #[cfg(feature = "dev-virtio-blk")]
         {
-            let dev = crate::make_virtio_blk(file, PCI_BLK_GSI)
+            let legacy = config.storage.controller
+                == easy_hypervisor_config::StorageController::VirtioBlkLegacy;
+            let dev = crate::make_virtio_blk(file, PCI_BLK_GSI, legacy)
                 .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
             br.add(0, 2, 0, dev);
         }
@@ -30,28 +33,12 @@ pub(crate) fn build_pci_bridge(config: &MachineConfig) -> Result<Option<pci::Pci
             ));
         }
     }
-    if config.ahci {
+    if config.storage.controller == easy_hypervisor_config::StorageController::Ahci || !config.cdroms.is_empty() {
         #[cfg(feature = "dev-ahci")]
         br.add(0, 3, 0, Box::new(ahci::Ahci::new_empty(16)));
         #[cfg(not(feature = "dev-ahci"))]
         return Err(VmmError::Load(
             "machine.ahci requested but this build lacks the `dev-ahci` feature".into(),
-        ));
-    }
-    if config.nvme {
-        #[cfg(feature = "dev-nvme")]
-        {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/disks/nvme.raw")
-                .map_err(|e| VmmError::Load(format!("open /disks/nvme.raw (set by machine.nvme): {e}")))?;
-            let dev = nvme::Nvme::new(file, PCI_NVME_GSI).map_err(|e| VmmError::Load(format!("nvme: {e}")))?;
-            br.add(0, 4, 0, Box::new(dev));
-        }
-        #[cfg(not(feature = "dev-nvme"))]
-        return Err(VmmError::Load(
-            "machine.nvme requested but this build lacks the `dev-nvme` feature".into(),
         ));
     }
     Ok(Some(br))
@@ -95,7 +82,7 @@ pub(crate) fn build_virtio_devices(
         #[cfg(feature = "dev-virtio-blk")]
         let mut blk: Option<VirtioBlkMmio> = None;
         let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
-        if let Some(d) = config.disks.first() {
+        if let Some(d) = config.resolved_disks().first().cloned() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let file = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
@@ -125,7 +112,12 @@ pub(crate) fn build_virtio_devices(
         // virtio-net over a second virtio-mmio transport, if the config asks for a NIC.
         #[cfg(feature = "dev-virtio-gpu")]
         let mut gpu_dev: Option<VirtioGpuMmio> = None;
-        if config.display.is_some() {
+        let display_on = matches!(
+            config.display.as_ref().map(|d| d.device),
+            Some(easy_hypervisor_config::DisplayDevice::VirtioGpu)
+                | Some(easy_hypervisor_config::DisplayDevice::Stdvga)
+        );
+        if config.display.as_ref().map(|d| d.device) == Some(easy_hypervisor_config::DisplayDevice::VirtioGpu) {
             #[cfg(feature = "dev-virtio-gpu")]
             {
                 let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
@@ -152,13 +144,13 @@ pub(crate) fn build_virtio_devices(
         #[cfg(feature = "dev-virtio-input")]
         let mut input_tab: Option<virtio_input::VirtioInput> = None;
         #[cfg(not(feature = "dev-virtio-input"))]
-        if config.display.is_some() && config.input {
+        if display_on && config.input.virtio_input {
             return Err(VmmError::Load(
                 "machine.input requested but this build lacks the `dev-virtio-input` feature".into(),
             ));
         }
         #[cfg(feature = "dev-virtio-input")]
-        if config.display.is_some() && config.input {
+        if display_on && config.input.virtio_input {
             let kbd = virtio_input::VirtioInput::new(
                 virtio_input::InputKind::Keyboard,
                 virtio_irq_base + 3,
@@ -244,14 +236,18 @@ pub(crate) fn build_virtio_devices(
         }
         #[cfg(feature = "dev-virtio-net")]
         let mut net: Option<VirtioNetMmio> = None;
+        let net_cfg = config.network.as_ref();
+        let want_net = net_cfg
+            .map(|n| n.device != easy_hypervisor_config::NicDevice::None)
+            .unwrap_or(true);
         #[cfg(not(feature = "dev-virtio-net"))]
-        if config.net.is_some() {
+        if want_net {
             return Err(VmmError::Load(
-                "machine.net requested but this build lacks the `dev-virtio-net` feature".into(),
+                "network requested but this build lacks the `dev-virtio-net` feature".into(),
             ));
         }
         #[cfg(feature = "dev-virtio-net")]
-        if let Some(ncfg) = config.net.as_ref() {
+        if let Some(ncfg) = net_cfg.filter(|_| want_net) {
             let mut nd = VirtioNetMmio::new(net_gsi);
             // MAC: from config if set, else derive deterministically from the tap name so two instances
             // never share a MAC by accident (the fixed default would collide on a shared L2 segment).
@@ -265,7 +261,7 @@ pub(crate) fn build_virtio_devices(
             };
             nd.set_mac(mac);
             tracing::info!(mac = %format_mac(&mac), tap = %ncfg.tap, "virtio-net MAC");
-            if ncfg.up {
+            if ncfg.up && !ncfg.tap.is_empty() {
                 // REAL TAP: open the host interface and start the RX reader thread. The reader pushes
                 // frames into an inbox and wakes the vCPU; the run loop drains it in drive_irq_lines.
                 match tap::Tap::open(&ncfg.tap) {

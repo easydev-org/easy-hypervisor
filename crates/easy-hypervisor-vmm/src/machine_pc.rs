@@ -2,6 +2,12 @@
 
 #![allow(unused_imports)]
 use crate::*;
+use easy_hypervisor_config::DisplayDevice;
+
+/// True when the config exposes a display device (None device = headless).
+fn display_configured(config: &MachineConfig) -> bool {
+    matches!(config.display.as_ref(), Some(d) if d.device != DisplayDevice::None)
+}
 
 impl MicroVm {
     /// Build the `pc` machine: a UEFI (OVMF) PC. RAM at 0, OVMF firmware mapped in the top 4 MiB, a
@@ -12,8 +18,7 @@ impl MicroVm {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }
         let fw = config
-            .firmware
-            .as_ref()
+            .resolved_firmware()
             .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
 
         // Guest RAM is ONE contiguous range at guest-physical 0. The 32-bit PCI MMIO window (ACPI DWord
@@ -84,7 +89,7 @@ impl MicroVm {
         // persists BootOrder). CODE half [fw_base+fw_vlen .. end) stays KVM RAM. For BIOS, vlen ==
         // len so the RAM region covers the whole image and no pflash is made.
         #[cfg(feature = "dev-pflash")]
-        let fw_pflash = if !fw.is_bios() && std::env::var_os("EASY_HYPERVISOR_NO_PFLASH").is_none() {
+        let fw_pflash = if !fw.is_bios() {
             Some(crate::pflash::PFlash::new(fw_base, fw_image[..fw_vlen].to_vec()))
         } else {
             None
@@ -134,8 +139,11 @@ impl MicroVm {
             // copies it down to 0xC0000 and runs it.
             #[cfg(feature = "dev-vga")]
             {
-                let vga_rom = std::env::var("EASY_HYPERVISOR_VGABIOS")
-                    .unwrap_or_else(|_| "/usr/share/seabios/vgabios-stdvga.bin".to_string());
+                let vga_rom = config
+                    .display
+                    .as_ref()
+                    .and_then(|d| d.vgabios.clone())
+                    .unwrap_or_else(|| "/usr/share/seabios/vgabios-stdvga.bin".to_string());
                 if let Ok(rom) = std::fs::read(&vga_rom) {
                     if rom.len() >= 4 && rom[0] == 0x55 && rom[1] == 0xAA {
                         let stage = vga::VGA_ROM_STAGE_ADDR;
@@ -175,11 +183,7 @@ impl MicroVm {
         // makes ZERO PCI config accesses at runtime (all ECAM/CF8 accesses are SeaBIOS's, in the
         // first 33 ms), so it never enumerates PCI and never re-programs the VGA mode. The device
         // dispatcher already accepts both bases (ECAM_Q35 = 0xB0000000).
-        let pc_ecam_addr: u64 = if std::env::var_os("EHYP_ECAM_Q35").is_some() {
-            0xB000_0000
-        } else {
-            PC_ECAM_ADDR
-        };
+        let pc_ecam_addr: u64 = PC_ECAM_ADDR;
         // RESOLVE THE PCI LAYOUT FIRST: one plan owns every slot and the _PRT is derived from it,
         // so a device cannot be added at a slot the interrupt table does not describe.
         let layout = crate::q35_plan::Q35Layout::resolve(config, fw.is_bios(), false)?;
@@ -247,7 +251,8 @@ impl MicroVm {
             let p = layout.plan.require("piix3-isa")?;
             br.add(p.bus, p.dev, p.func, Box::new(pci::Piix3::new()));
         }
-        if let Some(d) = config.disks.first() {
+        let all_disks = config.resolved_disks();
+        if let Some(d) = all_disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
@@ -303,7 +308,7 @@ impl MicroVm {
                         p.bus,
                         p.dev,
                         p.func,
-                        crate::make_virtio_blk(ifile, PCI_BLK_GSI)
+                        crate::make_virtio_blk(ifile, PCI_BLK_GSI, layout.blk_legacy)
                             .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
                     );
                 }
@@ -337,7 +342,7 @@ impl MicroVm {
             crate::q35_plan::SecondDisk::Virtio => {
                 #[cfg(feature = "dev-virtio-blk")]
                 {
-                    let d = &config.disks[1];
+                    let d = &all_disks[1];
                     let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
                         .map_err(|e| VmmError::Load(format!("open 2nd disk {}: {e}", d.path)))?;
                     let p = layout.plan.require("virtio-blk2")?;
@@ -345,7 +350,7 @@ impl MicroVm {
                         p.bus,
                         p.dev,
                         p.func,
-                        crate::make_virtio_blk(ifile, PCI_NVME_GSI)
+                        crate::make_virtio_blk(ifile, PCI_NVME_GSI, false)
                             .map_err(|e| VmmError::Load(format!("virtio-pci-blk-2: {e}")))?,
                     );
                 }
@@ -357,7 +362,7 @@ impl MicroVm {
             crate::q35_plan::SecondDisk::Nvme => {
                 #[cfg(feature = "dev-nvme")]
                 {
-                    let d = &config.disks[1];
+                    let d = &all_disks[1];
                     // NVMe with a plain File (macOS data disks are raw .raw images).
                     let nfile = std::fs::OpenOptions::new()
                         .read(true)
@@ -382,7 +387,7 @@ impl MicroVm {
             }
         }
         // and the OS's virtio-gpu DRM driver drives it later. Same modern transport as virtio-pci-blk.
-        if let Some(disp) = config.display.as_ref() {
+        if let Some(disp) = config.display.as_ref().filter(|d| d.device != DisplayDevice::None) {
             let (dw, dh) = (disp.width, disp.height);
             match layout.display {
                 crate::q35_plan::DisplayKind::None => {}
@@ -431,7 +436,7 @@ impl MicroVm {
                 crate::q35_plan::DisplayKind::VirtioGpu => {
                     #[cfg(feature = "dev-virtio-gpu")]
                     {
-                        let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
+                        let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat);
                         pc_display_fb = Some(gpu.shared_fb());
                         let p = layout.plan.require("virtio-gpu")?;
                         br.add(p.bus, p.dev, p.func, Box::new(gpu));
@@ -502,7 +507,7 @@ impl MicroVm {
             {
                 let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
                 let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
-                let dev = crate::make_virtio_blk(sd, PCI_SEED_GSI)
+                let dev = crate::make_virtio_blk(sd, PCI_SEED_GSI, false)
                     .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
                 let p = layout.plan.require("seed-blk")?;
                 br.add(p.bus, p.dev, p.func, dev);
@@ -537,6 +542,7 @@ impl MicroVm {
         // it (e.g. DragonFly) while MSI-X guests were unaffected. Build it from what is actually added.
         // _PRT rows come from the SAME plan that placed the devices (see device_plan.rs).
         let pci_irqs: Vec<(u8, u8, u32)> = layout.plan.prt();
+        let acpi_flags = config.acpi_flags();
         let lacpi = acpi::build_loader(
             config.vcpus,
             IOAPIC_GSI_BASE,
@@ -548,6 +554,7 @@ impl MicroVm {
             Some(0x608),
             &pci_irqs[..],
             config.tpm,
+            acpi_flags,
         );
         // Also leave an RSDP+tables in RAM. A legacy BIOS (SeaBIOS) finds ACPI by scanning
         // 0xE0000..0xFFFFF for the "RSD PTR " signature and does NOT run qemu's table-loader, so the
@@ -581,7 +588,7 @@ impl MicroVm {
             // the ACPI namespace disappears after early boot and Genode never enumerates PCI.
             let top_reserved: u64 = 0x21000;
             let top_tables_base = mem_size.saturating_sub(top_reserved);
-            let use_top = std::env::var_os("EHYP_ACPI_TOP_RESERVED").is_some();
+            let use_top = acpi_flags.top_reserved;
             // EHYP_ACPI_TOP_SHADOW: SeaBIOS derives its e820 from FW_CFG_RAM_SIZE, NOT from
             // etc/e820 (MEASURED: our etc/e820 split/reserved windows never appear in the
             // multiboot2 memory map). So tell SeaBIOS RAM is 0x100000 smaller, put the BIOS ACPI
@@ -589,14 +596,14 @@ impl MicroVm {
             // region), and the memory map handed to GRUB/Genode ends at mem_size-0x100000: the
             // tables live OUTSIDE what the guest considers RAM and cannot be recycled. Top 1 MiB
             // is also far from GRUB's module load address (0x200000+), so it is not overwritten.
-            let use_top_shadow = std::env::var_os("EHYP_ACPI_TOP_SHADOW").is_some();
+            let use_top_shadow = false;
             let shadow_tables_base = mem_size.saturating_sub(0x80_0000);
             // EHYP_ACPI_RESERVED_PAGE: put the BIOS ACPI tables in the LAST 4 KiB page of RAM
             // (mem_size-0x1000). SeaBIOS marks exactly that page reserved in its e820 (measured
             // multiboot2 entry [4] base=0x3ffff000 len=0x1000 type=2), so Genode will not recycle
             // it; all our tables total ~1.1 KiB. This is the only page the guest's memory map
             // already calls reserved, so no e820 edit is needed.
-            let use_rsv_page = std::env::var_os("EHYP_ACPI_RESERVED_PAGE").is_some();
+            let use_rsv_page = acpi_flags.reserved_page;
             let rsv_page_tables_base = mem_size.saturating_sub(0x1000);
             // Provide the ECAM window so a legacy-BIOS boot's ACPI ALSO carries an MCFG table. Without
             // it, a guest that enumerates PCI via ACPI MCFG (Redox's pcid: "ACPI for enumerating the
@@ -612,7 +619,7 @@ impl MicroVm {
             // (base TABLES_ADDR = 0xE1000), so the RSDP SeaBIOS/GRUB read pointed its XSDT at 0xE1000
             // where no table exists - GRUB then could not find the ACPI tables even when the RAM
             // copy at 0x7E00000 was present.
-            let fseg_rsdp_pre = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
+            let fseg_rsdp_pre = acpi_flags.fseg_rsdp;
             let tables_base = if fseg_rsdp_pre {
                 HURD_ACPI_TABLES
             } else if use_rsv_page {
@@ -636,12 +643,14 @@ impl MicroVm {
                 &pci_irqs[..],
                 config.tpm,
                 tables_base,
+                acpi_flags,
             );
             // DIAGNOSTIC (EHYP_ACPI_QEMU_BLOB=<path>): replace the whole ACPI tables with a blob
             // captured from qemu at the same physical address (0x3FFDF000) and point the RSDP's
             // RSDT at the blob's RSDT. This tests whether the difference in ACPI table CONTENTS
             // (FADT/DSDT/MADT shapes) is what stops Genode's platform driver from enumerating PCI.
-            if let Ok(blob_path) = std::env::var("EHYP_ACPI_QEMU_BLOB") {
+            if false {
+                let blob_path = String::new();
                 if let Ok(blob) = std::fs::read(&blob_path) {
                     const QEMU_BLOB_ADDR: u64 = 0x3FFD_F000;
                     mem.write_slice(&blob, GuestAddress(QEMU_BLOB_ADDR))
@@ -686,7 +695,7 @@ impl MicroVm {
         // fw_cfg: OVMF's boot inputs. e820 is a single contiguous [0..RAM) RAM entry plus the top-of-4GiB
         // firmware flash reserved (see the set_e820 call below for why contiguity is load-bearing).
         let mut fwc = fw_cfg::FwCfg::new();
-        let ram_size_for_fw = if fw.is_bios() && std::env::var_os("EHYP_ACPI_TOP_SHADOW").is_some() {
+        let ram_size_for_fw = if false {
             mem_size.saturating_sub(0x80_0000)
         } else {
             mem_size
@@ -695,7 +704,7 @@ impl MicroVm {
         // FW_CFG_MAX_CPUS must agree with NB_CPUS or SeaBIOS smp_setup() spins forever.
         fwc.set_max_cpus(config.vcpus.max(1) as u32);
         // Firmware console selection (FW_CFG_NOGRAPHIC): no display -> serial console on COM1.
-        fwc.set_nographic(config.display.is_none());
+        fwc.set_nographic(display_configured(config) == false);
         // edk2 OvmfPkg reads "etc/sercon-port" (u16 LE I/O port) to add a serial console to ConOut.
         // We add it ONLY when there is no graphics display (nographic). With a display present we want
         // OVMF to use the VIRTIO-GPU graphics console so its GOP (and the Windows boot manager's early
@@ -703,7 +712,7 @@ impl MicroVm {
         // OVMF prefer the serial console and never paint the GPU (measured: UEFI Shell + Windows both
         // drawn nothing to the 1920x1080 framebuffer -> black). Keep serial output for the log by ALSO
         // keeping the debug console where possible, but graphics must be the ConOut head.
-        if config.display.is_none() {
+        if !display_configured(config) {
             fwc.add_file("etc/sercon-port", 0x03F8u16.to_le_bytes().to_vec());
         }
         // e820. CRITICAL: low RAM is ONE contiguous entry starting at address 0 —
@@ -727,7 +736,7 @@ impl MicroVm {
         // MCFG, fell back to the legacy CF8 scan that stopped after device 0, and never found the
         // AHCI disk. qemu's e820 has exactly these reserved MMIO ranges on q35.
         if fw.is_bios() {
-            if std::env::var_os("EASY_HYPERVISOR_E820_QEMU").is_some() {
+            if acpi_flags.e820_qemu {
                 // DIAGNOSTIC: reproduce qemu q35's observed BIOS e820 exactly (read out of the
                 // multiboot2 memory map qemu hands GRUB at 0x1010c8):
                 //   [0] 0x0          / 0x9fc00        RAM
@@ -759,14 +768,10 @@ impl MicroVm {
                     (0xFFFC_0000, 0x40000, 2),
                 ]);
             } else {
-            let (ecam_e820_base, ecam_e820_len) = if std::env::var_os("EHYP_ECAM_Q35").is_some() {
-                (0xB000_0000u64, 0x1000_0000u64)
-            } else {
-                (0xE000_0000u64, 0x1000_0000u64)
-            };
+            let (ecam_e820_base, ecam_e820_len) = (0xE000_0000u64, 0x1000_0000u64);
             // EHYP_ACPI_TOP_RESERVED: reserve the top 0x21000 of RAM (qemu q35's ACPI window,
             // e820 entry [4]) so the BIOS ACPI tables placed there are not recycled as free RAM.
-            let ram_entry_len: u64 = if std::env::var_os("EHYP_ACPI_TOP_RESERVED").is_some() {
+            let ram_entry_len: u64 = if acpi_flags.top_reserved {
                 mem_size.saturating_sub(0x21000)
             } else {
                 mem_size
@@ -779,9 +784,9 @@ impl MicroVm {
             // shows the XSDT header zeroed - Genode reused the page, the ACPI namespace vanished
             // after early boot and its platform driver never enumerated PCI (no ECAM accesses at
             // runtime, VBE mode never re-set, screen 0 px).
-            let acpi_rsv = std::env::var_os("EHYP_ACPI_RESERVED_WINDOW").is_some();
+            let acpi_rsv = false;
             let mut e820: Vec<(u64, u64, u32)> = Vec::new();
-            if acpi_rsv && std::env::var_os("EHYP_ACPI_TOP_RESERVED").is_none() {
+            if acpi_rsv {
                 const WIN_BASE: u64 = 0x07E0_0000;
                 const WIN_LEN: u64 = 0x20_0000;
                 e820.push((0, WIN_BASE, 1));
@@ -791,7 +796,7 @@ impl MicroVm {
                 }
             } else {
                 e820.push((0, ram_entry_len, 1));
-                if std::env::var_os("EHYP_ACPI_TOP_RESERVED").is_some() {
+                if acpi_flags.top_reserved {
                     e820.push((ram_entry_len, 0x21000, 2));
                 }
             }
@@ -811,7 +816,7 @@ impl MicroVm {
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
         // SMBIOS/DMI tables (OVMF SmbiosPlatformDxe reads etc/smbios/smbios-tables directly). Gives
         // Linux/Windows a populated DMI (otherwise "DMI not present or invalid").
-        let smbios_tables = smbios::build_table_n(config.vcpus.max(1) as u32, (mem_size >> 20) as u32);
+        let smbios_tables = smbios::build_table_n(config.vcpus.max(1) as u32, (mem_size >> 20) as u32, fw.smbios_qemu);
         fwc.add_file(
             "etc/smbios/smbios-anchor",
             smbios::build_anchor(smbios_tables.len()),
@@ -824,7 +829,7 @@ impl MicroVm {
         // PCI ECAM window, and its PCI probe stopped after device 0 -> no AHCI -> "could not read the
         // boot disk".
         if fw.is_bios() {
-            let fseg_rsdp_pre = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
+            let fseg_rsdp_pre = acpi_flags.fseg_rsdp;
             // Reuse the blob built above (same base as the RAM copy) - do NOT rebuild it at another
             // base: the RSDP published to SeaBIOS must point at the tables that actually exist.
             let complete = bios_complete.as_ref().expect("BIOS ACPI built above");
@@ -834,7 +839,7 @@ impl MicroVm {
             // acpi_get_rsdp scans (EBDA + 0xE0000..0xFFFFF are SeaBIOS ROM shadow / EBDA and hold no
             // RSDP). That is what lets Hurd get past acpi_apic_init (-3 -> OK). Kept opt-in so the
             // default single-blob path Redox depends on is unchanged.
-            let fseg_rsdp = std::env::var_os("EASY_HYPERVISOR_SEABIOS_FSEG_RSDP").is_some();
+            let fseg_rsdp = acpi_flags.fseg_rsdp;
             fwc.add_file("etc/acpi/tables", complete.tables.clone());
             fwc.add_file("etc/acpi/rsdp", complete.rsdp.clone());
             // EHYP_BIOS_RSDP_LOADER: give SeaBIOS the same etc/table-loader (ALLOC_FSEG of
@@ -844,7 +849,7 @@ impl MicroVm {
             // MEASURED on Sculpt: ehyp's multiboot2 tag list has 12 tags (no type-14), qemu's has 13
             // (with ACPI_OLD), and that is what makes bender's mapping loop skip the r8=0x180 group
             // that builds PD[0x180] for 0xffffffe070000000 (per-CPU stack).
-            if std::env::var_os("EHYP_BIOS_RSDP_LOADER").is_some() {
+            if acpi_flags.bios_rsdp_loader {
                 fwc.add_file("etc/table-loader", acpi::build_rsdp_fseg_loader());
             }
             if fseg_rsdp {
@@ -888,15 +893,13 @@ impl MicroVm {
         // DIAGNOSTIC: SeaBIOS reads "etc/debuglevel" (one byte) and raises its own debug-printf level
         // accordingly; level 8 dumps every boot step to the isa-debugcon port (0x402), which ehyp
         // forwards to the serial log. Only enabled via env so production output is unchanged.
-        if let Ok(lvl) = std::env::var("EASY_HYPERVISOR_SEABIOS_DEBUG") {
-            if let Ok(v) = lvl.parse::<u8>() {
-                fwc.add_file("etc/debuglevel", vec![v]);
-            }
+        if fw.debug_level > 0 {
+            fwc.add_file("etc/debuglevel", vec![fw.debug_level]);
         }
         // SeaBIOS reads "etc/debugcon" (u16 LE ISO port) to choose its debug console; without it the
         // debug port variable (0xf8a2a) stays 0 and ALL debug output past the banner is discarded.
         // Point it at the isa-debugcon port 0x402, which ehyp forwards to the serial log.
-        if std::env::var_os("EASY_HYPERVISOR_SEABIOS_DEBUG").is_some() {
+        if fw.debug_level > 0 {
             fwc.add_file("etc/debugcon", 0x0402u16.to_le_bytes().to_vec());
         }
         let serial = config
@@ -967,6 +970,10 @@ impl MicroVm {
             entry_rip: firmware::RESET_VECTOR,
             vcpus: config.vcpus.max(1),
             smp: config.smp,
+            cpu_model: config.cpu,
+            acpi_flags: config.acpi_flags(),
+            timer_tick_us: config.timer_tick_us,
+            gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),
@@ -979,14 +986,7 @@ impl MicroVm {
                 pci: pci_bridge,
                 fw_cfg: Some(fwc),
                 port92: 0x02, // bit1 = A20 gate enabled, as a real PC is after reset
-                cmos: cmos::Cmos::new(
-                    if fw.is_bios() && std::env::var_os("EHYP_ACPI_TOP_SHADOW").is_some() {
-                        mem_size.saturating_sub(0x80_0000)
-                    } else {
-                        mem_size
-                    },
-                    0,
-                ),
+                cmos: cmos::Cmos::new(mem_size, 0),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),
                 ged: ged::Ged::new(),
@@ -1005,7 +1005,7 @@ impl MicroVm {
                 #[cfg(feature = "dev-pflash")]
                 pflash: fw_pflash,
                 #[cfg(feature = "dev-applesmc")]
-                applesmc: if std::env::var_os("EASY_HYPERVISOR_APPLESMC").is_some() {
+                applesmc: if config.input.applesmc {
                     Some(applesmc::AppleSmc::new(applesmc::DEFAULT_IOBASE, applesmc::DEFAULT_OSK))
                 } else {
                     None
@@ -1097,7 +1097,8 @@ impl MicroVm {
         br.add(hb.bus, hb.dev, hb.func, Box::new(pci::HostBridge::new()));
         let lpc = layout.plan.require("ich9-lpc")?;
         br.add(lpc.bus, lpc.dev, lpc.func, Box::new(pci::LpcBridge::new()));
-        if let Some(d) = config.disks.first() {
+        let all_disks = config.resolved_disks();
+        if let Some(d) = all_disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let file = diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
@@ -1127,7 +1128,7 @@ impl MicroVm {
                     bp.bus,
                     bp.dev,
                     bp.func,
-                    crate::make_virtio_blk(ifile, PCI_BLK_GSI)
+                    crate::make_virtio_blk(ifile, PCI_BLK_GSI, layout.blk_legacy)
                         .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
                 );
             }
@@ -1137,7 +1138,7 @@ impl MicroVm {
                 return Err(crate::device_support::missing("dev-virtio-blk", "the virtio-blk boot disk"));
             }
         }
-        if let Some(disp) = config.display.as_ref() {
+        if let Some(disp) = config.display.as_ref().filter(|d| d.device != DisplayDevice::None) {
             let (dw, dh) = (disp.width, disp.height);
             match layout.display {
                 crate::q35_plan::DisplayKind::None => {}
@@ -1179,7 +1180,7 @@ impl MicroVm {
                 crate::q35_plan::DisplayKind::VirtioGpu => {
                     #[cfg(feature = "dev-virtio-gpu")]
                     {
-                        let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
+                        let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat);
                         pc_display_fb = Some(gpu.shared_fb());
                         let p = layout.plan.require("virtio-gpu")?;
                         br.add(p.bus, p.dev, p.func, Box::new(gpu));
@@ -1244,7 +1245,7 @@ impl MicroVm {
             {
                 let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
                 let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
-                let dev = crate::make_virtio_blk(sd, PCI_SEED_GSI)
+                let dev = crate::make_virtio_blk(sd, PCI_SEED_GSI, false)
                     .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
                 let p = layout.plan.require("seed-blk")?;
                 br.add(p.bus, p.dev, p.func, dev);
@@ -1280,6 +1281,7 @@ impl MicroVm {
             Some(0x608),
             &pci_irqs[..],
             config.tpm,
+            config.acpi_flags(),
         );
         mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
             .map_err(|e| VmmError::Memory(e.to_string()))?;
@@ -1367,6 +1369,10 @@ impl MicroVm {
             entry_rip: KERNEL_LOAD_ADDR + 0x200,
             vcpus: config.vcpus.max(1),
             smp: config.smp,
+            cpu_model: config.cpu,
+            acpi_flags: config.acpi_flags(),
+            timer_tick_us: config.timer_tick_us,
+            gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),
@@ -1394,7 +1400,7 @@ impl MicroVm {
                 #[cfg(feature = "dev-pflash")]
                 pflash: None,
                 #[cfg(feature = "dev-applesmc")]
-                applesmc: if std::env::var_os("EASY_HYPERVISOR_APPLESMC").is_some() {
+                applesmc: if config.input.applesmc {
                     Some(applesmc::AppleSmc::new(applesmc::DEFAULT_IOBASE, applesmc::DEFAULT_OSK))
                 } else {
                     None

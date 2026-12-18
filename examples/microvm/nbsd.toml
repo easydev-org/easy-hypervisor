@@ -5,11 +5,11 @@ work_dir = "/tmp/emu/nbsd-work"
 serial_log = "/tmp/emu/nbsd-console.log"
 kernel = "/tmp/emu/netbsd-MICROVM"
 cmdline = "console=com root=ld0a rw"
-acpi = false
 mptable = true
 pit = true
 irqchip = "split"
-smp = false
 [[disks]]
 path = "/tmp/emu/netbsd-disk.img"
 overlay = false
+[acpi]
+tables = false

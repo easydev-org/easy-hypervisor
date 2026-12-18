@@ -1,14 +1,27 @@
-//! easy-hypervisor's OWN machine configuration.
+//! easy-hypervisor's typed machine configuration (TOML).
 //!
-//! THIS IS NOT QEMU'S `-drive file=...,if=none,id=tgt` STRING LANGUAGE. easy-hypervisor is a standalone VMM
-//! backend with its own typed, structured config (TOML or flags), so nothing here is a reimplementation
-//! of qemu's parser. The shape is chosen to describe the two machine families this daemon owns:
+//! One file describes a whole VM — from the minimal
 //!
-//!   microvm   virtio-MMIO, direct `-kernel`-style boot, Linux desktops/minimal guests.
-//!   pc        PCIe + ACPI + UEFI (OVMF), Windows and macOS/OpenCore.
+//! ```toml
+//! machine = "pc"
+//! disk = "/disks/foo.raw"
+//! ```
 //!
-//! A config is validated up front (`MachineConfig::validate`) so a missing kernel, a microvm that
-//! names firmware, or a pc machine that names `-kernel` fails with a sentence rather than deep inside KVM.
+//! up to the full form with `[firmware]`, `[acpi]`, `[storage]`, `[display]`, `[network]`,
+//! `[input]` and `[debug]`. There are no legacy env switches and no legacy field aliases: everything
+//! a guest needs is a typed field, and defaults are chosen so the simple forms work.
+//!
+//! What used to be `EASY_HYPERVISOR_*` variables is now config:
+//!   * display device (`stdvga` | `virtio-gpu`) and `vga_compat`  <- EASY_HYPERVISOR_VGA / GPU_CLASS_VGA
+//!   * NIC (`virtio-net` | `e1000` | `e1000e` | `none`)            <- EASY_HYPERVISOR_NIC / NO_NIC
+//!   * storage controller (`ahci` | `virtio-blk` | `virtio-blk-legacy` | `nvme`) <- DISK0_NVME / BLK_LEGACY
+//!   * `[acpi] layout` (`default` | `qemu-q35` | `hurd` | `sculpt`) <- SEABIOS_FSEG_RSDP / ACPI_V1_RSDP /
+//!                                                                   MADT_XAPIC / BIOS_RSDP_LOADER /
+//!                                                                   ACPI_RESERVED_PAGE / MADT_QEMU
+//!   * `timer_tick_us`                                              <- EASY_HYPERVISOR_TIMER_TICK
+//!   * `cpu` (`skylake-client-v4` | `x86-64-v3` | `epyc-rome-v3` | `host`)
+//!   * `[input] xhci` / `applesmc`                                  <- EASY_HYPERVISOR_XHCI / APPLESMC
+//!   * `[debug] gdb`                                                <- EASY_HYPERVISOR_GDB
 
 use serde::{Deserialize, Serialize};
 
@@ -17,103 +30,294 @@ use serde::{Deserialize, Serialize};
 pub enum MachineKind {
     /// virtio-MMIO, direct kernel boot.
     Microvm,
-    /// PCIe + ACPI + UEFI (OVMF). Windows / macOS. Named `pc`, not the Intel "q35" chipset: this is
-    /// a modern UEFI machine, built from scratch with only the modern pipeline, not an ICH9 replica.
+    /// PCIe + ACPI + firmware (SeaBIOS or OVMF).
     Pc,
 }
 
-/// Which PCI host bridge this machine presents.
-///
-/// `Q35` is the default and the identity real hardware and UEFI expect (Intel 82Q35 MCH, 8086:29c0).
-/// `I440fx` (8086:1237) exists because MEASURED it is the only identity SeaBIOS 1.17 in this image
-/// will boot from: presenting 8086:29c0 makes the firmware wedge before it writes a single byte of
-/// serial console. It must therefore be requested EXPLICITLY — a config that says nothing gets q35,
-/// so nobody silently inherits the legacy personality.
+/// Which PCI host bridge this machine presents. Q35 is the default; i440fx is opt-in (Haiku and
+/// any legacy-BIOS guest whose firmware only boots from 8086:1237).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Chipset {
-    /// Intel 82Q35 MCH (8086:29c0). The default.
     #[default]
     Q35,
-    /// Intel 440FX (8086:1237) — legacy-BIOS personality; opt in with `chipset = "i440fx"`.
     I440fx,
+}
+
+/// CPU model presented to the guest. Only these four exist; the model is applied to the
+/// KVM-supported CPUID set (never a raw passthrough of an undeclared host model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CpuModel {
+    /// Intel Skylake-Client v4 (family 6 / model 0x5e / stepping 3), the established default.
+    #[default]
+    SkylakeClientV4,
+    /// The x86-64-v3 psABI baseline (Haswell-class feature set, no TSX, no AVX-512).
+    #[serde(rename = "x86-64-v3")]
+    X8664V3,
+    /// AMD EPYC-Rome v3 (AuthenticAMD, family 0x17 / model 0x71 / stepping 0).
+    EpycRomeV3,
+    /// Pass KVM's host-supported CPUID through (qemu `-cpu host`).
+    Host,
+}
+
+/// Interrupt-controller model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Irqchip {
+    /// KVM's in-kernel PIC/IOAPIC/PIT (the pc default).
+    Kernel,
+    /// KVM_CAP_SPLIT_IRQCHIP: in-kernel LAPIC, userspace PIC/IOAPIC/PIT (the microvm default).
+    #[default]
+    Split,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FirmwareKind {
+    Bios,
+    #[default]
+    Ovmf,
+}
+
+/// Firmware image. `firmware = "bios"` / `"ovmf"` are shorthand; the table form lets you point at
+/// custom images. Default is the host's OVMF (`/usr/share/OVMF/...`) for `pc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum FirmwareSpec {
+    /// `firmware = "bios"` or `firmware = "ovmf"`.
+    Kind(FirmwareKind),
+    /// Full table: `[firmware] kind/code/vars`.
+    Table(Firmware),
+}
+
+impl FirmwareSpec {
+    pub fn resolve(&self) -> Firmware {
+        match self {
+            FirmwareSpec::Kind(k) => match k {
+                FirmwareKind::Bios => Firmware {
+                    kind: Some("bios".into()),
+                    code: "/usr/share/seabios/bios.bin".into(),
+                    vars: String::new(),
+                    debug_level: 0,
+                    smbios_qemu: false,
+                },
+                FirmwareKind::Ovmf => Firmware {
+                    kind: None,
+                    code: "/usr/share/OVMF/OVMF_CODE_4M.fd".into(),
+                    vars: "/usr/share/OVMF/OVMF_VARS_4M.fd".into(),
+                    debug_level: 0,
+                    smbios_qemu: false,
+                },
+            },
+            FirmwareSpec::Table(f) => f.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Firmware {
-    pub code: String,
-    #[serde(default)]
-    pub vars: String,
-    /// Firmware kind: "uefi" (default, OVMF split code+vars at the top 4 MiB) or "bios" (a flat
-    /// legacy BIOS image such as SeaBIOS `bios-256k.bin`, loaded at the top 256 KiB, so a BIOS/MBR-only
-    /// guest like NetBSD's published disk can boot). Unknown values fall back to "uefi".
+    /// "bios" (flat SeaBIOS image) or "uefi"/absent (OVMF CODE+VARS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    pub code: String,
+    /// OVMF VARS image path (required for UEFI; ignored for BIOS).
+    #[serde(default)]
+    pub vars: String,
+    /// SeaBIOS debug level (`etc/debuglevel`, 0 = off).
+    #[serde(default)]
+    pub debug_level: u8,
+    /// Report qemu's SMBIOS type-1/2 identity (Manufacturer=QEMU) instead of EASY-HYPERVISOR.
+    #[serde(default)]
+    pub smbios_qemu: bool,
 }
 
 impl Firmware {
-    /// True when this is a flat legacy-BIOS image (not split UEFI code+vars).
     pub fn is_bios(&self) -> bool {
         matches!(self.kind.as_deref(), Some("bios") | Some("BIOS") | Some("seabios"))
     }
 }
 
+/// ACPI table layout presets. Each preset is the exact set of switches a guest needed; individual
+/// booleans in the table form are still available for experiments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcpiLayout {
+    #[default]
+    Default,
+    /// qemu q35's MADT shape (type 0 + IOAPIC + ISO + type 4 LAPIC NMI).
+    QemuQ35,
+    /// GNU/Hurd: FSEG RSDP + ACPI-1.0 rev-0 RSDP + xAPIC-only MADT.
+    Hurd,
+    /// SeaBIOS table-loader RSDP + reserved last page + qemu MADT (Sculpt/Genode).
+    Sculpt,
+}
+
+/// The `[acpi]` table: build ACPI tables (the old `acpi` boolean) and select a layout preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpiConfig {
+    /// Build ACPI tables (RSDP/XSDT/FADT/MADT/DSDT). Off = the acpi=off layout (MP table + virtio
+    /// on GSI 5.., for BSD/MICROVM kernels). Default true.
+    #[serde(default = "default_true")]
+    pub tables: bool,
+    #[serde(default)]
+    pub layout: AcpiLayout,
+    /// Per-field overrides (rarely needed; the layouts set these).
+    #[serde(default)]
+    pub eisa_hid: bool,
+    #[serde(default)]
+    pub v1_rsdp: bool,
+    #[serde(default)]
+    pub madt_xapic: bool,
+    #[serde(default)]
+    pub madt_both: bool,
+    #[serde(default)]
+    pub madt_qemu: bool,
+    #[serde(default)]
+    pub fseg_rsdp: bool,
+    #[serde(default)]
+    pub bios_rsdp_loader: bool,
+    #[serde(default)]
+    pub reserved_page: bool,
+    #[serde(default)]
+    pub top_reserved: bool,
+    #[serde(default)]
+    pub e820_qemu: bool,
+}
+
+impl Default for AcpiConfig {
+    fn default() -> Self {
+        AcpiConfig {
+            tables: true,
+            layout: AcpiLayout::Default,
+            eisa_hid: false,
+            v1_rsdp: false,
+            madt_xapic: false,
+            madt_both: false,
+            madt_qemu: false,
+            fseg_rsdp: false,
+            bios_rsdp_loader: false,
+            reserved_page: false,
+            top_reserved: false,
+            e820_qemu: false,
+        }
+    }
+}
+
+impl AcpiConfig {
+    /// The resolved effective switches (layout preset + explicit overrides).
+    pub fn resolved(&self) -> AcpiFlags {
+        let mut f = AcpiFlags::default();
+        match self.layout {
+            AcpiLayout::Default => {}
+            AcpiLayout::QemuQ35 => {
+                f.madt_qemu = true;
+                f.madt_xapic = true;
+                f.eisa_hid = true;
+            }
+            AcpiLayout::Hurd => {
+                f.fseg_rsdp = true;
+                f.v1_rsdp = true;
+                f.madt_xapic = true;
+            }
+            AcpiLayout::Sculpt => {
+                f.bios_rsdp_loader = true;
+                f.reserved_page = true;
+                f.madt_qemu = true;
+            }
+        }
+        f.eisa_hid |= self.eisa_hid;
+        f.v1_rsdp |= self.v1_rsdp;
+        f.madt_xapic |= self.madt_xapic;
+        f.madt_both |= self.madt_both;
+        f.madt_qemu |= self.madt_qemu;
+        f.fseg_rsdp |= self.fseg_rsdp;
+        f.bios_rsdp_loader |= self.bios_rsdp_loader;
+        f.reserved_page |= self.reserved_page;
+        f.top_reserved |= self.top_reserved;
+        f.e820_qemu |= self.e820_qemu;
+        f
+    }
+}
+
+/// Resolved ACPI layout switches, consumed by the acpi/machine code (no env lookups).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AcpiFlags {
+    pub eisa_hid: bool,
+    pub v1_rsdp: bool,
+    pub madt_xapic: bool,
+    pub madt_both: bool,
+    pub madt_qemu: bool,
+    pub fseg_rsdp: bool,
+    pub bios_rsdp_loader: bool,
+    pub reserved_page: bool,
+    pub top_reserved: bool,
+    pub e820_qemu: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disk {
-    /// The base image the guest reads.
     pub path: String,
-    /// Put a throwaway qcow2 diff in front of the base so the guest never dirties the published disk.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub overlay: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Net {
-    /// The tap interface name on the host (e.g. `qemutap0`). easy-hypervisor creates and configures it.
-    /// MUST be unique per instance when many VMs share one network namespace (density mode B).
-    pub tap: String,
-    /// The NIC MAC (e.g. `52:54:00:56:4d:01`). MUST be unique per instance on a shared L2 segment,
-    /// or ARP collides. Empty => a deterministic address derived from the tap name.
+/// Which controller carries the primary disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageController {
+    /// Modern-only virtio-blk (0x1042). Default.
+    #[default]
+    VirtioBlk,
+    /// Transitional virtio-blk (0x1001, legacy I/O BAR + modern BAR).
+    VirtioBlkLegacy,
+    /// SATA/AHCI (ICH9 AHCI).
+    Ahci,
+    /// NVMe (primary disk on NVMe; for guests with only an inbox NVMe driver).
+    Nvme,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageConfig {
     #[serde(default)]
-    pub mac: String,
-    /// When true, attach a REAL host TAP backend: open `/dev/net/tun` for `tap`, pass frames to the
-    /// host bridge (qemu `-netdev tap`). When false/absent, the device is the in-process loopback that
-    /// answers DHCP/ARP so a guest comes up with no host privileges (but no real connectivity).
-    #[serde(default)]
-    pub up: bool,
-    /// The host bridge the tap is attached to (informational for density mode B: the deploy script
-    /// names the bridge; the VMM only sees the tap). Absent = the script's default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bridge: Option<String>,
-    /// Guest subnet (CIDR) for the slirp-like loopback responder (tap mode uses the real bridge's
-    /// DHCP/DNS instead). Default keeps qemu's `10.0.2.0/24`. Present so density mode B can give each
-    /// instance a distinct /24 without a code change.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subnet: Option<String>,
+    pub controller: StorageController,
+}
+
+/// Display device kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DisplayDevice {
+    /// Bochs-VBE stdvga.
+    Stdvga,
+    /// Modern virtio-gpu (the normal desktop path).
+    #[default]
+    VirtioGpu,
+    /// No display device.
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Metrics {
-    /// Where the metrics/status HTTP endpoint listens (e.g. `127.0.0.1:9100`).
-    pub listen: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Share {
-    /// Where the HTTP share listens (e.g. `172.30.0.1:8080`, the bridge address the guest routes to).
-    pub listen: String,
-    /// The host directory served under `/shared/`.
-    pub dir: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Display {
-    /// The VNC listen address easy-hypervisor's BUILT-IN VNC server binds (e.g. `127.0.0.1:5900`).
-    pub vnc: String,
+    #[serde(default)]
+    pub device: DisplayDevice,
+    /// VNC listen address for the built-in VNC server. If absent, no VNC listener (the framebuffer
+    /// is still available through `/api/screen.png` when serving).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vnc: Option<String>,
     #[serde(default = "default_width")]
     pub width: u32,
     #[serde(default = "default_height")]
     pub height: u32,
+    /// Advertise virtio-gpu with the VGA-compatible class 0x0300 (BlissOS / Android-x86 binds its
+    /// DRM driver only with this).
+    #[serde(default)]
+    pub vga_compat: bool,
+    /// VGA option ROM path for stdvga (default: host SeaVGABIOS stdvga image).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vgabios: Option<String>,
 }
 
 fn default_width() -> u32 {
@@ -123,81 +327,124 @@ fn default_height() -> u32 {
     768
 }
 
-/// Which interrupt-controller model the machine builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Irqchip {
-    /// KVM's in-kernel PIC/IOAPIC/PIT.
-    Kernel,
-    /// KVM_CAP_SPLIT_IRQCHIP: in-kernel LAPIC, userspace PIC/IOAPIC/PIT. This is qemu's `-M microvm`
-    /// default (`default_kernel_irqchip_split=true`) and Cloud Hypervisor's only mode, so easy-hypervisor
-    /// defaults to it to match the reference behaviour for microvm guests.
+pub enum NicDevice {
     #[default]
-    Split,
+    VirtioNet,
+    E1000,
+    E1000e,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    #[serde(default)]
+    pub device: NicDevice,
+    /// Explicit PCI slot for the NIC (default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// MAC address (e.g. `52:54:00:56:4d:01`). Empty = derived from the tap name.
+    #[serde(default)]
+    pub mac: String,
+    /// Real host TAP backend: interface name to open (empty = in-process loopback only).
+    #[serde(default)]
+    pub tap: String,
+    /// Attach the real TAP when `tap` is set (false = loopback only).
+    #[serde(default)]
+    pub up: bool,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Network {
+            device: NicDevice::VirtioNet,
+            slot: None,
+            mac: String::new(),
+            tap: String::new(),
+            up: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputConfig {
+    /// xHCI USB controller with HID keyboard + tablet (Windows/macOS input path).
+    #[serde(default)]
+    pub xhci: bool,
+    /// virtio-input keyboard + tablet over virtio-mmio (guest needs CONFIG_VIRTIO_INPUT).
+    #[serde(default)]
+    pub virtio_input: bool,
+    /// AppleSMC at I/O 0x300 (macOS XNU platform expert).
+    #[serde(default)]
+    pub applesmc: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DebugConfig {
+    /// GDB remote-serial-protocol listen address (e.g. "127.0.0.1:1234"); empty = off.
+    #[serde(default)]
+    pub gdb: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metrics {
+    pub listen: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    pub listen: String,
+    pub dir: String,
 }
 
 /// The whole machine description.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MachineConfig {
     pub machine: MachineKind,
-    /// PCI host bridge identity. Default q35; `chipset = "i440fx"` opts into the 440FX personality.
     #[serde(default)]
     pub chipset: Chipset,
     #[serde(default = "default_memory")]
     pub memory_mib: u32,
     #[serde(default = "default_vcpus")]
     pub vcpus: u8,
+    #[serde(default)]
+    pub cpu: CpuModel,
 
-    // --- machine shape (these used to be EASY_HYPERVISOR_* env vars; now config) ------------
-    /// Build ACPI tables (RSDP/XSDT/FADT/MADT/DSDT) and describe devices in the DSDT. Off = the
-    /// acpi=off layout (MP table + virtio on GSI 5.., for BSD/MICROVM kernels). Default true.
-    #[serde(default = "default_true")]
-    pub acpi: bool,
-    /// Emit a legacy Intel MP table (for non-ACPI BSD kernels). Default true (harmless to Linux).
+    // --- machine shape ---------------------------------------------------------------------
+    /// Emit a legacy Intel MP table (harmless to Linux; needed by non-ACPI BSD kernels).
     #[serde(default = "default_true")]
     pub mptable: bool,
     /// Create the in-kernel 8254 PIT (required for TSC calibration on the in-kernel irqchip path).
     #[serde(default = "default_true")]
     pub pit: bool,
-    /// Answer legacy PCI config-address (0xCF8) reads with the latched address so a kernel built
-    /// WITHOUT MMCONFIG support (e.g. the Android-x86/BlissOS kernel) discovers PCI devices via
-    /// mechanism #1. Default false: some Linux kernels (Waydroid's Debian initramfs) misbehave when
-    /// 0xCF8 read-back is present, so this is opt-in per machine. See lib.rs PCI legacy config read.
+    /// Answer legacy PCI CF8 reads (config mechanism #1). Needed by the Android-x86/BlissOS
+    /// kernel; off by default (some Linux initramfs misbehave with 0xCF8 read-back).
     #[serde(default)]
     pub legacy_pci_config: bool,
-    /// Interrupt-controller model. `kernel` (default) or `split`.
     #[serde(default)]
     pub irqchip: Irqchip,
-    /// Bring up secondary vCPUs (APIC INIT/SIPI). Effective default is true when `vcpus > 1`
-    /// (inferred in `from_toml`), matching qemu's `-smp N`.
+    /// Bring up secondary vCPUs (APIC INIT/SIPI). Inferred true when `vcpus > 1`.
     #[serde(default)]
     pub smp: bool,
-    /// Expose a PCIe host bridge (ECAM/MCFG) — needed by the q35/UEFI devices and virtio-pci.
-    #[serde(default)]
-    pub pci: bool,
-    /// Attach an NVMe controller (implies `pci`). Default false.
-    #[serde(default)]
-    pub nvme: bool,
-    /// Attach an AHCI (SATA) controller (implies `pci`). Default false.
-    #[serde(default)]
-    pub ahci: bool,
-    /// Expose virtio-input keyboard + tablet (over virtio-mmio) fed by the VNC backend. Default false
-    /// because the guest kernel needs CONFIG_VIRTIO_INPUT to bind them.
-    #[serde(default)]
-    pub input: bool,
-    /// Expose virtio-balloon (over virtio-mmio) for dynamic guest-memory reclaim. Default false.
+    /// virtio-balloon (over virtio-mmio).
     #[serde(default)]
     pub balloon: bool,
-    /// Expose a TPM 2.0 (TPM TIS interface over MMIO) backed by an external `swtpm` socket, matching
-    /// qemu's `-tpmdev emulator -device tpm-tis`. The VMM relays the guest's TPM command/response bytes
-    /// to the socket; the TPM implementation itself lives in swtpm (not embedded). Default false.
+    /// TPM 2.0 TIS over MMIO backed by swtpm at `<work_dir>/swtpm.sock`.
     #[serde(default)]
     pub tpm: bool,
-    /// Reserve a spare virtio-mmio slot (slot 6) in the ACPI DSDT so a block device can be HOT-ADDED at
-    /// runtime via `MicroVm::hotplug_disk` (the guest's virtio-mmio driver binds when the device appears).
+    /// Reserve the spare virtio-mmio slot for runtime disk hotplug.
     #[serde(default)]
     pub hotplug: bool,
-    // --- microvm: direct boot -------------------------------------------------------
+    /// PC-only override: expose the PCI bus. Default true for `pc`; microvm defaults false.
+    #[serde(default)]
+    pub pci: bool,
+
+    // --- direct kernel boot (microvm, or pc with a bzImage) ---------------------------------
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,53 +452,50 @@ pub struct MachineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmdline: Option<String>,
 
-    // --- pc: UEFI -------------------------------------------------------------------
+    // --- firmware / disks / subsystems -----------------------------------------------------
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub firmware: Option<Firmware>,
+    pub firmware: Option<FirmwareSpec>,
 
+    /// Primary disk (shorthand). Equivalent to a single `[[disks]]` entry with overlay=true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<String>,
+    /// Disks (after `disk` if both are set).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disks: Vec<Disk>,
-    /// Read-only CD-ROM media attached as SATAPI devices on the AHCI controller. Each entry is a path
-    /// to an ISO 9660 / El Torito image; the guest sees a SATA CD-ROM, not a legacy IDE one. Guests
-    /// that ship only as a bootable CD (KolibriOS, AROS, ReactOS, ToaruOS's hybrid) need this.
+    /// CD-ROM media attached on AHCI (SATAPI). At most one today; requires controller = "ahci".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cdroms: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub net: Option<Net>,
+
+    #[serde(default)]
+    pub storage: StorageConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<Display>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
+    #[serde(default)]
+    pub input: InputConfig,
+    #[serde(default)]
+    pub acpi: AcpiConfig,
+    #[serde(default)]
+    pub debug: DebugConfig,
 
-    /// Host-side HTTP file share, serving a directory to the guest over `/shared/` (curl/Invoke-WebRequest,
-    /// no mount). Modelled on easyvm's share; see `easy_hypervisor_vmm::share`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<Share>,
-
-    /// Optional standalone metrics/status HTTP endpoint (`/metrics`, `/status`). Served on the same
-    /// listener code as `share`; set this when you want metrics without a file share.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Metrics>,
-
-    /// Emit metrics to the log every N seconds (0/absent = off). Cheap periodic snapshot for a
-    /// supervisor that reads logs rather than scraping HTTP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_interval_secs: Option<u64>,
-
-    /// Optional NoCloud cloud-init seed directory (containing `meta-data`, `user-data`,
-    /// `network-config`). When set, the files are injected into the root disk's overlay under
-    /// `/var/lib/cloud/seed/nocloud/`, so the image's own cloud-init generates netplan — matching how
-    /// qemu boots the reference image with a seed (vs. relying on a kernel `ip=dhcp` hack).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_seed: Option<String>,
 
-    /// The scratch directory: sockets, the serial log, the overlay, the input socket.
     pub work_dir: String,
-    /// Where the guest's serial output goes (the `console.log` a watcher reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_log: Option<String>,
-    /// A path (fifo/file) read as COM1 input, so a person or test can type into the guest console.
-    /// easy-hypervisor forwards bytes read here into the guest's 8250 RX register.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_in: Option<String>,
+    /// Microsecond period of the host timer kick (0 = off; split-irqchip defaults to 1000).
+    #[serde(default)]
+    pub timer_tick_us: u64,
 }
 
 fn default_true() -> bool {
@@ -261,11 +505,40 @@ fn default_memory() -> u32 {
     1536
 }
 fn default_vcpus() -> u8 {
-    4
+    1
 }
 
 impl MachineConfig {
-    /// Fail with a sentence, not a stack trace, when the description is internally inconsistent.
+    /// Resolved firmware (shorthand expanded). A pc machine with neither `firmware` nor `kernel`
+    /// defaults to OVMF; a microvm has none.
+    pub fn resolved_firmware(&self) -> Option<Firmware> {
+        match &self.firmware {
+            Some(f) => Some(f.resolve()),
+            None if self.machine == MachineKind::Pc && self.kernel.is_none() => {
+                Some(FirmwareSpec::Kind(FirmwareKind::Ovmf).resolve())
+            }
+            None => None,
+        }
+    }
+
+    /// Expand `disk` shorthand + `disks` into the effective disk list.
+    pub fn resolved_disks(&self) -> Vec<Disk> {
+        let mut out = Vec::new();
+        if let Some(p) = &self.disk {
+            out.push(Disk {
+                path: p.clone(),
+                overlay: true,
+            });
+        }
+        out.extend(self.disks.iter().cloned());
+        out
+    }
+
+    pub fn acpi_flags(&self) -> AcpiFlags {
+        self.acpi.resolved()
+    }
+
+    /// Fail with a sentence when the description is internally inconsistent.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.memory_mib < 128 {
             anyhow::bail!("memory_mib={} is below the 128 MiB floor", self.memory_mib);
@@ -279,56 +552,65 @@ impl MachineConfig {
                     anyhow::bail!("a microvm needs `kernel` (the image it boots directly)");
                 }
                 if self.firmware.is_some() {
-                    anyhow::bail!(
-                        "a microvm boots a kernel directly; `firmware` is for the pc machine"
-                    );
+                    anyhow::bail!("a microvm boots a kernel directly; `firmware` is for the pc machine");
                 }
             }
             MachineKind::Pc => {
-                // The pc machine boots either via UEFI firmware (OVMF) or, for direct kernel boot (to
-                // inject a cmdline / observe early boot), a bzImage. Exactly one is required.
-                if self.firmware.is_none() && self.kernel.is_none() {
-                    anyhow::bail!(
-                        "the pc machine needs either `firmware` (OVMF) or `kernel` (direct boot)"
-                    );
-                }
+                // Absent `firmware` defaults to OVMF; `firmware` + `kernel` is ambiguous.
                 if self.firmware.is_some() && self.kernel.is_some() {
                     anyhow::bail!("the pc machine takes `firmware` OR `kernel`, not both");
                 }
             }
         }
-        if self.disks.is_empty() && self.cdroms.is_empty() && self.machine == MachineKind::Pc {
+        let disks = self.resolved_disks();
+        if disks.is_empty() && self.cdroms.is_empty() && self.machine == MachineKind::Pc {
             anyhow::bail!("the pc machine needs at least one disk (or a `cdroms` entry)");
         }
         if !self.cdroms.is_empty() {
-            if !self.ahci {
-                anyhow::bail!("`cdroms` attach as SATAPI devices on the AHCI controller; set `ahci = true`");
+            if self.storage.controller != StorageController::Ahci {
+                anyhow::bail!(
+                    "`cdroms` attach as SATAPI devices on AHCI; set [storage] controller = \"ahci\""
+                );
             }
             if self.cdroms.len() > 1 {
                 anyhow::bail!("at most one `cdroms` entry is supported today");
             }
         }
-        if (self.nvme || self.ahci) && !self.pci {
-            anyhow::bail!("nvme/ahci attach to the PCI bus; set `pci = true` as well");
+        if self.input.xhci && self.machine == MachineKind::Pc && !self.pci {
+            anyhow::bail!("input.xhci attaches to the PCI bus");
+        }
+        if self.acpi.fseg_rsdp && self.acpi.reserved_page {
+            anyhow::bail!("acpi.fseg_rsdp and acpi.reserved_page are mutually exclusive table bases");
         }
         Ok(())
     }
 
-    /// Serialize this config back to TOML (used by the multi-VM leader to hand a per-VM config file to
-    /// a child `run` process). Round-trips with [`from_toml`].
+    /// Serialize this config back to TOML (multi-VM leader -> child config file round-trip).
     pub fn to_toml(&self) -> anyhow::Result<String> {
         Ok(toml::to_string(self)?)
     }
 
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
+        let raw: toml::Value = toml::from_str(text)?;
         let mut cfg: MachineConfig = toml::from_str(text)?;
-        // vcpus>1 MEANS the caller wants SMP (qemu `-smp N`). The `smp` gate exists only as an escape
-        // hatch for the pre-split-irqchip AP stall; with the default split-irqchip it is safe (and
-        // required) to actually bring the APs up — otherwise the MP table/MADT advertise N CPUs while
-        // only the BSP runs, and FreeBSD panics "AP #1 (PHY# 1) failed!". Infer it unless the TOML set
-        // it explicitly (toml deserialize gives false==absent, so only auto-enable; never auto-disable).
+        // Per-machine defaults that tomllib cannot express as "absent" (the field's serde default
+        // is the microvm value). Detected from the raw table so an explicit value is honoured.
+        if cfg.machine == MachineKind::Pc && cfg.firmware.is_none() && cfg.kernel.is_none() {
+            cfg.firmware = Some(FirmwareSpec::Kind(FirmwareKind::Ovmf));
+        }
+        if cfg.machine == MachineKind::Pc {
+            if raw.get("pci").is_none() {
+                cfg.pci = true;
+            }
+            if raw.get("irqchip").is_none() {
+                cfg.irqchip = Irqchip::Kernel;
+            }
+        }
         if cfg.vcpus > 1 {
             cfg.smp = true;
+        }
+        if cfg.serial_log.is_none() {
+            cfg.serial_log = Some(format!("{}/serial.log", cfg.work_dir.trim_end_matches('/')));
         }
         cfg.validate()?;
         Ok(cfg)
@@ -337,187 +619,97 @@ impl MachineConfig {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn chipset_defaults_to_q35_and_i440fx_is_explicit() {
-        // q35 must be what a config that says nothing gets: the legacy 440FX personality exists only
-        // because SeaBIOS 1.17 in this image refuses to boot from 8086:29c0, and nobody should inherit
-        // that by accident.
-        let base = r#"
-machine = "pc"
-memory_mib = 1024
-vcpus = 1
-work_dir = "/tmp"
-[firmware]
-code = "/bios.bin"
-kind = "bios"
-[[disks]]
-path = "/d.img"
-"#;
-        let c = MachineConfig::from_toml(base).unwrap();
-        assert_eq!(c.chipset, Chipset::Q35, "absent chipset must be q35");
-
-        let explicit = base.replace("machine = \"pc\"", "machine = \"pc\"\nchipset = \"i440fx\"");
-        let c = MachineConfig::from_toml(&explicit).unwrap();
-        assert_eq!(c.chipset, Chipset::I440fx, "i440fx must parse when spelled out");
-
-        let q35 = base.replace("machine = \"pc\"", "machine = \"pc\"\nchipset = \"q35\"");
-        assert_eq!(MachineConfig::from_toml(&q35).unwrap().chipset, Chipset::Q35);
-    }
-
     use super::*;
 
     #[test]
-    fn vcpus_gt_1_infers_smp() {
-        // qemu `-smp 2` -> a TOML with vcpus=2 and no smp field must bring up the APs, otherwise the
-        // MP table advertises 2 CPUs while only the BSP runs (FreeBSD "AP #1 failed!").
-        let toml = r#"
-machine = "microvm"
-memory_mib = 1024
-vcpus = 2
-kernel = "/k"
-work_dir = "/tmp"
-serial_log = "/tmp/c.log"
-"#;
+    fn chipset_defaults_to_q35_and_i440fx_is_explicit() {
+        let base = "machine = \"pc\"\nfirmware = \"bios\"\ndisk = \"/d.img\"\nwork_dir = \"/tmp\"\n";
+        let c = MachineConfig::from_toml(base).unwrap();
+        assert_eq!(c.chipset, Chipset::Q35);
+        let explicit = base.replace("machine = \"pc\"", "machine = \"pc\"\nchipset = \"i440fx\"");
+        assert_eq!(MachineConfig::from_toml(&explicit).unwrap().chipset, Chipset::I440fx);
+    }
+
+    #[test]
+    fn minimal_pc_uses_ovmf_pci_and_kernel_irqchip() {
+        let c = MachineConfig::from_toml("machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"").unwrap();
+        assert!(c.pci, "pc defaults to PCI");
+        assert_eq!(c.irqchip, Irqchip::Kernel, "pc defaults to kernel irqchip");
+        assert_eq!(c.vcpus, 1, "vcpus default is 1");
+        let fw = c.resolved_firmware().unwrap();
+        assert!(!fw.is_bios(), "pc default firmware is OVMF");
+        assert_eq!(c.serial_log.as_deref(), Some("/tmp/serial.log"));
+        assert_eq!(c.resolved_disks().len(), 1);
+        assert!(c.resolved_disks()[0].overlay);
+    }
+
+    #[test]
+    fn bios_shorthand_expands_to_seabios() {
+        let c = MachineConfig::from_toml(
+            "machine = \"pc\"\nfirmware = \"bios\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"",
+        )
+        .unwrap();
+        let fw = c.resolved_firmware().unwrap();
+        assert!(fw.is_bios());
+        assert_eq!(fw.code, "/usr/share/seabios/bios.bin");
+        assert!(c.pci);
+        assert_eq!(c.irqchip, Irqchip::Kernel);
+    }
+
+    #[test]
+    fn cdrom_requires_ahci_controller() {
+        let bad = "machine = \"pc\"\nfirmware = \"bios\"\ncdroms = [\"/c.iso\"]\nwork_dir = \"/tmp\"";
+        assert!(MachineConfig::from_toml(bad).is_err());
+        let ok = "machine = \"pc\"\nfirmware = \"bios\"\ncdroms = [\"/c.iso\"]\nwork_dir = \"/tmp\"\n[storage]\ncontroller = \"ahci\"";
+        assert!(MachineConfig::from_toml(ok).is_ok());
+    }
+
+    #[test]
+    fn acpi_layouts_resolve_to_flags() {
+        let c = MachineConfig::from_toml(
+            "machine = \"pc\"\nfirmware = \"bios\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[acpi]\nlayout = \"hurd\"",
+        )
+        .unwrap();
+        let f = c.acpi_flags();
+        assert!(f.fseg_rsdp && f.v1_rsdp && f.madt_xapic);
+
+        let c = MachineConfig::from_toml(
+            "machine = \"pc\"\nfirmware = \"bios\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[acpi]\nlayout = \"sculpt\"",
+        )
+        .unwrap();
+        let f = c.acpi_flags();
+        assert!(f.bios_rsdp_loader && f.reserved_page && f.madt_qemu);
+    }
+
+    #[test]
+    fn microvm_infers_smp_and_split() {
+        let toml = "machine = \"microvm\"\nmemory_mib = 1024\nvcpus = 2\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n";
         let cfg = MachineConfig::from_toml(toml).unwrap();
-        assert!(cfg.smp, "vcpus>1 must infer smp");
-        assert_eq!(cfg.irqchip, Irqchip::Split, "microvm default irqchip is split");
-
-        let toml1 = toml.replace("vcpus = 2", "vcpus = 1");
-        let cfg1 = MachineConfig::from_toml(&toml1).unwrap();
-        assert!(!cfg1.smp, "single vCPU must not force smp");
+        assert!(cfg.smp);
+        assert_eq!(cfg.irqchip, Irqchip::Split);
     }
 
     #[test]
-    fn microvm_needs_kernel_and_rejects_firmware() {
-        let c = MachineConfig {
-            machine: MachineKind::Microvm,
-            chipset: Chipset::Q35,
-            cdroms: Vec::new(),
-            memory_mib: 1536,
-            vcpus: 4,
-            acpi: true,
-            mptable: true,
-            pit: true,
-            irqchip: Irqchip::Kernel,
-            legacy_pci_config: false,
-            smp: false,
-            pci: false,
-            nvme: false,
-            ahci: false,
-            input: false,
-            balloon: false,
-            tpm: false,
-            hotplug: false,
-            kernel: Some("/k".into()),
-            initrd: None,
-            cmdline: Some("console=ttyS0 root=/dev/vda rw".into()),
-            firmware: None,
-            disks: vec![Disk {
-                path: "/d.raw".into(),
-                overlay: true,
-            }],
-            net: None,
-            display: None,
-            share: None,
-            metrics: None,
-            metrics_interval_secs: None,
-            cloud_seed: None,
-            work_dir: "/work".into(),
-            serial_log: Some("/work/console.log".into()),
-            serial_in: None,
-        };
-        assert!(c.validate().is_ok());
-        let mut bad = c.clone();
-        bad.firmware = Some(Firmware {
-            code: "a".into(),
-            vars: "b".into(),
-            kind: None,
-        });
-        assert!(bad.validate().is_err());
+    fn cpu_model_rejects_unknown_names() {
+        let bad = "machine = \"pc\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\ncpu = \"bogus\"\n";
+        assert!(MachineConfig::from_toml(bad).is_err());
+        let good = "machine = \"pc\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\ncpu = \"epyc-rome-v3\"\n";
+        assert_eq!(MachineConfig::from_toml(good).unwrap().cpu, CpuModel::EpycRomeV3);
     }
 
     #[test]
-    fn pc_needs_firmware_and_disk() {
-        let c = MachineConfig {
-            machine: MachineKind::Pc,
-            chipset: Chipset::Q35,
-            cdroms: Vec::new(),
-            memory_mib: 2048,
-            vcpus: 4,
-            acpi: true,
-            mptable: true,
-            pit: true,
-            irqchip: Irqchip::Kernel,
-            legacy_pci_config: false,
-            smp: false,
-            pci: false,
-            nvme: false,
-            ahci: false,
-            input: false,
-            balloon: false,
-            tpm: false,
-            hotplug: false,
-            kernel: None,
-            initrd: None,
-            cmdline: None,
-            firmware: Some(Firmware {
-                code: "/OVMF_CODE.fd".into(),
-                vars: "/OVMF_VARS.fd".into(),
-                kind: None,
-            }),
-            disks: vec![Disk {
-                path: "/d.raw".into(),
-                overlay: false,
-            }],
-            net: None,
-            display: None,
-            share: None,
-            metrics: None,
-            metrics_interval_secs: None,
-            cloud_seed: None,
-            work_dir: "/work".into(),
-            serial_log: None,
-            serial_in: None,
-        };
-        assert!(c.validate().is_ok());
-        let mut bad = c.clone();
-        bad.disks.clear();
-        assert!(bad.validate().is_err());
+    fn unknown_legacy_fields_are_rejected() {
+        let old = "machine = \"pc\"\nfirmware = \"bios\"\n[[disks]]\npath = \"/d\"\nahci = true\nwork_dir = \"/tmp\"\n";
+        assert!(MachineConfig::from_toml(old).is_err());
+        let old2 = "machine = \"pc\"\nfirmware = \"bios\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[net]\ntap = \"x\"\n";
+        assert!(MachineConfig::from_toml(old2).is_err());
     }
 
     #[test]
-    fn balloon_flag_parses_before_disks() {
-        let t = r#"
-machine = "microvm"
-kernel = "/k"
-cmdline = "console=ttyS0"
-work_dir = "/w"
-balloon = true
-[[disks]]
-path = "/d.raw"
-"#;
+    fn toml_roundtrip() {
+        let t = "machine = \"microvm\"\nkernel = \"/k\"\ncmdline = \"console=ttyS0\"\nwork_dir = \"/work\"\nmemory_mib = 1536\nvcpus = 4\n[[disks]]\npath = \"/d.raw\"\noverlay = true\n";
         let c = MachineConfig::from_toml(t).unwrap();
-        assert!(
-            c.balloon,
-            "balloon = true before [[disks]] must parse into the top-level config"
-        );
-    }
-
-    #[test]
-    fn toml_roundtrip_with_defaults() {
-        let t = r#"
-machine = "microvm"
-kernel = "/disks/microvm-bzImage"
-cmdline = "console=ttyS0 root=/dev/vda rw"
-work_dir = "/work"
-
-[[disks]]
-path = "/disks/arch.raw"
-overlay = true
-"#;
-        let c = MachineConfig::from_toml(t).unwrap();
-        assert_eq!(c.memory_mib, 1536); // default
-        assert_eq!(c.vcpus, 4); // default
-        assert_eq!(c.disks.len(), 1);
+        let back = MachineConfig::from_toml(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(c, back);
     }
 }

@@ -3,6 +3,7 @@
 //! and host-independent. The KVM PV timing leaf (0x40000010) is what lets a split-irqchip guest learn
 //! the exact TSC rate without an in-kernel PIT to calibrate against.
 
+use easy_hypervisor_config::CpuModel;
 use kvm_bindings::kvm_cpuid_entry2;
 
 pub(crate) fn add_tsc_timing_leaf(entries: &mut Vec<kvm_bindings::kvm_cpuid_entry2>, tsc_khz: u32) {
@@ -33,7 +34,85 @@ pub(crate) fn add_tsc_timing_leaf(entries: &mut Vec<kvm_bindings::kvm_cpuid_entr
 
 #[cfg(test)]
 fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool) {
-    apply_cpu_model_n(entries, tsc_deadline, 0, 1, 0)
+    apply_cpu_model_m(entries, tsc_deadline, 0, 1, 0, CpuModel::SkylakeClientV4, false)
+}
+
+/// Per-model CPUID identity + feature masks. Only the four declared models exist; feature bits are
+/// always AND'd with what KVM actually supports.
+#[derive(Clone, Copy)]
+struct ModelSpec {
+    max_basic: u32,
+    max_ext: u32,
+    vendor: [u32; 3],
+    leaf1_eax: u32,
+    leaf1_ecx_mask: u32,
+    leaf1_edx_mask: u32,
+    leaf7_ebx_mask: u32,
+    xlevel: u32,
+    ext1_ecx_mask: u32,
+    ext1_edx_mask: u32,
+    brand: Option<&'static [u8]>,
+}
+
+fn model_spec(m: CpuModel) -> ModelSpec {
+    match m {
+        // qemu Skylake-Client-v4: family 6 model 0x5e stepping 3, max leaf 0x16, xlevel 0x80000008.
+        CpuModel::SkylakeClientV4 => ModelSpec {
+            max_basic: 0x16,
+            max_ext: 0x8000_0008,
+            vendor: [0x756e_6547, 0x6c65_746e, 0x4965_6e69], // GenuineIntel
+            leaf1_eax: 0x0005_06e3,
+            leaf1_ecx_mask: 0x7ffa_3203,
+            leaf1_edx_mask: 0x078b_fbff,
+            leaf7_ebx_mask: 0x001c_07a9,
+            xlevel: 0x8000_0008,
+            ext1_ecx_mask: 0x0000_0121,
+            ext1_edx_mask: 0x2810_0800,
+            brand: None,
+        },
+        // x86-64-v3 baseline (Haswell-class): family 6 model 0x3c stepping 1, no TSX, no AVX-512.
+        CpuModel::X8664V3 => ModelSpec {
+            max_basic: 0x16,
+            max_ext: 0x8000_0008,
+            vendor: [0x756e_6547, 0x6c65_746e, 0x4965_6e69],
+            leaf1_eax: 0x0003_06c1,
+            leaf1_ecx_mask: 0x77fa_3203,
+            leaf1_edx_mask: 0x078b_fbff,
+            leaf7_ebx_mask: 0x0000_03e9,
+            xlevel: 0x8000_0008,
+            ext1_ecx_mask: 0x0000_0021,
+            ext1_edx_mask: 0x2810_0800,
+            brand: Some(b"Intel Core Processor (Haswell, no TSX, IBRS)"),
+        },
+        // AMD EPYC-Rome-v3: AuthenticAMD, family 0x17, model 0x31, stepping 0, xlevel 0x8000001e.
+        CpuModel::EpycRomeV3 => ModelSpec {
+            max_basic: 0xd,
+            max_ext: 0x8000_001e,
+            vendor: [0x6874_7541, 0x444d_4163, 0x6974_6e65], // AuthenticAMD
+            leaf1_eax: 0x0083_0f10,
+            leaf1_ecx_mask: 0x76d8_320b,
+            leaf1_edx_mask: 0x078b_fbff,
+            leaf7_ebx_mask: 0x219c_00e9,
+            xlevel: 0x8000_001e,
+            ext1_ecx_mask: 0x00c0_03e5,
+            ext1_edx_mask: 0x2810_0800,
+            brand: Some(b"AMD EPYC-Rome-v3 Processor"),
+        },
+        // Host passthrough: the caller skips this module entirely.
+        CpuModel::Host => ModelSpec {
+            max_basic: 0,
+            max_ext: 0,
+            vendor: [0; 3],
+            leaf1_eax: 0,
+            leaf1_ecx_mask: u32::MAX,
+            leaf1_edx_mask: u32::MAX,
+            leaf7_ebx_mask: u32::MAX,
+            xlevel: 0,
+            ext1_ecx_mask: u32::MAX,
+            ext1_edx_mask: u32::MAX,
+            brand: None,
+        },
+    }
 }
 
 /// `apply_cpu_model` with SMP topology: `apic_id` is this vCPU's x2APIC id, `ncpus` the total logical
@@ -48,7 +127,25 @@ pub(crate) fn apply_cpu_model_n(
     apic_id: u32,
     ncpus: u32,
     tsc_khz: u32,
+    model: CpuModel,
+    madt_xapic: bool,
 ) {
+    apply_cpu_model_m(entries, tsc_deadline, apic_id, ncpus, tsc_khz, model, madt_xapic)
+}
+
+pub(crate) fn apply_cpu_model_m(
+    entries: &mut [kvm_bindings::kvm_cpuid_entry2],
+    tsc_deadline: bool,
+    apic_id: u32,
+    ncpus: u32,
+    tsc_khz: u32,
+    model: CpuModel,
+    madt_xapic: bool,
+) {
+    if model == CpuModel::Host {
+        return; // passthrough: KVM's supported CPUID as-is
+    }
+    let spec = model_spec(model);
     const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
     const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
     // = FIXED Skylake-Client-v4 CPU MODEL (qemu target/i386/cpu.c, version 4) ==============
@@ -72,8 +169,8 @@ pub(crate) fn apply_cpu_model_n(
     // not claim - exactly how the LA57 (leaf 7 ECX bit16) leak happened. So any leaf outside the
     // declared bounds is zeroed, except the KVM hypervisor range 0x40000000..0x400000FF (kvm-clock
     // and friends) which KVM owns. This makes "the model is a closed set" an invariant.
-    const MAX_BASIC_LEAF: u32 = 0x16;
-    const MAX_EXT_LEAF: u32 = 0x8000_0008;
+    let max_basic_leaf: u32 = spec.max_basic;
+    let max_ext_leaf: u32 = spec.max_ext;
     // NOTE: leaf 0xD (XSAVE) is intentionally NOT overridden - it describes the vCPU's real FPU
     // state layout and must stay exactly consistent with the XSAVE area KVM actually uses. MEASURED:
     // hand-writing 0xD (EBX=0x340) caused Linux "XSAVE consistency problem: size 576 != 832" and
@@ -82,7 +179,7 @@ pub(crate) fn apply_cpu_model_n(
     let is_hv_leaf = |f: u32| (0x4000_0000..=0x4000_00FF).contains(&f);
     for e in entries.iter_mut() {
         let f = e.function;
-        if !is_hv_leaf(f) && ((f > MAX_BASIC_LEAF && f < 0x8000_0000) || f > MAX_EXT_LEAF) {
+        if !is_hv_leaf(f) && ((f > max_basic_leaf && f < 0x8000_0000) || f > max_ext_leaf) {
             if e.eax | e.ebx | e.ecx | e.edx != 0 {
                 tracing::warn!(
                     leaf = format!("{:#x}", f),
@@ -136,22 +233,20 @@ pub(crate) fn apply_cpu_model_n(
             }
             0x0 => {
                 have_max = true;
-                // max basic leaf = 0xd (Skylake); vendor "GenuineIntel".
-                e.eax = 0x16;
-                e.ebx = 0x756e_6547; // "Genu"
-                e.ecx = 0x6c65_746e; // "ntel"
-                e.edx = 0x4965_6e69; // "ineI"
+                e.eax = spec.max_basic;
+                e.ebx = spec.vendor[0];
+                e.ecx = spec.vendor[1];
+                e.edx = spec.vendor[2];
             }
             0x1 => {
-                // EAX: stepping=3, model=0xE (extended), family=6, proc type=0.  -> 0x000506e3
-                e.eax = 0x0005_06e3;
+                e.eax = spec.leaf1_eax;
                 // EBX: brand=0, CLFLUSH=8, logical processors = ncpus (bits 23:16), initial APIC
                 // id = this vCPU (bits 31:24). MEASURED: hardcoding logical=1/APIC=0 while leaf 0xB
                 // reports ncpus CPUs makes the SMP kernel see an inconsistent topology and wedge
                 // during secondary bringup; the two leaves must agree.
                 e.ebx = 0x0000_0800 | ((ncpus.max(1) & 0xff) << 16) | ((apic_id & 0xff) << 24);
                 // ECX: Skylake-Client set, AND'd with KVM's, plus OSXSAVE + (gated) TSC_DEADLINE.
-                let mut model_ecx: u32 = 0x7ffa_3203 & !(if tsc_deadline { 0 } else { 1 << 24 });
+                let mut model_ecx: u32 = spec.leaf1_ecx_mask & !(if tsc_deadline { 0 } else { 1 << 24 });
                 // DIAG: EASY_HYPERVISOR_NO_AVX2 also clears AVX(28)/FMA(12)/F16C(29)/XSAVE(26)/OSXSAVE(27)
                 // to drop the guest to an SSE2 baseline, testing whether the early-rc SIGILLs are
                 // AVX/YMM-state related (KVM XCR0/leaf-0xD mismatch under our Skylake model).
@@ -168,19 +263,15 @@ pub(crate) fn apply_cpu_model_n(
                 // its APIC timer fires ("arch_init_timer: using APIC timer", matching qemu). So the two
                 // must be consistent: a type-0 xAPIC MADT implies x2APIC must not be advertised.
                 // EASY_HYPERVISOR_NO_X2APIC_CPUID forces it explicitly; otherwise it follows MADT_XAPIC.
-                let madt_is_xapic = std::env::var_os("EASY_HYPERVISOR_MADT_XAPIC").is_some()
-                    && std::env::var_os("EASY_HYPERVISOR_MADT_BOTH").is_none();
-                if madt_is_xapic
-                    || std::env::var_os("EASY_HYPERVISOR_NO_X2APIC_CPUID").is_some()
-                {
+                if madt_xapic {
                     model_ecx &= !(1 << 21);
                 }
                 e.ecx = (e.ecx & model_ecx) | (1 << 31) /* hypervisor present */;
                 if tsc_deadline {
                     e.ecx |= 1 << 24;
                 }
-                // EDX: Skylake-Client set, AND'd with KVM's.
-                e.edx &= 0x078b_fbff;
+                // EDX: model set, AND'd with KVM's.
+                e.edx &= spec.leaf1_edx_mask;
             }
             0x4 => {
                 // Deterministic cache topology. MEASURED: NetBSD's x86_cpu_topology() reads
@@ -277,7 +368,7 @@ pub(crate) fn apply_cpu_model_n(
                     // EBX: Skylake-Client v4 (no HLE/RTM), AND'd with KVM's. DIAG: EASY_HYPERVISOR_NO_AVX2
                     // also clears AVX2(bit5)/BMI1(bit3)/BMI2(bit8) to test whether the guest's SIGILL
                     // in early rc binaries (kenv, dumpon) is due to an AVX2/BMI instruction faulting.
-                    let mut mask = 0x001c_07a9u32;
+                    let mut mask = spec.leaf7_ebx_mask;
                     if std::env::var_os("EASY_HYPERVISOR_NO_AVX2").is_some() {
                         mask &= !((1 << 5) | (1 << 3) | (1 << 8));
                     }
@@ -351,13 +442,28 @@ pub(crate) fn apply_cpu_model_n(
             }
             0x8000_0000 => {
                 have_ext_max = true;
-                e.eax = 0x8000_0008;
+                e.eax = spec.xlevel;
+                e.ebx = 0;
+                e.ecx = 0;
+                e.edx = 0;
             }
             0x8000_0001 => {
                 // EDX: LM | RDTSCP | NX | SYSCALL (AND'd with KVM's).
-                e.edx &= 0x2810_0800;
-                // ECX: ABM | LAHF_LM | 3DNOWPREFETCH (AND'd with KVM's).
-                e.ecx &= 0x0000_0121;
+                e.edx &= spec.ext1_edx_mask;
+                // ECX: model-specific extended feature set (AND'd with KVM's).
+                e.ecx &= spec.ext1_ecx_mask;
+            }
+            0x8000_0002 | 0x8000_0003 | 0x8000_0004 => {
+                if let Some(brand) = spec.brand {
+                    let mut b = [0x20u8; 48];
+                    let n = brand.len().min(48);
+                    b[..n].copy_from_slice(&brand[..n]);
+                    let off = ((e.function - 0x8000_0002) as usize) * 16;
+                    e.eax = u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+                    e.ebx = u32::from_le_bytes(b[off + 4..off + 8].try_into().unwrap());
+                    e.ecx = u32::from_le_bytes(b[off + 8..off + 12].try_into().unwrap());
+                    e.edx = u32::from_le_bytes(b[off + 12..off + 16].try_into().unwrap());
+                }
             }
             0x8000_0005 | 0x8000_0006 | 0x8000_0007 => {
                 // AMD-style L1/L2/L3 cache + TLB (0x80000005/06) and APM (0x80000007). These are AMD
@@ -384,15 +490,25 @@ pub(crate) fn apply_cpu_model_n(
                 e.ecx = 0;
             }
             0x8000_001e => {
-                // AMD topology leaf: not an Intel CPU -> all zero (core id 0).
-                e.eax = 0;
-                e.ebx = 0;
-                e.ecx = 0;
-                e.edx = 0;
+                if matches!(model, CpuModel::EpycRomeV3) {
+                    // AMD topology leaf: extended APIC id = apic_id, core id 0, 1 thread per core
+                    // (ecx = threads_per_core - 1 = 0), node id 0.
+                    e.eax = apic_id;
+                    e.ebx = 0;
+                    e.ecx = 0;
+                    e.edx = 0;
+                } else {
+                    // Not an AMD CPU -> all zero (core id 0).
+                    e.eax = 0;
+                    e.ebx = 0;
+                    e.ecx = 0;
+                    e.edx = 0;
+                }
             }
             _ => {}
         }
     }
+    // Topology leaf 0xB/0x1F cpu count must match ncpus (already set in match above).
     if !have_max {
         tracing::warn!("CPUID leaf 0 missing; CPU model may be incomplete");
     }

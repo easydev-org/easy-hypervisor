@@ -10,7 +10,7 @@ use crate::acpi::*;
 /// A PCI host bridge Device (\_SB.PCI0) with _HID PNP0A03 and a _CRS of bus range + MMIO/IO windows.
 /// Linux's ACPI PCI root driver instantiates the root bus from this device; without it the kernel
 /// prints "PCI: System does not support PCI" and never enumerates even with a valid MCFG.
-pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
+pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)], eisa_hid: bool) -> Vec<u8> {
     // _CRS: BusNumber(0,0), WordBusNumber resource (large item 0x88), Memory32Fixed windows for MMIO,
     // and an I/O port range. A minimal but valid set that Linux accepts:
     //   QWordMemory? use Memory32Fixed for the 32-bit PCI MMIO window (0xC0000000, 256MiB) and the
@@ -52,10 +52,7 @@ pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Ve
         // down inside RAM, and a guest (macOS) that picks a BAR in 0xC0008000 lands in a hole we neither
         // EPT-map nor service -> EPT_MISCONFIG storm. Start the window at the RAM ceiling. Env-overridable
         // for A/B (EASY_HYPERVISOR_PCI_WIN_LOW=0x80000000 restores the old value).
-        let win_min: u32 = std::env::var("EASY_HYPERVISOR_PCI_WIN_LOW")
-            .ok()
-            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-            .unwrap_or(0xC000_0000);
+        let win_min: u32 = 0xC000_0000;
         let win_max: u32 = 0xFEBF_FFFF;
         let win_len: u32 = win_max - win_min + 1;
         res.push(0x87);
@@ -117,7 +114,7 @@ pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Ve
     // _HID as an integer against 0x080AD041 / 0x030AD041, so a string ID does not match and its
     // platform driver never recognises the PCI host bridge.
     // EHYP_ACPI_EISA_HID gates the change so it can be A/B tested.
-    if std::env::var_os("EHYP_ACPI_EISA_HID").is_some() {
+    if eisa_hid {
         body.push(0x08);
         body.extend_from_slice(b"_HID");
         body.push(0x0C); // DWordPrefix
@@ -151,10 +148,7 @@ pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Ve
     body.extend_from_slice(&aml_pci_prt(pci_irqs));
     // LPC/ISA bridge at PCI 0x1F.0 with COM1 nested inside it (qemu q35 does the same). See
     // aml_lpc_with_serial: a bare \_SB.COM1 has no parent I/O window and FreeBSD rejects its _CRS.
-    if std::env::var_os("EASY_HYPERVISOR_NO_COM1").is_none()
-        && std::env::var_os("EASY_HYPERVISOR_TOP_COM1").is_none() {
-        body.extend_from_slice(&aml_lpc_with_serial());
-    }
+    body.extend_from_slice(&aml_lpc_with_serial());
 
     let name = b"PCI0";
     let content_len = name.len() + body.len();
