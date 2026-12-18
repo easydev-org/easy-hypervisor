@@ -93,6 +93,11 @@ pub struct Devices {
     pub(crate) serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
     /// The 16550A model behind COM1 (full register set, so probing guests see a sane chip).
     pub(crate) uart: std::sync::Arc<std::sync::Mutex<uart8250::Uart8250>>,
+    /// The 16550A model behind COM2 (0x2F8..0x2FF), a SEPARATE register file sharing COM1's log
+    /// sink. Not an alias of COM1: a probing guest (ReactOS HAL) needs scratch to round-trip, while
+    /// a guest that trusts the probe (illumos) would attach a phantom asy1 and hang if COM2's
+    /// registers were COM1's (measured: illumos stops right after `ISA-device: asy1`).
+    pub(crate) uart2: std::sync::Arc<std::sync::Mutex<uart8250::Uart8250>>,
     /// Minimal i8042 keyboard controller (ports 0x64 status / 0x60 data) so atkbdc/atkbd and the
     /// kernel's status-poll DELAY loops both terminate promptly.
     pub(crate) i8042: i8042::I8042,

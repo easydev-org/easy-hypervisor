@@ -432,7 +432,10 @@ impl MicroVm {
                 pci_irqfd: None,
                 pci_irqfds: std::collections::HashMap::new(),
                 uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
-                    uart_sink,
+                    uart_sink.clone(),
+                ))),
+                uart2: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::with_sink(
+                    uart8250::MutexFile::new(uart_sink),
                 ))),
             })),
             ctx: DevCtx {

@@ -52,6 +52,7 @@ pub type SharedSink = Arc<Mutex<std::fs::File>>;
 /// collapses a boot's tens of thousands of syscalls to a few hundred. Correctness for newline-less
 /// trailing output (e.g. a `login:` prompt the guest never follows with more bytes) is preserved by a
 /// 50 ms background flusher that drains any residual buffer, so such output still appears promptly.
+#[derive(Clone)]
 pub struct MutexFile {
     sink: SharedSink,
     /// Pending bytes not yet written to `sink`. Shared with the background flusher thread.
@@ -62,7 +63,7 @@ pub struct MutexFile {
 }
 
 impl MutexFile {
-    fn new(sink: SharedSink) -> Self {
+    pub fn new(sink: SharedSink) -> Self {
         let buf = Arc::new(Mutex::new(Vec::<u8>::with_capacity(8192)));
         let alive = Arc::new(());
         {
@@ -139,10 +140,19 @@ pub struct Uart8250 {
 impl Uart8250 {
     /// Build the UART around the shared serial-log sink.
     pub fn new(sink: SharedSink) -> Self {
+        Self::with_sink(MutexFile::new(sink))
+    }
+
+    /// Build a 16550A around a (possibly shared) line-buffered sink. COM2 passes a clone of COM1's
+    /// `MutexFile`: one flusher thread and one log file, but two **independent register files**
+    /// (separate SCR/LCR/IER/MCR/FIFOs). Aliasing COM2 onto COM1's register file made the scratch
+    /// probe succeed, then illumos attached the phantom second port (`asy1`) and wedged boot, while
+    /// ReactOS's HAL requires the COM2 scratch probe to succeed. Separate devices satisfy both.
+    pub fn with_sink(sink: MutexFile) -> Self {
         let irq = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let trig = SerialTrigger { irq: irq.clone() };
         Uart8250 {
-            inner: Serial::new(trig, MutexFile::new(sink)),
+            inner: Serial::new(trig, sink),
             irq,
         }
     }
@@ -317,6 +327,17 @@ mod tests {
                 assert_eq!(u.read(off), b, "port {:#x} scratch {:#04x}", base, b);
             }
         }
+    }
+
+    #[test]
+    fn com1_and_com2_have_independent_register_files() {
+        let s = sink();
+        let mut a = Uart8250::new(s.clone());
+        let mut b = Uart8250::with_sink(MutexFile::new(s));
+        a.write(7, 0x5a);
+        b.write(7, 0xa5);
+        assert_eq!(a.read(7), 0x5a, "COM1 scratch keeps its own value");
+        assert_eq!(b.read(7), 0xa5, "COM2 scratch is a separate chip, not an alias of COM1");
     }
 
     #[test]

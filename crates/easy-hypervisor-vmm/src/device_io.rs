@@ -279,10 +279,11 @@ impl Devices {
                         return ExitAction::Continue;
                     }
                 }
-                // Route COM1 (0x3F8..0x3FF) through the vm-superio 16550A model. A THR write (offset
-                // 0, not DLAB) is forwarded by the crate to the shared serial-log sink; every other
-                // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
-                // sees a consistent chip.
+                // Route COM1 (0x3F8..0x3FF) / COM2 (0x2F8..0x2FF) through the vm-superio 16550A
+                // models. Each has its OWN register file; COM2 shares COM1's line-buffered log sink.
+                // A THR write (offset 0, not DLAB) is forwarded to the sink; every other register
+                // (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back sees a
+                // consistent chip.
                 if let Some(off) = if env_flag("EASY_HYPERVISOR_NO_UART") { None } else { uart8250::port_offset(addr) } {
                     // The 16550A register file must ALWAYS be updated, including when debug logging is
                     // on. This used to take a `tracing::enabled!(DEBUG)` shortcut that forwarded THR to
@@ -292,9 +293,10 @@ impl Devices {
                     // makes all 256 iterations fail, so the loader concludes the port is absent. A debug
                     // build would then take a different boot path from a release build - the worst kind
                     // of diagnostic skew. Keep the model authoritative and only tee THR to the sink.
+                    let port_is_com2 = addr >= 0x2F8 && addr <= 0x2FF;
+                    let uart = if port_is_com2 { &self.uart2 } else { &self.uart };
                     for &b in data {
-                        self.uart
-                            .lock()
+                        uart.lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .write(off, b);
                     }
@@ -627,7 +629,9 @@ impl Devices {
                             q.drain(..).collect()
                         }
                     };
-                    let mut u = self.uart.lock().unwrap_or_else(|e| e.into_inner());
+                    let port_is_com2 = addr >= 0x2F8 && addr <= 0x2FF;
+                    let uart = if port_is_com2 { &self.uart2 } else { &self.uart };
+                    let mut u = uart.lock().unwrap_or_else(|e| e.into_inner());
                     if !incoming.is_empty() {
                         u.enqueue_input(&incoming);
                     }
