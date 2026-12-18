@@ -20,6 +20,7 @@ pub fn compiled(feature: &str) -> bool {
     // `cfg!` is compile-time; the string form is only used for diagnostics/`--features` listings.
     match feature {
         "dev-virtio-blk" => cfg!(feature = "dev-virtio-blk"),
+        "dev-virtio-blk-legacy" => cfg!(feature = "dev-virtio-blk-legacy"),
         "dev-virtio-net" => cfg!(feature = "dev-virtio-net"),
         "dev-virtio-gpu" => cfg!(feature = "dev-virtio-gpu"),
         "dev-virtio-input" => cfg!(feature = "dev-virtio-input"),
@@ -29,6 +30,10 @@ pub fn compiled(feature: &str) -> bool {
         "dev-nvme" => cfg!(feature = "dev-nvme"),
         "dev-e1000" => cfg!(feature = "dev-e1000"),
         "dev-tpm" => cfg!(feature = "dev-tpm"),
+        "dev-xhci" => cfg!(feature = "dev-xhci"),
+        "dev-pflash" => cfg!(feature = "dev-pflash"),
+        "dev-applesmc" => cfg!(feature = "dev-applesmc"),
+        "debug-gdbstub" => cfg!(feature = "debug-gdbstub"),
         _ => false,
     }
 }
@@ -37,6 +42,7 @@ pub fn compiled(feature: &str) -> bool {
 pub fn compiled_features() -> Vec<&'static str> {
     [
         "dev-virtio-blk",
+        "dev-virtio-blk-legacy",
         "dev-virtio-net",
         "dev-virtio-gpu",
         "dev-virtio-input",
@@ -46,6 +52,10 @@ pub fn compiled_features() -> Vec<&'static str> {
         "dev-nvme",
         "dev-e1000",
         "dev-tpm",
+        "dev-xhci",
+        "dev-pflash",
+        "dev-applesmc",
+        "debug-gdbstub",
     ]
     .into_iter()
     .filter(|f| compiled(f))

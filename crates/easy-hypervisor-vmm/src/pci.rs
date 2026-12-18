@@ -516,6 +516,8 @@ pub trait PciDeviceInfo: Send {
     fn irq_actions(&mut self) -> (bool, bool) {
         (false, false)
     }
+    /// Reset the device to power-on state on a guest-requested system reset (0xCF9). Default no-op.
+    fn reset(&mut self) {}
     /// Optional vendor capability chain placed in config space starting at byte 0x40. Returns the
     /// capability-list bytes (a chain of `virtio_pci_cap` structs); the status register's
     /// CAPABILITIES_LIST bit is synthesized by the bridge when this is non-empty.
@@ -527,6 +529,12 @@ pub trait PciDeviceInfo: Send {
     /// Periodic device poll for devices that do background work (e.g. virtio-net's slirp TCP
     /// forwarder draining host->guest data). Default: nothing. Returns true if it queued RX frames.
     fn poll_net(&mut self, _mem: &crate::GuestMem) -> bool {
+        false
+    }
+
+    /// Periodic poll for a HID device (xHCI): drain queued key/mouse events and complete any pending
+    /// interrupt-IN TRBs by DMA into guest memory. Returns true if it delivered something. Default no-op.
+    fn poll_hid(&mut self, _mem: &crate::GuestMem) -> bool {
         false
     }
 

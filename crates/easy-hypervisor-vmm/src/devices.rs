@@ -96,6 +96,15 @@ pub struct Devices {
     /// Minimal i8042 keyboard controller (ports 0x64 status / 0x60 data) so atkbdc/atkbd and the
     /// kernel's status-poll DELAY loops both terminate promptly.
     pub(crate) i8042: i8042::I8042,
+    /// CFI pflash emulation for the OVMF variable store (the VARS half of the firmware region).
+    /// Trapped as MMIO so OVMF's QemuFlashDetected() sees writable flash; a plain RAM mapping makes
+    /// OVMF run with a read-only store (SetVariable cannot persist BootOrder). `dev-pflash`.
+    #[cfg(feature = "dev-pflash")]
+    pub(crate) pflash: Option<crate::pflash::PFlash>,
+    /// AppleSMC (macOS) at I/O 0x300: the XNU platform expert needs it or the boot parks after
+    /// HANDOFF TO XNU. Present only when EASY_HYPERVISOR_APPLESMC is set. `dev-applesmc`.
+    #[cfg(feature = "dev-applesmc")]
+    pub(crate) applesmc: Option<applesmc::AppleSmc>,
 }
 
 /// Immutable context a device-manager method needs. Cheap to `Clone` (two `Arc` bumps) so an AP
@@ -461,7 +470,29 @@ impl Devices {
         }
     }
 
+    /// Reset the device model to power-on state after a guest-requested system reset (0xCF9), so
+    /// the post-reboot boot starts clean like qemu's machine reset (stale virtio queue indices and
+    /// pending interrupts otherwise make the second boot hang).
+    pub(crate) fn reset_devices(&mut self) {
+        if let Some(br) = self.pci.as_mut() {
+            for slot in br.slots.iter_mut() {
+                slot.dev_obj.reset();
+            }
+        }
+        self.pit_pic = pit_pic::PitPic::new();
+        self.ioapic0 = ioapic::IoApic2::new();
+        self.ioapic2 = ioapic::IoApic2::new();
+        self.i8042 = i8042::I8042::new();
+        self.virtio_msi_latch.iter_mut().for_each(|b| *b = false);
+        tracing::info!("device reset: PCI devices + PIT + IOAPIC + i8042 reset to power-on state");
+    }
+
     pub(crate) fn drive_irq_lines(&mut self, ctx: &DevCtx) {
+        // If the guest performed a system reset (0xCF9), reset the device model to power-on state
+        // (virtio queues/ISR/MSI, PIT, IOAPIC, i8042) exactly once so the post-reboot boot is clean.
+        if crate::control::DEVICE_RESET_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.reset_devices();
+        }
         // Pump typed serial input into the UART RX FIFO every loop (not only when the guest happens to
         // read the UART). A getty blocked in read() waits for the RX-data-available interrupt; if we
         // only fed bytes on a guest read, the guest would be asleep and never read -> deadlock, so
@@ -535,6 +566,9 @@ impl Devices {
             for slot in br.slots.iter_mut() {
                 if slot.dev_obj.poll_net(&mem) {
                     // frame queued; the PCI MSI/INTx path raises the IRQ via drain_pci_msi.
+                }
+                if slot.dev_obj.poll_hid(&mem) {
+                    // interrupt-IN TRB completed with a HID report; MSI raised via drain_pci_msi.
                 }
             }
         }

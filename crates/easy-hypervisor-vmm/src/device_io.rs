@@ -129,6 +129,28 @@ impl Devices {
                     }
                     return ExitAction::Continue;
                 }
+                // = Reset-control port 0xCF9 (FADT RESET_REG) ==========================
+                // A write with bit1 (SYS_RST) requests a system reset (OVMF's ResetSystem2 warm
+                // reboot after first-boot setup, Windows OOBE). Latch it; the vCPU run loop moves
+                // the vCPU to the firmware reset vector and resets the device model.
+                if addr == 0xCF9 {
+                    let v = data.first().copied().unwrap_or(0);
+                    if v & 0x02 != 0 {
+                        crate::control::request_reset();
+                        tracing::info!(val = v, "guest requested system reset via 0xCF9");
+                    }
+                    return ExitAction::Continue;
+                }
+                // = AppleSMC (macOS): I/O base 0x300, data/cmd/err ======================
+                #[cfg(feature = "dev-applesmc")]
+                if let Some(smc) = self.applesmc.as_mut() {
+                    if smc.owns(addr) {
+                        if let Some(&b) = data.first() {
+                            smc.write(addr - applesmc::DEFAULT_IOBASE, b);
+                        }
+                        return ExitAction::Continue;
+                    }
+                }
                 // = Port 0x92 (system control: A20 + fast reset): LATCH it =================
                 if addr == 0x92 {
                     if let Some(&b) = data.first() {
@@ -341,6 +363,16 @@ impl Devices {
                     }
                     return ExitAction::Continue;
                 }
+                // = AppleSMC (macOS): I/O base 0x300, data/cmd/err (read) ================
+                #[cfg(feature = "dev-applesmc")]
+                if let Some(smc) = self.applesmc.as_mut() {
+                    if smc.owns(addr) {
+                        for (i, b) in data.iter_mut().enumerate() {
+                            *b = smc.read(addr + i as u16 - applesmc::DEFAULT_IOBASE);
+                        }
+                        return ExitAction::Continue;
+                    }
+                }
                 // = Port 0x92 (system control) read: return the latched byte (A20 state) ==========
                 if addr == 0x92 {
                     for b in data.iter_mut() {
@@ -459,7 +491,7 @@ impl Devices {
                 // = ACPI fixed-hardware PM block reads (PM1a_EVT 0x600, PM1a_CNT 0x604) ==
                 if acpi_pm::AcpiPm::owns(addr) {
                     // PM timer overflow flag: the timer is 24-bit; bit 23 was set on the last tick.
-                    let overflow = pm_timer_ticks() & (1 << 23) != 0;
+                    let overflow = crate::pm_timer_ticks_clock(&ctx.vm) & (1 << 23) != 0;
                     for (i, b) in data.iter_mut().enumerate() {
                         *b = self.acpi_pm.read(addr + i as u16, overflow);
                     }
@@ -467,7 +499,9 @@ impl Devices {
                 }
                 // = ACPI PM timer (0x608): free-running 3.579545 MHz counter =============
                 if addr == 0x608 {
-                    let ticks = pm_timer_ticks();
+                    // Guest-clock based (see pm_timer_ticks_clock): the Windows HAL calibrates TSC
+                    // against this; host wall-clock gives a bogus frequency and the guest stalls.
+                    let ticks = crate::pm_timer_ticks_clock(&ctx.vm);
                     let bytes = ticks.to_le_bytes();
                     for (i, b) in data.iter_mut().enumerate() {
                         *b = bytes.get(i).copied().unwrap_or(0);
@@ -674,6 +708,16 @@ impl Devices {
                 }
             }
             HvExit::Io(IoAccess::MmioRead { addr, data }) => {
+                // = OVMF variable-store CFI pflash (trapped VARS region) ==================
+                // Must run BEFORE the ECAM/BAR dispatch: the VARS range is plain firmware MMIO, not
+                // a PCI BAR. Returns flash contents (or status/ID in command mode).
+                #[cfg(feature = "dev-pflash")]
+                if let Some(pf) = self.pflash.as_ref() {
+                    if pf.owns(addr) {
+                        pf.read(addr, data);
+                        return ExitAction::Continue;
+                    }
+                }
                 // = PCI ECAM window (MCFG): addr encodes bus/dev/fn/reg ==================
                 // Accept the advertised ECAM base AND the q35-standard MMCONFIG base 0xB0000000:
                 // Redox's pcid uses 0xB0000000 hardcoded (q35 default) instead of reading our MCFG, so
@@ -789,6 +833,16 @@ impl Devices {
                 }
             }
             HvExit::Io(IoAccess::MmioWrite { addr, data }) => {
+                // = OVMF variable-store CFI pflash (trapped VARS region) ==================
+                // Emulate the flash command state machine (not a plain RAM store) so OVMF's
+                // QemuFlashDetected() sees writable flash and SetVariable persists BootOrder.
+                #[cfg(feature = "dev-pflash")]
+                if let Some(pf) = self.pflash.as_mut() {
+                    if pf.owns(addr) {
+                        pf.write(addr, data);
+                        return ExitAction::Continue;
+                    }
+                }
                 // = PCI ECAM window write =============================================
                 const ECAM_Q35: u64 = 0xB000_0000;
                 let ecam_off = if addr >= ctx.ecam_base && addr < ctx.ecam_base + PCI_ECAM_SIZE {

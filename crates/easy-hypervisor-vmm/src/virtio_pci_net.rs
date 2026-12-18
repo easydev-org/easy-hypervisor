@@ -335,11 +335,14 @@ impl VirtioPciNet {
             }
             0x0e..=0x0f => self.legacy_queue_select = pc::u16_at(data),
             0x10..=0x11 => {
-                // Queue notify: 0 = receiveq, 1 = transmitq, 2 = control queue. Solaris's vtionet and
-                // illumos's vioif issue VIRTIO_NET_CTRL_MAC_ADDR_SET on queue 2 during bring-up; a legacy
-                // guest must have that notify serviced (process_ctrl) or the MAC set never completes and
-                // the interface stays unconfigured.
-                match self.legacy_queue_select {
+                // Queue notify: THE VALUE WRITTEN IS THE QUEUE INDEX (virtio 0.9.5 section 2.1.2:
+                // "the driver writes the virtqueue index to the Queue Notify register"), NOT the
+                // QueueSel register (which is only for queue configuration). MEASURED on Windows/
+                // LTSC: the guest sets QueueSel=1 (tx) to program its PFN, then notifies queue 0
+                // (rx) by writing 0; dispatching on QueueSel ran process_tx for an rx notify so TX
+                // was never drained and DHCP never answered. Dispatch on the written value.
+                let qidx = pc::u16_at(data);
+                match qidx {
                     1 => self.core.process_tx(mem),
                     2 => self.core.process_ctrl(mem),
                     _ => self.core.process_rx(mem),
@@ -613,6 +616,9 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
                 let idx = pc::u16_at(data) as u32;
                 self.core.tp.queue_sel = idx;
                 let _ = self.core.write(0x050, &idx.to_le_bytes(), mem);
+                if idx == 1 {
+                    self.core.process_tx(mem);
+                }
                 // The loopback/slirp path answers DHCP/ARP during TX processing by enqueueing
                 // replies on the RECEIVE queue (0). Under MSI-X the guest only gets woken by the
                 // vector of a queue whose used ring advanced, so raising only the notified (TX)

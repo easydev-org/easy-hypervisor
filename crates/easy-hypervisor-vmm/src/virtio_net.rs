@@ -430,7 +430,11 @@ impl VirtioNetMmio {
         // Reply ONLY for the gateway (10.0.2.2) and DNS (10.0.2.3). Crucially, do NOT answer for the
         // guest's OWN address (10.0.2.15) — NetBSD's DAD ARPs its own IP and would see our reply as a
         // duplicate-address conflict (from the gateway MAC), refusing the address and breaking DHCP.
-        if tpa != NET_GATEWAY_IP && tpa != NET_DNS_IP {
+        // Also answer for 172.30.0.1, the easyvm bridge address the published Windows/macOS
+        // disks' `easyvm-agent -connect 172.30.0.1:47590` dials: a guest on 10.0.2.0/24 sends
+        // off-subnet traffic to its default-gateway MAC, so answer here like a routed bridge.
+        const BRIDGE_IP: [u8; 4] = [172, 30, 0, 1];
+        if tpa != NET_GATEWAY_IP && tpa != NET_DNS_IP && tpa != BRIDGE_IP {
             return None;
         }
         let mut r = vec![0u8; 42];

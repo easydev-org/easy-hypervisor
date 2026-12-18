@@ -568,9 +568,11 @@ mod rtc_probe_test {
         let ecam = super::Ecam { base: 0xE000_0000, bus_end: 0 };
         let a = super::build_with_pci(1, 0, &[], Some(ecam), Some(0x608), &[], false);
         let hay = &a.tables;
-        let needle = b"PNP0B00";
+        // RTC _HID is EISAID("PNP0B00") as a DWORD: DWordPrefix 0x0c + 0x41d00b00 LE (qemu form).
+        let needle = [0x0c, 0x41, 0xd0, 0x0b, 0x00];
         let found = hay.windows(needle.len()).any(|w| w == needle);
-        assert!(found, "DSDT must contain PNP0B00 RTC node");
+        assert!(found, "DSDT must contain the PNP0B00 RTC EISAID DWORD");
+        assert!(hay.windows(4).any(|w| w == b"RTC_"), "RTC NameSeg must be 4 bytes");
     }
 }
 

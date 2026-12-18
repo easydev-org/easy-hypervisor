@@ -53,6 +53,8 @@ pub mod vnc;
 pub mod smbios;
 #[cfg(feature = "dev-virtio-blk")]
 pub mod virtio_pci_blk;
+#[cfg(feature = "dev-virtio-blk-legacy")]
+pub mod virtio_pci_blk_legacy;
 #[cfg(feature = "dev-virtio-gpu")]
 pub mod virtio_pci_gpu;
 #[cfg(feature = "dev-virtio-net")]
@@ -61,8 +63,37 @@ pub mod virtio_pci_net;
 pub mod vga;
 #[cfg(feature = "dev-e1000")]
 pub mod e1000;
+/// CFI pflash for the OVMF VARS half (writable NVRAM). `dev-pflash`.
+#[cfg(feature = "dev-pflash")]
+pub mod pflash;
+/// AppleSMC at I/O 0x300 (macOS XNU platform expert). `dev-applesmc`.
+#[cfg(feature = "dev-applesmc")]
+pub mod applesmc;
+/// xHCI USB host controller (qemu-xhci + HID keyboard/tablet). `dev-xhci`.
+#[cfg(feature = "dev-xhci")]
+pub mod xhci;
+/// Optional GDB remote-serial-protocol stub (`debug-gdbstub`).
+#[cfg(feature = "debug-gdbstub")]
+pub mod gdbstub;
 /// The guest memory type used throughout the device models.
 pub type GuestMem = GuestMemoryMmap;
+
+/// Build the PCI virtio-blk device: modern-only by default (`virtio-blk`, 0x1042), or the
+/// transitional `virtio-blk-legacy` (0x1001, legacy I/O BAR0 + modern BAR1) when
+/// EASY_HYPERVISOR_BLK_LEGACY is set. Both share the same block core.
+#[cfg(feature = "dev-virtio-blk")]
+pub(crate) fn make_virtio_blk(
+    disk: Box<dyn disk::Disk>,
+    gsi: u32,
+) -> std::io::Result<Box<dyn pci::PciDevice>> {
+    #[cfg(feature = "dev-virtio-blk-legacy")]
+    if std::env::var_os("EASY_HYPERVISOR_BLK_LEGACY").is_some()
+        || std::env::var_os("EASY_HYPERVISOR_BLK_TRANSITIONAL").is_some()
+    {
+        return Ok(Box::new(virtio_pci_blk_legacy::VirtioPciBlkLegacy::new(disk, gsi)?));
+    }
+    Ok(Box::new(virtio_pci_blk::VirtioPciBlk::new(disk, gsi)?))
+}
 
 #[cfg(feature = "agent-protocol")]
 pub mod agent_reverse;
@@ -203,6 +234,8 @@ const PCI_NVME_GSI: u32 = 17;
 const PCI_NET_GSI: u32 = 18;
 /// Legacy INTx GSI for the optional NoCloud cloud-init seed disk (virtio-blk @dev6).
 const PCI_SEED_GSI: u32 = 19;
+/// Legacy INTx GSI for the xHCI USB host controller (MSI is also wired).
+pub const PCI_XHCI_GSI: u32 = 20;
 const PCI_AHCI_GSI: u32 = 11;
 const IOAPIC_GSI_BASE: u32 = 0;
 
@@ -327,6 +360,10 @@ pub struct MicroVm {
     pub(crate) memory: Arc<GuestMemoryMmap>,
     /// Backing store for the OVMF firmware region (slot 1), kept alive for the VM's lifetime.
     pub(crate) _fw_memory: Option<Arc<GuestMemoryMmap>>,
+    /// Path of the OVMF variable-store (VARS) file, so the CFI pflash contents can be flushed back on
+    /// exit (qemu parity): SetVariable then persists across boots. None for BIOS/microvm or when the
+    /// path is a read-only system image (`/usr/share/...`).
+    pub(crate) fw_vars_path: Option<String>,
     pub(crate) split_irqchip: bool,
     /// Base GSI of the virtio-mmio transports: 24 (ioapic2, ACPI-on) or 5 (acpi=off). Run() uses it to
     /// decide irqfd (GSI<24, in-kernel IOAPIC0) vs KVM_SIGNAL_MSI (GSI>=24, userspace IOAPIC2).
@@ -729,6 +766,22 @@ fn pm_timer_ticks() -> u32 {
     let t0 = START.get_or_init(std::time::Instant::now);
     let ns = t0.elapsed().as_nanos() as u64;
     ((ns * 3_579_545 / 1_000_000_000) as u32) & 0x00FF_FFFF
+}
+
+/// PM-timer ticks (3.579545 MHz, 24-bit) derived from the KVM **guest clock** (`get_clock().clock` =
+/// guest NS since reset), NOT host wall-clock. WHY: the Windows HAL calibrates TSC against this
+/// timer read at port 0x608; a host-wall-clock basis gives a bogus PM-timer->TSC frequency and the
+/// guest bugchecks/spins at high IRQL. OVMF points FADT PM_TMR at 0x608 and does not emulate it.
+/// Using ONE guest-clock source makes PM-timer and TSC advance together, as qemu's
+/// QEMU_CLOCK_VIRTUAL does. Fall back to the wall-clock base only if get_clock fails.
+pub(crate) fn pm_timer_ticks_clock(vm: &kvm_ioctls::VmFd) -> u32 {
+    match vm.get_clock() {
+        Ok(c) => {
+            let ns = c.clock.max(0) as u128;
+            ((ns * 3_579_545u128 / 1_000_000_000u128) as u32) & 0x00FF_FFFF
+        }
+        Err(_) => pm_timer_ticks(),
+    }
 }
 
 fn warn_unmodeled_io(dir: &str, port: u16) {

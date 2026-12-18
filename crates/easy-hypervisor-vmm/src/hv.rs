@@ -221,6 +221,8 @@ pub struct VcpuDebug {
     pub rsp: u64,
     pub cr3: u64,
     pub rflags: u64,
+    /// CR2: linear address of the last page fault (0 if not a PF). Useful at a triple fault.
+    pub cr2: u64,
 }
 
 /// A boxed future, so trait methods that are async can stay object-safe if needed later.

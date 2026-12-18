@@ -20,7 +20,7 @@ pub const RESET_VECTOR: u64 = 0xFFFF_FFF0;
 /// firmware is a 2 MiB build (128 KiB VARS + ~1.9 MiB CODE) and the published macos.rom is 1.9 MiB; the
 /// old fixed 4 MiB layout put CODE at the wrong offset, so the reset stub fetched garbage and the
 /// screen stayed black. Supporting the real size lets a 2 MiB OVMF boot.
-pub fn load_sized(code_path: &str, vars_path: &str) -> std::io::Result<(Vec<u8>, u64)> {
+pub fn load_sized(code_path: &str, vars_path: &str) -> std::io::Result<(Vec<u8>, u64, usize)> {
     let code = std::fs::read(code_path)?;
     let vars = std::fs::read(vars_path)?;
     // Total flash size: round (vars+code) up to a power of two >= 1 MiB, capped at 4 MiB. The default
@@ -38,7 +38,9 @@ pub fn load_sized(code_path: &str, vars_path: &str) -> std::io::Result<(Vec<u8>,
     let clen = code.len().min(total.saturating_sub(vlen));
     let cstart = total - clen;
     image[cstart..].copy_from_slice(&code[code.len() - clen..]);
-    Ok((image, base))
+    // Report the VARS-half length too: the caller exposes [0..vlen) as CFI pflash MMIO when
+    // dev-pflash is on, and keeps [vlen..) as executable KVM RAM.
+    Ok((image, base, vlen))
 }
 
 /// Read OVMF CODE + VARS from disk into a single 4 MiB image laid out VARS|CODE.

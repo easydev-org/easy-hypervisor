@@ -559,27 +559,28 @@ pub(crate) fn aml_lpc_with_serial() -> Vec<u8> {
 /// easy-hypervisor DSDT was missing relative to qemu q35.
 pub(crate) fn aml_rtc() -> Vec<u8> {
     let mut body = Vec::new();
-    // Name(_HID, "PNP0B00") as a STRING (DeviceID for the CMOS RTC).
+    // Name(_HID, EISAID("PNP0B00")) as an EISAID DWORD (bytes 0c 41 d0 0b 00 = DWordPrefix +
+    // 0x41d00b00 LE), qemu's mc146818rtc rtc_build_aml form. AppleRTC matches the EISAID DWORD
+    // device id, NOT the string "PNP0B00"; the string form made macOS never print "found RTC
+    // service" and stall before rooting.
     body.push(0x08);
     body.extend_from_slice(b"_HID");
-    body.push(0x0D);
-    body.extend_from_slice(b"PNP0B00");
-    body.push(0x00);
+    body.push(0x0c); // DWordPrefix
+    body.extend_from_slice(&[0x41, 0xd0, 0x0b, 0x00]); // EISAID 0x41d00b00 stored little-endian
     // Name(_STA, 0x0F): present, enabled, functioning.
     body.push(0x08);
     body.extend_from_slice(b"_STA");
     body.push(0x0A);
     body.push(0x0F);
-    // _CRS: IO(0x70..0x71) + IRQ(8). Same exact form as the COM1 descriptor: Large IO Port (0x87)
-    // with Min==Max==0x70, len=2; then IRQNoFlags small item (0x22) with IRQ mask (1<<8).
+    // _CRS: IO(0x70..0x77, len 0x08, DECODE16) + IRQ(8), byte-identical to qemu rtc_build_aml's
+    // aml_io(AML_DECODE16, 0x70, 0x70, 0x01, 0x08) + aml_irq_no_flags(8): small 0x47 descriptor.
     let mut res = Vec::new();
-    res.push(0x87); // IO Port Descriptor (large item)
-    res.push(0x07); // length of descriptor
+    res.push(0x47); // small IO descriptor, DECODE16
     res.push(0x01); // decode: 16-bit I/O
     res.extend_from_slice(&0x0070u16.to_le_bytes()); // min
     res.extend_from_slice(&0x0070u16.to_le_bytes()); // max == min
     res.push(0x01); // align
-    res.push(0x02); // len = 2 (0x70..0x71)
+    res.push(0x08); // len = 8 (0x70..0x77, qemu parity)
     res.push(0x22); // IRQNoFlags small resource
     res.extend_from_slice(&(1u16 << 8).to_le_bytes()); // IRQ8 => mask bit8
     res.push(0x79); // EndTag
@@ -593,7 +594,9 @@ pub(crate) fn aml_rtc() -> Vec<u8> {
     body.push(0x08);
     body.extend_from_slice(b"_CRS");
     body.extend_from_slice(&crs);
-    let name = b"RTC";
+    // ACPI NameSeg is exactly 4 bytes; pad "RTC" to "RTC_" (a 3-byte NameSeg desynchronises the
+    // AML parser so XNU's ACPI walk fails).
+    let name = b"RTC_";
     let content_len = name.len() + body.len();
     let mut dev = Vec::new();
     dev.push(0x5B);

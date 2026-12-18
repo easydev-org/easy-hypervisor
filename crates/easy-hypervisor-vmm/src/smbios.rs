@@ -55,8 +55,18 @@ fn structure(type_: u8, handle: u16, fields: &[u8], strings: &StrBuf) -> Vec<u8>
     out
 }
 
-/// Build the full SMBIOS structure table for a small VM.
+/// Build the full SMBIOS structure table for a small VM (1 CPU, 1024 MiB).
 pub fn build_table() -> Vec<u8> {
+    build_table_n(1, 1024)
+}
+
+/// Build the SMBIOS table reporting `ncpus` cores and `mem_mib` MiB RAM. XNU derives "Physical
+/// memory" from SMBIOS Type-16/17; the old code hard-coded Type-17 Size = 1024 MB so macOS saw
+/// only 1024 MB regardless of config. Type-16 MaxCapacity and Type-17 Size follow `mem_mib`.
+/// Also match qemu `-smp N` in Type-4 Core Count.
+pub fn build_table_n(ncpus: u32, mem_mib: u32) -> Vec<u8> {
+    let ncpus = ncpus.max(1);
+    let mem_mib = mem_mib.max(1);
     let mut out = Vec::new();
     // Type 0: BIOS Information
     {
@@ -79,8 +89,11 @@ pub fn build_table() -> Vec<u8> {
     // Type 1: System Information
     {
         let mut s = StrBuf::new();
-        let mfr = s.add("EASY-HYPERVISOR");
-        let prod = s.add("Easy Hypervisor Virtual Machine");
+        // EASY_HYPERVISOR_SMBIOS_QEMU: match qemu's `-smbios type=1/2` identity. macOS may key
+        // kext-vs-dext driver selection on the platform product name.
+        let qemu_id = std::env::var_os("EASY_HYPERVISOR_SMBIOS_QEMU").is_some();
+        let mfr = s.add(if qemu_id { "QEMU" } else { "EASY-HYPERVISOR" });
+        let prod = s.add(if qemu_id { "Standard PC (Q35 + ICH9, 2009)" } else { "Easy Hypervisor Virtual Machine" });
         let ver = s.add("1.0");
         let sn = s.add("0000-0000");
         let mut f = vec![0u8; 0x1B - 4]; // len 0x1B
@@ -88,7 +101,11 @@ pub fn build_table() -> Vec<u8> {
         f[0x05 - 4] = prod; // Product Name
         f[0x06 - 4] = ver; // Version
         f[0x07 - 4] = sn; // Serial Number
-        f[0x08 - 4..0x18 - 4].copy_from_slice(&[0xAA; 16]); // UUID (fixed non-zero)
+        // UUID (SMBIOS type-1 byte order), RFC-4122 v4 layout. Windows bootmgr/OOBE tie state to the
+        // system identity; all-0xAA has an invalid version nibble.
+        f[0x08 - 4..0x18 - 4].copy_from_slice(&[
+            0x4d, 0x3a, 0x9e, 0x2b, 0x71, 0x4c, 0x4f, 0x1e, 0x8a, 0x2d, 0x36, 0x72, 0x5b, 0x91, 0xc4, 0xa7,
+        ]);
         f[0x18 - 4] = 0x06; // Wake-up Type: power switch
         f[0x19 - 4] = 0; // SKU number (none)
         f[0x1A - 4] = 0; // Family (none)
@@ -145,9 +162,9 @@ pub fn build_table() -> Vec<u8> {
         f[0x19 - 4] = 0x01; // Processor Upgrade: other
                             // L1/L2/L3 cache handles (0 = none)
                             // 0x1A..0x22 handles; core count etc at 0x23+
-        f[0x23 - 4] = 1; // Core Count = 1
-        f[0x24 - 4] = 1; // Core Enabled = 1
-        f[0x25 - 4] = 1; // Thread Count = 1
+        f[0x23 - 4] = ncpus.min(255) as u8; // Core Count = ncpus (match qemu -smp N)
+        f[0x24 - 4] = ncpus.min(255) as u8; // Core Enabled
+        f[0x25 - 4] = ncpus.min(255) as u8; // Thread Count
         out.extend_from_slice(&structure(4, 0x0400, &f, &s));
     }
     // Type 16: Physical Memory Array (one array)
@@ -158,7 +175,7 @@ pub fn build_table() -> Vec<u8> {
             f[0x05 - 4] = 0x03; // Use: system memory
             f[0x06 - 4] = 0x03; // Error correction: none
                                 // Maximum Capacity (u32, KB) at 0x07
-            f[0x07 - 4..0x0B - 4].copy_from_slice(&(16u32 * 1024 * 1024).to_le_bytes()); // 16 GiB in KB
+            f[0x07 - 4..0x0B - 4].copy_from_slice(&(mem_mib.min(u32::MAX / 1024).saturating_add(1024) * 1024).to_le_bytes()); // MaxCapacity (KB) >= RAM
             f[0x0B - 4..0x0D - 4].copy_from_slice(&0u16.to_le_bytes()); // Error Info Handle
             f[0x0D - 4..0x0F - 4].copy_from_slice(&1u16.to_le_bytes()); // Number of Devices
             f
@@ -174,7 +191,8 @@ pub fn build_table() -> Vec<u8> {
         f[0x06 - 4..0x08 - 4].copy_from_slice(&0u16.to_le_bytes()); // Error Info Handle
         f[0x08 - 4..0x0A - 4].copy_from_slice(&1024u16.to_le_bytes()); // Total Width (bits)
         f[0x0A - 4..0x0C - 4].copy_from_slice(&64u16.to_le_bytes()); // Data Width
-        f[0x0C - 4..0x0E - 4].copy_from_slice(&1024u16.to_le_bytes()); // Size (MB) (or 0x7FFF = use extended)
+        f[0x0C - 4..0x0E - 4].copy_from_slice(&(mem_mib.min(0x7FFF) as u16).to_le_bytes()); // Size (MB); 0x7FFF => use Extended Size
+        f[0x1C - 4..0x20 - 4].copy_from_slice(&if mem_mib >= 0x7FFF { mem_mib } else { 0 }.to_le_bytes()); // Extended Size (MB)
         f[0x0E - 4] = 0x09; // Form Factor: DIMM
         f[0x0F - 4] = 0; // Device Set
         f[0x10 - 4] = dev; // Device Locator (string)

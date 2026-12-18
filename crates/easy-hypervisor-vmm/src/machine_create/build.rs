@@ -18,9 +18,9 @@ pub(crate) fn build_pci_bridge(config: &MachineConfig) -> Result<Option<pci::Pci
             .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
         #[cfg(feature = "dev-virtio-blk")]
         {
-            let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
+            let dev = crate::make_virtio_blk(file, PCI_BLK_GSI)
                 .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
-            br.add(0, 2, 0, Box::new(dev));
+            br.add(0, 2, 0, dev);
         }
         #[cfg(not(feature = "dev-virtio-blk"))]
         {

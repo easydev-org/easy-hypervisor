@@ -376,8 +376,11 @@ pub(crate) fn apply_cpu_model_n(
                 e.edx = if e.function == 0x8000_0007 { 1 << 8 } else { 0 };
             }
             0x8000_0008 => {
-                // phys addr bits = 39, virt = 48, single core (NC=0, no threads).
-                e.eax = (48 << 8) | 39;
+                // Physical/virtual address bits: 46 phys / 48 virt (4-level paging, no LA57). This
+                // matches what qemu passes on this host (KVM guest-usable width, not the host's raw
+                // 52). Hardcoding 39 made OVMF report PhysMemAddressWidth=36 and Windows mis-size
+                // its page tables/PFN database (hang in MiComputeImagePteIndex / PFN lock spin).
+                e.eax = (48 << 8) | 46;
                 e.ecx = 0;
             }
             0x8000_001e => {

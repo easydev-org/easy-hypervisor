@@ -50,6 +50,22 @@ pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// down. The daemon uses this for its `stop` command (tear down the guest, keep serving); SIGTERM uses
 /// `SHUTDOWN` instead, which also ends `easy-hypervisor serve`'s loop.
 pub static VM_STOP: AtomicBool = AtomicBool::new(false);
+/// Set by a guest write to the reset port 0xCF9 (FADT RESET_REG). The BSP vCPU run loop checks it
+/// at the top of `run()` and resets the vCPU to the firmware reset vector (a real warm reboot,
+/// like qemu). Without it a guest that finishes first-boot setup and requests a reboot (Windows
+/// OOBE, OVMF ResetSystem2) stays stuck because the reset write is swallowed.
+pub static RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
+pub fn request_reset() {
+    RESET_REQUESTED.store(true, Ordering::SeqCst);
+}
+pub fn take_reset() -> bool {
+    RESET_REQUESTED.swap(false, Ordering::SeqCst)
+}
+/// Set when the guest requested a system reset and the vCPU was moved to the reset vector: the BSP
+/// loop consumes it to reset the device model to power-on state (virtio queues/ISR/MSI, PIT, IOAPIC,
+/// i8042), the equivalent of qemu's machine reset.
+pub static DEVICE_RESET_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// Set by `pause_vm()`; the run loop stops entering KVM_RUN and spin-holds (sleeping) until cleared.
 /// Snapshot, and the daemon's pause, use this: the vCPU must be OUTSIDE KVM_RUN so its full state can be
 /// read/restored consistently.

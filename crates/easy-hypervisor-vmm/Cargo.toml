@@ -12,6 +12,7 @@ default = ["full"]
 full = [
     "kvm",
     "dev-virtio-blk",
+    "dev-virtio-blk-legacy",
     "dev-virtio-net",
     "dev-virtio-gpu",
     "dev-virtio-input",
@@ -21,11 +22,15 @@ full = [
     "dev-nvme",
     "dev-e1000",
     "dev-tpm",
+    "dev-xhci",
+    "dev-pflash",
+    "dev-applesmc",
     "boot-pvh",
     "boot-bzimage",
     "boot-multiboot",
     "disk-qcow2-zstd",
     "agent-protocol",
+    "debug-gdbstub",
 ]
 # `minimal` is qemu `-M microvm`-shaped: an ELF **PVH** kernel entered directly in 32-bit protected
 # mode, serial + virtio-blk, no PCI/ACPI firmware, no VGA, no bzImage loader, no multiboot loader.
@@ -65,6 +70,9 @@ agent-protocol = ["dep:prost"]
 # `machine_pc`) check the feature at build time and return a sentence naming the missing feature
 # instead of silently booting a guest without the device the config asked for.
 dev-virtio-blk = []
+# The transitional 0x1001 virtio-blk-pci (legacy 0.9.5 I/O BAR0 + modern BAR1 + MSI-X) kept for
+# BIOS/legacy drivers. The modern-only 0x1042 device is `dev-virtio-blk` above.
+dev-virtio-blk-legacy = []
 dev-virtio-net = []
 dev-virtio-gpu = ["dev-virtio-input"]
 dev-virtio-input = []
@@ -74,6 +82,14 @@ dev-ahci = []
 dev-nvme = []
 dev-e1000 = []
 dev-tpm = []
+# xHCI (qemu-xhci 1B36:000D) with USB HID keyboard + tablet, the input path Windows/macOS bind.
+dev-xhci = []
+# OVMF VARS half exposed as CFI pflash MMIO (writable NVRAM for SetVariable).
+dev-pflash = []
+# AppleSMC at I/O 0x300 (macOS XNU platform expert).
+dev-applesmc = []
+# GDB remote-serial-protocol stub (opt-in via EASY_HYPERVISOR_GDB, debug builds/tools only).
+debug-gdbstub = []
 
 [dependencies]
 easy-hypervisor-config = { path = "../easy-hypervisor-config" }

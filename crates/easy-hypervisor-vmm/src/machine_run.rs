@@ -1148,6 +1148,10 @@ impl MicroVm {
         let mut last_report = std::time::Instant::now();
         let mut mpstate = String::new();
         let bsp_yield = self.vp_yield.clone();
+        #[cfg(feature = "dev-pflash")]
+        let fw_vars_path = self.fw_vars_path.clone();
+        #[cfg(feature = "dev-pflash")]
+        let flush_devices = self.devices.clone();
         let bsp_devices2 = self.devices.clone();
         let bsp_ctx2 = self.ctx.clone();
         // Separate handles for on_interrupt (EINTR wake) so it can service devices/poll io_uring
@@ -1155,6 +1159,17 @@ impl MicroVm {
         let int_devices = self.devices.clone();
         let int_ctx = self.ctx.clone();
         let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu);
+        // Optional GDB stub (`debug-gdbstub`): EASY_HYPERVISOR_GDB=<addr> binds an RSP listener so
+        // gdb/WinDbg can attach and read guest registers/memory. No-op when the feature is absent.
+        #[cfg(feature = "debug-gdbstub")]
+        if let Ok(gaddr) = std::env::var("EASY_HYPERVISOR_GDB") {
+            if let Some(local) = crate::gdbstub::spawn(&gaddr) {
+                tracing::info!(addr = %local, "gdbstub listening (attach with gdb `target remote`)");
+            } else {
+                tracing::warn!(addr = %gaddr, "gdbstub bind failed");
+            }
+        }
+        let gdb_mem = self.ctx.memory.clone();
         // EHYP_SINGLESTEP ring: last single-stepped RIPs, dumped on Shutdown from on_exit (the
         // in-loop dumper below only fires when RIP leaves the range, and a triple fault happens
         // inside it). Module-scope so both closures can reach it.
@@ -1533,6 +1548,20 @@ impl MicroVm {
                     tracing::info!("stop requested; stopping VM cleanly");
                     return crate::vp::Dispatch::Stop;
                 }
+                #[cfg(feature = "debug-gdbstub")]
+                while PAUSED.load(std::sync::atomic::Ordering::SeqCst)
+                    || crate::gdbstub::GDB_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                        return crate::vp::Dispatch::Stop;
+                    }
+                    snapshot::service(v.vcpu_fd());
+                    if crate::gdbstub::GDB_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+                        crate::gdbstub::service(v.vcpu_fd(), &gdb_mem);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                #[cfg(not(feature = "debug-gdbstub"))]
                 while PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
                     if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
                         return crate::vp::Dispatch::Stop;
@@ -1754,6 +1783,21 @@ impl MicroVm {
                 crate::vp::dispatch_from_action(action)
             },
         );
+        // Flush the OVMF CFI pflash variable store back to the vars file so SetVariable persists
+        // across boots (qemu parity). Only at a clean exit; an in-memory NVRAM still works within
+        // a single boot, which covers OVMF's BootOrder writes + bootmgr's read-back.
+        #[cfg(feature = "dev-pflash")]
+        if let Some(path) = fw_vars_path {
+            if let Ok(d) = flush_devices.lock() {
+                if let Some(pf) = d.pflash.as_ref() {
+                    if let Err(e) = std::fs::write(&path, pf.storage()) {
+                        tracing::warn!(path = %path, err = %e, "flushing OVMF variable store failed");
+                    } else {
+                        tracing::info!(path = %path, "flushed OVMF variable store");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

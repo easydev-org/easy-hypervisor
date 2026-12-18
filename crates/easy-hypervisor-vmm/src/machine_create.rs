@@ -365,6 +365,7 @@ impl MicroVm {
             vm: vm_arc.clone(),
             memory: mem,
             _fw_memory: None,
+            fw_vars_path: None,
             split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
             virtio_irq_base: virtio_irq_base,
             ecam_base: PCI_ECAM_ADDR,
@@ -388,6 +389,10 @@ impl MicroVm {
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
                 i8042: i8042::I8042::new(),
+                #[cfg(feature = "dev-pflash")]
+                pflash: None,
+                #[cfg(feature = "dev-applesmc")]
+                applesmc: None,
                 virtio_msi_latch: [false; 48],
                 serial: serial,
                 virtio: {

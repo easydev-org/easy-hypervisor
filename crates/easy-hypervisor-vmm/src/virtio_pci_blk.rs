@@ -153,9 +153,9 @@ impl VirtioPciBlk {
     /// the legacy window; modern drivers (Linux/NetBSD/FreeBSD/OpenBSD/illumos/OVMF's Virtio10Dxe) take
     /// the modern windows via the vendor capabilities. One device, no per-OS configuration.
     fn is_transitional(&self) -> bool {
-        // The universal shape is always transitional (qemu's virtio-blk-pci): legacy I/O BAR0 +
-        // modern windows + MSI-X. Each guest's own driver picks its transport; no per-OS knob.
-        !self.legacy_mode
+        // Modern-only device (0x1042, rev 1): no legacy 0.9.5 I/O BAR, no INTx. The transitional
+        // qemu-default shape is a separate device, `virtio-blk-legacy` (virtio_pci_blk_legacy.rs).
+        false
     }
     /// Memory BAR index of the modern windows (shared layout rule; see virtio_pci_common).
     fn modern_bar_index(&self) -> u8 {
@@ -171,7 +171,7 @@ impl VirtioPciBlk {
         // length: for a qcow2 the file is the compressed container, and OVMF/the guest address the
         // virtual disk. The Disk trait hides which format backs it.
         let len = disk.len();
-        let legacy_mode = std::env::var_os("EASY_HYPERVISOR_BLK_LEGACY").is_some();
+        let legacy_mode = false; // modern-only device; see virtio_pci_blk_legacy.rs
         Ok(VirtioPciBlk {
             disk,
             capacity_sectors: len / SECTOR,
@@ -369,6 +369,9 @@ impl PciDeviceInfo for VirtioPciBlk {
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         self.pending_msi.take()
+    }
+    fn reset(&mut self) {
+        self.reset_device();
     }
 
     /// Serve the live MSI-X capability bytes (esp. the Message Control enable/function-mask bits the
@@ -629,6 +632,23 @@ impl VirtioPciBlk {
         ) {
             self.pending_msi = Some(msg);
         }
+    }
+
+    /// Device-level reset to power-on state on a guest-requested system reset (0xCF9).
+    pub fn reset_device(&mut self) {
+        self.device_feature_select = 0;
+        self.guest_feature_select = 0;
+        self.driver_features = 0;
+        self.device_status = 0;
+        self.config_generation = 0;
+        self.queue = Queue { notify_off: 0, ..Default::default() };
+        self.wce = true;
+        self.msix_enable = false;
+        self.msix_function_mask = false;
+        self.msix_table = [MsixEntry::default(); MSIX_ENTRIES];
+        self.queue_msix_vector = 0xffff;
+        self.pending_msi = None;
+        let _ = self.disk.sync();
     }
 
     fn handle_chain<M: GuestMem>(&mut self, mem: &M, head: u16) -> u32 {

@@ -7,6 +7,40 @@
 //! virtio-input (or no virtio at all). The wire layout is the Linux evdev `input_event` fields the
 //! guest expects: `type: u16, code: u16, value: u32`.
 
+/// One input event for the xHCI USB HID devices (boot keyboard + absolute tablet).
+///
+/// WHY HERE: the daemon's `/api/command key/type/click/move` must feed whichever input device the
+/// guest actually binds (virtio-input, xHCI HID, ...) without the CLI depending on the xHCI module
+/// or its feature. The queue lives in this neutral module; the xHCI device publishes it on creation
+/// and drains it from its `poll_hid` hook.
+#[derive(Clone, Copy, Debug)]
+pub enum HidEvent {
+    /// A printable key press (ASCII), for the boot keyboard.
+    Key { ch: char, down: bool },
+    /// Absolute pointer position in [0, 0x7fff] plus the button mask, for the tablet.
+    Pointer { x: u16, y: u16, buttons: u8 },
+}
+
+/// The xHCI HID event queue, published by the pc machine when it creates an xHCI controller so the
+/// daemon can push input even though the device lives boxed inside the PCI bridge.
+#[cfg(feature = "dev-xhci")]
+pub static XHCI_HID: std::sync::OnceLock<
+    std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<HidEvent>>>,
+> = std::sync::OnceLock::new();
+
+/// Queue a HID event for the xHCI keyboard/tablet and wake the run loop. No-op if no xHCI exists.
+pub fn inject_hid_event(ev: HidEvent) {
+    #[cfg(feature = "dev-xhci")]
+    if let Some(q) = XHCI_HID.get() {
+        q.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(ev);
+        crate::control::notify_wake();
+    }
+    #[cfg(not(feature = "dev-xhci"))]
+    let _ = ev;
+}
+
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
 pub const EV_REL: u16 = 0x02;

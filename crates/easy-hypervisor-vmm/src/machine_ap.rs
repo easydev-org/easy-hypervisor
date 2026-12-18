@@ -3,6 +3,10 @@
 #![allow(unused_imports)]
 use crate::*;
 
+/// Last observed AP vCPU RIP/CR3 (published by the AP loop's before_run via debug_snapshot).
+pub static AP_RIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static AP_CR3: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl MicroVm {
     /// Spawn the secondary vCPUs (INIT/SIPI + per-AP setup), each driving the generic loop.
     pub(crate) fn spawn_ap_vcpus(&self, cpuid: &kvm_bindings::CpuId, host_is_intel: bool) {

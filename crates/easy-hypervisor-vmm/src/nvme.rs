@@ -47,6 +47,10 @@ const ADM_DELETE_CQ: u8 = 0x04;
 const ADM_CREATE_CQ: u8 = 0x05;
 const ADM_IDENTIFY: u8 = 0x06;
 const ADM_SET_FEATURES: u8 = 0x09;
+/// Async Event Request: must be HELD PENDING (not completed) until an event, else the driver
+/// re-submits it in a tight loop. MEASURED on Windows Server 2025: completing AER immediately
+/// caused ~3.5M re-submissions and the boot spun forever at the splash.
+const ADM_ASYNC_EVENT: u8 = 0x0c;
 
 // I/O opcodes.
 const IO_WRITE: u8 = 0x01;
@@ -120,6 +124,8 @@ pub struct Nvme {
     msi_data: u32,
     /// Pending MSI to deliver (set on completion, drained by the run loop via take_pending_msi).
     pending_msi: Option<(u64, u32)>,
+    /// Outstanding Async Event Request (cqid, cid), held pending until a real async event.
+    pending_aer: Option<(u16, u16)>,
 }
 
 impl Nvme {
@@ -150,6 +156,7 @@ impl Nvme {
             msi_addr: 0,
             msi_data: 0,
             pending_msi: None,
+            pending_aer: None,
         })
     }
 
@@ -332,6 +339,10 @@ impl<M: GuestMem> PciDevice<M> for Nvme {    fn mmio_write(&mut self, _bar: u8, 
                 if qid <= MAX_Q as usize {
                     if is_cq {
                         self.cqs[qid].head = val as u16;
+                        // Guest consumed completions: this is the INTx acknowledge for a level line.
+                        // XNU never writes INTMC/INTMS on its NVMe path, so without deasserting here
+                        // the line stays asserted forever (interrupt storm; never leaves idle).
+                        self.intx_asserted = false;
                     } else {
                         self.sqs[qid].tail = val as u16;
                         self.process_queue(qid as u16, mem);
@@ -376,6 +387,18 @@ impl Nvme {
             let cdw11 = virtio_ring::le_u32(&c, 44).unwrap_or(0);
             let cdw12 = virtio_ring::le_u32(&c, 48).unwrap_or(0);
             let prp2 = virtio_ring::le_u64(&c, 32).unwrap_or(0);
+            // Async Event Request (op 0x0c) must be HELD PENDING: consume its SQ entry (advance
+            // head so later admin commands still flow) but do NOT post a completion. Completing it
+            // immediately makes the driver's handler think an event fired, check the (empty) log,
+            // and re-arm AER -> an instant re-submit storm.
+            if qid == 0 && opcode == ADM_ASYNC_EVENT {
+                self.sqs[qi].head = (self.sqs[qi].head + 1) % sq.size;
+                self.pending_aer = Some((self.sqs[qi].cqid, cid));
+                if std::env::var_os("EASY_HYPERVISOR_NVMETR").is_some() {
+                    eprintln!("NVME q=0 op=0x0c AER held pending cid={}", cid);
+                }
+                continue;
+            }
             self.sqs[qi].head = (self.sqs[qi].head + 1) % sq.size;
 
             let (status, result, cqid) = if qid == 0 {

@@ -25,6 +25,10 @@ use std::time::{Duration, Instant};
 /// Guest IP / gateway (slirp defaults), mirrored from virtio_net.rs.
 const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
+/// The easyvm bridge address the published Windows/macOS disks' `easyvm-agent -connect
+/// 172.30.0.1:47590` dials. A guest on the slirp subnet routes an off-subnet 172.30.0.1 through
+/// the gateway MAC, so accepting this destination too lets those disks reach the host service.
+const BRIDGE_IP: [u8; 4] = [172, 30, 0, 1];
 
 /// Default host port the guest reaches at `10.0.2.2` (the easyvm reverse-agent bridge). Lives here
 /// rather than in `agent_reverse` so the NICs can enable the forwarder in a build that has no agent
@@ -56,6 +60,9 @@ struct Conn {
     // --- Guest send side (guest -> gateway:host_port) ---
     /// Next guest sequence number we expect to receive.
     rcv_nxt: u32,
+    /// The destination IP the guest addressed this connection to (10.0.2.2 or 172.30.0.1). Our
+    /// TCP replies MUST carry this as their source IP or the guest's stack has no matching socket.
+    gw_ip: [u8; 4],
 
     /// Guest advertised receive window (bytes), clamped to a sane value.
     guest_window: u16,
@@ -128,8 +135,9 @@ impl TcpForwarder {
         if ip.len() < ihl + 20 {
             return out;
         }
-        if [ip[16], ip[17], ip[18], ip[19]] != GATEWAY_IP {
-            return out; // only 10.0.2.2 is forwarded
+        let dst_ip = [ip[16], ip[17], ip[18], ip[19]];
+        if dst_ip != GATEWAY_IP && dst_ip != BRIDGE_IP {
+            return out; // only 10.0.2.2 (slirp gateway) and 172.30.0.1 (easyvm bridge)
         }
         let tcp = &ip[ihl..];
         let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
@@ -199,6 +207,7 @@ impl TcpForwarder {
                         outbuf: Vec::new(),
                         last_progress: Instant::now(),
                         rcv_nxt: seq.wrapping_add(1),
+                        gw_ip: dst_ip,
                         guest_window: window.max(1024),
                         peer_mss: peer_mss.max(256),
                         to_guest,
@@ -225,6 +234,7 @@ impl TcpForwarder {
                         outbuf: Vec::new(),
                         last_progress: Instant::now(),
                         rcv_nxt: seq.wrapping_add(1),
+                        gw_ip: dst_ip,
                         guest_window: 1024,
                         peer_mss: DEFAULT_MSS,
                         to_guest: Arc::new(Mutex::new(Vec::new())),
@@ -395,7 +405,7 @@ impl TcpForwarder {
         ip[2..4].copy_from_slice(&((20 + header_len + payload.len()) as u16).to_be_bytes());
         ip[8] = 64; // ttl
         ip[9] = 6; // TCP
-        ip[12..16].copy_from_slice(&GATEWAY_IP);
+        ip[12..16].copy_from_slice(&c.gw_ip);
         ip[16..20].copy_from_slice(&GUEST_IP);
         let ipck = Self::checksum(&ip[..20]);
         ip[10..12].copy_from_slice(&ipck.to_be_bytes());
@@ -417,7 +427,7 @@ impl TcpForwarder {
         let seglen = header_len + payload.len();
         // TCP checksum over pseudo-header + TCP segment.
         let mut pseudo = Vec::with_capacity(12 + seglen);
-        pseudo.extend_from_slice(&GATEWAY_IP);
+        pseudo.extend_from_slice(&c.gw_ip);
         pseudo.extend_from_slice(&GUEST_IP);
         pseudo.push(0);
         pseudo.push(6);

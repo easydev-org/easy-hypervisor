@@ -610,6 +610,24 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
         },
         "key" => {
             let k = req.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            // xHCI USB HID keyboard (Windows/macOS): map the common keys to HID key events.
+            // No-op when the machine has no xHCI device.
+            let ch = match k.to_ascii_lowercase().as_str() {
+                "ret" | "enter" | "return" => Some('\n'),
+                "space" => Some(' '),
+                "tab" => Some('\t'),
+                "backspace" | "bs" => Some('\u{8}'),
+                s if s.chars().count() == 1 => s.chars().next(),
+                _ => None,
+            };
+            if let Some(c) = ch {
+                easy_hypervisor_vmm::input::inject_hid_event(
+                    easy_hypervisor_vmm::input::HidEvent::Key { ch: c, down: true },
+                );
+                easy_hypervisor_vmm::input::inject_hid_event(
+                    easy_hypervisor_vmm::input::HidEvent::Key { ch: c, down: false },
+                );
+            }
             match key_to_keysym(k) {
                 Some(codes) => {
                     {

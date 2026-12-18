@@ -436,6 +436,7 @@ impl Vcpu for EasyosVcpu {
             rsp: 0,
             cr3: 0,
             rflags: 0,
+            cr2: 0,
         })
     }
 

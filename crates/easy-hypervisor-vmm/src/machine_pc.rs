@@ -67,26 +67,44 @@ impl MicroVm {
         // slot 1: firmware at the top of the 32-bit address space. UEFI (OVMF) is a split VARS|CODE
         // 4 MiB image at 0xFFC00000; a legacy BIOS (SeaBIOS) is a flat image placed so its last byte
         // is 0xFFFFFFFF (reset vector inside its final 16 bytes). Both enter at 0xFFFFFFF0 in real mode.
-        let (fw_image, fw_base) = if fw.is_bios() {
+        let (fw_image, fw_base, fw_vlen) = if fw.is_bios() {
             let (img, base) = firmware::load_bios(&fw.code)
                 .map_err(|e| VmmError::Load(format!("bios firmware: {e}")))?;
             tracing::info!(path = %fw.code, base = format!("{:#x}", base), len = img.len(), "loading legacy BIOS image");
-            (img, base)
+            let vl = img.len();
+            (img, base, vl) // BIOS: keep the whole image as RAM (vlen == len)
         } else {
-            let (img, base) = firmware::load_sized(&fw.code, &fw.vars)
+            let (img, base, vlen) = firmware::load_sized(&fw.code, &fw.vars)
                 .map_err(|e| VmmError::Load(format!("firmware: {e}")))?;
-            tracing::info!(code = %fw.code, base = format!("{:#x}", base), len = img.len(), "loading UEFI firmware (size-aware)");
-            (img, base)
+            tracing::info!(code = %fw.code, base = format!("{:#x}", base), len = img.len(), vlen, "loading UEFI firmware (size-aware, VARS|CODE split)");
+            (img, base, vlen)
+        };
+        // VARS half [fw_base .. fw_base+fw_vlen) is exposed as CFI pflash MMIO when `dev-pflash` is
+        // compiled in and enabled: OVMF's QemuFlashDetected() then sees writable flash (SetVariable
+        // persists BootOrder). CODE half [fw_base+fw_vlen .. end) stays KVM RAM. For BIOS, vlen ==
+        // len so the RAM region covers the whole image and no pflash is made.
+        #[cfg(feature = "dev-pflash")]
+        let fw_pflash = if !fw.is_bios() && std::env::var_os("EASY_HYPERVISOR_NO_PFLASH").is_none() {
+            Some(crate::pflash::PFlash::new(fw_base, fw_image[..fw_vlen].to_vec()))
+        } else {
+            None
+        };
+        // Legacy BIOS: the whole firmware image is plain executable RAM (no pflash), so map it
+        // from fw_base. UEFI: only the CODE half is KVM RAM; the VARS half is served by pflash MMIO.
+        let (code_base, code_image): (u64, &[u8]) = if fw.is_bios() {
+            (fw_base, &fw_image[..])
+        } else {
+            (fw_base + fw_vlen as u64, &fw_image[fw_vlen..])
         };
         let fw_mem: Arc<GuestMemoryMmap> = Arc::new(
             GuestMemoryMmap::from_ranges(&[(
-                GuestAddress(fw_base),
-                fw_image.len(),
+                GuestAddress(code_base),
+                code_image.len(),
             )])
             .map_err(|e| VmmError::Memory(e.to_string()))?,
         );
         fw_mem
-            .write_slice(&fw_image, GuestAddress(fw_base))
+            .write_slice(code_image, GuestAddress(code_base))
             .map_err(|e| VmmError::Memory(e.to_string()))?;
         // LEGACY BIOS LOW SHADOW: a real PC exposes the ROM at BOTH the top (reset vector at
         // 0xFFFFFFF0) and the classic low 1 MiB window 0xE0000..0xFFFFF. SeaBIOS's reset stub is
@@ -135,10 +153,10 @@ impl MicroVm {
         }
         let fw_region = kvm_bindings::kvm_userspace_memory_region {
             slot: 1,
-            guest_phys_addr: fw_base,
-            memory_size: fw_image.len() as u64,
+            guest_phys_addr: code_base,
+            memory_size: code_image.len() as u64,
             userspace_addr: fw_mem
-                .get_host_address(GuestAddress(fw_base))
+                .get_host_address(GuestAddress(code_base))
                 .unwrap() as u64,
             flags: 0,
         };
@@ -255,6 +273,28 @@ impl MicroVm {
                     let _ = ifile;
                     return Err(crate::device_support::missing("dev-ahci", "machine.ahci"));
                 }
+            } else if layout.primary_nvme {
+                #[cfg(feature = "dev-nvme")]
+                {
+                    let file = diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
+                        .map_err(|e| VmmError::Load(format!("open disk (nvme) {}: {e}", d.path)))?;
+                    let p = layout.plan.require("nvme0")?;
+                    br.add(
+                        p.bus,
+                        p.dev,
+                        p.func,
+                        Box::new(
+                            nvme::Nvme::new(file, PCI_NVME_GSI)
+                                .map_err(|e| VmmError::Load(format!("nvme-primary: {e}")))?,
+                        ),
+                    );
+                    let _ = ifile;
+                }
+                #[cfg(not(feature = "dev-nvme"))]
+                {
+                    let _ = ifile;
+                    return Err(crate::device_support::missing("dev-nvme", "an NVMe boot disk"));
+                }
             } else if layout.virtio_blk {
                 #[cfg(feature = "dev-virtio-blk")]
                 {
@@ -263,10 +303,8 @@ impl MicroVm {
                         p.bus,
                         p.dev,
                         p.func,
-                        Box::new(
-                            virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
-                                .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
-                        ),
+                        crate::make_virtio_blk(ifile, PCI_BLK_GSI)
+                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
                     );
                 }
                 #[cfg(not(feature = "dev-virtio-blk"))]
@@ -307,10 +345,8 @@ impl MicroVm {
                         p.bus,
                         p.dev,
                         p.func,
-                        Box::new(
-                            virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_NVME_GSI)
-                                .map_err(|e| VmmError::Load(format!("virtio-pci-blk-2: {e}")))?,
-                        ),
+                        crate::make_virtio_blk(ifile, PCI_NVME_GSI)
+                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk-2: {e}")))?,
                     );
                 }
                 #[cfg(not(feature = "dev-virtio-blk"))]
@@ -466,16 +502,24 @@ impl MicroVm {
             {
                 let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
                 let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
-                let dev = virtio_pci_blk::VirtioPciBlk::new(sd, PCI_SEED_GSI)
+                let dev = crate::make_virtio_blk(sd, PCI_SEED_GSI)
                     .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
                 let p = layout.plan.require("seed-blk")?;
-                br.add(p.bus, p.dev, p.func, Box::new(dev));
+                br.add(p.bus, p.dev, p.func, dev);
             }
             #[cfg(not(feature = "dev-virtio-blk"))]
             {
                 let _ = seed;
                 return Err(crate::device_support::missing("dev-virtio-blk", "the cloud-init seed disk"));
             }
+        }
+        #[cfg(feature = "dev-xhci")]
+        if layout.xhci {
+            let xhci = crate::xhci::Xhci::new();
+            let _ = crate::input::XHCI_HID.set(xhci.hid_queue());
+            let p = layout.plan.require("xhci")?;
+            br.add(p.bus, p.dev, p.func, Box::new(xhci));
+            tracing::info!("pc: xHCI USB controller (keyboard + tablet)");
         }
         let pci_bridge = Some(br);
 
@@ -767,7 +811,7 @@ impl MicroVm {
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
         // SMBIOS/DMI tables (OVMF SmbiosPlatformDxe reads etc/smbios/smbios-tables directly). Gives
         // Linux/Windows a populated DMI (otherwise "DMI not present or invalid").
-        let smbios_tables = smbios::build_table();
+        let smbios_tables = smbios::build_table_n(config.vcpus.max(1) as u32, (mem_size >> 20) as u32);
         fwc.add_file(
             "etc/smbios/smbios-anchor",
             smbios::build_anchor(smbios_tables.len()),
@@ -910,6 +954,11 @@ impl MicroVm {
             vm: vm_arc.clone(),
             memory: mem,
             _fw_memory: Some(fw_mem),
+            fw_vars_path: if !fw.is_bios() && !fw.vars.starts_with("/usr/share/") {
+                Some(fw.vars.clone())
+            } else {
+                None
+            },
             ecam_base: pc_ecam_addr,
             split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
             virtio_irq_base: VIRTIO_IRQ_BASE,
@@ -953,6 +1002,14 @@ impl MicroVm {
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
                 i8042: i8042::I8042::new(),
+                #[cfg(feature = "dev-pflash")]
+                pflash: fw_pflash,
+                #[cfg(feature = "dev-applesmc")]
+                applesmc: if std::env::var_os("EASY_HYPERVISOR_APPLESMC").is_some() {
+                    Some(applesmc::AppleSmc::new(applesmc::DEFAULT_IOBASE, applesmc::DEFAULT_OSK))
+                } else {
+                    None
+                },
                 virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
                 blk_irqfd: None,
@@ -1070,10 +1127,8 @@ impl MicroVm {
                     bp.bus,
                     bp.dev,
                     bp.func,
-                    Box::new(
-                        virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
-                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
-                    ),
+                    crate::make_virtio_blk(ifile, PCI_BLK_GSI)
+                        .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
                 );
             }
             #[cfg(not(feature = "dev-virtio-blk"))]
@@ -1189,16 +1244,24 @@ impl MicroVm {
             {
                 let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
                 let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
-                let dev = virtio_pci_blk::VirtioPciBlk::new(sd, PCI_SEED_GSI)
+                let dev = crate::make_virtio_blk(sd, PCI_SEED_GSI)
                     .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
                 let p = layout.plan.require("seed-blk")?;
-                br.add(p.bus, p.dev, p.func, Box::new(dev));
+                br.add(p.bus, p.dev, p.func, dev);
             }
             #[cfg(not(feature = "dev-virtio-blk"))]
             {
                 let _ = seed;
                 return Err(crate::device_support::missing("dev-virtio-blk", "the cloud-init seed disk"));
             }
+        }
+        #[cfg(feature = "dev-xhci")]
+        if layout.xhci {
+            let xhci = crate::xhci::Xhci::new();
+            let _ = crate::input::XHCI_HID.set(xhci.hid_queue());
+            let p = layout.plan.require("xhci")?;
+            br.add(p.bus, p.dev, p.func, Box::new(xhci));
+            tracing::info!("pc(kernel): xHCI USB controller (keyboard + tablet)");
         }
         let pci_bridge = Some(br);
 
@@ -1295,6 +1358,7 @@ impl MicroVm {
             vm: vm_arc.clone(),
             memory: mem,
             _fw_memory: None,
+            fw_vars_path: None,
             ecam_base: PC_ECAM_ADDR,
             split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
             virtio_irq_base: VIRTIO_IRQ_BASE,
@@ -1327,6 +1391,14 @@ impl MicroVm {
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
                 i8042: i8042::I8042::new(),
+                #[cfg(feature = "dev-pflash")]
+                pflash: None,
+                #[cfg(feature = "dev-applesmc")]
+                applesmc: if std::env::var_os("EASY_HYPERVISOR_APPLESMC").is_some() {
+                    Some(applesmc::AppleSmc::new(applesmc::DEFAULT_IOBASE, applesmc::DEFAULT_OSK))
+                } else {
+                    None
+                },
                 virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
                 blk_irqfd: None,

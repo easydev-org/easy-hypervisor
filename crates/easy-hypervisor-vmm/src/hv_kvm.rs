@@ -160,10 +160,75 @@ impl KvmVcpu {
     pub fn vcpu_fd_mut(&mut self) -> &mut VcpuFd {
         &mut self.vcpu
     }
+
+    /// Reset this vCPU to the x86 power-on/reset state and jump to the firmware reset vector
+    /// (CS:base 0xFFFF0000, EIP 0xFFF0 => linear 0xFFFFFFF0). Operates on an already-running vCPU
+    /// for a warm reboot (guest wrote 0xCF9). Mirrors the firmware reset setup.
+    fn reset_to_vector(&mut self) -> Result<(), kvm_ioctls::Error> {
+        let mut s = self.vcpu.get_sregs()?;
+        s.cs.base = 0xFFFF_0000;
+        s.cs.limit = 0xFFFF;
+        s.cs.selector = 0xF000;
+        s.cs.type_ = 0xB;
+        s.cs.present = 1;
+        s.cs.dpl = 0;
+        s.cs.db = 0;
+        s.cs.s = 1;
+        s.cs.l = 0;
+        s.cs.g = 0;
+        s.cs.avl = 0;
+        s.cs.unusable = 0;
+        for seg in [&mut s.ds, &mut s.es, &mut s.fs, &mut s.gs, &mut s.ss] {
+            seg.base = 0;
+            seg.limit = 0xFFFF;
+            seg.selector = 0;
+            seg.type_ = 0x3;
+            seg.present = 1;
+            seg.dpl = 0;
+            seg.db = 0;
+            seg.s = 1;
+            seg.l = 0;
+            seg.g = 0;
+            seg.avl = 0;
+            seg.unusable = 0;
+        }
+        s.cr0 = 0;
+        s.cr3 = 0;
+        s.cr4 = 0;
+        s.efer = 0;
+        s.gdt.base = 0;
+        s.gdt.limit = 0;
+        s.idt.base = 0;
+        s.idt.limit = 0xFFFF;
+        self.vcpu.set_sregs(&s)?;
+        let mut r = self.vcpu.get_regs()?;
+        r.rip = 0xFFF0;
+        r.rflags = 0x2;
+        self.vcpu.set_regs(&r)?;
+        Ok(())
+    }
+
+    /// Perform a guest-requested warm reset (0xCF9) if one is pending. Called at the top of run()
+    /// so we hold `&mut self.vcpu` with no borrow conflict.
+    fn maybe_warm_reset(&mut self) {
+        if std::env::var_os("EASY_HYPERVISOR_NO_WARM_RESET").is_some()
+            || !crate::control::take_reset()
+        {
+            return;
+        }
+        match self.reset_to_vector() {
+            Ok(()) => tracing::info!("system reset: vCPU -> firmware reset vector (0xFFFFFFF0)"),
+            Err(e) => tracing::warn!(err = %e, "warm reset failed"),
+        }
+        // Signal the BSP loop that a guest reset occurred, so it resets the device model too.
+        crate::control::DEVICE_RESET_PENDING
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Vcpu for KvmVcpu {
     fn run(&mut self) -> Result<crate::hv::Exit<'_>, HvError> {
+        self.maybe_warm_reset();
         match self.vcpu.run() {
             Ok(ex) => Ok(from_kvm(ex)),
             Err(e) if e.errno() == libc::EINTR => Err(HvError::Interrupted),
@@ -174,6 +239,7 @@ impl Vcpu for KvmVcpu {
 
     fn run_owned(&mut self) -> Result<crate::hv::OwnedExit, HvError> {
         use crate::hv::OwnedExit;
+        self.maybe_warm_reset();
         // Run, copy the exit out (data borrowed from kvm_run's mmap), release the borrow, return owned.
         let owned = match self.vcpu.run() {
             Ok(kvm_ioctls::VcpuExit::IoIn(port, data)) => {
@@ -241,6 +307,7 @@ impl Vcpu for KvmVcpu {
             rsp: r.rsp,
             cr3: sr.cr3,
             rflags: r.rflags,
+            cr2: sr.cr2,
         })
     }
 }

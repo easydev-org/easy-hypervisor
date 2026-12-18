@@ -95,6 +95,16 @@ pub(crate) fn token_to_keycode(tok: &str) -> Option<u16> {
 }
 
 pub(crate) fn type_text(ctl: &Arc<VmControl>, text: &str, _gap_ms: u64) {
+    // xHCI USB boot keyboard (Windows/macOS bind USB HID, not PS/2): push each char as a
+    // key-down + key-up HID event. No-op when the machine has no xHCI device.
+    for ch in text.chars() {
+        easy_hypervisor_vmm::input::inject_hid_event(
+            easy_hypervisor_vmm::input::HidEvent::Key { ch, down: true },
+        );
+        easy_hypervisor_vmm::input::inject_hid_event(
+            easy_hypervisor_vmm::input::HidEvent::Key { ch, down: false },
+        );
+    }
     let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
     for ch in text.chars() {
         // Uppercase letters need Shift held.
@@ -121,6 +131,21 @@ pub(crate) fn type_text(ctl: &Arc<VmControl>, text: &str, _gap_ms: u64) {
 
 pub(crate) fn click(ctl: &Arc<VmControl>, x: i64, y: i64, times: usize) {
     let (w, h) = fb_dims(ctl);
+    // xHCI absolute tablet: move to (x,y) scaled to 0..0x7fff, then press/release.
+    let (sw, sh) = (w.max(1) as i64, h.max(1) as i64);
+    let hx = ((x.clamp(0, sw) * 0x7fff) / sw) as u16;
+    let hy = ((y.clamp(0, sh) * 0x7fff) / sh) as u16;
+    for _ in 0..times {
+        easy_hypervisor_vmm::input::inject_hid_event(
+            easy_hypervisor_vmm::input::HidEvent::Pointer { x: hx, y: hy, buttons: 0 },
+        );
+        easy_hypervisor_vmm::input::inject_hid_event(
+            easy_hypervisor_vmm::input::HidEvent::Pointer { x: hx, y: hy, buttons: 1 },
+        );
+        easy_hypervisor_vmm::input::inject_hid_event(
+            easy_hypervisor_vmm::input::HidEvent::Pointer { x: hx, y: hy, buttons: 0 },
+        );
+    }
     let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
     let ax = scale(x, w);
     let ay = scale(y, h);
@@ -138,6 +163,14 @@ pub(crate) fn click(ctl: &Arc<VmControl>, x: i64, y: i64, times: usize) {
 
 pub(crate) fn move_to(ctl: &Arc<VmControl>, x: i64, y: i64) {
     let (w, h) = fb_dims(ctl);
+    let (sw, sh) = (w.max(1) as i64, h.max(1) as i64);
+    easy_hypervisor_vmm::input::inject_hid_event(
+        easy_hypervisor_vmm::input::HidEvent::Pointer {
+            x: ((x.clamp(0, sw) * 0x7fff) / sw) as u16,
+            y: ((y.clamp(0, sh) * 0x7fff) / sh) as u16,
+            buttons: 0,
+        },
+    );
     let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
     q.push_back(InputEvent::abs(0x00, scale(x, w)));
     q.push_back(InputEvent::abs(0x01, scale(y, h)));
