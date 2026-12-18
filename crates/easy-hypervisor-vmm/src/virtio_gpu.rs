@@ -113,6 +113,11 @@ struct Resource2D {
     /// Host-side contiguous copy of the resource's pixels (BGRA), filled by TRANSFER_TO_HOST_2D.
     pixels: Vec<u8>,
     stride: u32,
+    /// Set once the guest has transferred content into this resource. SET_SCANOUT on a brand-new
+    /// resource must NOT publish its (zeroed) pixels: Android's compositor maps a fresh scanout
+    /// resource BEFORE its first TRANSFER/FLUSH, and publishing zeros there wiped the live lockscreen
+    /// to black (measured: 1.09M px lockscreen -> 0 px two scans later, and the GPU went quiet).
+    has_transfer: bool,
 }
 
 /// A shared virtio-gpu framebuffer snapshot (BGRA, w*h*4). The GPU core writes it when a scanout is
@@ -351,6 +356,7 @@ impl GpuCore {
                             backing: Vec::new(),
                             pixels: vec![0u8; size],
                             stride,
+                            has_transfer: false,
                         },
                     );
                     RESP_OK_NODATA
@@ -400,6 +406,7 @@ impl GpuCore {
                         if let Some((px, w, h)) = self
                             .resources
                             .get(&rid)
+                            .filter(|r| r.has_transfer)
                             .map(|r| (r.pixels.clone(), r.width, r.height))
                         {
                             self.fb_w = w;
@@ -419,6 +426,7 @@ impl GpuCore {
                     let rid = virtio_ring::le_u32(&cmd, 48).unwrap_or(0);
                     if let Some(r) = self.resources.get_mut(&rid) {
                         copy_backing_to_pixels(mem, r);
+                        r.has_transfer = true;
                         RESP_OK_NODATA
                     } else {
                         RESP_ERR_INVALID_RESOURCE_ID
@@ -776,6 +784,28 @@ mod tests {
             u32::from_le_bytes(r[24 + 12..24 + 16].try_into().unwrap()),
             DEFAULT_H
         );
+    }
+
+    #[test]
+    fn set_scanout_before_transfer_does_not_publish_zero_pixels() {
+        // Android maps a fresh scanout resource BEFORE transferring pixels; publishing its zeroed
+        // buffer there wiped the live lockscreen to black. A SET_SCANOUT for a resource that has
+        // never been transferred must leave the existing framebuffer untouched.
+        let mut d = dev();
+        let m = mem();
+        let mut c = hdr(CMD_RESOURCE_CREATE_2D);
+        c.extend_from_slice(&2u32.to_le_bytes());
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&4u32.to_le_bytes());
+        c.extend_from_slice(&4u32.to_le_bytes());
+        let _ = run_cmd(&mut d, &m, &c);
+        let mut s = hdr(CMD_SET_SCANOUT);
+        s.extend_from_slice(&[0u8; 16]);
+        s.extend_from_slice(&0u32.to_le_bytes());
+        s.extend_from_slice(&2u32.to_le_bytes());
+        let _ = run_cmd(&mut d, &m, &s);
+        let (_, w, h) = d.core.snapshot();
+        assert_eq!((w, h), (DEFAULT_W, DEFAULT_H), "untouched framebuffer dimensions");
     }
 
     #[test]

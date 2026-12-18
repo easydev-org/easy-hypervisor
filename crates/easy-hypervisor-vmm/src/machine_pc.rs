@@ -396,7 +396,15 @@ impl MicroVm {
             if config.ahci { pci_irqs.push((4, 0, PCI_AHCI_GSI)); } else { pci_irqs.push((2, 0, PCI_BLK_GSI)); }
         }
         if config.disks.get(1).is_some() { pci_irqs.push((4, 0, PCI_NVME_GSI)); }
-        if config.display.is_some() { pci_irqs.push((2, 0, PCI_GPU_GSI)); }
+        if config.display.is_some() {
+            // The GPU slot depends on the display device: the Bochs-VBE stdvga (EASY_HYPERVISOR_VGA)
+            // is added at dev 2, while virtio-gpu is added at dev 1. The _PRT entry must name the
+            // slot the device is ACTUALLY registered at, or the guest kernel logs "can't derive
+            // routing for PCI INT A / no GSI" and the virtio-gpu driver (BlissOS/Android) never
+            // gets its completion interrupt, leaving the DRM framebuffer black (0 px).
+            let gpu_dev = if std::env::var_os("EASY_HYPERVISOR_VGA").is_some() { 2 } else { 1 };
+            pci_irqs.push((gpu_dev, 0, PCI_GPU_GSI));
+        }
         if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() { pci_irqs.push((net_dev, 0, PCI_NET_GSI)); }
         if config.cloud_seed.is_some() { pci_irqs.push((6, 0, PCI_SEED_GSI)); }
         let lacpi = acpi::build_loader(

@@ -160,7 +160,18 @@ impl PciDeviceInfo for VirtioPciGpu {
         0x1100
     }
     fn class(&self) -> (u8, u8, u8) {
-        (0x03, 0x80, 0x00)
+        // Default is qemu virtio-gpu-pci's 0x0380 ("display, other"): EDK2 Virtio10Dxe refuses a
+        // 0x1050 device that IS_PCI_VGA, so the UEFI GOP (Windows/macOS) needs 0x0380.
+        // EASY_HYPERVISOR_GPU_CLASS_VGA advertises the VGA-compatible class 0x0300 instead, like
+        // qemu's virtio-vga. MEASURED with BlissOS 16.9.7 (Android 13, q35+OVMF): with 0x0380 the
+        // Android-x86 kernel enumerates 00:01.0 [1af4:1050] but never binds a virtio-gpu driver
+        // (black screen, no GPU commands); with 0x0300 it binds the DRM driver and renders the
+        // lockscreen (1.1M px).
+        if std::env::var_os("EASY_HYPERVISOR_GPU_CLASS_VGA").is_some() {
+            (0x03, 0x00, 0x00)
+        } else {
+            (0x03, 0x80, 0x00)
+        }
     } // display, other
     fn bars(&self) -> Vec<Bar> {
         // BAR0 = modern virtio windows; BAR1 = dedicated MSI-X table+PBA (mirrors virtio-blk).
