@@ -29,7 +29,7 @@
 #     --nat              set up iptables MASQUERADE for outbound (default: no; needs a real uplink)
 #     --dry-run          print the commands without running them
 #
-# After it succeeds it prints a TOML [net]/[share] block to paste into the guest config.
+# After it succeeds it prints a TOML [network]/[share] block to paste into the guest config.
 set -eu
 
 die() { echo "net-up: $*" >&2; exit 1; }
@@ -170,7 +170,8 @@ cat <<EOF
 
 == OK. Paste this into the guest config:
 
-[net]
+[network]
+device = "virtio-net"
 tap = "${TAP}"
 up = true
 # mac: leave empty to derive a unique one from the tap name (recommended in density mode B)

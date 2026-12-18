@@ -344,7 +344,7 @@ input.reset
 > 但 systemd 的**每个操作仍固定卡 ~30.7 秒**才推进（未到 login），这是与设备访问独立的**跨核同步/超时**
 > 缺陷，尚未修复。下面各节是历史调查记录（自相矛盾处按其时间先后自洽），最权威的是文末「最新进展」。
 
-microvm 单 vCPU 可完整启动到 systemd/登录。多 vCPU(`EASY_HYPERVISOR_SMP=1`)已能创建 AP 并经 INIT/SIPI
+microvm 单 vCPU 可完整启动到 systemd/登录。多 vCPU（config `vcpus > 1` 自动 `smp = true`）已能创建 AP 并经 INIT/SIPI
 拉起(客机 `smp: Brought up N CPUs`)，但随后 **BSP 在 `kernel_init_freeable`(约 `clk: Disabling unused
 clocks` 后)park 在 KVM_RUN**，只有 1 次 blk notify，BSP 心跳冻结，未到达用户态。
 
@@ -357,7 +357,7 @@ clocks` 后)park 在 KVM_RUN**，只有 1 次 blk notify，BSP 心跳冻结，�
 
 **结论**:本 pod 的嵌套 KVM 无法经"内核 IOAPIC/LAPIC"路径把 microvm 启动推过 `clk`(**qemu 同样如此**,
 与 CPU 数无关)。我们的用户态 MSI 让 1-vCPU 可用;但 >1-vCPU 需要每 vCPU 的 LAPIC timer/IPI 广播,在本环境
-内存取不到,故 SMP 仍为实验性(`EASY_HYPERVISOR_SMP=1`),默认单 vCPU 可用。这不是可在此环境内修复的 VMM 缺陷,
+内存取不到,故 SMP 仍为实验性（早期用 env，现在由 config `vcpus > 1` 推导 `smp = true`），默认单 vCPU 可用。这不是可在此环境内修复的 VMM 缺陷,
 而是宿主/嵌套虚拟化的中断投递限制;要在裸机 KVM 上验证 SMP 才更有意义。
 
 ### 更正 (2026-12, 后续验证)
@@ -366,8 +366,8 @@ clocks` 后)park 在 KVM_RUN**，只有 1 次 blk notify，BSP 心跳冻结，�
 `easyvm-arch login: vmuser (automatic login)`**(638 行、134 行 systemd)。所以多 vCPU 的卡死**是
 in-kernel-irqchip 的问题,split-irqchip 才是正确路径**。
 
-已实现 `EASY_HYPERVISOR_SPLIT=1`(启用 `KVM_CAP_SPLIT_IRQCHIP`,替代 `KVM_CREATE_IRQCHIP`;跳过会 ENOENT 的
-IRQCHIP GSI 路由与 create_pit2)。实测 `EASY_HYPERVISOR_SMP=1 EASY_HYPERVISOR_SPLIT=1` 的 2-vCPU 已能**越过 `clk`,
+已实现 config `irqchip = "split"`（启用 `KVM_CAP_SPLIT_IRQCHIP`,替代 `KVM_CREATE_IRQCHIP`;跳过会 ENOENT 的
+IRQCHIP GSI 路由与 create_pit2)。实测 `vcpus = 2` + `irqchip = "split"` 的 2-vCPU 已能**越过 `clk`,
 挂载 root、`Pivoted into new rootfs`、启动 systemd**(2 核活跃),目前停在 systemd 首个服务的 exec
 (split 模式下还缺用户态 PIC/IOAPIC0——GSI 0-23 的 legacy 中断)。下一步:实现用户态 IOAPIC0(复用
 `ioapic.rs`)接管 GSI 0-23 + 用户态 PIT tick,即可推进到登录。
@@ -841,7 +841,7 @@ sysinit 阻塞。改成 IRQ4 后三 OS 的串口 getty 全部正常,block 全解
 
 ### virtio-input(mmio)键鼠 + VNC 输入转发(已完成,端到端验证通过)
 microvm 支持键鼠没有架构障碍:virtio-input 与 virtio-gpu 一样传输无关,走 virtio-mmio 即可(非 PC 专属)。
-环境变量 `EASY_HYPERVISOR_INPUT=1` + 有 display 时启用。
+config `[input] virtio_input = true` + 有 display 时启用。
 - 新模块 `virtio_input.rs`:标准 virtio-input 设备(MMIO transport, device_id 18),键盘 + tablet 两种;
   事件队列为只读事件队列(客机投空 buffer,设备仅在**有事件时**填充并 post used;空 buffer 保持 pending,
   用自管 `last_avail` 游标,不能用 drain 一次性消费)。
@@ -867,7 +867,7 @@ microvm 支持键鼠没有架构障碍:virtio-input 与 virtio-gpu 一样传输�
 **端到端验证(实测):**
 - 客机内核已加 `CONFIG_INPUT=y CONFIG_INPUT_EVDEV=y CONFIG_VIRTIO_INPUT=y`(见 sd-microvm `.github/kernel.py`),
   本地重编 7.3.7 `microvm-bzImage`。
-- `EASY_HYPERVISOR_INPUT=1` 启动 i3 桌面:`input: easy-hypervisor-keyboard as .../input0`、`easy-hypervisor-tablet as .../input1`,
+- `[input] virtio_input = true` 启动 i3 桌面:`input: easy-hypervisor-keyboard as .../input0`、`easy-hypervisor-tablet as .../input1`,
   **libinput/Xorg 零报错**;不带 INPUT 时无输入设备(无回归)。
 - VNC 发 `abc`+点击 → 客机 `/dev/input/event0` 收到 `EV_KEY 30/31/32` 按下+抬起,`event1` 收到
   `EV_ABS ABS_X=16399 ABS_Y=16404`、`BTN_LEFT` 按下+抬起。

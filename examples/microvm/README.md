@@ -32,7 +32,8 @@ NetBSD  -> NetBSD/amd64 (easyvm-netbsd) (console)    /   login:
   once the kernel runs with the in-kernel irqchip. Zero bytes with split is the tell.
 - **NetBSD console**: `console=com` (not `com0`), `root=ld0a`.
 - **Linux**: standard `console=ttyS0 root=/dev/vda rw`, acpi=true, in-kernel irqchip.
-- Disk `overlay = false` avoids a 128 GiB overlay copy; boot read-only is fine for a smoke test.
+- Disk `overlay = false` avoids a 128 GiB overlay copy; boot read-only is fine for a smoke test. The
+BSD kernels run with `[acpi] tables = false` (the acpi=off MP-table layout); they set `mptable = true`.
 
 ## Reproduce
 

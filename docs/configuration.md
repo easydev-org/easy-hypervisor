@@ -1,0 +1,293 @@
+# Machine configuration (TOML)
+
+Every VM is described by one TOML file (`ehyp run --config file.toml`, `ehyp serve --config file.toml`,
+`ehyp supervise --config file.toml`, or the daemon `{"command":"launch","config":"..."}` field). There
+are **no legacy aliases**: unknown/old keys are rejected at parse time (`deny_unknown_fields`), so a
+stale config fails loudly instead of silently changing the machine.
+
+The same file the machine runs from can be round-tripped with `MachineConfig::to_toml()` (used by the
+multi-VM `supervise` leader to hand a per-VM config to its child).
+
+## From simplest to most complex
+
+### 1. Minimal — UEFI disk boot
+
+```toml
+machine = "pc"
+disk = "/disks/foo.raw"
+work_dir = "/tmp/ehyp/foo"
+```
+
+Defaults filled in for you: OVMF (`/usr/share/OVMF/OVMF_CODE_4M.fd` + `OVMF_VARS_4M.fd`), 1536 MiB
+RAM, 1 vCPU, `cpu = "skylake-client-v4"`, PCI bus on, in-kernel irqchip, ACPI tables, virtio-blk
+(modern, `0x1042`), virtio-net (loopback DHCP/ARP), no display device, `serial_log =
+<work_dir>/serial.log`, `disk` overlay = true.
+
+### 2. BIOS + graphics
+
+```toml
+machine = "pc"
+firmware = "bios"
+memory_mib = 2048
+disk = "/disks/foo.img"
+work_dir = "/tmp/ehyp/foo"
+
+[storage]
+controller = "ahci"
+
+[display]
+device = "stdvga"
+vnc = "127.0.0.1:5900"
+```
+
+### 3. ACPI quirks + timer tick
+
+```toml
+machine = "pc"
+firmware = "bios"
+memory_mib = 2048
+timer_tick_us = 1000
+disk = "/disks/hurd.img"
+work_dir = "/tmp/ehyp/hurd"
+
+[acpi]
+layout = "hurd"            # default | qemu-q35 | hurd | sculpt
+
+[storage]
+controller = "ahci"
+
+[display]
+device = "stdvga"
+```
+
+### 4. Full reference (all fields)
+
+```toml
+# ---- machine ----
+machine = "pc"                   # "pc" | "microvm"
+chipset = "q35"                  # "q35" (default) | "i440fx" (Haiku and legacy-BIOS guests)
+memory_mib = 2048
+vcpus = 1                        # >1 implies smp = true
+cpu = "skylake-client-v4"        # skylake-client-v4 | x86-64-v3 | epyc-rome-v3 | host
+irqchip = "kernel"               # pc default "kernel"; microvm default "split"
+mptable = true
+pit = true
+legacy_pci_config = false        # answer CF8 read-back (BlissOS/Android-x86)
+smp = false                      # inferred true when vcpus > 1
+balloon = false                  # virtio-balloon (microvm, virtio-mmio)
+tpm = false                      # TPM 2.0 TIS MMIO backed by <work_dir>/swtpm.sock
+hotplug = false                  # reserve virtio-mmio hotplug slot (microvm)
+timer_tick_us = 0                # host timer kick period (0 = off; split defaults to 1000)
+work_dir = "/tmp/ehyp/foo"
+serial_log = "/tmp/ehyp/foo/serial.log"   # default <work_dir>/serial.log
+serial_in = ""                   # optional COM1 input fifo/file
+
+# ---- firmware ----
+firmware = "bios"                # shorthand: "bios" | "ovmf" (pc default is OVMF)
+# or the full table:
+# [firmware]
+# kind = "bios"                  # "bios" | absent/"uefi"
+# code = "/usr/share/seabios/bios.bin"
+# vars = "/usr/share/OVMF/OVMF_VARS_4M.fd"
+# debug_level = 0                # SeaBIOS etc/debuglevel (0 = off)
+# smbios_qemu = false            # qemu SMBIOS type-1/2 identity
+
+# ---- storage ----
+disk = "/disks/foo.raw"          # primary disk shorthand (overlay = true)
+cdroms = []                      # at most one; requires [storage] controller = "ahci"
+# [[disks]]                      # extra disks (after `disk` if both are set)
+# path = "/disks/second.raw"
+# overlay = true
+
+[storage]
+controller = "virtio-blk"        # virtio-blk | virtio-blk-legacy | ahci | nvme
+second_disk = "nvme"             # nvme | virtio-blk | virtio-blk-legacy (slot 5)
+
+# ---- display ----
+[display]
+device = "virtio-gpu"            # virtio-gpu | stdvga | none
+vnc = "127.0.0.1:5900"           # omit for headless / screen.png only
+width = 1024
+height = 768
+vga_compat = false               # virtio-gpu class 0x0300 (BlissOS)
+vgabios = "/usr/share/seabios/vgabios-stdvga.bin"   # optional stdvga ROM override
+
+# ---- network ----
+[network]
+device = "virtio-net"            # virtio-net | e1000 | e1000e | none
+slot = 3
+mac = ""                         # empty = derived from tap name
+tap = ""                         # real host TAP interface (empty = loopback)
+up = false                       # attach the real TAP when tap is set
+
+# ---- input / platform devices ----
+[input]
+xhci = false                     # qemu-xhci + HID keyboard/tablet (Windows/macOS)
+virtio_input = false             # virtio-input over virtio-mmio
+applesmc = false                 # AppleSMC at I/O 0x300 (macOS)
+
+# ---- ACPI ----
+[acpi]
+tables = true                    # false = acpi=off layout (MP table, virtio GSI 5..)
+layout = "default"               # default | qemu-q35 | hurd | sculpt
+# per-field overrides (layout presets set these; rarely set by hand)
+eisa_hid = false
+v1_rsdp = false
+madt_xapic = false
+madt_both = false
+madt_qemu = false
+fseg_rsdp = false
+bios_rsdp_loader = false
+reserved_page = false
+top_reserved = false
+e820_qemu = false
+
+# ---- debug ----
+[debug]
+gdb = ""                         # e.g. "127.0.0.1:1234" (needs debug-gdbstub feature)
+
+# ---- optional services ----
+[share]
+listen = "172.30.1.1:8080"
+dir = "/root/shared"
+
+[metrics]
+listen = "127.0.0.1:9100"
+# metrics_interval_secs = 10
+# cloud_seed = "/path/to/nocloud"
+```
+
+### Microvm direct-kernel boot
+
+```toml
+machine = "microvm"
+memory_mib = 1024
+kernel = "/disks/microvm-bzImage"
+cmdline = "console=ttyS0 root=/dev/vda rw"
+disk = "/disks/rootfs.raw"
+work_dir = "/tmp/ehyp/microvm"
+[storage]
+controller = "virtio-blk"
+[acpi]
+tables = true            # false for the BSD acpi=off MP-table layout
+```
+
+`microvm` defaults to `irqchip = "split"` (qemu `-M microvm` parity); `pc` defaults to `"kernel"`.
+
+## CPU models
+
+`cpu` selects one of four closed models. Feature bits are always AND'd with what the running KVM
+supports, so a model can never advertise a feature the host cannot emulate.
+
+| value | identity | notes |
+|---|---|---|
+| `skylake-client-v4` (default) | `GenuineIntel`, family 6 model 0x5e stepping 3, xlevel `0x80000008` | established default; XSAVES, no TSX |
+| `x86-64-v3` | `GenuineIntel`, family 6 model 0x3c stepping 1, xlevel `0x80000008` | Haswell-class x86-64-v3 psABI baseline; no TSX/AVX-512 |
+| `epyc-rome-v3` | `AuthenticAMD`, family 0x17 model 0x31 stepping 0, xlevel `0x8000001e` | AMD extended leaves + brand string |
+| `host` | KVM's supported CPUID passed through | qemu `-cpu host` equivalent |
+
+## ACPI layout presets
+
+Each preset bundles the switches a guest needed (all also available as individual booleans):
+
+| layout | flags | guest |
+|---|---|---|
+| `default` | none | most guests |
+| `qemu-q35` | `madt_qemu` + `madt_xapic` + `eisa_hid` | qemu-q35 MADT shape (Sculpt/Genode) |
+| `hurd` | `fseg_rsdp` + `v1_rsdp` + `madt_xapic` | GNU/Hurd (FSEG RSDP, ACPI 1.0 RSDP, xAPIC MADT) |
+| `sculpt` | `bios_rsdp_loader` + `reserved_page` + `madt_qemu` | Sculpt/Genode BIOS boot |
+
+## Old environment switches → config
+
+| old env / field | new config |
+|---|---|
+| `EASY_HYPERVISOR_VGA=1` | `[display] device = "stdvga"` (default `virtio-gpu`) |
+| `EASY_HYPERVISOR_GPU_CLASS_VGA=1` | `[display] vga_compat = true` |
+| `EASY_HYPERVISOR_NIC=e1000/e1000e`, `NO_NIC` | `[network] device = "e1000" / "e1000e" / "none"` |
+| `EASY_HYPERVISOR_NIC_DEV` | `[network] slot` |
+| `EASY_HYPERVISOR_NIC_MAC` | `[network] mac` |
+| `EASY_HYPERVISOR_DISK0_NVME` | `[storage] controller = "nvme"` |
+| `EASY_HYPERVISOR_BLK_LEGACY` / `BLK_TRANSITIONAL` | `[storage] controller = "virtio-blk-legacy"` |
+| `EASY_HYPERVISOR_DISK2_VIRTIO` | `[storage] second_disk = "virtio-blk"` |
+| `EASY_HYPERVISOR_TIMER_TICK=1000` | `timer_tick_us = 1000` |
+| `EASY_HYPERVISOR_SEABIOS_FSEG_RSDP` + `ACPI_V1_RSDP` + `MADT_XAPIC` | `[acpi] layout = "hurd"` |
+| `EHYP_BIOS_RSDP_LOADER` + `EHYP_ACPI_RESERVED_PAGE` + `EHYP_MADT_QEMU` | `[acpi] layout = "sculpt"` |
+| `EASY_HYPERVISOR_XHCI` | `[input] xhci = true` |
+| `EASY_HYPERVISOR_APPLESMC` | `[input] applesmc = true` |
+| `EASY_HYPERVISOR_INPUT` / old `input = true` | `[input] virtio_input = true` |
+| `EASY_HYPERVISOR_HOST_CPU` | `cpu = "host"` |
+| `EASY_HYPERVISOR_SMBIOS_QEMU` | `[firmware] smbios_qemu = true` |
+| `EASY_HYPERVISOR_SEABIOS_DEBUG` | `[firmware] debug_level = N` |
+| `EASY_HYPERVISOR_VGABIOS` | `[display] vgabios = "..."` |
+| `EASY_HYPERVISOR_GDB` | `[debug] gdb = "addr:port"` |
+| old `[net]` table | `[network]` |
+| old `firmware.kind = "bios"` table | `firmware = "bios"` shorthand or `[firmware]` table |
+| old `acpi = false` | `[acpi] tables = false` |
+| old `ahci = true` / `nvme = true` | `[storage] controller = "ahci"` / `"nvme"` |
+| old `[[disks]] path/overlay` | `disk = "..."` shorthand or `[[disks]]` |
+
+## Example: 10 OS regression configs
+
+`/tmp/osboot/new/*.toml` on the development pod:
+
+```toml
+# redox.toml
+machine = "pc"
+firmware = "bios"
+memory_mib = 2048
+vcpus = 1
+disk = "/tmp/osboot/redox.img"
+work_dir = "/tmp/osboot/final/w-redox"
+serial_log = "/tmp/osboot/final/ser-redox.log"
+[storage]
+controller = "ahci"
+[display]
+device = "virtio-gpu"
+vnc = "127.0.0.1:5901"
+width = 1024
+height = 768
+```
+
+```toml
+# hurd.toml
+machine = "pc"
+firmware = "bios"
+memory_mib = 2048
+vcpus = 1
+timer_tick_us = 1000
+disk = "/disks/fileos/debian-hurd-amd64-20260314.img"
+work_dir = "/tmp/osboot/final/w-hurd"
+serial_log = "/tmp/osboot/final/ser-hurd.log"
+[acpi]
+layout = "hurd"
+[storage]
+controller = "ahci"
+[display]
+device = "stdvga"
+vnc = "127.0.0.1:5904"
+width = 1024
+height = 768
+```
+
+```toml
+# bliss.toml (UEFI + virtio-gpu VGA-compat class)
+machine = "pc"
+firmware = "ovmf"
+memory_mib = 3072
+vcpus = 2
+legacy_pci_config = true
+disk = "/disks/work/bl.raw"
+work_dir = "/disks/work/w-bliss-final"
+serial_log = "/tmp/bliss-final-serial.log"
+[display]
+device = "virtio-gpu"
+vga_compat = true
+vnc = "127.0.0.1:22963"
+width = 1920
+height = 1080
+```
+
+The remaining six (9front, Haiku, Kolibri, Toaru, Sculpt, AROS, ReactOS) follow the same shape:
+`firmware = "bios"`, `[storage] controller = "ahci"`, `[display] device = "stdvga"`, with
+`chipset = "i440fx"` for Haiku, `[acpi] layout = "sculpt"` for Sculpt, `cdroms = [...]` for
+Kolibri/AROS/ReactOS, and `timer_tick_us = 1000` where the guest needs the periodic timer kick.

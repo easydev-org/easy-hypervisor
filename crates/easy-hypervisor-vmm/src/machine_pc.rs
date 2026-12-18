@@ -339,23 +339,25 @@ impl MicroVm {
         // NVMe driver). If EASY_HYPERVISOR_DISK2_VIRTIO is set, fall back to virtio-blk (other multi-disk guests).
         match layout.second_disk {
             crate::q35_plan::SecondDisk::None => {}
-            crate::q35_plan::SecondDisk::Virtio => {
+            crate::q35_plan::SecondDisk::Virtio | crate::q35_plan::SecondDisk::VirtioLegacy => {
+                let legacy = matches!(layout.second_disk, crate::q35_plan::SecondDisk::VirtioLegacy);
                 #[cfg(feature = "dev-virtio-blk")]
                 {
                     let d = &all_disks[1];
                     let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
                         .map_err(|e| VmmError::Load(format!("open 2nd disk {}: {e}", d.path)))?;
-                    let p = layout.plan.require("virtio-blk2")?;
+                    let p = layout.plan.require(if legacy { "virtio-blk-legacy2" } else { "virtio-blk2" })?;
                     br.add(
                         p.bus,
                         p.dev,
                         p.func,
-                        crate::make_virtio_blk(ifile, PCI_NVME_GSI, false)
+                        crate::make_virtio_blk(ifile, PCI_NVME_GSI, legacy)
                             .map_err(|e| VmmError::Load(format!("virtio-pci-blk-2: {e}")))?,
                     );
                 }
                 #[cfg(not(feature = "dev-virtio-blk"))]
                 {
+                    let _ = legacy;
                     return Err(crate::device_support::missing("dev-virtio-blk", "a second virtio-blk disk"));
                 }
             }

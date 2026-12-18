@@ -278,11 +278,27 @@ pub enum StorageController {
     Nvme,
 }
 
+/// Which controller carries the second disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecondDiskKind {
+    /// NVMe on slot 5 (default; macOS has no virtio-blk driver).
+    #[default]
+    Nvme,
+    /// Virtio-blk (modern) on slot 5.
+    VirtioBlk,
+    /// Virtio-blk-legacy (transitional) on slot 5.
+    VirtioBlkLegacy,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     #[serde(default)]
     pub controller: StorageController,
+    /// Controller for the second `disks` entry (slot 5).
+    #[serde(default)]
+    pub second_disk: SecondDiskKind,
 }
 
 /// Display device kind.

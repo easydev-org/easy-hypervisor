@@ -45,6 +45,7 @@ pub enum SecondDisk {
     None,
     Nvme,
     Virtio,
+    VirtioLegacy,
 }
 
 /// The resolved device set for one pc machine.
@@ -157,9 +158,20 @@ impl Q35Layout {
         let second_disk = if kernel_boot {
             SecondDisk::None
         } else if disks.get(1).is_some() {
-            // The config has no second-disk transport knob yet; keep NVMe (the default).
-            plan.place_intx("nvme2", Placement::new(0, SLOT_NVME2, 0), crate::PCI_NVME_GSI)?;
-            SecondDisk::Nvme
+            match config.storage.second_disk {
+                easy_hypervisor_config::SecondDiskKind::Nvme => {
+                    plan.place_intx("nvme2", Placement::new(0, SLOT_NVME2, 0), crate::PCI_NVME_GSI)?;
+                    SecondDisk::Nvme
+                }
+                easy_hypervisor_config::SecondDiskKind::VirtioBlk => {
+                    plan.place_intx("virtio-blk2", Placement::new(0, SLOT_NVME2, 0), crate::PCI_NVME_GSI)?;
+                    SecondDisk::Virtio
+                }
+                easy_hypervisor_config::SecondDiskKind::VirtioBlkLegacy => {
+                    plan.place_intx("virtio-blk-legacy2", Placement::new(0, SLOT_NVME2, 0), crate::PCI_NVME_GSI)?;
+                    SecondDisk::VirtioLegacy
+                }
+            }
         } else {
             SecondDisk::None
         };
@@ -266,7 +278,7 @@ mod tests {
             disk: None,
             disks,
             cdroms: Vec::new(),
-            storage: StorageConfig { controller },
+            storage: StorageConfig { controller, second_disk: Default::default() },
             display: display.map(|device| Display {
                 device,
                 vnc: Some("127.0.0.1:5900".into()),

@@ -24,37 +24,37 @@ published `microvm-bzImage` + Debian rootfs. See `docs/architecture.md` § "SMP 
 
 ## Machine configuration
 
-The machine shape is described entirely in the TOML config — there are no `EASY_HYPERVISOR_*` environment
-variables. See `examples/net-tap.toml` for a complete file. The knobs:
+Every VM is described by one typed TOML file — there are no `EASY_HYPERVISOR_*` environment switches
+and no legacy field aliases (unknown keys are rejected at parse time). The full reference, from the
+minimal two-line config to every field, is in [`docs/configuration.md`](docs/configuration.md).
+
+```toml
+machine = "pc"
+disk = "/disks/foo.raw"
+work_dir = "/tmp/ehyp/foo"
+```
+
+Defaults: OVMF firmware, 1536 MiB RAM, 1 vCPU, `cpu = "skylake-client-v4"`, PCI bus, in-kernel
+irqchip, ACPI tables, modern virtio-blk, virtio-net, no display, `serial_log = <work_dir>/serial.log`.
 
 | key | default | meaning |
 |---|---|---|
-| `acpi` | `true` | build ACPI (RSDP/XSDT/FADT/MADT/DSDT); `false` = acpi=off MP-table layout for BSD kernels |
-| `mptable` | `true` | also emit a legacy Intel MP table |
-| `pit` | `true` | in-kernel 8254 PIT (TSC calibration on the in-kernel irqchip) |
-| `irqchip` | `"kernel"` | `"kernel"` (in-kernel PIC/IOAPIC/PIT) or `"split"` (userspace PIC/IOAPIC, qemu microvm default) |
-| `smp` | `false` | bring up secondary vCPUs (APIC INIT/SIPI) |
-| `pci` | `false` | PCIe host bridge (ECAM/MCFG) |
-| `nvme` / `ahci` | `false` | NVMe / SATA controllers (imply `pci = true`) |
-| `input` | `false` | virtio-input keyboard+tablet over virtio-mmio (guest needs `CONFIG_VIRTIO_INPUT`) |
+| `chipset` | `"q35"` | `"q35"` or `"i440fx"` (opt-in for legacy-BIOS guests such as Haiku) |
+| `cpu` | `"skylake-client-v4"` | `skylake-client-v4`, `x86-64-v3`, `epyc-rome-v3`, or `host` |
+| `firmware` | `"ovmf"` | shorthand `"bios"`/`"ovmf"`, or a `[firmware]` table with `code`/`vars` |
+| `irqchip` | pc `"kernel"`, microvm `"split"` | `"kernel"` (in-kernel PIC/IOAPIC/PIT) or `"split"` |
+| `disk` / `[[disks]]` | — | primary disk shorthand, or a list of disks with `path`/`overlay` |
+| `[storage] controller` | `"virtio-blk"` | `virtio-blk`, `virtio-blk-legacy`, `ahci`, or `nvme` |
+| `[storage] second_disk` | `"nvme"` | controller for the second disk (slot 5) |
+| `[display] device` | `"virtio-gpu"` | `virtio-gpu`, `stdvga`, or `none`; `vga_compat` for the 0x0300 class |
+| `[network] device` | `"virtio-net"` | `virtio-net`, `e1000`, `e1000e`, or `none`; `tap`/`up`/`mac`/`slot` |
+| `[input]` | all off | `xhci` (USB HID keyboard/tablet), `virtio_input`, `applesmc` |
+| `[acpi]` | `tables = true`, `layout = "default"` | `layout` = `default`, `qemu-q35`, `hurd`, `sculpt` |
+| `[debug] gdb` | off | GDB RSP listen address |
 
-`[net]` / `[share]` / `[display]` describe the TAP, host HTTP share and VNC; see `docs/network.md`.
-
-Measured boot depth (this checkout):
-
-| Guest | Kernel format | Reaches |
-|---|---|---|
-| Linux | bzImage | `Run /sbin/init`, systemd to multi-user, `serial-getty@ttyS0`, virtio-blk `vda` |
-| NetBSD 11 (MICROVM) | ELF/PVH | `mainbus0: Intel MP Specification`, `ioapic0`, `virtio0 at pv0`, `root on ld0a` |
-| FreeBSD 15 (FIRECRACKER) | ELF/PVH | `FreeBSD 15.1-RELEASE`, `kvmclock`+`TSC` timecounters, `virtio_mmio0`/`vtblk0`, mounts root, reaches **`login:`** |
-
-FreeBSD boots fully to the `login:` prompt on a UFS1 root filesystem built with
-`scripts/build-freebsd-ufs1-rootfs.sh` (Debian `makefs -o version=1`, the CI path): it mounts
-`/dev/vtbd0`, runs `/etc/rc`, and presents `FreeBSD/amd64 (easy-hypervisor-fbsd) (ttyu0) login:`. An earlier
-hand-made UFS2 test image failed only because its superblock sat at `fs_sblockloc 0x2000` instead of
-`SBLOCK_UFS2 0x10000` — a disk artifact, not a VMM issue.
-
-The desktop layer (virtio-gpu + VNC + input) and the `q35`/UEFI path (Windows/macOS) are next.
+`microvm` direct-kernel boot uses `kernel` / `initrd` / `cmdline` instead of `firmware`; see
+`examples/microvm/`. `[share]` / `[metrics]` describe the host HTTP share and metrics endpoint; see
+`docs/network.md`.
 
 ## It is one static binary (no apt package, no libc dependency)
 
@@ -72,7 +72,7 @@ What it *does* need is **kernel** interfaces, checked at runtime with a clear er
 | needs | when | error if missing |
 |---|---|---|
 | `/dev/kvm` | always (it is a KVM VMM) | "KVM is not available (/dev/kvm missing)" |
-| `/dev/net/tun` | `[net].up = true` (a real TAP) | names `/dev/net/tun` and the fix |
+| `/dev/net/tun` | `[network].up = true` (a real TAP) | names `/dev/net/tun` and the fix |
 | `CAP_NET_ADMIN` | the TAP / `scripts/net-up.sh` | names `CAP_NET_ADMIN` |
 
 You also supply the guest artifacts (a kernel `bzImage`, a root disk, and for the pc machine OVMF) —

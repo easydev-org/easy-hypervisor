@@ -62,15 +62,16 @@ run_guest() {
     echo "serial_log = \"$ser\""
     echo "kernel = \"$kernel\""
     echo "cmdline = \"$cmdline\""
-    echo "acpi = $acpi"
     echo 'mptable = true'
     echo 'pit = true'
     echo 'irqchip = "kernel"'
-    echo 'smp = false'
+    if [ "$acpi" = "false" ]; then
+      printf '\n[acpi]\ntables = false\n'
+    fi
     if [ -n "$disk" ]; then
       [ -f "$disk" ] || { echo "::error::missing disk $disk" >&2; return 1; }
       local md5b; md5b="$(md5sum "$disk" | cut -d' ' -f1)"
-      printf '\n[[disks]]\npath = "%s"\noverlay = true\n' "$disk"
+      printf 'disk = "%s"\n' "$disk"
     fi
   } > "$toml"
 

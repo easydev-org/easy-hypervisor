@@ -51,11 +51,9 @@ cat > "$WORK/run.toml" <<EOF
 machine = "microvm"
 memory_mib = 256
 vcpus = 1
-acpi = true
 mptable = true
 pit = true
 irqchip = "kernel"
-smp = false
 work_dir = "$WORK/work"
 serial_log = "$WORK/serial.log"
 kernel = "$KERNEL"

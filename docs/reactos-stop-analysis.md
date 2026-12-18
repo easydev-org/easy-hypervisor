@@ -71,7 +71,7 @@ These were all tested and ruled out; do not re-investigate them.
 | CMOS/RTC wrong | Status C = 0x00, Status D = 0x80, same as qemu |
 | LAPIC timer missing | qemu with the same image also has LVTT `0x00010000` masked |
 | South-bridge topology | pure PIIX3 vs q35 gives byte-identical FreeLoader output |
-| ACPI tables | `acpi = false` changes nothing |
+| ACPI tables | `[acpi] tables = false` changes nothing |
 | RAM size | 512 / 1024 / 2048 MiB all stop at the same place |
 | Page-table shape | full PD walk: 30 PDEs present, 0 large, 0 read-only |
 | hal.dll ASSERT | hal imports RtlAssert but has 0 call-through-IAT sites to it |

@@ -28,7 +28,7 @@ docker run --device /dev/net/tun --cap-add NET_ADMIN ...
 Then provision the host side and start the guest:
 
 ```sh
-# 1. host side: bridge + tap + dnsmasq. Prints the [net]/[share] block to paste.
+# 1. host side: bridge + tap + dnsmasq. Prints the [network]/[share] block to paste.
 scripts/net-up.sh 0 --share-dir /root/shared
 
 # 2. put the printed block into your machine toml, then:
@@ -65,11 +65,12 @@ config values, and the subnet is derived/overridable. Mode B is therefore a **de
 ## Config reference
 
 ```toml
-[net]
+[network]
+device = "virtio-net" # virtio-net | e1000 | e1000e | none
 tap = "ee0tap"        # host tap; MUST be unique per instance on a shared netns
 up = true             # attach the real TAP (false/absent = in-process loopback, no connectivity)
 mac = ""              # empty => derived uniquely from the tap name (recommended)
-bridge = "br-ee0"     # informational only (the deploy script names the bridge)
+slot = 3              # PCI slot (default 3)
 
 [share]
 listen = "172.30.1.1:8080"   # the bridge host IP; per-instance in mode B

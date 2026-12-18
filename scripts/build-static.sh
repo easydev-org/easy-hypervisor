@@ -8,7 +8,7 @@
 #
 # WHAT IT IS NOT: it is not dependency-free in the "no kernel features" sense. It needs:
 #   /dev/kvm        (KVM; hardware virtualization) — required to boot anything
-#   /dev/net/tun    (only if [net].up = true — a real TAP)
+#   /dev/net/tun    (only if [network].up = true — a real TAP)
 #   CAP_NET_ADMIN   (only for the TAP / the deploy scripts)
 # None of those are shared libraries; they are kernel interfaces checked at runtime with a clear error.
 #
