@@ -228,6 +228,9 @@ impl Q35Layout {
             plan.place_intx("seed-blk", Placement::new(0, SLOT_SEED, 0), crate::PCI_SEED_GSI)?;
         }
 
+        if !config.irq.allow_intx() {
+            plan.clear_intx();
+        }
         Ok(Q35Layout {
             plan,
             display,
@@ -290,6 +293,12 @@ mod tests {
             network: Some(Network::default()),
             input: InputConfig::default(),
             acpi: AcpiConfig::default(),
+            // Existing layout tests assert INTx _PRT rows, so they opt in explicitly; the default
+            // (MSI-X only) is asserted separately in `default_policy_exposes_no_intx_routes`.
+            irq: easy_hypervisor_config::IrqConfig {
+                allow_msi: false,
+                allow_intx_fallback: true,
+            },
             debug: DebugConfig::default(),
             share: None,
             metrics: None,
@@ -379,6 +388,24 @@ mod tests {
         let l = Q35Layout::resolve(&c, false, false).expect("layout");
         assert!(l.blk_legacy);
         assert_eq!(l.plan.require("virtio-blk-legacy").unwrap().dev, SLOT_BLK);
+    }
+
+    #[test]
+    fn default_policy_exposes_no_intx_routes() {
+        let mut c = cfg(vec![disk("/d.raw")], Some(DisplayDevice::VirtioGpu), StorageController::VirtioBlk);
+        c.irq = Default::default();
+        let l = Q35Layout::resolve(&c, false, false).expect("layout");
+        assert!(l.plan.prt().is_empty(), "MSI-X-only default must not advertise INTx _PRT rows");
+        assert!(l.plan.entries().iter().all(|e| e.gsi.is_none() && e.pin == 0));
+    }
+
+    #[test]
+    fn allow_intx_policy_restores_prt_routes() {
+        let mut c = cfg(vec![disk("/d.raw")], Some(DisplayDevice::VirtioGpu), StorageController::VirtioBlk);
+        c.irq = easy_hypervisor_config::IrqConfig { allow_msi: false, allow_intx_fallback: true };
+        let l = Q35Layout::resolve(&c, false, false).expect("layout");
+        let gpu = l.plan.require("virtio-gpu").expect("gpu");
+        assert!(l.plan.prt().iter().any(|(d, _, g)| *d == gpu.dev && *g == crate::PCI_GPU_GSI));
     }
 
     #[test]

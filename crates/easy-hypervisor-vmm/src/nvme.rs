@@ -126,6 +126,8 @@ pub struct Nvme {
     pending_msi: Option<(u64, u32)>,
     /// Outstanding Async Event Request (cqid, cid), held pending until a real async event.
     pending_aer: Option<(u16, u16)>,
+    /// Interrupt fallback policy (`[irq]`): MSI and INTx are exposed/driven only when enabled.
+    irq: crate::pci::IrqPolicy,
 }
 
 impl Nvme {
@@ -157,6 +159,7 @@ impl Nvme {
             msi_data: 0,
             pending_msi: None,
             pending_aer: None,
+            irq: crate::pci::IrqPolicy::default(),
         })
     }
 
@@ -175,6 +178,17 @@ impl Nvme {
 }
 
 impl PciDeviceInfo for Nvme {
+    fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
+        self.irq = policy;
+        if !self.irq.allow_msi {
+            self.msi_enabled = false;
+            self.msi_addr = 0;
+            self.pending_msi = None;
+        }
+        if !self.irq.allow_intx {
+            self.intx_asserted = false;
+        }
+    }
     fn vendor_id(&self) -> u16 {
         0x1b36
     } // Red Hat / QEMU (nvme uses 0x1b36:0x0010 typically)
@@ -193,6 +207,9 @@ impl PciDeviceInfo for Nvme {
         // A single MSI capability (PCI 3.0 6.8.1) at 0x40, 64-bit address capable:
         //   byte0 cap_id=0x05, byte1 next=0, byte2-3 message control, byte4-7 msg addr lo,
         //   byte8-11 msg addr hi (64-bit), byte12-13 msg data.
+        if !self.irq.allow_msi {
+            return None; // MSI fallback disabled: no MSI capability exposed
+        }
         let mut c = vec![0u8; 14];
         c[0] = 0x05; // PCI_CAP_ID_MSI
         c[1] = 0x00; // next cap
@@ -205,7 +222,7 @@ impl PciDeviceInfo for Nvme {
 
     fn config_read(&self, off: u8) -> Option<u8> {
         // MSI cap bytes at 0x40..0x4E (mirrors config_caps, but with live enable bit + addr/data).
-        if !(0x40..0x4E).contains(&off) {
+        if !self.irq.allow_msi || !(0x40..0x4E).contains(&off) {
             return None;
         }
         let mut c = vec![0u8; 14];
@@ -235,12 +252,20 @@ impl PciDeviceInfo for Nvme {
         c[12..14].copy_from_slice(&(self.msi_data as u16).to_le_bytes());
         c[(off - 0x40) as usize] = val;
         let nctrl = u16::from_le_bytes([c[2], c[3]]);
+        if !self.irq.allow_msi {
+            self.msi_enabled = false;
+            return;
+        }
         self.msi_enabled = nctrl & 0x0001 != 0;
         self.msi_addr = virtio_ring::le_u64(&c, 4).unwrap_or(0);
         self.msi_data = u16::from_le_bytes([c[12], c[13]]) as u32;
     }
 
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
+        if !self.irq.allow_msi {
+            self.pending_msi = None;
+            return None;
+        }
         self.pending_msi.take()
     }
 
@@ -248,12 +273,15 @@ impl PciDeviceInfo for Nvme {
     /// IONVMeController on some paths — still gets command-completion interrupts. Level line:
     /// asserted while `intx_asserted`, deasserted after the guest reads the interrupt status (INTMC).
     fn gsi(&self) -> Option<u32> {
-        Some(self.gsi)
+        if self.irq.allow_intx { Some(self.gsi) } else { None }
     }
     fn interrupt_pin(&self) -> u8 {
-        1
+        if self.irq.allow_intx { 1 } else { 0 }
     }
     fn irq_actions(&mut self) -> (bool, bool) {
+        if !self.irq.allow_intx {
+            return (false, false);
+        }
         if self.intx_asserted {
             (true, false)
         } else {
@@ -672,10 +700,10 @@ impl Nvme {
             self.cqs[cqi].phase ^= 1;
         }
         self.irq_pending = true;
-        if self.msi_enabled {
+        if self.msi_enabled && self.irq.allow_msi {
             self.pending_msi = Some((self.msi_addr, self.msi_data));
             if std::env::var_os("EASY_HYPERVISOR_NVMSI").is_some() { eprintln!("NVCOMP MSI addr={:#x} data={:#x}", self.msi_addr, self.msi_data); }
-        } else {
+        } else if self.irq.allow_intx {
             // No MSI: assert the level INTx line so a guest using the PCI interrupt (macOS NVMe) wakes.
             self.intx_asserted = true;
             if std::env::var_os("EASY_HYPERVISOR_NVMSI").is_some() { eprintln!("NVCOMP INTX qid={}", cqi); }

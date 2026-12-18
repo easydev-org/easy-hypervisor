@@ -10,7 +10,17 @@ use super::*;
 use crate::e1000::e1000_e as e;
 
 impl PciDeviceInfo for E1000 {
-
+    fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
+        self.irq = policy;
+        if !self.irq.allow_msi {
+            self.msi_enable = false;
+            self.msi_addr = 0;
+            self.pending_msi = None;
+        }
+        if !self.irq.allow_intx {
+            self.intx_asserted = false;
+        }
+    }
     fn vendor_id(&self) -> u16 {
         0x8086
     }
@@ -50,24 +60,25 @@ impl PciDeviceInfo for E1000 {
         vec![Bar::mem(0x20000), Bar::io(0x40)]
     }
     fn interrupt_pin(&self) -> u8 {
-        // e1000e delivers everything via MSI-X: NO INTx pin. e1000 uses INTA.
-        if self.e1000e {
+        // e1000e delivers everything via MSI-X: NO INTx pin. e1000 uses INTA only when opted in.
+        if self.e1000e || !self.irq.allow_intx {
             0
         } else {
             1
         }
     }
     fn gsi(&self) -> Option<u32> {
-        // e1000e is MSI-X-only -> no legacy GSI line. e1000 keeps an INTx GSI fallback.
-        if self.e1000e {
+        // e1000e is MSI-X-only -> no legacy GSI line. e1000 keeps an INTx GSI fallback only when
+        // the INTx fallback is explicitly enabled.
+        if self.e1000e || !self.irq.allow_intx {
             None
         } else {
             Some(self.gsi)
         }
     }
     fn irq_actions(&mut self) -> (bool, bool) {
-        if self.e1000e {
-            return (false, false); // MSI-X only; no level INTx line to drive.
+        if self.e1000e || !self.irq.allow_intx {
+            return (false, false);
         }
         // e1000: MSI if enabled, else level INTx with an assert/deassert edge.
         if self.msi_enable {
@@ -96,8 +107,11 @@ impl PciDeviceInfo for E1000 {
             } else {
                 Some(self.pending_msix.remove(0))
             }
-        } else {
+        } else if self.irq.allow_msi {
             self.pending_msi.take()
+        } else {
+            self.pending_msi = None;
+            None
         }
     }
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
@@ -128,20 +142,22 @@ impl PciDeviceInfo for E1000 {
             // PM + PCIe + MSI-X chain.
             return Some(e::caps(self.msix_enable, self.msix_fn_mask));
         }
-        // e1000: PM + MSI capability.
+        // e1000: PM + MSI capability (MSI only when the MSI fallback is explicitly enabled).
         let mut caps = Vec::new();
         let pm_at = 0x40u8;
         let mut pm = vec![0u8; 8];
         pm[0] = 0x01;
-        pm[1] = pm_at + 8;
+        pm[1] = if self.irq.allow_msi { pm_at + 8 } else { 0x00 };
         pm[2..4].copy_from_slice(&0x0003u16.to_le_bytes());
         pm[4..6].copy_from_slice(&0x0000u16.to_le_bytes());
         caps.extend_from_slice(&pm);
-        let mut msi = vec![0u8; 10];
-        msi[0] = 0x05;
-        msi[1] = 0x00;
-        msi[2..4].copy_from_slice(&0x0080u16.to_le_bytes());
-        caps.extend_from_slice(&msi);
+        if self.irq.allow_msi {
+            let mut msi = vec![0u8; 10];
+            msi[0] = 0x05;
+            msi[1] = 0x00;
+            msi[2..4].copy_from_slice(&0x0080u16.to_le_bytes());
+            caps.extend_from_slice(&msi);
+        }
         Some(caps)
     }
     fn config_read(&self, off: u8) -> Option<u8> {
@@ -162,7 +178,7 @@ impl PciDeviceInfo for E1000 {
             pm[2..4].copy_from_slice(&0x0003u16.to_le_bytes());
             return Some(pm[(off - pm_at) as usize]);
         }
-        if off >= pm_at + 8 && off < pm_at + 18 {
+        if self.irq.allow_msi && off >= pm_at + 8 && off < pm_at + 18 {
             let mut msi = [0u8; 10];
             msi[0] = 0x05;
             msi[1] = 0x00;
@@ -190,6 +206,9 @@ impl PciDeviceInfo for E1000 {
             return;
         }
         let msi_at = 0x40u8 + 8;
+        if !self.irq.allow_msi {
+            return;
+        }
         if off == msi_at + 2 {
             self.msi_enable = val & 0x01 != 0;
         } else if (msi_at + 4..msi_at + 8).contains(&off) {

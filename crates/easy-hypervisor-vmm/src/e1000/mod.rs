@@ -136,6 +136,8 @@ pub struct E1000 {
     /// Pending MSI-X messages (address, data) to inject via KVM_SIGNAL_MSI; a Vec since RX and TX
     /// completions can fire in the same pass.
     pending_msix: Vec<(u64, u32)>,
+    /// Interrupt fallback policy (`[irq]`): MSI and INTx are exposed/driven only when enabled.
+    irq: crate::pci::IrqPolicy,
 }
 
 impl E1000 {
@@ -227,6 +229,7 @@ impl E1000 {
             rx_vec: 0xffff,
             tx_vec: 0xffff,
             pending_msix: Vec::new(),
+            irq: crate::pci::IrqPolicy::default(),
         }
     }
 
@@ -420,8 +423,8 @@ impl E1000 {
             }
             return;
         }
-        // e1000: MSI if enabled, else level INTx via irq_actions().
-        if self.msi_enable && self.msi_addr != 0 {
+        // e1000: MSI if enabled and allowed, else level INTx via irq_actions().
+        if self.msi_enable && self.msi_addr != 0 && self.irq.allow_msi {
             self.pending_msi = Some((self.msi_addr as u64, self.msi_data as u32));
         }
     }

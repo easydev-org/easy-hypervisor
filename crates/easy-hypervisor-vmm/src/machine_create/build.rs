@@ -11,7 +11,10 @@ pub(crate) fn build_pci_bridge(config: &MachineConfig) -> Result<Option<pci::Pci
     if !config.pci {
         return Ok(None);
     }
-    let mut br = pci::PciBridge::new();
+    let mut br = pci::PciBridge::with_irq_policy(pci::IrqPolicy {
+        allow_msi: config.irq.allow_msi,
+        allow_intx: config.irq.allow_intx(),
+    });
     let disks = config.resolved_disks();
     if let Some(d) = disks.first() {
         tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");

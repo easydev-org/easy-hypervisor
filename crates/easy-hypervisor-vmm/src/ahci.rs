@@ -155,6 +155,8 @@ pub struct Ahci {
     msi_addr: u64,
     msi_data: u32,
     pending_msi: Option<(u64, u32)>,
+    /// Interrupt fallback policy (`[irq]`): MSI and INTx are exposed/driven only when enabled.
+    irq: crate::pci::IrqPolicy,
 }
 
 impl Ahci {
@@ -191,6 +193,7 @@ impl Ahci {
             msi_addr: 0,
             msi_data: 0,
             pending_msi: None,
+            irq: crate::pci::IrqPolicy::default(),
         }
     }
 
@@ -921,6 +924,20 @@ fn words_to_bytes(w: &[u16; 256]) -> Vec<u8> {
 }
 
 impl PciDeviceInfo for Ahci {
+    fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
+        self.irq = policy;
+        if !self.irq.allow_msi {
+            self.msi_enabled = false;
+            self.msi_addr = 0;
+            self.pending_msi = None;
+        }
+        if !self.irq.allow_intx {
+            for p in self.ports.iter_mut() {
+                p.irq_asserted = false;
+                p.irq_last = None;
+            }
+        }
+    }
     fn vendor_id(&self) -> u16 {
         0x8086
     }
@@ -931,7 +948,7 @@ impl PciDeviceInfo for Ahci {
         (0x01, 0x06, 0x01)
     } // mass storage / SATA / AHCI
     fn interrupt_pin(&self) -> u8 {
-        1 // INTA (legacy INTx -> ACPI _PRT routes it)
+        if self.irq.allow_intx { 1 } else { 0 } // INTA (legacy INTx -> ACPI _PRT routes it)
     }
     fn bars(&self) -> Vec<Bar> {
         // AHCI spec: the ABAR (HBA memory registers) lives in BAR **5** (config offset 0x24), not
@@ -952,6 +969,9 @@ impl PciDeviceInfo for Ahci {
         // A single MSI capability (PCI 3.0 6.8.1) at 0x40, 64-bit address capable — same layout the
         // NVMe controller uses. qemu's ich9-ahci also exposes MSI; Haiku binds it and uses an MSI
         // vector instead of the INTx/IOAPIC GSI. The AHCI HBA has no vendor cap chain otherwise.
+        if !self.irq.allow_msi {
+            return None; // MSI fallback disabled: no MSI capability exposed
+        }
         let mut c = vec![0u8; 14];
         c[0] = 0x05; // PCI_CAP_ID_MSI
         c[1] = 0x00; // next cap
@@ -961,7 +981,7 @@ impl PciDeviceInfo for Ahci {
     }
 
     fn config_read(&self, off: u8) -> Option<u8> {
-        if !(0x40..0x4E).contains(&off) {
+        if !self.irq.allow_msi || !(0x40..0x4E).contains(&off) {
             return None;
         }
         let mut c = vec![0u8; 14];
@@ -991,19 +1011,30 @@ impl PciDeviceInfo for Ahci {
         c[12..14].copy_from_slice(&(self.msi_data as u16).to_le_bytes());
         c[(off - 0x40) as usize] = val;
         let nctrl = u16::from_le_bytes([c[2], c[3]]);
+        if !self.irq.allow_msi {
+            self.msi_enabled = false;
+            return;
+        }
         self.msi_enabled = nctrl & 0x0001 != 0;
         self.msi_addr = u64::from_le_bytes(c[4..12].try_into().unwrap());
         self.msi_data = u16::from_le_bytes([c[12], c[13]]) as u32;
     }
 
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
+        if !self.irq.allow_msi {
+            self.pending_msi = None;
+            return None;
+        }
         self.pending_msi.take()
     }
 
     fn gsi(&self) -> Option<u32> {
-        Some(self.gsi)
+        if self.irq.allow_intx { Some(self.gsi) } else { None }
     }
     fn irq_actions(&mut self) -> (bool, bool) {
+        if !self.irq.allow_intx {
+            return (false, false);
+        }
         // AHCI legacy INTx is LEVEL-triggered: the line stays asserted while any unmasked port
         // interrupt bit is set (PxIE & PxIS) and drops when the guest writes PxIS (write-1-to-clear).
         // We deliver it through a KVM_IRQFD, which is EDGE-triggered, so we emulate level by

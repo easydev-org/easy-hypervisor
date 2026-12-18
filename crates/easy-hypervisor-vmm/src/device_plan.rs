@@ -96,6 +96,15 @@ impl DevicePlan {
         self.place(name, placement, Some(gsi), 1)
     }
 
+    /// Drop every legacy INTx route (GSI + pin) from the plan. Used when the `[irq]` policy keeps
+    /// INTx fallback disabled: no `_PRT` rows and no config 0x3c/0x3d lines are advertised.
+    pub fn clear_intx(&mut self) {
+        for d in self.devices.iter_mut() {
+            d.gsi = None;
+            d.pin = 0;
+        }
+    }
+
     /// The placement planned for `name`.
     pub fn find(&self, name: &str) -> Option<Placement> {
         self.devices

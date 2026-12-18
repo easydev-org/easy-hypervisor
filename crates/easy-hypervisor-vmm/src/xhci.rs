@@ -296,6 +296,8 @@ pub struct Xhci {
     ptr_buttons: u8,
     // BAR size
     bar_size: u64,
+    /// Interrupt fallback policy (`[irq]`): MSI and INTx are exposed/driven only when enabled.
+    irq: crate::pci::IrqPolicy,
 }
 
 impl Xhci {
@@ -406,6 +408,7 @@ impl Xhci {
             ptr_y: 0,
             ptr_buttons: 0,
             bar_size,
+            irq: crate::pci::IrqPolicy::default(),
         }
     }
 
@@ -3173,13 +3176,27 @@ impl PciDeviceInfo for Xhci {
             tracing::info!(off = format!("{:#x}", offset), val = format!("{:#x}", v), len = data.len(), "xhci rd");
         }
     }
+    fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
+        self.irq = policy;
+        if !self.irq.allow_msi {
+            self.msi_enabled = false;
+            self.msi_addr = 0;
+            self.pending_msi = false;
+        }
+        if !self.irq.allow_intx {
+            self.intx_armed = false;
+        }
+    }
     fn gsi(&self) -> Option<u32> {
-        Some(crate::PCI_XHCI_GSI)
+        if self.irq.allow_intx { Some(crate::PCI_XHCI_GSI) } else { None }
     }
     fn interrupt_pin(&self) -> u8 {
-        1
+        if self.irq.allow_intx { 1 } else { 0 }
     }
     fn irq_actions(&mut self) -> (bool, bool) {
+        if !self.irq.allow_intx {
+            return (false, false);
+        }
         // INTx is asserted while the event-interrupt condition (USBSTS.EINT) is set; the guest clears it
         // by acking IMAN (IP). This is the fallback interrupt path for a guest that has not enabled MSI
         // yet (macOS AppleUSBXHCI init). The old 5.5M-log storm was purely a LOGGING problem (inject_irq
@@ -3189,6 +3206,10 @@ impl PciDeviceInfo for Xhci {
         (assert, !assert)
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
+        if !self.irq.allow_msi {
+            self.pending_msi = false;
+            return None;
+        }
         if self.pending_msi && self.msi_enabled && self.msi_addr != 0 {
             self.pending_msi = false;
             tracing::info!(addr = format!("{:#x}", self.msi_addr), data = format!("{:#x}", self.msi_data), "xhci: signal MSI");
@@ -3212,8 +3233,11 @@ impl PciDeviceInfo for Xhci {
         // ever delivered -> AppleUSB20XHCIPort::createDevice timed out. Layout (64-bit MSI):
         //   0x70 cap id(0x05), 0x71 next, 0x72-73 msg control (bit7=64bit, bit0=enable),
         //   0x74-0x7b msg address (64-bit), 0x7c-0x7d msg data.
+        if !self.irq.allow_msi && (0x70..=0x7d).contains(&off) {
+            return None; // MSI fallback disabled: the MSI capability is not exposed
+        }
         match off {
-            0x34 => Some(0x70),                 // capability list pointer -> MSI cap at 0x70 (qemu)
+            0x34 => Some(if self.irq.allow_msi { 0x70 } else { 0x00 }), // capability list pointer -> MSI cap at 0x70 (qemu)
             0x06 => Some(0x10),                 // status: CAPABILITIES_LIST (bit4)
             0x70 => Some(0x05),                 // cap id: MSI
             // Chain to a PCI Power Management capability at 0x80. MEASURED: macOS's serial log shows
@@ -3261,7 +3285,14 @@ impl PciDeviceInfo for Xhci {
                 self.pmcsr &= 0xfffc;
                 return;
             }
-            0x72 => { self.msi_enabled = (val & 1) != 0; tracing::info!(val = format!("{:#x}", val), en = self.msi_enabled, "xhci: MSI ctrl write"); }
+            0x72 => {
+                if self.irq.allow_msi {
+                    self.msi_enabled = (val & 1) != 0;
+                    tracing::info!(val = format!("{:#x}", val), en = self.msi_enabled, "xhci: MSI ctrl write");
+                } else {
+                    self.msi_enabled = false;
+                }
+            }
             0x74..=0x7b => {
                 let s = shift(off);
                 self.msi_addr = (self.msi_addr & !(0xffu64 << s)) | ((val as u64) << s);

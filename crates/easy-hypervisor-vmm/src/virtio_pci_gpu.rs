@@ -40,6 +40,8 @@ pub struct VirtioPciGpu {
     pending_msi: Option<(u64, u32)>,
     /// Advertise the VGA-compatible class 0x0300 (BlissOS/Android-x86 DRM driver requires it).
     vga_compat: bool,
+    /// Interrupt fallback policy (`[irq]`): INTx is exposed/driven only when allow_intx is set.
+    irq: crate::pci::IrqPolicy,
 }
 
 impl VirtioPciGpu {
@@ -57,6 +59,7 @@ impl VirtioPciGpu {
             queue_msix_vector: [0xffff; 2],
             pending_msi: None,
             vga_compat,
+            irq: crate::pci::IrqPolicy::default(),
         }
     }
 
@@ -145,6 +148,9 @@ impl VirtioPciGpu {
 }
 
 impl PciDeviceInfo for VirtioPciGpu {
+    fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
+        self.irq = policy;
+    }
     fn vendor_id(&self) -> u16 {
         0x1AF4
     }
@@ -238,10 +244,10 @@ impl PciDeviceInfo for VirtioPciGpu {
     }
 
     fn gsi(&self) -> Option<u32> {
-        Some(self.gsi)
+        if self.irq.allow_intx { Some(self.gsi) } else { None }
     }
     fn interrupt_pin(&self) -> u8 {
-        1
+        if self.irq.allow_intx { 1 } else { 0 }
     } // INTA -> routed to the GPU GSI via ACPI _PRT
 
     /// Live MSI-X capability bytes (the Message Control enable/function-mask bits the OS writes).
@@ -268,6 +274,9 @@ impl PciDeviceInfo for VirtioPciGpu {
     }
 
     fn irq_actions(&mut self) -> (bool, bool) {
+        if !self.irq.allow_intx {
+            return (false, false);
+        }
         // When the guest has enabled MSI-X we deliver completions as MSIs (raise_queue_msix) and must
         // NOT also drive the legacy INTx line: an MSI-X driver never reads the ISR to clear
         // core.irq_pending, so asserting the GSI would storm forever (and can break Windows bootmgr).

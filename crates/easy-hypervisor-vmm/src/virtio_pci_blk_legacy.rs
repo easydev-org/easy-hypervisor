@@ -145,6 +145,8 @@ pub struct VirtioPciBlkLegacy {
     legacy_irq: bool,
     /// Whether the level INTx line is currently asserted (emit a deassert edge on ack).
     legacy_irq_asserted: bool,
+    /// Interrupt fallback policy (`[irq]`): INTx is exposed/driven only when allow_intx is set.
+    irq: crate::pci::IrqPolicy,
 }
 
 /// Legacy virtio-0.9.5 I/O-port BAR size (register window + device config from 0x14).
@@ -206,6 +208,7 @@ impl VirtioPciBlkLegacy {
             gsi,
             legacy_irq: false,
             legacy_irq_asserted: false,
+            irq: crate::pci::IrqPolicy::default(),
         })
     }
 
@@ -241,6 +244,13 @@ impl VirtioPciBlkLegacy {
 }
 
 impl PciDeviceInfo for VirtioPciBlkLegacy {
+    fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
+        self.irq = policy;
+        if !self.irq.allow_intx {
+            self.legacy_irq = false;
+            self.legacy_irq_asserted = false;
+        }
+    }
     fn vendor_id(&self) -> u16 {
         0x1AF4
     } // Red Hat / virtio
@@ -354,20 +364,26 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
     }
 
     fn gsi(&self) -> Option<u32> {
-        // Legacy and transitional both keep an INTx line available (a legacy guest that doesn't use
-        // MSI-X drives it); modern-only devices are MSI-X only.
+        // Legacy and transitional keep an INTx line only when the INTx fallback is explicitly
+        // enabled; otherwise the device is MSI-X only.
+        if !self.irq.allow_intx {
+            return None;
+        }
         if self.legacy_mode || self.is_transitional() {
             return Some(self.gsi); // INTx line, routed via ACPI _PRT (dev 2, pin INTA)
         }
         None // MSI-X only: no legacy INTx line.
     }
     fn interrupt_pin(&self) -> u8 {
-        if self.legacy_mode || self.is_transitional() {
+        if self.irq.allow_intx && (self.legacy_mode || self.is_transitional()) {
             return 1; // INTA
         }
         0
     }
     fn irq_actions(&mut self) -> (bool, bool) {
+        if !self.irq.allow_intx {
+            return (false, false);
+        }
         if self.legacy_mode || (self.is_transitional() && !self.msix_enable) {
             // Level INTx with a proper assert/deassert edge (see virtio_pci_net for rationale): assert
             // once when a completion is pending, deassert once the guest acks via the ISR read.

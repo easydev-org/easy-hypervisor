@@ -459,7 +459,21 @@ impl<M: GuestMem> PciDevice<M> for HostBridge {    fn mmio_write(&mut self, _b: 
 /// same PCI device source — chipset functions, virtio-pci transports, AHCI, NVMe — runs on either
 /// backend. On KVM `PciDevice` with the default parameter keeps working as `Box<dyn PciDevice>`; on
 /// easyos the bus is `PciDevice<EasyosGuestMem>`.
+/// Per-device interrupt fallback policy, resolved from `[irq]` in the machine config.
+///
+/// MSI-X is always allowed (devices that have it expose it unconditionally). The two lower tiers are
+/// opt-in: `allow_msi` permits exposing/using a PCI MSI capability; `allow_intx` permits exposing the
+/// legacy INTx pin/GSI and driving the INTx line. With both false a device is MSI-X only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IrqPolicy {
+    pub allow_msi: bool,
+    pub allow_intx: bool,
+}
+
 pub trait PciDeviceInfo: Send {
+    /// Apply the machine's interrupt fallback policy. Default: devices without MSI/MSI-X/INTx
+    /// choices ignore it.
+    fn set_irq_policy(&mut self, _policy: IrqPolicy) {}
     fn vendor_id(&self) -> u16;
     fn device_id(&self) -> u16;
     fn class(&self) -> (u8, u8, u8); // (class, subclass, prog-if)
@@ -601,6 +615,8 @@ pub struct PciBridge<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap> {
     pub slots: Vec<Slot<M>>,
     /// The legacy config-address latch (written to 0xCF8).
     pub addr_latch: u32,
+    /// Interrupt fallback policy applied to every device added to this bridge.
+    pub irq_policy: IrqPolicy,
 }
 
 impl<M: crate::hv::GuestMem> PciBridge<M> {
@@ -608,10 +624,21 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
         PciBridge {
             slots: Vec::new(),
             addr_latch: 0,
+            irq_policy: IrqPolicy::default(),
         }
     }
 
-    pub fn add(&mut self, bus: u8, dev: u8, func: u8, dev_obj: Box<dyn PciDevice<M>>) {
+    /// A bridge whose devices all receive `policy` (MSI-X only by default).
+    pub fn with_irq_policy(policy: IrqPolicy) -> Self {
+        PciBridge {
+            slots: Vec::new(),
+            addr_latch: 0,
+            irq_policy: policy,
+        }
+    }
+
+    pub fn add(&mut self, bus: u8, dev: u8, func: u8, mut dev_obj: Box<dyn PciDevice<M>>) {
+        dev_obj.set_irq_policy(self.irq_policy);
         let bars = dev_obj.bars();
         self.slots.push(Slot {
             bus,

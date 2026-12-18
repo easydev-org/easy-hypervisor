@@ -50,6 +50,7 @@ irqchip, ACPI tables, modern virtio-blk, virtio-net, no display, `serial_log = <
 | `[network] device` | `"virtio-net"` | `virtio-net`, `e1000`, `e1000e`, or `none`; `tap`/`up`/`mac`/`slot` |
 | `[input]` | all off | `xhci` (USB HID keyboard/tablet), `virtio_input`, `applesmc` |
 | `[acpi]` | `tables = true`, `layout = "default"` | `layout` = `default`, `qemu-q35`, `hurd`, `sculpt` |
+| `[irq]` | both `false` | `allow_msi` / `allow_intx_fallback`: the MSI-X -> MSI -> INTx fallback is opt-in; default is MSI-X only |
 | `[debug] gdb` | off | GDB RSP listen address |
 
 `microvm` direct-kernel boot uses `kernel` / `initrd` / `cmdline` instead of `firmware`; see

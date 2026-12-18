@@ -75,6 +75,8 @@ pub struct VirtioPciNet {
     /// shape illumos's vioif accepted earlier (it attaches but its mac_register fails when MSI-X is
     /// offered); the modern virtio vendor caps + config are unchanged, only the MSI-X cap/BAR is dropped.
     no_msix: bool,
+    /// Interrupt fallback policy (`[irq]`): INTx is exposed/driven only when allow_intx is set.
+    irq: crate::pci::IrqPolicy,
 }
 
 /// Legacy virtio-0.9.5 I/O-port BAR size: register window (0x00..) + virtio_net_config from 0x14.
@@ -100,6 +102,7 @@ impl VirtioPciNet {
             legacy_guest_features: 0,
             legacy_queue_select: 0,
             no_msix: std::env::var_os("EASY_HYPERVISOR_NET_NO_MSIX").is_some(),
+            irq: crate::pci::IrqPolicy::default(),
         }
     }
 
@@ -392,7 +395,13 @@ impl VirtioPciNet {
 }
 
 impl PciDeviceInfo for VirtioPciNet {
-
+    fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
+        self.irq = policy;
+        if !self.irq.allow_intx {
+            self.legacy_irq = false;
+            self.legacy_irq_asserted = false;
+        }
+    }
     fn vendor_id(&self) -> u16 {
         0x1AF4
     }
@@ -523,6 +532,9 @@ impl PciDeviceInfo for VirtioPciNet {
     }
 
     fn gsi(&self) -> Option<u32> {
+        if !self.irq.allow_intx {
+            return None;
+        }
         if self.legacy_mode {
             return Some(self.core.gsi); // legacy INTx line (ACPI _PRT dev 5 pin INTA)
         }
@@ -530,9 +542,12 @@ impl PciDeviceInfo for VirtioPciNet {
         Some(self.core.gsi)
     }
     fn interrupt_pin(&self) -> u8 {
-        1
+        if self.irq.allow_intx { 1 } else { 0 }
     } // INTA
     fn irq_actions(&mut self) -> (bool, bool) {
+        if !self.irq.allow_intx {
+            return (false, false);
+        }
         // In the transitional shape a guest that took the LEGACY I/O BAR (e.g. FreeBSD's vtnet when it
         // sees revision 0) expects level INTx from the legacy ISR path, exactly like pure legacy mode.
         if self.legacy_mode || (self.is_transitional() && !self.msix_enable) {

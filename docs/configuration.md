@@ -142,6 +142,11 @@ reserved_page = false
 top_reserved = false
 e820_qemu = false
 
+# ---- interrupt fallback policy ----
+[irq]
+allow_msi = false                # false (default): devices expose/use MSI-X only
+allow_intx_fallback = false      # false (default): no INTx pin/GSI, no ACPI _PRT row, no INTx line
+
 # ---- debug ----
 [debug]
 gdb = ""                         # e.g. "127.0.0.1:1234" (needs debug-gdbstub feature)
@@ -173,6 +178,28 @@ tables = true            # false for the BSD acpi=off MP-table layout
 ```
 
 `microvm` defaults to `irqchip = "split"` (qemu `-M microvm` parity); `pc` defaults to `"kernel"`.
+
+## Interrupt fallback policy (`[irq]`)
+
+Interrupt delivery is a strict three-tier fallback: **MSI-X -> MSI -> INTx**. Only the first tier
+is enabled by default.
+
+| field | default | effect |
+|---|---|---|
+| `allow_msi` | `false` | Expose the PCI MSI capability and let a device deliver via MSI when MSI-X is unavailable or not enabled by the guest. |
+| `allow_intx_fallback` | `false` | Expose the legacy INTx pin/GSI (`_PRT` row, config 0x3c/0x3d) and let a device assert INTx when neither MSI-X nor MSI is in use. |
+
+With both `false` (the default) every PCI device is **MSI-X only**: no MSI capability is advertised,
+no INTx pin/GSI and no `_PRT` rows are emitted, and a device never drives an INTx line. Devices that
+have no MSI-X capability at all (e.g. `e1000` 82540EM, or `ahci` which is MSI-capable) therefore
+cannot interrupt the guest unless the corresponding fallback is explicitly enabled:
+
+```toml
+# legacy guests that need MSI or INTx (e.g. Haiku on AHCI, an old virtio driver)
+[irq]
+allow_msi = true
+allow_intx_fallback = true
+```
 
 ## CPU models
 
@@ -220,6 +247,7 @@ Each preset bundles the switches a guest needed (all also available as individua
 | `EASY_HYPERVISOR_SEABIOS_DEBUG` | `[firmware] debug_level = N` |
 | `EASY_HYPERVISOR_VGABIOS` | `[display] vgabios = "..."` |
 | `EASY_HYPERVISOR_GDB` | `[debug] gdb = "addr:port"` |
+| (new) interrupt fallbacks | `[irq] allow_msi` / `allow_intx_fallback` (both default `false`) |
 | old `[net]` table | `[network]` |
 | old `firmware.kind = "bios"` table | `firmware = "bios"` shorthand or `[firmware]` table |
 | old `acpi = false` | `[acpi] tables = false` |

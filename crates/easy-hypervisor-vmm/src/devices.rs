@@ -705,9 +705,14 @@ impl Devices {
             .map(|br| {
                 br.slots
                     .iter_mut()
-                    .map(|slot| {
+                    .filter_map(|slot| {
                         let (assert, deassert) = slot.dev_obj.irq_actions();
-                        (slot.dev_obj.gsi().unwrap_or(PCI_BLK_GSI), assert, deassert)
+                        if !assert && !deassert {
+                            return None;
+                        }
+                        // A device with no INTx line (MSI-X-only, or INTx fallback disabled) must
+                        // not have its line-driven state mapped onto a default GSI.
+                        Some((slot.dev_obj.gsi()?, assert, deassert))
                     })
                     .collect()
             })

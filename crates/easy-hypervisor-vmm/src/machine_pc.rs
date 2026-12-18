@@ -191,7 +191,10 @@ impl MicroVm {
             plan = ?layout.plan.entries().iter().map(|e| format!("{}@{}", e.name, e.placement.label())).collect::<Vec<_>>(),
             "pc: PCI device plan"
         );
-        let mut br = pci::PciBridge::new();
+        let mut br = pci::PciBridge::with_irq_policy(pci::IrqPolicy {
+            allow_msi: config.irq.allow_msi,
+            allow_intx: config.irq.allow_intx(),
+        });
         let mut pc_display_fb: Option<framebuffer::SharedFb> = None;
         // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
         // first slot reads all-ones).
@@ -1093,7 +1096,10 @@ impl MicroVm {
             plan = ?layout.plan.entries().iter().map(|e| format!("{}@{}", e.name, e.placement.label())).collect::<Vec<_>>(),
             "pc(kernel): PCI device plan"
         );
-        let mut br = pci::PciBridge::new();
+        let mut br = pci::PciBridge::with_irq_policy(pci::IrqPolicy {
+            allow_msi: config.irq.allow_msi,
+            allow_intx: config.irq.allow_intx(),
+        });
         let mut pc_display_fb: Option<framebuffer::SharedFb> = None;
         let hb = layout.plan.require("host-bridge")?;
         br.add(hb.bus, hb.dev, hb.func, Box::new(pci::HostBridge::new()));

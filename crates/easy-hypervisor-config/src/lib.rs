@@ -398,6 +398,30 @@ pub struct InputConfig {
     pub applesmc: bool,
 }
 
+/// Interrupt fallback policy for PCI devices.
+///
+/// MSI-X is the only interrupt mechanism enabled by default. Devices that can fall back to MSI or
+/// to legacy INTx only expose/use those when explicitly opted in here:
+///   * `allow_msi` — expose the PCI MSI capability and let a device deliver via MSI when MSI-X is
+///     unavailable or not enabled by the guest.
+///   * `allow_intx_fallback` — expose the legacy INTx pin/GSI (ACPI `_PRT` row, config 0x3c/0x3d)
+///     and let a device assert INTx when neither MSI-X nor MSI is in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrqConfig {
+    #[serde(default)]
+    pub allow_msi: bool,
+    #[serde(default)]
+    pub allow_intx_fallback: bool,
+}
+
+impl IrqConfig {
+    /// True when legacy INTx lines may be exposed and driven.
+    pub fn allow_intx(&self) -> bool {
+        self.allow_intx_fallback
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DebugConfig {
@@ -492,6 +516,8 @@ pub struct MachineConfig {
     pub input: InputConfig,
     #[serde(default)]
     pub acpi: AcpiConfig,
+    #[serde(default)]
+    pub irq: IrqConfig,
     #[serde(default)]
     pub debug: DebugConfig,
 
@@ -719,6 +745,23 @@ mod tests {
         assert!(MachineConfig::from_toml(old).is_err());
         let old2 = "machine = \"pc\"\nfirmware = \"bios\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[net]\ntap = \"x\"\n";
         assert!(MachineConfig::from_toml(old2).is_err());
+    }
+
+    #[test]
+    fn irq_defaults_to_msix_only_and_fallbacks_are_opt_in() {
+        let c = MachineConfig::from_toml(
+            "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"",
+        )
+        .unwrap();
+        assert!(!c.irq.allow_msi, "MSI fallback is off by default");
+        assert!(!c.irq.allow_intx_fallback, "INTx fallback is off by default");
+        let c = MachineConfig::from_toml(
+            "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[irq]\nallow_msi = true\nallow_intx_fallback = true\n",
+        )
+        .unwrap();
+        assert!(c.irq.allow_msi && c.irq.allow_intx_fallback);
+        let bad = "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[irq]\nbogus = true\n";
+        assert!(MachineConfig::from_toml(bad).is_err());
     }
 
     #[test]
