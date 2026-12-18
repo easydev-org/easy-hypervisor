@@ -177,11 +177,9 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     }
     easy_hypervisor_vmm::install_signal_handlers();
     if let Some(config) = &config {
-        if config.machine != easy_hypervisor_config::MachineKind::Microvm
-            && config.machine != easy_hypervisor_config::MachineKind::Pc
-        {
-            anyhow::bail!("unsupported machine");
-        }
+        // Every MachineKind has a constructor (q35/i440fx -> create_pc*, microvm/firecracker ->
+        // MicroVm::create); nothing to reject here today.
+        let _ = &config.machine;
     }
     if !easy_hypervisor_vmm::kvm_available() {
         anyhow::bail!("KVM is not available (/dev/kvm missing)");
@@ -719,14 +717,17 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     }
 
     let mut vm = match config.machine {
-        easy_hypervisor_config::MachineKind::Pc => {
+        easy_hypervisor_config::MachineKind::Q35 | easy_hypervisor_config::MachineKind::I440fx => {
             if config.kernel.is_some() {
                 easy_hypervisor_vmm::MicroVm::create_pc_kernel(&config)?
             } else {
                 easy_hypervisor_vmm::MicroVm::create_pc(&config)?
             }
         }
-        easy_hypervisor_config::MachineKind::Microvm => easy_hypervisor_vmm::MicroVm::create(&config)?,
+        easy_hypervisor_config::MachineKind::Microvm
+        | easy_hypervisor_config::MachineKind::Firecracker => {
+            easy_hypervisor_vmm::MicroVm::create(&config)?
+        }
     };
     tracing::info!(
         "guest created; running until it halts (serial -> {:?})",

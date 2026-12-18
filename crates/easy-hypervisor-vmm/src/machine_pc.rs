@@ -14,7 +14,7 @@ impl MicroVm {
     /// PCIe host bridge with an NVMe disk (and optional AHCI + virtio), ACPI with MCFG. The vCPU is
     /// entered at the x86 reset vector and runs the firmware, which finds and boots the disk.
     pub fn create_pc(config: &MachineConfig) -> Result<Self, VmmError> {
-        if config.machine != MachineKind::Pc {
+        if !config.machine.is_pc() {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }
         let agent_forward = crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward)
@@ -200,9 +200,10 @@ impl MicroVm {
         let mut pc_display_fb: Option<framebuffer::SharedFb> = None;
         // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
         // first slot reads all-ones).
-        // HOST BRIDGE IDENTITY: `config.chipset`, defaulting to q35 (8086:29c0).
+        // HOST BRIDGE IDENTITY: `machine = "i440fx"` selects the legacy 440FX personality (8086:1237);
+        // `q35` (the default PC) keeps 8086:29c0.
         //
-        // `chipset = "i440fx"` selects the legacy 440FX personality (8086:1237). It has to be asked for
+        // `i440fx` has to be asked for
         // explicitly because of a MEASURED firmware fact: SeaBIOS 1.17 in this image boots from 8086:1237
         // but wedges on 8086:29c0 before it writes a single serial byte, then triple-faults — even now
         // that the ICH9 LPC models everything that firmware's q35 init touches (ELCR1/ELCR2 at I/O
@@ -216,10 +217,16 @@ impl MicroVm {
         // real q35 chipset behind it. So q35 stays the default identity, and a legacy-BIOS guest that
         // needs the 440FX route says so in its config.
         let hb = layout.plan.require("host-bridge")?;
-        br.add(hb.bus, hb.dev, hb.func, Box::new(match config.chipset {
-            easy_hypervisor_config::Chipset::I440fx => pci::HostBridge::with_i440fx(),
-            easy_hypervisor_config::Chipset::Q35 => pci::HostBridge::new(),
-        }));
+        br.add(
+            hb.bus,
+            hb.dev,
+            hb.func,
+            Box::new(if config.machine.is_i440fx() {
+                pci::HostBridge::with_i440fx()
+            } else {
+                pci::HostBridge::new()
+            }),
+        );
         // PURE-PIIX3 TOPOLOGY EXPERIMENT (EASY_HYPERVISOR_PIIX3_TOPOLOGY=1).
         // MEASURED: qemu `-machine pc` exposes ONE multifunction chipset device at 0:1 —
         //   0:1.0 8086:7000 ISA, 0:1.1 8086:7010 IDE, 0:1.3 8086:7113 ACPI — and no ICH9 LPC at all
@@ -1064,7 +1071,7 @@ impl MicroVm {
     /// and directly observe the guest.
     #[cfg(feature = "boot-bzimage")]
     pub fn create_pc_kernel(config: &MachineConfig) -> Result<Self, VmmError> {
-        if config.machine != MachineKind::Pc {
+        if !config.machine.is_pc() {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }
         let agent_forward = crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward)

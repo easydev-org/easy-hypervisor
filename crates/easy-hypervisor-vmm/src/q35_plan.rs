@@ -81,9 +81,12 @@ impl Q35Layout {
     /// and virtio-blk (0:2) — the path used to boot a bzImage directly on the q35 machine.
     pub fn resolve(config: &MachineConfig, bios: bool, kernel_boot: bool) -> Result<Self, VmmError> {
         let mut plan = DevicePlan::new();
-        let piix3_topology = false;
+        // i440fx is a real PIIX3/PIIX4 south bridge: one multifunction chipset at 0:1 (ISA 0:1.0,
+        // IDE 0:1.1, ACPI 0:1.3) and no ICH9 LPC at 0:1f.0. q35 keeps the ICH9 LPC (plus the PIIX3
+        // ISA bridge only on the SeaBIOS path, where real-mode firmware expects 0:1.0).
+        let piix3_topology = config.machine.is_i440fx();
         let lpc = !piix3_topology;
-        let piix3 = bios;
+        let piix3 = bios || piix3_topology;
 
         // ---- chipset ----------------------------------------------------------------
         plan.place("host-bridge", Placement::new(0, SLOT_HOST_BRIDGE, 0), None, 0)?;
@@ -254,14 +257,13 @@ impl Q35Layout {
 mod tests {
     use super::*;
     use easy_hypervisor_config::{
-        AcpiConfig, Chipset, CpuModel, DebugConfig, Disk, Display, Firmware, FirmwareKind,
+        AcpiConfig, CpuModel, DebugConfig, Disk, Display, Firmware, FirmwareKind,
         FirmwareSpec, InputConfig, Irqchip, MachineKind, Network, StorageConfig,
     };
 
     fn cfg(disks: Vec<Disk>, display: Option<DisplayDevice>, controller: StorageController) -> MachineConfig {
         MachineConfig {
-            machine: MachineKind::Pc,
-            chipset: Chipset::Q35,
+            machine: MachineKind::Q35,
             memory_mib: 1024,
             vcpus: 2,
             cpu: CpuModel::SkylakeClientV4,
@@ -351,6 +353,28 @@ mod tests {
         let gpu = l.plan.require("virtio-gpu").expect("gpu");
         assert_ne!(gpu.dev, SLOT_PIIX3);
         assert_eq!(l.plan.require("piix3-isa").unwrap().dev, SLOT_PIIX3);
+    }
+
+    #[test]
+    fn i440fx_uses_piix3_south_bridge_without_ich9_lpc() {
+        let mut c = cfg(vec![disk("/d.raw")], None, StorageController::Ahci);
+        c.machine = MachineKind::I440fx;
+        // Even with an OVMF (or any non-bios) firmware path, i440fx is the PIIX3 multifunction at 0:1.
+        let l = Q35Layout::resolve(&c, false, false).expect("layout");
+        assert!(l.piix3_topology && l.piix3 && !l.lpc);
+        assert!(l.plan.require("ich9-lpc").is_err());
+        let isa = l.plan.require("piix3-isa").unwrap();
+        let ide = l.plan.require("piix3-ide").unwrap();
+        let acpi = l.plan.require("piix4-acpi").unwrap();
+        assert_eq!((isa.dev, isa.func), (1, 0));
+        assert_eq!((ide.dev, ide.func), (1, 1));
+        assert_eq!((acpi.dev, acpi.func), (1, 3));
+        // q35 (default) keeps the ICH9 LPC at 0:1f.0.
+        let q = cfg(vec![disk("/d.raw")], None, StorageController::Ahci);
+        let lq = Q35Layout::resolve(&q, false, false).expect("layout");
+        assert!(!lq.piix3_topology && lq.lpc);
+        assert_eq!(lq.plan.require("ich9-lpc").unwrap().dev, 0x1f);
+        assert!(lq.plan.require("piix3-ide").is_err() && lq.plan.require("piix4-acpi").is_err());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::*;
 
 impl MicroVm {
     pub fn create(config: &MachineConfig) -> Result<Self, VmmError> {
-        if config.machine != MachineKind::Microvm {
+        if !config.machine.is_direct() {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }
         let kernel = config
@@ -86,7 +86,10 @@ impl MicroVm {
         //   * ACPI OFF -> legacy virtual-wire: Linux reads the `virtio_mmio.device=...:5` cmdline hint
         //     (GSI>=24 has no route without the MADT/ioapic2), so bzImage stays on 5; ELF/PVH guests
         //     go through the MP-table 2nd IOAPIC on 24.
-        let default_virtio_irq_base = if acpi_off {
+        let default_virtio_irq_base = if config.machine == MachineKind::Firecracker {
+            // Firecracker ABI: virtio-mmio on GSI 5.. (single IOAPIC, no ioapic2), for any kernel.
+            5
+        } else if acpi_off {
             if is_elf_kernel { 24 } else { 5 }
         } else {
             24
@@ -144,7 +147,9 @@ impl MicroVm {
             // Only auto-inject when the caller did not already hand-write a virtio_mmio.device hint —
             // otherwise we would append a second (conflicting) hint for the same address (qemu skips
             // this too; a user-supplied hint is authoritative).
-            if acpi_off && !base.contains("virtio_mmio.device=") {
+            if (acpi_off || config.machine == MachineKind::Firecracker)
+                && !base.contains("virtio_mmio.device=")
+            {
                 // qemu microvm_fix_kernel_cmdline: append a virtio_mmio.device hint per attached
                 // transport so an acpi=off guest (Linux/FreeBSD/NetBSD Firecracker configs) discovers
                 // the devices without ACPI. Layout: base+i*512, IRQ = virtio_irq_base + i.

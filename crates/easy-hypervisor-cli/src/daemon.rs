@@ -206,14 +206,16 @@ impl Daemon {
 /// when the VM stops (request_stop) or the guest halts.
 pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
     let mut vm = match config.machine {
-        MachineKind::Pc => {
+        MachineKind::Q35 | MachineKind::I440fx => {
             if config.kernel.is_some() {
                 easy_hypervisor_vmm::MicroVm::create_pc_kernel(config)?
             } else {
                 easy_hypervisor_vmm::MicroVm::create_pc(config)?
             }
         }
-        MachineKind::Microvm => easy_hypervisor_vmm::MicroVm::create(config)?,
+        MachineKind::Microvm | MachineKind::Firecracker => {
+            easy_hypervisor_vmm::MicroVm::create(config)?
+        }
     };
     let input = vm.input_queue();
     let fb = vm.display_fb();

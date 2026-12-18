@@ -29,17 +29,25 @@ and no legacy field aliases (unknown keys are rejected at parse time). The full 
 minimal two-line config to every field, is in [`docs/configuration.md`](docs/configuration.md).
 
 ```toml
-machine = "pc"
+machine = "q35"
 disk = "/disks/foo.raw"
 work_dir = "/tmp/ehyp/foo"
 ```
 
-Defaults: OVMF firmware, 1536 MiB RAM, 1 vCPU, `cpu = "skylake-client-v4"`, PCI bus, in-kernel
+`machine` is a **preset** of the underlying switches: `q35` (default PC: 82Q35 + ICH9 LPC, OVMF),
+`i440fx` (classic PC: 440FX + PIIX3/PIIX4, SeaBIOS), `microvm` (no firmware, direct kernel; `pci =
+false` = qemu-microvm virtio-mmio, `pci = true` = Cloud-Hypervisor style virtio-pci), and
+`firecracker` (alias `fc`: no PCI/ACPI, MP table + GSI 5 + cmdline virtio-mmio hints). Every field
+below can be overridden explicitly; explicit always beats the preset, and only contradictory
+combinations (e.g. `firecracker` + `pci = true`) are rejected. Old `machine = "pc"` and the
+`chipset` key were removed and now fail to parse.
+
+Defaults for `q35`: OVMF firmware, 1536 MiB RAM, 1 vCPU, `cpu = "skylake-client-v4"`, PCI bus, in-kernel
 irqchip, ACPI tables, modern virtio-blk, virtio-net, no display, `serial_log = <work_dir>/serial.log`.
 
 | key | default | meaning |
 |---|---|---|
-| `chipset` | `"q35"` | `"q35"` or `"i440fx"` (opt-in for legacy-BIOS guests such as Haiku) |
+| `machine` | `"q35"` | `q35`, `i440fx`, `microvm`, or `firecracker` (alias `fc`) — a preset, all switches below stay overridable |
 | `cpu` | `"skylake-client-v4"` | `skylake-client-v4`, `x86-64-v3`, `epyc-rome-v3`, or `host` |
 | `firmware` | `"ovmf"` | shorthand `"bios"`/`"ovmf"`, or a `[firmware]` table with `code`/`vars` |
 | `irqchip` | pc `"kernel"`, microvm `"split"` | `"kernel"` (in-kernel PIC/IOAPIC/PIT) or `"split"` |

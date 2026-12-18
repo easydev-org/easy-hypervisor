@@ -25,23 +25,43 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The machine preset. Every value is a *preset* of the underlying switches (firmware, PCI,
+/// ACPI, irqchip, GSI base, ...): `from_toml` fills the unset fields from the preset, and an
+/// explicit field always wins. `validate` only rejects combinations that are semantically
+/// impossible (e.g. a Firecracker guest with PCI or ACPI).
+///
+/// The values mirror qemu's `-machine` dimension:
+///   * `q35`         - modern PC: 82Q35 + ICH9 LPC, PCIe ECAM, OVMF (or SeaBIOS).
+///   * `i440fx`      - classic PC: 440FX + PIIX3/PIIX4, CF8/CFC + PAM 0x58..0x5F, SeaBIOS default.
+///   * `microvm`     - no firmware, direct kernel boot; `pci=false` is qemu-microvm style
+///                     (virtio-mmio), `pci=true` is Cloud-Hypervisor style (virtio-pci + ACPI).
+///   * `firecracker` (alias `fc`) - Firecracker ABI: no PCI, no ACPI, MP table + GSI 5 from the
+///                     kernel cmdline. Serializes as `firecracker`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MachineKind {
-    /// virtio-MMIO, direct kernel boot.
-    Microvm,
-    /// PCIe + ACPI + firmware (SeaBIOS or OVMF).
-    Pc,
-}
-
-/// Which PCI host bridge this machine presents. Q35 is the default; i440fx is opt-in (Haiku and
-/// any legacy-BIOS guest whose firmware only boots from 8086:1237).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Chipset {
     #[default]
     Q35,
     I440fx,
+    /// virtio-MMIO (or virtio-pci with `pci = true`), direct kernel boot.
+    Microvm,
+    #[serde(rename = "firecracker", alias = "fc")]
+    Firecracker,
+}
+
+impl MachineKind {
+    /// True for the firmware-booted PC personalities (q35 / i440fx).
+    pub fn is_pc(&self) -> bool {
+        matches!(self, MachineKind::Q35 | MachineKind::I440fx)
+    }
+    /// True for the direct-kernel personalities (microvm / firecracker).
+    pub fn is_direct(&self) -> bool {
+        matches!(self, MachineKind::Microvm | MachineKind::Firecracker)
+    }
+    /// True for the qemu `-machine pc` chipset personality.
+    pub fn is_i440fx(&self) -> bool {
+        matches!(self, MachineKind::I440fx)
+    }
 }
 
 /// CPU model presented to the guest. Only these four exist; the model is applied to the
@@ -486,9 +506,8 @@ pub struct Share {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
-    pub machine: MachineKind,
     #[serde(default)]
-    pub chipset: Chipset,
+    pub machine: MachineKind,
     #[serde(default = "default_memory")]
     pub memory_mib: u32,
     #[serde(default = "default_vcpus")]
@@ -600,7 +619,7 @@ impl MachineConfig {
     pub fn resolved_firmware(&self) -> Option<Firmware> {
         match &self.firmware {
             Some(f) => Some(f.resolve()),
-            None if self.machine == MachineKind::Pc && self.kernel.is_none() => {
+            None if self.machine.is_pc() && self.kernel.is_none() => {
                 Some(FirmwareSpec::Kind(FirmwareKind::Ovmf).resolve())
             }
             None => None,
@@ -638,20 +657,37 @@ impl MachineConfig {
                     anyhow::bail!("a microvm needs `kernel` (the image it boots directly)");
                 }
                 if self.firmware.is_some() {
-                    anyhow::bail!("a microvm boots a kernel directly; `firmware` is for the pc machine");
+                    anyhow::bail!("a microvm boots a kernel directly; `firmware` is for the PC machines (q35/i440fx)");
                 }
             }
-            MachineKind::Pc => {
-                // Absent `firmware` defaults to OVMF; `firmware` + `kernel` is ambiguous.
+            MachineKind::Firecracker => {
+                if self.kernel.is_none() {
+                    anyhow::bail!("firecracker needs `kernel` (the image it boots directly)");
+                }
+                if self.firmware.is_some() {
+                    anyhow::bail!("firecracker boots a kernel directly; `firmware` is for the PC machines (q35/i440fx)");
+                }
+                if self.pci {
+                    anyhow::bail!("firecracker has no PCI/PCIe bus; `pci` must be false");
+                }
+                if self.acpi.tables {
+                    anyhow::bail!("firecracker has no ACPI; set [acpi] tables = false (or drop the explicit `true`)");
+                }
+                if !self.cdroms.is_empty() {
+                    anyhow::bail!("firecracker has no PCI/AHCI; `cdroms` is not supported");
+                }
+            }
+            MachineKind::Q35 | MachineKind::I440fx => {
+                // Absent `firmware` defaults to OVMF (q35) / SeaBIOS (i440fx); `firmware` + `kernel` is ambiguous.
                 if self.firmware.is_some() && self.kernel.is_some() {
-                    anyhow::bail!("the pc machine takes `firmware` OR `kernel`, not both");
+                    anyhow::bail!("the PC machine takes `firmware` OR `kernel`, not both");
                 }
             }
         }
         self.agent.validate_forward()?;
         let disks = self.resolved_disks();
-        if disks.is_empty() && self.cdroms.is_empty() && self.machine == MachineKind::Pc {
-            anyhow::bail!("the pc machine needs at least one disk (or a `cdroms` entry)");
+        if disks.is_empty() && self.cdroms.is_empty() && self.machine.is_pc() {
+            anyhow::bail!("the PC machine needs at least one disk (or a `cdroms` entry)");
         }
         if !self.cdroms.is_empty() {
             if self.storage.controller != StorageController::Ahci {
@@ -663,8 +699,8 @@ impl MachineConfig {
                 anyhow::bail!("at most one `cdroms` entry is supported today");
             }
         }
-        if self.input.xhci && self.machine == MachineKind::Pc && !self.pci {
-            anyhow::bail!("input.xhci attaches to the PCI bus");
+        if self.input.xhci && !self.pci {
+            anyhow::bail!("input.xhci attaches to the PCI bus; set `pci = true`");
         }
         if self.acpi.fseg_rsdp && self.acpi.reserved_page {
             anyhow::bail!("acpi.fseg_rsdp and acpi.reserved_page are mutually exclusive table bases");
@@ -680,17 +716,41 @@ impl MachineConfig {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         let raw: toml::Value = toml::from_str(text)?;
         let mut cfg: MachineConfig = toml::from_str(text)?;
-        // Per-machine defaults that tomllib cannot express as "absent" (the field's serde default
-        // is the microvm value). Detected from the raw table so an explicit value is honoured.
-        if cfg.machine == MachineKind::Pc && cfg.firmware.is_none() && cfg.kernel.is_none() {
-            cfg.firmware = Some(FirmwareSpec::Kind(FirmwareKind::Ovmf));
-        }
-        if cfg.machine == MachineKind::Pc {
-            if raw.get("pci").is_none() {
-                cfg.pci = true;
+        // Per-machine preset defaults for fields whose serde default is the microvm value.
+        // Detected from the raw table so an explicit value always wins (explicit > preset).
+        let acpi_tables_explicit = raw
+            .get("acpi")
+            .and_then(|a| a.get("tables"))
+            .is_some();
+        match cfg.machine {
+            MachineKind::Q35 | MachineKind::I440fx => {
+                let want_bios = cfg.machine == MachineKind::I440fx;
+                if cfg.firmware.is_none() && cfg.kernel.is_none() {
+                    cfg.firmware = Some(FirmwareSpec::Kind(if want_bios {
+                        FirmwareKind::Bios
+                    } else {
+                        FirmwareKind::Ovmf
+                    }));
+                }
+                if raw.get("pci").is_none() {
+                    cfg.pci = true;
+                }
+                if raw.get("irqchip").is_none() {
+                    cfg.irqchip = Irqchip::Kernel;
+                }
             }
-            if raw.get("irqchip").is_none() {
-                cfg.irqchip = Irqchip::Kernel;
+            MachineKind::Microvm => {}
+            MachineKind::Firecracker => {
+                // Firecracker ABI: no PCI, no ACPI, in-kernel irqchip.
+                if raw.get("pci").is_none() {
+                    cfg.pci = false;
+                }
+                if !acpi_tables_explicit {
+                    cfg.acpi.tables = false;
+                }
+                if raw.get("irqchip").is_none() {
+                    cfg.irqchip = Irqchip::Kernel;
+                }
             }
         }
         if cfg.vcpus > 1 {
@@ -709,17 +769,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chipset_defaults_to_q35_and_i440fx_is_explicit() {
-        let base = "machine = \"pc\"\nfirmware = \"bios\"\ndisk = \"/d.img\"\nwork_dir = \"/tmp\"\n";
-        let c = MachineConfig::from_toml(base).unwrap();
-        assert_eq!(c.chipset, Chipset::Q35);
-        let explicit = base.replace("machine = \"pc\"", "machine = \"pc\"\nchipset = \"i440fx\"");
-        assert_eq!(MachineConfig::from_toml(&explicit).unwrap().chipset, Chipset::I440fx);
+    fn machine_presets_fill_defaults_and_explicit_fields_win() {
+        // q35: OVMF + PCI + kernel irqchip.
+        let q35 = MachineConfig::from_toml("machine = \"q35\"\ndisk = \"/d.img\"\nwork_dir = \"/tmp\"").unwrap();
+        assert!(q35.pci && !q35.resolved_firmware().unwrap().is_bios() && q35.irqchip == Irqchip::Kernel);
+        // i440fx: SeaBIOS default, PCI, kernel irqchip; explicit firmware still wins.
+        let i4 = MachineConfig::from_toml("machine = \"i440fx\"\ndisk = \"/d.img\"\nwork_dir = \"/tmp\"").unwrap();
+        assert!(i4.pci && i4.resolved_firmware().unwrap().is_bios() && i4.irqchip == Irqchip::Kernel);
+        let i4o = MachineConfig::from_toml("machine = \"i440fx\"\nfirmware = \"ovmf\"\ndisk = \"/d.img\"\nwork_dir = \"/tmp\"").unwrap();
+        assert!(!i4o.resolved_firmware().unwrap().is_bios());
+        // microvm: no firmware, split irqchip, explicitly opt into PCI (Cloud-Hypervisor style).
+        let mv = MachineConfig::from_toml("machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"").unwrap();
+        assert!(!mv.pci && mv.irqchip == Irqchip::Split && mv.acpi.tables);
+        let mv_pci = MachineConfig::from_toml("machine = \"microvm\"\nkernel = \"/k\"\npci = true\nwork_dir = \"/tmp\"").unwrap();
+        assert!(mv_pci.pci);
+        // firecracker and its alias `fc` parse identically, and serialize as `firecracker`.
+        let fc = MachineConfig::from_toml("machine = \"fc\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"").unwrap();
+        assert_eq!(fc.machine, MachineKind::Firecracker);
+        assert!(!fc.pci && !fc.acpi.tables && fc.irqchip == Irqchip::Kernel);
+        let t = fc.to_toml().unwrap();
+        assert!(t.contains("machine = \"firecracker\"") || t.contains("machine = \"firecracker\""), "{t}");
+        assert!(!t.contains("chipset"));
+    }
+
+    #[test]
+    fn firecracker_rejects_pci_acpi_firmware_and_old_fields() {
+        assert!(MachineConfig::from_toml("machine = \"firecracker\"\nkernel = \"/k\"\npci = true\nwork_dir = \"/tmp\"").is_err());
+        assert!(MachineConfig::from_toml("machine = \"firecracker\"\nkernel = \"/k\"\n[acpi]\ntables = true\nwork_dir = \"/tmp\"").is_err());
+        assert!(MachineConfig::from_toml("machine = \"firecracker\"\nkernel = \"/k\"\nfirmware = \"bios\"\nwork_dir = \"/tmp\"").is_err());
+        // Old fields are gone: `machine = "pc"` and `chipset` must fail to parse.
+        assert!(MachineConfig::from_toml("machine = \"pc\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"").is_err());
+        assert!(MachineConfig::from_toml("machine = \"q35\"\nchipset = \"i440fx\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"").is_err());
     }
 
     #[test]
     fn minimal_pc_uses_ovmf_pci_and_kernel_irqchip() {
-        let c = MachineConfig::from_toml("machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"").unwrap();
+        let c = MachineConfig::from_toml("machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"").unwrap();
         assert!(c.pci, "pc defaults to PCI");
         assert_eq!(c.irqchip, Irqchip::Kernel, "pc defaults to kernel irqchip");
         assert_eq!(c.vcpus, 1, "vcpus default is 1");
@@ -733,7 +818,7 @@ mod tests {
     #[test]
     fn bios_shorthand_expands_to_seabios() {
         let c = MachineConfig::from_toml(
-            "machine = \"pc\"\nfirmware = \"bios\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"",
+            "machine = \"q35\"\nfirmware = \"bios\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"",
         )
         .unwrap();
         let fw = c.resolved_firmware().unwrap();
@@ -745,23 +830,23 @@ mod tests {
 
     #[test]
     fn cdrom_requires_ahci_controller() {
-        let bad = "machine = \"pc\"\nfirmware = \"bios\"\ncdroms = [\"/c.iso\"]\nwork_dir = \"/tmp\"";
+        let bad = "machine = \"q35\"\nfirmware = \"bios\"\ncdroms = [\"/c.iso\"]\nwork_dir = \"/tmp\"";
         assert!(MachineConfig::from_toml(bad).is_err());
-        let ok = "machine = \"pc\"\nfirmware = \"bios\"\ncdroms = [\"/c.iso\"]\nwork_dir = \"/tmp\"\n[storage]\ncontroller = \"ahci\"";
+        let ok = "machine = \"q35\"\nfirmware = \"bios\"\ncdroms = [\"/c.iso\"]\nwork_dir = \"/tmp\"\n[storage]\ncontroller = \"ahci\"";
         assert!(MachineConfig::from_toml(ok).is_ok());
     }
 
     #[test]
     fn acpi_layouts_resolve_to_flags() {
         let c = MachineConfig::from_toml(
-            "machine = \"pc\"\nfirmware = \"bios\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[acpi]\nlayout = \"hurd\"",
+            "machine = \"q35\"\nfirmware = \"bios\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[acpi]\nlayout = \"hurd\"",
         )
         .unwrap();
         let f = c.acpi_flags();
         assert!(f.fseg_rsdp && f.v1_rsdp && f.madt_xapic);
 
         let c = MachineConfig::from_toml(
-            "machine = \"pc\"\nfirmware = \"bios\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[acpi]\nlayout = \"sculpt\"",
+            "machine = \"q35\"\nfirmware = \"bios\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[acpi]\nlayout = \"sculpt\"",
         )
         .unwrap();
         let f = c.acpi_flags();
@@ -778,54 +863,54 @@ mod tests {
 
     #[test]
     fn cpu_model_rejects_unknown_names() {
-        let bad = "machine = \"pc\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\ncpu = \"bogus\"\n";
+        let bad = "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\ncpu = \"bogus\"\n";
         assert!(MachineConfig::from_toml(bad).is_err());
-        let good = "machine = \"pc\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\ncpu = \"epyc-rome-v3\"\n";
+        let good = "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\ncpu = \"epyc-rome-v3\"\n";
         assert_eq!(MachineConfig::from_toml(good).unwrap().cpu, CpuModel::EpycRomeV3);
     }
 
     #[test]
     fn unknown_legacy_fields_are_rejected() {
-        let old = "machine = \"pc\"\nfirmware = \"bios\"\n[[disks]]\npath = \"/d\"\nahci = true\nwork_dir = \"/tmp\"\n";
+        let old = "machine = \"q35\"\nfirmware = \"bios\"\n[[disks]]\npath = \"/d\"\nahci = true\nwork_dir = \"/tmp\"\n";
         assert!(MachineConfig::from_toml(old).is_err());
-        let old2 = "machine = \"pc\"\nfirmware = \"bios\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[net]\ntap = \"x\"\n";
+        let old2 = "machine = \"q35\"\nfirmware = \"bios\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[net]\ntap = \"x\"\n";
         assert!(MachineConfig::from_toml(old2).is_err());
     }
 
     #[test]
     fn irq_defaults_to_msix_only_and_fallbacks_are_opt_in() {
         let c = MachineConfig::from_toml(
-            "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"",
+            "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"",
         )
         .unwrap();
         assert!(!c.irq.allow_msi, "MSI fallback is off by default");
         assert!(!c.irq.allow_intx_fallback, "INTx fallback is off by default");
         let c = MachineConfig::from_toml(
-            "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[irq]\nallow_msi = true\nallow_intx_fallback = true\n",
+            "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[irq]\nallow_msi = true\nallow_intx_fallback = true\n",
         )
         .unwrap();
         assert!(c.irq.allow_msi && c.irq.allow_intx_fallback);
-        let bad = "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[irq]\nbogus = true\n";
+        let bad = "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[irq]\nbogus = true\n";
         assert!(MachineConfig::from_toml(bad).is_err());
     }
 
     #[test]
     fn agent_forward_default_and_validation() {
-        let c = MachineConfig::from_toml("machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"").unwrap();
+        let c = MachineConfig::from_toml("machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"").unwrap();
         assert_eq!(c.agent.forward, "tcp:127.0.0.1:47590");
         let c = MachineConfig::from_toml(
-            "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nforward = \"unix:/run/ehyp/agent/a.sock\"\n",
+            "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nforward = \"unix:/run/ehyp/agent/a.sock\"\n",
         )
         .unwrap();
         assert_eq!(c.agent.forward, "unix:/run/ehyp/agent/a.sock");
         let c = MachineConfig::from_toml(
-            "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nforward = \"tcp:127.0.0.1:47600\"\n",
+            "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nforward = \"tcp:127.0.0.1:47600\"\n",
         )
         .unwrap();
         assert_eq!(c.agent.forward, "tcp:127.0.0.1:47600");
-        let bad = "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nforward = \"bogus\"\n";
+        let bad = "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nforward = \"bogus\"\n";
         assert!(MachineConfig::from_toml(bad).is_err());
-        let unknown = "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nport = 1\n";
+        let unknown = "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nport = 1\n";
         assert!(MachineConfig::from_toml(unknown).is_err());
     }
 
