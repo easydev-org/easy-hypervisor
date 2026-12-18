@@ -17,6 +17,8 @@ impl MicroVm {
         if config.machine != MachineKind::Pc {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }
+        let agent_forward = crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward)
+            .map_err(VmmError::Load)?;
         let fw = config
             .resolved_firmware()
             .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
@@ -464,7 +466,11 @@ impl MicroVm {
                 {
                     let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
                     // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
-                    n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    if let Some(t) = &agent_forward {
+                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
+                    } else {
+                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    }
                     let p = layout.plan.require("virtio-net")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                 }
@@ -481,7 +487,11 @@ impl MicroVm {
                 {
                     tracing::info!("NIC: e1000 (82540EM, PCI, level INTx)");
                     let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
-                    n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    if let Some(t) = &agent_forward {
+                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
+                    } else {
+                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    }
                     let p = layout.plan.require("e1000")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                 }
@@ -497,7 +507,11 @@ impl MicroVm {
                 {
                     tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
                     let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
-                    n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    if let Some(t) = &agent_forward {
+                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
+                    } else {
+                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    }
                     let p = layout.plan.require("e1000e")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                 }
@@ -1053,6 +1067,8 @@ impl MicroVm {
         if config.machine != MachineKind::Pc {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }
+        let agent_forward = crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward)
+            .map_err(VmmError::Load)?;
         let kernel_path = config
             .kernel
             .as_ref()
@@ -1212,7 +1228,11 @@ impl MicroVm {
                 #[cfg(feature = "dev-virtio-net")]
                 {
                     let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
-                    n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    if let Some(t) = &agent_forward {
+                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
+                    } else {
+                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    }
                     let p = layout.plan.require("virtio-net")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                 }
@@ -1226,7 +1246,11 @@ impl MicroVm {
                 {
                     tracing::info!("NIC: e1000 (82540EM, PCI, level INTx)");
                     let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
-                    n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    if let Some(t) = &agent_forward {
+                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
+                    } else {
+                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    }
                     let p = layout.plan.require("e1000")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                 }
@@ -1240,7 +1264,11 @@ impl MicroVm {
                 {
                     tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
                     let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
-                    n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    if let Some(t) = &agent_forward {
+                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
+                    } else {
+                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    }
                     let p = layout.plan.require("e1000e")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                 }

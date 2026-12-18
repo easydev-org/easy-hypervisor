@@ -135,6 +135,15 @@ pub(crate) fn multi_launch(map: &Arc<std::sync::Mutex<std::collections::HashMap<
     // Distinct per-VM work dir + serial log so sockets/logs never collide across VMs.
     cfg.work_dir = base.clone();
     cfg.serial_log = Some(format!("{base}/console.log"));
+    // Per-VM reverse-agent ingress: each VM child binds its OWN unix socket (`<base>/ingress.sock`,
+    // adopted as the multi-session AgentListener) and its slirp forwarder delivers guest
+    // 10.0.2.2:47590 there. This is the control-daemon split: no shared host port 47590, so any
+    // number of VMs can run concurrently and each keeps its own guest session. Unless the caller
+    // explicitly supplied [agent] forward, override it with this per-VM socket.
+    let ingress_sock = format!("{base}/ingress.sock");
+    if req.get("config").is_none() || cfg.agent.forward == easy_hypervisor_config::AgentConfig::default().forward {
+        cfg.agent.forward = format!("unix:{ingress_sock}");
+    }
     let toml = match cfg.to_toml() {
         Ok(t) => t,
         Err(e) => return err_json(&format!("serialize config: {e}")),
@@ -147,10 +156,14 @@ pub(crate) fn multi_launch(map: &Arc<std::sync::Mutex<std::collections::HashMap<
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("supervise").arg("--config").arg(&cfg_path)
         .arg("--sock").arg(format!("{base}/supervise.sock"));
-    // Agent listen: allocate a per-VM port? For simplicity the caller may pass agent_listen; else skip.
+    // The VM child owns its per-VM unix ingress (multi-session AgentListener); the config's
+    // [agent] forward is already set to that socket so the guest's 10.0.2.2:47590 reaches it.
     if let Some(al) = req.get("agent_listen").and_then(|v| v.as_str()) {
+        // Explicit override for remote/cross-host setups (e.g. tcp:0.0.0.0:47590).
         let al = al.replace("{vm_id}", vm_id);
         cmd.arg("--agent-listen").arg(al);
+    } else {
+        cmd.arg("--agent-listen").arg(format!("unix:{ingress_sock}"));
     }
     match cmd.spawn() {
         Ok(child) => {

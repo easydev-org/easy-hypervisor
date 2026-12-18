@@ -16,8 +16,10 @@
 //! buffer and emits data frames, retransmitting anything the guest has not acknowledged.
 
 use std::collections::HashMap;
-use std::net::TcpStream;
-use std::os::unix::io::AsRawFd;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,8 +42,114 @@ const DEFAULT_MSS: usize = 1460;
 /// Retransmit unacknowledged host→guest bytes after this long.
 const RETX: Duration = Duration::from_millis(250);
 
+/// Where the host-side end of a guest->host TCP connection is dialled. The guest still dials
+/// `10.0.2.2:47590`; only the host destination changes, which lets each VM point at its own
+/// control-daemon ingress (unix socket or dedicated TCP port) instead of the single shared
+/// `127.0.0.1:47590`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardTarget {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
+}
+
+impl Default for ForwardTarget {
+    fn default() -> Self {
+        ForwardTarget::Tcp(SocketAddr::from(([127, 0, 0, 1], DEFAULT_REVERSE_PORT)))
+    }
+}
+
+impl ForwardTarget {
+    /// Parse `tcp:127.0.0.1:47590` (or legacy `127.0.0.1:47590`) or `unix:/run/ehyp/agent.sock`.
+    pub fn parse(spec: &str) -> Result<ForwardTarget, String> {
+        let spec = spec.trim();
+        if let Some(path) = spec.strip_prefix("unix:") {
+            if path.is_empty() {
+                return Err("agent forward target `unix:` needs a path".into());
+            }
+            return Ok(ForwardTarget::Unix(PathBuf::from(path)));
+        }
+        let addr = spec.strip_prefix("tcp:").unwrap_or(spec);
+        addr.parse::<SocketAddr>()
+            .map(ForwardTarget::Tcp)
+            .map_err(|e| format!("agent forward target {spec:?}: {e}"))
+    }
+
+    /// Parse a `[agent] forward` config string; the default target returns `None` so callers keep
+    /// the legacy `TcpForwarder::new(47590, mac)` path unchanged.
+    pub fn from_config_spec(spec: &str) -> Result<Option<ForwardTarget>, String> {
+        let t = ForwardTarget::parse(spec)?;
+        if t == ForwardTarget::default() {
+            Ok(None)
+        } else {
+            Ok(Some(t))
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            ForwardTarget::Tcp(a) => format!("tcp:{a}"),
+            ForwardTarget::Unix(p) => format!("unix:{}", p.display()),
+        }
+    }
+}
+
+/// The host end of a forwarded connection: either a real TCP socket or a unix-domain socket
+/// (control-daemon per-VM ingress). Both are non-blocking and cloneable for the reader thread.
+enum HostStream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl HostStream {
+    fn connect(target: &ForwardTarget) -> std::io::Result<HostStream> {
+        match target {
+            ForwardTarget::Tcp(addr) => TcpStream::connect(addr).map(HostStream::Tcp),
+            ForwardTarget::Unix(path) => UnixStream::connect(path).map(HostStream::Unix),
+        }
+    }
+
+    fn try_clone(&self) -> std::io::Result<HostStream> {
+        match self {
+            HostStream::Tcp(s) => s.try_clone().map(HostStream::Tcp),
+            HostStream::Unix(s) => s.try_clone().map(HostStream::Unix),
+        }
+    }
+
+    fn set_nonblocking(&self) -> std::io::Result<()> {
+        match self {
+            HostStream::Tcp(s) => s.set_nonblocking(true),
+            HostStream::Unix(s) => s.set_nonblocking(true),
+        }
+    }
+
+}
+
+impl Read for HostStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            HostStream::Tcp(s) => s.read(buf),
+            HostStream::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for HostStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            HostStream::Tcp(s) => s.write(buf),
+            HostStream::Unix(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            HostStream::Tcp(s) => s.flush(),
+            HostStream::Unix(s) => s.flush(),
+        }
+    }
+}
+
 struct Conn {
-    host: TcpStream,
+    host: HostStream,
     /// The guest NIC MAC (learned from the SYN's ethernet src) — dst for frames we send to the guest.
     guest_mac: [u8; 6],
     guest_port: u16,
@@ -77,8 +185,10 @@ struct Conn {
 
 /// The forwarder: owns live connections keyed by guest source port.
 pub struct TcpForwarder {
-    /// The one host service we bridge (47590 for the reverse agent by default).
+    /// The guest-visible destination port we match on (47590 for the reverse agent).
     host_port: u16,
+    /// Where the host-side end is dialled (TCP address or unix socket).
+    target: ForwardTarget,
     conns: HashMap<u16, Conn>,
     /// Monotonic ISN generator.
     isn: AtomicU16,
@@ -93,9 +203,28 @@ pub struct ForwardResult {
     pub handled: bool,
 }
 
+fn self_with_target(listen_port: u16, target: ForwardTarget, mac: [u8; 6]) -> TcpForwarder {
+    TcpForwarder { host_port: listen_port, target, conns: HashMap::new(), isn: AtomicU16::new(0x1000), mac }
+}
+
 impl TcpForwarder {
+    /// Forward guest `10.0.2.2:<host_port>` to host `127.0.0.1:<host_port>` (legacy/shared mode).
     pub fn new(host_port: u16, mac: [u8; 6]) -> Self {
-        TcpForwarder { host_port, conns: HashMap::new(), isn: AtomicU16::new(0x1000), mac }
+        self_with_target(
+            host_port,
+            ForwardTarget::Tcp(SocketAddr::from(([127, 0, 0, 1], host_port))),
+            mac,
+        )
+    }
+
+    /// Forward guest `10.0.2.2:<listen_port>` to an explicit host target (e.g. a per-VM control
+    /// daemon unix socket), leaving the guest-side address unchanged.
+    pub fn new_to(listen_port: u16, target: ForwardTarget, mac: [u8; 6]) -> Self {
+        self_with_target(listen_port, target, mac)
+    }
+
+    pub fn target(&self) -> &ForwardTarget {
+        &self.target
     }
 
     fn isn(&self) -> u32 {
@@ -169,11 +298,9 @@ impl TcpForwarder {
         // New connection: dial the host service and emit SYN-ACK.
         if syn && !self.conns.contains_key(&sport) {
             let peer_mss = Self::syn_mss(tcp, data_off);
-            match TcpStream::connect(("127.0.0.1", self.host_port)) {
+            match HostStream::connect(&self.target) {
                 Ok(stream) => {
-                    unsafe {
-                        libc::fcntl(stream.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
-                    }
+                    let _ = stream.set_nonblocking();
                     let my_isn = self.isn();
                     let to_guest: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
                     let eof = Arc::new(AtomicBool::new(false));
@@ -184,7 +311,6 @@ impl TcpForwarder {
                     let tg = to_guest.clone();
                     let eof_w = eof.clone();
                     std::thread::spawn(move || {
-                        use std::io::Read;
                         let mut buf = [0u8; 8192];
                         loop {
                             match rs.read(&mut buf) {
@@ -230,7 +356,7 @@ impl TcpForwarder {
                 Err(_) => {
                     // Emit RST so the client fails fast instead of hanging.
                     let conn = Conn {
-                        host: match TcpStream::connect(("127.0.0.1", 1)) {
+                        host: match HostStream::connect(&ForwardTarget::Tcp(SocketAddr::from(([127, 0, 0, 1], 1)))) {
                             Ok(s) => s,
                             Err(_) => return out,
                         },
@@ -277,7 +403,6 @@ impl TcpForwarder {
             if !payload.is_empty() {
                 let adv = seq.wrapping_sub(conn.rcv_nxt);
                 if adv == 0 {
-                    use std::io::Write;
                     let _ = conn.host.write_all(payload);
                     conn.rcv_nxt = conn.rcv_nxt.wrapping_add(payload.len() as u32);
                 }
@@ -445,4 +570,76 @@ impl TcpForwarder {
         f
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_target_parse() {
+        assert_eq!(
+            ForwardTarget::parse("127.0.0.1:47590").unwrap(),
+            ForwardTarget::Tcp(SocketAddr::from(([127, 0, 0, 1], 47590)))
+        );
+        assert_eq!(
+            ForwardTarget::parse("tcp:127.0.0.1:47600").unwrap(),
+            ForwardTarget::Tcp(SocketAddr::from(([127, 0, 0, 1], 47600)))
+        );
+        assert_eq!(
+            ForwardTarget::parse("unix:/run/ehyp/agent/vm1.sock").unwrap(),
+            ForwardTarget::Unix(PathBuf::from("/run/ehyp/agent/vm1.sock"))
+        );
+        assert!(ForwardTarget::parse("unix:").is_err());
+        assert!(ForwardTarget::parse("bogus").is_err());
+        assert_eq!(
+            ForwardTarget::from_config_spec("tcp:127.0.0.1:47590").unwrap(),
+            None,
+            "the default target keeps the legacy TcpForwarder::new path"
+        );
+        assert_eq!(
+            ForwardTarget::from_config_spec("unix:/tmp/a.sock").unwrap(),
+            Some(ForwardTarget::Unix(PathBuf::from("/tmp/a.sock")))
+        );
+    }
+
+    #[test]
+    fn unix_target_dials_the_socket() {
+        // A unix listener standing in for a per-VM control-daemon ingress.
+        let path = std::env::temp_dir().join(format!("ehyp-fwd-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut fwd = TcpForwarder::new_to(
+            DEFAULT_REVERSE_PORT,
+            ForwardTarget::Unix(path.clone()),
+            [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02],
+        );
+        // Build a minimal guest SYN (Ethernet + IPv4 + TCP) to 10.0.2.2:47590.
+        let mut frame = vec![0u8; 14 + 20 + 20];
+        frame[0..6].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let ip = &mut frame[14..34];
+        ip[0] = 0x45;
+        ip[9] = 6;
+        ip[12..16].copy_from_slice(&[10, 0, 2, 15]);
+        ip[16..20].copy_from_slice(&[10, 0, 2, 2]);
+        let tcp = &mut frame[34..54];
+        tcp[0..2].copy_from_slice(&40000u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&47590u16.to_be_bytes());
+        tcp[12] = 0x50;
+        tcp[13] = 0x02; // SYN
+        let r = fwd.on_guest_frame(&frame);
+        assert!(r.handled);
+        assert_eq!(r.frames.len(), 1, "SYN-ACK returned when the unix target accepts");
+        assert_eq!(r.frames[0][12..14], [0x08, 0x00]);
+        let tcp13 = r.frames[0][34 + 13];
+        assert_eq!(tcp13 & 0x12, 0x12, "SYN+ACK flags");
+        // The listener actually got a connection.
+        let (mut conn, _) = l.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 1];
+        let _ = conn.read(&mut buf).ok();
+        let _ = std::fs::remove_file(&path);
+    }
 }

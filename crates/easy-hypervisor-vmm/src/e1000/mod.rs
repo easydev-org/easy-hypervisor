@@ -262,6 +262,11 @@ impl E1000 {
         self.forwarder = Some(TcpForwarder::new(host_port, GATEWAY_MAC));
     }
 
+    /// Forward guest 10.0.2.2:47590 to an explicit host target (per-VM control-daemon ingress).
+    pub fn enable_forwarder_to(&mut self, listen_port: u16, target: crate::net_forward::ForwardTarget) {
+        self.forwarder = Some(TcpForwarder::new_to(listen_port, target, GATEWAY_MAC));
+    }
+
     fn reg(&self, off: u64) -> u32 {
         let i = (off as usize) >> 2;
         self.regs.get(i).copied().unwrap_or(0)

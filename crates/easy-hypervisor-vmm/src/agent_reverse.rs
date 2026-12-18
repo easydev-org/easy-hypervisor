@@ -130,8 +130,59 @@ pub struct AgentSession {
     inner: Arc<SessionInner>,
 }
 
+/// The accepted guest connection: TCP (a guest dialling a directly-reachable listener) or unix
+/// (the VM's own TcpForwarder connecting to a per-VM control-daemon ingress socket).
+pub enum AgentStream {
+    Tcp(TcpStream),
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl AgentStream {
+    fn set_nodelay(&self) {
+        if let AgentStream::Tcp(s) = self {
+            let _ = s.set_nodelay(true);
+        }
+    }
+    fn set_read_timeout(&self, d: Option<std::time::Duration>) {
+        match self {
+            AgentStream::Tcp(s) => { let _ = s.set_read_timeout(d); }
+            AgentStream::Unix(s) => { let _ = s.set_read_timeout(d); }
+        }
+    }
+    fn set_write_timeout(&self, d: Option<std::time::Duration>) {
+        match self {
+            AgentStream::Tcp(s) => { let _ = s.set_write_timeout(d); }
+            AgentStream::Unix(s) => { let _ = s.set_write_timeout(d); }
+        }
+    }
+}
+
+impl Read for AgentStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            AgentStream::Tcp(s) => s.read(buf),
+            AgentStream::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for AgentStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            AgentStream::Tcp(s) => s.write(buf),
+            AgentStream::Unix(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            AgentStream::Tcp(s) => s.flush(),
+            AgentStream::Unix(s) => s.flush(),
+        }
+    }
+}
+
 struct SessionInner {
-    stream: Mutex<TcpStream>,
+    stream: Mutex<AgentStream>,
     next_id: AtomicU64,
     /// Shared secret the guest expects in every frame's `auth` (empty disables the check).
     token: String,
@@ -142,9 +193,19 @@ struct SessionInner {
 impl AgentSession {
     /// Wrap an accepted TCP connection.
     pub fn new(stream: TcpStream, token: String) -> Self {
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(120)));
+        Self::new_stream(AgentStream::Tcp(stream), token)
+    }
+
+    /// Wrap an accepted unix-socket connection.
+    pub fn from_unix(stream: std::os::unix::net::UnixStream, token: String) -> Self {
+        Self::new_stream(AgentStream::Unix(stream), token)
+    }
+
+    /// Wrap an accepted stream (TCP or unix).
+    pub fn new_stream(stream: AgentStream, token: String) -> Self {
+        stream.set_nodelay();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(120)));
         AgentSession {
             inner: Arc::new(SessionInner {
                 stream: Mutex::new(stream),
@@ -152,6 +213,15 @@ impl AgentSession {
                 token,
                 alive: AtomicBool::new(true),
             }),
+        }
+    }
+
+    /// Stable identity used in the listener's session table (peer address for TCP; "unix" for a
+    /// forwarded local connection).
+    pub fn peer_label(&self) -> String {
+        match &*self.inner.stream.lock().unwrap_or_else(|e| e.into_inner()) {
+            AgentStream::Tcp(s) => s.peer_addr().map(|a| a.to_string()).unwrap_or_default(),
+            AgentStream::Unix(_) => "unix".to_string(),
         }
     }
 
@@ -178,7 +248,7 @@ impl AgentSession {
             msg: Some(pb::frame::Msg::Req(req)),
         };
         write_frame(&mut *stream, &frame)?;
-        let _ = stream.set_read_timeout(Some(timeout));
+        stream.set_read_timeout(Some(timeout));
         loop {
             let fr = match read_frame(&mut *stream) {
                 Ok(f) => f,
@@ -386,14 +456,22 @@ pub struct DirEntry {
     pub symlink: bool,
 }
 
-/// The listener: binds the bridge address and accepts the guest agent's outbound connection.
-///
-/// IT KEEPS ONLY THE LATEST CONNECTION. easyvm's daemon does the same: a guest that restarted its agent
-/// (or a stray connect) must not shadow a live one, so a new connection that answers `ping` replaces
-/// the current session, and the old one is dropped.
+/// Session table keyed by VM id (multi-VM control daemon) or by a single default id ("").
+/// Each live connection is kept independently, so several guests can be connected at once without
+/// replacing each other.
+type SessionTable = Arc<Mutex<std::collections::HashMap<String, AgentSession>>>;
+
+/// The listener: binds one ingress (TCP address or unix socket) and accepts guest agent
+/// connections. In single-VM mode every accepted connection is stored under the default id `""`;
+/// in multi-VM mode a per-VM ingress socket corresponds to one `vm_id` (see [`Self::bind_unix`]).
 pub struct AgentListener {
-    session: Arc<Mutex<Option<AgentSession>>>,
-    local: std::net::SocketAddr,
+    sessions: SessionTable,
+    /// The bound address for TCP listeners (`None` for a unix-socket ingress).
+    local: Option<std::net::SocketAddr>,
+    /// The bound socket path for unix listeners (`None` for TCP).
+    unix_path: Option<std::path::PathBuf>,
+    /// Default id assigned to connections adopted by the accept loop.
+    id: String,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -403,9 +481,9 @@ impl AgentListener {
     pub fn bind(listen: &str, token: String) -> std::io::Result<AgentListener> {
         let listener = TcpListener::bind(listen)?;
         let local = listener.local_addr()?;
-        let session = Arc::new(Mutex::new(None::<AgentSession>));
+        let sessions: SessionTable = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let sess = session.clone();
+        let sess = sessions.clone();
         let sd = shutdown.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -416,38 +494,99 @@ impl AgentListener {
                     Ok(s) => {
                         let sess = sess.clone();
                         let token = token.clone();
-                        std::thread::spawn(move || adopt_connection(s, sess, token));
+                        std::thread::spawn(move || adopt_connection(AgentStream::Tcp(s), sess, token, String::new()));
                     }
                     Err(e) => tracing::debug!(err = %e, "agent reverse accept failed"),
                 }
             }
         });
-        Ok(AgentListener {
-            session,
-            local,
-            shutdown,
-        })
+        Ok(AgentListener { sessions, local: Some(local), unix_path: None, id: String::new(), shutdown })
     }
 
-    pub fn local_addr(&self) -> std::net::SocketAddr {
+    /// Bind a per-VM unix-socket ingress (`unix:/path`) and adopt every connection under `id`
+    /// (typically the `vm_id`). Removes a stale socket file first; the file is left for the OS to
+    /// clean on process exit.
+    pub fn bind_unix(path: &str, id: &str, token: String) -> std::io::Result<AgentListener> {
+        let p = std::path::PathBuf::from(path);
+        let _ = std::fs::remove_file(&p);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let listener = std::os::unix::net::UnixListener::bind(&p)?;
+        let sessions: SessionTable = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sess = sessions.clone();
+        let sd = shutdown.clone();
+        let id_for_loop = id.to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if sd.load(Ordering::SeqCst) {
+                    break;
+                }
+                match stream {
+                    Ok(s) => {
+                        let sess = sess.clone();
+                        let token = token.clone();
+                        let id = id_for_loop.clone();
+                        std::thread::spawn(move || adopt_connection(AgentStream::Unix(s), sess, token, id));
+                    }
+                    Err(e) => tracing::debug!(err = %e, "agent unix accept failed"),
+                }
+            }
+        });
+        Ok(AgentListener { sessions, local: None, unix_path: Some(p), id: id.to_string(), shutdown })
+    }
+
+    pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.local
     }
 
-    /// The current live session, if a guest agent is connected and still answers.
+    pub fn unix_path(&self) -> Option<&std::path::Path> {
+        self.unix_path.as_deref()
+    }
+
+    /// The default session id adopted by this listener ("" for single-VM TCP listeners).
+    pub fn default_id(&self) -> &str {
+        &self.id
+    }
+
+    /// The current live session for `id` (the default id for single-VM servers).
     pub fn session(&self) -> Option<AgentSession> {
-        let s = self
-            .session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        self.session_for(&self.id)
+    }
+
+    /// The current live session for a specific VM id.
+    pub fn session_for(&self, id: &str) -> Option<AgentSession> {
+        let g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let s = g.get(id).cloned();
         s.filter(|x| x.is_alive())
+    }
+
+    /// All live session ids.
+    pub fn session_ids(&self) -> Vec<String> {
+        let g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().filter(|(_, s)| s.is_alive()).map(|(k, _)| k.clone()).collect()
+    }
+
+    /// Register an externally accepted session under `id` (used by the control daemon when it wraps
+    /// an ingress with its own accept loop, e.g. cross-host TCP with a vm_id header).
+    pub fn adopt(&self, id: &str, sess: AgentSession) {
+        let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = g.insert(id.to_string(), sess) {
+            old.inner.alive.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Block until a guest agent connects (or `timeout` elapses), returning a live session.
     pub fn wait_session(&self, timeout: std::time::Duration) -> Result<AgentSession, AgentError> {
+        self.wait_session_for(&self.id, timeout)
+    }
+
+    /// Block until the guest agent registered under `id` connects.
+    pub fn wait_session_for(&self, id: &str, timeout: std::time::Duration) -> Result<AgentSession, AgentError> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if let Some(s) = self.session() {
+            if let Some(s) = self.session_for(id) {
                 return Ok(s);
             }
             if std::time::Instant::now() >= deadline {
@@ -459,23 +598,26 @@ impl AgentListener {
 
     pub fn close(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Some(p) = &self.unix_path {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
 /// Adopt one accepted connection if it answers `ping`; otherwise close it (a stray connect).
-fn adopt_connection(stream: TcpStream, slot: Arc<Mutex<Option<AgentSession>>>, token: String) {
-    let sess = AgentSession::new(stream, token);
+fn adopt_connection(stream: AgentStream, sessions: SessionTable, token: String, id: String) {
+    let sess = AgentSession::new_stream(stream, token);
     if sess.ping().is_err() {
-        tracing::debug!("agent reverse: connection did not answer ping; ignoring");
+        tracing::debug!(id = %id, "agent reverse: connection did not answer ping; ignoring");
         return;
     }
-    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(old) = g.as_ref() {
+    let peer = sess.peer_label();
+    let mut g = sessions.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = g.insert(id.clone(), sess) {
         old.inner.alive.store(false, Ordering::SeqCst);
     }
-    *g = Some(sess);
-    tracing::info!("agent reverse: guest agent connected and pinged");
+    tracing::info!(id = %id, %peer, "agent reverse: guest agent connected and pinged");
 }
 
 #[cfg(test)]
@@ -538,7 +680,7 @@ mod tests {
             return;
         }
         let l = AgentListener::bind("127.0.0.1:0", String::new()).unwrap();
-        let addr = l.local_addr();
+        let addr = l.local_addr().unwrap();
         let mut child = std::process::Command::new(&bin)
             .args(["-connect", &addr.to_string()])
             .spawn()
@@ -579,9 +721,67 @@ mod tests {
     }
 
     #[test]
+    fn listener_keeps_multiple_sessions() {
+        let l = AgentListener::bind("127.0.0.1:0", String::new()).unwrap();
+        spawn_fake_agent(l.local_addr().unwrap());
+        let s = l.wait_session(std::time::Duration::from_secs(5)).unwrap();
+        assert!(s.ping().unwrap());
+        // A second simultaneous connection must not replace the first when adopted under another id.
+        // The listener's accept loop already pings every connection it accepts and registers it under
+        // the default id, so take the live session and re-register it under "vm2" (mirrors the
+        // control daemon adopting per-VM connections).
+        let s2 = l.session().expect("second session");
+        l.adopt("vm2", s2);
+        assert!(l.session_for("").is_some(), "default session survives");
+        assert!(l.session_for("vm2").is_some(), "second session kept");
+        assert!(l.session_ids().len() >= 2);
+        l.close();
+    }
+
+    #[test]
+    fn unix_listener_accepts_and_ids_session() {
+        let path = std::env::temp_dir().join(format!("ehyp-agent-test-{}.sock", std::process::id()));
+        let l = AgentListener::bind_unix(&path.to_string_lossy(), "vmA", String::new()).unwrap();
+        let p2 = path.clone();
+        spawn_fake_agent_unix(p2);
+        let s = l
+            .wait_session_for("vmA", std::time::Duration::from_secs(5))
+            .expect("unix session");
+        assert!(s.ping().unwrap());
+        assert!(l.local_addr().is_none());
+        assert_eq!(l.default_id(), "vmA");
+        l.close();
+        assert!(!path.exists());
+    }
+
+    fn spawn_fake_agent_unix(path: std::path::PathBuf) {
+        std::thread::spawn(move || {
+            let mut s = std::os::unix::net::UnixStream::connect(path).expect("connect unix listener");
+            loop {
+                let fr = match read_frame(&mut s) {
+                    Ok(f) => f,
+                    Err(_) => return,
+                };
+                let Some(pb::frame::Msg::Req(req)) = fr.msg else { continue };
+                let body = match req.op {
+                    Some(pb::request::Op::Ping(_)) => Some(pb::reply::Body::Ping(pb::PingReply { pong: true })),
+                    _ => None,
+                };
+                let out = pb::Frame {
+                    id: fr.id,
+                    msg: Some(pb::frame::Msg::Reply(pb::Reply { ok: true, error: None, body })),
+                };
+                if write_frame(&mut s, &out).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    #[test]
     fn listener_accepts_and_pings() {
         let l = AgentListener::bind("127.0.0.1:0", String::new()).unwrap();
-        spawn_fake_agent(l.local_addr());
+        spawn_fake_agent(l.local_addr().unwrap());
         let sess = l
             .wait_session(std::time::Duration::from_secs(5))
             .expect("session");

@@ -131,7 +131,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             Some(addr) => {
                 let l = easy_hypervisor_vmm::agent_reverse::AgentListener::bind(addr, agent_token.clone())
                     .map_err(|e| anyhow::anyhow!("--agent-listen {addr}: {e}"))?;
-                tracing::info!(addr = %l.local_addr(), "agent reverse listener bound (guest dials out here)");
+                tracing::info!(addr = ?l.local_addr(), "agent reverse listener bound (guest dials out here)");
                 Some(std::sync::Arc::new(l))
             }
             None => None,
@@ -767,7 +767,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         let sock_path = format!("{}/agent.sock", config.work_dir.trim_end_matches('/'));
         match crate::agent_service::AgentService::start(addr, agent_token.clone(), sock_path.clone()) {
             Ok(svc) => {
-                tracing::info!(listen = %svc.listen_addr, sock = %svc.sock_path,
+                tracing::info!(listen = ?svc.listen_addr, sock = %svc.sock_path,
                     "agent channel (data plane): guest dials out here; leader talks over agent.sock");
                 Some(svc)
             }

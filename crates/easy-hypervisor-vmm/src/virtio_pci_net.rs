@@ -116,6 +116,12 @@ impl VirtioPciNet {
         self.core.forwarder = Some(crate::net_forward::TcpForwarder::new(host_port, mac));
     }
 
+    /// Forward guest 10.0.2.2:47590 to an explicit host target (per-VM control-daemon ingress).
+    pub fn enable_forwarder_to(&mut self, listen_port: u16, target: crate::net_forward::ForwardTarget) {
+        let mac = self.core.mac_for_forwarder();
+        self.core.forwarder = Some(crate::net_forward::TcpForwarder::new_to(listen_port, target, mac));
+    }
+
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
         let qi = (self.queue_select as usize).min(NUM_QUEUES as usize - 1);

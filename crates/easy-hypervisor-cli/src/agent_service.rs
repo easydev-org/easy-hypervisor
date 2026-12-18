@@ -26,7 +26,8 @@ use std::io::{BufRead, BufReader, Write};
 mod proto_impl {
     use super::*;
 pub struct AgentService {
-    pub listen_addr: std::net::SocketAddr,
+    /// Bound TCP address (None for a per-VM unix-socket ingress).
+    pub listen_addr: Option<std::net::SocketAddr>,
     pub sock_path: String,
 }
 
@@ -65,7 +66,7 @@ impl AgentService {
                 }
                 let _ = std::fs::remove_file(&sock_for_thread);
             })?;
-        tracing::info!(listen = %listen_addr, sock = %sock_path,
+        tracing::info!(listen = ?listen_addr, sock = %sock_path,
             "agent channel (data plane interface) served over unix socket");
         Ok(())
     }
@@ -77,11 +78,15 @@ impl AgentService {
         token: String,
         sock_path: String,
     ) -> std::io::Result<AgentService> {
-        let listener = Arc::new(
+        let listener = Arc::new(if let Some(path) = listen.strip_prefix("unix:") {
+            AgentListener::bind_unix(path, "", token).map_err(|e| {
+                std::io::Error::new(e.kind(), format!("agent-listen {listen}: {e}"))
+            })?
+        } else {
             AgentListener::bind(listen, token).map_err(|e| {
                 std::io::Error::new(e.kind(), format!("agent-listen {listen}: {e}"))
-            })?,
-        );
+            })?
+        });
         let listen_addr = listener.local_addr();
 
         // Bind the leader-facing unix socket now (so clients don't race), then serve it on a thread.

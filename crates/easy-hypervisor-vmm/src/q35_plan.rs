@@ -300,6 +300,7 @@ mod tests {
                 allow_intx_fallback: true,
             },
             debug: DebugConfig::default(),
+            agent: Default::default(),
             share: None,
             metrics: None,
             metrics_interval_secs: None,

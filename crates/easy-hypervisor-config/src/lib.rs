@@ -430,6 +430,47 @@ pub struct DebugConfig {
     pub gdb: String,
 }
 
+/// `[agent]`: where the in-VM slirp forwarder delivers the guest's reverse-agent connection.
+///
+/// The guest always dials `10.0.2.2:47590` (or `172.30.0.1:47590`); this setting only changes the
+/// HOST side, so several VMs can point at distinct control-daemon ingresses (per-VM unix sockets
+/// or per-VM TCP ports) instead of all sharing `127.0.0.1:47590`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    /// Host target: `tcp:127.0.0.1:47590` (default), `127.0.0.1:47590`, or `unix:/run/ehyp/agent/<vm>.sock`.
+    #[serde(default = "default_agent_forward")]
+    pub forward: String,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        AgentConfig { forward: default_agent_forward() }
+    }
+}
+
+fn default_agent_forward() -> String {
+    "tcp:127.0.0.1:47590".to_string()
+}
+
+impl AgentConfig {
+    /// Validate the `forward` spec syntax at parse/validation time (the VMM parses it again into
+    /// `net_forward::ForwardTarget`). Accepts `tcp:<ip:port>`, `<ip:port>`, or `unix:<path>`.
+    pub fn validate_forward(&self) -> anyhow::Result<()> {
+        let s = self.forward.trim();
+        if let Some(path) = s.strip_prefix("unix:") {
+            if path.is_empty() {
+                anyhow::bail!("[agent] forward = \"unix:\" needs a socket path");
+            }
+            return Ok(());
+        }
+        let addr = s.strip_prefix("tcp:").unwrap_or(s);
+        addr.parse::<std::net::SocketAddr>()
+            .map_err(|e| anyhow::anyhow!("[agent] forward = {:?}: {e}", self.forward))?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metrics {
     pub listen: String,
@@ -520,6 +561,9 @@ pub struct MachineConfig {
     pub irq: IrqConfig,
     #[serde(default)]
     pub debug: DebugConfig,
+    /// Reverse-agent forwarder host target (`[agent] forward`).
+    #[serde(default)]
+    pub agent: AgentConfig,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<Share>,
@@ -604,6 +648,7 @@ impl MachineConfig {
                 }
             }
         }
+        self.agent.validate_forward()?;
         let disks = self.resolved_disks();
         if disks.is_empty() && self.cdroms.is_empty() && self.machine == MachineKind::Pc {
             anyhow::bail!("the pc machine needs at least one disk (or a `cdroms` entry)");
@@ -762,6 +807,26 @@ mod tests {
         assert!(c.irq.allow_msi && c.irq.allow_intx_fallback);
         let bad = "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[irq]\nbogus = true\n";
         assert!(MachineConfig::from_toml(bad).is_err());
+    }
+
+    #[test]
+    fn agent_forward_default_and_validation() {
+        let c = MachineConfig::from_toml("machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"").unwrap();
+        assert_eq!(c.agent.forward, "tcp:127.0.0.1:47590");
+        let c = MachineConfig::from_toml(
+            "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nforward = \"unix:/run/ehyp/agent/a.sock\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.agent.forward, "unix:/run/ehyp/agent/a.sock");
+        let c = MachineConfig::from_toml(
+            "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nforward = \"tcp:127.0.0.1:47600\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.agent.forward, "tcp:127.0.0.1:47600");
+        let bad = "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nforward = \"bogus\"\n";
+        assert!(MachineConfig::from_toml(bad).is_err());
+        let unknown = "machine = \"pc\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[agent]\nport = 1\n";
+        assert!(MachineConfig::from_toml(unknown).is_err());
     }
 
     #[test]
