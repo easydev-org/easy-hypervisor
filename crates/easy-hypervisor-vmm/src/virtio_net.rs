@@ -257,24 +257,47 @@ impl VirtioNetMmio {
         let mut ring = std::mem::take(&mut self.queues[2]);
         let mut new_mac = self.mac;
         let _ = ring.drain(mem, |_head, chain| {
-            // Gather the command bytes (class u8, command u8, then command-specific data).
+            // Gather the command bytes from the read-only descriptors (class u8, cmd u8, args),
+            // and remember the writable ack descriptor (virtio-net ctrl: 1-byte ack status).
             let mut buf = Vec::new();
+            let mut ack: Option<&virtio_ring::Desc> = None;
             for d in chain.iter() {
-                let mut b = vec![0u8; d.len as usize];
-                if mem.read_bytes(d.addr, &mut b).is_ok() {
-                    buf.extend_from_slice(&b);
+                if d.write_only() {
+                    if ack.is_none() {
+                        ack = Some(d);
+                    }
+                } else {
+                    let mut b = vec![0u8; d.len as usize];
+                    if mem.read_bytes(d.addr, &mut b).is_ok() {
+                        buf.extend_from_slice(&b);
+                    }
                 }
             }
+            let mut status: u8 = 0; // VIRTIO_NET_OK
             if buf.len() >= 2 {
                 let class = buf[0];
                 let cmd = buf[1];
                 // VIRTIO_NET_CTRL_MAC (1) / VIRTIO_NET_CTRL_MAC_ADDR_SET (1): bytes 2..8 are the MAC.
-                if class == 1 && cmd == 1 && buf.len() >= 8 {
-                    new_mac.copy_from_slice(&buf[2..8]);
+                if class == 1 && cmd == 1 {
+                    if buf.len() >= 8 {
+                        new_mac.copy_from_slice(&buf[2..8]);
+                    } else {
+                        status = 1; // VIRTIO_NET_ERR
+                    }
                 }
-                // VIRTIO_NET_CTRL_RX (0) etc.: nothing to do, just ACK below.
+                // VIRTIO_NET_CTRL_RX (0) / VLAN / ANNOUNCE / MQ / GUEST_OFFLOADS: ack OK.
+                // MEASURED on Windows Server 2025 (NetKVM modern): returning OK with used_len=0 and
+                // no ack byte made the driver time out, reset the device and report
+                // CM_PROB_FAILED_POST_START (43). qemu writes the 1-byte status into the writable
+                // descriptor and reports used_len=1.
             }
-            Some(0) // ack: used_len = 0
+            if let Some(d) = ack {
+                if d.len >= 1 {
+                    let _ = mem.write_bytes(d.addr, &[status]);
+                }
+                return Some(if d.len >= 1 { 1 } else { 0 });
+            }
+            Some(0)
         });
         self.queues[2] = ring;
         self.mac = new_mac;

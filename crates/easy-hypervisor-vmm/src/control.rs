@@ -27,10 +27,6 @@ pub(crate) static BSP_TIMER_VEC: AtomicU8 = AtomicU8::new(0);
 /// waiting on its LAPIC timer — MEASURED: KVM_SIGNAL_MSI answers 1 (not delivered) for the same
 /// vector, so AROS idled forever at rip=0x17ce198 while never touching the PIT.
 pub(crate) static TIMER_IRQ_PENDING: AtomicBool = AtomicBool::new(false);
-/// Set by the HTTP `key` handler the moment a keystroke is queued for the guest. The i8042 trace
-/// only starts recording after this flips, so a boot-time burst of controller polls (which exhausts
-/// any fixed log budget long before a prompt appears) cannot hide the window that matters.
-pub static PS2_INJECT_ARMED: AtomicBool = AtomicBool::new(false);
 /// Last sampled guest RIP and CR3 (diagnostic; set by the EHYP_RIP_SAMPLE hook in vp.rs). Used to
 /// page-table-walk to physical memory and dump the code a spinning guest is executing.
 pub(crate) static SAMPLE_RIP: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +61,9 @@ pub fn take_reset() -> bool {
 /// loop consumes it to reset the device model to power-on state (virtio queues/ISR/MSI, PIT, IOAPIC,
 /// i8042), the equivalent of qemu's machine reset.
 pub static DEVICE_RESET_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the KVM vCPU should answer forwarded IA32_MPERF/APERF RDMSR (macOS recipe).
+pub static MPERF_FIX: AtomicBool = AtomicBool::new(false);
 
 /// Set by `pause_vm()`; the run loop stops entering KVM_RUN and spin-holds (sleeping) until cleared.
 /// Snapshot, and the daemon's pause, use this: the vCPU must be OUTSIDE KVM_RUN so its full state can be

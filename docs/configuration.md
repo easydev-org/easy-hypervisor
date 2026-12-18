@@ -67,6 +67,8 @@ device = "stdvga"
 machine = "pc"                   # "pc" | "microvm"
 chipset = "q35"                  # "q35" (default) | "i440fx" (Haiku and legacy-BIOS guests)
 memory_mib = 2048
+# memory_low_mib = 2048          # max RAM below the 4 GiB PCI hole (default 3072); rest goes above 4 GiB
+mperf_fix = false                # answer forwarded IA32_MPERF/APERF RDMSR (macOS XNU clock)
 vcpus = 1                        # >1 implies smp = true
 cpu = "skylake-client-v4"        # skylake-client-v4 | x86-64-v3 | epyc-rome-v3 | host
 irqchip = "kernel"               # pc default "kernel"; microvm default "split"
@@ -105,12 +107,14 @@ second_disk = "nvme"             # nvme | virtio-blk | virtio-blk-legacy (slot 5
 
 # ---- display ----
 [display]
-device = "virtio-gpu"            # virtio-gpu | stdvga | none
+device = "virtio-gpu"            # virtio-gpu | virtio-vga | stdvga | none
 vnc = "127.0.0.1:5900"           # omit for headless / screen.png only
 width = 1024
 height = 768
 vga_compat = false               # virtio-gpu class 0x0300 (BlissOS)
 vgabios = "/usr/share/seabios/vgabios-stdvga.bin"   # optional stdvga ROM override
+ramfb = false                    # back the display linear framebuffer with KVM RAM (macOS WindowServer)
+sercon = false                   # also add the OVMF serial console next to graphics
 
 # ---- network ----
 [network]
@@ -123,6 +127,7 @@ up = false                       # attach the real TAP when tap is set
 # ---- input / platform devices ----
 [input]
 xhci = false                     # qemu-xhci + HID keyboard/tablet (Windows/macOS)
+xhci_ports = 2                   # 2 (compact) | 8 (qemu-xhci root-port layout; macOS recipe)
 virtio_input = false             # virtio-input over virtio-mmio
 applesmc = false                 # AppleSMC at I/O 0x300 (macOS)
 
@@ -141,6 +146,7 @@ bios_rsdp_loader = false
 reserved_page = false
 top_reserved = false
 e820_qemu = false
+cpus = false                     # qemu \_SB.CPUS ACPI0010 container + CPLK (macOS AP bring-up)
 
 # ---- interrupt fallback policy ----
 [irq]
@@ -193,6 +199,52 @@ tables = true            # false for the BSD acpi=off MP-table layout
 ```
 
 `microvm` defaults to `irqchip = "split"` (qemu `-M microvm` parity); `pc` defaults to `"kernel"`.
+
+### macOS (OpenCore) recipe
+
+```toml
+machine = "pc"
+memory_mib = 12288
+memory_low_mib = 2048            # 2 GiB low + 10 GiB above 4 GiB (XNU DMA stays < 2 GiB)
+vcpus = 4
+irqchip = "kernel"
+mperf_fix = true                 # IA32_MPERF/APERF RDMSR fix-up
+timer_tick_us = 1000
+work_dir = "/tmp/ehyp/macos"
+[display]
+device = "virtio-vga"            # qemu virtio-vga shape (1af4:1050, class 0x0300, VGA ROM)
+ramfb = true                     # RAM-backed 8 MiB BAR0 VRAM (no MMIO trap per pixel write)
+sercon = true
+width = 1920
+height = 1080
+[firmware]
+code = "/path/to/macos.rom"
+vars = "/tmp/ehyp/macos/macos.vars"
+[[disks]]
+path = "/path/to/boot.img"
+overlay = false
+[[disks]]
+path = "/path/to/macos.raw"
+overlay = false
+[storage]
+controller = "virtio-blk"
+second_disk = "virtio-blk"       # OpenCore disk + data disk both on virtio-blk
+[network]
+device = "none"
+[input]
+xhci = true
+xhci_ports = 8
+applesmc = true
+[acpi]
+madt_both = true
+cpus = true
+```
+
+Windows 10/11/LTSC use `device = "stdvga"`, `[input] xhci = true`, `timer_tick_us = 1000` with the
+default MSI-X-only `[irq]` policy. Windows Server 2025 also needs `[storage] controller = "nvme"`
+(only the inbox NVMe driver is present) and the legacy interrupt fallbacks enabled — ``[irq]
+allow_msi = true`` and ``allow_intx_fallback = true`` — because the NVMe model is MSI-capable
+(no MSI-X) and NetKVM may use the legacy IRQ path.
 
 ## Interrupt fallback policy (`[irq]`)
 

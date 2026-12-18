@@ -262,12 +262,12 @@ impl VirtioPciNet {
         let mut img = [0u8; 0x100];
         match offset {
             0x00..=0x03 => {
-                let v = if self.legacy_devfeat_read == 0 {
-                    (self.legacy_device_features() & 0xffff_ffff) as u32
-                } else {
-                    (self.legacy_device_features() >> 32) as u32
-                };
-                self.legacy_devfeat_read ^= 1;
+                // Legacy 0.9.5 DeviceFeatures is a single 32-bit register: the LOW half of the
+                // offered feature set. Do NOT toggle low/high per read: MEASURED on Windows Server
+                // 2025's NetKVM, the driver reads 0x00 once, resets the device, then re-reads 0x00
+                // during init — the second read returned the HIGH half (0), so no features were
+                // negotiated and TX was never notified.
+                let v = (self.legacy_device_features() & 0xffff_ffff) as u32;
                 img[0..4].copy_from_slice(&v.to_le_bytes());
             }
             0x04..=0x07 => {
@@ -662,6 +662,12 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
                     2 => self.core.process_ctrl(mem),
                     0 => self.core.process_rx(mem),
                     _ => {}
+                }
+                // Also raise the notified queue's own vector (e.g. control queue 2, which NetKVM
+                // maps to its own MSI-X vector). MEASURED on Server 2025: after DRIVER_OK the driver
+                // notified queue 2 (MAC_ADDR_SET) and waited for its completion interrupt.
+                if idx == 2 && idx < self.queue_msix_vector.len() as u32 {
+                    self.raise_queue_msix(2);
                 }
                 // The loopback/slirp path answers DHCP/ARP during TX processing by enqueueing
                 // replies on the RECEIVE queue (0). Under MSI-X the guest only gets woken by the

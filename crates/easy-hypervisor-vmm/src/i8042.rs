@@ -37,6 +37,9 @@ pub struct I8042 {
     last_was_cmd: bool,
     /// Self-test (0xAA) has passed -> status bit2 (SYS) set.
     sys: bool,
+    /// Pending 0xE0/0xE1 two-byte prefix of an AUX command (no AUX device attached; kept only so a
+    /// probing driver's protocol stays ACKed).
+    aux_prefix: Option<u8>,
 }
 
 impl I8042 {
@@ -45,6 +48,10 @@ impl I8042 {
         // A real controller reports SYS=1 and translation enabled in its config byte after reset.
         s.config = 0x45;
         s.sys = true;
+        // No PS/2 AUX (mouse) device: the guest's keyboard/pointer is the xHCI USB HID device.
+        // Present the AUX clock disabled (bit5 = 1) so macOS's ApplePS2Controller detects no mouse
+        // immediately and proceeds to USB HID instead of timing out.
+        s.config |= 0x20; // AUX clock disabled (no mouse)
         s
     }
 
@@ -84,27 +91,6 @@ impl I8042 {
     /// keyboard interrupt) so a guest that waits on the interrupt — not just polls 0x60 — sees keys.
     pub fn has_output(&self) -> bool {
         !self.outq.is_empty()
-    }
-
-    /// Inject one hardware key: push make then break scancodes for the given set-1 (XT) scan code so
-    /// a guest polling 0x60 / IRQ1 sees a full keypress. Used by /api/command key/type to drive a
-    /// guest's BIOS/loader menus (e.g. Haiku's boot menu). Only meaningful once the guest has enabled
-    /// the keyboard; we always queue it.
-    pub fn push_key(&mut self, scancode: u8) {
-        // MAKE **AND** BREAK. The break byte is not optional: a text consumer such as ReactOS's
-        // kernel debugger tracks the previous key to suppress auto-repeat, and it only clears that
-        // state when it sees a released code:
-        //
-        //     if (scancode & 0x80) { last_key = 0; }            // released -> reset
-        //     else if (last_key != scancode) { last_key = scancode; ... return c; }
-        //
-        // MEASURED: with make-only, typing `0xffdff000` reached the prompt as `0xfdf0` - every
-        // doubled character was silently dropped, so any command containing a repeated hex digit
-        // (or a doubled letter) was corrupted. An earlier round removed the break code to stop a
-        // doubled echo, but that echo was really the duplicate COM1 THR write (fixed since), so
-        // dropping the break only traded one bug for another.
-        self.outq.push_back(scancode); // make
-        self.outq.push_back(scancode | 0x80); // break
     }
 
     /// Write the command port (0x64).
@@ -215,26 +201,18 @@ impl I8042 {
     }
 
     /// Handle a byte addressed to the auxiliary device (PS/2 mouse) via controller command 0xD4.
-    /// A real mouse answers reset (0xFF) with ACK 0xFA then 0xAA (self-test pass) then 0x00 (device
-    /// ID); enable (0xF4)/set-defaults(0xF6) with ACK. Without device ID 0x00 an OS's ps2 mouse driver
-    /// fails its reset/identify loop ("tried to reset mouse N times, giving up") and never gets a
-    /// pointing device. Kept minimal but protocol-correct so the driver's handshake completes.
+    /// No PS/2 AUX device is attached: the guest's pointer is the xHCI USB tablet (the AUX clock is
+    /// reported disabled in the config byte). Still ACK forwarded commands so probe loops terminate.
     fn aux_command(&mut self, b: u8) {
-        match b {
-            0xFF => {
-                // Reset: ACK, self-test OK, then mouse device id 0x00.
-                self.outq.push_back(0xFA);
-                self.outq.push_back(0xAA);
-                self.outq.push_back(0x00);
-            }
-            // Enable data reporting / set defaults / set sample rate|resolution (param follows) /
-            // set stream mode / resend: ACK.
-            0xF4 | 0xF6 | 0xF3 | 0xE8 | 0xEA | 0xFE | 0xE6 | 0xE7 | 0xE9 | 0xEB | 0xF0 | 0xF1 | 0xF2 => {
-                self.outq.push_back(0xFA);
-            }
-            // Get device id / status request: return device id 0x00.
-            0xF2 => self.outq.push_back(0x00),
-            _ => self.outq.push_back(0xFA),
+        tracing::debug!(cmd = format!("{:#x}", b), "i8042: AUX command (no device)");
+        if self.aux_prefix.take().is_some() {
+            self.outq.push_back(0xFA);
+            return;
+        }
+        if b == 0xE0 || b == 0xE1 {
+            self.aux_prefix = Some(b);
+        } else {
+            self.outq.push_back(0xFA);
         }
     }
 

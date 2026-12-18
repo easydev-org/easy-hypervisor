@@ -372,6 +372,7 @@ impl MicroVm {
             acpi_flags: config.acpi_flags(),
             timer_tick_us: config.timer_tick_us,
             gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
+            mperf_fix: config.mperf_fix,
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 fw_cfg: None,
                 port92: 0x02, // bit1 = A20 gate enabled, as a real PC is after reset
@@ -421,7 +422,6 @@ impl MicroVm {
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,
-                kbd_irqfd: None,
                 net_irqfd: None,
                 gpu_irqfd: None,
                 pci_irqfd: None,

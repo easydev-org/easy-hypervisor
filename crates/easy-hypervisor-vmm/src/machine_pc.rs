@@ -19,6 +19,7 @@ impl MicroVm {
         }
         let agent_forward = crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward)
             .map_err(VmmError::Load)?;
+        crate::control::MPERF_FIX.store(config.mperf_fix, std::sync::atomic::Ordering::SeqCst);
         let fw = config
             .resolved_firmware()
             .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
@@ -32,14 +33,27 @@ impl MicroVm {
         // below boots both the old AND new OVMF. The real OVMF fix is the contiguous-from-0 e820, not a
         // memory split.
         const LOW_RAM_MAX: u64 = 0xC000_0000; // 3 GiB: below the 32-bit PCI/ECAM window
-        let mut mem_size: u64 = (config.memory_mib as u64) << 20;
-        if mem_size > LOW_RAM_MAX {
-            tracing::warn!(requested_mib = config.memory_mib, clamped_mib = LOW_RAM_MAX >> 20,
-                "pc: clamping RAM below the PCI hole (contiguous low map)");
-            mem_size = LOW_RAM_MAX;
+        const HIGH_RAM_BASE: u64 = 0x1_0000_0000; // RAM above the 4 GiB boundary (qemu-style split)
+        let low_ram_max: u64 = match config.memory_low_mib {
+            Some(mib) => ((mib as u64) << 20).min(LOW_RAM_MAX),
+            None => LOW_RAM_MAX,
+        };
+        let want: u64 = (config.memory_mib as u64) << 20;
+        // qemu q35 splits guest RAM around the PCI hole: [0, low) + [4 GiB, ...), which yields a
+        // 3-entry e820 and a 46-bit physical map. A single clamped low map makes Windows' memory
+        // manager hang, and macOS XNU's DMA allocator places xHCI/display structures in the 3-4 GiB
+        // hole unless the low block is capped at 2 GiB. Any remainder goes above 4 GiB.
+        let low_ram = want.min(low_ram_max);
+        let high_ram = want.saturating_sub(low_ram);
+        let mut ranges: Vec<(GuestAddress, usize)> = vec![(GuestAddress(0), low_ram as usize)];
+        if high_ram > 0 {
+            ranges.push((GuestAddress(HIGH_RAM_BASE), high_ram as usize));
         }
+        let mem_size = low_ram;
+        tracing::info!(requested_mib = config.memory_mib, low_mib = low_ram >> 20,
+            high_mib = high_ram >> 20, "pc: guest RAM layout (qemu-style low+high split)");
         let mem = Arc::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_size as usize)])
+            GuestMemoryMmap::from_ranges(&ranges)
                 .map_err(|e| VmmError::Memory(e.to_string()))?,
         );
 
@@ -70,6 +84,85 @@ impl MicroVm {
             vm.set_user_memory_region(region)
                 .map_err(|e| VmmError::Kvm(e.to_string()))?
         };
+        if high_ram > 0 {
+            let high_region = kvm_bindings::kvm_userspace_memory_region {
+                slot: 2,
+                guest_phys_addr: HIGH_RAM_BASE,
+                memory_size: high_ram,
+                userspace_addr: mem.get_host_address(GuestAddress(HIGH_RAM_BASE)).unwrap() as u64,
+                flags: 0,
+            };
+            crate::apply_memory_policy(
+                mem.get_host_address(GuestAddress(HIGH_RAM_BASE)).unwrap() as usize,
+                high_ram,
+            );
+            // SAFETY: high_region describes owned guest memory; KVM reads it during the call only.
+            unsafe {
+                vm.set_user_memory_region(high_region)
+                    .map_err(|e| VmmError::Kvm(e.to_string()))?
+            };
+        }
+
+        // Optional RAM-backed display framebuffer (macOS WindowServer needs plain RAM stores for
+        // its per-pixel writes; an MMIO-trapped BAR0 makes it never finish a frame). Two KVM slots:
+        // primary at 0xC0000000 (WindowServer's BAR0 target) and alternate at 0x80000000 (XNU's
+        // early console window — OpenCore programs BAR0 twice).
+        let mut pc_fb_mem: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>> = None;
+        let mut pc_fb_alt: Option<(std::sync::Arc<vm_memory::GuestMemoryMmap>, u64)> = None;
+        const PC_FB_PADDR: u64 = 0xC000_0000;
+        if let Some(disp) = config.display.as_ref().filter(|d| d.ramfb) {
+            let fb_size: u64 = if disp.device == DisplayDevice::VirtioVga {
+                8 * 1024 * 1024
+            } else {
+                16 * 1024 * 1024
+            };
+            if PC_FB_PADDR >= mem_size && PC_FB_PADDR + fb_size <= firmware::FIRMWARE_BASE {
+                let fbm = std::sync::Arc::new(
+                    vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(PC_FB_PADDR), fb_size as usize)])
+                        .map_err(|e| VmmError::Memory(e.to_string()))?,
+                );
+                let fb_region = kvm_bindings::kvm_userspace_memory_region {
+                    slot: 3,
+                    guest_phys_addr: PC_FB_PADDR,
+                    memory_size: fb_size,
+                    userspace_addr: fbm.get_host_address(GuestAddress(PC_FB_PADDR)).unwrap() as u64,
+                    flags: 0,
+                };
+                // SAFETY: `fb_region` describes owned framebuffer memory that outlives the VM.
+                match unsafe { vm.set_user_memory_region(fb_region) } {
+                    Ok(()) => {
+                        tracing::info!(base = format!("{:#x}", PC_FB_PADDR), size_mib = fb_size >> 20,
+                            "pc: RAM-backed display framebuffer slot (no MMIO trap)");
+                        pc_fb_mem = Some(fbm);
+                    }
+                    Err(e) => tracing::warn!(err = %e, "pc: RAM-backed display framebuffer slot failed"),
+                }
+                let extra = 0x8000_0000u64;
+                if extra + fb_size <= mem_size {
+                    // Not usable when low RAM extends past 0x80000000; only map the alternate window
+                    // when it does not overlap guest RAM.
+                } else if let Ok(em) = GuestMemoryMmap::from_ranges(&[(GuestAddress(extra), fb_size as usize)]) {
+                    let em = std::sync::Arc::new(em);
+                    let r = kvm_bindings::kvm_userspace_memory_region {
+                        slot: 9,
+                        guest_phys_addr: extra,
+                        memory_size: fb_size,
+                        userspace_addr: em.get_host_address(GuestAddress(extra)).unwrap() as u64,
+                        flags: 0,
+                    };
+                    // SAFETY: `r` describes owned framebuffer memory that outlives the VM.
+                    match unsafe { vm.set_user_memory_region(r) } {
+                        Ok(()) => {
+                            tracing::info!(base = format!("{:#x}", extra), "pc: secondary display BAR0 RAM slot");
+                            pc_fb_alt = Some((em, extra));
+                        }
+                        Err(e) => tracing::warn!(err = %e, "pc: secondary display BAR0 RAM slot failed"),
+                    }
+                }
+            } else {
+                tracing::warn!(mem_size, "pc: display RAM framebuffer overlaps guest RAM; keeping MMIO path");
+            }
+        }
 
         // slot 1: firmware at the top of the 32-bit address space. UEFI (OVMF) is a split VARS|CODE
         // 4 MiB image at 0xFFC00000; a legacy BIOS (SeaBIOS) is a flat image placed so its last byte
@@ -404,33 +497,38 @@ impl MicroVm {
                         // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
                         // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
                         let (vw, vh) = (if dw == 0 { 640 } else { dw }, if dh == 0 { 480 } else { dh });
-                        let vga = crate::vga::Vga::with_size(vw, vh);
-                        pc_display_fb = Some(vga.fb());
-                        // Map the LFB (BAR0 @ 0xFD000000) directly into the guest's KVM address space so
-                        // pixel writes are plain memory stores (zero exits). qemu puts a 16 MiB stdvga at
-                        // 0xFD000000..0xFE000000, immediately below the LAPIC hole; matching its base keeps
-                        // the aperture from swallowing LAPIC/IOAPIC/HPET/RCBA.
-                        {
-                            let (lfb_ptr, lfb_len) = vga.lfb_region();
-                            const LFB_GPA: u64 = 0xFD00_0000;
-                            if lfb_ptr != 0 && LFB_GPA >= mem_size {
-                                let region = kvm_bindings::kvm_userspace_memory_region {
-                                    slot: 30,
-                                    guest_phys_addr: LFB_GPA,
-                                    memory_size: lfb_len,
-                                    userspace_addr: lfb_ptr,
-                                    flags: 0,
-                                };
-                                // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga); KVM reads the
-                                // region descriptor during the call only.
-                                match unsafe { vm.set_user_memory_region(region) } {
-                                    Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region"),
-                                    Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed; falling back to MMIO exits"),
+                        let vga = match pc_fb_mem.clone() {
+                            Some(fbm) => crate::vga::Vga::new_ram_backed2(
+                                fbm, PC_FB_PADDR, pc_fb_alt.clone().map(|(m, _)| m), 0x8000_0000,
+                            ),
+                            None => {
+                                let v = crate::vga::Vga::with_size(vw, vh);
+                                // Map the LFB (BAR0 @ 0xFD000000) directly into the guest's KVM address
+                                // space so pixel writes are plain memory stores (zero exits).
+                                {
+                                    let (lfb_ptr, lfb_len) = v.lfb_region();
+                                    const LFB_GPA: u64 = 0xFD00_0000;
+                                    if lfb_ptr != 0 && LFB_GPA >= mem_size {
+                                        let region = kvm_bindings::kvm_userspace_memory_region {
+                                            slot: 30,
+                                            guest_phys_addr: LFB_GPA,
+                                            memory_size: lfb_len,
+                                            userspace_addr: lfb_ptr,
+                                            flags: 0,
+                                        };
+                                        // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga).
+                                        match unsafe { vm.set_user_memory_region(region) } {
+                                            Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region"),
+                                            Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed; falling back to MMIO exits"),
+                                        }
+                                    } else if LFB_GPA < mem_size {
+                                        tracing::warn!(mem_size, "VGA LFB overlaps guest RAM; keeping MMIO path");
+                                    }
                                 }
-                            } else if LFB_GPA < mem_size {
-                                tracing::warn!(mem_size, "VGA LFB overlaps guest RAM; keeping MMIO path");
+                                v
                             }
-                        }
+                        };
+                        pc_display_fb = Some(vga.fb());
                         let p = layout.plan.require("stdvga")?;
                         br.add(p.bus, p.dev, p.func, Box::new(vga));
                     }
@@ -443,7 +541,16 @@ impl MicroVm {
                 crate::q35_plan::DisplayKind::VirtioGpu => {
                     #[cfg(feature = "dev-virtio-gpu")]
                     {
-                        let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat);
+                        let gpu = if disp.device == DisplayDevice::VirtioVga {
+                            // qemu `-device virtio-vga` shape: 8 MiB VGA VRAM BAR0 (RAM-backed when
+                            // configured), modern windows on BAR2, MSI-X on BAR4, VGA option ROM.
+                            let alt = pc_fb_alt.clone().map(|(m, _)| (m, 0x8000_0000u64));
+                            virtio_pci_gpu::VirtioPciGpu::with_vga(
+                                PCI_GPU_GSI, dw, dh, pc_fb_mem.clone(), PC_FB_PADDR, alt,
+                            )
+                        } else {
+                            virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat)
+                        };
                         pc_display_fb = Some(gpu.shared_fb());
                         let p = layout.plan.require("virtio-gpu")?;
                         br.add(p.bus, p.dev, p.func, Box::new(gpu));
@@ -539,7 +646,7 @@ impl MicroVm {
         }
         #[cfg(feature = "dev-xhci")]
         if layout.xhci {
-            let xhci = crate::xhci::Xhci::new();
+            let xhci = crate::xhci::Xhci::with_ports(config.input.xhci_ports);
             let _ = crate::input::XHCI_HID.set(xhci.hid_queue());
             let p = layout.plan.require("xhci")?;
             br.add(p.bus, p.dev, p.func, Box::new(xhci));
@@ -716,12 +823,7 @@ impl MicroVm {
         // fw_cfg: OVMF's boot inputs. e820 is a single contiguous [0..RAM) RAM entry plus the top-of-4GiB
         // firmware flash reserved (see the set_e820 call below for why contiguity is load-bearing).
         let mut fwc = fw_cfg::FwCfg::new();
-        let ram_size_for_fw = if false {
-            mem_size.saturating_sub(0x80_0000)
-        } else {
-            mem_size
-        };
-        fwc.set_ram_size(ram_size_for_fw); // FW_CFG_RAM_SIZE = total guest RAM
+        fwc.set_ram_size(low_ram + high_ram); // FW_CFG_RAM_SIZE = total guest RAM
         // FW_CFG_MAX_CPUS must agree with NB_CPUS or SeaBIOS smp_setup() spins forever.
         fwc.set_max_cpus(config.vcpus.max(1) as u32);
         // Firmware console selection (FW_CFG_NOGRAPHIC): no display -> serial console on COM1.
@@ -733,7 +835,9 @@ impl MicroVm {
         // OVMF prefer the serial console and never paint the GPU (measured: UEFI Shell + Windows both
         // drawn nothing to the 1920x1080 framebuffer -> black). Keep serial output for the log by ALSO
         // keeping the debug console where possible, but graphics must be the ConOut head.
-        if !display_configured(config) {
+        if !display_configured(config)
+            || config.display.as_ref().map(|d| d.sercon).unwrap_or(false)
+        {
             fwc.add_file("etc/sercon-port", 0x03F8u16.to_le_bytes().to_vec());
         }
         // e820. CRITICAL: low RAM is ONE contiguous entry starting at address 0 —
@@ -747,10 +851,14 @@ impl MicroVm {
         // first #PF reads an unbacked IDT entry -> KVM_INTERNAL_ERROR_DELIVERY_EV / EPT misconfig
         // (suberror 3, reason 0x31, gpa 0xfc073c38). The single contiguous entry fixes it for both the
         // old and new OVMF. We additionally reserve the top 4 MiB flash so the OS does not use it.
-        fwc.set_e820(&[
+        let mut e820_base: Vec<(u64, u64, u32)> = vec![
             (0, mem_size, 1),                                      // low RAM: single contiguous entry from 0
-            (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // flash reserved (top 4 MiB)
-        ]);
+        ];
+        if high_ram > 0 {
+            e820_base.push((HIGH_RAM_BASE, high_ram, 1));          // high RAM above the 4 GiB hole
+        }
+        e820_base.push((firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2)); // flash reserved (top 4 MiB)
+        fwc.set_e820(&e820_base);
         // For a legacy BIOS ALSO reserve the PCI ECAM/MMCONFIG window and the other MMIO regions in
         // e820 (type 2 = reserved). SeaBIOS only enables MMCONFIG-based PCI enumeration if the ECAM
         // window it reads from MCFG is marked reserved in the memory map; without this it ignored
@@ -837,7 +945,7 @@ impl MicroVm {
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
         // SMBIOS/DMI tables (OVMF SmbiosPlatformDxe reads etc/smbios/smbios-tables directly). Gives
         // Linux/Windows a populated DMI (otherwise "DMI not present or invalid").
-        let smbios_tables = smbios::build_table_n(config.vcpus.max(1) as u32, (mem_size >> 20) as u32, fw.smbios_qemu);
+        let smbios_tables = smbios::build_table_n(config.vcpus.max(1) as u32, ((low_ram + high_ram) >> 20) as u32, fw.smbios_qemu);
         fwc.add_file(
             "etc/smbios/smbios-anchor",
             smbios::build_anchor(smbios_tables.len()),
@@ -995,6 +1103,7 @@ impl MicroVm {
             acpi_flags: config.acpi_flags(),
             timer_tick_us: config.timer_tick_us,
             gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
+            mperf_fix: config.mperf_fix,
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),
@@ -1036,7 +1145,6 @@ impl MicroVm {
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,
-                kbd_irqfd: None,
                 net_irqfd: None,
                 gpu_irqfd: None,
                 pci_irqfd: None,
@@ -1296,7 +1404,7 @@ impl MicroVm {
         }
         #[cfg(feature = "dev-xhci")]
         if layout.xhci {
-            let xhci = crate::xhci::Xhci::new();
+            let xhci = crate::xhci::Xhci::with_ports(config.input.xhci_ports);
             let _ = crate::input::XHCI_HID.set(xhci.hid_queue());
             let p = layout.plan.require("xhci")?;
             br.add(p.bus, p.dev, p.func, Box::new(xhci));
@@ -1412,6 +1520,7 @@ impl MicroVm {
             acpi_flags: config.acpi_flags(),
             timer_tick_us: config.timer_tick_us,
             gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
+            mperf_fix: config.mperf_fix,
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),
@@ -1449,7 +1558,6 @@ impl MicroVm {
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,
-                kbd_irqfd: None,
                 net_irqfd: None,
                 gpu_irqfd: None,
                 pci_irqfd: None,

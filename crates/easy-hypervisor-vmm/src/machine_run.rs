@@ -871,12 +871,6 @@ impl MicroVm {
                     if let Some(vfd) = mk(4) {
                         d.serial_irqfd = Some(vfd);
                     }
-                    // GSI1 = PS/2 keyboard. A guest parked in HLT waiting for a keystroke (KolibriOS's
-                    // boot menu, a BIOS boot menu, Haiku's KDL) is only woken by an irqfd write, so the
-                    // line must be edge-deliverable rather than relying on KVM_IRQ_LINE.
-                    if let Some(vfd) = mk(1) {
-                        d.kbd_irqfd = Some(vfd);
-                    }
                 }
                 // Register a KVM_IRQFD for EVERY PCI device's INTx GSI below 24 (in-kernel IOAPIC0).
                 // KVM_IRQ_LINE cannot wake a vCPU parked in HLT; only an irqfd write does. The AHCI
@@ -1184,6 +1178,7 @@ impl MicroVm {
         let int_devices = self.devices.clone();
         let int_ctx = self.ctx.clone();
         let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu);
+        bsp_hv.set_mperf_fix(self.mperf_fix);
         // Optional GDB stub (`debug-gdbstub`): EASY_HYPERVISOR_GDB=<addr> binds an RSP listener so
         // gdb/WinDbg can attach and read guest registers/memory. No-op when the feature is absent.
         #[cfg(feature = "debug-gdbstub")]

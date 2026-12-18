@@ -22,6 +22,7 @@
 //! memory. This mirrors virtio-input's event flow but over xHCI.
 
 use crate::hv::GuestMem;
+use crate::virtio_pci_common::{MsixEntry, msix_bar_read, msix_bar_write};
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 
 // --- PCI ---------------------------------------------------------------------------------------
@@ -72,7 +73,7 @@ const OP_BASE: u64 = CAPLENGTH_VALUE as u64;
 const MAX_PORTS_SLOTS: u8 = 8;
 
 fn max_ports() -> u8 {
-    if std::env::var_os("EASY_HYPERVISOR_XHCI_8PORTS").is_some() { 8 } else { 2 }
+    2
 }
 const MAX_SLOTS: u8 = 64; // qemu-xhci parity (macOS writes CONFIG MaxSlotsEn=0x40=64)
 // qemu-xhci reports MaxIntrs = 16 (traced: HCSPARAMS1 = 0x08001040 -> MaxPorts 8 | MaxIntrs 16 |
@@ -171,6 +172,11 @@ struct Endpoint {
     /// Set by Stop/Reset Endpoint; a Set TR Dequeue is only valid while stopped (qemu
     /// xhci_set_ep_dequeue requires EP_STOPPED). Cleared when the ring is re-armed.
     stopped: bool,
+    /// The NORMAL TRB currently armed and NAK'd (qemu's XHCIEPContext::retry / running_retry xfer).
+    /// qemu reports it with CC_STOPPED when Stop Endpoint nukes the transfer; Windows waits for that
+    /// Transfer Event before re-arming the endpoint (MEASURED: without it Windows abandons the
+    /// controller 6 s after Configure Endpoint and never issues Set TR Dequeue).
+    pending_trb: Option<(u64, [u32; 4])>,
 }
 
 struct Slot {
@@ -260,6 +266,15 @@ pub struct Xhci {
     evt_seg_size: [u32; MAX_INTRS as usize],
     /// Per-interrupter IE (interrupt enable) bitmap, bit i = interrupter i's IMAN.IE.
     int_enable_ir: u32,
+    /// Per-interrupter IMAN.IP latch (qemu xhci->intr[v].iman & IMAN_IP). Set by post_event_ir /
+    /// xhci_intr_raise, cleared when the guest writes IMAN with IP=1. The INTx line is asserted only
+    /// while the selected interrupter has IP && IE and USBCMD.INTE (qemu xhci_intr_update) — NOT
+    /// for as long as USBSTS.EINT stays set. MEASURED on Windows 10 xHCI: ehyp's old irq_actions
+    /// held INTx asserted forever after the first event (USBSTS.EINT is only cleared by a USBSTS W1C,
+    /// which Windows never does), so the guest's xHCI ISR never re-armed and the USB HID stack
+    /// stopped after the SET_REPORT probes (no EP_IN TRB ever posted; USBCMD=0 stop 2 s after
+    /// Configure). qemu drops the line as soon as IMAN.IP is acked.
+    intr_ip: u32,
     /// Port of qemu's interrupt-endpoint scheduler state (XHCIEPContext::interval / mfindex_last /
     /// mfindex_kick). qemu does NOT wait for a doorbell to service a HID interrupt-IN endpoint: it
     /// computes a kick microframe from the endpoint interval and submits the transfer on a host timer
@@ -270,22 +285,36 @@ pub struct Xhci {
     intr_interval_us: u64,
     /// De-dupe the INTx (GSI20) assertion: true after we asserted it for the current EINT, cleared when
     /// EINT drops, so irq_actions doesn't re-assert every run-loop iteration.
-    intx_armed: bool,
     last_enabled_slot: u8,
     kbd_assigned: bool,
     last_cmd_slot: u8,
     // Event ring cursor
     event_ring: Vec<[u32; 4]>,
     event_idx: usize,
-    // Interrupt delivery
+    // Interrupt delivery: MSI-X only. ehyp deliberately has NO INTx pin and NO MSI capability: every
+    // guest (Windows 10/11/LTSC/Server 2025, macOS AppleUSBXHCI, Linux, OVMF) enables MSI-X on
+    // qemu-xhci, so a single MSI-X path is the modern, unified model. MSI-X capability at config 0x90,
+    // table at BAR0+0x3000, PBA at BAR0+0x3800 — qemu-xhci's exact layout.
+    msix_enabled: bool,
+    msix_function_mask: bool,
+    msix_table: [MsixEntry; MAX_INTRS as usize],
+    /// Pending MSI-X vectors, in raise order (qemu's msix_notify is called immediately; ehyp defers
+    /// delivery to the run loop's drain_pci_msi, so a queue is needed to not lose back-to-back events
+    /// on different interrupters).
+    pending_msix: std::collections::VecDeque<u8>,
+    /// Legacy MSI fallback state (qemu-xhci's MSI capability at config 0x70). Exposed and used only
+    /// when `[irq] allow_msi = true`; MSI-X is always the primary tier.
     msi_addr: u64,
     msi_data: u32,
     msi_enabled: bool,
+    pending_msi: bool,
+    /// Interrupt fallback policy (`[irq]`): MSI / INTx are exposed and driven only when enabled.
+    /// Default (both false) = MSI-X only, exactly like the rest of the PCI device set.
+    irq: crate::pci::IrqPolicy,
     /// PCI Power Management Control/Status register (cap at config 0x80). Bits[1:0] = PowerState
     /// (0=D0). Always reports D0 so the guest's PM driver completes immediately instead of timing out
     /// with 'PM waiting on pmDriverCallout ... (2000 ms)'.
     pmcsr: u16,
-    pending_msi: bool,
     // Input queue
     hid_queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<HidEvent>>>,
     // Keyboard boot-report state (8 bytes: modifiers, reserved, 6 keycodes)
@@ -296,12 +325,15 @@ pub struct Xhci {
     ptr_buttons: u8,
     // BAR size
     bar_size: u64,
-    /// Interrupt fallback policy (`[irq]`): MSI and INTx are exposed/driven only when enabled.
-    irq: crate::pci::IrqPolicy,
 }
 
 impl Xhci {
     pub fn new() -> Self {
+        Self::with_ports(2)
+    }
+
+    /// Build an xHCI controller with `ports` root ports (2 = compact layout, 8 = qemu-xhci parity).
+    pub fn with_ports(ports: u8) -> Self {
         let mut slots = Vec::with_capacity(MAX_SLOTS as usize);
         for _ in 0..MAX_SLOTS {
             slots.push(Slot {
@@ -319,7 +351,7 @@ impl Xhci {
         }
         // BAR0 must cover the doorbell array (DBOFF + 256*4) and runtime space (RTSOFF + 0x40).
         let bar_size = 0x8000;
-        let port_count = max_ports();
+        let port_count = if ports == 8 { 8 } else { 2 };
         let mut portsc = [0u32; MAX_PORTS_SLOTS as usize];
         // Each root port has a USB HID device permanently attached (keyboard on port 1, tablet on port 2),
         // mirroring qemu's `usb-kbd`/`usb-tablet` on qemu-xhci. Report: powered (PP), device connected
@@ -388,19 +420,24 @@ impl Xhci {
             evt_seg_base: [0; MAX_INTRS as usize],
             evt_seg_size: [0; MAX_INTRS as usize],
             int_enable_ir: 0,
+            intr_ip: 0,
             intr_next_kick_us: 0,
             intr_interval_us: 0,
-            intx_armed: false,
             last_enabled_slot: 0,
             kbd_assigned: false,
             last_cmd_slot: 0,
             event_ring: Vec::new(),
             event_idx: 0,
+            msix_enabled: false,
+            msix_function_mask: false,
+            msix_table: std::array::from_fn(|_| MsixEntry::default()),
+            pending_msix: std::collections::VecDeque::new(),
             msi_addr: 0,
             msi_data: 0,
             msi_enabled: false,
-            pmcsr: 0,
             pending_msi: false,
+            irq: crate::pci::IrqPolicy::default(),
+            pmcsr: 0,
             hid_queue: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             kb_mod: 0,
             kb_keys: [0; 6],
@@ -408,7 +445,6 @@ impl Xhci {
             ptr_y: 0,
             ptr_buttons: 0,
             bar_size,
-            irq: crate::pci::IrqPolicy::default(),
         }
     }
 
@@ -424,6 +460,15 @@ impl Xhci {
 
     /// Read CAPLENGTH-relative capability + operational + port registers.
     fn read_reg(&self, offset: u64) -> u32 {
+        // MSI-X table (BAR0+0x3000, 16 entries) and PBA (BAR0+0x3800).
+        if (0x3000..0x3100).contains(&offset) {
+            let mut b = [0u8; 4];
+            msix_bar_read(&self.msix_table, offset - 0x3000, &mut b);
+            return u32::from_le_bytes(b);
+        }
+        if (0x3800..0x3808).contains(&offset) {
+            return 0;
+        }
         match offset {
             // MEASURED qemu-xhci: cap 0x00 reads 0x01000040 (HCIVERSION 0x0100 = 1.00, CAPLENGTH 0x40).
             // Match qemu exactly so macOS's AppleUSBXHCI takes the same init path.
@@ -508,9 +553,13 @@ impl Xhci {
             }
             _ if offset == self.op(OP_PAGESIZE) => 0x1, // 4 KiB
             _ if offset == self.op(OP_DNCTRL) => 0,
-            // PORT OF qemu: 'ret = xhci->crcr_low & ~0xe;' -- the Command Ring Running (CRR, bit3),
-            // Command Abort (CA) and Command Stop (CS) bits are not readable back.
-            _ if offset == self.op(OP_CRCR) => ((self.crcr & 0xffff_fff0) & !0xe) as u32,
+            // PORT OF qemu: 'ret = xhci->crcr_low & ~0xe;' -- CRR/CA/CS (bits 1-3) are not readable
+            // back, but bit0 (Command Ring Dequeue Cycle State) and bit4 (CRR? no: bit4 is reserved/0)
+            // ARE returned. MEASURED on Win11: masking with 0xffff_fff0 cleared bit0, so Windows read
+            // CRCR with DCS=0 while the controller's ccs was 1; every command it then wrote used the
+            // wrong cycle bit and the ring appeared empty (repeated LINK + cmd ring empty), then
+            // Windows Disable-Slot'd both HID devices.
+            _ if offset == self.op(OP_CRCR) => ((self.crcr & 0xffff_ffff) & !0xe) as u32,
             _ if offset == self.op(OP_CRCR) + 4 => (self.crcr >> 32) as u32,
             _ if offset == self.op(OP_DCBAAP) => (self.dcbaap & 0xffff_fff0) as u32,
             _ if offset == self.op(OP_DCBAAP) + 4 => (self.dcbaap >> 32) as u32,
@@ -548,15 +597,17 @@ impl Xhci {
                                 // Per-interrupter IP/IE. A transfer event delivered to interrupter 1 sets
                                 // IP on interrupter 1 (not 0), so macOS polling IMAN[1] sees the pending
                                 // event. IE likewise per interrupter.
-                                let ip = if self.pending_msi { 1 } else { 0 };
+                                let ip = (self.intr_ip >> ir) & 1;
                                 let ie = ((self.int_enable_ir >> ir) & 1) as u32;
-                                return ip | ie << 1;
+                                return ip | (ie << 1);
                             }
                             0x04 => return 0, // IMOD
                             0x08 => return self.int_ersz[ir],
                             0x10 => return (self.erstba[ir] & 0xffff_fff0) as u32,
                             0x14 => return (self.erstba[ir] >> 32) as u32,
-                            0x18 => return (self.erdp[ir] & 0xffff_fff0) as u32,
+                            // qemu returns intr->erdp_low verbatim, INCLUDING ERDP.EHB (bit 3).
+                            // Masking it off hid the pending-event flag from Windows' xHCI driver.
+                            0x18 => return (self.erdp[ir] & 0xffff_ffff) as u32,
                             0x1c => return (self.erdp[ir] >> 32) as u32,
                             _ => return 0,
                         }
@@ -568,6 +619,14 @@ impl Xhci {
     }
 
     fn write_reg<M: GuestMem>(&mut self, offset: u64, val: u32, mem: &M) {
+        // MSI-X table / PBA live in BAR0 (qemu-xhci: OFF_MSIX_TABLE 0x3000, OFF_MSIX_PBA 0x3800).
+        if (0x3000..0x3100).contains(&offset) {
+            msix_bar_write(&mut self.msix_table, offset - 0x3000, &val.to_le_bytes());
+            return;
+        }
+        if (0x3800..0x3808).contains(&offset) {
+            return;
+        }
         // Bounded operational-register write trace: the sequence around the second HCRST is what
         // decides whether macOS re-programs CRCR with a freshly allocated ring or with a saved one.
         if offset >= self.op(0) && offset < self.op(0x40) {
@@ -812,13 +871,15 @@ impl Xhci {
                         // then xhci_intr_update. IMPORTANT: this does NOT clear USBSTS.EINT -- in qemu
                         // EINT is only cleared by a USBSTS write-1-to-clear. MEASURED: ehyp used to clear
                         // EINT here too, which made the interrupt bookkeeping diverge from qemu.
+                        // qemu xhci_intr_write IMAN: writing IP=1 acks (clears) the pending interrupt;
+                        // IE is set/cleared from bit1; then xhci_intr_update drops the INTx level.
+                        if val & 0x1 != 0 {
+                            self.intr_ip &= !(1 << ir);
+                        }
                         if val & 0x2 != 0 {
                             self.int_enable_ir |= 1 << ir;
                         } else {
                             self.int_enable_ir &= !(1 << ir);
-                        }
-                        if val & 0x1 != 0 {
-                            self.pending_msi = false;
                         }
                     }
                     0x04 => {} // IMOD
@@ -878,8 +939,25 @@ impl Xhci {
                             if seg_base != 0 && seg_size != 0 {
                                 let dp_idx = (erdp.wrapping_sub(seg_base)) / 16;
                                 if erdp >= seg_base && dp_idx != produced {
+                                    // qemu: xhci_intr_raise (MSI-X only here): set EINT and re-raise the
+                                    // interrupter's MSI-X vector if IE && USBCMD.INTE.
                                     self.usbsts |= STS_EINT;
-                                    self.pending_msi = true;
+                                    self.intr_ip |= 1 << ir;
+                                    let ie = (self.int_enable_ir & (1 << ir)) != 0;
+                                    let inte = (self.usbcmd & (1 << 2)) != 0;
+                                    if ie && inte {
+                                        if self.msix_enabled && !self.msix_function_mask
+                                            && !self.msix_table[ir].masked()
+                                        {
+                                            self.pending_msix.push_back(ir as u8);
+                                            self.intr_ip &= !(1 << ir);
+                                        } else if self.irq.allow_msi && self.msi_enabled
+                                            && self.msi_addr != 0
+                                        {
+                                            self.pending_msi = true;
+                                            self.intr_ip &= !(1 << ir);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -906,6 +984,11 @@ impl Xhci {
             let epid = (val & 0xff) as u8;
             let streamid = (val >> 16) & 0xffff;
             tracing::info!(slot, epid, streamid, raw = format!("{:#x}", val), erdp0 = format!("{:#x}", self.erdp[0]), "xhci: doorbell write");
+            // PORT OF qemu xhci_doorbell_write: `if (!xhci_running(xhci)) return;` -- doorbells
+            // written while the controller is stopped (USBSTS.HCH) or paused are ignored.
+            if self.usbsts & STS_HCH != 0 {
+                return;
+            }
             if slot == 0 {
                 if val == 0 {
                     self.process_command_ring(mem);
@@ -933,10 +1016,21 @@ impl Xhci {
         self.evt_seg_size = [0; MAX_INTRS as usize];
         self.event_ring.clear();
         self.event_idx = 0;
+        self.intr_ip = 0;
+        self.pending_msix.clear();
+        self.pending_msi = false;
         for s in self.slots.iter_mut() {
             s.enabled = false;
             s.addressed = false;
             s.ep_in = None;
+            // qemu xhci_reset disables every slot, which frees its endpoints and their rings. Keeping
+            // the stale EP0 dequeue across a controller reset made the host poll read unrelated guest
+            // memory as a SETUP TRB once the ring was gone.
+            s.ep0_dequeue = 0;
+            s.ep0_ring_base = 0;
+            s.ep0_dcs = true;
+            s.ep0_stopped = false;
+            s.ep0_pending_setup = 0;
         }
         // Device type is now derived from the root port on every Address Device, so this flag carries no
         // meaning across a controller reset; clear it to keep state honest.
@@ -1118,12 +1212,42 @@ impl Xhci {
             self.evt_cycle[ir] = !self.evt_cycle[ir];
         }
         self.evt_prod[ir] = ni;
-        self.erdp[ir] |= 0x8; // EHB: tell the guest events are pending
-        // USBSTS.EINT is a single controller-wide bit: qemu xhci_intr_raise sets it regardless of which
-        // interrupter the event landed on. Setting it only for interrupter 0 hid the event from macOS
-        // when the transfer TRB named interrupter 1.
+        // PORT OF qemu xhci_intr_raise (hcd-xhci.c), MSI-X only (no INTx pin, no MSI capability):
+        //   pending = ERDP.EHB;  ERDP.EHB = 1;  IMAN.IP = 1;  USBSTS.EINT = 1;
+        //   if (pending) return;                       // guest has not acked the previous one yet
+        //   if (!(IMAN & IE) || !(USBCMD & INTE)) return;
+        //   msix_notify(vector ir) -> IMAN.IP = 0.
+        // MEASURED BUG: setting ERDP.EHB BEFORE sampling `pending` made pending always true, so no
+        // MSI-X was ever raised and Windows sat in port-reset retries without processing commands.
+        let pending = (self.erdp[ir] & 0x8) != 0;
+        self.erdp[ir] |= 0x8;
         self.usbsts |= STS_EINT;
-        self.pending_msi = true;
+        self.intr_ip |= 1 << ir;
+        if pending {
+            if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                tracing::info!(ir, erdp = format!("{:#x}", self.erdp[ir]), "xhci: post_event skipped MSI-X: EHB pending");
+            }
+            return;
+        }
+        let ie = (self.int_enable_ir & (1 << ir)) != 0;
+        let inte = (self.usbcmd & (1 << 2)) != 0;
+        if !ie || !inte {
+            return;
+        }
+        if self.msix_enabled && !self.msix_function_mask && !self.msix_table[ir].masked() {
+            self.pending_msix.push_back(ir as u8);
+            self.intr_ip &= !(1 << ir);
+            if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                tracing::info!(ir, "xhci: post_event queued MSI-X vector");
+            }
+        } else if self.irq.allow_msi && self.msi_enabled && self.msi_addr != 0 {
+            // Opt-in MSI fallback (qemu xhci_pci_intr_raise): only when [irq] allow_msi = true.
+            self.pending_msi = true;
+            self.intr_ip &= !(1 << ir);
+        } else if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+            tracing::info!(ir, msix_enabled = self.msix_enabled, mask = self.msix_function_mask,
+                entry_masked = self.msix_table[ir].masked(), "xhci: post_event MSI-X suppressed");
+        }
     }
 
     // --- Command ring -------------------------------------------------------------------------
@@ -1152,8 +1276,14 @@ impl Xhci {
         const CRCR_MASK: u64 = 0xffff_ffff_ffff_fff0;
         let mut addr = self.crcr & CRCR_MASK;
         let mut ccs = (self.crcr & 1) != 0;
+        let mut count = 0usize;
         tracing::info!(crcr = format!("{:#x}", self.crcr), ccs, "xhci: process_command_ring");
         loop {
+            // qemu COMMAND_LIMIT guard: a malformed ring must not spin forever.
+            if count > 256 {
+                break;
+            }
+            count += 1;
             let trb = match Self::read_trb(mem, addr) {
                 Some(t) => t,
                 None => {
@@ -1181,25 +1311,46 @@ impl Xhci {
             tracing::info!(trb_type, dw0 = format!("{:#x}", trb[0]), dw1 = format!("{:#x}", trb[1]), dw3 = format!("{:#x}", trb[3]), "xhci: command");
             let cc = self.handle_command(trb, trb_type, mem);
             // Post command completion event for real commands, carrying the real completion code.
+            // PORT OF qemu xhci_process_commands: `event.slotid = slotid;` where slotid comes from
+            // the command TRB itself (Enable Slot gets the allocated slot). MEASURED BUG on Win10:
+            // make_cmd_completion used last_cmd_slot, which was only updated by Enable Slot / Address
+            // Device / Configure Endpoint, so the completion for `Stop Endpoint slot=1` carried slot=2.
+            // Windows' xHCI driver treats a mismatched Slot ID as a fatal command failure: right after
+            // that completion pair (08:49:51) it stopped the controller (USBCMD=0x4, RS=0), put both
+            // ports in U3 and the desktop stopped responding to USB HID input.
             if trb_type != TRB_LINK {
+                if trb_type != TRB_ENABLE_SLOT {
+                    self.last_cmd_slot = ((trb[3] >> 24) & 0xff) as u8;
+                }
                 let completion = self.make_cmd_completion_cc(addr, trb_type, cc);
                 self.post_event(completion, mem);
             }
             // Advance dequeue
             addr += 16;
-            if trb_type == TRB_LINK && (trb[3] & (1 << 1)) != 0 {
-                // Link TRB: jump to target
-                addr = ((trb[1] as u64) << 32 | trb[0] as u64) & CRCR_MASK;
-                ccs = (trb[3] & 1) != 0;
-            }
-            // If we wrapped around a (non-link) end, the low 4 bits of the link TRB handle it; stop at
-            // a sane bound to avoid an infinite loop on a malformed ring.
-            if addr == (self.crcr & CRCR_MASK) {
-                break;
+            if trb_type == TRB_LINK {
+                // PORT OF qemu xhci_ring_fetch LINK handling:
+                //   ring->dequeue = xhci_mask64(trb->parameter);
+                //   if (trb->control & TRB_LK_TC) ring->ccs = !ring->ccs;
+                //   continue;   // keep fetching from the new dequeue, do NOT stop here
+                // MEASURED BUG on Win11: ehyp assigned ccs from the LINK's own cycle bit (instead of
+                // toggling on TRB_LK_TC) and then broke out of the loop whenever the link pointed
+                // back at the ring base. Windows' command ring is a circular buffer ending in
+                // LINK(TC=1)->base, so after the first wrap the ccs was wrong and every subsequent
+                // command was read as "ring empty" (cmd ring empty / repeated LINK); the controller
+                // then Disable-Slot'd both HID devices and USB input died on Win11.
+                let next = ((trb[1] as u64) << 32 | trb[0] as u64) & CRCR_MASK;
+                if next != 0 {
+                    addr = next;
+                }
+                if (trb[3] & (1 << 1)) != 0 {
+                    ccs = !ccs;
+                }
+                continue;
             }
         }
-        self.crcr = (self.crcr & !CRCR_MASK) | (addr & CRCR_MASK);
-        let _ = ccs;
+        // Preserve the cycle state (DCS, bit0) alongside the dequeue pointer: it is the only place
+        // ehyp stores the command ring's CCS, and the next doorbell reads it back from bit0.
+        self.crcr = (self.crcr & !(CRCR_MASK | 1)) | (addr & CRCR_MASK) | if ccs { 1 } else { 0 };
     }
 
     fn handle_command<M: GuestMem>(&mut self, trb: [u32; 4], trb_type: u32, mem: &M) -> u32 {
@@ -1393,7 +1544,7 @@ impl Xhci {
                             let ev = [
                                 pend as u32,
                                 (pend >> 32) as u32,
-                                (24u32) << 24, // completion code = CC_STOPPED
+                                (26u32) << 24, // completion code = CC_STOPPED (xHCI Table 6-91: 26, 0x1a)
                                 (TRB_TRANSFER << 10) | (1 << 0) | (1u32 << 16) | ((slot as u32) << 24),
                             ];
                             self.post_event(ev, mem);
@@ -1401,9 +1552,38 @@ impl Xhci {
                                 "xhci: reported CC_STOPPED for killed EP0 transfer");
                         }
                     } else if self.slots[slot].ep_in.as_ref().map(|e| e.ep_id) == Some(dci) {
+                        // PORT OF qemu xhci_stop_ep -> xhci_ep_nuke_xfers(..., CC_STOPPED): a NAK'd
+                        // (armed, not yet completed) NORMAL TRB is reported as a Transfer Event with
+                        // CC_STOPPED before the endpoint goes to Stopped. MEASURED against qemu on
+                        // Win10: qemu emits `ER_TRANSFER, CC_STOPPED, p <trb>, s 0x1a000006` on
+                        // Stop Endpoint for both HID endpoints, and Windows then issues Set TR
+                        // Dequeue Pointer + re-kick. Without the CC_STOPPED event Windows never saw
+                        // its armed transfer finish, waited 6 s, then reset the controller and gave
+                        // up on the HID devices.
+                        let pending = self.slots[slot].ep_in.as_ref().and_then(|e| e.pending_trb);
                         if let Some(ep) = self.slots[slot].ep_in.as_mut() {
                             ep.stopped = true;
+                            ep.pending_trb = None;
                         }
+                        if let Some((trb_addr, t)) = pending {
+                            let len = t[2] & 0x1_ffff;
+                            let wanted_ir = ((t[2] >> 22) & 0x3ff) as usize;
+                            let mut ir = wanted_ir.min(MAX_INTRS as usize - 1);
+                            if ir != 0 && (self.erstba[ir] == 0 || self.erdp[ir] == 0) {
+                                ir = 0;
+                            }
+                            let ev = [
+                                trb_addr as u32,
+                                (trb_addr >> 32) as u32,
+                                (len & 0x00ff_ffff) | (26u32 << 24), // CC_STOPPED (qemu: s 0x1a000006)
+                                (TRB_TRANSFER << 10) | (1 << 0) | ((dci as u32) << 16)
+                                    | ((slot as u32) << 24),
+                            ];
+                            self.post_event_ir(ir, ev, mem);
+                            tracing::info!(slot, dci, trb = format!("{:#x}", trb_addr), len,
+                                "xhci: reported CC_STOPPED for killed EP_IN transfer");
+                        }
+                        self.write_ep_in_context_state(slot, mem);
                     }
                     tracing::info!(slot, dci, "xhci: Stop Endpoint -> stopped");
                 }
@@ -1591,10 +1771,18 @@ impl Xhci {
                         self.slots[slot].ep0_dequeue = addr;
                         self.slots[slot].ep0_dcs = dcs;
                     } else if self.slots[slot].ep_in.as_ref().map(|e| e.ep_id) == Some(dci) {
+                        // qemu xhci_set_ep_dequeue: requires EP_STOPPED, updates the ring dequeue and
+                        // leaves the endpoint state STOPPED (it does not set Running; only the next
+                        // xhci_kick_epctx does, via xhci_set_ep_state(EP_RUNNING)). MEASURED: setting
+                        // stopped=false here wrote state=Running into the output context before
+                        // Windows re-kicked, so Windows saw the endpoint Running while its ring head
+                        // was still the consumed/zeroed TRB and stopped driving the endpoint.
                         if let Some(ep) = self.slots[slot].ep_in.as_mut() {
                             ep.tr_dequeue = addr;
                             ep.dcs = dcs;
+                            ep.pending_trb = None;
                         }
+                        self.write_ep_in_context_state(slot, mem);
                     } else {
                         // Endpoint not tracked yet (e.g. EP_IN configured via an earlier path): adopt it so
                         // the report loop can use it.
@@ -1605,6 +1793,7 @@ impl Xhci {
                                 dcs,
                                 ep_type: 7,
                                 stopped: false,
+                                pending_trb: None,
                             });
                         }
                     }
@@ -1748,6 +1937,43 @@ impl Xhci {
         let dw3 = (deq >> 32) as u32;
         let _ = mem.write_bytes(ep0 + 8, &dw2.to_le_bytes());
         let _ = mem.write_bytes(ep0 + 12, &dw3.to_le_bytes());
+    }
+
+    /// PORT OF qemu xhci_set_ep_state for the interrupt-IN endpoint (DCI >= 2): write its state and
+    /// TR Dequeue Pointer into the OUTPUT endpoint context (dev_ctx + 32*dci). qemu calls this on
+    /// every transfer completion and on Stop Endpoint (EP_STOPPED). MEASURED on Win10: ehyp never
+    /// wrote the EP_IN output context, so after Stop Endpoint Windows read back a context that still
+    /// said Running (1) instead of Stopped (3) and reset the whole controller 6 s after Configure
+    /// Endpoint, abandoning the HID devices. qemu's trace shows the output context updates and
+    /// Windows then issues Set TR Dequeue Pointer + re-kick instead of a controller reset.
+    fn write_ep_in_context_state<M: GuestMem>(&self, slot: usize, mem: &M) {
+        let Some(ep) = self.slots[slot].ep_in.as_ref() else { return };
+        let dcbaa = self.dcbaap & 0xffff_ffff_ffff_fff0;
+        if dcbaa == 0 || slot == 0 || slot >= self.slots.len() {
+            return;
+        }
+        let mut p = [0u8; 8];
+        if mem.read_bytes(dcbaa + slot as u64 * 8, &mut p).is_err() {
+            return;
+        }
+        let dev_ctx = u64::from_le_bytes(p) & 0xffff_ffff_ffff_fff0;
+        if dev_ctx == 0 {
+            return;
+        }
+        let epc = dev_ctx + 32 * (ep.ep_id as u64);
+        let state = if ep.stopped { 3u32 } else { 1u32 };
+        let mut dw0 = [0u8; 4];
+        if mem.read_bytes(epc, &mut dw0).is_ok() {
+            let v = u32::from_le_bytes(dw0);
+            let nv = (v & !0x7) | state;
+            let _ = mem.write_bytes(epc, &nv.to_le_bytes());
+        }
+        let deq = ep.tr_dequeue & 0xffff_ffff_ffff_fff0;
+        let dcs = if ep.dcs { 1u32 } else { 0u32 };
+        let dw2 = (deq as u32 & 0xffff_fff0) | dcs;
+        let dw3 = (deq >> 32) as u32;
+        let _ = mem.write_bytes(epc + 8, &dw2.to_le_bytes());
+        let _ = mem.write_bytes(epc + 12, &dw3.to_le_bytes());
     }
 
     /// Write the Output Device Context (DCBAAP[slot]) from the Input Context (slot ctx + EP0 ctx) and set
@@ -1993,6 +2219,7 @@ impl Xhci {
                             dcs: (ep_ctx[2] & 1) != 0,
                             ep_type,
                             stopped: false,
+                            pending_trb: None,
                         });
                         // qemu xhci_init_epctx: interval = 1 << ((ctx[0] >> 16) & 0xff) microframes;
                         // USB HID bInterval is 2^(b-1) frames of 125us for high speed. Derive the
@@ -2088,6 +2315,7 @@ impl Xhci {
                         dcs: (ctx[2] & 1) != 0,
                         ep_type,
                         stopped: false,
+                        pending_trb: None,
                     });
                     tracing::info!(slot, dci, ep_type, deq = format!("{:#x}", deq), "xhci: Configure Endpoint IN ep");
                     return;
@@ -2122,6 +2350,7 @@ impl Xhci {
                 dcs: (ctx[2] & 1) != 0,
                 ep_type,
                 stopped: false,
+                pending_trb: None,
             });
         }
     }
@@ -2225,6 +2454,14 @@ impl Xhci {
                                 "xhci: non-EP0 doorbell ring state");
                         }
                     }
+                    // qemu xhci_kick_epctx: a kick moves the endpoint to EP_RUNNING (set_ep_state) before
+                    // fetching the ring. Reflect that in the output context so the guest sees Running.
+                    if let Some(ep) = self.slots[slot].ep_in.as_mut() {
+                        if ep.stopped {
+                            ep.stopped = false;
+                            self.write_ep_in_context_state(slot, mem);
+                        }
+                    }
                     self.process_ep_in(slot, mem);
                 }
             }
@@ -2267,6 +2504,25 @@ impl Xhci {
                     self.kb_mod &= !modifier_for(ch, true);
                 }
             }
+            HidEvent::RawKey { code, mods, down } => {
+                if down {
+                    self.kb_mod |= mods;
+                    if code != 0 {
+                        if let Some(i) = self.kb_keys.iter().position(|&k| k == 0) {
+                            self.kb_keys[i] = code;
+                        }
+                    }
+                } else {
+                    if code != 0 {
+                        for k in self.kb_keys.iter_mut() {
+                            if *k == code {
+                                *k = 0;
+                            }
+                        }
+                    }
+                    self.kb_mod &= !mods;
+                }
+            }
             HidEvent::Pointer { x, y, buttons } => {
                 self.ptr_x = x;
                 self.ptr_y = y;
@@ -2285,7 +2541,8 @@ impl Xhci {
         let q = self.hid_queue.clone();
         let mut q = q.lock().unwrap_or_else(|e| e.into_inner());
         let want_key = matches!(kind, HidKind::Keyboard);
-        let pos = q.iter().position(|ev| matches!(ev, HidEvent::Key { .. }) == want_key);
+        let is_kbd = |ev: &HidEvent| matches!(ev, HidEvent::Key { .. } | HidEvent::RawKey { .. });
+        let pos = q.iter().position(|ev| is_kbd(ev) == want_key);
         if let Some(i) = pos {
             if let Some(ev) = q.remove(i) {
                 drop(q);
@@ -2412,6 +2669,44 @@ impl Xhci {
             // completed a report for EVERY posted TRB, so macOS's AppleUserHIDEventDriver interrupt
             // loop never yielded: the guest stopped making progress (serial timestamps froze 7 min
             // while doorbell/EP_IN ran at ~300/s). With no event we leave the TRB unconsumed (NAK).
+            // Collect the full transfer chain: qemu xhci_ring_chain_length bundles TRBs while the
+            // CH (chain, bit 4) flag is set on the previous TRB. MEASURED on Win10: Windows' EP3 ring
+            // is NORMAL(CH=1) + EVENT_DATA(IOC=1) — qemu reports the Transfer Event at the EVDATA
+            // TRB's parameter with TRB_EV_ED (flag bit 2) and length = bytes transferred, and takes
+            // the interrupter from the EVDATA TRB's DW2[31:22]. ehyp only looked at the NORMAL TRB,
+            // so the event pointer/flags/length were wrong for every HID report.
+            let mut chain: Vec<(u64, [u32; 4])> = vec![(deq, trb)];
+            let mut ca = deq + 16;
+            let mut cdcs = dcs;
+            let mut links = 0usize;
+            while chain.len() < 8
+                && chain.last().map(|(_, t)| (t[3] & (1 << 4)) != 0).unwrap_or(false)
+            {
+                // follow LINK TRBs (qemu xhci_ring_fetch)
+                let mut hops = 0usize;
+                while hops < 8 {
+                    let Some(lt) = Self::read_trb(mem, ca) else { break };
+                    if ((lt[3] >> 10) & 0x3f) != TRB_LINK || ((lt[3] & 1) != 0) != cdcs {
+                        break;
+                    }
+                    let next = ((lt[1] as u64) << 32 | lt[0] as u64) & 0xffff_ffff_ffff_fff0;
+                    if next == 0 {
+                        break;
+                    }
+                    ca = next;
+                    if (lt[3] & (1 << 1)) != 0 {
+                        cdcs = !cdcs;
+                    }
+                    hops += 1;
+                }
+                let _ = &mut links;
+                let Some(t) = Self::read_trb(mem, ca) else { break };
+                if ((t[3] & 1) != 0) != cdcs {
+                    break;
+                }
+                chain.push((ca, t));
+                ca += 16;
+            }
             let ki = Self::kind_idx(kind);
             if !self.pop_hid_event_for(kind) {
                 // qemu hid_has_events = hs->n > 0 || hs->idle_pending: a pending idle report still
@@ -2419,7 +2714,13 @@ impl Xhci {
                 if self.hid_idle_pending[ki] {
                     self.hid_idle_pending[ki] = false;
                 } else {
-                    return; // NAK: leave the TRB posted, complete it when the next event arrives
+                    // NAK: leave the TRB posted, complete it when the next event arrives. Record it as
+                    // the endpoint's armed/pending transfer (qemu's XHCIEPContext::retry): a later
+                    // Stop Endpoint nukes it and must report CC_STOPPED (xhci_ep_nuke_xfers).
+                    if let Some(ep) = self.slots[slot].ep_in.as_mut() {
+                        ep.pending_trb = Some((deq, trb));
+                    }
+                    return;
                 }
             }
             let buf = (trb[1] as u64) << 32 | trb[0] as u64;
@@ -2460,18 +2761,46 @@ impl Xhci {
             // TRB was seen as 2 bytes (pointer state garbage) — input only reached IOPMrootDomain
             // sporadically. qemu's trace shows s=0x01000000 (residual 0, CC_SUCCESS) for 8-byte
             // transfers and CC_SHORT_PACKET for short ones.
-            let residual = (len.saturating_sub(n)) as u32;
-            let ccode = if n < len { 13u32 } else { 1u32 };
-            let ev = [
-                deq as u32,
-                (deq >> 32) as u32,
-                (residual & 0x00ff_ffff) | (ccode << 24),
-                (TRB_TRANSFER << 10) | (1 << 0) | (ep_id << 16) | ((slot as u32) << 24),
-            ];
-            self.post_event(ev, mem);
             if let Some(ep) = self.slots[slot].ep_in.as_mut() {
-                ep.tr_dequeue += 16;
+                ep.pending_trb = None;
             }
+            let (last_addr, last_t) = *chain.last().unwrap();
+            let evdata = ((last_t[3] >> 10) & 0x3f) == TRB_EVENT_DATA;
+            let ccode = if n < len { 13u32 } else { 1u32 };
+            // PORT OF qemu xhci_xfer_report:
+            //  * For a plain NORMAL TRB: ptr = TRB addr, length = residual, flags = 0.
+            //  * For a chain ending in EVENT_DATA: ptr = EVDATA parameter, flags = TRB_EV_ED
+            //    (bit 2), length = bytes actually transferred (edtla), interrupter from the
+            //    EVDATA TRB's DW2[31:22].
+            //  * Otherwise interrupter from the NORMAL TRB's DW2[31:22] (Windows sets Target=1).
+            let (ptr, ev_len, flags, wanted_ir) = if evdata {
+                let p = ((last_t[1] as u64) << 32) | (last_t[0] as u64);
+                let ir = ((last_t[2] >> 22) & 0x3ff) as usize;
+                (p, n as u32, 1u32 << 2, ir)
+            } else {
+                let residual = (len.saturating_sub(n)) as u32;
+                let ir = ((trb[2] >> 22) & 0x3ff) as usize;
+                (deq, residual, 0u32, ir)
+            };
+            let mut ir = wanted_ir.min(MAX_INTRS as usize - 1);
+            if ir != 0 && (self.erstba[ir] == 0 || self.erdp[ir] == 0) {
+                ir = 0;
+            }
+            // NOTE: the interrupter target is NOT encoded in the event TRB (DW2[31:24]=ccode,
+            // DW2[23:0]=length/residual); it only selects which event ring receives it (post_event_ir).
+            let ev = [
+                ptr as u32,
+                (ptr >> 32) as u32,
+                (ev_len & 0x00ff_ffff) | (ccode << 24),
+                (TRB_TRANSFER << 10) | (1 << 0) | flags | (ep_id << 16) | ((slot as u32) << 24),
+            ];
+            self.post_event_ir(ir, ev, mem);
+            if let Some(ep) = self.slots[slot].ep_in.as_mut() {
+                // Advance past every TRB of the chain (qemu xhci_ring_fetch advanced ring->dequeue
+                // for each fetched TRB). A LINK at the head is handled on the next poll.
+                ep.tr_dequeue = last_addr + 16;
+            }
+            self.write_ep_in_context_state(slot, mem);
             // One report per doorbell is enough; return to let the guest repost.
             return;
         }
@@ -2525,6 +2854,14 @@ impl Xhci {
             if trb_type == TRB_LINK {
                 let next = ((setup[1] as u64) << 32 | setup[0] as u64) & 0xffff_ffff_ffff_fff0;
                 if next != 0 {
+                    // qemu xhci_ring_fetch: follow the LINK and toggle the ring's CCS when TRB_LK_TC
+                    // (bit1) is set. MEASURED on Win10: after a control ring wrap Windows posted a
+                    // LINK TRB with TC=1 at the EP0 head; ehyp followed it but did not toggle
+                    // ep0_dcs, so the SETUP at the ring base had the opposite cycle and was skipped
+                    // ('EP0 doorbell but ring head not a live SETUP', Stop Endpoint 5 s later).
+                    if (setup[3] & (1 << 1)) != 0 {
+                        self.slots[slot].ep0_dcs = !self.slots[slot].ep0_dcs;
+                    }
                     self.slots[slot].ep0_dequeue = next;
                 }
             }
@@ -2606,10 +2943,11 @@ impl Xhci {
         // so a chain ending in EVDATA had no STATUS at the end, produced ZERO events, never advanced the
         // ring and Windows reset the controller (USBCMD=0) and re-enumerated forever.
         let chain_len = self.ring_chain_length(mem, deq, self.slots[slot].ep0_dcs).unwrap_or(0);
-        let trbs = self.read_chain(mem, deq, self.slots[slot].ep0_dcs, chain_len.max(1));
+        let dcs_now = self.slots[slot].ep0_dcs;
+        let trbs = self.read_chain(mem, slot, deq, dcs_now, chain_len.max(1));
         if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
             let kinds: Vec<String> = trbs.iter()
-                .map(|(_, t)| format!("{}:{}:{}", (t[3] >> 10) & 0x3f, (t[3] >> 5) & 1, t[2] & 0x1ffff))
+                .map(|(a, t)| format!("{:#x}:{}:{}:{}", a, (t[3] >> 10) & 0x3f, (t[3] >> 5) & 1, t[2] & 0x1ffff))
                 .collect();
             tracing::info!(slot, chain = chain_len, kinds = %kinds.join(","), "xhci: EP0 chain trbs");
         }
@@ -2795,7 +3133,7 @@ impl Xhci {
     /// Read one transfer's TRB chain the way qemu's xhci_ring_fetch does: stop as soon as the cycle
     /// bit no longer matches the endpoint's DCS, follow LINK TRBs (toggling the cycle state on
     /// TRB_LK_TC), and return the TRBs in transfer order with their guest addresses.
-    fn read_chain<M: GuestMem>(&self, mem: &M, addr: u64, ccs: bool, limit: usize)
+    fn read_chain<M: GuestMem>(&mut self, mem: &M, slot: usize, addr: u64, ccs: bool, limit: usize)
         -> Vec<(u64, [u32; 4])> {
         let mut out: Vec<(u64, [u32; 4])> = Vec::new();
         let mut a = addr;
@@ -2819,6 +3157,18 @@ impl Xhci {
                 a = next;
                 if (t[3] & (1 << 1)) != 0 {
                     cyc = !cyc;
+                    // PORT OF qemu xhci_ring_fetch: the cycle-state flip from a LINK TRB with
+                    // TRB_LK_TC is PERSISTENT controller state (ring->ccs), not a local walk
+                    // variable. MEASURED on Win10: a ring wrap whose LINK sits between STATUS and
+                    // the trailing Event Data TRB flipped the local walker but left ep0_dcs
+                    // stale, so the next transfer's SETUP (written with the flipped cycle) was
+                    // rejected as "ring head not a live SETUP" and Windows Stop-Endpointed EP0.
+                    self.slots[slot].ep0_dcs = cyc;
+                    if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                        tracing::info!(slot, link_at = format!("{:#x}", a),
+                            next = format!("{:#x}", next), dcs = cyc,
+                            "xhci: EP0 chain LINK followed (dcs toggled)");
+                    }
                 }
                 continue;
             }
@@ -2854,6 +3204,10 @@ impl Xhci {
                 // TRB_LK_TC: toggle this slot's EP0 dequeue cycle state in lock-step with the wrap.
                 self.slots[slot].ep0_dcs = !self.slots[slot].ep0_dcs;
             }
+            if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                tracing::info!(slot, link_at = format!("{:#x}", a), next = format!("{:#x}", next),
+                    tc = (t[3] & (1 << 1)) != 0, dcs = self.slots[slot].ep0_dcs, "xhci: EP0 advance_ring followed LINK");
+            }
             a = next;
         }
         a
@@ -2866,10 +3220,16 @@ impl Xhci {
         bm: u8,
         req: u8,
         w_value: u16,
-        _w_index: u16,
+        w_index: u16,
         w_length: u16,
     ) -> Vec<u8> {
         let desc_type = (w_value >> 8) as u8;
+        // Microsoft OS descriptors (qemu hw/usb/desc-msos.c): vendor request 'Q' (0x51), wIndex 4 =
+        // compat ID, wIndex 5 = properties (SelectiveSuspendEnabled=1). Windows 10 asks for both right
+        // after the configuration descriptor.
+        if (bm & 0x60) == 0x40 && req == 0x51 {
+            return msos_descriptor(w_index);
+        }
         if bm & 0x80 != 0 && req == 6 {
             // GET_DESCRIPTOR
             let mut out: Vec<u8> = match desc_type {
@@ -3041,6 +3401,57 @@ fn config_descriptor(kind: HidKind) -> Vec<u8> {
     d
 }
 
+/// qemu hw/usb/desc-msos.c usb_desc_msos: compat-ID descriptor (wIndex 4) and properties descriptor
+/// (wIndex 5, SelectiveSuspendEnabled=1). Windows reads these for the USB HID devices on qemu-xhci.
+fn msos_descriptor(index: u16) -> Vec<u8> {
+    match index {
+        0x0004 => {
+            // msos_compat_hdr (16 bytes) + one msos_compat_func (24 bytes) = 40.
+            let mut d = vec![0u8; 40];
+            d[0..4].copy_from_slice(&40u32.to_le_bytes()); // dwLength
+            d[4] = 0x00; // bcdVersion lo
+            d[5] = 0x01; // bcdVersion hi
+            d[6] = 0x04; // wIndex lo
+            d[8] = 1;    // bCount
+            // func at offset 16: bFirstInterfaceNumber=0, reserved_1=0x01, compatibleId empty
+            d[17] = 0x01;
+            d
+        }
+        0x0005 => {
+            // qemu hw/usb/desc-msos.c usb_desc_msos_prop_dword: msos_prop_hdr (10) + one property
+            // entry of 72 bytes = 82 total. The property entry is: dwLength(4) + dataType(4) +
+            // dwPropertyNameLength(2) + UTF-16 name incl. NUL (48) + pad(10: qemu adds
+            // sizeof(msos_prop) before the data) + dwPropertyDataLength(4) + value(4) = 72.
+            let name: Vec<u16> = "SelectiveSuspendEnabled".encode_utf16().chain(std::iter::once(0)).collect();
+            let name_len = (name.len() * 2) as u16; // 48
+            let prop_len: u32 = 10 + name_len as u32 + 10 + 4;
+            let total: u32 = 10 + prop_len; // 82
+            let mut d = vec![0u8; total as usize];
+            d[0..4].copy_from_slice(&total.to_le_bytes()); // dwLength
+            d[4] = 0x00;
+            d[5] = 0x01; // bcdVersion 0x0100
+            d[6] = 0x05; // wIndex 0x0005
+            d[8] = 1;    // wCount
+            let o = 10usize;
+            d[o..o + 4].copy_from_slice(&prop_len.to_le_bytes()); // dwLength
+            d[o + 4..o + 8].copy_from_slice(&4u32.to_le_bytes()); // REG_DWORD_LE
+            d[o + 8..o + 10].copy_from_slice(&name_len.to_le_bytes());
+            let mut p = o + 10;
+            for c in name {
+                d[p..p + 2].copy_from_slice(&c.to_le_bytes());
+                p += 2;
+            }
+            // qemu: data = dest + length (after name); data->dwPropertyDataLength then value; the
+            // 10-byte gap is qemu's sizeof(*prop) added twice (length += sizeof(*prop) + 4).
+            let data = o + 10 + name_len as usize;
+            d[data..data + 4].copy_from_slice(&4u32.to_le_bytes()); // dwPropertyDataLength
+            d[data + 4..data + 8].copy_from_slice(&1u32.to_le_bytes()); // value = 1
+            d
+        }
+        _ => vec![],
+    }
+}
+
 fn string_descriptor(index: u8, kind: HidKind) -> Vec<u8> {
     // EXACT copy of qemu hw/usb/dev-hid.c desc_strings so the descriptors macOS reads have qemu's
     // lengths/content. qemu trace on macOS: strings of 32/10/42/9 bytes ("QEMU USB Keyboard"=32,
@@ -3059,6 +3470,11 @@ fn string_descriptor(index: u8, kind: HidKind) -> Vec<u8> {
         (9, _) => "89126".to_string(),                                 // STR_SERIAL_MOUSE
         (10, _) => "28754".to_string(),                                // STR_SERIAL_TABLET
         (11, _) => "68284".to_string(),                                // STR_SERIAL_KEYBOARD
+        // Microsoft OS descriptor string (qemu usb_desc_init: usb_desc_set_string(dev, 0xee,
+        // "MSFT100Q") when desc->msos is set). Windows queries string 0xEE first; without it it never
+        // fetches the MS OS descriptors (vendor request 'Q', wIndex 4/5) and, MEASURED on Win10, stops
+        // the endpoint 5 s after Configure and re-enumerates without ever posting an EP_IN TRB.
+        (0xee, _) => "MSFT100Q".to_string(),
         _ => return vec![4, USB_DT_STRING, 0x09, 0x04], // langid en-US
     };
     let utf16: Vec<u16> = s.encode_utf16().collect();
@@ -3124,6 +3540,7 @@ fn ascii_to_boot_keycode(ch: char) -> u8 {
         '0' => 0x27,
         '\n' | '\r' => 0x28, // Enter
         ' ' => 0x2c,
+        '\t' => 0x2b,
         '-' => 0x2d,
         '=' => 0x2e,
         '[' => 0x2f,
@@ -3134,6 +3551,28 @@ fn ascii_to_boot_keycode(ch: char) -> u8 {
         ',' => 0x36,
         '.' => 0x37,
         '/' => 0x38,
+        // Shifted symbols (modifier_for() sets Left-Shift for these): US layout base keys.
+        '!' => 0x1e,
+        '@' => 0x1f,
+        '#' => 0x20,
+        '$' => 0x21,
+        '%' => 0x22,
+        '^' => 0x23,
+        '&' => 0x24,
+        '*' => 0x25,
+        '(' => 0x26,
+        ')' => 0x27,
+        '_' => 0x2d,
+        '+' => 0x2e,
+        '{' => 0x2f,
+        '}' => 0x30,
+        '|' => 0x31,
+        ':' => 0x33,
+        '"' => 0x34,
+        '<' => 0x36,
+        '>' => 0x37,
+        '?' => 0x38,
+        '~' => 0x35,
         _ => 0,
     }
 }
@@ -3184,74 +3623,69 @@ impl PciDeviceInfo for Xhci {
             self.pending_msi = false;
         }
         if !self.irq.allow_intx {
-            self.intx_armed = false;
+            self.pending_msi = false;
         }
     }
     fn gsi(&self) -> Option<u32> {
+        // INTx is exposed only with [irq] allow_intx_fallback = true; default is MSI-X only.
         if self.irq.allow_intx { Some(crate::PCI_XHCI_GSI) } else { None }
     }
     fn interrupt_pin(&self) -> u8 {
         if self.irq.allow_intx { 1 } else { 0 }
     }
     fn irq_actions(&mut self) -> (bool, bool) {
-        if !self.irq.allow_intx {
+        if !self.irq.allow_intx || self.msix_enabled || self.msi_enabled {
             return (false, false);
         }
-        // INTx is asserted while the event-interrupt condition (USBSTS.EINT) is set; the guest clears it
-        // by acking IMAN (IP). This is the fallback interrupt path for a guest that has not enabled MSI
-        // yet (macOS AppleUSBXHCI init). The old 5.5M-log storm was purely a LOGGING problem (inject_irq
-        // printed on every re-assert for an un-routed GSI20); it is NOT logged now, and re-asserting a
-        // level line each loop is harmless (KVM coalesces), so keep true level semantics here.
-        let assert = (self.usbsts & STS_EINT) != 0;
+        // qemu xhci_intr_update(0): the INTx line is IMAN[0].IP && IMAN[0].IE && USBCMD.INTE when
+        // neither MSI-X nor MSI is in use.
+        let assert = (self.intr_ip & 1) != 0
+            && (self.int_enable_ir & 1) != 0
+            && (self.usbcmd & (1 << 2)) != 0;
         (assert, !assert)
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
-        if !self.irq.allow_msi {
-            self.pending_msi = false;
-            return None;
+        // MSI-X has priority: pop vectors in raise order; skip (and drop) any vector that got masked
+        // or disabled between raise and delivery.
+        while let Some(v) = self.pending_msix.pop_front() {
+            if !self.msix_enabled || self.msix_function_mask {
+                continue;
+            }
+            let e = &self.msix_table[v as usize];
+            if e.masked() {
+                continue;
+            }
+            let msg = e.message();
+            if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                tracing::info!(ir = v, addr = format!("{:#x}", msg.0), data = format!("{:#x}", msg.1), "xhci: MSI-X take_pending_msi");
+            }
+            return Some(msg);
         }
-        if self.pending_msi && self.msi_enabled && self.msi_addr != 0 {
+        // Opt-in MSI fallback ([irq] allow_msi = true).
+        if self.irq.allow_msi && self.pending_msi {
             self.pending_msi = false;
-            tracing::info!(addr = format!("{:#x}", self.msi_addr), data = format!("{:#x}", self.msi_data), "xhci: signal MSI");
-            Some((self.msi_addr, self.msi_data))
-        } else {
-            self.pending_msi = false;
-            None
+            if self.msi_enabled && self.msi_addr != 0 {
+                return Some((self.msi_addr, self.msi_data));
+            }
         }
+        None
     }
     fn config_read(&self, off: u8) -> Option<u8> {
         if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() && off >= 0x34 {
             tracing::info!(off = format!("{:#x}", off), "xhci cfg rd");
         }
-        // MSI capability at 0x80. Also advertise the capability-list pointer (0x34=0x80) and the STATUS
-        // CAPABILITIES_LIST bit (0x06 bit4) — without these macOS never finds the MSI cap, so its xHCI
-        // AppleUSBXHCI completion interrupts never fire and it gives up after a few commands (MEASURED: it
-        // consumes events but stops after Address Device, no slot-1 EP0 doorbell).
-        // MSI capability at 0x70 — the EXACT location qemu's xhci_pci msi_init(dev, 0x70, ...) uses.
-        // MEASURED: macOS never wrote the MSI enable byte when the cap sat at 0x80 (it reads/writes the
-        // MSI cap at qemu's 0x70 offset), so msi_enabled stayed false and NO completion interrupt was
-        // ever delivered -> AppleUSB20XHCIPort::createDevice timed out. Layout (64-bit MSI):
-        //   0x70 cap id(0x05), 0x71 next, 0x72-73 msg control (bit7=64bit, bit0=enable),
-        //   0x74-0x7b msg address (64-bit), 0x7c-0x7d msg data.
+        // Capability chain: 0x34 -> MSI-X at 0x90 -> PCIe endpoint at 0xa0 (qemu-xhci layout).
+        // MSI-X is always present. The optional MSI capability at qemu's 0x70 sits first in the
+        // chain only when `[irq] allow_msi = true`; default (both fallbacks false) is MSI-X only.
         if !self.irq.allow_msi && (0x70..=0x7d).contains(&off) {
-            return None; // MSI fallback disabled: the MSI capability is not exposed
+            return None;
         }
         match off {
-            0x34 => Some(if self.irq.allow_msi { 0x70 } else { 0x00 }), // capability list pointer -> MSI cap at 0x70 (qemu)
+            0x34 => Some(if self.irq.allow_msi { 0x70 } else { 0x90 }),
             0x06 => Some(0x10),                 // status: CAPABILITIES_LIST (bit4)
+            // MSI capability at 0x70 (qemu xhci_pci msi_init(dev, 0x70, ...); 64-bit MSI).
             0x70 => Some(0x05),                 // cap id: MSI
-            // Chain to a PCI Power Management capability at 0x80. MEASURED: macOS's serial log shows
-            // 'PM waiting on pmDriverCallout(0x1/0x2) to AppleUSBXHCIPCI (2000 ms)' -- its power
-            // management driver requests D-state transitions through PCI PMCSR and times out because
-            // ehyp advertised no PM capability at all. A timed-out PM callout is consistent with macOS
-            // then never proceeding to build the HID pipes.
-            // NO PCI PM capability: qemu-xhci (hw/usb/hcd-xhci-pci.c) only registers an MSI cap (when
-            // msi!=off; qemu-xhci defaults msi=off so it has none) and an MSI-X cap at 0x90 plus the
-            // PCIe endpoint cap at 0xa0 -- it has NO PM capability (0x01) at all. ehyp added one, and
-            // macOS then tried to put the controller into D3hot (setPowerStateGated: going to state 2
-            // failed with 0xe00002bc) which triggered hardwareExceptionThreadCallGated 0x40 (command
-            // failure) and a second HCRST; qemu's own serial log has ZERO of those lines.
-            0x71 => Some(0x00),                 // next cap: end of list
+            0x71 => Some(0x90),                 // next cap: MSI-X at 0x90
             0x72 => Some(0x80 | (self.msi_enabled as u8)), // msg control: 64-bit + enable bit0
             0x73 => Some(0x00),
             0x74 => Some((self.msi_addr & 0xff) as u8),
@@ -3264,12 +3698,29 @@ impl PciDeviceInfo for Xhci {
             0x7b => Some(((self.msi_addr >> 56) & 0xff) as u8),
             0x7c => Some((self.msi_data & 0xff) as u8),
             0x7d => Some(((self.msi_data >> 8) & 0xff) as u8),
+            // MSI-X capability at 0x90 (qemu-xhci exact offsets: table BAR0+0x3000, PBA BAR0+0x3800).
+            0x90 => Some(0x11),                 // cap id: MSI-X
+            0x91 => Some(0xa0),                 // next cap: PCIe endpoint cap at 0xa0 (qemu)
+            0x92 => Some(((MAX_INTRS as u8) - 1) | if self.msix_function_mask { 0x80 } else { 0 }), // table size - 1
+            0x93 => Some(if self.msix_enabled { 0x80 } else { 0 }), // msg ctrl: enable bit15
+            0x94 => Some(0x00),                 // table offset 0x3000, BIR 0
+            0x95 => Some(0x30),
+            0x96 => Some(0x00),
+            0x97 => Some(0x00),
+            0x98 => Some(0x00),                 // PBA offset 0x3800, BIR 0
+            0x99 => Some(0x38),
+            0x9a => Some(0x00),
+            0x9b => Some(0x00),
+            // PCIe endpoint capability at 0xa0 (qemu-xhci: pcie_endpoint_cap_init(dev, 0xa0)).
+            0xa0 => Some(0x10),                 // cap id: PCI Express
+            0xa1 => Some(0x00),                 // end of cap list
+            0xa2 => Some(0x02),                 // PCIe cap version 2, endpoint
+            0xa3 => Some(0x00),
+            0xa4..=0xaf => Some(0x00),
             _ => None,
         }
     }
     fn config_write(&mut self, off: u8, val: u8) {
-        // MSI cap now at 0x70 (qemu location). Enable bit = 0x72 bit0; address 0x74..0x7b; data 0x7c-0x7d.
-        let shift = |o: u8| -> u64 { ((o - 0x74) * 8) as u64 };
         match off {
             0x84 => {
                 tracing::info!(off = 0x84, val = format!("{:#x}", val), "xhci: PMCSR write (PCI PM)");
@@ -3285,6 +3736,8 @@ impl PciDeviceInfo for Xhci {
                 self.pmcsr &= 0xfffc;
                 return;
             }
+            // MSI capability at 0x70 (opt-in via [irq] allow_msi): enable bit = 0x72 bit0,
+            // address 0x74..0x7b, data 0x7c..0x7d.
             0x72 => {
                 if self.irq.allow_msi {
                     self.msi_enabled = (val & 1) != 0;
@@ -3294,7 +3747,7 @@ impl PciDeviceInfo for Xhci {
                 }
             }
             0x74..=0x7b => {
-                let s = shift(off);
+                let s = ((off - 0x74) * 8) as u64;
                 self.msi_addr = (self.msi_addr & !(0xffu64 << s)) | ((val as u64) << s);
             }
             0x7c => {
@@ -3302,6 +3755,14 @@ impl PciDeviceInfo for Xhci {
             }
             0x7d => {
                 self.msi_data = (self.msi_data & !0xff00) | ((val as u32) << 8);
+            }
+            // MSI-X Message Control is the 16-bit field at 0x92..0x94: low byte = table size-1
+            // (read-only), high byte (0x93) bit7 = MSI-X Enable, bit6 = Function Mask.
+            0x93 => {
+                self.msix_enabled = (val & 0x80) != 0;
+                self.msix_function_mask = (val & 0x40) != 0;
+                tracing::info!(val = format!("{:#x}", val), en = self.msix_enabled,
+                    mask = self.msix_function_mask, "xhci: MSI-X ctrl write");
             }
             _ => {}
         }
@@ -3324,6 +3785,29 @@ impl PciDeviceInfo for Xhci {
             .unwrap_or(false)
             || self.hid_idle_pending[0] || self.hid_idle_pending[1];
         if has_events {
+            // PORT OF qemu xhci_wakeup (hcd-xhci.c): when a HID device has an event and its root port
+            // is suspended (PORTSC.PLS == U3), the device asserts remote wakeup: set PLS = RESUME (15)
+            // and post a Port Status Change Event with PLC. MEASURED against qemu on Win10: Windows
+            // suspends both HID ports (PORTSC 0x10260, PLS=3) at the desktop; when a usb-tablet/kbd
+            // event arrives qemu's xhci_wakeup moves the port to RESUME and notifies PLC, and Windows
+            // then resumes the port (PLS=0) and re-kicks EP3 with fresh TRBs. ehyp never implemented
+            // this, so injected HID events sat in the queue with an empty/suspended EP3 ring forever
+            // and the desktop ignored USB input.
+            for idx in 0..self.port_count as usize {
+                let p = self.portsc[idx];
+                if p & PORTSC_CCS != 0 && ((p >> PORTSC_PLS_SHIFT) & 0xf) == 3 {
+                    let mut np = (p & !(0xf << PORTSC_PLS_SHIFT)) | (15 << PORTSC_PLS_SHIFT);
+                    if np & PORTSC_PLC == 0 {
+                        np |= PORTSC_PLC;
+                    }
+                    self.portsc[idx] = np;
+                    let ev = [((idx as u32) + 1) << 24, 0, 1u32 << 24, (TRB_PORT_STATUS << 10) | 1];
+                    self.post_event(ev, mem);
+                    if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                        tracing::info!(port = idx + 1, "xhci: remote wakeup (port U3 -> RESUME, PLC event)");
+                    }
+                }
+            }
             // Diagnostic: when an injected HID event arrives, show whether the EP3 ring still has a
             // live TRB at our dequeue. This is the exact wake path qemu uses (usb-tablet move -> guest
             // sees input -> IOPMrootDomain idle cancel -> WindowServer repaints).
@@ -3357,6 +3841,13 @@ impl PciDeviceInfo for Xhci {
                 self.hid_idle_pending[ki] = true;
                 self.hid_idle_next_us[ki] = now_us + (idle as u64) * 4000;
             }
+        }
+        // qemu xhci_kick_ep / xhci_kick_epctx bail out when the controller is not running
+        // (USBSTS.HCH). MEASURED on Win10: after Windows stopped the controller (USBCMD RS=0) our
+        // poll kept walking the stale EP0 dequeue of slot 2 through unrelated guest memory, logging
+        // "EP0 SETUP failed qemu sanity check" with garbage requests (bm=0xf4 req=44 ...).
+        if self.usbsts & STS_HCH != 0 {
+            return false;
         }
         let kick_due = self.intr_interval_us != 0 && now_us >= self.intr_next_kick_us;
         // EP0 must be serviced even when no HID event is queued and the interrupt interval is not due:
@@ -3491,6 +3982,63 @@ mod tests {
         assert_eq!(d.len(), 18);
         assert_eq!(d[1], USB_DT_DEVICE);
         assert_eq!(u16::from_le_bytes([d[8], d[9]]), 0x0627);
+    }
+
+    #[test]
+    fn stopped_controller_ignores_doorbell_and_poll() {
+        // qemu xhci_doorbell_write / xhci_kick_epctx bail out when USBSTS.HCH is set (controller
+        // stopped). MEASURED on Win10: after Windows stopped the controller (USBCMD=0x4, RS=0) ehyp
+        // kept servicing EP0 from the host poll, walking a stale dequeue through unrelated guest
+        // memory ("EP0 SETUP failed qemu sanity check" with garbage requests).
+        let mut x = Xhci::new();
+        assert_ne!(x.usbsts & STS_HCH, 0); // starts halted
+        let mem = crate::GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)]).unwrap();
+        x.slots[1].ep0_dequeue = 0x1000; // nonzero dequeue, would be polled if running
+        assert!(!x.poll_hid(&mem));
+        x.write_reg(x.op(OP_USBCMD), CMD_RUN, &mem);
+        assert_eq!(x.usbsts & STS_HCH, 0);
+        x.write_reg(x.op(OP_USBCMD), 0, &mem); // RS=0 -> HCH
+        assert_ne!(x.usbsts & STS_HCH, 0);
+        assert!(!x.poll_hid(&mem));
+    }
+
+    #[test]
+    fn command_completion_carries_command_slot() {
+        // qemu xhci_process_commands sets event.slotid from the command TRB. MEASURED on Win10:
+        // Stop Endpoint for slot=1 completed with slot=2 (last_cmd_slot from Configure Endpoint),
+        // after which Windows stopped the controller and the desktop ignored USB input.
+        let mut x = Xhci::new();
+        x.last_cmd_slot = 2;
+        let trb = [0u32, 0, 0, (1u32 << 24) | (15 << 10) | (1 << 16) | 1];
+        let trb_type = (trb[3] >> 10) & 0x3f;
+        x.last_cmd_slot = ((trb[3] >> 24) & 0xff) as u8;
+        let ev = x.make_cmd_completion_cc(0x1000, trb_type, 1);
+        assert_eq!((ev[3] >> 24) & 0xff, 1);
+        // Enable Slot allocates slot 1 and leaves last_cmd_slot = 1.
+        let mem = crate::GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)]).unwrap();
+        x.slots[1].enabled = false;
+        x.last_cmd_slot = 7;
+        let enable = [0u32, 0, 0, (9 << 10) | 1];
+        x.handle_command(enable, 9, &mem);
+        assert_eq!(x.last_cmd_slot, 1);
+        let ev = x.make_cmd_completion_cc(0x1010, 9, 1);
+        assert_eq!((ev[3] >> 24) & 0xff, 1);
+    }
+
+    #[test]
+    fn reset_clears_ep0_ring_state() {
+        // qemu xhci_reset disables all slots and frees their endpoints; stale EP0 dequeue must not
+        // survive a controller reset or the host poll reads unrelated guest memory as SETUP TRBs.
+        let mut x = Xhci::new();
+        x.slots[1].ep0_dequeue = 0x12340;
+        x.slots[1].ep0_ring_base = 0x12300;
+        x.slots[1].ep0_dcs = false;
+        x.slots[1].ep0_stopped = true;
+        x.reset();
+        assert_eq!(x.slots[1].ep0_dequeue, 0);
+        assert_eq!(x.slots[1].ep0_ring_base, 0);
+        assert!(x.slots[1].ep0_dcs);
+        assert!(!x.slots[1].ep0_stopped);
     }
 
     #[test]

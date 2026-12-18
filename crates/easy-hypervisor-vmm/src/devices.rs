@@ -73,11 +73,6 @@ pub struct Devices {
     /// for its timer (Haiku's kernel idles in `hlt`) is only woken by an irqfd write, not by
     /// KVM_IRQ_LINE, so advance_pit must raise IRQ0 through this fd in kernel-irqchip mode.
     pub(crate) pit_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
-    /// PS/2 keyboard IRQ (GSI1) irqfd. The i8042 holds OBF high until the guest drains port 0x60, and
-    /// a guest that has HLTed waiting for a keystroke is only woken by an irqfd write, not by
-    /// KVM_IRQ_LINE. KolibriOS's boot menu sits in `hlt` polling for a key or its 5s timeout and never
-    /// saw IRQ1, so the menu froze forever. Registered in run() alongside the PIT/serial lines.
-    pub(crate) kbd_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// COM1 serial IRQ (GSI4) irqfd. KVM_IRQ_LINE cannot wake a HLT-parked vCPU, and Hurd's console/
     /// syslogd block waiting on the serial IRQ while idle -> we must wake via an irqfd edge, exactly
     /// like the PIT (GSI2). Without this, Hurd's console server RPCs time out at runlevel 2.
@@ -356,8 +351,6 @@ impl Devices {
             self.pci_irqfd.as_ref()
         } else if gsi == 2 {
             self.pit_irqfd.as_ref()
-        } else if gsi == 1 {
-            self.kbd_irqfd.as_ref()
         } else if gsi == 4 {
             self.serial_irqfd.as_ref()
         } else if let Some(fd) = self.pci_irqfds.get(&gsi) {
@@ -581,17 +574,7 @@ impl Devices {
             };
             for ev in evs {
                 let _ = &ev;
-                // Also feed the PS/2 controller (i8042) so guests that read the keyboard through the
-                // real controller — notably a kernel debugger (Haiku KDL), a BIOS setup menu, or any
-                // text-mode prompt — actually receive keystrokes. virtio-input alone only reaches a
-                // guest that has bound the virtio-input driver; a pre-boot/BIOS/KDL context reads
-                // 0x60. Map the Linux KEY_* code to a PS/2 set-1 scan code on key-down.
-                if ev.type_ == 1 /* EV_KEY */ && ev.value != 0 {
-                    let sc = linux_keycode_to_ps2(ev.code);
-                    if sc != 0 {
-                        self.i8042.push_key(sc);
-                    }
-                }
+                // The xHCI USB HID controller is the only keyboard/pointer path (no PS/2 injection).
                 #[cfg(feature = "dev-virtio-input")]
                 for (_, d) in self.virtio.iter_mut() {
                     d.push_input(ev.clone());
@@ -600,53 +583,6 @@ impl Devices {
             #[cfg(feature = "dev-virtio-input")]
             for (_, d) in self.virtio.iter_mut() {
                 d.flush_input(&ctx.memory);
-            }
-        }
-        // PS/2 keyboard IRQ (IRQ1 = GSI1). Delivery is via an EDGE (KVM_IRQFD on GSI1), but a PS/2
-        // controller holds OBF high until the guest drains 0x60, and a multi-byte burst (e.g. typing
-        // "640x480x8") leaves several bytes queued. A single edge only makes the guest read ONE byte;
-        // the rest stall because the level stays high and an edge irqfd does not re-fire on a steady
-        // level. So while output is pending we RE-RAISE the IRQ1 edge on a short cadence (throttled to
-        // ~2 kHz) until the guest drains the queue. MEASURED: with one-edge-only, "640x480x8" arrived
-        // as "640x48" (trailing chars lost) and 9front's vgasize prompt got a truncated mode.
-        {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static KBD_ARMED: AtomicBool = AtomicBool::new(false);
-            static KBD_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-            let has = self.i8042.has_output();
-            if has {
-                let due = {
-                    let mut g = KBD_LAST.lock().unwrap_or_else(|e| e.into_inner());
-                    let now = std::time::Instant::now();
-                    let d = match *g {
-                        None => true,
-                        Some(t) => now.duration_since(t) >= std::time::Duration::from_micros(500),
-                    };
-                    if d {
-                        *g = Some(now);
-                    }
-                    d
-                };
-                if due {
-                    KBD_ARMED.store(true, Ordering::SeqCst);
-                    // The userspace 8259 (pit_pic) owns the PIC lines in split mode; SeaBIOS's 16-bit
-                    // int16 handler hooks IRQ1 through THAT PIC, not the IOAPIC. Raise it there too.
-                    self.pit_pic.set_line(1, true);
-                    self.inject_irq(1, true, ctx);
-                    // ALSO assert the line through KVM_IRQ_LINE, which sets BOTH the in-kernel 8259
-                    // PIC and the IOAPIC ("Not possible to detect if the guest uses the PIC or the
-                    // IOAPIC. So set the bit in both" — kvm/irq_comm.c). A KVM_IRQFD only follows the
-                    // IOAPIC routing entry, so it can never reach the PIC. SeaBIOS's int16 handler runs
-                    // in 16-bit real mode and hooks IRQ1 through the PIC; with the irqfd alone the
-                    // scancode sat in the i8042 and the guest spun forever in `dequeue_key`'s
-                    // yield_toirq() (MEASURED: KolibriOS and ReactOS both stuck at cs=0xf000
-                    // rip=0xbdd5, IF=1, never reading 0x60). This is the PIC half.
-                    let _ = ctx.vm.set_irq_line(1, true);
-                }
-            } else if KBD_ARMED.swap(false, Ordering::SeqCst) {
-                self.pit_pic.set_line(1, false);
-                self.inject_irq(1, false, ctx);
-                let _ = ctx.vm.set_irq_line(1, false);
             }
         }
         // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
@@ -735,31 +671,3 @@ impl Devices {
 }
 
 
-/// Map a Linux input KEY_* code (as used by virtio-input events and /api/command key) to a PS/2
-/// set-1 scan code, for injecting into the emulated 8042 so BIOS/loader/KDL text input works. Only
-/// the common text-editing/menu keys are mapped; unknown keys return 0 (ignored). Extended keys
-/// (arrows etc.) would need the 0xE0 prefix, omitted here.
-fn linux_keycode_to_ps2(code: u16) -> u8 {
-    match code {
-        1 => 0x01,  // ESC
-        2..=11 => [0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b][(code-2) as usize], // 1..0
-        12 => 0x0c, // -
-        13 => 0x0d, // =
-        14 => 0x0e, // backspace
-        15 => 0x0f, // tab
-        16..=25 => [0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19][(code-16) as usize], // q..p
-        26 => 0x1a, 27 => 0x1b, 28 => 0x1c, 29 => 0x1d, // [ ] enter ctrl
-        30 => 0x1e, 31 => 0x1f, 32 => 0x20, 33 => 0x21, 34 => 0x22, // a s d f g
-        35 => 0x23, 36 => 0x24, 37 => 0x25, 38 => 0x26, // h j k l
-        39 => 0x27, 40 => 0x28, // ; '
-        41 => 0x29, 42 => 0x2a, // ` shift-l
-        43 => 0x2b, // backslash
-        44..=50 => [0x2c,0x2d,0x2e,0x2f,0x30,0x31,0x32][(code-44) as usize], // z x c v b n m
-        51 => 0x33, 52 => 0x34, 53 => 0x35, // , . /
-        55 => 0x37, // keypad *
-        56 => 0x38, // alt-l
-        57 => 0x39, // space
-        58 => 0x3a, // caps
-        _ => 0,
-    }
-}

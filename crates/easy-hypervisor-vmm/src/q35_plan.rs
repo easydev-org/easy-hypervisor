@@ -180,7 +180,8 @@ impl Q35Layout {
         let display = match config.display.as_ref().map(|d| d.device) {
             None | Some(DisplayDevice::None) => DisplayKind::None,
             Some(DisplayDevice::Stdvga) => {
-                let slot = if virtio_blk {
+                // Slot 2 holds the primary virtio-blk OR primary NVMe disk; never shadow it.
+                let slot = if virtio_blk || primary_nvme {
                     if xhci { SLOT_SPARE2 } else { SLOT_SPARE }
                 } else {
                     SLOT_BLK
@@ -188,7 +189,7 @@ impl Q35Layout {
                 plan.place_intx("stdvga", Placement::new(0, slot, 0), crate::PCI_GPU_GSI)?;
                 DisplayKind::Vga
             }
-            Some(DisplayDevice::VirtioGpu) => {
+            Some(DisplayDevice::VirtioGpu) | Some(DisplayDevice::VirtioVga) => {
                 let slot = if piix3 {
                     if xhci { SLOT_SPARE2 } else { SLOT_SPARE }
                 } else {
@@ -274,6 +275,8 @@ mod tests {
             tpm: false,
             hotplug: false,
             pci: true,
+            memory_low_mib: None,
+            mperf_fix: false,
             kernel: None,
             initrd: None,
             cmdline: None,
@@ -289,6 +292,8 @@ mod tests {
                 height: 768,
                 vga_compat: false,
                 vgabios: None,
+                ramfb: false,
+                sercon: false,
             }),
             network: Some(Network::default()),
             input: InputConfig::default(),

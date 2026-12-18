@@ -341,6 +341,11 @@ pub fn build_with_pci_at(
         if ecam.is_some() {
             inner.extend_from_slice(&aml_pci_host_bridge(ecam.as_ref().unwrap(), pci_irqs, flags.eisa_hid));
         }
+        // qemu-verbatim \_SB.CPUS processor-container (ACPI0010) + PNP0A06 CPLK present bitmap,
+        // so macOS's AppleACPICPU registers CPUs and brings up APs.
+        if flags.cpus {
+            inner.extend_from_slice(&aml_cpus_qemu());
+        }
         for d in mmio {
             inner.extend_from_slice(&aml_virtio_dev(d));
         }

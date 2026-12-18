@@ -184,6 +184,10 @@ pub struct AcpiConfig {
     pub top_reserved: bool,
     #[serde(default)]
     pub e820_qemu: bool,
+    /// Emit qemu's \_SB.CPUS processor-container (ACPI0010) + PNP0A06 CPLK present bitmap so
+    /// macOS's AppleACPICPU registers CPUs and starts APs.
+    #[serde(default)]
+    pub cpus: bool,
 }
 
 impl Default for AcpiConfig {
@@ -201,6 +205,7 @@ impl Default for AcpiConfig {
             reserved_page: false,
             top_reserved: false,
             e820_qemu: false,
+            cpus: false,
         }
     }
 }
@@ -237,6 +242,7 @@ impl AcpiConfig {
         f.reserved_page |= self.reserved_page;
         f.top_reserved |= self.top_reserved;
         f.e820_qemu |= self.e820_qemu;
+        f.cpus |= self.cpus;
         f
     }
 }
@@ -254,6 +260,7 @@ pub struct AcpiFlags {
     pub reserved_page: bool,
     pub top_reserved: bool,
     pub e820_qemu: bool,
+    pub cpus: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +317,10 @@ pub enum DisplayDevice {
     /// Modern virtio-gpu (the normal desktop path).
     #[default]
     VirtioGpu,
+    /// qemu `-device virtio-vga` shape (1af4:1050, class 0x0300, BAR0 8 MiB VGA VRAM,
+    /// BAR2 modern virtio windows, BAR4 MSI-X, VGA option ROM). macOS binds this via
+    /// IONDRVFramebuffer/AppleVirtIO.
+    VirtioVga,
     /// No display device.
     None,
 }
@@ -334,6 +345,13 @@ pub struct Display {
     /// VGA option ROM path for stdvga (default: host SeaVGABIOS stdvga image).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vgabios: Option<String>,
+    /// Back the display's linear framebuffer with a KVM RAM slot (no MMIO trap per pixel write).
+    /// Required for a paintless macOS WindowServer desktop (27M trapped pixel writes otherwise).
+    #[serde(default)]
+    pub ramfb: bool,
+    /// Also add the OVMF serial console (etc/sercon-port) alongside the graphics console.
+    #[serde(default)]
+    pub sercon: bool,
 }
 
 fn default_width() -> u32 {
@@ -384,18 +402,33 @@ impl Default for Network {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputConfig {
     /// xHCI USB controller with HID keyboard + tablet (Windows/macOS input path).
     #[serde(default)]
     pub xhci: bool,
+    /// Number of xHCI root ports to expose (2 or 8; 2 = small layout, 8 = qemu-xhci parity
+    /// used by the macOS disk recipe).
+    #[serde(default = "default_xhci_ports")]
+    pub xhci_ports: u8,
     /// virtio-input keyboard + tablet over virtio-mmio (guest needs CONFIG_VIRTIO_INPUT).
     #[serde(default)]
     pub virtio_input: bool,
     /// AppleSMC at I/O 0x300 (macOS XNU platform expert).
     #[serde(default)]
     pub applesmc: bool,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        InputConfig {
+            xhci: false,
+            xhci_ports: default_xhci_ports(),
+            virtio_input: false,
+            applesmc: false,
+        }
+    }
 }
 
 /// Interrupt fallback policy for PCI devices.
@@ -524,6 +557,15 @@ pub struct MachineConfig {
     /// PC-only override: expose the PCI bus. Default true for `pc`; microvm defaults false.
     #[serde(default)]
     pub pci: bool,
+    /// Maximum guest RAM placed below the 4 GiB PCI hole (MiB). Remaining RAM (if any) is mapped
+    /// above 4 GiB as a second region (qemu q35 layout). Default 3072 (3 GiB); macOS recipes use
+    /// 2048 (2 GiB low + high@4GiB) so XNU's DMA allocator stays below 2 GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_low_mib: Option<u32>,
+    /// Answer forwarded IA32_MPERF/APERF (0xE7/0xE8) RDMSR with a monotonic value (macOS XNU
+    /// derives CPU/TSC frequency from them). Off by default.
+    #[serde(default)]
+    pub mperf_fix: bool,
 
     // --- direct kernel boot (microvm, or pc with a bzImage) ---------------------------------
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -586,6 +628,9 @@ pub struct MachineConfig {
 
 fn default_true() -> bool {
     true
+}
+fn default_xhci_ports() -> u8 {
+    2
 }
 fn default_memory() -> u32 {
     1536
@@ -665,6 +710,9 @@ impl MachineConfig {
         }
         if self.input.xhci && self.machine == MachineKind::Pc && !self.pci {
             anyhow::bail!("input.xhci attaches to the PCI bus");
+        }
+        if self.input.xhci_ports != 2 && self.input.xhci_ports != 8 {
+            anyhow::bail!("input.xhci_ports must be 2 or 8 (got {})", self.input.xhci_ports);
         }
         if self.acpi.fseg_rsdp && self.acpi.reserved_page {
             anyhow::bail!("acpi.fseg_rsdp and acpi.reserved_page are mutually exclusive table bases");

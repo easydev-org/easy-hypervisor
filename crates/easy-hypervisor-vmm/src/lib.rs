@@ -390,6 +390,8 @@ pub struct MicroVm {
     pub(crate) timer_tick_us: u64,
     /// Optional GDB stub listen address (`[debug] gdb`).
     pub(crate) gdb_addr: Option<String>,
+    /// Answer forwarded IA32_MPERF/APERF (0xE7/0xE8) RDMSR with a monotonic value (macOS).
+    pub(crate) mperf_fix: bool,
     /// The devices and their shared state (CH-style DeviceManager): every vCPU services its own
     /// MMIO/PIO exits against this set under a short lock, so an AP never forwards to the BSP.
     pub(crate) devices: std::sync::Arc<std::sync::Mutex<Devices>>,

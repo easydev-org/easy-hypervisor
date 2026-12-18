@@ -19,6 +19,15 @@ pub const CONFIG_DATA: u16 = 0xCFC;
 
 const CONFIG_ENABLE: u32 = 1 << 31;
 
+/// PCI expansion-ROM BAR size: round the image length up to a power of two, minimum 2 KiB (PCI spec).
+fn rom_size(len: u64) -> u64 {
+    let mut s = 2048u64;
+    while s < len {
+        s <<= 1;
+    }
+    s
+}
+
 /// A BAR as the guest sees it: a base address, a size, and whether it is I/O (bit0=1) or memory.
 #[derive(Clone, Copy, Default)]
 pub struct Bar {
@@ -505,6 +514,12 @@ pub trait PciDeviceInfo: Send {
     fn rom_bar(&self) -> u32 {
         0
     }
+    /// Optional PCI expansion ROM image (config 0x30 ROM BAR), read-only. When present the bridge
+    /// exposes it as a ROM BAR of size round_up_pow2(image_len) and routes reads in [base, base+size)
+    /// to it. Used by VGA devices to give firmware/OpenCore the VGA option ROM (VBE mode table).
+    fn expansion_rom(&self) -> Option<&'static [u8]> {
+        None
+    }
     /// Read `len` bytes from the function's MMIO BAR region `bar` at `offset`.
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]);
     /// Optional raw byte of configuration space at `off` (0x00..0xFF) beyond the standard type-0
@@ -604,6 +619,9 @@ pub struct Slot<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap> {
     /// Expansion-ROM sizing probe latch: set while the guest writes the all-ones probe to config
     /// 0x30 to read back the ROM region size. Mirrors `Bar::probe` but for the ROM BAR.
     pub rom_probe: bool,
+    /// Guest-programmed expansion-ROM BAR base + enable (bit0) for devices exposing
+    /// `expansion_rom()`. 0xFFFF_FFFF latches the size probe.
+    pub rom_base: u32,
     /// PCI command register (config 0x04). Persisted so pci_enable_device()/reads see the bits the
     /// guest set (MEM/IO/bus-master). MEASURED: returning 0 always made some drivers (nvme) fail
     /// probe with -EINVAL after "enabling device".
@@ -647,6 +665,7 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             dev_obj,
             bars,
             rom_probe: false,
+            rom_base: 0,
             command: 0,
         });
     }
@@ -692,13 +711,13 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
 
     /// One byte of type-0 config space for a function.
     fn config_byte(&self, slot: &Slot<M>, off: u8) -> u8 {
-        // Device-specific config bytes (e.g. the LPC bridge's PMBASE at 0x40) take precedence for
-        // offsets beyond the standard header. They never overlap vendor caps (those devices don't
-        // also set config_read).
-        if off >= 0x40 {
-            if let Some(b) = slot.dev_obj.config_read(off) {
-                return b;
-            }
+        // Device-specific config bytes take precedence everywhere: a device may serve capability
+        // bytes or the header's own capability-list fields (e.g. xHCI serves 0x06=CAPABILITIES_LIST
+        // and 0x34=first-cap pointer from config_read, plus its live MSI/MSI-X capability bytes).
+        // MEASURED: gating this on off>=0x40 hid xHCI's MSI-X capability from Windows 10 —
+        // status bit4 was 0 and the cap pointer was 0, so Windows never enabled MSI-X.
+        if let Some(b) = slot.dev_obj.config_read(off) {
+            return b;
         }
         // Vendor capability chain, if any, lives at 0x40.. (served below).
         let caps = slot.dev_obj.config_caps();
@@ -740,6 +759,15 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             // the base aligned and the enable bit set after it enables decode. We keep the base
             // (0xC0000) visible; bit0 (enable) reads 1 so SeaBIOS treats the ROM as present.
             0x30..=0x33 => {
+                if let Some(rom) = slot.dev_obj.expansion_rom() {
+                    let size = rom_size(rom.len() as u64);
+                    let val = if slot.rom_base == 0xFFFF_FFFF {
+                        (!(size - 1)) as u32 & !0x1
+                    } else {
+                        (slot.rom_base & !0x1) | (slot.rom_base & 1)
+                    };
+                    return ((val >> (((off - 0x30) as u32) * 8)) & 0xff) as u8;
+                }
                 let rb = slot.dev_obj.rom_bar();
                 if rb == 0 {
                     0x00
@@ -895,6 +923,15 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
         }
         // Expansion ROM BAR (0x30): latch the all-ones sizing probe, and accept an enable/base write.
         if (0x30..=0x33).contains(&reg) {
+            if slot.dev_obj.expansion_rom().is_some() {
+                if (val & 0xFFFF_F800) == 0xFFFF_F800 {
+                    slot.rom_base = 0xFFFF_FFFF;
+                } else {
+                    slot.rom_base = val & 0xFFFF_F801; // base (aligned) + enable bit0
+                }
+                tracing::info!(dev, val = format!("{:#x}", val), rom_base = format!("{:#x}", slot.rom_base), "PCI expansion ROM BAR programmed");
+                return;
+            }
             if slot.dev_obj.rom_bar() != 0 {
                 let is_probe = (val & 0xFFFF_F800) == 0xFFFF_F800; // address bits all ones
                 if is_probe {
@@ -934,6 +971,24 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             for (bi, bar) in slot.bars.iter().enumerate() {
                 if !bar.is_io && bar.size > 0 && addr >= bar.base && addr < bar.base + bar.size {
                     return Some((si, bi as u8, addr - bar.base));
+                }
+            }
+        }
+        None
+    }
+
+    /// Route a read of a device's PCI expansion ROM to (slot_index, rom_offset). Matches only when
+    /// the device exposes a ROM, its ROM BAR is enabled (bit0), and addr is in [base, base+size).
+    pub fn find_rom(&self, addr: u64) -> Option<(usize, usize)> {
+        for (si, slot) in self.slots.iter().enumerate() {
+            if let Some(rom) = slot.dev_obj.expansion_rom() {
+                if slot.rom_base & 1 == 0 {
+                    continue;
+                }
+                let base = (slot.rom_base & !0x1) as u64;
+                let size = rom_size(rom.len() as u64);
+                if addr >= base && addr < base + size {
+                    return Some((si, (addr - base) as usize));
                 }
             }
         }

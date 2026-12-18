@@ -137,7 +137,7 @@ impl Vm for KvmVm {
     fn create_vcpu(&self, id: u32) -> Result<KvmVcpu, HvError> {
         self.vm
             .create_vcpu(id as u64)
-            .map(|vcpu| KvmVcpu { vcpu })
+            .map(|vcpu| KvmVcpu { vcpu, mperf_fix: false })
             .map_err(|e| HvError::Backend(format!("KVM_CREATE_VCPU: {e}")))
     }
 }
@@ -145,12 +145,19 @@ impl Vm for KvmVm {
 /// A KVM vCPU conforming to [`Vcpu`].
 pub struct KvmVcpu {
     vcpu: VcpuFd,
+    /// Answer forwarded IA32_MPERF/APERF (0xE7/0xE8) RDMSR with a monotonic value (macOS XNU
+    /// derives the CPU/TSC frequency from them), and accept/ignore the matching WRMSR.
+    mperf_fix: bool,
 }
 
 impl KvmVcpu {
     /// Wrap an existing KVM vCPU fd (used to run an already-configured AP through the generic loop).
     pub fn from_vcpu_fd(vcpu: VcpuFd) -> Self {
-        KvmVcpu { vcpu }
+        KvmVcpu { vcpu, mperf_fix: crate::control::MPERF_FIX.load(std::sync::atomic::Ordering::Relaxed) }
+    }
+    /// Enable the IA32_MPERF/APERF RDMSR fix-up (macOS). Disabled by default.
+    pub fn set_mperf_fix(&mut self, on: bool) {
+        self.mperf_fix = on;
     }
     /// Borrow the underlying KVM vCPU fd.
     pub fn vcpu_fd(&self) -> &VcpuFd {
@@ -226,6 +233,12 @@ impl KvmVcpu {
     }
 }
 
+/// Monotonic MPERF/APERF counter for the macOS RDMSR fix-up.
+fn mperf_value() -> u64 {
+    static T: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    T.fetch_add(1000, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Vcpu for KvmVcpu {
     fn run(&mut self) -> Result<crate::hv::Exit<'_>, HvError> {
         self.maybe_warm_reset();
@@ -240,38 +253,46 @@ impl Vcpu for KvmVcpu {
     fn run_owned(&mut self) -> Result<crate::hv::OwnedExit, HvError> {
         use crate::hv::OwnedExit;
         self.maybe_warm_reset();
-        // Run, copy the exit out (data borrowed from kvm_run's mmap), release the borrow, return owned.
-        let owned = match self.vcpu.run() {
-            Ok(kvm_ioctls::VcpuExit::IoIn(port, data)) => {
-                OwnedExit::PioIn { port, data: data.to_vec() }
+        loop {
+            match self.vcpu.run() {
+                Ok(kvm_ioctls::VcpuExit::X86Rdmsr(e)) if self.mperf_fix => {
+                    let val: u64 = match e.index { 0xe7 | 0xe8 => mperf_value(), _ => 0 };
+                    let kr = self.vcpu.get_kvm_run();
+                    // SAFETY: exit_reason is KVM_EXIT_X86_RDMSR; write only .msr.data.
+                    unsafe { kr.__bindgen_anon_1.msr.data = val; }
+                    continue;
+                }
+                Ok(kvm_ioctls::VcpuExit::X86Wrmsr(_)) if self.mperf_fix => continue,
+                Ok(kvm_ioctls::VcpuExit::IoIn(port, data)) => {
+                    return Ok(OwnedExit::PioIn { port, data: data.to_vec() })
+                }
+                Ok(kvm_ioctls::VcpuExit::IoOut(port, data)) => {
+                    return Ok(OwnedExit::PioOut { port, data: data.to_vec() })
+                }
+                Ok(kvm_ioctls::VcpuExit::MmioRead(addr, data)) => {
+                    return Ok(OwnedExit::MmioRead { addr, data: data.to_vec() })
+                }
+                Ok(kvm_ioctls::VcpuExit::MmioWrite(addr, data)) => {
+                    return Ok(OwnedExit::MmioWrite { addr, data: data.to_vec() })
+                }
+                Ok(kvm_ioctls::VcpuExit::Hlt) => return Ok(OwnedExit::Hlt),
+                Ok(kvm_ioctls::VcpuExit::Shutdown) => return Ok(OwnedExit::Shutdown),
+                Ok(kvm_ioctls::VcpuExit::X86Wrmsr(w)) => {
+                    return Ok(OwnedExit::MsrWrite { index: w.index, data: w.data })
+                }
+                Ok(kvm_ioctls::VcpuExit::X86Rdmsr(r)) => {
+                    return Ok(OwnedExit::MsrRead { index: r.index, error: *r.error as u32 })
+                }
+                Ok(kvm_ioctls::VcpuExit::IrqWindowOpen)
+                | Ok(kvm_ioctls::VcpuExit::Intr)
+                | Ok(kvm_ioctls::VcpuExit::Debug(_)) => return Ok(OwnedExit::Yield),
+                Ok(kvm_ioctls::VcpuExit::InternalError) => return Ok(OwnedExit::InternalError),
+                Ok(_) => return Ok(OwnedExit::Other(255)),
+                Err(e) if e.errno() == libc::EINTR => return Err(HvError::Interrupted),
+                Err(e) if e.errno() == libc::EAGAIN => return Err(HvError::NotReady),
+                Err(e) => return Err(HvError::Backend(format!("KVM_RUN: {e}"))),
             }
-            Ok(kvm_ioctls::VcpuExit::IoOut(port, data)) => {
-                OwnedExit::PioOut { port, data: data.to_vec() }
-            }
-            Ok(kvm_ioctls::VcpuExit::MmioRead(addr, data)) => {
-                OwnedExit::MmioRead { addr, data: data.to_vec() }
-            }
-            Ok(kvm_ioctls::VcpuExit::MmioWrite(addr, data)) => {
-                OwnedExit::MmioWrite { addr, data: data.to_vec() }
-            }
-            Ok(kvm_ioctls::VcpuExit::Hlt) => OwnedExit::Hlt,
-            Ok(kvm_ioctls::VcpuExit::Shutdown) => OwnedExit::Shutdown,
-            Ok(kvm_ioctls::VcpuExit::X86Wrmsr(w)) => {
-                OwnedExit::MsrWrite { index: w.index, data: w.data }
-            }
-            Ok(kvm_ioctls::VcpuExit::X86Rdmsr(r)) => {
-                OwnedExit::MsrRead { index: r.index, error: *r.error as u32 }
-            }
-            Ok(kvm_ioctls::VcpuExit::IrqWindowOpen)
-            | Ok(kvm_ioctls::VcpuExit::Intr)
-            | Ok(kvm_ioctls::VcpuExit::Debug(_)) => OwnedExit::Yield,
-            Ok(kvm_ioctls::VcpuExit::InternalError) => OwnedExit::InternalError,
-            Ok(_) => OwnedExit::Other(255),
-            Err(e) if e.errno() == libc::EINTR => return Err(HvError::Interrupted),
-            Err(e) if e.errno() == libc::EAGAIN => return Err(HvError::NotReady),
-            Err(e) => return Err(HvError::Backend(format!("KVM_RUN: {e}"))),
-        };
-        Ok(owned)
+        }
     }
 
     fn commit_read(&mut self, data: &[u8]) {
