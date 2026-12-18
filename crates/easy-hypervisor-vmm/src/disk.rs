@@ -461,23 +461,33 @@ impl Qcow2Disk {
             let comp_len = ((csize_512 + 1) * 512) as usize;
             let mut comp = vec![0u8; comp_len];
             self.file.read_exact_at(&mut comp, coffset)?;
-            let decompressed = if self.compression_type == 1 {
-                // zstd frame(s). ruzstd decodes one frame; a cluster is one frame.
-                use std::io::Read as _;
-                let mut d = ruzstd::decoding::StreamingDecoder::new(comp.as_slice())
-                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData,
-                        format!("qcow2 zstd init: {err}")))?;
-                let mut v = vec![0u8; self.cluster_size as usize];
-                let mut filled = 0usize;
-                while filled < v.len() {
-                    match d.read(&mut v[filled..]) {
-                        Ok(0) => break,
-                        Ok(n) => filled += n,
-                        Err(err) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
-                            format!("qcow2 zstd decode: {err}"))),
+            let decompressed: Vec<u8> = if self.compression_type == 1 {
+                #[cfg(feature = "disk-qcow2-zstd")]
+                {
+                    // zstd frame(s). ruzstd decodes one frame; a cluster is one frame.
+                    use std::io::Read as _;
+                    let mut d = ruzstd::decoding::StreamingDecoder::new(comp.as_slice())
+                        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData,
+                            format!("qcow2 zstd init: {err}")))?;
+                    let mut v = vec![0u8; self.cluster_size as usize];
+                    let mut filled = 0usize;
+                    while filled < v.len() {
+                        match d.read(&mut v[filled..]) {
+                            Ok(0) => break,
+                            Ok(n) => filled += n,
+                            Err(err) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                                format!("qcow2 zstd decode: {err}"))),
+                        }
                     }
+                    v
                 }
-                v
+                #[cfg(not(feature = "disk-qcow2-zstd"))]
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "qcow2 zstd-compressed clusters need the `disk-qcow2-zstd` feature in this build",
+                    ));
+                }
             } else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,

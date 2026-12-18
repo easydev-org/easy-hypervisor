@@ -12,13 +12,19 @@
 //! The leader's `agent` command and the HTTP `/api/command {"command":"agent",...}` both translate to
 //! this. No new crate deps (std + serde_json + the existing agent_reverse module).
 
+#[cfg(feature = "agent-protocol")]
 use easy_hypervisor_vmm::agent_reverse::{AgentListener, AgentSession};
-use std::io::{BufRead, BufReader, Write};
+#[cfg(feature = "agent-protocol")]
 use std::sync::Arc;
+// I/O traits used by the always-built unix-socket plumbing (`request_via_socket`).
+use std::io::{BufRead, BufReader, Write};
 
 /// The data-plane agent handle held by the VM child. The TCP listener is bound here (guest dials out);
 /// the session table is a single live session (one guest). A unix-socket RPC loop is spawned so the
 /// leader (or an operator tool) can run exec/info/etc. without owning the TCP channel.
+#[cfg(feature = "agent-protocol")]
+mod proto_impl {
+    use super::*;
 pub struct AgentService {
     pub listen_addr: std::net::SocketAddr,
     pub sock_path: String,
@@ -177,6 +183,10 @@ fn handle_request(listener: &AgentListener, line: &str) -> String {
     }
 }
 
+}
+#[cfg(feature = "agent-protocol")]
+pub use proto_impl::AgentService;
+
 fn ok_wrap(output: &str, status: i32) -> String {
     format!("{{\"ok\":true,\"output\":{},\"status\":{}}}", json_str(output), status)
 }
@@ -205,6 +215,7 @@ fn json_str(s: &str) -> String {
     o.push('"');
     o
 }
+
 
 /// Leader-side client: send one request to the VM child's agent unix socket and return its reply.
 pub fn request_via_socket(sock_path: &str, req: &serde_json::Value) -> Result<String, String> {

@@ -5,7 +5,9 @@
 use std::io::Write;
 use std::net::TcpStream;
 
+#[cfg(feature = "agent-protocol")]
 use easy_hypervisor_vmm::agent_reverse::AgentSession;
+#[cfg(feature = "agent-protocol")]
 use super::agent_listener;
 
 pub(crate) fn parse_agent_request(req: &serde_json::Value) -> (String, String, u64) {
@@ -31,6 +33,7 @@ pub(crate) fn parse_agent_request(req: &serde_json::Value) -> (String, String, u
     (path, body, timeout)
 }
 
+#[cfg(feature = "agent-protocol")]
 pub(crate) fn agent_cmd_standalone(req: &serde_json::Value) -> String {
     let (path, body, timeout) = parse_agent_request(req);
     match agent_listener() {
@@ -46,6 +49,13 @@ pub(crate) fn agent_cmd_standalone(req: &serde_json::Value) -> String {
     }
 }
 
+/// Without the `agent-protocol` feature there is no reverse-agent channel to talk over; the
+/// `agent` command reports that instead of pretending the guest is unreachable.
+#[cfg(not(feature = "agent-protocol"))]
+pub(crate) fn agent_cmd_standalone(_req: &serde_json::Value) -> String {
+    err_json("this build has no agent protocol (agent-protocol feature)")
+}
+
 pub(crate) fn err_json(m: &str) -> String {
     format!("{{\"ok\":false,\"error\":{}}}", json_str(m))
 }
@@ -53,6 +63,7 @@ pub(crate) fn err_json(m: &str) -> String {
 /// Map the easyvm `/api` agent path onto a protocol-v2 op over the reverse session. Returns
 /// `(output, status)` where `status` is the exec exit code (or 200 for non-exec ops), matching how
 /// easyvm's `Response{Output, Status}` is read by clients.
+#[cfg(feature = "agent-protocol")]
 pub(crate) fn agent_reverse_dispatch(
     sess: &AgentSession,
     path: &str,
@@ -89,6 +100,7 @@ pub(crate) fn agent_reverse_dispatch(
 }
 
 /// Parse an `/exec` body: `{"sh":"..."}` or `{"argv":["prog",...]}` (exactly one).
+#[cfg(feature = "agent-protocol")]
 pub(crate) fn parse_exec_body(body: &str) -> Result<(String, Vec<String>), String> {
     let v: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("the /exec body is not JSON: {e}"))?;

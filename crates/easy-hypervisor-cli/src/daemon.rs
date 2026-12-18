@@ -28,15 +28,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use easy_hypervisor_config::{MachineConfig, MachineKind};
+#[cfg(feature = "agent-protocol")]
 use easy_hypervisor_vmm::agent_reverse::{AgentListener, AgentSession};
 use easy_hypervisor_vmm::guest_agent::AgentClient;
 use easy_hypervisor_vmm::framebuffer::SharedFb;
 use easy_hypervisor_vmm::input::InputEvent;
 
 mod wire;
-use wire::{agent_cmd_standalone, agent_reverse_dispatch, base64, err_json, json_str, now_secs, parse_agent_request, parse_exec_body, respond};
+#[cfg(feature = "agent-protocol")]
+use wire::agent_reverse_dispatch;
+use wire::{agent_cmd_standalone, base64, json_str, now_secs, parse_agent_request, respond};
 mod fork;
-use fork::{dispatch_fork, dispatch_multi, fork_agent_op};
+#[cfg(feature = "agent-protocol")]
+use fork::fork_agent_op;
+use fork::{dispatch_fork, dispatch_multi};
 
 /// Shared control handles for one running VM. Cheap to clone into the HTTP threads.
 pub struct VmControl {
@@ -49,7 +54,8 @@ pub struct VmControl {
     /// Guest RAM (host_base, len) so the daemon can snapshot it. None if unavailable.
     pub ram: Option<(usize, u64)>,
     /// The reverse agent listener (guest dials out to us). None when `serve` was not given an
-    /// `--agent-listen` address; then the `agent` command falls back to the forward HTTP client.
+    /// `--agent-listen` address (or the build has no `agent-protocol` feature).
+    #[cfg(feature = "agent-protocol")]
     pub agent: Option<Arc<AgentListener>>,
 }
 
@@ -69,13 +75,18 @@ static CURRENT: Mutex<Option<Arc<VmControl>>> = Mutex::new(None);
 
 /// The daemon-wide reverse agent listener, shared by every VM slot (a `launch` replaces the VM but the
 /// agent channel is a property of the daemon, not the guest). Set once by `serve`.
+#[cfg(feature = "agent-protocol")]
 static AGENT_LISTENER: Mutex<Option<Arc<AgentListener>>> = Mutex::new(None);
 
 /// Install the daemon-wide reverse agent listener (`serve --agent-listen`). Later `launch`ed VMs
-/// inherit it in `spawn_vm`.
+/// inherit it in `spawn_vm`. No-op in a build without `agent-protocol`.
+#[cfg(feature = "agent-protocol")]
 pub fn set_agent_listener(l: Option<Arc<AgentListener>>) {
     *AGENT_LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = l;
 }
+#[cfg(not(feature = "agent-protocol"))]
+pub fn set_agent_listener(_l: Option<std::sync::Arc<()>>) {}
+#[cfg(feature = "agent-protocol")]
 pub(crate) fn agent_listener() -> Option<Arc<AgentListener>> {
     AGENT_LISTENER
         .lock()
@@ -221,6 +232,7 @@ pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
         } else {
             None
         },
+        #[cfg(feature = "agent-protocol")]
         agent: agent_listener(),
     });
     if let Some(disp) = &config.display {

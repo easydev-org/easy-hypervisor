@@ -26,6 +26,11 @@ use std::time::{Duration, Instant};
 const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 
+/// Default host port the guest reaches at `10.0.2.2` (the easyvm reverse-agent bridge). Lives here
+/// rather than in `agent_reverse` so the NICs can enable the forwarder in a build that has no agent
+/// protocol (`agent-protocol` off).
+pub const DEFAULT_REVERSE_PORT: u16 = 47590;
+
 /// Default MSS we advertise / use when the guest offers none.
 const DEFAULT_MSS: usize = 1460;
 /// Retransmit unacknowledged host→guest bytes after this long.

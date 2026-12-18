@@ -64,6 +64,7 @@ pub mod e1000;
 /// The guest memory type used throughout the device models.
 pub type GuestMem = GuestMemoryMmap;
 
+#[cfg(feature = "agent-protocol")]
 pub mod agent_reverse;
 pub mod bus;
 pub mod cpumodel;

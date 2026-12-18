@@ -16,10 +16,17 @@ mod agent_service;
 mod seccomp;
 
 fn main() -> ExitCode {
+    // RUST_LOG filter-string parsing (env-filter) needs regex-automata; a size-oriented build can
+    // leave it out (`log-env-filter` off) and get the fixed info level instead.
+    #[cfg(feature = "log-env-filter")]
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
+        .init();
+    #[cfg(not(feature = "log-env-filter"))]
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
         .init();
 
     let mut args = std::env::args().skip(1);
@@ -116,6 +123,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // Bind the reverse agent listener (if requested) BEFORE the VM starts: the guest's agent dials out
     // the moment it boots, so a listener that appeared later would miss the first connect.
     // In --fork mode the CHILD owns this listener (data plane), so the leader does NOT bind it.
+    #[cfg(feature = "agent-protocol")]
     let agent_listener = if fork {
         None
     } else {
@@ -128,6 +136,15 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             }
             None => None,
         }
+    };
+    // No reverse-agent protocol in this build (`agent-protocol` off): the listener is absent and the
+    // `agent` command reports that instead of opening a socket.
+    #[cfg(not(feature = "agent-protocol"))]
+    let agent_listener: Option<std::sync::Arc<()>> = if agent_listen.is_some() {
+        tracing::warn!("--agent-listen ignored: this build lacks the `agent-protocol` feature");
+        None
+    } else {
+        None
     };
     // --config is OPTIONAL: without it the daemon starts with NO VM ("not_started") and a client issues
     // POST /api/command {"command":"launch", ...} to start one. With it, that VM is the initial occupant.
@@ -148,6 +165,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // Expose the guest session over the SAME data-plane unix-socket interface the child (`run`) uses
     // under `supervise`, so clients see one uniform `agent.sock` regardless of in-process vs child VM.
     // (In --fork mode the CHILD serves agent.sock; the leader must NOT bind it.)
+    #[cfg(feature = "agent-protocol")]
     if !fork {
         if let (Some(l), Some(c)) = (&agent_listener, &config) {
             let sock = format!("{}/agent.sock", c.work_dir.trim_end_matches('/'));
@@ -218,9 +236,12 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
                 match daemon::spawn_vm(c) {
                     Ok(mut ctl) => {
                         // Share the reverse listener with the VM's control so `agent` can use it.
+                        #[cfg(feature = "agent-protocol")]
                         if let Some(l) = &agent_listener {
                             std::sync::Arc::get_mut(&mut ctl).map(|v| v.agent = Some(l.clone()));
                         }
+                        #[cfg(not(feature = "agent-protocol"))]
+                        let _ = &agent_listener;
                         Some(ctl)
                     }
                     Err(e) => {
@@ -741,6 +762,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     // DATA-PLANE agent: this VM child owns the guest-facing reverse-agent TCP listener + live session
     // and serves the leader over <work_dir>/agent.sock (see agent_service). Started before the run
     // loop so the guest's agent can dial out the moment it boots.
+    #[cfg(feature = "agent-protocol")]
     let _agent_service = if let Some(addr) = &agent_listen {
         let sock_path = format!("{}/agent.sock", config.work_dir.trim_end_matches('/'));
         match crate::agent_service::AgentService::start(addr, agent_token.clone(), sock_path.clone()) {
@@ -757,6 +779,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     } else {
         None
     };
+    #[cfg(not(feature = "agent-protocol"))]
+    if agent_listen.is_some() {
+        tracing::warn!("--agent-listen ignored: this build lacks the `agent-protocol` feature");
+    }
     if let Some(disp) = &config.display {
         match vm.display_fb() {
             Some(fb) => match easy_hypervisor_vmm::vnc::spawn_with_input(&disp.vnc, fb, vm.input_queue()) {

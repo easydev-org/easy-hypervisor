@@ -24,6 +24,8 @@ full = [
     "boot-pvh",
     "boot-bzimage",
     "boot-multiboot",
+    "disk-qcow2-zstd",
+    "agent-protocol",
 ]
 # `minimal` is qemu `-M microvm`-shaped: an ELF **PVH** kernel entered directly in 32-bit protected
 # mode, serial + virtio-blk, no PCI/ACPI firmware, no VGA, no bzImage loader, no multiboot loader.
@@ -43,12 +45,20 @@ easyos-real-sys = []
 # PVH is the smallest path: the kernel is an ELF with a Xen PHYS32_ENTRY note, entered in 32-bit
 # protected mode with %ebx = hvm_start_info; the kernel switches itself to long mode. No zero page,
 # no boot page tables, no firmware.
-boot-pvh = []
+boot-pvh = ["linux-loader/elf"]
 # The Linux bzImage 64-bit boot protocol (zero page at 0x7000, identity page tables, long mode) and
 # the multiboot v1 ABI for unikernels. Each is its own feature so a PVH-only build does not carry
 # either loader.
-boot-bzimage = []
+boot-bzimage = ["linux-loader/bzimage"]
 boot-multiboot = ["boot-pvh"]
+
+# ---- optional capabilities (not device models: these are library-level features) -------------
+# qcow2 compressed-cluster decoding (zstd). The published easyvm disks are qcow2 with zstd clusters;
+# a raw-only build (or one that only opens raw images) does not need the pure-Rust decoder.
+disk-qcow2-zstd = ["dep:ruzstd"]
+# The reverse agent protocol (protobuf v2 over the guest-dialled TCP channel). Depends on prost;
+# a build without the easyvm-agent does not need the generated message types or the proto compiler.
+agent-protocol = ["dep:prost"]
 
 # ---- device models (one feature per model; `full` turns them all on) -------------------------
 # A model is compiled in only when its feature is on. The constructors (`machine_create`,
@@ -67,27 +77,29 @@ dev-tpm = []
 
 [dependencies]
 easy-hypervisor-config = { path = "../easy-hypervisor-config" }
-anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 kvm-ioctls = { workspace = true }
 kvm-bindings = { workspace = true }
 vm-memory = { workspace = true }
-linux-loader = { workspace = true }
+linux-loader = { workspace = true, default-features = false }
 libc = "0.2"
 acpi_tables = { workspace = true }
-virtio-queue = { workspace = true }
 vmm-sys-util = { workspace = true }
 vm-superio = { workspace = true }
 zerocopy = { workspace = true }
-prost = { workspace = true }
+# Optional: only compiled in with `agent-protocol` (see the feature above).
+prost = { workspace = true, optional = true }
+# core infrastructure: the io_uring ring behind virtio-blk async I/O. NOT optional.
 io-uring = { version = "0.7.17", default-features = false }
-# ruzstd: pure-Rust zstd decoder for qcow2 compressed clusters (published disks use zstd).
-ruzstd = "0.9"
-# tokio: the async runtime that replaces the hand-written epoll executor/reactor.
+# Optional: pure-Rust zstd decoder for qcow2 compressed clusters (feature `disk-qcow2-zstd`).
+ruzstd = { version = "0.9", optional = true }
+# core infrastructure: the async runtime + reactor behind the vCPU event loop. NOT optional.
 tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util", "macros"] }
 
 [build-dependencies]
+# Build-time only: does not affect the binary size. Kept unconditional because build scripts do not
+# receive cfg(feature); the generator call itself is gated on CARGO_FEATURE_AGENT_PROTOCOL.
 prost-build = { workspace = true }
 
 [lints]

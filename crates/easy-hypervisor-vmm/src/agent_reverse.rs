@@ -32,7 +32,8 @@ use prost::Message;
 
 /// Where the guest agent dials by default (the daemon listens here). Matches easyvm's
 /// `agentReversePort = 47590` and the agent's default port.
-pub const DEFAULT_REVERSE_PORT: u16 = 47590;
+/// Re-exported from `net_forward` so both the optional agent and the always-built NICs agree.
+pub use crate::net_forward::DEFAULT_REVERSE_PORT;
 
 /// Largest frame either side will read (matches the agent's `maxFrame = 16 MiB`).
 const MAX_FRAME: usize = 16 << 20;

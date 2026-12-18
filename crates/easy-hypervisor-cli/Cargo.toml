@@ -12,9 +12,21 @@ path = "src/main.rs"
 
 [features]
 default = ["full"]
-full = ["easy-hypervisor-vmm/full"]
-# A PVH-only, virtio-blk-only build: see easy-hypervisor-vmm's `minimal` feature.
+full = [
+    "easy-hypervisor-vmm/full",
+    "agent-protocol",
+    "log-env-filter",
+    "disk-qcow2-zstd",
+]
+# A PVH-only, virtio-blk-only build: see easy-hypervisor-vmm's `minimal` feature. It also leaves
+# out the reverse-agent protocol (prost), RUST_LOG parsing (regex), and qcow2 zstd decoding.
 minimal = ["easy-hypervisor-vmm/minimal"]
+# `RUST_LOG` / `--log` filter-string parsing (tracing-subscriber env-filter -> regex).
+log-env-filter = ["tracing-subscriber/env-filter"]
+# The reverse agent channel + the generated protobuf messages (prost).
+agent-protocol = ["easy-hypervisor-vmm/agent-protocol"]
+# qcow2 compressed-cluster decoding (zstd).
+disk-qcow2-zstd = ["easy-hypervisor-vmm/disk-qcow2-zstd"]
 
 [dependencies]
 easy-hypervisor-config = { path = "../easy-hypervisor-config" }
