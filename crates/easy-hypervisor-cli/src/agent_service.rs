@@ -16,8 +16,6 @@
 use easy_hypervisor_vmm::agent_reverse::{AgentListener, AgentSession};
 #[cfg(feature = "agent-protocol")]
 use std::sync::Arc;
-// I/O traits used by the always-built unix-socket plumbing (`request_via_socket`).
-use std::io::{BufRead, BufReader, Write};
 
 /// The data-plane agent handle held by the VM child. The TCP listener is bound here (guest dials out);
 /// the session table is a single live session (one guest). A unix-socket RPC loop is spawned so the
@@ -37,35 +35,12 @@ impl AgentService {
     /// whether the VM runs in-process (`serve`) or in a child (`supervise`), so clients are identical.
     pub fn serve_socket(listener: Arc<AgentListener>, sock_path: String) -> std::io::Result<()> {
         let listen_addr = listener.local_addr();
-        let _ = std::fs::remove_file(&sock_path);
-        if let Some(d) = std::path::Path::new(&sock_path).parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let unix = std::os::unix::net::UnixListener::bind(&sock_path)?;
-        let sock_for_thread = sock_path.clone();
-        std::thread::Builder::new()
-            .name("agent-rpc".into())
-            .spawn(move || {
-                for conn in unix.incoming() {
-                    let mut s = match conn {
-                        Ok(s) => s,
-                        Err(_) => continue,
-                    };
-                    let mut line = String::new();
-                    {
-                        let rd = match s.try_clone() {
-                            Ok(c) => c,
-                            Err(_) => continue,
-                        };
-                        if BufReader::new(rd).read_line(&mut line).is_err() {
-                            continue;
-                        }
-                    }
-                    let reply = handle_request(&listener, line.trim());
-                    let _ = s.write_all(reply.as_bytes());
-                }
-                let _ = std::fs::remove_file(&sock_for_thread);
-            })?;
+        // Unified ehyp IPC framing (EHYP-IPC/1); legacy bare-JSON lines are still accepted.
+        crate::ipc::serve(&sock_path, move |fr| {
+            let text = fr.payload_str();
+            let reply = handle_request(&listener, text.trim());
+            (reply_ok(&reply), reply.into_bytes())
+        })?;
         tracing::info!(listen = ?listen_addr, sock = %sock_path,
             "agent channel (data plane interface) served over unix socket");
         Ok(())
@@ -90,38 +65,12 @@ impl AgentService {
         let listen_addr = listener.local_addr();
 
         // Bind the leader-facing unix socket now (so clients don't race), then serve it on a thread.
-        let _ = std::fs::remove_file(&sock_path);
-        if let Some(d) = std::path::Path::new(&sock_path).parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let unix = std::os::unix::net::UnixListener::bind(&sock_path)?;
-        let sock_for_thread = sock_path.clone();
         let l = listener.clone();
-        std::thread::Builder::new()
-            .name("agent-rpc".into())
-            .spawn(move || {
-                for conn in unix.incoming() {
-                    let mut s = match conn {
-                        Ok(s) => s,
-                        Err(_) => continue,
-                    };
-                    let l = l.clone();
-                    // One request per connection (matches the leader's simple client).
-                    let mut line = String::new();
-                    {
-                        let rd = match s.try_clone() {
-                            Ok(c) => c,
-                            Err(_) => continue,
-                        };
-                        if BufReader::new(rd).read_line(&mut line).is_err() {
-                            continue;
-                        }
-                    }
-                    let reply = handle_request(&l, line.trim());
-                    let _ = s.write_all(reply.as_bytes());
-                }
-                let _ = std::fs::remove_file(&sock_for_thread);
-            })?;
+        crate::ipc::serve(&sock_path, move |fr| {
+            let text = fr.payload_str();
+            let reply = handle_request(&l, text.trim());
+            (reply_ok(&reply), reply.into_bytes())
+        })?;
 
         Ok(AgentService {
             listen_addr,
@@ -222,24 +171,22 @@ fn json_str(s: &str) -> String {
 }
 
 
-/// Leader-side client: send one request to the VM child's agent unix socket and return its reply.
+/// Leader-side client: send one request to a VM child's unix socket with the unified IPC framing
+/// (`EHYP-IPC/1 <id> <op> <len>`) and return the reply payload (a JSON string, as before).
 pub fn request_via_socket(sock_path: &str, req: &serde_json::Value) -> Result<String, String> {
-    use std::os::unix::net::UnixStream;
-    let mut s = UnixStream::connect(sock_path)
-        .map_err(|e| format!("connect agent.sock {sock_path}: {e}"))?;
-    let line = serde_json::to_string(req).map_err(|e| e.to_string())?;
-    s.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-    s.write_all(b"\n").map_err(|e| e.to_string())?;
-    let mut resp = String::new();
-    {
-        let rd = s.try_clone().map_err(|e| e.to_string())?;
-        BufReader::new(rd)
-            .read_line(&mut resp)
-            .map_err(|e| e.to_string())?;
-    }
-    if resp.is_empty() {
-        Err("agent.sock closed without a reply".into())
-    } else {
-        Ok(resp.trim().to_string())
-    }
+    let payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    let timeout = req
+        .get("timeout_sec")
+        .and_then(|v| v.as_u64())
+        .map(|s| std::time::Duration::from_secs(s + 15));
+    let reply = crate::ipc::call(sock_path, "agent", payload, timeout)?;
+    Ok(reply.payload_str().trim().to_string())
+}
+
+/// Whether a JSON reply string carries `"ok":true` at the top level (drives the IPC frame flag).
+fn reply_ok(reply: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(reply)
+        .ok()
+        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
 }

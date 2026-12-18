@@ -13,6 +13,7 @@ mod daemon;
 mod png;
 mod input_map;
 mod agent_service;
+mod ipc;
 mod seccomp;
 
 fn main() -> ExitCode {
@@ -514,88 +515,68 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
     if let Some(d) = std::path::Path::new(&sock).parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    // Bind before the supervision loop so early clients don't race the socket creation.
-    let listener = std::os::unix::net::UnixListener::bind(&sock)
-        .map_err(|e| anyhow::anyhow!("bind control socket {sock}: {e}"))?;
-    tracing::info!(sock = %sock, "supervise: control socket listening (JSON: state|stop|restart|agent)");
+    tracing::info!(sock = %sock, "supervise: control socket listening (EHYP-IPC/1: state|stop|restart|agent)");
 
     // The VM child's data-plane agent socket (same work_dir) that `agent` requests are relayed to.
     let agent_sock = format!("{}/agent.sock", cfg.work_dir.trim_end_matches('/'));
 
-    // Control-socket thread: accept connections, parse a one-line JSON command, act on shared state.
+    // Control-socket thread: unified ehyp IPC (legacy bare-JSON lines still accepted), acting on
+    // shared state. Replies are JSON payloads wrapped in the IPC frame.
     {
         let state = state.clone();
         let agent_sock = agent_sock.clone();
-        let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // stash the stop flag globally-ish by cloning into the loop via the same Arc below
-        std::thread::spawn(move || {
-            use std::io::{BufRead, BufReader, Write};
-            for conn in listener.incoming() {
-                let mut s = match conn {
-                    Ok(s) => s,
-                    Err(e) => { tracing::debug!(err=%e, "supervise: control accept failed"); continue; }
-                };
-                let mut line = String::new();
-                {
-                    let reader = match s.try_clone() {
-                        Ok(c) => c,
-                        Err(_) => continue,
-                    };
-                    let _ = BufReader::new(reader).read_line(&mut line);
+        let _ = crate::ipc::serve(&sock, move |fr| {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&fr.payload).ok();
+            let last_req = parsed.clone().unwrap_or(serde_json::Value::Null);
+            let cmd = parsed
+                .as_ref()
+                .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(|s| s.to_string()))
+                .unwrap_or_default();
+            let reply = match cmd.as_str() {
+                "state" => {
+                    let g = state.lock().unwrap_or_else(|e| e.into_inner());
+                    format!(
+                        "{{\"ok\":true,\"phase\":\"{}\",\"child_pid\":{},\"restarts\":{},\"max_restarts\":{},\"crashed_total\":{}}}",
+                        g.phase, g.child_pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
+                        g.restarts, g.max_restarts, g.crashed_total
+                    )
                 }
-                let parsed = serde_json::from_str::<serde_json::Value>(line.trim()).ok();
-                let last_req = parsed.clone().unwrap_or(serde_json::Value::Null);
-                let cmd = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(|s| s.to_string()))
-                    .unwrap_or_default();
-                let reply = match cmd.as_str() {
-                    "state" => {
-                        let g = state.lock().unwrap_or_else(|e| e.into_inner());
-                        format!(
-                            "{{\"ok\":true,\"phase\":\"{}\",\"child_pid\":{},\"restarts\":{},\"max_restarts\":{},\"crashed_total\":{}}}\n",
-                            g.phase, g.child_pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
-                            g.restarts, g.max_restarts, g.crashed_total
-                        )
+                "restart" => {
+                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.wants_restart = true;
+                    if let Some(pid) = g.child_pid {
+                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); }
                     }
-                    "restart" => {
-                        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-                        g.wants_restart = true;
-                        // Kill the current child (if any) so the loop relaunches it.
-                        if let Some(pid) = g.child_pid {
-                            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); }
-                        }
-                        "{\"ok\":true,\"action\":\"restart\"}\n".to_string()
+                    "{\"ok\":true,\"action\":\"restart\"}".to_string()
+                }
+                "stop" => {
+                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                    g.phase = "stopped";
+                    if let Some(pid) = g.child_pid {
+                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
                     }
-                    "stop" => {
-                        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-                        g.phase = "stopped";
-                        if let Some(pid) = g.child_pid {
-                            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
-                        }
-                        request_stop_all();
-                        "{\"ok\":true,\"action\":\"stop\"}\n".to_string()
+                    request_stop_all();
+                    "{\"ok\":true,\"action\":\"stop\"}".to_string()
+                }
+                "agent" => {
+                    match crate::agent_service::request_via_socket(&agent_sock, &serde_json::json!({
+                        "op": last_req.get("op").cloned().unwrap_or(serde_json::Value::Null),
+                        "sh": last_req.get("sh").cloned().unwrap_or(serde_json::Value::Null),
+                        "argv": last_req.get("argv").cloned().unwrap_or(serde_json::Value::Null),
+                        "timeout_sec": last_req.get("timeout_sec").cloned().unwrap_or(serde_json::Value::Null),
+                    })) {
+                        Ok(r) => r,
+                        Err(e) => format!("{{\"ok\":false,\"error\":{}}}", crate::agent_service::json_str_pub(&e)),
                     }
-                    "agent" => {
-                        // Relay the agent request to the VM child's DATA-PLANE agent socket. The
-                        // leader never touches the guest session directly. The request line is the
-                        // same JSON we parsed; forward it verbatim (it already carries op/sh/argv).
-                        match crate::agent_service::request_via_socket(&agent_sock, &serde_json::json!({
-                            "op": last_req.get("op").cloned().unwrap_or(serde_json::Value::Null),
-                            "sh": last_req.get("sh").cloned().unwrap_or(serde_json::Value::Null),
-                            "argv": last_req.get("argv").cloned().unwrap_or(serde_json::Value::Null),
-                            "timeout_sec": last_req.get("timeout_sec").cloned().unwrap_or(serde_json::Value::Null),
-                        })) {
-                            Ok(r) => format!("{}\n", r),
-                            Err(e) => format!("{{\"ok\":false,\"error\":{}}}\n", crate::agent_service::json_str_pub(&e)),
-                        }
-                    }
-                    other => format!("{{\"ok\":false,\"error\":\"unknown command {}\"}}\n", other),
-                };
-                let _ = s.write_all(reply.as_bytes());
-            }
+                }
+                other => format!("{{\"ok\":false,\"error\":\"unknown command {}\"}}", other),
+            };
+            let ok = serde_json::from_str::<serde_json::Value>(&reply)
+                .ok()
+                .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            (ok, reply.into_bytes())
         });
-        let _ = stop_flag; // kept for clarity; stop uses the global shutdown flag
     }
 
     // Supervision loop: (re)spawn the child, wait; relaunch on crash up to max_restarts.

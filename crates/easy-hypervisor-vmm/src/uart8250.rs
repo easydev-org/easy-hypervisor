@@ -175,9 +175,11 @@ impl Uart8250 {
 /// COM2 (0x2F8..=0x2FF) is included because a guest probes EVERY legacy serial port it knows
 /// about, and the probe is destructive when the port is absent:
 ///
-///     Uart16550DoesPortExist(base):        ; ntoskrnl, release image at 0x80583690
-///         out base+7, 0..255               ; SCRATCH register
-///         in  al, base+7                   ; must read back the same byte
+/// ```text
+/// Uart16550DoesPortExist(base):        ; ntoskrnl, release image at 0x80583690
+///     out base+7, 0..255               ; SCRATCH register
+///     in  al, base+7                   ; must read back the same byte
+/// ```
 ///
 /// MEASURED on ReactOS (release ISO): the port it probes is COM2, not COM1 - the sampled
 /// registers at the probe are `rax=0x2f8 rbx=0x2f8 rdx=0x2ff rcx=0x2fc`. With only COM1 modelled
