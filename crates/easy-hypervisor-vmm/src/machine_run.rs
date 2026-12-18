@@ -647,9 +647,19 @@ impl MicroVm {
             }
         }
         match self.kernel_format {
+            #[cfg(feature = "boot-bzimage")]
             KernelFormat::BzImage => self.setup_long_mode(&mut vcpu, self.memory.as_ref(), self.entry_rip)?,
+            #[cfg(not(feature = "boot-bzimage"))]
+            KernelFormat::BzImage => {
+                return Err(crate::device_support::missing("boot-bzimage", "a bzImage kernel"));
+            }
             KernelFormat::Pvh => self.setup_pvh_boot(&mut vcpu, self.memory.as_ref(), self.entry_rip, false)?,
+            #[cfg(feature = "boot-multiboot")]
             KernelFormat::Multiboot => self.setup_pvh_boot(&mut vcpu, self.memory.as_ref(), self.entry_rip, true)?,
+            #[cfg(not(feature = "boot-multiboot"))]
+            KernelFormat::Multiboot => {
+                return Err(crate::device_support::missing("boot-multiboot", "a Multiboot kernel"));
+            }
             KernelFormat::Uefi => self.setup_uefi_reset(&mut vcpu)?,
         }
         // = KVM_SET_LAPIC MUST COME AFTER SET_SREGS/SET_REGS (Cloud Hypervisor ordering) =====
@@ -922,8 +932,8 @@ impl MicroVm {
         // one thread waits for completions, reaps them, and injects the IRQ via KVM_IRQFD — no reactor
         // round-trip, no completion-notify race). This is the correct async path for raw disks. Opt out
         // with EASY_HYPERVISOR_BLK_SYNC=1 (forces the synchronous inline path, e.g. for debugging).
-        let blk_worker_wanted = std::env::var_os("EASY_HYPERVISOR_BLK_SYNC").is_none();
-        if blk_worker_wanted {
+        #[cfg(feature = "dev-virtio-blk")]
+        if std::env::var_os("EASY_HYPERVISOR_BLK_SYNC").is_none() {
             let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
             let fds = d.virtio.iter().find(|(_,x)| x.device_id()==2).and_then(|(_,b)| b.worker_fds());
             if let Some((fd_buf, fd_dir)) = fds {

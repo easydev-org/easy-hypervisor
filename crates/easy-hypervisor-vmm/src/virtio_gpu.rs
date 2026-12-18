@@ -120,18 +120,10 @@ struct Resource2D {
     has_transfer: bool,
 }
 
-/// A shared virtio-gpu framebuffer snapshot (BGRA, w*h*4). The GPU core writes it when a scanout is
-/// composed/flushed; a display backend (the built-in VNC server) reads it from another thread.
-#[derive(Clone, Default)]
-pub struct Framebuffer {
-    pub pixels: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-    /// Bumped whenever the pixels change, so a backend can decide when to resend.
-    pub generation: u64,
-}
-
-pub type SharedFb = std::sync::Arc<std::sync::Mutex<Framebuffer>>;
+/// The framebuffer type lives in `crate::framebuffer` (see the WHY there: VNC, the PNG route and the
+/// stdvga all read it, and none of them should have to compile this module). Re-exported so the
+/// existing `virtio_gpu::SharedFb` paths keep working for device-internal callers.
+pub use crate::framebuffer::{Framebuffer, SharedFb};
 
 /// The transport-independent virtio-gpu device state and command logic.
 pub struct GpuCore {
@@ -155,12 +147,9 @@ impl GpuCore {
     pub fn with_size(width: u32, height: u32) -> Self {
         let w = if width == 0 { DEFAULT_W } else { width };
         let h = if height == 0 { DEFAULT_H } else { height };
-        let fb: SharedFb = std::sync::Arc::new(std::sync::Mutex::new(Framebuffer {
-            pixels: vec![0u8; (w * h * 4) as usize],
-            width: w,
-            height: h,
-            generation: 0,
-        }));
+        let fb: SharedFb = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::framebuffer::Framebuffer::blank(w, h),
+        ));
         GpuCore {
             tp: virtio_mmio::Transport::new(),
             queues: [Queue::new(), Queue::new()],
@@ -197,12 +186,10 @@ impl GpuCore {
 
     /// Publish composed scanout pixels to the shared framebuffer (called on SET_SCANOUT/FLUSH).
     fn publish_fb(&mut self, pixels: &[u8], w: u32, h: u32) {
-        let mut fb = self.fb.lock().unwrap_or_else(|e| e.into_inner());
-        fb.pixels.clear();
-        fb.pixels.extend_from_slice(pixels);
-        fb.width = w;
-        fb.height = h;
-        fb.generation = fb.generation.wrapping_add(1);
+        self.fb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .publish(pixels, w, h);
     }
 
     pub fn device_features(&self, sel: u32) -> u32 {

@@ -8,8 +8,8 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-use crate::virtio_gpu::SharedFb;
-use crate::virtio_input::InputEvent;
+use crate::framebuffer::SharedFb;
+use crate::input::InputEvent;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 

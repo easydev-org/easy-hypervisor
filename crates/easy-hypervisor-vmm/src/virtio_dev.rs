@@ -56,8 +56,10 @@ pub trait MmioVirtio: Send {
         false
     }
     /// Queue an input event (virtio-input). Default: ignore.
-    fn push_input(&mut self, _ev: crate::virtio_input::InputEvent) {}
+    #[cfg(feature = "dev-virtio-input")]
+    fn push_input(&mut self, _ev: crate::input::InputEvent) {}
     /// Deliver queued input events into guest buffers. True if any used entry was posted.
+    #[cfg(feature = "dev-virtio-input")]
     fn flush_input(&mut self, _mem: &GuestMemoryMmap) -> bool {
         false
     }
@@ -82,6 +84,7 @@ pub trait MmioVirtio: Send {
     /// One-time async setup (open the io_uring / start the worker). Default: nothing.
     fn init_async(&mut self) {}
     /// Install a dedicated async block worker (virtio-blk only; other devices ignore it). Default: none.
+    #[cfg(feature = "dev-virtio-blk")]
     fn install_worker(&mut self, _w: crate::virtio_blk_worker::BlkWorker) {}
 }
 

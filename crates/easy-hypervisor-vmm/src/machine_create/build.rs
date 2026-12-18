@@ -16,36 +16,65 @@ pub(crate) fn build_pci_bridge(config: &MachineConfig) -> Result<Option<pci::Pci
         tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
         let file = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
             .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
-        let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
-            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
-        br.add(0, 2, 0, Box::new(dev));
+        #[cfg(feature = "dev-virtio-blk")]
+        {
+            let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
+                .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
+            br.add(0, 2, 0, Box::new(dev));
+        }
+        #[cfg(not(feature = "dev-virtio-blk"))]
+        {
+            let _ = file;
+            return Err(VmmError::Load(
+                "machine.pci disk requested but this build lacks the `dev-virtio-blk` feature".into(),
+            ));
+        }
     }
     if config.ahci {
+        #[cfg(feature = "dev-ahci")]
         br.add(0, 3, 0, Box::new(ahci::Ahci::new_empty(16)));
+        #[cfg(not(feature = "dev-ahci"))]
+        return Err(VmmError::Load(
+            "machine.ahci requested but this build lacks the `dev-ahci` feature".into(),
+        ));
     }
     if config.nvme {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/disks/nvme.raw")
-            .map_err(|e| VmmError::Load(format!("open /disks/nvme.raw (set by machine.nvme): {e}")))?;
-        let dev = nvme::Nvme::new(file, PCI_NVME_GSI).map_err(|e| VmmError::Load(format!("nvme: {e}")))?;
-        br.add(0, 4, 0, Box::new(dev));
+        #[cfg(feature = "dev-nvme")]
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/disks/nvme.raw")
+                .map_err(|e| VmmError::Load(format!("open /disks/nvme.raw (set by machine.nvme): {e}")))?;
+            let dev = nvme::Nvme::new(file, PCI_NVME_GSI).map_err(|e| VmmError::Load(format!("nvme: {e}")))?;
+            br.add(0, 4, 0, Box::new(dev));
+        }
+        #[cfg(not(feature = "dev-nvme"))]
+        return Err(VmmError::Load(
+            "machine.nvme requested but this build lacks the `dev-nvme` feature".into(),
+        ));
     }
     Ok(Some(br))
 }
 
 /// The virtio-mmio devices + TPM built in `create`, plus the ACPI MMIO descriptor list advertising them.
 pub(crate) struct VdevBundle {
+    #[cfg(feature = "dev-virtio-blk")]
     pub(crate) blk: Option<VirtioBlkMmio>,
+    #[cfg(feature = "dev-virtio-net")]
     pub(crate) net: Option<VirtioNetMmio>,
+    #[cfg(feature = "dev-virtio-gpu")]
     pub(crate) gpu_dev: Option<VirtioGpuMmio>,
+    #[cfg(feature = "dev-virtio-input")]
     pub(crate) input_kbd: Option<virtio_input::VirtioInput>,
+    #[cfg(feature = "dev-virtio-input")]
     pub(crate) input_tab: Option<virtio_input::VirtioInput>,
+    #[cfg(feature = "dev-virtio-balloon")]
     pub(crate) balloon: Option<virtio_balloon::VirtioBalloonMmio>,
+    #[cfg(feature = "dev-tpm")]
     pub(crate) tpm: Option<tpm_tis::TpmTis>,
     pub(crate) mmio_devs: Vec<acpi::MmioDev>,
-    pub(crate) pci_bridge: Option<pci::PciBridge>,}
+    pub(crate) pci_bridge: Option<pci::PciBridge>}
 
 /// Build every virtio-mmio device (blk/gpu/input/balloon/net) and the TPM from `config`, together with
 /// the ACPI MMIO descriptors that advertise them (and the reserved hotplug slot). Extracted from
@@ -63,41 +92,72 @@ pub(crate) fn build_virtio_devices(
     wake_bsp: impl Fn() + Send + 'static,
 ) -> Result<VdevBundle, VmmError> {
         // virtio-blk over the first disk, described in ACPI so the guest finds it (no CMDLINE_DEVICES).
+        #[cfg(feature = "dev-virtio-blk")]
         let mut blk: Option<VirtioBlkMmio> = None;
         let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
         if let Some(d) = config.disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let file = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
-            blk = Some(
-                VirtioBlkMmio::new(file, blk_gsi)
-                    .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?,
-            );
-            mmio_devs.push(acpi::MmioDev {
-                uid: 0,
-                addr: VIRTIO_MMIO_ADDR,
-                len: VIRTIO_MMIO_LEN,
-                gsi: blk_gsi,
-            });
+            #[cfg(feature = "dev-virtio-blk")]
+            {
+                blk = Some(
+                    VirtioBlkMmio::new(file, blk_gsi)
+                        .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?,
+                );
+                mmio_devs.push(acpi::MmioDev {
+                    uid: 0,
+                    addr: VIRTIO_MMIO_ADDR,
+                    len: VIRTIO_MMIO_LEN,
+                    gsi: blk_gsi,
+                });
+            }
+            #[cfg(not(feature = "dev-virtio-blk"))]
+            {
+                let _ = (file, blk_gsi);
+                return Err(VmmError::Load(
+                    "a disk was requested but this build lacks the `dev-virtio-blk` feature".into(),
+                ));
+            }
         }
         // = PCI host bridge (q35 prerequisite) — one named step; see build_pci_bridge(). =====
         let pci_bridge: Option<pci::PciBridge> = build_pci_bridge(config)?;
         // virtio-net over a second virtio-mmio transport, if the config asks for a NIC.
+        #[cfg(feature = "dev-virtio-gpu")]
         let mut gpu_dev: Option<VirtioGpuMmio> = None;
         if config.display.is_some() {
-            let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
-            gpu_dev = Some(VirtioGpuMmio::with_size(gpu_gsi, dw, dh));
-            mmio_devs.push(acpi::MmioDev {
-                uid: 2,
-                addr: VIRTIO_GPU_ADDR,
-                len: VIRTIO_MMIO_LEN,
-                gsi: gpu_gsi,
-            });
+            #[cfg(feature = "dev-virtio-gpu")]
+            {
+                let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
+                gpu_dev = Some(VirtioGpuMmio::with_size(gpu_gsi, dw, dh));
+                mmio_devs.push(acpi::MmioDev {
+                    uid: 2,
+                    addr: VIRTIO_GPU_ADDR,
+                    len: VIRTIO_MMIO_LEN,
+                    gsi: gpu_gsi,
+                });
+            }
+            #[cfg(not(feature = "dev-virtio-gpu"))]
+            {
+                let _ = gpu_gsi;
+                return Err(VmmError::Load(
+                    "machine.display requested but this build lacks the `dev-virtio-gpu` feature".into(),
+                ));
+            }
         }
         // Optional virtio-input (keyboard + tablet) as extra virtio-mmio slots, only when a display is
         // configured AND `machine.input` is set (the guest kernel needs CONFIG_VIRTIO_INPUT to bind them).
+        #[cfg(feature = "dev-virtio-input")]
         let mut input_kbd: Option<virtio_input::VirtioInput> = None;
+        #[cfg(feature = "dev-virtio-input")]
         let mut input_tab: Option<virtio_input::VirtioInput> = None;
+        #[cfg(not(feature = "dev-virtio-input"))]
+        if config.display.is_some() && config.input {
+            return Err(VmmError::Load(
+                "machine.input requested but this build lacks the `dev-virtio-input` feature".into(),
+            ));
+        }
+        #[cfg(feature = "dev-virtio-input")]
         if config.display.is_some() && config.input {
             let kbd = virtio_input::VirtioInput::new(
                 virtio_input::InputKind::Keyboard,
@@ -123,7 +183,15 @@ pub(crate) fn build_virtio_devices(
             input_tab = Some(tab);
         }
         // virtio-balloon over slot 5, when requested. Needs the RAM host base (for madvise) and len.
+        #[cfg(feature = "dev-virtio-balloon")]
         let mut balloon: Option<virtio_balloon::VirtioBalloonMmio> = None;
+        #[cfg(not(feature = "dev-virtio-balloon"))]
+        if config.balloon {
+            return Err(VmmError::Load(
+                "machine.balloon requested but this build lacks the `dev-virtio-balloon` feature".into(),
+            ));
+        }
+        #[cfg(feature = "dev-virtio-balloon")]
         if config.balloon {
             let ram_host = mem
                 .get_host_address(GuestAddress(0))
@@ -142,7 +210,15 @@ pub(crate) fn build_virtio_devices(
         // TPM 2.0 TIS over MMIO, when requested. The TPM implementation is external (swtpm); the VMM
         // connects to its unix socket at <work_dir>/swtpm.sock. The guest's tpm_tis driver binds the
         // MMIO region at 0xFED40000 (described in the DSDT) and drives commands through the FIFO.
+        #[cfg(feature = "dev-tpm")]
         let mut tpm: Option<tpm_tis::TpmTis> = None;
+        #[cfg(not(feature = "dev-tpm"))]
+        if config.tpm {
+            return Err(VmmError::Load(
+                "machine.tpm requested but this build lacks the `dev-tpm` feature".into(),
+            ));
+        }
+        #[cfg(feature = "dev-tpm")]
         if config.tpm {
             let sock = format!("{}/swtpm.sock", config.work_dir.trim_end_matches('/'));
             tpm = Some(
@@ -166,7 +242,15 @@ pub(crate) fn build_virtio_devices(
                 gsi: virtio_irq_base + 6,
             });
         }
+        #[cfg(feature = "dev-virtio-net")]
         let mut net: Option<VirtioNetMmio> = None;
+        #[cfg(not(feature = "dev-virtio-net"))]
+        if config.net.is_some() {
+            return Err(VmmError::Load(
+                "machine.net requested but this build lacks the `dev-virtio-net` feature".into(),
+            ));
+        }
+        #[cfg(feature = "dev-virtio-net")]
         if let Some(ncfg) = config.net.as_ref() {
             let mut nd = VirtioNetMmio::new(net_gsi);
             // MAC: from config if set, else derive deterministically from the tap name so two instances
@@ -207,7 +291,24 @@ pub(crate) fn build_virtio_devices(
             });
         }
         tracing::info!(mmio = mmio_devs.len(), uids = ?mmio_devs.iter().map(|d| d.uid).collect::<Vec<_>>(), "create: mmio devices");
-    Ok(VdevBundle { blk, net, gpu_dev, input_kbd, input_tab, balloon, tpm, mmio_devs, pci_bridge })
+    Ok(VdevBundle {
+        #[cfg(feature = "dev-virtio-blk")]
+        blk,
+        #[cfg(feature = "dev-virtio-net")]
+        net,
+        #[cfg(feature = "dev-virtio-gpu")]
+        gpu_dev,
+        #[cfg(feature = "dev-virtio-input")]
+        input_kbd,
+        #[cfg(feature = "dev-virtio-input")]
+        input_tab,
+        #[cfg(feature = "dev-virtio-balloon")]
+        balloon,
+        #[cfg(feature = "dev-tpm")]
+        tpm,
+        mmio_devs,
+        pci_bridge,
+    })
 }
 
 /// Load the guest kernel into `mem`, detecting its format (Linux bzImage / ELF PVH [+ Multiboot /
@@ -244,7 +345,10 @@ pub(crate) fn load_kernel(
         let is_elf = magic == [0x7f, b'E', b'L', b'F'];
         // An ELF may be a PVH kernel (NetBSD/FreeBSD) or a Multiboot kernel (Unikraft). Multiboot is
         // detected by its header magic+checksum in the first 8 KiB; it is checked FIRST because
-        // linux-loader's Elf::load rejects a multiboot ELF32 (`InvalidProgramHeaderSize`).
+        // linux-loader's Elf::load rejects a multiboot ELF32 (`InvalidProgramHeaderSize`). The whole
+        // multiboot branch is compiled out unless `boot-multiboot` is on, so a PVH-only build cannot
+        // silently boot a unikernel image through that ABI.
+        #[cfg(feature = "boot-multiboot")]
         let mb_header = if is_elf {
             use std::io::{Read, Seek};
             let mut all = Vec::new();
@@ -259,7 +363,10 @@ pub(crate) fn load_kernel(
         } else {
             None
         };
+        #[cfg(not(feature = "boot-multiboot"))]
+        let mb_header: Option<Vec<u8>> = None;
 
+        #[cfg(feature = "boot-multiboot")]
         let (kernel_format, setup_header, pvh_entry) = if is_elf && mb_header.is_some() {
             // MULTIBOOT: load PT_LOAD segments (ELF32/64) and build multiboot_info.
             let all = mb_header.as_ref().unwrap();
@@ -324,7 +431,7 @@ pub(crate) fn load_kernel(
                 let _ = image.seek(SeekFrom::Start(0));
                 let mut all = Vec::new();
                 let _ = image.read_to_end(&mut all);
-                let e = multiboot::load_pvh32(&mem, &all)
+                let e = crate::pvh::load_pvh32(&mem, &all)
                     .map_err(|e| VmmError::Load(format!("PVH32 load: {e}")))?;
                 tracing::info!(pvh_entry = format!("{:#x}", e), "loaded ELF32/PVH kernel");
                 e
@@ -393,19 +500,102 @@ pub(crate) fn load_kernel(
             }; // end elf32/elf64 split; `entry` is now the PVH entry either way
             (KernelFormat::Pvh, None, Some(entry))
         } else {
-            // bzImage (MZ). Load per the Linux boot protocol at 1 MiB.
-            let loaded = linux_loader::loader::BzImage::load(
-                &*mem,
-                Some(GuestAddress(KERNEL_LOAD_ADDR)),
-                &mut image,
-                Some(GuestAddress(0)),
-            )
-            .map_err(|e| VmmError::Load(format!("BzImage::load: {e:?}")))?;
-            let sh = loaded
-                .setup_header
-                .ok_or_else(|| VmmError::Load("bzImage did not return a setup header".into()))?;
-            tracing::info!("loaded bzImage kernel");
-            (KernelFormat::BzImage, Some(sh), None)
+            #[cfg(feature = "boot-bzimage")]
+            {
+                // bzImage (MZ). Load per the Linux boot protocol at 1 MiB.
+                let loaded = linux_loader::loader::BzImage::load(
+                    &*mem,
+                    Some(GuestAddress(KERNEL_LOAD_ADDR)),
+                    &mut image,
+                    Some(GuestAddress(0)),
+                )
+                .map_err(|e| VmmError::Load(format!("BzImage::load: {e:?}")))?;
+                let sh = loaded
+                    .setup_header
+                    .ok_or_else(|| VmmError::Load("bzImage did not return a setup header".into()))?;
+                tracing::info!("loaded bzImage kernel");
+                (KernelFormat::BzImage, Some(sh), None)
+            }
+            #[cfg(not(feature = "boot-bzimage"))]
+            {
+                let _ = &mut image;
+                return Err(crate::device_support::missing("boot-bzimage", "a bzImage kernel"));
+            }
         };
+    #[cfg(not(feature = "boot-multiboot"))]
+    let (kernel_format, setup_header, pvh_entry) = {
+        if !is_elf {
+            #[cfg(feature = "boot-bzimage")]
+            {
+                let loaded = linux_loader::loader::BzImage::load(
+                    &*mem,
+                    Some(GuestAddress(KERNEL_LOAD_ADDR)),
+                    &mut image,
+                    Some(GuestAddress(0)),
+                )
+                .map_err(|e| VmmError::Load(format!("BzImage::load: {e:?}")))?;
+                let sh = loaded
+                    .setup_header
+                    .ok_or_else(|| VmmError::Load("bzImage did not return a setup header".into()))?;
+                tracing::info!("loaded bzImage kernel");
+                return Ok((KernelFormat::BzImage, Some(sh), None));
+            }
+            #[cfg(not(feature = "boot-bzimage"))]
+            {
+                return Err(crate::device_support::missing("boot-bzimage", "a bzImage kernel"));
+            }
+        }
+        // ELF: PVH only (multiboot is compiled out in this build). A Multiboot image carries the
+        // 0x1BADB002 header magic in its first 8 KiB; reject it by name rather than boot it through
+        // the PVH entry ABI (wrong registers -> kernel sees no multiboot_info).
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let _ = image.seek(SeekFrom::Start(0));
+            let mut head = [0u8; 8192];
+            let n = image.read(&mut head).unwrap_or(0);
+            let _ = image.seek(SeekFrom::Start(0));
+            let magic = u32::from_le_bytes([0x02, 0xB0, 0xAD, 0x1B]);
+            if head[..n].chunks_exact(4).any(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == magic) {
+                return Err(crate::device_support::missing("boot-multiboot", "a Multiboot kernel"));
+            }
+        }
+        let elf32 = {
+            use std::io::{Read, Seek, SeekFrom};
+            let _ = image.seek(SeekFrom::Start(0));
+            let mut h = [0u8; 6];
+            let r = image.read_exact(&mut h).is_ok();
+            let _ = image.seek(SeekFrom::Start(0));
+            r && h[4] == 1
+        };
+        let entry = if elf32 {
+            use std::io::{Read, Seek, SeekFrom};
+            let _ = image.seek(SeekFrom::Start(0));
+            let mut all = Vec::new();
+            let _ = image.read_to_end(&mut all);
+            let e = crate::pvh::load_pvh32(&mem, &all)
+                .map_err(|e| VmmError::Load(format!("PVH32 load: {e}")))?;
+            tracing::info!(pvh_entry = format!("{:#x}", e), "loaded ELF32/PVH kernel");
+            e
+        } else {
+            let loaded = linux_loader::loader::Elf::load(&*mem, None, &mut image, None)
+                .map_err(|e| VmmError::Load(format!("Elf::load: {e:?}")))?;
+            let entry = match loaded.pvh_boot_cap {
+                linux_loader::loader::elf::PvhBootCapability::PvhEntryPresent(addr) => addr.0,
+                other => {
+                    return Err(VmmError::Load(format!(
+                        "ELF kernel has no PVH entry point ({other}); easy-hypervisor requires PVH for ELF kernels"
+                    )))
+                }
+            };
+            tracing::info!(
+                pvh_entry = format!("{:#x}", entry),
+                kernel_load = format!("{:#x}", loaded.kernel_load.0),
+                "loaded ELF/PVH kernel"
+            );
+            entry
+        };
+        (KernelFormat::Pvh, None, Some(entry))
+    };
+
     Ok((kernel_format, setup_header, pvh_entry))
 }

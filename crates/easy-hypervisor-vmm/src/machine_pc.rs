@@ -114,20 +114,23 @@ impl MicroVm {
             // Redox stuck at its resolution menu). We therefore stage the ROM image HIGH in guest RAM
             // and point the VGA function's ROM BAR (see vga.rs rom_bar()) at that staging copy; SeaBIOS
             // copies it down to 0xC0000 and runs it.
-            let vga_rom = std::env::var("EASY_HYPERVISOR_VGABIOS")
-                .unwrap_or_else(|_| "/usr/share/seabios/vgabios-stdvga.bin".to_string());
-            if let Ok(rom) = std::fs::read(&vga_rom) {
-                if rom.len() >= 4 && rom[0] == 0x55 && rom[1] == 0xAA {
-                    let stage = vga::VGA_ROM_STAGE_ADDR;
-                    match mem.write_slice(&rom, GuestAddress(stage)) {
-                        Ok(()) => tracing::info!(path = %vga_rom, len = rom.len(), at = format!("{:#x}", stage), "VGA option ROM staged for SeaBIOS"),
-                        Err(e) => tracing::warn!("VGA option ROM load failed: {e}"),
+            #[cfg(feature = "dev-vga")]
+            {
+                let vga_rom = std::env::var("EASY_HYPERVISOR_VGABIOS")
+                    .unwrap_or_else(|_| "/usr/share/seabios/vgabios-stdvga.bin".to_string());
+                if let Ok(rom) = std::fs::read(&vga_rom) {
+                    if rom.len() >= 4 && rom[0] == 0x55 && rom[1] == 0xAA {
+                        let stage = vga::VGA_ROM_STAGE_ADDR;
+                        match mem.write_slice(&rom, GuestAddress(stage)) {
+                            Ok(()) => tracing::info!(path = %vga_rom, len = rom.len(), at = format!("{:#x}", stage), "VGA option ROM staged for SeaBIOS"),
+                            Err(e) => tracing::warn!("VGA option ROM load failed: {e}"),
+                        }
+                    } else {
+                        tracing::warn!(path = %vga_rom, "vgabios missing 0x55AA signature; not loaded");
                     }
                 } else {
-                    tracing::warn!(path = %vga_rom, "vgabios missing 0x55AA signature; not loaded");
+                    tracing::warn!(path = %vga_rom, "vgabios not found; SeaBIOS will have no text console");
                 }
-            } else {
-                tracing::warn!(path = %vga_rom, "vgabios not found; SeaBIOS will have no text console");
             }
         }
         let fw_region = kvm_bindings::kvm_userspace_memory_region {
@@ -159,8 +162,15 @@ impl MicroVm {
         } else {
             PC_ECAM_ADDR
         };
+        // RESOLVE THE PCI LAYOUT FIRST: one plan owns every slot and the _PRT is derived from it,
+        // so a device cannot be added at a slot the interrupt table does not describe.
+        let layout = crate::q35_plan::Q35Layout::resolve(config, fw.is_bios(), false)?;
+        tracing::info!(
+            plan = ?layout.plan.entries().iter().map(|e| format!("{}@{}", e.name, e.placement.label())).collect::<Vec<_>>(),
+            "pc: PCI device plan"
+        );
         let mut br = pci::PciBridge::new();
-        let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
+        let mut pc_display_fb: Option<framebuffer::SharedFb> = None;
         // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
         // first slot reads all-ones).
         // HOST BRIDGE IDENTITY: `config.chipset`, defaulting to q35 (8086:29c0).
@@ -178,15 +188,11 @@ impl MicroVm {
         // i440fx's 0x59) which this memory map does not satisfy. qemu only exercises that branch with a
         // real q35 chipset behind it. So q35 stays the default identity, and a legacy-BIOS guest that
         // needs the 440FX route says so in its config.
-        br.add(
-            0,
-            0,
-            0,
-            Box::new(match config.chipset {
-                easy_hypervisor_config::Chipset::I440fx => pci::HostBridge::with_i440fx(),
-                easy_hypervisor_config::Chipset::Q35 => pci::HostBridge::new(),
-            }),
-        );
+        let hb = layout.plan.require("host-bridge")?;
+        br.add(hb.bus, hb.dev, hb.func, Box::new(match config.chipset {
+            easy_hypervisor_config::Chipset::I440fx => pci::HostBridge::with_i440fx(),
+            easy_hypervisor_config::Chipset::Q35 => pci::HostBridge::new(),
+        }));
         // PURE-PIIX3 TOPOLOGY EXPERIMENT (EASY_HYPERVISOR_PIIX3_TOPOLOGY=1).
         // MEASURED: qemu `-machine pc` exposes ONE multifunction chipset device at 0:1 —
         //   0:1.0 8086:7000 ISA, 0:1.1 8086:7010 IDE, 0:1.3 8086:7113 ACPI — and no ICH9 LPC at all
@@ -194,14 +200,16 @@ impl MicroVm {
         // 0:1.0 simultaneously, i.e. two south bridges with two PM bases, which is not a machine any
         // OS's chipset driver was written for. ReactOS's NT kernel spins at IF=0 after enumerating the
         // bus, so this switch lets the whole PC personality be tested against the qemu shape.
-        let piix3_topology = std::env::var_os("EASY_HYPERVISOR_PIIX3_TOPOLOGY").is_some();
-        if !piix3_topology {
+        if layout.lpc {
             // ICH9 LPC bridge at 0:1f.0: OVMF finds the ACPI PM base here (PMBASE/ACPI_CTRL registers).
-            br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
+            let lpc = layout.plan.require("ich9-lpc")?;
+            br.add(lpc.bus, lpc.dev, lpc.func, Box::new(pci::LpcBridge::new()));
         } else {
             // qemu's PIIX3 layout: function 1 is the IDE controller, function 3 is ACPI (PM base).
-            br.add(0, 1, 1, Box::new(pci::Piix3Ide));
-            br.add(0, 1, 3, Box::new(pci::Piix4Acpi::new()));
+            let ide = layout.plan.require("piix3-ide")?;
+            let acpi = layout.plan.require("piix4-acpi")?;
+            br.add(ide.bus, ide.dev, ide.func, Box::new(pci::Piix3Ide));
+            br.add(acpi.bus, acpi.dev, acpi.func, Box::new(pci::Piix4Acpi::new()));
         }
         // NOTE: the host bridge above is q35 (8086:29c0) for BOTH firmware paths. It used to be
         // i440fx (8086:1237) whenever the firmware was a legacy BIOS, as a workaround for SeaBIOS not
@@ -217,164 +225,257 @@ impl MicroVm {
         // The PIIX3 below is retained only as the ISA/LPC bridge that 16-bit real-mode firmware
         // expects to find at 0:1.0 while it sets up ISA IRQ routing (qemu's i440fx has one there).
         // The ICH9 LPC at 0:1f.0 (added above) is what the q35 init path uses.
-        if fw.is_bios() {
-            br.add(0, 1, 0, Box::new(pci::Piix3::new()));
+        if layout.piix3 {
+            let p = layout.plan.require("piix3-isa")?;
+            br.add(p.bus, p.dev, p.func, Box::new(pci::Piix3::new()));
         }
         if let Some(d) = config.disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
-            if config.ahci {
+            if layout.ahci {
                 // Guests with NO virtio-blk driver (Redox ahcid, GNU/Hurd Mach SATA, Haiku ahci) get the
                 // boot disk on a real SATA/AHCI controller at the ICH9 slot 0:1f.2 instead. When the
                 // machine also carries CD media, the CD becomes port 1 of the SAME controller (qemu's
                 // `ide-hd` + `ide-cd` on one AHCI), so a guest can boot from either.
-                if let Some(cd) = config.cdroms.first() {
-                    tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI port 1)");
-                    let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
-                        .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
-                    br.add(0, 4, 0, Box::new(ahci::Ahci::new_with_cdrom(PCI_AHCI_GSI, ifile, cdfile)));
-                } else {
-                    br.add(0, 4, 0, Box::new(ahci::Ahci::new(PCI_AHCI_GSI, ifile)));
+                #[cfg(feature = "dev-ahci")]
+                {
+                    let p = layout.plan.require("ahci")?;
+                    if let Some(cd) = config.cdroms.first() {
+                        tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI port 1)");
+                        let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
+                            .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
+                        br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new_with_cdrom(PCI_AHCI_GSI, ifile, cdfile)));
+                    } else {
+                        br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new(PCI_AHCI_GSI, ifile)));
+                    }
                 }
-            } else {
-                br.add(
-                    0,
-                    2,
-                    0,
-                    Box::new(
-                        virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
-                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
-                    ),
-                );
+                #[cfg(not(feature = "dev-ahci"))]
+                {
+                    let _ = ifile;
+                    return Err(crate::device_support::missing("dev-ahci", "machine.ahci"));
+                }
+            } else if layout.virtio_blk {
+                #[cfg(feature = "dev-virtio-blk")]
+                {
+                    let p = layout.plan.require("virtio-blk")?;
+                    br.add(
+                        p.bus,
+                        p.dev,
+                        p.func,
+                        Box::new(
+                            virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
+                                .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
+                        ),
+                    );
+                }
+                #[cfg(not(feature = "dev-virtio-blk"))]
+                {
+                    let _ = ifile;
+                    return Err(crate::device_support::missing("dev-virtio-blk", "a virtio-blk disk"));
+                }
             }
         } else if let Some(cd) = config.cdroms.first() {
             // CD-only guest: the media is the boot device, so it is port 0 of the AHCI controller.
             tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI port 0; no target disk)");
             let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
-            br.add(0, 4, 0, Box::new(ahci::Ahci::new_cdrom(PCI_AHCI_GSI, cdfile)));
+            #[cfg(feature = "dev-ahci")]
+            {
+                let p = layout.plan.require("ahci")?;
+                br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new_cdrom(PCI_AHCI_GSI, cdfile)));
+            }
+            #[cfg(not(feature = "dev-ahci"))]
+            {
+                let _ = cdfile;
+                return Err(crate::device_support::missing("dev-ahci", "a CD-ROM"));
+            }
         }
-        // A SECOND disk at dev4. macOS's boot flow is OpenCore on one disk + the macOS APFS data disk
+        // A SECOND disk. macOS's boot flow is OpenCore on one disk + the macOS APFS data disk
         // on another. macOS has NO virtio-blk driver, so attach the data disk as NVMe (Apple's native
         // NVMe driver). If EASY_HYPERVISOR_DISK2_VIRTIO is set, fall back to virtio-blk (other multi-disk guests).
-        if let Some(d) = config.disks.get(1) {
-            if std::env::var_os("EASY_HYPERVISOR_DISK2_VIRTIO").is_some() {
-                let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
-                    .map_err(|e| VmmError::Load(format!("open 2nd disk {}: {e}", d.path)))?;
-                br.add(
-                    0,
-                    4,
-                    0,
-                    Box::new(
-                        virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_NVME_GSI)
-                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk-2: {e}")))?,
-                    ),
-                );
-            } else {
-                // NVMe with a plain File (macOS data disks are raw .raw images).
-                let nfile = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&d.path)
-                    .map_err(|e| VmmError::Load(format!("open 2nd disk (nvme) {}: {e}", d.path)))?;
-                br.add(
-                    0,
-                    4,
-                    0,
-                    Box::new(
-                        nvme::Nvme::new(nfile, PCI_NVME_GSI)
-                            .map_err(|e| VmmError::Load(format!("nvme-2: {e}")))?,
-                    ),
-                );
+        match layout.second_disk {
+            crate::q35_plan::SecondDisk::None => {}
+            crate::q35_plan::SecondDisk::Virtio => {
+                #[cfg(feature = "dev-virtio-blk")]
+                {
+                    let d = &config.disks[1];
+                    let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
+                        .map_err(|e| VmmError::Load(format!("open 2nd disk {}: {e}", d.path)))?;
+                    let p = layout.plan.require("virtio-blk2")?;
+                    br.add(
+                        p.bus,
+                        p.dev,
+                        p.func,
+                        Box::new(
+                            virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_NVME_GSI)
+                                .map_err(|e| VmmError::Load(format!("virtio-pci-blk-2: {e}")))?,
+                        ),
+                    );
+                }
+                #[cfg(not(feature = "dev-virtio-blk"))]
+                {
+                    return Err(crate::device_support::missing("dev-virtio-blk", "a second virtio-blk disk"));
+                }
+            }
+            crate::q35_plan::SecondDisk::Nvme => {
+                #[cfg(feature = "dev-nvme")]
+                {
+                    let d = &config.disks[1];
+                    // NVMe with a plain File (macOS data disks are raw .raw images).
+                    let nfile = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&d.path)
+                        .map_err(|e| VmmError::Load(format!("open 2nd disk (nvme) {}: {e}", d.path)))?;
+                    let p = layout.plan.require("nvme2")?;
+                    br.add(
+                        p.bus,
+                        p.dev,
+                        p.func,
+                        Box::new(
+                            nvme::Nvme::new(nfile, PCI_NVME_GSI)
+                                .map_err(|e| VmmError::Load(format!("nvme-2: {e}")))?,
+                        ),
+                    );
+                }
+                #[cfg(not(feature = "dev-nvme"))]
+                {
+                    return Err(crate::device_support::missing("dev-nvme", "a second NVMe disk"));
+                }
             }
         }
         // and the OS's virtio-gpu DRM driver drives it later. Same modern transport as virtio-pci-blk.
-        if config.display.is_some() {
-            if std::env::var_os("EASY_HYPERVISOR_VGA").is_some() {
-                // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
-                // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
-                let (vw, vh) = config
-                    .display
-                    .as_ref()
-                    .map(|d| (d.width, d.height))
-                    .unwrap_or((640, 480));
-                let vga = crate::vga::Vga::with_size(vw, vh);
-                pc_display_fb = Some(vga.fb());
-                // Map the LFB (BAR0 @ 0xFE000000) directly into the guest's KVM address space so
-                // pixel writes are plain memory stores (zero exits). Without this every pixel drew an
-                // MMIO exit + an 8 MiB sync_fb copy, so the guest painted at ~thousands exits/s and
-                // appeared hung after package_daemon. Only valid when the LFB does not overlap RAM.
-                {
-                    let (lfb_ptr, lfb_len) = vga.lfb_region();
-                    // qemu puts a 16 MiB stdvga at 0xFD000000..0xFE000000, immediately below the LAPIC
-                    // hole. 0xFE000000 (the old base) works only for an 8 MiB aperture: a 16 MiB one
-                    // would run to 0xFF000000 and swallow LAPIC 0xFEE00000, IOAPIC 0xFEC00000, HPET
-                    // 0xFED00000 and the ICH9 RCBA 0xFED1C000, which makes KVM refuse to map the
-                    // vCPU's LAPIC page (MEASURED: create_vcpu(0) -> EEXIST). Match qemu's base.
-                    const LFB_GPA: u64 = 0xFD00_0000;
-                    if lfb_ptr != 0 && LFB_GPA >= mem_size {
-                        let region = kvm_bindings::kvm_userspace_memory_region {
-                            slot: 30,
-                            guest_phys_addr: LFB_GPA,
-                            memory_size: lfb_len,
-                            userspace_addr: lfb_ptr,
-                            flags: 0,
-                        };
-                        // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga); KVM reads the
-                        // region descriptor during the call only.
-                        match unsafe { vm.set_user_memory_region(region) } {
-                            Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region"),
-                            Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed; falling back to MMIO exits"),
+        if let Some(disp) = config.display.as_ref() {
+            let (dw, dh) = (disp.width, disp.height);
+            match layout.display {
+                crate::q35_plan::DisplayKind::None => {}
+                crate::q35_plan::DisplayKind::Vga => {
+                    #[cfg(feature = "dev-vga")]
+                    {
+                        // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
+                        // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
+                        let (vw, vh) = (if dw == 0 { 640 } else { dw }, if dh == 0 { 480 } else { dh });
+                        let vga = crate::vga::Vga::with_size(vw, vh);
+                        pc_display_fb = Some(vga.fb());
+                        // Map the LFB (BAR0 @ 0xFD000000) directly into the guest's KVM address space so
+                        // pixel writes are plain memory stores (zero exits). qemu puts a 16 MiB stdvga at
+                        // 0xFD000000..0xFE000000, immediately below the LAPIC hole; matching its base keeps
+                        // the aperture from swallowing LAPIC/IOAPIC/HPET/RCBA.
+                        {
+                            let (lfb_ptr, lfb_len) = vga.lfb_region();
+                            const LFB_GPA: u64 = 0xFD00_0000;
+                            if lfb_ptr != 0 && LFB_GPA >= mem_size {
+                                let region = kvm_bindings::kvm_userspace_memory_region {
+                                    slot: 30,
+                                    guest_phys_addr: LFB_GPA,
+                                    memory_size: lfb_len,
+                                    userspace_addr: lfb_ptr,
+                                    flags: 0,
+                                };
+                                // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga); KVM reads the
+                                // region descriptor during the call only.
+                                match unsafe { vm.set_user_memory_region(region) } {
+                                    Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region"),
+                                    Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed; falling back to MMIO exits"),
+                                }
+                            } else if LFB_GPA < mem_size {
+                                tracing::warn!(mem_size, "VGA LFB overlaps guest RAM; keeping MMIO path");
+                            }
                         }
-                    } else if LFB_GPA < mem_size {
-                        tracing::warn!(mem_size, "VGA LFB overlaps guest RAM; keeping MMIO path");
+                        let p = layout.plan.require("stdvga")?;
+                        br.add(p.bus, p.dev, p.func, Box::new(vga));
+                    }
+                    #[cfg(not(feature = "dev-vga"))]
+                    {
+                        let _ = (dw, dh);
+                        return Err(crate::device_support::missing("dev-vga", "the VGA display"));
                     }
                 }
-                // dev 2 = qemu's stdvga slot. dev1 is the PIIX3/LPC bridge (added above for BIOS);
-                // putting the VGA at 1.0 shadowed/duplicated that slot and SeaBIOS never bound it.
-                br.add(0, 2, 0, Box::new(vga));
-            } else {
-                let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
-                let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
-                pc_display_fb = Some(gpu.shared_fb());
-                br.add(0, 1, 0, Box::new(gpu));
+                crate::q35_plan::DisplayKind::VirtioGpu => {
+                    #[cfg(feature = "dev-virtio-gpu")]
+                    {
+                        let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
+                        pc_display_fb = Some(gpu.shared_fb());
+                        let p = layout.plan.require("virtio-gpu")?;
+                        br.add(p.bus, p.dev, p.func, Box::new(gpu));
+                    }
+                    #[cfg(not(feature = "dev-virtio-gpu"))]
+                    {
+                        let _ = (dw, dh);
+                        return Err(crate::device_support::missing("dev-virtio-gpu", "the virtio-gpu display"));
+                    }
+                }
             }
         }
-        // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
+        // virtio-net NIC @dev3, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
         // EASY_HYPERVISOR_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
-        if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() {
-            if matches!(std::env::var("EASY_HYPERVISOR_NIC").as_deref(), Ok("e1000") | Ok("e1000e")) {
-                // EASY_HYPERVISOR_NIC=e1000e -> 82574L (PCIe+MSI-X); =e1000 -> 82540EM (classic PCI,
-                // level INTx) which is exactly what qemu's -device e1000 exposes and the model Haiku's
-                // ipro1000 supports most maturely. Selecting 82540EM for "e1000" matches qemu's Haiku
-                // bring-up (device 8086:100e) instead of the 82574L path that needs an unwritten flash BAR.
-                let use_e1000e = matches!(std::env::var("EASY_HYPERVISOR_NIC").as_deref(), Ok("e1000e"));
-                let mut n = if use_e1000e {
-                    tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
-                    crate::e1000::E1000::new_e1000e(PCI_NET_GSI)
-                } else {
+        match layout.nic {
+            crate::q35_plan::NicKind::None => {}
+            crate::q35_plan::NicKind::Virtio => {
+                #[cfg(feature = "dev-virtio-net")]
+                {
+                    let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
+                    // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
+                    n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                    let p = layout.plan.require("virtio-net")?;
+                    br.add(p.bus, p.dev, p.func, Box::new(n));
+                }
+                #[cfg(not(feature = "dev-virtio-net"))]
+                {
+                    return Err(crate::device_support::missing("dev-virtio-net", "the NIC"));
+                }
+            }
+            crate::q35_plan::NicKind::E1000 => {
+                // EASY_HYPERVISOR_NIC=e1000 -> 82540EM (classic PCI, level INTx) which is exactly
+                // what qemu's -device e1000 exposes and the model Haiku's ipro1000 supports most
+                // maturely.
+                #[cfg(feature = "dev-e1000")]
+                {
                     tracing::info!("NIC: e1000 (82540EM, PCI, level INTx)");
-                    crate::e1000::E1000::new(PCI_NET_GSI)
-                };
-                n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                let nd: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-                br.add(0, nd, 0, Box::new(n));
-            } else {
-                let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
-                // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
-                n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                let nd: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-                br.add(0, nd, 0, Box::new(n));
+                    let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
+                    n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                    let p = layout.plan.require("e1000")?;
+                    br.add(p.bus, p.dev, p.func, Box::new(n));
+                }
+                #[cfg(not(feature = "dev-e1000"))]
+                {
+                    return Err(crate::device_support::missing("dev-e1000", "the e1000 NIC"));
+                }
+            }
+            crate::q35_plan::NicKind::E1000E => {
+                // EASY_HYPERVISOR_NIC=e1000e -> 82574L (PCIe+MSI-X), used for guests whose
+                // virtio-net driver rejects our device (Solaris 11.4's vtionet does not attach).
+                #[cfg(feature = "dev-e1000")]
+                {
+                    tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
+                    let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
+                    n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                    let p = layout.plan.require("e1000e")?;
+                    br.add(p.bus, p.dev, p.func, Box::new(n));
+                }
+                #[cfg(not(feature = "dev-e1000"))]
+                {
+                    return Err(crate::device_support::missing("dev-e1000", "the e1000e NIC"));
+                }
             }
         }
         if let Some(seed) = &config.cloud_seed {
-            let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
-            let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
-            let dev = virtio_pci_blk::VirtioPciBlk::new(sd, PCI_SEED_GSI)
-                .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
-            br.add(0, 6, 0, Box::new(dev));
+            #[cfg(feature = "dev-virtio-blk")]
+            {
+                let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
+                let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
+                let dev = virtio_pci_blk::VirtioPciBlk::new(sd, PCI_SEED_GSI)
+                    .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
+                let p = layout.plan.require("seed-blk")?;
+                br.add(p.bus, p.dev, p.func, Box::new(dev));
+            }
+            #[cfg(not(feature = "dev-virtio-blk"))]
+            {
+                let _ = seed;
+                return Err(crate::device_support::missing("dev-virtio-blk", "the cloud-init seed disk"));
+            }
         }
         let pci_bridge = Some(br);
 
@@ -390,23 +491,8 @@ impl MicroVm {
         // even when those devices were absent produced DUPLICATE rows for dev 3 once the NIC was moved
         // to slot 3 (qemu's reference slot for virtio-net), which broke INTx routing for guests that use
         // it (e.g. DragonFly) while MSI-X guests were unaffected. Build it from what is actually added.
-        let net_dev: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-        let mut pci_irqs: Vec<(u8, u8, u32)> = Vec::new();
-        if config.disks.first().is_some() || !config.cdroms.is_empty() {
-            if config.ahci { pci_irqs.push((4, 0, PCI_AHCI_GSI)); } else { pci_irqs.push((2, 0, PCI_BLK_GSI)); }
-        }
-        if config.disks.get(1).is_some() { pci_irqs.push((4, 0, PCI_NVME_GSI)); }
-        if config.display.is_some() {
-            // The GPU slot depends on the display device: the Bochs-VBE stdvga (EASY_HYPERVISOR_VGA)
-            // is added at dev 2, while virtio-gpu is added at dev 1. The _PRT entry must name the
-            // slot the device is ACTUALLY registered at, or the guest kernel logs "can't derive
-            // routing for PCI INT A / no GSI" and the virtio-gpu driver (BlissOS/Android) never
-            // gets its completion interrupt, leaving the DRM framebuffer black (0 px).
-            let gpu_dev = if std::env::var_os("EASY_HYPERVISOR_VGA").is_some() { 2 } else { 1 };
-            pci_irqs.push((gpu_dev, 0, PCI_GPU_GSI));
-        }
-        if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() { pci_irqs.push((net_dev, 0, PCI_NET_GSI)); }
-        if config.cloud_seed.is_some() { pci_irqs.push((6, 0, PCI_SEED_GSI)); }
+        // _PRT rows come from the SAME plan that placed the devices (see device_plan.rs).
+        let pci_irqs: Vec<(u8, u8, u32)> = layout.plan.prt();
         let lacpi = acpi::build_loader(
             config.vcpus,
             IOAPIC_GSI_BASE,
@@ -835,6 +921,7 @@ impl MicroVm {
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),
+                #[cfg(feature = "dev-tpm")]
                 tpm: None,
                 input_events: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::VecDeque::new(),
@@ -897,6 +984,7 @@ impl MicroVm {
     /// `create_pc`, but the vCPU starts at a bzImage's 64-bit entry with the caller's cmdline (+initrd).
     /// This is the path that lets us inject arbitrary kernel parameters (e.g. systemd.log_target=console)
     /// and directly observe the guest.
+    #[cfg(feature = "boot-bzimage")]
     pub fn create_pc_kernel(config: &MachineConfig) -> Result<Self, VmmError> {
         if config.machine != MachineKind::Pc {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
@@ -939,115 +1027,185 @@ impl MicroVm {
         };
 
         const PC_ECAM_ADDR: u64 = 0xE000_0000;
+        // SAME plan as create_pc (kernel_boot=true also exposes the boot disk as virtio-blk beside
+        // NVMe), so slot allocation and the _PRT can never disagree between the two entry points.
+        let layout = crate::q35_plan::Q35Layout::resolve(config, false, true)?;
+        tracing::info!(
+            plan = ?layout.plan.entries().iter().map(|e| format!("{}@{}", e.name, e.placement.label())).collect::<Vec<_>>(),
+            "pc(kernel): PCI device plan"
+        );
         let mut br = pci::PciBridge::new();
-        let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
-        br.add(0, 0, 0, Box::new(pci::HostBridge::new()));
-        br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
+        let mut pc_display_fb: Option<framebuffer::SharedFb> = None;
+        let hb = layout.plan.require("host-bridge")?;
+        br.add(hb.bus, hb.dev, hb.func, Box::new(pci::HostBridge::new()));
+        let lpc = layout.plan.require("ich9-lpc")?;
+        br.add(lpc.bus, lpc.dev, lpc.func, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let file = diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
-            br.add(
-                0,
-                4,
-                0,
-                Box::new(nvme::Nvme::new(file, PCI_NVME_GSI).map_err(|e| VmmError::Load(format!("nvme: {e}")))?),
-            );
-            // Also expose the same disk as modern virtio-blk at dev2 so Linux drives it over PCI
-            // MSI-X (/dev/vda). Re-open the backing file for the second device.
+            #[cfg(feature = "dev-nvme")]
+            {
+                let np = layout.plan.require("nvme")?;
+                br.add(
+                    np.bus,
+                    np.dev,
+                    np.func,
+                    Box::new(nvme::Nvme::new(file, PCI_NVME_GSI).map_err(|e| VmmError::Load(format!("nvme: {e}")))?),
+                );
+            }
+            #[cfg(not(feature = "dev-nvme"))]
+            {
+                let _ = file;
+                return Err(crate::device_support::missing("dev-nvme", "the NVMe boot disk"));
+            }
+            // Also expose the same disk as modern virtio-blk so Linux drives it over PCI MSI-X
+            // (/dev/vda). Re-open the backing file for the second device.
             let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk (virtio) {}: {e}", d.path)))?;
-            br.add(
-                0,
-                2,
-                0,
-                Box::new(
-                    virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
-                        .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
-                ),
-            );
-        }
-        if config.display.is_some() {
-            if std::env::var_os("EASY_HYPERVISOR_VGA").is_some() {
-                // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
-                // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
-                let (vw, vh) = config
-                    .display
-                    .as_ref()
-                    .map(|d| (d.width, d.height))
-                    .unwrap_or((640, 480));
-                let vga = crate::vga::Vga::with_size(vw, vh);
-                pc_display_fb = Some(vga.fb());
-                {
-                    let (lfb_ptr, lfb_len) = vga.lfb_region();
-                    // qemu puts a 16 MiB stdvga at 0xFD000000..0xFE000000, immediately below the LAPIC
-                    // hole. 0xFE000000 (the old base) works only for an 8 MiB aperture: a 16 MiB one
-                    // would run to 0xFF000000 and swallow LAPIC 0xFEE00000, IOAPIC 0xFEC00000, HPET
-                    // 0xFED00000 and the ICH9 RCBA 0xFED1C000, which makes KVM refuse to map the
-                    // vCPU's LAPIC page (MEASURED: create_vcpu(0) -> EEXIST). Match qemu's base.
-                    const LFB_GPA: u64 = 0xFD00_0000;
-                    if lfb_ptr != 0 && LFB_GPA >= mem_size {
-                        let region = kvm_bindings::kvm_userspace_memory_region {
-                            slot: 30,
-                            guest_phys_addr: LFB_GPA,
-                            memory_size: lfb_len,
-                            userspace_addr: lfb_ptr,
-                            flags: 0,
-                        };
-                        // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga).
-                        match unsafe { vm.set_user_memory_region(region) } {
-                            Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region (uefi path)"),
-                            Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed (uefi path)"),
-                        }
-                    }
-                }
-                br.add(0, 1, 0, Box::new(vga));
-            } else {
-                let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
-                let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
-                pc_display_fb = Some(gpu.shared_fb());
-                br.add(0, 1, 0, Box::new(gpu));
+            #[cfg(feature = "dev-virtio-blk")]
+            {
+                let bp = layout.plan.require("virtio-blk")?;
+                br.add(
+                    bp.bus,
+                    bp.dev,
+                    bp.func,
+                    Box::new(
+                        virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
+                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
+                    ),
+                );
+            }
+            #[cfg(not(feature = "dev-virtio-blk"))]
+            {
+                let _ = ifile;
+                return Err(crate::device_support::missing("dev-virtio-blk", "the virtio-blk boot disk"));
             }
         }
-        // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
+        if let Some(disp) = config.display.as_ref() {
+            let (dw, dh) = (disp.width, disp.height);
+            match layout.display {
+                crate::q35_plan::DisplayKind::None => {}
+                crate::q35_plan::DisplayKind::Vga => {
+                    #[cfg(feature = "dev-vga")]
+                    {
+                        // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
+                        // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
+                        let (vw, vh) = (if dw == 0 { 640 } else { dw }, if dh == 0 { 480 } else { dh });
+                        let vga = crate::vga::Vga::with_size(vw, vh);
+                        pc_display_fb = Some(vga.fb());
+                        {
+                            let (lfb_ptr, lfb_len) = vga.lfb_region();
+                            const LFB_GPA: u64 = 0xFD00_0000;
+                            if lfb_ptr != 0 && LFB_GPA >= mem_size {
+                                let region = kvm_bindings::kvm_userspace_memory_region {
+                                    slot: 30,
+                                    guest_phys_addr: LFB_GPA,
+                                    memory_size: lfb_len,
+                                    userspace_addr: lfb_ptr,
+                                    flags: 0,
+                                };
+                                // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga).
+                                match unsafe { vm.set_user_memory_region(region) } {
+                                    Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region (uefi path)"),
+                                    Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed (uefi path)"),
+                                }
+                            }
+                        }
+                        let p = layout.plan.require("stdvga")?;
+                        br.add(p.bus, p.dev, p.func, Box::new(vga));
+                    }
+                    #[cfg(not(feature = "dev-vga"))]
+                    {
+                        let _ = (dw, dh);
+                        return Err(crate::device_support::missing("dev-vga", "the VGA display"));
+                    }
+                }
+                crate::q35_plan::DisplayKind::VirtioGpu => {
+                    #[cfg(feature = "dev-virtio-gpu")]
+                    {
+                        let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
+                        pc_display_fb = Some(gpu.shared_fb());
+                        let p = layout.plan.require("virtio-gpu")?;
+                        br.add(p.bus, p.dev, p.func, Box::new(gpu));
+                    }
+                    #[cfg(not(feature = "dev-virtio-gpu"))]
+                    {
+                        let _ = (dw, dh);
+                        return Err(crate::device_support::missing("dev-virtio-gpu", "the virtio-gpu display"));
+                    }
+                }
+            }
+        }
+        // virtio-net NIC, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
         // EASY_HYPERVISOR_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
-        if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() {
-            if matches!(std::env::var("EASY_HYPERVISOR_NIC").as_deref(), Ok("e1000") | Ok("e1000e")) {
-                // Intel 82574L "e1000e" (PCIe + MSI-X): used for guests whose virtio-net driver
-                // rejects our device (Solaris 11.4's vtionet does not attach virtio-net). e1000e is
-                // MSI-X-only (no INTx) and qemu shows it connects Solaris reliably (3/3) whereas the
-                // pure-INTx 82540EM path flaked. EASY_HYPERVISOR_NIC=e1000 selects it.
-                let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
-                n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
-                let nd: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-                br.add(0, nd, 0, Box::new(n));
-            } else {
-                let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
-                // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
-                n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
-                let nd: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-                br.add(0, nd, 0, Box::new(n));
+        match layout.nic {
+            crate::q35_plan::NicKind::None => {}
+            crate::q35_plan::NicKind::Virtio => {
+                #[cfg(feature = "dev-virtio-net")]
+                {
+                    let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
+                    n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                    let p = layout.plan.require("virtio-net")?;
+                    br.add(p.bus, p.dev, p.func, Box::new(n));
+                }
+                #[cfg(not(feature = "dev-virtio-net"))]
+                {
+                    return Err(crate::device_support::missing("dev-virtio-net", "the NIC"));
+                }
+            }
+            crate::q35_plan::NicKind::E1000 => {
+                #[cfg(feature = "dev-e1000")]
+                {
+                    tracing::info!("NIC: e1000 (82540EM, PCI, level INTx)");
+                    let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
+                    n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                    let p = layout.plan.require("e1000")?;
+                    br.add(p.bus, p.dev, p.func, Box::new(n));
+                }
+                #[cfg(not(feature = "dev-e1000"))]
+                {
+                    return Err(crate::device_support::missing("dev-e1000", "the e1000 NIC"));
+                }
+            }
+            crate::q35_plan::NicKind::E1000E => {
+                #[cfg(feature = "dev-e1000")]
+                {
+                    tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
+                    let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
+                    n.enable_forwarder(crate::agent_reverse::DEFAULT_REVERSE_PORT);
+                    let p = layout.plan.require("e1000e")?;
+                    br.add(p.bus, p.dev, p.func, Box::new(n));
+                }
+                #[cfg(not(feature = "dev-e1000"))]
+                {
+                    return Err(crate::device_support::missing("dev-e1000", "the e1000e NIC"));
+                }
             }
         }
         if let Some(seed) = &config.cloud_seed {
-            let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
-            let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
-            let dev = virtio_pci_blk::VirtioPciBlk::new(sd, PCI_SEED_GSI)
-                .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
-            br.add(0, 6, 0, Box::new(dev));
+            #[cfg(feature = "dev-virtio-blk")]
+            {
+                let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
+                let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
+                let dev = virtio_pci_blk::VirtioPciBlk::new(sd, PCI_SEED_GSI)
+                    .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
+                let p = layout.plan.require("seed-blk")?;
+                br.add(p.bus, p.dev, p.func, Box::new(dev));
+            }
+            #[cfg(not(feature = "dev-virtio-blk"))]
+            {
+                let _ = seed;
+                return Err(crate::device_support::missing("dev-virtio-blk", "the cloud-init seed disk"));
+            }
         }
         let pci_bridge = Some(br);
 
         // ACPI with absolute pointers, placed in low RAM at TABLES_ADDR (the kernel finds the RSDP via
         // boot_params.acpi_rsdp_addr). MCFG makes Linux use ECAM for PCI config.
-        let net_dev: u8 = std::env::var("EASY_HYPERVISOR_NIC_DEV").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-        let mut pci_irqs: Vec<(u8, u8, u32)> = Vec::new();
-        if config.disks.first().is_some() { pci_irqs.push((2, 0, PCI_BLK_GSI)); pci_irqs.push((4, 0, PCI_NVME_GSI)); }
-        if config.display.is_some() { pci_irqs.push((1, 0, PCI_GPU_GSI)); }
-        if std::env::var_os("EASY_HYPERVISOR_NO_NIC").is_none() { pci_irqs.push((net_dev, 0, PCI_NET_GSI)); }
-        if config.cloud_seed.is_some() { pci_irqs.push((6, 0, PCI_SEED_GSI)); }
+        // _PRT rows come from the SAME plan that placed the devices (see device_plan.rs).
+        let pci_irqs: Vec<(u8, u8, u32)> = layout.plan.prt();
         let acpi = acpi::build_with_pci(
             config.vcpus,
             IOAPIC_GSI_BASE,
@@ -1148,6 +1306,7 @@ impl MicroVm {
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),
+                #[cfg(feature = "dev-tpm")]
                 tpm: None,
                 input_events: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::VecDeque::new(),
@@ -1192,5 +1351,16 @@ impl MicroVm {
             },
             vp_yield: std::sync::Arc::new(cpuio::NeedsYield::new()),
         })
+    }
+
+    /// Direct-kernel boot on the q35 machine loads a Linux bzImage (zero page + long mode). That
+    /// loader is compiled out in builds without `boot-bzimage` (e.g. `minimal`, which boots ELF/PVH
+    /// kernels only, like qemu `-M microvm`). Fail with a sentence instead of a missing symbol.
+    #[cfg(not(feature = "boot-bzimage"))]
+    pub fn create_pc_kernel(_config: &MachineConfig) -> Result<Self, VmmError> {
+        Err(crate::device_support::missing(
+            "boot-bzimage",
+            "direct bzImage boot on the pc machine",
+        ))
     }
 }

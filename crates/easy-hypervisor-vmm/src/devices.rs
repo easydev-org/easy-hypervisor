@@ -54,13 +54,14 @@ pub struct Devices {
     /// Gated behind EASY_HYPERVISOR_INPUT because the guest kernel must have CONFIG_VIRTIO_INPUT to bind them.
     /// virtio-balloon, when machine.balloon. Holds the RAM host base for madvise.
     /// TPM 2.0 TIS over MMIO, when machine.tpm. Relays TPM commands to an external swtpm socket.
+    #[cfg(feature = "dev-tpm")]
     pub(crate) tpm: Option<tpm_tis::TpmTis>,
     /// A block device hot-added at runtime on slot 6 (machine.hotplug reserves the ACPI slot).
     /// Shared queue of VNC input events (key/pointer) drained into the input devices each loop.
     pub(crate) input_events:
-        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>,
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<crate::input::InputEvent>>>,
     /// Shared framebuffer of the display device (mmio or pci), for the built-in VNC backend.
-    pub(crate) display_fb: Option<virtio_gpu::SharedFb>,
+    pub(crate) display_fb: Option<crate::framebuffer::SharedFb>,
     /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASY_HYPERVISOR_PCI.
     pub(crate) pci: Option<pci::PciBridge>,
     /// The eventfd registered on the virtio GSI; writing it raises the virtio IRQ (KVM_IRQFD).
@@ -131,7 +132,7 @@ impl Devices {
     }
 
     /// Shared framebuffer of the display device (if a display is configured), for a VNC backend.
-    pub fn display_fb(&self) -> Option<virtio_gpu::SharedFb> {
+    pub fn display_fb(&self) -> Option<crate::framebuffer::SharedFb> {
         self.display_fb.clone()
     }
 
@@ -165,6 +166,7 @@ impl Devices {
     /// HOT-ADD a block device at the spare slot 6 (requires `machine.hotplug` so the ACPI node exists).
     /// The guest's virtio-mmio driver discovers the new device on its next bus scan / GED event. Returns
     /// an error if hotplug wasn't reserved at boot or a device is already attached.
+    #[cfg(feature = "dev-virtio-blk")]
     pub fn hotplug_disk(
         &mut self,
         ctx: &DevCtx,
@@ -187,6 +189,15 @@ impl Devices {
         tracing::info!(path = %path, "hotplug: virtio-blk attached at slot 6");
         Ok(())
     }
+    #[cfg(not(feature = "dev-virtio-blk"))]
+    pub fn hotplug_disk(
+        &mut self,
+        _ctx: &DevCtx,
+        _path: &str,
+        _work_dir: &str,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::Load("hotplug: this build has no virtio-blk (dev-virtio-blk)".into()))
+    }
 
     /// HOT-REMOVE the slot-6 block device (the guest should unmount first; we detach the device and the
     /// next MMIO access to the slot returns all-ones as an absent device would).
@@ -207,7 +218,7 @@ impl Devices {
     /// into the virtio-input devices. Returned even when input is disabled (pushes are then ignored).
     pub fn input_queue(
         &self,
-    ) -> std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>
+    ) -> std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<crate::input::InputEvent>>>
     {
         self.input_events.clone()
     }
@@ -486,6 +497,7 @@ impl Devices {
         // model is the only source of IRQ0.
         self.advance_pit(ctx);
         // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off).
+        #[cfg(feature = "dev-tpm")]
         if let Some(t) = self.tpm.as_mut() {
             if std::mem::take(&mut t.deassert) {
                 self.inject_irq(TPM_TIS_GSI, false, ctx);
@@ -528,11 +540,12 @@ impl Devices {
         }
         // Drain VNC input events into the virtio-input devices and deliver them to the guest.
         {
-            let evs: Vec<virtio_input::InputEvent> = {
+            let evs: Vec<crate::input::InputEvent> = {
                 let mut q = self.input_events.lock().unwrap_or_else(|e| e.into_inner());
                 q.drain(..).collect()
             };
             for ev in evs {
+                let _ = &ev;
                 // Also feed the PS/2 controller (i8042) so guests that read the keyboard through the
                 // real controller — notably a kernel debugger (Haiku KDL), a BIOS setup menu, or any
                 // text-mode prompt — actually receive keystrokes. virtio-input alone only reaches a
@@ -544,10 +557,12 @@ impl Devices {
                         self.i8042.push_key(sc);
                     }
                 }
+                #[cfg(feature = "dev-virtio-input")]
                 for (_, d) in self.virtio.iter_mut() {
                     d.push_input(ev.clone());
                 }
             }
+            #[cfg(feature = "dev-virtio-input")]
             for (_, d) in self.virtio.iter_mut() {
                 d.flush_input(&ctx.memory);
             }

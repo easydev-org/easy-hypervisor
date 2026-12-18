@@ -104,7 +104,8 @@ impl MicroVm {
         let (kernel_format, setup_header, pvh_entry) = load_kernel(config, kernel, &mem, mem_size)?;
 
         // = VIRTIO-MMIO DEVICES + TPM (one named step; see build_virtio_devices) =============
-        let VdevBundle { blk, net, gpu_dev, input_kbd, input_tab, balloon, tpm, mmio_devs, pci_bridge } =
+        #[allow(unused_variables)]
+        let VdevBundle { #[cfg(feature = "dev-virtio-blk")] blk, #[cfg(feature = "dev-virtio-net")] net, #[cfg(feature = "dev-virtio-gpu")] gpu_dev, #[cfg(feature = "dev-virtio-input")] input_kbd, #[cfg(feature = "dev-virtio-input")] input_tab, #[cfg(feature = "dev-virtio-balloon")] balloon, #[cfg(feature = "dev-tpm")] tpm, mmio_devs, pci_bridge } =
             build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, wake_bsp)?;
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if config.acpi {
@@ -159,8 +160,18 @@ impl MicroVm {
                         0u32,
                         !mmio_devs.is_empty() && config.disks.first().is_some(),
                     ),
-                    (1u32, net.is_some()),
-                    (2u32, gpu_dev.is_some()),
+                    (1u32, {
+                        #[cfg(feature = "dev-virtio-net")]
+                        { net.is_some() }
+                        #[cfg(not(feature = "dev-virtio-net"))]
+                        { false }
+                    }),
+                    (2u32, {
+                        #[cfg(feature = "dev-virtio-gpu")]
+                        { gpu_dev.is_some() }
+                        #[cfg(not(feature = "dev-virtio-gpu"))]
+                        { false }
+                    }),
                 ] {
                     if present {
                         c.push_str(&format!(
@@ -178,6 +189,7 @@ impl MicroVm {
         let entry_rip = match kernel_format {
             // create() (the microvm constructor) never produces Uefi; that is create_pc().
             KernelFormat::Uefi => unreachable!("microvm constructor produced Uefi format"),
+            #[cfg(feature = "boot-bzimage")]
             KernelFormat::BzImage => {
                 // Zero page (boot_params) at 0x7000: setup header + loader tag + e820.
                 let mut params = linux_loader::loader::bootparam::boot_params {
@@ -224,11 +236,20 @@ impl MicroVm {
                 }
                 KERNEL_LOAD_ADDR + 0x200
             }
+            #[cfg(not(feature = "boot-bzimage"))]
+            KernelFormat::BzImage => {
+                return Err(crate::device_support::missing("boot-bzimage", "a bzImage kernel"));
+            }
+            #[cfg(feature = "boot-multiboot")]
             KernelFormat::Multiboot => {
                 // multiboot::load already loaded the segments and wrote multiboot_info + mmap +
                 // cmdline; the entry point is all this arm needs to return.
                 pvh_entry
                     .ok_or_else(|| VmmError::Load("multiboot kernel has no entry point".into()))?
+            }
+            #[cfg(not(feature = "boot-multiboot"))]
+            KernelFormat::Multiboot => {
+                return Err(crate::device_support::missing("boot-multiboot", "a Multiboot kernel"));
             }
             KernelFormat::Pvh => {
                 // Command line: zero-terminated ASCII, reachable below 1 MiB.
@@ -332,7 +353,10 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
+        #[cfg(feature = "dev-virtio-gpu")]
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
+        #[cfg(not(feature = "dev-virtio-gpu"))]
+        let gpu_fb: Option<crate::framebuffer::SharedFb> = None;
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         let vm_arc = std::sync::Arc::new(vm);
         let mem_arc = mem.clone();
@@ -367,15 +391,23 @@ impl MicroVm {
                 virtio_msi_latch: [false; 48],
                 serial: serial,
                 virtio: {
+                    #[allow(unused_mut)]
                     let mut v: Vec<(u64, Box<dyn crate::virtio_dev::MmioVirtio>)> = Vec::new();
+                    #[cfg(feature = "dev-virtio-blk")]
                     if let Some(b) = blk { v.push((VIRTIO_MMIO_ADDR, Box::new(b))); }
+                    #[cfg(feature = "dev-virtio-net")]
                     if let Some(n) = net { v.push((VIRTIO_NET_ADDR, Box::new(n))); }
+                    #[cfg(feature = "dev-virtio-gpu")]
                     if let Some(g) = gpu_dev { v.push((VIRTIO_GPU_ADDR, Box::new(g))); }
+                    #[cfg(feature = "dev-virtio-input")]
                     if let Some(k) = input_kbd { v.push((VIRTIO_INPUT_KBD_ADDR, Box::new(k))); }
+                    #[cfg(feature = "dev-virtio-input")]
                     if let Some(t) = input_tab { v.push((VIRTIO_INPUT_TAB_ADDR, Box::new(t))); }
+                    #[cfg(feature = "dev-virtio-balloon")]
                     if let Some(b) = balloon { v.push((VIRTIO_BALLOON_ADDR, Box::new(b))); }
                     v
                 },
+                #[cfg(feature = "dev-tpm")]
                 tpm: tpm,
                 input_events: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::VecDeque::new(),
@@ -455,14 +487,22 @@ impl MicroVm {
         sregs.efer &= !(EFER_LME | EFER_LMA);
         vcpu.set_sregs(&sregs)?;
 
+        let _ = multiboot;
         let regs = if multiboot {
-            // MULTIBOOT v1: %eax = 0x2BADB002, %ebx = &multiboot_info; 32-bit PM, paging off.
-            crate::hv_regs::Regs {
-                rflags: 0x2,
-                rax: multiboot::MULTIBOOT_BOOT_MAGIC as u64,
-                rbx: multiboot::MB_INFO_ADDR,
-                rip: entry,
-                ..Default::default()
+            #[cfg(feature = "boot-multiboot")]
+            {
+                // MULTIBOOT v1: %eax = 0x2BADB002, %ebx = &multiboot_info; 32-bit PM, paging off.
+                crate::hv_regs::Regs {
+                    rflags: 0x2,
+                    rax: multiboot::MULTIBOOT_BOOT_MAGIC as u64,
+                    rbx: multiboot::MB_INFO_ADDR,
+                    rip: entry,
+                    ..Default::default()
+                }
+            }
+            #[cfg(not(feature = "boot-multiboot"))]
+            {
+                return Err(crate::device_support::missing("boot-multiboot", "a Multiboot kernel"));
             }
         } else {
             // PVH regs: rflags=2, rbx=start_info, rip=entry; rsp/rbp/rsi all 0.
@@ -482,6 +522,7 @@ impl MicroVm {
         };
         vcpu.set_regs(&regs)?;
         if multiboot {
+            #[cfg(feature = "boot-multiboot")]
             tracing::info!(
                 entry = format!("{:#x}", entry),
                 info = format!("{:#x}", multiboot::MB_INFO_ADDR),
@@ -561,6 +602,7 @@ impl MicroVm {
         Ok(())
     }
 
+    #[cfg(feature = "boot-bzimage")]
     pub(crate) fn setup_long_mode(&self, vcpu: &mut impl crate::hv::VcpuSetup, mem: &impl crate::hv::GuestMem, rip: u64) -> Result<(), VmmError> {
         // = EXACTLY FIRECRACKER'S LinuxBoot sregs/regs (arch/x86_64/regs.rs) ==================
         // Identity-page [0,1GiB) with 2MiB pages.

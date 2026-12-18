@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex};
 use easy_hypervisor_config::{MachineConfig, MachineKind};
 use easy_hypervisor_vmm::agent_reverse::{AgentListener, AgentSession};
 use easy_hypervisor_vmm::guest_agent::AgentClient;
-use easy_hypervisor_vmm::virtio_gpu::SharedFb;
-use easy_hypervisor_vmm::virtio_input::InputEvent;
+use easy_hypervisor_vmm::framebuffer::SharedFb;
+use easy_hypervisor_vmm::input::InputEvent;
 
 mod wire;
 use wire::{agent_cmd_standalone, agent_reverse_dispatch, base64, err_json, json_str, now_secs, parse_agent_request, parse_exec_body, respond};

@@ -73,44 +73,7 @@ const REL_Y: u16 = 0x01;
 /// is the conventional absolute-pointer range; fuzz/flat/res are 0 (a tablet does not need them).
 const ABS_MAX: i32 = 0x7fff;
 
-/// One virtio_input_event (8 bytes on the wire).
-#[derive(Clone, Copy, Debug)]
-pub struct InputEvent {
-    pub type_: u16,
-    pub code: u16,
-    pub value: u32,
-}
-
-impl InputEvent {
-    pub fn key(code: u16, down: bool) -> Self {
-        InputEvent {
-            type_: EV_KEY,
-            code,
-            value: if down { 1 } else { 0 },
-        }
-    }
-    pub fn syn() -> Self {
-        InputEvent {
-            type_: EV_SYN,
-            code: SYN_REPORT,
-            value: 0,
-        }
-    }
-    pub fn abs(code: u16, v: u32) -> Self {
-        InputEvent {
-            type_: EV_ABS,
-            code,
-            value: v,
-        }
-    }
-    pub fn rel(code: u16, v: u32) -> Self {
-        InputEvent {
-            type_: EV_REL,
-            code,
-            value: v,
-        }
-    }
-}
+pub use crate::input::InputEvent;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InputKind {

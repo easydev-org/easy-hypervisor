@@ -1,0 +1,53 @@
+//! Build-time device support checks for the machine constructors.
+//!
+//! A machine config may ask for a device model that this binary was compiled without (feature
+//! pruning: see `Cargo.toml`). The constructors must fail LOUDLY with a sentence naming the
+//! feature, never silently boot a guest that is missing the hardware it asked for. These helpers
+//! are the one place that sentence is produced.
+
+use crate::VmmError;
+
+/// Return an error naming the missing feature. Callers use this from an `#[cfg(not(feature))]
+/// branch of the device construction site, so the device model itself is not compiled in.
+pub fn missing(feature: &str, what: &str) -> VmmError {
+    VmmError::Load(format!(
+        "{what} requested but this build lacks the `{feature}` feature"
+    ))
+}
+
+/// True when this binary was compiled with `feature`.
+pub fn compiled(feature: &str) -> bool {
+    // `cfg!` is compile-time; the string form is only used for diagnostics/`--features` listings.
+    match feature {
+        "dev-virtio-blk" => cfg!(feature = "dev-virtio-blk"),
+        "dev-virtio-net" => cfg!(feature = "dev-virtio-net"),
+        "dev-virtio-gpu" => cfg!(feature = "dev-virtio-gpu"),
+        "dev-virtio-input" => cfg!(feature = "dev-virtio-input"),
+        "dev-virtio-balloon" => cfg!(feature = "dev-virtio-balloon"),
+        "dev-vga" => cfg!(feature = "dev-vga"),
+        "dev-ahci" => cfg!(feature = "dev-ahci"),
+        "dev-nvme" => cfg!(feature = "dev-nvme"),
+        "dev-e1000" => cfg!(feature = "dev-e1000"),
+        "dev-tpm" => cfg!(feature = "dev-tpm"),
+        _ => false,
+    }
+}
+
+/// The list of device-model features this binary was built with, for logs/`--version`.
+pub fn compiled_features() -> Vec<&'static str> {
+    [
+        "dev-virtio-blk",
+        "dev-virtio-net",
+        "dev-virtio-gpu",
+        "dev-virtio-input",
+        "dev-virtio-balloon",
+        "dev-vga",
+        "dev-ahci",
+        "dev-nvme",
+        "dev-e1000",
+        "dev-tpm",
+    ]
+    .into_iter()
+    .filter(|f| compiled(f))
+    .collect()
+}

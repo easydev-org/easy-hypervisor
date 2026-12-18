@@ -15,6 +15,7 @@
 use crate::ged::{self, Ged};
 use crate::hpet::{self, Hpet};
 use crate::ioapic::{self, IoApic2};
+#[cfg(feature = "dev-tpm")]
 use crate::tpm_tis::TpmTis;
 
 /// A fixed guest-physical MMIO device addressed by ABSOLUTE guest address.
@@ -52,6 +53,7 @@ impl MmioDevice for Ged {
     }
 }
 
+#[cfg(feature = "dev-tpm")]
 impl MmioDevice for TpmTis {
     fn dev_read(&mut self, addr: u64, data: &mut [u8]) {
         self.read(addr.wrapping_sub(crate::TPM_TIS_ADDR), data);
@@ -67,5 +69,15 @@ fn _owns_symbols(a: u64) -> bool {
     hpet::Hpet::owns(a)
         || ioapic::IoApic2::owns(a)
         || ged::Ged::owns(a)
-        || (crate::TPM_TIS_ADDR..crate::TPM_TIS_ADDR + crate::TPM_TIS_LEN).contains(&a)
+        || {
+            #[cfg(feature = "dev-tpm")]
+            {
+                (crate::TPM_TIS_ADDR..crate::TPM_TIS_ADDR + crate::TPM_TIS_LEN).contains(&a)
+            }
+            #[cfg(not(feature = "dev-tpm"))]
+            {
+                let _ = a;
+                false
+            }
+        }
 }

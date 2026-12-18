@@ -28,6 +28,7 @@ pub mod hv;
 pub mod hv_easyos;
 pub mod hv_kvm;
 pub mod vp;
+#[cfg(feature = "dev-ahci")]
 pub mod ahci;
 pub mod cmos;
 pub mod dma;
@@ -38,6 +39,7 @@ pub mod hpet;
 pub mod i8042;
 pub mod ioapic;
 pub mod mptable;
+#[cfg(feature = "dev-nvme")]
 pub mod nvme;
 pub mod pci;
 pub mod pit_pic;
@@ -49,10 +51,15 @@ pub mod cpuio;
 pub mod exec;
 pub mod vnc;
 pub mod smbios;
+#[cfg(feature = "dev-virtio-blk")]
 pub mod virtio_pci_blk;
+#[cfg(feature = "dev-virtio-gpu")]
 pub mod virtio_pci_gpu;
+#[cfg(feature = "dev-virtio-net")]
 pub mod virtio_pci_net;
+#[cfg(feature = "dev-vga")]
 pub mod vga;
+#[cfg(feature = "dev-e1000")]
 pub mod e1000;
 /// The guest memory type used throughout the device models.
 pub type GuestMem = GuestMemoryMmap;
@@ -71,6 +78,10 @@ pub use control::{kick_bsp, request_stop, request_vm_stop, pause_vm, resume_vm, 
 pub use control::{SHUTDOWN, VM_STOP, PAUSED, HOTPLUG_REQ, WAKE_FD};
 pub(crate) use control::{BSP_TID, BSP_TIMER_VEC, BSP_ENTERED_GUEST, AP_TIDS, TSC_DEADLINE_OK, wake_bsp, sigusr1_noop};
 pub mod device_io;
+pub mod device_plan;
+pub mod device_support;
+pub mod framebuffer;
+pub mod q35_plan;
 pub mod devices;
 pub use devices::{DevCtx, Devices};
 pub mod disk;
@@ -81,18 +92,28 @@ pub mod machine_create;
 pub mod machine_pc;
 pub mod machine_run;
 pub mod metrics;
+#[cfg(feature = "boot-multiboot")]
 pub mod multiboot;
+pub mod pvh;
 pub mod net_forward;
 pub mod share;
 pub mod snapshot;
 pub mod tap;
+#[cfg(feature = "dev-tpm")]
 pub mod tpm_tis;
 pub mod uart8250;
+#[cfg(feature = "dev-virtio-balloon")]
 pub mod virtio_balloon;
+#[cfg(feature = "dev-virtio-blk")]
 pub mod virtio_blk;
+#[cfg(feature = "dev-virtio-blk")]
 pub mod virtio_blk_worker;
+#[cfg(feature = "dev-virtio-gpu")]
 pub mod virtio_gpu;
+pub mod input;
+#[cfg(feature = "dev-virtio-input")]
 pub mod virtio_input;
+#[cfg(feature = "dev-virtio-net")]
 pub mod virtio_net;
 pub mod virtio_ring;// ring + desc walker
 pub mod virtio_mmio;
@@ -107,8 +128,11 @@ use kvm_ioctls::{Kvm, VcpuExit};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 use easy_hypervisor_config::{MachineConfig, MachineKind};
+#[cfg(feature = "dev-virtio-blk")]
 use virtio_blk::VirtioBlkMmio;
+#[cfg(feature = "dev-virtio-gpu")]
 use virtio_gpu::VirtioGpuMmio;
+#[cfg(feature = "dev-virtio-net")]
 use virtio_net::VirtioNetMmio;
 
 // Linux boot protocol memory layout (the addresses Cloud Hypervisor and Firecracker use).
@@ -283,9 +307,13 @@ fn format_mac(m: &[u8; 6]) -> String {
 /// or the PVH x86/HVM direct boot ABI (32-bit protected mode, %ebx=hvm_start_info).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KernelFormat {
+    /// Linux bzImage (64-bit boot protocol). Produced only by a `boot-bzimage` build.
     BzImage,
+    /// ELF with a Xen PVH note: 32-bit protected mode, %ebx = hvm_start_info. Always available; it is
+    /// the baseline boot path (qemu `-M microvm` equivalent).
     Pvh,
     /// Multiboot v1 (Unikraft etc.): 32-bit protected mode, %eax=0x2BADB002, %ebx=&multiboot_info.
+    /// Produced only by a `boot-multiboot` build.
     Multiboot,
     /// UEFI: the vCPU is entered at the x86 reset vector and runs OVMF (the `pc` machine). No kernel
     /// is loaded by easy-hypervisor - the firmware finds and boots the disk.
@@ -596,7 +624,7 @@ impl MicroVm {
     /// Shared VNC input queue (delegates to the device set).
     pub fn input_queue(
         &self,
-    ) -> std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>
+    ) -> std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<input::InputEvent>>>
     {
         self.devices
             .lock()
@@ -604,7 +632,7 @@ impl MicroVm {
             .input_queue()
     }
     /// Shared display framebuffer (delegates to the device set).
-    pub fn display_fb(&self) -> Option<virtio_gpu::SharedFb> {
+    pub fn display_fb(&self) -> Option<framebuffer::SharedFb> {
         self.devices
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -741,6 +769,7 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
 /// which has no in-kernel PIT — so without it the TSC-deadline timer is armed against the wrong
 /// frequency and the idle vCPU never wakes.
 
+#[cfg(feature = "boot-bzimage")]
 fn add_e820(
     params: &mut linux_loader::loader::bootparam::boot_params,
     addr: u64,
@@ -804,6 +833,7 @@ mod tests {
         assert_eq!((e >> 40) & 0xff, 0x9b); // access
     }
 
+    #[cfg(feature = "boot-bzimage")]
     #[test]
     fn e820_fills_entries() {
         let mut p = linux_loader::loader::bootparam::boot_params::default();

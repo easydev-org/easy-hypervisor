@@ -1046,7 +1046,7 @@ impl<M: GuestMem> PciDevice<M> for Dummy {        fn mmio_write(&mut self, _b: u
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dev-virtio-blk"))]
 mod cap_tests {
     use super::*;
     type M = vm_memory::GuestMemoryMmap;
@@ -1140,7 +1140,7 @@ mod read_width_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dev-virtio-gpu"))]
 mod gpucap_test {
     use super::*;
     type M = vm_memory::GuestMemoryMmap;
@@ -1162,7 +1162,7 @@ mod gpucap_test {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "dev-nvme"))]
 mod nvme_class_test {
     use super::*;
     type M = vm_memory::GuestMemoryMmap;

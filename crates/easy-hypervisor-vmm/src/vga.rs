@@ -131,7 +131,7 @@ impl Drop for AlignedLfb {
 }
 
 pub struct Vga {
-    fb: crate::virtio_gpu::SharedFb,
+    fb: crate::framebuffer::SharedFb,
     /// Bochs dispi register file (index + data latches).
     dispi_index: u16,
     dispi: [u16; 0x10],
@@ -193,12 +193,9 @@ impl Vga {
         dispi[DISPI_VIRT_WIDTH as usize] = w as u16;
         dispi[DISPI_VIRT_HEIGHT as usize] = h as u16;
         dispi[DISPI_VIDEO_MEMORY_64K as usize] = (LFB_SIZE / (64 * 1024)) as u16; // 8 MiB -> 128
-        let vga = Vga {            fb: std::sync::Arc::new(std::sync::Mutex::new(crate::virtio_gpu::Framebuffer {
-                pixels: vec![0u8; (w as usize) * (h as usize) * 4],
-                width: w,
-                height: h,
-                generation: 0,
-            })),
+        let vga = Vga {            fb: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::framebuffer::Framebuffer::blank(w, h),
+            )),
             dispi_index: 0,
             dispi,
             lfb: std::sync::Arc::new(std::sync::Mutex::new(AlignedLfb::new(LFB_SIZE))),
@@ -398,7 +395,7 @@ impl Vga {
         }
     }
 
-    pub fn fb(&self) -> crate::virtio_gpu::SharedFb {
+    pub fn fb(&self) -> crate::framebuffer::SharedFb {
         self.fb.clone()
     }
 

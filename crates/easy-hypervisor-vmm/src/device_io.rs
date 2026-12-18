@@ -33,6 +33,7 @@ impl Devices {
                 // TRAP: catch every 0x70/0x71 OUT before any routing.
                 
                 // = Bochs VBE dispi ports (0x1CE index / 0x1CF data), for the VGA console =========
+                #[cfg(feature = "dev-vga")]
                 if addr == crate::vga::VGA_DISPI_INDEX || addr == crate::vga::VGA_DISPI_DATA {
                     let is_index = addr == crate::vga::VGA_DISPI_INDEX;
                     if std::env::var_os("EHYP_TRACE_VGA").is_some() {
@@ -416,6 +417,7 @@ impl Devices {
                     None => {}
                 }
                 // Bochs VBE dispi read (index 0x1CE / data 0x1CF).
+                #[cfg(feature = "dev-vga")]
                 if addr == crate::vga::VGA_DISPI_INDEX || addr == crate::vga::VGA_DISPI_DATA {
                     let is_index = addr == crate::vga::VGA_DISPI_INDEX;
                     let mut v = 0u16;
@@ -770,9 +772,12 @@ impl Devices {
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::Tpm) => {
+                        #[cfg(feature = "dev-tpm")]
                         if let Some(t) = self.tpm.as_mut() {
                             t.dev_read(addr, data);
                         }
+                        #[cfg(not(feature = "dev-tpm"))]
+                        let _ = (addr, data);
                         return ExitAction::Continue;
                     }
                     None => {}
@@ -872,9 +877,12 @@ impl Devices {
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::Tpm) => {
+                        #[cfg(feature = "dev-tpm")]
                         if let Some(t) = self.tpm.as_mut() {
                             t.dev_write(addr, data);
                         }
+                        #[cfg(not(feature = "dev-tpm"))]
+                        let _ = (addr, data);
                         return ExitAction::Continue;
                     }
                     None => {}
