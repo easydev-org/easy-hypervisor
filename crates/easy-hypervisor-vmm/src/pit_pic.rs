@@ -49,6 +49,11 @@ struct PitChan {
     reload: u16, // programmed divisor (0 means 65536)
     count: u64,  // remaining ticks (in PIT input cycles)
     mode: PitMode,
+    /// True once the guest has written a count to this channel. qemu's i8254 only raises OUT/IRQ0
+    /// after a channel is loaded; an unprogrammed channel is silent. Without this, a split-mode
+    /// guest that has not yet set up an IDT (PVH 32-bit entry, SeaBIOS) gets spurious vector-0
+    /// MSIs from a default-mode counter.
+    programmed: bool,
     /// Latch state for a 2-byte read: 0 = expect low, 1 = low latched, 2 = none pending.
     read_state: u8,
     read_low: u8,
@@ -67,6 +72,7 @@ impl Default for PitChan {
             reload: 0,
             count: 0,
             mode: PitMode::Square,
+            programmed: false,
             read_state: 0,
             read_low: 0,
             read_high: 0,
@@ -103,6 +109,9 @@ pub struct PitPic {
 struct Pic8259 {
     // Init (ICW1..ICW4)
     init_step: u8, // 0 idle; 1 need ICW2; 2 need ICW3; 3 need ICW4
+    /// True once the guest completed the ICW1..ICW4 initialization sequence. A PIC that was never
+    /// initialized must not deliver interrupts (its vector base would be 0 -> invalid vector).
+    initialized: bool,
     base: u8,      // vector base (ICW2)
     /// OCW4 flag: when init_step waits for ICW4.
     elcr_icw4: u8,
@@ -127,6 +136,44 @@ impl PitPic {
             eoi_needs_slave: false,
             last_vector: None,
         }
+    }
+
+    /// True once the guest has programmed PIT channel 0 with a divisor. The split-mode host
+    /// timer thread only kicks the vCPU when this is true (an unprogrammed PIT produces no IRQ0,
+    /// so waking the guest 1000x/s just to find nothing to deliver only starves it).
+    pub fn ch0_programmed(&self) -> bool {
+        self.chan[0].programmed
+    }
+
+    /// Nanoseconds until the next channel-0 output edge (0 when it is due now), or None when
+    /// channel 0 is not programmed. The split-mode host timer thread sleeps for exactly this long
+    /// instead of waking at a fixed period: a guest that programmed 18.2 Hz (SeaBIOS) or 1 kHz
+    /// (Linux/FreeBSD) is woken at ITS rate, matching qemu's i8254 timerfd, and a guest that has not
+    /// programmed the PIT at all is never interrupted.
+    pub fn next_tick_ns(&self) -> Option<u64> {
+        let c = &self.chan[0];
+        if !c.programmed {
+            return None;
+        }
+        // `count` is in PIT input cycles (1_193_182 Hz). One-shot/count mode fires once; once it
+        // has fired there is no further tick until the guest reprograms the channel.
+        let period = if c.reload == 0 { 65536u64 } else { c.reload as u64 };
+        let cycles = match c.mode {
+            PitMode::OneShot | PitMode::Count => {
+                if c.fired || c.count == 0 {
+                    return None;
+                }
+                c.count
+            }
+            PitMode::Rate | PitMode::Square => {
+                if c.count == 0 {
+                    period
+                } else {
+                    c.count
+                }
+            }
+        };
+        Some(cycles.saturating_mul(1_000_000_000) / PIT_HZ)
     }
 
     /// Does this device own `port`?
@@ -164,6 +211,10 @@ impl PitPic {
         for ch in 0..3 {
             let c = &mut self.chan[ch];
             let period = if c.reload == 0 { 65536u64 } else { c.reload as u64 };
+            if !c.programmed {
+                // Unprogrammed channel: silent, like qemu's i8254 after reset.
+                continue;
+            }
             if (c.mode == PitMode::Rate || c.mode == PitMode::Square) && c.count == 0 {
                 c.count = period;
             }
@@ -239,6 +290,10 @@ impl PitPic {
 
     /// Next vector to inject, if any. Claims the IRQ in-service so a repeat won't fire until EOI.
     pub fn pending_vector(&mut self) -> Option<u8> {
+        // A never-initialized PIC has no valid vector base; do not deliver anything from it.
+        if !self.pic[0].initialized {
+            return None;
+        }
         // Master first (higher priority).
         if let Some(irq) = Self::highest_irq(&self.pic[0]) {
             self.pic[0].isr |= 1 << irq;
@@ -316,6 +371,7 @@ impl PitPic {
                     c.reload = v;
                     c.count = if v == 0 { 65536 } else { v as u64 };
                     c.fired = false;
+                    c.programmed = true;
                     c.write_state = 0;
                 }
             }
@@ -381,6 +437,7 @@ impl PitPic {
                     if val & 0x10 != 0 {
                         // ICW1: begin init.
                         p.init_step = 1;
+                        p.initialized = false;
                         p.read_isr = false;
                         p.irr = 0;
                         p.isr = 0;
@@ -403,10 +460,16 @@ impl PitPic {
                         }
                         2 => {
                             p.cascade_mask = val;
-                            p.init_step = if p.elcr_icw4 != 0 { 3 } else { 0 };
+                            if p.elcr_icw4 != 0 {
+                                p.init_step = 3;
+                            } else {
+                                p.init_step = 0;
+                                p.initialized = true;
+                            }
                         }
                         3 => {
                             p.init_step = 0;
+                            p.initialized = true;
                         }
                         _ => {
                             p.imr = val;
@@ -513,6 +576,38 @@ mod tests {
         assert_eq!(got, Some(0x20), "IRQ0 -> master vector 0x20");
         d.eoi(true);
         assert!(d.pending_vector().is_none() || d.pending_vector().is_some()); // no panic
+    }
+
+    #[test]
+    fn unprogrammed_pit_is_silent_and_next_tick_tracks_divisor() {
+        let mut d = PitPic::new();
+        // PIC initialized, unmasked, but channel 0 never loaded: no IRQ0, no scheduled tick.
+        d.write(PIC1_CMD, 0x11);
+        d.write(PIC1_DATA, 0x20);
+        d.write(PIC1_DATA, 0x04);
+        d.write(PIC1_DATA, 0x01);
+        d.write(PIC1_DATA, 0x00);
+        for _ in 0..5 {
+            d.advance(1_000_000);
+        }
+        assert!(d.pending_vector().is_none(), "unprogrammed PIT must not raise IRQ0");
+        assert!(!d.ch0_programmed());
+        assert_eq!(d.next_tick_ns(), None);
+
+        // Program 18.2 Hz (divisor 65536 -> 54.9 ms): the next tick is ~54.9 ms away.
+        d.write(PIT_CMD, 0x34);
+        d.write(PIT_CH0, 0x00);
+        d.write(PIT_CH0, 0x00);
+        assert!(d.ch0_programmed());
+        let ns = d.next_tick_ns().unwrap();
+        assert!((54_000_000..=56_000_000).contains(&ns), "18.2 Hz period, got {ns} ns");
+        // A never-initialized PIC must not deliver even if the PIT fires.
+        let mut fresh = PitPic::new();
+        fresh.write(PIT_CMD, 0x34);
+        fresh.write(PIT_CH0, 0x00);
+        fresh.write(PIT_CH0, 0x00);
+        fresh.advance(1_000_000_000);
+        assert!(fresh.pending_vector().is_none(), "uninitialized PIC must not deliver");
     }
 
     #[test]

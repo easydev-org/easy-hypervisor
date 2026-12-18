@@ -306,7 +306,7 @@ impl MicroVm {
             } else if layout.virtio_blk {
                 #[cfg(feature = "dev-virtio-blk")]
                 {
-                    let p = layout.plan.require("virtio-blk")?;
+                    let p = layout.plan.require(if layout.blk_legacy { "virtio-blk-legacy" } else { "virtio-blk" })?;
                     br.add(
                         p.bus,
                         p.dev,
@@ -1131,7 +1131,7 @@ impl MicroVm {
                 .map_err(|e| VmmError::Load(format!("open disk (virtio) {}: {e}", d.path)))?;
             #[cfg(feature = "dev-virtio-blk")]
             {
-                let bp = layout.plan.require("virtio-blk")?;
+                let bp = layout.plan.require(if layout.blk_legacy { "virtio-blk-legacy" } else { "virtio-blk" })?;
                 br.add(
                     bp.bus,
                     bp.dev,

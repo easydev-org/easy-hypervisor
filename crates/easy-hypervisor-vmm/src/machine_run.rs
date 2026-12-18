@@ -1094,11 +1094,32 @@ impl MicroVm {
                 if us == 0 && split_mode {
                     us = 1000; // 1 kHz default kick in split mode (userspace PIT needs host-time advance)
                 }
+                let devs_pit = self.devices.clone();
                 if us > 0 {
                     std::thread::spawn(move || {
                         const KVM_SIGNAL_MSI: libc::c_ulong = 0x4020_aea5; // _IOW(0xAE, 0xa5, struct kvm_msi[32])
                         loop {
-                            std::thread::sleep(std::time::Duration::from_micros(us));
+                            // Sleep until the guest-programmed PIT next fires (qemu's i8254 timerfd
+                            // model), not on a fixed 1 ms grid. An unprogrammed PIT raises no IRQ0,
+                            // and a guest that programmed 18.2 Hz (SeaBIOS) or 1 kHz (Linux/FreeBSD)
+                            // should be woken at ITS rate: waking an idle/pre-IDT guest every 1 ms
+                            // (SIGUSR1 -> KVM_RUN EINTR -> full device/IRQ pass) starved the FreeBSD
+                            // PVH entry at 0x93b013 (MEASURED: booted only at >=20 ms fixed period).
+                            let wait_us = {
+                                let d = devs_pit.lock().unwrap_or_else(|e| e.into_inner());
+                                match d.pit_pic.next_tick_ns() {
+                                    Some(ns) => (ns / 1000).max(100),
+                                    None => 10_000, // unprogrammed: poll cheaply, do not kick
+                                }
+                            };
+                            std::thread::sleep(std::time::Duration::from_micros(wait_us.min(100_000).max(100)));
+                            let pit_armed = {
+                                let d = devs_pit.lock().unwrap_or_else(|e| e.into_inner());
+                                d.pit_pic.ch0_programmed()
+                            };
+                            if !pit_armed {
+                                continue;
+                            }
                             // Kick the BSP out of KVM_RUN so the run loop iterates and PUBLISHES the
                             // guest's current LVT vector (BSP_TIMER_VEC). Without an iteration the loop
                             // is parked and we never learn the vector. This kick is the equivalent of
