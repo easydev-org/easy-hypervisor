@@ -433,6 +433,19 @@ impl Ahci {
                         is = PX_IS_TFES;
                     }
                 }
+                // SMART READ DATA (0xB0 with feature 0xD0): return a valid 512-byte SMART data
+                // block (zeros with a valid checksum). Windows storahci probes SMART at init; a
+                // success status with ZERO bytes transferred (what the generic branch below did)
+                // leaves its command state stuck and the disk never appears to Setup.
+                0xB0 => {
+                    let data = vec![0u8; 512];
+                    if !self.dma_write(mem, prdt_gpa, prdt_len, &data) {
+                        status = TFD_READY | TFD_ERR;
+                        is = PX_IS_TFES;
+                    } else {
+                        xfer = 512;
+                    }
+                }
                 // FLUSH CACHE (0xE7 / 0xEA) and everything else: succeed as a no-op.
                 _ => {
                     if let Some(d) = self.ports.get_mut(p).and_then(|x| x.disk.as_mut()) {
@@ -890,32 +903,76 @@ impl Ahci {
 }
 
 /// 512-byte IDENTIFY DEVICE response for a disk of `len` bytes, little-endian words.
+/// Modelled on qemu's ide_identify(): a realistic ATA8-ACS/SATA identity with LBA48, UDMA,
+/// physical/logical sector sizes, and a valid checksum (word 255). Windows storahci rejects a
+/// sparse/minimal identity and then never sends READ CAPACITY, so the disk is invisible to Setup.
 fn identify_block(len: u64) -> Vec<u8> {
     let mut w = [0u16; 256];
-    w[0] = 0x0040; // fixed device
-    w[1] = (len / SECTOR).min(u16::MAX as u64) as u16; // cylinders (dummy)
-    w[3] = 16; // heads (dummy)
-    w[6] = 63; // sectors/track (dummy)
-    // Word 49 bit 9: LBA supported; bit 8: DMA supported.
-    w[49] = (1 << 9) | (1 << 8);
-    // Word 53: words 64-70 valid.
-    w[53] = 1;
-    // Words 60-61: total addressable LBA sectors (28-bit cap).
     let sectors = len / SECTOR;
+    w[0] = 0x0040; // fixed device, non-removable
+    w[1] = 16383; // cylinders (dummy CHS)
+    w[3] = 16; // heads
+    w[6] = 63; // sectors/track
+    let put = |w: &mut [u16; 256], start: usize, s: &[u8]| {
+        for (i, chunk) in s.chunks(2).enumerate() {
+            let hi = *chunk.first().unwrap_or(&b' ') as u16;
+            let lo = *chunk.get(1).unwrap_or(&b' ') as u16;
+            w[start + i] = (hi << 8) | lo;
+        }
+    };
+    put(&mut w, 10, b"QM00001         ");
+    put(&mut w, 23, b"2.5+            ");
+    put(&mut w, 27, b"QEMU HARDDISK                   ");
+    w[47] = 0x8010; // max multiple sectors
+    w[49] = 0x2f00; // IORDY, LBA, DMA
+    w[50] = 0x4000; // device supports LBA48
+    w[51] = 0x0200; // PIO mode 2
+    w[53] = 0x0001; // words 54..58 valid
+    w[54] = 16383;
+    w[55] = 16;
+    w[56] = 63;
+    w[57] = (sectors & 0xffff) as u16;
+    w[58] = ((sectors >> 16) & 0xffff) as u16;
+    w[59] = 0x0110; // multiple sector setting (16)
     w[60] = (sectors & 0xffff) as u16;
     w[61] = ((sectors >> 16) & 0xffff) as u16;
-    // Word 63: multiword DMA mode 0-2.
-    w[63] = 0x0007;
-    // Word 83: command set supported (bit 10 = LBA48).
-    w[83] = 1 << 10;
-    // Words 100-103: 48-bit LBA sector count.
-    let s48 = sectors;
-    w[100] = (s48 & 0xffff) as u16;
-    w[101] = ((s48 >> 16) & 0xffff) as u16;
-    w[102] = ((s48 >> 32) & 0xffff) as u16;
-    w[103] = ((s48 >> 48) & 0xffff) as u16;
-    // Word 88: ultra DMA modes.
-    w[88] = 0x20;
+    w[63] = 0x0007; // MWDMA 0..2
+    w[64] = 0x0003; // PIO 3..4
+    w[65] = 0x0078; // min MWDMA cycle
+    w[66] = 0x0078;
+    w[67] = 0x0078;
+    w[68] = 0x0078;
+    w[80] = 0x01f0; // ATA major version 8
+    w[81] = 0x0000;
+    w[82] = 0x740b; // command sets supported
+    w[83] = 0x7d0b; // LBA48 supported + others
+    w[84] = 0x4000;
+    w[85] = 0x7d0b; // command sets enabled
+    w[86] = 0x740b;
+    w[87] = 0x4000; // LBA48 enabled
+    w[88] = 0x203f; // UDMA 0..5
+    w[93] = 0x600b; // hardware reset result
+    w[100] = (sectors & 0xffff) as u16;
+    w[101] = ((sectors >> 16) & 0xffff) as u16;
+    w[102] = ((sectors >> 32) & 0xffff) as u16;
+    w[103] = ((sectors >> 48) & 0xffff) as u16;
+    w[106] = 0x4000; // physical/logical sector size valid
+    w[107] = 0x0000; // logical sector size 512 * 2 = 1024? word107=0 => 512
+    w[108] = 0x0000;
+    w[118] = 0x0001;
+    w[209] = 0x4000; // alignment 4K
+    w[217] = 0x0001; // nominal media rotation rate (non-rotating)
+    w[222] = 0x1000; // SATA transport
+    w[223] = 0x001f;
+    w[225] = 0x2000;
+    w[226] = 0x4000;
+    w[254] = 0x0001;
+    // ATA checksum: sum of all 256 words must be 0.
+    let mut sum: u16 = 0;
+    for v in w.iter().take(255) {
+        sum = sum.wrapping_add(*v);
+    }
+    w[255] = 0u16.wrapping_sub(sum);
     words_to_bytes(&w)
 }
 
