@@ -141,6 +141,10 @@ pub struct VirtioPciBlk {
     legacy_irq: bool,
     /// Whether the level INTx line is currently asserted (emit a deassert edge on ack).
     legacy_irq_asserted: bool,
+    /// Last time the INTx line was re-asserted (level re-assert throttle, like AHCI).
+    legacy_irq_last: Option<std::time::Instant>,
+    /// Interrupt fallback policy (`[irq]`): INTx is exposed/driven only when allow_intx is set.
+    irq: crate::pci::IrqPolicy,
 }
 
 /// Legacy virtio-0.9.5 I/O-port BAR size (register window + device config from 0x14).
@@ -202,6 +206,8 @@ impl VirtioPciBlk {
             gsi,
             legacy_irq: false,
             legacy_irq_asserted: false,
+            legacy_irq_last: None,
+            irq: crate::pci::IrqPolicy::default(),
         })
     }
 
@@ -237,6 +243,13 @@ impl VirtioPciBlk {
 }
 
 impl PciDeviceInfo for VirtioPciBlk {
+    fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
+        self.irq = policy;
+        if !self.irq.allow_intx {
+            self.legacy_irq = false;
+            self.legacy_irq_asserted = false;
+        }
+    }
     fn vendor_id(&self) -> u16 {
         0x1AF4
     } // Red Hat / virtio
@@ -312,7 +325,19 @@ impl PciDeviceInfo for VirtioPciBlk {
                 let cfg = self.device_config_bytes();
                 pc::serve_bytes(&cfg, i as usize, data);
             }
-            // NOTIFY reads as zero; ISR is unused under MSI-X (virtio 1.2 4.1.5.1.2); anything else 0.
+            pc::Window::Isr(_) => {
+                if !data.is_empty() {
+                    if self.msix_enable {
+                        data[0] = 0; // MSI-X in use: ISR unused (virtio 1.2 4.1.5.1.2)
+                    } else {
+                        // INTx fallback: reading ISR acknowledges and deasserts the line.
+                        data[0] = self.legacy_isr;
+                        self.legacy_isr = 0;
+                        self.legacy_irq = false;
+                    }
+                }
+            }
+            // NOTIFY reads as zero; anything else 0.
             _ => {
                 for b in data.iter_mut() {
                     *b = 0;
@@ -338,29 +363,49 @@ impl PciDeviceInfo for VirtioPciBlk {
     }
 
     fn gsi(&self) -> Option<u32> {
-        // Legacy and transitional both keep an INTx line available (a legacy guest that doesn't use
-        // MSI-X drives it); modern-only devices are MSI-X only.
-        if self.legacy_mode || self.is_transitional() {
+        // INTx is exposed only when the `[irq]` policy explicitly enables the INTx fallback.
+        if !self.irq.allow_intx {
+            return None;
+        }
+        if self.legacy_mode || self.is_transitional() || !self.msix_enable {
             return Some(self.gsi); // INTx line, routed via ACPI _PRT (dev 2, pin INTA)
         }
-        None // MSI-X only: no legacy INTx line.
+        None
     }
     fn interrupt_pin(&self) -> u8 {
-        if self.legacy_mode || self.is_transitional() {
-            return 1; // INTA
-        }
-        0
+        if self.irq.allow_intx { 1 } else { 0 } // INTA
     }
     fn irq_actions(&mut self) -> (bool, bool) {
-        if self.legacy_mode || (self.is_transitional() && !self.msix_enable) {
-            // Level INTx with a proper assert/deassert edge (see virtio_pci_net for rationale): assert
-            // once when a completion is pending, deassert once the guest acks via the ISR read.
+        if !self.irq.allow_intx {
+            return (false, false);
+        }
+        if !self.msix_enable {
+            // MSI-X not enabled: the INTx line is the fallback (modern-only included, when the
+            // `[irq] allow_intx_fallback` policy exposed the pin). Level INTx with a proper
+            // assert/deassert edge (see virtio_pci_net for rationale): assert once when a completion
+            // is pending, deassert once the guest acks via the ISR read. Because KVM_IRQFD is an
+            // EDGE, re-assert periodically while the guest has not acknowledged (AHCI does the same):
+            // an edge raised before the guest programmed its IOAPIC route (or while the previous one
+            // is in service) is otherwise lost forever.
             if self.legacy_irq && !self.legacy_irq_asserted {
                 self.legacy_irq_asserted = true;
+                self.legacy_irq_last = Some(std::time::Instant::now());
                 return (true, false);
+            }
+            if self.legacy_irq {
+                let now = std::time::Instant::now();
+                let due = self
+                    .legacy_irq_last
+                    .map(|t| now.duration_since(t) >= std::time::Duration::from_micros(500))
+                    .unwrap_or(true);
+                if due {
+                    self.legacy_irq_last = Some(now);
+                    return (true, false);
+                }
             }
             if !self.legacy_irq && self.legacy_irq_asserted {
                 self.legacy_irq_asserted = false;
+                self.legacy_irq_last = None;
                 return (false, true);
             }
             return (false, false);
@@ -426,7 +471,14 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciBlk {
                 // Queue notify: value is the queue index (we have one queue, index 0). After
                 // servicing, raise the queue's MSI-X vector if the guest armed one.
                 self.process(mem);
-                self.raise_queue_msix();
+                if self.msix_enable {
+                    self.raise_queue_msix();
+                } else if self.irq.allow_intx {
+                    // INTx fallback (MSI-X not enabled by the guest): set ISR bit0 and assert the
+                    // level line until the guest reads the ISR.
+                    self.legacy_isr |= 1;
+                    self.legacy_irq = true;
+                }
             }
             _ => {}
         }
