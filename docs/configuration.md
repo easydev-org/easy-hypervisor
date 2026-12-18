@@ -151,6 +151,21 @@ allow_intx_fallback = false      # false (default): no INTx pin/GSI, no ACPI _PR
 [debug]
 gdb = ""                         # e.g. "127.0.0.1:1234" (needs debug-gdbstub feature)
 
+# ---- reverse-agent forwarder ----
+[agent]
+# Where the guest's slirp forwarder (guest dials 10.0.2.2:47590) delivers the connection on the
+# host. Default tcp:127.0.0.1:47590 (single-VM --agent-listen). For multiple VMs point each at its
+# own control-daemon ingress: unix:/run/ehyp/agent/<vm_id>.sock (or tcp:127.0.0.1:<port>).
+forward = "tcp:127.0.0.1:47590"
+
+# ---- multi-VM control daemon ----
+# `ehyp serve --multi --listen 127.0.0.1:8080` is a control daemon: one leader manages N isolated
+# VM children keyed by vm_id. `POST /api/command {"command":"launch","vm_id":"vm1","config":"..."}`
+# spawns a child; each child binds its OWN unix ingress socket (<base>/<vm_id>/ingress.sock) and
+# its config's [agent] forward is set to it automatically, so guests never share host port 47590.
+# `{"command":"agent","vm_id":"vm1","agent_path":"/exec",...}` routes to that VM's session;
+# `{"command":"list"}` / `{"command":"state"}` list VMs; `stop`/`restart` take vm_id.
+
 # ---- optional services ----
 [share]
 listen = "172.30.1.1:8080"
