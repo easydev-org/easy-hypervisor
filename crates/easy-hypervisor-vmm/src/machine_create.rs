@@ -113,6 +113,7 @@ impl MicroVm {
                 Some(acpi::Ecam {
                     base: PCI_ECAM_ADDR,
                     bus_end: 0,
+                    ram_top: mem_size,
                 })
             } else {
                 None

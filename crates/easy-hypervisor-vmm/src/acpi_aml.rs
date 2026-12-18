@@ -11,6 +11,13 @@ use crate::acpi::*;
 /// Linux's ACPI PCI root driver instantiates the root bus from this device; without it the kernel
 /// prints "PCI: System does not support PCI" and never enumerates even with a valid MCFG.
 pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)], eisa_hid: bool) -> Vec<u8> {
+    // The PCI MMIO window MUST start at the RAM ceiling: OVMF's resource allocator places device BARs
+    // immediately above guest RAM. A fixed 0xC0000000 window (the old 3 GiB assumption) made
+    // OpenBSD's strict acpipci0 reject BARs at 0x80000000 with `mem address conflict` and stall the
+    // boot when memory_mib <= 2048 (measured: the new easy-vm-filemod OpenBSD image under ehyp at
+    // 2048 MiB stalls at softraid0, while qemu at the same 2048 MiB boots to login).
+    let ram_top: u64 = ecam.ram_top;
+    let win_min: u32 = ram_top.min(0xC000_0000).max(0x8000_0000) as u32;
     // _CRS: BusNumber(0,0), WordBusNumber resource (large item 0x88), Memory32Fixed windows for MMIO,
     // and an I/O port range. A minimal but valid set that Linux accepts:
     //   QWordMemory? use Memory32Fixed for the 32-bit PCI MMIO window (0xC0000000, 256MiB) and the
@@ -52,7 +59,6 @@ pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)], eisa_
         // down inside RAM, and a guest (macOS) that picks a BAR in 0xC0008000 lands in a hole we neither
         // EPT-map nor service -> EPT_MISCONFIG storm. Start the window at the RAM ceiling. Env-overridable
         // for A/B (EASY_HYPERVISOR_PCI_WIN_LOW=0x80000000 restores the old value).
-        let win_min: u32 = 0xC000_0000;
         let win_max: u32 = 0xFEBF_FFFF;
         let win_len: u32 = win_max - win_min + 1;
         res.push(0x87);

@@ -62,6 +62,8 @@ pub struct VirtioPciNet {
     legacy_irq_asserted: bool,
     /// Legacy ISR status byte.
     legacy_isr: u8,
+    /// Last time the level INTx line was asserted (re-assert throttle, like virtio-blk/AHCI).
+    legacy_irq_last: Option<std::time::Instant>,
     /// Legacy Device Features read toggle (0 => low 32, 1 => high 32).
     legacy_devfeat_read: u8,
     /// Legacy Guest Features write toggle.
@@ -97,6 +99,7 @@ impl VirtioPciNet {
             legacy_irq: false,
             legacy_irq_asserted: false,
             legacy_isr: 0,
+            legacy_irq_last: None,
             legacy_devfeat_read: 0,
             legacy_guestfeat_write: 0,
             legacy_guest_features: 0,
@@ -473,11 +476,13 @@ impl PciDeviceInfo for VirtioPciNet {
                         data[0] = 0;
                     } else {
                         // Reading ISR acks and deasserts the level INTx (see virtio_pci_gpu for the storm).
-                        let v = self.core.tp.interrupt_status;
+                        let v = (self.core.tp.interrupt_status as u8) | self.legacy_isr;
                         self.core.tp.interrupt_status = 0;
                         self.core.irq_pending = false;
                         self.core.deassert = true;
-                        data[0] = v as u8;
+                        self.legacy_isr = 0;
+                        self.legacy_irq = false;
+                        data[0] = v;
                     }
                     for b in data.iter_mut().skip(1) {
                         *b = 0;
@@ -548,31 +553,37 @@ impl PciDeviceInfo for VirtioPciNet {
         if !self.irq.allow_intx {
             return (false, false);
         }
-        // In the transitional shape a guest that took the LEGACY I/O BAR (e.g. FreeBSD's vtnet when it
-        // sees revision 0) expects level INTx from the legacy ISR path, exactly like pure legacy mode.
-        if self.legacy_mode || (self.is_transitional() && !self.msix_enable) {
-            // Level INTx with a proper assert/deassert edge: assert once when a completion is pending,
-            // then deassert once the guest acks (reads ISR -> legacy_irq cleared). Without the deassert
-            // edge the level line stays high and livelocks the guest's interrupt handler.
+        // MSI-X not enabled: the INTx line is the completion path for the legacy/transitional shape
+        // (e.g. FreeBSD's vtnet taking the I/O BAR) AND the modern windows (a modern driver that
+        // falls back to INTx; FileOS Linux's virtio-net did exactly this on qemu, and the Rust
+        // agent's MAC/promisc control commands only complete once this line interrupts it).
+        if !self.msix_enable {
+            // Level INTx with an assert/deassert edge: assert once when a completion is pending,
+            // re-assert periodically (KVM_IRQFD is edge), and deassert once the guest reads ISR.
             if self.legacy_irq && !self.legacy_irq_asserted {
                 self.legacy_irq_asserted = true;
+                self.legacy_irq_last = Some(std::time::Instant::now());
                 return (true, false);
+            }
+            if self.legacy_irq {
+                let now = std::time::Instant::now();
+                let due = self
+                    .legacy_irq_last
+                    .map(|t| now.duration_since(t) >= std::time::Duration::from_micros(500))
+                    .unwrap_or(true);
+                if due {
+                    self.legacy_irq_last = Some(now);
+                    return (true, false);
+                }
             }
             if !self.legacy_irq && self.legacy_irq_asserted {
                 self.legacy_irq_asserted = false;
+                self.legacy_irq_last = None;
                 return (false, true);
             }
             return (false, false);
         }
-        if self.msix_enable {
-            return (false, false); // MSI-X in use; INTx line stays quiet.
-        }
-        let assert = self.core.irq_pending && !self.core.deassert;
-        let deassert = std::mem::take(&mut self.core.deassert);
-        if deassert {
-            self.core.irq_pending = false;
-        }
-        (assert, deassert)
+        (false, false)
     }
 
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
@@ -592,11 +603,13 @@ impl PciDeviceInfo for VirtioPciNet {
             delivered = true;
         }
         if delivered {
-            if self.legacy_mode {
-                // Legacy INTx: a delivered RX frame must raise the used bit + assert INTA.
+            if !self.msix_enable && self.irq.allow_intx {
+                // INTx fallback: a delivered RX frame must raise the used bit + assert INTA.
+                self.core.tp.interrupt_status |= 1;
+                self.core.irq_pending = true;
                 self.legacy_isr |= 1;
                 self.legacy_irq = true;
-            } else {
+            } else if self.msix_enable {
                 // Asynchronous host->guest delivery (allocated without a guest TX notify): raise the
                 // receiveq completion ourselves when MSI-X is in use.
                 self.raise_queue_msix(0);
@@ -631,8 +644,18 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
                 let idx = pc::u16_at(data) as u32;
                 self.core.tp.queue_sel = idx;
                 let _ = self.core.write(0x050, &idx.to_le_bytes(), mem);
-                if idx == 1 {
-                    self.core.process_tx(mem);
+                // virtio 1.x: the value written to Queue Notify is the virtqueue index
+                // (0=receiveq, 1=transmitq, 2=controlq). Dispatch on the WRITTEN value, not on
+                // queue_sel (Linux writes the index in the notify register itself; queue_sel
+                // can be stale from the last queue_setup write). Without the controlq case the
+                // Rust-agent FileOS guests fail CTRL_MAC/CTRL_RX: Linux logs "Fail to set num of
+                // queue pairs to 1" / "Failed to disable promisc mode" and the agent never
+                // reaches 10.0.2.2:47590 (measured against qemu).
+                match idx {
+                    1 => self.core.process_tx(mem),
+                    2 => self.core.process_ctrl(mem),
+                    0 => self.core.process_rx(mem),
+                    _ => {}
                 }
                 // The loopback/slirp path answers DHCP/ARP during TX processing by enqueueing
                 // replies on the RECEIVE queue (0). Under MSI-X the guest only gets woken by the
@@ -640,8 +663,17 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
                 // queue's vector left RX completions un-interrupted and the guest rarely polled
                 // them (OpenBSD re-DISCOVERed forever, Linux/BSD merely slow). Raise BOTH queues'
                 // vectors after a notify: harmless if one didn't advance, correct when it did.
-                self.raise_queue_msix(0);
-                self.raise_queue_msix(1);
+                if self.msix_enable {
+                    self.raise_queue_msix(0);
+                    self.raise_queue_msix(1);
+                } else if self.irq.allow_intx {
+                    // INTx fallback (MSI-X off): set ISR bit0 + assert the level line until the
+                    // guest reads the ISR window and clears it.
+                    self.core.tp.interrupt_status |= 1;
+                    self.core.irq_pending = true;
+                    self.legacy_isr |= 1;
+                    self.legacy_irq = true;
+                }
             }
             _ => {}
         }

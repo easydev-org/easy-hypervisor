@@ -189,7 +189,14 @@ impl TcpForwarder {
                         loop {
                             match rs.read(&mut buf) {
                                 Ok(0) => break,
-                                Ok(n) => tg.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf[..n]),
+                                Ok(n) => {
+                                    tg.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf[..n]);
+                                    // Wake a HLT-parked vCPU so the run loop pumps this host reply onto
+                                    // the guest RX queue. Without it the bytes sit in `to_guest` until the
+                                    // guest itself transmits again (measured: the reverse-agent reply
+                                    // stalled ~27 s and the host 15 s read timeout killed the session).
+                                    crate::notify_wake();
+                                }
                                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                     std::thread::sleep(Duration::from_millis(2));
                                 }

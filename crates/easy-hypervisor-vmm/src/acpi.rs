@@ -121,6 +121,9 @@ acpi_tables::aml_as_bytes!(LocalApicNmi);
 pub struct Ecam {
     pub base: u64,
     pub bus_end: u8, // last bus in this segment (0 for a single bus)
+    /// Top of guest RAM (bytes); the PCI MMIO window in the host bridge _CRS starts here. 0 = the
+    /// legacy 3 GiB assumption (0xC0000000), used by unit tests and callers without a memory size.
+    pub ram_top: u64,
 }
 
 pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {

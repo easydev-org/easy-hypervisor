@@ -256,6 +256,7 @@ mod tests {
             Some(Ecam {
                 base: 0xB000_0000,
                 bus_end: 0,
+                ram_top: 0,
             }),
             None,
             &[],
@@ -294,6 +295,7 @@ mod loader_tests {
             Some(Ecam {
                 base: 0xE000_0000,
                 bus_end: 0,
+                ram_top: 0,
             }),
             Some(0x608),
             &[],
@@ -372,6 +374,7 @@ mod facp_check {
             Some(Ecam {
                 base: 0xE000_0000,
                 bus_end: 0,
+                ram_top: 0,
             }),
             Some(0x608),
             &[],
@@ -445,6 +448,7 @@ mod loader_dump {
             Some(Ecam {
                 base: 0xE000_0000,
                 bus_end: 0,
+                ram_top: 0,
             }),
             Some(0x608),
             &[],
@@ -555,7 +559,7 @@ mod serial_check {
     use super::*;
     #[test]
     fn serial_present_in_pc_dsdt() {
-        let ecam = Some(Ecam { base: 0xB000_0000, bus_end: 0xff });
+        let ecam = Some(Ecam { base: 0xB000_0000, bus_end: 0xff, ram_top: 0 });
         let acpi = build_with_pci(1, 24, &[], ecam, Some(0x608), &[], false, Default::default());
         // COM1 _HID is the STRING "PNP0501" (the form FreeBSD's uart driver matched to attach uart0).
         let pos = acpi.tables.windows(7).position(|w| w == b"PNP0501");
@@ -569,7 +573,7 @@ mod rtc_probe_test {
     fn pc_dsdt_has_pnp0b00() {
         // build the pc-machine ACPI (ecam present, no mmio devs, empty PRT) and confirm the DSDT
         // carries the PNP0B00 RTC node we added under LPCB.
-        let ecam = super::Ecam { base: 0xE000_0000, bus_end: 0 };
+        let ecam = super::Ecam { base: 0xE000_0000, bus_end: 0, ram_top: 0 };
         let a = super::build_with_pci(1, 0, &[], Some(ecam), Some(0x608), &[], false, Default::default());
         let hay = &a.tables;
         // RTC _HID is EISAID("PNP0B00") as a DWORD: DWordPrefix 0x0c + 0x41d00b00 LE (qemu form).
@@ -588,7 +592,7 @@ mod pc_dump {
         let pci_irqs: [(u8, u8, u32); 5] = [(2,0,24),(3,0,25),(4,0,26),(5,0,27),(6,0,28)];
         let a = build_with_pci(
             1, 24, &[],
-            Some(Ecam { base: 0xB000_0000, bus_end: 0xff }),
+            Some(Ecam { base: 0xB000_0000, bus_end: 0xff, ram_top: 0 }),
             Some(0x608), &pci_irqs, false, Default::default(),
         );
         let t = &a.tables;

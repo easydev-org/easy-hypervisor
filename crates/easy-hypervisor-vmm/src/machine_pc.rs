@@ -555,6 +555,7 @@ impl MicroVm {
             Some(acpi::Ecam {
                 base: pc_ecam_addr,
                 bus_end: 0xff,
+                ram_top: mem_size,
             }),
             Some(0x608),
             &pci_irqs[..],
@@ -643,6 +644,7 @@ impl MicroVm {
                 Some(acpi::Ecam {
                     base: pc_ecam_addr,
                     bus_end: 0xff,
+                    ram_top: mem_size,
                 }),
                 Some(0x608),
                 &pci_irqs[..],
@@ -1285,6 +1287,7 @@ impl MicroVm {
             Some(acpi::Ecam {
                 base: PC_ECAM_ADDR,
                 bus_end: 0xff,
+                ram_top: mem_size,
             }),
             Some(0x608),
             &pci_irqs[..],
