@@ -104,6 +104,17 @@ struct Port {
     /// programmed (AROS waits for that) but MUST clear once commands complete, or Windows'
     /// storahci polls PxCMD forever waiting for CR=0 and never sees the disk.
     cmd_seen: bool,
+    /// True after SET FEATURES 0x10 (SMART ENABLE). qemu's cmd_smart refuses READ DATA/THRESH/LOG
+    /// until SMART is enabled, so Windows' storahci enables SMART first and expects it to work.
+    smart_enabled: bool,
+    /// PxTFD shadow: (error << 8) | status, updated on every completion like qemu's
+    /// ahci_write_fis_d2h / ahci_write_fis_pio. Reset value for a present disk is 0x130
+    /// (qemu reset_port sets status = SEEK|WRERR = 0x30 and error = 1, then sends init D2H FIS).
+    tfd: u32,
+    /// True once the initial D2H Register FIS has been written after FIS receive was enabled
+    /// (qemu AHCIDevice.init_d2h_sent). While false, enabling PxCMD.FRE sends that FIS and
+    /// raises PxIS.DHRS, which storahci waits for before probing the device.
+    init_d2h_sent: bool,
 }
 
 impl Port {
@@ -120,6 +131,11 @@ impl Port {
             irq_last: None,
             irq_asserted: false,
             cmd_seen: false,
+            // qemu's ide_init() sets smart_enabled = 1 (hw/ide/core.c); storahci's first SDH
+            // probe is SMART RETURN STATUS (0xB0/0xDA) and it treats an ABORT as "no SMART disk".
+            smart_enabled: true,
+            tfd: if atapi { 0x150 } else { 0x130 },
+            init_d2h_sent: false,
         }
     }
 
@@ -136,12 +152,17 @@ impl Port {
             irq_last: None,
             irq_asserted: false,
             cmd_seen: false,
+            smart_enabled: true,
+            tfd: 0x7f,
+            init_d2h_sent: false,
         }
     }
 
     /// The signature the guest reads from PxSIG: a hard disk reports 0x101, a CD-ROM 0xEB140101.
     fn sig(&self) -> u32 {
-        if self.atapi {
+        if self.disk.is_none() {
+            0 // no device attached: PxSIG reads 0 (qemu empty port)
+        } else if self.atapi {
             SIG_ATAPI
         } else {
             SIG_ATA
@@ -200,7 +221,12 @@ impl Ahci {
         )
     }
 
-    fn build(gsi: u32, ports: Vec<Port>) -> Self {
+    fn build(gsi: u32, mut ports: Vec<Port>) -> Self {
+        // qemu ich9-ahci exposes 6 ports (CAP.NP=5, PI=0x3f) with empty ports reporting no device.
+        // Windows storahci compares PI against CAP.NP and rejected a 4-port PI=0xf HBA.
+        while ports.len() < 6 {
+            ports.push(Port::empty(false));
+        }
         Ahci {
             ghc: 0,
             gsi,
@@ -280,7 +306,18 @@ impl Ahci {
 
         // PRDT starts at ctba + 0x80 (FIXED offset per AHCI 4.2.2), 16 bytes per entry.
         let prdt_gpa = ctba + 0x80u64;
-        let prdt_len = ((hdr[2] as u16) | ((hdr[3] as u16) << 8)) as u64 + 1; // 0-based count
+        // AHCI 4.2.2: PRDTL (hdr[2..4]) is the NUMBER of PRDT entries (not 0-based). The old +1
+        // read one entry past the table; for a SMART command whose PRDT was empty the bogus entry
+        // pointed at address 0 with DBC=1 and dma_write failed, completing with PxIS.TFES.
+        let prdt_len = ((hdr[2] as u16) | ((hdr[3] as u16) << 8)) as u64;
+        if std::env::var_os("EHYP_TRACE_ATAPI").is_some() && !atapi {
+            let mut e0 = [0u8; 16];
+            let _ = mem.read_bytes(prdt_gpa, &mut e0);
+            eprintln!(
+                "ATA_HDR port={} cmd={:#04x} hdr={:02x?} prdt_len={} prdt0={:02x?}",
+                p, fis[2], &hdr[..20], prdt_len, e0
+            );
+        }
 
         let mut status = TFD_READY;
         // qemu ich9-ahci completion type (traced on Windows storahci):
@@ -290,8 +327,13 @@ impl Ahci {
         //     SET FEATURES 0xEF)
         //     -> PIO Setup FIS, PxIS = 0x3 (DHRS|PSS)
         //   ATAPI -> DHRS/PSS as before.
+        // qemu ich9-ahci (hw/ide/ahci.c): a non-NCQ command completes via ahci_cmd_done() ->
+        // ahci_write_fis_d2h(ad, true) which raises DHRS (bit 0). PSS (bit 1) is raised only when a
+        // PIO data phase went through ahci_pio_transfer(). SDBS (bit 3) is NCQ-only
+        // (ahci_write_fis_sdb). MEASURED: Windows AtaAtapiPassThru polls PxIS for DHRS after
+        // READ DMA EXT (0x25); answering SDBS (0x8) made it spin forever and never issue the read.
         let is_dma = !atapi && matches!(command, 0x25 | 0x35 | 0xC8 | 0xCA | 0x60 | 0x61);
-        let mut is = if !atapi && is_dma { PX_IS_SDBS } else { PX_IS_DHRS };
+        let mut is = PX_IS_DHRS;
         let mut xfer: u32 = 0;
         // EHYP_AHCI_PSS / qemu semantics: a successful ATAPI command completes with a PIO Setup FIS
         // (PxIS.PSS set, FIS type 0x3D at received-FIS offset 0x20). MEASURED (ReactOS): its AHCI
@@ -463,25 +505,74 @@ impl Ahci {
                 // success status with ZERO bytes transferred (what the generic branch below did)
                 // leaves its command state stuck and the disk never appears to Setup.
                 0xB0 => {
-                    // SMART: only READ DATA (feature 0xD0) has a data phase; return a 512-byte
-                    // structure with the required revision header (00 01) and a valid word checksum.
-                    // Other SMART subcommands complete with no data.
-                    if matches!(feat_low, 0xD0 | 0xD1 | 0xD8 | 0xDA) {
+                    // SMART, matching qemu's cmd_smart() (hw/ide/core.c):
+                    //   0xD8 SMART READ DATA             -> 512-byte data-in
+                    //   0xD1 SMART READ THRESH           -> 512-byte data-in
+                    //   0xD5 SMART READ LOG (sector 1/6)-> 512-byte data-in
+                    //   0xDA SMART RETURN STATUS (lcyl=0x4f, hcyl=0xc2, sector=0) -> no data
+                    //   0xD0 SMART EXECUTE OFFLINE       -> no data
+                    //   any other feature -> ABORT (status 0x51, error ABRT, PxIS DHRS)
+                    // Also requires the SMART signature lcyl=0x4f, hcyl=0xc2 and SMART enabled
+                    // (SET FEATURES 0x10 was issued; SETFEATURES 0xEF with feature 0x10 enables it).
+                    let smart_sig = lba1 == 0x4f && lba2 == 0xc2;
+                    if !smart_sig || !self.ports.get(p).map(|x| x.smart_enabled).unwrap_or(false) {
+                        status = TFD_READY | TFD_ERR;
+                        is = PX_IS_DHRS;
+                    } else {
+                        let mut data_out = false;
                         let mut data = vec![0u8; 512];
-                        data[0] = 0x00;
-                        data[1] = 0x01;
-                        let mut sum: u16 = 0;
-                        for i in (0..510).step_by(2) {
-                            sum = sum.wrapping_add(u16::from_le_bytes([data[i], data[i + 1]]));
+                        match feat_low {
+                            0xD8 | 0xD1 => {
+                                data[0] = 0x01; // revision
+                                data_out = true;
+                            }
+                            0xD5 => {
+                                if lba0 == 0x01 || lba0 == 0x06 {
+                                    data[0] = 0x01;
+                                    data_out = true;
+                                } else {
+                                    status = TFD_READY | TFD_ERR;
+                                    is = PX_IS_DHRS;
+                                }
+                            }
+                            0xDA | 0xD0 | 0xD9 | 0xD3 | 0xD4 | 0xD6 => {
+                                // RETURN STATUS / EXECUTE OFFLINE / AUTOSAVE: no data phase.
+                            }
+                            _ => {
+                                status = TFD_READY | TFD_ERR;
+                                is = PX_IS_DHRS;
+                            }
                         }
-                        let ck = 0u16.wrapping_sub(sum).to_le_bytes();
-                        data[510] = ck[0];
-                        data[511] = ck[1];
-                        if !self.dma_write(mem, prdt_gpa, prdt_len, &data) {
-                            status = TFD_READY | TFD_ERR;
-                            is = PX_IS_TFES;
-                        } else {
-                            xfer = 512;
+                        if data_out {
+                            let mut sum: u16 = 0;
+                            for i in (0..510).step_by(2) {
+                                sum = sum.wrapping_add(u16::from_le_bytes([data[i], data[i + 1]]));
+                            }
+                            let ck = 0u16.wrapping_sub(sum).to_le_bytes();
+                            data[510] = ck[0];
+                            data[511] = ck[1];
+                            let ok = if prdt_len == 0 {
+                                false
+                            } else {
+                                self.dma_write(mem, prdt_gpa, prdt_len, &data)
+                            };
+                            if !ok {
+                                status = TFD_READY | TFD_ERR;
+                                is = PX_IS_DHRS;
+                            } else {
+                                xfer = 512;
+                            }
+                        }
+                    }
+                }
+                // SET FEATURES (0xEF): track SMART enable (feature 0x10) and write cache (0x02/0x82).
+                // ACK the rest like qemu's cmd_set_features().
+                0xEF => {
+                    if let Some(port) = self.ports.get_mut(p) {
+                        match feat_low {
+                            0x10 => port.smart_enabled = true,
+                            0xD8 | 0xAA | 0x02 | 0x82 | 0x03 => {}
+                            _ => {}
                         }
                     }
                 }
@@ -495,7 +586,10 @@ impl Ahci {
             }
         }
 
-        if xfer > 0 && is & PX_IS_DHRS != 0 && is & PX_IS_PSS == 0 {
+        // PSS (PIO Setup FIS) is raised by qemu's ahci_pio_transfer() only for PIO data phases
+        // (READ SECTORS 0x24, IDENTIFY 0xEC, SMART 0xB0, ATAPI data). A DMA command (0x25/0x35)
+        // completes with DHRS alone (PxIS=0x1).
+        if xfer > 0 && !is_dma && is & PX_IS_DHRS != 0 && is & PX_IS_PSS == 0 {
             is |= PX_IS_PSS;
         }
         self.complete(p, status, is);
@@ -530,9 +624,14 @@ impl Ahci {
                 (lba0, lba1, lba2, device | 0x40, 0x01u8)
             };
             let mut rfis = [0u8; 0x60];
-            if atapi_pio_len > 0 {
+            // PIO Setup FIS (0x20) for every PIO data phase: ATAPI (0xA1/0xA0 with data) AND ATA
+            // PIO data-in commands (IDENTIFY 0xEC, READ SECTORS 0x24, SMART 0xB0). Windows storahci
+            // treats PxIS.PSS as "read the PIO Setup FIS for the transfer count"; a PSS with a zeroed
+            // FIS made it think nothing was transferred and retry the same READ SECTORS forever.
+            let pio_len = if is & PX_IS_PSS != 0 && xfer > 0 { xfer } else { atapi_pio_len };
+            if pio_len > 0 {
                 let f = &mut rfis[0x20..0x40];
-                f[0] = 0x3D; // FIS type: PIO Setup
+                f[0] = 0x5F; // FIS type: PIO Setup (AHCI 1.3: 0x5F; 0x3D was wrong and storahci ignored it)
                 f[1] = 1 << 6; // interrupt bit (I)
                 f[2] = (status & 0xff) as u8; // status
                 f[3] = if status & TFD_ERR != 0 { 0x01 } else { 0x00 }; // error
@@ -542,8 +641,18 @@ impl Ahci {
                 f[7] = r7; // select / device
                 f[12] = r12; // nsector
                 f[15] = (status & 0xff) as u8; // E_Status
-                f[16] = (atapi_pio_len & 0xff) as u8; // transfer count lo
-                f[17] = ((atapi_pio_len >> 8) & 0xff) as u8; // transfer count hi
+                f[16] = (pio_len & 0xff) as u8; // transfer count lo
+                f[17] = ((pio_len >> 8) & 0xff) as u8; // transfer count hi
+            }
+            if is & PX_IS_SDBS != 0 {
+                // Set Device Bits FIS (0x58): type 0xA1, I=1, status byte, error byte.
+                let b = &mut rfis[0x58..0x60];
+                b[0] = 0xA1;
+                b[1] = 1 << 6;
+                b[2] = (status & 0xff) as u8;
+                b[3] = if status & TFD_ERR != 0 { 0x01 } else { 0x00 };
+                b[4] = 0;
+                b[5] = 0;
             }
             let d = &mut rfis[0x40..0x60];
             d[0] = 0x34; // FIS type: D2H register
@@ -933,15 +1042,26 @@ impl Ahci {
         if let Some(port) = self.ports.get_mut(p) {
             port.is |= is;
             port.cmd &= !PX_CMD_CR; // command list is idle again after synchronous completion
+            port.tfd = (_status & 0xff) | ((_status >> 8) & 0xff) << 8;
             if std::env::var_os("EHYP_TRACE_ATAPI").is_some() {
                 eprintln!("AHCI_COMPLETE port={} status={:#x} is={:#x} cmd={:#x}", p, _status, port.is, port.cmd);
             }
         }
+        // qemu's ahci_trigger_irq() -> ahci_check_irq() only raises the line when a PENDING bit
+        // is MASKED IN by PxIE: `if (pr->irq_stat & pr->irq_mask)`. We always raise on completion;
+        // Windows' storahci sets PxIE=0 while polling PxIS by hand and relies on NO interrupt
+        // until it enables PxIE (qemu trace: PxIE is written 0x7d40004f once, late). Spurious
+        // edges while masked confuse its state machine.
+        let masked_in = self
+            .ports
+            .get(p)
+            .map(|port| (port.ie & port.is) != 0)
+            .unwrap_or(false);
         // If the guest programmed MSI, raise an MSI edge with the message it wrote into the capability;
         // the run loop drains it via take_pending_msi -> Kvm::signal_msi. This mirrors qemu's ich9-ahci,
         // which Haiku drives with "using MSI vector 24"; the INTx level re-assert path is kept as a
         // fallback for guests that don't enable MSI.
-        if self.msi_enabled && self.msi_addr != 0 {
+        if masked_in && self.msi_enabled && self.msi_addr != 0 {
             self.pending_msi = Some((self.msi_addr, self.msi_data));
         }
     }
@@ -952,18 +1072,19 @@ impl Ahci {
 /// physical/logical sector sizes, and a valid checksum (word 255). Windows storahci rejects a
 /// sparse/minimal identity and then never sends READ CAPACITY, so the disk is invisible to Setup.
 fn identify_block(len: u64) -> Vec<u8> {
+    // Modelled WORD-FOR-WORD on qemu's ide_identify() (hw/ide/core.c) for an ide-hd:
+    // cylinders=16383, heads=16, sectors=63, MAX_MULT_SECTORS=16, NCQ off.
+    // MEASURED (Windows storahci): with byte 53 = 0x01 (word 88 NOT declared valid) the driver
+    // ignored the UDMA capability and fell back to PIO READ SECTORS (0x24) instead of the DMA
+    // path (0x25) that qemu uses; with qemu's exact identify words it negotiates DMA and
+    // exposes the disk to Setup.
     let mut w = [0u16; 256];
+    let cylinders: u32 = 16383;
+    let heads: u32 = 16;
+    let sectors_track: u32 = 63;
     let sectors = len / SECTOR;
-    // ATA caps the 28-bit LBA count at 0x0FFFFFFF (one sector less than 128 GiB). A 128 GiB
-    // disk has exactly 0x10000000 sectors, which truncates to 0 in words 60/61 — Windows'
-    // storahci treats a zero 28-bit capacity as an unusable disk and shows "Install driver to
-    // show hardware". qemu clamps these fields the same way.
     let lba28 = sectors.min(0x0FFF_FFFF);
-    let chs_sectors = sectors.min(16383u64 * 16 * 63);
-    w[0] = 0x0040; // fixed device, non-removable
-    w[1] = 16383; // cylinders (dummy CHS)
-    w[3] = 16; // heads
-    w[6] = 63; // sectors/track
+    let oldsize = cylinders * heads * sectors_track;
     let put = |w: &mut [u16; 256], start: usize, s: &[u8]| {
         for (i, chunk) in s.chunks(2).enumerate() {
             let hi = *chunk.first().unwrap_or(&b' ') as u16;
@@ -971,51 +1092,56 @@ fn identify_block(len: u64) -> Vec<u8> {
             w[start + i] = (hi << 8) | lo;
         }
     };
-    put(&mut w, 10, b"QM00001         ");
-    put(&mut w, 23, b"2.5+            ");
-    put(&mut w, 27, b"QEMU HARDDISK                   ");
-    w[47] = 0x8010; // max multiple sectors
-    w[49] = 0x2f00; // IORDY, LBA, DMA
-    w[50] = 0x4000; // device supports LBA48
-    w[51] = 0x0200; // PIO mode 2
-    w[53] = 0x0001; // words 54..58 valid
-    w[54] = 16383;
-    w[55] = 16;
-    w[56] = 63;
-    w[57] = (chs_sectors & 0xffff) as u16;
-    w[58] = ((chs_sectors >> 16) & 0xffff) as u16;
-    w[59] = 0x0110; // multiple sector setting (16)
-    w[60] = (lba28 & 0xffff) as u16;
-    w[61] = ((lba28 >> 16) & 0xffff) as u16;
-    w[63] = 0x0007; // MWDMA 0..2
-    w[64] = 0x0003; // PIO 3..4
-    w[65] = 0x0078; // min MWDMA cycle
-    w[66] = 0x0078;
-    w[67] = 0x0078;
-    w[68] = 0x0078;
-    w[80] = 0x01f0; // ATA major version 8
-    w[81] = 0x0000;
-    w[82] = 0x740b; // command sets supported
-    w[83] = 0x7d0b; // LBA48 supported + others
-    w[84] = 0x4000;
-    w[85] = 0x7d0b; // command sets enabled
-    w[86] = 0x740b;
-    w[87] = 0x4000; // LBA48 enabled
-    w[88] = 0x203f; // UDMA 0..5
-    w[93] = 0x600b; // hardware reset result
-    w[100] = (sectors & 0xffff) as u16;
-    w[101] = ((sectors >> 16) & 0xffff) as u16;
-    w[102] = ((sectors >> 32) & 0xffff) as u16;
-    w[103] = ((sectors >> 48) & 0xffff) as u16;
-    // Words 106/107/108/209 left zero: 512-byte logical/physical sectors (no 4K reporting;
-    // a half-filled 4K block confused storahci).
-    w[217] = 0x0001; // nominal media rotation rate (non-rotating)
-    w[222] = 0x1000; // SATA transport
-    w[223] = 0x001f;
-    w[225] = 0x2000;
-    w[226] = 0x4000;
-    w[254] = 0x0001;
-    // ATA checksum: sum of all 256 words must be 0.
+    w[0] = 0x0040;
+    w[1] = cylinders as u16;
+    w[3] = heads as u16;
+    w[4] = (512 * sectors_track) as u16;
+    w[5] = 512;
+    w[6] = sectors_track as u16;
+    put(&mut w, 10, b"QM00001");
+    w[20] = 3;
+    w[21] = 512;
+    w[22] = 4;
+    put(&mut w, 23, b"2.5+");
+    put(&mut w, 27, b"QEMU HARDDISK");
+    w[47] = 0x8000 | 16;
+    w[48] = 1;
+    w[49] = (1 << 11) | (1 << 9) | (1 << 8); // DMA + LBA supported
+    w[51] = 0x200;
+    w[52] = 0x200;
+    w[53] = 1 | (1 << 1) | (1 << 2); // words 54-58, 64-70, 88 valid
+    w[54] = cylinders as u16;
+    w[55] = heads as u16;
+    w[56] = sectors_track as u16;
+    w[57] = oldsize as u16;
+    w[58] = (oldsize >> 16) as u16;
+    w[59] = 0x100 | 16;
+    w[60] = lba28 as u16;
+    w[61] = (lba28 >> 16) as u16;
+    w[62] = 0x07;
+    w[63] = 0x07;
+    w[64] = 0x03;
+    w[65] = 120;
+    w[66] = 120;
+    w[67] = 120;
+    w[68] = 120;
+    w[80] = 0xf0;
+    w[81] = 0x16;
+    w[82] = (1 << 14) | (1 << 5) | 1;
+    w[83] = (1 << 14) | (1 << 13) | (1 << 12) | (1 << 10);
+    w[84] = 1 << 14;
+    w[85] = (1 << 14) | (1 << 5) | 1;
+    w[86] = (1 << 13) | (1 << 12) | (1 << 10);
+    w[87] = 1 << 14;
+    w[88] = 0x3f | (1 << 13);
+    w[93] = 1 | (1 << 14) | 0x2000;
+    w[100] = sectors as u16;
+    w[101] = (sectors >> 16) as u16;
+    w[102] = (sectors >> 32) as u16;
+    w[103] = (sectors >> 48) as u16;
+    w[254] = 0;
+    // ATA checksum: sum of all 256 words must be 0 (qemu leaves 255 zero because its words sum
+    // to 0 naturally; compute it so any future edit stays valid).
     let mut sum: u16 = 0;
     for v in w.iter().take(255) {
         sum = sum.wrapping_add(*v);
@@ -1074,6 +1200,9 @@ impl PciDeviceInfo for Ahci {
             p.irq_last = None;
             p.irq_asserted = false;
             p.cmd_seen = false;
+            p.smart_enabled = true;
+            p.tfd = if p.disk.is_some() { if p.atapi { 0x150 } else { 0x130 } } else { 0x7f };
+            p.init_d2h_sent = false;
         }
     }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
@@ -1099,6 +1228,15 @@ impl PciDeviceInfo for Ahci {
     fn class(&self) -> (u8, u8, u8) {
         (0x01, 0x06, 0x01)
     } // mass storage / SATA / AHCI
+    fn revision(&self) -> u8 {
+        0x02 // qemu ich9-ahci revision
+    }
+    fn subsystem_vendor_id(&self) -> u16 {
+        0x1AF4 // qemu ich9-ahci subsystem (1af4:1100)
+    }
+    fn subsystem_id(&self) -> u16 {
+        0x1100
+    }
     fn interrupt_pin(&self) -> u8 {
         if self.irq.allow_intx { 1 } else { 0 } // INTA (legacy INTx -> ACPI _PRT routes it)
     }
@@ -1371,16 +1509,7 @@ impl PciDeviceInfo for Ahci {
                                 port.cmd
                             }
                         }
-                        PX_TFD => {
-                            // EHYP_AHCI_TFD: let the guest see BSY while the controller has not been
-                            // started (ST=0), as qemu does on an idle/not-started port (reads 0x170 /
-                            // 0xff depending on state). Diagnostic only.
-                            if std::env::var_os("EHYP_AHCI_TFD").is_some() && (port.cmd & PX_CMD_ST == 0) {
-                                0x170
-                            } else {
-                                TFD_READY
-                            }
-                        }
+                        PX_TFD => port.tfd,
                         PX_SIG => port.sig(),
                         PX_SSTS => {
                             if std::env::var_os("EHYP_AHCI_SSTS0").is_some() {
@@ -1426,6 +1555,9 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
             v[i] = *b;
         }
         let val = u32::from_le_bytes(v);
+        if std::env::var_os("EHYP_TRACE_AHCI").is_some() && (offset & 3) == 0 {
+            eprintln!("AHCI_WR off={:#x} val={:#x}", offset, val);
+        }
         match offset {
             // The HBA Global Interrupt Status register is a read-only mirror of "some port has an
             // unmasked interrupt pending"; it is NOT the place to acknowledge. Per the AHCI spec and
@@ -1446,6 +1578,8 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                         p.cmd = if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() { 0x6 } else { 0 };
                         p.is = 0;
                         p.pending_ci = 0;
+                        p.tfd = if p.disk.is_some() { if p.atapi { 0x150 } else { 0x130 } } else { 0x7f };
+                        p.init_d2h_sent = false;
                     }
                 } else {
                     self.ghc = val;
@@ -1504,6 +1638,35 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                         } else {
                             val & (PX_CMD_ST | PX_CMD_FRE)
                         };
+                        // qemu ahci_port_write: once FIS receive is running, send the initial
+                        // D2H Register FIS from the device (signature + status) and raise PxIS.DHRS.
+                        // storahci waits for this before it uploads IDENTIFY/READ commands.
+                        if self.ports[idx].cmd & PX_CMD_FRE != 0
+                            && !self.ports[idx].init_d2h_sent
+                            && self.ports[idx].disk.is_some()
+                        {
+                            let fb = self.ports[idx].fb;
+                            let (atapi, status) = (self.ports[idx].atapi, self.ports[idx].tfd);
+                            let (r4, r5, r6, r12) = if atapi {
+                                (0x01u8, 0x14u8, 0xebu8, 0x01u8)
+                            } else {
+                                (0x01u8, 0x00u8, 0x00u8, 0x01u8)
+                            };
+                            if fb != 0 {
+                                let mut d = [0u8; 32];
+                                d[0] = 0x34; // D2H Register FIS
+                                d[1] = 1 << 6; // interrupt bit
+                                d[2] = (status & 0xff) as u8;
+                                d[3] = ((status >> 8) & 0xff) as u8;
+                                d[4] = r4;
+                                d[5] = r5;
+                                d[6] = r6;
+                                d[12] = r12;
+                                let _ = mem.write_bytes(fb + 0x40, &d);
+                            }
+                            self.ports[idx].init_d2h_sent = true;
+                            self.ports[idx].is |= PX_IS_DHRS;
+                        }
                         // qemu calls check_cmd() after a PxCMD write: if ST is now enabled, run any
                         // command-issue bits latched while ST was 0.
                         if self.ports[idx].cmd & PX_CMD_ST != 0 && self.ports[idx].pending_ci != 0 {
@@ -1567,7 +1730,7 @@ mod tests {
         let mut d = Ahci::new(16, Box::new(MemDisk(1 << 30, 0)));
         let mut b = [0u8; 4];
         d.mmio_read(0, PI, &mut b);
-        assert_eq!(u32::from_le_bytes(b), 1);
+        assert_eq!(u32::from_le_bytes(b), 0x3f, "qemu ich9-ahci exposes 6 ports");
         d.mmio_read(0, PORT_BASE + PX_SSTS, &mut b);
         assert_eq!(u32::from_le_bytes(b), 0x113);
         d.mmio_read(0, PORT_BASE + PX_SIG, &mut b);
@@ -1596,9 +1759,9 @@ mod tests {
             Box::new(MemDisk(8 << 20, 1)),
         );
         let mut b = [0u8; 4];
-        // Two ports present: the disk (0) and the CD-ROM (1).
+        // Six ports exposed (qemu ich9-ahci); the disk is port 0 and the CD-ROM port 1.
         d.mmio_read(0, PI, &mut b);
-        assert_eq!(u32::from_le_bytes(b), 0b11);
+        assert_eq!(u32::from_le_bytes(b), 0x3f);
         d.mmio_read(0, PORT_BASE + PX_SIG, &mut b);
         assert_eq!(u32::from_le_bytes(b), SIG_ATA);
         d.mmio_read(0, PORT_BASE + PORT_STRIDE + PX_SIG, &mut b);
