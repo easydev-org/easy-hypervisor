@@ -62,6 +62,9 @@ const SIG_ATA: u32 = 0x0000_0101;
 const SIG_ATAPI: u32 = 0xEB14_0101;
 // PxTFD bits.
 const TFD_READY: u32 = 0x0000_0050;
+/// ATA ABORTED command error code (HD_ERROR), stored in the high byte of our `status` word
+/// so PxTFD / the D2H FIS error field both see qemu's ABRT_ERR (0x04), not a generic 0x01.
+const ERR_ABRT: u32 = 0x0000_0400;
 const TFD_ERR: u32 = 0x0000_0001;
 const TFD_BSY: u32 = 0x0000_0080;
 // PxCMD bits.
@@ -505,42 +508,73 @@ impl Ahci {
                 // success status with ZERO bytes transferred (what the generic branch below did)
                 // leaves its command state stuck and the disk never appears to Setup.
                 0xB0 => {
-                    // SMART, matching qemu's cmd_smart() (hw/ide/core.c):
-                    //   0xD8 SMART READ DATA             -> 512-byte data-in
-                    //   0xD1 SMART READ THRESH           -> 512-byte data-in
-                    //   0xD5 SMART READ LOG (sector 1/6)-> 512-byte data-in
-                    //   0xDA SMART RETURN STATUS (lcyl=0x4f, hcyl=0xc2, sector=0) -> no data
-                    //   0xD0 SMART EXECUTE OFFLINE       -> no data
-                    //   any other feature -> ABORT (status 0x51, error ABRT, PxIS DHRS)
-                    // Also requires the SMART signature lcyl=0x4f, hcyl=0xc2 and SMART enabled
-                    // (SET FEATURES 0x10 was issued; SETFEATURES 0xEF with feature 0x10 enables it).
+                    // SMART, matching qemu's cmd_smart() (hw/ide/core.c + ide-internal.h):
+                    //   feature 0xD8 SMART_ENABLE          -> set smart_enabled, no data, OK
+                    //   feature 0xD9 SMART_DISABLE         -> clear smart_enabled, no data, OK
+                    //   feature 0xD0 SMART_READ_DATA       -> 512-byte data-in
+                    //   feature 0xD1 SMART_READ_THRESH     -> 512-byte data-in
+                    //   feature 0xD2 SMART_ATTR_AUTOSAVE   -> sector 0x00/0xF1 OK, else ABORT, no data
+                    //   feature 0xD5 SMART_READ_LOG        -> sector 0x01/0x06 -> data-in, else ABORT
+                    //   feature 0xD4 SMART_EXECUTE_OFFLINE -> sector 0/1/2 OK, else ABORT, no data
+                    //   feature 0xDA SMART_STATUS          -> no data, OK
+                    //   feature 0xD3 / 0xD6 / others        -> ABORT (error ABRT=0x04)
+                    // Preconditions (qemu): lcyl=0x4F, hcyl=0xC2, and SMART enabled (or ENABLE itself).
+                    // MEASURED (Windows storahci 2nd probe): sending 0xD8 and getting ABRT made the
+                    // driver abort the disk probe; 0xD8 must SUCCEED and enable SMART.
                     let smart_sig = lba1 == 0x4f && lba2 == 0xc2;
-                    if !smart_sig || !self.ports.get(p).map(|x| x.smart_enabled).unwrap_or(false) {
-                        status = TFD_READY | TFD_ERR;
-                        is = PX_IS_DHRS;
+                    let smart_on = self.ports.get(p).map(|x| x.smart_enabled).unwrap_or(false);
+                    let abort = || (TFD_READY | TFD_ERR | ERR_ABRT, PX_IS_DHRS);
+                    if !smart_sig || (!smart_on && feat_low != 0xD8) {
+                        let (st, i) = abort();
+                        status = st;
+                        is = i;
                     } else {
                         let mut data_out = false;
                         let mut data = vec![0u8; 512];
                         match feat_low {
-                            0xD8 | 0xD1 => {
+                            0xD8 => {
+                                if let Some(port) = self.ports.get_mut(p) {
+                                    port.smart_enabled = true;
+                                }
+                            }
+                            0xD9 => {
+                                if let Some(port) = self.ports.get_mut(p) {
+                                    port.smart_enabled = false;
+                                }
+                            }
+                            0xD0 | 0xD1 => {
                                 data[0] = 0x01; // revision
                                 data_out = true;
+                            }
+                            0xD2 => {
+                                if lba0 != 0x00 && lba0 != 0xF1 {
+                                    let (st, i) = abort();
+                                    status = st;
+                                    is = i;
+                                }
                             }
                             0xD5 => {
                                 if lba0 == 0x01 || lba0 == 0x06 {
                                     data[0] = 0x01;
                                     data_out = true;
                                 } else {
-                                    status = TFD_READY | TFD_ERR;
-                                    is = PX_IS_DHRS;
+                                    let (st, i) = abort();
+                                    status = st;
+                                    is = i;
                                 }
                             }
-                            0xDA | 0xD0 | 0xD9 | 0xD3 | 0xD4 | 0xD6 => {
-                                // RETURN STATUS / EXECUTE OFFLINE / AUTOSAVE: no data phase.
+                            0xD4 => {
+                                if !matches!(lba0, 0x00 | 0x01 | 0x02) {
+                                    let (st, i) = abort();
+                                    status = st;
+                                    is = i;
+                                }
                             }
+                            0xDA => {} // SMART RETURN STATUS: no data
                             _ => {
-                                status = TFD_READY | TFD_ERR;
-                                is = PX_IS_DHRS;
+                                let (st, i) = abort();
+                                status = st;
+                                is = i;
                             }
                         }
                         if data_out {
@@ -557,8 +591,9 @@ impl Ahci {
                                 self.dma_write(mem, prdt_gpa, prdt_len, &data)
                             };
                             if !ok {
-                                status = TFD_READY | TFD_ERR;
-                                is = PX_IS_DHRS;
+                                let (st, i) = abort();
+                                status = st;
+                                is = i;
                             } else {
                                 xfer = 512;
                             }
@@ -634,7 +669,7 @@ impl Ahci {
                 f[0] = 0x5F; // FIS type: PIO Setup (AHCI 1.3: 0x5F; 0x3D was wrong and storahci ignored it)
                 f[1] = 1 << 6; // interrupt bit (I)
                 f[2] = (status & 0xff) as u8; // status
-                f[3] = if status & TFD_ERR != 0 { 0x01 } else { 0x00 }; // error
+                f[3] = ((status >> 8) & 0xff) as u8; // error (qemu: ABRT=0x04 on abort)
                 f[4] = r4; // sector / lba low
                 f[5] = r5; // lcyl
                 f[6] = r6; // hcyl
@@ -658,7 +693,7 @@ impl Ahci {
             d[0] = 0x34; // FIS type: D2H register
             d[1] = 1 << 6; // interrupt bit
             d[2] = (status & 0xff) as u8; // STATUS (offset 0x42)
-            d[3] = if status & TFD_ERR != 0 { 0x01 } else { 0x00 }; // ERROR
+            d[3] = ((status >> 8) & 0xff) as u8; // ERROR
             d[4] = r4;
             d[5] = r5;
             d[6] = r6;
