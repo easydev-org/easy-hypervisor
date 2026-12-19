@@ -83,6 +83,30 @@ pub(crate) fn ensure_topology_subleaves(
     }
 }
 
+/// Add zero/placeholder leaf 0x15 (TSC/crystal ratio) and 0x16 (processor frequency) when the
+/// declared model supports them (`max_basic >= 0x16`) but the host's KVM supported-CPUID table does
+/// not carry them. openVMM builds the guest CPUID from a model/topology leaf set rather than only
+/// mutating KVM's host-shaped table, so the model is self-consistent on every host.
+/// MEASURED on an AMD CI runner (`host_is_intel=false`): KVM's supported CPUID on Zen lacks
+/// 0x15/0x16, so the Skylake model advertised max leaf 0x16 while queries for 0x15/0x16 returned
+/// all-zero (TSC ratio 0/0, frequency 0 MHz).
+pub(crate) fn add_missing_tsc_leaves(entries: &mut Vec<kvm_bindings::kvm_cpuid_entry2>, model: CpuModel) {
+    if model == CpuModel::Host {
+        return;
+    }
+    let spec = model_spec(model);
+    for leaf in [0x15u32, 0x16u32] {
+        if leaf > spec.max_basic {
+            continue;
+        }
+        if !entries.iter().any(|e| e.function == leaf) {
+            let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
+            e.function = leaf;
+            entries.push(e);
+        }
+    }
+}
+
 #[cfg(test)]
 fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool) {
     apply_cpu_model_m(entries, tsc_deadline, 0, 1, 0, CpuModel::SkylakeClientV4, false)
@@ -821,6 +845,29 @@ mod tests {
         // AMD topology leaf zeroed.
         let l1e = find(&es, 0x8000_001e, 0);
         assert_eq!(l1e.eax | l1e.ebx | l1e.ecx | l1e.edx, 0);
+    }
+
+    #[test]
+    fn missing_host_tsc_leaves_are_synthesized_for_declared_model() {
+        // AMD hosts: KVM's supported CPUID lacks 0x15/0x16 while the Skylake model declares
+        // max basic leaf 0x16. add_missing_tsc_leaves must synth them before the model transform
+        // so leaf 0x15/0x16 are populated instead of returning all-zero.
+        let mut es = host_like();
+        es.retain(|e| e.function != 0x15 && e.function != 0x16);
+        add_missing_tsc_leaves(&mut es, CpuModel::SkylakeClientV4);
+        assert!(es.iter().any(|e| e.function == 0x15), "0x15 synthesized");
+        assert!(es.iter().any(|e| e.function == 0x16), "0x16 synthesized");
+        apply_cpu_model_m(&mut es, true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false);
+        let l15 = find(&es, 0x15, 0);
+        assert_eq!(l15.eax, 1);
+        assert_eq!(l15.ebx, 2300);
+        assert_eq!(l15.ecx, 1_000_000);
+        let l16 = find(&es, 0x16, 0);
+        assert_eq!(l16.eax, 2300, "base MHz from real TSC");
+        // Host model passthrough never synthesizes.
+        let mut host = vec![ent(0x0, 0, 0xd, 0x756e6547, 0x6c65746e, 0x49656e69)];
+        add_missing_tsc_leaves(&mut host, CpuModel::Host);
+        assert!(!host.iter().any(|e| e.function == 0x15));
     }
 
     #[test]

@@ -501,8 +501,12 @@ impl MicroVm {
         // Apply the configured CPU model (skylake-client-v4 | x86-64-v3 | epyc-rome-v3 | host).
         // `host` passes KVM's supported CPUID through unchanged.
         if self.cpu_model != easy_hypervisor_config::CpuModel::Host {
+            // Synthesize model-declared leaves the host's KVM table lacks (0x15/0x16 on AMD
+            // hosts), then apply the model transform over the full entry vector.
+            let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().to_vec();
+            cpumodel::add_missing_tsc_leaves(&mut v, self.cpu_model);
             cpumodel::apply_cpu_model_n(
-                entries,
+                &mut v,
                 TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed),
                 0,
                 self.vcpus as u32,
@@ -515,7 +519,6 @@ impl MicroVm {
             // agree with MADT/leaf1 on the CPU count. MEASURED: without it OVMF built a 1-entry
             // CpuMpData table while still starting AP 1; the AP trampoline scanned the table for its
             // APIC id, ran off the end into code, loaded a garbage stack pointer and triple-faulted.
-            let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().to_vec();
             cpumodel::ensure_topology_subleaves(&mut v, 0, self.vcpus as u32);
             if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
                 for (slot, ent) in cpuid2.as_mut_slice().iter_mut().zip(v.iter()) {
