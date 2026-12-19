@@ -1133,6 +1133,18 @@ impl PciDeviceInfo for Ahci {
     }
 
     fn config_read(&self, off: u8) -> Option<u8> {
+        // ICH9 AHCI-specific PCI config block at 0x40..0x58 (qemu's ich9-ahci shape), only when
+        // the MSI cap does not occupy 0x40 (allow_msi=false = INTx fallback). Windows storahci
+        // reads 0x40 (AHCI version) and 0x44 (ports implemented); zeros make it reject the HBA.
+        if !self.irq.allow_msi && (0x40..0x58).contains(&off) {
+            let v: u32 = match off & 0xfc {
+                0x40 => 0x0001_0200,
+                0x44 => 0x0000_003f,
+                0x48 => 0x0000_0001,
+                _ => 0,
+            };
+            return Some(((v >> ((off & 3) * 8)) & 0xff) as u8);
+        }
         if !self.irq.allow_msi || !(0x40..0x4E).contains(&off) {
             return None;
         }
