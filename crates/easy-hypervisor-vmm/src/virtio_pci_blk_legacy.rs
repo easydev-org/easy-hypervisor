@@ -425,6 +425,9 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
 
     fn config_write(&mut self, off: u8, val: u8) {
         let msix_at: u8 = 0x84;
+        if std::env::var_os("EHYP_TRACE_LEGACY_BLK").is_some() && (msix_at..msix_at + 12).contains(&off) {
+            eprintln!("VBLK_PCI_WR off={:#x} val={:#x}", off, val);
+        }
         // Message Control lives at msix_at+2 .. +4.
         if off == msix_at + 2 {
             // low byte: table-size bits are read-only; ignore. (enable bit is in high byte)
@@ -546,10 +549,16 @@ impl VirtioPciBlkLegacy {
     }
 
     fn legacy_read(&mut self, offset: u64, data: &mut [u8]) {
-        self.legacy_read_impl(offset, data)
+        self.legacy_read_impl(offset, data);
+        if std::env::var_os("EHYP_TRACE_LEGACY_BLK").is_some() {
+            eprintln!("VBLK_RD off={:#x} len={} data={:02x?}", offset, data.len(), &data[..data.len().min(8)]);
+        }
     }
 
     fn legacy_write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) {
+        if std::env::var_os("EHYP_TRACE_LEGACY_BLK").is_some() {
+            eprintln!("VBLK_WR off={:#x} len={} data={:02x?}", offset, data.len(), &data[..data.len().min(8)]);
+        }
         self.legacy_write_impl(offset, data, mem)
     }
 
@@ -625,6 +634,9 @@ impl VirtioPciBlkLegacy {
 
     fn process<M: GuestMem>(&mut self, mem: &M) {
         let q = self.queue;
+        if std::env::var_os("EHYP_TRACE_LEGACY_BLK").is_some() {
+            eprintln!("VBLK_PROCESS ready={} num={} desc={:#x} avail={:#x} used={:#x}", q.ready, q.num, q.desc, q.avail, q.used);
+        }
         if !q.ready || q.num == 0 {
             return;
         }
@@ -714,6 +726,12 @@ impl VirtioPciBlkLegacy {
         let Some(status_desc) = chain.last().copied() else {
             return 0;
         };
+        if std::env::var_os("EHYP_TRACE_LEGACY_BLK").is_some() {
+            eprintln!("VBLK_REQ type={} sector={} chain={} status_desc_addr={:#x} len={}", req_type, sector, chain.len(), status_desc.addr, status_desc.len);
+            for (di, d) in chain.iter().enumerate() {
+                eprintln!("VBLK_DESC[{}] addr={:#x} len={} flags={:#x} next={}", di, d.addr, d.len, d.flags, d.next);
+            }
+        }
         let data_descs = &chain[1..chain.len() - 1];
         let mut status: u8 = 0;
         match req_type {
@@ -786,11 +804,17 @@ impl VirtioPciBlkLegacy {
         if status_desc.flags & VIRTQ_DESC_F_WRITE != 0 {
             let _ = mem.write_obj(status, status_desc.addr);
         }
-        if req_type == VIRTIO_BLK_T_IN {
-            data_descs.iter().map(|d| d.len).sum::<u32>() + 1
+        // The used-ring "len" is the number of bytes written INTO the guest's writable descriptors:
+        // the data-in bytes for VIRTIO_BLK_T_IN plus the 1 status byte. For a data-out request
+        // (T_OUT) the driver wrote its own data, so only the status byte is reported back. The old
+        // code returned 1 for T_OUT and T_IN-with-1-descriptor-equally fine, but returned 0 for
+        // any zero-length T_IN; matching qemu keeps Windows' viostor used-ring accounting correct.
+        let data_in: u32 = if req_type == VIRTIO_BLK_T_IN {
+            data_descs.iter().map(|d| d.len).sum::<u32>()
         } else {
-            1
-        }
+            0
+        };
+        data_in + 1
     }
 }
 
@@ -886,6 +910,12 @@ pub(crate) fn legacy_write_impl<M: GuestMem>(&mut self, offset: u64, data: &[u8]
             // Queue notify: service the legacy queue (only queue 0 exists).
             self.queue.ready = true;
             self.process(mem);
+            if std::env::var_os("EHYP_TRACE_LEGACY_BLK").is_some() {
+                eprintln!(
+                    "VBLK_NOTIFY msix_enable={} msix_fn_mask={} queue_msix_vector={:#x} legacy_queue_vector={:#x}",
+                    self.msix_enable, self.msix_function_mask, self.queue_msix_vector, self.legacy_queue_vector
+                );
+            }
             if self.legacy_mode || !self.msix_enable {
                 // Legacy/transitional INTx: set the ISR used bit and assert INTA. Also required in
                 // transitional mode when the guest does not enable MSI-X: otherwise a completion
