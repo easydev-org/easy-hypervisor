@@ -200,31 +200,102 @@ mod tests {
             1,
             "PC-AT compat flag"
         );
-        // First subtable at 44: type 9 (x2APIC), len 16.
-        assert_eq!(m[44], 9, "type 9 x2APIC");
-        assert_eq!(m[45], 16, "len 16");
+        // First subtable at 44: qemu/OpenVMM emit a type-0 Local APIC entry for APIC ids that
+        // fit in 8 bits (<= 0xFE); Linux drops type-9 entries with id < 0xff and registers no
+        // CPUs when the MADT has only such entries.
+        assert_eq!(m[44], 0, "type 0 Local APIC for id 0");
+        assert_eq!(m[45], 8, "len 8");
+        assert_eq!(m[46], 0, "ACPI processor id 0");
+        assert_eq!(m[47], 0, "APIC id 0");
         assert_eq!(
             u32::from_le_bytes(m[48..52].try_into().unwrap()),
-            0,
-            "x2APIC id 0"
-        );
-        assert_eq!(
-            u32::from_le_bytes(m[52..56].try_into().unwrap()),
             1,
             "enabled"
         );
+        // Next subtable: type 1 (IOAPIC) at 44+8=52.
+        assert_eq!(m[52], 1, "type 1 IOAPIC");
         assert_eq!(
             u32::from_le_bytes(m[56..60].try_into().unwrap()),
-            0,
-            "UID 0"
-        );
-        // Next subtable: type 1 (IOAPIC) at 44+16=60.
-        assert_eq!(m[60], 1, "type 1 IOAPIC");
-        assert_eq!(
-            u32::from_le_bytes(m[64..68].try_into().unwrap()),
             0xFEC0_0000,
             "IOAPIC addr"
         );
+    }
+
+    fn madt_and_subtables_present(m: &[u8]) -> bool {
+        m.len() > 44 && &m[0..4] == b"APIC"
+    }
+
+    fn find_madt<'a>(t: &'a [u8]) -> &'a [u8] {
+        let mut off = 0;
+        while off + 36 <= t.len() {
+            let len = u32::from_le_bytes(t[off + 4..off + 8].try_into().unwrap()) as usize;
+            if &t[off..off + 4] == b"APIC" {
+                return &t[off..off + len];
+            }
+            off += len;
+        }
+        panic!("MADT present");
+    }
+
+    /// Walk the MADT processor entries and collect (type, apic_id) for every entry.
+    fn madt_cpu_entries(m: &[u8]) -> Vec<(u8, u32)> {
+        assert!(madt_and_subtables_present(m));
+        let mut out = Vec::new();
+        let mut off = 44usize;
+        while off + 2 <= m.len() {
+            let ty = m[off];
+            let len = m[off + 1] as usize;
+            assert!(len >= 2 && off + len <= m.len(), "bad MADT subtable len");
+            match ty {
+                0 => out.push((0, m[off + 3] as u32)),
+                9 => out.push((9, u32::from_le_bytes(m[off + 4..off + 8].try_into().unwrap()))),
+                _ => {}
+            }
+            off += len;
+        }
+        out
+    }
+
+    #[test]
+    fn default_madt_emits_type0_for_low_apic_ids_like_qemu_and_openvmm() {
+        // Regression: the default MADT used to emit ONLY type-9 x2APIC entries with ids 0..N-1.
+        // Linux's acpi_parse_x2apic discards those ("ACPI: x2apic entry ignored"), so vcpus=2
+        // booted as 1 CPU unless madt_qemu/madt_xapic was set. qemu and OpenVMM both emit type-0
+        // (LocalApic) for every APIC id <= 0xFE and type-9 only for ids >= 0xFF.
+        let a = build(2, 0, &[]);
+        let m = find_madt(&a.tables);
+        let entries = madt_cpu_entries(m);
+        assert_eq!(entries, vec![(0, 0), (0, 1)], "two type-0 LAPIC entries");
+
+        // With explicitly requested x2APIC (madt_both keeps type-9 alongside type-0).
+        let flags = easy_hypervisor_config::AcpiFlags { madt_both: true, ..Default::default() };
+        let a = build_with_pci(2, 0, &[], None, None, &[], false, flags);
+        let entries = madt_cpu_entries(find_madt(&a.tables));
+        assert_eq!(
+            entries,
+            vec![(0, 0), (9, 0), (0, 1), (9, 1)],
+            "madt_both still emits both types"
+        );
+    }
+
+    #[test]
+    fn default_madt_type0_uid_and_apic_ids_match_cpu_index() {
+        let a = build(4, 0, &[]);
+        let m = find_madt(&a.tables);
+        let mut off = 44usize;
+        let mut cpu = 0u8;
+        while off + 2 <= m.len() {
+            let ty = m[off];
+            let len = m[off + 1] as usize;
+            if ty == 0 {
+                assert_eq!(m[off + 2], cpu, "processor uid");
+                assert_eq!(m[off + 3], cpu, "apic id");
+                assert_eq!(u32::from_le_bytes(m[off + 4..off + 8].try_into().unwrap()), 1, "enabled");
+                cpu += 1;
+            }
+            off += len;
+        }
+        assert_eq!(cpu, 4, "one Local APIC entry per vCPU");
     }
 
     #[test]

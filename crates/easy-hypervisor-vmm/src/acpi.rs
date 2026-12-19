@@ -220,6 +220,22 @@ pub fn build_with_pci_at(
                 apic_id: cpu,
                 flags: 1,
             });
+        } else if (cpu as u32) <= 0xFE {
+            // Default MADT: qemu and OpenVMM both emit a type-0 Local APIC entry for every
+            // processor whose APIC id fits in 8 bits (<= 0xFE; 0xFF is the broadcast id) and only
+            // use type-9 x2APIC for ids >= 0xFF. MEASURED: Linux's `acpi_parse_x2apic` drops a
+            // type-9 entry whose apic_id < 0xff when type-0 entries are present, and for a MADT
+            // containing ONLY type-9 entries with ids < 0xff it logs "ACPI: x2apic entry ignored"
+            // and registers NO CPUs at all (vcpus=2 booted as "Brought up 1 node, 1 CPU").
+            // Emitting type-0 for low ids matches qemu's q35 MADT (the guest still enables x2APIC
+            // later from CPUID leaf1 ECX bit21, independent of the MADT entry type).
+            madt.add_structure(LocalApic {
+                r#type: 0,
+                length: 8,
+                acpi_processor_id: cpu,
+                apic_id: cpu,
+                flags: 1,
+            });
         } else {
             madt.add_structure(X2Apic {
                 r#type: 9,

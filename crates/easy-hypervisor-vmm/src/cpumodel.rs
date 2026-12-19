@@ -56,6 +56,12 @@ pub(crate) fn ensure_topology_subleaves(
             let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
             e.function = leaf;
             e.index = 1;
+            // KVM's cpuid_entry2_find() only matches by index when this flag is set; without it
+            // every CPUID leaf 0xB/0x1F query (subleaf 0, 1, 2...) returns the FIRST entry
+            // (subleaf 0), so guests saw EBX=1 (SMT only) while leaf1/MADT advertised vcpus CPUs.
+            // MEASURED: Linux brought CPU1 up from MADT then hung ("Offline CPU 1 blocking
+            // current GP") and OVMF's WaitApWakeup never saw the AP check in.
+            e.flags = 1; // KVM_CPUID_FLAG_SIGNIFCANT_INDEX
             // EAX = number of bits to shift the x2APIC ID to get the NEXT level's
             // (package) id: for N cores that is ceil(log2(N)). MEASURED: leaving it 0
             // (the SMT-level value) made Linux's topology parser (topology_parse_cpuid)
@@ -63,7 +69,7 @@ pub(crate) fn ensure_topology_subleaves(
             // 2 logical processors were advertised with a 0-bit core field.
             e.eax = ncpus.max(1).next_power_of_two().trailing_zeros();
             e.ebx = ncpus.max(1); // logical processors at Core level
-            e.ecx = (2 << 8) | 0; // level type = 2 (Core)
+            e.ecx = (2 << 8) | 1; // level type = 2 (Core), level number 1 (qemu)
             e.edx = apic_id;
             entries.push(e);
         }
@@ -71,6 +77,7 @@ pub(crate) fn ensure_topology_subleaves(
             let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
             e.function = leaf;
             e.index = 2; // terminator: all zero
+            e.flags = 1; // KVM_CPUID_FLAG_SIGNIFCANT_INDEX
             entries.push(e);
         }
     }
@@ -316,6 +323,17 @@ pub(crate) fn apply_cpu_model_m(
                 }
                 // EDX: model set, AND'd with KVM's.
                 e.edx &= spec.leaf1_edx_mask;
+                // HTT (bit 28) advertises that the package has more than one logical processor.
+                // qemu's Skylake-Client-v4 does this dynamically: EDX=0x078bfbff for -smp 1
+                // (HTT=0) and 0x178bfbff for -smp 2 (HTT=1). MEASURED: keeping the -smp 1 mask
+                // for vcpus=2 made Linux bring CPU1 up from MADT but treat it as the only CPU of
+                // its package (HTT=0), so CPU1 never reported online ("Offline CPU 1 blocking
+                // current GP"); with HTT set (or host CPUID) Linux logs "Brought up 2 CPUs".
+                if ncpus > 1 {
+                    e.edx |= 1 << 28;
+                } else {
+                    e.edx &= !(1 << 28);
+                }
             }
             0x4 => {
                 // Deterministic cache topology. MEASURED: NetBSD's x86_cpu_topology() reads
@@ -446,15 +464,16 @@ pub(crate) fn apply_cpu_model_m(
                 // Previously subleaf 0 reported ebx=ncpus (i.e. "N threads per core"), which Linux
                 // flagged as "[Firmware Bug]: CPUID leaf 0xb subleaf 0 has shift level 0 but N CPUs"
                 // and patched up — qemu never emits this. edx = this vCPU's x2APIC id.
+                e.flags |= 1; // KVM_CPUID_FLAG_SIGNIFCANT_INDEX (KVM matches subleaves by index)
                 if e.index == 0 {
                     e.eax = 0; // shift 0 (1 thread/core)
                     e.ebx = 1; // logical processors at SMT level
-                    e.ecx = (1 << 8) | 0; // level type = 1 (SMT)
+                    e.ecx = (1 << 8) | 0; // level type = 1 (SMT), level number 0
                     e.edx = apic_id; // this vCPU's x2APIC id
                 } else if e.index == 1 && ncpus > 1 {
-                    e.eax = 0;
+                    e.eax = ncpus.max(1).next_power_of_two().trailing_zeros(); // next-level shift
                     e.ebx = ncpus.max(1); // logical processors at Core level
-                    e.ecx = (2 << 8) | 0; // level type = 2 (Core)
+                    e.ecx = (2 << 8) | 1; // level type = 2 (Core), level number 1 (qemu)
                     e.edx = apic_id;
                 } else {
                     e.eax = 0;
@@ -654,21 +673,112 @@ mod tests {
         assert_eq!((l1.ebx >> 24) & 0xff, 0, "APIC id 0");
     }
 
+    /// Reproduce KVM's `cpuid_entry2_find()` semantics (arch/x86/kvm/cpuid.c): an entry without
+    /// `KVM_CPUID_FLAG_SIGNIFCANT_INDEX` matches EVERY subleaf query, and the first matching entry
+    /// wins. A subleaf-specific entry must therefore carry flag bit 0, or KVM hands the guest
+    /// subleaf 0's data for every subleaf.
+    fn kvm_lookup(
+        es: &[kvm_bindings::kvm_cpuid_entry2],
+        function: u32,
+        index: u32,
+    ) -> Option<kvm_bindings::kvm_cpuid_entry2> {
+        es.iter()
+            .find(|e| {
+                e.function == function
+                    && ((e.flags & 1) == 0 || e.index == index)
+            })
+            .copied()
+    }
+
+    #[test]
+    fn kvm_lookup_fixture_semantics_show_missing_flag_returns_subleaf_0() {
+        // Sanity check of the simulator itself: an un-flagged subleaf 1 is unreachable, which is
+        // exactly the bug that broke vcpus=2 SMP before ensure_topology_subleaves set the flag.
+        let flagged0 = ent(0xb, 0, 0, 1, 0x100, 0);
+        let mut un_flagged1 = ent(0xb, 1, 1, 2, 0x200, 0);
+        un_flagged1.flags = 0;
+        let es = vec![flagged0, un_flagged1];
+        assert_eq!(kvm_lookup(&es, 0xb, 1).unwrap().ecx, 0x100, "falls back to subleaf 0");
+    }
+
     #[test]
     fn topology_subleaf_1_is_added_when_kvm_only_gives_subleaf_0() {
         let mut es = host_like();
         // KVM's supported CPUID for this host has only leaf 0xB subleaf 0; drop 0x1F and the
-        // extra 0xB entries the fixture carries, then emulate that shape.
+        // extra 0xB entries the fixture carries, then emulate that shape (including KVM's flag on
+        // the supported subleaf-0 entry).
         es.retain(|e| !(e.function == 0x1f || (e.function == 0xb && e.index != 0)));
+        for e in es.iter_mut() {
+            if e.function == 0xb {
+                e.flags = 1;
+            }
+        }
         apply_cpu_model(&mut es, true);
         let mut v = es;
         ensure_topology_subleaves(&mut v, 0, 2);
         let b1 = find(&v, 0xb, 1);
+        assert_eq!(b1.flags & 1, 1, "subleaf 1 must set KVM_CPUID_FLAG_SIGNIFCANT_INDEX");
         assert_eq!(b1.ebx, 2, "Core level reports both logical processors");
-        assert_eq!(b1.ecx, 0x200, "Core level type");
+        assert_eq!(b1.ecx, 0x201, "Core level type + level number");
         assert_eq!(b1.eax, 1, "2 cores -> next level at shift 1");
         let b2 = find(&v, 0xb, 2);
+        assert_eq!(b2.flags & 1, 1, "terminator subleaf must be indexed too");
         assert_eq!(b2.ebx, 0, "terminator subleaf");
+        // Through KVM's lookup semantics, subleaf 1 must resolve to the Core level, not subleaf 0.
+        let got = kvm_lookup(&v, 0xb, 1).unwrap();
+        assert_eq!(got.index, 1, "KVM returns subleaf 1");
+        assert_eq!(got.ebx, 2, "EBX = 2 logical processors");
+        assert_eq!(got.ecx, 0x201, "Core level");
+        let term = kvm_lookup(&v, 0xb, 2).unwrap();
+        assert_eq!(term.index, 2, "KVM returns terminator subleaf");
+        assert_eq!(term.ebx, 0, "terminator reports 0 logical processors");
+        // Subleaf 0 still resolves to the SMT level.
+        let smt = kvm_lookup(&v, 0xb, 0).unwrap();
+        assert_eq!(smt.index, 0);
+        assert_eq!(smt.ebx, 1);
+        assert_eq!(smt.ecx, 0x100);
+    }
+
+    #[test]
+    fn leaf0xb_model_entries_are_indexed_for_subleaves() {
+        // If KVM's supported table already has subleaf 1 (e.g. host exposes 0xB/1), the model
+        // transform must keep the index-significant flag on every subleaf and put the core-level
+        // shift/level number there.
+        let mut es = host_like();
+        es.push(ent(0xb, 1, 0, 2, 0x200, 0)); // KVM table variant that already carries subleaf 1
+        apply_cpu_model_m(&mut es, true, 0, 2, 0, CpuModel::SkylakeClientV4, false);
+        // Leaf 0x1F is above the Skylake model's max basic leaf (0x16) and is zeroed by the
+        // host-leak guard, so only 0xB carries live subleaves for this model.
+        for e in es.iter().filter(|e| e.function == 0xb) {
+            assert_eq!(e.flags & 1, 1, "leaf 0xb subleaf {} must be indexed", e.index);
+        }
+        let b1 = find(&es, 0xb, 1);
+        assert_eq!(b1.eax, 1);
+        assert_eq!(b1.ebx, 2);
+        assert_eq!(b1.ecx, 0x201);
+        let got = kvm_lookup(&es, 0xb, 1).unwrap();
+        assert_eq!(got.index, 1);
+        assert_eq!(kvm_lookup(&es, 0xb, 0).unwrap().index, 0);
+    }
+
+    #[test]
+    fn leaf1_htt_follows_ncpus_like_qemu() {
+        // qemu -cpu Skylake-Client-v4: EDX=0x078bfbff (HTT=0) for -smp 1 and 0x178bfbff (HTT=1)
+        // for -smp 2. Linux with HTT=0 treats a multi-CPU package as single-threaded and never
+        // brings CPU1 online ("Offline CPU 1 blocking current GP").
+        let mut one = host_like();
+        apply_cpu_model_m(&mut one, true, 0, 1, 0, CpuModel::SkylakeClientV4, false);
+        let l1 = find(&one, 1, 0);
+        assert_eq!(l1.edx & (1 << 28), 0, "HTT clear for 1 vCPU");
+        assert_eq!(l1.edx, 0x078b_fbff, "matches qemu -smp 1");
+
+        let mut two = host_like();
+        apply_cpu_model_m(&mut two, true, 1, 2, 0, CpuModel::SkylakeClientV4, false);
+        let l2 = find(&two, 1, 0);
+        assert_eq!(l2.edx & (1 << 28), 1 << 28, "HTT set for 2 vCPUs");
+        assert_eq!(l2.edx, 0x178b_fbff, "matches qemu -smp 2");
+        assert_eq!((l2.ebx >> 16) & 0xff, 2, "logical processors = vcpus");
+        assert_eq!((l2.ebx >> 24) & 0xff, 1, "APIC id of this vCPU");
     }
 
     #[test]
