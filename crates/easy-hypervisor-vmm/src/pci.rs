@@ -626,6 +626,11 @@ pub struct Slot<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap> {
     /// guest set (MEM/IO/bus-master). MEASURED: returning 0 always made some drivers (nvme) fail
     /// probe with -EINVAL after "enabling device".
     pub command: u16,
+    /// PCI interrupt line register (config 0x3c). Standard R/W: the guest/OS writes the IRQ it
+    /// assigned and reads it back. MEASURED (Windows 11 PnP rescan): the OS clears 0x3c to 0 during
+    /// rebalance and expects to read 0 back (qemu: @0x3c -> 0x100 after write 0). Returning the
+    /// static ACPI GSI instead (0x0f) made the assigned IRQ and the reported line disagree.
+    pub irq_line: u8,
 }
 
 /// The host bridge: a flat list of slots (single bus, like a microvm's one PCI bus).
@@ -658,6 +663,7 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
     pub fn add(&mut self, bus: u8, dev: u8, func: u8, mut dev_obj: Box<dyn PciDevice<M>>) {
         dev_obj.set_irq_policy(self.irq_policy);
         let bars = dev_obj.bars();
+        let irq_line = dev_obj.gsi().map(|g| g as u8).unwrap_or(0);
         self.slots.push(Slot {
             bus,
             dev,
@@ -667,6 +673,7 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             rom_probe: false,
             rom_base: 0,
             command: 0,
+            irq_line,
         });
     }
 
@@ -695,6 +702,9 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
     /// header (ids, class, header type, BARs) and delegating vendor-specific bytes as zero.
     pub fn read_config(&mut self, bus: u8, dev: u8, func: u8, reg: u8, len: usize) -> u32 {
         let ret = self.read_config_inner(bus, dev, func, reg, len);
+        if std::env::var_os("EHYP_TRACE_PCI_CFG").is_some() && bus == 0 {
+            eprintln!("PCICFG_RD dev={} reg={:#x} len={} val={:#x}", dev, reg, len, ret);
+        }
         ret
     }
     fn read_config_inner(&mut self, bus: u8, dev: u8, func: u8, reg: u8, len: usize) -> u32 {
@@ -798,7 +808,7 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
                     0x00
                 }
             } // status low: CAPABILITIES_LIST (bit4)
-            0x3c => slot.dev_obj.gsi().map(|g| g as u8).unwrap_or(0x00), // interrupt line (INTx = GSI)
+            0x3c => slot.irq_line, // interrupt line (R/W; initialized to the ACPI GSI)
             0x3d => slot.dev_obj.interrupt_pin(), // interrupt pin (INTA..D)
             0x3e => 0x00,
             0x3f => 0x00,
@@ -862,6 +872,9 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
 
     /// Write config space. Handles BAR programming and the "write 0xFFFFFFFF then size" probe.
     pub fn write_config(&mut self, bus: u8, dev: u8, func: u8, reg: u8, len: usize, val: u32) {
+        if std::env::var_os("EHYP_TRACE_PCI_CFG").is_some() && bus == 0 {
+            eprintln!("PCICFG_WR dev={} reg={:#x} len={} val={:#x}", dev, reg, len, val);
+        }
         let slot = match self.find(bus, dev, func) {
             Some(s) => s,
             None => return,
@@ -926,6 +939,11 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
                 }
             }
             slot.command = cur & COMMAND_WMASK;
+            return;
+        }
+        // Interrupt line register (0x3c): standard R/W byte. The OS writes the IRQ it assigned.
+        if reg == 0x3c {
+            slot.irq_line = val as u8;
             return;
         }
         // Expansion ROM BAR (0x30): latch the all-ones sizing probe, and accept an enable/base write.

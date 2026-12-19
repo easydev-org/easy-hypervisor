@@ -303,6 +303,9 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
     }
 
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
+        if std::env::var_os("EHYP_TRACE_LEGACY_BLK").is_some() && bar != 0 {
+            eprintln!("VBLK_MMIO_RD bar={} off={:#x} len={}", bar, offset, data.len());
+        }
         // LEGACY mode: the only BAR is an I/O-port window; serve the 0.9.5 register image.
         if self.legacy_mode {
             self.legacy_read(offset, data);
@@ -440,6 +443,9 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
 
 impl<M: GuestMem> PciDevice<M> for VirtioPciBlkLegacy {
     fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
+        if std::env::var_os("EHYP_TRACE_LEGACY_BLK").is_some() && bar != 0 {
+            eprintln!("VBLK_MMIO_WR bar={} off={:#x} len={} data={:02x?}", bar, offset, data.len(), &data[..data.len().min(8)]);
+        }
         // LEGACY mode: the only BAR is an I/O-port window; serve the 0.9.5 register image.
         if self.legacy_mode {
             self.legacy_write(offset, data, mem);
