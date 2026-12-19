@@ -245,8 +245,14 @@ impl Ahci {
         let count_low = fis[12];
         let count_high = fis[13];
 
-        // LBA (48-bit if device bit6 set, else 28-bit).
-        let lba48 = device & 0x40 != 0;
+        // LBA (48-bit if device bit6 set, else 28-bit). ATA commands 0x20/0xC8 are the 28-bit
+        // READ/WRITE SECTORS / READ/WRITE DMA forms regardless of the device register bits; their
+        // transfer length is an 8-bit sector count (0 = 256). Only the EXT forms (0x24/0x25/0x34/
+        // 0x35) carry a 16-bit count (0 = 65536) and 48-bit LBA. MEASURED (ReactOS pciidex AHCI):
+        // its 0xC8 requests set device bit6 (0x40) while carrying only 28-bit LBAs, and count=0
+        // meant "256 sectors"; decoding them as 48-bit/65536 made the transfer overflow.
+        let lba48 = (device & 0x40 != 0)
+            && !matches!(command, 0x20 | 0xC8 | 0x30 | 0xCA);
         let lba: u64 = if lba48 {
             (lba0 as u64)
                 | ((lba1 as u64) << 8)
@@ -257,7 +263,19 @@ impl Ahci {
         } else {
             (lba0 as u64) | ((lba1 as u64) << 8) | ((lba2 as u64) << 16) | (((device & 0x0f) as u64) << 24)
         };
-        let count: u32 = if lba48 { (count_low as u32) | ((count_high as u32) << 8) } else { count_low as u32 };
+        // ATA sector-count encoding: a count of 0 means 256 sectors for 28-bit commands and
+        // 65536 sectors for 48-bit commands (ATA8-ACS 7.22). MEASURED (ReactOS 0.4.16): its
+        // CmpLoadHiveThread reads each registry hive with READ DMA (0xC8) count=0 (256 sectors);
+        // treating count=0 as "0 bytes" made the command complete with 0 bytes transferred, which
+        // surfaced as `Failed to read the whole hive` -> STATUS_CANNOT_LOAD_REGISTRY_FILE
+        // (bugcheck 0xC0000218). Same normalization qemu's ide/ahci core uses.
+        let count: u32 = if lba48 {
+            let c = (count_low as u32) | ((count_high as u32) << 8);
+            if c == 0 { 65536 } else { c }
+        } else {
+            let c = count_low as u32;
+            if c == 0 { 256 } else { c }
+        };
 
         // PRDT starts at ctba + 0x80 (FIXED offset per AHCI 4.2.2), 16 bytes per entry.
         let prdt_gpa = ctba + 0x80u64;
