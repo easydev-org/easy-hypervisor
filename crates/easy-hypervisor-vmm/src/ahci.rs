@@ -56,7 +56,7 @@ const CAP_SNCQ: u32 = 1 << 30;
 const GHC_AE: u32 = 1 << 31;
 const GHC_HR: u32 = 1 << 0;
 // PxSSTS: DET(3=present) | IPM(1=active).
-const SSTS_PRESENT_ACTIVE: u32 = 0x0000_0123;
+const SSTS_PRESENT_ACTIVE: u32 = 0x0000_0113;
 // PxSIG for a SATA drive (ATA) = 0x00000101; for a SATAPI (ATAPI) device = 0xEB140101.
 const SIG_ATA: u32 = 0x0000_0101;
 const SIG_ATAPI: u32 = 0xEB14_0101;
@@ -73,6 +73,7 @@ const PX_CMD_CR: u32 = 1 << 15;
 const PX_IS_TFES: u32 = 1 << 30;
 const PX_IS_DHRS: u32 = 1 << 0;
 const PX_IS_PSS: u32 = 1 << 1; // PIO Setup FIS Interrupt Status (qemu sets this on ATAPI PACKET)
+const PX_IS_SDBS: u32 = 1 << 3; // Set Device Bits FIS (qemu sets this on ATA command completion)
 const PX_IS_DPS: u32 = 1 << 5;
 
 const ABAR_SIZE: u64 = 0x2000;
@@ -282,7 +283,10 @@ impl Ahci {
         let prdt_len = ((hdr[2] as u16) | ((hdr[3] as u16) << 8)) as u64 + 1; // 0-based count
 
         let mut status = TFD_READY;
-        let mut is = PX_IS_DHRS;
+        // qemu's ich9-ahci completes ATA (disk) commands with a Set Device Bits FIS
+        // (PxIS.SDBS = 0x8) — traced on Windows storahci, which polls PxIS and only advances
+        // when it sees SDBS. ATAPI commands complete with DHRS/PSS (0x3).
+        let mut is = if atapi { PX_IS_DHRS } else { PX_IS_SDBS };
         let mut xfer: u32 = 0;
         // EHYP_AHCI_PSS / qemu semantics: a successful ATAPI command completes with a PIO Setup FIS
         // (PxIS.PSS set, FIS type 0x3D at received-FIS offset 0x20). MEASURED (ReactOS): its AHCI
@@ -313,6 +317,10 @@ impl Ahci {
         // The AHCI spec (4.2.2): PxCI is a per-port bitmap of command slots; PxSACT is the
         // NCQ tag bitmap. Windows' storahci reads PxCI back and waits for its bit to clear; we
         // complete synchronously, so 0 is correct. (Nothing to do here.)
+        // ATA command logging for diagnostics (EHYP_TRACE_ATAPI), before the ATAPI branch.
+        if std::env::var_os("EHYP_TRACE_ATAPI").is_some() && !atapi {
+            eprintln!("ATA_CMD port={} cmd={:#04x} lba={} count={} slot={} fis={:02x?}", p, command, lba, count, slot, &fis[..20]);
+        }
         if atapi {
             // A SATAPI device answers IDENTIFY PACKET DEVICE, then everything else arrives as the
             // PACKET command (0xA0) carrying a SCSI CDB in the command table's ACMD area (offset 0x40).
@@ -482,6 +490,8 @@ impl Ahci {
             }
         }
 
+        // PxIS.PSS (PIO Setup FIS) belongs to ATAPI PIO only. ATA DMA completes with SDBS alone
+        // (qemu trace on storahci: PxIS reads exactly 0x8 after READ DMA EXT; 0xa is rejected).
         self.complete(p, status, is);
         // Write PRDBC (bytes transferred) into the command header (offset 4). NetBSD/OpenBSD-style
         // AHCI drivers set AT_XFDONE from cmdh_prdbc != 0; leaving it 0 makes an IDENTIFY look like it
@@ -915,8 +925,11 @@ impl Ahci {
     /// implicitly because PxCI always reads 0 after a synchronous completion.
     fn complete(&mut self, p: usize, _status: u32, is: u32) {
         if let Some(port) = self.ports.get_mut(p) {
-            port.is |= is | PX_IS_DHRS;
+            port.is |= is;
             port.cmd &= !PX_CMD_CR; // command list is idle again after synchronous completion
+            if std::env::var_os("EHYP_TRACE_ATAPI").is_some() {
+                eprintln!("AHCI_COMPLETE port={} status={:#x} is={:#x} cmd={:#x}", p, _status, port.is, port.cmd);
+            }
         }
         // If the guest programmed MSI, raise an MSI edge with the message it wrote into the capability;
         // the run loop drains it via take_pending_msi -> Kvm::signal_msi. This mirrors qemu's ich9-ahci,
@@ -935,6 +948,12 @@ impl Ahci {
 fn identify_block(len: u64) -> Vec<u8> {
     let mut w = [0u16; 256];
     let sectors = len / SECTOR;
+    // ATA caps the 28-bit LBA count at 0x0FFFFFFF (one sector less than 128 GiB). A 128 GiB
+    // disk has exactly 0x10000000 sectors, which truncates to 0 in words 60/61 — Windows'
+    // storahci treats a zero 28-bit capacity as an unusable disk and shows "Install driver to
+    // show hardware". qemu clamps these fields the same way.
+    let lba28 = sectors.min(0x0FFF_FFFF);
+    let chs_sectors = sectors.min(16383u64 * 16 * 63);
     w[0] = 0x0040; // fixed device, non-removable
     w[1] = 16383; // cylinders (dummy CHS)
     w[3] = 16; // heads
@@ -957,11 +976,11 @@ fn identify_block(len: u64) -> Vec<u8> {
     w[54] = 16383;
     w[55] = 16;
     w[56] = 63;
-    w[57] = (sectors & 0xffff) as u16;
-    w[58] = ((sectors >> 16) & 0xffff) as u16;
+    w[57] = (chs_sectors & 0xffff) as u16;
+    w[58] = ((chs_sectors >> 16) & 0xffff) as u16;
     w[59] = 0x0110; // multiple sector setting (16)
-    w[60] = (sectors & 0xffff) as u16;
-    w[61] = ((sectors >> 16) & 0xffff) as u16;
+    w[60] = (lba28 & 0xffff) as u16;
+    w[61] = ((lba28 >> 16) & 0xffff) as u16;
     w[63] = 0x0007; // MWDMA 0..2
     w[64] = 0x0003; // PIO 3..4
     w[65] = 0x0078; // min MWDMA cycle
@@ -982,11 +1001,8 @@ fn identify_block(len: u64) -> Vec<u8> {
     w[101] = ((sectors >> 16) & 0xffff) as u16;
     w[102] = ((sectors >> 32) & 0xffff) as u16;
     w[103] = ((sectors >> 48) & 0xffff) as u16;
-    w[106] = 0x4000; // physical/logical sector size valid
-    w[107] = 0x0000; // logical sector size 512 * 2 = 1024? word107=0 => 512
-    w[108] = 0x0000;
-    w[118] = 0x0001;
-    w[209] = 0x4000; // alignment 4K
+    // Words 106/107/108/209 left zero: 512-byte logical/physical sectors (no 4K reporting;
+    // a half-filled 4K block confused storahci).
     w[217] = 0x0001; // nominal media rotation rate (non-rotating)
     w[222] = 0x1000; // SATA transport
     w[223] = 0x001f;
@@ -1320,11 +1336,16 @@ impl PciDeviceInfo for Ahci {
                             // controller re-init. Under EHYP_AHCI_CMDCR we keep the guest's full PxCMD value
                             // (incl. SUD/POD) and report CR when ST is set and FR when FRE is set.
                             if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() {
+                                // qemu's ich9-ahci keeps CR/FR set while ST/FRE are set (traced:
+                                // Windows storahci reads PxCMD 0xc017 and requires CR=1; clearing
+                                // it after the first command made storahci reset the port and loop
+                                // on MBR reads, never seeing the disk). AROS is the exception and
+                                // opts out with EHYP_AHCI_OLD_CMD.
                                 let mut v = port.cmd;
-                                if port.cmd & PX_CMD_ST != 0 && !port.cmd_seen {
+                                if port.cmd & PX_CMD_ST != 0 {
                                     v |= PX_CMD_CR;
                                 }
-                                if port.cmd & PX_CMD_FRE != 0 && !port.cmd_seen {
+                                if port.cmd & PX_CMD_FRE != 0 {
                                     v |= PX_CMD_FR;
                                 }
                                 v
