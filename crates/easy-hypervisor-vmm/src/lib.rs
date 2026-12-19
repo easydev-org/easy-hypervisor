@@ -791,7 +791,21 @@ pub(crate) fn pm_timer_ticks_clock(vm: &kvm_ioctls::VmFd) -> u32 {
     // (Bliss black screen; RIP sampler showed 4.4M samples in that single loop).
     // While the guest clock is non-positive, fall back to the monotonic host-clock base (the
     // same source the PM1 overflow status uses), and never go backwards at the hand-over.
-    let ticks = match vm.get_clock() {
+    let clk = vm.get_clock();
+    if std::env::var_os("EHYP_CLOCK_DIAG").is_some() {
+        use std::sync::{Mutex, OnceLock};
+        static LAST: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
+        let m = LAST.get_or_init(|| Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(99)));
+        let mut t = m.lock().unwrap_or_else(|e| e.into_inner());
+        if t.elapsed().as_millis() >= 1000 {
+            *t = std::time::Instant::now();
+            match &clk {
+                Ok(c) => eprintln!("CLOCK_DIAG clock={} flags={:#x}", c.clock, c.flags),
+                Err(e) => eprintln!("CLOCK_DIAG err={e}"),
+            }
+        }
+    }
+    let ticks = match clk {
         Ok(c) if c.clock > 0 => {
             ((c.clock as u128 * 3_579_545u128 / 1_000_000_000u128) as u32) & 0x00FF_FFFF
         }
