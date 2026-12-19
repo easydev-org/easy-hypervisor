@@ -631,6 +631,10 @@ pub struct Slot<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap> {
     /// rebalance and expects to read 0 back (qemu: @0x3c -> 0x100 after write 0). Returning the
     /// static ACPI GSI instead (0x0f) made the assigned IRQ and the reported line disagree.
     pub irq_line: u8,
+    /// PCI status register (config 0x06/0x07): sticky error bits cleared by writing 1 (W1C).
+    /// qemu's pci_default_write_config clears them on `@0x6 <- 0xf900`. We keep 0 (no error bits)
+    /// and simply absorb W1C writes; CAPABILITIES_LIST (0x10) stays set when caps exist.
+    pub status_w1c: u16,
 }
 
 /// The host bridge: a flat list of slots (single bus, like a microvm's one PCI bus).
@@ -674,6 +678,7 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             rom_base: 0,
             command: 0,
             irq_line,
+            status_w1c: 0,
         });
     }
 
@@ -742,13 +747,10 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             0x04 => (slot.command & 0xff) as u8, // command low
             0x05 => (slot.command >> 8) as u8,   // command high
             0x06 => {
-                if caps.is_some() {
-                    0x10
-                } else {
-                    0x00
-                }
-            } // status low: CAPABILITIES_LIST
-            0x07 => 0x00,                        // status high
+                (slot.status_w1c & 0xff) as u8
+                    | if caps.is_some() { 0x10 } else { 0x00 }
+            } // status low: CAPABILITIES_LIST + sticky W1C bits
+            0x07 => (slot.status_w1c >> 8) as u8, // status high
             0x08 => slot.dev_obj.revision(), // revision id (0 = transitional/legacy)
             0x09 => pi,
             0x0a => sub,
@@ -841,15 +843,20 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
                 // and remembering writes below.
                 let v = if bar.probe {
                     // Sizing probe: report ~(size-1), with the low type bits: I/O keeps bit1..0 = 01,
-                    // memory keeps bit3..0 = 0.
+                    // memory keeps bit3..0 = 0; a 64-bit prefetchable BAR keeps 0xc (type 10 |
+                    // prefetchable bit2), matching qemu's virtio-blk-pci BAR4 probe (0xffffc00c).
                     let mask = !(bar.size - 1);
                     if bar.is_io {
                         (mask & !0x3u64) | 0x1
+                    } else if bar.is_64 {
+                        (mask & !0xfu64) | 0xc
                     } else {
                         mask & !0xfu64
                     }
                 } else if bar.is_io {
                     (bar.base & !0x3) | 0x1
+                } else if bar.is_64 {
+                    (bar.base & !0xfu64) | 0xc
                 } else {
                     bar.base & !0xf
                 };
@@ -939,6 +946,26 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
                 }
             }
             slot.command = cur & COMMAND_WMASK;
+            return;
+        }
+        // PCI status register (0x06/0x07): the error bits (detected parity / system error /
+        // master abort / target abort / signaled system error / DEVSEL timing) are W1C; the
+        // CAPABILITIES_LIST bit (0x10) is read-only. qemu's pci_default_write_config clears the
+        // sticky bits on `@0x6 <- 0xf900`; without this the OS's status write is a no-op.
+        if reg == 0x06 || reg == 0x07 {
+            const STATUS_W1C: u16 = 0xf900;
+            let mut cur = slot.status_w1c;
+            let b = val.to_le_bytes();
+            for (i, &byte) in b.iter().enumerate().take(len.min(4)) {
+                let off = reg.wrapping_add(i as u8);
+                if off == 0x06 {
+                    cur = (cur & 0xff00) | byte as u16;
+                } else if off == 0x07 {
+                    cur = (cur & 0x00ff) | ((byte as u16) << 8);
+                }
+            }
+            // Writing 1 clears the corresponding W1C bit; writing 0 leaves it unchanged.
+            slot.status_w1c &= !(cur & STATUS_W1C);
             return;
         }
         // Interrupt line register (0x3c): standard R/W byte. The OS writes the IRQ it assigned.

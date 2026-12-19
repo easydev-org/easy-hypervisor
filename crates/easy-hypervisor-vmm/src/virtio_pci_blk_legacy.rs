@@ -72,7 +72,7 @@ const MODERN_BAR_SIZE: u64 = 0x4000;
 // follow the BIR, so a dedicated BAR is transparent to them. Table at offset 0, PBA at 0x1000 (both
 // 8-byte aligned as the MSI-X cap requires).
 const MSIX_PBA_BAR_OFFSET: u64 = 0x1000;
-const MSIX_ENTRIES: usize = 2; // vector 0 = config, vector 1 = the (single) virtqueue
+const MSIX_ENTRIES: usize = 3; // qemu transitional virtio-blk-pci: table size 2 (3 vectors)
 const MSIX_PBA_SIZE: u64 = 0x1000;
 const MSIX_BAR_SIZE: u64 = MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE;
 
@@ -163,13 +163,14 @@ impl VirtioPciBlkLegacy {
         // modern windows + MSI-X. Each guest's own driver picks its transport; no per-OS knob.
         !self.legacy_mode
     }
-    /// Memory BAR index of the modern windows (shared layout rule; see virtio_pci_common).
+    /// Memory BAR index of the modern windows. The transitional shape mirrors qemu's
+    /// virtio-blk-pci: BAR0 = legacy I/O, BAR1 = MSI-X table/PBA, BAR4/5 = 64-bit modern windows.
     fn modern_bar_index(&self) -> u8 {
-        pc::modern_bar_index(self.is_transitional())
+        if self.is_transitional() { 4 } else { pc::modern_bar_index(false) }
     }
-    /// BAR index of the MSI-X table+PBA (shared layout rule; see virtio_pci_common).
+    /// BAR index of the MSI-X table+PBA (BAR1 in the qemu transitional shape).
     fn msix_bar_index(&self) -> u8 {
-        pc::msix_bar_index(self.is_transitional())
+        if self.is_transitional() { 1 } else { pc::msix_bar_index(false) }
     }
 
     pub fn new(disk: Box<dyn crate::disk::Disk>, gsi: u32) -> std::io::Result<Self> {
@@ -290,11 +291,14 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
             return vec![Bar::io(LEGACY_IO_BAR_SIZE)];
         }
         if self.is_transitional() {
-            // TRUE transitional (qemu virtio-blk-pci): legacy I/O BAR0 + modern memory BAR1 + MSI-X BAR2.
+            // qemu transitional virtio-blk-pci shape: BAR0 legacy I/O, BAR1 MSI-X table+PBA,
+            // BAR2/3 unused, BAR4/5 64-bit modern windows (common/notify/isr/device).
             return vec![
                 Bar::io(LEGACY_IO_BAR_SIZE),
-                Bar::mem(MODERN_BAR_SIZE),
-                Bar::mem(MSIX_BAR_SIZE),
+                Bar::mem(0x1000),
+                Bar::mem(0),
+                Bar::mem(0),
+                Bar::mem64(MODERN_BAR_SIZE),
             ];
         }
         // Pure modern virtio-pci (device id 0x1042, revision 1), like Cloud Hypervisor:
@@ -354,14 +358,53 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
         if self.legacy_mode {
             return None;
         }
-        Some(pc::build_caps(
-            self.modern_bar_index(),
-            self.msix_bar_index(),
-            MSIX_ENTRIES as u16,
-            self.msix_enable,
-            self.msix_function_mask,
-            true,
-        ))
+        if !self.is_transitional() {
+            return Some(pc::build_caps(
+                self.modern_bar_index(),
+                self.msix_bar_index(),
+                MSIX_ENTRIES as u16,
+                self.msix_enable,
+                self.msix_function_mask,
+                true,
+            ));
+        }
+        // qemu-compatible transitional chain. qemu walks it from the head at 0x34 = 0x98:
+        //   0x98 MSI-X -> 0x84 PCI_CFG (type 5) -> 0x70 notify -> 0x60 device -> 0x50 ISR -> 0x40 common.
+        // Modern windows live in BAR4 (64-bit, 0x4000): common@0, notify@0x1000, isr@0x2000,
+        // device@0x3000 (matching our mmio dispatch offsets). MSI-X table/PBA live in BAR1.
+        let bar = self.modern_bar_index();
+        let mut caps = vec![0u8; 0x64]; // 0x40..0xA4
+        let mut put = |at: usize, cfg_type: u8, next: u8, len: u8, off: u32, wlen: u32, mult: Option<u32>| {
+            let c = &mut caps[at..at + 16];
+            c[0] = 0x09;
+            c[1] = next;
+            c[2] = len;
+            c[3] = cfg_type;
+            c[4] = bar;
+            c[8..12].copy_from_slice(&off.to_le_bytes());
+            c[12..16].copy_from_slice(&wlen.to_le_bytes());
+            if let Some(m) = mult {
+                caps[at + 16..at + 20].copy_from_slice(&m.to_le_bytes());
+            }
+        };
+        put(0x00, 1, 0x00, 16, 0x0000, 0x1000, None);       // common @0x40, next 0
+        put(0x10, 3, 0x40, 16, 0x2000, 0x1000, None);       // ISR @0x50, next 0x40
+        put(0x20, 4, 0x50, 16, 0x3000, 0x1000, None);       // device @0x60, next 0x50
+        put(0x30, 2, 0x60, 20, 0x1000, 0x1000, Some(1));    // notify @0x70, next 0x60
+        // PCI_CFG cap @0x84 (type 5, 20 bytes): qemu leaves bar/offset/len as 0 (disabled), next 0x70.
+        put(0x44, 5, 0x70, 20, 0, 0, None);
+        // MSI-X cap at 0x98 (offset 0x58 in this blob), next = 0x84.
+        let m = &mut caps[0x58..0x64];
+        m[0] = 0x11;
+        m[1] = 0x84;
+        let mut mc: u16 = (MSIX_ENTRIES as u16).saturating_sub(1);
+        if self.msix_function_mask { mc |= 1 << 14; }
+        if self.msix_enable { mc |= 1 << 15; }
+        m[2..4].copy_from_slice(&mc.to_le_bytes());
+        // table: BAR1 offset 0; PBA: BAR1 offset 0x800 (qemu layout).
+        m[4..8].copy_from_slice(&(self.msix_bar_index() as u32).to_le_bytes());
+        m[8..12].copy_from_slice(&((self.msix_bar_index() as u32) | 0x800).to_le_bytes());
+        Some(caps)
     }
 
     fn gsi(&self) -> Option<u32> {
@@ -413,21 +456,32 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
         if self.legacy_mode {
             return None; // no MSI-X cap in legacy mode
         }
-        let msix_at: u8 = 0x84;
+        let msix_at: u8 = if self.is_transitional() { 0x98 } else { 0x84 };
+        if self.is_transitional() && off == 0x34 {
+            return Some(0x98); // first capability in the qemu-ordered chain
+        }
         if off >= msix_at && off < msix_at + 12 {
-            let c = pc::msix_cap(
+            let mut c = pc::msix_cap(
                 self.msix_bar_index(),
                 MSIX_ENTRIES as u16,
                 self.msix_enable,
                 self.msix_function_mask,
             );
+            if self.is_transitional() {
+                // Match qemu's MSI-X cap byte-for-byte (and config_caps()): the cap is the head
+                // of the chain (next=0x84), and the PBA lives at BAR1 offset 0x800 (the BAR is
+                // 0x1000 bytes, so offset 0x1000 would be past its end and Windows rejects the
+                // MSI-X layout). MEASURED: qemu @0xa0 -> 0x801, ehyp returned 0x1001.
+                c[1] = 0x84;
+                c[8..12].copy_from_slice(&((self.msix_bar_index() as u32) | 0x800).to_le_bytes());
+            }
             return Some(c[(off - msix_at) as usize]);
         }
         None
     }
 
     fn config_write(&mut self, off: u8, val: u8) {
-        let msix_at: u8 = 0x84;
+        let msix_at: u8 = if self.is_transitional() { 0x98 } else { 0x84 };
         if std::env::var_os("EHYP_TRACE_LEGACY_BLK").is_some() && (msix_at..msix_at + 12).contains(&off) {
             eprintln!("VBLK_PCI_WR off={:#x} val={:#x}", off, val);
         }
@@ -971,7 +1025,44 @@ mod virtio_pci_blk_legacy_tests {
         let dev = VirtioPciBlkLegacy::new(Box::new(crate::disk::RawDisk::new(f).unwrap()), 15).unwrap();
         assert_eq!(dev.device_id(), 0x1001);
         assert_eq!(dev.revision(), 0);
-        assert_eq!(dev.bars().len(), 3);
+        // qemu transitional shape: BAR0 legacy I/O, BAR1 MSI-X, BAR4/5 64-bit modern windows.
+        assert_eq!(dev.bars().len(), 5);
         assert!(dev.bars()[0].is_io);
+        assert!(dev.bars()[4].is_64 && !dev.bars()[4].is_io);
+    }
+
+    #[test]
+    fn transitional_caps_match_qemu_layout() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("ehyp-vpblk-caps-{}", std::process::id()));
+        let f = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(true).open(&p).unwrap();
+        f.set_len(1 << 20).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let dev = VirtioPciBlkLegacy::new(Box::new(crate::disk::RawDisk::new(f).unwrap()), 15).unwrap();
+        // Head of the capability chain at 0x34 is 0x98 (MSI-X), like qemu's virtio-blk-pci.
+        assert_eq!(dev.config_read(0x34), Some(0x98));
+        let c = dev.config_caps().unwrap();
+        // MSI-X cap at 0x98 (blob offset 0x58): id 0x11, next 0x84, table size 2 (3 vectors),
+        // table BAR1 offset 0, PBA BAR1 offset 0x800.
+        assert_eq!(c[0x58], 0x11);
+        assert_eq!(c[0x59], 0x84);
+        assert_eq!(u16::from_le_bytes([c[0x5a], c[0x5b]]) & 0x07ff, 2);
+        assert_eq!(u32::from_le_bytes([c[0x5c], c[0x5d], c[0x5e], c[0x5f]]), 1);
+        assert_eq!(u32::from_le_bytes([c[0x60], c[0x61], c[0x62], c[0x63]]), 1 | 0x800);
+        // Common/ISR/device/notify/cfg chain walks 0x98 -> 0x84 -> 0x70 -> 0x60 -> 0x50 -> 0x40.
+        assert_eq!(c[0x00], 0x09); // common @0x40
+        assert_eq!(c[0x01], 0x00); // chain ends at common
+        assert_eq!(c[0x10], 0x09); // ISR @0x50
+        assert_eq!(c[0x11], 0x40);
+        assert_eq!(c[0x20], 0x09); // device @0x60
+        assert_eq!(c[0x21], 0x50);
+        assert_eq!(c[0x30], 0x09); // notify @0x70
+        assert_eq!(c[0x31], 0x60);
+        assert_eq!(c[0x44], 0x09); // PCI_CFG @0x84
+        assert_eq!(c[0x45], 0x70);
+        // Every virtio cap points at BAR4 (the 64-bit modern BAR).
+        for at in [0x00usize, 0x10, 0x20, 0x30, 0x44] {
+            assert_eq!(c[at + 4], 4);
+        }
     }
 }
