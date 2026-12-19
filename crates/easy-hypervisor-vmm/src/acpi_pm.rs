@@ -14,6 +14,12 @@
 
 pub const PM1_EVT: u16 = 0x600;
 pub const PM1_CNT: u16 = 0x604;
+/// ACPI GPE0 block (FADT GPE0_BLK / X_GPE0_BLK, 4 bytes): GPE0 status (0x620..0x621, W1C) and
+/// GPE0 enable (0x622..0x623). qemu q35 models this at 0x620 with no events pending; leaving it
+/// unmodeled made reads return 0xFF (all GPEs asserted) and Windows' ACPI/PCI stack reacted to
+/// phantom GPEs by re-balancing the PCI bus (BARs re-programmed, USB stopped) mid-install.
+pub const GPE0_BLK: u16 = 0x620;
+const GPE0_LEN: u16 = 4;
 
 const STS_TIMER: u16 = 0x0001;
 const STS_GLOBAL_LOCK: u16 = 0x0020;
@@ -32,6 +38,9 @@ pub struct AcpiPm {
     cnt: u16,
     /// Set when the guest requested S5 (soft off): SLP_EN with SLP_TYP == 5.
     pub power_off: bool,
+    /// GPE0 status (0x620, W1C) and enable (0x622) registers.
+    gpe0_sts: u16,
+    gpe0_en: u16,
 }
 
 impl AcpiPm {
@@ -41,12 +50,16 @@ impl AcpiPm {
             evt_en: 0,
             cnt: 0,
             power_off: false,
+            gpe0_sts: 0,
+            gpe0_en: 0,
         }
     }
 
     /// True if `port` is in the PM block we model (PM1a_EVT 0x600..0x603, PM1a_CNT 0x604..0x605).
     pub fn owns(port: u16) -> bool {
-        (PM1_EVT..PM1_EVT + 4).contains(&port) || (PM1_CNT..PM1_CNT + 2).contains(&port)
+        (PM1_EVT..PM1_EVT + 4).contains(&port)
+            || (PM1_CNT..PM1_CNT + 2).contains(&port)
+            || (GPE0_BLK..GPE0_BLK + GPE0_LEN).contains(&port)
     }
 
     /// Read a byte of the PM block at `port`. `timer_overflow` is the current PM-timer overflow flag
@@ -60,6 +73,10 @@ impl AcpiPm {
             0x603 => (self.evt_en >> 8) as u8,
             0x604 => (self.cnt & 0xff) as u8,
             0x605 => (self.cnt >> 8) as u8,
+            0x620 => (self.gpe0_sts & 0xff) as u8,
+            0x621 => (self.gpe0_sts >> 8) as u8,
+            0x622 => (self.gpe0_en & 0xff) as u8,
+            0x623 => (self.gpe0_en >> 8) as u8,
             _ => 0,
         }
     }
@@ -76,6 +93,10 @@ impl AcpiPm {
                 self.cnt = (self.cnt & 0x00ff) | ((value as u16) << 8);
                 self.check_power();
             }
+            0x620 => self.gpe0_sts &= !(value as u16),
+            0x621 => self.gpe0_sts &= !((value as u16) << 8),
+            0x622 => self.gpe0_en = (self.gpe0_en & 0xff00) | value as u16,
+            0x623 => self.gpe0_en = (self.gpe0_en & 0x00ff) | ((value as u16) << 8),
             _ => {}
         }
         // A 16-bit write can land as two byte writes (0x604 then 0x605) or directly as a word write to
@@ -134,6 +155,22 @@ mod tests {
         assert!(AcpiPm::owns(0x605));
         assert!(!AcpiPm::owns(0x608)); // PM timer is separate
         assert!(!AcpiPm::owns(0x60a));
+        assert!(AcpiPm::owns(0x620)); // GPE0 status
+        assert!(AcpiPm::owns(0x623)); // GPE0 enable
+        assert!(!AcpiPm::owns(0x624));
+    }
+
+    #[test]
+    fn gpe0_reads_zero_and_enable_roundtrips() {
+        let mut pm = AcpiPm::new();
+        for port in 0x620..=0x623 {
+            assert_eq!(pm.read(port, false), 0, "GPE0 port {port:#x} must start clear");
+        }
+        pm.write(0x622, 0x5a);
+        pm.write(0x623, 0xa5);
+        assert_eq!(pm.read(0x622, false), 0x5a);
+        assert_eq!(pm.read(0x623, false), 0xa5);
+        assert_eq!(pm.read(0x620, false), 0);
     }
 
     #[test]
