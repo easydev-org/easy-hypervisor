@@ -126,6 +126,21 @@ pub(crate) fn build_cpu_model(
         e
     };
     let is_amd = matches!(model, CpuModel::EpycRomeV3);
+    // qemu encodes the topology into leaf 4 EAX: bits 31:26 = max cores per package - 1,
+    // bits 25:14 = logical processors sharing the cache - 1 (each vCPU is its own core, no SMT,
+    // so both are ncpus-1; qemu -smp 1 -> 0x00000121, -smp 2 -> 0x04000121). The cached table
+    // below stores the -smp 2 shape; patch the topology fields for the actual vcpu count.
+    let topo = (ncpus.max(1) - 1).min(63);
+    let caches: Vec<[u32; 4]> = spec
+        .caches
+        .iter()
+        .map(|c| {
+            let level = (c[0] >> 5) & 0x7;
+            let share = if level == 3 { topo } else { 0 }; // L3 is shared package-wide
+            let eax = (c[0] & !0xFC00_0000 & !0x03FF_C000) | (topo << 26) | (share << 14);
+            [eax, c[1], c[2], c[3]]
+        })
+        .collect();
     let mut out: Vec<kvm_bindings::kvm_cpuid_entry2> = Vec::new();
 
     // ---- Leaf 0: max basic leaf + vendor ------------------------------------------------
@@ -158,11 +173,11 @@ pub(crate) fn build_cpu_model(
     out.push(ent(0x2, 0, [1, 0, 0, 0xFF], 0));
 
     // ---- Leaf 4: deterministic cache descriptors (model table, not host) ----------------
-    for (i, c) in spec.caches.iter().enumerate() {
+    for (i, c) in caches.iter().enumerate() {
         out.push(ent(0x4, i as u32, *c, 1));
     }
     // terminating subleaf
-    out.push(ent(0x4, spec.caches.len() as u32, [0, 0, 0, 0], 1));
+    out.push(ent(0x4, caches.len() as u32, [0, 0, 0, 0], 1));
 
     // ---- Leaf 5 (MONITOR/MWAIT): not part of these models ------------------------------
     out.push(ent(0x5, 0, [0, 0, 0, 0], 0));
@@ -262,10 +277,10 @@ pub(crate) fn build_cpu_model(
     ));
     if is_amd {
         // 0x8000001D: AMD cache topology, same descriptors as leaf 4.
-        for (i, c) in spec.caches.iter().enumerate() {
+        for (i, c) in caches.iter().enumerate() {
             out.push(ent(0x8000_001d, i as u32, *c, 1));
         }
-        out.push(ent(0x8000_001d, spec.caches.len() as u32, [0, 0, 0, 0], 1));
+        out.push(ent(0x8000_001d, caches.len() as u32, [0, 0, 0, 0], 1));
         // 0x8000001E: AMD topology — extended APIC id = apic_id, 1 thread/core, node 0.
         out.push(ent(0x8000_001e, 0, [apic_id, 0, 0, 0], 0));
     }
@@ -295,18 +310,20 @@ struct ModelSpec {
 
 // qemu -cpu Skylake-Client-v4 -smp 2 leaf 4 (from a real qemu boot): L1D 32K 8-way,
 // L1I 32K 8-way, L2 256K 4-way, L3 8M 16-way sharing.
+// Topology fields (EAX bits 31:26 cores-1, bits 25:14 sharing-1) are patched per vcpu count
+// in build_cpu_model (qemu: -smp 1 -> 0x00000121, -smp 2 -> 0x04000121; L3 shares the package).
 const SKYLAKE_CACHES: &[[u32; 4]] = &[
-    [0x0400_0121, 0x01c0_003f, 0x0000_003f, 1],
-    [0x0400_0122, 0x01c0_003f, 0x0000_003f, 1],
-    [0x0400_0143, 0x03c0_003f, 0x0000_0fff, 1],
-    [0x0400_4163, 0x03c0_003f, 0x0000_3fff, 6],
+    [0x0000_0121, 0x01c0_003f, 0x0000_003f, 1],
+    [0x0000_0122, 0x01c0_003f, 0x0000_003f, 1],
+    [0x0000_0143, 0x03c0_003f, 0x0000_0fff, 1],
+    [0x0000_0163, 0x03c0_003f, 0x0000_3fff, 6],
 ];
-// qemu -cpu EPYC-Rome-v3 -smp 2 leaf 4.
+// qemu -cpu EPYC-Rome-v3 leaf 4.
 const EPYC_CACHES: &[[u32; 4]] = &[
-    [0x0400_0121, 0x01c0_003f, 0x0000_003f, 1],
-    [0x0400_0122, 0x01c0_003f, 0x0000_003f, 1],
-    [0x0400_0043, 0x01c0_003f, 0x0000_03ff, 0],
-    [0x0400_4163, 0x03c0_003f, 0x0000_3fff, 2],
+    [0x0000_0121, 0x01c0_003f, 0x0000_003f, 1],
+    [0x0000_0122, 0x01c0_003f, 0x0000_003f, 1],
+    [0x0000_0043, 0x01c0_003f, 0x0000_03ff, 0],
+    [0x0000_0163, 0x03c0_003f, 0x0000_3fff, 2],
 ];
 
 fn model_spec(m: CpuModel) -> ModelSpec {
@@ -641,18 +658,22 @@ mod tests {
     fn cache_leaves_are_model_defined() {
         // Intel host's leaf 4 (L1D/L1I/L2 1M/L3 1.5M) must not leak: the Skylake model reports
         // its own qemu-matched cache table, including new subleaves that are absent from the AMD host.
-        let intel = build(&intel_host(), CpuModel::SkylakeClientV4);
+        let intel = build(&intel_host(), CpuModel::SkylakeClientV4); // ncpus=1
         let l4 = find(&intel, 4, 0);
-        assert_eq!(l4.eax, 0x0400_0121, "L1D descriptor");
-        assert_eq!(find(&intel, 4, 2).eax, 0x0400_0143, "L2 descriptor");
-        assert_eq!(find(&intel, 4, 3).eax, 0x0400_4163, "L3 descriptor");
+        assert_eq!(l4.eax, 0x0000_0121, "qemu -smp 1 L1D descriptor (topology fields 0)");
+        assert_eq!(find(&intel, 4, 2).eax, 0x0000_0143, "L2 descriptor");
+        assert_eq!(find(&intel, 4, 3).eax, 0x0000_0163, "L3 descriptor");
         assert_eq!(find(&intel, 4, 4).eax, 0, "term");
         let amd = build(&amd_host(), CpuModel::SkylakeClientV4);
-        assert_eq!(find(&amd, 4, 0).eax, 0x0400_0121, "same on AMD host");
+        assert_eq!(find(&amd, 4, 0).eax, 0x0000_0121, "same on AMD host");
+        // 2 vCPUs: qemu -smp 2 shape (bits 31:26 = bits 25:14 = ncpus-1 = 1).
+        let two = build_cpu_model(&intel_host(), true, 0, 2, 2_300_000, CpuModel::SkylakeClientV4, false);
+        assert_eq!(find(&two, 4, 0).eax, 0x0400_0121, "qemu -smp 2 L1D");
+        assert_eq!(find(&two, 4, 3).eax, 0x0400_4163, "qemu -smp 2 L3");
         // EpycRome model uses the AMD cache table and AMD 0x8000001d leaf.
         let epyc = build(&amd_host(), CpuModel::EpycRomeV3);
-        assert_eq!(find(&epyc, 4, 2).eax, 0x0400_0043, "EPYC L2");
-        assert_eq!(find(&epyc, 0x8000_001d, 2).eax, 0x0400_0043, "EPYC 0x8000001d L2");
+        assert_eq!(find(&epyc, 4, 2).eax, 0x0000_0043, "EPYC L2");
+        assert_eq!(find(&epyc, 0x8000_001d, 2).eax, 0x0000_0043, "EPYC 0x8000001d L2");
     }
 
     #[test]
