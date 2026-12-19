@@ -118,6 +118,10 @@ struct Port {
     /// (qemu AHCIDevice.init_d2h_sent). While false, enabling PxCMD.FRE sends that FIS and
     /// raises PxIS.DHRS, which storahci waits for before probing the device.
     init_d2h_sent: bool,
+    /// qemu ahci_reset_port sets pr->sig = 0xFFFFFFFF and only ahci_init_d2h() (called when the
+    /// FIS receive engine starts) replaces it with the real signature. So right after an HBA
+    /// reset (GHC.HR), PxSIG reads 0xFFFFFFFF until the guest enables FRE.
+    hr_sig_reset: bool,
 }
 
 impl Port {
@@ -139,6 +143,7 @@ impl Port {
             smart_enabled: true,
             tfd: if atapi { 0x150 } else { 0x130 },
             init_d2h_sent: false,
+            hr_sig_reset: false,
         }
     }
 
@@ -158,12 +163,15 @@ impl Port {
             smart_enabled: true,
             tfd: 0x7f,
             init_d2h_sent: false,
+            hr_sig_reset: false,
         }
     }
 
     /// The signature the guest reads from PxSIG: a hard disk reports 0x101, a CD-ROM 0xEB140101.
     fn sig(&self) -> u32 {
-        if self.disk.is_none() {
+        if self.hr_sig_reset {
+            0xFFFF_FFFF // qemu ahci_reset_port sets 0xFFFFFFFF until init D2H FIS
+        } else if self.disk.is_none() {
             0 // no device attached: PxSIG reads 0 (qemu empty port)
         } else if self.atapi {
             SIG_ATAPI
@@ -1220,7 +1228,9 @@ fn words_to_bytes(w: &[u16; 256]) -> Vec<u8> {
 
 impl PciDeviceInfo for Ahci {
     fn reset(&mut self) {
-        self.ghc = 0;
+        // qemu ahci_reset(): GHC = HOST_CTL_AHCI_EN; each port ahci_reset_port -> irq_stat/mask 0,
+        // cmd = SPIN_UP|POWER_ON, tfdata 0x7F, sig 0xFFFFFFFF, init_d2h_sent false.
+        self.ghc = GHC_AE;
         self.msi_enabled = false;
         self.msi_addr = 0;
         self.msi_data = 0;
@@ -1236,8 +1246,9 @@ impl PciDeviceInfo for Ahci {
             p.irq_asserted = false;
             p.cmd_seen = false;
             p.smart_enabled = true;
-            p.tfd = if p.disk.is_some() { if p.atapi { 0x150 } else { 0x130 } } else { 0x7f };
+            p.tfd = 0x7f;
             p.init_d2h_sent = false;
+            p.hr_sig_reset = true;
         }
     }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
@@ -1462,15 +1473,12 @@ impl PciDeviceInfo for Ahci {
                 }
             }
             GHC => {
-                // MEASURED (qemu ich9-ahci): GHC.AE (bit31) is a hardwired read-only 1; qemu returns
-                // 0x80000000 even right after the guest writes 0 to GHC. We returned 0, and after its
-                // HBA reset AROS reads GHC=0 and stops (never re-enables the controller). EHYP_AHCI_GHC_AE
-                // reports AE=1 unconditionally.
-                if std::env::var_os("EHYP_AHCI_GHC_AE").is_some() {
-                    self.ghc | GHC_AE
-                } else {
-                    self.ghc
-                }
+                // qemu ahci_reset() sets control_regs.ghc = HOST_CTL_AHCI_EN (0x80000000) and
+                // ahci_mem_write forces AE on every non-reset write: `ghc = (val & 0x3) | AE`.
+                // CAP has HOST_CAP_AHCI (SAM=1), so AE is read-only 1 (ICH9 AHCI 1.0 spec).
+                // MEASURED (Windows storahci): it writes GHC=1 (HR) and then READS GHC back; ehyp
+                // returned 0x0, qemu returns 0x80000000. Sticking AE into the stored value matches.
+                self.ghc | GHC_AE
             }
             // Global Interrupt Status: bit N = port N has an interrupt pending (if enabled). NetBSD's
             // ahci_intr() loops `while ((is = READ(AHCI_IS)))` and ONLY then calls
@@ -1605,19 +1613,29 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
             // "wd0d: device timeout reading fsbn ... (corrected)" during fsck.
             IS => {}
             GHC => {
-                if val & GHC_HR != 0 {
-                    self.ghc = 0;
+                if (val & 1) != 0 {
+                    // qemu ahci_reset(): GHC = HOST_CTL_AHCI_EN, every port reset via ahci_reset_port.
+                    self.ghc = GHC_AE;
+                    self.pending_msi = None;
                     for p in self.ports.iter_mut() {
-                        // MEASURED (qemu ich9-ahci after HBA reset): PxCMD reads 0x6 (SUD|POD = bits
-                        // 1|2) with ST/FRE clear. We zeroed it; AROS then wrote PxCMD=0 and stopped.
+                        // qemu ahci_reset: irq_stat=0, irq_mask=0, scr_ctl=0,
+                        // cmd = PORT_CMD_SPIN_UP | PORT_CMD_POWER_ON (0x6).
+                        // ahci_reset_port: tfdata=0x7F, sig=0xFFFFFFFF, cmd_issue=0,
+                        // init_d2h_sent=false (the D2H FIS + real sig/tfdata arrive when
+                        // the guest later enables the FIS receive engine).
                         p.cmd = if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() { 0x6 } else { 0 };
+                        p.ie = 0;
                         p.is = 0;
                         p.pending_ci = 0;
-                        p.tfd = if p.disk.is_some() { if p.atapi { 0x150 } else { 0x130 } } else { 0x7f };
+                        p.tfd = 0x7f;
                         p.init_d2h_sent = false;
+                        p.hr_sig_reset = true;
+                        p.irq_asserted = false;
+                        p.irq_last = None;
                     }
                 } else {
-                    self.ghc = val;
+                    // qemu: s->control_regs.ghc = (val & 0x3) | HOST_CTL_AHCI_EN;
+                    self.ghc = (val & 0x3) | GHC_AE;
                 }
             }
             o if Self::port_index(o).is_some() => {
@@ -1700,6 +1718,8 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                                 let _ = mem.write_bytes(fb + 0x40, &d);
                             }
                             self.ports[idx].init_d2h_sent = true;
+                            self.ports[idx].hr_sig_reset = false;
+                            self.ports[idx].tfd = if atapi { 0x150 } else { 0x130 };
                             self.ports[idx].is |= PX_IS_DHRS;
                         }
                         // qemu calls check_cmd() after a PxCMD write: if ST is now enabled, run any
