@@ -501,12 +501,12 @@ impl MicroVm {
         // Apply the configured CPU model (skylake-client-v4 | x86-64-v3 | epyc-rome-v3 | host).
         // `host` passes KVM's supported CPUID through unchanged.
         if self.cpu_model != easy_hypervisor_config::CpuModel::Host {
-            // Synthesize model-declared leaves the host's KVM table lacks (0x15/0x16 on AMD
-            // hosts), then apply the model transform over the full entry vector.
-            let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().to_vec();
-            cpumodel::add_missing_tsc_leaves(&mut v, self.cpu_model);
-            cpumodel::apply_cpu_model_n(
-                &mut v,
+            // Build the guest CPUID from the closed model spec. The host KVM table is consulted
+            // ONLY for KVM capability masks, the hardware XSAVE layout (leaf 0xD) and KVM's own
+            // hypervisor leaves; identity/topology/cache/legacy leaves are model-defined so two
+            // hosts of different vendors produce the same guest CPUID (see build_cpu_model).
+            let v = cpumodel::build_cpu_model(
+                cpuid.as_slice(),
                 TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed),
                 0,
                 self.vcpus as u32,
@@ -514,12 +514,6 @@ impl MicroVm {
                 self.cpu_model,
                 self.acpi_flags.madt_xapic && !self.acpi_flags.madt_both,
             );
-            // KVM's supported-CPUID table only carries leaf 0xB subleaf 0 (SMT); add the Core-level
-            // subleaf (EBX = vcpus) and terminator so firmware (OVMF MpInitLib) and OS SMP bring-up
-            // agree with MADT/leaf1 on the CPU count. MEASURED: without it OVMF built a 1-entry
-            // CpuMpData table while still starting AP 1; the AP trampoline scanned the table for its
-            // APIC id, ran off the end into code, loaded a garbage stack pointer and triple-faulted.
-            cpumodel::ensure_topology_subleaves(&mut v, 0, self.vcpus as u32);
             if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
                 for (slot, ent) in cpuid2.as_mut_slice().iter_mut().zip(v.iter()) {
                     *slot = *ent;
@@ -545,6 +539,51 @@ impl MicroVm {
                 }
                 cpuid = cpuid2;
             }
+            }
+        }
+        // DIAGNOSTIC: `EHYP_CPUID_OVERRIDE=<file>` replaces the final CPUID table with entries
+        // parsed from a previous EHYP_CPUID_DUMP output. Lets us replay another host's guest-visible
+        // CPUID (e.g. an AMD CI runner) on this host to bisect host-dependent guest failures.
+        if let Ok(path) = std::env::var("EHYP_CPUID_OVERRIDE") {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = Vec::new();
+                for line in text.lines() {
+                    let line = line.trim();
+                    if !line.starts_with("CPUID ") {
+                        continue;
+                    }
+                    let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
+                    let mut ok = true;
+                    for tok in line.split_whitespace().skip(1) {
+                        let Some((k, val)) = tok.split_once('=') else { continue; };
+                        let x = match u32::from_str_radix(val.trim_start_matches("0x"), 16) {
+                            Ok(x) => x,
+                            Err(_) => { ok = false; break; }
+                        };
+                        match k {
+                            "fn" => e.function = x,
+                            "idx" => e.index = x,
+                            "flags" => e.flags = x,
+                            "eax" => e.eax = x,
+                            "ebx" => e.ebx = x,
+                            "ecx" => e.ecx = x,
+                            "edx" => e.edx = x,
+                            _ => {}
+                        }
+                    }
+                    if ok {
+                        v.push(e);
+                    }
+                }
+                if !v.is_empty() {
+                    if let Ok(mut c) = kvm_bindings::CpuId::new(v.len()) {
+                        for (slot, ent) in c.as_mut_slice().iter_mut().zip(v.iter()) {
+                            *slot = *ent;
+                        }
+                        cpuid = c;
+                        eprintln!("CPUID_OVERRIDE loaded {} entries from {}", v.len(), path);
+                    }
+                }
             }
         }
         // DIAGNOSTIC: `EHYP_CPUID_DUMP=1` prints the final CPUID table handed to KVM (one line per
