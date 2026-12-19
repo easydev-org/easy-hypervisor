@@ -547,6 +547,19 @@ impl MicroVm {
             }
             }
         }
+        // DIAGNOSTIC: `EHYP_CPUID_DUMP=1` prints the final CPUID table handed to KVM (one line per
+        // entry) to stderr/serve.log so guest-visible CPUID can be compared across hosts (e.g.
+        // Intel vs AMD CI runners) without attaching a debugger.
+        if std::env::var_os("EHYP_CPUID_DUMP").is_some() {
+            let mut ents: Vec<&kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().iter().collect();
+            ents.sort_by_key(|e| (e.function, e.index));
+            for e in ents {
+                eprintln!(
+                    "CPUID fn={:#010x} idx={:#x} flags={:#x} eax={:#010x} ebx={:#010x} ecx={:#010x} edx={:#010x}",
+                    e.function, e.index, e.flags, e.eax, e.ebx, e.ecx, e.edx
+                );
+            }
+        }
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
         // qemu sets KVM_SET_TSC_KHZ AFTER KVM_SET_CPUID2 (strace order). We used to do it before
