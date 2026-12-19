@@ -56,7 +56,12 @@ pub(crate) fn ensure_topology_subleaves(
             let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
             e.function = leaf;
             e.index = 1;
-            e.eax = 0; // shift: 0 (1 thread/core)
+            // EAX = number of bits to shift the x2APIC ID to get the NEXT level's
+            // (package) id: for N cores that is ceil(log2(N)). MEASURED: leaving it 0
+            // (the SMT-level value) made Linux's topology parser (topology_parse_cpuid)
+            // spin forever on leaf 0xB subleaf 1 ("Topology domain shift 0 != 1"), because
+            // 2 logical processors were advertised with a 0-bit core field.
+            e.eax = ncpus.max(1).next_power_of_two().trailing_zeros();
             e.ebx = ncpus.max(1); // logical processors at Core level
             e.ecx = (2 << 8) | 0; // level type = 2 (Core)
             e.edx = apic_id;
@@ -661,7 +666,7 @@ mod tests {
         let b1 = find(&v, 0xb, 1);
         assert_eq!(b1.ebx, 2, "Core level reports both logical processors");
         assert_eq!(b1.ecx, 0x200, "Core level type");
-        assert_eq!(b1.eax, 0, "1 thread per core -> shift 0");
+        assert_eq!(b1.eax, 1, "2 cores -> next level at shift 1");
         let b2 = find(&v, 0xb, 2);
         assert_eq!(b2.ebx, 0, "terminator subleaf");
     }
