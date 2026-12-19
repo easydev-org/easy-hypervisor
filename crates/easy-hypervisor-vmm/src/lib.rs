@@ -784,12 +784,38 @@ fn pm_timer_ticks() -> u32 {
 /// Using ONE guest-clock source makes PM-timer and TSC advance together, as qemu's
 /// QEMU_CLOCK_VIRTUAL does. Fall back to the wall-clock base only if get_clock fails.
 pub(crate) fn pm_timer_ticks_clock(vm: &kvm_ioctls::VmFd) -> u32 {
-    match vm.get_clock() {
-        Ok(c) => {
-            let ns = c.clock.max(0) as u128;
-            ((ns * 3_579_545u128 / 1_000_000_000u128) as u32) & 0x00FF_FFFF
+    // MEASURED (AMD CI runners, host_is_intel=false): KVM_GET_CLOCK returns a non-positive
+    // `clock` before the guest clock is published. The old `.max(0)` clamped that to 0 forever,
+    // so the PM timer at port 0x608 read constant 0; OVMF's PM-timer wait loop (`in eax,dx` at
+    // 0xbff64591, rdx=0x608) never advanced and the firmware hung before the boot loader
+    // (Bliss black screen; RIP sampler showed 4.4M samples in that single loop).
+    // While the guest clock is non-positive, fall back to the monotonic host-clock base (the
+    // same source the PM1 overflow status uses), and never go backwards at the hand-over.
+    let ticks = match vm.get_clock() {
+        Ok(c) if c.clock > 0 => {
+            ((c.clock as u128 * 3_579_545u128 / 1_000_000_000u128) as u32) & 0x00FF_FFFF
         }
-        Err(_) => pm_timer_ticks(),
+        _ => pm_timer_ticks(),
+    };
+    // Monotonic floor: at most advance by host elapsed since the previous read, so a source
+    // hand-over (host-clock base -> guest clock) cannot jump backwards and stall a wait loop.
+    {
+        use std::sync::{Mutex, OnceLock};
+        static LAST: OnceLock<Mutex<(u32, std::time::Instant)>> = OnceLock::new();
+        let m = LAST.get_or_init(|| Mutex::new((ticks, std::time::Instant::now())));
+        let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+        let floor = st.0.wrapping_add(
+            ((st.1.elapsed().as_nanos() as u128 * 3_579_545u128 / 1_000_000_000u128) as u32)
+                & 0x00FF_FFFF,
+        ) & 0x00FF_FFFF;
+        let out = if ((ticks.wrapping_sub(floor) as i32) as u32 & 0x8000_0000) != 0 {
+            floor
+        } else {
+            ticks
+        };
+        st.0 = out;
+        st.1 = std::time::Instant::now();
+        out
     }
 }
 
