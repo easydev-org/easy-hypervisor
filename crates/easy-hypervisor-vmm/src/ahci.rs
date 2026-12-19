@@ -283,10 +283,15 @@ impl Ahci {
         let prdt_len = ((hdr[2] as u16) | ((hdr[3] as u16) << 8)) as u64 + 1; // 0-based count
 
         let mut status = TFD_READY;
-        // qemu's ich9-ahci completes ATA (disk) commands with a Set Device Bits FIS
-        // (PxIS.SDBS = 0x8) — traced on Windows storahci, which polls PxIS and only advances
-        // when it sees SDBS. ATAPI commands complete with DHRS/PSS (0x3).
-        let mut is = if atapi { PX_IS_DHRS } else { PX_IS_SDBS };
+        // qemu ich9-ahci completion type (traced on Windows storahci):
+        //   DMA commands (READ/WRITE DMA EXT 0x25/0x35, DMA 0xC8/0xCA, NCQ 0x60/0x61)
+        //     -> Set Device Bits FIS, PxIS = 0x8 (SDBS)
+        //   PIO commands (IDENTIFY 0xEC, READ/WRITE SECTORS 0x24/0x34, SMART 0xB0, FLUSH 0xEA,
+        //     SET FEATURES 0xEF)
+        //     -> PIO Setup FIS, PxIS = 0x3 (DHRS|PSS)
+        //   ATAPI -> DHRS/PSS as before.
+        let is_dma = !atapi && matches!(command, 0x25 | 0x35 | 0xC8 | 0xCA | 0x60 | 0x61);
+        let mut is = if !atapi && is_dma { PX_IS_SDBS } else { PX_IS_DHRS };
         let mut xfer: u32 = 0;
         // EHYP_AHCI_PSS / qemu semantics: a successful ATAPI command completes with a PIO Setup FIS
         // (PxIS.PSS set, FIS type 0x3D at received-FIS offset 0x20). MEASURED (ReactOS): its AHCI
@@ -461,7 +466,7 @@ impl Ahci {
                     // SMART: only READ DATA (feature 0xD0) has a data phase; return a 512-byte
                     // structure with the required revision header (00 01) and a valid word checksum.
                     // Other SMART subcommands complete with no data.
-                    if feat_low == 0xD0 {
+                    if matches!(feat_low, 0xD0 | 0xD1 | 0xD8 | 0xDA) {
                         let mut data = vec![0u8; 512];
                         data[0] = 0x00;
                         data[1] = 0x01;
@@ -490,8 +495,9 @@ impl Ahci {
             }
         }
 
-        // PxIS.PSS (PIO Setup FIS) belongs to ATAPI PIO only. ATA DMA completes with SDBS alone
-        // (qemu trace on storahci: PxIS reads exactly 0x8 after READ DMA EXT; 0xa is rejected).
+        if xfer > 0 && is & PX_IS_DHRS != 0 && is & PX_IS_PSS == 0 {
+            is |= PX_IS_PSS;
+        }
         self.complete(p, status, is);
         // Write PRDBC (bytes transferred) into the command header (offset 4). NetBSD/OpenBSD-style
         // AHCI drivers set AT_XFDONE from cmdh_prdbc != 0; leaving it 0 makes an IDENTIFY look like it
