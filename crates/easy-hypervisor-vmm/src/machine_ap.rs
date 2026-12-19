@@ -202,10 +202,9 @@ impl MicroVm {
                             set_msr(&ap_vcpu, 0x2ff, (1 << 11) | 0x6);
                             set_msr(&ap_vcpu, 0x1a0, 1); // MISC_ENABLE fast-string
                             set_msr(&ap_vcpu, 0x6e0, 0); // TSC_DEADLINE cleared
-                            if host_is_intel {
-                                set_msr(&ap_vcpu, 0xFE, 0x508);       // MTRRcap (Intel)
-                                set_msr(&ap_vcpu, 0x10a, 0xc02a0eb);  // IA32_ARCH_CAPABILITIES (Intel-only)
-                            }
+                            // Per-entry, errors ignored: attempt on every host (see BSP comment).
+                            set_msr(&ap_vcpu, 0xFE, 0x508);       // MTRRcap (Intel)
+                            set_msr(&ap_vcpu, 0x10a, 0xc02a0eb);  // IA32_ARCH_CAPABILITIES (Intel-only)
                         }
                         // Do NOT pre-enable the AP's LAPIC here: a matching qemu/KVM AP starts in
                         // KVM_MP_STATE_UNINITIALIZED and KVM_RUN blocks (EAGAIN) until the BSP's INIT/SIPI

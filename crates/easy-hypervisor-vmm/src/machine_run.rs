@@ -679,12 +679,14 @@ impl MicroVm {
             set_msr(&vcpu, 0x1a0, 1); // MISC_ENABLE fast-string (portable boot hint)
             set_msr(&vcpu, 0x10, 0);  // IA32_TSC = 0 (CH parity)
             set_msr(&vcpu, 0x6e0, 0); // TSC_DEADLINE cleared
-            if host_is_intel {
-                set_msr(&vcpu, 0xFE, 0x508);              // MTRRcap (read-only, Intel)
-                set_msr(&vcpu, 0x8b, 0xd00042100000000);  // IA32_BIOS_SIGN_ID (Intel)
-                set_msr(&vcpu, 0x10a, 0xc02a0eb);         // IA32_ARCH_CAPABILITIES (Intel-only)
-                set_msr(&vcpu, 0x345, 0x2000);            // PERF_CTL (Intel)
-            }
+            // Per-entry writes are individually ignored if KVM on this host rejects an MSR, so
+            // attempt the qemu boot MSRs on EVERY host vendor: gating them on host_is_intel left
+            // AMD hosts without whatever KVM does accept (e.g. ARCH_CAPABILITIES is emulated by
+            // KVM on AMD too and qemu writes it for -cpu host/Skylake).
+            set_msr(&vcpu, 0xFE, 0x508);              // MTRRcap (read-only, Intel)
+            set_msr(&vcpu, 0x8b, 0xd00042100000000);  // IA32_BIOS_SIGN_ID (Intel)
+            set_msr(&vcpu, 0x10a, 0xc02a0eb);         // IA32_ARCH_CAPABILITIES (Intel-only)
+            set_msr(&vcpu, 0x345, 0x2000);            // PERF_CTL (Intel)
             tracing::info!(host_is_intel, "boot MSRs applied (per-entry)");
         }
         // qemu additionally round-trips EVERY supported MSR (GET+SET of all ~135). Cloud Hypervisor
