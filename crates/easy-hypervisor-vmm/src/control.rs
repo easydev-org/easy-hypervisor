@@ -64,6 +64,19 @@ pub static RESET_GEN: AtomicU64 = AtomicU64::new(0);
 pub fn request_reset() {
     RESET_REQUESTED.store(true, Ordering::SeqCst);
     RESET_GEN.fetch_add(1, Ordering::SeqCst);
+    // Wake every AP out of KVM_RUN so its loop re-enters run() and sees the new RESET_GEN (a vCPU
+    // parked in HLT inside KVM_RUN would otherwise never check it, and would keep running the old
+    // kernel alongside the re-booted firmware).
+    if let Ok(tids) = AP_TIDS.lock() {
+        for &t in tids.iter() {
+            if t != 0 {
+                // SAFETY: t came from an AP thread's pthread_self(); pthread_kill only signals it.
+                unsafe {
+                    libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+                }
+            }
+        }
+    }
 }
 pub fn take_reset() -> bool {
     RESET_REQUESTED.swap(false, Ordering::SeqCst)
