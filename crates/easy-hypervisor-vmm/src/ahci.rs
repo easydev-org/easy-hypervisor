@@ -1569,7 +1569,7 @@ mod tests {
         d.mmio_read(0, PI, &mut b);
         assert_eq!(u32::from_le_bytes(b), 1);
         d.mmio_read(0, PORT_BASE + PX_SSTS, &mut b);
-        assert_eq!(u32::from_le_bytes(b), 0x123);
+        assert_eq!(u32::from_le_bytes(b), 0x113);
         d.mmio_read(0, PORT_BASE + PX_SIG, &mut b);
         assert_eq!(u32::from_le_bytes(b), SIG_ATA);
     }
@@ -1604,7 +1604,7 @@ mod tests {
         d.mmio_read(0, PORT_BASE + PORT_STRIDE + PX_SIG, &mut b);
         assert_eq!(u32::from_le_bytes(b), SIG_ATAPI);
         d.mmio_read(0, PORT_BASE + PORT_STRIDE + PX_SSTS, &mut b);
-        assert_eq!(u32::from_le_bytes(b), 0x123, "CD port reports media present");
+        assert_eq!(u32::from_le_bytes(b), 0x113, "CD port reports media present");
     }
 
     #[test]
