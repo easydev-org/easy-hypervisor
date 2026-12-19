@@ -574,7 +574,16 @@ pub(crate) fn apply_cpu_model_m(
                 // 52). Hardcoding 39 made OVMF report PhysMemAddressWidth=36 and Windows mis-size
                 // its page tables/PFN database (hang in MiComputeImagePteIndex / PFN lock spin).
                 e.eax = (48 << 8) | 46;
+                // EBX (threads-per-core / APIC id size) and EDX are AMD-only on Intel models;
+                // MEASURED on AMD CI hosts: KVM's supported 0x80000008 carries EBX=0x0100d200,
+                // which leaked into the Skylake guest as an "AMD topology layout" mismatch.
+                if !matches!(model, CpuModel::EpycRomeV3) {
+                    e.ebx = 0;
+                }
                 e.ecx = 0;
+                if !matches!(model, CpuModel::EpycRomeV3) {
+                    e.edx = 0;
+                }
             }
             0x8000_001e => {
                 if matches!(model, CpuModel::EpycRomeV3) {
@@ -868,6 +877,30 @@ mod tests {
         let mut host = vec![ent(0x0, 0, 0xd, 0x756e6547, 0x6c65746e, 0x49656e69)];
         add_missing_tsc_leaves(&mut host, CpuModel::Host);
         assert!(!host.iter().any(|e| e.function == 0x15));
+    }
+
+    #[test]
+    fn leaf_80000008_clears_amd_only_ebx_on_intel_model() {
+        // AMD hosts return 0x80000008 EBX with thread/APIC-id fields; the Intel model must not
+        // leak those into the guest.
+        let mut es = host_like();
+        for e in es.iter_mut().filter(|e| e.function == 0x8000_0008) {
+            *e = ent(0x8000_0008, 0, 0x3934, 0x0100_d200, 0, 0);
+        }
+        apply_cpu_model_m(&mut es, true, 0, 1, 0, CpuModel::SkylakeClientV4, false);
+        let l8 = find(&es, 0x8000_0008, 0);
+        assert_eq!(l8.eax, (48 << 8) | 46);
+        assert_eq!(l8.ebx, 0, "AMD-only EBX must not leak into Intel model");
+        assert_eq!(l8.ecx, 0);
+        assert_eq!(l8.edx, 0);
+
+        let mut epyc = host_like();
+        for e in epyc.iter_mut().filter(|e| e.function == 0x8000_0008) {
+            *e = ent(0x8000_0008, 0, 0x3934, 0x0100_d200, 0, 0);
+        }
+        apply_cpu_model_m(&mut epyc, true, 0, 1, 0, CpuModel::EpycRomeV3, false);
+        let e = find(&epyc, 0x8000_0008, 0);
+        assert_eq!(e.ebx, 0x0100_d200, "EpycRome model keeps AMD EBX");
     }
 
     #[test]
