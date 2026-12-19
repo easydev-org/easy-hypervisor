@@ -908,17 +908,24 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             }
             return;
         }
-        // Command register (0x04/0x05): persist the bits the guest sets.
+        // Command register (0x04/0x05): persist the bits the guest sets, masked like qemu's
+        // pci_init_wmask(): PCI_COMMAND_IO | MEMORY | MASTER | SERR | INTX_DISABLE = 0x0507.
+        // MEASURED (Windows 11 PnP rebalance with virtio-blk-pci): keeping the non-writable bits
+        // (OVMF had left bit4 "Memory Write and Invalidate" / bit5 "VGA palette snoop" set) made
+        // the command register read 0x17 where qemu reads 0x7/0x407.
+        const COMMAND_WMASK: u16 = 0x0507;
         if reg == 0x04 || reg == 0x05 {
+            let mut cur = slot.command;
             let b = val.to_le_bytes();
             for (i, &byte) in b.iter().enumerate().take(len.min(4)) {
                 let off = reg.wrapping_add(i as u8);
                 if off == 0x04 {
-                    slot.command = (slot.command & 0xff00) | byte as u16;
+                    cur = (cur & 0xff00) | byte as u16;
                 } else if off == 0x05 {
-                    slot.command = (slot.command & 0x00ff) | ((byte as u16) << 8);
+                    cur = (cur & 0x00ff) | ((byte as u16) << 8);
                 }
             }
+            slot.command = cur & COMMAND_WMASK;
             return;
         }
         // Expansion ROM BAR (0x30): latch the all-ones sizing probe, and accept an enable/base write.
