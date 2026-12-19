@@ -55,8 +55,15 @@ pub static VM_STOP: AtomicBool = AtomicBool::new(false);
 /// like qemu). Without it a guest that finishes first-boot setup and requests a reboot (Windows
 /// OOBE, OVMF ResetSystem2) stays stuck because the reset write is swallowed.
 pub static RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Monotonic warm-reset generation. Every vCPU (BSP and AP threads) reads it in its own run loop:
+/// when it changes, the BSP jumps to the firmware reset vector and each AP enters
+/// KVM_MP_STATE_UNINITIALIZED and waits for the BSP's INIT/SIPI (qemu machine reset semantics).
+/// A single one-shot `take_reset()` flag was WRONG for SMP: only the vCPU that consumed it reset,
+/// while the other vCPU kept executing the old kernel concurrently with the re-booted firmware.
+pub static RESET_GEN: AtomicU64 = AtomicU64::new(0);
 pub fn request_reset() {
     RESET_REQUESTED.store(true, Ordering::SeqCst);
+    RESET_GEN.fetch_add(1, Ordering::SeqCst);
 }
 pub fn take_reset() -> bool {
     RESET_REQUESTED.swap(false, Ordering::SeqCst)

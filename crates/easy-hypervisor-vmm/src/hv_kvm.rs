@@ -137,7 +137,11 @@ impl Vm for KvmVm {
     fn create_vcpu(&self, id: u32) -> Result<KvmVcpu, HvError> {
         self.vm
             .create_vcpu(id as u64)
-            .map(|vcpu| KvmVcpu { vcpu })
+            .map(|vcpu| KvmVcpu {
+                vcpu,
+                is_bsp: id == 0,
+                reset_gen_seen: crate::control::RESET_GEN.load(std::sync::atomic::Ordering::SeqCst),
+            })
             .map_err(|e| HvError::Backend(format!("KVM_CREATE_VCPU: {e}")))
     }
 }
@@ -145,12 +149,22 @@ impl Vm for KvmVm {
 /// A KVM vCPU conforming to [`Vcpu`].
 pub struct KvmVcpu {
     vcpu: VcpuFd,
+    /// True for the boot CPU (vCPU 0). Only the BSP jumps to the firmware reset vector on a
+    /// guest-requested warm reset (0xCF9); APs are parked in KVM_MP_STATE_UNINITIALIZED instead and
+    /// wait for the BSP's INIT/SIPI, exactly as qemu's machine reset does.
+    is_bsp: bool,
+    /// Last RESET_GEN this vCPU has acted on (AP warm-reset bookkeeping).
+    reset_gen_seen: u64,
 }
 
 impl KvmVcpu {
     /// Wrap an existing KVM vCPU fd (used to run an already-configured AP through the generic loop).
     pub fn from_vcpu_fd(vcpu: VcpuFd) -> Self {
-        KvmVcpu { vcpu }
+        KvmVcpu { vcpu, is_bsp: true, reset_gen_seen: crate::control::RESET_GEN.load(std::sync::atomic::Ordering::SeqCst) }
+    }
+    /// Wrap an AP vCPU fd (not the BSP: never jumps to the reset vector; parks on warm reset).
+    pub fn from_ap_vcpu_fd(vcpu: VcpuFd) -> Self {
+        KvmVcpu { vcpu, is_bsp: false, reset_gen_seen: crate::control::RESET_GEN.load(std::sync::atomic::Ordering::SeqCst) }
     }
     /// Borrow the underlying KVM vCPU fd.
     pub fn vcpu_fd(&self) -> &VcpuFd {
@@ -211,18 +225,42 @@ impl KvmVcpu {
     /// Perform a guest-requested warm reset (0xCF9) if one is pending. Called at the top of run()
     /// so we hold `&mut self.vcpu` with no borrow conflict.
     fn maybe_warm_reset(&mut self) {
-        if std::env::var_os("EASY_HYPERVISOR_NO_WARM_RESET").is_some()
-            || !crate::control::take_reset()
-        {
+        if std::env::var_os("EASY_HYPERVISOR_NO_WARM_RESET").is_some() {
             return;
         }
-        match self.reset_to_vector() {
-            Ok(()) => tracing::info!("system reset: vCPU -> firmware reset vector (0xFFFFFFF0)"),
-            Err(e) => tracing::warn!(err = %e, "warm reset failed"),
+        if self.is_bsp {
+            if !crate::control::take_reset() {
+                return;
+            }
+            match self.reset_to_vector() {
+                Ok(()) => tracing::info!("system reset: vCPU -> firmware reset vector (0xFFFFFFF0)"),
+                Err(e) => tracing::warn!(err = %e, "warm reset failed"),
+            }
+            // Signal the BSP loop that a guest reset occurred, so it resets the device model too.
+            crate::control::DEVICE_RESET_PENDING
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.reset_gen_seen = crate::control::RESET_GEN.load(std::sync::atomic::Ordering::SeqCst);
+            return;
         }
-        // Signal the BSP loop that a guest reset occurred, so it resets the device model too.
-        crate::control::DEVICE_RESET_PENDING
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // AP: on a new warm-reset generation, drop out of the old kernel and enter the KVM
+        // "uninitialized" MP state. KVM_RUN then blocks until the BSP's INIT/SIPI brings this AP
+        // back up; without this the AP kept executing the pre-reset kernel concurrently with the
+        // re-booted firmware (the AMD CI failure: stale kernel activity interleaved with OVMF).
+        let gen = crate::control::RESET_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        if gen != self.reset_gen_seen {
+            self.reset_gen_seen = gen;
+            // Also reset architectural state so nothing stale leaks into the new boot before the
+            // BSP's INIT arrives.
+            let _ = self.reset_to_vector();
+            let mp = kvm_bindings::kvm_mp_state {
+                mp_state: kvm_bindings::KVM_MP_STATE_UNINITIALIZED,
+            };
+            if let Err(e) = self.vcpu.set_mp_state(mp) {
+                tracing::warn!(err = %e, "AP warm reset: set_mp_state(UNINITIALIZED) failed");
+            } else {
+                tracing::info!("AP warm reset: parked in KVM_MP_STATE_UNINITIALIZED (awaiting INIT/SIPI)");
+            }
+        }
     }
 }
 

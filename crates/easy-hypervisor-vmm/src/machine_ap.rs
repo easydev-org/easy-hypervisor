@@ -227,7 +227,7 @@ impl MicroVm {
                     });
                     // Run the AP through the SAME generic loop as the BSP (vp::run_vp_with): the
                     // borrowed-exit form (no copy-back), so IO reads write straight into kvm_run.
-                    let mut ap_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(ap_vcpu);
+                    let mut ap_hv = crate::hv_kvm::KvmVcpu::from_ap_vcpu_fd(ap_vcpu);
                     let devs = devs_ap.clone();
                     let ctx = ctx_ap.clone();
                     let _ = crate::vp::run_vp_with(
