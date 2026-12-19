@@ -1272,6 +1272,24 @@ impl MicroVm {
         static RIP_RING: std::sync::OnceLock<
             std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64, u64, u64)>>,
         > = std::sync::OnceLock::new();
+        // DIAGNOSTIC: EHYP_KICK_US=<microseconds> spawns a thread that sends SIGUSR1 to the BSP
+        // every N us. Combined with EHYP_RIP_SAMPLE this samples the guest even when it runs a
+        // pure CPU loop or sits halted with no I/O exits (which is exactly when the RIP ring goes
+        // silent). Diagnostic only; default off.
+        if let Ok(v) = std::env::var("EHYP_KICK_US") {
+            if let Ok(us) = v.parse::<u64>() {
+                if us > 0 {
+                    std::thread::spawn(move || loop {
+                        std::thread::sleep(std::time::Duration::from_micros(us));
+                        let t = crate::control::BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+                        if t != 0 {
+                            // SAFETY: t is the BSP pthread_t; pthread_kill only signals it.
+                            unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+                        }
+                    });
+                }
+            }
+        }
         let _ = crate::vp::run_vp_with(
             &mut bsp_hv,
             // before_run: cooperative yield, stop, pause + snapshot, top-of-loop IRQ drive, timer publish.
