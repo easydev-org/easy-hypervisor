@@ -1269,6 +1269,9 @@ impl MicroVm {
         static STEP_RING: std::sync::OnceLock<
             std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64, u64, u64, u64, u64)>>,
         > = std::sync::OnceLock::new();
+        static RIP_RING: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64, u64, u64, u64, u64)>>,
+        > = std::sync::OnceLock::new();
         let _ = crate::vp::run_vp_with(
             &mut bsp_hv,
             // before_run: cooperative yield, stop, pause + snapshot, top-of-loop IRQ drive, timer publish.
@@ -1485,12 +1488,11 @@ impl MicroVm {
                         }
                     }
                 }
-                static RIP_RING: std::sync::OnceLock<
-                    std::sync::Mutex<std::collections::VecDeque<(u64, u64, u64, u64)>>,
-                > = std::sync::OnceLock::new();
                 if std::env::var_os("EHYP_RIP_RING").is_some() {
                     if let Ok(r) = v.vcpu_fd().get_regs() {
-                        let cr3 = v.vcpu_fd().get_sregs().map(|s| s.cr3).unwrap_or(0);
+                        let sg = v.vcpu_fd().get_sregs().ok();
+                        let cr3 = sg.as_ref().map(|s| s.cr3).unwrap_or(0);
+                        let (cs_sel, cs_base) = sg.as_ref().map(|s| (s.cs.selector, s.cs.base)).unwrap_or((0, 0));
                         let ring = RIP_RING.get_or_init(|| {
                             std::sync::Mutex::new(std::collections::VecDeque::with_capacity(1 << 16))
                         });
@@ -1508,11 +1510,11 @@ impl MicroVm {
                             // covers only the last ~0.1 s - enough to see the spin but useless for
                             // how we got there. Deduplicating on RIP makes the same ring span the
                             // whole boot.
-                            if q.back().map(|b: &(u64, u64, u64, u64)| b.0) != Some(r.rip) {
+                            if q.back().map(|b: &(u64, u64, u64, u64, u64, u64, u64)| b.0) != Some(r.rip) {
                                 if q.len() >= (1 << 16) {
                                     q.pop_front();
                                 }
-                                q.push_back((r.rip, cr3, r.rsp, now_us));
+                                q.push_back((r.rip, cr3, r.rsp, now_us, r.rflags, cs_sel as u64, cs_base));
                             }
                         }
                         static DUMPED: std::sync::atomic::AtomicBool =
@@ -1535,10 +1537,10 @@ impl MicroVm {
                                     if let Some(ring) = RIP_RING.get() {
                                         if let Ok(q) = ring.lock() {
                                             let mut out = String::with_capacity(q.len() * 32);
-                                            for (rip, cr3, rsp, t) in q.iter() {
+                                            for (rip, cr3, rsp, t, rf, cs, cb) in q.iter() {
                                                 out.push_str(&format!(
-                                                    "rip={:#x} cr3={:#x} rsp={:#x} t={}us\n",
-                                                    rip, cr3, rsp, t
+                                                    "rip={:#x} cr3={:#x} rsp={:#x} t={}us rf={:#x} cs={:#x} csbase={:#x}\n",
+                                                    rip, cr3, rsp, t, rf, cs, cb
                                                 ));
                                             }
                                             let _ = std::fs::write("/tmp/ehyp_rip_ring.txt", out);
@@ -1761,6 +1763,20 @@ impl MicroVm {
             // on_exit: metrics + debug exit profile.
             |ex| {
                 if matches!(ex, crate::hv::Exit::Shutdown) {
+                    if let Some(ring) = RIP_RING.get() {
+                        if let Ok(q) = ring.lock() {
+                            if !q.is_empty() {
+                                eprintln!("RIP_RING shutdown: last {} entries:", q.len());
+                                let start = q.len().saturating_sub(400);
+                                for (rip, cr3, rsp, t, rf, cs, cb) in q.iter().skip(start) {
+                                    eprintln!(
+                                        "  RING rip={:#x} cr3={:#x} rsp={:#x} rf={:#x} cs={:#x} csbase={:#x} t={}us",
+                                        rip, cr3, rsp, rf, cs, cb, t
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if let Some(ring) = STEP_RING.get() {
                         if let Ok(q) = ring.lock() {
                             if !q.is_empty() {
