@@ -32,6 +32,45 @@ pub(crate) fn add_tsc_timing_leaf(entries: &mut Vec<kvm_bindings::kvm_cpuid_entr
     }
 }
 
+/// Ensure the x2APIC topology leaf 0xB carries every subleaf it must: KVM's supported-CPUID
+/// table only returns subleaf 0 (SMT, EBX=1), so `apply_cpu_model_m`'s `index == 1` branch never
+/// ran and the guest saw leaf 1 EBX = ncpus (logical processors) but leaf 0xB claiming 1 CPU.
+/// MEASURED: OVMF's MpInitLib enumerates CPUs from leaf 0xB and built a 1-entry CpuMpData table
+/// (APIC ID 0 only) while still starting AP 1; the AP trampoline scanned that table for its APIC
+/// id, ran off the end into code, loaded a garbage stack pointer and triple-faulted (BlissOS
+/// vcpus=2). Emit subleaf 1 (Core level, EBX=ncpus) plus the all-zero terminator subleaf 2, the
+/// same shape qemu exposes for `-smp N,cores=N,threads=1`.
+pub(crate) fn ensure_topology_subleaves(
+    entries: &mut Vec<kvm_bindings::kvm_cpuid_entry2>,
+    apic_id: u32,
+    ncpus: u32,
+) {
+    if ncpus <= 1 {
+        return;
+    }
+    for leaf in [0xbu32, 0x1fu32] {
+        if !entries.iter().any(|e| e.function == leaf) {
+            continue;
+        }
+        if !entries.iter().any(|e| e.function == leaf && e.index == 1) {
+            let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
+            e.function = leaf;
+            e.index = 1;
+            e.eax = 0; // shift: 0 (1 thread/core)
+            e.ebx = ncpus.max(1); // logical processors at Core level
+            e.ecx = (2 << 8) | 0; // level type = 2 (Core)
+            e.edx = apic_id;
+            entries.push(e);
+        }
+        if !entries.iter().any(|e| e.function == leaf && e.index == 2) {
+            let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
+            e.function = leaf;
+            e.index = 2; // terminator: all zero
+            entries.push(e);
+        }
+    }
+}
+
 #[cfg(test)]
 fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool) {
     apply_cpu_model_m(entries, tsc_deadline, 0, 1, 0, CpuModel::SkylakeClientV4, false)
@@ -608,6 +647,23 @@ mod tests {
         // EBX: logical processors = 1, initial APIC id = 0.
         assert_eq!((l1.ebx >> 16) & 0xff, 1, "1 logical processor");
         assert_eq!((l1.ebx >> 24) & 0xff, 0, "APIC id 0");
+    }
+
+    #[test]
+    fn topology_subleaf_1_is_added_when_kvm_only_gives_subleaf_0() {
+        let mut es = host_like();
+        // KVM's supported CPUID for this host has only leaf 0xB subleaf 0; drop 0x1F and the
+        // extra 0xB entries the fixture carries, then emulate that shape.
+        es.retain(|e| !(e.function == 0x1f || (e.function == 0xb && e.index != 0)));
+        apply_cpu_model(&mut es, true);
+        let mut v = es;
+        ensure_topology_subleaves(&mut v, 0, 2);
+        let b1 = find(&v, 0xb, 1);
+        assert_eq!(b1.ebx, 2, "Core level reports both logical processors");
+        assert_eq!(b1.ecx, 0x200, "Core level type");
+        assert_eq!(b1.eax, 0, "1 thread per core -> shift 0");
+        let b2 = find(&v, 0xb, 2);
+        assert_eq!(b2.ebx, 0, "terminator subleaf");
     }
 
     #[test]

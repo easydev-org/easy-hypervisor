@@ -86,6 +86,16 @@ impl FwCfg {
         self.items.insert(FW_CFG_MAX_CPUS, cpus.to_le_bytes().to_vec());
     }
 
+    /// Set FW_CFG_NB_CPUS (key 0x0005) to the number of present CPUs. OVMF's MpInitLib reads this
+    /// (not MAX_CPUS) to size its CpuMpData processor table. MEASURED: with NB_CPUS left at the
+    /// constructor default of 1 while vcpus=2, OVMF built a 1-entry table (APIC ID 0 only) but the
+    /// platform still issued INIT/SIPI to AP 1; the AP trampoline scanned the table for its APIC id,
+    /// ran off the end into code, loaded a garbage stack pointer and triple-faulted (BlissOS and
+    /// Linux with vcpus=2 both died before the OS kernel). qemu sets NB_CPUS = smp.cpus.
+    pub fn set_nb_cpus(&mut self, cpus: u32) {
+        self.items.insert(FW_CFG_NB_CPUS, (cpus as u16).to_le_bytes().to_vec());
+    }
+
     pub fn set_ram_size(&mut self, bytes: u64) {
         self.items.insert(0x03, bytes.to_le_bytes().to_vec());
     }

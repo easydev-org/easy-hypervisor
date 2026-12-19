@@ -510,6 +510,19 @@ impl MicroVm {
                 self.cpu_model,
                 self.acpi_flags.madt_xapic && !self.acpi_flags.madt_both,
             );
+            // KVM's supported-CPUID table only carries leaf 0xB subleaf 0 (SMT); add the Core-level
+            // subleaf (EBX = vcpus) and terminator so firmware (OVMF MpInitLib) and OS SMP bring-up
+            // agree with MADT/leaf1 on the CPU count. MEASURED: without it OVMF built a 1-entry
+            // CpuMpData table while still starting AP 1; the AP trampoline scanned the table for its
+            // APIC id, ran off the end into code, loaded a garbage stack pointer and triple-faulted.
+            let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().to_vec();
+            cpumodel::ensure_topology_subleaves(&mut v, 0, self.vcpus as u32);
+            if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
+                for (slot, ent) in cpuid2.as_mut_slice().iter_mut().zip(v.iter()) {
+                    *slot = *ent;
+                }
+                cpuid = cpuid2;
+            }
         }
         // = KVM PV TIMING INFO (CPUID 0x40000010): TSC + local-APIC bus frequency ==========
         // MEASURED/参照 CH (arch/src/x86_64/mod.rs): the host's KVM supported-CPUID does NOT include

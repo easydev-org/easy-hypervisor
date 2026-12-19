@@ -731,6 +731,7 @@ impl MicroVm {
         fwc.set_ram_size(ram_size_for_fw); // FW_CFG_RAM_SIZE = total guest RAM
         // FW_CFG_MAX_CPUS must agree with NB_CPUS or SeaBIOS smp_setup() spins forever.
         fwc.set_max_cpus(config.vcpus.max(1) as u32);
+        fwc.set_nb_cpus(config.vcpus.max(1) as u32);
         // Firmware console selection (FW_CFG_NOGRAPHIC): no display -> serial console on COM1.
         fwc.set_nographic(display_configured(config) == false);
         // edk2 OvmfPkg reads "etc/sercon-port" (u16 LE I/O port) to add a serial console to ConOut.
