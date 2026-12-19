@@ -892,24 +892,38 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             for bar in slot.bars.iter_mut() {
                 let width = if bar.is_64 && !bar.is_io { 8u32 } else { 4u32 };
                 if (reg as u32) >= byte_off && (reg as u32) < byte_off + width {
-                    let shift = ((reg as u32) - byte_off) * 8;
-                    // Sizing probe detection. A guest writes all-ones to a BAR to read back its size
-                    // (PCI 3.0 6.2.5.1). But it does NOT write a raw 0xFFFFFFFF: the low type/decode
-                    // bits are forced to the BAR's type, so a MEMORY BAR's probe value is 0xFFFFFFF0
-                    // and an I/O BAR's is 0xFFFFFFFD/0xFFFFFFFF. MEASURED (OpenBSD): matching only
-                    // exact 0xFFFFFFFF missed its 0xFFFFFFF0 memory probe, so we stored 0xfffffff0 as
-                    // the base, OpenBSD read back a bogus size, and vioblk_attach faulted on a bad
-                    // device-config mapping. Match the masked form.
-                    let is_probe = if bar.is_io {
-                        (val & !0x3) == 0xFFFF_FFFC
-                    } else {
-                        (val & !0xf) == 0xFFFF_FFF0
-                    };
+                    let rel = (reg as u32) - byte_off; // 0 = low dword, 4 = high dword (64-bit BAR)
+                    let shift = rel * 8;
+                    // Sizing probe detection applies to the LOW dword only. A guest writes all-ones
+                    // to a BAR to read back its size (PCI 3.0 6.2.5.1); the low type/decode bits are
+                    // forced to the BAR's type (memory 0xFFFFFFF0 / I/O 0xFFFFFFFD). For a 64-bit
+                    // BAR the high dword write of 0xFFFFFFFF is the second half of the probe and must
+                    // not be treated as a new probe or as an address.
+                    let is_probe = rel == 0
+                        && if bar.is_io {
+                            (val & !0x3) == 0xFFFF_FFFC
+                        } else {
+                            (val & !0xf) == 0xFFFF_FFF0
+                        };
                     if is_probe {
                         bar.probe = true; // next read reports the size mask
-                    } else {
+                    } else if bar.is_64 && !bar.is_io && rel == 4 {
+                        // High dword of a 64-bit BAR: address bits 32..63 are ALL writable (masking
+                        // the low 4 bits here cleared e.g. base 0x800000000 -> 0x0).
+                        if !bar.probe {
+                            bar.base = (bar.base & 0xFFFF_FFFF) | ((val as u64) << 32);
+                            tracing::info!(
+                                dev,
+                                reg = format!("{:#x}", reg),
+                                base = format!("{:#x}", bar.base),
+                                is64 = bar.is_64,
+                                is_io = bar.is_io,
+                                "BAR programmed"
+                            );
+                        }
+                    } else if !(bar.is_64 && !bar.is_io && bar.probe) {
                         bar.probe = false;
-                        // Program the (low 32 bits of the) base.
+                        // Program the low 32 bits of the base (low 4 bits are type/decode flags).
                         let w = (val & 0xFFFF_FFFF) as u64;
                         let clear = !((0xFFFF_FFFFu64) << shift);
                         bar.base = (bar.base & clear) | ((w & !0xf) << shift);

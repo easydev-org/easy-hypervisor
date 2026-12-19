@@ -77,6 +77,28 @@ pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)], eisa_
         res.extend_from_slice(&0u32.to_le_bytes()); // translation
         res.extend_from_slice(&win_len.to_le_bytes());
     }
+    // 64-bit PCI MMIO window (QWord Memory, tag 0x8A): OVMF's dynamic MMIO window on this
+    // machine places Pci64 at 0xC000000000 with size 0x4000000000 (256 GiB), as logged in the
+    // firmware serial console ("PlatformDynamicMmioWindow: Pci64 Base 0xC000000000 / Pci64 Size
+    // 0x4000000000"). Windows assigns 64-bit BARs (virtio-blk-pci BAR4) from this window; declare
+    // exactly OVMF's window so the BAR allocation is covered by _CRS.
+    // Layout: tag 0x8A, len=43, type=0 memory, flags=0x0C (min_fixed|max_fixed|pos_decode),
+    // type_flags=0x03 (read/write | cacheable), gran/min/max/trans/len u64.
+    {
+        let start: u64 = 0x0000_00C0_0000_0000;
+        let size: u64 = 0x0000_0040_0000_0000;
+        let max = start + size - 1;
+        res.push(0x8A);
+        res.extend_from_slice(&43u16.to_le_bytes());
+        res.push(0x00);
+        res.push(0x0C);
+        res.push(0x03);
+        res.extend_from_slice(&0u64.to_le_bytes());
+        res.extend_from_slice(&start.to_le_bytes());
+        res.extend_from_slice(&max.to_le_bytes());
+        res.extend_from_slice(&0u64.to_le_bytes());
+        res.extend_from_slice(&size.to_le_bytes());
+    }
     // I/O port range: split exactly like qemu's q35 DSDT — ISA space 0x0400..0x0CF7 (the LPC/ISA
     // bridge owns 0x0000..0x03FF), legacy PCI config 0x0CF8..0x0CFF, PCI I/O 0x0D00..0xFFFF.
     // MEASURED on Windows Server 2025: declaring the whole 0x0000..0xFFFF as PCI0's I/O window (or a
