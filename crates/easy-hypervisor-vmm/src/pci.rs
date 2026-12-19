@@ -905,11 +905,11 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
                         } else {
                             (val & !0xf) == 0xFFFF_FFF0
                         };
-                    if is_probe {
-                        bar.probe = true; // next read reports the size mask
-                    } else if bar.is_64 && !bar.is_io && rel == 4 {
+                    if bar.is_64 && !bar.is_io && rel == 4 {
                         // High dword of a 64-bit BAR: address bits 32..63 are ALL writable (masking
-                        // the low 4 bits here cleared e.g. base 0x800000000 -> 0x0).
+                        // the low 4 bits here cleared e.g. base 0x800000000 -> 0x0). During a sizing
+                        // probe (probe set by the low dword's all-ones write) the high write is the
+                        // second half of the probe; leave probe set so the readback shows the size.
                         if !bar.probe {
                             bar.base = (bar.base & 0xFFFF_FFFF) | ((val as u64) << 32);
                             tracing::info!(
@@ -921,7 +921,9 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
                                 "BAR programmed"
                             );
                         }
-                    } else if !(bar.is_64 && !bar.is_io && bar.probe) {
+                    } else if is_probe {
+                        bar.probe = true; // next read reports the size mask
+                    } else {
                         bar.probe = false;
                         // Program the low 32 bits of the base (low 4 bits are type/decode flags).
                         let w = (val & 0xFFFF_FFFF) as u64;
