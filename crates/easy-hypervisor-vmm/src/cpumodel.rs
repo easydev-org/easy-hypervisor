@@ -267,8 +267,16 @@ pub(crate) fn build_cpu_model(
     // AMD cache/TLB leaves: not implemented by the model -> zero.
     out.push(ent(0x8000_0005, 0, [0, 0, 0, 0], 0));
     out.push(ent(0x8000_0006, 0, [0, 0, 0, 0], 0));
-    // APM: invariant TSC (bit 8) for TSC-deadline based clocksources.
-    out.push(ent(0x8000_0007, 0, [0, 0, 0, 1 << 8], 0));
+    // APM leaf 0x80000007: zero. Bit 8 (Invariant TSC / CONSTANT_TSC+NONSTOP_TSC) MUST stay
+    // clear: qemu's -cpu Skylake-Client-v4 and -cpu host both report EDX=0 here (invtsc=False is
+    // qemu's default; verified via QMP query-cpu-model-expansion on the same KVM), and Linux's
+    // early_init_intel turns bit 8 into X86_FEATURE_CONSTANT_TSC, which makes unsynchronized_tsc()
+    // return 0 and the kernel switch its clocksource to raw TSC. On AMD hosts the KVM vCPU TSCs
+    // are not synchronized across CPUs, so a guest that trusts TSC (ehyp) ends up with a corrupt
+    // clocksource and Android init wedges (MEASURED: AMD CI runner, ehyp serial log printed
+    // "Switched to clocksource tsc"; qemu on the SAME host printed "tsc: Marking TSC unstable due
+    // to TSCs unsynchronized" and stayed on kvm-clock, reaching the Bliss lock screen).
+    out.push(ent(0x8000_0007, 0, [0, 0, 0, 0], 0));
     out.push(ent(
         0x8000_0008,
         0,
@@ -744,15 +752,17 @@ mod tests {
     }
 
     #[test]
-    fn cpu_model_zeroes_amd_cache_leaves_and_sets_invariant_tsc() {
+    fn cpu_model_zeroes_amd_cache_leaves_and_keeps_invtsc_off() {
         let es = build(&intel_host(), CpuModel::SkylakeClientV4);
         for f in [0x8000_0005u32, 0x8000_0006] {
             let e = find(&es, f, 0);
             assert_eq!(e.eax | e.ebx | e.ecx | e.edx, 0, "AMD cache leaf {f:#x} zeroed");
         }
+        // Leaf 0x80000007 must be all zero: qemu's Skylake-Client-v4/host models report EDX=0
+        // (invtsc=False). Setting bit 8 makes Linux mark TSC CONSTANT_TSC and switch to raw TSC,
+        // which is not synchronized on AMD hosts.
         let e7 = find(&es, 0x8000_0007, 0);
-        assert_eq!(e7.eax | e7.ebx | e7.ecx, 0, "0x80000007 EAX/EBX/ECX zeroed");
-        assert_eq!(e7.edx, 1 << 8, "0x80000007 EDX = InvariantTSC");
+        assert_eq!(e7.eax | e7.ebx | e7.ecx | e7.edx, 0, "0x80000007 all zero (invtsc off)");
     }
 
     #[test]
