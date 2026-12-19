@@ -278,10 +278,8 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
             // firmware won't attach the block driver and falls through to PXE.
             return 2;
         }
-        // For modern virtio-pci, Cloud Hypervisor sets the subsystem id to the device id (0x1042).
-        // OVMF's Virtio10Dxe additionally requires SubsystemID >= 0x40 to bind (Virtio10.c), so the
-        // old legacy value of 2 blocked the modern driver. The legacy VirtioBlkDxe path is gone.
-        0x1042
+        // qemu's modern virtio-blk-pci subsystem id (Windows viostor matches SUBSYS_11001AF4).
+        0x1100
     }
     fn bars(&self) -> Vec<Bar> {
         if self.legacy_mode {

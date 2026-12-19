@@ -99,6 +99,10 @@ struct Port {
     irq_last: Option<std::time::Instant>,
     /// True while the INTx line is asserted (EHYP_AHCI_LEVEL_IRQ level-semantics mode).
     irq_asserted: bool,
+    /// True once a command has been issued since ST was set. CR/FR read 1 right after ST is
+    /// programmed (AROS waits for that) but MUST clear once commands complete, or Windows'
+    /// storahci polls PxCMD forever waiting for CR=0 and never sees the disk.
+    cmd_seen: bool,
 }
 
 impl Port {
@@ -114,6 +118,7 @@ impl Port {
             pending_ci: 0,
             irq_last: None,
             irq_asserted: false,
+            cmd_seen: false,
         }
     }
 
@@ -129,6 +134,7 @@ impl Port {
             pending_ci: 0,
             irq_last: None,
             irq_asserted: false,
+            cmd_seen: false,
         }
     }
 
@@ -228,6 +234,9 @@ impl Ahci {
             Some(port) => (port.clb, port.atapi),
             None => return,
         };
+        if let Some(port) = self.ports.get_mut(p) {
+            port.cmd_seen = true;
+        }
         // Command header is 32 bytes per slot.
         let hdr_gpa = clb + (slot as u64) * 32;
         let mut hdr = [0u8; 32];
@@ -301,6 +310,9 @@ impl Ahci {
             tracing::debug!(port = p, cmd = format!("{:#04x}", command), lba, count, "AHCI ATA command");
         }
 
+        // The AHCI spec (4.2.2): PxCI is a per-port bitmap of command slots; PxSACT is the
+        // NCQ tag bitmap. Windows' storahci reads PxCI back and waits for its bit to clear; we
+        // complete synchronously, so 0 is correct. (Nothing to do here.)
         if atapi {
             // A SATAPI device answers IDENTIFY PACKET DEVICE, then everything else arrives as the
             // PACKET command (0xA0) carrying a SCSI CDB in the command table's ACMD area (offset 0x40).
@@ -438,12 +450,26 @@ impl Ahci {
                 // success status with ZERO bytes transferred (what the generic branch below did)
                 // leaves its command state stuck and the disk never appears to Setup.
                 0xB0 => {
-                    let data = vec![0u8; 512];
-                    if !self.dma_write(mem, prdt_gpa, prdt_len, &data) {
-                        status = TFD_READY | TFD_ERR;
-                        is = PX_IS_TFES;
-                    } else {
-                        xfer = 512;
+                    // SMART: only READ DATA (feature 0xD0) has a data phase; return a 512-byte
+                    // structure with the required revision header (00 01) and a valid word checksum.
+                    // Other SMART subcommands complete with no data.
+                    if feat_low == 0xD0 {
+                        let mut data = vec![0u8; 512];
+                        data[0] = 0x00;
+                        data[1] = 0x01;
+                        let mut sum: u16 = 0;
+                        for i in (0..510).step_by(2) {
+                            sum = sum.wrapping_add(u16::from_le_bytes([data[i], data[i + 1]]));
+                        }
+                        let ck = 0u16.wrapping_sub(sum).to_le_bytes();
+                        data[510] = ck[0];
+                        data[511] = ck[1];
+                        if !self.dma_write(mem, prdt_gpa, prdt_len, &data) {
+                            status = TFD_READY | TFD_ERR;
+                            is = PX_IS_TFES;
+                        } else {
+                            xfer = 512;
+                        }
                     }
                 }
                 // FLUSH CACHE (0xE7 / 0xEA) and everything else: succeed as a no-op.
@@ -1025,6 +1051,7 @@ impl PciDeviceInfo for Ahci {
             p.pending_ci = 0;
             p.irq_last = None;
             p.irq_asserted = false;
+            p.cmd_seen = false;
         }
     }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
@@ -1294,10 +1321,10 @@ impl PciDeviceInfo for Ahci {
                             // (incl. SUD/POD) and report CR when ST is set and FR when FRE is set.
                             if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() {
                                 let mut v = port.cmd;
-                                if port.cmd & PX_CMD_ST != 0 {
+                                if port.cmd & PX_CMD_ST != 0 && !port.cmd_seen {
                                     v |= PX_CMD_CR;
                                 }
-                                if port.cmd & PX_CMD_FRE != 0 {
+                                if port.cmd & PX_CMD_FRE != 0 && !port.cmd_seen {
                                     v |= PX_CMD_FR;
                                 }
                                 v
@@ -1430,6 +1457,9 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                             // qemu ahci_port_write: clearing ST discards pending cmd_issue bits.
                             if old & PX_CMD_ST != 0 && newc & PX_CMD_ST == 0 {
                                 self.ports[idx].pending_ci = 0;
+                            }
+                            if old & PX_CMD_ST == 0 && newc & PX_CMD_ST != 0 {
+                                self.ports[idx].cmd_seen = false;
                             }
                             newc
                         } else {
