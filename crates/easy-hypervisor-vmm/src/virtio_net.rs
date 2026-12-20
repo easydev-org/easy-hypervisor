@@ -819,6 +819,26 @@ impl MmioVirtio for VirtioNetMmio {
     fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioNetMmio::write(self, off, data, mem); }
     fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
     fn pump_rx(&mut self, mem: &vm_memory::GuestMemoryMmap) -> bool { self.pump_tap_rx(mem) }
+    fn notify_queues(&self) -> Vec<u32> {
+        // Transmit queues (odd indices < 2*pairs) and the control queue (2*pairs) are handled by
+        // the reactor via KVM ioeventfd; RX notifications (even indices) stay on the exit path.
+        let n = self.queue_pairs as u32;
+        let mut q: Vec<u32> = (0..n).map(|p| p * 2 + 1).collect();
+        q.push(2 * n);
+        q
+    }
+    fn notify_queue(&mut self, qidx: u32, mem: &vm_memory::GuestMemoryMmap) {
+        let n = self.queue_pairs as u32;
+        if qidx < 2 * n {
+            if qidx % 2 == 1 {
+                self.process_tx((qidx / 2) as usize, mem);
+            } else {
+                self.process_rx((qidx / 2) as usize, mem);
+            }
+        } else if qidx == 2 * n {
+            self.process_ctrl(mem);
+        }
+    }
 }
 
 #[cfg(test)]

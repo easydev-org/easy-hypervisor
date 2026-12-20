@@ -82,6 +82,8 @@ pub struct Devices {
     /// syslogd block waiting on the serial IRQ while idle -> we must wake via an irqfd edge, exactly
     /// like the PIT (GSI2). Without this, Hurd's console server RPCs time out at runlevel 2.
     pub(crate) serial_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    /// Keeps the virtio-net ioeventfd EventFd objects alive (one per TX/control queue).
+    pub(crate) net_ioeventfds: Vec<(u32, vmm_sys_util::eventfd::EventFd)>,
     /// Per-GSI KVM_IRQFD eventfds for PCI devices whose INTx is routed onto a GSI < 24 (in-kernel
     /// IOAPIC0). Keyed by GSI. MEASURED: KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on HLT,
     /// but a KVM_IRQFD write does. Every PCI device that can assert an interrupt while the guest is

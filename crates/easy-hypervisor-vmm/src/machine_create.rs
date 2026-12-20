@@ -416,6 +416,7 @@ impl MicroVm {
                 display_fb: gpu_fb,
                 pci: pci_bridge,
                 serial_rx: serial_rx,
+                net_ioeventfds: Vec::new(),
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,

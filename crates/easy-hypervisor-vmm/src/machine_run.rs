@@ -1034,6 +1034,74 @@ impl MicroVm {
                 }
             }
         }
+        // = VIRTIO-NET I/OEVENTFD (event-driven TX/control queues) =================================
+        // Register one KVM ioeventfd per transmit/control queue at the virtio-mmio QUEUE_NOTIFY
+        // register (datamatch = queue index, length 4, matching the guest's 32-bit write). The
+        // eventfds are awaited by a small tokio reactor thread which services the queue and injects
+        // the completion IRQ, so a guest's TX notify does not exit to the vCPU thread at all.
+        #[cfg(feature = "dev-virtio-net")]
+        {
+            let net_queues = {
+                let d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                d.virtio
+                    .iter()
+                    .find(|(_, x)| x.device_id() == 1)
+                    .map(|(_, x)| x.notify_queues())
+                    .unwrap_or_default()
+            };
+            let mut net_efds: Vec<(u32, vmm_sys_util::eventfd::EventFd)> = Vec::new();
+            for q in net_queues {
+                if let Ok(efd) = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
+                    if self
+                        .vm
+                        .register_ioevent(&efd, &kvm_ioctls::IoEventAddress::Mmio(VIRTIO_NET_ADDR + 0x50), q)
+                        .is_ok()
+                    {
+                        // Keep the EventFd alive in Devices (KVM holds its own reference via
+                        // eventfd_ctx_fdget, but keeping it avoids fd-number reuse surprises), and
+                        // give the reactor thread a dup'd File.
+                        use std::os::unix::io::AsRawFd;
+                        // SAFETY: dup of a live eventfd.
+                        let fd = unsafe { libc::dup(efd.as_raw_fd()) };
+                        if fd >= 0 {
+                            net_efds.push((q, efd));
+                            // SAFETY: fd was just dup'd and is >= 0; File takes ownership.
+                            let file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
+                            let devs = self.devices.clone();
+                            let ctx = self.ctx.clone();
+                            std::thread::Builder::new()
+                                .name(format!("ehyp-net-ioevent-{q}"))
+                                .spawn(move || {
+                                    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                                        Ok(r) => r,
+                                        Err(_) => return,
+                                    };
+                                    rt.block_on(async move {
+                                        use tokio::io::unix::AsyncFd;
+                                        let mut afd = match AsyncFd::new(file) { Ok(a) => a, Err(_) => return };
+                                        loop {
+                                            let mut guard = match afd.readable().await { Ok(g) => g, Err(_) => return };
+                                            guard.clear_ready();
+                                            let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
+                                            if let Some((_, dev)) = d.virtio.iter_mut().find(|(_, x)| x.device_id() == 1) {
+                                                let mem = ctx.memory.clone();
+                                                dev.notify_queue(q, &mem);
+                                                d.drive_irq_lines(&ctx);
+                                            }
+                                        }
+                                    });
+                                })
+                                .ok();
+                        }
+                    }
+                }
+            }
+            if !net_efds.is_empty() {
+                tracing::info!(queues = ?net_efds.iter().map(|(q, _)| *q).collect::<Vec<_>>(), "virtio-net ioeventfd registered");
+            }
+            let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+            d.net_ioeventfds = net_efds;
+        }
         self.spawn_ap_vcpus(&cpuid, host_is_intel);
         // = INPUT WAKE PATH =========================================================================
         // The vCPU parks in KVM_RUN on HLT when the guest is idle (a desktop sitting at the login

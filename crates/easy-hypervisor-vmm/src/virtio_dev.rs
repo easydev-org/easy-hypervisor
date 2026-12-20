@@ -51,6 +51,13 @@ pub trait MmioVirtio: Send {
     // ---- per-loop async work (default: none) ---------------------------------------------------
     /// Reap async completions and submit newly-available requests (blk io_uring). Called each loop.
     fn poll(&mut self, _mem: &GuestMemoryMmap) {}
+    /// Queue indices whose QUEUE_NOTIFY write can be routed through a KVM ioeventfd (so the
+    /// guest's notify does not exit to userspace). The reactor delivers them via `notify_queue`.
+    fn notify_queues(&self) -> Vec<u32> {
+        Vec::new()
+    }
+    /// Service a QUEUE_NOTIFY for `qidx` outside the KVM exit path (ioeventfd path).
+    fn notify_queue(&mut self, _qidx: u32, _mem: &GuestMemoryMmap) {}
     /// Pump host-side RX (net tap) into the guest. True if a frame was queued (raise IRQ).
     fn pump_rx(&mut self, _mem: &GuestMemoryMmap) -> bool {
         false
