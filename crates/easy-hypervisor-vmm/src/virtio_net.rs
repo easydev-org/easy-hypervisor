@@ -921,6 +921,48 @@ mod tests {
     }
 
     #[test]
+    fn mq_tx_on_second_pair_uses_queue_3() {
+        // Queue layout for 2 pairs: rx0=0, tx0=1, rx1=2, tx1=3, ctrl=4.
+        let m = mem();
+        let mut d = VirtioNetMmio::new_with_pairs(13, 2);
+        // program tx1 (queue 3) and rx0 (queue 0): same memory layout helper for tx1
+        const DESC: u64 = 0x2000;
+        const AVAIL: u64 = 0x3000;
+        const USED: u64 = 0x4000;
+        const BUF: u64 = 0x5000;
+        d.queues[3].set_num(8);
+        d.queues[3].desc = DESC;
+        d.queues[3].avail = AVAIL;
+        d.queues[3].used = USED;
+        d.queues[3].set_ready(true);
+        // one TX descriptor chain: header+bare ARP frame in a single buffer (desc 0 -> BUF)
+        let mut frame = vec![0u8; 14];
+        frame[0..6].copy_from_slice(&[0xff; 6]);
+        frame[6..12].copy_from_slice(&MAC);
+        frame[12] = 0x08; frame[13] = 0x06;
+        let mut buf = vec![0u8; 12];
+        buf.extend_from_slice(&frame);
+        assert!(buf.len() <= 4096);
+        m.write_slice(&buf, GuestAddress(BUF)).unwrap();
+        let mut desc = [0u8; 16];
+        desc[0..8].copy_from_slice(&BUF.to_le_bytes());
+        desc[8..12].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+        m.write_slice(&desc, GuestAddress(DESC)).unwrap();
+        m.write_slice(&1u16.to_le_bytes(), GuestAddress(AVAIL + 2)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(AVAIL + 4)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(USED + 2)).unwrap();
+        // notify queue 3 (tx1): should process the chain (RX has no buffers, so no reply delivered)
+        d.write(QUEUE_NOTIFY, &3u32.to_le_bytes(), &m);
+        let mut u = [0u8; 2];
+        m.read_slice(&mut u, GuestAddress(USED + 2)).unwrap();
+        assert_eq!(u16::from_le_bytes(u), 1, "tx1 used ring advanced");
+        // notify queue 1 (tx0) must NOT touch tx1's ring
+        d.write(QUEUE_NOTIFY, &1u32.to_le_bytes(), &m);
+        m.read_slice(&mut u, GuestAddress(USED + 2)).unwrap();
+        assert_eq!(u16::from_le_bytes(u), 1, "tx0 notify does not drain tx1");
+    }
+
+    #[test]
     fn dhcp_discover_gets_offer_with_lease() {
         let mut d = dev();
         // Build a DHCP DISCOVER: eth(14)+ip(20)+udp(8)+bootp(240)+options.
