@@ -155,6 +155,7 @@ pub mod virtio_ring;// ring + desc walker
 pub mod virtio_mmio;
 pub mod virtio_dev;
 pub mod virtio_pci_common; // unified virtio-mmio device trait + registry
+pub mod virtio_core;
 
 
 use std::io::Write;

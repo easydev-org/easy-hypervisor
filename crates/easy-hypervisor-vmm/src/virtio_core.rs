@@ -1,0 +1,751 @@
+//! Transport-independent virtio device core + the two shared modern transports.
+//!
+//! Every new virtio device implements [`VirtioDevice`] once (feature words, config bytes, queues,
+//! queue service, reset) and gets both transports for free:
+//!
+//!   * [`VirtioMmio<D>`] — virtio-mmio v2 (`virtio_mmio::Transport` decode), registered in the
+//!     machine's mmio device registry;
+//!   * [`VirtioPci<D>`] — modern virtio-pci (BAR0 = common/notify/isr/device windows, BAR1 = MSI-X
+//!     table+PBA, four vendor caps, device id `0x1040 + type`, revision 1), registered on the PCI
+//!     bridge like any other `PciDevice`.
+//!
+//! This is the abstraction the older per-device PCI transports (blk/net/gpu) predate; they keep
+//! their specialised shells (transitional BAR layouts, gpu's Windows subsystem id) while new devices
+//! use these generic wrappers so there is exactly ONE modern-PCI transport implementation.
+
+use std::os::unix::io::RawFd;
+
+use vm_memory::GuestMemoryMmap;
+
+use crate::hv::GuestMem;
+use crate::pci::{Bar, IrqPolicy, PciDevice, PciDeviceInfo};
+use crate::virtio_dev::MmioVirtio;
+use crate::virtio_mmio::{self, DevInfo, Transport, WriteOutcome};
+use crate::virtio_pci_common::{
+    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap, COMMON_OFF, DEVICE_CFG_OFF, ISR_OFF,
+    NOTIFY_OFF,
+};
+use crate::virtio_ring::Ring;
+
+/// BAR0 size of the modern PCI transport (common 0x0000, notify 0x1000, isr 0x2000, device 0x3000).
+pub const PCI_MODERN_BAR_SIZE: u64 = 0x4000;
+/// BAR1 size: MSI-X table at 0, PBA at 0x1000.
+pub const PCI_MSIX_BAR_SIZE: u64 = 0x2000;
+/// PCI vendor id (Red Hat / virtio).
+pub const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
+/// PCI config-space offset of the MSI-X capability in the chain built by `pc::build_caps`.
+pub const MSIX_CAP_AT: u8 = 0x84;
+
+/// Transport-independent virtio device behaviour. One implementation per device model.
+pub trait VirtioDevice: Send {
+    /// Virtio device id (virtio spec §5: net=1, blk=2, console=3, rng=4, balloon=5, scsi=8, 9p=9,
+    /// iommu=23, mem=24, fs=26, pmem=27, vsock=19, ...).
+    fn device_id(&self) -> u32;
+    /// Feature word selected by `sel` (0 or 1; word 1 bit 0 must be VIRTIO_F_VERSION_1).
+    fn features_word(&self, sel: u32) -> u32;
+    /// Append the device config-space bytes.
+    fn config_bytes(&self, out: &mut Vec<u8>);
+    /// The device's virtqueues (in driver-visible index order).
+    fn queues(&self) -> &[Ring];
+    fn queues_mut(&mut self) -> &mut [Ring];
+    /// Service a QUEUE_NOTIFY for queue `qidx`. Returns true if the device completed at least one
+    /// request (so the transport should raise an interrupt).
+    fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool;
+    /// Device reset (driver wrote device_status = 0).
+    fn reset(&mut self);
+    /// Optional device-config-space write (e.g. virtio-gpu events_clear).
+    fn config_write(&mut self, _off: u64, _data: &[u8]) {}
+    /// Per-loop poll for host->guest work (e.g. a serial port's host reader). Returns true if a
+    /// completion was posted (raise interrupt).
+    fn poll(&mut self, _mem: &GuestMemoryMmap) -> bool {
+        false
+    }
+    /// Queue indices whose notify should be routed through a KVM ioeventfd on the mmio transport.
+    fn async_notify_queues(&self) -> Vec<u32> {
+        Vec::new()
+    }
+}
+
+/// Blanket `DevInfo` for any [`VirtioDevice`] so `virtio_mmio::read` can serve it directly.
+impl<D: VirtioDevice> DevInfo for D {
+    fn device_id(&self) -> u32 {
+        VirtioDevice::device_id(self)
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        VirtioDevice::features_word(self, sel)
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        VirtioDevice::config_bytes(self, out)
+    }
+}
+
+// ---- virtio-mmio wrapper -------------------------------------------------------------------
+
+/// Generic virtio-mmio (v2) transport around a [`VirtioDevice`].
+pub struct VirtioMmio<D: VirtioDevice> {
+    tp: Transport,
+    pub inner: D,
+    pub gsi: u32,
+    irq_pending: bool,
+    deassert: bool,
+}
+
+impl<D: VirtioDevice> VirtioMmio<D> {
+    pub fn new(inner: D, gsi: u32) -> Self {
+        VirtioMmio {
+            tp: Transport::new(),
+            inner,
+            gsi,
+            irq_pending: false,
+            deassert: false,
+        }
+    }
+
+    fn raise(&mut self) {
+        self.tp.interrupt_status |= 1;
+        self.irq_pending = true;
+    }
+}
+
+impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
+    fn device_id(&self) -> u32 {
+        self.inner.device_id()
+    }
+    fn read(&self, off: u64, data: &mut [u8]) {
+        virtio_mmio::read(&self.tp, &self.inner, self.inner.queues(), off, data);
+    }
+    fn write(&mut self, off: u64, data: &[u8], mem: &GuestMemoryMmap) {
+        let nq = self.inner.queues().len().max(1);
+        let outcome = virtio_mmio::write(&mut self.tp, self.inner.queues_mut(), nq, off, data);
+        match outcome {
+            WriteOutcome::Notify(q) => {
+                if self.inner.notify(q, mem) {
+                    self.raise();
+                }
+            }
+            WriteOutcome::StatusReset => {
+                self.inner.reset();
+                self.irq_pending = false;
+                self.deassert = false;
+            }
+            WriteOutcome::InterruptAck(_) => {
+                if self.tp.interrupt_status == 0 {
+                    self.irq_pending = false;
+                    self.deassert = true;
+                }
+            }
+            WriteOutcome::Extra(o, _) if o >= virtio_mmio::CONFIG_SPACE => {
+                self.inner.config_write(o - virtio_mmio::CONFIG_SPACE, data);
+            }
+            _ => {}
+        }
+    }
+    fn irq_state(&mut self) -> (bool, bool) {
+        let d = std::mem::take(&mut self.deassert);
+        (self.irq_pending, d)
+    }
+    fn poll(&mut self, mem: &GuestMemoryMmap) {
+        if self.inner.poll(mem) {
+            self.raise();
+        }
+    }
+    fn notify_queues(&self) -> Vec<u32> {
+        self.inner.async_notify_queues()
+    }
+    fn notify_queue(&mut self, qidx: u32, mem: &GuestMemoryMmap) {
+        if self.inner.notify(qidx as usize, mem) {
+            self.raise();
+        }
+    }
+    fn pump_rx(&mut self, mem: &GuestMemoryMmap) -> bool {
+        if self.inner.poll(mem) {
+            self.raise();
+            true
+        } else {
+            false
+        }
+    }
+    fn wake_fd(&self) -> Option<RawFd> {
+        None
+    }
+}
+
+// ---- modern virtio-pci wrapper -------------------------------------------------------------
+
+/// Generic modern-only virtio-pci device (`0x1040 + type`, revision 1).
+///
+/// Layout (same as qemu's modern-only virtio-pci and the existing blk/gpu devices):
+///   BAR0 0x0000..0x4000 : COMMON_CFG / NOTIFY_CFG / ISR_CFG / DEVICE_CFG
+///   BAR1 0x0000..0x2000 : MSI-X table (entries = 1 config + N queues) and PBA
+///   caps 0x40..0x8f     : COMMON(0x40) NOTIFY(0x50) ISR(0x64) DEVICE_CFG(0x74) MSI-X(0x84)
+pub struct VirtioPci<D: VirtioDevice> {
+    pub inner: D,
+    gsi: u32,
+    irq: IrqPolicy,
+    // common cfg
+    device_feature_select: u32,
+    driver_feature_select: u32,
+    driver_features: u64,
+    device_status: u8,
+    config_generation: u8,
+    queue_select: u16,
+    msix_config: u16,
+    msix_enable: bool,
+    msix_function_mask: bool,
+    msix_table: Vec<MsixEntry>,
+    queue_msix_vector: Vec<u16>,
+    pending_msi: Vec<(u64, u32)>,
+    // INTx fallback state
+    irq_pending: bool,
+    deassert: bool,
+    intx_asserted: bool,
+    intx_last: Option<std::time::Instant>,
+}
+
+impl<D: VirtioDevice> VirtioPci<D> {
+    pub fn new(inner: D, gsi: u32) -> Self {
+        let nq = inner.queues().len();
+        VirtioPci {
+            inner,
+            gsi,
+            irq: IrqPolicy::default(),
+            device_feature_select: 0,
+            driver_feature_select: 0,
+            driver_features: 0,
+            device_status: 0,
+            config_generation: 0,
+            queue_select: 0,
+            msix_config: 0xffff,
+            msix_enable: false,
+            msix_function_mask: false,
+            msix_table: vec![MsixEntry::default(); 1 + nq],
+            queue_msix_vector: vec![0xffff; nq],
+            pending_msi: Vec::new(),
+            irq_pending: false,
+            deassert: false,
+            intx_asserted: false,
+            intx_last: None,
+        }
+    }
+
+    fn num_queues(&self) -> usize {
+        self.inner.queues().len()
+    }
+
+    fn qidx(&self) -> usize {
+        (self.queue_select as usize).min(self.num_queues().saturating_sub(1))
+    }
+
+    fn read_common(&self, off: u64, data: &mut [u8]) {
+        let qi = self.qidx();
+        let q = &self.inner.queues()[qi];
+        let st = CommonCfg {
+            device_feature_select: self.device_feature_select,
+            driver_feature_select: self.driver_feature_select,
+            driver_features: self.driver_features,
+            msix_config: self.msix_config,
+            device_status: self.device_status,
+            config_generation: self.config_generation,
+            queue_select: self.queue_select,
+        };
+        let snap = QueueSnap {
+            size: q.num,
+            ready: q.ready,
+            msix_vector: self.queue_msix_vector[qi],
+            notify_off: qi as u16,
+            desc: q.desc,
+            avail: q.avail,
+            used: q.used,
+        };
+        let dfw = self.inner.features_word(self.device_feature_select);
+        pc::read_common(&st, dfw, self.num_queues() as u16, snap, off, data);
+    }
+
+    fn write_common(&mut self, off: u64, data: &[u8]) {
+        // msix_config (common cfg 0x10) is not decoded by pc::write_common; handle it here.
+        if off == 0x10 {
+            self.msix_config = pc::u16_at(data);
+            return;
+        }
+        let qi = self.qidx();
+        match pc::write_common(off, data) {
+            CommonWrite::SetDeviceFeatureSelect(v) => self.device_feature_select = v,
+            CommonWrite::SetDriverFeatureSelect(v) => self.driver_feature_select = v,
+            CommonWrite::SetDriverFeatures { word, .. } => {
+                if self.driver_feature_select == 0 {
+                    self.driver_features = (self.driver_features & !0xffff_ffff) | word as u64;
+                } else {
+                    self.driver_features = (self.driver_features & 0xffff_ffff) | ((word as u64) << 32);
+                }
+            }
+            CommonWrite::SetDeviceStatus(v) => {
+                self.device_status = v;
+                if v == 0 {
+                    for q in self.inner.queues_mut() {
+                        *q = Ring::new();
+                    }
+                    self.inner.reset();
+                    self.irq_pending = false;
+                    self.deassert = false;
+                    self.intx_asserted = false;
+                }
+            }
+            CommonWrite::SetQueueSelect(v) => {
+                let nq = self.num_queues();
+                self.queue_select = if nq == 0 { 0 } else { v.min((nq - 1) as u16) };
+            }
+            CommonWrite::SetQueueSize(n) => {
+                let q = &mut self.inner.queues_mut()[qi];
+                q.set_num((n as u32).min(crate::virtio_ring::QUEUE_MAX as u32));
+            }
+            CommonWrite::SetQueueReady(en) => {
+                let q = &mut self.inner.queues_mut()[qi];
+                if en && q.num == 0 {
+                    q.set_num(crate::virtio_ring::QUEUE_MAX as u32);
+                }
+                q.set_ready(en);
+            }
+            CommonWrite::SetQueueMsixVector(v) => {
+                if qi < self.queue_msix_vector.len() {
+                    self.queue_msix_vector[qi] = v;
+                }
+            }
+            CommonWrite::SetQueueAddr { which, high, word } => {
+                let q = &mut self.inner.queues_mut()[qi];
+                let (mut d, mut a, mut u) = (q.desc, q.avail, q.used);
+                pc::apply_queue_addr(&mut d, &mut a, &mut u, which, high, word);
+                q.desc = d;
+                q.avail = a;
+                q.used = u;
+            }
+            CommonWrite::None => {}
+        }
+    }
+
+    /// Raise the completion interrupt for queue `qidx`: MSI-X if enabled, else INTx if allowed.
+    fn raise_queue(&mut self, qidx: usize) {
+        if self.msix_enable && !self.msix_function_mask {
+            if let Some(msg) = pc::msi_for(
+                &self.msix_table,
+                &self.queue_msix_vector,
+                qidx,
+                self.msix_enable,
+                self.msix_function_mask,
+            ) {
+                self.pending_msi.push(msg);
+                return;
+            }
+            // MSI-X enabled but this queue's vector is unset/masked: no interrupt (driver's choice).
+            return;
+        }
+        if self.irq.allow_intx {
+            self.irq_pending = true;
+        }
+    }
+
+    /// Raise the config-change interrupt (vector `msix_config`).
+    fn raise_config(&mut self) {
+        if self.msix_enable && !self.msix_function_mask {
+            let v = self.msix_config as usize;
+            if v < self.msix_table.len() && !self.msix_table[v].masked() {
+                let e = self.msix_table[v];
+                let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
+                if addr != 0 {
+                    self.pending_msi.push((addr, e.msg_data));
+                }
+            }
+        } else if self.irq.allow_intx {
+            self.irq_pending = true;
+        }
+    }
+
+    fn read_isr(&mut self, data: &mut [u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.msix_enable {
+            data[0] = 0;
+        } else {
+            data[0] = (self.device_status_interrupt() & 0xff) as u8;
+            self.irq_pending = false;
+            self.deassert = true;
+        }
+        for b in data.iter_mut().skip(1) {
+            *b = 0;
+        }
+    }
+
+    fn device_status_interrupt(&mut self) -> u32 {
+        // ISR bit 0 = queue interrupt; bit 1 = config change.
+        let v = if self.irq_pending || self.intx_asserted { 1 } else { 0 };
+        self.deassert = true;
+        v
+    }
+}
+
+impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
+    fn set_irq_policy(&mut self, policy: IrqPolicy) {
+        self.irq = policy;
+        if !self.irq.allow_intx {
+            self.irq_pending = false;
+            self.deassert = false;
+            self.intx_asserted = false;
+        }
+    }
+    fn vendor_id(&self) -> u16 {
+        VIRTIO_PCI_VENDOR
+    }
+    fn device_id(&self) -> u16 {
+        0x1040 + self.inner.device_id() as u16
+    }
+    fn revision(&self) -> u8 {
+        1
+    }
+    fn class(&self) -> (u8, u8, u8) {
+        (0x00, 0xff, 0x00) // misc / other; devices needing a specific class override via PciDevice wrapper
+    }
+    fn subsystem_id(&self) -> u16 {
+        self.device_id()
+    }
+    fn bars(&self) -> Vec<Bar> {
+        vec![Bar::mem(PCI_MODERN_BAR_SIZE), Bar::mem(PCI_MSIX_BAR_SIZE)]
+    }
+    fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
+        if bar == 1 {
+            pc::msix_bar_read(&self.msix_table, offset, data);
+            return;
+        }
+        match pc::classify(offset) {
+            pc::Window::Common(o) => self.read_common(o, data),
+            pc::Window::Isr(_) => self.read_isr(data),
+            pc::Window::DeviceCfg(i) => {
+                let mut cfg = Vec::new();
+                self.inner.config_bytes(&mut cfg);
+                pc::serve_bytes(&cfg, i as usize, data);
+            }
+            _ => {
+                for b in data.iter_mut() {
+                    *b = 0;
+                }
+            }
+        }
+    }
+    fn config_caps(&self) -> Option<Vec<u8>> {
+        let entries = (1 + self.num_queues()) as u16;
+        Some(pc::build_caps(
+            0,
+            1,
+            entries,
+            self.msix_enable,
+            self.msix_function_mask,
+            true,
+        ))
+    }
+    fn config_read(&self, off: u8) -> Option<u8> {
+        if off >= MSIX_CAP_AT && off < MSIX_CAP_AT + 12 {
+            let entries = (1 + self.num_queues()) as u16;
+            let c = pc::msix_cap(1, entries, self.msix_enable, self.msix_function_mask);
+            return Some(c[(off - MSIX_CAP_AT) as usize]);
+        }
+        None
+    }
+    fn config_write(&mut self, off: u8, val: u8) {
+        if off == MSIX_CAP_AT + 3 {
+            self.msix_enable = val & 0x80 != 0;
+            self.msix_function_mask = val & 0x40 != 0;
+        }
+    }
+    fn gsi(&self) -> Option<u32> {
+        if self.irq.allow_intx {
+            Some(self.gsi)
+        } else {
+            None
+        }
+    }
+    fn interrupt_pin(&self) -> u8 {
+        if self.irq.allow_intx { 1 } else { 0 }
+    }
+    fn irq_actions(&mut self) -> (bool, bool) {
+        if !self.irq.allow_intx || self.msix_enable {
+            return (false, false);
+        }
+        if self.irq_pending && !self.intx_asserted {
+            self.intx_asserted = true;
+            self.intx_last = Some(std::time::Instant::now());
+            return (true, false);
+        }
+        if self.irq_pending {
+            let now = std::time::Instant::now();
+            if self
+                .intx_last
+                .map(|t| now.duration_since(t) >= std::time::Duration::from_micros(500))
+                .unwrap_or(true)
+            {
+                self.intx_last = Some(now);
+                return (true, false);
+            }
+        }
+        if !self.irq_pending && self.intx_asserted {
+            self.intx_asserted = false;
+            self.intx_last = None;
+            return (false, true);
+        }
+        (false, false)
+    }
+    fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
+        if self.pending_msi.is_empty() {
+            None
+        } else {
+            Some(self.pending_msi.remove(0))
+        }
+    }
+    fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {
+        // Host->guest push (serial/vsock/9p/fs readers) runs here once per run-loop pass.
+        let nq = self.num_queues();
+        let mut any = false;
+        for q in 0..nq {
+            if self.inner.poll(mem) {
+                self.raise_queue(q);
+                any = true;
+            }
+        }
+        any
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.device_status = 0;
+        self.driver_features = 0;
+        self.irq_pending = false;
+        self.deassert = false;
+        self.intx_asserted = false;
+        for q in self.inner.queues_mut() {
+            *q = Ring::new();
+        }
+    }
+}
+
+impl<D: VirtioDevice> PciDevice<GuestMemoryMmap> for VirtioPci<D> {
+    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &GuestMemoryMmap) {
+        if bar == 1 {
+            pc::msix_bar_write(&mut self.msix_table, offset, data);
+            return;
+        }
+        match pc::classify(offset) {
+            pc::Window::Common(o) => self.write_common(o, data),
+            pc::Window::Notify(o) => {
+                let nq = self.num_queues();
+                let q = if (o as usize) < nq {
+                    o as usize
+                } else {
+                    pc::u16_at(data) as usize
+                };
+                if q < nq && self.inner.notify(q, mem) {
+                    self.raise_queue(q);
+                }
+            }
+            pc::Window::DeviceCfg(coff) => {
+                self.inner.config_write(coff, data);
+                self.raise_config();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hv::GuestMem;
+    use vm_memory::{Bytes, GuestAddress};
+
+    /// Minimal device: 1 queue, 1-byte config, echoes one byte from each avail chain's buffer.
+    struct Echo {
+        queues: Vec<Ring>,
+        seen: u8,
+    }
+    impl Echo {
+        fn new() -> Self {
+            Echo { queues: vec![Ring::new()], seen: 0 }
+        }
+    }
+    impl VirtioDevice for Echo {
+        fn device_id(&self) -> u32 {
+            0x2a
+        }
+        fn features_word(&self, sel: u32) -> u32 {
+            if sel == 1 { 1 } else { 0 }
+        }
+        fn config_bytes(&self, out: &mut Vec<u8>) {
+            out.push(0x5a);
+        }
+        fn queues(&self) -> &[Ring] {
+            &self.queues
+        }
+        fn queues_mut(&mut self) -> &mut [Ring] {
+            &mut self.queues
+        }
+        fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool {
+            if qidx != 0 {
+                return false;
+            }
+            let mut ring = std::mem::take(&mut self.queues[0]);
+            let mut did = false;
+            let _ = ring.drain(mem, |_head, chain| {
+                if let Some(d) = chain.first() {
+                    let mut b = [0u8; 1];
+                    if mem.read_slice(&mut b, GuestAddress(d.addr)).is_ok() {
+                        self.seen = b[0];
+                        did = true;
+                    }
+                }
+                Some(1)
+            });
+            self.queues[0] = ring;
+            did
+        }
+        fn reset(&mut self) {
+            self.seen = 0;
+        }
+    }
+
+    fn mem() -> GuestMemoryMmap {
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap()
+    }
+
+    fn setup_queue(q: &mut Ring, desc: u64, avail: u64, used: u64) {
+        q.set_num(8);
+        q.desc = desc;
+        q.avail = avail;
+        q.used = used;
+        q.set_ready(true);
+    }
+
+    fn post_chain(m: &GuestMemoryMmap, desc: u64, avail: u64, used: u64, buf: u64, len: u32, byte: u8) {
+        m.write_slice(&vec![byte; len as usize], GuestAddress(buf)).unwrap();
+        let mut d = [0u8; 16];
+        d[0..8].copy_from_slice(&buf.to_le_bytes());
+        d[8..12].copy_from_slice(&len.to_le_bytes());
+        m.write_slice(&d, GuestAddress(desc)).unwrap();
+        m.write_slice(&1u16.to_le_bytes(), GuestAddress(avail + 2)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(avail + 4)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(used + 2)).unwrap();
+    }
+
+    #[test]
+    fn mmio_wrapper_identity_and_notify() {
+        let m = mem();
+        let mut d = VirtioMmio::new(Echo::new(), 24);
+        // identity via mmio registers
+        let mut b = [0u8; 4];
+        d.read(virtio_mmio::DEVICE_ID, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 0x2a);
+        // program queue 0
+        setup_queue(&mut d.inner.queues[0], 0x1000, 0x2000, 0x3000);
+        post_chain(&m, 0x1000, 0x2000, 0x3000, 0x4000, 1, 0x77);
+        d.write(virtio_mmio::QUEUE_NOTIFY, &0u32.to_le_bytes(), &m);
+        assert_eq!(d.inner.seen, 0x77);
+        let (pend, _de) = d.irq_state();
+        assert!(pend, "completion raises the mmio interrupt");
+        // status reset resets the device
+        d.write(virtio_mmio::STATUS, &0u32.to_le_bytes(), &m);
+        assert_eq!(d.inner.seen, 0);
+    }
+
+    #[test]
+    fn pci_wrapper_identity_caps_and_notify() {
+        use crate::pci::PciBridge;
+        let m = mem();
+        let mut br = PciBridge::<GuestMemoryMmap>::with_irq_policy(IrqPolicy {
+            allow_msi: true,
+            allow_intx: true,
+        });
+        br.add(0, 9, 0, Box::new(VirtioPci::new(Echo::new(), 21)));
+        // ids: 1af4:106a (0x1040 + 0x2a), revision 1
+        assert_eq!(br.read_config(0, 9, 0, 0x00, 2) & 0xffff, 0x1AF4);
+        assert_eq!(br.read_config(0, 9, 0, 0x02, 2) & 0xffff, 0x106A);
+        assert_eq!(br.read_config(0, 9, 0, 0x08, 1) & 0xff, 1);
+        // capability chain starts at 0x40 with the COMMON vendor cap
+        assert_eq!(br.read_config(0, 9, 0, 0x34, 1) & 0xff, 0x40);
+        let c0 = br.read_config(0, 9, 0, 0x40, 4);
+        assert_eq!(c0 & 0xff, 0x09, "vendor cap");
+        assert_eq!((c0 >> 24) & 0xff, 1, "cfg_type COMMON");
+        // MSI-X cap at 0x84 with Table Size = entries-1 = 1 (config + 1 queue)
+        let msix = br.read_config(0, 9, 0, 0x84, 4);
+        assert_eq!(msix & 0xff, 0x11, "MSI-X cap id");
+        let mc = (msix >> 16) & 0xffff;
+        assert_eq!(mc & 0x7ff, 1, "2 MSI-X entries");
+        // drive a request through the common cfg: select queue 0, size, ready, addresses
+        let mut w = |off: u64, v: u32| {
+            let slot = &mut br.slots[0];
+            // write via PciDevice::mmio_write
+            let dev = slot.dev_obj.as_mut();
+            dev.mmio_write(0, off, &v.to_le_bytes(), &m);
+        };
+        w(COMMON_OFF + 0x16, 0); // queue_select = 0
+        w(COMMON_OFF + 0x18, 8); // queue_size
+        w(COMMON_OFF + 0x1c, 1); // queue_ready
+        // addr registers: desc 0x1000, avail 0x2000, used 0x3000
+        w(COMMON_OFF + 0x20, 0x1000);
+        w(COMMON_OFF + 0x24, 0);
+        w(COMMON_OFF + 0x28, 0x2000);
+        w(COMMON_OFF + 0x2c, 0);
+        w(COMMON_OFF + 0x30, 0x3000);
+        w(COMMON_OFF + 0x34, 0);
+        post_chain(&m, 0x1000, 0x2000, 0x3000, 0x4000, 1, 0x99);
+        // notify queue 0: offset NOTIFY_OFF + 0
+        {
+            let dev = br.slots[0].dev_obj.as_mut();
+            dev.mmio_write(0, NOTIFY_OFF, &0u16.to_le_bytes(), &m);
+        }
+        // the used ring advanced and an INTx was requested (MSI-X off, INTx allowed)
+        let mut u = [0u8; 2];
+        m.read_slice(&mut u, GuestAddress(0x3002)).unwrap();
+        assert_eq!(u16::from_le_bytes(u), 1, "used.idx advanced");
+        let (assert, _) = br.slots[0].dev_obj.irq_actions();
+        assert!(assert, "INTx fallback asserted");
+        // reading ISR clears it
+        let mut isr = [0u8; 1];
+        {
+            let dev = br.slots[0].dev_obj.as_mut();
+            dev.mmio_read(0, ISR_OFF, &mut isr);
+        }
+        assert_eq!(isr[0], 1);
+        let (assert, _) = br.slots[0].dev_obj.irq_actions();
+        assert!(!assert, "ISR read deasserts");
+        // device config space
+        let mut cfg = [0u8; 1];
+        {
+            let dev = br.slots[0].dev_obj.as_mut();
+            dev.mmio_read(0, DEVICE_CFG_OFF, &mut cfg);
+        }
+        assert_eq!(cfg[0], 0x5a);
+    }
+
+    #[test]
+    fn pci_wrapper_msix_delivery_uses_config_and_queue_vectors() {
+        let m = mem();
+        let mut d = VirtioPci::new(Echo::new(), 21);
+        d.set_irq_policy(IrqPolicy { allow_msi: true, allow_intx: true });
+        // enable MSI-X: write the Message Control enable bit (cap 0x84 + 3)
+        d.config_write(MSIX_CAP_AT + 3, 0x80);
+        // program vector 1 (queue 0) to address 0xfee00000 data 0x40
+        let mut tbl = [0u8; 16];
+        tbl[0..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        tbl[8..12].copy_from_slice(&0x40u32.to_le_bytes());
+        pc::msix_bar_write(&mut d.msix_table, 16, &tbl);
+        // common: queue 0 select/ready/vector 1, addresses
+        d.write_common(0x16, &0u16.to_le_bytes());
+        d.write_common(0x18, &8u16.to_le_bytes());
+        d.write_common(0x1a, &1u16.to_le_bytes());
+        d.write_common(0x1c, &1u16.to_le_bytes());
+        d.write_common(0x20, &0x1000u32.to_le_bytes());
+        d.write_common(0x28, &0x2000u32.to_le_bytes());
+        d.write_common(0x30, &0x3000u32.to_le_bytes());
+        setup_queue(&mut d.inner.queues[0], 0x1000, 0x2000, 0x3000);
+        post_chain(&m, 0x1000, 0x2000, 0x3000, 0x4000, 1, 0x11);
+        d.mmio_write(0, NOTIFY_OFF, &0u16.to_le_bytes(), &m);
+        assert_eq!(d.take_pending_msi(), Some((0xfee0_0000, 0x40)), "queue 0 vector 1");
+        // IRQ actions stay quiet while MSI-X is enabled
+        assert_eq!(d.irq_actions(), (false, false));
+    }
+}
