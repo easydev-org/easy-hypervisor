@@ -18,10 +18,7 @@ impl MicroVm {
         // MEMORY IS CONFIG-DRIVEN. (Previously this was a hard-coded 512 MiB constant that ignored
         // config.memory_mib - a real bug. The guest must see exactly the RAM the config asks for.)
         let mem_size: u64 = (config.memory_mib as u64) << 20;
-        let mem = Arc::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_size as usize)])
-                .map_err(|e| VmmError::Memory(e.to_string()))?,
-        );
+        let mem = crate::allocate_guest_memory(config, mem_size)?;
 
         let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
         tracing::info!(
@@ -38,11 +35,6 @@ impl MicroVm {
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
             flags: 0,
         };
-        // Guest-RAM policy: prefer 2 MiB THP + prefault (cheap TLB/paging win; safe, best-effort).
-        crate::apply_memory_policy(
-            mem.get_host_address(GuestAddress(0)).unwrap() as usize,
-            mem_size,
-        );
         // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
         unsafe {
             vm.set_user_memory_region(region)

@@ -268,6 +268,7 @@ mod tests {
             vcpus: 2,
             cpu: CpuModel::SkylakeClientV4,
             cpu_features: Default::default(),
+            memory: Default::default(),
             mptable: false,
             pit: true,
             legacy_pci_config: false,

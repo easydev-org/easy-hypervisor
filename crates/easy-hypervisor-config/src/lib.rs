@@ -81,6 +81,35 @@ pub enum CpuModel {
     Host,
 }
 
+/// Guest-RAM backing backend (`[memory]`). Matches qemu's memory-backend choice at the level ehyp
+/// needs: anonymous (default), memfd (shareable, named), or hugetlbfs (2 MiB hugepages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryBackend {
+    /// Anonymous private mmap (MADV_HUGEPAGE best-effort). The default.
+    #[default]
+    Anonymous,
+    /// memfd_create + MAP_SHARED (same shared-memory semantics as qemu memory-backend-memfd).
+    Memfd,
+    /// MAP_HUGETLB mapping from the hugetlbfs pool (fails loudly when pages are not reserved).
+    Hugetlbfs,
+}
+
+/// `[memory]`: guest RAM backing options.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfig {
+    /// Backend selection (default anonymous).
+    #[serde(default)]
+    pub backend: MemoryBackend,
+    /// For `backend = "hugetlbfs"` or anonymous THP: request 2 MiB hugepages.
+    #[serde(default)]
+    pub hugepage_2m: bool,
+    /// Touch every guest page at startup (fault-in now instead of on first guest access).
+    #[serde(default)]
+    pub prealloc: bool,
+}
+
 /// Per-model CPU feature knobs. They were process-wide `EASY_HYPERVISOR_*` environment escape
 /// hatches (no_avx2 / no_fsgsbase / safe_cpu / raw_xsave); they are guest-visible CPUID policy and
 /// therefore part of the declared machine configuration, selected per OS manifest in `os/*.toml`.
@@ -537,6 +566,9 @@ pub struct MachineConfig {
     /// CPU feature policy overrides for the selected model (guest-visible CPUID, not host knobs).
     #[serde(default)]
     pub cpu_features: CpuFeatures,
+    /// Guest-RAM backing (anonymous / memfd / hugetlbfs, prealloc).
+    #[serde(default)]
+    pub memory: MemoryConfig,
 
     // --- machine shape ---------------------------------------------------------------------
     /// Emit a legacy Intel MP table (harmless to Linux; needed by non-ACPI BSD kernels).
@@ -943,5 +975,31 @@ mod tests {
         let c = MachineConfig::from_toml(t).unwrap();
         let back = MachineConfig::from_toml(&c.to_toml().unwrap()).unwrap();
         assert_eq!(c, back);
+    }
+
+    #[test]
+    fn t_memory_and_cpu_features_parse() {
+        let t = r#"
+machine = "q35"
+memory_mib = 512
+work_dir = "/tmp"
+[memory]
+backend = "memfd"
+hugepage_2m = true
+prealloc = true
+[cpu_features]
+no_avx2 = true
+no_fsgsbase = true
+safe_cpu = false
+raw_xsave = false
+"#;
+        let c: MachineConfig = toml::from_str(t).expect("parse memory/cpu_features");
+        assert_eq!(c.memory.backend, MemoryBackend::Memfd);
+        assert!(c.memory.hugepage_2m && c.memory.prealloc);
+        assert!(c.cpu_features.no_avx2 && c.cpu_features.no_fsgsbase);
+        assert!(!c.cpu_features.safe_cpu);
+        // unknown memory backend is rejected (deny_unknown_fields + enum)
+        let bad = "machine = \"q35\"\nwork_dir = \"/tmp\"\n[memory]\nbackend = \"nope\"\n";
+        assert!(toml::from_str::<MachineConfig>(bad).is_err());
     }
 }

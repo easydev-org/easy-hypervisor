@@ -247,6 +247,21 @@ supports, so a model can never advertise a feature the host cannot emulate.
 | `epyc-rome-v3` | `AuthenticAMD`, family 0x17 model 0x31 stepping 0, xlevel `0x8000001e` | AMD extended leaves + brand string |
 | `host` | KVM's supported CPUID passed through | qemu `-cpu host` equivalent |
 
+### Guest RAM backend (`[memory]`)
+
+Matches qemu's `memory-backend-*` choice:
+
+```toml
+[memory]
+backend = "anonymous"   # anonymous | memfd | hugetlbfs
+hugepage_2m = false     # request 2 MiB hugepages (MADV_HUGEPAGE / hugetlbfs)
+prealloc = false        # touch every page at startup instead of faulting on first guest access
+```
+
+- `anonymous` (default): private mmap with best-effort `MADV_HUGEPAGE`.
+- `memfd`: `memfd_create` + `MAP_SHARED` (shared-memory semantics, CLOEXEC).
+- `hugetlbfs`: mapping from `/dev/hugepages` (or `EHYP_HUGETLBFS`); fails loudly when no hugepages are reserved.
+
 ### CPU feature policy (`[cpu_features]`)
 
 Per-model guest-visible CPUID overrides (moved out of process environment variables; they are

@@ -735,6 +735,80 @@ impl MicroVm {
 ///
 /// (Explicit hugetlb pools are deliberately NOT used — they need pre-reserved hugepages and fail hard
 /// when none exist; THP gets most of the benefit with zero configuration.)
+/// Allocate guest RAM according to `config.memory`: anonymous (default), memfd (`memfd_create` +
+/// MAP_SHARED), or hugetlbfs (2 MiB hugepages; requires reserved hugepages, fails loudly otherwise).
+/// `prealloc` touches every page at startup instead of faulting on first guest access.
+pub(crate) fn allocate_guest_memory(
+    config: &MachineConfig,
+    mem_size: u64,
+) -> Result<Arc<GuestMemoryMmap>, VmmError> {
+    use easy_hypervisor_config::MemoryBackend;
+    let len = mem_size as usize;
+    let mem: GuestMemoryMmap = match config.memory.backend {
+        MemoryBackend::Anonymous => GuestMemoryMmap::from_ranges(&[(GuestAddress(0), len)])
+            .map_err(|e| VmmError::Memory(e.to_string()))?,
+        MemoryBackend::Memfd => {
+            // qemu memory-backend-memfd: anonymous shared memory file with a name, MAP_SHARED.
+            let name = std::ffi::CString::new("easy-hypervisor-guest-ram").unwrap();
+            // SAFETY: valid C string and flags; returns a new memfd or -1.
+            let fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC) };
+            if fd < 0 {
+                return Err(VmmError::Memory(format!(
+                    "memfd_create: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            // SAFETY: fd is a freshly created memfd owned by this function; File takes ownership (closes on drop,
+            // but mmap keeps the mapping alive after the File is dropped).
+            let file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd as i32) };
+            file.set_len(mem_size)
+                .map_err(|e| VmmError::Memory(format!("memfd ftruncate: {e}")))?;
+            let fo = vm_memory::FileOffset::new(file, 0);
+            GuestMemoryMmap::from_ranges_with_files(&[(GuestAddress(0), len, Some(fo))])
+                .map_err(|e| VmmError::Memory(format!("memfd map: {e}")))?
+        }
+        MemoryBackend::Hugetlbfs => {
+            // Map from the hugetlbfs pool. Requires `nr_hugepages` reserved by the host; guest RAM is
+            // rounded up to 2 MiB (hugepage size) so the mapping is valid.
+            const HP: u64 = 2 << 20;
+            let alloc = (mem_size + HP - 1) & !(HP - 1);
+            let path = crate::envcfg::get("EHYP_HUGETLBFS")
+                .unwrap_or_else(|| "/dev/hugepages".to_string());
+            let p = std::path::Path::new(&path).join(format!("ehyp-{}.mem", std::process::id()));
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&p)
+                .map_err(|e| VmmError::Memory(format!("hugetlbfs open {p:?}: {e}")))?;
+            file.set_len(alloc)
+                .map_err(|e| VmmError::Memory(format!("hugetlbfs ftruncate: {e}")))?;
+            let fo = vm_memory::FileOffset::new(file, 0);
+            let m = GuestMemoryMmap::from_ranges_with_files(&[(GuestAddress(0), alloc as usize, Some(fo))])
+                .map_err(|e| VmmError::Memory(format!("hugetlbfs map: {e}")))?;
+            // Best effort cleanup of the backing file name; the mapping stays valid.
+            let _ = std::fs::remove_file(&p);
+            m
+        }
+    };
+    let host_base = mem.get_host_address(GuestAddress(0)).map(|p| p as usize).unwrap_or(0);
+    apply_memory_policy(host_base, mem_size);
+    if config.memory.prealloc && host_base != 0 {
+        // SAFETY: host_base..host_base+mem_size is the guest RAM mapping owned by the VM; touching every
+        // page faults it into the process now, which is what prealloc means.
+        unsafe {
+            let mut p = host_base as *mut u8;
+            let end = p.add(mem_size as usize);
+            while p < end {
+                std::ptr::write_volatile(p, 0);
+                p = p.add(4096);
+            }
+        }
+    }
+    Ok(Arc::new(mem))
+}
+
 pub(crate) fn apply_memory_policy(host_base: usize, len: u64) {
     if host_base == 0 || len == 0 {
         return;
