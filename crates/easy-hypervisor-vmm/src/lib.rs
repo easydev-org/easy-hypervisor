@@ -156,6 +156,9 @@ pub mod virtio_mmio;
 pub mod virtio_dev;
 pub mod virtio_pci_common; // unified virtio-mmio device trait + registry
 pub mod virtio_core;
+pub mod virtio_extra;
+#[cfg(feature = "dev-virtio-rng")]
+pub mod virtio_rng;
 
 
 use std::io::Write;

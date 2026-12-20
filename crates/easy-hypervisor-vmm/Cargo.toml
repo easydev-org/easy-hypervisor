@@ -17,6 +17,15 @@ full = [
     "dev-virtio-gpu",
     "dev-virtio-input",
     "dev-virtio-balloon",
+    "dev-virtio-rng",
+    "dev-virtio-serial",
+    "dev-virtio-vsock",
+    "dev-virtio-9p",
+    "dev-virtio-scsi",
+    "dev-virtio-fs",
+    "dev-virtio-iommu",
+    "dev-virtio-pmem",
+    "dev-virtio-mem",
     "dev-vga",
     "dev-ahci",
     "dev-nvme",
@@ -77,6 +86,15 @@ dev-virtio-net = []
 dev-virtio-gpu = ["dev-virtio-input"]
 dev-virtio-input = []
 dev-virtio-balloon = []
+dev-virtio-rng = []
+dev-virtio-serial = []
+dev-virtio-vsock = []
+dev-virtio-9p = []
+dev-virtio-scsi = []
+dev-virtio-fs = []
+dev-virtio-iommu = []
+dev-virtio-pmem = []
+dev-virtio-mem = []
 dev-vga = []
 dev-ahci = []
 dev-nvme = []

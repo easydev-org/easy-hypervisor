@@ -71,7 +71,17 @@ pub struct Q35Layout {
     pub piix3_topology: bool,
     /// True when an xHCI controller (with USB HID keyboard + tablet) is placed at SLOT_XHCI.
     pub xhci: bool,
+    /// Planned PCI placements of the enabled `[virtio.*]` devices, in `enabled_names()` order.
+    /// `(device_name, placement, gsi)`; gsi is the legacy INTx line (0 when INTx is disabled).
+    pub virtio_extra: Vec<(&'static str, Placement, u32)>,
 }
+
+/// First PCI slot used for extra `[virtio.*]` devices (0..=8 are the fixed machine functions).
+pub const SLOT_VIRTIO_EXTRA_START: u8 = 9;
+/// First legacy INTx GSI for extra virtio devices (11, 15..=20 are taken by AHCI/blk/gpu/nvme/net/seed/xhci).
+pub const PCI_VIRTIO_GSI_BASE: u32 = 21;
+/// Number of PCI slots reserved for extra virtio devices (9..=18).
+pub const VIRTIO_EXTRA_SLOTS: u8 = 10;
 
 impl Q35Layout {
     /// Read the machine configuration once and resolve every slot.
@@ -150,6 +160,10 @@ impl Q35Layout {
                 StorageController::VirtioBlk => {
                     plan.place_intx("virtio-blk", Placement::new(0, SLOT_BLK, 0), crate::PCI_BLK_GSI)?;
                     virtio_blk = true;
+                }
+                StorageController::VirtioScsi => {
+                    // virtio-scsi on the disk slot; all disks/cdroms become LUNs of this controller.
+                    plan.place_intx("virtio-scsi", Placement::new(0, SLOT_BLK, 0), crate::PCI_BLK_GSI)?;
                 }
             }
         } else if has_cd {
@@ -231,6 +245,50 @@ impl Q35Layout {
             plan.place_intx("seed-blk", Placement::new(0, SLOT_SEED, 0), crate::PCI_SEED_GSI)?;
         }
 
+        // ---- extra `[virtio.*]` devices (rng/serial/vsock/9p/scsi/fs/iommu/pmem/mem) ----
+        // Auto slot: the device's requested slot, else the next free slot from 9 upward. Explicit
+        // requests that collide are reported by DevicePlan::place (construction error naming both).
+        let mut virtio_extra: Vec<(&'static str, Placement, u32)> = Vec::new();
+        {
+            let mut next_auto = SLOT_VIRTIO_EXTRA_START;
+            let mut next_gsi = PCI_VIRTIO_GSI_BASE;
+            for (i, name) in config.virtio.enabled_names().into_iter().enumerate() {
+                let slot = match config.virtio.slot_of(name) {
+                    Some(s) => s,
+                    None => {
+                        // skip fixed machine slots
+                        while next_auto == SLOT_XHCI || next_auto == SLOT_SPARE || next_auto == SLOT_SPARE2 {
+                            next_auto += 1;
+                        }
+                        let s = next_auto;
+                        next_auto += 1;
+                        s
+                    }
+                };
+                if slot < SLOT_VIRTIO_EXTRA_START && config.virtio.slot_of(name).is_none() {
+                    return Err(VmmError::Load(format!(
+                        "no free PCI slot for {name} (reserved extra virtio slots are 9..={})",
+                        SLOT_VIRTIO_EXTRA_START + VIRTIO_EXTRA_SLOTS - 1
+                    )));
+                }
+                // A static name is required by PlannedPci; map each known device to its literal.
+                let static_name: &'static str = match name {
+                    "virtio-rng" => "virtio-rng",
+                    "virtio-serial" => "virtio-serial",
+                    "virtio-vsock" => "virtio-vsock",
+                    "virtio-9p" => "virtio-9p",
+                    "virtio-scsi" => "virtio-scsi",
+                    "virtio-fs" => "virtio-fs",
+                    "virtio-iommu" => "virtio-iommu",
+                    "virtio-pmem" => "virtio-pmem",
+                    "virtio-mem" => "virtio-mem",
+                    _ => "virtio-extra",
+                };
+                let gsi = next_gsi + i as u32;
+                plan.place_intx(static_name, Placement::new(0, slot, 0), gsi)?;
+                virtio_extra.push((static_name, Placement::new(0, slot, 0), gsi));
+            }
+        }
         if !config.irq.allow_intx() {
             plan.clear_intx();
         }
@@ -249,6 +307,7 @@ impl Q35Layout {
             lpc,
             piix3_topology,
             xhci,
+            virtio_extra,
         })
     }
 }
@@ -297,6 +356,7 @@ mod tests {
             network: Some(Network::default()),
             input: InputConfig::default(),
             acpi: AcpiConfig::default(),
+            virtio: Default::default(),
             // Existing layout tests assert INTx _PRT rows, so they opt in explicitly; the default
             // (MSI-X only) is asserted separately in `default_policy_exposes_no_intx_routes`.
             irq: easy_hypervisor_config::IrqConfig {

@@ -64,6 +64,8 @@ pub(crate) struct VdevBundle {
     #[cfg(feature = "dev-tpm")]
     pub(crate) tpm: Option<tpm_tis::TpmTis>,
     pub(crate) mmio_devs: Vec<acpi::MmioDev>,
+    /// Extra `[virtio.*]` devices on the MMIO transport (base address, device object).
+    pub(crate) extra_mmio: Vec<(u64, Box<dyn crate::virtio_dev::MmioVirtio>)>,
     pub(crate) pci_bridge: Option<pci::PciBridge>}
 
 /// Build every virtio-mmio device (blk/gpu/input/balloon/net) and the TPM from `config`, together with
@@ -289,6 +291,56 @@ pub(crate) fn build_virtio_devices(
                 gsi: net_gsi,
             });
         }
+        // Extra `[virtio.*]` devices on the MMIO transport. Fixed slots 0..=6 are the built-in
+        // devices (blk/net/gpu/input x2/balloon/hotplug); extra devices start at slot 7 (or their
+        // configured `slot`), with GSI = virtio_irq_base + slot (must stay < 48 for ioapic2).
+        let mut extra_mmio: Vec<(u64, Box<dyn crate::virtio_dev::MmioVirtio>)> = Vec::new();
+        {
+            let mut next_slot: u8 = 7;
+            for name in config.virtio.enabled_names() {
+                let use_mmio = matches!(
+                    config.virtio.transport_of(name),
+                    easy_hypervisor_config::VirtioTransport::Auto
+                        | easy_hypervisor_config::VirtioTransport::Mmio
+                ) && config.machine.is_direct();
+                if !use_mmio {
+                    continue;
+                }
+                let slot = config.virtio.slot_of(name).unwrap_or_else(|| {
+                    let s = next_slot;
+                    next_slot += 1;
+                    s
+                });
+                let gsi = virtio_irq_base + slot as u32;
+                if gsi >= 48 {
+                    return Err(VmmError::Load(format!(
+                        "virtio-mmio {name} at slot {slot} needs GSI {gsi} but the microvm IOAPIC2 covers 24..=47"
+                    )));
+                }
+                let base = VIRTIO_MMIO_BASE + slot as u64 * VIRTIO_MMIO_LEN;
+                let dev: Box<dyn crate::virtio_dev::MmioVirtio> = match name {
+                    #[cfg(feature = "dev-virtio-rng")]
+                    "virtio-rng" => Box::new(crate::virtio_core::VirtioMmio::new(
+                        crate::virtio_rng::VirtioRngCore::new(),
+                        gsi,
+                    )),
+                    #[cfg(not(feature = "dev-virtio-rng"))]
+                    "virtio-rng" => return Err(crate::device_support::missing("dev-virtio-rng", "virtio-rng")),
+                    other => {
+                        return Err(VmmError::Load(format!(
+                            "[virtio] {other} is not implemented on the virtio-mmio transport yet"
+                        )))
+                    }
+                };
+                mmio_devs.push(acpi::MmioDev {
+                    uid: 8 + slot,
+                    addr: base,
+                    len: VIRTIO_MMIO_LEN,
+                    gsi,
+                });
+                extra_mmio.push((base, dev));
+            }
+        }
         tracing::info!(mmio = mmio_devs.len(), uids = ?mmio_devs.iter().map(|d| d.uid).collect::<Vec<_>>(), "create: mmio devices");
     Ok(VdevBundle {
         #[cfg(feature = "dev-virtio-blk")]
@@ -306,6 +358,7 @@ pub(crate) fn build_virtio_devices(
         #[cfg(feature = "dev-tpm")]
         tpm,
         mmio_devs,
+        extra_mmio,
         pci_bridge,
     })
 }

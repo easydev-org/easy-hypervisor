@@ -345,6 +345,8 @@ pub enum StorageController {
     Ahci,
     /// NVMe (primary disk on NVMe; for guests with only an inbox NVMe driver).
     Nvme,
+    /// virtio-scsi controller (LUN per disk, optional CD-ROMs; `[virtio.scsi]`).
+    VirtioScsi,
 }
 
 /// Which controller carries the second disk.
@@ -561,6 +563,361 @@ pub struct Share {
     pub dir: String,
 }
 
+/// Transport for an extra virtio device. Defaults per machine: PCI on q35/i440fx, MMIO on
+/// microvm/firecracker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VirtioTransport {
+    /// Pick the machine default (PCI for pc, MMIO for microvm/firecracker).
+    #[default]
+    Auto,
+    Pci,
+    Mmio,
+}
+
+/// `[virtio.rng]`: virtio-rng (device id 4). One queue; host fills guest buffers from getrandom(2).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioRngConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+}
+
+/// One virtio-serial port: guest-visible name + host backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioSerialPort {
+    /// Port name exposed through the control queue (e.g. "console", "agent").
+    pub name: String,
+    /// Host backend: "console" (writes to the machine's serial log / reads serial_in),
+    /// "unix:<path>" (bidirectional unix socket), or "file:<path>" (write-only log file).
+    #[serde(default = "default_serial_backend")]
+    pub backend: String,
+}
+
+fn default_serial_backend() -> String {
+    "console".to_string()
+}
+
+/// `[virtio.serial]`: virtio-serial + virtio-console (device id 3). Multiport control queue plus
+/// one rx/tx queue pair per port (up to 8 ports).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioSerialConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// Ports to expose. Empty with `enabled = true` means a single "console" port.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub port: Vec<VirtioSerialPort>,
+}
+
+/// `[virtio.vsock]`: virtio-vsock (device id 19). Guest CID -> host target (unix socket or TCP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioVsockConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// Guest CID advertised through the transport (must not be 0/1/2; default 3).
+    #[serde(default = "default_vsock_cid")]
+    pub cid: u32,
+    /// Host target for guest-initiated connections: `unix:<path>` or `tcp:<ip:port>`.
+    #[serde(default = "default_vsock_listen")]
+    pub listen: String,
+}
+
+fn default_vsock_cid() -> u32 {
+    3
+}
+fn default_vsock_listen() -> String {
+    "unix:/tmp/ehyp-vsock.sock".to_string()
+}
+impl Default for VirtioVsockConfig {
+    fn default() -> Self {
+        VirtioVsockConfig {
+            enabled: false,
+            transport: VirtioTransport::Auto,
+            slot: None,
+            cid: 3,
+            listen: default_vsock_listen(),
+        }
+    }
+}
+
+/// `[virtio.9p]`: virtio-9p (device id 9), 9P2000.L over a host directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Virtio9pConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// Mount tag (max 19 bytes, config space `char tag[20]`). Default "hostshare".
+    #[serde(default = "default_9p_tag")]
+    pub tag: String,
+    /// Host directory to share.
+    #[serde(default)]
+    pub share: String,
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+fn default_9p_tag() -> String {
+    "hostshare".to_string()
+}
+impl Default for Virtio9pConfig {
+    fn default() -> Self {
+        Virtio9pConfig {
+            enabled: false,
+            transport: VirtioTransport::Auto,
+            slot: None,
+            tag: default_9p_tag(),
+            share: String::new(),
+            readonly: true,
+        }
+    }
+}
+
+/// `[virtio.scsi]`: virtio-scsi (device id 8). Disks/CD-ROMs come from the normal `disks`/`cdroms`
+/// lists when `[storage] controller = "virtio-scsi"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioScsiConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// Request queues (1..=4). >1 offers VIRTIO_SCSI_F_MQ.
+    #[serde(default = "default_one_u16")]
+    pub queues: u16,
+}
+
+fn default_one_u16() -> u16 {
+    1
+}
+impl Default for VirtioScsiConfig {
+    fn default() -> Self {
+        VirtioScsiConfig {
+            enabled: false,
+            transport: VirtioTransport::Auto,
+            slot: None,
+            queues: 1,
+        }
+    }
+}
+
+/// `[virtio.fs]`: virtio-fs (device id 26), FUSE over virtio queues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioFsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    #[serde(default = "default_fs_tag")]
+    pub tag: String,
+    #[serde(default)]
+    pub share: String,
+    #[serde(default)]
+    pub readonly: bool,
+    /// Request queues (1..=4).
+    #[serde(default = "default_one_u16")]
+    pub queues: u16,
+}
+
+fn default_fs_tag() -> String {
+    "hostfs".to_string()
+}
+impl Default for VirtioFsConfig {
+    fn default() -> Self {
+        VirtioFsConfig {
+            enabled: false,
+            transport: VirtioTransport::Auto,
+            slot: None,
+            tag: default_fs_tag(),
+            share: String::new(),
+            readonly: true,
+            queues: 1,
+        }
+    }
+}
+
+/// `[virtio.iommu]`: virtio-iommu (device id 23), DMA address translation + ACPI VIOT.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioIommuConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// Device names whose DMA goes through the IOMMU (empty = device present, no translations).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
+}
+
+/// `[virtio.pmem]`: virtio-pmem (device id 27), persistent memory window + NFIT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioPmemConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// Backing file for the pmem window (created/truncated to `size_mib` if missing).
+    #[serde(default)]
+    pub path: String,
+    #[serde(default = "default_pmem_size")]
+    pub size_mib: u64,
+}
+
+fn default_pmem_size() -> u64 {
+    64
+}
+impl Default for VirtioPmemConfig {
+    fn default() -> Self {
+        VirtioPmemConfig {
+            enabled: false,
+            transport: VirtioTransport::Auto,
+            slot: None,
+            path: String::new(),
+            size_mib: 64,
+        }
+    }
+}
+
+/// `[virtio.mem]`: virtio-mem (device id 24), pluggable memory region.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioMemConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// Total pluggable region size in MiB.
+    #[serde(default = "default_mem_size")]
+    pub size_mib: u64,
+    /// Block size in MiB (must be a power of two and divide `size_mib`; default 2).
+    #[serde(default = "default_mem_block")]
+    pub block_size_mib: u64,
+}
+
+fn default_mem_size() -> u64 {
+    512
+}
+fn default_mem_block() -> u64 {
+    2
+}
+impl Default for VirtioMemConfig {
+    fn default() -> Self {
+        VirtioMemConfig {
+            enabled: false,
+            transport: VirtioTransport::Auto,
+            slot: None,
+            size_mib: 512,
+            block_size_mib: 2,
+        }
+    }
+}
+
+/// `[virtio]`: extra virtio devices beyond the built-in storage/display/network/input ones. Every
+/// device defaults to disabled; enabled devices are placed on the machine's default transport
+/// (PCI for q35/i440fx, MMIO for microvm/firecracker) unless `transport` says otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioConfig {
+    #[serde(default)]
+    pub rng: VirtioRngConfig,
+    #[serde(default)]
+    pub serial: VirtioSerialConfig,
+    #[serde(default)]
+    pub vsock: VirtioVsockConfig,
+    #[serde(default, rename = "9p")]
+    pub ninep: Virtio9pConfig,
+    #[serde(default)]
+    pub scsi: VirtioScsiConfig,
+    #[serde(default)]
+    pub fs: VirtioFsConfig,
+    #[serde(default)]
+    pub iommu: VirtioIommuConfig,
+    #[serde(default)]
+    pub pmem: VirtioPmemConfig,
+    #[serde(default)]
+    pub mem: VirtioMemConfig,
+}
+
+impl VirtioConfig {
+    /// Names of the enabled extra devices, in a stable placement order.
+    pub fn enabled_names(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.rng.enabled { v.push("virtio-rng"); }
+        if self.serial.enabled { v.push("virtio-serial"); }
+        if self.vsock.enabled { v.push("virtio-vsock"); }
+        if self.ninep.enabled { v.push("virtio-9p"); }
+        if self.scsi.enabled { v.push("virtio-scsi"); }
+        if self.fs.enabled { v.push("virtio-fs"); }
+        if self.iommu.enabled { v.push("virtio-iommu"); }
+        if self.pmem.enabled { v.push("virtio-pmem"); }
+        if self.mem.enabled { v.push("virtio-mem"); }
+        v
+    }
+    pub fn any_enabled(&self) -> bool {
+        !self.enabled_names().is_empty()
+    }
+    /// The requested slot for device `name`, if set.
+    pub fn slot_of(&self, name: &str) -> Option<u8> {
+        match name {
+            "virtio-rng" => self.rng.slot,
+            "virtio-serial" => self.serial.slot,
+            "virtio-vsock" => self.vsock.slot,
+            "virtio-9p" => self.ninep.slot,
+            "virtio-scsi" => self.scsi.slot,
+            "virtio-fs" => self.fs.slot,
+            "virtio-iommu" => self.iommu.slot,
+            "virtio-pmem" => self.pmem.slot,
+            "virtio-mem" => self.mem.slot,
+            _ => None,
+        }
+    }
+    /// The explicit transport for device `name` (Auto if unset).
+    pub fn transport_of(&self, name: &str) -> VirtioTransport {
+        match name {
+            "virtio-rng" => self.rng.transport,
+            "virtio-serial" => self.serial.transport,
+            "virtio-vsock" => self.vsock.transport,
+            "virtio-9p" => self.ninep.transport,
+            "virtio-scsi" => self.scsi.transport,
+            "virtio-fs" => self.fs.transport,
+            "virtio-iommu" => self.iommu.transport,
+            "virtio-pmem" => self.pmem.transport,
+            "virtio-mem" => self.mem.transport,
+            _ => VirtioTransport::Auto,
+        }
+    }
+}
+
 /// The whole machine description.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -644,6 +1001,8 @@ pub struct MachineConfig {
     #[serde(default)]
     pub irq: IrqConfig,
     #[serde(default)]
+    pub virtio: VirtioConfig,
+    #[serde(default)]
     pub debug: DebugConfig,
     /// Reverse-agent forwarder host target (`[agent] forward`).
     #[serde(default)]
@@ -676,6 +1035,113 @@ fn default_memory() -> u32 {
 }
 fn default_vcpus() -> u8 {
     1
+}
+
+impl VirtioConfig {
+    /// Validate the `[virtio.*]` tables against the machine.
+    pub fn validate(&self, cfg: &MachineConfig) -> anyhow::Result<()> {
+        for name in self.enabled_names() {
+            let t = self.transport_of(name);
+            match t {
+                VirtioTransport::Auto => {}
+                VirtioTransport::Mmio => {
+                    if !cfg.machine.is_direct() {
+                        anyhow::bail!("[virtio] {name}: transport = \"mmio\" needs machine = \"microvm\" or \"firecracker\"");
+                    }
+                }
+                VirtioTransport::Pci => {
+                    if !cfg.pci {
+                        anyhow::bail!("[virtio] {name}: transport = \"pci\" needs `pci = true`");
+                    }
+                }
+            }
+            if let Some(slot) = self.slot_of(name) {
+                if !cfg.pci || t == VirtioTransport::Mmio {
+                    anyhow::bail!("[virtio] {name}: `slot` is only valid on the PCI transport");
+                }
+                if slot > 31 {
+                    anyhow::bail!("[virtio] {name}: PCI slot {slot} is outside 0..=31");
+                }
+            }
+        }
+        if self.serial.enabled {
+            if self.serial.port.len() > 8 {
+                anyhow::bail!("[virtio.serial] supports at most 8 ports (got {})", self.serial.port.len());
+            }
+            for p in &self.serial.port {
+                if p.name.is_empty() || p.name.len() > 31 {
+                    anyhow::bail!("[virtio.serial] port name {:?} must be 1..=31 bytes", p.name);
+                }
+                validate_backend("virtio.serial", &p.backend)?;
+            }
+        }
+        if self.vsock.enabled {
+            if self.vsock.cid < 3 {
+                anyhow::bail!("[virtio.vsock] cid {} is reserved (use >= 3)", self.vsock.cid);
+            }
+            let l = self.vsock.listen.trim();
+            let ok = (l.starts_with("unix:") && l.len() > 5) || (l.starts_with("tcp:") && l[4..].parse::<std::net::SocketAddr>().is_ok());
+            if !ok {
+                anyhow::bail!("[virtio.vsock] listen = {:?}: expected `unix:<path>` or `tcp:<ip:port>`", self.vsock.listen);
+            }
+        }
+        if self.ninep.enabled {
+            if self.ninep.tag.is_empty() || self.ninep.tag.len() > 19 {
+                anyhow::bail!("[virtio.9p] tag {:?} must be 1..=19 bytes", self.ninep.tag);
+            }
+            if self.ninep.share.is_empty() {
+                anyhow::bail!("[virtio.9p] needs `share = \"/host/dir\"`");
+            }
+        }
+        if self.scsi.enabled && (self.scsi.queues == 0 || self.scsi.queues > 4) {
+            anyhow::bail!("[virtio.scsi] queues must be 1..=4 (got {})", self.scsi.queues);
+        }
+        if self.fs.enabled {
+            if self.fs.tag.is_empty() || self.fs.tag.len() > 35 {
+                anyhow::bail!("[virtio.fs] tag {:?} must be 1..=35 bytes", self.fs.tag);
+            }
+            if self.fs.share.is_empty() {
+                anyhow::bail!("[virtio.fs] needs `share = \"/host/dir\"`");
+            }
+            if self.fs.queues == 0 || self.fs.queues > 4 {
+                anyhow::bail!("[virtio.fs] queues must be 1..=4 (got {})", self.fs.queues);
+            }
+        }
+        if self.pmem.enabled {
+            if self.pmem.size_mib == 0 || self.pmem.size_mib > 65536 {
+                anyhow::bail!("[virtio.pmem] size_mib must be 1..=65536 (got {})", self.pmem.size_mib);
+            }
+            if self.pmem.path.is_empty() {
+                anyhow::bail!("[virtio.pmem] needs `path = \"/path/to/pmem.img\"`");
+            }
+        }
+        if self.mem.enabled {
+            let bs = self.mem.block_size_mib;
+            if bs == 0 || !bs.is_power_of_two() || self.mem.size_mib == 0 || self.mem.size_mib % bs != 0 {
+                anyhow::bail!(
+                    "[virtio.mem] size_mib ({}) must be a positive multiple of block_size_mib ({}, power of two)",
+                    self.mem.size_mib, bs
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_backend(dev: &str, backend: &str) -> anyhow::Result<()> {
+    let b = backend.trim();
+    if b == "console" {
+        return Ok(());
+    }
+    for p in ["unix:", "file:"] {
+        if let Some(path) = b.strip_prefix(p) {
+            if path.is_empty() {
+                anyhow::bail!("[{dev}] backend {b:?} needs a path");
+            }
+            return Ok(());
+        }
+    }
+    anyhow::bail!("[{dev}] backend {b:?}: expected `console`, `unix:<path>` or `file:<path>`")
 }
 
 impl MachineConfig {
@@ -775,6 +1241,7 @@ impl MachineConfig {
         if self.acpi.fseg_rsdp && self.acpi.reserved_page {
             anyhow::bail!("acpi.fseg_rsdp and acpi.reserved_page are mutually exclusive table bases");
         }
+        self.virtio.validate(self)?;
         Ok(())
     }
 
@@ -1002,6 +1469,35 @@ mod tests {
         assert!(MachineConfig::from_toml(bad).is_err(), "0 pairs rejected");
         let bad2 = "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[network]\nqueue_pairs = 9\n";
         assert!(MachineConfig::from_toml(bad2).is_err(), ">8 pairs rejected");
+    }
+
+    #[test]
+    fn virtio_config_parse_and_validate() {
+        let t = "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[virtio.rng]\nenabled = true\n[virtio.vsock]\nenabled = true\ncid = 4\nlisten = \"tcp:127.0.0.1:5000\"\n[virtio.9p]\nenabled = true\nshare = \"/srv\"\n";
+        let c = MachineConfig::from_toml(t).unwrap();
+        assert!(c.virtio.rng.enabled);
+        assert_eq!(c.virtio.vsock.cid, 4);
+        assert!(c.virtio.ninep.enabled);
+        assert_eq!(c.virtio.enabled_names(), vec!["virtio-rng", "virtio-vsock", "virtio-9p"]);
+        // defaults: disabled, auto transport
+        let d = MachineConfig::from_toml("machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"").unwrap();
+        assert!(!d.virtio.any_enabled());
+        // invalid: mmio on q35, bad vsock cid/listen, 9p without share, bad mem block size
+        for bad in [
+            "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.rng]\nenabled = true\ntransport = \"mmio\"\n",
+            "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.vsock]\nenabled = true\ncid = 2\n",
+            "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.vsock]\nenabled = true\nlisten = \"localhost\"\n",
+            "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.9p]\nenabled = true\n",
+            "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.mem]\nenabled = true\nsize_mib = 10\nblock_size_mib = 4\n",
+            "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.pmem]\nenabled = true\n",
+            "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.rng]\nenabled = true\nslot = 40\n",
+        ] {
+            let e = MachineConfig::from_toml(bad);
+            assert!(e.is_err(), "expected rejection for: {bad}");
+        }
+        // slot is only valid on PCI
+        let e = MachineConfig::from_toml("machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[virtio.rng]\nenabled = true\ntransport = \"mmio\"\nslot = 9\n");
+        assert!(e.is_err());
     }
 
     #[test]
