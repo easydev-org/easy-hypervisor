@@ -334,14 +334,25 @@ impl VhostUserClient {
         let mut p = Vec::new();
         p.extend_from_slice(&index.to_le_bytes());
         p.extend_from_slice(&0u32.to_le_bytes());
-        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_KICK, p).with_fd(fd))
+        // send_msg takes ownership of (and closes) the fd it passes; dup so the caller keeps its own.
+        // SAFETY: fd is a live fd owned by the caller; dup returns a new owned fd or -1.
+        let dup = unsafe { libc::dup(fd) };
+        if dup < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_KICK, p).with_fd(dup))
     }
 
     pub fn set_vring_call(&self, index: u32, fd: RawFd) -> std::io::Result<()> {
         let mut p = Vec::new();
         p.extend_from_slice(&index.to_le_bytes());
         p.extend_from_slice(&0u32.to_le_bytes());
-        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_CALL, p).with_fd(fd))
+        // SAFETY: fd is a live fd owned by the caller; dup returns a new owned fd or -1.
+        let dup = unsafe { libc::dup(fd) };
+        if dup < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_CALL, p).with_fd(dup))
     }
 
     pub fn set_vring_enable(&self, index: u32, enable: bool) -> std::io::Result<()> {
