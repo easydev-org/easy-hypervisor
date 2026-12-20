@@ -92,6 +92,16 @@ pub(crate) fn build_scsi_core(
     ))
 }
 
+/// Build the virtio-9p core from `[virtio.9p]` (shared by the PCI and MMIO transports).
+#[cfg(feature = "dev-virtio-9p")]
+pub(crate) fn build_9p_core(
+    config: &MachineConfig,
+) -> Result<crate::virtio_9p::Virtio9pCore, VmmError> {
+    let c = &config.virtio.ninep;
+    crate::virtio_9p::Virtio9pCore::new(c.tag.clone(), std::path::PathBuf::from(&c.share), c.readonly)
+        .map_err(|e| VmmError::Load(format!("[virtio.9p] share {}: {e}", c.share)))
+}
+
 /// Build the PCI device for `name` (one of `config.virtio.enabled_names()`), using `gsi` as its
 /// legacy INTx line. Returns a loud error when the device model is not compiled in or not yet
 /// implemented on this transport.
@@ -134,6 +144,13 @@ pub(crate) fn build_pci_extra(
         ))),
         #[cfg(not(feature = "dev-virtio-scsi"))]
         "virtio-scsi" => Err(crate::device_support::missing("dev-virtio-scsi", "virtio-scsi")),
+        #[cfg(feature = "dev-virtio-9p")]
+        "virtio-9p" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
+            build_9p_core(config)?,
+            gsi,
+        ))),
+        #[cfg(not(feature = "dev-virtio-9p"))]
+        "virtio-9p" => Err(crate::device_support::missing("dev-virtio-9p", "virtio-9p")),
         other => {
             let _ = (gsi, config);
             Err(VmmError::Load(format!(

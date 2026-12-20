@@ -165,6 +165,8 @@ pub mod virtio_serial;
 pub mod virtio_vsock;
 #[cfg(feature = "dev-virtio-scsi")]
 pub mod virtio_scsi;
+#[cfg(feature = "dev-virtio-9p")]
+pub mod virtio_9p;
 
 
 use std::io::Write;
