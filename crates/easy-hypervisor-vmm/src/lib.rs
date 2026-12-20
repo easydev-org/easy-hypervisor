@@ -772,8 +772,7 @@ pub(crate) fn allocate_guest_memory(
             // rounded up to 2 MiB (hugepage size) so the mapping is valid.
             const HP: u64 = 2 << 20;
             let alloc = (mem_size + HP - 1) & !(HP - 1);
-            let path = crate::envcfg::get("EHYP_HUGETLBFS")
-                .unwrap_or_else(|| "/dev/hugepages".to_string());
+            let path = crate::envcfg::hugetlbfs_dir();
             let p = std::path::Path::new(&path).join(format!("ehyp-{}.mem", std::process::id()));
             let file = std::fs::OpenOptions::new()
                 .read(true)

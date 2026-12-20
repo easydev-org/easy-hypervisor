@@ -79,6 +79,10 @@ pub fn no_uring() -> bool {
 pub fn timer_tick() -> Option<String> {
     get("EASY_HYPERVISOR_TIMER_TICK")
 }
+/// Directory holding the hugetlbfs mount used by `[memory] backend = "hugetlbfs"` (default /dev/hugepages).
+pub fn hugetlbfs_dir() -> String {
+    get("EHYP_HUGETLBFS").unwrap_or_else(|| "/dev/hugepages".to_string())
+}
 
 #[cfg(test)]
 mod tests {
