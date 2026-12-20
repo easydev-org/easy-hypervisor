@@ -529,13 +529,9 @@ fn setup_irqchip(
             cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
             // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
             cap.args[0] = 0b11;
-            if dbg_env("EASY_HYPERVISOR_NO_X2APIC") {
-                tracing::warn!("KVM_CAP_X2APIC_API SKIPPED (exp)");
-            } else {
-                match vm.enable_cap(&cap) {
-                    Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
-                    Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
-                }
+            match vm.enable_cap(&cap) {
+                Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
+                Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
             }
             let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
             cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
@@ -556,9 +552,7 @@ fn setup_irqchip(
             // (leaf1 ECX bit24 = 0) and the guest fell back to a PIT/LAPIC tick that does not fire once a
             // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
             // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
-            if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0
-                && !crate::envcfg::flag("EASY_HYPERVISOR_NO_TSD")
-            {
+            if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0 {
                 tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
                 TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
@@ -674,13 +668,9 @@ fn setup_irqchip(
             for (slot, ent) in routing.as_mut_slice().iter_mut().zip(entries.iter()) {
                 *slot = *ent;
             }
-            if dbg_env("EASY_HYPERVISOR_NO_SPLIT_ROUTING") {
-                tracing::info!("split gsi routing SKIPPED (exp)");
-            } else {
-                vm.set_gsi_routing(&routing)
-                    .map_err(|e| VmmError::Kvm(format!("set_gsi_routing(split): {e}")))?;
-                tracing::info!("split gsi routing installed (24 MSI routes to LAPIC)");
-            }
+            vm.set_gsi_routing(&routing)
+                .map_err(|e| VmmError::Kvm(format!("set_gsi_routing(split): {e}")))?;
+            tracing::info!("split gsi routing installed (24 MSI routes to LAPIC)");
         }
     }
     Ok(())

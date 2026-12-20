@@ -685,34 +685,9 @@ impl MicroVm {
             set_msr(&vcpu, 0x345, 0x2000);            // PERF_CTL (Intel)
             tracing::info!(host_is_intel, "boot MSRs applied (per-entry)");
         }
-        // qemu additionally round-trips EVERY supported MSR (GET+SET of all ~135). Cloud Hypervisor
-        // does NOT — it sets only boot_msr_entries. The full round-trip reads each MSR then writes it
-        // back (including IA32_TSC = the live host value), which can perturb the TSC-deadline priming.
-        // Default OFF (CH parity); opt in with EASY_HYPERVISOR_MSR_RT.
-        if dbg_env("EASY_HYPERVISOR_MSR_RT") {
-            use kvm_bindings::{kvm_msr_entry, Msrs};
-            if let Ok(list) = self._kvm.get_msr_index_list() {
-                let n = list.as_slice().len();
-                if n > 0 {
-                    if let Ok(mut msrs) = Msrs::new(n) {
-                        for (slot, idx) in
-                            msrs.as_mut_slice().iter_mut().zip(list.as_slice().iter())
-                        {
-                            *slot = kvm_msr_entry {
-                                index: *idx,
-                                reserved: 0,
-                                data: 0,
-                            };
-                        }
-                        let got = vcpu.get_msrs(&mut msrs).unwrap_or(0);
-                        if got > 0 {
-                            let _ = vcpu.set_msrs(&msrs);
-                        }
-                        tracing::info!(n, got, "MSR round-trip (qemu parity)");
-                    }
-                }
-            }
-        }
+        // qemu additionally round-trips EVERY supported MSR, but that writes back the live host
+        // IA32_TSC and can perturb TSC-deadline priming; ehyp follows Cloud Hypervisor and sets only
+        // the explicit boot MSRs above.
         match self.kernel_format {
             #[cfg(feature = "boot-bzimage")]
             KernelFormat::BzImage => self.setup_long_mode(&mut vcpu, self.memory.as_ref(), self.entry_rip)?,
@@ -751,12 +726,10 @@ impl MicroVm {
                     }
                 };
                 // APIC_LVT0=0x350 (delivery mode bits 8-10: 0b111=ExtINT), APIC_LVT1=0x360 (NMI=0b100).
-                if !dbg_env("EASY_HYPERVISOR_NO_LVT_FORCE") {
-                    let l0 = get(&lapic, 0x350) & !0x700 | (0x7 << 8);
-                    let l1 = get(&lapic, 0x360) & !0x700 | (0x4 << 8);
-                    set(&mut lapic, 0x350, l0);
-                    set(&mut lapic, 0x360, l1);
-                }
+                let l0 = get(&lapic, 0x350) & !0x700 | (0x7 << 8);
+                let l1 = get(&lapic, 0x360) & !0x700 | (0x4 << 8);
+                set(&mut lapic, 0x350, l0);
+                set(&mut lapic, 0x360, l1);
                 let _ = vcpu.set_lapic(&lapic);
             }
             // split-irqchip + qemu parity: qemu issues KVM_SET_VAPIC_ADDR on each vCPU (strace #38),
