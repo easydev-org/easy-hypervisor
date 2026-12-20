@@ -244,7 +244,7 @@ pub(crate) fn build_mem_pci(
         unsafe {
             libc::ioctl(
                 vm_fd,
-                0x4020_ae03u64 as libc::c_ulong, // KVM_SET_USER_MEMORY_REGION
+                0x4020_ae03u64 as _, // KVM_SET_USER_MEMORY_REGION
                 &r as *const kvm_bindings::kvm_userspace_memory_region,
             );
         }

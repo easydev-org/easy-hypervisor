@@ -407,7 +407,7 @@ pub(crate) fn build_virtio_devices(
                             flags: 0,
                         };
                         // SAFETY: the mapping outlives the VM; region is fully initialized.
-                        let rc = unsafe { libc::ioctl(vm_fd, 0x4020_ae03u64 as libc::c_ulong, &region as *const _) };
+                        let rc = unsafe { libc::ioctl(vm_fd, 0x4020_ae03u64 as _, &region as *const _) };
                         if rc != 0 {
                             return Err(VmmError::Kvm(format!("[virtio.pmem] KVM slot: {}", std::io::Error::last_os_error())));
                         }
@@ -455,7 +455,7 @@ pub(crate) fn build_virtio_devices(
                                 flags: 0,
                             };
                             // SAFETY: vmfd is the live KVM VM fd; r is fully initialized.
-                            unsafe { libc::ioctl(vmfd, 0x4020_ae03u64 as libc::c_ulong, &r as *const _) };
+                            unsafe { libc::ioctl(vmfd, 0x4020_ae03u64 as _, &r as *const _) };
                         }));
                         Box::new(crate::virtio_core::VirtioMmio::new(core, gsi))
                     }

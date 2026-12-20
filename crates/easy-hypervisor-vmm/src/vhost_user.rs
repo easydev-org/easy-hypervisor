@@ -112,14 +112,14 @@ pub fn recv_msg(stream: &UnixStream) -> std::io::Result<VhostUserMsg> {
             msg.msg_iov = &mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = cmsg.as_mut_ptr() as *mut libc::c_void;
-            msg.msg_controllen = cmsg.len();
+            msg.msg_controllen = cmsg.len() as _;
             let n = libc::recvmsg(fd, &mut msg, 0);
             if n > 0 {
                 let mut c = libc::CMSG_FIRSTHDR(&msg);
                 while !c.is_null() {
                     if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
                         let data = libc::CMSG_DATA(c);
-                        let count = ((*c).cmsg_len - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
+                        let count = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<RawFd>();
                         for i in 0..count {
                             let mut f = 0i32;
                             std::ptr::copy_nonoverlapping(data.add(i * 4), &mut f as *mut i32 as *mut u8, 4);
@@ -183,11 +183,11 @@ pub fn send_msg(stream: &UnixStream, msg: &VhostUserMsg) -> std::io::Result<()> 
                 let space = libc::CMSG_SPACE((nfds * 4) as u32) as usize;
                 if space <= cmsg.len() {
                     m.msg_control = cmsg.as_mut_ptr() as *mut libc::c_void;
-                    m.msg_controllen = space;
+                    m.msg_controllen = space as _;
                     let c = libc::CMSG_FIRSTHDR(&m);
                     (*c).cmsg_level = libc::SOL_SOCKET;
                     (*c).cmsg_type = libc::SCM_RIGHTS;
-                    (*c).cmsg_len = libc::CMSG_LEN((nfds * 4) as u32) as usize;
+                    (*c).cmsg_len = libc::CMSG_LEN((nfds * 4) as u32) as _;
                     let d = libc::CMSG_DATA(c);
                     for (i, f) in msg.fds.iter().take(nfds).enumerate() {
                         std::ptr::copy_nonoverlapping(
