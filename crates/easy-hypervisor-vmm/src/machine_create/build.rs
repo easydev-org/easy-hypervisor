@@ -345,6 +345,13 @@ pub(crate) fn build_virtio_devices(
                     }
                     #[cfg(not(feature = "dev-virtio-vsock"))]
                     "virtio-vsock" => return Err(crate::device_support::missing("dev-virtio-vsock", "virtio-vsock")),
+                    #[cfg(feature = "dev-virtio-scsi")]
+                    "virtio-scsi" => Box::new(crate::virtio_core::VirtioMmio::new(
+                        crate::virtio_extra::build_scsi_core(config)?,
+                        gsi,
+                    )),
+                    #[cfg(not(feature = "dev-virtio-scsi"))]
+                    "virtio-scsi" => return Err(crate::device_support::missing("dev-virtio-scsi", "virtio-scsi")),
                     other => {
                         return Err(VmmError::Load(format!(
                             "[virtio] {other} is not implemented on the virtio-mmio transport yet"

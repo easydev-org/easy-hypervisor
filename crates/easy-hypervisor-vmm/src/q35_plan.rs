@@ -61,6 +61,8 @@ pub struct Q35Layout {
     pub virtio_blk: bool,
     /// True when the boot disk is transitional virtio-blk-legacy (0x1001).
     pub blk_legacy: bool,
+    /// True when the disks are served by a virtio-scsi controller (`[storage] controller = "virtio-scsi"`).
+    pub virtio_scsi: bool,
     /// True when the boot disk is ALSO exposed as NVMe (`create_pc_kernel`).
     pub nvme_primary: bool,
     /// True when the primary boot disk is NVMe on slot 2 (for guests with only an NVMe driver).
@@ -127,6 +129,7 @@ impl Q35Layout {
         let mut ahci = false;
         let mut virtio_blk = false;
         let mut blk_legacy = false;
+        let mut virtio_scsi = false;
         let mut nvme_primary = false;
         let mut primary_nvme = false;
         if kernel_boot {
@@ -164,6 +167,7 @@ impl Q35Layout {
                 StorageController::VirtioScsi => {
                     // virtio-scsi on the disk slot; all disks/cdroms become LUNs of this controller.
                     plan.place_intx("virtio-scsi", Placement::new(0, SLOT_BLK, 0), crate::PCI_BLK_GSI)?;
+                    virtio_scsi = true;
                 }
             }
         } else if has_cd {
@@ -300,6 +304,7 @@ impl Q35Layout {
             ahci,
             virtio_blk,
             blk_legacy,
+            virtio_scsi,
             nvme_primary,
             primary_nvme,
             cloud_seed,

@@ -69,6 +69,29 @@ pub(crate) fn build_serial_core(
     Ok(crate::virtio_serial::VirtioSerialCore::new(ports, 80, 24))
 }
 
+/// Build the virtio-scsi core from the machine's `disks`/`cdroms` (one LUN per disk; CD-ROMs are
+/// read-only SCSI CD-ROM LUNs). Shared by the PCI and MMIO transports.
+#[cfg(feature = "dev-virtio-scsi")]
+pub(crate) fn build_scsi_core(
+    config: &MachineConfig,
+) -> Result<crate::virtio_scsi::VirtioScsiCore, VmmError> {
+    let mut luns = Vec::new();
+    for d in config.resolved_disks() {
+        let disk = crate::diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
+            .map_err(|e| VmmError::Load(format!("open disk (virtio-scsi) {}: {e}", d.path)))?;
+        luns.push(crate::virtio_scsi::ScsiLun { disk, cdrom: false });
+    }
+    for cd in &config.cdroms {
+        let disk = crate::diskfile::open_disk(cd, true, &config.work_dir)
+            .map_err(|e| VmmError::Load(format!("open cdrom (virtio-scsi) {cd}: {e}")))?;
+        luns.push(crate::virtio_scsi::ScsiLun { disk, cdrom: true });
+    }
+    Ok(crate::virtio_scsi::VirtioScsiCore::new(
+        luns,
+        config.virtio.scsi.queues,
+    ))
+}
+
 /// Build the PCI device for `name` (one of `config.virtio.enabled_names()`), using `gsi` as its
 /// legacy INTx line. Returns a loud error when the device model is not compiled in or not yet
 /// implemented on this transport.
@@ -104,6 +127,13 @@ pub(crate) fn build_pci_extra(
         }
         #[cfg(not(feature = "dev-virtio-vsock"))]
         "virtio-vsock" => Err(crate::device_support::missing("dev-virtio-vsock", "virtio-vsock")),
+        #[cfg(feature = "dev-virtio-scsi")]
+        "virtio-scsi" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
+            build_scsi_core(config)?,
+            gsi,
+        ))),
+        #[cfg(not(feature = "dev-virtio-scsi"))]
+        "virtio-scsi" => Err(crate::device_support::missing("dev-virtio-scsi", "virtio-scsi")),
         other => {
             let _ = (gsi, config);
             Err(VmmError::Load(format!(

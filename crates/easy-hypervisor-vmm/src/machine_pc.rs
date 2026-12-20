@@ -339,6 +339,24 @@ impl MicroVm {
                 return Err(crate::device_support::missing("dev-ahci", "a CD-ROM"));
             }
         }
+        if layout.virtio_scsi {
+            #[cfg(feature = "dev-virtio-scsi")]
+            {
+                let p = layout.plan.require("virtio-scsi")?;
+                let core = crate::virtio_extra::build_scsi_core(config)?;
+                br.add(
+                    p.bus,
+                    p.dev,
+                    p.func,
+                    Box::new(crate::virtio_core::VirtioPci::new(core, PCI_BLK_GSI)),
+                );
+                tracing::info!("pc: virtio-scsi controller ({} LUNs)", config.resolved_disks().len() + config.cdroms.len());
+            }
+            #[cfg(not(feature = "dev-virtio-scsi"))]
+            {
+                return Err(crate::device_support::missing("dev-virtio-scsi", "the virtio-scsi controller"));
+            }
+        }
         // A SECOND disk. macOS's boot flow is OpenCore on one disk + the macOS APFS data disk
         // on another. macOS has NO virtio-blk driver, so attach the data disk as NVMe (Apple's native
         // NVMe driver). If EASY_HYPERVISOR_DISK2_VIRTIO is set, fall back to virtio-blk (other multi-disk guests).
@@ -1176,6 +1194,24 @@ impl MicroVm {
             {
                 let _ = ifile;
                 return Err(crate::device_support::missing("dev-virtio-blk", "the virtio-blk boot disk"));
+            }
+        }
+        if layout.virtio_scsi {
+            #[cfg(feature = "dev-virtio-scsi")]
+            {
+                let p = layout.plan.require("virtio-scsi")?;
+                let core = crate::virtio_extra::build_scsi_core(config)?;
+                br.add(
+                    p.bus,
+                    p.dev,
+                    p.func,
+                    Box::new(crate::virtio_core::VirtioPci::new(core, PCI_BLK_GSI)),
+                );
+                tracing::info!("pc(kernel): virtio-scsi controller");
+            }
+            #[cfg(not(feature = "dev-virtio-scsi"))]
+            {
+                return Err(crate::device_support::missing("dev-virtio-scsi", "the virtio-scsi controller"));
             }
         }
         if let Some(disp) = config.display.as_ref().filter(|d| d.device != DisplayDevice::None) {
