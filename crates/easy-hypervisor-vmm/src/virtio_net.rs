@@ -882,6 +882,50 @@ mod tests {
 
     /// Golden CPU-visible surface of virtio-net (closed model vs qemu virtio-net-device):
     /// exact feature word 0/1 bits and config-space layout.
+    /// Control queue must write the 1-byte ack status (VIRTIO_NET_OK=0) into the device-writable
+    /// buffer and report used_len=1. Solaris vtionet pre-fills it with 1 and fails the command if
+    /// it is still 1 (measured: CTRL_MAC/CTRL_RX failed -> net0 left unplumbed).
+    #[test]
+    fn ctrl_queue_writes_ack_status() {
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let (desc, avail, used, cmd_buf, ack_buf) = (0x1000u64, 0x2000u64, 0x3000u64, 0x4000u64, 0x5000u64);
+        let mut d = dev();
+        d.queues[2].desc = desc;
+        d.queues[2].avail = avail;
+        d.queues[2].used = used;
+        d.queues[2].set_ready(true);
+        // CTRL_MAC_ADDR_SET with a new MAC, plus a pre-filled ack byte of 1.
+        let mut cmd = vec![1u8, 1];
+        cmd.extend_from_slice(&[0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC]);
+        m.write_slice(&cmd, GuestAddress(cmd_buf)).unwrap();
+        m.write_slice(&[1u8], GuestAddress(ack_buf)).unwrap();
+        let mut descs = [0u8; 32];
+        // desc 0: OUT cmd
+        descs[0..8].copy_from_slice(&cmd_buf.to_le_bytes());
+        descs[8..12].copy_from_slice(&(cmd.len() as u32).to_le_bytes());
+        descs[12..14].copy_from_slice(&1u16.to_le_bytes()); // VRING_DESC_F_NEXT
+        descs[14..16].copy_from_slice(&1u16.to_le_bytes()); // next = desc 1
+        // desc 1: IN ack
+        descs[16..24].copy_from_slice(&ack_buf.to_le_bytes());
+        descs[24..28].copy_from_slice(&1u32.to_le_bytes());
+        descs[28..30].copy_from_slice(&2u16.to_le_bytes()); // VRING_DESC_F_WRITE
+        m.write_slice(&descs, GuestAddress(desc)).unwrap();
+        m.write_slice(&1u16.to_le_bytes(), GuestAddress(avail + 2)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(avail + 4)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(used + 2)).unwrap();
+        d.write(QUEUE_NOTIFY, &2u32.to_le_bytes(), &m);
+        let mut ack = [0xffu8; 1];
+        m.read_slice(&mut ack, GuestAddress(ack_buf)).unwrap();
+        assert_eq!(ack[0], 0, "ack status written as VIRTIO_NET_OK");
+        let mut u = [0u8; 2];
+        m.read_slice(&mut u, GuestAddress(used + 2)).unwrap();
+        assert_eq!(u16::from_le_bytes(u), 1, "ctrl used ring advanced");
+        let mut ue = [0u8; 8];
+        m.read_slice(&mut ue, GuestAddress(used + 4)).unwrap();
+        assert_eq!(u32::from_le_bytes([ue[4], ue[5], ue[6], ue[7]]), 1, "used_len=1");
+    }
+
     #[test]
     fn golden_feature_bits_and_config_layout() {
         let mut d = dev();
