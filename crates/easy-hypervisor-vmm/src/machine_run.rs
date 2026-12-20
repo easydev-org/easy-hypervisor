@@ -977,6 +977,7 @@ impl MicroVm {
         // change in the PIT state (the vCPU exit path notifies this thread via WAKE_FD when the guest
         // programs the PIT / enables IRQ0) instead of kicking the BSP every millisecond.
         if self.split_irqchip {
+            let _ = crate::control::init_pit_wake_fd();
             let devs_tick = self.devices.clone();
             let ctx_tick = self.ctx.clone();
             std::thread::Builder::new()
@@ -1010,7 +1011,7 @@ impl MicroVm {
                         _ => {
                             // Unprogrammed: block on the wake eventfd until the guest reprograms the
                             // PIT (device_io calls notify_wake() after a PIT write) or shutdown.
-                            crate::control::wait_wake_or_timeout(std::time::Duration::from_millis(50));
+                            crate::control::wait_pit_wake_or_timeout(std::time::Duration::from_millis(50));
                         }
                     }
                 })

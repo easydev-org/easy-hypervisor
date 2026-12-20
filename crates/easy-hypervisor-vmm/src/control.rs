@@ -155,6 +155,51 @@ pub(crate) fn wait_wake_or_timeout(timeout: std::time::Duration) {
     }
 }
 
+/// Dedicated wake eventfd for the split-mode PIT timer thread. Kept SEPARATE from `WAKE_FD`: the
+/// vCPU reactor is the only consumer of `WAKE_FD`, and sharing it meant the PIT thread's poll/read
+/// could drain a notification before the reactor saw it, losing the BSP kick (MEASURED: FreeBSD
+/// microvm hung at "Trying to mount root" after the PIT thread started waiting on WAKE_FD).
+pub(crate) static PIT_WAKE_FD: std::sync::OnceLock<std::os::unix::io::RawFd> = std::sync::OnceLock::new();
+
+/// Create the PIT wake eventfd (called once from the split-mode PIT timer thread setup).
+pub(crate) fn init_pit_wake_fd() -> Option<std::os::unix::io::RawFd> {
+    // SAFETY: eventfd(2) with valid flags returns a new fd or -1.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let _ = PIT_WAKE_FD.set(fd);
+    Some(fd)
+}
+
+/// Wake the split-mode PIT timer thread (guest wrote a PIT port so the channel may be armed).
+pub(crate) fn notify_pit_wake() {
+    if let Some(&fd) = PIT_WAKE_FD.get() {
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: fd is our valid eventfd; 8-byte write is the eventfd protocol.
+        unsafe {
+            libc::write(fd, one.as_ptr() as *const _, 8);
+        }
+    }
+}
+
+/// Block the PIT timer thread until notified via `PIT_WAKE_FD`, timeout, or shutdown.
+pub(crate) fn wait_pit_wake_or_timeout(timeout: std::time::Duration) {
+    let Some(&fd) = PIT_WAKE_FD.get() else {
+        std::thread::sleep(timeout);
+        return;
+    };
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: pfd is a valid pollfd for the lifetime of the call; poll(2) only reads/writes it.
+    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        let mut buf = [0u8; 8];
+        // SAFETY: read from our own eventfd into a local 8-byte buffer (drains the counter).
+        unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, 8) };
+    }
+}
+
 /// Dispatch to notify_wake (used by the input queue from VNC etc.).
 pub fn wake() {
     notify_wake();

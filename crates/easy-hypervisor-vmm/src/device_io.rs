@@ -177,7 +177,7 @@ impl Devices {
                         // Split mode: the PIT timer thread sleeps until channel 0 is programmed;
                         // wake it so it re-reads next_tick_ns() instead of waiting for its poll window.
                         if ctx.split_irqchip && self.pit_pic.ch0_programmed() {
-                            crate::control::notify_wake();
+                            crate::control::notify_pit_wake();
                         }
                         return ExitAction::Continue;
                     }
