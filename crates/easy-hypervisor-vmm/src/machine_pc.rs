@@ -486,6 +486,9 @@ impl MicroVm {
                 {
                     tracing::info!("NIC: e1000 (82540EM, PCI, level INTx)");
                     let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
+                    if let Some(mac) = config.network.as_ref().and_then(|c| crate::e1000::parse_mac_opt(&c.mac)) {
+                        n.set_mac(mac);
+                    }
                     if let Some(t) = &agent_forward {
                         n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
                     } else {
@@ -506,6 +509,9 @@ impl MicroVm {
                 {
                     tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
                     let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
+                    if let Some(mac) = config.network.as_ref().and_then(|c| crate::e1000::parse_mac_opt(&c.mac)) {
+                        n.set_mac(mac);
+                    }
                     if let Some(t) = &agent_forward {
                         n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
                     } else {
@@ -1243,6 +1249,9 @@ impl MicroVm {
                 {
                     tracing::info!("NIC: e1000 (82540EM, PCI, level INTx)");
                     let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
+                    if let Some(mac) = config.network.as_ref().and_then(|c| crate::e1000::parse_mac_opt(&c.mac)) {
+                        n.set_mac(mac);
+                    }
                     if let Some(t) = &agent_forward {
                         n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
                     } else {
@@ -1261,6 +1270,9 @@ impl MicroVm {
                 {
                     tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
                     let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
+                    if let Some(mac) = config.network.as_ref().and_then(|c| crate::e1000::parse_mac_opt(&c.mac)) {
+                        n.set_mac(mac);
+                    }
                     if let Some(t) = &agent_forward {
                         n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
                     } else {

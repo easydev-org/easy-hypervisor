@@ -299,7 +299,6 @@ Each preset bundles the switches a guest needed (all also available as individua
 | `EASY_HYPERVISOR_DISK0_NVME` | `[storage] controller = "nvme"` |
 | `EASY_HYPERVISOR_BLK_LEGACY` / `BLK_TRANSITIONAL` | `[storage] controller = "virtio-blk-legacy"` |
 | `EASY_HYPERVISOR_DISK2_VIRTIO` | `[storage] second_disk = "virtio-blk"` |
-| `EASY_HYPERVISOR_TIMER_TICK=1000` | `timer_tick_us = 1000` |
 | `EASY_HYPERVISOR_SEABIOS_FSEG_RSDP` + `ACPI_V1_RSDP` + `MADT_XAPIC` | `[acpi] layout = "hurd"` |
 | `EHYP_BIOS_RSDP_LOADER` + `EHYP_ACPI_RESERVED_PAGE` + `EHYP_MADT_QEMU` | `[acpi] layout = "sculpt"` |
 | `EASY_HYPERVISOR_XHCI` | `[input] xhci = true` |

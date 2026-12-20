@@ -167,14 +167,14 @@ impl E1000 {
         Self::build(gsi, true)
     }
 
+    /// Override the NIC MAC (from `[network] mac` in the machine config). Call before the guest runs.
+    pub fn set_mac(&mut self, mac: [u8; 6]) {
+        self.mac = mac;
+        self.eeprom = Self::build_eeprom(mac);
+    }
+
     fn build(gsi: u32, e1000e: bool) -> Self {
-        let mut mac = NIC_MAC;
-        // Honor EASY_HYPERVISOR_NIC_MAC=<hex> if provided (e.g. 525400123456).
-        if let Some(h) = std::env::var_os("EASY_HYPERVISOR_NIC_MAC") {
-            if let Some(v) = parse_mac(&h.to_string_lossy()) {
-                mac = v;
-            }
-        }
+        let mac = NIC_MAC;
         E1000 {
             regs: {
                 // Seed the register file with qemu's e1000 reset values (mac_reg_init[]): PBA 0x1000,
@@ -835,6 +835,11 @@ impl E1000 {
             _ => self.set_reg(offset, val),
         }
     }
+}
+
+/// Parse a config MAC (`52:54:00:56:4d:01` or `525400564d01`); empty/None -> None.
+pub fn parse_mac_opt(s: &str) -> Option<[u8; 6]> {
+    if s.trim().is_empty() { None } else { parse_mac(s) }
 }
 
 fn parse_mac(s: &str) -> Option<[u8; 6]> {

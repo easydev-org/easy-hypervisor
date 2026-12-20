@@ -71,10 +71,6 @@ pub fn blk_sync() -> bool {
 pub fn no_uring() -> bool {
     flag("EHYP_NO_URING")
 }
-/// Steady timer tick (ms) if the debugging escape hatch is set.
-pub fn timer_tick() -> Option<String> {
-    get("EASY_HYPERVISOR_TIMER_TICK")
-}
 /// Directory holding the hugetlbfs mount used by `[memory] backend = "hugetlbfs"` (default /dev/hugepages).
 pub fn hugetlbfs_dir() -> String {
     get("EHYP_HUGETLBFS").unwrap_or_else(|| "/dev/hugepages".to_string())
@@ -91,12 +87,20 @@ mod tests {
     #[test]
     fn no_direct_env_reads_outside_envcfg() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut offenders = Vec::new();
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
+        let mut files = Vec::new();
+        fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(d).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
             }
+        }
+        walk(&dir, &mut files);
+        let mut offenders = Vec::new();
+        for path in files {
             if path.file_name().and_then(|n| n.to_str()) == Some("envcfg.rs") {
                 continue;
             }
