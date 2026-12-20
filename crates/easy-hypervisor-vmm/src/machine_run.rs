@@ -1219,6 +1219,29 @@ impl MicroVm {
             let _ = &self.devices;
         }
         }
+        // = KERNEL-IRQCHIP TIMER KICK (`timer_tick_us`, 0 = off) ======================
+        // With the in-kernel irqchip KVM delivers the guest's timer interrupts itself, but the
+        // userspace run loop still has to iterate for device work and pending-IRQ delivery while the
+        // guest is parked in HLT. qemu does this from its main-loop timer; `timer_tick_us` is the
+        // equivalent periodic kick. MEASURED: removing it (502c208 dropped the old host timer thread
+        // entirely) made ReactOS stop right after "ARC Paths" on the smoke runner — its kernel relies
+        // on the periodic wake to advance its clock calibration. The split-irqchip path is separate:
+        // it is driven by the guest-programmed PIT expiry below.
+        if !self.split_irqchip && self.timer_tick_us > 0 {
+            let us = self.timer_tick_us.min(100_000);
+            std::thread::Builder::new()
+                .name("ehyp-timer-kick".into())
+                .spawn(move || loop {
+                    if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
+                        || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(us));
+                    crate::control::kick_bsp();
+                })
+                .ok();
+        }
         BSP_ENTERED_GUEST.store(true, std::sync::atomic::Ordering::SeqCst);
         // EXIT PROFILE is a debug-only per-second exit-reason histogram (RUST_LOG=debug).
         let profile = tracing::enabled!(tracing::Level::DEBUG);
