@@ -14,7 +14,6 @@ pub(crate) fn parse_agent_request(req: &serde_json::Value) -> (String, String, u
     let path = req
         .get("text")
         .and_then(|v| v.as_str())
-        .or_else(|| req.get("agent_path").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
     let body = if let Some(s) = req.get("agent_body").and_then(|v| v.as_str()) {

@@ -244,9 +244,9 @@ pub(crate) fn dispatch_fork(fb: &ForkBackend, cmd: &str, req: &serde_json::Value
     }
 }
 
-/// Map the daemon `agent_path` (/exec,/healthz,/info,/shutdown) to the data-plane `op` field.
+/// Map the daemon agent path (`text`: /exec,/healthz,/info,/shutdown) to the data-plane `op` field.
 pub(crate) fn fork_agent_op(req: &serde_json::Value) -> &'static str {
-    let p = req.get("agent_path").and_then(|v| v.as_str()).unwrap_or("/exec");
+    let p = req.get("text").and_then(|v| v.as_str()).unwrap_or("/exec");
     match p.trim_start_matches('/') {
         "healthz" | "health" => "healthz",
         "info" => "info",

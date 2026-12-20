@@ -518,7 +518,7 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
     // The VM child's data-plane agent socket (same work_dir) that `agent` requests are relayed to.
     let agent_sock = format!("{}/agent.sock", cfg.work_dir.trim_end_matches('/'));
 
-    // Control-socket thread: unified ehyp IPC (legacy bare-JSON lines still accepted), acting on
+    // Control-socket thread: unified EHYP-IPC/1 framing, acting on
     // shared state. Replies are JSON payloads wrapped in the IPC frame.
     {
         let state = state.clone();

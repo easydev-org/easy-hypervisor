@@ -59,7 +59,7 @@ impl Default for ForwardTarget {
 }
 
 impl ForwardTarget {
-    /// Parse `tcp:127.0.0.1:47590` (or legacy `127.0.0.1:47590`) or `unix:/run/ehyp/agent.sock`.
+    /// Parse `tcp:127.0.0.1:47590` or `unix:/run/ehyp/agent.sock`.
     pub fn parse(spec: &str) -> Result<ForwardTarget, String> {
         let spec = spec.trim();
         if let Some(path) = spec.strip_prefix("unix:") {
@@ -68,7 +68,9 @@ impl ForwardTarget {
             }
             return Ok(ForwardTarget::Unix(PathBuf::from(path)));
         }
-        let addr = spec.strip_prefix("tcp:").unwrap_or(spec);
+        let addr = spec
+            .strip_prefix("tcp:")
+            .ok_or_else(|| format!("agent forward target {spec:?}: expected `tcp:<ip:port>` or `unix:<path>`"))?;
         addr.parse::<SocketAddr>()
             .map(ForwardTarget::Tcp)
             .map_err(|e| format!("agent forward target {spec:?}: {e}"))
@@ -578,8 +580,9 @@ mod tests {
 
     #[test]
     fn forward_target_parse() {
+        assert!(ForwardTarget::parse("127.0.0.1:47590").is_err(), "tcp: prefix required");
         assert_eq!(
-            ForwardTarget::parse("127.0.0.1:47590").unwrap(),
+            ForwardTarget::parse("tcp:127.0.0.1:47590").unwrap(),
             ForwardTarget::Tcp(SocketAddr::from(([127, 0, 0, 1], 47590)))
         );
         assert_eq!(

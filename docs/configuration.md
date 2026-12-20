@@ -21,10 +21,10 @@ explicitly. Explicit > preset. `validate()` rejects only semantically impossible
 | `q35` (default) | OVMF | true | true | kernel | 82Q35 host bridge (8086:29c0) + ICH9 LPC (0:1f.0), PCIe ECAM, PAM 0x80..0x97 |
 | `i440fx` | SeaBIOS | true | true | kernel | 440FX host bridge (8086:1237) + PIIX3/PIIX4 south bridge (ISA 0:1.0, IDE 0:1.1, ACPI 0:1.3), CF8/CFC + PAM 0x58..0x5F |
 | `microvm` | none | false | true | split | direct kernel; `pci = false` = qemu-microvm virtio-mmio, `pci = true` = Cloud-Hypervisor style virtio-pci + ACPI |
-| `firecracker` (alias `fc`) | none | false (forced) | false (forced) | kernel | Firecracker ABI: no PCI/ACPI, MP table, virtio-mmio on GSI 5, auto `virtio_mmio.device=` cmdline hints |
+| `firecracker` | none | false (forced) | false (forced) | kernel | Firecracker ABI: no PCI/ACPI, MP table, virtio-mmio on GSI 5, auto `virtio_mmio.device=` cmdline hints |
 
 There is no `pc` machine and no `chipset` key: old configs fail at parse time (`deny_unknown_fields`).
-`fc` is accepted on input and always serialized as `firecracker`.
+
 
 ### 1. Minimal — UEFI disk boot
 
@@ -80,7 +80,7 @@ device = "stdvga"
 
 ```toml
 # ---- machine ----
-machine = "q35"                  # "q35" (default) | "i440fx" | "microvm" | "firecracker" (alias "fc")
+machine = "q35"                  # "q35" (default) | "i440fx" | "microvm" | "firecracker"
 memory_mib = 2048
 vcpus = 1                        # >1 implies smp = true
 cpu = "skylake-client-v4"        # skylake-client-v4 | x86-64-v3 | epyc-rome-v3 | host
@@ -179,7 +179,7 @@ forward = "tcp:127.0.0.1:47590"
 # VM children keyed by vm_id. `POST /api/command {"command":"launch","vm_id":"vm1","config":"..."}`
 # spawns a child; each child binds its OWN unix ingress socket (<base>/<vm_id>/ingress.sock) and
 # its config's [agent] forward is set to it automatically, so guests never share host port 47590.
-# `{"command":"agent","vm_id":"vm1","agent_path":"/exec",...}` routes to that VM's session;
+# `{"command":"agent","vm_id":"vm1","text":"/exec",...}` routes to that VM's session;
 # `{"command":"list"}` / `{"command":"state"}` list VMs; `stop`/`restart` take vm_id.
 
 # ---- optional services ----
@@ -210,7 +210,7 @@ tables = true            # false for the BSD acpi=off MP-table layout
 
 `microvm` defaults to `irqchip = "split"` (qemu `-M microvm` parity); `q35`/`i440fx` default to
 `"kernel"`. `microvm` + `pci = true` gives the Cloud-Hypervisor-style virtio-pci + ACPI layout.
-`firecracker` (alias `fc`) is the constrained Firecracker layout: `pci` must be false, `[acpi]
+`firecracker` is the constrained Firecracker layout: `pci` must be false, `[acpi]
 tables` must be false, GSI base is 5, and the kernel cmdline gets `virtio_mmio.device=` hints
 automatically; conflicting explicit values are rejected at parse time.
 

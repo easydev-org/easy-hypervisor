@@ -918,12 +918,12 @@ mod tests {
         assert_eq!(p, "/exec");
         assert_eq!(b, "{\"cmd\":\"id\"}");
         assert_eq!(t, 30);
-        // legacy names still work.
+        // `text` is the only path field; the old `agent_path` name is rejected (ignored -> empty).
         let r = serde_json::json!({"agent_path":"/healthz"});
         let (p, b, t) = parse_agent_request(&r);
-        assert_eq!((p.as_str(), b.as_str(), t), ("/healthz", "", 120));
-        // `body` as a JSON VALUE is serialized; `text` wins over `agent_path`.
-        let r = serde_json::json!({"text":"/exec","agent_path":"/x","body":{"cmd":"ls"}});
+        assert_eq!((p.as_str(), b.as_str(), t), ("", "", 120));
+        // `body` as a JSON VALUE is serialized.
+        let r = serde_json::json!({"text":"/exec","body":{"cmd":"ls"}});
         let (p, b, _) = parse_agent_request(&r);
         assert_eq!(p, "/exec");
         assert_eq!(b, "{\"cmd\":\"ls\"}");

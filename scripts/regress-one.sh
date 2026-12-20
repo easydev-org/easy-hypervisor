@@ -69,7 +69,7 @@ end=$(( $(date +%s) + TMO ))
 while [ "$(date +%s)" -lt "$end" ]; do
   sleep 2
   E=$(curl -s --max-time 6 -X POST "127.0.0.1:$PORT/api/command" -H "Content-Type: application/json" \
-        -d '{"command":"agent","agent_path":"/exec","agent_body":"{\"sh\":\"uname -a\"}","timeout_sec":8}' 2>/dev/null)
+        -d '{"command":"agent","text":"/exec","agent_body":"{\"sh\":\"uname -a\"}","timeout_sec":8}' 2>/dev/null)
   if echo "$E" | grep -q '"ok":true'; then
     ok=1; reason="AGENT: $(echo "$E" | sed 's/.*"output":"//;s/\\n.*//' | head -c 80)"; break
   fi

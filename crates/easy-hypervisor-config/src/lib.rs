@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 ///   * `i440fx`      - classic PC: 440FX + PIIX3/PIIX4, CF8/CFC + PAM 0x58..0x5F, SeaBIOS default.
 ///   * `microvm`     - no firmware, direct kernel boot; `pci=false` is qemu-microvm style
 ///                     (virtio-mmio), `pci=true` is Cloud-Hypervisor style (virtio-pci + ACPI).
-///   * `firecracker` (alias `fc`) - Firecracker ABI: no PCI, no ACPI, MP table + GSI 5 from the
+///   * `firecracker` - Firecracker ABI: no PCI, no ACPI, MP table + GSI 5 from the
 ///                     kernel cmdline. Serializes as `firecracker`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,7 +45,7 @@ pub enum MachineKind {
     I440fx,
     /// virtio-MMIO (or virtio-pci with `pci = true`), direct kernel boot.
     Microvm,
-    #[serde(rename = "firecracker", alias = "fc")]
+    #[serde(rename = "firecracker")]
     Firecracker,
 }
 
@@ -541,7 +541,9 @@ impl AgentConfig {
             }
             return Ok(());
         }
-        let addr = s.strip_prefix("tcp:").unwrap_or(s);
+        let addr = s
+            .strip_prefix("tcp:")
+            .ok_or_else(|| anyhow::anyhow!("[agent] forward = {:?}: expected `tcp:<ip:port>` or `unix:<path>`", self.forward))?;
         addr.parse::<std::net::SocketAddr>()
             .map_err(|e| anyhow::anyhow!("[agent] forward = {:?}: {e}", self.forward))?;
         Ok(())
@@ -851,10 +853,11 @@ mod tests {
         assert!(!mv.pci && mv.irqchip == Irqchip::Split && mv.acpi.tables);
         let mv_pci = MachineConfig::from_toml("machine = \"microvm\"\nkernel = \"/k\"\npci = true\nwork_dir = \"/tmp\"").unwrap();
         assert!(mv_pci.pci);
-        // firecracker and its alias `fc` parse identically, and serialize as `firecracker`.
-        let fc = MachineConfig::from_toml("machine = \"fc\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"").unwrap();
+        // `firecracker` parses; the old `fc` shorthand is rejected.
+        let fc = MachineConfig::from_toml("machine = \"firecracker\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"").unwrap();
         assert_eq!(fc.machine, MachineKind::Firecracker);
         assert!(!fc.pci && !fc.acpi.tables && fc.irqchip == Irqchip::Kernel);
+        assert!(MachineConfig::from_toml("machine = \"fc\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"").is_err());
         let t = fc.to_toml().unwrap();
         assert!(t.contains("machine = \"firecracker\"") || t.contains("machine = \"firecracker\""), "{t}");
         assert!(!t.contains("chipset"));

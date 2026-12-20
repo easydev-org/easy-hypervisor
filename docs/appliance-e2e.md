@@ -25,7 +25,7 @@ easyfsmod appliances run `easyvm-agent -connect 10.0.2.2:47590` at boot. qemu's 
 `crates/easy-hypervisor-vmm/src/net_forward.rs` — a slirp-style TCP forwarder that proxies the
 guest's TCP to `10.0.2.2:47590` onto host `127.0.0.1:47590`, where ehyp's `AgentListener`
 (`serve --agent-listen 0.0.0.0:47590`) accepts the agent and speaks protocol v2. `/api/command`
-`{"command":"agent","agent_path":"/exec","agent_body":"{\"sh\":\"uname -a\"}"}` runs commands.
+`{"command":"agent","text":"/exec","agent_body":"{\"sh\":\"uname -a\"}"}` runs commands.
 
 Key fixes that made the bridge work:
 - Distinct **gateway MAC** (52:55:0a:00:02:02) vs the NIC/guest MAC, else the guest drops ARP

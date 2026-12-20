@@ -7,8 +7,8 @@
 //! a unix socket (`<work_dir>/agent.sock`) that this module serves. That keeps the control plane free
 //! of guest-facing socket state and matches "channel belongs to the data plane".
 //!
-//! Wire protocol on the unix socket: one request line `{"op":"info|healthz|exec|shutdown", ...}` +
-//! one response line `{...}` (small JSON). `exec` carries `{"sh":..}` or `{"argv":[..]}`, `timeout_sec`.
+//! Wire protocol on the unix socket: EHYP-IPC/1 frames (see `crate::ipc`), payload is one JSON
+//! request `{"op":"info|healthz|exec|shutdown", ...}` and one JSON reply. `exec` carries `{"sh":..}` or `{"argv":[..]}`, `timeout_sec`.
 //! The leader's `agent` command and the HTTP `/api/command {"command":"agent",...}` both translate to
 //! this. No new crate deps (std + serde_json + the existing agent_reverse module).
 
@@ -35,7 +35,7 @@ impl AgentService {
     /// whether the VM runs in-process (`serve`) or in a child (`supervise`), so clients are identical.
     pub fn serve_socket(listener: Arc<AgentListener>, sock_path: String) -> std::io::Result<()> {
         let listen_addr = listener.local_addr();
-        // Unified ehyp IPC framing (EHYP-IPC/1); legacy bare-JSON lines are still accepted.
+        // Unified ehyp IPC framing (EHYP-IPC/1); no legacy fallback.
         crate::ipc::serve(&sock_path, move |fr| {
             let text = fr.payload_str();
             let reply = handle_request(&listener, text.trim());

@@ -22,8 +22,8 @@
 //! depend on it). What this adds over the old ad-hoc one-line NDJSON is a protocol tag + version
 //! (`EHYP-IPC/1`), a request id (so replies can be correlated and responses to stale requests are
 //! ignored), typed framing (length-delimited payload, no more newline-unsafe JSON), and one shared
-//! implementation for `agent.sock` and `supervise.sock`. The legacy one-line JSON form is still
-//! accepted on the server side, so old peers keep working during the transition.
+//! implementation for `agent.sock` and `supervise.sock`. There is no legacy/bare-JSON fallback:
+//! a peer that does not speak `EHYP-IPC/1` is rejected with a protocol error.
 
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
@@ -67,9 +67,8 @@ pub fn encode(f: &Frame) -> Vec<u8> {
     out
 }
 
-/// Read one frame. `None` = clean EOF before any byte. A line that does not start with the
-/// `EHYP-IPC/` prefix is returned as a legacy frame (id 0, op "legacy", ok true) so the server can
-/// fall back to the old one-line JSON protocol.
+/// Read one frame. `None` = clean EOF before any byte. Any line that does not start with the
+/// `EHYP-IPC/` prefix is a protocol error (no legacy bare-JSON fallback).
 pub fn read_frame<R: BufRead>(r: &mut R) -> io::Result<Option<Frame>> {
     let mut line = String::new();
     let n = r.read_line(&mut line)?;
@@ -78,13 +77,10 @@ pub fn read_frame<R: BufRead>(r: &mut R) -> io::Result<Option<Frame>> {
     }
     let line = line.trim_end_matches(['\n', '\r']);
     if !line.starts_with("EHYP-IPC/") {
-        // Legacy one-line JSON (no newline inside JSON). Treat as a frame with empty payload.
-        return Ok(Some(Frame {
-            id: 0,
-            op: "legacy".to_string(),
-            payload: line.as_bytes().to_vec(),
-            ok: true,
-        }));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("missing {PROTO} header"),
+        ));
     }
     let mut parts = line.splitn(4, ' ');
     let proto = parts.next().unwrap_or("");
@@ -124,12 +120,10 @@ async fn read_frame_async<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> io::
     }
     let line = line.trim_end_matches(['\n', '\r']);
     if !line.starts_with("EHYP-IPC/") {
-        return Ok(Some(Frame {
-            id: 0,
-            op: "legacy".to_string(),
-            payload: line.as_bytes().to_vec(),
-            ok: true,
-        }));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("missing {PROTO} header"),
+        ));
     }
     let mut parts = line.splitn(4, ' ');
     let proto = parts.next().unwrap_or("");
@@ -182,7 +176,7 @@ pub fn call(sock_path: &str, op: &str, payload: Vec<u8>, timeout: Option<Duratio
 /// already uses in `vmm::exec` / the reactor). Each connection is a tokio task, so a slow or idle
 /// client never blocks the accept loop — without one OS thread per connection. The handler itself is
 /// synchronous (agent exec / relay may block), so it runs on tokio's blocking pool via
-/// `spawn_blocking`. Legacy bare-JSON lines are still accepted and answered as bare JSON lines.
+/// `spawn_blocking`. Every request and reply uses the `EHYP-IPC/1` frame.
 pub fn serve<F>(sock_path: &str, handler: F) -> io::Result<()>
 where
     F: FnMut(&Frame) -> (bool, Vec<u8>) + Send + 'static,
@@ -246,7 +240,6 @@ async fn serve_conn(
                 break;
             }
         };
-        let legacy = fr.op == "legacy";
         let h = handler.clone();
         let req = fr.clone();
         let (ok, payload) = match tokio::task::spawn_blocking(move || {
@@ -261,17 +254,9 @@ async fn serve_conn(
                 break;
             }
         };
-        if legacy {
-            let mut out = payload;
-            out.push(b'\n');
-            if wr.write_all(&out).await.is_err() {
-                break;
-            }
-        } else {
-            let reply = Frame::reply(fr.id, ok, payload);
-            if wr.write_all(&encode(&reply)).await.is_err() {
-                break;
-            }
+        let reply = Frame::reply(fr.id, ok, payload);
+        if wr.write_all(&encode(&reply)).await.is_err() {
+            break;
         }
         if wr.flush().await.is_err() {
             break;
@@ -329,13 +314,6 @@ mod tests {
         let r = call(&p, "agent", b"{\"op\":\"healthz\"}".to_vec(), Some(Duration::from_secs(3))).unwrap();
         assert_eq!(r.payload_str(), "echo:{\"op\":\"healthz\"}");
         assert!(r.ok);
-        // legacy JSON line over the same socket still answers with a bare line
-        let mut s = std::os::unix::net::UnixStream::connect(&path).unwrap();
-        s.write_all(b"{\"command\":\"state\"}\n").unwrap();
-        let mut rd = io::BufReader::new(s);
-        let mut line = String::new();
-        rd.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "echo:{\"command\":\"state\"}");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -354,11 +332,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_json_line_is_parsed_as_legacy_frame() {
+    fn bare_json_line_is_rejected() {
+        // No legacy fallback: a bare JSON line without the EHYP-IPC/1 header is a protocol error.
         let b = b"{\"command\":\"state\"}\n";
         let mut b: &[u8] = b;
-        let f = read_frame(&mut std::io::BufReader::new(&mut b)).unwrap().unwrap();
-        assert_eq!(f.op, "legacy");
-        assert_eq!(f.payload_str(), "{\"command\":\"state\"}");
+        assert!(read_frame(&mut std::io::BufReader::new(&mut b)).is_err());
+        let bad = b"EHYP-IPC/2 1 op 2\n{}";
+        let mut bad: &[u8] = bad;
+        assert!(read_frame(&mut std::io::BufReader::new(&mut bad)).is_err());
     }
 }
