@@ -278,6 +278,13 @@ pub(crate) fn build_pci_extra(
         #[cfg(feature = "dev-virtio-vsock")]
         "virtio-vsock" => {
             let vc = &config.virtio.vsock;
+            if vc.backend == "vhost-user" {
+                let sock = vc.socket.clone().unwrap_or_default();
+                return Ok(Box::new(crate::virtio_core::VirtioPci::new(
+                    crate::virtio_vhost_user::VhostUserVsock::new(&sock, vc.cid as u64),
+                    gsi,
+                )));
+            }
             let target = crate::net_forward::ForwardTarget::parse(&vc.listen)
                 .map_err(|e| VmmError::Load(format!("[virtio.vsock] {e}")))?;
             Ok(Box::new(crate::virtio_core::VirtioPci::new(

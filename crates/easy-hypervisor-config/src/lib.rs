@@ -444,6 +444,18 @@ pub struct Network {
     /// Virtio-net queue pairs (1..=8). >1 offers VIRTIO_NET_F_MQ and 2*pairs+1 queues (rx0,tx0,...,ctrl).
     #[serde(default = "default_queue_pairs")]
     pub queue_pairs: u16,
+    /// Data-plane back-end: "in-process" (default: ehyp's own virtio-net + slirp/TAP) or
+    /// "vhost-user" (queue kick/call handled by an external vhost-user-net process; requires
+    /// `[memory] backend = "memfd"` and `socket`).
+    #[serde(default = "default_net_backend")]
+    pub backend: String,
+    /// Unix socket of the vhost-user back-end (when `backend = "vhost-user"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
+}
+
+fn default_net_backend() -> String {
+    "in-process".to_string()
 }
 
 fn default_queue_pairs() -> u16 {
@@ -459,6 +471,8 @@ impl Default for Network {
             tap: String::new(),
             up: false,
             queue_pairs: 1,
+            backend: default_net_backend(),
+            socket: None,
         }
     }
 }
@@ -635,6 +649,13 @@ pub struct VirtioVsockConfig {
     /// Host target for guest-initiated connections: `unix:<path>` or `tcp:<ip:port>`.
     #[serde(default = "default_vsock_listen")]
     pub listen: String,
+    /// Data-plane back-end: "in-process" (default) or "vhost-user" (external vhost-user-vsock
+    /// process at `socket`; requires `[memory] backend = "memfd"`).
+    #[serde(default = "default_net_backend")]
+    pub backend: String,
+    /// Unix socket of the vhost-user-vsock back-end (when `backend = "vhost-user"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
 }
 
 fn default_vsock_cid() -> u32 {
@@ -651,6 +672,8 @@ impl Default for VirtioVsockConfig {
             slot: None,
             cid: 3,
             listen: default_vsock_listen(),
+            backend: default_net_backend(),
+            socket: None,
         }
     }
 }
@@ -1079,6 +1102,22 @@ impl VirtioConfig {
             if self.vsock.cid < 3 {
                 anyhow::bail!("[virtio.vsock] cid {} is reserved (use >= 3)", self.vsock.cid);
             }
+            match self.vsock.backend.as_str() {
+                "in-process" => {}
+                "vhost-user" => {
+                    if cfg.memory.backend != MemoryBackend::Memfd {
+                        anyhow::bail!(
+                            "[virtio.vsock] backend = \"vhost-user\" needs [memory] backend = \"memfd\""
+                        );
+                    }
+                    if self.vsock.socket.as_deref().unwrap_or("").is_empty() {
+                        anyhow::bail!("[virtio.vsock] backend = \"vhost-user\" needs `socket`");
+                    }
+                }
+                other => anyhow::bail!(
+                    "[virtio.vsock] backend {other:?}: expected \"in-process\" or \"vhost-user\""
+                ),
+            }
             let l = self.vsock.listen.trim();
             let ok = (l.starts_with("unix:") && l.len() > 5) || (l.starts_with("tcp:") && l[4..].parse::<std::net::SocketAddr>().is_ok());
             if !ok {
@@ -1179,6 +1218,26 @@ impl MachineConfig {
         if let Some(n) = &self.network {
             if n.queue_pairs == 0 || n.queue_pairs > 8 {
                 anyhow::bail!("[network] queue_pairs must be between 1 and 8 (got {})", n.queue_pairs);
+            }
+            match n.backend.as_str() {
+                "in-process" => {}
+                "vhost-user" => {
+                    if self.memory.backend != MemoryBackend::Memfd {
+                        anyhow::bail!(
+                            "[network] backend = \"vhost-user\" needs [memory] backend = \"memfd\" (SET_MEM_TABLE passes memfd fds)"
+                        );
+                    }
+                    let sock = n.socket.as_deref().unwrap_or("");
+                    if sock.is_empty() {
+                        anyhow::bail!("[network] backend = \"vhost-user\" needs `socket = \"/path/to/vhost-user.sock\"`");
+                    }
+                    if n.device != NicDevice::VirtioNet {
+                        anyhow::bail!("[network] backend = \"vhost-user\" requires device = \"virtio-net\"");
+                    }
+                }
+                other => anyhow::bail!(
+                    "[network] backend {other:?}: expected \"in-process\" or \"vhost-user\""
+                ),
             }
         }
         if self.memory_mib < 128 {

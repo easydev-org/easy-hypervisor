@@ -39,6 +39,9 @@ impl MicroVm {
             mem_size = LOW_RAM_MAX;
         }
         let mem = crate::allocate_guest_memory(config, mem_size)?;
+        if let Ok(host) = mem.get_host_address(GuestAddress(0)) {
+            crate::set_guest_ram_region(host as u64, mem_size);
+        }
 
         let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
         tracing::info!(
@@ -488,6 +491,14 @@ impl MicroVm {
             crate::q35_plan::NicKind::Virtio => {
                 #[cfg(feature = "dev-virtio-net")]
                 {
+                    if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
+                        let sock = nc.socket.clone().unwrap_or_default();
+                        let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x56, 0x4d, 0x01]);
+                        let fe = crate::virtio_vhost_user::VhostUserNet::new(&sock, mac);
+                        let p = layout.plan.require("virtio-net")?;
+                        br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
+                        tracing::info!(socket = %sock, "pc: virtio-net backed by vhost-user");
+                    } else {
                     let mut n = virtio_pci_net::VirtioPciNet::new_with_pairs(PCI_NET_GSI, config.network.as_ref().map(|n| n.queue_pairs).unwrap_or(1));
                     // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                     if let Some(t) = &agent_forward {
@@ -497,6 +508,7 @@ impl MicroVm {
                     }
                     let p = layout.plan.require("virtio-net")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
+                    }
                 }
                 #[cfg(not(feature = "dev-virtio-net"))]
                 {
@@ -1131,6 +1143,9 @@ impl MicroVm {
         let mut mem_size: u64 = (config.memory_mib as u64) << 20;
         if mem_size > PC_RAM_MAX { mem_size = PC_RAM_MAX; }
         let mem = crate::allocate_guest_memory(config, mem_size)?;
+        if let Ok(host) = mem.get_host_address(GuestAddress(0)) {
+            crate::set_guest_ram_region(host as u64, mem_size);
+        }
         let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
         tracing::info!(
             max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
@@ -1298,6 +1313,14 @@ impl MicroVm {
             crate::q35_plan::NicKind::Virtio => {
                 #[cfg(feature = "dev-virtio-net")]
                 {
+                    if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
+                        let sock = nc.socket.clone().unwrap_or_default();
+                        let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x56, 0x4d, 0x01]);
+                        let fe = crate::virtio_vhost_user::VhostUserNet::new(&sock, mac);
+                        let p = layout.plan.require("virtio-net")?;
+                        br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
+                        tracing::info!(socket = %sock, "pc: virtio-net backed by vhost-user");
+                    } else {
                     let mut n = virtio_pci_net::VirtioPciNet::new_with_pairs(PCI_NET_GSI, config.network.as_ref().map(|n| n.queue_pairs).unwrap_or(1));
                     if let Some(t) = &agent_forward {
                         n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
@@ -1306,6 +1329,7 @@ impl MicroVm {
                     }
                     let p = layout.plan.require("virtio-net")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
+                    }
                 }
                 #[cfg(not(feature = "dev-virtio-net"))]
                 {

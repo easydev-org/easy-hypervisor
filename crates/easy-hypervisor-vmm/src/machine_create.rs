@@ -19,6 +19,9 @@ impl MicroVm {
         // config.memory_mib - a real bug. The guest must see exactly the RAM the config asks for.)
         let mem_size: u64 = (config.memory_mib as u64) << 20;
         let mem = crate::allocate_guest_memory(config, mem_size)?;
+        if let Ok(host) = mem.get_host_address(GuestAddress(0)) {
+            crate::set_guest_ram_region(host as u64, mem_size);
+        }
 
         let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
         tracing::info!(

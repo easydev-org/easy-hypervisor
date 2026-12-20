@@ -60,6 +60,11 @@ pub trait VirtioDevice: Send {
     fn poll(&mut self, _mem: &GuestMemoryMmap) -> bool {
         false
     }
+    /// Queue index whose completion `poll` just reported (e.g. a vhost-user call eventfd). When
+    /// None, the transport raises the interrupt for every queue.
+    fn poll_queue(&self) -> Option<usize> {
+        None
+    }
     /// Queue indices whose notify should be routed through a KVM ioeventfd on the mmio transport.
     fn async_notify_queues(&self) -> Vec<u32> {
         Vec::new()
@@ -500,16 +505,20 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         }
     }
     fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {
-        // Host->guest push (serial/vsock/9p/fs readers) runs here once per run-loop pass.
+        // Host->guest push (serial/vsock/9p/fs/vhost-user call) runs here once per run-loop pass.
+        if !self.inner.poll(mem) {
+            return false;
+        }
         let nq = self.num_queues();
-        let mut any = false;
-        for q in 0..nq {
-            if self.inner.poll(mem) {
-                self.raise_queue(q);
-                any = true;
+        match self.inner.poll_queue() {
+            Some(q) if q < nq => self.raise_queue(q),
+            _ => {
+                for q in 0..nq {
+                    self.raise_queue(q);
+                }
             }
         }
-        any
+        true
     }
     fn reset(&mut self) {
         self.inner.reset();

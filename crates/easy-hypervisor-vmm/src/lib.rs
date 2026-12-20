@@ -156,6 +156,8 @@ pub mod virtio_mmio;
 pub mod virtio_dev;
 pub mod virtio_pci_common; // unified virtio-mmio device trait + registry
 pub mod virtio_core;
+pub mod vhost_user;
+pub mod virtio_vhost_user;
 pub mod virtio_extra;
 #[cfg(feature = "dev-virtio-rng")]
 pub mod virtio_rng;
@@ -753,6 +755,30 @@ impl MicroVm {
 /// Allocate guest RAM according to `config.memory`: anonymous (default), memfd (`memfd_create` +
 /// MAP_SHARED), or hugetlbfs (2 MiB hugepages; requires reserved hugepages, fails loudly otherwise).
 /// `prealloc` touches every page at startup instead of faulting on first guest access.
+/// The guest-RAM memfd kept alive for vhost-user SET_MEM_TABLE (set when `[memory] backend = "memfd"`).
+static GUEST_MEMFD: std::sync::OnceLock<std::os::unix::io::RawFd> = std::sync::OnceLock::new();
+
+/// The guest RAM (host base, length) for vhost-user SET_MEM_TABLE; set by the machine constructor.
+static GUEST_RAM_REGION: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+
+/// Record the guest RAM host mapping for vhost-user back-ends.
+pub fn set_guest_ram_region(host: u64, len: u64) {
+    let _ = GUEST_RAM_REGION.set((host, len));
+}
+
+/// The guest RAM host mapping (base, length), if a VM has been created.
+pub fn guest_ram_region() -> Option<(u64, u64)> {
+    GUEST_RAM_REGION.get().copied()
+}
+
+/// A dup of the guest-RAM memfd (for vhost-user SET_MEM_TABLE), or None for non-memfd backends.
+pub fn guest_memfd_dup() -> Option<std::os::unix::io::RawFd> {
+    let &fd = GUEST_MEMFD.get()?;
+    // SAFETY: fd is a live memfd owned by the process; dup returns a new owned fd or -1.
+    let d = unsafe { libc::dup(fd) };
+    if d >= 0 { Some(d) } else { None }
+}
+
 pub(crate) fn allocate_guest_memory(
     config: &MachineConfig,
     mem_size: u64,
@@ -772,6 +798,13 @@ pub(crate) fn allocate_guest_memory(
                     "memfd_create: {}",
                     std::io::Error::last_os_error()
                 )));
+            }
+            // Keep a dup of the memfd for vhost-user SET_MEM_TABLE (the File is consumed by the
+            // mmap helper and dropped, but the mapping and the dup stay alive).
+            // SAFETY: fd is a live memfd; dup returns a new owned fd or -1.
+            let keep = unsafe { libc::dup(fd as i32) };
+            if keep >= 0 {
+                let _ = GUEST_MEMFD.set(keep);
             }
             // SAFETY: fd is a freshly created memfd owned by this function; File takes ownership (closes on drop,
             // but mmap keeps the mapping alive after the File is dropped).

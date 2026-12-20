@@ -337,12 +337,20 @@ pub(crate) fn build_virtio_devices(
                     #[cfg(feature = "dev-virtio-vsock")]
                     "virtio-vsock" => {
                         let vc = &config.virtio.vsock;
-                        let target = crate::net_forward::ForwardTarget::parse(&vc.listen)
-                            .map_err(|e| VmmError::Load(format!("[virtio.vsock] {e}")))?;
-                        Box::new(crate::virtio_core::VirtioMmio::new(
-                            crate::virtio_vsock::VirtioVsockCore::new(vc.cid as u64, target),
-                            gsi,
-                        ))
+                        if vc.backend == "vhost-user" {
+                            let sock = vc.socket.clone().unwrap_or_default();
+                            Box::new(crate::virtio_core::VirtioMmio::new(
+                                crate::virtio_vhost_user::VhostUserVsock::new(&sock, vc.cid as u64),
+                                gsi,
+                            ))
+                        } else {
+                            let target = crate::net_forward::ForwardTarget::parse(&vc.listen)
+                                .map_err(|e| VmmError::Load(format!("[virtio.vsock] {e}")))?;
+                            Box::new(crate::virtio_core::VirtioMmio::new(
+                                crate::virtio_vsock::VirtioVsockCore::new(vc.cid as u64, target),
+                                gsi,
+                            ))
+                        }
                     }
                     #[cfg(not(feature = "dev-virtio-vsock"))]
                     "virtio-vsock" => return Err(crate::device_support::missing("dev-virtio-vsock", "virtio-vsock")),
