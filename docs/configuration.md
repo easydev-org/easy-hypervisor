@@ -130,6 +130,7 @@ vgabios = "/usr/share/seabios/vgabios-stdvga.bin"   # optional stdvga ROM overri
 # ---- network ----
 [network]
 device = "virtio-net"            # virtio-net | e1000 | e1000e | none
+queue_pairs = 1                  # virtio-net queue pairs 1..8 (MQ when > 1)
 slot = 3
 mac = ""                         # empty = derived from tap name
 tap = ""                         # real host TAP interface (empty = loopback)
