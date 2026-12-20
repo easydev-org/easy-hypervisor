@@ -269,6 +269,16 @@ pub(crate) fn build_pci_extra(
     gsi: u32,
     config: &MachineConfig,
 ) -> Result<Box<dyn PciDevice>, VmmError> {
+    build_pci_extra_iommu(name, gsi, config, None)
+}
+
+/// Like [`build_pci_extra`] but with an optional shared virtio-iommu state for the iommu device.
+pub(crate) fn build_pci_extra_iommu(
+    name: &str,
+    gsi: u32,
+    config: &MachineConfig,
+    iommu: Option<std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>>,
+) -> Result<Box<dyn PciDevice>, VmmError> {
     match name {
         #[cfg(feature = "dev-virtio-rng")]
         "virtio-rng" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
@@ -326,7 +336,10 @@ pub(crate) fn build_pci_extra(
         "virtio-fs" => Err(crate::device_support::missing("dev-virtio-fs", "virtio-fs")),
         #[cfg(feature = "dev-virtio-iommu")]
         "virtio-iommu" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
-            crate::virtio_iommu::VirtioIommuCore::new(),
+            match iommu {
+                Some(st) => crate::virtio_iommu::VirtioIommuCore::with_state(st),
+                None => crate::virtio_iommu::VirtioIommuCore::new(),
+            },
             gsi,
         ))),
         #[cfg(not(feature = "dev-virtio-iommu"))]

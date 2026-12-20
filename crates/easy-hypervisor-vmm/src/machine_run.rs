@@ -1132,6 +1132,46 @@ impl MicroVm {
             let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
             d.net_ioeventfds = net_efds;
         }
+        // = VHOST-USER MMIO KICK I/OEVENTFDS ===================================================
+        // A vhost-user front-end on virtio-mmio exposes its per-queue kick eventfds; register them
+        // at QUEUE_NOTIFY (+0x50) with datamatch = queue index so a guest notify signals the
+        // backend directly (no vmexit, no reactor round-trip).
+        {
+            let mut todo: Vec<(u64, u32, std::os::unix::io::RawFd)> = Vec::new();
+            {
+                let d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                for (base, dev) in d.virtio.iter() {
+                    for (q, fd) in dev.kick_fds() {
+                        todo.push((*base + 0x50, q, fd));
+                    }
+                }
+            }
+            let mut registered: Vec<((u8, u8, u64, u32), vmm_sys_util::eventfd::EventFd)> = Vec::new();
+            for (addr, q, fd) in todo {
+                // SAFETY: fd is a live eventfd owned by the front-end device.
+                let dup = unsafe { libc::dup(fd) };
+                if dup < 0 {
+                    continue;
+                }
+                // SAFETY: dup is a fresh owned fd; EventFd takes ownership.
+                let efd = unsafe { <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
+                if self
+                    .vm
+                    .register_ioevent(&efd, &kvm_ioctls::IoEventAddress::Mmio(addr), q as u16)
+                    .is_ok()
+                {
+                    tracing::info!(addr = format!("{addr:#x}"), q, "vhost-user mmio ioeventfd registered");
+                    registered.push(((0xff, 0, addr, q), efd));
+                }
+            }
+            if !registered.is_empty() {
+                let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                for (key, efd) in registered {
+                    d.vhost_ioevent_done.insert(key);
+                    d.vhost_ioeventfds.push((key, efd));
+                }
+            }
+        }
         self.spawn_ap_vcpus(&cpuid, host_is_intel);
         // = INPUT WAKE PATH =========================================================================
         // The vCPU parks in KVM_RUN on HLT when the guest is idle (a desktop sitting at the login
@@ -1178,6 +1218,13 @@ impl MicroVm {
                 };
                 let wake_efd = efd;
                 let ctl_reactor = self.ctl.clone();
+                // vhost-user completion (call) eventfds: the backend writes one on queue completion.
+                // Watch them on the same reactor so an idle/HLT-parked vCPU is kicked and the run
+                // loop's poll_net raises the queue's MSI-X vector.
+                let call_watches = {
+                    let d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                    d.pci_completion_watch_fds()
+                };
                 std::thread::Builder::new()
                     .name("easy-hypervisor-reactor".into())
                     .spawn(move || {
@@ -1185,6 +1232,45 @@ impl MicroVm {
                             Ok(r) => r,
                             Err(_) => return,
                         };
+                        let handle = rt.handle().clone();
+                        for (q, fd, pending) in call_watches {
+                            // SAFETY: fd is a live eventfd owned by the front-end device.
+                            let dup = unsafe { libc::dup(fd) };
+                            if dup < 0 {
+                                continue;
+                            }
+                            // SAFETY: dup is a fresh owned fd; File takes ownership.
+                            let file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
+                            let ctl_wake = ctl_reactor.clone();
+                            handle.spawn(async move {
+                                use std::os::unix::io::AsRawFd;
+                                use tokio::io::unix::AsyncFd;
+                                let mut afd = match AsyncFd::new(file) {
+                                    Ok(a) => a,
+                                    Err(_) => return,
+                                };
+                                loop {
+                                    let mut guard = match afd.readable().await {
+                                        Ok(g) => g,
+                                        Err(_) => return,
+                                    };
+                                    guard.clear_ready();
+                                    let mut buf = [0u8; 8];
+                                    // SAFETY: draining the eventfd counter (nonblocking).
+                                    let n = unsafe {
+                                        libc::read(
+                                            afd.get_ref().as_raw_fd(),
+                                            buf.as_mut_ptr() as *mut libc::c_void,
+                                            8,
+                                        )
+                                    };
+                                    if n == 8 {
+                                        pending.fetch_or(1u64 << q, std::sync::atomic::Ordering::Relaxed);
+                                        ctl_wake.kick_bsp();
+                                    }
+                                }
+                            });
+                        }
                         rt.block_on(async move {
                             use tokio::io::unix::AsyncFd;
                             // SAFETY: wake_efd is our eventfd (valid for the process lifetime).

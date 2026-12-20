@@ -355,6 +355,44 @@ pub trait GuestMem {
     }
 }
 
+/// Forward the whole `GuestMem` surface through a shared reference, so generic device code can
+/// pass `&M` (e.g. an [`crate::virtio_iommu::IommuMem`] wrapper around `&M`).
+impl<T: GuestMem + ?Sized> GuestMem for &T {
+    fn write_u64(&self, gpa: u64, value: u64) -> Result<(), HvError> {
+        (**self).write_u64(gpa, value)
+    }
+    fn write_bytes(&self, gpa: u64, bytes: &[u8]) -> Result<(), HvError> {
+        (**self).write_bytes(gpa, bytes)
+    }
+    fn write_u8(&self, gpa: u64, b: u8) -> Result<(), HvError> {
+        (**self).write_u8(gpa, b)
+    }
+    fn read_u64(&self, gpa: u64) -> Result<u64, HvError> {
+        (**self).read_u64(gpa)
+    }
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), HvError> {
+        (**self).read_bytes(gpa, buf)
+    }
+    fn read_u8(&self, gpa: u64) -> Result<u8, HvError> {
+        (**self).read_u8(gpa)
+    }
+    fn read_obj<T2: Copy>(&self, gpa: u64) -> Result<T2, HvError> {
+        (**self).read_obj(gpa)
+    }
+    fn write_obj<T2: Copy>(&self, value: T2, gpa: u64) -> Result<(), HvError> {
+        (**self).write_obj(value, gpa)
+    }
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
+    fn host_slice(&self, gpa: u64, len: usize) -> Option<&[u8]> {
+        (**self).host_slice(gpa, len)
+    }
+    fn host_slice_mut(&self, gpa: u64, len: usize) -> Option<&mut [u8]> {
+        (**self).host_slice_mut(gpa, len)
+    }
+}
+
 /// Devices are often handed a shared `Arc` of the backend's guest memory (e.g. `&ctx.memory` is
 /// `&Arc<GuestMemoryMmap>`). Forward the whole `GuestMem` surface through the `Arc` so a generic
 /// `M: GuestMem` bound accepts it unchanged on both backends.

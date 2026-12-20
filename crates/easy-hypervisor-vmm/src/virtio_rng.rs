@@ -98,7 +98,7 @@ impl VirtioDevice for VirtioRngCore {
         &mut self.queues
     }
 
-    fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool {
+    fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
         if qidx != 0 {
             return false;
         }
@@ -129,6 +129,9 @@ impl VirtioDevice for VirtioRngCore {
         completed
     }
 
+    fn kind(&self) -> Option<&'static str> {
+        Some("virtio-rng")
+    }
     fn reset(&mut self) {
         for q in self.queues.iter_mut() {
             *q = Ring::new();

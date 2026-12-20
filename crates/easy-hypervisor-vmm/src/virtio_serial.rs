@@ -407,7 +407,7 @@ impl VirtioDevice for VirtioSerialCore {
         &mut self.queues
     }
 
-    fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool {
+    fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
         let mut any = false;
         match qidx {
             Self::CTRL_OUT => {
@@ -440,6 +440,9 @@ impl VirtioDevice for VirtioSerialCore {
         any
     }
 
+    fn kind(&self) -> Option<&'static str> {
+        Some("virtio-serial")
+    }
     fn reset(&mut self) {
         for q in self.queues.iter_mut() {
             *q = Ring::new();
@@ -453,7 +456,7 @@ impl VirtioDevice for VirtioSerialCore {
         }
     }
 
-    fn poll(&mut self, mem: &GuestMemoryMmap) -> bool {
+    fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
         let mut any = false;
         for i in 0..self.n_ports() {
             // Pull host->guest bytes from unix backends.

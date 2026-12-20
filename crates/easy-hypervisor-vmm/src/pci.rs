@@ -545,6 +545,23 @@ pub trait PciDeviceInfo: Send {
     fn poll_net(&mut self, _mem: &crate::GuestMem) -> bool {
         false
     }
+    /// Periodic host->guest poll with a DMA view (IOMMU-translating for managed endpoints).
+    /// Default: the identity view forwards to [`PciDeviceInfo::poll_net`].
+    fn poll_net_dma(&mut self, mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
+        if let crate::virtio_iommu::DmaView::Plain(m) = mem {
+            self.poll_net(m)
+        } else {
+            false
+        }
+    }
+    /// HID poll with a DMA view. Default: the identity view forwards to [`PciDeviceInfo::poll_hid`].
+    fn poll_hid_dma(&mut self, mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
+        if let crate::virtio_iommu::DmaView::Plain(m) = mem {
+            self.poll_hid(m)
+        } else {
+            false
+        }
+    }
 
     /// Periodic poll for a HID device (xHCI): drain queued key/mouse events and complete any pending
     /// interrupt-IN TRBs by DMA into guest memory. Returns true if it delivered something. Default no-op.
@@ -553,6 +570,39 @@ pub trait PciDeviceInfo: Send {
     }
 
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
+        None
+    }
+
+    /// Kick eventfds that should be registered as KVM ioeventfds once the BAR is programmed:
+    /// `(bar index, offset within the BAR, datamatch value, raw eventfd)`. Devices whose data plane
+    /// runs in an external process (vhost-user) return their per-queue kick fds here so a guest
+    /// notify signals the back-end directly without a vmexit.
+    fn ioevent_specs(&self) -> Vec<(u8, u64, u32, std::os::unix::io::RawFd)> {
+        Vec::new()
+    }
+
+    /// Completion eventfds the run-loop reactor should watch to wake a parked vCPU (vhost-user
+    /// call fds written by the back-end): (queue, raw fd, pending completion bitmask).
+    fn completion_watch_fds(
+        &self,
+    ) -> Vec<(u32, std::os::unix::io::RawFd, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+        Vec::new()
+    }
+    /// Route this device's DMA through the virtio-iommu state as endpoint `endpoint` (PCI BDF).
+    fn set_iommu(
+        &mut self,
+        _endpoint: u32,
+        _state: std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+    }
+    /// The (endpoint, state) binding installed by [`PciDeviceInfo::set_iommu`], if any.
+    fn iommu_binding(
+        &self,
+    ) -> Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)> {
+        None
+    }
+    /// Config name matched by `[virtio.iommu] devices` (e.g. "virtio-blk"), if supported.
+    fn iommu_kind(&self) -> Option<&'static str> {
         None
     }
 
@@ -591,6 +641,19 @@ pub trait PciDeviceInfo: Send {
 pub trait PciDevice<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap>: PciDeviceInfo {
     /// Write `data` to the function's MMIO BAR region `bar` at `offset`.
     fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M);
+    /// Write with a DMA view. Default: the identity view forwards to [`PciDevice::mmio_write`].
+    /// Devices that support virtio-iommu override this to translate DMA through the view.
+    fn mmio_write_dma(
+        &mut self,
+        bar: u8,
+        offset: u64,
+        data: &[u8],
+        mem: &crate::virtio_iommu::DmaView<'_, M>,
+    ) {
+        if let crate::virtio_iommu::DmaView::Plain(m) = mem {
+            self.mmio_write(bar, offset, data, m);
+        }
+    }
 }
 
 /// A registered device at (bus, dev, fn).

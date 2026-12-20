@@ -145,6 +145,9 @@ pub struct VirtioPciBlk {
     legacy_irq_last: Option<std::time::Instant>,
     /// Interrupt fallback policy (`[irq]`): INTx is exposed/driven only when allow_intx is set.
     irq: crate::pci::IrqPolicy,
+    /// virtio-iommu translation for this device: (PCI BDF endpoint, shared state). When set the
+    /// device advertises VIRTIO_F_ACCESS_PLATFORM and translates every DMA access via IommuMem.
+    iommu: Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)>,
 }
 
 /// Legacy virtio-0.9.5 I/O-port BAR size (register window + device config from 0x14).
@@ -208,6 +211,7 @@ impl VirtioPciBlk {
             legacy_irq_asserted: false,
             legacy_irq_last: None,
             irq: crate::pci::IrqPolicy::default(),
+            iommu: None,
         })
     }
 
@@ -223,7 +227,13 @@ impl VirtioPciBlk {
                     | (1u32 << BLK_F_DISCARD)
                     | (1u32 << BLK_F_CONFIG_WCE)
             }
-            1 => 1, // VIRTIO_F_VERSION_1
+            1 => {
+                let mut w = 1u32; // VIRTIO_F_VERSION_1
+                if self.iommu.is_some() {
+                    w |= 1 << 1; // VIRTIO_F_ACCESS_PLATFORM (bit 33)
+                }
+                w
+            }
             _ => 0,
         }
     }
@@ -243,6 +253,21 @@ impl VirtioPciBlk {
 }
 
 impl PciDeviceInfo for VirtioPciBlk {
+    fn set_iommu(
+        &mut self,
+        endpoint: u32,
+        state: std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.iommu = Some((endpoint, state));
+    }
+    fn iommu_binding(
+        &self,
+    ) -> Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)> {
+        self.iommu.clone()
+    }
+    fn iommu_kind(&self) -> Option<&'static str> {
+        Some("virtio-blk")
+    }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
         self.irq = policy;
         if !self.irq.allow_intx {
@@ -452,6 +477,21 @@ impl PciDeviceInfo for VirtioPciBlk {
 
 impl<M: GuestMem> PciDevice<M> for VirtioPciBlk {
     fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
+        self.mmio_write_impl(bar, offset, data, mem);
+    }
+    fn mmio_write_dma(
+        &mut self,
+        bar: u8,
+        offset: u64,
+        data: &[u8],
+        mem: &crate::virtio_iommu::DmaView<'_, M>,
+    ) {
+        self.mmio_write_impl(bar, offset, data, mem);
+    }
+}
+
+impl VirtioPciBlk {
+    fn mmio_write_impl<M: GuestMem>(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
         // LEGACY mode: the only BAR is an I/O-port window; serve the 0.9.5 register image.
         if self.legacy_mode {
             self.legacy_write(offset, data, mem);

@@ -22,7 +22,7 @@ pub const DEVICE_CFG_OFF: u64 = 0x3000; // device-specific config space
 
 /// The `queue_size` we report before the driver programs one. `0` would make Linux's find_vqs read a
 /// zero-size queue and fail probe; QEMU/Firecracker report the device max.
-pub const DEFAULT_QUEUE_MAX: u16 = 128;
+pub const DEFAULT_QUEUE_MAX: u16 = 256;
 
 /// One MSI-X table entry (PCI MSI-X, 16 bytes). `masked()` reflects the vector-control mask bit.
 #[derive(Clone, Copy, Default)]
@@ -279,7 +279,10 @@ pub fn build_caps(
     {
         let mut c = cap(2, NOTIFY_OFF as u32, 0x100, isr_at);
         c[2] = 20; // cap_len (notify_cap = cap + u32 multiplier)
-        c.extend_from_slice(&1u32.to_le_bytes()); // notify_off_multiplier
+        // QEMU's modern virtio-pci uses 4 (each queue's notify register is 4-byte spaced); some
+        // drivers (Solaris vtionet) derive the queue address with the multiplier read from the cap
+        // and did not touch TX/ctrl queues when we reported 1. Match QEMU.
+        c.extend_from_slice(&4u32.to_le_bytes()); // notify_off_multiplier
         caps.extend_from_slice(&c);
     }
     caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, device_at));

@@ -49,15 +49,16 @@ pub trait VirtioDevice: Send {
     fn queues(&self) -> &[Ring];
     fn queues_mut(&mut self) -> &mut [Ring];
     /// Service a QUEUE_NOTIFY for queue `qidx`. Returns true if the device completed at least one
-    /// request (so the transport should raise an interrupt).
-    fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool;
+    /// request (so the transport should raise an interrupt). Generic over the memory backend so
+    /// the machine can hand the device an IOMMU-translating view for managed endpoints.
+    fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool;
     /// Device reset (driver wrote device_status = 0).
     fn reset(&mut self);
     /// Optional device-config-space write (e.g. virtio-gpu events_clear).
     fn config_write(&mut self, _off: u64, _data: &[u8]) {}
     /// Per-loop poll for host->guest work (e.g. a serial port's host reader). Returns true if a
     /// completion was posted (raise interrupt).
-    fn poll(&mut self, _mem: &GuestMemoryMmap) -> bool {
+    fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         false
     }
     /// Queue index whose completion `poll` just reported (e.g. a vhost-user call eventfd). When
@@ -68,6 +69,27 @@ pub trait VirtioDevice: Send {
     /// Queue indices whose notify should be routed through a KVM ioeventfd on the mmio transport.
     fn async_notify_queues(&self) -> Vec<u32> {
         Vec::new()
+    }
+    /// Driver marked queue `qidx` ready (QUEUE_READY / queue_ready=1). Devices that program the
+    /// queue at an external back-end (vhost-user) do so here, before the first kick can arrive
+    /// through an ioeventfd.
+    fn queue_ready(&mut self, _qidx: usize) {}
+    /// Kick eventfds to register as KVM ioeventfds: (queue index, fd). Empty for most devices.
+    fn kick_fds(&self) -> Vec<(u32, std::os::unix::io::RawFd)> {
+        Vec::new()
+    }
+    /// Call/completion eventfds the run-loop reactor should watch to wake a parked vCPU:
+    /// (queue index, raw fd, pending completion bitmask). The reactor drains the fd, sets bit
+    /// `q` in the mask, and wakes the vCPU; `poll` then consumes the bit.
+    fn call_watch_fds(
+        &self,
+    ) -> Vec<(u32, std::os::unix::io::RawFd, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+        Vec::new()
+    }
+    /// Config name used in `[virtio.iommu] devices` (e.g. "virtio-blk"), or None when the device
+    /// cannot be placed behind the IOMMU.
+    fn kind(&self) -> Option<&'static str> {
+        None
     }
 }
 
@@ -120,8 +142,15 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
         virtio_mmio::read(&self.tp, &self.inner, self.inner.queues(), off, data);
     }
     fn write(&mut self, off: u64, data: &[u8], mem: &GuestMemoryMmap) {
+        self.write_with(off, data, &crate::virtio_iommu::DmaView::Plain(mem));
+    }
+    fn write_with(&mut self, off: u64, data: &[u8], mem: &crate::virtio_iommu::DmaView<'_>) {
         let nq = self.inner.queues().len().max(1);
+        let qsel = self.tp.queue_sel as usize;
         let outcome = virtio_mmio::write(&mut self.tp, self.inner.queues_mut(), nq, off, data);
+        if off == virtio_mmio::QUEUE_READY && !data.is_empty() && data[0] != 0 {
+            self.inner.queue_ready(qsel);
+        }
         match outcome {
             WriteOutcome::Notify(q) => {
                 if self.inner.notify(q, mem) {
@@ -173,6 +202,9 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
     fn wake_fd(&self) -> Option<RawFd> {
         None
     }
+    fn kick_fds(&self) -> Vec<(u32, RawFd)> {
+        self.inner.kick_fds()
+    }
 }
 
 // ---- modern virtio-pci wrapper -------------------------------------------------------------
@@ -187,6 +219,9 @@ pub struct VirtioPci<D: VirtioDevice> {
     pub inner: D,
     gsi: u32,
     irq: IrqPolicy,
+    /// When set, DMA accesses made by `inner` translate through the virtio-iommu state for this
+    /// endpoint (PCI BDF): (endpoint, state).
+    iommu: Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)>,
     // common cfg
     device_feature_select: u32,
     driver_feature_select: u32,
@@ -214,6 +249,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
             inner,
             gsi,
             irq: IrqPolicy::default(),
+            iommu: None,
             device_feature_select: 0,
             driver_feature_select: 0,
             driver_features: 0,
@@ -230,6 +266,29 @@ impl<D: VirtioDevice> VirtioPci<D> {
             deassert: false,
             intx_asserted: false,
             intx_last: None,
+        }
+    }
+
+    /// Route this device's DMA through `state` as endpoint `endpoint` (PCI BDF).
+    pub fn set_iommu(
+        &mut self,
+        endpoint: u32,
+        state: std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.iommu = Some((endpoint, state));
+    }
+
+    /// The device's DMA view for `mem`: an IOMMU-translating view when configured, else identity.
+    fn dma_view<'a>(&self, mem: &'a GuestMemoryMmap) -> crate::virtio_iommu::DmaView<'a> {
+        match &self.iommu {
+            Some((ep, st)) => {
+                crate::virtio_iommu::DmaView::Iommu(crate::virtio_iommu::IommuMem::new(
+                    mem,
+                    *ep,
+                    st.clone(),
+                ))
+            }
+            None => crate::virtio_iommu::DmaView::Plain(mem),
         }
     }
 
@@ -262,7 +321,12 @@ impl<D: VirtioDevice> VirtioPci<D> {
             avail: q.avail,
             used: q.used,
         };
-        let dfw = self.inner.features_word(self.device_feature_select);
+        let mut dfw = self.inner.features_word(self.device_feature_select);
+        if self.iommu.is_some() && self.device_feature_select == 1 {
+            // VIRTIO_F_ACCESS_PLATFORM (bit 33 = word 1 bit 1): Linux requires it when an IOMMU
+            // is attached so the driver uses the DMA API (and maps through our translation table).
+            dfw |= 1 << 1;
+        }
         pc::read_common(&st, dfw, self.num_queues() as u16, snap, off, data);
     }
 
@@ -306,9 +370,16 @@ impl<D: VirtioDevice> VirtioPci<D> {
             CommonWrite::SetQueueReady(en) => {
                 let q = &mut self.inner.queues_mut()[qi];
                 if en && q.num == 0 {
-                    q.set_num(crate::virtio_ring::QUEUE_MAX as u32);
+                    // A driver that never wrote queue_size (Solaris vtionet, NetBSD vioif) read the
+                    // advertised value from read_common: DEFAULT_QUEUE_MAX (128). The ring MUST use
+                    // exactly that size, not virtio_ring::QUEUE_MAX (256), or the guest's 128-entry
+                    // avail/used rings are indexed with the wrong wrap and requests never complete.
+                    q.set_num(crate::virtio_pci_common::DEFAULT_QUEUE_MAX as u32);
                 }
                 q.set_ready(en);
+                if en {
+                    self.inner.queue_ready(qi);
+                }
             }
             CommonWrite::SetQueueMsixVector(v) => {
                 if qi < self.queue_msix_vector.len() {
@@ -504,9 +575,52 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
             Some(self.pending_msi.remove(0))
         }
     }
+    fn ioevent_specs(&self) -> Vec<(u8, u64, u32, RawFd)> {
+        self.inner
+            .kick_fds()
+            .into_iter()
+            .map(|(q, fd)| (0u8, NOTIFY_OFF + q as u64, q, fd))
+            .collect()
+    }
+    fn completion_watch_fds(
+        &self,
+    ) -> Vec<(u32, RawFd, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+        self.inner.call_watch_fds()
+    }
+    fn set_iommu(
+        &mut self,
+        endpoint: u32,
+        state: std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.iommu = Some((endpoint, state));
+    }
+    fn iommu_binding(
+        &self,
+    ) -> Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)> {
+        self.iommu.clone()
+    }
+    fn iommu_kind(&self) -> Option<&'static str> {
+        self.inner.kind()
+    }
+    fn poll_net_dma(&mut self, mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
+        if !self.inner.poll(mem) {
+            return false;
+        }
+        let nq = self.num_queues();
+        match self.inner.poll_queue() {
+            Some(q) if q < nq => self.raise_queue(q),
+            _ => {
+                for q in 0..nq {
+                    self.raise_queue(q);
+                }
+            }
+        }
+        true
+    }
     fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {
         // Host->guest push (serial/vsock/9p/fs/vhost-user call) runs here once per run-loop pass.
-        if !self.inner.poll(mem) {
+        let view = self.dma_view(mem);
+        if !self.inner.poll(&view) {
             return false;
         }
         let nq = self.num_queues();
@@ -535,6 +649,16 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
 
 impl<D: VirtioDevice> PciDevice<GuestMemoryMmap> for VirtioPci<D> {
     fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &GuestMemoryMmap) {
+        let view = self.dma_view(mem);
+        self.mmio_write_dma(bar, offset, data, &view);
+    }
+    fn mmio_write_dma(
+        &mut self,
+        bar: u8,
+        offset: u64,
+        data: &[u8],
+        mem: &crate::virtio_iommu::DmaView<'_, GuestMemoryMmap>,
+    ) {
         if bar == 1 {
             pc::msix_bar_write(&mut self.msix_table, offset, data);
             return;
@@ -593,7 +717,7 @@ mod tests {
         fn queues_mut(&mut self) -> &mut [Ring] {
             &mut self.queues
         }
-        fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool {
+        fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
             if qidx != 0 {
                 return false;
             }
@@ -602,7 +726,7 @@ mod tests {
             let _ = ring.drain(mem, |_head, chain| {
                 if let Some(d) = chain.first() {
                     let mut b = [0u8; 1];
-                    if mem.read_slice(&mut b, GuestAddress(d.addr)).is_ok() {
+                    if mem.read_bytes(d.addr, &mut b).is_ok() {
                         self.seen = b[0];
                         did = true;
                     }

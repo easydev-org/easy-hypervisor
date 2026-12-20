@@ -79,6 +79,8 @@ pub struct VirtioPciNet {
     no_msix: bool,
     /// Interrupt fallback policy (`[irq]`): INTx is exposed/driven only when allow_intx is set.
     irq: crate::pci::IrqPolicy,
+    /// virtio-iommu translation for this device (endpoint = PCI BDF, shared state).
+    iommu: Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)>,
 }
 
 /// Legacy virtio-0.9.5 I/O-port BAR size: register window (0x00..) + virtio_net_config from 0x14.
@@ -112,6 +114,7 @@ impl VirtioPciNet {
             legacy_queue_select: 0,
             no_msix: false,
             irq: crate::pci::IrqPolicy::default(),
+            iommu: None,
         }
     }
 
@@ -150,7 +153,10 @@ impl VirtioPciNet {
             avail: q.avail,
             used: q.used,
         };
-        let dfw = self.core.device_features();
+        let mut dfw = self.core.device_features();
+        if self.iommu.is_some() && self.core.tp.device_features_sel == 1 {
+            dfw |= 1 << 1; // VIRTIO_F_ACCESS_PLATFORM (bit 33)
+        }
         let num_q: u16 = 3;
         pc::read_common(&st, dfw, num_q, snap, off, data);
     }
@@ -166,6 +172,7 @@ impl VirtioPciNet {
                 } else {
                     self.core.tp.driver_features = (self.core.tp.driver_features & 0xffff_ffff) | ((word as u64) << 32);
                 }
+                tracing::debug!(sel = self.core.tp.driver_features_sel, word = format!("{:#x}", word), total = format!("{:#x}", self.core.tp.driver_features), "NET driver features");
             }
             CommonWrite::SetDeviceStatus(v) => {
                 self.core.tp.status = v as u32;
@@ -362,26 +369,37 @@ impl VirtioPciNet {
                 let qidx = pc::u16_at(data);
                 let n_data = (self.core.queue_pairs as usize) * 2;
                 let qidx = qidx as usize;
+                let mut tx_used = false;
+                let mut rx_used = false;
+                let mut ctrl_used = false;
                 if qidx < n_data {
-                    if qidx % 2 == 1 { self.core.process_tx(qidx / 2, mem); } else { self.core.process_rx(qidx / 2, mem); }
+                    if qidx % 2 == 1 {
+                        let (t, r) = self.core.process_tx(qidx / 2, mem);
+                        tx_used = t;
+                        rx_used = r;
+                    } else {
+                        rx_used = self.core.process_rx(qidx / 2, mem);
+                    }
                 } else if qidx == n_data {
-                    self.core.process_ctrl(mem);
+                    ctrl_used = self.core.process_ctrl(mem);
                 }
                 if self.msix_enable {
-                    // MSI-X enabled from the legacy I/O BAR (transitional + NetBSD): raise the
-                    // per-queue vectors instead of the level INTx line.
-                    self.raise_queue_msix(0);
-                    self.raise_queue_msix(1);
-                    if self.msix_config < MSIX_ENTRIES as u16 {
-                        let e = self.msix_table[self.msix_config as usize];
-                        if !e.masked() {
-                            let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
-                            if addr != 0 {
-                                self.pending_msi.push((addr, e.msg_data));
+                    // MSI-X enabled from the legacy I/O BAR (transitional + NetBSD): raise only the
+                    // per-queue vectors whose used ring actually advanced.
+                    if tx_used { self.raise_queue_msix(qidx); }
+                    if rx_used { self.raise_queue_msix(if qidx % 2 == 1 { qidx - 1 } else { qidx }); }
+                    if ctrl_used {
+                        if self.msix_config < MSIX_ENTRIES as u16 {
+                            let e = self.msix_table[self.msix_config as usize];
+                            if !e.masked() {
+                                let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
+                                if addr != 0 {
+                                    self.pending_msi.push((addr, e.msg_data));
+                                }
                             }
                         }
                     }
-                } else {
+                } else if tx_used || rx_used || ctrl_used {
                     // A TX may have produced an in-process reply (DHCP/ARP/forwarder) on RX; a
                     // completed request sets the used bit and asserts INTA.
                     self.legacy_isr |= 1;
@@ -412,6 +430,21 @@ impl VirtioPciNet {
 }
 
 impl PciDeviceInfo for VirtioPciNet {
+    fn set_iommu(
+        &mut self,
+        endpoint: u32,
+        state: std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.iommu = Some((endpoint, state));
+    }
+    fn iommu_binding(
+        &self,
+    ) -> Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)> {
+        self.iommu.clone()
+    }
+    fn iommu_kind(&self) -> Option<&'static str> {
+        Some("virtio-net")
+    }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
         self.irq = policy;
         if !self.irq.allow_intx {
@@ -609,6 +642,15 @@ impl PciDeviceInfo for VirtioPciNet {
     }
 
     fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {
+        self.poll_net_generic(mem)
+    }
+    fn poll_net_dma(&mut self, mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
+        self.poll_net_generic(mem)
+    }
+}
+
+impl VirtioPciNet {
+    fn poll_net_generic<M: GuestMem>(&mut self, mem: &M) -> bool {
         let mut delivered = self.core.pump_forwarder(mem);
         // Flush any frames stranded in rx_pending (e.g. a DHCP OFFER produced during TX while the
         // guest's RX ring was momentarily empty). Without this they wait for the guest's NEXT
@@ -635,6 +677,21 @@ impl PciDeviceInfo for VirtioPciNet {
 
 impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
     fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
+        self.mmio_write_impl(bar, offset, data, mem);
+    }
+    fn mmio_write_dma(
+        &mut self,
+        bar: u8,
+        offset: u64,
+        data: &[u8],
+        mem: &crate::virtio_iommu::DmaView<'_, M>,
+    ) {
+        self.mmio_write_impl(bar, offset, data, mem);
+    }
+}
+
+impl VirtioPciNet {
+    fn mmio_write_impl<M: GuestMem>(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
         if self.legacy_mode {
             self.legacy_write(offset, data, mem);
             return;
@@ -652,12 +709,6 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
                 self.write_common(o, data)
             }
             pc::Window::Notify(_) => {
-                // Queue notify: the written u16 value is the virtqueue index (0=rx, 1=tx). After
-                // servicing, raise that queue's MSI-X vector if the guest enabled MSI-X + mapped one
-                // (otherwise the INTx path in irq_actions delivers it).
-                let idx = pc::u16_at(data) as u32;
-                self.core.tp.queue_sel = idx;
-                let _ = self.core.write(0x050, &idx.to_le_bytes(), mem);
                 // virtio 1.x: the value written to Queue Notify is the virtqueue index
                 // (0=receiveq, 1=transmitq, 2=controlq). Dispatch on the WRITTEN value, not on
                 // queue_sel (Linux writes the index in the notify register itself; queue_sel
@@ -665,16 +716,49 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
                 // Rust-agent FileOS guests fail CTRL_MAC/CTRL_RX: Linux logs "Fail to set num of
                 // queue pairs to 1" / "Failed to disable promisc mode" and the agent never
                 // reaches 10.0.2.2:47590 (measured against qemu).
-                // The loopback/slirp path answers DHCP/ARP during TX processing by enqueueing
-                // replies on the RECEIVE queue (0). Under MSI-X the guest only gets woken by the
-                // vector of a queue whose used ring advanced, so raising only the notified (TX)
-                // queue's vector left RX completions un-interrupted and the guest rarely polled
-                // them (OpenBSD re-DISCOVERed forever, Linux/BSD merely slow). Raise BOTH queues'
-                // vectors after a notify: harmless if one didn't advance, correct when it did.
+                let idx = pc::u16_at(data) as usize;
+                let n_data = (self.core.queue_pairs as usize) * 2;
+                // Track which used rings actually advanced. virtio 1.2 4.1.5.1: an interrupt MUST
+                // only be raised for a queue whose used ring was updated. Raising both vectors on
+                // every notify made Solaris vtionet self-interrupt: its RX handler notifies queue 0
+                // again, which raised RX again, spinning 128 notifies in 3 ms and never scheduling
+                // the TX queue (measured: ehyp TX notify count 0 vs qemu 41).
+                let mut tx_used = false;
+                let mut rx_used = false;
+                let mut ctrl_used = false;
+                if idx < n_data {
+                    if idx % 2 == 1 {
+                        let (t, r) = self.core.process_tx(idx / 2, mem);
+                        tx_used = t;
+                        rx_used = r;
+                    } else {
+                        rx_used = self.core.process_rx(idx / 2, mem);
+                    }
+                } else if idx == n_data {
+                    ctrl_used = self.core.process_ctrl(mem);
+                }
+                tracing::debug!(idx, tx_used, rx_used, ctrl_used, "NET notify");
                 if self.msix_enable {
-                    self.raise_queue_msix(0);
-                    self.raise_queue_msix(1);
-                } else if self.irq.allow_intx {
+                    if tx_used {
+                        self.raise_queue_msix(idx);
+                    }
+                    if rx_used {
+                        // For a TX notify the RX completions live on the paired even queue.
+                        self.raise_queue_msix(if idx % 2 == 1 { idx - 1 } else { idx });
+                    }
+                    if ctrl_used {
+                        self.raise_queue_msix(idx);
+                        if self.msix_config < MSIX_ENTRIES as u16 {
+                            let e = self.msix_table[self.msix_config as usize];
+                            if !e.masked() {
+                                let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
+                                if addr != 0 {
+                                    self.pending_msi.push((addr, e.msg_data));
+                                }
+                            }
+                        }
+                    }
+                } else if self.irq.allow_intx && (tx_used || rx_used || ctrl_used) {
                     // INTx fallback (MSI-X off): set ISR bit0 + assert the level line until the
                     // guest reads the ISR window and clears it.
                     self.core.tp.interrupt_status |= 1;

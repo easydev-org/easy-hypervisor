@@ -788,7 +788,7 @@ impl VirtioDevice for VirtioFsCore {
     fn queues_mut(&mut self) -> &mut [Ring] {
         &mut self.queues
     }
-    fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool {
+    fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
         if qidx >= self.queues.len() {
             return false;
         }
@@ -799,6 +799,9 @@ impl VirtioDevice for VirtioFsCore {
             let b = self.pump_resp(mem);
             a || b
         }
+    }
+    fn kind(&self) -> Option<&'static str> {
+        Some("virtio-fs")
     }
     fn reset(&mut self) {
         for q in self.queues.iter_mut() {

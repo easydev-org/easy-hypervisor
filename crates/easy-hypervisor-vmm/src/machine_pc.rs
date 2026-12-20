@@ -493,7 +493,7 @@ impl MicroVm {
                 {
                     if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
                         let sock = nc.socket.clone().unwrap_or_default();
-                        let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x56, 0x4d, 0x01]);
+                        let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
                         let fe = crate::virtio_vhost_user::VhostUserNet::new(&sock, mac);
                         let p = layout.plan.require("virtio-net")?;
                         br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
@@ -587,6 +587,15 @@ impl MicroVm {
             br.add(p.bus, p.dev, p.func, Box::new(xhci));
             tracing::info!("pc: xHCI USB controller (keyboard + tablet)");
         }
+        // Shared virtio-iommu state when `[virtio.iommu]` is enabled: the iommu device model writes
+        // it from the guest's request queue and the managed endpoints read it on every DMA access.
+        let iommu_state = if config.virtio.iommu.enabled {
+            Some(std::sync::Arc::new(std::sync::Mutex::new(
+                crate::virtio_iommu::IommuState::new(Vec::new()),
+            )))
+        } else {
+            None
+        };
         // Extra `[virtio.*]` devices on the PCI transport, placed by the same plan that produced the
         // _PRT rows.
         for (name, placement, gsi) in layout.virtio_extra.clone() {
@@ -598,11 +607,19 @@ impl MicroVm {
                     use std::os::unix::io::AsRawFd;
                     crate::virtio_extra::build_mem_pci(config, vm.as_raw_fd(), gsi)?
                 }
-                _ => crate::virtio_extra::build_pci_extra(name, gsi, config)?,
+                _ => crate::virtio_extra::build_pci_extra_iommu(name, gsi, config, iommu_state.clone())?,
             };
             br.add(placement.bus, placement.dev, placement.func, dev);
             tracing::info!(name, slot = %placement.label(), gsi, "pc: extra virtio-pci device");
         }
+        let viot = iommu_state.as_ref().and_then(|st| {
+            crate::virtio_iommu::bind_pci_iommu(&mut br, &config.virtio.iommu.devices, st).map(
+                |(bdf, endpoints)| {
+                    tracing::info!(iommu_bdf = format!("{bdf:#x}"), endpoints = ?endpoints, "pc: virtio-iommu bound (VIOT)");
+                    acpi::Viot { iommu_bdf: bdf, endpoints }
+                },
+            )
+        });
         let pci_bridge = Some(br);
 
         // ACPI: MADT + MCFG (ECAM). Linux needs MCFG to use ECAM for PCI config; without it the kernel
@@ -620,7 +637,7 @@ impl MicroVm {
         // _PRT rows come from the SAME plan that placed the devices (see device_plan.rs).
         let pci_irqs: Vec<(u8, u8, u32)> = layout.plan.prt();
         let acpi_flags = config.acpi_flags();
-        let lacpi = acpi::build_loader(
+        let lacpi = acpi::build_loader_viot(
             config.vcpus,
             IOAPIC_GSI_BASE,
             &mmio_devs,
@@ -633,6 +650,7 @@ impl MicroVm {
             &pci_irqs[..],
             config.tpm,
             acpi_flags,
+            viot.clone(),
         );
         // Also leave an RSDP+tables in RAM. A legacy BIOS (SeaBIOS) finds ACPI by scanning
         // 0xE0000..0xFFFFF for the "RSD PTR " signature and does NOT run qemu's table-loader, so the
@@ -709,7 +727,7 @@ impl MicroVm {
             } else {
                 BIOS_ACPI_TABLES
             };
-            let mut complete = acpi::build_with_pci_at(
+            let mut complete = acpi::build_with_pci_at_viot(
                 config.vcpus,
                 IOAPIC_GSI_BASE,
                 &mmio_devs,
@@ -723,6 +741,7 @@ impl MicroVm {
                 config.tpm,
                 tables_base,
                 acpi_flags,
+                viot.clone(),
             );
             // DIAGNOSTIC (EHYP_ACPI_QEMU_BLOB=<path>): replace the whole ACPI tables with a blob
             // captured from qemu at the same physical address (0x3FFDF000) and point the RSDP's
@@ -1094,6 +1113,9 @@ impl MicroVm {
                 virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
                 net_ioeventfds: Vec::new(),
+                vhost_ioeventfds: Vec::new(),
+                vhost_ioevent_done: std::collections::HashSet::new(),
+                vhost_call_fds: Vec::new(),
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,
@@ -1315,7 +1337,7 @@ impl MicroVm {
                 {
                     if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
                         let sock = nc.socket.clone().unwrap_or_default();
-                        let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x56, 0x4d, 0x01]);
+                        let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
                         let fe = crate::virtio_vhost_user::VhostUserNet::new(&sock, mac);
                         let p = layout.plan.require("virtio-net")?;
                         br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
@@ -1403,6 +1425,13 @@ impl MicroVm {
             br.add(p.bus, p.dev, p.func, Box::new(xhci));
             tracing::info!("pc(kernel): xHCI USB controller (keyboard + tablet)");
         }
+        let iommu_state = if config.virtio.iommu.enabled {
+            Some(std::sync::Arc::new(std::sync::Mutex::new(
+                crate::virtio_iommu::IommuState::new(Vec::new()),
+            )))
+        } else {
+            None
+        };
         for (name, placement, gsi) in layout.virtio_extra.clone() {
             let dev = match name {
                 #[cfg(feature = "dev-virtio-pmem")]
@@ -1412,18 +1441,26 @@ impl MicroVm {
                     use std::os::unix::io::AsRawFd;
                     crate::virtio_extra::build_mem_pci(config, vm.as_raw_fd(), gsi)?
                 }
-                _ => crate::virtio_extra::build_pci_extra(name, gsi, config)?,
+                _ => crate::virtio_extra::build_pci_extra_iommu(name, gsi, config, iommu_state.clone())?,
             };
             br.add(placement.bus, placement.dev, placement.func, dev);
             tracing::info!(name, slot = %placement.label(), gsi, "pc(kernel): extra virtio-pci device");
         }
+        let viot = iommu_state.as_ref().and_then(|st| {
+            crate::virtio_iommu::bind_pci_iommu(&mut br, &config.virtio.iommu.devices, st).map(
+                |(bdf, endpoints)| {
+                    tracing::info!(iommu_bdf = format!("{bdf:#x}"), endpoints = ?endpoints, "pc(kernel): virtio-iommu bound (VIOT)");
+                    acpi::Viot { iommu_bdf: bdf, endpoints }
+                },
+            )
+        });
         let pci_bridge = Some(br);
 
         // ACPI with absolute pointers, placed in low RAM at TABLES_ADDR (the kernel finds the RSDP via
         // boot_params.acpi_rsdp_addr). MCFG makes Linux use ECAM for PCI config.
         // _PRT rows come from the SAME plan that placed the devices (see device_plan.rs).
         let pci_irqs: Vec<(u8, u8, u32)> = layout.plan.prt();
-        let acpi = acpi::build_with_pci(
+        let acpi = acpi::build_with_pci_viot(
             config.vcpus,
             IOAPIC_GSI_BASE,
             &[],
@@ -1436,6 +1473,7 @@ impl MicroVm {
             &pci_irqs[..],
             config.tpm,
             config.acpi_flags(),
+            viot,
         );
         mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
             .map_err(|e| VmmError::Memory(e.to_string()))?;
@@ -1563,6 +1601,9 @@ impl MicroVm {
                 virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
                 net_ioeventfds: Vec::new(),
+                vhost_ioeventfds: Vec::new(),
+                vhost_ioevent_done: std::collections::HashSet::new(),
+                vhost_call_fds: Vec::new(),
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,

@@ -213,7 +213,7 @@ impl VirtioDevice for VirtioMemCore {
     fn queues_mut(&mut self) -> &mut [Ring] {
         &mut self.queues
     }
-    fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool {
+    fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
         if qidx != 0 {
             return false;
         }
@@ -244,6 +244,9 @@ impl VirtioDevice for VirtioMemCore {
         });
         self.queues[0] = ring;
         any
+    }
+    fn kind(&self) -> Option<&'static str> {
+        Some("virtio-mem")
     }
     fn reset(&mut self) {
         for q in self.queues.iter_mut() {

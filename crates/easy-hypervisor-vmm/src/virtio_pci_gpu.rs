@@ -42,6 +42,8 @@ pub struct VirtioPciGpu {
     vga_compat: bool,
     /// Interrupt fallback policy (`[irq]`): INTx is exposed/driven only when allow_intx is set.
     irq: crate::pci::IrqPolicy,
+    /// virtio-iommu translation for this device (endpoint = PCI BDF, shared state).
+    iommu: Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)>,
 }
 
 impl VirtioPciGpu {
@@ -60,6 +62,7 @@ impl VirtioPciGpu {
             pending_msi: None,
             vga_compat,
             irq: crate::pci::IrqPolicy::default(),
+            iommu: None,
         }
     }
 
@@ -148,6 +151,21 @@ impl VirtioPciGpu {
 }
 
 impl PciDeviceInfo for VirtioPciGpu {
+    fn set_iommu(
+        &mut self,
+        endpoint: u32,
+        state: std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.iommu = Some((endpoint, state));
+    }
+    fn iommu_binding(
+        &self,
+    ) -> Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)> {
+        self.iommu.clone()
+    }
+    fn iommu_kind(&self) -> Option<&'static str> {
+        Some("virtio-gpu")
+    }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
         self.irq = policy;
     }
@@ -295,7 +313,23 @@ impl PciDeviceInfo for VirtioPciGpu {
     }
 }
 
-impl<M: GuestMem> PciDevice<M> for VirtioPciGpu {    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
+impl<M: GuestMem> PciDevice<M> for VirtioPciGpu {
+    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
+        self.mmio_write_impl(bar, offset, data, mem);
+    }
+    fn mmio_write_dma(
+        &mut self,
+        bar: u8,
+        offset: u64,
+        data: &[u8],
+        mem: &crate::virtio_iommu::DmaView<'_, M>,
+    ) {
+        self.mmio_write_impl(bar, offset, data, mem);
+    }
+}
+
+impl VirtioPciGpu {
+    fn mmio_write_impl<M: GuestMem>(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
         if bar == 1 {
             pc::msix_bar_write(&mut self.msix_table, offset, data);
             return;

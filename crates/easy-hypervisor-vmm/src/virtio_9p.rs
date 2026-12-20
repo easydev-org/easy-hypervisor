@@ -919,12 +919,15 @@ impl VirtioDevice for Virtio9pCore {
     fn queues_mut(&mut self) -> &mut [Ring] {
         &mut self.queues
     }
-    fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool {
+    fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
         match qidx {
             0 => self.process(mem),
             1 => self.pump_resp(mem),
             _ => false,
         }
+    }
+    fn kind(&self) -> Option<&'static str> {
+        Some("virtio-9p")
     }
     fn reset(&mut self) {
         for q in self.queues.iter_mut() {

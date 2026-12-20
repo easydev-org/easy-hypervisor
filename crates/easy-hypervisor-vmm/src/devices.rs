@@ -84,6 +84,14 @@ pub struct Devices {
     pub(crate) serial_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// Keeps the virtio-net ioeventfd EventFd objects alive (one per TX/control queue).
     pub(crate) net_ioeventfds: Vec<(u32, vmm_sys_util::eventfd::EventFd)>,
+    /// Keeps the vhost-user PCI ioeventfd EventFd objects alive, keyed by (dev, bar, offset,
+    /// datamatch): a guest notify write to the BAR's NOTIFY register signals the backend's kick fd
+    /// without a vmexit. Registered lazily once the guest programs the BAR and enables the queue.
+    pub(crate) vhost_ioeventfds: Vec<((u8, u8, u64, u32), vmm_sys_util::eventfd::EventFd)>,
+    /// (dev, bar, offset, datamatch) keys whose KVM ioeventfd has already been registered.
+    pub(crate) vhost_ioevent_done: std::collections::HashSet<(u8, u8, u64, u32)>,
+    /// Keeps dup'd vhost-user call eventfds alive for the reactor / completion drain.
+    pub(crate) vhost_call_fds: Vec<(u8, u8, std::os::unix::io::RawFd)>,
     /// Per-GSI KVM_IRQFD eventfds for PCI devices whose INTx is routed onto a GSI < 24 (in-kernel
     /// IOAPIC0). Keyed by GSI. MEASURED: KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on HLT,
     /// but a KVM_IRQFD write does. Every PCI device that can assert an interrupt while the guest is
@@ -146,6 +154,83 @@ impl Devices {
             if let Err(e) = signal_msi_raw(&ctx.vm, addr, data) {
                 tracing::warn!(err = %e, "signal_msi failed");
             }
+        }
+    }
+
+    /// Register KVM ioeventfds for any PCI device that exposes kick fds at a notify register
+    /// (vhost-user net/vsock). The eventfd registered with KVM is a dup of the device's kick fd,
+    /// the same eventfd object handed to the backend via SET_VRING_KICK, so a guest notify write
+    /// signals the backend directly with no vmexit. Runs lazily from the MMIO write path because
+    /// the guest assigns the BAR base before enabling queues.
+    pub(crate) fn register_vhost_ioevents(&mut self, ctx: &DevCtx) {
+        use std::os::unix::io::AsRawFd;
+        let Some(br) = self.pci.as_ref() else { return };
+        let mut todo: Vec<((u8, u8, u64, u32), u64, u16, std::os::unix::io::RawFd)> = Vec::new();
+        for slot in br.slots.iter() {
+            let dev = slot.dev;
+            for (bar, off, datamatch, fd) in slot.dev_obj.ioevent_specs() {
+                let Some(b) = slot.bars.get(bar as usize) else { continue };
+                if b.base == 0 || b.size == 0 {
+                    continue;
+                }
+                let key = (dev, bar, off, datamatch);
+                if self.vhost_ioevent_done.contains(&key) {
+                    continue;
+                }
+                todo.push((key, b.base + off, datamatch as u16, fd));
+            }
+        }
+        for (key, addr, datamatch, fd) in todo {
+            // SAFETY: fd is a live eventfd owned by the front-end; dup returns a new owned fd.
+            let dup = unsafe { libc::dup(fd) };
+            if dup < 0 {
+                continue;
+            }
+            // SAFETY: dup is a fresh owned fd; EventFd takes ownership.
+            let efd = unsafe { <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
+            let r = ctx.vm.register_ioevent(&efd, &kvm_ioctls::IoEventAddress::Mmio(addr), datamatch);
+            match r {
+                Ok(()) => {
+                    tracing::info!(dev = key.0, addr = format!("{addr:#x}"), datamatch, "vhost-user ioeventfd registered");
+                    self.vhost_ioeventfds.push((key, efd));
+                }
+                Err(e) => {
+                    tracing::warn!(dev = key.0, addr = format!("{addr:#x}"), err = %e, "vhost-user ioeventfd register failed");
+                    drop(efd);
+                }
+            }
+            self.vhost_ioevent_done.insert(key);
+        }
+    }
+
+    /// Completion (call) eventfds of PCI vhost-user devices, for the run-loop reactor to watch so
+    /// a backend completion wakes a HLT-parked vCPU.
+    pub(crate) fn pci_completion_watch_fds(
+        &self,
+    ) -> Vec<(u32, std::os::unix::io::RawFd, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+        let mut out = Vec::new();
+        if let Some(br) = self.pci.as_ref() {
+            for slot in br.slots.iter() {
+                out.extend(slot.dev_obj.completion_watch_fds());
+            }
+        }
+        out
+    }
+
+    /// Build the DMA view for PCI slot index `si` from the slot's IOMMU binding (if any).
+    /// The returned view borrows `mem`; callers use it within the same statement.
+    pub(crate) fn pci_slot_dma_view<'a>(
+        br: &pci::PciBridge,
+        si: usize,
+        mem: &'a GuestMemoryMmap,
+    ) -> crate::virtio_iommu::DmaView<'a> {
+        match br.slots.get(si).and_then(|s| s.dev_obj.iommu_binding()) {
+            Some((ep, st)) => crate::virtio_iommu::DmaView::Iommu(crate::virtio_iommu::IommuMem::new(
+                mem,
+                ep,
+                st.clone(),
+            )),
+            None => crate::virtio_iommu::DmaView::Plain(mem),
         }
     }
 
@@ -568,13 +653,12 @@ impl Devices {
         // when the guest is idle, so the reverse agent's replies reach it.
         if let Some(br) = self.pci.as_mut() {
             let mem = ctx.memory.clone();
-            for slot in br.slots.iter_mut() {
-                if slot.dev_obj.poll_net(&mem) {
-                    // frame queued; the PCI MSI/INTx path raises the IRQ via drain_pci_msi.
-                }
-                if slot.dev_obj.poll_hid(&mem) {
-                    // interrupt-IN TRB completed with a HID report; MSI raised via drain_pci_msi.
-                }
+            for si in 0..br.slots.len() {
+                let view = Self::pci_slot_dma_view(br, si, &mem);
+                let net = br.slots[si].dev_obj.poll_net_dma(&view);
+                let hid = br.slots[si].dev_obj.poll_hid_dma(&view);
+                let _ = (net, hid);
+                // frame queued / TRB completed: the PCI MSI/INTx path raises the IRQ via drain_pci_msi.
             }
         }
         // Drain VNC input events into the virtio-input devices and deliver them to the guest.

@@ -441,13 +441,16 @@ impl VirtioDevice for VirtioVsockCore {
     fn queues_mut(&mut self) -> &mut [Ring] {
         &mut self.queues
     }
-    fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool {
+    fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
         match qidx {
             1 => self.process_tx(mem),
             0 => self.pump_rx(mem),
             2 => self.pump_events(mem),
             _ => false,
         }
+    }
+    fn kind(&self) -> Option<&'static str> {
+        Some("virtio-vsock")
     }
     fn reset(&mut self) {
         for q in self.queues.iter_mut() {
@@ -457,7 +460,7 @@ impl VirtioDevice for VirtioVsockCore {
         self.rx_pending.clear();
         self.evt_pending.clear();
     }
-    fn poll(&mut self, mem: &GuestMemoryMmap) -> bool {
+    fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
         let a = self.pump_rx(mem);
         let b = self.pump_events(mem);
         a || b

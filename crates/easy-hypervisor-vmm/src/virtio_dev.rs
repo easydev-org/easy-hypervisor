@@ -35,6 +35,13 @@ pub trait MmioVirtio: Send {
     fn read(&self, off: u64, data: &mut [u8]);
     /// Service an MMIO write at `off`.
     fn write(&mut self, off: u64, data: &[u8], mem: &GuestMemoryMmap);
+    /// Service an MMIO write with a DMA view (the machine may pass an IOMMU-translating view for
+    /// managed endpoints). Default: identity view forwards to [`MmioVirtio::write`].
+    fn write_with(&mut self, off: u64, data: &[u8], mem: &crate::virtio_iommu::DmaView<'_>) {
+        if let crate::virtio_iommu::DmaView::Plain(m) = mem {
+            self.write(off, data, m);
+        }
+    }
 
     // ---- completion IRQ (default: none) --------------------------------------------------------
     /// This device's pending completion edge as `(assert, deassert)`, CLEARING the level so a
@@ -83,6 +90,10 @@ pub trait MmioVirtio: Send {
     /// An eventfd the run-loop reactor should watch for this device's async completions.
     fn wake_fd(&self) -> Option<RawFd> {
         None
+    }
+    /// Kick eventfds to register as KVM ioeventfds at QUEUE_NOTIFY: (queue index, raw fd).
+    fn kick_fds(&self) -> Vec<(u32, RawFd)> {
+        Vec::new()
     }
     /// `(completion_eventfd, o_direct_fd)` for a blk worker, if any.
     fn worker_fds(&self) -> Option<(RawFd, Option<RawFd>)> {

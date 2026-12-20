@@ -126,6 +126,48 @@ pub struct Ecam {
     pub ram_top: u64,
 }
 
+/// VIOT (Virtual I/O Translation Table) description: the virtio-iommu PCI function (segment 0,
+/// BDF) and the PCI endpoints it manages (each becomes a PCI range node whose endpoint_start is
+/// the BDF, so Linux's endpoint id equals the BDF we translate on).
+#[derive(Clone)]
+pub struct Viot {
+    pub iommu_bdf: u16,
+    pub endpoints: Vec<u16>,
+}
+
+/// Build the ACPI VIOT table (ACPI 6.4 §5.2.25 / qemu hw/acpi/viot.c):
+/// header(36) + node_count u16 + node_offset u16 (=48) + reserved[8];
+/// node 0: virtio-iommu PCI node (type 3, len 16): segment u16, bdf u16, reserved[8];
+/// then one PCI range node per endpoint (type 1, len 24): endpoint_start u32, segment_start u16,
+/// segment_end u16, bdf_start u16, bdf_end u16, output_node u16 (=48), reserved[6].
+pub fn build_viot(oem_id: &[u8; 6], v: &Viot) -> Vec<u8> {
+    let node_offset: u16 = 48;
+    let mut body = Vec::new();
+    body.extend_from_slice(&((1 + v.endpoints.len()) as u16).to_le_bytes()); // node_count
+    body.extend_from_slice(&node_offset.to_le_bytes());
+    body.extend_from_slice(&[0u8; 8]); // reserved
+    // node 0: virtio-iommu PCI
+    body.push(3); // ACPI_VIOT_NODE_VIRTIO_IOMMU_PCI
+    body.push(0);
+    body.extend_from_slice(&16u16.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes()); // segment
+    body.extend_from_slice(&v.iommu_bdf.to_le_bytes());
+    body.extend_from_slice(&[0u8; 8]);
+    for &bdf in &v.endpoints {
+        body.push(1); // ACPI_VIOT_NODE_PCI_RANGE
+        body.push(0);
+        body.extend_from_slice(&24u16.to_le_bytes());
+        body.extend_from_slice(&(bdf as u32).to_le_bytes()); // endpoint_start
+        body.extend_from_slice(&0u16.to_le_bytes()); // segment_start
+        body.extend_from_slice(&0u16.to_le_bytes()); // segment_end
+        body.extend_from_slice(&bdf.to_le_bytes()); // bdf_start
+        body.extend_from_slice(&bdf.to_le_bytes()); // bdf_end
+        body.extend_from_slice(&node_offset.to_le_bytes()); // output_node
+        body.extend_from_slice(&[0u8; 6]);
+    }
+    table(b"VIOT", oem_id, b"EASYEMVI", 0, &body)
+}
+
 pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {
     build_with_pci(ncpus, ioapic_gsi_base, mmio, None, None, &[], false, Default::default())
 }
@@ -145,6 +187,32 @@ pub fn build_with_pci(
     build_with_pci_at(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs, tpm, TABLES_ADDR, flags)
 }
 
+/// Like [`build_with_pci`] but also publishes a VIOT table describing a virtio-iommu.
+pub fn build_with_pci_viot(
+    ncpus: u8,
+    ioapic_gsi_base: u32,
+    mmio: &[MmioDev],
+    ecam: Option<Ecam>,
+    pm_tmr: Option<u16>,
+    pci_irqs: &[(u8, u8, u32)],
+    tpm: bool,
+    flags: easy_hypervisor_config::AcpiFlags,
+    viot: Option<Viot>,
+) -> BuiltAcpi {
+    build_with_pci_at_viot(
+        ncpus,
+        ioapic_gsi_base,
+        mmio,
+        ecam,
+        pm_tmr,
+        pci_irqs,
+        tpm,
+        TABLES_ADDR,
+        flags,
+        viot,
+    )
+}
+
 /// Like [`build_with_pci`] but lays the tables blob out at `tables_base` (all internal absolute
 /// pointers use that base, and the RSDP's XSDT pointer points there). Lets a legacy BIOS place the
 /// tables outside its own ROM image (0xE0000..0xFFFFF) so it does not clobber SeaBIOS code.
@@ -158,6 +226,33 @@ pub fn build_with_pci_at(
     tpm: bool,
     tables_base: u64,
     flags: easy_hypervisor_config::AcpiFlags,
+) -> BuiltAcpi {
+    build_with_pci_at_viot(
+        ncpus,
+        ioapic_gsi_base,
+        mmio,
+        ecam,
+        pm_tmr,
+        pci_irqs,
+        tpm,
+        tables_base,
+        flags,
+        None,
+    )
+}
+
+/// Full builder: [`build_with_pci_at`] plus an optional VIOT table.
+pub fn build_with_pci_at_viot(
+    ncpus: u8,
+    ioapic_gsi_base: u32,
+    mmio: &[MmioDev],
+    ecam: Option<Ecam>,
+    pm_tmr: Option<u16>,
+    pci_irqs: &[(u8, u8, u32)],
+    tpm: bool,
+    tables_base: u64,
+    flags: easy_hypervisor_config::AcpiFlags,
+    viot: Option<Viot>,
 ) -> BuiltAcpi {
     let oem_id = *b"EASYEM";
     let ncpus = ncpus.max(1);
@@ -405,6 +500,7 @@ pub fn build_with_pci_at(
     // HPET is additionally listed in the XSDT for the PC machine (pm_tmr set); reserve one more slot so
     // every table address below is laid out after the final XSDT length.
     let n_xsdt = n_xsdt + if pm_tmr.is_some() { 1 } else { 0 };
+    let n_xsdt = n_xsdt + if viot.is_some() { 1 } else { 0 };
     let xsdt_len = 36 + 8 * n_xsdt;
     // A legacy 32-bit RSDT with the same table list (4-byte pointers). Redox's ACPI parser reads only
     // the RSDT, so we publish one alongside the XSDT. Laid out right after the XSDT.
@@ -499,6 +595,8 @@ pub fn build_with_pci_at(
     };
     let hpet_addr = mcfg_addr + mcfg_tbl.as_ref().map_or(0, |m| m.len()) as u64;
     let waet_addr = hpet_addr + hpet_tbl.as_ref().map_or(0, |m| m.len()) as u64;
+    let viot_tbl: Option<Vec<u8>> = viot.as_ref().map(|v| build_viot(&oem_id, v));
+    let viot_addr = waet_addr + waet_tbl.as_ref().map_or(0, |m| m.len()) as u64;
 
     // ---- XSDT: 64-bit pointers to every table EXCEPT the DSDT (reached via the FADT pointer). ----
     let mut xsdt_body = Vec::new();
@@ -509,6 +607,9 @@ pub fn build_with_pci_at(
     }
     if hpet_tbl.is_some() {
         xsdt_body.extend_from_slice(&hpet_addr.to_le_bytes());
+    }
+    if viot_tbl.is_some() {
+        xsdt_body.extend_from_slice(&viot_addr.to_le_bytes());
     }
     let _ = waet_addr;
     let n_listed = xsdt_body.len() / 8;
@@ -524,6 +625,9 @@ pub fn build_with_pci_at(
     }
     if hpet_tbl.is_some() {
         rsdt_body.extend_from_slice(&(hpet_addr as u32).to_le_bytes());
+    }
+    if viot_tbl.is_some() {
+        rsdt_body.extend_from_slice(&(viot_addr as u32).to_le_bytes());
     }
     let rsdt_tbl = table(b"RSDT", &oem_id, b"EASYEMRS", 1, &rsdt_body);
 
@@ -542,6 +646,9 @@ pub fn build_with_pci_at(
     }
     if let Some(w) = waet_tbl {
         tables.extend_from_slice(&w);
+    }
+    if let Some(v) = viot_tbl {
+        tables.extend_from_slice(&v);
     }
 
     // GNU Mach/Hurd's userspace acpi translator (like qemu's Hurd) only parses the 32-bit RSDT and
@@ -620,10 +727,36 @@ pub fn build_loader(
     tpm: bool,
     flags: easy_hypervisor_config::AcpiFlags,
 ) -> LoaderAcpi {
+    build_loader_viot(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs, tpm, flags, None)
+}
+
+/// [`build_loader`] plus an optional VIOT table.
+pub fn build_loader_viot(
+    ncpus: u8,
+    ioapic_gsi_base: u32,
+    mmio: &[MmioDev],
+    ecam: Option<Ecam>,
+    pm_tmr: Option<u16>,
+    pci_irqs: &[(u8, u8, u32)],
+    tpm: bool,
+    flags: easy_hypervisor_config::AcpiFlags,
+    viot: Option<Viot>,
+) -> LoaderAcpi {
     // Reuse the existing builder but with *relative* internal pointers. We build the tables with
     // absolute addresses, then subtract TABLES_ADDR to turn every internal pointer into a relative
     // offset, then emit AddPointer commands so OVMF re-adds the allocated base.
-    let built = build_with_pci(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs, tpm, flags);
+    let built = build_with_pci_at_viot(
+        ncpus,
+        ioapic_gsi_base,
+        mmio,
+        ecam,
+        pm_tmr,
+        pci_irqs,
+        tpm,
+        TABLES_ADDR,
+        flags,
+        viot,
+    );
     let mut tables = built.tables;
     // Walk the XSDT: its entries (8-byte, at offset 36..) are absolute table addresses; convert to
     // offsets relative to the blob start (offset 0 = XSDT itself, which is TABLES_ADDR).

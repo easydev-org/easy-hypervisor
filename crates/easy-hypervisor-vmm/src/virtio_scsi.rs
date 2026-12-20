@@ -490,7 +490,7 @@ impl VirtioDevice for VirtioScsiCore {
     fn queues_mut(&mut self) -> &mut [Ring] {
         &mut self.queues
     }
-    fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool {
+    fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
         if qidx == 0 {
             self.process_control(mem)
         } else if qidx == 1 {
@@ -501,6 +501,9 @@ impl VirtioDevice for VirtioScsiCore {
         } else {
             false
         }
+    }
+    fn kind(&self) -> Option<&'static str> {
+        Some("virtio-scsi")
     }
     fn reset(&mut self) {
         for q in self.queues.iter_mut() {

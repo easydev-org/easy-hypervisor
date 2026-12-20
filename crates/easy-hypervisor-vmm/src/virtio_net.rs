@@ -72,7 +72,9 @@ pub(crate) const QUEUE_MAX: u32 = virtio_ring::QUEUE_MAX as u32;
 /// The 12-byte virtio-net header (struct virtio_net_hdr_v1, num_buffers omitted for non-MRG).
 const NET_HDR_LEN: usize = 12;
 /// Default MAC (locally administered), matching the shape qemu gives a microvm NIC.
-const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x56, 0x4d, 0x01];
+// QEMU's default NIC MAC (also used by e1000 and bound to net0 in the Solaris/illumos
+// FileOS NCP). Solaris nwamd only plumbs the interface whose MAC matches its NCP entry.
+const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 /// The virtual gateway (10.0.2.2) MAC — MUST differ from the NIC/guest MAC, else the guest drops
 /// ARP replies that appear to come from itself and never resolves the gateway (slirp uses a distinct
 /// gateway MAC too).
@@ -275,19 +277,23 @@ impl VirtioNetMmio {
 
     /// Control virtqueue (queue 2): apply VIRTIO_NET_CTRL_MAC_ADDR_SET (Solaris-family drivers set the
     /// unicast MAC here) and ACK every command (used_len=0). Present only when CTRL_VQ is offered.
-    pub(crate) fn process_ctrl<M: GuestMem>(&mut self, mem: &M) {
+    pub(crate) fn process_ctrl<M: GuestMem>(&mut self, mem: &M) -> bool {
         let ctrl_idx = (self.queue_pairs as usize) * 2;
         let mut ring = std::mem::take(&mut self.queues[ctrl_idx]);
         let mut new_mac = self.mac;
-        let _ = ring.drain(mem, |_head, chain| {
+        let drained = ring.drain(mem, |_head, chain| {
             // Gather the command bytes (class u8, command u8, then command-specific data).
             let mut buf = Vec::new();
             for d in chain.iter() {
+                if d.write_only() {
+                    continue;
+                }
                 let mut b = vec![0u8; d.len as usize];
                 if mem.read_bytes(d.addr, &mut b).is_ok() {
                     buf.extend_from_slice(&b);
                 }
             }
+            let mut ack: u8 = 0; // VIRTIO_NET_OK
             if buf.len() >= 2 {
                 let class = buf[0];
                 let cmd = buf[1];
@@ -304,19 +310,35 @@ impl VirtioNetMmio {
                     tracing::debug!(requested = req, active, "virtio-net MQ pairs set");
                 }
                 // VIRTIO_NET_CTRL_RX (0) etc.: nothing to do, just ACK below.
+            } else {
+                ack = 1; // VIRTIO_NET_ERR
             }
-            Some(0) // ack: used_len = 0
+            // Virtio-net control commands complete by writing the 1-byte ack status into the
+            // device-writable buffer (VIRTIO_NET_OK=0). Solaris vtionet pre-fills the byte with 1
+            // and treats a still-1 byte as a failed command; returning used_len=0 without writing
+            // made every CTRL_MAC/CTRL_RX fail and left net0 unplumbed.
+            let mut wrote_ack = false;
+            for d in chain.iter() {
+                if d.write_only() && d.len >= 1 {
+                    if mem.write_bytes(d.addr, &[ack]).is_ok() {
+                        wrote_ack = true;
+                    }
+                    break;
+                }
+            }
+            Some(if wrote_ack { 1 } else { 0 })
         });
         self.queues[ctrl_idx] = ring;
         self.mac = new_mac;
         self.raise_interrupt();
+        drained.any_used
     }
 
     /// Transmit queue: read frames the guest sent, queue them for loopback RX.
-    pub(crate) fn process_tx<M: GuestMem>(&mut self, pair: usize, mem: &M) {
+    pub(crate) fn process_tx<M: GuestMem>(&mut self, pair: usize, mem: &M) -> (bool, bool) {
         let tx_q = pair * 2 + 1;
         let mut ring = std::mem::take(&mut self.queues[tx_q]);
-        let _ = ring.drain(mem, |_head, chain| {
+        let drained = ring.drain(mem, |_head, chain| {
             // Skip the virtio-net header (first descriptor), gather the frame body.
             let mut frame = Vec::new();
             for (i, d) in chain.iter().enumerate() {
@@ -412,8 +434,9 @@ impl VirtioNetMmio {
         });
         self.queues[tx_q] = ring;
         // Try to deliver any queued RX frames now that we may have data (all pairs).
-        self.pump_all_rx(mem);
+        let rx_used = self.pump_all_rx(mem);
         self.raise_interrupt();
+        (drained.any_used, rx_used)
     }
 
     /// Produce a reply frame for a frame the guest transmitted, emulating qemu/slirp's minimal network
@@ -653,20 +676,22 @@ impl VirtioNetMmio {
 
     /// Deliver queued RX frames across all queue pairs, starting from the round-robin pair so
     /// multiple pairs share the load when the guest activates MQ.
-    pub(crate) fn pump_all_rx<M: GuestMem>(&mut self, mem: &M) {
+    pub(crate) fn pump_all_rx<M: GuestMem>(&mut self, mem: &M) -> bool {
         let n = self.queue_pairs as usize;
+        let mut any = false;
         for k in 0..n {
             if self.rx_pending.is_empty() {
                 break;
             }
             let pair = (self.rx_rr + k) % n;
-            self.process_rx(pair, mem);
+            any |= self.process_rx(pair, mem);
         }
         self.rx_rr = (self.rx_rr + 1) % n;
+        any
     }
 
     /// Receive queue: hand queued frames to the guest buffers.
-    pub(crate) fn process_rx<M: GuestMem>(&mut self, pair: usize, mem: &M) {
+    pub(crate) fn process_rx<M: GuestMem>(&mut self, pair: usize, mem: &M) -> bool {
         // Clamp the pair to the configured range (a guest may notify a higher queue index).
         let pair = pair.min(self.queue_pairs as usize - 1);
         let rx_q = pair * 2;
@@ -676,7 +701,7 @@ impl VirtioNetMmio {
         // every RX delivery a no-op there (ARP replies never reached the guest). Only skip when there is
         // genuinely nothing queued.
         if self.rx_pending.is_empty() {
-            return;
+            return false;
         }
         let mut ring = std::mem::take(&mut self.queues[rx_q]);
         // Serve AT MOST as many buffers as there are frames. Using the unbounded `drain` here consumed
@@ -686,7 +711,7 @@ impl VirtioNetMmio {
         let limit = self.rx_pending.len();
         let before = self.rx_pending.len();
         let mut delivered = 0u32;
-        let _ = ring.drain_limited(mem, limit, |_head, chain| {
+        let drained = ring.drain_limited(mem, limit, |_head, chain| {
             let Some(frame) = self.rx_pending.pop_front() else {
                 return None;
             };
@@ -732,6 +757,7 @@ impl VirtioNetMmio {
         self.queues[rx_q] = ring;
         tracing::debug!(pending_before=before, delivered, still_pending=self.rx_pending.len(), pair, "PROC_RX");
         self.raise_interrupt();
+        drained.any_used
     }
 
     /// Pull frames the tap reader thread has received into the guest RX queue and deliver them.

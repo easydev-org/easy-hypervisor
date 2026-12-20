@@ -1132,6 +1132,24 @@ impl VirtioConfig {
                 anyhow::bail!("[virtio.9p] needs `share = \"/host/dir\"`");
             }
         }
+        if self.iommu.enabled {
+            if !self.iommu.devices.is_empty() && !cfg.pci {
+                anyhow::bail!("[virtio.iommu] devices need the PCI bus (`pci = true`); VIOT only describes PCI endpoints");
+            }
+            let known = [
+                "virtio-blk", "virtio-net", "virtio-gpu", "virtio-rng", "virtio-serial",
+                "virtio-vsock", "virtio-9p", "virtio-scsi", "virtio-fs", "virtio-pmem", "virtio-mem",
+            ];
+            for d in &self.iommu.devices {
+                if !known.contains(&d.as_str()) {
+                    anyhow::bail!(
+                        "[virtio.iommu] devices: unknown device {d:?} (expected one of {known:?})"
+                    );
+                }
+            }
+        } else if !self.iommu.devices.is_empty() {
+            anyhow::bail!("[virtio.iommu] devices is set but enabled = false");
+        }
         if self.scsi.enabled && (self.scsi.queues == 0 || self.scsi.queues > 4) {
             anyhow::bail!("[virtio.scsi] queues must be 1..=4 (got {})", self.scsi.queues);
         }

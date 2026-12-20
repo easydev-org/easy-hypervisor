@@ -137,6 +137,54 @@ fn fuzz_virtio_pci_blk_common_cfg() {
 }
 
 #[test]
+fn fuzz_virtio_iommu_request_queue() {
+    use easy_hypervisor_vmm::virtio_core::{VirtioPci, VirtioDevice};
+    use easy_hypervisor_vmm::virtio_iommu::VirtioIommuCore;
+    let m = mem();
+    let mut rng = Rng(0xC0FF_EE00_1234_5678);
+    let st = std::sync::Arc::new(std::sync::Mutex::new(
+        easy_hypervisor_vmm::virtio_iommu::IommuState::new(vec![0x2000]),
+    ));
+    let mut core = VirtioIommuCore::with_state(st.clone());
+    // Program request + event queues.
+    for (i, q) in core.queues_mut().iter_mut().enumerate() {
+        q.set_num(16);
+        q.desc = 0x1000 + i as u64 * 0x1000;
+        q.avail = 0x4000 + i as u64 * 0x1000;
+        q.used = 0x6000 + i as u64 * 0x1000;
+        q.set_ready(true);
+    }
+    // Fill the avail rings with random descriptor chains (random heads, random request bytes).
+    for iter in 0..2000u16 {
+        let typ = (rng.below(8) + 1) as u8;
+        let len = rng.below(80) as usize;
+        let mut req = vec![0u8; len.max(8)];
+        for b in req.iter_mut() {
+            *b = rng.next() as u8;
+        }
+        req[0] = typ;
+        let buf = 0x8000 + (iter as u64 % 64) * 0x200;
+        let _ = m.write_slice(&req, GuestAddress(buf));
+        let mut de = [0u8; 16];
+        de[0..8].copy_from_slice(&buf.to_le_bytes());
+        de[8..12].copy_from_slice(&(req.len() as u32).to_le_bytes());
+        de[12..14].copy_from_slice(&2u16.to_le_bytes());
+        let dslot = 0x1000 + (iter as u64 % 16) * 16;
+        let _ = m.write_slice(&de, GuestAddress(dslot));
+        let aslot = 0x4000 + 4 + (iter as u64 % 16) * 2;
+        let _ = m.write_slice(&(iter % 16).to_le_bytes(), GuestAddress(aslot));
+        let _ = m.write_slice(&(iter + 1).to_le_bytes(), GuestAddress(0x4002));
+        // notify request queue; must never panic
+        let _ = core.notify(0, &m);
+    }
+    // Device reset clears state.
+    core.reset();
+    assert_eq!(core.translate(0x2000, 0x1000), Some(0x1000));
+    let _ = VirtioPci::new(VirtioIommuCore::new(), 21);
+    let _ = st;
+}
+
+#[test]
 fn fuzz_e1000_mmio() {
     let m = mem();
     let mut rng = Rng(0xA5A5_5A5A_F0F0_0F0F);

@@ -883,13 +883,17 @@ impl Devices {
                         }
                         br.write_config(bus, dev, func, reg, data.len(), u32::from_le_bytes(v));
                     }
+                    // A BAR base may just have been assigned: register any vhost-user kick fds
+                    // that are now reachable at their notify register.
+                    self.register_vhost_ioevents(ctx);
                     return ExitAction::Continue;
                 }
                 // = PCI MMIO BAR access (device registers) =============================
                 let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));
                 if let Some((si, bar, off)) = mmio_hit {
                     if let Some(pb) = self.pci.as_mut() {
-                        pb.slots[si].dev_obj.mmio_write(bar, off, data, &ctx.memory);
+                        let view = Self::pci_slot_dma_view(pb, si, &ctx.memory);
+                        pb.slots[si].dev_obj.mmio_write_dma(bar, off, data, &view);
                     }
                     if tracing::enabled!(tracing::Level::DEBUG) {
                         let did = self.pci.as_ref().and_then(|br| br.slots.get(si)).map(|s| s.dev_obj.device_id()).unwrap_or(0);
