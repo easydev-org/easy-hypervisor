@@ -99,6 +99,27 @@ pub static HOTPLUG_REQ: std::sync::Mutex<Option<String>> = std::sync::Mutex::new
 /// A single epoll thread waits on it (blocking, no polling sleep) and kicks the BSP out of KVM_RUN so
 /// the run loop drains the queues. This replaces the old `sleep(5ms)` watcher loops.
 pub static WAKE_FD: std::sync::OnceLock<std::os::unix::io::RawFd> = std::sync::OnceLock::new();
+/// The host-side wake eventfd AND the reactor thread that turns one write into a vCPU kick. This is
+/// the single wake primitive: producers call [`wake_bsp`] (or [`notify_wake`]); they never signal a
+/// thread directly, and there is no per-call SIGUSR1 on the hot path. KVM_RUN is interrupted by the
+/// reactor's kick (SIGUSR1, required because KVM_RUN is a blocking ioctl and has no fd to epoll on);
+/// the signal is an implementation detail of the reactor, not something device code knows about.
+pub(crate) static WAKE_KICK: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Install the reactor's kick action (called once from the run loop when it has a BSP thread id).
+pub fn install_wake_kick(f: Box<dyn Fn() + Send + Sync>) {
+    let _ = WAKE_KICK.set(f);
+}
+
+/// Wake the BSP vCPU: write the event-driven wake fd (the reactor turns it into a kick). Falls back
+/// to a direct signal only before the run loop has published its thread id.
+pub(crate) fn wake_bsp() {
+    if WAKE_FD.get().is_some() {
+        notify_wake();
+    } else {
+        kick_bsp();
+    }
+}
 
 // ---- accessors used elsewhere in the crate -------------------------------------------------
 
@@ -123,13 +144,6 @@ pub fn wake() {
 /// Ask the run loop to hot-add a disk at the spare slot (empty path = hot-remove).
 pub fn request_hotplug(path: &str) {
     *HOTPLUG_REQ.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
-}
-
-/// Wake the BSP vCPU out of KVM_RUN (so the run loop re-enters and drains device queues). Used by the
-/// tap reader thread and the input watcher. A no-op before the run loop has published its thread id.
-pub(crate) fn wake_bsp() {
-    // Route through the event-driven wake (tap reader uses this): the epoll thread kicks the BSP.
-    notify_wake();
 }
 
 // ---- signals -------------------------------------------------------------------------------

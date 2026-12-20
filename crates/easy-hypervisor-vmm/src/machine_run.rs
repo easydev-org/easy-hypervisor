@@ -1143,11 +1143,7 @@ impl MicroVm {
                                 } else {
                                     let _ = wafd.readable().await.map(|mut g| g.clear_ready());
                                 }
-                                let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
-                                if t != 0 {
-                                    // SAFETY: t is the BSP pthread_t; signal only.
-                                    unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
-                                }
+                                crate::control::kick_bsp();
                             }
                         });
                     })
@@ -1220,14 +1216,7 @@ impl MicroVm {
                             // guest's current LVT vector (BSP_TIMER_VEC). Without an iteration the loop
                             // is parked and we never learn the vector. This kick is the equivalent of
                             // qemu's host-loop wakeup; the real interrupt is the SIGNAL_MSI below.
-                            let bt = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
-                            // SAFETY: bt came from BSP_TID (a pthread_self); pthread_kill only signals it.
-                            if bt != 0 {
-                                // SAFETY: bt came from BSP_TID (a pthread_self); pthread_kill only signals it.
-                                unsafe {
-                                    libc::pthread_kill(bt as libc::pthread_t, libc::SIGUSR1);
-                                }
-                            }
+                            crate::control::kick_bsp();
                             // Default: KICK ONLY (wake the vCPU); the run loop's advance_pit then
                             // injects the real 8254 IRQ0 via IOAPIC0 GSI2. Injecting a synthetic guest
                             // LVT vector here is unsafe (it does not update LAPIC timer state). Opt
@@ -1303,11 +1292,7 @@ impl MicroVm {
                 if us > 0 {
                     std::thread::spawn(move || loop {
                         std::thread::sleep(std::time::Duration::from_micros(us));
-                        let t = crate::control::BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
-                        if t != 0 {
-                            // SAFETY: t is the BSP pthread_t; pthread_kill only signals it.
-                            unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
-                        }
+                        crate::control::kick_bsp();
                     });
                 }
             }
