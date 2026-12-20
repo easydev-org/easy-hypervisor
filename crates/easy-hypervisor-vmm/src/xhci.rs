@@ -72,7 +72,7 @@ const OP_BASE: u64 = CAPLENGTH_VALUE as u64;
 const MAX_PORTS_SLOTS: u8 = 8;
 
 fn max_ports() -> u8 {
-    if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_8PORTS") { 8 } else { 2 }
+    2
 }
 const MAX_SLOTS: u8 = 64; // qemu-xhci parity (macOS writes CONFIG MaxSlotsEn=0x40=64)
 // qemu-xhci reports MaxIntrs = 16 (traced: HCSPARAMS1 = 0x08001040 -> MaxPorts 8 | MaxIntrs 16 |

@@ -298,7 +298,7 @@ impl Devices {
                 }
                 Some(None) => { /* RTE not programmed yet; nothing to deliver */ }
                 None => {
-                    if gsi == 11 && !crate::envcfg::flag("EHYP_AHCI_EDGE_IRQ") {
+                    if gsi == 11 {
                         // Direct LEVEL line for AHCI INTx: the AHCI model reports a true level
                         // (asserted while PxIE & PxIS != 0, deasserted when PxIS is cleared), which
                         // level-triggered PIC/IOAPIC pins need (ReactOS 8259 slave ELCR=level).
@@ -329,7 +329,7 @@ impl Devices {
                 }
             }
         } else {
-            if gsi == 11 && !crate::envcfg::flag("EHYP_AHCI_EDGE_IRQ") {
+            if gsi == 11 {
                 let _ = ctx.vm.set_irq_line(gsi, false);
                 return;
             }
@@ -419,12 +419,7 @@ impl Devices {
         // HalpCalibrateStallExecution never saw its interrupt and spun at ~98% CPU while re-reading
         // the entire RTC block (~7400 register-0x71 reads/s against qemu's ~44/s).
         if self.cmos.advance_periodic(ns) {
-            // EHYP_NO_RTC_IRQ: keep latching PF (so a polling guest sees register C change) but do
-            // NOT deliver IRQ8. Isolation switch: it distinguishes "the guest needs the interrupt"
-            // from "delivering it lands in a guest region that is holding a spinlock".
-            if crate::envcfg::flag("EHYP_NO_RTC_IRQ") {
-                // fall through: PF stays latched, nothing is raised
-            } else if ctx.split_irqchip {
+            if ctx.split_irqchip {
                 // Userspace 8259: assert IRQ8 as a level, then let pending_vector() drain it below.
                 self.pit_pic.set_line(8, true);
             } else {

@@ -177,7 +177,7 @@ impl VirtioPciBlkLegacy {
         // length: for a qcow2 the file is the compressed container, and OVMF/the guest address the
         // virtual disk. The Disk trait hides which format backs it.
         let len = disk.len();
-        let legacy_mode = crate::envcfg::flag("EASY_HYPERVISOR_BLK_LEGACY");
+        let legacy_mode = false; // always transitional (qemu virtio-blk-pci); config selects the device
         Ok(VirtioPciBlkLegacy {
             disk,
             capacity_sectors: len / SECTOR,

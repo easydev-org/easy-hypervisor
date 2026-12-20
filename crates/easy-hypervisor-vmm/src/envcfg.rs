@@ -51,10 +51,6 @@ pub fn get(name: &str) -> Option<String> {
 
 // ---- named accessors for the switches read on hot paths or from several places ----------------
 
-/// Disable the modelled 8250 UART on the PIO bus (diagnostic).
-pub fn no_uart() -> bool {
-    flag("EASY_HYPERVISOR_NO_UART")
-}
 /// Force a flush on every serial byte (slow; diagnostic for console ordering).
 pub fn serial_flush() -> bool {
     flag("EASY_HYPERVISOR_SERIAL_FLUSH")
@@ -113,6 +109,62 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "direct env reads found (route them through envcfg):\n{}", offenders.join("\n"));
+    }
+
+    /// Regression guard: the removed device-behaviour A/B switches must not come back as env reads.
+    #[test]
+    fn removed_behaviour_switches_absent() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let removed = [
+            "EASY_HYPERVISOR_NET_LEGACY",
+            "EASY_HYPERVISOR_NET_NO_MSIX",
+            "EASY_HYPERVISOR_NET_NO_CTRL_VQ",
+            "EASY_HYPERVISOR_BLK_LEGACY",
+            "EASY_HYPERVISOR_XHCI_8PORTS",
+            "EASY_HYPERVISOR_NO_UART",
+            "EHYP_NO_COM2",
+            "EHYP_NO_RTC_IRQ",
+            "EHYP_AHCI_CAP",
+            "EHYP_AHCI_VS",
+            "EHYP_AHCI_PI",
+            "EHYP_AHCI_GHC_AE",
+            "EHYP_AHCI_OLD_CMD",
+            "EHYP_AHCI_EDGE_IRQ",
+            "EHYP_AHCI_TFD",
+            "EHYP_AHCI_SSTS0",
+        ];
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        walk(&p, out);
+                    } else if p.extension().and_then(|x| x.to_str()) == Some("rs")
+                        && p.file_name().and_then(|x| x.to_str()) != Some("envcfg.rs")
+                    {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&dir, &mut files);
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap_or_default();
+            // Strip comment lines: historical comments may mention a removed switch.
+            let code: String = text
+                .lines()
+                .map(|l| l.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for name in removed {
+                assert!(
+                    !code.contains(name),
+                    "{} still references removed switch {name}",
+                    f.display()
+                );
+            }
+        }
     }
 
     #[test]

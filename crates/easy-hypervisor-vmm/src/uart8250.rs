@@ -201,7 +201,7 @@ impl Uart8250 {
 pub fn port_offset(port: u16) -> Option<u8> {
     if (0x3F8..=0x3FF).contains(&port) {
         Some((port - 0x3F8) as u8)
-    } else if (0x2F8..=0x2FF).contains(&port) && !crate::envcfg::flag("EHYP_NO_COM2") {
+    } else if (0x2F8..=0x2FF).contains(&port) {
         Some((port - 0x2F8) as u8)
     } else {
         None

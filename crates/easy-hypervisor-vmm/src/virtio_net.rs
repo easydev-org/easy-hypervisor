@@ -234,7 +234,7 @@ impl VirtioNetMmio {
                 // indirect descriptors ("indirect descriptors are not available"), so a virtio-net
                 // without it fails vtionet_attach. Offer it so vtionet (and other strict drivers) bind.
                 let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28);
-                if !crate::envcfg::flag("EASY_HYPERVISOR_NET_NO_CTRL_VQ") {
+                if true {
                     // Solaris-family drivers (illumos vioif, Solaris vtionet) set the primary MAC via the
                     // control virtqueue (MAC_ADDR_SET) during bring-up; offer CTRL_VQ+CTRL_RX+CTRL_MAC_ADDR+
                     // MRG_RXBUF (bits 15,17,18,22,23), matching qemu's virtio-net-pci feature set.
@@ -271,7 +271,7 @@ impl VirtioNetMmio {
         // max_virtqueue_pairs: when CTRL_VQ is offered, Solaris-family vioif requires a valid,
         // non-zero pairs count (it MANDATES MQ with CTRL_VQ per virtio-net: "MQ requires CTRL_VQ") and
         // fails attach with "invalid max_virtqueue_pairs (0)" otherwise. We serve one pair.
-        if !crate::envcfg::flag("EASY_HYPERVISOR_NET_NO_CTRL_VQ") {
+        if true {
             c[8..10].copy_from_slice(&self.queue_pairs.to_le_bytes()); // max_virtqueue_pairs
         }
         out.extend_from_slice(&c);

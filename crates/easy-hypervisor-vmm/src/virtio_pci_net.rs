@@ -101,7 +101,7 @@ impl VirtioPciNet {
             msix_table: [MsixEntry::default(); MSIX_ENTRIES],
             queue_msix_vector: vec![0xffff; (pairs as usize) * 2 + 1],
             pending_msi: Vec::new(),
-            legacy_mode: crate::envcfg::flag("EASY_HYPERVISOR_NET_LEGACY"),
+            legacy_mode: false,
             legacy_irq: false,
             legacy_irq_asserted: false,
             legacy_isr: 0,
@@ -110,7 +110,7 @@ impl VirtioPciNet {
             legacy_guestfeat_write: 0,
             legacy_guest_features: 0,
             legacy_queue_select: 0,
-            no_msix: crate::envcfg::flag("EASY_HYPERVISOR_NET_NO_MSIX"),
+            no_msix: false,
             irq: crate::pci::IrqPolicy::default(),
         }
     }
@@ -151,7 +151,7 @@ impl VirtioPciNet {
             used: q.used,
         };
         let dfw = self.core.device_features();
-        let num_q: u16 = if !crate::envcfg::flag("EASY_HYPERVISOR_NET_NO_CTRL_VQ") { 3 } else { 2 };
+        let num_q: u16 = 3;
         pc::read_common(&st, dfw, num_q, snap, off, data);
     }
 

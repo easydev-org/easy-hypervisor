@@ -289,7 +289,7 @@ impl Devices {
                 // A THR write (offset 0, not DLAB) is forwarded to the sink; every other register
                 // (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back sees a
                 // consistent chip.
-                if let Some(off) = if env_flag("EASY_HYPERVISOR_NO_UART") { None } else { uart8250::port_offset(addr) } {
+                if let Some(off) = uart8250::port_offset(addr) {
                     // The 16550A register file must ALWAYS be updated, including when debug logging is
                     // on. This used to take a `tracing::enabled!(DEBUG)` shortcut that forwarded THR to
                     // the serial sink and dropped every other register write. That is not just a log
@@ -597,7 +597,7 @@ impl Devices {
                 // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER (the decompressor once polled
                 // 0x1021 two million times). COM1 is answered by the 16550A model; every other port
                 // returns 0xFF ("nothing there") - the honest value of an absent device - and we
-                if let Some(off) = if env_flag("EASY_HYPERVISOR_NO_UART") { None } else { uart8250::port_offset(addr) } {
+                if let Some(off) = uart8250::port_offset(addr) {
                     if tracing::enabled!(tracing::Level::DEBUG) {
                         // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
                         // IIR(2)=no-int; else 0.
