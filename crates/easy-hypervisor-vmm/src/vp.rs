@@ -122,8 +122,8 @@ where
                 // place we can observe where it is executing. Gated on EHYP_RIP_SAMPLE.
                 if crate::envcfg::flag("EHYP_RIP_SAMPLE") {
                     if let Some(d) = vcpu.debug_snapshot() {
-                        crate::control::SAMPLE_RIP.store(d.rip, std::sync::atomic::Ordering::Relaxed);
-                        crate::control::SAMPLE_CR3.store(d.cr3, std::sync::atomic::Ordering::Relaxed);
+                        crate::control::active().sample_rip.store(d.rip, std::sync::atomic::Ordering::Relaxed);
+                        crate::control::active().sample_cr3.store(d.cr3, std::sync::atomic::Ordering::Relaxed);
                         eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
                             d.rip, d.rsp, d.cr3, d.rflags);
                     }
@@ -200,8 +200,8 @@ where
                 // interrupted KVM_RUN; record the guest RIP/CR3 when the diagnostic is on.
                 if crate::envcfg::flag("EHYP_RIP_SAMPLE") {
                     if let Some(d) = vcpu.debug_snapshot() {
-                        crate::control::SAMPLE_RIP.store(d.rip, std::sync::atomic::Ordering::Relaxed);
-                        crate::control::SAMPLE_CR3.store(d.cr3, std::sync::atomic::Ordering::Relaxed);
+                        crate::control::active().sample_rip.store(d.rip, std::sync::atomic::Ordering::Relaxed);
+                        crate::control::active().sample_cr3.store(d.cr3, std::sync::atomic::Ordering::Relaxed);
                         eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
                             d.rip, d.rsp, d.cr3, d.rflags);
                     }

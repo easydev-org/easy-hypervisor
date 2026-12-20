@@ -95,9 +95,10 @@ fn write4(mem: &vm_memory::GuestMemoryMmap, addr: u64, b: [u8; 4]) -> Option<()>
 
 impl MicroVm {
     pub fn run(&mut self) -> Result<(), VmmError> {
-        SHUTDOWN.store(false, std::sync::atomic::Ordering::SeqCst);
-        VM_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
-        BSP_ENTERED_GUEST.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.ctl.shutdown.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.ctl.vm_stop.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.ctl.bsp_entered_guest.store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::control::register_active(&self.ctl);
         {
             use std::os::unix::io::AsRawFd;
         }
@@ -138,12 +139,13 @@ impl MicroVm {
         }
         if crate::envcfg::flag("EHYP_DUMP_RIP") {
             let mem = self.memory.clone();
+            let ctl_dbg = self.ctl.clone();
             std::thread::spawn(move || {
                 // Wait for the guest to reach its steady spin, then sample & dump code around RIP.
                 std::thread::sleep(std::time::Duration::from_secs(60));
                 for round in 0..20 {
-                    let rip = crate::control::SAMPLE_RIP.load(std::sync::atomic::Ordering::Relaxed);
-                    let cr3 = crate::control::SAMPLE_CR3.load(std::sync::atomic::Ordering::Relaxed);
+                    let rip = ctl_dbg.sample_rip.load(std::sync::atomic::Ordering::Relaxed);
+                    let cr3 = ctl_dbg.sample_cr3.load(std::sync::atomic::Ordering::Relaxed);
                     if rip != 0 {
                         if let Some(pa) = virt_to_phys(&mem, cr3, rip) {
                             let base = pa & !0x3f;
@@ -176,10 +178,11 @@ impl MicroVm {
         // we have can see it: virt_to_phys32 resolves a single address, it cannot enumerate the PD.
         if crate::envcfg::flag("EHYP_WALK_PD") {
             let mem = self.memory.clone();
+            let ctl_dbg = self.ctl.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(50));
                 for round in 0..3 {
-                    let cr3 = crate::control::SAMPLE_CR3.load(std::sync::atomic::Ordering::Relaxed);
+                    let cr3 = ctl_dbg.sample_cr3.load(std::sync::atomic::Ordering::Relaxed);
                     if cr3 == 0 {
                         eprintln!("WALK_PD round={} cr3=0 (paging off)", round);
                         std::thread::sleep(std::time::Duration::from_secs(3));
@@ -334,6 +337,7 @@ impl MicroVm {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0x100);
             let mem = self.memory.clone();
+            let ctl_dbg = self.ctl.clone();
             std::thread::spawn(move || {
                 for round in 0..6 {
                     std::thread::sleep(std::time::Duration::from_secs(12));
@@ -342,7 +346,7 @@ impl MicroVm {
                     let cr3 = crate::envcfg::get("EHYP_DUMP_CR3")
                         .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
                         .unwrap_or_else(|| {
-                            crate::control::SAMPLE_CR3.load(std::sync::atomic::Ordering::Relaxed)
+                            ctl_dbg.sample_cr3.load(std::sync::atomic::Ordering::Relaxed)
                         });
                     if cr3 == 0 {
                         eprintln!("DUMP_VA round={} cr3=0 (no paging?)", round);
@@ -504,7 +508,7 @@ impl MicroVm {
             // hosts of different vendors produce the same guest CPUID (see build_cpu_model).
             let v = cpumodel::build_cpu_model(
                 cpuid.as_slice(),
-                TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed),
+                self.ctl.tsc_deadline_ok.load(std::sync::atomic::Ordering::Relaxed),
                 0,
                 self.vcpus as u32,
                 tsc_khz.unwrap_or(0),
@@ -977,14 +981,15 @@ impl MicroVm {
         // change in the PIT state (the vCPU exit path notifies this thread via WAKE_FD when the guest
         // programs the PIT / enables IRQ0) instead of kicking the BSP every millisecond.
         if self.split_irqchip {
-            let _ = crate::control::init_pit_wake_fd();
+            let ctl_tick = self.ctl.clone();
+            let _ = ctl_tick.init_pit_wake_fd();
             let devs_tick = self.devices.clone();
             let ctx_tick = self.ctx.clone();
             std::thread::Builder::new()
                 .name("ehyp-pit-timer".into())
                 .spawn(move || loop {
-                    if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
-                        || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
+                    if ctl_tick.shutdown.load(std::sync::atomic::Ordering::SeqCst)
+                        || ctl_tick.vm_stop.load(std::sync::atomic::Ordering::SeqCst)
                     {
                         break;
                     }
@@ -1005,13 +1010,13 @@ impl MicroVm {
                                 d.pit_pic.ch0_programmed()
                             };
                             if fired {
-                                crate::control::wake_bsp();
+                                ctl_tick.wake_bsp();
                             }
                         }
                         _ => {
                             // Unprogrammed: block on the wake eventfd until the guest reprograms the
                             // PIT (device_io calls notify_wake() after a PIT write) or shutdown.
-                            crate::control::wait_pit_wake_or_timeout(std::time::Duration::from_millis(50));
+                            ctl_tick.wait_pit_wake_or_timeout(std::time::Duration::from_millis(50));
                         }
                     }
                 })
@@ -1146,7 +1151,7 @@ impl MicroVm {
             }
             // SAFETY: pthread_self() takes no arguments and cannot fail.
             let bsp_tid = unsafe { libc::pthread_self() } as u64;
-            BSP_TID.store(bsp_tid, std::sync::atomic::Ordering::Relaxed);
+            self.ctl.bsp_tid.store(bsp_tid, std::sync::atomic::Ordering::Relaxed);
             // NOTE: there is deliberately NO periodic heartbeat/kick of the BSP. Cloud Hypervisor and
             // qemu leave each vCPU blocked in vcpu.run() and wake it only on real events (an interrupt
             // becoming injectable, an exit/reset/debug eventfd, or a pause/kick). A blind periodic
@@ -1159,7 +1164,7 @@ impl MicroVm {
             // SAFETY: eventfd(2) with valid flags returns a new fd or -1.
             let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
             if efd >= 0 {
-                let _ = WAKE_FD.set(efd);
+                let _ = self.ctl.wake_fd.set(efd);
                 // Tokio reactor: one task awaits readiness on the wake eventfd AND the virtio-blk
                 // completion eventfd (registered with io_uring) via tokio::io::unix::AsyncFd, then
                 // kicks the BSP out of KVM_RUN. Replaces the hand-written epoll loop with tokio; the
@@ -1172,6 +1177,7 @@ impl MicroVm {
                     })
                 };
                 let wake_efd = efd;
+                let ctl_reactor = self.ctl.clone();
                 std::thread::Builder::new()
                     .name("easy-hypervisor-reactor".into())
                     .spawn(move || {
@@ -1209,7 +1215,7 @@ impl MicroVm {
                                 } else {
                                     let _ = wafd.readable().await.map(|mut g| g.clear_ready());
                                 }
-                                crate::control::kick_bsp();
+                                ctl_reactor.kick_bsp();
                             }
                         });
                     })
@@ -1229,20 +1235,21 @@ impl MicroVm {
         // it is driven by the guest-programmed PIT expiry below.
         if !self.split_irqchip && self.timer_tick_us > 0 {
             let us = self.timer_tick_us.min(100_000);
+            let ctl_kick = self.ctl.clone();
             std::thread::Builder::new()
                 .name("ehyp-timer-kick".into())
                 .spawn(move || loop {
-                    if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
-                        || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
+                    if ctl_kick.shutdown.load(std::sync::atomic::Ordering::SeqCst)
+                        || ctl_kick.vm_stop.load(std::sync::atomic::Ordering::SeqCst)
                     {
                         break;
                     }
                     std::thread::sleep(std::time::Duration::from_micros(us));
-                    crate::control::kick_bsp();
+                    ctl_kick.kick_bsp();
                 })
                 .ok();
         }
-        BSP_ENTERED_GUEST.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.ctl.bsp_entered_guest.store(true, std::sync::atomic::Ordering::SeqCst);
         // EXIT PROFILE is a debug-only per-second exit-reason histogram (RUST_LOG=debug).
         let profile = tracing::enabled!(tracing::Level::DEBUG);
         let mut cnt = [0u64; 8];
@@ -1262,11 +1269,12 @@ impl MicroVm {
         let flush_devices = self.devices.clone();
         let bsp_devices2 = self.devices.clone();
         let bsp_ctx2 = self.ctx.clone();
+        let bsp_ctl = self.ctl.clone();
         // Separate handles for on_interrupt (EINTR wake) so it can service devices/poll io_uring
         // without competing with the dispatch closure for ownership.
         let int_devices = self.devices.clone();
         let int_ctx = self.ctx.clone();
-        let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu);
+        let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu, self.ctl.clone());
         // Optional GDB stub (`debug-gdbstub`): EASY_HYPERVISOR_GDB=<addr> binds an RSP listener so
         // gdb/WinDbg can attach and read guest registers/memory. No-op when the feature is absent.
         #[cfg(feature = "debug-gdbstub")]
@@ -1294,9 +1302,10 @@ impl MicroVm {
         if let Some(v) = crate::envcfg::get("EHYP_KICK_US") {
             if let Ok(us) = v.parse::<u64>() {
                 if us > 0 {
+                    let ctl_dbg = self.ctl.clone();
                     std::thread::spawn(move || loop {
                         std::thread::sleep(std::time::Duration::from_micros(us));
-                        crate::control::kick_bsp();
+                        ctl_dbg.kick_bsp();
                     });
                 }
             }
@@ -1633,8 +1642,8 @@ impl MicroVm {
                             Some(s) => (s.cs.selector, s.cs.base),
                             None => (0, 0),
                         };
-                        crate::control::SAMPLE_RIP.store(r.rip, std::sync::atomic::Ordering::Relaxed);
-                        crate::control::SAMPLE_CR3.store(cr3, std::sync::atomic::Ordering::Relaxed);
+                        bsp_ctl.sample_rip.store(r.rip, std::sync::atomic::Ordering::Relaxed);
+                        bsp_ctl.sample_cr3.store(cr3, std::sync::atomic::Ordering::Relaxed);
                         // Resolve RIP to a physical address inline, trying 4-level x86_64 paging and then
                         // i386 two-level paging. Reported in the sample so a spin can be disassembled
                         // straight from the log, without a second reproduction run. With CR3=0 the CPU
@@ -1665,17 +1674,17 @@ impl MicroVm {
                     }
                 }
                 let _ = bsp_yield.take(); // cooperative yield (async loop already yields via yield_now)
-                if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
-                    || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
+                if bsp_ctl.shutdown.load(std::sync::atomic::Ordering::SeqCst)
+                    || bsp_ctl.vm_stop.load(std::sync::atomic::Ordering::SeqCst)
                 {
                     tracing::info!("stop requested; stopping VM cleanly");
                     return crate::vp::Dispatch::Stop;
                 }
                 #[cfg(feature = "debug-gdbstub")]
-                while PAUSED.load(std::sync::atomic::Ordering::SeqCst)
+                while bsp_ctl.paused.load(std::sync::atomic::Ordering::SeqCst)
                     || crate::gdbstub::GDB_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                    if bsp_ctl.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                         return crate::vp::Dispatch::Stop;
                     }
                     snapshot::service(v.vcpu_fd());
@@ -1685,8 +1694,8 @@ impl MicroVm {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 #[cfg(not(feature = "debug-gdbstub"))]
-                while PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
-                    if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                while bsp_ctl.paused.load(std::sync::atomic::Ordering::SeqCst) {
+                    if bsp_ctl.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                         return crate::vp::Dispatch::Stop;
                     }
                     snapshot::service(v.vcpu_fd());

@@ -72,11 +72,12 @@ impl MicroVm {
                 let smem_ap = self.memory.clone();
                 let devs_ap = self.devices.clone();
                 let ctx_ap = self.ctx.clone();
+                let ctl_ap = self.ctl.clone();
                 let ncpu = self.vcpus as u32;
                 std::thread::spawn(move || {
                     // SAFETY: pthread_self() takes no args.
                     let ap_tid = unsafe { libc::pthread_self() } as u64;
-                    AP_TIDS.lock().unwrap().push(ap_tid);
+                    ctl_ap.ap_tids.lock().unwrap().push(ap_tid);
                     // Wait until the BSP has entered the guest, so APs do not race the BSP's guest setup
                     // with repeated KVM_RUN attempts during early bring-up.
                     // Materialize the per-AP serial File from the dup'd fd inside the thread.
@@ -86,7 +87,7 @@ impl MicroVm {
                             Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) })
                         } else { None }
                     });
-                    while !BSP_ENTERED_GUEST.load(std::sync::atomic::Ordering::SeqCst) {
+                    while !ctl_ap.bsp_entered_guest.load(std::sync::atomic::Ordering::SeqCst) {
                         std::thread::sleep(std::time::Duration::from_micros(100));
                     }
                     // Patch the x2APIC topology leaf so THIS AP reports its own apic id (ap) and the total
@@ -227,7 +228,7 @@ impl MicroVm {
                     });
                     // Run the AP through the SAME generic loop as the BSP (vp::run_vp_with): the
                     // borrowed-exit form (no copy-back), so IO reads write straight into kvm_run.
-                    let mut ap_hv = crate::hv_kvm::KvmVcpu::from_ap_vcpu_fd(ap_vcpu);
+                    let mut ap_hv = crate::hv_kvm::KvmVcpu::from_ap_vcpu_fd(ap_vcpu, ctl_ap.clone());
                     let devs = devs_ap.clone();
                     let ctx = ctx_ap.clone();
                     let _ = crate::exec::block_on(crate::vp::run_vp_async_borrowed(

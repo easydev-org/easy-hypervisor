@@ -47,7 +47,8 @@ impl MicroVm {
             "KVM caps"
         );
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        setup_irqchip(&vm, config.vcpus.max(1) as u64, config)?;
+        let ctl = std::sync::Arc::new(control::VmContext::new());
+        setup_irqchip(&vm, config.vcpus.max(1) as u64, config, &ctl)?;
 
         // slot 0: RAM
         let region = kvm_bindings::kvm_userspace_memory_region {
@@ -1063,8 +1064,10 @@ impl MicroVm {
                 virtio_irq_base: VIRTIO_IRQ_BASE,
                 ecam_base: pc_ecam_addr,
                 serial_path_for_tick: config.serial_log.clone(),
+                ctl: ctl.clone(),
             },
             vp_yield: std::sync::Arc::new(cpuio::NeedsYield::new()),
+            ctl,
         })
     }
 
@@ -1095,7 +1098,8 @@ impl MicroVm {
             "KVM caps"
         );
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        setup_irqchip(&vm, config.vcpus.max(1) as u64, config)?;
+        let ctl = std::sync::Arc::new(control::VmContext::new());
+        setup_irqchip(&vm, config.vcpus.max(1) as u64, config, &ctl)?;
         let region = kvm_bindings::kvm_userspace_memory_region {
             slot: 0,
             guest_phys_addr: 0,
@@ -1479,8 +1483,10 @@ impl MicroVm {
                 virtio_irq_base: VIRTIO_IRQ_BASE,
                 ecam_base: PC_ECAM_ADDR,
                 serial_path_for_tick: config.serial_log.clone(),
+                ctl: ctl.clone(),
             },
             vp_yield: std::sync::Arc::new(cpuio::NeedsYield::new()),
+            ctl,
         })
     }
 

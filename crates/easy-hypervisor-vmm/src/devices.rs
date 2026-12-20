@@ -124,6 +124,8 @@ pub struct DevCtx {
     pub virtio_irq_base: u32,
     pub ecam_base: u64,
     pub serial_path_for_tick: Option<String>,
+    /// Per-VM control state (stop/pause/reset/wake/hotplug). Shared with the run loop and vCPUs.
+    pub ctl: std::sync::Arc<crate::control::VmContext>,
 }
 
 impl Devices {
@@ -493,7 +495,7 @@ impl Devices {
     pub(crate) fn drive_irq_lines(&mut self, ctx: &DevCtx) {
         // If the guest performed a system reset (0xCF9), reset the device model to power-on state
         // (virtio queues/ISR/MSI, PIT, IOAPIC, i8042) exactly once so the post-reboot boot is clean.
-        if crate::control::DEVICE_RESET_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if ctx.ctl.device_reset_pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.reset_devices();
         }
         // Pump typed serial input into the UART RX FIFO every loop (not only when the guest happens to
@@ -540,7 +542,7 @@ impl Devices {
             }
         }
         // Service a pending hotplug request (the daemon can't touch `&mut MicroVm`; the run loop can).
-        if let Some(path) = HOTPLUG_REQ.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(path) = ctx.ctl.hotplug_req.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let wd = ctx
                 .serial_path_for_tick
                 .clone()

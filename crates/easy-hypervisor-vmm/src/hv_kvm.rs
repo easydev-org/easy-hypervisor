@@ -140,7 +140,8 @@ impl Vm for KvmVm {
             .map(|vcpu| KvmVcpu {
                 vcpu,
                 is_bsp: id == 0,
-                reset_gen_seen: crate::control::RESET_GEN.load(std::sync::atomic::Ordering::SeqCst),
+                reset_gen_seen: crate::control::active().reset_gen.load(std::sync::atomic::Ordering::SeqCst),
+                ctl: crate::control::active(),
             })
             .map_err(|e| HvError::Backend(format!("KVM_CREATE_VCPU: {e}")))
     }
@@ -155,16 +156,20 @@ pub struct KvmVcpu {
     is_bsp: bool,
     /// Last RESET_GEN this vCPU has acted on (AP warm-reset bookkeeping).
     reset_gen_seen: u64,
+    /// Per-VM control context (reset generation / device-reset flag).
+    ctl: std::sync::Arc<crate::control::VmContext>,
 }
 
 impl KvmVcpu {
     /// Wrap an existing KVM vCPU fd (used to run an already-configured AP through the generic loop).
-    pub fn from_vcpu_fd(vcpu: VcpuFd) -> Self {
-        KvmVcpu { vcpu, is_bsp: true, reset_gen_seen: crate::control::RESET_GEN.load(std::sync::atomic::Ordering::SeqCst) }
+    pub fn from_vcpu_fd(vcpu: VcpuFd, ctl: std::sync::Arc<crate::control::VmContext>) -> Self {
+        let reset_gen_seen = ctl.reset_gen.load(std::sync::atomic::Ordering::SeqCst);
+        KvmVcpu { vcpu, is_bsp: true, reset_gen_seen, ctl }
     }
     /// Wrap an AP vCPU fd (not the BSP: never jumps to the reset vector; parks on warm reset).
-    pub fn from_ap_vcpu_fd(vcpu: VcpuFd) -> Self {
-        KvmVcpu { vcpu, is_bsp: false, reset_gen_seen: crate::control::RESET_GEN.load(std::sync::atomic::Ordering::SeqCst) }
+    pub fn from_ap_vcpu_fd(vcpu: VcpuFd, ctl: std::sync::Arc<crate::control::VmContext>) -> Self {
+        let reset_gen_seen = ctl.reset_gen.load(std::sync::atomic::Ordering::SeqCst);
+        KvmVcpu { vcpu, is_bsp: false, reset_gen_seen, ctl }
     }
     /// Borrow the underlying KVM vCPU fd.
     pub fn vcpu_fd(&self) -> &VcpuFd {
@@ -226,7 +231,7 @@ impl KvmVcpu {
     /// so we hold `&mut self.vcpu` with no borrow conflict.
     fn maybe_warm_reset(&mut self) {
         if self.is_bsp {
-            if !crate::control::take_reset() {
+            if !self.ctl.take_reset() {
                 return;
             }
             match self.reset_to_vector() {
@@ -234,16 +239,16 @@ impl KvmVcpu {
                 Err(e) => tracing::warn!(err = %e, "warm reset failed"),
             }
             // Signal the BSP loop that a guest reset occurred, so it resets the device model too.
-            crate::control::DEVICE_RESET_PENDING
+            self.ctl.device_reset_pending
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            self.reset_gen_seen = crate::control::RESET_GEN.load(std::sync::atomic::Ordering::SeqCst);
+            self.reset_gen_seen = self.ctl.reset_gen.load(std::sync::atomic::Ordering::SeqCst);
             return;
         }
         // AP: on a new warm-reset generation, drop out of the old kernel and enter the KVM
         // "uninitialized" MP state. KVM_RUN then blocks until the BSP's INIT/SIPI brings this AP
         // back up; without this the AP kept executing the pre-reset kernel concurrently with the
         // re-booted firmware (the AMD CI failure: stale kernel activity interleaved with OVMF).
-        let gen = crate::control::RESET_GEN.load(std::sync::atomic::Ordering::SeqCst);
+        let gen = self.ctl.reset_gen.load(std::sync::atomic::Ordering::SeqCst);
         if gen != self.reset_gen_seen {
             self.reset_gen_seen = gen;
             // Also reset architectural state so nothing stale leaks into the new boot before the

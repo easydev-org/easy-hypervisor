@@ -136,7 +136,7 @@ impl Devices {
                 if addr == 0xCF9 {
                     let v = data.first().copied().unwrap_or(0);
                     if v & 0x02 != 0 {
-                        crate::control::request_reset();
+                        ctx.ctl.request_reset();
                         tracing::info!(val = v, "guest requested system reset via 0xCF9");
                     }
                     return ExitAction::Continue;
@@ -177,7 +177,7 @@ impl Devices {
                         // Split mode: the PIT timer thread sleeps until channel 0 is programmed;
                         // wake it so it re-reads next_tick_ns() instead of waiting for its poll window.
                         if ctx.split_irqchip && self.pit_pic.ch0_programmed() {
-                            crate::control::notify_pit_wake();
+                            ctx.ctl.notify_pit_wake();
                         }
                         return ExitAction::Continue;
                     }
@@ -664,7 +664,7 @@ impl Devices {
                     // can drive `kdb:>`. Gating on PS2_INJECT_ARMED matters: a fixed budget is spent
                     // by boot-time polls before any prompt exists.
                     if crate::envcfg::flag("EHYP_TRACE_I8042")
-                        && crate::control::PS2_INJECT_ARMED.load(std::sync::atomic::Ordering::Relaxed)
+                        && ctx.ctl.ps2_inject_armed.load(std::sync::atomic::Ordering::Relaxed)
                     {
                         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -681,7 +681,7 @@ impl Devices {
                     }
                 } else if addr == i8042::DATA {
                     if crate::envcfg::flag("EHYP_TRACE_I8042")
-                        && crate::control::PS2_INJECT_ARMED.load(std::sync::atomic::Ordering::Relaxed)
+                        && ctx.ctl.ps2_inject_armed.load(std::sync::atomic::Ordering::Relaxed)
                     {
                         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -960,8 +960,8 @@ impl Devices {
                 // this is the closest state to the fault that is reachable from here (the device
                 // dispatch has no vCPU handle, and KVM has already reset RIP by the time this
                 // exit is delivered).
-                let rip = crate::control::SAMPLE_RIP.load(std::sync::atomic::Ordering::Relaxed);
-                let cr3 = crate::control::SAMPLE_CR3.load(std::sync::atomic::Ordering::Relaxed);
+                let rip = ctx.ctl.sample_rip.load(std::sync::atomic::Ordering::Relaxed);
+                let cr3 = ctx.ctl.sample_cr3.load(std::sync::atomic::Ordering::Relaxed);
                 tracing::warn!(last_sample_rip = format!("{:#x}", rip), last_sample_cr3 = format!("{:#x}", cr3), "guest shutdown (triple fault)");
                 return ExitAction::Stop;
             }

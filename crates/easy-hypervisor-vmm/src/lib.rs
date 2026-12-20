@@ -107,9 +107,12 @@ pub mod mmio_map;
 pub mod mmio_device;
 pub mod pio_map;
 // Re-export the control plane so existing `crate::request_stop`, `crate::SHUTDOWN`, ... keep working.
-pub use control::{kick_bsp, request_stop, request_vm_stop, pause_vm, resume_vm, is_paused, is_shutdown, install_signal_handlers, notify_wake, wake, request_hotplug};
-pub use control::{SHUTDOWN, VM_STOP, PAUSED, HOTPLUG_REQ, WAKE_FD};
-pub(crate) use control::{BSP_TID, BSP_TIMER_VEC, BSP_ENTERED_GUEST, AP_TIDS, TSC_DEADLINE_OK, wake_bsp, sigusr1_noop};
+pub use control::{
+    kick_bsp, notify_wake, pause_vm, request_hotplug, request_stop, request_vm_stop, resume_vm,
+    wake, VmContext,
+};
+pub use control::{install_signal_handlers, is_paused, is_shutdown};
+pub(crate) use control::sigusr1_noop;
 pub mod device_io;
 pub mod device_plan;
 pub mod device_support;
@@ -400,6 +403,8 @@ pub struct MicroVm {
     /// Cooperative yield request for the per-VP loop (OpenVMM's `NeedsYield`). Pause/snapshot/stop and
     /// future device notifications request a yield here; the loop honours it at the top of each iteration.
     pub(crate) vp_yield: std::sync::Arc<cpuio::NeedsYield>,
+    /// Per-VM control context (stop/pause/reset/wake/hotplug), shared with DevCtx and vCPUs.
+    pub(crate) ctl: std::sync::Arc<control::VmContext>,
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> crate::hv_regs::Segment {
@@ -489,6 +494,7 @@ fn setup_irqchip(
     vm: &kvm_ioctls::VmFd,
     max_vcpu_id: u64,
     cfg: &MachineConfig,
+    ctl: &control::VmContext,
 ) -> Result<(), VmmError> {
     let use_split = cfg.irqchip == easy_hypervisor_config::Irqchip::Split;
     // in-kernel irqchip + IOAPIC + PIT. THE PIT IS NOT OPTIONAL: MEASURED, without it the kernel
@@ -553,7 +559,7 @@ fn setup_irqchip(
         // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
         if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0 {
             tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
-            TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
+            ctl.tsc_deadline_ok.store(true, std::sync::atomic::Ordering::Relaxed);
         } else {
             tracing::warn!("KVM_CAP_TSC_DEADLINE_TIMER NOT available");
         }

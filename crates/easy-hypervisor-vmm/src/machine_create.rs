@@ -27,7 +27,8 @@ impl MicroVm {
             "KVM caps"
         );
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        setup_irqchip(&vm, config.vcpus.max(1) as u64, config)?;
+        let ctl = std::sync::Arc::new(control::VmContext::new());
+        setup_irqchip(&vm, config.vcpus.max(1) as u64, config, &ctl)?;
         let region = kvm_bindings::kvm_userspace_memory_region {
             slot: 0,
             guest_phys_addr: 0,
@@ -101,7 +102,7 @@ impl MicroVm {
         // = VIRTIO-MMIO DEVICES + TPM (one named step; see build_virtio_devices) =============
         #[allow(unused_variables)]
         let VdevBundle { #[cfg(feature = "dev-virtio-blk")] blk, #[cfg(feature = "dev-virtio-net")] net, #[cfg(feature = "dev-virtio-gpu")] gpu_dev, #[cfg(feature = "dev-virtio-input")] input_kbd, #[cfg(feature = "dev-virtio-input")] input_tab, #[cfg(feature = "dev-virtio-balloon")] balloon, #[cfg(feature = "dev-tpm")] tpm, mmio_devs, pci_bridge } =
-            build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, wake_bsp)?;
+            build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, { let ctl_wake = ctl.clone(); move || ctl_wake.wake_bsp() })?;
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if config.acpi.tables {
             let ecam = if pci_bridge.is_some() {
@@ -439,8 +440,10 @@ impl MicroVm {
                 virtio_irq_base: virtio_irq_base,
                 ecam_base: PCI_ECAM_ADDR,
                 serial_path_for_tick: config.serial_log.clone(),
+                ctl: ctl.clone(),
             },
             vp_yield: std::sync::Arc::new(cpuio::NeedsYield::new()),
+            ctl,
         })
     }
 
