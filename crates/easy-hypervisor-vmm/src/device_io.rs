@@ -174,6 +174,11 @@ impl Devices {
                     }
                     Some(crate::pio_map::PioDev::PitPic) => {
                         self.pit_pic.write(addr, data.first().copied().unwrap_or(0));
+                        // Split mode: the PIT timer thread sleeps until channel 0 is programmed;
+                        // wake it so it re-reads next_tick_ns() instead of waiting for its poll window.
+                        if ctx.split_irqchip && self.pit_pic.ch0_programmed() {
+                            crate::control::notify_wake();
+                        }
                         return ExitAction::Continue;
                     }
                     Some(crate::pio_map::PioDev::Cmos) => {

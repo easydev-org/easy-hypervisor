@@ -136,6 +136,25 @@ pub fn notify_wake() {
     }
 }
 
+/// Block until the wake eventfd becomes readable, a short timeout elapses, or shutdown is requested.
+/// Used by the PIT timer thread while channel 0 is unprogrammed so it does not poll or kick the
+/// vCPU: a guest PIT write calls `notify_wake()`, which wakes this wait immediately.
+pub(crate) fn wait_wake_or_timeout(timeout: std::time::Duration) {
+    let Some(&fd) = WAKE_FD.get() else {
+        std::thread::sleep(timeout);
+        return;
+    };
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: pfd is a valid pollfd for the lifetime of the call; poll(2) only reads/writes it.
+    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        let mut buf = [0u8; 8];
+        // SAFETY: read from our own eventfd into a local 8-byte buffer (drains the counter).
+        unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, 8) };
+    }
+}
+
 /// Dispatch to notify_wake (used by the input queue from VNC etc.).
 pub fn wake() {
     notify_wake();

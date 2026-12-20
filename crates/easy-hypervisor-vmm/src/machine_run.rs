@@ -966,31 +966,55 @@ impl MicroVm {
                 }
             }
         }
-        // = HOST PIT TICK THREAD (split-irqchip only) ==================================
+        // = HOST PIT TICK THREAD (split-irqchip only, program-driven) ====================
         // Under split there is no in-kernel PIT, so our userspace i8254 must be advanced from THIS
-        // thread on wall-clock time. The run loop also advances it on every vCPU exit, but a guest
-        // that fully idles (HLT) waiting for IRQ0 produces no exits, so without an independent ticker
-        // the PIT never fires and the halted vCPU sleeps forever. Linux avoids this via the in-kernel
-        // LAPIC TSC-deadline timer; FreeBSD picks the i8254 (attimer0, quality 100) and stalls at the
-        // init/rc handoff without this thread. It only touches Devices under the shared mutex, so it
-        // is safe alongside the run loop and AP threads.
+        // thread on wall-clock time: the run loop also advances it on every vCPU exit, but a guest
+        // that fully idles (HLT) waiting for IRQ0 produces no exits. It only touches Devices under
+        // the shared mutex, so it is safe alongside the run loop and AP threads.
+        // qemu's model is a timerfd armed for the next PIT expiry (hw/timer/i8254.c): we sleep until
+        // the guest-programmed count elapses instead of polling at a fixed 1 kHz. When channel 0 is
+        // NOT programmed (pre-IDT guest, firmware idle), there is nothing to advance: wait for a
+        // change in the PIT state (the vCPU exit path notifies this thread via WAKE_FD when the guest
+        // programs the PIT / enables IRQ0) instead of kicking the BSP every millisecond.
         if self.split_irqchip {
             let devs_tick = self.devices.clone();
             let ctx_tick = self.ctx.clone();
-            std::thread::spawn(move || loop {
-                if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
-                    || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    break;
-                }
-                {
-                    let mut d = devs_tick.lock().unwrap_or_else(|e| e.into_inner());
-                    d.advance_pit(&ctx_tick);
-                }
-                // ~1 ms cadence: the PIT itself decides when a programmed count elapses; sampling at
-                // 1 kHz keeps IRQ0 edge timing accurate to within a tick without busy-spinning.
-                std::thread::sleep(std::time::Duration::from_micros(800));
-            });
+            std::thread::Builder::new()
+                .name("ehyp-pit-timer".into())
+                .spawn(move || loop {
+                    if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
+                        || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    // Ask the PIT when the next expiry is (ns). None = channel 0 unprogrammed.
+                    let (wait_us, armed) = {
+                        let d = devs_tick.lock().unwrap_or_else(|e| e.into_inner());
+                        let armed = d.pit_pic.ch0_programmed();
+                        let wait = d.pit_pic.next_tick_ns().map(|ns| (ns / 1000).max(50));
+                        (wait, armed)
+                    };
+                    match (armed, wait_us) {
+                        (true, Some(us)) => {
+                            // Sleep exactly until the next expiry, then advance + wake the vCPU.
+                            std::thread::sleep(std::time::Duration::from_micros(us.min(100_000)));
+                            let fired = {
+                                let mut d = devs_tick.lock().unwrap_or_else(|e| e.into_inner());
+                                d.advance_pit(&ctx_tick);
+                                d.pit_pic.ch0_programmed()
+                            };
+                            if fired {
+                                crate::control::wake_bsp();
+                            }
+                        }
+                        _ => {
+                            // Unprogrammed: block on the wake eventfd until the guest reprograms the
+                            // PIT (device_io calls notify_wake() after a PIT write) or shutdown.
+                            crate::control::wait_wake_or_timeout(std::time::Duration::from_millis(50));
+                        }
+                    }
+                })
+                .ok();
         }
         // virtio-blk runs on a dedicated I/O thread by default (the same model qemu/Firecracker/CH use:
         // one thread waits for completions, reaps them, and injects the IRQ via KVM_IRQFD — no reactor
@@ -1193,91 +1217,6 @@ impl MicroVm {
             // we also expose the queue itself). No polling thread — the epoll thread above handles wake.
             let _ = &self.devices;
         }
-        }
-        // = HOST TIMER THREAD (qemu/CH-parity): a dedicated thread delivers the guest's LAPIC-timer
-        // interrupt to an idle (HLT) vCPU. WHY A THREAD: when the guest goes tickless the vCPU parks
-        // inside KVM_RUN (kvm_vcpu_block) and the run loop does NOT iterate, so injecting from the loop
-        // never happens. qemu/CH deliver timer IRQs from their host event-loop thread instead. We dup
-        // the VM fd and, ~1kHz, KVM_SIGNAL_MSI the guest's own LVT-timer vector (read from LAPIC 0x320
-        // by the run loop into BSP_TIMER_VEC) to the BSP LAPIC — KVM posts it to the IRR and kicks the
-        // vCPU awake. This is the split-mode timer source; harmless in full mode (the in-kernel PIT
-        // also ticks; the guest ignores the extra vector since it re-arms its own timer).
-        {
-            use std::os::unix::io::AsRawFd;
-            let split_mode = self.split_irqchip;
-            let vm_fd = self.vm.as_raw_fd();
-            // SAFETY: dup of a valid fd; the copy is independently owned by the timer thread.
-            let dup_fd = unsafe { libc::dup(vm_fd) };
-            if dup_fd >= 0 {
-                // EASY_HYPERVISOR_TIMER_TICK (microseconds): how often the host thread wakes a PARKED vCPU so
-                // the run loop iterates and advances the userspace 8254 PIT (advance_pit -> IRQ0/GSI2).
-                // WHY THIS MATTERS FOR OVMF: OVMF's DXE timer events (used by the boot manager's
-                // WaitForEvent / systemd-boot's auto-select) advance on the 8254 IRQ0. Our PIT is a
-                // USERSPACE model advanced in the run loop; when the guest HLTs waiting for that very
-                // timer, the loop never iterates and the PIT never ticks -> the timer event never fires
-                // -> the boot manager hangs (0 disk reads, vCPU parked). Default to a 1 kHz KICK (wake
-                // only; the loop injects the real GSI2) in split mode so a parked firmware vCPU is driven.
-                let mut us: u64 = self.timer_tick_us;
-                if us == 0 && split_mode {
-                    us = 1000; // 1 kHz default kick in split mode (userspace PIT needs host-time advance)
-                }
-                let devs_pit = self.devices.clone();
-                if us > 0 {
-                    std::thread::spawn(move || {
-                        const KVM_SIGNAL_MSI: libc::c_ulong = 0x4020_aea5; // _IOW(0xAE, 0xa5, struct kvm_msi[32])
-                        loop {
-                            // In split-irqchip mode sleep until the guest-programmed PIT next fires
-                            // (qemu's i8254 timerfd model) and skip the kick while channel 0 is
-                            // unprogrammed: waking an idle/pre-IDT guest every 1 ms (SIGUSR1 ->
-                            // KVM_RUN EINTR -> full device/IRQ pass) starved the FreeBSD PVH entry at
-                            // 0x93b013 (MEASURED: booted only at >=20 ms fixed period). In
-                            // kernel-irqchip mode the in-kernel PIT/PIC own the timer and the
-                            // userspace pit_pic never sees the programming, so keep the plain periodic
-                            // kick (Hurd's GNU Mach timer calibration needs it).
-                            if split_mode {
-                                let wait_us = {
-                                    let d = devs_pit.lock().unwrap_or_else(|e| e.into_inner());
-                                    match d.pit_pic.next_tick_ns() {
-                                        Some(ns) => (ns / 1000).max(100),
-                                        None => 10_000, // unprogrammed: poll cheaply, do not kick
-                                    }
-                                };
-                                std::thread::sleep(std::time::Duration::from_micros(wait_us.min(100_000).max(100)));
-                                let pit_armed = {
-                                    let d = devs_pit.lock().unwrap_or_else(|e| e.into_inner());
-                                    d.pit_pic.ch0_programmed()
-                                };
-                                if !pit_armed {
-                                    continue;
-                                }
-                            } else {
-                                std::thread::sleep(std::time::Duration::from_micros(us));
-                            }
-                            // Kick the BSP out of KVM_RUN so the run loop iterates and PUBLISHES the
-                            // guest's current LVT vector (BSP_TIMER_VEC). Without an iteration the loop
-                            // is parked and we never learn the vector. This kick is the equivalent of
-                            // qemu's host-loop wakeup; the real interrupt is the SIGNAL_MSI below.
-                            crate::control::kick_bsp();
-                            // Default: KICK ONLY (wake the vCPU); the run loop's advance_pit then
-                            // injects the real 8254 IRQ0 via IOAPIC0 GSI2. Injecting a synthetic guest
-                            // LVT vector here is unsafe (it does not update LAPIC timer state). Opt
-                            // INTO the synthetic injection only with EASY_HYPERVISOR_TICK_MSI.
-                            if !crate::envcfg::flag("EASY_HYPERVISOR_TICK_MSI") {
-                                continue;
-                            }
-                            // Hand the tick to the run loop, which owns a fresh LAPIC state and can
-                            // raise the IRR bit of the guest's own LVT vector. See control.rs.
-                            // Hand the tick to the run loop, which owns a fresh LAPIC state and raises
-                            // the IRR bit of the guest's own LVT vector. KVM_SIGNAL_MSI does NOT deliver
-                            // this synthetic vector on the in-kernel-irqchip path (MEASURED rc=1), so
-                            // the IRR route below is the one that works. See control.rs.
-                            crate::control::TIMER_IRQ_PENDING
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                            let _ = dup_fd;
-                        }
-                    });
-                }
-            }
         }
         BSP_ENTERED_GUEST.store(true, std::sync::atomic::Ordering::SeqCst);
         // EXIT PROFILE is a debug-only per-second exit-reason histogram (RUST_LOG=debug).
@@ -1740,79 +1679,6 @@ impl MicroVm {
                 // Deliver a host-scheduled LVT-timer interrupt by raising its IRR bit. The guest is
                 // parked in `sti; hlt` (AROS reaches exactly that) and only an IRR-visible interrupt
                 // wakes it; KVM_SIGNAL_MSI does not deliver this synthetic vector (MEASURED rc=1).
-                if crate::control::TIMER_IRQ_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                    let vec = crate::control::BSP_TIMER_VEC.load(std::sync::atomic::Ordering::Relaxed);
-                    // EHYP_TRACE_LAPIC: report the published vector and the guest's live LVT timer
-                    // entry at every tick. This exists because "we inject the LAPIC timer" can look
-                    // fully wired while delivering nothing: if the guest has its LVT masked with
-                    // vector 0, there is no target and the whole path is a no-op. MEASURED on
-                    // ReactOS: lvt_timer=0x00010000 (masked, vec 0) for the entire run - and qemu's
-                    // `info lapic` on the same image at 75 s (fully booted, 402,753 px) reports
-                    // LVTT 0x00010000 masked and Timer count 0 as well. So a masked LVT is that
-                    // guest's NORMAL state, not a defect, and a missing timer interrupt is not a
-                    // usable explanation for its stall.
-                    if crate::envcfg::flag("EHYP_TRACE_LAPIC") {
-                        let lvt = v
-                            .vcpu_fd()
-                            .get_lapic()
-                            .ok()
-                            .map(|l| {
-                                u32::from_le_bytes([
-                                    l.regs[0x320] as u8,
-                                    l.regs[0x321] as u8,
-                                    l.regs[0x322] as u8,
-                                    l.regs[0x323] as u8,
-                                ])
-                            })
-                            .unwrap_or(0);
-                        eprintln!("LAPIC_TICK pending vec={:#04x} lvt_timer={:#010x}", vec, lvt);
-                    }
-                    if vec >= 0x20 {
-                        if let Ok(mut l) = v.vcpu_fd().get_lapic() {
-                            // APIC register layout (arch/x86/kvm/lapic.c): IRR is 0x200..0x20F,
-                            // one bit per vector, little-endian byte order.
-                            let idx = 0x200 + (vec as usize) / 8;
-                            if idx < l.regs.len() {
-                                let bit = 1 << (vec % 8);
-                                let before = l.regs[idx];
-                                l.regs[idx] |= bit;
-                                let r = v.vcpu_fd().set_lapic(&l);
-                                // Read back to prove the write took. Without this, a rejected
-                                // set_lapic or an already-serviced bit is indistinguishable from a
-                                // working injection.
-                                if crate::envcfg::flag("EHYP_TRACE_LAPIC") {
-                                    let l2 = v.vcpu_fd().get_lapic().ok();
-                                    let after = l2.as_ref().map(|q| q.regs[idx]).unwrap_or(0);
-                                    let isr = l2
-                                        .as_ref()
-                                        .map(|q| q.regs[0x100 + (vec as usize) / 8])
-                                        .unwrap_or(0);
-                                    eprintln!(
-                                        "LAPIC_INJ vec={:#04x} irr_idx={:#05x} before={:#04x} after={:#04x} ok={:?} isr={:#04x}",
-                                        vec, idx, before, after, r.is_ok(), isr
-                                    );
-                                }
-                                let _ = r;
-                            }
-                        }
-                    }
-                }
-                {
-                    if self.timer_tick_us > 0 {
-                    if let Ok(l) = v.vcpu_fd().get_lapic() {
-                        let lvt = u32::from_le_bytes([
-                            l.regs[0x320] as u8,
-                            l.regs[0x321] as u8,
-                            l.regs[0x322] as u8,
-                            l.regs[0x323] as u8,
-                        ]);
-                        let vec = (lvt & 0xff) as u8;
-                        if vec >= 0x20 {
-                            BSP_TIMER_VEC.store(vec, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                    }
-                }
                 crate::vp::Dispatch::Continue
             },
             // on_interrupt: a signal (reactor kick / wake) interrupted KVM_RUN. This is the ONLY point
