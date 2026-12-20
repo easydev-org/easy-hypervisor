@@ -103,6 +103,7 @@ pub(crate) fn build_cpu_model(
     tsc_khz: u32,
     model: CpuModel,
     madt_xapic: bool,
+    feat: &easy_hypervisor_config::CpuFeatures,
 ) -> Vec<kvm_bindings::kvm_cpuid_entry2> {
     if model == CpuModel::Host {
         return host.to_vec();
@@ -209,13 +210,13 @@ pub(crate) fn build_cpu_model(
     // ---- Leaf 7: structured extended features (EBX capability-AND, ECX/EDX model = 0) --
     let h7 = host_reg(7, 0);
     let mut ebx7 = h7[1] & spec.leaf7_ebx_mask;
-    if crate::envcfg::flag("EASY_HYPERVISOR_NO_AVX2") {
+    if feat.no_avx2 {
         ebx7 &= !((1 << 5) | (1 << 3) | (1 << 8));
     }
-    if crate::envcfg::flag("EASY_HYPERVISOR_NO_FSGSBASE") {
+    if feat.no_fsgsbase {
         ebx7 &= !(1 << 0);
     }
-    if crate::envcfg::flag("EASY_HYPERVISOR_SAFE_CPU") {
+    if feat.safe_cpu {
         ebx7 = 0;
     }
     out.push(ent(0x7, 0, [0, ebx7, 0, 0], 1));
@@ -230,11 +231,11 @@ pub(crate) fn build_cpu_model(
     // ---- Leaf 0xD: XSAVE state layout (KVM/hardware-owned, only state masks applied) ----
     for e in host.iter().filter(|e| e.function == 0xd) {
         let mut e = *e;
-        if e.index == 0 && !crate::envcfg::flag("EASY_HYPERVISOR_RAW_XSAVE") {
+        if e.index == 0 && !feat.raw_xsave {
             e.eax &= 0x7; // x87|SSE|AVX only (matches XCR0=0x7)
             e.edx = 0;
         }
-        if e.index == 1 && !crate::envcfg::flag("EASY_HYPERVISOR_RAW_XSAVE") {
+        if e.index == 1 && !feat.raw_xsave {
             e.eax &= !(1 << 3); // clear XSAVES (FreeBSD #UD path)
         }
         out.push(e);
@@ -568,7 +569,7 @@ mod tests {
     }
 
     fn build(host: &[kvm_bindings::kvm_cpuid_entry2], model: CpuModel) -> Vec<kvm_bindings::kvm_cpuid_entry2> {
-        build_cpu_model(host, true, 0, 1, 2_300_000, model, false)
+        build_cpu_model(host, true, 0, 1, 2_300_000, model, false, &Default::default())
     }
 
     #[test]
@@ -585,7 +586,7 @@ mod tests {
     #[test]
     fn topology_subleaf_1_is_added_for_smp_and_indexed() {
         for host in [intel_host(), amd_host()] {
-            let v = build_cpu_model(&host, true, 1, 2, 2_300_000, CpuModel::SkylakeClientV4, false);
+            let v = build_cpu_model(&host, true, 1, 2, 2_300_000, CpuModel::SkylakeClientV4, false, &Default::default());
             for e in v.iter().filter(|e| e.function == 0xb) {
                 assert_eq!(e.flags & 1, 1, "leaf 0xb subleaf {} must be indexed", e.index);
             }
@@ -606,11 +607,11 @@ mod tests {
         // qemu -cpu Skylake-Client-v4: EDX=0x078bfbff (HTT=0) for -smp 1, 0x178bfbff (HTT=1)
         // for -smp 2. Linux with HTT=0 never brings CPU1 online.
         let host = intel_host();
-        let one = build_cpu_model(&host, true, 0, 1, 0, CpuModel::SkylakeClientV4, false);
+        let one = build_cpu_model(&host, true, 0, 1, 0, CpuModel::SkylakeClientV4, false, &Default::default());
         let l1 = find(&one, 1, 0);
         assert_eq!(l1.edx & (1 << 28), 0, "HTT clear for 1 vCPU");
         assert_eq!(l1.edx, 0x078b_fbff, "matches qemu -smp 1");
-        let two = build_cpu_model(&host, true, 1, 2, 0, CpuModel::SkylakeClientV4, false);
+        let two = build_cpu_model(&host, true, 1, 2, 0, CpuModel::SkylakeClientV4, false, &Default::default());
         let l2 = find(&two, 1, 0);
         assert_eq!(l2.edx, 0x178b_fbff, "matches qemu -smp 2");
         assert_eq!((l2.ebx >> 16) & 0xff, 2, "logical processors = vcpus");
@@ -652,8 +653,8 @@ mod tests {
         // Everything else - identity, leaf 2, cache tables, brand, topology, TSC, AMD leaves -
         // must be byte-identical between the two hosts.
         for model in [CpuModel::SkylakeClientV4, CpuModel::EpycRomeV3] {
-            let i = build_cpu_model(&intel_host(), true, 1, 2, 2_300_000, model, false);
-            let a = build_cpu_model(&amd_host(), true, 1, 2, 2_300_000, model, false);
+            let i = build_cpu_model(&intel_host(), true, 1, 2, 2_300_000, model, false, &Default::default());
+            let a = build_cpu_model(&amd_host(), true, 1, 2, 2_300_000, model, false, &Default::default());
             let norm = |es: &[kvm_bindings::kvm_cpuid_entry2]| -> Vec<(u32, u32, u32, u32, u32, u32, u32)> {
                 es.iter()
                     .filter(|e| {
@@ -733,7 +734,7 @@ mod tests {
         let amd = build(&amd_host(), CpuModel::SkylakeClientV4);
         assert_eq!(find(&amd, 4, 0).eax, 0x0000_0121, "same on AMD host");
         // 2 vCPUs: qemu -smp 2 shape (bits 31:26 = bits 25:14 = ncpus-1 = 1).
-        let two = build_cpu_model(&intel_host(), true, 0, 2, 2_300_000, CpuModel::SkylakeClientV4, false);
+        let two = build_cpu_model(&intel_host(), true, 0, 2, 2_300_000, CpuModel::SkylakeClientV4, false, &Default::default());
         assert_eq!(find(&two, 4, 0).eax, 0x0400_0121, "qemu -smp 2 L1D");
         assert_eq!(find(&two, 4, 3).eax, 0x0400_4163, "qemu -smp 2 L3");
         // EpycRome model uses the AMD cache table and AMD 0x8000001d leaf.
@@ -775,13 +776,13 @@ mod tests {
     fn cpu_model_tsc_leaves_from_model_and_real_tsc() {
         // Present even on an AMD host table that lacks 0x15/0x16 in its supported CPUID.
         for host in [intel_host(), amd_host()] {
-            let es = build_cpu_model(&host, true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false);
+            let es = build_cpu_model(&host, true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false, &Default::default());
             let l15 = find(&es, 0x15, 0);
             assert_eq!((l15.eax, l15.ebx, l15.ecx), (1, 2300, 1_000_000));
             let l16 = find(&es, 0x16, 0);
             assert_eq!((l16.eax, l16.ebx, l16.ecx), (2300, 2300, 100));
         }
-        let es = build_cpu_model(&intel_host(), true, 0, 1, 0, CpuModel::SkylakeClientV4, false);
+        let es = build_cpu_model(&intel_host(), true, 0, 1, 0, CpuModel::SkylakeClientV4, false, &Default::default());
         let l15 = find(&es, 0x15, 0);
         assert_eq!((l15.eax, l15.ebx, l15.ecx), (2, 192, 24_000_000), "nominal 2.304 GHz");
     }
@@ -825,19 +826,40 @@ mod tests {
 
     #[test]
     fn cpu_model_clears_tsc_deadline_when_unavailable() {
-        let es = build_cpu_model(&intel_host(), false, 0, 1, 0, CpuModel::SkylakeClientV4, false);
+        let es = build_cpu_model(&intel_host(), false, 0, 1, 0, CpuModel::SkylakeClientV4, false, &Default::default());
         assert_eq!(find(&es, 1, 0).ecx & (1 << 24), 0, "TSC_DEADLINE clear when cap unavailable");
-        let es2 = build_cpu_model(&intel_host(), true, 0, 1, 0, CpuModel::SkylakeClientV4, false);
+        let es2 = build_cpu_model(&intel_host(), true, 0, 1, 0, CpuModel::SkylakeClientV4, false, &Default::default());
         assert_ne!(find(&es2, 1, 0).ecx & (1 << 24), 0, "set when available");
     }
 
     #[test]
     fn host_model_passthrough_is_verbatim() {
         let host = amd_host();
-        let es = build_cpu_model(&host, true, 0, 2, 2_300_000, CpuModel::Host, false);
+        let es = build_cpu_model(&host, true, 0, 2, 2_300_000, CpuModel::Host, false, &Default::default());
         assert_eq!(es.len(), host.len(), "host model passes the host table through");
         assert_eq!(find(&es, 2, 0).eax, 0, "no model transformation for host");
         assert_eq!(find(&es, 1, 0).eax, 0x00a10f11);
+    }
+
+    #[test]
+    fn cpu_features_policy_is_driven_by_config_not_env() {
+        use easy_hypervisor_config::CpuFeatures;
+        let host = intel_host();
+        let base = build_cpu_model(&host, true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false, &CpuFeatures::default());
+        let no_avx2 = build_cpu_model(&host, true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false,
+            &CpuFeatures { no_avx2: true, ..Default::default() });
+        assert_ne!(find(&base, 7, 0).ebx & (1 << 5), 0, "AVX2 on by default");
+        assert_eq!(find(&no_avx2, 7, 0).ebx & ((1 << 5) | (1 << 3) | (1 << 8)), 0, "no_avx2 masks AVX2/BMI1/BMI2");
+        let no_fsgs = build_cpu_model(&host, true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false,
+            &CpuFeatures { no_fsgsbase: true, ..Default::default() });
+        assert_eq!(find(&no_fsgs, 7, 0).ebx & 1, 0, "no_fsgsbase masks bit 0");
+        let safe = build_cpu_model(&host, true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false,
+            &CpuFeatures { safe_cpu: true, ..Default::default() });
+        assert_eq!(find(&safe, 7, 0).ebx, 0, "safe_cpu blanks leaf 7 EBX");
+        assert_eq!(find(&base, 0xd, 0).eax & !7, 0, "XCR0 clamped by default");
+        let raw = build_cpu_model(&host, true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false,
+            &CpuFeatures { raw_xsave: true, ..Default::default() });
+        assert_ne!(find(&raw, 0xd, 0).eax & !7, 0, "raw_xsave passes the host XCR0 layout");
     }
 
     #[test]

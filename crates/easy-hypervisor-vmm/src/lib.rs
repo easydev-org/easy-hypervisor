@@ -384,6 +384,8 @@ pub struct MicroVm {
     pub(crate) smp: bool,
     /// CPU model presented to the guest (skylake-client-v4 | x86-64-v3 | epyc-rome-v3 | host).
     pub(crate) cpu_model: easy_hypervisor_config::CpuModel,
+    /// CPU feature policy from the machine config (see CpuFeatures).
+    pub(crate) cpu_features: easy_hypervisor_config::CpuFeatures,
     /// Resolved ACPI layout switches (preset + overrides).
     pub(crate) acpi_flags: easy_hypervisor_config::AcpiFlags,
     /// Host timer kick period in microseconds (0 = off).

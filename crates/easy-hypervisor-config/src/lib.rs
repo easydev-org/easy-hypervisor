@@ -81,6 +81,26 @@ pub enum CpuModel {
     Host,
 }
 
+/// Per-model CPU feature knobs. They were process-wide `EASY_HYPERVISOR_*` environment escape
+/// hatches (no_avx2 / no_fsgsbase / safe_cpu / raw_xsave); they are guest-visible CPUID policy and
+/// therefore part of the declared machine configuration, selected per OS manifest in `os/*.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpuFeatures {
+    /// Mask AVX2/BMI1/BMI2 out of CPUID leaf 7 EBX.
+    #[serde(default)]
+    pub no_avx2: bool,
+    /// Mask FSGSBASE out of CPUID leaf 7 EBX.
+    #[serde(default)]
+    pub no_fsgsbase: bool,
+    /// Blank leaf 7 EBX entirely (conservative CPU for old guests).
+    #[serde(default)]
+    pub safe_cpu: bool,
+    /// Pass the host XSAVE layout through unmodified (no XCR0/XSAVES masking; debugging only).
+    #[serde(default)]
+    pub raw_xsave: bool,
+}
+
 /// Interrupt-controller model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -514,6 +534,9 @@ pub struct MachineConfig {
     pub vcpus: u8,
     #[serde(default)]
     pub cpu: CpuModel,
+    /// CPU feature policy overrides for the selected model (guest-visible CPUID, not host knobs).
+    #[serde(default)]
+    pub cpu_features: CpuFeatures,
 
     // --- machine shape ---------------------------------------------------------------------
     /// Emit a legacy Intel MP table (harmless to Linux; needed by non-ACPI BSD kernels).

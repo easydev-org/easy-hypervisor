@@ -510,6 +510,7 @@ impl MicroVm {
                 tsc_khz.unwrap_or(0),
                 self.cpu_model,
                 self.acpi_flags.madt_xapic && !self.acpi_flags.madt_both,
+                &self.cpu_features,
             );
             if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
                 for (slot, ent) in cpuid2.as_mut_slice().iter_mut().zip(v.iter()) {

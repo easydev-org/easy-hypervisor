@@ -374,6 +374,7 @@ impl MicroVm {
             vcpus: config.vcpus.max(1),
             smp: config.smp,
             cpu_model: config.cpu,
+            cpu_features: config.cpu_features.clone(),
             acpi_flags: config.acpi_flags(),
             timer_tick_us: config.timer_tick_us,
             gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
