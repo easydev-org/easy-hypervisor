@@ -120,6 +120,15 @@ jobs:
           echo "using kernel: ${KERNEL}"
           bash scripts/ci-boot-smoke.sh "${KERNEL}"
 
+      - name: microvm soak (4 concurrent boots + SIGKILL mid-boot + config validation)
+        env:
+          EHYP_BIN: ${{ github.workspace }}/dist/ehyp
+        run: |
+          set -euo pipefail
+          KERNEL="$RUNNER_TEMP/ehyp-kernel/kernel"
+          [ -r "$KERNEL" ] || { echo "::error::soak kernel missing"; exit 1; }
+          bash scripts/ci-soak.sh "$KERNEL" 4
+
       - name: upload serial log on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -128,5 +137,7 @@ jobs:
           path: |
             /tmp/ehyp-smoke-*/serial.log
             /tmp/ehyp-smoke-*/run.out
+            /tmp/ehyp-soak-*/vm*/serial.log
+            /tmp/ehyp-soak-*/vm*/run.out
           if-no-files-found: ignore
           retention-days: 7
