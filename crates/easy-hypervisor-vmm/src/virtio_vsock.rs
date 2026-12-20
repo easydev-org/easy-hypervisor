@@ -1,0 +1,568 @@
+//! virtio-vsock (device id 19): STREAM transport between guest AF_VSOCK and a host target.
+//!
+//! Queues: 0 = rx (host -> guest), 1 = tx (guest -> host), 2 = event (host -> guest).
+//! Every buffer is a `virtio_vsock_hdr` (44 bytes, little-endian, packed) optionally followed by
+//! `len` bytes of payload for RW packets. Guest-initiated connections (`OP_REQUEST` from guest
+//! src_port to dst_port) are forwarded to the configured host target (`unix:<path>` or
+//! `tcp:<ip:port>`), mirroring qemu's `vhost-vsock` user-mode path. Credit flow control uses
+//! `buf_alloc`/`fwd_cnt` per direction; the host advertises a fixed 256 KiB receive window.
+//!
+//! FEATURES: VIRTIO_F_VERSION_1 only (no SEQPACKET/DGRAM, no multiqueue).
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+use crate::hv::GuestMem;
+use crate::net_forward::ForwardTarget;
+use crate::virtio_core::VirtioDevice;
+use crate::virtio_ring::Ring;
+use vm_memory::GuestMemoryMmap;
+
+pub const HDR_LEN: usize = 44;
+
+pub const OP_INVALID: u16 = 0;
+pub const OP_REQUEST: u16 = 1;
+pub const OP_RESPONSE: u16 = 2;
+pub const OP_RST: u16 = 3;
+pub const OP_SHUTDOWN: u16 = 4;
+pub const OP_RW: u16 = 5;
+pub const OP_CREDIT_UPDATE: u16 = 6;
+pub const OP_CREDIT_REQUEST: u16 = 7;
+
+pub const TYPE_STREAM: u16 = 1;
+
+const HOST_CID: u64 = 2;
+const BUF_ALLOC: u32 = 256 * 1024;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct VsockHdr {
+    pub src_cid: u64,
+    pub dst_cid: u64,
+    pub src_port: u32,
+    pub dst_port: u32,
+    pub len: u32,
+    pub type_: u16,
+    pub op: u16,
+    pub flags: u32,
+    pub buf_alloc: u32,
+    pub fwd_cnt: u32,
+}
+
+impl VsockHdr {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.src_cid.to_le_bytes());
+        out.extend_from_slice(&self.dst_cid.to_le_bytes());
+        out.extend_from_slice(&self.src_port.to_le_bytes());
+        out.extend_from_slice(&self.dst_port.to_le_bytes());
+        out.extend_from_slice(&self.len.to_le_bytes());
+        out.extend_from_slice(&self.type_.to_le_bytes());
+        out.extend_from_slice(&self.op.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.buf_alloc.to_le_bytes());
+        out.extend_from_slice(&self.fwd_cnt.to_le_bytes());
+    }
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < HDR_LEN {
+            return None;
+        }
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let u16_at = |o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap());
+        Some(VsockHdr {
+            src_cid: u64_at(0),
+            dst_cid: u64_at(8),
+            src_port: u32_at(16),
+            dst_port: u32_at(20),
+            len: u32_at(24),
+            type_: u16_at(28),
+            op: u16_at(30),
+            flags: u32_at(32),
+            buf_alloc: u32_at(36),
+            fwd_cnt: u32_at(40),
+        })
+    }
+}
+
+/// One host connection associated with a (guest_port, host_port) pair.
+struct Conn {
+    guest_port: u32,
+    host_port: u32,
+    /// Guest advertised buffer (flow control).
+    peer_buf_alloc: u32,
+    /// Bytes the host has sent to the guest (reported in fwd_cnt).
+    tx_cnt: u32,
+    /// Bytes the guest has acknowledged (guest's fwd_cnt).
+    ack_cnt: u32,
+    /// Bytes queued toward the host (accepted from the guest).
+    to_host: VecDeque<u8>,
+    /// Bytes read from the host, waiting for guest rx buffers.
+    to_guest: VecDeque<u8>,
+    stream: Option<std::os::unix::net::UnixStream>,
+    closed: bool,
+    reset: bool,
+}
+
+/// virtio-vsock core.
+pub struct VirtioVsockCore {
+    queues: Vec<Ring>,
+    pub guest_cid: u64,
+    target: ForwardTarget,
+    conns: HashMap<u32, Conn>, // keyed by guest_port (host->guest port on the guest side)
+    /// Outgoing packets waiting for guest rx buffers: (header, payload).
+    rx_pending: VecDeque<(VsockHdr, Vec<u8>)>,
+    /// Outgoing event packets waiting for the event queue.
+    evt_pending: VecDeque<Vec<u8>>,
+    /// Next host-side ephemeral port (dst_port seen by the guest).
+    next_host_port: u32,
+    /// Optional shared host->guest byte queues keyed by guest port (unix backend reader threads).
+    inbound: Arc<Mutex<VecDeque<(u32, Vec<u8>)>>>,
+}
+
+impl VirtioVsockCore {
+    pub fn new(guest_cid: u64, target: ForwardTarget) -> Self {
+        VirtioVsockCore {
+            queues: (0..3).map(|_| Ring::new()).collect(),
+            guest_cid,
+            target,
+            conns: HashMap::new(),
+            rx_pending: VecDeque::new(),
+            evt_pending: VecDeque::new(),
+            next_host_port: 1024,
+            inbound: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    fn host_hdr(&self, c: &Conn, op: u16, len: u32) -> VsockHdr {
+        VsockHdr {
+            src_cid: HOST_CID,
+            dst_cid: self.guest_cid,
+            src_port: c.host_port,
+            dst_port: c.guest_port,
+            len,
+            type_: TYPE_STREAM,
+            op,
+            flags: 0,
+            buf_alloc: BUF_ALLOC,
+            fwd_cnt: c.tx_cnt,
+        }
+    }
+
+    fn connect(&self) -> std::io::Result<std::os::unix::net::UnixStream> {
+        match &self.target {
+            ForwardTarget::Tcp(addr) => {
+                let s = std::net::TcpStream::connect(addr)?;
+                // SAFETY: from_raw_fd takes ownership of a valid connected fd; the TcpStream is
+                // forgotten so the fd is not closed twice.
+                let fd = {
+                    use std::os::unix::io::IntoRawFd;
+                    s.into_raw_fd()
+                };
+                // SAFETY: fd is a live socket fd owned by us.
+                Ok(unsafe { <std::os::unix::net::UnixStream as std::os::unix::io::FromRawFd>::from_raw_fd(fd) })
+            }
+            ForwardTarget::Unix(path) => std::os::unix::net::UnixStream::connect(path),
+        }
+    }
+
+    /// Handle one guest->host packet.
+    fn handle_guest_packet(&mut self, hdr: VsockHdr, payload: &[u8]) {
+        if hdr.type_ != TYPE_STREAM {
+            return;
+        }
+        match hdr.op {
+            OP_REQUEST => {
+                // guest src_port -> dst_port. Connect to the host target.
+                let gport = hdr.src_port;
+                let hport = hdr.dst_port;
+                let mut conn = Conn {
+                    guest_port: gport,
+                    host_port: hport,
+                    peer_buf_alloc: hdr.buf_alloc.max(4096),
+                    tx_cnt: 0,
+                    ack_cnt: 0,
+                    to_host: VecDeque::new(),
+                    to_guest: VecDeque::new(),
+                    stream: None,
+                    closed: false,
+                    reset: false,
+                };
+                match self.connect() {
+                    Ok(stream) => {
+                        let r = stream.try_clone();
+                        conn.stream = Some(stream);
+                        self.conns.insert(gport, conn);
+                        // response
+                        let c = self.conns.get(&gport).unwrap();
+                        let rh = self.host_hdr(c, OP_RESPONSE, 0);
+                        self.rx_pending.push_back((rh, Vec::new()));
+                        // reader thread for host->guest data
+                        if let Ok(mut rd) = r {
+                            let inbox = self.inbound.clone();
+                            let gp = gport;
+                            std::thread::spawn(move || {
+                                let mut buf = [0u8; 4096];
+                                loop {
+                                    match rd.read(&mut buf) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            inbox
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .push_back((gp, buf[..n].to_vec()));
+                                            crate::control::notify_wake();
+                                        }
+                                    }
+                                }
+                                inbox
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_back((gp, Vec::new())); // EOF marker
+                                crate::control::notify_wake();
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        conn.reset = true;
+                        let rh = self.host_hdr(&conn, OP_RST, 0);
+                        self.rx_pending.push_back((rh, Vec::new()));
+                    }
+                }
+            }
+            OP_RW => {
+                if let Some(c) = self.conns.get_mut(&hdr.src_port) {
+                    c.to_host.extend(payload.iter().copied());
+                    // try to flush to the stream
+                    if let Some(s) = c.stream.as_mut() {
+                        let (a, b) = c.to_host.as_slices();
+                        let _ = s.write_all(a);
+                        let _ = s.write_all(b);
+                        c.to_host.clear();
+                    }
+                }
+            }
+            OP_CREDIT_UPDATE => {
+                if let Some(c) = self.conns.get_mut(&hdr.src_port) {
+                    c.peer_buf_alloc = hdr.buf_alloc;
+                    c.ack_cnt = hdr.fwd_cnt;
+                }
+            }
+            OP_CREDIT_REQUEST => {
+                if let Some(c) = self.conns.get(&hdr.src_port) {
+                    let rh = self.host_hdr(c, OP_CREDIT_UPDATE, 0);
+                    self.rx_pending.push_back((rh, Vec::new()));
+                }
+            }
+            OP_SHUTDOWN | OP_RST => {
+                if let Some(c) = self.conns.get_mut(&hdr.src_port) {
+                    c.closed = true;
+                    c.stream = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Drain guest tx queue.
+    fn process_tx<M: GuestMem>(&mut self, mem: &M) -> bool {
+        let mut ring = std::mem::take(&mut self.queues[1]);
+        let mut any = false;
+        let mut packets: Vec<(VsockHdr, Vec<u8>)> = Vec::new();
+        let _ = ring.drain(mem, |_head, chain| {
+            let mut buf = Vec::new();
+            for d in chain.iter() {
+                if d.flags & 2 != 0 {
+                    continue;
+                }
+                let mut b = vec![0u8; d.len as usize];
+                if mem.read_bytes(d.addr, &mut b).is_ok() {
+                    buf.extend_from_slice(&b);
+                }
+            }
+            if let Some(h) = VsockHdr::decode(&buf) {
+                let payload = if buf.len() > HDR_LEN && h.op == OP_RW {
+                    buf[HDR_LEN..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                packets.push((h, payload));
+            }
+            any = true;
+            Some(0)
+        });
+        self.queues[1] = ring;
+        for (h, p) in packets {
+            self.handle_guest_packet(h, &p);
+        }
+        any
+    }
+
+    /// Deliver pending rx/event packets into guest rx/event buffers.
+    fn pump_rx<M: GuestMem>(&mut self, mem: &M) -> bool {
+        let mut any = false;
+        // Pull host reader bytes into conn.to_guest.
+        {
+            let mut q = self.inbound.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some((gp, data)) = q.pop_front() {
+                if data.is_empty() {
+                    if let Some(c) = self.conns.get(&gp) {
+                        let h = self.host_hdr(c, OP_SHUTDOWN, 0);
+                        self.rx_pending.push_back((h, Vec::new()));
+                    }
+                    continue;
+                }
+                if let Some(c) = self.conns.get_mut(&gp) {
+                    c.to_guest.extend(data);
+                }
+            }
+        }
+        // Chunk conn.to_guest into OP_RW packets.
+        let keys: Vec<u32> = self.conns.keys().copied().collect();
+        for gp in keys {
+            let (hdr, chunk) = {
+                let c = self.conns.get_mut(&gp).unwrap();
+                if c.to_guest.is_empty() {
+                    continue;
+                }
+                let n = c.to_guest.len().min(16 * 1024);
+                let chunk: Vec<u8> = c.to_guest.drain(..n).collect();
+                c.tx_cnt = c.tx_cnt.wrapping_add(chunk.len() as u32);
+                let h = VsockHdr {
+                    src_cid: HOST_CID,
+                    dst_cid: self.guest_cid,
+                    src_port: c.host_port,
+                    dst_port: c.guest_port,
+                    len: chunk.len() as u32,
+                    type_: TYPE_STREAM,
+                    op: OP_RW,
+                    flags: 0,
+                    buf_alloc: BUF_ALLOC,
+                    fwd_cnt: c.tx_cnt,
+                };
+                (h, chunk)
+            };
+            self.rx_pending.push_back((hdr, chunk));
+        }
+        // Drain rx_pending into the rx queue (q0).
+        if !self.rx_pending.is_empty() {
+            let mut ring = std::mem::take(&mut self.queues[0]);
+            let mut outq = std::mem::take(&mut self.rx_pending);
+            let _ = ring.drain_limited(mem, outq.len(), |_head, chain| {
+                let Some((hdr, payload)) = outq.front() else {
+                    return None;
+                };
+                let mut pkt = Vec::with_capacity(HDR_LEN + payload.len());
+                hdr.encode(&mut pkt);
+                pkt.extend_from_slice(payload);
+                let pkt = pkt.clone();
+                let mut written = 0u32;
+                for d in chain.iter() {
+                    if d.flags & 2 == 0 {
+                        continue;
+                    }
+                    let take = (d.len as usize).min(pkt.len().saturating_sub(written as usize));
+                    if take == 0 {
+                        break;
+                    }
+                    if mem
+                        .write_bytes(d.addr, &pkt[written as usize..written as usize + take])
+                        .is_err()
+                    {
+                        break;
+                    }
+                    written += take as u32;
+                }
+                outq.pop_front();
+                any = true;
+                Some(written)
+            });
+            self.rx_pending = outq;
+            self.queues[0] = ring;
+        }
+        any
+    }
+
+    fn pump_events<M: GuestMem>(&mut self, mem: &M) -> bool {
+        if self.evt_pending.is_empty() {
+            return false;
+        }
+        let mut ring = std::mem::take(&mut self.queues[2]);
+        let mut any = false;
+        let mut outq = std::mem::take(&mut self.evt_pending);
+        let _ = ring.drain_limited(mem, outq.len(), |_head, chain| {
+            let Some(pkt) = outq.front() else {
+                return None;
+            };
+            let pkt = pkt.clone();
+            let mut written = 0u32;
+            for d in chain.iter() {
+                if d.flags & 2 == 0 {
+                    continue;
+                }
+                let take = (d.len as usize).min(pkt.len().saturating_sub(written as usize));
+                if take == 0 {
+                    break;
+                }
+                if mem
+                    .write_bytes(d.addr, &pkt[written as usize..written as usize + take])
+                    .is_err()
+                {
+                    break;
+                }
+                written += take as u32;
+            }
+            outq.pop_front();
+            any = true;
+            Some(written)
+        });
+        self.evt_pending = outq;
+        self.queues[2] = ring;
+        any
+    }
+}
+
+impl VirtioDevice for VirtioVsockCore {
+    fn device_id(&self) -> u32 {
+        19
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        if sel == 1 {
+            1
+        } else {
+            0
+        }
+    }
+    fn config_bytes(&self, _out: &mut Vec<u8>) {
+        // virtio-vsock has no device config space.
+    }
+    fn queues(&self) -> &[Ring] {
+        &self.queues
+    }
+    fn queues_mut(&mut self) -> &mut [Ring] {
+        &mut self.queues
+    }
+    fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool {
+        match qidx {
+            1 => self.process_tx(mem),
+            0 => self.pump_rx(mem),
+            2 => self.pump_events(mem),
+            _ => false,
+        }
+    }
+    fn reset(&mut self) {
+        for q in self.queues.iter_mut() {
+            *q = Ring::new();
+        }
+        self.conns.clear();
+        self.rx_pending.clear();
+        self.evt_pending.clear();
+    }
+    fn poll(&mut self, mem: &GuestMemoryMmap) -> bool {
+        let a = self.pump_rx(mem);
+        let b = self.pump_events(mem);
+        a || b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pci::PciDeviceInfo;
+    use crate::virtio_core::VirtioPci;
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+    fn mem() -> GuestMemoryMmap {
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap()
+    }
+
+    #[test]
+    fn header_layout_is_44_bytes_little_endian() {
+        let h = VsockHdr {
+            src_cid: 3,
+            dst_cid: 2,
+            src_port: 0x1122_3344,
+            dst_port: 0x5566_7788,
+            len: 0x99aa_bbcc,
+            type_: TYPE_STREAM,
+            op: OP_RW,
+            flags: 1,
+            buf_alloc: 0x10000,
+            fwd_cnt: 7,
+        };
+        let mut b = Vec::new();
+        h.encode(&mut b);
+        assert_eq!(b.len(), 44);
+        assert_eq!(&b[0..8], &3u64.to_le_bytes());
+        assert_eq!(&b[16..20], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(&b[28..30], &1u16.to_le_bytes());
+        assert_eq!(&b[30..32], &5u16.to_le_bytes());
+        assert_eq!(VsockHdr::decode(&b), Some(h));
+        assert!(VsockHdr::decode(&b[..43]).is_none());
+    }
+
+    #[test]
+    fn golden_identity() {
+        let d = VirtioVsockCore::new(3, ForwardTarget::default());
+        assert_eq!(d.device_id(), 19);
+        assert_eq!(d.features_word(0), 0);
+        assert_eq!(d.features_word(1), 1);
+        assert_eq!(d.queues().len(), 3);
+        let p = VirtioPci::new(VirtioVsockCore::new(3, ForwardTarget::default()), 21);
+        assert_eq!(p.device_id(), 0x1053, "0x1040 + 19");
+        assert_eq!(p.vendor_id(), 0x1AF4);
+    }
+
+    #[test]
+    fn request_connect_failure_sends_rst() {
+        let m = mem();
+        let mut d = VirtioVsockCore::new(3, ForwardTarget::Unix("/nonexistent/ehyp-vsock-test.sock".into()));
+        for (q, desc, avail, used) in [(1usize, 0x1000u64, 0x2000u64, 0x3000u64), (0, 0x4000, 0x5000, 0x6000)] {
+            let r = &mut d.queues[q];
+            r.set_num(8);
+            r.desc = desc;
+            r.avail = avail;
+            r.used = used;
+            r.set_ready(true);
+        }
+        // guest posts rx buffer (writable 128 @0x9000)
+        let mut de = [0u8; 16];
+        de[0..8].copy_from_slice(&0x9000u64.to_le_bytes());
+        de[8..12].copy_from_slice(&128u32.to_le_bytes());
+        de[12..14].copy_from_slice(&2u16.to_le_bytes());
+        m.write_slice(&de, GuestAddress(0x4000)).unwrap();
+        m.write_slice(&1u16.to_le_bytes(), GuestAddress(0x5002)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x5004)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x6002)).unwrap();
+        // guest posts tx REQUEST (guest_port=1000 -> host_port=5000)
+        let h = VsockHdr {
+            src_cid: 3,
+            dst_cid: 2,
+            src_port: 1000,
+            dst_port: 5000,
+            len: 0,
+            type_: TYPE_STREAM,
+            op: OP_REQUEST,
+            ..Default::default()
+        };
+        let mut pkt = Vec::new();
+        h.encode(&mut pkt);
+        m.write_slice(&pkt, GuestAddress(0x8000)).unwrap();
+        let mut de2 = [0u8; 16];
+        de2[0..8].copy_from_slice(&0x8000u64.to_le_bytes());
+        de2[8..12].copy_from_slice(&(pkt.len() as u32).to_le_bytes());
+        m.write_slice(&de2, GuestAddress(0x1000)).unwrap();
+        m.write_slice(&1u16.to_le_bytes(), GuestAddress(0x2002)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x2004)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x3002)).unwrap();
+        assert!(d.notify(1, &m), "tx processed");
+        assert!(d.notify(0, &m), "rx delivered RST");
+        let mut rb = vec![0u8; 44];
+        m.read_slice(&mut rb, GuestAddress(0x9000)).unwrap();
+        let rh = VsockHdr::decode(&rb).unwrap();
+        assert_eq!(rh.op, OP_RST);
+        assert_eq!(rh.src_cid, 2);
+        assert_eq!(rh.dst_cid, 3);
+        assert_eq!(rh.src_port, 5000);
+        assert_eq!(rh.dst_port, 1000);
+    }
+}

@@ -159,6 +159,10 @@ pub mod virtio_core;
 pub mod virtio_extra;
 #[cfg(feature = "dev-virtio-rng")]
 pub mod virtio_rng;
+#[cfg(feature = "dev-virtio-serial")]
+pub mod virtio_serial;
+#[cfg(feature = "dev-virtio-vsock")]
+pub mod virtio_vsock;
 
 
 use std::io::Write;

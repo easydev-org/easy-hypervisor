@@ -6,6 +6,69 @@ use crate::pci::PciDevice;
 use crate::VmmError;
 use easy_hypervisor_config::MachineConfig;
 
+/// Build the virtio-serial core from `[virtio.serial]` (shared by the PCI and MMIO transports).
+#[cfg(feature = "dev-virtio-serial")]
+pub(crate) fn build_serial_core(
+    config: &MachineConfig,
+) -> Result<crate::virtio_serial::VirtioSerialCore, VmmError> {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    let sc = &config.virtio.serial;
+    let mut ports = Vec::new();
+    let defs: Vec<(String, String)> = if sc.port.is_empty() {
+        vec![("console".into(), "console".into())]
+    } else {
+        sc.port.iter().map(|p| (p.name.clone(), p.backend.clone())).collect()
+    };
+    for (i, (name, backend)) in defs.into_iter().enumerate() {
+        let is_console = name == "console" || backend == "console";
+        let be = if backend == "console" {
+            let sink: Arc<Mutex<std::fs::File>> = match &config.serial_log {
+                Some(p) => Arc::new(Mutex::new(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(p)
+                        .map_err(|e| VmmError::Load(format!("virtio-serial console log {p}: {e}")))?,
+                )),
+                None => Arc::new(Mutex::new(
+                    std::fs::File::create(format!(
+                        "{}/virtio-serial-{}.log",
+                        config.work_dir.trim_end_matches('/'),
+                        i
+                    ))
+                    .map_err(|e| VmmError::Load(format!("virtio-serial console log: {e}")))?,
+                )),
+            };
+            crate::virtio_serial::SerialBackend::Console(sink)
+        } else if let Some(path) = backend.strip_prefix("file:") {
+            crate::virtio_serial::SerialBackend::File(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map_err(|e| VmmError::Load(format!("virtio-serial file {path}: {e}")))?,
+            )
+        } else if let Some(path) = backend.strip_prefix("unix:") {
+            crate::virtio_serial::unix_serial_backend(path)
+                .map_err(|e| VmmError::Load(format!("virtio-serial unix {path}: {e}")))?
+        } else {
+            return Err(VmmError::Load(format!(
+                "[virtio.serial] unknown backend {backend:?}"
+            )));
+        };
+        ports.push(crate::virtio_serial::SerialPort {
+            name,
+            is_console,
+            backend: be,
+            rx_pending: VecDeque::new(),
+            guest_open: false,
+            port_ready: false,
+        });
+    }
+    Ok(crate::virtio_serial::VirtioSerialCore::new(ports, 80, 24))
+}
+
 /// Build the PCI device for `name` (one of `config.virtio.enabled_names()`), using `gsi` as its
 /// legacy INTx line. Returns a loud error when the device model is not compiled in or not yet
 /// implemented on this transport.
@@ -22,6 +85,25 @@ pub(crate) fn build_pci_extra(
         ))),
         #[cfg(not(feature = "dev-virtio-rng"))]
         "virtio-rng" => Err(crate::device_support::missing("dev-virtio-rng", "virtio-rng")),
+        #[cfg(feature = "dev-virtio-serial")]
+        "virtio-serial" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
+            build_serial_core(config)?,
+            gsi,
+        ))),
+        #[cfg(not(feature = "dev-virtio-serial"))]
+        "virtio-serial" => Err(crate::device_support::missing("dev-virtio-serial", "virtio-serial")),
+        #[cfg(feature = "dev-virtio-vsock")]
+        "virtio-vsock" => {
+            let vc = &config.virtio.vsock;
+            let target = crate::net_forward::ForwardTarget::parse(&vc.listen)
+                .map_err(|e| VmmError::Load(format!("[virtio.vsock] {e}")))?;
+            Ok(Box::new(crate::virtio_core::VirtioPci::new(
+                crate::virtio_vsock::VirtioVsockCore::new(vc.cid as u64, target),
+                gsi,
+            )))
+        }
+        #[cfg(not(feature = "dev-virtio-vsock"))]
+        "virtio-vsock" => Err(crate::device_support::missing("dev-virtio-vsock", "virtio-vsock")),
         other => {
             let _ = (gsi, config);
             Err(VmmError::Load(format!(

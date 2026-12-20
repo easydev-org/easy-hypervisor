@@ -326,6 +326,25 @@ pub(crate) fn build_virtio_devices(
                     )),
                     #[cfg(not(feature = "dev-virtio-rng"))]
                     "virtio-rng" => return Err(crate::device_support::missing("dev-virtio-rng", "virtio-rng")),
+                    #[cfg(feature = "dev-virtio-serial")]
+                    "virtio-serial" => Box::new(crate::virtio_core::VirtioMmio::new(
+                        crate::virtio_extra::build_serial_core(config)?,
+                        gsi,
+                    )),
+                    #[cfg(not(feature = "dev-virtio-serial"))]
+                    "virtio-serial" => return Err(crate::device_support::missing("dev-virtio-serial", "virtio-serial")),
+                    #[cfg(feature = "dev-virtio-vsock")]
+                    "virtio-vsock" => {
+                        let vc = &config.virtio.vsock;
+                        let target = crate::net_forward::ForwardTarget::parse(&vc.listen)
+                            .map_err(|e| VmmError::Load(format!("[virtio.vsock] {e}")))?;
+                        Box::new(crate::virtio_core::VirtioMmio::new(
+                            crate::virtio_vsock::VirtioVsockCore::new(vc.cid as u64, target),
+                            gsi,
+                        ))
+                    }
+                    #[cfg(not(feature = "dev-virtio-vsock"))]
+                    "virtio-vsock" => return Err(crate::device_support::missing("dev-virtio-vsock", "virtio-vsock")),
                     other => {
                         return Err(VmmError::Load(format!(
                             "[virtio] {other} is not implemented on the virtio-mmio transport yet"
