@@ -359,6 +359,13 @@ pub(crate) fn build_virtio_devices(
                     )),
                     #[cfg(not(feature = "dev-virtio-9p"))]
                     "virtio-9p" => return Err(crate::device_support::missing("dev-virtio-9p", "virtio-9p")),
+                    #[cfg(feature = "dev-virtio-fs")]
+                    "virtio-fs" => Box::new(crate::virtio_core::VirtioMmio::new(
+                        crate::virtio_extra::build_fs_core(config)?,
+                        gsi,
+                    )),
+                    #[cfg(not(feature = "dev-virtio-fs"))]
+                    "virtio-fs" => return Err(crate::device_support::missing("dev-virtio-fs", "virtio-fs")),
                     other => {
                         return Err(VmmError::Load(format!(
                             "[virtio] {other} is not implemented on the virtio-mmio transport yet"
