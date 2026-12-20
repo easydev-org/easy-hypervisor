@@ -110,8 +110,15 @@ pub(crate) type Queue = virtio_ring::Ring;
 pub struct VirtioNetMmio {
     /// Shared virtio-mmio transport state (feature negotiation, queue select, status, IRQ status).
     pub(crate) tp: crate::virtio_mmio::Transport,
-    /// queue 0 = receive, queue 1 = transmit, 2 = control.
-    pub(crate) queues: [Queue; 3],
+    /// queue layout: for N pairs, 2*N data queues (rx0, tx0, rx1, tx1, ...) plus the control queue
+    /// at index 2*N (only when CTRL_VQ is offered). With the default 1 pair that is [rx, tx, ctrl].
+    pub(crate) queues: Vec<Queue>,
+    /// Number of virtio-net queue pairs (1..=8). >1 offers VIRTIO_NET_F_MQ (qemu max 8 pairs).
+    pub(crate) queue_pairs: u16,
+    /// RX queue pair currently selected for delivery of queued host frames (round-robin over pairs).
+    pub(crate) active_rx_pair: usize,
+    /// Next RX pair to try (round-robin across pairs).
+    rx_rr: usize,
     /// Loopback frames waiting to be delivered on the receive queue.
     pub(crate) rx_pending: VecDeque<Vec<u8>>,
     pub gsi: u32,
@@ -135,9 +142,19 @@ pub struct VirtioNetMmio {
 
 impl VirtioNetMmio {
     pub fn new(gsi: u32) -> Self {
+        Self::new_with_pairs(gsi, 1)
+    }
+
+    /// Build a NIC with `pairs` queue pairs (1..=8): rx/tx per pair + the control queue (index 2*pairs).
+    pub fn new_with_pairs(gsi: u32, pairs: u16) -> Self {
+        let pairs = pairs.clamp(1, 8);
+        let nq = (pairs as usize) * 2 + 1;
         VirtioNetMmio {
             tp: virtio_mmio::Transport::new(),
-            queues: [Queue::new(), Queue::new(), Queue::new()],
+            queues: (0..nq).map(|_| Queue::new()).collect(),
+            queue_pairs: pairs,
+            active_rx_pair: 0,
+            rx_rr: 0,
             rx_pending: VecDeque::new(),
             gsi,
             irq_pending: false,
@@ -173,15 +190,21 @@ impl VirtioNetMmio {
     }
 
     pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
-        let outcome = virtio_mmio::write(&mut self.tp, &mut self.queues, 3, offset, data);
+        let nq = self.queues.len();
+        let outcome = virtio_mmio::write(&mut self.tp, &mut self.queues, nq, offset, data);
         match outcome {
-            virtio_mmio::WriteOutcome::Notify(_) => {
-                // NOTE: virtio-net dispatches the notified queue by QUEUE_SEL (not the written value),
-                // matching the pre-refactor behaviour; the written queue index is therefore ignored here.
-                match self.tp.queue_sel {
-                    1 => self.process_tx(mem),
-                    2 => self.process_ctrl(mem),
-                    _ => self.process_rx(mem),
+            virtio_mmio::WriteOutcome::Notify(q) => {
+                // The value written to QUEUE_NOTIFY is the virtqueue index (virtio 1.2 §4.2.2).
+                // For N pairs: even < 2N = rx[q/2], odd < 2N = tx[q/2], 2N = control queue.
+                let n_data = (self.queue_pairs as usize) * 2;
+                if q < n_data {
+                    if q % 2 == 1 {
+                        self.process_tx(q / 2, mem);
+                    } else {
+                        self.process_rx(q / 2, mem);
+                    }
+                } else if q == n_data {
+                    self.process_ctrl(mem);
                 }
                 true
             }
@@ -218,8 +241,11 @@ impl VirtioNetMmio {
                     base |= (1u32 << 15)   // MRG_RXBUF
                         | (1u32 << 17)     // CTRL_VQ
                         | (1u32 << 18)     // CTRL_RX
-                        | (1u32 << 22)     // CTRL_VLAN
+                        | (1u32 << 19)     // CTRL_VLAN
                         | (1u32 << 23);    // CTRL_MAC_ADDR
+                    if self.queue_pairs > 1 {
+                        base |= 1u32 << 22; // MQ: VIRTIO_NET_F_MQ=22
+                    }
                 }
                 base
             }
@@ -246,7 +272,7 @@ impl VirtioNetMmio {
         // non-zero pairs count (it MANDATES MQ with CTRL_VQ per virtio-net: "MQ requires CTRL_VQ") and
         // fails attach with "invalid max_virtqueue_pairs (0)" otherwise. We serve one pair.
         if !crate::envcfg::flag("EASY_HYPERVISOR_NET_NO_CTRL_VQ") {
-            c[8..10].copy_from_slice(&1u16.to_le_bytes()); // max_virtqueue_pairs = 1
+            c[8..10].copy_from_slice(&self.queue_pairs.to_le_bytes()); // max_virtqueue_pairs
         }
         out.extend_from_slice(&c);
     }
@@ -254,7 +280,8 @@ impl VirtioNetMmio {
     /// Control virtqueue (queue 2): apply VIRTIO_NET_CTRL_MAC_ADDR_SET (Solaris-family drivers set the
     /// unicast MAC here) and ACK every command (used_len=0). Present only when CTRL_VQ is offered.
     pub(crate) fn process_ctrl<M: GuestMem>(&mut self, mem: &M) {
-        let mut ring = std::mem::take(&mut self.queues[2]);
+        let ctrl_idx = (self.queue_pairs as usize) * 2;
+        let mut ring = std::mem::take(&mut self.queues[ctrl_idx]);
         let mut new_mac = self.mac;
         let _ = ring.drain(mem, |_head, chain| {
             // Gather the command bytes (class u8, command u8, then command-specific data).
@@ -272,18 +299,27 @@ impl VirtioNetMmio {
                 if class == 1 && cmd == 1 && buf.len() >= 8 {
                     new_mac.copy_from_slice(&buf[2..8]);
                 }
+                // VIRTIO_NET_CTRL_MQ (4) / VQ_PAIRS_SET (0): the guest activates `pairs` queue pairs
+                // (u16 LE at buf[2..4]); we already expose max_virtqueue_pairs and all queues, so
+                // just ACK (the guest uses rx/tx queues 0..2*pairs).
+                if class == 4 && cmd == 0 && buf.len() >= 4 {
+                    let req = u16::from_le_bytes([buf[2], buf[3]]);
+                    let active = req.clamp(1, self.queue_pairs);
+                    tracing::debug!(requested = req, active, "virtio-net MQ pairs set");
+                }
                 // VIRTIO_NET_CTRL_RX (0) etc.: nothing to do, just ACK below.
             }
             Some(0) // ack: used_len = 0
         });
-        self.queues[2] = ring;
+        self.queues[ctrl_idx] = ring;
         self.mac = new_mac;
         self.raise_interrupt();
     }
 
     /// Transmit queue: read frames the guest sent, queue them for loopback RX.
-    pub(crate) fn process_tx<M: GuestMem>(&mut self, mem: &M) {
-        let mut ring = std::mem::take(&mut self.queues[1]);
+    pub(crate) fn process_tx<M: GuestMem>(&mut self, pair: usize, mem: &M) {
+        let tx_q = pair * 2 + 1;
+        let mut ring = std::mem::take(&mut self.queues[tx_q]);
         let _ = ring.drain(mem, |_head, chain| {
             // Skip the virtio-net header (first descriptor), gather the frame body.
             let mut frame = Vec::new();
@@ -378,9 +414,9 @@ impl VirtioNetMmio {
             }
             Some(0)
         });
-        self.queues[1] = ring;
-        // Try to deliver any queued RX frames now that we may have data.
-        self.process_rx(mem);
+        self.queues[tx_q] = ring;
+        // Try to deliver any queued RX frames now that we may have data (all pairs).
+        self.pump_all_rx(mem);
         self.raise_interrupt();
     }
 
@@ -619,8 +655,25 @@ impl VirtioNetMmio {
         f
     }
 
+    /// Deliver queued RX frames across all queue pairs, starting from the round-robin pair so
+    /// multiple pairs share the load when the guest activates MQ.
+    pub(crate) fn pump_all_rx<M: GuestMem>(&mut self, mem: &M) {
+        let n = self.queue_pairs as usize;
+        for k in 0..n {
+            if self.rx_pending.is_empty() {
+                break;
+            }
+            let pair = (self.rx_rr + k) % n;
+            self.process_rx(pair, mem);
+        }
+        self.rx_rr = (self.rx_rr + 1) % n;
+    }
+
     /// Receive queue: hand queued frames to the guest buffers.
-    pub(crate) fn process_rx<M: GuestMem>(&mut self, mem: &M) {
+    pub(crate) fn process_rx<M: GuestMem>(&mut self, pair: usize, mem: &M) {
+        // Clamp the pair to the configured range (a guest may notify a higher queue index).
+        let pair = pair.min(self.queue_pairs as usize - 1);
+        let rx_q = pair * 2;
         // NOTE: do NOT gate on `queues[0].num == 0`. A modern virtio device fixes the queue size
         // (QUEUE_MAX) and the driver need not write QUEUE_NUM; NetBSD's vioif in particular leaves it,
         // so `num` stays 0 while the underlying queue is already QUEUE_MAX-sized. Gating on num==0 made
@@ -629,7 +682,7 @@ impl VirtioNetMmio {
         if self.rx_pending.is_empty() {
             return;
         }
-        let mut ring = std::mem::take(&mut self.queues[0]);
+        let mut ring = std::mem::take(&mut self.queues[rx_q]);
         // Serve AT MOST as many buffers as there are frames. Using the unbounded `drain` here consumed
         // every guest-posted RX buffer (up to 256) even when only a couple of frames existed, and then
         // `break`-ed on the extras — silently destroying them so the guest never got them back and RX
@@ -680,8 +733,8 @@ impl VirtioNetMmio {
             delivered += 1;
             Some(written)
         });
-        self.queues[0] = ring;
-        tracing::debug!(pending_before=before, delivered, still_pending=self.rx_pending.len(), "PROC_RX");
+        self.queues[rx_q] = ring;
+        tracing::debug!(pending_before=before, delivered, still_pending=self.rx_pending.len(), pair, "PROC_RX");
         self.raise_interrupt();
     }
 
@@ -702,7 +755,7 @@ impl VirtioNetMmio {
         for f in frames {
             self.rx_pending.push_back(f);
         }
-        self.process_rx(mem);
+        self.pump_all_rx(mem);
         true
     }
 
@@ -715,7 +768,7 @@ impl VirtioNetMmio {
             return false;
         }
         let before = self.rx_pending.len();
-        self.process_rx(mem);
+        self.pump_all_rx(mem);
         self.rx_pending.len() < before
     }
 
@@ -734,7 +787,7 @@ impl VirtioNetMmio {
         for f in frames {
             self.rx_pending.push_back(f);
         }
-        self.process_rx(mem);
+        self.pump_all_rx(mem);
         true
     }
 }
@@ -815,6 +868,27 @@ mod tests {
         assert_ne!(f & (1 << NET_F_STATUS), 0, "STATUS");
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
         assert_eq!(rd(&d, DEVICE_FEATURES), 1, "VIRTIO_F_VERSION_1");
+    }
+
+    #[test]
+    fn mq_advertises_feature_and_config_max_pairs() {
+        let mut d = VirtioNetMmio::new_with_pairs(13, 4);
+        assert_eq!(d.queues.len(), 9, "4 pairs * 2 + control = 9 queues");
+        // MQ feature bit (22) offered; max_virtqueue_pairs = 4 in config space.
+        d.write(DEVICE_FEATURES_SEL, &0u32.to_le_bytes(), &mem());
+        let mut f = [0u8; 4];
+        d.read(DEVICE_FEATURES, &mut f);
+        assert_ne!(u32::from_le_bytes(f) & (1 << 22), 0, "VIRTIO_NET_F_MQ off by default must be set for MQ");
+        let mut cfg = [0u8; 12];
+        d.read(CONFIG_SPACE, &mut cfg);
+        assert_eq!(u16::from_le_bytes([cfg[8], cfg[9]]), 4, "max_virtqueue_pairs = 4");
+        // Single-pair device does not advertise MQ.
+        let mut d1 = VirtioNetMmio::new(13);
+        d1.write(DEVICE_FEATURES_SEL, &0u32.to_le_bytes(), &mem());
+        let mut f1 = [0u8; 4];
+        d1.read(DEVICE_FEATURES, &mut f1);
+        assert_eq!(u32::from_le_bytes(f1) & (1 << 22), 0, "no MQ for 1 pair");
+        assert_eq!(d1.queues.len(), 3);
     }
 
     #[test]

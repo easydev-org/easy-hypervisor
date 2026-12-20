@@ -439,6 +439,13 @@ pub struct Network {
     /// Attach the real TAP when `tap` is set (false = loopback only).
     #[serde(default)]
     pub up: bool,
+    /// Virtio-net queue pairs (1..=8). >1 offers VIRTIO_NET_F_MQ and 2*pairs+1 queues (rx0,tx0,...,ctrl).
+    #[serde(default = "default_queue_pairs")]
+    pub queue_pairs: u16,
+}
+
+fn default_queue_pairs() -> u16 {
+    1
 }
 
 impl Default for Network {
@@ -449,6 +456,7 @@ impl Default for Network {
             mac: String::new(),
             tap: String::new(),
             up: false,
+            queue_pairs: 1,
         }
     }
 }
@@ -700,6 +708,11 @@ impl MachineConfig {
 
     /// Fail with a sentence when the description is internally inconsistent.
     pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(n) = &self.network {
+            if n.queue_pairs == 0 || n.queue_pairs > 8 {
+                anyhow::bail!("[network] queue_pairs must be between 1 and 8 (got {})", n.queue_pairs);
+            }
+        }
         if self.memory_mib < 128 {
             anyhow::bail!("memory_mib={} is below the 128 MiB floor", self.memory_mib);
         }
@@ -975,6 +988,17 @@ mod tests {
         let c = MachineConfig::from_toml(t).unwrap();
         let back = MachineConfig::from_toml(&c.to_toml().unwrap()).unwrap();
         assert_eq!(c, back);
+    }
+
+    #[test]
+    fn network_queue_pairs_parse_and_validate() {
+        let t = "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[network]\ndevice = \"virtio-net\"\nqueue_pairs = 4\n";
+        let c = MachineConfig::from_toml(t).unwrap();
+        assert_eq!(c.network.unwrap().queue_pairs, 4);
+        let bad = "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[network]\nqueue_pairs = 0\n";
+        assert!(MachineConfig::from_toml(bad).is_err(), "0 pairs rejected");
+        let bad2 = "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[network]\nqueue_pairs = 9\n";
+        assert!(MachineConfig::from_toml(bad2).is_err(), ">8 pairs rejected");
     }
 
     #[test]

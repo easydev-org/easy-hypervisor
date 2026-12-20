@@ -251,7 +251,7 @@ pub(crate) fn build_virtio_devices(
         }
         #[cfg(feature = "dev-virtio-net")]
         if let Some(ncfg) = net_cfg.filter(|_| want_net) {
-            let mut nd = VirtioNetMmio::new(net_gsi);
+            let mut nd = VirtioNetMmio::new_with_pairs(net_gsi, ncfg.queue_pairs);
             // MAC: from config if set, else derive deterministically from the tap name so two instances
             // never share a MAC by accident (the fixed default would collide on a shared L2 segment).
             let mac = if !ncfg.mac.is_empty() {

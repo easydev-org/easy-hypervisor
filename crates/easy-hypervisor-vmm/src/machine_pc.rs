@@ -463,7 +463,7 @@ impl MicroVm {
             crate::q35_plan::NicKind::Virtio => {
                 #[cfg(feature = "dev-virtio-net")]
                 {
-                    let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
+                    let mut n = virtio_pci_net::VirtioPciNet::new_with_pairs(PCI_NET_GSI, config.network.as_ref().map(|n| n.queue_pairs).unwrap_or(1));
                     // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                     if let Some(t) = &agent_forward {
                         n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
@@ -1223,7 +1223,7 @@ impl MicroVm {
             crate::q35_plan::NicKind::Virtio => {
                 #[cfg(feature = "dev-virtio-net")]
                 {
-                    let mut n = virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI);
+                    let mut n = virtio_pci_net::VirtioPciNet::new_with_pairs(PCI_NET_GSI, config.network.as_ref().map(|n| n.queue_pairs).unwrap_or(1));
                     if let Some(t) = &agent_forward {
                         n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
                     } else {

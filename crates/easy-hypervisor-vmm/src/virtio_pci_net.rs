@@ -32,7 +32,7 @@ const MSIX_BAR_SIZE: u64 = MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE;
 // Where the MSI-X capability lives in config space (last in the vendor cap chain).
 const MSIX_CAP_AT: u8 = 0x84;
 
-const NUM_QUEUES: u16 = 3; // rx, tx, control (control only advertised when EASY_HYPERVISOR_NET_CTRL_VQ)
+// Queue count is dynamic: 2*queue_pairs data queues + 1 control queue (see VirtioNetMmio).
 
 pub struct VirtioPciNet {
     core: VirtioNetMmio,
@@ -44,7 +44,7 @@ pub struct VirtioPciNet {
     msix_function_mask: bool,
     msix_table: [MsixEntry; MSIX_ENTRIES],
     /// Per-queue MSI-X vector the driver mapped (0xffff = none).
-    queue_msix_vector: [u16; NUM_QUEUES as usize],
+    queue_msix_vector: Vec<u16>,
     /// Pending MSIs (address, data) to deliver via KVM_SIGNAL_MSI; drained by the run loop. A QUEUE,
     /// not a single slot: one notify can raise the RX and TX vectors in the same pass (the slirp path
     /// answers on the RX queue while the guest notified TX), and a single Option dropped whichever
@@ -86,14 +86,20 @@ const LEGACY_IO_BAR_SIZE: u64 = 0x100;
 
 impl VirtioPciNet {
     pub fn new(gsi: u32) -> Self {
+        Self::new_with_pairs(gsi, 1)
+    }
+
+    /// Build a virtio-net PCI device with `pairs` queue pairs (MQ when > 1).
+    pub fn new_with_pairs(gsi: u32, pairs: u16) -> Self {
+        let pairs = pairs.clamp(1, 8);
         VirtioPciNet {
-            core: VirtioNetMmio::new(gsi),
+            core: VirtioNetMmio::new_with_pairs(gsi, pairs),
             queue_select: 0,
             msix_config: 0xffff,
             msix_enable: false,
             msix_function_mask: false,
             msix_table: [MsixEntry::default(); MSIX_ENTRIES],
-            queue_msix_vector: [0xffff; NUM_QUEUES as usize],
+            queue_msix_vector: vec![0xffff; (pairs as usize) * 2 + 1],
             pending_msi: Vec::new(),
             legacy_mode: crate::envcfg::flag("EASY_HYPERVISOR_NET_LEGACY"),
             legacy_irq: false,
@@ -124,7 +130,7 @@ impl VirtioPciNet {
 
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
-        let qi = (self.queue_select as usize).min(NUM_QUEUES as usize - 1);
+        let qi = (self.queue_select as usize).min(self.core.queues.len() - 1);
         let q = &self.core.queues[qi];
         let st = CommonCfg {
             device_feature_select: self.core.tp.device_features_sel,
@@ -150,7 +156,7 @@ impl VirtioPciNet {
     }
 
     fn write_common(&mut self, off: u64, data: &[u8]) {
-        let qi = (self.queue_select as usize).min(NUM_QUEUES as usize - 1);
+        let qi = (self.queue_select as usize).min(self.core.queues.len() - 1);
         match pc::write_common(off, data) {
             CommonWrite::SetDeviceFeatureSelect(v) => self.core.tp.device_features_sel = v,
             CommonWrite::SetDriverFeatureSelect(v) => self.core.tp.driver_features_sel = v,
@@ -164,12 +170,12 @@ impl VirtioPciNet {
             CommonWrite::SetDeviceStatus(v) => {
                 self.core.tp.status = v as u32;
                 if v == 0 {
-                    self.core.queues = [Queue::new(), Queue::new(), Queue::new()];
-                    self.queue_msix_vector = [0xffff; NUM_QUEUES as usize];
+                    self.core.queues = (0..(self.core.queue_pairs as usize * 2 + 1)).map(|_| Queue::new()).collect();
+                    self.queue_msix_vector = vec![0xffff; self.core.queues.len()];
                     self.msix_config = 0xffff;
                 }
             }
-            CommonWrite::SetQueueSelect(v) => self.queue_select = v.min(NUM_QUEUES - 1),
+            CommonWrite::SetQueueSelect(v) => self.queue_select = v.min((self.core.queues.len() - 1) as u16),
             CommonWrite::SetQueueSize(n) => self.core.queues[qi].set_num((n as u32).min(QUEUE_MAX)),
             CommonWrite::SetQueueReady(en) => self.core.queues[qi].set_ready(en),
             CommonWrite::SetQueueMsixVector(v) => {
@@ -294,7 +300,7 @@ impl VirtioPciNet {
                 img[0x14..0x16].copy_from_slice(&self.msix_config.to_le_bytes());
             }
             0x16..=0x17 if self.msix_enable => {
-                let qi = (self.legacy_queue_select as usize).min(NUM_QUEUES as usize - 1);
+                let qi = (self.legacy_queue_select as usize).min(self.core.queues.len() - 1);
                 img[0x16..0x18].copy_from_slice(&self.queue_msix_vector[qi].to_le_bytes());
             }
             _ if self.msix_enable && offset >= 0x18 => {
@@ -342,7 +348,7 @@ impl VirtioPciNet {
             0x08..=0x0b => {
                 // Guest Page Frame Number for the currently-selected queue.
                 let pfn = v32();
-                let qi = (self.legacy_queue_select as usize).min(NUM_QUEUES as usize - 1);
+                let qi = (self.legacy_queue_select as usize).min(self.core.queues.len() - 1);
                 self.core.queues[qi].set_legacy_pfn(pfn, QUEUE_MAX as u16);
             }
             0x0e..=0x0f => self.legacy_queue_select = pc::u16_at(data),
@@ -354,10 +360,12 @@ impl VirtioPciNet {
                 // (rx) by writing 0; dispatching on QueueSel ran process_tx for an rx notify so TX
                 // was never drained and DHCP never answered. Dispatch on the written value.
                 let qidx = pc::u16_at(data);
-                match qidx {
-                    1 => self.core.process_tx(mem),
-                    2 => self.core.process_ctrl(mem),
-                    _ => self.core.process_rx(mem),
+                let n_data = (self.core.queue_pairs as usize) * 2;
+                let qidx = qidx as usize;
+                if qidx < n_data {
+                    if qidx % 2 == 1 { self.core.process_tx(qidx / 2, mem); } else { self.core.process_rx(qidx / 2, mem); }
+                } else if qidx == n_data {
+                    self.core.process_ctrl(mem);
                 }
                 if self.msix_enable {
                     // MSI-X enabled from the legacy I/O BAR (transitional + NetBSD): raise the
@@ -386,14 +394,14 @@ impl VirtioPciNet {
             }
             0x16..=0x17 if self.msix_enable => {
                 let v = pc::u16_at(data);
-                let qi = (self.legacy_queue_select as usize).min(NUM_QUEUES as usize - 1);
+                let qi = (self.legacy_queue_select as usize).min(self.core.queues.len() - 1);
                 self.queue_msix_vector[qi] = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
             }
             0x12 => {
                 if !data.is_empty() {
                     self.core.tp.status = data[0] as u32;
                     if self.core.tp.status == 0 {
-                        self.core.queues = [crate::virtio_net::Queue::new(), crate::virtio_net::Queue::new(), crate::virtio_net::Queue::new()];
+                        self.core.queues = (0..(self.core.queue_pairs as usize * 2 + 1)).map(|_| crate::virtio_net::Queue::new()).collect();
                         self.legacy_queue_select = 0;
                     }
                 }
@@ -657,12 +665,6 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciNet {
                 // Rust-agent FileOS guests fail CTRL_MAC/CTRL_RX: Linux logs "Fail to set num of
                 // queue pairs to 1" / "Failed to disable promisc mode" and the agent never
                 // reaches 10.0.2.2:47590 (measured against qemu).
-                match idx {
-                    1 => self.core.process_tx(mem),
-                    2 => self.core.process_ctrl(mem),
-                    0 => self.core.process_rx(mem),
-                    _ => {}
-                }
                 // The loopback/slirp path answers DHCP/ARP during TX processing by enqueueing
                 // replies on the RECEIVE queue (0). Under MSI-X the guest only gets woken by the
                 // vector of a queue whose used ring advanced, so raising only the notified (TX)
