@@ -851,3 +851,37 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
 
 mod e1000_e;
 mod pci;
+
+#[cfg(test)]
+mod golden_tests {
+    use super::*;
+    use crate::pci::PciDeviceInfo;
+
+    /// Golden e1000 (qemu e1000 82540EM): PCI 8086:100e class 0200, MMIO BAR0 128 KiB, CTRL.SLU
+    /// always reads set, STATUS reports link-up + 1000FD, EEPROM word 0 = MAC low bytes.
+    #[test]
+    fn golden_e1000_identity_and_ctrl_status() {
+        let mut d = E1000::new(16);
+        assert_eq!(d.vendor_id(), 0x8086);
+        assert_eq!(d.device_id(), 0x100E);
+        assert_eq!(d.class(), (0x02, 0x00, 0x00));
+        let bars = d.bars();
+        assert_eq!(bars.len(), 2, "e1000: MMIO BAR0 + 64-byte IO BAR1");
+        assert_eq!(bars[0].size, 0x2_0000, "e1000 BAR0 = 128 KiB");
+        assert_eq!(bars[1].size, 0x40, "e1000 BAR1 = 64 bytes");
+        let mut b = [0u8; 4];
+        d.mmio_read(0, REG_CTRL, &mut b);
+        let ctrl = u32::from_le_bytes(b);
+        assert_ne!(ctrl & CTRL_SLU, 0, "CTRL.SLU forced");
+        assert_ne!(ctrl & CTRL_ASDE, 0, "CTRL.ASDE set");
+        d.mmio_read(0, REG_STATUS, &mut b);
+        let st = u32::from_le_bytes(b);
+        assert_ne!(st & 0x2, 0, "STATUS.LU link up");
+        assert_ne!(st & 0x80, 0, "STATUS.SPEED_1000");
+        assert_ne!(st & 0x1, 0, "STATUS.FD full duplex");
+        // e1000e variant uses 82574L and a PCIe capability.
+        let e = E1000::new_e1000e(16);
+        assert_eq!(e.device_id(), 0x10D3);
+        assert!(e.config_caps().is_some(), "e1000e exposes PM+PCIe+MSI-X caps");
+    }
+}

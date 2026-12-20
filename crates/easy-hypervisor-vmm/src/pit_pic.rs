@@ -637,6 +637,49 @@ mod tests {
         panic!("non-strict PIT should fire without a programmed divisor");
     }
 
+    /// Golden 8259A initialisation sequence (ICW1..ICW4) and OCW1 mask readback, matching qemu
+    /// hw/intc/i8259.c: vector bases 0x20/0x28, slave on IRQ2, 8086 mode, IMR round-trips.
+    #[test]
+    fn golden_8259_icw_and_imr() {
+        let mut d = PitPic::new();
+        // Master ICW1 = 0x11 (edge, cascade, ICW4 needed), vector 0x20, slave on IRQ2, ICW4 0x01.
+        d.write(PIC1_CMD, 0x11);
+        d.write(PIC1_DATA, 0x20);
+        d.write(PIC1_DATA, 0x04);
+        d.write(PIC1_DATA, 0x01);
+        d.write(PIC1_DATA, 0x00);
+        // Slave ICW1..ICW4: vector 0x28, cascade identity 2, 8086.
+        d.write(PIC2_CMD, 0x11);
+        d.write(PIC2_DATA, 0x28);
+        d.write(PIC2_DATA, 0x02);
+        d.write(PIC2_DATA, 0x01);
+        d.write(PIC2_DATA, 0x00);
+        // OCW1: mask IRQ1 + IRQ3 on master, IRQ9 on slave; read back via OCW1 read (0x21/0xa1).
+        d.write(PIC1_DATA, 0x0A);
+        assert_eq!(d.read(PIC1_DATA), 0x0A, "master IMR readback");
+        d.write(PIC2_DATA, 0x02);
+        assert_eq!(d.read(PIC2_DATA), 0x02, "slave IMR readback");
+        // Unmasked IRQ0 -> vector 0x20; masked IRQ1 -> nothing; slave IRQ9 (IRQ2 on master) -> 0x28.
+        d.write(PIC1_DATA, 0x08); // unmask IRQ0, IRQ2; mask IRQ1, IRQ3
+        d.write(PIC2_DATA, 0x00);
+        d.write(PIT_CMD, 0x34);
+        d.write(PIT_CH0, (1193u16 & 0xff) as u8);
+        d.write(PIT_CH0, (1193u16 >> 8) as u8);
+        let mut v = None;
+        for _ in 0..5 { d.advance(1_000_000); if let Some(x) = d.pending_vector() { v = Some(x); break; } }
+        assert_eq!(v, Some(0x20), "IRQ0 vector 0x20");
+        d.eoi(true);
+        // Raise a slave line (IRQ9 -> slave bit1) and verify vector 0x28 + 1 = 0x29.
+        d.set_line(9, true);
+        assert_eq!(d.pending_vector(), Some(0x29), "slave IRQ9 vector 0x29");
+        d.set_line(9, false);
+        // Masked master IRQ1 never delivers.
+        d.write(PIC1_DATA, 0x0A);
+        d.set_line(1, true);
+        assert_eq!(d.pending_vector(), None, "masked IRQ1 not delivered");
+        d.set_line(1, false);
+    }
+
     #[test]
     fn pic_mask_blocks_irq() {
         let mut d = PitPic::new();

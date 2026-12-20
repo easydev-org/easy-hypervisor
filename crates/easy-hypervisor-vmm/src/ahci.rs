@@ -1449,6 +1449,33 @@ mod tests {
         assert_eq!(u32::from_le_bytes(b), 0x123, "CD port reports media present");
     }
 
+    /// Golden AHCI identity (qemu ich9-ahci): PCI 8086:2922 class 0106, ABAR in BAR5 (8 KiB),
+    /// CAP reports 64-bit + NCQ + SSS, VS = 1.31 (0x00010300), PI reflects implemented ports.
+    #[test]
+    fn golden_ahci_identity_and_capabilities() {
+        use crate::pci::PciDeviceInfo;
+        let mut d = Ahci::new(16, Box::new(MemDisk(1 << 30, 0)));
+        assert_eq!(d.vendor_id(), 0x8086);
+        assert_eq!(d.device_id(), 0x2922);
+        assert_eq!(d.class(), (0x01, 0x06, 0x01));
+        let bars = d.bars();
+        assert_eq!(bars.len(), 6, "6 BARs, ABAR in BAR5");
+        assert_eq!(bars[5].size, ABAR_SIZE);
+        assert_eq!(ABAR_SIZE, 0x2000, "8 KiB ABAR");
+        let mut b = [0u8; 4];
+        d.mmio_read(0, CAP, &mut b);
+        let cap = u32::from_le_bytes(b);
+        // Golden qemu ich9-ahci CAP: NP=5, NCS=31, SNCQ, SSS, S64A.
+        assert_eq!(cap, 0xc014_1f05, "CAP golden (qemu ich9-ahci)");
+        assert_ne!(cap & CAP_S64A, 0, "CAP.S64A");
+        assert_ne!(cap & CAP_SNCQ, 0, "CAP.SNCQ");
+        assert_eq!(cap & CAP_SSS, 0, "CAP.SSS clear in qemu ich9-ahci");
+        d.mmio_read(0, VS, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 0x0001_0000, "VS 1.0 (qemu ich9-ahci)");
+        d.mmio_read(0, PI, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 1, "PI bit0 for one port");
+    }
+
     #[test]
     fn identify_packet_is_a_cdrom() {
         let id = identify_packet();

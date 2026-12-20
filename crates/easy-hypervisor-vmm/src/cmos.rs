@@ -461,6 +461,36 @@ mod tests {
         assert_eq!(rd(&mut c, 0x5d), 0x00);
     }
 
+    /// Golden MC146818 register A/B/C/D reset and read/write semantics (qemu hw/rtc/mc146818rtc.c):
+    /// A and B are stored; C returns and clears latched flags; D reads 0x80 (VRT battery valid).
+    #[test]
+    fn golden_registers_a_b_c_d() {
+        let mut c = Cmos::new(1 << 30, 0);
+        // Reg D reset value: VRT bit (0x80) set.
+        assert_eq!(rd(&mut c, 0x0D), 0x80, "reg D VRT set on reset");
+        // Reg A low nibble is the rate-select field; writing 0x2D stores 0x2D.
+        c.write_index(0x0A);
+        c.write_data(0x2D);
+        assert_eq!(rd(&mut c, 0x0A) & 0x0F, 0x0D, "reg A rate select round-trips");
+        // Reg B NMI-disable bit (0x80) is not stored (the bit is a port-0x70 NMI mask in qemu).
+        c.write_index(0x0B);
+        c.write_data(0x42);
+        assert_eq!(rd(&mut c, 0x0B), 0x42, "reg B PIE + 24h round-trips");
+        // Reg C reads 0 initially and writes are ignored.
+        assert_eq!(rd(&mut c, 0x0C), 0x00, "reg C clear at reset");
+        c.write_index(0x0C);
+        c.write_data(0xFF);
+        assert_eq!(rd(&mut c, 0x0C), 0x00, "reg C is read-only");
+        // Reg D is read-only too.
+        c.write_index(0x0D);
+        c.write_data(0x00);
+        assert_eq!(rd(&mut c, 0x0D), 0x80, "reg D is read-only");
+        // Status reg B bit0 (DST) / bit1 (24h) / bit7 (SET) are plain storage bits.
+        c.write_index(0x0B);
+        c.write_data(0x02);
+        assert_eq!(rd(&mut c, 0x0B), 0x02, "24h bit round-trips");
+    }
+
     #[test]
     fn base_memory_640k() {
         let mut c = Cmos::new(1 << 30, 0);
