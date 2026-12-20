@@ -344,11 +344,17 @@ impl MicroVm {
             {
                 let p = layout.plan.require("virtio-scsi")?;
                 let core = crate::virtio_extra::build_scsi_core(config)?;
+                let gsi = layout
+                    .virtio_extra
+                    .iter()
+                    .find(|(n, _, _)| *n == "virtio-scsi")
+                    .map(|(_, _, g)| *g)
+                    .unwrap_or(PCI_BLK_GSI);
                 br.add(
                     p.bus,
                     p.dev,
                     p.func,
-                    Box::new(crate::virtio_core::VirtioPci::new(core, PCI_BLK_GSI)),
+                    Box::new(crate::virtio_core::VirtioPci::new(core, gsi)),
                 );
                 tracing::info!("pc: virtio-scsi controller ({} LUNs)", config.resolved_disks().len() + config.cdroms.len());
             }
@@ -1201,11 +1207,17 @@ impl MicroVm {
             {
                 let p = layout.plan.require("virtio-scsi")?;
                 let core = crate::virtio_extra::build_scsi_core(config)?;
+                let gsi = layout
+                    .virtio_extra
+                    .iter()
+                    .find(|(n, _, _)| *n == "virtio-scsi")
+                    .map(|(_, _, g)| *g)
+                    .unwrap_or(PCI_BLK_GSI);
                 br.add(
                     p.bus,
                     p.dev,
                     p.func,
-                    Box::new(crate::virtio_core::VirtioPci::new(core, PCI_BLK_GSI)),
+                    Box::new(crate::virtio_core::VirtioPci::new(core, gsi)),
                 );
                 tracing::info!("pc(kernel): virtio-scsi controller");
             }

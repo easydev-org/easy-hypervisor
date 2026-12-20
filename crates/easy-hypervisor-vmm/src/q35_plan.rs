@@ -63,6 +63,8 @@ pub struct Q35Layout {
     pub blk_legacy: bool,
     /// True when the disks are served by a virtio-scsi controller (`[storage] controller = "virtio-scsi"`).
     pub virtio_scsi: bool,
+    /// Extra `[virtio.scsi]` request queues when the SCSI device is added via `[virtio.scsi]`.
+    pub virtio_scsi_queues: u16,
     /// True when the boot disk is ALSO exposed as NVMe (`create_pc_kernel`).
     pub nvme_primary: bool,
     /// True when the primary boot disk is NVMe on slot 2 (for guests with only an NVMe driver).
@@ -130,6 +132,7 @@ impl Q35Layout {
         let mut virtio_blk = false;
         let mut blk_legacy = false;
         let mut virtio_scsi = false;
+        let mut virtio_scsi_queues: u16 = 0;
         let mut nvme_primary = false;
         let mut primary_nvme = false;
         if kernel_boot {
@@ -276,6 +279,8 @@ impl Q35Layout {
                     )));
                 }
                 // A static name is required by PlannedPci; map each known device to its literal.
+                // [virtio.scsi] with a non-scsi storage controller: attach a SCSI controller
+                // (disks stay on their controller; the SCSI LUNs come from config.disks/cdroms).
                 let static_name: &'static str = match name {
                     "virtio-rng" => "virtio-rng",
                     "virtio-serial" => "virtio-serial",
@@ -290,6 +295,10 @@ impl Q35Layout {
                 };
                 let gsi = next_gsi + i as u32;
                 plan.place_intx(static_name, Placement::new(0, slot, 0), gsi)?;
+                if static_name == "virtio-scsi" {
+                    virtio_scsi = true;
+                    virtio_scsi_queues = config.virtio.scsi.queues;
+                }
                 virtio_extra.push((static_name, Placement::new(0, slot, 0), gsi));
             }
         }
@@ -305,6 +314,7 @@ impl Q35Layout {
             virtio_blk,
             blk_legacy,
             virtio_scsi,
+            virtio_scsi_queues,
             nvme_primary,
             primary_nvme,
             cloud_seed,
