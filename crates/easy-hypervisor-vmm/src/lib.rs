@@ -494,185 +494,184 @@ fn setup_irqchip(
     // in-kernel irqchip + IOAPIC + PIT. THE PIT IS NOT OPTIONAL: MEASURED, without it the kernel
     // stalls at `tsc: Unable to calibrate against PIT` / `No reference (HPET/PMTIMER) available`
     // and never reaches userspace - it needs a timer to calibrate the TSC.
-    if true {
-        // KVM_CAP_SPLIT_IRQCHIP (userspace PIC/IOAPIC + in-kernel LAPIC) is an ALTERNATIVE to
-        // KVM_CREATE_IRQCHIP — enabling it after create_irq_chip returns EEXIST. qemu microvm uses this by
-        // default (default_kernel_irqchip_split=true), and in this pod it is what lets -smp 2 boot to login
-        // (our in-kernel-irqchip path freezes at kernel_init_freeable). Selected by `machine.irqchip`.
-        if use_split {
-            // ORDER MATTERS (Cloud Hypervisor create_hypervisor_vm does identity-map -> tss -> split in that
-            // order): set the identity-map and real-mode TSS addresses BEFORE enabling split-irqchip. With
-            // split-irqchip KVM keeps the realmode/BIOS INT emulation, which needs the TSS page; setting
-            // them after the split cap (as we did) could leave that path unconfigured. Same constants as
-            // qemu/CH (KVM_IDENTITY_MAP_START=0xfffbc000, KVM_TSS_START=0xfffbd000).
-            let identity: u64 = 0xfffbc000;
-            let tss: u64 = 0xfffbd000;
-            let _ = vm.set_identity_map_address(identity);
-            let _ = vm.set_tss_address(tss as usize);
-            // Enable before any vCPU. args[0] = number of GSI lines routed to the userspace IOAPIC.
-            let mut caps: kvm_bindings::kvm_enable_cap = Default::default();
-            caps.cap = kvm_bindings::KVM_CAP_SPLIT_IRQCHIP;
-            caps.args[0] = 24;
-            vm.enable_cap(&caps)
-                .map_err(|e| VmmError::Kvm(format!("SPLIT_IRQCHIP: {e}")))?;
-            tracing::info!("KVM_CAP_SPLIT_IRQCHIP enabled (userspace IOAPIC, 24 lines)");
+    // KVM_CAP_SPLIT_IRQCHIP (userspace PIC/IOAPIC + in-kernel LAPIC) is an ALTERNATIVE to
+    // KVM_CREATE_IRQCHIP — enabling it after create_irq_chip returns EEXIST. qemu microvm uses this by
+    // default (default_kernel_irqchip_split=true), and in this pod it is what lets -smp 2 boot to login
+    // (our in-kernel-irqchip path freezes at kernel_init_freeable). Selected by `machine.irqchip`.
+    if use_split {
+        // ORDER MATTERS (Cloud Hypervisor create_hypervisor_vm does identity-map -> tss -> split in that
+        // order): set the identity-map and real-mode TSS addresses BEFORE enabling split-irqchip. With
+        // split-irqchip KVM keeps the realmode/BIOS INT emulation, which needs the TSS page; setting
+        // them after the split cap (as we did) could leave that path unconfigured. Same constants as
+        // qemu/CH (KVM_IDENTITY_MAP_START=0xfffbc000, KVM_TSS_START=0xfffbd000).
+        let identity: u64 = 0xfffbc000;
+        let tss: u64 = 0xfffbd000;
+        let _ = vm.set_identity_map_address(identity);
+        let _ = vm.set_tss_address(tss as usize);
+        // Enable before any vCPU. args[0] = number of GSI lines routed to the userspace IOAPIC.
+        let mut caps: kvm_bindings::kvm_enable_cap = Default::default();
+        caps.cap = kvm_bindings::KVM_CAP_SPLIT_IRQCHIP;
+        caps.args[0] = 24;
+        vm.enable_cap(&caps)
+            .map_err(|e| VmmError::Kvm(format!("SPLIT_IRQCHIP: {e}")))?;
+        tracing::info!("KVM_CAP_SPLIT_IRQCHIP enabled (userspace IOAPIC, 24 lines)");
+    } else {
+        vm.create_irq_chip()
+            .map_err(|e| VmmError::Kvm(e.to_string()))?;
+    }
+    // = MODERN x2APIC ONLY: no legacy xAPIC/MMIO path =============================
+    // easy-hypervisor targets only the modern interrupt model. Enable KVM's x2APIC API with 32-bit
+    // IDs so the guest's `x2apic enabled` mode is fully supported, and pin the max APIC id
+    // to our single vCPU (id 0) so CPUID, MADT and the vCPUs all agree.
+    {
+        let mut cap: kvm_bindings::kvm_enable_cap = Default::default();
+        cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
+        // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
+        cap.args[0] = 0b11;
+        match vm.enable_cap(&cap) {
+            Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
+            Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
+        }
+        let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
+        cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
+        // KVM_CREATE_VCPU(id) requires id <= max_vcpu_id. MEASURED: setting this to vcpus-1 (=1 for
+        // a 2-vCPU guest) made the AP bring-up unreliable / fail ("AP #1 failed"); using the host
+        // maximum (what shipped and passed) is correct — KVM only needs id <= max and the guest
+        // drives INIT/SIPI. Keep the host maximum.
+        cap2.args[0] = max_vcpu_id.max(1);
+        match vm.enable_cap(&cap2) {
+            Ok(()) => tracing::info!(max_vcpu_id = cap2.args[0], "KVM_CAP_MAX_VCPU_ID enabled"),
+            Err(e) => {
+                tracing::warn!(max_vcpu_id = cap2.args[0], err = %e, "KVM_CAP_MAX_VCPU_ID enable failed")
+            }
+        }
+        // TSC-DEADLINE TIMER: a modern per-vCPU clock event on x2APIC + TSC guests. KVM exposes it as a
+        // plain capability (checked on the VM fd) — NOT an enable-cap. MEASURED: calling
+        // enable_cap(KVM_CAP_TSC_DEADLINE_TIMER) returns EINVAL, so TSC_DEADLINE was never advertised
+        // (leaf1 ECX bit24 = 0) and the guest fell back to a PIT/LAPIC tick that does not fire once a
+        // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
+        // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
+        if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0 {
+            tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
+            TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
         } else {
-            vm.create_irq_chip()
-                .map_err(|e| VmmError::Kvm(e.to_string()))?;
-        }
-        // = MODERN x2APIC ONLY: no legacy xAPIC/MMIO path =============================
-        // easy-hypervisor targets only the modern interrupt model. Enable KVM's x2APIC API with 32-bit
-        // IDs so the guest's `x2apic enabled` mode is fully supported, and pin the max APIC id
-        // to our single vCPU (id 0) so CPUID, MADT and the vCPUs all agree.
-        {
-            let mut cap: kvm_bindings::kvm_enable_cap = Default::default();
-            cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
-            // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
-            cap.args[0] = 0b11;
-            match vm.enable_cap(&cap) {
-                Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
-                Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
-            }
-            let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
-            cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
-            // KVM_CREATE_VCPU(id) requires id <= max_vcpu_id. MEASURED: setting this to vcpus-1 (=1 for
-            // a 2-vCPU guest) made the AP bring-up unreliable / fail ("AP #1 failed"); using the host
-            // maximum (what shipped and passed) is correct — KVM only needs id <= max and the guest
-            // drives INIT/SIPI. Keep the host maximum.
-            cap2.args[0] = max_vcpu_id.max(1);
-            match vm.enable_cap(&cap2) {
-                Ok(()) => tracing::info!(max_vcpu_id = cap2.args[0], "KVM_CAP_MAX_VCPU_ID enabled"),
-                Err(e) => {
-                    tracing::warn!(max_vcpu_id = cap2.args[0], err = %e, "KVM_CAP_MAX_VCPU_ID enable failed")
-                }
-            }
-            // TSC-DEADLINE TIMER: a modern per-vCPU clock event on x2APIC + TSC guests. KVM exposes it as a
-            // plain capability (checked on the VM fd) — NOT an enable-cap. MEASURED: calling
-            // enable_cap(KVM_CAP_TSC_DEADLINE_TIMER) returns EINVAL, so TSC_DEADLINE was never advertised
-            // (leaf1 ECX bit24 = 0) and the guest fell back to a PIT/LAPIC tick that does not fire once a
-            // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
-            // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
-            if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0 {
-                tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
-                TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                tracing::warn!("KVM_CAP_TSC_DEADLINE_TIMER NOT available");
-            }
-        }
-        // qemu always reads the KVM clock after creating the irqchip (kvmclock_create + get_clock). It
-        // initializes KVM's in-kernel clock subsystem early; skipping it can leave the LAPIC/timer clock
-        // base uninitialized so an idle (HLT) vCPU's one-shot timer never fires. Do the same.
-        {
-            let _ = vm.get_clock();
-        }
-        // PIT is required on the in-kernel irqchip path (TSC calibration). With SPLIT_IRQCHIP the in-kernel
-        // PIT can't be created (it needs the in-kernel PIC/IOAPIC) -> create_pit2 returns ENOENT.
-        if cfg.pit && !use_split {
-            // KVM_PIT_SPEAKER_DUMMY: port 0x61 (the PC speaker control) is written by the kernel
-            // during timer setup; without this flag that write becomes a VM exit we must handle,
-            // and the timer calibration stalls. Firecracker sets exactly this.
-            let mut pit = kvm_bindings::kvm_pit_config::default();
-            pit.flags = kvm_bindings::KVM_PIT_SPEAKER_DUMMY;
-            vm.create_pit2(pit)
-                .map_err(|e| VmmError::Kvm(e.to_string()))?;
-        }
-        // GSI routing (needed with in-kernel irqchip so GSI0/1/2 and the IOAPIC pins are wired):
-        // qemu installs this; without it a GSI may have no route and IRQFD/IRQ_LINE go nowhere.
-        // With SPLIT_IRQCHIP the PIC/IOAPIC are in userspace, so IRQCHIP routing returns ENOENT — skip it
-        // (the userspace IOAPIC would service GSIs 0-23 instead).
-        if !use_split {
-            const IOAPIC: u32 = 2;
-            let mut routes: Vec<(u32, u32, u32)> = Vec::new();
-            // Every GSI 0..23 -> IOAPIC pin i. This EXACTLY includes GSI2, which the guest routes its
-            // IRQ0 timer to via the MADT ISO override (IRQ0->GSI2). The previous version skipped GSI2
-            // (`i != 2`) and added GSI0 twice (PIC + IOAPIC) — a malformed table that left the guest's
-            // timer line (GSI2) with NO route, so the 8254/PIT tick never reached the guest and its
-            // clockevent stopped. A modern x2APIC guest programs the IOAPIC itself; only the IOAPIC
-            // routes are needed here (no separate PIC pin routes for the same GSI).
-            // Match qemu's kvm_pc_setup_irq_routing() exactly:
-            //   * GSI 0 (ISA IRQ0 / PIT) -> IOAPIC pin 2 (the MADT INT_SRC_OVR IRQ0->GSI2 means the
-            //     guest programs IOAPIC pin 2 for its timer; qemu wires the PIT's GSI0 there).
-            //   * GSI 2 is NOT routed at all: qemu skips it for both PIC and IOAPIC because GSI2 on
-            //     the PIC is the slave-cascade pin, not a device line.
-            //   * every other GSI i -> IOAPIC pin i.
-            for i in 0..24u32 {
-                if i == 2 {
-                    continue;
-                }
-                let pin = if i == 0 { 2 } else { i };
-                routes.push((i, IOAPIC, pin));
-            }
-            // ALSO route the legacy ISA IRQs through the 8259 PICs. KVM delivers a KVM_IRQ_LINE to
-            // BOTH the in-kernel PIC and the IOAPIC only when a route exists for each: "Not possible to
-            // detect if the guest uses the PIC or the IOAPIC. So set the bit in both"
-            // (virt/kvm/irq_comm.c). With IOAPIC-only routes, a 16-bit real-mode guest — SeaBIOS's own
-            // int16 keyboard handler hooks IRQ1 through the PIC — never saw the keyboard interrupt and
-            // spun forever in `dequeue_key`'s yield_toirq() (MEASURED: KolibriOS and ReactOS both stuck
-            // at cs=0xf000 rip=0xbdd5 with IF=1 and the scancode still sitting in the i8042). qemu's
-            // kvm_irqchip_add_irq_route installs exactly this second set: IRQ 0..7 on the PIC master,
-            // 8..15 on the slave. KVM_IRQCHIP_PIC_MASTER/SLAVE are 0/1.
-            const PIC_MASTER: u32 = 0;
-            const PIC_SLAVE: u32 = 1;
-            for i in 0..16u32 {
-                if i == 2 {
-                    // qemu: the cascade pin (PIC master pin 2) has no GSI route of its own. Routing
-                    // GSI2 to PIC pin 2 let an early GSI2/PIT edge be delivered by the in-kernel
-                    // 8259 while the guest still had irq_base=0 (vector 0 = #DE), which crashed the
-                    // 7.0 microvm guest right after local_irq_enable() with "Oops: divide error".
-                    continue;
-                }
-                if i < 8 {
-                    routes.push((i, PIC_MASTER, i));
-                } else {
-                    routes.push((i, PIC_SLAVE, i - 8));
-                }
-            }
-            let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len())
-                .map_err(|e| VmmError::Kvm(e.to_string()))?;
-            for (slot, &(gsi, chip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
-                slot.gsi = gsi;
-                slot.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
-                slot.flags = 0;
-                slot.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
-                    irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip: chip, pin },
-                };
-            }
-            vm.set_gsi_routing(&routing)
-                .map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
-            tracing::info!(count = routes.len(), "gsi routing installed");
-        } else {
-            // SPLIT IRQCHIP: qemu still installs GSI routing — one MSI route per IOAPIC pin (GSI 0..23),
-            // each pointing at the BSP LAPIC — because the userspace IOAPIC raises a GSI by SIGNALING that
-            // route (KVM_SIGNAL_MSI), and the kernel needs the route to exist to deliver it to a LAPIC
-            // (kvm_arch_init_irq_routing "reserve MSI routes for signaling interrupts to the local apics").
-            // Without these, a userspace-IOAPIC-delivered interrupt (timer GSI2, serial GSI4, ...) has no
-            // route and is dropped, which is how the 2-vCPU boot wedges. We build MSI routes for GSI 0..23.
-            let mut entries: Vec<kvm_bindings::kvm_irq_routing_entry> = Vec::new();
-            for gsi in 0..24u32 {
-                let mut e: kvm_bindings::kvm_irq_routing_entry = Default::default();
-                e.gsi = gsi;
-                e.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
-                e.flags = 0;
-                // qemu sets the reserved split MSI routes with address_lo=0/data=0 (a pure reservation;
-                // the real address/vector is supplied per-call to KVM_SIGNAL_MSI). Match it.
-                e.u.msi = kvm_bindings::kvm_irq_routing_msi {
-                    address_lo: 0,
-                    address_hi: 0,
-                    data: 0,
-                    ..Default::default()
-                };
-                entries.push(e);
-            }
-            let mut routing = kvm_bindings::KvmIrqRouting::new(entries.len())
-                .map_err(|e| VmmError::Kvm(e.to_string()))?;
-            for (slot, ent) in routing.as_mut_slice().iter_mut().zip(entries.iter()) {
-                *slot = *ent;
-            }
-            vm.set_gsi_routing(&routing)
-                .map_err(|e| VmmError::Kvm(format!("set_gsi_routing(split): {e}")))?;
-            tracing::info!("split gsi routing installed (24 MSI routes to LAPIC)");
+            tracing::warn!("KVM_CAP_TSC_DEADLINE_TIMER NOT available");
         }
     }
+    // qemu always reads the KVM clock after creating the irqchip (kvmclock_create + get_clock). It
+    // initializes KVM's in-kernel clock subsystem early; skipping it can leave the LAPIC/timer clock
+    // base uninitialized so an idle (HLT) vCPU's one-shot timer never fires. Do the same.
+    {
+        let _ = vm.get_clock();
+    }
+    // PIT is required on the in-kernel irqchip path (TSC calibration). With SPLIT_IRQCHIP the in-kernel
+    // PIT can't be created (it needs the in-kernel PIC/IOAPIC) -> create_pit2 returns ENOENT.
+    if cfg.pit && !use_split {
+        // KVM_PIT_SPEAKER_DUMMY: port 0x61 (the PC speaker control) is written by the kernel
+        // during timer setup; without this flag that write becomes a VM exit we must handle,
+        // and the timer calibration stalls. Firecracker sets exactly this.
+        let mut pit = kvm_bindings::kvm_pit_config::default();
+        pit.flags = kvm_bindings::KVM_PIT_SPEAKER_DUMMY;
+        vm.create_pit2(pit)
+            .map_err(|e| VmmError::Kvm(e.to_string()))?;
+    }
+    // GSI routing (needed with in-kernel irqchip so GSI0/1/2 and the IOAPIC pins are wired):
+    // qemu installs this; without it a GSI may have no route and IRQFD/IRQ_LINE go nowhere.
+    // With SPLIT_IRQCHIP the PIC/IOAPIC are in userspace, so IRQCHIP routing returns ENOENT — skip it
+    // (the userspace IOAPIC would service GSIs 0-23 instead).
+    if !use_split {
+        const IOAPIC: u32 = 2;
+        let mut routes: Vec<(u32, u32, u32)> = Vec::new();
+        // Every GSI 0..23 -> IOAPIC pin i. This EXACTLY includes GSI2, which the guest routes its
+        // IRQ0 timer to via the MADT ISO override (IRQ0->GSI2). The previous version skipped GSI2
+        // (`i != 2`) and added GSI0 twice (PIC + IOAPIC) — a malformed table that left the guest's
+        // timer line (GSI2) with NO route, so the 8254/PIT tick never reached the guest and its
+        // clockevent stopped. A modern x2APIC guest programs the IOAPIC itself; only the IOAPIC
+        // routes are needed here (no separate PIC pin routes for the same GSI).
+        // Match qemu's kvm_pc_setup_irq_routing() exactly:
+        //   * GSI 0 (ISA IRQ0 / PIT) -> IOAPIC pin 2 (the MADT INT_SRC_OVR IRQ0->GSI2 means the
+        //     guest programs IOAPIC pin 2 for its timer; qemu wires the PIT's GSI0 there).
+        //   * GSI 2 is NOT routed at all: qemu skips it for both PIC and IOAPIC because GSI2 on
+        //     the PIC is the slave-cascade pin, not a device line.
+        //   * every other GSI i -> IOAPIC pin i.
+        for i in 0..24u32 {
+            if i == 2 {
+                continue;
+            }
+            let pin = if i == 0 { 2 } else { i };
+            routes.push((i, IOAPIC, pin));
+        }
+        // ALSO route the legacy ISA IRQs through the 8259 PICs. KVM delivers a KVM_IRQ_LINE to
+        // BOTH the in-kernel PIC and the IOAPIC only when a route exists for each: "Not possible to
+        // detect if the guest uses the PIC or the IOAPIC. So set the bit in both"
+        // (virt/kvm/irq_comm.c). With IOAPIC-only routes, a 16-bit real-mode guest — SeaBIOS's own
+        // int16 keyboard handler hooks IRQ1 through the PIC — never saw the keyboard interrupt and
+        // spun forever in `dequeue_key`'s yield_toirq() (MEASURED: KolibriOS and ReactOS both stuck
+        // at cs=0xf000 rip=0xbdd5 with IF=1 and the scancode still sitting in the i8042). qemu's
+        // kvm_irqchip_add_irq_route installs exactly this second set: IRQ 0..7 on the PIC master,
+        // 8..15 on the slave. KVM_IRQCHIP_PIC_MASTER/SLAVE are 0/1.
+        const PIC_MASTER: u32 = 0;
+        const PIC_SLAVE: u32 = 1;
+        for i in 0..16u32 {
+            if i == 2 {
+                // qemu: the cascade pin (PIC master pin 2) has no GSI route of its own. Routing
+                // GSI2 to PIC pin 2 let an early GSI2/PIT edge be delivered by the in-kernel
+                // 8259 while the guest still had irq_base=0 (vector 0 = #DE), which crashed the
+                // 7.0 microvm guest right after local_irq_enable() with "Oops: divide error".
+                continue;
+            }
+            if i < 8 {
+                routes.push((i, PIC_MASTER, i));
+            } else {
+                routes.push((i, PIC_SLAVE, i - 8));
+            }
+        }
+        let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len())
+            .map_err(|e| VmmError::Kvm(e.to_string()))?;
+        for (slot, &(gsi, chip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
+            slot.gsi = gsi;
+            slot.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
+            slot.flags = 0;
+            slot.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
+                irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip: chip, pin },
+            };
+        }
+        vm.set_gsi_routing(&routing)
+            .map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
+        tracing::info!(count = routes.len(), "gsi routing installed");
+    } else {
+        // SPLIT IRQCHIP: qemu still installs GSI routing — one MSI route per IOAPIC pin (GSI 0..23),
+        // each pointing at the BSP LAPIC — because the userspace IOAPIC raises a GSI by SIGNALING that
+        // route (KVM_SIGNAL_MSI), and the kernel needs the route to exist to deliver it to a LAPIC
+        // (kvm_arch_init_irq_routing "reserve MSI routes for signaling interrupts to the local apics").
+        // Without these, a userspace-IOAPIC-delivered interrupt (timer GSI2, serial GSI4, ...) has no
+        // route and is dropped, which is how the 2-vCPU boot wedges. We build MSI routes for GSI 0..23.
+        let mut entries: Vec<kvm_bindings::kvm_irq_routing_entry> = Vec::new();
+        for gsi in 0..24u32 {
+            let mut e: kvm_bindings::kvm_irq_routing_entry = Default::default();
+            e.gsi = gsi;
+            e.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
+            e.flags = 0;
+            // qemu sets the reserved split MSI routes with address_lo=0/data=0 (a pure reservation;
+            // the real address/vector is supplied per-call to KVM_SIGNAL_MSI). Match it.
+            e.u.msi = kvm_bindings::kvm_irq_routing_msi {
+                address_lo: 0,
+                address_hi: 0,
+                data: 0,
+                ..Default::default()
+            };
+            entries.push(e);
+        }
+        let mut routing = kvm_bindings::KvmIrqRouting::new(entries.len())
+            .map_err(|e| VmmError::Kvm(e.to_string()))?;
+        for (slot, ent) in routing.as_mut_slice().iter_mut().zip(entries.iter()) {
+            *slot = *ent;
+        }
+        vm.set_gsi_routing(&routing)
+            .map_err(|e| VmmError::Kvm(format!("set_gsi_routing(split): {e}")))?;
+        tracing::info!("split gsi routing installed (24 MSI routes to LAPIC)");
+    }
+
     Ok(())
 }
 

@@ -233,19 +233,17 @@ impl VirtioNetMmio {
                 // free. MEASURED (Solaris): its `vtionet` refuses to attach unless the device offers
                 // indirect descriptors ("indirect descriptors are not available"), so a virtio-net
                 // without it fails vtionet_attach. Offer it so vtionet (and other strict drivers) bind.
-                let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28);
-                if true {
-                    // Solaris-family drivers (illumos vioif, Solaris vtionet) set the primary MAC via the
-                    // control virtqueue (MAC_ADDR_SET) during bring-up; offer CTRL_VQ+CTRL_RX+CTRL_MAC_ADDR+
-                    // MRG_RXBUF (bits 15,17,18,22,23), matching qemu's virtio-net-pci feature set.
-                    base |= (1u32 << 15)   // MRG_RXBUF
-                        | (1u32 << 17)     // CTRL_VQ
-                        | (1u32 << 18)     // CTRL_RX
-                        | (1u32 << 19)     // CTRL_VLAN
-                        | (1u32 << 23);    // CTRL_MAC_ADDR
-                    if self.queue_pairs > 1 {
-                        base |= 1u32 << 22; // MQ: VIRTIO_NET_F_MQ=22
-                    }
+                // Solaris-family drivers (illumos vioif, Solaris vtionet) set the primary MAC via the
+                // control virtqueue (MAC_ADDR_SET) during bring-up; offer CTRL_VQ+CTRL_RX+CTRL_MAC_ADDR+
+                // MRG_RXBUF (bits 15,17,18,19,23), matching qemu's virtio-net-pci feature set.
+                let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28)
+                    | (1u32 << 15)   // MRG_RXBUF
+                    | (1u32 << 17)   // CTRL_VQ
+                    | (1u32 << 18)   // CTRL_RX
+                    | (1u32 << 19)   // CTRL_VLAN
+                    | (1u32 << 23);  // CTRL_MAC_ADDR
+                if self.queue_pairs > 1 {
+                    base |= 1u32 << 22; // MQ: VIRTIO_NET_F_MQ=22
                 }
                 base
             }
@@ -270,10 +268,8 @@ impl VirtioNetMmio {
             .copy_from_slice(&VIRTIO_NET_S_LINK_UP.to_le_bytes());
         // max_virtqueue_pairs: when CTRL_VQ is offered, Solaris-family vioif requires a valid,
         // non-zero pairs count (it MANDATES MQ with CTRL_VQ per virtio-net: "MQ requires CTRL_VQ") and
-        // fails attach with "invalid max_virtqueue_pairs (0)" otherwise. We serve one pair.
-        if true {
-            c[8..10].copy_from_slice(&self.queue_pairs.to_le_bytes()); // max_virtqueue_pairs
-        }
+        // fails attach with "invalid max_virtqueue_pairs (0)" otherwise.
+        c[8..10].copy_from_slice(&self.queue_pairs.to_le_bytes()); // max_virtqueue_pairs
         out.extend_from_slice(&c);
     }
 
