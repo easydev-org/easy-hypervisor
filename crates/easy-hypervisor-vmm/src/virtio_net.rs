@@ -858,6 +858,33 @@ mod tests {
         u32::from_le_bytes(b)
     }
 
+    /// Golden CPU-visible surface of virtio-net (closed model vs qemu virtio-net-device):
+    /// exact feature word 0/1 bits and config-space layout.
+    #[test]
+    fn golden_feature_bits_and_config_layout() {
+        let mut d = dev();
+        let m = mem();
+        d.write(DEVICE_FEATURES_SEL, &0u32.to_le_bytes(), &m);
+        let mut f0 = [0u8; 4];
+        d.read(DEVICE_FEATURES, &mut f0);
+        let f0 = u32::from_le_bytes(f0);
+        // MAC(5) | MRG_RXBUF(15) | STATUS(16) | CTRL_VQ(17) | CTRL_RX(18) | CTRL_VLAN(19) |
+        // CTRL_MAC_ADDR(23) | RING_INDIRECT_DESC(28)
+        let expect = (1 << 5) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19)
+            | (1 << 23) | (1 << 28);
+        assert_eq!(f0, expect, "feature word 0 golden");
+        d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
+        let mut f1 = [0u8; 4];
+        d.read(DEVICE_FEATURES, &mut f1);
+        assert_eq!(u32::from_le_bytes(f1), 1, "word 1 = VERSION_1 only");
+        let cfg = d.config_bytes();
+        assert_eq!(cfg.len(), 20, "virtio_net_config struct size");
+        assert_eq!(&cfg[0..6], &MAC, "mac[0..6]");
+        assert_eq!(u16::from_le_bytes([cfg[6], cfg[7]]), 1, "status link-up");
+        assert_eq!(u16::from_le_bytes([cfg[8], cfg[9]]), 1, "max_virtqueue_pairs=1");
+        assert_eq!(u16::from_le_bytes([cfg[10], cfg[11]]), 0, "mtu field 0 (no MTU feature)");
+    }
+
     #[test]
     fn probe_critical_registers() {
         let d = dev();
