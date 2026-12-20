@@ -1270,7 +1270,7 @@ impl MicroVm {
                 }
             }
         }
-        let _ = crate::vp::run_vp_with(
+        let _ = crate::exec::block_on(crate::vp::run_vp_async_borrowed(
             &mut bsp_hv,
             // before_run: cooperative yield, stop, pause + snapshot, top-of-loop IRQ drive, timer publish.
             move |v| {
@@ -1887,7 +1887,7 @@ impl MicroVm {
                 drop(d);
                 crate::vp::dispatch_from_action(action)
             },
-        );
+        ));
         // Flush the OVMF CFI pflash variable store back to the vars file so SetVariable persists
         // across boots (qemu parity). Only at a clean exit; an in-memory NVRAM still works within
         // a single boot, which covers OVMF's BootOrder writes + bootmgr's read-back.
