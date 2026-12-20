@@ -1162,7 +1162,7 @@ impl MicroVm {
         let lpc = layout.plan.require("ich9-lpc")?;
         br.add(lpc.bus, lpc.dev, lpc.func, Box::new(pci::LpcBridge::new()));
         let all_disks = config.resolved_disks();
-        if let Some(d) = all_disks.first() {
+        if let Some(d) = all_disks.first().filter(|_| !layout.virtio_scsi) {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let file = diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;

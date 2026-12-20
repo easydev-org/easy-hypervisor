@@ -279,7 +279,7 @@ fn write_sectors(lun: &mut ScsiLun, lba: u64, n: u64, data: &[u8]) -> ScsiResult
 
 /// virtio-scsi core.
 pub struct VirtioScsiCore {
-    /// queue 0 = control, 1..=n = request queues
+    /// queue 0 = control, 1 = event, 2..=2+n-1 = request queues (Linux layout: VQ_BASE = 2)
     queues: Vec<Ring>,
     pub luns: Vec<ScsiLun>,
     num_queues: u16,
@@ -291,7 +291,7 @@ impl VirtioScsiCore {
     pub fn new(luns: Vec<ScsiLun>, queues: u16) -> Self {
         let n = queues.clamp(1, 4);
         VirtioScsiCore {
-            queues: (0..(1 + n as usize)).map(|_| Ring::new()).collect(),
+            queues: (0..(2 + n as usize)).map(|_| Ring::new()).collect(),
             luns,
             num_queues: n,
             cdb_size: 32,
@@ -299,16 +299,17 @@ impl VirtioScsiCore {
         }
     }
 
-    /// Parse a LUN from the 8-byte SAM LUN field: flat space (byte 0 = LUN, rest 0) or
-    /// peripheral-device addressing (byte 0 = 0x40 | (lun >> 8), byte 1 = lun & 0xff).
+    /// Parse a LUN from the 8-byte SAM LUN field. Linux's virtio-scsi driver fills it as
+    /// peripheral-device addressing: `lun[0]=1`, `lun[1]=target id`, `lun[2]=0x40|(lun>>8)`,
+    /// `lun[3]=lun & 0xff` (virtio_scsi_init_hdr). Flat-space LUNs (`lun[0] = lun id`, rest 0) are
+    /// also accepted.
     fn parse_lun(b: &[u8]) -> u32 {
-        if b[0] & 0xc0 == 0xc0 {
-            // logical unit addressing: bits 8..13 of byte 0 + byte 1
-            ((b[0] as u32 & 0x3f) << 8) | b[1] as u32
-        } else if b[0] & 0xc0 == 0x40 {
+        if b[0] & 0xc0 == 0x40 || b[0] == 0x01 {
+            ((b[2] as u32 & 0x3f) << 8) | b[3] as u32
+        } else if b[0] & 0xc0 == 0xc0 {
             ((b[0] as u32 & 0x3f) << 8) | b[1] as u32
         } else {
-            ((b[0] as u32 & 0x3f) << 8) | b[1] as u32
+            b[0] as u32
         }
     }
 
@@ -327,18 +328,20 @@ impl VirtioScsiCore {
         }
         let luns = &mut self.luns;
         for (head, chain) in chains {
+            // Linux virtqueue layout (__virtscsi_add_cmd): device-readable request header, optional
+            // data-out; then device-writable RESPONSE header, then data-in. So the first writable
+            // descriptor is the response, the rest are data-in buffers.
             let mut req = Vec::new();
             let mut data_out = Vec::new();
             let mut in_descs: Vec<(u64, u32)> = Vec::new();
-            let last = chain.len().saturating_sub(1);
-            for (i, d) in chain.iter().enumerate() {
-                if i == last {
-                    break;
-                }
+            let mut resp_addr = 0u64;
+            let mut resp_len = 0u32;
+            let mut seen_writable = false;
+            for d in chain.iter() {
                 if d.flags & 2 == 0 {
                     let mut b = vec![0u8; d.len as usize];
                     if mem.read_bytes(d.addr, &mut b).is_ok() {
-                        if i == 0 || req.len() < REQ_LEN {
+                        if req.len() < REQ_LEN {
                             let need = REQ_LEN.saturating_sub(req.len());
                             req.extend_from_slice(&b[..need.min(b.len())]);
                             if b.len() > need {
@@ -348,18 +351,14 @@ impl VirtioScsiCore {
                             data_out.extend_from_slice(&b);
                         }
                     }
+                } else if !seen_writable {
+                    seen_writable = true;
+                    resp_addr = d.addr;
+                    resp_len = d.len;
                 } else {
                     in_descs.push((d.addr, d.len));
                 }
             }
-            let (resp_addr, resp_len) = chain
-                .iter()
-                .rev()
-                .find(|d| d.flags & 2 != 0)
-                .map(|d| (d.addr, d.len))
-                .unwrap_or((0, 0));
-            // The response descriptor (the chain's last descriptor) was excluded above, so every
-            // entry in `in_descs` is a data-in buffer.
             let data_in_max: usize = in_descs.iter().map(|(_, l)| *l as usize).sum();
             let resp = if req.len() < REQ_LEN {
                 ScsiResult {
@@ -468,8 +467,22 @@ impl VirtioDevice for VirtioScsiCore {
         out.extend_from_slice(&self.sense_size.to_le_bytes());
         out.extend_from_slice(&self.cdb_size.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // max_channel
-        out.extend_from_slice(&0xffffu16.to_le_bytes()); // max_target
+        out.extend_from_slice(&0u16.to_le_bytes()); // max_target = 0 (one target, LUNs 0..N-1)
         out.extend_from_slice(&(self.luns.len().saturating_sub(1) as u32).to_le_bytes()); // max_lun
+    }
+
+    /// Handle a guest write to the device config space (Linux writes cdb_size / sense_size during
+    /// probe; accept and clamp).
+    fn config_write(&mut self, off: u64, data: &[u8]) {
+        if data.len() < 4 {
+            return;
+        }
+        let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        match off {
+            20 => self.sense_size = v.clamp(8, 96),
+            24 => self.cdb_size = v.clamp(6, 32),
+            _ => {}
+        }
     }
     fn queues(&self) -> &[Ring] {
         &self.queues
@@ -480,6 +493,9 @@ impl VirtioDevice for VirtioScsiCore {
     fn notify(&mut self, qidx: usize, mem: &GuestMemoryMmap) -> bool {
         if qidx == 0 {
             self.process_control(mem)
+        } else if qidx == 1 {
+            // Event queue: we never raise asynchronous events, so just leave the buffers posted.
+            false
         } else if qidx < self.queues.len() {
             self.serve_queue(qidx, mem)
         } else {
@@ -598,15 +614,15 @@ mod tests {
     fn request_through_queue_returns_inquiry_and_response() {
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
         let mut d = VirtioScsiCore::new(vec![lun()], 1);
-        // request queue = 1
-        let q = &mut d.queues[1];
+        // request queue = 2 (0 = control, 1 = event)
+        let q = &mut d.queues[2];
         q.set_num(8);
         q.desc = 0x1000;
         q.avail = 0x2000;
         q.used = 0x3000;
         q.set_ready(true);
-        // chain: desc0 readable request @0x4000 (51 bytes), desc1 writable data-in @0x5000 (36),
-        // desc2 writable response @0x6000 (108)
+        // chain (Linux order): desc0 readable request @0x4000 (51 bytes), desc1 writable response
+        // @0x6000 (108), desc2 writable data-in @0x5000 (36)
         let mut req = vec![0u8; REQ_LEN];
         req[19] = SCSI_OP_INQUIRY;
         req[19 + 4] = 36;
@@ -617,20 +633,20 @@ mod tests {
         de[8..12].copy_from_slice(&(REQ_LEN as u32).to_le_bytes());
         de[12..14].copy_from_slice(&1u16.to_le_bytes()); // NEXT
         de[14..16].copy_from_slice(&1u16.to_le_bytes());
-        // d1
-        de[16..24].copy_from_slice(&0x5000u64.to_le_bytes());
-        de[24..28].copy_from_slice(&36u32.to_le_bytes());
+        // d1: response (first writable)
+        de[16..24].copy_from_slice(&0x6000u64.to_le_bytes());
+        de[24..28].copy_from_slice(&(RESP_LEN as u32).to_le_bytes());
         de[28..30].copy_from_slice(&3u16.to_le_bytes()); // NEXT | WRITE
         de[30..32].copy_from_slice(&2u16.to_le_bytes());
-        // d2
-        de[32..40].copy_from_slice(&0x6000u64.to_le_bytes());
-        de[40..44].copy_from_slice(&(RESP_LEN as u32).to_le_bytes());
+        // d2: data-in
+        de[32..40].copy_from_slice(&0x5000u64.to_le_bytes());
+        de[40..44].copy_from_slice(&36u32.to_le_bytes());
         de[44..46].copy_from_slice(&2u16.to_le_bytes()); // WRITE
         m.write_slice(&de, GuestAddress(0x1000)).unwrap();
         m.write_slice(&1u16.to_le_bytes(), GuestAddress(0x2002)).unwrap();
         m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x2004)).unwrap();
         m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x3002)).unwrap();
-        assert!(d.notify(1, &m));
+        assert!(d.notify(2, &m));
         // data-in at 0x5000: INQUIRY response
         let mut di = [0u8; 36];
         m.read_slice(&mut di, GuestAddress(0x5000)).unwrap();

@@ -137,16 +137,23 @@ impl Q35Layout {
         let mut primary_nvme = false;
         if kernel_boot {
             if has_disk {
-                plan.place_intx("nvme", Placement::new(0, SLOT_AHCI, 0), crate::PCI_NVME_GSI)?;
-                nvme_primary = true;
-                let (name, gsi) = if config.storage.controller == StorageController::VirtioBlkLegacy {
-                    ("virtio-blk-legacy", crate::PCI_BLK_GSI)
+                if config.storage.controller == StorageController::VirtioScsi {
+                    // Direct-kernel boot with virtio-scsi: a single virtio-scsi controller owns all
+                    // disks/cdroms as LUNs (no NVMe/virtio-blk duplication).
+                    plan.place_intx("virtio-scsi", Placement::new(0, SLOT_BLK, 0), crate::PCI_BLK_GSI)?;
+                    virtio_scsi = true;
                 } else {
-                    ("virtio-blk", crate::PCI_BLK_GSI)
-                };
-                plan.place_intx(name, Placement::new(0, SLOT_BLK, 0), gsi)?;
-                virtio_blk = true;
-                blk_legacy = name == "virtio-blk-legacy";
+                    plan.place_intx("nvme", Placement::new(0, SLOT_AHCI, 0), crate::PCI_NVME_GSI)?;
+                    nvme_primary = true;
+                    let (name, gsi) = if config.storage.controller == StorageController::VirtioBlkLegacy {
+                        ("virtio-blk-legacy", crate::PCI_BLK_GSI)
+                    } else {
+                        ("virtio-blk", crate::PCI_BLK_GSI)
+                    };
+                    plan.place_intx(name, Placement::new(0, SLOT_BLK, 0), gsi)?;
+                    virtio_blk = true;
+                    blk_legacy = name == "virtio-blk-legacy";
+                }
             }
         } else if has_disk {
             match config.storage.controller {
