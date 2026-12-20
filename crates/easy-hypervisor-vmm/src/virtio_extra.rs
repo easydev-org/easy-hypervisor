@@ -308,6 +308,13 @@ pub(crate) fn build_pci_extra(
         ))),
         #[cfg(not(feature = "dev-virtio-fs"))]
         "virtio-fs" => Err(crate::device_support::missing("dev-virtio-fs", "virtio-fs")),
+        #[cfg(feature = "dev-virtio-iommu")]
+        "virtio-iommu" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
+            crate::virtio_iommu::VirtioIommuCore::new(),
+            gsi,
+        ))),
+        #[cfg(not(feature = "dev-virtio-iommu"))]
+        "virtio-iommu" => Err(crate::device_support::missing("dev-virtio-iommu", "virtio-iommu")),
         other => {
             let _ = (gsi, config);
             Err(VmmError::Load(format!(

@@ -173,6 +173,8 @@ pub mod virtio_fs;
 pub mod virtio_pmem;
 #[cfg(feature = "dev-virtio-mem")]
 pub mod virtio_mem;
+#[cfg(feature = "dev-virtio-iommu")]
+pub mod virtio_iommu;
 
 
 use std::io::Write;

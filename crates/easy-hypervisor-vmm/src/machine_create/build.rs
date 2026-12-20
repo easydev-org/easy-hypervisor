@@ -453,6 +453,13 @@ pub(crate) fn build_virtio_devices(
                     }
                     #[cfg(not(feature = "dev-virtio-mem"))]
                     "virtio-mem" => return Err(crate::device_support::missing("dev-virtio-mem", "virtio-mem")),
+                    #[cfg(feature = "dev-virtio-iommu")]
+                    "virtio-iommu" => Box::new(crate::virtio_core::VirtioMmio::new(
+                        crate::virtio_iommu::VirtioIommuCore::new(),
+                        gsi,
+                    )),
+                    #[cfg(not(feature = "dev-virtio-iommu"))]
+                    "virtio-iommu" => return Err(crate::device_support::missing("dev-virtio-iommu", "virtio-iommu")),
                     other => {
                         return Err(VmmError::Load(format!(
                             "[virtio] {other} is not implemented on the virtio-mmio transport yet"
