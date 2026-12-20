@@ -593,8 +593,18 @@ fn setup_irqchip(
             // timer line (GSI2) with NO route, so the 8254/PIT tick never reached the guest and its
             // clockevent stopped. A modern x2APIC guest programs the IOAPIC itself; only the IOAPIC
             // routes are needed here (no separate PIC pin routes for the same GSI).
+            // Match qemu's kvm_pc_setup_irq_routing() exactly:
+            //   * GSI 0 (ISA IRQ0 / PIT) -> IOAPIC pin 2 (the MADT INT_SRC_OVR IRQ0->GSI2 means the
+            //     guest programs IOAPIC pin 2 for its timer; qemu wires the PIT's GSI0 there).
+            //   * GSI 2 is NOT routed at all: qemu skips it for both PIC and IOAPIC because GSI2 on
+            //     the PIC is the slave-cascade pin, not a device line.
+            //   * every other GSI i -> IOAPIC pin i.
             for i in 0..24u32 {
-                routes.push((i, IOAPIC, i));
+                if i == 2 {
+                    continue;
+                }
+                let pin = if i == 0 { 2 } else { i };
+                routes.push((i, IOAPIC, pin));
             }
             // ALSO route the legacy ISA IRQs through the 8259 PICs. KVM delivers a KVM_IRQ_LINE to
             // BOTH the in-kernel PIC and the IOAPIC only when a route exists for each: "Not possible to
@@ -608,6 +618,13 @@ fn setup_irqchip(
             const PIC_MASTER: u32 = 0;
             const PIC_SLAVE: u32 = 1;
             for i in 0..16u32 {
+                if i == 2 {
+                    // qemu: the cascade pin (PIC master pin 2) has no GSI route of its own. Routing
+                    // GSI2 to PIC pin 2 let an early GSI2/PIT edge be delivered by the in-kernel
+                    // 8259 while the guest still had irq_base=0 (vector 0 = #DE), which crashed the
+                    // 7.0 microvm guest right after local_irq_enable() with "Oops: divide error".
+                    continue;
+                }
                 if i < 8 {
                     routes.push((i, PIC_MASTER, i));
                 } else {

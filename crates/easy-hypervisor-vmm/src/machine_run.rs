@@ -855,6 +855,7 @@ impl MicroVm {
             // source — spawning a 1 kHz tick thread there would just burn CPU forever. Skip it.
             if !self.split_irqchip {
                 let mem_for_tick = self.memory.clone();
+                let vm_for_tick = self.vm.clone();
                 if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
                     std::thread::spawn(move || {
                         // Start the PIT tick immediately. It used to wait for the guest's console log to
@@ -882,7 +883,30 @@ impl MicroVm {
                         let mem = mem_for_tick.clone();
                         let mut tick_count: u32 = u32::from_le_bytes(
                             read4(&mem, 0x46C).unwrap_or([0, 0, 0, 0]));
+                        // WAIT FOR THE GUEST TO PROGRAM THE 8259 PIC (irq_base != 0) BEFORE RAISING
+                        // GSI0. MEASURED (7.0 microvm, Intel and AMD hosts): injecting GSI0 while the
+                        // in-kernel PIC still has its power-on irq_base=0 makes KVM deliver the
+                        // pending PIC pin as INT 0 (the #DE vector) the moment the guest runs
+                        // local_irq_enable() -> "Oops: divide error" in native_irq_enable's ret with
+                        // start_kernel+0x379 on the stack. QEMU never does this: its PIT only fires
+                        // after the guest programs it, and qemu's GSI routing skips the cascade pin.
+                        // Probe KVM_GET_IRQCHIP(PIC_MASTER) until the guest has set the ICW2 vector
+                        // base (Linux PIC init writes 0x20, BIOS/SeaBIOS 0x08), then tick normally.
+                        let pic_ready = || -> bool {
+                            let mut c: kvm_bindings::kvm_irqchip = Default::default();
+                            c.chip_id = kvm_bindings::KVM_IRQCHIP_PIC_MASTER;
+                            vm_for_tick.get_irqchip(&mut c).is_ok()
+                                && unsafe { c.chip.pic.irq_base != 0 }
+                        };
                         loop {
+                            if !pic_ready() {
+                                // Still advance the BDA tick counter so real-mode/firmware
+                                // loaders that poll 0x46C keep counting, but do not inject IRQ0.
+                                tick_count = tick_count.wrapping_add(1);
+                                let _ = write4(&mem, 0x46C, tick_count.to_le_bytes());
+                                std::thread::sleep(std::time::Duration::from_micros(1000));
+                                continue;
+                            }
                             let _ = tickfd.write(1);
                             tick_count = tick_count.wrapping_add(1);
                             let _ = write4(&mem, 0x46C, tick_count.to_le_bytes());
