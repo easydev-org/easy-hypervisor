@@ -102,7 +102,7 @@ impl MicroVm {
         // = VIRTIO-MMIO DEVICES + TPM (one named step; see build_virtio_devices) =============
         #[allow(unused_variables)]
         let VdevBundle { #[cfg(feature = "dev-virtio-blk")] blk, #[cfg(feature = "dev-virtio-net")] net, #[cfg(feature = "dev-virtio-gpu")] gpu_dev, #[cfg(feature = "dev-virtio-input")] input_kbd, #[cfg(feature = "dev-virtio-input")] input_tab, #[cfg(feature = "dev-virtio-balloon")] balloon, #[cfg(feature = "dev-tpm")] tpm, mmio_devs, extra_mmio, pci_bridge } =
-            build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, { let ctl_wake = ctl.clone(); move || ctl_wake.wake_bsp() })?;
+            build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, { let ctl_wake = ctl.clone(); move || ctl_wake.wake_bsp() }, { use std::os::unix::io::AsRawFd; vm.as_raw_fd() })?;
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if config.acpi.tables {
             let ecam = if pci_bridge.is_some() {

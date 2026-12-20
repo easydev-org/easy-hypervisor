@@ -169,6 +169,10 @@ pub mod virtio_scsi;
 pub mod virtio_9p;
 #[cfg(feature = "dev-virtio-fs")]
 pub mod virtio_fs;
+#[cfg(feature = "dev-virtio-pmem")]
+pub mod virtio_pmem;
+#[cfg(feature = "dev-virtio-mem")]
+pub mod virtio_mem;
 
 
 use std::io::Write;

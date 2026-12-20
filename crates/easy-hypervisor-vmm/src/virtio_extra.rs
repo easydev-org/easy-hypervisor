@@ -117,6 +117,141 @@ pub(crate) fn build_fs_core(
     .map_err(|e| VmmError::Load(format!("[virtio.fs] share {}: {e}", c.share)))
 }
 
+/// Base guest-physical address for the pmem/mem windows (above 2 GiB, below the PCI ECAM/MMIO
+/// devices). Returns an error if the requested windows do not fit below the ECAM base.
+fn extra_mem_window(config: &MachineConfig) -> Result<u64, VmmError> {
+    let mem_top = (config.memory_mib as u64) << 20;
+    let start = mem_top.max(0x8000_0000u64);
+    Ok(start)
+}
+
+/// Build the virtio-pmem core and map its backing file as a KVM memory region.
+#[cfg(feature = "dev-virtio-pmem")]
+pub(crate) fn build_pmem_pci(
+    config: &MachineConfig,
+    vm: &kvm_ioctls::VmFd,
+    gsi: u32,
+) -> Result<Box<dyn PciDevice>, VmmError> {
+    let c = &config.virtio.pmem;
+    let size = c.size_mib << 20;
+    let start = extra_mem_window(config)?;
+    if start + size > 0xE000_0000 {
+        return Err(VmmError::Load(format!(
+            "[virtio.pmem] {size:#x} bytes at {start:#x} would overlap the PCI ECAM window (0xE0000000)"
+        )));
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&c.path)
+        .map_err(|e| VmmError::Load(format!("[virtio.pmem] open {}: {e}", c.path)))?;
+    if f.metadata().map(|m| m.len()).unwrap_or(0) < size {
+        f.set_len(size)
+            .map_err(|e| VmmError::Load(format!("[virtio.pmem] truncate {}: {e}", c.path)))?;
+    }
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: f is a live file fd; mmap with MAP_SHARED maps `size` bytes of it.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            f.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(VmmError::Load(format!(
+            "[virtio.pmem] mmap {}: {}",
+            c.path,
+            std::io::Error::last_os_error()
+        )));
+    }
+    let region = kvm_bindings::kvm_userspace_memory_region {
+        slot: 31,
+        guest_phys_addr: start,
+        memory_size: size,
+        userspace_addr: ptr as u64,
+        flags: 0,
+    };
+    // SAFETY: the mapping outlives the VM (never unmapped; process lifetime).
+    unsafe { vm.set_user_memory_region(region) }
+        .map_err(|e| VmmError::Kvm(format!("[virtio.pmem] KVM slot: {e}")))?;
+    // Keep the file open for the lifetime of the mapping (leak the File handle; mapping holds it).
+    std::mem::forget(f);
+    let backing = std::sync::Arc::new(std::sync::Mutex::new((ptr as usize, size as usize)));
+    Ok(Box::new(crate::virtio_core::VirtioPci::new(
+        crate::virtio_pmem::VirtioPmemCore::new(start, size, Some(backing)),
+        gsi,
+    )))
+}
+
+/// Build the virtio-mem core with its own mmap'd region and KVM slot plug/unplug callback.
+#[cfg(feature = "dev-virtio-mem")]
+pub(crate) fn build_mem_pci(
+    config: &MachineConfig,
+    vm_fd: std::os::unix::io::RawFd,
+    gsi: u32,
+) -> Result<Box<dyn PciDevice>, VmmError> {
+    let c = &config.virtio.mem;
+    let size = c.size_mib << 20;
+    let block = c.block_size_mib << 20;
+    let start = extra_mem_window(config)?;
+    if start + size > 0xE000_0000 {
+        return Err(VmmError::Load(format!(
+            "[virtio.mem] {size:#x} bytes at {start:#x} would overlap the PCI ECAM window (0xE0000000)"
+        )));
+    }
+    // Anonymous, zero-filled region reserved up front; blocks are mapped into KVM on demand.
+    // SAFETY: mmap(NULL, size, PROT_READ|WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) returns a fresh mapping.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(VmmError::Load(format!(
+            "[virtio.mem] mmap: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut core = crate::virtio_mem::VirtioMemCore::new(start, size, block, size, 0);
+    let base = ptr as u64;
+    let region_start = start;
+    core.set_callback(Box::new(move |addr: u64, len: u64, plug: bool| {
+        // KVM_SET_USER_MEMORY_REGION via raw ioctl on the VM fd (the VmFd isn't cloneable).
+        // Plug = set the slot for this sub-range; unplug = set memory_size 0 to remove it.
+        let (gpa, msize, uaddr) = if plug {
+            (region_start + addr, len, base + addr)
+        } else {
+            (region_start + addr, 0u64, 0u64)
+        };
+        let r = kvm_bindings::kvm_userspace_memory_region {
+            slot: 33,
+            guest_phys_addr: gpa,
+            memory_size: msize,
+            userspace_addr: uaddr,
+            flags: 0,
+        };
+        // SAFETY: vm_fd is the live KVM VM fd; r is a fully-initialized kvm_userspace_memory_region.
+        unsafe {
+            libc::ioctl(
+                vm_fd,
+                0x4020_ae03u64 as libc::c_ulong, // KVM_SET_USER_MEMORY_REGION
+                &r as *const kvm_bindings::kvm_userspace_memory_region,
+            );
+        }
+    }));
+    Ok(Box::new(crate::virtio_core::VirtioPci::new(core, gsi)))
+}
+
 /// Build the PCI device for `name` (one of `config.virtio.enabled_names()`), using `gsi` as its
 /// legacy INTx line. Returns a loud error when the device model is not compiled in or not yet
 /// implemented on this transport.

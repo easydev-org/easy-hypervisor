@@ -82,6 +82,7 @@ pub(crate) fn build_virtio_devices(
     net_gsi: u32,
     gpu_gsi: u32,
     wake_bsp: impl Fn() + Send + 'static,
+    vm_fd: std::os::unix::io::RawFd,
 ) -> Result<VdevBundle, VmmError> {
         // virtio-blk over the first disk, described in ACPI so the guest finds it (no CMDLINE_DEVICES).
         #[cfg(feature = "dev-virtio-blk")]
@@ -366,6 +367,92 @@ pub(crate) fn build_virtio_devices(
                     )),
                     #[cfg(not(feature = "dev-virtio-fs"))]
                     "virtio-fs" => return Err(crate::device_support::missing("dev-virtio-fs", "virtio-fs")),
+                    #[cfg(feature = "dev-virtio-pmem")]
+                    "virtio-pmem" => {
+                        let pc = &config.virtio.pmem;
+                        let size = pc.size_mib << 20;
+                        let start = (mem_size).max(0x8000_0000u64);
+                        if start + size > 0xE000_0000 {
+                            return Err(VmmError::Load(format!(
+                                "[virtio.pmem] window {size:#x} at {start:#x} overlaps PCI ECAM (0xE0000000)"
+                            )));
+                        }
+                        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&pc.path)
+                            .map_err(|e| VmmError::Load(format!("[virtio.pmem] open {}: {e}", pc.path)))?;
+                        if f.metadata().map(|m| m.len()).unwrap_or(0) < size {
+                            f.set_len(size).map_err(|e| VmmError::Load(format!("[virtio.pmem] truncate: {e}")))?;
+                        }
+                        use std::os::unix::io::AsRawFd;
+                        // SAFETY: f is a live file fd; mmap MAP_SHARED maps `size` bytes of it.
+                        let ptr = unsafe {
+                            libc::mmap(std::ptr::null_mut(), size as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0)
+                        };
+                        if ptr == libc::MAP_FAILED {
+                            return Err(VmmError::Load(format!("[virtio.pmem] mmap: {}", std::io::Error::last_os_error())));
+                        }
+                        // Register the window with KVM directly (raw ioctl on the VM fd).
+                        let region = kvm_bindings::kvm_userspace_memory_region {
+                            slot: 31,
+                            guest_phys_addr: start,
+                            memory_size: size,
+                            userspace_addr: ptr as u64,
+                            flags: 0,
+                        };
+                        // SAFETY: the mapping outlives the VM; region is fully initialized.
+                        let rc = unsafe { libc::ioctl(vm_fd, 0x4020_ae03u64 as libc::c_ulong, &region as *const _) };
+                        if rc != 0 {
+                            return Err(VmmError::Kvm(format!("[virtio.pmem] KVM slot: {}", std::io::Error::last_os_error())));
+                        }
+                        std::mem::forget(f);
+                        let backing = std::sync::Arc::new(std::sync::Mutex::new((ptr as usize, size as usize)));
+                        Box::new(crate::virtio_core::VirtioMmio::new(
+                            crate::virtio_pmem::VirtioPmemCore::new(start, size, Some(backing)),
+                            gsi,
+                        ))
+                    }
+                    #[cfg(not(feature = "dev-virtio-pmem"))]
+                    "virtio-pmem" => return Err(crate::device_support::missing("dev-virtio-pmem", "virtio-pmem")),
+                    #[cfg(feature = "dev-virtio-mem")]
+                    "virtio-mem" => {
+                        let mc = &config.virtio.mem;
+                        let size = mc.size_mib << 20;
+                        let block = mc.block_size_mib << 20;
+                        let start = (mem_size).max(0x8000_0000u64);
+                        if start + size > 0xE000_0000 {
+                            return Err(VmmError::Load(format!(
+                                "[virtio.mem] region {size:#x} at {start:#x} overlaps PCI ECAM (0xE0000000)"
+                            )));
+                        }
+                        // SAFETY: anonymous mmap of `size` bytes.
+                        let ptr = unsafe {
+                            libc::mmap(std::ptr::null_mut(), size as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+                        };
+                        if ptr == libc::MAP_FAILED {
+                            return Err(VmmError::Load(format!("[virtio.mem] mmap: {}", std::io::Error::last_os_error())));
+                        }
+                        let mut core = crate::virtio_mem::VirtioMemCore::new(start, size, block, size, 0);
+                        let base = ptr as u64;
+                        let vmfd = vm_fd;
+                        core.set_callback(Box::new(move |addr: u64, len: u64, plug: bool| {
+                            let (gpa, msize, uaddr) = if plug {
+                                (start + addr, len, base + addr)
+                            } else {
+                                (start + addr, 0u64, 0u64)
+                            };
+                            let r = kvm_bindings::kvm_userspace_memory_region {
+                                slot: 33,
+                                guest_phys_addr: gpa,
+                                memory_size: msize,
+                                userspace_addr: uaddr,
+                                flags: 0,
+                            };
+                            // SAFETY: vmfd is the live KVM VM fd; r is fully initialized.
+                            unsafe { libc::ioctl(vmfd, 0x4020_ae03u64 as libc::c_ulong, &r as *const _) };
+                        }));
+                        Box::new(crate::virtio_core::VirtioMmio::new(core, gsi))
+                    }
+                    #[cfg(not(feature = "dev-virtio-mem"))]
+                    "virtio-mem" => return Err(crate::device_support::missing("dev-virtio-mem", "virtio-mem")),
                     other => {
                         return Err(VmmError::Load(format!(
                             "[virtio] {other} is not implemented on the virtio-mmio transport yet"

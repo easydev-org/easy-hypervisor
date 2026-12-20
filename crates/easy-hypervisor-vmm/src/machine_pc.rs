@@ -578,7 +578,16 @@ impl MicroVm {
         // Extra `[virtio.*]` devices on the PCI transport, placed by the same plan that produced the
         // _PRT rows.
         for (name, placement, gsi) in layout.virtio_extra.clone() {
-            let dev = crate::virtio_extra::build_pci_extra(name, gsi, config)?;
+            let dev = match name {
+                #[cfg(feature = "dev-virtio-pmem")]
+                "virtio-pmem" => crate::virtio_extra::build_pmem_pci(config, &vm, gsi)?,
+                #[cfg(feature = "dev-virtio-mem")]
+                "virtio-mem" => {
+                    use std::os::unix::io::AsRawFd;
+                    crate::virtio_extra::build_mem_pci(config, vm.as_raw_fd(), gsi)?
+                }
+                _ => crate::virtio_extra::build_pci_extra(name, gsi, config)?,
+            };
             br.add(placement.bus, placement.dev, placement.func, dev);
             tracing::info!(name, slot = %placement.label(), gsi, "pc: extra virtio-pci device");
         }
@@ -1371,7 +1380,16 @@ impl MicroVm {
             tracing::info!("pc(kernel): xHCI USB controller (keyboard + tablet)");
         }
         for (name, placement, gsi) in layout.virtio_extra.clone() {
-            let dev = crate::virtio_extra::build_pci_extra(name, gsi, config)?;
+            let dev = match name {
+                #[cfg(feature = "dev-virtio-pmem")]
+                "virtio-pmem" => crate::virtio_extra::build_pmem_pci(config, &vm, gsi)?,
+                #[cfg(feature = "dev-virtio-mem")]
+                "virtio-mem" => {
+                    use std::os::unix::io::AsRawFd;
+                    crate::virtio_extra::build_mem_pci(config, vm.as_raw_fd(), gsi)?
+                }
+                _ => crate::virtio_extra::build_pci_extra(name, gsi, config)?,
+            };
             br.add(placement.bus, placement.dev, placement.func, dev);
             tracing::info!(name, slot = %placement.label(), gsi, "pc(kernel): extra virtio-pci device");
         }
