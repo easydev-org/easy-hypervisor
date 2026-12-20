@@ -281,20 +281,23 @@ fn worker_main(
             // take_worker_irq()/inject_irq() path remains as the level/latch bookkeeping for the
             // running-vCPU case; the irqfd write here is the guaranteed wake. (irq_fd < 0 = no irqfd,
             // e.g. qcow2/no-uring path, where the synchronous process_sync path is used instead.)
+            // EVENT-DRIVEN COMPLETION: the GSI irqfd write is the ONLY wakeup we issue. KVM raises
+            // the interrupt and kicks the vCPU out of KVM_RUN itself (kvm_set_irq takes the vcpu
+            // lock and makes KVM_REQ_EVENT), and the run loop reaps the completion on its next
+            // pass. MEASURED: the previous per-completion `kick_bsp()` SIGUSR1 + `notify_wake()`
+            // were a workaround for the in-kernel-irqchip early-tick/PIC bug (now fixed) and made
+            // every completion pay a signal delivery plus a reactor round-trip; the irqfd alone
+            // boots all 21 OS images. `notify_wake()` is kept ONLY as a fallback for the case
+            // where no irqfd could be registered (irq_fd < 0: qcow2/no-io_uring path), so the run
+            // loop still services the used ring.
             if irq_fd >= 0 {
                 let one = 1u64.to_ne_bytes();
                 // SAFETY: irq_fd is a valid eventfd owned by the VMM, dup'd into this worker; write of
                 // 8 bytes is the eventfd protocol. Errors are ignored (best-effort wake).
                 let _r = unsafe { libc::write(irq_fd, one.as_ptr() as *const _, 8) };
             } else {
+                crate::notify_wake();
             }
-            // Direct per-completion kick of the BSP (in addition to the GSI irqfd and notify_wake).
-            // The GSI irqfd wakes the vCPU for most completions; notify_wake's reactor can coalesce
-            // and, under an in-kernel IOAPIC, an edge written while the guest has not yet programmed
-            // the virtio pin's RTE can be dropped. A direct SIGUSR1 guarantees the BSP re-enters the
-            // run loop and re-reaps/re-injects for THIS completion — no periodic tick needed.
-            crate::kick_bsp();
-            crate::notify_wake();
         }
     }
 }

@@ -528,7 +528,6 @@ impl MicroVm {
         // and the idle vCPU never wakes — the hard freeze at "clk: Disabling unused clocks". This is
         // the split-irqchip-only bug that FC (full irqchip + PIT) and CH (this leaf) never hit.
         if let Some(khz) = tsc_khz {
-            if !crate::envcfg::flag("EASY_HYPERVISOR_NO_TSCLEAF") {
             let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().to_vec();
             cpumodel::add_tsc_timing_leaf(&mut v, khz);
             if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
@@ -536,7 +535,6 @@ impl MicroVm {
                     *slot = *ent;
                 }
                 cpuid = cpuid2;
-            }
             }
         }
         // DIAGNOSTIC: `EHYP_CPUID_OVERRIDE=<file>` replaces the final CPUID table with entries
