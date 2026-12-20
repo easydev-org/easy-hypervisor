@@ -144,7 +144,28 @@ pub(crate) fn build_cpu_model(
     let mut out: Vec<kvm_bindings::kvm_cpuid_entry2> = Vec::new();
 
     // ---- Leaf 0: max basic leaf + vendor ------------------------------------------------
-    out.push(ent(0x0, 0, [spec.max_basic, spec.vendor[0], spec.vendor[1], spec.vendor[2]], 0));
+    // The vendor string follows the REAL HOST CPU, not the model spec, exactly like qemu on
+    // KVM: kvm_cpu_instance_init() -> host_cpu_instance_init() overwrites the CPU model's
+    // "vendor" property with the host CPUID.0 vendor for EVERY named model (MEASURED: qemu
+    // -cpu Skylake-Client-v4 on the AMD CI runner boots a guest that prints
+    // "CPU0: AMD Intel Core Processor (Skylake, IBRS, no TSX)" -- vendor AMD, family/model
+    // Skylake). Linux keys vendor-specific workarounds off this string: on AMD hardware the
+    // kernel must enter early_init_amd() to set X86_BUG_SYSRET_SS_ATTRS (SYSRET does not clear
+    // the cached SS descriptor on AMD), the swapgs fence, etc. Advertising GenuineIntel on an
+    // AMD host made the kernel skip those AMD fixups, which broke 32-bit compat processes on
+    // SYSRET (vdso32 __kernel_vsyscall landing at pop %ebp -> #SS "trap stack segment") and
+    // diverged from qemu on the same host. Only the vendor string follows the host; family,
+    // model, features, caches, brand and topology stay model-defined (closed set).
+    let host_vendor = {
+        let h0 = host_reg(0, 0);
+        if [h0[1], h0[2], h0[3]] != [0, 0, 0] {
+            [h0[1], h0[2], h0[3]]
+        } else {
+            spec.vendor
+        }
+    };
+    let vendor = host_vendor;
+    out.push(ent(0x0, 0, [spec.max_basic, vendor[0], vendor[1], vendor[2]], 0));
 
     // ---- Leaf 1: identity + feature caps (capability AND) --------------------------------
     let h1 = host_reg(1, 0);
@@ -518,7 +539,8 @@ mod tests {
     /// AMD 0x80000008 EBX, AMD 0x8000000a..0x80000021 leaves.
     fn amd_host() -> Vec<kvm_bindings::kvm_cpuid_entry2> {
         let mut v = vec![
-            ent(0x0, 0, 0x1b, 0x756e6547, 0x6c65746e, 0x49656e69),
+            // Real AMD host leaf 0: max leaf 0x1b + AuthenticAMD.
+            ent(0x0, 0, 0x1b, 0x6874_7541, 0x444d_4163, 0x6974_6e65),
             ent(0x1, 0, 0x00a10f11, 0x00000000, 0xf6fab227, 0x0fabfbff),
             ent(0x2, 0, 0, 0, 0, 0),
             ent(0x4, 0, 0, 0, 0, 0),
@@ -640,11 +662,29 @@ mod tests {
                     })
                     .map(|e| {
                         let ecx = if e.function == 1 { 0 } else { e.ecx }; // capability AND allowed
-                        (e.function, e.index, e.flags, e.eax, e.ebx, ecx, e.edx)
+                        // Leaf 0 vendor string follows the real host CPU (qemu kvm parity:
+                        // host_cpu_instance_init overwrites the model's vendor property).
+                        let (ebx, ecx, edx) = if e.function == 0 && e.index == 0 {
+                            (0, 0, 0)
+                        } else {
+                            (e.ebx, ecx, e.edx)
+                        };
+                        (e.function, e.index, e.flags, e.eax, ebx, ecx, edx)
                     })
                     .collect()
             };
             assert_eq!(norm(&i), norm(&a), "non-host model must not depend on host vendor ({model:?})");
+            // Leaf 0 vendor must equal the host's REAL vendor (qemu KVM behaviour).
+            assert_eq!(
+                [find(&i, 0, 0).ebx, find(&i, 0, 0).ecx, find(&i, 0, 0).edx],
+                [0x756e_6547, 0x6c65_746e, 0x4965_6e69],
+                "intel host -> GenuineIntel"
+            );
+            assert_eq!(
+                [find(&a, 0, 0).ebx, find(&a, 0, 0).ecx, find(&a, 0, 0).edx],
+                [0x6874_7541, 0x444d_4163, 0x6974_6e65],
+                "amd host -> AuthenticAMD (Linux needs AMD fixups)"
+            );
             // Leaf 0xD still must be present and carry the masked XCR0 bits (not host leak).
             let d0i = find(&i, 0xd, 0);
             let d0a = find(&a, 0xd, 0);
