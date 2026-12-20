@@ -231,9 +231,27 @@ pub(crate) fn build_cpu_model(
         out.push(ent(0x16, 0, [mhz, mhz, 100, 0], 0));
     }
 
-    // ---- KVM hypervisor leaves 0x40000000..0x400000FF: KVM-owned, copied verbatim ------
+    // ---- KVM hypervisor leaves 0x40000000..0x400000FF: KVM-owned, model-filtered --------
+    // The KVM feature word (leaf 0x40000001 EAX) is NOT copied verbatim from the host: qemu
+    // builds it from the CPU model's feature set, and the generic Skylake/EPYC models only
+    // advertise the classic KVM paravirt features (kvmclock bits 0+3, nopiodelay bit 1, asyncpf
+    // bit 4, steal-time bit 5, pv-eoi bit 6, kvmclock-stable bit 24 => 0x0100007b). They do NOT
+    // advertise PV_UNHALT (bit 7), PV_TLB_FLUSH (bit 9), ASYNC_PF_VMEXIT (bit 10), PV_SEND_IPI
+    // (bit 11), POLL_CONTROL (bit 12), PV_SCHED_YIELD (bit 13) or ASYNC_PF_INT (bit 14).
+    // MEASURED (QMP query-cpu-model-expansion on the same KVM): qemu Skylake-Client-v4 and
+    // EPYC-Rome-v3 both report kvm-pv-ipi=False / kvm-pv-unhalt=False / kvm-pv-sched-yield=False,
+    // while the host model reports them True. Passing the host's 0x01007efb through made the
+    // guest enable PV spinlocks + PV IPIs; on an AMD CI runner that led to a kernel oops in
+    // __send_ipi_mask's KVM_HC_SEND_IPI vmcall path (and a boatload of PV-spinlock corruption
+    // symptoms in userspace) whereas qemu on the SAME host booted fine.
+    const KVM_FEATURE_MODEL_MASK: u32 = 0x0100_007b;
     for e in host.iter().filter(|e| (0x4000_0000..=0x4000_00FF).contains(&e.function)) {
-        out.push(*e);
+        let mut e = *e;
+        if e.function == 0x4000_0001 && e.index == 0 {
+            e.eax &= KVM_FEATURE_MODEL_MASK;
+            e.edx = 0;
+        }
+        out.push(e);
     }
 
     // ---- Extended leaves ----------------------------------------------------------------
@@ -780,6 +798,25 @@ mod tests {
         assert_eq!(es.len(), host.len(), "host model passes the host table through");
         assert_eq!(find(&es, 2, 0).eax, 0, "no model transformation for host");
         assert_eq!(find(&es, 1, 0).eax, 0x00a10f11);
+    }
+
+    #[test]
+    fn kvm_feature_leaf_is_model_filtered_not_host_passthrough() {
+        // qemu Skylake-Client-v4 reports only kvmclock/nopiodelay/asyncpf/steal-time/pv-eoi/
+        // kvmclock-stable-bit (0x0100007b); PV_SEND_IPI/PV_UNHALT/etc. are host-passthrough-only.
+        for host in [intel_host(), amd_host()] {
+            let es = build(&host, CpuModel::SkylakeClientV4);
+            let k = find(&es, 0x4000_0001, 0);
+            assert_eq!(k.eax, 0x0100_007b, "model filters KVM feature word");
+            assert_eq!(k.eax & (1 << 11), 0, "PV_SEND_IPI not advertised");
+            assert_eq!(k.eax & (1 << 7), 0, "PV_UNHALT not advertised");
+            assert_ne!(k.eax & (1 << 0), 0, "kvmclock kept");
+            assert_ne!(k.eax & (1 << 3), 0, "kvmclock2 kept");
+            assert_ne!(k.eax & (1 << 24), 0, "kvmclock stable bit kept");
+        }
+        // host model passes it through verbatim
+        let es = build(&amd_host(), CpuModel::Host);
+        assert_eq!(find(&es, 0x4000_0001, 0).eax, 0x0100_7efb);
     }
 
     #[test]
