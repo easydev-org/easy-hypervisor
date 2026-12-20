@@ -247,6 +247,19 @@ supports, so a model can never advertise a feature the host cannot emulate.
 | `epyc-rome-v3` | `AuthenticAMD`, family 0x17 model 0x31 stepping 0, xlevel `0x8000001e` | AMD extended leaves + brand string |
 | `host` | KVM's supported CPUID passed through | qemu `-cpu host` equivalent |
 
+### CPU feature policy (`[cpu_features]`)
+
+Per-model guest-visible CPUID overrides (moved out of process environment variables; they are
+declared per OS manifest in `easy-hypervisor-vm`'s `os/*.toml`):
+
+```toml
+[cpu_features]
+no_avx2 = false        # mask AVX2/BMI1/BMI2 out of leaf 7 EBX
+no_fsgsbase = false    # mask FSGSBASE out of leaf 7 EBX
+safe_cpu = false       # blank leaf 7 EBX entirely (conservative CPU)
+raw_xsave = false      # pass the host XSAVE layout through (no XCR0/XSAVES masking; debugging)
+```
+
 ## ACPI layout presets
 
 Each preset bundles the switches a guest needed (all also available as individual booleans):
