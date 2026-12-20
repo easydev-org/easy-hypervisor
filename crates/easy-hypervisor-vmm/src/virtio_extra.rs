@@ -117,12 +117,21 @@ pub(crate) fn build_fs_core(
     .map_err(|e| VmmError::Load(format!("[virtio.fs] share {}: {e}", c.share)))
 }
 
-/// Base guest-physical address for the pmem/mem windows (above 2 GiB, below the PCI ECAM/MMIO
-/// devices). Returns an error if the requested windows do not fit below the ECAM base.
-fn extra_mem_window(config: &MachineConfig) -> Result<u64, VmmError> {
+/// Base guest-physical address for the pmem/mem windows: placed just below the PCI ECAM window
+/// (q35/i440fx ECAM at 0xE000_0000 -> windows from 0xD000_0000 downward; microvm ECAM at
+/// 0xB000_0000 -> from 0xA000_0000 downward). This is above the PCI BAR allocation area (which
+/// Linux assigns upward from the host bridge _CRS start) so BAR MMIO can never overlap the
+/// window; the range is outside e820 RAM so the kernel never treats it as RAM.
+fn extra_mem_window(config: &MachineConfig, size: u64) -> Result<u64, VmmError> {
     let mem_top = (config.memory_mib as u64) << 20;
-    let start = mem_top.max(0x8000_0000u64);
-    Ok(start)
+    let ecam = if config.machine.is_pc() { 0xE000_0000u64 } else { 0xB000_0000u64 };
+    let top = (ecam - 0x1000_0000) & !0x1F_FFFF; // 256 MiB below ECAM, 2 MiB aligned
+    if size > top || top - size < mem_top.max(0x4000_0000) {
+        return Err(VmmError::Load(format!(
+            "[virtio.pmem/mem] window {size:#x} does not fit below the PCI ECAM area (top {top:#x}, RAM top {mem_top:#x})"
+        )));
+    }
+    Ok(top - size)
 }
 
 /// Build the virtio-pmem core and map its backing file as a KVM memory region.
@@ -134,7 +143,7 @@ pub(crate) fn build_pmem_pci(
 ) -> Result<Box<dyn PciDevice>, VmmError> {
     let c = &config.virtio.pmem;
     let size = c.size_mib << 20;
-    let start = extra_mem_window(config)?;
+    let start = extra_mem_window(config, size)?;
     if start + size > 0xE000_0000 {
         return Err(VmmError::Load(format!(
             "[virtio.pmem] {size:#x} bytes at {start:#x} would overlap the PCI ECAM window (0xE0000000)"
@@ -198,7 +207,7 @@ pub(crate) fn build_mem_pci(
     let c = &config.virtio.mem;
     let size = c.size_mib << 20;
     let block = c.block_size_mib << 20;
-    let start = extra_mem_window(config)?;
+    let start = extra_mem_window(config, size)?;
     if start + size > 0xE000_0000 {
         return Err(VmmError::Load(format!(
             "[virtio.mem] {size:#x} bytes at {start:#x} would overlap the PCI ECAM window (0xE0000000)"

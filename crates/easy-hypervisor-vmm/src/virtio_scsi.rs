@@ -595,6 +595,21 @@ mod tests {
     }
 
     #[test]
+    fn pci_common_cfg_exposes_version_1_word1() {
+        use crate::pci::{PciDevice, PciDeviceInfo};
+        let mut p = VirtioPci::new(VirtioScsiCore::new(vec![lun()], 1), 15);
+        let mut b = [0u8; 4];
+        p.mmio_read(0, 0x00, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 0, "select word 0");
+        p.mmio_read(0, 0x04, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 0, "word 0");
+        // select word 1
+        p.mmio_write(0, 0x00, &1u32.to_le_bytes(), &vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap());
+        p.mmio_read(0, 0x04, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 1, "word 1 = VERSION_1");
+    }
+
+    #[test]
     fn golden_identity_and_config() {
         let d = VirtioScsiCore::new(vec![lun()], 1);
         assert_eq!(d.device_id(), 8);

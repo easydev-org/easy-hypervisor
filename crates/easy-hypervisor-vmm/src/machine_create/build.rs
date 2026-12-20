@@ -379,7 +379,14 @@ pub(crate) fn build_virtio_devices(
                     "virtio-pmem" => {
                         let pc = &config.virtio.pmem;
                         let size = pc.size_mib << 20;
-                        let start = (mem_size).max(0x8000_0000u64);
+                        // microvm ECAM is at 0xB000_0000: place the window just below it.
+                        let top = (0xB000_0000u64 - 0x1000_0000) & !0x1F_FFFF;
+                        if size > top || top - size < mem_size.max(0x4000_0000) {
+                            return Err(VmmError::Load(format!(
+                                "[virtio.pmem] window {size:#x} does not fit below the microvm ECAM area"
+                            )));
+                        }
+                        let start = top - size;
                         if start + size > 0xE000_0000 {
                             return Err(VmmError::Load(format!(
                                 "[virtio.pmem] window {size:#x} at {start:#x} overlaps PCI ECAM (0xE0000000)"
@@ -425,7 +432,13 @@ pub(crate) fn build_virtio_devices(
                         let mc = &config.virtio.mem;
                         let size = mc.size_mib << 20;
                         let block = mc.block_size_mib << 20;
-                        let start = (mem_size).max(0x8000_0000u64);
+                        let top = (0xB000_0000u64 - 0x1000_0000) & !0x1F_FFFF;
+                        if size > top || top - size < mem_size.max(0x4000_0000) {
+                            return Err(VmmError::Load(format!(
+                                "[virtio.mem] region {size:#x} does not fit below the microvm ECAM area"
+                            )));
+                        }
+                        let start = top - size;
                         if start + size > 0xE000_0000 {
                             return Err(VmmError::Load(format!(
                                 "[virtio.mem] region {size:#x} at {start:#x} overlaps PCI ECAM (0xE0000000)"
