@@ -290,7 +290,7 @@ pub enum ExitAction {
 fn dbg_env(name: &str) -> bool {
     #[cfg(debug_assertions)]
     {
-        std::env::var(name).is_ok()
+        crate::envcfg::flag(name)
     }
     #[cfg(not(debug_assertions))]
     {
@@ -555,7 +555,7 @@ fn setup_irqchip(
             // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
             // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
             if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0
-                && std::env::var_os("EASY_HYPERVISOR_NO_TSD").is_none()
+                && !crate::envcfg::flag("EASY_HYPERVISOR_NO_TSD")
             {
                 tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
                 TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -809,7 +809,7 @@ pub(crate) fn pm_timer_ticks_clock(vm: &kvm_ioctls::VmFd) -> u32 {
     // While the guest clock is non-positive, fall back to the monotonic host-clock base (the
     // same source the PM1 overflow status uses), and never go backwards at the hand-over.
     let clk = vm.get_clock();
-    if std::env::var_os("EHYP_CLOCK_DIAG").is_some() {
+    if crate::envcfg::flag("EHYP_CLOCK_DIAG") {
         use std::sync::{Mutex, OnceLock};
         static LAST: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
         let m = LAST.get_or_init(|| Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(99)));

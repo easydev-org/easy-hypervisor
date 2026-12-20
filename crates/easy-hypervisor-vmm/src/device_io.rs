@@ -36,7 +36,7 @@ impl Devices {
                 #[cfg(feature = "dev-vga")]
                 if addr == crate::vga::VGA_DISPI_INDEX || addr == crate::vga::VGA_DISPI_DATA {
                     let is_index = addr == crate::vga::VGA_DISPI_INDEX;
-                    if std::env::var_os("EHYP_TRACE_VGA").is_some() {
+                    if crate::envcfg::flag("EHYP_TRACE_VGA") {
                         eprintln!("VGA_R index={}", if is_index { "idx" } else { "data" });
                     }
                     let val = data.iter().rev().fold(0u16, |a, &b| (a << 8) | b as u16);
@@ -44,7 +44,7 @@ impl Devices {
                     // sequences can be diffed line for line. Needed because ReactOS never sets a
                     // graphics mode here while it does under qemu, and the probe sequence is the
                     // only place that decision is made.
-                    if std::env::var_os("EHYP_TRACE_VGA").is_some() {
+                    if crate::envcfg::flag("EHYP_TRACE_VGA") {
                         eprintln!("VGA_W index={} val={:#x}", if is_index { "idx" } else { "data" }, val);
                     }
                     if let Some(br) = self.pci.as_mut() {
@@ -312,7 +312,7 @@ impl Devices {
                 } else if addr == i8042::DATA {
                     self.i8042.write_data(data.first().copied().unwrap_or(0));
                 } else if (0x3b0..=0x3df).contains(&addr) || (0xb000..=0xb02f).contains(&addr) {
-                    if std::env::var_os("EHYP_TRACE_VGA").is_some() {
+                    if crate::envcfg::flag("EHYP_TRACE_VGA") {
                         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if n < 60 {
@@ -463,7 +463,7 @@ impl Devices {
                             }
                         }
                     }
-                    if std::env::var_os("EHYP_TRACE_VGA").is_some() {
+                    if crate::envcfg::flag("EHYP_TRACE_VGA") {
                         eprintln!("VGA_RD index={} val={:#x}", if is_index { "idx" } else { "data" }, v);
                     }
                     let bytes = v.to_le_bytes();
@@ -658,7 +658,7 @@ impl Devices {
                     // its commands from 0x64/0x60, never from COM1, so this is the only channel that
                     // can drive `kdb:>`. Gating on PS2_INJECT_ARMED matters: a fixed budget is spent
                     // by boot-time polls before any prompt exists.
-                    if std::env::var_os("EHYP_TRACE_I8042").is_some()
+                    if crate::envcfg::flag("EHYP_TRACE_I8042")
                         && crate::control::PS2_INJECT_ARMED.load(std::sync::atomic::Ordering::Relaxed)
                     {
                         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -675,7 +675,7 @@ impl Devices {
                         *b = v;
                     }
                 } else if addr == i8042::DATA {
-                    if std::env::var_os("EHYP_TRACE_I8042").is_some()
+                    if crate::envcfg::flag("EHYP_TRACE_I8042")
                         && crate::control::PS2_INJECT_ARMED.load(std::sync::atomic::Ordering::Relaxed)
                     {
                         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

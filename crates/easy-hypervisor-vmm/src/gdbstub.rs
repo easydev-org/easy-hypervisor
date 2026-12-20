@@ -122,7 +122,7 @@ pub fn service(v: &VcpuFd, mem: &std::sync::Arc<crate::GuestMem>) {
     // requests are virtual addresses (e.g. a kernel VA from `info registers rip`), so we must walk
     // the page table, not treat them as physical. Returns None if unmapped.
     let cr3 = v.get_sregs().map(|sr| sr.cr3).unwrap_or(0);
-    if std::env::var_os("EASY_HYPERVISOR_GDBLOG").is_some() {
+    if crate::envcfg::flag("EASY_HYPERVISOR_GDBLOG") {
         tracing::info!(cr3 = format!("{:#x}", cr3), "gdbstub cr3");
     }
     let va_to_pa = |va: u64| -> Option<u64> {

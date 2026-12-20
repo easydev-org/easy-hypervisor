@@ -72,7 +72,7 @@ const OP_BASE: u64 = CAPLENGTH_VALUE as u64;
 const MAX_PORTS_SLOTS: u8 = 8;
 
 fn max_ports() -> u8 {
-    if std::env::var_os("EASY_HYPERVISOR_XHCI_8PORTS").is_some() { 8 } else { 2 }
+    if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_8PORTS") { 8 } else { 2 }
 }
 const MAX_SLOTS: u8 = 64; // qemu-xhci parity (macOS writes CONFIG MaxSlotsEn=0x40=64)
 // qemu-xhci reports MaxIntrs = 16 (traced: HCSPARAMS1 = 0x08001040 -> MaxPorts 8 | MaxIntrs 16 |
@@ -676,7 +676,7 @@ impl Xhci {
                 // W1C change bits
                 p &= !(val & PORTSC_W1C);
                 // Port reset: PR self-clears; a device on the port becomes enabled at high speed.
-                if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                     tracing::info!(port = idx + 1, pr = val & PORTSC_PR != 0, ccs = p & PORTSC_CCS != 0,
                         "xhci: PORTSC write reset-check");
                 }
@@ -1103,7 +1103,7 @@ impl Xhci {
             tracing::warn!(at = format!("{:#x}", write_at), "xhci: post_event write failed");
             return;
         }
-        if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+        if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             let ty = (ev[3] >> 10) & 0x3f;
             let label = match ty { 32 => "TRANSFER", 33 => "CMD_COMPLETE", 34 => "PORT_STATUS", _ => "OTHER" };
             tracing::info!(ir, ty, label, at = format!("{:#x}", write_at), idx,
@@ -1278,7 +1278,7 @@ impl Xhci {
                         }
                         if let Some(ep0_ctx) = Self::read_context(mem, ic + 64) {
                             let ep0_deq = (ep0_ctx[3] as u64) << 32 | (ep0_ctx[2] as u64 & 0xffff_ffff_ffff_fff0);
-                            if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                            if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                                 tracing::info!(slot, ep0_deq = format!("{:#x}", ep0_deq), dw2 = format!("{:#x}", ep0_ctx[2]),
                                     "xhci: AddressDevice EP0 in-ctx deq (this is the ring macOS wants)");
                             }
@@ -1526,7 +1526,7 @@ impl Xhci {
                         // GET_DESCRIPTOR(report) requests, so 'macOS consumed our seeded ring' was an
                         // artefact of the hack, not evidence about macOS. Keep it available for
                         // experiments but never on by default.
-                        if std::env::var_os("EASY_HYPERVISOR_XHCI_SEED_ENUM").is_some()
+                        if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_SEED_ENUM")
                             && Self::read_trb(mem, addr).map(|t| t == [0u32; 4]).unwrap_or(false)
                         {
                             // EXPERIMENT (task-directed): instead of a single self-linked LINK TRB,
@@ -1609,7 +1609,7 @@ impl Xhci {
                         }
                     }
                     tracing::info!(slot, dci, addr = format!("{:#x}", addr), dcs, "xhci: Set TR Dequeue Pointer");
-                    if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                    if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                         // Sweep the whole ring the guest asked about: dump TRBs from a plausible base
                         // (addr - 0x140, the 20-TRB span macOS uses) through addr so we can see exactly
                         // where the ring's valid TRBs stop and whether a LINK TRB exists.
@@ -1626,7 +1626,7 @@ impl Xhci {
                             }
                         }
                     }
-                    if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                    if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                         for delta in [-2i64, -1, 0, 1] {
                             let a = (addr as i64 + delta * 16).max(0) as u64;
                             if let Some(t) = Self::read_trb(mem, a) {
@@ -1673,7 +1673,7 @@ impl Xhci {
         // and made macOS AppleUSBXHCI raise hardwareException 0x40 (command failure).
         let _ = cmd_type;
         let slot = self.last_cmd_slot as u32;
-        if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+        if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             tracing::info!(cmd_addr = format!("{:#x}", cmd_addr), cmd_type, slot, "xhci: make_cmd_completion");
         }
         let ev = [
@@ -1682,7 +1682,7 @@ impl Xhci {
             (1u32) << 24, // completion code = success
             (TRB_CMD_COMPLETION << 10) | (1 << 0) | (slot << 24),
         ];
-        if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+        if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             // qemu reference (macOS 26 trace): Configure Endpoint slot1 -> c 0x01008400,
             // slot2 -> c 0x02008401. i.e. DW3 = (slot<<24) | 0x8401 (+cycle). Print ours to compare.
             tracing::info!(cmd_type, slot, dw2 = format!("{:#x}", ev[2]), dw3 = format!("{:#x}", ev[3]),
@@ -1838,7 +1838,7 @@ impl Xhci {
     /// slot context. octx = DCBAAP[slot] (the persistent output device context we wrote in Address
     /// Device). Also records the EP_IN for the report loop.
     fn dump_ep0_ring<M: GuestMem>(&self, slot: usize, mem: &M, why: &str) {
-        if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_none() {
+        if !crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             return;
         }
         let base = self.slots[slot].ep0_ring_base;
@@ -1933,7 +1933,7 @@ impl Xhci {
                     // address -> enumeration aborted (84 'enumeration failed', DCI 3 never kicked).
                     // Only fall back to the tracked value if the input context carried no dequeue.
                     let in_deq = (dummy[3] as u64) << 32 | (dummy[2] as u64 & 0xffff_ffff_ffff_fff0);
-                    if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                    if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                         tracing::info!(slot, in_deq = format!("{:#x}", in_deq), dc = dummy[2] & 1,
                             "xhci: configure EP0 in-ctx deq (qemu-trace: expect a post-configure GET_DESCRIPTOR(report) len74 then first ep_kick epid3)");
                     }
@@ -2062,7 +2062,7 @@ impl Xhci {
     /// interrupt-IN is usually DCI 3 (EP1 IN, ep_type=Interrupt IN=7). Scan for the first IN endpoint
     /// context (Interrupt=7 or Bulk=6) with a non-zero dequeue.
     fn load_slot_endpoints_from_ic<M: GuestMem>(&mut self, slot: usize, ic: u64, mem: &M) {
-        if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+        if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             for dci in 1u64..8 {
                 if let Some(c) = Self::read_context(mem, ic + (dci + 1) * 32) {
                     tracing::info!(slot, dci, dw0 = format!("{:#x}", c[0]), dw1 = format!("{:#x}", c[1]), dw2 = format!("{:#x}", c[2]), dw3 = format!("{:#x}", c[3]), "xhci: ConfigEP IC ctx");
@@ -2203,7 +2203,7 @@ impl Xhci {
                     "xhci: doorbell for non-EP0 endpoint (first sign macOS posts to EP3)");
                 let matches = self.slots[slot].ep_in.as_ref().map(|e| e.ep_id) == Some(dci);
                 if matches {
-                    if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                    if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                         if let Some(ep) = self.slots[slot].ep_in.as_ref() {
                             let deq = ep.tr_dequeue;
                             let dcs = ep.dcs;
@@ -2368,7 +2368,7 @@ impl Xhci {
                         }
                     }
                 }
-                if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                     // Bounded: this runs on every interrupt poll (thousands/s) and flooded the log to
                     // 7.7 GB on Server 2025; log only the first 16 occurrences.
                     let n = self.ep_in_scan_diag.get();
@@ -2425,7 +2425,7 @@ impl Xhci {
             let buf = (trb[1] as u64) << 32 | trb[0] as u64;
             let len = (trb[2] & 0x1_ffff) as usize;
             tracing::info!(slot, deq = format!("{:#x}", deq), len, "xhci: EP_IN delivering report");
-            if std::env::var_os("EASY_HYPERVISOR_HIDTR").is_some() && deq != self.last_hid_log_deq {
+            if crate::envcfg::flag("EASY_HYPERVISOR_HIDTR") && deq != self.last_hid_log_deq {
                 self.last_hid_log_deq = deq;
                 tracing::info!(slot, kind = if matches!(kind, HidKind::Keyboard) { "kbd" } else { "tablet" }, ptr_x = self.ptr_x, ptr_y = self.ptr_y,
                     buttons = self.ptr_buttons, kb_mod = self.kb_mod,
@@ -2496,7 +2496,7 @@ impl Xhci {
         if head_cycle != self.slots[slot].ep0_dcs {
             return; // ring empty at this dequeue (qemu returns 0)
         }
-        if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+        if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             tracing::info!(slot, deq = format!("{:#x}", deq), trb_type, dw3 = format!("{:#x}", setup[3]), "xhci: EP0 head TRB");
             // When the head TRB is not a setup stage, sweep the neighbouring ring slots (both before and
             // after deq, as well as the base passed at Address Device) and report ANY slot that looks
@@ -2570,7 +2570,7 @@ impl Xhci {
             let idt = (setup[3] & (1 << 6)) != 0; // TRB_TR_IDT
             let setup_len = setup[2] & 0x1_ffff;
             if !idt || setup_len != 8 {
-                if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                     tracing::info!(slot, idt, setup_len, "xhci: EP0 SETUP failed qemu sanity check");
                 }
             }
@@ -2607,7 +2607,7 @@ impl Xhci {
         // ring and Windows reset the controller (USBCMD=0) and re-enumerated forever.
         let chain_len = self.ring_chain_length(mem, deq, self.slots[slot].ep0_dcs).unwrap_or(0);
         let trbs = self.read_chain(mem, deq, self.slots[slot].ep0_dcs, chain_len.max(1));
-        if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+        if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             let kinds: Vec<String> = trbs.iter()
                 .map(|(_, t)| format!("{}:{}:{}", (t[3] >> 10) & 0x3f, (t[3] >> 5) & 1, t[2] & 0x1ffff))
                 .collect();
@@ -2634,7 +2634,7 @@ impl Xhci {
                     let _ = mem.write_bytes(buf, &payload[..n]);
                     transferred = n;
                     payload.truncate(n);
-                    if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                    if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                         tracing::info!(slot, buf = format!("{:#x}", buf), n,
                             b0 = payload.first().copied().unwrap_or(0), "xhci: EP0 DATA written");
                     }
@@ -3171,7 +3171,7 @@ impl PciDeviceInfo for Xhci {
             let dword = self.read_reg(off & !3);
             *b = (dword >> ((off & 3) * 8)) as u8;
         }
-        if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+        if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             let v = u32::from_le_bytes([data[0], *data.get(1).unwrap_or(&0), *data.get(2).unwrap_or(&0), *data.get(3).unwrap_or(&0)]);
             tracing::info!(off = format!("{:#x}", offset), val = format!("{:#x}", v), len = data.len(), "xhci rd");
         }
@@ -3220,7 +3220,7 @@ impl PciDeviceInfo for Xhci {
         }
     }
     fn config_read(&self, off: u8) -> Option<u8> {
-        if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() && off >= 0x34 {
+        if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") && off >= 0x34 {
             tracing::info!(off = format!("{:#x}", off), "xhci cfg rd");
         }
         // MSI capability at 0x80. Also advertise the capability-list pointer (0x34=0x80) and the STATUS
@@ -3382,7 +3382,7 @@ impl PciDeviceInfo for Xhci {
                         self.process_ep0(slot, mem);
                         if self.slots[slot].ep0_dequeue != before {
                             delivered = true;
-                            if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+                            if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                                 tracing::info!(slot, before = format!("{:#x}", before),
                                     after = format!("{:#x}", self.slots[slot].ep0_dequeue),
                                     "xhci: EP0 advanced from poll (host-driven)");
@@ -3425,7 +3425,7 @@ impl<M: GuestMem> PciDevice<M> for Xhci {
                 val |= (*b as u32) << (k * 8);
             }
             let off = offset + i as u64;
-            if std::env::var_os("EASY_HYPERVISOR_XHCI_TRACE").is_some() {
+            if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                 tracing::info!(off = format!("{:#x}", off), val = format!("{:#x}", val),
                     len = chunk.len(), "xhci wr");
             }

@@ -347,7 +347,7 @@ impl Ahci {
                             // INQUIRY (36 bytes) PxIS reads 0x3 (DHRS|PSS). Marking PSS on the
                             // zero-length TUR made ReactOS's driver think its TUR had a data phase /
                             // got a bad PIO Setup FIS and retry TUR+REQUEST SENSE ~30,000 times.
-                            if n > 0 && std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() {
+                            if n > 0 && !crate::envcfg::flag("EHYP_AHCI_OLD_CMD") {
                                 is |= PX_IS_PSS;
                                 atapi_pio_len = n as u32;
                             }
@@ -758,7 +758,7 @@ impl Ahci {
         }
         // DIAGNOSTIC (EHYP_TRACE_ATAPI): print the PRDT entries and the final transfer size for
         // every multi-block ATAPI read (AROS's loader stalls after READ(10) LBA=99414 nb=10).
-        if std::env::var_os("EHYP_TRACE_ATAPI").is_some() {
+        if crate::envcfg::flag("EHYP_TRACE_ATAPI") {
             let mut desc = String::new();
             for i in 0..prdt_len.min(16) {
                 let e_gpa = prdt_gpa + i * 16;
@@ -1098,7 +1098,7 @@ impl PciDeviceInfo for Ahci {
             }
             return (false, false);
         }
-        if std::env::var_os("EHYP_AHCI_EDGE_IRQ").is_none() {
+        if !crate::envcfg::flag("EHYP_AHCI_EDGE_IRQ") {
             let pending = self.ports.iter().any(|p| (p.ie & p.is) != 0);
             let asserted = self.ports.iter().any(|p| p.irq_asserted);
             if pending && !asserted {
@@ -1132,7 +1132,7 @@ impl PciDeviceInfo for Ahci {
                 // stopped after its HBA reset; with qemu's CAP/VS it enters its kernel ata.device
                 // loop, queries READ TOC and boots to the Wanderer desktop (783,886 px).
                 let default_cap: u32 = 0xc014_1f05;
-                if let Ok(v) = std::env::var("EHYP_AHCI_CAP") {
+                if let Some(v) = crate::envcfg::get("EHYP_AHCI_CAP") {
                     u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(default_cap)
                 } else {
                     default_cap
@@ -1143,7 +1143,7 @@ impl PciDeviceInfo for Ahci {
                 // 0x80000000 even right after the guest writes 0 to GHC. We returned 0, and after its
                 // HBA reset AROS reads GHC=0 and stops (never re-enables the controller). EHYP_AHCI_GHC_AE
                 // reports AE=1 unconditionally.
-                if std::env::var_os("EHYP_AHCI_GHC_AE").is_some() {
+                if crate::envcfg::flag("EHYP_AHCI_GHC_AE") {
                     self.ghc | GHC_AE
                 } else {
                     self.ghc
@@ -1168,7 +1168,7 @@ impl PciDeviceInfo for Ahci {
                 for i in 0..self.ports.len() {
                     bits |= 1 << i;
                 }
-                if let Ok(v) = std::env::var("EHYP_AHCI_PI") {
+                if let Some(v) = crate::envcfg::get("EHYP_AHCI_PI") {
                     u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(bits)
                 } else {
                     bits
@@ -1177,7 +1177,7 @@ impl PciDeviceInfo for Ahci {
             VS => {
                 // DEFAULT: qemu ich9-ahci reports AHCI 1.0 (0x00010000); the old 0x00010300 (1.3)
                 // made AROS's driver reject the controller after its HBA reset.
-                if let Ok(v) = std::env::var("EHYP_AHCI_VS") {
+                if let Some(v) = crate::envcfg::get("EHYP_AHCI_VS") {
                     u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(0x0001_0000)
                 } else {
                     0x0001_0000
@@ -1203,7 +1203,7 @@ impl PciDeviceInfo for Ahci {
                             // forced CR/FR clear, so AROS polls PxCMD forever (hundreds of reads) after the
                             // controller re-init. Under EHYP_AHCI_CMDCR we keep the guest's full PxCMD value
                             // (incl. SUD/POD) and report CR when ST is set and FR when FRE is set.
-                            if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() {
+                            if !crate::envcfg::flag("EHYP_AHCI_OLD_CMD") {
                                 let mut v = port.cmd;
                                 if port.cmd & PX_CMD_ST != 0 {
                                     v |= PX_CMD_CR;
@@ -1220,7 +1220,7 @@ impl PciDeviceInfo for Ahci {
                             // EHYP_AHCI_TFD: let the guest see BSY while the controller has not been
                             // started (ST=0), as qemu does on an idle/not-started port (reads 0x170 /
                             // 0xff depending on state). Diagnostic only.
-                            if std::env::var_os("EHYP_AHCI_TFD").is_some() && (port.cmd & PX_CMD_ST == 0) {
+                            if crate::envcfg::flag("EHYP_AHCI_TFD") && (port.cmd & PX_CMD_ST == 0) {
                                 0x170
                             } else {
                                 TFD_READY
@@ -1228,7 +1228,7 @@ impl PciDeviceInfo for Ahci {
                         }
                         PX_SIG => port.sig(),
                         PX_SSTS => {
-                            if std::env::var_os("EHYP_AHCI_SSTS0").is_some() {
+                            if crate::envcfg::flag("EHYP_AHCI_SSTS0") {
                                 // qemu: on its CD port (port 1) SSTS=0x113 right after reset, 0
                                 // on empty ports. 0x113 = DET=3 (present) | IPM=1 (active).
                                 0x0000_0113
@@ -1252,7 +1252,7 @@ impl PciDeviceInfo for Ahci {
         // EHYP_TRACE_AHCI: print every AHCI register read value (used to see what status bits
         // AROS reads after its READ(10) LBA=99414 and whether it resets the controller because of
         // one of them).
-        if std::env::var_os("EHYP_TRACE_AHCI").is_some() && data.len() >= 4 && (offset & 3) == 0 {
+        if crate::envcfg::flag("EHYP_TRACE_AHCI") && data.len() >= 4 && (offset & 3) == 0 {
             eprintln!("AHCI_RD off={:#x} val={:#x}", offset, v);
         }
         let bytes = v.to_le_bytes();
@@ -1288,7 +1288,7 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                     for p in self.ports.iter_mut() {
                         // MEASURED (qemu ich9-ahci after HBA reset): PxCMD reads 0x6 (SUD|POD = bits
                         // 1|2) with ST/FRE clear. We zeroed it; AROS then wrote PxCMD=0 and stopped.
-                        p.cmd = if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() { 0x6 } else { 0 };
+                        p.cmd = if !crate::envcfg::flag("EHYP_AHCI_OLD_CMD") { 0x6 } else { 0 };
                         p.is = 0;
                         p.pending_ci = 0;
                     }
@@ -1329,7 +1329,7 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                         // code set CR whenever ST was programmed and never cleared it, so SeaBIOS polled
                         // PxCMD.CR forever (10000+ reads) waiting for "command complete" that never came
                         // -> it never read the Hurd disk. Keep the guest's ST/FRE, force CR/FR clear.
-                        self.ports[idx].cmd = if std::env::var_os("EHYP_AHCI_OLD_CMD").is_none() {
+                        self.ports[idx].cmd = if !crate::envcfg::flag("EHYP_AHCI_OLD_CMD") {
                             // qemu ahci_port_write: pr->cmd = (old & RO_MASK) | (val & ~(RO_MASK|ICC));
                             // i.e. KEEP every guest-writable bit (ST, SUD, POD, FRE, ...), only force
                             // ICC (28..31) to 0 and let CR/FR be derived read-only status. MEASURED

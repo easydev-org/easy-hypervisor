@@ -422,7 +422,7 @@ impl Nvme {
             if qid == 0 && opcode == ADM_ASYNC_EVENT {
                 self.sqs[qi].head = (self.sqs[qi].head + 1) % sq.size;
                 self.pending_aer = Some((self.sqs[qi].cqid, cid));
-                if std::env::var_os("EASY_HYPERVISOR_NVMETR").is_some() {
+                if crate::envcfg::flag("EASY_HYPERVISOR_NVMETR") {
                     eprintln!("NVME q=0 op=0x0c AER held pending cid={}", cid);
                 }
                 continue;
@@ -434,7 +434,7 @@ impl Nvme {
             } else {
                 self.io_cmd(opcode, prp1, prp2, cdw10, cdw11, cdw12, mem)
             };
-            if std::env::var_os("EASY_HYPERVISOR_NVMETR").is_some() {
+            if crate::envcfg::flag("EASY_HYPERVISOR_NVMETR") {
                 eprintln!("NVME q={} op={:#x} cdw10={:#x} status={}", qid, opcode, cdw10, status);
             }
             let cqid = cqid.unwrap_or(self.sqs[qi].cqid);
@@ -702,11 +702,11 @@ impl Nvme {
         self.irq_pending = true;
         if self.msi_enabled && self.irq.allow_msi {
             self.pending_msi = Some((self.msi_addr, self.msi_data));
-            if std::env::var_os("EASY_HYPERVISOR_NVMSI").is_some() { eprintln!("NVCOMP MSI addr={:#x} data={:#x}", self.msi_addr, self.msi_data); }
+            if crate::envcfg::flag("EASY_HYPERVISOR_NVMSI") { eprintln!("NVCOMP MSI addr={:#x} data={:#x}", self.msi_addr, self.msi_data); }
         } else if self.irq.allow_intx {
             // No MSI: assert the level INTx line so a guest using the PCI interrupt (macOS NVMe) wakes.
             self.intx_asserted = true;
-            if std::env::var_os("EASY_HYPERVISOR_NVMSI").is_some() { eprintln!("NVCOMP INTX qid={}", cqi); }
+            if crate::envcfg::flag("EASY_HYPERVISOR_NVMSI") { eprintln!("NVCOMP INTX qid={}", cqi); }
         }
     }
 }

@@ -203,7 +203,7 @@ impl Cmos {
         // and the exact values decide whether its RTC probe passes - logging the index alone cannot
         // answer "did Vrt read 1". (Answer for this guest: 0x0C=0x00, 0x0D=0x80, i.e. the probe
         // succeeds, which is why it is not the stall.)
-        if std::env::var_os("EHYP_TRACE_CMOS").is_some() {
+        if crate::envcfg::flag("EHYP_TRACE_CMOS") {
             let v = self.peek(i);
             eprintln!("CMOS_RD reg={:#04x} val={:#04x}", i, v);
             return v;

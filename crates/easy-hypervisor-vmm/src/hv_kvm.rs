@@ -225,7 +225,7 @@ impl KvmVcpu {
     /// Perform a guest-requested warm reset (0xCF9) if one is pending. Called at the top of run()
     /// so we hold `&mut self.vcpu` with no borrow conflict.
     fn maybe_warm_reset(&mut self) {
-        if std::env::var_os("EASY_HYPERVISOR_NO_WARM_RESET").is_some() {
+        if crate::envcfg::flag("EASY_HYPERVISOR_NO_WARM_RESET") {
             return;
         }
         if self.is_bsp {

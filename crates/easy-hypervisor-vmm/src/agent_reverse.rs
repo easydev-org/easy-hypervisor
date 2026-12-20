@@ -674,7 +674,7 @@ mod tests {
     #[test]
     #[ignore]
     fn real_agent_interop() {
-        let bin = std::env::var("EASYVM_AGENT_BIN").unwrap_or_else(|_| "/tmp/easyvm-agent".into());
+        let bin = crate::envcfg::get("EASYVM_AGENT_BIN").unwrap_or_else(|| "/tmp/easyvm-agent".into());
         if !std::path::Path::new(&bin).exists() {
             eprintln!("no easyvm-agent binary at {bin}; skipping");
             return;

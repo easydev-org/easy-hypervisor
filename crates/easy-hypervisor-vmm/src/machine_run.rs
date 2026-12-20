@@ -101,7 +101,7 @@ impl MicroVm {
         {
             use std::os::unix::io::AsRawFd;
         }
-        if std::env::var_os("EHYP_DUMP_IRQCHIP").is_some() {
+        if crate::envcfg::flag("EHYP_DUMP_IRQCHIP") {
             // DIAGNOSTIC: dump the in-kernel IOAPIC/PIC state periodically so we can see whether the
             // guest actually programmed the GSI (e.g. AHCI INTx 11) and whether the LAPIC has pending
             // IRR bits.
@@ -136,7 +136,7 @@ impl MicroVm {
                 }
             });
         }
-        if std::env::var_os("EHYP_DUMP_RIP").is_some() {
+        if crate::envcfg::flag("EHYP_DUMP_RIP") {
             let mem = self.memory.clone();
             std::thread::spawn(move || {
                 // Wait for the guest to reach its steady spin, then sample & dump code around RIP.
@@ -174,7 +174,7 @@ impl MicroVm {
         // Ki386CreateIdentityMap build identity-map pages. A 4 MiB PSE entry that is Present but not
         // Writable (PS=1, RW=0) is exactly the shape that would fail those asserts, and nothing else
         // we have can see it: virt_to_phys32 resolves a single address, it cannot enumerate the PD.
-        if std::env::var_os("EHYP_WALK_PD").is_some() {
+        if crate::envcfg::flag("EHYP_WALK_PD") {
             let mem = self.memory.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(50));
@@ -232,12 +232,11 @@ impl MicroVm {
         // repeated every 12 s. Unlike EHYP_DUMP_VA this needs no page tables, so it works before the
         // guest has built them - which is the case for the kernel's data segment early in boot
         // (MEASURED: KiBugCheckData at 0x8062a4f4 walked to "<unmapped>" right when it mattered).
-        if let Some(pa) = std::env::var("EHYP_DUMP_PA").ok().and_then(|v| {
+        if let Some(pa) = crate::envcfg::get("EHYP_DUMP_PA").and_then(|v| {
             let t = v.trim();
             u64::from_str_radix(t.trim_start_matches("0x"), 16).ok()
         }) {
-            let len: u64 = std::env::var("EHYP_DUMP_LEN")
-                .ok()
+            let len: u64 = crate::envcfg::get("EHYP_DUMP_LEN")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0x40);
             let mem = self.memory.clone();
@@ -274,7 +273,7 @@ impl MicroVm {
         // WHY: the kernel prints "Command Line: ..." from LoaderBlock->LoadOptions, and whether that
         // string contains "DEBUG" decides EnableKd in KdInitSystem. Reading the string the kernel
         // actually received settles that without guessing at loader behaviour.
-        if let Ok(needle) = std::env::var("EHYP_SEARCH_MEM") {
+        if let Some(needle) = crate::envcfg::get("EHYP_SEARCH_MEM") {
             let mem = self.memory.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(30));
@@ -327,12 +326,11 @@ impl MicroVm {
         // KdpReport -> KiDispatchException -> KdExitDebugger -> KiRestoreProcessorControlState cycle,
         // and telling which exception it was required reading the KTRAP_FRAME / EXCEPTION_RECORD that
         // live on that stack, which a guest-physical dump cannot locate without the page walk.
-        if let Some(va) = std::env::var("EHYP_DUMP_VA").ok().and_then(|v| {
+        if let Some(va) = crate::envcfg::get("EHYP_DUMP_VA").and_then(|v| {
             let t = v.trim();
             u64::from_str_radix(t.trim_start_matches("0x"), 16).ok()
         }) {
-            let len: u64 = std::env::var("EHYP_DUMP_LEN")
-                .ok()
+            let len: u64 = crate::envcfg::get("EHYP_DUMP_LEN")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0x100);
             let mem = self.memory.clone();
@@ -341,8 +339,7 @@ impl MicroVm {
                     std::thread::sleep(std::time::Duration::from_secs(12));
                     // The vCPU's CR3 is published by the sampler when enabled; otherwise use the one
                     // captured here (EHYP_DUMP_CR3) so the dump works without the sampler on.
-                    let cr3 = std::env::var("EHYP_DUMP_CR3")
-                        .ok()
+                    let cr3 = crate::envcfg::get("EHYP_DUMP_CR3")
                         .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
                         .unwrap_or_else(|| {
                             crate::control::SAMPLE_CR3.load(std::sync::atomic::Ordering::Relaxed)
@@ -382,7 +379,7 @@ impl MicroVm {
                 }
             });
         }
-        if std::env::var_os("EHYP_SCAN_PE").is_some() {
+        if crate::envcfg::flag("EHYP_SCAN_PE") {
             let mem = self.memory.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(45));
@@ -530,7 +527,7 @@ impl MicroVm {
         // and the idle vCPU never wakes — the hard freeze at "clk: Disabling unused clocks". This is
         // the split-irqchip-only bug that FC (full irqchip + PIT) and CH (this leaf) never hit.
         if let Some(khz) = tsc_khz {
-            if std::env::var_os("EASY_HYPERVISOR_NO_TSCLEAF").is_none() {
+            if !crate::envcfg::flag("EASY_HYPERVISOR_NO_TSCLEAF") {
             let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().to_vec();
             cpumodel::add_tsc_timing_leaf(&mut v, khz);
             if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
@@ -544,7 +541,7 @@ impl MicroVm {
         // DIAGNOSTIC: `EHYP_CPUID_OVERRIDE=<file>` replaces the final CPUID table with entries
         // parsed from a previous EHYP_CPUID_DUMP output. Lets us replay another host's guest-visible
         // CPUID (e.g. an AMD CI runner) on this host to bisect host-dependent guest failures.
-        if let Ok(path) = std::env::var("EHYP_CPUID_OVERRIDE") {
+        if let Some(path) = crate::envcfg::get("EHYP_CPUID_OVERRIDE") {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = Vec::new();
                 for line in text.lines() {
@@ -589,7 +586,7 @@ impl MicroVm {
         // DIAGNOSTIC: `EHYP_CPUID_DUMP=1` prints the final CPUID table handed to KVM (one line per
         // entry) to stderr/serve.log so guest-visible CPUID can be compared across hosts (e.g.
         // Intel vs AMD CI runners) without attaching a debugger.
-        if std::env::var_os("EHYP_CPUID_DUMP").is_some() {
+        if crate::envcfg::flag("EHYP_CPUID_DUMP") {
             let mut ents: Vec<&kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().iter().collect();
             ents.sort_by_key(|e| (e.function, e.index));
             for e in ents {
@@ -1028,7 +1025,7 @@ impl MicroVm {
         // round-trip, no completion-notify race). This is the correct async path for raw disks. Opt out
         // with EASY_HYPERVISOR_BLK_SYNC=1 (forces the synchronous inline path, e.g. for debugging).
         #[cfg(feature = "dev-virtio-blk")]
-        if std::env::var_os("EASY_HYPERVISOR_BLK_SYNC").is_none() {
+        if !crate::envcfg::flag("EASY_HYPERVISOR_BLK_SYNC") {
             let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
             let fds = d.virtio.iter().find(|(_,x)| x.device_id()==2).and_then(|(_,b)| b.worker_fds());
             if let Some((fd_buf, fd_dir)) = fds {
@@ -1236,7 +1233,7 @@ impl MicroVm {
                             // injects the real 8254 IRQ0 via IOAPIC0 GSI2. Injecting a synthetic guest
                             // LVT vector here is unsafe (it does not update LAPIC timer state). Opt
                             // INTO the synthetic injection only with EASY_HYPERVISOR_TICK_MSI.
-                            if std::env::var_os("EASY_HYPERVISOR_TICK_MSI").is_none() {
+                            if !crate::envcfg::flag("EASY_HYPERVISOR_TICK_MSI") {
                                 continue;
                             }
                             // Hand the tick to the run loop, which owns a fresh LAPIC state and can
@@ -1302,7 +1299,7 @@ impl MicroVm {
         // every N us. Combined with EHYP_RIP_SAMPLE this samples the guest even when it runs a
         // pure CPU loop or sits halted with no I/O exits (which is exactly when the RIP ring goes
         // silent). Diagnostic only; default off.
-        if let Ok(v) = std::env::var("EHYP_KICK_US") {
+        if let Some(v) = crate::envcfg::get("EHYP_KICK_US") {
             if let Ok(us) = v.parse::<u64>() {
                 if us > 0 {
                     std::thread::spawn(move || loop {
@@ -1347,7 +1344,7 @@ impl MicroVm {
                 // advances past the instruction, then the breakpoint is re-armed once RIP moves on.
                 // Without the single-step step KVM re-delivers the same hit forever (the guest
                 // stays parked on the breakpoint instruction).
-                if let Ok(spec) = std::env::var("EHYP_HWBP") {
+                if let Some(spec) = crate::envcfg::get("EHYP_HWBP") {
                     if let Some(addr) =
                         u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()
                     {
@@ -1396,7 +1393,7 @@ impl MicroVm {
                                     // registers alone do not say who called). Read through the live
                                     // CR3, falling back to the raw address when the identity map is
                                     // in effect.
-                                    if std::env::var_os("EHYP_HWBP_STACK").is_some() {
+                                    if crate::envcfg::flag("EHYP_HWBP_STACK") {
                                         let cr3 = v.vcpu_fd().get_sregs().map(|x| x.cr3).unwrap_or(0);
                                         let mut stack = String::new();
                                         for i in 0..8u64 {
@@ -1438,7 +1435,7 @@ impl MicroVm {
                         }
                     }
                 }
-                if let Ok(spec) = std::env::var("EHYP_SINGLESTEP") {
+                if let Some(spec) = crate::envcfg::get("EHYP_SINGLESTEP") {
                     let (lo, hi) = match spec.split_once('-') {
                         Some((a, b)) => (
                             u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).unwrap_or(0),
@@ -1463,7 +1460,7 @@ impl MicroVm {
                                             // pending interrupt delivered at that `sti` would fault
                                             // with no IDT -> triple fault. Blocking IRQs here tests
                                             // exactly that.
-                                            | if std::env::var_os("EHYP_SINGLESTEP_BLOCKIRQ").is_some() {
+                                            | if crate::envcfg::flag("EHYP_SINGLESTEP_BLOCKIRQ") {
                                                 kvm_bindings::KVM_GUESTDBG_BLOCKIRQ
                                             } else {
                                                 0
@@ -1532,7 +1529,7 @@ impl MicroVm {
                         }
                     }
                 }
-                if std::env::var_os("EHYP_RIP_RING").is_some() {
+                if crate::envcfg::flag("EHYP_RIP_RING") {
                     if let Ok(r) = v.vcpu_fd().get_regs() {
                         let sg = v.vcpu_fd().get_sregs().ok();
                         let cr3 = sg.as_ref().map(|s| s.cr3).unwrap_or(0);
@@ -1569,8 +1566,7 @@ impl MicroVm {
                             // guest is doing BETWEEN debugger entries: the guest only reaches the
                             // debugger ~1x/second, so a single dump almost always lands inside the
                             // debugger's own poll loop.
-                            let every: u64 = std::env::var("EHYP_RIP_RING_EVERY")
-                                .ok()
+                            let every: u64 = crate::envcfg::get("EHYP_RIP_RING_EVERY")
                                 .and_then(|v| v.parse().ok())
                                 .unwrap_or(0);
                             let first: u64 = if every > 0 { every } else { 90 };
@@ -1600,7 +1596,7 @@ impl MicroVm {
                         }
                     }
                 }
-                if std::env::var_os("EHYP_DUMP_LAPIC").is_some() {
+                if crate::envcfg::flag("EHYP_DUMP_LAPIC") {
                     // DIAGNOSTIC: periodically dump the BSP LAPIC registers relevant to legacy-PIC
                     // delivery (LVT0 ExtINT, SVR, TPR/PPR, IRR/ISR) while the guest runs.
                     static LAST_LAPIC: std::sync::OnceLock<
@@ -1634,7 +1630,7 @@ impl MicroVm {
                         }
                     }
                 }
-                if std::env::var_os("EHYP_RIP_SAMPLE").is_some() {
+                if crate::envcfg::flag("EHYP_RIP_SAMPLE") {
                     if let Ok(r) = v.vcpu_fd().get_regs() {
                         let sregs = v.vcpu_fd().get_sregs().ok();
                         let cr3 = sregs.as_ref().map(|s| s.cr3).unwrap_or(0);
@@ -1730,7 +1726,7 @@ impl MicroVm {
                     // LVTT 0x00010000 masked and Timer count 0 as well. So a masked LVT is that
                     // guest's NORMAL state, not a defect, and a missing timer interrupt is not a
                     // usable explanation for its stall.
-                    if std::env::var_os("EHYP_TRACE_LAPIC").is_some() {
+                    if crate::envcfg::flag("EHYP_TRACE_LAPIC") {
                         let lvt = v
                             .vcpu_fd()
                             .get_lapic()
@@ -1759,7 +1755,7 @@ impl MicroVm {
                                 // Read back to prove the write took. Without this, a rejected
                                 // set_lapic or an already-serviced bit is indistinguishable from a
                                 // working injection.
-                                if std::env::var_os("EHYP_TRACE_LAPIC").is_some() {
+                                if crate::envcfg::flag("EHYP_TRACE_LAPIC") {
                                     let l2 = v.vcpu_fd().get_lapic().ok();
                                     let after = l2.as_ref().map(|q| q.regs[idx]).unwrap_or(0);
                                     let isr = l2
@@ -1846,7 +1842,7 @@ impl MicroVm {
                     let idx = match ex {
                         crate::hv::Exit::Io(crate::hv::IoAccess::PioOut { .. }) => 0,
                         crate::hv::Exit::Io(crate::hv::IoAccess::PioIn { .. }) => {
-                            if std::env::var_os("EHYP_PORT_HOT").is_some() {
+                            if crate::envcfg::flag("EHYP_PORT_HOT") {
                                 if let crate::hv::Exit::Io(crate::hv::IoAccess::PioIn { port, .. }) = ex {
                                     static H: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u16, u64>>> =
                                         std::sync::OnceLock::new();
@@ -1872,7 +1868,7 @@ impl MicroVm {
                             // EHYP_MMIO_HOT: top MMIO read addresses per 4 s. A guest that stops doing
                             // port I/O but keeps reading one MMIO page is polling a device register
                             // (typically the LAPIC), which is a different stall from a port spin.
-                            if std::env::var_os("EHYP_MMIO_HOT").is_some() {
+                            if crate::envcfg::flag("EHYP_MMIO_HOT") {
                                 static H: std::sync::OnceLock<
                                     std::sync::Mutex<std::collections::HashMap<u64, u64>>,
                                 > = std::sync::OnceLock::new();

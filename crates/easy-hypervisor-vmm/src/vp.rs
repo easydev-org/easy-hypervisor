@@ -120,7 +120,7 @@ where
                 // RIP sampling diagnostic: an EINTR wake (reactor kick / signal) interrupted KVM_RUN.
                 // If the guest is spinning in a CPU-bound loop with no I/O exits, this is the only
                 // place we can observe where it is executing. Gated on EHYP_RIP_SAMPLE.
-                if std::env::var_os("EHYP_RIP_SAMPLE").is_some() {
+                if crate::envcfg::flag("EHYP_RIP_SAMPLE") {
                     if let Some(d) = vcpu.debug_snapshot() {
                         crate::control::SAMPLE_RIP.store(d.rip, std::sync::atomic::Ordering::Relaxed);
                         crate::control::SAMPLE_CR3.store(d.cr3, std::sync::atomic::Ordering::Relaxed);
@@ -208,7 +208,7 @@ where
             // still informative, and it is the only place after the fault where the vCPU object is
             // reachable from the run loop. Printed BEFORE the Stop return: device_io answers a
             // shutdown exit with Stop, which would otherwise short-circuit this block.
-            if std::env::var_os("EHYP_SHUTDOWN_REGS").is_some() {
+            if crate::envcfg::flag("EHYP_SHUTDOWN_REGS") {
                 match vcpu.debug_snapshot() {
                     Some(d) => eprintln!(
                         "SHUTDOWN_REGS rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",

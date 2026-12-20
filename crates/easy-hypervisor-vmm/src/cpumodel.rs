@@ -209,13 +209,13 @@ pub(crate) fn build_cpu_model(
     // ---- Leaf 7: structured extended features (EBX capability-AND, ECX/EDX model = 0) --
     let h7 = host_reg(7, 0);
     let mut ebx7 = h7[1] & spec.leaf7_ebx_mask;
-    if std::env::var_os("EASY_HYPERVISOR_NO_AVX2").is_some() {
+    if crate::envcfg::flag("EASY_HYPERVISOR_NO_AVX2") {
         ebx7 &= !((1 << 5) | (1 << 3) | (1 << 8));
     }
-    if std::env::var_os("EASY_HYPERVISOR_NO_FSGSBASE").is_some() {
+    if crate::envcfg::flag("EASY_HYPERVISOR_NO_FSGSBASE") {
         ebx7 &= !(1 << 0);
     }
-    if std::env::var_os("EASY_HYPERVISOR_SAFE_CPU").is_some() {
+    if crate::envcfg::flag("EASY_HYPERVISOR_SAFE_CPU") {
         ebx7 = 0;
     }
     out.push(ent(0x7, 0, [0, ebx7, 0, 0], 1));
@@ -230,11 +230,11 @@ pub(crate) fn build_cpu_model(
     // ---- Leaf 0xD: XSAVE state layout (KVM/hardware-owned, only state masks applied) ----
     for e in host.iter().filter(|e| e.function == 0xd) {
         let mut e = *e;
-        if e.index == 0 && std::env::var_os("EASY_HYPERVISOR_RAW_XSAVE").is_none() {
+        if e.index == 0 && !crate::envcfg::flag("EASY_HYPERVISOR_RAW_XSAVE") {
             e.eax &= 0x7; // x87|SSE|AVX only (matches XCR0=0x7)
             e.edx = 0;
         }
-        if e.index == 1 && std::env::var_os("EASY_HYPERVISOR_RAW_XSAVE").is_none() {
+        if e.index == 1 && !crate::envcfg::flag("EASY_HYPERVISOR_RAW_XSAVE") {
             e.eax &= !(1 << 3); // clear XSAVES (FreeBSD #UD path)
         }
         out.push(e);

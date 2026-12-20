@@ -84,6 +84,33 @@ pub fn timer_tick() -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Regression guard: every environment-variable read in the VMM must go through `envcfg`, never a
+    /// bare `std::env::var` / `env::var_os` on a hot path or in a device model. Diagnostics and
+    /// escape hatches are enumerated in this one module (see the accessors above); the production code
+    /// outside it reads configuration from `MachineConfig` instead.
+    #[test]
+    fn no_direct_env_reads_outside_envcfg() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some("envcfg.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (sun, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains("std::env::var") || code.contains("env::var_os") || code.contains("env::var(") {
+                    offenders.push(format!("{}:{}: {}", path.file_name().unwrap().to_string_lossy(), sun + 1, line.trim()));
+                }
+            }
+        }
+        assert!(offenders.is_empty(), "direct env reads found (route them through envcfg):\n{}", offenders.join("\n"));
+    }
+
     #[test]
     fn flag_and_get_are_stable_and_cached() {
         // A name we set ourselves; presence flips the boolean, missing yields None for get().

@@ -90,7 +90,7 @@ impl AppleSmc {
         let found = self.keys.iter().find(|k| k.key == self.key);
         // Diagnostic (EASY_HYPERVISOR_SMC_TRACE): AppleKeyStore and the login window depend on SMC keys
         // that a bare emulation often lacks; log every lookup so a missing key is directly visible.
-        if std::env::var_os("EASY_HYPERVISOR_SMC_TRACE").is_some() {
+        if crate::envcfg::flag("EASY_HYPERVISOR_SMC_TRACE") {
             let name = String::from_utf8_lossy(&self.key).to_string();
             tracing::info!(key = %name, found = found.is_some(), "smc: key lookup");
         }

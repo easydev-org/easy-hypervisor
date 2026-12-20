@@ -78,7 +78,7 @@ impl PFlash {
     /// status-register read is pending (cmd==READ_STATUS) returns the status byte everywhere.
     pub fn read(&self, addr: u64, data: &mut [u8]) {
         let off = (addr - self.base) as usize;
-        if std::env::var_os("EASY_HYPERVISOR_PFTRACE").is_some() {
+        if crate::envcfg::flag("EASY_HYPERVISOR_PFTRACE") {
             eprintln!("PFTRACE rd addr={:#x} off={:#x} len={} cmd={:#x}", addr, off, data.len(), self.cmd);
         }
         for (i, b) in data.iter_mut().enumerate() {
@@ -100,7 +100,7 @@ impl PFlash {
 
     /// Apply a write of `data` at guest address `addr`, emulating the CFI command state machine.
     pub fn write(&mut self, addr: u64, data: &[u8]) {
-        if std::env::var_os("EASY_HYPERVISOR_PFTRACE").is_some() {
+        if crate::envcfg::flag("EASY_HYPERVISOR_PFTRACE") {
             eprintln!("PFTRACE wr addr={:#x} data={:02x?}", addr, data);
         }
         // Process each byte (commands are single-byte writes from OVMF).

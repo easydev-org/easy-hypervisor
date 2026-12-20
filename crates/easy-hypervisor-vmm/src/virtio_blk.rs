@@ -367,7 +367,7 @@ impl VirtioBlkMmio {
         // Before that fix a completion landing while the vCPU was HLT-parked was never reaped (guest
         // stuck in kvm_vcpu_block) — that was a run-loop EINTR bug, not an io_uring one.
         // Set EHYP_NO_URING=1 to force the fully-synchronous inline path (e.g. debugging).
-        if std::env::var_os("EHYP_NO_URING").is_some() { return; }
+        if crate::envcfg::flag("EHYP_NO_URING") { return; }
         if self.uring.is_some() {
             return;
         }
