@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::net_forward::ForwardResult;
@@ -69,6 +70,9 @@ impl PortForward {
 /// One live UDP mapping (guest source port -> host socket).
 struct UdpConn {
     sock: UdpSocket,
+    /// Datagrams received by the per-connection reader thread (so an idle guest is woken by the
+    /// eventfd path via `notify_wake` instead of waiting for its next vCPU exit).
+    inbox: Arc<Mutex<Vec<Vec<u8>>>>,
     guest_mac: [u8; 6],
     guest_port: u16,
     /// Guest-visible destination IP (10.0.2.2, 10.0.2.3, or an external address); our replies use it
@@ -95,6 +99,8 @@ pub struct Slirp {
     icmp_enabled: bool,
     /// In-flight ICMP echo requests we forwarded: id/seq -> (guest_mac, dst_ip, sent_at).
     icmp_pending: HashMap<u16, ([u8; 6], [u8; 4], Instant)>,
+    /// ICMP echo replies received by the reader thread: (payload, source addr).
+    icmp_inbox: Arc<Mutex<Vec<(Vec<u8>, Option<SocketAddr>)>>>,
 }
 
 impl Slirp {
@@ -114,6 +120,30 @@ impl Slirp {
             }
         };
         let icmp_enabled = icmp.is_some();
+        let icmp_inbox: Arc<Mutex<Vec<(Vec<u8>, Option<SocketAddr>)>>> = Arc::new(Mutex::new(Vec::new()));
+        if let Some(rs) = icmp.as_ref().and_then(|s| s.try_clone().ok()) {
+            let ib = icmp_inbox.clone();
+            std::thread::Builder::new()
+                .name("slirp-icmp-rx".into())
+                .spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        match rs.recv_from(&mut buf) {
+                            Ok((n, from)) => {
+                                ib.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push((buf[..n].to_vec(), Some(from)));
+                                crate::notify_wake();
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .ok();
+        }
         Slirp {
             mac,
             udp: HashMap::new(),
@@ -122,6 +152,7 @@ impl Slirp {
             icmp,
             icmp_enabled,
             icmp_pending: HashMap::new(),
+            icmp_inbox,
         }
     }
 
@@ -233,10 +264,35 @@ impl Slirp {
                     let Ok(sock) = UdpSocket::bind(bind) else { return out };
                     let _ = sock.set_nonblocking(true);
                     let _ = sock.send_to(payload, host_dst);
+                    let inbox: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+                    if let Ok(rs) = sock.try_clone() {
+                        let ib = inbox.clone();
+                        std::thread::Builder::new()
+                            .name("slirp-udp-rx".into())
+                            .spawn(move || {
+                                let mut buf = [0u8; 65535];
+                                loop {
+                                    match rs.recv_from(&mut buf) {
+                                        Ok((n, _from)) => {
+                                            ib.lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .push(buf[..n].to_vec());
+                                            crate::notify_wake();
+                                        }
+                                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                            std::thread::sleep(Duration::from_millis(5));
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            })
+                            .ok();
+                    }
                     self.udp.insert(
                         sport,
                         UdpConn {
                             sock,
+                            inbox,
                             guest_mac,
                             guest_port: sport,
                             dst_ip,
@@ -297,37 +353,46 @@ impl Slirp {
         // UDP replies
         let mut dead: Vec<u16> = Vec::new();
         for (sport, c) in self.udp.iter_mut() {
+            // Reader-thread inbox (event-driven wake) + direct nonblocking drain as fallback.
+            let mut datagrams: Vec<(Vec<u8>, Option<SocketAddr>)> = Vec::new();
+            {
+                let mut ib = c.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                for d in ib.drain(..) {
+                    datagrams.push((d, None));
+                }
+            }
             loop {
                 let mut buf = [0u8; 65535];
                 match c.sock.recv_from(&mut buf) {
-                    Ok((n, from)) => {
-                        let payload = &buf[..n];
-                        let src_ip = match from.ip() {
-                            std::net::IpAddr::V4(v4) => v4.octets(),
-                            _ => c.dst_ip,
-                        };
-                        // Preserve the guest-visible destination IP/port when the mapping was
-                        // rewritten (DNS 10.0.2.3:53, forwarded ports, gateway services).
-                        let (reply_src_ip, reply_src_port) = if c.dst_ip == DNS_IP || c.dst_ip == GATEWAY_IP {
-                            (c.dst_ip, c.dst_port)
-                        } else if self.udp_forwards.contains_key(&c.dst_port) {
-                            (c.dst_ip, c.dst_port)
-                        } else {
-                            (src_ip, from.port())
-                        };
-                        out.push(build_udp_frame(
-                            self.mac,
-                            c.guest_mac,
-                            reply_src_ip,
-                            reply_src_port,
-                            GUEST_IP,
-                            c.guest_port,
-                            payload,
-                        ));
-                    }
+                    Ok((n, from)) => datagrams.push((buf[..n].to_vec(), Some(from))),
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(_) => break,
                 }
+            }
+            for (payload, from) in datagrams {
+                let src_ip = match from.map(|f| f.ip()) {
+                    Some(std::net::IpAddr::V4(v4)) => v4.octets(),
+                    _ => c.dst_ip,
+                };
+                let from_port = from.map(|f| f.port()).unwrap_or(c.dst_port);
+                // Preserve the guest-visible destination IP/port when the mapping was
+                // rewritten (DNS 10.0.2.3:53, forwarded ports, gateway services).
+                let (reply_src_ip, reply_src_port) = if c.dst_ip == DNS_IP || c.dst_ip == GATEWAY_IP {
+                    (c.dst_ip, c.dst_port)
+                } else if self.udp_forwards.contains_key(&c.dst_port) {
+                    (c.dst_ip, c.dst_port)
+                } else {
+                    (src_ip, from_port)
+                };
+                out.push(build_udp_frame(
+                    self.mac,
+                    c.guest_mac,
+                    reply_src_ip,
+                    reply_src_port,
+                    GUEST_IP,
+                    c.guest_port,
+                    &payload,
+                ));
             }
             if now.duration_since(c.last_used) >= UDP_TIMEOUT {
                 dead.push(*sport);
@@ -336,35 +401,43 @@ impl Slirp {
         for p in dead {
             self.udp.remove(&p);
         }
-        // ICMP echo replies from the host
-        if let Some(sock) = self.icmp.as_ref() {
-            loop {
-                let mut buf = [0u8; 2048];
-                match sock.recv_from(&mut buf) {
-                    Ok((n, from)) => {
-                        if n < 8 || buf[0] != 0 {
-                            continue;
-                        }
-                        let id = u16::from_be_bytes([buf[4], buf[5]]);
-                        let seq = u16::from_be_bytes([buf[6], buf[7]]);
-                        let Some((guest_mac, dst_ip, _)) = self.icmp_pending.remove(&id) else { continue };
-                        let src_ip = match from.ip() {
-                            std::net::IpAddr::V4(v4) => v4.octets(),
-                            _ => dst_ip,
-                        };
-                        out.push(build_icmp_echo_reply(
-                            self.mac,
-                            guest_mac,
-                            src_ip,
-                            GUEST_IP,
-                            id,
-                            seq,
-                            &buf[8..n],
-                        ));
+        // ICMP echo replies from the host (reader-thread inbox + direct drain).
+        {
+            let mut replies: Vec<(Vec<u8>, Option<SocketAddr>)> = Vec::new();
+            {
+                let mut ib = self.icmp_inbox.lock().unwrap_or_else(|e| e.into_inner());
+                replies.extend(ib.drain(..));
+            }
+            if let Some(sock) = self.icmp.as_ref() {
+                loop {
+                    let mut buf = [0u8; 2048];
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, from)) => replies.push((buf[..n].to_vec(), Some(from))),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => break,
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
                 }
+            }
+            for (buf, from) in replies {
+                if buf.len() < 8 || buf[0] != 0 {
+                    continue;
+                }
+                let id = u16::from_be_bytes([buf[4], buf[5]]);
+                let seq = u16::from_be_bytes([buf[6], buf[7]]);
+                let Some((guest_mac, dst_ip, _)) = self.icmp_pending.remove(&id) else { continue };
+                let src_ip = match from.map(|f| f.ip()) {
+                    Some(std::net::IpAddr::V4(v4)) => v4.octets(),
+                    _ => dst_ip,
+                };
+                out.push(build_icmp_echo_reply(
+                    self.mac,
+                    guest_mac,
+                    src_ip,
+                    GUEST_IP,
+                    id,
+                    seq,
+                    &buf[8..],
+                ));
             }
         }
         self.icmp_pending
