@@ -8,6 +8,12 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 4（2026-12-21，`030dbd7`）**：PCI virtio-blk worker 的完成中断改用专用 KVM IRQFD + MSI
+> route（复用 vhost-user direct-irqfd 机制），日志确认 `direct irqfd registered dev=2 q=0 gsi=64
+> addr=0xfee00000`。input 基准加入内核时间戳延迟（EVIOCSCLOCKID=CLOCK_MONOTONIC，`lat_us` =
+> 读时间 − evdev 事件时间戳）：qemu 12 ev/45 µs，ehyp 9 ev/22 µs。seed/iommu 3/3 次运行 0 个 guest
+> I/O error。最终矩阵见 `hypervisor-bench/docs/performance-report.md` Round 4。
+>
 > **Round 3（2026-12-21，`ac5f2b9`）**：补测 virtio-iommu（q35 blk DMA）、cloud_seed（16 MiB seed 盘读）、
 > virtio-balloon（inflate 168 ms / 65536 页、宿主 RSS -32.5 MiB；deflate 45 ms）、hotplug（宿主 attach
 > 14 ms，guest /dev/vdb ~0.99 s）、input 延迟（first_us/lat_us 已加入 guest 结果）。修复：iommu worker
