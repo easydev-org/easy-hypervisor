@@ -312,13 +312,29 @@ impl MicroVm {
                 #[cfg(feature = "dev-virtio-blk")]
                 {
                     let p = layout.plan.require(if layout.blk_legacy { "virtio-blk-legacy" } else { "virtio-blk" })?;
-                    br.add(
-                        p.bus,
-                        p.dev,
-                        p.func,
-                        crate::make_virtio_blk(ifile, PCI_BLK_GSI, layout.blk_legacy)
-                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
-                    );
+                    if config.storage.backend == "vhost-user" {
+                        let _ = ifile; // the back-end owns the disk file
+                        let sock = config.storage.socket.clone().unwrap_or_default();
+                        let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory(
+                            &sock,
+                            Some(memory_map.clone()),
+                        );
+                        tracing::info!(socket = %sock, "pc: virtio-blk backed by vhost-user");
+                        br.add(
+                            p.bus,
+                            p.dev,
+                            p.func,
+                            Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_BLK_GSI)),
+                        );
+                    } else {
+                        br.add(
+                            p.bus,
+                            p.dev,
+                            p.func,
+                            crate::make_virtio_blk(ifile, PCI_BLK_GSI, layout.blk_legacy)
+                                .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
+                        );
+                    }
                 }
                 #[cfg(not(feature = "dev-virtio-blk"))]
                 {
@@ -1271,13 +1287,29 @@ impl MicroVm {
             #[cfg(feature = "dev-virtio-blk")]
             {
                 let bp = layout.plan.require(if layout.blk_legacy { "virtio-blk-legacy" } else { "virtio-blk" })?;
-                br.add(
-                    bp.bus,
-                    bp.dev,
-                    bp.func,
-                    crate::make_virtio_blk(ifile, PCI_BLK_GSI, layout.blk_legacy)
-                        .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
-                );
+                if config.storage.backend == "vhost-user" {
+                    let _ = ifile;
+                    let sock = config.storage.socket.clone().unwrap_or_default();
+                    let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory(
+                        &sock,
+                        Some(memory_map.clone()),
+                    );
+                    tracing::info!(socket = %sock, "pc(kernel): virtio-blk backed by vhost-user");
+                    br.add(
+                        bp.bus,
+                        bp.dev,
+                        bp.func,
+                        Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_BLK_GSI)),
+                    );
+                } else {
+                    br.add(
+                        bp.bus,
+                        bp.dev,
+                        bp.func,
+                        crate::make_virtio_blk(ifile, PCI_BLK_GSI, layout.blk_legacy)
+                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
+                    );
+                }
             }
             #[cfg(not(feature = "dev-virtio-blk"))]
             {

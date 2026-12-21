@@ -328,10 +328,24 @@ pub(crate) fn build_pci_extra_iommu(
         #[cfg(not(feature = "dev-virtio-9p"))]
         "virtio-9p" => Err(crate::device_support::missing("dev-virtio-9p", "virtio-9p")),
         #[cfg(feature = "dev-virtio-fs")]
-        "virtio-fs" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
-            build_fs_core(config)?,
-            gsi,
-        ))),
+        "virtio-fs" => {
+            if config.virtio.fs.backend == "vhost-user" {
+                let sock = config.virtio.fs.socket.clone().unwrap_or_default();
+                return Ok(Box::new(crate::virtio_core::VirtioPci::new(
+                    crate::virtio_vhost_user::VhostUserFs::with_memory(
+                        &sock,
+                        &config.virtio.fs.tag,
+                        config.virtio.fs.queues,
+                        crate::guest_mem::current(),
+                    ),
+                    gsi,
+                )));
+            }
+            Ok(Box::new(crate::virtio_core::VirtioPci::new(
+                build_fs_core(config)?,
+                gsi,
+            )))
+        }
         #[cfg(not(feature = "dev-virtio-fs"))]
         "virtio-fs" => Err(crate::device_support::missing("dev-virtio-fs", "virtio-fs")),
         #[cfg(feature = "dev-virtio-iommu")]

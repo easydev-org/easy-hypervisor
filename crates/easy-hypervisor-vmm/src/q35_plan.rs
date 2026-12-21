@@ -366,7 +366,7 @@ mod tests {
             disk: None,
             disks,
             cdroms: Vec::new(),
-            storage: StorageConfig { controller, second_disk: Default::default() },
+            storage: StorageConfig { controller, second_disk: Default::default(), ..Default::default() },
             display: display.map(|device| Display {
                 device,
                 vnc: Some("127.0.0.1:5900".into()),

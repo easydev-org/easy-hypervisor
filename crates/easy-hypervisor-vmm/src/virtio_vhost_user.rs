@@ -917,6 +917,402 @@ impl VirtioDevice for VhostUserVsock {
     }
 }
 
+
+/// virtio-blk front-end backed by a vhost-user-blk process (device id 2). The guest-visible config
+/// space comes from the back-end (`GET_CONFIG`, `PROTOCOL_F_CONFIG`) when available, otherwise a
+/// minimal default; queue data is handled entirely by the back-end.
+pub struct VhostUserBlk {
+    queues: Vec<Ring>,
+    front: VhostUserFront,
+    /// Cached config bytes (48 bytes, struct virtio_blk_config). Refreshed on CONFIG_CHANGE.
+    config: Vec<u8>,
+    capacity_sectors: u64,
+}
+
+impl VhostUserBlk {
+    pub fn new(socket: &str) -> Self {
+        Self::with_memory(socket, None)
+    }
+
+    pub fn with_memory(
+        socket: &str,
+        memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
+    ) -> Self {
+        // Features offered to the guest: VIRTIO_F_VERSION_1 + VIRTIO_BLK_F_SEG_MAX/GEOMETRY/BLK_SIZE/
+        // FLUSH/TOPOLOGY/CONFIG_WCE (the common modern set) + PROTOCOL_FEATURES.
+        let feats = (1u64 << 32) | VHOST_USER_F_PROTOCOL_FEATURES
+            | (1u64 << 1)  // SEG_MAX
+            | (1u64 << 4)  // GEOMETRY
+            | (1u64 << 6)  // BLK_SIZE
+            | (1u64 << 9)  // FLUSH
+            | (1u64 << 10) // TOPOLOGY
+            | (1u64 << 11); // CONFIG_WCE
+        VhostUserBlk {
+            queues: vec![Ring::new()],
+            front: VhostUserFront::with_memory(socket, 1, feats, memory),
+            config: vec![0u8; 48],
+            capacity_sectors: 0,
+        }
+    }
+
+    /// Refresh the cached virtio-blk config from the back-end (when it supports CONFIG).
+    fn refresh_config(&mut self) -> bool {
+        if let Some(cfg) = self.front.fetch_config(0, 48) {
+            if cfg.len() >= 8 {
+                let mut c = vec![0u8; 48];
+                let n = cfg.len().min(48);
+                c[..n].copy_from_slice(&cfg[..n]);
+                self.capacity_sectors = u64::from_le_bytes([
+                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                ]);
+                self.config = c;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl VirtioDevice for VhostUserBlk {
+    fn device_id(&self) -> u32 {
+        2
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        if sel == 1 {
+            1
+        } else {
+            (1 << 1) | (1 << 4) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11)
+        }
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.config);
+    }
+    fn config_write(&mut self, off: u64, data: &[u8]) {
+        // WCE (offset 32) is writable; push the updated config to the back-end when supported.
+        if off == 32 && !data.is_empty() {
+            if let Some(b) = self.config.get_mut(32) {
+                *b = data[0] & 1;
+            }
+            let cfg = self.config.clone();
+            let _ = self.front.push_config(0, &cfg);
+        }
+    }
+    fn queues(&self) -> &[Ring] {
+        &self.queues
+    }
+    fn queues_mut(&mut self) -> &mut [Ring] {
+        &mut self.queues
+    }
+    fn notify<M: GuestMem>(&mut self, qidx: usize, _mem: &M) -> bool {
+        if qidx >= self.queues.len() {
+            return false;
+        }
+        let q = &self.queues[qidx];
+        self.front.qcfg[qidx] = (q.desc, q.avail, q.used, q.num);
+        if !self.front.programmed[qidx] {
+            self.front.program_queue(qidx);
+        }
+        self.front.kick(qidx);
+        false
+    }
+    fn queue_ready(&mut self, qidx: usize) {
+        if let Some(q) = self.queues.get(qidx) {
+            self.front.on_queue_ready(qidx, (q.desc, q.avail, q.used, q.num));
+        }
+    }
+    fn kick_fds(&self) -> Vec<(u32, RawFd)> {
+        self.front.kick_fds()
+    }
+    fn call_watch_fds(&self) -> Vec<(u32, RawFd, Arc<AtomicU64>, Arc<AtomicU64>)> {
+        self.front.call_watch_fds()
+    }
+    fn kind(&self) -> Option<&'static str> {
+        Some("virtio-blk")
+    }
+    fn reset(&mut self) {
+        for q in self.queues.iter_mut() {
+            *q = Ring::new();
+        }
+        self.front.client = None;
+        self.front.programmed.iter_mut().for_each(|p| *p = false);
+        self.front.pending.store(0, Ordering::Relaxed);
+    }
+    fn on_device_status(&mut self, status: u8) {
+        self.front.on_device_status(status);
+        if status & 0x04 != 0 {
+            self.refresh_config();
+        }
+    }
+    fn prepare_snapshot(&mut self) {
+        self.front.quiesce();
+    }
+    fn resume_after_snapshot(&mut self) {
+        self.front.resume_after_snapshot();
+    }
+    fn vhost_user_status(&self) -> Option<String> {
+        Some(self.front.status_json("virtio-blk", self.queues.len()))
+    }
+    fn supports_direct_irq(&self) -> bool {
+        true
+    }
+    fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<RawFd> {
+        self.front.set_direct_irq(q, on)
+    }
+    fn irq_offloaded(&self, q: usize) -> bool {
+        self.front.direct.load(Ordering::Relaxed) & (1u64 << q) != 0
+    }
+    fn set_irq_offloaded(&mut self, q: usize, active: bool) {
+        if active {
+            self.front.direct.fetch_or(1u64 << q, Ordering::SeqCst);
+        } else {
+            self.front.direct.fetch_and(!(1u64 << q), Ordering::SeqCst);
+        }
+    }
+    fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
+        let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
+        if vring_err != 0 {
+            tracing::warn!(count = vring_err, "vhost-user-blk: back-end reported vring error");
+        }
+        if disc || (self.front.client.is_none() && self.front.qcfg.iter().any(|q| q.0 != 0)) {
+            self.front.reconnect_and_reprogram();
+        }
+        let mut changed = false;
+        if cfg_dirty {
+            changed = self.refresh_config();
+        }
+        if let Some(q) = self.front.poll_call() {
+            self.front.last_q.store(q, Ordering::Relaxed);
+            true
+        } else {
+            changed
+        }
+    }
+    fn poll_queue(&self) -> Option<usize> {
+        Some(self.front.last_q.load(Ordering::Relaxed))
+    }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u64(self.capacity_sectors);
+        w.bytes(&self.config);
+        w.u32(self.queues.len() as u32);
+        for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
+        w.bytes(&self.front.snapshot_state());
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(cap) = r.u64() else { return false; };
+        let Some(cfg) = r.bytes() else { return false; };
+        let Some(n) = r.u32() else { return false; };
+        if n as usize != self.queues.len() { return false; }
+        let mut qs = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Some(qb) = r.bytes() else { return false; };
+            let mut q = Ring::new();
+            if !q.restore_bytes(qb) { return false; }
+            qs.push(q);
+        }
+        let Some(fb) = r.bytes() else { return false; };
+        if !self.front.restore_state(fb) { return false; }
+        self.capacity_sectors = cap;
+        self.config = cfg.to_vec();
+        self.queues = qs;
+        true
+    }
+}
+
+/// virtio-fs front-end backed by a vhost-user-fs process (e.g. virtiofsd, device id 26).
+/// Queues: 0 = hiprio, 1..=N = request queues. The tag/num_request_queues come from config.
+pub struct VhostUserFs {
+    queues: Vec<Ring>,
+    front: VhostUserFront,
+    tag: String,
+    num_request_queues: u16,
+    config: Vec<u8>,
+}
+
+impl VhostUserFs {
+    pub fn new(socket: &str, tag: &str, request_queues: u16) -> Self {
+        Self::with_memory(socket, tag, request_queues, None)
+    }
+
+    pub fn with_memory(
+        socket: &str,
+        tag: &str,
+        request_queues: u16,
+        memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
+    ) -> Self {
+        let n = request_queues.clamp(1, 4);
+        let feats = (1u64 << 32) | VHOST_USER_F_PROTOCOL_FEATURES;
+        let mut f = VhostUserFs {
+            queues: (0..(1 + n as usize)).map(|_| Ring::new()).collect(),
+            front: VhostUserFront::with_memory(socket, 1 + n as usize, feats, memory),
+            tag: tag.to_string(),
+            num_request_queues: n,
+            config: Vec::new(),
+        };
+        f.config = f.build_config();
+        f
+    }
+
+    fn build_config(&self) -> Vec<u8> {
+        let mut out = vec![0u8; 36 + 8];
+        let t = self.tag.as_bytes();
+        let n = t.len().min(35);
+        out[..n].copy_from_slice(&t[..n]);
+        out[36..40].copy_from_slice(&(self.num_request_queues as u32).to_le_bytes());
+        out[40..44].copy_from_slice(&0u32.to_le_bytes()); // notify_buf_size
+        out
+    }
+
+    fn refresh_config(&mut self) -> bool {
+        if let Some(cfg) = self.front.fetch_config(0, 44) {
+            if cfg.len() >= 44 {
+                self.config = cfg[..44].to_vec();
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl VirtioDevice for VhostUserFs {
+    fn device_id(&self) -> u32 {
+        26
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        if sel == 1 { 1 } else { 0 }
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.config);
+    }
+    fn queues(&self) -> &[Ring] {
+        &self.queues
+    }
+    fn queues_mut(&mut self) -> &mut [Ring] {
+        &mut self.queues
+    }
+    fn notify<M: GuestMem>(&mut self, qidx: usize, _mem: &M) -> bool {
+        if qidx >= self.queues.len() {
+            return false;
+        }
+        let q = &self.queues[qidx];
+        self.front.qcfg[qidx] = (q.desc, q.avail, q.used, q.num);
+        if !self.front.programmed[qidx] {
+            self.front.program_queue(qidx);
+        }
+        self.front.kick(qidx);
+        false
+    }
+    fn queue_ready(&mut self, qidx: usize) {
+        if let Some(q) = self.queues.get(qidx) {
+            self.front.on_queue_ready(qidx, (q.desc, q.avail, q.used, q.num));
+        }
+    }
+    fn kick_fds(&self) -> Vec<(u32, RawFd)> {
+        self.front.kick_fds()
+    }
+    fn call_watch_fds(&self) -> Vec<(u32, RawFd, Arc<AtomicU64>, Arc<AtomicU64>)> {
+        self.front.call_watch_fds()
+    }
+    fn kind(&self) -> Option<&'static str> {
+        Some("virtio-fs")
+    }
+    fn reset(&mut self) {
+        for q in self.queues.iter_mut() {
+            *q = Ring::new();
+        }
+        self.front.client = None;
+        self.front.programmed.iter_mut().for_each(|p| *p = false);
+        self.front.pending.store(0, Ordering::Relaxed);
+    }
+    fn on_device_status(&mut self, status: u8) {
+        self.front.on_device_status(status);
+        if status & 0x04 != 0 {
+            self.refresh_config();
+        }
+    }
+    fn prepare_snapshot(&mut self) {
+        self.front.quiesce();
+    }
+    fn resume_after_snapshot(&mut self) {
+        self.front.resume_after_snapshot();
+    }
+    fn vhost_user_status(&self) -> Option<String> {
+        Some(self.front.status_json("virtio-fs", self.queues.len()))
+    }
+    fn supports_direct_irq(&self) -> bool {
+        true
+    }
+    fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<RawFd> {
+        self.front.set_direct_irq(q, on)
+    }
+    fn irq_offloaded(&self, q: usize) -> bool {
+        self.front.direct.load(Ordering::Relaxed) & (1u64 << q) != 0
+    }
+    fn set_irq_offloaded(&mut self, q: usize, active: bool) {
+        if active {
+            self.front.direct.fetch_or(1u64 << q, Ordering::SeqCst);
+        } else {
+            self.front.direct.fetch_and(!(1u64 << q), Ordering::SeqCst);
+        }
+    }
+    fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
+        let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
+        if vring_err != 0 {
+            tracing::warn!(count = vring_err, "vhost-user-fs: back-end reported vring error");
+        }
+        if disc || (self.front.client.is_none() && self.front.qcfg.iter().any(|q| q.0 != 0)) {
+            self.front.reconnect_and_reprogram();
+        }
+        let mut changed = false;
+        if cfg_dirty {
+            changed = self.refresh_config();
+        }
+        if let Some(q) = self.front.poll_call() {
+            self.front.last_q.store(q, Ordering::Relaxed);
+            true
+        } else {
+            changed
+        }
+    }
+    fn poll_queue(&self) -> Option<usize> {
+        Some(self.front.last_q.load(Ordering::Relaxed))
+    }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.bytes(self.tag.as_bytes());
+        w.u16(self.num_request_queues);
+        w.bytes(&self.config);
+        w.u32(self.queues.len() as u32);
+        for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
+        w.bytes(&self.front.snapshot_state());
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(tag) = r.bytes() else { return false; };
+        let Some(nq) = r.u16() else { return false; };
+        let Some(cfg) = r.bytes() else { return false; };
+        let Some(n) = r.u32() else { return false; };
+        if n as usize != self.queues.len() { return false; }
+        let mut qs = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Some(qb) = r.bytes() else { return false; };
+            let mut q = Ring::new();
+            if !q.restore_bytes(qb) { return false; }
+            qs.push(q);
+        }
+        let Some(fb) = r.bytes() else { return false; };
+        if !self.front.restore_state(fb) { return false; }
+        self.tag = String::from_utf8_lossy(tag).into_owned();
+        self.num_request_queues = nq;
+        self.config = cfg.to_vec();
+        self.queues = qs;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1552,6 +1948,142 @@ mod tests {
             // SAFETY: received fds owned by the backend thread copy.
             unsafe { libc::close(fd) };
         }
+        let _ = std::fs::remove_file(&sock);
+    }
+
+
+    /// A generic vhost-user backend stub that answers handshake + GET_CONFIG (with `config`) and
+    /// accepts queue programming for `queues` queues.
+    fn spawn_config_backend(
+        path: &str,
+        queues: u64,
+        config: Vec<u8>,
+    ) -> std::thread::JoinHandle<Vec<u32>> {
+        let _ = std::fs::remove_file(path);
+        let l = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let m = match vhost_user::recv_msg(&s) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                seen.push(m.request);
+                match m.request {
+                    vhost_user::GET_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_FEATURES, 0x1_0000_0001));
+                    }
+                    vhost_user::GET_PROTOCOL_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_PROTOCOL_FEATURES, vhost_user::PROTOCOL_F_CONFIG));
+                    }
+                    vhost_user::GET_QUEUE_NUM => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_QUEUE_NUM, queues));
+                    }
+                    vhost_user::GET_CONFIG => {
+                        let mut p = Vec::new();
+                        p.extend_from_slice(&0u32.to_le_bytes());
+                        p.extend_from_slice(&(config.len() as u32).to_le_bytes());
+                        p.extend_from_slice(&0u32.to_le_bytes());
+                        p.extend_from_slice(&config);
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::new(
+                            vhost_user::GET_CONFIG, p));
+                    }
+                    _ => {}
+                }
+                for fd in m.fds {
+                    // SAFETY: received fd owned by us.
+                    unsafe { libc::close(fd) };
+                }
+            }
+            seen
+        })
+    }
+
+    #[test]
+    fn blk_front_end_handshake_config_and_queue() {
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-blk-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let mut cfg = vec![0u8; 48];
+        cfg[0..8].copy_from_slice(&0x0010_0000u64.to_le_bytes()); // capacity sectors
+        cfg[20..24].copy_from_slice(&512u32.to_le_bytes());       // blk_size
+        cfg[32] = 1;                                              // wce
+        let h = spawn_config_backend(&sock_s, 1, cfg.clone());
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VhostUserBlk::new(&sock_s);
+        assert_eq!(d.device_id(), 2);
+        assert_eq!(d.queues().len(), 1);
+        // Features: word 1 = VERSION_1, word 0 has SEG_MAX/BLK_SIZE/CONFIG_WCE.
+        assert_eq!(d.features_word(1), 1);
+        assert_ne!(d.features_word(0) & (1 << 11), 0, "CONFIG_WCE offered");
+        // DRIVER_OK triggers connect + config fetch.
+        d.on_device_status(0x0f);
+        let mut out = Vec::new();
+        d.config_bytes(&mut out);
+        assert_eq!(&out[0..8], &0x0010_0000u64.to_le_bytes(), "capacity from backend GET_CONFIG");
+        assert_eq!(out[32], 1, "wce");
+        // Program queue 0 and notify -> kick path.
+        d.queues[0].set_num(8);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        d.queues[0].set_ready(true);
+        d.queue_ready(0);
+        assert!(d.front.programmed[0], "queue 0 programmed at backend");
+        assert!(!d.notify(0, &m));
+        // Snapshot roundtrip preserves capacity + ring.
+        let snap = d.snapshot_state().unwrap();
+        let mut d2 = VhostUserBlk::new("/nonexistent.sock");
+        assert!(d2.restore_state(&snap));
+        let mut out2 = Vec::new();
+        d2.config_bytes(&mut out2);
+        assert_eq!(&out2[0..8], &0x0010_0000u64.to_le_bytes());
+        assert_eq!(d2.queues[0].desc, 0x1000);
+        drop(d);
+        let seen = h.join().unwrap();
+        for req in [vhost_user::GET_FEATURES, vhost_user::SET_MEM_TABLE, vhost_user::SET_VRING_NUM, vhost_user::SET_VRING_ENABLE] {
+            assert!(seen.contains(&req), "blk backend saw {req}");
+        }
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn fs_front_end_config_and_queues() {
+        ensure_ram();
+        let d = VhostUserFs::new("/nonexistent.sock", "hostfs", 2);
+        assert_eq!(d.device_id(), 26);
+        assert_eq!(d.queues().len(), 3, "hiprio + 2 request queues");
+        let mut cfg = Vec::new();
+        d.config_bytes(&mut cfg);
+        assert_eq!(cfg.len(), 44);
+        assert_eq!(&cfg[0..6], b"hostfs");
+        assert_eq!(u32::from_le_bytes(cfg[36..40].try_into().unwrap()), 2, "num_request_queues");
+        // Snapshot roundtrip keeps tag and queue count.
+        let snap = d.snapshot_state().unwrap();
+        let mut d2 = VhostUserFs::new("/nonexistent.sock", "other", 2);
+        assert!(d2.restore_state(&snap));
+        let mut cfg2 = Vec::new();
+        d2.config_bytes(&mut cfg2);
+        assert_eq!(&cfg2[0..6], b"hostfs");
+        assert_eq!(d2.queues.len(), 3);
+        // Backend config refresh through GET_CONFIG.
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-fs-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let mut bcfg = vec![0u8; 44];
+        bcfg[0..6].copy_from_slice(b"virtfs");
+        bcfg[36..40].copy_from_slice(&3u32.to_le_bytes());
+        let h = spawn_config_backend(&sock_s, 4, bcfg);
+        let mut d3 = VhostUserFs::new(&sock_s, "hostfs", 3);
+        d3.on_device_status(0x0f);
+        let mut cfg3 = Vec::new();
+        d3.config_bytes(&mut cfg3);
+        assert_eq!(&cfg3[0..6], b"virtfs", "tag from backend GET_CONFIG");
+        drop(d3);
+        let _ = h.join();
         let _ = std::fs::remove_file(&sock);
     }
 

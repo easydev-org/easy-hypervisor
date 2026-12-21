@@ -51,6 +51,9 @@ pub(crate) fn build_pci_bridge(config: &MachineConfig) -> Result<Option<pci::Pci
 pub(crate) struct VdevBundle {
     #[cfg(feature = "dev-virtio-blk")]
     pub(crate) blk: Option<VirtioBlkMmio>,
+    /// virtio-blk front-end backed by a vhost-user-blk process.
+    #[cfg(feature = "dev-virtio-blk")]
+    pub(crate) blk_vhost_user: Option<Box<dyn crate::virtio_dev::MmioVirtio>>,
     #[cfg(feature = "dev-virtio-net")]
     pub(crate) net: Option<VirtioNetMmio>,
     /// virtio-net front-end backed by a vhost-user process (when `[network] backend = "vhost-user"`).
@@ -90,6 +93,8 @@ pub(crate) fn build_virtio_devices(
         // virtio-blk over the first disk, described in ACPI so the guest finds it (no CMDLINE_DEVICES).
         #[cfg(feature = "dev-virtio-blk")]
         let mut blk: Option<VirtioBlkMmio> = None;
+        #[cfg(feature = "dev-virtio-blk")]
+        let mut blk_vhost_user: Option<Box<dyn crate::virtio_dev::MmioVirtio>> = None;
         let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
         if let Some(d) = config.resolved_disks().first().cloned() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
@@ -97,10 +102,21 @@ pub(crate) fn build_virtio_devices(
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             #[cfg(feature = "dev-virtio-blk")]
             {
-                blk = Some(
-                    VirtioBlkMmio::new(file, blk_gsi)
-                        .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?,
-                );
+                if config.storage.backend == "vhost-user" {
+                    let _ = file;
+                    let sock = config.storage.socket.clone().unwrap_or_default();
+                    let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory(
+                        &sock,
+                        crate::guest_mem::current(),
+                    );
+                    tracing::info!(socket = %sock, "microvm: virtio-blk backed by vhost-user");
+                    blk_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, blk_gsi)));
+                } else {
+                    blk = Some(
+                        VirtioBlkMmio::new(file, blk_gsi)
+                            .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?,
+                    );
+                }
                 mmio_devs.push(acpi::MmioDev {
                     uid: 0,
                     addr: VIRTIO_MMIO_ADDR,
@@ -396,10 +412,25 @@ pub(crate) fn build_virtio_devices(
                     #[cfg(not(feature = "dev-virtio-9p"))]
                     "virtio-9p" => return Err(crate::device_support::missing("dev-virtio-9p", "virtio-9p")),
                     #[cfg(feature = "dev-virtio-fs")]
-                    "virtio-fs" => Box::new(crate::virtio_core::VirtioMmio::new(
-                        crate::virtio_extra::build_fs_core(config)?,
-                        gsi,
-                    )),
+                    "virtio-fs" => {
+                        if config.virtio.fs.backend == "vhost-user" {
+                            let sock = config.virtio.fs.socket.clone().unwrap_or_default();
+                            Box::new(crate::virtio_core::VirtioMmio::new(
+                                crate::virtio_vhost_user::VhostUserFs::with_memory(
+                                    &sock,
+                                    &config.virtio.fs.tag,
+                                    config.virtio.fs.queues,
+                                    crate::guest_mem::current(),
+                                ),
+                                gsi,
+                            ))
+                        } else {
+                            Box::new(crate::virtio_core::VirtioMmio::new(
+                                crate::virtio_extra::build_fs_core(config)?,
+                                gsi,
+                            ))
+                        }
+                    }
                     #[cfg(not(feature = "dev-virtio-fs"))]
                     "virtio-fs" => return Err(crate::device_support::missing("dev-virtio-fs", "virtio-fs")),
                     #[cfg(feature = "dev-virtio-pmem")]
@@ -525,6 +556,8 @@ pub(crate) fn build_virtio_devices(
         }
         tracing::info!(mmio = mmio_devs.len(), uids = ?mmio_devs.iter().map(|d| d.uid).collect::<Vec<_>>(), "create: mmio devices");
     Ok(VdevBundle {
+        #[cfg(feature = "dev-virtio-blk")]
+        blk_vhost_user,
         #[cfg(feature = "dev-virtio-net")]
         net_vhost_user,
         #[cfg(feature = "dev-virtio-blk")]

@@ -104,7 +104,7 @@ impl MicroVm {
 
         // = VIRTIO-MMIO DEVICES + TPM (one named step; see build_virtio_devices) =============
         #[allow(unused_variables)]
-        let VdevBundle { #[cfg(feature = "dev-virtio-blk")] blk, #[cfg(feature = "dev-virtio-net")] net, #[cfg(feature = "dev-virtio-net")] net_vhost_user, #[cfg(feature = "dev-virtio-gpu")] gpu_dev, #[cfg(feature = "dev-virtio-input")] input_kbd, #[cfg(feature = "dev-virtio-input")] input_tab, #[cfg(feature = "dev-virtio-balloon")] balloon, #[cfg(feature = "dev-tpm")] tpm, mmio_devs, extra_mmio, pci_bridge } =
+        let VdevBundle { #[cfg(feature = "dev-virtio-blk")] blk, #[cfg(feature = "dev-virtio-blk")] blk_vhost_user, #[cfg(feature = "dev-virtio-net")] net, #[cfg(feature = "dev-virtio-net")] net_vhost_user, #[cfg(feature = "dev-virtio-gpu")] gpu_dev, #[cfg(feature = "dev-virtio-input")] input_kbd, #[cfg(feature = "dev-virtio-input")] input_tab, #[cfg(feature = "dev-virtio-balloon")] balloon, #[cfg(feature = "dev-tpm")] tpm, mmio_devs, extra_mmio, pci_bridge } =
             build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, { let ctl_wake = ctl.clone(); move || ctl_wake.wake_bsp() }, { use std::os::unix::io::AsRawFd; vm.as_raw_fd() })?;
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if config.acpi.tables {
@@ -401,6 +401,8 @@ impl MicroVm {
                     let mut v: Vec<(u64, Box<dyn crate::virtio_dev::MmioVirtio>)> = Vec::new();
                     #[cfg(feature = "dev-virtio-blk")]
                     if let Some(b) = blk { v.push((VIRTIO_MMIO_ADDR, Box::new(b))); }
+                    #[cfg(feature = "dev-virtio-blk")]
+                    if let Some(b) = blk_vhost_user { v.push((VIRTIO_MMIO_ADDR, b)); }
                     #[cfg(feature = "dev-virtio-net")]
                     if let Some(n) = net { v.push((VIRTIO_NET_ADDR, Box::new(n))); }
                     #[cfg(feature = "dev-virtio-net")]

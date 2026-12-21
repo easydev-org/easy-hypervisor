@@ -362,7 +362,7 @@ pub enum SecondDiskKind {
     VirtioBlkLegacy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     #[serde(default)]
@@ -370,6 +370,24 @@ pub struct StorageConfig {
     /// Controller for the second `disks` entry (slot 5).
     #[serde(default)]
     pub second_disk: SecondDiskKind,
+    /// Data-plane back-end for the primary virtio-blk disk: "in-process" (default) or
+    /// "vhost-user" (external vhost-user-blk process at `socket`; requires memfd/hugetlbfs RAM).
+    #[serde(default = "default_net_backend")]
+    pub backend: String,
+    /// Unix socket of the vhost-user-blk back-end (when `backend = "vhost-user"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        StorageConfig {
+            controller: StorageController::default(),
+            second_disk: SecondDiskKind::default(),
+            backend: default_net_backend(),
+            socket: None,
+        }
+    }
 }
 
 /// Display device kind.
@@ -763,6 +781,12 @@ pub struct VirtioFsConfig {
     /// Request queues (1..=4).
     #[serde(default = "default_one_u16")]
     pub queues: u16,
+    /// Data-plane back-end: "in-process" (default) or "vhost-user" (external virtiofsd at `socket`).
+    #[serde(default = "default_net_backend")]
+    pub backend: String,
+    /// Unix socket of the vhost-user-fs back-end (when `backend = "vhost-user"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
 }
 
 fn default_fs_tag() -> String {
@@ -778,6 +802,8 @@ impl Default for VirtioFsConfig {
             share: String::new(),
             readonly: true,
             queues: 1,
+            backend: default_net_backend(),
+            socket: None,
         }
     }
 }
@@ -1268,6 +1294,51 @@ impl MachineConfig {
                 other => anyhow::bail!(
                     "[network] backend {other:?}: expected \"in-process\" or \"vhost-user\""
                 ),
+            }
+        }
+        if self.storage.backend != "in-process" {
+            if self.storage.backend != "vhost-user" {
+                anyhow::bail!(
+                    "[storage] backend {:?}: expected \"in-process\" or \"vhost-user\"",
+                    self.storage.backend
+                );
+            }
+            if self.storage.controller != StorageController::VirtioBlk {
+                anyhow::bail!("[storage] backend = \"vhost-user\" requires controller = \"virtio-blk\"");
+            }
+            if !matches!(self.memory.backend, MemoryBackend::Memfd | MemoryBackend::Hugetlbfs) {
+                anyhow::bail!(
+                    "[storage] backend = \"vhost-user\" needs [memory] backend = \"memfd\" or \"hugetlbfs\""
+                );
+            }
+            if self.storage.socket.as_deref().unwrap_or("").is_empty() {
+                anyhow::bail!("[storage] backend = \"vhost-user\" needs `socket = \"/path/to/vhost-user-blk.sock\"`");
+            }
+            if self.virtio.iommu.enabled && self.virtio.iommu.devices.iter().any(|d| d == "virtio-blk") {
+                anyhow::bail!(
+                    "[storage] backend = \"vhost-user\" cannot be combined with [virtio.iommu] devices = [\"virtio-blk\"]"
+                );
+            }
+        }
+        if self.virtio.fs.backend != "in-process" {
+            if self.virtio.fs.backend != "vhost-user" {
+                anyhow::bail!(
+                    "[virtio.fs] backend {:?}: expected \"in-process\" or \"vhost-user\"",
+                    self.virtio.fs.backend
+                );
+            }
+            if !matches!(self.memory.backend, MemoryBackend::Memfd | MemoryBackend::Hugetlbfs) {
+                anyhow::bail!(
+                    "[virtio.fs] backend = \"vhost-user\" needs [memory] backend = \"memfd\" or \"hugetlbfs\""
+                );
+            }
+            if self.virtio.fs.socket.as_deref().unwrap_or("").is_empty() {
+                anyhow::bail!("[virtio.fs] backend = \"vhost-user\" needs `socket`");
+            }
+            if self.virtio.iommu.enabled && self.virtio.iommu.devices.iter().any(|d| d == "virtio-fs") {
+                anyhow::bail!(
+                    "[virtio.fs] backend = \"vhost-user\" cannot be combined with [virtio.iommu] devices = [\"virtio-fs\"]"
+                );
             }
         }
         if self.memory_mib < 128 {
