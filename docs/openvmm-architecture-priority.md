@@ -66,8 +66,11 @@
 > TSC…，跨进程恢复不再 double fault）；`net_forward` 恢复时发 RST 清旧连接。pod 实测 Linux 热重启
 > 恢复到 login、ping 正常；快照保存 forwarder 活跃连接，恢复后发 RST + 在 paused 期间 pump 设备 +
 > resume 时 kick BSP，pod 实测 5/5 次 agent 约 4 秒自动重连（`/proc/uptime` 24.8→27.3，热恢复非冷启动）。
-> pause/snapshot 等待改为 condvar（`pause_cv`），无固定 5 ms sleep-spin。**未做**：leader 直接 fork
-> `run` 减少 supervise 层。
+> pause/snapshot 等待改为 condvar（`pause_cv`），无固定 5 ms sleep-spin。快照补采 KVM clock /
+> `IA32_TSC_DEADLINE` MSR，HALTED vCPU 恢复为 RUNNABLE 并重装 MSR。`kvm-boot` 已加入 microvm 热重启
+> 回归（`scripts/ci-hot-restart.sh`：hot:true、guest tick 从 3 续到 4、无 fault、非冷启动）。
+> **已知**：microvm 恢复后依赖 `sleep` 的 guest 定时器未重新装载（q35 整机正常，忙循环正常）。
+> **未做**：leader 直接 fork `run` 减少 supervise 层。
 
 **为什么**：OpenVMM 的 `Worker` 有 `Parameters/State` 和 `Stop/Restart/Inspect`，OpenHCL servicing 依赖它做"不重启 VM 的热更新"。ehyp 的 `supervise` 只会"非零退出→冷启动"，而 `snapshot.rs` 已经能保存/恢复 BSP 状态+RAM，只是没有接上（且只覆盖 BSP，没有 AP、设备队列、irqchip 状态）。
 
