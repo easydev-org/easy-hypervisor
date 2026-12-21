@@ -4,9 +4,9 @@
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。
 >
-> **最新基线（2026-12-21）**：全量 smoke `50803374929` **23/23 成功**（artifact 来自 `a7702c9`，
-> 含彻底删除 `timer_tick_us` 与 smoke manifest 清理）；`ci`/`kvm-boot` 对 `3f4e265`（最终提交）通过。
-> 单元测试 361 lib + 10 fuzz + 12 cli + 15 config 全过，0 warning。
+> **最新基线（2026-12-21）**：全量 smoke `50843992221` **23/23 成功**（artifact `17453858226` 来自 `8e479a3`；
+> 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
+> 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
 > **设备清理与四 VMM 性能对比（2026-12-21）**：按用户要求彻底删除 e1000/e1000e（`NicDevice` 仅剩
 > virtio-net/none；`dev-e1000` feature、`src/e1000/`、相关测试与文档全部移除），保留并增强
@@ -206,7 +206,7 @@
 | 文档同步 | `docs/openvmm-architecture-priority.md` 的“快照仅 BSP”已过时；`docs/vhost-user-design.md` 的 V4/V5 实测数据（延迟/吞吐对比）尚未补；`docs/async-rewrite.md` 进度 | 小 |
 | 快照 v3 剩余设备 | PCI 设备状态目前覆盖 virtio blk/legacy/net/gpu/vhost-user；AHCI/NVMe/xHCI 等的 `snapshot_state` 仍为默认 `None`（`Devices::snapshot_state` 对这些设备不保存内部状态） | 中（按需） |
 | 设备 fuzz 扩展 | **已完成**：vhost-user 协议/generic/blk/fs/scsi + xHCI + in-process virtio-blk/fs/gpu（`device_fuzz` 10 个测试） | 已完成 |
-| 性能基准 | **基线已测（pod，ehyp49，Linux q35 2 vCPU，2 GiB）**：HLT 空闲 guest vCPU 占用 **0.0%**（10s 采样）；virtio-blk in-process PCI（1 队列）：写 256 MiB（fsync）**2.3 GB/s**、读 **5.5 GB/s**；快照保存（含 2 GiB RAM）**1.08 s**、恢复 **1.78 s**。多队列对比（`[storage] queues=4`，同一 Linux guest 单线程 dd）：写 2.3 GB/s、读 5.4 GB/s，与单队列持平（guest 端单线程 dd 是瓶颈，非 VMM 队列）。**设备级四 VMM 对比（2026-12-21，`easydev-org/hypervisor-bench` `runner/dev_bench.py`，同机 qemu 10.2 / ehyp / CH v55 / FC v1.18，Linux 7.3.9 全驱动 bench 内核 + 静态 musl bench guest）**：serial 0.20 MB/s（qemu 0.16、CH 0.21、FC 0.23）；virtio-blk 64 MiB 1 MiB/qd1 读 2538 MB/s（qemu 2615、CH 2979、FC 2096）；rng 16 MiB 3.2 MB/s（qemu 2.0、CH 4.7、FC 3.1）；slirp TCP net 4 MiB 126 MB/s（qemu 152；CH/FC 需自有 TAP，N/A）；virtio-pmem 64 MiB 859 MB/s（CH 981、FC 953；qemu microvm NFIT 与低端 RAM 冲突 N/A）；virtio-9p 16 MiB 读 168 MB/s（qemu 99；CH/FC 无 9p）；virtio-vsock 4 MiB 705 MB/s（CH 748、FC 1513；qemu 需 /dev/vhost-vsock N/A）；virtio-input 事件投递正常（qemu 12 / ehyp 9 events；CH/FC 无 input）。设备评测同时修复 5 个 ehyp 设备缺陷：virtio-9p 双队列→单队列、microvm slirp forwarder 未启用 + `pump_rx` 不 pump forwarder、virtio-net EVENT_IDX 中断抑制导致 TX timeout、virtio-vsock 缺 CREDIT_UPDATE、virtio-pmem/virtio-mem KVM_SET_USER_MEMORY_REGION ioctl 号错误（0x4020ae03→0x4020ae46）。** | 已完成（四 VMM 设备矩阵）；扩展按需 |
+| 性能基准 | **基线已测（pod，ehyp49，Linux q35 2 vCPU，2 GiB）**：HLT 空闲 guest vCPU 占用 **0.0%**（10s 采样）；virtio-blk in-process PCI（1 队列）：写 256 MiB（fsync）**2.3 GB/s**、读 **5.5 GB/s**；快照保存（含 2 GiB RAM）**1.08 s**、恢复 **1.78 s**。多队列对比（`[storage] queues=4`，同一 Linux guest 单线程 dd）：写 2.3 GB/s、读 5.4 GB/s，与单队列持平（guest 端单线程 dd 是瓶颈，非 VMM 队列）。**设备级四 VMM 对比（2026-12-21，`easydev-org/hypervisor-bench` `runner/dev_bench.py`，同机 qemu 10.2 / ehyp / CH v55 / FC v1.18，Linux 7.3.9 全驱动 bench 内核 + 静态 musl bench guest）**：serial 0.19 MB/s（qemu 0.15、CH 0.21、FC 0.23）；virtio-blk 64 MiB 1 MiB/qd1 读 2717 MB/s（qemu 3021、CH 3060、FC 2300）；rng 16 MiB 3.2 MB/s（qemu 2.2、CH 6.4、FC 3.3）；slirp TCP net 4 MiB 128 MB/s（qemu 176；CH/FC 需自有 TAP，N/A）；virtio-pmem 16 MiB 读 901 MB/s（CH 1008、FC 966；qemu microvm NFIT 与低端 RAM 冲突 N/A）；virtio-9p 16 MiB 读 166 MB/s（qemu 98；CH/FC 无 9p）；virtio-vsock 4 MiB 749 MB/s（CH 909、FC 1550；qemu 需 /dev/vhost-vsock N/A）；virtio-input 事件投递正常（qemu/ehyp 均 OK；CH/FC 无 input）。5 次中位数，原始数据 `hypervisor-bench/results/dev/run-20261221-162318.json`。设备评测同时修复 5 个 ehyp 设备缺陷：virtio-9p 双队列→单队列、microvm slirp forwarder 未启用 + `pump_rx` 不 pump forwarder、virtio-net EVENT_IDX 中断抑制导致 TX timeout、virtio-vsock 缺 CREDIT_UPDATE、virtio-pmem/virtio-mem KVM_SET_USER_MEMORY_REGION ioctl 号错误（0x4020ae03→0x4020ae46）。** | 已完成（四 VMM 设备矩阵）；扩展按需 |
 
 ---
 
