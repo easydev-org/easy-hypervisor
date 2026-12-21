@@ -73,6 +73,21 @@ impl MicroVm {
                         self.ctl.ap_vcpu_fds.lock().unwrap_or_else(|e| e.into_inner()).push(d);
                     }
                 }
+                // Start each AP in KVM_MP_STATE_UNINITIALIZED, exactly like qemu's
+                // kvm_arch_reset_vcpu (mp_state = BSP ? RUNNABLE : UNINITIALIZED). A freshly
+                // created vCPU defaults to RUNNABLE in KVM, so without this the AP immediately
+                // ran from the reset vector before any INIT/SIPI -> triple fault, leaving
+                // Windows Setup with 1 online CPU ("The processor needs to have two or more
+                // cores"). With UNINITIALIZED, KVM_RUN blocks (EAGAIN) until the BSP's
+                // INIT/SIPI moves the AP to RUNNABLE at the SIPI vector.
+                {
+                    let mp = kvm_bindings::kvm_mp_state {
+                        mp_state: kvm_bindings::KVM_MP_STATE_UNINITIALIZED,
+                    };
+                    if let Err(e) = ap_vcpu.set_mp_state(mp) {
+                        tracing::warn!(ap, err = %e, "AP set_mp_state(UNINITIALIZED) failed");
+                    }
+                }
                 let ap_msr_indices = ap_msr_indices;
                 let cpuid_for_ap = cpuid_for_ap.clone();
                 let ap_serial = ap_serial.as_ref().map(|f| {
@@ -276,8 +291,7 @@ impl MicroVm {
                             crate::vp::Dispatch::Continue
                         },
                         || {},
-                        |_ex| {
-                                    },
+                        |_ex| {},
                         move |ex| {
                             // One lock for exit service + IRQ drive (same `Devices`).
                             let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());

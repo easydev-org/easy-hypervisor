@@ -452,6 +452,16 @@ pub fn build_with_pci_at_viot(
         if ecam.is_some() {
             inner.extend_from_slice(&aml_pci_host_bridge(ecam.as_ref().unwrap(), pci_irqs, flags.eisa_hid));
         }
+        // qemu-verbatim \_SB.CPUS processor-container (ACPI0010) + PNP0A06 CPLK present bitmap,
+        // so macOS's AppleACPICPU registers CPUs and brings up APs.
+        if flags.cpus {
+            // BOTH halves of qemu's CPU hotplug AML: the PNP0A06 resource device \_SB.PCI0.PRES
+            // (CPLK present bitmap at 0x0cd8) AND the \_SB.CPUS ACPI0010 container whose CSTA reads
+            // it. Emitting only CPUS left CSTA referencing a missing PRES.CPLK, so Windows saw
+            // only the BSP (NUMBER_OF_PROCESSORS=1 -> "processor needs two or more cores").
+            inner.extend_from_slice(&aml_cpu_pres_qemu());
+            inner.extend_from_slice(&aml_cpus_qemu());
+        }
         for d in mmio {
             inner.extend_from_slice(&aml_virtio_dev(d));
         }

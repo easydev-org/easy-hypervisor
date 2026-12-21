@@ -323,6 +323,7 @@ impl VirtioNetMmio {
         let drained = ring.drain(mem, |_head, chain| {
             // Gather the command bytes (class u8, command u8, then command-specific data).
             let mut buf = Vec::new();
+            let mut ack: Option<&virtio_ring::Desc> = None;
             for d in chain.iter() {
                 if d.write_only() {
                     continue;
@@ -337,8 +338,12 @@ impl VirtioNetMmio {
                 let class = buf[0];
                 let cmd = buf[1];
                 // VIRTIO_NET_CTRL_MAC (1) / VIRTIO_NET_CTRL_MAC_ADDR_SET (1): bytes 2..8 are the MAC.
-                if class == 1 && cmd == 1 && buf.len() >= 8 {
-                    new_mac.copy_from_slice(&buf[2..8]);
+                if class == 1 && cmd == 1 {
+                    if buf.len() >= 8 {
+                        new_mac.copy_from_slice(&buf[2..8]);
+                    } else {
+                        ack = 1; // VIRTIO_NET_ERR
+                    }
                 }
                 // VIRTIO_NET_CTRL_MQ (4) / VQ_PAIRS_SET (0): the guest activates `pairs` queue pairs
                 // (u16 LE at buf[2..4]); we already expose max_virtqueue_pairs and all queues, so
@@ -853,6 +858,18 @@ impl VirtioNetMmio {
         let before = self.rx_pending.len();
         self.pump_all_rx(mem);
         self.rx_pending.len() < before
+    }
+
+    /// True when the host TAP reader thread has queued received frames for the guest. The per-exit
+    /// poll fast path must consult this: a TAP-only guest (no forwarder, no slirp session, empty
+    /// rx_pending) would otherwise never drain rx_inbox, so DHCP/replies/agent connections over the
+    /// real TAP would never reach the guest (MEASURED: macOS bake over TAP sat at the desktop with
+    /// the agent never connecting because pump_tap_rx was skipped).
+    pub fn tap_rx_pending(&self) -> bool {
+        self.rx_inbox
+            .as_ref()
+            .map(|i| !i.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
+            .unwrap_or(false)
     }
 
     pub fn pump_tap_rx<M: GuestMem>(&mut self, mem: &M) -> bool {

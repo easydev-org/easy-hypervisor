@@ -89,6 +89,11 @@ impl Devices {
                 if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
                     tracing::info!(port = format!("{:#x}", addr), val = ?data, "PM OUT");
                 }
+                // = q35 CPU hotplug I/O block (0x0CD8..): selector/command/flags ============
+                if cpu_hotplug::CpuHotplug::owns(addr) {
+                    self.cpu_hotplug.write(addr, data);
+                    return ExitAction::Continue;
+                }
                 // = ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604) =======
                 if acpi_pm::AcpiPm::owns(addr) {
                     if data.len() >= 2 && (addr == 0x600 || addr == 0x602 || addr == 0x604) {
@@ -147,6 +152,13 @@ impl Devices {
                     let v = data.first().copied().unwrap_or(0);
                     if v & 0x02 != 0 {
                         ctx.ctl.request_reset();
+                        // Reset the device model on the same exit (before the BSP re-enters KVM_RUN
+                        // and jumps to the reset vector): qemu resets devices first and then the
+                        // CPUs. Leaving stale device state (xHCI/MSI/PIT/IOAPIC) exposed to the
+                        // first 4 s of re-booted firmware wedged the second macOS installer reboot.
+                        ctx.ctl
+                            .device_reset_pending
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
                         tracing::info!(val = v, "guest requested system reset via 0xCF9");
                     }
                     return ExitAction::Continue;
@@ -534,6 +546,11 @@ impl Devices {
                 if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
                     tracing::info!(port = format!("{:#x}", addr), len = data.len(), "PM IN");
                 }
+                // = q35 CPU hotplug I/O block read (present bitmap / CPU flags) =========
+                if cpu_hotplug::CpuHotplug::owns(addr) {
+                    self.cpu_hotplug.read(addr, data);
+                    return ExitAction::Continue;
+                }
                 // = ACPI fixed-hardware PM block reads (PM1a_EVT 0x600, PM1a_CNT 0x604) ==
                 if acpi_pm::AcpiPm::owns(addr) {
                     // PM timer overflow flag: the timer is 24-bit; bit 23 was set on the last tick.
@@ -816,6 +833,17 @@ impl Devices {
                         len = data.len(),
                         "MMIO READ (all)"
                     );
+                }
+                // = PCI expansion ROM BAR read (config 0x30) ==========================
+                if let Some((si, roff)) = self.pci.as_ref().and_then(|br| br.find_rom(addr)) {
+                    if let Some(pb) = self.pci.as_ref() {
+                        if let Some(rom) = pb.slots[si].dev_obj.expansion_rom() {
+                            for (i, b) in data.iter_mut().enumerate() {
+                                *b = rom.get(roff + i).copied().unwrap_or(0xff);
+                            }
+                        }
+                    }
+                    return ExitAction::Continue;
                 }
                 // = PCI MMIO BAR read =================================================
                 let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));

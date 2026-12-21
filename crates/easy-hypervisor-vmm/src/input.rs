@@ -17,6 +17,11 @@
 pub enum HidEvent {
     /// A printable key press (ASCII), for the boot keyboard.
     Key { ch: char, down: bool },
+    /// A raw HID boot-protocol key code with modifier bits (for named keys — Esc, Delete,
+    /// arrows, F-keys — and combos like Ctrl+Alt+Del that are not printable ASCII). `code` is the
+    /// HID usage ID (0 = modifier-only event); `mods` are the modifier bits to press on `down`
+    /// and release on `!down` (bit0 LCtrl, bit1 LShift, bit2 LAlt, bit3 LGui).
+    RawKey { code: u8, mods: u8, down: bool },
     /// Absolute pointer position in [0, 0x7fff] plus the button mask, for the tablet.
     Pointer { x: u16, y: u16, buttons: u8 },
 }

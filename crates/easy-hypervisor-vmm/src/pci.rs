@@ -19,6 +19,15 @@ pub const CONFIG_DATA: u16 = 0xCFC;
 
 const CONFIG_ENABLE: u32 = 1 << 31;
 
+/// PCI expansion-ROM BAR size: round the image length up to a power of two, minimum 2 KiB (PCI spec).
+fn rom_size(len: u64) -> u64 {
+    let mut s = 2048u64;
+    while s < len {
+        s <<= 1;
+    }
+    s
+}
+
 /// A BAR as the guest sees it: a base address, a size, and whether it is I/O (bit0=1) or memory.
 #[derive(Clone, Copy, Default)]
 pub struct Bar {
@@ -505,6 +514,12 @@ pub trait PciDeviceInfo: Send {
     fn rom_bar(&self) -> u32 {
         0
     }
+    /// Optional PCI expansion ROM image (config 0x30 ROM BAR), read-only. When present the bridge
+    /// exposes it as a ROM BAR of size round_up_pow2(image_len) and routes reads in [base, base+size)
+    /// to it. Used by VGA devices to give firmware/OpenCore the VGA option ROM (VBE mode table).
+    fn expansion_rom(&self) -> Option<&'static [u8]> {
+        None
+    }
     /// Read `len` bytes from the function's MMIO BAR region `bar` at `offset`.
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]);
     /// Optional raw byte of configuration space at `off` (0x00..0xFF) beyond the standard type-0
@@ -747,10 +762,22 @@ pub struct Slot<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap> {
     /// Expansion-ROM sizing probe latch: set while the guest writes the all-ones probe to config
     /// 0x30 to read back the ROM region size. Mirrors `Bar::probe` but for the ROM BAR.
     pub rom_probe: bool,
+    /// Guest-programmed expansion-ROM BAR base + enable (bit0) for devices exposing
+    /// `expansion_rom()`. 0xFFFF_FFFF latches the size probe.
+    pub rom_base: u32,
     /// PCI command register (config 0x04). Persisted so pci_enable_device()/reads see the bits the
     /// guest set (MEM/IO/bus-master). MEASURED: returning 0 always made some drivers (nvme) fail
     /// probe with -EINVAL after "enabling device".
     pub command: u16,
+    /// PCI interrupt line register (config 0x3c). Standard R/W: the guest/OS writes the IRQ it
+    /// assigned and reads it back. MEASURED (Windows 11 PnP rescan): the OS clears 0x3c to 0 during
+    /// rebalance and expects to read 0 back (qemu: @0x3c -> 0x100 after write 0). Returning the
+    /// static ACPI GSI instead (0x0f) made the assigned IRQ and the reported line disagree.
+    pub irq_line: u8,
+    /// PCI status register (config 0x06/0x07): sticky error bits cleared by writing 1 (W1C).
+    /// qemu's pci_default_write_config clears them on `@0x6 <- 0xf900`. We keep 0 (no error bits)
+    /// and simply absorb W1C writes; CAPABILITIES_LIST (0x10) stays set when caps exist.
+    pub status_w1c: u16,
 }
 
 /// The host bridge: a flat list of slots (single bus, like a microvm's one PCI bus).
@@ -800,6 +827,7 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
         if bars.iter().any(|b| !b.is_io) {
             self.has_mmio_bars = true;
         }
+        let irq_line = dev_obj.gsi().map(|g| g as u8).unwrap_or(0);
         self.slots.push(Slot {
             bus,
             dev,
@@ -807,7 +835,10 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             dev_obj,
             bars,
             rom_probe: false,
+            rom_base: 0,
             command: 0,
+            irq_line,
+            status_w1c: 0,
         });
     }
 
@@ -913,6 +944,9 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
     /// header (ids, class, header type, BARs) and delegating vendor-specific bytes as zero.
     pub fn read_config(&mut self, bus: u8, dev: u8, func: u8, reg: u8, len: usize) -> u32 {
         let ret = self.read_config_inner(bus, dev, func, reg, len);
+        if crate::envcfg::flag("EHYP_TRACE_PCI_CFG") && bus == 0 {
+            eprintln!("PCICFG_RD dev={} reg={:#x} len={} val={:#x}", dev, reg, len, ret);
+        }
         ret
     }
     fn read_config_inner(&mut self, bus: u8, dev: u8, func: u8, reg: u8, len: usize) -> u32 {
@@ -953,13 +987,10 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             0x04 => (slot.command & 0xff) as u8, // command low
             0x05 => (slot.command >> 8) as u8,   // command high
             0x06 => {
-                if caps.is_some() {
-                    0x10
-                } else {
-                    0x00
-                }
-            } // status low: CAPABILITIES_LIST
-            0x07 => 0x00,                        // status high
+                (slot.status_w1c & 0xff) as u8
+                    | if caps.is_some() { 0x10 } else { 0x00 }
+            } // status low: CAPABILITIES_LIST + sticky W1C bits
+            0x07 => (slot.status_w1c >> 8) as u8, // status high
             0x08 => slot.dev_obj.revision(), // revision id (0 = transitional/legacy)
             0x09 => pi,
             0x0a => sub,
@@ -980,6 +1011,15 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             // the base aligned and the enable bit set after it enables decode. We keep the base
             // (0xC0000) visible; bit0 (enable) reads 1 so SeaBIOS treats the ROM as present.
             0x30..=0x33 => {
+                if let Some(rom) = slot.dev_obj.expansion_rom() {
+                    let size = rom_size(rom.len() as u64);
+                    let val = if slot.rom_base == 0xFFFF_FFFF {
+                        (!(size - 1)) as u32 & !0x1
+                    } else {
+                        (slot.rom_base & !0x1) | (slot.rom_base & 1)
+                    };
+                    return ((val >> (((off - 0x30) as u32) * 8)) & 0xff) as u8;
+                }
                 let rb = slot.dev_obj.rom_bar();
                 if rb == 0 {
                     0x00
@@ -1003,7 +1043,7 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
                     0x00
                 }
             } // capability list pointer
-            0x3c => slot.dev_obj.gsi().map(|g| g as u8).unwrap_or(0x00), // interrupt line (INTx = GSI)
+            0x3c => slot.irq_line, // interrupt line (R/W; initialized to the ACPI GSI)
             0x3d => slot.dev_obj.interrupt_pin(), // interrupt pin (INTA..D)
             0x3e => 0x00,
             0x3f => 0x00,
@@ -1036,15 +1076,20 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
                 // and remembering writes below.
                 let v = if bar.probe {
                     // Sizing probe: report ~(size-1), with the low type bits: I/O keeps bit1..0 = 01,
-                    // memory keeps bit3..0 = 0.
+                    // memory keeps bit3..0 = 0; a 64-bit prefetchable BAR keeps 0xc (type 10 |
+                    // prefetchable bit2), matching qemu's virtio-blk-pci BAR4 probe (0xffffc00c).
                     let mask = !(bar.size - 1);
                     if bar.is_io {
                         (mask & !0x3u64) | 0x1
+                    } else if bar.is_64 {
+                        (mask & !0xfu64) | 0xc
                     } else {
                         mask & !0xfu64
                     }
                 } else if bar.is_io {
                     (bar.base & !0x3) | 0x1
+                } else if bar.is_64 {
+                    (bar.base & !0xfu64) | 0xc
                 } else {
                     bar.base & !0xf
                 };
@@ -1068,6 +1113,9 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
 
     /// Write config space. Handles BAR programming and the "write 0xFFFFFFFF then size" probe.
     pub fn write_config(&mut self, bus: u8, dev: u8, func: u8, reg: u8, len: usize, val: u32) {
+        if crate::envcfg::flag("EHYP_TRACE_PCI_CFG") && bus == 0 {
+            eprintln!("PCICFG_WR dev={} reg={:#x} len={} val={:#x}", dev, reg, len, val);
+        }
         let slot = match self.find(bus, dev, func) {
             Some(s) => s,
             None => return,
@@ -1078,24 +1126,40 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             for bar in slot.bars.iter_mut() {
                 let width = if bar.is_64 && !bar.is_io { 8u32 } else { 4u32 };
                 if (reg as u32) >= byte_off && (reg as u32) < byte_off + width {
-                    let shift = ((reg as u32) - byte_off) * 8;
-                    // Sizing probe detection. A guest writes all-ones to a BAR to read back its size
-                    // (PCI 3.0 6.2.5.1). But it does NOT write a raw 0xFFFFFFFF: the low type/decode
-                    // bits are forced to the BAR's type, so a MEMORY BAR's probe value is 0xFFFFFFF0
-                    // and an I/O BAR's is 0xFFFFFFFD/0xFFFFFFFF. MEASURED (OpenBSD): matching only
-                    // exact 0xFFFFFFFF missed its 0xFFFFFFF0 memory probe, so we stored 0xfffffff0 as
-                    // the base, OpenBSD read back a bogus size, and vioblk_attach faulted on a bad
-                    // device-config mapping. Match the masked form.
-                    let is_probe = if bar.is_io {
-                        (val & !0x3) == 0xFFFF_FFFC
-                    } else {
-                        (val & !0xf) == 0xFFFF_FFF0
-                    };
-                    if is_probe {
+                    let rel = (reg as u32) - byte_off; // 0 = low dword, 4 = high dword (64-bit BAR)
+                    let shift = rel * 8;
+                    // Sizing probe detection applies to the LOW dword only. A guest writes all-ones
+                    // to a BAR to read back its size (PCI 3.0 6.2.5.1); the low type/decode bits are
+                    // forced to the BAR's type (memory 0xFFFFFFF0 / I/O 0xFFFFFFFD). For a 64-bit
+                    // BAR the high dword write of 0xFFFFFFFF is the second half of the probe and must
+                    // not be treated as a new probe or as an address.
+                    let is_probe = rel == 0
+                        && if bar.is_io {
+                            (val & !0x3) == 0xFFFF_FFFC
+                        } else {
+                            (val & !0xf) == 0xFFFF_FFF0
+                        };
+                    if bar.is_64 && !bar.is_io && rel == 4 {
+                        // High dword of a 64-bit BAR: address bits 32..63 are ALL writable (masking
+                        // the low 4 bits here cleared e.g. base 0x800000000 -> 0x0). During a sizing
+                        // probe (probe set by the low dword's all-ones write) the high write is the
+                        // second half of the probe; leave probe set so the readback shows the size.
+                        if !bar.probe {
+                            bar.base = (bar.base & 0xFFFF_FFFF) | ((val as u64) << 32);
+                            tracing::info!(
+                                dev,
+                                reg = format!("{:#x}", reg),
+                                base = format!("{:#x}", bar.base),
+                                is64 = bar.is_64,
+                                is_io = bar.is_io,
+                                "BAR programmed"
+                            );
+                        }
+                    } else if is_probe {
                         bar.probe = true; // next read reports the size mask
                     } else {
                         bar.probe = false;
-                        // Program the (low 32 bits of the) base.
+                        // Program the low 32 bits of the base (low 4 bits are type/decode flags).
                         let w = (val & 0xFFFF_FFFF) as u64;
                         let clear = !((0xFFFF_FFFFu64) << shift);
                         bar.base = (bar.base & clear) | ((w & !0xf) << shift);
@@ -1114,21 +1178,62 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             }
             return;
         }
-        // Command register (0x04/0x05): persist the bits the guest sets.
+        // Command register (0x04/0x05): persist the bits the guest sets, masked like qemu's
+        // pci_init_wmask(): PCI_COMMAND_IO | MEMORY | MASTER | SERR | INTX_DISABLE = 0x0507.
+        // MEASURED (Windows 11 PnP rebalance with virtio-blk-pci): keeping the non-writable bits
+        // (OVMF had left bit4 "Memory Write and Invalidate" / bit5 "VGA palette snoop" set) made
+        // the command register read 0x17 where qemu reads 0x7/0x407.
+        const COMMAND_WMASK: u16 = 0x0507;
         if reg == 0x04 || reg == 0x05 {
+            let mut cur = slot.command;
             let b = val.to_le_bytes();
             for (i, &byte) in b.iter().enumerate().take(len.min(4)) {
                 let off = reg.wrapping_add(i as u8);
                 if off == 0x04 {
-                    slot.command = (slot.command & 0xff00) | byte as u16;
+                    cur = (cur & 0xff00) | byte as u16;
                 } else if off == 0x05 {
-                    slot.command = (slot.command & 0x00ff) | ((byte as u16) << 8);
+                    cur = (cur & 0x00ff) | ((byte as u16) << 8);
                 }
             }
+            slot.command = cur & COMMAND_WMASK;
+            return;
+        }
+        // PCI status register (0x06/0x07): the error bits (detected parity / system error /
+        // master abort / target abort / signaled system error / DEVSEL timing) are W1C; the
+        // CAPABILITIES_LIST bit (0x10) is read-only. qemu's pci_default_write_config clears the
+        // sticky bits on `@0x6 <- 0xf900`; without this the OS's status write is a no-op.
+        if reg == 0x06 || reg == 0x07 {
+            const STATUS_W1C: u16 = 0xf900;
+            let mut cur = slot.status_w1c;
+            let b = val.to_le_bytes();
+            for (i, &byte) in b.iter().enumerate().take(len.min(4)) {
+                let off = reg.wrapping_add(i as u8);
+                if off == 0x06 {
+                    cur = (cur & 0xff00) | byte as u16;
+                } else if off == 0x07 {
+                    cur = (cur & 0x00ff) | ((byte as u16) << 8);
+                }
+            }
+            // Writing 1 clears the corresponding W1C bit; writing 0 leaves it unchanged.
+            slot.status_w1c &= !(cur & STATUS_W1C);
+            return;
+        }
+        // Interrupt line register (0x3c): standard R/W byte. The OS writes the IRQ it assigned.
+        if reg == 0x3c {
+            slot.irq_line = val as u8;
             return;
         }
         // Expansion ROM BAR (0x30): latch the all-ones sizing probe, and accept an enable/base write.
         if (0x30..=0x33).contains(&reg) {
+            if slot.dev_obj.expansion_rom().is_some() {
+                if (val & 0xFFFF_F800) == 0xFFFF_F800 {
+                    slot.rom_base = 0xFFFF_FFFF;
+                } else {
+                    slot.rom_base = val & 0xFFFF_F801; // base (aligned) + enable bit0
+                }
+                tracing::info!(dev, val = format!("{:#x}", val), rom_base = format!("{:#x}", slot.rom_base), "PCI expansion ROM BAR programmed");
+                return;
+            }
             if slot.dev_obj.rom_bar() != 0 {
                 let is_probe = (val & 0xFFFF_F800) == 0xFFFF_F800; // address bits all ones
                 if is_probe {
@@ -1171,6 +1276,24 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             for (bi, bar) in slot.bars.iter().enumerate() {
                 if !bar.is_io && bar.size > 0 && addr >= bar.base && addr < bar.base + bar.size {
                     return Some((si, bi as u8, addr - bar.base));
+                }
+            }
+        }
+        None
+    }
+
+    /// Route a read of a device's PCI expansion ROM to (slot_index, rom_offset). Matches only when
+    /// the device exposes a ROM, its ROM BAR is enabled (bit0), and addr is in [base, base+size).
+    pub fn find_rom(&self, addr: u64) -> Option<(usize, usize)> {
+        for (si, slot) in self.slots.iter().enumerate() {
+            if let Some(rom) = slot.dev_obj.expansion_rom() {
+                if slot.rom_base & 1 == 0 {
+                    continue;
+                }
+                let base = (slot.rom_base & !0x1) as u64;
+                let size = rom_size(rom.len() as u64);
+                if addr >= base && addr < base + size {
+                    return Some((si, (addr - base) as usize));
                 }
             }
         }

@@ -310,7 +310,11 @@ pub fn build_caps(
     msix_function_mask: bool,
     include_msix: bool,
 ) -> Vec<u8> {
-    build_caps_shmem(modern_bar, msix_bar, msix_entries, msix_enable, msix_function_mask, include_msix, &[])
+    build_caps_at(
+        modern_bar, msix_bar, msix_entries, msix_enable, msix_function_mask, include_msix,
+        COMMON_OFF as u32, NOTIFY_OFF as u32, ISR_OFF as u32, DEVICE_CFG_OFF as u32, 4,
+        0x40, 0x100, &[],
+    )
 }
 
 /// `build_caps` with optional `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (cfg_type 8) entries inserted
@@ -324,7 +328,35 @@ pub fn build_caps_shmem(
     include_msix: bool,
     shmem_caps: &[ShmemCap],
 ) -> Vec<u8> {
-    let common_at: u8 = 0x40;
+    build_caps_at(
+        modern_bar, msix_bar, msix_entries, msix_enable, msix_function_mask, include_msix,
+        COMMON_OFF as u32, NOTIFY_OFF as u32, ISR_OFF as u32, DEVICE_CFG_OFF as u32, 4,
+        0x40, 0x100, shmem_caps,
+    )
+}
+
+/// Like [`build_caps`] but with explicit window offsets inside the modern BAR, a notify multiplier,
+/// the first config-capability offset, the small-window length, and optional shared-memory caps.
+/// qemu's virtio-vga keeps the modern windows at the END of its modern BAR (common 0x1000 / isr
+/// 0x1800 / device 0x2000 / notify 0x3000, multiplier 4) so the first 0x1000 bytes stay free for
+/// the stdvga MMIO registers at 0x500.
+#[allow(clippy::too_many_arguments)]
+pub fn build_caps_at(
+    modern_bar: u8,
+    msix_bar: u8,
+    msix_entries: u16,
+    msix_enable: bool,
+    msix_function_mask: bool,
+    include_msix: bool,
+    common_off: u32,
+    notify_off: u32,
+    isr_off: u32,
+    device_off: u32,
+    notify_mult: u32,
+    common_at: u8,
+    small_win_len: u32,
+    shmem_caps: &[ShmemCap],
+) -> Vec<u8> {
     let notify_at: u8 = common_at + 16; // 0x50
     let isr_at: u8 = notify_at + 20; // 0x64
     let device_at: u8 = isr_at + 16; // 0x74
@@ -344,23 +376,23 @@ pub fn build_caps_shmem(
     };
 
     let mut caps: Vec<u8> = Vec::new();
-    caps.extend_from_slice(&cap(1, COMMON_OFF as u32, 0x40, notify_at));
+    caps.extend_from_slice(&cap(1, common_off, small_win_len, notify_at));
     {
-        let mut c = cap(2, NOTIFY_OFF as u32, 0x100, isr_at);
+        let mut c = cap(2, notify_off, 0x1000, isr_at);
         c[2] = 20; // cap_len (notify_cap = cap + u32 multiplier)
         // QEMU's modern virtio-pci uses 4 (each queue's notify register is 4-byte spaced); some
         // drivers (Solaris vtionet) derive the queue address with the multiplier read from the cap
         // and did not touch TX/ctrl queues when we reported 1. Match QEMU.
-        c.extend_from_slice(&4u32.to_le_bytes()); // notify_off_multiplier
+        c.extend_from_slice(&notify_mult.to_le_bytes()); // notify_off_multiplier
         caps.extend_from_slice(&c);
     }
-    caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, device_at));
+    caps.extend_from_slice(&cap(3, isr_off, small_win_len, device_at));
     let shmem_next = if shmem_caps.is_empty() {
         if include_msix { msix_at } else { 0 }
     } else {
         shmem_at
     };
-    caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, shmem_next));
+    caps.extend_from_slice(&cap(4, device_off, 0x1000, shmem_next));
 
     for (i, sc) in shmem_caps.iter().enumerate() {
         let next = if i + 1 < shmem_caps.len() { shmem_at + (i as u8 + 1) * 24 } else if include_msix { msix_at } else { 0 };

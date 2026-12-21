@@ -310,14 +310,16 @@ impl TcpForwarder {
         self_with_target(listen_port, target, mac)
     }
 
-    pub fn target(&self) -> &ForwardTarget {
-        &self.target
-    }
-
     /// Register an additional static TCP forward: guest `10.0.2.2:<guest_port>` (or the destination
     /// IP the guest used) -> `host`. Independent of the primary `host_port`/`target`.
     pub fn add_forward(&mut self, guest_port: u16, host: SocketAddr) {
         self.forwards.insert(guest_port, ForwardTarget::Tcp(host));
+    }
+
+    /// Register an additional static TCP forward to an explicit [`ForwardTarget`] (TCP or unix
+    /// socket), e.g. the host HTTP share's port in a slirp-only guest.
+    pub fn add_forward_target(&mut self, guest_port: u16, target: ForwardTarget) {
+        self.forwards.insert(guest_port, target);
     }
 
     fn isn(&self) -> u32 {
@@ -521,6 +523,7 @@ impl TcpForwarder {
 
         let mac = self.mac;
         if let Some(conn) = self.conns.get_mut(&sport) {
+            let host_port = conn.src_port;
             // ACK of our (host→guest) data: advance snd_una and drop acknowledged bytes.
             if has_ack {
                 let adv = ack.wrapping_sub(conn.snd_una);
@@ -580,6 +583,7 @@ impl TcpForwarder {
         let now = Instant::now();
         let mut done: Vec<u16> = Vec::new();
         for (port, conn) in self.conns.iter_mut() {
+            let host_port = conn.src_port;
             // Fold newly-read host bytes into the send buffer.
             {
                 let mut tg = conn.to_guest.lock().unwrap_or_else(|e| e.into_inner());
@@ -814,6 +818,52 @@ mod tests {
             ForwardTarget::from_config_spec("unix:/tmp/a.sock").unwrap(),
             Some(ForwardTarget::Unix(PathBuf::from("/tmp/a.sock")))
         );
+    }
+
+    #[test]
+    fn multiple_forward_ports_dispatch_by_dport() {
+        // Two listeners stand in for the reverse agent (47590) and the host HTTP share (8080).
+        let dir = std::env::temp_dir().join(format!("ehyp-fwd-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("agent.sock");
+        let p2 = dir.join("share.sock");
+        let _l1 = std::os::unix::net::UnixListener::bind(&p1).unwrap();
+        let l2 = std::os::unix::net::UnixListener::bind(&p2).unwrap();
+        let mut fwd = TcpForwarder::new_to(
+            DEFAULT_REVERSE_PORT,
+            ForwardTarget::Unix(p1.clone()),
+            [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02],
+        );
+        fwd.add_forward_target(8080, ForwardTarget::Unix(p2.clone()));
+        let syn = |dport: u16| {
+            let mut frame = vec![0u8; 14 + 20 + 20];
+            frame[0..6].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+            frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+            frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            let ip = &mut frame[14..34];
+            ip[0] = 0x45;
+            ip[9] = 6;
+            ip[12..16].copy_from_slice(&[10, 0, 2, 15]);
+            ip[16..20].copy_from_slice(&[172, 30, 0, 1]);
+            let tcp = &mut frame[34..54];
+            tcp[0..2].copy_from_slice(&40001u16.to_be_bytes());
+            tcp[2..4].copy_from_slice(&dport.to_be_bytes());
+            tcp[12] = 0x50;
+            tcp[13] = 0x02;
+            frame
+        };
+        // Port 8080 is handled and dials the second listener, not the first.
+        let r = fwd.on_guest_frame(&syn(8080));
+        assert!(r.handled);
+        assert_eq!(r.frames.len(), 1);
+        let (mut conn, _) = l2.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 1];
+        let _ = conn.read(&mut buf).ok();
+        // An unconfigured port is not consumed.
+        assert!(!fwd.on_guest_frame(&syn(9999)).handled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

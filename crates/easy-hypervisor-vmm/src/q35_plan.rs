@@ -67,6 +67,8 @@ pub struct Q35Layout {
     pub nvme_primary: bool,
     /// True when the primary boot disk is NVMe on slot 2 (for guests with only an NVMe driver).
     pub primary_nvme: bool,
+    /// True when an extra AHCI controller (SATA disks + CD-ROMs) is placed beside a non-AHCI primary.
+    pub extra_ahci: bool,
     pub cloud_seed: bool,
     pub piix3: bool,
     pub lpc: bool,
@@ -127,6 +129,7 @@ impl Q35Layout {
         let has_disk = !disks.is_empty();
         let has_cd = !config.cdroms.is_empty();
         let mut ahci = false;
+        let mut extra_ahci = false;
         let mut virtio_blk = false;
         let mut blk_legacy = false;
         let mut virtio_scsi = false;
@@ -178,9 +181,14 @@ impl Q35Layout {
                     virtio_scsi = true;
                 }
             }
-        } else if has_cd {
+        } else if has_cd || !config.sata_disks.is_empty() {
             plan.place_intx("ahci", Placement::new(0, SLOT_AHCI, 0), crate::PCI_AHCI_GSI)?;
             ahci = true;
+        }
+        // Extra AHCI controller for SATA disks / CD-ROMs beside a virtio-blk or NVMe primary.
+        if has_disk && !ahci && (has_cd || !config.sata_disks.is_empty()) {
+            plan.place_intx("ahci-extra", Placement::new(0, SLOT_AHCI, 0), crate::PCI_AHCI_GSI)?;
+            extra_ahci = true;
         }
 
         // ---- second disk ------------------------------------------------------------
@@ -209,7 +217,8 @@ impl Q35Layout {
         let display = match config.display.as_ref().map(|d| d.device) {
             None | Some(DisplayDevice::None) => DisplayKind::None,
             Some(DisplayDevice::Stdvga) => {
-                let slot = if virtio_blk {
+                // Slot 2 holds the primary virtio-blk OR primary NVMe disk; never shadow it.
+                let slot = if virtio_blk || primary_nvme {
                     if xhci { SLOT_SPARE2 } else { SLOT_SPARE }
                 } else {
                     SLOT_BLK
@@ -217,7 +226,7 @@ impl Q35Layout {
                 plan.place_intx("stdvga", Placement::new(0, slot, 0), crate::PCI_GPU_GSI)?;
                 DisplayKind::Vga
             }
-            Some(DisplayDevice::VirtioGpu) => {
+            Some(DisplayDevice::VirtioGpu) | Some(DisplayDevice::VirtioVga) => {
                 let slot = if piix3 {
                     if xhci { SLOT_SPARE2 } else { SLOT_SPARE }
                 } else {
@@ -315,6 +324,7 @@ impl Q35Layout {
             virtio_scsi_queues,
             nvme_primary,
             primary_nvme,
+            extra_ahci,
             cloud_seed,
             piix3,
             lpc,
@@ -350,6 +360,8 @@ mod tests {
             tpm: false,
             hotplug: false,
             pci: true,
+            memory_low_mib: None,
+            mperf_fix: false,
             kernel: None,
             initrd: None,
             cmdline: None,
@@ -357,6 +369,9 @@ mod tests {
             disk: None,
             disks,
             cdroms: Vec::new(),
+            sata_disks: Vec::new(),
+            usb_cdroms: Vec::new(),
+            usb_disks: Vec::new(),
             storage: StorageConfig { controller, second_disk: Default::default(), ..Default::default() },
             display: display.map(|device| Display {
                 device,
@@ -367,6 +382,8 @@ mod tests {
                 vgabios: None,
                 backend: "in-process".into(),
                 socket: None,
+                ramfb: false,
+                sercon: false,
             }),
             network: Some(Network::default()),
             input: InputConfig::default(),
