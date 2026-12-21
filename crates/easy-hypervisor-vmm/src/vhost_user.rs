@@ -48,6 +48,11 @@ pub const SET_STATUS: u32 = 39;
 pub const GET_STATUS: u32 = 40;
 pub const SET_DEVICE_STATE_FD: u32 = 42;
 pub const CHECK_DEVICE_STATE: u32 = 43;
+pub const GET_SHMEM_CONFIG: u32 = 44;
+
+/// Back-end-initiated messages for shared memory regions (vhost-user spec).
+pub const BACKEND_SHMEM_MAP: u32 = 9;
+pub const BACKEND_SHMEM_UNMAP: u32 = 10;
 
 /// Device-state transfer direction for `SET_DEVICE_STATE_FD` (QEMU VhostTransferStateDirection).
 pub const DEVICE_STATE_SAVE: u32 = 0; // back-end writes its state to the fd
@@ -82,6 +87,8 @@ pub const PROTOCOL_F_STATUS: u64 = 1 << 16;
 pub const PROTOCOL_F_DEVICE_STATE: u64 = 1 << 19;
 /// Back-end accepts guest-physical addresses in SET_MEM_TABLE / SET_VRING_ADDR (no HVA needed).
 pub const PROTOCOL_F_GPA_ADDRESSES: u64 = 1 << 21;
+/// Back-end supports VIRTIO shared memory regions (DAX): GET_SHMEM_CONFIG + SHMEM_MAP/UNMAP.
+pub const PROTOCOL_F_SHMEM: u64 = 1 << 22;
 
 /// One vhost-user message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +285,35 @@ pub struct VringAddr {
     pub log_guest_addr: u64,
 }
 
+/// One VIRTIO shared memory region mapping requested by the back-end (`VHOST_USER_BACKEND_SHMEM_MAP`):
+/// `struct VhostUserMMap { u8 shmid; u8 padding[7]; u64 fd_offset; u64 shm_offset; u64 len; u64 flags; }`
+/// plus the fd the back-end passed (owned by the front-end; closed on unmap/reset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShmemMap {
+    pub shmid: u8,
+    pub fd_offset: u64,
+    pub shm_offset: u64,
+    pub len: u64,
+    pub flags: u64,
+    pub fd: RawFd,
+}
+
+/// Parse a `VhostUserMMap` payload (40 bytes) into a [`ShmemMap`]; `fd` is the attached descriptor.
+pub fn parse_shmem_map(payload: &[u8], fd: RawFd) -> Option<ShmemMap> {
+    if payload.len() < 40 {
+        return None;
+    }
+    let g = |o: usize| u64::from_le_bytes(payload[o..o + 8].try_into().unwrap());
+    Some(ShmemMap {
+        shmid: payload[0],
+        fd_offset: g(8),
+        shm_offset: g(16),
+        len: g(24),
+        flags: g(32),
+        fd,
+    })
+}
+
 /// State shared between the control-plane client and its background reader thread: back-end
 /// initiated messages (`CONFIG_CHANGE`, `VRING_ERR`, ...) and connection loss are recorded here.
 #[derive(Default)]
@@ -293,6 +329,10 @@ pub struct BackendShared {
     /// treat a reply that lacks the REPLY flag as a reply when its id matches (some simple back-ends
     /// answer GET_FEATURES/GET_QUEUE_NUM without setting REPLY).
     pub pending_req: std::sync::atomic::AtomicU32,
+    /// Shared-memory region mappings requested by the back-end (SHMEM_MAP / SHMEM_UNMAP), in order.
+    pub shmem_maps: std::sync::Mutex<Vec<ShmemMap>>,
+    /// Number of SHMEM_UNMAP messages processed (diagnostic).
+    pub shmem_unmaps: std::sync::atomic::AtomicU64,
 }
 
 impl BackendShared {
@@ -323,6 +363,21 @@ pub struct VhostUserClient {
     pub negotiated_features: u64,
     pub protocol_features: u64,
     pub queue_num: u32,
+}
+
+/// Parse a `struct VhostUserShMemConfig` reply: `u32 num_regions, u32 padding, u64 sizes[256]`.
+pub fn parse_shmem_config(payload: &[u8]) -> Vec<u64> {
+    if payload.len() < 8 {
+        return Vec::new();
+    }
+    let n = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    let n = n.min(256).min((payload.len() - 8) / 8);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let o = 8 + i * 8;
+        out.push(u64::from_le_bytes(payload[o..o + 8].try_into().unwrap()));
+    }
+    out
 }
 
 /// Create an anonymous memfd for device-state transfer.
@@ -411,6 +466,57 @@ impl VhostUserClient {
                                         // backend sets NEED_REPLY. Reply with errno 0 when asked.
                                         if m.flags & NEED_REPLY_MASK != 0 {
                                             let mut r = VhostUserMsg::new(BACKEND_IOTLB_MSG, 0u32.to_le_bytes().to_vec());
+                                            r.flags |= REPLY_MASK;
+                                            let _ = send_msg(stream.as_ref(), &r);
+                                        }
+                                    }
+                                    BACKEND_SHMEM_MAP => {
+                                        // One fd attached; record the mapping (the transport decides how
+                                        // to expose the region to the guest).
+                                        let fd = m.fds.first().copied().unwrap_or(-1);
+                                        if let Some(mut sm) = parse_shmem_map(&m.payload, fd) {
+                                            if sm.fd < 0 {
+                                                sm.fd = -1;
+                                            }
+                                            tracing::info!(
+                                                shmid = sm.shmid,
+                                                shm_offset = format!("{:#x}", sm.shm_offset),
+                                                len = format!("{:#x}", sm.len),
+                                                "vhost-user: back-end SHMEM_MAP"
+                                            );
+                                            backend
+                                                .shmem_maps
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .push(sm);
+                                        }
+                                        if m.flags & NEED_REPLY_MASK != 0 {
+                                            let mut r = VhostUserMsg::u64_value(BACKEND_SHMEM_MAP, 0);
+                                            r.flags |= REPLY_MASK;
+                                            let _ = send_msg(stream.as_ref(), &r);
+                                        }
+                                    }
+                                    BACKEND_SHMEM_UNMAP => {
+                                        if let Some(sm) = parse_shmem_map(&m.payload, -1) {
+                                            let mut maps = backend
+                                                .shmem_maps
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if let Some(pos) = maps.iter().position(|x| {
+                                                x.shmid == sm.shmid
+                                                    && x.shm_offset == sm.shm_offset
+                                                    && x.len == sm.len
+                                            }) {
+                                                let old = maps.remove(pos);
+                                                if old.fd >= 0 {
+                                                    // SAFETY: fd was received by this reader thread.
+                                                    unsafe { libc::close(old.fd) };
+                                                }
+                                            }
+                                            backend.shmem_unmaps.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                        if m.flags & NEED_REPLY_MASK != 0 {
+                                            let mut r = VhostUserMsg::u64_value(BACKEND_SHMEM_UNMAP, 0);
                                             r.flags |= REPLY_MASK;
                                             let _ = send_msg(stream.as_ref(), &r);
                                         }
@@ -698,6 +804,23 @@ impl VhostUserClient {
     /// Release ownership (back-end resets device state).
     pub fn reset_owner(&self) -> std::io::Result<()> {
         send_msg(self.stream.as_ref(), &VhostUserMsg::new(RESET_OWNER, Vec::new()))
+    }
+
+    /// Drain the shared-memory mappings requested by the back-end since the last call.
+    pub fn take_shmem_maps(&self) -> Vec<ShmemMap> {
+        std::mem::take(&mut *self.backend.shmem_maps.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Query the back-end's VIRTIO shared memory regions (`PROTOCOL_F_SHMEM`): returns the sizes of
+    /// each region (index = shmid), or an empty vec when unsupported. Used by vhost-user-fs DAX.
+    pub fn get_shmem_config(&self) -> Vec<u64> {
+        if self.protocol_features & PROTOCOL_F_SHMEM == 0 {
+            return Vec::new();
+        }
+        let Ok(r) = self.request(GET_SHMEM_CONFIG, Vec::new()) else {
+            return Vec::new();
+        };
+        parse_shmem_config(&r.payload)
     }
 
     /// Save the back-end's internal device state (`PROTOCOL_F_DEVICE_STATE`): pass a memfd via

@@ -830,6 +830,11 @@ pub struct VirtioFsConfig {
     /// Unix socket of the vhost-user-fs back-end (when `backend = "vhost-user"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+    /// DAX shared-memory cache size in MiB (0 = off). When >0 and the back-end negotiates
+    /// `PROTOCOL_F_SHMEM`, the front-end allocates a shared memory region (shmid 0, virtio-fs
+    /// SHMCAP_ID_CACHE) and exposes it via a `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` capability.
+    #[serde(default)]
+    pub dax_mib: u32,
 }
 
 fn default_fs_tag() -> String {
@@ -847,6 +852,7 @@ impl Default for VirtioFsConfig {
             queues: 1,
             backend: default_net_backend(),
             socket: None,
+            dax_mib: 0,
         }
     }
 }
@@ -1453,6 +1459,14 @@ impl MachineConfig {
             }
             if self.virtio.scsi.socket.as_deref().unwrap_or("").is_empty() {
                 anyhow::bail!("[virtio.scsi] backend = \"vhost-user\" needs `socket`");
+            }
+        }
+        if self.virtio.fs.dax_mib > 0 {
+            if self.virtio.fs.backend != "vhost-user" {
+                anyhow::bail!("[virtio.fs] dax_mib needs backend = \"vhost-user\"");
+            }
+            if self.virtio.fs.dax_mib > 65536 {
+                anyhow::bail!("[virtio.fs] dax_mib {} is too large (max 65536 MiB)", self.virtio.fs.dax_mib);
             }
         }
         if self.virtio.fs.backend != "in-process" {

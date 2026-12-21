@@ -117,6 +117,21 @@ pub trait VirtioDevice: Send {
     fn vhost_user_status(&self) -> Option<String> {
         None
     }
+    /// VIRTIO shared memory regions exposed to the guest (virtio 1.2 §2.10): `(shmid, size)`.
+    /// The transport advertises each as a `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` capability over a
+    /// dedicated BAR. Default: none.
+    fn shmem_regions(&self) -> Vec<(u8, u64)> {
+        Vec::new()
+    }
+    /// Guest access to shared memory region `shmid` at `offset` (BAR MMIO fallback when the guest
+    /// maps the region through the transport rather than as RAM).
+    fn shmem_read(&self, _shmid: u8, _offset: u64, _data: &mut [u8]) {}
+    fn shmem_write(&mut self, _shmid: u8, _offset: u64, _data: &[u8]) {}
+    /// Extra BARs the device needs after BAR0 (modern) and BAR1 (MSI-X). Each entry is a size in
+    /// bytes; the transport assigns BAR index 2, 3, ... in order. Default: none.
+    fn extra_bars(&self) -> Vec<u64> {
+        Vec::new()
+    }
     /// True when this device's completion interrupt for queue `q` is delivered by a KVM IRQFD
     /// registered directly on the call eventfd (zero-vmexit path), so the transport must not also
     /// raise a software MSI/INTx for it.
@@ -385,6 +400,21 @@ impl<D: VirtioDevice> VirtioPci<D> {
         self.inner.queues().len()
     }
 
+    /// Shared-memory capabilities for the device's regions: each region `i` lives on BAR `2 + i`.
+    fn shmem_caps(&self) -> Vec<pc::ShmemCap> {
+        self.inner
+            .shmem_regions()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, size))| pc::ShmemCap {
+                id,
+                bar: 2 + i as u8,
+                offset: 0,
+                length: size.min(u32::MAX as u64) as u32,
+            })
+            .collect()
+    }
+
     fn qidx(&self) -> usize {
         (self.queue_select as usize).min(self.num_queues().saturating_sub(1))
     }
@@ -582,11 +612,24 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         self.device_id()
     }
     fn bars(&self) -> Vec<Bar> {
-        vec![Bar::mem(PCI_MODERN_BAR_SIZE), Bar::mem(PCI_MSIX_BAR_SIZE)]
+        let mut v = vec![Bar::mem(PCI_MODERN_BAR_SIZE), Bar::mem(PCI_MSIX_BAR_SIZE)];
+        for sz in self.inner.extra_bars() {
+            v.push(Bar::mem(sz.max(0x1000).next_power_of_two()));
+        }
+        v
     }
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
         if bar == 1 {
             pc::msix_bar_read(&self.msix_table, offset, data);
+            return;
+        }
+        if bar >= 2 {
+            let regions = self.inner.shmem_regions();
+            if let Some(&(id, _)) = regions.get((bar - 2) as usize) {
+                self.inner.shmem_read(id, offset, data);
+            } else {
+                for b in data.iter_mut() { *b = 0; }
+            }
             return;
         }
         match pc::classify(offset) {
@@ -606,25 +649,30 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     }
     fn config_caps(&self) -> Option<Vec<u8>> {
         let entries = (1 + self.num_queues()) as u16;
-        Some(pc::build_caps(
+        let shmem = self.shmem_caps();
+        Some(pc::build_caps_shmem(
             0,
             1,
             entries,
             self.msix_enable,
             self.msix_function_mask,
             true,
+            &shmem,
         ))
     }
     fn config_read(&self, off: u8) -> Option<u8> {
-        if off >= MSIX_CAP_AT && off < MSIX_CAP_AT + 12 {
+        let shmem = self.shmem_caps();
+        let msix_at = pc::msix_cap_at(&shmem);
+        if off >= msix_at && off < msix_at + 12 {
             let entries = (1 + self.num_queues()) as u16;
             let c = pc::msix_cap(1, entries, self.msix_enable, self.msix_function_mask);
-            return Some(c[(off - MSIX_CAP_AT) as usize]);
+            return Some(c[(off - msix_at) as usize]);
         }
         None
     }
     fn config_write(&mut self, off: u8, val: u8) {
-        if off == MSIX_CAP_AT + 3 {
+        let shmem = self.shmem_caps();
+        if off == pc::msix_cap_at(&shmem) + 3 {
             self.msix_enable = val & 0x80 != 0;
             self.msix_function_mask = val & 0x40 != 0;
             self.irq_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -869,6 +917,13 @@ impl<D: VirtioDevice> PciDevice<GuestMemoryMmap> for VirtioPci<D> {
         if bar == 1 {
             pc::msix_bar_write(&mut self.msix_table, offset, data);
             self.irq_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        if bar >= 2 {
+            let regions = self.inner.shmem_regions();
+            if let Some(&(id, _)) = regions.get((bar - 2) as usize) {
+                self.inner.shmem_write(id, offset, data);
+            }
             return;
         }
         match pc::classify(offset) {

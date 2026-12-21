@@ -132,7 +132,7 @@
 |---|---|---|---|
 | **vhost-user-net MQ** | **已完成**（`95a6b78`）：`with_memory_pairs` 建 `2*pairs+1` 队列，`VIRTIO_NET_F_MQ`，config `max_virtqueue_pairs=pairs`；q35/microvm 均按 `[network] queue_pairs` 接线 | — | 已完成 |
 | **vhost-user-blk MQ** | **已完成**（`95a6b78`）：`with_memory_queues`，`VIRTIO_BLK_F_MQ`，config `num_queues`，`[storage] queues` 配置；q35/microvm 接线 | — | 已完成 |
-| **vhost-user-fs DAX** | 无 DAX 共享内存 region | 增加 DAX window（共享内存 fd + `VIRTIO_FS_F_DAX`/`SHM` 配置，virtiofsd 需要）；先评估后端/guest 支持 | 中（2–3 天） |
+| **vhost-user-fs DAX** | **前端已实现（`PROTOCOL_F_SHMEM`）**：`[virtio.fs] dax_mib` 分配 memfd DAX region（shmid 0 = `VIRTIO_FS_SHMCAP_ID_CACHE`），`VirtioPci` 暴露 `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`（cfg_type 8, `virtio_pci_cap64`, BAR2）并移位 MSI-X cap；协议层 `GET_SHMEM_CONFIG` 解析与 `SHMEM_MAP/UNMAP` 后端消息记录；单测覆盖 capability/BAR 读写/握手。**未做**：真实 virtiofsd 端到端（pod 无 virtiofsd），后端 `SHMEM_MAP` 的 fd 尚未真正映射进 guest 可见区域（仅记录） | 视后端环境补 e2e | 前端已完成 |
 | **vhost-user-gpu** | 无 | 前端只做 config/EDID/scanout 查询，数据面交 `vhost-user-gpu`（virglrenderer）；把 scanout 接回 VNC/截图；依赖宿主 virglrenderer 可用性 | 中–大（3–5 天） |
 | **vhost-user-scsi** | **已完成**（`75e34c3`）：`VhostUserScsi`（control + N request queues，`VIRTIO_SCSI_F_MQ`，`virtio_scsi_config`，`[virtio.scsi] backend/socket`）；真实 SPDK 后端 e2e 视环境补 | — | 已完成 |
 

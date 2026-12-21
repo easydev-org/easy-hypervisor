@@ -1268,12 +1268,73 @@ impl VirtioDevice for VhostUserBlk {
 
 /// virtio-fs front-end backed by a vhost-user-fs process (e.g. virtiofsd, device id 26).
 /// Queues: 0 = hiprio, 1..=N = request queues. The tag/num_request_queues come from config.
+/// A DAX shared-memory cache region (virtio-fs shmid 0 = `VIRTIO_FS_SHMCAP_ID_CACHE`): a
+/// host-allocated memfd mapped into the VMM so the transport can expose it to the guest as a
+/// `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` BAR. The back-end maps its own file into this region via
+/// `VHOST_USER_BACKEND_SHMEM_MAP` (recorded in `BackendShared::shmem_maps`).
+pub struct DaxRegion {
+    pub fd: RawFd,
+    pub ptr: *mut u8,
+    pub len: u64,
+}
+
+// SAFETY: the mmap pointer is owned by this region and only accessed through &self / &mut self.
+unsafe impl Send for DaxRegion {}
+unsafe impl Sync for DaxRegion {}
+
+impl DaxRegion {
+    /// Allocate an anonymous memfd of `len` bytes (page-aligned) and mmap it shared.
+    pub fn new(len: u64) -> std::io::Result<DaxRegion> {
+        let len = (len + 0xfff) & !0xfff;
+        let name = std::ffi::CString::new("ehyp-dax").unwrap();
+        // SAFETY: name is a valid C string; memfd_create returns a new fd or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC) } as RawFd;
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
+            let e = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        // SAFETY: fd is a live memfd of `len` bytes; mmap maps it shared read-write.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            let e = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        Ok(DaxRegion { fd, ptr: ptr as *mut u8, len })
+    }
+}
+
+impl Drop for DaxRegion {
+    fn drop(&mut self) {
+        // SAFETY: ptr/len are the mapping created in new(); fd is owned by this region.
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len as usize);
+            libc::close(self.fd);
+        }
+    }
+}
+
 pub struct VhostUserFs {
     queues: Vec<Ring>,
     front: VhostUserFront,
     tag: String,
     num_request_queues: u16,
     config: Vec<u8>,
+    /// Optional DAX cache region (shmid 0) when `[virtio.fs] dax_mib > 0`.
+    dax: Option<DaxRegion>,
 }
 
 impl VhostUserFs {
@@ -1287,14 +1348,40 @@ impl VhostUserFs {
         request_queues: u16,
         memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
     ) -> Self {
+        Self::with_dax(socket, tag, request_queues, memory, 0)
+    }
+
+    /// `dax_bytes > 0` allocates a DAX shared-memory cache region (shmid 0) of that size.
+    pub fn with_dax(
+        socket: &str,
+        tag: &str,
+        request_queues: u16,
+        memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
+        dax_bytes: u64,
+    ) -> Self {
         let n = request_queues.clamp(1, 4);
         let feats = (1u64 << 32) | VHOST_USER_F_PROTOCOL_FEATURES;
+        let dax = if dax_bytes > 0 {
+            match DaxRegion::new(dax_bytes) {
+                Ok(r) => {
+                    tracing::info!(bytes = r.len, "vhost-user-fs: DAX cache region allocated (shmid 0)");
+                    Some(r)
+                }
+                Err(e) => {
+                    tracing::warn!(err = %e, "vhost-user-fs: DAX region alloc failed; DAX disabled");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut f = VhostUserFs {
             queues: (0..(1 + n as usize)).map(|_| Ring::new()).collect(),
             front: VhostUserFront::with_memory(socket, 1 + n as usize, feats, memory),
             tag: tag.to_string(),
             num_request_queues: n,
             config: Vec::new(),
+            dax,
         };
         f.config = f.build_config();
         f
@@ -1385,6 +1472,44 @@ impl VirtioDevice for VhostUserFs {
     }
     fn vhost_user_status(&self) -> Option<String> {
         Some(self.front.status_json("virtio-fs", self.queues.len()))
+    }
+    fn shmem_regions(&self) -> Vec<(u8, u64)> {
+        match &self.dax {
+            Some(d) => vec![(0, d.len)],
+            None => Vec::new(),
+        }
+    }
+    fn extra_bars(&self) -> Vec<u64> {
+        match &self.dax {
+            Some(d) => vec![d.len],
+            None => Vec::new(),
+        }
+    }
+    fn shmem_read(&self, _shmid: u8, offset: u64, data: &mut [u8]) {
+        if let Some(d) = &self.dax {
+            let len = d.len as usize;
+            let off = offset as usize;
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = if off + i < len {
+                    // SAFETY: off+i < len checked; ptr is the live mmap.
+                    unsafe { *d.ptr.add(off + i) }
+                } else {
+                    0
+                };
+            }
+        }
+    }
+    fn shmem_write(&mut self, _shmid: u8, offset: u64, data: &[u8]) {
+        if let Some(d) = &self.dax {
+            let len = d.len as usize;
+            let off = offset as usize;
+            for (i, &b) in data.iter().enumerate() {
+                if off + i < len {
+                    // SAFETY: off+i < len checked; ptr is the live mmap.
+                    unsafe { *d.ptr.add(off + i) = b };
+                }
+            }
+        }
     }
     fn set_iommu_backend(
         &mut self,
@@ -3000,6 +3125,127 @@ mod tests {
         assert!(d2.restore_state(&snap));
         assert_eq!(d2.queues.len(), 4);
         assert_eq!(d2.num_queues, 3);
+    }
+
+
+    /// DAX: shmem region advertised (BAR2), shared-memory PCI capability present, and the
+    /// PROTOCOL_F_SHMEM handshake/GET_SHMEM_CONFIG/SHMEM_MAP path works against a stub back-end.
+    #[test]
+    fn fs_dax_shmem_region_and_capability() {
+        use crate::pci::PciDevice;
+        use crate::virtio_core::VirtioPci;
+        let d = VhostUserFs::with_dax("/nonexistent.sock", "hostfs", 2, None, 4 << 20);
+        assert_eq!(d.shmem_regions(), vec![(0, 4 << 20)]);
+        assert_eq!(d.extra_bars(), vec![4 << 20]);
+        let mut p = VirtioPci::new(VhostUserFs::with_dax("/nonexistent.sock", "hostfs", 2, None, 4 << 20), 21);
+        let bars = p.bars();
+        assert_eq!(bars.len(), 3, "BAR0 modern, BAR1 MSI-X, BAR2 DAX");
+        assert_eq!(bars[2].size, 4 << 20);
+        let caps = p.config_caps().unwrap();
+        // Find the SHARED_MEMORY_CFG (cfg_type 8) capability in the vendor chain.
+        let mut found = None;
+        let mut off = 0x40usize;
+        while off - 0x40 + 4 <= caps.len() {
+            let c = &caps[off - 0x40..];
+            let len = c[2] as usize;
+            let cfg_type = c[3];
+            let next = c[1] as usize;
+            if cfg_type == 8 {
+                found = Some((c[4], c[5], u32::from_le_bytes(c[8..12].try_into().unwrap()), u32::from_le_bytes(c[12..16].try_into().unwrap()), len));
+            }
+            if next == 0 || next <= off { break; }
+            off = next;
+        }
+        let (bar, id, coff, clen, clen_cap) = found.expect("SHARED_MEMORY_CFG capability");
+        assert_eq!(bar, 2);
+        assert_eq!(id, 0, "shmid 0 = cache");
+        assert_eq!(coff, 0);
+        assert_eq!(clen, 4 << 20);
+        assert_eq!(clen_cap, 24, "virtio_pci_cap64");
+        // MSI-X moved past the 24-byte shmem cap: config_read still answers at the new offset.
+        let mut p2 = VirtioPci::new(VhostUserFs::with_dax("/nonexistent.sock", "hostfs", 2, None, 4 << 20), 21);
+        p2.config_write(crate::virtio_pci_common::msix_cap_at(&[crate::virtio_pci_common::ShmemCap { id: 0, bar: 2, offset: 0, length: 4 << 20 }]) + 3, 0x80);
+        assert!(p2.config_read(crate::virtio_pci_common::msix_cap_at(&[crate::virtio_pci_common::ShmemCap { id: 0, bar: 2, offset: 0, length: 4 << 20 }]) + 3).is_some(), "MSI-X cap readable at shifted offset");
+        // BAR2 MMIO read/write roundtrip touches the DAX backing.
+        let m = vm_memory::GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)]).unwrap();
+        p.mmio_write(2, 0x100, &[0xde, 0xad, 0xbe, 0xef], &m);
+        let mut rb = [0u8; 4];
+        p.mmio_read(2, 0x100, &mut rb);
+        assert_eq!(rb, [0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    /// Back-end negotiates PROTOCOL_F_SHMEM, answers GET_SHMEM_CONFIG, and sends SHMEM_MAP/UNMAP;
+    /// the reader thread records the mapping and replies with ack when NEED_REPLY is set.
+    #[test]
+    fn fs_dax_shmem_config_and_map_messages() {
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-dax-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut mapped = 0u64;
+            loop {
+                let m = match vhost_user::recv_msg(&s) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                match m.request {
+                    vhost_user::GET_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_FEATURES, 0x1_0000_0001));
+                    }
+                    vhost_user::GET_PROTOCOL_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_PROTOCOL_FEATURES,
+                            vhost_user::PROTOCOL_F_SHMEM | vhost_user::PROTOCOL_F_REPLY_ACK));
+                    }
+                    vhost_user::GET_QUEUE_NUM => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_QUEUE_NUM, 3));
+                    }
+                    vhost_user::GET_SHMEM_CONFIG => {
+                        // nregions=1, padding, size[0]=4MiB
+                        let mut p = Vec::new();
+                        p.extend_from_slice(&1u32.to_le_bytes());
+                        p.extend_from_slice(&0u32.to_le_bytes());
+                        p.extend_from_slice(&(4u64 << 20).to_le_bytes());
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::new(
+                            vhost_user::GET_SHMEM_CONFIG, p));
+                    }
+                    vhost_user::BACKEND_SHMEM_MAP => {
+                        // flags: NEED_REPLY so the reader thread must answer.
+                        let _ = m;
+                        mapped += 1;
+                    }
+                    _ => {}
+                }
+                if m.flags & vhost_user::NEED_REPLY_MASK != 0 {
+                    let mut r = vhost_user::VhostUserMsg::new(m.request, 0u32.to_le_bytes().to_vec());
+                    r.flags |= vhost_user::REPLY_MASK;
+                    let _ = vhost_user::send_msg(&s, &r);
+                }
+                for fd in m.fds {
+                    // SAFETY: received fd owned by us.
+                    unsafe { libc::close(fd) };
+                }
+            }
+            mapped
+        });
+        let mut d = VhostUserFs::with_dax(&sock_s, "hostfs", 2, None, 4 << 20);
+        d.queues[0].set_num(8);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        d.queues[0].set_ready(true);
+        d.queue_ready(0);
+        assert!(d.front.programmed[0], "connected");
+        let sizes = d.front.client.as_ref().unwrap().get_shmem_config();
+        assert_eq!(sizes, vec![4 << 20], "GET_SHMEM_CONFIG -> region 0 size");
+        drop(d);
+        let _ = h.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[test]

@@ -424,11 +424,12 @@ pub(crate) fn build_pci_extra_iommu(
             if config.virtio.fs.backend == "vhost-user" {
                 let sock = config.virtio.fs.socket.clone().unwrap_or_default();
                 return Ok(Box::new(crate::virtio_core::VirtioPci::new(
-                    crate::virtio_vhost_user::VhostUserFs::with_memory(
+                    crate::virtio_vhost_user::VhostUserFs::with_dax(
                         &sock,
                         &config.virtio.fs.tag,
                         config.virtio.fs.queues,
                         crate::guest_mem::current(),
+                        (config.virtio.fs.dax_mib as u64) << 20,
                     ),
                     gsi,
                 )));

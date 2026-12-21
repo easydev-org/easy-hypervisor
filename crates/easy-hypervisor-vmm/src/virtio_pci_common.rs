@@ -282,6 +282,26 @@ pub fn msix_bar_write(entries: &mut [MsixEntry], offset: u64, data: &[u8]) {
 /// - `modern_bar`: PCI BAR index holding the common/notify/isr/device windows.
 /// - `msix_bar`:   PCI BAR index holding the MSI-X table (offset 0) and PBA (offset 0x1000).
 /// - `include_msix`: when false the chain terminates at the device cap (net's no-MSI-X shape).
+/// One shared-memory region to advertise as a `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` capability
+/// (virtio 1.2 §4.1.4.7): `(shmid, bar, offset, length)`. The capability is a `virtio_pci_cap64`
+/// (24 bytes) and chains BEFORE the MSI-X capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShmemCap {
+    pub id: u8,
+    pub bar: u8,
+    pub offset: u32,
+    pub length: u32,
+}
+
+/// MSI-X capability offset when `shmem_caps` are present: each shmem cap is 24 bytes starting at
+/// `0x84`, and MSI-X follows the last one. With no shmem caps this is the classic `0x84`.
+pub const MSIX_CAP_AT_BASE: u8 = 0x84;
+
+pub fn msix_cap_at(shmem_caps: &[ShmemCap]) -> u8 {
+    MSIX_CAP_AT_BASE + (shmem_caps.len() as u8) * 24
+}
+
+/// Classic `build_caps` with no shared-memory capabilities.
 pub fn build_caps(
     modern_bar: u8,
     msix_bar: u8,
@@ -290,11 +310,26 @@ pub fn build_caps(
     msix_function_mask: bool,
     include_msix: bool,
 ) -> Vec<u8> {
+    build_caps_shmem(modern_bar, msix_bar, msix_entries, msix_enable, msix_function_mask, include_msix, &[])
+}
+
+/// `build_caps` with optional `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (cfg_type 8) entries inserted
+/// between the device-config capability and MSI-X.
+pub fn build_caps_shmem(
+    modern_bar: u8,
+    msix_bar: u8,
+    msix_entries: u16,
+    msix_enable: bool,
+    msix_function_mask: bool,
+    include_msix: bool,
+    shmem_caps: &[ShmemCap],
+) -> Vec<u8> {
     let common_at: u8 = 0x40;
     let notify_at: u8 = common_at + 16; // 0x50
     let isr_at: u8 = notify_at + 20; // 0x64
     let device_at: u8 = isr_at + 16; // 0x74
-    let msix_at: u8 = device_at + 16; // 0x84
+    let shmem_at: u8 = device_at + 16; // 0x84
+    let msix_at: u8 = shmem_at + (shmem_caps.len() as u8) * 24;
 
     let cap = |cfg_type: u8, off: u32, len: u32, next: u8| {
         let mut c = vec![0u8; 16];
@@ -320,8 +355,28 @@ pub fn build_caps(
         caps.extend_from_slice(&c);
     }
     caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, device_at));
-    let device_next = if include_msix { msix_at } else { 0 };
-    caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, device_next));
+    let shmem_next = if shmem_caps.is_empty() {
+        if include_msix { msix_at } else { 0 }
+    } else {
+        shmem_at
+    };
+    caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, shmem_next));
+
+    for (i, sc) in shmem_caps.iter().enumerate() {
+        let next = if i + 1 < shmem_caps.len() { shmem_at + (i as u8 + 1) * 24 } else if include_msix { msix_at } else { 0 };
+        let mut c = vec![0u8; 24];
+        c[0] = 0x09; // PCI_CAP_ID_VNDR
+        c[1] = next;
+        c[2] = 24; // cap_len (virtio_pci_cap64)
+        c[3] = 8; // VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
+        c[4] = sc.bar;
+        c[5] = sc.id;
+        c[8..12].copy_from_slice(&sc.offset.to_le_bytes());
+        c[12..16].copy_from_slice(&sc.length.to_le_bytes());
+        c[16..20].copy_from_slice(&0u32.to_le_bytes()); // offset_hi
+        c[20..24].copy_from_slice(&0u32.to_le_bytes()); // length_hi
+        caps.extend_from_slice(&c);
+    }
 
     if include_msix {
         let mut c = vec![0u8; 12];
