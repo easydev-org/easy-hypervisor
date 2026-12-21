@@ -40,8 +40,10 @@ pub const GET_QUEUE_NUM: u32 = 17;
 pub const SET_VRING_ENABLE: u32 = 18;
 pub const SET_STATUS: u32 = 40;
 pub const GET_STATUS: u32 = 41;
+pub const GET_CONFIG: u32 = 24;
+pub const SET_CONFIG: u32 = 25;
 
-// Protocol feature bits.
+// Protocol feature bits (QEMU include/hw/virtio/vhost-user.h enum VhostUserProtocolFeature).
 pub const PROTOCOL_F_MQ: u64 = 1 << 0;
 pub const PROTOCOL_F_REPLY_ACK: u64 = 1 << 3;
 pub const PROTOCOL_F_CONFIG: u64 = 1 << 9;
@@ -319,7 +321,20 @@ impl VhostUserClient {
         }
         let mut m = VhostUserMsg::new(SET_MEM_TABLE, p);
         m.fds = fds;
-        send_msg(&self.stream, &m)
+        // Note: when REPLY_ACK is enabled the fds travel on the request; send_acked reads the reply.
+        if !self.reply_ack() {
+            return send_msg(&self.stream, &m);
+        }
+        m.flags |= NEED_REPLY_MASK;
+        send_msg(&self.stream, &m)?;
+        let reply = self.get_reply()?;
+        if reply.is_reply() && reply.payload.len() >= 4 {
+            let errno = u32::from_le_bytes([reply.payload[0], reply.payload[1], reply.payload[2], reply.payload[3]]);
+            if errno != 0 {
+                return Err(std::io::Error::from_raw_os_error(errno as i32));
+            }
+        }
+        Ok(())
     }
 
     pub fn set_vring_num(&self, index: u32, num: u32) -> std::io::Result<()> {
@@ -337,7 +352,7 @@ impl VhostUserClient {
         p.extend_from_slice(&a.used_user_addr.to_le_bytes());
         p.extend_from_slice(&a.avail_user_addr.to_le_bytes());
         p.extend_from_slice(&a.log_guest_addr.to_le_bytes());
-        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_ADDR, p))
+        self.send_acked(VhostUserMsg::new(SET_VRING_ADDR, p))
     }
 
     pub fn set_vring_base(&self, index: u32, base: u32) -> std::io::Result<()> {
@@ -376,11 +391,105 @@ impl VhostUserClient {
         let mut p = Vec::new();
         p.extend_from_slice(&index.to_le_bytes());
         p.extend_from_slice(&(enable as u32).to_le_bytes());
-        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_ENABLE, p))
+        self.send_acked(VhostUserMsg::new(SET_VRING_ENABLE, p))
     }
 
     pub fn set_status(&self, status: u8) -> std::io::Result<()> {
         send_msg(&self.stream, &VhostUserMsg::new(SET_STATUS, vec![status]))
+    }
+
+    /// True when the back-end negotiated `VHOST_USER_PROTOCOL_F_REPLY_ACK`.
+    pub fn reply_ack(&self) -> bool {
+        self.protocol_features & PROTOCOL_F_REPLY_ACK != 0
+    }
+
+    /// Send a request that expects an ack when `REPLY_ACK` was negotiated: sets the NEED_REPLY flag,
+    /// then reads the reply and checks its 4-byte errno payload. Without `REPLY_ACK`, sends the
+    /// request as-is (fire and forget), matching QEMU.
+    fn send_acked(&self, msg: VhostUserMsg) -> std::io::Result<()> {
+        if !self.reply_ack() {
+            return send_msg(&self.stream, &msg);
+        }
+        let mut m = msg;
+        m.flags |= NEED_REPLY_MASK;
+        send_msg(&self.stream, &m)?;
+        let reply = self.get_reply()?;
+        if !reply.is_reply() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "vhost-user: expected ack reply",
+            ));
+        }
+        if reply.payload.len() >= 4 {
+            let errno = u32::from_le_bytes([reply.payload[0], reply.payload[1], reply.payload[2], reply.payload[3]]);
+            if errno != 0 {
+                return Err(std::io::Error::from_raw_os_error(errno as i32));
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask the back-end for the current `last_avail_idx` of queue `index`.
+    pub fn get_vring_base(&self, index: u32) -> std::io::Result<u32> {
+        let r = self.request(GET_VRING_BASE, index.to_le_bytes().to_vec())?;
+        let payload = r.payload;
+        // struct vhost_vring_state { u32 index; u32 num; }
+        if payload.len() >= 8 {
+            Ok(u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]))
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "vhost-user: short GET_VRING_BASE reply",
+            ))
+        }
+    }
+
+    /// Hand the back-end an error eventfd (written when the back-end hits a vring error).
+    pub fn set_vring_err(&self, index: u32, fd: RawFd) -> std::io::Result<()> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&index.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        // SAFETY: fd is a live fd owned by the caller; dup returns a new owned fd or -1.
+        let dup = unsafe { libc::dup(fd) };
+        if dup < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_ERR, p).with_fd(dup))
+    }
+
+    /// Release ownership (back-end resets device state).
+    pub fn reset_owner(&self) -> std::io::Result<()> {
+        send_msg(&self.stream, &VhostUserMsg::new(RESET_OWNER, Vec::new()))
+    }
+
+    /// Query the back-end's current device status (0 on error / unsupported).
+    pub fn get_status(&self) -> std::io::Result<u8> {
+        let r = self.request(GET_STATUS, Vec::new())?;
+        Ok(r.payload.first().copied().unwrap_or(0))
+    }
+
+    /// Fetch the device config bytes from the back-end (`PROTOCOL_F_CONFIG`).
+    pub fn get_config(&self, size: usize) -> std::io::Result<Vec<u8>> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&(size as u32).to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&(size as u32).to_le_bytes());
+        let r = self.request(GET_CONFIG, p)?;
+        Ok(r.payload)
+    }
+
+    /// Push the device config bytes to the back-end (`PROTOCOL_F_CONFIG`).
+    pub fn set_config(&self, data: &[u8]) -> std::io::Result<()> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes());
+        p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        p.extend_from_slice(data);
+        self.send_acked(VhostUserMsg::new(SET_CONFIG, p))
     }
 }
 
@@ -418,6 +527,84 @@ mod tests {
         assert!(r.is_reply());
     }
 
+
+    #[test]
+    fn reply_ack_success_and_error() {
+        let (client_s, server_s) = pair();
+        let h = std::thread::spawn(move || {
+            // First acked SET_VRING_ENABLE: reply 0.
+            let m = recv_msg(&server_s).unwrap();
+            assert_eq!(m.request, SET_VRING_ENABLE);
+            assert_ne!(m.flags & NEED_REPLY_MASK, 0, "NEED_REPLY set");
+            let mut r = VhostUserMsg::new(SET_VRING_ENABLE, 0u32.to_le_bytes().to_vec());
+            r.flags |= REPLY_MASK;
+            send_msg(&server_s, &r).unwrap();
+            // Second acked SET_VRING_ENABLE: reply EINVAL (22).
+            let m = recv_msg(&server_s).unwrap();
+            assert_eq!(m.request, SET_VRING_ENABLE);
+            let mut r = VhostUserMsg::new(SET_VRING_ENABLE, 22u32.to_le_bytes().to_vec());
+            r.flags |= REPLY_MASK;
+            send_msg(&server_s, &r).unwrap();
+        });
+        let mut c = VhostUserClient::from_stream(client_s);
+        c.protocol_features = PROTOCOL_F_REPLY_ACK;
+        c.set_vring_enable(0, true).unwrap();
+        let err = c.set_vring_enable(0, false).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(22));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn vring_base_err_reset_owner_and_status_roundtrip() {
+        let (client_s, server_s) = pair();
+        let h = std::thread::spawn(move || {
+            // GET_VRING_BASE(1) -> { index: 1, num: 37 }
+            let m = recv_msg(&server_s).unwrap();
+            assert_eq!(m.request, GET_VRING_BASE);
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u32.to_le_bytes());
+            p.extend_from_slice(&37u32.to_le_bytes());
+            send_msg(&server_s, &VhostUserMsg::new(GET_VRING_BASE, p)).unwrap();
+            // SET_VRING_ERR carries one fd
+            let m = recv_msg(&server_s).unwrap();
+            assert_eq!(m.request, SET_VRING_ERR);
+            assert_eq!(m.fds.len(), 1);
+            for fd in m.fds {
+                // SAFETY: received fd is owned by us.
+                unsafe { libc::close(fd) };
+            }
+            // RESET_OWNER
+            let m = recv_msg(&server_s).unwrap();
+            assert_eq!(m.request, RESET_OWNER);
+            // GET_STATUS -> 0x0f
+            let m = recv_msg(&server_s).unwrap();
+            assert_eq!(m.request, GET_STATUS);
+            send_msg(&server_s, &VhostUserMsg::new(GET_STATUS, vec![0x0f])).unwrap();
+            // GET_CONFIG -> 8 bytes
+            let m = recv_msg(&server_s).unwrap();
+            assert_eq!(m.request, GET_CONFIG);
+            send_msg(&server_s, &VhostUserMsg::new(GET_CONFIG, vec![1, 2, 3, 4, 5, 6, 7, 8])).unwrap();
+            // SET_CONFIG
+            let m = recv_msg(&server_s).unwrap();
+            assert_eq!(m.request, SET_CONFIG);
+            assert!(m.payload.ends_with(&[0xaa, 0xbb]));
+        });
+        let c = VhostUserClient::from_stream(client_s);
+        assert_eq!(c.get_vring_base(1).unwrap(), 37);
+        // eventfd for SET_VRING_ERR
+        // SAFETY: eventfd returns a new fd or -1.
+        let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(efd >= 0);
+        c.set_vring_err(1, efd).unwrap();
+        // SAFETY: efd is ours.
+        unsafe { libc::close(efd) };
+        c.reset_owner().unwrap();
+        assert_eq!(c.get_status().unwrap(), 0x0f);
+        assert_eq!(c.get_config(8).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        c.set_config(&[0xaa, 0xbb]).unwrap();
+        h.join().unwrap();
+    }
+
     #[test]
     fn handshake_and_vring_setup() {
         let (client_s, server_s) = pair();
@@ -447,10 +634,17 @@ mod tests {
             let m = recv_msg(&server_s).unwrap();
             assert_eq!(m.request, GET_QUEUE_NUM);
             send_msg(&server_s, &VhostUserMsg::u64_value(GET_QUEUE_NUM, 2)).unwrap();
-            // remaining setup messages
+            // remaining setup messages: ack any request that asked for a reply
             loop {
                 match recv_msg(&server_s) {
-                    Ok(m) => got.push(m),
+                    Ok(m) => {
+                        if m.flags & NEED_REPLY_MASK != 0 {
+                            let mut r = VhostUserMsg::new(m.request, 0u32.to_le_bytes().to_vec());
+                            r.flags |= REPLY_MASK;
+                            let _ = send_msg(&server_s, &r);
+                        }
+                        got.push(m);
+                    }
                     Err(_) => break,
                 }
             }

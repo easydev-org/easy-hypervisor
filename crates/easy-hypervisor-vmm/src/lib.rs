@@ -156,6 +156,7 @@ pub mod virtio_mmio;
 pub mod virtio_dev;
 pub mod virtio_pci_common; // unified virtio-mmio device trait + registry
 pub mod virtio_core;
+pub mod guest_mem;
 pub mod vhost_user;
 pub mod virtio_vhost_user;
 pub mod virtio_extra;
@@ -384,6 +385,8 @@ pub struct MicroVm {
     pub(crate) _kvm: Kvm,
     pub(crate) vm: std::sync::Arc<kvm_ioctls::VmFd>,
     pub(crate) memory: Arc<GuestMemoryMmap>,
+    /// Per-VM guest memory map (GPA -> HVA + backing fds) for vhost-user back-ends.
+    pub(crate) memory_map: Arc<crate::guest_mem::VmMemoryMap>,
     /// Backing store for the OVMF firmware region (slot 1), kept alive for the VM's lifetime.
     pub(crate) _fw_memory: Option<Arc<GuestMemoryMmap>>,
     /// Path of the OVMF variable-store (VARS) file, so the CFI pflash contents can be flushed back on
@@ -788,8 +791,19 @@ pub(crate) fn allocate_guest_memory(
     config: &MachineConfig,
     mem_size: u64,
 ) -> Result<Arc<GuestMemoryMmap>, VmmError> {
+    Ok(allocate_guest_memory_with_map(config, mem_size)?.0)
+}
+
+/// Like [`allocate_guest_memory`], also returning the per-VM [`crate::guest_mem::VmMemoryMap`]
+/// (GPA -> HVA + backing fd) that vhost-user front-ends need.
+pub(crate) fn allocate_guest_memory_with_map(
+    config: &MachineConfig,
+    mem_size: u64,
+) -> Result<(Arc<GuestMemoryMmap>, Arc<crate::guest_mem::VmMemoryMap>), VmmError> {
     use easy_hypervisor_config::MemoryBackend;
     let len = mem_size as usize;
+    let mut backing_fd: Option<std::os::unix::io::RawFd> = None;
+    let mut backing_len = mem_size;
     let mem: GuestMemoryMmap = match config.memory.backend {
         MemoryBackend::Anonymous => GuestMemoryMmap::from_ranges(&[(GuestAddress(0), len)])
             .map_err(|e| VmmError::Memory(e.to_string()))?,
@@ -809,6 +823,7 @@ pub(crate) fn allocate_guest_memory(
             // SAFETY: fd is a live memfd; dup returns a new owned fd or -1.
             let keep = unsafe { libc::dup(fd as i32) };
             if keep >= 0 {
+                backing_fd = Some(keep);
                 let _ = GUEST_MEMFD.set(keep);
             }
             // SAFETY: fd is a freshly created memfd owned by this function; File takes ownership (closes on drop,
@@ -825,6 +840,7 @@ pub(crate) fn allocate_guest_memory(
             // rounded up to 2 MiB (hugepage size) so the mapping is valid.
             const HP: u64 = 2 << 20;
             let alloc = (mem_size + HP - 1) & !(HP - 1);
+            backing_len = alloc;
             let path = crate::envcfg::hugetlbfs_dir();
             let p = std::path::Path::new(&path).join(format!("ehyp-{}.mem", std::process::id()));
             let file = std::fs::OpenOptions::new()
@@ -836,6 +852,11 @@ pub(crate) fn allocate_guest_memory(
                 .map_err(|e| VmmError::Memory(format!("hugetlbfs open {p:?}: {e}")))?;
             file.set_len(alloc)
                 .map_err(|e| VmmError::Memory(format!("hugetlbfs ftruncate: {e}")))?;
+            // SAFETY: file is a live hugetlbfs File; dup returns a new owned fd or -1.
+            let keep = { use std::os::unix::io::AsRawFd; unsafe { libc::dup(file.as_raw_fd()) } };
+            if keep >= 0 {
+                backing_fd = Some(keep);
+            }
             let fo = vm_memory::FileOffset::new(file, 0);
             let m = GuestMemoryMmap::from_ranges_with_files(&[(GuestAddress(0), alloc as usize, Some(fo))])
                 .map_err(|e| VmmError::Memory(format!("hugetlbfs map: {e}")))?;
@@ -858,7 +879,16 @@ pub(crate) fn allocate_guest_memory(
             }
         }
     }
-    Ok(Arc::new(mem))
+    let mem = Arc::new(mem);
+    let map = Arc::new(crate::guest_mem::VmMemoryMap::from_single(
+        &mem,
+        0,
+        backing_len,
+        backing_fd,
+    )?);
+    // Hand the map to construction-time lookups (vhost-user front-ends built during machine setup).
+    let _ = crate::guest_mem::set_current(map.clone());
+    Ok((mem, map))
 }
 
 pub(crate) fn apply_memory_policy(host_base: usize, len: u64) {

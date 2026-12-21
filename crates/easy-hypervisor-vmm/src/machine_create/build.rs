@@ -53,6 +53,9 @@ pub(crate) struct VdevBundle {
     pub(crate) blk: Option<VirtioBlkMmio>,
     #[cfg(feature = "dev-virtio-net")]
     pub(crate) net: Option<VirtioNetMmio>,
+    /// virtio-net front-end backed by a vhost-user process (when `[network] backend = "vhost-user"`).
+    #[cfg(feature = "dev-virtio-net")]
+    pub(crate) net_vhost_user: Option<Box<dyn crate::virtio_dev::MmioVirtio>>,
     #[cfg(feature = "dev-virtio-gpu")]
     pub(crate) gpu_dev: Option<VirtioGpuMmio>,
     #[cfg(feature = "dev-virtio-input")]
@@ -242,6 +245,8 @@ pub(crate) fn build_virtio_devices(
         }
         #[cfg(feature = "dev-virtio-net")]
         let mut net: Option<VirtioNetMmio> = None;
+        #[cfg(feature = "dev-virtio-net")]
+        let mut net_vhost_user: Option<Box<dyn crate::virtio_dev::MmioVirtio>> = None;
         let net_cfg = config.network.as_ref();
         let want_net = net_cfg
             .map(|n| n.device != easy_hypervisor_config::NicDevice::None)
@@ -254,6 +259,27 @@ pub(crate) fn build_virtio_devices(
         }
         #[cfg(feature = "dev-virtio-net")]
         if let Some(ncfg) = net_cfg.filter(|_| want_net) {
+            if ncfg.backend == "vhost-user" {
+                let sock = ncfg.socket.clone().unwrap_or_default();
+                let mac = if !ncfg.mac.is_empty() {
+                    parse_mac(&ncfg.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56])
+                } else {
+                    [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+                };
+                let fe = crate::virtio_vhost_user::VhostUserNet::with_memory(
+                    &sock,
+                    mac,
+                    crate::guest_mem::current(),
+                );
+                tracing::info!(socket = %sock, "microvm: virtio-net backed by vhost-user");
+                net_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, net_gsi)));
+                mmio_devs.push(acpi::MmioDev {
+                    uid: 1,
+                    addr: VIRTIO_NET_ADDR,
+                    len: VIRTIO_MMIO_LEN,
+                    gsi: net_gsi,
+                });
+            } else {
             let mut nd = VirtioNetMmio::new_with_pairs(net_gsi, ncfg.queue_pairs);
             // MAC: from config if set, else derive deterministically from the tap name so two instances
             // never share a MAC by accident (the fixed default would collide on a shared L2 segment).
@@ -291,6 +317,7 @@ pub(crate) fn build_virtio_devices(
                 len: VIRTIO_MMIO_LEN,
                 gsi: net_gsi,
             });
+            }
         }
         // Extra `[virtio.*]` devices on the MMIO transport. Fixed slots 0..=6 are the built-in
         // devices (blk/net/gpu/input x2/balloon/hotplug); extra devices start at slot 7 (or their
@@ -340,7 +367,7 @@ pub(crate) fn build_virtio_devices(
                         if vc.backend == "vhost-user" {
                             let sock = vc.socket.clone().unwrap_or_default();
                             Box::new(crate::virtio_core::VirtioMmio::new(
-                                crate::virtio_vhost_user::VhostUserVsock::new(&sock, vc.cid as u64),
+                                crate::virtio_vhost_user::VhostUserVsock::with_memory(&sock, vc.cid as u64, crate::guest_mem::current()),
                                 gsi,
                             ))
                         } else {
@@ -498,6 +525,8 @@ pub(crate) fn build_virtio_devices(
         }
         tracing::info!(mmio = mmio_devs.len(), uids = ?mmio_devs.iter().map(|d| d.uid).collect::<Vec<_>>(), "create: mmio devices");
     Ok(VdevBundle {
+        #[cfg(feature = "dev-virtio-net")]
+        net_vhost_user,
         #[cfg(feature = "dev-virtio-blk")]
         blk,
         #[cfg(feature = "dev-virtio-net")]

@@ -38,7 +38,7 @@ impl MicroVm {
                 "pc: clamping RAM below the PCI hole (contiguous low map)");
             mem_size = LOW_RAM_MAX;
         }
-        let mem = crate::allocate_guest_memory(config, mem_size)?;
+        let (mem, memory_map) = crate::allocate_guest_memory_with_map(config, mem_size)?;
         if let Ok(host) = mem.get_host_address(GuestAddress(0)) {
             crate::set_guest_ram_region(host as u64, mem_size);
         }
@@ -494,7 +494,7 @@ impl MicroVm {
                     if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
                         let sock = nc.socket.clone().unwrap_or_default();
                         let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-                        let fe = crate::virtio_vhost_user::VhostUserNet::new(&sock, mac);
+                        let fe = crate::virtio_vhost_user::VhostUserNet::with_memory(&sock, mac, Some(memory_map.clone()));
                         let p = layout.plan.require("virtio-net")?;
                         br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
                         tracing::info!(socket = %sock, "pc: virtio-net backed by vhost-user");
@@ -1089,6 +1089,7 @@ impl MicroVm {
             _kvm: kvm,
             vm: vm_arc.clone(),
             memory: mem,
+            memory_map,
             _fw_memory: Some(fw_mem),
             fw_vars_path: if !fw.is_bios() && !fw.vars.starts_with("/usr/share/") {
                 Some(fw.vars.clone())
@@ -1198,7 +1199,7 @@ impl MicroVm {
         const PC_RAM_MAX: u64 = 0xC000_0000;
         let mut mem_size: u64 = (config.memory_mib as u64) << 20;
         if mem_size > PC_RAM_MAX { mem_size = PC_RAM_MAX; }
-        let mem = crate::allocate_guest_memory(config, mem_size)?;
+        let (mem, memory_map) = crate::allocate_guest_memory_with_map(config, mem_size)?;
         if let Ok(host) = mem.get_host_address(GuestAddress(0)) {
             crate::set_guest_ram_region(host as u64, mem_size);
         }
@@ -1372,7 +1373,7 @@ impl MicroVm {
                     if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
                         let sock = nc.socket.clone().unwrap_or_default();
                         let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-                        let fe = crate::virtio_vhost_user::VhostUserNet::new(&sock, mac);
+                        let fe = crate::virtio_vhost_user::VhostUserNet::with_memory(&sock, mac, Some(memory_map.clone()));
                         let p = layout.plan.require("virtio-net")?;
                         br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
                         tracing::info!(socket = %sock, "pc: virtio-net backed by vhost-user");
@@ -1585,6 +1586,7 @@ impl MicroVm {
             _kvm: kvm,
             vm: vm_arc.clone(),
             memory: mem,
+            memory_map,
             _fw_memory: None,
             fw_vars_path: None,
             ecam_base: PC_ECAM_ADDR,

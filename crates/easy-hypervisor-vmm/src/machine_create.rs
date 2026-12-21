@@ -18,7 +18,7 @@ impl MicroVm {
         // MEMORY IS CONFIG-DRIVEN. (Previously this was a hard-coded 512 MiB constant that ignored
         // config.memory_mib - a real bug. The guest must see exactly the RAM the config asks for.)
         let mem_size: u64 = (config.memory_mib as u64) << 20;
-        let mem = crate::allocate_guest_memory(config, mem_size)?;
+        let (mem, memory_map) = crate::allocate_guest_memory_with_map(config, mem_size)?;
         if let Ok(host) = mem.get_host_address(GuestAddress(0)) {
             crate::set_guest_ram_region(host as u64, mem_size);
         }
@@ -104,7 +104,7 @@ impl MicroVm {
 
         // = VIRTIO-MMIO DEVICES + TPM (one named step; see build_virtio_devices) =============
         #[allow(unused_variables)]
-        let VdevBundle { #[cfg(feature = "dev-virtio-blk")] blk, #[cfg(feature = "dev-virtio-net")] net, #[cfg(feature = "dev-virtio-gpu")] gpu_dev, #[cfg(feature = "dev-virtio-input")] input_kbd, #[cfg(feature = "dev-virtio-input")] input_tab, #[cfg(feature = "dev-virtio-balloon")] balloon, #[cfg(feature = "dev-tpm")] tpm, mmio_devs, extra_mmio, pci_bridge } =
+        let VdevBundle { #[cfg(feature = "dev-virtio-blk")] blk, #[cfg(feature = "dev-virtio-net")] net, #[cfg(feature = "dev-virtio-net")] net_vhost_user, #[cfg(feature = "dev-virtio-gpu")] gpu_dev, #[cfg(feature = "dev-virtio-input")] input_kbd, #[cfg(feature = "dev-virtio-input")] input_tab, #[cfg(feature = "dev-virtio-balloon")] balloon, #[cfg(feature = "dev-tpm")] tpm, mmio_devs, extra_mmio, pci_bridge } =
             build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, { let ctl_wake = ctl.clone(); move || ctl_wake.wake_bsp() }, { use std::os::unix::io::AsRawFd; vm.as_raw_fd() })?;
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if config.acpi.tables {
@@ -359,6 +359,7 @@ impl MicroVm {
             _kvm: kvm,
             vm: vm_arc.clone(),
             memory: mem,
+            memory_map,
             _fw_memory: None,
             fw_vars_path: None,
             split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
@@ -402,6 +403,8 @@ impl MicroVm {
                     if let Some(b) = blk { v.push((VIRTIO_MMIO_ADDR, Box::new(b))); }
                     #[cfg(feature = "dev-virtio-net")]
                     if let Some(n) = net { v.push((VIRTIO_NET_ADDR, Box::new(n))); }
+                    #[cfg(feature = "dev-virtio-net")]
+                    if let Some(n) = net_vhost_user { v.push((VIRTIO_NET_ADDR, n)); }
                     #[cfg(feature = "dev-virtio-gpu")]
                     if let Some(g) = gpu_dev { v.push((VIRTIO_GPU_ADDR, Box::new(g))); }
                     #[cfg(feature = "dev-virtio-input")]

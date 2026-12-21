@@ -300,7 +300,7 @@ pub(crate) fn build_pci_extra_iommu(
             if vc.backend == "vhost-user" {
                 let sock = vc.socket.clone().unwrap_or_default();
                 return Ok(Box::new(crate::virtio_core::VirtioPci::new(
-                    crate::virtio_vhost_user::VhostUserVsock::new(&sock, vc.cid as u64),
+                    crate::virtio_vhost_user::VhostUserVsock::with_memory(&sock, vc.cid as u64, crate::guest_mem::current()),
                     gsi,
                 )));
             }

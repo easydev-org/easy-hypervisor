@@ -58,6 +58,9 @@ fn new_eventfd() -> std::io::Result<RawFd> {
 /// Common vhost-user front-end state (one back-end connection shared by the device's queues).
 pub struct VhostUserFront {
     socket: String,
+    /// Per-VM guest memory map (GPA -> HVA + backing fds). None falls back to the process-wide
+    /// shim for legacy callers/tests; production devices always get the VM's map.
+    memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
     client: Option<VhostUserClient>,
     /// Per-queue call eventfds (index = queue index). Created once at device construction so the
     /// run-loop reactor can watch them and the guest's completions wake a HLT-parked vCPU.
@@ -67,6 +70,8 @@ pub struct VhostUserFront {
     /// signals the back-end directly without a vmexit; the front-end's `notify` also writes the
     /// kick fd as a fallback when the ioeventfd is not (yet) registered.
     kicks: Vec<Option<CallFd>>,
+    /// Per-queue error eventfds handed to the back-end via SET_VRING_ERR.
+    errs: Vec<Option<CallFd>>,
     /// Pending completion queue bitmask, set by the run-loop reactor after it drains a call
     /// eventfd (so the eventfd is not read twice and the completion is not lost).
     pending: Arc<AtomicU64>,
@@ -82,18 +87,36 @@ pub struct VhostUserFront {
 
 impl VhostUserFront {
     pub fn new(socket: &str, nq: usize, features: u64) -> Self {
+        Self::with_memory(socket, nq, features, None)
+    }
+
+    /// Construct with an explicit per-VM memory map (preferred; avoids the global shim).
+    pub fn with_memory(
+        socket: &str,
+        nq: usize,
+        features: u64,
+        memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
+    ) -> Self {
         let mk = || new_eventfd().ok().map(|fd| CallFd { fd });
         VhostUserFront {
             socket: socket.to_string(),
+            memory,
             client: None,
             calls: (0..nq).map(|_| mk()).collect(),
             kicks: (0..nq).map(|_| mk()).collect(),
+            errs: (0..nq).map(|_| mk()).collect(),
             pending: Arc::new(AtomicU64::new(0)),
             last_q: AtomicUsize::new(0),
             features,
             qcfg: vec![(0, 0, 0, 0); nq],
             programmed: vec![false; nq],
         }
+    }
+
+    /// The memory map to use: this front-end's per-VM map, or the construction-time current map
+    /// (tests / legacy callers).
+    fn memory_map(&self) -> Option<Arc<crate::guest_mem::VmMemoryMap>> {
+        self.memory.clone().or_else(crate::guest_mem::current)
     }
 
     /// Signal the back-end's kick eventfd for queue `q` (fallback path when the KVM ioeventfd is
@@ -149,28 +172,28 @@ impl VhostUserFront {
         if missing != 0 {
             tracing::warn!(missing = format!("{missing:#x}"), "vhost-user: back-end lacks guest features");
         }
-        // SET_MEM_TABLE must carry a real memfd: a backend cannot map anonymous guest RAM.
-        let Some(memfd) = crate::guest_memfd_dup() else {
+        // SET_MEM_TABLE must carry real backing fds: a backend cannot map anonymous guest RAM.
+        let Some(map) = self.memory_map() else {
+            tracing::error!(socket = %self.socket, "vhost-user: no guest memory map registered");
+            return false;
+        };
+        if !map.all_regions_have_fd() {
             tracing::error!(
                 socket = %self.socket,
-                "vhost-user: guest RAM has no memfd (set [memory] backend = \"memfd\" or \"hugetlbfs\")"
+                "vhost-user: guest RAM has no backing fd (set [memory] backend = \"memfd\" or \"hugetlbfs\")"
             );
             return false;
-        };
-        let Some((host, len)) = crate::guest_ram_region() else {
-            tracing::error!(socket = %self.socket, "vhost-user: guest RAM region is not registered");
-            // SAFETY: memfd is an owned dup we no longer need.
-            unsafe { libc::close(memfd) };
-            return false;
-        };
-        let region = MemRegion {
-            guest_phys_addr: 0,
-            memory_size: len,
-            userspace_addr: host,
-            fd: Some(memfd),
-        };
-        if let Err(e) = c.set_mem_table(&[region]) {
+        }
+        let regions = map.vhost_mem_regions();
+        if let Err(e) = c.set_mem_table(&regions) {
             tracing::warn!(err = %e, "vhost-user: SET_MEM_TABLE failed");
+            // Close the dup'd fds on failure (send_msg closes them on success).
+            for r in &regions {
+                if let Some(fd) = r.fd {
+                    // SAFETY: fd is an owned dup from vhost_mem_regions.
+                    unsafe { libc::close(fd) };
+                }
+            }
             return false;
         }
         tracing::info!(socket = %self.socket, queues = self.calls.len(), "vhost-user back-end connected");
@@ -202,28 +225,22 @@ impl VhostUserFront {
             return false;
         };
         // vhost-user SET_VRING_ADDR takes USER addresses (host virtual), while the device's Ring
-        // holds guest-physical addresses. Translate each ring pointer through the guest RAM region.
-        let Some((ram_host, ram_len)) = crate::guest_ram_region() else {
-            tracing::warn!(q, "vhost-user: guest RAM region is not registered");
+        // holds guest-physical addresses. Translate each ring pointer through the VM memory map.
+        let Some(map) = self.memory_map() else {
+            tracing::warn!(q, "vhost-user: no guest memory map registered");
             return false;
-        };
-        let to_hva = |gpa: u64, size: u64| -> Option<u64> {
-            if gpa < ram_len && size <= ram_len - gpa {
-                Some(ram_host.wrapping_add(gpa))
-            } else {
-                None
-            }
         };
         let qn = num.max(2) as u64;
         let (Some(desc_hva), Some(avail_hva), Some(used_hva)) = (
-            to_hva(desc, qn * 16),
-            to_hva(avail, 4 + 2 * qn),
-            to_hva(used, 4 + 8 * qn),
+            map.gpa_to_hva(desc, qn * 16),
+            map.gpa_to_hva(avail, 4 + 2 * qn),
+            map.gpa_to_hva(used, 4 + 8 * qn),
         ) else {
             tracing::warn!(q, desc, avail, used, num, "vhost-user: ring outside guest RAM");
             return false;
         };
-        let r = c
+        let err_fd = self.errs.get(q).and_then(|e| e.as_ref()).map(|e| e.fd);
+        let mut r = c
             .set_vring_num(q as u32, num.max(2))
             .and_then(|_| {
                 c.set_vring_addr(&VringAddr {
@@ -236,8 +253,11 @@ impl VhostUserFront {
             })
             .and_then(|_| c.set_vring_base(q as u32, 0))
             .and_then(|_| c.set_vring_kick(q as u32, kick_fd))
-            .and_then(|_| c.set_vring_call(q as u32, call_fd))
-            .and_then(|_| c.set_vring_enable(q as u32, true));
+            .and_then(|_| c.set_vring_call(q as u32, call_fd));
+        if let Some(efd) = err_fd {
+            r = r.and_then(|_| c.set_vring_err(q as u32, efd));
+        }
+        r = r.and_then(|_| c.set_vring_enable(q as u32, true));
         if let Err(e) = r {
             tracing::warn!(q, err = %e, "vhost-user: vring setup failed");
             return false;
@@ -245,6 +265,31 @@ impl VhostUserFront {
         self.programmed[q] = true;
         tracing::info!(q, "vhost-user queue enabled");
         true
+    }
+
+    /// Notify the back-end of the driver's device status (`DRIVER_OK` etc.). Connects lazily if
+    /// needed; a status of 0 resets the back-end (RESET_OWNER + SET_STATUS(0)) and drops the
+    /// connection so the next driver bind starts a fresh session.
+    pub fn on_device_status(&mut self, status: u8) {
+        if status == 0 {
+            if let Some(c) = self.client.as_ref() {
+                let _ = c.set_vring_enable(0, false);
+                let _ = c.reset_owner();
+                let _ = c.set_status(0);
+            }
+            self.client = None;
+            self.programmed.iter_mut().for_each(|p| *p = false);
+            self.pending.store(0, Ordering::Relaxed);
+            return;
+        }
+        if status & 0x04 != 0 {
+            // DRIVER_OK: make sure the back-end knows the negotiated features/status.
+            if self.ensure_backend() {
+                if let Some(c) = self.client.as_ref() {
+                    let _ = c.set_status(status);
+                }
+            }
+        }
     }
 
     /// Program queue `q` from the device's ring state (called when the driver sets QUEUE_READY,
@@ -322,12 +367,21 @@ pub struct VhostUserNet {
 
 impl VhostUserNet {
     pub fn new(socket: &str, mac: [u8; 6]) -> Self {
+        Self::with_memory(socket, mac, None)
+    }
+
+    /// Construct bound to a specific VM's memory map (the production path).
+    pub fn with_memory(
+        socket: &str,
+        mac: [u8; 6],
+        memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
+    ) -> Self {
         // Features offered to the guest: MAC | STATUS | VERSION_1 (the back-end must agree; the
         // front-end only advertises the conservative common set).
         let feats = (1u64 << 5) | (1u64 << 16) | (1u64 << VIRTIO_F_VERSION_1) | VHOST_USER_F_PROTOCOL_FEATURES;
         VhostUserNet {
             queues: (0..2).map(|_| Ring::new()).collect(),
-            front: VhostUserFront::new(socket, 2, feats),
+            front: VhostUserFront::with_memory(socket, 2, feats, memory),
             mac,
         }
     }
@@ -396,6 +450,9 @@ impl VirtioDevice for VhostUserNet {
         self.front.programmed.iter_mut().for_each(|p| *p = false);
         self.front.pending.store(0, Ordering::Relaxed);
     }
+    fn on_device_status(&mut self, status: u8) {
+        self.front.on_device_status(status);
+    }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         if let Some(q) = self.front.poll_call() {
             self.front.last_q.store(q, Ordering::Relaxed);
@@ -445,10 +502,19 @@ pub struct VhostUserVsock {
 
 impl VhostUserVsock {
     pub fn new(socket: &str, cid: u64) -> Self {
+        Self::with_memory(socket, cid, None)
+    }
+
+    /// Construct bound to a specific VM's memory map (the production path).
+    pub fn with_memory(
+        socket: &str,
+        cid: u64,
+        memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
+    ) -> Self {
         let feats = (1u64 << VIRTIO_F_VERSION_1) | VHOST_USER_F_PROTOCOL_FEATURES;
         VhostUserVsock {
             queues: (0..3).map(|_| Ring::new()).collect(),
-            front: VhostUserFront::new(socket, 3, feats),
+            front: VhostUserFront::with_memory(socket, 3, feats, memory),
             cid,
         }
     }
@@ -506,6 +572,9 @@ impl VirtioDevice for VhostUserVsock {
         self.front.programmed.iter_mut().for_each(|p| *p = false);
         self.front.pending.store(0, Ordering::Relaxed);
     }
+    fn on_device_status(&mut self, status: u8) {
+        self.front.on_device_status(status);
+    }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         if let Some(q) = self.front.poll_call() {
             self.front.last_q.store(q, Ordering::Relaxed);
@@ -559,17 +628,9 @@ mod tests {
         use std::sync::Once;
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
+            let map = crate::guest_mem::memfd_map_for_test(0x7f00_0000_0000, 0x1000_0000);
             crate::set_guest_ram_region(0x7f00_0000_0000, 0x1000_0000);
-            // SAFETY: memfd_create returns a new fd or -1.
-            let fd = unsafe {
-                libc::syscall(
-                    libc::SYS_memfd_create,
-                    b"ehyp-vhu-test\0".as_ptr() as *const libc::c_char,
-                    0u32,
-                )
-            };
-            assert!(fd >= 0, "memfd_create failed");
-            crate::set_guest_memfd(fd as RawFd);
+            let _ = crate::guest_mem::set_current(map);
         });
     }
 

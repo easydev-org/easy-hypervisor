@@ -100,6 +100,9 @@ pub trait VirtioDevice: Send {
     fn restore_state(&mut self, _b: &[u8]) -> bool {
         false
     }
+    /// Driver changed `device_status` (common config 0x14). Devices with an external data plane
+    /// (vhost-user) notify their back-end here (SET_STATUS on DRIVER_OK, RESET_OWNER on 0).
+    fn on_device_status(&mut self, _status: u8) {}
 }
 
 /// Blanket `DevInfo` for any [`VirtioDevice`] so `virtio_mmio::read` can serve it directly.
@@ -159,6 +162,9 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
         let outcome = virtio_mmio::write(&mut self.tp, self.inner.queues_mut(), nq, off, data);
         if off == virtio_mmio::QUEUE_READY && !data.is_empty() && data[0] != 0 {
             self.inner.queue_ready(qsel);
+        }
+        if off == virtio_mmio::STATUS && !data.is_empty() {
+            self.inner.on_device_status(data[0]);
         }
         match outcome {
             WriteOutcome::Notify(q) => {
@@ -379,6 +385,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
             CommonWrite::SetDeviceStatus(v) => {
                 self.device_status = v;
                 if v == 0 {
+                    self.inner.on_device_status(0);
                     for q in self.inner.queues_mut() {
                         *q = Ring::new();
                     }
@@ -386,6 +393,8 @@ impl<D: VirtioDevice> VirtioPci<D> {
                     self.irq_pending = false;
                     self.deassert = false;
                     self.intx_asserted = false;
+                } else {
+                    self.inner.on_device_status(v);
                 }
             }
             CommonWrite::SetQueueSelect(v) => {
