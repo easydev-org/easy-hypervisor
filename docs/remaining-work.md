@@ -9,7 +9,8 @@
 > 已完成的新增项：slirp UDP/DNS/ICMP + 端口转发（`7dd3928`、`8a17c46`）、xHCI CA/Stop（`5958bce`）、
 > vhost-user MQ（`95a6b78`）、通用 vhost-user-device（`e2afc7f`）、vhost-user fuzz（`a4d0d2c`）、
 > balloon stats + fs xattr（`49a85d5`）、gpu 多 scanout（`f03561f`）、GPA_ADDRESSES（`d8b245e`）、
-> DEVICE_STATE（`18c6344`）、in-process virtio-blk MQ（`543934f`）；EVENT_IDX 已回退（`4e9a966`）。
+> DEVICE_STATE（`18c6344`）、in-process virtio-blk MQ（`543934f`）、vhost-user-scsi（`75e34c3`）、
+> EVENT_IDX（`1335925`，设备 avail_event + 传输层 used_event）。
 >
 > 最近一轮已完成（供对照，不再列入剩余）：
 > - SMP 修复（ACPI 绝对指针 blob，`38fbcc9`）
@@ -103,7 +104,7 @@
 | 子项 | 现状 | 要做什么 | 工作量 |
 |---|---|---|---|
 | **6a virtio-blk 多队列** | **已完成**：vhost-user 路径 `VhostUserBlk::with_memory_queues` + `[storage] queues`（`95a6b78`）；in-process PCI `VirtioPciBlk::new_mq` + `make_virtio_blk_mq`（`543934f`，q35/i440fx modern-only 路径）。剩余：microvm 的 `VirtioBlkMmio`（mmio 传输）仍是单队列 | 可选：microvm mmio blk 多队列 | 小（可选） |
-| **6b packed ring / EVENT_IDX** | **EVENT_IDX 已回退**（`4e9a966`）：`edec15e` 在 virtio-net 内部按 `used_event` 抑制中断，但 `VirtioPciNet` 的 MSI-X/INTx 由传输层按 `tx_used`/`rx_used` 触发，导致 Linux TX timeout（smoke 17/23）。要正确支持需把 `used_event` 判断放在传输层的 `raise_queue_msix`/INTx 路径，并处理 RX 队列 used_event 在 avail 环末尾的布局；packed ring 未做 | 可选：在传输层正确实现 EVENT_IDX；packed ring 按需 | 回退（待正确实现） |
+| **6b packed ring / EVENT_IDX** | **EVENT_IDX 已完成**（`1335925`）：virtio-net 提供 bit29；设备写 `avail_event`（`used+4+8*qsize`，之前缺失导致 Linux 首次 notify 后不再 kick → TX timeout），传输层 `raise_queue_msix_ev` 按 `used_event` 抑制中断；pod Linux FileOS 实测 agent ok、0 TX timeout。packed ring 未做 | 可选：packed ring（需重写 ring walker） | 已完成（EVENT_IDX）；packed 按需 |
 | **6c virtio-gpu 3D / 多 scanout** | **多 scanout 已做**（`MAX_SCANOUTS=4` + `GET_DISPLAY_INFO` 各 rect，`f03561f`）；仍仅 2D，feature 仅 `EDID`，无 `VIRGL`/blob/UUID | 3D 需先评估 virglrenderer 集成或改为 vhost-user-gpu（见 P2-2）；blob/UUID 按需 | 大（3D） |
 | **6d virtio-fs 多队列/xattr / balloon stats** | **已完成**（`49a85d5`）：fs `FUSE_SETXATTR/GETXATTR/LISTXATTR/REMOVEXATTR`；balloon 第 3 队列 stats + `STATS_VQ` feature；可选 `FREE_PAGE_HINT` 未做 | 可选：`FREE_PAGE_HINT`/`REPORTING` | 小（可选） |
 
