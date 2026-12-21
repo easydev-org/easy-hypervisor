@@ -428,6 +428,7 @@ impl MicroVm {
                 vhost_ioeventfds: Vec::new(),
                 vhost_ioevent_done: std::collections::HashSet::new(),
                 direct_irqfds: Vec::new(),
+                direct_irq_gen_seen: Vec::new(),
                 vhost_call_fds: Vec::new(),
                 blk_irqfd: None,
                 pit_irqfd: None,

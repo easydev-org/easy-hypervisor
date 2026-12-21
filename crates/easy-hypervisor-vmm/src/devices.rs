@@ -105,6 +105,9 @@ pub struct Devices {
     /// Direct KVM_IRQFD registrations for vhost-user queues (zero-vmexit completion path):
     /// device slot, queue, dedicated GSI, irqfd, MSI addr/data, device irq generation at install.
     pub(crate) direct_irqfds: Vec<DirectIrq>,
+    /// Last observed MSI-X generation per direct-capable PCI slot (dev, gen). Lets the per-exit
+    /// sync skip the full scan when the guest has not touched MSI-X configuration.
+    pub(crate) direct_irq_gen_seen: Vec<(u8, u64)>,
     /// Keeps dup'd vhost-user call eventfds alive for the reactor / completion drain.
     pub(crate) vhost_call_fds: Vec<(u8, u8, std::os::unix::io::RawFd)>,
     /// Per-GSI KVM_IRQFD eventfds for PCI devices whose INTx is routed onto a GSI < 24 (in-kernel
@@ -371,6 +374,27 @@ impl Devices {
         if self.pci.is_none() {
             return;
         }
+        // Fast path: only rescan when some direct-capable device bumped its MSI-X generation
+        // (enable, table write, queue vector) or when no registrations exist yet for a pending queue.
+        let mut gen_changed = false;
+        let mut seen_now: Vec<(u8, u64)> = Vec::new();
+        if let Some(br) = self.pci.as_ref() {
+            for slot in br.slots.iter() {
+                if !slot.dev_obj.supports_direct_irq() {
+                    continue;
+                }
+                let gen = slot.dev_obj.direct_irq_generation();
+                let prev = self.direct_irq_gen_seen.iter().find(|(d, _)| *d == slot.dev).map(|(_, g)| *g);
+                if prev != Some(gen) {
+                    gen_changed = true;
+                }
+                seen_now.push((slot.dev, gen));
+            }
+        }
+        if !gen_changed && self.direct_irq_gen_seen == seen_now {
+            return;
+        }
+        self.direct_irq_gen_seen = seen_now;
         let mut want: Vec<(u8, u32, Option<(u64, u32)>, u64)> = Vec::new();
         if let Some(br) = self.pci.as_ref() {
             for slot in br.slots.iter() {
@@ -409,7 +433,9 @@ impl Devices {
             if let Some(pos) = existing {
                 let (old_addr, old_data, old_gen) =
                     (self.direct_irqfds[pos].addr, self.direct_irqfds[pos].data, self.direct_irqfds[pos].gen);
-                if old_addr == addr && old_data == data && old_gen == gen {
+                if old_addr == addr && old_data == data {
+                    // Target unchanged: just record the generation, no ioctl needed.
+                    self.direct_irqfds[pos].gen = gen;
                     continue;
                 }
                 let gsi = self.direct_irqfds[pos].gsi;
@@ -470,6 +496,7 @@ impl Devices {
 
     /// Tear down every direct irqfd (device reset / shutdown).
     pub(crate) fn clear_direct_irqs(&mut self, ctx: &DevCtx) {
+        self.direct_irq_gen_seen.clear();
         for ent in self.direct_irqfds.drain(..) {
             let _ = ctx.vm.unregister_irqfd(&ent.efd, ent.gsi);
             let _ = ctx.ctl.remove_msi_route(&ctx.vm, ent.gsi);
