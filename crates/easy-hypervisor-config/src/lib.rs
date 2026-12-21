@@ -1105,13 +1105,18 @@ impl VirtioConfig {
             match self.vsock.backend.as_str() {
                 "in-process" => {}
                 "vhost-user" => {
-                    if cfg.memory.backend != MemoryBackend::Memfd {
+                    if !matches!(cfg.memory.backend, MemoryBackend::Memfd | MemoryBackend::Hugetlbfs) {
                         anyhow::bail!(
-                            "[virtio.vsock] backend = \"vhost-user\" needs [memory] backend = \"memfd\""
+                            "[virtio.vsock] backend = \"vhost-user\" needs [memory] backend = \"memfd\" or \"hugetlbfs\""
                         );
                     }
                     if self.vsock.socket.as_deref().unwrap_or("").is_empty() {
                         anyhow::bail!("[virtio.vsock] backend = \"vhost-user\" needs `socket`");
+                    }
+                    if self.iommu.enabled && self.iommu.devices.iter().any(|d| d == "virtio-vsock") {
+                        anyhow::bail!(
+                            "[virtio.vsock] backend = \"vhost-user\" cannot be combined with [virtio.iommu] devices = [\"virtio-vsock\"]: the vhost-user data plane bypasses virtio-iommu translation"
+                        );
                     }
                 }
                 other => anyhow::bail!(
@@ -1240,9 +1245,16 @@ impl MachineConfig {
             match n.backend.as_str() {
                 "in-process" => {}
                 "vhost-user" => {
-                    if self.memory.backend != MemoryBackend::Memfd {
+                    if !matches!(self.memory.backend, MemoryBackend::Memfd | MemoryBackend::Hugetlbfs) {
                         anyhow::bail!(
-                            "[network] backend = \"vhost-user\" needs [memory] backend = \"memfd\" (SET_MEM_TABLE passes memfd fds)"
+                            "[network] backend = \"vhost-user\" needs [memory] backend = \"memfd\" or \"hugetlbfs\" (SET_MEM_TABLE passes backing fds)"
+                        );
+                    }
+                    if self.virtio.iommu.enabled
+                        && self.virtio.iommu.devices.iter().any(|d| d == "virtio-net")
+                    {
+                        anyhow::bail!(
+                            "[network] backend = \"vhost-user\" cannot be combined with [virtio.iommu] devices = [\"virtio-net\"]: the vhost-user data plane bypasses virtio-iommu translation"
                         );
                     }
                     let sock = n.socket.as_deref().unwrap_or("");
