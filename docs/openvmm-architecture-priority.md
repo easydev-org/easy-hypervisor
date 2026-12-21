@@ -86,7 +86,8 @@
 > **状态（部分完成）**：已实现 `[sandbox] strict = true`（`sandbox.rs`）：`no_new_privs` + Landlock
 > 文件系统边界（只读系统路径/KVM 节点，只写 work_dir/serial_log/磁盘/vars/显式配置目录）+ seccomp
 > denylist，在 `run` 单线程启动阶段应用，strict 失败即中止。pod 实测（ABI 4）：Linux 2 vCPU 正常到
-> login，`/etc/passwd` 读取被内核 EACCES 拒绝，work_dir 可写。**未做**：mount/net/user namespace
+> login，`/etc/passwd` 读取被内核 EACCES 拒绝，work_dir 可写。已接入 smoke（`EHYP_SANDBOX=1` /
+> workflow `sandbox` 输入）用于全 OS 回归。**未做**：mount/net/user namespace
 > 隔离（pod 无 CAP_SYS_ADMIN，`unshare -m/-n` 返回 EPERM）；需要时由宿主用 `unshare` 包装。
 
 **为什么**：OpenVMM 的 `sandbox` 明确分四步：控制进程 `prepare` → PAL 建 namespace → worker 侧 `apply`（mount ns + tmpfs + bind mounts、user/ipc/net ns、Landlock、cap drop、no_new_privs、seccomp）→ 可选 `tighten`。ehyp 当前只有 `--seccomp` 的 opt-in denylist（`seccomp.rs`），一个 VM 的 bug 或恶意设备路径可以读宿主任意文件、甚至共享宿主网络栈。
