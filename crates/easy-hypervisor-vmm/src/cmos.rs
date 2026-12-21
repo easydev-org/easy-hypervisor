@@ -29,6 +29,10 @@ pub struct Cmos {
     /// Latched register C interrupt flags. A real chip holds these until register C is read, and
     /// reading C clears them - that is the whole point of the register for a driver.
     irq_flags: u8,
+    /// Guest-programmable RTC offset (seconds). qemu's MC146818 lets the guest set the time by
+    /// writing the time registers; we keep the host clock as the base and add this signed offset
+    /// (updated whenever the guest writes the time block, as qemu does in rtc_set_time).
+    rtc_offset_secs: i64,
 }
 
 impl Cmos {
@@ -83,6 +87,7 @@ impl Cmos {
             frozen_secs: None,
             periodic_acc_ns: 0,
             irq_flags: 0,
+            rtc_offset_secs: 0,
         }
     }
 
@@ -267,14 +272,15 @@ impl Cmos {
         // Optional frozen clock (EASY_HYPERVISOR_RTC_FREEZE): every register read returns the SAME instant, so a
         // driver that reads the time block twice and retries until two reads match cannot see a
         // second-boundary mismatch. Diagnostic for the Windows HAL RTC retry loop.
-        let secs = if crate::envcfg::flag("EASY_HYPERVISOR_RTC_FREEZE") {
-            1_700_000_000 // fixed instant (2023-11-14)
+        let host = if crate::envcfg::flag("EASY_HYPERVISOR_RTC_FREEZE") {
+            1_700_000_000i64 // fixed instant (2023-11-14)
         } else {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
+                .map(|d| d.as_secs() as i64)
                 .unwrap_or(0)
         };
+        let secs = host.saturating_add(self.rtc_offset_secs).max(0) as u64;
         civil_from_unix(secs)
     }
 
@@ -308,8 +314,25 @@ impl Cmos {
         ) {
             return;
         }
-        // RTC time registers are synthesized on read; ignore writes to them.
+        // RTC time registers: the guest sets the time by writing the block (normally with B.SET
+        // held, then cleared). qemu's rtc_set_time stores the new time; we keep the host clock as
+        // base and record the delta so the guest-visible time is exactly what it programmed.
         if matches!(i, 0x00 | 0x02 | 0x04 | 0x06 | 0x07 | 0x08 | 0x09 | 0x32) {
+            let bcd_in = self.regs[0x0B] & 0x04 == 0;
+            let val = if bcd_in { bcd_to_bin(v) } else { v };
+            match i {
+                0x00 => self.regs[0x00] = v,
+                0x02 => self.regs[0x02] = v,
+                0x04 => self.regs[0x04] = v,
+                0x06 => self.regs[0x06] = v,
+                0x07 => self.regs[0x07] = v,
+                0x08 => self.regs[0x08] = v,
+                0x09 => self.regs[0x09] = v,
+                0x32 => self.regs[0x32] = v,
+                _ => {}
+            }
+            let _ = val;
+            self.recompute_rtc_offset();
             return;
         }
         // Register D bit7 (Vrt) is read-only battery status; never let a write clear it.
@@ -372,6 +395,55 @@ impl crate::bus::BusDevice for Cmos {
     }
 }
 
+/// Convert a 2-digit BCD byte to binary.
+fn bcd_to_bin(v: u8) -> u8 {
+    (v & 0x0F) + ((v >> 4) * 10)
+}
+
+impl Cmos {
+    /// After a guest write to the time registers, recompute the signed offset from the host clock so
+    /// rtc_now() returns the time the guest programmed (qemu rtc_set_time semantics).
+    fn recompute_rtc_offset(&mut self) {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let bcd_in = self.regs[0x0B] & 0x04 == 0;
+        let dec = |x: u8| if bcd_in { bcd_to_bin(x) } else { x };
+        let sec = dec(self.regs[0x00]) as i64;
+        let min = dec(self.regs[0x02]) as i64;
+        let hour = dec(self.regs[0x04]) as i64;
+        let day = dec(self.regs[0x07]) as i64;
+        let mon = dec(self.regs[0x08]) as i64;
+        let year = dec(self.regs[0x09]) as i64 + dec(self.regs[0x32]) as i64 * 100;
+        let host = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let (hy, hm, hd, _, _, _, _) = civil_from_unix(host.max(0) as u64);
+        let _ = hy;
+        let _ = hm;
+        let _ = hd;
+        if !(1..=12).contains(&mon) || !(1..=31).contains(&day) || year < 1970 {
+            return;
+        }
+        let target = civil_to_unix(year as u32, mon as u8, day as u8, hour as u8, min as u8, sec as u8);
+        self.rtc_offset_secs = target - host;
+    }
+}
+
+/// Days from 1970-01-01 to the given civil date (Howard Hinnant's days_from_civil).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_to_unix(y: u32, m: u8, d: u8, hh: u8, mm: u8, ss: u8) -> i64 {
+    let days = days_from_civil(y as i64, m as i64, d as i64);
+    days * 86400 + hh as i64 * 3600 + mm as i64 * 60 + ss as i64
+}
+
 /// Convert a value to 2-digit BCD.
 fn bcd(v: u32) -> u8 {
     let d = (v % 100) as u8;
@@ -415,6 +487,7 @@ impl Cmos {
         }
         w.u64(self.periodic_acc_ns);
         w.u8(self.irq_flags);
+        w.u64(self.rtc_offset_secs as u64);
         w.finished()
     }
     pub(crate) fn restore_state(&mut self, b: &[u8]) -> bool {

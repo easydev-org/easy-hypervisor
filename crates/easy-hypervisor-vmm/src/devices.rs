@@ -870,6 +870,23 @@ impl Devices {
         fired
     }
 
+    /// Advance the HPET comparators and deliver any FSB (MSI) interrupts. Returns true if an
+    /// interrupt was delivered. Called from the run loop and the host timer thread so an idle guest
+    /// waiting on an HPET comparator is woken.
+    pub fn advance_hpet(&mut self, ctx: &DevCtx) -> bool {
+        if !self.hpet_enabled {
+            return false;
+        }
+        self.hpet.advance();
+        let pend = self.hpet.take_pending_fsb();
+        let mut fired = false;
+        for (addr, data) in pend {
+            let _ = signal_msi_raw(&ctx.vm, addr, data as u32);
+            fired = true;
+        }
+        fired
+    }
+
     /// Reset the device model to power-on state after a guest-requested system reset (0xCF9), so
     /// the post-reboot boot starts clean like qemu's machine reset (stale virtio queue indices and
     /// pending interrupts otherwise make the second boot hang).
@@ -934,6 +951,7 @@ impl Devices {
         // model is the only source of IRQ0.
         self.advance_pit(ctx);
         self.advance_rtc(ctx);
+        self.advance_hpet(ctx);
         // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off).
         #[cfg(feature = "dev-tpm")]
         if let Some(t) = self.tpm.as_mut() {

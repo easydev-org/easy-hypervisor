@@ -277,12 +277,14 @@ impl VmContext {
     /// Ask the running VM to stop cleanly (sets shutdown and wakes the BSP).
     pub fn request_stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.wake_paused();
         self.kick_bsp();
     }
 
     /// Stop the current guest without stopping the daemon.
     pub fn request_vm_stop(&self) {
         self.vm_stop.store(true, Ordering::SeqCst);
+        self.wake_paused();
         self.kick_bsp();
     }
 

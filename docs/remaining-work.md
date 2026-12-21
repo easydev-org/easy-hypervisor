@@ -7,10 +7,10 @@
 > **最新基线（2026-12-21）**：全量 smoke `50782124656` 23/23 成功（artifact `17429955686` 来自
 > `9ca4448`，含 0 warning 清理）；`ci` 对 `9ca4448` 通过。单元测试 359 lib + 10 fuzz 全过。
 >
-> **microvm 恢复后定时器调查（已知限制）**：恢复后 vCPU 状态正确（`tsc`/`IA32_TSC_DEADLINE`/`mp=0`/
-> `tsc_khz` 均正常，deadline 在未来），但 microvm 里依赖 `sleep` 的 guest 不恢复（忙循环 tick 正常；
-> q35 整机热重启正常）。推测 KVM 在 microvm 的 irqchip/PIT 配置下未把恢复的 TSC-deadline 装入
-> hrtimer，或 guest 的 kvmclock 时间跳变导致 `sleep` 挂起。CI 热重启回归用忙循环 tick 覆盖。
+> **microvm 恢复后定时器（已解决）**：快照新增 `KVM_GET_CLOCK`/`KVM_SET_CLOCK` + `KVM_SET_TSC_KHZ`，
+> 恢复后 microvm 的 `sleep` tick 正常继续（`ddf36ac`）；`scripts/ci-hot-restart.sh` 已改回标准 `sleep 1`。
+> 另已完成 hack 清理：Phase 1 定时器统一（`9076655`）、Phase 2 电平中断去重发（`a804cf8`）、
+> Phase 4 异步 poll / HPET 比较器中断 / RTC 可写时间 / XHCI 实验代码删除。
 > 另：带 `[sandbox] strict = true`（serve 进程内路径真实启用 Landlock+seccomp）的全量 smoke
 > `50754648099` 也 **23/23 成功**（artifact 来自 `dfa65f4`）；`kvm-boot` 常规步骤已加入
 > microvm `[sandbox] strict` 启动测试（`ab3c551` 通过：普通与 strict 各 SMOKE PASS）。
@@ -36,7 +36,7 @@
 |---|---|---|---|
 | R1 | **全量 smoke 回归（23/23）** | 自 SMP（`38fbcc9`）以来只跑了单测和针对性 pod 实测，**未触发全量 smoke**。涉及改动面大：ACPI 绝对指针 blob、快照 v3、`allocate_guest_memory_with_map`（memfd/hugetlbfs 路径）、直接 irqfd 路由表、virtio-blk/fs/net 配置校验。 | 触发 `smoke.yml`（`POST /repos/easydev-org/easy-hypervisor-vm/actions/workflows/smoke.yml/dispatches`，body `{"ref":"main"}`），确认 23/23 全过；至少单独确认 `linux`、`microvm-linux`、`solaris`、`illumos`、`freebsd`、`openbsd`、`netbsd`、`dragonfly`、`reactos`、`hurd`、`bliss`。 |
 | R2 | **Bliss / Hurd / ReactOS 专项回归** | 约定必须完成回归的三个 OS；快照/中断/设备校验改动都可能影响。 | 三个 manifest 各自 smoke 通过；Bliss 桌面/Android 启动、Hurd runlevel、ReactOS 到桌面无新 watchdog/超时。 |
-| R3 | **清理/核实 `timer_tick_us` 与 1ms 兜底踢** | `machine_run.rs` 的 reactor 注释仍写“1 ms 兜底踢”，实际 `bafd` 分支已是 `tokio::select!` event-driven；但非 split 模式下 `timer_tick_us > 0` 仍会起 `ehyp-timer-kick` 线程周期踢 BSP（ReactOS 依赖它做时钟校准，不能盲删）。 | 明确哪些 OS 依赖周期 kick；把注释与实现对齐，或改成按需（如仅 ReactOS/非 split 时开启）并用 smoke 验证。 |
+| R3 | **清理 `timer_tick_us` 与 1ms 兜底踢** | **已完成**（`9076655`）：删除 kernel-irqchip 下的用户态 PIT 注入、1ms GSI0 线程、VMM 写 BDA 0x46C、`timer_tick_us` 周期踢；RTC IRQ8 独立为宿主 RTC 定时线程。配置字段保留为兼容忽略。ReactOS/Hurd/Bliss/Linux/microvm 实测通过。 | 已完成 |
 
 ---
 

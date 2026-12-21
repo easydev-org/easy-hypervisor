@@ -967,7 +967,12 @@ impl MicroVm {
                     }
                     let wait_ns = {
                         let d = devs_rtc.lock().unwrap_or_else(|e| e.into_inner());
-                        d.cmos.next_periodic_ns()
+                        let rtc = d.cmos.next_periodic_ns();
+                        let hpet = if d.hpet_enabled { d.hpet.next_event_ns() } else { None };
+                        match (rtc, hpet) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        }
                     };
                     match wait_ns {
                         Some(ns) => {
@@ -975,7 +980,9 @@ impl MicroVm {
                             std::thread::sleep(dur);
                             let fired = {
                                 let mut d = devs_rtc.lock().unwrap_or_else(|e| e.into_inner());
-                                d.advance_rtc(&ctx_rtc)
+                                let rtc = d.advance_rtc(&ctx_rtc);
+                                let hpet = d.advance_hpet(&ctx_rtc);
+                                rtc || hpet
                             };
                             if fired {
                                 ctl_rtc.wake_bsp();

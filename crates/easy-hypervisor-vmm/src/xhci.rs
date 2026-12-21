@@ -189,10 +189,6 @@ struct Slot {
     /// and abandons the device (measured: macOS Stop-Endpoints EP0 ~3.4 s after Configure and then
     /// Disable-Slots, ep_in cleared, EP_IN deliver 0).
     ep0_pending_setup: u64,
-    /// Which request of the fabricated enumeration sequence to seed next (0-based). Used only by the
-    /// Set-TR-Dequeue seeding fallback, to walk GET_DESCRIPTOR(8) -> (18) -> config(34) ->
-    /// SET_CONFIGURATION -> GET_DESCRIPTOR(report) like a real host would.
-    enum_step: u8,
     ep0_stopped: bool,
     ep_in: Option<Endpoint>,
 }
@@ -314,7 +310,6 @@ impl Xhci {
                 ep0_dcs: true,
                 ep0_ring_base: 0,
                 ep0_pending_setup: 0,
-                enum_step: 0,
                 ep0_stopped: false,
                 ep_in: None,
             });
@@ -1524,77 +1519,10 @@ impl Xhci {
                 let dci = ((trb[3] >> 16) & 0x1f) as u8;
                 if slot > 0 && slot < self.slots.len() {
                     if dci == 1 {
-                        // MEASURED: right after a SUCCESSFUL Configure Endpoint macOS waits ~3.4 s, then
-                        // Stop-Endpoints EP0 and issues Set TR Dequeue to an address that reads all-zero
-                        // (0x5e527800 = its previous ring base 0x5e5276c0 + 0x140). That address is where
-                        // macOS expects its NEXT ring, but nothing was ever written there, so EP0 has no
-                        // valid TRB and macOS gives up (Disable Slot, ep_in cleared, EP_IN deliver 0).
-                        // Give it a well-formed empty ring: a single LINK TRB pointing at itself with the
-                        // requested cycle state, so the ring is legal and empty instead of invalid.
-                        // OFF by default (EASY_HYPERVISOR_XHCI_SEED_ENUM=1 to enable). MEASURED against
-                        // qemu's trace: when the guest's EP0 ring is genuinely ready, macOS itself posts
-                        // the post-Configure control transfer (qemu shows 'ep_kick slotid 1, epid 1' ->
-                        // 'xfer_start' -> 'xfer_success len 74' immediately after the Configure completion,
-                        // then 'ep_kick slotid 1, epid 3'). Our fabricated 3-TRB ring instead CAUSED those
-                        // GET_DESCRIPTOR(report) requests, so 'macOS consumed our seeded ring' was an
-                        // artefact of the hack, not evidence about macOS. Keep it available for
-                        // experiments but never on by default.
-                        if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_SEED_ENUM")
-                            && Self::read_trb(mem, addr).map(|t| t == [0u32; 4]).unwrap_or(false)
-                        {
-                            // EXPERIMENT (task-directed): instead of a single self-linked LINK TRB,
-                            // lay down a COMPLETE 3-TRB control transfer ring at the address macOS asked
-                            // for: SETUP (GET_DESCRIPTOR device, 8 bytes) + DATA IN 8 bytes + STATUS OUT.
-                            // If macOS consumes this (EP0 completion event, and then the post-Configure
-                            // GET_DESCRIPTOR(report) that precedes its first DCI-3 kick) we know the ring
-                            // handoff is what it was waiting for.
-                            let cyc = if dcs { 1u32 } else { 0 };
-                            // Walk the standard enumeration sequence one request at a time. macOS consumes
-                            // exactly one request per seeded ring (measured), so supply the next one each
-                            // time it comes back with a fresh Set-TR-Dequeue.
-                            let step = self.slots[slot].enum_step;
-                            let (bm, req, wval, wlen) = match step {
-                                0 => (0x80u8, 6u8, 0x0100u16, 8u16),   // GET_DESCRIPTOR device, 8
-                                1 => (0x80, 6, 0x0100, 18),             // GET_DESCRIPTOR device, full
-                                2 => (0x80, 6, 0x0200, 34),             // GET_DESCRIPTOR config, full
-                                3 => (0x80, 6, 0x0300, 4),              // GET_DESCRIPTOR string(0) langid
-                                4 => (0x80, 6, 0x2200, 74),             // GET_DESCRIPTOR report (74B)
-                                _ => (0x00, 9, 0x0001, 0),              // SET_CONFIGURATION(1)
-                            };
-                            self.slots[slot].enum_step = step.saturating_add(1).min(6);
-                            let _ = (bm, req, wval, wlen);
-                            // A DMA buffer for the 8-byte descriptor reply: 64 bytes past the ring.
-                            let buf = addr + 0x40;
-                            // SETUP TRB: bmRequestType=0x80, bRequest=6, wValue=0x0100, wIndex=0, wLength=8.
-                            // DW0 = bmReq | (bRequest<<8) | (wValue<<16); DW1 = wIndex | (wLength<<16).
-                            let setup = [
-                                (bm as u32) | ((req as u32) << 8) | ((wval as u32) << 16),
-                                (wlen as u32) << 16,
-                                8u32,                                   // SETUP always carries 8 bytes
-                                (TRB_SETUP << 10) | (1 << 6)
-                                    | ((((bm & 0x80) as u32) >> 6) << 2) | cyc,
-                            ];
-                            let data = [
-                                buf as u32,
-                                (buf >> 32) as u32,
-                                (wlen.max(1)) as u32,                   // transfer length
-                                (TRB_DATA << 10) | (1 << 5)
-                                    | (((((bm & 0x80) >> 7) as u32)) << 1) | cyc,
-                            ];
-                            let status = [
-                                0u32,
-                                0u32,
-                                0u32,
-                                (TRB_STATUS << 10) | (1 << 5) | cyc,    // IOC | cycle
-                            ];
-                            let _ = mem.write_bytes(addr, &trb_bytes(&setup));
-                            let _ = mem.write_bytes(addr + 16, &trb_bytes(&data));
-                            let _ = mem.write_bytes(addr + 32, &trb_bytes(&status));
-                            self.slots[slot].ep0_ring_base = addr;
-                            tracing::info!(slot, addr = format!("{:#x}", addr), dcs, buf = format!("{:#x}", buf),
-                                step, bm = format!("{:#x}", bm), req, wval = format!("{:#x}", wval), wlen,
-                                "xhci: seeded a full 3-TRB control ring at Set-TR-Dequeue target");
-                        }
+                        // qemu xhci_set_ep_dequeue only updates the controller's ring state (no
+                        // fabricated ring contents). The earlier EASY_HYPERVISOR_XHCI_SEED_ENUM
+                        // experiment that wrote synthetic TRBs here was removed: it produced
+                        // artefacts (macOS consumed the seeded ring), not qemu behavior.
                         // qemu xhci_set_ep_dequeue updates ONLY the controller's ring state
                         // (xhci_ring_init + xhci_set_ep_state(EP_STOPPED)); it does not push a dequeue
                         // into the output endpoint context. MEASURED BUG: ehyp called write_ep0_dequeue()

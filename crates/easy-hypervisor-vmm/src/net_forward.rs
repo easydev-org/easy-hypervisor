@@ -123,6 +123,13 @@ impl HostStream {
             HostStream::Unix(s) => s.set_nonblocking(true),
         }
     }
+    /// Put the stream into blocking mode (the dedicated reader thread blocks in read()).
+    fn set_blocking(&self) -> std::io::Result<()> {
+        match self {
+            HostStream::Tcp(s) => s.set_nonblocking(false),
+            HostStream::Unix(s) => s.set_nonblocking(false),
+        }
+    }
 
 }
 
@@ -440,6 +447,9 @@ impl TcpForwarder {
                     };
                     let tg = to_guest.clone();
                     let eof_w = eof.clone();
+                    // Blocking read in the reader thread (no WouldBlock + 2ms sleep polling): the
+                    // thread sleeps in the kernel until the host replies and then wakes the vCPU.
+                    let _ = rs.set_blocking();
                     std::thread::spawn(move || {
                         let mut buf = [0u8; 8192];
                         loop {
@@ -452,9 +462,6 @@ impl TcpForwarder {
                                     // guest itself transmits again (measured: the reverse-agent reply
                                     // stalled ~27 s and the host 15 s read timeout killed the session).
                                     crate::notify_wake();
-                                }
-                                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                    std::thread::sleep(Duration::from_millis(2));
                                 }
                                 Err(_) => break,
                             }

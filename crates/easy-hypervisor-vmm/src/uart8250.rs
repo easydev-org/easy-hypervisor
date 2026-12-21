@@ -57,6 +57,9 @@ pub struct MutexFile {
     sink: SharedSink,
     /// Pending bytes not yet written to `sink`. Shared with the background flusher thread.
     buf: Arc<Mutex<Vec<u8>>>,
+    /// Signals the flusher that bytes are waiting (or the writer was dropped). Replaces the old
+    /// 50 ms sleep-poll: the flusher waits on this condvar and drains immediately on notify.
+    wake: Arc<(Mutex<bool>, std::sync::Condvar)>,
     /// Lifetime token: the flusher thread holds a `Weak` to it and exits when this is dropped (i.e.
     /// when the UART/VM is torn down), so `serve --multi`/restarts do not accumulate flusher threads.
     _alive: Arc<()>,
@@ -66,21 +69,38 @@ impl MutexFile {
     pub fn new(sink: SharedSink) -> Self {
         let buf = Arc::new(Mutex::new(Vec::<u8>::with_capacity(8192)));
         let alive = Arc::new(());
+        let wake = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         {
             let sink_bg = sink.clone();
             let buf_bg = buf.clone();
             let weak = Arc::downgrade(&alive);
+            let wake_bg = wake.clone();
             // Best-effort: if the thread cannot be spawned the sink still works (drains on newline/4KiB).
             let _ = std::thread::Builder::new()
                 .name("serial-flush".into())
                 .spawn(move || {
                     while weak.upgrade().is_some() {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        let (lock, cv) = &*wake_bg;
+                        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if !*pending {
+                            // Wait up to 50 ms so a dropped writer is noticed even if no notify lands.
+                            let (g, _) = cv.wait_timeout(pending, std::time::Duration::from_millis(50))
+                                .unwrap_or_else(|e| e.into_inner());
+                            pending = g;
+                        }
+                        *pending = false;
+                        drop(pending);
                         drain_serial(&buf_bg, &sink_bg);
                     }
                 });
         }
-        MutexFile { sink, buf, _alive: alive }
+        MutexFile { sink, buf, wake, _alive: alive }
+    }
+    /// Wake the flusher so a trailing (newline-less) line is written promptly.
+    fn notify_flusher(&self) {
+        let (lock, cv) = &*self.wake;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_one();
     }
 }
 
@@ -115,6 +135,9 @@ impl Write for MutexFile {
             // buffer so a newline-less flood cannot grow it without bound.
             let trigger = force || buf.contains(&b'\n') || b.len() >= 4096;
             if !trigger {
+                // Trailing partial line: hand it to the flusher (condvar notify, no sleep-poll).
+                drop(b);
+                self.notify_flusher();
                 return Ok(buf.len());
             }
         }

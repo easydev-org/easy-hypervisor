@@ -103,6 +103,16 @@ pub struct Slirp {
     icmp_inbox: Arc<Mutex<Vec<(Vec<u8>, Option<SocketAddr>)>>>,
 }
 
+
+/// Wait until `fd` is readable (or a short timeout elapses). Used by the nonblocking reader
+/// threads instead of a fixed sleep-poll loop: the thread sleeps in poll(2) and wakes on data.
+fn wait_readable(fd: std::os::unix::io::RawFd, timeout_ms: i32) -> bool {
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: pfd is a valid pollfd for the duration of the call.
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+}
+
 impl Slirp {
     pub fn new(mac: [u8; 6]) -> Self {
         let dns_server = default_dns_server();
@@ -127,7 +137,9 @@ impl Slirp {
                 .name("slirp-icmp-rx".into())
                 .spawn(move || {
                     let mut buf = [0u8; 2048];
+                    use std::os::unix::io::AsRawFd;
                     loop {
+                        if !wait_readable(rs.as_raw_fd(), 200) { continue; }
                         match rs.recv_from(&mut buf) {
                             Ok((n, from)) => {
                                 ib.lock()
@@ -135,9 +147,7 @@ impl Slirp {
                                     .push((buf[..n].to_vec(), Some(from)));
                                 crate::notify_wake();
                             }
-                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(5));
-                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                             Err(_) => break,
                         }
                     }
@@ -271,7 +281,9 @@ impl Slirp {
                             .name("slirp-udp-rx".into())
                             .spawn(move || {
                                 let mut buf = [0u8; 65535];
+                                use std::os::unix::io::AsRawFd;
                                 loop {
+                                    if !wait_readable(rs.as_raw_fd(), 200) { continue; }
                                     match rs.recv_from(&mut buf) {
                                         Ok((n, _from)) => {
                                             ib.lock()
@@ -279,9 +291,7 @@ impl Slirp {
                                                 .push(buf[..n].to_vec());
                                             crate::notify_wake();
                                         }
-                                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                            std::thread::sleep(Duration::from_millis(5));
-                                        }
+                                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                                         Err(_) => break,
                                     }
                                 }

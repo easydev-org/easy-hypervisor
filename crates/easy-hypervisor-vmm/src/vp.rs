@@ -47,8 +47,8 @@ where
         let ex = match vcpu.run() {
             Ok(ex) => ex,
             Err(HvError::NotReady) => {
-                // vCPU not runnable yet (AP before INIT/SIPI): back off briefly and retry.
-                std::thread::sleep(std::time::Duration::from_micros(200));
+                // KVM returns -EAGAIN for an UNINITIALIZED vCPU only after kvm_vcpu_block() has
+                // already waited for INIT/SIPI; qemu retries immediately without an artificial sleep.
                 continue;
             }
             Err(HvError::Interrupted) => {
@@ -113,7 +113,6 @@ where
         let ex = match vcpu.run() {
             Ok(ex) => ex,
             Err(HvError::NotReady) => {
-                std::thread::sleep(std::time::Duration::from_micros(200));
                 continue;
             }
             Err(HvError::Interrupted) => {
@@ -192,7 +191,6 @@ where
         let ex = match vcpu.run() {
             Ok(ex) => ex,
             Err(HvError::NotReady) => {
-                tokio::time::sleep(std::time::Duration::from_micros(200)).await;
                 continue;
             }
             Err(HvError::Interrupted) => {
@@ -276,7 +274,6 @@ where
         let ex = match vcpu.run_owned() {
             Ok(ex) => ex,
             Err(HvError::NotReady) => {
-                tokio::time::sleep(std::time::Duration::from_micros(200)).await;
                 continue;
             }
             Err(HvError::Interrupted) => {
@@ -367,7 +364,6 @@ where
         let ex = match vcpu.run_owned() {
             Ok(ex) => ex,
             Err(HvError::NotReady) => {
-                std::thread::sleep(std::time::Duration::from_micros(200));
                 continue;
             }
             Err(HvError::Interrupted) => {

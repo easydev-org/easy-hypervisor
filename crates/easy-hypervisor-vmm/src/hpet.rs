@@ -7,8 +7,10 @@
 //! programs HPET (or probes it and finds nothing) can stall in its timer/HAL init. This model reports
 //! the standard capabilities, a free-running main counter derived from the host monotonic clock, and
 //! three comparators (enough for the "3 timers, 64-bit, 1 comparator each" qemu default: GCAP says
-//! NUM_TIM_CAP=2). Interrupt delivery is intentionally not wired (guests here use the LAPIC timer / PIT
-//! for ticks); the counter alone satisfies clocksource selection and HAL probing.
+//! NUM_TIM_CAP=2). Each comparator delivers its interrupt through the FSB (MSI) route the guest
+//! programs (qemu's default HPET wiring, hw/timer/hpet.c hpet_timer_fire), latching GEN_INT_STS
+//! and asserting the timer's FSB interrupt. Guests that use HPET as a clockevent (Linux/Windows)
+//! therefore get real comparator interrupts, not just a readable counter.
 
 pub const HPET_BASE: u64 = 0xFED0_0000;
 pub const HPET_SIZE: u64 = 0x400;
@@ -32,6 +34,14 @@ pub struct Hpet {
     timers: [[u32; 8]; 3], // 8 dwords per timer: cfg/complo/comphi/fsb (0x20 bytes)
     /// Host instant at construction, for the counter.
     start: std::time::Instant,
+    /// Guest-written main counter value and the host instant it was written (qemu allows the guest
+    /// to set the main counter; counter = main_base + elapsed ticks since main_base_at).
+    main_base: u64,
+    main_base_at: std::time::Instant,
+    /// Pending FSB (MSI) interrupts queued by a comparator match: (address, data).
+    pending_fsb: Vec<(u64, u32)>,
+    /// Periodic/one-shot state already fired per timer (one-shot fires once per compare write).
+    fired: [bool; 3],
 }
 
 impl Default for Hpet {
@@ -47,6 +57,10 @@ impl Hpet {
             gen_int_sts: 0,
             timers: [[0u32; 8]; 3],
             start: std::time::Instant::now(),
+            main_base: 0,
+            main_base_at: std::time::Instant::now(),
+            pending_fsb: Vec::new(),
+            fired: [false; 3],
         }
     }
 
@@ -72,9 +86,88 @@ impl Hpet {
     }
 
     fn main_counter(&self) -> u64 {
-        // Elapsed ns / 10 ns per tick (100 MHz, qemu's HPET_CLK_PERIOD).
-        let ns = self.start.elapsed().as_nanos() as u64;
-        ns / 10
+        // qemu HPET_CLK_PERIOD is 10 ns (100 MHz). Counter starts at the guest-written base
+        // (default 0) and advances with host monotonic time.
+        let ns = self.main_base_at.elapsed().as_nanos() as u64;
+        self.main_base.wrapping_add(ns / 10)
+    }
+
+    /// True when the HPET main counter is enabled (GEN_CONF.ENABLE_CNF, bit 0).
+    fn counter_enabled(&self) -> bool {
+        self.gen_conf & 1 != 0
+    }
+
+    /// Check enabled comparators against the main counter and queue FSB interrupts on match.
+    /// Mirrors qemu hw/timer/hpet.c: a match latches GEN_INT_STS[t] and, when the timer's FSB
+    /// enable (cfg bit 14) is set and the interrupt is enabled (cfg bit 2), signals the FSB route.
+    pub fn advance(&mut self) {
+        if !self.counter_enabled() {
+            return;
+        }
+        let now = self.main_counter();
+        for t in 0..3 {
+            let cfg = self.timers[t][0];
+            let enabled = cfg & 1 != 0; // TN_INT_ENB_CNF (bit 2) is in cfg; bit 1 is TN_TYPE_CNF
+            let int_en = cfg & 4 != 0;
+            let periodic = cfg & 8 != 0;
+            let fsb_en = cfg & (1 << 14) != 0;
+            let _ = enabled;
+            if !int_en {
+                continue;
+            }
+            let cmp = (self.timers[t][1] as u64) | ((self.timers[t][2] as u64) << 32);
+            let cmp = cmp & 0xffff_ffff_ffff_ffff;
+            if self.fired[t] && !periodic {
+                continue;
+            }
+            let matched = if periodic {
+                // Period is the 64-bit comparator value (qemu uses it as the reload period).
+                cmp != 0 && now >= cmp && !self.fired[t]
+            } else {
+                now >= cmp && !self.fired[t]
+            };
+            if matched {
+                self.fired[t] = true;
+                self.gen_int_sts |= 1 << t;
+                if fsb_en {
+                    let addr = (self.timers[t][4] as u64) | ((self.timers[t][5] as u64) << 32);
+                    let data = self.timers[t][6];
+                    if addr != 0 {
+                        self.pending_fsb.push((addr, data));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drain queued FSB (MSI) interrupts produced by comparator matches.
+    pub fn take_pending_fsb(&mut self) -> Vec<(u64, u32)> {
+        std::mem::take(&mut self.pending_fsb)
+    }
+
+    /// Bitmask of timer interrupts currently pending (GEN_INT_STS).
+    pub fn pending_status(&self) -> u64 {
+        self.gen_int_sts
+    }
+
+    /// Nanoseconds until the next enabled comparator match, or None when no timer is armed.
+    pub fn next_event_ns(&self) -> Option<u64> {
+        if !self.counter_enabled() {
+            return None;
+        }
+        let now = self.main_counter();
+        let mut best: Option<u64> = None;
+        for t in 0..3 {
+            let cfg = self.timers[t][0];
+            if cfg & 4 == 0 || self.fired[t] {
+                continue;
+            }
+            let cmp = (self.timers[t][1] as u64) | ((self.timers[t][2] as u64) << 32);
+            let delta = cmp.saturating_sub(now);
+            let ns = delta.saturating_mul(10);
+            best = Some(best.map_or(ns, |b| b.min(ns)));
+        }
+        best
     }
 
     pub fn read(&self, off: u64, data: &mut [u8]) {
@@ -124,14 +217,34 @@ impl Hpet {
             }
         }
         match base {
-            REG_GEN_CONF => self.gen_conf = word & 0x3, // ENABLE_CNF (bit0), LEG_RT_CNF (bit1)
-            REG_GEN_INT_STS => self.gen_int_sts = word, // write-1-to-clear; harmless to store
+            REG_GEN_CONF => {
+                // ENABLE_CNF (bit0), LEG_RT_CNF (bit1). On enable, the counter resumes from its
+                // current value (qemu: enabling starts the main counter from 0 or the written base).
+                let was = self.counter_enabled();
+                self.gen_conf = word & 0x3;
+                if !was && self.counter_enabled() {
+                    self.main_base_at = std::time::Instant::now();
+                }
+            }
+            REG_GEN_INT_STS => {
+                // Write-1-to-clear the timer interrupt status bits.
+                self.gen_int_sts &= !word;
+            }
+            REG_MAIN_COUNTER => {
+                // Guest-written main counter value (qemu hpet_ram_write).
+                self.main_base = word;
+                self.main_base_at = std::time::Instant::now();
+            }
             o if (0x100..0x100 + 3 * 0x20).contains(&o) => {
                 let t = ((o - 0x100) / 0x20) as usize;
                 let w = ((o - 0x100) % 0x20) / 4;
                 self.timers[t][w as usize] = word as u32;
                 if w < 7 {
                     self.timers[t][w as usize + 1] = (word >> 32) as u32;
+                }
+                // Programming the config or comparator (re)arms the timer.
+                if w == 0 || w == 1 {
+                    self.fired[t] = false;
                 }
             }
             _ => {}
@@ -148,6 +261,8 @@ impl Hpet {
             for v in t { w.u32(*v); }
         }
         w.u64(self.start.elapsed().as_nanos() as u64);
+        w.u64(self.main_counter());
+        for f in self.fired { w.bool(f); }
         w.finished()
     }
     pub(crate) fn restore_state(&mut self, b: &[u8]) -> bool {
@@ -164,6 +279,13 @@ impl Hpet {
         let Some(el) = r.u64() else { return false; };
         self.gen_conf = gc; self.gen_int_sts = gs; self.timers = timers;
         self.start = std::time::Instant::now() - std::time::Duration::from_nanos(el);
+        if let Some(mc) = r.u64() {
+            self.main_base = mc;
+            self.main_base_at = std::time::Instant::now();
+        }
+        for t in 0..3 {
+            if let Some(f) = r.bool() { self.fired[t] = f; }
+        }
         true
     }
 }
