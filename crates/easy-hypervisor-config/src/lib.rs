@@ -1290,7 +1290,9 @@ impl VirtioConfig {
             if self.fs.tag.is_empty() || self.fs.tag.len() > 35 {
                 anyhow::bail!("[virtio.fs] tag {:?} must be 1..=35 bytes", self.fs.tag);
             }
-            if self.fs.share.is_empty() {
+            // The in-process backend serves `share`; the vhost-user backend owns its own share
+            // (virtiofsd), so `share` is optional there.
+            if self.fs.backend != "vhost-user" && self.fs.share.is_empty() {
                 anyhow::bail!("[virtio.fs] needs `share = \"/host/dir\"`");
             }
             if self.fs.queues == 0 || self.fs.queues > 4 {
