@@ -26,22 +26,22 @@ pub const DEVICE_ID_INPUT: u32 = 18;
 const VENDOR: u32 = 0x1af4;
 
 // MMIO transport register offsets (virtio 1.2 §4.2.2).
+#[cfg(test)]
 const MAGIC: u64 = 0x000;
+#[cfg(test)]
 const VERSION: u64 = 0x004;
-const DEVICE_ID_REG: u64 = 0x008;
-const VENDOR_ID: u64 = 0x00c;
+#[cfg(test)]
 const DEVICE_FEATURES: u64 = 0x010;
+#[cfg(test)]
 const DEVICE_FEATURES_SEL: u64 = 0x014;
-const DRIVER_FEATURES: u64 = 0x020;
-const DRIVER_FEATURES_SEL: u64 = 0x024;
-const QUEUE_NUM_MAX: u64 = 0x034;
+#[cfg(test)]
 const QUEUE_NOTIFY: u64 = 0x050;
+#[cfg(test)]
 const INTERRUPT_STATUS: u64 = 0x060;
+#[cfg(test)]
 const INTERRUPT_ACK: u64 = 0x064;
+#[cfg(test)]
 const QUEUE_DESC_HIGH: u64 = 0x084;
-const QUEUE_DRIVER_HIGH: u64 = 0x094;
-const QUEUE_DEVICE_HIGH: u64 = 0x0a4;
-const CONFIG_GENERATION: u64 = 0x0fc;
 
 // virtio_input_config selectors (include/uapi/linux/virtio_input.h). NOTE: the ONLY selectors are
 // UN/ID_NAME/ID_SERIAL/ID_DEVIDS/PROP_BITS/EV_BITS/ABS_INFO. There is no KEY_BITS/REL_BITS/ABS_BITS:
@@ -60,10 +60,6 @@ const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
 const EV_ABS: u16 = 0x03;
-const EV_MSC: u16 = 0x04;
-const EV_SW: u16 = 0x05;
-const EV_LED: u16 = 0x11;
-const EV_SND: u16 = 0x12;
 const EV_REP: u16 = 0x14;
 const SYN_REPORT: u16 = 0;
 const ABS_X: u16 = 0x00;

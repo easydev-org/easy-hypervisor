@@ -27,18 +27,16 @@ use crate::virtio_mmio::{DEVICE_FEATURES, DEVICE_FEATURES_SEL, DEVICE_ID, MAGIC,
 use crate::virtio_dev::MmioVirtio;
 
 // virtio-mmio register offsets (same layout as the other devices).
-const VENDOR_ID: u64 = 0x00c;
-const DRIVER_FEATURES: u64 = 0x020;
-const DRIVER_FEATURES_SEL: u64 = 0x024;
+#[cfg(test)]
 const INTERRUPT_STATUS: u64 = 0x060;
+#[cfg(test)]
 const INTERRUPT_ACK: u64 = 0x064;
+#[cfg(test)]
 const STATUS: u64 = 0x070;
+#[cfg(test)]
 const QUEUE_DESC_HIGH: u64 = 0x084;
-const QUEUE_DRIVER_HIGH: u64 = 0x094;
-const QUEUE_DEVICE_HIGH: u64 = 0x0a4;
 const SHM_LEN_LOW: u64 = 0x0b0;
 const SHM_LEN_HIGH: u64 = 0x0b4;
-const CONFIG_GENERATION: u64 = 0x0fc;
 
 pub const MAGIC_VIRT: u32 = 0x7472_6976;
 pub const DEVICE_ID_GPU: u32 = 16;
@@ -81,6 +79,7 @@ pub const DEFAULT_H: u32 = 1080;
 
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
+#[cfg(test)]
 const VIRTQ_DESC_F_INDIRECT: u16 = 4;
 pub const QUEUE_MAX: u32 = virtio_ring::QUEUE_MAX as u32;
 

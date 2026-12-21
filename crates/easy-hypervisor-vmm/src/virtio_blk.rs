@@ -33,23 +33,26 @@ use crate::virtio_mmio::{INTERRUPT_ACK, QUEUE_NOTIFY};
 use crate::virtio_dev::MmioVirtio;
 
 // virtio-mmio register offsets
+#[cfg(test)]
 const MAGIC: u64 = 0x000;
+#[cfg(test)]
 const VERSION: u64 = 0x004;
+#[cfg(test)]
 const DEVICE_ID: u64 = 0x008;
-const VENDOR_ID: u64 = 0x00c;
+#[cfg(test)]
 const DEVICE_FEATURES: u64 = 0x010;
+#[cfg(test)]
 const DEVICE_FEATURES_SEL: u64 = 0x014;
-const DRIVER_FEATURES: u64 = 0x020;
-const DRIVER_FEATURES_SEL: u64 = 0x024;
+#[cfg(test)]
 const QUEUE_SEL: u64 = 0x030;
-const QUEUE_NUM_MAX: u64 = 0x034;
+#[cfg(test)]
 const INTERRUPT_STATUS: u64 = 0x060;
+#[cfg(test)]
 const STATUS: u64 = 0x070;
-const CONFIG_GENERATION: u64 = 0x0fc;
 
+#[cfg(test)]
 const MAGIC_VIRT: u32 = 0x7472_6976; // "virt"
 const DEVICE_ID_BLOCK: u32 = 2;
-const VENDOR: u32 = 0x4541_5359; // "EASY"
 
 // virtio-blk request types
 const VIRTIO_BLK_T_IN: u32 = 0;
@@ -94,21 +97,21 @@ const OPT_IO_SIZE: u32 = 1; // in logical blocks
 const CFG_CAPACITY: u64 = 0; // u64 (in 512-byte sectors)
 const CFG_SIZE_MAX: u64 = 8; // u32
 const CFG_SEG_MAX: u64 = 12; // u32
-const CFG_GEOMETRY: u64 = 16; // u16 cyls, u8 heads, u8 sectors
 const CFG_BLK_SIZE: u64 = 20; // u32
 const CFG_PHYSICAL_BLOCK_EXP: u64 = 24; // u8
 const CFG_ALIGNMENT_OFFSET: u64 = 25; // u8
 const CFG_MIN_IO_SIZE: u64 = 26; // u16
 const CFG_OPT_IO_SIZE: u64 = 28; // u32
 const CFG_WCE: u64 = 32; // u8 (guarded by CONFIG_WCE) - writable via set_config
-const CFG_NUM_QUEUES: u64 = 34; // u16 (guarded by MQ; we leave 0)
 const CFG_MAX_DISCARD_SECTORS: u64 = 36; // u32 (guarded by DISCARD)
 const CFG_MAX_DISCARD_SEG: u64 = 40; // u32
 const CFG_DISCARD_SECTOR_ALIGNMENT: u64 = 44; // u32
 const CFG_LEN: u64 = 48;
 
 const VIRTQ_DESC_F_WRITE: u16 = 2;
+#[cfg(test)]
 const VIRTQ_DESC_F_INDIRECT: u16 = 4; // descriptor points at a table of descriptors (test only)
+#[cfg(test)]
 const VIRTQ_DESC_F_NEXT2: u16 = 1; // VIRTQ_DESC_F_NEXT (test helper: chain within a table)
 
 const QUEUE_MAX: u32 = virtio_ring::QUEUE_MAX as u32;

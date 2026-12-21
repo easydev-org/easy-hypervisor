@@ -471,7 +471,7 @@ impl Devices {
             let Some((addr, data)) = target else { continue };
             let existing = self.direct_irqfds.iter().position(|e| e.dev == dev && e.q == q);
             if let Some(pos) = existing {
-                let (old_addr, old_data, old_gen) =
+                let (old_addr, old_data, _old_gen) =
                     (self.direct_irqfds[pos].addr, self.direct_irqfds[pos].data, self.direct_irqfds[pos].gen);
                 if old_addr == addr && old_data == data {
                     // Target unchanged: just record the generation, no ioctl needed.

@@ -9,7 +9,7 @@ pub static AP_CR3: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 impl MicroVm {
     /// Spawn the secondary vCPUs (INIT/SIPI + per-AP setup), each driving the generic loop.
-    pub(crate) fn spawn_ap_vcpus(&self, cpuid: &kvm_bindings::CpuId, host_is_intel: bool) {
+    pub(crate) fn spawn_ap_vcpus(&self, cpuid: &kvm_bindings::CpuId, _host_is_intel: bool) {
         // = AP vCPUs (SMP) — OPT-IN (EASY_HYPERVISOR_SMP=1) ===========================================
         // run() historically created/ran only vCPU 0, so >1 vCPU produced "CPU1 failed to report
         // alive state". The AP bring-up below now DOES create the AP vCPUs and gets them through
@@ -80,7 +80,7 @@ impl MicroVm {
                     // SAFETY: f is a live File; dup() takes no user pointer.
                     unsafe { libc::dup(f.as_raw_fd()) }
                 });
-                let smem_ap = self.memory.clone();
+                let _smem_ap = self.memory.clone();
                 let devs_ap = self.devices.clone();
                 let ctx_ap = self.ctx.clone();
                 let ctl_ap = self.ctl.clone();

@@ -35,7 +35,6 @@ const DOORBELL_BASE: u64 = 0x1000;
 
 const CC_EN: u32 = 1 << 0;
 const CSTS_RDY: u32 = 1 << 0;
-const CSTS_CFS: u32 = 1 << 1;
 
 const BAR0_SIZE: u64 = 0x4000;
 const MAX_Q: u32 = 64;
@@ -603,8 +602,8 @@ impl Nvme {
             pages.push((prp1, n1));
             let mut remaining = bytes as usize - n1;
             if remaining > 0 {
-                let mut prp = prp2;
-                let mut need_list = remaining > 4096;
+                let prp = prp2;
+                let need_list = remaining > 4096;
                 // If more than one additional page is needed, PRP2 is a PRP list. Walk it.
                 let mut list_idx = 0usize;
                 while remaining > 0 {

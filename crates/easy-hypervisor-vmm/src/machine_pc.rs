@@ -998,7 +998,7 @@ impl MicroVm {
         // PCI ECAM window, and its PCI probe stopped after device 0 -> no AHCI -> "could not read the
         // boot disk".
         if fw.is_bios() {
-            let fseg_rsdp_pre = acpi_flags.fseg_rsdp;
+            let _fseg_rsdp_pre = acpi_flags.fseg_rsdp;
             // Reuse the blob built above (same base as the RAM copy) - do NOT rebuild it at another
             // base: the RSDP published to SeaBIOS must point at the tables that actually exist.
             let complete = bios_complete.as_ref().expect("BIOS ACPI built above");

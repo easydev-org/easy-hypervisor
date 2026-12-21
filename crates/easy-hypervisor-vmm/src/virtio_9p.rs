@@ -673,7 +673,7 @@ impl Virtio9pCore {
             TMKDIR => {
                 let fid = c.u32()?;
                 let name = c.string()?;
-                let mode = c.u32()?;
+                let _mode = c.u32()?;
                 let _gid = c.u32()?;
                 if self.readonly {
                     return Some(Self::err(tag, EROFS));

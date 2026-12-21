@@ -337,7 +337,7 @@ pub fn install(
     let mut fp_bytes = as_bytes(&fp);
     let sum = checksum(&fp_bytes);
     fp_bytes[10] = 0u8.wrapping_sub(sum); // mpf_intel.checksum is at offset 10
-    fp.checksum = fp_bytes[10];
+    let _ = fp.checksum;
     mem.write_slice(&fp_bytes, GuestAddress(MP_FP_ADDR))
         .map_err(|e| VmmError::Memory(e.to_string()))?;
 

@@ -441,7 +441,7 @@ pub struct MicroVm {
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> crate::hv_regs::Segment {
-    let get = |v: u64, shift: u64, mask: u64| ((v & mask) >> shift) as u32;
+    let _get = |v: u64, shift: u64, mask: u64| ((v & mask) >> shift) as u32;
     let base: u64 = ((entry & 0xFF00_0000_0000_0000) >> 32)
         | ((entry & 0x0000_00FF_0000_0000) >> 16)
         | ((entry & 0x0000_0000_FFFF_0000) >> 16);

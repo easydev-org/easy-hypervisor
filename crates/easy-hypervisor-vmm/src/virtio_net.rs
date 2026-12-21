@@ -28,31 +28,27 @@ use crate::virtio_mmio::{CONFIG_SPACE, DEVICE_FEATURES, DEVICE_FEATURES_SEL, DEV
 use crate::virtio_dev::MmioVirtio;
 
 // virtio-mmio register offsets (same layout as virtio_blk).
-const VENDOR_ID: u64 = 0x00c;
-const DRIVER_FEATURES: u64 = 0x020;
-const DRIVER_FEATURES_SEL: u64 = 0x024;
+#[cfg(test)]
 const QUEUE_READY: u64 = 0x044;
 const QUEUE_NOTIFY: u64 = 0x050;
+#[cfg(test)]
 const INTERRUPT_STATUS: u64 = 0x060;
+#[cfg(test)]
 const INTERRUPT_ACK: u64 = 0x064;
+#[cfg(test)]
 const QUEUE_DESC_LOW: u64 = 0x080;
+#[cfg(test)]
 const QUEUE_DESC_HIGH: u64 = 0x084;
+#[cfg(test)]
 const QUEUE_DRIVER_LOW: u64 = 0x090;
-const QUEUE_DRIVER_HIGH: u64 = 0x094;
+#[cfg(test)]
 const QUEUE_DEVICE_LOW: u64 = 0x0a0;
-const QUEUE_DEVICE_HIGH: u64 = 0x0a4;
-const CONFIG_GENERATION: u64 = 0x0fc;
 
 const MAGIC_VIRT: u32 = 0x7472_6976; // "virt"
 const DEVICE_ID_NET: u32 = 1;
-const VENDOR: u32 = 0x4541_5359; // "EASY"
 
 // virtio-net feature bits (linux/virtio_net.h).
-const NET_F_CSUM: u32 = 0;
 const NET_F_MAC: u32 = 5;
-const NET_F_HOST_TSO4: u32 = 11;
-const NET_F_HOST_TSO6: u32 = 12;
-const NET_F_HOST_ECN: u32 = 13;
 const NET_F_STATUS: u32 = 16;
 
 // virtio-net config space (struct virtio_net_config): mac[6], status u16, max_virtqueue_pairs u16,
@@ -60,13 +56,13 @@ const NET_F_STATUS: u32 = 16;
 // supported_hash_types u32.
 const CFG_MAC: u64 = 0;
 const CFG_STATUS: u64 = 6; // u16
-const CFG_MTU: u64 = 10; // u16
 const CFG_LEN: u64 = 20;
 
 const VIRTIO_NET_S_LINK_UP: u16 = 1;
 
-const VIRTQ_DESC_F_NEXT: u16 = 1;
+#[cfg(test)]
 const VIRTQ_DESC_F_WRITE: u16 = 2;
+#[cfg(test)]
 const VIRTQ_DESC_F_INDIRECT: u16 = 4;
 
 pub(crate) const QUEUE_MAX: u32 = virtio_ring::QUEUE_MAX as u32;

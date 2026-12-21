@@ -369,7 +369,7 @@ fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
     let bsp = VcpuState::capture(vcpu)?;
     out.write_all(&(1u32).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?; // BSP
     bsp.write(&mut out)?;
-    let mut ap_count = 0u32;
+    let mut _ap_count = 0u32;
     let mut ap_fds: Vec<std::os::unix::io::RawFd> = Vec::new();
     if let Some(h) = host {
         ap_fds = h.ctl.ap_vcpu_fds.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -398,8 +398,8 @@ fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
             }
         }
     }
-    ap_count = ap_states.len() as u32;
-    out.write_all(&ap_count.to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    _ap_count = ap_states.len() as u32;
+    out.write_all(&_ap_count.to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
     for st in &ap_states {
         st.write(&mut out)?;
     }
@@ -584,7 +584,6 @@ fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
             d.lock().unwrap_or_else(|e| e.into_inner()).resume_after_snapshot();
         }
     }
-    let _ = ap_count;
     Ok(())
 }
 

@@ -734,9 +734,7 @@ impl VirtioIommuCore {
             };
             if status != STATUS_OK {
                 // A translation/domain error on a managed endpoint reports a mapping/domain fault.
-                if typ == REQ_MAP || typ == REQ_UNMAP {
-                    status = status;
-                }
+                let _ = typ;
             }
             let _ = &mut status;
             // The response is the tail status written at the END of the request buffer (offset

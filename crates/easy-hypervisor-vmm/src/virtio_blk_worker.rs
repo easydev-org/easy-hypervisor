@@ -131,7 +131,7 @@ fn worker_main(
         //     submitted SQE always gets a CQE (even on error), so this cannot hang.
         //   * nothing in flight -> poll(notify, wake) for a new guest kick / geometry change.
         if !inflight.is_empty() {
-            let w = ring.submit_and_wait(1);
+            let _w = ring.submit_and_wait(1);
         } else {
             let mut fds = [
                 libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },

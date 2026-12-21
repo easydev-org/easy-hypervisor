@@ -2585,7 +2585,7 @@ impl Xhci {
                 }
             }
         }
-        let status_addr_qemu = {
+        let _status_addr_qemu = {
             // walk the chain to find the last TRB (the STATUS stage) like qemu trbs[trb_count-1]
             let mut a = deq;
             let mut last = deq;

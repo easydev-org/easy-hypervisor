@@ -1381,10 +1381,6 @@ impl MicroVm {
         }
         self.ctl.bsp_entered_guest.store(true, std::sync::atomic::Ordering::SeqCst);
         // EXIT PROFILE is a debug-only per-second exit-reason histogram (RUST_LOG=debug).
-        let profile = tracing::enabled!(tracing::Level::DEBUG);
-        let cnt = [0u64; 8];
-        let last_report = std::time::Instant::now();
-        let mpstate = String::new();
         // The BSP drives its vCPU through the SAME generic loop as the AP (vp::run_vp_with): the loop
         // only knows hv::Vcpu and the neutral hv::Exit. before_run = pause/snapshot/IRQ-drive/idle-timer
         // publish; on_exit = metrics+profile; dispatch = neutral device service + bottom IRQ drive.
