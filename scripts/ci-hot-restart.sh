@@ -152,10 +152,10 @@ if [ "$ok" != 1 ]; then
   tail -40 "$WORK/sup.out" >&2 || true
   exit 1
 fi
-# A cold boot would print EHYP_HOT_OK again; a hot restore must not.
-HOT_OK_COUNT="$(tr -d '\000' < "$WORK/serial.log" | grep -c 'EHYP_HOT_OK' || true)"
-if [ "$HOT_OK_COUNT" != "1" ]; then
-  echo "HOT FAIL: EHYP_HOT_OK appeared $HOT_OK_COUNT times (cold boot after restart?)" >&2
+# The respawned child truncates serial.log, so the post-restart log must contain ticks but no
+# fresh EHYP_HOT_OK (a cold boot would print it again).
+if tr -d '\000' < "$WORK/serial.log" 2>/dev/null | grep -q 'EHYP_HOT_OK'; then
+  echo "HOT FAIL: EHYP_HOT_OK appeared after restart (cold boot, not restore)" >&2
   exit 1
 fi
 if tr -d '\000' < "$WORK/serial.log" 2>/dev/null | grep -qiE "double fault|triple fault|exc_double_fault"; then
