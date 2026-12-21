@@ -135,6 +135,14 @@ pub trait VirtioDevice: Send {
     fn set_direct_irq(&mut self, _q: usize, _on: bool) -> Option<std::os::unix::io::RawFd> {
         None
     }
+    /// The transport attached this device to a virtio-iommu domain as `endpoint`. Devices with an
+    /// offloaded data plane (vhost-user) record it to forward IOTLB updates to their back-end.
+    fn set_iommu_backend(
+        &mut self,
+        _endpoint: u32,
+        _state: std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+    }
 }
 
 /// Blanket `DevInfo` for any [`VirtioDevice`] so `virtio_mmio::read` can serve it directly.
@@ -355,6 +363,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
         endpoint: u32,
         state: std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
     ) {
+        self.inner.set_iommu_backend(endpoint, state.clone());
         self.iommu = Some((endpoint, state));
     }
 
@@ -789,6 +798,7 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         endpoint: u32,
         state: std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
     ) {
+        self.inner.set_iommu_backend(endpoint, state.clone());
         self.iommu = Some((endpoint, state));
     }
     fn iommu_binding(

@@ -93,6 +93,9 @@ pub struct VhostUserFront {
     /// Reconnect backoff state: last attempt time and current delay in milliseconds.
     last_reconnect: Option<std::time::Instant>,
     reconnect_delay_ms: u64,
+    /// When this device is managed by a virtio-iommu, its endpoint id + shared IOMMU state, used to
+    /// forward MAP/UNMAP IOTLB events to the back-end.
+    iommu: Option<(u32, Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)>,
 }
 
 impl VhostUserFront {
@@ -124,6 +127,7 @@ impl VhostUserFront {
             programmed: vec![false; nq],
             last_reconnect: None,
             reconnect_delay_ms: 100,
+            iommu: None,
         }
     }
 
@@ -501,6 +505,36 @@ impl VhostUserFront {
         self.direct_calls.get(q).and_then(|c| c.as_ref()).map(|c| c.fd)
     }
 
+    /// Attach this front-end to a virtio-iommu domain (endpoint = PCI BDF).
+    pub fn set_iommu_backend(
+        &mut self,
+        endpoint: u32,
+        state: Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.iommu = Some((endpoint, state));
+    }
+
+    /// Forward pending virtio-iommu MAP/UNMAP events to the back-end as vhost-user IOTLB messages.
+    /// Only events for this device's domain (and for its own endpoint, when present) are sent.
+    pub fn forward_iotlb(&mut self) {
+        let Some((endpoint, state)) = self.iommu.clone() else { return };
+        let Some(c) = self.client.as_ref() else { return };
+        let events = {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(domain) = st.domain_of(endpoint) else { return };
+            st.take_iotlb_events()
+                .into_iter()
+                .filter(|e| e.domain == domain && (e.endpoint.is_none() || e.endpoint == Some(endpoint)))
+                .collect::<Vec<_>>()
+        };
+        for ev in events {
+            if let Err(e) = c.send_iotlb(ev.iova, ev.size, ev.uaddr, ev.perm, ev.typ) {
+                tracing::warn!(endpoint, err = %e, "vhost-user: IOTLB forward failed");
+                break;
+            }
+        }
+    }
+
     /// Snapshot quiesce: disable every programmed queue at the back-end and record its current
     /// last-avail cursor (`GET_VRING_BASE`). The connection is kept open; `resume_after_snapshot`
     /// re-enables the queues (or reconnects and reprograms them if the link was lost).
@@ -691,6 +725,13 @@ impl VirtioDevice for VhostUserNet {
     fn vhost_user_status(&self) -> Option<String> {
         Some(self.front.status_json("virtio-net", self.queues.len()))
     }
+    fn set_iommu_backend(
+        &mut self,
+        endpoint: u32,
+        state: Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.front.set_iommu_backend(endpoint, state);
+    }
     fn supports_direct_irq(&self) -> bool {
         true
     }
@@ -708,6 +749,7 @@ impl VirtioDevice for VhostUserNet {
         }
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
+        self.front.forward_iotlb();
         let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
         if vring_err != 0 {
             tracing::warn!(count = vring_err, "vhost-user-net: back-end reported vring error");
@@ -855,6 +897,13 @@ impl VirtioDevice for VhostUserVsock {
     fn vhost_user_status(&self) -> Option<String> {
         Some(self.front.status_json("virtio-vsock", self.queues.len()))
     }
+    fn set_iommu_backend(
+        &mut self,
+        endpoint: u32,
+        state: Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.front.set_iommu_backend(endpoint, state);
+    }
     fn supports_direct_irq(&self) -> bool {
         true
     }
@@ -872,6 +921,7 @@ impl VirtioDevice for VhostUserVsock {
         }
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
+        self.front.forward_iotlb();
         let (_cfg_dirty, vring_err, disc) = self.front.take_backend_events();
         if vring_err != 0 {
             tracing::warn!(count = vring_err, "vhost-user-vsock: back-end reported vring error");
@@ -1052,6 +1102,13 @@ impl VirtioDevice for VhostUserBlk {
     fn vhost_user_status(&self) -> Option<String> {
         Some(self.front.status_json("virtio-blk", self.queues.len()))
     }
+    fn set_iommu_backend(
+        &mut self,
+        endpoint: u32,
+        state: Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.front.set_iommu_backend(endpoint, state);
+    }
     fn supports_direct_irq(&self) -> bool {
         true
     }
@@ -1069,6 +1126,7 @@ impl VirtioDevice for VhostUserBlk {
         }
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
+        self.front.forward_iotlb();
         let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
         if vring_err != 0 {
             tracing::warn!(count = vring_err, "vhost-user-blk: back-end reported vring error");
@@ -1241,6 +1299,13 @@ impl VirtioDevice for VhostUserFs {
     fn vhost_user_status(&self) -> Option<String> {
         Some(self.front.status_json("virtio-fs", self.queues.len()))
     }
+    fn set_iommu_backend(
+        &mut self,
+        endpoint: u32,
+        state: Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.front.set_iommu_backend(endpoint, state);
+    }
     fn supports_direct_irq(&self) -> bool {
         true
     }
@@ -1258,6 +1323,7 @@ impl VirtioDevice for VhostUserFs {
         }
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
+        self.front.forward_iotlb();
         let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
         if vring_err != 0 {
             tracing::warn!(count = vring_err, "vhost-user-fs: back-end reported vring error");
@@ -2084,6 +2150,106 @@ mod tests {
         assert_eq!(&cfg3[0..6], b"virtfs", "tag from backend GET_CONFIG");
         drop(d3);
         let _ = h.join();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+
+    /// virtio-iommu MAP/UNMAP events are forwarded to the vhost-user backend as IOTLB messages for
+    /// the endpoint's domain only.
+    #[test]
+    fn iommu_iotlb_events_forwarded_to_backend() {
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-iotlb-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut iotlbs: Vec<(u64, u64, u64, u8, u8)> = Vec::new();
+            loop {
+                let m = match vhost_user::recv_msg(&s) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                match m.request {
+                    vhost_user::GET_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_FEATURES, 0x1_0000_0001));
+                    }
+                    vhost_user::GET_PROTOCOL_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_PROTOCOL_FEATURES, vhost_user::PROTOCOL_F_REPLY_ACK));
+                    }
+                    vhost_user::GET_QUEUE_NUM => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_QUEUE_NUM, 2));
+                    }
+                    vhost_user::IOTLB_MSG => {
+                        let p = &m.payload;
+                        let g = |o: usize| u64::from_le_bytes(p[o..o + 8].try_into().unwrap());
+                        iotlbs.push((g(0), g(8), g(16), p[24], p[25]));
+                    }
+                    _ => {}
+                }
+                if m.flags & vhost_user::NEED_REPLY_MASK != 0 {
+                    let mut r = vhost_user::VhostUserMsg::new(
+                        m.request, 0u32.to_le_bytes().to_vec());
+                    r.flags |= vhost_user::REPLY_MASK;
+                    let _ = vhost_user::send_msg(&s, &r);
+                }
+                for fd in m.fds {
+                    // SAFETY: received fd owned by us.
+                    unsafe { libc::close(fd) };
+                }
+            }
+            iotlbs
+        });
+        use crate::virtio_iommu::{IommuState, REQ_ATTACH, REQ_MAP, REQ_UNMAP};
+        let state = Arc::new(std::sync::Mutex::new(IommuState::new(vec![0x18])));
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        d.set_iommu_backend(0x18, state.clone());
+        d.queues[0].set_num(8);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        d.queues[0].set_ready(true);
+        d.queue_ready(0);
+        assert!(d.front.programmed[0], "connected");
+        // ATTACH endpoint 0x18 to domain 7
+        let mut req = vec![0u8; 20];
+        req[0] = REQ_ATTACH;
+        req[4..8].copy_from_slice(&7u32.to_le_bytes());
+        req[8..12].copy_from_slice(&0x18u32.to_le_bytes());
+        req[16] = 0; // status
+        state.lock().unwrap().handle_request(&mut req);
+        // MAP 0x1000..0x2fff -> phys 0x200000 (RW)
+        let mut req = vec![0u8; 40];
+        req[0] = REQ_MAP;
+        req[4..8].copy_from_slice(&7u32.to_le_bytes());
+        req[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2fffu64.to_le_bytes());
+        req[24..32].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        req[32..36].copy_from_slice(&3u32.to_le_bytes()); // READ|WRITE
+        let st = state.lock().unwrap().handle_request(&mut req);
+        assert_eq!(st, 0, "map ok");
+        d.poll(&m);
+        // UNMAP 0x1000..0x2fff
+        let mut req = vec![0u8; 32];
+        req[0] = REQ_UNMAP;
+        req[4..8].copy_from_slice(&7u32.to_le_bytes());
+        req[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2fffu64.to_le_bytes());
+        let st = state.lock().unwrap().handle_request(&mut req);
+        assert_eq!(st, 0, "unmap ok");
+        d.poll(&m);
+        drop(d);
+        let iotlbs = h.join().unwrap();
+        assert_eq!(iotlbs.len(), 2, "one UPDATE + one INVALIDATE: {iotlbs:?}");
+        assert_eq!(iotlbs[0], (0x1000, 0x2000, 0x20_0000, vhost_user::VHOST_ACCESS_RW, vhost_user::VHOST_IOTLB_UPDATE));
+        assert_eq!(iotlbs[1].0, 0x1000);
+        assert_eq!(iotlbs[1].1, 0x2000);
+        assert_eq!(iotlbs[1].4, vhost_user::VHOST_IOTLB_INVALIDATE);
         let _ = std::fs::remove_file(&sock);
     }
 

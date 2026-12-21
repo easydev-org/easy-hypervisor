@@ -1139,11 +1139,7 @@ impl VirtioConfig {
                     if self.vsock.socket.as_deref().unwrap_or("").is_empty() {
                         anyhow::bail!("[virtio.vsock] backend = \"vhost-user\" needs `socket`");
                     }
-                    if self.iommu.enabled && self.iommu.devices.iter().any(|d| d == "virtio-vsock") {
-                        anyhow::bail!(
-                            "[virtio.vsock] backend = \"vhost-user\" cannot be combined with [virtio.iommu] devices = [\"virtio-vsock\"]: the vhost-user data plane bypasses virtio-iommu translation"
-                        );
-                    }
+
                 }
                 other => anyhow::bail!(
                     "[virtio.vsock] backend {other:?}: expected \"in-process\" or \"vhost-user\""
@@ -1276,13 +1272,7 @@ impl MachineConfig {
                             "[network] backend = \"vhost-user\" needs [memory] backend = \"memfd\" or \"hugetlbfs\" (SET_MEM_TABLE passes backing fds)"
                         );
                     }
-                    if self.virtio.iommu.enabled
-                        && self.virtio.iommu.devices.iter().any(|d| d == "virtio-net")
-                    {
-                        anyhow::bail!(
-                            "[network] backend = \"vhost-user\" cannot be combined with [virtio.iommu] devices = [\"virtio-net\"]: the vhost-user data plane bypasses virtio-iommu translation"
-                        );
-                    }
+
                     let sock = n.socket.as_deref().unwrap_or("");
                     if sock.is_empty() {
                         anyhow::bail!("[network] backend = \"vhost-user\" needs `socket = \"/path/to/vhost-user.sock\"`");
@@ -1314,11 +1304,7 @@ impl MachineConfig {
             if self.storage.socket.as_deref().unwrap_or("").is_empty() {
                 anyhow::bail!("[storage] backend = \"vhost-user\" needs `socket = \"/path/to/vhost-user-blk.sock\"`");
             }
-            if self.virtio.iommu.enabled && self.virtio.iommu.devices.iter().any(|d| d == "virtio-blk") {
-                anyhow::bail!(
-                    "[storage] backend = \"vhost-user\" cannot be combined with [virtio.iommu] devices = [\"virtio-blk\"]"
-                );
-            }
+
         }
         if self.virtio.fs.backend != "in-process" {
             if self.virtio.fs.backend != "vhost-user" {
@@ -1335,11 +1321,7 @@ impl MachineConfig {
             if self.virtio.fs.socket.as_deref().unwrap_or("").is_empty() {
                 anyhow::bail!("[virtio.fs] backend = \"vhost-user\" needs `socket`");
             }
-            if self.virtio.iommu.enabled && self.virtio.iommu.devices.iter().any(|d| d == "virtio-fs") {
-                anyhow::bail!(
-                    "[virtio.fs] backend = \"vhost-user\" cannot be combined with [virtio.iommu] devices = [\"virtio-fs\"]"
-                );
-            }
+
         }
         if self.memory_mib < 128 {
             anyhow::bail!("memory_mib={} is below the 128 MiB floor", self.memory_mib);

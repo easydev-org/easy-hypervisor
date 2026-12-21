@@ -82,6 +82,21 @@ pub struct Domain {
     bypass: bool,
 }
 
+/// One IOTLB event to forward to offloaded data-plane back-ends (vhost-user): a MAP becomes an
+/// UPDATE, an UNMAP becomes an INVALIDATE. `domain` + optional `endpoint` identify which endpoint's
+/// domain the change applies to (back-ends only receive events for the endpoint they serve).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IotlbEvent {
+    pub domain: u32,
+    /// Endpoint being detached (for INVALIDATE-on-detach); None for MAP/UNMAP domain-wide events.
+    pub endpoint: Option<u32>,
+    pub iova: u64,
+    pub size: u64,
+    pub uaddr: u64,
+    pub perm: u8,
+    pub typ: u8,
+}
+
 /// Shared IOMMU state: the device model writes it (request queue) and the DMA path reads it
 /// (via [`IommuMem`] wrapping the guest memory of each managed endpoint).
 #[derive(Default)]
@@ -96,6 +111,8 @@ pub struct IommuState {
     bypass_all: bool,
     /// Translation faults recorded by DMA accesses (drained into the event queue by the device).
     faults: VecDeque<(u8, u32, u32, u64)>,
+    /// Pending IOTLB update/invalidate events for offloaded back-ends (vhost-user).
+    iotlb_events: VecDeque<IotlbEvent>,
 }
 
 impl IommuState {
@@ -106,6 +123,7 @@ impl IommuState {
             managed,
             bypass_all: true,
             faults: VecDeque::new(),
+            iotlb_events: VecDeque::new(),
         }
     }
 
@@ -132,6 +150,11 @@ impl IommuState {
     /// Take queued faults (reason, flags, endpoint, address).
     pub fn take_faults(&mut self) -> Vec<(u8, u32, u32, u64)> {
         self.faults.drain(..).collect()
+    }
+
+    /// Take pending IOTLB events for offloaded back-ends.
+    pub fn take_iotlb_events(&mut self) -> Vec<IotlbEvent> {
+        self.iotlb_events.drain(..).collect()
     }
 
     /// Translate an IOVA for `endpoint`: identity when not managed, not attached, or the domain
@@ -231,6 +254,24 @@ impl IommuState {
                             self.attached.remove(&endpoint);
                             if let Some(d) = self.domains.get_mut(&domain) {
                                 d.devices.retain(|&x| x != endpoint);
+                                // Tell offloaded back-ends to drop every mapping of this domain for
+                                // the detached endpoint (vhost-user INVALIDATE).
+                                let ranges: Vec<(u64, u64)> = d
+                                    .mappings
+                                    .iter()
+                                    .map(|(s, m)| (*s, m.end - *s + 1))
+                                    .collect();
+                                for (iova, size) in ranges {
+                                    self.iotlb_events.push_back(IotlbEvent {
+                                        domain,
+                                        endpoint: Some(endpoint),
+                                        iova,
+                                        size,
+                                        uaddr: 0,
+                                        perm: 0,
+                                        typ: crate::vhost_user::VHOST_IOTLB_INVALIDATE,
+                                    });
+                                }
                             }
                             STATUS_OK
                         }
@@ -277,6 +318,22 @@ impl IommuState {
                                 } else {
                                     d.mappings.push((vstart, Mapping { phys_start: pstart, end: vend, flags }));
                                     d.mappings.sort_by_key(|(s, _)| *s);
+                                    let perm = if flags & 1 != 0 && flags & 2 != 0 {
+                                        crate::vhost_user::VHOST_ACCESS_RW
+                                    } else if flags & 1 != 0 {
+                                        crate::vhost_user::VHOST_ACCESS_RO
+                                    } else {
+                                        crate::vhost_user::VHOST_ACCESS_WO
+                                    };
+                                    self.iotlb_events.push_back(IotlbEvent {
+                                        domain,
+                                        endpoint: None,
+                                        iova: vstart,
+                                        size: vend - vstart + 1,
+                                        uaddr: pstart,
+                                        perm,
+                                        typ: crate::vhost_user::VHOST_IOTLB_UPDATE,
+                                    });
                                     STATUS_OK
                                 }
                             }
@@ -308,6 +365,15 @@ impl IommuState {
                                 }
                                 if vstart <= s && vend >= m.end {
                                     d.mappings.remove(i);
+                                    self.iotlb_events.push_back(IotlbEvent {
+                                        domain,
+                                        endpoint: None,
+                                        iova: s,
+                                        size: m.end - s + 1,
+                                        uaddr: 0,
+                                        perm: 0,
+                                        typ: crate::vhost_user::VHOST_IOTLB_INVALIDATE,
+                                    });
                                 } else {
                                     status = STATUS_RANGE;
                                     i += 1;

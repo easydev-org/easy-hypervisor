@@ -38,6 +38,7 @@ pub const GET_PROTOCOL_FEATURES: u32 = 15;
 pub const SET_PROTOCOL_FEATURES: u32 = 16;
 pub const GET_QUEUE_NUM: u32 = 17;
 pub const SET_VRING_ENABLE: u32 = 18;
+pub const IOTLB_MSG: u32 = 22;
 pub const GET_CONFIG: u32 = 24;
 pub const SET_CONFIG: u32 = 25;
 pub const RESET_DEVICE: u32 = 34;
@@ -53,9 +54,20 @@ pub const BACKEND_VRING_HOST_NOTIFIER_MSG: u32 = 3;
 pub const BACKEND_VRING_CALL: u32 = 4;
 pub const BACKEND_VRING_ERR: u32 = 5;
 
+/// `struct vhost_iotlb_msg` type values (include/standard-headers/linux/vhost_types.h).
+pub const VHOST_IOTLB_MISS: u8 = 1;
+pub const VHOST_IOTLB_UPDATE: u8 = 2;
+pub const VHOST_IOTLB_INVALIDATE: u8 = 3;
+pub const VHOST_IOTLB_ACCESS_FAIL: u8 = 4;
+/// `struct vhost_iotlb_msg` perm bits.
+pub const VHOST_ACCESS_RO: u8 = 0x1;
+pub const VHOST_ACCESS_WO: u8 = 0x2;
+pub const VHOST_ACCESS_RW: u8 = 0x3;
+
 // Protocol feature bits (QEMU include/hw/virtio/vhost-user.h enum VhostUserProtocolFeature).
 pub const PROTOCOL_F_MQ: u64 = 1 << 0;
 pub const PROTOCOL_F_REPLY_ACK: u64 = 1 << 3;
+pub const PROTOCOL_F_BACKEND_REQ: u64 = 1 << 5;
 pub const PROTOCOL_F_CONFIG: u64 = 1 << 9;
 pub const PROTOCOL_F_RESET_DEVICE: u64 = 1 << 13;
 pub const PROTOCOL_F_STATUS: u64 = 1 << 16;
@@ -265,6 +277,8 @@ pub struct BackendShared {
     pub disconnected: std::sync::atomic::AtomicBool,
     /// Optional eventfd written by the reader thread to wake the VMM reactor on backend messages.
     pub notify_fd: std::sync::atomic::AtomicI32,
+    /// Backend IOTLB misses / access failures: (iova, size, perm, is_access_fail).
+    pub iotlb_faults: std::sync::Mutex<Vec<(u64, u64, u8, bool)>>,
     /// Request id the control plane is currently waiting a reply for (0 = none). Lets the reader
     /// treat a reply that lacks the REPLY flag as a reply when its id matches (some simple back-ends
     /// answer GET_FEATURES/GET_QUEUE_NUM without setting REPLY).
@@ -349,8 +363,41 @@ impl VhostUserClient {
                                     BACKEND_VRING_ERR => {
                                         backend.vring_err.fetch_add(1, Ordering::SeqCst);
                                     }
-                                    BACKEND_IOTLB_MSG | BACKEND_VRING_CALL
-                                    | BACKEND_VRING_HOST_NOTIFIER_MSG => {
+                                    BACKEND_IOTLB_MSG => {
+                                        // struct vhost_iotlb_msg: iova(8) size(8) uaddr(8) perm(1) type(1)
+                                        if m.payload.len() >= 26 {
+                                            let g = |o: usize| u64::from_le_bytes([
+                                                m.payload[o], m.payload[o + 1], m.payload[o + 2], m.payload[o + 3],
+                                                m.payload[o + 4], m.payload[o + 5], m.payload[o + 6], m.payload[o + 7],
+                                            ]);
+                                            let iova = g(0);
+                                            let size = g(8);
+                                            let perm = m.payload[24];
+                                            let typ = m.payload[25];
+                                            let is_fail = typ == VHOST_IOTLB_ACCESS_FAIL;
+                                            if typ == VHOST_IOTLB_MISS || is_fail {
+                                                backend
+                                                    .iotlb_faults
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .push((iova, size, perm, is_fail));
+                                                tracing::warn!(
+                                                    iova = format!("{iova:#x}"),
+                                                    size,
+                                                    typ,
+                                                    "vhost-user: backend IOTLB fault"
+                                                );
+                                            }
+                                        }
+                                        // Backend IOTLB messages may request a reply (reply_ack); the
+                                        // backend sets NEED_REPLY. Reply with errno 0 when asked.
+                                        if m.flags & NEED_REPLY_MASK != 0 {
+                                            let mut r = VhostUserMsg::new(BACKEND_IOTLB_MSG, 0u32.to_le_bytes().to_vec());
+                                            r.flags |= REPLY_MASK;
+                                            let _ = send_msg(stream.as_ref(), &r);
+                                        }
+                                    }
+                                    BACKEND_VRING_CALL | BACKEND_VRING_HOST_NOTIFIER_MSG => {
                                         tracing::debug!(req = m.request, "vhost-user: backend message");
                                     }
                                     other => {
@@ -627,6 +674,52 @@ impl VhostUserClient {
     /// Release ownership (back-end resets device state).
     pub fn reset_owner(&self) -> std::io::Result<()> {
         send_msg(self.stream.as_ref(), &VhostUserMsg::new(RESET_OWNER, Vec::new()))
+    }
+
+    /// Send a `VHOST_USER_IOTLB_MSG` update/invalidate for a mapping. Payload is
+    /// `struct vhost_iotlb_msg` padded to 32 bytes (iova, size, uaddr, perm, type).
+    pub fn send_iotlb(
+        &self,
+        iova: u64,
+        size: u64,
+        uaddr: u64,
+        perm: u8,
+        typ: u8,
+    ) -> std::io::Result<()> {
+        let mut p = vec![0u8; 32];
+        p[0..8].copy_from_slice(&iova.to_le_bytes());
+        p[8..16].copy_from_slice(&size.to_le_bytes());
+        p[16..24].copy_from_slice(&uaddr.to_le_bytes());
+        p[24] = perm;
+        p[25] = typ;
+        let mut msg = VhostUserMsg::new(IOTLB_MSG, p);
+        if self.reply_ack() {
+            msg.flags |= NEED_REPLY_MASK;
+        }
+        self.backend
+            .pending_req
+            .store(IOTLB_MSG, std::sync::atomic::Ordering::Release);
+        let r = if self.reply_ack() {
+            send_msg(self.stream.as_ref(), &msg)
+                .and_then(|_| self.get_reply())
+                .and_then(|reply| {
+                    if reply.payload.len() >= 4 {
+                        let errno = u32::from_le_bytes([
+                            reply.payload[0], reply.payload[1], reply.payload[2], reply.payload[3],
+                        ]);
+                        if errno != 0 {
+                            return Err(std::io::Error::from_raw_os_error(errno as i32));
+                        }
+                    }
+                    Ok(())
+                })
+        } else {
+            send_msg(self.stream.as_ref(), &msg)
+        };
+        self.backend
+            .pending_req
+            .store(0, std::sync::atomic::Ordering::Release);
+        r
     }
 
     /// Query the back-end's current device status (0 on error / unsupported).
