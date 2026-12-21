@@ -96,6 +96,16 @@ pub(crate) fn make_virtio_blk(
     Ok(Box::new(virtio_pci_blk::VirtioPciBlk::new(disk, gsi)?))
 }
 
+/// Build the modern-only PCI virtio-blk with `queues` virtqueues (MQ when > 1).
+#[cfg(feature = "dev-virtio-blk")]
+pub(crate) fn make_virtio_blk_mq(
+    disk: Box<dyn disk::Disk>,
+    gsi: u32,
+    queues: u16,
+) -> std::io::Result<Box<dyn pci::PciDevice>> {
+    Ok(Box::new(virtio_pci_blk::VirtioPciBlk::new_mq(disk, gsi, queues)?))
+}
+
 #[cfg(feature = "agent-protocol")]
 pub mod agent_reverse;
 pub mod bus;

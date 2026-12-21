@@ -157,10 +157,55 @@ mod msix_e2e {
     fn no_msi_when_msix_disabled() {
         let f = tmp_disk();
         let mut dev = VirtioPciBlk::new(f, 15).unwrap();
-        dev.queue_msix_vector = 1;
+        dev.queue_msix_vector[0] = 1;
         dev.msix_table[1] = MsixEntry { msg_addr_lo: 0xFEE0_0000, msg_addr_hi: 0, msg_data: 0x41, vector_ctl: 0 };
         dev.raise_queue_msix();
         assert_eq!(dev.take_pending_msi(), None);
     }
 }
 
+
+
+#[cfg(test)]
+mod mq_tests {
+    use super::*;
+
+    fn tempfile_disk() -> Box<dyn crate::disk::Disk> {
+        let mut path = std::env::temp_dir();
+        path.push(format!("easy-hypervisor-vpblk-mq-{}", std::process::id()));
+        let f = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(true).open(&path).unwrap();
+        f.set_len(1 << 20).unwrap();
+        let _ = std::fs::remove_file(&path);
+        Box::new(crate::disk::RawDisk::new(f).unwrap())
+    }
+
+    #[test]
+    fn mq_device_reports_num_queues_and_mq_feature() {
+        let dev = VirtioPciBlk::new_mq(tempfile_disk(), 15, 4).unwrap();
+        assert_eq!(dev.num_queues, 4);
+        assert_eq!(dev.queues.len(), 4);
+        let cfg = dev.device_config_bytes();
+        assert_eq!(u16::from_le_bytes([cfg[34], cfg[35]]), 4, "num_queues in config");
+        let dev1 = VirtioPciBlk::new(tempfile_disk(), 15).unwrap();
+        assert_eq!(dev1.num_queues, 1);
+        let cfg1 = dev1.device_config_bytes();
+        assert_eq!(u16::from_le_bytes([cfg1[34], cfg1[35]]), 1);
+    }
+
+    #[test]
+    fn mq_snapshot_roundtrip_preserves_all_queues() {
+        let mut dev = VirtioPciBlk::new_mq(tempfile_disk(), 15, 2).unwrap();
+        dev.queues[1].num = 16;
+        dev.queues[1].ready = true;
+        dev.queues[1].desc = 0x3000;
+        dev.queues[1].avail = 0x4000;
+        dev.queues[1].used = 0x5000;
+        let snap = dev.snapshot_state().unwrap();
+        let mut dev2 = VirtioPciBlk::new_mq(tempfile_disk(), 15, 2).unwrap();
+        assert!(dev2.restore_state(&snap));
+        assert_eq!(dev2.num_queues, 2);
+        assert_eq!(dev2.queues.len(), 2);
+        assert_eq!(dev2.queues[1].desc, 0x3000);
+        assert!(dev2.queues[1].ready);
+    }
+}

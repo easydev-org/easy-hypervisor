@@ -102,7 +102,10 @@ pub struct VirtioPciBlk {
     driver_features: u64,
     device_status: u8,
     config_generation: u8,
-    queue: Queue,
+    /// Virtqueues (1..=8). MQ is offered when >1.
+    queues: Vec<Queue>,
+    num_queues: u16,
+    queue_select: u16,
     // interrupt (MSI-X only; legacy INTx GSI is intentionally not stored/used)
     wce: bool,
     // MSI-X state (function mask lives in the capability's Message Control; per-entry mask in the
@@ -110,9 +113,9 @@ pub struct VirtioPciBlk {
     // picks MSI-X; the legacy INTx path is intentionally omitted.
     msix_enable: bool,
     msix_function_mask: bool,
-    msix_table: [MsixEntry; MSIX_ENTRIES],
-    /// Vector the guest selected for the virtqueue (queue_msix_vector). 0xffff = none.
-    queue_msix_vector: u16,
+    msix_table: Vec<MsixEntry>,
+    /// Vector the guest selected for each virtqueue (queue_msix_vector). 0xffff = none.
+    queue_msix_vector: Vec<u16>,
     /// Pending MSI (address, data) to deliver via KVM_SIGNAL_MSI; drained by the run loop.
     pending_msi: Option<(u64, u32)>,
     // Legacy virtio-0.9.5 transport state (OVMF/illumos).
@@ -173,6 +176,20 @@ impl VirtioPciBlk {
         pc::msix_bar_index(self.is_transitional())
     }
 
+    /// Multi-queue constructor: `queues` virtqueues (1..=8); >1 offers VIRTIO_BLK_F_MQ and
+    /// reports num_queues in config space. Each queue has its own ring/cursor and MSI-X vector.
+    pub fn new_mq(disk: Box<dyn crate::disk::Disk>, gsi: u32, queues: u16) -> std::io::Result<Self> {
+        let nq = queues.clamp(1, 8);
+        let mut d = Self::new(disk, gsi)?;
+        d.num_queues = nq;
+        d.queues = (0..nq as usize).map(|_| Queue { notify_off: 0, ..Default::default() }).collect();
+        // One config vector (0) + one per queue.
+        let entries = 1 + nq as usize;
+        d.msix_table = vec![MsixEntry::default(); entries];
+        d.queue_msix_vector = vec![0xffff; entries];
+        Ok(d)
+    }
+
     pub fn new(disk: Box<dyn crate::disk::Disk>, gsi: u32) -> std::io::Result<Self> {
         // Capacity MUST be the guest-visible virtual size (qcow2 virtual_size), not the host file
         // length: for a qcow2 the file is the compressed container, and OVMF/the guest address the
@@ -187,15 +204,14 @@ impl VirtioPciBlk {
             driver_features: 0,
             device_status: 0,
             config_generation: 0,
-            queue: Queue {
-                notify_off: 0,
-                ..Default::default()
-            },
+            queues: vec![Queue { notify_off: 0, ..Default::default() }],
+            num_queues: 1,
+            queue_select: 0,
             wce: true,
             msix_enable: false,
             msix_function_mask: false,
-            msix_table: [MsixEntry::default(); MSIX_ENTRIES],
-            queue_msix_vector: 0xffff,
+            msix_table: vec![MsixEntry::default(); MSIX_ENTRIES],
+            queue_msix_vector: vec![0xffff; MSIX_ENTRIES],
             pending_msi: None,
             legacy_devfeat_read: 0,
             legacy_guestfeat_write: 0,
@@ -226,6 +242,7 @@ impl VirtioPciBlk {
                     | (1u32 << VIRTIO_F_INDIRECT_DESC)
                     | (1u32 << BLK_F_DISCARD)
                     | (1u32 << BLK_F_CONFIG_WCE)
+                    | if self.num_queues > 1 { 1u32 << 22 } else { 0 } // VIRTIO_BLK_F_MQ
             }
             1 => {
                 let mut w = 1u32; // VIRTIO_F_VERSION_1
@@ -238,6 +255,11 @@ impl VirtioPciBlk {
         }
     }
 
+    /// Currently selected queue index (clamped to the configured queue count).
+    fn qidx(&self) -> usize {
+        (self.queue_select as usize).min(self.queues.len().saturating_sub(1))
+    }
+
     fn device_config_bytes(&self) -> Vec<u8> {
         // Same struct virtio_blk_config layout as the mmio transport.
         let mut c = vec![0u8; 48];
@@ -245,6 +267,7 @@ impl VirtioPciBlk {
         c[12..16].copy_from_slice(&126u32.to_le_bytes()); // seg_max
         c[20..24].copy_from_slice(&512u32.to_le_bytes()); // blk_size
         c[32] = if self.wce { 1 } else { 0 };
+        c[34..36].copy_from_slice(&self.num_queues.to_le_bytes()); // num_queues (MQ)
         c[36..40].copy_from_slice(&32768u32.to_le_bytes()); // max_discard_sectors
         c[40..44].copy_from_slice(&1u32.to_le_bytes()); // max_discard_seg
         c[44..48].copy_from_slice(&1u32.to_le_bytes()); // discard_sector_alignment
@@ -380,7 +403,7 @@ impl PciDeviceInfo for VirtioPciBlk {
         Some(pc::build_caps(
             self.modern_bar_index(),
             self.msix_bar_index(),
-            MSIX_ENTRIES as u16,
+            self.msix_table.len() as u16,
             self.msix_enable,
             self.msix_function_mask,
             true,
@@ -454,7 +477,7 @@ impl PciDeviceInfo for VirtioPciBlk {
         if off >= msix_at && off < msix_at + 12 {
             let c = pc::msix_cap(
                 self.msix_bar_index(),
-                MSIX_ENTRIES as u16,
+                self.msix_table.len() as u16,
                 self.msix_enable,
                 self.msix_function_mask,
             );
@@ -481,13 +504,18 @@ impl PciDeviceInfo for VirtioPciBlk {
         w.u64(self.driver_features);
         w.u8(self.device_status);
         w.u8(self.config_generation);
-        pc::write_legacy_queue(&mut w, self.queue.num, self.queue.ready, self.queue.desc,
-            self.queue.avail, self.queue.used, self.queue.last_avail, self.queue.notify_off);
         w.bool(self.wce);
         w.bool(self.msix_enable);
         w.bool(self.msix_function_mask);
         pc::write_msix(&mut w, &self.msix_table);
-        w.u16(self.queue_msix_vector);
+        w.u32(self.queue_msix_vector.len() as u32);
+        for v in &self.queue_msix_vector { w.u16(*v); }
+        w.u16(self.num_queues);
+        w.u16(self.queue_select);
+        w.u32(self.queues.len() as u32);
+        for q in &self.queues {
+            pc::write_legacy_queue(&mut w, q.num, q.ready, q.desc, q.avail, q.used, q.last_avail, q.notify_off);
+        }
         match self.pending_msi {
             Some((a, d)) => { w.u8(1); w.u64(a); w.u32(d); }
             None => w.u8(0),
@@ -510,11 +538,20 @@ impl PciDeviceInfo for VirtioPciBlk {
         let mut r = crate::snapshot::R::new(b);
         let (Some(dfs), Some(gfs), Some(df)) = (r.u32(), r.u32(), r.u64()) else { return false; };
         let (Some(ds), Some(cg)) = (r.u8(), r.u8()) else { return false; };
-        let Some((num, ready, desc, avail, used, last_avail, notify_off)) = pc::read_legacy_queue(&mut r) else { return false; };
         let (Some(wce), Some(me), Some(mfm)) = (r.bool(), r.bool(), r.bool()) else { return false; };
-        let mut table = self.msix_table;
+        let mut table = self.msix_table.clone();
         if !pc::read_msix(&mut r, &mut table) { return false; }
-        let Some(qmv) = r.u16() else { return false; };
+        let Some(nvec) = r.u32() else { return false; };
+        let mut qvecs = Vec::with_capacity(nvec as usize);
+        for _ in 0..nvec { let Some(v) = r.u16() else { return false; }; qvecs.push(v); }
+        let (Some(nq), Some(qs)) = (r.u16(), r.u16()) else { return false; };
+        let Some(nlen) = r.u32() else { return false; };
+        let mut qv = Vec::with_capacity(nlen as usize);
+        for _ in 0..nlen {
+            let Some((num, ready, desc, avail, used, last_avail, notify_off)) = pc::read_legacy_queue(&mut r) else { return false; };
+            qv.push(Queue { num, ready, desc, avail, used, last_avail, notify_off });
+        }
+        if qv.is_empty() { qv.push(Queue::default()); }
         let Some(ph) = r.u8() else { return false; };
         let pending_msi = if ph != 0 {
             let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
@@ -529,12 +566,14 @@ impl PciDeviceInfo for VirtioPciBlk {
         self.driver_features = df;
         self.device_status = ds;
         self.config_generation = cg;
-        self.queue = Queue { num, ready, desc, avail, used, last_avail, notify_off };
         self.wce = wce;
         self.msix_enable = me;
         self.msix_function_mask = mfm;
         self.msix_table = table;
-        self.queue_msix_vector = qmv;
+        self.queue_msix_vector = qvecs;
+        self.num_queues = nq;
+        self.queue_select = qs;
+        self.queues = qv;
         self.pending_msi = pending_msi;
         self.legacy_devfeat_read = ldr;
         self.legacy_guestfeat_write = lgw;
@@ -585,10 +624,11 @@ impl VirtioPciBlk {
         }
         match pc::classify(offset) {
             pc::Window::Common(o) => self.write_common(o, data),
-            pc::Window::Notify(_) => {
-                // Queue notify: value is the queue index (we have one queue, index 0). After
-                // servicing, raise the queue's MSI-X vector if the guest armed one.
-                self.process(mem);
+            pc::Window::Notify(o) => {
+                // Queue notify: the notify offset is the queue index (or the value written, for
+                // modern drivers that use the value form). Service that queue and raise its vector.
+                let qi = if (o as usize) < self.queues.len() { o as usize } else { self.qidx() };
+                self.process_q(qi, mem);
                 if self.msix_enable {
                     self.raise_queue_msix();
                 } else if self.irq.allow_intx {
@@ -619,15 +659,15 @@ impl VirtioPciBlk {
             // virtio-blk's own queue limit is QUEUE_MAX (128), not the shared default (256):
             // reporting 256 here made a modern driver allocate a 256-entry ring while SetQueueSize
             // clamped the queue to 128, corrupting the ring (illumos panicked in kobj_text_alloc).
-            size: if self.queue.num == 0 { QUEUE_MAX as u32 } else { self.queue.num as u32 },
-            ready: self.queue.ready,
-            msix_vector: self.queue_msix_vector,
-            notify_off: self.queue.notify_off,
-            desc: self.queue.desc,
-            avail: self.queue.avail,
-            used: self.queue.used,
+            size: if self.queues[self.qidx()].num == 0 { QUEUE_MAX as u32 } else { self.queues[self.qidx()].num as u32 },
+            ready: self.queues[self.qidx()].ready,
+            msix_vector: self.queue_msix_vector.get(self.qidx()).copied().unwrap_or(0xffff),
+            notify_off: self.queues[self.qidx()].notify_off,
+            desc: self.queues[self.qidx()].desc,
+            avail: self.queues[self.qidx()].avail,
+            used: self.queues[self.qidx()].used,
         };
-        pc::read_common(&st, self.device_features(), 1, snap, off, data);
+        pc::read_common(&st, self.device_features(), self.num_queues as u16, snap, off, data);
     }
 
     fn write_common(&mut self, off: u64, data: &[u8]) {
@@ -644,27 +684,39 @@ impl VirtioPciBlk {
             CommonWrite::SetDeviceStatus(v) => {
                 self.device_status = v;
                 if v == 0 {
-                    self.queue = Queue { notify_off: 0, ..Default::default() };
-                    self.queue_msix_vector = 0xffff;
+                    for q in self.queues.iter_mut() { *q = Queue { notify_off: 0, ..Default::default() }; }
+                    self.queue_msix_vector.iter_mut().for_each(|v| *v = 0xffff);
                 }
             }
-            CommonWrite::SetQueueSelect(_) => {} // single queue; ignore
-            CommonWrite::SetQueueSize(n) => self.queue.num = n.min(QUEUE_MAX),
+            CommonWrite::SetQueueSelect(v) => {
+                let nq = self.queues.len();
+                self.queue_select = if nq == 0 { 0 } else { v.min((nq - 1) as u16) };
+            }
+            CommonWrite::SetQueueSize(n) => {
+                let qi = self.qidx();
+                self.queues[qi].num = n.min(QUEUE_MAX);
+            }
             CommonWrite::SetQueueReady(en) => {
+                let qi = self.qidx();
                 if en {
-                    if self.queue.num == 0 { self.queue.num = QUEUE_MAX; }
-                    self.queue.ready = true;
+                    if self.queues[qi].num == 0 { self.queues[qi].num = QUEUE_MAX; }
+                    self.queues[qi].ready = true;
                 } else {
-                    self.queue = Queue { notify_off: 0, ..Default::default() };
+                    self.queues[qi] = Queue { notify_off: 0, ..Default::default() };
                 }
             }
             CommonWrite::SetQueueMsixVector(v) => {
-                self.queue_msix_vector = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
+                let qi = self.qidx();
+                let nvec = self.queue_msix_vector.len() as u16;
+                if let Some(slot) = self.queue_msix_vector.get_mut(qi) {
+                    *slot = if v < nvec { v } else { 0xffff };
+                }
             }
             CommonWrite::SetQueueAddr { which, high, word } => {
-                let (mut d, mut a, mut u) = (self.queue.desc, self.queue.avail, self.queue.used);
+                let qi = self.qidx();
+                let (mut d, mut a, mut u) = (self.queues[qi].desc, self.queues[qi].avail, self.queues[qi].used);
                 pc::apply_queue_addr(&mut d, &mut a, &mut u, which, high, word);
-                self.queue.desc = d; self.queue.avail = a; self.queue.used = u;
+                self.queues[qi].desc = d; self.queues[qi].avail = a; self.queues[qi].used = u;
             }
             CommonWrite::None => {}
         }
@@ -692,7 +744,7 @@ impl VirtioPciBlk {
 
 
     fn read_desc<M: GuestMem>(&self, mem: &M, idx: u16) -> Desc {
-        let base = self.queue.desc + (idx as u64) * 16;
+        let base = self.queues[self.qidx()].desc + (idx as u64) * 16;
         let mut b = [0u8; 16];
         mem.read_bytes(base, &mut b).ok();
         Desc {
@@ -760,16 +812,16 @@ impl VirtioPciBlk {
         chain
     }
 
-    fn process<M: GuestMem>(&mut self, mem: &M) {
-        let q = self.queue;
+    fn process_q<M: GuestMem>(&mut self, qi: usize, mem: &M) {
+        let q = self.queues[qi];
         if !q.ready || q.num == 0 {
             return;
         }
         let mut idx_b = [0u8; 2];
         mem.read_bytes(q.avail + 2, &mut idx_b).ok();
         let avail_idx = u16::from_le_bytes(idx_b);
-        while self.queue.last_avail != avail_idx {
-            let slot = (self.queue.last_avail % q.num) as u64;
+        while self.queues[qi].last_avail != avail_idx {
+            let slot = (self.queues[qi].last_avail % q.num) as u64;
             let mut hb = [0u8; 2];
             mem.read_bytes(q.avail + 4 + slot * 2, &mut hb)
                 .ok();
@@ -782,10 +834,12 @@ impl VirtioPciBlk {
             let _ = mem.write_obj(head as u32, entry);
             let _ = mem.write_obj(written, entry + 4);
             let _ = mem.write_obj(used_idx.wrapping_add(1), q.used + 2);
-            self.queue.last_avail = self.queue.last_avail.wrapping_add(1);
+            self.queues[qi].last_avail = self.queues[qi].last_avail.wrapping_add(1);
         }
-        // MSI-X only: the queue-completion interrupt is delivered by raising the queue's MSI-X vector
-        // (see raise_queue_msix, called right after process()). No ISR/INTx bookkeeping.
+    }
+
+    fn process<M: GuestMem>(&mut self, mem: &M) {
+        self.process_q(self.qidx(), mem);
     }
 
     /// Deliver the virtqueue-completion MSI-X, if the guest enabled MSI-X and mapped a vector to the
@@ -795,11 +849,11 @@ impl VirtioPciBlk {
         if self.legacy_mode {
             return; // legacy INTx path handled in legacy_write (ISR + legacy_irq)
         }
-        let vectors = [self.queue_msix_vector];
+        let qi = self.qidx();
         if let Some(msg) = pc::msi_for(
             &self.msix_table,
-            &vectors,
-            0,
+            &self.queue_msix_vector,
+            qi,
             self.msix_enable,
             self.msix_function_mask,
         ) {
@@ -814,12 +868,12 @@ impl VirtioPciBlk {
         self.driver_features = 0;
         self.device_status = 0;
         self.config_generation = 0;
-        self.queue = Queue { notify_off: 0, ..Default::default() };
+        for q in self.queues.iter_mut() { *q = Queue { notify_off: 0, ..Default::default() }; }
         self.wce = true;
         self.msix_enable = false;
         self.msix_function_mask = false;
-        self.msix_table = [MsixEntry::default(); MSIX_ENTRIES];
-        self.queue_msix_vector = 0xffff;
+        self.msix_table = vec![MsixEntry::default(); MSIX_ENTRIES];
+        self.queue_msix_vector.iter_mut().for_each(|v| *v = 0xffff);
         self.pending_msi = None;
         let _ = self.disk.sync();
     }

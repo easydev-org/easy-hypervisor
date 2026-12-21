@@ -90,15 +90,16 @@ pub(crate) fn legacy_write_impl<M: GuestMem>(&mut self, offset: u64, data: &[u8]
             let desc = (self.legacy_pfn as u64) << 12;
             let avail = desc + 16 * qsz;
             let used = (avail + 4 + 2 * qsz + 4095) & !4095u64;
-            self.queue.num = QUEUE_MAX;
-            self.queue.desc = desc;
-            self.queue.avail = avail;
-            self.queue.used = used;
+            let q = &mut self.queues[0];
+            q.num = QUEUE_MAX;
+            q.desc = desc;
+            q.avail = avail;
+            q.used = used;
         }
         0x0e..=0x0f => self.legacy_queue_select = pc::u16_at(data),
         0x10..=0x11 => {
             // Queue notify: service the legacy queue (only queue 0 exists).
-            self.queue.ready = true;
+            self.queues[0].ready = true;
             self.process(mem);
             if self.legacy_mode {
                 // Legacy INTx: a completed request sets the ISR used bit and asserts INTA. The
@@ -115,14 +116,14 @@ pub(crate) fn legacy_write_impl<M: GuestMem>(&mut self, offset: u64, data: &[u8]
         0x16..=0x17 if self.msix_enable => {
             // Legacy MSI-X queue vector selector -> the vector the queue raises on completion.
             self.legacy_queue_vector = pc::u16_at(data);
-            self.queue_msix_vector = self.legacy_queue_vector;
+            if let Some(slot) = self.queue_msix_vector.get_mut(0) { *slot = self.legacy_queue_vector; }
         }
         0x12 => {
             if !data.is_empty() {
                 self.device_status = data[0];
                 if self.device_status == 0 {
                     self.legacy_pfn = 0;
-                    self.queue = Queue {
+                    self.queues[0] = Queue {
                         notify_off: 0,
                         ..Default::default()
                     };

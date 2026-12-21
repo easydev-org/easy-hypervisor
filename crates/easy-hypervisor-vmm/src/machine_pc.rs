@@ -328,13 +328,14 @@ impl MicroVm {
                             Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_BLK_GSI)),
                         );
                     } else {
-                        br.add(
-                            p.bus,
-                            p.dev,
-                            p.func,
+                        let dev = if config.storage.queues > 1 && !layout.blk_legacy {
+                            crate::make_virtio_blk_mq(ifile, PCI_BLK_GSI, config.storage.queues)
+                                .map_err(|e| VmmError::Load(format!("virtio-pci-blk(mq): {e}")))?
+                        } else {
                             crate::make_virtio_blk(ifile, PCI_BLK_GSI, layout.blk_legacy)
-                                .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
-                        );
+                                .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?
+                        };
+                        br.add(p.bus, p.dev, p.func, dev);
                     }
                 }
                 #[cfg(not(feature = "dev-virtio-blk"))]
@@ -1310,13 +1311,14 @@ impl MicroVm {
                         Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_BLK_GSI)),
                     );
                 } else {
-                    br.add(
-                        bp.bus,
-                        bp.dev,
-                        bp.func,
+                    let dev = if config.storage.queues > 1 && !layout.blk_legacy {
+                        crate::make_virtio_blk_mq(ifile, PCI_BLK_GSI, config.storage.queues)
+                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk(mq): {e}")))?
+                    } else {
                         crate::make_virtio_blk(ifile, PCI_BLK_GSI, layout.blk_legacy)
-                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
-                    );
+                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?
+                    };
+                    br.add(bp.bus, bp.dev, bp.func, dev);
                 }
             }
             #[cfg(not(feature = "dev-virtio-blk"))]
