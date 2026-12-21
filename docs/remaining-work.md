@@ -91,11 +91,12 @@
     相关过时注释已清理（`05ece26`）。
   - 设备侧完成通知均为事件驱动：virtio-blk io_uring worker（eventfd + `submit_and_wait`）、
     net_forward/slirp 读线程 `notify_wake`、vhost-user call eventfd（reactor / 直接 irqfd）。
+  - **pause/snapshot 的 sleep-spin 已去掉**（`3dd0da8`）：`VmContext::pause_cv` condvar，由
+    `resume_vm` 和 `snapshot::request_save/load` 唤醒（20 ms 超时兜底检查 shutdown），AP park 循环同样。
   - 剩余（未做，属大改）：把 `PollToken`/`defer.rs` 接入 `VirtioDevice::notify` 路径，让 VP 循环
-    `await` 单个慢设备完成（目前是 `notify_wake` + 下一轮 `drive_irq_lines` 回收），以及把
-    pause/snapshot 的 5ms sleep 循环换成 `vp_yield` 驱动。这不影响功能正确性，属性能/结构优化；
-    风险：BSP/AP 分发闭包签名、virtio-blk/net/gpu 多设备状态机都要改，需要逐步提交并每步跑
-    smoke。
+    `await` 单个慢设备完成（目前是 `notify_wake` + 下一轮 `drive_irq_lines` 回收）。这不影响功能
+    正确性，属性能/结构优化；风险：BSP/AP 分发闭包签名、virtio-blk/net/gpu 多设备状态机都要改，
+    需要逐步提交并每步跑 smoke。
 - **验收（剩余部分）**：慢设备完成路径为 future await；pause/snapshot 无 sleep-spin；23/23
   smoke 不变。
 
