@@ -183,7 +183,7 @@
 
 | 事项 | 说明 | 工作量 |
 |---|---|---|
-| 编译 warning 清理 | `crates/easy-hypervisor-vmm` 约 80+ unused import/dead code warning | 小（0.5 天） |
+| 编译 warning 清理 | **部分完成**：267 → 218（去掉 23 个 unused mut + 49 个 unused import，测试全过）；剩余主要为 dead_code/unreachable pub（设备寄存器常量、测试辅助） | 小（按需继续） |
 | 文档同步 | `docs/openvmm-architecture-priority.md` 的“快照仅 BSP”已过时；`docs/vhost-user-design.md` 的 V4/V5 实测数据（延迟/吞吐对比）尚未补；`docs/async-rewrite.md` 进度 | 小 |
 | 快照 v3 剩余设备 | PCI 设备状态目前覆盖 virtio blk/legacy/net/gpu/vhost-user；AHCI/NVMe/xHCI/e1000 等的 `snapshot_state` 仍为默认 `None`（`Devices::snapshot_state` 对这些设备不保存内部状态） | 中（按需） |
 | 设备 fuzz 扩展 | 覆盖新增设备（vhost-user、virtio-fs/9p/scsi/pmem/mem、xHCI） | 小–中 |
