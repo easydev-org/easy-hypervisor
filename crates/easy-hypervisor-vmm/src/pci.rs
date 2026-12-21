@@ -748,6 +748,13 @@ pub struct PciBridge<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap> {
     pub addr_latch: u32,
     /// Interrupt fallback policy applied to every device added to this bridge.
     pub irq_policy: IrqPolicy,
+    /// True if ANY slot has an I/O-space BAR. Lets the PIO fast paths skip the full slot scan
+    /// (`find_io`) on every guest port access when no device uses I/O BARs (the common modern-PCI
+    /// case: only virtio-blk/net/gpu + NVMe/AHCI, all MMIO). MEASURED: q35 serial was ~1.8x slower
+    /// than microvm because every COM1 byte exit walked all PCI slots twice (read+write).
+    pub has_io_bars: bool,
+    /// True if ANY slot has a memory BAR (fast-path for `find_mmio`).
+    pub has_mmio_bars: bool,
 }
 
 impl<M: crate::hv::GuestMem> PciBridge<M> {
@@ -756,6 +763,8 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             slots: Vec::new(),
             addr_latch: 0,
             irq_policy: IrqPolicy::default(),
+            has_io_bars: false,
+            has_mmio_bars: false,
         }
     }
 
@@ -765,12 +774,20 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             slots: Vec::new(),
             addr_latch: 0,
             irq_policy: policy,
+            has_io_bars: false,
+            has_mmio_bars: false,
         }
     }
 
     pub fn add(&mut self, bus: u8, dev: u8, func: u8, mut dev_obj: Box<dyn PciDevice<M>>) {
         dev_obj.set_irq_policy(self.irq_policy);
         let bars = dev_obj.bars();
+        if bars.iter().any(|b| b.is_io) {
+            self.has_io_bars = true;
+        }
+        if bars.iter().any(|b| !b.is_io) {
+            self.has_mmio_bars = true;
+        }
         self.slots.push(Slot {
             bus,
             dev,
@@ -1135,6 +1152,9 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
     /// Route an MMIO access to the function whose memory BAR contains `addr`. Returns Some(bar_index,
     /// offset) if matched.
     pub fn find_mmio(&self, addr: u64) -> Option<(usize, u8, u64)> {
+        if !self.has_mmio_bars {
+            return None;
+        }
         for (si, slot) in self.slots.iter().enumerate() {
             for (bi, bar) in slot.bars.iter().enumerate() {
                 if !bar.is_io && bar.size > 0 && addr >= bar.base && addr < bar.base + bar.size {
@@ -1149,6 +1169,9 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
     /// Some(slot_index, bar_index, offset) if matched. Legacy virtio-0.9.5 uses an I/O BAR (OVMF's
     /// VirtioPciDevice reads it via PciIo->Io), so devices with a legacy I/O BAR are reached here.
     pub fn find_io(&self, port: u16) -> Option<(usize, u8, u64)> {
+        if !self.has_io_bars {
+            return None;
+        }
         let addr = port as u64;
         for (si, slot) in self.slots.iter().enumerate() {
             for (bi, bar) in slot.bars.iter().enumerate() {

@@ -212,7 +212,7 @@ impl VirtioVsockCore {
                             let inbox = self.inbound.clone();
                             let gp = gport;
                             std::thread::spawn(move || {
-                                let mut buf = [0u8; 4096];
+                                let mut buf = [0u8; 64 * 1024];
                                 loop {
                                     match rd.read(&mut buf) {
                                         Ok(0) | Err(_) => break,
@@ -256,7 +256,7 @@ impl VirtioVsockCore {
                     // still keeping the 256 KiB receive window far from full). The guest also reports
                     // its own fwd_cnt on every packet, and the flush at EOF/credit-request covers the
                     // tail. MEASURED: without any CREDIT_UPDATE a 1 MiB write stopped at 262144 bytes.
-                    let cu = if c.rx_cnt.wrapping_sub(c.last_credit) >= 64 * 1024 {
+                    let cu = if c.rx_cnt.wrapping_sub(c.last_credit) >= 128 * 1024 {
                         c.last_credit = c.rx_cnt;
                         Some((self.guest_cid, c.host_port, c.guest_port, c.rx_cnt))
                     } else { None };
@@ -360,7 +360,7 @@ impl VirtioVsockCore {
                 if credit == 0 {
                     continue;
                 }
-                let n = c.to_guest.len().min(16 * 1024).min(credit);
+                let n = c.to_guest.len().min(64 * 1024).min(credit);
                 let chunk: Vec<u8> = c.to_guest.drain(..n).collect();
                 c.tx_cnt = c.tx_cnt.wrapping_add(chunk.len() as u32);
                 let h = VsockHdr {
