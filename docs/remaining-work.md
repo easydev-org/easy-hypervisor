@@ -5,8 +5,9 @@
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。
 >
 > **最新基线（2026-12-21）**：全量 smoke `50752506710` 23/23 成功（artifact `17417460268` 来自
-> `376d39e`，含 microvm blk MQ）；`ci` 对 `376d39e` 通过。单元测试 356 lib + 9 fuzz 全过。
-> 另：`ehyp` 已支持 `[sandbox] strict` 的 smoke 变体（`EHYP_SANDBOX=1`）。
+> `376d39e`，含 microvm blk MQ）；`ci` 对 `376d39e`/`dfa65f4` 通过。单元测试 356 lib + 9 fuzz 全过。
+> 另：带 `[sandbox] strict = true`（serve 进程内路径真实启用 Landlock+seccomp）的全量 smoke
+> `50754648099` 也 **23/23 成功**（artifact 来自 `dfa65f4`）。
 > 已完成的新增项：slirp UDP/DNS/ICMP + 端口转发（`7dd3928`、`8a17c46`）、xHCI CA/Stop（`5958bce`）、
 > vhost-user MQ（`95a6b78`）、通用 vhost-user-device（`e2afc7f`）、vhost-user fuzz（`a4d0d2c`）、
 > balloon stats + fs xattr（`49a85d5`）、gpu 多 scanout（`f03561f`）、GPA_ADDRESSES（`d8b245e`）、
