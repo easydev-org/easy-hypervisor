@@ -1042,16 +1042,16 @@ impl MicroVm {
         #[cfg(feature = "dev-virtio-blk")]
         if !crate::envcfg::flag("EASY_HYPERVISOR_BLK_SYNC") {
             let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-            let fds = d.pci.as_ref().and_then(|br| {
+            let (fds, dma_binding) = d.pci.as_ref().and_then(|br| {
                 br.slots.iter().find_map(|sl| {
                     let info = sl.dev_obj.device_id();
                     if info == 0x1042 || info == 0x1001 {
-                        sl.dev_obj.blk_worker_fds()
+                        sl.dev_obj.blk_worker_fds().map(|f| (f, sl.dev_obj.iommu_binding()))
                     } else {
                         None
                     }
                 })
-            });
+            }).map(|(f, b)| (Some(f), b)).unwrap_or((None, None));
             if let Some((fd_buf, fd_dir)) = fds {
                 let shared = std::sync::Arc::new(crate::virtio_blk_worker::Shared {
                     geom: std::sync::Mutex::new(Default::default()),
@@ -1062,7 +1062,12 @@ impl MicroVm {
                     // No GSI irqfd here: PCI virtio-blk delivers via MSI-X message (the run loop's
                     // drain_pci_msi) or INTx line; the worker's notify_wake fallback wakes the loop.
                     use std::os::unix::io::AsRawFd;
-                    match crate::virtio_blk_worker::spawn(self.memory.clone(), fd_buf, fd_dir, notify.as_raw_fd(), shared.clone(), -1) {
+                    // Behind a virtio-iommu the worker gets an IommuView over the same guest RAM so
+                    // every ring/descriptor/data DMA goes through the guest-programmed IOVA mappings.
+                    let dma_view = dma_binding.map(|(ep, st)| {
+                        crate::virtio_iommu::IommuView::new(self.memory.clone(), ep, st)
+                    });
+                    match crate::virtio_blk_worker::spawn_with_dma(self.memory.clone(), fd_buf, fd_dir, notify.as_raw_fd(), shared.clone(), -1, dma_view) {
                         Ok(w) => {
                             if let Some(br) = d.pci.as_mut() {
                                 for sl in br.slots.iter_mut() {

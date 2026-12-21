@@ -140,6 +140,8 @@ pub struct VirtioPciBlk {
     /// Pending MSI to deliver when the worker completes a batch (taken by the run loop's
     /// drain_pci_msi). Separate from `pending_msi` so a worker completion never clobbers a BAR-write MSI.
     worker_msi: Option<(u64, u32)>,
+    /// Last worker used_seq for which an MSI was armed (avoids re-signalling every exit).
+    worker_armed_seq: u32,
     /// GSI the legacy INTx line asserts on (ACPI _PRT dev 2 pin INTA).
     gsi: u32,
     /// Legacy INTx pending (set on completion; cleared when the guest reads ISR).
@@ -224,6 +226,7 @@ impl VirtioPciBlk {
             legacy_queue_vector: 0xffff,
             worker: None,
             worker_msi: None,
+            worker_armed_seq: 0,
             legacy_mode,
             gsi,
             legacy_irq: false,
@@ -385,6 +388,14 @@ impl PciDeviceInfo for VirtioPciBlk {
                         self.legacy_isr = 0;
                         self.legacy_irq = false;
                     }
+                    // Acknowledge the async worker's completion batch. The guest reads ISR (or, in
+                    // MSI-X mode, the driver still reads it as part of the modern ISR handshake)
+                    // once per completion; without this `poll_pci_dma` re-armed the MSI on EVERY
+                    // vCPU exit after the first worker completion (per-exit signal_msi + kick_bsp).
+                    if let Some(w) = self.worker.as_ref() {
+                        let cur = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
+                        w.shared.acked_seq.store(cur, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
             }
             // NOTIFY reads as zero; anything else 0.
@@ -444,11 +455,12 @@ impl PciDeviceInfo for VirtioPciBlk {
         // an unacknowledged completion into an MSI-X message. With a worker installed, the notify
         // vmexit is bypassed by the KVM ioeventfd, so this is the only place the MSI is raised.
         let Some(w) = self.worker.as_ref() else { return false; };
-        let pending = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
-            != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst);
-        if !pending {
+        let seq = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
+        let pending = seq != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst);
+        if !pending || seq == self.worker_armed_seq {
             return false;
         }
+        self.worker_armed_seq = seq;
         if self.msix_enable && !self.msix_function_mask {
             if let Some(msg) = pc::msi_for(&self.msix_table, &self.queue_msix_vector, 0, true, false) {
                 self.worker_msi = Some(msg);

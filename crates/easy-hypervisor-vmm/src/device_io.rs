@@ -600,32 +600,13 @@ impl Devices {
                 // 0x1021 two million times). COM1 is answered by the 16550A model; every other port
                 // returns 0xFF ("nothing there") - the honest value of an absent device - and we
                 if let Some(off) = uart8250::port_offset(addr) {
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
-                        // IIR(2)=no-int; else 0.
-                        let rxbyte = self
-                            .serial_rx
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .pop_front();
-                        let v = match off {
-                            0 => rxbyte.unwrap_or(0),
-                            1 => 0,
-                            2 => 0x01,
-                            5 => {
-                                if rxbyte.is_some() {
-                                    0x61
-                                } else {
-                                    0x60
-                                }
-                            }
-                            _ => 0,
-                        };
-                        for b in data.iter_mut() {
-                            *b = v;
-                        }
-                        return ExitAction::Continue;
-                    }
+                    // NOTE: do NOT take a DEBUG-only shortcut here. A `if DEBUG { return canned bytes }`
+                    // branch used to sit here: running with RUST_LOG=debug then bypassed the 16550A
+                    // register model entirely (no RX FIFO, no IIR ack, no IRQ line clear) and a guest
+                    // writing/reading the console stalled before its first byte (MEASURED: serial
+                    // benchmark never reached BENCHREADY under RUST_LOG=debug, while it worked at info).
+                    // The register model must be authoritative in every log level; only the trace tee
+                    // below is debug-gated.
                     // Move any pending typed input from the serial_rx queue into the UART's RX FIFO
                     // (the crate owns the FIFO, LSR.DR and RBR pop semantics), then read the bank.
                     let incoming: Vec<u8> = {

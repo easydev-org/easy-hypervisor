@@ -11,7 +11,54 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::GuestMemoryMmap;
+use crate::hv::{GuestMem, HvError};
+
+/// Guest-memory handle for the worker: plain host RAM, or a DMA view translating through a
+/// virtio-iommu when the block device is behind one.
+pub enum WorkerMem {
+    Plain(Arc<GuestMemoryMmap>),
+    Iommu(crate::virtio_iommu::IommuView),
+}
+
+impl WorkerMem {
+    fn plain(&self) -> Option<&GuestMemoryMmap> {
+        match self {
+            WorkerMem::Plain(m) => Some(m),
+            WorkerMem::Iommu(_) => None,
+        }
+    }
+}
+
+impl GuestMem for WorkerMem {
+    fn write_u64(&self, gpa: u64, value: u64) -> Result<(), HvError> {
+        match self { WorkerMem::Plain(m) => m.write_u64(gpa, value), WorkerMem::Iommu(v) => v.write_u64(gpa, value) }
+    }
+    fn write_bytes(&self, gpa: u64, bytes: &[u8]) -> Result<(), HvError> {
+        match self { WorkerMem::Plain(m) => m.write_bytes(gpa, bytes), WorkerMem::Iommu(v) => v.write_bytes(gpa, bytes) }
+    }
+    fn read_u64(&self, gpa: u64) -> Result<u64, HvError> {
+        match self { WorkerMem::Plain(m) => m.read_u64(gpa), WorkerMem::Iommu(v) => v.read_u64(gpa) }
+    }
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), HvError> {
+        match self { WorkerMem::Plain(m) => m.read_bytes(gpa, buf), WorkerMem::Iommu(v) => v.read_bytes(gpa, buf) }
+    }
+    fn read_u8(&self, gpa: u64) -> Result<u8, HvError> {
+        match self { WorkerMem::Plain(m) => m.read_u8(gpa), WorkerMem::Iommu(v) => v.read_u8(gpa) }
+    }
+    fn write_u8(&self, gpa: u64, b: u8) -> Result<(), HvError> {
+        match self { WorkerMem::Plain(m) => m.write_u8(gpa, b), WorkerMem::Iommu(v) => v.write_u8(gpa, b) }
+    }
+    fn size(&self) -> u64 {
+        match self { WorkerMem::Plain(m) => m.size(), WorkerMem::Iommu(v) => v.size() }
+    }
+    fn host_slice(&self, gpa: u64, len: usize) -> Option<&[u8]> {
+        match self { WorkerMem::Plain(m) => m.host_slice(gpa, len), WorkerMem::Iommu(v) => v.host_slice(gpa, len) }
+    }
+    fn host_slice_mut(&self, gpa: u64, len: usize) -> Option<&mut [u8]> {
+        match self { WorkerMem::Plain(m) => m.host_slice_mut(gpa, len), WorkerMem::Iommu(v) => v.host_slice_mut(gpa, len) }
+    }
+}
 
 use crate::virtio_ring::{Desc, Ring, QUEUE_MAX};
 
@@ -45,6 +92,9 @@ pub struct BlkWorker {
     notify: Option<vmm_sys_util::eventfd::EventFd>,
     /// The guest-kick eventfd passed to spawn (registered as the KVM ioeventfd for QUEUE_NOTIFY).
     guest_kick: RawFd,
+    /// Optional IOMMU translator (when the device is behind a virtio-iommu): DMA addresses in the
+    /// virtqueue are IOVAs and must be translated to guest-physical before touching guest RAM.
+    dma: Option<crate::virtio_iommu::IommuView>,
 }
 
 impl BlkWorker {
@@ -57,7 +107,8 @@ impl BlkWorker {
             let _ = n.write(1);
         }
     }
-    /// The guest-kick eventfd (ioeventfd datamatch 0), for KVM ioeventfd registration.
+    /// Attach an IOMMU translator (device behind virtio-iommu). Must be called before the worker
+    /// starts servicing queues; the worker reads it at start via `spawn_with_dma`.
     pub fn kick_fd(&self) -> Option<RawFd> {
         if self.guest_kick >= 0 { Some(self.guest_kick) } else { None }
     }
@@ -71,24 +122,45 @@ pub fn spawn(
     shared: Arc<Shared>,
     irq_fd: RawFd,
 ) -> std::io::Result<BlkWorker> {
+    spawn_with_dma(mem, fd_buf, fd_dir, notify_fd, shared, irq_fd, None)
+}
+
+/// Like [`spawn`] but with an optional IOMMU translator for devices behind a virtio-iommu. All DMA
+/// addresses in the queue (rings, descriptors, data buffers) are translated through `dma` before
+/// guest memory is touched.
+pub fn spawn_with_dma(
+    mem: Arc<GuestMemoryMmap>,
+    fd_buf: RawFd,
+    fd_dir: Option<RawFd>,
+    notify_fd: RawFd,
+    shared: Arc<Shared>,
+    irq_fd: RawFd,
+    dma: Option<crate::virtio_iommu::IommuView>,
+) -> std::io::Result<BlkWorker> {
     let notify = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).ok();
     let wake_fd = notify.as_ref().map(|e| e.as_raw_fd());
     let shared_w = shared.clone();
     std::thread::Builder::new()
         .name("virtio-blk-io".into())
-        .spawn(move || worker_main(mem, fd_buf, fd_dir, notify_fd, wake_fd, shared_w, irq_fd))?;
-    Ok(BlkWorker { shared, notify, guest_kick: notify_fd })
+        .spawn(move || worker_main(mem, fd_buf, fd_dir, notify_fd, wake_fd, shared_w, irq_fd, dma))?;
+    Ok(BlkWorker { shared, notify, guest_kick: notify_fd, dma: None })
 }
 
 fn worker_main(
-    mem: Arc<GuestMemoryMmap>,
+    mem_plain: Arc<GuestMemoryMmap>,
     fd_buf: RawFd,
     fd_dir: Option<RawFd>,
     notify_fd: RawFd,
     wake_fd: Option<RawFd>,
     shared: Arc<Shared>,
     irq_fd: RawFd,
+    dma: Option<crate::virtio_iommu::IommuView>,
 ) {
+    let mem: WorkerMem = match dma {
+        Some(v) => WorkerMem::Iommu(v),
+        None => WorkerMem::Plain(mem_plain),
+    };
+    let mem = Arc::new(mem);
     let mut ring = match io_uring::IoUring::new(QUEUE_MAX as u32) {
         Ok(r) => r,
         Err(e) => {
@@ -190,7 +262,7 @@ fn worker_main(
                 if let Some(pos) = inflight.iter().position(|(h, _, _, _)| *h == head) {
                     let (h, addr, sw, used) = inflight.remove(pos);
                     if sw {
-                        let _ = mem.write_obj(if ok { 0u8 } else { 1u8 }, GuestAddress(addr));
+                        let _ = GuestMem::write_u8(&*mem, addr, if ok { 0u8 } else { 1u8 });
                     }
                     let _ = q.post_used(&*mem, h, used);
                     posted = true;
@@ -212,7 +284,7 @@ fn worker_main(
                         continue;
                     }
                     let mut hdr = [0u8; 16];
-                    let _ = mem.read_slice(&mut hdr, GuestAddress(chain[0].addr));
+                    let _ = GuestMem::read_bytes(&*mem, chain[0].addr, &mut hdr);
                     let req_type = crate::virtio_ring::le_u32(&hdr, 0).unwrap_or(u32::MAX);
                     let sector = crate::virtio_ring::le_u64(&hdr, 8).unwrap_or(0);
                     let status_desc = *chain.last().unwrap();
@@ -222,18 +294,14 @@ fn worker_main(
                     let mut overlapped = false;
                     if (is_in || is_out) && data.len() == 1 {
                         let d = data[0];
-                        let mut slices = GuestMemoryBackend::get_slices(&*mem, GuestAddress(d.addr), d.len as usize);
-                        let f0 = slices.next();
-                        if matches!((&f0, slices.next()), (Some(Ok(_)), None)) {
-                            if let Some(Ok(vs)) = f0 {
-                                let (ptr, glen) = if is_out {
-                                    let g = vs.ptr_guard();
-                                    (g.as_ptr() as *const u8 as usize, g.len())
+                        {
+                            {
+                                let host = if is_out {
+                                    mem.host_slice(d.addr, d.len as usize).map(|s| s.as_ptr() as usize)
                                 } else {
-                                    let g = vs.ptr_guard_mut();
-                                    (g.as_ptr() as *const u8 as usize, g.len())
+                                    mem.host_slice_mut(d.addr, d.len as usize).map(|s| s.as_mut_ptr() as usize)
                                 };
-                                if glen >= d.len as usize {
+                                if let Some(ptr) = host {
                                     let off = sector * SECTOR;
                                     // O_DIRECT (fd_dir) is deliberately NOT used here. io_uring + O_DIRECT
                                     // on a reflink overlay / sparse file can leave a request permanently
@@ -267,7 +335,7 @@ fn worker_main(
                     if !overlapped {
                         let used = inline_complete(&*mem, fd_buf, chain);
                         if status_desc.flags & 2 != 0 {
-                            let _ = mem.write_obj(0u8, GuestAddress(status_desc.addr));
+                            let _ = GuestMem::write_u8(&*mem, status_desc.addr, 0u8);
                         }
                         let _ = q.post_used(&*mem, *head, used);
                         posted = true;
@@ -309,12 +377,12 @@ fn worker_main(
 }
 
 /// Serve a non-overlappable chain synchronously via pread/pwrite; return used length.
-fn inline_complete(mem: &GuestMemoryMmap, fd: RawFd, chain: &[Desc]) -> u32 {
+fn inline_complete<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> u32 {
     if chain.len() < 2 {
         return 0;
     }
     let mut hdr = [0u8; 16];
-    let _ = mem.read_slice(&mut hdr, GuestAddress(chain[0].addr));
+    let _ = mem.read_bytes(chain[0].addr, &mut hdr);
     let req_type = crate::virtio_ring::le_u32(&hdr, 0).unwrap_or(u32::MAX);
     let sector = crate::virtio_ring::le_u64(&hdr, 8).unwrap_or(0);
     let status_desc = *chain.last().unwrap();
@@ -331,7 +399,7 @@ fn inline_complete(mem: &GuestMemoryMmap, fd: RawFd, chain: &[Desc]) -> u32 {
                     if is_in {
                         libc::pread(fd, buf.as_mut_ptr() as *mut _, buf.len(), off as libc::off_t)
                     } else {
-                        let _ = mem.read_slice(&mut buf, GuestAddress(d.addr));
+                        let _ = mem.read_bytes(d.addr, &mut buf);
                         libc::pwrite(fd, buf.as_ptr() as *const _, buf.len(), off as libc::off_t)
                     }
                 };
@@ -340,7 +408,7 @@ fn inline_complete(mem: &GuestMemoryMmap, fd: RawFd, chain: &[Desc]) -> u32 {
                     break;
                 }
                 if is_in {
-                    let _ = mem.write_slice(&buf, GuestAddress(d.addr));
+                    let _ = mem.write_bytes(d.addr, &buf);
                 }
                 off += d.len as u64;
             }
@@ -354,7 +422,7 @@ fn inline_complete(mem: &GuestMemoryMmap, fd: RawFd, chain: &[Desc]) -> u32 {
         _ => status = 2,
     }
     if status_desc.flags & 2 != 0 {
-        let _ = mem.write_obj(status, GuestAddress(status_desc.addr));
+        let _ = mem.write_u8(status_desc.addr, status);
     }
     if req_type == 0 {
         data.iter().map(|d| d.len).sum::<u32>() + 1

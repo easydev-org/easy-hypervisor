@@ -567,6 +567,143 @@ impl<M: GuestMem> IommuMem<M> {
     }
 }
 
+/// A `GuestMem` view that translates every guest address through a virtio-iommu endpoint first.
+/// Used by background workers (virtio-blk io_uring) whose device sits behind a virtio-iommu, so
+/// ring/descriptor/data DMA all go through the guest-programmed IOVA mappings. Translation uses the
+/// same generation-keyed cache as `IommuMem`.
+pub struct IommuView {
+    inner: Arc<vm_memory::GuestMemoryMmap>,
+    endpoint: u32,
+    state: Arc<Mutex<IommuState>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    cache: std::sync::Mutex<Option<(u64, u64, u64)>>,
+}
+
+impl IommuView {
+    pub fn new(
+        inner: Arc<vm_memory::GuestMemoryMmap>,
+        endpoint: u32,
+        state: Arc<Mutex<IommuState>>,
+    ) -> Self {
+        let generation = state.lock().unwrap_or_else(|e| e.into_inner()).generation.clone();
+        IommuView { inner, endpoint, state, generation, cache: std::sync::Mutex::new(None) }
+    }
+
+    fn translate_cached(&self, iova: u64) -> Result<u64, HvError> {
+        let page = iova & !(PAGE_SIZE - 1);
+        let off = iova - page;
+        let gen = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        if let Some((g, ip, pp)) = *self.cache.lock().unwrap_or_else(|e| e.into_inner()) {
+            if g == gen && ip == page {
+                return Ok(pp + off);
+            }
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.translate(self.endpoint, iova) {
+            Some(pa) => {
+                let base = page;
+                let base_pa = pa - off;
+                if st.translate(self.endpoint, base + PAGE_SIZE - 1) == Some(base_pa + PAGE_SIZE - 1) {
+                    *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, base, base_pa));
+                }
+                Ok(pa)
+            }
+            None => {
+                tracing::warn!(endpoint = format!("{:#x}", self.endpoint), iova = format!("{iova:#x}"), "virtio-iommu: unmapped iova (worker DMA fault)");
+                st.record_fault(self.endpoint, iova, false);
+                Err(HvError::Backend(format!("virtio-iommu: unmapped iova {iova:#x}")))
+            }
+        }
+    }
+
+    /// Translate a contiguous IOVA range. Only contiguous mappings are supported (same rule as IommuMem).
+    fn translate_range(&self, iova: u64, len: usize) -> Result<u64, HvError> {
+        if len == 0 {
+            return self.translate_cached(iova);
+        }
+        let page = iova & !(PAGE_SIZE - 1);
+        if iova + (len as u64) <= page + PAGE_SIZE {
+            return self.translate_cached(iova);
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let base = st.translate(self.endpoint, iova).ok_or_else(|| {
+            HvError::Backend(format!("virtio-iommu: unmapped iova {iova:#x}"))
+        })?;
+        let last = iova + (len as u64 - 1);
+        if st.translate(self.endpoint, iova) == Some(iova) && st.translate(self.endpoint, last) == Some(last) {
+            return Ok(iova);
+        }
+        if let Some(end_phys) = st.translate(self.endpoint, last) {
+            if end_phys == base + (last - iova) {
+                return Ok(base);
+            }
+        }
+        // Walk contiguous mappings.
+        let mut pos = iova;
+        let mut expect = base;
+        while pos <= last {
+            let Some(phys) = st.translate(self.endpoint, pos) else {
+                return Err(HvError::Backend(format!("virtio-iommu: unmapped page {pos:#x}")));
+            };
+            if phys != expect {
+                return Err(HvError::Backend(format!("virtio-iommu: non-contiguous range at {pos:#x}")));
+            }
+            let next = st.mapping_end(self.endpoint, pos).map(|e| e + 1).unwrap_or(last + 1);
+            let step = next.min(last + 1).saturating_sub(pos);
+            expect += step;
+            pos = pos.saturating_add(step);
+            if step == 0 {
+                break;
+            }
+        }
+        Ok(base)
+    }
+}
+
+impl GuestMem for IommuView {
+    fn write_u64(&self, gpa: u64, value: u64) -> Result<(), HvError> {
+        let pa = self.translate_cached(gpa)?;
+        self.inner.write_u64(pa, value)
+    }
+    fn write_bytes(&self, gpa: u64, bytes: &[u8]) -> Result<(), HvError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let pa = self.translate_range(gpa, bytes.len())?;
+        self.inner.write_bytes(pa, bytes)
+    }
+    fn write_u8(&self, gpa: u64, b: u8) -> Result<(), HvError> {
+        let pa = self.translate_cached(gpa)?;
+        self.inner.write_u8(pa, b)
+    }
+    fn read_u64(&self, gpa: u64) -> Result<u64, HvError> {
+        let pa = self.translate_cached(gpa)?;
+        self.inner.read_u64(pa)
+    }
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), HvError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let pa = self.translate_range(gpa, buf.len())?;
+        self.inner.read_bytes(pa, buf)
+    }
+    fn read_u8(&self, gpa: u64) -> Result<u8, HvError> {
+        let pa = self.translate_cached(gpa)?;
+        self.inner.read_u8(pa)
+    }
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn host_slice(&self, gpa: u64, len: usize) -> Option<&[u8]> {
+        let pa = self.translate_range(gpa, len).ok()?;
+        self.inner.host_slice(pa, len)
+    }
+    fn host_slice_mut(&self, gpa: u64, len: usize) -> Option<&mut [u8]> {
+        let pa = self.translate_range(gpa, len).ok()?;
+        self.inner.host_slice_mut(pa, len)
+    }
+}
+
 impl<M: GuestMem> GuestMem for IommuMem<M> {
     fn write_u64(&self, gpa: u64, value: u64) -> Result<(), HvError> {
         let pa = self.translate_addr(gpa)?;
@@ -601,11 +738,17 @@ impl<M: GuestMem> GuestMem for IommuMem<M> {
     fn size(&self) -> u64 {
         self.inner.size()
     }
-    fn host_slice(&self, _gpa: u64, _len: usize) -> Option<&[u8]> {
-        None
+    fn host_slice(&self, gpa: u64, len: usize) -> Option<&[u8]> {
+        // Zero-copy path: translate the contiguous IOVA range and expose the underlying guest-RAM
+        // slice. Without this every IOMMU-bound DMA fell back to a bounce buffer + copy per request
+        // (MEASURED q35 iommu blk: 1355 MB/s vs qemu 2791, and 2x slower than the same device without
+        // the IOMMU). Returns None on translation failure so callers fall back to the copy path.
+        let pa = self.translate_range(gpa, len).ok()?;
+        self.inner.host_slice(pa, len)
     }
-    fn host_slice_mut(&self, _gpa: u64, _len: usize) -> Option<&mut [u8]> {
-        None
+    fn host_slice_mut(&self, gpa: u64, len: usize) -> Option<&mut [u8]> {
+        let pa = self.translate_range(gpa, len).ok()?;
+        self.inner.host_slice_mut(pa, len)
     }
 }
 
@@ -673,13 +816,13 @@ impl<'a, M: GuestMem> GuestMem for DmaView<'a, M> {
     fn host_slice(&self, gpa: u64, len: usize) -> Option<&[u8]> {
         match self {
             DmaView::Plain(m) => m.host_slice(gpa, len),
-            DmaView::Iommu(_) => None,
+            DmaView::Iommu(m) => m.host_slice(gpa, len),
         }
     }
     fn host_slice_mut(&self, gpa: u64, len: usize) -> Option<&mut [u8]> {
         match self {
             DmaView::Plain(m) => m.host_slice_mut(gpa, len),
-            DmaView::Iommu(_) => None,
+            DmaView::Iommu(m) => m.host_slice_mut(gpa, len),
         }
     }
 }
