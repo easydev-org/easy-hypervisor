@@ -223,6 +223,18 @@ impl VirtioPciNet {
 
     /// Deliver the completion MSI-X for `queue`, if the guest enabled MSI-X and mapped a vector to it.
     /// Reads the table entry and arms `pending_msi` for the run loop to inject via KVM_SIGNAL_MSI.
+    /// Honors VIRTIO_F_EVENT_IDX: when the driver negotiated it and its `used_event` has not been
+    /// passed by the queue's used index, no interrupt is sent.
+    fn raise_queue_msix_ev<M: GuestMem>(&mut self, queue: usize, prev_used: u16, mem: &M) {
+        let allow = self.core.event_idx_allows(queue, prev_used, mem);
+        if !allow {
+            tracing::debug!(queue, prev_used, "EVENT_IDX suppressed interrupt");
+            return;
+        }
+        tracing::debug!(queue, prev_used, "raise_queue_msix_ev -> MSI-X");
+        self.raise_queue_msix(queue);
+    }
+
     fn raise_queue_msix(&mut self, queue: usize) {
         if let Some(msg) = pc::msi_for(
             &self.msix_table,
@@ -377,6 +389,13 @@ impl VirtioPciNet {
                 let mut tx_used = false;
                 let mut rx_used = false;
                 let mut ctrl_used = false;
+                let (tx_q, rx_q) = if qidx < n_data {
+                    if qidx % 2 == 1 { (qidx, qidx - 1) } else { (qidx + 1, qidx) }
+                } else {
+                    (usize::MAX, usize::MAX)
+                };
+                let prev_tx = if tx_q != usize::MAX { self.core.queues.get(tx_q).map(|q| q.indices().1) } else { None };
+                let prev_rx = if rx_q != usize::MAX { self.core.queues.get(rx_q).map(|q| q.indices().1) } else { None };
                 if qidx < n_data {
                     if qidx % 2 == 1 {
                         let (t, r) = self.core.process_tx(qidx / 2, mem);
@@ -391,8 +410,8 @@ impl VirtioPciNet {
                 if self.msix_enable {
                     // MSI-X enabled from the legacy I/O BAR (transitional + NetBSD): raise only the
                     // per-queue vectors whose used ring actually advanced.
-                    if tx_used { self.raise_queue_msix(qidx); }
-                    if rx_used { self.raise_queue_msix(if qidx % 2 == 1 { qidx - 1 } else { qidx }); }
+                    if tx_used { self.raise_queue_msix_ev(tx_q, prev_tx.unwrap_or(0), mem); }
+                    if rx_used { self.raise_queue_msix_ev(rx_q, prev_rx.unwrap_or(0), mem); }
                     if ctrl_used {
                         if self.msix_config < MSIX_ENTRIES as u16 {
                             let e = self.msix_table[self.msix_config as usize];
@@ -795,6 +814,15 @@ impl VirtioPciNet {
                 let mut tx_used = false;
                 let mut rx_used = false;
                 let mut ctrl_used = false;
+                // Capture the paired queues' used indices before processing (EVENT_IDX needs the
+                // transition prev -> cur to decide whether the driver's used_event was crossed).
+                let (tx_q, rx_q) = if idx < n_data {
+                    if idx % 2 == 1 { (idx, idx - 1) } else { (idx + 1, idx) }
+                } else {
+                    (usize::MAX, usize::MAX)
+                };
+                let prev_tx = if tx_q != usize::MAX { self.core.queues.get(tx_q).map(|q| q.indices().1) } else { None };
+                let prev_rx = if rx_q != usize::MAX { self.core.queues.get(rx_q).map(|q| q.indices().1) } else { None };
                 if idx < n_data {
                     if idx % 2 == 1 {
                         let (t, r) = self.core.process_tx(idx / 2, mem);
@@ -809,11 +837,11 @@ impl VirtioPciNet {
                 tracing::debug!(idx, tx_used, rx_used, ctrl_used, "NET notify");
                 if self.msix_enable {
                     if tx_used {
-                        self.raise_queue_msix(idx);
+                        self.raise_queue_msix_ev(tx_q, prev_tx.unwrap_or(0), mem);
                     }
                     if rx_used {
                         // For a TX notify the RX completions live on the paired even queue.
-                        self.raise_queue_msix(if idx % 2 == 1 { idx - 1 } else { idx });
+                        self.raise_queue_msix_ev(rx_q, prev_rx.unwrap_or(0), mem);
                     }
                     if ctrl_used {
                         self.raise_queue_msix(idx);

@@ -259,7 +259,7 @@ impl VirtioNetMmio {
                 // Solaris-family drivers (illumos vioif, Solaris vtionet) set the primary MAC via the
                 // control virtqueue (MAC_ADDR_SET) during bring-up; offer CTRL_VQ+CTRL_RX+CTRL_MAC_ADDR+
                 // MRG_RXBUF (bits 15,17,18,19,23), matching qemu's virtio-net-pci feature set.
-                let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28)
+                let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28) | (1u32 << 29)
                     | (1u32 << 15)   // MRG_RXBUF
                     | (1u32 << 17)   // CTRL_VQ
                     | (1u32 << 18)   // CTRL_RX
@@ -351,6 +351,7 @@ impl VirtioNetMmio {
         });
         self.queues[ctrl_idx] = ring;
         self.mac = new_mac;
+        self.publish_avail_event(mem, ctrl_idx);
         self.raise_interrupt();
         drained.any_used
     }
@@ -358,6 +359,7 @@ impl VirtioNetMmio {
     /// Transmit queue: read frames the guest sent, queue them for loopback RX.
     pub(crate) fn process_tx<M: GuestMem>(&mut self, pair: usize, mem: &M) -> (bool, bool) {
         let tx_q = pair * 2 + 1;
+        let prev_used = self.queues[tx_q].indices().1;
         let mut ring = std::mem::take(&mut self.queues[tx_q]);
         let drained = ring.drain(mem, |_head, chain| {
             // Skip the virtio-net header (first descriptor), gather the frame body.
@@ -461,8 +463,9 @@ impl VirtioNetMmio {
         });
         self.queues[tx_q] = ring;
         // Try to deliver any queued RX frames now that we may have data (all pairs).
+        self.publish_avail_event(mem, tx_q);
         let rx_used = self.pump_all_rx(mem);
-        self.raise_interrupt();
+        self.raise_interrupt_q(mem, tx_q, prev_used);
         (drained.any_used, rx_used)
     }
 
@@ -730,6 +733,7 @@ impl VirtioNetMmio {
         if self.rx_pending.is_empty() {
             return false;
         }
+        let prev_used = self.queues[rx_q].indices().1;
         let mut ring = std::mem::take(&mut self.queues[rx_q]);
         // Serve AT MOST as many buffers as there are frames. Using the unbounded `drain` here consumed
         // every guest-posted RX buffer (up to 256) even when only a couple of frames existed, and then
@@ -783,7 +787,8 @@ impl VirtioNetMmio {
         });
         self.queues[rx_q] = ring;
         tracing::debug!(pending_before=before, delivered, still_pending=self.rx_pending.len(), pair, "PROC_RX");
-        self.raise_interrupt();
+        self.publish_avail_event(mem, rx_q);
+        self.raise_interrupt_q(mem, rx_q, prev_used);
         drained.any_used
     }
 
@@ -856,6 +861,39 @@ impl VirtioNetMmio {
     pub(crate) fn raise_interrupt(&mut self) {
         self.tp.interrupt_status |= 1;
         self.irq_pending = true;
+    }
+
+    /// True when the driver negotiated VIRTIO_F_EVENT_IDX (bit 29).
+    pub(crate) fn event_idx_enabled(&self) -> bool {
+        self.tp.driver_features & (1u64 << 29) != 0
+    }
+
+    /// EVENT_IDX check for queue `qidx` after its used index moved `prev_used -> cur_used`:
+    /// returns false when the driver suppressed interrupts until its `used_event`.
+    pub(crate) fn event_idx_allows<M: GuestMem>(&self, qidx: usize, prev_used: u16, mem: &M) -> bool {
+        if !self.event_idx_enabled() {
+            return true;
+        }
+        let Some(q) = self.queues.get(qidx) else { return true };
+        q.should_notify_event_idx(mem, prev_used, q.indices().1)
+    }
+
+    /// Raise the completion interrupt for queue `qidx` honoring VIRTIO_F_EVENT_IDX when the driver
+    /// negotiated it: the driver suppresses interrupts until `used_event`; otherwise always raise.
+    fn raise_interrupt_q<M: GuestMem>(&mut self, mem: &M, qidx: usize, prev_used: u16) {
+        if !self.event_idx_allows(qidx, prev_used, mem) {
+            return;
+        }
+        self.raise_interrupt();
+    }
+
+    /// Publish avail_event for `qidx` when EVENT_IDX is negotiated (after draining the queue).
+    fn publish_avail_event<M: GuestMem>(&mut self, mem: &M, qidx: usize) {
+        if self.event_idx_enabled() {
+            if let Some(q) = self.queues.get(qidx) {
+                q.publish_avail_event(mem);
+            }
+        }
     }
 }
 
@@ -1012,9 +1050,9 @@ mod tests {
         d.read(DEVICE_FEATURES, &mut f0);
         let f0 = u32::from_le_bytes(f0);
         // MAC(5) | MRG_RXBUF(15) | STATUS(16) | CTRL_VQ(17) | CTRL_RX(18) | CTRL_VLAN(19) |
-        // CTRL_MAC_ADDR(23) | RING_INDIRECT_DESC(28)
+        // CTRL_MAC_ADDR(23) | RING_INDIRECT_DESC(28) | EVENT_IDX(29)
         let expect = (1 << 5) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19)
-            | (1 << 23) | (1 << 28);
+            | (1 << 23) | (1 << 28) | (1 << 29);
         assert_eq!(f0, expect, "feature word 0 golden");
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
         let mut f1 = [0u8; 4];
