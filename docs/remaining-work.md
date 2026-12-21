@@ -27,10 +27,13 @@
 
 ### P1-1 第 3 项：virtio-net slirp 补齐（UDP/DNS/ICMP 出站 + 任意端口转发）
 
-- **现状**：`virtio_net.rs` 的 slirp 只应答 ARP（网关 10.0.2.2 / DNS 10.0.2.3 / 桥接 IP）和
-  DHCP（10.0.2.15/24），以及 `net_forward.rs` 的 **TCP 转发**（`TcpForwarder`，只服务硬编码的
-  反向 agent 端口 47590，`enable_forwarder*`）。没有 UDP、DNS、ICMP（ping）出站，也不支持
-  `[network] forward = ["tcp:...", "udp:..."]` 之类的任意端口转发。
+- **状态（已实现，`7dd3928`）**：`slirp.rs` 增加 UDP 会话表（每个 guest 源端口一个宿主 UDP
+  socket，60s 超时）、DNS 重写（10.0.2.3:53 → /etc/resolv.conf 或 `[network] dns`）、ICMP echo
+  （网关/本地应答，非网关经 unprivileged ICMP socket 转发）；`net_forward.rs` 支持多个静态
+  TCP 转发；`[network] forward = ["tcp:8080:127.0.0.1:80", "udp:5353:..."]` 已接入 q35/microvm。
+- **设计决定（不再新增 NAT/tap 模式）**：不实现 QEMU `-netdev user` 的独立“NAT 模式”或 VMM 内
+  bridge/NAT——`in-process`（slirp）就是唯一用户态 NAT；`vhost-user-net` 是高性能/可插拔路径；
+  现有 `tap`（microvm `[network] tap/up`，仅透传、IP 服务在宿主）保留为可选，不再扩展。
 - **要做什么**：
   1. UDP 出站：把 guest 发往 10.0.2.2/外部的 UDP 数据报经宿主 UDP socket 发出，回包重新封装回
      guest；NAT 表（guest src port -> host socket）与超时回收。

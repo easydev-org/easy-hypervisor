@@ -83,6 +83,14 @@ const MAX_INTRS: u8 = 16;
 // USBCMD bits
 const CMD_RUN: u32 = 1 << 0;
 const CMD_HCRST: u32 = 1 << 1;
+/// Command Ring Control Register bits (xHCI 1.1 §5.4.5).
+const CRCR_RCS: u64 = 1 << 0; // Ring Cycle State
+const CRCR_CS: u64 = 1 << 1;  // Command Stop
+const CRCR_CA: u64 = 1 << 2;  // Command Abort
+const CRCR_CRR: u64 = 1 << 3; // Command Ring Running
+/// Command Completion Event completion codes (xHCI 1.1 §6.4.1).
+const CC_CMD_RING_STOP: u32 = 24;
+const CC_CMD_ABORTED: u32 = 25;
 const CMD_INTE: u32 = 1 << 2;
 const CMD_HSEE: u32 = 1 << 3;
 // USBSTS bits
@@ -623,18 +631,29 @@ impl Xhci {
             return;
         }
         if offset == self.op(OP_CRCR) {
-            // PORT OF qemu: 'xhci->crcr_low = (val & 0xffffffcf) | (xhci->crcr_low & CRCR_CRR);'
-            // MEASURED: ehyp stored the raw value and had NO notion of Command Ring Running (CRR, bit3).
-            // qemu sets CRR in xhci_process_commands and clears it in xhci_stop, and AppleUSBXHCI uses it
-            // to decide whether the command ring is alive -- without it macOS reports
-            //     hardwareExceptionThreadCallGated: 0x40 (command failure)
-            // and then refuses controller power-on with kIOReturnNotReady (0xe00002e9), in a loop.
-            let crr_keep = self.crcr & (1u64 << 3);
+            // Command Ring Control Register. Writing CS (bit1) stops the command ring after the
+            // current command; writing CA (bit2) aborts the in-flight command and stops the ring
+            // (illumos xhci_command_timeout: sets XHCI_CRCR_CA and waits for a Command Completion
+            // Event with CC_CMD_RING_STOP=24). Both clear CRR and produce the stop event. As in
+            // qemu, a plain CRCR write keeps the current CRR value.
             let low = (val as u64) & 0xffff_ffcf;
+            let crr_keep = self.crcr & CRCR_CRR;
+            let cs = low & CRCR_CS != 0;
+            let ca = low & CRCR_CA != 0;
             self.crcr = (self.crcr & 0xffff_ffff_0000_0000) | low | crr_keep;
-            // Diagnostic: macOS's second CRCR after an HCRST is the one that must stay in low RAM;
-            // qemu's trace shows 0x5bc50001 while ehyp was being handed 0xf60fb009 (in the 2-4 GiB
-            // PCI hole, where no KVM memory region exists -> cmd read_trb failed).
+            if cs || ca {
+                self.crcr &= !CRCR_CRR;
+                // Report the stop (and abort of the command at the current dequeue, if any).
+                let addr = self.crcr & 0xffff_ffff_ffff_fff0;
+                if ca {
+                    // A command was in flight when the abort was requested: complete it as ABORTED.
+                    let cmd_ev = self.make_cmd_completion_cc(addr, 0, CC_CMD_ABORTED);
+                    self.post_event(cmd_ev, mem);
+                }
+                let stop_ev = self.make_cmd_completion_cc(addr, 0, CC_CMD_RING_STOP);
+                self.post_event(stop_ev, mem);
+                tracing::info!(cs, ca, crr = false, addr = format!("{addr:#x}"), "xhci: command ring stopped");
+            }
             tracing::info!(val = format!("{:#x}", val), crcr = format!("{:#x}", self.crcr),
                 "xhci: CRCR written");
             return;
@@ -3457,6 +3476,73 @@ mod tests {
         // DBOFF / RTSOFF
         assert_eq!(x.read_reg(DBOFF_OFF), DBOFF_VALUE);
         assert_eq!(x.read_reg(RTSOFF_OFF), RTSOFF_VALUE);
+    }
+
+
+    /// Command Abort (CA) / Command Stop (CS): writing CRCR with CA produces a Command Completion
+    /// Event with CC_CMD_ABORTED for the in-flight command and CC_CMD_RING_STOP, and clears CRR.
+    #[test]
+    fn crcr_command_abort_and_stop_produce_events() {
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20_0000)]).unwrap();
+        let mut x = Xhci::new();
+        // Event ring: ERSTBA -> one segment at 0x10_0000, ERDP at 0x10_0000; 256 event TRBs.
+        // ERST entry: 64-bit base | 16-bit size (in TRBs) | 16-bit reserved.
+        let erst = 0x8000u64;
+        let evseg = 0x10_0000u64;
+        let mut e = [0u8; 16];
+        e[0..8].copy_from_slice(&evseg.to_le_bytes());
+        e[8..10].copy_from_slice(&256u16.to_le_bytes());
+        mem.write_slice(&e, GuestAddress(erst)).unwrap();
+        // Program ERSTSZ (0x1028 -> interrupter 0 at RTSOFF+0x20), ERSTBA, ERDP via mmio.
+        let rtsoff = RTSOFF_VALUE as u64;
+        x.write_reg(rtsoff + 0x20 + 0x08, 1, &mem); // ERSTSZ = 1
+        x.write_reg(rtsoff + 0x20 + 0x10, erst as u32, &mem);
+        x.write_reg(rtsoff + 0x20 + 0x14, (erst >> 32) as u32, &mem);
+        x.write_reg(rtsoff + 0x20 + 0x18, evseg as u32, &mem);
+        x.write_reg(rtsoff + 0x20 + 0x1c, (evseg >> 32) as u32, &mem);
+        // Command ring at 0x2000 with CCS=1 (bit0 set).
+        let crcr = 0x2000u64 | CRCR_RCS;
+        let crcr_off = OP_BASE + OP_CRCR;
+        x.write_reg(crcr_off, crcr as u32, &mem);
+        x.write_reg(crcr_off + 4, (crcr >> 32) as u32, &mem);
+        // Command ring running (set by process_command_ring normally): write USBCMD RS then set CRR
+        // via a NOOP command doorbell path is heavy; directly set the bit via a doorbell-less path:
+        x.crcr |= CRCR_CRR;
+        // Abort: write CRCR with CA set.
+        x.write_reg(crcr_off, (crcr | CRCR_CA) as u32, &mem);
+        assert_eq!(x.crcr & CRCR_CRR, 0, "CRR cleared by abort");
+        // Read the two event TRBs from the event segment.
+        let mut ev0 = [0u8; 16];
+        let mut ev1 = [0u8; 16];
+        mem.read_slice(&mut ev0, GuestAddress(evseg)).unwrap();
+        mem.read_slice(&mut ev1, GuestAddress(evseg + 16)).unwrap();
+        let cc0 = ev0[11]; // DW2[31:24] = byte 11
+        let cc1 = ev1[11];
+        assert_eq!(cc0, CC_CMD_ABORTED as u8, "first event: CC_CMD_ABORTED");
+        assert_eq!(cc1, CC_CMD_RING_STOP as u8, "second event: CC_CMD_RING_STOP");
+        // Both are Command Completion Events (TRB type 33) in DW3[15:10].
+        let ty0 = (u16::from_le_bytes([ev0[12], ev0[13]]) >> 10) & 0x3f;
+        let ty1 = (u16::from_le_bytes([ev1[12], ev1[13]]) >> 10) & 0x3f;
+        assert_eq!(ty0, TRB_CMD_COMPLETION as u16);
+        assert_eq!(ty1, TRB_CMD_COMPLETION as u16);
+        // Command Stop only: one CC_CMD_RING_STOP event.
+        let evseg2 = 0x11_0000u64;
+        let mut e = [0u8; 16];
+        e[0..8].copy_from_slice(&evseg2.to_le_bytes());
+        e[8..10].copy_from_slice(&256u16.to_le_bytes());
+        mem.write_slice(&e, GuestAddress(erst)).unwrap();
+        // Re-program ERSTBA so the controller drops its cached segment (high write resets the ring).
+        x.write_reg(rtsoff + 0x20 + 0x10, erst as u32, &mem);
+        x.write_reg(rtsoff + 0x20 + 0x14, (erst >> 32) as u32, &mem);
+        x.write_reg(rtsoff + 0x20 + 0x18, evseg2 as u32, &mem);
+        x.write_reg(rtsoff + 0x20 + 0x1c, (evseg2 >> 32) as u32, &mem);
+        x.crcr |= CRCR_CRR;
+        x.write_reg(crcr_off, (crcr | CRCR_CS) as u32, &mem);
+        assert_eq!(x.crcr & CRCR_CRR, 0, "CRR cleared by stop");
+        let mut ev = [0u8; 16];
+        mem.read_slice(&mut ev, GuestAddress(evseg2)).unwrap();
+        assert_eq!(ev[11], CC_CMD_RING_STOP as u8, "CS produces CC_CMD_RING_STOP");
     }
 
     #[test]
