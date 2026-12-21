@@ -1,7 +1,6 @@
 //! Disk backing-file helpers (extracted from lib.rs): open a raw/qcow2 disk, and the sparse
 //! reflink-or-copy overlay that avoids a 128 GiB dense copy when FICLONE is unavailable.
 
-use std::os::unix::io::AsRawFd;
 
 /// Open a disk for read+write. When `overlay` is true, the guest must NOT mutate the source image, so
 /// we make a per-boot copy-on-write copy in `work_dir` and open that. We try a reflink (FICLONE) first

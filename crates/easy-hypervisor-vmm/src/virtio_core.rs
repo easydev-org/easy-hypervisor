@@ -22,9 +22,10 @@ use crate::pci::{Bar, IrqPolicy, PciDevice, PciDeviceInfo};
 use crate::virtio_dev::MmioVirtio;
 use crate::virtio_mmio::{self, DevInfo, Transport, WriteOutcome};
 use crate::virtio_pci_common::{
-    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap, COMMON_OFF, DEVICE_CFG_OFF, ISR_OFF,
-    NOTIFY_OFF,
+    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap, NOTIFY_OFF,
 };
+#[cfg(test)]
+use crate::virtio_pci_common::{COMMON_OFF, DEVICE_CFG_OFF, ISR_OFF};
 use crate::virtio_ring::Ring;
 
 /// BAR0 size of the modern PCI transport (common 0x0000, notify 0x1000, isr 0x2000, device 0x3000).

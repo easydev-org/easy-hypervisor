@@ -23,6 +23,7 @@ use crate::hv::GuestMem;
 
 use crate::virtio_ring;
 use crate::virtio_mmio;
+#[cfg(test)]
 use crate::virtio_mmio::{CONFIG_SPACE, DEVICE_FEATURES, DEVICE_FEATURES_SEL, DEVICE_ID, MAGIC, QUEUE_NUM, QUEUE_NUM_MAX, QUEUE_SEL, STATUS, VERSION};
 use crate::virtio_dev::MmioVirtio;
 

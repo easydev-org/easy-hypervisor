@@ -25,7 +25,6 @@ const VIRTIO_CONSOLE_F_MULTIPORT: u32 = 1;
 
 const DEVICE_READY: u16 = 0;
 const PORT_ADD: u16 = 1;
-const PORT_REMOVE: u16 = 2;
 const PORT_READY: u16 = 3;
 const CONSOLE_PORT: u16 = 4;
 const RESIZE: u16 = 5;

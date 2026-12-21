@@ -239,10 +239,8 @@ const VIRTIO_MMIO_LEN: u64 = 0x200;
 const VIRTIO_IRQ_BASE: u32 = 24;
 // Slot 0: virtio-blk.
 const VIRTIO_MMIO_ADDR: u64 = VIRTIO_MMIO_BASE;
-const VIRTIO_GSI: u32 = VIRTIO_IRQ_BASE + 0;
 // Slot 1: virtio-net.
 const VIRTIO_NET_ADDR: u64 = VIRTIO_MMIO_BASE + 1 * VIRTIO_MMIO_LEN;
-const VIRTIO_NET_GSI: u32 = VIRTIO_IRQ_BASE + 1;
 // Slot 2: virtio-gpu.
 const VIRTIO_GPU_ADDR: u64 = VIRTIO_MMIO_BASE + 2 * VIRTIO_MMIO_LEN;
 // Slots 3/4: virtio-input keyboard + tablet (only when EASY_HYPERVISOR_INPUT + display).
@@ -257,7 +255,6 @@ const TPM_TIS_LEN: u64 = 0x1000;
 const TPM_TIS_GSI: u32 = 8;
 // Slot 6: spare slot for a HOT-ADDED virtio-blk (machine.hotplug pre-declares it in the DSDT).
 const VIRTIO_HOTPLUG_ADDR: u64 = VIRTIO_MMIO_BASE + 6 * VIRTIO_MMIO_LEN;
-const VIRTIO_GPU_GSI: u32 = VIRTIO_IRQ_BASE + 2;
 // PCI ECAM window (MCFG). 256MB covers bus 0; a microvm/q35 bus needs far less but ECAM size for one
 // bus is 1MB; we reserve 16MB at 0xB0000000 (below the 4GiB MMIO hole, above RAM at 512MiB).
 const PCI_ECAM_ADDR: u64 = 0xB000_0000;

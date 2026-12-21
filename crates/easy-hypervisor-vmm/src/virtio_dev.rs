@@ -17,7 +17,6 @@
 //! trait non-dispatchable). Async/control methods default to no-ops / None, so a simple synchronous
 //! device only implements `read`/`write`.
 
-use crate::hv::GuestMem;
 use std::os::unix::io::RawFd;
 use vm_memory::GuestMemoryMmap;
 

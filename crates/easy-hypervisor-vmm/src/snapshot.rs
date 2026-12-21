@@ -601,38 +601,38 @@ fn read_struct<R: std::io::Read, T: Copy + Default>(r: &mut R) -> Result<T, Snap
 /// Tiny little-endian writer used by per-device `snapshot_state` implementations.
 pub(crate) struct W(pub Vec<u8>);
 impl W {
-    pub fn new() -> Self { W(Vec::new()) }
-    pub fn u8(&mut self, v: u8) { self.0.push(v); }
-    pub fn bool(&mut self, v: bool) { self.0.push(v as u8); }
-    pub fn u16(&mut self, v: u16) { self.0.extend_from_slice(&v.to_le_bytes()); }
-    pub fn u32(&mut self, v: u32) { self.0.extend_from_slice(&v.to_le_bytes()); }
-    pub fn u64(&mut self, v: u64) { self.0.extend_from_slice(&v.to_le_bytes()); }
-    pub fn bytes(&mut self, b: &[u8]) { self.u32(b.len() as u32); self.0.extend_from_slice(b); }
-    pub fn finished(self) -> Vec<u8> { self.0 }
+    pub(crate) fn new() -> Self { W(Vec::new()) }
+    pub(crate) fn u8(&mut self, v: u8) { self.0.push(v); }
+    pub(crate) fn bool(&mut self, v: bool) { self.0.push(v as u8); }
+    pub(crate) fn u16(&mut self, v: u16) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    pub(crate) fn u32(&mut self, v: u32) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    pub(crate) fn u64(&mut self, v: u64) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    pub(crate) fn bytes(&mut self, b: &[u8]) { self.u32(b.len() as u32); self.0.extend_from_slice(b); }
+    pub(crate) fn finished(self) -> Vec<u8> { self.0 }
 }
 
 /// Tiny little-endian reader paired with [`W`]. Never panics: a short buffer yields `None`.
 pub(crate) struct R<'a>(pub &'a [u8], pub usize);
 impl<'a> R<'a> {
-    pub fn new(b: &'a [u8]) -> Self { R(b, 0) }
-    pub fn u8(&mut self) -> Option<u8> { let v = *self.0.get(self.1)?; self.1 += 1; Some(v) }
-    pub fn bool(&mut self) -> Option<bool> { Some(self.u8()? != 0) }
-    pub fn u16(&mut self) -> Option<u16> {
+    pub(crate) fn new(b: &'a [u8]) -> Self { R(b, 0) }
+    pub(crate) fn u8(&mut self) -> Option<u8> { let v = *self.0.get(self.1)?; self.1 += 1; Some(v) }
+    pub(crate) fn bool(&mut self) -> Option<bool> { Some(self.u8()? != 0) }
+    pub(crate) fn u16(&mut self) -> Option<u16> {
         let b = self.0.get(self.1..self.1 + 2)?;
         self.1 += 2;
         Some(u16::from_le_bytes([b[0], b[1]]))
     }
-    pub fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         let b = self.0.get(self.1..self.1 + 4)?;
         self.1 += 4;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
-    pub fn u64(&mut self) -> Option<u64> {
+    pub(crate) fn u64(&mut self) -> Option<u64> {
         let b = self.0.get(self.1..self.1 + 8)?;
         self.1 += 8;
         Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
-    pub fn bytes(&mut self) -> Option<&'a [u8]> {
+    pub(crate) fn bytes(&mut self) -> Option<&'a [u8]> {
         let n = self.u32()? as usize;
         let b = self.0.get(self.1..self.1 + n)?;
         self.1 += n;

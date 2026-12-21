@@ -68,9 +68,7 @@ const RLINK: u8 = 71;
 const TMKDIR: u8 = 72;
 const RMKDIR: u8 = 73;
 const TXATTRWALK: u8 = 30;
-const RXATTRWALK: u8 = 31;
 const TXATTRCREATE: u8 = 32;
-const RXATTRCREATE: u8 = 33;
 const TLOCK: u8 = 52;
 const RLOCK: u8 = 53;
 const TGETLOCK: u8 = 54;
@@ -81,19 +79,14 @@ const QTDIR: u8 = 0x80;
 const QTFILE: u8 = 0x00;
 const QTSYMLINK: u8 = 0x02;
 
-const ENOENT: u32 = 2;
 const EIO: u32 = 5;
 const EBADF: u32 = 9;
-const EACCES: u32 = 13;
-const EEXIST: u32 = 17;
 const ENOTDIR: u32 = 20;
 const EISDIR: u32 = 21;
 const EINVAL: u32 = 22;
-const ENOTEMPTY: u32 = 39;
 const EROFS: u32 = 30;
 const ENOSYS: u32 = 38;
 const ENODATA: u32 = 61;
-const EOPNOTSUPP: u32 = 95;
 
 fn io_errno(e: &std::io::Error) -> u32 {
     e.raw_os_error().map(|n| n as u32).unwrap_or(EIO)

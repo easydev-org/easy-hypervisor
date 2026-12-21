@@ -25,7 +25,6 @@ const DISPI_XRES: u16 = 0x1;
 const DISPI_YRES: u16 = 0x2;
 const DISPI_BPP: u16 = 0x3;
 const DISPI_ENABLE: u16 = 0x4;
-const DISPI_BANK: u16 = 0x5;
 
 // VBE_DISPI_ENABLE bits (Bochs/QEMU vbe.h). GETCAPS is set by SeaBIOS's bochsvga_init to probe the
 // card's maximum XRES/YRES/BPP before it validates (and prunes) its VBE mode table: any mode whose

@@ -62,7 +62,6 @@ const SIG_ATAPI: u32 = 0xEB14_0101;
 // PxTFD bits.
 const TFD_READY: u32 = 0x0000_0050;
 const TFD_ERR: u32 = 0x0000_0001;
-const TFD_BSY: u32 = 0x0000_0080;
 // PxCMD bits.
 const PX_CMD_ST: u32 = 1 << 0;
 const PX_CMD_FRE: u32 = 1 << 4;

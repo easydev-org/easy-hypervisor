@@ -154,7 +154,6 @@ impl Disk for RawDisk {
 const QCOW2_MAGIC: u32 = 0x5146_49FB; // "QFI\xfb"
 /// Cluster bits we support (16 = 64 KiB). We do not rewrite the header, so we handle any valid value,
 /// but the map/index arithmetic below is generic over it.
-const L2_CACHE_MAX: usize = 64;
 
 /// Offsets within the qcow2 header (v2/v3 share this prefix; see qcow2 spec, "Header").
 const H_MAGIC: u64 = 0;
@@ -167,13 +166,10 @@ const H_REFCOUNT_TABLE_OFFSET: u64 = 48; // u64
 const H_REFCOUNT_CLUSTERS: u64 = 56; // u32
 const H_BACKING_OFFSET: u64 = 8; // u64 (must be 0 for us)
 const H_INCOMPAT_FEATURES: u64 = 72; // u64 (v3): compressed/encrypted/external-data bits
-const H_COMPAT_FEATURES: u64 = 80; // u64
-const H_AUTOCLEAR_FEATURES: u64 = 88; // u64
 const H_REFCOUNT_ORDER: u64 = 96; // u32 (v3)
 const H_COMPRESSION_TYPE: u64 = 104; // u8 (v3): 0=deflate, 1=zstd
 
 // v3 incompat feature bits we must reject if set (qemu QCOW2_INCOMPAT_*).
-const INCOMPAT_DIRTY: u64 = 1 << 0;
 const INCOMPAT_CORRUPT: u64 = 1 << 1;
 const INCOMPAT_DATA_FILE: u64 = 1 << 2;
 const INCOMPAT_COMPRESSION: u64 = 1 << 3;

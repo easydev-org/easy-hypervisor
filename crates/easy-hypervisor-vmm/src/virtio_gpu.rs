@@ -21,7 +21,9 @@ use crate::hv::GuestMem;
 
 use crate::virtio_ring;
 use crate::virtio_mmio;
-use crate::virtio_mmio::{CONFIG_SPACE, DEVICE_FEATURES, DEVICE_FEATURES_SEL, DEVICE_ID, MAGIC, QUEUE_DESC_LOW, QUEUE_DEVICE_LOW, QUEUE_DRIVER_LOW, QUEUE_NOTIFY, QUEUE_NUM, QUEUE_NUM_MAX, QUEUE_READY, QUEUE_SEL, VERSION};
+use crate::virtio_mmio::CONFIG_SPACE;
+#[cfg(test)]
+use crate::virtio_mmio::{DEVICE_FEATURES, DEVICE_FEATURES_SEL, DEVICE_ID, MAGIC, QUEUE_DESC_LOW, QUEUE_DEVICE_LOW, QUEUE_DRIVER_LOW, QUEUE_NOTIFY, QUEUE_NUM, QUEUE_NUM_MAX, QUEUE_READY, QUEUE_SEL, VERSION};
 use crate::virtio_dev::MmioVirtio;
 
 // virtio-mmio register offsets (same layout as the other devices).

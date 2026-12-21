@@ -91,19 +91,15 @@ const CRCR_CRR: u64 = 1 << 3; // Command Ring Running
 /// Command Completion Event completion codes (xHCI 1.1 §6.4.1).
 const CC_CMD_RING_STOP: u32 = 24;
 const CC_CMD_ABORTED: u32 = 25;
-const CMD_INTE: u32 = 1 << 2;
-const CMD_HSEE: u32 = 1 << 3;
 // USBSTS bits
 const STS_HCH: u32 = 1 << 0; // halted
 const STS_HSE: u32 = 1 << 2; // host system error
 const STS_EINT: u32 = 1 << 3; // event interrupt
 const STS_PCD: u32 = 1 << 4; // port change detect
-const STS_CNR: u32 = 1 << 11; // controller not ready
 
 // PORTSC bits
 const PORTSC_CCS: u32 = 1 << 0; // current connect status
 const PORTSC_PED: u32 = 1 << 1; // port enabled
-const PORTSC_OCA: u32 = 1 << 3;
 const PORTSC_PR: u32 = 1 << 4; // port reset
 const PORTSC_PLS_SHIFT: u32 = 5; // port link state (bits 5..8)
 const PORTSC_PP: u32 = 1 << 9; // port power
@@ -133,7 +129,6 @@ const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_EVENT_DATA: u32 = 7;
-const TRB_NOOP: u32 = 8;
 const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEV: u32 = 11;
@@ -147,10 +142,6 @@ const TRB_CMD_COMPLETION: u32 = 33;
 const TRB_PORT_STATUS: u32 = 34;
 const TRB_TRANSFER: u32 = 32;
 
-const TRB_C: u32 = 1 << 0; // cycle bit
-const TRB_TC: u32 = 1 << 1; // toggle cycle / chain
-const TRB_IOC: u32 = 1 << 5; // interrupt on completion
-const TRB_IDT: u32 = 1 << 6; // immediate data
 
 // USB descriptor / request constants
 const USB_DT_DEVICE: u8 = 1;

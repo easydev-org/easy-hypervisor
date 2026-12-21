@@ -22,14 +22,14 @@
 //! DESCRIPTOR/QUEUE MEMORY lives in guest RAM; this transport copies what the driver wrote via the
 //! dart-style `GuestMemory` accessors and writes avail/used ring entries back.
 
-use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use crate::hv::GuestMem;
 use crate::virtio_ring;
 use crate::virtio_mmio;
-use crate::virtio_mmio::{CONFIG_SPACE, INTERRUPT_ACK, QUEUE_DESC_HIGH, QUEUE_DESC_LOW, QUEUE_DEVICE_HIGH, QUEUE_DEVICE_LOW, QUEUE_DRIVER_HIGH, QUEUE_DRIVER_LOW, QUEUE_NOTIFY, QUEUE_NUM, QUEUE_READY};
+use crate::virtio_mmio::{CONFIG_SPACE, QUEUE_DESC_HIGH, QUEUE_DESC_LOW, QUEUE_DEVICE_HIGH, QUEUE_DEVICE_LOW, QUEUE_DRIVER_HIGH, QUEUE_DRIVER_LOW, QUEUE_NUM, QUEUE_READY};
+#[cfg(test)]
+use crate::virtio_mmio::{INTERRUPT_ACK, QUEUE_NOTIFY};
 use crate::virtio_dev::MmioVirtio;
 
 // virtio-mmio register offsets

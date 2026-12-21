@@ -26,7 +26,6 @@ pub const DATA_PORT: u16 = 0x511;
 pub const DMA_PORT: u16 = 0x514;
 
 // FW_CFG_ID bit for the DMA interface.
-const FW_CFG_VERSION_DMA: u32 = 0x02;
 // FW_CFG_ID bit for the classic versioned interface.
 const FW_CFG_VERSION: u32 = 0x01;
 

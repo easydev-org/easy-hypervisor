@@ -12,6 +12,7 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
+#[cfg(test)]
 use vm_memory::{Bytes, GuestAddress};
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};

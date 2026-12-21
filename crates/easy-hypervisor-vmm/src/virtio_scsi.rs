@@ -27,7 +27,6 @@ const SENSE_LEN: usize = 96;
 const F_MQ: u32 = 15; // VIRTIO_SCSI_F_MQ
 
 const VIRTIO_SCSI_S_OK: u8 = 0;
-const VIRTIO_SCSI_S_BAD_TARGET: u8 = 4;
 const VIRTIO_SCSI_S_INCORRECT_LUN: u8 = 6;
 
 const GOOD: u8 = 0x00;

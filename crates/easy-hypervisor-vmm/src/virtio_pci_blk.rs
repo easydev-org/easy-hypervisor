@@ -7,9 +7,7 @@
 //! caps, programs the common-cfg queue registers, and drives the queue - so this is a real PCI virtio
 //! device, not a stub.
 
-use std::os::unix::fs::FileExt;
 
-use vm_memory::Bytes;
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_pci_common::{
@@ -56,7 +54,6 @@ const VIRTQ_DESC_F_INDIRECT: u16 = 4;
 // BAR0 is a legacy virtio-0.9.5 I/O BAR (OVMF's VirtioPciDevice reaches it via PciIo->Io, i.e. port
 // I/O). qemu's transitional virtio does exactly this. BAR1 is a MEMORY BAR holding the modern windows;
 // BAR2 is a MEMORY BAR holding the MSI-X table+PBA.
-const MODERN_BAR: usize = 0; // memory (modern 1.x windows)
 const MODERN_BAR_SIZE: u64 = 0x4000;
 
 // MSI-X lives in its OWN BAR (BAR index 1), NOT embedded in the config BAR. This matches qemu's

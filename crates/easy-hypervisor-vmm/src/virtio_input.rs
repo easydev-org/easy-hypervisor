@@ -17,6 +17,7 @@ use crate::hv::GuestMem;
 
 use crate::virtio_ring::{self, Ring, QUEUE_MAX};
 use crate::virtio_mmio;
+#[cfg(test)]
 use crate::virtio_mmio::{CONFIG_SPACE, QUEUE_DESC_LOW, QUEUE_DEVICE_LOW, QUEUE_DRIVER_LOW, QUEUE_NUM, QUEUE_READY, QUEUE_SEL, STATUS};
 use crate::virtio_dev::MmioVirtio;
 

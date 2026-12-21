@@ -18,14 +18,19 @@
 //!
 //! Guest RAM must be a memfd (`[memory] backend = "memfd"`), enforced by config validation.
 
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::RawFd;
+#[cfg(test)]
+use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::hv::GuestMem;
-use crate::vhost_user::{self, MemRegion, VhostUserClient, VringAddr};
+use crate::vhost_user::{VhostUserClient, VringAddr};
+#[cfg(test)]
+use crate::vhost_user::{self, MemRegion};
 use crate::virtio_core::VirtioDevice;
 use crate::virtio_ring::Ring;
+#[cfg(test)]
 use vm_memory::GuestMemoryMmap;
 
 const VIRTIO_F_VERSION_1: u32 = 32;

@@ -519,8 +519,6 @@ impl MicroVm {
         //   bit 0  KVM_FEATURE_CLOCKSOURCE      (legacy MSR 0x11)
         //   bit 3  KVM_FEATURE_CLOCKSOURCE2      (MSR_KVM_SYSTEM_TIME_NEW)
         //   bit 24 KVM_FEATURE_CLOCKSOURCE_STABLE_BIT
-        const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
-        const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
         let entries = cpuid.as_mut_slice();
         // Always present the hypervisor bit (leaf1 ECX bit31); KVM's supported cpuid already sets it
         // for -cpu host, but be explicit so kvm-clock never silently disables.

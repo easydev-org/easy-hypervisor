@@ -15,7 +15,6 @@ pub const HPET_SIZE: u64 = 0x400;
 
 // Register block (offsets from HPET_BASE, all 64-bit, accessed 32-bit halves by guests).
 const REG_GCAP_ID: u64 = 0x00; // General Capabilities and ID
-const REG_PERIOD: u64 = 0x04; // Main Counter Tick Period (femtoseconds)
 const REG_GEN_CONF: u64 = 0x10; // General Configuration
 const REG_GEN_INT_STS: u64 = 0x20; // General Interrupt Status
 const REG_MAIN_COUNTER: u64 = 0xF0; // Main Counter Value
