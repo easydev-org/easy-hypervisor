@@ -155,6 +155,8 @@ struct Conn {
     /// The guest NIC MAC (learned from the SYN's ethernet src) — dst for frames we send to the guest.
     guest_mac: [u8; 6],
     guest_port: u16,
+    /// Guest-visible service port (our TCP source port in frames to the guest).
+    src_port: u16,
 
     // --- Our send side (gateway:host_port -> guest) ---
     /// Sequence number of `outbuf[0]` (oldest unacknowledged byte).
@@ -191,6 +193,8 @@ pub struct TcpForwarder {
     host_port: u16,
     /// Where the host-side end is dialled (TCP address or unix socket).
     target: ForwardTarget,
+    /// Static additional port forwards: guest-visible port -> host target.
+    forwards: HashMap<u16, ForwardTarget>,
     conns: HashMap<u16, Conn>,
     /// Monotonic ISN generator.
     isn: AtomicU16,
@@ -206,7 +210,7 @@ pub struct ForwardResult {
 }
 
 fn self_with_target(listen_port: u16, target: ForwardTarget, mac: [u8; 6]) -> TcpForwarder {
-    TcpForwarder { host_port: listen_port, target, conns: HashMap::new(), isn: AtomicU16::new(0x1000), mac }
+    TcpForwarder { host_port: listen_port, target, forwards: HashMap::new(), conns: HashMap::new(), isn: AtomicU16::new(0x1000), mac }
 }
 
 impl TcpForwarder {
@@ -227,6 +231,12 @@ impl TcpForwarder {
 
     pub fn target(&self) -> &ForwardTarget {
         &self.target
+    }
+
+    /// Register an additional static TCP forward: guest `10.0.2.2:<guest_port>` (or the destination
+    /// IP the guest used) -> `host`. Independent of the primary `host_port`/`target`.
+    pub fn add_forward(&mut self, guest_port: u16, host: SocketAddr) {
+        self.forwards.insert(guest_port, ForwardTarget::Tcp(host));
     }
 
     fn isn(&self) -> u32 {
@@ -273,9 +283,13 @@ impl TcpForwarder {
         let tcp = &ip[ihl..];
         let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
         let dport = u16::from_be_bytes([tcp[2], tcp[3]]);
-        if dport != self.host_port {
-            return out; // only the host service port is bridged
-        }
+        let target = if dport == self.host_port {
+            self.target.clone()
+        } else if let Some(t) = self.forwards.get(&dport) {
+            t.clone()
+        } else {
+            return out; // only the host service port and configured forwards are bridged
+        };
         out.handled = true;
 
         let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
@@ -300,7 +314,7 @@ impl TcpForwarder {
         // New connection: dial the host service and emit SYN-ACK.
         if syn && !self.conns.contains_key(&sport) {
             let peer_mss = Self::syn_mss(tcp, data_off);
-            match HostStream::connect(&self.target) {
+            match HostStream::connect(&target) {
                 Ok(stream) => {
                     let _ = stream.set_nonblocking();
                     let my_isn = self.isn();
@@ -337,6 +351,7 @@ impl TcpForwarder {
                         host: stream,
                         guest_mac,
                         guest_port: sport,
+                        src_port: dport,
                         snd_una: my_isn.wrapping_add(1),
                         snd_nxt: my_isn.wrapping_add(1),
                         outbuf: Vec::new(),
@@ -351,7 +366,7 @@ impl TcpForwarder {
                     // SYN-ACK with an MSS option (real stacks, incl. illumos, expect it).
                     let mss = Self::effective_mss(&conn);
                     let opts = [2u8, 4, (mss >> 8) as u8, (mss & 0xff) as u8];
-                    let f = Self::build_tcp_static(self.host_port, self.mac, &conn, my_isn, seq.wrapping_add(1), 0x12, &[], &opts);
+                    let f = Self::build_tcp_static(dport, self.mac, &conn, my_isn, seq.wrapping_add(1), 0x12, &[], &opts);
                     out.frames.push(f);
                     self.conns.insert(sport, conn);
                 }
@@ -364,6 +379,7 @@ impl TcpForwarder {
                         },
                         guest_mac,
                         guest_port: sport,
+                        src_port: dport,
                         snd_una: 1,
                         snd_nxt: 1,
                         outbuf: Vec::new(),
@@ -375,14 +391,13 @@ impl TcpForwarder {
                         to_guest: Arc::new(Mutex::new(Vec::new())),
                         eof: Arc::new(AtomicBool::new(true)),
                     };
-                    let f = Self::build_tcp_static(self.host_port, self.mac, &conn, 0, seq.wrapping_add(1), 0x14, &[], &[]);
+                    let f = Self::build_tcp_static(dport, self.mac, &conn, 0, seq.wrapping_add(1), 0x14, &[], &[]);
                     out.frames.push(f);
                 }
             }
             return out;
         }
 
-        let host_port = self.host_port;
         let mac = self.mac;
         if let Some(conn) = self.conns.get_mut(&sport) {
             // ACK of our (host→guest) data: advance snd_una and drop acknowledged bytes.
@@ -409,20 +424,19 @@ impl TcpForwarder {
                     conn.rcv_nxt = conn.rcv_nxt.wrapping_add(payload.len() as u32);
                 }
                 // ACK the next byte we expect (for a duplicate this is a dup-ACK, prompting retx).
-                let ackf = Self::build_tcp_static(host_port, mac, conn, conn.snd_nxt, conn.rcv_nxt, 0x10, &[], &[]);
+                let ackf = Self::build_tcp_static(conn.src_port, mac, conn, conn.snd_nxt, conn.rcv_nxt, 0x10, &[], &[]);
                 out.frames.push(ackf);
             }
 
             if fin {
                 conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-                let f = Self::build_tcp_static(host_port, mac, conn, conn.snd_nxt, conn.rcv_nxt, 0x11, &[], &[]);
+                let f = Self::build_tcp_static(conn.src_port, mac, conn, conn.snd_nxt, conn.rcv_nxt, 0x11, &[], &[]);
                 out.frames.push(f);
                 if conn.outbuf.is_empty() {
                     self.conns.remove(&sport);
                 }
             }
         }
-        let _ = host_port;
         out
     }
 
@@ -432,7 +446,6 @@ impl TcpForwarder {
     pub fn pump(&mut self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let mac = self.mac;
-        let host_port = self.host_port;
         let now = Instant::now();
         let mut done: Vec<u16> = Vec::new();
         for (port, conn) in self.conns.iter_mut() {
@@ -453,7 +466,7 @@ impl TcpForwarder {
             while idx < conn.outbuf.len() {
                 let n = mss.min(conn.outbuf.len() - idx);
                 let seq = conn.snd_una.wrapping_add(idx as u32);
-                let frame = Self::build_tcp_static(host_port, mac, conn, seq, conn.rcv_nxt, 0x18, &conn.outbuf[idx..idx + n], &[]);
+                let frame = Self::build_tcp_static(conn.src_port, mac, conn, seq, conn.rcv_nxt, 0x18, &conn.outbuf[idx..idx + n], &[]);
                 tracing::info!(guest_port = conn.guest_port, seq, ack = conn.rcv_nxt, n, "FWD send data to guest");
                 out.push(frame);
                 idx += n;
@@ -467,7 +480,7 @@ impl TcpForwarder {
                 while off < in_flight {
                     let n = mss.min(in_flight - off);
                     let seq = conn.snd_una.wrapping_add(off as u32);
-                    let frame = Self::build_tcp_static(host_port, mac, conn, seq, conn.rcv_nxt, 0x18, &conn.outbuf[off..off + n], &[]);
+                    let frame = Self::build_tcp_static(conn.src_port, mac, conn, seq, conn.rcv_nxt, 0x18, &conn.outbuf[off..off + n], &[]);
                     out.push(frame);
                     off += n;
                 }
@@ -476,7 +489,7 @@ impl TcpForwarder {
 
             // Host closed and everything is delivered → FIN and tear down.
             if conn.eof.load(Ordering::Relaxed) && conn.outbuf.is_empty() {
-                let f = Self::build_tcp_static(host_port, mac, conn, conn.snd_nxt, conn.rcv_nxt, 0x11, &[], &[]);
+                let f = Self::build_tcp_static(conn.src_port, mac, conn, conn.snd_nxt, conn.rcv_nxt, 0x11, &[], &[]);
                 out.push(f);
                 done.push(*port);
             }

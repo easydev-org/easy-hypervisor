@@ -136,6 +136,8 @@ pub struct VirtioNetMmio {
     /// Host-service TCP forwarder (slirp-style): bridges guest 10.0.2.2:<port> to host
     /// 127.0.0.1:<port> so the reverse agent (47590) can connect without a real tap. None disables it.
     pub(super) forwarder: Option<crate::net_forward::TcpForwarder>,
+    /// Slirp datagram NAT (UDP/DNS/ICMP + static UDP port forwards). Created with the device.
+    pub(super) slirp: crate::slirp::Slirp,
     /// The NIC's MAC. Defaults to a fixed locally-administered address, but MUST be overridden per
     /// instance when many VMs share one host/network (otherwise ARP collides). Fed from
     /// `config.net.mac`. Used in the virtio-net config space and as the source MAC of slirp replies.
@@ -164,7 +166,26 @@ impl VirtioNetMmio {
             tap: None,
             rx_inbox: None,
             forwarder: None,
+            slirp: crate::slirp::Slirp::new(GATEWAY_MAC),
             mac: MAC,
+        }
+    }
+
+    /// Configure static port forwards and optional DNS override for the slirp.
+    pub fn configure_slirp(&mut self, forwards: &[crate::slirp::PortForward], dns: Option<std::net::SocketAddr>) {
+        let udp: Vec<_> = forwards.iter().filter(|f| matches!(f, crate::slirp::PortForward::Udp { .. })).cloned().collect();
+        self.slirp.set_udp_forwards(&udp);
+        if let Some(d) = dns {
+            self.slirp.set_dns_server(Some(d));
+        }
+        // TCP forwards are registered on the TcpForwarder by the caller (one forwarder supports
+        // multiple host ports via `add_forward`).
+        if let Some(f) = self.forwarder.as_mut() {
+            for pf in forwards {
+                if let crate::slirp::PortForward::Tcp { guest_port, host } = pf {
+                    f.add_forward(*guest_port, *host);
+                }
+            }
         }
     }
 
@@ -421,6 +442,12 @@ impl VirtioNetMmio {
                 {
                     // Host-service TCP bridge handled it (guest 10.0.2.2:<port> -> host 127.0.0.1:<port>);
                     // replies were queued on rx_pending above.
+                } else if self
+                    .slirp
+                    .on_guest_frame(&frame)
+                    .handled
+                {
+                    // Slirp NAT handled the datagram (UDP/DNS/ICMP); replies arrive via pump.
                 } else if let Some(reply) = self.respond(&frame) {
                     // LOOPBACK (no tap): answer DHCP/ARP in-process so a privileges-free guest still
                     // brings its interface up (slirp-like; no real connectivity).
@@ -767,15 +794,26 @@ impl VirtioNetMmio {
     /// periodically by the run loop so a reply from the host service reaches an idle guest even when it
     /// isn't transmitting. Returns true if any frame was queued.
     pub fn pump_forwarder<M: GuestMem>(&mut self, mem: &M) -> bool {
-        let frames = match self.forwarder.as_mut() {
+        let mut any = false;
+        let tcp_frames = match self.forwarder.as_mut() {
             Some(f) => f.pump(),
-            None => return false,
+            None => Vec::new(),
         };
-        if frames.is_empty() {
-            return false;
+        if !tcp_frames.is_empty() {
+            any = true;
+            for f in tcp_frames {
+                self.rx_pending.push_back(f);
+            }
         }
-        for f in frames {
-            self.rx_pending.push_back(f);
+        let slirp_frames = self.slirp.pump();
+        if !slirp_frames.is_empty() {
+            any = true;
+            for f in slirp_frames {
+                self.rx_pending.push_back(f);
+            }
+        }
+        if !any {
+            return false;
         }
         self.pump_all_rx(mem);
         true

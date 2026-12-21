@@ -470,6 +470,14 @@ pub struct Network {
     /// Unix socket of the vhost-user back-end (when `backend = "vhost-user"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+    /// Static port forwards for the in-process slirp: `tcp:<guest_port>:<host>:<port>` or
+    /// `udp:<guest_port>:<host>:<port>` (e.g. `tcp:8080:127.0.0.1:80`).
+    #[serde(default)]
+    pub forward: Vec<String>,
+    /// Override the host DNS resolver used for guest queries to 10.0.2.3:53 (default: first
+    /// nameserver in /etc/resolv.conf).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<String>,
 }
 
 fn default_net_backend() -> String {
@@ -491,6 +499,8 @@ impl Default for Network {
             queue_pairs: 1,
             backend: default_net_backend(),
             socket: None,
+            forward: Vec::new(),
+            dns: None,
         }
     }
 }
@@ -1263,6 +1273,36 @@ impl MachineConfig {
         if let Some(n) = &self.network {
             if n.queue_pairs == 0 || n.queue_pairs > 8 {
                 anyhow::bail!("[network] queue_pairs must be between 1 and 8 (got {})", n.queue_pairs);
+            }
+            for f in &n.forward {
+                let spec = f.trim();
+                let (proto, rest) = spec
+                    .split_once(':')
+                    .ok_or_else(|| anyhow::anyhow!("[network] forward {spec:?}: expected `tcp:<guest_port>:<host>:<port>` or `udp:...`"))?;
+                if proto != "tcp" && proto != "udp" {
+                    anyhow::bail!("[network] forward {spec:?}: protocol must be tcp or udp");
+                }
+                let mut it = rest.splitn(2, ':');
+                let gp: u16 = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("[network] forward {spec:?}: bad guest port"))?;
+                if gp == 0 {
+                    anyhow::bail!("[network] forward {spec:?}: guest port 0 is not valid");
+                }
+                let host = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("[network] forward {spec:?}: missing host address"))?;
+                host.parse::<std::net::SocketAddr>()
+                    .map_err(|e| anyhow::anyhow!("[network] forward {spec:?}: bad host address {host:?}: {e}"))?;
+            }
+            if let Some(d) = &n.dns {
+                let ip: std::net::IpAddr = d
+                    .parse()
+                    .map_err(|e| anyhow::anyhow!("[network] dns {d:?}: {e}"))?;
+                if !ip.is_ipv4() {
+                    anyhow::bail!("[network] dns {d:?}: only IPv4 resolvers are supported");
+                }
             }
             match n.backend.as_str() {
                 "in-process" => {}

@@ -308,6 +308,11 @@ pub(crate) fn build_virtio_devices(
                 derive_mac(&ncfg.tap)
             };
             nd.set_mac(mac);
+            {
+                let fwds: Vec<crate::slirp::PortForward> = ncfg.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect();
+                let dns = ncfg.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53)));
+                nd.configure_slirp(&fwds, dns);
+            }
             tracing::info!(mac = %format_mac(&mac), tap = %ncfg.tap, "virtio-net MAC");
             if ncfg.up && !ncfg.tap.is_empty() {
                 // REAL TAP: open the host interface and start the RX reader thread. The reader pushes

@@ -157,6 +157,7 @@ pub mod virtio_dev;
 pub mod virtio_pci_common; // unified virtio-mmio device trait + registry
 pub mod virtio_core;
 pub mod guest_mem;
+pub mod slirp;
 pub mod vhost_user;
 pub mod virtio_vhost_user;
 pub mod virtio_extra;

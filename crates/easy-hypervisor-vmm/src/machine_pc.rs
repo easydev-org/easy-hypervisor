@@ -522,6 +522,11 @@ impl MicroVm {
                     } else {
                         n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
                     }
+                    if let Some(nc) = config.network.as_ref() {
+                        let fwds: Vec<crate::slirp::PortForward> = nc.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect();
+                        let dns = nc.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53)));
+                        n.configure_slirp(&fwds, dns);
+                    }
                     let p = layout.plan.require("virtio-net")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                     }
@@ -1417,6 +1422,11 @@ impl MicroVm {
                         n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
                     } else {
                         n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    }
+                    if let Some(nc) = config.network.as_ref() {
+                        let fwds: Vec<crate::slirp::PortForward> = nc.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect();
+                        let dns = nc.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53)));
+                        n.configure_slirp(&fwds, dns);
                     }
                     let p = layout.plan.require("virtio-net")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
