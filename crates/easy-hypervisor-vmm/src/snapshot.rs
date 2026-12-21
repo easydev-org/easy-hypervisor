@@ -196,7 +196,12 @@ const SNAP_MSRS: &[u32] = &[
     0xc000_0103, // TSC_AUX
     0xc000_0088, // IA32_BIOS_SIGN_ID
     0x0000_048d, // IA32_SPEC_CTRL
-    0x0000_0048, // IA32_SPEC_CTRL? (0x48 is MSR_IA32_SPEC_CTRL on some)
+    0x4b56_4d00, // MSR_KVM_WALL_CLOCK_NEW
+    0x4b56_4d01, // MSR_KVM_SYSTEM_TIME_NEW (kvmclock)
+    0x4b56_4d02, // MSR_KVM_ASYNC_PF_EN
+    0x4b56_4d03, // MSR_KVM_STEAL_TIME
+    0x4b56_4d04, // MSR_KVM_PV_EOI_EN
+    0x0000_06e0, // IA32_TSC_DEADLINE (LAPIC timer in TSC-deadline mode)
 ];
 
 impl VcpuState {
@@ -236,6 +241,24 @@ impl VcpuState {
             }
         }
         restore_msrs(vcpu, &self.msrs);
+        // A guest halted in `hlt` (or idle in the idle loop with a timer armed) is saved with
+        // MP_STATE=HALTED. Restoring HALTED into a fresh process leaves the vCPU parked in
+        // kvm_vcpu_block with no pending interrupt (the LAPIC timer was not re-armed for the new
+        // process), so the guest never resumes. Make it RUNNABLE so KVM re-enters the guest, which
+        // re-evaluates pending IRQs / timer expiry. (APs keep their saved state.)
+        let is_halted = self
+            .mp_state
+            .map(|m| m.mp_state == kvm_bindings::KVM_MP_STATE_HALTED)
+            .unwrap_or(false);
+        if is_halted {
+            let mp = kvm_bindings::kvm_mp_state {
+                mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE,
+            };
+            let _ = vcpu.set_mp_state(mp);
+            // Re-arm the LAPIC TSC-deadline timer on the now-runnable vCPU: the earlier set_msrs
+            // happened while HALTED, and KVM only (re)programs the hrtimer for a runnable vCPU.
+            restore_msrs(vcpu, &self.msrs);
+        }
         Ok(())
     }
 
@@ -329,7 +352,9 @@ fn restore_msrs(vcpu: &VcpuFd, msrs: &[(u32, u64)]) {
     for &(idx, val) in msrs {
         let Ok(mut m) = Msrs::new(1) else { continue };
         m.as_mut_slice()[0] = kvm_msr_entry { index: idx, reserved: 0, data: val };
-        let _ = vcpu.set_msrs(&m);
+        if let Err(e) = vcpu.set_msrs(&m) {
+            tracing::debug!(idx = format!("{idx:#x}"), err = %e, "snapshot: msr restore failed");
+        }
     }
 }
 

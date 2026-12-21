@@ -44,12 +44,15 @@ mount -t proc none /proc 2>/dev/null || true
 mount -t sysfs none /sys 2>/dev/null || true
 # One "EHYP_HOT_OK" per boot. A hot restore resumes the loop below from the snapshot state, so the
 # marker must NOT appear a second time; instead the tick counter continues past its pre-restart value.
+# A bounded busy spin (not sleep) is used so the tick loop does not depend on the guest timer being
+# re-armed after a cross-process restore.
 echo "EHYP_HOT_OK" > /dev/console
 n=0
 while true; do
   n=$((n + 1))
   echo "EHYP_TICK $n" > /dev/console
-  sleep 1
+  i=0
+  while [ $i -lt 2000000 ]; do i=$((i + 1)); done
 done
 INIT
 chmod +x "$R/init"
