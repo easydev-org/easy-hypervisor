@@ -46,6 +46,14 @@ pub const RESET_DEVICE: u32 = 34;
 // `VHOST_USER_SET_STATUS`); 40/41 was off by one.
 pub const SET_STATUS: u32 = 39;
 pub const GET_STATUS: u32 = 40;
+pub const SET_DEVICE_STATE_FD: u32 = 42;
+pub const CHECK_DEVICE_STATE: u32 = 43;
+
+/// Device-state transfer direction for `SET_DEVICE_STATE_FD` (QEMU VhostTransferStateDirection).
+pub const DEVICE_STATE_SAVE: u32 = 0; // back-end writes its state to the fd
+pub const DEVICE_STATE_LOAD: u32 = 1; // front-end writes the state to the fd
+/// Transfer phase: device and all vrings are stopped.
+pub const DEVICE_STATE_PHASE_STOPPED: u32 = 0;
 
 // Backend-initiated messages (front-end reads these from the same socket; no reply expected).
 pub const BACKEND_IOTLB_MSG: u32 = 1;
@@ -315,6 +323,14 @@ pub struct VhostUserClient {
     pub negotiated_features: u64,
     pub protocol_features: u64,
     pub queue_num: u32,
+}
+
+/// Create an anonymous memfd for device-state transfer.
+fn new_memfd(name: &str) -> Option<RawFd> {
+    let c = std::ffi::CString::new(name).ok()?;
+    // SAFETY: c is a valid C string; memfd_create returns a new fd or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c.as_ptr(), libc::MFD_CLOEXEC) } as RawFd;
+    if fd < 0 { None } else { Some(fd) }
 }
 
 impl VhostUserClient {
@@ -682,6 +698,123 @@ impl VhostUserClient {
     /// Release ownership (back-end resets device state).
     pub fn reset_owner(&self) -> std::io::Result<()> {
         send_msg(self.stream.as_ref(), &VhostUserMsg::new(RESET_OWNER, Vec::new()))
+    }
+
+    /// Save the back-end's internal device state (`PROTOCOL_F_DEVICE_STATE`): pass a memfd via
+    /// `SET_DEVICE_STATE_FD(SAVE, STOPPED)`, wait for the ack, then read the bytes written to it.
+    /// Returns None when the back-end does not support DEVICE_STATE or fails.
+    pub fn save_device_state(&self) -> Option<Vec<u8>> {
+        if self.protocol_features & PROTOCOL_F_DEVICE_STATE == 0 {
+            return None;
+        }
+        let fd = new_memfd("vhost-user-state")?;
+        let mut p = Vec::new();
+        p.extend_from_slice(&DEVICE_STATE_SAVE.to_le_bytes());
+        p.extend_from_slice(&DEVICE_STATE_PHASE_STOPPED.to_le_bytes());
+        let mut msg = VhostUserMsg::new(SET_DEVICE_STATE_FD, p);
+        let dup = unsafe { libc::dup(fd) };
+        if dup < 0 {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        msg.fds.push(dup);
+        if self.reply_ack() {
+            msg.flags |= NEED_REPLY_MASK;
+        }
+        self.backend.pending_req.store(SET_DEVICE_STATE_FD, std::sync::atomic::Ordering::Release);
+        let r = send_msg(self.stream.as_ref(), &msg);
+        let mut ok = r.is_ok();
+        if ok && self.reply_ack() {
+            ok = match self.get_reply() {
+                Ok(reply) => reply.payload.len() < 4
+                    || u32::from_le_bytes([reply.payload[0], reply.payload[1], reply.payload[2], reply.payload[3]]) == 0,
+                Err(_) => false,
+            };
+        }
+        self.backend.pending_req.store(0, std::sync::atomic::Ordering::Release);
+        if !ok {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        // The back-end wrote its state into the memfd; read from offset 0 to EOF.
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        loop {
+            let mut buf = [0u8; 65536];
+            let n = unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), off as libc::off_t) };
+            if n <= 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+            off += n as usize;
+            if out.len() > (64 << 20) {
+                break;
+            }
+        }
+        unsafe { libc::close(fd) };
+        Some(out)
+    }
+
+    /// Restore the back-end's internal device state (`PROTOCOL_F_DEVICE_STATE`): write `data` to a
+    /// memfd and pass it via `SET_DEVICE_STATE_FD(LOAD, STOPPED)`, then `CHECK_DEVICE_STATE`.
+    pub fn load_device_state(&self, data: &[u8]) -> bool {
+        if self.protocol_features & PROTOCOL_F_DEVICE_STATE == 0 {
+            return false;
+        }
+        let Some(fd) = new_memfd("vhost-user-state") else { return false };
+        let mut off = 0usize;
+        while off < data.len() {
+            let n = unsafe {
+                libc::pwrite(
+                    fd,
+                    data[off..].as_ptr() as *const libc::c_void,
+                    data.len() - off,
+                    off as libc::off_t,
+                )
+            };
+            if n <= 0 {
+                unsafe { libc::close(fd) };
+                return false;
+            }
+            off += n as usize;
+        }
+        let mut p = Vec::new();
+        p.extend_from_slice(&DEVICE_STATE_LOAD.to_le_bytes());
+        p.extend_from_slice(&DEVICE_STATE_PHASE_STOPPED.to_le_bytes());
+        let mut msg = VhostUserMsg::new(SET_DEVICE_STATE_FD, p);
+        let dup = unsafe { libc::dup(fd) };
+        if dup < 0 {
+            unsafe { libc::close(fd) };
+            return false;
+        }
+        msg.fds.push(dup);
+        if self.reply_ack() {
+            msg.flags |= NEED_REPLY_MASK;
+        }
+        self.backend.pending_req.store(SET_DEVICE_STATE_FD, std::sync::atomic::Ordering::Release);
+        let mut ok = send_msg(self.stream.as_ref(), &msg).is_ok();
+        if ok && self.reply_ack() {
+            ok = match self.get_reply() {
+                Ok(reply) => reply.payload.len() < 4
+                    || u32::from_le_bytes([reply.payload[0], reply.payload[1], reply.payload[2], reply.payload[3]]) == 0,
+                Err(_) => false,
+            };
+        }
+        self.backend.pending_req.store(0, std::sync::atomic::Ordering::Release);
+        unsafe { libc::close(fd) };
+        if !ok {
+            return false;
+        }
+        // CHECK_DEVICE_STATE reports any error during the transfer (0 = ok).
+        if let Ok(reply) = self.request(CHECK_DEVICE_STATE, Vec::new()) {
+            if reply.payload.len() >= 4 {
+                let errno = u32::from_le_bytes([reply.payload[0], reply.payload[1], reply.payload[2], reply.payload[3]]);
+                if errno != 0 {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Send a `VHOST_USER_IOTLB_MSG` update/invalidate for a mapping. Payload is

@@ -96,6 +96,9 @@ pub struct VhostUserFront {
     /// When this device is managed by a virtio-iommu, its endpoint id + shared IOMMU state, used to
     /// forward MAP/UNMAP IOTLB events to the back-end.
     iommu: Option<(u32, Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)>,
+    /// Back-end internal device state captured during `quiesce()` when `PROTOCOL_F_DEVICE_STATE`
+    /// is supported (serialized into the snapshot; replayed on restore).
+    saved_device_state: Option<Vec<u8>>,
 }
 
 impl VhostUserFront {
@@ -128,6 +131,7 @@ impl VhostUserFront {
             last_reconnect: None,
             reconnect_delay_ms: 100,
             iommu: None,
+            saved_device_state: None,
         }
     }
 
@@ -357,6 +361,10 @@ impl VhostUserFront {
             w.u32(q.3);
             w.bool(self.programmed.get(i).copied().unwrap_or(false));
         }
+        match &self.saved_device_state {
+            Some(d) => { w.u8(1); w.bytes(d); }
+            None => w.u8(0),
+        }
         w.finished()
     }
     fn restore_state(&mut self, b: &[u8]) -> bool {
@@ -375,6 +383,14 @@ impl VhostUserFront {
         self.features = feats;
         self.qcfg = qcfg;
         self.programmed = prog;
+        // Trailing device state is optional (older snapshots end here).
+        if r.1 < b.len() {
+            if let Some(has) = r.u8() {
+                if has != 0 {
+                    self.saved_device_state = r.bytes().map(|x| x.to_vec());
+                }
+            }
+        }
         true
     }
 
@@ -568,6 +584,11 @@ impl VhostUserFront {
                 Err(e) => tracing::debug!(q, err = %e, "vhost-user: GET_VRING_BASE failed during quiesce"),
             }
         }
+        // Capture the back-end's internal state if it supports PROTOCOL_F_DEVICE_STATE.
+        self.saved_device_state = c.save_device_state();
+        if self.saved_device_state.is_some() {
+            tracing::info!(socket = %self.socket, "vhost-user: back-end device state captured");
+        }
     }
 
     /// Snapshot resume: re-enable queues at the back-end, reconnecting and reprogramming if the
@@ -582,6 +603,15 @@ impl VhostUserFront {
             return;
         }
         if let Some(c) = self.client.as_ref() {
+            if let Some(state) = self.saved_device_state.take() {
+                if c.protocol_features & crate::vhost_user::PROTOCOL_F_DEVICE_STATE != 0 {
+                    if c.load_device_state(&state) {
+                        tracing::info!(socket = %self.socket, bytes = state.len(), "vhost-user: back-end device state restored");
+                    } else {
+                        tracing::warn!(socket = %self.socket, "vhost-user: back-end device state restore failed");
+                    }
+                }
+            }
             for q in 0..self.programmed.len() {
                 if self.programmed[q] {
                     let _ = c.set_vring_enable(q as u32, true);
@@ -2638,6 +2668,108 @@ mod tests {
         assert_eq!(g(8), 0x1000, "desc = GPA in GPA mode");
         assert_eq!(g(16), 0x3000, "used = GPA in GPA mode");
         assert_eq!(g(24), 0x2000, "avail = GPA in GPA mode");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+
+    /// PROTOCOL_F_DEVICE_STATE: quiesce captures the back-end's state via SET_DEVICE_STATE_FD and
+    /// resume loads it back; snapshot carries the bytes.
+    #[test]
+    fn device_state_save_and_restore_roundtrip() {
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-dstate-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let state_bytes = b"backend-state-123".to_vec();
+        let state_bytes_srv = state_bytes.clone();
+        let h = std::thread::spawn(move || {
+            let state_bytes = state_bytes_srv;
+            let (s, _) = l.accept().unwrap();
+            let mut loaded: Vec<u8> = Vec::new();
+            loop {
+                let m = match vhost_user::recv_msg(&s) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                match m.request {
+                    vhost_user::GET_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_FEATURES, 0x1_0000_0001));
+                    }
+                    vhost_user::GET_PROTOCOL_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_PROTOCOL_FEATURES,
+                            vhost_user::PROTOCOL_F_DEVICE_STATE | vhost_user::PROTOCOL_F_REPLY_ACK));
+                    }
+                    vhost_user::GET_QUEUE_NUM => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_QUEUE_NUM, 2));
+                    }
+                    vhost_user::SET_DEVICE_STATE_FD => {
+                        let dir = u32::from_le_bytes(m.payload[0..4].try_into().unwrap());
+                        if let Some(&fd) = m.fds.first() {
+                            if dir == vhost_user::DEVICE_STATE_SAVE {
+                                // write state into the memfd
+                                let _ = unsafe {
+                                    libc::pwrite(fd, state_bytes.as_ptr() as *const libc::c_void, state_bytes.len(), 0)
+                                };
+                            } else {
+                                // read state from the memfd
+                                let mut buf = vec![0u8; 64];
+                                let n = unsafe {
+                                    libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
+                                };
+                                if n > 0 { loaded = buf[..n as usize].to_vec(); }
+                            }
+                        }
+                    }
+                    vhost_user::CHECK_DEVICE_STATE => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::new(
+                            vhost_user::CHECK_DEVICE_STATE, 0u32.to_le_bytes().to_vec()));
+                    }
+                    vhost_user::GET_VRING_BASE => {
+                        let idx = u32::from_le_bytes(m.payload[0..4].try_into().unwrap());
+                        let mut p = Vec::new();
+                        p.extend_from_slice(&idx.to_le_bytes());
+                        p.extend_from_slice(&0u32.to_le_bytes());
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::new(
+                            vhost_user::GET_VRING_BASE, p));
+                    }
+                    _ => {}
+                }
+                if m.flags & vhost_user::NEED_REPLY_MASK != 0 {
+                    let mut r = vhost_user::VhostUserMsg::new(m.request, 0u32.to_le_bytes().to_vec());
+                    r.flags |= vhost_user::REPLY_MASK;
+                    let _ = vhost_user::send_msg(&s, &r);
+                }
+                for fd in m.fds {
+                    // SAFETY: received fd owned by us.
+                    unsafe { libc::close(fd) };
+                }
+            }
+            loaded
+        });
+        let m: GuestMemoryMmap = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        d.queues[0].set_num(8);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        d.queues[0].set_ready(true);
+        d.queue_ready(0);
+        assert!(d.front.programmed[0], "connected");
+        d.prepare_snapshot();
+        assert_eq!(d.front.saved_device_state.as_deref(), Some(&state_bytes[..]), "captured backend state");
+        let snap = d.snapshot_state().unwrap();
+        d.resume_after_snapshot();
+        drop(d);
+        let loaded = h.join().unwrap();
+        assert_eq!(loaded, state_bytes, "backend received restored state");
+        // Snapshot roundtrip preserves the captured bytes for a fresh front-end.
+        let mut d2 = VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        assert!(d2.restore_state(&snap));
+        assert_eq!(d2.front.saved_device_state.as_deref(), Some(&state_bytes[..]));
         let _ = std::fs::remove_file(&sock);
     }
 
