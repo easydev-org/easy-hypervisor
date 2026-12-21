@@ -87,6 +87,11 @@ pub struct Shared {
     pub used_seq: std::sync::atomic::AtomicU32,
     /// The used_seq value the guest last acknowledged (INTERRUPT_ACK with bit0). Guest/device thread.
     pub acked_seq: std::sync::atomic::AtomicU32,
+    /// Optional per-device direct-irqfd eventfd: when >= 0 the worker writes it on completion so KVM
+    /// delivers the device's MSI-X directly (and wakes a HLT-parked vCPU) with no run-loop
+    /// involvement, like the vhost-user direct-irqfd path. Set by the PCI virtio-blk transport once
+    /// the guest enables MSI-X (via `set_direct_irq`); -1 = fall back to irq_fd / notify_wake.
+    pub direct_irq_fd: std::sync::atomic::AtomicI32,
 }
 
 pub struct BlkWorker {
@@ -369,8 +374,14 @@ fn worker_main(
             // boots all 21 OS images. `notify_wake()` is kept ONLY as a fallback for the case
             // where no irqfd could be registered (irq_fd < 0: qcow2/no-io_uring path), so the run
             // loop still services the used ring.
-            if irq_fd >= 0 {
-                let one = 1u64.to_ne_bytes();
+            let direct = shared.direct_irq_fd.load(Ordering::Acquire);
+            let one = 1u64.to_ne_bytes();
+            if direct >= 0 {
+                // SAFETY: direct is a live eventfd owned by the VMM (duped/kept alive); 8 bytes is the
+                // eventfd protocol. The fd is only replaced/closed by the VMM thread while the device
+                // is quiescent (reset), and a stale write on a closed fd is ignored by the guest path.
+                let _r = unsafe { libc::write(direct, one.as_ptr() as *const _, 8) };
+            } else if irq_fd >= 0 {
                 // SAFETY: irq_fd is a valid eventfd owned by the VMM, dup'd into this worker; write of
                 // 8 bytes is the eventfd protocol. Errors are ignored (best-effort wake).
                 let _r = unsafe { libc::write(irq_fd, one.as_ptr() as *const _, 8) };

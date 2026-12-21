@@ -1008,6 +1008,7 @@ impl MicroVm {
                     geom: std::sync::Mutex::new(Default::default()),
                     used_seq: std::sync::atomic::AtomicU32::new(0),
                     acked_seq: std::sync::atomic::AtomicU32::new(0),
+                    direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
                 });
                 if let Ok(notify) = EventFd::new(libc::EFD_NONBLOCK) {
                     let addr = VIRTIO_MMIO_ADDR + 0x50;
@@ -1057,6 +1058,7 @@ impl MicroVm {
                     geom: std::sync::Mutex::new(Default::default()),
                     used_seq: std::sync::atomic::AtomicU32::new(0),
                     acked_seq: std::sync::atomic::AtomicU32::new(0),
+                    direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
                 });
                 if let Ok(notify) = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
                     // No GSI irqfd here: PCI virtio-blk delivers via MSI-X message (the run loop's

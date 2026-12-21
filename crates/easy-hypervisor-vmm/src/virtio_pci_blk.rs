@@ -142,6 +142,15 @@ pub struct VirtioPciBlk {
     worker_msi: Option<(u64, u32)>,
     /// Last worker used_seq for which an MSI was armed (avoids re-signalling every exit).
     worker_armed_seq: u32,
+    /// MSI-X configuration generation (bumped on enable / table / vector writes) so the run loop's
+    /// direct-irqfd sync refreshes the KVM route + IRQFD when the guest reprograms MSI-X.
+    irq_gen: u64,
+    /// Direct-irqfd eventfd for the worker (created by `set_direct_irq(true)`, its fd handed to the
+    /// worker through `worker.shared.direct_irq_fd`; KVM injects the guest's MSI-X directly). Kept
+    /// alive for the device lifetime so a worker write racing a route teardown never hits a reused fd.
+    direct_irq_efd: Option<vmm_sys_util::eventfd::EventFd>,
+    /// True while the direct-irqfd route is active (the worker signals `direct_irq_efd`).
+    direct_irq_on: bool,
     /// GSI the legacy INTx line asserts on (ACPI _PRT dev 2 pin INTA).
     gsi: u32,
     /// Legacy INTx pending (set on completion; cleared when the guest reads ISR).
@@ -227,6 +236,9 @@ impl VirtioPciBlk {
             worker: None,
             worker_msi: None,
             worker_armed_seq: 0,
+            irq_gen: 0,
+            direct_irq_efd: None,
+            direct_irq_on: false,
             legacy_mode,
             gsi,
             legacy_irq: false,
@@ -454,6 +466,10 @@ impl PciDeviceInfo for VirtioPciBlk {
         // (arming a used_seq counter); the run loop's drive_irq_lines calls us each pass to turn
         // an unacknowledged completion into an MSI-X message. With a worker installed, the notify
         // vmexit is bypassed by the KVM ioeventfd, so this is the only place the MSI is raised.
+        if self.direct_irq_on {
+            // The worker writes the direct-irqfd eventfd itself; KVM delivers the MSI-X.
+            return false;
+        }
         let Some(w) = self.worker.as_ref() else { return false; };
         let seq = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
         let pending = seq != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst);
@@ -493,6 +509,49 @@ impl PciDeviceInfo for VirtioPciBlk {
         };
         vec![(self.modern_bar_index(), pc::NOTIFY_OFF, 0u32, fd)]
     }
+    fn supports_direct_irq(&self) -> bool {
+        // The io_uring worker can signal an MSI-X directly through a KVM IRQFD (zero run-loop wake).
+        self.worker.is_some()
+    }
+    fn direct_irq_generation(&self) -> u64 {
+        self.irq_gen
+    }
+    fn direct_irq_targets(&self) -> Vec<Option<(u64, u32)>> {
+        if self.worker.is_none() {
+            return Vec::new();
+        }
+        vec![pc::msi_for(
+            &self.msix_table,
+            &self.queue_msix_vector,
+            0,
+            self.msix_enable,
+            self.msix_function_mask,
+        )]
+    }
+    fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd;
+        if q != 0 || self.worker.is_none() {
+            return None;
+        }
+        let w = self.worker.as_ref()?;
+        if on {
+            if self.direct_irq_efd.is_none() {
+                self.direct_irq_efd = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).ok();
+            }
+            let fd = self.direct_irq_efd.as_ref()?.as_raw_fd();
+            w.shared.direct_irq_fd.store(fd, std::sync::atomic::Ordering::Release);
+            self.direct_irq_on = true;
+            Some(fd)
+        } else {
+            w.shared.direct_irq_fd.store(-1, std::sync::atomic::Ordering::Release);
+            self.direct_irq_on = false;
+            None
+        }
+    }
+    fn irq_offloaded(&self, q: usize) -> bool {
+        q == 0 && self.direct_irq_on
+    }
+    fn set_irq_offloaded(&mut self, _q: usize, _active: bool) {}
     fn reset(&mut self) {
         self.reset_device();
     }
@@ -524,6 +583,7 @@ impl PciDeviceInfo for VirtioPciBlk {
         } else if off == msix_at + 3 {
             self.msix_enable = val & 0x80 != 0;
             self.msix_function_mask = val & 0x40 != 0;
+            self.irq_gen = self.irq_gen.wrapping_add(1);
         }
     }
 
@@ -650,6 +710,7 @@ impl VirtioPciBlk {
         }
         if bar as usize == self.msix_bar_index() as usize {
             pc::msix_bar_write(&mut self.msix_table, offset, data);
+            self.irq_gen = self.irq_gen.wrapping_add(1);
             return;
         }
         match pc::classify(offset) {
@@ -754,6 +815,7 @@ impl VirtioPciBlk {
                 if let Some(slot) = self.queue_msix_vector.get_mut(qi) {
                     *slot = if v < nvec { v } else { 0xffff };
                 }
+                self.irq_gen = self.irq_gen.wrapping_add(1);
             }
             CommonWrite::SetQueueAddr { which, high, word } => {
                 let qi = self.qidx();
@@ -940,6 +1002,11 @@ impl VirtioPciBlk {
         self.msix_table = vec![MsixEntry::default(); MSIX_ENTRIES];
         self.queue_msix_vector.iter_mut().for_each(|v| *v = 0xffff);
         self.pending_msi = None;
+        if let Some(w) = self.worker.as_ref() {
+            w.shared.direct_irq_fd.store(-1, std::sync::atomic::Ordering::Release);
+        }
+        self.direct_irq_on = false;
+        self.irq_gen = self.irq_gen.wrapping_add(1);
         let _ = self.disk.sync();
     }
 
