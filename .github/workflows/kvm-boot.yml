@@ -130,6 +130,15 @@ jobs:
           [ -r "$KERNEL" ] || { echo "::error::smoke kernel missing"; exit 1; }
           bash scripts/ci-boot-smoke.sh "${KERNEL}"
 
+      - name: microvm hot restart (supervise: snapshot -> respawn -> restore)
+        env:
+          EHYP_BIN: ${{ github.workspace }}/dist/ehyp
+        run: |
+          set -euo pipefail
+          KERNEL="$RUNNER_TEMP/ehyp-kernel/kernel"
+          [ -r "$KERNEL" ] || { echo "::error::hot-restart kernel missing"; exit 1; }
+          bash scripts/ci-hot-restart.sh "${KERNEL}"
+
       - name: microvm soak (4 concurrent boots + SIGKILL mid-boot + config validation)
         env:
           EHYP_BIN: ${{ github.workspace }}/dist/ehyp
