@@ -1673,6 +1673,216 @@ impl VirtioDevice for VhostUserGeneric {
     }
 }
 
+
+/// virtio-scsi front-end backed by a vhost-user-scsi process (device id 8). Queue 0 = control,
+/// queues 1..=N = request queues; the config space (`virtio_scsi_config`) reports num_queues and
+/// the standard geometry. The back-end handles all SCSI commands.
+pub struct VhostUserScsi {
+    queues: Vec<Ring>,
+    front: VhostUserFront,
+    num_queues: u16,
+    config: Vec<u8>,
+}
+
+impl VhostUserScsi {
+    pub fn new(socket: &str, request_queues: u16) -> Self {
+        Self::with_memory(socket, request_queues, None)
+    }
+
+    pub fn with_memory(
+        socket: &str,
+        request_queues: u16,
+        memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
+    ) -> Self {
+        let n = request_queues.clamp(1, 4);
+        let nq = 1 + n as usize;
+        // VERSION_1 + VIRTIO_SCSI_F_MQ (bit 1 of word 1 = feature 33) when >1 request queue.
+        let mut feats = (1u64 << VIRTIO_F_VERSION_1) | VHOST_USER_F_PROTOCOL_FEATURES;
+        if n > 1 {
+            feats |= 1u64 << 33; // VIRTIO_SCSI_F_MQ
+        }
+        let mut sc = VhostUserScsi {
+            queues: (0..nq).map(|_| Ring::new()).collect(),
+            front: VhostUserFront::with_memory(socket, nq, feats, memory),
+            num_queues: n,
+            config: Vec::new(),
+        };
+        sc.config = sc.build_config();
+        sc
+    }
+
+    fn build_config(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(36);
+        out.extend_from_slice(&(self.num_queues as u32).to_le_bytes());
+        out.extend_from_slice(&128u32.to_le_bytes()); // seg_max
+        out.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // max_sectors
+        out.extend_from_slice(&128u32.to_le_bytes()); // cmd_per_lun
+        out.extend_from_slice(&32u32.to_le_bytes()); // event_info_size
+        out.extend_from_slice(&0u32.to_le_bytes()); // sense_size
+        out.extend_from_slice(&32u32.to_le_bytes()); // cdb_size
+        out.extend_from_slice(&0u16.to_le_bytes()); // max_channel
+        out.extend_from_slice(&0u16.to_le_bytes()); // max_target
+        out.extend_from_slice(&0u32.to_le_bytes()); // max_lun
+        out
+    }
+
+    fn refresh_config(&mut self) -> bool {
+        if let Some(cfg) = self.front.fetch_config(0, 36) {
+            if cfg.len() >= 36 {
+                self.config = cfg[..36].to_vec();
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl VirtioDevice for VhostUserScsi {
+    fn device_id(&self) -> u32 {
+        8
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        if sel == 1 {
+            if self.num_queues > 1 { 1 | (1 << 1) } else { 1 }
+        } else {
+            0
+        }
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.config);
+    }
+    fn queues(&self) -> &[Ring] {
+        &self.queues
+    }
+    fn queues_mut(&mut self) -> &mut [Ring] {
+        &mut self.queues
+    }
+    fn notify<M: GuestMem>(&mut self, qidx: usize, _mem: &M) -> bool {
+        if qidx >= self.queues.len() {
+            return false;
+        }
+        let q = &self.queues[qidx];
+        self.front.qcfg[qidx] = (q.desc, q.avail, q.used, q.num);
+        if !self.front.programmed[qidx] {
+            self.front.program_queue(qidx);
+        }
+        self.front.kick(qidx);
+        false
+    }
+    fn queue_ready(&mut self, qidx: usize) {
+        if let Some(q) = self.queues.get(qidx) {
+            self.front.on_queue_ready(qidx, (q.desc, q.avail, q.used, q.num));
+        }
+    }
+    fn kick_fds(&self) -> Vec<(u32, RawFd)> {
+        self.front.kick_fds()
+    }
+    fn call_watch_fds(&self) -> Vec<(u32, RawFd, Arc<AtomicU64>, Arc<AtomicU64>)> {
+        self.front.call_watch_fds()
+    }
+    fn kind(&self) -> Option<&'static str> {
+        Some("virtio-scsi")
+    }
+    fn reset(&mut self) {
+        for q in self.queues.iter_mut() {
+            *q = Ring::new();
+        }
+        self.front.client = None;
+        self.front.programmed.iter_mut().for_each(|p| *p = false);
+        self.front.pending.store(0, Ordering::Relaxed);
+    }
+    fn on_device_status(&mut self, status: u8) {
+        self.front.on_device_status(status);
+        if status & 0x04 != 0 {
+            self.refresh_config();
+        }
+    }
+    fn prepare_snapshot(&mut self) {
+        self.front.quiesce();
+    }
+    fn resume_after_snapshot(&mut self) {
+        self.front.resume_after_snapshot();
+    }
+    fn vhost_user_status(&self) -> Option<String> {
+        Some(self.front.status_json("virtio-scsi", self.queues.len()))
+    }
+    fn supports_direct_irq(&self) -> bool {
+        true
+    }
+    fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<RawFd> {
+        self.front.set_direct_irq(q, on)
+    }
+    fn irq_offloaded(&self, q: usize) -> bool {
+        self.front.direct.load(Ordering::Relaxed) & (1u64 << q) != 0
+    }
+    fn set_irq_offloaded(&mut self, q: usize, active: bool) {
+        if active {
+            self.front.direct.fetch_or(1u64 << q, Ordering::SeqCst);
+        } else {
+            self.front.direct.fetch_and(!(1u64 << q), Ordering::SeqCst);
+        }
+    }
+    fn set_iommu_backend(
+        &mut self,
+        endpoint: u32,
+        state: Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.front.set_iommu_backend(endpoint, state);
+    }
+    fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
+        self.front.forward_iotlb();
+        let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
+        if vring_err != 0 {
+            tracing::warn!(count = vring_err, "vhost-user-scsi: back-end reported vring error");
+        }
+        if disc || (self.front.client.is_none() && self.front.qcfg.iter().any(|q| q.0 != 0)) {
+            self.front.reconnect_and_reprogram();
+        }
+        let mut changed = false;
+        if cfg_dirty {
+            changed = self.refresh_config();
+        }
+        if let Some(q) = self.front.poll_call() {
+            self.front.last_q.store(q, Ordering::Relaxed);
+            true
+        } else {
+            changed
+        }
+    }
+    fn poll_queue(&self) -> Option<usize> {
+        Some(self.front.last_q.load(Ordering::Relaxed))
+    }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u16(self.num_queues);
+        w.bytes(&self.config);
+        w.u32(self.queues.len() as u32);
+        for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
+        w.bytes(&self.front.snapshot_state());
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(nq) = r.u16() else { return false; };
+        let Some(cfg) = r.bytes() else { return false; };
+        let Some(n) = r.u32() else { return false; };
+        if n as usize != self.queues.len() { return false; }
+        let mut qs = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Some(qb) = r.bytes() else { return false; };
+            let mut q = Ring::new();
+            if !q.restore_bytes(qb) { return false; }
+            qs.push(q);
+        }
+        let Some(fb) = r.bytes() else { return false; };
+        if !self.front.restore_state(fb) { return false; }
+        self.num_queues = nq;
+        self.config = cfg.to_vec();
+        self.queues = qs;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2771,6 +2981,25 @@ mod tests {
         assert!(d2.restore_state(&snap));
         assert_eq!(d2.front.saved_device_state.as_deref(), Some(&state_bytes[..]));
         let _ = std::fs::remove_file(&sock);
+    }
+
+
+    #[test]
+    fn scsi_front_end_config_and_snapshot() {
+        ensure_ram();
+        let d = VhostUserScsi::new("/nonexistent.sock", 3);
+        assert_eq!(d.device_id(), 8);
+        assert_eq!(d.queues().len(), 4, "control + 3 request queues");
+        assert_eq!(d.features_word(1), 1 | (1 << 1), "VERSION_1 + MQ");
+        let mut cfg = Vec::new();
+        d.config_bytes(&mut cfg);
+        assert_eq!(cfg.len(), 36, "virtio_scsi_config size");
+        assert_eq!(u32::from_le_bytes(cfg[0..4].try_into().unwrap()), 3, "num_queues");
+        let snap = d.snapshot_state().unwrap();
+        let mut d2 = VhostUserScsi::new("/nonexistent.sock", 3);
+        assert!(d2.restore_state(&snap));
+        assert_eq!(d2.queues.len(), 4);
+        assert_eq!(d2.num_queues, 3);
     }
 
     #[test]

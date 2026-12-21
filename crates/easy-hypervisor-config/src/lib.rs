@@ -760,6 +760,13 @@ pub struct VirtioScsiConfig {
     /// Request queues (1..=4). >1 offers VIRTIO_SCSI_F_MQ.
     #[serde(default = "default_one_u16")]
     pub queues: u16,
+    /// Data-plane back-end: "in-process" (default) or "vhost-user" (external vhost-user-scsi
+    /// process at `socket`; requires memfd/hugetlbfs RAM).
+    #[serde(default = "default_net_backend")]
+    pub backend: String,
+    /// Unix socket of the vhost-user-scsi back-end (when `backend = "vhost-user"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
 }
 
 fn default_one_u16() -> u16 {
@@ -772,6 +779,8 @@ impl Default for VirtioScsiConfig {
             transport: VirtioTransport::Auto,
             slot: None,
             queues: 1,
+            backend: default_net_backend(),
+            socket: None,
         }
     }
 }
@@ -1406,6 +1415,22 @@ impl MachineConfig {
                 anyhow::bail!("[storage] backend = \"vhost-user\" needs `socket = \"/path/to/vhost-user-blk.sock\"`");
             }
 
+        }
+        if self.virtio.scsi.backend != "in-process" {
+            if self.virtio.scsi.backend != "vhost-user" {
+                anyhow::bail!(
+                    "[virtio.scsi] backend {:?}: expected \"in-process\" or \"vhost-user\"",
+                    self.virtio.scsi.backend
+                );
+            }
+            if !matches!(self.memory.backend, MemoryBackend::Memfd | MemoryBackend::Hugetlbfs) {
+                anyhow::bail!(
+                    "[virtio.scsi] backend = \"vhost-user\" needs [memory] backend = \"memfd\" or \"hugetlbfs\""
+                );
+            }
+            if self.virtio.scsi.socket.as_deref().unwrap_or("").is_empty() {
+                anyhow::bail!("[virtio.scsi] backend = \"vhost-user\" needs `socket`");
+            }
         }
         if self.virtio.fs.backend != "in-process" {
             if self.virtio.fs.backend != "vhost-user" {

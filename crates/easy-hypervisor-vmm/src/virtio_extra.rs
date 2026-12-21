@@ -393,10 +393,23 @@ pub(crate) fn build_pci_extra_iommu(
         #[cfg(not(feature = "dev-virtio-vsock"))]
         "virtio-vsock" => Err(crate::device_support::missing("dev-virtio-vsock", "virtio-vsock")),
         #[cfg(feature = "dev-virtio-scsi")]
-        "virtio-scsi" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
-            build_scsi_core(config)?,
-            gsi,
-        ))),
+        "virtio-scsi" => {
+            if config.virtio.scsi.backend == "vhost-user" {
+                let sock = config.virtio.scsi.socket.clone().unwrap_or_default();
+                return Ok(Box::new(crate::virtio_core::VirtioPci::new(
+                    crate::virtio_vhost_user::VhostUserScsi::with_memory(
+                        &sock,
+                        config.virtio.scsi.queues,
+                        crate::guest_mem::current(),
+                    ),
+                    gsi,
+                )));
+            }
+            Ok(Box::new(crate::virtio_core::VirtioPci::new(
+                build_scsi_core(config)?,
+                gsi,
+            )))
+        }
         #[cfg(not(feature = "dev-virtio-scsi"))]
         "virtio-scsi" => Err(crate::device_support::missing("dev-virtio-scsi", "virtio-scsi")),
         #[cfg(feature = "dev-virtio-9p")]
