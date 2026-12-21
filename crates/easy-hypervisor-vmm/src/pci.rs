@@ -755,13 +755,16 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
 
     /// One byte of type-0 config space for a function.
     fn config_byte(&self, slot: &Slot<M>, off: u8) -> u8 {
-        // Device-specific config bytes (e.g. the LPC bridge's PMBASE at 0x40) take precedence for
-        // offsets beyond the standard header. They never overlap vendor caps (those devices don't
-        // also set config_read).
-        if off >= 0x40 {
-            if let Some(b) = slot.dev_obj.config_read(off) {
-                return b;
-            }
+        // Device-specific config bytes (e.g. the LPC bridge's PMBASE at 0x40, or xHCI's MSI
+        // capability pointer + status at 0x06/0x34) take precedence. Every device's config_read
+        // returns None for standard-header offsets it does not own (verified: LPC/NVMe/AHCI/e1000/
+        // virtio only answer their own cap or PMBASE windows), so querying it for ALL offsets is
+        // safe — and required: Xhci::config_read synthesizes the CAPABILITIES_LIST status bit (0x06)
+        // and capability pointer (0x34) that live in the type-0 header; restricting config_read to
+        // off >= 0x40 made illumos see no capabilities, skip MSI, fall back to FIXED INTx, time out
+        // its Enable Slot command and panic in xhci_fm_runtime_reset ("XHCI runtime reset required").
+        if let Some(b) = slot.dev_obj.config_read(off) {
+            return b;
         }
         // Vendor capability chain, if any, lives at 0x40.. (served below).
         let caps = slot.dev_obj.config_caps();
