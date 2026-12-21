@@ -157,8 +157,8 @@
 |---|---|---|---|
 | P0 | 统一控制面 IPC（typed channel / 请求 id / 取消 / 版本） | 多个 ad-hoc unix socket + NDJSON | 未做 |
 | P1 | 设备 I/O 真正 async | 见 P1-3 | 未做 |
-| P2 | `supervise` 升级为 Worker 模型（热重启 / inspect） | 仅崩溃冷重启 | 未做；依赖快照（已完成 v3） |
-| P3 | `run` 子进程沙箱（namespace/Landlock/cap drop/seccomp） | 仅 opt-in seccomp denylist | 未做 |
+| P2 | `supervise` 升级为 Worker 模型（热重启 / inspect） | `inspect` 已完成（设备清单/vCPU/vhost-user 状态）；`restart` 仍为冷重启 | 热重启（save→respawn→restore）未做；依赖快照 v3 |
+| P3 | `run` 子进程沙箱（namespace/Landlock/cap drop/seccomp） | **已做 Landlock + no_new_privs + seccomp（`[sandbox] strict = true`，`sandbox.rs`）**；pod 无 CAP_SYS_ADMIN，未做 mount/net namespace | namespace 隔离留给宿主 `unshare` 包装 |
 | P4 | 状态快照补全 | **已做 v3（多 vCPU/irqchip/设备）**，文档需同步更新 | 文档更新 + 剩余设备（如 vhost-user `DEVICE_STATE`） |
 | P5 | 设备进程隔离扩展到 virtio-blk/net | 仅 TPM 独立进程 + blk 线程级 worker | 未做（长线） |
 

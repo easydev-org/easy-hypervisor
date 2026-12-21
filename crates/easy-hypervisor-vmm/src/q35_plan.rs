@@ -387,6 +387,7 @@ mod tests {
                 allow_intx_fallback: true,
             },
             debug: DebugConfig::default(),
+            sandbox: Default::default(),
             agent: Default::default(),
             share: None,
             metrics: None,

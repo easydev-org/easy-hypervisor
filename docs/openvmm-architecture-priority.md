@@ -59,6 +59,11 @@
 
 ### P2 — `supervise` 生命周期升级为 Worker 模型（热重启 / 可 inspect）
 
+> **状态（部分完成）**：`inspect` 已实现（`daemon.rs`：`POST /api/command {"command":"inspect"}`
+> 返回 running/paused、vCPU 最近采样的 RIP/CR3、PCI/virtio-mmio 设备清单、vhost-user 后端状态；
+> pod 实测 Linux q35 列出 5 个 PCI 设备）。**未做**：`restart` 走 save→respawn→restore（目前仍是
+> 冷重启）、leader 直接 fork `run` 减少 supervise 层。
+
 **为什么**：OpenVMM 的 `Worker` 有 `Parameters/State` 和 `Stop/Restart/Inspect`，OpenHCL servicing 依赖它做"不重启 VM 的热更新"。ehyp 的 `supervise` 只会"非零退出→冷启动"，而 `snapshot.rs` 已经能保存/恢复 BSP 状态+RAM，只是没有接上（且只覆盖 BSP，没有 AP、设备队列、irqchip 状态）。
 
 **做什么**：
