@@ -242,13 +242,22 @@ impl VirtioVsockCore {
             }
             OP_RW => {
                 let cu = if let Some(c) = self.conns.get_mut(&hdr.src_port) {
-                    c.to_host.extend(payload.iter().copied());
-                    // try to flush to the stream
+                    // Fast path: a connected stream accepts the payload directly — no copy into
+                    // `to_host` and no second write_all (this is the 4 MiB guest->host throughput
+                    // path; measured as the bulk of vsock time). Fall back to queueing only while
+                    // disconnected (connect refused / closing).
                     if let Some(s) = c.stream.as_mut() {
-                        let (a, b) = c.to_host.as_slices();
-                        let _ = s.write_all(a);
-                        let _ = s.write_all(b);
-                        c.to_host.clear();
+                        if c.to_host.is_empty() {
+                            let _ = s.write_all(payload);
+                        } else {
+                            c.to_host.extend(payload.iter().copied());
+                            let (a, b) = c.to_host.as_slices();
+                            let _ = s.write_all(a);
+                            let _ = s.write_all(b);
+                            c.to_host.clear();
+                        }
+                    } else {
+                        c.to_host.extend(payload.iter().copied());
                     }
                     c.rx_cnt = c.rx_cnt.wrapping_add(payload.len() as u32);
                     // Batch credit updates: send one CREDIT_UPDATE per 64 KiB consumed instead of one
@@ -297,32 +306,40 @@ impl VirtioVsockCore {
         let mut ring = std::mem::take(&mut self.queues[1]);
         let mut any = false;
         let mut packets: Vec<(VsockHdr, Vec<u8>)> = Vec::new();
+        // Reuse one buffer across every chain in the batch (the guest posts 64 KiB OP_RW packets
+        // back-to-back; per-chain Vec allocations were a visible share of the vsock tx cost).
+        let mut buf: Vec<u8> = Vec::new();
         let _ = ring.drain(mem, |_head, chain| {
-            let mut buf = Vec::new();
+            buf.clear();
             for d in chain.iter() {
                 if d.flags & 2 != 0 {
                     continue;
                 }
-                let mut b = vec![0u8; d.len as usize];
-                if mem.read_bytes(d.addr, &mut b).is_ok() {
-                    buf.extend_from_slice(&b);
+                // Zero-copy read straight from the guest pages when contiguous; fall back to a
+                // copy for fragmented descriptors.
+                if let Some(host) = mem.host_slice(d.addr, d.len as usize) {
+                    buf.extend_from_slice(host);
+                } else {
+                    let start = buf.len();
+                    buf.resize(start + d.len as usize, 0);
+                    let _ = mem.read_bytes(d.addr, &mut buf[start..]);
                 }
             }
             if let Some(h) = VsockHdr::decode(&buf) {
-                let payload = if buf.len() > HDR_LEN && h.op == OP_RW {
-                    buf[HDR_LEN..].to_vec()
+                if h.op == OP_RW && buf.len() > HDR_LEN {
+                    // Handle immediately: the payload slice is valid in `buf` for the call; the
+                    // common case writes straight to the host stream and needs no owned copy.
+                    self.handle_guest_packet(h, &buf[HDR_LEN..]);
                 } else {
-                    Vec::new()
-                };
-                packets.push((h, payload));
+                    self.handle_guest_packet(h, &[]);
+                }
             }
             any = true;
             Some(0)
         });
         self.queues[1] = ring;
-        for (h, p) in packets {
-            self.handle_guest_packet(h, &p);
-        }
+        let _ = packets;
+
         any
     }
 
@@ -387,30 +404,49 @@ impl VirtioVsockCore {
                 let Some((hdr, payload)) = outq.front() else {
                     return None;
                 };
-                let mut pkt = Vec::with_capacity(HDR_LEN + payload.len());
-                hdr.encode(&mut pkt);
-                pkt.extend_from_slice(payload);
-                let pkt = pkt.clone();
-                let mut written = 0u32;
+                // Write the 44-byte header and payload directly into the guest's writable
+                // descriptors instead of assembling+cloning a full packet buffer.
+                let mut hb = [0u8; HDR_LEN];
+                let mut hv = Vec::with_capacity(HDR_LEN);
+                hdr.encode(&mut hv);
+                hb.copy_from_slice(&hv);
+                let total = HDR_LEN + payload.len();
+                let mut written = 0usize;
                 for d in chain.iter() {
                     if d.flags & 2 == 0 {
                         continue;
                     }
-                    let take = (d.len as usize).min(pkt.len().saturating_sub(written as usize));
-                    if take == 0 {
+                    let dlen = d.len as usize;
+                    let mut off = 0usize;
+                    // Header bytes still to send
+                    while off < dlen && written < total {
+                        let take = (dlen - off).min(total - written);
+                        let src_off = written;
+                        let res = if src_off < HDR_LEN {
+                            let htake = take.min(HDR_LEN - src_off);
+                            let r = mem.write_bytes(d.addr + off as u64, &hb[src_off..src_off + htake]);
+                            if r.is_ok() && htake < take {
+                                mem.write_bytes(d.addr + (off + htake) as u64, &payload[..take - htake])
+                            } else {
+                                r
+                            }
+                        } else {
+                            let poff = src_off - HDR_LEN;
+                            mem.write_bytes(d.addr + off as u64, &payload[poff..poff + take])
+                        };
+                        if res.is_err() {
+                            break;
+                        }
+                        off += take;
+                        written += take;
+                    }
+                    if written >= total {
                         break;
                     }
-                    if mem
-                        .write_bytes(d.addr, &pkt[written as usize..written as usize + take])
-                        .is_err()
-                    {
-                        break;
-                    }
-                    written += take as u32;
                 }
                 outq.pop_front();
                 any = true;
-                Some(written)
+                Some(written as u32)
             });
             self.rx_pending = outq;
             self.queues[0] = ring;
