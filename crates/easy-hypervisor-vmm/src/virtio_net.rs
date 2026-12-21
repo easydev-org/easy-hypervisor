@@ -196,17 +196,6 @@ impl VirtioNetMmio {
         GATEWAY_MAC
     }
 
-    /// Snapshot restore: discard bridged TCP connections and queue RST frames for the guest so its
-    /// restored sockets close and reconnect cleanly (e.g. the guest agent).
-    pub(crate) fn reset_forwarder(&mut self) {
-        if let Some(f) = self.forwarder.as_mut() {
-            let rst = f.reset_connections();
-            for frame in rst {
-                self.rx_pending.push_back(frame);
-            }
-        }
-    }
-
     pub fn set_mac(&mut self, mac: [u8; 6]) {
         self.mac = mac;
     }
@@ -934,6 +923,17 @@ impl VirtioNetMmio {
         w.bytes(&self.mac);
         w.bool(self.irq_pending);
         w.bool(self.deassert);
+        // Active bridged TCP connections (for post-restore RST: the host sockets are gone).
+        let conns = self.forwarder.as_ref().map(|f| f.snapshot_conns()).unwrap_or_default();
+        w.u32(conns.len() as u32);
+        for (guest_port, guest_mac, gw_ip, src_port, snd_nxt, rcv_nxt) in conns {
+            w.u16(guest_port);
+            w.bytes(&guest_mac);
+            w.bytes(&gw_ip);
+            w.u16(src_port);
+            w.u32(snd_nxt);
+            w.u32(rcv_nxt);
+        }
         w.finished()
     }
     pub(crate) fn restore_bytes(&mut self, b: &[u8]) -> bool {
@@ -955,13 +955,35 @@ impl VirtioNetMmio {
         self.rx_rr = rr as usize;
         self.mac.copy_from_slice(mac);
         self.irq_pending = irq; self.deassert = de;
+        // Trailing forwarder connections (optional for older snapshots).
+        if r.1 < b.len() {
+            if let Some(n) = r.u32() {
+                let mut saved = Vec::new();
+                for _ in 0..n.min(4096) {
+                    let (Some(gp), Some(gm), Some(gw), Some(sp), Some(sn), Some(rn)) =
+                        (r.u16(), r.bytes(), r.bytes(), r.u16(), r.u32(), r.u32())
+                    else { break };
+                    if gm.len() == 6 && gw.len() == 4 {
+                        let mut m = [0u8; 6];
+                        m.copy_from_slice(gm);
+                        let mut g = [0u8; 4];
+                        g.copy_from_slice(gw);
+                        saved.push((gp, m, g, sp, sn, rn));
+                    }
+                }
+                if let Some(f) = self.forwarder.as_mut() {
+                    for frame in f.rst_for_saved(&saved) {
+                        self.rx_pending.push_back(frame);
+                    }
+                }
+            }
+        }
         true
     }
 }
 
 impl MmioVirtio for VirtioNetMmio {
     fn device_id(&self) -> u32 { 1 }
-    fn resume_after_snapshot(&mut self) { self.reset_forwarder(); }
     fn read(&self, off: u64, data: &mut [u8]) { VirtioNetMmio::read(self, off, data) }
     fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioNetMmio::write(self, off, data, mem); }
     fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }

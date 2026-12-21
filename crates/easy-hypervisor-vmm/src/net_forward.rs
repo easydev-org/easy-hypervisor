@@ -232,11 +232,71 @@ impl TcpForwarder {
         let mac = self.mac;
         let mut out = Vec::new();
         for conn in self.conns.values() {
-            let f = Self::build_tcp_static(conn.src_port, mac, conn, conn.snd_nxt, conn.rcv_nxt, 0x14, &[], &[]);
-            out.push(f);
+            out.push(Self::rst_frame(mac, conn));
         }
         self.conns.clear();
         out
+    }
+
+    fn rst_frame(mac: [u8; 6], conn: &Conn) -> Vec<u8> {
+        Self::build_tcp_static(conn.src_port, mac, conn, conn.snd_nxt, conn.rcv_nxt, 0x14, &[], &[])
+    }
+
+    /// Snapshot the active guest-side connections (ports + sequence state) so a restore into a NEW
+    /// process (whose `conns` map starts empty) can still tell the restored guest which sockets are
+    /// dead and must be re-established.
+    pub fn snapshot_conns(&self) -> Vec<(u16, [u8; 6], [u8; 4], u16, u32, u32)> {
+        self.conns
+            .values()
+            .map(|c| (c.guest_port, c.guest_mac, c.gw_ip, c.src_port, c.snd_nxt, c.rcv_nxt))
+            .collect()
+    }
+
+    /// After a restore, send RST to the guest for every connection that was alive at snapshot time
+    /// (the host-side sockets are gone; the guest must close and re-dial).
+    pub fn rst_for_saved(&mut self, saved: &[(u16, [u8; 6], [u8; 4], u16, u32, u32)]) -> Vec<Vec<u8>> {
+        let mac = self.mac;
+        saved
+            .iter()
+            .map(|&(guest_port, guest_mac, gw_ip, src_port, snd_nxt, rcv_nxt)| {
+                Self::rst_frame_raw(mac, guest_mac, gw_ip, src_port, guest_port, snd_nxt, rcv_nxt)
+            })
+            .collect()
+    }
+
+    fn rst_frame_raw(mac: [u8; 6], guest_mac: [u8; 6], gw_ip: [u8; 4], src_port: u16, guest_port: u16, seq: u32, ack: u32) -> Vec<u8> {
+        let mut f = vec![0u8; 14 + 20 + 20];
+        f[0..6].copy_from_slice(&guest_mac);
+        f[6..12].copy_from_slice(&mac);
+        f[12] = 0x08;
+        f[13] = 0x00;
+        let ip = &mut f[14..34];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 6;
+        ip[12..16].copy_from_slice(&gw_ip);
+        ip[16..20].copy_from_slice(&GUEST_IP);
+        let ipck = Self::checksum(&ip[..20]);
+        ip[10..12].copy_from_slice(&ipck.to_be_bytes());
+        let tcp = &mut f[34..54];
+        tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+        tcp[2..4].copy_from_slice(&guest_port.to_be_bytes());
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+        tcp[12] = 5 << 4;
+        tcp[13] = 0x14;
+        tcp[14..16].copy_from_slice(&0u16.to_be_bytes());
+        let mut pseudo = Vec::with_capacity(32);
+        pseudo.extend_from_slice(&gw_ip);
+        pseudo.extend_from_slice(&GUEST_IP);
+        pseudo.push(0);
+        pseudo.push(6);
+        pseudo.extend_from_slice(&20u16.to_be_bytes());
+        pseudo.extend_from_slice(&f[34..54]);
+        let ck = Self::checksum(&pseudo);
+        f[34 + 16..34 + 18].copy_from_slice(&ck.to_be_bytes());
+        f
     }
 
     pub fn new_to(listen_port: u16, target: ForwardTarget, mac: [u8; 6]) -> Self {
@@ -670,9 +730,17 @@ mod tests {
         let r = f2.on_guest_frame(&syn);
         assert!(r.handled);
         assert!(!r.frames.is_empty(), "SYN-ACK");
-        let rst = f2.reset_connections();
-        assert_eq!(rst.len(), 1, "one RST per active connection");
+        let saved = f2.snapshot_conns();
+        assert_eq!(saved.len(), 1, "one saved connection");
+        // A fresh forwarder (new process) restores the saved connection list and emits RST for it.
+        let mut f3 = TcpForwarder::new_to(47590, ForwardTarget::Tcp(addr), [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
+        let rst = f3.rst_for_saved(&saved);
+        assert_eq!(rst.len(), 1, "RST for restored connection");
         assert_eq!(rst[0][14 + 20 + 13] & 0x04, 0x04, "RST flag");
+        assert_eq!(u16::from_be_bytes([rst[0][34], rst[0][35]]), 47590, "src = host port");
+        assert_eq!(u16::from_be_bytes([rst[0][36], rst[0][37]]), 40000, "dst = guest port");
+        let rst2 = f2.reset_connections();
+        assert_eq!(rst2.len(), 1, "reset_connections emits one RST");
         let _ = t.join();
     }
 

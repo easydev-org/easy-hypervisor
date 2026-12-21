@@ -598,10 +598,6 @@ impl PciDeviceInfo for VirtioPciNet {
         None
     }
 
-    fn resume_after_snapshot(&mut self) {
-        self.core.reset_forwarder();
-    }
-
     fn config_write(&mut self, off: u8, val: u8) {
         // Message Control lives at MSIX_CAP_AT+2 .. +4 (table-size bits RO; enable/mask in high byte).
         if off == MSIX_CAP_AT + 3 {

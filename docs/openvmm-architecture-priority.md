@@ -64,7 +64,8 @@
 > pod 实测 Linux q35 列出 5 个 PCI 设备）。**热重启已实现**（`0b55094`）：`restart` 先让子进程
 > 快照（`run.sock`），杀掉后以 `--restore` 重启并恢复；快照补齐 MSR（EFER/STAR/LSTAR/GS/FS/PAT/
 > TSC…，跨进程恢复不再 double fault）；`net_forward` 恢复时发 RST 清旧连接。pod 实测 Linux 热重启
-> 恢复到 login、ping 正常；**已知后续**：guest 内常驻 agent 进程在热重启后不一定自动重连。**未做**：
+> 恢复到 login、ping 正常；快照保存 forwarder 的活跃连接，恢复后主动发 RST 让 guest 关闭旧 socket，
+> pod 实测 agent 约 10 秒自动重连（`/proc/uptime` 从 24.8 续到 33.4，确认是热恢复非冷启动）。**未做**：
 > leader 直接 fork `run` 减少 supervise 层。
 
 **为什么**：OpenVMM 的 `Worker` 有 `Parameters/State` 和 `Stop/Restart/Inspect`，OpenHCL servicing 依赖它做"不重启 VM 的热更新"。ehyp 的 `supervise` 只会"非零退出→冷启动"，而 `snapshot.rs` 已经能保存/恢复 BSP 状态+RAM，只是没有接上（且只覆盖 BSP，没有 AP、设备队列、irqchip 状态）。
