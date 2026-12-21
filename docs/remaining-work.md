@@ -4,8 +4,9 @@
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。
 >
-> **最新基线（2026-12-21）**：全量 smoke `50760257807` 23/23 成功（artifact `17420431721` 来自
-> `8f874b0`，含 vhost-user-fs DAX 前端）；`ci` 对 `8f874b0` 通过。单元测试 358 lib + 10 fuzz 全过。
+> **最新基线（2026-12-21）**：全量 smoke `50764403142` 23/23 成功（artifact `17420499618` 来自
+> `ae6cdd2`，含 vhost-user-gpu 前端、fs DAX 前端、`[virtio.fs] share` 可选修复）；`ci` 对 `ae6cdd2`
+> 通过。单元测试 359 lib + 10 fuzz 全过。
 > 另：带 `[sandbox] strict = true`（serve 进程内路径真实启用 Landlock+seccomp）的全量 smoke
 > `50754648099` 也 **23/23 成功**（artifact 来自 `dfa65f4`）；`kvm-boot` 常规步骤已加入
 > microvm `[sandbox] strict` 启动测试（`ab3c551` 通过：普通与 strict 各 SMOKE PASS）。
