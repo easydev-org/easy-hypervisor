@@ -4,9 +4,9 @@
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。
 >
-> **最新基线（2026-12-21）**：全量 smoke `50798229792` **23/23 成功**（artifact `17435114146` 来自
-> `4bb96c0`，含 KVM clock 恢复、定时器统一、电平中断、HPET/RTC/异步清理）；`ci` 对 `4bb96c0`/`acdc2ff`
-> 通过。单元测试 361 lib + 10 fuzz + 12 cli + 15 config 全过，0 warning。
+> **最新基线（2026-12-21）**：全量 smoke `50803374929` **23/23 成功**（artifact 来自 `a7702c9`，
+> 含彻底删除 `timer_tick_us` 与 smoke manifest 清理）；`ci`/`kvm-boot` 对 `3f4e265`（最终提交）通过。
+> 单元测试 361 lib + 10 fuzz + 12 cli + 15 config 全过，0 warning。
 >
 > **microvm 恢复后定时器（已解决）**：快照新增 `KVM_GET_CLOCK`/`KVM_SET_CLOCK` + `KVM_SET_TSC_KHZ`，
 > 恢复后 microvm 的 `sleep` tick 正常继续（`ddf36ac`）；`scripts/ci-hot-restart.sh` 已改回标准 `sleep 1`。
