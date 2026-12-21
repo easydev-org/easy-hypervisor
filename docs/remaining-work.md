@@ -4,6 +4,13 @@
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。
 >
+> **最新基线（2026-12-21）**：全量 smoke `50729056014` 23/23 成功（artifact 来自 `877cda5`，
+> 含 EVENT_IDX 回退）；`ci`/`kvm-boot` 对 `877cda5` 通过。单元测试 352 lib + 8 fuzz 全过。
+> 已完成的新增项：slirp UDP/DNS/ICMP + 端口转发（`7dd3928`、`8a17c46`）、xHCI CA/Stop（`5958bce`）、
+> vhost-user MQ（`95a6b78`）、通用 vhost-user-device（`e2afc7f`）、vhost-user fuzz（`a4d0d2c`）、
+> balloon stats + fs xattr（`49a85d5`）、gpu 多 scanout（`f03561f`）、GPA_ADDRESSES（`d8b245e`）、
+> DEVICE_STATE（`18c6344`）、in-process virtio-blk MQ（`543934f`）；EVENT_IDX 已回退（`4e9a966`）。
+>
 > 最近一轮已完成（供对照，不再列入剩余）：
 > - SMP 修复（ACPI 绝对指针 blob，`38fbcc9`）
 > - 快照 v3（多 vCPU + irqchip/PIT + 设备状态，`02ef7ee`）
