@@ -8,6 +8,15 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 3（2026-12-21，`ac5f2b9`）**：补测 virtio-iommu（q35 blk DMA）、cloud_seed（16 MiB seed 盘读）、
+> virtio-balloon（inflate 168 ms / 65536 页、宿主 RSS -32.5 MiB；deflate 45 ms）、hotplug（宿主 attach
+> 14 ms，guest /dev/vdb ~0.99 s）、input 延迟（first_us/lat_us 已加入 guest 结果）。修复：iommu worker
+> 的 IommuView DMA 翻译（iommu blk 1355→2510 MB/s）、缓存的 generation 竞态（消除 q35 iommu 的间歇
+> I/O error / io_uring EINVAL）、blk worker 状态字节 write_u8→write_bytes（linux-virtio-a smoke 失败
+> 根因）、vsock 零拷贝收发包（734→1217 MB/s，q35 1382）、rng 64 KiB 熵池、无锁 uart_irq 镜像。smoke
+> `50914737769` **23/23**（`aea94eb`）；ci/kvm-boot 绿色。最终矩阵见 `hypervisor-bench/docs/performance-report.md`
+> 的 Round 3 表。
+>
 > **全设备性能优化（2026-12-21，`23e50a6`）**：在同一 pod 上用 `hypervisor-bench` 完成
 > 生命周期/冷启动、CPU 单核与 1/2/4/8 核 SMP、内存带宽、8 类设备的 microvm 与 q35 四 VMM 对比，
 > 并对差距逐项归因修复：microvm net 逐包 INFO 日志降为 DEBUG（net 128→390 MB/s，2.3x qemu）、
