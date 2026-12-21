@@ -96,7 +96,7 @@
 | 子项 | 现状 | 要做什么 | 工作量 |
 |---|---|---|---|
 | **6a virtio-blk 多队列** | **vhost-user 路径已支持** `VhostUserBlk::with_memory_queues` + `[storage] queues`（`95a6b78`）；in-process `VirtioBlkMmio`/`VirtioPciBlk` 仍是单队列 | 给 in-process virtio-blk 加 `VIRTIO_BLK_F_MQ` + 多队列 ring + worker（可每队列一个 worker 或 worker 内多 ring） | 中（2–3 天，剩余 in-process 部分） |
-| **6b packed ring / EVENT_IDX** | **EVENT_IDX 已完成**（`edec15e`）：virtio-net 提供 `VIRTIO_F_EVENT_IDX`（bit29），按 `used_event` 抑制中断（`Ring::should_notify_event_idx`）；packed ring 未做（Linux 默认 split，按需） | 可选：packed ring（需重写 ring walker） | 已完成（EVENT_IDX）；packed 按需 |
+| **6b packed ring / EVENT_IDX** | **EVENT_IDX 已回退**（`4e9a966`）：`edec15e` 在 virtio-net 内部按 `used_event` 抑制中断，但 `VirtioPciNet` 的 MSI-X/INTx 由传输层按 `tx_used`/`rx_used` 触发，导致 Linux TX timeout（smoke 17/23）。要正确支持需把 `used_event` 判断放在传输层的 `raise_queue_msix`/INTx 路径，并处理 RX 队列 used_event 在 avail 环末尾的布局；packed ring 未做 | 可选：在传输层正确实现 EVENT_IDX；packed ring 按需 | 回退（待正确实现） |
 | **6c virtio-gpu 3D / 多 scanout** | **多 scanout 已做**（`MAX_SCANOUTS=4` + `GET_DISPLAY_INFO` 各 rect，`f03561f`）；仍仅 2D，feature 仅 `EDID`，无 `VIRGL`/blob/UUID | 3D 需先评估 virglrenderer 集成或改为 vhost-user-gpu（见 P2-2）；blob/UUID 按需 | 大（3D） |
 | **6d virtio-fs 多队列/xattr / balloon stats** | **已完成**（`49a85d5`）：fs `FUSE_SETXATTR/GETXATTR/LISTXATTR/REMOVEXATTR`；balloon 第 3 队列 stats + `STATS_VQ` feature；可选 `FREE_PAGE_HINT` 未做 | 可选：`FREE_PAGE_HINT`/`REPORTING` | 小（可选） |
 
