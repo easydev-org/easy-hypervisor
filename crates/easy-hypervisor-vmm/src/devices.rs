@@ -216,6 +216,46 @@ impl Devices {
         }
     }
 
+    /// Device inventory for `inspect`: JSON array of {kind, id, ...} entries covering the virtio-mmio
+    /// devices and every PCI slot (vendor/device id, class, function).
+    pub(crate) fn devices_json(&self) -> String {
+        let mut items: Vec<String> = Vec::new();
+        for (base, dev) in self.virtio.iter() {
+            let kind = match dev.device_id() {
+                1 => "virtio-net",
+                2 => "virtio-blk",
+                3 => "virtio-console",
+                4 => "virtio-rng",
+                5 => "virtio-balloon",
+                16 => "virtio-gpu",
+                18 => "virtio-input",
+                _ => "virtio",
+            };
+            items.push(format!(
+                "{{\"transport\":\"mmio\",\"base\":\"{:#x}\",\"kind\":\"{}\",\"device_id\":{}}}",
+                base, kind, dev.device_id()
+            ));
+        }
+        if let Some(br) = self.pci.as_ref() {
+            for s in br.slots.iter() {
+                let (cl, sub, prog) = s.dev_obj.class();
+                items.push(format!(
+                    "{{\"transport\":\"pci\",\"bus\":{},\"dev\":{},\"func\":{},\"vendor\":\"{:#06x}\",\"device\":\"{:#06x}\",\"class\":\"{:02x}{:02x}{:02x}\",\"revision\":{}}}",
+                    s.bus,
+                    s.dev,
+                    s.func,
+                    s.dev_obj.vendor_id(),
+                    s.dev_obj.device_id(),
+                    cl,
+                    sub,
+                    prog,
+                    s.dev_obj.revision(),
+                ));
+            }
+        }
+        format!("[{}]", items.join(","))
+    }
+
     /// JSON array of vhost-user device status objects (for the daemon's `vhost_user_status`).
     pub(crate) fn vhost_user_status_json(&self) -> String {
         let mut items: Vec<String> = Vec::new();

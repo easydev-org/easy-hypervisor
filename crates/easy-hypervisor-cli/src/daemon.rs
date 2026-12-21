@@ -564,6 +564,7 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             | "add_disk"
             | "hotunplug"
             | "remove_disk"
+            | "inspect"
     );
     if needs_vm && ctl_opt.is_none() {
         return err("no VM running (not started); POST launch first");
@@ -584,6 +585,21 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             state_json(ctl)
         ),
         "state" | "status" => format!("{{\"ok\":true,\"state\":{}}}", state_json(ctl)),
+        "inspect" => {
+            // Device + vCPU inventory: device list from the active Devices set, vhost-user backend
+            // status, and the last sampled RIP/CR3 (populated under EHYP_RIP_SAMPLE) plus pause state.
+            let paused = easy_hypervisor_vmm::control::active().is_paused();
+            let (rip, cr3) = easy_hypervisor_vmm::control::active().sampled_pc();
+            format!(
+                "{{\"ok\":true,\"running\":{},\"paused\":{},\"vcpu\":{{\"rip\":\"{:#x}\",\"cr3\":\"{:#x}\"}},\"devices\":{},\"vhost_user\":{}}}",
+                ctl.running.load(Ordering::SeqCst),
+                paused,
+                rip,
+                cr3,
+                easy_hypervisor_vmm::devices_json(),
+                easy_hypervisor_vmm::vhost_user_status_json(),
+            )
+        }
         "stop" | "shutdown" | "destroy" => {
             easy_hypervisor_vmm::request_vm_stop();
             ctl.running.store(false, Ordering::SeqCst);

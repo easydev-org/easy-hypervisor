@@ -798,6 +798,14 @@ pub fn set_active_devices(devices: Arc<std::sync::Mutex<Devices>>) {
     *ACTIVE_DEVICES.lock().unwrap_or_else(|e| e.into_inner()) = Some(devices);
 }
 
+/// JSON array of the active VM's device inventory (daemon `inspect`).
+pub fn devices_json() -> String {
+    match ACTIVE_DEVICES.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        Some(d) => d.lock().unwrap_or_else(|e| e.into_inner()).devices_json(),
+        None => "[]".to_string(),
+    }
+}
+
 /// JSON array of vhost-user device status objects for the active VM (daemon `vhost_user_status`).
 pub fn vhost_user_status_json() -> String {
     match ACTIVE_DEVICES.lock().unwrap_or_else(|e| e.into_inner()).clone() {

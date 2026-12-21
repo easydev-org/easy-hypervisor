@@ -310,6 +310,14 @@ impl VmContext {
         }
     }
 
+    /// Last sampled guest RIP/CR3 (diagnostic; populated when EHYP_RIP_SAMPLE is on, else 0).
+    pub fn sampled_pc(&self) -> (u64, u64) {
+        (
+            self.sample_rip.load(Ordering::Relaxed),
+            self.sample_cr3.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
