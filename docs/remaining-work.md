@@ -96,7 +96,7 @@
 | 子项 | 现状 | 要做什么 | 工作量 |
 |---|---|---|---|
 | **6a virtio-blk 多队列** | **vhost-user 路径已支持** `VhostUserBlk::with_memory_queues` + `[storage] queues`（`95a6b78`）；in-process `VirtioBlkMmio`/`VirtioPciBlk` 仍是单队列 | 给 in-process virtio-blk 加 `VIRTIO_BLK_F_MQ` + 多队列 ring + worker（可每队列一个 worker 或 worker 内多 ring） | 中（2–3 天，剩余 in-process 部分） |
-| **6b packed ring / EVENT_IDX** | `virtio_ring.rs` 仅 split ring；未提供 `VIRTIO_F_RING_PACKED` / `VIRTIO_F_EVENT_IDX` | 评估需求：Linux 默认可用 split；packed ring 需重写 ring walker，EVENT_IDX 影响中断抑制；建议先做 EVENT_IDX（较小），packed 按需 | 小（EVENT_IDX）– 大（packed） |
+| **6b packed ring / EVENT_IDX** | **EVENT_IDX 已完成**（`edec15e`）：virtio-net 提供 `VIRTIO_F_EVENT_IDX`（bit29），按 `used_event` 抑制中断（`Ring::should_notify_event_idx`）；packed ring 未做（Linux 默认 split，按需） | 可选：packed ring（需重写 ring walker） | 已完成（EVENT_IDX）；packed 按需 |
 | **6c virtio-gpu 3D / 多 scanout** | **多 scanout 已做**（`MAX_SCANOUTS=4` + `GET_DISPLAY_INFO` 各 rect，`f03561f`）；仍仅 2D，feature 仅 `EDID`，无 `VIRGL`/blob/UUID | 3D 需先评估 virglrenderer 集成或改为 vhost-user-gpu（见 P2-2）；blob/UUID 按需 | 大（3D） |
 | **6d virtio-fs 多队列/xattr / balloon stats** | **已完成**（`49a85d5`）：fs `FUSE_SETXATTR/GETXATTR/LISTXATTR/REMOVEXATTR`；balloon 第 3 队列 stats + `STATS_VQ` feature；可选 `FREE_PAGE_HINT` 未做 | 可选：`FREE_PAGE_HINT`/`REPORTING` | 小（可选） |
 
@@ -127,8 +127,8 @@
 
 | 事项 | 现状 | 做什么 | 工作量 |
 |---|---|---|---|
-| **`PROTOCOL_F_DEVICE_STATE`** | 快照为队列边界语义，在途请求丢失 | 协商 `DEVICE_STATE`，快照时 `SET_DEVICE_STATE_FD`/`CHECK_DEVICE_STATE` 保存/恢复后端内部状态；不支持时保持降级语义并文档化 | 中（2–3 天） |
-| **`PROTOCOL_F_GPA_ADDRESSES`** | `SET_MEM_TABLE`/`SET_VRING_ADDR` 传 HVA | 协商后按 GPA 传递（需后端支持；与 HVA 模式互斥），测试后端验证 | 小–中（1 天） |
+| **`PROTOCOL_F_DEVICE_STATE`** | **已完成**（`18c6344`）：quiesce 用 `SET_DEVICE_STATE_FD(SAVE)` 读取后端内部状态并随快照保存；恢复时 `SET_DEVICE_STATE_FD(LOAD)` + `CHECK_DEVICE_STATE`；不支持时回退到队列边界语义 | — | 已完成 |
+| **`PROTOCOL_F_GPA_ADDRESSES`** | **已完成**（`d8b245e`）：后端协商后 `SET_MEM_TABLE`/`SET_VRING_ADDR` 传 GPA（`userspace_addr = guest_phys_addr`、ring 用 GPA），否则 HVA | — | 已完成 |
 | **live migration 脏页日志** | 无 `SET_LOG_BASE`/`SET_LOG_FD` | 若要支持跨进程迁移，需增加脏页日志内存与消息；当前设计非目标，按需评估 | 大（按需） |
 | **真实后端 e2e** | pod 无 `vhost-device-net/blk/fs`、`virtiofsd`；仅有 Python 桩验证 net 控制面 | 在有后端的 CI/机器上补 blk/fs guest 挂载 smoke；或把桩升级为能转发以太网帧的最小用户态后端验证 net 数据面 | 中（环境依赖） |
 | **fuzz 覆盖** | **已完成**（随机字节/截断/超大 payload 的 `recv_msg` + `VirtioPci<VhostUserGeneric>` 随机 MMIO；`tests/device_fuzz.rs`） | 可选：vhost-user-blk/fs 前端的 MMIO fuzz | 已完成（可选扩展） |
