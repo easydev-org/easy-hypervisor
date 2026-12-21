@@ -431,7 +431,7 @@ impl VirtioNetMmio {
                         if ip.len()>=ihl+20 {
                             let t=&ip[ihl..];
                             let dport=u16::from_be_bytes([t[2],t[3]]);
-                            tracing::info!(fwd=self.forwarder.is_some(), sport=u16::from_be_bytes([t[0],t[1]]), dport, dst=format!("{}.{}.{}.{}",ip[16],ip[17],ip[18],ip[19]), flags=t[13], "TX TCP");
+                            tracing::debug!(fwd=self.forwarder.is_some(), sport=u16::from_be_bytes([t[0],t[1]]), dport, dst=format!("{}.{}.{}.{}",ip[16],ip[17],ip[18],ip[19]), flags=t[13], "TX TCP");
                         }
                     }
                 }
@@ -497,7 +497,7 @@ impl VirtioNetMmio {
         }
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
         match ethertype {
-            0x0806 => { let r = self.arp_reply(frame); if let Some(ref rep) = r { tracing::info!(req=%frame.iter().take(42).map(|b|format!("{:02x}",b)).collect::<String>(), rep=%rep.iter().take(42).map(|b|format!("{:02x}",b)).collect::<String>(), "ARPRESP"); } r }
+            0x0806 => { let r = self.arp_reply(frame); if let Some(ref rep) = r { tracing::debug!(req=%frame.iter().take(42).map(|b|format!("{:02x}",b)).collect::<String>(), rep=%rep.iter().take(42).map(|b|format!("{:02x}",b)).collect::<String>(), "ARPRESP"); } r }
             0x0800 => self.ipv4_reply(frame), // IPv4 (DHCP)
             _ => None,
         }

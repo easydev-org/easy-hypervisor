@@ -385,7 +385,7 @@ impl TcpForwarder {
         let fin = flags & 0x01 != 0;
         let rst = flags & 0x04 != 0;
         let has_ack = flags & 0x10 != 0;
-        tracing::info!(sport, dport, flags, len = tcp.len(), payload = payload.len(), "FWD guest TCP to host service");
+        tracing::debug!(sport, dport, flags, len = tcp.len(), payload = payload.len(), "FWD guest TCP to host service");
 
         if rst {
             self.conns.remove(&sport);
@@ -529,9 +529,9 @@ impl TcpForwarder {
                     conn.outbuf.drain(..adv as usize);
                     conn.snd_una = ack;
                     conn.last_progress = Instant::now();
-                    tracing::info!(sport, ack, advance = adv, inflight_after = conn.snd_nxt.wrapping_sub(conn.snd_una), "FWD guest ACKed our data");
+                    tracing::debug!(sport, ack, advance = adv, inflight_after = conn.snd_nxt.wrapping_sub(conn.snd_una), "FWD guest ACKed our data");
                 } else if has_ack {
-                    tracing::info!(sport, ack, una = conn.snd_una, nxt = conn.snd_nxt, "FWD guest ACK (no advance)");
+                    tracing::debug!(sport, ack, una = conn.snd_una, nxt = conn.snd_nxt, "FWD guest ACK (no advance)");
                 }
             }
 
@@ -588,7 +588,7 @@ impl TcpForwarder {
                 let n = mss.min(conn.outbuf.len() - idx);
                 let seq = conn.snd_una.wrapping_add(idx as u32);
                 let frame = Self::build_tcp_static(conn.src_port, mac, conn, seq, conn.rcv_nxt, 0x18, &conn.outbuf[idx..idx + n], &[]);
-                tracing::info!(guest_port = conn.guest_port, seq, ack = conn.rcv_nxt, n, "FWD send data to guest");
+                tracing::debug!(guest_port = conn.guest_port, seq, ack = conn.rcv_nxt, n, "FWD send data to guest");
                 out.push(frame);
                 idx += n;
                 conn.snd_nxt = conn.snd_una.wrapping_add(idx as u32);

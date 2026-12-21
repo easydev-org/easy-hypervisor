@@ -865,24 +865,49 @@ impl VirtioPciBlk {
         match req_type {
             VIRTIO_BLK_T_IN => {
                 let mut off = sector * SECTOR;
-                for d in data_descs {
-                    let mut buf = vec![0u8; d.len as usize];
-                    if self.disk.read_at(&mut buf, off).is_err() {
-                        status = 1;
-                        break;
+                'outer_in: for d in data_descs {
+                    let dlen = d.len as usize;
+                    // ZERO-COPY: read straight into the guest pages backing this descriptor when
+                    // the backend exposes a contiguous host view (same fast path as VirtioBlkMmio);
+                    // fall back to a bounce buffer only for fragmented descriptors.
+                    if let Some(host) = mem.host_slice_mut(d.addr, dlen) {
+                        if self.disk.read_into(host, off).is_err() {
+                            status = 1;
+                            break 'outer_in;
+                        }
+                    } else {
+                        let mut buf = vec![0u8; dlen];
+                        if self.disk.read_into(&mut buf, off).is_err() {
+                            status = 1;
+                            break 'outer_in;
+                        }
+                        if mem.write_bytes(d.addr, &buf).is_err() {
+                            status = 1;
+                            break 'outer_in;
+                        }
                     }
-                    let _ = mem.write_bytes(d.addr, &buf);
                     off += d.len as u64;
                 }
             }
             VIRTIO_BLK_T_OUT => {
                 let mut off = sector * SECTOR;
-                for d in data_descs {
-                    let mut buf = vec![0u8; d.len as usize];
-                    let _ = mem.read_bytes(d.addr, &mut buf);
-                    if self.disk.write_at(&buf, off).is_err() {
-                        status = 1;
-                        break;
+                'outer_out: for d in data_descs {
+                    let dlen = d.len as usize;
+                    if let Some(host) = mem.host_slice(d.addr, dlen) {
+                        if self.disk.write_from(host, off).is_err() {
+                            status = 1;
+                            break 'outer_out;
+                        }
+                    } else {
+                        let mut buf = vec![0u8; dlen];
+                        if mem.read_bytes(d.addr, &mut buf).is_err() {
+                            status = 1;
+                            break 'outer_out;
+                        }
+                        if self.disk.write_from(&buf, off).is_err() {
+                            status = 1;
+                            break 'outer_out;
+                        }
                     }
                     off += d.len as u64;
                 }

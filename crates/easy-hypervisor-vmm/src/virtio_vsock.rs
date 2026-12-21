@@ -95,6 +95,8 @@ struct Conn {
     ack_cnt: u32,
     /// Bytes the host has consumed from the guest and forwarded to its socket (host's fwd_cnt).
     rx_cnt: u32,
+    /// Last fwd_cnt advertised to the guest via CREDIT_UPDATE.
+    last_credit: u32,
     /// Bytes queued toward the host (accepted from the guest).
     to_host: VecDeque<u8>,
     /// Bytes read from the host, waiting for guest rx buffers.
@@ -189,6 +191,7 @@ impl VirtioVsockCore {
                     tx_cnt: 0,
                     ack_cnt: 0,
                     rx_cnt: 0,
+                    last_credit: 0,
                     to_host: VecDeque::new(),
                     to_guest: VecDeque::new(),
                     stream: None,
@@ -248,13 +251,18 @@ impl VirtioVsockCore {
                         c.to_host.clear();
                     }
                     c.rx_cnt = c.rx_cnt.wrapping_add(payload.len() as u32);
-                    let cu = (self.guest_cid, c.host_port, c.guest_port, c.rx_cnt);
-                    Some(cu)
+                    // Batch credit updates: send one CREDIT_UPDATE per 64 KiB consumed instead of one
+                    // per OP_RW packet (batching halves the packet count on the host->guest queue while
+                    // still keeping the 256 KiB receive window far from full). The guest also reports
+                    // its own fwd_cnt on every packet, and the flush at EOF/credit-request covers the
+                    // tail. MEASURED: without any CREDIT_UPDATE a 1 MiB write stopped at 262144 bytes.
+                    let cu = if c.rx_cnt.wrapping_sub(c.last_credit) >= 64 * 1024 {
+                        c.last_credit = c.rx_cnt;
+                        Some((self.guest_cid, c.host_port, c.guest_port, c.rx_cnt))
+                    } else { None };
+                    cu
                 } else { None };
                 if let Some((guest_cid, host_port, guest_port, rx_cnt)) = cu {
-                    // Release receive credit to the guest. MEASURED: without a CREDIT_UPDATE the guest
-                    // stops after the host's advertised 256 KiB `buf_alloc` and a 1 MiB vsock write
-                    // transfers only 262144 bytes.
                     self.rx_pending.push_back((VsockHdr {
                         src_cid: HOST_CID, dst_cid: guest_cid, src_port: host_port, dst_port: guest_port,
                         len: 0, type_: TYPE_STREAM, op: OP_CREDIT_UPDATE, flags: 0,
