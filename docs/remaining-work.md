@@ -195,7 +195,7 @@
 
 | 事项 | 说明 | 工作量 |
 |---|---|---|
-| 编译 warning 清理 | **267 → 140**（去掉 23 个 unused mut、49+ 个 unused import、117 个未用常量、unreachable pub；测试全过）；剩余主要是 `tokio::AsyncFd::new` 弃用（4）、未用变量/死字段、测试辅助常量 | 小（按需继续） |
+| 编译 warning 清理 | **267 → 48**（去掉 unused mut/import、约 190 个未用/仅测试常量、unreachable pub/pattern、死代码；测试全过）；剩余为 `tokio::AsyncFd::new` 弃用（4）、少量死字段/方法、直接 cast 警告 | 小（按需继续） |
 | 文档同步 | `docs/openvmm-architecture-priority.md` 的“快照仅 BSP”已过时；`docs/vhost-user-design.md` 的 V4/V5 实测数据（延迟/吞吐对比）尚未补；`docs/async-rewrite.md` 进度 | 小 |
 | 快照 v3 剩余设备 | PCI 设备状态目前覆盖 virtio blk/legacy/net/gpu/vhost-user；AHCI/NVMe/xHCI/e1000 等的 `snapshot_state` 仍为默认 `None`（`Devices::snapshot_state` 对这些设备不保存内部状态） | 中（按需） |
 | 设备 fuzz 扩展 | **已完成**：vhost-user 协议/generic/blk/fs/scsi + xHCI + in-process virtio-blk/fs/gpu（`device_fuzz` 10 个测试） | 已完成 |
