@@ -775,8 +775,42 @@ impl MicroVm {
             }
             Some(complete)
         } else {
-            let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
-            let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
+            // UEFI/OVMF: OVMF installs ACPI from etc/acpi/tables + etc/table-loader and publishes its
+            // own RSDP (which on q35 OVMF places in the F-segment). The low-RAM loader template must
+            // NOT be written at 0xE0000: it is the RELATIVE-pointer payload (XSDT=0, filled in by
+            // OVMF's table-loader at a DIFFERENT address), and Linux scans 0xE0000..0xFFFFF first,
+            // finds it, and fails table init ("ACPI: Failed to initialize tables, status=0x4
+            // (AE_NO_MEMORY)") — losing the MADT and booting SMP as 1 CPU even with vcpus=2.
+            // Instead place a COMPLETE absolute-pointer blob in high RAM (below the 2 GiB PCI hole)
+            // and point the RSDP at it, so a kernel that scans before/without OVMF's RSDP still gets
+            // working ACPI (the F-segment RSDP from OVMF, when present, is found earlier and wins).
+            //
+            // The blob must not collide with firmware/OVMF's own allocations: 126 MiB is below OVMF's
+            // low-memory allocation area for our RAM sizes (>= 512 MiB) and inside the reboot-visible
+            // RAM range (OVMF's boot RAM map covers 0..mem_size). For tiny RAM, place it near the top.
+            let escort_base: u64 = if mem_size > 0x1000_0000 {
+                0x07E0_0000u64
+            } else {
+                (mem_size / 2) & !0xFFF
+            };
+            let complete = acpi::build_with_pci_at_viot(
+                config.vcpus,
+                IOAPIC_GSI_BASE,
+                &mmio_devs,
+                Some(acpi::Ecam {
+                    base: pc_ecam_addr,
+                    bus_end: 0xff,
+                    ram_top: mem_size,
+                }),
+                Some(0x608),
+                &pci_irqs[..],
+                config.tpm,
+                escort_base,
+                acpi_flags,
+                viot.clone(),
+            );
+            let _ = mem.write_slice(&complete.tables, GuestAddress(escort_base));
+            let _ = mem.write_slice(&complete.rsdp, GuestAddress(acpi::RSDP_ADDR));
             None
         };
         // Dump the whole ACPI region (RSDP + tables) to a file so we can validate the XSDT/MCFG chain
