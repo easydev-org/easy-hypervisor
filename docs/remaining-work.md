@@ -4,8 +4,8 @@
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。
 >
-> **最新基线（2026-12-21）**：全量 smoke `50744132582` 23/23 成功（artifact `17412618954` 来自
-> `9ee17061`，含 sandbox/inspect/热重启/MSR 快照）；`ci` 对 `9ee17061` 通过。单元测试 354 lib + 9 fuzz 全过。
+> **最新基线（2026-12-21）**：全量 smoke `50751475205` 23/23 成功（artifact `17415219614` 来自
+> `e5f5246`，含热重启 agent 重连/pause condvar）；`ci` 对 `e5f5246` 通过。单元测试 356 lib + 9 fuzz 全过。
 > 已完成的新增项：slirp UDP/DNS/ICMP + 端口转发（`7dd3928`、`8a17c46`）、xHCI CA/Stop（`5958bce`）、
 > vhost-user MQ（`95a6b78`）、通用 vhost-user-device（`e2afc7f`）、vhost-user fuzz（`a4d0d2c`）、
 > balloon stats + fs xattr（`49a85d5`）、gpu 多 scanout（`f03561f`）、GPA_ADDRESSES（`d8b245e`）、
@@ -104,7 +104,7 @@
 
 | 子项 | 现状 | 要做什么 | 工作量 |
 |---|---|---|---|
-| **6a virtio-blk 多队列** | **已完成**：vhost-user 路径 `VhostUserBlk::with_memory_queues` + `[storage] queues`（`95a6b78`）；in-process PCI `VirtioPciBlk::new_mq` + `make_virtio_blk_mq`（`543934f`，q35/i440fx modern-only 路径）。剩余：microvm 的 `VirtioBlkMmio`（mmio 传输）仍是单队列 | 可选：microvm mmio blk 多队列 | 小（可选） |
+| **6a virtio-blk 多队列** | **已完成（全部路径）**：vhost-user `VhostUserBlk::with_memory_queues`（`95a6b78`）；in-process PCI `VirtioPciBlk::new_mq`（`543934f`）；microvm mmio `VirtioBlkMmio::new_mq`（多 ring + `VIRTIO_BLK_F_MQ` + config `num_queues` + 快照），`[storage] queues` 统一接线 | — | 已完成 |
 | **6b packed ring / EVENT_IDX** | **EVENT_IDX 已完成**（`1335925`）：virtio-net 提供 bit29；设备写 `avail_event`（`used+4+8*qsize`，之前缺失导致 Linux 首次 notify 后不再 kick → TX timeout），传输层 `raise_queue_msix_ev` 按 `used_event` 抑制中断；pod Linux FileOS 实测 agent ok、0 TX timeout。packed ring 未做 | 可选：packed ring（需重写 ring walker） | 已完成（EVENT_IDX）；packed 按需 |
 | **6c virtio-gpu 3D / 多 scanout** | **多 scanout 已做**（`MAX_SCANOUTS=4` + `GET_DISPLAY_INFO` 各 rect，`f03561f`）；仍仅 2D，feature 仅 `EDID`，无 `VIRGL`/blob/UUID | 3D 需先评估 virglrenderer 集成或改为 vhost-user-gpu（见 P2-2）；blob/UUID 按需 | 大（3D） |
 | **6d virtio-fs 多队列/xattr / balloon stats** | **已完成**（`49a85d5`）：fs `FUSE_SETXATTR/GETXATTR/LISTXATTR/REMOVEXATTR`；balloon 第 3 队列 stats + `STATS_VQ` feature；可选 `FREE_PAGE_HINT` 未做 | 可选：`FREE_PAGE_HINT`/`REPORTING` | 小（可选） |

@@ -114,8 +114,12 @@ pub(crate) fn build_virtio_devices(
                     blk_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, blk_gsi)));
                 } else {
                     blk = Some(
-                        VirtioBlkMmio::new(file, blk_gsi)
-                            .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?,
+                        if config.storage.queues > 1 {
+                            VirtioBlkMmio::new_mq(file, blk_gsi, config.storage.queues)
+                        } else {
+                            VirtioBlkMmio::new(file, blk_gsi)
+                        }
+                        .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?,
                     );
                 }
                 mmio_devs.push(acpi::MmioDev {

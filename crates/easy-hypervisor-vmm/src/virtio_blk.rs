@@ -122,7 +122,9 @@ pub struct VirtioBlkMmio {
     disk: Box<dyn crate::disk::Disk>,
     capacity_sectors: u64,
     tp: virtio_mmio::Transport,
-    queue: Queue,
+    /// Virtqueues (1..=8). VIRTIO_BLK_F_MQ is offered when >1 (config num_queues at offset 34).
+    queues: Vec<Queue>,
+    num_queues: u16,
     /// Writeback cache enable, writable by the driver through config space (VIRTIO_BLK_F_CONFIG_WCE).
     /// qemu defaults it to the block backend's `enable_write_cache` (true for a raw file), so we do too.
     wce: bool,
@@ -163,7 +165,8 @@ impl VirtioBlkMmio {
             disk,
             capacity_sectors: len / SECTOR,
             tp: virtio_mmio::Transport::new(),
-            queue: Queue::default(),
+            queues: vec![Queue::default()],
+            num_queues: 1,
             wce: true,
             gsi,
             irq_pending: false,
@@ -173,6 +176,20 @@ impl VirtioBlkMmio {
             pod: None,
             worker: None,
         })
+    }
+
+    /// Multi-queue constructor (microvm mmio): `queues` virtqueues (1..=8). >1 offers
+    /// VIRTIO_BLK_F_MQ and reports num_queues in config space. Requests are serviced per-queue.
+    pub fn new_mq(disk: Box<dyn crate::disk::Disk>, gsi: u32, queues: u16) -> std::io::Result<Self> {
+        let mut d = Self::new(disk, gsi)?;
+        let nq = queues.clamp(1, 8);
+        d.num_queues = nq;
+        d.queues = (0..nq as usize).map(|_| Queue::default()).collect();
+        Ok(d)
+    }
+
+    fn qidx(&self) -> usize {
+        (self.tp.queue_sel as usize).min(self.queues.len().saturating_sub(1))
     }
 
     pub fn worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> {
@@ -198,7 +215,8 @@ impl VirtioBlkMmio {
         pending
     }
     fn set_geometry_to(&self, w: &crate::virtio_blk_worker::BlkWorker) {
-        w.set_geometry(self.queue.num as u16, self.queue.desc, self.queue.avail, self.queue.used, self.queue.ready);
+        let q = &self.queues[0];
+        w.set_geometry(q.num as u16, q.desc, q.avail, q.used, q.ready);
     }
     fn publish_geom(&self) {
         if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); }
@@ -206,7 +224,7 @@ impl VirtioBlkMmio {
 
     /// Read an MMIO register (or device config) at `offset`.
     pub fn read(&self, offset: u64, data: &mut [u8]) {
-        virtio_mmio::read(&self.tp, self, std::slice::from_ref(&self.queue), offset, data);
+        virtio_mmio::read(&self.tp, self, &self.queues, offset, data);
     }
 
     /// Write an MMIO register. Returns true when the driver kicked the queue (QUEUE_NOTIFY), so the
@@ -222,17 +240,18 @@ impl VirtioBlkMmio {
                 | QUEUE_DRIVER_LOW | QUEUE_DRIVER_HIGH
                 | QUEUE_DEVICE_LOW | QUEUE_DEVICE_HIGH
         );
+        let nq = self.queues.len();
         let outcome = virtio_mmio::write(
             &mut self.tp,
-            std::slice::from_mut(&mut self.queue),
-            1,
+            &mut self.queues,
+            nq,
             offset,
             data,
         );
         if geom_reg { self.publish_geom(); }
         match outcome {
-            virtio_mmio::WriteOutcome::Notify(_) => {
-                if self.worker.is_some() { self.publish_geom(); } else { self.process(mem); }
+            virtio_mmio::WriteOutcome::Notify(q) => {
+                if self.worker.is_some() { self.publish_geom(); } else { self.process_q(q, mem); }
                 return true;
             }
             virtio_mmio::WriteOutcome::InterruptAck(val) => {
@@ -249,7 +268,7 @@ impl VirtioBlkMmio {
                 return false;
             }
             virtio_mmio::WriteOutcome::StatusReset => {
-                self.queue = Queue::default();
+                for q in self.queues.iter_mut() { *q = Queue::default(); }
                 return false;
             }
             virtio_mmio::WriteOutcome::Extra(off, _) => {
@@ -275,6 +294,7 @@ impl VirtioBlkMmio {
                     | (1u32 << VIRTIO_F_INDIRECT_DESC)
                     | (1u32 << BLK_F_DISCARD)
                     | (1u32 << BLK_F_CONFIG_WCE)
+                    | if self.num_queues > 1 { 1u32 << 22 } else { 0 } // VIRTIO_BLK_F_MQ
             }
             // Word 1 bit 0 = VIRTIO_F_VERSION_1 (feature bit 32). A version-2 (modern) mmio transport
             // MUST offer it; MEASURED: without it the kernel refuses the device with
@@ -308,7 +328,8 @@ impl VirtioBlkMmio {
             .copy_from_slice(&OPT_IO_SIZE.to_le_bytes());
         // wce (guarded by CONFIG_WCE, offered): 1 = writeback cache enabled.
         c[CFG_WCE as usize] = if self.wce { 1 } else { 0 };
-        // num_queues (guarded by MQ, not offered) stays 0.
+        // num_queues (offset 34, u16; guarded by VIRTIO_BLK_F_MQ).
+        c[34..36].copy_from_slice(&self.num_queues.to_le_bytes());
         // discard config (guarded by DISCARD, offered).
         c[CFG_MAX_DISCARD_SECTORS as usize..CFG_MAX_DISCARD_SECTORS as usize + 4]
             .copy_from_slice(&MAX_DISCARD_SECTORS.to_le_bytes());
@@ -327,7 +348,8 @@ impl VirtioBlkMmio {
     /// Walk a descriptor chain from `head`, expanding indirect tables — delegated to the shared
     /// `virtio_ring` adapter (backend-neutral split-queue walker over `GuestMem`).
     fn collect_chain<M: GuestMem>(&mut self, mem: &M, head: u16) -> Vec<virtio_ring::Desc> {
-        self.queue.collect_chain(mem, head)
+        let qi = self.qidx();
+        self.queues[qi].collect_chain(mem, head)
     }
 
     /// Process every available descriptor chain in the queue, then mark used + raise IRQ.
@@ -338,8 +360,9 @@ impl VirtioBlkMmio {
         self.disk.discard(off, len)
     }
 
-    fn process<M: GuestMem>(&mut self, mem: &M) {
-        if !self.queue.ready || self.queue.num == 0 {
+    fn process_q<M: GuestMem>(&mut self, qi: usize, mem: &M) {
+        let qi = qi.min(self.queues.len().saturating_sub(1));
+        if !self.queues[qi].ready || self.queues[qi].num == 0 {
             return;
         }
         if self.worker.is_some() { return; }
@@ -352,10 +375,14 @@ impl VirtioBlkMmio {
             self.ensure_uring();
         }
         if self.uring.is_some() {
-            self.submit_async(mem);
+            self.submit_async(qi, mem);
         } else {
-            self.process_sync(mem);
+            self.process_sync(qi, mem);
         }
+    }
+
+    fn process<M: GuestMem>(&mut self, mem: &M) {
+        self.process_q(self.qidx(), mem);
     }
 
     /// Lazily create the io_uring if the disk is a raw file. qcow2 (raw_fd()==None) stays synchronous.
@@ -412,10 +439,10 @@ impl VirtioBlkMmio {
     }
 
     /// Synchronous drain (the pre-async path): serve every available chain inline, then mark used+IRQ.
-    fn process_sync<M: GuestMem>(&mut self, mem: &M) {
-        let mut ring = std::mem::take(&mut self.queue);
+    fn process_sync<M: GuestMem>(&mut self, qi: usize, mem: &M) {
+        let mut ring = std::mem::take(&mut self.queues[qi]);
         let drained = ring.drain(mem, |_head, chain| Some(self.handle_chain(mem, chain)));
-        self.queue = ring;
+        self.queues[qi] = ring;
         if drained.any_used {
             self.tp.interrupt_status |= 1;
             self.irq_pending = true;
@@ -430,7 +457,9 @@ impl VirtioBlkMmio {
         let Some(ring) = self.uring.as_mut() else {
             return false;
         };
-        if !self.queue.ready {
+        // Any ready queue can have pending requests / completions.
+        let ready_qs: Vec<usize> = self.queues.iter().enumerate().filter(|(_, q)| q.ready).map(|(i, _)| i).collect();
+        if ready_qs.is_empty() {
             return false;
         }
         let mut did = false;
@@ -450,48 +479,58 @@ impl VirtioBlkMmio {
             }
         }
         if !completed.is_empty() {
-            let mut rq = std::mem::take(&mut self.queue);
+            // Match each completion to the queue whose ring holds its head: find a ready queue with
+            // that descriptor head still pending in its avail ring; fall back to queue 0.
             for (head, used, status_addr, status_writable, ok) in completed {
                 if status_writable {
                     let _ = mem.write_obj(if ok { 0u8 } else { 1u8 }, status_addr);
                 }
+                let qi = self.queues.iter().position(|q| {
+                    q.ready && {
+                        let mut c = q.clone();
+                        c.has_avail(mem) && c.collect_chain(mem, head).is_empty() == false
+                    }
+                }).unwrap_or(0);
+                let mut rq = std::mem::take(&mut self.queues[qi]);
                 let _ = crate::virtio_ring::virtio_ring_add_used(&mut rq, mem, head, used);
+                self.queues[qi] = rq;
             }
-            self.queue = rq;
             self.tp.interrupt_status |= 1;
             self.irq_pending = true;
             did = true;
         }
         // 2) Submit newly-available chains ONLY (do NOT resubmit merely because requests are still in
         // flight — that looped 2M times with an empty SQ and achieved nothing while burning the vCPU).
-        if self.queue_has_avail(mem) {
-            self.submit_async(mem);
-            did = true;
+        for qi in ready_qs {
+            if self.queue_has_avail(qi, mem) {
+                self.submit_async(qi, mem);
+                did = true;
+            }
         }
         did
     }
 
     /// True if the guest has posted new avail entries we have not yet consumed.
-    fn queue_has_avail<M: GuestMem>(&self, mem: &M) -> bool {
-        let mut rq = self.queue.clone();
+    fn queue_has_avail<M: GuestMem>(&self, qi: usize, mem: &M) -> bool {
+        let mut rq = self.queues[qi].clone();
         rq.has_avail(mem)
     }
 
     /// Submit all currently-available IN/OUT chains to io_uring without waiting. Anything we cannot do
     /// as a single overlapped pread/pwrite (multi-desc, fragmented, flush/discard/get-id) is served
     /// synchronously and completed immediately.
-    fn submit_async<M: GuestMem>(&mut self, mem: &M) {
+    fn submit_async<M: GuestMem>(&mut self, qi: usize, mem: &M) {
         // Collect the avail chains first (with a head list), then push SQEs.
         let mut chains: Vec<(u16, Vec<virtio_ring::Desc>)> = Vec::new();
         {
-            let mut rq = std::mem::take(&mut self.queue);
+            let mut rq = std::mem::take(&mut self.queues[qi]);
             rq.collect_avail(mem, &mut chains);
-            self.queue = rq;
+            self.queues[qi] = rq;
         }
         let fd = self.disk.raw_fd();
         for (head, chain) in chains {
             if chain.len() < 2 {
-                self.complete_inline(mem, head, 0);
+                self.complete_inline(qi, mem, head, 0);
                 continue;
             }
             let mut hdr = [0u8; 16];
@@ -558,7 +597,7 @@ impl VirtioBlkMmio {
             }
             // Non-overlappable: serve inline (correct, not overlapped).
             let used = self.handle_chain(mem, &chain);
-            self.complete_inline(mem, head, used);
+            self.complete_inline(qi, mem, head, used);
         }
         self.flush();
     }
@@ -591,19 +630,20 @@ impl VirtioBlkMmio {
     }
 
     /// Post a used entry immediately (for chains served synchronously inside submit_async/poll).
-    fn complete_inline<M: GuestMem>(&mut self, mem: &M, head: u16, used: u32) {
-        let mut rq = std::mem::take(&mut self.queue);
+    fn complete_inline<M: GuestMem>(&mut self, qi: usize, mem: &M, head: u16, used: u32) {
+        let qi = qi.min(self.queues.len().saturating_sub(1));
+        let mut rq = std::mem::take(&mut self.queues[qi]);
         let _ = crate::virtio_ring::virtio_ring_add_used(&mut rq, mem, head, used);
-        self.queue = rq;
+        self.queues[qi] = rq;
         self.tp.interrupt_status |= 1;
         self.irq_pending = true;
     }
 
     /// Original synchronous drain (kept for the qcow2 / no-io_uring path).
     fn _unused_old_process<M: GuestMem>(&mut self, mem: &M) {
-        let mut ring = std::mem::take(&mut self.queue);
+        let mut ring = std::mem::take(&mut self.queues[0]);
         let drained = ring.drain(mem, |_head, chain| Some(self.handle_chain(mem, chain)));
-        self.queue = ring;
+        self.queues[0] = ring;
         if drained.any_used {
             self.tp.interrupt_status |= 1;
             self.irq_pending = true;
@@ -755,7 +795,7 @@ impl crate::virtio_mmio::DevInfo for VirtioBlkMmio {
     fn device_id(&self) -> u32 { DEVICE_ID_BLOCK }
     fn features_word(&self, sel: u32) -> u32 {
         match sel {
-            0 => (1u32<<BLK_F_SEG_MAX)|(1u32<<BLK_F_GEOMETRY)|(1u32<<BLK_F_BLK_SIZE)|(1u32<<BLK_F_FLUSH)|(1u32<<BLK_F_TOPOLOGY)|(1u32<<VIRTIO_F_INDIRECT_DESC)|(1u32<<BLK_F_DISCARD)|(1u32<<BLK_F_CONFIG_WCE),
+            0 => (1u32<<BLK_F_SEG_MAX)|(1u32<<BLK_F_GEOMETRY)|(1u32<<BLK_F_BLK_SIZE)|(1u32<<BLK_F_FLUSH)|(1u32<<BLK_F_TOPOLOGY)|(1u32<<VIRTIO_F_INDIRECT_DESC)|(1u32<<BLK_F_DISCARD)|(1u32<<BLK_F_CONFIG_WCE) | if self.num_queues > 1 { 1u32 << 22 } else { 0 },
             1 => 1,
             _ => 0,
         }
@@ -788,7 +828,9 @@ impl MmioVirtio for VirtioBlkMmio {
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let mut w = crate::snapshot::W::new();
         self.tp.snapshot_into(&mut w);
-        w.bytes(&self.queue.snapshot_bytes());
+        w.u16(self.num_queues);
+        w.u32(self.queues.len() as u32);
+        for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
         w.bool(self.wce);
         w.bool(self.irq_pending);
         w.bool(self.deassert);
@@ -797,10 +839,19 @@ impl MmioVirtio for VirtioBlkMmio {
     fn restore_state(&mut self, b: &[u8]) -> bool {
         let mut r = crate::snapshot::R::new(b);
         let Some(tp) = crate::virtio_mmio::Transport::restore_from(&mut r) else { return false; };
-        let Some(qb) = r.bytes() else { return false; };
-        if !self.queue.restore_bytes(qb) { return false; }
+        let (Some(nq), Some(nlen)) = (r.u16(), r.u32()) else { return false; };
+        let mut qs = Vec::with_capacity(nlen as usize);
+        for _ in 0..nlen {
+            let Some(qb) = r.bytes() else { return false; };
+            let mut q = Queue::default();
+            if !q.restore_bytes(qb) { return false; }
+            qs.push(q);
+        }
+        if qs.is_empty() { qs.push(Queue::default()); }
         let (Some(wce), Some(irq), Some(de)) = (r.bool(), r.bool(), r.bool()) else { return false; };
         self.tp = tp;
+        self.num_queues = nq;
+        self.queues = qs;
         self.wce = wce;
         self.irq_pending = irq;
         self.deassert = de;

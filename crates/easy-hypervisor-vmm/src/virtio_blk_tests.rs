@@ -58,15 +58,15 @@ mod tests {
         wr(&mut d, QUEUE_DEVICE_LOW, 0x3000, &m);
         wr(&mut d, QUEUE_NUM, 16, &m);
         wr(&mut d, QUEUE_READY, 1, &m);
-        assert!(d.queue.ready);
-        assert_eq!(d.queue.desc, 0x1000);
+        assert!(d.queues[0].ready);
+        assert_eq!(d.queues[0].desc, 0x1000);
         // Writing 0 to QueueReady must reset addresses and ready state (spec 4.2.3.4).
         wr(&mut d, QUEUE_READY, 0, &m);
-        assert!(!d.queue.ready, "ready cleared");
-        assert_eq!(d.queue.desc, 0, "desc address reset");
-        assert_eq!(d.queue.avail, 0, "avail address reset");
-        assert_eq!(d.queue.used, 0, "used address reset");
-        assert_eq!(d.queue.num, 0, "queue size reset");
+        assert!(!d.queues[0].ready, "ready cleared");
+        assert_eq!(d.queues[0].desc, 0, "desc address reset");
+        assert_eq!(d.queues[0].avail, 0, "avail address reset");
+        assert_eq!(d.queues[0].used, 0, "used address reset");
+        assert_eq!(d.queues[0].num, 0, "queue size reset");
     }
 
     #[test]
@@ -79,7 +79,7 @@ mod tests {
         assert_eq!(rd(&d, STATUS), 0x0f, "status reads back");
         wr(&mut d, STATUS, 0, &m); // reset
         assert_eq!(rd(&d, STATUS), 0, "status cleared");
-        assert!(!d.queue.ready, "queue reset on device reset");
+        assert!(!d.queues[0].ready, "queue reset on device reset");
     }
 
     #[test]
@@ -157,6 +157,52 @@ mod tests {
             u32::from_le_bytes(cfg[44..48].try_into().unwrap()),
             DISCARD_SECTOR_ALIGNMENT
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mq_reports_num_queues_and_mq_feature() {
+        let path = std::env::temp_dir().join(format!("easy-hypervisor-vblk-mq-{}.img", std::process::id()));
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(1 << 20).unwrap();
+        let mut d = VirtioBlkMmio::new_mq(Box::new(crate::disk::RawDisk::new(f).unwrap()), 12, 4).unwrap();
+        assert_eq!(d.queues.len(), 4);
+        let cfg = d.config_bytes();
+        assert_eq!(u16::from_le_bytes(cfg[34..36].try_into().unwrap()), 4, "num_queues");
+        // DEVICE_FEATURES word 0 has VIRTIO_BLK_F_MQ (bit 22).
+        use crate::virtio_mmio::DevInfo;
+        let feats = d.features_word(0);
+        assert_ne!(feats & (1 << 22), 0, "MQ offered");
+        // Selecting queue 1 programs queues[1], not queues[0].
+        let m = vm_memory::GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)]).unwrap();
+        d.write(QUEUE_SEL, &1u32.to_le_bytes(), &m);
+        d.write(QUEUE_DESC_LOW, &0x2000u32.to_le_bytes(), &m);
+        d.write(QUEUE_READY, &1u32.to_le_bytes(), &m);
+        assert_eq!(d.queues[1].desc, 0x2000);
+        assert_eq!(d.queues[0].desc, 0);
+        assert!(d.queues[1].ready);
+        assert!(!d.queues[0].ready);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mq_snapshot_roundtrip_preserves_queues() {
+        let path = std::env::temp_dir().join(format!("easy-hypervisor-vblk-mqs-{}.img", std::process::id()));
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(1 << 20).unwrap();
+        let mut d = VirtioBlkMmio::new_mq(Box::new(crate::disk::RawDisk::new(f).unwrap()), 12, 2).unwrap();
+        d.queues[1].num = 8;
+        d.queues[1].ready = true;
+        d.queues[1].desc = 0x3000;
+        let snap = d.snapshot_state().unwrap();
+        let f2 = std::fs::File::create(&path).unwrap();
+        f2.set_len(1 << 20).unwrap();
+        let mut d2 = VirtioBlkMmio::new_mq(Box::new(crate::disk::RawDisk::new(f2).unwrap()), 12, 2).unwrap();
+        assert!(d2.restore_state(&snap));
+        assert_eq!(d2.num_queues, 2);
+        assert_eq!(d2.queues.len(), 2);
+        assert_eq!(d2.queues[1].desc, 0x3000);
+        assert!(d2.queues[1].ready);
         let _ = std::fs::remove_file(&path);
     }
 
