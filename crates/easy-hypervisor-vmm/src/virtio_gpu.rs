@@ -73,7 +73,7 @@ const RESP_ERR_UNSPEC: u32 = 0x1200;
 const RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 const RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 
-pub const MAX_SCANOUTS: usize = 1; // one display, like a microvm's single virtio-gpu head
+pub const MAX_SCANOUTS: usize = 4; // up to 4 virtual displays (scanout 0 is the primary / VNC head)
 pub const DEFAULT_W: u32 = 1920;
 pub const DEFAULT_H: u32 = 1080;
 
@@ -390,15 +390,19 @@ impl GpuCore {
                     let rid = virtio_ring::le_u32(&cmd, 44).unwrap_or(0);
                     if scanout < MAX_SCANOUTS {
                         self.scanouts[scanout] = rid;
-                        if let Some((px, w, h)) = self
-                            .resources
-                            .get(&rid)
-                            .filter(|r| r.has_transfer)
-                            .map(|r| (r.pixels.clone(), r.width, r.height))
-                        {
-                            self.fb_w = w;
-                            self.fb_h = h;
-                            self.publish_fb(&px, w, h);
+                        // Scanout 0 is the primary display (VNC / screenshot); others are kept for
+                        // GET_DISPLAY_INFO and flushed independently.
+                        if scanout == 0 {
+                            if let Some((px, w, h)) = self
+                                .resources
+                                .get(&rid)
+                                .filter(|r| r.has_transfer)
+                                .map(|r| (r.pixels.clone(), r.width, r.height))
+                            {
+                                self.fb_w = w;
+                                self.fb_h = h;
+                                self.publish_fb(&px, w, h);
+                            }
                         }
                         RESP_OK_NODATA
                     } else {
@@ -425,15 +429,19 @@ impl GpuCore {
             CMD_RESOURCE_FLUSH => {
                 if cmd.len() >= 44 {
                     let rid = virtio_ring::le_u32(&cmd, 40).unwrap_or(0);
-                    if self.scanouts[0] == rid {
-                        if let Some((px, w, h)) = self
-                            .resources
-                            .get(&rid)
-                            .map(|r| (r.pixels.clone(), r.width, r.height))
-                        {
-                            self.fb_w = w;
-                            self.fb_h = h;
-                            self.publish_fb(&px, w, h);
+                    if self.scanouts.iter().any(|&s| s == rid) {
+                        // Refresh the resource pixels and, if it is scanout 0, publish to the
+                        // display backend.
+                        if self.scanouts[0] == rid {
+                            if let Some((px, w, h)) = self
+                                .resources
+                                .get(&rid)
+                                .map(|r| (r.pixels.clone(), r.width, r.height))
+                            {
+                                self.fb_w = w;
+                                self.fb_h = h;
+                                self.publish_fb(&px, w, h);
+                            }
                         }
                     }
                 }
@@ -453,11 +461,35 @@ impl GpuCore {
     fn build_full_response(&self, typ: u32, hdr: Vec<u8>) -> Vec<u8> {
         match typ {
             CMD_GET_DISPLAY_INFO => {
+                // struct virtio_gpu_resp_display_info { hdr; rect[MAX_SCANOUTS] }
+                // rect = { x u32, y u32, width u32, height u32, enabled u32, flags u32 } (24 bytes).
                 let mut r = hdr;
                 r.resize(24 + MAX_SCANOUTS * 24, 0);
-                r[24 + 8..24 + 12].copy_from_slice(&self.fb_w.to_le_bytes());
-                r[24 + 12..24 + 16].copy_from_slice(&self.fb_h.to_le_bytes());
-                r[24 + 16..24 + 20].copy_from_slice(&1u32.to_le_bytes());
+                let mut x_off = 0u32;
+                for i in 0..MAX_SCANOUTS {
+                    let rid = self.scanouts[i];
+                    let (w, h, enabled) = if rid != 0 {
+                        match self.resources.get(&rid) {
+                            Some(res) => (res.width, res.height, 1u32),
+                            None => (self.fb_w, self.fb_h, 1u32),
+                        }
+                    } else if i == 0 {
+                        // Primary scanout always reports the current mode, even before SET_SCANOUT.
+                        (self.fb_w, self.fb_h, 1u32)
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let base = 24 + i * 24;
+                    r[base..base + 4].copy_from_slice(&x_off.to_le_bytes());
+                    r[base + 4..base + 8].copy_from_slice(&0u32.to_le_bytes());
+                    r[base + 8..base + 12].copy_from_slice(&w.to_le_bytes());
+                    r[base + 12..base + 16].copy_from_slice(&h.to_le_bytes());
+                    r[base + 16..base + 20].copy_from_slice(&enabled.to_le_bytes());
+                    r[base + 20..base + 24].copy_from_slice(&0u32.to_le_bytes());
+                    if enabled != 0 {
+                        x_off = x_off.saturating_add(w);
+                    }
+                }
                 r[0..4].copy_from_slice(&RESP_OK_DISPLAY_INFO.to_le_bytes());
                 r
             }
@@ -782,6 +814,58 @@ mod tests {
         let mut h = vec![0u8; 24];
         h[0..4].copy_from_slice(&typ.to_le_bytes());
         h
+    }
+
+
+    #[test]
+    fn multi_scanout_display_info_reports_each_enabled_scanout() {
+        let mut d = dev();
+        let m = mem();
+        // Create resource 1 (4x4) with backing + transfer, map to scanout 1.
+        let mut c = hdr(CMD_RESOURCE_CREATE_2D);
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&4u32.to_le_bytes());
+        c.extend_from_slice(&4u32.to_le_bytes());
+        let _ = run_cmd(&mut d, &m, &c);
+        let mut a = hdr(CMD_RESOURCE_ATTACH_BACKING);
+        a.extend_from_slice(&1u32.to_le_bytes());
+        a.extend_from_slice(&1u32.to_le_bytes());
+        a.extend_from_slice(&0x9000u64.to_le_bytes());
+        a.extend_from_slice(&64u32.to_le_bytes());
+        a.extend_from_slice(&0u32.to_le_bytes());
+        let _ = run_cmd(&mut d, &m, &a);
+        m.write_slice(&vec![0xabu8; 64], GuestAddress(0x9000)).unwrap();
+        let mut t = hdr(CMD_TRANSFER_TO_HOST_2D);
+        t.extend_from_slice(&[0u8; 16]);
+        t.extend_from_slice(&0u64.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        let _ = run_cmd(&mut d, &m, &t);
+        let mut s = hdr(CMD_SET_SCANOUT);
+        s.extend_from_slice(&[0u8; 16]);
+        s.extend_from_slice(&1u32.to_le_bytes()); // scanout 1
+        s.extend_from_slice(&1u32.to_le_bytes());
+        let r = run_cmd(&mut d, &m, &s);
+        assert_eq!(u32::from_le_bytes(r[0..4].try_into().unwrap()), RESP_OK_NODATA);
+        let r = run_cmd(&mut d, &m, &hdr(CMD_GET_DISPLAY_INFO));
+        // scanout 0: primary mode enabled; scanout 1: 4x4 enabled at x = fb_w.
+        let rect = |i: usize| {
+            let b = 24 + i * 24;
+            (
+                u32::from_le_bytes(r[b..b + 4].try_into().unwrap()),
+                u32::from_le_bytes(r[b + 8..b + 12].try_into().unwrap()),
+                u32::from_le_bytes(r[b + 12..b + 16].try_into().unwrap()),
+                u32::from_le_bytes(r[b + 16..b + 20].try_into().unwrap()),
+            )
+        };
+        assert_eq!(rect(0), (0, DEFAULT_W, DEFAULT_H, 1));
+        assert_eq!(rect(1), (DEFAULT_W, 4, 4, 1));
+        let r2 = rect(2);
+        assert_eq!((r2.1, r2.2, r2.3), (0, 0, 0), "scanout 2 disabled");
+        // Scanout 1 must NOT overwrite the primary framebuffer.
+        let (_, w, h) = d.core.snapshot();
+        assert_eq!((w, h), (DEFAULT_W, DEFAULT_H));
     }
 
     #[test]
