@@ -1297,12 +1297,12 @@ impl MicroVm {
                                 let f = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
                                 AsyncFd::new(f).ok()
                             });
-                            // io_uring's completion eventfd is NOT reliable per-completion: it coalesces
-                            // and can miss a completion that lands after the vCPU has HLT-ed (MEASURED
-                            // vCPU stuck in kvm_vcpu_block with the reactor never woken). So when io_uring
-                            // is active we ALSO kick the BSP on a short fixed cadence — a halt-poll style
-                            // safety net (only in this opt-in path; the default inline path uses no
-                            // reactor). 1 ms bounds the worst-case completion latency to a millisecond.
+                            // Event-driven reactor: no fixed-cadence fallback kick. The loop wakes on
+                            // the shared wake eventfd or the io_uring completion eventfd and then kicks
+                            // the BSP. (The completion-reap path is also safe on EINTR: on_interrupt()
+                            // services devices, so a coalesced/missed eventfd is handled the next time
+                            // the vCPU is kicked for any reason.) The periodic kick for kernel-irqchip
+                            // guests lives in the separate `timer_tick_us` thread below and is opt-in.
                             loop {
                                 if let Some(b) = &bafd {
                                     // Event-driven: wake on the shared wake eventfd or an io_uring
@@ -1328,13 +1328,13 @@ impl MicroVm {
         }
         }
         // = KERNEL-IRQCHIP TIMER KICK (`timer_tick_us`, 0 = off) ======================
-        // With the in-kernel irqchip KVM delivers the guest's timer interrupts itself, but the
-        // userspace run loop still has to iterate for device work and pending-IRQ delivery while the
-        // guest is parked in HLT. qemu does this from its main-loop timer; `timer_tick_us` is the
-        // equivalent periodic kick. MEASURED: removing it (502c208 dropped the old host timer thread
-        // entirely) made ReactOS stop right after "ARC Paths" on the smoke runner — its kernel relies
-        // on the periodic wake to advance its clock calibration. The split-irqchip path is separate:
-        // it is driven by the guest-programmed PIT expiry below.
+        // With the in-kernel irqchip KVM delivers the guest's timer interrupts itself, but some guests
+        // (MEASURED: ReactOS, which stopped right after "ARC Paths" on the smoke runner) rely on the
+        // userspace run loop iterating periodically while parked in HLT to advance clock calibration.
+        // `timer_tick_us` is that opt-in periodic kick (config `timer_tick_us = 1000` on aros / hurd /
+        // kolibri / ninefront / reactos / toaru; 0 elsewhere). It is deliberately NOT a general
+        // fallback: the split-irqchip path is driven by the guest-programmed PIT expiry, and the
+        // virtio reactor is fully event-driven (no 1 ms safety kick).
         if !self.split_irqchip && self.timer_tick_us > 0 {
             let us = self.timer_tick_us.min(100_000);
             let ctl_kick = self.ctl.clone();
