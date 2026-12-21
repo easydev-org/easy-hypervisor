@@ -4,10 +4,9 @@
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。
 >
-> **最新基线（2026-12-21）**：全量 smoke `50776123938` 23/23 成功（artifact `17427230729` 来自
-> `a6f7707`，含 warning 清理 140、快照 KVM clock/TSC_DEADLINE MSR、kvm-boot 热重启回归）；`ci` 对
-> `a6f7707` 通过。单元测试 359 lib + 10 fuzz 全过。`kvm-boot` 通过（strict sandbox PASS、HOT
-> RESTART PASS tick 3->4、soak PASS）。
+> **最新基线（2026-12-21）**：全量 smoke `50779702590` 23/23 成功（artifact `17428975195` 来自
+> `cedc4fb`，含 warning 清理 48、快照 KVM clock/TSC_DEADLINE MSR、kvm-boot 热重启回归）；`ci` 对
+> `cedc4fb` 通过。单元测试 359 lib + 10 fuzz 全过。
 >
 > **microvm 恢复后定时器调查（已知限制）**：恢复后 vCPU 状态正确（`tsc`/`IA32_TSC_DEADLINE`/`mp=0`/
 > `tsc_khz` 均正常，deadline 在未来），但 microvm 里依赖 `sleep` 的 guest 不恢复（忙循环 tick 正常；
