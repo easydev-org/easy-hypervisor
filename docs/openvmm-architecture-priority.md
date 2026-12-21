@@ -20,7 +20,7 @@
 | 进程沙箱（prepare/spawn/apply/tighten：mount ns、user/ipc/net ns、Landlock、cap drop、no_new_privs、seccomp） | 只有 `--seccomp` 的 opt-in denylist（`seccomp.rs`），无 namespace / Landlock / cap drop | 无文件系统边界、无 netns 隔离 |
 | 多 VM 控制面（`WorkerHost` + per-worker 进程） | `serve --multi` 已有 control daemon + 每 VM `supervise`→`run` 两层子进程 + 每 VM 独立 `ingress.sock`（本次完成） | 层数多（leader→supervise→run）、控制面协议仍是 ad-hoc JSON |
 | 设备 worker 进程化（OpenHCL 目前只做 TPM） | `virtio_blk_worker.rs` 是线程级 io_uring worker；TPM 已是独立的 swtpm 进程 | 进程化只对 TPM/块等少数点有意义 |
-| 快照 / 热恢复 | `snapshot.rs`（BSP 状态 + RAM，`EESNAP02`）；不覆盖 AP、设备队列、irqchip | 无法用于真热重启 |
+| 快照 / 热恢复 | `snapshot.rs`（`EESNAP03`：BSP+AP、irqchip/PIT、设备状态、RAM）；q35 2 vCPU 实测可恢复 | 可用于热重启的基础已具备（supervise 集成未做） |
 | 点对点跨主机 mesh | 无 | 当前单机不需要 |
 
 ## 优先级列表
@@ -90,17 +90,8 @@
 
 ### P4 — 状态快照补全（为 P2 与迁移铺路）
 
-**为什么**：OpenVMM 的保存/恢复覆盖 VP 寄存器、设备状态和内存后端；ehyp 的 `snapshot.rs` 只 Save/Load BSP 的 `regs/sregs/fpu/lapic/xsave + RAM`（`EESNAP02`），没有 AP、设备（virtio 队列/PCI/MSI-X）、irqchip/PIT/PIC、framebuffer 状态；也没有版本迁移。
-
-**做什么**：
-- 给 `snapshot.rs` 加版本化头部和各设备 `save_state/restore_state` 钩子（先 virtio-blk/net 队列索引 + PCI BAR 配置，再 AHCI/NVMe/GPU）。
-- 支持多 vCPU（AP 的 `VcpuFd` 也需在各自 run 线程保存，协议同 BSP）。
-- 补一个恢复后 smoke（linux microvm 暂停→保存→新进程加载→`login:` 仍可用）。
-
-**验收**：microvm Linux 快照恢复后串口继续、agent `/exec uname -a` 可用；文件增量小（只保存 dirty RAM 可选，先用全量）。
-
----
-
+> **状态：已完成（v3，`02ef7ee`）**：多 vCPU + irqchip/PIT + 设备状态 + vhost-user 设备
+> 状态（quiesce/resume、DEVICE_STATE）+ PCI 设备 BAR/command。
 ### P5 — 设备进程隔离扩展到 virtio-blk / net（长线，按收益触发）
 
 - 仅在 P2/P3 完成后、且有安全或故障隔离诉求时做。
