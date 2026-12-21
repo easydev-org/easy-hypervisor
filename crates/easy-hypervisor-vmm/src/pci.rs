@@ -614,6 +614,15 @@ pub trait PciDeviceInfo: Send {
     fn restore_state(&mut self, _b: &[u8]) -> bool {
         false
     }
+    /// Let a device with an external data plane quiesce before a snapshot (see
+    /// `VirtioDevice::prepare_snapshot`).
+    fn prepare_snapshot(&mut self) {}
+    /// Re-enable/reconnect after a snapshot save or restore.
+    fn resume_after_snapshot(&mut self) {}
+    /// JSON status for `vhost_user_status` (None for devices not backed by vhost-user).
+    fn vhost_user_status(&self) -> Option<String> {
+        None
+    }
 
     /// VGA dispi register hook (Bochs VBE). `is_index` true for a write to the index port 0x1CE
     /// (select register), false for data port 0x1CF. `write` distinguishes direction. Returns the
@@ -747,6 +756,28 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             }
         }
         w.finished()
+    }
+
+    /// Quiesce every device's external data plane before a snapshot.
+    pub(crate) fn prepare_snapshot(&mut self) {
+        for s in self.slots.iter_mut() {
+            s.dev_obj.prepare_snapshot();
+        }
+    }
+
+    /// Resume/reconnect every device's external data plane after a snapshot save or restore.
+    pub(crate) fn resume_after_snapshot(&mut self) {
+        for s in self.slots.iter_mut() {
+            s.dev_obj.resume_after_snapshot();
+        }
+    }
+
+    /// Collect per-device vhost-user status JSON fragments.
+    pub(crate) fn vhost_user_status(&self) -> Vec<String> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.dev_obj.vhost_user_status())
+            .collect()
     }
 
     /// Restore state written by [`PciBridge::snapshot_state`].

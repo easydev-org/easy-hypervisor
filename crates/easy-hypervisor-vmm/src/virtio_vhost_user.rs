@@ -448,6 +448,72 @@ impl VhostUserFront {
         }
     }
 
+    /// Snapshot quiesce: disable every programmed queue at the back-end and record its current
+    /// last-avail cursor (`GET_VRING_BASE`). The connection is kept open; `resume_after_snapshot`
+    /// re-enables the queues (or reconnects and reprograms them if the link was lost).
+    pub fn quiesce(&mut self) {
+        let Some(c) = self.client.as_ref() else { return };
+        for q in 0..self.programmed.len() {
+            if !self.programmed[q] {
+                continue;
+            }
+            let _ = c.set_vring_enable(q as u32, false);
+            match c.get_vring_base(q as u32) {
+                Ok(base) => {
+                    // Stash the backend's cursor in the high bits of qcfg's num? Keep it simple:
+                    // the device's Ring cursor is authoritative for restore; log divergence only.
+                    if base != 0 {
+                        tracing::debug!(q, base, "vhost-user: backend last_avail at quiesce");
+                    }
+                }
+                Err(e) => tracing::debug!(q, err = %e, "vhost-user: GET_VRING_BASE failed during quiesce"),
+            }
+        }
+    }
+
+    /// Snapshot resume: re-enable queues at the back-end, reconnecting and reprogramming if the
+    /// connection dropped while the VM was paused.
+    pub fn resume_after_snapshot(&mut self) {
+        if self.client.is_none() {
+            // Drop `programmed` so reconnect_and_reprogram reprograms every ready queue.
+            self.programmed.iter_mut().for_each(|p| *p = false);
+            self.last_reconnect = None;
+            self.reconnect_delay_ms = 100;
+            let _ = self.reconnect_and_reprogram();
+            return;
+        }
+        if let Some(c) = self.client.as_ref() {
+            for q in 0..self.programmed.len() {
+                if self.programmed[q] {
+                    let _ = c.set_vring_enable(q as u32, true);
+                }
+            }
+        }
+    }
+
+    /// JSON status object for `vhost_user_status`.
+    pub fn status_json(&self, kind: &str, queue_count: usize) -> String {
+        use std::sync::atomic::Ordering as O;
+        let (state, proto, feats, disc, verr) = match self.client.as_ref() {
+            Some(c) => (
+                "connected",
+                c.protocol_features,
+                c.negotiated_features,
+                c.backend.disconnected.load(O::SeqCst),
+                c.backend.vring_err.load(O::SeqCst),
+            ),
+            None => ("disconnected", 0, 0, false, 0),
+        };
+        let programmed: Vec<String> = (0..queue_count)
+            .map(|q| self.programmed.get(q).copied().unwrap_or(false).to_string())
+            .collect();
+        format!(
+            "{{\"kind\":\"{kind}\",\"socket\":\"{}\",\"state\":\"{state}\",\"disconnected\":{disc},\"protocol_features\":{proto},\"features\":{feats},\"vring_errors\":{verr},\"queues_programmed\":[{}]}}",
+            self.socket.replace('\\', "\\\\").replace('"', "\\\""),
+            programmed.join(",")
+        )
+    }
+
     /// Poll the call eventfds; returns the queue that completed (if any).
     fn poll_call(&self) -> Option<usize> {
         let m = self.pending.swap(0, Ordering::Relaxed);
@@ -562,6 +628,15 @@ impl VirtioDevice for VhostUserNet {
     }
     fn on_device_status(&mut self, status: u8) {
         self.front.on_device_status(status);
+    }
+    fn prepare_snapshot(&mut self) {
+        self.front.quiesce();
+    }
+    fn resume_after_snapshot(&mut self) {
+        self.front.resume_after_snapshot();
+    }
+    fn vhost_user_status(&self) -> Option<String> {
+        Some(self.front.status_json("virtio-net", self.queues.len()))
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
@@ -701,6 +776,15 @@ impl VirtioDevice for VhostUserVsock {
     }
     fn on_device_status(&mut self, status: u8) {
         self.front.on_device_status(status);
+    }
+    fn prepare_snapshot(&mut self) {
+        self.front.quiesce();
+    }
+    fn resume_after_snapshot(&mut self) {
+        self.front.resume_after_snapshot();
+    }
+    fn vhost_user_status(&self) -> Option<String> {
+        Some(self.front.status_json("virtio-vsock", self.queues.len()))
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         let (_cfg_dirty, vring_err, disc) = self.front.take_backend_events();
@@ -1215,6 +1299,81 @@ mod tests {
         drop(d);
         let _ = h.join();
         let _ = std::fs::remove_file(&sock);
+    }
+
+
+    #[test]
+    fn quiesce_and_resume_roundtrip_on_live_backend() {
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-quiesce-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut enables: Vec<(u32, bool)> = Vec::new();
+            let mut got_base = false;
+            loop {
+                let m = match vhost_user::recv_msg(&s) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                match m.request {
+                    vhost_user::GET_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_FEATURES, 0x1_0000_0001));
+                    }
+                    vhost_user::GET_PROTOCOL_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_PROTOCOL_FEATURES, 0));
+                    }
+                    vhost_user::GET_QUEUE_NUM => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_QUEUE_NUM, 2));
+                    }
+                    vhost_user::SET_VRING_ENABLE => {
+                        let idx = u32::from_le_bytes(m.payload[0..4].try_into().unwrap());
+                        let en = u32::from_le_bytes(m.payload[4..8].try_into().unwrap()) != 0;
+                        enables.push((idx, en));
+                    }
+                    vhost_user::GET_VRING_BASE => {
+                        got_base = true;
+                        let idx = u32::from_le_bytes(m.payload[0..4].try_into().unwrap());
+                        let mut p = Vec::new();
+                        p.extend_from_slice(&idx.to_le_bytes());
+                        p.extend_from_slice(&5u32.to_le_bytes());
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::new(
+                            vhost_user::GET_VRING_BASE, p));
+                    }
+                    _ => {}
+                }
+            }
+            (enables, got_base)
+        });
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        d.queues[0].set_num(8);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        d.queues[0].set_ready(true);
+        assert!(!d.notify(0, &m));
+        d.prepare_snapshot();
+        d.resume_after_snapshot();
+        drop(d);
+        let (enables, got_base) = h.join().unwrap();
+        assert!(got_base, "quiesce queried GET_VRING_BASE");
+        assert_eq!(enables, vec![(0, true), (0, false), (0, true)], "enable -> quiesce disable -> resume enable");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn status_json_reports_disconnected_without_backend() {
+        let d = VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let s = d.vhost_user_status().unwrap();
+        assert!(s.contains("\"kind\":\"virtio-net\""), "{s}");
+        assert!(s.contains("\"state\":\"disconnected\""), "{s}");
+        assert!(s.contains("\"socket\":\"/nonexistent.sock\""), "{s}");
     }
 
     #[test]

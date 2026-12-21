@@ -103,6 +103,15 @@ pub trait VirtioDevice: Send {
     /// Driver changed `device_status` (common config 0x14). Devices with an external data plane
     /// (vhost-user) notify their back-end here (SET_STATUS on DRIVER_OK, RESET_OWNER on 0).
     fn on_device_status(&mut self, _status: u8) {}
+    /// Called before a VM snapshot is taken (VM paused, all vCPUs stopped): let an external
+    /// data-plane back-end drain/quiesce its queues. Must not lose state needed by `snapshot_state`.
+    fn prepare_snapshot(&mut self) {}
+    /// Called after a snapshot save (VM resuming) or after a restore: re-enable queues / reconnect.
+    fn resume_after_snapshot(&mut self) {}
+    /// JSON status for the daemon's `vhost_user_status` command (None for non-offloaded devices).
+    fn vhost_user_status(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Blanket `DevInfo` for any [`VirtioDevice`] so `virtio_mmio::read` can serve it directly.
@@ -219,6 +228,15 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
     }
     fn kick_fds(&self) -> Vec<(u32, RawFd)> {
         self.inner.kick_fds()
+    }
+    fn prepare_snapshot(&mut self) {
+        self.inner.prepare_snapshot();
+    }
+    fn resume_after_snapshot(&mut self) {
+        self.inner.resume_after_snapshot();
+    }
+    fn vhost_user_status(&self) -> Option<String> {
+        self.inner.vhost_user_status()
     }
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let inner = self.inner.snapshot_state()?;
@@ -624,6 +642,15 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         &self,
     ) -> Vec<(u32, RawFd, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
         self.inner.call_watch_fds()
+    }
+    fn prepare_snapshot(&mut self) {
+        self.inner.prepare_snapshot();
+    }
+    fn resume_after_snapshot(&mut self) {
+        self.inner.resume_after_snapshot();
+    }
+    fn vhost_user_status(&self) -> Option<String> {
+        self.inner.vhost_user_status()
     }
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let inner = self.inner.snapshot_state()?;

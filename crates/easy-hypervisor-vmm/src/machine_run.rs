@@ -1175,6 +1175,7 @@ impl MicroVm {
         // Snapshot v3: publish the host-side context (VM fd for in-kernel irqchip/PIT, the control
         // context with AP vCPU fds, the shared device set and guest RAM) so the paused loop's
         // `snapshot::service` can capture/restore every vCPU and device, not just the BSP registers.
+        crate::set_active_devices(self.devices.clone());
         crate::snapshot::install_host_ctx(crate::snapshot::HostCtx {
             vm: self.vm.clone(),
             ctl: self.ctl.clone(),

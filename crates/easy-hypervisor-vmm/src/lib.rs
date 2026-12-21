@@ -774,6 +774,23 @@ pub fn guest_ram_region() -> Option<(u64, u64)> {
     GUEST_RAM_REGION.get().copied()
 }
 
+/// The active VM's device set (for daemon status queries); set by `MicroVm::run`.
+static ACTIVE_DEVICES: std::sync::Mutex<Option<Arc<std::sync::Mutex<Devices>>>> =
+    std::sync::Mutex::new(None);
+
+/// Publish the active VM's device set for out-of-band queries (daemon `vhost_user_status`).
+pub fn set_active_devices(devices: Arc<std::sync::Mutex<Devices>>) {
+    *ACTIVE_DEVICES.lock().unwrap_or_else(|e| e.into_inner()) = Some(devices);
+}
+
+/// JSON array of vhost-user device status objects for the active VM (daemon `vhost_user_status`).
+pub fn vhost_user_status_json() -> String {
+    match ACTIVE_DEVICES.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        Some(d) => d.lock().unwrap_or_else(|e| e.into_inner()).vhost_user_status_json(),
+        None => "[]".to_string(),
+    }
+}
+
 /// Register a memfd as the guest-RAM backing for vhost-user SET_MEM_TABLE (tests / custom setups).
 pub fn set_guest_memfd(fd: std::os::unix::io::RawFd) {
     let _ = GUEST_MEMFD.set(fd);

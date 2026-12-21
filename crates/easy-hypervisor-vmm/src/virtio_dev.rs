@@ -106,6 +106,14 @@ pub trait MmioVirtio: Send {
     fn restore_state(&mut self, _b: &[u8]) -> bool {
         false
     }
+    /// Quiesce an external data plane before a snapshot (see `VirtioDevice::prepare_snapshot`).
+    fn prepare_snapshot(&mut self) {}
+    /// Reconnect/re-enable after a snapshot save or restore.
+    fn resume_after_snapshot(&mut self) {}
+    /// JSON status for `vhost_user_status` (None for non-vhost-user devices).
+    fn vhost_user_status(&self) -> Option<String> {
+        None
+    }
     /// `(completion_eventfd, o_direct_fd)` for a blk worker, if any.
     fn worker_fds(&self) -> Option<(RawFd, Option<RawFd>)> {
         None

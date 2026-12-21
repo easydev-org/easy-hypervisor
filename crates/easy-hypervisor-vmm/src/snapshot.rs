@@ -310,6 +310,10 @@ fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
         None => out.write_all(&[0u8]).map_err(|e| SnapshotError::Io(e.to_string()))?,
     }
     // 3) User-space device state (virtio transports/queues, chipset devices, PCI BAR/command).
+    // First let external data-plane back-ends (vhost-user) quiesce their queues.
+    if let Some(d) = host.and_then(|h| h.devices.as_ref()) {
+        d.lock().unwrap_or_else(|e| e.into_inner()).prepare_snapshot();
+    }
     let devs: Option<Vec<u8>> = host
         .and_then(|h| h.devices.as_ref())
         .and_then(|d| d.lock().unwrap_or_else(|e| e.into_inner()).snapshot_state());
@@ -334,6 +338,10 @@ fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
         }
     }
     out.flush().map_err(|e| SnapshotError::Io(e.to_string()))?;
+    // Re-enable quiesced data-plane queues so the VM can resume after the save.
+    if let Some(d) = host.and_then(|h| h.devices.as_ref()) {
+        d.lock().unwrap_or_else(|e| e.into_inner()).resume_after_snapshot();
+    }
     Ok(())
 }
 
@@ -446,6 +454,13 @@ fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
     }
     // BSP last.
     bsp.apply(vcpu)?;
+    // Reconnect/re-enable any vhost-user back-ends for the restored device state (the saved front-end
+    // bookkeeping still holds the ring geometry; the back-end may have gone away while paused).
+    if let Some(h) = host {
+        if let Some(d) = h.devices.as_ref() {
+            d.lock().unwrap_or_else(|e| e.into_inner()).resume_after_snapshot();
+        }
+    }
     let _ = ap_count;
     Ok(())
 }

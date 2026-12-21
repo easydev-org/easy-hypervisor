@@ -178,6 +178,40 @@ impl Devices {
         Some(w.finished())
     }
 
+    /// Quiesce external data-plane back-ends before a snapshot (called with the VM paused).
+    pub(crate) fn prepare_snapshot(&mut self) {
+        for (_, dev) in self.virtio.iter_mut() {
+            dev.prepare_snapshot();
+        }
+        if let Some(br) = self.pci.as_mut() {
+            br.prepare_snapshot();
+        }
+    }
+
+    /// Resume/reconnect external data-plane back-ends after a snapshot save or restore.
+    pub(crate) fn resume_after_snapshot(&mut self) {
+        for (_, dev) in self.virtio.iter_mut() {
+            dev.resume_after_snapshot();
+        }
+        if let Some(br) = self.pci.as_mut() {
+            br.resume_after_snapshot();
+        }
+    }
+
+    /// JSON array of vhost-user device status objects (for the daemon's `vhost_user_status`).
+    pub(crate) fn vhost_user_status_json(&self) -> String {
+        let mut items: Vec<String> = Vec::new();
+        for (_, dev) in self.virtio.iter() {
+            if let Some(s) = dev.vhost_user_status() {
+                items.push(s);
+            }
+        }
+        if let Some(br) = self.pci.as_ref() {
+            items.extend(br.vhost_user_status());
+        }
+        format!("[{}]", items.join(","))
+    }
+
     /// Restore state written by [`Devices::snapshot_state`]. Every section must decode cleanly; a
     /// mismatched topology (different device count) returns false without half-applying.
     pub(crate) fn restore_state(&mut self, bytes: &[u8]) -> bool {

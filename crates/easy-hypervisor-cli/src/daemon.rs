@@ -785,6 +785,10 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                 waited += 10;
             }
         }
+        "vhost_user_status" => {
+            let json = easy_hypervisor_vmm::vhost_user_status_json();
+            ok(&format!(",\"vhost_user\":{json}"))
+        }
         "balloon" => {
             // We can't reach into the running MicroVm from here (it's owned by the run thread), so this
             // is a no-op acknowledgement unless a channel is wired. Report not-supported for now.
