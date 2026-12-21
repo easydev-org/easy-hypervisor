@@ -170,6 +170,19 @@ impl VirtioNetMmio {
         }
     }
 
+    /// Enable the in-process TCP forwarder for guest connections to 10.0.2.2:`host_port` -> host
+    /// 127.0.0.1:`host_port` (the reverse-agent bridge), mirroring VirtioPciNet.
+    pub fn enable_forwarder(&mut self, host_port: u16) {
+        let mac = self.mac_for_forwarder();
+        self.forwarder = Some(crate::net_forward::TcpForwarder::new(host_port, mac));
+    }
+
+    /// Enable the TCP forwarder for 10.0.2.2:`listen_port` -> an explicit host target.
+    pub fn enable_forwarder_to(&mut self, listen_port: u16, target: crate::net_forward::ForwardTarget) {
+        let mac = self.mac_for_forwarder();
+        self.forwarder = Some(crate::net_forward::TcpForwarder::new_to(listen_port, target, mac));
+    }
+
     /// Configure static port forwards and optional DNS override for the slirp.
     pub fn configure_slirp(&mut self, forwards: &[crate::slirp::PortForward], dns: Option<std::net::SocketAddr>) {
         let udp: Vec<_> = forwards.iter().filter(|f| matches!(f, crate::slirp::PortForward::Udp { .. })).cloned().collect();
@@ -258,7 +271,13 @@ impl VirtioNetMmio {
                 // Solaris-family drivers (illumos vioif, Solaris vtionet) set the primary MAC via the
                 // control virtqueue (MAC_ADDR_SET) during bring-up; offer CTRL_VQ+CTRL_RX+CTRL_MAC_ADDR+
                 // MRG_RXBUF (bits 15,17,18,19,23), matching qemu's virtio-net-pci feature set.
-                let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28) | (1u32 << 29)
+                // NOTE: do NOT offer VIRTIO_F_EVENT_IDX (bit 29) any more. MEASURED on the microvm
+                // mmio path: with EVENT_IDX negotiated the Linux driver suppressed its TX kick after
+                // the first batch and every packet after ~13 segments hit a 5 s TX timeout (host got
+                // 14600 of 1 MiB). The device-side avail_event/used_event handling did not match what
+                // the driver expects; without EVENT_IDX (the conservative 1-bit interrupt suppression
+                // every driver handles) the same workload completes in ~12 ms.
+                let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28)
                     | (1u32 << 15)   // MRG_RXBUF
                     | (1u32 << 17)   // CTRL_VQ
                     | (1u32 << 18)   // CTRL_RX
@@ -986,7 +1005,15 @@ impl MmioVirtio for VirtioNetMmio {
     fn read(&self, off: u64, data: &mut [u8]) { VirtioNetMmio::read(self, off, data) }
     fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioNetMmio::write(self, off, data, mem); }
     fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
-    fn pump_rx(&mut self, mem: &vm_memory::GuestMemoryMmap) -> bool { self.pump_tap_rx(mem) }
+    fn pump_rx(&mut self, mem: &vm_memory::GuestMemoryMmap) -> bool {
+        // Pump BOTH the TAP inbox and the in-process forwarder/slirp replies. MEASURED: calling only
+        // pump_tap_rx on the microvm path left host->guest TCP replies (and UDP/DNS/ICMP) sitting in
+        // the forwarder buffer forever; a guest writing to 10.0.2.2:47590 hit a TX timeout because the
+        // ACKs were never delivered. The PC path already calls pump_forwarder separately.
+        let tap = self.pump_tap_rx(mem);
+        let fwd = self.pump_forwarder(mem);
+        tap || fwd
+    }
     fn notify_queues(&self) -> Vec<u32> {
         // Transmit queues (odd indices < 2*pairs) and the control queue (2*pairs) are handled by
         // the reactor via KVM ioeventfd; RX notifications (even indices) stay on the exit path.
@@ -1083,9 +1110,9 @@ mod tests {
         d.read(DEVICE_FEATURES, &mut f0);
         let f0 = u32::from_le_bytes(f0);
         // MAC(5) | MRG_RXBUF(15) | STATUS(16) | CTRL_VQ(17) | CTRL_RX(18) | CTRL_VLAN(19) |
-        // CTRL_MAC_ADDR(23) | RING_INDIRECT_DESC(28) | EVENT_IDX(29)
+        // CTRL_MAC_ADDR(23) | RING_INDIRECT_DESC(28). No EVENT_IDX(29): see features_word_impl.
         let expect = (1 << 5) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19)
-            | (1 << 23) | (1 << 28) | (1 << 29);
+            | (1 << 23) | (1 << 28);
         assert_eq!(f0, expect, "feature word 0 golden");
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
         let mut f1 = [0u8; 4];

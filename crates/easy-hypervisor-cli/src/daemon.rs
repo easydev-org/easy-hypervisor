@@ -804,9 +804,17 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             ok(&format!(",\"vhost_user\":{json}"))
         }
         "balloon" => {
-            // We can't reach into the running MicroVm from here (it's owned by the run thread), so this
-            // is a no-op acknowledgement unless a channel is wired. Report not-supported for now.
-            err("balloon is controlled by the VMM, not the daemon yet")
+            // `{"command":"balloon","pages":N}` sets the target; omit `pages` to query `actual`.
+            match req.get("pages").and_then(|v| v.as_u64()) {
+                Some(pages) => {
+                    easy_hypervisor_vmm::request_balloon(pages.min(u32::MAX as u64) as u32);
+                    ok(&format!(",\"balloon_pages\":{pages}"))
+                }
+                None => {
+                    let actual = easy_hypervisor_vmm::balloon_actual();
+                    ok(&format!(",\"balloon_actual\":{actual}"))
+                }
+            }
         }
         other => err(&format!("unknown command {other:?}")),
     }

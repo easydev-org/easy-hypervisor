@@ -64,6 +64,7 @@ const MSI_WINDOW_END: u64 = 0xFEEF_FFFF;
 /// IOVA window reported in config (32-bit input range like qemu's aw-bits=32 default for guests
 /// without 64-bit DMA needs; Linux maps its 64-bit allocations inside this aperture).
 const INPUT_RANGE_END: u64 = 0xFFFF_FFFF;
+const PAGE_SIZE: u64 = 4096;
 const DOMAIN_RANGE_END: u32 = 0xFFFF_FFFF;
 
 /// One mapping: IOVA [start, end] inclusive -> phys_start with MAP flags.
@@ -80,6 +81,22 @@ pub struct Domain {
     mappings: Vec<(u64, Mapping)>,
     devices: Vec<u32>,
     bypass: bool,
+}
+
+impl Domain {
+    /// Find the mapping covering `iova` in O(log n) (mappings are sorted by start).
+    fn find(&self, iova: u64) -> Option<(u64, Mapping)> {
+        let idx = self.mappings.partition_point(|(s, _)| *s <= iova);
+        if idx == 0 {
+            return None;
+        }
+        let (s, m) = self.mappings[idx - 1];
+        if iova <= m.end {
+            Some((s, m))
+        } else {
+            None
+        }
+    }
 }
 
 /// One IOTLB event to forward to offloaded data-plane back-ends (vhost-user): a MAP becomes an
@@ -113,6 +130,9 @@ pub struct IommuState {
     faults: VecDeque<(u8, u32, u32, u64)>,
     /// Pending IOTLB update/invalidate events for offloaded back-ends (vhost-user).
     iotlb_events: VecDeque<IotlbEvent>,
+    /// Bumped on every attach/detach/map/unmap so IommuMem's translation cache can invalidate
+    /// without taking the state mutex on the hot DMA path (atomic: read lock-free).
+    generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl IommuState {
@@ -124,6 +144,7 @@ impl IommuState {
             bypass_all: true,
             faults: VecDeque::new(),
             iotlb_events: VecDeque::new(),
+            generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
     }
 
@@ -157,6 +178,15 @@ impl IommuState {
         self.iotlb_events.drain(..).collect()
     }
 
+    /// Current mapping generation (incremented on every attach/detach/map/unmap).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
     /// Translate an IOVA for `endpoint`: identity when not managed, not attached, or the domain
     /// is a BYPASS domain; otherwise the domain's mapping table. `None` = translation fault.
     pub fn translate(&self, endpoint: u32, iova: u64) -> Option<u64> {
@@ -171,12 +201,7 @@ impl IommuState {
             return Some(iova);
         }
         // A domain with no mappings (attached but not yet mapped) faults for managed endpoints.
-        for (start, m) in d.mappings.iter() {
-            if iova >= *start && iova <= m.end {
-                return Some(m.phys_start + (iova - *start));
-            }
-        }
-        None
+        d.find(iova).map(|(start, m)| m.phys_start + (iova - start))
     }
 
     /// End (inclusive) of the mapping covering `iova` for `endpoint`, if any.
@@ -186,12 +211,7 @@ impl IommuState {
         if d.bypass {
             return Some(u64::MAX - 1);
         }
-        for (start, m) in d.mappings.iter() {
-            if iova >= *start && iova <= m.end {
-                return Some(m.end);
-            }
-        }
-        None
+        d.find(iova).map(|(_, m)| m.end)
     }
 
     /// Number of mappings in a domain (diagnostics/tests).
@@ -239,6 +259,7 @@ impl IommuState {
                         if !d.devices.contains(&endpoint) {
                             d.devices.push(endpoint);
                         }
+                        self.bump_generation();
                         STATUS_OK
                     }
                 }
@@ -261,6 +282,7 @@ impl IommuState {
                                     .iter()
                                     .map(|(s, m)| (*s, m.end - *s + 1))
                                     .collect();
+                                self.bump_generation();
                                 for (iova, size) in ranges {
                                     self.iotlb_events.push_back(IotlbEvent {
                                         domain,
@@ -318,6 +340,7 @@ impl IommuState {
                                 } else {
                                     d.mappings.push((vstart, Mapping { phys_start: pstart, end: vend, flags }));
                                     d.mappings.sort_by_key(|(s, _)| *s);
+                                    self.bump_generation();
                                     let perm = if flags & 1 != 0 && flags & 2 != 0 {
                                         crate::vhost_user::VHOST_ACCESS_RW
                                     } else if flags & 1 != 0 {
@@ -357,6 +380,7 @@ impl IommuState {
                             // existing mapping is invalid.
                             let mut i = 0;
                             let mut status = STATUS_OK;
+                            let mut removed_any = false;
                             while i < d.mappings.len() {
                                 let (s, m) = d.mappings[i];
                                 if m.end < vstart || s > vend {
@@ -365,6 +389,7 @@ impl IommuState {
                                 }
                                 if vstart <= s && vend >= m.end {
                                     d.mappings.remove(i);
+                                    removed_any = true;
                                     self.iotlb_events.push_back(IotlbEvent {
                                         domain,
                                         endpoint: None,
@@ -379,6 +404,7 @@ impl IommuState {
                                     i += 1;
                                 }
                             }
+                            if removed_any { self.bump_generation(); }
                             status
                         }
                     }
@@ -431,18 +457,43 @@ pub struct IommuMem<M: GuestMem> {
     inner: M,
     endpoint: u32,
     state: Arc<Mutex<IommuState>>,
+    /// Shared generation counter (lock-free read on every translation).
+    generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Last translation (generation, iova_page, phys_page). DMA accesses repeat within the same
+    /// page/ring constantly (virtqueue ring, descriptor, data buffer), so a one-entry cache keyed by
+    /// the mapping generation removes the mutex + binary search from the hot path; any map/unmap/
+    /// attach/detach bumps the generation and invalidates it.
+    cache: std::sync::Mutex<Option<(u64, u64, u64)>>,
 }
 
 impl<M: GuestMem> IommuMem<M> {
     pub fn new(inner: M, endpoint: u32, state: Arc<Mutex<IommuState>>) -> Self {
-        IommuMem { inner, endpoint, state }
+        let generation = state.lock().unwrap_or_else(|e| e.into_inner()).generation.clone();
+        IommuMem { inner, endpoint, state, generation, cache: std::sync::Mutex::new(None) }
     }
 
-    /// Translate one IOVA to a guest-physical address (or an error when unmapped).
-    pub fn translate_addr(&self, iova: u64) -> Result<u64, HvError> {
+    /// Translate `iova`, using the one-entry generation-keyed cache when the same page was just
+    /// translated. Returns (phys, generation).
+    fn translate_cached(&self, iova: u64) -> Result<u64, HvError> {
+        let page = iova & !(PAGE_SIZE - 1);
+        let off = iova - page;
+        let gen = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        if let Some((g, ip, pp)) = *self.cache.lock().unwrap_or_else(|e| e.into_inner()) {
+            if g == gen && ip == page {
+                return Ok(pp + off);
+            }
+        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match st.translate(self.endpoint, iova) {
-            Some(pa) => Ok(pa),
+            Some(pa) => {
+                // Cache the page-aligned base when the whole page maps contiguously.
+                let base = page;
+                let base_pa = pa - off;
+                if st.translate(self.endpoint, base + PAGE_SIZE - 1) == Some(base_pa + PAGE_SIZE - 1) {
+                    *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, base, base_pa));
+                }
+                Ok(pa)
+            }
             None => {
                 tracing::warn!(endpoint = format!("{:#x}", self.endpoint), iova = format!("{iova:#x}"), "virtio-iommu: unmapped iova (DMA fault)");
                 st.record_fault(self.endpoint, iova, false);
@@ -451,12 +502,22 @@ impl<M: GuestMem> IommuMem<M> {
         }
     }
 
+    /// Translate one IOVA to a guest-physical address (or an error when unmapped).
+    pub fn translate_addr(&self, iova: u64) -> Result<u64, HvError> {
+        self.translate_cached(iova)
+    }
+
     /// Translate a contiguous range: every page-aligned chunk must map to a physically contiguous
     /// range. Returns the translated base address. A range crossing a mapping boundary is an error
     /// (callers that need per-page translation fall back to the byte path).
     fn translate_range(&self, iova: u64, len: usize) -> Result<u64, HvError> {
         if len == 0 {
             return self.translate_addr(iova);
+        }
+        // Fast path: a range that fits inside the cached page.
+        let page = iova & !(PAGE_SIZE - 1);
+        if iova + (len as u64) <= page + PAGE_SIZE {
+            return self.translate_cached(iova);
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let base = st.translate(self.endpoint, iova).ok_or_else(|| {
@@ -897,6 +958,7 @@ impl VirtioDevice for VirtioIommuCore {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.domains.clear();
         st.attached.clear();
+        st.bump_generation();
         drop(st);
         self.pending_events.clear();
         self.event_bufs.clear();

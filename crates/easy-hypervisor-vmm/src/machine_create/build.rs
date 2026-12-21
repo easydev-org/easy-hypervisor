@@ -331,6 +331,14 @@ pub(crate) fn build_virtio_devices(
                 derive_mac(&ncfg.tap)
             };
             nd.set_mac(mac);
+            // Guest->host TCP forwarding (slirp gateway 10.0.2.2): the reverse-agent port plus any
+            // configured `[network] forward = \"tcp:...\"`. MEASURED: without this on the microvm
+            // path, guest connect() to 10.0.2.2:47590 got no SYN-ACK (the PC path enables it, the
+            // microvm build forgot), so net benchmarks and the agent bridge timed out.
+            match crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward) {
+                Ok(Some(t)) => nd.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t),
+                _ => nd.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT),
+            }
             {
                 let fwds: Vec<crate::slirp::PortForward> = ncfg.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect();
                 let dns = ncfg.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53)));
@@ -520,7 +528,7 @@ pub(crate) fn build_virtio_devices(
                             flags: 0,
                         };
                         // SAFETY: the mapping outlives the VM; region is fully initialized.
-                        let rc = unsafe { libc::ioctl(vm_fd, 0x4020_ae03u64 as _, &region as *const _) };
+                        let rc = unsafe { libc::ioctl(vm_fd, 0x4020_ae46u64 as _, &region as *const _) };
                         if rc != 0 {
                             return Err(VmmError::Kvm(format!("[virtio.pmem] KVM slot: {}", std::io::Error::last_os_error())));
                         }
@@ -574,7 +582,7 @@ pub(crate) fn build_virtio_devices(
                                 flags: 0,
                             };
                             // SAFETY: vmfd is the live KVM VM fd; r is fully initialized.
-                            unsafe { libc::ioctl(vmfd, 0x4020_ae03u64 as _, &r as *const _) };
+                            unsafe { libc::ioctl(vmfd, 0x4020_ae46u64 as _, &r as *const _) };
                         }));
                         Box::new(crate::virtio_core::VirtioMmio::new(core, gsi))
                     }

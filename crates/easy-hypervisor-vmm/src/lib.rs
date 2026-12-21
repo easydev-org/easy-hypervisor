@@ -61,8 +61,6 @@ pub mod virtio_pci_gpu;
 pub mod virtio_pci_net;
 #[cfg(feature = "dev-vga")]
 pub mod vga;
-#[cfg(feature = "dev-e1000")]
-pub mod e1000;
 /// CFI pflash for the OVMF VARS half (writable NVRAM). `dev-pflash`.
 #[cfg(feature = "dev-pflash")]
 pub mod pflash;
@@ -118,8 +116,8 @@ pub mod mmio_device;
 pub mod pio_map;
 // Re-export the control plane so existing `crate::request_stop`, `crate::SHUTDOWN`, ... keep working.
 pub use control::{
-    kick_bsp, notify_wake, pause_vm, request_hotplug, request_stop, request_vm_stop, resume_vm,
-    wake, VmContext,
+    balloon_actual, kick_bsp, notify_wake, pause_vm, request_balloon, request_hotplug, request_stop,
+    request_vm_stop, resume_vm, wake, VmContext,
 };
 pub use control::{install_signal_handlers, is_paused, is_shutdown};
 pub(crate) use control::sigusr1_noop;

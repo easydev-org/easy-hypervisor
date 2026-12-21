@@ -127,7 +127,7 @@ vgabios = "/usr/share/seabios/vgabios-stdvga.bin"   # optional stdvga ROM overri
 
 # ---- network ----
 [network]
-device = "virtio-net"            # virtio-net | e1000 | e1000e | none
+device = "virtio-net"            # virtio-net | none
 queue_pairs = 1                  # virtio-net queue pairs 1..8 (MQ when > 1)
 slot = 3
 mac = ""                         # empty = derived from tap name
@@ -224,7 +224,7 @@ is enabled by default.
 
 With both `false` (the default) every PCI device is **MSI-X only**: no MSI capability is advertised,
 no INTx pin/GSI and no `_PRT` rows are emitted, and a device never drives an INTx line. Devices that
-have no MSI-X capability at all (e.g. `e1000` 82540EM, or `ahci` which is MSI-capable) therefore
+have no MSI-X capability at all (e.g. `ahci` which is MSI-capable) therefore
 cannot interrupt the guest unless the corresponding fallback is explicitly enabled:
 
 ```toml
@@ -291,7 +291,7 @@ Each preset bundles the switches a guest needed (all also available as individua
 |---|---|
 | `EASY_HYPERVISOR_VGA=1` | `[display] device = "stdvga"` (default `virtio-gpu`) |
 | `EASY_HYPERVISOR_GPU_CLASS_VGA=1` | `[display] vga_compat = true` |
-| `EASY_HYPERVISOR_NIC=e1000/e1000e`, `NO_NIC` | `[network] device = "e1000" / "e1000e" / "none"` |
+| `EASY_HYPERVISOR_NIC`, `NO_NIC` | `[network] device = "virtio-net" / "none"` |
 | `EASY_HYPERVISOR_NIC_DEV` | `[network] slot` |
 | `EASY_HYPERVISOR_NIC_MAC` | `[network] mac` |
 | `EASY_HYPERVISOR_DISK0_NVME` | `[storage] controller = "nvme"` |

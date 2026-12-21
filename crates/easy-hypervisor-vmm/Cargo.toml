@@ -29,7 +29,6 @@ full = [
     "dev-vga",
     "dev-ahci",
     "dev-nvme",
-    "dev-e1000",
     "dev-tpm",
     "dev-xhci",
     "dev-pflash",
@@ -98,7 +97,6 @@ dev-virtio-mem = []
 dev-vga = []
 dev-ahci = []
 dev-nvme = []
-dev-e1000 = []
 dev-tpm = []
 # xHCI (qemu-xhci 1B36:000D) with USB HID keyboard + tablet, the input path Windows/macOS bind.
 dev-xhci = []

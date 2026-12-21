@@ -206,7 +206,7 @@ impl Virtio9pCore {
     pub fn new(tag: String, root: PathBuf, readonly: bool) -> std::io::Result<Self> {
         let root = std::fs::canonicalize(&root)?;
         Ok(Virtio9pCore {
-            queues: (0..2).map(|_| Ring::new()).collect(),
+            queues: vec![Ring::new()],
             tag,
             root,
             readonly,
@@ -820,74 +820,76 @@ impl Virtio9pCore {
         }
     }
 
-    /// Drain request queue and queue responses.
+    /// Service queue 0. Virtio-9p has ONE virtqueue (virtio spec 5.11.2): the Linux 9p driver posts
+    /// each request as a chain of read-only (request) descriptors followed by device-writable
+    /// (response) descriptors, and expects the response written into the same chain with used length
+    /// = response bytes. MEASURED: modelling two queues (request on q0, response on q1) made Linux
+    /// mount() hang forever because the driver never posts on q1.
     fn process<M: GuestMem>(&mut self, mem: &M) -> bool {
-        let mut reqs: Vec<Vec<u8>> = Vec::new();
-        {
-            let mut ring = std::mem::take(&mut self.queues[0]);
-            let mut chains: Vec<(u16, Vec<crate::virtio_ring::Desc>)> = Vec::new();
-            ring.collect_avail(mem, &mut chains);
-            for (head, chain) in chains {
-                let mut buf = Vec::new();
-                for d in chain.iter() {
-                    if d.flags & 2 != 0 {
-                        continue;
-                    }
-                    let mut b = vec![0u8; d.len as usize];
-                    if mem.read_bytes(d.addr, &mut b).is_ok() {
-                        buf.extend_from_slice(&b);
-                    }
-                }
-                reqs.push(buf);
-                ring.post_used(mem, head, 0);
-            }
-            self.queues[0] = ring;
-        }
-        let mut any = !reqs.is_empty();
-        for req in reqs {
-            if let Some(resp) = self.handle_msg(&req) {
-                self.resp_pending.push_back(resp);
-            }
-        }
-        any |= self.pump_resp(mem);
-        any
-    }
-
-    fn pump_resp<M: GuestMem>(&mut self, mem: &M) -> bool {
-        if self.resp_pending.is_empty() {
-            return false;
-        }
-        let mut ring = std::mem::take(&mut self.queues[1]);
+        let mut ring = std::mem::take(&mut self.queues[0]);
         let mut chains: Vec<(u16, Vec<crate::virtio_ring::Desc>)> = Vec::new();
         ring.collect_avail(mem, &mut chains);
         let mut any = false;
         for (head, chain) in chains {
-            let Some(resp) = self.resp_pending.front().cloned() else {
-                break;
-            };
-            let mut written = 0u32;
+            let mut req = Vec::new();
             for d in chain.iter() {
-                if d.flags & 2 == 0 {
+                if d.flags & 2 != 0 {
                     continue;
                 }
-                let take = (d.len as usize).min(resp.len().saturating_sub(written as usize));
-                if take == 0 {
-                    break;
+                let mut b = vec![0u8; d.len as usize];
+                if mem.read_bytes(d.addr, &mut b).is_ok() {
+                    req.extend_from_slice(&b);
                 }
-                if mem
-                    .write_bytes(d.addr, &resp[written as usize..written as usize + take])
-                    .is_err()
-                {
-                    break;
-                }
-                written += take as u32;
             }
-            self.resp_pending.pop_front();
+            if req.is_empty() {
+                // Writable-only buffer (some clients post a separate response buffer): pair it with
+                // a queued response if one exists, else return it empty.
+                let written = match self.resp_pending.pop_front() {
+                    Some(resp) => Self::write_resp(mem, &resp, &chain),
+                    None => 0,
+                };
+                ring.post_used(mem, head, written);
+                any = true;
+                continue;
+            }
+            let written = match self.handle_msg(&req) {
+                Some(resp) => {
+                    let w = Self::write_resp(mem, &resp, &chain);
+                    if w == 0 {
+                        // No writable descriptors in this chain: queue the response for a later
+                        // writable-only buffer.
+                        self.resp_pending.push_back(resp);
+                    }
+                    w
+                }
+                None => 0,
+            };
             ring.post_used(mem, head, written);
             any = true;
         }
-        self.queues[1] = ring;
+        self.queues[0] = ring;
         any
+    }
+
+    fn write_resp<M: GuestMem>(mem: &M, resp: &[u8], chain: &[crate::virtio_ring::Desc]) -> u32 {
+        let mut written = 0u32;
+        for d in chain.iter() {
+            if d.flags & 2 == 0 {
+                continue;
+            }
+            let take = (d.len as usize).min(resp.len().saturating_sub(written as usize));
+            if take == 0 {
+                break;
+            }
+            if mem
+                .write_bytes(d.addr, &resp[written as usize..written as usize + take])
+                .is_err()
+            {
+                break;
+            }
+            written += take as u32;
+        }
+        written
     }
 }
 
@@ -917,7 +919,6 @@ impl VirtioDevice for Virtio9pCore {
     fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
         match qidx {
             0 => self.process(mem),
-            1 => self.pump_resp(mem),
             _ => false,
         }
     }
@@ -1094,16 +1095,19 @@ mod tests {
 
     #[test]
     fn queue_roundtrip_via_mmio_style_rings() {
+        // Single virtqueue (virtio spec 5.11.2): a chain has read-only request descriptors followed
+        // by device-writable response descriptors; used.len is the response byte count.
         let root = tmpdir("q");
         std::fs::write(root.join("x"), b"abc").unwrap();
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
         let mut d = Virtio9pCore::new("t".into(), root.clone(), true).unwrap();
-        for (q, desc, avail, used) in [(0usize, 0x1000u64, 0x2000u64, 0x3000u64), (1, 0x4000, 0x5000, 0x6000)] {
-            let r = &mut d.queues[q];
+        assert_eq!(d.queues.len(), 1);
+        {
+            let r = &mut d.queues[0];
             r.set_num(8);
-            r.desc = desc;
-            r.avail = avail;
-            r.used = used;
+            r.desc = 0x1000;
+            r.avail = 0x2000;
+            r.used = 0x3000;
             r.set_ready(true);
         }
         // request buffer at 0x8000, response buffer at 0x9000
@@ -1112,25 +1116,30 @@ mod tests {
         put_str(&mut b, "9P2000.L");
         let reqmsg = req(TVERSION, 1, &b);
         m.write_slice(&reqmsg, GuestAddress(0x8000)).unwrap();
+        // desc 0: read-only request; desc 1: device-writable response
         let mut de = [0u8; 32];
         de[0..8].copy_from_slice(&0x8000u64.to_le_bytes());
         de[8..12].copy_from_slice(&(reqmsg.len() as u32).to_le_bytes());
+        de[12..14].copy_from_slice(&1u16.to_le_bytes()); // VRING_DESC_F_NEXT
+        de[14..16].copy_from_slice(&1u16.to_le_bytes()); // next = desc 1
         m.write_slice(&de[..16], GuestAddress(0x1000)).unwrap();
-        // queue 0 avail ring: idx 1, entry[0] = desc 0
+        de[0..8].copy_from_slice(&0x9000u64.to_le_bytes());
+        de[8..12].copy_from_slice(&1024u32.to_le_bytes());
+        de[12..14].copy_from_slice(&2u16.to_le_bytes()); // VRING_DESC_F_WRITE (end of chain)
+        m.write_slice(&de[..16], GuestAddress(0x1010)).unwrap();
+        // avail ring: idx 1, entry[0] = desc head 0
         m.write_slice(&1u16.to_le_bytes(), GuestAddress(0x2002)).unwrap();
         m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x2004)).unwrap();
-        m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x3002)).unwrap();
-        // response chain (writable) on queue 1: desc table 0x4000, avail 0x5000, used 0x6000
-        let mut rd = [0u8; 16];
-        rd[0..8].copy_from_slice(&0x9000u64.to_le_bytes());
-        rd[8..12].copy_from_slice(&1024u32.to_le_bytes());
-        rd[12..14].copy_from_slice(&2u16.to_le_bytes());
-        m.write_slice(&rd, GuestAddress(0x4000)).unwrap();
-        m.write_slice(&1u16.to_le_bytes(), GuestAddress(0x5002)).unwrap();
-        m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x5004)).unwrap();
-        m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x6002)).unwrap();
         assert!(d.notify(0, &m));
-        let mut rb = [0u8; 7];
+        // used ring: idx 1, element {id=0, len=response length}
+        let mut ui = [0u8; 2];
+        let mut ue = [0u8; 8];
+        m.read_slice(&mut ui, GuestAddress(0x3002)).unwrap();
+        m.read_slice(&mut ue, GuestAddress(0x3004)).unwrap();
+        assert_eq!(u16::from_le_bytes(ui), 1);
+        assert_eq!(u16::from_le_bytes([ue[0], ue[1]]), 0);
+        let ulen = u32::from_le_bytes([ue[4], ue[5], ue[6], ue[7]]);
+        let mut rb = vec![0u8; ulen as usize];
         m.read_slice(&mut rb, GuestAddress(0x9000)).unwrap();
         assert_eq!(rb[4], RVERSION);
         let _ = std::fs::remove_dir_all(&root);

@@ -961,6 +961,13 @@ impl Devices {
                 self.inject_irq(TPM_TIS_GSI, true, ctx);
             }
         }
+        // Service a pending balloon request and publish `actual` for the daemon status query.
+        if let Some(pages) = ctx.ctl.balloon_req.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.request_balloon(pages);
+        }
+        ctx.ctl
+            .balloon_actual
+            .store(self.balloon_actual(), std::sync::atomic::Ordering::SeqCst);
         // Service a pending hotplug request (the daemon can't touch `&mut MicroVm`; the run loop can).
         if let Some(path) = ctx.ctl.hotplug_req.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let wd = ctx

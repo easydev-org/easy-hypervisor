@@ -55,7 +55,7 @@ irqchip, ACPI tables, modern virtio-blk, virtio-net, no display, `serial_log = <
 | `[storage] controller` | `"virtio-blk"` | `virtio-blk`, `virtio-blk-legacy`, `ahci`, or `nvme` |
 | `[storage] second_disk` | `"nvme"` | controller for the second disk (slot 5) |
 | `[display] device` | `"virtio-gpu"` | `virtio-gpu`, `stdvga`, or `none`; `vga_compat` for the 0x0300 class |
-| `[network] device` | `"virtio-net"` | `virtio-net`, `e1000`, `e1000e`, or `none`; `tap`/`up`/`mac`/`slot` |
+| `[network] device` | `"virtio-net"` | `virtio-net` or `none`; `tap`/`up`/`mac`/`slot` |
 | `[input]` | all off | `xhci` (USB HID keyboard/tablet), `virtio_input`, `applesmc` |
 | `[acpi]` | `tables = true`, `layout = "default"` | `layout` = `default`, `qemu-q35`, `hurd`, `sculpt` |
 | `[irq]` | both `false` | `allow_msi` / `allow_intx_fallback`: the MSI-X -> MSI -> INTx fallback is opt-in; default is MSI-X only |

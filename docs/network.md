@@ -66,7 +66,7 @@ config values, and the subnet is derived/overridable. Mode B is therefore a **de
 
 ```toml
 [network]
-device = "virtio-net" # virtio-net | e1000 | e1000e | none
+device = "virtio-net" # virtio-net | none
 tap = "ee0tap"        # host tap; MUST be unique per instance on a shared netns
 up = true             # attach the real TAP (false/absent = in-process loopback, no connectivity)
 mac = ""              # empty => derived uniquely from the tap name (recommended)

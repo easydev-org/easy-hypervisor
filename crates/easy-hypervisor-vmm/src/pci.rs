@@ -1340,36 +1340,23 @@ mod config_space_golden {
     #[test]
     fn golden_type0_header_and_bar_encoding() {
         let mut br = PciBridge::<M>::with_irq_policy(IrqPolicy { allow_msi: true, allow_intx: true });
-        // e1000 @ 0:3.0 (8086:100e, class 020000, BAR0 = 128 KiB MMIO, BAR1 = 64 B IO).
-        br.add(0, 3, 0, Box::new(crate::e1000::E1000::new(16)));
+        // AHCI @ 0:4.0 (8086:2922, class 010601, ABAR in BAR5).
+        let d = crate::ahci::Ahci::new_empty(16);
+        br.add(0, 4, 0, Box::new(d));
         // absent function
         assert_eq!(br.read_config(0, 7, 0, 0x00, 4), 0xFFFF_FFFF, "absent = all ones");
-        // id / class / header
-        assert_eq!(br.read_config(0, 3, 0, 0x00, 2) & 0xffff, 0x8086, "vendor 8086");
-        assert_eq!(br.read_config(0, 3, 0, 0x02, 2) & 0xffff, 0x100e, "device 100e");
-        assert_eq!(br.read_config(0, 3, 0, 0x08, 1) & 0xff, 0x03, "e1000 revision 0x03");
-        let cls = br.read_config(0, 3, 0, 0x09, 3);
-        assert_eq!(cls & 0xff, 0x00, "prog-if 00");
-        assert_eq!((cls >> 8) & 0xff, 0x00, "subclass 00");
-        assert_eq!((cls >> 16) & 0xff, 0x02, "class 02 network");
-        assert_eq!(br.read_config(0, 3, 0, 0x0e, 1) & 0xff, 0x00, "header type 0");
-        // BAR0: 128 KiB memory BAR (low bits 0b000); size mask after all-ones probe is ~(size-1).
-        let bar0 = br.read_config(0, 3, 0, 0x10, 4);
-        assert_eq!(bar0 & 0x1, 0, "BAR0 is a memory BAR");
-        assert_eq!((bar0 >> 1) & 0x3, 0, "32-bit memory BAR");
-        // BAR1: I/O BAR (bit0 = 1), 64 bytes.
-        let bar1 = br.read_config(0, 3, 0, 0x14, 4);
-        assert_eq!(bar1 & 0x1, 1, "BAR1 is an I/O BAR");
+        assert_eq!(br.read_config(0, 4, 0, 0x00, 2) & 0xffff, 0x8086, "vendor 8086");
+        assert_eq!(br.read_config(0, 4, 0, 0x02, 2) & 0xffff, 0x2922, "device 2922");
+        assert_eq!(br.read_config(0, 4, 0, 0x0e, 1) & 0xff, 0x00, "header type 0");
         // Capability list present: status bit4 + pointer at 0x34 pointing to a valid cap id.
-        let status = br.read_config(0, 3, 0, 0x06, 2);
+        let status = br.read_config(0, 4, 0, 0x06, 2);
         assert_ne!(status & 0x10, 0, "STATUS.CAP_LIST");
-        let cap_ptr = (br.read_config(0, 3, 0, 0x34, 1) & 0xff) as u8;
-        assert_eq!(cap_ptr, 0x40, "cap pointer 0x40");
-        let cap_id = br.read_config(0, 3, 0, cap_ptr, 1) & 0xff;
-        assert_eq!(cap_id, 0x01, "PM capability id at 0x40");
-        // Interrupt pin INTA (1) on e1000 with INTx enabled, interrupt line = GSI.
-        assert_eq!(br.read_config(0, 3, 0, 0x3d, 1) & 0xff, 1, "INTA");
-        assert_eq!(br.read_config(0, 3, 0, 0x3c, 1) & 0xff, 16, "interrupt line = GSI");
+        let cap_ptr = (br.read_config(0, 4, 0, 0x34, 1) & 0xff) as u8;
+        let cap_id = br.read_config(0, 4, 0, cap_ptr, 1) & 0xff;
+        assert_eq!(cap_id, 0x05, "MSI capability id at 0x40 (ich9-ahci)");
+        // Interrupt pin INTA (1) with INTx enabled, interrupt line = GSI.
+        assert_eq!(br.read_config(0, 4, 0, 0x3d, 1) & 0xff, 1, "INTA");
+        assert_eq!(br.read_config(0, 4, 0, 0x3c, 1) & 0xff, 16, "interrupt line = GSI");
     }
 
     /// Golden AHCI config header (8086:2922 class 010601, ABAR in BAR5, MSI cap at 0x40).

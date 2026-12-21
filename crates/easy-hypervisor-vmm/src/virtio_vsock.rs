@@ -93,6 +93,8 @@ struct Conn {
     tx_cnt: u32,
     /// Bytes the guest has acknowledged (guest's fwd_cnt).
     ack_cnt: u32,
+    /// Bytes the host has consumed from the guest and forwarded to its socket (host's fwd_cnt).
+    rx_cnt: u32,
     /// Bytes queued toward the host (accepted from the guest).
     to_host: VecDeque<u8>,
     /// Bytes read from the host, waiting for guest rx buffers.
@@ -144,7 +146,7 @@ impl VirtioVsockCore {
             op,
             flags: 0,
             buf_alloc: BUF_ALLOC,
-            fwd_cnt: c.tx_cnt,
+            fwd_cnt: c.rx_cnt,
         }
     }
 
@@ -170,6 +172,11 @@ impl VirtioVsockCore {
         if hdr.type_ != TYPE_STREAM {
             return;
         }
+        // The guest reports its consumed rx bytes (fwd_cnt) in every packet it sends; use it to
+        // release host->guest credit.
+        if let Some(c) = self.conns.get_mut(&hdr.src_port) {
+            c.ack_cnt = hdr.fwd_cnt;
+        }
         match hdr.op {
             OP_REQUEST => {
                 // guest src_port -> dst_port. Connect to the host target.
@@ -181,6 +188,7 @@ impl VirtioVsockCore {
                     peer_buf_alloc: hdr.buf_alloc.max(4096),
                     tx_cnt: 0,
                     ack_cnt: 0,
+                    rx_cnt: 0,
                     to_host: VecDeque::new(),
                     to_guest: VecDeque::new(),
                     stream: None,
@@ -230,7 +238,7 @@ impl VirtioVsockCore {
                 }
             }
             OP_RW => {
-                if let Some(c) = self.conns.get_mut(&hdr.src_port) {
+                let cu = if let Some(c) = self.conns.get_mut(&hdr.src_port) {
                     c.to_host.extend(payload.iter().copied());
                     // try to flush to the stream
                     if let Some(s) = c.stream.as_mut() {
@@ -239,6 +247,19 @@ impl VirtioVsockCore {
                         let _ = s.write_all(b);
                         c.to_host.clear();
                     }
+                    c.rx_cnt = c.rx_cnt.wrapping_add(payload.len() as u32);
+                    let cu = (self.guest_cid, c.host_port, c.guest_port, c.rx_cnt);
+                    Some(cu)
+                } else { None };
+                if let Some((guest_cid, host_port, guest_port, rx_cnt)) = cu {
+                    // Release receive credit to the guest. MEASURED: without a CREDIT_UPDATE the guest
+                    // stops after the host's advertised 256 KiB `buf_alloc` and a 1 MiB vsock write
+                    // transfers only 262144 bytes.
+                    self.rx_pending.push_back((VsockHdr {
+                        src_cid: HOST_CID, dst_cid: guest_cid, src_port: host_port, dst_port: guest_port,
+                        len: 0, type_: TYPE_STREAM, op: OP_CREDIT_UPDATE, flags: 0,
+                        buf_alloc: BUF_ALLOC, fwd_cnt: rx_cnt,
+                    }, Vec::new()));
                 }
             }
             OP_CREDIT_UPDATE => {
@@ -324,7 +345,14 @@ impl VirtioVsockCore {
                 if c.to_guest.is_empty() {
                     continue;
                 }
-                let n = c.to_guest.len().min(16 * 1024);
+                // Never send more than the guest's advertised receive credit
+                // (buf_alloc - (tx_cnt - guest fwd_cnt)).
+                let in_flight = c.tx_cnt.wrapping_sub(c.ack_cnt);
+                let credit = c.peer_buf_alloc.saturating_sub(in_flight) as usize;
+                if credit == 0 {
+                    continue;
+                }
+                let n = c.to_guest.len().min(16 * 1024).min(credit);
                 let chunk: Vec<u8> = c.to_guest.drain(..n).collect();
                 c.tx_cnt = c.tx_cnt.wrapping_add(chunk.len() as u32);
                 let h = VsockHdr {

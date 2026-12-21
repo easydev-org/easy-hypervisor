@@ -35,8 +35,6 @@ pub enum DisplayKind {
 pub enum NicKind {
     None,
     Virtio,
-    E1000,
-    E1000E,
 }
 
 /// Where the second disk lives.
@@ -239,14 +237,6 @@ impl Q35Layout {
             .unwrap_or(SLOT_NET);
         let nic = match net_dev {
             NicDevice::None => NicKind::None,
-            NicDevice::E1000e => {
-                plan.place("e1000e", Placement::new(0, net_slot, 0), None, 0)?;
-                NicKind::E1000E
-            }
-            NicDevice::E1000 => {
-                plan.place_intx("e1000", Placement::new(0, net_slot, 0), crate::PCI_NET_GSI)?;
-                NicKind::E1000
-            }
             NicDevice::VirtioNet => {
                 plan.place_intx("virtio-net", Placement::new(0, net_slot, 0), crate::PCI_NET_GSI)?;
                 NicKind::Virtio
@@ -520,12 +510,4 @@ mod tests {
         assert!(l.plan.prt().iter().any(|(d, _, g)| *d == gpu.dev && *g == crate::PCI_GPU_GSI));
     }
 
-    #[test]
-    fn e1000e_nic_has_no_prt_row() {
-        let mut c = cfg(vec![disk("/d.raw")], None, StorageController::VirtioBlk);
-        c.network.as_mut().unwrap().device = NicDevice::E1000e;
-        let l = Q35Layout::resolve(&c, false, false).expect("layout");
-        assert!(l.plan.require("e1000e").is_ok());
-        assert!(!l.plan.prt().iter().any(|(_, _, g)| *g == crate::PCI_NET_GSI));
-    }
 }

@@ -11,7 +11,6 @@ use easy_hypervisor_vmm::ahci::Ahci;
 use easy_hypervisor_vmm::bus::BusDevice;
 use easy_hypervisor_vmm::cmos::Cmos;
 use easy_hypervisor_vmm::disk::{Disk, RawDisk};
-use easy_hypervisor_vmm::e1000::E1000;
 use easy_hypervisor_vmm::hpet::Hpet;
 use easy_hypervisor_vmm::i8042::I8042;
 use easy_hypervisor_vmm::pci::{PciDevice, PciDeviceInfo};
@@ -182,30 +181,6 @@ fn fuzz_virtio_iommu_request_queue() {
     assert_eq!(core.translate(0x2000, 0x1000), Some(0x1000));
     let _ = VirtioPci::new(VirtioIommuCore::new(), 21);
     let _ = st;
-}
-
-#[test]
-fn fuzz_e1000_mmio() {
-    let m = mem();
-    let mut rng = Rng(0xA5A5_5A5A_F0F0_0F0F);
-    for mut dev in [E1000::new(16), E1000::new_e1000e(16)] {
-        for _ in 0..20_000 {
-            // Register window is 128 KiB; stay within it most of the time.
-            let off = if rng.below(4) == 0 { rng.below(0x2_0000) } else { rng.below(0x200) * 4 };
-            let len = 1 + rng.below(8) as usize;
-            let mut buf = vec![0u8; len];
-            if rng.below(2) == 0 {
-                for b in buf.iter_mut() {
-                    *b = rng.next() as u8;
-                }
-                dev.mmio_write(0, off, &buf, &m);
-            } else {
-                dev.mmio_read(0, off, &mut buf);
-            }
-        }
-        assert_eq!(dev.vendor_id(), 0x8086);
-        assert_eq!(dev.class(), (0x02, 0x00, 0x00));
-    }
 }
 
 #[test]

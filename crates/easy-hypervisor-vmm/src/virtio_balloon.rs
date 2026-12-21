@@ -1,17 +1,19 @@
 //! virtio-balloon over virtio-mmio (device id 5), following qemu `hw/virtio/virtio-balloon.c`.
 //!
-//! THE MODEL: the guest runs a `virtio_balloon` driver with three virtqueues — inflate (0), deflate
-//! (1), stats (2). The host writes `num_pages` in config space: "give me N pages back". The guest's
+//! THE MODEL: the guest runs a `virtio_balloon` driver with the standard queues — inflate (0),
+//! deflate (1), stats (2), free-page-hint (3, not offered), reporting (4). The host writes `num_pages` in config space: "give me N pages back". The guest's
 //! driver then, for each page it frees, appends the page's PFN (a u32) to a chain on the INFLATE queue.
 //! The device, on that PFN, returns the *host physical page* to the kernel with `madvise(MADV_DONTNEED)`
 //! — the page's contents are discarded and the RSS drops; if the guest later touches it, it faults a
 //! fresh zero page. DEFLATE is the reverse: the guest hands PFNs back and the device re-faults them.
 //! `actual` in config space reports how many pages are currently ballooned.
 //!
-//! WHAT WE ADVERTISE: only the base feature set (no MUST_TELL_HOST, no STATS/FREE_PAGE_HINT/REPORTING).
-//! That is enough for the Linux driver to inflate/deflate on demand; the optional queues are not
-//! modelled and are not offered, so the driver never posts to them. This mirrors "the device surface a
-//! guest sees is a closed, declared model" — we offer exactly what we service.
+//! WHAT WE ADVERTISE (matching qemu/Firecracker): STATS_VQ (1), DEFLATE_ON_OOM (2), REPORTING (5).
+//! FREE_PAGE_HINT (3) is not offered (qemu gates it on a migration notifier). Page reporting is the
+//! modern free-page path: the guest posts device-writable descriptors whose address/length describe
+//! free blocks; we MADV_DONTNEED them without touching the guest. Inflate/deflate batch PFNs into
+//! sorted, compacted ranges (Firecracker's compaction) and issue ONE madvise per range instead of one
+//! per page; deflate uses MADV_WILLNEED (qemu's balloon_deflate_page) instead of faulting pages in.
 //!
 //! SAFETY of madvise: the guest gave us a PFN that it has already released; the VMM owns the whole RAM
 //! mmap, so `MADV_DONTNEED` on a page-aligned address inside that mapping is sound and simply drops the
@@ -31,6 +33,17 @@ const CFG_ACTUAL: u64 = 4;
 
 const PAGE_SIZE: u64 = 4096;
 const VIRTIO_BALLOON_PFN_SHIFT: u32 = 12;
+const F_STATS_VQ: u32 = 1;
+const F_DEFLATE_ON_OOM: u32 = 2;
+const F_REPORTING: u32 = 5;
+/// Linux's virtio_balloon_vq order: inflate, deflate, stats, free_page, reporting.
+const NUM_QUEUES: usize = 5;
+const Q_INFLATE: usize = 0;
+const Q_DEFLATE: usize = 1;
+const Q_STATS: usize = 2;
+const Q_REPORTING: usize = 4;
+/// Max PFNs buffered before compacting+discarding (Firecracker uses 2048; same idea).
+const MAX_COMPACT: usize = 2048;
 
 /// One virtqueue backed by the shared adapter.
 type Queue = virtio_ring::Ring;
@@ -38,8 +51,8 @@ type Queue = virtio_ring::Ring;
 pub struct VirtioBalloonMmio {
     /// Shared virtio-mmio transport state (feature negotation, queue select, status, IRQ status).
     tp: Transport,
-    /// inflate = queue 0, deflate = queue 1, stats = queue 2.
-    pub(crate) queues: [Queue; 3],
+    /// inflate(0) deflate(1) stats(2) free_page(3, unused) reporting(4).
+    pub(crate) queues: [Queue; NUM_QUEUES],
     /// Whether the driver negotiated VIRTIO_BALLOON_F_STATS_VQ (offered when stats are enabled).
     #[allow(dead_code)]
     stats_negotiated: bool,
@@ -63,7 +76,7 @@ impl VirtioBalloonMmio {
     pub fn new(gsi: u32, ram_host: usize, ram_len: u64) -> Self {
         VirtioBalloonMmio {
             tp: Transport::new(),
-            queues: [Queue::new(), Queue::new(), Queue::new()],
+            queues: std::array::from_fn(|_| Queue::new()),
             stats_negotiated: false,
             stats: std::collections::BTreeMap::new(),
             num_pages: 0,
@@ -82,7 +95,11 @@ impl VirtioBalloonMmio {
     pub fn request_inflate(&mut self, pages: u32) {
         self.num_pages = pages;
         self.tp.config_generation = self.tp.config_generation.wrapping_add(1);
-        self.tp.interrupt_status |= 1;
+        // VIRTIO_MMIO_INT_CONFIG (bit 1), NOT INT_VRING (bit 0): the Linux balloon driver's
+        // config_changed callback triggers on the config-change interrupt, reads num_pages and
+        // inflates. MEASURED: with only bit 0 the guest never reacted to the daemon's `balloon`
+        // request (actual stayed 0 forever).
+        self.tp.interrupt_status |= 2;
         self.irq_pending = true;
     }
 
@@ -96,16 +113,15 @@ impl VirtioBalloonMmio {
     }
 
     pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
-        let outcome = virtio_mmio::write(&mut self.tp, &mut self.queues, 3, offset, data);
+        let outcome = virtio_mmio::write(&mut self.tp, &mut self.queues, NUM_QUEUES, offset, data);
         match outcome {
             WriteOutcome::Notify(q) => {
                 // The written value is the queue index being notified.
-                if q == 0 {
-                    self.process_queue(mem, 0);
-                } else if q == 1 {
-                    self.process_queue(mem, 1);
-                } else if q == 2 {
-                    self.process_stats_queue(mem);
+                match q {
+                    Q_INFLATE | Q_DEFLATE => self.process_queue(mem, q),
+                    Q_STATS => self.process_stats_queue(mem),
+                    Q_REPORTING => self.process_reporting_queue(mem),
+                    _ => {}
                 }
                 true
             }
@@ -163,48 +179,122 @@ impl VirtioBalloonMmio {
     }
 
     /// Serve one balloon queue: each chain carries a list of u32 PFNs. Queue 0 = inflate (return the
-    /// host page, MADV_DONTNEED), queue 1 = deflate (re-fault the page). Used length is 0 (no data out).
+    /// host page, MADV_DONTNEED), queue 1 = deflate (re-fault the page, MADV_WILLNEED). PFNs from all
+    /// chains are collected, sorted and compacted into contiguous ranges (Firecracker's
+    /// `compact_page_frame_numbers`) so consecutive pages cost ONE madvise, not one per page.
     fn process_queue<M: GuestMem>(&mut self, mem: &M, q: usize) {
         if !self.queues[q].ready || self.queues[q].num == 0 {
             return;
         }
-        let inflate = q == 0;
+        let inflate = q == Q_INFLATE;
         let mut ring = std::mem::take(&mut self.queues[q]);
-        let ram_host = self.ram_host;
-        let ram_len = self.ram_len;
-        let mut delta: i64 = 0;
+        let mut pfns: Vec<u32> = Vec::new();
+        let mut any_used = false;
+        // Process descriptors in batches bounded by MAX_COMPACT, then compact + madvise.
         let drained = ring.drain(mem, |_head, chain| {
             for d in chain {
                 let n = (d.len / 4) as usize;
+                let mut buf = vec![0u8; n * 4];
+                if mem.read_bytes(d.addr, &mut buf).is_err() {
+                    continue;
+                }
                 for i in 0..n {
-                    let mut b = [0u8; 4];
-                    if mem.read_bytes(d.addr + (i as u64) * 4, &mut b).is_err() {
-                        continue;
-                    }
-                    let pfn = u32::from_le_bytes(b);
+                    let pfn = u32::from_le_bytes([buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]]);
                     let pa = (pfn as u64) << VIRTIO_BALLOON_PFN_SHIFT;
-                    if pa + PAGE_SIZE > ram_len {
-                        continue;
-                    } // out of RAM: ignore, never fault
-                    let addr = ram_host.wrapping_add(pa as usize);
-                    if inflate {
-                        if return_page_to_host(addr) {
-                            delta -= 1;
-                        } // page reclaimed
-                    } else if refault_page(mem, pa) {
-                        delta += 1; // page given back
+                    if pa + PAGE_SIZE > self.ram_len {
+                        continue; // out of RAM: ignore, never fault
+                    }
+                    pfns.push(pfn);
+                    if pfns.len() >= MAX_COMPACT {
+                        self.apply_pfns(&pfns, inflate);
+                        pfns.clear();
                     }
                 }
             }
+            any_used = true;
             Some(0)
         });
+        if !pfns.is_empty() {
+            self.apply_pfns(&pfns, inflate);
+        }
         self.queues[q] = ring;
-        if drained.any_used {
+        if any_used || drained.any_used {
             self.irq_pending = true;
+        }
+    }
+
+    /// Sort + compact PFNs into contiguous runs and discard/reclaim each run with one madvise.
+    fn apply_pfns(&mut self, pfns: &[u32], inflate: bool) {
+        if pfns.is_empty() {
+            return;
+        }
+        let mut sorted: Vec<u32> = pfns.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut delta: i64 = 0;
+        let mut i = 0;
+        while i < sorted.len() {
+            let start = sorted[i] as u64;
+            let mut run = 1u64;
+            while i + (run as usize) < sorted.len()
+                && sorted[i + run as usize] as u64 == start + run
+            {
+                run += 1;
+            }
+            let pa = start << VIRTIO_BALLOON_PFN_SHIFT;
+            let len = run * PAGE_SIZE;
+            if pa + len <= self.ram_len {
+                let addr = self.ram_host.wrapping_add(pa as usize);
+                // INFLATE = the guest returns pages to the host: `actual` (ballooned pages) grows.
+                // DEFLATE = the guest takes pages back: `actual` shrinks. MEASURED: the signs were
+                // inverted here, so `actual` stayed clamped at 0 forever and query-balloon reported
+                // 0 even while hundreds of pages had been discarded.
+                if inflate {
+                    if discard_host_range(addr, len as usize) {
+                        delta += run as i64;
+                    }
+                } else if hint_host_range(addr, len as usize) {
+                    delta -= run as i64;
+                }
+            }
+            i += run as usize;
         }
         if delta != 0 {
             self.actual = (self.actual as i64 + delta).max(0) as u32;
             self.tp.config_generation = self.tp.config_generation.wrapping_add(1);
+            self.irq_pending = true;
+        }
+    }
+
+    /// Serve the reporting queue (queue 4): qemu `virtio_balloon_handle_report`. Each chain carries
+    /// device-writable descriptors whose address/length ARE the guest free-page blocks; we discard
+    /// each block (MADV_DONTNEED) and ack the chain with 0 used bytes. The guest does not wait on a
+    /// notify for every page block; this is the fast free-page return path on Linux >= 5.7.
+    fn process_reporting_queue<M: GuestMem>(&mut self, mem: &M) {
+        if !self.queues[Q_REPORTING].ready || self.queues[Q_REPORTING].num == 0 {
+            return;
+        }
+        let mut ring = std::mem::take(&mut self.queues[Q_REPORTING]);
+        let ram_host = self.ram_host;
+        let ram_len = self.ram_len;
+        let drained = ring.drain(mem, |_head, chain| {
+            for d in chain {
+                // QEMU checks the host range against the RAM block and alignment; we do the same
+                // bounds check and require page alignment (the driver reports page-aligned blocks).
+                let len = d.len as u64;
+                if d.addr % PAGE_SIZE != 0 || len == 0 || len % PAGE_SIZE != 0 {
+                    continue;
+                }
+                if d.addr + len > ram_len {
+                    continue;
+                }
+                let addr = ram_host.wrapping_add(d.addr as usize);
+                let _ = discard_host_range(addr, len as usize);
+            }
+            Some(0)
+        });
+        self.queues[Q_REPORTING] = ring;
+        if drained.any_used {
             self.irq_pending = true;
         }
     }
@@ -216,8 +306,8 @@ impl DevInfo for VirtioBalloonMmio {
     }
     fn features_word(&self, sel: u32) -> u32 {
         match sel {
-            // Base balloon + STATS_VQ (bit 1, stats queue 2). No MUST_TELL_HOST/FREE_PAGE_HINT/REPORTING.
-            0 => 1 << 1,
+            // STATS_VQ(1) | DEFLATE_ON_OOM(2) | REPORTING(5), like qemu/Firecracker.
+            0 => (1 << F_STATS_VQ) | (1 << F_DEFLATE_ON_OOM) | (1 << F_REPORTING),
             1 => 1, // VIRTIO_F_VERSION_1 (modern device)
             _ => 0,
         }
@@ -231,30 +321,28 @@ impl DevInfo for VirtioBalloonMmio {
     }
 }
 
-/// Return a single host page to the kernel (drop its contents + backing). Returns false if the address
-/// is not page-aligned or madvise fails. Unsafe is localized: the caller guaranteed `addr` is a
-/// page-aligned address inside the live guest-RAM mmap.
-fn return_page_to_host(addr: usize) -> bool {
-    if addr % PAGE_SIZE as usize != 0 {
+/// Discard a host range (drop contents + backing). Returns false on failure. The caller bounds-checks
+/// the range against the guest-RAM mapping and ensures page alignment.
+fn discard_host_range(addr: usize, len: usize) -> bool {
+    if addr % PAGE_SIZE as usize != 0 || len == 0 || len % PAGE_SIZE as usize != 0 {
         return false;
     }
-    // SAFETY: `addr` points inside the VMM's own guest-RAM mapping (bounds-checked by the caller) and is
-    // page-aligned; MADV_DONTNEED only drops the backing page, it does not touch adjacent memory.
-    let rc = unsafe {
-        libc::madvise(
-            addr as *mut libc::c_void,
-            PAGE_SIZE as usize,
-            libc::MADV_DONTNEED,
-        )
-    };
+    // SAFETY: `addr..addr+len` is inside the VMM's own guest-RAM mapping (bounds-checked by the
+    // caller) and page-aligned; MADV_DONTNEED only drops the backing pages.
+    let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_DONTNEED) };
     rc == 0
 }
 
-/// Re-fault a page the guest gave back: write one zero byte so the mapping is populated again.
-fn refault_page<M: GuestMem>(mem: &M, pa: u64) -> bool {
-    mem.write_obj(0u8, pa).is_ok()
+/// Reclaim a deflated host range: qemu's balloon_deflate_page hints the host pages with
+/// MADV_WILLNEED (does not dirty/fault them). Returns false on failure.
+fn hint_host_range(addr: usize, len: usize) -> bool {
+    if addr % PAGE_SIZE as usize != 0 || len == 0 {
+        return false;
+    }
+    // SAFETY: as above; MADV_WILLNEED is an advisory readahead hint.
+    let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_WILLNEED) };
+    rc == 0
 }
-
 
 impl MmioVirtio for VirtioBalloonMmio {
     fn device_id(&self) -> u32 { 5 }
@@ -371,6 +459,23 @@ mod tests {
         d.read(virtio_mmio::CONFIG_SPACE + CFG_NUM_PAGES, &mut cfg);
         assert_eq!(u32::from_le_bytes(cfg), 128);
         assert_eq!(d.tp.config_generation, 1);
+    }
+
+    #[test]
+    fn inflate_grows_actual_and_deflate_shrinks_it() {
+        // 64 KiB of page-aligned RAM; inflate 4 pages then deflate 2.
+        let n = 64 * 1024usize;
+        // SAFETY: alloc_zeroed with a valid layout returns a fresh aligned allocation or null.
+        let buf = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(n, 4096).unwrap()) };
+        assert!(!buf.is_null());
+        let mut d = VirtioBalloonMmio::new(27, buf as usize, n as u64);
+        // 4 consecutive PFNs (0..4) and then 2 of them back.
+        d.apply_pfns(&[0, 1, 2, 3], true);
+        assert_eq!(d.actual_pages(), 4, "inflate grows actual");
+        d.apply_pfns(&[0, 1], false);
+        assert_eq!(d.actual_pages(), 2, "deflate shrinks actual");
+        // SAFETY: buf came from alloc_zeroed with the same layout.
+        unsafe { std::alloc::dealloc(buf, std::alloc::Layout::from_size_align(n, 4096).unwrap()) };
     }
 
     #[test]

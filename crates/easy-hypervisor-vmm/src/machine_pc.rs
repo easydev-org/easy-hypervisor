@@ -2,6 +2,18 @@
 
 #![allow(unused_imports)]
 use crate::*;
+
+/// Parse a `xx:xx:xx:xx:xx:xx` MAC string; None when empty or malformed.
+fn parse_mac_opt(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 { return None; }
+    let mut out = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        out[i] = u8::from_str_radix(p, 16).ok()?;
+    }
+    Some(out)
+}
+
 use easy_hypervisor_config::DisplayDevice;
 
 /// True when the config exposes a display device (None device = headless).
@@ -523,7 +535,7 @@ impl MicroVm {
                 {
                     if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
                         let sock = nc.socket.clone().unwrap_or_default();
-                        let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+                        let mac = parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
                         let pairs = nc.queue_pairs;
                         let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(&sock, mac, Some(memory_map.clone()), pairs);
                         let p = layout.plan.require("virtio-net")?;
@@ -549,53 +561,6 @@ impl MicroVm {
                 #[cfg(not(feature = "dev-virtio-net"))]
                 {
                     return Err(crate::device_support::missing("dev-virtio-net", "the NIC"));
-                }
-            }
-            crate::q35_plan::NicKind::E1000 => {
-                // EASY_HYPERVISOR_NIC=e1000 -> 82540EM (classic PCI, level INTx) which is exactly
-                // what qemu's -device e1000 exposes and the model Haiku's ipro1000 supports most
-                // maturely.
-                #[cfg(feature = "dev-e1000")]
-                {
-                    tracing::info!("NIC: e1000 (82540EM, PCI, level INTx)");
-                    let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
-                    if let Some(mac) = config.network.as_ref().and_then(|c| crate::e1000::parse_mac_opt(&c.mac)) {
-                        n.set_mac(mac);
-                    }
-                    if let Some(t) = &agent_forward {
-                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
-                    } else {
-                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
-                    }
-                    let p = layout.plan.require("e1000")?;
-                    br.add(p.bus, p.dev, p.func, Box::new(n));
-                }
-                #[cfg(not(feature = "dev-e1000"))]
-                {
-                    return Err(crate::device_support::missing("dev-e1000", "the e1000 NIC"));
-                }
-            }
-            crate::q35_plan::NicKind::E1000E => {
-                // EASY_HYPERVISOR_NIC=e1000e -> 82574L (PCIe+MSI-X), used for guests whose
-                // virtio-net driver rejects our device (Solaris 11.4's vtionet does not attach).
-                #[cfg(feature = "dev-e1000")]
-                {
-                    tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
-                    let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
-                    if let Some(mac) = config.network.as_ref().and_then(|c| crate::e1000::parse_mac_opt(&c.mac)) {
-                        n.set_mac(mac);
-                    }
-                    if let Some(t) = &agent_forward {
-                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
-                    } else {
-                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
-                    }
-                    let p = layout.plan.require("e1000e")?;
-                    br.add(p.bus, p.dev, p.func, Box::new(n));
-                }
-                #[cfg(not(feature = "dev-e1000"))]
-                {
-                    return Err(crate::device_support::missing("dev-e1000", "the e1000e NIC"));
                 }
             }
         }
@@ -1440,7 +1405,7 @@ impl MicroVm {
                 {
                     if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
                         let sock = nc.socket.clone().unwrap_or_default();
-                        let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+                        let mac = parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
                         let pairs = nc.queue_pairs;
                         let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(&sock, mac, Some(memory_map.clone()), pairs);
                         let p = layout.plan.require("virtio-net")?;
@@ -1465,48 +1430,6 @@ impl MicroVm {
                 #[cfg(not(feature = "dev-virtio-net"))]
                 {
                     return Err(crate::device_support::missing("dev-virtio-net", "the NIC"));
-                }
-            }
-            crate::q35_plan::NicKind::E1000 => {
-                #[cfg(feature = "dev-e1000")]
-                {
-                    tracing::info!("NIC: e1000 (82540EM, PCI, level INTx)");
-                    let mut n = crate::e1000::E1000::new(PCI_NET_GSI);
-                    if let Some(mac) = config.network.as_ref().and_then(|c| crate::e1000::parse_mac_opt(&c.mac)) {
-                        n.set_mac(mac);
-                    }
-                    if let Some(t) = &agent_forward {
-                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
-                    } else {
-                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
-                    }
-                    let p = layout.plan.require("e1000")?;
-                    br.add(p.bus, p.dev, p.func, Box::new(n));
-                }
-                #[cfg(not(feature = "dev-e1000"))]
-                {
-                    return Err(crate::device_support::missing("dev-e1000", "the e1000 NIC"));
-                }
-            }
-            crate::q35_plan::NicKind::E1000E => {
-                #[cfg(feature = "dev-e1000")]
-                {
-                    tracing::info!("NIC: e1000e (82574L, PCIe+MSI-X)");
-                    let mut n = crate::e1000::E1000::new_e1000e(PCI_NET_GSI);
-                    if let Some(mac) = config.network.as_ref().and_then(|c| crate::e1000::parse_mac_opt(&c.mac)) {
-                        n.set_mac(mac);
-                    }
-                    if let Some(t) = &agent_forward {
-                        n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
-                    } else {
-                        n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
-                    }
-                    let p = layout.plan.require("e1000e")?;
-                    br.add(p.bus, p.dev, p.func, Box::new(n));
-                }
-                #[cfg(not(feature = "dev-e1000"))]
-                {
-                    return Err(crate::device_support::missing("dev-e1000", "the e1000e NIC"));
                 }
             }
         }

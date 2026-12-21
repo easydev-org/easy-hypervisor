@@ -13,7 +13,7 @@
 //!
 //! What used to be `EASY_HYPERVISOR_*` variables is now config:
 //!   * display device (`stdvga` | `virtio-gpu`) and `vga_compat`  <- EASY_HYPERVISOR_VGA / GPU_CLASS_VGA
-//!   * NIC (`virtio-net` | `e1000` | `e1000e` | `none`)            <- EASY_HYPERVISOR_NIC / NO_NIC
+//!   * NIC (`virtio-net` | `none`)                                 <- EASY_HYPERVISOR_NIC / NO_NIC
 //!   * storage controller (`ahci` | `virtio-blk` | `virtio-blk-legacy` | `nvme`) <- DISK0_NVME / BLK_LEGACY
 //!   * `[acpi] layout` (`default` | `qemu-q35` | `hurd` | `sculpt`) <- SEABIOS_FSEG_RSDP / ACPI_V1_RSDP /
 //!                                                                   MADT_XAPIC / BIOS_RSDP_LOADER /
@@ -447,8 +447,6 @@ fn default_height() -> u32 {
 pub enum NicDevice {
     #[default]
     VirtioNet,
-    E1000,
-    E1000e,
     None,
 }
 
