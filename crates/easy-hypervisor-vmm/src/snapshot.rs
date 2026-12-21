@@ -432,6 +432,25 @@ fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
         }
         None => out.write_all(&[0u8]).map_err(|e| SnapshotError::Io(e.to_string()))?,
     }
+    // 2b) KVM clock (struct kvm_clock_data: clock/flags/realtime) + vCPU TSC frequency. Restoring
+    // these keeps guest time monotonic across a cross-process restore (QEMU uses KVM_GET_CLOCK /
+    // KVM_SET_CLOCK during migration); without them the guest's kvmclock jumps and `sleep` stalls.
+    let (mut clock_ok, mut clock_bytes): (bool, Vec<u8>) = (false, Vec::new());
+    if let Some(h) = host {
+        if let Ok(c) = h.vm.get_clock() {
+            // SAFETY: kvm_clock_data is a POD struct captured from KVM_GET_CLOCK.
+            let n = std::mem::size_of::<kvm_bindings::kvm_clock_data>();
+            clock_bytes = unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, n) }.to_vec();
+            clock_ok = true;
+        }
+    }
+    out.write_all(&[if clock_ok { 1u8 } else { 0u8 }]).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    if clock_ok {
+        out.write_all(&(clock_bytes.len() as u32).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        out.write_all(&clock_bytes).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    }
+    let tsc_khz = vcpu.get_tsc_khz().unwrap_or(0);
+    out.write_all(&tsc_khz.to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
     // 3) User-space device state (virtio transports/queues, chipset devices, PCI BAR/command).
     // First let external data-plane back-ends (vhost-user) quiesce their queues.
     if let Some(d) = host.and_then(|h| h.devices.as_ref()) {
@@ -514,6 +533,21 @@ fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
     } else {
         None
     };
+    // 2b) KVM clock + TSC frequency.
+    let mut has_clock = [0u8; 1];
+    f.read_exact(&mut has_clock).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    let clock_bytes: Option<Vec<u8>> = if has_clock[0] != 0 {
+        f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        let n = u32::from_le_bytes(u4) as usize;
+        let mut b = vec![0u8; n];
+        f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        Some(b)
+    } else {
+        None
+    };
+    let mut tkb = [0u8; 4];
+    f.read_exact(&mut tkb).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    let tsc_khz = u32::from_le_bytes(tkb);
     // 3) Device state bytes (restored after RAM is in place, below).
     let mut has_devs = [0u8; 1];
     f.read_exact(&mut has_devs).map_err(|e| SnapshotError::Io(e.to_string()))?;
@@ -553,6 +587,20 @@ fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
                 let p: kvm_bindings::kvm_pit_state2 = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
                 let _ = h.vm.set_pit2(&p);
             }
+        }
+        // Align the KVM clock before restoring vCPUs/devices so guest time continues from the
+        // snapshot instead of jumping to the new process's wall clock.
+        if let Some(b) = &clock_bytes {
+            if b.len() == std::mem::size_of::<kvm_bindings::kvm_clock_data>() {
+                // SAFETY: exact-size POD captured from KVM_GET_CLOCK.
+                let c: kvm_bindings::kvm_clock_data = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
+                if let Err(e) = h.vm.set_clock(&c) {
+                    tracing::warn!(err = %e, "snapshot: KVM_SET_CLOCK failed");
+                }
+            }
+        }
+        if tsc_khz > 0 {
+            let _ = vcpu.set_tsc_khz(tsc_khz);
         }
         if let (Some(b), Some(d)) = (&dev_bytes, &h.devices) {
             let _ = d.lock().unwrap_or_else(|e| e.into_inner()).restore_state(b);
