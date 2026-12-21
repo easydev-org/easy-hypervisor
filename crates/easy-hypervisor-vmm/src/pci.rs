@@ -956,13 +956,6 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
                     0x00
                 }
             } // capability list pointer
-            0x06 => {
-                if caps.is_some() {
-                    0x10
-                } else {
-                    0x00
-                }
-            } // status low: CAPABILITIES_LIST (bit4)
             0x3c => slot.dev_obj.gsi().map(|g| g as u8).unwrap_or(0x00), // interrupt line (INTx = GSI)
             0x3d => slot.dev_obj.interrupt_pin(), // interrupt pin (INTA..D)
             0x3e => 0x00,
@@ -1021,6 +1014,7 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
 
     /// Capability pointer (offset of first capability in config space). We place vendor caps after
     /// the 64-byte header. Devices that need caps implement `cap_pointer` via this default of 0x40.
+    #[allow(dead_code)]
     fn cap_pointer(&self, _slot: &Slot<M>) -> u8 {
         0x40
     }

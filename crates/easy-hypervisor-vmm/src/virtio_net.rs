@@ -30,6 +30,7 @@ use crate::virtio_dev::MmioVirtio;
 // virtio-mmio register offsets (same layout as virtio_blk).
 #[cfg(test)]
 const QUEUE_READY: u64 = 0x044;
+#[allow(dead_code)]
 const QUEUE_NOTIFY: u64 = 0x050;
 #[cfg(test)]
 const INTERRUPT_STATUS: u64 = 0x060;
@@ -44,6 +45,7 @@ const QUEUE_DRIVER_LOW: u64 = 0x090;
 #[cfg(test)]
 const QUEUE_DEVICE_LOW: u64 = 0x0a0;
 
+    #[cfg(test)]
 const MAGIC_VIRT: u32 = 0x7472_6976; // "virt"
 const DEVICE_ID_NET: u32 = 1;
 

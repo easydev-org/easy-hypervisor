@@ -22,12 +22,14 @@ pub struct VmContext {
     /// Whether KVM_CAP_TSC_DEADLINE_TIMER is usable (set once at VM creation).
     pub(crate) tsc_deadline_ok: AtomicBool,
     /// The guest's current LAPIC-timer vector (diagnostic; from LAPIC reg 0x320).
+    #[allow(dead_code)]
     pub(crate) bsp_timer_vec: AtomicU8,
     /// Set by the HTTP `key` handler when a keystroke is queued for the guest.
     pub ps2_inject_armed: AtomicBool,
     /// Last sampled guest RIP / CR3 / CS (diagnostic; `EHYP_RIP_SAMPLE`).
     pub(crate) sample_rip: AtomicU64,
     pub(crate) sample_cr3: AtomicU64,
+    #[allow(dead_code)]
     pub(crate) sample_cs: AtomicU64,
     /// AP vCPU thread ids (warm-reset broadcast + stall watchdog).
     pub(crate) ap_tids: Mutex<Vec<u64>>,
@@ -495,7 +497,7 @@ pub fn install_signal_handlers() {
     // the duration of the call only. The handler is async-signal-safe (atomic store + pthread_kill).
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = sigterm_handler as usize;
+        sa.sa_sigaction = sigterm_handler as *const () as usize;
         sa.sa_flags = 0;
         libc::sigemptyset(&mut sa.sa_mask);
         libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());

@@ -22,11 +22,14 @@ use crate::hv::GuestMem;
 const SECTOR: u64 = 512;
 
 // Registers.
+#[allow(dead_code)]
 const CAP: u64 = 0x00;
+#[allow(dead_code)]
 const VS: u64 = 0x08;
 const INTMS: u64 = 0x0c;
 const INTMC: u64 = 0x10;
 const CC: u64 = 0x14;
+#[allow(dead_code)]
 const CSTS: u64 = 0x1c;
 const AQA: u64 = 0x24;
 const ASQ: u64 = 0x28;

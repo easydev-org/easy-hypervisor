@@ -1136,7 +1136,8 @@ impl MicroVm {
                                     };
                                     rt.block_on(async move {
                                         use tokio::io::unix::AsyncFd;
-                                        let afd = match AsyncFd::new(file) { Ok(a) => a, Err(_) => return };
+                                        // SAFETY: `file` owns a live eventfd for the duration of this task; register takes ownership.
+                                        let afd = match unsafe { AsyncFd::register(file) } { Ok(a) => a, Err(_) => return };
                                         loop {
                                             let mut guard = match afd.readable().await { Ok(g) => g, Err(_) => return };
                                             guard.clear_ready();
@@ -1222,7 +1223,7 @@ impl MicroVm {
             // SAFETY: `sa` is a zeroed, fully-initialized sigaction for SIGUSR1; sigaction reads it for the call only.
             unsafe {
                 let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = sigusr1_noop as usize;
+                sa.sa_sigaction = sigusr1_noop as *const () as usize;
                 sa.sa_flags = 0; // no SA_RESTART: we WANT KVM_RUN to return EINTR
                 libc::sigemptyset(&mut sa.sa_mask);
                 libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
@@ -1283,7 +1284,8 @@ impl MicroVm {
                             handle.spawn(async move {
                                 use std::os::unix::io::AsRawFd;
                                 use tokio::io::unix::AsyncFd;
-                                let afd = match AsyncFd::new(file) {
+                                // SAFETY: `file` owns a live eventfd for the task lifetime.
+                                let afd = match unsafe { AsyncFd::register(file) } {
                                     Ok(a) => a,
                                     Err(_) => return,
                                 };
@@ -1319,11 +1321,12 @@ impl MicroVm {
                             use tokio::io::unix::AsyncFd;
                             // SAFETY: wake_efd is our eventfd (valid for the process lifetime).
                             let wfile = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(wake_efd) };
-                            let wafd = match AsyncFd::new(wfile) { Ok(a) => a, Err(_) => return };
+                            // SAFETY: `wfile` owns the live wake eventfd for the reactor lifetime.
+                            let wafd = match unsafe { AsyncFd::register(wfile) } { Ok(a) => a, Err(_) => return };
                             let bafd = blk_fd.and_then(|fd| {
                                 // SAFETY: blk_fd is the io_uring completion eventfd (process lifetime).
                                 let f = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
-                                AsyncFd::new(f).ok()
+                                unsafe { AsyncFd::register(f) }.ok()
                             });
                             // Event-driven reactor: no fixed-cadence fallback kick. The loop wakes on
                             // the shared wake eventfd or the io_uring completion eventfd and then kicks

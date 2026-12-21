@@ -196,6 +196,7 @@ pub struct Qcow2Disk {
     virtual_size: u64,
     cluster_bits: u32,
     cluster_size: u64,
+    #[allow(dead_code)]
     l1_size: u32,
     l1_table_offset: u64,
     refcount_table_offset: u64,

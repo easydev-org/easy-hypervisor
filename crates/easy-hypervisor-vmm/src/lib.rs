@@ -394,6 +394,7 @@ pub struct MicroVm {
     pub(crate) vm: std::sync::Arc<kvm_ioctls::VmFd>,
     pub(crate) memory: Arc<GuestMemoryMmap>,
     /// Per-VM guest memory map (GPA -> HVA + backing fds) for vhost-user back-ends.
+    #[allow(dead_code)]
     pub(crate) memory_map: Arc<crate::guest_mem::VmMemoryMap>,
     /// Backing store for the OVMF firmware region (slot 1), kept alive for the VM's lifetime.
     pub(crate) _fw_memory: Option<Arc<GuestMemoryMmap>>,
@@ -407,6 +408,7 @@ pub struct MicroVm {
     pub(crate) virtio_irq_base: u32,
     /// The ECAM (MMCONFIG) base address the machine advertises in MCFG, so the MMIO handler decodes
     /// the same window the guest was told about (microvm: 0xB0000000, pc: 0xE0000000).
+    #[allow(dead_code)]
     pub(crate) ecam_base: u64,
     /// The console log path, so the paced-PIT thread can wait until systemd is up before pulsing.
     pub(crate) serial_path_for_tick: Option<String>,
@@ -824,6 +826,7 @@ pub fn guest_memfd_dup() -> Option<std::os::unix::io::RawFd> {
     if d >= 0 { Some(d) } else { None }
 }
 
+#[allow(dead_code)]
 pub(crate) fn allocate_guest_memory(
     config: &MachineConfig,
     mem_size: u64,

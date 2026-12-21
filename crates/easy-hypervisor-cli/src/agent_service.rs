@@ -13,7 +13,7 @@
 //! this. No new crate deps (std + serde_json + the existing agent_reverse module).
 
 #[cfg(feature = "agent-protocol")]
-use easy_hypervisor_vmm::agent_reverse::{AgentListener, AgentSession};
+use easy_hypervisor_vmm::agent_reverse::AgentListener;
 #[cfg(feature = "agent-protocol")]
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ use std::sync::Arc;
 #[cfg(feature = "agent-protocol")]
 mod proto_impl {
     use super::*;
-pub struct AgentService {
+pub(crate) struct AgentService {
     /// Bound TCP address (None for a per-VM unix-socket ingress).
     pub listen_addr: Option<std::net::SocketAddr>,
     pub sock_path: String,
@@ -33,7 +33,7 @@ impl AgentService {
     /// Serve the leader-facing unix socket around an ALREADY-bound `AgentListener` (e.g. the one the
     /// in-process `serve` daemon owns). Used to expose the SAME data-plane `agent.sock` interface
     /// whether the VM runs in-process (`serve`) or in a child (`supervise`), so clients are identical.
-    pub fn serve_socket(listener: Arc<AgentListener>, sock_path: String) -> std::io::Result<()> {
+    pub(crate) fn serve_socket(listener: Arc<AgentListener>, sock_path: String) -> std::io::Result<()> {
         let listen_addr = listener.local_addr();
         // Unified ehyp IPC framing (EHYP-IPC/1); no legacy fallback.
         crate::ipc::serve(&sock_path, move |fr| {
@@ -48,7 +48,7 @@ impl AgentService {
 
     /// Bind the guest-facing TCP listener AND the leader-facing unix socket. Spawns the accept loop
     /// (already inside `AgentListener::bind`) and the unix-socket RPC loop. Returns the handles.
-    pub fn start(
+    pub(crate) fn start(
         listen: &str,
         token: String,
         sock_path: String,
@@ -139,7 +139,7 @@ fn handle_request(listener: &AgentListener, line: &str) -> String {
 
 }
 #[cfg(feature = "agent-protocol")]
-pub use proto_impl::AgentService;
+pub(crate) use proto_impl::AgentService;
 
 fn ok_wrap(output: &str, status: i32) -> String {
     format!("{{\"ok\":true,\"output\":{},\"status\":{}}}", json_str(output), status)
@@ -149,7 +149,7 @@ fn err(m: &str) -> String {
 }
 /// Public JSON-string escaper for the leader's error replies (kept separate from the private one used
 /// in responses here to avoid a second escaping implementation).
-pub fn json_str_pub(s: &str) -> String {
+pub(crate) fn json_str_pub(s: &str) -> String {
     json_str(s)
 }
 fn json_str(s: &str) -> String {
@@ -173,7 +173,7 @@ fn json_str(s: &str) -> String {
 
 /// Leader-side client: send one request to a VM child's unix socket with the unified IPC framing
 /// (`EHYP-IPC/1 <id> <op> <len>`) and return the reply payload (a JSON string, as before).
-pub fn request_via_socket(sock_path: &str, req: &serde_json::Value) -> Result<String, String> {
+pub(crate) fn request_via_socket(sock_path: &str, req: &serde_json::Value) -> Result<String, String> {
     let payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
     let timeout = req
         .get("timeout_sec")

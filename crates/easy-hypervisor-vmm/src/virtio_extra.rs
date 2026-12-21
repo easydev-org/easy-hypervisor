@@ -343,6 +343,7 @@ pub(crate) fn parse_hex(h: &str) -> Vec<u8> {
 /// Build the PCI device for `name` (one of `config.virtio.enabled_names()`), using `gsi` as its
 /// legacy INTx line. Returns a loud error when the device model is not compiled in or not yet
 /// implemented on this transport.
+#[allow(dead_code)]
 pub(crate) fn build_pci_extra(
     name: &str,
     gsi: u32,

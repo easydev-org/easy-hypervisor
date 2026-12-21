@@ -415,6 +415,7 @@ impl IommuState {
     }
 
     /// Number of bytes of payload written by PROBE (0 for other requests).
+    #[allow(dead_code)]
     fn probe_written(req: &[u8]) -> usize {
         if req.len() >= 8 && req[0] == REQ_PROBE {
             PROBE_SIZE as usize
@@ -630,6 +631,7 @@ pub struct VirtioIommuCore {
     /// Event queue buffers already posted (head, addr, len) so a fault can be delivered later.
     event_bufs: VecDeque<(u16, u64, u32)>,
     /// True when the driver negotiated VIRTIO_IOMMU_F_PROBE.
+    #[allow(dead_code)]
     probe_negotiated: bool,
 }
 

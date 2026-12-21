@@ -151,6 +151,7 @@ fn cstr(b: &[u8], o: usize) -> String {
     String::from_utf8_lossy(&b[o..end]).into_owned()
 }
 
+#[allow(dead_code)]
 struct Node {
     path: PathBuf,
     /// open file handles keyed by fh

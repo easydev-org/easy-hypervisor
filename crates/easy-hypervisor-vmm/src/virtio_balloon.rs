@@ -41,6 +41,7 @@ pub struct VirtioBalloonMmio {
     /// inflate = queue 0, deflate = queue 1, stats = queue 2.
     pub(crate) queues: [Queue; 3],
     /// Whether the driver negotiated VIRTIO_BALLOON_F_STATS_VQ (offered when stats are enabled).
+    #[allow(dead_code)]
     stats_negotiated: bool,
     /// Last stats reported by the guest: tag -> value.
     pub(crate) stats: std::collections::BTreeMap<u16, u64>,

@@ -84,6 +84,7 @@ const MAX_INTRS: u8 = 16;
 const CMD_RUN: u32 = 1 << 0;
 const CMD_HCRST: u32 = 1 << 1;
 /// Command Ring Control Register bits (xHCI 1.1 §5.4.5).
+    #[cfg(test)]
 const CRCR_RCS: u64 = 1 << 0; // Ring Cycle State
 const CRCR_CS: u64 = 1 << 1;  // Command Stop
 const CRCR_CA: u64 = 1 << 2;  // Command Abort
@@ -166,6 +167,7 @@ struct Endpoint {
     ep_id: u8,     // 1 = EP1 IN (DCI = ep_id*2+1)
     tr_dequeue: u64,
     dcs: bool,     // dequeue cycle state
+    #[allow(dead_code)]
     ep_type: u8,
     /// Set by Stop/Reset Endpoint; a Set TR Dequeue is only valid while stopped (qemu
     /// xhci_set_ep_dequeue requires EP_STOPPED). Cleared when the ring is re-armed.
@@ -270,6 +272,7 @@ pub struct Xhci {
     /// De-dupe the INTx (GSI20) assertion: true after we asserted it for the current EINT, cleared when
     /// EINT drops, so irq_actions doesn't re-assert every run-loop iteration.
     intx_armed: bool,
+    #[allow(dead_code)]
     last_enabled_slot: u8,
     kbd_assigned: bool,
     last_cmd_slot: u8,
@@ -1819,6 +1822,7 @@ impl Xhci {
         self.write_ep0_dequeue(slot, mem);
     }
 
+    #[allow(dead_code)]
     fn load_slot_context<M: GuestMem>(&mut self, slot: usize, mem: &M) {
         // DCBAAP points to an array of device context pointers (u64 each), one per slot.
         let dcbaa = self.dcbaap & 0xffff_ffff_ffff_fff0;
@@ -2071,6 +2075,7 @@ impl Xhci {
     /// IC layout: [0]=Input Control Context, [1]=Slot, [2..]=endpoint contexts indexed by DCI. HID
     /// interrupt-IN is usually DCI 3 (EP1 IN, ep_type=Interrupt IN=7). Scan for the first IN endpoint
     /// context (Interrupt=7 or Bulk=6) with a non-zero dequeue.
+    #[allow(dead_code)]
     fn load_slot_endpoints_from_ic<M: GuestMem>(&mut self, slot: usize, ic: u64, mem: &M) {
         if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             for dci in 1u64..8 {
@@ -2241,6 +2246,7 @@ impl Xhci {
         }
     }
 
+    #[allow(dead_code)]
     fn process_endpoint_ring<M: GuestMem>(&mut self, slot: usize, mem: &M) {
         if slot == 0 || slot >= self.slots.len() {
             return;
@@ -2250,6 +2256,7 @@ impl Xhci {
         self.process_ep_in(slot, mem);
     }
 
+    #[allow(dead_code)]
     fn apply_hid_events(&mut self) {
         let q = self.hid_queue.clone();
         let mut q = q.lock().unwrap_or_else(|e| e.into_inner());

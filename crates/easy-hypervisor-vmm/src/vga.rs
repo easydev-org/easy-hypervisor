@@ -81,7 +81,7 @@ pub const VGA_ROM_STAGE_ADDR: u64 = 0x0F00_0000;
 /// `userspace_addr` to be page aligned, but `Vec<u8>` only guarantees the element alignment (1 byte,
 /// in practice 16 from the allocator). This allocates LFB_SIZE bytes aligned to 4096 so the LFB can be
 /// mapped directly as guest RAM (zero pixel-write exits).
-struct AlignedLfb {
+pub struct AlignedLfb {
     ptr: *mut u8,
     len: usize,
 }

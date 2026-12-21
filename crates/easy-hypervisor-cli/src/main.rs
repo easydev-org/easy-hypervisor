@@ -622,7 +622,7 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
             break;
         }
         {
-            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            let g = state.lock().unwrap_or_else(|e| e.into_inner());
             if g.phase == "stopped" { drop(g); std::thread::sleep(std::time::Duration::from_millis(100)); continue; }
         }
         let mut cmd = std::process::Command::new(&exe);

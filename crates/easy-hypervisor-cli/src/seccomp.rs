@@ -62,7 +62,7 @@ fn denied_syscalls() -> Vec<libc::c_long> {
 /// Install the denylist seccomp filter on the calling thread. Call once at startup, before spawning
 /// worker threads, so all threads inherit it. Returns an error string on failure (caller logs it;
 /// a filter failure must NOT abort the VM).
-pub fn install_default_filter() -> Result<(), String> {
+pub(crate) fn install_default_filter() -> Result<(), String> {
     // Map: syscall_nr -> rules. Empty rule vec = match unconditionally (deny the syscall).
     let mut filter_map: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     for nr in denied_syscalls() {
@@ -91,6 +91,6 @@ pub fn install_default_filter() -> Result<(), String> {
 }
 
 /// True when seccomp filtering was requested via env or an explicit flag.
-pub fn requested(flag: bool) -> bool {
+pub(crate) fn requested(flag: bool) -> bool {
     flag || std::env::var_os("EASY_HYPERVISOR_SECCOMP").is_some()
 }

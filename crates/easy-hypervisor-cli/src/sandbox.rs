@@ -71,7 +71,7 @@ struct PathBeneathAttr {
 }
 
 /// Landlock ABI version supported by the running kernel (0 = unavailable).
-pub fn landlock_abi() -> u32 {
+pub(crate) fn landlock_abi() -> u32 {
     // SAFETY: landlock_create_ruleset(NULL, 0, VERSION) is the documented ABI query; returns the
     // ABI version or -1 with errno ENOSYS/EOPNOTSUPP.
     let r = unsafe {
@@ -143,7 +143,7 @@ fn add_path_rule(ruleset_fd: i32, path: &str, writable: bool) -> bool {
 }
 
 /// Apply the sandbox. Returns Ok when `strict` is off (no-op) or all layers installed.
-pub fn apply(config: &MachineConfig) -> Result<(), String> {
+pub(crate) fn apply(config: &MachineConfig) -> Result<(), String> {
     if !config.sandbox.strict {
         return Ok(());
     }

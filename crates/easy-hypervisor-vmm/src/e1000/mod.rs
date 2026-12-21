@@ -120,7 +120,9 @@ pub struct E1000 {
     msix_fn_mask: bool,
     msix_table: [crate::e1000::e1000_e::MsixEntry; crate::e1000::e1000_e::MSIX_VEC_NUM as usize],
     /// Per-queue MSI-X vector assigned by the driver (queue 0 = RX, 1 = TX; 0xffff = none).
+    #[allow(dead_code)]
     rx_vec: u16,
+    #[allow(dead_code)]
     tx_vec: u16,
     /// Pending MSI-X messages (address, data) to inject via KVM_SIGNAL_MSI; a Vec since RX and TX
     /// completions can fire in the same pass.

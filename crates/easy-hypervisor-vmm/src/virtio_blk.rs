@@ -191,6 +191,7 @@ impl VirtioBlkMmio {
         Ok(d)
     }
 
+    #[allow(dead_code)]
     fn qidx(&self) -> usize {
         (self.tp.queue_sel as usize).min(self.queues.len().saturating_sub(1))
     }
@@ -285,6 +286,7 @@ impl VirtioBlkMmio {
         false
     }
 
+    #[allow(dead_code)]
     fn device_features(&self) -> u32 {
         match self.tp.device_features_sel {
             // Word 0: the qemu virtio-blk modern set (SEG_MAX|GEOMETRY|BLK_SIZE|FLUSH|TOPOLOGY).
@@ -350,6 +352,7 @@ impl VirtioBlkMmio {
 
     /// Walk a descriptor chain from `head`, expanding indirect tables — delegated to the shared
     /// `virtio_ring` adapter (backend-neutral split-queue walker over `GuestMem`).
+    #[allow(dead_code)]
     fn collect_chain<M: GuestMem>(&mut self, mem: &M, head: u16) -> Vec<virtio_ring::Desc> {
         let qi = self.qidx();
         self.queues[qi].collect_chain(mem, head)
@@ -384,6 +387,7 @@ impl VirtioBlkMmio {
         }
     }
 
+    #[allow(dead_code)]
     fn process<M: GuestMem>(&mut self, mem: &M) {
         self.process_q(self.qidx(), mem);
     }

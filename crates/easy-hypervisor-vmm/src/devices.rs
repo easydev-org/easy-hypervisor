@@ -109,6 +109,7 @@ pub struct Devices {
     /// sync skip the full scan when the guest has not touched MSI-X configuration.
     pub(crate) direct_irq_gen_seen: Vec<(u8, u64)>,
     /// Keeps dup'd vhost-user call eventfds alive for the reactor / completion drain.
+    #[allow(dead_code)]
     pub(crate) vhost_call_fds: Vec<(u8, u8, std::os::unix::io::RawFd)>,
     /// Per-GSI KVM_IRQFD eventfds for PCI devices whose INTx is routed onto a GSI < 24 (in-kernel
     /// IOAPIC0). Keyed by GSI. MEASURED: KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on HLT,

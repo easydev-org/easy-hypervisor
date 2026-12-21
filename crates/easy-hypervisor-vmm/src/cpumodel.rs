@@ -338,6 +338,7 @@ pub(crate) fn build_cpu_model(
 
 struct ModelSpec {
     max_basic: u32,
+    #[allow(dead_code)]
     max_ext: u32,
     vendor: [u32; 3],
     leaf1_eax: u32,

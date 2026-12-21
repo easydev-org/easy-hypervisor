@@ -52,7 +52,7 @@ const MP_IRQPOL_DEFAULT: u16 = 0;
 const MPC_APIC_USABLE: u8 = 1;
 const BUS_TYPE_ISA: [u8; 6] = *b"ISA   ";
 const MP_INT: u8 = 0; // mp_irq_source_types
-const MP_ExtINT: u8 = 3;
+const MP_EXTINT: u8 = 3;
 const MP_NMI: u8 = 1;
 
 /// Where the configuration table is written (page-aligned, inside the BIOS scan window).
@@ -268,7 +268,7 @@ pub fn install(
     {
         let e = MpcLintsrc {
             type_: MP_LINTSRC,
-            irqtype: MP_ExtINT,
+            irqtype: MP_EXTINT,
             irqflag: MP_IRQPOL_DEFAULT,
             srcbusid: 0,
             srcbusirq: 0,
@@ -322,7 +322,7 @@ pub fn install(
         .map_err(|e| VmmError::Memory(e.to_string()))?;
 
     // ---- floating pointer structure ----
-    let mut fp = MpfIntel {
+    let fp = MpfIntel {
         signature: SMP_MAGIC_IDENT,
         physptr: MPC_TABLE_ADDR as u32,
         length: 1,

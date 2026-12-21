@@ -56,11 +56,13 @@ const CFG_EV_BITS: u8 = 0x11;
 const CFG_ABS_INFO: u8 = 0x12;
 
 // Linux input event types/codes (uapi/linux/input-event-codes.h).
+#[allow(dead_code)]
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
 const EV_ABS: u16 = 0x03;
 const EV_REP: u16 = 0x14;
+#[allow(dead_code)]
 const SYN_REPORT: u16 = 0;
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;

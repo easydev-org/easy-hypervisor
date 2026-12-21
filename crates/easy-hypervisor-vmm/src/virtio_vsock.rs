@@ -113,6 +113,7 @@ pub struct VirtioVsockCore {
     /// Outgoing event packets waiting for the event queue.
     evt_pending: VecDeque<Vec<u8>>,
     /// Next host-side ephemeral port (dst_port seen by the guest).
+    #[allow(dead_code)]
     next_host_port: u32,
     /// Optional shared host->guest byte queues keyed by guest port (unix backend reader threads).
     inbound: Arc<Mutex<VecDeque<(u32, Vec<u8>)>>>,

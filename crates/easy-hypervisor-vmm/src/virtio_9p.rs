@@ -163,6 +163,7 @@ impl Qid {
     }
 }
 
+#[allow(dead_code)]
 fn qid_of(p: &Path, md: &std::fs::Metadata) -> Qid {
     use std::os::unix::fs::MetadataExt;
     let mut typ = if md.is_dir() { QTDIR } else { QTFILE };
@@ -216,6 +217,7 @@ impl Virtio9pCore {
     }
 
     /// Resolve a relative path under the root, rejecting ".." / absolute / symlink escapes.
+    #[allow(dead_code)]
     fn resolve(&self, rel: &Path) -> Option<PathBuf> {
         let mut p = self.root.clone();
         for c in rel.components() {
@@ -246,6 +248,7 @@ impl Virtio9pCore {
         Some(p)
     }
 
+    #[allow(dead_code)]
     fn rel_of(&self, p: &Path) -> PathBuf {
         p.strip_prefix(&self.root).unwrap_or(p).to_path_buf()
     }

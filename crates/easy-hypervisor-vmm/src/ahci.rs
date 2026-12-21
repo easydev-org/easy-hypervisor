@@ -48,8 +48,11 @@ const PX_SACT: u64 = 0x34;
 const PX_CI: u64 = 0x38;
 
 // CAP bits.
+    #[cfg(test)]
 const CAP_S64A: u32 = 1 << 31;
+    #[cfg(test)]
 const CAP_SSS: u32 = 1 << 27;
+    #[cfg(test)]
 const CAP_SNCQ: u32 = 1 << 30;
 // GHC bits.
 const GHC_AE: u32 = 1 << 31;
@@ -1064,22 +1067,6 @@ impl PciDeviceInfo for Ahci {
         // level until PxIS is cleared heals a dropped edge: after the guest EOIs, the next edge lands
         // and the handler runs. The 500us throttle is the anti-storm guard (the earlier per-loop
         // re-assert without a cap flooded the LAPIC).
-        let now = std::time::Instant::now();
-        let mut due = false;
-        for port in self.ports.iter_mut() {
-            if (port.ie & port.is) != 0 {
-                let ready = match port.irq_last {
-                    None => true,
-                    Some(t) => now.duration_since(t) >= std::time::Duration::from_micros(500),
-                };
-                if ready {
-                    port.irq_last = Some(now);
-                    due = true;
-                }
-            } else {
-                port.irq_last = None;
-            }
-        }
         // MSI is edge-delivered directly (take_pending_msi), so INTx level state is only driven
         // when MSI is off.
         //
@@ -1113,10 +1100,6 @@ impl PciDeviceInfo for Ahci {
             }
             return (false, false);
         }
-        if due {
-            return (true, false);
-        }
-        (false, false)
     }
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
         let v: u32 = match offset {

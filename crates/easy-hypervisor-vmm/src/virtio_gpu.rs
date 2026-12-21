@@ -77,6 +77,7 @@ pub const MAX_SCANOUTS: usize = 4; // up to 4 virtual displays (scanout 0 is the
 pub const DEFAULT_W: u32 = 1920;
 pub const DEFAULT_H: u32 = 1080;
 
+    #[cfg(test)]
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 #[cfg(test)]
@@ -88,6 +89,7 @@ struct Desc {
     addr: u64,
     len: u32,
     flags: u16,
+    #[allow(dead_code)]
     next: u16,
 }
 
@@ -106,6 +108,7 @@ pub type Queue = virtio_ring::Ring;
 
 /// A guest 2D resource: dimension/format + the backing guest pages + the materialized pixels.
 struct Resource2D {
+    #[allow(dead_code)]
     format: u32,
     width: u32,
     height: u32,
@@ -113,6 +116,7 @@ struct Resource2D {
     backing: Vec<(u64, u32)>,
     /// Host-side contiguous copy of the resource's pixels (BGRA), filled by TRANSFER_TO_HOST_2D.
     pixels: Vec<u8>,
+    #[allow(dead_code)]
     stride: u32,
     /// Set once the guest has transferred content into this resource. SET_SCANOUT on a brand-new
     /// resource must NOT publish its (zeroed) pixels: Android's compositor maps a fresh scanout

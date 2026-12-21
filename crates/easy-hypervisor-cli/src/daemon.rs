@@ -29,22 +29,20 @@ use std::sync::{Arc, Mutex};
 
 use easy_hypervisor_config::{MachineConfig, MachineKind};
 #[cfg(feature = "agent-protocol")]
-use easy_hypervisor_vmm::agent_reverse::{AgentListener, AgentSession};
+use easy_hypervisor_vmm::agent_reverse::AgentListener;
 use easy_hypervisor_vmm::guest_agent::AgentClient;
 use easy_hypervisor_vmm::framebuffer::SharedFb;
 use easy_hypervisor_vmm::input::InputEvent;
 
 mod wire;
 #[cfg(feature = "agent-protocol")]
-use wire::agent_reverse_dispatch;
-use wire::{agent_cmd_standalone, base64, json_str, now_secs, parse_agent_request, respond};
+use wire::{agent_cmd_standalone, base64, json_str, now_secs, respond};
 mod fork;
 #[cfg(feature = "agent-protocol")]
-use fork::fork_agent_op;
 use fork::{dispatch_fork, dispatch_multi};
 
 /// Shared control handles for one running VM. Cheap to clone into the HTTP threads.
-pub struct VmControl {
+pub(crate) struct VmControl {
     pub input: Arc<Mutex<std::collections::VecDeque<InputEvent>>>,
     pub fb: Option<SharedFb>,
     pub agent_addr: Option<String>,
@@ -60,7 +58,7 @@ pub struct VmControl {
 }
 
 /// The daemon: VM control + its bound HTTP address.
-pub struct Daemon {
+pub(crate) struct Daemon {
     /// The startup `--config` VM, if any. The live VM is in `CURRENT` (which `launch`/`stop` mutate);
     /// this keeps the initial handle alive so its run thread / fd owners are not dropped early.
     #[allow(dead_code)]
@@ -81,7 +79,7 @@ static AGENT_LISTENER: Mutex<Option<Arc<AgentListener>>> = Mutex::new(None);
 /// Install the daemon-wide reverse agent listener (`serve --agent-listen`). Later `launch`ed VMs
 /// inherit it in `spawn_vm`. No-op in a build without `agent-protocol`.
 #[cfg(feature = "agent-protocol")]
-pub fn set_agent_listener(l: Option<Arc<AgentListener>>) {
+pub(crate) fn set_agent_listener(l: Option<Arc<AgentListener>>) {
     *AGENT_LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = l;
 }
 #[cfg(not(feature = "agent-protocol"))]
@@ -110,7 +108,7 @@ fn clear_current() {
 // child `run` process (same logic as `supervise`) and routes VM commands to it over the child's
 // unix sockets. This gives the HTTP control plane FAULT ISOLATION: a VM/device crash cannot take
 // down the daemon. The in-process path (no --fork) is completely untouched.
-pub struct ForkBackend {
+pub(crate) struct ForkBackend {
     /// The `agent.sock` exposed by the child (data-plane reverse-agent interface).
     pub agent_sock: String,
     /// The `supervise.sock` exposed by the child supervisor (state/restart/stop).
@@ -135,7 +133,7 @@ static MULTI: Mutex<Option<Arc<std::sync::Mutex<std::collections::HashMap<String
 /// Base dir for per-VM work dirs in multi mode (e.g. /tmp/easy-hypervisor-multi).
 static MULTI_BASE: Mutex<Option<String>> = Mutex::new(None);
 
-pub fn enable_multi(base_dir: Option<String>) {
+pub(crate) fn enable_multi(base_dir: Option<String>) {
     let map = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     *MULTI.lock().unwrap_or_else(|e| e.into_inner()) = Some(map);
     *MULTI_BASE.lock().unwrap_or_else(|e| e.into_inner()) = base_dir;
@@ -152,7 +150,7 @@ pub(crate) fn multi_base() -> String {
 }
 
 /// Install the fork backend (`serve --fork`). Once set, dispatch routes VM commands to the child.
-pub fn set_fork_backend(b: Option<Arc<ForkBackend>>) {
+pub(crate) fn set_fork_backend(b: Option<Arc<ForkBackend>>) {
     *FORK.lock().unwrap_or_else(|e| e.into_inner()) = b;
 }
 fn fork_backend() -> Option<Arc<ForkBackend>> {
@@ -162,7 +160,7 @@ fn fork_backend() -> Option<Arc<ForkBackend>> {
 impl Daemon {
     /// Start the control HTTP server on `listen`, driving `control`. Returns once the listener is bound;
     /// the accept loop runs on a background thread.
-    pub fn serve(listen: &str, control: Option<Arc<VmControl>>) -> std::io::Result<Daemon> {
+    pub(crate) fn serve(listen: &str, control: Option<Arc<VmControl>>) -> std::io::Result<Daemon> {
         let listener = TcpListener::bind(listen)?;
         let addr = listener.local_addr()?;
         if let Some(c) = &control {
@@ -204,7 +202,7 @@ impl Daemon {
 /// Build a VM from `config`, start its listeners (VNC/share/metrics) and its run thread, and return
 /// the control handles. Used by both `serve` (startup) and `launch` (per request). The run thread ends
 /// when the VM stops (request_stop) or the guest halts.
-pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
+pub(crate) fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
     let mut vm = match config.machine {
         MachineKind::Q35 | MachineKind::I440fx => {
             if config.kernel.is_some() {
@@ -904,6 +902,7 @@ fn vga_text(ctl: &Arc<VmControl>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wire::parse_agent_request;
     #[test]
     fn png_has_signature_and_chunks() {
         let px = vec![0u8; 4 * 4 * 4]; // 4x4 BGRA

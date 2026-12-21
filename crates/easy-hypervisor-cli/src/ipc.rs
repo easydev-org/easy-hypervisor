@@ -31,13 +31,13 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 /// Wire prefix and version. Bumping the version is a breaking change.
-pub const PROTO: &str = "EHYP-IPC/1";
+pub(crate) const PROTO: &str = "EHYP-IPC/1";
 /// Largest payload we will read in one frame (2 MiB: JSON control payloads are tiny).
-pub const MAX_PAYLOAD: usize = 2 << 20;
+pub(crate) const MAX_PAYLOAD: usize = 2 << 20;
 
 /// One decoded request or reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Frame {
+pub(crate) struct Frame {
     pub id: u64,
     pub op: String,
     pub payload: Vec<u8>,
@@ -45,19 +45,19 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn request(id: u64, op: &str, payload: Vec<u8>) -> Frame {
+    pub(crate) fn request(id: u64, op: &str, payload: Vec<u8>) -> Frame {
         Frame { id, op: op.to_string(), payload, ok: true }
     }
-    pub fn reply(id: u64, ok: bool, payload: Vec<u8>) -> Frame {
+    pub(crate) fn reply(id: u64, ok: bool, payload: Vec<u8>) -> Frame {
         Frame { id, op: "reply".to_string(), payload, ok }
     }
-    pub fn payload_str(&self) -> String {
+    pub(crate) fn payload_str(&self) -> String {
         String::from_utf8_lossy(&self.payload).into_owned()
     }
 }
 
 /// Encode one frame as header + payload bytes.
-pub fn encode(f: &Frame) -> Vec<u8> {
+pub(crate) fn encode(f: &Frame) -> Vec<u8> {
     // Error replies carry the "ERR" kind so the peer does not need a side channel for ok/err.
     let kind = if !f.ok && f.op == "reply" { "ERR" } else { f.op.as_str() };
     let header = format!("{} {} {} {}\n", PROTO, f.id, kind, f.payload.len());
@@ -69,7 +69,7 @@ pub fn encode(f: &Frame) -> Vec<u8> {
 
 /// Read one frame. `None` = clean EOF before any byte. Any line that does not start with the
 /// `EHYP-IPC/` prefix is a protocol error (no legacy bare-JSON fallback).
-pub fn read_frame<R: BufRead>(r: &mut R) -> io::Result<Option<Frame>> {
+pub(crate) fn read_frame<R: BufRead>(r: &mut R) -> io::Result<Option<Frame>> {
     let mut line = String::new();
     let n = r.read_line(&mut line)?;
     if n == 0 {
@@ -155,7 +155,7 @@ async fn read_frame_async<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> io::
 }
 
 /// Client side: open `sock`, send one request, read one reply (matching the same id).
-pub fn call(sock_path: &str, op: &str, payload: Vec<u8>, timeout: Option<Duration>) -> Result<Frame, String> {
+pub(crate) fn call(sock_path: &str, op: &str, payload: Vec<u8>, timeout: Option<Duration>) -> Result<Frame, String> {
     use std::os::unix::net::UnixStream;
     let mut s = UnixStream::connect(sock_path).map_err(|e| format!("connect {sock_path}: {e}"))?;
     if let Some(t) = timeout {
@@ -177,7 +177,7 @@ pub fn call(sock_path: &str, op: &str, payload: Vec<u8>, timeout: Option<Duratio
 /// client never blocks the accept loop — without one OS thread per connection. The handler itself is
 /// synchronous (agent exec / relay may block), so it runs on tokio's blocking pool via
 /// `spawn_blocking`. Every request and reply uses the `EHYP-IPC/1` frame.
-pub fn serve<F>(sock_path: &str, handler: F) -> io::Result<()>
+pub(crate) fn serve<F>(sock_path: &str, handler: F) -> io::Result<()>
 where
     F: FnMut(&Frame) -> (bool, Vec<u8>) + Send + 'static,
 {
