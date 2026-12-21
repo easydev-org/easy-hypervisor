@@ -403,3 +403,43 @@ fn fuzz_vhost_user_blk_fs_scsi_and_xhci() {
     let mut id = [0u8; 2];
     x.mmio_read(0, 0, &mut id);
 }
+
+
+/// Fuzz the in-process virtio-blk/fs/gpu MMIO surfaces and the VirtioPci-wrapped virtio-fs core.
+#[test]
+fn fuzz_virtio_blk_fs_gpu_mmio() {
+    use easy_hypervisor_vmm::virtio_core::VirtioPci;
+    use easy_hypervisor_vmm::virtio_blk::VirtioBlkMmio;
+    use easy_hypervisor_vmm::virtio_fs::VirtioFsCore;
+    use easy_hypervisor_vmm::virtio_gpu::VirtioGpuMmio;
+    let m = mem();
+    let mut rng = Rng(0x0BAD_F00D_1234_5678);
+    let path = std::env::temp_dir().join(format!("ehyp-fuzz-blkmmio-{}.raw", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&vec![0u8; 1 << 20]).unwrap();
+    }
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let mut blk = VirtioBlkMmio::new(Box::new(RawDisk::new(file).unwrap()), 24).unwrap();
+    let mut gpu = VirtioGpuMmio::new(25);
+    let fsdir = std::env::temp_dir().join(format!("ehyp-fuzz-fs-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&fsdir);
+    let mut fspci = VirtioPci::new(VirtioFsCore::new("hostfs".into(), fsdir.clone(), true, 1).unwrap(), 26);
+    for _ in 0..8_000 {
+        let off = rng.below(0x200);
+        let len = 1 + rng.below(8) as usize;
+        let mut buf = vec![0u8; len];
+        if rng.below(2) == 0 {
+            for b in buf.iter_mut() { *b = rng.next() as u8; }
+            blk.write(off, &buf, &m);
+            gpu.write(off, &buf, &m);
+            fspci.mmio_write(0, off, &buf, &m);
+        } else {
+            blk.read(off, &mut buf);
+            gpu.read(off, &mut buf);
+            fspci.mmio_read(0, off, &mut buf);
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&fsdir);
+}
