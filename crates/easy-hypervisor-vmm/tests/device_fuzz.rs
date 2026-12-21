@@ -299,3 +299,58 @@ fn fuzz_cmos_pit_hpet_i8042_uart_pio() {
         }
     }
 }
+
+/// Fuzz the vhost-user protocol decoder with arbitrary bytes and truncated/oversized frames; it
+/// must never panic and must reject malformed input. Also fuzz the generic front-end's MMIO
+/// surface through the PCI transport.
+#[test]
+fn fuzz_vhost_user_protocol_and_generic_front_end() {
+    use easy_hypervisor_vmm::vhost_user::*;
+    use easy_hypervisor_vmm::virtio_core::VirtioPci;
+    use easy_hypervisor_vmm::virtio_vhost_user::VhostUserGeneric;
+    use std::os::unix::net::UnixStream;
+    let mut rng = Rng(0xA5A5_5A5A_1234_9876);
+    // recv_msg on a stream of random bytes: must return Err (EOF/short) or a decoded message,
+    // never panic. Use a socketpair and feed random bytes then shut down the writer.
+    for _ in 0..200 {
+        let (a, b) = UnixStream::pair().unwrap();
+        let n = rng.below(64) as usize;
+        let mut data = vec![0u8; n];
+        for x in data.iter_mut() {
+            *x = rng.next() as u8;
+        }
+        let mut w = b.try_clone().unwrap();
+        let _ = w.write_all(&data);
+        drop(w);
+        drop(b);
+        let _ = recv_msg(&a);
+    }
+    // Decode a header with an absurd size field: must error, not allocate.
+    let (a, b) = UnixStream::pair().unwrap();
+    let mut w = b.try_clone().unwrap();
+    let _ = w.write_all(&[0xff, 0xff, 0xff, 0xff, 0x01, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+    drop(w);
+    drop(b);
+    assert!(recv_msg(&a).is_err(), "oversized payload rejected");
+    // Generic front-end MMIO fuzz through VirtioPci (no backend: all notifications are no-ops).
+    let m = mem();
+    let mut d = VirtioPci::new(
+        VhostUserGeneric::new("/nonexistent.sock", 25, 3, 8, vec![0; 8], 0, None),
+        21,
+    );
+    for _ in 0..20_000 {
+        let bar = rng.below(2) as u8;
+        let off = rng.below(0x4000);
+        let len = 1 + rng.below(8) as usize;
+        let mut buf = vec![0u8; len];
+        if rng.below(2) == 0 {
+            for x in buf.iter_mut() {
+                *x = rng.next() as u8;
+            }
+            d.mmio_write(bar, off, &buf, &m);
+        } else {
+            d.mmio_read(bar, off, &mut buf);
+        }
+    }
+    assert_eq!(d.device_id(), 0x1040 + 25);
+}
