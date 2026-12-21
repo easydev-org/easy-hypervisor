@@ -8,6 +8,11 @@
 > `a6f7707`，含 warning 清理 140、快照 KVM clock/TSC_DEADLINE MSR、kvm-boot 热重启回归）；`ci` 对
 > `a6f7707` 通过。单元测试 359 lib + 10 fuzz 全过。`kvm-boot` 通过（strict sandbox PASS、HOT
 > RESTART PASS tick 3->4、soak PASS）。
+>
+> **microvm 恢复后定时器调查（已知限制）**：恢复后 vCPU 状态正确（`tsc`/`IA32_TSC_DEADLINE`/`mp=0`/
+> `tsc_khz` 均正常，deadline 在未来），但 microvm 里依赖 `sleep` 的 guest 不恢复（忙循环 tick 正常；
+> q35 整机热重启正常）。推测 KVM 在 microvm 的 irqchip/PIT 配置下未把恢复的 TSC-deadline 装入
+> hrtimer，或 guest 的 kvmclock 时间跳变导致 `sleep` 挂起。CI 热重启回归用忙循环 tick 覆盖。
 > 另：带 `[sandbox] strict = true`（serve 进程内路径真实启用 Landlock+seccomp）的全量 smoke
 > `50754648099` 也 **23/23 成功**（artifact 来自 `dfa65f4`）；`kvm-boot` 常规步骤已加入
 > microvm `[sandbox] strict` 启动测试（`ab3c551` 通过：普通与 strict 各 SMOKE PASS）。
