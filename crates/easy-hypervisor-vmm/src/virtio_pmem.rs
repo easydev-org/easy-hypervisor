@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use crate::hv::GuestMem;
 use crate::virtio_core::VirtioDevice;
 use crate::virtio_ring::Ring;
-use vm_memory::GuestMemoryMmap;
 
 const REQ_FLUSH: u32 = 0;
 

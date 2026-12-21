@@ -1108,7 +1108,7 @@ impl MicroVm {
                                     };
                                     rt.block_on(async move {
                                         use tokio::io::unix::AsyncFd;
-                                        let mut afd = match AsyncFd::new(file) { Ok(a) => a, Err(_) => return };
+                                        let afd = match AsyncFd::new(file) { Ok(a) => a, Err(_) => return };
                                         loop {
                                             let mut guard = match afd.readable().await { Ok(g) => g, Err(_) => return };
                                             guard.clear_ready();
@@ -1255,7 +1255,7 @@ impl MicroVm {
                             handle.spawn(async move {
                                 use std::os::unix::io::AsRawFd;
                                 use tokio::io::unix::AsyncFd;
-                                let mut afd = match AsyncFd::new(file) {
+                                let afd = match AsyncFd::new(file) {
                                     Ok(a) => a,
                                     Err(_) => return,
                                 };
@@ -1354,16 +1354,16 @@ impl MicroVm {
         self.ctl.bsp_entered_guest.store(true, std::sync::atomic::Ordering::SeqCst);
         // EXIT PROFILE is a debug-only per-second exit-reason histogram (RUST_LOG=debug).
         let profile = tracing::enabled!(tracing::Level::DEBUG);
-        let mut cnt = [0u64; 8];
-        let mut last_report = std::time::Instant::now();
-        let mut mpstate = String::new();
+        let cnt = [0u64; 8];
+        let last_report = std::time::Instant::now();
+        let mpstate = String::new();
         // The BSP drives its vCPU through the SAME generic loop as the AP (vp::run_vp_with): the loop
         // only knows hv::Vcpu and the neutral hv::Exit. before_run = pause/snapshot/IRQ-drive/idle-timer
         // publish; on_exit = metrics+profile; dispatch = neutral device service + bottom IRQ drive.
         let profile = tracing::enabled!(tracing::Level::DEBUG);
         let mut cnt = [0u64; 8];
         let mut last_report = std::time::Instant::now();
-        let mut mpstate = String::new();
+        let mpstate = String::new();
         let bsp_yield = self.vp_yield.clone();
         #[cfg(feature = "dev-pflash")]
         let fw_vars_path = self.fw_vars_path.clone();

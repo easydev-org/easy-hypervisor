@@ -19,7 +19,6 @@ use std::sync::{Arc, Mutex};
 use crate::hv::GuestMem;
 use crate::virtio_core::VirtioDevice;
 use crate::virtio_ring::Ring;
-use vm_memory::GuestMemoryMmap;
 
 const VIRTIO_CONSOLE_F_SIZE: u32 = 0;
 const VIRTIO_CONSOLE_F_MULTIPORT: u32 = 1;
@@ -107,9 +106,9 @@ pub fn unix_serial_backend(path: &str) -> std::io::Result<SerialBackend> {
         .spawn(move || {
             use std::io::Read;
             for conn in listener.incoming() {
-                let Ok(mut s) = conn else { break };
+                let Ok(s) = conn else { break };
                 let rx = {
-                    let mut g = p.lock().unwrap_or_else(|e| e.into_inner());
+                    let g = p.lock().unwrap_or_else(|e| e.into_inner());
                     g.rx.clone()
                 };
                 let r = s.try_clone();

@@ -315,7 +315,7 @@ where
 ///
 /// `on_exit(&mut V, &OwnedExit)` runs before dispatch and may read the vCPU (e.g. debug regs).
 /// `dispatch(&mut V, OwnedExit) -> (Dispatch, Option<ServicedRead>)` services the exit.
-pub fn run_vp_owned<V, F, D>(vcpu: &mut V, mut on_exit: F, mut dispatch: D) -> VpExit
+pub fn run_vp_owned<V, F, D>(vcpu: &mut V, on_exit: F, dispatch: D) -> VpExit
 where
     V: Vcpu,
     F: FnMut(&mut V, &crate::hv::OwnedExit),
@@ -329,9 +329,9 @@ where
 /// `before_run` returns [`Dispatch::Stop`] to end the loop (shutdown/pause requested).
 pub fn run_vp_owned_with<V, B, F, D>(
     vcpu: &mut V,
-    mut before_run: B,
-    mut on_exit: F,
-    mut dispatch: D,
+    before_run: B,
+    on_exit: F,
+    dispatch: D,
 ) -> VpExit
 where
     V: Vcpu,

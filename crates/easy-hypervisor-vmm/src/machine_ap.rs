@@ -55,7 +55,7 @@ impl MicroVm {
                 .unwrap_or_default();
             for ap in 1..self.vcpus {
                 let ap_msr_indices = ap_msr_indices.clone();
-                let mut ap_vcpu = match self.vm.create_vcpu(ap as u64) {
+                let ap_vcpu = match self.vm.create_vcpu(ap as u64) {
                     Ok(v) => v,
                     Err(e) => {
                         tracing::warn!(ap, err = %e, "create AP vcpu failed");

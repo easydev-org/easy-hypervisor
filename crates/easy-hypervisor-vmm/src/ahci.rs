@@ -15,7 +15,6 @@
 //! PxCLB/PxFB/PxCLBU/PxFBU); command issue is a guest write of the command slot bit to PxCI, which we
 //! execute synchronously against the disk and complete with a D2H register FIS + interrupt.
 
-use vm_memory::{Bytes, GuestAddress};
 
 use crate::disk::Disk;
 use crate::hv::GuestMem;
@@ -664,7 +663,7 @@ impl Ahci {
                 } else if fmt == 0x02 {
                     // full TOC: header [len u16][first session][last session], 11-byte descriptors
                     let mut body: Vec<u8> = Vec::new();
-                    let mut add = |body: &mut Vec<u8>, nr: u8, adr: [u8; 4]| {
+                    let add = |body: &mut Vec<u8>, nr: u8, adr: [u8; 4]| {
                         body.push(1); // session
                         body.push(DESC_ADR_CTRL); // ADR=1, control=4 (data)
                         body.push(0); // TNO

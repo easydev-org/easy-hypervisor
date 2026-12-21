@@ -12,7 +12,6 @@
 use crate::hv::GuestMem;
 use crate::virtio_core::VirtioDevice;
 use crate::virtio_ring::Ring;
-use vm_memory::GuestMemoryMmap;
 
 /// virtio-rng device core.
 pub struct VirtioRngCore {

@@ -194,7 +194,7 @@ pub mod virtio_iommu;
 use std::io::Write;
 use std::sync::Arc;
 
-use kvm_ioctls::{Kvm, VcpuExit};
+use kvm_ioctls::Kvm;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 use easy_hypervisor_config::{MachineConfig, MachineKind};

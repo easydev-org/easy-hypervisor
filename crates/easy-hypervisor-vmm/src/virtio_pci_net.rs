@@ -13,8 +13,7 @@
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_pci_common::{
-    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap, COMMON_OFF, DEVICE_CFG_OFF, ISR_OFF,
-    NOTIFY_OFF,
+    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap,
 };
 use crate::virtio_net::{Queue, VirtioNetMmio, QUEUE_MAX};
 use crate::hv::GuestMem;

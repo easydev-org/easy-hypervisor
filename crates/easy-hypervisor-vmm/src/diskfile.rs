@@ -64,9 +64,9 @@ pub(crate) fn open_disk_file(
 /// loud failure instead of silently densifying the image.
 pub(crate) fn sparse_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
-    let mut s = std::fs::File::open(src)?;
+    let s = std::fs::File::open(src)?;
     let size = s.metadata()?.len();
-    let mut d = std::fs::OpenOptions::new()
+    let d = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)

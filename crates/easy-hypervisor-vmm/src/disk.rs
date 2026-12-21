@@ -212,7 +212,7 @@ pub struct Qcow2Disk {
 }
 
 impl Qcow2Disk {
-    pub fn open(mut file: File) -> std::io::Result<Self> {
+    pub fn open(file: File) -> std::io::Result<Self> {
         let mut hdr = [0u8; 112];
         file.read_exact_at(&mut hdr, 0)?;
         let be = |o: u64, n: usize| -> u64 {

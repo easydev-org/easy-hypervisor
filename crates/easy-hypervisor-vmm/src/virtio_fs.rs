@@ -15,12 +15,11 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::hv::GuestMem;
 use crate::virtio_core::VirtioDevice;
 use crate::virtio_ring::Ring;
-use vm_memory::GuestMemoryMmap;
 
 const F_VERSION: u32 = 0x0000_0002; // FUSE_ASYNC_READ
 const F_LOOKUP: u32 = 1;

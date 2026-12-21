@@ -6,14 +6,12 @@
 //! CAP_ISR_CFG / CAP_DEVICE_CFG windows, with four PCI vendor capabilities in config space starting at
 //! 0x40. virtio-gpu has TWO virtqueues (controlq 0 + cursorq 1), so num_queues = 2.
 
-use vm_memory::GuestAddress;
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_pci_common::{
-    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap, COMMON_OFF, DEVICE_CFG_OFF, ISR_OFF,
-    NOTIFY_OFF,
+    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap,
 };
-use crate::virtio_gpu::{GpuCore, Queue, QUEUE_MAX};
+use crate::virtio_gpu::{GpuCore, QUEUE_MAX};
 use crate::hv::GuestMem;
 
 // BAR0 layout (same silicon as the blk transport).

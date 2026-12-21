@@ -15,7 +15,6 @@
 use crate::hv::GuestMem;
 use crate::virtio_core::VirtioDevice;
 use crate::virtio_ring::Ring;
-use vm_memory::GuestMemoryMmap;
 
 const REQ_PLUG: u16 = 0;
 const REQ_UNPLUG: u16 = 1;

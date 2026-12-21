@@ -4,7 +4,6 @@
 //! the exact TSC rate without an in-kernel PIT to calibrate against.
 
 use easy_hypervisor_config::CpuModel;
-use kvm_bindings::kvm_cpuid_entry2;
 
 pub(crate) fn add_tsc_timing_leaf(entries: &mut Vec<kvm_bindings::kvm_cpuid_entry2>, tsc_khz: u32) {
     let mut found = false;

@@ -12,15 +12,13 @@
 //! caps, programs the common-cfg queue registers, and drives the queue - so this is a real PCI virtio
 //! device, not a stub.
 
-use std::fs::File;
 use std::os::unix::fs::FileExt;
 
-use vm_memory::{Bytes, GuestAddress};
+use vm_memory::Bytes;
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_pci_common::{
-    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap, COMMON_OFF, DEVICE_CFG_OFF, ISR_OFF,
-    NOTIFY_OFF,
+    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap,
 };
 use crate::virtio_ring;
 use crate::hv::GuestMem;
@@ -829,7 +827,7 @@ impl VirtioPciBlkLegacy {
                 let _ = self.disk.sync();
             }
             VIRTIO_BLK_T_DISCARD => {
-                use std::os::unix::io::AsRawFd;
+                
                 for d in data_descs {
                     let n = (d.len / 16) as usize;
                     for i in 0..n {

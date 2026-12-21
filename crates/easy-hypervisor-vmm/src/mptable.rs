@@ -300,7 +300,7 @@ pub fn install(
         + virtio_int_count
         + 2 /* LINT */;
     let total_len = size_of::<MpcTable>() + body.len();
-    let mut header = MpcTable {
+    let header = MpcTable {
         signature: MPC_SIGNATURE,
         length: total_len as u16,
         spec: MPC_SPEC,

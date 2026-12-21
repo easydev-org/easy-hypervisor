@@ -129,7 +129,7 @@ pub fn service(v: &VcpuFd, mem: &std::sync::Arc<crate::GuestMem>) {
         if cr3 == 0 {
             return None;
         }
-        let mut rdphys = |pa: u64| -> Option<u64> {
+        let rdphys = |pa: u64| -> Option<u64> {
             let mut b = [0u8; 8];
             if gm_read(mem, pa & !7u64, &mut b) { Some(u64::from_le_bytes(b)) } else { None }
         };

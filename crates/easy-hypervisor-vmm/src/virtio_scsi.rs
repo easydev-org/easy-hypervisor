@@ -14,13 +14,11 @@
 //!
 //! FEATURES: VERSION_1 + MQ when queues > 1 (VIRTIO_SCSI_F_MQ = bit 0x8000, word 1 bit 15).
 
-use std::collections::HashMap;
 
 use crate::disk::Disk;
 use crate::hv::GuestMem;
 use crate::virtio_core::VirtioDevice;
 use crate::virtio_ring::Ring;
-use vm_memory::GuestMemoryMmap;
 
 pub const REQ_LEN: usize = 51; // lun[8] + tag[8] + attr + prio + crn + cdb[32]
 pub const RESP_LEN: usize = 108; // sense_len u32 + resid u32 + status_qual u16 + status u8 + response u8 + sense[96]

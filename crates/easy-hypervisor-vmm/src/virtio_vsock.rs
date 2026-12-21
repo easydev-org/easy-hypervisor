@@ -17,7 +17,6 @@ use crate::hv::GuestMem;
 use crate::net_forward::ForwardTarget;
 use crate::virtio_core::VirtioDevice;
 use crate::virtio_ring::Ring;
-use vm_memory::GuestMemoryMmap;
 
 pub const HDR_LEN: usize = 44;
 

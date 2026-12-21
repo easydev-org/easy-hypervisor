@@ -13,7 +13,7 @@
 //! Memory backend requirement: `SET_MEM_TABLE` passes the guest RAM regions' host addresses and
 //! memfd fds, so the machine must use `[memory] backend = "memfd"` (validated in config).
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 

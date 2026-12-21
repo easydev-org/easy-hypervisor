@@ -4,7 +4,7 @@
 //! function into a [`DevicePlan`] (collisions are a construction error) and the ACPI `_PRT` is
 //! derived from the same plan — never written by hand again.
 
-use easy_hypervisor_config::{CpuModel, DisplayDevice, MachineConfig, NicDevice, StorageController};
+use easy_hypervisor_config::{DisplayDevice, MachineConfig, NicDevice, StorageController};
 
 use crate::device_plan::{DevicePlan, Placement};
 use crate::VmmError;
@@ -265,7 +265,7 @@ impl Q35Layout {
         let mut virtio_extra: Vec<(&'static str, Placement, u32)> = Vec::new();
         {
             let mut next_auto = SLOT_VIRTIO_EXTRA_START;
-            let mut next_gsi = PCI_VIRTIO_GSI_BASE;
+            let next_gsi = PCI_VIRTIO_GSI_BASE;
             for (i, name) in config.virtio.enabled_names().into_iter().enumerate() {
                 let slot = match config.virtio.slot_of(name) {
                     Some(s) => s,

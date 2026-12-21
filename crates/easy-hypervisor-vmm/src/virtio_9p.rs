@@ -20,7 +20,6 @@ use std::path::{Component, Path, PathBuf};
 use crate::hv::GuestMem;
 use crate::virtio_core::VirtioDevice;
 use crate::virtio_ring::Ring;
-use vm_memory::GuestMemoryMmap;
 
 const F_MOUNT_TAG: u32 = 0;
 
