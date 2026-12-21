@@ -771,6 +771,11 @@ pub fn guest_ram_region() -> Option<(u64, u64)> {
     GUEST_RAM_REGION.get().copied()
 }
 
+/// Register a memfd as the guest-RAM backing for vhost-user SET_MEM_TABLE (tests / custom setups).
+pub fn set_guest_memfd(fd: std::os::unix::io::RawFd) {
+    let _ = GUEST_MEMFD.set(fd);
+}
+
 /// A dup of the guest-RAM memfd (for vhost-user SET_MEM_TABLE), or None for non-memfd backends.
 pub fn guest_memfd_dup() -> Option<std::os::unix::io::RawFd> {
     let &fd = GUEST_MEMFD.get()?;

@@ -244,7 +244,10 @@ pub struct VringAddr {
 /// Front-end client speaking vhost-user to a back-end.
 pub struct VhostUserClient {
     stream: UnixStream,
+    /// Raw feature set reported by the back-end (GET_FEATURES).
     pub features: u64,
+    /// Feature set actually negotiated with the back-end (GET_FEATURES & guest-offered).
+    pub negotiated_features: u64,
     pub protocol_features: u64,
     pub queue_num: u32,
 }
@@ -252,11 +255,11 @@ pub struct VhostUserClient {
 impl VhostUserClient {
     pub fn connect(path: &str) -> std::io::Result<Self> {
         let stream = UnixStream::connect(path)?;
-        Ok(VhostUserClient { stream, features: 0, protocol_features: 0, queue_num: 0 })
+        Ok(VhostUserClient { stream, features: 0, negotiated_features: 0, protocol_features: 0, queue_num: 0 })
     }
 
     pub fn from_stream(stream: UnixStream) -> Self {
-        VhostUserClient { stream, features: 0, protocol_features: 0, queue_num: 0 }
+        VhostUserClient { stream, features: 0, negotiated_features: 0, protocol_features: 0, queue_num: 0 }
     }
 
     fn get_reply(&self) -> std::io::Result<VhostUserMsg> {
@@ -269,11 +272,23 @@ impl VhostUserClient {
         self.get_reply()
     }
 
-    /// Full handshake: features, protocol features, owner, queue count.
+    /// Full handshake: features, protocol features, owner, queue count. `SET_FEATURES` carries the
+    /// INTERSECTION of the back-end's advertised features and what the front-end offers the guest
+    /// (sending the back-end's raw set would ack features the guest never sees, and violates the
+    /// protocol's negotiated-features semantics).
     pub fn negotiate(&mut self) -> std::io::Result<()> {
+        self.negotiate_with(u64::MAX)
+    }
+
+    /// [`negotiate`] restricted to the features the front-end offers (`offered`).
+    pub fn negotiate_with(&mut self, offered: u64) -> std::io::Result<()> {
         let r = self.request(GET_FEATURES, Vec::new())?;
         self.features = r.u64_payload();
-        send_msg(&self.stream, &VhostUserMsg::u64_value(SET_FEATURES, self.features))?;
+        self.negotiated_features = self.features & offered;
+        send_msg(
+            &self.stream,
+            &VhostUserMsg::u64_value(SET_FEATURES, self.negotiated_features),
+        )?;
         send_msg(&self.stream, &VhostUserMsg::new(SET_OWNER, Vec::new()))?;
         let r = self.request(GET_PROTOCOL_FEATURES, Vec::new())?;
         self.protocol_features = r.u64_payload();
@@ -282,7 +297,9 @@ impl VhostUserClient {
             &VhostUserMsg::u64_value(SET_PROTOCOL_FEATURES, self.protocol_features),
         )?;
         let r = self.request(GET_QUEUE_NUM, Vec::new())?;
-        self.queue_num = r.payload.len() as u32;
+        // VHOST_USER_GET_QUEUE_NUM replies with a u64 queue count (QEMU vhost_user_get_queue_num);
+        // the payload is always 8 bytes, so the old `payload.len()` returned 8 regardless of queues.
+        self.queue_num = r.u64_payload() as u32;
         Ok(())
     }
 
@@ -426,10 +443,10 @@ mod tests {
             let m = recv_msg(&server_s).unwrap();
             assert_eq!(m.request, SET_PROTOCOL_FEATURES);
             assert_eq!(m.u64_payload(), PROTOCOL_F_MQ | PROTOCOL_F_REPLY_ACK);
-            // GET_QUEUE_NUM: reply payload length = number of queues (2 for net)
+            // GET_QUEUE_NUM: reply payload is a u64 queue count (2 for net)
             let m = recv_msg(&server_s).unwrap();
             assert_eq!(m.request, GET_QUEUE_NUM);
-            send_msg(&server_s, &VhostUserMsg::new(GET_QUEUE_NUM, vec![0u8; 2])).unwrap();
+            send_msg(&server_s, &VhostUserMsg::u64_value(GET_QUEUE_NUM, 2)).unwrap();
             // remaining setup messages
             loop {
                 match recv_msg(&server_s) {

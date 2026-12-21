@@ -140,7 +140,7 @@ impl VhostUserFront {
                 return false;
             }
         };
-        if let Err(e) = c.negotiate() {
+        if let Err(e) = c.negotiate_with(self.features) {
             tracing::warn!(err = %e, "vhost-user: negotiate failed");
             return false;
         }
@@ -149,21 +149,26 @@ impl VhostUserFront {
         if missing != 0 {
             tracing::warn!(missing = format!("{missing:#x}"), "vhost-user: back-end lacks guest features");
         }
-        let memfd = crate::guest_memfd_dup();
-        let region = MemRegion {
-            guest_phys_addr: 0,
-            memory_size: 0,
-            userspace_addr: 0,
-            fd: memfd,
+        // SET_MEM_TABLE must carry a real memfd: a backend cannot map anonymous guest RAM.
+        let Some(memfd) = crate::guest_memfd_dup() else {
+            tracing::error!(
+                socket = %self.socket,
+                "vhost-user: guest RAM has no memfd (set [memory] backend = \"memfd\" or \"hugetlbfs\")"
+            );
+            return false;
         };
-        // The guest RAM region address/size are filled in by the caller via `set_memory` before
-        // the first queue is enabled; use the process-wide RAM info if available.
-        let region = crate::guest_ram_region().map(|(host, len)| MemRegion {
+        let Some((host, len)) = crate::guest_ram_region() else {
+            tracing::error!(socket = %self.socket, "vhost-user: guest RAM region is not registered");
+            // SAFETY: memfd is an owned dup we no longer need.
+            unsafe { libc::close(memfd) };
+            return false;
+        };
+        let region = MemRegion {
             guest_phys_addr: 0,
             memory_size: len,
             userspace_addr: host,
-            fd: memfd,
-        }).unwrap_or(region);
+            fd: Some(memfd),
+        };
         if let Err(e) = c.set_mem_table(&[region]) {
             tracing::warn!(err = %e, "vhost-user: SET_MEM_TABLE failed");
             return false;
@@ -196,14 +201,36 @@ impl VhostUserFront {
         let Some(c) = self.client.as_ref() else {
             return false;
         };
+        // vhost-user SET_VRING_ADDR takes USER addresses (host virtual), while the device's Ring
+        // holds guest-physical addresses. Translate each ring pointer through the guest RAM region.
+        let Some((ram_host, ram_len)) = crate::guest_ram_region() else {
+            tracing::warn!(q, "vhost-user: guest RAM region is not registered");
+            return false;
+        };
+        let to_hva = |gpa: u64, size: u64| -> Option<u64> {
+            if gpa < ram_len && size <= ram_len - gpa {
+                Some(ram_host.wrapping_add(gpa))
+            } else {
+                None
+            }
+        };
+        let qn = num.max(2) as u64;
+        let (Some(desc_hva), Some(avail_hva), Some(used_hva)) = (
+            to_hva(desc, qn * 16),
+            to_hva(avail, 4 + 2 * qn),
+            to_hva(used, 4 + 8 * qn),
+        ) else {
+            tracing::warn!(q, desc, avail, used, num, "vhost-user: ring outside guest RAM");
+            return false;
+        };
         let r = c
             .set_vring_num(q as u32, num.max(2))
             .and_then(|_| {
                 c.set_vring_addr(&VringAddr {
                     index: q as u32,
-                    desc_user_addr: desc,
-                    used_user_addr: used,
-                    avail_user_addr: avail,
+                    desc_user_addr: desc_hva,
+                    used_user_addr: used_hva,
+                    avail_user_addr: avail_hva,
                     ..Default::default()
                 })
             })
@@ -230,6 +257,40 @@ impl VhostUserFront {
         if !self.programmed[q] {
             self.program_queue(q);
         }
+    }
+
+    /// Serialize front-end bookkeeping for VM snapshots: offered features, per-queue ring geometry
+    /// (GPA) and whether the back-end has the queue programmed. The guest RAM holds the rings.
+    fn snapshot_state(&self) -> Vec<u8> {
+        let mut w = crate::snapshot::W::new();
+        w.u64(self.features);
+        w.u32(self.qcfg.len() as u32);
+        for (i, q) in self.qcfg.iter().enumerate() {
+            w.u64(q.0);
+            w.u64(q.1);
+            w.u64(q.2);
+            w.u32(q.3);
+            w.bool(self.programmed.get(i).copied().unwrap_or(false));
+        }
+        w.finished()
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(feats) = r.u64() else { return false; };
+        let Some(n) = r.u32() else { return false; };
+        if n as usize != self.qcfg.len() { return false; }
+        let mut qcfg = Vec::with_capacity(n as usize);
+        let mut prog = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (Some(d), Some(a), Some(u), Some(num), Some(p)) =
+                (r.u64(), r.u64(), r.u64(), r.u32(), r.bool()) else { return false; };
+            qcfg.push((d, a, u, num));
+            prog.push(p);
+        }
+        self.features = feats;
+        self.qcfg = qcfg;
+        self.programmed = prog;
+        true
     }
 
     /// Poll the call eventfds; returns the queue that completed (if any).
@@ -346,6 +407,33 @@ impl VirtioDevice for VhostUserNet {
     fn poll_queue(&self) -> Option<usize> {
         Some(self.front.last_q.load(Ordering::Relaxed))
     }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.bytes(&self.mac);
+        w.u32(self.queues.len() as u32);
+        for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
+        w.bytes(&self.front.snapshot_state());
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(mac) = r.bytes() else { return false; };
+        if mac.len() != 6 { return false; }
+        let Some(n) = r.u32() else { return false; };
+        if n as usize != self.queues.len() { return false; }
+        let mut qs = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Some(qb) = r.bytes() else { return false; };
+            let mut q = Ring::new();
+            if !q.restore_bytes(qb) { return false; }
+            qs.push(q);
+        }
+        let Some(fb) = r.bytes() else { return false; };
+        if !self.front.restore_state(fb) { return false; }
+        self.mac.copy_from_slice(mac);
+        self.queues = qs;
+        true
+    }
 }
 
 /// virtio-vsock front-end backed by a vhost-user-vsock process (device id 19).
@@ -429,6 +517,32 @@ impl VirtioDevice for VhostUserVsock {
     fn poll_queue(&self) -> Option<usize> {
         Some(self.front.last_q.load(Ordering::Relaxed))
     }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u64(self.cid);
+        w.u32(self.queues.len() as u32);
+        for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
+        w.bytes(&self.front.snapshot_state());
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(cid) = r.u64() else { return false; };
+        let Some(n) = r.u32() else { return false; };
+        if n as usize != self.queues.len() { return false; }
+        let mut qs = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Some(qb) = r.bytes() else { return false; };
+            let mut q = Ring::new();
+            if !q.restore_bytes(qb) { return false; }
+            qs.push(q);
+        }
+        let Some(fb) = r.bytes() else { return false; };
+        if !self.front.restore_state(fb) { return false; }
+        self.cid = cid;
+        self.queues = qs;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -438,6 +552,26 @@ mod tests {
     use crate::virtio_core::VirtioPci;
     use std::io::Read;
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+    /// Register a dummy guest-RAM region + memfd for the front-end's SET_MEM_TABLE / HVA translation
+    /// (process-global, so done once for the whole test binary).
+    fn ensure_ram() {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            crate::set_guest_ram_region(0x7f00_0000_0000, 0x1000_0000);
+            // SAFETY: memfd_create returns a new fd or -1.
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_memfd_create,
+                    b"ehyp-vhu-test\0".as_ptr() as *const libc::c_char,
+                    0u32,
+                )
+            };
+            assert!(fd >= 0, "memfd_create failed");
+            crate::set_guest_memfd(fd as RawFd);
+        });
+    }
 
     /// In-process vhost-user back-end stub: answers the handshake, records SET_MEM_TABLE and
     /// vring setup, and writes the call eventfd once after queue 0 is enabled.
@@ -473,7 +607,7 @@ mod tests {
                     vhost_user::GET_QUEUE_NUM => {
                         let _ = vhost_user::send_msg(
                             &s,
-                            &vhost_user::VhostUserMsg::new(vhost_user::GET_QUEUE_NUM, vec![0u8; 2]),
+                            &vhost_user::VhostUserMsg::u64_value(vhost_user::GET_QUEUE_NUM, 2),
                         );
                     }
                     vhost_user::SET_VRING_CALL => {
@@ -504,8 +638,7 @@ mod tests {
         let sock = std::env::temp_dir().join(format!("ehyp-vhu-net-{}.sock", std::process::id()));
         let sock_s = sock.to_string_lossy().into_owned();
         let h = spawn_backend(&sock_s);
-        // Provide guest RAM info for SET_MEM_TABLE (memfd not required for the stub: fd None).
-        let _ = crate::guest_ram_region();
+        ensure_ram();
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
         let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
         // program rx queue 0
@@ -574,6 +707,7 @@ mod tests {
     #[test]
     fn notify_kick_fallback_signals_backend_kick_eventfd() {
         // Without a KVM ioeventfd the front-end's notify writes the queue's kick eventfd itself.
+        ensure_ram();
         let sock = std::env::temp_dir().join(format!("ehyp-vhu-kick-{}.sock", std::process::id()));
         let sock_s = sock.to_string_lossy().into_owned();
         let h = spawn_backend(&sock_s);
@@ -599,6 +733,110 @@ mod tests {
         drop(d);
         let _ = h.join();
         let _ = std::fs::remove_file(&sock);
+    }
+
+
+    /// V0 contract: SET_VRING_ADDR carries HOST virtual addresses (guest-phys + RAM host base), and
+    /// SET_FEATURES carries the intersection of back-end features with what the guest is offered.
+    #[test]
+    fn set_vring_addr_uses_hva_and_features_are_intersected() {
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-hva-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut addr_payload: Vec<u8> = Vec::new();
+            let mut set_features = 0u64;
+            loop {
+                let m = match vhost_user::recv_msg(&s) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                match m.request {
+                    vhost_user::GET_FEATURES => {
+                        // Back-end advertises an extra feature (bit 40) the guest must not see.
+                        let _ = vhost_user::send_msg(
+                            &s,
+                            &vhost_user::VhostUserMsg::u64_value(
+                                vhost_user::GET_FEATURES,
+                                (1u64 << 5) | (1u64 << 16) | (1u64 << 32) | (1u64 << 30) | (1u64 << 40),
+                            ),
+                        );
+                    }
+                    vhost_user::GET_PROTOCOL_FEATURES => {
+                        let _ = vhost_user::send_msg(
+                            &s,
+                            &vhost_user::VhostUserMsg::u64_value(vhost_user::GET_PROTOCOL_FEATURES, 0),
+                        );
+                    }
+                    vhost_user::GET_QUEUE_NUM => {
+                        let _ = vhost_user::send_msg(
+                            &s,
+                            &vhost_user::VhostUserMsg::u64_value(vhost_user::GET_QUEUE_NUM, 2),
+                        );
+                    }
+                    vhost_user::SET_FEATURES => set_features = m.u64_payload(),
+                    vhost_user::SET_VRING_ADDR => addr_payload = m.payload.clone(),
+                    _ => {}
+                }
+                if m.request == vhost_user::SET_STATUS {
+                    break;
+                }
+            }
+            (set_features, addr_payload)
+        });
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        d.queues[0].set_num(8);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        d.queues[0].set_ready(true);
+        assert!(!d.notify(0, &m));
+        assert!(d.front.programmed[0]);
+        drop(d);
+        let (set_features, addr) = h.join().unwrap();
+        // Intersection: guest offered bits 5,16,32,30 -> bit 40 from the backend is NOT acked.
+        assert_eq!(set_features & (1u64 << 40), 0, "backend-only feature not acked");
+        assert_eq!(set_features & ((1u64 << 5) | (1u64 << 16) | (1u64 << 32)), (1u64 << 5) | (1u64 << 16) | (1u64 << 32));
+        // SET_VRING_ADDR layout: index(4) flags(4) desc(8) used(8) avail(8) log(8)
+        let g = |o: usize| u64::from_le_bytes(addr[o..o + 8].try_into().unwrap());
+        let base = 0x7f00_0000_0000u64;
+        assert_eq!(g(8), base + 0x1000, "desc must be HVA");
+        assert_eq!(g(16), base + 0x3000, "used must be HVA");
+        assert_eq!(g(24), base + 0x2000, "avail must be HVA");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// VirtioPci<VhostUserNet> snapshots and restores its transport + device state.
+    #[test]
+    fn vhost_user_pci_snapshot_roundtrip() {
+        use crate::pci::{PciDevice, PciDeviceInfo};
+        ensure_ram();
+        let mut p = VirtioPci::new(
+            VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
+            21,
+        );
+        // Program some state through the common config (driver features + queue select + status).
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        // device_status = 7 (ACK|DRIVER|FEATURES_OK) at common cfg 0x14
+        p.mmio_write(0, 0x14, &[0x07], &m);
+        p.mmio_write(0, 0x00, &1u32.to_le_bytes(), &m); // device_feature_select
+        let snap = p.snapshot_state().expect("vhost-user device is snapshottable");
+        let mut p2 = VirtioPci::new(
+            VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
+            21,
+        );
+        assert!(p2.restore_state(&snap));
+        // Read back device_status (common cfg 0x14) and device_feature_select (0x00).
+        let mut b = [0u8; 4];
+        p2.mmio_read(0, 0x14, &mut b);
+        assert_eq!(b[0], 0x07, "device_status restored");
+        p2.mmio_read(0, 0x00, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 1, "device_feature_select restored");
+        assert!(!p2.restore_state(&snap[..8]), "truncated snapshot rejected");
     }
 
     #[test]

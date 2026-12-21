@@ -91,6 +91,15 @@ pub trait VirtioDevice: Send {
     fn kind(&self) -> Option<&'static str> {
         None
     }
+    /// Serialize the device-specific state (queues, config, backend bookkeeping) for VM snapshots.
+    /// Guest RAM and the transport registers are saved separately. `None` = not snapshottable.
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        None
+    }
+    /// Restore state written by [`VirtioDevice::snapshot_state`].
+    fn restore_state(&mut self, _b: &[u8]) -> bool {
+        false
+    }
 }
 
 /// Blanket `DevInfo` for any [`VirtioDevice`] so `virtio_mmio::read` can serve it directly.
@@ -204,6 +213,26 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
     }
     fn kick_fds(&self) -> Vec<(u32, RawFd)> {
         self.inner.kick_fds()
+    }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let inner = self.inner.snapshot_state()?;
+        let mut w = crate::snapshot::W::new();
+        self.tp.snapshot_into(&mut w);
+        w.bool(self.irq_pending);
+        w.bool(self.deassert);
+        w.bytes(&inner);
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(tp) = crate::virtio_mmio::Transport::restore_from(&mut r) else { return false; };
+        let (Some(irq), Some(de)) = (r.bool(), r.bool()) else { return false; };
+        let Some(inner) = r.bytes() else { return false; };
+        if !self.inner.restore_state(inner) { return false; }
+        self.tp = tp;
+        self.irq_pending = irq;
+        self.deassert = de;
+        true
     }
 }
 
@@ -586,6 +615,68 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         &self,
     ) -> Vec<(u32, RawFd, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
         self.inner.call_watch_fds()
+    }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let inner = self.inner.snapshot_state()?;
+        let mut w = crate::snapshot::W::new();
+        w.u32(self.device_feature_select);
+        w.u32(self.driver_feature_select);
+        w.u64(self.driver_features);
+        w.u8(self.device_status);
+        w.u8(self.config_generation);
+        w.u16(self.queue_select);
+        w.u16(self.msix_config);
+        w.bool(self.msix_enable);
+        w.bool(self.msix_function_mask);
+        pc::write_msix(&mut w, &self.msix_table);
+        w.u32(self.queue_msix_vector.len() as u32);
+        for v in &self.queue_msix_vector { w.u16(*v); }
+        w.u32(self.pending_msi.len() as u32);
+        for (a, d) in &self.pending_msi { w.u64(*a); w.u32(*d); }
+        w.bool(self.irq_pending);
+        w.bool(self.deassert);
+        w.bool(self.intx_asserted);
+        w.bytes(&inner);
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let (Some(dfs), Some(rfs), Some(df)) = (r.u32(), r.u32(), r.u64()) else { return false; };
+        let (Some(ds), Some(cg)) = (r.u8(), r.u8()) else { return false; };
+        let (Some(qs), Some(mc)) = (r.u16(), r.u16()) else { return false; };
+        let (Some(me), Some(mfm)) = (r.bool(), r.bool()) else { return false; };
+        let mut table = self.msix_table.clone();
+        if !pc::read_msix(&mut r, &mut table) { return false; }
+        let Some(nv) = r.u32() else { return false; };
+        if nv as usize != self.queue_msix_vector.len() { return false; }
+        for v in self.queue_msix_vector.iter_mut() {
+            let Some(x) = r.u16() else { return false; };
+            *v = x;
+        }
+        let Some(np) = r.u32() else { return false; };
+        let mut pmsi = Vec::with_capacity(np as usize);
+        for _ in 0..np {
+            let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
+            pmsi.push((a, d));
+        }
+        let (Some(irq), Some(de), Some(ia)) = (r.bool(), r.bool(), r.bool()) else { return false; };
+        let Some(inner) = r.bytes() else { return false; };
+        if !self.inner.restore_state(inner) { return false; }
+        self.device_feature_select = dfs;
+        self.driver_feature_select = rfs;
+        self.driver_features = df;
+        self.device_status = ds;
+        self.config_generation = cg;
+        self.queue_select = qs;
+        self.msix_config = mc;
+        self.msix_enable = me;
+        self.msix_function_mask = mfm;
+        self.msix_table = table;
+        self.pending_msi = pmsi;
+        self.irq_pending = irq;
+        self.deassert = de;
+        self.intx_asserted = ia;
+        true
     }
     fn set_iommu(
         &mut self,
