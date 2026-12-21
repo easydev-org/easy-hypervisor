@@ -131,6 +131,9 @@ pub struct Devices {
     /// a guest that trusts the probe (illumos) would attach a phantom asy1 and hang if COM2's
     /// registers were COM1's (measured: illumos stops right after `ISA-device: asy1`).
     pub(crate) uart2: std::sync::Arc<std::sync::Mutex<uart8250::Uart8250>>,
+    /// Lock-free mirror of the COM1 UART's IRQ flag (same Arc as `uart.irq`), so the per-exit IRQ
+    /// drive can read it without taking the UART register mutex on every vCPU exit.
+    pub(crate) uart_irq: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Minimal i8042 keyboard controller (ports 0x64 status / 0x60 data) so atkbdc/atkbd and the
     /// kernel's status-poll DELAY loops both terminate promptly.
     pub(crate) i8042: i8042::I8042,
@@ -1078,12 +1081,7 @@ impl Devices {
         // COM1 serial IRQ (GSI4): level line driven by the UART model's irq flag; lowered when the
         // guest reads IIR. inject_irq is idempotent on a steady level.
         {
-            let want = self
-                .uart
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .irq
-                .load(std::sync::atomic::Ordering::SeqCst);
+            let want = self.uart_irq.load(std::sync::atomic::Ordering::Relaxed);
             self.inject_irq(4, want, ctx);
         }
 

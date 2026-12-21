@@ -462,7 +462,7 @@ impl PciDeviceInfo for VirtioPciBlk {
         }
         self.worker_armed_seq = seq;
         if self.msix_enable && !self.msix_function_mask {
-            if let Some(msg) = pc::msi_for(&self.msix_table, &self.queue_msix_vector, 0, true, false) {
+            if let Some(msg) = pc::msi_for(&self.msix_table, &self.queue_msix_vector, 0, self.msix_enable, self.msix_function_mask) {
                 self.worker_msi = Some(msg);
                 return true;
             }

@@ -477,13 +477,17 @@ impl<M: GuestMem> IommuMem<M> {
     fn translate_cached(&self, iova: u64) -> Result<u64, HvError> {
         let page = iova & !(PAGE_SIZE - 1);
         let off = iova - page;
-        let gen = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        let gen0 = self.generation.load(std::sync::atomic::Ordering::Acquire);
         if let Some((g, ip, pp)) = *self.cache.lock().unwrap_or_else(|e| e.into_inner()) {
-            if g == gen && ip == page {
+            if g == gen0 && ip == page {
                 return Ok(pp + off);
             }
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-read the generation UNDER the state lock: a value sampled before locking may be stale
+        // (another MAP/UNMAP could bump it while we waited), and caching a translation under a stale
+        // generation let a later lookup return a wrong phys address for the same page.
+        let gen = self.generation.load(std::sync::atomic::Ordering::Acquire);
         match st.translate(self.endpoint, iova) {
             Some(pa) => {
                 // Cache the page-aligned base when the whole page maps contiguously.
@@ -576,7 +580,6 @@ pub struct IommuView {
     endpoint: u32,
     state: Arc<Mutex<IommuState>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
-    cache: std::sync::Mutex<Option<(u64, u64, u64)>>,
 }
 
 impl IommuView {
@@ -586,28 +589,21 @@ impl IommuView {
         state: Arc<Mutex<IommuState>>,
     ) -> Self {
         let generation = state.lock().unwrap_or_else(|e| e.into_inner()).generation.clone();
-        IommuView { inner, endpoint, state, generation, cache: std::sync::Mutex::new(None) }
+        let _ = generation;
+        IommuView { inner, endpoint, state, generation }
     }
 
     fn translate_cached(&self, iova: u64) -> Result<u64, HvError> {
         let page = iova & !(PAGE_SIZE - 1);
         let off = iova - page;
-        let gen = self.generation.load(std::sync::atomic::Ordering::Acquire);
-        if let Some((g, ip, pp)) = *self.cache.lock().unwrap_or_else(|e| e.into_inner()) {
-            if g == gen && ip == page {
-                return Ok(pp + off);
-            }
-        }
+        // NOTE: no lock-free one-entry cache here. A cache keyed only by a generation sampled before
+        // taking the state lock was observed to return different phys addresses for the same IOVA page
+        // inside one generation while the guest was actively (re)mapping (q35 virtio-iommu blk:
+        // malformed request headers -> io_uring EINVAL + guest I/O errors). Translation under the state
+        // lock is a sorted-vector binary search and is cheap relative to disk I/O.
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match st.translate(self.endpoint, iova) {
-            Some(pa) => {
-                let base = page;
-                let base_pa = pa - off;
-                if st.translate(self.endpoint, base + PAGE_SIZE - 1) == Some(base_pa + PAGE_SIZE - 1) {
-                    *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, base, base_pa));
-                }
-                Ok(pa)
-            }
+            Some(pa) => Ok(pa),
             None => {
                 tracing::warn!(endpoint = format!("{:#x}", self.endpoint), iova = format!("{iova:#x}"), "virtio-iommu: unmapped iova (worker DMA fault)");
                 st.record_fault(self.endpoint, iova, false);
@@ -627,8 +623,10 @@ impl IommuView {
         }
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let base = st.translate(self.endpoint, iova).ok_or_else(|| {
+            tracing::warn!(endpoint = format!("{:#x}", self.endpoint), iova = format!("{iova:#x}"), len, "iommu view: unmapped start");
             HvError::Backend(format!("virtio-iommu: unmapped iova {iova:#x}"))
         })?;
+        tracing::debug!(endpoint = format!("{:#x}", self.endpoint), iova = format!("{iova:#x}"), len, base = format!("{base:#x}"), "iommu view translate_range");
         let last = iova + (len as u64 - 1);
         if st.translate(self.endpoint, iova) == Some(iova) && st.translate(self.endpoint, last) == Some(last) {
             return Ok(iova);
@@ -646,6 +644,7 @@ impl IommuView {
                 return Err(HvError::Backend(format!("virtio-iommu: unmapped page {pos:#x}")));
             };
             if phys != expect {
+                tracing::warn!(endpoint = format!("{:#x}", self.endpoint), iova = format!("{iova:#x}"), len, pos = format!("{pos:#x}"), phys = format!("{phys:#x}"), expect = format!("{expect:#x}"), "iommu view: non-contiguous");
                 return Err(HvError::Backend(format!("virtio-iommu: non-contiguous range at {pos:#x}")));
             }
             let next = st.mapping_end(self.endpoint, pos).map(|e| e + 1).unwrap_or(last + 1);

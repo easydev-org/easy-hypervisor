@@ -1084,6 +1084,10 @@ impl MicroVm {
             "pc (UEFI) machine created; entering at reset vector"
         );
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
+        let uart = std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
+            uart_sink.clone(),
+        )));
+        let uart_irq = uart.lock().unwrap_or_else(|e| e.into_inner()).irq.clone();
         let vm_arc = std::sync::Arc::new(vm);
         let mem_arc = mem.clone();
         Ok(MicroVm {
@@ -1162,9 +1166,8 @@ impl MicroVm {
                 pci_irqfd: None,
                 pci_irqfds: std::collections::HashMap::new(),
                 level_asserted: [false; 48],
-                uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
-                    uart_sink.clone(),
-                ))),
+                uart_irq: uart_irq.clone(),
+                uart,
                 uart2: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::with_sink(
                     uart8250::MutexFile::new(uart_sink),
                 ))),
@@ -1577,6 +1580,10 @@ impl MicroVm {
             "pc (direct-kernel) machine created; entering bzImage 64-bit entry"
         );
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
+        let uart = std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
+            uart_sink.clone(),
+        )));
+        let uart_irq = uart.lock().unwrap_or_else(|e| e.into_inner()).irq.clone();
         let vm_arc = std::sync::Arc::new(vm);
         let mem_arc = mem.clone();
         Ok(MicroVm {
@@ -1647,9 +1654,8 @@ impl MicroVm {
                 pci_irqfd: None,
                 pci_irqfds: std::collections::HashMap::new(),
                 level_asserted: [false; 48],
-                uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
-                    uart_sink.clone(),
-                ))),
+                uart_irq: uart_irq.clone(),
+                uart,
                 uart2: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::with_sink(
                     uart8250::MutexFile::new(uart_sink),
                 ))),

@@ -47,7 +47,9 @@ impl GuestMem for WorkerMem {
         match self { WorkerMem::Plain(m) => m.read_u8(gpa), WorkerMem::Iommu(v) => v.read_u8(gpa) }
     }
     fn write_u8(&self, gpa: u64, b: u8) -> Result<(), HvError> {
-        match self { WorkerMem::Plain(m) => m.write_u8(gpa, b), WorkerMem::Iommu(v) => v.write_u8(gpa, b) }
+        // NOTE: GuestMemoryMmap's GuestMem impl does not override write_u8 (it returns the default
+        // Unavailable), so delegate through write_bytes, which every backend implements.
+        self.write_bytes(gpa, &[b])
     }
     fn size(&self) -> u64 {
         match self { WorkerMem::Plain(m) => m.size(), WorkerMem::Iommu(v) => v.size() }
@@ -261,6 +263,9 @@ fn worker_main(
                 let ok = cqe.result() >= 0;
                 if let Some(pos) = inflight.iter().position(|(h, _, _, _)| *h == head) {
                     let (h, addr, sw, used) = inflight.remove(pos);
+                    if !ok {
+                        tracing::debug!(head = h, res = cqe.result(), "virtio-blk worker: request failed");
+                    }
                     if sw {
                         let _ = GuestMem::write_u8(&*mem, addr, if ok { 0u8 } else { 1u8 });
                     }
