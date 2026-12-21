@@ -354,3 +354,52 @@ fn fuzz_vhost_user_protocol_and_generic_front_end() {
     }
     assert_eq!(d.device_id(), 0x1040 + 25);
 }
+/// Fuzz the vhost-user-blk, -fs and -scsi front-ends' MMIO surfaces through VirtioPci (no backend:
+/// all notifications are no-ops) and the xHCI controller's BAR0 surface.
+#[test]
+fn fuzz_vhost_user_blk_fs_scsi_and_xhci() {
+    use easy_hypervisor_vmm::virtio_core::VirtioPci;
+    use easy_hypervisor_vmm::virtio_vhost_user::{VhostUserBlk, VhostUserFs, VhostUserScsi};
+    use easy_hypervisor_vmm::xhci::Xhci;
+    let m = mem();
+    let mut rng = Rng(0xDEAD_BEEF_CAFE_1234);
+    let mut devs: Vec<(Box<dyn PciDevice>, u16)> = vec![
+        (Box::new(VirtioPci::new(VhostUserBlk::new("/nonexistent.sock"), 21)), 0x1040 + 2),
+        (Box::new(VirtioPci::new(VhostUserFs::new("/nonexistent.sock", "tag", 1), 22)), 0x1040 + 26),
+        (Box::new(VirtioPci::new(VhostUserScsi::new("/nonexistent.sock", 2), 23)), 0x1040 + 8),
+    ];
+    for (d, want_id) in devs.iter_mut() {
+        for _ in 0..5_000 {
+            let bar = rng.below(3) as u8;
+            let off = rng.below(0x4000);
+            let len = 1 + rng.below(8) as usize;
+            let mut buf = vec![0u8; len];
+            if rng.below(2) == 0 {
+                for x in buf.iter_mut() {
+                    *x = rng.next() as u8;
+                }
+                d.mmio_write(bar, off, &buf, &m);
+            } else {
+                d.mmio_read(bar, off, &mut buf);
+            }
+        }
+        assert_eq!(d.device_id(), *want_id);
+    }
+    // xHCI: random operational/runtime/doorbell writes and reads must never panic.
+    let mut x = Xhci::new();
+    for _ in 0..10_000 {
+        let off = rng.below(0x3000);
+        let len = 1 + rng.below(8) as usize;
+        let mut buf = vec![0u8; len];
+        if rng.below(2) == 0 {
+            for b in buf.iter_mut() {
+                *b = rng.next() as u8;
+            }
+            x.mmio_write(0, off, &buf, &m);
+        } else {
+            x.mmio_read(0, off, &mut buf);
+        }
+    }
+    let mut id = [0u8; 2];
+    x.mmio_read(0, 0, &mut id);
+}
