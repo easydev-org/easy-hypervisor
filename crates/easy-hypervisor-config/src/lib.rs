@@ -555,6 +555,26 @@ pub struct DebugConfig {
     pub gdb: String,
 }
 
+/// `[sandbox]`: opt-in worker sandboxing for the `run` VM process (default OFF). Applied in the
+/// single-threaded startup phase before vCPU/device threads exist. Uses Landlock for a filesystem
+/// boundary (only the paths a VM needs are readable/writable) + `no_new_privs` + the seccomp
+/// denylist. Namespace isolation (mount/net/user ns) is attempted when the host permits it, but
+/// containers without CAP_SYS_ADMIN skip it gracefully.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxConfig {
+    /// Enable the sandbox (Landlock + no_new_privs + seccomp denylist). Default false.
+    #[serde(default)]
+    pub strict: bool,
+    /// Extra read-only paths to allow (beyond the built-in set: /dev/kvm, firmware, /usr/share,
+    /// /etc/ld.so*, /proc, /sys, /dev/null/zero/urandom, config/work_dir/serial_log parents).
+    #[serde(default)]
+    pub read_only: Vec<String>,
+    /// Extra read-write paths to allow (e.g. a shared directory).
+    #[serde(default)]
+    pub read_write: Vec<String>,
+}
+
 /// `[agent]`: where the in-VM slirp forwarder delivers the guest's reverse-agent connection.
 ///
 /// The guest always dials `10.0.2.2:47590` (or `172.30.0.1:47590`); this setting only changes the
@@ -1130,6 +1150,9 @@ pub struct MachineConfig {
     pub virtio: VirtioConfig,
     #[serde(default)]
     pub debug: DebugConfig,
+    /// Opt-in worker sandbox (`[sandbox]`), default off.
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
     /// Reverse-agent forwarder host target (`[agent] forward`).
     #[serde(default)]
     pub agent: AgentConfig,

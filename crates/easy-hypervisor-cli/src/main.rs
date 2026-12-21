@@ -14,6 +14,7 @@ mod png;
 mod input_map;
 mod agent_service;
 mod ipc;
+mod sandbox;
 mod seccomp;
 
 fn main() -> ExitCode {
@@ -707,6 +708,14 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     let config = MachineConfig::from_toml(&text)?;
     tracing::info!(machine = ?config.machine, memory_mib = config.memory_mib, vcpus = config.vcpus,
         "loaded config");
+
+    // Opt-in worker sandbox (`[sandbox] strict = true`): applied in the single-threaded startup phase
+    // before any vCPU/device/worker thread exists. Strict mode fails closed (no silent downgrade).
+    if config.sandbox.strict {
+        if let Err(e) = crate::sandbox::apply(&config) {
+            anyhow::bail!("{e}");
+        }
+    }
 
     // Install SIGTERM/SIGINT handling before creating the VM, so a stop request during setup is
     // honoured (the run loop sees SHUTDOWN and returns cleanly) instead of default-terminating.
