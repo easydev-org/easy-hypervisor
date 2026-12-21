@@ -82,16 +82,7 @@ fn read8(mem: &vm_memory::GuestMemoryMmap, addr: u64) -> Option<u64> {
 }
 
 /// Read 4 bytes of guest physical memory (best-effort; None on error).
-fn read4(mem: &vm_memory::GuestMemoryMmap, addr: u64) -> Option<[u8; 4]> {
-    let mut b = [0u8; 4];
-    mem.read_slice(&mut b, vm_memory::GuestAddress(addr)).ok()?;
-    Some(b)
-}
 
-/// Write 4 bytes of guest physical memory (best-effort).
-fn write4(mem: &vm_memory::GuestMemoryMmap, addr: u64, b: [u8; 4]) -> Option<()> {
-    mem.write_slice(&b, vm_memory::GuestAddress(addr)).ok()
-}
 
 impl MicroVm {
     pub fn run(&mut self) -> Result<(), VmmError> {
@@ -831,91 +822,8 @@ impl MicroVm {
                     }
                 }
             };
-            // Timer tick on GSI0. Wait until systemd is up (guest IDT ready) before writing, so we
-            // never inject IRQ0 into an unready guest; then tick ~1kHz so the timer wheel advances.
-            // For the UEFI/pc machine there is no systemd console text to wait for (OVMF doesn't write
-            // our serial log), but the firmware DOES use the PIT/IRQ0 for delays and its event loop,
-            // so tick right away.
-            let uefi_tick = self.kernel_format == KernelFormat::Uefi;
-            // split-irqchip: GSI0 IRQFD routing is skipped (PIC/IOAPIC are userspace), so the paced-PIT
-            // tick below cannot reach the guest. Provide the timer tick by injecting the guest's LAPIC
-            // timer vector (0xec, from its LVT timer) to the BSP LAPIC via KVM_SIGNAL_MSI ~1kHz, so a
-            // parked idle vCPU is woken to service the clock event. Without this, under split the guest
-            // goes fully idle at systemd startup and never wakes (MEASURED: 295 -> 420 lines).
-            // split-irqchip keeps the LAPIC IN-KERNEL (only PIC/IOAPIC are userspace). So KVM itself
-            // arms each vCPU's LAPIC timer from MSR_IA32_TSCDEADLINE (the guest's clockevent) and delivers
-            // it on time — exactly as qemu's split mode does. The old 1kHz fake injection of vector 0xec
-            // to both CPUs was WRONG: it injected the timer vector even when the guest had NOT armed its
-            // timer, so every vCPU saw "Spurious LAPIC timer interrupt" and the AP's interrupt/APIC state
-            // was corrupted — a prime suspect for the 2-vCPU stall. We no longer inject a synthetic timer;
-            // the in-kernel LAPIC handles the real TSC-deadline. (If a guest chooses PIT/periodic instead,
-            // it programs IOAPIC0 GSI2, which the userspace IOAPIC tick below services.)
-            // Paced PIT tick on GSI0: ONLY needed in kernel-irqchip mode (in-kernel PIC/PIT). Under
-            // split there is no in-kernel PIT/IOAPIC0, so the irqfd on GSI0 is a no-op and KVM's
-            // in-kernel LAPIC timer (armed from the guest's own MSR_IA32_TSC_DEADLINE) is the timer
-            // source — spawning a 1 kHz tick thread there would just burn CPU forever. Skip it.
-            if !self.split_irqchip {
-                let mem_for_tick = self.memory.clone();
-                let vm_for_tick = self.vm.clone();
-                if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
-                    std::thread::spawn(move || {
-                        // Start the PIT tick immediately. It used to wait for the guest's console log to
-                        // show "Coldplug"/"Reached target" (systemd), to avoid injecting IRQ0 before the
-                        // guest had an IDT. But that gate means any guest whose boot messages never
-                        // contain those exact systemd strings — e.g. Haiku's boot loader — NEVER gets a
-                        // timer tick, and a loader that polls the PIT/IRQ0 for a delay/timeout (Haiku
-                        // does this right after switching to its graphics mode, to time its splash and
-                        // device probes) spins forever: observed as Haiku frozen on its splash with ~1
-                        // I/O read/second and no disk access. Ticking at 1 kHz from the start is what
-                        // qemu effectively provides and is harmless to a guest that has not yet armed
-                        // its IDT (IRQ0 is simply a pending PIC bit serviced once interrupts are on).
-                        // (uefi_tick still bypasses this; it already ticked immediately.)
-                        let _ = &cpath;
-                        let _ = uefi_tick;
-                        // BDA BIOS tick counter (linear 0x46C, i.e. 0040:006C). The Intel/BIOS timer
-                        // tick that a BIOS INT 8 handler increments on every IRQ0. Our IRQ0 is injected
-                        // via a KVM_IRQFD on GSI0, but under the in-kernel PIC that edge does not reach a
-                        // real-mode guest's INT 8 handler reliably (Haiku's loader runs in real mode,
-                        // reads 0x46C directly for timing, and busy-waits on it — MEASURED: 0x46C stayed
-                        // constant across 30s while the loader spun at 100% CPU with no I/O). So we also
-                        // advance 0x46C ourselves every PIT period. This mirrors what a hardware 8254 +
-                        // INT 8 would produce and unblocks any loader that polls it. (At the 1.193 MHz
-                        // PIT rate, 0x46C wraps at 2^32; guest only cares that it advances.)
-                        let mem = mem_for_tick.clone();
-                        let mut tick_count: u32 = u32::from_le_bytes(
-                            read4(&mem, 0x46C).unwrap_or([0, 0, 0, 0]));
-                        // WAIT FOR THE GUEST TO PROGRAM THE 8259 PIC (irq_base != 0) BEFORE RAISING
-                        // GSI0. MEASURED (7.0 microvm, Intel and AMD hosts): injecting GSI0 while the
-                        // in-kernel PIC still has its power-on irq_base=0 makes KVM deliver the
-                        // pending PIC pin as INT 0 (the #DE vector) the moment the guest runs
-                        // local_irq_enable() -> "Oops: divide error" in native_irq_enable's ret with
-                        // start_kernel+0x379 on the stack. QEMU never does this: its PIT only fires
-                        // after the guest programs it, and qemu's GSI routing skips the cascade pin.
-                        // Probe KVM_GET_IRQCHIP(PIC_MASTER) until the guest has set the ICW2 vector
-                        // base (Linux PIC init writes 0x20, BIOS/SeaBIOS 0x08), then tick normally.
-                        let pic_ready = || -> bool {
-                            let mut c: kvm_bindings::kvm_irqchip = Default::default();
-                            c.chip_id = kvm_bindings::KVM_IRQCHIP_PIC_MASTER;
-                            vm_for_tick.get_irqchip(&mut c).is_ok()
-                                && unsafe { c.chip.pic.irq_base != 0 }
-                        };
-                        loop {
-                            if !pic_ready() {
-                                // Still advance the BDA tick counter so real-mode/firmware
-                                // loaders that poll 0x46C keep counting, but do not inject IRQ0.
-                                tick_count = tick_count.wrapping_add(1);
-                                let _ = write4(&mem, 0x46C, tick_count.to_le_bytes());
-                                std::thread::sleep(std::time::Duration::from_micros(1000));
-                                continue;
-                            }
-                            let _ = tickfd.write(1);
-                            tick_count = tick_count.wrapping_add(1);
-                            let _ = write4(&mem, 0x46C, tick_count.to_le_bytes());
-                            std::thread::sleep(std::time::Duration::from_micros(1000));
-                        }
-                    });
-                }
-            }
+            // GSI0 (ISA timer) is driven by the in-kernel PIT under kernel-irqchip; qemu does not
+            // inject a synthetic 1 kHz IRQ0 or touch the BDA tick counter (0x46C) from the VMM.
             // COM1 RX on GSI4: no poll thread. The serial-in reader thread calls notify_wake() when
             // bytes arrive; the run loop then drains them into the UART's RX FIFO, and drive_irq_lines
             // raises GSI4 from the UART model's own irq flag. (The irqfd is still registered so a
@@ -1046,6 +954,41 @@ impl MicroVm {
                             // PIT (device_io calls notify_wake() after a PIT write) or shutdown.
                             ctl_tick.wait_pit_wake_or_timeout(std::time::Duration::from_millis(50));
                         }
+                    }
+                })
+                .ok();
+        }
+        // Host RTC periodic timer (qemu: mc146818 has its own timer independent of the PIT).
+        // Advances the periodic phase even while the guest is parked in HLT waiting for IRQ8.
+        {
+            let ctl_rtc = self.ctl.clone();
+            let devs_rtc = self.devices.clone();
+            let ctx_rtc = self.ctx.clone();
+            std::thread::Builder::new()
+                .name("ehyp-rtc-timer".into())
+                .spawn(move || loop {
+                    if ctl_rtc.shutdown.load(std::sync::atomic::Ordering::SeqCst)
+                        || ctl_rtc.vm_stop.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    let wait_ns = {
+                        let d = devs_rtc.lock().unwrap_or_else(|e| e.into_inner());
+                        d.cmos.next_periodic_ns()
+                    };
+                    match wait_ns {
+                        Some(ns) => {
+                            let dur = std::time::Duration::from_nanos(ns.min(100_000_000));
+                            std::thread::sleep(dur);
+                            let fired = {
+                                let mut d = devs_rtc.lock().unwrap_or_else(|e| e.into_inner());
+                                d.advance_rtc(&ctx_rtc)
+                            };
+                            if fired {
+                                ctl_rtc.wake_bsp();
+                            }
+                        }
+                        None => ctl_rtc.wait_pit_wake_or_timeout(std::time::Duration::from_millis(50)),
                     }
                 })
                 .ok();
@@ -1332,8 +1275,7 @@ impl MicroVm {
                             // the shared wake eventfd or the io_uring completion eventfd and then kicks
                             // the BSP. (The completion-reap path is also safe on EINTR: on_interrupt()
                             // services devices, so a coalesced/missed eventfd is handled the next time
-                            // the vCPU is kicked for any reason.) The periodic kick for kernel-irqchip
-                            // guests lives in the separate `timer_tick_us` thread below and is opt-in.
+                            // the vCPU is kicked for any reason.)
                             loop {
                                 if let Some(b) = &bafd {
                                     // Event-driven: wake on the shared wake eventfd or an io_uring
@@ -1358,30 +1300,8 @@ impl MicroVm {
             let _ = &self.devices;
         }
         }
-        // = KERNEL-IRQCHIP TIMER KICK (`timer_tick_us`, 0 = off) ======================
-        // With the in-kernel irqchip KVM delivers the guest's timer interrupts itself, but some guests
-        // (MEASURED: ReactOS, which stopped right after "ARC Paths" on the smoke runner) rely on the
-        // userspace run loop iterating periodically while parked in HLT to advance clock calibration.
-        // `timer_tick_us` is that opt-in periodic kick (config `timer_tick_us = 1000` on aros / hurd /
-        // kolibri / ninefront / reactos / toaru; 0 elsewhere). It is deliberately NOT a general
-        // fallback: the split-irqchip path is driven by the guest-programmed PIT expiry, and the
-        // virtio reactor is fully event-driven (no 1 ms safety kick).
-        if !self.split_irqchip && self.timer_tick_us > 0 {
-            let us = self.timer_tick_us.min(100_000);
-            let ctl_kick = self.ctl.clone();
-            std::thread::Builder::new()
-                .name("ehyp-timer-kick".into())
-                .spawn(move || loop {
-                    if ctl_kick.shutdown.load(std::sync::atomic::Ordering::SeqCst)
-                        || ctl_kick.vm_stop.load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_micros(us));
-                    ctl_kick.kick_bsp();
-                })
-                .ok();
-        }
+        // No periodic vCPU kick: qemu leaves each vCPU blocked in KVM_RUN and wakes it only on
+        // real events (injectable interrupt, device completion, pause/reset/debug).
         self.ctl.bsp_entered_guest.store(true, std::sync::atomic::Ordering::SeqCst);
         // EXIT PROFILE is a debug-only per-second exit-reason histogram (RUST_LOG=debug).
         // The BSP drives its vCPU through the SAME generic loop as the AP (vp::run_vp_with): the loop

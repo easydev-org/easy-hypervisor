@@ -365,7 +365,6 @@ impl MicroVm {
             split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
             virtio_irq_base: virtio_irq_base,
             ecam_base: PCI_ECAM_ADDR,
-            serial_path_for_tick: config.serial_log.clone(),
             kernel_format: kernel_format,
             entry_rip: entry_rip,
             vcpus: config.vcpus.max(1),
@@ -373,7 +372,6 @@ impl MicroVm {
             cpu_model: config.cpu,
             cpu_features: config.cpu_features.clone(),
             acpi_flags: config.acpi_flags(),
-            timer_tick_us: config.timer_tick_us,
             gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 fw_cfg: None,
@@ -388,6 +386,7 @@ impl MicroVm {
                 legacy_pci_config: false,
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
+                rtc_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
                 i8042: i8042::I8042::new(),
                 #[cfg(feature = "dev-pflash")]
@@ -448,12 +447,12 @@ impl MicroVm {
                 ))),
             })),
             ctx: DevCtx {
+                serial_path_for_tick: config.serial_log.clone(),
                 vm: vm_arc.clone(),
                 memory: mem_arc,
                 split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
                 virtio_irq_base: virtio_irq_base,
                 ecam_base: PCI_ECAM_ADDR,
-                serial_path_for_tick: config.serial_log.clone(),
                 ctl: ctl.clone(),
             },
             vp_yield: std::sync::Arc::new(cpuio::NeedsYield::new()),

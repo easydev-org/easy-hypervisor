@@ -46,6 +46,8 @@ pub struct Devices {
     pub(crate) ioapic0: ioapic::IoApic2,
     /// Last time we injected a split-mode GSI2 (8254) tick via IOAPIC0's RTE.
     pub(crate) split_last_tick: std::time::Instant,
+    /// Last time the MC146818 periodic-interrupt phase was advanced.
+    pub(crate) rtc_last_tick: std::time::Instant,
     /// Userspace i8254 PIT + i8259 PIC for split-irqchip mode (KVM's are not in the kernel under
     /// split). The run loop advances it and injects its IRQ0 to the in-kernel LAPIC.
     pub(crate) pit_pic: pit_pic::PitPic,
@@ -838,76 +840,54 @@ impl Devices {
     /// advance and IRQ0 would never fire. Linux masks this with the in-kernel LAPIC TSC-deadline timer;
     /// a PIC-routed i8254 has no such backstop.
     pub fn advance_pit(&mut self, ctx: &DevCtx) {
+        // Userspace i8254 only exists under split-irqchip: with the in-kernel irqchip KVM owns the
+        // PIT and intercepts ports 0x40..0x43, so advancing a second userspace PIT would inject a
+        // duplicate, unprogrammed 18.2 Hz timer on GSI2 (qemu never does this).
+        if !ctx.split_irqchip {
+            return;
+        }
         let now = std::time::Instant::now();
         let ns = now.duration_since(self.split_last_tick).as_nanos() as u64;
         self.split_last_tick = now;
         if ns == 0 {
             return;
         }
-        self.pit_pic.strict = ctx.split_irqchip;
+        self.pit_pic.strict = true;
         let ticks = self.pit_pic.advance(ns);
-        // RTC periodic interrupt (IRQ8). The MC146818 raises it at the register A rate whenever
-        // register B.PIE is set; ReactOS's HAL calibrates its stall loop by waiting for two of them.
-        // Delivered here (not from the vCPU exit path) so it also fires while the guest is parked in a
-        // register-only wait loop, exactly like the PIT above.
-        //
-        // WHY IT IS NEEDED: MEASURED on the release ReactOS ISO, qemu's mc146818 trace shows register
-        // C reading back 0x40 (PF set) and the guest booting; easy-hypervisor latched nothing, so
-        // HalpCalibrateStallExecution never saw its interrupt and spun at ~98% CPU while re-reading
-        // the entire RTC block (~7400 register-0x71 reads/s against qemu's ~44/s).
-        if self.cmos.advance_periodic(ns) {
-            if ctx.split_irqchip {
-                // Userspace 8259: assert IRQ8 as a level, then let pending_vector() drain it below.
-                self.pit_pic.set_line(8, true);
-            } else {
-                // In-kernel IOAPIC owns GSI8. Pulse it like the timer on GSI2.
-                self.inject_irq(8, true, ctx);
-                self.inject_irq(8, false, ctx);
-            }
-        }
-        // In split mode the userspace 8259 is the ONLY PIC, so ANY PIC-routed line (the timer on IRQ0
-        // and the keyboard on IRQ1) is delivered here by draining `pending_vector()` — not just on a
-        // timer tick. SeaBIOS's 16-bit int16 handler waits on IRQ1; with the drain gated on `ticks`
-        // a keystroke could sit in the i8042 until the next timer tick, or forever when the guest had
-        // not programmed a PIT divisor.
         if ctx.split_irqchip {
+            // Userspace 8259 is the only PIC: drain every pending vector (timer IRQ0, keyboard IRQ1,
+            // RTC IRQ8, ...) into the in-kernel LAPIC via KVM_SIGNAL_MSI.
             while let Some(vec) = self.pit_pic.pending_vector() {
                 let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
             }
         }
-        // The BIOS DATA AREA tick counter at linear 0x46C (0040:006C) is what a real BIOS INT 8 handler
-        // increments ~18.2x/s, and it is how a firmware/bootloader measures elapsed time when it POLLS
-        // memory rather than taking IRQ0. FreeLoader (ReactOS) draws "Seconds until highlighted choice
-        // will be started automatically: 3" and then never counts down unless 0x46C advances, so the
-        // menu sits forever even though its IDT is up (MEASURED: RIP spinning at 0xbdd5, rflags IF=1).
-        // Advanced here for EVERY PIT tick in BOTH irqchip modes; the old kernel-mode-only tick thread
-        // left split guests with a frozen clock.
-        if ticks > 0 {
-            use vm_memory::{Bytes, GuestAddress};
-            let mut raw = [0u8; 4];
-            if ctx.memory.read_slice(&mut raw, GuestAddress(0x46C)).is_ok() {
-                let b = u32::from_le_bytes(raw).wrapping_add(ticks as u32);
-                let _ = ctx.memory.write_slice(&b.to_le_bytes(), GuestAddress(0x46C));
-                if b % 18 == 0 {
-                    tracing::debug!(bda_ticks = b, ticks, "0x46C advanced");
+        let _ = ticks;
+    }
+
+    /// Advance the MC146818 periodic-interrupt phase and raise IRQ8 when PIE elapsed a period.
+    /// qemu's mc146818 has its own timer independent of the PIT, so this runs in both irqchip
+    /// modes (the BDA tick at 0x46C is the guest's INT 8 handler's job, never the VMM's).
+    pub fn advance_rtc(&mut self, ctx: &DevCtx) -> bool {
+        let now = std::time::Instant::now();
+        let ns = now.duration_since(self.rtc_last_tick).as_nanos() as u64;
+        self.rtc_last_tick = now;
+        if ns == 0 {
+            return false;
+        }
+        let fired = self.cmos.advance_periodic(ns);
+        if fired {
+            if ctx.split_irqchip {
+                self.pit_pic.set_line(8, true);
+                while let Some(vec) = self.pit_pic.pending_vector() {
+                    let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
                 }
+            } else {
+                // In-kernel IOAPIC owns GSI8; drive it as a short level pulse.
+                self.inject_irq(8, true, ctx);
+                self.inject_irq(8, false, ctx);
             }
         }
-        for _ in 0..ticks {
-            // Also offer it on the IOAPIC0 RTE2 route for guests that route the timer there.
-            if self.ioapic0.msi_for_gsi(2, true).is_some() {
-                self.inject_irq(2, true, ctx);
-                self.inject_irq(2, false, ctx);
-            } else if !ctx.split_irqchip {
-                // KERNEL-irqchip: the in-kernel IOAPIC owns GSI2. We still must deliver the userspace
-                // PIT tick, otherwise the guest gets NO periodic timer interrupt (MEASURED: qemu
-                // injects IRQ 0x20/GIS2 3319x, easy-hypervisor 0x -> macOS/Windows never advance). Drive it
-                // through inject_irq, which in kernel mode does KVM_IRQ_LINE(GSI2) to the in-kernel
-                // IOAPIC (edge pulse high then low).
-                self.inject_irq(2, true, ctx);
-                self.inject_irq(2, false, ctx);
-            }
-        }
+        fired
     }
 
     /// Reset the device model to power-on state after a guest-requested system reset (0xCF9), so
@@ -972,6 +952,7 @@ impl Devices {
         // for delay and are unaffected. Under split there is no in-kernel PIT, so this userspace
         // model is the only source of IRQ0.
         self.advance_pit(ctx);
+        self.advance_rtc(ctx);
         // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off).
         #[cfg(feature = "dev-tpm")]
         if let Some(t) = self.tpm.as_mut() {

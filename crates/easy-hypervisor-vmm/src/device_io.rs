@@ -189,6 +189,8 @@ impl Devices {
                             } else {
                                 if env_flag("EASY_HYPERVISOR_CMOSW") { eprintln!("CMOSWR rawidx={:#x} idx={:#x} v={:#x}", self.cmos.peek_raw_index(), self.cmos.peek_index(), b); }
                                 self.cmos.write_data(b);
+                                // RTC register A/B may have enabled PIE; wake the RTC timer thread.
+                                ctx.ctl.notify_pit_wake();
                             }
                         }
                         return ExitAction::Continue;

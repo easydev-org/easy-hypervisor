@@ -1184,7 +1184,9 @@ pub struct MachineConfig {
     pub serial_log: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_in: Option<String>,
-    /// Microsecond period of the host timer kick (0 = off; split-irqchip defaults to 1000).
+    /// Deprecated: accepted for backwards compatibility with existing manifests, ignored.
+    /// The VMM no longer runs a periodic host vCPU kick (qemu does not either); timers are
+    /// delivered by KVM/PIT/LAPIC/RTC device models.
     #[serde(default)]
     pub timer_tick_us: u64,
 }

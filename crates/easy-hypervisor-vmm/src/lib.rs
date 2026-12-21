@@ -411,7 +411,6 @@ pub struct MicroVm {
     #[allow(dead_code)]
     pub(crate) ecam_base: u64,
     /// The console log path, so the paced-PIT thread can wait until systemd is up before pulsing.
-    pub(crate) serial_path_for_tick: Option<String>,
     /// Which boot protocol the loaded kernel uses; the run loop picks the entry point accordingly.
     pub(crate) kernel_format: KernelFormat,
     /// The RIP the vCPU must start at (bzImage 64-bit entry, or the PVH 32-bit entry).
@@ -427,7 +426,6 @@ pub struct MicroVm {
     /// Resolved ACPI layout switches (preset + overrides).
     pub(crate) acpi_flags: easy_hypervisor_config::AcpiFlags,
     /// Host timer kick period in microseconds (0 = off).
-    pub(crate) timer_tick_us: u64,
     /// Optional GDB stub listen address (`[debug] gdb`).
     pub(crate) gdb_addr: Option<String>,
     /// The devices and their shared state (CH-style DeviceManager): every vCPU services its own

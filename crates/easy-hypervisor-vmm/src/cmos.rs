@@ -178,6 +178,23 @@ impl Cmos {
         true
     }
 
+    /// Nanoseconds until the next periodic interrupt when PIE is enabled and RS != 0, else None.
+    /// Used by the host RTC timer thread (qemu's mc146818 has its own timer, independent of the PIT).
+    pub fn next_periodic_ns(&self) -> Option<u64> {
+        if !self.periodic_enabled() {
+            return None;
+        }
+        let hz = self.periodic_hz();
+        if hz == 0 {
+            return None;
+        }
+        let period_ns = 1_000_000_000u64 / hz as u64;
+        if period_ns == 0 {
+            return None;
+        }
+        Some(period_ns.saturating_sub(self.periodic_acc_ns).max(1))
+    }
+
     /// Current latched interrupt flags (diagnostics).
     pub fn interrupt_flags(&self) -> u8 {
         self.irq_flags
