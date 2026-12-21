@@ -8,6 +8,18 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **全设备性能优化（2026-12-21，`23e50a6`）**：在同一 pod 上用 `hypervisor-bench` 完成
+> 生命周期/冷启动、CPU 单核与 1/2/4/8 核 SMP、内存带宽、8 类设备的 microvm 与 q35 四 VMM 对比，
+> 并对差距逐项归因修复：microvm net 逐包 INFO 日志降为 DEBUG（net 128→390 MB/s，2.3x qemu）、
+> microvm slirp forwarder 启用、virtio-net 去掉 EVENT_IDX、PCI/q35 virtio-blk 接入 io_uring worker
+> （blk 1408→2614 MB/s；q35 blk 1775→2270–2700 MB/s）、每 exit 快路径（envcfg TLS 缓存、HPET/RTC/
+> slirp/net/xHCI/PCI 扫描空闲跳过、UART flusher 通知合并、PCI I/O BAR 缓存）、vsock credit 批量 +
+> 64 KiB 分片、rng 零拷贝、9p 单队列、pmem IOCTL 修正。最终：CPU 单核 398M ops/s、8 核 3.10G（qemu
+> 3.17G、FC 3.05G、CH 2.90G）；membw 单核 10.9 GB/s、4 核 38.5 GB/s；冷启动 0.96 s、RSS 130 MiB；
+> 设备项 net 2.3x qemu、9p 1.7x、blk 与 qemu 持平、rng 1.6x、vsock 707 MB/s、pmem 890 MB/s。报告见
+> `hypervisor-bench/docs/performance-report.md`。全量 smoke `50876782175` **23/23 成功**（artifact
+> `17470782346` 来自 `23e50a6`）。
+>
 > **设备清理与四 VMM 性能对比（2026-12-21）**：按用户要求彻底删除 e1000/e1000e（`NicDevice` 仅剩
 > virtio-net/none；`dev-e1000` feature、`src/e1000/`、相关测试与文档全部移除），保留并增强
 > virtio-balloon / virtio-input / virtio-iommu / cloud_seed / hotplug；新增 ehyp daemon `balloon`
