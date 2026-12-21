@@ -3,6 +3,18 @@
 #![allow(unused_imports)]
 use crate::*;
 
+/// One direct-irqfd registration: the back-end's call eventfd is bound to a dedicated GSI via
+/// KVM_IRQFD, and that GSI has an MSI route pointing at the guest's MSI-X vector.
+pub struct DirectIrq {
+    pub dev: u8,
+    pub q: u32,
+    pub gsi: u32,
+    pub efd: vmm_sys_util::eventfd::EventFd,
+    pub addr: u64,
+    pub data: u32,
+    pub gen: u64,
+}
+
 /// The set of emulated devices plus their transient state. Everything an MMIO/PIO exit can touch
 /// lives here, behind the `MicroVm::devices` mutex, so ALL vCPUs (BSP and APs) service their own exits
 /// against the same instance — Cloud Hypervisor's shared-`Bus` model, without cross-vCPU forwarding.
@@ -90,6 +102,9 @@ pub struct Devices {
     pub(crate) vhost_ioeventfds: Vec<((u8, u8, u64, u32), vmm_sys_util::eventfd::EventFd)>,
     /// (dev, bar, offset, datamatch) keys whose KVM ioeventfd has already been registered.
     pub(crate) vhost_ioevent_done: std::collections::HashSet<(u8, u8, u64, u32)>,
+    /// Direct KVM_IRQFD registrations for vhost-user queues (zero-vmexit completion path):
+    /// device slot, queue, dedicated GSI, irqfd, MSI addr/data, device irq generation at install.
+    pub(crate) direct_irqfds: Vec<DirectIrq>,
     /// Keeps dup'd vhost-user call eventfds alive for the reactor / completion drain.
     pub(crate) vhost_call_fds: Vec<(u8, u8, std::os::unix::io::RawFd)>,
     /// Per-GSI KVM_IRQFD eventfds for PCI devices whose INTx is routed onto a GSI < 24 (in-kernel
@@ -346,11 +361,135 @@ impl Devices {
         self.vhost_ioevent_done.clear();
     }
 
+    /// Reconcile the direct-irqfd state of every vhost-user PCI device with its current MSI-X
+    /// configuration: for each queue with a valid MSI-X target, switch the back-end's SET_VRING_CALL
+    /// to a dedicated eventfd, install an MSI route on a dedicated GSI and register KVM_IRQFD. When
+    /// the guest changes MSI-X (generation bump), disables MSI-X or resets, update/unregister.
+    pub(crate) fn sync_vhost_direct_irqs(&mut self, ctx: &DevCtx) {
+        const DIRECT_GSI_BASE: u32 = 64;
+        const DIRECT_GSI_MAX: u32 = 192;
+        if self.pci.is_none() {
+            return;
+        }
+        let mut want: Vec<(u8, u32, Option<(u64, u32)>, u64)> = Vec::new();
+        if let Some(br) = self.pci.as_ref() {
+            for slot in br.slots.iter() {
+                if !slot.dev_obj.supports_direct_irq() {
+                    continue;
+                }
+                let targets = slot.dev_obj.direct_irq_targets();
+                let gen = slot.dev_obj.direct_irq_generation();
+                for (q, t) in targets.iter().enumerate() {
+                    want.push((slot.dev, q as u32, *t, gen));
+                }
+            }
+        }
+        // Drop entries whose device/queue is gone or no longer wants a direct irq.
+        let mut i = 0;
+        while i < self.direct_irqfds.len() {
+            let (dev, q) = (self.direct_irqfds[i].dev, self.direct_irqfds[i].q);
+            let keep = want.iter().any(|(d, qq, t, _)| *d == dev && *qq == q && t.is_some());
+            if !keep {
+                let ent = self.direct_irqfds.remove(i);
+                let _ = ctx.vm.unregister_irqfd(&ent.efd, ent.gsi);
+                let _ = ctx.ctl.remove_msi_route(&ctx.vm, ent.gsi);
+                if let Some(slot) = self.pci.as_mut().and_then(|b| b.slots.iter_mut().find(|s| s.dev == dev)) {
+                    slot.dev_obj.set_direct_irq(q as usize, false);
+                    slot.dev_obj.set_irq_offloaded(q as usize, false);
+                }
+                tracing::info!(dev, q, gsi = ent.gsi, "vhost-user direct irqfd unregistered");
+            } else {
+                i += 1;
+            }
+        }
+        // Add/update entries.
+        for (dev, q, target, gen) in want {
+            let Some((addr, data)) = target else { continue };
+            let existing = self.direct_irqfds.iter().position(|e| e.dev == dev && e.q == q);
+            if let Some(pos) = existing {
+                let (old_addr, old_data, old_gen) =
+                    (self.direct_irqfds[pos].addr, self.direct_irqfds[pos].data, self.direct_irqfds[pos].gen);
+                if old_addr == addr && old_data == data && old_gen == gen {
+                    continue;
+                }
+                let gsi = self.direct_irqfds[pos].gsi;
+                match ctx.ctl.add_msi_route(&ctx.vm, gsi, addr, data) {
+                    Ok(()) => {
+                        self.direct_irqfds[pos].addr = addr;
+                        self.direct_irqfds[pos].data = data;
+                        self.direct_irqfds[pos].gen = gen;
+                        tracing::info!(dev, q, gsi, "vhost-user direct irqfd route updated");
+                    }
+                    Err(e) => tracing::warn!(dev, q, gsi, err = %e, "direct irqfd route update failed"),
+                }
+                continue;
+            }
+            let used: std::collections::HashSet<u32> = self.direct_irqfds.iter().map(|e| e.gsi).collect();
+            let Some(gsi) = (DIRECT_GSI_BASE..DIRECT_GSI_MAX).find(|g| !used.contains(g)) else {
+                tracing::warn!(dev, q, "no free GSI for direct irqfd");
+                continue;
+            };
+            let Some(fd) = self
+                .pci
+                .as_mut()
+                .and_then(|b| b.slots.iter_mut().find(|s| s.dev == dev))
+                .and_then(|s| s.dev_obj.set_direct_irq(q as usize, true))
+            else {
+                continue;
+            };
+            // SAFETY: fd is a live eventfd owned by the front-end device; dup makes an independent
+            // descriptor referring to the same eventfd object for KVM_IRQFD.
+            let dup = unsafe { libc::dup(fd) };
+            if dup < 0 {
+                continue;
+            }
+            // SAFETY: dup is a fresh owned fd; EventFd takes ownership.
+            let efd = unsafe { <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
+            if let Err(e) = ctx.ctl.add_msi_route(&ctx.vm, gsi, addr, data) {
+                tracing::warn!(dev, q, gsi, err = %e, "direct irqfd: add_msi_route failed");
+                if let Some(slot) = self.pci.as_mut().and_then(|b| b.slots.iter_mut().find(|s| s.dev == dev)) {
+                    slot.dev_obj.set_direct_irq(q as usize, false);
+                }
+                continue;
+            }
+            if let Err(e) = ctx.vm.register_irqfd(&efd, gsi) {
+                tracing::warn!(dev, q, gsi, err = %e, "direct irqfd: register_irqfd failed");
+                let _ = ctx.ctl.remove_msi_route(&ctx.vm, gsi);
+                if let Some(slot) = self.pci.as_mut().and_then(|b| b.slots.iter_mut().find(|s| s.dev == dev)) {
+                    slot.dev_obj.set_direct_irq(q as usize, false);
+                }
+                continue;
+            }
+            if let Some(slot) = self.pci.as_mut().and_then(|b| b.slots.iter_mut().find(|s| s.dev == dev)) {
+                slot.dev_obj.set_irq_offloaded(q as usize, true);
+            }
+            self.direct_irqfds.push(DirectIrq { dev, q, gsi, efd, addr, data, gen });
+            tracing::info!(dev, q, gsi, addr = format!("{addr:#x}"), data, "vhost-user direct irqfd registered");
+        }
+    }
+
+    /// Tear down every direct irqfd (device reset / shutdown).
+    pub(crate) fn clear_direct_irqs(&mut self, ctx: &DevCtx) {
+        for ent in self.direct_irqfds.drain(..) {
+            let _ = ctx.vm.unregister_irqfd(&ent.efd, ent.gsi);
+            let _ = ctx.ctl.remove_msi_route(&ctx.vm, ent.gsi);
+            if let Some(slot) = self.pci.as_mut().and_then(|b| b.slots.iter_mut().find(|s| s.dev == ent.dev)) {
+                slot.dev_obj.set_direct_irq(ent.q as usize, false);
+                slot.dev_obj.set_irq_offloaded(ent.q as usize, false);
+            }
+        }
+    }
+
     /// Completion (call) eventfds of PCI vhost-user devices, for the run-loop reactor to watch so
     /// a backend completion wakes a HLT-parked vCPU.
     pub(crate) fn pci_completion_watch_fds(
         &self,
-    ) -> Vec<(u32, std::os::unix::io::RawFd, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+    ) -> Vec<(
+        u32,
+        std::os::unix::io::RawFd,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    )> {
         let mut out = Vec::new();
         if let Some(br) = self.pci.as_ref() {
             for slot in br.slots.iter() {
@@ -726,7 +865,11 @@ impl Devices {
         if ctx.ctl.device_reset_pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.reset_devices();
             self.unregister_vhost_ioevents(ctx);
+            self.clear_direct_irqs(ctx);
         }
+        // Keep vhost-user direct-irqfd routes in sync with the guest's MSI-X table (cheap: only
+        // does work when a generation/target changed or a queue became ready).
+        self.sync_vhost_direct_irqs(ctx);
         // Pump typed serial input into the UART RX FIFO every loop (not only when the guest happens to
         // read the UART). A getty blocked in read() waits for the RX-data-available interrupt; if we
         // only fed bytes on a guest read, the guest would be asleep and never read -> deadlock, so

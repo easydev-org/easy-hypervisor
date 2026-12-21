@@ -659,6 +659,7 @@ fn setup_irqchip(
         }
         let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len())
             .map_err(|e| VmmError::Kvm(e.to_string()))?;
+        let mut saved: Vec<kvm_bindings::kvm_irq_routing_entry> = Vec::with_capacity(routes.len());
         for (slot, &(gsi, chip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
             slot.gsi = gsi;
             slot.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
@@ -666,9 +667,11 @@ fn setup_irqchip(
             slot.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
                 irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip: chip, pin },
             };
+            saved.push(*slot);
         }
         vm.set_gsi_routing(&routing)
             .map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
+        ctl.set_base_routes(saved);
         tracing::info!(count = routes.len(), "gsi routing installed");
     } else {
         // SPLIT IRQCHIP: qemu still installs GSI routing — one MSI route per IOAPIC pin (GSI 0..23),
@@ -700,6 +703,7 @@ fn setup_irqchip(
         }
         vm.set_gsi_routing(&routing)
             .map_err(|e| VmmError::Kvm(format!("set_gsi_routing(split): {e}")))?;
+        ctl.set_base_routes(entries);
         tracing::info!("split gsi routing installed (24 MSI routes to LAPIC)");
     }
 

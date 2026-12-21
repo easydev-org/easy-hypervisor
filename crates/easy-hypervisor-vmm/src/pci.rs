@@ -585,8 +585,40 @@ pub trait PciDeviceInfo: Send {
     /// call fds written by the back-end): (queue, raw fd, pending completion bitmask).
     fn completion_watch_fds(
         &self,
-    ) -> Vec<(u32, std::os::unix::io::RawFd, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+    ) -> Vec<(
+        u32,
+        std::os::unix::io::RawFd,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    )> {
         Vec::new()
+    }
+    /// Per-queue MSI message (address, data) when the device's completion interrupt for that queue
+    /// can be delivered by a direct KVM IRQFD; None for queues without a valid MSI-X target or for
+    /// devices that do not support offloaded interrupts.
+    fn direct_irq_targets(&self) -> Vec<Option<(u64, u32)>> {
+        Vec::new()
+    }
+    /// Enable/disable the direct-irqfd marker for queue `q`.
+    fn set_irq_offloaded(&mut self, _q: usize, _active: bool) {}
+    /// True when the completion interrupt for queue `q` is offloaded to a KVM IRQFD (the software
+    /// transport must not also raise an MSI/INTx for it).
+    fn irq_offloaded(&self, _q: usize) -> bool {
+        false
+    }
+    /// True when the device supports direct-irqfd delivery (vhost-user data plane).
+    fn supports_direct_irq(&self) -> bool {
+        false
+    }
+    /// Switch queue `q`'s completion eventfd to/from direct KVM IRQFD delivery (returns the fd to
+    /// register when `on`, None on failure/unsupported).
+    fn set_direct_irq(&mut self, _q: usize, _on: bool) -> Option<std::os::unix::io::RawFd> {
+        None
+    }
+    /// Monotonic generation of the device's MSI-X configuration; bumped on guest MSI-X writes so the
+    /// machine knows when to refresh direct-irqfd routes.
+    fn direct_irq_generation(&self) -> u64 {
+        0
     }
     /// Route this device's DMA through the virtio-iommu state as endpoint `endpoint` (PCI BDF).
     fn set_iommu(

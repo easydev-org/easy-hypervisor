@@ -72,9 +72,16 @@ pub struct VhostUserFront {
     kicks: Vec<Option<CallFd>>,
     /// Per-queue error eventfds handed to the back-end via SET_VRING_ERR.
     errs: Vec<Option<CallFd>>,
+    /// Per-queue call eventfds for the direct-irqfd path (created lazily by `set_direct_irq`).
+    /// When present the back-end's SET_VRING_CALL is switched to this fd and the fd is registered
+    /// with KVM_IRQFD on a dedicated MSI route, so completions bypass the reactor.
+    direct_calls: Vec<Option<CallFd>>,
     /// Pending completion queue bitmask, set by the run-loop reactor after it drains a call
     /// eventfd (so the eventfd is not read twice and the completion is not lost).
     pending: Arc<AtomicU64>,
+    /// Per-queue direct-irqfd mask: bit q set => queue q's call eventfd is registered as KVM_IRQFD
+    /// on a dedicated MSI route, so the reactor must not report a software completion.
+    direct: Arc<AtomicU64>,
     /// Last completed queue reported by `poll`.
     last_q: AtomicUsize,
     /// Device feature bits offered to the guest (subset of the back-end's features).
@@ -108,7 +115,9 @@ impl VhostUserFront {
             calls: (0..nq).map(|_| mk()).collect(),
             kicks: (0..nq).map(|_| mk()).collect(),
             errs: (0..nq).map(|_| mk()).collect(),
+            direct_calls: (0..nq).map(|_| None).collect(),
             pending: Arc::new(AtomicU64::new(0)),
+            direct: Arc::new(AtomicU64::new(0)),
             last_q: AtomicUsize::new(0),
             features,
             qcfg: vec![(0, 0, 0, 0); nq],
@@ -144,14 +153,16 @@ impl VhostUserFront {
     }
 
     /// Call eventfds exposed to the run-loop reactor for completion wakeups: (queue, fd, pending
-    /// bitmask). The reactor drains the eventfd, sets bit `q` in the mask, and wakes the vCPU.
-    pub fn call_watch_fds(&self) -> Vec<(u32, RawFd, Arc<AtomicU64>)> {
+    /// bitmask, direct-irqfd mask). The reactor drains the eventfd, sets bit `q` in the pending
+    /// mask, and wakes the vCPU; when bit `q` is set in the direct mask the queue's completion is
+    /// delivered by KVM_IRQFD and the reactor only wakes the vCPU for bookkeeping.
+    pub fn call_watch_fds(&self) -> Vec<(u32, RawFd, Arc<AtomicU64>, Arc<AtomicU64>)> {
         self.calls
             .iter()
             .enumerate()
             .filter_map(|(q, c)| {
                 c.as_ref()
-                    .map(|c| (q as u32, c.fd, self.pending.clone()))
+                    .map(|c| (q as u32, c.fd, self.pending.clone(), self.direct.clone()))
             })
             .collect()
     }
@@ -218,7 +229,13 @@ impl VhostUserFront {
         if !self.ensure_backend() {
             return false;
         }
-        let Some(call_fd) = self.calls.get(q).and_then(|c| c.as_ref()).map(|c| c.fd) else {
+        let call_fd = self
+            .direct_calls
+            .get(q)
+            .and_then(|c| c.as_ref())
+            .or_else(|| self.calls.get(q).and_then(|c| c.as_ref()))
+            .map(|c| c.fd);
+        let Some(call_fd) = call_fd else {
             tracing::warn!(q, "vhost-user: no call eventfd for queue");
             return false;
         };
@@ -448,6 +465,42 @@ impl VhostUserFront {
         }
     }
 
+    /// Switch queue `q` to direct KVM IRQFD delivery (`on=true`): create a dedicated call eventfd
+    /// (if needed), re-send SET_VRING_CALL with it, and return the raw fd for the machine to
+    /// register with KVM_IRQFD. `on=false` switches back to the reactor-watched call fd.
+    pub fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<RawFd> {
+        if q >= self.calls.len() {
+            return None;
+        }
+        if on {
+            if self.direct_calls[q].is_none() {
+                let fd = new_eventfd().ok()?;
+                self.direct_calls[q] = Some(CallFd { fd });
+            }
+            let fd = self.direct_calls[q].as_ref()?.fd;
+            if let Some(c) = self.client.as_ref() {
+                if let Err(e) = c.set_vring_call(q as u32, fd) {
+                    tracing::warn!(q, err = %e, "vhost-user: SET_VRING_CALL (direct) failed");
+                    return None;
+                }
+            }
+            Some(fd)
+        } else {
+            let fd = self.calls.get(q).and_then(|c| c.as_ref()).map(|c| c.fd)?;
+            if let Some(c) = self.client.as_ref() {
+                let _ = c.set_vring_call(q as u32, fd);
+            }
+            self.direct_calls[q] = None;
+            None
+        }
+    }
+
+    /// The raw direct call-eventfd for queue `q`, if currently allocated (used by the machine to
+    /// re-register KVM_IRQFD after a reconnect).
+    pub fn direct_call_fd(&self, q: usize) -> Option<RawFd> {
+        self.direct_calls.get(q).and_then(|c| c.as_ref()).map(|c| c.fd)
+    }
+
     /// Snapshot quiesce: disable every programmed queue at the back-end and record its current
     /// last-avail cursor (`GET_VRING_BASE`). The connection is kept open; `resume_after_snapshot`
     /// re-enables the queues (or reconnects and reprograms them if the link was lost).
@@ -612,7 +665,7 @@ impl VirtioDevice for VhostUserNet {
     fn kick_fds(&self) -> Vec<(u32, RawFd)> {
         self.front.kick_fds()
     }
-    fn call_watch_fds(&self) -> Vec<(u32, RawFd, Arc<AtomicU64>)> {
+    fn call_watch_fds(&self) -> Vec<(u32, RawFd, Arc<AtomicU64>, Arc<AtomicU64>)> {
         self.front.call_watch_fds()
     }
     fn kind(&self) -> Option<&'static str> {
@@ -637,6 +690,22 @@ impl VirtioDevice for VhostUserNet {
     }
     fn vhost_user_status(&self) -> Option<String> {
         Some(self.front.status_json("virtio-net", self.queues.len()))
+    }
+    fn supports_direct_irq(&self) -> bool {
+        true
+    }
+    fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<RawFd> {
+        self.front.set_direct_irq(q, on)
+    }
+    fn irq_offloaded(&self, q: usize) -> bool {
+        self.front.direct.load(Ordering::Relaxed) & (1u64 << q) != 0
+    }
+    fn set_irq_offloaded(&mut self, q: usize, active: bool) {
+        if active {
+            self.front.direct.fetch_or(1u64 << q, Ordering::SeqCst);
+        } else {
+            self.front.direct.fetch_and(!(1u64 << q), Ordering::SeqCst);
+        }
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
@@ -760,7 +829,7 @@ impl VirtioDevice for VhostUserVsock {
     fn kick_fds(&self) -> Vec<(u32, RawFd)> {
         self.front.kick_fds()
     }
-    fn call_watch_fds(&self) -> Vec<(u32, RawFd, Arc<AtomicU64>)> {
+    fn call_watch_fds(&self) -> Vec<(u32, RawFd, Arc<AtomicU64>, Arc<AtomicU64>)> {
         self.front.call_watch_fds()
     }
     fn kind(&self) -> Option<&'static str> {
@@ -785,6 +854,22 @@ impl VirtioDevice for VhostUserVsock {
     }
     fn vhost_user_status(&self) -> Option<String> {
         Some(self.front.status_json("virtio-vsock", self.queues.len()))
+    }
+    fn supports_direct_irq(&self) -> bool {
+        true
+    }
+    fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<RawFd> {
+        self.front.set_direct_irq(q, on)
+    }
+    fn irq_offloaded(&self, q: usize) -> bool {
+        self.front.direct.load(Ordering::Relaxed) & (1u64 << q) != 0
+    }
+    fn set_irq_offloaded(&mut self, q: usize, active: bool) {
+        if active {
+            self.front.direct.fetch_or(1u64 << q, Ordering::SeqCst);
+        } else {
+            self.front.direct.fetch_and(!(1u64 << q), Ordering::SeqCst);
+        }
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         let (_cfg_dirty, vring_err, disc) = self.front.take_backend_events();
@@ -969,7 +1054,7 @@ mod tests {
         assert!(kicks.iter().all(|(_, fd)| *fd >= 0));
         let calls = d.front.call_watch_fds();
         assert_eq!(calls.len(), 2, "one call eventfd per queue");
-        assert_eq!(calls.iter().map(|(q, _, _)| *q).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(calls.iter().map(|(q, _, _, _)| *q).collect::<Vec<_>>(), vec![0, 1]);
         // Through the modern-PCI transport the specs land at BAR0 NOTIFY_OFF + queue, datamatch=q.
         let p = VirtioPci::new(
             VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
@@ -1374,6 +1459,100 @@ mod tests {
         assert!(s.contains("\"kind\":\"virtio-net\""), "{s}");
         assert!(s.contains("\"state\":\"disconnected\""), "{s}");
         assert!(s.contains("\"socket\":\"/nonexistent.sock\""), "{s}");
+    }
+
+
+    /// Direct irqfd path: set_direct_irq(true) re-sends SET_VRING_CALL with a fresh eventfd and
+    /// returns it; set_direct_irq(false) switches back to the reactor call fd.
+    #[test]
+    fn direct_irq_switches_call_fd() {
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-direct-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut call_fds: Vec<i32> = Vec::new();
+            loop {
+                let m = match vhost_user::recv_msg(&s) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                match m.request {
+                    vhost_user::GET_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_FEATURES, 0x1_0000_0001));
+                    }
+                    vhost_user::GET_PROTOCOL_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_PROTOCOL_FEATURES, 0));
+                    }
+                    vhost_user::GET_QUEUE_NUM => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_QUEUE_NUM, 2));
+                    }
+                    vhost_user::SET_VRING_CALL => {
+                        if let Some(&fd) = m.fds.first() {
+                            call_fds.push(fd);
+                        }
+                    }
+                    _ => {}
+                }
+                for fd in m.fds {
+                    if m.request != vhost_user::SET_VRING_CALL {
+                        // SAFETY: received fd owned by us.
+                        unsafe { libc::close(fd) };
+                    }
+                }
+            }
+            call_fds
+        });
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        d.queues[0].set_num(8);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        d.queues[0].set_ready(true);
+        assert!(!d.notify(0, &m));
+        assert!(d.front.programmed[0]);
+        assert!(d.supports_direct_irq());
+        let fd1 = d.set_direct_irq(0, true).expect("direct call fd");
+        assert!(fd1 >= 0);
+        assert!(d.front.direct_call_fd(0).is_some());
+        // Switching back returns None and restores the reactor call fd.
+        assert!(d.set_direct_irq(0, false).is_none());
+        assert!(d.front.direct_call_fd(0).is_none());
+        // MSI-X target requires MSI-X enabled + vector programmed; use the transport API.
+        {
+            use crate::pci::PciDevice;
+            let mut p = VirtioPci::new(
+                VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
+                21,
+            );
+            // Not enabled yet: no targets.
+            assert!(p.direct_irq_targets().iter().all(|t| t.is_none()));
+            // Enable MSI-X via the capability's Message Control (config offset 0x87) and program
+            // entry 1 (queue 0 vector) in BAR1 + queue_msix_vector=1 via common cfg 0x16.
+            p.config_write(0x87, 0x80);
+            let mut tbl = [0u8; 16];
+            tbl[0..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+            tbl[8..12].copy_from_slice(&0x0045u32.to_le_bytes());
+            p.mmio_write(1, 16, &tbl, &m);
+            p.mmio_write(0, 0x1a, &1u16.to_le_bytes(), &m); // queue_msix_vector
+            let targets = p.direct_irq_targets();
+            assert_eq!(targets[0], Some((0xfee0_0000, 0x45)), "queue 0 target");
+            assert!(targets[1].is_none());
+        }
+        drop(d);
+        let fds = h.join().unwrap();
+        assert!(fds.len() >= 3, "SET_VRING_CALL sent for program + direct on + direct off: {fds:?}");
+        for fd in fds {
+            // SAFETY: received fds owned by the backend thread copy.
+            unsafe { libc::close(fd) };
+        }
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[test]

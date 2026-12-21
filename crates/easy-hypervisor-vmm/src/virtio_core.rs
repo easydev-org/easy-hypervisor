@@ -83,7 +83,12 @@ pub trait VirtioDevice: Send {
     /// `q` in the mask, and wakes the vCPU; `poll` then consumes the bit.
     fn call_watch_fds(
         &self,
-    ) -> Vec<(u32, std::os::unix::io::RawFd, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+    ) -> Vec<(
+        u32,
+        std::os::unix::io::RawFd,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    )> {
         Vec::new()
     }
     /// Config name used in `[virtio.iommu] devices` (e.g. "virtio-blk"), or None when the device
@@ -110,6 +115,24 @@ pub trait VirtioDevice: Send {
     fn resume_after_snapshot(&mut self) {}
     /// JSON status for the daemon's `vhost_user_status` command (None for non-offloaded devices).
     fn vhost_user_status(&self) -> Option<String> {
+        None
+    }
+    /// True when this device's completion interrupt for queue `q` is delivered by a KVM IRQFD
+    /// registered directly on the call eventfd (zero-vmexit path), so the transport must not also
+    /// raise a software MSI/INTx for it.
+    fn irq_offloaded(&self, _q: usize) -> bool {
+        false
+    }
+    /// Enable/disable the direct-irqfd marker for queue `q`.
+    fn set_irq_offloaded(&mut self, _q: usize, _active: bool) {}
+    /// True when the device can use direct irqfd delivery (vhost-user data plane).
+    fn supports_direct_irq(&self) -> bool {
+        false
+    }
+    /// Switch queue `q`'s completion eventfd between the reactor path (`on=false`) and a dedicated
+    /// direct-irqfd eventfd (`on=true`, returns the raw fd to register with KVM_IRQFD). Returns
+    /// None when the switch cannot be made (e.g. back-end not connected).
+    fn set_direct_irq(&mut self, _q: usize, _on: bool) -> Option<std::os::unix::io::RawFd> {
         None
     }
 }
@@ -293,6 +316,9 @@ pub struct VirtioPci<D: VirtioDevice> {
     deassert: bool,
     intx_asserted: bool,
     intx_last: Option<std::time::Instant>,
+    /// Bumped whenever the guest changes anything that affects direct-irqfd MSI routing (MSI-X
+    /// enable, table entries, queue vectors).
+    irq_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<D: VirtioDevice> VirtioPci<D> {
@@ -319,6 +345,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
             deassert: false,
             intx_asserted: false,
             intx_last: None,
+            irq_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -441,6 +468,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
                 if qi < self.queue_msix_vector.len() {
                     self.queue_msix_vector[qi] = v;
                 }
+                self.irq_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             CommonWrite::SetQueueAddr { which, high, word } => {
                 let q = &mut self.inner.queues_mut()[qi];
@@ -456,6 +484,11 @@ impl<D: VirtioDevice> VirtioPci<D> {
 
     /// Raise the completion interrupt for queue `qidx`: MSI-X if enabled, else INTx if allowed.
     fn raise_queue(&mut self, qidx: usize) {
+        // Direct-irqfd delivery: the back-end's call eventfd is registered as KVM_IRQFD on a
+        // dedicated MSI route, so the interrupt was already injected without this software path.
+        if self.inner.irq_offloaded(qidx) {
+            return;
+        }
         if self.msix_enable && !self.msix_function_mask {
             if let Some(msg) = pc::msi_for(
                 &self.msix_table,
@@ -585,6 +618,7 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         if off == MSIX_CAP_AT + 3 {
             self.msix_enable = val & 0x80 != 0;
             self.msix_function_mask = val & 0x40 != 0;
+            self.irq_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
     fn gsi(&self) -> Option<u32> {
@@ -640,8 +674,44 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     }
     fn completion_watch_fds(
         &self,
-    ) -> Vec<(u32, RawFd, std::sync::Arc<std::sync::atomic::AtomicU64>)> {
+    ) -> Vec<(
+        u32,
+        RawFd,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    )> {
         self.inner.call_watch_fds()
+    }
+    fn irq_offloaded(&self, q: usize) -> bool {
+        self.inner.irq_offloaded(q)
+    }
+    fn set_irq_offloaded(&mut self, q: usize, active: bool) {
+        self.inner.set_irq_offloaded(q, active)
+    }
+    fn supports_direct_irq(&self) -> bool {
+        self.inner.supports_direct_irq()
+    }
+    fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<RawFd> {
+        self.inner.set_direct_irq(q, on)
+    }
+    fn direct_irq_generation(&self) -> u64 {
+        self.irq_gen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn direct_irq_targets(&self) -> Vec<Option<(u64, u32)>> {
+        let nq = self.num_queues();
+        let mut out = vec![None; nq];
+        for q in 0..nq {
+            if let Some(msg) = pc::msi_for(
+                &self.msix_table,
+                &self.queue_msix_vector,
+                q,
+                self.msix_enable,
+                self.msix_function_mask,
+            ) {
+                out[q] = Some(msg);
+            }
+        }
+        out
     }
     fn prepare_snapshot(&mut self) {
         self.inner.prepare_snapshot();
@@ -788,6 +858,7 @@ impl<D: VirtioDevice> PciDevice<GuestMemoryMmap> for VirtioPci<D> {
     ) {
         if bar == 1 {
             pc::msix_bar_write(&mut self.msix_table, offset, data);
+            self.irq_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return;
         }
         match pc::classify(offset) {

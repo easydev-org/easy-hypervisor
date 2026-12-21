@@ -62,6 +62,13 @@ pub struct VmContext {
     pub(crate) wake_kick: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Dedicated wake eventfd for the split-mode PIT timer thread (separate from `wake_fd`).
     pub(crate) pit_wake_fd: OnceLock<std::os::unix::io::RawFd>,
+    /// Base GSI routing table installed at VM creation (kept so dynamic routes can be added without
+    /// losing the IRQCHIP/PIC/MSI reservations). Serialized by `routes_lock`.
+    pub(crate) base_routes: Mutex<Vec<kvm_bindings::kvm_irq_routing_entry>>,
+    /// Extra MSI routes added at runtime for direct irqfd vhost-user queues: GSI -> route entry.
+    pub(crate) dyn_routes: Mutex<std::collections::BTreeMap<u32, kvm_bindings::kvm_irq_routing_entry>>,
+    /// Serializes `KVM_SET_GSI_ROUTING` updates from the BSP and the reactor thread.
+    pub(crate) routes_lock: Mutex<()>,
 }
 
 impl Default for VmContext {
@@ -95,7 +102,74 @@ impl VmContext {
             wake_fd: OnceLock::new(),
             wake_kick: OnceLock::new(),
             pit_wake_fd: OnceLock::new(),
+            base_routes: Mutex::new(Vec::new()),
+            dyn_routes: Mutex::new(std::collections::BTreeMap::new()),
+            routes_lock: Mutex::new(()),
         }
+    }
+
+    /// Remember the base GSI routing table (called right after it is installed at VM creation).
+    pub(crate) fn set_base_routes(&self, entries: Vec<kvm_bindings::kvm_irq_routing_entry>) {
+        *self.base_routes.lock().unwrap_or_else(|e| e.into_inner()) = entries;
+    }
+
+    /// Add or replace a dynamic MSI route for `gsi` and push the combined table to KVM.
+    pub(crate) fn add_msi_route(
+        &self,
+        vm: &kvm_ioctls::VmFd,
+        gsi: u32,
+        addr: u64,
+        data: u32,
+    ) -> Result<(), kvm_ioctls::Error> {
+        let mut entry: kvm_bindings::kvm_irq_routing_entry = Default::default();
+        entry.gsi = gsi;
+        entry.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
+        entry.u.msi = kvm_bindings::kvm_irq_routing_msi {
+            address_lo: (addr & 0xffff_ffff) as u32,
+            address_hi: (addr >> 32) as u32,
+            data,
+            ..Default::default()
+        };
+        self.dyn_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(gsi, entry);
+        self.install_routes(vm)
+    }
+
+    /// Remove a dynamic MSI route (keeps the base table intact).
+    pub(crate) fn remove_msi_route(&self, vm: &kvm_ioctls::VmFd, gsi: u32) -> Result<(), kvm_ioctls::Error> {
+        self.dyn_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&gsi);
+        self.install_routes(vm)
+    }
+
+    /// Push `base_routes + dyn_routes` to KVM. `base_routes` may be empty (split-irqchip machines
+    /// populate it from the 24 reservation routes installed at creation).
+    pub(crate) fn install_routes(&self, vm: &kvm_ioctls::VmFd) -> Result<(), kvm_ioctls::Error> {
+        let _g = self.routes_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all: Vec<kvm_bindings::kvm_irq_routing_entry> =
+            self.base_routes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let dynr = self.dyn_routes.lock().unwrap_or_else(|e| e.into_inner());
+        for e in dynr.values() {
+            // Replace an existing entry with the same GSI (e.g. the split reservation route).
+            if let Some(slot) = all.iter_mut().find(|x| x.gsi == e.gsi) {
+                *slot = *e;
+            } else {
+                all.push(*e);
+            }
+        }
+        if all.is_empty() {
+            return Ok(());
+        }
+        let mut routing = kvm_bindings::KvmIrqRouting::new(all.len())
+            .map_err(|_| kvm_ioctls::Error::new(libc::EINVAL))?;
+        for (slot, ent) in routing.as_mut_slice().iter_mut().zip(all.iter()) {
+            *slot = *ent;
+        }
+        vm.set_gsi_routing(&routing)
     }
 
     /// Kick the BSP out of KVM_RUN with a direct SIGUSR1. No-op before the run loop records its tid.

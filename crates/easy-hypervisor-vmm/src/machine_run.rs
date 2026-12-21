@@ -1243,7 +1243,7 @@ impl MicroVm {
                             Err(_) => return,
                         };
                         let handle = rt.handle().clone();
-                        for (q, fd, pending) in call_watches {
+                        for (q, fd, pending, direct) in call_watches {
                             // SAFETY: fd is a live eventfd owned by the front-end device.
                             let dup = unsafe { libc::dup(fd) };
                             if dup < 0 {
@@ -1275,8 +1275,14 @@ impl MicroVm {
                                         )
                                     };
                                     if n == 8 {
-                                        pending.fetch_or(1u64 << q, std::sync::atomic::Ordering::Relaxed);
-                                        ctl_wake.kick_bsp();
+                                        // A queue switched to direct KVM_IRQFD delivery has its
+                                        // interrupt injected by KVM from the dedicated call eventfd;
+                                        // the reactor only drains its old (reactor) call fd so a
+                                        // stale event does not leave the vCPU kicked forever.
+                                        if direct.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << q) == 0 {
+                                            pending.fetch_or(1u64 << q, std::sync::atomic::Ordering::Relaxed);
+                                            ctl_wake.kick_bsp();
+                                        }
                                     }
                                 }
                             });
