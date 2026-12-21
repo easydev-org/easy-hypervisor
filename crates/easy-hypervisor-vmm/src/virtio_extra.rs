@@ -261,6 +261,85 @@ pub(crate) fn build_mem_pci(
     Ok(Box::new(crate::virtio_core::VirtioPci::new(core, gsi)))
 }
 
+/// Build a generic vhost-user device (`[virtio.vhost-user]`) as a PCI device.
+pub(crate) fn build_vhost_user_generic_pci(
+    config: &MachineConfig,
+    gsi: u32,
+) -> Result<Box<dyn PciDevice>, VmmError> {
+    let vh = config
+        .virtio
+        .vhost_user
+        .as_ref()
+        .ok_or_else(|| VmmError::Load("[virtio.vhost-user] is not configured".into()))?;
+    let cfg = parse_hex(&vh.config_hex);
+    let mut fw0 = 0u32;
+    for f in &vh.features {
+        let f = f.trim();
+        if let Ok(bit) = f.parse::<u32>() {
+            if bit < 32 {
+                fw0 |= 1 << bit;
+            }
+        }
+    }
+    let fe = crate::virtio_vhost_user::VhostUserGeneric::new(
+        &vh.socket,
+        vh.device_id,
+        vh.num_queues,
+        vh.config_size,
+        cfg,
+        fw0,
+        crate::guest_mem::current(),
+    );
+    Ok(Box::new(crate::virtio_core::VirtioPci::new(fe, gsi)))
+}
+
+/// Build a generic vhost-user device (`[virtio.vhost-user]`) as an MMIO device.
+pub(crate) fn build_vhost_user_generic_mmio(
+    config: &MachineConfig,
+    gsi: u32,
+) -> Result<Box<dyn crate::virtio_dev::MmioVirtio>, VmmError> {
+    let vh = config
+        .virtio
+        .vhost_user
+        .as_ref()
+        .ok_or_else(|| VmmError::Load("[virtio.vhost-user] is not configured".into()))?;
+    let cfg = parse_hex(&vh.config_hex);
+    let mut fw0 = 0u32;
+    for f in &vh.features {
+        let f = f.trim();
+        if let Ok(bit) = f.parse::<u32>() {
+            if bit < 32 {
+                fw0 |= 1 << bit;
+            }
+        }
+    }
+    let fe = crate::virtio_vhost_user::VhostUserGeneric::new(
+        &vh.socket,
+        vh.device_id,
+        vh.num_queues,
+        vh.config_size,
+        cfg,
+        fw0,
+        crate::guest_mem::current(),
+    );
+    Ok(Box::new(crate::virtio_core::VirtioMmio::new(fe, gsi)))
+}
+
+/// Parse an even-length hex string into bytes (empty -> empty).
+pub(crate) fn parse_hex(h: &str) -> Vec<u8> {
+    let h = h.trim();
+    let mut out = Vec::with_capacity(h.len() / 2);
+    let b = h.as_bytes();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        let hi = (b[i] as char).to_digit(16).unwrap_or(0) as u8;
+        let lo = (b[i + 1] as char).to_digit(16).unwrap_or(0) as u8;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    out
+}
+
 /// Build the PCI device for `name` (one of `config.virtio.enabled_names()`), using `gsi` as its
 /// legacy INTx line. Returns a loud error when the device model is not compiled in or not yet
 /// implemented on this transport.
@@ -348,6 +427,7 @@ pub(crate) fn build_pci_extra_iommu(
         }
         #[cfg(not(feature = "dev-virtio-fs"))]
         "virtio-fs" => Err(crate::device_support::missing("dev-virtio-fs", "virtio-fs")),
+        "virtio-vhost-user" => build_vhost_user_generic_pci(config, gsi),
         #[cfg(feature = "dev-virtio-iommu")]
         "virtio-iommu" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
             match iommu {

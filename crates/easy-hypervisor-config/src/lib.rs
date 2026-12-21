@@ -905,6 +905,54 @@ impl Default for VirtioMemConfig {
     }
 }
 
+/// `[vhost_user]`: a generic vhost-user device: any virtio device id whose data plane is handled
+/// by an external vhost-user back-end, without a dedicated front-end in ehyp. The front-end only
+/// provides the transport + config/queue handshake (`VhostUserGeneric`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VhostUserGenericConfig {
+    /// Virtio device id (virtio spec §5: net=1, blk=2, ... snd=25, i2c=34, gpio=38, spi=45).
+    #[serde(default)]
+    pub device_id: u32,
+    /// Number of virtqueues (1..=32).
+    #[serde(default = "default_one_u16")]
+    pub num_queues: u16,
+    /// Device config space size in bytes (0..=4096).
+    #[serde(default)]
+    pub config_size: u32,
+    /// Initial device config bytes (hex, optional; padded/truncated to config_size).
+    #[serde(default)]
+    pub config_hex: String,
+    /// PCI slot (optional; only on the PCI transport).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// Transport: auto (PCI on pc machines, mmio on microvm), pci, or mmio.
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    /// Unix socket of the vhost-user back-end.
+    #[serde(default)]
+    pub socket: String,
+    /// Optional comma-separated feature bit list/word0 override offered to the guest (default:
+    /// just VIRTIO_F_VERSION_1).
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+impl Default for VhostUserGenericConfig {
+    fn default() -> Self {
+        VhostUserGenericConfig {
+            device_id: 0,
+            num_queues: 1,
+            config_size: 0,
+            config_hex: String::new(),
+            slot: None,
+            transport: VirtioTransport::Auto,
+            socket: String::new(),
+            features: Vec::new(),
+        }
+    }
+}
+
 /// `[virtio]`: extra virtio devices beyond the built-in storage/display/network/input ones. Every
 /// device defaults to disabled; enabled devices are placed on the machine's default transport
 /// (PCI for q35/i440fx, MMIO for microvm/firecracker) unless `transport` says otherwise.
@@ -929,6 +977,9 @@ pub struct VirtioConfig {
     pub pmem: VirtioPmemConfig,
     #[serde(default)]
     pub mem: VirtioMemConfig,
+    /// Generic vhost-user device (`[virtio.vhost-user]`), optional.
+    #[serde(default, rename = "vhost-user", skip_serializing_if = "Option::is_none")]
+    pub vhost_user: Option<VhostUserGenericConfig>,
 }
 
 impl VirtioConfig {
@@ -944,6 +995,7 @@ impl VirtioConfig {
         if self.iommu.enabled { v.push("virtio-iommu"); }
         if self.pmem.enabled { v.push("virtio-pmem"); }
         if self.mem.enabled { v.push("virtio-mem"); }
+        if self.vhost_user.is_some() { v.push("virtio-vhost-user"); }
         v
     }
     pub fn any_enabled(&self) -> bool {
@@ -961,6 +1013,7 @@ impl VirtioConfig {
             "virtio-iommu" => self.iommu.slot,
             "virtio-pmem" => self.pmem.slot,
             "virtio-mem" => self.mem.slot,
+            "virtio-vhost-user" => self.vhost_user.as_ref().and_then(|v| v.slot),
             _ => None,
         }
     }
@@ -976,6 +1029,7 @@ impl VirtioConfig {
             "virtio-iommu" => self.iommu.transport,
             "virtio-pmem" => self.pmem.transport,
             "virtio-mem" => self.mem.transport,
+            "virtio-vhost-user" => self.vhost_user.as_ref().map(|v| v.transport).unwrap_or(VirtioTransport::Auto),
             _ => VirtioTransport::Auto,
         }
     }
@@ -1369,6 +1423,36 @@ impl MachineConfig {
                 anyhow::bail!("[virtio.fs] backend = \"vhost-user\" needs `socket`");
             }
 
+        }
+        if let Some(vh) = &self.virtio.vhost_user {
+            if vh.device_id == 0 || vh.device_id > 0x3f {
+                anyhow::bail!("[vhost_user] device_id {} is outside 1..=63", vh.device_id);
+            }
+            if vh.num_queues == 0 || vh.num_queues > 32 {
+                anyhow::bail!("[vhost_user] num_queues must be 1..=32 (got {})", vh.num_queues);
+            }
+            if vh.config_size > 4096 {
+                anyhow::bail!("[vhost_user] config_size must be <= 4096 (got {})", vh.config_size);
+            }
+            if vh.socket.is_empty() {
+                anyhow::bail!("[vhost_user] needs `socket = \"/path/to/backend.sock\"`");
+            }
+            if !matches!(self.memory.backend, MemoryBackend::Memfd | MemoryBackend::Hugetlbfs) {
+                anyhow::bail!(
+                    "[vhost_user] needs [memory] backend = \"memfd\" or \"hugetlbfs\""
+                );
+            }
+            if !vh.config_hex.is_empty() {
+                let h = vh.config_hex.trim();
+                if h.len() % 2 != 0 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+                    anyhow::bail!("[vhost_user] config_hex must be an even-length hex string");
+                }
+            }
+            if let Some(slot) = vh.slot {
+                if slot > 31 {
+                    anyhow::bail!("[vhost_user] PCI slot {slot} is outside 0..=31");
+                }
+            }
         }
         if self.memory_mib < 128 {
             anyhow::bail!("memory_mib={} is below the 128 MiB floor", self.memory_mib);

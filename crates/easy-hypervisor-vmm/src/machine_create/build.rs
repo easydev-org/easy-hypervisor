@@ -418,6 +418,7 @@ pub(crate) fn build_virtio_devices(
                     )),
                     #[cfg(not(feature = "dev-virtio-9p"))]
                     "virtio-9p" => return Err(crate::device_support::missing("dev-virtio-9p", "virtio-9p")),
+                    "virtio-vhost-user" => crate::virtio_extra::build_vhost_user_generic_mmio(config, gsi)?,
                     #[cfg(feature = "dev-virtio-fs")]
                     "virtio-fs" => {
                         if config.virtio.fs.backend == "vhost-user" {
