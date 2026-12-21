@@ -256,6 +256,13 @@ pub fn apply(config: &MachineConfig) -> Result<(), String> {
             rw.push(fw.vars.clone());
         }
     }
+    // Direct kernel boot (microvm): the kernel + initrd are read by the VMM process.
+    if let Some(k) = &config.kernel {
+        ro.push(k.clone());
+    }
+    if let Some(i) = &config.initrd {
+        ro.push(i.clone());
+    }
     rw.extend(config.sandbox.read_write.iter().cloned());
 
     for p in &ro {

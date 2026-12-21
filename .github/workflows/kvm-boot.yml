@@ -120,6 +120,16 @@ jobs:
           echo "using kernel: ${KERNEL}"
           bash scripts/ci-boot-smoke.sh "${KERNEL}"
 
+      - name: microvm boot smoke under [sandbox] strict (Landlock + seccomp)
+        env:
+          EHYP_BIN: ${{ github.workspace }}/dist/ehyp
+          EHYP_SANDBOX: "1"
+        run: |
+          set -euo pipefail
+          KERNEL="$RUNNER_TEMP/ehyp-kernel/kernel"
+          [ -r "$KERNEL" ] || { echo "::error::smoke kernel missing"; exit 1; }
+          bash scripts/ci-boot-smoke.sh "${KERNEL}"
+
       - name: microvm soak (4 concurrent boots + SIGKILL mid-boot + config validation)
         env:
           EHYP_BIN: ${{ github.workspace }}/dist/ehyp

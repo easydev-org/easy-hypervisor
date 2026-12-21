@@ -47,6 +47,14 @@ INIT
 chmod +x "$R/init"
 ( cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9 > "$WORK/initrd.cpio.gz" )
 
+# Optional sandbox variant (EHYP_SANDBOX=1): boot the same microvm with `[sandbox] strict = true`
+# so CI exercises the Landlock + no_new_privs + seccomp boundary on a real KVM boot.
+SANDBOX_TOML=""
+if [ "${EHYP_SANDBOX:-}" = "1" ]; then
+  SANDBOX_TOML='
+[sandbox]
+strict = true'
+fi
 cat > "$WORK/run.toml" <<EOF
 machine = "microvm"
 memory_mib = 256
@@ -58,7 +66,7 @@ work_dir = "$WORK/work"
 serial_log = "$WORK/serial.log"
 kernel = "$KERNEL"
 initrd = "$WORK/initrd.cpio.gz"
-cmdline = "console=ttyS0 quiet"
+cmdline = "console=ttyS0 quiet"$SANDBOX_TOML
 EOF
 mkdir -p "$WORK/work"
 
