@@ -196,6 +196,17 @@ impl VirtioNetMmio {
         GATEWAY_MAC
     }
 
+    /// Snapshot restore: discard bridged TCP connections and queue RST frames for the guest so its
+    /// restored sockets close and reconnect cleanly (e.g. the guest agent).
+    pub(crate) fn reset_forwarder(&mut self) {
+        if let Some(f) = self.forwarder.as_mut() {
+            let rst = f.reset_connections();
+            for frame in rst {
+                self.rx_pending.push_back(frame);
+            }
+        }
+    }
+
     pub fn set_mac(&mut self, mac: [u8; 6]) {
         self.mac = mac;
     }
@@ -950,6 +961,7 @@ impl VirtioNetMmio {
 
 impl MmioVirtio for VirtioNetMmio {
     fn device_id(&self) -> u32 { 1 }
+    fn resume_after_snapshot(&mut self) { self.reset_forwarder(); }
     fn read(&self, off: u64, data: &mut [u8]) { VirtioNetMmio::read(self, off, data) }
     fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioNetMmio::write(self, off, data, mem); }
     fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }

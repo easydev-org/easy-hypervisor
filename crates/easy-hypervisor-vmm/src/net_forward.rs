@@ -225,6 +225,20 @@ impl TcpForwarder {
 
     /// Forward guest `10.0.2.2:<listen_port>` to an explicit host target (e.g. a per-VM control
     /// daemon unix socket), leaving the guest-side address unchanged.
+    /// Drop all bridged connections (snapshot restore: guest TCP state was restored to an earlier
+    /// point, so stale host sockets must be discarded). Returns RST frames addressed to the guest so
+    /// each restored guest socket is closed immediately (the guest's agent then reconnects on its own).
+    pub fn reset_connections(&mut self) -> Vec<Vec<u8>> {
+        let mac = self.mac;
+        let mut out = Vec::new();
+        for conn in self.conns.values() {
+            let f = Self::build_tcp_static(conn.src_port, mac, conn, conn.snd_nxt, conn.rcv_nxt, 0x14, &[], &[]);
+            out.push(f);
+        }
+        self.conns.clear();
+        out
+    }
+
     pub fn new_to(listen_port: u16, target: ForwardTarget, mac: [u8; 6]) -> Self {
         self_with_target(listen_port, target, mac)
     }
@@ -308,6 +322,46 @@ impl TcpForwarder {
 
         if rst {
             self.conns.remove(&sport);
+            return out;
+        }
+
+        // Unknown connection (not SYN): after a snapshot restore the guest's TCP state can reference a
+        // connection the new process never had. Reply with RST (RFC 793) so the guest closes its stale
+        // socket and reconnects (e.g. the guest agent) instead of retransmitting forever.
+        if !syn && !self.conns.contains_key(&sport) {
+            let ack = seq.wrapping_add(payload.len() as u32);
+            let mut f = vec![0u8; 14 + 20 + 20];
+            f[0..6].copy_from_slice(&guest_mac);
+            f[6..12].copy_from_slice(&self.mac);
+            f[12] = 0x08;
+            f[13] = 0x00;
+            let ip = &mut f[14..34];
+            ip[0] = 0x45;
+            ip[2..4].copy_from_slice(&40u16.to_be_bytes());
+            ip[8] = 64;
+            ip[9] = 6;
+            ip[12..16].copy_from_slice(&dst_ip);
+            ip[16..20].copy_from_slice(&GUEST_IP);
+            let ipck = Self::checksum(&ip[..20]);
+            ip[10..12].copy_from_slice(&ipck.to_be_bytes());
+            let tcp = &mut f[34..54];
+            tcp[0..2].copy_from_slice(&dport.to_be_bytes());
+            tcp[2..4].copy_from_slice(&sport.to_be_bytes());
+            tcp[4..8].copy_from_slice(&0u32.to_be_bytes());
+            tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+            tcp[12] = 5 << 4;
+            tcp[13] = 0x14; // RST|ACK
+            tcp[14..16].copy_from_slice(&0u16.to_be_bytes());
+            let mut pseudo = Vec::with_capacity(12 + 20);
+            pseudo.extend_from_slice(&dst_ip);
+            pseudo.extend_from_slice(&GUEST_IP);
+            pseudo.push(0);
+            pseudo.push(6);
+            pseudo.extend_from_slice(&20u16.to_be_bytes());
+            pseudo.extend_from_slice(&f[34..54]);
+            let csum = Self::checksum(&pseudo);
+            f[34 + 16..34 + 18].copy_from_slice(&csum.to_be_bytes());
+            out.frames.push(f);
             return out;
         }
 
@@ -590,6 +644,64 @@ impl TcpForwarder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_connections_emits_rst_to_guest() {
+        // Build a forwarder, manually insert a connection state, then reset: one RST frame addressed
+        // from the gateway port to the guest port with flags RST|ACK.
+        let mut f = TcpForwarder::new(47590, [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
+        let dummy = TcpForwarder::new(1, [0; 6]);
+        let _ = dummy;
+        // Insert via a synthetic Conn (host stream is a socketpair end).
+        let (a, _b) = {
+            use std::os::unix::net::UnixStream;
+            UnixStream::pair().unwrap()
+        };
+        a.set_nonblocking(true).unwrap();
+        let target = ForwardTarget::parse("tcp:127.0.0.1:47590").unwrap();
+        // Start a listener so a SYN creates a real Conn.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || { let _ = l.accept(); });
+        let mut f2 = TcpForwarder::new_to(47590, ForwardTarget::Tcp(addr), [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
+        let _ = &mut f; let _ = target;
+        // Build a SYN frame from guest 10.0.2.15:40000 -> 10.0.2.2:47590.
+        let syn = build_guest_syn([0x52, 0x54, 0x00, 0x12, 0x34, 0x56], 40000, 47590, 1000);
+        let r = f2.on_guest_frame(&syn);
+        assert!(r.handled);
+        assert!(!r.frames.is_empty(), "SYN-ACK");
+        let rst = f2.reset_connections();
+        assert_eq!(rst.len(), 1, "one RST per active connection");
+        assert_eq!(rst[0][14 + 20 + 13] & 0x04, 0x04, "RST flag");
+        let _ = t.join();
+    }
+
+    fn build_guest_syn(guest_mac: [u8; 6], sport: u16, dport: u16, seq: u32) -> Vec<u8> {
+        let mut f = vec![0u8; 14 + 20 + 20];
+        f[0..6].copy_from_slice(&[0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]);
+        f[6..12].copy_from_slice(&guest_mac);
+        f[12] = 0x08; f[13] = 0x00;
+        let ip = &mut f[14..34];
+        ip[0] = 0x45; ip[2..4].copy_from_slice(&40u16.to_be_bytes()); ip[8] = 64; ip[9] = 6;
+        ip[12..16].copy_from_slice(&GUEST_IP);
+        ip[16..20].copy_from_slice(&[10, 0, 2, 2]);
+        let ipck = TcpForwarder::checksum(&ip[..20]);
+        ip[10..12].copy_from_slice(&ipck.to_be_bytes());
+        let tcp = &mut f[34..54];
+        tcp[0..2].copy_from_slice(&sport.to_be_bytes());
+        tcp[2..4].copy_from_slice(&dport.to_be_bytes());
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[12] = 5 << 4; tcp[13] = 0x02;
+        tcp[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&GUEST_IP);
+        pseudo.extend_from_slice(&[10, 0, 2, 2]);
+        pseudo.push(0); pseudo.push(6); pseudo.extend_from_slice(&20u16.to_be_bytes());
+        pseudo.extend_from_slice(&f[34..54]);
+        let ck = TcpForwarder::checksum(&pseudo);
+        f[34 + 16..34 + 18].copy_from_slice(&ck.to_be_bytes());
+        f
+    }
 
     #[test]
     fn forward_target_parse() {

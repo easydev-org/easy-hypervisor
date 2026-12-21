@@ -99,6 +99,36 @@ impl MicroVm {
         self.ctl.vm_stop.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ctl.bsp_entered_guest.store(false, std::sync::atomic::Ordering::SeqCst);
         crate::control::register_active(&self.ctl);
+        // Startup restore (`run --restore <snap>`): pause the loop, let it load the snapshot on the
+        // BSP thread (which owns the vCPU fd), then resume. The watcher thread polls the result.
+        if let Some(rp) = crate::snapshot::take_startup_restore() {
+            let (host, len) = self.ram_region();
+            if host != 0 {
+                self.ctl.pause_vm();
+                crate::snapshot::request_load(&rp, (host, len));
+                tracing::info!(snapshot = %rp, "startup restore requested; VM paused until loaded");
+                std::thread::spawn(|| {
+                    let mut waited = 0;
+                    loop {
+                        if let Some(r) = crate::snapshot::take_result() {
+                            match r {
+                                Ok(()) => tracing::info!("startup restore complete; resuming"),
+                                Err(e) => tracing::error!(err = %e, "startup restore failed; resuming"),
+                            }
+                            crate::resume_vm();
+                            return;
+                        }
+                        if waited >= 15000 {
+                            tracing::error!("startup restore timed out; resuming");
+                            crate::resume_vm();
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        waited += 10;
+                    }
+                });
+            }
+        }
         {
             use std::os::unix::io::AsRawFd;
         }

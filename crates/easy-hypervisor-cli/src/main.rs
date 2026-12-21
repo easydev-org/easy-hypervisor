@@ -510,6 +510,12 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
 
     // Control socket path (default <work_dir>/supervise.sock).
     let sock = sock_path.unwrap_or_else(|| format!("{}/supervise.sock", cfg.work_dir.trim_end_matches('/')));
+    // Hot-restart support: the VM child exposes a control socket (snapshot/pause/resume) and, on a
+    // `restart` request, supervise asks the child to save a snapshot, kills it, respawns it with
+    // `--restore <snap>`, and the new child resumes from the saved RAM+vCPU+device state.
+    let run_sock = format!("{}/run.sock", cfg.work_dir.trim_end_matches('/'));
+    let hot_snap = format!("{}/hot.snap", cfg.work_dir.trim_end_matches('/'));
+    let hot_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _ = std::fs::remove_file(&sock);
     if let Some(d) = std::path::Path::new(&sock).parent() {
         let _ = std::fs::create_dir_all(d);
@@ -524,6 +530,9 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
     {
         let state = state.clone();
         let agent_sock = agent_sock.clone();
+        let run_sock = run_sock.clone();
+        let hot_snap = hot_snap.clone();
+        let hot_ready = hot_ready.clone();
         let _ = crate::ipc::serve(&sock, move |fr| {
             let parsed = serde_json::from_slice::<serde_json::Value>(&fr.payload).ok();
             let last_req = parsed.clone().unwrap_or(serde_json::Value::Null);
@@ -541,12 +550,29 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
                     )
                 }
                 "restart" => {
+                    // Hot restart: ask the child to snapshot (RAM + vCPUs + device state), then kill
+                    // it; the supervision loop respawns with `--restore <hot_snap>` and the guest
+                    // continues from the paused point instead of cold-booting.
+                    let mut hot = false;
+                    let payload = serde_json::json!({"command":"snapshot","path": hot_snap}).to_string();
+                    if let Ok(reply) = crate::ipc::call(&run_sock, "snapshot", payload.into_bytes(), Some(std::time::Duration::from_secs(20))) {
+                        hot = serde_json::from_slice::<serde_json::Value>(&reply.payload)
+                            .ok()
+                            .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                            .unwrap_or(false);
+                    }
+                    if hot {
+                        hot_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                        tracing::info!(snapshot = %hot_snap, "supervise: hot restart snapshot saved");
+                    } else {
+                        tracing::warn!("supervise: hot snapshot failed; restart will be cold");
+                    }
                     let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
                     g.wants_restart = true;
                     if let Some(pid) = g.child_pid {
                         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); }
                     }
-                    "{\"ok\":true,\"action\":\"restart\"}".to_string()
+                    format!("{{\"ok\":true,\"action\":\"restart\",\"hot\":{hot}}}")
                 }
                 "stop" => {
                     let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -591,6 +617,11 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
         }
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg("run").arg("--config").arg(&path);
+        cmd.arg("--ctrl-sock").arg(&run_sock);
+        if hot_ready.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            cmd.arg("--restore").arg(&hot_snap);
+            tracing::info!(snapshot = %hot_snap, "supervise: respawning VM with snapshot restore (hot restart)");
+        }
         // The VM child (data plane) owns the agent channel: hand it the guest-facing listen address.
         if let Some(al) = &agent_listen {
             cmd.arg("--agent-listen").arg(al);
@@ -678,12 +709,19 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     let mut agent_listen: Option<String> = None;
     let mut agent_token = String::new();
     let mut seccomp = false;
+    let mut ctrl_sock: Option<String> = None;
+    let mut restore_path: Option<String> = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config_path = it.next(),
             "--no-boot" => no_boot = true,
             "--seccomp" => seccomp = true,
+            // Child control socket (EHYP-IPC/1): state / snapshot / pause / resume, used by `supervise`
+            // for hot restart (save -> respawn -> restore).
+            "--ctrl-sock" => ctrl_sock = it.next(),
+            // Restore the VM from a snapshot file at startup (run loop services the load while paused).
+            "--restore" => restore_path = it.next(),
             // DATA-PLANE agent channel: the VM child (this process) owns the guest-facing TCP
             // listener and the live session, and serves the leader over <work_dir>/agent.sock.
             "--agent-listen" => {
@@ -808,6 +846,66 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             tracing::info!(status = %easy_hypervisor_vmm::metrics::global().render_status().trim_end(), "metrics");
         });
+    }
+    // Restore at startup: the VM's run loop pauses itself, loads the snapshot on the BSP thread and
+    // resumes (see MicroVm::run).
+    if let Some(rp) = &restore_path {
+        easy_hypervisor_vmm::snapshot::set_startup_restore(rp);
+    }
+    // Child control socket (used by `supervise` for hot restart / state).
+    if let Some(cs) = &ctrl_sock {
+        let (host, len) = vm.ram_region();
+        let cs2 = cs.clone();
+        let _ = crate::ipc::serve(cs, move |fr| {
+            let parsed = serde_json::from_slice::<serde_json::Value>(&fr.payload).ok();
+            let cmd = parsed
+                .as_ref()
+                .and_then(|v| v.get("command").and_then(|c| c.as_str()))
+                .unwrap_or("");
+            let reply = match cmd {
+                "state" => format!(
+                    "{{\"ok\":true,\"paused\":{}}}",
+                    easy_hypervisor_vmm::is_paused()
+                ),
+                "pause" => { easy_hypervisor_vmm::pause_vm(); "{\"ok\":true}".to_string() }
+                "resume" => { easy_hypervisor_vmm::resume_vm(); "{\"ok\":true}".to_string() }
+                "snapshot" => {
+                    let path = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("path").and_then(|p| p.as_str()))
+                        .unwrap_or("/tmp/easy-hypervisor.snap")
+                        .to_string();
+                    if host == 0 { "{\"ok\":false,\"error\":\"no RAM region\"}".to_string() }
+                    else {
+                        easy_hypervisor_vmm::pause_vm();
+                        easy_hypervisor_vmm::snapshot::request_save(&path, (host, len));
+                        let mut waited = 0;
+                        loop {
+                            if let Some(r) = easy_hypervisor_vmm::snapshot::take_result() {
+                                easy_hypervisor_vmm::resume_vm();
+                                break match r {
+                                    Ok(()) => format!("{{\"ok\":true,\"snapshot\":{}}}", crate::agent_service::json_str_pub(&path)),
+                                    Err(e) => format!("{{\"ok\":false,\"error\":{}}}", crate::agent_service::json_str_pub(&e.to_string())),
+                                };
+                            }
+                            if waited >= 10000 {
+                                easy_hypervisor_vmm::resume_vm();
+                                break "{\"ok\":false,\"error\":\"snapshot timed out\"}".to_string();
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            waited += 10;
+                        }
+                    }
+                }
+                other => format!("{{\"ok\":false,\"error\":\"unknown command {}\"}}", other),
+            };
+            let ok = serde_json::from_str::<serde_json::Value>(&reply)
+                .ok()
+                .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            (ok, reply.into_bytes())
+        });
+        tracing::info!(sock = %cs2, "run: child control socket listening");
     }
     // Readiness: all listeners are bound and the VMM is about to enter the run loop. A supervisor
     // (systemd Type=notify, k8s readiness) can watch for this line; SIGTERM from here on stops cleanly.

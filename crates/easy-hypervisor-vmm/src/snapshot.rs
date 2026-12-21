@@ -76,6 +76,18 @@ pub fn request_save(path: &str, ram: (usize, u64)) {
     });
 }
 
+/// Startup restore request (set by the CLI before `MicroVm::run`): the run loop pauses itself,
+/// loads the snapshot, then resumes once the load completes.
+static STARTUP_RESTORE: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_startup_restore(path: &str) {
+    *STARTUP_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
+}
+
+pub fn take_startup_restore() -> Option<String> {
+    STARTUP_RESTORE.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// Ask the run loop to restore from `path`.
 pub fn request_load(path: &str, ram: (usize, u64)) {
     let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
@@ -150,7 +162,37 @@ struct VcpuState {
     lapic: kvm_bindings::kvm_lapic_state,
     xsave: Option<Vec<u8>>,
     mp_state: Option<kvm_bindings::kvm_mp_state>,
+    /// Model-specific registers that are NOT covered by regs/sregs and reset to 0 on a fresh vCPU:
+    /// STAR/LSTAR/CSTAR/SFMASK/EFER, FS/GS/KERNEL_GS_BASE, TSC_AUX, PAT, SYSENTER_*, TSC, APIC_BASE,
+    /// MISC_ENABLE, ... Restoring a snapshot into a NEW process without these left the kernel's
+    /// syscall/interrupt entry points at 0, so the first interrupt after restore double-faulted
+    /// (MEASURED: RIP=0 exc_double_fault on cross-process restore; same-process restore worked only
+    /// because the vCPU was the same KVM object with its MSRs intact).
+    msrs: Vec<(u32, u64)>,
 }
+
+/// x86_64 MSRs captured in a snapshot (guest architectural state only).
+const SNAP_MSRS: &[u32] = &[
+    0x0000_0010, // TSC
+    0x0000_001b, // IA32_APIC_BASE
+    0x0000_0174, // IA32_SYSENTER_CS
+    0x0000_0175, // IA32_SYSENTER_ESP
+    0x0000_0176, // IA32_SYSENTER_EIP
+    0x0000_01a0, // IA32_MISC_ENABLE
+    0x0000_0277, // IA32_PAT
+    0xc000_0080, // IA32_EFER
+    0xc000_0081, // IA32_STAR
+    0xc000_0082, // IA32_LSTAR
+    0xc000_0083, // IA32_CSTAR
+    0xc000_0084, // IA32_SFMASK
+    0xc000_0100, // FS_BASE
+    0xc000_0101, // GS_BASE
+    0xc000_0102, // KERNEL_GS_BASE
+    0xc000_0103, // TSC_AUX
+    0xc000_0088, // IA32_BIOS_SIGN_ID
+    0x0000_048d, // IA32_SPEC_CTRL
+    0x0000_0048, // IA32_SPEC_CTRL? (0x48 is MSR_IA32_SPEC_CTRL on some)
+];
 
 impl VcpuState {
     fn capture(vcpu: &VcpuFd) -> Result<Self, SnapshotError> {
@@ -166,6 +208,7 @@ impl VcpuState {
                 unsafe { std::slice::from_raw_parts(&x as *const _ as *const u8, n) }.to_vec()
             }),
             mp_state: vcpu.get_mp_state().ok(),
+            msrs: capture_msrs(vcpu),
         })
     }
 
@@ -187,6 +230,7 @@ impl VcpuState {
                 let _ = unsafe { vcpu.set_xsave(xs) };
             }
         }
+        restore_msrs(vcpu, &self.msrs);
         Ok(())
     }
 
@@ -210,6 +254,11 @@ impl VcpuState {
             }
             None => wr(&0u8.to_le_bytes())?,
         }
+        wr(&(self.msrs.len() as u32).to_le_bytes())?;
+        for (idx, val) in &self.msrs {
+            wr(&idx.to_le_bytes())?;
+            wr(&val.to_le_bytes())?;
+        }
         Ok(())
     }
 
@@ -231,7 +280,51 @@ impl VcpuState {
         let mut has = [0u8; 1];
         f.read_exact(&mut has).map_err(|e| SnapshotError::Io(e.to_string()))?;
         let mp_state = if has[0] != 0 { Some(read_struct(f)?) } else { None };
-        Ok(VcpuState { regs, sregs, fpu, lapic, xsave, mp_state })
+        let mut msrs = Vec::new();
+        let mut nbuf = [0u8; 4];
+        if f.read_exact(&mut nbuf).is_ok() {
+            let n = u32::from_le_bytes(nbuf) as usize;
+            if n <= 4096 {
+                for _ in 0..n {
+                    let mut e = [0u8; 12];
+                    if f.read_exact(&mut e).is_err() {
+                        break;
+                    }
+                    let idx = u32::from_le_bytes(e[0..4].try_into().unwrap());
+                    let val = u64::from_le_bytes(e[4..12].try_into().unwrap());
+                    msrs.push((idx, val));
+                }
+            }
+        }
+        Ok(VcpuState { regs, sregs, fpu, lapic, xsave, mp_state, msrs })
+    }
+}
+
+/// Read the architectural MSRs in [`SNAP_MSRS`], one at a time so an unsupported/read-only index
+/// is simply skipped (KVM_GET_MSRS reports per-entry errors).
+fn capture_msrs(vcpu: &VcpuFd) -> Vec<(u32, u64)> {
+    use kvm_bindings::{kvm_msr_entry, Msrs};
+    let mut out = Vec::new();
+    for &idx in SNAP_MSRS {
+        let Ok(mut m) = Msrs::new(1) else { continue };
+        m.as_mut_slice()[0] = kvm_msr_entry { index: idx, reserved: 0, data: 0 };
+        if let Ok(n) = vcpu.get_msrs(&mut m) {
+            if n == 1 {
+                out.push((idx, m.as_slice()[0].data));
+            }
+        }
+    }
+    out
+}
+
+/// Write back MSRs captured by [`capture_msrs`]. Failures are ignored per entry (some MSRs are
+/// read-only or model-specific); the ones that matter (LSTAR/STAR/EFER/GS/FS bases) always accept.
+fn restore_msrs(vcpu: &VcpuFd, msrs: &[(u32, u64)]) {
+    use kvm_bindings::{kvm_msr_entry, Msrs};
+    for &(idx, val) in msrs {
+        let Ok(mut m) = Msrs::new(1) else { continue };
+        m.as_mut_slice()[0] = kvm_msr_entry { index: idx, reserved: 0, data: val };
+        let _ = vcpu.set_msrs(&m);
     }
 }
 
