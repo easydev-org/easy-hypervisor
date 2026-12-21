@@ -1696,9 +1696,11 @@ mod tests {
         assert!(MachineConfig::from_toml("machine = \"firecracker\"\nkernel = \"/k\"\npci = true\nwork_dir = \"/tmp\"").is_err());
         assert!(MachineConfig::from_toml("machine = \"firecracker\"\nkernel = \"/k\"\n[acpi]\ntables = true\nwork_dir = \"/tmp\"").is_err());
         assert!(MachineConfig::from_toml("machine = \"firecracker\"\nkernel = \"/k\"\nfirmware = \"bios\"\nwork_dir = \"/tmp\"").is_err());
-        // Old fields are gone: `machine = "pc"` and `chipset` must fail to parse.
+        // Old fields are gone: `machine = "pc"`, `chipset`, and the removed periodic-kick knob
+        // `timer_tick_us` must fail to parse (no compatibility shims).
         assert!(MachineConfig::from_toml("machine = \"pc\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"").is_err());
         assert!(MachineConfig::from_toml("machine = \"q35\"\nchipset = \"i440fx\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"").is_err());
+        assert!(MachineConfig::from_toml("machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\ntimer_tick_us = 1000").is_err());
     }
 
     #[test]
