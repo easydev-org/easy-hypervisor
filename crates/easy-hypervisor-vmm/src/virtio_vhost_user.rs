@@ -83,6 +83,9 @@ pub struct VhostUserFront {
     qcfg: Vec<(u64, u64, u64, u32)>,
     /// Which queues are already programmed at the back-end.
     programmed: Vec<bool>,
+    /// Reconnect backoff state: last attempt time and current delay in milliseconds.
+    last_reconnect: Option<std::time::Instant>,
+    reconnect_delay_ms: u64,
 }
 
 impl VhostUserFront {
@@ -110,6 +113,8 @@ impl VhostUserFront {
             features,
             qcfg: vec![(0, 0, 0, 0); nq],
             programmed: vec![false; nq],
+            last_reconnect: None,
+            reconnect_delay_ms: 100,
         }
     }
 
@@ -293,7 +298,9 @@ impl VhostUserFront {
     }
 
     /// Program queue `q` from the device's ring state (called when the driver sets QUEUE_READY,
-    /// so the back-end is configured before an ioeventfd-routed kick can arrive).
+    /// so the back-end is configured before an ioeventfd-routed kick can arrive). `base` is the
+    /// device's next-available cursor, sent as SET_VRING_BASE so a reconnect resumes at the right
+    /// slot instead of replaying consumed descriptors.
     pub fn on_queue_ready(&mut self, q: usize, qcfg: (u64, u64, u64, u32)) {
         if q >= self.qcfg.len() {
             return;
@@ -336,6 +343,109 @@ impl VhostUserFront {
         self.qcfg = qcfg;
         self.programmed = prog;
         true
+    }
+
+    /// Drain backend-initiated events: (config changed, vring error count, disconnected). Drops a
+    /// dead connection so the next notify/queue-ready reconnects and reprograms every queue.
+    pub fn take_backend_events(&mut self) -> (bool, u64, bool) {
+        let (mut cfg, mut verr, mut disc) = (false, 0u64, false);
+        if let Some(c) = self.client.as_ref() {
+            use std::sync::atomic::Ordering as O;
+            cfg = c.backend.config_dirty.swap(false, O::SeqCst);
+            verr = c.backend.vring_err.swap(0, O::SeqCst);
+            disc = c.backend.disconnected.load(O::SeqCst);
+            if c.reply_ack() || c.protocol_features & crate::vhost_user::PROTOCOL_F_CONFIG != 0 {
+                // nothing extra here; config fetch is done by the device through `fetch_config`
+            }
+        }
+        if disc {
+            tracing::warn!(socket = %self.socket, "vhost-user: back-end disconnected; will reconnect");
+            self.client = None;
+            self.programmed.iter_mut().for_each(|p| *p = false);
+            self.pending.store(0, Ordering::Relaxed);
+            // First reconnect attempt is immediate; failures back off exponentially.
+            self.last_reconnect = None;
+            self.reconnect_delay_ms = 100;
+        }
+        (cfg, verr, disc)
+    }
+
+    /// Reconnect to the back-end (if it was lost) and reprogram every queue that the driver had
+    /// already enabled. Called from the device poll path. Returns true if the link is up.
+    pub fn reconnect_and_reprogram(&mut self) -> bool {
+        if self.client.is_some() {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if let Some(t) = self.last_reconnect {
+            if now.duration_since(t) < std::time::Duration::from_millis(self.reconnect_delay_ms) {
+                return false;
+            }
+        }
+        self.last_reconnect = Some(now);
+        if !self.ensure_backend() {
+            self.reconnect_delay_ms = (self.reconnect_delay_ms * 2).min(5000);
+            return false;
+        }
+        // Re-send status if the driver had already reached DRIVER_OK.
+        if let Some(c) = self.client.as_ref() {
+            let _ = c.set_status(0x04);
+        }
+        self.reconnect_delay_ms = 100;
+        let pending: Vec<usize> = self
+            .qcfg
+            .iter()
+            .enumerate()
+            .filter(|(i, q)| {
+                !self.programmed.get(*i).copied().unwrap_or(false)
+                    && q.0 != 0
+                    && q.1 != 0
+                    && q.2 != 0
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for q in pending {
+            self.program_queue(q);
+        }
+        self.client.is_some()
+    }
+
+    /// True when the back-end negotiated `PROTOCOL_F_CONFIG`.
+    pub fn backend_supports_config(&self) -> bool {
+        self.client
+            .as_ref()
+            .map(|c| c.protocol_features & crate::vhost_user::PROTOCOL_F_CONFIG != 0)
+            .unwrap_or(false)
+    }
+
+    /// Fetch the device config space from the back-end (only when `PROTOCOL_F_CONFIG`).
+    pub fn fetch_config(&self, offset: u32, size: u32) -> Option<Vec<u8>> {
+        let c = self.client.as_ref()?;
+        if c.protocol_features & crate::vhost_user::PROTOCOL_F_CONFIG == 0 {
+            return None;
+        }
+        match c.get_config(offset, size) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                tracing::warn!(err = %e, "vhost-user: GET_CONFIG failed");
+                None
+            }
+        }
+    }
+
+    /// Push the device config space to the back-end (only when `PROTOCOL_F_CONFIG`).
+    pub fn push_config(&self, offset: u32, data: &[u8]) -> bool {
+        let Some(c) = self.client.as_ref() else { return false };
+        if c.protocol_features & crate::vhost_user::PROTOCOL_F_CONFIG == 0 {
+            return false;
+        }
+        match c.set_config(offset, data) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(err = %e, "vhost-user: SET_CONFIG failed");
+                false
+            }
+        }
     }
 
     /// Poll the call eventfds; returns the queue that completed (if any).
@@ -454,11 +564,28 @@ impl VirtioDevice for VhostUserNet {
         self.front.on_device_status(status);
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
+        let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
+        if vring_err != 0 {
+            tracing::warn!(count = vring_err, "vhost-user-net: back-end reported vring error");
+        }
+        if disc || (self.front.client.is_none() && self.front.qcfg.iter().any(|q| q.0 != 0)) {
+            self.front.reconnect_and_reprogram();
+        }
+        let mut changed = false;
+        if cfg_dirty {
+            // Back-end config change: refresh the virtio-net config (MAC/status) from the backend.
+            if let Some(cfg) = self.front.fetch_config(0, 24) {
+                if cfg.len() >= 8 {
+                    self.mac.copy_from_slice(&cfg[0..6]);
+                    changed = true;
+                }
+            }
+        }
         if let Some(q) = self.front.poll_call() {
             self.front.last_q.store(q, Ordering::Relaxed);
             true
         } else {
-            false
+            changed
         }
     }
     fn poll_queue(&self) -> Option<usize> {
@@ -576,6 +703,13 @@ impl VirtioDevice for VhostUserVsock {
         self.front.on_device_status(status);
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
+        let (_cfg_dirty, vring_err, disc) = self.front.take_backend_events();
+        if vring_err != 0 {
+            tracing::warn!(count = vring_err, "vhost-user-vsock: back-end reported vring error");
+        }
+        if disc || (self.front.client.is_none() && self.front.qcfg.iter().any(|q| q.0 != 0)) {
+            self.front.reconnect_and_reprogram();
+        }
         if let Some(q) = self.front.poll_call() {
             self.front.last_q.store(q, Ordering::Relaxed);
             true
@@ -898,6 +1032,189 @@ mod tests {
         p2.mmio_read(0, 0x00, &mut b);
         assert_eq!(u32::from_le_bytes(b), 1, "device_feature_select restored");
         assert!(!p2.restore_state(&snap[..8]), "truncated snapshot rejected");
+    }
+
+
+    /// A back-end stub that accepts two connections in a row (simulating a crash + restart),
+    /// records the vring setup requests per connection, and closes the first connection after
+    /// queue 0 is enabled.
+    fn spawn_restarting_backend(path: &str) -> std::thread::JoinHandle<Vec<Vec<u32>>> {
+        let _ = std::fs::remove_file(path);
+        let l = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            let mut per_conn = Vec::new();
+            for conn_i in 0..2 {
+                let (s, _) = l.accept().unwrap();
+                let mut seen = Vec::new();
+                loop {
+                    let m = match vhost_user::recv_msg(&s) {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    };
+                    seen.push(m.request);
+                    match m.request {
+                        vhost_user::GET_FEATURES => {
+                            let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                                vhost_user::GET_FEATURES, 0x1_0000_0001));
+                        }
+                        vhost_user::GET_PROTOCOL_FEATURES => {
+                            let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                                vhost_user::GET_PROTOCOL_FEATURES, 0));
+                        }
+                        vhost_user::GET_QUEUE_NUM => {
+                            let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                                vhost_user::GET_QUEUE_NUM, 2));
+                        }
+                        vhost_user::SET_VRING_ENABLE => {
+                            if conn_i == 0 {
+                                // "crash" after the first connection programmed queue 0
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                per_conn.push(seen);
+            }
+            per_conn
+        })
+    }
+
+    #[test]
+    fn backend_disconnect_reconnects_and_reprograms_queue() {
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-reconn-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let h = spawn_restarting_backend(&sock_s);
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        d.queues[0].set_num(8);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        d.queues[0].set_ready(true);
+        assert!(!d.notify(0, &m));
+        assert!(d.front.programmed[0], "first connection programmed queue 0");
+        // Let the backend close the first connection and the reader thread observe EOF.
+        let mut saw_disc = false;
+        for _ in 0..200 {
+            if d.front.client.as_ref().map(|c| c.backend.disconnected.load(Ordering::SeqCst)).unwrap_or(false) {
+                saw_disc = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(saw_disc, "disconnect detected");
+        // Poll should reconnect and reprogram queue 0 on the second connection.
+        let mut reconnected = false;
+        for _ in 0..400 {
+            d.poll(&m);
+            if d.front.client.is_some() && d.front.programmed[0] {
+                reconnected = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(reconnected, "front-end reconnected and reprogrammed the queue");
+        drop(d);
+        let per_conn = h.join().unwrap();
+        assert_eq!(per_conn.len(), 2);
+        for seen in &per_conn {
+            for req in [
+                vhost_user::GET_FEATURES,
+                vhost_user::SET_FEATURES,
+                vhost_user::SET_MEM_TABLE,
+                vhost_user::SET_VRING_NUM,
+                vhost_user::SET_VRING_ADDR,
+                vhost_user::SET_VRING_KICK,
+                vhost_user::SET_VRING_CALL,
+                vhost_user::SET_VRING_ENABLE,
+            ] {
+                assert!(seen.contains(&req), "connection saw request {req}");
+            }
+        }
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// Back-end sends BACKEND_CONFIG_CHANGE_MSG with a new MAC; poll() fetches it via GET_CONFIG
+    /// and reports a change so the transport raises the config interrupt.
+    #[test]
+    fn backend_config_change_is_applied_on_poll() {
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-cfg-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let new_mac = [0x02u8, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut sent_change = false;
+            loop {
+                let m = match vhost_user::recv_msg(&s) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                match m.request {
+                    vhost_user::GET_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_FEATURES, 0x1_0000_0001));
+                    }
+                    vhost_user::GET_PROTOCOL_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_PROTOCOL_FEATURES, vhost_user::PROTOCOL_F_CONFIG));
+                    }
+                    vhost_user::GET_QUEUE_NUM => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_QUEUE_NUM, 2));
+                    }
+                    vhost_user::GET_CONFIG => {
+                        let mut p = Vec::new();
+                        p.extend_from_slice(&0u32.to_le_bytes());
+                        p.extend_from_slice(&24u32.to_le_bytes());
+                        p.extend_from_slice(&0u32.to_le_bytes());
+                        p.extend_from_slice(&new_mac);
+                        p.extend_from_slice(&[0u8; 18]);
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::new(
+                            vhost_user::GET_CONFIG, p));
+                    }
+                    vhost_user::SET_VRING_ENABLE => {
+                        if !sent_change {
+                            sent_change = true;
+                            let mut cm = vhost_user::VhostUserMsg::new(
+                                vhost_user::BACKEND_CONFIG_CHANGE_MSG, Vec::new());
+                            cm.flags = 1;
+                            let _ = vhost_user::send_msg(&s, &cm);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        d.queues[0].set_num(8);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        d.queues[0].set_ready(true);
+        assert!(!d.notify(0, &m));
+        let mut cfg = Vec::new();
+        let mut updated = false;
+        for _ in 0..400 {
+            if d.poll(&m) {
+                cfg.clear();
+                d.config_bytes(&mut cfg);
+                if cfg.len() >= 6 && cfg[0..6] == new_mac {
+                    updated = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(updated, "config change fetched and applied (mac={:02x?})", &cfg.get(0..6));
+        drop(d);
+        let _ = h.join();
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[test]

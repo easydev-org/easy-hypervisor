@@ -38,15 +38,28 @@ pub const GET_PROTOCOL_FEATURES: u32 = 15;
 pub const SET_PROTOCOL_FEATURES: u32 = 16;
 pub const GET_QUEUE_NUM: u32 = 17;
 pub const SET_VRING_ENABLE: u32 = 18;
-pub const SET_STATUS: u32 = 40;
-pub const GET_STATUS: u32 = 41;
 pub const GET_CONFIG: u32 = 24;
 pub const SET_CONFIG: u32 = 25;
+pub const RESET_DEVICE: u32 = 34;
+// NOTE: SET_STATUS is 39 and GET_STATUS is 40 (rust-vmm vhost `FrontendReq` / QEMU
+// `VHOST_USER_SET_STATUS`); 40/41 was off by one.
+pub const SET_STATUS: u32 = 39;
+pub const GET_STATUS: u32 = 40;
+
+// Backend-initiated messages (front-end reads these from the same socket; no reply expected).
+pub const BACKEND_IOTLB_MSG: u32 = 1;
+pub const BACKEND_CONFIG_CHANGE_MSG: u32 = 2;
+pub const BACKEND_VRING_HOST_NOTIFIER_MSG: u32 = 3;
+pub const BACKEND_VRING_CALL: u32 = 4;
+pub const BACKEND_VRING_ERR: u32 = 5;
 
 // Protocol feature bits (QEMU include/hw/virtio/vhost-user.h enum VhostUserProtocolFeature).
 pub const PROTOCOL_F_MQ: u64 = 1 << 0;
 pub const PROTOCOL_F_REPLY_ACK: u64 = 1 << 3;
 pub const PROTOCOL_F_CONFIG: u64 = 1 << 9;
+pub const PROTOCOL_F_RESET_DEVICE: u64 = 1 << 13;
+pub const PROTOCOL_F_STATUS: u64 = 1 << 16;
+pub const PROTOCOL_F_DEVICE_STATE: u64 = 1 << 19;
 
 /// One vhost-user message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,9 +256,43 @@ pub struct VringAddr {
     pub log_guest_addr: u64,
 }
 
-/// Front-end client speaking vhost-user to a back-end.
+/// State shared between the control-plane client and its background reader thread: back-end
+/// initiated messages (`CONFIG_CHANGE`, `VRING_ERR`, ...) and connection loss are recorded here.
+#[derive(Default)]
+pub struct BackendShared {
+    pub config_dirty: std::sync::atomic::AtomicBool,
+    pub vring_err: std::sync::atomic::AtomicU64,
+    pub disconnected: std::sync::atomic::AtomicBool,
+    /// Optional eventfd written by the reader thread to wake the VMM reactor on backend messages.
+    pub notify_fd: std::sync::atomic::AtomicI32,
+    /// Request id the control plane is currently waiting a reply for (0 = none). Lets the reader
+    /// treat a reply that lacks the REPLY flag as a reply when its id matches (some simple back-ends
+    /// answer GET_FEATURES/GET_QUEUE_NUM without setting REPLY).
+    pub pending_req: std::sync::atomic::AtomicU32,
+}
+
+impl BackendShared {
+    fn notify(&self) {
+        let fd = self.notify_fd.load(std::sync::atomic::Ordering::Relaxed);
+        if fd >= 0 {
+            let one = 1u64.to_ne_bytes();
+            // SAFETY: fd is an eventfd owned by the front-end device (valid while shared).
+            unsafe { libc::write(fd, one.as_ptr() as *const _, 8) };
+        }
+    }
+}
+
+/// Front-end client speaking vhost-user to a back-end. A background reader thread owns the receive
+/// side of the socket: it routes reply messages to waiters and handles backend-initiated messages
+/// (config change / vring err) without blocking synchronous requests.
 pub struct VhostUserClient {
-    stream: UnixStream,
+    stream: std::sync::Arc<UnixStream>,
+    /// Replies received by the reader thread, in arrival order.
+    replies: std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<VhostUserMsg>>, std::sync::Condvar)>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Shared backend-message state (config change, vring error, disconnect).
+    pub backend: std::sync::Arc<BackendShared>,
+    reader: Option<std::thread::JoinHandle<()>>,
     /// Raw feature set reported by the back-end (GET_FEATURES).
     pub features: u64,
     /// Feature set actually negotiated with the back-end (GET_FEATURES & guest-offered).
@@ -257,21 +304,129 @@ pub struct VhostUserClient {
 impl VhostUserClient {
     pub fn connect(path: &str) -> std::io::Result<Self> {
         let stream = UnixStream::connect(path)?;
-        Ok(VhostUserClient { stream, features: 0, negotiated_features: 0, protocol_features: 0, queue_num: 0 })
+        Ok(Self::from_stream(stream))
     }
 
     pub fn from_stream(stream: UnixStream) -> Self {
-        VhostUserClient { stream, features: 0, negotiated_features: 0, protocol_features: 0, queue_num: 0 }
+        let stream = std::sync::Arc::new(stream);
+        let replies = std::sync::Arc::new((
+            std::sync::Mutex::new(std::collections::VecDeque::new()),
+            std::sync::Condvar::new(),
+        ));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = std::sync::Arc::new(BackendShared {
+            notify_fd: std::sync::atomic::AtomicI32::new(-1),
+            ..Default::default()
+        });
+        let reader = {
+            let stream = stream.clone();
+            let replies = replies.clone();
+            let stop = stop.clone();
+            let backend = backend.clone();
+            std::thread::Builder::new()
+                .name("vhost-user-reader".into())
+                .spawn(move || {
+                    loop {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        match recv_msg(&stream) {
+                            Ok(m) if m.is_reply()
+                                || (m.request
+                                    == backend.pending_req.load(std::sync::atomic::Ordering::Acquire)
+                                    && m.request != 0) =>
+                            {
+                                let (lock, cv) = &*replies;
+                                lock.lock().unwrap_or_else(|e| e.into_inner()).push_back(m);
+                                cv.notify_all();
+                            }
+                            Ok(m) => {
+                                use std::sync::atomic::Ordering;
+                                match m.request {
+                                    BACKEND_CONFIG_CHANGE_MSG => {
+                                        backend.config_dirty.store(true, Ordering::SeqCst);
+                                    }
+                                    BACKEND_VRING_ERR => {
+                                        backend.vring_err.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    BACKEND_IOTLB_MSG | BACKEND_VRING_CALL
+                                    | BACKEND_VRING_HOST_NOTIFIER_MSG => {
+                                        tracing::debug!(req = m.request, "vhost-user: backend message");
+                                    }
+                                    other => {
+                                        tracing::debug!(req = other, "vhost-user: unknown backend message");
+                                    }
+                                }
+                                backend.notify();
+                            }
+                            Err(_) => {
+                                backend.disconnected.store(true, std::sync::atomic::Ordering::SeqCst);
+                                let (lock, cv) = &*replies;
+                                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                cv.notify_all();
+                                // Release the read half on our Arc clone; dropping `self` closes the
+                                // last reference once the owner is gone.
+                                drop(_g);
+                                break;
+                            }
+                        }
+                    }
+                })
+                .ok()
+        };
+        VhostUserClient {
+            stream,
+            replies,
+            stop,
+            backend,
+            reader,
+            features: 0,
+            negotiated_features: 0,
+            protocol_features: 0,
+            queue_num: 0,
+        }
     }
 
     fn get_reply(&self) -> std::io::Result<VhostUserMsg> {
-        recv_msg(&self.stream)
+        use std::sync::atomic::Ordering;
+        let (lock, cv) = &*self.replies;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(m) = q.pop_front() {
+                return Ok(m);
+            }
+            if self.backend.disconnected.load(Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "vhost-user: back-end disconnected",
+                ));
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "vhost-user: reply timed out",
+                ));
+            }
+            let (g, _) = cv
+                .wait_timeout(q, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            q = g;
+        }
     }
 
     /// Send a request and wait for its reply.
     pub fn request(&self, req: u32, payload: Vec<u8>) -> std::io::Result<VhostUserMsg> {
-        send_msg(&self.stream, &VhostUserMsg::new(req, payload))?;
-        self.get_reply()
+        self.backend
+            .pending_req
+            .store(req, std::sync::atomic::Ordering::Release);
+        let r = send_msg(self.stream.as_ref(), &VhostUserMsg::new(req, payload))
+            .and_then(|_| self.get_reply());
+        self.backend
+            .pending_req
+            .store(0, std::sync::atomic::Ordering::Release);
+        r
     }
 
     /// Full handshake: features, protocol features, owner, queue count. `SET_FEATURES` carries the
@@ -291,7 +446,7 @@ impl VhostUserClient {
             &self.stream,
             &VhostUserMsg::u64_value(SET_FEATURES, self.negotiated_features),
         )?;
-        send_msg(&self.stream, &VhostUserMsg::new(SET_OWNER, Vec::new()))?;
+        send_msg(self.stream.as_ref(), &VhostUserMsg::new(SET_OWNER, Vec::new()))?;
         let r = self.request(GET_PROTOCOL_FEATURES, Vec::new())?;
         self.protocol_features = r.u64_payload();
         send_msg(
@@ -323,12 +478,18 @@ impl VhostUserClient {
         m.fds = fds;
         // Note: when REPLY_ACK is enabled the fds travel on the request; send_acked reads the reply.
         if !self.reply_ack() {
-            return send_msg(&self.stream, &m);
+            return send_msg(self.stream.as_ref(), &m);
         }
         m.flags |= NEED_REPLY_MASK;
-        send_msg(&self.stream, &m)?;
-        let reply = self.get_reply()?;
-        if reply.is_reply() && reply.payload.len() >= 4 {
+        self.backend
+            .pending_req
+            .store(SET_MEM_TABLE, std::sync::atomic::Ordering::Release);
+        let r = send_msg(self.stream.as_ref(), &m).and_then(|_| self.get_reply());
+        self.backend
+            .pending_req
+            .store(0, std::sync::atomic::Ordering::Release);
+        let reply = r?;
+        if reply.payload.len() >= 4 {
             let errno = u32::from_le_bytes([reply.payload[0], reply.payload[1], reply.payload[2], reply.payload[3]]);
             if errno != 0 {
                 return Err(std::io::Error::from_raw_os_error(errno as i32));
@@ -341,7 +502,7 @@ impl VhostUserClient {
         let mut p = Vec::new();
         p.extend_from_slice(&index.to_le_bytes());
         p.extend_from_slice(&num.to_le_bytes());
-        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_NUM, p))
+        send_msg(self.stream.as_ref(), &VhostUserMsg::new(SET_VRING_NUM, p))
     }
 
     pub fn set_vring_addr(&self, a: &VringAddr) -> std::io::Result<()> {
@@ -359,7 +520,7 @@ impl VhostUserClient {
         let mut p = Vec::new();
         p.extend_from_slice(&index.to_le_bytes());
         p.extend_from_slice(&base.to_le_bytes());
-        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_BASE, p))
+        send_msg(self.stream.as_ref(), &VhostUserMsg::new(SET_VRING_BASE, p))
     }
 
     pub fn set_vring_kick(&self, index: u32, fd: RawFd) -> std::io::Result<()> {
@@ -372,7 +533,7 @@ impl VhostUserClient {
         if dup < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_KICK, p).with_fd(dup))
+        send_msg(self.stream.as_ref(), &VhostUserMsg::new(SET_VRING_KICK, p).with_fd(dup))
     }
 
     pub fn set_vring_call(&self, index: u32, fd: RawFd) -> std::io::Result<()> {
@@ -384,7 +545,7 @@ impl VhostUserClient {
         if dup < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_CALL, p).with_fd(dup))
+        send_msg(self.stream.as_ref(), &VhostUserMsg::new(SET_VRING_CALL, p).with_fd(dup))
     }
 
     pub fn set_vring_enable(&self, index: u32, enable: bool) -> std::io::Result<()> {
@@ -395,7 +556,7 @@ impl VhostUserClient {
     }
 
     pub fn set_status(&self, status: u8) -> std::io::Result<()> {
-        send_msg(&self.stream, &VhostUserMsg::new(SET_STATUS, vec![status]))
+        send_msg(self.stream.as_ref(), &VhostUserMsg::new(SET_STATUS, vec![status]))
     }
 
     /// True when the back-end negotiated `VHOST_USER_PROTOCOL_F_REPLY_ACK`.
@@ -408,12 +569,18 @@ impl VhostUserClient {
     /// request as-is (fire and forget), matching QEMU.
     fn send_acked(&self, msg: VhostUserMsg) -> std::io::Result<()> {
         if !self.reply_ack() {
-            return send_msg(&self.stream, &msg);
+            return send_msg(self.stream.as_ref(), &msg);
         }
         let mut m = msg;
         m.flags |= NEED_REPLY_MASK;
-        send_msg(&self.stream, &m)?;
-        let reply = self.get_reply()?;
+        self.backend
+            .pending_req
+            .store(m.request, std::sync::atomic::Ordering::Release);
+        let r = send_msg(self.stream.as_ref(), &m).and_then(|_| self.get_reply());
+        self.backend
+            .pending_req
+            .store(0, std::sync::atomic::Ordering::Release);
+        let reply = r?;
         if !reply.is_reply() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -454,12 +621,12 @@ impl VhostUserClient {
         if dup < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        send_msg(&self.stream, &VhostUserMsg::new(SET_VRING_ERR, p).with_fd(dup))
+        send_msg(self.stream.as_ref(), &VhostUserMsg::new(SET_VRING_ERR, p).with_fd(dup))
     }
 
     /// Release ownership (back-end resets device state).
     pub fn reset_owner(&self) -> std::io::Result<()> {
-        send_msg(&self.stream, &VhostUserMsg::new(RESET_OWNER, Vec::new()))
+        send_msg(self.stream.as_ref(), &VhostUserMsg::new(RESET_OWNER, Vec::new()))
     }
 
     /// Query the back-end's current device status (0 on error / unsupported).
@@ -468,28 +635,46 @@ impl VhostUserClient {
         Ok(r.payload.first().copied().unwrap_or(0))
     }
 
-    /// Fetch the device config bytes from the back-end (`PROTOCOL_F_CONFIG`).
-    pub fn get_config(&self, size: usize) -> std::io::Result<Vec<u8>> {
+    /// Fetch device config bytes at `offset` (`PROTOCOL_F_CONFIG`). Request payload is
+    /// `struct vhost_user_config { u32 offset; u32 size; u32 flags; }`; the reply is the same header
+    /// followed by the config data (QEMU `vhost_user_get_config`).
+    pub fn get_config(&self, offset: u32, size: u32) -> std::io::Result<Vec<u8>> {
         let mut p = Vec::new();
-        p.extend_from_slice(&(size as u32).to_le_bytes());
+        p.extend_from_slice(&offset.to_le_bytes());
+        p.extend_from_slice(&size.to_le_bytes());
         p.extend_from_slice(&0u32.to_le_bytes());
-        p.extend_from_slice(&0u32.to_le_bytes());
-        p.extend_from_slice(&0u32.to_le_bytes());
-        p.extend_from_slice(&(size as u32).to_le_bytes());
         let r = self.request(GET_CONFIG, p)?;
-        Ok(r.payload)
+        if r.payload.len() < 12 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "vhost-user: short GET_CONFIG reply",
+            ));
+        }
+        Ok(r.payload[12..].to_vec())
     }
 
-    /// Push the device config bytes to the back-end (`PROTOCOL_F_CONFIG`).
-    pub fn set_config(&self, data: &[u8]) -> std::io::Result<()> {
+    /// Push device config bytes at `offset` to the back-end (`PROTOCOL_F_CONFIG`).
+    pub fn set_config(&self, offset: u32, data: &[u8]) -> std::io::Result<()> {
         let mut p = Vec::new();
+        p.extend_from_slice(&offset.to_le_bytes());
         p.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        p.extend_from_slice(&0u32.to_le_bytes());
-        p.extend_from_slice(&0u32.to_le_bytes());
-        p.extend_from_slice(&0u32.to_le_bytes());
-        p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        p.extend_from_slice(&1u32.to_le_bytes()); // VHOST_USER_CONFIG_WRITABLE
         p.extend_from_slice(data);
         self.send_acked(VhostUserMsg::new(SET_CONFIG, p))
+    }
+}
+
+
+impl Drop for VhostUserClient {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake the reader thread out of recvmsg and release its clone of the socket.
+        // SAFETY: stream fd is live for the duration of self.
+        unsafe { libc::shutdown(self.stream.as_raw_fd(), libc::SHUT_RDWR) };
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -527,6 +712,54 @@ mod tests {
         assert!(r.is_reply());
     }
 
+
+
+    #[test]
+    fn backend_initiated_config_change_and_vring_err() {
+        let (client_s, server_s) = pair();
+        let c = VhostUserClient::from_stream(client_s);
+        // Backend sends a config-change message, then a vring error, then closes.
+        let mut m = VhostUserMsg::new(BACKEND_CONFIG_CHANGE_MSG, Vec::new());
+        m.flags = 1;
+        send_msg(&server_s, &m).unwrap();
+        let mut m = VhostUserMsg::new(BACKEND_VRING_ERR, 0u32.to_le_bytes().to_vec());
+        m.flags = 1;
+        send_msg(&server_s, &m).unwrap();
+        // Wait for the reader thread to process both.
+        let mut ok = false;
+        for _ in 0..200 {
+            if c.backend.config_dirty.load(std::sync::atomic::Ordering::SeqCst)
+                && c.backend.vring_err.load(std::sync::atomic::Ordering::SeqCst) == 1
+            {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ok, "backend messages processed");
+        assert!(!c.backend.disconnected.load(std::sync::atomic::Ordering::SeqCst));
+        drop(server_s);
+        let mut disc = false;
+        for _ in 0..200 {
+            if c.backend.disconnected.load(std::sync::atomic::Ordering::SeqCst) {
+                disc = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(disc, "disconnect observed");
+    }
+
+    #[test]
+    fn request_fails_fast_when_backend_disconnects() {
+        let (client_s, server_s) = pair();
+        let c = VhostUserClient::from_stream(client_s);
+        drop(server_s);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let err = c.get_status().unwrap_err();
+        assert!(err.kind() == std::io::ErrorKind::UnexpectedEof || err.kind() == std::io::ErrorKind::BrokenPipe,
+            "expected EOF/broken pipe, got {err:?}");
+    }
 
     #[test]
     fn reply_ack_success_and_error() {
@@ -580,10 +813,15 @@ mod tests {
             let m = recv_msg(&server_s).unwrap();
             assert_eq!(m.request, GET_STATUS);
             send_msg(&server_s, &VhostUserMsg::new(GET_STATUS, vec![0x0f])).unwrap();
-            // GET_CONFIG -> 8 bytes
+            // GET_CONFIG -> VhostUserConfig header + 8 data bytes
             let m = recv_msg(&server_s).unwrap();
             assert_eq!(m.request, GET_CONFIG);
-            send_msg(&server_s, &VhostUserMsg::new(GET_CONFIG, vec![1, 2, 3, 4, 5, 6, 7, 8])).unwrap();
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&8u32.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            p.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            send_msg(&server_s, &VhostUserMsg::new(GET_CONFIG, p)).unwrap();
             // SET_CONFIG
             let m = recv_msg(&server_s).unwrap();
             assert_eq!(m.request, SET_CONFIG);
@@ -600,8 +838,8 @@ mod tests {
         unsafe { libc::close(efd) };
         c.reset_owner().unwrap();
         assert_eq!(c.get_status().unwrap(), 0x0f);
-        assert_eq!(c.get_config(8).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
-        c.set_config(&[0xaa, 0xbb]).unwrap();
+        assert_eq!(c.get_config(0, 8).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        c.set_config(0, &[0xaa, 0xbb]).unwrap();
         h.join().unwrap();
     }
 

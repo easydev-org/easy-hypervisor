@@ -300,6 +300,18 @@ impl Devices {
         }
     }
 
+    /// Unregister every KVM ioeventfd this bridge registered for vhost-user kick fds (call when the
+    /// BAR layout changes or a device resets, so a stale mapping cannot signal a dead queue).
+    pub(crate) fn unregister_vhost_ioevents(&mut self, ctx: &DevCtx) {
+        use std::os::unix::io::AsRawFd;
+        for (key, efd) in self.vhost_ioeventfds.drain(..) {
+            let addr = key.2;
+            let _ = ctx.vm.unregister_ioevent(&efd, &kvm_ioctls::IoEventAddress::Mmio(addr), key.3 as u16);
+            tracing::info!(dev = key.0, addr = format!("{addr:#x}"), "vhost-user ioeventfd unregistered");
+        }
+        self.vhost_ioevent_done.clear();
+    }
+
     /// Completion (call) eventfds of PCI vhost-user devices, for the run-loop reactor to watch so
     /// a backend completion wakes a HLT-parked vCPU.
     pub(crate) fn pci_completion_watch_fds(
@@ -679,6 +691,7 @@ impl Devices {
         // (virtio queues/ISR/MSI, PIT, IOAPIC, i8042) exactly once so the post-reboot boot is clean.
         if ctx.ctl.device_reset_pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.reset_devices();
+            self.unregister_vhost_ioevents(ctx);
         }
         // Pump typed serial input into the UART RX FIFO every loop (not only when the guest happens to
         // read the UART). A getty blocked in read() waits for the RX-data-available interrupt; if we
