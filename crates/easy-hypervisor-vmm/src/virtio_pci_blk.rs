@@ -538,7 +538,10 @@ impl VirtioPciBlk {
             queue_select: 0, // single queue
         };
         let snap = QueueSnap {
-            size: self.queue.num as u32,
+            // virtio-blk's own queue limit is QUEUE_MAX (128), not the shared default (256):
+            // reporting 256 here made a modern driver allocate a 256-entry ring while SetQueueSize
+            // clamped the queue to 128, corrupting the ring (illumos panicked in kobj_text_alloc).
+            size: if self.queue.num == 0 { QUEUE_MAX as u32 } else { self.queue.num as u32 },
             ready: self.queue.ready,
             msix_vector: self.queue_msix_vector,
             notify_off: self.queue.notify_off,
