@@ -4,9 +4,8 @@
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。
 >
-> **最新基线（2026-12-21）**：全量 smoke `50779702590` 23/23 成功（artifact `17428975195` 来自
-> `cedc4fb`，含 warning 清理 48、快照 KVM clock/TSC_DEADLINE MSR、kvm-boot 热重启回归）；`ci` 对
-> `cedc4fb` 通过。单元测试 359 lib + 10 fuzz 全过。
+> **最新基线（2026-12-21）**：全量 smoke `50782124656` 23/23 成功（artifact `17429955686` 来自
+> `9ca4448`，含 0 warning 清理）；`ci` 对 `9ca4448` 通过。单元测试 359 lib + 10 fuzz 全过。
 >
 > **microvm 恢复后定时器调查（已知限制）**：恢复后 vCPU 状态正确（`tsc`/`IA32_TSC_DEADLINE`/`mp=0`/
 > `tsc_khz` 均正常，deadline 在未来），但 microvm 里依赖 `sleep` 的 guest 不恢复（忙循环 tick 正常；
@@ -194,7 +193,7 @@
 
 | 事项 | 说明 | 工作量 |
 |---|---|---|
-| 编译 warning 清理 | **267 → 48**（去掉 unused mut/import、约 190 个未用/仅测试常量、unreachable pub/pattern、死代码；测试全过）；剩余为 `tokio::AsyncFd::new` 弃用（4）、少量死字段/方法、直接 cast 警告 | 小（按需继续） |
+| 编译 warning 清理 | **已完成：0 warning**（vmm/config/cli 全部清零；`AsyncFd::new`→`AsyncFd::register`、删除死代码、测试常量 `#[cfg(test)]`、`#[allow(dead_code)]` 保留有意模型字段、cli 去掉 unreachable pub/unused import） | 已完成 |
 | 文档同步 | `docs/openvmm-architecture-priority.md` 的“快照仅 BSP”已过时；`docs/vhost-user-design.md` 的 V4/V5 实测数据（延迟/吞吐对比）尚未补；`docs/async-rewrite.md` 进度 | 小 |
 | 快照 v3 剩余设备 | PCI 设备状态目前覆盖 virtio blk/legacy/net/gpu/vhost-user；AHCI/NVMe/xHCI/e1000 等的 `snapshot_state` 仍为默认 `None`（`Devices::snapshot_state` 对这些设备不保存内部状态） | 中（按需） |
 | 设备 fuzz 扩展 | **已完成**：vhost-user 协议/generic/blk/fs/scsi + xHCI + in-process virtio-blk/fs/gpu（`device_fuzz` 10 个测试） | 已完成 |
