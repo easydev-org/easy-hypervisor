@@ -427,6 +427,13 @@ pub struct Display {
     /// VGA option ROM path for stdvga (default: host SeaVGABIOS stdvga image).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vgabios: Option<String>,
+    /// virtio-gpu data plane: "in-process" (default, built-in 2D model) or "vhost-user"
+    /// (external vhost-user-gpu process at `socket`; requires memfd/hugetlbfs RAM).
+    #[serde(default = "default_net_backend")]
+    pub backend: String,
+    /// Unix socket of the vhost-user-gpu back-end (when `backend = "vhost-user"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
 }
 
 fn default_width() -> u32 {
@@ -1461,6 +1468,27 @@ impl MachineConfig {
             }
             if self.virtio.scsi.socket.as_deref().unwrap_or("").is_empty() {
                 anyhow::bail!("[virtio.scsi] backend = \"vhost-user\" needs `socket`");
+            }
+        }
+        if let Some(d) = &self.display {
+            if d.backend != "in-process" {
+                if d.backend != "vhost-user" {
+                    anyhow::bail!(
+                        "[display] backend {:?}: expected \"in-process\" or \"vhost-user\"",
+                        d.backend
+                    );
+                }
+                if d.device != DisplayDevice::VirtioGpu {
+                    anyhow::bail!("[display] backend = \"vhost-user\" needs device = \"virtio-gpu\"");
+                }
+                if !matches!(self.memory.backend, MemoryBackend::Memfd | MemoryBackend::Hugetlbfs) {
+                    anyhow::bail!(
+                        "[display] backend = \"vhost-user\" needs [memory] backend = \"memfd\" or \"hugetlbfs\""
+                    );
+                }
+                if d.socket.as_deref().unwrap_or("").is_empty() {
+                    anyhow::bail!("[display] backend = \"vhost-user\" needs `socket`");
+                }
             }
         }
         if self.virtio.fs.dax_mib > 0 {

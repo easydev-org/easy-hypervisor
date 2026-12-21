@@ -488,10 +488,22 @@ impl MicroVm {
                 crate::q35_plan::DisplayKind::VirtioGpu => {
                     #[cfg(feature = "dev-virtio-gpu")]
                     {
-                        let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat);
-                        pc_display_fb = Some(gpu.shared_fb());
-                        let p = layout.plan.require("virtio-gpu")?;
-                        br.add(p.bus, p.dev, p.func, Box::new(gpu));
+                        if disp.backend == "vhost-user" {
+                            let sock = disp.socket.clone().unwrap_or_default();
+                            let fe = crate::virtio_vhost_user::VhostUserGpu::with_memory(
+                                &sock,
+                                1,
+                                Some(memory_map.clone()),
+                            );
+                            let p = layout.plan.require("virtio-gpu")?;
+                            br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_GPU_GSI)));
+                            tracing::info!(socket = %sock, "pc: virtio-gpu backed by vhost-user");
+                        } else {
+                            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat);
+                            pc_display_fb = Some(gpu.shared_fb());
+                            let p = layout.plan.require("virtio-gpu")?;
+                            br.add(p.bus, p.dev, p.func, Box::new(gpu));
+                        }
                     }
                     #[cfg(not(feature = "dev-virtio-gpu"))]
                     {
@@ -1393,10 +1405,22 @@ impl MicroVm {
                 crate::q35_plan::DisplayKind::VirtioGpu => {
                     #[cfg(feature = "dev-virtio-gpu")]
                     {
-                        let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat);
-                        pc_display_fb = Some(gpu.shared_fb());
-                        let p = layout.plan.require("virtio-gpu")?;
-                        br.add(p.bus, p.dev, p.func, Box::new(gpu));
+                        if disp.backend == "vhost-user" {
+                            let sock = disp.socket.clone().unwrap_or_default();
+                            let fe = crate::virtio_vhost_user::VhostUserGpu::with_memory(
+                                &sock,
+                                1,
+                                Some(memory_map.clone()),
+                            );
+                            let p = layout.plan.require("virtio-gpu")?;
+                            br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_GPU_GSI)));
+                            tracing::info!(socket = %sock, "pc: virtio-gpu backed by vhost-user");
+                        } else {
+                            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat);
+                            pc_display_fb = Some(gpu.shared_fb());
+                            let p = layout.plan.require("virtio-gpu")?;
+                            br.add(p.bus, p.dev, p.func, Box::new(gpu));
+                        }
                     }
                     #[cfg(not(feature = "dev-virtio-gpu"))]
                     {

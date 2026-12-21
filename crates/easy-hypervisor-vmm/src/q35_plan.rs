@@ -375,6 +375,8 @@ mod tests {
                 height: 768,
                 vga_compat: false,
                 vgabios: None,
+                backend: "in-process".into(),
+                socket: None,
             }),
             network: Some(Network::default()),
             input: InputConfig::default(),

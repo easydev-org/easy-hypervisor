@@ -2008,6 +2008,202 @@ impl VirtioDevice for VhostUserScsi {
     }
 }
 
+
+/// virtio-gpu front-end backed by a vhost-user-gpu process (device id 16, virglrenderer). Two
+/// queues (controlq 0, cursorq 1); config space is `struct virtio_gpu_config` (events_read,
+/// events_clear, num_scanouts, num_capsets). The back-end handles all 2D/3D commands; the
+/// front-end only negotiates features and relays kicks/calls.
+pub struct VhostUserGpu {
+    queues: Vec<Ring>,
+    front: VhostUserFront,
+    config: Vec<u8>,
+}
+
+impl VhostUserGpu {
+    pub fn new(socket: &str, num_scanouts: u32) -> Self {
+        Self::with_memory(socket, num_scanouts, None)
+    }
+
+    pub fn with_memory(
+        socket: &str,
+        num_scanouts: u32,
+        memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
+    ) -> Self {
+        // VIRTIO_F_VERSION_1 | VIRTIO_GPU_F_EDID (bit 1).
+        let feats = (1u64 << VIRTIO_F_VERSION_1) | VHOST_USER_F_PROTOCOL_FEATURES | (1u64 << 1);
+        let mut cfg = vec![0u8; 20];
+        cfg[8..12].copy_from_slice(&num_scanouts.max(1).to_le_bytes());
+        VhostUserGpu {
+            queues: (0..2).map(|_| Ring::new()).collect(),
+            front: VhostUserFront::with_memory(socket, 2, feats, memory),
+            config: cfg,
+        }
+    }
+
+    fn refresh_config(&mut self) -> bool {
+        if let Some(cfg) = self.front.fetch_config(0, 20) {
+            if cfg.len() >= 16 {
+                let n = cfg.len().min(20);
+                self.config[..n].copy_from_slice(&cfg[..n]);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl VirtioDevice for VhostUserGpu {
+    fn device_id(&self) -> u32 {
+        16
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        if sel == 1 {
+            1
+        } else {
+            1 << 1 // VIRTIO_GPU_F_EDID
+        }
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.config);
+    }
+    fn config_write(&mut self, off: u64, data: &[u8]) {
+        let start = off as usize;
+        if start < self.config.len() {
+            let n = data.len().min(self.config.len() - start);
+            self.config[start..start + n].copy_from_slice(&data[..n]);
+            let cfg = self.config.clone();
+            let _ = self.front.push_config(0, &cfg);
+        }
+    }
+    fn queues(&self) -> &[Ring] {
+        &self.queues
+    }
+    fn queues_mut(&mut self) -> &mut [Ring] {
+        &mut self.queues
+    }
+    fn notify<M: GuestMem>(&mut self, qidx: usize, _mem: &M) -> bool {
+        if qidx >= self.queues.len() {
+            return false;
+        }
+        let q = &self.queues[qidx];
+        self.front.qcfg[qidx] = (q.desc, q.avail, q.used, q.num);
+        if !self.front.programmed[qidx] {
+            self.front.program_queue(qidx);
+        }
+        self.front.kick(qidx);
+        false
+    }
+    fn queue_ready(&mut self, qidx: usize) {
+        if let Some(q) = self.queues.get(qidx) {
+            self.front.on_queue_ready(qidx, (q.desc, q.avail, q.used, q.num));
+        }
+    }
+    fn kick_fds(&self) -> Vec<(u32, RawFd)> {
+        self.front.kick_fds()
+    }
+    fn call_watch_fds(&self) -> Vec<(u32, RawFd, Arc<AtomicU64>, Arc<AtomicU64>)> {
+        self.front.call_watch_fds()
+    }
+    fn kind(&self) -> Option<&'static str> {
+        Some("virtio-gpu")
+    }
+    fn reset(&mut self) {
+        for q in self.queues.iter_mut() {
+            *q = Ring::new();
+        }
+        self.front.client = None;
+        self.front.programmed.iter_mut().for_each(|p| *p = false);
+        self.front.pending.store(0, Ordering::Relaxed);
+    }
+    fn on_device_status(&mut self, status: u8) {
+        self.front.on_device_status(status);
+        if status & 0x04 != 0 {
+            self.refresh_config();
+        }
+    }
+    fn prepare_snapshot(&mut self) {
+        self.front.quiesce();
+    }
+    fn resume_after_snapshot(&mut self) {
+        self.front.resume_after_snapshot();
+    }
+    fn vhost_user_status(&self) -> Option<String> {
+        Some(self.front.status_json("virtio-gpu", self.queues.len()))
+    }
+    fn supports_direct_irq(&self) -> bool {
+        true
+    }
+    fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<RawFd> {
+        self.front.set_direct_irq(q, on)
+    }
+    fn irq_offloaded(&self, q: usize) -> bool {
+        self.front.direct.load(Ordering::Relaxed) & (1u64 << q) != 0
+    }
+    fn set_irq_offloaded(&mut self, q: usize, active: bool) {
+        if active {
+            self.front.direct.fetch_or(1u64 << q, Ordering::SeqCst);
+        } else {
+            self.front.direct.fetch_and(!(1u64 << q), Ordering::SeqCst);
+        }
+    }
+    fn set_iommu_backend(
+        &mut self,
+        endpoint: u32,
+        state: Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
+    ) {
+        self.front.set_iommu_backend(endpoint, state);
+    }
+    fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
+        self.front.forward_iotlb();
+        let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
+        if vring_err != 0 {
+            tracing::warn!(count = vring_err, "vhost-user-gpu: back-end reported vring error");
+        }
+        if disc || (self.front.client.is_none() && self.front.qcfg.iter().any(|q| q.0 != 0)) {
+            self.front.reconnect_and_reprogram();
+        }
+        let mut changed = false;
+        if cfg_dirty {
+            changed = self.refresh_config();
+        }
+        if let Some(q) = self.front.poll_call() {
+            self.front.last_q.store(q, Ordering::Relaxed);
+            true
+        } else {
+            changed
+        }
+    }
+    fn poll_queue(&self) -> Option<usize> {
+        Some(self.front.last_q.load(Ordering::Relaxed))
+    }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.bytes(&self.config);
+        w.u32(self.queues.len() as u32);
+        for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
+        w.bytes(&self.front.snapshot_state());
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(cfg) = r.bytes() else { return false; };
+        let Some(n) = r.u32() else { return false; };
+        if n as usize != self.queues.len() { return false; }
+        let mut qs = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Some(qb) = r.bytes() else { return false; };
+            let mut q = Ring::new();
+            if !q.restore_bytes(qb) { return false; }
+            qs.push(q);
+        }
+        let Some(fb) = r.bytes() else { return false; };
+        if !self.front.restore_state(fb) { return false; }
+        self.config = cfg.to_vec();
+        self.queues = qs;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3246,6 +3442,26 @@ mod tests {
         drop(d);
         let _ = h.join().unwrap();
         let _ = std::fs::remove_file(&sock);
+    }
+
+
+    #[test]
+    fn gpu_front_end_config_and_snapshot() {
+        ensure_ram();
+        let d = VhostUserGpu::new("/nonexistent.sock", 2);
+        assert_eq!(d.device_id(), 16);
+        assert_eq!(d.queues().len(), 2, "controlq + cursorq");
+        assert_ne!(d.features_word(0) & (1 << 1), 0, "VIRTIO_GPU_F_EDID offered");
+        let mut cfg = Vec::new();
+        d.config_bytes(&mut cfg);
+        assert_eq!(cfg.len(), 20);
+        assert_eq!(u32::from_le_bytes(cfg[8..12].try_into().unwrap()), 2, "num_scanouts");
+        let snap = d.snapshot_state().unwrap();
+        let mut d2 = VhostUserGpu::new("/nonexistent.sock", 2);
+        assert!(d2.restore_state(&snap));
+        let mut cfg2 = Vec::new();
+        d2.config_bytes(&mut cfg2);
+        assert_eq!(cfg2, cfg);
     }
 
     #[test]

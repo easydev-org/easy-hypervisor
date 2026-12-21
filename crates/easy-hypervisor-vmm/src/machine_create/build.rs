@@ -142,6 +142,8 @@ pub(crate) fn build_virtio_devices(
         // virtio-net over a second virtio-mmio transport, if the config asks for a NIC.
         #[cfg(feature = "dev-virtio-gpu")]
         let mut gpu_dev: Option<VirtioGpuMmio> = None;
+        #[cfg(feature = "dev-virtio-gpu")]
+        let mut gpu_vhost_user: Option<Box<dyn crate::virtio_dev::MmioVirtio>> = None;
         let display_on = matches!(
             config.display.as_ref().map(|d| d.device),
             Some(easy_hypervisor_config::DisplayDevice::VirtioGpu)
@@ -151,7 +153,22 @@ pub(crate) fn build_virtio_devices(
             #[cfg(feature = "dev-virtio-gpu")]
             {
                 let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
-                gpu_dev = Some(VirtioGpuMmio::with_size(gpu_gsi, dw, dh));
+                let vh_sock = config
+                    .display
+                    .as_ref()
+                    .filter(|d| d.backend == "vhost-user")
+                    .and_then(|d| d.socket.clone());
+                if let Some(sock) = vh_sock {
+                    let fe = crate::virtio_vhost_user::VhostUserGpu::with_memory(
+                        &sock,
+                        1,
+                        crate::guest_mem::current(),
+                    );
+                    gpu_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, gpu_gsi)));
+                    tracing::info!(socket = %sock, "microvm: virtio-gpu backed by vhost-user");
+                } else {
+                    gpu_dev = Some(VirtioGpuMmio::with_size(gpu_gsi, dw, dh));
+                }
                 mmio_devs.push(acpi::MmioDev {
                     uid: 2,
                     addr: VIRTIO_GPU_ADDR,
@@ -350,6 +367,10 @@ pub(crate) fn build_virtio_devices(
         // devices (blk/net/gpu/input x2/balloon/hotplug); extra devices start at slot 7 (or their
         // configured `slot`), with GSI = virtio_irq_base + slot (must stay < 48 for ioapic2).
         let mut extra_mmio: Vec<(u64, Box<dyn crate::virtio_dev::MmioVirtio>)> = Vec::new();
+        #[cfg(feature = "dev-virtio-gpu")]
+        if let Some(g) = gpu_vhost_user.take() {
+            extra_mmio.push((VIRTIO_GPU_ADDR, g));
+        }
         {
             let mut next_slot: u8 = 7;
             for name in config.virtio.enabled_names() {
