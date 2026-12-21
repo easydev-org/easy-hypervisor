@@ -3262,6 +3262,22 @@ impl PciDeviceInfo for Xhci {
         // ringing, no report was ever handed over and EP_IN deliver stayed 0.
         // So: always advance the host-side kick clock and service any armed IN endpoint when due; the
         // queued-event gate is only used to decide whether the report CONTENT changed.
+        // Fast path: if no HID idle timer is armed, no interrupt-interval kick is armed, no idle
+        // report is pending, and the event queue is empty, there is nothing this poll can do. Skips
+        // a SystemTime::now() + mutex + slot scan on every vCPU exit (xHCI is present on q35 even
+        // when idle). Any armed path falls through to the full logic below.
+        let hid_timers_idle = self.hid_idle[0] == 0
+            && self.hid_idle[1] == 0
+            && self.intr_interval_us == 0
+            && !self.hid_idle_pending[0]
+            && !self.hid_idle_pending[1];
+        if hid_timers_idle {
+            let q_empty = self.hid_queue.lock().map(|q| q.is_empty()).unwrap_or(true);
+            let ep0_none = self.slots.iter().all(|sl| sl.ep0_dequeue == 0);
+            if q_empty && ep0_none {
+                return false;
+            }
+        }
         let has_events = self
             .hid_queue
             .lock()

@@ -357,8 +357,16 @@ impl Slirp {
     }
 
     /// Drain host UDP replies and forwarded ICMP echo replies into Ethernet frames.
+    /// True when no UDP session / forwarded ICMP echo is in flight (fast-path for per-exit pumping).
+    pub fn idle(&self) -> bool {
+        self.udp.is_empty() && self.icmp_pending.is_empty()
+    }
+
     pub fn pump(&mut self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
+        if self.udp.is_empty() && self.icmp_pending.is_empty() {
+            return out;
+        }
         let now = Instant::now();
         // UDP replies
         let mut dead: Vec<u16> = Vec::new();

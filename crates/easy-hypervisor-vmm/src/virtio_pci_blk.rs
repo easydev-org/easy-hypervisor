@@ -133,6 +133,13 @@ pub struct VirtioPciBlk {
     /// INTx) instead of the modern-only memory transport, for legacy-only drivers (DragonFly)
     /// that bind ids 0x1000..0x103F/rev 0. Off by default so the modern path is unchanged.
     legacy_mode: bool,
+    /// Dedicated io_uring block worker (raw disks): when installed, QUEUE_NOTIFY is forwarded to the
+    /// worker via a KVM ioeventfd and the vCPU never blocks on disk I/O. Mirrors VirtioBlkMmio.
+    #[cfg(feature = "dev-virtio-blk")]
+    worker: Option<crate::virtio_blk_worker::BlkWorker>,
+    /// Pending MSI to deliver when the worker completes a batch (taken by the run loop's
+    /// drain_pci_msi). Separate from `pending_msi` so a worker completion never clobbers a BAR-write MSI.
+    worker_msi: Option<(u64, u32)>,
     /// GSI the legacy INTx line asserts on (ACPI _PRT dev 2 pin INTA).
     gsi: u32,
     /// Legacy INTx pending (set on completion; cleared when the guest reads ISR).
@@ -215,6 +222,8 @@ impl VirtioPciBlk {
             legacy_isr: 0,
             legacy_cfg_vector: 0xffff,
             legacy_queue_vector: 0xffff,
+            worker: None,
+            worker_msi: None,
             legacy_mode,
             gsi,
             legacy_irq: false,
@@ -427,7 +436,50 @@ impl PciDeviceInfo for VirtioPciBlk {
         (false, false)
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
-        self.pending_msi.take()
+        self.pending_msi.take().or_else(|| self.worker_msi.take())
+    }
+    fn poll_pci_dma(&mut self, _mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
+        // The dedicated io_uring worker posts its own used-ring entries and sets its `pending_msi`
+        // (arming a used_seq counter); the run loop's drive_irq_lines calls us each pass to turn
+        // an unacknowledged completion into an MSI-X message. With a worker installed, the notify
+        // vmexit is bypassed by the KVM ioeventfd, so this is the only place the MSI is raised.
+        let Some(w) = self.worker.as_ref() else { return false; };
+        let pending = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
+            != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst);
+        if !pending {
+            return false;
+        }
+        if self.msix_enable && !self.msix_function_mask {
+            if let Some(msg) = pc::msi_for(&self.msix_table, &self.queue_msix_vector, 0, true, false) {
+                self.worker_msi = Some(msg);
+                return true;
+            }
+        }
+        if self.irq.allow_intx {
+            self.legacy_isr |= 1;
+            self.legacy_irq = true;
+            return true;
+        }
+        false
+    }
+    fn blk_worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> {
+        self.worker_fds()
+    }
+    fn install_blk_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) {
+        self.install_worker(w);
+    }
+    fn pci_ioevent_specs(&self) -> Vec<(u8, u64, u32, std::os::unix::io::RawFd)> {
+        // Works for both modern (BAR0 notify window at 0x1000) and transitional (BAR1 notify at
+        // 0x1000) shapes; the worker only exists on raw disks with modern or transitional layout.
+        if self.worker.is_none() || self.legacy_mode {
+            return Vec::new();
+        }
+        let Some(w) = self.worker.as_ref() else { return Vec::new() };
+        let fd = match w.kick_fd() {
+            Some(f) => f,
+            None => return Vec::new(),
+        };
+        vec![(self.modern_bar_index(), pc::NOTIFY_OFF, 0u32, fd)]
     }
     fn reset(&mut self) {
         self.reset_device();
@@ -594,6 +646,17 @@ impl VirtioPciBlk {
                 // Queue notify: the notify offset is the queue index (or the value written, for
                 // modern drivers that use the value form). Service that queue and raise its vector.
                 let qi = if (o as usize) < self.queues.len() { o as usize } else { self.qidx() };
+                // With a dedicated io_uring worker (raw disks), the guest notify normally arrives via
+                // the KVM ioeventfd and never reaches this vmexit path. If it does (worker installed
+                // but ioeventfd not registered yet / non-raw disk fallback), let the WORKER service
+                // the queue: just hand it the geometry and return, do not block the vCPU in disk I/O.
+                if qi == 0 && self.worker.is_some() {
+                    self.queues[0].last_avail = self.queues[0].last_avail;
+                    if let Some(w) = self.worker.as_ref() {
+                        self.set_geometry_to(w);
+                    }
+                    return;
+                }
                 self.process_q(qi, mem);
                 if self.msix_enable {
                     self.raise_queue_msix();
@@ -661,6 +724,7 @@ impl VirtioPciBlk {
             CommonWrite::SetQueueSize(n) => {
                 let qi = self.qidx();
                 self.queues[qi].num = n.min(QUEUE_MAX);
+                if qi == 0 { if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); } }
             }
             CommonWrite::SetQueueReady(en) => {
                 let qi = self.qidx();
@@ -670,6 +734,7 @@ impl VirtioPciBlk {
                 } else {
                     self.queues[qi] = Queue { notify_off: 0, ..Default::default() };
                 }
+                if qi == 0 { if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); } }
             }
             CommonWrite::SetQueueMsixVector(v) => {
                 let qi = self.qidx();
@@ -683,6 +748,7 @@ impl VirtioPciBlk {
                 let (mut d, mut a, mut u) = (self.queues[qi].desc, self.queues[qi].avail, self.queues[qi].used);
                 pc::apply_queue_addr(&mut d, &mut a, &mut u, which, high, word);
                 self.queues[qi].desc = d; self.queues[qi].avail = a; self.queues[qi].used = u;
+                if qi == 0 { if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); } }
             }
             CommonWrite::None => {}
         }
@@ -825,6 +891,27 @@ impl VirtioPciBlk {
         ) {
             self.pending_msi = Some(msg);
         }
+    }
+
+    /// The backing fd pair (buffered, optional O_DIRECT) for the dedicated io_uring worker.
+    pub fn worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> {
+        self.disk.raw_fd().map(|fd| (fd, self.disk.raw_fd_direct()))
+    }
+
+    /// Attach the dedicated block worker and push the current queue geometry to it.
+    pub fn install_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) {
+        self.set_geometry_to(&w);
+        self.worker = Some(w);
+    }
+
+    fn set_geometry_to(&self, w: &crate::virtio_blk_worker::BlkWorker) {
+        let q = &self.queues[0];
+        w.set_geometry(q.num as u16, q.desc, q.avail, q.used, q.ready);
+    }
+
+    /// True once if the worker posted a completion batch (used by the run loop's poll path).
+    pub fn take_worker_msi(&mut self) -> Option<(u64, u32)> {
+        self.worker_msi.take()
     }
 
     /// Device-level reset to power-on state on a guest-requested system reset (0xCF9).

@@ -43,6 +43,8 @@ pub struct Shared {
 pub struct BlkWorker {
     pub shared: Arc<Shared>,
     notify: Option<vmm_sys_util::eventfd::EventFd>,
+    /// The guest-kick eventfd passed to spawn (registered as the KVM ioeventfd for QUEUE_NOTIFY).
+    guest_kick: RawFd,
 }
 
 impl BlkWorker {
@@ -54,6 +56,10 @@ impl BlkWorker {
         if let Some(n) = self.notify.as_ref() {
             let _ = n.write(1);
         }
+    }
+    /// The guest-kick eventfd (ioeventfd datamatch 0), for KVM ioeventfd registration.
+    pub fn kick_fd(&self) -> Option<RawFd> {
+        if self.guest_kick >= 0 { Some(self.guest_kick) } else { None }
     }
 }
 
@@ -71,7 +77,7 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("virtio-blk-io".into())
         .spawn(move || worker_main(mem, fd_buf, fd_dir, notify_fd, wake_fd, shared_w, irq_fd))?;
-    Ok(BlkWorker { shared, notify })
+    Ok(BlkWorker { shared, notify, guest_kick: notify_fd })
 }
 
 fn worker_main(

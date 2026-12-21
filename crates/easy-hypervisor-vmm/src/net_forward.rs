@@ -564,8 +564,18 @@ impl TcpForwarder {
     /// Move freshly-read host bytes into each connection's send buffer and transmit anything not yet
     /// sent; retransmit unacknowledged data that has stalled. Called every run-loop iteration so a
     /// reply reaches an idle guest even when it isn't transmitting.
+    /// True when there is no live connection and nothing queued (fast-path for per-exit pumping).
+    pub fn idle(&self) -> bool {
+        self.conns.is_empty()
+    }
+
     pub fn pump(&mut self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
+        // Fast path: no forwarded TCP connections -> nothing can be pending. Avoids an Instant::now()
+        // and the conn map scan on every vCPU exit of a guest with no forwarded connection.
+        if self.conns.is_empty() {
+            return out;
+        }
         let mac = self.mac;
         let now = Instant::now();
         let mut done: Vec<u16> = Vec::new();

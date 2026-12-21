@@ -572,6 +572,24 @@ pub trait PciDeviceInfo: Send {
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         None
     }
+    /// Per-loop poll for an async PCI device (e.g. the virtio-blk io_uring worker). Returns true if
+    /// a completion raised an MSI that should be injected now (drained via take_pending_msi).
+    fn poll_pci_dma(&mut self, _mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
+        false
+    }
+    /// Register KVM ioeventfds for async PCI queues once the device's BAR is programmed. Specs are
+    /// (bar index, offset in BAR, datamatch, raw eventfd) — same shape as `ioevent_specs`.
+    fn pci_ioevent_specs(&self) -> Vec<(u8, u64, u32, std::os::unix::io::RawFd)> {
+        Vec::new()
+    }
+    /// Backing fd pair (buffered, optional O_DIRECT) for a device that runs on a dedicated io_uring
+    /// worker (PCI virtio-blk). Default: none.
+    fn blk_worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> {
+        None
+    }
+    /// Install the dedicated block worker (PCI virtio-blk). Default: ignore.
+    #[cfg(feature = "dev-virtio-blk")]
+    fn install_blk_worker(&mut self, _w: crate::virtio_blk_worker::BlkWorker) {}
 
     /// Kick eventfds that should be registered as KVM ioeventfds once the BAR is programmed:
     /// `(bar index, offset within the BAR, datamatch value, raw eventfd)`. Devices whose data plane

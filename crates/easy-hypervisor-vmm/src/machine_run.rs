@@ -1035,6 +1035,51 @@ impl MicroVm {
                 }
             }
         }
+        // PCI virtio-blk on q35/i440fx: same dedicated io_uring worker as the mmio path (the PCI
+        // device otherwise services each request synchronously inside the MMIO exit, blocking the
+        // vCPU; MEASURED q35 blk 1.9x slower than qemu). The worker is handed the buffered fd; the
+        // kick ioeventfd is registered lazily once the guest programs the BAR (register_vhost_ioevents).
+        #[cfg(feature = "dev-virtio-blk")]
+        if !crate::envcfg::flag("EASY_HYPERVISOR_BLK_SYNC") {
+            let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+            let fds = d.pci.as_ref().and_then(|br| {
+                br.slots.iter().find_map(|sl| {
+                    let info = sl.dev_obj.device_id();
+                    if info == 0x1042 || info == 0x1001 {
+                        sl.dev_obj.blk_worker_fds()
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some((fd_buf, fd_dir)) = fds {
+                let shared = std::sync::Arc::new(crate::virtio_blk_worker::Shared {
+                    geom: std::sync::Mutex::new(Default::default()),
+                    used_seq: std::sync::atomic::AtomicU32::new(0),
+                    acked_seq: std::sync::atomic::AtomicU32::new(0),
+                });
+                if let Ok(notify) = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
+                    // No GSI irqfd here: PCI virtio-blk delivers via MSI-X message (the run loop's
+                    // drain_pci_msi) or INTx line; the worker's notify_wake fallback wakes the loop.
+                    use std::os::unix::io::AsRawFd;
+                    match crate::virtio_blk_worker::spawn(self.memory.clone(), fd_buf, fd_dir, notify.as_raw_fd(), shared.clone(), -1) {
+                        Ok(w) => {
+                            if let Some(br) = d.pci.as_mut() {
+                                for sl in br.slots.iter_mut() {
+                                    let info = sl.dev_obj.device_id();
+                                    if info == 0x1042 || info == 0x1001 {
+                                        sl.dev_obj.install_blk_worker(w);
+                                        break;
+                                    }
+                                }
+                            }
+                            std::mem::forget(notify);
+                        }
+                        Err(e) => tracing::warn!(err = %e, "pci blk worker spawn failed"),
+                    }
+                }
+            }
+        }
         // = VIRTIO-NET I/OEVENTFD (event-driven TX/control queues) =================================
         // Register one KVM ioeventfd per transmit/control queue at the virtio-mmio QUEUE_NOTIFY
         // register (datamatch = queue index, length 4, matching the guest's 32-bit write). The

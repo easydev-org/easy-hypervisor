@@ -92,6 +92,12 @@ impl Hpet {
         self.main_base.wrapping_add(ns / 10)
     }
 
+    /// True when any timer comparator has its interrupt enabled (config bit 2) and the main counter
+    /// is enabled. Lets the per-exit poll skip the comparator scan (and the clock read) otherwise.
+    pub fn any_interrupt_enabled(&self) -> bool {
+        self.counter_enabled() && (0..3).any(|t| self.timers[t][0] & 4 != 0)
+    }
+
     /// True when the HPET main counter is enabled (GEN_CONF.ENABLE_CNF, bit 0).
     fn counter_enabled(&self) -> bool {
         self.gen_conf & 1 != 0

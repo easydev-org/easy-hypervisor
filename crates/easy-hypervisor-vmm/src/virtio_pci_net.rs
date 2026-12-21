@@ -709,6 +709,14 @@ impl PciDeviceInfo for VirtioPciNet {
 
 impl VirtioPciNet {
     fn poll_net_generic<M: GuestMem>(&mut self, mem: &M) -> bool {
+        // Fast path: nothing can be pending if there is no forwarder/slirp session/rx_pending. This
+        // walks the per-exit PCI poll loop, so skipping the Instant::now() + mutex work matters on
+        // exit-heavy workloads (serial, blk).
+        if self.core.rx_pending.is_empty() && self.core.forwarder.as_ref().map(|f| f.idle()).unwrap_or(true)
+            && self.core.slirp.idle()
+        {
+            return false;
+        }
         let mut delivered = self.core.pump_forwarder(mem);
         // Flush any frames stranded in rx_pending (e.g. a DHCP OFFER produced during TX while the
         // guest's RX ring was momentarily empty). Without this they wait for the guest's NEXT

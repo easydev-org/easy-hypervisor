@@ -347,6 +347,13 @@ impl Devices {
         for (addr, data) in msgs {
             if let Err(e) = signal_msi_raw(&ctx.vm, addr, data) {
                 tracing::warn!(err = %e, "signal_msi failed");
+            } else {
+                // An asynchronous completion (e.g. PCI virtio-blk io_uring worker) may have been
+                // raised while the vCPU was parked in HLT inside KVM_RUN; KVM_SIGNAL_MSI delivers the
+                // vector but does not by itself break the vCPU out of the HLT halt, so kick it out to
+                // re-enter with the pending interrupt. Cheap (a pthread_kill to the BSP thread) and
+                // only on the completion path, not per exit.
+                ctx.ctl.kick_bsp();
             }
         }
     }
@@ -362,7 +369,9 @@ impl Devices {
         let mut todo: Vec<((u8, u8, u64, u32), u64, u16, std::os::unix::io::RawFd)> = Vec::new();
         for slot in br.slots.iter() {
             let dev = slot.dev;
-            for (bar, off, datamatch, fd) in slot.dev_obj.ioevent_specs() {
+            let mut specs = slot.dev_obj.ioevent_specs();
+            specs.extend(slot.dev_obj.pci_ioevent_specs());
+            for (bar, off, datamatch, fd) in specs {
                 let Some(b) = slot.bars.get(bar as usize) else { continue };
                 if b.base == 0 || b.size == 0 {
                     continue;
@@ -418,6 +427,14 @@ impl Devices {
         const DIRECT_GSI_MAX: u32 = 192;
         if self.pci.is_none() {
             return;
+        }
+        // Fast path: with no direct-capable device in the bridge at all (no vhost-user backend),
+        // skip the per-exit scan entirely — it iterated every PCI slot on every vCPU exit.
+        if self.direct_irqfds.is_empty() && self.direct_irq_gen_seen.is_empty() {
+            let any = self.pci.as_ref().map(|br| br.slots.iter().any(|s| s.dev_obj.supports_direct_irq())).unwrap_or(false);
+            if !any {
+                return;
+            }
         }
         // Fast path: only rescan when some direct-capable device bumped its MSI-X generation
         // (enable, table write, queue vector) or when no registrations exist yet for a pending queue.
@@ -848,6 +865,12 @@ impl Devices {
     /// qemu's mc146818 has its own timer independent of the PIT, so this runs in both irqchip
     /// modes (the BDA tick at 0x46C is the guest's INT 8 handler's job, never the VMM's).
     pub fn advance_rtc(&mut self, ctx: &DevCtx) -> bool {
+        // Fast path: when PIE is disabled (and no periodic rate is armed), there is nothing to
+        // advance. Skips an Instant::now() syscall (vDSO) on EVERY vCPU exit, which is a measurable
+        // per-exit tax on serial/device-exit floods.
+        if !self.cmos.periodic_enabled() {
+            return false;
+        }
         let now = std::time::Instant::now();
         let ns = now.duration_since(self.rtc_last_tick).as_nanos() as u64;
         self.rtc_last_tick = now;
@@ -875,6 +898,10 @@ impl Devices {
     /// waiting on an HPET comparator is woken.
     pub fn advance_hpet(&mut self, ctx: &DevCtx) -> bool {
         if !self.hpet_enabled {
+            return false;
+        }
+        // Fast path: no comparator interrupt enabled -> nothing can fire, and no busy work needed.
+        if !self.hpet.any_interrupt_enabled() {
             return false;
         }
         self.hpet.advance();
@@ -999,7 +1026,8 @@ impl Devices {
                 let view = Self::pci_slot_dma_view(br, si, &mem);
                 let net = br.slots[si].dev_obj.poll_net_dma(&view);
                 let hid = br.slots[si].dev_obj.poll_hid_dma(&view);
-                let _ = (net, hid);
+                let blk = br.slots[si].dev_obj.poll_pci_dma(&view);
+                let _ = (net, hid, blk);
                 // frame queued / TRB completed: the PCI MSI/INTx path raises the IRQ via drain_pci_msi.
             }
         }

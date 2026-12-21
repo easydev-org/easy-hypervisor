@@ -20,17 +20,48 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 /// Boolean presence of `name` (`var_os(name).is_some()`), cached for the process lifetime.
+/// Uses a small thread-local cache in front of the global table: hot-path callers (UART THR,
+/// serial_flush, CMOS trace) invoke this per guest access, and a global Mutex + String hash per call
+/// was a measurable per-byte cost on the serial console.
 pub fn flag(name: &str) -> bool {
+    thread_local! {
+        static TL: std::cell::RefCell<Vec<(&'static str, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    // Named switches are static strings at every call site; intern a leaked copy once per distinct
+    // call site name so the TLS cache key is &'static str (no allocation per lookup).
+    thread_local! {
+        static INTERN: std::cell::RefCell<HashMap<String, &'static str>> = std::cell::RefCell::new(HashMap::new());
+    }
+    let key: &'static str = INTERN.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some(k) = m.get(name) {
+            return *k;
+        }
+        let k: &'static str = Box::leak(name.to_string().into_boxed_str());
+        m.insert(name.to_string(), k);
+        k
+    });
+    if let Some(v) = TL.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, v)| *v)) {
+        return v;
+    }
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(v) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return *v;
-    }
-    let v = std::env::var_os(name).is_some();
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(name.to_string(), v);
+    let v = {
+        // Scope the guard: the lookup and insert must not nest two locks on the same mutex.
+        let found = cache.lock().unwrap_or_else(|e| e.into_inner()).get(name).copied();
+        match found {
+            Some(v) => v,
+            None => {
+                let v = std::env::var_os(name).is_some();
+                cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(name.to_string(), v);
+                v
+            }
+        }
+    };
+    TL.with(|c| c.borrow_mut().push((key, v)));
     v
 }
 

@@ -63,6 +63,8 @@ pub struct MutexFile {
     /// Lifetime token: the flusher thread holds a `Weak` to it and exits when this is dropped (i.e.
     /// when the UART/VM is torn down), so `serve --multi`/restarts do not accumulate flusher threads.
     _alive: Arc<()>,
+    /// True while the flusher has been woken and has not yet run (coalesces per-byte notifies).
+    wake_notified: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MutexFile {
@@ -70,15 +72,18 @@ impl MutexFile {
         let buf = Arc::new(Mutex::new(Vec::<u8>::with_capacity(8192)));
         let alive = Arc::new(());
         let wake = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let wake_notified = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let sink_bg = sink.clone();
             let buf_bg = buf.clone();
             let weak = Arc::downgrade(&alive);
             let wake_bg = wake.clone();
+            let wake_flag_bg = wake_notified.clone();
             // Best-effort: if the thread cannot be spawned the sink still works (drains on newline/4KiB).
             let _ = std::thread::Builder::new()
                 .name("serial-flush".into())
                 .spawn(move || {
+                    let notified = wake_flag_bg;
                     while weak.upgrade().is_some() {
                         let (lock, cv) = &*wake_bg;
                         let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -89,12 +94,13 @@ impl MutexFile {
                             pending = g;
                         }
                         *pending = false;
+                        notified.store(false, std::sync::atomic::Ordering::Release);
                         drop(pending);
                         drain_serial(&buf_bg, &sink_bg);
                     }
                 });
         }
-        MutexFile { sink, buf, wake, _alive: alive }
+        MutexFile { sink, buf, wake, _alive: alive, wake_notified }
     }
     /// Wake the flusher so a trailing (newline-less) line is written promptly.
     fn notify_flusher(&self) {
@@ -130,17 +136,25 @@ impl Write for MutexFile {
                 .buf
                 .lock()
                 .map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
+            let was_empty = b.is_empty();
             b.extend_from_slice(buf);
             // Drain a completed line at once (boot output ends every line with '\n'); also cap the
             // buffer so a newline-less flood cannot grow it without bound.
             let trigger = force || buf.contains(&b'\n') || b.len() >= 4096;
             if !trigger {
                 // Trailing partial line: hand it to the flusher (condvar notify, no sleep-poll).
+                // Only wake the flusher when the buffer was previously EMPTY or the notify flag is
+                // not already set: vm-superio calls write() once per throttled guest byte, and a
+                // condvar notify on every byte of a console flood was a measurable per-byte cost.
+                // The flusher's 50 ms timeout still drains a pending partial line when no wake lands.
                 drop(b);
-                self.notify_flusher();
+                if was_empty || !self.wake_notified.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    self.notify_flusher();
+                }
                 return Ok(buf.len());
             }
         }
+        self.wake_notified.store(false, std::sync::atomic::Ordering::Release);
         drain_serial(&self.buf, &self.sink);
         Ok(buf.len())
     }
