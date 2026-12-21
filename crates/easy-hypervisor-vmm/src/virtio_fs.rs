@@ -54,6 +54,10 @@ const F_FALLOCATE: u32 = 43;
 const F_BATCH_FORGET: u32 = 42;
 const F_RENAME2: u32 = 45;
 const F_LSEEK: u32 = 46;
+const F_SETXATTR: u32 = 21;
+const F_GETXATTR: u32 = 22;
+const F_LISTXATTR: u32 = 23;
+const F_REMOVEXATTR: u32 = 24;
 
 const IN_HDR: usize = 40;
 const OUT_HDR: usize = 16;
@@ -67,6 +71,73 @@ fn put_i32(b: &mut Vec<u8>, v: i32) {
 fn put_u64(b: &mut Vec<u8>, v: u64) {
     b.extend_from_slice(&v.to_le_bytes());
 }
+/// Host xattr operations via the libc `*xattr` syscalls (Linux). Returns Err with the last OS
+/// error so FUSE can map it to an errno.
+fn xattr_set(f: &std::fs::File, name: &str, value: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let cname = std::ffi::CString::new(name).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: f is a live fd, cname is a valid C string, value is a valid buffer for `value.len()`.
+    let rc = unsafe {
+        libc::fsetxattr(f.as_raw_fd(), cname.as_ptr(), value.as_ptr() as *const libc::c_void, value.len(), 0)
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn xattr_get(f: &std::fs::File, name: &str) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::io::AsRawFd;
+    let cname = std::ffi::CString::new(name).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: NULL buffer + size 0 queries the needed size.
+    let n = unsafe { libc::fgetxattr(f.as_raw_fd(), cname.as_ptr(), std::ptr::null_mut(), 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buf = vec![0u8; n as usize];
+    // SAFETY: buf has `n` bytes; fgetxattr writes at most `n`.
+    let n2 = unsafe {
+        libc::fgetxattr(f.as_raw_fd(), cname.as_ptr(), buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+    };
+    if n2 < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    buf.truncate(n2 as usize);
+    Ok(buf)
+}
+
+fn xattr_list(f: &std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: NULL buffer + size 0 queries the needed size.
+    let n = unsafe { libc::flistxattr(f.as_raw_fd(), std::ptr::null_mut(), 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buf = vec![0u8; n as usize];
+    // SAFETY: buf has `n` bytes; flistxattr writes at most `n`.
+    let n2 = unsafe {
+        libc::flistxattr(f.as_raw_fd(), buf.as_mut_ptr() as *mut libc::c_char, buf.len())
+    };
+    if n2 < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    buf.truncate(n2 as usize);
+    Ok(buf)
+}
+
+fn xattr_remove(f: &std::fs::File, name: &str) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let cname = std::ffi::CString::new(name).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: f is a live fd and cname is a valid C string.
+    let rc = unsafe { libc::fremovexattr(f.as_raw_fd(), cname.as_ptr()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn get_u32(b: &[u8], o: usize) -> u32 {
     if o + 4 > b.len() { 0 } else { u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) }
 }
@@ -664,6 +735,95 @@ impl VirtioFsCore {
                 put_u64(&mut o, pos.max(0) as u64);
                 Some(Self::out(unique, 0, &o))
             }
+            F_SETXATTR => {
+                // fuse_setxattr_in { u32 size; u32 flags; u32 setxattr_flags; u32 padding; }
+                // then name (NUL-terminated) + value.
+                let size = get_u32(body, 0) as usize;
+                let name = cstr(body, 16);
+                let name_end = 16 + name.len() + 1;
+                if body.len() < name_end + size || name.is_empty() {
+                    return Some(Self::out(unique, -22, &[]));
+                }
+                let value = &body[name_end..name_end + size];
+                let Some(p) = self.path_of(nodeid) else {
+                    return Some(Self::out(unique, -2, &[]));
+                };
+                if self.readonly {
+                    return Some(Self::out(unique, -30, &[])); // EROFS
+                }
+                match std::fs::OpenOptions::new().write(true).open(&p) {
+                    Ok(f) => match xattr_set(&f, &name, value) {
+                        Ok(()) => Some(Self::out(unique, 0, &[])),
+                        Err(e) => Some(Self::out(unique, -io_errno(&e), &[])),
+                    },
+                    Err(e) => Some(Self::out(unique, -io_errno(&e), &[])),
+                }
+            }
+            F_GETXATTR => {
+                // fuse_getxattr_in { u32 size; u32 padding; }
+                let size = get_u32(body, 0) as usize;
+                let name = cstr(body, 8);
+                let Some(p) = self.path_of(nodeid) else {
+                    return Some(Self::out(unique, -2, &[]));
+                };
+                let Ok(f) = std::fs::File::open(&p) else {
+                    return Some(Self::out(unique, -2, &[]));
+                };
+                match xattr_get(&f, &name) {
+                    Ok(v) => {
+                        if size == 0 {
+                            let mut o = Vec::with_capacity(4);
+                            put_u32(&mut o, v.len() as u32);
+                            Some(Self::out(unique, 0, &o))
+                        } else if v.len() > size {
+                            Some(Self::out(unique, -34, &[])) // ERANGE
+                        } else {
+                            Some(Self::out(unique, 0, &v))
+                        }
+                    }
+                    Err(e) => Some(Self::out(unique, -io_errno(&e), &[])),
+                }
+            }
+            F_LISTXATTR => {
+                // fuse_getxattr_in { u32 size; u32 padding; }
+                let size = get_u32(body, 0) as usize;
+                let Some(p) = self.path_of(nodeid) else {
+                    return Some(Self::out(unique, -2, &[]));
+                };
+                let Ok(f) = std::fs::File::open(&p) else {
+                    return Some(Self::out(unique, -2, &[]));
+                };
+                match xattr_list(&f) {
+                    Ok(list) => {
+                        if size == 0 {
+                            let mut o = Vec::with_capacity(4);
+                            put_u32(&mut o, list.len() as u32);
+                            Some(Self::out(unique, 0, &o))
+                        } else if list.len() > size {
+                            Some(Self::out(unique, -34, &[]))
+                        } else {
+                            Some(Self::out(unique, 0, &list))
+                        }
+                    }
+                    Err(e) => Some(Self::out(unique, -io_errno(&e), &[])),
+                }
+            }
+            F_REMOVEXATTR => {
+                let name = cstr(body, 0);
+                let Some(p) = self.path_of(nodeid) else {
+                    return Some(Self::out(unique, -2, &[]));
+                };
+                if self.readonly {
+                    return Some(Self::out(unique, -30, &[]));
+                }
+                match std::fs::OpenOptions::new().write(true).open(&p) {
+                    Ok(f) => match xattr_remove(&f, &name) {
+                        Ok(()) => Some(Self::out(unique, 0, &[])),
+                        Err(e) => Some(Self::out(unique, -io_errno(&e), &[])),
+                    },
+                    Err(e) => Some(Self::out(unique, -io_errno(&e), &[])),
+                }
+            }
             _ => Some(Self::out(unique, -38, &[])), // ENOSYS
         }
     }
@@ -820,6 +980,83 @@ impl VirtioDevice for VirtioFsCore {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn fuse_req(op: u32, unique: u64, nodeid: u64, body: &[u8]) -> Vec<u8> {
+        let mut r = Vec::with_capacity(IN_HDR + body.len());
+        put_u32(&mut r, (IN_HDR + body.len()) as u32);
+        put_u32(&mut r, op);
+        put_u64(&mut r, unique);
+        put_u64(&mut r, nodeid);
+        r.extend_from_slice(&[0u8; 16]); // uid, gid, pid, padding
+        r.extend_from_slice(body);
+        r
+    }
+
+    #[test]
+    fn xattr_set_get_list_remove_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("ehyp-fs-xattr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let mut core = VirtioFsCore::new("hostfs".into(), dir.clone(), false, 1).unwrap();
+        // Lookup "f" to get nodeid.
+        let req = fuse_req(F_LOOKUP, 1, 1, b"f\0");
+        let out = core.handle(&req).unwrap();
+        let nodeid = u64::from_le_bytes(out[16..24].try_into().unwrap());
+        assert!(nodeid > 1);
+        // SETXATTR user.ehyp = "hello"
+        let mut body = Vec::new();
+        put_u32(&mut body, 5); // size
+        put_u32(&mut body, 0); // flags
+        put_u32(&mut body, 0);
+        put_u32(&mut body, 0);
+        body.extend_from_slice(b"user.ehyp\0");
+        body.extend_from_slice(b"hello");
+        let req = fuse_req(F_SETXATTR, 2, nodeid, &body);
+        let out = core.handle(&req).unwrap();
+        let err = i32::from_le_bytes(out[4..8].try_into().unwrap());
+        if err == -95 || err == -1 { // EOPNOTSUPP/EPERM on tmpfs without xattr support -> skip
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(err, 0, "SETXATTR ok");
+        // GETXATTR size query
+        let mut body = Vec::new();
+        put_u32(&mut body, 0);
+        put_u32(&mut body, 0);
+        body.extend_from_slice(b"user.ehyp\0");
+        let req = fuse_req(F_GETXATTR, 3, nodeid, &body);
+        let out = core.handle(&req).unwrap();
+        assert_eq!(i32::from_le_bytes(out[4..8].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(out[16..20].try_into().unwrap()), 5);
+        // GETXATTR value
+        let mut body = Vec::new();
+        put_u32(&mut body, 16);
+        put_u32(&mut body, 0);
+        body.extend_from_slice(b"user.ehyp\0");
+        let req = fuse_req(F_GETXATTR, 4, nodeid, &body);
+        let out = core.handle(&req).unwrap();
+        assert_eq!(i32::from_le_bytes(out[4..8].try_into().unwrap()), 0);
+        assert_eq!(&out[16..21], b"hello");
+        // LISTXATTR contains user.ehyp
+        let mut body = Vec::new();
+        put_u32(&mut body, 256);
+        put_u32(&mut body, 0);
+        let req = fuse_req(F_LISTXATTR, 5, nodeid, &body);
+        let out = core.handle(&req).unwrap();
+        assert_eq!(i32::from_le_bytes(out[4..8].try_into().unwrap()), 0);
+        let list = &out[16..];
+        assert!(list.windows(b"user.ehyp\0".len()).any(|w| w == b"user.ehyp\0"), "list={:?}", list);
+        // REMOVEXATTR
+        let mut body = Vec::new();
+        body.extend_from_slice(b"user.ehyp\0");
+        let req = fuse_req(F_REMOVEXATTR, 6, nodeid, &body);
+        let out = core.handle(&req).unwrap();
+        assert_eq!(i32::from_le_bytes(out[4..8].try_into().unwrap()), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
     use crate::pci::PciDeviceInfo;
     use crate::virtio_core::VirtioPci;

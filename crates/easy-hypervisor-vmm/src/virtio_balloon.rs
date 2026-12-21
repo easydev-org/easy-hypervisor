@@ -38,8 +38,12 @@ type Queue = virtio_ring::Ring;
 pub struct VirtioBalloonMmio {
     /// Shared virtio-mmio transport state (feature negotation, queue select, status, IRQ status).
     tp: Transport,
-    /// inflate = queue 0, deflate = queue 1.
-    pub(crate) queues: [Queue; 2],
+    /// inflate = queue 0, deflate = queue 1, stats = queue 2.
+    pub(crate) queues: [Queue; 3],
+    /// Whether the driver negotiated VIRTIO_BALLOON_F_STATS_VQ (offered when stats are enabled).
+    stats_negotiated: bool,
+    /// Last stats reported by the guest: tag -> value.
+    pub(crate) stats: std::collections::BTreeMap<u16, u64>,
     /// Pages the host is asking the guest to give back (config `num_pages`).
     num_pages: u32,
     /// Pages the guest has handed back (credited). Reported as `actual`.
@@ -58,7 +62,9 @@ impl VirtioBalloonMmio {
     pub fn new(gsi: u32, ram_host: usize, ram_len: u64) -> Self {
         VirtioBalloonMmio {
             tp: Transport::new(),
-            queues: [Queue::new(), Queue::new()],
+            queues: [Queue::new(), Queue::new(), Queue::new()],
+            stats_negotiated: false,
+            stats: std::collections::BTreeMap::new(),
             num_pages: 0,
             actual: 0,
             ram_host,
@@ -89,7 +95,7 @@ impl VirtioBalloonMmio {
     }
 
     pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
-        let outcome = virtio_mmio::write(&mut self.tp, &mut self.queues, 2, offset, data);
+        let outcome = virtio_mmio::write(&mut self.tp, &mut self.queues, 3, offset, data);
         match outcome {
             WriteOutcome::Notify(q) => {
                 // The written value is the queue index being notified.
@@ -97,6 +103,8 @@ impl VirtioBalloonMmio {
                     self.process_queue(mem, 0);
                 } else if q == 1 {
                     self.process_queue(mem, 1);
+                } else if q == 2 {
+                    self.process_stats_queue(mem);
                 }
                 true
             }
@@ -115,6 +123,42 @@ impl VirtioBalloonMmio {
             }
             WriteOutcome::None | WriteOutcome::Extra(..) => false,
         }
+    }
+
+    /// Serve the stats queue (queue 2): each chain carries an array of packed
+    /// `struct virtio_balloon_stat { __virtio16 tag; __virtio64 val; }` (10 bytes each).
+    fn process_stats_queue<M: GuestMem>(&mut self, mem: &M) {
+        if !self.queues[2].ready || self.queues[2].num == 0 {
+            return;
+        }
+        let mut ring = std::mem::take(&mut self.queues[2]);
+        let mut stats = std::mem::take(&mut self.stats);
+        ring.drain(mem, |_head, chain| {
+            let mut buf = Vec::new();
+            for d in chain.iter() {
+                if d.write_only() {
+                    continue;
+                }
+                let mut b = vec![0u8; d.len as usize];
+                if mem.read_bytes(d.addr, &mut b).is_ok() {
+                    buf.extend_from_slice(&b);
+                }
+            }
+            let mut off = 0usize;
+            while off + 10 <= buf.len() {
+                let tag = u16::from_le_bytes([buf[off], buf[off + 1]]);
+                let val = u64::from_le_bytes([
+                    buf[off + 2], buf[off + 3], buf[off + 4], buf[off + 5],
+                    buf[off + 6], buf[off + 7], buf[off + 8], buf[off + 9],
+                ]);
+                stats.insert(tag, val);
+                off += 10;
+            }
+            Some(0u32)
+        });
+        self.queues[2] = ring;
+        self.stats = stats;
+        self.irq_pending = true;
     }
 
     /// Serve one balloon queue: each chain carries a list of u32 PFNs. Queue 0 = inflate (return the
@@ -171,8 +215,8 @@ impl DevInfo for VirtioBalloonMmio {
     }
     fn features_word(&self, sel: u32) -> u32 {
         match sel {
-            // No MUST_TELL_HOST, no STATS/FREE_PAGE_HINT/REPORTING: base balloon only.
-            0 => 0,
+            // Base balloon + STATS_VQ (bit 1, stats queue 2). No MUST_TELL_HOST/FREE_PAGE_HINT/REPORTING.
+            0 => 1 << 1,
             1 => 1, // VIRTIO_F_VERSION_1 (modern device)
             _ => 0,
         }
@@ -222,6 +266,8 @@ impl MmioVirtio for VirtioBalloonMmio {
         let mut w = crate::snapshot::W::new();
         self.tp.snapshot_into(&mut w);
         for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
+        w.u32(self.stats.len() as u32);
+        for (k, v) in &self.stats { w.u16(*k); w.u64(*v); }
         w.u32(self.num_pages);
         w.u32(self.actual);
         w.bool(self.irq_pending);
@@ -235,8 +281,14 @@ impl MmioVirtio for VirtioBalloonMmio {
             let Some(qb) = r.bytes() else { return false; };
             if !q.restore_bytes(qb) { return false; }
         }
+        let Some(ns) = r.u32() else { return false; };
+        let mut stats = std::collections::BTreeMap::new();
+        for _ in 0..ns {
+            let (Some(k), Some(v)) = (r.u16(), r.u64()) else { return false; };
+            stats.insert(k, v);
+        }
         let (Some(np), Some(ac), Some(irq), Some(de)) = (r.u32(), r.u32(), r.bool(), r.bool()) else { return false; };
-        self.tp = tp; self.num_pages = np; self.actual = ac; self.irq_pending = irq; self.deassert = de;
+        self.tp = tp; self.stats = stats; self.num_pages = np; self.actual = ac; self.irq_pending = irq; self.deassert = de;
         true
     }
 }
@@ -250,6 +302,51 @@ mod tests {
         let mut b = [0u8; 4];
         d.read(off, &mut b);
         u32::from_le_bytes(b)
+    }
+
+
+    #[test]
+    fn stats_queue_parses_guest_stats() {
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VirtioBalloonMmio::new(27, 0, 0);
+        // Program stats queue 2: ring at 0x2000, one descriptor at 0x8000 holding 2 stats (10 bytes each).
+        const DESC: u64 = 0x2000;
+        const AVAIL: u64 = 0x4000;
+        const USED: u64 = 0x5000;
+        const BUF: u64 = 0x8000;
+        d.queues[2].num = 8;
+        d.queues[2].ready = true;
+        d.queues[2].desc = DESC;
+        d.queues[2].avail = AVAIL;
+        d.queues[2].used = USED;
+        // descriptor 0 -> BUF, len 20, WRITE (device-readable? guest writes stats -> device reads, so flags=0)
+        let mut desc = [0u8; 16];
+        desc[0..8].copy_from_slice(&BUF.to_le_bytes());
+        desc[8..12].copy_from_slice(&20u32.to_le_bytes());
+        desc[12..14].copy_from_slice(&0u16.to_le_bytes());
+        mem.write_slice(&desc, GuestAddress(DESC)).unwrap();
+        // avail: flags=0 idx=1 ring[0]=0
+        let mut avail = [0u8; 6];
+        avail[2..4].copy_from_slice(&1u16.to_le_bytes());
+        mem.write_slice(&avail, GuestAddress(AVAIL)).unwrap();
+        // stats: tag=0 (SWAP_IN) val=42, tag=1 (SWAP_OUT) val=7
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&42u64.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&7u64.to_le_bytes());
+        mem.write_slice(&buf, GuestAddress(BUF)).unwrap();
+        d.process_stats_queue(&mem);
+        assert_eq!(d.stats.get(&0), Some(&42));
+        assert_eq!(d.stats.get(&1), Some(&7));
+        // feature word 0 offers STATS_VQ (bit 1)
+        assert_ne!(d.features_word(0) & (1 << 1), 0);
+        // snapshot roundtrip keeps stats
+        let snap = d.snapshot_state().unwrap();
+        let mut d2 = VirtioBalloonMmio::new(27, 0, 0);
+        assert!(d2.restore_state(&snap));
+        assert_eq!(d2.stats.get(&0), Some(&42));
     }
 
     #[test]
