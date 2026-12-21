@@ -4,8 +4,8 @@
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。
 >
-> **最新基线（2026-12-21）**：全量 smoke `50738523334` 23/23 成功（artifact `17410369430` 来自
-> `1cb16ef`，含 sandbox/inspect/warning 清理）；`ci` 对 `1cb16ef` 通过。单元测试 353 lib + 9 fuzz 全过。
+> **最新基线（2026-12-21）**：全量 smoke `50744132582` 23/23 成功（artifact `17412618954` 来自
+> `9ee17061`，含 sandbox/inspect/热重启/MSR 快照）；`ci` 对 `9ee17061` 通过。单元测试 354 lib + 9 fuzz 全过。
 > 已完成的新增项：slirp UDP/DNS/ICMP + 端口转发（`7dd3928`、`8a17c46`）、xHCI CA/Stop（`5958bce`）、
 > vhost-user MQ（`95a6b78`）、通用 vhost-user-device（`e2afc7f`）、vhost-user fuzz（`a4d0d2c`）、
 > balloon stats + fs xattr（`49a85d5`）、gpu 多 scanout（`f03561f`）、GPA_ADDRESSES（`d8b245e`）、
