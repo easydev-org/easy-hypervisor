@@ -51,11 +51,19 @@
 
 ### P1-2 第 4 项：xHCI 命令补全（CA/Stop）+ EHCI/usb-storage 评估
 
-- **现状**：`xhci.rs` 有 `CRCR`/`CRR`、端点 Stop、`ep0_stopped` 等，但没有 Command Abort (CA) /
-  Command Stop（CRCR 写 CA 位后应尽快产生 `CC_CMD_RING_STOP=24` 的 Command Completion Event，
-  以及被中止命令的 `CC_CMD_ABORTED=25`；参考 `/tmp/illumos-src/usr/src/uts/common/io/usb/hcd/xhci/xhci_command.c`）。
-  仓库中**没有 EHCI 模型**；usb-storage 在 ehyp 里是 xHCI 下挂的 USB 存储设备（需要确认当前
-  usb-storage 的支持程度与 smoke 场景）。
+- **状态（已实现 CA/Stop，`5958bce`）**：写 CRCR 的 CS(bit1)/CA(bit2) 会清 CRR 并产生 Command
+  Completion Event：CA 产生在途命令的 `CC_CMD_ABORTED(25)` + `CC_CMD_RING_STOP(24)`；CS 产生
+  `CC_CMD_RING_STOP(24)`（与 illumos `xhci_command_timeout` 一致）；单测覆盖两种事件序列。
+- **EHCI / usb-storage 评估结论（不做）**：
+  - 仓库中**没有 EHCI 模型**，`xhci.rs` 只建模 HID keyboard/tablet，**没有 USB mass-storage /
+    bulk-only transport / SCSI 命令处理**；`hotplug` 目前只支持 microvm 的 virtio-blk（slot 6 +
+    ACPI GED），q35 无 USB 存储热插拔 API。
+  - filemod 的 usb-storage 热插拔是 QEMU-only（QMP `device_add usb-storage`）；23 个 smoke 都
+    不依赖 USB 存储（用 virtio-blk）。
+  - 因此单独实现 EHCI 没有意义（没有 usb-storage 设备模型，EHCI 也无设备可挂）；若要支持
+    “q35 运行时换盘”，正确路径是 **PCIe virtio-blk 热插拔**（复用现有 virtio-blk + ACPI 热插拔
+    事件），而不是补 EHCI + usb-storage。`xhci` 不置 PCD 是有意的（macOS Enable Slot 回归），
+    不再改动。
 - **要做什么**：
   1. xHCI CA/Stop：实现 CRCR CA 位处理、命令环停止事件（`CC_CMD_RING_STOP`）、在途命令中止事件
      （`CC_CMD_ABORTED`），并在 Stop Endpoint / Reset Endpoint 路径保证状态一致；补单测与
