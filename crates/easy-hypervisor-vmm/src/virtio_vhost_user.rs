@@ -626,26 +626,43 @@ pub struct VhostUserNet {
     queues: Vec<Ring>,
     front: VhostUserFront,
     mac: [u8; 6],
+    /// Queue pairs (1..=8): 2*pairs data queues (rx0,tx0,...) + control queue at index 2*pairs.
+    queue_pairs: u16,
 }
 
 impl VhostUserNet {
     pub fn new(socket: &str, mac: [u8; 6]) -> Self {
-        Self::with_memory(socket, mac, None)
+        Self::with_memory_pairs(socket, mac, None, 1)
     }
 
-    /// Construct bound to a specific VM's memory map (the production path).
+    /// Construct bound to a specific VM's memory map (the production path), single pair.
     pub fn with_memory(
         socket: &str,
         mac: [u8; 6],
         memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
     ) -> Self {
-        // Features offered to the guest: MAC | STATUS | VERSION_1 (the back-end must agree; the
-        // front-end only advertises the conservative common set).
-        let feats = (1u64 << 5) | (1u64 << 16) | (1u64 << VIRTIO_F_VERSION_1) | VHOST_USER_F_PROTOCOL_FEATURES;
+        Self::with_memory_pairs(socket, mac, memory, 1)
+    }
+
+    /// Multi-queue variant: `pairs` queue pairs (1..=8) + the control queue.
+    pub fn with_memory_pairs(
+        socket: &str,
+        mac: [u8; 6],
+        memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
+        pairs: u16,
+    ) -> Self {
+        let pairs = pairs.clamp(1, 8);
+        let nq = (pairs as usize) * 2 + 1;
+        // MAC | STATUS | VERSION_1 | PROTOCOL_FEATURES (+ MQ when >1 pair).
+        let mut feats = (1u64 << 5) | (1u64 << 16) | (1u64 << VIRTIO_F_VERSION_1) | VHOST_USER_F_PROTOCOL_FEATURES;
+        if pairs > 1 {
+            feats |= 1u64 << 22; // VIRTIO_NET_F_MQ
+        }
         VhostUserNet {
-            queues: (0..2).map(|_| Ring::new()).collect(),
-            front: VhostUserFront::with_memory(socket, 2, feats, memory),
+            queues: (0..nq).map(|_| Ring::new()).collect(),
+            front: VhostUserFront::with_memory(socket, nq, feats, memory),
             mac,
+            queue_pairs: pairs,
         }
     }
 }
@@ -657,6 +674,8 @@ impl VirtioDevice for VhostUserNet {
     fn features_word(&self, sel: u32) -> u32 {
         if sel == 1 {
             1
+        } else if self.queue_pairs > 1 {
+            (1 << 5) | (1 << 16) | (1 << 22)
         } else {
             (1 << 5) | (1 << 16)
         }
@@ -664,7 +683,7 @@ impl VirtioDevice for VhostUserNet {
     fn config_bytes(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.mac);
         out.extend_from_slice(&1u16.to_le_bytes()); // status: link up
-        out.extend_from_slice(&1u16.to_le_bytes()); // max_virtqueue_pairs
+        out.extend_from_slice(&self.queue_pairs.to_le_bytes()); // max_virtqueue_pairs
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.push(0);
@@ -780,6 +799,7 @@ impl VirtioDevice for VhostUserNet {
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let mut w = crate::snapshot::W::new();
         w.bytes(&self.mac);
+        w.u16(self.queue_pairs);
         w.u32(self.queues.len() as u32);
         for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
         w.bytes(&self.front.snapshot_state());
@@ -789,6 +809,7 @@ impl VirtioDevice for VhostUserNet {
         let mut r = crate::snapshot::R::new(b);
         let Some(mac) = r.bytes() else { return false; };
         if mac.len() != 6 { return false; }
+        let Some(pairs) = r.u16() else { return false; };
         let Some(n) = r.u32() else { return false; };
         if n as usize != self.queues.len() { return false; }
         let mut qs = Vec::with_capacity(n as usize);
@@ -801,6 +822,7 @@ impl VirtioDevice for VhostUserNet {
         let Some(fb) = r.bytes() else { return false; };
         if !self.front.restore_state(fb) { return false; }
         self.mac.copy_from_slice(mac);
+        self.queue_pairs = pairs;
         self.queues = qs;
         true
     }
@@ -977,6 +999,8 @@ pub struct VhostUserBlk {
     /// Cached config bytes (48 bytes, struct virtio_blk_config). Refreshed on CONFIG_CHANGE.
     config: Vec<u8>,
     capacity_sectors: u64,
+    /// Number of virtqueues (1..=8); >1 offers VIRTIO_BLK_F_MQ and reports it in config.
+    num_queues: u16,
 }
 
 impl VhostUserBlk {
@@ -988,20 +1012,35 @@ impl VhostUserBlk {
         socket: &str,
         memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
     ) -> Self {
-        // Features offered to the guest: VIRTIO_F_VERSION_1 + VIRTIO_BLK_F_SEG_MAX/GEOMETRY/BLK_SIZE/
-        // FLUSH/TOPOLOGY/CONFIG_WCE (the common modern set) + PROTOCOL_FEATURES.
-        let feats = (1u64 << 32) | VHOST_USER_F_PROTOCOL_FEATURES
+        Self::with_memory_queues(socket, memory, 1)
+    }
+
+    /// Multi-queue variant: `queues` virtqueues (1..=8), each driven independently by the back-end.
+    pub fn with_memory_queues(
+        socket: &str,
+        memory: Option<Arc<crate::guest_mem::VmMemoryMap>>,
+        queues: u16,
+    ) -> Self {
+        let nq = queues.clamp(1, 8);
+        // VERSION_1 + SEG_MAX/GEOMETRY/BLK_SIZE/FLUSH/TOPOLOGY/CONFIG_WCE (+ MQ when >1).
+        let mut feats = (1u64 << 32) | VHOST_USER_F_PROTOCOL_FEATURES
             | (1u64 << 1)  // SEG_MAX
             | (1u64 << 4)  // GEOMETRY
             | (1u64 << 6)  // BLK_SIZE
             | (1u64 << 9)  // FLUSH
             | (1u64 << 10) // TOPOLOGY
             | (1u64 << 11); // CONFIG_WCE
+        if nq > 1 {
+            feats |= 1u64 << 22; // VIRTIO_BLK_F_MQ
+        }
+        let mut config = vec![0u8; 48];
+        config[34..36].copy_from_slice(&nq.to_le_bytes()); // num_queues
         VhostUserBlk {
-            queues: vec![Ring::new()],
-            front: VhostUserFront::with_memory(socket, 1, feats, memory),
-            config: vec![0u8; 48],
+            queues: (0..nq as usize).map(|_| Ring::new()).collect(),
+            front: VhostUserFront::with_memory(socket, nq as usize, feats, memory),
+            config,
             capacity_sectors: 0,
+            num_queues: nq,
         }
     }
 
@@ -1012,6 +1051,8 @@ impl VhostUserBlk {
                 let mut c = vec![0u8; 48];
                 let n = cfg.len().min(48);
                 c[..n].copy_from_slice(&cfg[..n]);
+                // Report our configured queue count (the back-end may not fill num_queues).
+                c[34..36].copy_from_slice(&self.num_queues.to_le_bytes());
                 self.capacity_sectors = u64::from_le_bytes([
                     c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
                 ]);
@@ -1031,7 +1072,8 @@ impl VirtioDevice for VhostUserBlk {
         if sel == 1 {
             1
         } else {
-            (1 << 1) | (1 << 4) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11)
+            let base = (1 << 1) | (1 << 4) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11);
+            if self.num_queues > 1 { base | (1 << 22) } else { base }
         }
     }
     fn config_bytes(&self, out: &mut Vec<u8>) {
@@ -1151,6 +1193,7 @@ impl VirtioDevice for VhostUserBlk {
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let mut w = crate::snapshot::W::new();
         w.u64(self.capacity_sectors);
+        w.u16(self.num_queues);
         w.bytes(&self.config);
         w.u32(self.queues.len() as u32);
         for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
@@ -1160,6 +1203,7 @@ impl VirtioDevice for VhostUserBlk {
     fn restore_state(&mut self, b: &[u8]) -> bool {
         let mut r = crate::snapshot::R::new(b);
         let Some(cap) = r.u64() else { return false; };
+        let Some(nq) = r.u16() else { return false; };
         let Some(cfg) = r.bytes() else { return false; };
         let Some(n) = r.u32() else { return false; };
         if n as usize != self.queues.len() { return false; }
@@ -1173,6 +1217,7 @@ impl VirtioDevice for VhostUserBlk {
         let Some(fb) = r.bytes() else { return false; };
         if !self.front.restore_state(fb) { return false; }
         self.capacity_sectors = cap;
+        self.num_queues = nq;
         self.config = cfg.to_vec();
         self.queues = qs;
         true
@@ -1511,23 +1556,24 @@ mod tests {
     fn front_end_exposes_kick_and_call_fds_for_ioeventfd_and_reactor() {
         let d = VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
         let kicks = d.front.kick_fds();
-        assert_eq!(kicks.len(), 2, "one kick eventfd per queue (rx, tx)");
-        assert_eq!(kicks.iter().map(|(q, _)| *q).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(kicks.len(), 3, "one kick eventfd per queue (rx, tx, ctrl)");
+        assert_eq!(kicks.iter().map(|(q, _)| *q).collect::<Vec<_>>(), vec![0, 1, 2]);
         assert!(kicks.iter().all(|(_, fd)| *fd >= 0));
         let calls = d.front.call_watch_fds();
-        assert_eq!(calls.len(), 2, "one call eventfd per queue");
-        assert_eq!(calls.iter().map(|(q, _, _, _)| *q).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(calls.len(), 3, "one call eventfd per queue");
+        assert_eq!(calls.iter().map(|(q, _, _, _)| *q).collect::<Vec<_>>(), vec![0, 1, 2]);
         // Through the modern-PCI transport the specs land at BAR0 NOTIFY_OFF + queue, datamatch=q.
         let p = VirtioPci::new(
             VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
             21,
         );
         let specs = p.ioevent_specs();
-        assert_eq!(specs.len(), 2);
+        assert_eq!(specs.len(), 3);
         use crate::virtio_pci_common::NOTIFY_OFF;
         assert_eq!((specs[0].0, specs[0].1, specs[0].2), (0, NOTIFY_OFF, 0));
         assert_eq!((specs[1].0, specs[1].1, specs[1].2), (0, NOTIFY_OFF + 1, 1));
-        assert_eq!(p.completion_watch_fds().len(), 2);
+        assert_eq!((specs[2].0, specs[2].1, specs[2].2), (0, NOTIFY_OFF + 2, 2));
+        assert_eq!(p.completion_watch_fds().len(), 3);
     }
 
     #[test]
@@ -2251,6 +2297,34 @@ mod tests {
         assert_eq!(iotlbs[1].1, 0x2000);
         assert_eq!(iotlbs[1].4, vhost_user::VHOST_IOTLB_INVALIDATE);
         let _ = std::fs::remove_file(&sock);
+    }
+
+
+    #[test]
+    fn net_mq_and_blk_mq_config() {
+        // net: 2 pairs -> 5 queues, MQ feature, max_virtqueue_pairs=2
+        let d = VhostUserNet::with_memory_pairs("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], None, 2);
+        assert_eq!(d.queues.len(), 5, "2 pairs + control queue");
+        assert_ne!(d.features_word(0) & (1 << 22), 0, "VIRTIO_NET_F_MQ offered");
+        let mut cfg = Vec::new();
+        d.config_bytes(&mut cfg);
+        assert_eq!(u16::from_le_bytes([cfg[8], cfg[9]]), 2, "max_virtqueue_pairs");
+        let d1 = VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        assert_eq!(d1.queues.len(), 3);
+        assert_eq!(d1.features_word(0) & (1 << 22), 0, "no MQ for 1 pair");
+        // blk: 4 queues -> 4 rings, MQ feature, num_queues=4
+        let b = VhostUserBlk::with_memory_queues("/nonexistent.sock", None, 4);
+        assert_eq!(b.queues.len(), 4);
+        assert_ne!(b.features_word(0) & (1 << 22), 0, "VIRTIO_BLK_F_MQ offered");
+        let mut bcfg = Vec::new();
+        b.config_bytes(&mut bcfg);
+        assert_eq!(u16::from_le_bytes([bcfg[34], bcfg[35]]), 4, "num_queues");
+        // snapshot roundtrip keeps queue count
+        let snap = b.snapshot_state().unwrap();
+        let mut b2 = VhostUserBlk::with_memory_queues("/nonexistent.sock", None, 4);
+        assert!(b2.restore_state(&snap));
+        assert_eq!(b2.queues.len(), 4);
+        assert_eq!(b2.num_queues, 4);
     }
 
     #[test]

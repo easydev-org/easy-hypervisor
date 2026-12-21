@@ -377,6 +377,9 @@ pub struct StorageConfig {
     /// Unix socket of the vhost-user-blk back-end (when `backend = "vhost-user"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+    /// Virtqueue count for the primary virtio-blk disk (1..=8). >1 offers VIRTIO_BLK_F_MQ.
+    #[serde(default = "default_one_u16")]
+    pub queues: u16,
 }
 
 impl Default for StorageConfig {
@@ -386,6 +389,7 @@ impl Default for StorageConfig {
             second_disk: SecondDiskKind::default(),
             backend: default_net_backend(),
             socket: None,
+            queues: 1,
         }
     }
 }
@@ -1325,6 +1329,9 @@ impl MachineConfig {
                     "[network] backend {other:?}: expected \"in-process\" or \"vhost-user\""
                 ),
             }
+        }
+        if self.storage.queues == 0 || self.storage.queues > 8 {
+            anyhow::bail!("[storage] queues must be between 1 and 8 (got {})", self.storage.queues);
         }
         if self.storage.backend != "in-process" {
             if self.storage.backend != "vhost-user" {

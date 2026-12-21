@@ -105,9 +105,10 @@ pub(crate) fn build_virtio_devices(
                 if config.storage.backend == "vhost-user" {
                     let _ = file;
                     let sock = config.storage.socket.clone().unwrap_or_default();
-                    let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory(
+                    let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
                         &sock,
                         crate::guest_mem::current(),
+                        config.storage.queues,
                     );
                     tracing::info!(socket = %sock, "microvm: virtio-blk backed by vhost-user");
                     blk_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, blk_gsi)));
@@ -282,10 +283,11 @@ pub(crate) fn build_virtio_devices(
                 } else {
                     [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
                 };
-                let fe = crate::virtio_vhost_user::VhostUserNet::with_memory(
+                let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(
                     &sock,
                     mac,
                     crate::guest_mem::current(),
+                    ncfg.queue_pairs,
                 );
                 tracing::info!(socket = %sock, "microvm: virtio-net backed by vhost-user");
                 net_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, net_gsi)));

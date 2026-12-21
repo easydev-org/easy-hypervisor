@@ -315,9 +315,10 @@ impl MicroVm {
                     if config.storage.backend == "vhost-user" {
                         let _ = ifile; // the back-end owns the disk file
                         let sock = config.storage.socket.clone().unwrap_or_default();
-                        let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory(
+                        let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
                             &sock,
                             Some(memory_map.clone()),
+                            config.storage.queues,
                         );
                         tracing::info!(socket = %sock, "pc: virtio-blk backed by vhost-user");
                         br.add(
@@ -510,7 +511,8 @@ impl MicroVm {
                     if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
                         let sock = nc.socket.clone().unwrap_or_default();
                         let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-                        let fe = crate::virtio_vhost_user::VhostUserNet::with_memory(&sock, mac, Some(memory_map.clone()));
+                        let pairs = nc.queue_pairs;
+                        let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(&sock, mac, Some(memory_map.clone()), pairs);
                         let p = layout.plan.require("virtio-net")?;
                         br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
                         tracing::info!(socket = %sock, "pc: virtio-net backed by vhost-user");
@@ -1295,9 +1297,10 @@ impl MicroVm {
                 if config.storage.backend == "vhost-user" {
                     let _ = ifile;
                     let sock = config.storage.socket.clone().unwrap_or_default();
-                    let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory(
+                    let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
                         &sock,
                         Some(memory_map.clone()),
+                        config.storage.queues,
                     );
                     tracing::info!(socket = %sock, "pc(kernel): virtio-blk backed by vhost-user");
                     br.add(
@@ -1412,7 +1415,8 @@ impl MicroVm {
                     if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
                         let sock = nc.socket.clone().unwrap_or_default();
                         let mac = crate::e1000::parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-                        let fe = crate::virtio_vhost_user::VhostUserNet::with_memory(&sock, mac, Some(memory_map.clone()));
+                        let pairs = nc.queue_pairs;
+                        let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(&sock, mac, Some(memory_map.clone()), pairs);
                         let p = layout.plan.require("virtio-net")?;
                         br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
                         tracing::info!(socket = %sock, "pc: virtio-net backed by vhost-user");
