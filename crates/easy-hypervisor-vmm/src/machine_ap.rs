@@ -259,7 +259,7 @@ impl MicroVm {
                                         ctl_pause.ap_parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                                         return crate::vp::Dispatch::Stop;
                                     }
-                                    std::thread::sleep(std::time::Duration::from_millis(2));
+                                    ctl_pause.wait_paused(std::time::Duration::from_millis(2));
                                 }
                                 ctl_pause.ap_parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                             }

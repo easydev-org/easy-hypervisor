@@ -12,7 +12,7 @@
 //! so the handler always targets the live VM.
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Per-VM control state. One instance per running VM; all fields are interior-mutable so the
 /// control API works through `Arc<VmContext>` without a lock.
@@ -54,6 +54,10 @@ pub struct VmContext {
     pub(crate) device_reset_pending: AtomicBool,
     /// Set by `pause_vm()`; the run loop holds outside KVM_RUN until cleared.
     pub(crate) paused: AtomicBool,
+    /// Edge wake for a paused run loop: notified by `resume_vm()` and by `snapshot::request_save/load`
+    /// so the BSP services a pending snapshot immediately instead of polling on a sleep timer.
+    pub(crate) pause_cv: Condvar,
+    pub(crate) pause_lock: Mutex<u64>,
     /// Pending hotplug request serviced by the run loop.
     pub(crate) hotplug_req: Mutex<Option<String>>,
     /// Event-driven wake eventfd (input/net/serial producers write, the reactor reads).
@@ -98,6 +102,8 @@ impl VmContext {
             reset_gen: AtomicU64::new(0),
             device_reset_pending: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            pause_cv: Condvar::new(),
+            pause_lock: Mutex::new(0),
             hotplug_req: Mutex::new(None),
             wake_fd: OnceLock::new(),
             wake_kick: OnceLock::new(),
@@ -295,9 +301,29 @@ impl VmContext {
         }
     }
 
+    /// Wake a paused BSP loop (new snapshot request arrived). Called by `snapshot::request_*`.
+    pub fn wake_paused(&self) {
+        let _g = self.pause_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.pause_cv.notify_all();
+    }
+
+    /// Wait while paused, with a timeout (so shutdown/stop flags are still observed). Returns true
+    /// when the pause was cleared (or timeout elapsed and caller should re-check).
+    pub fn wait_paused(&self, timeout: std::time::Duration) {
+        let g = self.pause_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.paused.load(Ordering::SeqCst) {
+            let _ = self.pause_cv.wait_timeout(g, timeout);
+        }
+    }
+
     /// Resume after `pause_vm`.
     pub fn resume_vm(&self) {
         self.paused.store(false, Ordering::SeqCst);
+        self.wake_paused();
+        // Kick the BSP out of KVM_RUN once so the loop runs `on_interrupt` -> `drive_irq_lines`
+        // (pumps queued RX frames such as the post-restore RST and raises their IRQ). Without this
+        // an idle guest stays parked in KVM_RUN and never sees the queued frames until its next exit.
+        self.kick_bsp();
         if let Ok(tids) = self.ap_tids.lock() {
             for &t in tids.iter() {
                 if t != 0 {

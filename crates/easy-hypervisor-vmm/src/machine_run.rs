@@ -1402,6 +1402,10 @@ impl MicroVm {
         let bsp_devices2 = self.devices.clone();
         let bsp_ctx2 = self.ctx.clone();
         let bsp_ctl = self.ctl.clone();
+        // Used inside the pause loop (before_run) to pump queued device frames (e.g. post-restore RST)
+        // and raise their IRQ deterministically before the vCPU re-enters KVM_RUN.
+        let pause_devices = self.devices.clone();
+        let pause_ctx = self.ctx.clone();
         // Separate handles for on_interrupt (EINTR wake) so it can service devices/poll io_uring
         // without competing with the dispatch closure for ownership.
         let int_devices = self.devices.clone();
@@ -1821,10 +1825,19 @@ impl MicroVm {
                     }
                     snapshot::wait_aps_parked(&bsp_ctl);
                     snapshot::service(v.vcpu_fd());
+                    // A restore may have queued frames (RST for restored TCP connections). Pump them
+                    // and raise their IRQ now, while still paused, so the guest sees them right after
+                    // resume instead of waiting for its next exit.
+                    {
+                        let mut d = pause_devices.lock().unwrap_or_else(|e| e.into_inner());
+                        d.drive_irq_lines(&pause_ctx);
+                    }
                     if crate::gdbstub::GDB_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
                         crate::gdbstub::service(v.vcpu_fd(), &gdb_mem);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    // Event-driven wait: woken by resume_vm / a new snapshot request / a short
+                    // timeout (for shutdown/gdb flags), instead of a fixed 5 ms sleep spin.
+                    bsp_ctl.wait_paused(std::time::Duration::from_millis(20));
                 }
                 #[cfg(not(feature = "debug-gdbstub"))]
                 while bsp_ctl.paused.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1835,7 +1848,11 @@ impl MicroVm {
                     // AP has left KVM_RUN and parked on the pause flag before servicing the request.
                     snapshot::wait_aps_parked(&bsp_ctl);
                     snapshot::service(v.vcpu_fd());
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    {
+                        let mut d = pause_devices.lock().unwrap_or_else(|e| e.into_inner());
+                        d.drive_irq_lines(&pause_ctx);
+                    }
+                    bsp_ctl.wait_paused(std::time::Duration::from_millis(20));
                 }
                 // NOTE: drive_irq_lines runs once per exit in the dispatch closure below (right after
                 // servicing the exit). It used to ALSO run here at the top of the loop — double the

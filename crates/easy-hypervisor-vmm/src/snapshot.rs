@@ -74,6 +74,9 @@ pub fn request_save(path: &str, ram: (usize, u64)) {
         ram,
         host,
     });
+    drop(g);
+    // A paused BSP loop is waiting on pause_cv; wake it so the snapshot runs immediately.
+    crate::control::active().wake_paused();
 }
 
 /// Startup restore request (set by the CLI before `MicroVm::run`): the run loop pauses itself,
@@ -98,6 +101,8 @@ pub fn request_load(path: &str, ram: (usize, u64)) {
         ram,
         host,
     });
+    drop(g);
+    crate::control::active().wake_paused();
 }
 
 /// Install the host context (once at VM start), so `service` can reach the irqchip/AP/device state.
