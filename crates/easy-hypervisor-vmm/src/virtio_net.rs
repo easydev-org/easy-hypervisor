@@ -259,7 +259,7 @@ impl VirtioNetMmio {
                 // Solaris-family drivers (illumos vioif, Solaris vtionet) set the primary MAC via the
                 // control virtqueue (MAC_ADDR_SET) during bring-up; offer CTRL_VQ+CTRL_RX+CTRL_MAC_ADDR+
                 // MRG_RXBUF (bits 15,17,18,19,23), matching qemu's virtio-net-pci feature set.
-                let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28)
+                let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28) | (1u32 << 29)
                     | (1u32 << 15)   // MRG_RXBUF
                     | (1u32 << 17)   // CTRL_VQ
                     | (1u32 << 18)   // CTRL_RX
@@ -358,6 +358,7 @@ impl VirtioNetMmio {
     /// Transmit queue: read frames the guest sent, queue them for loopback RX.
     pub(crate) fn process_tx<M: GuestMem>(&mut self, pair: usize, mem: &M) -> (bool, bool) {
         let tx_q = pair * 2 + 1;
+        let prev_used = self.queues[tx_q].indices().1;
         let mut ring = std::mem::take(&mut self.queues[tx_q]);
         let drained = ring.drain(mem, |_head, chain| {
             // Skip the virtio-net header (first descriptor), gather the frame body.
@@ -462,7 +463,7 @@ impl VirtioNetMmio {
         self.queues[tx_q] = ring;
         // Try to deliver any queued RX frames now that we may have data (all pairs).
         let rx_used = self.pump_all_rx(mem);
-        self.raise_interrupt();
+        self.raise_interrupt_q(mem, tx_q, prev_used);
         (drained.any_used, rx_used)
     }
 
@@ -730,6 +731,7 @@ impl VirtioNetMmio {
         if self.rx_pending.is_empty() {
             return false;
         }
+        let prev_used = self.queues[rx_q].indices().1;
         let mut ring = std::mem::take(&mut self.queues[rx_q]);
         // Serve AT MOST as many buffers as there are frames. Using the unbounded `drain` here consumed
         // every guest-posted RX buffer (up to 256) even when only a couple of frames existed, and then
@@ -783,7 +785,7 @@ impl VirtioNetMmio {
         });
         self.queues[rx_q] = ring;
         tracing::debug!(pending_before=before, delivered, still_pending=self.rx_pending.len(), pair, "PROC_RX");
-        self.raise_interrupt();
+        self.raise_interrupt_q(mem, rx_q, prev_used);
         drained.any_used
     }
 
@@ -856,6 +858,18 @@ impl VirtioNetMmio {
     pub(crate) fn raise_interrupt(&mut self) {
         self.tp.interrupt_status |= 1;
         self.irq_pending = true;
+    }
+
+    /// Raise the completion interrupt for queue `qidx` honoring VIRTIO_F_EVENT_IDX when the driver
+    /// negotiated it: the driver suppresses interrupts until `used_event`; otherwise always raise.
+    fn raise_interrupt_q<M: GuestMem>(&mut self, mem: &M, qidx: usize, prev_used: u16) {
+        if self.tp.driver_features & (1u64 << 29) != 0 {
+            let q = &self.queues[qidx];
+            if !q.should_notify_event_idx(mem, prev_used, q.indices().1) {
+                return;
+            }
+        }
+        self.raise_interrupt();
     }
 }
 
@@ -1012,9 +1026,9 @@ mod tests {
         d.read(DEVICE_FEATURES, &mut f0);
         let f0 = u32::from_le_bytes(f0);
         // MAC(5) | MRG_RXBUF(15) | STATUS(16) | CTRL_VQ(17) | CTRL_RX(18) | CTRL_VLAN(19) |
-        // CTRL_MAC_ADDR(23) | RING_INDIRECT_DESC(28)
+        // CTRL_MAC_ADDR(23) | RING_INDIRECT_DESC(28) | EVENT_IDX(29)
         let expect = (1 << 5) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19)
-            | (1 << 23) | (1 << 28);
+            | (1 << 23) | (1 << 28) | (1 << 29);
         assert_eq!(f0, expect, "feature word 0 golden");
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
         let mut f1 = [0u8; 4];
@@ -1130,6 +1144,48 @@ mod tests {
         d.write(QUEUE_NOTIFY, &1u32.to_le_bytes(), &m);
         m.read_slice(&mut u, GuestAddress(USED + 2)).unwrap();
         assert_eq!(u16::from_le_bytes(u), 1, "tx0 notify does not drain tx1");
+    }
+
+
+    #[test]
+    fn event_idx_suppresses_interrupt_until_used_event() {
+        let mem = mem();
+        let mut d = dev();
+        // Negotiate EVENT_IDX (bit 29).
+        d.tp.driver_features |= 1u64 << 29;
+        // Program RX queue 0 with one buffer and used_event = 2 (suppress until used.idx reaches 2).
+        const DESC: u64 = 0x2000;
+        const AVAIL: u64 = 0x3000;
+        const USED: u64 = 0x4000;
+        const BUF: u64 = 0x5000;
+        d.queues[0].num = 8;
+        d.queues[0].ready = true;
+        d.queues[0].desc = DESC;
+        d.queues[0].avail = AVAIL;
+        d.queues[0].used = USED;
+        let mut desc = [0u8; 16];
+        desc[0..8].copy_from_slice(&BUF.to_le_bytes());
+        desc[8..12].copy_from_slice(&2048u32.to_le_bytes());
+        desc[12..14].copy_from_slice(&2u16.to_le_bytes());
+        mem.write_slice(&desc, GuestAddress(DESC)).unwrap();
+        let mut avail = [0u8; 6];
+        avail[2..4].copy_from_slice(&1u16.to_le_bytes());
+        mem.write_slice(&avail, GuestAddress(AVAIL)).unwrap();
+        // used_event at avail+4+2*8 = 0x3014: set to 2.
+        mem.write_slice(&2u16.to_le_bytes(), GuestAddress(AVAIL + 4 + 2 * 8)).unwrap();
+        d.rx_pending.push_back(vec![0u8; 64]);
+        assert!(d.process_rx(0, &mem), "frame delivered");
+        assert!(!d.irq_pending, "used.idx=1 < used_event=2 -> no interrupt");
+        // used_event = 1 -> notify.
+        mem.write_slice(&1u16.to_le_bytes(), GuestAddress(AVAIL + 4 + 2 * 8)).unwrap();
+        d.rx_pending.push_back(vec![0u8; 64]);
+        // Need another avail buffer.
+        let mut avail = [0u8; 8];
+        avail[2..4].copy_from_slice(&2u16.to_le_bytes());
+        avail[4..6].copy_from_slice(&0u16.to_le_bytes());
+        mem.write_slice(&avail, GuestAddress(AVAIL)).unwrap();
+        assert!(d.process_rx(0, &mem), "second frame delivered");
+        assert!(d.irq_pending, "used.idx=2 reaches used_event=1 -> interrupt");
     }
 
     #[test]

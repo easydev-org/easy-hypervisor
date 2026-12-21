@@ -396,6 +396,19 @@ impl Ring {
         Vec::new()
     }
 
+    /// EVENT_IDX helper (virtio 1.2 §2.6.4.2): with VIRTIO_F_EVENT_IDX negotiated, the driver may
+    /// suppress interrupts by writing `used_event` at `avail + 4 + 2*qsize`. Returns true when the
+    /// device should raise an interrupt for a used-index transition `prev_used -> cur_used`.
+    /// Uses the spec's modulo test `(cur - event - 1) < (cur - prev)`.
+    pub fn should_notify_event_idx<M: GuestMem>(&self, mem: &M, prev_used: u16, cur_used: u16) -> bool {
+        if self.avail == 0 || !self.ready {
+            return true;
+        }
+        let off = self.avail + AVAIL_RING_HEADER_SIZE + self.qsize() as u64 * AVAIL_ELEMENT_SIZE;
+        let Some(event) = read_u16(mem, off) else { return true };
+        cur_used.wrapping_sub(event).wrapping_sub(1) < cur_used.wrapping_sub(prev_used)
+    }
+
     /// Append one element to the used ring and publish the new `used.idx`.
     fn add_used<M: GuestMem>(&mut self, mem: &M, head: u16, len: u32) -> bool {
         let qsize = self.qsize();
