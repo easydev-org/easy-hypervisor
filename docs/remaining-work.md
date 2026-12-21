@@ -187,7 +187,7 @@
 | 文档同步 | `docs/openvmm-architecture-priority.md` 的“快照仅 BSP”已过时；`docs/vhost-user-design.md` 的 V4/V5 实测数据（延迟/吞吐对比）尚未补；`docs/async-rewrite.md` 进度 | 小 |
 | 快照 v3 剩余设备 | PCI 设备状态目前覆盖 virtio blk/legacy/net/gpu/vhost-user；AHCI/NVMe/xHCI/e1000 等的 `snapshot_state` 仍为默认 `None`（`Devices::snapshot_state` 对这些设备不保存内部状态） | 中（按需） |
 | 设备 fuzz 扩展 | 覆盖新增设备（vhost-user、virtio-fs/9p/scsi/pmem/mem、xHCI） | 小–中 |
-| 性能基准 | vhost-user 直接 irqfd vs reactor 路径、virtio-blk io_uring 多队列吞吐、快照恢复时间 | 小–中（需要测量环境） |
+| 性能基准 | **基线已测（pod，ehyp49，Linux q35 2 vCPU，2 GiB）**：HLT 空闲 guest vCPU 占用 **0.0%**（10s 采样）；virtio-blk in-process PCI（1 队列）：写 256 MiB（fsync）**2.3 GB/s**、读 **5.5 GB/s**；快照保存（含 2 GiB RAM）**1.08 s**、恢复 **1.78 s**。待测：vhost-user 直接 irqfd vs reactor、多队列（`[storage] queues=4`）对比 | 已完成基线；扩展按需 |
 
 ---
 
