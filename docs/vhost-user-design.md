@@ -1,8 +1,18 @@
 # vhost-user 支持设计
 
-> 状态：设计稿（2026-12）。目标：把 ehyp 从“内置设备模型 + 少量 vhost-user 实验代码”升级为
-> “传输/控制面在内、数据面可插拔”的架构，支持外部 vhost-user 后端（net / vsock / 后续 blk、fs），
+> 状态：**V0–V5 已实现并推送**（2026-12）。提交：V0 `f813e77`、V1 `43b5615`、V2 `8a32b34`、
+> V3 `e2efff2`、收尾 `829b47e`、V4 `163d603`+`7aec576`、V5 `4f9e8c4`+`2ebba2f`。
+> 目标：把 ehyp 从“内置设备模型 + 少量 vhost-user 实验代码”升级为
+> “传输/控制面在内、数据面可插拔”的架构，支持外部 vhost-user 后端（net / vsock / blk / fs），
 > 并保持现有内置设备路径零回归。
+>
+> 已实现范围：GET_QUEUE_NUM/feature 交集/HVA vring 地址/memfd 强制；per-VM VmMemoryMap 多 region；
+> REPLY_ACK、GET/SET_VRING_BASE、SET_VRING_ERR、RESET_OWNER、GET_STATUS、GET/SET_CONFIG；
+> 后台读线程 + 后端 CONFIG_CHANGE/VRING_ERR/IOTLB 消息；断线重连与队列重放；ioeventfd 反注册；
+> 快照 quiesce/resume；daemon `vhost_user_status`；直接 KVM_IRQFD（MSI-X 路由 + 专用 GSI）零
+> vmexit 路径；vhost-user-blk / vhost-user-fs 前端与配置；virtio-iommu MAP/UNMAP/DETACH 的
+> IOTLB 事件转发。实测：q35+OVMF Linux virtio_net 绑定 + 协议全流程（Python 桩），2 vCPU
+> 默认路径回归正常；单测 339 项全过（vhost-user 专项 20 项）。
 
 ---
 
