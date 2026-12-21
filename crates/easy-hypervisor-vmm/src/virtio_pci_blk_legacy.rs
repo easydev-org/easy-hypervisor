@@ -380,17 +380,7 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
             return (false, false);
         }
         if self.legacy_mode || (self.is_transitional() && !self.msix_enable) {
-            // Level INTx with a proper assert/deassert edge (see virtio_pci_net for rationale): assert
-            // once when a completion is pending, deassert once the guest acks via the ISR read.
-            if self.legacy_irq && !self.legacy_irq_asserted {
-                self.legacy_irq_asserted = true;
-                return (true, false);
-            }
-            if !self.legacy_irq && self.legacy_irq_asserted {
-                self.legacy_irq_asserted = false;
-                return (false, true);
-            }
-            return (false, false);
+            return (self.legacy_irq, !self.legacy_irq);
         }
         (false, false)
     }

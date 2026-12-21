@@ -140,7 +140,6 @@ pub struct VirtioPciBlk {
     /// Whether the level INTx line is currently asserted (emit a deassert edge on ack).
     legacy_irq_asserted: bool,
     /// Last time the INTx line was re-asserted (level re-assert throttle, like AHCI).
-    legacy_irq_last: Option<std::time::Instant>,
     /// Interrupt fallback policy (`[irq]`): INTx is exposed/driven only when allow_intx is set.
     irq: crate::pci::IrqPolicy,
     /// virtio-iommu translation for this device: (PCI BDF endpoint, shared state). When set the
@@ -220,7 +219,6 @@ impl VirtioPciBlk {
             gsi,
             legacy_irq: false,
             legacy_irq_asserted: false,
-            legacy_irq_last: None,
             irq: crate::pci::IrqPolicy::default(),
             iommu: None,
         })
@@ -423,35 +421,8 @@ impl PciDeviceInfo for VirtioPciBlk {
             return (false, false);
         }
         if !self.msix_enable {
-            // MSI-X not enabled: the INTx line is the fallback (modern-only included, when the
-            // `[irq] allow_intx_fallback` policy exposed the pin). Level INTx with a proper
-            // assert/deassert edge (see virtio_pci_net for rationale): assert once when a completion
-            // is pending, deassert once the guest acks via the ISR read. Because KVM_IRQFD is an
-            // EDGE, re-assert periodically while the guest has not acknowledged (AHCI does the same):
-            // an edge raised before the guest programmed its IOAPIC route (or while the previous one
-            // is in service) is otherwise lost forever.
-            if self.legacy_irq && !self.legacy_irq_asserted {
-                self.legacy_irq_asserted = true;
-                self.legacy_irq_last = Some(std::time::Instant::now());
-                return (true, false);
-            }
-            if self.legacy_irq {
-                let now = std::time::Instant::now();
-                let due = self
-                    .legacy_irq_last
-                    .map(|t| now.duration_since(t) >= std::time::Duration::from_micros(500))
-                    .unwrap_or(true);
-                if due {
-                    self.legacy_irq_last = Some(now);
-                    return (true, false);
-                }
-            }
-            if !self.legacy_irq && self.legacy_irq_asserted {
-                self.legacy_irq_asserted = false;
-                self.legacy_irq_last = None;
-                return (false, true);
-            }
-            return (false, false);
+            // Level INTx: the legacy IRQ line mirrors legacy_irq; inject_irq is idempotent.
+            return (self.legacy_irq, !self.legacy_irq);
         }
         (false, false)
     }

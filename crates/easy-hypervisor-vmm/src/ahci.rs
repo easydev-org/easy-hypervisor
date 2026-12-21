@@ -96,8 +96,6 @@ struct Port {
     /// Command-issue bits written while PxCMD.ST=0; qemu keeps them in cmd_issue and runs them
     /// once ST is enabled (Redox's ahcid writes PxCI before enabling ST).
     pending_ci: u32,
-    /// Last time this port raised its level INTx edge, for the re-assert throttle (see irq_actions).
-    irq_last: Option<std::time::Instant>,
     /// True while the INTx line is asserted (EHYP_AHCI_LEVEL_IRQ level-semantics mode).
     irq_asserted: bool,
 }
@@ -113,7 +111,6 @@ impl Port {
             ie: 0,
             is: 0,
             pending_ci: 0,
-            irq_last: None,
             irq_asserted: false,
         }
     }
@@ -128,7 +125,6 @@ impl Port {
             ie: 0,
             is: 0,
             pending_ci: 0,
-            irq_last: None,
             irq_asserted: false,
         }
     }
@@ -953,7 +949,6 @@ impl PciDeviceInfo for Ahci {
         if !self.irq.allow_intx {
             for p in self.ports.iter_mut() {
                 p.irq_asserted = false;
-                p.irq_last = None;
             }
         }
     }

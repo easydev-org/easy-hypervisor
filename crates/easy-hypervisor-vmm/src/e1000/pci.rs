@@ -80,24 +80,12 @@ impl PciDeviceInfo for E1000 {
         if self.e1000e || !self.irq.allow_intx {
             return (false, false);
         }
-        // e1000: MSI if enabled, else level INTx with an assert/deassert edge.
         if self.msi_enable {
-            if self.intx_asserted {
-                self.intx_asserted = false;
-                return (false, true);
-            }
             return (false, false);
         }
+        // Level INTx: asserted while ICR & IMS is nonzero (guest clears ICR by writing it).
         let want = self.icr & self.ims != 0;
-        if want && !self.intx_asserted {
-            self.intx_asserted = true;
-            return (true, false);
-        }
-        if !want && self.intx_asserted {
-            self.intx_asserted = false;
-            return (false, true);
-        }
-        (false, false)
+        (want, !want)
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         if self.e1000e {

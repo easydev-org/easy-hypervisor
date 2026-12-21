@@ -339,7 +339,6 @@ pub struct VirtioPci<D: VirtioDevice> {
     irq_pending: bool,
     deassert: bool,
     intx_asserted: bool,
-    intx_last: Option<std::time::Instant>,
     /// Bumped whenever the guest changes anything that affects direct-irqfd MSI routing (MSI-X
     /// enable, table entries, queue vectors).
     irq_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -368,7 +367,6 @@ impl<D: VirtioDevice> VirtioPci<D> {
             irq_pending: false,
             deassert: false,
             intx_asserted: false,
-            intx_last: None,
             irq_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -690,31 +688,12 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         if self.irq.allow_intx { 1 } else { 0 }
     }
     fn irq_actions(&mut self) -> (bool, bool) {
+        // Level INTx: inject_irq() is idempotent on a steady level (resample irqfd in kernel mode,
+        // MSI latch under split), so just report the current line state.
         if !self.irq.allow_intx || self.msix_enable {
             return (false, false);
         }
-        if self.irq_pending && !self.intx_asserted {
-            self.intx_asserted = true;
-            self.intx_last = Some(std::time::Instant::now());
-            return (true, false);
-        }
-        if self.irq_pending {
-            let now = std::time::Instant::now();
-            if self
-                .intx_last
-                .map(|t| now.duration_since(t) >= std::time::Duration::from_micros(500))
-                .unwrap_or(true)
-            {
-                self.intx_last = Some(now);
-                return (true, false);
-            }
-        }
-        if !self.irq_pending && self.intx_asserted {
-            self.intx_asserted = false;
-            self.intx_last = None;
-            return (false, true);
-        }
-        (false, false)
+        (self.irq_pending, !self.irq_pending)
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         if self.pending_msi.is_empty() {

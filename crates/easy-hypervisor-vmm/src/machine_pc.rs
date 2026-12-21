@@ -1196,6 +1196,7 @@ impl MicroVm {
                 gpu_irqfd: None,
                 pci_irqfd: None,
                 pci_irqfds: std::collections::HashMap::new(),
+                level_asserted: [false; 48],
                 uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
                     uart_sink.clone(),
                 ))),
@@ -1722,6 +1723,7 @@ impl MicroVm {
                 gpu_irqfd: None,
                 pci_irqfd: None,
                 pci_irqfds: std::collections::HashMap::new(),
+                level_asserted: [false; 48],
                 uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
                     uart_sink.clone(),
                 ))),

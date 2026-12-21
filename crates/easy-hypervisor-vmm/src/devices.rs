@@ -120,6 +120,8 @@ pub struct Devices {
     /// or its completion IRQ is lost and the driver times out (Hurd rump: "wd0: IDENTIFY failed" after
     /// a 3s x2 timeout). Registered in run() from each slot's gsi().
     pub(crate) pci_irqfds: std::collections::HashMap<u32, vmm_sys_util::eventfd::EventFd>,
+    /// Per-GSI level-line asserted latch for the resample-based irqfd path.
+    pub(crate) level_asserted: [bool; 48],
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     pub(crate) serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
     /// The 16550A model behind COM1 (full register set, so probing guests see a sane chip).
@@ -687,10 +689,7 @@ impl Devices {
     /// the device deasserts), so a level re-asserted every loop does not storm the guest. This replaces
     /// the four hand-written copies of the same logic that used to live at each device site.
     pub(crate) fn inject_irq(&mut self, gsi: u32, level: bool, ctx: &DevCtx) {
-        // EHYP_IRQ_STATS: count every raise per GSI (level=true only) and dump every 4 s. This is the
-        // only way to tell "the model raised the interrupt" from "the guest actually received it":
-        // MEASURED need on ReactOS, where the PIT/RTC models both claimed to fire while the guest
-        // behaved as if no timer interrupt ever arrived.
+        // EHYP_IRQ_STATS diagnostic (unchanged).
         if level && crate::envcfg::flag("EHYP_IRQ_STATS") {
             use std::sync::{Mutex, OnceLock};
             static COUNTS: OnceLock<Mutex<[u64; 48]>> = OnceLock::new();
@@ -718,71 +717,51 @@ impl Devices {
                 }
             }
         }
-        if level {
-            let routed_msi = if gsi >= 24 {
-                Some(self.ioapic2.msi_for_gsi(gsi, true))
-            } else if ctx.split_irqchip {
-                Some(self.ioapic0.msi_for_gsi(gsi, true))
-            } else {
-                None
-            };
-            match routed_msi {
-                Some(Some((addr, data))) => {
-                    let idx = gsi as usize;
+        let idx = gsi as usize;
+        // MSI-routed lines (GSI >= 24 via userspace IOAPIC2, or any line under split-irqchip via
+        // userspace IOAPIC0): KVM_SIGNAL_MSI is edge-delivered, so latch the level and inject one
+        // MSI per assertion; clear the latch when the device deasserts.
+        let routed_msi = if gsi >= 24 {
+            Some(self.ioapic2.msi_for_gsi(gsi, true))
+        } else if ctx.split_irqchip {
+            Some(self.ioapic0.msi_for_gsi(gsi, true))
+        } else {
+            None
+        };
+        if let Some(msi) = routed_msi {
+            if level {
+                if let Some((addr, data)) = msi {
                     if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
                         if signal_msi_raw(&ctx.vm, addr, data).is_ok() {
                             self.virtio_msi_latch[idx] = true;
                         }
                     }
                 }
-                Some(None) => { /* RTE not programmed yet; nothing to deliver */ }
-                None => {
-                    if gsi == 11 {
-                        // Direct LEVEL line for AHCI INTx: the AHCI model reports a true level
-                        // (asserted while PxIE & PxIS != 0, deasserted when PxIS is cleared), which
-                        // level-triggered PIC/IOAPIC pins need (ReactOS 8259 slave ELCR=level).
-                        let _ = ctx.vm.set_irq_line(gsi, true);
-                        return;
-                    }
-                    // In-kernel IOAPIC/PIC (gsi<24). Prefer a registered KVM_IRQFD for this GSI —
-                    // MEASURED that KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on HLT, while a
-                    // KVM_IRQFD write does. That was THE bug: a virtio-blk completion raised while the
-                    // guest was halted waiting for it (mounting an ext4/UFS root over virtio-blk)
-                    // asserted KVM_IRQ_LINE into a blocked vCPU and never woke it.
-                    //
-                    // The irqfd write MUST NOT be gated by the level-dedup latch. That latch exists to
-                    // stop a KVM_IRQ_LINE re-assert storm, but a KVM_IRQFD is EDGE-triggered: each write
-                    // is one interrupt the guest services independently, and KVM coalesces redundant
-                    // edges. Gating an edge on a level-latch loses every completion that lands while
-                    // the latch is still set (the guest's ack and drive_irq_lines' clear can interleave)
-                    // — MEASURED as a vCPU frozen in HLT (guest clock stuck, e.g. 1.079s) waiting for a
-                    // rootfs read completion that was silently dropped. So: always write the edge for
-                    // the irqfd path; use the latch only for the KVM_IRQ_LINE fallback (no irqfd).
-                    if !self.raise_via_irqfd(gsi, ctx) {
-                        let idx = gsi as usize;
-                        if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
-                            self.virtio_msi_latch[idx] = true;
-                            let _ = ctx.vm.set_irq_line(gsi, true);
-                        }
-                    }
+            } else if idx < self.virtio_msi_latch.len() && self.virtio_msi_latch[idx] {
+                self.virtio_msi_latch[idx] = false;
+            }
+            return;
+        }
+        // In-kernel IOAPIC/PIC (gsi < 24, kernel-irqchip). This is qemu's level-INTx model: a true
+        // level line driven with KVM_IRQ_LINE, which sets the level on BOTH the in-kernel 8259 PIC
+        // and the IOAPIC (kvm/irqchip.c: "set the bit in both"). KVM's own edge/level logic then
+        // re-delivers a level-triggered pin after EOI while the line stays high, and the guest
+        // lowers it when it acknowledges the device. A plain KVM_IRQFD without resample pulses the
+        // line 1->0 (see kvm eventfd.c irqfd_inject), which drops a true level before the vCPU
+        // even runs; the resample irqfd path only works for level-triggered IOAPIC entries, while
+        // ISA IRQs (serial/PS2) are edge entries on the PIC/IOAPIC and need the explicit level.
+        // We therefore drive KVM_IRQ_LINE here (and kick the vCPU so a HLT-parked guest wakes).
+        if level {
+            let latched = idx < self.level_asserted.len() && self.level_asserted[idx];
+            if !latched {
+                if ctx.vm.set_irq_line(gsi, true).is_ok() && idx < self.level_asserted.len() {
+                    self.level_asserted[idx] = true;
+                    ctx.ctl.kick_bsp();
                 }
             }
-        } else {
-            if gsi == 11 {
-                let _ = ctx.vm.set_irq_line(gsi, false);
-                return;
-            }
-            match self.virtio_msi_latch.get_mut(gsi as usize) {
-                Some(latched) if *latched => {
-                    *latched = false;
-                    // MSI lines are edge triggered: lowering is just clearing the latch. A KVM_IRQ_LINE
-                    // (level) line needs an explicit deassert when we were the ones asserting it.
-                    if gsi < 24 && !ctx.split_irqchip {
-                        let _ = ctx.vm.set_irq_line(gsi, false);
-                    }
-                }
-                _ => {}
-            }
+        } else if idx < self.level_asserted.len() && self.level_asserted[idx] {
+            self.level_asserted[idx] = false;
+            let _ = ctx.vm.set_irq_line(gsi, false);
         }
     }
 
@@ -790,6 +769,7 @@ impl Devices {
     /// true if an eventfd is registered for this GSI and was written; false means "no irqfd, caller
     /// should use KVM_IRQ_LINE". An irqfd write delivers an EDGE on that GSI, which is what a virtio
     /// completion needs.
+    #[allow(dead_code)]
     fn raise_via_irqfd(&mut self, gsi: u32, ctx: &DevCtx) -> bool {
         let base = ctx.virtio_irq_base;
         let fd = if gsi == base {
@@ -904,6 +884,7 @@ impl Devices {
         self.ioapic2 = ioapic::IoApic2::new();
         self.i8042 = i8042::I8042::new();
         self.virtio_msi_latch.iter_mut().for_each(|b| *b = false);
+        self.level_asserted.iter_mut().for_each(|b| *b = false);
         tracing::info!("device reset: PCI devices + PIT + IOAPIC + i8042 reset to power-on state");
     }
 
@@ -1026,71 +1007,31 @@ impl Devices {
                 d.flush_input(&ctx.memory);
             }
         }
-        // PS/2 keyboard IRQ (IRQ1 = GSI1). Delivery is via an EDGE (KVM_IRQFD on GSI1), but a PS/2
-        // controller holds OBF high until the guest drains 0x60, and a multi-byte burst (e.g. typing
-        // "640x480x8") leaves several bytes queued. A single edge only makes the guest read ONE byte;
-        // the rest stall because the level stays high and an edge irqfd does not re-fire on a steady
-        // level. So while output is pending we RE-RAISE the IRQ1 edge on a short cadence (throttled to
-        // ~2 kHz) until the guest drains the queue. MEASURED: with one-edge-only, "640x480x8" arrived
-        // as "640x48" (trailing chars lost) and 9front's vgasize prompt got a truncated mode.
+        // PS/2 keyboard IRQ (IRQ1 = GSI1): a true level line. OBF stays high while the i8042
+        // holds output bytes and drops when the guest drains port 0x60; qemu drives IRQ1 from that
+        // level (no periodic edge re-assert). In split mode the userspace 8259 owns IRQ1 and the
+        // run loop drains pending_vector(); in kernel mode inject_irq drives the resample irqfd.
         {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            static KBD_ARMED: AtomicBool = AtomicBool::new(false);
-            static KBD_LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
             let has = self.i8042.has_output();
-            if has {
-                let due = {
-                    let mut g = KBD_LAST.lock().unwrap_or_else(|e| e.into_inner());
-                    let now = std::time::Instant::now();
-                    let d = match *g {
-                        None => true,
-                        Some(t) => now.duration_since(t) >= std::time::Duration::from_micros(500),
-                    };
-                    if d {
-                        *g = Some(now);
-                    }
-                    d
-                };
-                if due {
-                    KBD_ARMED.store(true, Ordering::SeqCst);
-                    // The userspace 8259 (pit_pic) owns the PIC lines in split mode; SeaBIOS's 16-bit
-                    // int16 handler hooks IRQ1 through THAT PIC, not the IOAPIC. Raise it there too.
-                    self.pit_pic.set_line(1, true);
-                    self.inject_irq(1, true, ctx);
-                    // ALSO assert the line through KVM_IRQ_LINE, which sets BOTH the in-kernel 8259
-                    // PIC and the IOAPIC ("Not possible to detect if the guest uses the PIC or the
-                    // IOAPIC. So set the bit in both" — kvm/irq_comm.c). A KVM_IRQFD only follows the
-                    // IOAPIC routing entry, so it can never reach the PIC. SeaBIOS's int16 handler runs
-                    // in 16-bit real mode and hooks IRQ1 through the PIC; with the irqfd alone the
-                    // scancode sat in the i8042 and the guest spun forever in `dequeue_key`'s
-                    // yield_toirq() (MEASURED: KolibriOS and ReactOS both stuck at cs=0xf000
-                    // rip=0xbdd5, IF=1, never reading 0x60). This is the PIC half.
-                    let _ = ctx.vm.set_irq_line(1, true);
+            if ctx.split_irqchip {
+                self.pit_pic.set_line(1, has);
+                while let Some(vec) = self.pit_pic.pending_vector() {
+                    let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
                 }
-            } else if KBD_ARMED.swap(false, Ordering::SeqCst) {
-                self.pit_pic.set_line(1, false);
-                self.inject_irq(1, false, ctx);
-                let _ = ctx.vm.set_irq_line(1, false);
+            } else {
+                self.inject_irq(1, has, ctx);
             }
         }
-        // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
-        // IRQ4 ~21k times per boot). vm-superio's Trigger sets `uart.irq`; drive the level line here
-        // and it is lowered when the guest reads IIR. Without this the console write blocks the guest.
+        // COM1 serial IRQ (GSI4): level line driven by the UART model's irq flag; lowered when the
+        // guest reads IIR. inject_irq is idempotent on a steady level.
         {
-            static SER_IRQ: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
             let want = self
                 .uart
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .irq
                 .load(std::sync::atomic::Ordering::SeqCst);
-            let had = SER_IRQ.swap(want, std::sync::atomic::Ordering::SeqCst);
-            if want != had {
-                // Route the serial IRQ through the unified delivery primitive: split -> userspace
-                // IOAPIC0 MSI (no in-kernel IOAPIC0), kernel -> KVM_IRQ_LINE.
-                self.inject_irq(4, want, ctx);
-            }
+            self.inject_irq(4, want, ctx);
         }
 
         // (The userspace i8254 PIT / i8259 PIC tick is serviced in the run loop, not here, so it can

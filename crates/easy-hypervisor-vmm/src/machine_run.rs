@@ -805,30 +805,23 @@ impl MicroVm {
         {
             use vmm_sys_util::eventfd::EventFd;
             let mk = |gsi: u32| -> Option<EventFd> {
-                match EventFd::new(libc::EFD_NONBLOCK) {
-                    Ok(efd) => match self.vm.register_irqfd(&efd, gsi) {
-                        Ok(()) => {
-                            tracing::info!(gsi, "irqfd registered");
-                            Some(efd)
-                        }
-                        Err(e) => {
-                            tracing::warn!(gsi, "register_irqfd failed: {e}");
-                            None
-                        }
-                    },
+                let efd = match EventFd::new(libc::EFD_NONBLOCK) {
+                    Ok(e) => e,
+                    Err(e) => { tracing::warn!("eventfd: {e}"); return None; }
+                };
+                match self.vm.register_irqfd(&efd, gsi) {
+                    Ok(()) => {
+                        tracing::info!(gsi, "irqfd registered");
+                        Some(efd)
+                    }
                     Err(e) => {
-                        tracing::warn!("eventfd: {e}");
+                        tracing::warn!(gsi, "register_irqfd failed: {e}");
                         None
                     }
                 }
             };
             // GSI0 (ISA timer) is driven by the in-kernel PIT under kernel-irqchip; qemu does not
             // inject a synthetic 1 kHz IRQ0 or touch the BDA tick counter (0x46C) from the VMM.
-            // COM1 RX on GSI4: no poll thread. The serial-in reader thread calls notify_wake() when
-            // bytes arrive; the run loop then drains them into the UART's RX FIFO, and drive_irq_lines
-            // raises GSI4 from the UART model's own irq flag. (The irqfd is still registered so a
-            // guest-triggered WANT path can raise GSI4 directly.)
-            let _ = mk(4);
             // virtio completion on its GSI. In the acpi=off layout virtio sits on GSI 5..7 (within
             // in-kernel IOAPIC0) and uses irqfd; in the ACPI/ioapic2 layout it is on GSI 24+ and is
             // delivered via KVM_SIGNAL_MSI (drive_irq_lines) instead. Only register an irqfd when the

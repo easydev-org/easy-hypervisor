@@ -62,7 +62,6 @@ pub struct VirtioPciNet {
     /// Legacy ISR status byte.
     legacy_isr: u8,
     /// Last time the level INTx line was asserted (re-assert throttle, like virtio-blk/AHCI).
-    legacy_irq_last: Option<std::time::Instant>,
     /// Legacy Device Features read toggle (0 => low 32, 1 => high 32).
     legacy_devfeat_read: u8,
     /// Legacy Guest Features write toggle.
@@ -106,7 +105,6 @@ impl VirtioPciNet {
             legacy_irq: false,
             legacy_irq_asserted: false,
             legacy_isr: 0,
-            legacy_irq_last: None,
             legacy_devfeat_read: 0,
             legacy_guestfeat_write: 0,
             legacy_guest_features: 0,
@@ -623,39 +621,12 @@ impl PciDeviceInfo for VirtioPciNet {
         if !self.irq.allow_intx {
             return (false, false);
         }
-        // MSI-X not enabled: the INTx line is the completion path for the legacy/transitional shape
-        // (e.g. FreeBSD's vtnet taking the I/O BAR) AND the modern windows (a modern driver that
-        // falls back to INTx; FileOS Linux's virtio-net did exactly this on qemu, and the Rust
-        // agent's MAC/promisc control commands only complete once this line interrupts it).
         if !self.msix_enable {
-            // Level INTx with an assert/deassert edge: assert once when a completion is pending,
-            // re-assert periodically (KVM_IRQFD is edge), and deassert once the guest reads ISR.
-            if self.legacy_irq && !self.legacy_irq_asserted {
-                self.legacy_irq_asserted = true;
-                self.legacy_irq_last = Some(std::time::Instant::now());
-                return (true, false);
-            }
-            if self.legacy_irq {
-                let now = std::time::Instant::now();
-                let due = self
-                    .legacy_irq_last
-                    .map(|t| now.duration_since(t) >= std::time::Duration::from_micros(500))
-                    .unwrap_or(true);
-                if due {
-                    self.legacy_irq_last = Some(now);
-                    return (true, false);
-                }
-            }
-            if !self.legacy_irq && self.legacy_irq_asserted {
-                self.legacy_irq_asserted = false;
-                self.legacy_irq_last = None;
-                return (false, true);
-            }
-            return (false, false);
+            // Level INTx: inject_irq is idempotent on a steady level (resample irqfd).
+            return (self.legacy_irq, !self.legacy_irq);
         }
         (false, false)
     }
-
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         if self.pending_msi.is_empty() {
             None
