@@ -135,6 +135,9 @@ pub struct Uart8250 {
     inner: Serial<SerialTrigger, NoEvents, MutexFile>,
     /// Shared COM1 IRQ-asserted flag, driven by the crate's Trigger and read by the run loop.
     pub irq: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Clonable writer (shared sink/buffer) so `restore_state` can rebuild the crate's `Serial` with
+    /// `from_state` while keeping the same output log.
+    writer: MutexFile,
 }
 
 impl Uart8250 {
@@ -151,9 +154,11 @@ impl Uart8250 {
     pub fn with_sink(sink: MutexFile) -> Self {
         let irq = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let trig = SerialTrigger { irq: irq.clone() };
+        let writer = sink.clone();
         Uart8250 {
             inner: Serial::new(trig, sink),
             irq,
+            writer,
         }
     }
 
@@ -177,6 +182,50 @@ impl Uart8250 {
     /// capacity. Returns how many bytes were accepted.
     pub fn enqueue_input(&mut self, bytes: &[u8]) -> usize {
         self.inner.enqueue_raw_bytes(bytes).unwrap_or(0)
+    }
+    /// Snapshot the 16550A register state (vm-superio `SerialState`) + pending IRQ flag.
+    pub(crate) fn snapshot_state(&self) -> Vec<u8> {
+        let st = self.inner.state();
+        let mut w = crate::snapshot::W::new();
+        w.u8(st.baud_divisor_low);
+        w.u8(st.baud_divisor_high);
+        w.u8(st.interrupt_enable);
+        w.u8(st.interrupt_identification);
+        w.u8(st.line_control);
+        w.u8(st.line_status);
+        w.u8(st.modem_control);
+        w.u8(st.modem_status);
+        w.u8(st.scratch);
+        w.bytes(&st.in_buffer);
+        w.bool(self.irq.load(std::sync::atomic::Ordering::SeqCst));
+        w.finished()
+    }
+    pub(crate) fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let (Some(a), Some(bb), Some(c), Some(d), Some(e), Some(f), Some(g), Some(h), Some(i)) =
+            (r.u8(), r.u8(), r.u8(), r.u8(), r.u8(), r.u8(), r.u8(), r.u8(), r.u8()) else { return false; };
+        let Some(inbuf) = r.bytes() else { return false; };
+        let Some(irq) = r.bool() else { return false; };
+        let st = vm_superio::SerialState {
+            baud_divisor_low: a, baud_divisor_high: bb, interrupt_enable: c,
+            interrupt_identification: d, line_control: e, line_status: f,
+            modem_control: g, modem_status: h, scratch: i, in_buffer: inbuf.to_vec(),
+        };
+        let trig = SerialTrigger { irq: self.irq.clone() };
+        let old_irq = self.irq.load(std::sync::atomic::Ordering::SeqCst);
+        match Serial::from_state(&st, trig, NoEvents, self.writer.clone()) {
+            Ok(ser) => {
+                self.inner = ser;
+                // `from_state` triggers the IRQ when THR/RDA interrupts are pending; otherwise keep
+                // the snapshot's flag.
+                if old_irq && !self.irq.load(std::sync::atomic::Ordering::SeqCst) {
+                    // keep whatever the crate computed; nothing to restore beyond irq flag
+                }
+                self.irq.store(irq, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 

@@ -11,7 +11,7 @@
 //! on it. Registering is done by `MicroVm::run` (and by the daemon before spawning the run thread)
 //! so the handler always targets the live VM.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Per-VM control state. One instance per running VM; all fields are interior-mutable so the
@@ -31,6 +31,15 @@ pub struct VmContext {
     pub(crate) sample_cs: AtomicU64,
     /// AP vCPU thread ids (warm-reset broadcast + stall watchdog).
     pub(crate) ap_tids: Mutex<Vec<u64>>,
+    /// Dup'd RAWFDS of the AP vCPU fds, in vCPU-id order (index 0 = vCPU 1). Snapshot save/restore
+    /// builds a temporary `VcpuFd` from each dup and uses GET/SET_REGS etc. while the APs are parked
+    /// outside KVM_RUN by the pause flag. Never call `run()` on them.
+    pub(crate) ap_vcpu_fds: Mutex<Vec<std::os::unix::io::RawFd>>,
+    /// Number of AP threads currently parked outside KVM_RUN because `paused` is set. The BSP
+    /// waits for this to reach `ap_expected` before snapshotting/restoring AP state.
+    pub(crate) ap_parked: AtomicUsize,
+    /// Number of APs that have entered their run loop (so we know how many must park).
+    pub(crate) ap_expected: AtomicUsize,
     /// Set by the BSP just before it first enters the guest (KVM_RUN).
     pub(crate) bsp_entered_guest: AtomicBool,
     /// Set by the SIGTERM/SIGINT handler or `request_stop()`: stop the process/VM cleanly.
@@ -72,6 +81,9 @@ impl VmContext {
             sample_cr3: AtomicU64::new(0),
             sample_cs: AtomicU64::new(0),
             ap_tids: Mutex::new(Vec::new()),
+            ap_vcpu_fds: Mutex::new(Vec::new()),
+            ap_parked: AtomicUsize::new(0),
+            ap_expected: AtomicUsize::new(0),
             bsp_entered_guest: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             vm_stop: AtomicBool::new(false),
@@ -196,11 +208,32 @@ impl VmContext {
     pub fn pause_vm(&self) {
         self.paused.store(true, Ordering::SeqCst);
         self.kick_bsp();
+        // Also interrupt parked APs so they leave KVM_RUN and see the pause flag.
+        if let Ok(tids) = self.ap_tids.lock() {
+            for &t in tids.iter() {
+                if t != 0 {
+                    // SAFETY: t came from an AP thread's pthread_self(); pthread_kill only signals it.
+                    unsafe {
+                        libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+                    }
+                }
+            }
+        }
     }
 
     /// Resume after `pause_vm`.
     pub fn resume_vm(&self) {
         self.paused.store(false, Ordering::SeqCst);
+        if let Ok(tids) = self.ap_tids.lock() {
+            for &t in tids.iter() {
+                if t != 0 {
+                    // SAFETY: t came from an AP thread's pthread_self(); pthread_kill only signals it.
+                    unsafe {
+                        libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+                    }
+                }
+            }
+        }
     }
 
     pub fn is_paused(&self) -> bool {

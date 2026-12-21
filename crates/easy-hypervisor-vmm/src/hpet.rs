@@ -139,3 +139,32 @@ impl Hpet {
         }
     }
 }
+
+impl Hpet {
+    pub(crate) fn snapshot_state(&self) -> Vec<u8> {
+        let mut w = crate::snapshot::W::new();
+        w.u64(self.gen_conf);
+        w.u64(self.gen_int_sts);
+        for t in &self.timers {
+            for v in t { w.u32(*v); }
+        }
+        w.u64(self.start.elapsed().as_nanos() as u64);
+        w.finished()
+    }
+    pub(crate) fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(gc) = r.u64() else { return false; };
+        let Some(gs) = r.u64() else { return false; };
+        let mut timers = [[0u32; 8]; 3];
+        for t in timers.iter_mut() {
+            for v in t.iter_mut() {
+                let Some(x) = r.u32() else { return false; };
+                *v = x;
+            }
+        }
+        let Some(el) = r.u64() else { return false; };
+        self.gen_conf = gc; self.gen_int_sts = gs; self.timers = timers;
+        self.start = std::time::Instant::now() - std::time::Duration::from_nanos(el);
+        true
+    }
+}

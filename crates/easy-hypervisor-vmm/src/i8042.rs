@@ -243,6 +243,35 @@ impl I8042 {
     }
 }
 
+impl I8042 {
+    pub(crate) fn snapshot_state(&self) -> Vec<u8> {
+        let mut w = crate::snapshot::W::new();
+        let q: Vec<u8> = self.outq.iter().copied().collect();
+        w.bytes(&q);
+        w.u8(self.config);
+        match self.expect_ctrl_data { Some(v) => { w.u8(1); w.u8(v); } None => w.u8(0) }
+        match self.kbd_expect { Some(v) => { w.u8(1); w.u8(v); } None => w.u8(0) }
+        w.bool(self.last_was_cmd);
+        w.bool(self.sys);
+        w.finished()
+    }
+    pub(crate) fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(q) = r.bytes() else { return false; };
+        self.outq = q.iter().copied().collect();
+        let Some(cfg) = r.u8() else { return false; };
+        self.config = cfg;
+        let Some(h) = r.u8() else { return false; };
+        self.expect_ctrl_data = if h != 0 { match r.u8() { Some(v) => Some(v), None => return false } } else { None };
+        let Some(h2) = r.u8() else { return false; };
+        self.kbd_expect = if h2 != 0 { match r.u8() { Some(v) => Some(v), None => return false } } else { None };
+        let Some(lw) = r.bool() else { return false; };
+        self.last_was_cmd = lw;
+        let Some(sys) = r.bool() else { return false; };
+        self.sys = sys;
+        true
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

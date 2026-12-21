@@ -205,6 +205,22 @@ impl IoApic2 {
     }
 }
 
+
+impl IoApic2 {
+    pub(crate) fn snapshot_state(&self) -> Vec<u8> {
+        let n = std::mem::size_of::<IoApic2>();
+        // SAFETY: IoApic2 is POD (integers + [Rte; N], Rte is two u32s).
+        let b = unsafe { std::slice::from_raw_parts(self as *const IoApic2 as *const u8, n) };
+        b.to_vec()
+    }
+    pub(crate) fn restore_state(&mut self, b: &[u8]) -> bool {
+        let n = std::mem::size_of::<IoApic2>();
+        if b.len() != n { return false; }
+        // SAFETY: exact-size POD bytes captured from the same struct layout.
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self as *mut IoApic2 as *mut u8, n); }
+        true
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -218,6 +218,27 @@ impl MmioVirtio for VirtioBalloonMmio {
     fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
     fn request_inflate(&mut self, pages: u32) { VirtioBalloonMmio::request_inflate(self, pages) }
     fn balloon_actual(&self) -> u32 { VirtioBalloonMmio::actual_pages(self) }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        self.tp.snapshot_into(&mut w);
+        for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
+        w.u32(self.num_pages);
+        w.u32(self.actual);
+        w.bool(self.irq_pending);
+        w.bool(self.deassert);
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(tp) = crate::virtio_mmio::Transport::restore_from(&mut r) else { return false; };
+        for q in self.queues.iter_mut() {
+            let Some(qb) = r.bytes() else { return false; };
+            if !q.restore_bytes(qb) { return false; }
+        }
+        let (Some(np), Some(ac), Some(irq), Some(de)) = (r.u32(), r.u32(), r.bool(), r.bool()) else { return false; };
+        self.tp = tp; self.num_pages = np; self.actual = ac; self.irq_pending = irq; self.deassert = de;
+        true
+    }
 }
 
 #[cfg(test)]

@@ -95,6 +95,17 @@ pub trait MmioVirtio: Send {
     fn kick_fds(&self) -> Vec<(u32, RawFd)> {
         Vec::new()
     }
+    // ---- VM snapshot state ---------------------------------------------------------------------
+    /// Serialize device-visible state that lives outside guest RAM (virtio transport registers,
+    /// queue cursors, device config state). Guest memory holds the rings/buffers themselves.
+    /// `None` = device cannot be snapshotted (restore reports it).
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        None
+    }
+    /// Restore state written by [`MmioVirtio::snapshot_state`]. Returns true on success.
+    fn restore_state(&mut self, _b: &[u8]) -> bool {
+        false
+    }
     /// `(completion_eventfd, o_direct_fd)` for a blk worker, if any.
     fn worker_fds(&self) -> Option<(RawFd, Option<RawFd>)> {
         None

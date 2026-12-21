@@ -137,6 +137,103 @@ pub struct DevCtx {
 }
 
 impl Devices {
+    /// Serialize user-space device state that lives outside guest RAM: the chipset models (CMOS,
+    /// DMA, PIC/PIT, IOAPIC2, HPET, ACPI PM, GED, i8042), the two 16550A UARTs, the virtio-mmio
+    /// devices (transport registers + queue cursors) and the PCI bridge (BARs/command + each
+    /// device's transport state). Guest memory (the rings/buffers themselves) is saved separately.
+    pub(crate) fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u8(self.port92);
+        w.bytes(&self.cmos.snapshot_state());
+        w.bytes(&self.dma.snapshot_state());
+        w.bytes(&self.acpi_pm.snapshot_state());
+        w.bytes(&self.ged.snapshot_state());
+        w.bytes(&self.ioapic2.snapshot_state());
+        w.bytes(&self.ioapic0.snapshot_state());
+        w.bytes(&self.hpet.snapshot_state());
+        w.bytes(&self.pit_pic.snapshot_state());
+        w.bytes(&self.i8042.snapshot_state());
+        w.bool(self.hpet_enabled);
+        for b in self.virtio_msi_latch { w.bool(b); }
+        {
+            let u1 = self.uart.lock().unwrap_or_else(|e| e.into_inner());
+            w.bytes(&u1.snapshot_state());
+        }
+        {
+            let u2 = self.uart2.lock().unwrap_or_else(|e| e.into_inner());
+            w.bytes(&u2.snapshot_state());
+        }
+        w.u32(self.virtio.len() as u32);
+        for (base, dev) in self.virtio.iter() {
+            w.u64(*base);
+            match dev.snapshot_state() {
+                Some(b) => { w.u8(1); w.bytes(&b); }
+                None => w.u8(0),
+            }
+        }
+        match &self.pci {
+            Some(br) => { w.u8(1); w.bytes(&br.snapshot_state()); }
+            None => w.u8(0),
+        }
+        Some(w.finished())
+    }
+
+    /// Restore state written by [`Devices::snapshot_state`]. Every section must decode cleanly; a
+    /// mismatched topology (different device count) returns false without half-applying.
+    pub(crate) fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(bytes);
+        let Some(port92) = r.u8() else { return false; };
+        self.port92 = port92;
+        macro_rules! restore_blob {
+            ($dst:expr) => {{
+                let Some(b) = r.bytes() else { return false; };
+                if !$dst.restore_state(b) { return false; }
+            }};
+        }
+        restore_blob!(self.cmos);
+        restore_blob!(self.dma);
+        restore_blob!(self.acpi_pm);
+        restore_blob!(self.ged);
+        restore_blob!(self.ioapic2);
+        restore_blob!(self.ioapic0);
+        restore_blob!(self.hpet);
+        restore_blob!(self.pit_pic);
+        restore_blob!(self.i8042);
+        let Some(he) = r.bool() else { return false; };
+        self.hpet_enabled = he;
+        for b in self.virtio_msi_latch.iter_mut() {
+            let Some(v) = r.bool() else { return false; };
+            *b = v;
+        }
+        {
+            let Some(b) = r.bytes() else { return false; };
+            let mut u1 = self.uart.lock().unwrap_or_else(|e| e.into_inner());
+            if !u1.restore_state(b) { return false; }
+        }
+        {
+            let Some(b) = r.bytes() else { return false; };
+            let mut u2 = self.uart2.lock().unwrap_or_else(|e| e.into_inner());
+            if !u2.restore_state(b) { return false; }
+        }
+        let Some(nv) = r.u32() else { return false; };
+        if nv as usize != self.virtio.len() { return false; }
+        for (base, dev) in self.virtio.iter_mut() {
+            let Some(b2) = r.u64() else { return false; };
+            if b2 != *base { return false; }
+            let Some(has) = r.u8() else { return false; };
+            if has != 0 {
+                let Some(b) = r.bytes() else { return false; };
+                if !dev.restore_state(b) { return false; }
+            }
+        }
+        let Some(has_pci) = r.u8() else { return false; };
+        if has_pci != 0 {
+            let Some(b) = r.bytes() else { return false; };
+            let Some(br) = self.pci.as_mut() else { return false; };
+            if !br.restore_state(b) { return false; }
+        }
+        true
+    }
     /// Deliver any MSI a PCI device raised (e.g. NVMe completing a command) by injecting it into the
     /// guest via KVM's signal_msi. This models the device's MSI interrupt without needing ACPI _PRT or
     /// a level-triggered GSI wire: the driver programmed the MSI address (LAPIC) + data (vector) into

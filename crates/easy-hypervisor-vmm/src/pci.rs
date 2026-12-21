@@ -605,6 +605,15 @@ pub trait PciDeviceInfo: Send {
     fn iommu_kind(&self) -> Option<&'static str> {
         None
     }
+    /// Serialize device state for VM snapshots (transport/device registers + queue cursors; guest
+    /// RAM is saved separately). `None` = not snapshottable.
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        None
+    }
+    /// Restore state written by [`PciDeviceInfo::snapshot_state`].
+    fn restore_state(&mut self, _b: &[u8]) -> bool {
+        false
+    }
 
     /// VGA dispi register hook (Bochs VBE). `is_index` true for a write to the index port 0x1CE
     /// (select register), false for data port 0x1CF. `write` distinguishes direction. Returns the
@@ -712,6 +721,61 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             rom_probe: false,
             command: 0,
         });
+    }
+
+    /// Serialize the bridge-level PCI state: the legacy config latch, and for each slot its
+    /// guest-programmed BARs (base/probe), command register, ROM probe latch, plus the device's own
+    /// transport state via [`PciDeviceInfo::snapshot_state`]. Slot ordering is the creation order.
+    pub(crate) fn snapshot_state(&self) -> Vec<u8> {
+        let mut w = crate::snapshot::W::new();
+        w.u32(self.addr_latch);
+        w.u32(self.slots.len() as u32);
+        for s in &self.slots {
+            w.u8(s.bus);
+            w.u8(s.dev);
+            w.u8(s.func);
+            w.u16(s.command);
+            w.bool(s.rom_probe);
+            w.u32(s.bars.len() as u32);
+            for b in &s.bars {
+                w.u64(b.base);
+                w.bool(b.probe);
+            }
+            match s.dev_obj.snapshot_state() {
+                Some(dev) => { w.u8(1); w.bytes(&dev); }
+                None => w.u8(0),
+            }
+        }
+        w.finished()
+    }
+
+    /// Restore state written by [`PciBridge::snapshot_state`].
+    pub(crate) fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(bytes);
+        let Some(latch) = r.u32() else { return false; };
+        let Some(n) = r.u32() else { return false; };
+        if n as usize != self.slots.len() { return false; }
+        self.addr_latch = latch;
+        for s in self.slots.iter_mut() {
+            let (Some(bus), Some(dev), Some(func), Some(cmd)) = (r.u8(), r.u8(), r.u8(), r.u16()) else { return false; };
+            let Some(rom) = r.bool() else { return false; };
+            if (bus, dev, func) != (s.bus, s.dev, s.func) { return false; }
+            s.command = cmd;
+            s.rom_probe = rom;
+            let Some(nb) = r.u32() else { return false; };
+            if nb as usize != s.bars.len() { return false; }
+            for b in s.bars.iter_mut() {
+                let (Some(base), Some(probe)) = (r.u64(), r.bool()) else { return false; };
+                b.base = base;
+                b.probe = probe;
+            }
+            let Some(has) = r.u8() else { return false; };
+            if has != 0 {
+                let Some(devb) = r.bytes() else { return false; };
+                if !s.dev_obj.restore_state(devb) { return false; }
+            }
+        }
+        true
     }
 
     fn find(&mut self, bus: u8, dev: u8, func: u8) -> Option<&mut Slot<M>> {

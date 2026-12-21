@@ -151,6 +151,21 @@ impl Dma8237 {
     }
 }
 
+
+impl Dma8237 {
+    pub(crate) fn snapshot_state(&self) -> Vec<u8> {
+        let n = std::mem::size_of::<Dma8237>();
+        // SAFETY: Dma8237 is POD.
+        let b = unsafe { std::slice::from_raw_parts(self as *const Dma8237 as *const u8, n) };
+        b.to_vec()
+    }
+    pub(crate) fn restore_state(&mut self, b: &[u8]) -> bool {
+        let n = std::mem::size_of::<Dma8237>();
+        if b.len() != n { return false; }
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self as *mut Dma8237 as *mut u8, n); }
+        true
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

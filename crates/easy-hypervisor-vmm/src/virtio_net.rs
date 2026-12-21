@@ -835,6 +835,43 @@ impl crate::virtio_mmio::DevInfo for VirtioNetMmio {
 }
 
 
+impl VirtioNetMmio {
+    pub(crate) fn snapshot_bytes(&self) -> Vec<u8> {
+        let mut w = crate::snapshot::W::new();
+        self.tp.snapshot_into(&mut w);
+        w.u16(self.queue_pairs);
+        w.u16(self.queues.len() as u16);
+        for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
+        w.u16(self.active_rx_pair as u16);
+        w.u16(self.rx_rr as u16);
+        w.bytes(&self.mac);
+        w.bool(self.irq_pending);
+        w.bool(self.deassert);
+        w.finished()
+    }
+    pub(crate) fn restore_bytes(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(tp) = crate::virtio_mmio::Transport::restore_from(&mut r) else { return false; };
+        let (Some(pairs), Some(nq)) = (r.u16(), r.u16()) else { return false; };
+        if nq as usize != self.queues.len() { return false; }
+        for q in self.queues.iter_mut() {
+            let Some(qb) = r.bytes() else { return false; };
+            if !q.restore_bytes(qb) { return false; }
+        }
+        let (Some(arp), Some(rr)) = (r.u16(), r.u16()) else { return false; };
+        let Some(mac) = r.bytes() else { return false; };
+        if mac.len() != 6 { return false; }
+        let (Some(irq), Some(de)) = (r.bool(), r.bool()) else { return false; };
+        self.tp = tp;
+        self.queue_pairs = pairs;
+        self.active_rx_pair = arp as usize;
+        self.rx_rr = rr as usize;
+        self.mac.copy_from_slice(mac);
+        self.irq_pending = irq; self.deassert = de;
+        true
+    }
+}
+
 impl MmioVirtio for VirtioNetMmio {
     fn device_id(&self) -> u32 { 1 }
     fn read(&self, off: u64, data: &mut [u8]) { VirtioNetMmio::read(self, off, data) }
@@ -849,6 +886,8 @@ impl MmioVirtio for VirtioNetMmio {
         q.push(2 * n);
         q
     }
+    fn snapshot_state(&self) -> Option<Vec<u8>> { Some(self.snapshot_bytes()) }
+    fn restore_state(&mut self, b: &[u8]) -> bool { self.restore_bytes(b) }
     fn notify_queue(&mut self, qidx: u32, mem: &vm_memory::GuestMemoryMmap) {
         let n = self.queue_pairs as u32;
         if qidx < 2 * n {

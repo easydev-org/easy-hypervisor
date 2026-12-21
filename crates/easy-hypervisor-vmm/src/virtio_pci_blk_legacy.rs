@@ -435,6 +435,84 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
             self.msix_function_mask = val & 0x40 != 0;
         }
     }
+
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u32(self.device_feature_select);
+        w.u32(self.guest_feature_select);
+        w.u64(self.driver_features);
+        w.u8(self.device_status);
+        w.u8(self.config_generation);
+        pc::write_legacy_queue(&mut w, self.queue.num, self.queue.ready, self.queue.desc,
+            self.queue.avail, self.queue.used, self.queue.last_avail, self.queue.notify_off);
+        w.bool(self.wce);
+        w.bool(self.msix_enable);
+        w.bool(self.msix_function_mask);
+        pc::write_msix(&mut w, &self.msix_table);
+        w.u16(self.queue_msix_vector);
+        match self.pending_msi {
+            Some((a, d)) => { w.u8(1); w.u64(a); w.u32(d); }
+            None => w.u8(0),
+        }
+        w.u8(self.legacy_devfeat_read);
+        w.u8(self.legacy_guestfeat_write);
+        w.u64(self.legacy_guest_features);
+        w.u16(self.legacy_queue_select);
+        w.u32(self.legacy_pfn);
+        w.u8(self.legacy_isr);
+        w.u16(self.legacy_cfg_vector);
+        w.u16(self.legacy_queue_vector);
+        w.bool(self.legacy_mode);
+        w.u32(self.gsi);
+        w.bool(self.legacy_irq);
+        w.bool(self.legacy_irq_asserted);
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let (Some(dfs), Some(gfs), Some(df)) = (r.u32(), r.u32(), r.u64()) else { return false; };
+        let (Some(ds), Some(cg)) = (r.u8(), r.u8()) else { return false; };
+        let Some((num, ready, desc, avail, used, last_avail, notify_off)) = pc::read_legacy_queue(&mut r) else { return false; };
+        let (Some(wce), Some(me), Some(mfm)) = (r.bool(), r.bool(), r.bool()) else { return false; };
+        let mut table = self.msix_table;
+        if !pc::read_msix(&mut r, &mut table) { return false; }
+        let Some(qmv) = r.u16() else { return false; };
+        let Some(ph) = r.u8() else { return false; };
+        let pending_msi = if ph != 0 {
+            let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
+            Some((a, d))
+        } else { None };
+        let (Some(ldr), Some(lgw), Some(lgf)) = (r.u8(), r.u8(), r.u64()) else { return false; };
+        let (Some(lqs), Some(lpfn), Some(lisr)) = (r.u16(), r.u32(), r.u8()) else { return false; };
+        let (Some(lcv), Some(lqv)) = (r.u16(), r.u16()) else { return false; };
+        let (Some(lm), Some(gsi), Some(lirq), Some(lia)) = (r.bool(), r.u32(), r.bool(), r.bool()) else { return false; };
+        self.device_feature_select = dfs;
+        self.guest_feature_select = gfs;
+        self.driver_features = df;
+        self.device_status = ds;
+        self.config_generation = cg;
+        self.queue = Queue { num, ready, desc, avail, used, last_avail, notify_off };
+        self.wce = wce;
+        self.msix_enable = me;
+        self.msix_function_mask = mfm;
+        self.msix_table = table;
+        self.queue_msix_vector = qmv;
+        self.pending_msi = pending_msi;
+        self.legacy_devfeat_read = ldr;
+        self.legacy_guestfeat_write = lgw;
+        self.legacy_guest_features = lgf;
+        self.legacy_queue_select = lqs;
+        self.legacy_pfn = lpfn;
+        self.legacy_isr = lisr;
+        self.legacy_cfg_vector = lcv;
+        self.legacy_queue_vector = lqv;
+        self.legacy_mode = lm;
+        self.gsi = gsi;
+        self.legacy_irq = lirq;
+        self.legacy_irq_asserted = lia;
+        true
+    }
+
 }
 
 impl<M: GuestMem> PciDevice<M> for VirtioPciBlkLegacy {

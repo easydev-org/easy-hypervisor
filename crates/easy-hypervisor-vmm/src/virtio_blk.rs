@@ -785,6 +785,27 @@ impl MmioVirtio for VirtioBlkMmio {
     fn wake_fd(&self) -> Option<std::os::unix::io::RawFd> { VirtioBlkMmio::wake_fd(self) }
     fn worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> { VirtioBlkMmio::worker_fds(self) }
     fn init_async(&mut self) { VirtioBlkMmio::init_async(self) }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        self.tp.snapshot_into(&mut w);
+        w.bytes(&self.queue.snapshot_bytes());
+        w.bool(self.wce);
+        w.bool(self.irq_pending);
+        w.bool(self.deassert);
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(tp) = crate::virtio_mmio::Transport::restore_from(&mut r) else { return false; };
+        let Some(qb) = r.bytes() else { return false; };
+        if !self.queue.restore_bytes(qb) { return false; }
+        let (Some(wce), Some(irq), Some(de)) = (r.bool(), r.bool(), r.bool()) else { return false; };
+        self.tp = tp;
+        self.wce = wce;
+        self.irq_pending = irq;
+        self.deassert = de;
+        true
+    }
 }
 
 #[cfg(test)]

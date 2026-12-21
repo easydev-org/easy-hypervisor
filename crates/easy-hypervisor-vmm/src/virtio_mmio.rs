@@ -72,6 +72,26 @@ impl Transport {
     pub fn new() -> Self {
         Self::default()
     }
+    pub(crate) fn snapshot_into(&self, w: &mut crate::snapshot::W) {
+        w.u32(self.device_features_sel);
+        w.u64(self.driver_features);
+        w.u32(self.driver_features_sel);
+        w.u32(self.queue_sel);
+        w.u32(self.interrupt_status);
+        w.u32(self.status);
+        w.u32(self.config_generation);
+    }
+    pub(crate) fn restore_from(r: &mut crate::snapshot::R<'_>) -> Option<Self> {
+        Some(Transport {
+            device_features_sel: r.u32()?,
+            driver_features: r.u64()?,
+            driver_features_sel: r.u32()?,
+            queue_sel: r.u32()?,
+            interrupt_status: r.u32()?,
+            status: r.u32()?,
+            config_generation: r.u32()?,
+        })
+    }
 }
 
 /// Read-only device facts the transport needs to answer identity/feature/config reads.

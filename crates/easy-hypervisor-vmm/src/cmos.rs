@@ -385,6 +385,40 @@ fn civil_from_unix(secs: u64) -> (u32, u8, u8, u8, u8, u8, u8) {
     (year, m, d, hour, minute, second, dow)
 }
 
+impl Cmos {
+    /// Snapshot the CMOS register file + RTC state for VM snapshots.
+    pub(crate) fn snapshot_state(&self) -> Vec<u8> {
+        let mut w = crate::snapshot::W::new();
+        w.bytes(&self.regs);
+        w.u8(self.index);
+        w.u8(self.raw_index);
+        match self.frozen_secs {
+            Some(v) => { w.u8(1); w.u64(v); }
+            None => w.u8(0),
+        }
+        w.u64(self.periodic_acc_ns);
+        w.u8(self.irq_flags);
+        w.finished()
+    }
+    pub(crate) fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(regs) = r.bytes() else { return false; };
+        if regs.len() != 128 { return false; }
+        self.regs.copy_from_slice(regs);
+        let Some(index) = r.u8() else { return false; };
+        self.index = index;
+        let Some(raw) = r.u8() else { return false; };
+        self.raw_index = raw;
+        let Some(has) = r.u8() else { return false; };
+        self.frozen_secs = if has != 0 { match r.u64() { Some(v) => Some(v), None => return false } } else { None };
+        let Some(acc) = r.u64() else { return false; };
+        self.periodic_acc_ns = acc;
+        let Some(f) = r.u8() else { return false; };
+        self.irq_flags = f;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -62,6 +62,17 @@ impl MicroVm {
                         break;
                     }
                 };
+                // Snapshot support: keep a dup of the AP vCPU fd so the BSP thread can read/write
+                // this vCPU's registers while it is parked outside KVM_RUN (paused). Order matches
+                // vCPU id (index 0 = vCPU 1).
+                {
+                    use std::os::unix::io::AsRawFd;
+                    // SAFETY: dup() of a live vcpu fd; both fds refer to the same KVM vCPU object.
+                    let d = unsafe { libc::dup(ap_vcpu.as_raw_fd()) };
+                    if d >= 0 {
+                        self.ctl.ap_vcpu_fds.lock().unwrap_or_else(|e| e.into_inner()).push(d);
+                    }
+                }
                 let ap_msr_indices = ap_msr_indices;
                 let cpuid_for_ap = cpuid_for_ap.clone();
                 let ap_serial = ap_serial.as_ref().map(|f| {
@@ -231,9 +242,34 @@ impl MicroVm {
                     let mut ap_hv = crate::hv_kvm::KvmVcpu::from_ap_vcpu_fd(ap_vcpu, ctl_ap.clone());
                     let devs = devs_ap.clone();
                     let ctx = ctx_ap.clone();
+                    let ctl_pause = ctl_ap.clone();
+                    ctl_ap.ap_expected.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _ = crate::exec::block_on(crate::vp::run_vp_async_borrowed(
                         &mut ap_hv,
-                        |_v| crate::vp::Dispatch::Continue,
+                        move |_v| {
+                            // Park while the VM is paused (snapshot save/restore runs on the BSP
+                            // thread and accesses this vCPU's state through the dup'd fd). Publish
+                            // that we are parked so the BSP can wait for a consistent stop-the-world.
+                            if ctl_pause.paused.load(std::sync::atomic::Ordering::SeqCst) {
+                                ctl_pause.ap_parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                while ctl_pause.paused.load(std::sync::atomic::Ordering::SeqCst) {
+                                    if ctl_pause.shutdown.load(std::sync::atomic::Ordering::SeqCst)
+                                        || ctl_pause.vm_stop.load(std::sync::atomic::Ordering::SeqCst)
+                                    {
+                                        ctl_pause.ap_parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                        return crate::vp::Dispatch::Stop;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(2));
+                                }
+                                ctl_pause.ap_parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            if ctl_pause.shutdown.load(std::sync::atomic::Ordering::SeqCst)
+                                || ctl_pause.vm_stop.load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                return crate::vp::Dispatch::Stop;
+                            }
+                            crate::vp::Dispatch::Continue
+                        },
                         || {},
                         |_ex| {
                                     },

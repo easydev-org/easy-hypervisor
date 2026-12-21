@@ -16,7 +16,9 @@ use std::sync::Mutex;
 
 use kvm_ioctls::VcpuFd;
 
-const SNAP_MAGIC: &[u8; 8] = b"EESNAP02";
+/// Snapshot format magic. v03 adds: every vCPU's state (BSP + APs), the in-kernel interrupt
+/// controller state (PIC master/slave + IOAPIC + PIT), and user-space device state.
+const SNAP_MAGIC: &[u8; 8] = b"EESNAP03";
 const RAM_CHUNK: usize = 1 << 20;
 
 #[derive(Debug)]
@@ -42,31 +44,59 @@ enum Req {
     Save(String),
     Load(String),
 }
+
+/// Context the BSP's `snapshot::service` call has access to for VMM-level (non-device) state:
+/// the VM fd (in-kernel irqchip/PIT) and the shared control context (AP vCPU fds, park counters).
+#[derive(Clone)]
+pub struct HostCtx {
+    pub vm: std::sync::Arc<kvm_ioctls::VmFd>,
+    pub ctl: std::sync::Arc<crate::control::VmContext>,
+    /// Shared device set (`Arc<Mutex<Devices>>`), used for device-state save/restore.
+    pub devices: Option<std::sync::Arc<std::sync::Mutex<crate::Devices>>>,
+    pub memory: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>>,
+}
+
 struct Slot {
     req: Option<Req>,
     result: Option<Result<(), String>>,
     ram: (usize, u64),
+    host: Option<HostCtx>,
 }
 static SLOT: Mutex<Option<Slot>> = Mutex::new(None);
 
 /// Ask the run loop to save a snapshot to `path`. Services on the run thread; result via `take_result`.
 pub fn request_save(path: &str, ram: (usize, u64)) {
     let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    let host = g.as_ref().and_then(|s| s.host.clone());
     *g = Some(Slot {
         req: Some(Req::Save(path.to_string())),
         result: None,
         ram,
+        host,
     });
 }
 
 /// Ask the run loop to restore from `path`.
 pub fn request_load(path: &str, ram: (usize, u64)) {
     let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    let host = g.as_ref().and_then(|s| s.host.clone());
     *g = Some(Slot {
         req: Some(Req::Load(path.to_string())),
         result: None,
         ram,
+        host,
     });
+}
+
+/// Install the host context (once at VM start), so `service` can reach the irqchip/AP/device state.
+pub fn install_host_ctx(host: HostCtx) {
+    let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    match g.as_mut() {
+        Some(s) => s.host = Some(host),
+        None => {
+            *g = Some(Slot { req: None, result: None, ram: (0, 0), host: Some(host) });
+        }
+    }
 }
 
 /// The result of the last requested snapshot op, if it has completed (clears it).
@@ -75,19 +105,34 @@ pub fn take_result() -> Option<Result<(), String>> {
     g.as_mut().and_then(|s| s.result.take())
 }
 
+/// Wait until every AP has parked outside KVM_RUN (they park on the `paused` flag). The caller has
+/// already set `paused`; this returns once all expected APs reported parked, or after a timeout.
+pub fn wait_aps_parked(ctl: &crate::control::VmContext) -> bool {
+    use std::sync::atomic::Ordering;
+    let expected = ctl.ap_expected.load(Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        if ctl.ap_parked.load(Ordering::SeqCst) >= expected {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    ctl.ap_parked.load(Ordering::SeqCst) >= expected
+}
+
 /// Called by the run loop each iteration (outside KVM_RUN). If a snapshot op is pending, service it with
 /// this thread's `vcpu` and record the result.
 pub fn service(vcpu: &VcpuFd) {
-    let (req, ram) = {
+    let (req, ram, host) = {
         let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
         match g.as_mut() {
-            Some(s) if s.req.is_some() => (s.req.take(), s.ram),
+            Some(s) if s.req.is_some() => (s.req.take(), s.ram, s.host.clone()),
             _ => return,
         }
     };
     let res = match req {
-        Some(Req::Save(path)) => save(vcpu, &path, ram).map_err(|e| e.to_string()),
-        Some(Req::Load(path)) => load(vcpu, &path, ram).map_err(|e| e.to_string()),
+        Some(Req::Save(path)) => save(vcpu, &path, ram, host.as_ref()).map_err(|e| e.to_string()),
+        Some(Req::Load(path)) => load(vcpu, &path, ram, host.as_ref()).map_err(|e| e.to_string()),
         None => Ok(()),
     };
     let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
@@ -96,51 +141,187 @@ pub fn service(vcpu: &VcpuFd) {
     }
 }
 
-fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<(), SnapshotError> {
-    use std::io::Write;
-    let regs = vcpu
-        .get_regs()
-        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    let sregs = vcpu
-        .get_sregs()
-        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    let fpu = vcpu
-        .get_fpu()
-        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    let lapic = vcpu
-        .get_lapic()
-        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    let xsave = vcpu.get_xsave().ok();
+/// One vCPU's full architectural state, as saved in the snapshot.
+#[derive(Default)]
+struct VcpuState {
+    regs: kvm_bindings::kvm_regs,
+    sregs: kvm_bindings::kvm_sregs,
+    fpu: kvm_bindings::kvm_fpu,
+    lapic: kvm_bindings::kvm_lapic_state,
+    xsave: Option<Vec<u8>>,
+    mp_state: Option<kvm_bindings::kvm_mp_state>,
+}
 
+impl VcpuState {
+    fn capture(vcpu: &VcpuFd) -> Result<Self, SnapshotError> {
+        Ok(VcpuState {
+            regs: vcpu.get_regs().map_err(|e| SnapshotError::Kvm(e.to_string()))?,
+            sregs: vcpu.get_sregs().map_err(|e| SnapshotError::Kvm(e.to_string()))?,
+            fpu: vcpu.get_fpu().map_err(|e| SnapshotError::Kvm(e.to_string()))?,
+            lapic: vcpu.get_lapic().map_err(|e| SnapshotError::Kvm(e.to_string()))?,
+            xsave: vcpu.get_xsave().ok().map(|x| {
+                // SAFETY: kvm_xsave is a POD struct; reading its bytes for serialization is sound.
+                let n = std::mem::size_of::<kvm_bindings::kvm_xsave>();
+                // SAFETY: kvm_xsave is a POD struct; reading its bytes for serialization is sound.
+                unsafe { std::slice::from_raw_parts(&x as *const _ as *const u8, n) }.to_vec()
+            }),
+            mp_state: vcpu.get_mp_state().ok(),
+        })
+    }
+
+    fn apply(&self, vcpu: &VcpuFd) -> Result<(), SnapshotError> {
+        if let Some(mp) = &self.mp_state {
+            // Park the vCPU first: setting regs on a RUNNABLE vCPU that the kernel is about to run
+            // can race, and an AP restored as UNINITIALIZED/RUNNABLE needs the right MP state anyway.
+            let _ = vcpu.set_mp_state(*mp);
+        }
+        vcpu.set_sregs(&self.sregs).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+        vcpu.set_regs(&self.regs).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+        vcpu.set_fpu(&self.fpu).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+        vcpu.set_lapic(&self.lapic).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+        if let Some(b) = &self.xsave {
+            if b.len() == std::mem::size_of::<kvm_bindings::kvm_xsave>() {
+                // SAFETY: `b` is exactly kvm_xsave-sized (checked) and initialized from the file.
+                let xs: &kvm_bindings::kvm_xsave = unsafe { &*(b.as_ptr() as *const _) };
+                // SAFETY: `xs` is a kvm_xsave read back from a matching KVM_GET_XSAVE; set_xsave only reads it.
+                let _ = unsafe { vcpu.set_xsave(xs) };
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&self, w: &mut impl std::io::Write) -> Result<(), SnapshotError> {
+        let mut wr = |b: &[u8]| w.write_all(b).map_err(|e| SnapshotError::Io(e.to_string()));
+        wr(&write_struct_bytes(&self.regs))?;
+        wr(&write_struct_bytes(&self.sregs))?;
+        wr(&write_struct_bytes(&self.fpu))?;
+        wr(&write_struct_bytes(&self.lapic))?;
+        match &self.xsave {
+            Some(b) => {
+                wr(&(b.len() as u32).to_le_bytes())?;
+                wr(b)?;
+            }
+            None => wr(&0u32.to_le_bytes())?,
+        }
+        match &self.mp_state {
+            Some(m) => {
+                wr(&1u8.to_le_bytes())?;
+                wr(&write_struct_bytes(m))?;
+            }
+            None => wr(&0u8.to_le_bytes())?,
+        }
+        Ok(())
+    }
+
+    fn read(f: &mut impl std::io::Read) -> Result<Self, SnapshotError> {
+        let regs = read_struct(f)?;
+        let sregs = read_struct(f)?;
+        let fpu = read_struct(f)?;
+        let lapic = read_struct(f)?;
+        let mut xl = [0u8; 4];
+        f.read_exact(&mut xl).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        let xn = u32::from_le_bytes(xl) as usize;
+        let xsave = if xn > 0 {
+            let mut b = vec![0u8; xn];
+            f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            Some(b)
+        } else {
+            None
+        };
+        let mut has = [0u8; 1];
+        f.read_exact(&mut has).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        let mp_state = if has[0] != 0 { Some(read_struct(f)?) } else { None };
+        Ok(VcpuState { regs, sregs, fpu, lapic, xsave, mp_state })
+    }
+}
+
+fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Option<&HostCtx>) -> Result<(), SnapshotError> {
+    use std::io::Write;
     let mut out = std::io::BufWriter::new(
         std::fs::File::create(path).map_err(|e| SnapshotError::Io(e.to_string()))?,
     );
-    let mut w = |b: &[u8]| {
-        out.write_all(b)
-            .map_err(|e| SnapshotError::Io(e.to_string()))
-    };
-    w(SNAP_MAGIC)?;
-    w(&(ram_len).to_le_bytes())?;
-    // regs
-    w(&write_struct_bytes(&regs))?;
-    w(&write_struct_bytes(&sregs))?;
-    w(&write_struct_bytes(&fpu))?;
-    w(&write_struct_bytes(&lapic))?;
-    // xsave: length-prefixed, 0 if unsupported.
-    match &xsave {
-        Some(x) => {
-            // SAFETY: kvm_xsave is a POD struct; reading its bytes for serialization is sound.
-            let n = std::mem::size_of::<kvm_bindings::kvm_xsave>();
-            // SAFETY: kvm_xsave is a POD struct; reading its bytes for serialization is sound.
-            let b = unsafe { std::slice::from_raw_parts(x as *const _ as *const u8, n) };
-            w(&(n as u32).to_le_bytes())?;
-            w(b)?;
-        }
-        None => {
-            w(&0u32.to_le_bytes())?;
+    out.write_all(SNAP_MAGIC).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    out.write_all(&(ram_len).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    // 1) vCPU states (BSP first, then APs in vCPU-id order).
+    let bsp = VcpuState::capture(vcpu)?;
+    out.write_all(&(1u32).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?; // BSP
+    bsp.write(&mut out)?;
+    let mut ap_count = 0u32;
+    let mut ap_fds: Vec<std::os::unix::io::RawFd> = Vec::new();
+    if let Some(h) = host {
+        ap_fds = h.ctl.ap_vcpu_fds.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    }
+    // Capture AP states through the VM fd's raw-fd constructor (each call takes a dup).
+    let mut ap_states: Vec<VcpuState> = Vec::new();
+    if let Some(h) = host {
+        for raw in ap_fds.iter().copied() {
+            use std::os::unix::io::AsRawFd;
+            let d = unsafe { libc::dup(raw) };
+            if d < 0 {
+                continue;
+            }
+            // SAFETY: d is a dup of a live vcpu fd; create_vcpu_from_rawfd takes ownership.
+            match unsafe { h.vm.create_vcpu_from_rawfd(d) } {
+                Ok(vf) => {
+                    if let Ok(st) = VcpuState::capture(&vf) {
+                        ap_states.push(st);
+                    }
+                    let _ = vf.as_raw_fd();
+                }
+                Err(_) => {
+                    // Ownership of d was consumed only on Ok; on Err close it.
+                    unsafe { libc::close(d) };
+                }
+            }
         }
     }
-    // RAM
+    ap_count = ap_states.len() as u32;
+    out.write_all(&ap_count.to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    for st in &ap_states {
+        st.write(&mut out)?;
+    }
+    // 2) In-kernel irqchip state (PIC master/slave + IOAPIC) and PIT (best effort: under
+    // split-irqchip the in-kernel PIT does not exist).
+    let mut irqchips: Vec<u8> = Vec::new();
+    let mut pit: Option<Vec<u8>> = None;
+    if let Some(h) = host {
+        for chip_id in [kvm_bindings::KVM_IRQCHIP_PIC_MASTER, kvm_bindings::KVM_IRQCHIP_PIC_SLAVE, kvm_bindings::KVM_IRQCHIP_IOAPIC] {
+            let mut c: kvm_bindings::kvm_irqchip = Default::default();
+            c.chip_id = chip_id;
+            if h.vm.get_irqchip(&mut c).is_ok() {
+                // SAFETY: kvm_irqchip is a plain-old-data struct; serialize its raw bytes.
+                let n = std::mem::size_of::<kvm_bindings::kvm_irqchip>();
+                let b = unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, n) };
+                irqchips.extend_from_slice(b);
+            }
+        }
+        if let Ok(p) = h.vm.get_pit2() {
+            pit = Some(struct_bytes(&p));
+        }
+    }
+    out.write_all(&(irqchips.len() as u32).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    out.write_all(&irqchips).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    match &pit {
+        Some(b) => {
+            out.write_all(&[1u8]).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            out.write_all(&(b.len() as u32).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            out.write_all(b).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        }
+        None => out.write_all(&[0u8]).map_err(|e| SnapshotError::Io(e.to_string()))?,
+    }
+    // 3) User-space device state (virtio transports/queues, chipset devices, PCI BAR/command).
+    let devs: Option<Vec<u8>> = host
+        .and_then(|h| h.devices.as_ref())
+        .and_then(|d| d.lock().unwrap_or_else(|e| e.into_inner()).snapshot_state());
+    match &devs {
+        Some(b) => {
+            out.write_all(&[1u8]).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            out.write_all(&(b.len() as u32).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            out.write_all(b).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        }
+        None => out.write_all(&[0u8]).map_err(|e| SnapshotError::Io(e.to_string()))?,
+    }
+    // 4) RAM.
     if ram_host != 0 && ram_len > 0 {
         let base = ram_host as *const u8;
         let mut off = 0u64;
@@ -148,7 +329,7 @@ fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<
             let n = ((ram_len - off) as usize).min(RAM_CHUNK);
             // SAFETY: base+off..+n inside the owned guest-RAM mapping.
             let s = unsafe { std::slice::from_raw_parts(base.add(off as usize), n) };
-            w(s)?;
+            out.write_all(s).map_err(|e| SnapshotError::Io(e.to_string()))?;
             off += n as u64;
         }
     }
@@ -156,7 +337,7 @@ fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<
     Ok(())
 }
 
-fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<(), SnapshotError> {
+fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Option<&HostCtx>) -> Result<(), SnapshotError> {
     use std::io::Read;
     let mut f = std::io::BufReader::new(
         std::fs::File::open(path).map_err(|e| SnapshotError::Io(e.to_string()))?,
@@ -173,39 +354,48 @@ fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<
     if u64::from_le_bytes(lb) != ram_len {
         return Err(SnapshotError::Format("RAM size mismatch".into()));
     }
-    let regs: kvm_bindings::kvm_regs = read_struct(&mut f)?;
-    let sregs: kvm_bindings::kvm_sregs = read_struct(&mut f)?;
-    let fpu: kvm_bindings::kvm_fpu = read_struct(&mut f)?;
-    let lapic: kvm_bindings::kvm_lapic_state = read_struct(&mut f)?;
-    let mut xl = [0u8; 4];
-    f.read_exact(&mut xl)
-        .map_err(|e| SnapshotError::Io(e.to_string()))?;
-    let xn = u32::from_le_bytes(xl) as usize;
-    let xsave = if xn > 0 {
-        let mut b = vec![0u8; xn];
-        f.read_exact(&mut b)
-            .map_err(|e| SnapshotError::Io(e.to_string()))?;
+    // 1) vCPU states.
+    let mut u4 = [0u8; 4];
+    f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    if u32::from_le_bytes(u4) != 1 {
+        return Err(SnapshotError::Format("expected BSP state marker".into()));
+    }
+    let bsp = VcpuState::read(&mut f)?;
+    f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    let ap_count = u32::from_le_bytes(u4) as usize;
+    let mut ap_states: Vec<VcpuState> = Vec::with_capacity(ap_count);
+    for _ in 0..ap_count {
+        ap_states.push(VcpuState::read(&mut f)?);
+    }
+    // 2) irqchip + PIT.
+    f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    let irq_len = u32::from_le_bytes(u4) as usize;
+    let mut irq_bytes = vec![0u8; irq_len];
+    f.read_exact(&mut irq_bytes).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    let mut has_pit = [0u8; 1];
+    f.read_exact(&mut has_pit).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    let pit: Option<Vec<u8>> = if has_pit[0] != 0 {
+        f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        let n = u32::from_le_bytes(u4) as usize;
+        let mut b = vec![0u8; n];
+        f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
         Some(b)
     } else {
         None
     };
-
-    vcpu.set_sregs(&sregs)
-        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    vcpu.set_regs(&regs)
-        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    vcpu.set_fpu(&fpu)
-        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    vcpu.set_lapic(&lapic)
-        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    if let Some(b) = xsave {
-        if b.len() == std::mem::size_of::<kvm_bindings::kvm_xsave>() {
-            // SAFETY: `b` is exactly kvm_xsave-sized (checked) and initialized from the file.
-            let xs: &kvm_bindings::kvm_xsave = unsafe { &*(b.as_ptr() as *const _) };
-            // SAFETY: `xs` is a kvm_xsave read back from a matching KVM_GET_XSAVE; set_xsave only reads it.
-            let _ = unsafe { vcpu.set_xsave(xs) };
-        }
-    }
+    // 3) Device state bytes (restored after RAM is in place, below).
+    let mut has_devs = [0u8; 1];
+    f.read_exact(&mut has_devs).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    let dev_bytes: Option<Vec<u8>> = if has_devs[0] != 0 {
+        f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        let n = u32::from_le_bytes(u4) as usize;
+        let mut b = vec![0u8; n];
+        f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        Some(b)
+    } else {
+        None
+    };
+    // 4) RAM into place first, so device restore that validates guest addresses sees the snapshot.
     if ram_host != 0 && ram_len > 0 {
         let base = ram_host as *mut u8;
         let mut off = 0u64;
@@ -218,6 +408,45 @@ fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<
             off += m as u64;
         }
     }
+    // 5) Apply irqchip/PIT, device state, then vCPU states (the vCPU is the last to start running).
+    if let Some(h) = host {
+        let chip_sz = std::mem::size_of::<kvm_bindings::kvm_irqchip>();
+        for chunk in irq_bytes.chunks_exact(chip_sz) {
+            // SAFETY: chunk is exactly kvm_irqchip-sized POD bytes captured from KVM_GET_IRQCHIP.
+            let c: kvm_bindings::kvm_irqchip = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const _) };
+            let _ = h.vm.set_irqchip(&c);
+        }
+        if let Some(b) = &pit {
+            if b.len() == std::mem::size_of::<kvm_bindings::kvm_pit_state2>() {
+                // SAFETY: exact-size POD captured from KVM_GET_PIT2.
+                let p: kvm_bindings::kvm_pit_state2 = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
+                let _ = h.vm.set_pit2(&p);
+            }
+        }
+        if let (Some(b), Some(d)) = (&dev_bytes, &h.devices) {
+            let _ = d.lock().unwrap_or_else(|e| e.into_inner()).restore_state(b);
+        }
+        // APs.
+        let ap_fds = h.ctl.ap_vcpu_fds.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (raw, st) in ap_fds.iter().copied().zip(ap_states.iter()) {
+            use std::os::unix::io::AsRawFd;
+            let d = unsafe { libc::dup(raw) };
+            if d < 0 {
+                continue;
+            }
+            // SAFETY: d is a dup of a live vcpu fd; create_vcpu_from_rawfd takes ownership on Ok.
+            match unsafe { h.vm.create_vcpu_from_rawfd(d) } {
+                Ok(vf) => {
+                    let _ = st.apply(&vf);
+                    let _ = vf.as_raw_fd();
+                }
+                Err(_) => { unsafe { libc::close(d) }; },
+            }
+        }
+    }
+    // BSP last.
+    bsp.apply(vcpu)?;
+    let _ = ap_count;
     Ok(())
 }
 
@@ -256,9 +485,110 @@ fn read_struct<R: std::io::Read, T: Copy + Default>(r: &mut R) -> Result<T, Snap
     Ok(out)
 }
 
+/// Tiny little-endian writer used by per-device `snapshot_state` implementations.
+pub(crate) struct W(pub Vec<u8>);
+impl W {
+    pub fn new() -> Self { W(Vec::new()) }
+    pub fn u8(&mut self, v: u8) { self.0.push(v); }
+    pub fn bool(&mut self, v: bool) { self.0.push(v as u8); }
+    pub fn u16(&mut self, v: u16) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    pub fn u32(&mut self, v: u32) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    pub fn u64(&mut self, v: u64) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    pub fn bytes(&mut self, b: &[u8]) { self.u32(b.len() as u32); self.0.extend_from_slice(b); }
+    pub fn finished(self) -> Vec<u8> { self.0 }
+}
+
+/// Tiny little-endian reader paired with [`W`]. Never panics: a short buffer yields `None`.
+pub(crate) struct R<'a>(pub &'a [u8], pub usize);
+impl<'a> R<'a> {
+    pub fn new(b: &'a [u8]) -> Self { R(b, 0) }
+    pub fn u8(&mut self) -> Option<u8> { let v = *self.0.get(self.1)?; self.1 += 1; Some(v) }
+    pub fn bool(&mut self) -> Option<bool> { Some(self.u8()? != 0) }
+    pub fn u16(&mut self) -> Option<u16> {
+        let b = self.0.get(self.1..self.1 + 2)?;
+        self.1 += 2;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    }
+    pub fn u32(&mut self) -> Option<u32> {
+        let b = self.0.get(self.1..self.1 + 4)?;
+        self.1 += 4;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    pub fn u64(&mut self) -> Option<u64> {
+        let b = self.0.get(self.1..self.1 + 8)?;
+        self.1 += 8;
+        Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+    pub fn bytes(&mut self) -> Option<&'a [u8]> {
+        let n = self.u32()? as usize;
+        let b = self.0.get(self.1..self.1 + n)?;
+        self.1 += n;
+        Some(b)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn writer_reader_roundtrip() {
+        let mut w = W::new();
+        w.u8(0xab);
+        w.bool(true);
+        w.u16(0x1234);
+        w.u32(0xdead_beef);
+        w.u64(0x0102_0304_0506_0708);
+        w.bytes(b"hello");
+        let b = w.finished();
+        let mut r = R::new(&b);
+        assert_eq!(r.u8(), Some(0xab));
+        assert_eq!(r.bool(), Some(true));
+        assert_eq!(r.u16(), Some(0x1234));
+        assert_eq!(r.u32(), Some(0xdead_beef));
+        assert_eq!(r.u64(), Some(0x0102_0304_0506_0708));
+        assert_eq!(r.bytes(), Some(&b"hello"[..]));
+        // truncated input yields None, never panics
+        let mut r2 = R::new(&b[..3]);
+        assert_eq!(r2.u32(), None);
+    }
+
+    #[test]
+    fn ring_snapshot_roundtrip() {
+        let mut ring = crate::virtio_ring::Ring::new();
+        ring.num = 64;
+        ring.ready = true;
+        ring.desc = 0x1000;
+        ring.avail = 0x2000;
+        ring.used = 0x3000;
+        // Advance the cursors through a real drain on a tiny guest memory.
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        ring.drain(&mem, |_, _| -> Option<u32> { None });
+        let b = ring.snapshot_bytes();
+        let mut r2 = crate::virtio_ring::Ring::new();
+        assert!(r2.restore_bytes(&b));
+        assert_eq!(r2.num, 64);
+        assert!(r2.ready);
+        assert_eq!(r2.desc, 0x1000);
+        assert_eq!(r2.avail, 0x2000);
+        assert_eq!(r2.used, 0x3000);
+        assert_eq!(r2.indices(), ring.indices());
+        assert!(!r2.restore_bytes(&b[..10]));
+    }
+
+    #[test]
+    fn cmos_snapshot_roundtrip() {
+        let mut c = crate::cmos::Cmos::new(2048 << 20, 0);
+        c.write_index(0x50);
+        c.write_data(0x42);
+        let b = c.snapshot_state();
+        let mut c2 = crate::cmos::Cmos::new(2048 << 20, 0);
+        assert!(c2.restore_state(&b));
+        c2.write_index(0x50);
+        assert_eq!(c2.read_data(), 0x42);
+        assert!(!c2.restore_state(&b[..4]));
+    }
+
     #[test]
     fn struct_roundtrip_preserves_bytes() {
         let mut v: kvm_bindings::kvm_regs = Default::default();

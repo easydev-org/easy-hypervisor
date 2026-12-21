@@ -53,6 +53,40 @@ impl MsixEntry {
     }
 }
 
+/// Serialize an MSI-X table for VM snapshots.
+pub(crate) fn write_msix(w: &mut crate::snapshot::W, t: &[MsixEntry]) {
+    w.u32(t.len() as u32);
+    for e in t {
+        w.u32(e.msg_addr_lo);
+        w.u32(e.msg_addr_hi);
+        w.u32(e.msg_data);
+        w.u32(e.vector_ctl);
+    }
+}
+/// Read an MSI-X table written by [`write_msix`].
+pub(crate) fn read_msix(r: &mut crate::snapshot::R<'_>, t: &mut [MsixEntry]) -> bool {
+    let Some(n) = r.u32() else { return false; };
+    if n as usize != t.len() { return false; }
+    for e in t.iter_mut() {
+        let (Some(a), Some(b), Some(c), Some(d)) = (r.u32(), r.u32(), r.u32(), r.u32()) else { return false; };
+        *e = MsixEntry { msg_addr_lo: a, msg_addr_hi: b, msg_data: c, vector_ctl: d };
+    }
+    true
+}
+/// Serialize a legacy queue struct's fields.
+pub(crate) fn write_legacy_queue(
+    w: &mut crate::snapshot::W,
+    num: u16, ready: bool, desc: u64, avail: u64, used: u64, last_avail: u16, notify_off: u16,
+) {
+    w.u16(num); w.bool(ready); w.u64(desc); w.u64(avail); w.u64(used); w.u16(last_avail); w.u16(notify_off);
+}
+/// Read fields written by [`write_legacy_queue`].
+pub(crate) fn read_legacy_queue(
+    r: &mut crate::snapshot::R<'_>,
+) -> Option<(u16, bool, u64, u64, u64, u16, u16)> {
+    Some((r.u16()?, r.bool()?, r.u64()?, r.u64()?, r.u64()?, r.u16()?, r.u16()?))
+}
+
 pub fn u16_at(data: &[u8]) -> u16 {
     u16::from_le_bytes([data[0], *data.get(1).unwrap_or(&0)])
 }

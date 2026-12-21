@@ -1172,6 +1172,15 @@ impl MicroVm {
                 }
             }
         }
+        // Snapshot v3: publish the host-side context (VM fd for in-kernel irqchip/PIT, the control
+        // context with AP vCPU fds, the shared device set and guest RAM) so the paused loop's
+        // `snapshot::service` can capture/restore every vCPU and device, not just the BSP registers.
+        crate::snapshot::install_host_ctx(crate::snapshot::HostCtx {
+            vm: self.vm.clone(),
+            ctl: self.ctl.clone(),
+            devices: Some(self.devices.clone()),
+            memory: Some(self.memory.clone()),
+        });
         self.spawn_ap_vcpus(&cpuid, host_is_intel);
         // = INPUT WAKE PATH =========================================================================
         // The vCPU parks in KVM_RUN on HLT when the guest is idle (a desktop sitting at the login
@@ -1773,6 +1782,7 @@ impl MicroVm {
                     if bsp_ctl.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                         return crate::vp::Dispatch::Stop;
                     }
+                    snapshot::wait_aps_parked(&bsp_ctl);
                     snapshot::service(v.vcpu_fd());
                     if crate::gdbstub::GDB_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
                         crate::gdbstub::service(v.vcpu_fd(), &gdb_mem);
@@ -1784,6 +1794,9 @@ impl MicroVm {
                     if bsp_ctl.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                         return crate::vp::Dispatch::Stop;
                     }
+                    // Snapshot/restore touches AP vCPU state through its dup'd fd, so wait until every
+                    // AP has left KVM_RUN and parked on the pause flag before servicing the request.
+                    snapshot::wait_aps_parked(&bsp_ctl);
                     snapshot::service(v.vcpu_fd());
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }

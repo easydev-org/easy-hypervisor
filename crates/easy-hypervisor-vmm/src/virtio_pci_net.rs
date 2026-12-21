@@ -647,6 +647,70 @@ impl PciDeviceInfo for VirtioPciNet {
     fn poll_net_dma(&mut self, mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
         self.poll_net_generic(mem)
     }
+
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.bytes(&self.core.snapshot_bytes());
+        w.u16(self.queue_select);
+        w.u16(self.msix_config);
+        w.bool(self.msix_enable);
+        w.bool(self.msix_function_mask);
+        pc::write_msix(&mut w, &self.msix_table);
+        w.u32(self.queue_msix_vector.len() as u32);
+        for v in &self.queue_msix_vector { w.u16(*v); }
+        w.u32(self.pending_msi.len() as u32);
+        for (a, d) in &self.pending_msi { w.u64(*a); w.u32(*d); }
+        w.bool(self.legacy_mode);
+        w.bool(self.legacy_irq);
+        w.bool(self.legacy_irq_asserted);
+        w.u8(self.legacy_isr);
+        w.u8(self.legacy_devfeat_read);
+        w.u8(self.legacy_guestfeat_write);
+        w.u64(self.legacy_guest_features);
+        w.u16(self.legacy_queue_select);
+        w.bool(self.no_msix);
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(core) = r.bytes() else { return false; };
+        if !self.core.restore_bytes(core) { return false; }
+        let (Some(qs), Some(mc), Some(me), Some(mfm)) = (r.u16(), r.u16(), r.bool(), r.bool()) else { return false; };
+        let mut table = self.msix_table;
+        if !pc::read_msix(&mut r, &mut table) { return false; }
+        let Some(nv) = r.u32() else { return false; };
+        if nv as usize != self.queue_msix_vector.len() { return false; }
+        for v in self.queue_msix_vector.iter_mut() {
+            let Some(x) = r.u16() else { return false; };
+            *v = x;
+        }
+        let Some(np) = r.u32() else { return false; };
+        let mut pmsi = Vec::with_capacity(np as usize);
+        for _ in 0..np {
+            let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
+            pmsi.push((a, d));
+        }
+        let (Some(lm), Some(li), Some(lia), Some(lisr)) = (r.bool(), r.bool(), r.bool(), r.u8()) else { return false; };
+        let (Some(ldr), Some(lgw), Some(lgf)) = (r.u8(), r.u8(), r.u64()) else { return false; };
+        let (Some(lqs), Some(nm)) = (r.u16(), r.bool()) else { return false; };
+        self.queue_select = qs;
+        self.msix_config = mc;
+        self.msix_enable = me;
+        self.msix_function_mask = mfm;
+        self.msix_table = table;
+        self.pending_msi = pmsi;
+        self.legacy_mode = lm;
+        self.legacy_irq = li;
+        self.legacy_irq_asserted = lia;
+        self.legacy_isr = lisr;
+        self.legacy_devfeat_read = ldr;
+        self.legacy_guestfeat_write = lgw;
+        self.legacy_guest_features = lgf;
+        self.legacy_queue_select = lqs;
+        self.no_msix = nm;
+        true
+    }
+
 }
 
 impl VirtioPciNet {

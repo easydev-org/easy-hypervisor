@@ -545,6 +545,25 @@ impl PitPic {
     }
 }
 
+
+impl PitPic {
+    /// Raw POD snapshot of the userspace i8254/i8259 state (split-irqchip mode).
+    pub(crate) fn snapshot_state(&self) -> Vec<u8> {
+        let n = std::mem::size_of::<PitPic>();
+        // SAFETY: PitPic is a plain-old-data struct (integers, POD sub-structs, no pointers).
+        let b = unsafe { std::slice::from_raw_parts(self as *const PitPic as *const u8, n) };
+        b.to_vec()
+    }
+    pub(crate) fn restore_state(&mut self, b: &[u8]) -> bool {
+        let n = std::mem::size_of::<PitPic>();
+        if b.len() != n { return false; }
+        // SAFETY: exact-size POD bytes captured from the same struct layout.
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), self as *mut PitPic as *mut u8, n);
+        }
+        true
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

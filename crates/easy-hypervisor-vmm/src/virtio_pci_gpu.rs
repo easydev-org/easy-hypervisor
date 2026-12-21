@@ -311,6 +311,50 @@ impl PciDeviceInfo for VirtioPciGpu {
         }
         (assert, deassert)
     }
+
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.bytes(&self.core.snapshot_bytes());
+        w.u16(self.queue_select);
+        w.u32(self.gsi);
+        pc::write_msix(&mut w, &self.msix_table);
+        w.bool(self.msix_enable);
+        w.bool(self.msix_function_mask);
+        for v in &self.queue_msix_vector { w.u16(*v); }
+        match self.pending_msi {
+            Some((a, d)) => { w.u8(1); w.u64(a); w.u32(d); }
+            None => w.u8(0),
+        }
+        w.bool(self.vga_compat);
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(core) = r.bytes() else { return false; };
+        if !self.core.restore_bytes(core) { return false; }
+        let Some(qs) = r.u16() else { return false; };
+        let Some(gsi) = r.u32() else { return false; };
+        let mut table = self.msix_table;
+        if !pc::read_msix(&mut r, &mut table) { return false; }
+        let (Some(me), Some(mfm)) = (r.bool(), r.bool()) else { return false; };
+        let (Some(v0), Some(v1)) = (r.u16(), r.u16()) else { return false; };
+        let Some(ph) = r.u8() else { return false; };
+        let pending_msi = if ph != 0 {
+            let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
+            Some((a, d))
+        } else { None };
+        let Some(vc) = r.bool() else { return false; };
+        self.queue_select = qs;
+        self.gsi = gsi;
+        self.msix_table = table;
+        self.msix_enable = me;
+        self.msix_function_mask = mfm;
+        self.queue_msix_vector = [v0, v1];
+        self.pending_msi = pending_msi;
+        self.vga_compat = vc;
+        true
+    }
+
 }
 
 impl<M: GuestMem> PciDevice<M> for VirtioPciGpu {

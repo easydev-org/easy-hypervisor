@@ -461,6 +461,28 @@ impl MmioVirtio for VirtioInput {
     fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
     fn push_input(&mut self, ev: crate::virtio_input::InputEvent) { self.pending.push_back(ev); }
     fn flush_input(&mut self, mem: &vm_memory::GuestMemoryMmap) -> bool { self.flush_events(mem) }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        self.tp.snapshot_into(&mut w);
+        w.bytes(&self.ring.snapshot_bytes());
+        w.u8(self.cfg_select);
+        w.u8(self.cfg_subsel);
+        w.u16(self.last_avail);
+        w.bool(self.irq_pending);
+        w.bool(self.deassert);
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(tp) = crate::virtio_mmio::Transport::restore_from(&mut r) else { return false; };
+        let Some(qb) = r.bytes() else { return false; };
+        if !self.ring.restore_bytes(qb) { return false; }
+        let (Some(cs), Some(csub), Some(la), Some(irq), Some(de)) =
+            (r.u8(), r.u8(), r.u16(), r.bool(), r.bool()) else { return false; };
+        self.tp = tp; self.cfg_select = cs; self.cfg_subsel = csub; self.last_avail = la;
+        self.irq_pending = irq; self.deassert = de;
+        true
+    }
 }
 
 #[cfg(test)]

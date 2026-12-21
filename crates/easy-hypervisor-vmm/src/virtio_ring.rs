@@ -109,6 +109,41 @@ impl Ring {
         (self.next_avail, self.next_used)
     }
 
+    /// Serialize the queue state for VM snapshots: the driver-programmed ring geometry plus the
+    /// device cursors (the guest memory holds the rings themselves).
+    pub(crate) fn snapshot_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(64);
+        b.extend_from_slice(&self.num.to_le_bytes());
+        b.push(self.ready as u8);
+        b.extend_from_slice(&self.desc.to_le_bytes());
+        b.extend_from_slice(&self.avail.to_le_bytes());
+        b.extend_from_slice(&self.used.to_le_bytes());
+        b.extend_from_slice(&self.next_avail.to_le_bytes());
+        b.extend_from_slice(&self.next_used.to_le_bytes());
+        b
+    }
+
+    /// Restore state written by [`Ring::snapshot_bytes`].
+    pub(crate) fn restore_bytes(&mut self, b: &[u8]) -> bool {
+        if b.len() < 4 + 1 + 8 + 8 + 8 + 2 + 2 {
+            return false;
+        }
+        let g32 = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let g64 = |o: usize| {
+            u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+        };
+        let g16 = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        self.num = g32(0);
+        self.ready = b[4] != 0;
+        self.desc = g64(5);
+        self.avail = g64(13);
+        self.used = g64(21);
+        self.next_avail = g16(29);
+        self.next_used = g16(31);
+        self.batch.clear();
+        true
+    }
+
     /// Driver wrote QueueNum. Store it (the ring size is derived via [`Ring::qsize`]).
     pub fn set_num(&mut self, num: u32) {
         self.num = num;

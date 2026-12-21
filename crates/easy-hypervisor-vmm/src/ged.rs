@@ -99,6 +99,24 @@ impl Ged {
     }
 }
 
+
+impl Ged {
+    pub(crate) fn snapshot_state(&self) -> Vec<u8> {
+        let mut w = crate::snapshot::W::new();
+        w.u32(self.sel);
+        w.bool(self.power_off);
+        w.bool(self.reset);
+        w.finished()
+    }
+    pub(crate) fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(sel) = r.u32() else { return false; };
+        let Some(po) = r.bool() else { return false; };
+        let Some(rst) = r.bool() else { return false; };
+        self.sel = sel; self.power_off = po; self.reset = rst;
+        true
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

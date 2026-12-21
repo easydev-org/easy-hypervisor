@@ -649,6 +649,39 @@ impl crate::virtio_mmio::DevInfo for GpuCore {
 }
 
 
+impl GpuCore {
+    pub(crate) fn snapshot_bytes(&self) -> Vec<u8> {
+        let mut w = crate::snapshot::W::new();
+        self.tp.snapshot_into(&mut w);
+        for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
+        w.u32(self.events_read);
+        for s in &self.scanouts { w.u32(*s); }
+        w.u32(self.fb_w);
+        w.u32(self.fb_h);
+        w.bool(self.irq_pending);
+        w.bool(self.deassert);
+        w.finished()
+    }
+    pub(crate) fn restore_bytes(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(tp) = crate::virtio_mmio::Transport::restore_from(&mut r) else { return false; };
+        for q in self.queues.iter_mut() {
+            let Some(qb) = r.bytes() else { return false; };
+            if !q.restore_bytes(qb) { return false; }
+        }
+        let Some(er) = r.u32() else { return false; };
+        let mut scan = [0u32; MAX_SCANOUTS];
+        for s in scan.iter_mut() { let Some(v) = r.u32() else { return false; }; *s = v; }
+        let (Some(fw), Some(fh), Some(irq), Some(de)) = (r.u32(), r.u32(), r.bool(), r.bool()) else { return false; };
+        self.tp = tp;
+        self.events_read = er;
+        self.scanouts = scan;
+        self.fb_w = fw; self.fb_h = fh;
+        self.irq_pending = irq; self.deassert = de;
+        true
+    }
+}
+
 impl MmioVirtio for VirtioGpuMmio {
     fn device_id(&self) -> u32 { 16 }
     fn read(&self, off: u64, data: &mut [u8]) { VirtioGpuMmio::read(self, off, data) }
@@ -657,6 +690,8 @@ impl MmioVirtio for VirtioGpuMmio {
         let d = std::mem::take(&mut self.core.deassert);
         (self.core.irq_pending, d)
     }
+    fn snapshot_state(&self) -> Option<Vec<u8>> { Some(self.core.snapshot_bytes()) }
+    fn restore_state(&mut self, b: &[u8]) -> bool { self.core.restore_bytes(b) }
 }
 
 #[cfg(test)]
