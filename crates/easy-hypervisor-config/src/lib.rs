@@ -18,7 +18,6 @@
 //!   * `[acpi] layout` (`default` | `qemu-q35` | `hurd` | `sculpt`) <- SEABIOS_FSEG_RSDP / ACPI_V1_RSDP /
 //!                                                                   MADT_XAPIC / BIOS_RSDP_LOADER /
 //!                                                                   ACPI_RESERVED_PAGE / MADT_QEMU
-//!   * `timer_tick_us`                                              <- EASY_HYPERVISOR_TIMER_TICK
 //!   * `cpu` (`skylake-client-v4` | `x86-64-v3` | `epyc-rome-v3` | `host`)
 //!   * `[input] xhci` / `applesmc`                                  <- EASY_HYPERVISOR_XHCI / APPLESMC
 //!   * `[debug] gdb`                                                <- EASY_HYPERVISOR_GDB
@@ -1184,11 +1183,6 @@ pub struct MachineConfig {
     pub serial_log: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_in: Option<String>,
-    /// Deprecated: accepted for backwards compatibility with existing manifests, ignored.
-    /// The VMM no longer runs a periodic host vCPU kick (qemu does not either); timers are
-    /// delivered by KVM/PIT/LAPIC/RTC device models.
-    #[serde(default)]
-    pub timer_tick_us: u64,
 }
 
 fn default_true() -> bool {

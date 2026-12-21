@@ -398,7 +398,6 @@ mod tests {
             work_dir: "/work".into(),
             serial_log: None,
             serial_in: None,
-            timer_tick_us: 0,
         }
     }
 

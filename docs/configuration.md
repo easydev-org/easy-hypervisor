@@ -62,7 +62,6 @@ vnc = "127.0.0.1:5900"
 machine = "q35"
 firmware = "bios"
 memory_mib = 2048
-timer_tick_us = 1000
 disk = "/disks/hurd.img"
 work_dir = "/tmp/ehyp/hurd"
 
@@ -92,7 +91,6 @@ smp = false                      # inferred true when vcpus > 1
 balloon = false                  # virtio-balloon (microvm, virtio-mmio)
 tpm = false                      # TPM 2.0 TIS MMIO backed by <work_dir>/swtpm.sock
 hotplug = false                  # reserve virtio-mmio hotplug slot (microvm)
-timer_tick_us = 0                # host timer kick period (0 = off; split defaults to 1000)
 work_dir = "/tmp/ehyp/foo"
 serial_log = "/tmp/ehyp/foo/serial.log"   # default <work_dir>/serial.log
 serial_in = ""                   # optional COM1 input fifo/file
@@ -344,7 +342,6 @@ machine = "q35"
 firmware = "bios"
 memory_mib = 2048
 vcpus = 1
-timer_tick_us = 1000
 disk = "/disks/fileos/debian-hurd-amd64-20260314.img"
 work_dir = "/tmp/osboot/final/w-hurd"
 serial_log = "/tmp/osboot/final/ser-hurd.log"
@@ -380,4 +377,4 @@ height = 1080
 The remaining six (9front, Haiku, Kolibri, Toaru, Sculpt, AROS, ReactOS) follow the same shape:
 `firmware = "bios"`, `[storage] controller = "ahci"`, `[display] device = "stdvga"`, with
 `machine = "i440fx"` for Haiku, `[acpi] layout = "sculpt"` for Sculpt, `cdroms = [...]` for
-Kolibri/AROS/ReactOS, and `timer_tick_us = 1000` where the guest needs the periodic timer kick.
+Kolibri/AROS/ReactOS.

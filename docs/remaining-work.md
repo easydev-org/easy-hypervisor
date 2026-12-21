@@ -37,7 +37,7 @@
 |---|---|---|---|
 | R1 | **全量 smoke 回归（23/23）** | 自 SMP（`38fbcc9`）以来只跑了单测和针对性 pod 实测，**未触发全量 smoke**。涉及改动面大：ACPI 绝对指针 blob、快照 v3、`allocate_guest_memory_with_map`（memfd/hugetlbfs 路径）、直接 irqfd 路由表、virtio-blk/fs/net 配置校验。 | 触发 `smoke.yml`（`POST /repos/easydev-org/easy-hypervisor-vm/actions/workflows/smoke.yml/dispatches`，body `{"ref":"main"}`），确认 23/23 全过；至少单独确认 `linux`、`microvm-linux`、`solaris`、`illumos`、`freebsd`、`openbsd`、`netbsd`、`dragonfly`、`reactos`、`hurd`、`bliss`。 |
 | R2 | **Bliss / Hurd / ReactOS 专项回归** | 约定必须完成回归的三个 OS；快照/中断/设备校验改动都可能影响。 | 三个 manifest 各自 smoke 通过；Bliss 桌面/Android 启动、Hurd runlevel、ReactOS 到桌面无新 watchdog/超时。 |
-| R3 | **清理 `timer_tick_us` 与 1ms 兜底踢** | **已完成**（`9076655`）：删除 kernel-irqchip 下的用户态 PIT 注入、1ms GSI0 线程、VMM 写 BDA 0x46C、`timer_tick_us` 周期踢；RTC IRQ8 独立为宿主 RTC 定时线程。配置字段保留为兼容忽略。ReactOS/Hurd/Bliss/Linux/microvm 实测通过。 | 已完成 |
+| R3 | **清理 `timer_tick_us` 与 1ms 兜底踢** | **已完成**（`9076655`）：删除 kernel-irqchip 下的用户态 PIT 注入、1ms GSI0 线程、VMM 写 BDA 0x46C、`timer_tick_us` 周期踢；RTC IRQ8 独立为宿主 RTC 定时线程。字段已从配置模型彻底删除（旧 manifest 必须移除该键，否则解析失败）。ReactOS/Hurd/Bliss/Linux/microvm 实测通过。 | 已完成 |
 
 ---
 
@@ -204,7 +204,7 @@
 
 ## 建议执行顺序（汇总）
 
-1. **P0**：全量 smoke 23/23 + Bliss/Hurd/ReactOS 专项回归（先确认基线）；核实/清理 `timer_tick_us`。
+1. **P0**：全量 smoke 23/23 + Bliss/Hurd/ReactOS 专项回归（先确认基线）；清理 `timer_tick_us`（已删除字段）。
 2. **P1-1**：slirp 补齐（UDP/DNS/ICMP + 任意端口转发）。
 3. **P1-2**：xHCI CA/Stop；给出 EHCI/usb-storage 评估结论。
 4. **P1-3**：设备 I/O 异步化 + 去掉兜底踢（按 blk → net → gpu 拆步）。
