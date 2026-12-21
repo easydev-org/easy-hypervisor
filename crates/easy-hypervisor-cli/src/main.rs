@@ -182,6 +182,16 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
         // MicroVm::create); nothing to reject here today.
         let _ = &config.machine;
     }
+    // Opt-in worker sandbox (`[sandbox] strict = true`) for in-process `serve`: apply before the VM
+    // worker thread is spawned so every VM thread inherits the Landlock/seccomp boundary. (In
+    // `--fork`/`--multi` mode the child `run`/`supervise` process applies it itself.)
+    if let Some(c) = &config {
+        if c.sandbox.strict && !fork && !multi {
+            if let Err(e) = crate::sandbox::apply(c) {
+                anyhow::bail!("{e}");
+            }
+        }
+    }
     if !easy_hypervisor_vmm::kvm_available() {
         anyhow::bail!("KVM is not available (/dev/kvm missing)");
     }
