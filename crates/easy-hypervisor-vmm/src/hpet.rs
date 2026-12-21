@@ -289,3 +289,47 @@ impl Hpet {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write64(h: &mut Hpet, off: u64, v: u64) {
+        h.write(off, &v.to_le_bytes());
+    }
+    fn read64(h: &Hpet, off: u64) -> u64 {
+        let mut b = [0u8; 8];
+        h.read(off, &mut b);
+        u64::from_le_bytes(b)
+    }
+
+    #[test]
+    fn guest_written_main_counter_reads_back() {
+        let mut h = Hpet::new();
+        write64(&mut h, REG_GEN_CONF, 1); // enable
+        write64(&mut h, REG_MAIN_COUNTER, 0x1000);
+        let c = read64(&h, REG_MAIN_COUNTER);
+        assert!(c >= 0x1000 && c < 0x1000 + 1000, "counter starts at guest base, got {c:#x}");
+    }
+
+    #[test]
+    fn comparator_match_latches_status_and_fsb() {
+        let mut h = Hpet::new();
+        write64(&mut h, REG_GEN_CONF, 1);
+        write64(&mut h, REG_MAIN_COUNTER, 0);
+        // Timer 0: int enable (bit2) | FSB enable (bit14); comparator at 0; FSB addr/data.
+        write64(&mut h, 0x100, (1 << 2) | (1 << 14));
+        write64(&mut h, 0x108, 0);
+        write64(&mut h, 0x110, 0xFEE0_0000);
+        write64(&mut h, 0x118, 0x40);
+        h.advance();
+        assert_ne!(h.pending_status() & 1, 0, "timer 0 status latched");
+        let fsb = h.take_pending_fsb();
+        assert_eq!(fsb.len(), 1);
+        assert_eq!(fsb[0].0, 0xFEE0_0000);
+        assert_eq!(fsb[0].1, 0x40);
+        // W1C clears status.
+        write64(&mut h, REG_GEN_INT_STS, 1);
+        assert_eq!(h.pending_status() & 1, 0);
+    }
+}

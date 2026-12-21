@@ -525,11 +525,21 @@ mod tests {
         c.write(0x70, 0, &[0x15]);
         c.read(0x70, 1, &mut buf);
         assert_eq!(buf[0], 640u32 as u8);
-        // Writing data via 0x71 to a time register is ignored (synthesized on read).
+        // Guest-set time: write a valid BCD time block (SET mode), clear SET, read it back.
+        c.write(0x70, 0, &[0x0B]);
+        c.write(0x70, 1, &[0x82]); // SET | 24h | BCD
+        for (reg, val) in [(0x00u8, 0x30u8), (0x02, 0x15), (0x04, 0x12), (0x07, 0x15), (0x08, 0x06), (0x09, 0x24), (0x32, 0x20)] {
+            c.write(0x70, 0, &[reg]);
+            c.write(0x70, 1, &[val]);
+        }
+        c.write(0x70, 0, &[0x0B]);
+        c.write(0x70, 1, &[0x02]); // clear SET (24h, BCD)
         c.write(0x70, 0, &[0x00]);
-        c.write(0x70, 1, &[0x99]);
         c.read(0x70, 1, &mut buf);
-        assert_ne!(buf[0], 0x99, "time regs are synthesized, not stored");
+        assert_eq!(buf[0], 0x30, "guest-programmed seconds read back");
+        c.write(0x70, 0, &[0x02]);
+        c.read(0x70, 1, &mut buf);
+        assert_eq!(buf[0], 0x15, "guest-programmed minutes read back");
     }
 
     #[test]
