@@ -72,6 +72,8 @@ pub const PROTOCOL_F_CONFIG: u64 = 1 << 9;
 pub const PROTOCOL_F_RESET_DEVICE: u64 = 1 << 13;
 pub const PROTOCOL_F_STATUS: u64 = 1 << 16;
 pub const PROTOCOL_F_DEVICE_STATE: u64 = 1 << 19;
+/// Back-end accepts guest-physical addresses in SET_MEM_TABLE / SET_VRING_ADDR (no HVA needed).
+pub const PROTOCOL_F_GPA_ADDRESSES: u64 = 1 << 21;
 
 /// One vhost-user message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -604,6 +606,12 @@ impl VhostUserClient {
 
     pub fn set_status(&self, status: u8) -> std::io::Result<()> {
         send_msg(self.stream.as_ref(), &VhostUserMsg::new(SET_STATUS, vec![status]))
+    }
+
+    /// True when the back-end negotiated `PROTOCOL_F_GPA_ADDRESSES` (addresses in SET_MEM_TABLE /
+    /// SET_VRING_ADDR are guest-physical, not host virtual).
+    pub fn gpa_addresses(&self) -> bool {
+        self.protocol_features & PROTOCOL_F_GPA_ADDRESSES != 0
     }
 
     /// True when the back-end negotiated `VHOST_USER_PROTOCOL_F_REPLY_ACK`.

@@ -204,7 +204,13 @@ impl VhostUserFront {
             );
             return false;
         }
-        let regions = map.vhost_mem_regions();
+        let mut regions = map.vhost_mem_regions();
+        if c.gpa_addresses() {
+            // GPA_ADDRESSES: the back-end expects guest-physical addresses in userspace_addr.
+            for r in regions.iter_mut() {
+                r.userspace_addr = r.guest_phys_addr;
+            }
+        }
         if let Err(e) = c.set_mem_table(&regions) {
             tracing::warn!(err = %e, "vhost-user: SET_MEM_TABLE failed");
             // Close the dup'd fds on failure (send_msg closes them on success).
@@ -257,13 +263,19 @@ impl VhostUserFront {
             return false;
         };
         let qn = num.max(2) as u64;
-        let (Some(desc_hva), Some(avail_hva), Some(used_hva)) = (
-            map.gpa_to_hva(desc, qn * 16),
-            map.gpa_to_hva(avail, 4 + 2 * qn),
-            map.gpa_to_hva(used, 4 + 8 * qn),
-        ) else {
-            tracing::warn!(q, desc, avail, used, num, "vhost-user: ring outside guest RAM");
-            return false;
+        let gpa_mode = c.gpa_addresses();
+        let (desc_hva, avail_hva, used_hva) = if gpa_mode {
+            (desc, avail, used)
+        } else {
+            let (Some(d), Some(a), Some(u)) = (
+                map.gpa_to_hva(desc, qn * 16),
+                map.gpa_to_hva(avail, 4 + 2 * qn),
+                map.gpa_to_hva(used, 4 + 8 * qn),
+            ) else {
+                tracing::warn!(q, desc, avail, used, num, "vhost-user: ring outside guest RAM");
+                return false;
+            };
+            (d, a, u)
         };
         let err_fd = self.errs.get(q).and_then(|e| e.as_ref()).map(|e| e.fd);
         let mut r = c
@@ -2562,6 +2574,70 @@ mod tests {
         assert_eq!(d2.device_id(), 25);
         drop(d);
         let _ = h.join();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+
+    /// PROTOCOL_F_GPA_ADDRESSES: SET_MEM_TABLE userspace_addr and SET_VRING_ADDR carry GPAs (no HVA).
+    #[test]
+    fn gpa_addresses_mode_passes_guest_physical_addresses() {
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-gpa-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut mem_userspace = 0u64;
+            let mut addr = Vec::new();
+            loop {
+                let m = match vhost_user::recv_msg(&s) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                match m.request {
+                    vhost_user::GET_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_FEATURES, 0x1_0000_0001));
+                    }
+                    vhost_user::GET_PROTOCOL_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_PROTOCOL_FEATURES, vhost_user::PROTOCOL_F_GPA_ADDRESSES));
+                    }
+                    vhost_user::GET_QUEUE_NUM => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_QUEUE_NUM, 2));
+                    }
+                    vhost_user::SET_MEM_TABLE => {
+                        // regions[0]: gpa(8) size(8) userspace(8) offset(8)
+                        mem_userspace = u64::from_le_bytes(m.payload[24..32].try_into().unwrap());
+                    }
+                    vhost_user::SET_VRING_ADDR => addr = m.payload.clone(),
+                    _ => {}
+                }
+                for fd in m.fds {
+                    // SAFETY: received fd owned by us.
+                    unsafe { libc::close(fd) };
+                }
+            }
+            (mem_userspace, addr)
+        });
+        let m: GuestMemoryMmap = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        d.queues[0].set_num(8);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        d.queues[0].set_ready(true);
+        d.queue_ready(0);
+        assert!(d.front.programmed[0]);
+        drop(d);
+        let (mem_userspace, addr) = h.join().unwrap();
+        assert_eq!(mem_userspace, 0, "GPA mode: userspace_addr = guest_phys_addr (0)");
+        let g = |o: usize| u64::from_le_bytes(addr[o..o + 8].try_into().unwrap());
+        assert_eq!(g(8), 0x1000, "desc = GPA in GPA mode");
+        assert_eq!(g(16), 0x3000, "used = GPA in GPA mode");
+        assert_eq!(g(24), 0x2000, "avail = GPA in GPA mode");
         let _ = std::fs::remove_file(&sock);
     }
 
