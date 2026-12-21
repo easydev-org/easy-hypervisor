@@ -4,10 +4,10 @@
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。
 >
-> **最新基线（2026-12-21）**：全量 smoke `50764403142` 23/23 成功（artifact `17420499618` 来自
-> `ae6cdd2`，含 vhost-user-gpu 前端、fs DAX 前端、`[virtio.fs] share` 可选修复）；`ci` 对 `ae6cdd2`
-> 通过。单元测试 359 lib + 10 fuzz 全过。`kvm-boot` 新增 microvm 热重启回归（`ci-hot-restart.sh`，
-> `a3bbb49` 通过：HOT RESTART PASS tick 3->4、strict sandbox PASS、soak PASS）。
+> **最新基线（2026-12-21）**：全量 smoke `50776123938` 23/23 成功（artifact `17427230729` 来自
+> `a6f7707`，含 warning 清理 140、快照 KVM clock/TSC_DEADLINE MSR、kvm-boot 热重启回归）；`ci` 对
+> `a6f7707` 通过。单元测试 359 lib + 10 fuzz 全过。`kvm-boot` 通过（strict sandbox PASS、HOT
+> RESTART PASS tick 3->4、soak PASS）。
 > 另：带 `[sandbox] strict = true`（serve 进程内路径真实启用 Landlock+seccomp）的全量 smoke
 > `50754648099` 也 **23/23 成功**（artifact 来自 `dfa65f4`）；`kvm-boot` 常规步骤已加入
 > microvm `[sandbox] strict` 启动测试（`ab3c551` 通过：普通与 strict 各 SMOKE PASS）。
