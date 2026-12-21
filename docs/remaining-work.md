@@ -77,30 +77,28 @@
 
 ### P1-3 第 5 项：设备 I/O 异步化 + 去掉 1ms 兜底踢
 
-- **现状**：已有 `vp.rs::run_vp_async*`、`defer.rs::IoResult::Defer/PollToken`、virtio-blk
-  io_uring worker（eventfd 唤醒）、tokio reactor；但 BSP/AP 主循环仍走同步 `run_vp_with` 分发，
-  只有 blk worker 用“线程 + eventfd”绕行；`machine_run.rs` 注释仍保留 1ms 兜底语义（实际代码
-  已是 `tokio::select!`），`timer_tick_us` 周期线程仍存在（见 R3）。
-- **要做什么**（与 `docs/openvmm-architecture-priority.md` P1、`docs/async-rewrite.md` 对齐）：
-  1. BSP 主循环切到 `run_vp_async`（先单设备启用，其余继续同步 `Ok`，行为不变）。
-  2. `virtio_blk`：io_uring 完成走 `PollToken::complete_read/complete_write` + `PollTokenWaiter`，
-     VP 循环真正 `await`；移除兜底轮询。
-  3. `virtio-net`：TAP RX / forwarder 的 host→guest 数据到达改为设备完成 future（替代
-     `notify_wake()` + `pump_forwarder` 轮询）。
-  4. `virtio-gpu`：帧拷贝走 defer 路径。
-  5. 每步后跑关键 OS smoke 防回归。
-- **工作量**：中–大（2–4 天，按设备拆步提交）。
-- **验收**：HLT 空闲 guest 的 CPU 占用下降；virtio-blk 队列深度 >1 时无“submit 后等下一轮”延迟；
-  无 1ms 兜底踢；现有 23/23 smoke 不变。
+- **状态（部分完成）**：
+  - 已确认 BSP/AP 主循环都已是 `vp::run_vp_async_borrowed`（`machine_run.rs:1415`、
+    `machine_ap.rs:247`），reactor 是完全 event-driven 的 `tokio::select!`（无 1ms 兜底轮询），
+    相关过时注释已清理（`05ece26`）。
+  - 设备侧完成通知均为事件驱动：virtio-blk io_uring worker（eventfd + `submit_and_wait`）、
+    net_forward/slirp 读线程 `notify_wake`、vhost-user call eventfd（reactor / 直接 irqfd）。
+  - 剩余（未做，属大改）：把 `PollToken`/`defer.rs` 接入 `VirtioDevice::notify` 路径，让 VP 循环
+    `await` 单个慢设备完成（目前是 `notify_wake` + 下一轮 `drive_irq_lines` 回收），以及把
+    pause/snapshot 的 5ms sleep 循环换成 `vp_yield` 驱动。这不影响功能正确性，属性能/结构优化；
+    风险：BSP/AP 分发闭包签名、virtio-blk/net/gpu 多设备状态机都要改，需要逐步提交并每步跑
+    smoke。
+- **验收（剩余部分）**：慢设备完成路径为 future await；pause/snapshot 无 sleep-spin；23/23
+  smoke 不变。
 
 ### P1-4 第 6 项：virtio 设备补缺（建议拆成 4 个子项）
 
 | 子项 | 现状 | 要做什么 | 工作量 |
 |---|---|---|---|
-| **6a virtio-blk 多队列** | `virtio_blk.rs` 单队列，`CFG_NUM_QUEUES` 恒 0，未提供 `VIRTIO_BLK_F_MQ`；`VirtioPciBlk` 单 queue | 提供 `VIRTIO_BLK_F_MQ`、`num_queues` 配置（`[storage] queues`）、每队列独立 ring/cursor、io_uring worker 支持多队列（或每队列一个 worker）；补 config/feature 单测与 Linux `blk-mq` 实测 | 中（2–3 天） |
+| **6a virtio-blk 多队列** | **vhost-user 路径已支持** `VhostUserBlk::with_memory_queues` + `[storage] queues`（`95a6b78`）；in-process `VirtioBlkMmio`/`VirtioPciBlk` 仍是单队列 | 给 in-process virtio-blk 加 `VIRTIO_BLK_F_MQ` + 多队列 ring + worker（可每队列一个 worker 或 worker 内多 ring） | 中（2–3 天，剩余 in-process 部分） |
 | **6b packed ring / EVENT_IDX** | `virtio_ring.rs` 仅 split ring；未提供 `VIRTIO_F_RING_PACKED` / `VIRTIO_F_EVENT_IDX` | 评估需求：Linux 默认可用 split；packed ring 需重写 ring walker，EVENT_IDX 影响中断抑制；建议先做 EVENT_IDX（较小），packed 按需 | 小（EVENT_IDX）– 大（packed） |
-| **6c virtio-gpu 3D / 多 scanout** | 仅 2D，`MAX_SCANOUTS=1`，feature 仅 `EDID`，无 `VIRGL`/blob/UUID | 多 scanout（`MAX_SCANOUTS>1` + `GET_DISPLAY_INFO`/`SET_SCANOUT`/`RESOURCE_FLUSH` 多路 + VNC/截图选择）；3D 需先评估 virglrenderer 集成或改为 vhost-user-gpu（见 P2-2） | 中（多 scanout）/ 大（3D） |
-| **6d virtio-fs 多队列/xattr / balloon stats** | fs 支持 1–4 队列、无 xattr（`FUSE_SETXATTR/GETXATTR/LISTXATTR`）；balloon 只有 base feature，无 `STATS`/`FREE_PAGE_HINT`/`REPORTING` | fs 增加 xattr 处理与多队列（已有多队列配置，确认/补测试）；balloon 增加 `VIRTIO_BALLOON_F_STATS_VQ`（stats 队列 + config `actual` 更新），可选 `FREE_PAGE_HINT` | 小–中（各 1–2 天） |
+| **6c virtio-gpu 3D / 多 scanout** | **多 scanout 已做**（`MAX_SCANOUTS=4` + `GET_DISPLAY_INFO` 各 rect，`f03561f`）；仍仅 2D，feature 仅 `EDID`，无 `VIRGL`/blob/UUID | 3D 需先评估 virglrenderer 集成或改为 vhost-user-gpu（见 P2-2）；blob/UUID 按需 | 大（3D） |
+| **6d virtio-fs 多队列/xattr / balloon stats** | **已完成**（`49a85d5`）：fs `FUSE_SETXATTR/GETXATTR/LISTXATTR/REMOVEXATTR`；balloon 第 3 队列 stats + `STATS_VQ` feature；可选 `FREE_PAGE_HINT` 未做 | 可选：`FREE_PAGE_HINT`/`REPORTING` | 小（可选） |
 
 ---
 
@@ -108,20 +106,19 @@
 
 ### P2-1 通用 `vhost-user-device` 前端（建议优先，一次覆盖多设备）
 
-- **现状**：`VhostUserFront` 已基本通用（握手、SET_MEM_TABLE、队列编程、kick/call、配置读写、
-  重连、快照 quiesce、直接 irqfd、IOTLB 转发）。每个新设备只需薄壳。
-- **做什么**：新增 `VhostUserGeneric`（配置 `device_id`、`num_queues`、`config_size`/初始 config、
-  `socket`、`features` 过滤），配合 `[vhost_user.dev]` 或 `[virtio.<name>]` 配置，支持
-  `vhost-user-snd`（id 25）、`i2c`（id 34）、`gpio`（id 38）、`spi`（id 45）、`crypto`（id 20）等
-  无专用前端的设备；q35/microvm 接线、配置校验、单测（handshake/GET_CONFIG/快照）。
-- **工作量**：小–中（约 150–250 行 + 测试）。
+- **状态：已完成（`e2afc7f`）**：`VhostUserGeneric`（任意 `device_id` / `num_queues` /
+  `config_size` / `config_hex` / `features`），配置 `[virtio.vhost-user]`，q35/microvm 均已接线，
+  校验（device_id 1..=63、queues 1..=32、config_size ≤4096、memfd/hugetlbfs、socket、hex），
+  单测（config 获取、快照）与 fuzz（`fuzz_vhost_user_protocol_and_generic_front_end`）。
+  可用于 `vhost-user-snd`（25）、`i2c`（34）、`gpio`（38）、`spi`（45）、`crypto`（20）等。
+- **剩余**：真实后端（如 `vhost-device-snd`）端到端 smoke 视环境补充。
 
 ### P2-2 现有 vhost-user 设备能力补齐
 
 | 事项 | 现状 | 做什么 | 工作量 |
 |---|---|---|---|
-| **vhost-user-net MQ** | `VhostUserNet` 固定 2 队列、`max_virtqueue_pairs=1`；q35 的 `[network] queue_pairs` 只对 in-process 生效 | 按 `queue_pairs` 建 `2*pairs+1` 队列，协商 `PROTOCOL_F_MQ`，config 填 `max_virtqueue_pairs`，与后端 `GET_QUEUE_NUM` 校验；测试 2 对队列 | 小（1 天） |
-| **vhost-user-blk MQ** | 单队列（`VhostUserBlk::queues` 只有 1 个） | `VIRTIO_BLK_F_MQ` + 多队列 + `GET_QUEUE_NUM` 校验 | 小–中（1–2 天） |
+| **vhost-user-net MQ** | **已完成**（`95a6b78`）：`with_memory_pairs` 建 `2*pairs+1` 队列，`VIRTIO_NET_F_MQ`，config `max_virtqueue_pairs=pairs`；q35/microvm 均按 `[network] queue_pairs` 接线 | — | 已完成 |
+| **vhost-user-blk MQ** | **已完成**（`95a6b78`）：`with_memory_queues`，`VIRTIO_BLK_F_MQ`，config `num_queues`，`[storage] queues` 配置；q35/microvm 接线 | — | 已完成 |
 | **vhost-user-fs DAX** | 无 DAX 共享内存 region | 增加 DAX window（共享内存 fd + `VIRTIO_FS_F_DAX`/`SHM` 配置，virtiofsd 需要）；先评估后端/guest 支持 | 中（2–3 天） |
 | **vhost-user-gpu** | 无 | 前端只做 config/EDID/scanout 查询，数据面交 `vhost-user-gpu`（virglrenderer）；把 scanout 接回 VNC/截图；依赖宿主 virglrenderer 可用性 | 中–大（3–5 天） |
 | **vhost-user-scsi** | 无 | 复用 `VhostUserFront` + `virtio_scsi_config` + event 队列；适配 SPDK/iSCSI 后端 | 中（2–3 天） |
@@ -134,7 +131,7 @@
 | **`PROTOCOL_F_GPA_ADDRESSES`** | `SET_MEM_TABLE`/`SET_VRING_ADDR` 传 HVA | 协商后按 GPA 传递（需后端支持；与 HVA 模式互斥），测试后端验证 | 小–中（1 天） |
 | **live migration 脏页日志** | 无 `SET_LOG_BASE`/`SET_LOG_FD` | 若要支持跨进程迁移，需增加脏页日志内存与消息；当前设计非目标，按需评估 | 大（按需） |
 | **真实后端 e2e** | pod 无 `vhost-device-net/blk/fs`、`virtiofsd`；仅有 Python 桩验证 net 控制面 | 在有后端的 CI/机器上补 blk/fs guest 挂载 smoke；或把桩升级为能转发以太网帧的最小用户态后端验证 net 数据面 | 中（环境依赖） |
-| **fuzz 覆盖** | `tests/device_fuzz.rs` 未覆盖 vhost-user 新前端、IOTLB 消息 | 增加畸形消息/fd/截断 payload 的 fuzz，防 panic/泄漏 | 小（0.5–1 天） |
+| **fuzz 覆盖** | **已完成**（随机字节/截断/超大 payload 的 `recv_msg` + `VirtioPci<VhostUserGeneric>` 随机 MMIO；`tests/device_fuzz.rs`） | 可选：vhost-user-blk/fs 前端的 MMIO fuzz | 已完成（可选扩展） |
 
 ### P2-4 kernel vhost 可选路径
 
