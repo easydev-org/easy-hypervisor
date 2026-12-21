@@ -311,6 +311,29 @@ impl VmContext {
         self.pause_cv.notify_all();
     }
 
+    /// Notify waiters that an AP parked/unparked (used by snapshot::wait_aps_parked).
+    pub fn wake_aps(&self) {
+        let _g = self.pause_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.pause_cv.notify_all();
+    }
+
+    /// Wait until `pred` is true or `timeout` elapses, woken by pause_cv (AP park/unpark, resume).
+    pub fn wait_until(&self, timeout: std::time::Duration, pred: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = self.pause_lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if pred() {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return pred();
+            }
+            let (ng, _) = self.pause_cv.wait_timeout(g, deadline - now).unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
+    }
+
     /// Wait while paused, with a timeout (so shutdown/stop flags are still observed). Returns true
     /// when the pause was cleared (or timeout elapsed and caller should re-check).
     pub fn wait_paused(&self, timeout: std::time::Duration) {

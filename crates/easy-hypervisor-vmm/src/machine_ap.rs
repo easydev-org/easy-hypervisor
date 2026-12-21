@@ -99,7 +99,9 @@ impl MicroVm {
                         } else { None }
                     });
                     while !ctl_ap.bsp_entered_guest.load(std::sync::atomic::Ordering::SeqCst) {
-                        std::thread::sleep(std::time::Duration::from_micros(100));
+                        ctl_ap.wait_until(std::time::Duration::from_millis(50), || {
+                            ctl_ap.bsp_entered_guest.load(std::sync::atomic::Ordering::SeqCst)
+                        });
                     }
                     // Patch the x2APIC topology leaf so THIS AP reports its own apic id (ap) and the total
                     // cpu count. Otherwise every AP claims apic id 0 (colliding with the BSP) and IPIs
@@ -252,16 +254,19 @@ impl MicroVm {
                             // that we are parked so the BSP can wait for a consistent stop-the-world.
                             if ctl_pause.paused.load(std::sync::atomic::Ordering::SeqCst) {
                                 ctl_pause.ap_parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                ctl_pause.wake_aps();
                                 while ctl_pause.paused.load(std::sync::atomic::Ordering::SeqCst) {
                                     if ctl_pause.shutdown.load(std::sync::atomic::Ordering::SeqCst)
                                         || ctl_pause.vm_stop.load(std::sync::atomic::Ordering::SeqCst)
                                     {
                                         ctl_pause.ap_parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                ctl_pause.wake_aps();
                                         return crate::vp::Dispatch::Stop;
                                     }
                                     ctl_pause.wait_paused(std::time::Duration::from_millis(2));
                                 }
                                 ctl_pause.ap_parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                                ctl_pause.wake_aps();
                             }
                             if ctl_pause.shutdown.load(std::sync::atomic::Ordering::SeqCst)
                                 || ctl_pause.vm_stop.load(std::sync::atomic::Ordering::SeqCst)

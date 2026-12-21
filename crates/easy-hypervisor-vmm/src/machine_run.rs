@@ -99,7 +99,7 @@ impl MicroVm {
                 crate::snapshot::request_load(&rp, (host, len));
                 tracing::info!(snapshot = %rp, "startup restore requested; VM paused until loaded");
                 std::thread::spawn(|| {
-                    let mut waited = 0;
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
                     loop {
                         if let Some(r) = crate::snapshot::take_result() {
                             match r {
@@ -109,13 +109,13 @@ impl MicroVm {
                             crate::resume_vm();
                             return;
                         }
-                        if waited >= 15000 {
+                        if std::time::Instant::now() >= deadline {
                             tracing::error!("startup restore timed out; resuming");
                             crate::resume_vm();
                             return;
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        waited += 10;
+                        // snapshot::service() calls wake_paused() when a result is published.
+                        crate::control::active().wait_paused(std::time::Duration::from_millis(20));
                     }
                 });
             }

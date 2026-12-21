@@ -753,7 +753,7 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             };
             easy_hypervisor_vmm::pause_vm();
             easy_hypervisor_vmm::snapshot::request_load(path, (host, len));
-            let mut waited = 0;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 if let Some(r) = easy_hypervisor_vmm::snapshot::take_result() {
                     easy_hypervisor_vmm::resume_vm();
@@ -762,12 +762,12 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                         Err(e) => err(&format!("restore: {e}")),
                     };
                 }
-                if waited >= 10000 {
+                if std::time::Instant::now() >= deadline {
                     easy_hypervisor_vmm::resume_vm();
                     return err("restore timed out");
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                waited += 10;
+                easy_hypervisor_vmm::control::active()
+                    .wait_paused(std::time::Duration::from_millis(20));
             }
         }
         "snapshot" => {
@@ -782,7 +782,7 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             // (which owns the vcpu). Poll for the result, then resume.
             easy_hypervisor_vmm::pause_vm();
             easy_hypervisor_vmm::snapshot::request_save(path, (host, len));
-            let mut waited = 0;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 if let Some(r) = easy_hypervisor_vmm::snapshot::take_result() {
                     easy_hypervisor_vmm::resume_vm();
@@ -791,12 +791,12 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                         Err(e) => err(&format!("snapshot: {e}")),
                     };
                 }
-                if waited >= 10000 {
+                if std::time::Instant::now() >= deadline {
                     easy_hypervisor_vmm::resume_vm();
                     return err("snapshot timed out");
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                waited += 10;
+                easy_hypervisor_vmm::control::active()
+                    .wait_paused(std::time::Duration::from_millis(20));
             }
         }
         "vhost_user_status" => {

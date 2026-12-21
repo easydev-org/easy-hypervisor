@@ -127,14 +127,9 @@ pub fn take_result() -> Option<Result<(), String>> {
 pub fn wait_aps_parked(ctl: &crate::control::VmContext) -> bool {
     use std::sync::atomic::Ordering;
     let expected = ctl.ap_expected.load(Ordering::SeqCst);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    while std::time::Instant::now() < deadline {
-        if ctl.ap_parked.load(Ordering::SeqCst) >= expected {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    ctl.ap_parked.load(Ordering::SeqCst) >= expected
+    ctl.wait_until(std::time::Duration::from_millis(500), || {
+        ctl.ap_parked.load(Ordering::SeqCst) >= expected
+    })
 }
 
 /// Called by the run loop each iteration (outside KVM_RUN). If a snapshot op is pending, service it with
@@ -156,6 +151,9 @@ pub fn service(vcpu: &VcpuFd) {
     if let Some(s) = g.as_mut() {
         s.result = Some(res);
     }
+    drop(g);
+    // Wake the CLI's snapshot/restore waiter (condvar) that a result is ready.
+    crate::control::active().wake_paused();
 }
 
 /// One vCPU's full architectural state, as saved in the snapshot.
