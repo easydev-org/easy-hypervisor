@@ -42,15 +42,15 @@ cat > "$R/init" <<'INIT'
 #!/bin/sh
 mount -t proc none /proc 2>/dev/null || true
 mount -t sysfs none /sys 2>/dev/null || true
-# Boot counter kept in guest RAM: a cold boot starts at 1, a snapshot restore continues from the
-# pre-restart value (the value was captured in the snapshot RAM).
+# One "EHYP_HOT_OK" per boot. A hot restore resumes the loop below from the snapshot state, so the
+# marker must NOT appear a second time; instead the tick counter continues past its pre-restart value.
+echo "EHYP_HOT_OK" > /dev/console
 n=0
-[ -f /tmp/boots ] && n=$(cat /tmp/boots 2>/dev/null || echo 0)
-n=$((n + 1))
-echo "$n" > /tmp/boots
-echo "EHYP_HOT_OK boots=$n" > /dev/console
-# Stay alive so the supervisor can snapshot while the guest is idle.
-while true; do sleep 1; done
+while true; do
+  n=$((n + 1))
+  echo "EHYP_TICK $n" > /dev/console
+  sleep 1
+done
 INIT
 chmod +x "$R/init"
 ( cd "$R" && find . | cpio -o -H newc 2>/dev/null | gzip -9 > "$WORK/initrd.cpio.gz" )
@@ -103,43 +103,56 @@ sys.stdout.write(rest[:n].decode())
 PY
 }
 
-wait_boots() {
-  # Wait until serial contains "EHYP_HOT_OK boots=$1" (or any match if $1 empty).
-  local want="${1:-}" i
+wait_for() {
+  # Wait until the serial log matches the extended regex $1 (up to 20s).
+  local pat="$1" i
   for i in $(seq 1 100); do
     if [ -f "$WORK/serial.log" ]; then
       local txt
       txt="$(tr -d '\000' < "$WORK/serial.log" 2>/dev/null || true)"
-      if [ -n "$want" ]; then
-        echo "$txt" | grep -q "EHYP_HOT_OK boots=$want" && return 0
-      else
-        echo "$txt" | grep -q "EHYP_HOT_OK" && return 0
-      fi
+      echo "$txt" | grep -qE "$pat" && return 0
     fi
     sleep 0.2
   done
   return 1
 }
 
-if ! wait_boots 1; then
-  echo "HOT FAIL: guest never reached EHYP_HOT_OK boots=1" >&2
+if ! wait_for "EHYP_HOT_OK"; then
+  echo "HOT FAIL: guest never reached EHYP_HOT_OK" >&2
   tr -d '\000' < "$WORK/serial.log" 2>/dev/null | tail -20 >&2 || true
   tail -30 "$WORK/sup.out" >&2 || true
   exit 1
 fi
-echo "  guest up (boot 1)"
+# Let the tick counter advance a little before the snapshot.
+if ! wait_for "EHYP_TICK 3"; then
+  echo "HOT FAIL: guest tick loop never advanced" >&2
+  exit 1
+fi
+PRE_TICK="$(tr -d '\000' < "$WORK/serial.log" | grep -oE 'EHYP_TICK [0-9]+' | tail -1 | awk '{print $2}')"
+echo "  guest up (tick=$PRE_TICK)"
 
 # Ask for a hot restart; expect {"ok":true,...,"hot":true}.
 REPLY="$(ipc restart || true)"
 echo "  restart reply: ${REPLY:0:160}"
 echo "$REPLY" | grep -q '"hot":true' || { echo "HOT FAIL: restart was not hot: $REPLY" >&2; exit 1; }
 
-# After restore the guest continues from snapshot state: boots becomes 2 (the init script runs from
-# the restored RIP right where it was, or re-runs and reads the snapshot /tmp/boots = 1 -> 2).
-if ! wait_boots 2; then
-  echo "HOT FAIL: restored guest did not continue (boots=2 not seen)" >&2
+# Wait for the restored guest to print a tick strictly greater than the pre-restart one.
+ok=0
+for _ in $(seq 1 100); do
+  LAST_TICK="$(tr -d '\000' < "$WORK/serial.log" 2>/dev/null | grep -oE 'EHYP_TICK [0-9]+' | tail -1 | awk '{print $2}')"
+  if [ -n "${LAST_TICK:-}" ] && [ "$LAST_TICK" -gt "$PRE_TICK" ] 2>/dev/null; then ok=1; break; fi
+  sleep 0.2
+done
+if [ "$ok" != 1 ]; then
+  echo "HOT FAIL: restored guest did not continue ticking (pre=$PRE_TICK last=${LAST_TICK:-none})" >&2
   tr -d '\000' < "$WORK/serial.log" 2>/dev/null | tail -30 >&2 || true
   tail -40 "$WORK/sup.out" >&2 || true
+  exit 1
+fi
+# A cold boot would print EHYP_HOT_OK again; a hot restore must not.
+HOT_OK_COUNT="$(tr -d '\000' < "$WORK/serial.log" | grep -c 'EHYP_HOT_OK' || true)"
+if [ "$HOT_OK_COUNT" != "1" ]; then
+  echo "HOT FAIL: EHYP_HOT_OK appeared $HOT_OK_COUNT times (cold boot after restart?)" >&2
   exit 1
 fi
 if tr -d '\000' < "$WORK/serial.log" 2>/dev/null | grep -qiE "double fault|triple fault|exc_double_fault"; then
@@ -147,6 +160,6 @@ if tr -d '\000' < "$WORK/serial.log" 2>/dev/null | grep -qiE "double fault|tripl
   tr -d '\000' < "$WORK/serial.log" 2>/dev/null | tail -30 >&2 || true
   exit 1
 fi
-echo "  HOT RESTART PASS: guest restored and continued (boots=2), no faults"
+echo "  HOT RESTART PASS: guest restored and continued (tick $PRE_TICK -> $LAST_TICK), no faults"
 cleanup_ok=1
 exit 0
