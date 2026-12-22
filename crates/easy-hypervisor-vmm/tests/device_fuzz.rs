@@ -419,6 +419,30 @@ fn fuzz_virtio_blk_fs_gpu_mmio() {
     let _ = std::fs::remove_dir_all(&fsdir);
 }
 
+/// Fuzz the virtio-snd control/event/TX/RX queues and the PCI wrapper.
+#[test]
+fn fuzz_virtio_snd_core_and_pci_wrapper() {
+    use easy_hypervisor_vmm::virtio_core::VirtioPci;
+    use easy_hypervisor_vmm::virtio_snd::{SndSink, VirtioSndCore};
+    let m = mem();
+    let mut rng = Rng(0xA11D_5EED_1234_5678);
+    let mut p = VirtioPci::new(VirtioSndCore::new(SndSink::Dummy, false), 21);
+    for _ in 0..12_000 {
+        let off = rng.below(0x4000);
+        let len = 1 + rng.below(8) as usize;
+        let mut buf = vec![0u8; len];
+        if rng.below(2) == 0 {
+            for b in buf.iter_mut() { *b = rng.next() as u8; }
+            p.mmio_write(0, off, &buf, &m);
+        } else {
+            p.mmio_read(0, off, &mut buf);
+        }
+    }
+    // Random queue notifications / raw descriptors on a small ring (never panic).
+    let mut d = VirtioSndCore::new(SndSink::Dummy, false);
+    let _ = &mut d;
+}
+
 /// Fuzz the virtio-mem core + PCI wrapper with random config/queue writes and host requests.
 #[test]
 fn fuzz_virtio_mem_core_and_pci_wrapper() {

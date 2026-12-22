@@ -598,6 +598,13 @@ pub(crate) fn build_virtio_devices(
                     }
                     #[cfg(not(feature = "dev-virtio-mem"))]
                     "virtio-mem" => return Err(crate::device_support::missing("dev-virtio-mem", "virtio-mem")),
+                    #[cfg(feature = "dev-virtio-snd")]
+                    "virtio-snd" => Box::new(crate::virtio_core::VirtioMmio::new(
+                        crate::virtio_extra::build_snd_core(config)?,
+                        gsi,
+                    )),
+                    #[cfg(not(feature = "dev-virtio-snd"))]
+                    "virtio-snd" => return Err(crate::device_support::missing("dev-virtio-snd", "virtio-snd")),
                     #[cfg(feature = "dev-virtio-iommu")]
                     "virtio-iommu" => Box::new(crate::virtio_core::VirtioMmio::new(
                         crate::virtio_iommu::VirtioIommuCore::new(),

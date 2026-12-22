@@ -26,6 +26,7 @@ full = [
     "dev-virtio-iommu",
     "dev-virtio-pmem",
     "dev-virtio-mem",
+    "dev-virtio-snd",
     "dev-vga",
     "dev-ahci",
     "dev-nvme",
@@ -94,6 +95,7 @@ dev-virtio-fs = []
 dev-virtio-iommu = []
 dev-virtio-pmem = []
 dev-virtio-mem = []
+dev-virtio-snd = []
 dev-vga = []
 dev-ahci = []
 dev-nvme = []

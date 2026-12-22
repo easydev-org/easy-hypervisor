@@ -288,6 +288,7 @@ impl Q35Layout {
                     "virtio-iommu" => "virtio-iommu",
                     "virtio-pmem" => "virtio-pmem",
                     "virtio-mem" => "virtio-mem",
+                    "virtio-snd" => "virtio-snd",
                     "virtio-vhost-user" => "virtio-vhost-user",
                     _ => "virtio-extra",
                 };

@@ -908,6 +908,41 @@ impl Default for VirtioPmemConfig {
     }
 }
 
+/// `[virtio.snd]`: virtio-snd (device id 25), in-process sound device (playback stream + optional
+/// capture stream). `sink` is `"dummy"` (discard, count bytes) or `"file:<path>"` (append raw PCM).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioSndConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// Host output sink: "dummy" (default) or "file:<path>".
+    #[serde(default = "default_snd_sink")]
+    pub sink: String,
+    /// Also expose a capture stream (RX queue; returns silence).
+    #[serde(default)]
+    pub capture: bool,
+}
+
+fn default_snd_sink() -> String {
+    "dummy".to_string()
+}
+
+impl Default for VirtioSndConfig {
+    fn default() -> Self {
+        VirtioSndConfig {
+            enabled: false,
+            transport: VirtioTransport::Auto,
+            slot: None,
+            sink: default_snd_sink(),
+            capture: false,
+        }
+    }
+}
+
 /// `[virtio.mem]`: virtio-mem (device id 24), pluggable memory region.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1016,6 +1051,8 @@ pub struct VirtioConfig {
     pub pmem: VirtioPmemConfig,
     #[serde(default)]
     pub mem: VirtioMemConfig,
+    #[serde(default)]
+    pub snd: VirtioSndConfig,
     /// Generic vhost-user device (`[virtio.vhost-user]`), optional.
     #[serde(default, rename = "vhost-user", skip_serializing_if = "Option::is_none")]
     pub vhost_user: Option<VhostUserGenericConfig>,
@@ -1034,6 +1071,7 @@ impl VirtioConfig {
         if self.iommu.enabled { v.push("virtio-iommu"); }
         if self.pmem.enabled { v.push("virtio-pmem"); }
         if self.mem.enabled { v.push("virtio-mem"); }
+        if self.snd.enabled { v.push("virtio-snd"); }
         if self.vhost_user.is_some() { v.push("virtio-vhost-user"); }
         v
     }
@@ -1052,6 +1090,7 @@ impl VirtioConfig {
             "virtio-iommu" => self.iommu.slot,
             "virtio-pmem" => self.pmem.slot,
             "virtio-mem" => self.mem.slot,
+            "virtio-snd" => self.snd.slot,
             "virtio-vhost-user" => self.vhost_user.as_ref().and_then(|v| v.slot),
             _ => None,
         }
@@ -1068,6 +1107,7 @@ impl VirtioConfig {
             "virtio-iommu" => self.iommu.transport,
             "virtio-pmem" => self.pmem.transport,
             "virtio-mem" => self.mem.transport,
+            "virtio-snd" => self.snd.transport,
             "virtio-vhost-user" => self.vhost_user.as_ref().map(|v| v.transport).unwrap_or(VirtioTransport::Auto),
             _ => VirtioTransport::Auto,
         }
@@ -1272,7 +1312,7 @@ impl VirtioConfig {
             }
             let known = [
                 "virtio-blk", "virtio-net", "virtio-gpu", "virtio-rng", "virtio-serial",
-                "virtio-vsock", "virtio-9p", "virtio-scsi", "virtio-fs", "virtio-pmem", "virtio-mem",
+                "virtio-vsock", "virtio-9p", "virtio-scsi", "virtio-fs", "virtio-pmem", "virtio-mem", "virtio-snd",
             ];
             for d in &self.iommu.devices {
                 if !known.contains(&d.as_str()) {
@@ -1306,6 +1346,19 @@ impl VirtioConfig {
             }
             if self.pmem.path.is_empty() {
                 anyhow::bail!("[virtio.pmem] needs `path = \"/path/to/pmem.img\"`");
+            }
+        }
+        if self.snd.enabled {
+            let sink = self.snd.sink.trim();
+            if sink != "dummy" && !sink.starts_with("file:") {
+                anyhow::bail!(
+                    "[virtio.snd] sink {sink:?}: expected \"dummy\" or \"file:<path>\""
+                );
+            }
+            if let Some(path) = sink.strip_prefix("file:") {
+                if path.is_empty() {
+                    anyhow::bail!("[virtio.snd] sink \"file:\" needs a path");
+                }
             }
         }
         if self.mem.enabled {
@@ -1840,6 +1893,18 @@ mod tests {
         assert_eq!(c.virtio.vsock.cid, 4);
         assert!(c.virtio.ninep.enabled);
         assert_eq!(c.virtio.enabled_names(), vec!["virtio-rng", "virtio-vsock", "virtio-9p"]);
+        let snd = MachineConfig::from_toml(
+            "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.snd]\nenabled = true\nsink = \"file:/tmp/a.raw\"\n",
+        )
+        .unwrap();
+        assert_eq!(snd.virtio.enabled_names(), vec!["virtio-snd"]);
+        assert_eq!(snd.virtio.snd.sink, "file:/tmp/a.raw");
+        assert!(!snd.virtio.snd.capture);
+        let snd_def = MachineConfig::from_toml(
+            "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.snd]\nenabled = true\n",
+        )
+        .unwrap();
+        assert_eq!(snd_def.virtio.snd.sink, "dummy");
         // defaults: disabled, auto transport
         let d = MachineConfig::from_toml("machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"").unwrap();
         assert!(!d.virtio.any_enabled());
@@ -1852,6 +1917,8 @@ mod tests {
             "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.mem]\nenabled = true\nsize_mib = 10\nblock_size_mib = 4\n",
             "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.pmem]\nenabled = true\n",
             "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.rng]\nenabled = true\nslot = 40\n",
+            "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.snd]\nenabled = true\nsink = \"alsa\"\n",
+            "machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\n[virtio.snd]\nenabled = true\nsink = \"file:\"\n",
         ] {
             let e = MachineConfig::from_toml(bad);
             assert!(e.is_err(), "expected rejection for: {bad}");

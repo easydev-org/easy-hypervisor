@@ -102,6 +102,30 @@ pub(crate) fn build_9p_core(
         .map_err(|e| VmmError::Load(format!("[virtio.9p] share {}: {e}", c.share)))
 }
 
+/// Build the virtio-snd core from `[virtio.snd]` (shared by the PCI and MMIO transports).
+#[cfg(feature = "dev-virtio-snd")]
+pub(crate) fn build_snd_core(
+    config: &MachineConfig,
+) -> Result<crate::virtio_snd::VirtioSndCore, VmmError> {
+    let c = &config.virtio.snd;
+    let sink_spec = c.sink.trim();
+    let sink = if sink_spec == "dummy" {
+        crate::virtio_snd::SndSink::Dummy
+    } else if let Some(path) = sink_spec.strip_prefix("file:") {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| VmmError::Load(format!("[virtio.snd] sink file {path}: {e}")))?;
+        crate::virtio_snd::SndSink::File(f)
+    } else {
+        return Err(VmmError::Load(format!(
+            "[virtio.snd] sink {sink_spec:?}: expected \"dummy\" or \"file:<path>\""
+        )));
+    };
+    Ok(crate::virtio_snd::VirtioSndCore::new(sink, c.capture))
+}
+
 /// Build the virtio-fs core from `[virtio.fs]` (shared by the PCI and MMIO transports).
 #[cfg(feature = "dev-virtio-fs")]
 pub(crate) fn build_fs_core(
@@ -453,6 +477,13 @@ pub(crate) fn build_pci_extra_iommu(
         #[cfg(not(feature = "dev-virtio-fs"))]
         "virtio-fs" => Err(crate::device_support::missing("dev-virtio-fs", "virtio-fs")),
         "virtio-vhost-user" => build_vhost_user_generic_pci(config, gsi),
+        #[cfg(feature = "dev-virtio-snd")]
+        "virtio-snd" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
+            build_snd_core(config)?,
+            gsi,
+        ))),
+        #[cfg(not(feature = "dev-virtio-snd"))]
+        "virtio-snd" => Err(crate::device_support::missing("dev-virtio-snd", "virtio-snd")),
         #[cfg(feature = "dev-virtio-iommu")]
         "virtio-iommu" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
             match iommu {
