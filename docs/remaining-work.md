@@ -30,6 +30,9 @@
 > 实测：vmm lib 400 + config 15 + cli 13 + fuzz 11；`iasl -d` 两份 DSDT 无错；pod ReactOS
 > q35 与 i440fx 均进桌面（97303 px），Hurd 77s 到 `login:`；SeaBIOS 写 LPC/PIIX 路由与设备 0x3c
 > 在 trace 中一致（10/10/11/11 ↔ 0x0a/0x0b）。
+> 回归：全量 smoke run `51168778689`（artifact `17594900093`，`293fe88`）**23/23 全部 PASS**
+> （含 ReactOS、Hurd、Bliss、Dragonfly、AROS、Haiku、Solaris/illumos、microvm 系列）；
+> `ci` run `51167806369`、`kvm-boot` run `51167806388` 在 `293fe88` 上均 success；release 0 warning。
 >
 > **P0 基线收尾（马上做，约 0.5 天）**
 > 1. 清理 PR #1 带入的 31 个 release warning（unused var/import、AHCI/HPET/xHCI 未用常量与 `set_timer_cmp_reg`/
