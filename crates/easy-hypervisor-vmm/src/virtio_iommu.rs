@@ -602,18 +602,7 @@ impl IommuView {
         let gen0 = self.generation.load(std::sync::atomic::Ordering::Acquire);
         if let Some((g, ip, pp)) = *self.cache.lock().unwrap_or_else(|e| e.into_inner()) {
             if g == gen0 && ip == page {
-                if crate::envcfg::flag("EHYP_IOMMU_VERIFY") {
-                    let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let fresh = st.translate(self.endpoint, iova);
-                    if fresh != Some(pp + off) {
-                        tracing::warn!(iova = format!("{iova:#x}"), cached = format!("{:#x}", pp + off), fresh = ?fresh.map(|x| format!("{x:#x}")), gen0, g, "IOMMU CACHE MISMATCH page");
-                        // fall through to fresh
-                    } else {
-                        return Ok(pp + off);
-                    }
-                } else {
-                    return Ok(pp + off);
-                }
+                return Ok(pp + off);
             }
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
