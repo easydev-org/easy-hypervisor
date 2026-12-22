@@ -16,6 +16,7 @@ mod agent_service;
 mod ipc;
 mod sandbox;
 mod seccomp;
+mod supervisor;
 
 fn main() -> ExitCode {
     // RUST_LOG filter-string parsing (env-filter) needs regex-automata; a size-oriented build can
@@ -211,24 +212,23 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
         // The leader only relays. This is delegated to retain auto-restart-on-crash too.
         if let Some(c) = &config {
             let wd = c.work_dir.trim_end_matches('/').to_string();
-            let exe = std::env::current_exe()?;
             let cfg_path = config_path.clone().ok_or_else(|| anyhow::anyhow!("--fork needs --config"))?;
-            let mut cmd = std::process::Command::new(&exe);
-            cmd.arg("supervise").arg("--config").arg(&cfg_path)
-                .arg("--sock").arg(format!("{wd}/supervise.sock"));
-            if let Some(al) = &agent_listen {
-                cmd.arg("--agent-listen").arg(al);
-                if !agent_token.is_empty() {
-                    cmd.arg("--agent-token").arg(&agent_token);
-                }
-            }
-            let child = cmd.spawn().map_err(|e| anyhow::anyhow!("serve --fork: spawn supervise child: {e}"))?;
-            let pid = child.id();
-            tracing::info!(pid, "serve --fork: VM runs in isolated child (fault isolation)");
+            // Leader-thread supervision: the leader forks `run` directly (leader -> run, no
+            // intermediate `supervise` process), while still exposing supervise.sock and handling
+            // restart-on-crash / hot restart.
+            let handle = supervisor::spawn(supervisor::Options {
+                config_path: cfg_path.clone(),
+                sock_path: Some(format!("{wd}/supervise.sock")),
+                max_restarts: 5,
+                agent_listen: agent_listen.clone(),
+                agent_token: agent_token.clone(),
+            })
+            .map_err(|e| anyhow::anyhow!("serve --fork: start supervisor: {e}"))?;
+            tracing::info!("serve --fork: VM runs in isolated child forked by leader (fault isolation)");
             daemon::set_fork_backend(Some(std::sync::Arc::new(daemon::ForkBackend {
                 agent_sock: format!("{wd}/agent.sock"),
                 ctrl_sock: format!("{wd}/supervise.sock"),
-                pid,
+                handle,
             })));
         } else {
             tracing::warn!("serve --fork: no --config; nothing to launch (fork mode needs an initial VM)");
@@ -494,223 +494,13 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
         }
     }
     let path = config_path.ok_or_else(|| anyhow::anyhow!("supervise: --config is required"))?;
-    // Validate the config up front so the leader fails fast before spawning children.
-    let cfg = MachineConfig::from_toml(&std::fs::read_to_string(&path)?)?;
-    let exe = std::env::current_exe()?;
-    easy_hypervisor_vmm::install_signal_handlers();
-
-    // Shared, lock-protected supervision state (read/written by the control socket thread).
-    #[derive(Clone)]
-    struct SupState {
-        child_pid: Option<u32>,
-        restarts: u32,
-        max_restarts: u32,
-        crashed_total: u32,
-        phase: &'static str, // "running" | "restarting" | "stopped" | "halted"
-        wants_restart: bool, // bumped by the control API's `restart` command
-    }
-    let state = std::sync::Arc::new(std::sync::Mutex::new(SupState {
-        child_pid: None,
-        restarts: 0,
+    supervisor::run_blocking(supervisor::Options {
+        config_path: path,
+        sock_path,
         max_restarts,
-        crashed_total: 0,
-        phase: "starting",
-        wants_restart: false,
-    }));
-
-    // Control socket path (default <work_dir>/supervise.sock).
-    let sock = sock_path.unwrap_or_else(|| format!("{}/supervise.sock", cfg.work_dir.trim_end_matches('/')));
-    // Hot-restart support: the VM child exposes a control socket (snapshot/pause/resume) and, on a
-    // `restart` request, supervise asks the child to save a snapshot, kills it, respawns it with
-    // `--restore <snap>`, and the new child resumes from the saved RAM+vCPU+device state.
-    let run_sock = format!("{}/run.sock", cfg.work_dir.trim_end_matches('/'));
-    let hot_snap = format!("{}/hot.snap", cfg.work_dir.trim_end_matches('/'));
-    let hot_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _ = std::fs::remove_file(&sock);
-    if let Some(d) = std::path::Path::new(&sock).parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    tracing::info!(sock = %sock, "supervise: control socket listening (EHYP-IPC/1: state|stop|restart|agent)");
-
-    // The VM child's data-plane agent socket (same work_dir) that `agent` requests are relayed to.
-    let agent_sock = format!("{}/agent.sock", cfg.work_dir.trim_end_matches('/'));
-
-    // Control-socket thread: unified EHYP-IPC/1 framing, acting on
-    // shared state. Replies are JSON payloads wrapped in the IPC frame.
-    {
-        let state = state.clone();
-        let agent_sock = agent_sock.clone();
-        let run_sock = run_sock.clone();
-        let hot_snap = hot_snap.clone();
-        let hot_ready = hot_ready.clone();
-        let _ = crate::ipc::serve(&sock, move |fr| {
-            let parsed = serde_json::from_slice::<serde_json::Value>(&fr.payload).ok();
-            let last_req = parsed.clone().unwrap_or(serde_json::Value::Null);
-            let cmd = parsed
-                .as_ref()
-                .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(|s| s.to_string()))
-                .unwrap_or_default();
-            let reply = match cmd.as_str() {
-                "state" => {
-                    let g = state.lock().unwrap_or_else(|e| e.into_inner());
-                    format!(
-                        "{{\"ok\":true,\"phase\":\"{}\",\"child_pid\":{},\"restarts\":{},\"max_restarts\":{},\"crashed_total\":{}}}",
-                        g.phase, g.child_pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
-                        g.restarts, g.max_restarts, g.crashed_total
-                    )
-                }
-                "restart" => {
-                    // Hot restart: ask the child to snapshot (RAM + vCPUs + device state), then kill
-                    // it; the supervision loop respawns with `--restore <hot_snap>` and the guest
-                    // continues from the paused point instead of cold-booting.
-                    let mut hot = false;
-                    let payload = serde_json::json!({"command":"snapshot","path": hot_snap}).to_string();
-                    if let Ok(reply) = crate::ipc::call(&run_sock, "snapshot", payload.into_bytes(), Some(std::time::Duration::from_secs(20))) {
-                        hot = serde_json::from_slice::<serde_json::Value>(&reply.payload)
-                            .ok()
-                            .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
-                            .unwrap_or(false);
-                    }
-                    if hot {
-                        hot_ready.store(true, std::sync::atomic::Ordering::SeqCst);
-                        tracing::info!(snapshot = %hot_snap, "supervise: hot restart snapshot saved");
-                    } else {
-                        tracing::warn!("supervise: hot snapshot failed; restart will be cold");
-                    }
-                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-                    g.wants_restart = true;
-                    if let Some(pid) = g.child_pid {
-                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); }
-                    }
-                    format!("{{\"ok\":true,\"action\":\"restart\",\"hot\":{hot}}}")
-                }
-                "stop" => {
-                    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-                    g.phase = "stopped";
-                    if let Some(pid) = g.child_pid {
-                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
-                    }
-                    request_stop_all();
-                    "{\"ok\":true,\"action\":\"stop\"}".to_string()
-                }
-                "agent" => {
-                    match crate::agent_service::request_via_socket(&agent_sock, &serde_json::json!({
-                        "op": last_req.get("op").cloned().unwrap_or(serde_json::Value::Null),
-                        "sh": last_req.get("sh").cloned().unwrap_or(serde_json::Value::Null),
-                        "argv": last_req.get("argv").cloned().unwrap_or(serde_json::Value::Null),
-                        "timeout_sec": last_req.get("timeout_sec").cloned().unwrap_or(serde_json::Value::Null),
-                    })) {
-                        Ok(r) => r,
-                        Err(e) => format!("{{\"ok\":false,\"error\":{}}}", crate::agent_service::json_str_pub(&e)),
-                    }
-                }
-                other => format!("{{\"ok\":false,\"error\":\"unknown command {}\"}}", other),
-            };
-            let ok = serde_json::from_str::<serde_json::Value>(&reply)
-                .ok()
-                .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
-                .unwrap_or(false);
-            (ok, reply.into_bytes())
-        });
-    }
-
-    // Supervision loop: (re)spawn the child, wait; relaunch on crash up to max_restarts.
-    let mut backoff_ms: u64 = 100;
-    loop {
-        if easy_hypervisor_vmm::is_shutdown() {
-            tracing::info!("supervise: shutdown requested");
-            break;
-        }
-        {
-            let g = state.lock().unwrap_or_else(|e| e.into_inner());
-            if g.phase == "stopped" { drop(g); std::thread::sleep(std::time::Duration::from_millis(100)); continue; }
-        }
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("run").arg("--config").arg(&path);
-        cmd.arg("--ctrl-sock").arg(&run_sock);
-        if hot_ready.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            cmd.arg("--restore").arg(&hot_snap);
-            tracing::info!(snapshot = %hot_snap, "supervise: respawning VM with snapshot restore (hot restart)");
-        }
-        // The VM child (data plane) owns the agent channel: hand it the guest-facing listen address.
-        if let Some(al) = &agent_listen {
-            cmd.arg("--agent-listen").arg(al);
-            if !agent_token.is_empty() {
-                cmd.arg("--agent-token").arg(&agent_token);
-            }
-        }
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => { tracing::error!(err=%e, "supervise: spawn VM child failed; retrying"); std::thread::sleep(std::time::Duration::from_millis(500)); continue; }
-        };
-        let cpid = child.id();
-        {
-            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-            g.child_pid = Some(cpid);
-            g.phase = "running";
-        }
-        tracing::info!(child_pid = cpid, "supervise: VM child running");
-
-        // Wait for the child to exit (polling also watches the global shutdown flag).
-        let status = loop {
-            if easy_hypervisor_vmm::is_shutdown() {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-                Err(e) => { tracing::warn!(err=%e, "supervise: try_wait failed"); break Some(std::process::ExitStatus::default()); }
-            }
-        };
-        {
-            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-            g.child_pid = None;
-        }
-        let Some(status) = status else { break }; // shutdown path
-        if easy_hypervisor_vmm::is_shutdown() { break; }
-
-        // Guest halt (exit 0) vs crash (non-zero / signal).
-        if status.success() {
-            tracing::info!(child_pid = cpid, "supervise: VM child halted cleanly; not restarting");
-            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-            g.phase = "halted";
-            // Stay resident but idle until shutdown, so `state` still answers.
-            while !easy_hypervisor_vmm::is_shutdown() { std::thread::sleep(std::time::Duration::from_millis(200)); }
-            break;
-        }
-
-        // Crash: fault isolated — leader alive. Relaunch with backoff up to max_restarts.
-        let (restarts, maxr, req) = {
-            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-            g.crashed_total += 1;
-            let req = std::mem::take(&mut g.wants_restart);
-            g.restarts += 1;
-            g.phase = "restarting";
-            (g.restarts, g.max_restarts, req)
-        };
-        tracing::error!(child_pid = cpid, ?status, restarts, maxr, "supervise: VM child CRASHED (fault isolated); restarting");
-        if restarts > maxr {
-            tracing::error!("supervise: exceeded --max-restarts ({maxr}); staying resident (control API still alive)");
-            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-            g.phase = "stopped";
-            drop(g);
-            while !easy_hypervisor_vmm::is_shutdown() { std::thread::sleep(std::time::Duration::from_millis(200)); }
-            break;
-        }
-        let _ = req;
-        std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
-        backoff_ms = (backoff_ms * 2).min(2000); // exponential backoff, cap 2s
-    }
-    let _ = std::fs::remove_file(&sock);
-    Ok(())
-}
-
-/// Request the whole process tree to stop (used by the `stop` control command). Sets the VMM-wide
-/// shutdown flag so the run loop in the CHILD exits; the leader also observes it.
-fn request_stop_all() {
-    easy_hypervisor_vmm::request_stop();
+        agent_listen,
+        agent_token,
+    })
 }
 
 fn run(args: Vec<String>) -> anyhow::Result<()> {

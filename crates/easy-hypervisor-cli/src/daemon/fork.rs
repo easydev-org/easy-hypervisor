@@ -32,7 +32,8 @@ pub(crate) fn dispatch_multi(cmd: &str, req: &serde_json::Value) -> String {
                 let g = map.lock().unwrap_or_else(|e| e.into_inner());
                 let entries: Vec<String> = g.iter().map(|(id, fb)| {
                     let running = std::path::Path::new(&fb.ctrl_sock).exists();
-                    format!("{{\"vm_id\":\"{}\",\"pid\":{},\"running\":{}}}", id, fb.pid, running)
+                    let pid = fb.handle.pid.load(std::sync::atomic::Ordering::SeqCst);
+                    format!("{{\"vm_id\":\"{}\",\"pid\":{},\"running\":{}}}", id, pid, running)
                 }).collect();
                 return format!("{{\"ok\":true,\"count\":{},\"vms\":[{}]}}", entries.len(), entries.join(","));
             }
@@ -48,7 +49,7 @@ pub(crate) fn dispatch_multi(cmd: &str, req: &serde_json::Value) -> String {
                 match g.remove(&vm_id) { Some(f) => f, None => return err_json(&format!("no such vm_id {vm_id}")) }
             };
             let r = crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"stop"}));
-            unsafe { libc::kill(fb.pid as libc::pid_t, libc::SIGTERM); }
+            fb.handle.shutdown();
             match r { Ok(_) => format!("{{\"ok\":true,\"stopped\":\"{vm_id}\"}}"), Err(_) => format!("{{\"ok\":true,\"stopped\":\"{vm_id}\"}}") }
         }
         "agent" | "qga" => {
@@ -152,25 +153,27 @@ pub(crate) fn multi_launch(map: &Arc<std::sync::Mutex<std::collections::HashMap<
     if let Err(e) = std::fs::write(&cfg_path, &toml) {
         return err_json(&format!("write config: {e}"));
     }
-    let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => return err_json(&format!("current_exe: {e}")) };
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("supervise").arg("--config").arg(&cfg_path)
-        .arg("--sock").arg(format!("{base}/supervise.sock"));
     // The VM child owns its per-VM unix ingress (multi-session AgentListener); the config's
     // [agent] forward is already set to that socket so the guest's 10.0.2.2:47590 reaches it.
-    if let Some(al) = req.get("agent_listen").and_then(|v| v.as_str()) {
+    let agent_listen = match req.get("agent_listen").and_then(|v| v.as_str()) {
         // Explicit override for remote/cross-host setups (e.g. tcp:0.0.0.0:47590).
-        let al = al.replace("{vm_id}", vm_id);
-        cmd.arg("--agent-listen").arg(al);
-    } else {
-        cmd.arg("--agent-listen").arg(format!("unix:{ingress_sock}"));
-    }
-    match cmd.spawn() {
-        Ok(child) => {
+        Some(al) => al.replace("{vm_id}", vm_id),
+        None => format!("unix:{ingress_sock}"),
+    };
+    // Leader-thread supervision: the leader forks `run` directly (leader -> run) instead of
+    // leader -> supervise -> run, so each VM costs one fewer process while keeping fault isolation.
+    match crate::supervisor::spawn(crate::supervisor::Options {
+        config_path: cfg_path.clone(),
+        sock_path: Some(format!("{base}/supervise.sock")),
+        max_restarts: 5,
+        agent_listen: Some(agent_listen),
+        agent_token: String::new(),
+    }) {
+        Ok(handle) => {
             let fb = std::sync::Arc::new(ForkBackend {
                 agent_sock: format!("{base}/agent.sock"),
                 ctrl_sock: format!("{base}/supervise.sock"),
-                pid: child.id(),
+                handle,
             });
             map.lock().unwrap_or_else(|e| e.into_inner()).insert(vm_id.to_string(), fb);
             format!("{{\"ok\":true,\"launched\":true,\"vm_id\":\"{vm_id}\"}}")
@@ -210,9 +213,7 @@ pub(crate) fn dispatch_fork(fb: &ForkBackend, cmd: &str, req: &serde_json::Value
                 &fb.ctrl_sock,
                 &serde_json::json!({"command":"stop"}),
             );
-            unsafe {
-                libc::kill(fb.pid as libc::pid_t, libc::SIGTERM);
-            }
+            fb.handle.shutdown();
             match r {
                 Ok(_) => "{\"ok\":true}".to_string(),
                 Err(e) => err_json(&format!("supervise socket: {e}")),

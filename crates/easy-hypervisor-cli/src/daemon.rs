@@ -111,10 +111,12 @@ fn clear_current() {
 pub(crate) struct ForkBackend {
     /// The `agent.sock` exposed by the child (data-plane reverse-agent interface).
     pub agent_sock: String,
-    /// The `supervise.sock` exposed by the child supervisor (state/restart/stop).
+    /// The `supervise.sock` exposed by the supervisor (state/restart/stop).
     pub ctrl_sock: String,
-    /// The child supervisor pid, so `stop` can signal it.
-    pub pid: u32,
+    /// In-leader supervisor handle (current `run` pid, stop flag). In `--fork`/`--multi` the
+    /// leader runs the supervision loop itself and forks `run` directly, so there is no separate
+    /// `supervise` process to signal.
+    pub handle: crate::supervisor::Handle,
 }
 static FORK: Mutex<Option<Arc<ForkBackend>>> = Mutex::new(None);
 
