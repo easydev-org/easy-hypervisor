@@ -22,6 +22,7 @@ pub enum WorkerMem {
 }
 
 impl WorkerMem {
+    #[allow(dead_code)]
     fn plain(&self) -> Option<&GuestMemoryMmap> {
         match self {
             WorkerMem::Plain(m) => Some(m),
@@ -101,6 +102,8 @@ pub struct BlkWorker {
     guest_kick: RawFd,
     /// Optional IOMMU translator (when the device is behind a virtio-iommu): DMA addresses in the
     /// virtqueue are IOVAs and must be translated to guest-physical before touching guest RAM.
+    /// Owned by the worker thread after spawn; kept here as a lifetime marker.
+    #[allow(dead_code)]
     dma: Option<crate::virtio_iommu::IommuView>,
 }
 
@@ -156,7 +159,7 @@ pub fn spawn_with_dma(
 fn worker_main(
     mem_plain: Arc<GuestMemoryMmap>,
     fd_buf: RawFd,
-    fd_dir: Option<RawFd>,
+    _fd_dir: Option<RawFd>,
     notify_fd: RawFd,
     wake_fd: Option<RawFd>,
     shared: Arc<Shared>,

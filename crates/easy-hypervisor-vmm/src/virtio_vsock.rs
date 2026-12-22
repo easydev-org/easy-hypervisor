@@ -305,7 +305,7 @@ impl VirtioVsockCore {
     fn process_tx<M: GuestMem>(&mut self, mem: &M) -> bool {
         let mut ring = std::mem::take(&mut self.queues[1]);
         let mut any = false;
-        let mut packets: Vec<(VsockHdr, Vec<u8>)> = Vec::new();
+        let packets: Vec<(VsockHdr, Vec<u8>)> = Vec::new();
         // Reuse one buffer across every chain in the batch (the guest posts 64 KiB OP_RW packets
         // back-to-back; per-chain Vec allocations were a visible share of the vsock tx cost).
         let mut buf: Vec<u8> = Vec::new();
