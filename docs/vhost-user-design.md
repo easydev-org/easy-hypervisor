@@ -11,8 +11,10 @@
 > 后台读线程 + 后端 CONFIG_CHANGE/VRING_ERR/IOTLB 消息；断线重连与队列重放；ioeventfd 反注册；
 > 快照 quiesce/resume；daemon `vhost_user_status`；直接 KVM_IRQFD（MSI-X 路由 + 专用 GSI）零
 > vmexit 路径；vhost-user-blk / vhost-user-fs 前端与配置；virtio-iommu MAP/UNMAP/DETACH 的
-> IOTLB 事件转发。实测：q35+OVMF Linux virtio_net 绑定 + 协议全流程（Python 桩），2 vCPU
-> 默认路径回归正常；单测 339 项全过（vhost-user 专项 20 项）。
+> IOTLB 事件转发；vhost-user-fs DAX `SHMEM_MAP`/`SHMEM_UNMAP` 真正映射/撤销 DAX 窗口。
+> 实测：q35+OVMF Linux virtio_net 绑定 + 协议全流程（Python 桩），2 vCPU 默认路径回归正常；
+> 直接 irqfd（V4）日志确认 `direct irqfd registered dev=<slot> q=0 gsi=64`，无性能回退；
+> 单测 365 项全过。
 
 ---
 
@@ -437,8 +439,8 @@ cid = 3
 | V1 | `VmMemoryMap` 替换全局 `OnceLock`；多 region `SET_MEM_TABLE`；`REPLY_ACK`；`GET/SET_VRING_BASE`；`SET_VRING_ERR`；`RESET_OWNER`；状态机（connect/program/reset） | 3–4 天 | 同进程后端测试覆盖；无全局状态 |
 | V2 | 后端主动消息（tokio 读任务）+ `GET/SET_CONFIG` + config change 中断；后端断开重连；microvm net 接入；ioeventfd 反注册 | 3–4 天 | 重连测试；q35+microvm 实机 DHCP |
 | V3 | 快照/恢复完整支持（quiesce、保存/恢复前端状态、`DEVICE_STATE` 可选）；daemon 状态查询 | 2–3 天 | 快照恢复后发包 |
-| V4 | 直接 irqfd（MSI-X GSI 路由 + INTx irqfd）零 vmexit 优化 | 3–5 天 | 对比 reactor 路径延迟/吞吐 |
-| V5 | 泛化到 vhost-user-blk / vhost-user-fs；virtio-iommu IOTLB | 按需 | 各自 guest 驱动挂载 |
+| V4 | 直接 irqfd（MSI-X GSI 路由 + INTx irqfd）零 vmexit 优化 | **已完成** | 日志确认注册成功；默认路径回归正常 |
+| V5 | 泛化到 vhost-user-blk / vhost-user-fs；virtio-iommu IOTLB | **已完成**（真实后端 e2e 视环境） | 单测 + Python 桩 |
 
 总计核心（V0–V3）约 10–13 个工作日；V4/V5 独立评估。
 

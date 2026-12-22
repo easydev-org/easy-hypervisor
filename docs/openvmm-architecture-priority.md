@@ -20,7 +20,7 @@
 | 进程沙箱（prepare/spawn/apply/tighten：mount ns、user/ipc/net ns、Landlock、cap drop、no_new_privs、seccomp） | 只有 `--seccomp` 的 opt-in denylist（`seccomp.rs`），无 namespace / Landlock / cap drop | 无文件系统边界、无 netns 隔离 |
 | 多 VM 控制面（`WorkerHost` + per-worker 进程） | `serve --multi` 已有 control daemon + 每 VM `supervise`→`run` 两层子进程 + 每 VM 独立 `ingress.sock`（本次完成） | 层数多（leader→supervise→run）、控制面协议仍是 ad-hoc JSON |
 | 设备 worker 进程化（OpenHCL 目前只做 TPM） | `virtio_blk_worker.rs` 是线程级 io_uring worker；TPM 已是独立的 swtpm 进程 | 进程化只对 TPM/块等少数点有意义 |
-| 快照 / 热恢复 | `snapshot.rs`（`EESNAP03`：BSP+AP、irqchip/PIT、设备状态、RAM）；q35 2 vCPU 实测可恢复 | 可用于热重启的基础已具备（supervise 集成未做） |
+| 快照 / 热恢复 | `snapshot.rs`（`EESNAP03`：BSP+AP、irqchip/PIT、设备状态含 AHCI/NVMe/xHCI/virtio/vhost-user、RAM）；q35 2 vCPU 实测可恢复；热重启已接入 `supervise` | 仅剩 leader 直接 fork `run` 减少一层（可选） |
 | 点对点跨主机 mesh | 无 | 当前单机不需要 |
 
 ## 优先级列表

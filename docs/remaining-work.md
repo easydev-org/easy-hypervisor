@@ -8,6 +8,23 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 12（2026-12-22，`e26f101`）**：补齐剩余非后端 e2e 项：
+> - **快照 v3 剩余设备**（`a879ae8`）：AHCI（全局 GHC + 每端口 CLB/FB/CMD/IE/IS/PxCI/IRQ 标志 +
+>   MSI/MSI 锁存）、NVMe（CC/CSTS/AQA/ASQ/ACQ/INTMS/队列 SQ/CQ 游标/相位/MSI/AER）、xHCI（USBCMD/
+>   USBSTS/CONFIG/CRCR/DCBAAP/portsc/各中断器 ERSTBA/ERDP/事件环生产者游标/intr 调度/HID idle 状态/
+>   64 个 slot + EP_IN/slot kind），各配快照往返单测（截断校验）。xHCI 诊断计数器不保存。
+> - **virtio-balloon FREE_PAGE_HINT**（`99147e4`）：offer bit3 + 队列 3 + config offset 8 的
+>   `free_page_hint_cmd_id`；`request_free_page_hint()` 递增非保留 cmd id 并触发 config 中断；
+>   队列 3 上 guest 的 OUT cmd id + IN 空闲块，VMM 对 IN 块做 `MADV_DONTNEED` 并完成 used；
+>   daemon `{"command":"balloon","hint":true}`。pod 实测 Linux guest 在 hint 后 1 秒内宿主 RSS
+>   112.7→94.5 MiB（-18 MiB）；单测覆盖 feature/config/队列丢弃。
+> - **vhost-user-fs DAX 后端页映射**（`0e6c441`）：`SHMEM_MAP` 的 fd 真正映射到 DAX 窗口
+>   （页对齐用 `MAP_SHARED|MAP_FIXED` 零拷贝，只读 fd 降级 PROT_READ，非对齐拷贝）；`SHMEM_UNMAP`
+>   用匿名 memfd 覆盖恢复零页（或手动清零）。单测验证后端文件页在 guest BAR2 可见、unmap 清零。
+> - 构建 warning 清零（`e26f101`）；360+5 lib 单测全过（365 passed）。全量 smoke `50997900436`
+>   在 `99147e4` 上 **23/23**；其中 vhost-user-fs DAX 映射与 warning 清理在 `0e6c441`/`e26f101`，
+>   由第 3 次 smoke 回归。
+>
 > **Round 11（2026-12-22，`d08f96a`）**：q35 iommu 补齐并回归验证：`IommuView` 每线程页/范围翻译缓存
 > 以单调递增的实例 id（不用指针，避免地址复用别名）+ mapping generation 为键，写入前在 state 锁内
 > 重读 generation；q35 iommu blk 5 次中位 **2714 MB/s vs qemu 2709**（原 2382），3/3 次 0 个 guest
@@ -214,7 +231,7 @@
 | **6a virtio-blk 多队列** | **已完成（全部路径）**：vhost-user `VhostUserBlk::with_memory_queues`（`95a6b78`）；in-process PCI `VirtioPciBlk::new_mq`（`543934f`）；microvm mmio `VirtioBlkMmio::new_mq`（多 ring + `VIRTIO_BLK_F_MQ` + config `num_queues` + 快照），`[storage] queues` 统一接线 | — | 已完成 |
 | **6b packed ring / EVENT_IDX** | **EVENT_IDX 已完成**（`1335925`）：virtio-net 提供 bit29；设备写 `avail_event`（`used+4+8*qsize`，之前缺失导致 Linux 首次 notify 后不再 kick → TX timeout），传输层 `raise_queue_msix_ev` 按 `used_event` 抑制中断；pod Linux FileOS 实测 agent ok、0 TX timeout。packed ring 未做 | 可选：packed ring（需重写 ring walker） | 已完成（EVENT_IDX）；packed 按需 |
 | **6c virtio-gpu 3D / 多 scanout** | **多 scanout 已做**（`MAX_SCANOUTS=4` + `GET_DISPLAY_INFO` 各 rect，`f03561f`）；仍仅 2D，feature 仅 `EDID`，无 `VIRGL`/blob/UUID | 3D 需先评估 virglrenderer 集成或改为 vhost-user-gpu（见 P2-2）；blob/UUID 按需 | 大（3D） |
-| **6d virtio-fs 多队列/xattr / balloon stats** | **已完成**（`49a85d5`）：fs `FUSE_SETXATTR/GETXATTR/LISTXATTR/REMOVEXATTR`；balloon 第 3 队列 stats + `STATS_VQ` feature；可选 `FREE_PAGE_HINT` 未做 | 可选：`FREE_PAGE_HINT`/`REPORTING` | 小（可选） |
+| **6d virtio-fs 多队列/xattr / balloon stats** | **已完成**（`49a85d5`、`99147e4`）：fs `FUSE_SETXATTR/GETXATTR/LISTXATTR/REMOVEXATTR`；balloon stats 队列 + `STATS_VQ`；`REPORTING`（队列 4）与 `FREE_PAGE_HINT`（队列 3，feature bit3，config cmd id，daemon `balloon hint`）均已实现 | — | 已完成 |
 
 ---
 
@@ -235,7 +252,7 @@
 |---|---|---|---|
 | **vhost-user-net MQ** | **已完成**（`95a6b78`）：`with_memory_pairs` 建 `2*pairs+1` 队列，`VIRTIO_NET_F_MQ`，config `max_virtqueue_pairs=pairs`；q35/microvm 均按 `[network] queue_pairs` 接线 | — | 已完成 |
 | **vhost-user-blk MQ** | **已完成**（`95a6b78`）：`with_memory_queues`，`VIRTIO_BLK_F_MQ`，config `num_queues`，`[storage] queues` 配置；q35/microvm 接线 | — | 已完成 |
-| **vhost-user-fs DAX** | **前端已实现（`PROTOCOL_F_SHMEM`）**：`[virtio.fs] dax_mib` 分配 memfd DAX region（shmid 0 = `VIRTIO_FS_SHMCAP_ID_CACHE`），`VirtioPci` 暴露 `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`（cfg_type 8, `virtio_pci_cap64`, BAR2）并移位 MSI-X cap；协议层 `GET_SHMEM_CONFIG` 解析与 `SHMEM_MAP/UNMAP` 后端消息记录；单测覆盖 capability/BAR 读写/握手。**未做**：真实 virtiofsd 端到端（pod 无 virtiofsd），后端 `SHMEM_MAP` 的 fd 尚未真正映射进 guest 可见区域（仅记录） | 视后端环境补 e2e | 前端已完成 |
+| **vhost-user-fs DAX** | **前端已实现（`PROTOCOL_F_SHMEM`）**：`[virtio.fs] dax_mib` 分配 memfd DAX region（shmid 0 = `VIRTIO_FS_SHMCAP_ID_CACHE`），`VirtioPci` 暴露 `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`（cfg_type 8, `virtio_pci_cap64`, BAR2）并移位 MSI-X cap；协议层 `GET_SHMEM_CONFIG` 解析与 `SHMEM_MAP/UNMAP` 后端消息记录；单测覆盖 capability/BAR 读写/握手。**已完成**（`0e6c441`）：`SHMEM_MAP`/`SHMEM_UNMAP` 真正映射/撤销 DAX 窗口（零拷贝 `MAP_FIXED` + 只读 fd 降级 + 非对齐拷贝）。**未做**：真实 virtiofsd 端到端（pod 无 virtiofsd） | 视后端环境补 e2e | 前端已完成 |
 | **vhost-user-gpu** | **前端已实现**（`VhostUserGpu`，device id 16，controlq+cursorq，`virtio_gpu_config` 含 num_scanouts，`VIRTIO_GPU_F_EDID`，`[display] backend = "vhost-user"` + `socket`，q35/microvm 接线，快照/重连/直接 irqfd/IOTLB）。**未做**：scanout 接回 VNC/截图（需 virglrenderer 后端）、真实 vhost-user-gpu e2e | 视后端环境补 | 前端已完成 |
 | **vhost-user-scsi** | **已完成**（`75e34c3`）：`VhostUserScsi`（control + N request queues，`VIRTIO_SCSI_F_MQ`，`virtio_scsi_config`，`[virtio.scsi] backend/socket`）；真实 SPDK 后端 e2e 视环境补 | — | 已完成 |
 
@@ -293,7 +310,7 @@
 |---|---|---|
 | 编译 warning 清理 | **已完成：0 warning**（vmm/config/cli 全部清零；`AsyncFd::new`→`AsyncFd::register`、删除死代码、测试常量 `#[cfg(test)]`、`#[allow(dead_code)]` 保留有意模型字段、cli 去掉 unreachable pub/unused import） | 已完成 |
 | 文档同步 | `docs/openvmm-architecture-priority.md` 的“快照仅 BSP”已过时；`docs/vhost-user-design.md` 的 V4/V5 实测数据（延迟/吞吐对比）尚未补；`docs/async-rewrite.md` 进度 | 小 |
-| 快照 v3 剩余设备 | PCI 设备状态目前覆盖 virtio blk/legacy/net/gpu/vhost-user；AHCI/NVMe/xHCI 等的 `snapshot_state` 仍为默认 `None`（`Devices::snapshot_state` 对这些设备不保存内部状态） | 中（按需） |
+| 快照 v3 剩余设备 | **已完成**（`a879ae8`）：覆盖 virtio blk/legacy/net/gpu/vhost-user + AHCI + NVMe + xHCI 控制/队列/端口/槽位状态 | 已完成 |
 | 设备 fuzz 扩展 | **已完成**：vhost-user 协议/generic/blk/fs/scsi + xHCI + in-process virtio-blk/fs/gpu（`device_fuzz` 10 个测试） | 已完成 |
 | 性能基准 | **基线已测（pod，ehyp49，Linux q35 2 vCPU，2 GiB）**：HLT 空闲 guest vCPU 占用 **0.0%**（10s 采样）；virtio-blk in-process PCI（1 队列）：写 256 MiB（fsync）**2.3 GB/s**、读 **5.5 GB/s**；快照保存（含 2 GiB RAM）**1.08 s**、恢复 **1.78 s**。多队列对比（`[storage] queues=4`，同一 Linux guest 单线程 dd）：写 2.3 GB/s、读 5.4 GB/s，与单队列持平（guest 端单线程 dd 是瓶颈，非 VMM 队列）。**设备级四 VMM 对比（2026-12-21，`easydev-org/hypervisor-bench` `runner/dev_bench.py`，同机 qemu 10.2 / ehyp / CH v55 / FC v1.18，Linux 7.3.9 全驱动 bench 内核 + 静态 musl bench guest）**：serial 0.19 MB/s（qemu 0.15、CH 0.21、FC 0.23）；virtio-blk 64 MiB 1 MiB/qd1 读 2717 MB/s（qemu 3021、CH 3060、FC 2300）；rng 16 MiB 3.2 MB/s（qemu 2.2、CH 6.4、FC 3.3）；slirp TCP net 4 MiB 128 MB/s（qemu 176；CH/FC 需自有 TAP，N/A）；virtio-pmem 16 MiB 读 901 MB/s（CH 1008、FC 966；qemu microvm NFIT 与低端 RAM 冲突 N/A）；virtio-9p 16 MiB 读 166 MB/s（qemu 98；CH/FC 无 9p）；virtio-vsock 4 MiB 749 MB/s（CH 909、FC 1550；qemu 需 /dev/vhost-vsock N/A）；virtio-input 事件投递正常（qemu/ehyp 均 OK；CH/FC 无 input）。5 次中位数，原始数据 `hypervisor-bench/results/dev/run-20261221-162318.json`。设备评测同时修复 5 个 ehyp 设备缺陷：virtio-9p 双队列→单队列、microvm slirp forwarder 未启用 + `pump_rx` 不 pump forwarder、virtio-net EVENT_IDX 中断抑制导致 TX timeout、virtio-vsock 缺 CREDIT_UPDATE、virtio-pmem/virtio-mem KVM_SET_USER_MEMORY_REGION ioctl 号错误（0x4020ae03→0x4020ae46）。** | 已完成（四 VMM 设备矩阵）；扩展按需 |
 
