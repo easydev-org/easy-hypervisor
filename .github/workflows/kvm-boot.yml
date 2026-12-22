@@ -120,6 +120,16 @@ jobs:
           echo "using kernel: ${KERNEL}"
           bash scripts/ci-boot-smoke.sh "${KERNEL}"
 
+      - name: microvm boot smoke with split irqchip (userspace PIC/IOAPIC/PIT)
+        env:
+          EHYP_BIN: ${{ github.workspace }}/dist/ehyp
+          EHYP_SPLIT_IRQCHIP: "1"
+        run: |
+          set -euo pipefail
+          KERNEL="$RUNNER_TEMP/ehyp-kernel/kernel"
+          [ -r "$KERNEL" ] || { echo "::error::smoke kernel missing"; exit 1; }
+          bash scripts/ci-boot-smoke.sh "${KERNEL}"
+
       - name: microvm boot smoke under [sandbox] strict (Landlock + seccomp)
         env:
           EHYP_BIN: ${{ github.workspace }}/dist/ehyp

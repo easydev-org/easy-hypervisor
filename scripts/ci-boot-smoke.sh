@@ -55,13 +55,20 @@ if [ "${EHYP_SANDBOX:-}" = "1" ]; then
 [sandbox]
 strict = true'
 fi
+# Optional split-irqchip variant (EHYP_SPLIT_IRQCHIP=1): boot with userspace IOAPIC0/PIT/PIC
+# (KVM_CAP_SPLIT_IRQCHIP) instead of the in-kernel irqchip, so the split boot path (serial PIO,
+# LAPIC timer route, virtio-mmio GSI >= 24 via IOAPIC2) is covered too.
+IRQCHIP="kernel"
+if [ "${EHYP_SPLIT_IRQCHIP:-}" = "1" ]; then
+  IRQCHIP="split"
+fi
 cat > "$WORK/run.toml" <<EOF
 machine = "microvm"
 memory_mib = 256
 vcpus = 1
 mptable = true
 pit = true
-irqchip = "kernel"
+irqchip = "$IRQCHIP"
 work_dir = "$WORK/work"
 serial_log = "$WORK/serial.log"
 kernel = "$KERNEL"
