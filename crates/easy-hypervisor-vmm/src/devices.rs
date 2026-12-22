@@ -650,6 +650,35 @@ impl Devices {
         self.virtio.iter().map(|(_, d)| d.balloon_actual()).sum()
     }
 
+    /// Ask every virtio-mem device (MMIO or PCI) to set its requested size to `size` bytes.
+    pub fn request_mem_size(&mut self, size: u64) {
+        for (_, d) in self.virtio.iter_mut() {
+            d.request_mem_size(size);
+        }
+        if let Some(br) = self.pci.as_mut() {
+            for slot in br.slots.iter_mut() {
+                slot.dev_obj.request_mem_size(size);
+            }
+        }
+    }
+
+    /// Status of the first virtio-mem device: `(region, block, plugged, requested)` bytes.
+    pub fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
+        for (_, d) in self.virtio.iter() {
+            if let Some(st) = d.mem_status() {
+                return Some(st);
+            }
+        }
+        if let Some(br) = self.pci.as_ref() {
+            for slot in br.slots.iter() {
+                if let Some(st) = slot.dev_obj.mem_status() {
+                    return Some(st);
+                }
+            }
+        }
+        None
+    }
+
     /// HOT-ADD a block device at the spare slot 6 (requires `machine.hotplug` so the ACPI node exists).
     /// The guest's virtio-mmio driver discovers the new device on its next bus scan / GED event. Returns
     /// an error if hotplug wasn't reserved at boot or a device is already attached.
@@ -1064,6 +1093,18 @@ impl Devices {
         }
         if ctx.ctl.balloon_hint_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.request_free_page_hint();
+        }
+        // Service a pending virtio-mem requested-size change and publish status for the daemon.
+        // Only locks when the control API set the pending flag (zero per-exit cost otherwise).
+        if ctx.ctl.mem_req_pending.load(std::sync::atomic::Ordering::Acquire)
+            && ctx.ctl.mem_req_pending.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Some(size) = ctx.ctl.mem_req.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                self.request_mem_size(size);
+            }
+        }
+        if let Some(st) = self.mem_status() {
+            *ctx.ctl.mem_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(st);
         }
         // Only publish `actual` when a balloon exists (skips a per-exit atomic RMW on every VM
         // that has no balloon device), and only on the loops where it can have changed.

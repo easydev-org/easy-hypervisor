@@ -824,6 +824,30 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                 }
             }
         }
+        "mem" => {
+            // `{"command":"mem","size_mib":N}` sets virtio-mem requested_size (0 = unplug all);
+            // `{"command":"mem","size_bytes":N}` does the same in bytes; omit both to query status.
+            let bytes = req
+                .get("size_bytes")
+                .and_then(|v| v.as_u64())
+                .or_else(|| req.get("size_mib").and_then(|v| v.as_u64()).map(|m| m.saturating_mul(1 << 20)));
+            match bytes {
+                Some(b) => {
+                    easy_hypervisor_vmm::request_mem_size(b);
+                    ok(&format!(",\"mem_requested_bytes\":{b}"))
+                }
+                None => {
+                    let st = easy_hypervisor_vmm::mem_status();
+                    match st {
+                        Some((region, block, plugged, requested)) => ok(&format!(
+                            ",\"mem\":{{\"region_bytes\":{region},\"block_bytes\":{block},\"plugged_bytes\":{plugged},\"requested_bytes\":{requested},\"region_mib\":{},\"block_mib\":{},\"plugged_mib\":{},\"requested_mib\":{}}}",
+                            region >> 20, block >> 20, plugged >> 20, requested >> 20
+                        )),
+                        None => ok(",\"mem\":null"),
+                    }
+                }
+            }
+        }
         other => err(&format!("unknown command {other:?}")),
     }
 }

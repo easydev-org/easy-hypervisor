@@ -231,31 +231,41 @@ pub(crate) fn build_mem_pci(
             std::io::Error::last_os_error()
         )));
     }
-    let mut core = crate::virtio_mem::VirtioMemCore::new(start, size, block, size, 0);
     let base = ptr as u64;
     let region_start = start;
+    let mut core = crate::virtio_mem::VirtioMemCore::new(start, size, block, size, base as usize);
+    // One KVM slot per virtio-mem block (33 + block index) so non-contiguous plugged blocks can
+    // coexist: KVM_SET_USER_MEMORY_REGION on a single slot would replace the previous range.
+    // The callback receives the absolute guest-physical range; convert to region-relative offsets.
     core.set_callback(Box::new(move |addr: u64, len: u64, plug: bool| {
-        // KVM_SET_USER_MEMORY_REGION via raw ioctl on the VM fd (the VmFd isn't cloneable).
-        // Plug = set the slot for this sub-range; unplug = set memory_size 0 to remove it.
-        let (gpa, msize, uaddr) = if plug {
-            (region_start + addr, len, base + addr)
-        } else {
-            (region_start + addr, 0u64, 0u64)
-        };
-        let r = kvm_bindings::kvm_userspace_memory_region {
-            slot: 33,
-            guest_phys_addr: gpa,
-            memory_size: msize,
-            userspace_addr: uaddr,
-            flags: 0,
-        };
-        // SAFETY: vm_fd is the live KVM VM fd; r is a fully-initialized kvm_userspace_memory_region.
-        unsafe {
-            libc::ioctl(
-                vm_fd,
-                0x4020_ae46u64 as _, // KVM_SET_USER_MEMORY_REGION
-                &r as *const kvm_bindings::kvm_userspace_memory_region,
-            );
+        let bs = block.max(1);
+        let rel = addr.saturating_sub(region_start);
+        let first = rel / bs;
+        let count = len / bs;
+        for i in 0..count {
+            let brel = (first + i) * bs;
+            let slot = 33 + (first + i) as u32;
+            // KVM_SET_USER_MEMORY_REGION via raw ioctl on the VM fd (the VmFd isn't cloneable).
+            let (gpa, msize, uaddr) = if plug {
+                (region_start + brel, bs, base + brel)
+            } else {
+                (region_start + brel, 0u64, 0u64)
+            };
+            let r = kvm_bindings::kvm_userspace_memory_region {
+                slot,
+                guest_phys_addr: gpa,
+                memory_size: msize,
+                userspace_addr: uaddr,
+                flags: 0,
+            };
+            // SAFETY: vm_fd is the live KVM VM fd; r is a fully-initialized region.
+            unsafe {
+                libc::ioctl(
+                    vm_fd,
+                    0x4020_ae46u64 as _, // KVM_SET_USER_MEMORY_REGION
+                    &r as *const kvm_bindings::kvm_userspace_memory_region,
+                );
+            }
         }
     }));
     Ok(Box::new(crate::virtio_core::VirtioPci::new(core, gsi)))

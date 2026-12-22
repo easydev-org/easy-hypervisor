@@ -62,6 +62,18 @@ pub trait VirtioDevice: Send {
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         false
     }
+    /// Consume a pending host-initiated device-config-change interrupt. The transport bumps its
+    /// config generation and raises the config-change interrupt (device-specific; e.g. virtio-mem
+    /// `requested_size` updates after a daemon `mem` command).
+    fn take_config_irq(&mut self) -> bool {
+        false
+    }
+    /// Host-side device-specific control: change virtio-mem requested size (no-op for others).
+    fn request_mem_size(&mut self, _size: u64) {}
+    /// Host-side device-specific status: `(region, block, plugged, requested)` for virtio-mem.
+    fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
+        None
+    }
     /// True when this device overrides `poll` with real per-loop work. The generic `VirtioMmio`
     /// wrapper forwards this so the run loop can skip poll/pump_rx completely for synchronous
     /// devices (e.g. virtio-rng) instead of two virtual calls per vCPU exit.
@@ -259,6 +271,13 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
         self.inner.needs_host_poll()
     }
     fn poll(&mut self, mem: &GuestMemoryMmap) {
+        // Host-initiated config change (virtio-mem requested_size): bump the generation and raise
+        // the config-change bit (2) rather than a queue interrupt.
+        if self.inner.take_config_irq() {
+            self.tp.config_generation = self.tp.config_generation.wrapping_add(1);
+            self.tp.interrupt_status |= 2;
+            self.irq_pending = true;
+        }
         if self.inner.poll(mem) {
             self.raise();
         }
@@ -282,6 +301,12 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
     }
     fn kick_fds(&self) -> Vec<(u32, RawFd)> {
         self.inner.kick_fds()
+    }
+    fn request_mem_size(&mut self, size: u64) {
+        self.inner.request_mem_size(size);
+    }
+    fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
+        self.inner.mem_status()
     }
     fn prepare_snapshot(&mut self) {
         self.inner.prepare_snapshot();
@@ -702,6 +727,12 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         }
         (self.irq_pending, !self.irq_pending)
     }
+    fn request_mem_size(&mut self, size: u64) {
+        self.inner.request_mem_size(size);
+    }
+    fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
+        self.inner.mem_status()
+    }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         if self.pending_msi.is_empty() {
             None
@@ -848,6 +879,10 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         true
     }
     fn poll_net_dma(&mut self, mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
+        if self.inner.take_config_irq() {
+            self.config_generation = self.config_generation.wrapping_add(1);
+            self.raise_config();
+        }
         if !self.inner.poll(mem) {
             return false;
         }
@@ -865,6 +900,10 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {
         // Host->guest push (serial/vsock/9p/fs/vhost-user call) runs here once per run-loop pass.
         let view = self.dma_view(mem);
+        if self.inner.take_config_irq() {
+            self.config_generation = self.config_generation.wrapping_add(1);
+            self.raise_config();
+        }
         if !self.inner.poll(&view) {
             return false;
         }

@@ -72,6 +72,12 @@ pub struct VmContext {
     pub(crate) balloon_hint_pending: AtomicBool,
     /// Last observed balloon `actual` page count (read back by the daemon).
     pub(crate) balloon_actual: std::sync::atomic::AtomicU32,
+    /// Pending virtio-mem requested size in bytes (`None` = no request).
+    pub(crate) mem_req: Mutex<Option<u64>>,
+    /// Set together with `mem_req`; lets the per-exit IRQ drive skip locking when idle.
+    pub(crate) mem_req_pending: AtomicBool,
+    /// Last observed virtio-mem status: `(region, block, plugged, requested)` bytes.
+    pub(crate) mem_status: Mutex<Option<(u64, u64, u64, u64)>>,
     /// Event-driven wake eventfd (input/net/serial producers write, the reactor reads).
     pub(crate) wake_fd: OnceLock<std::os::unix::io::RawFd>,
     /// The reactor's kick action (called with the BSP tid).
@@ -122,6 +128,9 @@ impl VmContext {
             balloon_req_pending: AtomicBool::new(false),
             balloon_hint_pending: AtomicBool::new(false),
             balloon_actual: std::sync::atomic::AtomicU32::new(0),
+            mem_req: Mutex::new(None),
+            mem_req_pending: AtomicBool::new(false),
+            mem_status: Mutex::new(None),
             wake_fd: OnceLock::new(),
             wake_kick: OnceLock::new(),
             pit_wake_fd: OnceLock::new(),
@@ -418,6 +427,19 @@ impl VmContext {
         self.balloon_actual.load(Ordering::SeqCst)
     }
 
+    /// Ask virtio-mem to set its requested size to `size` bytes (0 = unplug everything). Serviced
+    /// by the run loop, which raises the device's config-change interrupt.
+    pub fn request_mem_size(&self, size: u64) {
+        *self.mem_req.lock().unwrap_or_else(|e| e.into_inner()) = Some(size);
+        self.mem_req_pending.store(true, Ordering::Release);
+        self.kick_bsp();
+    }
+
+    /// Last observed virtio-mem status: `(region, block, plugged, requested)` bytes.
+    pub fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
+        *self.mem_status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Install the reactor's kick action.
     pub fn install_wake_kick(&self, f: Box<dyn Fn() + Send + Sync>) {
         let _ = self.wake_kick.set(f);
@@ -516,6 +538,14 @@ pub fn request_free_page_hint() {
 /// Last observed balloon actual page count on the active VM.
 pub fn balloon_actual() -> u32 {
     active().balloon_actual()
+}
+/// Ask the active VM's virtio-mem to set its requested size (bytes).
+pub fn request_mem_size(size: u64) {
+    active().request_mem_size(size);
+}
+/// Last observed virtio-mem status on the active VM.
+pub fn mem_status() -> Option<(u64, u64, u64, u64)> {
+    active().mem_status()
 }
 /// Install the reactor kick on the active VM.
 pub fn install_wake_kick(f: Box<dyn Fn() + Send + Sync>) {

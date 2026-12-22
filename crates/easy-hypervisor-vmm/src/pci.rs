@@ -578,6 +578,12 @@ pub trait PciDeviceInfo: Send {
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         None
     }
+    /// Host-side device-specific control: change virtio-mem requested size (no-op for others).
+    fn request_mem_size(&mut self, _size: u64) {}
+    /// Host-side device-specific status: `(region, block, plugged, requested)` for virtio-mem.
+    fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
+        None
+    }
     /// Per-loop poll for an async PCI device (e.g. the virtio-blk io_uring worker). Returns true if
     /// a completion raised an MSI that should be injected now (drained via take_pending_msi).
     fn poll_pci_dma(&mut self, _mem: &crate::virtio_iommu::DmaView<'_>) -> bool {

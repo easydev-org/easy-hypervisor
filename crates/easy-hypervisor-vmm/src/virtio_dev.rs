@@ -97,6 +97,12 @@ pub trait MmioVirtio: Send {
     fn balloon_actual(&self) -> u32 {
         0
     }
+    /// Ask virtio-mem to set its requested size to `size` bytes. Default: ignore.
+    fn request_mem_size(&mut self, _size: u64) {}
+    /// virtio-mem status `(region, block, plugged, requested)` bytes. Default: None.
+    fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
+        None
+    }
 
     // ---- async eventfds + one-time init (default: none) ----------------------------------------
     /// An eventfd the run-loop reactor should watch for this device's async completions.

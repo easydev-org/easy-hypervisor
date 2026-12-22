@@ -418,3 +418,29 @@ fn fuzz_virtio_blk_fs_gpu_mmio() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(&fsdir);
 }
+
+/// Fuzz the virtio-mem core + PCI wrapper with random config/queue writes and host requests.
+#[test]
+fn fuzz_virtio_mem_core_and_pci_wrapper() {
+    use easy_hypervisor_vmm::virtio_core::VirtioPci;
+    use easy_hypervisor_vmm::virtio_mem::VirtioMemCore;
+    let m = mem();
+    let mut rng = Rng(0x5EED_1234_5678_9ABC);
+    let mut p = VirtioPci::new(VirtioMemCore::new(0x4000_0000, 8 << 20, 1 << 20, 4 << 20, 0), 21);
+    for _ in 0..12_000 {
+        let off = rng.below(0x100);
+        let len = 1 + rng.below(8) as usize;
+        let mut buf = vec![0u8; len];
+        if rng.below(3) == 0 {
+            for b in buf.iter_mut() { *b = rng.next() as u8; }
+            p.mmio_write(0, off, &buf, &m);
+        } else if rng.below(8) == 0 {
+            // Random host requested sizes (including huge/zero) must clamp and never panic.
+            p.request_mem_size(rng.next());
+        } else {
+            p.mmio_read(0, off, &mut buf);
+        }
+    }
+    let mut st = [0u8; 1];
+    let _ = st;
+}

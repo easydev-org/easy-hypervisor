@@ -565,24 +565,34 @@ pub(crate) fn build_virtio_devices(
                         if ptr == libc::MAP_FAILED {
                             return Err(VmmError::Load(format!("[virtio.mem] mmap: {}", std::io::Error::last_os_error())));
                         }
-                        let mut core = crate::virtio_mem::VirtioMemCore::new(start, size, block, size, 0);
                         let base = ptr as u64;
+                        let mut core = crate::virtio_mem::VirtioMemCore::new(start, size, block, size, base as usize);
                         let vmfd = vm_fd;
+                        let blk = block.max(1);
                         core.set_callback(Box::new(move |addr: u64, len: u64, plug: bool| {
-                            let (gpa, msize, uaddr) = if plug {
-                                (start + addr, len, base + addr)
-                            } else {
-                                (start + addr, 0u64, 0u64)
-                            };
-                            let r = kvm_bindings::kvm_userspace_memory_region {
-                                slot: 33,
-                                guest_phys_addr: gpa,
-                                memory_size: msize,
-                                userspace_addr: uaddr,
-                                flags: 0,
-                            };
-                            // SAFETY: vmfd is the live KVM VM fd; r is fully initialized.
-                            unsafe { libc::ioctl(vmfd, 0x4020_ae46u64 as _, &r as *const _) };
+                            // One KVM slot per block (33 + index) so non-contiguous ranges coexist.
+                            // The callback receives an absolute GPA; use region-relative offsets.
+                            let rel = addr.saturating_sub(start);
+                            let first = rel / blk;
+                            let count = len / blk;
+                            for i in 0..count {
+                                let brel = (first + i) * blk;
+                                let slot = 33 + (first + i) as u32;
+                                let (gpa, msize, uaddr) = if plug {
+                                    (start + brel, blk, base + brel)
+                                } else {
+                                    (start + brel, 0u64, 0u64)
+                                };
+                                let r = kvm_bindings::kvm_userspace_memory_region {
+                                    slot,
+                                    guest_phys_addr: gpa,
+                                    memory_size: msize,
+                                    userspace_addr: uaddr,
+                                    flags: 0,
+                                };
+                                // SAFETY: vmfd is the live KVM VM fd; r is fully initialized.
+                                unsafe { libc::ioctl(vmfd, 0x4020_ae46u64 as _, &r as *const _) };
+                            }
                         }));
                         Box::new(crate::virtio_core::VirtioMmio::new(core, gsi))
                     }

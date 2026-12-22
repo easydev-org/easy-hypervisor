@@ -43,8 +43,11 @@ pub struct VirtioMemCore {
     /// Plugged block bitmap (one bit per block_size).
     plugged: Vec<bool>,
     cb: Option<PlugCb>,
-    /// Optional guest RAM host base for madvise-based plug/unplug (addr maps to base+addr).
+    /// Optional host base address of the pluggable region (host addr = ram_host + region offset).
     ram_host: usize,
+    /// Set by `request_size`; the transport bumps its config generation and raises a config IRQ,
+    /// then clears this via `take_config_irq`.
+    config_irq: bool,
 }
 
 impl VirtioMemCore {
@@ -67,6 +70,7 @@ impl VirtioMemCore {
             plugged: vec![false; nblocks],
             cb: None,
             ram_host,
+            config_irq: false,
         }
     }
 
@@ -74,9 +78,22 @@ impl VirtioMemCore {
         self.cb = Some(cb);
     }
 
-    /// Host-side: ask the guest to grow/shrink to `size` (bumps config generation).
+    /// Host-side: ask the guest to grow/shrink to `size` (clamped to `region_size`). The transport
+    /// bumps config generation and raises a config-change interrupt on the next loop; the Linux
+    /// `virtio_mem` driver then reads `requested_size` and plugs/unplugs blocks via queue 0.
     pub fn request_size(&mut self, size: u64) {
         self.requested_size = size.min(self.region_size);
+        self.config_irq = true;
+    }
+
+    /// Current host-requested size in bytes.
+    pub fn requested(&self) -> u64 {
+        self.requested_size
+    }
+
+    /// Consume a pending config-change interrupt.
+    pub fn take_config_irq(&mut self) -> bool {
+        std::mem::take(&mut self.config_irq)
     }
 
     fn blocks_in(&self, addr: u64, nb: u64) -> Option<(usize, usize)> {
@@ -105,14 +122,22 @@ impl VirtioMemCore {
             self.plugged_size = n * self.block_size;
             // madvise the corresponding host range: unplugged memory is discarded and inaccessible
             // to the guest (MADV_DONTNEED), plugged memory is faulted in on first guest touch.
-            let off = self.addr + first as u64 * self.block_size;
+            // `rel` is the offset inside the pluggable region; `off` is the guest-physical address.
+            let rel = first as u64 * self.block_size;
+            let off = self.addr + rel;
             let len = (last - first) as u64 * self.block_size;
+            // Pre-fault the block backing pages before the KVM slot is mapped (so a guest access
+            // never races the first anonymous page fault with KVM's fault-in), and discard them
+            // after the slot is unmapped. Touching zero pages here is cheap relative to guest use.
             if self.ram_host != 0 {
-                // SAFETY: ram_host is the guest RAM mmap base; off/len are within the region that
-                // the machine reserved inside that mapping.
-                let p = (self.ram_host as u64 + off) as *mut libc::c_void;
+                // SAFETY: ram_host is the host mapping base of the pluggable region (offset 0);
+                // rel/len are bounds-checked against plugged.len() by blocks_in.
+                let p = (self.ram_host as u64 + rel) as *mut libc::c_void;
                 if plug {
-                    // Pre-fault a zero page per block? Leave demand-zero (anonymous mapping).
+                    for pg in 0..(len / 4096) {
+                        // SAFETY: writable anonymous mapping inside the region.
+                        unsafe { *(p as *mut u8).add((pg * 4096) as usize) = 0 };
+                    }
                 } else {
                     // SAFETY: MADV_DONTNEED on our own anonymous mapping drops the backing pages.
                     unsafe { libc::madvise(p, len as usize, libc::MADV_DONTNEED) };
@@ -247,12 +272,71 @@ impl VirtioDevice for VirtioMemCore {
     fn kind(&self) -> Option<&'static str> {
         Some("virtio-mem")
     }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u64(self.requested_size);
+        w.u64(self.plugged_size);
+        w.u64(self.region_size);
+        w.u64(self.block_size);
+        w.u64(self.addr);
+        w.u64(self.usable_region_size);
+        w.bool(self.config_irq);
+        w.u32(self.plugged.len() as u32);
+        for &b in &self.plugged {
+            w.bool(b);
+        }
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let (Some(req), Some(pl), Some(reg), Some(blk), Some(addr), Some(use_reg), Some(ci)) =
+            (r.u64(), r.u64(), r.u64(), r.u64(), r.u64(), r.u64(), r.bool())
+        else {
+            return false;
+        };
+        let Some(n) = r.u32() else { return false; };
+        if n as usize != self.plugged.len() {
+            return false;
+        }
+        let mut plugged = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let Some(x) = r.bool() else { return false; };
+            plugged.push(x);
+        }
+        // Only adopt the state into a core with the same region geometry; plugging state is
+        // host-side config, not something the guest can shrink or move.
+        if reg != self.region_size || blk != self.block_size || addr != self.addr {
+            return false;
+        }
+        self.requested_size = req;
+        self.plugged_size = pl;
+        self.usable_region_size = use_reg;
+        self.plugged = plugged;
+        self.config_irq = ci;
+        true
+    }
+    fn needs_host_poll(&self) -> bool {
+        // The run loop must call `poll` so the transport can notice `take_config_irq` after a
+        // host-side `request_size`.
+        true
+    }
+    fn take_config_irq(&mut self) -> bool {
+        VirtioMemCore::take_config_irq(self)
+    }
+    fn request_mem_size(&mut self, size: u64) {
+        self.request_size(size);
+    }
+    fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
+        Some((self.region_size, self.block_size, self.plugged_size, self.requested_size))
+    }
     fn reset(&mut self) {
         for q in self.queues.iter_mut() {
             *q = Ring::new();
         }
     }
 }
+
+
 
 #[cfg(test)]
 mod tests {
@@ -284,29 +368,76 @@ mod tests {
         assert_eq!(u64::from_le_bytes(cfg[48..56].try_into().unwrap()), 4 << 20, "requested_size");
         let p = VirtioPci::new(VirtioMemCore::new(0, 4096, 4096, 4096, 0), 21);
         assert_eq!(p.device_id(), 0x1058, "0x1040 + 24");
-        // STATE unplugged
         let r = d.handle_req(&req(REQ_STATE, 0x1_0000_0000, 1));
         assert_eq!(u16::from_le_bytes([r[0], r[1]]), RESP_ACK);
         assert_eq!(u16::from_le_bytes([r[8], r[9]]), STATE_UNPLUGGED);
-        // PLUG 2 blocks within requested_size -> ACK, plugged_size = 4 MiB
         let r = d.handle_req(&req(REQ_PLUG, 0x1_0000_0000, 2));
         assert_eq!(u16::from_le_bytes([r[0], r[1]]), RESP_ACK);
         assert_eq!(d.plugged_size, 4 << 20);
         let r = d.handle_req(&req(REQ_STATE, 0x1_0000_0000, 2));
         assert_eq!(u16::from_le_bytes([r[8], r[9]]), STATE_PLUGGED);
-        // PLUG beyond requested_size -> NACK
         let r = d.handle_req(&req(REQ_PLUG, 0x1_0000_0000 + (4 << 20), 2));
         assert_eq!(u16::from_le_bytes([r[0], r[1]]), RESP_NACK);
-        // UNPLUG one block
         let r = d.handle_req(&req(REQ_UNPLUG, 0x1_0000_0000, 1));
         assert_eq!(u16::from_le_bytes([r[0], r[1]]), RESP_ACK);
         assert_eq!(d.plugged_size, 2 << 20);
         let r = d.handle_req(&req(REQ_STATE, 0x1_0000_0000, 2));
         assert_eq!(u16::from_le_bytes([r[8], r[9]]), STATE_MIXED);
-        // UNPLUG_ALL
         let r = d.handle_req(&req(REQ_UNPLUG_ALL, 0, 0));
         assert_eq!(u16::from_le_bytes([r[0], r[1]]), RESP_ACK);
         assert_eq!(d.plugged_size, 0);
+    }
+
+    #[test]
+    fn request_size_sets_config_irq_and_clamps() {
+        let mut d = VirtioMemCore::new(0x1000, 16 << 20, 2 << 20, 4 << 20, 0);
+        assert!(!d.take_config_irq());
+        d.request_size(8 << 20);
+        assert_eq!(d.requested(), 8 << 20);
+        assert!(d.take_config_irq());
+        assert!(!d.take_config_irq());
+        d.request_size(64 << 20);
+        assert_eq!(d.requested(), 16 << 20);
+        assert!(d.take_config_irq());
+        d.request_size(0);
+        assert_eq!(d.requested(), 0);
+        assert!(d.take_config_irq());
+    }
+
+    #[test]
+    fn pci_transport_raises_config_irq_on_host_request() {
+        let p = VirtioPci::new(VirtioMemCore::new(0x1000, 16 << 20, 2 << 20, 4 << 20, 0), 21);
+        let st = p.mem_status().unwrap();
+        assert_eq!(st, (16 << 20, 2 << 20, 0, 4 << 20));
+        let mut p = p;
+        p.request_mem_size(6 << 20);
+        assert_eq!(p.mem_status().unwrap().3, 6 << 20);
+        // The device's config IRQ is pending until poll_net_dma drains it.
+        assert!(p.inner.take_config_irq(), "mmio test: direct core check");
+        // Now verify via the transport: request again, then poll.
+        p.request_mem_size(8 << 20);
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        {
+            let dev: &mut dyn crate::pci::PciDeviceInfo = &mut p;
+            let _ = dev.poll_net_dma(&crate::virtio_iommu::DmaView::Plain(&mem));
+        }
+        // Transport consumed the core's pending config IRQ.
+        assert!(!p.inner.take_config_irq());
+    }
+
+    #[test]
+    fn snapshot_roundtrip_preserves_plugged_and_requested() {
+        let mut d = VirtioMemCore::new(0x1000, 16 << 20, 2 << 20, 8 << 20, 0);
+        let r = d.handle_req(&req(REQ_PLUG, 0x1000, 2));
+        assert_eq!(u16::from_le_bytes([r[0], r[1]]), RESP_ACK);
+        assert_eq!(d.plugged_size, 4 << 20);
+        let snap = d.snapshot_state().unwrap();
+        let mut d2 = VirtioMemCore::new(0x1000, 16 << 20, 2 << 20, 0, 0);
+        assert!(d2.restore_state(&snap));
+        assert_eq!(d2.plugged_size, 4 << 20);
+        assert_eq!(d2.requested(), 8 << 20);
+        let mut bad = VirtioMemCore::new(0x1000, 32 << 20, 2 << 20, 0, 0);
+        assert!(!bad.restore_state(&snap));
     }
 
     #[test]
