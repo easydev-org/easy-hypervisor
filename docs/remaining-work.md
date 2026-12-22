@@ -8,6 +8,11 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 4 验证（2026-12-22）**：全量 smoke `50931405960` **23/23**（含 Bliss/Hurd/ReactOS），
+> `ci` 50930280040 / `kvm-boot` 50930280151 对 `a22537a` 绿色；`030dbd7` 的 PCI blk direct-irqfd
+> 在 smoke 的 OVMF+q35+kernel/initrd 与真实 Linux 磁盘镜像（`disk-linux.raw`，2 次本地复现）上
+> 都无回归、0 I/O error。
+>
 > **Round 4（2026-12-21，`030dbd7`）**：PCI virtio-blk worker 的完成中断改用专用 KVM IRQFD + MSI
 > route（复用 vhost-user direct-irqfd 机制），日志确认 `direct irqfd registered dev=2 q=0 gsi=64
 > addr=0xfee00000`。input 基准加入内核时间戳延迟（EVIOCSCLOCKID=CLOCK_MONOTONIC，`lat_us` =
