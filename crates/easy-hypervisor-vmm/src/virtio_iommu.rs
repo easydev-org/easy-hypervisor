@@ -571,6 +571,20 @@ impl<M: GuestMem> IommuMem<M> {
     }
 }
 
+thread_local! {
+    /// Per-thread lock-free translation caches for `IommuView` (used on the virtio-blk worker
+    /// thread, which takes every descriptor/ring/data translation through this view). Keyed by a
+    /// process-unique view id (never an address: a freed view's address can be reused by a new
+    /// view) plus the mapping generation. Any MAP/UNMAP/attach/detach/reset bumps the generation
+    /// (under the state lock, and we re-read it under that lock when storing), so a hit is always
+    /// consistent with the current mapping table. Falls back to the mutex cache and then the
+    /// state lock on a miss; the mutex cache is still maintained for other threads.
+    static VIEW_PAGE: std::cell::RefCell<(u64, u64, u64, u64)> = const { std::cell::RefCell::new((0, 0, 0, 0)) };
+    static VIEW_RANGE: std::cell::RefCell<(u64, u64, u64, u64, u64)> = const { std::cell::RefCell::new((0, 0, 0, 0, 0)) };
+}
+
+static NEXT_VIEW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// A `GuestMem` view that translates every guest address through a virtio-iommu endpoint first.
 /// Used by background workers (virtio-blk io_uring) whose device sits behind a virtio-iommu, so
 /// ring/descriptor/data DMA all go through the guest-programmed IOVA mappings. Translation uses the
@@ -580,6 +594,8 @@ pub struct IommuView {
     endpoint: u32,
     state: Arc<Mutex<IommuState>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Unique id of this view instance for the per-thread cache key (0 is never allocated).
+    view_id: u64,
     cache: std::sync::Mutex<Option<(u64, u64, u64)>>,
     range_cache: std::sync::Mutex<Option<(u64, u64, u64, u64)>>,
 }
@@ -591,7 +607,8 @@ impl IommuView {
         state: Arc<Mutex<IommuState>>,
     ) -> Self {
         let generation = state.lock().unwrap_or_else(|e| e.into_inner()).generation.clone();
-        IommuView { inner, endpoint, state, generation,
+        let view_id = NEXT_VIEW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        IommuView { inner, endpoint, state, generation, view_id,
             cache: std::sync::Mutex::new(None),
             range_cache: std::sync::Mutex::new(None) }
     }
@@ -600,12 +617,22 @@ impl IommuView {
         let page = iova & !(PAGE_SIZE - 1);
         let off = iova - page;
         let gen0 = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        let id = self.view_id;
+        let hit = VIEW_PAGE.with(|c| {
+            let (tid, g, ip, pp) = *c.borrow();
+            if tid == id && g == gen0 && ip == page { Some(pp + off) } else { None }
+        });
+        if let Some(pa) = hit {
+            return Ok(pa);
+        }
         if let Some((g, ip, pp)) = *self.cache.lock().unwrap_or_else(|e| e.into_inner()) {
             if g == gen0 && ip == page {
+                VIEW_PAGE.with(|c| *c.borrow_mut() = (id, gen0, ip, pp));
                 return Ok(pp + off);
             }
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-read the generation under the state lock (see IommuMem::translate_cached).
         let gen = self.generation.load(std::sync::atomic::Ordering::Acquire);
         match st.translate(self.endpoint, iova) {
             Some(pa) => {
@@ -618,6 +645,7 @@ impl IommuView {
                 if let Some(base_pa) = st.translate(self.endpoint, page) {
                     if st.translate(self.endpoint, page + PAGE_SIZE - 1) == Some(base_pa + PAGE_SIZE - 1) {
                         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, page, base_pa));
+                        VIEW_PAGE.with(|c| *c.borrow_mut() = (id, gen, page, base_pa));
                     }
                 }
                 Ok(pa)
@@ -639,8 +667,19 @@ impl IommuView {
             return self.translate_cached(iova);
         }
         let gen0 = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        let id = self.view_id;
+        let hit = VIEW_RANGE.with(|c| {
+            let (tid, g, ciova, clen, cpa) = *c.borrow();
+            if tid == id && g == gen0 && iova >= ciova && iova + len as u64 <= ciova + clen {
+                Some(cpa + (iova - ciova))
+            } else { None }
+        });
+        if let Some(pa) = hit {
+            return Ok(pa);
+        }
         if let Some((g, ciova, clen, cpa)) = *self.range_cache.lock().unwrap_or_else(|e| e.into_inner()) {
             if g == gen0 && iova >= ciova && iova + len as u64 <= ciova + clen {
+                VIEW_RANGE.with(|c| *c.borrow_mut() = (id, gen0, ciova, clen, cpa));
                 return Ok(cpa + (iova - ciova));
             }
         }
@@ -652,6 +691,7 @@ impl IommuView {
         let last = iova + (len as u64 - 1);
         let store = |b: u64| {
             *self.range_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, iova, len as u64, b));
+            VIEW_RANGE.with(|c| *c.borrow_mut() = (id, gen, iova, len as u64, b));
             b
         };
         if st.translate(self.endpoint, iova) == Some(iova) && st.translate(self.endpoint, last) == Some(last) {

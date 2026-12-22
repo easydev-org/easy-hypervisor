@@ -122,6 +122,11 @@ pub struct Devices {
     pub(crate) pci_irqfds: std::collections::HashMap<u32, vmm_sys_util::eventfd::EventFd>,
     /// Per-GSI level-line asserted latch for the resample-based irqfd path.
     pub(crate) level_asserted: [bool; 48],
+    /// KVM_IRQFD registrations for userspace-IOAPIC2-routed GSIs (GSI >= 24): the eventfd plus
+    /// the MSI (addr, data) currently programmed in KVM's GSI routing table. Signalling the
+    /// eventfd delivers the completion directly from the kernel's eventfd wakeup path, avoiding
+    /// one KVM_SIGNAL_MSI ioctl per virtio-mmio completion (rng: one per 32-byte request).
+    pub(crate) ioapic2_irqfds: std::collections::HashMap<u32, (vmm_sys_util::eventfd::EventFd, u64, u32)>,
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     pub(crate) serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
     /// Set by the serial_in reader thread after pushing bytes; the per-exit IRQ drive only takes the
@@ -750,7 +755,12 @@ impl Devices {
             if level {
                 if let Some((addr, data)) = msi {
                     if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
-                        if signal_msi_raw(&ctx.vm, addr, data).is_ok() {
+                        let delivered = if gsi >= 24 {
+                            self.signal_ioapic2_irqfd(gsi, addr, data, ctx)
+                        } else {
+                            false
+                        };
+                        if delivered || signal_msi_raw(&ctx.vm, addr, data).is_ok() {
                             self.virtio_msi_latch[idx] = true;
                         }
                     }
@@ -781,6 +791,51 @@ impl Devices {
             self.level_asserted[idx] = false;
             let _ = ctx.vm.set_irq_line(gsi, false);
         }
+    }
+
+    /// Deliver an ioapic2-routed (GSI >= 24) interrupt through a KVM_IRQFD + MSI route instead of a
+    /// `KVM_SIGNAL_MSI` ioctl. The route mirrors the guest-programmed ioapic2 RTE; if the guest
+    /// reprogrammed the RTE (new vector/destination), the route is refreshed first (KVM's
+    /// `KVM_SET_GSI_ROUTING` updates the irqfd's cached routing entry). Returns true if the eventfd
+    /// was signalled; false lets the caller fall back to `signal_msi_raw`.
+    fn signal_ioapic2_irqfd(&mut self, gsi: u32, addr: u64, data: u32, ctx: &DevCtx) -> bool {
+        use std::os::unix::io::AsRawFd;
+        let mut need_route = true;
+        let mut need_register = false;
+        match self.ioapic2_irqfds.get(&gsi) {
+            Some((_, a, d)) => {
+                if *a == addr && *d == data {
+                    need_route = false;
+                }
+            }
+            None => need_register = true,
+        }
+        if need_route {
+            if let Err(e) = ctx.ctl.add_msi_route(&ctx.vm, gsi, addr, data) {
+                tracing::warn!(gsi, err = %e, "ioapic2 msi route failed");
+                return false;
+            }
+            if let Some((_, a, d)) = self.ioapic2_irqfds.get_mut(&gsi) {
+                *a = addr;
+                *d = data;
+            }
+        }
+        if need_register {
+            let efd = match vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
+                Ok(e) => e,
+                Err(_) => return false,
+            };
+            if let Err(e) = ctx.vm.register_irqfd(&efd, gsi) {
+                tracing::warn!(gsi, err = %e, "ioapic2 irqfd register failed");
+                return false;
+            }
+            tracing::info!(gsi, addr = format!("{addr:#x}"), data = format!("{data:#x}"), "ioapic2 irqfd registered");
+            self.ioapic2_irqfds.insert(gsi, (efd, addr, data));
+        }
+        let Some((efd, _, _)) = self.ioapic2_irqfds.get(&gsi) else { return false };
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: efd is a live eventfd owned by this Devices; the 8-byte write is the protocol.
+        unsafe { libc::write(efd.as_raw_fd(), one.as_ptr() as *const _, 8) == 8 }
     }
 
     /// Raise `gsi` by writing its registered KVM_IRQFD (which also wakes a HLT-parked vCPU). Returns

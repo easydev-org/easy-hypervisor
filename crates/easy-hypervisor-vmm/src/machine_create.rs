@@ -445,6 +445,7 @@ impl MicroVm {
                 gpu_irqfd: None,
                 pci_irqfd: None,
                 pci_irqfds: std::collections::HashMap::new(),
+                ioapic2_irqfds: std::collections::HashMap::new(),
                 level_asserted: [false; 48],
                 uart_irq: uart_irq.clone(),
                 uart,
