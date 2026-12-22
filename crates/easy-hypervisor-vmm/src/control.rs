@@ -12,6 +12,9 @@
 //! so the handler always targets the live VM.
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+
+/// Whether the KVM vCPU should answer forwarded IA32_MPERF/APERF RDMSR (macOS recipe).
+pub static MPERF_FIX: AtomicBool = AtomicBool::new(false);
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Per-VM control state. One instance per running VM; all fields are interior-mutable so the
@@ -306,6 +309,12 @@ impl VmContext {
                 }
             }
         }
+        // ALSO kick the BSP. MEASURED (macOS 15 installer reboot): the 0xCF9 write can come from an AP
+        // while the BSP spins in the old kernel with interrupts disabled; without a signal the BSP
+        // never leaves KVM_RUN, never sees reset_requested, and the VM hangs with half the CPUs reset
+        // (RIP ring showed the BSP still in the old kernel at 0xffffff80117938d8). SIGUSR1 makes
+        // KVM_RUN return EINTR so the BSP loop runs maybe_warm_reset().
+        self.kick_bsp();
     }
 
     /// Consume a pending one-shot reset request (BSP).

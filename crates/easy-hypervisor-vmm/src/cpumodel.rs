@@ -164,7 +164,21 @@ pub(crate) fn build_cpu_model(
             spec.vendor
         }
     };
-    let vendor = host_vendor;
+    // Explicit vendor override (qemu's `-cpu <model>,vendor=...`): a guest that keys off the
+    // vendor string (macOS XNU requires GenuineIntel; the qemu macOS recipe forces it) can pin it
+    // on any host. The string is the 12-byte CPUID.0 EBX/EDX/ECX triple, rejected unless ASCII.
+    let vendor = match feat.cpu_vendor.as_deref() {
+        Some(v) if v.len() == 12 && v.is_ascii() => {
+            let b = v.as_bytes();
+            // CPUID.0 order is EBX = chars 0..4, EDX = chars 4..8, ECX = chars 8..12.
+            [
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            ]
+        }
+        _ => host_vendor,
+    };
     out.push(ent(0x0, 0, [spec.max_basic, vendor[0], vendor[1], vendor[2]], 0));
 
     // ---- Leaf 1: identity + feature caps (capability AND) --------------------------------
@@ -319,7 +333,8 @@ pub(crate) fn build_cpu_model(
     out.push(ent(
         0x8000_0008,
         0,
-        [(48 << 8) | 46, spec.leaf_80000008_ebx, 0, 0],
+        // ECX[7:0] = NC (cores per package - 1); qemu sets this from the topology.
+        [(48 << 8) | 46, spec.leaf_80000008_ebx, ncpus.max(1) - 1, 0],
         0,
     ));
     if is_amd {
@@ -692,6 +707,31 @@ mod tests {
             assert_eq!(d0i.eax & !7, 0, "XCR0 clamped to x87|SSE|AVX");
             assert_eq!(d0a.eax & !7, 0, "XCR0 clamped on AMD host too");
         }
+    }
+
+    #[test]
+    fn cpu_vendor_override_pins_leaf0_on_any_host() {
+        // qemu parity: `-cpu Skylake-Client-v4,vendor=GenuineIntel` on an AMD host still presents
+        // GenuineIntel (macOS XNU refuses AuthenticAMD early in boot).
+        let feat = easy_hypervisor_config::CpuFeatures {
+            cpu_vendor: Some("GenuineIntel".to_string()),
+            ..Default::default()
+        };
+        let v = build_cpu_model(&amd_host(), true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false, &feat);
+        let l0 = find(&v, 0, 0);
+        assert_eq!([l0.ebx, l0.ecx, l0.edx], [0x756e_6547, 0x6c65_746e, 0x4965_6e69], "override wins over AMD host");
+        // No override: still the real host vendor.
+        let host = build(&amd_host(), CpuModel::SkylakeClientV4);
+        let l0 = find(&host, 0, 0);
+        assert_eq!([l0.ebx, l0.ecx, l0.edx], [0x6874_7541, 0x444d_4163, 0x6974_6e65]);
+        // Invalid vendor string (wrong length) is ignored, not a panic.
+        let bad = easy_hypervisor_config::CpuFeatures {
+            cpu_vendor: Some("Genuine".to_string()),
+            ..Default::default()
+        };
+        let v = build_cpu_model(&amd_host(), true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false, &bad);
+        let l0 = find(&v, 0, 0);
+        assert_eq!([l0.ebx, l0.ecx, l0.edx], [0x6874_7541, 0x444d_4163, 0x6974_6e65]);
     }
 
     #[test]

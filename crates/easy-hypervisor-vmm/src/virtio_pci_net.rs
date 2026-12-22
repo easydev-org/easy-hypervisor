@@ -115,6 +115,24 @@ impl VirtioPciNet {
         }
     }
 
+    /// Override the NIC MAC (from `[network] mac`). Must be called before the guest runs.
+    pub fn set_mac(&mut self, mac: [u8; 6]) {
+        self.core.set_mac(mac);
+    }
+
+    /// Attach a real host TAP backend (Linux bridge + DHCP/NAT on the host side).
+    pub fn attach_tap(&mut self, tap: crate::tap::Tap) {
+        self.core.attach_tap(tap);
+    }
+
+    /// Start the TAP reader thread; received frames land in the core's rx_inbox and are pumped
+    /// into the guest RX queue by `poll_net` on every run-loop pass.
+    pub fn spawn_tap_reader(&self, wake: impl Fn() + Send + 'static) {
+        if let (Some(tap), Some(inbox)) = (self.core.tap.as_ref(), self.core.rx_inbox.as_ref()) {
+            tap.spawn_reader(inbox.clone(), wake);
+        }
+    }
+
     /// Enable the in-process slirp-style TCP forwarder so the guest can reach a host-local TCP service
     /// at `10.0.2.2:<host_port>` (used for the reverse agent on 47590). No real tap needed.
     pub fn enable_forwarder(&mut self, host_port: u16) {
@@ -133,6 +151,14 @@ impl VirtioPciNet {
         self.core.configure_slirp(forwards, dns);
     }
 
+    /// Add another guest-visible TCP port (e.g. the host HTTP share's port) to the in-process
+    /// forwarder, so the guest can reach it at 10.0.2.2:<port> / 172.30.0.1:<port> without a tap.
+    pub fn add_forward(&mut self, listen_port: u16, target: crate::net_forward::ForwardTarget) {
+        if let Some(f) = self.core.forwarder.as_mut() {
+            f.add_forward_target(listen_port, target);
+        }
+    }
+
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
         let qi = (self.queue_select as usize).min(self.core.queues.len() - 1);
@@ -147,7 +173,12 @@ impl VirtioPciNet {
             queue_select: self.queue_select,
         };
         let snap = QueueSnap {
-            size: q.num,
+            // Report the ring's REAL default (virtio_ring::QUEUE_MAX) when the driver has not
+            // written QueueNum: the ring walker uses qsize()==QUEUE_MAX, and a driver that trusts
+            // the reported queue_size (macOS AppleVirtIO) sizes its own ring from it. Reporting the
+            // shared 128 here made AppleVirtIOQueue::getTransaction read used entries past its ring
+            // (RAX=0x81..0x2ca) and page-fault on NULL.
+            size: if q.num == 0 { QUEUE_MAX } else { q.num },
             ready: q.ready,
             msix_vector: self.queue_msix_vector[qi],
             notify_off: qi as u16,
@@ -289,12 +320,12 @@ impl VirtioPciNet {
         let mut img = [0u8; 0x100];
         match offset {
             0x00..=0x03 => {
-                let v = if self.legacy_devfeat_read == 0 {
-                    (self.legacy_device_features() & 0xffff_ffff) as u32
-                } else {
-                    (self.legacy_device_features() >> 32) as u32
-                };
-                self.legacy_devfeat_read ^= 1;
+                // Legacy 0.9.5 DeviceFeatures is a single 32-bit register: the LOW half of the
+                // offered feature set. Do NOT toggle low/high per read: MEASURED on Windows Server
+                // 2025's NetKVM, the driver reads 0x00 once, resets the device, then re-reads 0x00
+                // during init — the second read returned the HIGH half (0), so no features were
+                // negotiated and TX was never notified.
+                let v = (self.legacy_device_features() & 0xffff_ffff) as u32;
                 img[0..4].copy_from_slice(&v.to_le_bytes());
             }
             0x04..=0x07 => {
@@ -465,6 +496,29 @@ impl PciDeviceInfo for VirtioPciNet {
     }
     fn iommu_kind(&self) -> Option<&'static str> {
         Some("virtio-net")
+    }
+    /// Warm reset (0xCF9): return to power-on state so the post-reboot driver probe starts clean.
+    fn reset(&mut self) {
+        self.core.tp = crate::virtio_mmio::Transport::new();
+        let nq = (self.core.queue_pairs as usize) * 2 + 1;
+        self.core.queues = (0..nq).map(|_| Queue::new()).collect();
+        self.core.rx_pending.clear();
+        self.core.irq_pending = false;
+        self.core.deassert = false;
+        self.queue_select = 0;
+        self.msix_config = 0xffff;
+        self.msix_enable = false;
+        self.msix_function_mask = false;
+        self.msix_table = [MsixEntry::default(); MSIX_ENTRIES];
+        self.queue_msix_vector = vec![0xffff; nq];
+        self.pending_msi.clear();
+        self.legacy_irq = false;
+        self.legacy_irq_asserted = false;
+        self.legacy_isr = 0;
+        self.legacy_devfeat_read = 0;
+        self.legacy_guestfeat_write = 0;
+        self.legacy_guest_features = 0;
+        self.legacy_queue_select = 0;
     }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
         self.irq = policy;
@@ -715,12 +769,18 @@ impl VirtioPciNet {
         // Fast path: nothing can be pending if there is no forwarder/slirp session/rx_pending. This
         // walks the per-exit PCI poll loop, so skipping the Instant::now() + mutex work matters on
         // exit-heavy workloads (serial, blk).
-        if self.core.rx_pending.is_empty() && self.core.forwarder.as_ref().map(|f| f.idle()).unwrap_or(true)
+        if self.core.rx_pending.is_empty()
+            && !self.core.tap_rx_pending()
+            && self.core.forwarder.as_ref().map(|f| f.idle()).unwrap_or(true)
             && self.core.slirp.idle()
         {
             return false;
         }
         let mut delivered = self.core.pump_forwarder(mem);
+        // REAL TAP: deliver frames the host reader thread received into the guest RX queue.
+        if self.core.pump_tap_rx(mem) {
+            delivered = true;
+        }
         // Flush any frames stranded in rx_pending (e.g. a DHCP OFFER produced during TX while the
         // guest's RX ring was momentarily empty). Without this they wait for the guest's NEXT
         // transmit, which starves DHCP: the guest is waiting for exactly this reply.

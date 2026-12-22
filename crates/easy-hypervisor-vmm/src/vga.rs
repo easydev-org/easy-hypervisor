@@ -19,6 +19,89 @@ use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 pub const VGA_DISPI_INDEX: u16 = 0x1CE;
 pub const VGA_DISPI_DATA: u16 = 0x1CF;
 
+/// Global mirror of the RAM-backed framebuffer, so a screenshot handler can call `refresh()` without
+/// a handle to the `Vga` device (which lives boxed inside the PCI bridge behind a lock).
+static RAMFB: std::sync::Mutex<Option<RamFbMirror>> = std::sync::Mutex::new(None);
+
+struct RamFbMirror {
+    fb: crate::framebuffer::SharedFb,
+    mem: std::sync::Arc<vm_memory::GuestMemoryMmap>,
+    base: u64,
+    alt_mem: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>>,
+    alt_base: u64,
+    width: u32,
+    height: u32,
+    bpp: u32,
+}
+
+/// Re-blit the live guest framebuffer into the shared screenshot framebuffer. No-op unless a
+/// RAM-backed VGA is registered. Called by the daemon before encoding screen.png (the guest writes
+/// RAM-backed pixels with no device callback, so nothing else triggers a sync).
+pub fn refresh() {
+    let guard = match RAMFB.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let m = match guard.as_ref() {
+        Some(m) => m,
+        None => return,
+    };
+    if m.width == 0 || m.height == 0 || m.bpp == 0 {
+        return;
+    }
+    let (w, h, bpp) = (m.width, m.height, m.bpp);
+    let row = w as usize * (bpp / 8).max(1) as usize;
+    let need = row * h as usize;
+    use vm_memory::{Bytes, GuestAddress};
+    let mut src = vec![0u8; need];
+    if m.mem.read_slice(&mut src, GuestAddress(m.base)).is_err() {
+        return;
+    }
+    // OpenCore programs BAR0 first to 0x80000000 (XNU console), then 0xC0000000 (WindowServer).
+    // Read both windows and use whichever holds a real frame.
+    if let Some(alt) = &m.alt_mem {
+        let nz_primary = src.iter().filter(|&&b| b != 0).count();
+        let mut alt_src = vec![0u8; need];
+        if alt.read_slice(&mut alt_src, GuestAddress(m.alt_base)).is_ok() {
+            let nz_alt = alt_src.iter().filter(|&&b| b != 0).count();
+            if nz_alt > nz_primary {
+                src = alt_src;
+            }
+        }
+    }
+    let mut fb = match m.fb.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    let need32 = (w * h * 4) as usize;
+    if fb.pixels.len() != need32 {
+        fb.pixels.resize(need32, 0);
+    }
+    fb.width = w;
+    fb.height = h;
+    for i in 0..(w * h) as usize {
+        let d = i * 4;
+        if bpp == 32 {
+            if d + 4 <= src.len() && d + 4 <= need32 {
+                fb.pixels[d..d + 4].copy_from_slice(&src[d..d + 4]);
+            }
+        } else if bpp == 16 {
+            let so = i * 2;
+            if so + 2 <= src.len() && d + 4 <= need32 {
+                let v = u16::from_le_bytes([src[so], src[so + 1]]);
+                let r = ((v >> 11) & 0x1f) as u8;
+                let g = ((v >> 5) & 0x3f) as u8;
+                let b = (v & 0x1f) as u8;
+                fb.pixels[d] = (b << 3) | (b >> 2);
+                fb.pixels[d + 1] = (g << 2) | (g >> 4);
+                fb.pixels[d + 2] = (r << 3) | (r >> 2);
+                fb.pixels[d + 3] = 0xff;
+            }
+        }
+    }
+    fb.generation = fb.generation.wrapping_add(1);
+}
+
 // Bochs dispi register indices we model.
 const DISPI_ID: u16 = 0x0;
 const DISPI_XRES: u16 = 0x1;
@@ -168,6 +251,12 @@ pub struct Vga {
     /// Feature-control latch (0x3DA/0x3BA high bits toggling): emulated via a counter so a guest that
     /// polls bit3 (vertical retrace) to synchronize palette writes eventually sees both states.
     retrace_toggle: bool,
+    /// RAM-backed linear framebuffer (macOS WindowServer): BAR0 pre-based at `ramfb_base` and backed
+    /// by a KVM guest-RAM slot, so pixel writes are plain RAM stores with no MMIO trap.
+    fb_mem: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>>,
+    ramfb_base: u64,
+    alt_mem: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>>,
+    alt_base: u64,
 }
 
 impl Vga {
@@ -216,6 +305,10 @@ impl Vga {
             dac: [[0u8; 3]; 256],
             misc_out: 0,
             retrace_toggle: false,
+            fb_mem: None,
+            ramfb_base: 0,
+            alt_mem: None,
+            alt_base: 0,
             sync_mode: std::sync::Arc::new(std::sync::Mutex::new((w, h, 32))),
         };
 
@@ -394,6 +487,77 @@ impl Vga {
         }
     }
 
+    /// Build a VGA whose linear framebuffer BAR0 lives in a RAM-backed KVM slot at `fb_base`
+    /// (and an optional alternate BAR0 window), with the screenshot mirror registered.
+    pub fn new_ram_backed2(
+        fb_mem: std::sync::Arc<vm_memory::GuestMemoryMmap>,
+        fb_base: u64,
+        alt_mem: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>>,
+        alt_base: u64,
+    ) -> Self {
+        let mut v = Self::new();
+        v.fb_mem = Some(fb_mem.clone());
+        v.ramfb_base = fb_base;
+        v.alt_mem = alt_mem.clone();
+        v.alt_base = alt_base;
+        if let Ok(mut g) = RAMFB.lock() {
+            *g = Some(RamFbMirror {
+                fb: v.fb.clone(),
+                mem: fb_mem,
+                base: fb_base,
+                alt_mem,
+                alt_base,
+                width: v.width,
+                height: v.height,
+                bpp: v.bpp,
+            });
+        }
+        v
+    }
+
+    fn is_ram_backed(&self) -> bool {
+        self.fb_mem.is_some()
+    }
+
+    fn publish_mode(&self) {
+        if !self.is_ram_backed() {
+            return;
+        }
+        if let Ok(mut g) = RAMFB.lock() {
+            if let Some(m) = g.as_mut() {
+                m.width = self.width;
+                m.height = self.height;
+                m.bpp = self.bpp;
+            }
+        }
+    }
+
+    /// Read `len` bytes of the current framebuffer at `off` (BAR0 offset). When RAM-backed this reads
+    /// the guest RAM slot; otherwise the trapped host LFB.
+    fn fb_bytes(&self, off: usize, len: usize) -> Vec<u8> {
+        if let Some(mem) = &self.fb_mem {
+            use vm_memory::{Bytes, GuestAddress};
+            let mut buf = vec![0u8; len];
+            if mem.read_slice(&mut buf, GuestAddress(self.ramfb_base + off as u64)).is_err() {
+                return vec![0u8; len];
+            }
+            if let Some(alt) = &self.alt_mem {
+                let mut alt_buf = vec![0u8; len];
+                if alt.read_slice(&mut alt_buf, GuestAddress(self.alt_base + off as u64)).is_ok() {
+                    let nz_a = alt_buf.iter().filter(|&&b| b != 0).count();
+                    let nz_p = buf.iter().filter(|&&b| b != 0).count();
+                    if nz_a > nz_p {
+                        return alt_buf;
+                    }
+                }
+            }
+            return buf;
+        }
+        let lg = self.lfb.lock().unwrap_or_else(|e| e.into_inner());
+        lg.get(off..off.saturating_add(len)).map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![0u8; len])
+    }
+
     pub fn fb(&self) -> crate::framebuffer::SharedFb {
         self.fb.clone()
     }
@@ -502,6 +666,7 @@ impl Vga {
             f.generation = f.generation.wrapping_add(1);
         }
         if let Ok(mut m) = self.sync_mode.lock() { *m = (w, h, bpp); }
+        self.publish_mode();
         tracing::info!(w, h, bpp, "VGA: Bochs VBE mode set");
     }
 
@@ -511,9 +676,10 @@ impl Vga {
         if w == 0 || h == 0 {
             return;
         }
-        // Take the LFB lock once for the whole copy: every read below goes through this guard.
-        let lfb_g = self.lfb.lock().unwrap_or_else(|e| e.into_inner());
-        let lfb: &[u8] = &lfb_g;
+        // Copy the guest-written LFB (RAM slot when RAM-backed, else the trapped host Vec).
+        let src_len = (w * h * (bpp / 8).max(1)) as usize;
+        let src = self.fb_bytes(0, src_len);
+        let lfb: &[u8] = &src;
         let mut guard = match self.fb.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -615,6 +781,11 @@ impl PciDeviceInfo for Vga {
     fn revision(&self) -> u8 {
         0x02
     }
+    fn expansion_rom(&self) -> Option<&'static [u8]> {
+        // VGA option ROM with a VBE mode table (SeaVGABIOS stdvga), exposed via config 0x30 so
+        // firmware/OpenCore can run it and obtain a real VBE linear framebuffer.
+        Some(include_bytes!("../res/vgabios-stdvga.bin"))
+    }
     fn rom_bar(&self) -> u32 {
         // Point the ROM BAR at the HIGH staging copy of the vgabios (see VGA_ROM_STAGE_ADDR). SeaBIOS's
         // map_pcirom() reads this, copies the ROM down to 0xC0000, and runs it to install int10/VBE.
@@ -632,7 +803,12 @@ impl PciDeviceInfo for Vga {
         // and drives the dispi registers through mapped+0x500 (and the attribute controller at
         // mapped+0x400); with the old 0x40-byte I/O BAR it logged "Bochs: invalid access ranges
         // (size 0x40)" and the display stayed black.
-        vec![Bar::mem(LFB_SIZE as u64), Bar::mem(0), Bar::mem(0x1000)]
+        let mut bar0 = Bar::mem(LFB_SIZE as u64);
+        if self.is_ram_backed() {
+            // Pre-base BAR0 at the KVM RAM slot so the guest's linear framebuffer IS that slot.
+            bar0.base = self.ramfb_base;
+        }
+        vec![bar0, Bar::mem(0), Bar::mem(0x1000)]
     }
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
         if bar == 1 {
@@ -682,10 +858,8 @@ impl PciDeviceInfo for Vga {
             return;
         }
         let o = offset as usize;
-        let lg = self.lfb.lock().unwrap_or_else(|e| e.into_inner());
-        for (k, b) in data.iter_mut().enumerate() {
-            *b = lg.get(o + k).copied().unwrap_or(0);
-        }
+        let bytes = self.fb_bytes(o, data.len());
+        data.copy_from_slice(&bytes);
     }
     fn vga_dispi(&mut self, is_index: bool, write: bool, val: u16) -> Option<u16> {
         if is_index {

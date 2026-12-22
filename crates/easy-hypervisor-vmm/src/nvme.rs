@@ -181,6 +181,29 @@ impl Nvme {
 }
 
 impl PciDeviceInfo for Nvme {
+    /// Warm reset (0xCF9): controller back to power-on (CC.EN=0, admin/IO queues gone).
+    fn reset(&mut self) {
+        self.cc = 0;
+        self.csts = 0;
+        self.aqa = 0;
+        self.asq = 0;
+        self.acq = 0;
+        self.int_mask = 0;
+        self.irq_pending = false;
+        self.intx_asserted = false;
+        self.initiated = false;
+        self.msi_enabled = false;
+        self.msi_addr = 0;
+        self.msi_data = 0;
+        self.pending_msi = None;
+        self.pending_aer = None;
+        for q in self.sqs.iter_mut() {
+            *q = Sq::default();
+        }
+        for q in self.cqs.iter_mut() {
+            *q = Cq::default();
+        }
+    }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
         self.irq = policy;
         if !self.irq.allow_msi {

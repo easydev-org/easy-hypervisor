@@ -23,6 +23,14 @@ pub fn from_kvm<'a>(ex: VcpuExit<'a>) -> Exit<'a> {
         VcpuExit::X86Rdmsr(r) => Exit::MsrRead { index: r.index, error: *r.error as u32 },
         VcpuExit::IrqWindowOpen | VcpuExit::Intr | VcpuExit::Debug(_) => Exit::Yield,
         VcpuExit::InternalError => Exit::InternalError("kvm internal error"),
+        VcpuExit::FailEntry(reason, cpu) => {
+            tracing::warn!(reason, cpu, "KVM_EXIT_FAIL_ENTRY (KVM refused to enter the guest)");
+            Exit::Other(kvm_exit_code(&VcpuExit::FailEntry(reason, cpu)))
+        }
+        VcpuExit::Exception => {
+            tracing::warn!("KVM_EXIT_EXCEPTION");
+            Exit::Other(kvm_exit_code(&VcpuExit::Exception))
+        }
         other => Exit::Other(kvm_exit_code(&other)),
     }
 }
@@ -142,6 +150,7 @@ impl Vm for KvmVm {
                 is_bsp: id == 0,
                 reset_gen_seen: crate::control::active().reset_gen.load(std::sync::atomic::Ordering::SeqCst),
                 ctl: crate::control::active(),
+                mperf_fix: crate::control::MPERF_FIX.load(std::sync::atomic::Ordering::Relaxed),
             })
             .map_err(|e| HvError::Backend(format!("KVM_CREATE_VCPU: {e}")))
     }
@@ -158,18 +167,37 @@ pub struct KvmVcpu {
     reset_gen_seen: u64,
     /// Per-VM control context (reset generation / device-reset flag).
     ctl: std::sync::Arc<crate::control::VmContext>,
+    /// Answer forwarded IA32_MPERF/APERF (0xE7/0xE8) RDMSR with a monotonic value (macOS XNU
+    /// derives the CPU/TSC frequency from them), and accept/ignore the matching WRMSR.
+    mperf_fix: bool,
 }
 
 impl KvmVcpu {
     /// Wrap an existing KVM vCPU fd (used to run an already-configured AP through the generic loop).
     pub fn from_vcpu_fd(vcpu: VcpuFd, ctl: std::sync::Arc<crate::control::VmContext>) -> Self {
         let reset_gen_seen = ctl.reset_gen.load(std::sync::atomic::Ordering::SeqCst);
-        KvmVcpu { vcpu, is_bsp: true, reset_gen_seen, ctl }
+        KvmVcpu {
+            vcpu,
+            is_bsp: true,
+            reset_gen_seen,
+            ctl,
+            mperf_fix: crate::control::MPERF_FIX.load(std::sync::atomic::Ordering::Relaxed),
+        }
     }
     /// Wrap an AP vCPU fd (not the BSP: never jumps to the reset vector; parks on warm reset).
     pub fn from_ap_vcpu_fd(vcpu: VcpuFd, ctl: std::sync::Arc<crate::control::VmContext>) -> Self {
         let reset_gen_seen = ctl.reset_gen.load(std::sync::atomic::Ordering::SeqCst);
-        KvmVcpu { vcpu, is_bsp: false, reset_gen_seen, ctl }
+        KvmVcpu {
+            vcpu,
+            is_bsp: false,
+            reset_gen_seen,
+            ctl,
+            mperf_fix: crate::control::MPERF_FIX.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+    /// Enable the IA32_MPERF/APERF RDMSR fix-up (macOS). Disabled by default.
+    pub fn set_mperf_fix(&mut self, on: bool) {
+        self.mperf_fix = on;
     }
     /// Borrow the underlying KVM vCPU fd.
     pub fn vcpu_fd(&self) -> &VcpuFd {
@@ -214,6 +242,7 @@ impl KvmVcpu {
         s.cr0 = 0;
         s.cr3 = 0;
         s.cr4 = 0;
+        s.cr8 = 0;
         s.efer = 0;
         s.gdt.base = 0;
         s.gdt.limit = 0;
@@ -224,6 +253,13 @@ impl KvmVcpu {
         r.rip = 0xFFF0;
         r.rflags = 0x2;
         self.vcpu.set_regs(&r)?;
+        // (device-model reset happens on the guest's 0xCF9 write itself, see device_io.rs)
+        if self.is_bsp {
+            let mp = kvm_bindings::kvm_mp_state {
+                mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE,
+            };
+            let _ = self.vcpu.set_mp_state(mp);
+        }
         Ok(())
     }
 
@@ -266,6 +302,12 @@ impl KvmVcpu {
     }
 }
 
+/// Monotonic MPERF/APERF counter for the macOS RDMSR fix-up.
+fn mperf_value() -> u64 {
+    static T: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    T.fetch_add(1000, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Vcpu for KvmVcpu {
     fn run(&mut self) -> Result<crate::hv::Exit<'_>, HvError> {
         self.maybe_warm_reset();
@@ -280,38 +322,46 @@ impl Vcpu for KvmVcpu {
     fn run_owned(&mut self) -> Result<crate::hv::OwnedExit, HvError> {
         use crate::hv::OwnedExit;
         self.maybe_warm_reset();
-        // Run, copy the exit out (data borrowed from kvm_run's mmap), release the borrow, return owned.
-        let owned = match self.vcpu.run() {
-            Ok(kvm_ioctls::VcpuExit::IoIn(port, data)) => {
-                OwnedExit::PioIn { port, data: data.to_vec() }
+        loop {
+            match self.vcpu.run() {
+                Ok(kvm_ioctls::VcpuExit::X86Rdmsr(e)) if self.mperf_fix => {
+                    let val: u64 = match e.index { 0xe7 | 0xe8 => mperf_value(), _ => 0 };
+                    let kr = self.vcpu.get_kvm_run();
+                    // SAFETY: exit_reason is KVM_EXIT_X86_RDMSR; write only .msr.data.
+                    unsafe { kr.__bindgen_anon_1.msr.data = val; }
+                    continue;
+                }
+                Ok(kvm_ioctls::VcpuExit::X86Wrmsr(_)) if self.mperf_fix => continue,
+                Ok(kvm_ioctls::VcpuExit::IoIn(port, data)) => {
+                    return Ok(OwnedExit::PioIn { port, data: data.to_vec() })
+                }
+                Ok(kvm_ioctls::VcpuExit::IoOut(port, data)) => {
+                    return Ok(OwnedExit::PioOut { port, data: data.to_vec() })
+                }
+                Ok(kvm_ioctls::VcpuExit::MmioRead(addr, data)) => {
+                    return Ok(OwnedExit::MmioRead { addr, data: data.to_vec() })
+                }
+                Ok(kvm_ioctls::VcpuExit::MmioWrite(addr, data)) => {
+                    return Ok(OwnedExit::MmioWrite { addr, data: data.to_vec() })
+                }
+                Ok(kvm_ioctls::VcpuExit::Hlt) => return Ok(OwnedExit::Hlt),
+                Ok(kvm_ioctls::VcpuExit::Shutdown) => return Ok(OwnedExit::Shutdown),
+                Ok(kvm_ioctls::VcpuExit::X86Wrmsr(w)) => {
+                    return Ok(OwnedExit::MsrWrite { index: w.index, data: w.data })
+                }
+                Ok(kvm_ioctls::VcpuExit::X86Rdmsr(r)) => {
+                    return Ok(OwnedExit::MsrRead { index: r.index, error: *r.error as u32 })
+                }
+                Ok(kvm_ioctls::VcpuExit::IrqWindowOpen)
+                | Ok(kvm_ioctls::VcpuExit::Intr)
+                | Ok(kvm_ioctls::VcpuExit::Debug(_)) => return Ok(OwnedExit::Yield),
+                Ok(kvm_ioctls::VcpuExit::InternalError) => return Ok(OwnedExit::InternalError),
+                Ok(_) => return Ok(OwnedExit::Other(255)),
+                Err(e) if e.errno() == libc::EINTR => return Err(HvError::Interrupted),
+                Err(e) if e.errno() == libc::EAGAIN => return Err(HvError::NotReady),
+                Err(e) => return Err(HvError::Backend(format!("KVM_RUN: {e}"))),
             }
-            Ok(kvm_ioctls::VcpuExit::IoOut(port, data)) => {
-                OwnedExit::PioOut { port, data: data.to_vec() }
-            }
-            Ok(kvm_ioctls::VcpuExit::MmioRead(addr, data)) => {
-                OwnedExit::MmioRead { addr, data: data.to_vec() }
-            }
-            Ok(kvm_ioctls::VcpuExit::MmioWrite(addr, data)) => {
-                OwnedExit::MmioWrite { addr, data: data.to_vec() }
-            }
-            Ok(kvm_ioctls::VcpuExit::Hlt) => OwnedExit::Hlt,
-            Ok(kvm_ioctls::VcpuExit::Shutdown) => OwnedExit::Shutdown,
-            Ok(kvm_ioctls::VcpuExit::X86Wrmsr(w)) => {
-                OwnedExit::MsrWrite { index: w.index, data: w.data }
-            }
-            Ok(kvm_ioctls::VcpuExit::X86Rdmsr(r)) => {
-                OwnedExit::MsrRead { index: r.index, error: *r.error as u32 }
-            }
-            Ok(kvm_ioctls::VcpuExit::IrqWindowOpen)
-            | Ok(kvm_ioctls::VcpuExit::Intr)
-            | Ok(kvm_ioctls::VcpuExit::Debug(_)) => OwnedExit::Yield,
-            Ok(kvm_ioctls::VcpuExit::InternalError) => OwnedExit::InternalError,
-            Ok(_) => OwnedExit::Other(255),
-            Err(e) if e.errno() == libc::EINTR => return Err(HvError::Interrupted),
-            Err(e) if e.errno() == libc::EAGAIN => return Err(HvError::NotReady),
-            Err(e) => return Err(HvError::Backend(format!("KVM_RUN: {e}"))),
-        };
-        Ok(owned)
+        }
     }
 
     fn commit_read(&mut self, data: &[u8]) {

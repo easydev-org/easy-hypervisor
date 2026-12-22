@@ -29,6 +29,8 @@ pub struct Devices {
     pub(crate) dma: dma::Dma8237,
     /// ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604); pc machine's ACPI init uses it.
     pub(crate) acpi_pm: acpi_pm::AcpiPm,
+    /// q35 CPU hotplug I/O block at 0x0CD8 (CPU present bitmap / modern selector+flags).
+    pub(crate) cpu_hotplug: cpu_hotplug::CpuHotplug,
     /// ACPI Generic Event Device (microvm): poweroff/reset via the hw-reduced ACPI path.
     pub(crate) ged: ged::Ged,
     /// Second IOAPIC (microvm): userspace-emulated at 0xfed00000; its RTEs deliver GSI 24+ as MSI.
@@ -87,11 +89,6 @@ pub struct Devices {
     /// for its timer (Haiku's kernel idles in `hlt`) is only woken by an irqfd write, not by
     /// KVM_IRQ_LINE, so advance_pit must raise IRQ0 through this fd in kernel-irqchip mode.
     pub(crate) pit_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
-    /// PS/2 keyboard IRQ (GSI1) irqfd. The i8042 holds OBF high until the guest drains port 0x60, and
-    /// a guest that has HLTed waiting for a keystroke is only woken by an irqfd write, not by
-    /// KVM_IRQ_LINE. KolibriOS's boot menu sits in `hlt` polling for a key or its 5s timeout and never
-    /// saw IRQ1, so the menu froze forever. Registered in run() alongside the PIT/serial lines.
-    pub(crate) kbd_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// COM1 serial IRQ (GSI4) irqfd. KVM_IRQ_LINE cannot wake a HLT-parked vCPU, and Hurd's console/
     /// syslogd block waiting on the serial IRQ while idle -> we must wake via an irqfd edge, exactly
     /// like the PIT (GSI2). Without this, Hurd's console server RPCs time out at runlevel 2.
@@ -896,8 +893,6 @@ impl Devices {
             self.pci_irqfd.as_ref()
         } else if gsi == 2 {
             self.pit_irqfd.as_ref()
-        } else if gsi == 1 {
-            self.kbd_irqfd.as_ref()
         } else if gsi == 4 {
             self.serial_irqfd.as_ref()
         } else if let Some(fd) = self.pci_irqfds.get(&gsi) {
@@ -974,7 +969,8 @@ impl Devices {
         if ns == 0 {
             return false;
         }
-        let fired = self.cmos.advance_periodic(ns);
+        let hpet_legacy = self.hpet_enabled && self.hpet.legacy_mode();
+        let fired = self.cmos.advance_periodic(ns) && !hpet_legacy;
         if fired {
             if ctx.split_irqchip {
                 self.pit_pic.set_line(8, true);
@@ -1006,6 +1002,16 @@ impl Devices {
         let mut fired = false;
         for (addr, data) in pend {
             let _ = signal_msi_raw(&ctx.vm, addr, data as u32);
+            fired = true;
+        }
+        // Legacy-route / GSI-field comparator interrupts (Windows' HPET HAL): timer0 -> IRQ0.
+        // Legacy-route HPET timer0 is IRQ0 -> IOAPIC pin 2, which in kernel-irqchip mode is
+        // routed as GSI 0 (GSI 2 is the unrouted PIC cascade pin). Map it like the PIT tick.
+        let gsis = self.hpet.take_pending_gsi();
+        for gsi in gsis {
+            let g = if !ctx.split_irqchip && gsi == 2 { 0 } else { gsi };
+            self.inject_irq(g, true, ctx);
+            self.inject_irq(g, false, ctx);
             fired = true;
         }
         fired
@@ -1176,17 +1182,7 @@ impl Devices {
             let have_input = !evs.is_empty();
             for ev in evs {
                 let _ = &ev;
-                // Also feed the PS/2 controller (i8042) so guests that read the keyboard through the
-                // real controller — notably a kernel debugger (Haiku KDL), a BIOS setup menu, or any
-                // text-mode prompt — actually receive keystrokes. virtio-input alone only reaches a
-                // guest that has bound the virtio-input driver; a pre-boot/BIOS/KDL context reads
-                // 0x60. Map the Linux KEY_* code to a PS/2 set-1 scan code on key-down.
-                if ev.type_ == 1 /* EV_KEY */ && ev.value != 0 {
-                    let sc = linux_keycode_to_ps2(ev.code);
-                    if sc != 0 {
-                        self.i8042.push_key(sc);
-                    }
-                }
+                // The xHCI USB HID controller is the only keyboard/pointer path (no PS/2 injection).
                 #[cfg(feature = "dev-virtio-input")]
                 for (_, d) in self.virtio.iter_mut() {
                     d.push_input(ev.clone());
@@ -1200,21 +1196,6 @@ impl Devices {
             }
             #[cfg(not(feature = "dev-virtio-input"))]
             let _ = have_input;
-        }
-        // PS/2 keyboard IRQ (IRQ1 = GSI1): a true level line. OBF stays high while the i8042
-        // holds output bytes and drops when the guest drains port 0x60; qemu drives IRQ1 from that
-        // level (no periodic edge re-assert). In split mode the userspace 8259 owns IRQ1 and the
-        // run loop drains pending_vector(); in kernel mode inject_irq drives the resample irqfd.
-        {
-            let has = self.i8042.has_output();
-            if ctx.split_irqchip {
-                self.pit_pic.set_line(1, has);
-                while let Some(vec) = self.pit_pic.pending_vector() {
-                    let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
-                }
-            } else {
-                self.inject_irq(1, has, ctx);
-            }
         }
         // COM1 serial IRQ (GSI4): level line driven by the UART model's irq flag; lowered when the
         // guest reads IIR. inject_irq is idempotent on a steady level.
@@ -1304,35 +1285,5 @@ impl Devices {
         // here that MSI sat in pending_msi until the guest's NEXT MMIO exit, so an idle guest never
         // saw its RX completion (OpenBSD's dhcpleased ignored ~7/8 OFFERs and re-DISCOVERed).
         self.drain_pci_msi(ctx);
-    }
-}
-
-
-/// Map a Linux input KEY_* code (as used by virtio-input events and /api/command key) to a PS/2
-/// set-1 scan code, for injecting into the emulated 8042 so BIOS/loader/KDL text input works. Only
-/// the common text-editing/menu keys are mapped; unknown keys return 0 (ignored). Extended keys
-/// (arrows etc.) would need the 0xE0 prefix, omitted here.
-fn linux_keycode_to_ps2(code: u16) -> u8 {
-    match code {
-        1 => 0x01,  // ESC
-        2..=11 => [0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b][(code-2) as usize], // 1..0
-        12 => 0x0c, // -
-        13 => 0x0d, // =
-        14 => 0x0e, // backspace
-        15 => 0x0f, // tab
-        16..=25 => [0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19][(code-16) as usize], // q..p
-        26 => 0x1a, 27 => 0x1b, 28 => 0x1c, 29 => 0x1d, // [ ] enter ctrl
-        30 => 0x1e, 31 => 0x1f, 32 => 0x20, 33 => 0x21, 34 => 0x22, // a s d f g
-        35 => 0x23, 36 => 0x24, 37 => 0x25, 38 => 0x26, // h j k l
-        39 => 0x27, 40 => 0x28, // ; '
-        41 => 0x29, 42 => 0x2a, // ` shift-l
-        43 => 0x2b, // backslash
-        44..=50 => [0x2c,0x2d,0x2e,0x2f,0x30,0x31,0x32][(code-44) as usize], // z x c v b n m
-        51 => 0x33, 52 => 0x34, 53 => 0x35, // , . /
-        55 => 0x37, // keypad *
-        56 => 0x38, // alt-l
-        57 => 0x39, // space
-        58 => 0x3a, // caps
-        _ => 0,
     }
 }

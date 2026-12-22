@@ -619,23 +619,16 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
         },
         "key" => {
             let k = req.get("key").and_then(|v| v.as_str()).unwrap_or("");
-            // xHCI USB HID keyboard (Windows/macOS): map the common keys to HID key events.
+            // xHCI USB HID keyboard (Windows/macOS): map single chars, named keys and
+            // "+"-joined combos (e.g. "ctrl+alt+del") to HID boot-keyboard reports.
             // No-op when the machine has no xHCI device.
-            let ch = match k.to_ascii_lowercase().as_str() {
-                "ret" | "enter" | "return" => Some('\n'),
-                "space" => Some(' '),
-                "tab" => Some('\t'),
-                "backspace" | "bs" => Some('\u{8}'),
-                s if s.chars().count() == 1 => s.chars().next(),
-                _ => None,
-            };
-            if let Some(c) = ch {
-                easy_hypervisor_vmm::input::inject_hid_event(
-                    easy_hypervisor_vmm::input::HidEvent::Key { ch: c, down: true },
-                );
-                easy_hypervisor_vmm::input::inject_hid_event(
-                    easy_hypervisor_vmm::input::HidEvent::Key { ch: c, down: false },
-                );
+            if easy_hypervisor_vmm::input::XHCI_HID.get().is_some() {
+                if let Some(events) = hid_key_events(k) {
+                    for ev in events {
+                        easy_hypervisor_vmm::input::inject_hid_event(ev);
+                    }
+                    return ok("");
+                }
             }
             match key_to_keysym(k) {
                 Some(codes) => {
@@ -894,11 +887,19 @@ pub(crate) fn fb_dims(ctl: &Arc<VmControl>) -> (u32, u32) {
 
 /// Encode the current framebuffer (BGRA) as a PNG. None if no display.
 fn screenshot_png(ctl: &Arc<VmControl>) -> Option<Vec<u8>> {
+    // RAM-backed display framebuffers (BochsVBE RAMFB / virtio-vga BAR0 VRAM): the guest writes
+    // pixels straight into KVM RAM with no device callback, so re-blit them before encoding.
+    easy_hypervisor_vmm::vga::refresh();
+    easy_hypervisor_vmm::virtio_pci_gpu::refresh_vga();
     let fb = ctl.fb.as_ref()?;
     let (px, w, h) = {
         let f = fb.lock().unwrap_or_else(|e| e.into_inner());
         (f.pixels.clone(), f.width, f.height)
     };
+    if std::env::var_os("EASY_HYPERVISOR_VGA_DUMP").is_some() {
+        let nz = px.iter().filter(|&&b| b != 0).count();
+        tracing::info!(w, h, nz, "screenshot_png framebuffer");
+    }
     if w == 0 || h == 0 {
         return None;
     }
@@ -939,6 +940,110 @@ fn vga_text(ctl: &Arc<VmControl>) -> String {
 
 /// Map an easyvm-style key token (`ret`, `esc`, `ctrl+alt+t`, `a`) to (keysym, down) pairs. We emit
 /// the modifier press, the key press, then the releases in reverse — a well-formed key chord.
+/// Map a key spec (single char, named key like "enter"/"esc"/"del"/"up", or a "+"-joined combo such
+/// as "ctrl+alt+del") to xHCI HID boot-keyboard events (down in order, then up in reverse). Returns
+/// None when the spec is not representable as HID boot keys (caller falls back to the keysym path).
+fn hid_key_events(spec: &str) -> Option<Vec<easy_hypervisor_vmm::input::HidEvent>> {
+    use easy_hypervisor_vmm::input::HidEvent;
+    // modifier bits: bit0 LCtrl, bit1 LShift, bit2 LAlt, bit3 LGui
+    let parse_token = |tok: &str| -> Option<(u8, u8)> {
+        let t = tok.trim().to_ascii_lowercase();
+        let named: Option<(u8, u8)> = match t.as_str() {
+            "ctrl" | "control" | "lctrl" => Some((0xe0, 0x01)),
+            "shift" | "lshift" => Some((0xe1, 0x02)),
+            "alt" | "lalt" => Some((0xe2, 0x04)),
+            "super" | "meta" | "win" | "gui" => Some((0xe3, 0x08)),
+            "enter" | "ret" | "return" => Some((0x28, 0)),
+            "esc" | "escape" => Some((0x29, 0)),
+            "backspace" | "bs" => Some((0x2a, 0)),
+            "tab" => Some((0x2b, 0)),
+            "space" => Some((0x2c, 0)),
+            "del" | "delete" => Some((0x4c, 0)),
+            "insert" | "ins" => Some((0x49, 0)),
+            "home" => Some((0x4a, 0)),
+            "end" => Some((0x4d, 0)),
+            "pageup" | "pgup" => Some((0x4b, 0)),
+            "pagedown" | "pgdn" => Some((0x4e, 0)),
+            "right" => Some((0x4f, 0)),
+            "left" => Some((0x50, 0)),
+            "down" => Some((0x51, 0)),
+            "up" => Some((0x52, 0)),
+            "f1" => Some((0x3a, 0)), "f2" => Some((0x3b, 0)), "f3" => Some((0x3c, 0)),
+            "f4" => Some((0x3d, 0)), "f5" => Some((0x3e, 0)), "f6" => Some((0x3f, 0)),
+            "f7" => Some((0x40, 0)), "f8" => Some((0x41, 0)), "f9" => Some((0x42, 0)),
+            "f10" => Some((0x43, 0)), "f11" => Some((0x44, 0)), "f12" => Some((0x45, 0)),
+            _ => None,
+        };
+        if let Some(v) = named {
+            return Some(v);
+        }
+        if t.chars().count() == 1 {
+            let c = t.chars().next().unwrap();
+            return match c {
+                'a'..='z' => Some((0x04 + (c as u8 - b'a'), 0)),
+                '1'..='9' => Some((0x1e + (c as u8 - b'1'), 0)),
+                '0' => Some((0x27, 0)),
+                '-' => Some((0x2d, 0)),
+                '=' => Some((0x2e, 0)),
+                '[' => Some((0x2f, 0)),
+                ']' => Some((0x30, 0)),
+                '\\' => Some((0x31, 0)),
+                ';' => Some((0x33, 0)),
+                '\'' => Some((0x34, 0)),
+                '`' => Some((0x35, 0)),
+                ',' => Some((0x36, 0)),
+                '.' => Some((0x37, 0)),
+                '/' => Some((0x38, 0)),
+                _ => None,
+            };
+        }
+        None
+    };
+    // Expand single uppercase ASCII letters ("A", "ctrl+A") into shift + lowercase so the Shift
+    // modifier is pressed like a real keyboard. Owned strings keep the token list alive.
+    let mut parts: Vec<String> = Vec::new();
+    for p in spec.split('+') {
+        if p.trim().is_empty() {
+            return None;
+        }
+        let mut cs = p.trim().chars();
+        let c0 = cs.next().unwrap();
+        if cs.next().is_none() && c0.is_ascii_uppercase() {
+            parts.push("shift".to_string());
+            parts.push(c0.to_ascii_lowercase().to_string());
+        } else {
+            parts.push(p.trim().to_string());
+        }
+    }
+    let parsed: Vec<(u8, u8)> = parts.iter().map(|p| parse_token(p)).collect::<Option<_>>()?;
+    // combo = all modifiers (mods != 0) plus exactly one non-modifier key code
+    let mods: u8 = parsed.iter().filter(|(c, _)| *c >= 0xe0 && *c <= 0xe7).fold(0u8, |a, (_, m)| a | m);
+    let keys: Vec<u8> = parsed.iter().filter(|(c, _)| !(*c >= 0xe0 && *c <= 0xe7)).map(|(c, _)| *c).collect();
+    if keys.len() > 1 {
+        return None;
+    }
+    if keys.is_empty() && mods == 0 {
+        return None;
+    }
+    let mut evs = Vec::new();
+    if mods != 0 {
+        evs.push(HidEvent::RawKey { code: 0, mods, down: true });
+    }
+    for &code in &keys {
+        evs.push(HidEvent::RawKey { code, mods: 0, down: true });
+    }
+    for &code in keys.iter().rev() {
+        evs.push(HidEvent::RawKey { code, mods: 0, down: false });
+    }
+    if mods != 0 {
+        // Release must carry the same modifier bits as the press: the xHCI keyboard applies
+        // `kb_mod &= !mods` on up, so `mods: 0` left Shift/Ctrl/Alt stuck down after a combo
+        // (e.g. shift+f10) and corrupted every later keystroke in the guest.
+        evs.push(HidEvent::RawKey { code: 0, mods, down: false });
+    }
+    Some(evs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

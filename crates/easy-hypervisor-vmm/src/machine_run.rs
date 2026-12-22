@@ -857,7 +857,9 @@ impl MicroVm {
                 // KVM_RUN; Haiku's kernel idles in `hlt` and never received IRQ0, so its scheduler
                 // never advanced to userland. An irqfd write is edge-triggered and wakes the vCPU.
                 if self.split_irqchip == false {
-                    if let Some(vfd) = mk(2) {
+                    // GSI 0 = the routed 8254 IRQ0 -> IOAPIC pin 2 (GSI 2 is the unrouted PIC
+                    // cascade pin, so an irqfd on GSI 2 never fired).
+                    if let Some(vfd) = mk(0) {
                         d.pit_irqfd = Some(vfd);
                     }
                     // GSI4 = COM1 serial IRQ. Hurd's console/syslogd block on the serial IRQ while the
@@ -866,12 +868,6 @@ impl MicroVm {
                     // "console: Connection timed out" at runlevel 2).
                     if let Some(vfd) = mk(4) {
                         d.serial_irqfd = Some(vfd);
-                    }
-                    // GSI1 = PS/2 keyboard. A guest parked in HLT waiting for a keystroke (KolibriOS's
-                    // boot menu, a BIOS boot menu, Haiku's KDL) is only woken by an irqfd write, so the
-                    // line must be edge-deliverable rather than relying on KVM_IRQ_LINE.
-                    if let Some(vfd) = mk(1) {
-                        d.kbd_irqfd = Some(vfd);
                     }
                 }
                 // Register a KVM_IRQFD for EVERY PCI device's INTx GSI below 24 (in-kernel IOAPIC0).
@@ -1388,6 +1384,7 @@ impl MicroVm {
         let int_devices = self.devices.clone();
         let int_ctx = self.ctx.clone();
         let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu, self.ctl.clone());
+        bsp_hv.set_mperf_fix(self.mperf_fix);
         // Optional GDB stub (`debug-gdbstub`): EASY_HYPERVISOR_GDB=<addr> binds an RSP listener so
         // gdb/WinDbg can attach and read guest registers/memory. No-op when the feature is absent.
         #[cfg(feature = "debug-gdbstub")]
@@ -1750,12 +1747,12 @@ impl MicroVm {
                             let rd = |off: usize| -> u32 {
                                 rb(off) | (rb(off + 1) << 8) | (rb(off + 2) << 16) | (rb(off + 3) << 24)
                             };
-                            let irr: u32 = (0..8).map(|i| rb(0x200 + i) << (8 * i)).fold(0, |a, b| a | b);
-                            let isr: u32 = (0..8).map(|i| rb(0x100 + i) << (8 * i)).fold(0, |a, b| a | b);
+                            let irr32: Vec<u32> = (0..8).map(|w| rd(0x200 + w * 4)).collect();
+                            let isr32: Vec<u32> = (0..8).map(|w| rd(0x100 + w * 4)).collect();
                             eprintln!(
-                                "LAPIC lvt0={:#010x} lvt1={:#010x} lvtt={:#010x} svr={:#010x} tpr={:#010x} ppr={:#010x} apr={:#010x} irr={:#010x} isr={:#010x} id={:#010x}",
-                                rd(0x350), rd(0x360), rd(0x320), rd(0xf0), rd(0x80), rd(0xa0),
-                                rd(0x90), irr, isr, rd(0x20)
+                                "LAPIC id={:#010x} ldr={:#010x} dfr={:#010x} svr={:#010x} tpr={:#010x} ppr={:#010x} apr={:#010x} lvtt={:#010x} lvt0={:#010x} lvt1={:#010x} irr={:08x?} isr={:08x?}",
+                                rd(0x20), rd(0xd0), rd(0xe0), rd(0xf0), rd(0x80), rd(0xa0),
+                                rd(0x90), rd(0x320), rd(0x350), rd(0x360), irr32, isr32
                             );
                         }
                     }

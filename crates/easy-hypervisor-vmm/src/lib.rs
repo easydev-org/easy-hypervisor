@@ -31,6 +31,7 @@ pub mod vp;
 #[cfg(feature = "dev-ahci")]
 pub mod ahci;
 pub mod cmos;
+mod cpu_hotplug;
 pub mod dma;
 pub mod firmware;
 pub mod fw_cfg;
@@ -69,6 +70,7 @@ pub mod pflash;
 pub mod applesmc;
 /// xHCI USB host controller (qemu-xhci + HID keyboard/tablet). `dev-xhci`.
 #[cfg(feature = "dev-xhci")]
+pub mod usb_msd;
 pub mod xhci;
 /// Optional GDB remote-serial-protocol stub (`debug-gdbstub`).
 #[cfg(feature = "debug-gdbstub")]
@@ -428,6 +430,8 @@ pub struct MicroVm {
     /// Host timer kick period in microseconds (0 = off).
     /// Optional GDB stub listen address (`[debug] gdb`).
     pub(crate) gdb_addr: Option<String>,
+    /// Answer forwarded IA32_MPERF/APERF (0xE7/0xE8) RDMSR with a monotonic value (macOS).
+    pub(crate) mperf_fix: bool,
     /// The devices and their shared state (CH-style DeviceManager): every vCPU services its own
     /// MMIO/PIO exits against this set under a short lock, so an AP never forwards to the BSP.
     pub(crate) devices: std::sync::Arc<std::sync::Mutex<Devices>>,
@@ -829,21 +833,37 @@ pub(crate) fn allocate_guest_memory(
     config: &MachineConfig,
     mem_size: u64,
 ) -> Result<Arc<GuestMemoryMmap>, VmmError> {
-    Ok(allocate_guest_memory_with_map(config, mem_size)?.0)
+    allocate_guest_memory_ranges(config, &[(GuestAddress(0), mem_size as usize)])
 }
 
 /// Like [`allocate_guest_memory`], also returning the per-VM [`crate::guest_mem::VmMemoryMap`]
-/// (GPA -> HVA + backing fd) that vhost-user front-ends need.
+/// (GPA -> HVA + backing fd) that vhost-user front-ends need. Allocates one contiguous range.
 pub(crate) fn allocate_guest_memory_with_map(
     config: &MachineConfig,
     mem_size: u64,
 ) -> Result<(Arc<GuestMemoryMmap>, Arc<crate::guest_mem::VmMemoryMap>), VmmError> {
+    allocate_guest_memory_ranges_with_map(config, &[(GuestAddress(0), mem_size as usize)])
+}
+
+/// Allocate guest RAM at the given guest-physical ranges (qemu-style low+high split around the PCI
+/// hole). Honors `[memory] backend` (anonymous / memfd / hugetlbfs) and `prealloc`.
+pub(crate) fn allocate_guest_memory_ranges(
+    config: &MachineConfig,
+    ranges: &[(GuestAddress, usize)],
+) -> Result<Arc<GuestMemoryMmap>, VmmError> {
+    Ok(allocate_guest_memory_ranges_with_map(config, ranges)?.0)
+}
+
+/// Like [`allocate_guest_memory_ranges`], also returning the per-VM [`crate::guest_mem::VmMemoryMap`]
+/// with one [`crate::guest_mem::RamRegion`] per guest-physical range.
+pub(crate) fn allocate_guest_memory_ranges_with_map(
+    config: &MachineConfig,
+    ranges: &[(GuestAddress, usize)],
+) -> Result<(Arc<GuestMemoryMmap>, Arc<crate::guest_mem::VmMemoryMap>), VmmError> {
     use easy_hypervisor_config::MemoryBackend;
-    let len = mem_size as usize;
-    let mut backing_fd: Option<std::os::unix::io::RawFd> = None;
-    let mut backing_len = mem_size;
+    let total: u64 = ranges.iter().map(|(_, l)| *l as u64).sum();
     let mem: GuestMemoryMmap = match config.memory.backend {
-        MemoryBackend::Anonymous => GuestMemoryMmap::from_ranges(&[(GuestAddress(0), len)])
+        MemoryBackend::Anonymous => GuestMemoryMmap::from_ranges(ranges)
             .map_err(|e| VmmError::Memory(e.to_string()))?,
         MemoryBackend::Memfd => {
             // qemu memory-backend-memfd: anonymous shared memory file with a name, MAP_SHARED.
@@ -861,24 +881,31 @@ pub(crate) fn allocate_guest_memory_with_map(
             // SAFETY: fd is a live memfd; dup returns a new owned fd or -1.
             let keep = unsafe { libc::dup(fd as i32) };
             if keep >= 0 {
-                backing_fd = Some(keep);
                 let _ = GUEST_MEMFD.set(keep);
             }
             // SAFETY: fd is a freshly created memfd owned by this function; File takes ownership (closes on drop,
             // but mmap keeps the mapping alive after the File is dropped).
             let file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd as i32) };
-            file.set_len(mem_size)
+            file.set_len(total)
                 .map_err(|e| VmmError::Memory(format!("memfd ftruncate: {e}")))?;
-            let fo = vm_memory::FileOffset::new(file, 0);
-            GuestMemoryMmap::from_ranges_with_files(&[(GuestAddress(0), len, Some(fo))])
+            let mut off = 0u64;
+            let mut entries = Vec::new();
+            for (addr, len) in ranges {
+                let fo = vm_memory::FileOffset::new(
+                    file.try_clone().map_err(|e| VmmError::Memory(format!("memfd clone: {e}")))?,
+                    off,
+                );
+                entries.push((*addr, *len, Some(fo)));
+                off += *len as u64;
+            }
+            GuestMemoryMmap::from_ranges_with_files(&entries)
                 .map_err(|e| VmmError::Memory(format!("memfd map: {e}")))?
         }
         MemoryBackend::Hugetlbfs => {
             // Map from the hugetlbfs pool. Requires `nr_hugepages` reserved by the host; guest RAM is
             // rounded up to 2 MiB (hugepage size) so the mapping is valid.
             const HP: u64 = 2 << 20;
-            let alloc = (mem_size + HP - 1) & !(HP - 1);
-            backing_len = alloc;
+            let alloc = (total + HP - 1) & !(HP - 1);
             let path = crate::envcfg::hugetlbfs_dir();
             let p = std::path::Path::new(&path).join(format!("ehyp-{}.mem", std::process::id()));
             let file = std::fs::OpenOptions::new()
@@ -890,40 +917,76 @@ pub(crate) fn allocate_guest_memory_with_map(
                 .map_err(|e| VmmError::Memory(format!("hugetlbfs open {p:?}: {e}")))?;
             file.set_len(alloc)
                 .map_err(|e| VmmError::Memory(format!("hugetlbfs ftruncate: {e}")))?;
-            // SAFETY: file is a live hugetlbfs File; dup returns a new owned fd or -1.
-            let keep = { use std::os::unix::io::AsRawFd; unsafe { libc::dup(file.as_raw_fd()) } };
-            if keep >= 0 {
-                backing_fd = Some(keep);
+            let mut off = 0u64;
+            let mut entries = Vec::new();
+            for (addr, len) in ranges {
+                let fo = vm_memory::FileOffset::new(
+                    file.try_clone().map_err(|e| VmmError::Memory(format!("hugetlbfs clone: {e}")))?,
+                    off,
+                );
+                entries.push((*addr, *len, Some(fo)));
+                off += (*len as u64 + HP - 1) & !(HP - 1);
             }
-            let fo = vm_memory::FileOffset::new(file, 0);
-            let m = GuestMemoryMmap::from_ranges_with_files(&[(GuestAddress(0), alloc as usize, Some(fo))])
+            let m = GuestMemoryMmap::from_ranges_with_files(&entries)
                 .map_err(|e| VmmError::Memory(format!("hugetlbfs map: {e}")))?;
             // Best effort cleanup of the backing file name; the mapping stays valid.
             let _ = std::fs::remove_file(&p);
             m
         }
     };
-    let host_base = mem.get_host_address(GuestAddress(0)).map(|p| p as usize).unwrap_or(0);
-    apply_memory_policy(host_base, mem_size);
-    if config.memory.prealloc && host_base != 0 {
-        // SAFETY: host_base..host_base+mem_size is the guest RAM mapping owned by the VM; touching every
-        // page faults it into the process now, which is what prealloc means.
-        unsafe {
-            let mut p = host_base as *mut u8;
-            let end = p.add(mem_size as usize);
-            while p < end {
-                std::ptr::write_volatile(p, 0);
-                p = p.add(4096);
+    for (addr, len) in ranges {
+        if let Ok(host) = mem.get_host_address(*addr) {
+            apply_memory_policy(host as usize, *len as u64);
+            if config.memory.prealloc {
+                // SAFETY: host..host+len is the guest RAM mapping owned by the VM; touching every
+                // page faults it into the process now, which is what prealloc means.
+                unsafe {
+                    let mut p = host as *mut u8;
+                    let end = p.add(*len);
+                    while p < end {
+                        std::ptr::write_volatile(p, 0);
+                        p = p.add(4096);
+                    }
+                }
             }
         }
     }
     let mem = Arc::new(mem);
-    let map = Arc::new(crate::guest_mem::VmMemoryMap::from_single(
-        &mem,
-        0,
-        backing_len,
-        backing_fd,
-    )?);
+    // Build the per-VM map: one region per guest-physical range (vhost-user needs fd + offset).
+    let mut regions = Vec::with_capacity(ranges.len());
+    let mut backing_fd: Option<std::os::unix::io::RawFd> = None;
+    if let Some(&fd) = GUEST_MEMFD.get() {
+        // SAFETY: fd is a live memfd owned by the process; dup returns a new owned fd or -1.
+        let d = unsafe { libc::dup(fd) };
+        if d >= 0 {
+            backing_fd = Some(d);
+        }
+    }
+    let mut off = 0u64;
+    for (addr, len) in ranges {
+        let host = mem
+            .get_host_address(*addr)
+            .map_err(|e| VmmError::Memory(format!("guest RAM host address: {e}")))?
+            as u64;
+        let fd = if config.memory.backend == MemoryBackend::Anonymous {
+            None
+        } else if let Some(b) = backing_fd {
+            // SAFETY: b is a live owned fd; dup returns a new owned fd or -1.
+            let d = unsafe { libc::dup(b) };
+            if d >= 0 { Some(d) } else { None }
+        } else {
+            None
+        };
+        regions.push(crate::guest_mem::RamRegion {
+            gpa: addr.0,
+            len: *len as u64,
+            host,
+            fd,
+            fd_offset: off,
+        });
+        off += *len as u64;
+    }
+    let map = Arc::new(crate::guest_mem::VmMemoryMap::new(regions));
     // Hand the map to construction-time lookups (vhost-user front-ends built during machine setup).
     let _ = crate::guest_mem::set_current(map.clone());
     Ok((mem, map))
@@ -975,7 +1038,15 @@ fn signal_msi_raw(vm: &kvm_ioctls::VmFd, addr: u64, data: u32) -> Result<(), kvm
         devid: 0,
         pad: [0; 12],
     };
-    vm.signal_msi(msi).map(|_| ())
+    match vm.signal_msi(msi) {
+        Ok(ret) => {
+            if crate::envcfg::flag("EHYP_TRACE_ATAPI") {
+                eprintln!("KVM_SIGNAL_MSI addr={:#x} data={:#x} ret={}", addr, data, ret);
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Process-wide ACPI PM timer base. ONE instant for ALL readers (the PM1a status overflow check and

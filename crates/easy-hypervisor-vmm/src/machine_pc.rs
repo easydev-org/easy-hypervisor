@@ -31,6 +31,18 @@ impl MicroVm {
         }
         let agent_forward = crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward)
             .map_err(VmmError::Load)?;
+        // The host HTTP share (if configured) is reachable from a slirp-only guest at
+        // 172.30.0.1:<share-port> / 10.0.2.2:<share-port>; without this forward a guest with no tap
+        // could not fetch files (e.g. SetupComplete.cmd downloading easyvm-agent).
+        let share_forward: Option<(u16, crate::net_forward::ForwardTarget)> = config
+            .share
+            .as_ref()
+            .and_then(|sh| {
+                let port: u16 = sh.listen.rsplit(':').next()?.parse().ok()?;
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                Some((port, crate::net_forward::ForwardTarget::Tcp(addr)))
+            });
+        crate::control::MPERF_FIX.store(config.mperf_fix, std::sync::atomic::Ordering::SeqCst);
         let fw = config
             .resolved_firmware()
             .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
@@ -44,13 +56,26 @@ impl MicroVm {
         // below boots both the old AND new OVMF. The real OVMF fix is the contiguous-from-0 e820, not a
         // memory split.
         const LOW_RAM_MAX: u64 = 0xC000_0000; // 3 GiB: below the 32-bit PCI/ECAM window
-        let mut mem_size: u64 = (config.memory_mib as u64) << 20;
-        if mem_size > LOW_RAM_MAX {
-            tracing::warn!(requested_mib = config.memory_mib, clamped_mib = LOW_RAM_MAX >> 20,
-                "pc: clamping RAM below the PCI hole (contiguous low map)");
-            mem_size = LOW_RAM_MAX;
+        const HIGH_RAM_BASE: u64 = 0x1_0000_0000; // RAM above the 4 GiB boundary (qemu-style split)
+        let low_ram_max: u64 = match config.memory_low_mib {
+            Some(mib) => ((mib as u64) << 20).min(LOW_RAM_MAX),
+            None => LOW_RAM_MAX,
+        };
+        let want: u64 = (config.memory_mib as u64) << 20;
+        // qemu q35 splits guest RAM around the PCI hole: [0, low) + [4 GiB, ...), which yields a
+        // 3-entry e820 and a 46-bit physical map. A single clamped low map makes Windows' memory
+        // manager hang, and macOS XNU's DMA allocator places xHCI/display structures in the 3-4 GiB
+        // hole unless the low block is capped at 2 GiB. Any remainder goes above 4 GiB.
+        let low_ram = want.min(low_ram_max);
+        let high_ram = want.saturating_sub(low_ram);
+        let mut ranges: Vec<(GuestAddress, usize)> = vec![(GuestAddress(0), low_ram as usize)];
+        if high_ram > 0 {
+            ranges.push((GuestAddress(HIGH_RAM_BASE), high_ram as usize));
         }
-        let (mem, memory_map) = crate::allocate_guest_memory_with_map(config, mem_size)?;
+        let mem_size = low_ram;
+        tracing::info!(requested_mib = config.memory_mib, low_mib = low_ram >> 20,
+            high_mib = high_ram >> 20, "pc: guest RAM layout (qemu-style low+high split)");
+        let (mem, memory_map) = crate::allocate_guest_memory_ranges_with_map(config, &ranges)?;
         if let Ok(host) = mem.get_host_address(GuestAddress(0)) {
             crate::set_guest_ram_region(host as u64, mem_size);
         }
@@ -78,6 +103,85 @@ impl MicroVm {
             vm.set_user_memory_region(region)
                 .map_err(|e| VmmError::Kvm(e.to_string()))?
         };
+        if high_ram > 0 {
+            let high_region = kvm_bindings::kvm_userspace_memory_region {
+                slot: 2,
+                guest_phys_addr: HIGH_RAM_BASE,
+                memory_size: high_ram,
+                userspace_addr: mem.get_host_address(GuestAddress(HIGH_RAM_BASE)).unwrap() as u64,
+                flags: 0,
+            };
+            crate::apply_memory_policy(
+                mem.get_host_address(GuestAddress(HIGH_RAM_BASE)).unwrap() as usize,
+                high_ram,
+            );
+            // SAFETY: high_region describes owned guest memory; KVM reads it during the call only.
+            unsafe {
+                vm.set_user_memory_region(high_region)
+                    .map_err(|e| VmmError::Kvm(e.to_string()))?
+            };
+        }
+
+        // Optional RAM-backed display framebuffer (macOS WindowServer needs plain RAM stores for
+        // its per-pixel writes; an MMIO-trapped BAR0 makes it never finish a frame). Two KVM slots:
+        // primary at 0xC0000000 (WindowServer's BAR0 target) and alternate at 0x80000000 (XNU's
+        // early console window — OpenCore programs BAR0 twice).
+        let mut pc_fb_mem: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>> = None;
+        let mut pc_fb_alt: Option<(std::sync::Arc<vm_memory::GuestMemoryMmap>, u64)> = None;
+        const PC_FB_PADDR: u64 = 0xC000_0000;
+        if let Some(disp) = config.display.as_ref().filter(|d| d.ramfb) {
+            let fb_size: u64 = if disp.device == DisplayDevice::VirtioVga {
+                8 * 1024 * 1024
+            } else {
+                16 * 1024 * 1024
+            };
+            if PC_FB_PADDR >= mem_size && PC_FB_PADDR + fb_size <= firmware::FIRMWARE_BASE {
+                let fbm = std::sync::Arc::new(
+                    vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(PC_FB_PADDR), fb_size as usize)])
+                        .map_err(|e| VmmError::Memory(e.to_string()))?,
+                );
+                let fb_region = kvm_bindings::kvm_userspace_memory_region {
+                    slot: 3,
+                    guest_phys_addr: PC_FB_PADDR,
+                    memory_size: fb_size,
+                    userspace_addr: fbm.get_host_address(GuestAddress(PC_FB_PADDR)).unwrap() as u64,
+                    flags: 0,
+                };
+                // SAFETY: `fb_region` describes owned framebuffer memory that outlives the VM.
+                match unsafe { vm.set_user_memory_region(fb_region) } {
+                    Ok(()) => {
+                        tracing::info!(base = format!("{:#x}", PC_FB_PADDR), size_mib = fb_size >> 20,
+                            "pc: RAM-backed display framebuffer slot (no MMIO trap)");
+                        pc_fb_mem = Some(fbm);
+                    }
+                    Err(e) => tracing::warn!(err = %e, "pc: RAM-backed display framebuffer slot failed"),
+                }
+                let extra = 0x8000_0000u64;
+                if extra + fb_size <= mem_size {
+                    // Not usable when low RAM extends past 0x80000000; only map the alternate window
+                    // when it does not overlap guest RAM.
+                } else if let Ok(em) = GuestMemoryMmap::from_ranges(&[(GuestAddress(extra), fb_size as usize)]) {
+                    let em = std::sync::Arc::new(em);
+                    let r = kvm_bindings::kvm_userspace_memory_region {
+                        slot: 9,
+                        guest_phys_addr: extra,
+                        memory_size: fb_size,
+                        userspace_addr: em.get_host_address(GuestAddress(extra)).unwrap() as u64,
+                        flags: 0,
+                    };
+                    // SAFETY: `r` describes owned framebuffer memory that outlives the VM.
+                    match unsafe { vm.set_user_memory_region(r) } {
+                        Ok(()) => {
+                            tracing::info!(base = format!("{:#x}", extra), "pc: secondary display BAR0 RAM slot");
+                            pc_fb_alt = Some((em, extra));
+                        }
+                        Err(e) => tracing::warn!(err = %e, "pc: secondary display BAR0 RAM slot failed"),
+                    }
+                }
+            } else {
+                tracing::warn!(mem_size, "pc: display RAM framebuffer overlaps guest RAM; keeping MMIO path");
+            }
+        }
 
         // slot 1: firmware at the top of the 32-bit address space. UEFI (OVMF) is a split VARS|CODE
         // 4 MiB image at 0xFFC00000; a legacy BIOS (SeaBIOS) is a flat image placed so its last byte
@@ -278,20 +382,30 @@ impl MicroVm {
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             if layout.ahci {
                 // Guests with NO virtio-blk driver (Redox ahcid, GNU/Hurd Mach SATA, Haiku ahci) get the
-                // boot disk on a real SATA/AHCI controller at the ICH9 slot 0:1f.2 instead. When the
-                // machine also carries CD media, the CD becomes port 1 of the SAME controller (qemu's
-                // `ide-hd` + `ide-cd` on one AHCI), so a guest can boot from either.
+                // boot disk on a real SATA/AHCI controller at the ICH9 slot 0:1f.2 instead. SATA disks
+                // from `sata_disks` and every CD-ROM follow on subsequent ports of the SAME controller.
                 #[cfg(feature = "dev-ahci")]
                 {
                     let p = layout.plan.require("ahci")?;
-                    if let Some(cd) = config.cdroms.first() {
-                        tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI port 1)");
+                    let mut ports: Vec<(Box<dyn disk::Disk>, bool)> = vec![(ifile, false)];
+                    for sd in config.sata_disks.iter() {
+                        tracing::info!(path = %sd, "opening SATA disk on AHCI");
+                        let f = diskfile::open_disk(sd, true, &config.work_dir)
+                            .map_err(|e| VmmError::Load(format!("open sata disk {sd}: {e}")))?;
+                        ports.push((f, false));
+                    }
+                    for cd in config.cdroms.iter() {
+                        tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI)");
                         let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
                             .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
-                        br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new_with_cdrom(PCI_AHCI_GSI, ifile, cdfile)));
-                    } else {
-                        br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new(PCI_AHCI_GSI, ifile)));
+                        ports.push((cdfile, true));
                     }
+                    let dev: Box<dyn pci::PciDevice> = if ports.len() == 1 {
+                        Box::new(ahci::Ahci::new(PCI_AHCI_GSI, ports.pop().unwrap().0))
+                    } else {
+                        Box::new(ahci::Ahci::new_with_ports(PCI_AHCI_GSI, ports))
+                    };
+                    br.add(p.bus, p.dev, p.func, dev);
                 }
                 #[cfg(not(feature = "dev-ahci"))]
                 {
@@ -356,19 +470,28 @@ impl MicroVm {
                     return Err(crate::device_support::missing("dev-virtio-blk", "a virtio-blk disk"));
                 }
             }
-        } else if let Some(cd) = config.cdroms.first() {
-            // CD-only guest: the media is the boot device, so it is port 0 of the AHCI controller.
-            tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI port 0; no target disk)");
-            let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
-                .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
+        } else if !config.cdroms.is_empty() || !config.sata_disks.is_empty() {
+            // No primary disk: SATA disks and CD-ROMs occupy the AHCI ports in order.
             #[cfg(feature = "dev-ahci")]
             {
                 let p = layout.plan.require("ahci")?;
-                br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new_cdrom(PCI_AHCI_GSI, cdfile)));
+                let mut ports: Vec<(Box<dyn disk::Disk>, bool)> = Vec::new();
+                for sd in config.sata_disks.iter() {
+                    tracing::info!(path = %sd, "opening SATA disk on AHCI");
+                    let f = diskfile::open_disk(sd, true, &config.work_dir)
+                        .map_err(|e| VmmError::Load(format!("open sata disk {sd}: {e}")))?;
+                    ports.push((f, false));
+                }
+                for cd in config.cdroms.iter() {
+                    tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI)");
+                    let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
+                        .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
+                    ports.push((cdfile, true));
+                }
+                br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new_with_ports(PCI_AHCI_GSI, ports)));
             }
             #[cfg(not(feature = "dev-ahci"))]
             {
-                let _ = cdfile;
                 return Err(crate::device_support::missing("dev-ahci", "a CD-ROM"));
             }
         }
@@ -394,6 +517,31 @@ impl MicroVm {
             #[cfg(not(feature = "dev-virtio-scsi"))]
             {
                 return Err(crate::device_support::missing("dev-virtio-scsi", "the virtio-scsi controller"));
+            }
+        }
+        // Extra AHCI controller: SATA disks + CD-ROMs beside a virtio-blk/NVMe primary disk.
+        if layout.extra_ahci {
+            #[cfg(feature = "dev-ahci")]
+            {
+                let p = layout.plan.require("ahci-extra")?;
+                let mut ports: Vec<(Box<dyn disk::Disk>, bool)> = Vec::new();
+                for sd in config.sata_disks.iter() {
+                    tracing::info!(path = %sd, "opening SATA disk on AHCI (extra controller)");
+                    let f = diskfile::open_disk(sd, true, &config.work_dir)
+                        .map_err(|e| VmmError::Load(format!("open sata disk {sd}: {e}")))?;
+                    ports.push((f, false));
+                }
+                for cd in config.cdroms.iter() {
+                    tracing::info!(path = %cd, "opening CD-ROM (SATAPI on AHCI extra controller)");
+                    let cdfile = diskfile::open_disk(cd, true, &config.work_dir)
+                        .map_err(|e| VmmError::Load(format!("open cdrom {cd}: {e}")))?;
+                    ports.push((cdfile, true));
+                }
+                br.add(p.bus, p.dev, p.func, Box::new(ahci::Ahci::new_with_ports(PCI_AHCI_GSI, ports)));
+            }
+            #[cfg(not(feature = "dev-ahci"))]
+            {
+                return Err(crate::device_support::missing("dev-ahci", "the AHCI controller"));
             }
         }
         // A SECOND disk. macOS's boot flow is OpenCore on one disk + the macOS APFS data disk
@@ -461,33 +609,38 @@ impl MicroVm {
                         // Standard Bochs-VBE VGA for guests whose console is a VGA framebuffer (Solaris,
                         // illumos): a linear framebuffer BAR + dispi ports, read back via /api/screen.png.
                         let (vw, vh) = (if dw == 0 { 640 } else { dw }, if dh == 0 { 480 } else { dh });
-                        let vga = crate::vga::Vga::with_size(vw, vh);
-                        pc_display_fb = Some(vga.fb());
-                        // Map the LFB (BAR0 @ 0xFD000000) directly into the guest's KVM address space so
-                        // pixel writes are plain memory stores (zero exits). qemu puts a 16 MiB stdvga at
-                        // 0xFD000000..0xFE000000, immediately below the LAPIC hole; matching its base keeps
-                        // the aperture from swallowing LAPIC/IOAPIC/HPET/RCBA.
-                        {
-                            let (lfb_ptr, lfb_len) = vga.lfb_region();
-                            const LFB_GPA: u64 = 0xFD00_0000;
-                            if lfb_ptr != 0 && LFB_GPA >= mem_size {
-                                let region = kvm_bindings::kvm_userspace_memory_region {
-                                    slot: 30,
-                                    guest_phys_addr: LFB_GPA,
-                                    memory_size: lfb_len,
-                                    userspace_addr: lfb_ptr,
-                                    flags: 0,
-                                };
-                                // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga); KVM reads the
-                                // region descriptor during the call only.
-                                match unsafe { vm.set_user_memory_region(region) } {
-                                    Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region"),
-                                    Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed; falling back to MMIO exits"),
+                        let vga = match pc_fb_mem.clone() {
+                            Some(fbm) => crate::vga::Vga::new_ram_backed2(
+                                fbm, PC_FB_PADDR, pc_fb_alt.clone().map(|(m, _)| m), 0x8000_0000,
+                            ),
+                            None => {
+                                let v = crate::vga::Vga::with_size(vw, vh);
+                                // Map the LFB (BAR0 @ 0xFD000000) directly into the guest's KVM address
+                                // space so pixel writes are plain memory stores (zero exits).
+                                {
+                                    let (lfb_ptr, lfb_len) = v.lfb_region();
+                                    const LFB_GPA: u64 = 0xFD00_0000;
+                                    if lfb_ptr != 0 && LFB_GPA >= mem_size {
+                                        let region = kvm_bindings::kvm_userspace_memory_region {
+                                            slot: 30,
+                                            guest_phys_addr: LFB_GPA,
+                                            memory_size: lfb_len,
+                                            userspace_addr: lfb_ptr,
+                                            flags: 0,
+                                        };
+                                        // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga).
+                                        match unsafe { vm.set_user_memory_region(region) } {
+                                            Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region"),
+                                            Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed; falling back to MMIO exits"),
+                                        }
+                                    } else if LFB_GPA < mem_size {
+                                        tracing::warn!(mem_size, "VGA LFB overlaps guest RAM; keeping MMIO path");
+                                    }
                                 }
-                            } else if LFB_GPA < mem_size {
-                                tracing::warn!(mem_size, "VGA LFB overlaps guest RAM; keeping MMIO path");
+                                v
                             }
-                        }
+                        };
+                        pc_display_fb = Some(vga.fb());
                         let p = layout.plan.require("stdvga")?;
                         br.add(p.bus, p.dev, p.func, Box::new(vga));
                     }
@@ -511,7 +664,16 @@ impl MicroVm {
                             br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_GPU_GSI)));
                             tracing::info!(socket = %sock, "pc: virtio-gpu backed by vhost-user");
                         } else {
-                            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat);
+                            let gpu = if disp.device == DisplayDevice::VirtioVga {
+                                // qemu `-device virtio-vga` shape: 8 MiB VGA VRAM BAR0 (RAM-backed when
+                                // configured), modern windows on BAR2, MSI-X on BAR4, VGA option ROM.
+                                let alt = pc_fb_alt.clone().map(|(m, _)| (m, 0x8000_0000u64));
+                                virtio_pci_gpu::VirtioPciGpu::with_vga(
+                                    PCI_GPU_GSI, dw, dh, pc_fb_mem.clone(), PC_FB_PADDR, alt,
+                                )
+                            } else {
+                                virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat)
+                            };
                             pc_display_fb = Some(gpu.shared_fb());
                             let p = layout.plan.require("virtio-gpu")?;
                             br.add(p.bus, p.dev, p.func, Box::new(gpu));
@@ -542,12 +704,34 @@ impl MicroVm {
                         br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
                         tracing::info!(socket = %sock, "pc: virtio-net backed by vhost-user");
                     } else {
-                    let mut n = virtio_pci_net::VirtioPciNet::new_with_pairs(PCI_NET_GSI, config.network.as_ref().map(|n| n.queue_pairs).unwrap_or(1));
+                    let ncfg = config.network.as_ref();
+                    let mut n = virtio_pci_net::VirtioPciNet::new_with_pairs(PCI_NET_GSI, ncfg.map(|n| n.queue_pairs).unwrap_or(1));
+                    // MAC from config (e.g. 52:54:00:56:4d:01, the published disks' expected address).
+                    if let Some(m) = ncfg.and_then(|c| crate::parse_mac(&c.mac)) {
+                        n.set_mac(m);
+                    }
+                    // REAL TAP: when [network] tap/up are set, the host bridge is the wire (DHCP/NAT
+                    // and the HTTP share live on the host side, like qemu's -netdev tap).
+                    if let Some(c) = ncfg.filter(|c| c.up && !c.tap.is_empty()) {
+                        match crate::tap::Tap::open(&c.tap) {
+                            Ok(t) => {
+                                tracing::info!(tap = %c.tap, "virtio-net: attached real TAP backend");
+                                n.attach_tap(t);
+                                n.spawn_tap_reader(crate::control::notify_wake);
+                            }
+                            Err(e) => {
+                                tracing::warn!(tap = %c.tap, err = %e, "virtio-net: could not open TAP; falling back to in-process net");
+                            }
+                        }
+                    }
                     // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
                     if let Some(t) = &agent_forward {
                         n.enable_forwarder_to(crate::net_forward::DEFAULT_REVERSE_PORT, t.clone());
                     } else {
                         n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
+                    }
+                    if let Some((port, t)) = &share_forward {
+                        n.add_forward(*port, t.clone());
                     }
                     if let Some(nc) = config.network.as_ref() {
                         let fwds: Vec<crate::slirp::PortForward> = nc.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect();
@@ -582,11 +766,28 @@ impl MicroVm {
         }
         #[cfg(feature = "dev-xhci")]
         if layout.xhci {
-            let xhci = crate::xhci::Xhci::new();
+            let mut msds: Vec<crate::usb_msd::UsbMsd> = Vec::new();
+            for cd in config.usb_cdroms.iter() {
+                tracing::info!(path = %cd, "opening USB mass-storage CD-ROM");
+                let f = diskfile::open_disk(cd, true, &config.work_dir)
+                    .map_err(|e| VmmError::Load(format!("open usb cdrom {cd}: {e}")))?;
+                msds.push(crate::usb_msd::UsbMsd::new(f, 2048, true));
+            }
+            for ud in config.usb_disks.iter() {
+                // USB mass-storage is read-only (UsbMsd refuses WRITE(10/16)); open the image
+                // directly instead of making a per-boot sparse overlay copy. MEASURED: the copy
+                // of the 3.2 GB macOS recovery image took 29 s under I/O contention, pushing the
+                // VM's start() past the caller's 30 s API-ready deadline.
+                tracing::info!(path = %ud, "opening USB mass-storage disk");
+                let f = diskfile::open_disk(ud, false, &config.work_dir)
+                    .map_err(|e| VmmError::Load(format!("open usb disk {ud}: {e}")))?;
+                msds.push(crate::usb_msd::UsbMsd::new(f, 512, false));
+            }
+            let xhci = crate::xhci::Xhci::with_storage(config.input.xhci_ports, msds);
             let _ = crate::input::XHCI_HID.set(xhci.hid_queue());
             let p = layout.plan.require("xhci")?;
             br.add(p.bus, p.dev, p.func, Box::new(xhci));
-            tracing::info!("pc: xHCI USB controller (keyboard + tablet)");
+            tracing::info!(usb_cdroms = config.usb_cdroms.len(), "pc: xHCI USB controller (keyboard + tablet)");
         }
         // Shared virtio-iommu state when `[virtio.iommu]` is enabled: the iommu device model writes
         // it from the guest's request queue and the managed endpoints read it on every DMA access.
@@ -828,12 +1029,7 @@ impl MicroVm {
         // fw_cfg: OVMF's boot inputs. e820 is a single contiguous [0..RAM) RAM entry plus the top-of-4GiB
         // firmware flash reserved (see the set_e820 call below for why contiguity is load-bearing).
         let mut fwc = fw_cfg::FwCfg::new();
-        let ram_size_for_fw = if false {
-            mem_size.saturating_sub(0x80_0000)
-        } else {
-            mem_size
-        };
-        fwc.set_ram_size(ram_size_for_fw); // FW_CFG_RAM_SIZE = total guest RAM
+        fwc.set_ram_size(low_ram + high_ram); // FW_CFG_RAM_SIZE = total guest RAM
         // FW_CFG_MAX_CPUS must agree with NB_CPUS or SeaBIOS smp_setup() spins forever.
         fwc.set_max_cpus(config.vcpus.max(1) as u32);
         fwc.set_nb_cpus(config.vcpus.max(1) as u32);
@@ -846,7 +1042,9 @@ impl MicroVm {
         // OVMF prefer the serial console and never paint the GPU (measured: UEFI Shell + Windows both
         // drawn nothing to the 1920x1080 framebuffer -> black). Keep serial output for the log by ALSO
         // keeping the debug console where possible, but graphics must be the ConOut head.
-        if !display_configured(config) {
+        if !display_configured(config)
+            || config.display.as_ref().map(|d| d.sercon).unwrap_or(false)
+        {
             fwc.add_file("etc/sercon-port", 0x03F8u16.to_le_bytes().to_vec());
         }
         // e820. CRITICAL: low RAM is ONE contiguous entry starting at address 0 —
@@ -860,10 +1058,14 @@ impl MicroVm {
         // first #PF reads an unbacked IDT entry -> KVM_INTERNAL_ERROR_DELIVERY_EV / EPT misconfig
         // (suberror 3, reason 0x31, gpa 0xfc073c38). The single contiguous entry fixes it for both the
         // old and new OVMF. We additionally reserve the top 4 MiB flash so the OS does not use it.
-        fwc.set_e820(&[
+        let mut e820_base: Vec<(u64, u64, u32)> = vec![
             (0, mem_size, 1),                                      // low RAM: single contiguous entry from 0
-            (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // flash reserved (top 4 MiB)
-        ]);
+        ];
+        if high_ram > 0 {
+            e820_base.push((HIGH_RAM_BASE, high_ram, 1));          // high RAM above the 4 GiB hole
+        }
+        e820_base.push((firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2)); // flash reserved (top 4 MiB)
+        fwc.set_e820(&e820_base);
         // For a legacy BIOS ALSO reserve the PCI ECAM/MMCONFIG window and the other MMIO regions in
         // e820 (type 2 = reserved). SeaBIOS only enables MMCONFIG-based PCI enumeration if the ECAM
         // window it reads from MCFG is marked reserved in the memory map; without this it ignored
@@ -950,7 +1152,7 @@ impl MicroVm {
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
         // SMBIOS/DMI tables (OVMF SmbiosPlatformDxe reads etc/smbios/smbios-tables directly). Gives
         // Linux/Windows a populated DMI (otherwise "DMI not present or invalid").
-        let smbios_tables = smbios::build_table_n(config.vcpus.max(1) as u32, (mem_size >> 20) as u32, fw.smbios_qemu);
+        let smbios_tables = smbios::build_table_n(config.vcpus.max(1) as u32, ((low_ram + high_ram) >> 20) as u32, fw.smbios_qemu);
         fwc.add_file(
             "etc/smbios/smbios-anchor",
             smbios::build_anchor(smbios_tables.len()),
@@ -1113,6 +1315,7 @@ impl MicroVm {
             cpu_features: config.cpu_features.clone(),
             acpi_flags: config.acpi_flags(),
             gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
+            mperf_fix: config.mperf_fix,
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),
@@ -1128,6 +1331,7 @@ impl MicroVm {
                 cmos: cmos::Cmos::new(mem_size, 0),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),
+                cpu_hotplug: cpu_hotplug::CpuHotplug::new(config.vcpus.max(1) as u32),
                 ged: ged::Ged::new(),
                 ioapic2: ioapic::IoApic2::new(),
                 hpet: hpet::Hpet::new(),
@@ -1162,7 +1366,6 @@ impl MicroVm {
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,
-                kbd_irqfd: None,
                 net_irqfd: None,
                 gpu_irqfd: None,
                 pci_irqfd: None,
@@ -1199,6 +1402,17 @@ impl MicroVm {
         }
         let agent_forward = crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward)
             .map_err(VmmError::Load)?;
+        // The host HTTP share (if configured) is reachable from a slirp-only guest at
+        // 172.30.0.1:<share-port> / 10.0.2.2:<share-port>; without this forward a guest with no tap
+        // could not fetch files (e.g. SetupComplete.cmd downloading easyvm-agent).
+        let share_forward: Option<(u16, crate::net_forward::ForwardTarget)> = config
+            .share
+            .as_ref()
+            .and_then(|sh| {
+                let port: u16 = sh.listen.rsplit(':').next()?.parse().ok()?;
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                Some((port, crate::net_forward::ForwardTarget::Tcp(addr)))
+            });
         let kernel_path = config
             .kernel
             .as_ref()
@@ -1422,6 +1636,9 @@ impl MicroVm {
                     } else {
                         n.enable_forwarder(crate::net_forward::DEFAULT_REVERSE_PORT);
                     }
+                    if let Some((port, t)) = &share_forward {
+                        n.add_forward(*port, t.clone());
+                    }
                     if let Some(nc) = config.network.as_ref() {
                         let fwds: Vec<crate::slirp::PortForward> = nc.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect();
                         let dns = nc.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53)));
@@ -1455,11 +1672,24 @@ impl MicroVm {
         }
         #[cfg(feature = "dev-xhci")]
         if layout.xhci {
-            let xhci = crate::xhci::Xhci::new();
+            let mut msds: Vec<crate::usb_msd::UsbMsd> = Vec::new();
+            for cd in config.usb_cdroms.iter() {
+                tracing::info!(path = %cd, "opening USB mass-storage CD-ROM (kernel)");
+                let f = diskfile::open_disk(cd, true, &config.work_dir)
+                    .map_err(|e| VmmError::Load(format!("open usb cdrom {cd}: {e}")))?;
+                msds.push(crate::usb_msd::UsbMsd::new(f, 2048, true));
+            }
+            for ud in config.usb_disks.iter() {
+                tracing::info!(path = %ud, "opening USB mass-storage disk (kernel)");
+                let f = diskfile::open_disk(ud, false, &config.work_dir)
+                    .map_err(|e| VmmError::Load(format!("open usb disk {ud}: {e}")))?;
+                msds.push(crate::usb_msd::UsbMsd::new(f, 512, false));
+            }
+            let xhci = crate::xhci::Xhci::with_storage(config.input.xhci_ports, msds);
             let _ = crate::input::XHCI_HID.set(xhci.hid_queue());
             let p = layout.plan.require("xhci")?;
             br.add(p.bus, p.dev, p.func, Box::new(xhci));
-            tracing::info!("pc(kernel): xHCI USB controller (keyboard + tablet)");
+            tracing::info!(usb_cdroms = config.usb_cdroms.len(), "pc(kernel): xHCI USB controller (keyboard + tablet)");
         }
         let iommu_state = if config.virtio.iommu.enabled {
             Some(std::sync::Arc::new(std::sync::Mutex::new(
@@ -1604,6 +1834,7 @@ impl MicroVm {
             cpu_features: config.cpu_features.clone(),
             acpi_flags: config.acpi_flags(),
             gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
+            mperf_fix: config.mperf_fix,
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),
@@ -1619,6 +1850,7 @@ impl MicroVm {
                 cmos: cmos::Cmos::new(mem_size, 0),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),
+                cpu_hotplug: cpu_hotplug::CpuHotplug::new(config.vcpus.max(1) as u32),
                 ged: ged::Ged::new(),
                 ioapic2: ioapic::IoApic2::new(),
                 hpet: hpet::Hpet::new(),
@@ -1649,7 +1881,6 @@ impl MicroVm {
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,
-                kbd_irqfd: None,
                 net_irqfd: None,
                 gpu_irqfd: None,
                 pci_irqfd: None,

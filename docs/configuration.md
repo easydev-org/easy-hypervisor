@@ -81,6 +81,8 @@ device = "stdvga"
 # ---- machine ----
 machine = "q35"                  # "q35" (default) | "i440fx" | "microvm" | "firecracker"
 memory_mib = 2048
+# memory_low_mib = 2048          # max RAM below the 4 GiB PCI hole (default 3072); rest goes above 4 GiB
+mperf_fix = false                # answer forwarded IA32_MPERF/APERF RDMSR (macOS XNU clock)
 vcpus = 1                        # >1 implies smp = true
 cpu = "skylake-client-v4"        # skylake-client-v4 | x86-64-v3 | epyc-rome-v3 | host
 irqchip = "kernel"               # pc default "kernel"; microvm default "split"
@@ -107,7 +109,10 @@ firmware = "bios"                # shorthand: "bios" | "ovmf" (pc default is OVM
 
 # ---- storage ----
 disk = "/disks/foo.raw"          # primary disk shorthand (overlay = true)
-cdroms = []                      # at most one; requires [storage] controller = "ahci"
+cdroms = []                      # SATAPI CD-ROMs on AHCI (any count; AHCI added automatically)
+# sata_disks = []                # extra SATA disks on AHCI (ports before the CD-ROMs)
+# usb_cdroms = []                # CD-ROMs as USB mass-storage on xHCI (qemu usb-storage; needs [input] xhci)
+# usb_disks = []                 # raw disks as USB mass-storage on xHCI (512B sectors, read-only; e.g. macOS Recovery)
 # [[disks]]                      # extra disks (after `disk` if both are set)
 # path = "/disks/second.raw"
 # overlay = true
@@ -118,12 +123,14 @@ second_disk = "nvme"             # nvme | virtio-blk | virtio-blk-legacy (slot 5
 
 # ---- display ----
 [display]
-device = "virtio-gpu"            # virtio-gpu | stdvga | none
+device = "virtio-gpu"            # virtio-gpu | virtio-vga | stdvga | none
 vnc = "127.0.0.1:5900"           # omit for headless / screen.png only
 width = 1024
 height = 768
 vga_compat = false               # virtio-gpu class 0x0300 (BlissOS)
 vgabios = "/usr/share/seabios/vgabios-stdvga.bin"   # optional stdvga ROM override
+ramfb = false                    # back the display linear framebuffer with KVM RAM (macOS WindowServer)
+sercon = false                   # also add the OVMF serial console next to graphics
 
 # ---- network ----
 [network]
@@ -137,6 +144,8 @@ up = false                       # attach the real TAP when tap is set
 # ---- input / platform devices ----
 [input]
 xhci = false                     # qemu-xhci + HID keyboard/tablet (Windows/macOS)
+xhci_ports = 2                   # 2 (compact) | 8 (qemu-xhci root-port layout; macOS recipe)
+# usb_cdroms = []                # (top-level) read-only ISO media behind xHCI as USB mass storage
 virtio_input = false             # virtio-input over virtio-mmio
 applesmc = false                 # AppleSMC at I/O 0x300 (macOS)
 
@@ -155,6 +164,7 @@ bios_rsdp_loader = false
 reserved_page = false
 top_reserved = false
 e820_qemu = false
+cpus = false                     # qemu \_SB.CPUS ACPI0010 container + CPLK (macOS AP bring-up)
 
 # ---- interrupt fallback policy ----
 [irq]
@@ -211,6 +221,51 @@ tables = true            # false for the BSD acpi=off MP-table layout
 `firecracker` is the constrained Firecracker layout: `pci` must be false, `[acpi]
 tables` must be false, GSI base is 5, and the kernel cmdline gets `virtio_mmio.device=` hints
 automatically; conflicting explicit values are rejected at parse time.
+
+### macOS (OpenCore) recipe
+
+```toml
+machine = "q35"
+memory_mib = 12288
+memory_low_mib = 2048            # 2 GiB low + 10 GiB above 4 GiB (XNU DMA stays < 2 GiB)
+vcpus = 4
+irqchip = "kernel"
+mperf_fix = true                 # IA32_MPERF/APERF RDMSR fix-up
+work_dir = "/tmp/ehyp/macos"
+[display]
+device = "virtio-vga"            # qemu virtio-vga shape (1af4:1050, class 0x0300, VGA ROM)
+ramfb = true                     # RAM-backed 8 MiB BAR0 VRAM (no MMIO trap per pixel write)
+sercon = true
+width = 1920
+height = 1080
+[firmware]
+code = "/path/to/macos.rom"
+vars = "/tmp/ehyp/macos/macos.vars"
+[[disks]]
+path = "/path/to/boot.img"
+overlay = false
+[[disks]]
+path = "/path/to/macos.raw"
+overlay = false
+[storage]
+controller = "virtio-blk"
+second_disk = "virtio-blk"       # OpenCore disk + data disk both on virtio-blk
+[network]
+device = "none"
+[input]
+xhci = true
+xhci_ports = 8
+applesmc = true
+[acpi]
+madt_both = true
+cpus = true
+```
+
+Windows 10/11/LTSC use `device = "stdvga"`, `[input] xhci = true` with the default MSI-X-only
+`[irq]` policy. Windows Server 2025 also needs `[storage] controller = "nvme"`
+(only the inbox NVMe driver is present) and the legacy interrupt fallbacks enabled — ``[irq]
+allow_msi = true`` and ``allow_intx_fallback = true`` — because the NVMe model is MSI-capable
+(no MSI-X) and NetKVM may use the legacy IRQ path.
 
 ## Interrupt fallback policy (`[irq]`)
 

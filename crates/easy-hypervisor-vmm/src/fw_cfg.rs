@@ -83,6 +83,12 @@ impl FwCfg {
     /// MAX_CPUS unset returned 0 -> SeaBIOS saw max(0) < nb(1) and spun forever in its SMP path.
     pub fn set_max_cpus(&mut self, cpus: u32) {
         self.items.insert(FW_CFG_MAX_CPUS, cpus.to_le_bytes().to_vec());
+        // FW_CFG_NB_CPUS (0x05) is what OVMF's PlatformMaxCpuCountInitialization reads as
+        // QemuFwCfgItemSmpCpuCount (the BOOT CPU count); FW_CFG_MAX_CPUS is the hotplug maximum.
+        // `new()` hardcoded NB_CPUS=1, so OVMF logged "BootCpuCount=1 MaxCpuCount=1" and
+        // MpInitLib only started 1 CPU even with vcpus=4 -> Windows 11 Setup reported "The
+        // processor needs to have two or more cores". qemu sets NB_CPUS=smp_cpus.
+        self.items.insert(FW_CFG_NB_CPUS, (cpus.min(u16::MAX as u32) as u16).to_le_bytes().to_vec());
     }
 
     /// Set FW_CFG_NB_CPUS (key 0x0005) to the number of present CPUs. OVMF's MpInitLib reads this

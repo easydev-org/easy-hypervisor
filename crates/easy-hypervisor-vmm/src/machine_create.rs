@@ -378,12 +378,14 @@ impl MicroVm {
             cpu_features: config.cpu_features.clone(),
             acpi_flags: config.acpi_flags(),
             gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
+            mperf_fix: config.mperf_fix,
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 fw_cfg: None,
                 port92: 0x02, // bit1 = A20 gate enabled, as a real PC is after reset
                 cmos: cmos::Cmos::new(mem_size, 0),
                 dma: dma::Dma8237::new(),
                 acpi_pm: acpi_pm::AcpiPm::new(),
+                cpu_hotplug: cpu_hotplug::CpuHotplug::new(config.vcpus.max(1) as u32),
                 ged: ged::Ged::new(),
                 ioapic2: ioapic::IoApic2::new(),
                 hpet: hpet::Hpet::new(),
@@ -440,7 +442,6 @@ impl MicroVm {
                 blk_irqfd: None,
                 pit_irqfd: None,
                 serial_irqfd: None,
-                kbd_irqfd: None,
                 net_irqfd: None,
                 gpu_irqfd: None,
                 pci_irqfd: None,
