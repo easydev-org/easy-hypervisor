@@ -4,6 +4,55 @@
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。
 >
+> **最新基线（2026-12-22，main `57f7efc`）**：PR #1（Windows/macOS 支持，+5361/−770）已 squash 合并；
+> 合并后 `ci`/`kvm-boot` 通过（run `51090268964` / `51090268902`），本地 vmm lib 391 passed、cli 13、config 15、
+> fuzz 11；pod smoke kernel/split 均 PASS；benchmark 对比合并前无回归（microvm 1 rep：blk 2661、net 324.8/
+> 3-rep 378、pmem 898.6、p9 158.7/3-rep 176.5、vsock 1103、rng 3.2、input 24 µs；q35 seed 2296、blk 2966；
+> 4k qd32 7.3 ms；snd e2e md5 一致；virtio-mem `size_mib=64` 生效）。**已知遗留**：PR #1 带入 31 个 release warning
+> （合并前 0），需清理。
+>
+> **Round 17（2026-12-22）— 后续计划**（按优先级，均带验收标准）：
+>
+> **P0 基线收尾（马上做，约 0.5 天）**
+> 1. 清理 PR #1 带入的 31 个 release warning（unused var/import、AHCI/HPET/xHCI 未用常量与 `set_timer_cmp_reg`/
+>    `max_ports` 等），恢复 `cargo build --release -p easy-hypervisor-cli` **0 warning**。
+> 2. dispatch 一次全量 smoke 23/23（确认 Bliss/Hurd/ReactOS 以及 Windows/macOS 相关镜像在合并后仍 PASS），
+>    记录 run id 作为新基线。
+> 3. 把本次合并回归 benchmark 数据同步到 bench `docs/performance-report.md` Round 17。
+> 验收：0 warning；全量 smoke 23/23；`ci`/`kvm-boot` 绿；报告有数字。
+>
+> **P1 功能/性能缺口（1–2 周）**
+> 4. **kernel vhost 可选路径**：`/dev/vhost-net`、`/dev/vhost-vsock`（配置开关 + 缺失自动回退 in-process，guest 可见面
+>    不变），与 vhost-user 共用 `QueueBackend` 抽象；pod 无 `/dev/vhost-*` 时做协议层单测 + 在有设备宿主验证；
+>    验收：单测 + 有设备环境吞吐对比 + 无设备回退不回归。
+> 5. **packed ring 收尾**：packed 模式下的 EVENT_IDX（中断抑制）与专用 blk/net/gpu transport 的 packed 协商；
+>    验收：单测覆盖 `avail_event`/wrap，Linux `blk/net/rng` 实测，性能不劣于 split。
+> 6. **seed 64 KiB qd1**：当前 ~1350–1677 MB/s vs qemu 2334–2565（瓶颈在 guest qd1 exit/IRQ 往返）；尝试批量完成
+>    / 减少完成中断次数或 virtio-net 式 event suppression 对齐 qemu，设目标 ≥2000 MB/s；若不达预期记录证据并停止。
+> 7. **pmem/rng/vsock 设备差距**：pmem 898 vs CH/FC 940–953（首访 EPT fault 已确认，试 `MADV_POPULATE_WRITE`/后台
+>    预热并记录收益）；rng 3.2 vs CH PCI 6.0（评估 MSI-X/ioeventfd 路径）；vsock 1103–1250 vs FC 1352–1515。
+>    验收：3–7 次中位对比，有收益才保留。
+>
+> **P2 架构重构与可维护性（按需，不阻塞功能）**
+> 8. **CH `pci` 小步试点**：只替换 `pci.rs` 的 config/BAR sizing/capability 编码层，保留 `PciBridge`/`PciDevice`
+>    trait 与设备计划；验收：23 OS smoke + benchmark 无回归，不行即回退。详见 `docs/ch-reuse-plan.md` 勘误。
+> 9. **老 transport 公共层收敛**：把 `virtio_pci_blk/net/gpu` 与新 `VirtioPci<D>` 重复的 cap 链/MSI-X/ISR/notify
+>    状态机抽公共层（不改变 legacy/transitional 行为）；验收：单测 + q35 BSD 回归。
+> 10. **设备 I/O async 收尾（P1-3）**：把 `PollToken`/`defer` 深度接入 `VirtioDevice::notify`，慢设备在 VP 循环内
+>     await；验收：主循环无 sleep-spin、吞吐/延迟不回归。
+> 11. **控制面 IPC（P3-1 P0）**：typed channel/请求 id/取消/版本化替代 ad-hoc unix socket+NDJSON；验收：兼容客户端
+>     + cli/daemon 测试。
+>
+> **P3 长线/环境受限**
+> 12. **live migration 脏页日志**：KVM dirty log 位图 + pre-copy/stop-and-copy 状态机；验收：两实例迁移闭环 + 停机时间/传输量。
+> 13. **vhost-user/virtio-fs 真实后端 e2e**（需要宿主有 `virtiofsd`/`vhost-device-*`/SPDK 时）：按用户要求不做，保留记录。
+> 14. **设备进程隔离扩展到 virtio-blk/net（P5）**、**namespace 沙箱（P3-1 P3，需 CAP_SYS_ADMIN）**：长线。
+> 15. **文档同步**：`docs/ch-reuse-plan.md`（本轮已加勘误表）、`docs/openvmm-architecture-priority.md`、`docs/async-rewrite.md`
+>     的进度/现状按最新提交刷新。
+>
+> **明确不做**：virtio-gpu 3D（virglrenderer/vhost-user-gpu）、crypto/i2c/gpio/spi/can in-process 核心、
+> vhost-user/virtio-fs 真实后端 e2e（按用户要求）。
+
 > **最新基线（2026-12-21）**：全量 smoke `50843992221` **23/23 成功**（artifact `17453858226` 来自 `8e479a3`；
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
