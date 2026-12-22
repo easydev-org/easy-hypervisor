@@ -8,6 +8,20 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 10（2026-12-22，`6d98b09`）**：serial 与 rng 的“microvm 传输层”差距修复（同 pod，`dev_bench.py`）：
+> serial microvm 1 MiB **0.20→0.27 MB/s（3.98 s，qemu 0.16/6.43 s；已高于 CH 0.22 与 FC 0.24）**，
+> q35 0.19→0.25（qemu 0.14）；rng microvm 16 MiB 3.1→**3.4 MB/s**（qemu 2.0；FC 3.2），
+> q35 5.9→**6.2 MB/s**（qemu 4.6）；q35 blk 5 次中位 **2711 vs qemu 2653**、seed **2614 vs 2530**、
+> iommu 2382 vs 2791；net microvm 401 vs qemu 170、q35 323 vs 207；p9 172/300；pmem 891；
+> cold boot 0.90 s / RSS 130 MiB。根因与改动：1) `MutexFile` 行缓冲 flusher 合并逻辑
+> 在无换行字节流上每字节唤醒一次 `write(2)`（256 KiB 内 `serial-flush` 线程烧 ~0.7 s 系统态 CPU），
+> 修正后 0.00 s；2) `Devices` 直接持有 `Uart8250`（去掉每字节两层 mutex），`serial_rx` 仅在原子
+> pending 标志置位时加锁；3) COM1/COM2 PIO 与 virtio-mmio 窗口在 `handle_exit` 最前分发；
+> 4) `drive_irq_lines` 用 `wants_poll/wants_pump_rx/wants_pci_poll` 跳过同步设备的 poll，
+> 栈数组替代每 exit 堆分配，balloon/hotplug/input 只在原子标志置位时加锁；5) 7 个诊断环境变量
+> 移出 `before_run` 每 exit 闭包；6) `Ring::drain` 单直接描述符快路径（rng 每次 32 B 请求）；
+> 7) `VirtioMmio::pump_rx` 不再重复调用 `VirtioDevice::poll`。360 lib 单测全过。
+>
 > **Round 8（2026-12-22，`0ae3085`）**：`IommuView` 改为每线程 TLS 缓存（页 + 连续范围，键含
 > generation 计数器的 Arc 指针与 generation 值，MAP/UNMAP/attach/detach/reset 都会 bump generation
 > 从而完整失效），命中路径无锁：q35 iommu blk **2787 MB/s vs qemu 2749**（5 次中位，原 2402），
