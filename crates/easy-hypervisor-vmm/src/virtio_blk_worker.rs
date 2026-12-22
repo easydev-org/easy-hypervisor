@@ -300,6 +300,17 @@ fn worker_main(
                         posted = true;
                         continue;
                     }
+                    // SMALL-REQUEST INLINE FAST PATH: with nothing in flight and a single small
+                    // (<=64 KiB) contiguous data chain, a direct pread/pwrite in the worker avoids
+                    // the io_uring submit_and_wait round-trip for qd1 sequential streams (e.g. the
+                    // 64 KiB seed reads). Deep queues (qd32 4 KiB) still use io_uring unchanged.
+                    if inflight.is_empty() && chains.len() == 1 {
+                        if let Some(used) = inline_small_io(&*mem, fd_buf, chain) {
+                            let _ = q.post_used(&*mem, *head, used);
+                            posted = true;
+                            continue;
+                        }
+                    }
                     let mut hdr = [0u8; 16];
                     let _ = GuestMem::read_bytes(&*mem, chain[0].addr, &mut hdr);
                     let req_type = crate::virtio_ring::le_u32(&hdr, 0).unwrap_or(u32::MAX);
@@ -434,6 +445,58 @@ fn worker_main(
             }
         }
     }
+}
+
+/// Small single-chain request fast path: a read/write of <= 64 KiB with contiguous guest buffers
+/// goes straight through pread/pwrite into guest memory, bypassing io_uring submission overhead.
+/// Returns the used-ring length, or None to fall back to the io_uring path.
+fn inline_small_io<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> Option<u32> {
+    if chain.len() < 3 {
+        return None;
+    }
+    let status_desc = *chain.last().unwrap();
+    if status_desc.flags & 2 == 0 {
+        return None;
+    }
+    let data = &chain[1..chain.len() - 1];
+    let d0 = data[0];
+    let mut total: u64 = d0.len as u64;
+    for d in &data[1..] {
+        if d.addr == d0.addr + total {
+            total += d.len as u64;
+        } else {
+            return None;
+        }
+    }
+    if total == 0 || total > 64 * 1024 {
+        return None;
+    }
+    let mut hdr = [0u8; 16];
+    mem.read_bytes(chain[0].addr, &mut hdr).ok()?;
+    let req_type = crate::virtio_ring::le_u32(&hdr, 0).unwrap_or(u32::MAX);
+    let sector = crate::virtio_ring::le_u64(&hdr, 8).unwrap_or(0);
+    let off = sector * SECTOR;
+    let (status, used): (u8, u32) = match req_type {
+        0 => {
+            let host = mem.host_slice_mut(d0.addr, total as usize)?;
+            // SAFETY: host slice is a valid writable guest-RAM mapping of `total` bytes.
+            let r = unsafe {
+                libc::pread(fd, host.as_mut_ptr() as *mut libc::c_void, total as usize, off as libc::off_t)
+            };
+            (if r < 0 { 1 } else { 0 }, total as u32 + 1)
+        }
+        1 => {
+            let host = mem.host_slice(d0.addr, total as usize)?;
+            // SAFETY: host slice is a valid readable guest-RAM mapping of `total` bytes.
+            let r = unsafe {
+                libc::pwrite(fd, host.as_ptr() as *const libc::c_void, total as usize, off as libc::off_t)
+            };
+            (if r < 0 { 1 } else { 0 }, 1)
+        }
+        _ => return None,
+    };
+    let _ = mem.write_u8(status_desc.addr, status);
+    Some(used)
 }
 
 /// Serve a non-overlappable chain synchronously via pread/pwrite; return used length.

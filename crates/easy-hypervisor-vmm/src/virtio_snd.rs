@@ -18,7 +18,67 @@ use crate::hv::GuestMem;
 use crate::virtio_core::VirtioDevice;
 use crate::virtio_ring::Ring;
 use std::io::Write;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Single long-lived pacing thread for a sound device: the playback stream completes at most one
+/// period per `period_duration`, and the vCPU may be parked in HLT with no exits in between. A
+/// device with a started stream arms this pacer with the next due time; the thread sleeps until it
+/// is due and calls `notify_wake()` so the run loop re-enters the IRQ drive and completes the
+/// period. One thread per device (not one per period), replacing the earlier per-period spawn.
+struct Pacer {
+    slot: Arc<(Mutex<Option<Instant>>, Condvar)>,
+}
+
+impl Pacer {
+    fn new() -> Self {
+        let slot = Arc::new((Mutex::new(None::<Instant>), Condvar::new()));
+        let s = slot.clone();
+        std::thread::Builder::new()
+            .name("virtio-snd-pace".into())
+            .spawn(move || loop {
+                let due = {
+                    let (m, cv) = &*s;
+                    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(d) = *g {
+                            break d;
+                        }
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let now = Instant::now();
+                if due > now {
+                    let dur = due - now;
+                    let (m, cv) = &*s;
+                    let g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    let g = cv.wait_timeout(g, dur).unwrap_or_else(|e| e.into_inner()).0;
+                    let still_due = g.is_some_and(|d| d <= Instant::now());
+                    drop(g);
+                    if !still_due {
+                        continue;
+                    }
+                }
+                {
+                    let (m, _) = &*s;
+                    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.is_some_and(|d| d > Instant::now()) {
+                        continue;
+                    }
+                    *g = None;
+                }
+                crate::control::notify_wake();
+            })
+            .ok();
+        Pacer { slot }
+    }
+    fn arm(&self, due: Instant) {
+        let (m, cv) = &*self.slot;
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(due);
+        cv.notify_all();
+    }
+}
 
 pub const R_JACK_INFO: u32 = 0x0001;
 pub const R_JACK_REMAP: u32 = 0x0002;
@@ -94,8 +154,8 @@ pub struct VirtioSndCore {
     /// When the next playback period may complete (real-time pacing so the guest's hw_ptr
     /// advances one period at a time rather than wrapping within a single interrupt burst).
     next_period_due: Option<Instant>,
-    /// A one-shot timer thread is already armed to wake the vCPU for the next period.
-    wake_armed: bool,
+    /// Single long-lived pacing thread (created on first use).
+    pacer: Option<Pacer>,
 }
 
 impl VirtioSndCore {
@@ -111,7 +171,7 @@ impl VirtioSndCore {
             pending_events: Vec::new(),
             config_irq: false,
             next_period_due: None,
-            wake_armed: false,
+            pacer: None,
         }
     }
 
@@ -583,23 +643,13 @@ impl VirtioDevice for VirtioSndCore {
         if self.stream.started && self.queues[Q_TX].has_avail(mem) {
             match self.next_period_due {
                 Some(due) if Instant::now() < due => {
-                    // The vCPU may be parked in HLT with no exit: arm a one-shot host timer that
-                    // calls notify_wake() when the next playback period is due, so the run loop
-                    // re-enters drive_irq_lines -> poll and completes it on time.
-                    if !self.wake_armed {
-                        self.wake_armed = true;
-                        let wait = due.saturating_duration_since(Instant::now()) + Duration::from_micros(200);
-                        std::thread::Builder::new()
-                            .name("virtio-snd-pace".into())
-                            .spawn(move || {
-                                std::thread::sleep(wait);
-                                crate::control::notify_wake();
-                            })
-                            .ok();
-                    }
+                    // The vCPU may be parked in HLT with no exit: arm the device's long-lived
+                    // pacing thread to call notify_wake() when the next period is due.
+                    self.pacer
+                        .get_or_insert_with(Pacer::new)
+                        .arm(due + Duration::from_micros(200));
                 }
                 _ => {
-                    self.wake_armed = false;
                     did |= self.process_tx(mem);
                 }
             }
@@ -688,7 +738,6 @@ impl VirtioDevice for VirtioSndCore {
         self.pending_events.clear();
         self.config_irq = false;
         self.next_period_due = None;
-        self.wake_armed = false;
     }
 }
 
