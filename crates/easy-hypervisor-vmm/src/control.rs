@@ -68,6 +68,8 @@ pub struct VmContext {
     pub(crate) balloon_req: Mutex<Option<u32>>,
     /// Set together with `balloon_req`; lets the per-exit IRQ drive skip locking the mutex when idle.
     pub(crate) balloon_req_pending: AtomicBool,
+    /// Set by `request_free_page_hint`; the run loop asks the balloon guest for free-page reports.
+    pub(crate) balloon_hint_pending: AtomicBool,
     /// Last observed balloon `actual` page count (read back by the daemon).
     pub(crate) balloon_actual: std::sync::atomic::AtomicU32,
     /// Event-driven wake eventfd (input/net/serial producers write, the reactor reads).
@@ -118,6 +120,7 @@ impl VmContext {
             hotplug_req_pending: AtomicBool::new(false),
             balloon_req: Mutex::new(None),
             balloon_req_pending: AtomicBool::new(false),
+            balloon_hint_pending: AtomicBool::new(false),
             balloon_actual: std::sync::atomic::AtomicU32::new(0),
             wake_fd: OnceLock::new(),
             wake_kick: OnceLock::new(),
@@ -404,6 +407,12 @@ impl VmContext {
         self.kick_bsp();
     }
 
+    /// Ask the balloon guest to report free pages via FREE_PAGE_HINT (queue 3).
+    pub fn request_free_page_hint(&self) {
+        self.balloon_hint_pending.store(true, Ordering::Release);
+        self.kick_bsp();
+    }
+
     /// Last observed balloon `actual` page count.
     pub fn balloon_actual(&self) -> u32 {
         self.balloon_actual.load(Ordering::SeqCst)
@@ -499,6 +508,10 @@ pub fn request_hotplug(path: &str) {
 /// Ask the active VM's balloon to inflate to `pages` pages.
 pub fn request_balloon(pages: u32) {
     active().request_balloon(pages);
+}
+/// Ask the active VM's balloon guest to report free pages (FREE_PAGE_HINT).
+pub fn request_free_page_hint() {
+    active().request_free_page_hint();
 }
 /// Last observed balloon actual page count on the active VM.
 pub fn balloon_actual() -> u32 {

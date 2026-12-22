@@ -804,15 +804,21 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             ok(&format!(",\"vhost_user\":{json}"))
         }
         "balloon" => {
-            // `{"command":"balloon","pages":N}` sets the target; omit `pages` to query `actual`.
-            match req.get("pages").and_then(|v| v.as_u64()) {
-                Some(pages) => {
-                    easy_hypervisor_vmm::request_balloon(pages.min(u32::MAX as u64) as u32);
-                    ok(&format!(",\"balloon_pages\":{pages}"))
-                }
-                None => {
-                    let actual = easy_hypervisor_vmm::balloon_actual();
-                    ok(&format!(",\"balloon_actual\":{actual}"))
+            // `{"command":"balloon","pages":N}` sets the target; `{"command":"balloon","hint":true}`
+            // asks the guest to report free pages (FREE_PAGE_HINT queue); omit both to query `actual`.
+            if req.get("hint").and_then(|v| v.as_bool()).unwrap_or(false) {
+                easy_hypervisor_vmm::request_free_page_hint();
+                ok(",\"balloon_hint\":true")
+            } else {
+                match req.get("pages").and_then(|v| v.as_u64()) {
+                    Some(pages) => {
+                        easy_hypervisor_vmm::request_balloon(pages.min(u32::MAX as u64) as u32);
+                        ok(&format!(",\"balloon_pages\":{pages}"))
+                    }
+                    None => {
+                        let actual = easy_hypervisor_vmm::balloon_actual();
+                        ok(&format!(",\"balloon_actual\":{actual}"))
+                    }
                 }
             }
         }

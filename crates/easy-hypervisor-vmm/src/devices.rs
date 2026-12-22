@@ -638,6 +638,13 @@ impl Devices {
         }
     }
 
+    /// Ask the virtio-balloon guest to report free pages on the FREE_PAGE_HINT queue.
+    pub fn request_free_page_hint(&mut self) {
+        for (_, d) in self.virtio.iter_mut() {
+            d.request_free_page_hint();
+        }
+    }
+
     /// Pages the guest has currently ballooned (returned to the host).
     pub fn balloon_actual(&self) -> u32 {
         self.virtio.iter().map(|(_, d)| d.balloon_actual()).sum()
@@ -1054,6 +1061,9 @@ impl Devices {
             if let Some(pages) = ctx.ctl.balloon_req.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 self.request_balloon(pages);
             }
+        }
+        if ctx.ctl.balloon_hint_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            self.request_free_page_hint();
         }
         // Only publish `actual` when a balloon exists (skips a per-exit atomic RMW on every VM
         // that has no balloon device), and only on the loops where it can have changed.

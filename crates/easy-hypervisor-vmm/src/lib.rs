@@ -116,7 +116,7 @@ pub mod mmio_device;
 pub mod pio_map;
 // Re-export the control plane so existing `crate::request_stop`, `crate::SHUTDOWN`, ... keep working.
 pub use control::{
-    balloon_actual, kick_bsp, notify_wake, pause_vm, request_balloon, request_hotplug, request_stop,
+    balloon_actual, kick_bsp, notify_wake, pause_vm, request_balloon, request_free_page_hint, request_hotplug, request_stop,
     request_vm_stop, resume_vm, wake, VmContext,
 };
 pub use control::{install_signal_handlers, is_paused, is_shutdown};

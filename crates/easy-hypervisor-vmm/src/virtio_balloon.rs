@@ -1,17 +1,19 @@
 //! virtio-balloon over virtio-mmio (device id 5), following qemu `hw/virtio/virtio-balloon.c`.
 //!
 //! THE MODEL: the guest runs a `virtio_balloon` driver with the standard queues — inflate (0),
-//! deflate (1), stats (2), free-page-hint (3, not offered), reporting (4). The host writes `num_pages` in config space: "give me N pages back". The guest's
+//! deflate (1), stats (2), free-page-hint (3), reporting (4). The host writes `num_pages` in config space: "give me N pages back". The guest's
 //! driver then, for each page it frees, appends the page's PFN (a u32) to a chain on the INFLATE queue.
 //! The device, on that PFN, returns the *host physical page* to the kernel with `madvise(MADV_DONTNEED)`
 //! — the page's contents are discarded and the RSS drops; if the guest later touches it, it faults a
 //! fresh zero page. DEFLATE is the reverse: the guest hands PFNs back and the device re-faults them.
 //! `actual` in config space reports how many pages are currently ballooned.
 //!
-//! WHAT WE ADVERTISE (matching qemu/Firecracker): STATS_VQ (1), DEFLATE_ON_OOM (2), REPORTING (5).
-//! FREE_PAGE_HINT (3) is not offered (qemu gates it on a migration notifier). Page reporting is the
-//! modern free-page path: the guest posts device-writable descriptors whose address/length describe
-//! free blocks; we MADV_DONTNEED them without touching the guest. Inflate/deflate batch PFNs into
+//! WHAT WE ADVERTISE (matching qemu/Firecracker): STATS_VQ (1), DEFLATE_ON_OOM (2), FREE_PAGE_HINT
+//! (3), REPORTING (5). FREE_PAGE_HINT is driven by the host writing `free_page_hint_cmd_id` (config
+//! offset 8) and raising a config interrupt; the guest then streams OUT cmd ids and IN free-page
+//! blocks on queue 3, which we MADV_DONTNEED (qemu's `virtio_balloon_handle_free_page_hint`).
+//! Page reporting is the modern free-page path: the guest posts device-writable descriptors whose
+//! address/length describe free blocks; we MADV_DONTNEED them without touching the guest. Inflate/deflate batch PFNs into
 //! sorted, compacted ranges (Firecracker's compaction) and issue ONE madvise per range instead of one
 //! per page; deflate uses MADV_WILLNEED (qemu's balloon_deflate_page) instead of faulting pages in.
 //!
@@ -30,17 +32,20 @@ use crate::virtio_ring;
 // virtio_balloon_config (linux/virtio_balloon.h): num_pages u32, actual u32, [cmd u32, poison u32].
 const CFG_NUM_PAGES: u64 = 0;
 const CFG_ACTUAL: u64 = 4;
+const CFG_FREE_PAGE_HINT: u64 = 8;
 
 const PAGE_SIZE: u64 = 4096;
 const VIRTIO_BALLOON_PFN_SHIFT: u32 = 12;
 const F_STATS_VQ: u32 = 1;
 const F_DEFLATE_ON_OOM: u32 = 2;
+const F_FREE_PAGE_HINT: u32 = 3;
 const F_REPORTING: u32 = 5;
 /// Linux's virtio_balloon_vq order: inflate, deflate, stats, free_page, reporting.
 const NUM_QUEUES: usize = 5;
 const Q_INFLATE: usize = 0;
 const Q_DEFLATE: usize = 1;
 const Q_STATS: usize = 2;
+const Q_FREE_PAGE: usize = 3;
 const Q_REPORTING: usize = 4;
 /// Max PFNs buffered before compacting+discarding (Firecracker uses 2048; same idea).
 const MAX_COMPACT: usize = 2048;
@@ -51,7 +56,7 @@ type Queue = virtio_ring::Ring;
 pub struct VirtioBalloonMmio {
     /// Shared virtio-mmio transport state (feature negotation, queue select, status, IRQ status).
     tp: Transport,
-    /// inflate(0) deflate(1) stats(2) free_page(3, unused) reporting(4).
+    /// inflate(0) deflate(1) stats(2) free_page(3) reporting(4).
     pub(crate) queues: [Queue; NUM_QUEUES],
     /// Whether the driver negotiated VIRTIO_BALLOON_F_STATS_VQ (offered when stats are enabled).
     #[allow(dead_code)]
@@ -60,6 +65,10 @@ pub struct VirtioBalloonMmio {
     pub(crate) stats: std::collections::BTreeMap<u16, u64>,
     /// Pages the host is asking the guest to give back (config `num_pages`).
     num_pages: u32,
+    /// Free-page-hint command id (config offset 8). 0 = STOP (no report requested); a host call to
+    /// `request_free_page_hint` sets it to a new non-zero id, which makes the guest stream free
+    /// page blocks on queue 3 until it writes the DONE/STOP ids back through queue 3.
+    free_page_hint_cmd_id: u32,
     /// Pages the guest has handed back (credited). Reported as `actual`.
     actual: u32,
     /// Page-aligned host base address of guest RAM (for madvise) and its length.
@@ -80,6 +89,7 @@ impl VirtioBalloonMmio {
             stats_negotiated: false,
             stats: std::collections::BTreeMap::new(),
             num_pages: 0,
+            free_page_hint_cmd_id: 0,
             actual: 0,
             ram_host,
             ram_len,
@@ -103,6 +113,19 @@ impl VirtioBalloonMmio {
         self.irq_pending = true;
     }
 
+    /// Ask the guest to report free pages via the FREE_PAGE_HINT queue (queue 3). Writes a new
+    /// non-zero `free_page_hint_cmd_id` (config offset 8), bumps the config generation and raises
+    /// a config interrupt (Linux's `virtio_balloon` config-change handler queues
+    /// `report_free_page_work`, which streams free blocks on queue 3).
+    pub fn request_free_page_hint(&mut self) {
+        let next = self.free_page_hint_cmd_id.wrapping_add(1);
+        // 0 = STOP and 1 = DONE are reserved by the guest protocol; wrap past them.
+        self.free_page_hint_cmd_id = if next < 2 { 2 } else { next };
+        self.tp.config_generation = self.tp.config_generation.wrapping_add(1);
+        self.tp.interrupt_status |= 2;
+        self.irq_pending = true;
+    }
+
     /// Number of pages currently ballooned (returned to the host).
     pub fn actual_pages(&self) -> u32 {
         self.actual
@@ -120,6 +143,7 @@ impl VirtioBalloonMmio {
                 match q {
                     Q_INFLATE | Q_DEFLATE => self.process_queue(mem, q),
                     Q_STATS => self.process_stats_queue(mem),
+                    Q_FREE_PAGE => self.process_free_page_queue(mem),
                     Q_REPORTING => self.process_reporting_queue(mem),
                     _ => {}
                 }
@@ -266,6 +290,41 @@ impl VirtioBalloonMmio {
         }
     }
 
+    /// Serve the free-page-hint queue (queue 3), qemu `virtio_balloon_handle_free_page_hint`:
+    /// the guest sends the command id as a device-readable (OUT) descriptor and each free page
+    /// block as a device-writable (IN) descriptor whose guest-physical address/len describe the
+    /// block. We discard the free blocks (MADV_DONTNEED) and complete every chain with length 0;
+    /// Linux ignores the used length for this queue.
+    fn process_free_page_queue<M: GuestMem>(&mut self, mem: &M) {
+        if !self.queues[Q_FREE_PAGE].ready || self.queues[Q_FREE_PAGE].num == 0 {
+            return;
+        }
+        let mut ring = std::mem::take(&mut self.queues[Q_FREE_PAGE]);
+        let ram_host = self.ram_host;
+        let ram_len = self.ram_len;
+        let drained = ring.drain(mem, |_head, chain| {
+            for d in chain {
+                if d.flags & 2 == 0 {
+                    continue; // OUT descriptor: the guest's cmd id, nothing to discard
+                }
+                let len = d.len as u64;
+                if len == 0 || d.addr % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 {
+                    continue;
+                }
+                if d.addr + len > ram_len {
+                    continue;
+                }
+                let addr = ram_host.wrapping_add(d.addr as usize);
+                let _ = discard_host_range(addr, len as usize);
+            }
+            Some(0)
+        });
+        self.queues[Q_FREE_PAGE] = ring;
+        if drained.any_used {
+            self.irq_pending = true;
+        }
+    }
+
     /// Serve the reporting queue (queue 4): qemu `virtio_balloon_handle_report`. Each chain carries
     /// device-writable descriptors whose address/length ARE the guest free-page blocks; we discard
     /// each block (MADV_DONTNEED) and ack the chain with 0 used bytes. The guest does not wait on a
@@ -306,8 +365,8 @@ impl DevInfo for VirtioBalloonMmio {
     }
     fn features_word(&self, sel: u32) -> u32 {
         match sel {
-            // STATS_VQ(1) | DEFLATE_ON_OOM(2) | REPORTING(5), like qemu/Firecracker.
-            0 => (1 << F_STATS_VQ) | (1 << F_DEFLATE_ON_OOM) | (1 << F_REPORTING),
+            // STATS_VQ(1) | DEFLATE_ON_OOM(2) | FREE_PAGE_HINT(3) | REPORTING(5), like qemu.
+            0 => (1 << F_STATS_VQ) | (1 << F_DEFLATE_ON_OOM) | (1 << F_FREE_PAGE_HINT) | (1 << F_REPORTING),
             1 => 1, // VIRTIO_F_VERSION_1 (modern device)
             _ => 0,
         }
@@ -318,6 +377,8 @@ impl DevInfo for VirtioBalloonMmio {
             .copy_from_slice(&self.num_pages.to_le_bytes());
         out[CFG_ACTUAL as usize..CFG_ACTUAL as usize + 4]
             .copy_from_slice(&self.actual.to_le_bytes());
+        out[CFG_FREE_PAGE_HINT as usize..CFG_FREE_PAGE_HINT as usize + 4]
+            .copy_from_slice(&self.free_page_hint_cmd_id.to_le_bytes());
     }
 }
 
@@ -350,6 +411,7 @@ impl MmioVirtio for VirtioBalloonMmio {
     fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioBalloonMmio::write(self, off, data, mem); }
     fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
     fn request_inflate(&mut self, pages: u32) { VirtioBalloonMmio::request_inflate(self, pages) }
+    fn request_free_page_hint(&mut self) { VirtioBalloonMmio::request_free_page_hint(self) }
     fn balloon_actual(&self) -> u32 { VirtioBalloonMmio::actual_pages(self) }
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let mut w = crate::snapshot::W::new();
@@ -359,6 +421,7 @@ impl MmioVirtio for VirtioBalloonMmio {
         for (k, v) in &self.stats { w.u16(*k); w.u64(*v); }
         w.u32(self.num_pages);
         w.u32(self.actual);
+        w.u32(self.free_page_hint_cmd_id);
         w.bool(self.irq_pending);
         w.bool(self.deassert);
         Some(w.finished())
@@ -376,8 +439,9 @@ impl MmioVirtio for VirtioBalloonMmio {
             let (Some(k), Some(v)) = (r.u16(), r.u64()) else { return false; };
             stats.insert(k, v);
         }
-        let (Some(np), Some(ac), Some(irq), Some(de)) = (r.u32(), r.u32(), r.bool(), r.bool()) else { return false; };
-        self.tp = tp; self.stats = stats; self.num_pages = np; self.actual = ac; self.irq_pending = irq; self.deassert = de;
+        let (Some(np), Some(ac), Some(fph), Some(irq), Some(de)) = (r.u32(), r.u32(), r.u32(), r.bool(), r.bool()) else { return false; };
+        self.tp = tp; self.stats = stats; self.num_pages = np; self.actual = ac;
+        self.free_page_hint_cmd_id = fph; self.irq_pending = irq; self.deassert = de;
         true
     }
 }
@@ -486,4 +550,55 @@ mod tests {
         d.process_queue(&mem, 0);
         assert_eq!(d.actual, 0);
     }
+    #[test]
+    fn free_page_hint_feature_config_and_queue_discard() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        // host RAM mapping: page-aligned host buffer (the real guest-RAM mmap is page-aligned)
+        let mut host = vec![0xAAu8; 0x8000];
+        let base = host.as_mut_ptr() as usize;
+        let hp = (base + 0xfff) & !0xfff;
+        let hp = if hp + 0x4000 > base + host.len() { base } else { hp };
+        // Re-point the slice at the aligned window (allocations from mmap would already be aligned).
+        let host: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(hp as *mut u8, 0x4000) };
+        let mut d = VirtioBalloonMmio::new(27, hp, 0x4000);
+        assert_ne!(d.features_word(0) & (1 << F_FREE_PAGE_HINT), 0, "FREE_PAGE_HINT offered");
+        // request_free_page_hint bumps config gen + sets a non-reserved cmd id
+        let before = d.tp.config_generation;
+        d.request_free_page_hint();
+        assert_ne!(d.tp.config_generation, before);
+        let mut cfg = Vec::new(); d.config_bytes(&mut cfg);
+        let id = u32::from_le_bytes(cfg[8..12].try_into().unwrap());
+        assert!(id >= 2, "cmd id is not STOP(0)/DONE(1), got {id}");
+        assert!(d.irq_pending);
+        // Program queue 3: rings above the guest RAM window, free block at 0x1000..0x2fff (inside the
+        // 0..0x4000 window backed by `host`).
+        d.queues[3].set_num(8);
+        d.queues[3].desc = 0x10000;
+        d.queues[3].avail = 0x11000;
+        d.queues[3].used = 0x12000;
+        d.queues[3].set_ready(true);
+        let mut de = [0u8; 32];
+        de[0..8].copy_from_slice(&0x13000u64.to_le_bytes());
+        de[8..12].copy_from_slice(&4u32.to_le_bytes());
+        de[12..14].copy_from_slice(&1u16.to_le_bytes()); // NEXT
+        de[14..16].copy_from_slice(&1u16.to_le_bytes());
+        de[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        de[24..28].copy_from_slice(&0x2000u32.to_le_bytes());
+        de[28..30].copy_from_slice(&2u16.to_le_bytes()); // WRITE
+        mem.write_slice(&de, GuestAddress(0x10000)).unwrap();
+        mem.write_slice(&id.to_le_bytes(), GuestAddress(0x13000)).unwrap();
+        mem.write_slice(&1u16.to_le_bytes(), GuestAddress(0x11002)).unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(0x11004)).unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(0x12002)).unwrap();
+        d.irq_pending = false;
+        d.write(0x50, &3u32.to_le_bytes(), &mem); // QUEUE_NOTIFY queue 3
+        assert!(d.irq_pending, "free-page queue completion raises the IRQ");
+        let mut used = [0u8; 8];
+        mem.read_slice(&mut used, GuestAddress(0x12004)).unwrap();
+        assert_eq!(u32::from_le_bytes(used[0..4].try_into().unwrap()), 0, "head 0 completed");
+        assert_eq!(u32::from_le_bytes(used[4..8].try_into().unwrap()), 0, "used len 0");
+        // the host page block was discarded (zeroed by MADV_DONTNEED)
+        assert!(host[0x1000..0x3000].iter().all(|&b| b == 0), "free block discarded");
+    }
+
 }

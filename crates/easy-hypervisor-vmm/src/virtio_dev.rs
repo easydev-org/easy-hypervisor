@@ -91,6 +91,8 @@ pub trait MmioVirtio: Send {
     // ---- host control (default: none) ----------------------------------------------------------
     /// Ask the guest to return `pages` pages (virtio-balloon). Default: ignore.
     fn request_inflate(&mut self, _pages: u32) {}
+    /// Ask the guest to report free pages via the FREE_PAGE_HINT queue (virtio-balloon). Default: ignore.
+    fn request_free_page_hint(&mut self) {}
     /// Pages currently ballooned. Default: 0.
     fn balloon_actual(&self) -> u32 {
         0

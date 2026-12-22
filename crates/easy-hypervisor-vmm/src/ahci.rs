@@ -1083,7 +1083,7 @@ impl PciDeviceInfo for Ahci {
         let Some(np) = r.u32() else { return false; };
         if np as usize != self.ports.len() { return false; }
         let mut ports = Vec::with_capacity(np as usize);
-        for p in &self.ports {
+        for _ in &self.ports {
             let (Some(atapi), Some(clb), Some(fb), Some(cmd), Some(ie), Some(is), Some(pending_ci), Some(irq_asserted)) =
                 (r.bool(), r.u64(), r.u64(), r.u32(), r.u32(), r.u32(), r.u32(), r.bool())
             else { return false; };
