@@ -179,6 +179,21 @@
 
 ---
 
+
+## P5 — 其他 virtio 设备模型缺口（2026-12，评估）
+
+| 设备 | 现状 | 是否需要做 | 备注 |
+|---|---|---|---|
+| **virtio-snd (id 25)** | 无 in-process 核心；`VhostUserGeneric` 已能挂任意 device_id=25 后端（含 config/queue/feature 与单测） | **可选**（有真实需求再做） | 协议：队列 0 control、1 event、2 tx、3 rx；config 4×u32（jacks/streams/chmaps/controls）；需实现 `VIRTIO_SND_R_PCM_INFO/SET_PARAMS/PREPARE/START/STOP`、TX 数据流、周期事件；pod 无 `/dev/snd`/音频后端，bench 内核 `CONFIG_SND_VIRTIO=m` 但 initrd 未带模块，e2e 只能在有音频设备的宿主补；工作量 ~450 行 + 测试 |
+| virtio-crypto (id 20) | 无 in-process 核心；`VhostUserGeneric` 可挂后端 | 可选 | bench 内核 `CONFIG_CRYPTO_DEV_VIRTIO=m`（未带模块）；可用于 vm 内 AF_ALG 硬件加速，意义有限 |
+| virtio-i2c / gpio / spi | 无核心；`VhostUserGeneric` 可挂后端 | 可选 | 需对应宿主硬件（pod 无） |
+| virtio-can / bluetooth | 无核心；`VhostUserGeneric` 可挂后端 | 低优先 | 需宿主 SocketCAN/蓝牙 |
+| virtio-mem | 核心 + PCI/MMIO 已做（`[virtio.mem]`，KVM slot plug/unplug） | **剩余**：daemon 控制 API 动态 plug/unplug（当前仅启动时配置 `size_mib`/`block_size_mib`） | 小 |
+| virtio-iommu | 核心 + VIOT + MAP/UNMAP 翻译 + IommuView 缓存已做 | 已完成 | — |
+| virtio-fs/vsock/9p/serial/rng/scsi/pmem/balloon/input/gpu/net/blk | 全部已实现并有 benchmark/fuzz | — | — |
+
+结论：现有 28 个 virtio 设备源文件已覆盖 qemu 常用设备里的 blk/net/gpu/input/balloon/rng/serial/vsock/9p/scsi/fs/pmem/mem/iommu；**virtio-snd / crypto / i2c / gpio / spi / can 属于“有需求再加”的设备**，不是当前 OS 回归或性能矩阵的瓶颈；`VhostUserGeneric` 已为它们留了统一前端入口（设备 id/队列/config/feature 均可配，配合外部 vhost-user 后端即可工作）。真正仍有工程缺口的只有 virtio-mem 的动态 plug/unplug daemon API（小项）。
+
 ## P1 — 之前确认优先级清单中的剩余三项
 
 ### P1-1 第 3 项：virtio-net slirp 补齐（UDP/DNS/ICMP 出站 + 任意端口转发）
