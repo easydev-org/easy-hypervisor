@@ -434,7 +434,7 @@ impl UsbMsd {
                     d[3] = 1;
                 } else if fmt == 0x02 {
                     let mut body: Vec<u8> = Vec::new();
-                    let mut add = |body: &mut Vec<u8>, nr: u8, adr: [u8; 4]| {
+                    let add = |body: &mut Vec<u8>, nr: u8, adr: [u8; 4]| {
                         body.push(1);
                         body.push(DESC_ADR_CTRL);
                         body.push(0);

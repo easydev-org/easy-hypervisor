@@ -323,7 +323,6 @@ impl VirtioNetMmio {
         let drained = ring.drain(mem, |_head, chain| {
             // Gather the command bytes (class u8, command u8, then command-specific data).
             let mut buf = Vec::new();
-            let mut ack: Option<&virtio_ring::Desc> = None;
             for d in chain.iter() {
                 if d.write_only() {
                     continue;

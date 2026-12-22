@@ -107,7 +107,7 @@ pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)], eisa_
     // ISA/LPC range and every PCI I/O BAR collide -> CM_PROB_NORMAL_CONFLICT (12) on ACPI\PNP0A06
     // and the VirtIO NIC. Use WordIO large descriptors (0x88, type 1 = IO range) with explicit
     // 16-bit lengths: 0x0400..0x0CF7, 0x0CF8..0x0CF8 len 8, 0x0D00..0xFFFF.
-    let mut push_word_io = |res: &mut Vec<u8>, min: u16, max: u16, len: u16| {
+    let push_word_io = |res: &mut Vec<u8>, min: u16, max: u16, len: u16| {
         res.push(0x88); // Word Address Space Descriptor
         res.extend_from_slice(&0x0Du16.to_le_bytes()); // descriptor length = 13
         res.push(0x01); // resource type = 1 (IO range)

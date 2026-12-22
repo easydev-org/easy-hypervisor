@@ -15,8 +15,6 @@
 //! PxCLB/PxFB/PxCLBU/PxFBU); command issue is a guest write of the command slot bit to PxCI, which we
 //! execute synchronously against the disk and complete with a D2H register FIS + interrupt.
 
-use vm_memory::{Bytes, GuestAddress};
-
 use crate::disk::Disk;
 use crate::hv::GuestMem;
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
@@ -49,11 +47,15 @@ const PX_SACT: u64 = 0x34;
 const PX_CI: u64 = 0x38;
 
 // CAP bits.
+#[cfg(test)]
 const CAP_S64A: u32 = 1 << 31;
+#[cfg(test)]
 const CAP_SSS: u32 = 1 << 27;
+#[cfg(test)]
 const CAP_SNCQ: u32 = 1 << 30;
 // GHC bits.
 const GHC_AE: u32 = 1 << 31;
+#[cfg(test)]
 const GHC_HR: u32 = 1 << 0;
 // PxSSTS: DET(3=present) | IPM(1=active).
 const SSTS_PRESENT_ACTIVE: u32 = 0x0000_0113;
@@ -66,6 +68,7 @@ const TFD_READY: u32 = 0x0000_0050;
 /// so PxTFD / the D2H FIS error field both see qemu's ABRT_ERR (0x04), not a generic 0x01.
 const ERR_ABRT: u32 = 0x0000_0400;
 const TFD_ERR: u32 = 0x0000_0001;
+#[cfg(test)]
 const TFD_BSY: u32 = 0x0000_0080;
 // PxCMD bits.
 const PX_CMD_ST: u32 = 1 << 0;
@@ -941,7 +944,7 @@ impl Ahci {
                 } else if fmt == 0x02 {
                     // full TOC: header [len u16][first session][last session], 11-byte descriptors
                     let mut body: Vec<u8> = Vec::new();
-                    let mut add = |body: &mut Vec<u8>, nr: u8, adr: [u8; 4]| {
+                    let add = |body: &mut Vec<u8>, nr: u8, adr: [u8; 4]| {
                         body.push(1); // session
                         body.push(DESC_ADR_CTRL); // ADR=1, control=4 (data)
                         body.push(0); // TNO
@@ -1754,22 +1757,6 @@ impl PciDeviceInfo for Ahci {
         // level until PxIS is cleared heals a dropped edge: after the guest EOIs, the next edge lands
         // and the handler runs. The 500us throttle is the anti-storm guard (the earlier per-loop
         // re-assert without a cap flooded the LAPIC).
-        let now = std::time::Instant::now();
-        let mut due = false;
-        for port in self.ports.iter_mut() {
-            if (port.ie & port.is) != 0 {
-                let ready = match port.irq_last {
-                    None => true,
-                    Some(t) => now.duration_since(t) >= std::time::Duration::from_micros(500),
-                };
-                if ready {
-                    port.irq_last = Some(now);
-                    due = true;
-                }
-            } else {
-                port.irq_last = None;
-            }
-        }
         // MSI is edge-delivered directly (take_pending_msi), so INTx level state is only driven
         // when MSI is off.
         //
@@ -1803,10 +1790,6 @@ impl PciDeviceInfo for Ahci {
             }
             return (false, false);
         }
-        if due {
-            return (true, false);
-        }
-        (false, false)
     }
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
         let v: u32 = match offset {

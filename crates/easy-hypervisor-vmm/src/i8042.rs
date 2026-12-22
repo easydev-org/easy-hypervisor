@@ -37,9 +37,6 @@ pub struct I8042 {
     last_was_cmd: bool,
     /// Self-test (0xAA) has passed -> status bit2 (SYS) set.
     sys: bool,
-    /// Pending 0xE0/0xE1 two-byte prefix of an AUX command (no AUX device attached; kept only so a
-    /// probing driver's protocol stays ACKed).
-    aux_prefix: Option<u8>,
 }
 
 impl I8042 {

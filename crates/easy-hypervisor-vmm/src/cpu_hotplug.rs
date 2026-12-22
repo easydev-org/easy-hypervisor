@@ -56,6 +56,12 @@ impl CpuHotplug {
         (BASE..BASE + 32).contains(&port)
     }
 
+    /// Length of the legacy present-bitmap mode window (bytes).
+    #[allow(dead_code)]
+    pub const fn window_len() -> u16 {
+        LEN
+    }
+
     pub fn read(&mut self, port: u16, data: &mut [u8]) {
         let off = port - BASE;
         let trace = crate::envcfg::flag("EHYP_TRACE_CPUHP");

@@ -31,7 +31,8 @@ pub mod vp;
 #[cfg(feature = "dev-ahci")]
 pub mod ahci;
 pub mod cmos;
-mod cpu_hotplug;
+
+pub mod cpu_hotplug;
 pub mod dma;
 pub mod firmware;
 pub mod fw_cfg;

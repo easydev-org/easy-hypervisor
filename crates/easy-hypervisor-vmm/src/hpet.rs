@@ -23,6 +23,7 @@ const REG_MAIN_COUNTER: u64 = 0xF0; // Main Counter Value
 const CLK_PERIOD_FS: u64 = 10_000_000; // 10 ns
 
 // Per-timer config bits (offset 0x100 + 0x20*t).
+#[cfg(test)]
 const TN_INT_TYPE: u64 = 1 << 1; // 1 = level triggered
 const TN_INT_ENB: u64 = 1 << 2;
 const TN_PERIODIC: u64 = 1 << 3;
@@ -38,8 +39,6 @@ pub struct Hpet {
     gen_int_sts: u64,
     /// Guest-programmed per-timer config/compare (3 timers, 0x20 bytes each from 0x100).
     timers: [[u32; 8]; 3], // 8 dwords per timer: cfg/res/cmp_lo/cmp_hi/fsb (0x20 bytes)
-    /// Host instant at construction, used while the counter is running.
-    start: std::time::Instant,
     /// Base counter value captured when the counter is disabled / reprogrammed.
     base_ticks: u64,
     /// Instant the counter was last enabled (None = halted).
@@ -66,7 +65,6 @@ impl Hpet {
             gen_conf: 0,
             gen_int_sts: 0,
             timers: [[0u32; 8]; 3],
-            start: std::time::Instant::now(),
             base_ticks: 0,
             enabled_at: None,
             armed: [None; 3],
@@ -122,15 +120,6 @@ impl Hpet {
         ((self.timers[t][3] as u64) << 32) | self.timers[t][2] as u64
     }
 
-    fn set_timer_cmp_reg(&mut self, t: usize, v: u64) {
-        if self.timer_cfg(t) & TN_32BIT != 0 {
-            self.timers[t][2] = v as u32;
-            self.timers[t][3] = 0;
-        } else {
-            self.timers[t][2] = v as u32;
-            self.timers[t][3] = (v >> 32) as u32;
-        }
-    }
 
     /// Compute the absolute 64-bit comparator deadline like qemu's hpet_set_timer().
     fn compute_deadline(&mut self, t: usize) -> Option<u64> {

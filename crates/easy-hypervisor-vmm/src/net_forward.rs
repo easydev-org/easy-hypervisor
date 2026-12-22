@@ -523,7 +523,6 @@ impl TcpForwarder {
 
         let mac = self.mac;
         if let Some(conn) = self.conns.get_mut(&sport) {
-            let host_port = conn.src_port;
             // ACK of our (host→guest) data: advance snd_una and drop acknowledged bytes.
             if has_ack {
                 let adv = ack.wrapping_sub(conn.snd_una);
@@ -583,7 +582,6 @@ impl TcpForwarder {
         let now = Instant::now();
         let mut done: Vec<u16> = Vec::new();
         for (port, conn) in self.conns.iter_mut() {
-            let host_port = conn.src_port;
             // Fold newly-read host bytes into the send buffer.
             {
                 let mut tg = conn.to_guest.lock().unwrap_or_else(|e| e.into_inner());

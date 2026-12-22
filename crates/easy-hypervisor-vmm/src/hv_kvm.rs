@@ -327,8 +327,8 @@ impl Vcpu for KvmVcpu {
                 Ok(kvm_ioctls::VcpuExit::X86Rdmsr(e)) if self.mperf_fix => {
                     let val: u64 = match e.index { 0xe7 | 0xe8 => mperf_value(), _ => 0 };
                     let kr = self.vcpu.get_kvm_run();
-                    // SAFETY: exit_reason is KVM_EXIT_X86_RDMSR; write only .msr.data.
-                    unsafe { kr.__bindgen_anon_1.msr.data = val; }
+                    // exit_reason is KVM_EXIT_X86_RDMSR; write only .msr.data.
+                    kr.__bindgen_anon_1.msr.data = val;
                     continue;
                 }
                 Ok(kvm_ioctls::VcpuExit::X86Wrmsr(_)) if self.mperf_fix => continue,

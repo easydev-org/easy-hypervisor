@@ -72,9 +72,6 @@ const OP_BASE: u64 = CAPLENGTH_VALUE as u64;
 // failures now at 0 the 8-port layout is being re-tested (EASY_HYPERVISOR_XHCI_8PORTS).
 const MAX_PORTS_SLOTS: u8 = 8;
 
-fn max_ports() -> u8 {
-    2
-}
 const MAX_SLOTS: u8 = 64; // qemu-xhci parity (macOS writes CONFIG MaxSlotsEn=0x40=64)
 // qemu-xhci reports MaxIntrs = 16 (traced: HCSPARAMS1 = 0x08001040 -> MaxPorts 8 | MaxIntrs 16 |
 // MaxSlots 64). Ours was 3 (just enough for AppleUSBXHCI's "3 are required" message); 16 is a superset
