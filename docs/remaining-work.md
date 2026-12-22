@@ -8,6 +8,15 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 11（2026-12-22，`d08f96a`）**：q35 iommu 补齐并回归验证：`IommuView` 每线程页/范围翻译缓存
+> 以单调递增的实例 id（不用指针，避免地址复用别名）+ mapping generation 为键，写入前在 state 锁内
+> 重读 generation；q35 iommu blk 5 次中位 **2714 MB/s vs qemu 2709**（原 2382），3/3 次 0 个 guest
+> I/O error。ioapic2（GSI>=24）virtio-mmio 完成中断改走 KVM_IRQFD + MSI route（首次 assert 注册并
+> `KVM_SET_GSI_ROUTING`，guest 改写 RTE 时刷新；rng 实测 GSI31 addr=0xfee00000 data=0x21），仅用于
+> `!split_irqchip`；split 路径保留 `KVM_SIGNAL_MSI`（split+GSI24 用 LAPIC-only irqfd 时 microvm-freebsd
+> 在 `vtblk0` probe 处挂起，实测）。收益：每请求少一次 ioctl，吞吐基本持平（ioctl 相对 MMIO exit 很便宜）。
+> 全量 smoke `50989389750` 在 `d08f96a` 上 **23/23**，`ci` 绿色。360 lib 单测全过。
+>
 > **Round 10（2026-12-22，`6d98b09`）**：serial 与 rng 的“microvm 传输层”差距修复（同 pod，`dev_bench.py`）：
 > serial microvm 1 MiB **0.20→0.27 MB/s（3.98 s，qemu 0.16/6.43 s；已高于 CH 0.22 与 FC 0.24）**，
 > q35 0.19→0.25（qemu 0.14）；rng microvm 16 MiB 3.1→**3.4 MB/s**（qemu 2.0；FC 3.2），
