@@ -8,6 +8,14 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 8（2026-12-22，`0ae3085`）**：`IommuView` 改为每线程 TLS 缓存（页 + 连续范围，键含
+> generation 计数器的 Arc 指针与 generation 值，MAP/UNMAP/attach/detach/reset 都会 bump generation
+> 从而完整失效），命中路径无锁：q35 iommu blk **2787 MB/s vs qemu 2749**（5 次中位，原 2402），
+> 5/5 次 0 个 guest I/O error。缓存只存页对齐且页两端连续的翻译（避免此前子页映射别名 bug 复发）。
+> 注：原 pod `kvmdev-async` 因节点 ephemeral-storage 压力被 kubelet 驱逐（610 GiB），已用原 spec
+> 重建；新 pod 需重新安装 qemu/工具并重灌基准内核、initrd（CH/FC 二进制不在 PVC 上，本环境只跑
+> qemu 对照；microvm/q35 其余项与上轮一致）。
+>
 > **Round 7（2026-12-22，`943d5a9`）**：定位并修复 q35 每个 1 MiB 请求的额外完成延迟（1.1–2.3 ms）：
 > 根因是 virtio-blk worker 对多描述符链**逐描述符**提交 io_uring 请求，Linux 把一个 1 MiB 读拆成
 > 5–8 个描述符，因此请求要等 N 个串行 CQE（worker 埋点：多描述符链 1200–2400 µs，单描述符 220 µs）。
