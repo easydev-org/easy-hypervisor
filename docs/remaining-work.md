@@ -8,6 +8,22 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 13（2026-12-22，`1820951`）**：
+> - **CH/FC 重灌并完成四 VMM microvm 矩阵**（microvm，3 次中位）：serial ehyp **0.26 MB/s**（qemu
+>   0.16、CH 0.22、FC 0.23）；blk 2402–2456（qemu 2589–3071、CH 2614–3028、FC 2266–2293）；rng
+>   ehyp 3.2（qemu 2.3、CH 6.0–6.1 [PCI]、FC 2.6–3.2）；net ehyp **370–400**（qemu 156–169；CH/FC N/A）；
+>   pmem 885–903（CH 939–945、FC 940–953；qemu N/A）；9p ehyp **173–175**（qemu 87–88）；vsock ehyp
+>   1241–1263（CH 779–844、FC 1352–1515；qemu N/A）；input 延迟 23 µs（qemu 42）；seed 1427–1438
+>   （qemu 2421–2579，64 KiB 小请求 qd1 的 worker 往返为主）；cpu 397.7M vs qemu 398.0M/CH 398.7M；
+>   membw 单线程 12.5 GB/s（qemu 11.5/CH 11.2/FC 11.8）；冷启动 0.89 s / RSS 130 MiB（qemu 0.92/190、
+>   CH 0.92–0.97/138、FC 0.80–0.87/131–133）。
+> - **`supervise` 直接 fork `run`**：监督循环/控制 socket/热重启抽到 `supervisor.rs`；`serve --fork`
+>   与 `serve --multi` 在 leader 线程里运行监督循环并直接 fork `run`（leader→run，2 个进程，原
+>   leader→supervise→run 3 层），独立 `supervise` 子命令共用同一实现。pod 实测：`--fork` 进程树只有
+>   serve+run，`state`/`restart`(hot:true)/`stop` 正常；`--multi` launch/state/restart/stop 正常；
+>   独立 `supervise` 的崩溃自动重启（kill -9 child 后 2s 内重启为 restarts=1）正常；新增 supervisor
+>   控制 socket/state 单测。cli 13 测试、vmm 365 测试全过，release 0 warning。
+>
 > **Round 12（2026-12-22，`e26f101`）**：补齐剩余非后端 e2e 项：
 > - **快照 v3 剩余设备**（`a879ae8`）：AHCI（全局 GHC + 每端口 CLB/FB/CMD/IE/IS/PxCI/IRQ 标志 +
 >   MSI/MSI 锁存）、NVMe（CC/CSTS/AQA/ASQ/ACQ/INTMS/队列 SQ/CQ 游标/相位/MSI/AER）、xHCI（USBCMD/
