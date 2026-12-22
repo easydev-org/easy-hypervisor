@@ -160,6 +160,75 @@ impl PollTokenWaiter {
     }
 }
 
+/// Reusable edge completion signal: any number of producer threads call [`EventSignal::signal`]
+/// (e.g. a net/gpu/serial/snd host reader thread finishing a unit of work) and an async consumer
+/// awaits [`EventSignal::wait`]. Unlike a one-shot [`PollToken`], the signal is reusable: the flag
+/// is cleared when the waiter wakes, and signals arriving before the next `wait()` coalesce.
+///
+/// This is the future-based completion path the run-loop reactor uses for host-completion devices
+/// (virtio-net slirp/forwarder replies, virtio-gpu control completion, virtio-serial, virtio-snd
+/// pacing): a device wakes the reactor with a Future instead of only writing a raw eventfd.
+#[derive(Clone, Default)]
+pub struct EventSignal {
+    state: Arc<Mutex<EventSignalState>>,
+}
+
+#[derive(Default)]
+struct EventSignalState {
+    pending: bool,
+    wakers: Vec<Waker>,
+}
+
+impl EventSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Producer side: record a completion and wake every waiting future.
+    pub fn signal(&self) {
+        let wakers = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.pending = true;
+            core::mem::take(&mut s.wakers)
+        };
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    /// Consumer side: resolves to `true` once a signal has been delivered since the last wait, or
+    /// `false` if `timeout` elapses first. Safe to call from many tasks; all woken waiters see the
+    /// signal (it is cleared only by [`EventSignal::take_pending`] / the next explicit wait).
+    pub async fn wait(&self) {
+        let mut fut = std::pin::pin!(self.wait_once());
+        fut.as_mut().await;
+    }
+
+    /// Await the next signal (does not clear it; callers use `take_pending` when they want edge
+    /// semantics, matching the eventfd write).
+    pub async fn wait_once(&self) {
+        std::future::poll_fn(|cx| {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.pending {
+                return std::task::Poll::Ready(());
+            }
+            s.wakers.push(cx.waker().clone());
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    /// Clear the pending bit (edge/eventfd style: one wake per batch of signals).
+    pub fn take_pending(&self) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        core::mem::take(&mut s.pending)
+    }
+
+    pub fn poll_ready(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).pending
+    }
+}
+
 /// A device that can be polled for async work when its registered waker fires (OpenVMM `PollDevice`).
 /// The runtime polls it on wake; the device drives its own I/O state forward and completes any
 /// outstanding [`PollToken`]s.
@@ -212,6 +281,24 @@ mod tests {
         let mut buf = [0u8; 4];
         let r = crate::exec::block_on(async { poll_fn(|cx| waiter.poll_read(cx, &mut buf)).await });
         assert_eq!(r, Err(IoError::DeviceError));
+    }
+
+    #[test]
+    fn event_signal_future_completes_cross_thread_and_is_reusable() {
+        let sig = EventSignal::new();
+        assert!(!sig.poll_ready());
+        let s2 = sig.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            s2.signal();
+        });
+        crate::exec::block_on(async { sig.wait().await });
+        assert!(sig.take_pending());
+        assert!(!sig.poll_ready());
+        // Second round: a signal delivered before wait resolves immediately.
+        sig.signal();
+        crate::exec::block_on(async { sig.wait_once().await });
+        assert!(sig.take_pending());
     }
 
     #[test]

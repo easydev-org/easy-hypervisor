@@ -78,6 +78,12 @@ pub struct VmContext {
     pub(crate) mem_req_pending: AtomicBool,
     /// Last observed virtio-mem status: `(region, block, plugged, requested)` bytes.
     pub(crate) mem_status: Mutex<Option<(u64, u64, u64, u64)>>,
+    /// Future-based host-completion signal (OpenVMM-style device completion future): host producer
+    /// threads (net/serial/vsock/snd pacing/blk worker) call `notify_wake()`, which signals this
+    /// object; the run-loop reactor awaits it in its `tokio::select!` alongside the wake eventfds.
+    /// This is the device-completion-future path: the reactor task is notified by a waker, not
+    /// only by an eventfd write.
+    pub(crate) host_work: OnceLock<crate::defer::EventSignal>,
     /// Event-driven wake eventfd (input/net/serial producers write, the reactor reads).
     pub(crate) wake_fd: OnceLock<std::os::unix::io::RawFd>,
     /// The reactor's kick action (called with the BSP tid).
@@ -131,6 +137,7 @@ impl VmContext {
             mem_req: Mutex::new(None),
             mem_req_pending: AtomicBool::new(false),
             mem_status: Mutex::new(None),
+            host_work: OnceLock::new(),
             wake_fd: OnceLock::new(),
             wake_kick: OnceLock::new(),
             pit_wake_fd: OnceLock::new(),
@@ -215,8 +222,16 @@ impl VmContext {
         }
     }
 
-    /// Notify the VMM that an input/net/serial event is pending (one eventfd write).
+    /// The future-based host-completion signal (created on first access).
+    pub fn host_work_signal(&self) -> crate::defer::EventSignal {
+        self.host_work.get_or_init(crate::defer::EventSignal::new).clone()
+    }
+
+    /// Notify the VMM that an input/net/serial event is pending (completion future + eventfd).
     pub fn notify_wake(&self) {
+        if let Some(sig) = self.host_work.get() {
+            sig.signal();
+        }
         if let Some(&fd) = self.wake_fd.get() {
             let one = 1u64.to_ne_bytes();
             // SAFETY: fd is a valid eventfd owned by the VM; write of 8 bytes is the eventfd protocol.

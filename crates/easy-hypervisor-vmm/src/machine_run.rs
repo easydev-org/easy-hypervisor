@@ -1252,6 +1252,9 @@ impl MicroVm {
                 };
                 let wake_efd = efd;
                 let ctl_reactor = self.ctl.clone();
+                // Future-based device-completion signal: host producer threads signal this
+                // EventSignal from notify_wake(); the reactor awaits it in select! below.
+                let host_work_sig = ctl_reactor.host_work_signal();
                 // vhost-user completion (call) eventfds: the backend writes one on queue completion.
                 // Watch them on the same reactor so an idle/HLT-parked vCPU is kicked and the run
                 // loop's poll_net raises the queue's MSI-X vector.
@@ -1318,6 +1321,7 @@ impl MicroVm {
                             let wfile = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(wake_efd) };
                             // SAFETY: `wfile` owns the live wake eventfd for the reactor lifetime.
                             let wafd = match unsafe { AsyncFd::register(wfile) } { Ok(a) => a, Err(_) => return };
+                            let host_sig = host_work_sig;
                             let bafd = blk_fd.and_then(|fd| {
                                 // SAFETY: blk_fd is the io_uring completion eventfd (process lifetime).
                                 let f = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
@@ -1338,9 +1342,13 @@ impl MicroVm {
                                     tokio::select! {
                                         r = wafd.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
                                         r = b.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
+                                        _ = host_sig.wait_once() => { host_sig.take_pending(); }
                                     }
                                 } else {
-                                    let _ = wafd.readable().await.map(|mut g| g.clear_ready());
+                                    tokio::select! {
+                                        r = wafd.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
+                                        _ = host_sig.wait_once() => { host_sig.take_pending(); }
+                                    }
                                 }
                                 ctl_reactor.kick_bsp();
                             }
