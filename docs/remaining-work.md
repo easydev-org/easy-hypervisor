@@ -8,6 +8,14 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 6（2026-12-22，`f53cbb2`）**：修复 `IommuView` 缓存的有效性 bug：缓存页基址不能
+> 用 `pa - off`（Linux 对未对齐的小 DMA 缓冲区——如 1 字节 status 字段——按子页 `virt_start`
+> 映射，同一页不同偏移的 `pa - off` 不是页的真实物理基址）；改为缓存 `state.translate(page)`
+> 本身且仅在页两端连续时写入。开校验（`EHYP_IOMMU_VERIFY`）6/6 次 0 mismatch、0 个 guest I/O
+> error；随后去掉诊断分支。q35 iommu blk 2212→2299–2501 MB/s（5 次中位 2501，qemu 2845–2952），
+> 与 q35 普通 blk 同一带宽量级；5/5 次运行 0 I/O error。Round 6 全量 smoke `50943428644`
+> **23/23**；ci 50943420540 / kvm-boot 50943420303 绿色。
+>
 > **Round 5 归因（2026-12-22，`2a30e05`）**：virtio-rng 差距是**传输层差异**而非设备模型：CH 无
 > microvm/mmio 机型（其“microvm”数据实为 PCI/MSI-X）；同传输对比 q35 ehyp 6.0 MB/s vs qemu 4.6
 > （CH 4.4–6.5），microvm mmio ehyp 3.1 ≈ Firecracker 3.2（同为 virtio-mmio）> qemu 2.3。q35 blk/seed
