@@ -203,7 +203,10 @@ fn worker_main(
     });
     let mut q = Ring::new();
     let mut first = true;
-    let mut inflight: Vec<(u16, u64, bool, u32)> = Vec::new();
+    let mut inflight: Vec<(u16, u64, bool, u32, bool)> = Vec::new();
+    // Pinned iovec arrays + guest pointers for in-flight vectored requests (readv/writev): freed on
+    // CQE reap. Keeps the kernel's iovec pointers valid until completion.
+    let mut vecs: std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)> = std::collections::HashMap::new();
 
     loop {
         // WAIT STRATEGY — the model qemu / Firecracker / Cloud Hypervisor use, and the fix for the
@@ -266,8 +269,9 @@ fn worker_main(
             while let Some(cqe) = cq.next() {
                 let head = cqe.user_data() as u16;
                 let ok = cqe.result() >= 0;
-                if let Some(pos) = inflight.iter().position(|(h, _, _, _)| *h == head) {
-                    let (h, addr, sw, used) = inflight.remove(pos);
+                if let Some(pos) = inflight.iter().position(|(h, ..)| *h == head) {
+                    let (h, addr, sw, used, _v) = inflight.remove(pos);
+                    vecs.remove(&h);
                     if !ok {
                         tracing::debug!(head = h, res = cqe.result(), "virtio-blk worker: request failed");
                     }
@@ -302,42 +306,79 @@ fn worker_main(
                     let is_in = req_type == 0;
                     let is_out = req_type == 1;
                     let mut overlapped = false;
-                    if (is_in || is_out) && data.len() == 1 {
-                        let d = data[0];
-                        {
-                            {
-                                let host = if is_out {
-                                    mem.host_slice(d.addr, d.len as usize).map(|s| s.as_ptr() as usize)
+                    if (is_in || is_out) && data.len() > 1 {
+                        let mut total: usize = 0;
+                        let mut iov: Vec<libc::iovec> = Vec::with_capacity(data.len());
+                        let mut ok = true;
+                        for d in data {
+                            let ptr = if is_out {
+                                mem.host_slice(d.addr, d.len as usize).map(|s| s.as_ptr() as *const u8 as *mut u8)
+                            } else {
+                                mem.host_slice_mut(d.addr, d.len as usize).map(|s| s.as_mut_ptr())
+                            };
+                            match ptr {
+                                Some(p) => { iov.push(libc::iovec { iov_base: p as *mut libc::c_void, iov_len: d.len as usize }); total += d.len as usize; }
+                                None => { ok = false; break; }
+                            }
+                        }
+                        if ok && total > 0 {
+                            let iov: Box<[libc::iovec]> = iov.into_boxed_slice();
+                            let off = sector * SECTOR;
+                            let fd = fd_buf;
+                            let f = io_uring::types::Fd(fd);
+                            let entry = if is_out {
+                                io_uring::opcode::Writev::new(f, iov.as_ptr(), iov.len() as u32).offset(off).build()
+                            } else {
+                                io_uring::opcode::Readv::new(f, iov.as_ptr() as *const libc::iovec, iov.len() as u32).offset(off).build()
+                            }
+                            .user_data(*head as u64);
+                            // SAFETY: guest buffers are stable mmaps; iovec array lives in `vecs` until reap.
+                            if unsafe { sq.push(&entry) }.is_ok() {
+                                let used = if is_in { total as u32 + 1 } else { 1 };
+                                vecs.insert(*head, (iov, Box::new([])));
+                                inflight.push((*head, status_desc.addr, status_desc.flags & 2 != 0, used, true));
+                                overlapped = true;
+                            }
+                        }
+                    }
+                    // ONE io_uring request for the whole contiguous data run. Linux splits each
+                    // read() into a chain of descriptors; submitting each descriptor separately made a
+                    // 1 MiB read complete as many sequential CQEs (the worker's own instrumentation
+                    // showed a 1 MiB request taking 1.2–2.4 ms on a multi-descriptor chain vs 0.22 ms
+                    // when it happened to arrive as one descriptor). Coalesce consecutive descriptors
+                    // that are physically contiguous into a single Read/Write of the total length.
+                    if (is_in || is_out) && !data.is_empty() {
+                        let d0 = data[0];
+                        let mut total: u64 = d0.len as u64;
+                        for d in &data[1..] {
+                            if d.addr == d0.addr + total {
+                                total += d.len as u64;
+                            } else {
+                                total = 0;
+                                break;
+                            }
+                        }
+                        if total > 0 && total <= u32::MAX as u64 {
+                            let host = if is_out {
+                                mem.host_slice(d0.addr, total as usize).map(|s| s.as_ptr() as usize)
+                            } else {
+                                mem.host_slice_mut(d0.addr, total as usize).map(|s| s.as_mut_ptr() as usize)
+                            };
+                            if let Some(ptr) = host {
+                                let off = sector * SECTOR;
+                                let fd = fd_buf;
+                                let f = io_uring::types::Fd(fd);
+                                let entry = if is_out {
+                                    io_uring::opcode::Write::new(f, ptr as *const u8, total as u32).offset(off).build()
                                 } else {
-                                    mem.host_slice_mut(d.addr, d.len as usize).map(|s| s.as_mut_ptr() as usize)
-                                };
-                                if let Some(ptr) = host {
-                                    let off = sector * SECTOR;
-                                    // O_DIRECT (fd_dir) is deliberately NOT used here. io_uring + O_DIRECT
-                                    // on a reflink overlay / sparse file can leave a request permanently
-                                    // pending (no CQE) for a non-4K-aligned or past-EOF access, hanging the
-                                    // guest (MEASURED: overlay=true + worker + O_DIRECT = deadlock; forcing the
-                                    // buffered fd = completes). The buffered `fd_buf` is still fully
-                                    // asynchronous via io_uring (requests overlap), which is the throughput
-                                    // win; O_DIRECT's extra page-cache bypass is not worth a hang. The aligned
-                                    // computation is kept for callers that may re-enable a safe O_DIRECT path.
-                                    let _aligned = ptr % 4096 == 0 && (d.len as u64) % 4096 == 0 && off % 4096 == 0;
-                                    let _ = fd_dir;
-                                    let _ = _aligned;
-                                    let fd = fd_buf;
-                                    let f = io_uring::types::Fd(fd);
-                                    let entry = if is_out {
-                                        io_uring::opcode::Write::new(f, ptr as *const u8, d.len).offset(off).build()
-                                    } else {
-                                        io_uring::opcode::Read::new(f, ptr as *mut u8, d.len).offset(off).build()
-                                    }
-                                    .user_data(*head as u64);
-                                    // SAFETY: guest buffer is a stable mmap for the VM lifetime.
-                                    if unsafe { sq.push(&entry) }.is_ok() {
-                                        let used = if is_in { d.len + 1 } else { 1 };
-                                        inflight.push((*head, status_desc.addr, status_desc.flags & 2 != 0, used));
-                                        overlapped = true;
-                                    }
+                                    io_uring::opcode::Read::new(f, ptr as *mut u8, total as u32).offset(off).build()
+                                }
+                                .user_data(*head as u64);
+                                // SAFETY: guest buffer is a stable mmap for the VM lifetime.
+                                if unsafe { sq.push(&entry) }.is_ok() {
+                                    let used = if is_in { total as u32 + 1 } else { 1 };
+                                    inflight.push((*head, status_desc.addr, status_desc.flags & 2 != 0, used, false));
+                                    overlapped = true;
                                 }
                             }
                         }
