@@ -8,6 +8,14 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 14（2026-12-22，`f6f3487`）**：补齐 split-irqchip 性能实测与文档：
+> `dev_bench.py` 新增 `--irqchip kernel|split`（bench 仓库 `2e5d209`）；microvm `irqchip = "split"`
+> 3 次中位：serial 0.27 MB/s、blk **2840 MB/s**（kernel 2402–2456）、rng 3.2、net 387–395、pmem 862、
+> 9p 177、vsock 991、input 26 µs、seed 1408、hotplug 216 ms；2 vCPU split：serial 0.27、blk 2354、
+> rng 3.4、net 413。split 与 kernel 同量级，无需 split 专门修复；`architecture.md` 第 9 节的
+> “ioeventfd 不投递”旧错误结论标注为被第 10 节取代；`openvmm-architecture-priority.md` 的异步状态表
+> 同步为“主路径已是 run_vp_async_borrowed + 事件驱动 reactor，无 1 ms 兜底踢”。
+>
 > **Round 13（2026-12-22，`1820951`）**：
 > - **CH/FC 重灌并完成四 VMM microvm 矩阵**（microvm，3 次中位）：serial ehyp **0.26 MB/s**（qemu
 >   0.16、CH 0.22、FC 0.23）；blk 2402–2456（qemu 2589–3071、CH 2614–3028、FC 2266–2293）；rng
