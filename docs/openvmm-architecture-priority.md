@@ -16,7 +16,7 @@
 |---|---|---|
 | 统一 typed channel（`Sender/Receiver/Rpc/oneshot/pipe/Cancel`） | 没有：`supervise.sock`、`agent.sock`、`ingress.sock`、`supervise.sock` 各自一行 JSON over unix socket（`agent_service.rs`、`daemon/fork.rs`、`main.rs::supervise`） | 无统一帧/路由/取消/背压 |
 | Worker 生命周期（`Parameters/State/run`、热重启、Inspect） | `supervise` 只做崩溃后冷重启（`main.rs::supervise`）；`snapshot` 可保存/恢复 RAM+vCPU（`snapshot.rs`，仅 BSP、仅 save/load），两者未打通 | 无热重启状态、无设备级 inspect/restart |
-| 异步设备 I/O（`read_io(..).await`、`Defer/PollToken`、`PollDevice`） | 骨架已有：`vp.rs` 的 `run_vp_async*`、`defer.rs` 的 `IoResult::Defer/PollToken`、`cpuio.rs`；**主路径仍走 `run_vp_with` 同步分发**（`machine_run.rs:1204`），真正 await 设备的只有虚拟化完成路径（`virtio_blk_worker.rs` 用 eventfd） | 慢设备仍是 kick-and-recheck |
+| 异步设备 I/O（`read_io(..).await`、`Defer/PollToken`、`PollDevice`） | 骨架已有：`vp.rs` 的 `run_vp_async*`、`defer.rs` 的 `IoResult::Defer/PollToken`、`cpuio.rs`；**BSP/AP 主路径已切到 `run_vp_async_borrowed` + 事件驱动 reactor**（无 1 ms 兜底踢，见 `docs/remaining-work.md` P1-3，`05ece26`/`3dd0da8`）；virtio-blk 用独立 io_uring worker 线程 + KVM ioeventfd/irqfd 完成 | 仅剩把慢设备完成改写成 VP 循环内的 future await（可选结构优化） |
 | 进程沙箱（prepare/spawn/apply/tighten：mount ns、user/ipc/net ns、Landlock、cap drop、no_new_privs、seccomp） | 只有 `--seccomp` 的 opt-in denylist（`seccomp.rs`），无 namespace / Landlock / cap drop | 无文件系统边界、无 netns 隔离 |
 | 多 VM 控制面（`WorkerHost` + per-worker 进程） | `serve --multi` 已有 control daemon + 每 VM `supervise`→`run` 两层子进程 + 每 VM 独立 `ingress.sock`（本次完成） | 层数多（leader→supervise→run）、控制面协议仍是 ad-hoc JSON |
 | 设备 worker 进程化（OpenHCL 目前只做 TPM） | `virtio_blk_worker.rs` 是线程级 io_uring worker；TPM 已是独立的 swtpm 进程 | 进程化只对 TPM/块等少数点有意义 |
@@ -44,7 +44,7 @@
 
 ### P1 — 设备 I/O 真正 async（性能收益最直接，已有骨架）
 
-**为什么**：这是 `docs/async-rewrite.md` 已经立过的目标，也是 OpenVMM 最核心的架构收益：设备 IO 返回 `Future`/`IoResult::Defer`，VP 循环 `await` 完成而不是"踢出 KVM_RUN → 轮询 `poll` → 再进 KVM_RUN"。ehyp 已把形状搭好（`vp.rs::run_vp_async*`、`defer.rs::IoResult::Defer/PollTokenWaiter`、`exec.rs::block_on`），但 BSP/AP 主路径仍调用同步的 `run_vp_with`，只有 virtio-blk io_uring 用新线程+eventfd 绕行，且 reactor 里还保留了"1 ms 兜底踢 BSP"的注释（`machine_run.rs:1036`）说明完成通知不可靠。
+**为什么**：这是 `docs/async-rewrite.md` 已经立过的目标，也是 OpenVMM 最核心的架构收益：设备 IO 返回 `Future`/`IoResult::Defer`，VP 循环 `await` 完成而不是"踢出 KVM_RUN → 轮询 `poll` → 再进 KVM_RUN"。现状：BSP/AP 主路径已是 `run_vp_async_borrowed`，reactor 完全事件驱动（`tokio::select!`，无 1 ms 兜底踢），virtio-blk 的 io_uring worker + KVM ioeventfd/irqfd 是预取的异步路径；剩余只是把更多设备（net/gpu）的完成通知也做成 future await（见 `docs/remaining-work.md` P1-3）。
 
 **做什么**：
 1. 把 BSP 主循环切到 `run_vp_async`（先在一个设备上启用，其他设备继续返回同步 `Ok`，行为不变）。

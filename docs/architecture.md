@@ -1381,7 +1381,7 @@ used）。它把 avg 降到 38µs，但端到端带宽不变（~5 GiB/s）——
 注：当前 HEAD 保留已验证可靠的 O_DIRECT 版（~6 GiB/s）；上述 worker 是追平 CH(~15) 的完整方案，
 机制已验证，剩下是队列所有权从 vCPU 线程迁移到 worker 的工程实现。
 
-### 9. 更正：split 下 KVM_IOEVENTFD 实际不投递 kick（第 8 节结论作废）
+### 9. （已被第 10 节取代，保留作历史记录）split 下 KVM_IOEVENTFD 不投递 kick 的错误结论
 
 第 8 节曾据「NoDatamatch 时 guest 停住」判断 ioeventfd 能在 split 下拦截 kick。**这是误判**：那次
 guest 停住是写被吞掉、但 **KVM 并没有把 kick 投递到 eventfd**。进一步实测（worker 完整实现后）：
