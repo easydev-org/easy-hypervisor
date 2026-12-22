@@ -83,8 +83,17 @@ pub fn get(name: &str) -> Option<String> {
 // ---- named accessors for the switches read on hot paths or from several places ----------------
 
 /// Force a flush on every serial byte (slow; diagnostic for console ordering).
+/// Hot path (every console byte): cached in a `OnceLock` so this is one atomic load, not a TLS
+/// borrow + linear scan of the thread-local flag table.
 pub fn serial_flush() -> bool {
-    flag("EASY_HYPERVISOR_SERIAL_FLUSH")
+    static B: OnceLock<bool> = OnceLock::new();
+    *B.get_or_init(|| flag("EASY_HYPERVISOR_SERIAL_FLUSH"))
+}
+/// Per-IRQ injection stats diagnostic (`EHYP_IRQ_STATS`). Read on every level assert in `inject_irq`,
+/// so cache it in a `OnceLock` like `serial_flush`.
+pub fn irq_stats() -> bool {
+    static B: OnceLock<bool> = OnceLock::new();
+    *B.get_or_init(|| flag("EHYP_IRQ_STATS"))
 }
 /// Trace CMOS index writes (diagnostic).
 pub fn cmos_trace() -> bool {

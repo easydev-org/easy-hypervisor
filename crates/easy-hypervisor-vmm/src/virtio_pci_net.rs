@@ -635,6 +635,9 @@ impl PciDeviceInfo for VirtioPciNet {
         }
     }
 
+    fn wants_pci_poll(&self) -> bool {
+        true
+    }
     fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {
         self.poll_net_generic(mem)
     }

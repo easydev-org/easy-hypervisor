@@ -461,6 +461,9 @@ impl PciDeviceInfo for VirtioPciBlk {
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         self.pending_msi.take().or_else(|| self.worker_msi.take())
     }
+    fn wants_pci_poll(&self) -> bool {
+        true
+    }
     fn poll_pci_dma(&mut self, _mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
         // The dedicated io_uring worker posts its own used-ring entries and sets its `pending_msi`
         // (arming a used_seq counter); the run loop's drive_irq_lines calls us each pass to turn

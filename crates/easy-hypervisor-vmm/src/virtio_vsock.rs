@@ -532,6 +532,9 @@ impl VirtioDevice for VirtioVsockCore {
         self.rx_pending.clear();
         self.evt_pending.clear();
     }
+    fn needs_host_poll(&self) -> bool {
+        true
+    }
     fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
         let a = self.pump_rx(mem);
         let b = self.pump_events(mem);

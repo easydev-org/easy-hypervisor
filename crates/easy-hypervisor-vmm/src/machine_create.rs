@@ -313,6 +313,7 @@ impl MicroVm {
         let serial_rx = Arc::new(std::sync::Mutex::new(
             std::collections::VecDeque::<u8>::new(),
         ));
+        let serial_rx_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(path) = config.serial_in.as_ref() {
             match std::fs::OpenOptions::new()
                 .read(true)
@@ -322,6 +323,7 @@ impl MicroVm {
             {
                 Ok(mut f) => {
                     let q = serial_rx.clone();
+                    let pend = serial_rx_pending.clone();
                     std::thread::spawn(move || {
                         use std::io::Read;
                         let mut buf = [0u8; 256];
@@ -334,6 +336,7 @@ impl MicroVm {
                                     for &b in &buf[..n] {
                                         g.push_back(b);
                                     }
+                                    pend.store(true, std::sync::atomic::Ordering::Release);
                                     drop(g);
                                     // Event-driven: wake the run loop NOW to deliver GSI4, instead of a
                                     // 5 ms poll thread checking the queue. (notify_wake = eventfd -> epoll
@@ -353,10 +356,8 @@ impl MicroVm {
         #[cfg(not(feature = "dev-virtio-gpu"))]
         let gpu_fb: Option<crate::framebuffer::SharedFb> = None;
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        let uart = std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
-            uart_sink.clone(),
-        )));
-        let uart_irq = uart.lock().unwrap_or_else(|e| e.into_inner()).irq.clone();
+        let uart = uart8250::Uart8250::new(uart_sink.clone());
+        let uart_irq = uart.irq.clone();
         let vm_arc = std::sync::Arc::new(vm);
         let mem_arc = mem.clone();
         Ok(MicroVm {
@@ -429,6 +430,7 @@ impl MicroVm {
                 display_fb: gpu_fb,
                 pci: pci_bridge,
                 serial_rx: serial_rx,
+                serial_rx_pending: serial_rx_pending,
                 net_ioeventfds: Vec::new(),
                 vhost_ioeventfds: Vec::new(),
                 vhost_ioevent_done: std::collections::HashSet::new(),
@@ -446,9 +448,7 @@ impl MicroVm {
                 level_asserted: [false; 48],
                 uart_irq: uart_irq.clone(),
                 uart,
-                uart2: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::with_sink(
-                    uart8250::MutexFile::new(uart_sink),
-                ))),
+                uart2: uart8250::Uart8250::with_sink(uart8250::MutexFile::new(uart_sink)),
             })),
             ctx: DevCtx {
                 serial_path_for_tick: config.serial_log.clone(),

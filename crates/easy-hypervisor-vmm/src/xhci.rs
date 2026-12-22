@@ -3254,6 +3254,9 @@ impl PciDeviceInfo for Xhci {
     fn reset(&mut self) {
         Xhci::reset(self);
     }
+    fn wants_pci_poll(&self) -> bool {
+        true
+    }
     fn poll_hid(&mut self, mem: &crate::GuestMem) -> bool {
         // Portfolio of qemu's ET_INTR_IN handling: qemu does NOT wait for a doorbell to service a HID
         // interrupt-IN endpoint -- xhci_submit marks it timed_xfer and submits on the endpoint interval

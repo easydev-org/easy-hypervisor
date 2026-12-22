@@ -1005,6 +1005,7 @@ impl MmioVirtio for VirtioNetMmio {
     fn read(&self, off: u64, data: &mut [u8]) { VirtioNetMmio::read(self, off, data) }
     fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioNetMmio::write(self, off, data, mem); }
     fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
+    fn wants_pump_rx(&self) -> bool { true }
     fn pump_rx(&mut self, mem: &vm_memory::GuestMemoryMmap) -> bool {
         // Pump BOTH the TAP inbox and the in-process forwarder/slirp replies. MEASURED: calling only
         // pump_tap_rx on the microvm path left host->guest TCP replies (and UDP/DNS/ICMP) sitting in

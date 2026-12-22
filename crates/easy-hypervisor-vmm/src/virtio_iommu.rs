@@ -1094,6 +1094,9 @@ impl VirtioDevice for VirtioIommuCore {
     fn queues_mut(&mut self) -> &mut [Ring] {
         &mut self.queues
     }
+    fn needs_host_poll(&self) -> bool {
+        true
+    }
     fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
         let faults = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());

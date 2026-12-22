@@ -1044,6 +1044,7 @@ impl MicroVm {
         let serial_rx = Arc::new(std::sync::Mutex::new(
             std::collections::VecDeque::<u8>::new(),
         ));
+        let serial_rx_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         // COM1 RX for the pc/UEFI machine: tail serial_in (a fifo/socket path) into the RX queue the
         // COM1 IoIn handler drains, so a person or test can type into the UEFI Shell / guest console.
         if let Some(path) = config.serial_in.as_ref() {
@@ -1054,6 +1055,7 @@ impl MicroVm {
                 .open(path)
             {
                 let q = serial_rx.clone();
+                let pend = serial_rx_pending.clone();
                 std::thread::spawn(move || {
                     use std::io::Read;
                     let mut buf = [0u8; 256];
@@ -1065,6 +1067,7 @@ impl MicroVm {
                                 for &b in &buf[..n] {
                                     g.push_back(b);
                                 }
+                                pend.store(true, std::sync::atomic::Ordering::Release);
                                 drop(g);
                                 notify_wake();
                             }
@@ -1084,10 +1087,8 @@ impl MicroVm {
             "pc (UEFI) machine created; entering at reset vector"
         );
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        let uart = std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
-            uart_sink.clone(),
-        )));
-        let uart_irq = uart.lock().unwrap_or_else(|e| e.into_inner()).irq.clone();
+        let uart = uart8250::Uart8250::new(uart_sink.clone());
+        let uart_irq = uart.irq.clone();
         let vm_arc = std::sync::Arc::new(vm);
         let mem_arc = mem.clone();
         Ok(MicroVm {
@@ -1151,6 +1152,7 @@ impl MicroVm {
                 },
                 virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
+                serial_rx_pending: serial_rx_pending,
                 net_ioeventfds: Vec::new(),
                 vhost_ioeventfds: Vec::new(),
                 vhost_ioevent_done: std::collections::HashSet::new(),
@@ -1168,9 +1170,7 @@ impl MicroVm {
                 level_asserted: [false; 48],
                 uart_irq: uart_irq.clone(),
                 uart,
-                uart2: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::with_sink(
-                    uart8250::MutexFile::new(uart_sink),
-                ))),
+                uart2: uart8250::Uart8250::with_sink(uart8250::MutexFile::new(uart_sink)),
             })),
             ctx: DevCtx {
                 serial_path_for_tick: config.serial_log.clone(),
@@ -1574,16 +1574,15 @@ impl MicroVm {
         let serial_rx = Arc::new(std::sync::Mutex::new(
             std::collections::VecDeque::<u8>::new(),
         ));
+        let serial_rx_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         tracing::info!(
             mem_mib = config.memory_mib,
             ecam = PC_ECAM_ADDR,
             "pc (direct-kernel) machine created; entering bzImage 64-bit entry"
         );
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        let uart = std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
-            uart_sink.clone(),
-        )));
-        let uart_irq = uart.lock().unwrap_or_else(|e| e.into_inner()).irq.clone();
+        let uart = uart8250::Uart8250::new(uart_sink.clone());
+        let uart_irq = uart.irq.clone();
         let vm_arc = std::sync::Arc::new(vm);
         let mem_arc = mem.clone();
         Ok(MicroVm {
@@ -1639,6 +1638,7 @@ impl MicroVm {
                 },
                 virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
+                serial_rx_pending: serial_rx_pending,
                 net_ioeventfds: Vec::new(),
                 vhost_ioeventfds: Vec::new(),
                 vhost_ioevent_done: std::collections::HashSet::new(),
@@ -1656,9 +1656,7 @@ impl MicroVm {
                 level_asserted: [false; 48],
                 uart_irq: uart_irq.clone(),
                 uart,
-                uart2: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::with_sink(
-                    uart8250::MutexFile::new(uart_sink),
-                ))),
+                uart2: uart8250::Uart8250::with_sink(uart8250::MutexFile::new(uart_sink)),
             })),
             ctx: DevCtx {
                 serial_path_for_tick: config.serial_log.clone(),

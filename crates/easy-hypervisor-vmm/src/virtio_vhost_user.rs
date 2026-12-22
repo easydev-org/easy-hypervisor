@@ -814,6 +814,9 @@ impl VirtioDevice for VhostUserNet {
             self.front.direct.fetch_and(!(1u64 << q), Ordering::SeqCst);
         }
     }
+    fn needs_host_poll(&self) -> bool {
+        true
+    }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         self.front.forward_iotlb();
         let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
@@ -988,6 +991,9 @@ impl VirtioDevice for VhostUserVsock {
         } else {
             self.front.direct.fetch_and(!(1u64 << q), Ordering::SeqCst);
         }
+    }
+    fn needs_host_poll(&self) -> bool {
+        true
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         self.front.forward_iotlb();
@@ -1213,6 +1219,9 @@ impl VirtioDevice for VhostUserBlk {
         } else {
             self.front.direct.fetch_and(!(1u64 << q), Ordering::SeqCst);
         }
+    }
+    fn needs_host_poll(&self) -> bool {
+        true
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         self.front.forward_iotlb();
@@ -1539,6 +1548,9 @@ impl VirtioDevice for VhostUserFs {
             self.front.direct.fetch_and(!(1u64 << q), Ordering::SeqCst);
         }
     }
+    fn needs_host_poll(&self) -> bool {
+        true
+    }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         self.front.forward_iotlb();
         let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
@@ -1746,6 +1758,9 @@ impl VirtioDevice for VhostUserGeneric {
         state: Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
     ) {
         self.front.set_iommu_backend(endpoint, state);
+    }
+    fn needs_host_poll(&self) -> bool {
+        true
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         self.front.forward_iotlb();
@@ -1959,6 +1974,9 @@ impl VirtioDevice for VhostUserScsi {
     ) {
         self.front.set_iommu_backend(endpoint, state);
     }
+    fn needs_host_poll(&self) -> bool {
+        true
+    }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         self.front.forward_iotlb();
         let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
@@ -2157,6 +2175,9 @@ impl VirtioDevice for VhostUserGpu {
         state: Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>,
     ) {
         self.front.set_iommu_backend(endpoint, state);
+    }
+    fn needs_host_poll(&self) -> bool {
+        true
     }
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         self.front.forward_iotlb();

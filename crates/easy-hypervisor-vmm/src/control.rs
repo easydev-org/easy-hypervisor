@@ -62,8 +62,12 @@ pub struct VmContext {
     pub(crate) pause_lock: Mutex<u64>,
     /// Pending hotplug request serviced by the run loop.
     pub(crate) hotplug_req: Mutex<Option<String>>,
+    /// Set together with `hotplug_req`; lets the per-exit IRQ drive skip locking the mutex when idle.
+    pub(crate) hotplug_req_pending: AtomicBool,
     /// Pending balloon target (`num_pages`) serviced by the run loop.
     pub(crate) balloon_req: Mutex<Option<u32>>,
+    /// Set together with `balloon_req`; lets the per-exit IRQ drive skip locking the mutex when idle.
+    pub(crate) balloon_req_pending: AtomicBool,
     /// Last observed balloon `actual` page count (read back by the daemon).
     pub(crate) balloon_actual: std::sync::atomic::AtomicU32,
     /// Event-driven wake eventfd (input/net/serial producers write, the reactor reads).
@@ -111,7 +115,9 @@ impl VmContext {
             pause_cv: Condvar::new(),
             pause_lock: Mutex::new(0),
             hotplug_req: Mutex::new(None),
+            hotplug_req_pending: AtomicBool::new(false),
             balloon_req: Mutex::new(None),
+            balloon_req_pending: AtomicBool::new(false),
             balloon_actual: std::sync::atomic::AtomicU32::new(0),
             wake_fd: OnceLock::new(),
             wake_kick: OnceLock::new(),
@@ -388,11 +394,13 @@ impl VmContext {
     /// Ask the run loop to hot-add a disk at the spare slot (empty path = hot-remove).
     pub fn request_hotplug(&self, path: &str) {
         *self.hotplug_req.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
+        self.hotplug_req_pending.store(true, Ordering::Release);
     }
 
     /// Ask the balloon device to inflate to `pages` (config `num_pages`), serviced by the run loop.
     pub fn request_balloon(&self, pages: u32) {
         *self.balloon_req.lock().unwrap_or_else(|e| e.into_inner()) = Some(pages);
+        self.balloon_req_pending.store(true, Ordering::Release);
         self.kick_bsp();
     }
 

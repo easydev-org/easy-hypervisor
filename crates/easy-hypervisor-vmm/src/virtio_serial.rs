@@ -454,6 +454,9 @@ impl VirtioDevice for VirtioSerialCore {
         }
     }
 
+    fn needs_host_poll(&self) -> bool {
+        true
+    }
     fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
         let mut any = false;
         for i in 0..self.n_ports() {

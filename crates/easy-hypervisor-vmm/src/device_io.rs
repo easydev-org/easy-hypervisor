@@ -18,6 +18,16 @@ impl Devices {
         use crate::hv::{Exit as HvExit, IoAccess};
         match ex {
             HvExit::Io(IoAccess::PioOut { port: addr, data }) => {
+                // COM1/COM2 THR and line-control writes are the hottest legacy PIO path (a Linux
+                // 8250 console does one 0x3F8 write per byte). Handle them before the general
+                // device dispatch chain so a console flood does not walk every unrelated model.
+                if let Some(off) = uart8250::port_offset(addr) {
+                    let uart = if addr >= 0x2F8 && addr <= 0x2FF { &mut self.uart2 } else { &mut self.uart };
+                    for &b in data {
+                        uart.write(off, b);
+                    }
+                    return ExitAction::Continue;
+                }
                 // Legacy ATA/IDE ports: absorb writes (no IDE disk present; see pio_in).
                 if matches!(addr, 0x1f0..=0x1f7 | 0x170..=0x177 | 0x3f6 | 0x376) {
                     return ExitAction::Continue;
@@ -301,11 +311,9 @@ impl Devices {
                     // build would then take a different boot path from a release build - the worst kind
                     // of diagnostic skew. Keep the model authoritative and only tee THR to the sink.
                     let port_is_com2 = addr >= 0x2F8 && addr <= 0x2FF;
-                    let uart = if port_is_com2 { &self.uart2 } else { &self.uart };
+                    let uart = if port_is_com2 { &mut self.uart2 } else { &mut self.uart };
                     for &b in data {
-                        uart.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .write(off, b);
+                        uart.write(off, b);
                     }
                     // No second write to the sink here. `Uart8250::write(0, b)` already forwards THR
                     // bytes to the shared serial-log sink; writing `data` again duplicated every line
@@ -352,6 +360,35 @@ impl Devices {
                 }
             }
             HvExit::Io(IoAccess::PioIn { port: addr, data }) => {
+                // COM1/COM2 reads: LSR polling (0x3FD) is one exit per byte of console output.
+                if let Some(off) = uart8250::port_offset(addr) {
+                    let mut incoming: Vec<u8> = Vec::new();
+                    if self.serial_rx_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());
+                        if !q.is_empty() {
+                            incoming.extend(q.drain(..));
+                        }
+                    }
+                    let uart = if addr >= 0x2F8 && addr <= 0x2FF { &mut self.uart2 } else { &mut self.uart };
+                    if !incoming.is_empty() {
+                        uart.enqueue_input(&incoming);
+                    }
+                    let mut v = uart.read(off);
+                    // The transmitter sink is synchronous (a file write, never backs up), so THRE
+                    // (bit5) and TEMT (bit6) are always set. XNU's serial console writes a byte then
+                    // polls LSR for THRE; force both bits so the console write always completes.
+                    if off == 5 {
+                        v |= 0x60;
+                    }
+                    // Reading IIR (offset 2) acks the serial interrupt: drop the pending IRQ line.
+                    if off == 2 {
+                        uart.irq.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    for b in data.iter_mut() {
+                        *b = v;
+                    }
+                    return ExitAction::Continue;
+                }
                 
                 // = ELCR1/ELCR2 (0x4D0/0x4D1): ISA edge/level trigger select, owned by the ICH9 LPC
                 // (ICH9_LPC_PORT_ELCR1/2). SeaBIOS's q35 init writes them unconditionally from
@@ -609,21 +646,21 @@ impl Devices {
                     // below is debug-gated.
                     // Move any pending typed input from the serial_rx queue into the UART's RX FIFO
                     // (the crate owns the FIFO, LSR.DR and RBR pop semantics), then read the bank.
-                    let incoming: Vec<u8> = {
+                    // Skip the mutex entirely when the reader thread has not flagged new input: the
+                    // serial flood does one PIO read per byte and has nothing to do with COM1 RX.
+                    let mut incoming: Vec<u8> = Vec::new();
+                    if self.serial_rx_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
                         let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());
-                        if q.is_empty() {
-                            Vec::new()
-                        } else {
-                            q.drain(..).collect()
+                        if !q.is_empty() {
+                            incoming.extend(q.drain(..));
                         }
-                    };
-                    let port_is_com2 = addr >= 0x2F8 && addr <= 0x2FF;
-                    let uart = if port_is_com2 { &self.uart2 } else { &self.uart };
-                    let mut u = uart.lock().unwrap_or_else(|e| e.into_inner());
-                    if !incoming.is_empty() {
-                        u.enqueue_input(&incoming);
                     }
-                    let mut v = u.read(off);
+                    let port_is_com2 = addr >= 0x2F8 && addr <= 0x2FF;
+                    let uart = if port_is_com2 { &mut self.uart2 } else { &mut self.uart };
+                    if !incoming.is_empty() {
+                        uart.enqueue_input(&incoming);
+                    }
+                    let mut v = uart.read(off);
                     // The transmitter sink is synchronous (a file write, never backs up), so THRE (bit5)
                     // and TEMT (bit6) are always set. MEASURED: XNU's verbatim serial console writes a
                     // byte to 0x3F8 then polls LSR 0x3FD for THRE (bit 0x20); if the crate reports it
@@ -635,7 +672,7 @@ impl Devices {
                     // Reading IIR (offset 2) acks the serial interrupt: drop the pending IRQ line
                     // so the level-triggered GSI4 can be re-raised on the next event.
                     if off == 2 {
-                        u.irq.store(false, std::sync::atomic::Ordering::SeqCst);
+                        uart.irq.store(false, std::sync::atomic::Ordering::SeqCst);
                     }
                     for b in data.iter_mut() {
                         *b = v;
@@ -700,6 +737,17 @@ impl Devices {
                 }
             }
             HvExit::Io(IoAccess::MmioRead { addr, data }) => {
+                // virtio-mmio window fast path: a virtio-rng request is 1 notify write + status
+                // read + ACK write, all in this window; resolve it before the unrelated pflash /
+                // ECAM / PCI BAR / fixed-MMIO checks.
+                if addr >= crate::VIRTIO_MMIO_BASE
+                    && addr < crate::VIRTIO_MMIO_BASE + 8 * crate::virtio_dev::VIRTIO_MMIO_WINDOW
+                {
+                    if let Some((off, d)) = crate::virtio_dev::resolve(&mut self.virtio, addr) {
+                        d.read(off, data);
+                        return ExitAction::Continue;
+                    }
+                }
                 // = OVMF variable-store CFI pflash (trapped VARS region) ==================
                 // Must run BEFORE the ECAM/BAR dispatch: the VARS range is plain firmware MMIO, not
                 // a PCI BAR. Returns flash contents (or status/ID in command mode).
@@ -825,6 +873,15 @@ impl Devices {
                 }
             }
             HvExit::Io(IoAccess::MmioWrite { addr, data }) => {
+                // virtio-mmio window fast path (see the MmioRead arm).
+                if addr >= crate::VIRTIO_MMIO_BASE
+                    && addr < crate::VIRTIO_MMIO_BASE + 8 * crate::virtio_dev::VIRTIO_MMIO_WINDOW
+                {
+                    if let Some((off, d)) = crate::virtio_dev::resolve(&mut self.virtio, addr) {
+                        d.write(off, data, &ctx.memory);
+                        return ExitAction::Continue;
+                    }
+                }
                 // = OVMF variable-store CFI pflash (trapped VARS region) ==================
                 // Emulate the flash command state machine (not a plain RAM store) so OVMF's
                 // QemuFlashDetected() sees writable flash and SetVariable persists BootOrder.

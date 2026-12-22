@@ -1415,6 +1415,27 @@ impl MicroVm {
                 }
             }
         }
+        // Diagnostic env switches were read INSIDE the per-exit `before_run` closure. `envcfg::get`
+        // takes a global Mutex and clones the String, and `envcfg::flag` borrows the thread-local
+        // flag table, so every vCPU exit paid for 7 lookups even with every diagnostic off. Hoist
+        // them once here; the closure then does a handful of already-resident Option/bool checks
+        // (and skips the whole diagnostic block when none is configured).
+        let dbg_hwbp_spec = crate::envcfg::get("EHYP_HWBP");
+        let dbg_hwbp_stack = crate::envcfg::flag("EHYP_HWBP_STACK");
+        let dbg_singlestep_spec = crate::envcfg::get("EHYP_SINGLESTEP");
+        let dbg_singlestep_blockirq = crate::envcfg::flag("EHYP_SINGLESTEP_BLOCKIRQ");
+        let dbg_rip_ring = crate::envcfg::flag("EHYP_RIP_RING");
+        let dbg_rip_ring_every = crate::envcfg::get("EHYP_RIP_RING_EVERY")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let dbg_dump_lapic = crate::envcfg::flag("EHYP_DUMP_LAPIC");
+        let dbg_rip_sample = crate::envcfg::flag("EHYP_RIP_SAMPLE");
+        let dbg_any = dbg_hwbp_spec.is_some()
+            || dbg_singlestep_spec.is_some()
+            || dbg_rip_ring
+            || dbg_dump_lapic
+            || dbg_rip_sample;
+        let dbg_memory = self.memory.clone();
         let _ = crate::exec::block_on(crate::vp::run_vp_async_borrowed(
             &mut bsp_hv,
             // before_run: cooperative yield, stop, pause + snapshot, top-of-loop IRQ drive, timer publish.
@@ -1446,7 +1467,8 @@ impl MicroVm {
                 // advances past the instruction, then the breakpoint is re-armed once RIP moves on.
                 // Without the single-step step KVM re-delivers the same hit forever (the guest
                 // stays parked on the breakpoint instruction).
-                if let Some(spec) = crate::envcfg::get("EHYP_HWBP") {
+                if dbg_any {
+                if let Some(spec) = dbg_hwbp_spec.as_deref() {
                     if let Some(addr) =
                         u64::from_str_radix(spec.trim().trim_start_matches("0x"), 16).ok()
                     {
@@ -1495,7 +1517,7 @@ impl MicroVm {
                                     // registers alone do not say who called). Read through the live
                                     // CR3, falling back to the raw address when the identity map is
                                     // in effect.
-                                    if crate::envcfg::flag("EHYP_HWBP_STACK") {
+                                    if dbg_hwbp_stack {
                                         let cr3 = v.vcpu_fd().get_sregs().map(|x| x.cr3).unwrap_or(0);
                                         let mut stack = String::new();
                                         for i in 0..8u64 {
@@ -1503,12 +1525,12 @@ impl MicroVm {
                                             let pa = if cr3 == 0 {
                                                 Some(va)
                                             } else {
-                                                virt_to_phys(&self.memory, cr3, va)
-                                                    .or_else(|| virt_to_phys32(&self.memory, cr3, va))
+                                                virt_to_phys(&dbg_memory, cr3, va)
+                                                    .or_else(|| virt_to_phys32(&dbg_memory, cr3, va))
                                             };
                                             let val = pa.and_then(|p| {
                                                 let mut b = [0u8; 8];
-                                                self.memory
+                                                dbg_memory
                                                     .read_slice(&mut b, vm_memory::GuestAddress(p))
                                                     .ok()
                                                     .map(|_| u64::from_le_bytes(b))
@@ -1537,7 +1559,7 @@ impl MicroVm {
                         }
                     }
                 }
-                if let Some(spec) = crate::envcfg::get("EHYP_SINGLESTEP") {
+                if let Some(spec) = dbg_singlestep_spec.as_deref() {
                     let (lo, hi) = match spec.split_once('-') {
                         Some((a, b)) => (
                             u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).unwrap_or(0),
@@ -1562,7 +1584,7 @@ impl MicroVm {
                                             // pending interrupt delivered at that `sti` would fault
                                             // with no IDT -> triple fault. Blocking IRQs here tests
                                             // exactly that.
-                                            | if crate::envcfg::flag("EHYP_SINGLESTEP_BLOCKIRQ") {
+                                            | if dbg_singlestep_blockirq {
                                                 kvm_bindings::KVM_GUESTDBG_BLOCKIRQ
                                             } else {
                                                 0
@@ -1631,7 +1653,7 @@ impl MicroVm {
                         }
                     }
                 }
-                if crate::envcfg::flag("EHYP_RIP_RING") {
+                if dbg_rip_ring {
                     if let Ok(r) = v.vcpu_fd().get_regs() {
                         let sg = v.vcpu_fd().get_sregs().ok();
                         let cr3 = sg.as_ref().map(|s| s.cr3).unwrap_or(0);
@@ -1668,9 +1690,7 @@ impl MicroVm {
                             // guest is doing BETWEEN debugger entries: the guest only reaches the
                             // debugger ~1x/second, so a single dump almost always lands inside the
                             // debugger's own poll loop.
-                            let every: u64 = crate::envcfg::get("EHYP_RIP_RING_EVERY")
-                                .and_then(|v| v.parse().ok())
-                                .unwrap_or(0);
+                            let every: u64 = dbg_rip_ring_every;
                             let first: u64 = if every > 0 { every } else { 90 };
                             std::thread::spawn(move || {
                                 let mut t = first;
@@ -1698,7 +1718,7 @@ impl MicroVm {
                         }
                     }
                 }
-                if crate::envcfg::flag("EHYP_DUMP_LAPIC") {
+                if dbg_dump_lapic {
                     // DIAGNOSTIC: periodically dump the BSP LAPIC registers relevant to legacy-PIC
                     // delivery (LVT0 ExtINT, SVR, TPR/PPR, IRR/ISR) while the guest runs.
                     static LAST_LAPIC: std::sync::OnceLock<
@@ -1732,7 +1752,7 @@ impl MicroVm {
                         }
                     }
                 }
-                if crate::envcfg::flag("EHYP_RIP_SAMPLE") {
+                if dbg_rip_sample {
                     if let Ok(r) = v.vcpu_fd().get_regs() {
                         let sregs = v.vcpu_fd().get_sregs().ok();
                         let cr3 = sregs.as_ref().map(|s| s.cr3).unwrap_or(0);
@@ -1756,8 +1776,8 @@ impl MicroVm {
                         let phys = if cr3 == 0 {
                             Some(r.rip)
                         } else {
-                            virt_to_phys(&self.memory, cr3, r.rip)
-                                .or_else(|| virt_to_phys32(&self.memory, cr3, r.rip))
+                            virt_to_phys(&dbg_memory, cr3, r.rip)
+                                .or_else(|| virt_to_phys32(&dbg_memory, cr3, r.rip))
                         };
                         // Report the general registers a stall's operands are addressed through.
                         // MEASURED need: ReactOS stops at `cmpl $0x0,0x20(%ebp)` / `mov 0x2dc(%edx),%eax`,
@@ -1778,6 +1798,7 @@ impl MicroVm {
                         }
                     }
                 }
+                } // if dbg_any
                 let _ = bsp_yield.take(); // cooperative yield (async loop already yields via yield_now)
                 if bsp_ctl.shutdown.load(std::sync::atomic::Ordering::SeqCst)
                     || bsp_ctl.vm_stop.load(std::sync::atomic::Ordering::SeqCst)

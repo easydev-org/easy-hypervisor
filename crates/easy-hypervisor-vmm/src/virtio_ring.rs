@@ -283,6 +283,31 @@ impl Ring {
         let Some(pending) = self.pending(mem) else {
             return Drained { serviced: 0, any_used: false };
         };
+        // Fast path for the overwhelmingly common case (virtio-rng's one 32-byte request per kick,
+        // small sync block requests, etc.): exactly one available chain consisting of a single
+        // direct descriptor. Serve it from a stack slice without touching the batch buffers or
+        // allocating a Vec in walk_chain. Multi-chain / multi-descriptor / indirect batches fall
+        // through to the general path.
+        if pending == 1 {
+            if let Some(head) = self.avail_head(mem, self.next_avail) {
+                let daddr = self.desc + head as u64 * DESC_SIZE;
+                if let Some(d) = read_desc_at(mem, daddr) {
+                    if d.flags & (VRING_DESC_F_NEXT | VRING_DESC_F_INDIRECT) == 0 {
+                        self.next_avail = self.next_avail.wrapping_add(1);
+                        let stack = [d];
+                        let mut serviced = 0u32;
+                        let mut any_used = false;
+                        if let Some(used_len) = serve(head, &stack) {
+                            if self.add_used(mem, head, used_len) {
+                                serviced = 1;
+                                any_used = true;
+                            }
+                        }
+                        return Drained { serviced, any_used };
+                    }
+                }
+            }
+        }
         // Reuse self.batch: clear (keep capacities) then refill. Avoids per-chain Vec allocation.
         let mut used_slots = 0usize;
         for _ in 0..pending {

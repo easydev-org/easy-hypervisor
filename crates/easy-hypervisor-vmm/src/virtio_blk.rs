@@ -828,6 +828,7 @@ impl MmioVirtio for VirtioBlkMmio {
     fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioBlkMmio::write(self, off, data, mem); }
     fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
     fn take_worker_irq(&mut self) -> bool { VirtioBlkMmio::take_worker_irq(self) }
+    fn wants_poll(&self) -> bool { true }
     fn poll(&mut self, mem: &vm_memory::GuestMemoryMmap) { VirtioBlkMmio::poll(self, mem); }
     fn wake_fd(&self) -> Option<std::os::unix::io::RawFd> { VirtioBlkMmio::wake_fd(self) }
     fn worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> { VirtioBlkMmio::worker_fds(self) }

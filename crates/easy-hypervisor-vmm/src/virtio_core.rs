@@ -62,6 +62,12 @@ pub trait VirtioDevice: Send {
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         false
     }
+    /// True when this device overrides `poll` with real per-loop work. The generic `VirtioMmio`
+    /// wrapper forwards this so the run loop can skip poll/pump_rx completely for synchronous
+    /// devices (e.g. virtio-rng) instead of two virtual calls per vCPU exit.
+    fn needs_host_poll(&self) -> bool {
+        false
+    }
     /// Queue index whose completion `poll` just reported (e.g. a vhost-user call eventfd). When
     /// None, the transport raises the interrupt for every queue.
     fn poll_queue(&self) -> Option<usize> {
@@ -249,6 +255,9 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
         let d = std::mem::take(&mut self.deassert);
         (self.irq_pending, d)
     }
+    fn wants_poll(&self) -> bool {
+        self.inner.needs_host_poll()
+    }
     fn poll(&mut self, mem: &GuestMemoryMmap) {
         if self.inner.poll(mem) {
             self.raise();
@@ -262,13 +271,11 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
             self.raise();
         }
     }
-    fn pump_rx(&mut self, mem: &GuestMemoryMmap) -> bool {
-        if self.inner.poll(mem) {
-            self.raise();
-            true
-        } else {
-            false
-        }
+    // NOTE: the generic wrapper's pump_rx used to call `inner.poll` again, duplicating the `poll`
+    // call the IRQ drive already makes for every wants_poll device. Leave it a no-op so each
+    // device's host poll runs exactly once per loop.
+    fn pump_rx(&mut self, _mem: &GuestMemoryMmap) -> bool {
+        false
     }
     fn wake_fd(&self) -> Option<RawFd> {
         None
@@ -836,6 +843,9 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     }
     fn iommu_kind(&self) -> Option<&'static str> {
         self.inner.kind()
+    }
+    fn wants_pci_poll(&self) -> bool {
+        true
     }
     fn poll_net_dma(&mut self, mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
         if !self.inner.poll(mem) {

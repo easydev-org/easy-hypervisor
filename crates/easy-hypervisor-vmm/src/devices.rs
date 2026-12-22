@@ -124,13 +124,19 @@ pub struct Devices {
     pub(crate) level_asserted: [bool; 48],
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     pub(crate) serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+    /// Set by the serial_in reader thread after pushing bytes; the per-exit IRQ drive only takes the
+    /// `serial_rx` mutex when this is set (an idle console no longer locks it on every vCPU exit).
+    pub(crate) serial_rx_pending: Arc<std::sync::atomic::AtomicBool>,
     /// The 16550A model behind COM1 (full register set, so probing guests see a sane chip).
-    pub(crate) uart: std::sync::Arc<std::sync::Mutex<uart8250::Uart8250>>,
+    /// Owned directly (no `Arc<Mutex<...>>`): every access to `Devices` already holds the run-loop
+    /// mutex, and the register file is never touched outside `Devices` (the only external handle is
+    /// the `uart_irq` atomic mirror). This removes two mutex lock/unlock pairs per console byte.
+    pub(crate) uart: uart8250::Uart8250,
     /// The 16550A model behind COM2 (0x2F8..0x2FF), a SEPARATE register file sharing COM1's log
     /// sink. Not an alias of COM1: a probing guest (ReactOS HAL) needs scratch to round-trip, while
     /// a guest that trusts the probe (illumos) would attach a phantom asy1 and hang if COM2's
     /// registers were COM1's (measured: illumos stops right after `ISA-device: asy1`).
-    pub(crate) uart2: std::sync::Arc<std::sync::Mutex<uart8250::Uart8250>>,
+    pub(crate) uart2: uart8250::Uart8250,
     /// Lock-free mirror of the COM1 UART's IRQ flag (same Arc as `uart.irq`), so the per-exit IRQ
     /// drive can read it without taking the UART register mutex on every vCPU exit.
     pub(crate) uart_irq: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -181,14 +187,8 @@ impl Devices {
         w.bytes(&self.i8042.snapshot_state());
         w.bool(self.hpet_enabled);
         for b in self.virtio_msi_latch { w.bool(b); }
-        {
-            let u1 = self.uart.lock().unwrap_or_else(|e| e.into_inner());
-            w.bytes(&u1.snapshot_state());
-        }
-        {
-            let u2 = self.uart2.lock().unwrap_or_else(|e| e.into_inner());
-            w.bytes(&u2.snapshot_state());
-        }
+        w.bytes(&self.uart.snapshot_state());
+        w.bytes(&self.uart2.snapshot_state());
         w.u32(self.virtio.len() as u32);
         for (base, dev) in self.virtio.iter() {
             w.u64(*base);
@@ -307,13 +307,11 @@ impl Devices {
         }
         {
             let Some(b) = r.bytes() else { return false; };
-            let mut u1 = self.uart.lock().unwrap_or_else(|e| e.into_inner());
-            if !u1.restore_state(b) { return false; }
+            if !self.uart.restore_state(b) { return false; }
         }
         {
             let Some(b) = r.bytes() else { return false; };
-            let mut u2 = self.uart2.lock().unwrap_or_else(|e| e.into_inner());
-            if !u2.restore_state(b) { return false; }
+            if !self.uart2.restore_state(b) { return false; }
         }
         let Some(nv) = r.u32() else { return false; };
         if nv as usize != self.virtio.len() { return false; }
@@ -710,7 +708,7 @@ impl Devices {
     /// the four hand-written copies of the same logic that used to live at each device site.
     pub(crate) fn inject_irq(&mut self, gsi: u32, level: bool, ctx: &DevCtx) {
         // EHYP_IRQ_STATS diagnostic (unchanged).
-        if level && crate::envcfg::flag("EHYP_IRQ_STATS") {
+        if level && crate::envcfg::irq_stats() {
             use std::sync::{Mutex, OnceLock};
             static COUNTS: OnceLock<Mutex<[u64; 48]>> = OnceLock::new();
             static LAST: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
@@ -951,19 +949,13 @@ impl Devices {
         // only fed bytes on a guest read, the guest would be asleep and never read -> deadlock, so
         // typing into a serial console login never worked. Draining here raises LSR.DR + the IRQ so a
         // parked vCPU wakes, reads the byte, and the console receives keystrokes.
-        {
+        if self.serial_rx_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
             let incoming: Vec<u8> = {
                 let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());
-                if q.is_empty() {
-                    Vec::new()
-                } else {
-                    q.drain(..).collect()
-                }
+                q.drain(..).collect()
             };
             if !incoming.is_empty() {
-                if let Ok(mut u) = self.uart.lock() {
-                    u.enqueue_input(&incoming);
-                }
+                self.uart.enqueue_input(&incoming);
             }
         }
         // ASYNC virtio-blk: reap any io_uring completions that finished since the last loop, post their
@@ -971,7 +963,9 @@ impl Devices {
         // lets queue depth form; doing it before KVM_RUN means a completed read raises its IRQ and
         // wakes the guest on the very next entry. Cheap and non-blocking when nothing is pending.
         for (_, d) in self.virtio.iter_mut() {
-            d.poll(&ctx.memory);
+            if d.wants_poll() {
+                d.poll(&ctx.memory);
+            }
         }
         // Advance the userspace i8254 PIT by the wall-clock elapsed since the last call, so its
         // counters actually decrement and IRQ0 fires. NetBSD's `delay()` polls the PIT counter; if
@@ -992,13 +986,26 @@ impl Devices {
             }
         }
         // Service a pending balloon request and publish `actual` for the daemon status query.
-        if let Some(pages) = ctx.ctl.balloon_req.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            self.request_balloon(pages);
+        // The mutexes are only touched when the control API set the atomic pending flag: every
+        // vCPU exit would otherwise pay two uncontended-but-cached-bouncing mutex lock/unlocks.
+        if ctx.ctl.balloon_req_pending.load(std::sync::atomic::Ordering::Acquire)
+            && ctx.ctl.balloon_req_pending.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Some(pages) = ctx.ctl.balloon_req.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                self.request_balloon(pages);
+            }
         }
-        ctx.ctl
-            .balloon_actual
-            .store(self.balloon_actual(), std::sync::atomic::Ordering::SeqCst);
+        // Only publish `actual` when a balloon exists (skips a per-exit atomic RMW on every VM
+        // that has no balloon device), and only on the loops where it can have changed.
+        if self.virtio.iter().any(|(_, d)| d.device_id() == 5) {
+            ctx.ctl
+                .balloon_actual
+                .store(self.balloon_actual(), std::sync::atomic::Ordering::SeqCst);
+        }
         // Service a pending hotplug request (the daemon can't touch `&mut MicroVm`; the run loop can).
+        if ctx.ctl.hotplug_req_pending.load(std::sync::atomic::Ordering::Acquire)
+            && ctx.ctl.hotplug_req_pending.swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
         if let Some(path) = ctx.ctl.hotplug_req.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let wd = ctx
                 .serial_path_for_tick
@@ -1015,17 +1022,26 @@ impl Devices {
                 tracing::warn!(err = %e, "hotplug failed");
             }
         }
+        }
         // Pump frames the TAP reader thread received into the guest RX queue. This must run before the
         // net IRQ delivery below so a freshly-queued frame asserts the line in the same pass. When
         // there is no tap backend this is a cheap no-op.
         for (_, d) in self.virtio.iter_mut() {
-            d.pump_rx(&ctx.memory);
+            if d.wants_pump_rx() {
+                d.pump_rx(&ctx.memory);
+            }
         }
         // Pump the PCI virtio-net's slirp TCP forwarder (pc machine): deliver host->guest data even
         // when the guest is idle, so the reverse agent's replies reach it.
+        // Fast path (q35 blk/seed/serial floods): only devices that declare a background poll
+        // need the DMA view built for them. A q35 machine with just virtio-blk + NVMe was building
+        // an IommuView/DMA context and dispatching 3 virtual polls per slot per exit.
         if let Some(br) = self.pci.as_mut() {
             let mem = ctx.memory.clone();
             for si in 0..br.slots.len() {
+                if !br.slots[si].dev_obj.wants_pci_poll() {
+                    continue;
+                }
                 let view = Self::pci_slot_dma_view(br, si, &mem);
                 let net = br.slots[si].dev_obj.poll_net_dma(&view);
                 let hid = br.slots[si].dev_obj.poll_hid_dma(&view);
@@ -1035,11 +1051,18 @@ impl Devices {
             }
         }
         // Drain VNC input events into the virtio-input devices and deliver them to the guest.
+        // Skip the whole block (including the per-device flush_input pass) when the queue is empty:
+        // input events are rare compared to serial/rng exits.
         {
             let evs: Vec<crate::input::InputEvent> = {
                 let mut q = self.input_events.lock().unwrap_or_else(|e| e.into_inner());
-                q.drain(..).collect()
+                if q.is_empty() {
+                    Vec::new()
+                } else {
+                    q.drain(..).collect()
+                }
             };
+            let have_input = !evs.is_empty();
             for ev in evs {
                 let _ = &ev;
                 // Also feed the PS/2 controller (i8042) so guests that read the keyboard through the
@@ -1059,9 +1082,13 @@ impl Devices {
                 }
             }
             #[cfg(feature = "dev-virtio-input")]
-            for (_, d) in self.virtio.iter_mut() {
-                d.flush_input(&ctx.memory);
+            if have_input {
+                for (_, d) in self.virtio.iter_mut() {
+                    d.flush_input(&ctx.memory);
+                }
             }
+            #[cfg(not(feature = "dev-virtio-input"))]
+            let _ = have_input;
         }
         // PS/2 keyboard IRQ (IRQ1 = GSI1): a true level line. OBF stays high while the i8042
         // holds output bytes and drops when the guest drains port 0x60; qemu drives IRQ1 from that
@@ -1099,16 +1126,33 @@ impl Devices {
         let vbase = ctx.virtio_irq_base;
         let mmio_base = crate::VIRTIO_MMIO_BASE;
         let slot_of = |base: u64| ((base.wrapping_sub(mmio_base)) / crate::virtio_dev::VIRTIO_MMIO_WINDOW) as u32;
-        let mut edges: Vec<(u32, bool, bool)> = Vec::with_capacity(self.virtio.len());
+        // No per-exit heap allocation: collect into a stack array (bounded by the device count)
+        // instead of a fresh Vec every exit. With <=16 virtio-mmio devices this is fully inline;
+        // the rare overflow falls back to applying immediately.
+        let mut edges = [(0u32, false, false); 24];
+        let mut nedges = 0usize;
+        let mut spill: Vec<(u32, bool, bool)> = Vec::new();
         for (base, d) in self.virtio.iter_mut() {
             let gsi = vbase + slot_of(*base);
             if d.take_worker_irq() {
-                edges.push((gsi, true, false));
+                if nedges < edges.len() {
+                    edges[nedges] = (gsi, true, false);
+                    nedges += 1;
+                } else {
+                    spill.push((gsi, true, false));
+                }
             }
             let (pending, deassert) = d.irq_state();
-            edges.push((gsi, pending, deassert));
+            if pending || deassert {
+                if nedges < edges.len() {
+                    edges[nedges] = (gsi, pending, deassert);
+                    nedges += 1;
+                } else {
+                    spill.push((gsi, pending, deassert));
+                }
+            }
         }
-        for (gsi, pending, deassert) in edges {
+        for &(gsi, pending, deassert) in edges[..nedges].iter().chain(spill.iter()) {
             if deassert {
                 self.inject_irq(gsi, false, ctx);
             } else if pending {
@@ -1116,25 +1160,27 @@ impl Devices {
             }
         }
 
-        let pci_irqs: Vec<(u32, bool, bool)> = self
-            .pci
-            .as_mut()
-            .map(|br| {
-                br.slots
-                    .iter_mut()
-                    .filter_map(|slot| {
-                        let (assert, deassert) = slot.dev_obj.irq_actions();
-                        if !assert && !deassert {
-                            return None;
-                        }
-                        // A device with no INTx line (MSI-X-only, or INTx fallback disabled) must
-                        // not have its line-driven state mapped onto a default GSI.
-                        Some((slot.dev_obj.gsi()?, assert, deassert))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (gsi, assert, deassert) in pci_irqs {
+        let mut pci_irqs = [(0u32, false, false); 16];
+        let mut np = 0usize;
+        let mut pci_spill: Vec<(u32, bool, bool)> = Vec::new();
+        if let Some(br) = self.pci.as_mut() {
+            for slot in br.slots.iter_mut() {
+                let (assert, deassert) = slot.dev_obj.irq_actions();
+                if !assert && !deassert {
+                    continue;
+                }
+                // A device with no INTx line (MSI-X-only, or INTx fallback disabled) must
+                // not have its line-driven state mapped onto a default GSI.
+                let Some(gsi) = slot.dev_obj.gsi() else { continue };
+                if np < pci_irqs.len() {
+                    pci_irqs[np] = (gsi, assert, deassert);
+                    np += 1;
+                } else {
+                    pci_spill.push((gsi, assert, deassert));
+                }
+            }
+        }
+        for &(gsi, assert, deassert) in pci_irqs[..np].iter().chain(pci_spill.iter()) {
             if deassert {
                 self.inject_irq(gsi, false, ctx);
             } else if assert {

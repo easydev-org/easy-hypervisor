@@ -55,6 +55,17 @@ pub trait MmioVirtio: Send {
     }
 
     // ---- per-loop async work (default: none) ---------------------------------------------------
+    /// True when this device actually has per-loop async work for `poll`/`pump_rx` to do. Lets
+    /// the IRQ drive skip the virtual calls for purely synchronous devices (virtio-rng, balloon,
+    /// gpu, input, ...) on exit-heavy workloads. Default false; devices overriding `poll`, or
+    /// wrapping a `VirtioDevice` that does, must report true.
+    fn wants_poll(&self) -> bool {
+        false
+    }
+    /// True when `pump_rx` can deliver host->guest frames (net tap/slirp/forwarder).
+    fn wants_pump_rx(&self) -> bool {
+        false
+    }
     /// Reap async completions and submit newly-available requests (blk io_uring). Called each loop.
     fn poll(&mut self, _mem: &GuestMemoryMmap) {}
     /// Queue indices whose QUEUE_NOTIFY write can be routed through a KVM ioeventfd (so the

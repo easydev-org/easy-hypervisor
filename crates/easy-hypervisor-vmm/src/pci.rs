@@ -540,6 +540,12 @@ pub trait PciDeviceInfo: Send {
     }
     /// If the device has a pending MSI to deliver (address, data), return and clear it. The run loop
     /// calls `Kvm::signal_msi` with it. Used by the NVMe controller, which needs a real interrupt.
+    /// True when this PCI function overrides any of `poll_net`/`poll_hid`/`poll_pci_dma` with real
+    /// background work. The run loop skips building a DMA view and dispatching the three polls for
+    /// slots that do not (e.g. NVMe, LPC bridge, plain virtio-blk with no worker pending).
+    fn wants_pci_poll(&self) -> bool {
+        false
+    }
     /// Periodic device poll for devices that do background work (e.g. virtio-net's slirp TCP
     /// forwarder draining host->guest data). Default: nothing. Returns true if it queued RX frames.
     fn poll_net(&mut self, _mem: &crate::GuestMem) -> bool {

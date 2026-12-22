@@ -94,7 +94,13 @@ impl MutexFile {
                             pending = g;
                         }
                         *pending = false;
-                        notified.store(false, std::sync::atomic::Ordering::Release);
+                        // Keep `wake_notified` set across a flusher drain: it means "a conditional
+                        // (newline-less) flush notification is already queued for this buffer epoch".
+                        // Clearing it here made every byte of a newline-less stream (e.g. the serial
+                        // benchmark's '.' flood) wake the flusher again for another 1-byte write(2).
+                        // It is cleared only when the writer does a synchronous drain on a newline /
+                        // 4 KiB trigger, so partial lines are batched by the 50 ms flusher timeout.
+                        let _ = &notified;
                         drop(pending);
                         drain_serial(&buf_bg, &sink_bg);
                     }
@@ -136,19 +142,21 @@ impl Write for MutexFile {
                 .buf
                 .lock()
                 .map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
-            let was_empty = b.is_empty();
             b.extend_from_slice(buf);
             // Drain a completed line at once (boot output ends every line with '\n'); also cap the
             // buffer so a newline-less flood cannot grow it without bound.
             let trigger = force || buf.contains(&b'\n') || b.len() >= 4096;
             if !trigger {
                 // Trailing partial line: hand it to the flusher (condvar notify, no sleep-poll).
-                // Only wake the flusher when the buffer was previously EMPTY or the notify flag is
-                // not already set: vm-superio calls write() once per throttled guest byte, and a
-                // condvar notify on every byte of a console flood was a measurable per-byte cost.
-                // The flusher's 50 ms timeout still drains a pending partial line when no wake lands.
+                // Coalesce with the atomic notify flag ONLY: an earlier `was_empty ||` short-circuit
+                // meant the flag was never set on the first byte of a partial line, so every byte of
+                // a newline-less flood (e.g. the serial benchmark's '.' stream) took the `was_empty`
+                // branch and woke the flusher for a 1-byte write(2) each time (MEASURED: the
+                // `serial-flush` thread burned ~0.7 s of system time per 256 KiB, ~2x the byte rate
+                // in syscalls). Now one notify is queued per pending burst; the drain happens in the
+                // flusher or at the next newline/4 KiB trigger.
                 drop(b);
-                if was_empty || !self.wake_notified.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                if !self.wake_notified.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     self.notify_flusher();
                 }
                 return Ok(buf.len());
