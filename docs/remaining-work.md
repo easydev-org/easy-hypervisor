@@ -13,6 +13,24 @@
 >
 > **Round 17（2026-12-22）— 后续计划**（按优先级，均带验收标准）：
 >
+> **P0-4 已做（2026-12-22，`58e7077`）— ICH9/PIIX PIRQ 模型重构**：合并后全量 smoke 暴露
+> ReactOS/Hurd 回归（BIOS 把 PIRQ 表写进设备 config 0x3c = ISA IRQ 10，而旧模型用静态 GSI 11
+> 投递，guest 等错 IRQ）。先做了按固件区分 0x3c 只读的临时修复，随后按 qemu 实现完整模型并删除该 hack：
+> - 新增 `pirq.rs`：`ICH9 (slot+intx)%4+4` → PIRQ E-H（slot 0..24）/ A-D（25..31），PIIX3
+>   `(slot-1+intx)&3` → A-D；`PirqRegs` 对应 LPC 0x60..0x63 / 0x68..0x6B（复位 0x80 = PIC 路由关闭）。
+> - `pci.rs`：桥持有 PIRQ 方案、每槽 INTx 电平与总线 PIRQ/PIC 电平；LPC/PIIX 的 `pirq_regs()`；
+>   config 0x3c 恢复普通 R/W（PIRQ 下复位为 0，qemu 语义）；路由寄存器进快照（`EESNAP04`）。
+> - `devices.rs`：INTx 电平按 PIRQ 线 OR；ICH9 同时送 APIC 固定 `GSI 16+pirq` 与（按 PIRQx_ROUT
+>   使能时）8259 ISA IRQ；PIIX 只走 PIC ISA IRQ（qemu `piix_set_pci_irq`）。设备新增纯电平
+>   `intx_level()`，共享线语义正确。
+> - `acpi_aml.rs`/`acpi.rs`：`_PIC`/PICF，`PRTP`（LNK[A-H] 链接设备）与 `PRTA`（GSI[A-H]=16+pirq）
+>   按 `_PIC` 选择；`IQST`/`IQCR`、LNK/GSI 链接设备、LPC/PIIX 的 `PIRQ`/`P40C` PCI_Config
+>   OperationRegion（`PRQA..H` / `PRQ0..3`）。
+> - `machine_run.rs`：irqfd 注册改为 ICH9 的 GSI 16+pirq / PIIX 已编程 ISA IRQ。
+> 实测：vmm lib 400 + config 15 + cli 13 + fuzz 11；`iasl -d` 两份 DSDT 无错；pod ReactOS
+> q35 与 i440fx 均进桌面（97303 px），Hurd 77s 到 `login:`；SeaBIOS 写 LPC/PIIX 路由与设备 0x3c
+> 在 trace 中一致（10/10/11/11 ↔ 0x0a/0x0b）。
+>
 > **P0 基线收尾（马上做，约 0.5 天）**
 > 1. 清理 PR #1 带入的 31 个 release warning（unused var/import、AHCI/HPET/xHCI 未用常量与 `set_timer_cmp_reg`/
 >    `max_ports` 等），恢复 `cargo build --release -p easy-hypervisor-cli` **0 warning**。
