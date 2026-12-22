@@ -331,6 +331,8 @@ pub struct BackendShared {
     pub pending_req: std::sync::atomic::AtomicU32,
     /// Shared-memory region mappings requested by the back-end (SHMEM_MAP / SHMEM_UNMAP), in order.
     pub shmem_maps: std::sync::Mutex<Vec<ShmemMap>>,
+    /// Shared-memory regions the back-end asked to unmap since the last drain.
+    pub shmem_unmapped: std::sync::Mutex<Vec<ShmemMap>>,
     /// Number of SHMEM_UNMAP messages processed (diagnostic).
     pub shmem_unmaps: std::sync::atomic::AtomicU64,
 }
@@ -513,6 +515,11 @@ impl VhostUserClient {
                                                     unsafe { libc::close(old.fd) };
                                                 }
                                             }
+                                            backend
+                                                .shmem_unmapped
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .push(ShmemMap { fd: -1, ..sm });
                                             backend.shmem_unmaps.fetch_add(1, Ordering::SeqCst);
                                         }
                                         if m.flags & NEED_REPLY_MASK != 0 {
@@ -809,6 +816,11 @@ impl VhostUserClient {
     /// Drain the shared-memory mappings requested by the back-end since the last call.
     pub fn take_shmem_maps(&self) -> Vec<ShmemMap> {
         std::mem::take(&mut *self.backend.shmem_maps.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Drain the shared-memory regions the back-end asked to unmap since the last call.
+    pub fn take_shmem_unmaps(&self) -> Vec<ShmemMap> {
+        std::mem::take(&mut *self.backend.shmem_unmapped.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Query the back-end's VIRTIO shared memory regions (`PROTOCOL_F_SHMEM`): returns the sizes of

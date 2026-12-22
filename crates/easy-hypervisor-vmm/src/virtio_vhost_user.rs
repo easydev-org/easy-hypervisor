@@ -1352,6 +1352,122 @@ pub struct VhostUserFs {
 }
 
 impl VhostUserFs {
+    /// Apply back-end shared-memory map/unmap requests to the DAX region. A page-aligned mapping is
+    /// mapped directly over the DAX memfd window (`MAP_SHARED|MAP_FIXED`), so the guest sees the
+    /// back-end's pages zero-copy; unaligned requests fall back to a copy. Unmapped windows are
+    /// re-covered with the anonymous DAX memfd.
+    fn apply_dax_shmem_maps(&mut self) {
+        let Some(d) = self.dax.as_ref() else { return };
+        let Some(c) = self.front.client.as_ref() else { return };
+        let maps = c.take_shmem_maps();
+        for sm in maps {
+            if sm.shmid != 0 || sm.len == 0 || sm.fd < 0 {
+                if sm.fd >= 0 {
+                    // SAFETY: sm.fd was received for this message and is ours to close.
+                    unsafe { libc::close(sm.fd) };
+                }
+                continue;
+            }
+            let (shm_off, len) = (sm.shm_offset, sm.len);
+            if shm_off + len > d.len {
+                // SAFETY: owned fd from the message; out-of-range mapping is rejected.
+                unsafe { libc::close(sm.fd) };
+                continue;
+            }
+            let aligned = shm_off % 0x1000 == 0 && len % 0x1000 == 0;
+            let dst = unsafe { d.ptr.add(shm_off as usize) };
+            let ok = if aligned {
+                // SAFETY: dst is inside our DAX mmap, page-aligned, and the fd is a live file
+                // descriptor at least fd_offset+len bytes long (checked by mmap failure otherwise).
+                let mut p = unsafe {
+                    libc::mmap(
+                        dst as *mut libc::c_void,
+                        len as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED | libc::MAP_FIXED,
+                        sm.fd,
+                        sm.fd_offset as libc::off_t,
+                    )
+                };
+                if p == libc::MAP_FAILED {
+                    // The back-end fd may be read-only; map the guest window read-only then.
+                    p = unsafe {
+                        libc::mmap(
+                            dst as *mut libc::c_void,
+                            len as usize,
+                            libc::PROT_READ,
+                            libc::MAP_SHARED | libc::MAP_FIXED,
+                            sm.fd,
+                            sm.fd_offset as libc::off_t,
+                        )
+                    };
+                }
+                p != libc::MAP_FAILED
+            } else {
+                // Unaligned request: copy the back-end bytes into the DAX window instead.
+                let mut ok = false;
+                // SAFETY: source mapping of fd_offset..fd_offset+len from the passed fd.
+                let src = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len as usize,
+                        libc::PROT_READ,
+                        libc::MAP_SHARED,
+                        sm.fd,
+                        sm.fd_offset as libc::off_t,
+                    )
+                };
+                if src != libc::MAP_FAILED {
+                    // SAFETY: both ranges are valid for len bytes and do not overlap.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src as *const u8, dst, len as usize);
+                        libc::munmap(src, len as usize);
+                    }
+                    ok = true;
+                }
+                ok
+            };
+            // SAFETY: the mapping (if any) holds its own reference to the file; close our fd.
+            unsafe { libc::close(sm.fd) };
+            if ok {
+                    tracing::info!(shmid = sm.shmid, shm_offset = format!("{:#x}", shm_off), len, "vhost-user-fs: DAX SHMEM_MAP applied");
+            } else {
+                tracing::warn!(shmid = sm.shmid, shm_offset = format!("{:#x}", shm_off), len, "vhost-user-fs: DAX SHMEM_MAP failed");
+            }
+        }
+        let unmaps = c.take_shmem_unmaps();
+        for sm in unmaps {
+            if sm.shmid != 0 || sm.len == 0 || sm.shm_offset + sm.len > d.len {
+                continue;
+            }
+            let aligned = sm.shm_offset % 0x1000 == 0 && sm.len % 0x1000 == 0;
+            if aligned {
+                // Re-cover the window with the anonymous DAX memfd so the guest sees zeros again.
+                let dst = unsafe { d.ptr.add(sm.shm_offset as usize) };
+                // SAFETY: dst is inside our DAX mmap and page-aligned.
+                let p = unsafe {
+                    libc::mmap(
+                        dst as *mut libc::c_void,
+                        sm.len as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED | libc::MAP_FIXED,
+                        d.fd,
+                        sm.shm_offset as libc::off_t,
+                    )
+                };
+                if p != libc::MAP_FAILED {
+                    tracing::info!(shm_offset = format!("{:#x}", sm.shm_offset), len = sm.len, "vhost-user-fs: DAX SHMEM_UNMAP applied");
+                }
+            } else {
+                // Unaligned: zero the window by hand.
+                // SAFETY: range bounds checked above.
+                unsafe {
+                    std::ptr::write_bytes(d.ptr.add(sm.shm_offset as usize), 0, sm.len as usize);
+                }
+            }
+        }
+    }
+
     pub fn new(socket: &str, tag: &str, request_queues: u16) -> Self {
         Self::with_memory(socket, tag, request_queues, None)
     }
@@ -1554,6 +1670,7 @@ impl VirtioDevice for VhostUserFs {
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         self.front.forward_iotlb();
         let (cfg_dirty, vring_err, disc) = self.front.take_backend_events();
+        self.apply_dax_shmem_maps();
         if vring_err != 0 {
             tracing::warn!(count = vring_err, "vhost-user-fs: back-end reported vring error");
         }
@@ -3470,6 +3587,120 @@ mod tests {
         let _ = std::fs::remove_file(&sock);
     }
 
+
+    /// Back-end sends SHMEM_MAP with a real fd containing bytes; the DAX region must expose those
+    /// bytes to the guest (direct mmap when page aligned), and SHMEM_UNMAP must zero the window.
+    #[test]
+    fn fs_dax_shmem_map_exposes_backend_pages_and_unmap_clears() {
+        use std::io::Write;
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-daxm-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            loop {
+                let m = match vhost_user::recv_msg(&s) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                match m.request {
+                    vhost_user::GET_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_FEATURES, 0x1_0000_0001));
+                    }
+                    vhost_user::GET_PROTOCOL_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_PROTOCOL_FEATURES,
+                            vhost_user::PROTOCOL_F_SHMEM | vhost_user::PROTOCOL_F_REPLY_ACK));
+                    }
+                    vhost_user::GET_QUEUE_NUM => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_QUEUE_NUM, 3));
+                    }
+                    vhost_user::GET_SHMEM_CONFIG => {
+                        let mut p = Vec::new();
+                        p.extend_from_slice(&1u32.to_le_bytes());
+                        p.extend_from_slice(&0u32.to_le_bytes());
+                        p.extend_from_slice(&(4u64 << 20).to_le_bytes());
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::new(
+                            vhost_user::GET_SHMEM_CONFIG, p));
+                    }
+                    vhost_user::GET_VRING_BASE => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_VRING_BASE, 0));
+                    }
+                    _ => {}
+                }
+                if m.flags & vhost_user::NEED_REPLY_MASK != 0 {
+                    let mut r = vhost_user::VhostUserMsg::new(m.request, 0u32.to_le_bytes().to_vec());
+                    r.flags |= vhost_user::REPLY_MASK;
+                    let _ = vhost_user::send_msg(&s, &r);
+                }
+                for fd in m.fds {
+                    // SAFETY: received fd owned by us.
+                    unsafe { libc::close(fd) };
+                }
+            }
+        });
+        let mut d = VhostUserFs::with_dax(&sock_s, "hostfs", 2, None, 4 << 20);
+        d.queues[0].set_num(8);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        d.queues[0].set_ready(true);
+        d.queue_ready(0);
+        assert!(d.front.programmed[0], "connected");
+        let sizes = d.front.client.as_ref().unwrap().get_shmem_config();
+        assert_eq!(sizes, vec![4 << 20]);
+
+        // Create a host file with known data (a page), send SHMEM_MAP pointing at DAX offset 0x1000.
+        let path = std::env::temp_dir().join(format!("ehyp-daxm-{}.bin", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            let mut page = vec![0u8; 0x1000];
+            page[0] = 0x5a;
+            page[0xfff] = 0xa5;
+            f.write_all(&page).unwrap();
+        }
+        let f = std::fs::File::open(&path).unwrap();
+        // SAFETY: dup the file fd for ownership by the SHMEM_MAP message.
+        let fd = unsafe { libc::dup(std::os::fd::IntoRawFd::into_raw_fd(f)) };
+        let mut payload = Vec::new();
+        payload.push(0u8); // shmid 0
+        payload.extend_from_slice(&[0u8; 7]);
+        payload.extend_from_slice(&0u64.to_le_bytes()); // fd_offset
+        payload.extend_from_slice(&0x1000u64.to_le_bytes()); // shm_offset
+        payload.extend_from_slice(&0x1000u64.to_le_bytes()); // len
+        payload.extend_from_slice(&0u64.to_le_bytes()); // flags
+        let sm = vhost_user::parse_shmem_map(&payload, fd).unwrap();
+        d.front.client.as_ref().unwrap().backend.shmem_maps.lock().unwrap().push(sm);
+        // Drive one poll (also drains map requests).
+        let m = vm_memory::GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)]).unwrap();
+        d.poll(&m);
+        // Guest-visible BAR2 read at 0x1000 / 0x1fff must see the back-end file contents.
+        let mut b = [0u8; 1];
+        d.shmem_read(0, 0x1000, &mut b);
+        assert_eq!(b[0], 0x5a, "first byte from backend file");
+        d.shmem_read(0, 0x1fff, &mut b);
+        assert_eq!(b[0], 0xa5, "last byte from backend file");
+        // The memfd window outside [0x1000, 0x2000) is still zero.
+        d.shmem_read(0, 0x2000, &mut b);
+        assert_eq!(b[0], 0, "outside window zero");
+        // SHMEM_UNMAP for the same range restores zeros.
+        let mut up = payload.clone();
+        up.truncate(40);
+        let usm = vhost_user::parse_shmem_map(&up, -1).unwrap();
+        d.front.client.as_ref().unwrap().backend.shmem_unmapped.lock().unwrap().push(usm);
+        d.poll(&m);
+        d.shmem_read(0, 0x1000, &mut b);
+        assert_eq!(b[0], 0, "unmapped window zeroed");
+        drop(d);
+        let _ = h.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn gpu_front_end_config_and_snapshot() {
