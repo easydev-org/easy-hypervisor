@@ -8,6 +8,16 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 7（2026-12-22，`943d5a9`）**：定位并修复 q35 每个 1 MiB 请求的额外完成延迟（1.1–2.3 ms）：
+> 根因是 virtio-blk worker 对多描述符链**逐描述符**提交 io_uring 请求，Linux 把一个 1 MiB 读拆成
+> 5–8 个描述符，因此请求要等 N 个串行 CQE（worker 埋点：多描述符链 1200–2400 µs，单描述符 220 µs）。
+> 修复：物理连续描述符合并为单个 Read/Write；非连续多描述符链用单个 `readv/writev`（iovec 固定到
+> CQE）。q35 5 次中位：blk **2739 MB/s（qemu 2650）**、seed **2341（qemu 2260）**、iommu **2402
+> （qemu 2753，4/4 次 0 error）**；4 MiB blk q35 5247–5458 µs（原 7528–8657），microvm 2904–3381 µs
+> （原 3879–4585）。q35 其余设备不变：serial 0.18、rng 6.0、net 316、pmem 913、p9 280、vsock 1350。
+> microvm 矩阵：serial 0.20、blk 2393（qemu 2514/CH 3026/FC 2037）、rng 3.1、net 371、pmem 905、
+> p9 166、vsock 1249、input lat 24 µs（qemu 27）。
+>
 > **Round 6（2026-12-22，`f53cbb2`）**：修复 `IommuView` 缓存的有效性 bug：缓存页基址不能
 > 用 `pa - off`（Linux 对未对齐的小 DMA 缓冲区——如 1 字节 status 字段——按子页 `virt_start`
 > 映射，同一页不同偏移的 `pa - off` 不是页的真实物理基址）；改为缓存 `state.translate(page)`
