@@ -8,6 +8,14 @@
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
 >
+> **Round 5 归因（2026-12-22，`2a30e05`）**：virtio-rng 差距是**传输层差异**而非设备模型：CH 无
+> microvm/mmio 机型（其“microvm”数据实为 PCI/MSI-X）；同传输对比 q35 ehyp 6.0 MB/s vs qemu 4.6
+> （CH 4.4–6.5），microvm mmio ehyp 3.1 ≈ Firecracker 3.2（同为 virtio-mmio）> qemu 2.3。q35 blk/seed
+> 的 ~2–3 ms 固定开销定位为每次 1 MiB 请求在 q35 PCI 路径的延迟（sync 首读 1.97 ms、worker 首读
+> 2.85 ms、后续 1 MiB ~1.1–2.3 ms；microvm worker ~0.28 ms；同镜像文件在 microvm 配置下 3.9–4.8 ms），
+> 非 seed 设备/磁盘路径。IommuView 缓存两版（页+范围、generation 持锁重读+双重检查）均在 8/8 次
+> q35 iommu 运行产生 2–13 个 guest I/O error，已回退；q35 iommu 保持 2296–2510 MB/s、0 error。
+>
 > **Round 4 验证（2026-12-22）**：全量 smoke `50931405960` **23/23**（含 Bliss/Hurd/ReactOS），
 > `ci` 50930280040 / `kvm-boot` 50930280151 对 `a22537a` 绿色；`030dbd7` 的 PCI blk direct-irqfd
 > 在 smoke 的 OVMF+q35+kernel/initrd 与真实 Linux 磁盘镜像（`disk-linux.raw`，2 次本地复现）上
