@@ -755,7 +755,12 @@ impl Devices {
             if level {
                 if let Some((addr, data)) = msi {
                     if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
-                        let delivered = if gsi >= 24 {
+                        // The irqfd+MSI-route path is only used with the in-kernel irqchip
+                        // (`!split_irqchip`). Under split-irqchip the LAPIC-only KVM irqfd does
+                        // not deliver the userspace-IOAPIC2 level assert (MEASURED: FreeBSD
+                        // microvm ELF/split smoke hung at vtblk0 probe); KVM_SIGNAL_MSI works
+                        // there and split guests are not on the per-32B-request rng path.
+                        let delivered = if gsi >= 24 && !ctx.split_irqchip {
                             self.signal_ioapic2_irqfd(gsi, addr, data, ctx)
                         } else {
                             false
