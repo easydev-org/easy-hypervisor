@@ -571,15 +571,6 @@ impl<M: GuestMem> IommuMem<M> {
     }
 }
 
-thread_local! {
-    /// Per-thread lock-free translation caches for `IommuView`: keyed by the Arc pointer of the
-    /// state's generation counter so separate IOMMU states never alias. A hit requires the cached
-    /// generation to equal the current one; every MAP/UNMAP/attach/detach bumps the generation and
-    /// invalidates all entries, so the generation is a complete invalidation token.
-    static V_PAGE: std::cell::RefCell<(usize, u64, u64, u64)> = const { std::cell::RefCell::new((0, 0, 0, 0)) };
-    static V_RANGE: std::cell::RefCell<(usize, u64, u64, u64, u64)> = const { std::cell::RefCell::new((0, 0, 0, 0, 0)) };
-}
-
 /// A `GuestMem` view that translates every guest address through a virtio-iommu endpoint first.
 /// Used by background workers (virtio-blk io_uring) whose device sits behind a virtio-iommu, so
 /// ring/descriptor/data DMA all go through the guest-programmed IOVA mappings. Translation uses the
@@ -609,17 +600,8 @@ impl IommuView {
         let page = iova & !(PAGE_SIZE - 1);
         let off = iova - page;
         let gen0 = self.generation.load(std::sync::atomic::Ordering::Acquire);
-        let id = std::sync::Arc::as_ptr(&self.generation) as usize;
-        let hit = V_PAGE.with(|c| {
-            let (tid, g, ip, pp) = *c.borrow();
-            if tid == id && g == gen0 && ip == page { Some(pp + off) } else { None }
-        });
-        if let Some(pa) = hit {
-            return Ok(pa);
-        }
         if let Some((g, ip, pp)) = *self.cache.lock().unwrap_or_else(|e| e.into_inner()) {
             if g == gen0 && ip == page {
-                V_PAGE.with(|c| *c.borrow_mut() = (id, gen0, ip, pp));
                 return Ok(pp + off);
             }
         }
@@ -636,7 +618,6 @@ impl IommuView {
                 if let Some(base_pa) = st.translate(self.endpoint, page) {
                     if st.translate(self.endpoint, page + PAGE_SIZE - 1) == Some(base_pa + PAGE_SIZE - 1) {
                         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, page, base_pa));
-                        V_PAGE.with(|c| *c.borrow_mut() = (id, gen, page, base_pa));
                     }
                 }
                 Ok(pa)
@@ -658,19 +639,8 @@ impl IommuView {
             return self.translate_cached(iova);
         }
         let gen0 = self.generation.load(std::sync::atomic::Ordering::Acquire);
-        let id = std::sync::Arc::as_ptr(&self.generation) as usize;
-        let hit = V_RANGE.with(|c| {
-            let (tid, g, ciova, clen, cpa) = *c.borrow();
-            if tid == id && g == gen0 && iova >= ciova && iova + len as u64 <= ciova + clen {
-                Some(cpa + (iova - ciova))
-            } else { None }
-        });
-        if let Some(pa) = hit {
-            return Ok(pa);
-        }
         if let Some((g, ciova, clen, cpa)) = *self.range_cache.lock().unwrap_or_else(|e| e.into_inner()) {
             if g == gen0 && iova >= ciova && iova + len as u64 <= ciova + clen {
-                V_RANGE.with(|c| *c.borrow_mut() = (id, gen0, ciova, clen, cpa));
                 return Ok(cpa + (iova - ciova));
             }
         }
@@ -682,7 +652,6 @@ impl IommuView {
         let last = iova + (len as u64 - 1);
         let store = |b: u64| {
             *self.range_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((gen, iova, len as u64, b));
-            V_RANGE.with(|c| *c.borrow_mut() = (id, gen, iova, len as u64, b));
             b
         };
         if st.translate(self.endpoint, iova) == Some(iova) && st.translate(self.endpoint, last) == Some(last) {
