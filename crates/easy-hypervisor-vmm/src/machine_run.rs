@@ -877,10 +877,34 @@ impl MicroVm {
                 // while the guest blocked in its driver. Collect (gsi, eventfd) first, then install.
                 let mut want: Vec<u32> = Vec::new();
                 if let Some(br) = d.pci.as_ref() {
-                    for slot in &br.slots {
-                        if let Some(g) = slot.dev_obj.gsi() {
+                    if br.pirq_scheme == Some(crate::pirq::Scheme::Ich9) {
+                        // ICH9 (q35) PIRQ model: each private PIRQ line reaches the IOAPIC as
+                        // fixed GSI 16+pirq (16..23). Register an irqfd for every line a planned
+                        // INTx device uses so a HLT-parked vCPU can be woken through it.
+                        for (_, pri) in br.slot_pirqs() {
+                            let g = crate::pirq::PirqRegs::apic_gsi(pri as usize);
                             if g < 24 && !want.contains(&g) {
                                 want.push(g);
+                            }
+                        }
+                    } else if br.pirq_scheme == Some(crate::pirq::Scheme::Piix) {
+                        // PIIX (i440fx): PIRQ lines map to ISA IRQs via PIRQx_ROUT; register the
+                        // ISA IRQs the firmware/OS has programmed so far (typically 10/11).
+                        if let Some(regs) = br.pirq_regs() {
+                            for pri in 0..4usize {
+                                if let Some(irq) = regs.pic_irq(pri) {
+                                    if (irq as u32) < 24 && !want.contains(&(irq as u32)) {
+                                        want.push(irq as u32);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for slot in &br.slots {
+                            if let Some(g) = slot.dev_obj.gsi() {
+                                if g < 24 && !want.contains(&g) {
+                                    want.push(g);
+                                }
                             }
                         }
                     }

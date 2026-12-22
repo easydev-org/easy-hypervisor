@@ -406,6 +406,9 @@ impl PciDeviceInfo for Nvme {
             (false, false)
         }
     }
+    fn intx_level(&self) -> bool {
+        self.irq.allow_intx && self.intx_asserted
+    }
 
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
         // Serve a byte range that may start inside a register: firmware reads CAP as two 32-bit

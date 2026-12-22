@@ -113,6 +113,7 @@ impl MicroVm {
                     base: PCI_ECAM_ADDR,
                     bus_end: 0,
                     ram_top: mem_size,
+                    pirq: None,
                 })
             } else {
                 None
@@ -446,6 +447,7 @@ impl MicroVm {
                 gpu_irqfd: None,
                 pci_irqfd: None,
                 pci_irqfds: std::collections::HashMap::new(),
+                pci_intx_level: Vec::new(),
                 ioapic2_irqfds: std::collections::HashMap::new(),
                 level_asserted: [false; 48],
                 uart_irq: uart_irq.clone(),

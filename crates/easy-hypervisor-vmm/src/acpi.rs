@@ -124,6 +124,10 @@ pub struct Ecam {
     /// Top of guest RAM (bytes); the PCI MMIO window in the host bridge _CRS starts here. 0 = the
     /// legacy 3 GiB assumption (0xC0000000), used by unit tests and callers without a memory size.
     pub ram_top: u64,
+    /// South-bridge PIRQ scheme to describe in the DSDT (ICH9/I440fx): emits `_PIC`, LNK/GSI
+    /// link devices and the LPC/PIIX PIRQx_ROUT OperationRegion. `None` = static-GSI `_PRT`
+    /// (unit tests/microvm without a PIRQ router).
+    pub pirq: Option<crate::pirq::Scheme>,
 }
 
 /// VIOT (Virtual I/O Translation Table) description: the virtio-iommu PCI function (segment 0,
@@ -449,8 +453,13 @@ pub fn build_with_pci_at_viot(
         // driver can obtain the bus I/O+MMIO windows from _CRS. This must be emitted whenever the
         // machine HAS a PCI bus (ecam present), even with no virtio-mmio devices - the pc machine
         // passes an empty mmio list but still needs PCI0, or PCI enumeration deadloops.
-        if ecam.is_some() {
-            inner.extend_from_slice(&aml_pci_host_bridge(ecam.as_ref().unwrap(), pci_irqs, flags.eisa_hid));
+        if let Some(e) = ecam.as_ref() {
+            let pirq = e.pirq;
+            if pirq.is_some() {
+                // `_PIC`/PICF live at the root scope, LNK/GSI devices in \_SB next to PCI0.
+                inner.extend_from_slice(&aml_pirq_sb_devices(pirq.unwrap()));
+            }
+            inner.extend_from_slice(&aml_pci_host_bridge(e, pci_irqs, flags.eisa_hid, pirq));
         }
         // qemu-verbatim \_SB.CPUS processor-container (ACPI0010) + PNP0A06 CPLK present bitmap,
         // so macOS's AppleACPICPU registers CPUs and brings up APs.
@@ -492,6 +501,10 @@ pub fn build_with_pci_at_viot(
         scope.extend_from_slice(&[0x5C, 0x5F, 0x53, 0x42, 0x5F]); // '\' '_' 'S' 'B' '_'
         scope.extend_from_slice(&inner);
         dsdt_body.extend_from_slice(&scope);
+        // Root-scope PICF + _PIC when the PIRQ model is active (qemu q35 emits the same pair).
+        if ecam.as_ref().and_then(|e| e.pirq).is_some() {
+            dsdt_body.extend_from_slice(&aml_pic_model());
+        }
         // Root \_S5 package (clean ACPI S5 poweroff), as qemu microvm emits.
         dsdt_body.extend_from_slice(&aml_s5());
     }

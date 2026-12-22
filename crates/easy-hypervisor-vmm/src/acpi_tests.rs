@@ -328,6 +328,7 @@ mod tests {
                 base: 0xB000_0000,
                 bus_end: 0,
                 ram_top: 0,
+                pirq: None,
             }),
             None,
             &[],
@@ -367,6 +368,7 @@ mod loader_tests {
                 base: 0xE000_0000,
                 bus_end: 0,
                 ram_top: 0,
+                pirq: None,
             }),
             Some(0x608),
             &[],
@@ -446,6 +448,7 @@ mod facp_check {
                 base: 0xE000_0000,
                 bus_end: 0,
                 ram_top: 0,
+                pirq: None,
             }),
             Some(0x608),
             &[],
@@ -520,6 +523,7 @@ mod loader_dump {
                 base: 0xE000_0000,
                 bus_end: 0,
                 ram_top: 0,
+                pirq: None,
             }),
             Some(0x608),
             &[],
@@ -630,7 +634,7 @@ mod serial_check {
     use super::*;
     #[test]
     fn serial_present_in_pc_dsdt() {
-        let ecam = Some(Ecam { base: 0xB000_0000, bus_end: 0xff, ram_top: 0 });
+        let ecam = Some(Ecam { base: 0xB000_0000, bus_end: 0xff, ram_top: 0, pirq: None });
         let acpi = build_with_pci(1, 24, &[], ecam, Some(0x608), &[], false, Default::default());
         // COM1 _HID is the STRING "PNP0501" (the form FreeBSD's uart driver matched to attach uart0).
         let pos = acpi.tables.windows(7).position(|w| w == b"PNP0501");
@@ -644,7 +648,7 @@ mod rtc_probe_test {
     fn pc_dsdt_has_pnp0b00() {
         // build the pc-machine ACPI (ecam present, no mmio devs, empty PRT) and confirm the DSDT
         // carries the PNP0B00 RTC node we added under LPCB.
-        let ecam = super::Ecam { base: 0xE000_0000, bus_end: 0, ram_top: 0 };
+        let ecam = super::Ecam { base: 0xE000_0000, bus_end: 0, ram_top: 0, pirq: None };
         let a = super::build_with_pci(1, 0, &[], Some(ecam), Some(0x608), &[], false, Default::default());
         let hay = &a.tables;
         // RTC _HID is EISAID("PNP0B00") as a DWORD: DWordPrefix 0x0c + 0x41d00b00 LE (qemu form).
@@ -663,7 +667,7 @@ mod pc_dump {
         let pci_irqs: [(u8, u8, u32); 5] = [(2,0,24),(3,0,25),(4,0,26),(5,0,27),(6,0,28)];
         let a = build_with_pci(
             1, 24, &[],
-            Some(Ecam { base: 0xB000_0000, bus_end: 0xff, ram_top: 0 }),
+            Some(Ecam { base: 0xB000_0000, bus_end: 0xff, ram_top: 0, pirq: None }),
             Some(0x608), &pci_irqs, false, Default::default(),
         );
         let t = &a.tables;
@@ -677,5 +681,90 @@ mod pc_dump {
             }
             off += len;
         }
+    }
+}
+
+#[cfg(test)]
+mod pirq_tests {
+    use super::*;
+
+    fn dsdt_of(a: &BuiltAcpi) -> Vec<u8> {
+        let t = &a.tables;
+        let mut off = 0;
+        while off + 36 <= t.len() {
+            let sig = &t[off..off + 4];
+            let len = u32::from_le_bytes(t[off + 4..off + 8].try_into().unwrap()) as usize;
+            if sig == b"DSDT" {
+                return t[off..off + len].to_vec();
+            }
+            off += len;
+        }
+        panic!("no DSDT");
+    }
+
+    #[test]
+    fn q35_pirq_dsdt_emits_pic_prt_links_and_routes() {
+        let pci_irqs: [(u8, u8, u32); 2] = [(4, 0, 11), (3, 0, 18)];
+        let ecam = Ecam { base: 0xE000_0000, bus_end: 0xff, ram_top: 0, pirq: Some(crate::pirq::Scheme::Ich9) };
+        let a = build_with_pci(1, 24, &[], Some(ecam), Some(0x608), &pci_irqs, false, Default::default());
+        let dsdt = dsdt_of(&a);
+        let has = |n: &[u8]| dsdt.windows(n.len()).any(|w| w == n);
+        for n in [b"_PIC" as &[u8], b"PICF", b"PRTP", b"PRTA", b"_PRT", b"IQST", b"IQCR", b"SF8_", b"PIRQ", b"PRQA", b"PRQE", b"PRQH", b"LNKA", b"LNKE", b"LNKH", b"GSIA", b"GSIH"] {
+            assert!(has(n), "q35 PIRQ DSDT missing {:?}", String::from_utf8_lossy(n));
+        }
+        // EISAID("PNP0C0F") is a DWORD (0x0F0CD041 LE), not an ASCII string.
+        assert!(dsdt.windows(5).any(|w| w == [0x0C, 0x41, 0xD0, 0x0C, 0x0F]), "PNP0C0F EISA id");
+        // i440fx uses the PIIX3 map: S08/P40C + PRQ0..3 + LNKA..D, no GSIA..H and no PRTA.
+        let ecam2 = Ecam { base: 0xE000_0000, bus_end: 0xff, ram_top: 0, pirq: Some(crate::pirq::Scheme::Piix) };
+        let a2 = build_with_pci(1, 24, &[], Some(ecam2), Some(0x608), &pci_irqs, false, Default::default());
+        let dsdt2 = dsdt_of(&a2);
+        let has2 = |n: &[u8]| dsdt2.windows(n.len()).any(|w| w == n);
+        for n in [b"_PIC" as &[u8], b"PRTP", b"_PRT", b"S08_", b"P40C", b"PRQ0", b"PRQ3", b"LNKA", b"LNKD"] {
+            assert!(has2(n), "i440fx PIRQ DSDT missing {:?}", String::from_utf8_lossy(n));
+        }
+        assert!(!has2(b"GSIA"), "i440fx has no APIC-mode GSI links");
+        assert!(!has2(b"PRTA"), "i440fx _PRT always returns PRTP");
+        std::fs::write("/tmp/ehyp-q35-pirq-dsdt.aml", &dsdt).unwrap();
+        std::fs::write("/tmp/ehyp-i440fx-pirq-dsdt.aml", &dsdt2).unwrap();
+    }
+
+    /// The _PRT swizzle must agree with the runtime PIRQ path: slot 4 INTA = PIRQ E (4) on ICH9 is
+    /// LNKE in PIC mode and GSIE (GSI 16+4=20) in APIC mode; on PIIX slot 4 INTA = PIRQ D (3) is
+    /// LNKD and the PIC route is whatever PIRQD_ROUT holds.
+    #[test]
+    fn prt_entries_follow_pirq_swizzle() {
+        let slots = [(4u8, 0u8), (3, 0), (2, 0)];
+        let pci_irqs: Vec<(u8, u8, u32)> = slots.iter().map(|&(d, p)| (d, p, 0)).collect();
+        let ecam = Ecam { base: 0xE000_0000, bus_end: 0xff, ram_top: 0, pirq: Some(crate::pirq::Scheme::Ich9) };
+        let a = build_with_pci(1, 24, &[], Some(ecam), Some(0x608), &pci_irqs, false, Default::default());
+        let dsdt = dsdt_of(&a);
+        // Each package is: address(0x0004FFFF etc) then pin then link NameSeg. Check the order of
+        // 0x0004FFFF -> LNKE and 0x0003FFFF -> LNKF (slot3 -> (3)%4+4 = 7 = H? (3+0)%4+4=7 -> LNKH).
+        let pos = |needle: &[u8]| dsdt.windows(needle.len()).position(|w| w == needle).unwrap_or(usize::MAX);
+        let addr4 = [0x0C, 0xFF, 0xFF, 0x04, 0x00]; // 0x0004FFFF DWord LE
+        let p4 = pos(&addr4);
+        assert!(p4 != usize::MAX, "slot4 entry present");
+        // Within the next 12 bytes after the address, LNKE must appear (Source).
+        assert!(dsdt[p4..p4 + 16].windows(4).any(|w| w == b"LNKE"), "slot4 -> LNKE");
+        let addr3 = [0x0C, 0xFF, 0xFF, 0x03, 0x00];
+        let p3 = pos(&addr3);
+        assert!(dsdt[p3..p3 + 16].windows(4).any(|w| w == b"LNKH"), "slot3 -> LNKH");
+        // PRTA (the APIC-mode table) carries GSIE/GSIH entries; find its section by its first
+        // 0x0004FFFF package occurrence after the PRTP entries.
+        let prta_marker = b"PRTA";
+        let prta_at = pos(prta_marker);
+        assert!(prta_at != usize::MAX, "PRTA present");
+        let prta = &dsdt[prta_at..];
+        let first = prta.windows(addr4.len()).position(|w| w == addr4).expect("PRTA slot4 entry");
+        assert!(prta[first..first + 16].windows(4).any(|w| w == b"GSIE"), "slot4 APIC -> GSIE");
+        let second = prta[first + 8..].windows(addr3.len()).position(|w| w == addr3).expect("PRTA slot3 entry") + first + 8;
+        assert!(prta[second..second + 16].windows(4).any(|w| w == b"GSIH"), "slot3 APIC -> GSIH");
+        assert!(prta.windows(5).any(|w| w == [0x0C, 0xD0, 0x0C, 0x0F, 0x00]) || prta.windows(4).any(|w| w == b"GSIE"), "GSI link");
+
+        let ecam2 = Ecam { base: 0xE000_0000, bus_end: 0xff, ram_top: 0, pirq: Some(crate::pirq::Scheme::Piix) };
+        let a2 = build_with_pci(1, 24, &[], Some(ecam2), Some(0x608), &pci_irqs, false, Default::default());
+        let dsdt2 = dsdt_of(&a2);
+        let p4b = dsdt2.windows(addr4.len()).position(|w| w == addr4).expect("slot4 entry");
+        assert!(dsdt2[p4b..p4b + 16].windows(4).any(|w| w == b"LNKD"), "slot4 i440fx -> PIRQ D");
     }
 }

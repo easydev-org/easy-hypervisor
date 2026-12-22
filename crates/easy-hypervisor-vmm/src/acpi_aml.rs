@@ -10,7 +10,12 @@ use crate::acpi::*;
 /// A PCI host bridge Device (\_SB.PCI0) with _HID PNP0A03 and a _CRS of bus range + MMIO/IO windows.
 /// Linux's ACPI PCI root driver instantiates the root bus from this device; without it the kernel
 /// prints "PCI: System does not support PCI" and never enumerates even with a valid MCFG.
-pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)], eisa_hid: bool) -> Vec<u8> {
+pub(crate) fn aml_pci_host_bridge(
+    ecam: &Ecam,
+    pci_irqs: &[(u8, u8, u32)],
+    eisa_hid: bool,
+    pirq: Option<crate::pirq::Scheme>,
+) -> Vec<u8> {
     // The PCI MMIO window MUST start at the RAM ceiling: OVMF's resource allocator places device BARs
     // immediately above guest RAM. A fixed 0xC0000000 window (the old 3 GiB assumption) made
     // OpenBSD's strict acpipci0 reject BARs at 0x80000000 with `mem address conflict` and stall the
@@ -183,13 +188,18 @@ pub(crate) fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)], eisa_
     body.push(0x08);
     body.extend_from_slice(b"_CRS");
     body.extend_from_slice(&crs);
-    // Name(_PRT, Package) - PCI IRQ routing table. Each entry is a Package of 4 integers:
-    //   { Address(dev<<16|fn), Pin (0=INTA..3=INTD), Source (0 = routed to GSI directly), SourceIndex(GSI) }
-    // MEASURED: without _PRT Linux logs "acpi PNP0A03:00: Bus 0000:00 not present in PCI namespace"
-    // and devices probe with -EINVAL / stale IRQs. _PRT gives each PCI function its INTx->GSI mapping.
-    body.push(0x08);
-    body.extend_from_slice(b"_PRT");
-    body.extend_from_slice(&aml_pci_prt(pci_irqs));
+    if let Some(scheme) = pirq {
+        // ICH9/PIIX PIRQ routing model: `_PRT` returns PRTP (link-device table) in PIC mode and
+        // PRTA (static GSI 16+pirq table) in APIC mode; the link devices and IQST/IQCR live in
+        // \_SB and the PIRQx_ROUT PCI_Config OperationRegion sits on the LPC/PIIX function here.
+        body.extend_from_slice(&aml_pirq_pci0(scheme, pci_irqs));
+    } else {
+        // Static-GSI `_PRT` for machines without a PIRQ router (microvm/tests).
+        // Name(_PRT, Package) - each entry is Package(4){ Address, Pin, Source(0), SourceIndex(GSI) }.
+        body.push(0x08);
+        body.extend_from_slice(b"_PRT");
+        body.extend_from_slice(&aml_pci_prt(pci_irqs));
+    }
     // LPC/ISA bridge at PCI 0x1F.0 with COM1 nested inside it (qemu q35 does the same). See
     // aml_lpc_with_serial: a bare \_SB.COM1 has no parent I/O window and FreeBSD rejects its _CRS.
     body.extend_from_slice(&aml_lpc_with_serial());
@@ -244,6 +254,380 @@ pub(crate) fn aml_pci_prt(pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
         out.push((n - 256) as u8);
     }
     out.extend_from_slice(&entries);
+    out
+}
+
+// ---- ICH9 / PIIX PIRQ routing AML -------------------------------------------------------------
+
+/// Encode an AML integer constant (same rules as `push_aml_int`, re-exported for local use).
+fn aml_int(v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_aml_int(&mut out, v);
+    out
+}
+
+/// `Name(name, value)`.
+fn aml_name(name: &[u8; 4], value: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x08];
+    out.extend_from_slice(name);
+    out.extend_from_slice(value);
+    out
+}
+
+/// `Name(name, EisaId(...))` for a PNP id such as "PNP0C0F".
+fn aml_name_eisa(name: &[u8; 4], eisa: &str) -> Vec<u8> {
+    let b = eisa.as_bytes();
+    assert_eq!(b.len(), 7);
+    let v = ((u32::from(b[0] - 0x40) << 26)
+        | (u32::from(b[1] - 0x40) << 21)
+        | (u32::from(b[2] - 0x40) << 16)
+        | (u32::from((b[3] as char).to_digit(16).unwrap()) << 12)
+        | (u32::from((b[4] as char).to_digit(16).unwrap()) << 8)
+        | (u32::from((b[5] as char).to_digit(16).unwrap()) << 4)
+        | u32::from((b[6] as char).to_digit(16).unwrap()))
+    .swap_bytes();
+    let mut val = vec![0x0C];
+    val.extend_from_slice(&v.to_le_bytes());
+    aml_name(name, &val)
+}
+
+/// Extended Interrupt (0x89) descriptor for `irqs` (consumer, level, active-high, shared).
+fn irq_desc(irqs: &[u32]) -> Vec<u8> {
+    let len = 2 + irqs.len() * 4;
+    let mut out = vec![0x89];
+    out.extend_from_slice(&(len as u16).to_le_bytes());
+    out.push(0x01 | (0x00 << 1) | (0x00 << 2) | (0x01 << 3)); // consumer, level, active-high, shared
+    out.push(irqs.len() as u8);
+    for irq in irqs {
+        out.extend_from_slice(&irq.to_le_bytes());
+    }
+    out
+}
+
+/// ResourceTemplate buffer from raw resource bytes (adds EndTag + Buffer wrapper).
+fn resource_template(res: &[u8]) -> Vec<u8> {
+    let mut bytes = res.to_vec();
+    bytes.push(0x79);
+    bytes.push(0x00);
+    let mut out = vec![0x11];
+    out.extend_from_slice(&aml_pkg_length(2 + bytes.len()));
+    out.push(0x0A);
+    out.push(bytes.len() as u8);
+    out.extend_from_slice(&bytes);
+    out
+}
+
+/// `Method(name, args, serialized, body...)`.
+fn aml_method_named(name: &[u8; 4], args: u8, serialized: bool, body: &[u8]) -> Vec<u8> {
+    let mut content = Vec::with_capacity(5 + body.len());
+    content.extend_from_slice(name);
+    content.push((args & 7) | ((serialized as u8) << 3));
+    content.extend_from_slice(body);
+    let mut out = vec![0x14];
+    out.extend_from_slice(&aml_pkg_length(content.len()));
+    out.extend_from_slice(&content);
+    out
+}
+
+/// `Package(n) { elements }` where elements are already-encoded AML terms.
+fn aml_package(elements: &[Vec<u8>]) -> Vec<u8> {
+    let body: Vec<u8> = elements.iter().flatten().copied().collect();
+    let mut content = Vec::with_capacity(1 + body.len());
+    content.push(elements.len() as u8);
+    content.extend_from_slice(&body);
+    let mut out = vec![0x12];
+    out.extend_from_slice(&aml_pkg_length(content.len()));
+    out.extend_from_slice(&content);
+    out
+}
+
+/// `_HID = PNP0C0F` link-device boilerplate: `_HID`, `_UID`, `_PRS` with `irqs`.
+fn aml_link_header(uid: u8, irqs: &[u32]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&aml_name_eisa(b"_HID", "PNP0C0F"));
+    body.extend_from_slice(&aml_name(b"_UID", &aml_int(uid as u64)));
+    body.extend_from_slice(&aml_name(b"_PRS", &resource_template(&irq_desc(irqs))));
+    body
+}
+
+/// Wrap `body` in `Device(name)`.
+fn aml_named_device(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut content = Vec::with_capacity(4 + body.len());
+    content.extend_from_slice(name);
+    content.extend_from_slice(body);
+    let mut out = vec![0x5B, 0x82];
+    out.extend_from_slice(&aml_pkg_length(content.len()));
+    out.extend_from_slice(&content);
+    out
+}
+
+/// `IQST(Arg0)`: 0x09 when bit7 of the route byte is set (route disabled), else 0x0B.
+fn aml_iqst() -> Vec<u8> {
+    // If (And(0x80, Arg0, Zero)) { Return(0x09) } Return(0x0B)
+    let mut body = Vec::new();
+    let mut and_body = Vec::new();
+    and_body.push(0x7B); // AndOp
+    and_body.extend_from_slice(&aml_int(0x80));
+    and_body.push(0x68); // Arg0
+    and_body.push(0x00); // Zero target
+    and_body.push(0xA4); // Return
+    and_body.extend_from_slice(&aml_int(0x09));
+    body.push(0xA0); // IfOp
+    body.extend_from_slice(&aml_pkg_length(and_body.len()));
+    body.extend_from_slice(&and_body);
+    body.push(0xA4);
+    body.extend_from_slice(&aml_int(0x0B));
+    aml_method_named(b"IQST", 1, false, &body)
+}
+
+/// `IQCR(Arg0)`: returns a resource template with the current ISA IRQ for a link.
+/// ICH9/q35 (qemu build_iqcr_method(false)): PRRI = Arg0 & 0x0F.
+/// PIIX4/i440fx (qemu build_iqcr_method(true)): if Arg0 < 0x80 then PRRI = Arg0 (else 0).
+fn aml_iqcr(scheme: crate::pirq::Scheme) -> Vec<u8> {
+    let mut body = Vec::new();
+    // Name(PRR0, ResourceTemplate(){ Interrupt(..., 0) })
+    let mut prr0 = aml_name(b"PRR0", &resource_template(&irq_desc(&[0])));
+    body.append(&mut prr0);
+    // CreateDWordField(PRR0, 5, PRRI)
+    body.push(0x8A);
+    body.extend_from_slice(b"PRR0");
+    body.extend_from_slice(&aml_int(5));
+    body.extend_from_slice(b"PRRI");
+    match scheme {
+        crate::pirq::Scheme::Ich9 => {
+            // PRRI = Arg0 & 0x0F  (AndOp a=Arg0 b=0x0F target=PRRI)
+            body.push(0x7B);
+            body.push(0x68);
+            body.extend_from_slice(&aml_int(0x0F));
+            body.extend_from_slice(b"PRRI");
+        }
+        crate::pirq::Scheme::Piix => {
+            // If (LLess(Arg0, 0x80)) { PRRI = Arg0 }
+            let mut if_body = Vec::new();
+            if_body.push(0x95); // LLessOp
+            if_body.push(0x68);
+            if_body.extend_from_slice(&aml_int(0x80));
+            if_body.push(0x70); // StoreOp: Store(Arg0, PRRI)
+            if_body.push(0x68);
+            if_body.extend_from_slice(b"PRRI");
+            body.push(0xA0);
+            body.extend_from_slice(&aml_pkg_length(if_body.len()));
+            body.extend_from_slice(&if_body);
+        }
+    }
+    // Return(PRR0)
+    body.push(0xA4);
+    body.extend_from_slice(b"PRR0");
+    aml_method_named(b"IQCR", 1, true, &body)
+}
+
+/// Link device LNKA..H using PIRQ route field `prq` (PRQA..H on q35, PRQ0..3 on PIIX).
+fn aml_pirq_link(uid: u8, prq: &[u8; 4]) -> Vec<u8> {
+    let name = [
+        b'L', b'N', b'K', b'A' + uid,
+    ];
+    // _PRS possible ISA IRQs, qemu uses {5,10,11}.
+    let mut body = Vec::new();
+    body.extend_from_slice(&aml_link_header(uid, &[5, 10, 11]));
+    // _STA: Return(IQST(PRQx))
+    let mut sta = vec![0xA4]; // ReturnOp
+    sta.extend_from_slice(b"IQST");
+    sta.extend_from_slice(prq);
+    body.extend_from_slice(&aml_method_named(b"_STA", 0, false, &sta));
+    // _DIS: PRQx |= 0x80  -> OrOp a=PRQx b=0x80 target=PRQx
+    let mut dis = vec![0x7D];
+    dis.extend_from_slice(prq);
+    dis.extend_from_slice(&aml_int(0x80));
+    dis.extend_from_slice(prq);
+    body.extend_from_slice(&aml_method_named(b"_DIS", 0, false, &dis));
+    // _CRS: Return(IQCR(PRQx))
+    let mut crs = vec![0xA4];
+    crs.extend_from_slice(b"IQCR");
+    crs.extend_from_slice(prq);
+    body.extend_from_slice(&aml_method_named(b"_CRS", 0, false, &crs));
+    // _SRS: CreateDWordField(Arg0, 5, PRRI); PRQx = PRRI
+    let mut srs = Vec::new();
+    srs.push(0x8A); // CreateDWordFieldOp
+    srs.push(0x68); // Arg0
+    srs.extend_from_slice(&aml_int(5));
+    srs.extend_from_slice(b"PRRI");
+    srs.push(0x70); // StoreOp: Store(PRRI, PRQx)
+    srs.extend_from_slice(b"PRRI");
+    srs.extend_from_slice(prq);
+    body.extend_from_slice(&aml_method_named(b"_SRS", 1, false, &srs));
+    aml_named_device(&name, &body)
+}
+
+/// GSI link device GSIA..H (q35 APIC mode): _UID = GSI (0x10..0x17, qemu's build_gsi_link_dev)
+/// and _CRS = _PRS = GSI.
+fn aml_gsi_link(pri: u8, gsi: u32) -> Vec<u8> {
+    let name = [b'G', b'S', b'I', b'A' + pri];
+    let mut body = Vec::new();
+    body.extend_from_slice(&aml_link_header(gsi as u8, &[gsi]));
+    body.extend_from_slice(&aml_name(b"_CRS", &resource_template(&irq_desc(&[gsi]))));
+    body.extend_from_slice(&aml_method_named(b"_DIS", 0, false, &[]));
+    body.extend_from_slice(&aml_method_named(b"_SRS", 1, false, &[]));
+    aml_named_device(&name, &body)
+}
+
+/// One `_PRT` entry: Package(4){ Address, Pin, Source, SourceIndex }.
+/// `link`: Some(name seg) for PIC-mode link routing, None for static GSI SourceIndex.
+fn aml_prt_entry_terms(dev: u8, pin: u8, link: Option<[u8; 4]>, gsi: u32) -> Vec<u8> {
+    let mut e = Vec::new();
+    push_aml_int(&mut e, ((dev as u64) << 16) | 0xFFFF);
+    push_aml_int(&mut e, pin as u64);
+    match link {
+        Some(n) => {
+            // Source is a NameString (the link device), SourceIndex is Zero.
+            e.extend_from_slice(&n);
+            push_aml_int(&mut e, 0);
+        }
+        None => {
+            push_aml_int(&mut e, 0); // Source = 0: route to the GSI in SourceIndex
+            push_aml_int(&mut e, gsi as u64);
+        }
+    }
+    let mut content = vec![0x04];
+    content.extend_from_slice(&e);
+    let mut pkg = vec![0x12];
+    pkg.extend_from_slice(&aml_pkg_length(content.len()));
+    pkg.extend_from_slice(&content);
+    pkg
+}
+
+/// The `\_SB`-scope half of the PIRQ model: IQST/IQCR helpers, the LNKA..H link devices (and for
+/// ICH9 the GSIA..H APIC-mode links). Emitted as siblings of PCI0 inside `Scope(\_SB)`.
+pub(crate) fn aml_pirq_sb_devices(scheme: crate::pirq::Scheme) -> Vec<u8> {
+    use crate::pirq::{PirqRegs, MAX_PIRQS};
+    let npirq = match scheme {
+        crate::pirq::Scheme::Ich9 => MAX_PIRQS,
+        crate::pirq::Scheme::Piix => 4,
+    };
+    let mut out = Vec::new();
+    out.extend_from_slice(&aml_iqst());
+    out.extend_from_slice(&aml_iqcr(scheme));
+    for pri in 0..npirq as u8 {
+        let prq: [u8; 4] = match scheme {
+            crate::pirq::Scheme::Ich9 => [b'P', b'R', b'Q', b'A' + pri],
+            crate::pirq::Scheme::Piix => [b'P', b'R', b'Q', b'0' + pri],
+        };
+        out.extend_from_slice(&aml_pirq_link(pri, &prq));
+    }
+    if scheme == crate::pirq::Scheme::Ich9 {
+        for pri in 0..npirq as u8 {
+            out.extend_from_slice(&aml_gsi_link(pri, PirqRegs::apic_gsi(pri as usize)));
+        }
+    }
+    out
+}
+
+/// The `PCI0`-scope half of the PIRQ model: `_PRT` (PRTP link table in PIC mode / PRTA static GSI
+/// table in APIC mode for ICH9; link table always for PIIX), plus the south-bridge function that
+/// owns the PIRQx_ROUT PCI_Config OperationRegion (ICH9 `SF8` at 1f.0, PIIX `S08` at 1.0) and the
+/// `Scope(\_SB){Field(...)}` that declares PRQA..H / PRQ0..3.
+pub(crate) fn aml_pirq_pci0(scheme: crate::pirq::Scheme, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
+    use crate::pirq::{pirq_for, PirqRegs, MAX_PIRQS};
+    let npirq = match scheme {
+        crate::pirq::Scheme::Ich9 => MAX_PIRQS,
+        crate::pirq::Scheme::Piix => 4,
+    };
+    let link_name = |pirq: u8| -> [u8; 4] { [b'L', b'N', b'K', b'A' + pirq] };
+    let mut prtp_entries = Vec::new();
+    for &(dev, pin, _gsi) in pci_irqs {
+        let pri = pirq_for(scheme, dev, pin);
+        if pri as usize >= npirq {
+            continue;
+        }
+        prtp_entries.push(aml_prt_entry_terms(dev, pin, Some(link_name(pri)), 0));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&aml_name(b"PRTP", &aml_package(&prtp_entries)));
+    if scheme == crate::pirq::Scheme::Ich9 {
+        let mut prta_entries = Vec::new();
+        for &(dev, pin, _gsi) in pci_irqs {
+            let pri = pirq_for(scheme, dev, pin);
+            if pri as usize >= npirq {
+                continue;
+            }
+            // qemu's PRTA references the GSIA..H link devices (Source = name, SourceIndex = 0).
+            let gsi_name = [b'G', b'S', b'I', b'A' + pri];
+            prta_entries.push(aml_prt_entry_terms(dev, pin, Some(gsi_name), 0));
+        }
+        out.extend_from_slice(&aml_name(b"PRTA", &aml_package(&prta_entries)));
+        // Method(_PRT) { If (LEqual(PICF, Zero)) { Return(PRTP) } Return(PRTA) }
+        let mut body = Vec::new();
+        let mut if_body = Vec::new();
+        if_body.push(0x93); // LEqualOp
+        if_body.extend_from_slice(b"PICF");
+        if_body.push(0x00); // Zero
+        if_body.push(0xA4); // Return
+        if_body.extend_from_slice(b"PRTP");
+        body.push(0xA0); // IfOp
+        body.extend_from_slice(&aml_pkg_length(if_body.len()));
+        body.extend_from_slice(&if_body);
+        body.push(0xA4); // Return(PRTA)
+        body.extend_from_slice(b"PRTA");
+        out.extend_from_slice(&aml_method_named(b"_PRT", 0, false, &body));
+    } else {
+        let mut body = vec![0xA4];
+        body.extend_from_slice(b"PRTP");
+        out.extend_from_slice(&aml_method_named(b"_PRT", 0, false, &body));
+    }
+
+    // South-bridge PIRQx_ROUT OperationRegion + PRQ field names in \_SB.
+    let (dev_name, dev_adr, reg_name, letters): ([u8; 4], u64, [u8; 4], &[u8]) = match scheme {
+        crate::pirq::Scheme::Ich9 => (*b"SF8_", 0x001F_0000, *b"PIRQ", b"ABCDEFGH"),
+        crate::pirq::Scheme::Piix => (*b"S08_", 0x0001_0000, *b"P40C", b"0123"),
+    };
+    let reg_len: u64 = match scheme {
+        crate::pirq::Scheme::Ich9 => 0x0C,
+        crate::pirq::Scheme::Piix => 0x04,
+    };
+    let mut fld = Vec::new();
+    fld.push(0x2F);
+    fld.push(0x03);
+    fld.extend_from_slice(b"PCI0");
+    fld.extend_from_slice(&dev_name);
+    fld.extend_from_slice(&reg_name);
+    fld.push(0x01); // ByteAcc | NoLock | Preserve
+    for (i, c) in letters.iter().enumerate() {
+        if i == 4 {
+            // Offset(0x08): skip bytes 4..8 (32 bits).
+            fld.push(0x00);
+            fld.extend_from_slice(&aml_field_len(32));
+        }
+        fld.extend_from_slice(&[b'P', b'R', b'Q', *c]);
+        fld.extend_from_slice(&aml_field_len(8));
+    }
+    let mut field_op = vec![0x5B, 0x81];
+    field_op.extend_from_slice(&aml_pkg_length(fld.len()));
+    field_op.extend_from_slice(&fld);
+    let mut scope_sb = vec![0x10];
+    scope_sb.extend_from_slice(&aml_pkg_length(5 + field_op.len()));
+    scope_sb.push(0x5C);
+    scope_sb.extend_from_slice(b"_SB_");
+    scope_sb.extend_from_slice(&field_op);
+
+    let mut sb_body = Vec::new();
+    sb_body.extend_from_slice(&aml_name(b"_ADR", &aml_int(dev_adr)));
+    sb_body.extend_from_slice(&[0x5B, 0x80]); // OperationRegion
+    sb_body.extend_from_slice(&reg_name);
+    sb_body.push(0x02); // PCI_Config
+    sb_body.extend_from_slice(&aml_int(0x60));
+    sb_body.extend_from_slice(&aml_int(reg_len));
+    sb_body.extend_from_slice(&scope_sb);
+    out.extend_from_slice(&aml_named_device(&dev_name, &sb_body));
+    out
+}
+
+/// Root-scope `PICF` + `_PIC` method (qemu: `Name(PICF, Zero); Method(_PIC,1){PICF=Arg0}`).
+pub(crate) fn aml_pic_model() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&aml_name(b"PICF", &aml_int(0)));
+    // Store(Arg0, PICF)
+    let mut body = vec![0x70, 0x68];
+    body.extend_from_slice(b"PICF");
+    out.extend_from_slice(&aml_method_named(b"_PIC", 1, false, &body));
     out
 }
 
@@ -732,6 +1116,21 @@ pub(crate) fn aml_pkg_length(content_len: usize) -> Vec<u8> {
             return out;
         }
         nbytes = need;
+    }
+}
+
+/// PkgLength encoding WITHOUT the self-inclusive adjustment: AML FieldList bit lengths and
+/// `Offset(n)` use the PkgLength byte format but carry a plain value (acpi_tables' Field does the
+/// same with `create_pkg_length(n, false)`). Using `aml_pkg_length(n)` here would encode n+1 bits.
+fn aml_field_len(n: usize) -> Vec<u8> {
+    if n < 0x40 {
+        vec![n as u8]
+    } else if n < 0x1000 {
+        vec![(1 << 6) | (n & 0x0f) as u8, (n >> 4) as u8]
+    } else if n < 0x10_0000 {
+        vec![(2 << 6) | (n & 0x0f) as u8, (n >> 4) as u8, (n >> 12) as u8]
+    } else {
+        vec![(3 << 6) | (n & 0x0f) as u8, (n >> 4) as u8, (n >> 12) as u8, (n >> 20) as u8]
     }
 }
 

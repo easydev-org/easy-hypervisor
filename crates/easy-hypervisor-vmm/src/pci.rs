@@ -87,9 +87,10 @@ pub struct LpcBridge {
     acpi_ctrl: u8,
     /// ICH9_LPC_RCBA (0xF0): Root Complex Register Block BAR, 16 KiB, bit 0 = enable.
     rcrb: u32,
-    /// PIRQ[A-D] routing (0x60..=0x63) and PIRQ[E-H] (0x68..=0x6B). A q35-aware BIOS writes these to
-    /// steer the four PCI interrupt lines onto ISA IRQs before it sets up the ELCR.
-    pirq: [u8; 8],
+    /// PIRQ[A-D] routing (0x60..=0x63) and PIRQ[E-H] (0x68..=0x6B), qemu reset value 0x80
+    /// (PIC route disabled). Seeded by firmware/OS with the ISA IRQ for PIC mode; APIC mode always
+    /// uses GSI 16 + pirq (see [`crate::pirq`]).
+    pirq: crate::pirq::PirqRegs,
     /// ELCR1/ELCR2 (I/O 0x4D0/0x4D1): edge/level trigger select, one bit per ISA IRQ. The ICH9 LPC
     /// owns them and SeaBIOS's q35 init (`mch_isa_bridge_setup`) writes them unconditionally; keeping
     /// them unmodelled left the write with no home and the read returning 0xff.
@@ -104,7 +105,7 @@ impl LpcBridge {
             pmbase: 0x0601,
             acpi_ctrl: 0x80,
             rcrb: 0xFED1_C001,
-            pirq: [0; 8],
+            pirq: crate::pirq::PirqRegs::new(),
             elcr: [0; 2],
         }
     }
@@ -132,8 +133,8 @@ impl PciDeviceInfo for LpcBridge {
         match off {
             0x40..=0x43 => Some((self.pmbase >> ((off - 0x40) * 8)) as u8),
             0x44 => Some(self.acpi_ctrl),
-            0x60..=0x63 => Some(self.pirq[(off - 0x60) as usize]),
-            0x68..=0x6B => Some(self.pirq[(off - 0x68) as usize + 4]),
+            0x60..=0x63 => self.pirq.get((off - 0x60) as usize),
+            0x68..=0x6B => self.pirq.get((off - 0x68) as usize + 4),
             0xF0..=0xF3 => Some((self.rcrb >> ((off - 0xF0) * 8)) as u8),
             _ => None,
         }
@@ -145,8 +146,8 @@ impl PciDeviceInfo for LpcBridge {
                 self.pmbase = (self.pmbase & !(0xffu32 << shift)) | ((val as u32) << shift);
             }
             0x44 => self.acpi_ctrl = val,
-            0x60..=0x63 => self.pirq[(off - 0x60) as usize] = val,
-            0x68..=0x6B => self.pirq[(off - 0x68) as usize + 4] = val,
+            0x60..=0x63 => { self.pirq.set((off - 0x60) as usize, val); }
+            0x68..=0x6B => { self.pirq.set((off - 0x68) as usize + 4, val); }
             0xF0..=0xF3 => {
                 let shift = (off - 0xF0) * 8;
                 self.rcrb = (self.rcrb & !(0xffu32 << shift)) | ((val as u32) << shift);
@@ -166,6 +167,30 @@ impl PciDeviceInfo for LpcBridge {
             None => false,
         }
     }
+    fn pirq_regs(&self) -> Option<crate::pirq::PirqRegs> {
+        Some(self.pirq)
+    }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u32(self.pmbase);
+        w.u8(self.acpi_ctrl);
+        w.u32(self.rcrb);
+        w.bytes(&self.pirq.snapshot());
+        w.bytes(&self.elcr);
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let (Some(pmbase), Some(acpi_ctrl), Some(rcrb)) = (r.u32(), r.u8(), r.u32()) else { return false; };
+        let Some(pirq) = r.bytes() else { return false; };
+        let Some(elcr) = r.bytes() else { return false; };
+        if !self.pirq.restore(pirq) || elcr.len() < 2 { return false; }
+        self.pmbase = pmbase;
+        self.acpi_ctrl = acpi_ctrl;
+        self.rcrb = rcrb;
+        self.elcr = [elcr[0], elcr[1]];
+        true
+    }
 }
 
 impl<M: GuestMem> PciDevice<M> for LpcBridge {
@@ -179,18 +204,18 @@ impl<M: GuestMem> PciDevice<M> for LpcBridge {
 /// serves the PIRQ router bytes (Q0..Q3) and the standard SMBus BAR sizing so the router read
 /// succeeds. Modeled only for the BIOS boot path; OVMF/real OSes use the ICH9 LPC at 1f.0.
 pub struct Piix3 {
-    /// PIRQ router registers 0x60..=0x63 (PIRQA..D -> ISA IRQ select). qemu defaults route PIRQs to
-    /// IRQs 9/10/11/11-ish; the exact values only matter to a guest that uses ISA IRQs via the router.
-    pirq: [u8; 4],
+    /// PIRQ router registers 0x60..=0x63 (PIRQA..D -> ISA IRQ select), qemu reset default 0x80
+    /// (PIC route disabled) until firmware/OS programs them.
+    pirq: crate::pirq::PirqRegs,
 }
 impl Default for Piix3 {
     fn default() -> Self { Self::new() }
 }
 impl Piix3 {
     pub fn new() -> Self {
-        // Default PIRQ routing matching qemu's piix3 defaults (PIRQA->9? actually qemu uses 10,11,9,11
-        // via pci_piix3_func; any non-0xFF value lets the router read succeed).
-        Piix3 { pirq: [0x0a, 0x0b, 0x09, 0x0b] }
+        // qemu piix_reset programs PIRQ[A-D]_ROUT to 0x80 (PIC routing disabled); SeaBIOS then
+        // writes its ISA IRQ table (10,10,11,11).
+        Piix3 { pirq: crate::pirq::PirqRegs::new() }
     }
 }
 impl PciDeviceInfo for Piix3 {
@@ -203,7 +228,7 @@ impl PciDeviceInfo for Piix3 {
     fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) { for b in d.iter_mut() { *b = 0; } }
     fn config_read(&self, off: u8) -> Option<u8> {
         match off {
-            0x60..=0x63 => Some(self.pirq[(off - 0x60) as usize]),
+            0x60..=0x63 => self.pirq.get((off - 0x60) as usize),
             // ACPI/PM base at 0x40..=0x43 mirrors the ICH9 LPC so the PM timer is found.
             0x40..=0x43 => Some((0x0601u32 >> ((off - 0x40) * 8)) as u8),
             0x44 => Some(0x80),
@@ -212,8 +237,21 @@ impl PciDeviceInfo for Piix3 {
     }
     fn config_write(&mut self, off: u8, val: u8) {
         if (0x60..=0x63).contains(&off) {
-            self.pirq[(off - 0x60) as usize] = val;
+            self.pirq.set((off - 0x60) as usize, val);
         }
+    }
+    fn pirq_regs(&self) -> Option<crate::pirq::PirqRegs> {
+        Some(self.pirq)
+    }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.bytes(&self.pirq.snapshot());
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(pirq) = r.bytes() else { return false; };
+        self.pirq.restore(pirq)
     }
 }
 impl<M: GuestMem> PciDevice<M> for Piix3 {    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &M) {}
@@ -545,6 +583,13 @@ pub trait PciDeviceInfo: Send {
     fn irq_actions(&mut self) -> (bool, bool) {
         (false, false)
     }
+    /// Current level of this function's INTx line (true = asserted), queried by the PIRQ model
+    /// after calling `irq_actions()` (which lets stateful devices update their ack/deassert
+    /// bookkeeping). Unlike the edge-oriented `irq_actions` result this is idempotent and can be
+    /// OR-ed across devices sharing a PIRQ wire. Default: never asserted.
+    fn intx_level(&self) -> bool {
+        false
+    }
     /// Reset the device to power-on state on a guest-requested system reset (0xCF9). Default no-op.
     fn reset(&mut self) {}
     /// Optional vendor capability chain placed in config space starting at byte 0x40. Returns the
@@ -727,6 +772,13 @@ pub trait PciDeviceInfo: Send {
     fn set_lpc_elcr(&mut self, _idx: usize, _val: u8) -> bool {
         false
     }
+
+    /// The south bridge's PIRQ routing registers, when this function owns them (ICH9 LPC or PIIX3
+    /// ISA bridge). The bridge reads this to route each private PIRQ line onto the guest's PIC
+    /// IRQ as well as the fixed APIC GSI 16+pirq.
+    fn pirq_regs(&self) -> Option<crate::pirq::PirqRegs> {
+        None
+    }
 }
 
 /// A PCI function's MMIO write path. Only this method needs the guest-memory backend `M`, so the
@@ -794,6 +846,16 @@ pub struct PciBridge<M: crate::hv::GuestMem = vm_memory::GuestMemoryMmap> {
     pub has_io_bars: bool,
     /// True if ANY slot has a memory BAR (fast-path for `find_mmio`).
     pub has_mmio_bars: bool,
+    /// PIRQ swizzle scheme of the south bridge (ICH9 q35: PIRQ E-H for slots 0..24; PIIX3 i440fx:
+    /// PIRQ A-D). Set by the pc machine; `None` = device `gsi()` is used verbatim (microvm, tests).
+    pub pirq_scheme: Option<crate::pirq::Scheme>,
+    /// 8 private PIRQ line levels (bit per PIRQ A..H), mirrored into the ICH9/PIIX LPC so the
+    /// turquoise LPC can deliver them to the in-kernel PIC as ELCR level lines and the APIC as
+    /// GSI 16+pirq. Devices in a slot share the line via OR; a PIRQ line is `(slot+intx)%8`.
+    pub pirq_level: [bool; crate::pirq::MAX_PIRQS],
+    /// Per-ISA-IRQ level currently driven into the 8259 PIC (OR of every PIRQ mapped to that IRQ by
+    /// PIRQx_ROUT, qemu ich9_lpc_update_pic). 16 ISA IRQ lines.
+    pub pic_irq_level: [bool; 16],
 }
 
 impl<M: crate::hv::GuestMem> PciBridge<M> {
@@ -804,6 +866,9 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             irq_policy: IrqPolicy::default(),
             has_io_bars: false,
             has_mmio_bars: false,
+            pirq_scheme: None,
+            pirq_level: [false; crate::pirq::MAX_PIRQS],
+            pic_irq_level: [false; 16],
         }
     }
 
@@ -815,7 +880,38 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             irq_policy: policy,
             has_io_bars: false,
             has_mmio_bars: false,
+            pirq_scheme: None,
+            pirq_level: [false; crate::pirq::MAX_PIRQS],
+            pic_irq_level: [false; 16],
         }
+    }
+
+    /// PIRQ wire for a slot/pin (pin is 1-based INTA..D) under the bridge's scheme.
+    pub fn pirq_for_pin(&self, dev: u8, pin: u8) -> Option<u8> {
+        let scheme = self.pirq_scheme?;
+        Some(crate::pirq::pirq_for(scheme, dev, pin.saturating_sub(1)))
+    }
+
+    /// The PIRQ routing registers currently programmed into the south bridge (LPC/PIIX).
+    pub fn pirq_regs(&self) -> Option<crate::pirq::PirqRegs> {
+        self.slots.iter().find_map(|s| s.dev_obj.pirq_regs())
+    }
+
+    /// Swizzled PIRQ for each slot that asserts INTx, in slot order:
+    /// `(slot_index, pirq)` (empty when no PIRQ scheme is configured or no INTx device exists).
+    pub fn slot_pirqs(&self) -> Vec<(usize, u8)> {
+        let Some(scheme) = self.pirq_scheme else { return Vec::new() };
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(si, s)| {
+                let pin = s.dev_obj.interrupt_pin();
+                if pin == 0 {
+                    return None;
+                }
+                Some((si, crate::pirq::pirq_for(scheme, s.dev, pin - 1)))
+            })
+            .collect()
     }
 
     pub fn add(&mut self, bus: u8, dev: u8, func: u8, mut dev_obj: Box<dyn PciDevice<M>>) {
@@ -827,7 +923,13 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
         if bars.iter().any(|b| !b.is_io) {
             self.has_mmio_bars = true;
         }
-        let irq_line = dev_obj.gsi().map(|g| g as u8).unwrap_or(0);
+        // qemu resets PCI_INTERRUPT_LINE (0x3c) to 0; firmware/OS then programs it. Under the PIRQ
+        // model the device's constructor gsi is not a routed IRQ number, so start at 0 too.
+        let irq_line = if self.pirq_scheme.is_some() {
+            0
+        } else {
+            dev_obj.gsi().map(|g| g as u8).unwrap_or(0)
+        };
         self.slots.push(Slot {
             bus,
             dev,
@@ -848,11 +950,14 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
     pub(crate) fn snapshot_state(&self) -> Vec<u8> {
         let mut w = crate::snapshot::W::new();
         w.u32(self.addr_latch);
+        for b in self.pirq_level { w.bool(b); }
+        for b in self.pic_irq_level { w.bool(b); }
         w.u32(self.slots.len() as u32);
         for s in &self.slots {
             w.u8(s.bus);
             w.u8(s.dev);
             w.u8(s.func);
+            w.u8(s.irq_line);
             w.u16(s.command);
             w.bool(s.rom_probe);
             w.u32(s.bars.len() as u32);
@@ -894,11 +999,20 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
     pub(crate) fn restore_state(&mut self, bytes: &[u8]) -> bool {
         let mut r = crate::snapshot::R::new(bytes);
         let Some(latch) = r.u32() else { return false; };
+        for b in self.pirq_level.iter_mut() {
+            let Some(v) = r.bool() else { return false; };
+            *b = v;
+        }
+        for b in self.pic_irq_level.iter_mut() {
+            let Some(v) = r.bool() else { return false; };
+            *b = v;
+        }
         let Some(n) = r.u32() else { return false; };
         if n as usize != self.slots.len() { return false; }
         self.addr_latch = latch;
         for s in self.slots.iter_mut() {
-            let (Some(bus), Some(dev), Some(func), Some(cmd)) = (r.u8(), r.u8(), r.u8(), r.u16()) else { return false; };
+            let (Some(bus), Some(dev), Some(func), Some(irq_line), Some(cmd)) = (r.u8(), r.u8(), r.u8(), r.u8(), r.u16()) else { return false; };
+            s.irq_line = irq_line;
             let Some(rom) = r.bool() else { return false; };
             if (bus, dev, func) != (s.bus, s.dev, s.func) { return false; }
             s.command = cmd;
@@ -1043,7 +1157,7 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
                     0x00
                 }
             } // capability list pointer
-            0x3c => slot.irq_line, // interrupt line (R/W; initialized to the ACPI GSI)
+            0x3c => slot.irq_line, // interrupt line (R/W; firmware writes the PIRQ ISA IRQ)
             0x3d => slot.dev_obj.interrupt_pin(), // interrupt pin (INTA..D)
             0x3e => 0x00,
             0x3f => 0x00,
@@ -1218,7 +1332,8 @@ impl<M: crate::hv::GuestMem> PciBridge<M> {
             slot.status_w1c &= !(cur & STATUS_W1C);
             return;
         }
-        // Interrupt line register (0x3c): standard R/W byte. The OS writes the IRQ it assigned.
+        // Interrupt line register (0x3c): standard R/W byte. Firmware writes the PIRQ ISA IRQ, the
+        // OS writes the IRQ it assigned; reads return what was written (qemu pci_default_write_config).
         if reg == 0x3c {
             slot.irq_line = val as u8;
             return;
@@ -1556,6 +1671,35 @@ mod config_space_golden {
         let cap_ptr = (br.read_config(0, 4, 0, 0x34, 1) & 0xff) as u8;
         assert_eq!(cap_ptr, 0x40, "MSI cap at 0x40");
         assert_eq!(br.read_config(0, 4, 0, 0x40, 1) & 0xff, 0x05, "MSI cap id 05");
+    }
+
+    /// Config 0x3c is a normal R/W byte under the PIRQ model: firmware writes the PIRQ ISA IRQ and
+    /// the OS writes the IRQ it assigned; the bridge just stores and returns it.
+    #[test]
+    fn irq_line_register_is_read_write() {
+        let mut br = PciBridge::<M>::with_irq_policy(IrqPolicy { allow_msi: true, allow_intx: true });
+        br.add(0, 4, 0, Box::new(crate::ahci::Ahci::new_empty(11)));
+        br.write_config(0, 4, 0, 0x3c, 1, 0x0a);
+        assert_eq!(br.read_config(0, 4, 0, 0x3c, 1) & 0xff, 10, "0x3c reads back what was written");
+    }
+
+    /// PIRQ swizzle + LPC route registers are reachable through the bridge, and the slot->PIRQ map
+    /// follows qemu's ICH9 (PIRQ E-H for slots 0..24) and PIIX3 (A-D) schemes.
+    #[test]
+    fn pirq_slot_swizzle_and_lpc_routes() {
+        let mut br = PciBridge::<M>::with_irq_policy(IrqPolicy { allow_msi: true, allow_intx: true });
+        br.pirq_scheme = Some(crate::pirq::Scheme::Ich9);
+        br.add(0, 0x1f, 0, Box::new(LpcBridge::new()));
+        br.add(0, 4, 0, Box::new(crate::ahci::Ahci::new_empty(11)));
+        // AHCI slot 4 INTA -> PIRQ E (4) on ICH9.
+        assert_eq!(br.pirq_for_pin(4, 1), Some(4));
+        let regs = br.pirq_regs().expect("LPC owns the PIRQ regs");
+        assert_eq!(regs.pic_irq(4), None, "reset route 0x80 disables PIC delivery");
+        // Writing LPC config 0x68 (PIRQE_ROUT) updates the route the bridge reports.
+        br.write_config(0, 0x1f, 0, 0x68, 1, 10);
+        let regs = br.pirq_regs().expect("LPC owns the PIRQ regs");
+        assert_eq!(regs.pic_irq(4), Some(10));
+        assert_eq!(br.slot_pirqs(), vec![(1, 4)], "only the AHCI slot asserts INTx");
     }
 }
 

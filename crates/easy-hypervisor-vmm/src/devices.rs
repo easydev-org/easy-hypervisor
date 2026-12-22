@@ -117,6 +117,10 @@ pub struct Devices {
     /// or its completion IRQ is lost and the driver times out (Hurd rump: "wd0: IDENTIFY failed" after
     /// a 3s x2 timeout). Registered in run() from each slot's gsi().
     pub(crate) pci_irqfds: std::collections::HashMap<u32, vmm_sys_util::eventfd::EventFd>,
+    /// Per PCI slot (bridge slot index) INTx line level latch updated from `irq_actions()`.
+    /// PIRQ lines are the OR of their slots' latches; non-PIRQ layouts ignore this and use the
+    /// device's static gsi() directly.
+    pub(crate) pci_intx_level: Vec<bool>,
     /// Per-GSI level-line asserted latch for the resample-based irqfd path.
     pub(crate) level_asserted: [bool; 48],
     /// KVM_IRQFD registrations for userspace-IOAPIC2-routed GSIs (GSI >= 24): the eventfd plus
@@ -188,6 +192,8 @@ impl Devices {
         w.bytes(&self.pit_pic.snapshot_state());
         w.bytes(&self.i8042.snapshot_state());
         w.bool(self.hpet_enabled);
+        w.u32(self.pci_intx_level.len() as u32);
+        for b in self.pci_intx_level.iter() { w.bool(*b); }
         for b in self.virtio_msi_latch { w.bool(b); }
         w.bytes(&self.uart.snapshot_state());
         w.bytes(&self.uart2.snapshot_state());
@@ -303,6 +309,12 @@ impl Devices {
         restore_blob!(self.i8042);
         let Some(he) = r.bool() else { return false; };
         self.hpet_enabled = he;
+        let Some(niv) = r.u32() else { return false; };
+        self.pci_intx_level.clear();
+        for _ in 0..niv {
+            let Some(v) = r.bool() else { return false; };
+            self.pci_intx_level.push(v);
+        }
         for b in self.virtio_msi_latch.iter_mut() {
             let Some(v) = r.bool() else { return false; };
             *b = v;
@@ -1026,6 +1038,11 @@ impl Devices {
                 slot.dev_obj.reset();
             }
         }
+        self.pci_intx_level.iter_mut().for_each(|b| *b = false);
+        if let Some(br) = self.pci.as_mut() {
+            br.pirq_level = [false; crate::pirq::MAX_PIRQS];
+            br.pic_irq_level = [false; 16];
+        }
         self.pit_pic = pit_pic::PitPic::new();
         self.ioapic0 = ioapic::IoApic2::new();
         self.ioapic2 = ioapic::IoApic2::new();
@@ -1033,6 +1050,24 @@ impl Devices {
         self.virtio_msi_latch.iter_mut().for_each(|b| *b = false);
         self.level_asserted.iter_mut().for_each(|b| *b = false);
         tracing::info!("device reset: PCI devices + PIT + IOAPIC + i8042 reset to power-on state");
+    }
+
+    /// Drive the 8259 PIC ISA IRQ line `irq` to `high` (already OR-ed over every PIRQ mapped to it by
+    /// `PIRQx_ROUT`). qemu's ich9_lpc_update_pic/piix_set_irq_pic; in kernel-irqchip mode the KVM
+    /// GSI route `(i, PIC_MASTER/SLAVE, i)` puts the level on the PIC as well as the IOAPIC (GSI 2 is
+    /// the unrouted cascade pin and is skipped). Under split-irqchip the userspace PIC owns it.
+    fn drive_pic_isa_irq(&mut self, irq: u8, high: bool, ctx: &DevCtx) {
+        if ctx.split_irqchip {
+            self.pit_pic.set_line(irq, high);
+            while let Some(vec) = self.pit_pic.pending_vector() {
+                let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
+            }
+        } else if irq != 2 {
+            let _ = ctx.vm.set_irq_line(irq as u32, high);
+        }
+        if high {
+            ctx.ctl.kick_bsp();
+        }
     }
 
     pub(crate) fn drive_irq_lines(&mut self, ctx: &DevCtx) {
@@ -1252,31 +1287,103 @@ impl Devices {
             }
         }
 
-        let mut pci_irqs = [(0u32, false, false); 16];
-        let mut np = 0usize;
-        let mut pci_spill: Vec<(u32, bool, bool)> = Vec::new();
-        if let Some(br) = self.pci.as_mut() {
-            for slot in br.slots.iter_mut() {
-                let (assert, deassert) = slot.dev_obj.irq_actions();
-                if !assert && !deassert {
-                    continue;
-                }
-                // A device with no INTx line (MSI-X-only, or INTx fallback disabled) must
-                // not have its line-driven state mapped onto a default GSI.
-                let Some(gsi) = slot.dev_obj.gsi() else { continue };
-                if np < pci_irqs.len() {
-                    pci_irqs[np] = (gsi, assert, deassert);
-                    np += 1;
-                } else {
-                    pci_spill.push((gsi, assert, deassert));
+        // ---- PCI INTx delivery -------------------------------------------------------
+        // Two models, one dispatch:
+        //   * PIRQ (pc machines): each device's INTx pin swizzles onto a south-bridge PIRQ line
+        //     (ICH9: PIRQ E-H for slots 0..24, PIRQ A-D for 25..31; PIIX3: A-D). Slots sharing a
+        //     wire OR their levels. The line drives the APIC as fixed GSI 16+pirq (all modes) AND,
+        //     when the south-bridge PIRQx_ROUT byte enables it (bit7=0), the 8259 PIC as its ISA
+        //     IRQ. This is qemu's ich9_lpc_set_irq / piix_set_pci_irq.
+        //   * no PIRQ scheme (microvm/tests): keep the device's static gsi().
+        let scheme = self.pci.as_ref().and_then(|br| br.pirq_scheme);
+        if scheme.is_some() {
+            let nslots = self.pci.as_ref().map(|br| br.slots.len()).unwrap_or(0);
+            if self.pci_intx_level.len() != nslots {
+                self.pci_intx_level.resize(nslots, false);
+            }
+            let mut new_pirq = [false; crate::pirq::MAX_PIRQS];
+            if let Some(br) = self.pci.as_mut() {
+                for (si, slot) in br.slots.iter_mut().enumerate() {
+                    // Let the device update its ack/deassert state (ISR reads, NVMe INTMC, ...).
+                    let _ = slot.dev_obj.irq_actions();
+                    let pin = slot.dev_obj.interrupt_pin();
+                    // Gate on the pin (device INTx wiring) only; `intx_level()` already accounts
+                    // for the IRQ policy, MSI/MSI-X state and the line's level.
+                    let lvl = pin != 0 && slot.dev_obj.intx_level();
+                    self.pci_intx_level[si] = lvl;
+                    if lvl {
+                        let pri = crate::pirq::pirq_for(scheme.unwrap(), slot.dev, pin - 1);
+                        new_pirq[pri as usize] = true;
+                    }
                 }
             }
-        }
-        for &(gsi, assert, deassert) in pci_irqs[..np].iter().chain(pci_spill.iter()) {
-            if deassert {
-                self.inject_irq(gsi, false, ctx);
-            } else if assert {
-                self.inject_irq(gsi, true, ctx);
+            // Remember the previous bus levels so we only touch the interrupt controller on a real
+            // edge or the first time a line is seen high (an idle machine stays quiet).
+            let old_pirq = self.pci.as_ref().map(|br| br.pirq_level).unwrap_or([false; crate::pirq::MAX_PIRQS]);
+            let old_pic = self.pci.as_ref().map(|br| br.pic_irq_level).unwrap_or([false; 16]);
+            // Per-ISA-IRQ level is the OR of every PIRQ mapped to it (qemu ich9_lpc_update_pic).
+            let mut new_pic = [false; 16];
+            if let Some(regs) = self.pci.as_ref().and_then(|br| br.pirq_regs()) {
+                for pri in 0..crate::pirq::MAX_PIRQS {
+                    if let Some(irq) = regs.pic_irq(pri) {
+                        if (irq as usize) < 16 && new_pirq[pri] {
+                            new_pic[irq as usize] = true;
+                        }
+                    }
+                }
+            }
+            if let Some(br) = self.pci.as_mut() {
+                br.pirq_level = new_pirq;
+                br.pic_irq_level = new_pic;
+            }
+            // ICH9 (q35): every PIRQ always reaches the IOAPIC as fixed GSI 16+pirq, independent
+            // of the PIC route byte; the PIC gets it only when PIRQx_ROUT bit7 = 0. PIIX3/PIIX4
+            // (i440fx) has no APIC 16+pirq wiring (qemu piix_set_pci_irq only drives the 8259
+            // line, which the IOAPIC sees identity-mapped via the MADT ISA overrides), so the
+            // PIC/ISA IRQ is the only route there.
+            if scheme == Some(crate::pirq::Scheme::Ich9) {
+                for pri in 0..crate::pirq::MAX_PIRQS {
+                    let high = new_pirq[pri];
+                    if high == old_pirq[pri] {
+                        // Lines are level-triggered; no transition means nothing new to deliver.
+                        continue;
+                    }
+                    let apic_gsi = crate::pirq::PirqRegs::apic_gsi(pri);
+                    self.inject_irq(apic_gsi, high, ctx);
+                }
+            }
+            for irq in 0..16usize {
+                if new_pic[irq] != old_pic[irq] {
+                    self.drive_pic_isa_irq(irq as u8, new_pic[irq], ctx);
+                }
+            }
+        } else {
+            let mut pci_irqs = [(0u32, false, false); 16];
+            let mut np = 0usize;
+            let mut pci_spill: Vec<(u32, bool, bool)> = Vec::new();
+            if let Some(br) = self.pci.as_mut() {
+                for slot in br.slots.iter_mut() {
+                    let (assert, deassert) = slot.dev_obj.irq_actions();
+                    if !assert && !deassert {
+                        continue;
+                    }
+                    // A device with no INTx line (MSI-X-only, or INTx fallback disabled) must
+                    // not have its line-driven state mapped onto a default GSI.
+                    let Some(gsi) = slot.dev_obj.gsi() else { continue };
+                    if np < pci_irqs.len() {
+                        pci_irqs[np] = (gsi, assert, deassert);
+                        np += 1;
+                    } else {
+                        pci_spill.push((gsi, assert, deassert));
+                    }
+                }
+            }
+            for &(gsi, assert, deassert) in pci_irqs[..np].iter().chain(pci_spill.iter()) {
+                if deassert {
+                    self.inject_irq(gsi, false, ctx);
+                } else if assert {
+                    self.inject_irq(gsi, true, ctx);
+                }
             }
         }
         // Deliver any MSI-X a PCI device raised DURING THIS LOOP (not from a BAR-write exit). The

@@ -636,6 +636,9 @@ impl PciDeviceInfo for VirtioPciGpu {
         }
         (assert, deassert)
     }
+    fn intx_level(&self) -> bool {
+        self.irq.allow_intx && !self.msix_enable && self.core.irq_pending
+    }
 
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let mut w = crate::snapshot::W::new();

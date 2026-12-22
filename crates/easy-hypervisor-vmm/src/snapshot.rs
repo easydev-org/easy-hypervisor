@@ -18,7 +18,7 @@ use kvm_ioctls::VcpuFd;
 
 /// Snapshot format magic. v03 adds: every vCPU's state (BSP + APs), the in-kernel interrupt
 /// controller state (PIC master/slave + IOAPIC + PIT), and user-space device state.
-const SNAP_MAGIC: &[u8; 8] = b"EESNAP03";
+const SNAP_MAGIC: &[u8; 8] = b"EESNAP04";
 const RAM_CHUNK: usize = 1 << 20;
 
 #[derive(Debug)]

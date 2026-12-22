@@ -4098,6 +4098,14 @@ impl PciDeviceInfo for Xhci {
             && (self.usbcmd & (1 << 2)) != 0;
         (assert, !assert)
     }
+    fn intx_level(&self) -> bool {
+        self.irq.allow_intx
+            && !self.msix_enabled
+            && !self.msi_enabled
+            && (self.intr_ip & 1) != 0
+            && (self.int_enable_ir & 1) != 0
+            && (self.usbcmd & (1 << 2)) != 0
+    }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         // MSI-X has priority: pop vectors in raise order; skip (and drop) any vector that got masked
         // or disabled between raise and delivery.

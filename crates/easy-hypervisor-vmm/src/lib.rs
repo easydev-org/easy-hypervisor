@@ -44,6 +44,7 @@ pub mod mptable;
 #[cfg(feature = "dev-nvme")]
 pub mod nvme;
 pub mod pci;
+pub mod pirq;
 pub mod pit_pic;
 pub mod hv_regs;
 pub mod acpi;

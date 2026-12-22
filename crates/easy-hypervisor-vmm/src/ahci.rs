@@ -1791,6 +1791,15 @@ impl PciDeviceInfo for Ahci {
             return (false, false);
         }
     }
+    fn intx_level(&self) -> bool {
+        if !self.irq.allow_intx {
+            return false;
+        }
+        if self.msi_enabled && self.msi_addr != 0 {
+            return false;
+        }
+        self.ports.iter().any(|p| (p.ie & p.is) != 0)
+    }
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
         let v: u32 = match offset {
             CAP => {

@@ -460,6 +460,9 @@ impl PciDeviceInfo for VirtioPciBlk {
         }
         (false, false)
     }
+    fn intx_level(&self) -> bool {
+        self.irq.allow_intx && !self.msix_enable && self.legacy_irq
+    }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         self.pending_msi.take().or_else(|| self.worker_msi.take())
     }

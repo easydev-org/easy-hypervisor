@@ -309,6 +309,14 @@ impl MicroVm {
             allow_msi: config.irq.allow_msi,
             allow_intx: config.irq.allow_intx(),
         });
+        // Route PCI INTx through the south bridge's PIRQ model (ICH9 q35: PIRQ E-H for slots
+        // 0..24; PIIX3 i440fx: PIRQ A-D). Device config 0x3c, LPC/PIIX PIRQx_ROUT and ACPI
+        // `_PRT`/LNKx then all describe the same interrupt.
+        br.pirq_scheme = Some(if config.machine.is_i440fx() {
+            crate::pirq::Scheme::Piix
+        } else {
+            crate::pirq::Scheme::Ich9
+        });
         let mut pc_display_fb: Option<framebuffer::SharedFb> = None;
         // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
         // first slot reads all-ones).
@@ -847,6 +855,7 @@ impl MicroVm {
                 base: pc_ecam_addr,
                 bus_end: 0xff,
                 ram_top: mem_size,
+                pirq: Some(if config.machine.is_i440fx() { crate::pirq::Scheme::Piix } else { crate::pirq::Scheme::Ich9 }),
             }),
             Some(0x608),
             &pci_irqs[..],
@@ -937,6 +946,7 @@ impl MicroVm {
                     base: pc_ecam_addr,
                     bus_end: 0xff,
                     ram_top: mem_size,
+                    pirq: Some(if config.machine.is_i440fx() { crate::pirq::Scheme::Piix } else { crate::pirq::Scheme::Ich9 }),
                 }),
                 Some(0x608),
                 &pci_irqs[..],
@@ -1003,6 +1013,7 @@ impl MicroVm {
                     base: pc_ecam_addr,
                     bus_end: 0xff,
                     ram_top: mem_size,
+                    pirq: Some(if config.machine.is_i440fx() { crate::pirq::Scheme::Piix } else { crate::pirq::Scheme::Ich9 }),
                 }),
                 Some(0x608),
                 &pci_irqs[..],
@@ -1370,6 +1381,7 @@ impl MicroVm {
                 gpu_irqfd: None,
                 pci_irqfd: None,
                 pci_irqfds: std::collections::HashMap::new(),
+                pci_intx_level: Vec::new(),
                 ioapic2_irqfds: std::collections::HashMap::new(),
                 level_asserted: [false; 48],
                 uart_irq: uart_irq.clone(),
@@ -1457,6 +1469,12 @@ impl MicroVm {
         let mut br = pci::PciBridge::with_irq_policy(pci::IrqPolicy {
             allow_msi: config.irq.allow_msi,
             allow_intx: config.irq.allow_intx(),
+        });
+        // Same PIRQ routing as create_pc (ICH9 q35 / PIIX3 i440fx).
+        br.pirq_scheme = Some(if config.machine.is_i440fx() {
+            crate::pirq::Scheme::Piix
+        } else {
+            crate::pirq::Scheme::Ich9
         });
         let mut pc_display_fb: Option<framebuffer::SharedFb> = None;
         let hb = layout.plan.require("host-bridge")?;
@@ -1734,6 +1752,7 @@ impl MicroVm {
                 base: PC_ECAM_ADDR,
                 bus_end: 0xff,
                 ram_top: mem_size,
+                pirq: Some(if config.machine.is_i440fx() { crate::pirq::Scheme::Piix } else { crate::pirq::Scheme::Ich9 }),
             }),
             Some(0x608),
             &pci_irqs[..],
@@ -1885,6 +1904,7 @@ impl MicroVm {
                 gpu_irqfd: None,
                 pci_irqfd: None,
                 pci_irqfds: std::collections::HashMap::new(),
+                pci_intx_level: Vec::new(),
                 ioapic2_irqfds: std::collections::HashMap::new(),
                 level_asserted: [false; 48],
                 uart_irq: uart_irq.clone(),

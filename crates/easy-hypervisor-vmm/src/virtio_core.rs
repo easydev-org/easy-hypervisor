@@ -761,6 +761,9 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         }
         (self.irq_pending, !self.irq_pending)
     }
+    fn intx_level(&self) -> bool {
+        self.irq.allow_intx && !self.msix_enable && self.irq_pending
+    }
     fn request_mem_size(&mut self, size: u64) {
         self.inner.request_mem_size(size);
     }
