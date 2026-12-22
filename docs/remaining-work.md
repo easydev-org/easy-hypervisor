@@ -180,19 +180,52 @@
 ---
 
 
+> **Round 16（2026-12-22）**：本轮 1–7 项完成情况：
+> - **split 覆盖**（`2516686`）：`scripts/ci-boot-smoke.sh` 增加 `EHYP_SPLIT_IRQCHIP=1` → `irqchip = "split"`，
+>   `kvm-boot.yml` 增加 split step；pod 实测 kernel 与 split 两种 smoke 均 PASS（serial_bytes=236）。
+> - **virtio-mem 动态 plug/unplug**（`f04c332`）：`{"command":"mem","size_mib":N}` / `{"command":"mem"}`；
+>   `VirtioMemCore::request_size` 置 config IRQ，PCI/MMIO transport bump config generation + 中断；
+>   每块一个 KVM slot（33+index）以支持非连续 plug；plug 前预触块页消除首访竞争（q35 曾因匿名页按需
+>   fault 与 KVM 映射竞争在 guest init 挂起，预触后 2s 启动）；单测 5 个 + fuzz + 快照往返。
+>   pod 实测 q35 与 microvm：`MemTotal` 736816→540208→605744 kB（64→128 MiB），daemon `plugged_mib`
+>   256→64→128。
+> - **virtio-snd in-process 核心**（`33dff1c`，后续 `f545de6` 单线程 pacer）：device id 25，4 队列
+>   control/event/TX/RX，config `{0,1,1,0}`，PCM_INFO/SET_PARAMS/PREPARE/RELEASE/START/STOP、TX 写入
+>   dummy/file sink、按 period 实时节奏投递 `PCM_PERIOD_ELAPSED`，`[virtio.snd] enabled/sink="dummy"|"file:<path>"/capture`，
+>   `dev-virtio-snd` feature，PCI+MMIO 双路径，8 单测 + fuzz + 快照。pod 用自编 7.3.9 的 `soundcore/snd/
+>   snd-timer/snd-pcm/virtio_snd.ko` 打进 initrd：q35 与 microvm 均成功加载、`/proc/asound/cards` 出现
+>   `virtio-snd`、`/dev/snd/pcmC0D0p`，libasound 播放 24000 帧（96000 字节）写入 sink、md5 与期望一致。
+> - **crypto/i2c/gpio/spi/can**：评估后不做 in-process 核心（理由见下 P5 表更新），保留 `VhostUserGeneric`。
+> - **seed 64KiB 小请求**（`f545de6`）：worker 增加 qd1 ≤64KiB 连续链的 inline pread/pwrite 快路径；
+>   pod 5 次采样中位与旧版持平（ehyp185 ~10.6 ms/1505 MB/s vs 旧版 10.8 ms/1575 MB/s，波动大；
+>   qemu q35 2334–2565 MB/s），瓶颈仍是 guest qd1 每请求的 VM-exit/vCPU 往返而非 io_uring 提交；
+>   4k qd32 保持 7.0–7.4 ms，blk 64MiB qd1 2377–2492 MB/s。快路径保留（无回归）。
+> - **pmem 预热**：`madvise(MADV_WILLNEED)` 实测无收益（880–885 vs 885 MB/s），已回退。
+> - **packed ring**（`7fc8083`）：`VIRTIO_F_RING_PACKED`（bit 34）通告与协商、packed 描述符 walker/
+>   wrap counter/indirect/used 标记、drain/drain_limited/collect_avail/post_used 路径；rng/9p/vsock/serial/
+>   scsi/fs/pmem/mem/snd/iommu 支持。pod 实测 Linux 自动以 packed 驱动 9p/rng/blk/pmem/serial：
+>   p9 172.6 MB/s、rng 3.2、blk qd1 2750 MB/s、4k qd32 6.3 ms、pmem 866 MB/s，全部无回归。3 packed 单测。
+> - **设备完成 future 化**（`824b0db`）：`defer::EventSignal` 可复用完成 future，`VmContext::host_work_signal()`，
+>   `notify_wake()/kick_bsp()` 同时 signal 该 future，reactor `tokio::select!` await wake eventfd /
+>   io_uring completion / device completion future（net slirp/forwarder/tap、serial、vsock、snd pacer 等
+>   host 生产者统一走 notify_wake）；defer 新增 `event_signal_future_completes_cross_thread_and_is_reusable` 单测，
+>   vmm 380 lib 测试全过；pod 实测 net 394 MB/s、serial 0.3、vsock 1198、p9 174、snd e2e md5 一致、input 24µs。
+>   另实验了 event-driven PCI poll 门控（host_work 标志）但 net 回归（387→342 MB/s），已按实测回退，
+>   保留原 per-exit PCI poll（`VirtioPci::wants_pci_poll` 已限制为 `inner.needs_host_poll()`）。
+>
 ## P5 — 其他 virtio 设备模型缺口（2026-12，评估）
 
 | 设备 | 现状 | 是否需要做 | 备注 |
 |---|---|---|---|
-| **virtio-snd (id 25)** | 无 in-process 核心；`VhostUserGeneric` 已能挂任意 device_id=25 后端（含 config/queue/feature 与单测） | **可选**（有真实需求再做） | 协议：队列 0 control、1 event、2 tx、3 rx；config 4×u32（jacks/streams/chmaps/controls）；需实现 `VIRTIO_SND_R_PCM_INFO/SET_PARAMS/PREPARE/START/STOP`、TX 数据流、周期事件；pod 无 `/dev/snd`/音频后端，bench 内核 `CONFIG_SND_VIRTIO=m` 但 initrd 未带模块，e2e 只能在有音频设备的宿主补；工作量 ~450 行 + 测试 |
-| virtio-crypto (id 20) | 无 in-process 核心；`VhostUserGeneric` 可挂后端 | 可选 | bench 内核 `CONFIG_CRYPTO_DEV_VIRTIO=m`（未带模块）；可用于 vm 内 AF_ALG 硬件加速，意义有限 |
-| virtio-i2c / gpio / spi | 无核心；`VhostUserGeneric` 可挂后端 | 可选 | 需对应宿主硬件（pod 无） |
-| virtio-can / bluetooth | 无核心；`VhostUserGeneric` 可挂后端 | 低优先 | 需宿主 SocketCAN/蓝牙 |
-| virtio-mem | 核心 + PCI/MMIO 已做（`[virtio.mem]`，KVM slot plug/unplug） | **剩余**：daemon 控制 API 动态 plug/unplug（当前仅启动时配置 `size_mib`/`block_size_mib`） | 小 |
+| **virtio-snd (id 25)** | **已实现 in-process 核心**（`33dff1c`）：4 队列、PCM 控制/播放、周期事件、dummy/file sink、PCI+MMIO、`[virtio.snd]`、单测+fuzz；pod q35/microvm e2e 通过（7.3.9 模块打进 initrd，libasound 播放 96000 字节与期望 md5 一致） | 已完成 | — |
+| virtio-crypto (id 20) | 无 in-process 核心；`VhostUserGeneric` 可挂后端 | **不做**（评估后跳过） | 纯软件实现只多一次 virtqueue 拷贝、无加速收益且扩大攻击面；只有透传宿主加密卡才有意义；pod 无对应硬件 |
+| virtio-i2c / gpio / spi | 无核心；`VhostUserGeneric` 可挂后端 | **不做**（评估后跳过） | 面向嵌入式/板级外设直通，pod/云桌面无宿主控制器；需要时用 `VhostUserGeneric` 挂 `vhost-device-*` |
+| virtio-can / bluetooth | 无核心；`VhostUserGeneric` 可挂后端 | **不做**（评估后跳过） | 需宿主 SocketCAN/蓝牙控制器，通用云桌面无此场景 |
+| virtio-mem | **已完成**（`f04c332`）：核心 + PCI/MMIO + daemon `{"command":"mem","size_mib":N}`/查询 + config IRQ + 每块 KVM slot；q35/microvm 实测 MemTotal 随请求变化 | 已完成 | — |
 | virtio-iommu | 核心 + VIOT + MAP/UNMAP 翻译 + IommuView 缓存已做 | 已完成 | — |
 | virtio-fs/vsock/9p/serial/rng/scsi/pmem/balloon/input/gpu/net/blk | 全部已实现并有 benchmark/fuzz | — | — |
 
-结论：现有 28 个 virtio 设备源文件已覆盖 qemu 常用设备里的 blk/net/gpu/input/balloon/rng/serial/vsock/9p/scsi/fs/pmem/mem/iommu；**virtio-snd / crypto / i2c / gpio / spi / can 属于“有需求再加”的设备**，不是当前 OS 回归或性能矩阵的瓶颈；`VhostUserGeneric` 已为它们留了统一前端入口（设备 id/队列/config/feature 均可配，配合外部 vhost-user 后端即可工作）。真正仍有工程缺口的只有 virtio-mem 的动态 plug/unplug daemon API（小项）。
+结论（更新）：virtio-snd 与 virtio-mem 动态 API 均已完成；**crypto/i2c/gpio/spi/can 评估后明确跳过**（无宿主硬件、纯软件无收益、`VhostUserGeneric` 已可挂外部 vhost-user 后端，真有需求再接）。
 
 ## P1 — 之前确认优先级清单中的剩余三项
 
