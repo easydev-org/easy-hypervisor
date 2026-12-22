@@ -922,6 +922,9 @@ impl VirtioDevice for Virtio9pCore {
             _ => false,
         }
     }
+    fn supports_packed(&self) -> bool {
+        true
+    }
     fn kind(&self) -> Option<&'static str> {
         Some("virtio-9p")
     }

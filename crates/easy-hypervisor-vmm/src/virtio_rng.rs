@@ -159,6 +159,9 @@ impl VirtioDevice for VirtioRngCore {
         completed
     }
 
+    fn supports_packed(&self) -> bool {
+        true
+    }
     fn kind(&self) -> Option<&'static str> {
         Some("virtio-rng")
     }

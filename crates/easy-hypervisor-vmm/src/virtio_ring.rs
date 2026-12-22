@@ -34,6 +34,12 @@ const AVAIL_RING_HEADER_SIZE: u64 = 4; // flags(2) + idx(2)
 const AVAIL_ELEMENT_SIZE: u64 = 2;
 const USED_RING_HEADER_SIZE: u64 = 4; // flags(2) + idx(2)
 const USED_ELEMENT_SIZE: u64 = 8; // id(4) + len(4)
+// Packed virtqueue (VIRTIO_F_RING_PACKED, feature bit 34) descriptor bits and layout.
+pub const VRING_PACKED_DESC_F_AVAIL: u16 = 1 << 7;
+pub const VRING_PACKED_DESC_F_USED: u16 = 1 << 15;
+const VRING_PACKED_DESC_SIZE: u64 = 16;
+#[allow(dead_code)]
+const VRING_PACKED_EVENT_F_WRAP_CTR: u16 = 15;
 
 /// One split virtqueue: the driver-programmed ring addresses plus the device cursors
 /// (`next_avail`/`next_used`). The cursors live here, across calls, because rebuilding the queue each
@@ -54,6 +60,16 @@ pub struct Ring {
     /// across calls (we clear, not drop), so after warm-up the virtio hot path does no per-chain
     /// heap allocation.
     batch: Vec<(u16, Vec<Desc>)>,
+    /// VIRTIO_F_RING_PACKED negotiated for this queue (feature bit 34).
+    pub packed: bool,
+    /// Packed ring: next-avail slot in 0..qsize and its wrap counter (starts 1 per spec).
+    avail_idx: u16,
+    avail_wrap: bool,
+    /// Packed ring: next-used slot and wrap counter (starts 1 per spec).
+    used_idx: u16,
+    used_wrap: bool,
+    /// Packed ring: chains consumed asynchronously and not yet completed: (id, head_slot, wrap, slots).
+    packed_meta: Vec<(u16, u16, bool, u16)>,
 }
 
 impl Default for Ring {
@@ -67,6 +83,12 @@ impl Default for Ring {
             next_avail: 0,
             next_used: 0,
             batch: Vec::new(),
+            packed: false,
+            avail_idx: 0,
+            avail_wrap: true,
+            used_idx: 0,
+            used_wrap: true,
+            packed_meta: Vec::new(),
         }
     }
 }
@@ -83,6 +105,12 @@ impl Clone for Ring {
             next_avail: self.next_avail,
             next_used: self.next_used,
             batch: Vec::new(),
+            packed: self.packed,
+            avail_idx: self.avail_idx,
+            avail_wrap: self.avail_wrap,
+            used_idx: self.used_idx,
+            used_wrap: self.used_wrap,
+            packed_meta: Vec::new(),
         }
     }
 }
@@ -120,6 +148,11 @@ impl Ring {
         b.extend_from_slice(&self.used.to_le_bytes());
         b.extend_from_slice(&self.next_avail.to_le_bytes());
         b.extend_from_slice(&self.next_used.to_le_bytes());
+        b.push(self.packed as u8);
+        b.extend_from_slice(&self.avail_idx.to_le_bytes());
+        b.push(self.avail_wrap as u8);
+        b.extend_from_slice(&self.used_idx.to_le_bytes());
+        b.push(self.used_wrap as u8);
         b
     }
 
@@ -140,6 +173,14 @@ impl Ring {
         self.used = g64(21);
         self.next_avail = g16(29);
         self.next_used = g16(31);
+        if b.len() >= 40 {
+            self.packed = b[33] != 0;
+            self.avail_idx = g16(34);
+            self.avail_wrap = b[36] != 0;
+            self.used_idx = g16(37);
+            self.used_wrap = b[39] != 0;
+        }
+        self.packed_meta.clear();
         self.batch.clear();
         true
     }
@@ -176,10 +217,27 @@ impl Ring {
     pub fn set_ready(&mut self, ready: bool) {
         if ready {
             self.ready = true;
+            if self.packed {
+                // Fresh packed ring per reset/ready (§2.7.5: avail wrap starts at 1).
+                self.avail_idx = 0;
+                self.avail_wrap = true;
+                self.used_idx = 0;
+                self.used_wrap = true;
+                self.packed_meta.clear();
+            }
         } else {
             // Full reset: zeroed transport addresses and cursors (matches qemu virtio-mmio).
             *self = Ring::default();
         }
+    }
+
+    /// Negotiate the packed ring layout for this queue (VIRTIO_F_RING_PACKED).
+    pub fn set_packed(&mut self) {
+        self.packed = true;
+        self.avail_idx = 0;
+        self.avail_wrap = true;
+        self.used_idx = 0;
+        self.used_wrap = true;
     }
 
     /// Configure this queue from a virtio-0.9.5 Guest Page Frame Number (legacy transport). The ring
@@ -209,6 +267,9 @@ impl Ring {
 
     /// Number of newly-available chains and a validity check on the published index.
     fn pending<M: GuestMem>(&self, mem: &M) -> Option<u16> {
+        if self.packed {
+            return Some(self.packed_avail_count(mem) as u16);
+        }
         let idx = self.avail_idx(mem)?;
         // The driver must never advertise more than a full ring of un-consumed entries.
         if idx.wrapping_sub(self.next_avail) > self.qsize() {
@@ -272,6 +333,200 @@ impl Ring {
 
     }
 
+    /// Packed ring: true when the descriptor slot at `(slot, wrap)` is available to the device
+    /// (AVAIL bit == wrap, USED bit != wrap; virtio 1.2 §2.7.5).
+    fn packed_slot_available<M: GuestMem>(&self, mem: &M, slot: u16, wrap: bool) -> bool {
+        let off = self.desc + slot as u64 * VRING_PACKED_DESC_SIZE + 14;
+        let Some(flags) = read_u16(mem, off) else { return false };
+        let avail = flags & VRING_PACKED_DESC_F_AVAIL != 0;
+        let used = flags & VRING_PACKED_DESC_F_USED != 0;
+        avail == wrap && used != wrap
+    }
+
+    /// Packed ring: how many consecutive descriptors are currently available.
+    fn packed_avail_count<M: GuestMem>(&self, mem: &M) -> u32 {
+        let qsize = self.qsize() as u16;
+        if !self.ready || self.desc == 0 || qsize == 0 {
+            return 0;
+        }
+        let mut n = 0u32;
+        let mut slot = self.avail_idx;
+        let mut wrap = self.avail_wrap;
+        while n < qsize as u32 && self.packed_slot_available(mem, slot, wrap) {
+            n += 1;
+            slot += 1;
+            if slot == qsize {
+                slot = 0;
+                wrap = !wrap;
+            }
+        }
+        n
+    }
+
+    /// Packed ring: consume the next available chain. Returns `(id, chain, slots_used)`.
+    fn packed_consume_chain<M: GuestMem>(&mut self, mem: &M) -> Option<(u16, Vec<Desc>, u16)> {
+        let qsize = self.qsize() as u16;
+        if !self.ready || self.desc == 0 || qsize == 0 {
+            return None;
+        }
+        let mut slot = self.avail_idx;
+        let mut wrap = self.avail_wrap;
+        if !self.packed_slot_available(mem, slot, wrap) {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut id = 0u16;
+        let mut slots = 0u16;
+        loop {
+            if slots >= qsize {
+                break;
+            }
+            let base = self.desc + slot as u64 * VRING_PACKED_DESC_SIZE;
+            let mut b = [0u8; 16];
+            if mem.read_bytes(base, &mut b).is_err() {
+                break;
+            }
+            let addr = u64::from_le_bytes(b[0..8].try_into().unwrap());
+            let len = u32::from_le_bytes(b[8..12].try_into().unwrap());
+            let desc_id = u16::from_le_bytes(b[12..14].try_into().unwrap());
+            let flags = u16::from_le_bytes(b[14..16].try_into().unwrap());
+            if slots == 0 {
+                id = desc_id;
+            }
+            let clean = flags & !(VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED);
+            if clean & VRING_DESC_F_INDIRECT != 0 {
+                // Indirect table is an ordinary split descriptor table.
+                if len % 16 == 0 && len / 16 > 0 {
+                    let max = (len / 16) as u16;
+                    let mut i = 0u16;
+                    for _ in 0..max {
+                        let Some(sd) = read_desc_at(mem, addr + i as u64 * DESC_SIZE) else { break };
+                        let has_next = sd.flags & VRING_DESC_F_NEXT != 0;
+                        out.push(Desc {
+                            addr: sd.addr,
+                            len: sd.len,
+                            flags: sd.flags & !(VRING_DESC_F_INDIRECT | VRING_DESC_F_NEXT),
+                            next: sd.next,
+                        });
+                        if !has_next {
+                            break;
+                        }
+                        i = sd.next;
+                    }
+                }
+                slots += 1;
+                slot += 1;
+                if slot == qsize {
+                    slot = 0;
+                    wrap = !wrap;
+                }
+                break;
+            }
+            let has_next = clean & VRING_DESC_F_NEXT != 0;
+            out.push(Desc { addr, len, flags: clean, next: 0 });
+            slots += 1;
+            slot += 1;
+            if slot == qsize {
+                slot = 0;
+                wrap = !wrap;
+            }
+            if !has_next {
+                break;
+            }
+        }
+        self.avail_idx = slot;
+        self.avail_wrap = wrap;
+        Some((id, out, slots))
+    }
+
+    /// Packed ring: complete a consumed chain occupying `slots` slots starting at
+    /// `(head_slot, head_wrap)`. Marks each slot used with the used wrap counter, writes `len`
+    /// into the head descriptor and advances the device's used cursor.
+    fn add_used_packed_at<M: GuestMem>(
+        &mut self,
+        mem: &M,
+        head_slot: u16,
+        head_wrap: bool,
+        slots: u16,
+        len: u32,
+    ) -> bool {
+        let qsize = self.qsize() as u16;
+        if qsize == 0 || self.desc == 0 {
+            return false;
+        }
+        let slot = head_slot % qsize;
+        // Only the HEAD descriptor of the chain becomes used (virtio 1.2 §2.7.5): the driver
+        // advances its last_used_idx by the chain length (desc_state[id].num). The other
+        // descriptors retain their available flags; marking them used too makes the driver see
+        // stale "used" entries once its cursor walks into them.
+        let off = self.desc + slot as u64 * VRING_PACKED_DESC_SIZE + 14;
+        let Some(old) = read_u16(mem, off) else { return false };
+        let mut flags = old & !(VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED);
+        // Used descriptor: AVAIL == USED == used wrap (wrap=1 sets both bits, wrap=0 clears both).
+        if head_wrap {
+            flags |= VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED;
+        }
+        // Total written length goes into the head descriptor's len field.
+        let _ = mem.write_bytes(
+            self.desc + slot as u64 * VRING_PACKED_DESC_SIZE + 8,
+            &len.to_le_bytes(),
+        );
+        if mem.write_bytes(off, &flags.to_le_bytes()).is_err() {
+            return false;
+        }
+        let mut next = slot + 1;
+        if next >= qsize {
+            next = 0;
+        }
+        self.used_idx = next;
+        self.used_wrap = if slot + 1 >= qsize { !head_wrap } else { head_wrap };
+        let _ = slots;
+        true
+    }
+
+    /// Packed ring: complete a chain identified by its descriptor `id` (async completion path).
+    fn add_used_packed<M: GuestMem>(&mut self, mem: &M, id: u16, len: u32) -> bool {
+        let pos = self.packed_meta.iter().position(|(mid, _, _, _)| *mid == id);
+        let (slot, wrap, slots) = match pos {
+            Some(p) => {
+                let (_, s, w, n) = self.packed_meta.remove(p);
+                (s, w, n)
+            }
+            None => (self.used_idx, self.used_wrap, 1),
+        };
+        self.add_used_packed_at(mem, slot, wrap, slots, len)
+    }
+
+    /// Packed ring drain: complete up to `limit` available chains.
+    fn drain_packed<M, F>(&mut self, mem: &M, limit: usize, mut serve: F) -> Drained
+    where
+        M: GuestMem,
+        F: FnMut(u16, &[Desc]) -> Option<u32>,
+    {
+        let mut serviced = 0u32;
+        let mut any_used = false;
+        let mut done = 0usize;
+        while done < limit {
+            let qsize = self.qsize() as u16;
+            let (head_slot, head_wrap) = (self.avail_idx, self.avail_wrap);
+            let Some((id, chain, slots)) = self.packed_consume_chain(mem) else { break };
+            done += 1;
+            match serve(id, &chain) {
+                Some(len) => {
+                    let _ = qsize;
+                    if self.add_used_packed_at(mem, head_slot, head_wrap, slots, len) {
+                        serviced += 1;
+                        any_used = true;
+                    } else {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        Drained { serviced, any_used }
+    }
+
     /// Drain every newly-available descriptor chain, calling `serve(head, &chain)` for each and
     /// posting its used-ring entry with the length the closure returns. `serve` returns `Some(len)`
     /// to complete the chain, or `None` to leave it un-consumed and stop (no progress possible now).
@@ -280,6 +535,9 @@ impl Ring {
         M: GuestMem,
         F: FnMut(u16, &[Desc]) -> Option<u32>,
     {
+        if self.packed {
+            return self.drain_packed(mem, usize::MAX, serve);
+        }
         let Some(pending) = self.pending(mem) else {
             return Drained { serviced: 0, any_used: false };
         };
@@ -359,6 +617,9 @@ impl Ring {
         if limit == 0 {
             return Drained { serviced: 0, any_used: false };
         }
+        if self.packed {
+            return self.drain_packed(mem, limit, serve);
+        }
         let Some(pending) = self.pending(mem) else {
             return Drained { serviced: 0, any_used: false };
         };
@@ -395,6 +656,15 @@ impl Ring {
     /// Collect every currently-available chain into `out` (head + descriptors), advancing the
     /// avail cursor — but WITHOUT posting used entries. Used for asynchronous I/O.
     pub fn collect_avail<M: GuestMem>(&mut self, mem: &M, out: &mut Vec<(u16, Vec<Desc>)>) {
+        if self.packed {
+            loop {
+                let (head_slot, head_wrap) = (self.avail_idx, self.avail_wrap);
+                let Some((id, chain, slots)) = self.packed_consume_chain(mem) else { break };
+                self.packed_meta.push((id, head_slot, head_wrap, slots));
+                out.push((id, chain));
+            }
+            return;
+        }
         let Some(pending) = self.pending(mem) else { return };
         for _ in 0..pending {
             let Some(head) = self.avail_head(mem, self.next_avail) else { break };
@@ -449,6 +719,9 @@ impl Ring {
 
     /// Append one element to the used ring and publish the new `used.idx`.
     fn add_used<M: GuestMem>(&mut self, mem: &M, head: u16, len: u32) -> bool {
+        if self.packed {
+            return self.add_used_packed(mem, head, len);
+        }
         let qsize = self.qsize();
         if qsize == 0 || head >= qsize {
             return false;
@@ -597,5 +870,133 @@ mod helper_tests {
         let mut r2 = Ring::new();
         r2.set_num(64);
         assert_eq!(r2.qsize(), 64);
+    }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+    use crate::hv::GuestMem;
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+    fn mem() -> GuestMemoryMmap {
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap()
+    }
+    fn put_desc(m: &GuestMemoryMmap, base: u64, idx: u16, addr: u64, len: u32, id: u16, flags: u16) {
+        let mut b = [0u8; 16];
+        b[0..8].copy_from_slice(&addr.to_le_bytes());
+        b[8..12].copy_from_slice(&len.to_le_bytes());
+        b[12..14].copy_from_slice(&id.to_le_bytes());
+        b[14..16].copy_from_slice(&flags.to_le_bytes());
+        m.write_slice(&b, GuestAddress(base + idx as u64 * 16)).unwrap();
+    }
+    fn get_flags(m: &GuestMemoryMmap, base: u64, idx: u16) -> u16 {
+        let mut b = [0u8; 2];
+        m.read_slice(&mut b, GuestAddress(base + idx as u64 * 16 + 14)).unwrap();
+        u16::from_le_bytes(b)
+    }
+
+    #[test]
+    fn packed_single_chain_roundtrip_and_wrap() {
+        let m = mem();
+        let mut r = Ring::new();
+        r.set_num(4);
+        r.desc = 0x1000;
+        r.set_packed();
+        r.set_ready(true);
+        // Driver makes slot 0 available (wrap=1): flags = AVAIL (0x80).
+        put_desc(&m, 0x1000, 0, 0x2000, 8, 0, VRING_PACKED_DESC_F_AVAIL);
+        assert_eq!(r.packed_avail_count(&m), 1);
+        let mut served = 0;
+        let d = r.drain(&m, |head, chain| {
+            served = head;
+            assert_eq!(chain.len(), 1);
+            assert_eq!(chain[0].addr, 0x2000);
+            Some(4)
+        });
+        assert_eq!(d.serviced, 1);
+        assert_eq!(served, 0);
+        let f = get_flags(&m, 0x1000, 0);
+        assert_eq!(f & (VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED),
+                   VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED);
+        // Driver reuses slot 0 for wrap=1? No: after consuming slot 0 at wrap=1, slot 1..3 are still wrap=1.
+        put_desc(&m, 0x1000, 1, 0x2100, 8, 1, VRING_PACKED_DESC_F_AVAIL);
+        let d2 = r.drain(&m, |head, _| { assert_eq!(head, 1); Some(8) });
+        assert_eq!(d2.serviced, 1);
+        // Fill slots 2 and 3 with a 2-descriptor chain (NEXT).
+        put_desc(&m, 0x1000, 2, 0x2200, 4, 2, VRING_PACKED_DESC_F_AVAIL | VRING_DESC_F_NEXT);
+        put_desc(&m, 0x1000, 3, 0x2300, 4, 2, VRING_PACKED_DESC_F_AVAIL | VRING_DESC_F_WRITE);
+        let d3 = r.drain(&m, |head, chain| {
+            assert_eq!(head, 2);
+            assert_eq!(chain.len(), 2);
+            assert!(chain[1].write_only());
+            Some(4)
+        });
+        assert_eq!(d3.serviced, 1);
+        assert_eq!(r.avail_idx, 0);
+        assert!(!r.avail_wrap, "wrap toggles after slot 3");
+        // Wrap=0: driver flags have USED (0x8000) set and AVAIL cleared.
+        put_desc(&m, 0x1000, 0, 0x2400, 8, 0, VRING_PACKED_DESC_F_USED);
+        assert_eq!(r.packed_avail_count(&m), 1);
+        let d4 = r.drain(&m, |head, _| { assert_eq!(head, 0); Some(1) });
+        assert_eq!(d4.serviced, 1);
+        let f = get_flags(&m, 0x1000, 0);
+        assert_eq!(f & (VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED), 0,
+                   "wrap=0 used descriptor clears both bits");
+    }
+
+    #[test]
+    fn packed_indirect_chain() {
+        let m = mem();
+        // Indirect table at 0x3000 with 2 split descriptors.
+        let mut sd = [0u8; 16];
+        sd[0..8].copy_from_slice(&0x4000u64.to_le_bytes());
+        sd[8..12].copy_from_slice(&4u32.to_le_bytes());
+        sd[12..14].copy_from_slice(&1u16.to_le_bytes());
+        sd[14..16].copy_from_slice(&1u16.to_le_bytes());
+        m.write_slice(&sd, GuestAddress(0x3000)).unwrap();
+        sd = [0u8; 16];
+        sd[0..8].copy_from_slice(&0x4100u64.to_le_bytes());
+        sd[8..12].copy_from_slice(&4u32.to_le_bytes());
+        sd[12..14].copy_from_slice(&2u16.to_le_bytes());
+        m.write_slice(&sd, GuestAddress(0x3010)).unwrap();
+        let mut r = Ring::new();
+        r.set_num(4);
+        r.desc = 0x1000;
+        r.set_packed();
+        r.set_ready(true);
+        put_desc(&m, 0x1000, 0, 0x3000, 32, 0,
+                 VRING_PACKED_DESC_F_AVAIL | VRING_DESC_F_INDIRECT);
+        let d = r.drain(&m, |head, chain| {
+            assert_eq!(head, 0);
+            assert_eq!(chain.len(), 2);
+            assert_eq!(chain[0].addr, 0x4000);
+            assert_eq!(chain[1].addr, 0x4100);
+            assert!(chain[1].write_only());
+            Some(8)
+        });
+        assert_eq!(d.serviced, 1);
+    }
+
+    #[test]
+    fn packed_async_collect_and_post_used() {
+        let m = mem();
+        let mut r = Ring::new();
+        r.set_num(4);
+        r.desc = 0x1000;
+        r.set_packed();
+        r.set_ready(true);
+        put_desc(&m, 0x1000, 0, 0x2000, 8, 7, VRING_PACKED_DESC_F_AVAIL);
+        let mut out = Vec::new();
+        r.collect_avail(&m, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 7);
+        assert!(r.post_used(&m, 7, 123));
+        let mut lenb = [0u8; 4];
+        m.read_slice(&mut lenb, GuestAddress(0x1000 + 8)).unwrap();
+        assert_eq!(u32::from_le_bytes(lenb), 123);
+        let f = get_flags(&m, 0x1000, 0);
+        assert_eq!(f & (VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED),
+                   VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED);
     }
 }

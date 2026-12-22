@@ -521,6 +521,9 @@ impl VirtioDevice for VirtioVsockCore {
             _ => false,
         }
     }
+    fn supports_packed(&self) -> bool {
+        true
+    }
     fn kind(&self) -> Option<&'static str> {
         Some("virtio-vsock")
     }

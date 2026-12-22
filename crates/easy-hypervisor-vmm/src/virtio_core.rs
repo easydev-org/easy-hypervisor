@@ -74,6 +74,11 @@ pub trait VirtioDevice: Send {
     fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
         None
     }
+    /// True when this device can drive VIRTIO_F_RING_PACKED (feature bit 34). The transports then
+    /// offer the bit and switch every queue to the packed layout when the driver negotiates it.
+    fn supports_packed(&self) -> bool {
+        false
+    }
     /// True when this device overrides `poll` with real per-loop work. The generic `VirtioMmio`
     /// wrapper forwards this so the run loop can skip poll/pump_rx completely for synchronous
     /// devices (e.g. virtio-rng) instead of two virtual calls per vCPU exit.
@@ -185,7 +190,11 @@ impl<D: VirtioDevice> DevInfo for D {
         VirtioDevice::device_id(self)
     }
     fn features_word(&self, sel: u32) -> u32 {
-        VirtioDevice::features_word(self, sel)
+        let mut w = VirtioDevice::features_word(self, sel);
+        if sel == 1 && self.supports_packed() {
+            w |= 1 << 2; // VIRTIO_F_RING_PACKED = feature bit 34
+        }
+        w
     }
     fn config_bytes(&self, out: &mut Vec<u8>) {
         VirtioDevice::config_bytes(self, out)
@@ -234,6 +243,20 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
         let nq = self.inner.queues().len().max(1);
         let qsel = self.tp.queue_sel as usize;
         let outcome = virtio_mmio::write(&mut self.tp, self.inner.queues_mut(), nq, off, data);
+        // Packed ring negotiation (VIRTIO_F_RING_PACKED = bit 34 = word 1 bit 2): when the driver
+        // selects it, switch every queue to the packed layout before it programs the rings.
+        if self.inner.supports_packed() && self.tp.driver_features & (1u64 << 34) != 0 {
+            let mut any = false;
+            for q in self.inner.queues_mut().iter_mut() {
+                if !q.packed {
+                    q.set_packed();
+                    any = true;
+                }
+            }
+            if any {
+                tracing::info!("virtio-mmio: VIRTIO_F_RING_PACKED negotiated");
+            }
+        }
         if off == virtio_mmio::QUEUE_READY && !data.is_empty() && data[0] != 0 {
             self.inner.queue_ready(qsel);
         }
@@ -472,6 +495,9 @@ impl<D: VirtioDevice> VirtioPci<D> {
             used: q.used,
         };
         let mut dfw = self.inner.features_word(self.device_feature_select);
+        if self.device_feature_select == 1 && self.inner.supports_packed() {
+            dfw |= 1 << 2; // VIRTIO_F_RING_PACKED (bit 34)
+        }
         if self.iommu.is_some() && self.device_feature_select == 1 {
             // VIRTIO_F_ACCESS_PLATFORM (bit 33 = word 1 bit 1): Linux requires it when an IOMMU
             // is attached so the driver uses the DMA API (and maps through our translation table).
@@ -495,6 +521,14 @@ impl<D: VirtioDevice> VirtioPci<D> {
                     self.driver_features = (self.driver_features & !0xffff_ffff) | word as u64;
                 } else {
                     self.driver_features = (self.driver_features & 0xffff_ffff) | ((word as u64) << 32);
+                }
+                if self.inner.supports_packed() && self.driver_features & (1u64 << 34) != 0 {
+                    for q in self.inner.queues_mut().iter_mut() {
+                        if !q.packed {
+                            q.set_packed();
+                        }
+                    }
+                    tracing::info!("virtio-pci: VIRTIO_F_RING_PACKED negotiated");
                 }
             }
             CommonWrite::SetDeviceStatus(v) => {
@@ -876,7 +910,10 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         self.inner.kind()
     }
     fn wants_pci_poll(&self) -> bool {
-        true
+        // Only virtual devices with real per-loop host work (serial/fs/snd/mem) need the run loop
+        // to build a DMA view and call poll_net_dma for them on every exit. Pure synchronous
+        // devices (rng, 9p, vsock, scsi, iommu, pmem) skip the per-exit virtual dispatch.
+        self.inner.needs_host_poll()
     }
     fn poll_net_dma(&mut self, mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
         if self.inner.take_config_irq() {

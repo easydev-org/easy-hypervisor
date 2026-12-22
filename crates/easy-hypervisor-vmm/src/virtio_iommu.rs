@@ -1157,6 +1157,9 @@ impl VirtioDevice for VirtioIommuCore {
             _ => false,
         }
     }
+    fn supports_packed(&self) -> bool {
+        true
+    }
     fn kind(&self) -> Option<&'static str> {
         Some("virtio-iommu")
     }

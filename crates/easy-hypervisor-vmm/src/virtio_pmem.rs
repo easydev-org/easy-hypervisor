@@ -100,6 +100,9 @@ impl VirtioDevice for VirtioPmemCore {
         self.queues[0] = ring;
         any
     }
+    fn supports_packed(&self) -> bool {
+        true
+    }
     fn kind(&self) -> Option<&'static str> {
         Some("virtio-pmem")
     }

@@ -960,6 +960,9 @@ impl VirtioDevice for VirtioFsCore {
             a || b
         }
     }
+    fn supports_packed(&self) -> bool {
+        true
+    }
     fn kind(&self) -> Option<&'static str> {
         Some("virtio-fs")
     }

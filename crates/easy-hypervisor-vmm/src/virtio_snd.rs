@@ -609,6 +609,9 @@ impl VirtioDevice for VirtioSndCore {
         did || ev || ci
     }
 
+    fn supports_packed(&self) -> bool {
+        true
+    }
     fn kind(&self) -> Option<&'static str> {
         Some("virtio-snd")
     }

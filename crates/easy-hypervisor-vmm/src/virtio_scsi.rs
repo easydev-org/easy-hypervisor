@@ -500,6 +500,9 @@ impl VirtioDevice for VirtioScsiCore {
             false
         }
     }
+    fn supports_packed(&self) -> bool {
+        true
+    }
     fn kind(&self) -> Option<&'static str> {
         Some("virtio-scsi")
     }
@@ -607,7 +610,9 @@ mod tests {
         // select word 1
         p.mmio_write(0, 0x00, &1u32.to_le_bytes(), &vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap());
         p.mmio_read(0, 0x04, &mut b);
-        assert_eq!(u32::from_le_bytes(b), 1, "word 1 = VERSION_1");
+        let w1 = u32::from_le_bytes(b);
+        assert_eq!(w1 & 1, 1, "word 1 = VERSION_1");
+        assert_eq!(w1 & (1 << 2), 1 << 2, "VIRTIO_F_RING_PACKED offered");
     }
 
     #[test]
