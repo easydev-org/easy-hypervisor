@@ -466,10 +466,6 @@ impl PciDeviceInfo for VirtioPciBlk {
         // (arming a used_seq counter); the run loop's drive_irq_lines calls us each pass to turn
         // an unacknowledged completion into an MSI-X message. With a worker installed, the notify
         // vmexit is bypassed by the KVM ioeventfd, so this is the only place the MSI is raised.
-        if self.direct_irq_on {
-            // The worker writes the direct-irqfd eventfd itself; KVM delivers the MSI-X.
-            return false;
-        }
         let Some(w) = self.worker.as_ref() else { return false; };
         let seq = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
         let pending = seq != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst);
@@ -510,8 +506,12 @@ impl PciDeviceInfo for VirtioPciBlk {
         vec![(self.modern_bar_index(), pc::NOTIFY_OFF, 0u32, fd)]
     }
     fn supports_direct_irq(&self) -> bool {
-        // The io_uring worker can signal an MSI-X directly through a KVM IRQFD (zero run-loop wake).
-        self.worker.is_some()
+        // The worker's completion is raised by the run loop's `poll_pci_dma` (software MSI-X) via the
+        // worker's notify_wake. A direct-irqfd variant (worker writes its own MSI-X eventfd) was tried
+        // and measured no faster (8428/7599/8619 us vs 8697/8045/8056 us for 4 MiB), while two of four
+        // smoke runs with it (FreeBSD/OpenBSD, q35+OVMF) hung right after `vtblk0 on virtio_pci0` /
+        // produced no guest output at all. Keep the run-loop path: simpler and robust.
+        false
     }
     fn direct_irq_generation(&self) -> u64 {
         self.irq_gen
