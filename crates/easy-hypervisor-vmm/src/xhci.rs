@@ -154,7 +154,7 @@ const USB_DT_HID: u8 = 0x21;
 const USB_DT_REPORT: u8 = 0x22;
 
 /// One USB HID device behind a root port.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum HidKind {
     Keyboard,
     Tablet,
@@ -3254,6 +3254,190 @@ impl PciDeviceInfo for Xhci {
     fn reset(&mut self) {
         Xhci::reset(self);
     }
+    /// Snapshot the xHCI operational/runtime/port registers, slots and event ring cursors. The TRB
+    /// rings live in guest RAM and are covered by the RAM snapshot. The diagnostic counters are
+    /// deliberately not saved.
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u32(self.usbcmd);
+        w.u32(self.usbsts);
+        w.u8(self.config);
+        w.u64(self.crcr);
+        w.u64(self.dcbaap);
+        for p in self.portsc.iter() { w.u32(*p); }
+        w.u8(self.port_count);
+        for b in self.pending_port_events { w.bool(b); }
+        w.u64(self.last_hid_log_deq);
+        for v in self.hid_idle { w.u8(v); }
+        for v in self.hid_idle_next_us { w.u64(v); }
+        for b in self.hid_idle_pending { w.bool(b); }
+        for v in self.erstba { w.u64(v); }
+        for v in self.erdp { w.u64(v); }
+        for v in self.int_ersz { w.u32(v); }
+        for b in self.evt_cycle { w.bool(b); }
+        for v in self.evt_prod { w.u64(v); }
+        for v in self.evt_seg_base { w.u64(v); }
+        for v in self.evt_seg_size { w.u32(v); }
+        w.u32(self.int_enable_ir);
+        w.u64(self.intr_next_kick_us);
+        w.u64(self.intr_interval_us);
+        w.bool(self.intx_armed);
+        w.u8(self.last_enabled_slot);
+        w.bool(self.kbd_assigned);
+        w.u8(self.last_cmd_slot);
+        w.u32(self.event_ring.len() as u32);
+        for trb in &self.event_ring {
+            for d in trb { w.u32(*d); }
+        }
+        w.u64(self.event_idx as u64);
+        w.u64(self.msi_addr);
+        w.u32(self.msi_data);
+        w.bool(self.msi_enabled);
+        w.u16(self.pmcsr);
+        w.bool(self.pending_msi);
+        w.u8(self.kb_mod);
+        for b in self.kb_keys { w.u8(b); }
+        w.u16(self.ptr_x);
+        w.u16(self.ptr_y);
+        w.u8(self.ptr_buttons);
+        w.u64(self.bar_size);
+        w.u32(self.slots.len() as u32);
+        for s in &self.slots {
+            w.bool(s.enabled);
+            w.bool(s.addressed);
+            w.u8(match s.kind { HidKind::Keyboard => 0, HidKind::Tablet => 1 });
+            w.u64(s.ep0_dequeue);
+            w.bool(s.ep0_dcs);
+            w.u64(s.ep0_ring_base);
+            w.u64(s.ep0_pending_setup);
+            w.bool(s.ep0_stopped);
+            match (&s.ep_in, s.ep_in.as_ref()) {
+                (Some(e), _) => {
+                    w.u8(1);
+                    w.u8(e.ep_id);
+                    w.u64(e.tr_dequeue);
+                    w.bool(e.dcs);
+                    w.u8(e.ep_type);
+                    w.bool(e.stopped);
+                }
+                _ => w.u8(0),
+            }
+        }
+        // Keep the layout simple for the fixed-size arrays: re-read with same loop counts.
+        Some(w.finished())
+    }
+
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let (Some(usbcmd), Some(usbsts), Some(config), Some(crcr), Some(dcbaap)) =
+            (r.u32(), r.u32(), r.u8(), r.u64(), r.u64())
+        else { return false; };
+        let mut portsc = [0u32; MAX_PORTS_SLOTS as usize];
+        for p in portsc.iter_mut() { let Some(v) = r.u32() else { return false; }; *p = v; }
+        let Some(port_count) = r.u8() else { return false; };
+        let mut pending_port_events = [false; 8];
+        for p in pending_port_events.iter_mut() { let Some(v) = r.bool() else { return false; }; *p = v; }
+        let Some(last_hid_log_deq) = r.u64() else { return false; };
+        let mut hid_idle = [0u8; 2];
+        for v in hid_idle.iter_mut() { let Some(x) = r.u8() else { return false; }; *v = x; }
+        let mut hid_idle_next_us = [0u64; 2];
+        for v in hid_idle_next_us.iter_mut() { let Some(x) = r.u64() else { return false; }; *v = x; }
+        let mut hid_idle_pending = [false; 2];
+        for v in hid_idle_pending.iter_mut() { let Some(x) = r.bool() else { return false; }; *v = x; }
+        let mut erstba = [0u64; MAX_INTRS as usize];
+        for v in erstba.iter_mut() { let Some(x) = r.u64() else { return false; }; *v = x; }
+        let mut erdp = [0u64; MAX_INTRS as usize];
+        for v in erdp.iter_mut() { let Some(x) = r.u64() else { return false; }; *v = x; }
+        let mut int_ersz = [0u32; MAX_INTRS as usize];
+        for v in int_ersz.iter_mut() { let Some(x) = r.u32() else { return false; }; *v = x; }
+        let mut evt_cycle = [true; MAX_INTRS as usize];
+        for v in evt_cycle.iter_mut() { let Some(x) = r.bool() else { return false; }; *v = x; }
+        let mut evt_prod = [0u64; MAX_INTRS as usize];
+        for v in evt_prod.iter_mut() { let Some(x) = r.u64() else { return false; }; *v = x; }
+        let mut evt_seg_base = [0u64; MAX_INTRS as usize];
+        for v in evt_seg_base.iter_mut() { let Some(x) = r.u64() else { return false; }; *v = x; }
+        let mut evt_seg_size = [0u32; MAX_INTRS as usize];
+        for v in evt_seg_size.iter_mut() { let Some(x) = r.u32() else { return false; }; *v = x; }
+        let (Some(int_enable_ir), Some(intr_next_kick_us), Some(intr_interval_us), Some(intx_armed)) =
+            (r.u32(), r.u64(), r.u64(), r.bool())
+        else { return false; };
+        let (Some(last_enabled_slot), Some(kbd_assigned), Some(last_cmd_slot)) = (r.u8(), r.bool(), r.u8()) else { return false; };
+        let Some(erlen) = r.u32() else { return false; };
+        let mut event_ring = Vec::with_capacity(erlen as usize);
+        for _ in 0..erlen {
+            let (Some(a), Some(b2), Some(c), Some(d)) = (r.u32(), r.u32(), r.u32(), r.u32()) else { return false; };
+            event_ring.push([a, b2, c, d]);
+        }
+        let (Some(event_idx), Some(msi_addr), Some(msi_data), Some(msi_enabled)) =
+            (r.u64(), r.u64(), r.u32(), r.bool())
+        else { return false; };
+        let (Some(pmcsr), Some(pending_msi), Some(kb_mod)) = (r.u16(), r.bool(), r.u8()) else { return false; };
+        let mut kb_keys = [0u8; 6];
+        for v in kb_keys.iter_mut() { let Some(x) = r.u8() else { return false; }; *v = x; }
+        let (Some(ptr_x), Some(ptr_y), Some(ptr_buttons), Some(bar_size)) = (r.u16(), r.u16(), r.u8(), r.u64()) else { return false; };
+        let Some(nslots) = r.u32() else { return false; };
+        if nslots as usize != self.slots.len() { return false; }
+        let mut slots = Vec::with_capacity(nslots as usize);
+        for _ in 0..nslots {
+            let (Some(enabled), Some(addressed), Some(kind)) = (r.bool(), r.bool(), r.u8()) else { return false; };
+            let (Some(ep0_dequeue), Some(ep0_dcs), Some(ep0_ring_base), Some(ep0_pending_setup), Some(ep0_stopped)) =
+                (r.u64(), r.bool(), r.u64(), r.u64(), r.bool())
+            else { return false; };
+            let Some(has_ep) = r.u8() else { return false; };
+            let ep_in = if has_ep != 0 {
+                let (Some(ep_id), Some(tr_dequeue), Some(dcs), Some(ep_type), Some(stopped)) =
+                    (r.u8(), r.u64(), r.bool(), r.u8(), r.bool())
+                else { return false; };
+                Some(Endpoint { ep_id, tr_dequeue, dcs, ep_type, stopped })
+            } else { None };
+            slots.push(Slot {
+                enabled, addressed,
+                kind: if kind == 1 { HidKind::Tablet } else { HidKind::Keyboard },
+                ep0_dequeue, ep0_dcs, ep0_ring_base, ep0_pending_setup, ep0_stopped, ep_in,
+            });
+        }
+        self.usbcmd = usbcmd;
+        self.usbsts = usbsts;
+        self.config = config;
+        self.crcr = crcr;
+        self.dcbaap = dcbaap;
+        self.portsc = portsc;
+        self.port_count = port_count;
+        self.pending_port_events = pending_port_events;
+        self.last_hid_log_deq = last_hid_log_deq;
+        self.hid_idle = hid_idle;
+        self.hid_idle_next_us = hid_idle_next_us;
+        self.hid_idle_pending = hid_idle_pending;
+        self.erstba = erstba;
+        self.erdp = erdp;
+        self.int_ersz = int_ersz;
+        self.evt_cycle = evt_cycle;
+        self.evt_prod = evt_prod;
+        self.evt_seg_base = evt_seg_base;
+        self.evt_seg_size = evt_seg_size;
+        self.int_enable_ir = int_enable_ir;
+        self.intr_next_kick_us = intr_next_kick_us;
+        self.intr_interval_us = intr_interval_us;
+        self.intx_armed = intx_armed;
+        self.last_enabled_slot = last_enabled_slot;
+        self.kbd_assigned = kbd_assigned;
+        self.last_cmd_slot = last_cmd_slot;
+        self.event_ring = event_ring;
+        self.event_idx = event_idx as usize;
+        self.msi_addr = msi_addr;
+        self.msi_data = msi_data;
+        self.msi_enabled = msi_enabled;
+        self.pmcsr = pmcsr;
+        self.pending_msi = pending_msi;
+        self.kb_mod = kb_mod;
+        self.kb_keys = kb_keys;
+        self.ptr_x = ptr_x;
+        self.ptr_y = ptr_y;
+        self.ptr_buttons = ptr_buttons;
+        self.bar_size = bar_size;
+        self.slots = slots;
+        true
+    }
     fn wants_pci_poll(&self) -> bool {
         true
     }
@@ -3402,6 +3586,95 @@ impl<M: GuestMem> PciDevice<M> for Xhci {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_restore_roundtrips_runtime_and_slots() {
+        let mut x = Xhci::new();
+        x.usbcmd = 0x5;
+        x.usbsts = STS_EINT;
+        x.config = 3;
+        x.crcr = 0x1000 | 1;
+        x.dcbaap = 0x2000;
+        x.portsc[0] = 0x0002_0ee1;
+        x.pending_port_events[1] = true;
+        x.hid_idle = [6, 0];
+        x.hid_idle_next_us = [111, 222];
+        x.hid_idle_pending[0] = true;
+        x.erstba[0] = 0x3000;
+        x.erdp[0] = 0x4000;
+        x.int_ersz[0] = 16;
+        x.evt_cycle[0] = false;
+        x.evt_prod[0] = 0x5000;
+        x.evt_seg_base[0] = 0x6000;
+        x.evt_seg_size[0] = 64;
+        x.int_enable_ir = 1;
+        x.intr_next_kick_us = 500;
+        x.intr_interval_us = 125;
+        x.intx_armed = true;
+        x.last_enabled_slot = 2;
+        x.kbd_assigned = true;
+        x.last_cmd_slot = 4;
+        x.event_ring.push([1, 2, 3, 4]);
+        x.event_idx = 3;
+        x.msi_addr = 0xfee0_3000;
+        x.msi_data = 0x44;
+        x.msi_enabled = true;
+        x.pmcsr = 3;
+        x.pending_msi = true;
+        x.kb_mod = 2;
+        x.kb_keys = [4, 0, 0, 0, 0, 0];
+        x.ptr_x = 100;
+        x.ptr_y = 200;
+        x.ptr_buttons = 1;
+        x.slots[1].enabled = true;
+        x.slots[1].addressed = true;
+        x.slots[1].kind = HidKind::Tablet;
+        x.slots[1].ep0_dequeue = 0x7000;
+        x.slots[1].ep0_ring_base = 0x7100;
+        x.slots[1].ep_in = Some(Endpoint { ep_id: 1, tr_dequeue: 0x8000, dcs: false, ep_type: 3, stopped: true });
+        let b = x.snapshot_state().expect("snapshot");
+        let mut x2 = Xhci::new();
+        assert!(x2.restore_state(&b));
+        assert_eq!(x2.usbcmd, x.usbcmd);
+        assert_eq!(x2.usbsts, x.usbsts);
+        assert_eq!(x2.config, x.config);
+        assert_eq!(x2.crcr, x.crcr);
+        assert_eq!(x2.dcbaap, x.dcbaap);
+        assert_eq!(x2.portsc[0], x.portsc[0]);
+        assert!(x2.pending_port_events[1]);
+        assert_eq!(x2.hid_idle, x.hid_idle);
+        assert_eq!(x2.hid_idle_next_us, x.hid_idle_next_us);
+        assert!(x2.hid_idle_pending[0]);
+        assert_eq!(x2.erstba[0], 0x3000);
+        assert_eq!(x2.erdp[0], 0x4000);
+        assert_eq!(x2.int_ersz[0], 16);
+        assert!(!x2.evt_cycle[0]);
+        assert_eq!(x2.evt_prod[0], 0x5000);
+        assert_eq!(x2.evt_seg_base[0], 0x6000);
+        assert_eq!(x2.evt_seg_size[0], 64);
+        assert_eq!(x2.int_enable_ir, 1);
+        assert_eq!(x2.intr_next_kick_us, 500);
+        assert_eq!(x2.intr_interval_us, 125);
+        assert!(x2.intx_armed);
+        assert_eq!(x2.last_enabled_slot, 2);
+        assert!(x2.kbd_assigned);
+        assert_eq!(x2.last_cmd_slot, 4);
+        assert_eq!(x2.event_ring, vec![[1, 2, 3, 4]]);
+        assert_eq!(x2.event_idx, 3);
+        assert_eq!(x2.msi_addr, 0xfee0_3000);
+        assert_eq!(x2.msi_data, 0x44);
+        assert!(x2.msi_enabled);
+        assert_eq!(x2.pmcsr, 3);
+        assert!(x2.pending_msi);
+        assert_eq!(x2.ptr_x, 100);
+        assert_eq!(x2.slots[1].kind, HidKind::Tablet);
+        assert_eq!(x2.slots[1].ep0_dequeue, 0x7000);
+        let ep = x2.slots[1].ep_in.as_ref().expect("ep_in");
+        assert_eq!(ep.tr_dequeue, 0x8000);
+        assert!(!ep.dcs);
+        assert!(ep.stopped);
+        assert!(!x2.restore_state(&b[..8]), "truncated snapshot rejected");
+    }
 
     #[test]
     fn caps_report_xhci_identity() {

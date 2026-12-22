@@ -1042,6 +1042,84 @@ impl PciDeviceInfo for Ahci {
         self.pending_msi.take()
     }
 
+    /// Snapshot the AHCI register file (global + per-port registers) and the pending MSI. The data
+    /// path is synchronous and has no in-flight state between commands; the backing disk bytes are
+    /// part of the VM's disk image, not device state. Only registers and the MSI latch are saved.
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u32(self.ghc);
+        w.u32(self.gsi);
+        w.bool(self.msi_enabled);
+        w.u64(self.msi_addr);
+        w.u32(self.msi_data);
+        match self.pending_msi {
+            Some((a, d)) => { w.u8(1); w.u64(a); w.u32(d); }
+            None => w.u8(0),
+        }
+        w.u32(self.ports.len() as u32);
+        for p in &self.ports {
+            w.bool(p.atapi);
+            w.u64(p.clb);
+            w.u64(p.fb);
+            w.u32(p.cmd);
+            w.u32(p.ie);
+            w.u32(p.is);
+            w.u32(p.pending_ci);
+            w.bool(p.irq_asserted);
+        }
+        Some(w.finished())
+    }
+
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let (Some(ghc), Some(gsi), Some(msi_enabled)) = (r.u32(), r.u32(), r.bool()) else { return false; };
+        let (Some(msi_addr), Some(msi_data), Some(has)) = (r.u64(), r.u32(), r.u8()) else { return false; };
+        let pending_msi = if has != 0 {
+            let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
+            Some((a, d))
+        } else {
+            None
+        };
+        let Some(np) = r.u32() else { return false; };
+        if np as usize != self.ports.len() { return false; }
+        let mut ports = Vec::with_capacity(np as usize);
+        for p in &self.ports {
+            let (Some(atapi), Some(clb), Some(fb), Some(cmd), Some(ie), Some(is), Some(pending_ci), Some(irq_asserted)) =
+                (r.bool(), r.u64(), r.u64(), r.u32(), r.u32(), r.u32(), r.u32(), r.bool())
+            else { return false; };
+            let mut np = Port {
+                disk: None, // restored below by index without moving the Box<dyn Disk>
+                atapi,
+                clb,
+                fb,
+                cmd,
+                ie,
+                is,
+                pending_ci,
+                irq_asserted,
+            };
+            let _ = &mut np;
+            ports.push(np);
+        }
+        self.ghc = ghc;
+        self.gsi = gsi;
+        self.msi_enabled = msi_enabled;
+        self.msi_addr = msi_addr;
+        self.msi_data = msi_data;
+        self.pending_msi = pending_msi;
+        for (dst, src) in self.ports.iter_mut().zip(ports.into_iter()) {
+            dst.atapi = src.atapi;
+            dst.clb = src.clb;
+            dst.fb = src.fb;
+            dst.cmd = src.cmd;
+            dst.ie = src.ie;
+            dst.is = src.is;
+            dst.pending_ci = src.pending_ci;
+            dst.irq_asserted = src.irq_asserted;
+        }
+        true
+    }
+
     fn gsi(&self) -> Option<u32> {
         if self.irq.allow_intx { Some(self.gsi) } else { None }
     }
@@ -1420,6 +1498,39 @@ mod tests {
         assert_eq!(u32::from_le_bytes(b), 0x0001_0000, "VS 1.0 (qemu ich9-ahci)");
         d.mmio_read(0, PI, &mut b);
         assert_eq!(u32::from_le_bytes(b), 1, "PI bit0 for one port");
+    }
+
+    #[test]
+    fn snapshot_restore_roundtrips_port_registers() {
+        let mut d = Ahci::new_empty(0);
+        d.ghc = 0x8000_0003;
+        d.msi_enabled = true;
+        d.msi_addr = 0xfee0_1000;
+        d.msi_data = 0x24;
+        d.pending_msi = Some((0xfee0_1000, 0x24));
+        d.ports[0].clb = 0x1234_5000;
+        d.ports[0].fb = 0x6789_a000;
+        d.ports[0].cmd = 0x15;
+        d.ports[0].ie = 0x42;
+        d.ports[0].is = 0x41;
+        d.ports[0].pending_ci = 0x7;
+        d.ports[0].irq_asserted = true;
+        let b = d.snapshot_state().expect("snapshot");
+        let mut d2 = Ahci::new_empty(0);
+        assert!(d2.restore_state(&b));
+        assert_eq!(d2.ghc, d.ghc);
+        assert_eq!(d2.msi_enabled, d.msi_enabled);
+        assert_eq!(d2.msi_addr, d.msi_addr);
+        assert_eq!(d2.msi_data, d.msi_data);
+        assert_eq!(d2.pending_msi, d.pending_msi);
+        assert_eq!(d2.ports[0].clb, d.ports[0].clb);
+        assert_eq!(d2.ports[0].fb, d.ports[0].fb);
+        assert_eq!(d2.ports[0].cmd, d.ports[0].cmd);
+        assert_eq!(d2.ports[0].ie, d.ports[0].ie);
+        assert_eq!(d2.ports[0].is, d.ports[0].is);
+        assert_eq!(d2.ports[0].pending_ci, d.ports[0].pending_ci);
+        assert_eq!(d2.ports[0].irq_asserted, d.ports[0].irq_asserted);
+        assert!(!d2.restore_state(&b[..4]), "truncated snapshot rejected");
     }
 
     #[test]

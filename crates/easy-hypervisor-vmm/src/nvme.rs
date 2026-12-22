@@ -272,6 +272,98 @@ impl PciDeviceInfo for Nvme {
         self.pending_msi.take()
     }
 
+    /// Snapshot the NVMe controller + admin/IO queue cursor state. The data path is synchronous
+    /// (commands complete before the MMIO write returns), so only the queue geometry/cursors and
+    /// interrupt state need saving; queue entries themselves live in guest RAM.
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u32(self.cc);
+        w.u32(self.csts);
+        w.u32(self.aqa);
+        w.u64(self.asq);
+        w.u64(self.acq);
+        w.u32(self.int_mask);
+        w.bool(self.irq_pending);
+        w.u32(self.gsi);
+        w.bool(self.intx_asserted);
+        w.bool(self.initiated);
+        w.bool(self.msi_enabled);
+        w.u64(self.msi_addr);
+        w.u32(self.msi_data);
+        match self.pending_msi {
+            Some((a, d)) => { w.u8(1); w.u64(a); w.u32(d); }
+            None => w.u8(0),
+        }
+        match self.pending_aer {
+            Some((c, i)) => { w.u8(1); w.u16(c); w.u16(i); }
+            None => w.u8(0),
+        }
+        w.u32(self.sqs.len() as u32);
+        for q in &self.sqs { w.u64(q.base); w.u16(q.size); w.u16(q.head); w.u16(q.tail); w.u16(q.cqid); }
+        w.u32(self.cqs.len() as u32);
+        for q in &self.cqs {
+            w.u64(q.base); w.u16(q.size); w.u16(q.head); w.u16(q.tail); w.u16(q.phase); w.u16(q.vector);
+        }
+        Some(w.finished())
+    }
+
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let (Some(cc), Some(csts), Some(aqa), Some(asq), Some(acq), Some(int_mask)) =
+            (r.u32(), r.u32(), r.u32(), r.u64(), r.u64(), r.u32())
+        else { return false; };
+        let (Some(irq_pending), Some(gsi), Some(intx_asserted), Some(initiated)) =
+            (r.bool(), r.u32(), r.bool(), r.bool())
+        else { return false; };
+        let (Some(msi_enabled), Some(msi_addr), Some(msi_data)) = (r.bool(), r.u64(), r.u32()) else { return false; };
+        let Some(has_m) = r.u8() else { return false; };
+        let pending_msi = if has_m != 0 {
+            let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
+            Some((a, d))
+        } else { None };
+        let Some(has_aer) = r.u8() else { return false; };
+        let pending_aer = if has_aer != 0 {
+            let (Some(c), Some(i)) = (r.u16(), r.u16()) else { return false; };
+            Some((c, i))
+        } else { None };
+        let Some(nsq) = r.u32() else { return false; };
+        if nsq as usize != self.sqs.len() { return false; }
+        let mut sqs = Vec::with_capacity(nsq as usize);
+        for _ in 0..nsq {
+            let (Some(base), Some(size), Some(head), Some(tail), Some(cqid)) =
+                (r.u64(), r.u16(), r.u16(), r.u16(), r.u16())
+            else { return false; };
+            sqs.push(Sq { base, size, head, tail, cqid });
+        }
+        let Some(ncq) = r.u32() else { return false; };
+        if ncq as usize != self.cqs.len() { return false; }
+        let mut cqs = Vec::with_capacity(ncq as usize);
+        for _ in 0..ncq {
+            let (Some(base), Some(size), Some(head), Some(tail), Some(phase), Some(vector)) =
+                (r.u64(), r.u16(), r.u16(), r.u16(), r.u16(), r.u16())
+            else { return false; };
+            cqs.push(Cq { base, size, head, tail, phase, vector });
+        }
+        self.cc = cc;
+        self.csts = csts;
+        self.aqa = aqa;
+        self.asq = asq;
+        self.acq = acq;
+        self.int_mask = int_mask;
+        self.irq_pending = irq_pending;
+        self.gsi = gsi;
+        self.intx_asserted = intx_asserted;
+        self.initiated = initiated;
+        self.msi_enabled = msi_enabled;
+        self.msi_addr = msi_addr;
+        self.msi_data = msi_data;
+        self.pending_msi = pending_msi;
+        self.pending_aer = pending_aer;
+        self.sqs = sqs;
+        self.cqs = cqs;
+        true
+    }
+
     /// Legacy INTx line so a guest that uses the PCI interrupt (not MSI) — e.g. macOS's
     /// IONVMeController on some paths — still gets command-completion interrupts. Level line:
     /// asserted while `intx_asserted`, deasserted after the guest reads the interrupt status (INTMC).
@@ -742,6 +834,50 @@ mod tests {
     }
     fn wr(d: &mut Nvme, off: u64, v: u64, m: &vm_memory::GuestMemoryMmap, len: usize) {
         d.mmio_write(0, off, &v.to_le_bytes()[..len], m);
+    }
+
+    #[test]
+    fn snapshot_restore_roundtrips_queue_state() {
+        let mut d = dev();
+        d.cc = 0x0046_0001;
+        d.csts = 0x1;
+        d.aqa = 0x001f_001f;
+        d.asq = 0x1000;
+        d.acq = 0x2000;
+        d.int_mask = 3;
+        d.irq_pending = true;
+        d.intx_asserted = true;
+        d.initiated = true;
+        d.msi_enabled = true;
+        d.msi_addr = 0xfee0_2000;
+        d.msi_data = 0x33;
+        d.pending_msi = Some((0xfee0_2000, 0x33));
+        d.pending_aer = Some((4, 9));
+        d.sqs[0] = Sq { base: 0x3000, size: 32, head: 5, tail: 9, cqid: 1 };
+        d.cqs[1] = Cq { base: 0x4000, size: 64, head: 3, tail: 7, phase: 0, vector: 2 };
+        let b = d.snapshot_state().expect("snapshot");
+        let mut d2 = dev();
+        assert!(d2.restore_state(&b));
+        assert_eq!(d2.cc, d.cc);
+        assert_eq!(d2.csts, d.csts);
+        assert_eq!(d2.aqa, d.aqa);
+        assert_eq!(d2.asq, d.asq);
+        assert_eq!(d2.acq, d.acq);
+        assert_eq!(d2.int_mask, d.int_mask);
+        assert_eq!(d2.irq_pending, d.irq_pending);
+        assert_eq!(d2.intx_asserted, d.intx_asserted);
+        assert_eq!(d2.initiated, d.initiated);
+        assert_eq!(d2.msi_enabled, d.msi_enabled);
+        assert_eq!(d2.msi_addr, d.msi_addr);
+        assert_eq!(d2.msi_data, d.msi_data);
+        assert_eq!(d2.pending_msi, d.pending_msi);
+        assert_eq!(d2.pending_aer, d.pending_aer);
+        assert_eq!(d2.sqs[0].base, 0x3000);
+        assert_eq!(d2.sqs[0].tail, 9);
+        assert_eq!(d2.cqs[1].base, 0x4000);
+        assert_eq!(d2.cqs[1].vector, 2);
+        assert_eq!(d2.cqs[1].phase, 0);
+        assert!(!d2.restore_state(&b[..6]), "truncated snapshot rejected");
     }
 
     #[test]
