@@ -1015,15 +1015,30 @@ impl WhpxVcpu {
     fn handle_cpuid(&mut self, ctx: &WHV_X64_CPUID_ACCESS_CONTEXT) -> Result<(), HvError> {
         let leaf = ctx.Rax as u32;
         let sub = ctx.Rcx as u32;
+        // Hypervisor-paravirt leaves are backend-specific: the closed CPU model carries KVM's
+        // leaves (0x40000000 KVMKVMKVM + 0x40000001 kvmclock feature bits), but WHPX does not
+        // service MSR_KVM_SYSTEM_TIME / MSR_KVM_WALL_CLOCK. Advertising them makes Linux enter
+        // kvm-clock, read an all-zero pvclock page, and replace its TSC calibration with a
+        // kvm_get_tsc_khz() that returns 0 -> "Marking TSC unstable ... could not calculate TSC
+        // khz" and a frozen guest clock. Return zeros for the whole paravirt range so the guest
+        // calibrates from CPUID 0x15/0x16 + PIT instead.
+        if (0x4000_0000..=0x4fff_ffff).contains(&leaf) {
+            let mut names = [
+                WHvX64RegisterRip,
+                WHvX64RegisterRax,
+                WHvX64RegisterRbx,
+                WHvX64RegisterRcx,
+                WHvX64RegisterRdx,
+            ];
+            let mut vals = [WHV_REGISTER_VALUE::default(); 5];
+            vals[0].Reg64 = self.exit_ctx.VpContext.Rip + self.instr_len() as u64;
+            return set_regs_impl(self.partition, self.vp_index, &mut names, &mut vals);
+        }
         let found = self.cpuid.iter().find(|e| {
             e.function == leaf && ((e.flags & 1) == 0 || e.index == sub)
         });
         let (eax, ebx, ecx, edx) = match found {
             Some(e) => (e.eax, e.ebx, e.ecx, e.edx),
-            // Hypervisor-paravirt ranges not defined by the closed model: return zeros so the guest
-            // does not see Hyper-V/WHP default leaves (which would advertise hypercalls/enlighten-
-            // ments this VMM does not service).
-            None if (0x4000_0000..=0x4fff_ffff).contains(&leaf) => (0, 0, 0, 0),
             None => {
                 // WHP's own default result for leaves we did not intercept (bounded, not the host
                 // feature table: the CLOSED CPU model answers every leaf the model defines).
