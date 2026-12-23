@@ -57,7 +57,11 @@ _smp = b"""#!/bin/sh
 n=0
 i=0
 while [ $i -lt 300 ]; do
-  n=$(/bin/busybox grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 0)
+  if [ -r /proc/cpuinfo ]; then
+    n=$(/bin/busybox grep -c '^processor' /proc/cpuinfo)
+  else
+    n=0
+  fi
   [ "$n" -ge 2 ] && break
   /bin/busybox sleep 0.05
   i=$((i+1))
@@ -113,6 +117,8 @@ def main():
     blob += cpio_entry(".", b"", stat.S_IFDIR | 0o755, ino); ino += 1
     blob += cpio_entry("bin", b"", stat.S_IFDIR | 0o755, ino); ino += 1
     blob += cpio_entry("dev", b"", stat.S_IFDIR | 0o755, ino); ino += 1
+    for d in ("proc", "sys", "tmp"):
+        blob += cpio_entry(d, b"", stat.S_IFDIR | 0o755, ino); ino += 1
     blob += cpio_entry("bin/busybox", bb, stat.S_IFREG | 0o755, ino); ino += 1
     # /init is a #!/bin/sh script: the kernel resolves the interpreter in the initramfs, so
     # /bin/sh (and the applets the script calls) must exist before init runs.
