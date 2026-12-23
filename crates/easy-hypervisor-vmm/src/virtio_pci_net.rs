@@ -280,6 +280,32 @@ impl VirtioPciNet {
         self.raise_queue_msix(queue);
     }
 
+    /// Active RX queues 0..(active_rx_pairs*2 even).
+    fn active_rx_queues(&self) -> usize {
+        (self.core.active_rx_pairs as usize).clamp(1, self.core.queue_pairs as usize)
+    }
+
+    /// Snapshot each active RX queue's used index before a TX/RX pass.
+    fn rx_used_snapshot(&self) -> Vec<u16> {
+        let n = self.active_rx_queues();
+        (0..n).map(|p| self.core.queues[p * 2].indices().1).collect()
+    }
+
+    /// Raise the MSI-X vector of every active RX queue whose used index advanced since `prev`.
+    /// With multiple queue pairs the round-robin RX pump may deliver a TX-induced reply (DHCP/ARP/
+    /// TCP forwarder) on any active pair, not necessarily the notified TX queue's partner.
+    fn raise_advanced_rx_msix<M: GuestMem>(&mut self, prev: &[u16], mem: &M) -> bool {
+        let mut any = false;
+        for (p, &before) in prev.iter().enumerate() {
+            let q = p * 2;
+            if self.core.queues[q].indices().1 != before {
+                self.raise_queue_msix_ev(q, before, mem);
+                any = true;
+            }
+        }
+        any
+    }
+
     fn raise_queue_msix(&mut self, queue: usize) {
         if let Some(msg) = pc::msi_for(
             &self.msix_table,
@@ -440,12 +466,12 @@ impl VirtioPciNet {
                     (usize::MAX, usize::MAX)
                 };
                 let prev_tx = if tx_q != usize::MAX { self.core.queues.get(tx_q).map(|q| q.indices().1) } else { None };
-                let prev_rx = if rx_q != usize::MAX { self.core.queues.get(rx_q).map(|q| q.indices().1) } else { None };
+                let _ = rx_q;
+                let prev_rx_all = self.rx_used_snapshot();
                 if qidx < n_data {
                     if qidx % 2 == 1 {
-                        let (t, r) = self.core.process_tx(qidx / 2, mem);
+                        let (t, _r) = self.core.process_tx(qidx / 2, mem);
                         tx_used = t;
-                        rx_used = r;
                     } else {
                         rx_used = self.core.process_rx(qidx / 2, mem);
                     }
@@ -456,7 +482,8 @@ impl VirtioPciNet {
                     // MSI-X enabled from the legacy I/O BAR (transitional + NetBSD): raise only the
                     // per-queue vectors whose used ring actually advanced.
                     if tx_used { self.raise_queue_msix_ev(tx_q, prev_tx.unwrap_or(0), mem); }
-                    if rx_used { self.raise_queue_msix_ev(rx_q, prev_rx.unwrap_or(0), mem); }
+                    let _ = rx_used;
+                    self.raise_advanced_rx_msix(&prev_rx_all, mem);
                     if ctrl_used {
                         if self.msix_config < MSIX_ENTRIES as u16 {
                             let e = self.msix_table[self.msix_config as usize];
@@ -893,12 +920,12 @@ impl VirtioPciNet {
                     (usize::MAX, usize::MAX)
                 };
                 let prev_tx = if tx_q != usize::MAX { self.core.queues.get(tx_q).map(|q| q.indices().1) } else { None };
-                let prev_rx = if rx_q != usize::MAX { self.core.queues.get(rx_q).map(|q| q.indices().1) } else { None };
+                let _ = rx_q;
+                let prev_rx_all = self.rx_used_snapshot();
                 if idx < n_data {
                     if idx % 2 == 1 {
-                        let (t, r) = self.core.process_tx(idx / 2, mem);
+                        let (t, _r) = self.core.process_tx(idx / 2, mem);
                         tx_used = t;
-                        rx_used = r;
                     } else {
                         rx_used = self.core.process_rx(idx / 2, mem);
                     }
@@ -910,10 +937,9 @@ impl VirtioPciNet {
                     if tx_used {
                         self.raise_queue_msix_ev(tx_q, prev_tx.unwrap_or(0), mem);
                     }
-                    if rx_used {
-                        // For a TX notify the RX completions live on the paired even queue.
-                        self.raise_queue_msix_ev(rx_q, prev_rx.unwrap_or(0), mem);
-                    }
+                    // Any active RX queue may have advanced (round-robin RX pump across pairs).
+                    let _ = rx_used;
+                    self.raise_advanced_rx_msix(&prev_rx_all, mem);
                     if ctrl_used {
                         self.raise_queue_msix(idx);
                         if self.msix_config < MSIX_ENTRIES as u16 {
