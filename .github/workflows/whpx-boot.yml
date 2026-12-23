@@ -345,6 +345,11 @@ jobs:
           controller = "virtio-blk-legacy"
           "@
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          # Diagnostics for the UEFI boot: trace the first WHPX exits and sample the guest RIP
+          # every 0.5 s (via a kick) so a stall is visible in run.out.
+          $env:EHYP_WHPX_TRACE = "1"
+          $env:EHYP_KICK_US = "500000"
+          $env:EHYP_RIP_SAMPLE = "1"
           pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_UEFI_OK" -TimeoutSec 180
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
