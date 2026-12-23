@@ -367,6 +367,9 @@ jobs:
           Test-Reject "serial_unix" ($base + "`n[virtio.serial]`nenabled = true`n[[virtio.serial.port]]`nname = `"s`"`nbackend = `"unix:/tmp/s.sock`"`n") "unix-socket serial"
           Test-Reject "agent_unix" ($base + "`n[agent]`nforward = `"unix:/tmp/a.sock`"`n") "unix-socket agent ingress"
           Write-Host "WHPX UNSUPPORTED-CONFIG REJECTION PASS"
+          # The last Test-Reject ran ehyp.exe which exits non-zero by design; clear $LASTEXITCODE
+          # so the step's exit status is 0.
+          exit 0
 
       - name: boot q35 + OVMF UEFI Shell under WHPX (firmware, virtio-blk ESP, serial console)
         shell: pwsh
