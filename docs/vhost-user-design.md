@@ -421,6 +421,20 @@ cid = 3
 3. **真实后端**（pod/CI 有 `vhost-device-net` 或 `qemu` 时可跑）
    - Linux guest q35 与 microvm：DHCP 获取地址、ping 网关、iperf 吞吐对比 in-process；
    - DragonFly/illumos 若镜像具备 virtio-net 驱动，至少 probe/链路 up。
+   - **已实测（2026-12-23，pod `kvmdev-async`）virtiofsd 1.13.2 真实后端 e2e**：
+     - 宿主：Ubuntu `virtiofsd`（`/usr/libexec/virtiofsd`，需 `--sandbox none`）、`linux-image-generic`
+       7.0.0-56（`virtiofs` 是模块，`/boot/vmlinuz-7.0.0-56-generic` 自带 `virtio_pci/mmio/blk/net`）、
+       `busybox-static` + `cpio` + `zstd` 构造带 `virtiofs.ko` 的 initrd。
+     - 启动：`/usr/libexec/virtiofsd --shared-dir /tmp/vfs-share --socket-path /tmp/vfs.sock --sandbox none`
+     - 配置：microvm + `[memory] backend="memfd"` + `[virtio.fs] enabled=true tag="hostfs"
+       backend="vhost-user" socket="/tmp/vfs.sock"`；guest init 内 `insmod /virtiofs.ko`、
+       `mount -t virtiofs hostfs /mnt/share`，读 `hello.txt` 并写 `from-guest.txt`。
+     - 结果：guest 串口 `VFS-E2E mounted` / `READ_OK: hello-from-host` / `WRITE_OK` / `DONE`，
+       宿主共享目录出现 `from-guest.txt`（内容 `written-by-guest`），virtiofsd 正常断开退出。
+     - 过程中修复的前端问题：`SET_STATUS` payload 改 8 字节 u64；`SET_STATUS`/`RESET_DEVICE` 按
+       协商的 `PROTOCOL_F_STATUS`/`PROTOCOL_F_RESET_DEVICE` 条件发送、不再发 `RESET_OWNER`；
+       virtio-mmio `SHM_LEN` 返回 `0xffffffff`（无 DAX 区，避免 guest `-EBUSY`）；reactor 监视
+       virtio-mmio vhost-user 的 call eventfd 唤醒 HLT 的 vCPU。
 4. **回归**
    - 现有全部 smoke（23/23）不变：默认仍是 `in-process`；
    - 多 VM 同进程（若 daemon 支持）各自 memfd/region 不串。

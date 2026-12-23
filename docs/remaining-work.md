@@ -74,6 +74,22 @@
 > **明确不做**：virtio-gpu 3D（virglrenderer/vhost-user-gpu）、crypto/i2c/gpio/spi/can in-process 核心、
 > vhost-user/virtio-fs 真实后端 e2e（按用户要求）。
 
+> **Round 15（2026-12-23）**：真实 `virtiofsd` 1.13.2 端到端跑通，并修掉 4 个前端协议/传输缺陷：
+> - **vhost-user status/reset 按协商 feature 条件化**（`vhost_user.rs`/`virtio_vhost_user.rs`）：
+>   `SET_STATUS` payload 由 1 字节改为 8 字节 u64（qemu `vhost_user_set_u64`）；`SET_STATUS` 仅在
+>   `PROTOCOL_F_STATUS` 协商时发送，`RESET_DEVICE` 仅在 `PROTOCOL_F_RESET_DEVICE` 协商时发送，
+>   不再发送已废弃的 `RESET_OWNER`（virtiofsd 会以 `InvalidMessage` 断连）。
+> - **virtio-mmio SHM 寄存器按 QEMU 语义**（`virtio_mmio.rs`）：0x0ac–0x0bc 未实现时 `SHM_LEN` 读回
+>   `0xffffffff`（无区域），避免 guest virtiofs 拿到 addr=0/len=0 的 DAX 区并 probe 失败 `-EBUSY`。
+> - **virtio-mmio vhost-user 完成唤醒**（`virtio_dev.rs`/`virtio_core.rs`/`devices.rs`/`machine_run.rs`）：
+>   reactor 同时监视 PCI 与 mmio 设备的 call eventfd，microvm 下 `ls /mnt/share` 不再挂起。
+> - **qcow2 legacy deflate 解压**（`disk.rs`，`disk-qcow2-zstd` 增 `flate2`）：qemu v3 deflate 簇是裸
+>   deflate（无 zlib 头），先 raw `DeflateDecoder`，失败回退 `ZlibDecoder`，修复 `android/blissos`。
+> - 实测（pod，Linux 7.0.0-56 + 自带 `virtiofs.ko` 的 initrd，microvm + vhost-user-fs）：
+>   `VFS-E2E mounted` → `READ_OK: hello-from-host` → `WRITE_OK`，宿主 `/tmp/vfs-share/from-guest.txt`
+>   内容 `written-by-guest`；`cargo test --workspace` vmm 404 + config 15 + cli 13 + fuzz 11 全过。
+>   真实 e2e 操作方法见 `docs/vhost-user-design.md` 第 9.3 节。
+
 > **最新基线（2026-12-21）**：全量 smoke `50843992221` **23/23 成功**（artifact `17453858226` 来自 `8e479a3`；
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
 > 对 `8e479a3` 通过。单元测试 360 lib + 5 balloon/vsock/9p 新增用例（合计 360 lib）+ 9 fuzz + 12 cli + 15 config 全过，0 warning。
