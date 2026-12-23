@@ -136,7 +136,7 @@ jobs:
           serial_log = "$($wd.Replace('\','/'))/serial.log"
           kernel = "C:/ehyp-guest/microvm-bzImage"
           initrd = "C:/ehyp-guest/initrd-smp.cpio.gz"
-          cmdline = "console=ttyS0 quiet"
+          cmdline = "console=ttyS0 loglevel=7"
           "@
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
           pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_SMP_OK 2" -BadMarker "EHYP_SMP_FAIL"
