@@ -262,7 +262,24 @@ fn host_cpuid_table() -> Vec<CpuidEntry> {
     push(0x8000_0008, 0);
     push(0x8000_001D, 0);
     push(0x8000_001E, 0);
+    // KVM hypervisor leaves: WHPX has no native KVM leaves, but this backend services the
+    // kvm-clock MSRs (MSR_KVM_SYSTEM_TIME/WALL_CLOCK, see write_pvclock_*) itself. Feed the
+    // classic KVM signature + only the clocksource feature bits we implement (CLOCKSOURCE bit0,
+    // CLOCKSOURCE2 bit3, CLOCKSOURCE_STABLE_BIT bit24) so the shared CPU model passes them to
+    // the guest and Linux's kvmclock driver gives us an exact TSC rate (the host CPUID 0x15/0x16
+    // path is Intel-only, and PIT calibration is unreliable when PIT reads are VM exits).
     drop(push);
+    let mut e = CpuidEntry::default();
+    e.function = 0x4000_0000;
+    e.eax = 0x4000_0001;
+    e.ebx = 0x4b4d_564b; // "KVMK"
+    e.ecx = 0x564b_4d56; // "VMKV"
+    e.edx = 0x0000_004d; // "M\0\0\0"
+    entries.push(e);
+    let mut e = CpuidEntry::default();
+    e.function = 0x4000_0001;
+    e.eax = 0x0100_0009;
+    entries.push(e);
     unsafe {
         WHvDeleteVirtualProcessor(part, 0);
         WHvDeletePartition(part);
@@ -315,8 +332,9 @@ pub struct WhpxVm {
     /// Created VP indices, for cancellation (kick) and partition teardown.
     vps: Mutex<Vec<u32>>,
     /// Mapped ranges keyed by KVM-style slot number, so replacing or deleting a slot unmaps the
-    /// right GPA range (virtio-mem plugs/unplugs blocks via separate slots).
-    mapped: Mutex<std::collections::HashMap<u32, MappedRange>>,
+    /// right GPA range (virtio-mem plugs/unplugs blocks via separate slots). Shared with the
+    /// vCPUs so the kvm-clock MSR handler can write the per-vCPU pvclock page into guest RAM.
+    mapped: Arc<Mutex<std::collections::HashMap<u32, MappedRange>>>,
     /// Per-VM MSI route table (gsi -> addr/data), consulted by `signal_msi` only for diagnostics;
     /// the device model hands us the final MSI address/data directly.
     routes: Mutex<std::collections::HashMap<u32, (u64, u32)>>,
@@ -336,7 +354,7 @@ impl WhpxVm {
         WhpxVm {
             partition,
             vps: Mutex::new(Vec::new()),
-            mapped: Mutex::new(std::collections::HashMap::new()),
+            mapped: Arc::new(Mutex::new(std::collections::HashMap::new())),
             routes: Mutex::new(std::collections::HashMap::new()),
             tsc_khz: WhpxHv::clock_khz(),
             lapic_in_kernel: AtomicBool::new(false),
@@ -574,7 +592,13 @@ impl Vm for WhpxVm {
         let _ = unsafe {
             WHvSetVirtualProcessorRegisters(self.partition, id, &mut reg, 1, &val)
         };
-        Ok(Box::new(WhpxVcpu::new(self.partition, id, self.tsc_khz, self.vp_count.clone())))
+        Ok(Box::new(WhpxVcpu::new(
+            self.partition,
+            id,
+            self.tsc_khz,
+            self.vp_count.clone(),
+            self.mapped.clone(),
+        )))
     }
 
     fn set_memory_slot(&self, slot: MemorySlot) -> Result<(), HvError> {
@@ -918,6 +942,9 @@ pub struct WhpxVcpu {
     tsc_khz: u32,
     /// Shared count of created vCPUs (bounded kick loop).
     vp_count: Arc<std::sync::atomic::AtomicU32>,
+    /// Guest-memory mappings (GPA -> host VA) shared with the VM, used by the kvm-clock MSR
+    /// emulation to publish the pvclock pages.
+    mapped: Arc<Mutex<std::collections::HashMap<u32, MappedRange>>>,
     cpuid: Vec<CpuidEntry>,
     /// Pending RIP value to apply before the next entry (after an I/O or MMIO exit).
     pending_rip: Option<u64>,
@@ -951,12 +978,14 @@ impl WhpxVcpu {
         vp_index: u32,
         tsc_khz: u32,
         vp_count: Arc<std::sync::atomic::AtomicU32>,
+        mapped: Arc<Mutex<std::collections::HashMap<u32, MappedRange>>>,
     ) -> Self {
         WhpxVcpu {
             partition,
             vp_index,
             tsc_khz,
             vp_count,
+            mapped,
             cpuid: Vec::new(),
             pending_rip: None,
             pending_read: PendingRead::None,
@@ -1010,34 +1039,108 @@ impl WhpxVcpu {
         Ok(())
     }
 
+    /// Guest-physical address -> host virtual address using the VM's mapped slots, or None when
+    /// the range is not mapped (guest bug / not yet mapped).
+    fn gpa_to_hva(&self, gpa: u64, len: usize) -> Option<*mut u8> {
+        let m = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+        for r in m.values() {
+            if gpa >= r.gpa && gpa.saturating_add(len as u64) <= r.gpa.saturating_add(r.len) {
+                // SAFETY: HVA arithmetic within a mapped guest-memory range.
+                return Some(unsafe {
+                    (r.hva as *mut u8).add((gpa - r.gpa) as usize)
+                });
+            }
+        }
+        None
+    }
+
+    /// Publish a pvclock_vcpu_time_info page (32 bytes) for MSR_KVM_SYSTEM_TIME(_NEW):
+    /// `val` is `gpa | enable`. version is written odd before the fields and even after so the
+    /// guest's seqlock read never sees a torn update.
+    fn write_pvclock_system(&mut self, val: u64) -> Result<(), HvError> {
+        let enable = val & 1 != 0;
+        if !enable {
+            return Ok(());
+        }
+        let gpa = val & !0x3f; // 64-byte aligned per the KVM ABI
+        let Some(hva) = self.gpa_to_hva(gpa, 32) else {
+            tracing::warn!(gpa = format!("{:#x}", gpa), "WHPX kvm-clock: system_time page unmapped");
+            return Ok(());
+        };
+        let tsc = get_reg64(self.partition, self.vp_index, WHvX64RegisterTsc).unwrap_or(0);
+        let khz = self.tsc_khz.max(1);
+        let (mul, shift) = pvclock_mul_shift(khz);
+        // fields: version, pad0, tsc_timestamp, system_time, tsc_to_system_mul, tsc_shift,
+        //         flags, pad[2]
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // version (odd = update in progress)
+        buf[8..16].copy_from_slice(&tsc.to_le_bytes());
+        buf[16..24].copy_from_slice(&0u64.to_le_bytes()); // system_time base
+        buf[24..28].copy_from_slice(&mul.to_le_bytes());
+        buf[28] = shift as u8;
+        buf[29] = 1; // PVCLOCK_TSC_STABLE_BIT
+        // SAFETY: hva points at the 32-byte pvclock page in guest RAM; the guest may read
+        // concurrently, and the odd version makes a torn read retry.
+        unsafe { std::ptr::write_volatile(hva as *mut [u8; 32], buf) };
+        // Publish: even version (1 -> 2).
+        let v2 = 2u32.to_le_bytes();
+        unsafe {
+            for (i, b) in v2.iter().enumerate() {
+                std::ptr::write_volatile(hva.add(i), *b);
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish a pvclock_wall_clock page (12 bytes) for MSR_KVM_WALL_CLOCK(_NEW): `val` is the
+    /// guest-physical address. The guest adds its (monotonic) system_time to this boot time.
+    fn write_pvclock_wall(&mut self, val: u64) -> Result<(), HvError> {
+        let gpa = val & !0x3f;
+        let Some(hva) = self.gpa_to_hva(gpa, 12) else {
+            tracing::warn!(gpa = format!("{:#x}", gpa), "WHPX kvm-clock: wall_clock page unmapped");
+            return Ok(());
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let mut buf = [0u8; 12];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&(now.as_secs() as u32).to_le_bytes());
+        buf[8..12].copy_from_slice(&(now.subsec_nanos()).to_le_bytes());
+        // SAFETY: hva points at the 12-byte wall-clock page in guest RAM; odd->even version is
+        // the guest's seqlock protocol.
+        unsafe {
+            std::ptr::write_volatile(hva as *mut [u8; 12], buf);
+            let v2 = 2u32.to_le_bytes();
+            for (i, b) in v2.iter().enumerate() {
+                std::ptr::write_volatile(hva.add(i), *b);
+            }
+        }
+        Ok(())
+    }
+
     /// Answer a CPUID exit from the configured model table (or WHP's default result when the table
     /// has no entry for the leaf/subleaf).
     fn handle_cpuid(&mut self, ctx: &WHV_X64_CPUID_ACCESS_CONTEXT) -> Result<(), HvError> {
         let leaf = ctx.Rax as u32;
         let sub = ctx.Rcx as u32;
-        // Hypervisor-paravirt leaves are backend-specific: the closed CPU model carries KVM's
-        // leaves (0x40000000 KVMKVMKVM + 0x40000001 kvmclock feature bits), but WHPX does not
-        // service MSR_KVM_SYSTEM_TIME / MSR_KVM_WALL_CLOCK. Advertising them makes Linux enter
-        // kvm-clock, read an all-zero pvclock page, and replace its TSC calibration with a
-        // kvm_get_tsc_khz() that returns 0 -> "Marking TSC unstable ... could not calculate TSC
-        // khz" and a frozen guest clock. Return zeros for the whole paravirt range so the guest
-        // calibrates from CPUID 0x15/0x16 + PIT instead.
-        if (0x4000_0000..=0x4fff_ffff).contains(&leaf) {
-            let mut names = [
-                WHvX64RegisterRip,
-                WHvX64RegisterRax,
-                WHvX64RegisterRbx,
-                WHvX64RegisterRcx,
-                WHvX64RegisterRdx,
-            ];
-            let mut vals = [WHV_REGISTER_VALUE::default(); 5];
-            vals[0].Reg64 = self.exit_ctx.VpContext.Rip + self.instr_len() as u64;
-            return set_regs_impl(self.partition, self.vp_index, &mut names, &mut vals);
-        }
+        // Hypervisor-paravirt leaves: the closed CPU model carries KVM's leaves (0x40000000
+        // KVMKVMKVM + 0x40000001 feature word). On WHPX we service the kvm-clock MSRs ourselves
+        // (see handle_msr: MSR_KVM_SYSTEM_TIME(_NEW) / MSR_KVM_WALL_CLOCK(_NEW) publish the
+        // pvclock pages), so only advertise the clocksource bits we actually implement and drop
+        // the rest (NOP_IO_DELAY/ASYNC_PF/STEAL_TIME/PV_EOI are KVM-specific).
+        //   bit 0  KVM_FEATURE_CLOCKSOURCE
+        //   bit 3  KVM_FEATURE_CLOCKSOURCE2
+        //   bit 24 KVM_FEATURE_CLOCKSOURCE_STABLE_BIT
+        let kvm_clock_only = (0x4000_0000..=0x4fff_ffff).contains(&leaf);
         let found = self.cpuid.iter().find(|e| {
             e.function == leaf && ((e.flags & 1) == 0 || e.index == sub)
         });
         let (eax, ebx, ecx, edx) = match found {
+            Some(e) if kvm_clock_only && leaf == 0x4000_0001 => {
+                // Feature word: keep only the pvclock bits we service.
+                (e.eax & 0x0100_0009, 0, 0, 0)
+            }
             Some(e) => (e.eax, e.ebx, e.ecx, e.edx),
             None => {
                 // WHP's own default result for leaves we did not intercept (bounded, not the host
@@ -1097,6 +1200,36 @@ impl WhpxVcpu {
         let index = ctx.MsrNumber;
         let val = ((ctx.Rdx & 0xffff_ffff) << 32) | (ctx.Rax & 0xffff_ffff);
         let mut out_val: u64 = 0;
+
+        // kvm-clock MSRs (KVM_FEATURE_CLOCKSOURCE / CLOCKSOURCE2). Linux's kvmclock driver
+        // writes MSR_KVM_SYSTEM_TIME(_NEW) with the guest-physical address of its
+        // pvclock_vcpu_time_info page (bit0 = enable) and reads the TSC+system_time pair from it;
+        // MSR_KVM_WALL_CLOCK(_NEW) points at its pvclock_wall_clock page. We publish both pages
+        // in guest RAM so kvm_get_tsc_khz() reports our real tsc_khz and guest time tracks the
+        // host TSC. (Without this Linux falls back to PIT calibration, which is unreliable when
+        // every PIT access is a slow VM exit on WHPX.)
+        match index {
+            0x11 | 0x4b56_4d00 => {
+                if is_write {
+                    self.write_pvclock_wall(val)?;
+                }
+                out_val = 0;
+            }
+            0x12 | 0x4b56_4d01 => {
+                if is_write {
+                    self.write_pvclock_system(val)?;
+                }
+                out_val = 0;
+            }
+            _ => {}
+        }
+        if matches!(index, 0x11 | 0x4b56_4d00 | 0x12 | 0x4b56_4d01) {
+            // MSR writes/reads of the clock MSRs only advance RIP.
+            let mut names = [WHvX64RegisterRip];
+            let mut vals = [WHV_REGISTER_VALUE::default()];
+            vals[0].Reg64 = self.exit_ctx.VpContext.Rip + self.instr_len() as u64;
+            return set_regs_impl(self.partition, self.vp_index, &mut names, &mut vals);
+        }
 
         // Correct architectural MSR table (see Intel SDM vol. 4):
         let reg = match index {
@@ -1302,6 +1435,28 @@ enum MmioKind {
 struct MmioDecode {
     kind: MmioKind,
     len: u8,
+}
+
+/// Compute the pvclock `tsc_to_system_mul` / `tsc_shift` pair for a TSC frequency in kHz.
+/// The guest computes: ns = ((tsc_delta << shift) * mul) >> 32, so we need
+/// mul * 2^shift / 2^32 == 1_000_000 / tsc_khz. shift is <= 0 (right shift) so mul fits in u32.
+fn pvclock_mul_shift(tsc_khz: u32) -> (u32, i8) {
+    let khz = tsc_khz.max(1) as u128;
+    let mut shift: i8 = 0;
+    loop {
+        let exp = 32i32 - shift as i32;
+        if exp < 0 || exp > 63 {
+            return (u32::MAX, 0);
+        }
+        let mul = (1_000_000u128 << (exp as u32)) / khz;
+        if mul <= u32::MAX as u128 {
+            return (mul as u32, shift);
+        }
+        if shift <= -32 {
+            return (u32::MAX, 0);
+        }
+        shift -= 1;
+    }
 }
 
 fn merge_partial(cur: u64, data: &[u8], size: u8) -> u64 {
@@ -2117,7 +2272,13 @@ impl Vcpu for WhpxVcpu {
         // A second handle to the SAME WHP VP: register access is thread-safe and only valid while the
         // owning thread is parked outside WHvRunVirtualProcessor (snapshot / gdb stub do exactly
         // that). It must never be used to run the vCPU, and dropping it must not delete the VP.
-        let mut h = WhpxVcpu::new(self.partition, self.vp_index, self.tsc_khz, self.vp_count.clone());
+        let mut h = WhpxVcpu::new(
+            self.partition,
+            self.vp_index,
+            self.tsc_khz,
+            self.vp_count.clone(),
+            self.mapped.clone(),
+        );
         h.cpuid = self.cpuid.clone();
         h.is_bsp = self.is_bsp;
         Some(Box::new(h))
