@@ -1023,10 +1023,14 @@ enum AluRhs { Imm(u64), Reg(u8), Mem }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AluDst { Flags, Reg(u8), Mem }
 
-/// One pending REP MOVS iteration (source is the MMIO exit's GPA, destination ES:RDI).
+/// One pending REP MOVS iteration. When the source is the MMIO exit (`src_mmio`), the device
+/// read fills `io_buf` and `apply_pending` stores it at `other_gpa` (ES:RDI). When the
+/// destination is the MMIO exit, `apply_pending` only advances RSI/RDI/RCX/RIP; the write data
+/// was already read from `other_gpa` (DS:RSI) by the caller.
 #[derive(Clone, Copy)]
 struct MovsState {
-    dst_gpa: u64,
+    other_gpa: u64,
+    src_mmio: bool,
     size: usize,
     next_rsi: u64,
     next_rdi: u64,
@@ -1312,13 +1316,15 @@ impl WhpxVcpu {
             }
         }
         if let Some(mv) = self.pending_movs.take() {
-            // The device read the source into `io_buf`; store it at ES:RDI and advance.
-            let n = mv.size.min(self.io_buf.len());
-            if let Some(hva) = self.gpa_to_hva(mv.dst_gpa, n) {
-                // SAFETY: hva points at n bytes of mapped guest RAM.
-                unsafe { std::ptr::copy_nonoverlapping(self.io_buf.as_ptr(), hva, n) };
-            } else {
-                tracing::warn!(gpa = format!("{:#x}", mv.dst_gpa), "WHPX MOVS: destination GPA unmapped");
+            if mv.src_mmio {
+                // The device read the source into `io_buf`; store it at ES:RDI and advance.
+                let n = mv.size.min(self.io_buf.len());
+                if let Some(hva) = self.gpa_to_hva(mv.other_gpa, n) {
+                    // SAFETY: hva points at n bytes of mapped guest RAM.
+                    unsafe { std::ptr::copy_nonoverlapping(self.io_buf.as_ptr(), hva, n) };
+                } else {
+                    tracing::warn!(gpa = format!("{:#x}", mv.other_gpa), "WHPX MOVS: destination GPA unmapped");
+                }
             }
             for (reg, val) in [
                 (WHvX64RegisterRsi, mv.next_rsi),
@@ -1413,7 +1419,13 @@ impl WhpxVcpu {
     /// Prepare one REP MOVS iteration: the source is the MMIO exit's GPA (DS:RSI), the
     /// destination is ES:RDI translated through WHV. Advance RSI/RDI by the element size in the
     /// direction of DF and decrement RCX; RIP advances when RCX reaches zero.
-    fn prepare_movs(&mut self, ctx: &WHV_MEMORY_ACCESS_CONTEXT, size: u8) -> Result<(), HvError> {
+    /// Returns `Some(bytes)` when the destination is the MMIO exit (caller emits an MMIO write);
+    /// returns `None` when the source is the MMIO exit (caller emits an MMIO read).
+    fn prepare_movs(
+        &mut self,
+        ctx: &WHV_MEMORY_ACCESS_CONTEXT,
+        size: u8,
+    ) -> Result<Option<Vec<u8>>, HvError> {
         let n = size as usize;
         let rip = self.exit_ctx.VpContext.Rip;
         let len = {
@@ -1429,26 +1441,49 @@ impl WhpxVcpu {
         let rcx = get_reg64(self.partition, self.vp_index, WHvX64RegisterRcx)?;
         if rcx == 0 {
             self.pending_rip = Some(rip + len);
-            return Ok(());
+            return Ok(None);
         }
-        // ES is a WHV_X64_SEGMENT_REGISTER; its Base field is the first u64 of the union.
         let es_base = {
             let vals = get_regs_impl(self.partition, self.vp_index, &[WHvX64RegisterEs])?;
             unsafe { vals[0].Segment.Base }
         };
-        let gva = es_base.wrapping_add(rdi);
-        let dst_gpa = self.translate_gva(gva, WHvTranslateGvaFlagValidateWrite)?;
+        let ds_base = {
+            let vals = get_regs_impl(self.partition, self.vp_index, &[WHvX64RegisterDs])?;
+            unsafe { vals[0].Segment.Base }
+        };
         let df = self.exit_ctx.VpContext.Rflags & (1 << 10) != 0;
         let delta: u64 = if df { (n as u64).wrapping_neg() } else { n as u64 };
-        self.pending_movs = Some(MovsState {
-            dst_gpa,
+        let mut next = MovsState {
+            other_gpa: 0,
+            src_mmio: true,
             size: n,
             next_rsi: rsi.wrapping_add(delta),
             next_rdi: rdi.wrapping_add(delta),
             next_rcx: rcx - 1,
             next_rip: rip + len,
-        });
-        Ok(())
+        };
+        let dst_gpa = self.translate_gva(es_base.wrapping_add(rdi), WHvTranslateGvaFlagValidateWrite)?;
+        let src_gpa = self.translate_gva(ds_base.wrapping_add(rsi), WHvTranslateGvaFlagValidateRead)?;
+        // The exit GPA is the faulting (MMIO) side: either the destination (ES:RDI) or the
+        // source (DS:RSI). The other side is plain guest RAM.
+        if dst_gpa == ctx.Gpa {
+            next.src_mmio = false;
+            let Some(hva) = self.gpa_to_hva(src_gpa, n) else {
+                return Err(HvError::Backend(format!(
+                    "WHPX MOVS: source GPA {src_gpa:#x} unmapped"
+                )));
+            };
+            let mut data = vec![0u8; n];
+            // SAFETY: hva points at n bytes of mapped guest RAM.
+            unsafe { std::ptr::copy_nonoverlapping(hva, data.as_mut_ptr(), n) };
+            self.pending_movs = Some(next);
+            Ok(Some(data))
+        } else {
+            next.src_mmio = true;
+            next.other_gpa = dst_gpa;
+            self.pending_movs = Some(next);
+            Ok(None)
+        }
     }
 
     /// Translate a guest virtual address with WHV (used by REP string I/O).
@@ -3034,9 +3069,15 @@ impl Vcpu for WhpxVcpu {
                                 return Ok(OwnedExit::MmioRead { addr: ctx.Gpa, data: vec![0u8; size as usize] });
                             }
                             MmioKind::Movs { size } => {
-                                self.last_exit_is_io_read = true;
-                                self.prepare_movs(&ctx, size)?;
-                                return Ok(OwnedExit::MmioRead { addr: ctx.Gpa, data: vec![0u8; size as usize] });
+                                match self.prepare_movs(&ctx, size)? {
+                                    Some(data) => {
+                                        return Ok(OwnedExit::MmioWrite { addr: ctx.Gpa, data });
+                                    }
+                                    None => {
+                                        self.last_exit_is_io_read = true;
+                                        return Ok(OwnedExit::MmioRead { addr: ctx.Gpa, data: vec![0u8; size as usize] });
+                                    }
+                                }
                             }
                             MmioKind::Alu { op, size, lhs_mem, lhs_reg, rhs, dst, is_test } => {
                                 self.last_mmio_addr = ctx.Gpa;
@@ -3283,11 +3324,18 @@ impl WhpxVcpu {
             }
             MmioKind::Movs { size } => {
                 let n = (size as usize).min(8);
-                self.mmio_buf.clear();
-                self.mmio_buf.resize(n, 0);
-                self.last_exit_is_io_read = true;
-                self.prepare_movs(ctx, size)?;
-                Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
+                match self.prepare_movs(ctx, size)? {
+                    Some(data) => {
+                        self.io_buf[..n].copy_from_slice(&data[..n]);
+                        Ok(Some(Exit::Io(IoAccess::MmioWrite { addr, data: &self.io_buf[..n] })))
+                    }
+                    None => {
+                        self.mmio_buf.clear();
+                        self.mmio_buf.resize(n, 0);
+                        self.last_exit_is_io_read = true;
+                        Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
+                    }
+                }
             }
             MmioKind::Alu { op, size, lhs_mem, lhs_reg, rhs, dst, is_test } => {
                 let n = (size as usize).min(8);
