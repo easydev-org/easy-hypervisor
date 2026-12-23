@@ -58,7 +58,10 @@ impl AgentService {
                 std::io::Error::new(e.kind(), format!("agent-listen {listen}: {e}"))
             })?
         } else {
-            AgentListener::bind(listen, token).map_err(|e| {
+            // Accept both a bare `host:port` and the `tcp:` endpoint form used by control sockets
+            // and `[agent] forward`.
+            let addr = listen.strip_prefix("tcp:").unwrap_or(listen);
+            AgentListener::bind(addr, token).map_err(|e| {
                 std::io::Error::new(e.kind(), format!("agent-listen {listen}: {e}"))
             })?
         });

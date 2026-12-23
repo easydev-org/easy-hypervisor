@@ -9,6 +9,9 @@ Modes (what the guest init asserts; the workflow greps the matching marker):
                   EHYP_SMP_OK <n>; fails loudly if only 1 CPU is online after 15s.
   disk            also wait for /dev/vda, read the first 18 bytes and print
                   EHYP_BLK_OK <marker>; fails loudly if /dev/vda or the marker is missing.
+  hot             print EHYP_HOT_OK once, then loop printing EHYP_TICK <n> every second
+                  (for the supervise hot-restart smoke: the restored guest must NOT print
+                  EHYP_HOT_OK again and must continue from the pre-restart tick).
   net             bring eth0 up (10.0.2.15/24, gateway 10.0.2.2), connect to the slirp
                   forward 10.0.2.2:8080, expect the host echo server to answer
                   EHYP_NET_OK; prints EHYP_NET_OK or EHYP_NET_FAIL.
@@ -146,7 +149,21 @@ fi
 /bin/busybox poweroff -f
 """
 
-INITS = {"base": _base, "smp": _smp, "disk": _disk, "snap": _snap, "net": _net}
+_hot = b"""#!/bin/sh
+/bin/busybox mount -t proc none /proc 2>/dev/null || true
+/bin/busybox mount -t sysfs none /sys 2>/dev/null || true
+# One EHYP_HOT_OK per boot; a hot restore resumes the tick loop below so the marker must not
+# appear again, while EHYP_TICK continues past the pre-restart value.
+echo "EHYP_HOT_OK" > /dev/console
+n=0
+while true; do
+  n=$((n + 1))
+  echo "EHYP_TICK $n" > /dev/console
+  /bin/busybox sleep 1
+done
+"""
+
+INITS = {"base": _base, "smp": _smp, "disk": _disk, "snap": _snap, "net": _net, "hot": _hot}
 
 
 def main():

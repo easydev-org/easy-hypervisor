@@ -31,8 +31,8 @@ pub(crate) fn dispatch_multi(cmd: &str, req: &serde_json::Value) -> String {
                 // Summary of all VMs.
                 let g = map.lock().unwrap_or_else(|e| e.into_inner());
                 let entries: Vec<String> = g.iter().map(|(id, fb)| {
-                    let running = std::path::Path::new(&fb.ctrl_sock).exists();
                     let pid = fb.handle.pid.load(std::sync::atomic::Ordering::SeqCst);
+                    let running = pid != 0;
                     format!("{{\"vm_id\":\"{}\",\"pid\":{},\"running\":{}}}", id, pid, running)
                 }).collect();
                 return format!("{{\"ok\":true,\"count\":{},\"vms\":[{}]}}", entries.len(), entries.join(","));
@@ -136,14 +136,25 @@ pub(crate) fn multi_launch(map: &Arc<std::sync::Mutex<std::collections::HashMap<
     // Distinct per-VM work dir + serial log so sockets/logs never collide across VMs.
     cfg.work_dir = base.clone();
     cfg.serial_log = Some(format!("{base}/console.log"));
-    // Per-VM reverse-agent ingress: each VM child binds its OWN unix socket (`<base>/ingress.sock`,
+    // Per-VM reverse-agent ingress: each VM child binds its OWN endpoint (`<base>/ingress.sock`
+    // on Unix, `tcp:127.0.0.1:<port>` on Windows where the config validator rejects unix: targets;
     // adopted as the multi-session AgentListener) and its slirp forwarder delivers guest
     // 10.0.2.2:47590 there. This is the control-daemon split: no shared host port 47590, so any
     // number of VMs can run concurrently and each keeps its own guest session. Unless the caller
-    // explicitly supplied [agent] forward, override it with this per-VM socket.
-    let ingress_sock = format!("{base}/ingress.sock");
+    // explicitly supplied [agent] forward, override it with this per-VM endpoint.
+    let ingress = crate::ipc::workdir_endpoint(&base, "ingress.sock");
+    let ingress_listen = if let Some(rest) = ingress.strip_prefix("tcp:") {
+        // AgentListener::bind wants a bare `host:port`, while the config forward spec uses `tcp:`.
+        rest.to_string()
+    } else {
+        format!("unix:{ingress}")
+    };
     if req.get("config").is_none() || cfg.agent.forward == easy_hypervisor_config::AgentConfig::default().forward {
-        cfg.agent.forward = format!("unix:{ingress_sock}");
+        cfg.agent.forward = if ingress.starts_with("tcp:") {
+            ingress.clone()
+        } else {
+            format!("unix:{ingress}")
+        };
     }
     let toml = match cfg.to_toml() {
         Ok(t) => t,
@@ -158,21 +169,21 @@ pub(crate) fn multi_launch(map: &Arc<std::sync::Mutex<std::collections::HashMap<
     let agent_listen = match req.get("agent_listen").and_then(|v| v.as_str()) {
         // Explicit override for remote/cross-host setups (e.g. tcp:0.0.0.0:47590).
         Some(al) => al.replace("{vm_id}", vm_id),
-        None => format!("unix:{ingress_sock}"),
+        None => ingress_listen,
     };
     // Leader-thread supervision: the leader forks `run` directly (leader -> run) instead of
     // leader -> supervise -> run, so each VM costs one fewer process while keeping fault isolation.
     match crate::supervisor::spawn(crate::supervisor::Options {
         config_path: cfg_path.clone(),
-        sock_path: Some(format!("{base}/supervise.sock")),
+        sock_path: Some(crate::ipc::workdir_endpoint(&base, "supervise.sock")),
         max_restarts: 5,
         agent_listen: Some(agent_listen),
         agent_token: String::new(),
     }) {
         Ok(handle) => {
             let fb = std::sync::Arc::new(ForkBackend {
-                agent_sock: format!("{base}/agent.sock"),
-                ctrl_sock: format!("{base}/supervise.sock"),
+                agent_sock: crate::ipc::workdir_endpoint(&base, "agent.sock"),
+                ctrl_sock: crate::ipc::workdir_endpoint(&base, "supervise.sock"),
                 handle,
             });
             map.lock().unwrap_or_else(|e| e.into_inner()).insert(vm_id.to_string(), fb);

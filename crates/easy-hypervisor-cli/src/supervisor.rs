@@ -1,4 +1,3 @@
-#[cfg(unix)]
 mod imp {
     //! Process supervision for a VM child (`easy-hypervisor run`): the leader stays resident and owns
     //! the control socket (`supervise.sock`: state / stop / restart / agent), keeps the child alive
@@ -16,6 +15,36 @@ mod imp {
     use std::sync::{Arc, Mutex};
 
     use easy_hypervisor_config::MachineConfig;
+
+    /// Terminate a child process by pid (SIGTERM/SIGKILL on Unix; TerminateProcess on Windows).
+    /// Used by the control API (`stop` / `restart`) and by `Handle::shutdown`.
+    fn terminate(pid: u32, hard: bool) {
+        #[cfg(unix)]
+        {
+            unsafe {
+                libc::kill(pid as libc::pid_t, if hard { libc::SIGKILL } else { libc::SIGTERM });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+            };
+            // SAFETY: OpenProcess returns a valid handle or NULL; TerminateProcess ends the child.
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !h.is_null() {
+                    let _ = TerminateProcess(h, if hard { 1 } else { 0 });
+                    CloseHandle(h);
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (pid, hard);
+        }
+    }
 
     /// Shared, lock-protected supervision state (read/written by the control socket thread).
     #[derive(Clone)]
@@ -52,8 +81,9 @@ mod imp {
             self.stop.store(true, Ordering::SeqCst);
             let p = self.pid.load(Ordering::SeqCst);
             if p != 0 {
-                // SAFETY: p was recorded from a child we spawned; SIGTERM asks the child to stop cleanly.
-                unsafe { libc::kill(p as libc::pid_t, libc::SIGTERM); }
+                // p was recorded from a child we spawned; soft terminate asks the child to stop
+                // cleanly (SIGTERM on Unix, TerminateProcess on Windows).
+                terminate(p, false);
             }
         }
     }
@@ -63,7 +93,11 @@ mod imp {
         stop: Arc<AtomicBool>,
         pid: Arc<AtomicU32>,
         hot_ready: Arc<AtomicBool>,
-        pub(crate) run_sock: String,
+        /// Current child control endpoint (regenerated per child spawn on Windows so a hot
+        /// respawn never collides with a TIME_WAIT socket from the previous child's listener).
+        pub(crate) run_sock: Arc<Mutex<String>>,
+        /// Current child agent endpoint (same per-spawn regeneration on Windows).
+        pub(crate) agent_sock: Arc<Mutex<String>>,
         pub(crate) hot_snap: String,
         config_path: String,
         agent_listen: Option<String>,
@@ -102,14 +136,19 @@ mod imp {
         let wd = cfg.work_dir.trim_end_matches('/').to_string();
         let sock = opts
             .sock_path
-            .unwrap_or_else(|| format!("{wd}/supervise.sock"));
-        let run_sock = format!("{wd}/run.sock");
+            .unwrap_or_else(|| crate::ipc::workdir_endpoint(&wd, "supervise.sock"));
+        let run_sock = crate::ipc::workdir_endpoint(&wd, "run.sock");
         let hot_snap = format!("{wd}/hot.snap");
-        let agent_sock = format!("{wd}/agent.sock");
-        let _ = std::fs::remove_file(&sock);
-        if let Some(d) = std::path::Path::new(&sock).parent() {
-            let _ = std::fs::create_dir_all(d);
+        let agent_sock = crate::ipc::workdir_endpoint(&wd, "agent.sock");
+        // Only Unix domain sockets are files to remove/create the parent directory for; a tcp:
+        // endpoint has no path.
+        if !sock.starts_with("tcp:") {
+            let _ = std::fs::remove_file(&sock);
+            if let Some(d) = std::path::Path::new(&sock).parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
         }
+        let _ = std::fs::create_dir_all(&wd);
         let state = Arc::new(Mutex::new(SupState {
             child_pid: None,
             restarts: 0,
@@ -123,23 +162,20 @@ mod imp {
             stop: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(AtomicU32::new(0)),
             hot_ready: Arc::new(AtomicBool::new(false)),
-            run_sock: run_sock.clone(),
+            run_sock: Arc::new(Mutex::new(run_sock.clone())),
+            agent_sock: Arc::new(Mutex::new(agent_sock.clone())),
             hot_snap: hot_snap.clone(),
             config_path: opts.config_path.clone(),
             agent_listen: opts.agent_listen.clone(),
             agent_token: opts.agent_token.clone(),
         };
-        tracing::info!(
-            sock = %sock,
-            "supervise: control socket listening (EHYP-IPC/1: state|stop|restart|agent)"
-        );
         let state_i = state.clone();
         let stop_i = shared.stop.clone();
         let pid_i = shared.pid.clone();
         let hot_ready_i = shared.hot_ready.clone();
-        let run_sock_i = run_sock.clone();
+        let run_sock_i = shared.run_sock.clone();
+        let agent_sock_i = shared.agent_sock.clone();
         let hot_snap_i = hot_snap.clone();
-        let agent_sock_i = agent_sock.clone();
         crate::ipc::serve(&sock, move |fr| {
             let parsed = serde_json::from_slice::<serde_json::Value>(&fr.payload).ok();
             let last_req = parsed.clone().unwrap_or(serde_json::Value::Null);
@@ -162,7 +198,8 @@ mod imp {
                     // continues from the paused point instead of cold-booting.
                     let mut hot = false;
                     let payload = serde_json::json!({"command":"snapshot","path": hot_snap_i}).to_string();
-                    if let Ok(reply) = crate::ipc::call(&run_sock_i, "snapshot", payload.into_bytes(), Some(std::time::Duration::from_secs(20))) {
+                    let run_ep = run_sock_i.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Ok(reply) = crate::ipc::call(&run_ep, "snapshot", payload.into_bytes(), Some(std::time::Duration::from_secs(20))) {
                         hot = serde_json::from_slice::<serde_json::Value>(&reply.payload)
                             .ok()
                             .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
@@ -181,7 +218,7 @@ mod imp {
                     // Also honour a caller that only kills the child: record a restart request.
                     let _ = &pid_i;
                     if let Some(pid) = p {
-                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL); }
+                        terminate(pid, true);
                     }
                     format!("{{\"ok\":true,\"action\":\"restart\",\"hot\":{hot}}}")
                 }
@@ -191,14 +228,15 @@ mod imp {
                     let p = g.child_pid;
                     drop(g);
                     if let Some(pid) = p {
-                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
+                        terminate(pid, false);
                     }
                     stop_i.store(true, Ordering::SeqCst);
                     easy_hypervisor_vmm::control::mark_process_shutdown();
                     "{\"ok\":true,\"action\":\"stop\"}".to_string()
                 }
                 "agent" => {
-                    match crate::agent_service::request_via_socket(&agent_sock_i, &serde_json::json!({
+                    let agent_ep = agent_sock_i.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    match crate::agent_service::request_via_socket(&agent_ep, &serde_json::json!({
                         "op": last_req.get("op").cloned().unwrap_or(serde_json::Value::Null),
                         "sh": last_req.get("sh").cloned().unwrap_or(serde_json::Value::Null),
                         "argv": last_req.get("argv").cloned().unwrap_or(serde_json::Value::Null),
@@ -216,6 +254,11 @@ mod imp {
                 .unwrap_or(false);
             (ok, reply.into_bytes())
         })?;
+        // `ipc::serve` binds synchronously, so at this point clients can connect.
+        tracing::info!(
+            sock = %sock,
+            "supervise: control socket listening (EHYP-IPC/1: state|stop|restart|agent)"
+        );
         Ok((shared, sock))
     }
 
@@ -226,12 +269,12 @@ mod imp {
             pid,
             hot_ready,
             run_sock,
+            agent_sock,
             hot_snap,
             config_path: path,
             agent_listen,
             agent_token,
         } = shared;
-
         // Supervision loop: (re)spawn the child, wait; relaunch on crash up to max_restarts.
         let mut backoff_ms: u64 = 100;
         loop {
@@ -245,9 +288,37 @@ mod imp {
                     break;
                 }
             }
+            // Per-spawn endpoints: on Unix the stable <work_dir>/*.sock paths are reused; on
+            // Windows a fresh loopback port is picked each spawn so a respawn cannot collide with
+            // a TIME_WAIT listener socket from the previous child.
+            let cfg_text = std::fs::read_to_string(&path).unwrap_or_default();
+            let child_wd = MachineConfig::from_toml(&cfg_text)
+                .map(|c| c.work_dir.trim_end_matches(['/', '\\']).to_string())
+                .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+            let (run_ep, agent_ep) = if cfg!(windows) {
+                let r = crate::ipc::free_tcp_endpoint().unwrap_or_else(|_| {
+                    crate::ipc::workdir_endpoint_for(&child_wd, "run.sock", true)
+                });
+                let a = if agent_listen.is_some() {
+                    crate::ipc::free_tcp_endpoint().unwrap_or_else(|_| {
+                        crate::ipc::workdir_endpoint_for(&child_wd, "agent.sock", true)
+                    })
+                } else {
+                    crate::ipc::workdir_endpoint_for(&child_wd, "agent.sock", true)
+                };
+                (r, a)
+            } else {
+                (
+                    crate::ipc::workdir_endpoint_for(&child_wd, "run.sock", false),
+                    crate::ipc::workdir_endpoint_for(&child_wd, "agent.sock", false),
+                )
+            };
+            *run_sock.lock().unwrap_or_else(|e| e.into_inner()) = run_ep.clone();
+            *agent_sock.lock().unwrap_or_else(|e| e.into_inner()) = agent_ep.clone();
             let mut cmd = std::process::Command::new(&exe);
             cmd.arg("run").arg("--config").arg(&path);
-            cmd.arg("--ctrl-sock").arg(&run_sock);
+            cmd.arg("--ctrl-sock").arg(&run_ep);
+            cmd.arg("--agent-sock").arg(&agent_ep);
             if hot_ready.swap(false, Ordering::SeqCst) {
                 cmd.arg("--restore").arg(&hot_snap);
                 tracing::info!(snapshot = %hot_snap, "supervise: respawning VM with snapshot restore (hot restart)");
@@ -338,48 +409,14 @@ mod imp {
             std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
             backoff_ms = (backoff_ms * 2).min(2000); // exponential backoff, cap 2s
         }
-        let _ = std::fs::remove_file(&sock);
+        if !sock.starts_with("tcp:") {
+            let _ = std::fs::remove_file(&sock);
+        }
     }
 }
-#[cfg(unix)]
 pub(crate) use imp::{Handle, Options, run_blocking, spawn};
 
-/// Windows: process supervision over Unix control sockets is not implemented. The stub keeps the
-/// CLI shape so `run`/`serve` (in-process VM) compile and work.
-#[cfg(not(unix))]
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-#[cfg(not(unix))]
-use std::sync::Arc;
-
-#[cfg(not(unix))]
-#[allow(dead_code)]
-pub(crate) struct Options {
-    pub config_path: String,
-    pub sock_path: Option<String>,
-    pub max_restarts: u32,
-    pub agent_listen: Option<String>,
-    pub agent_token: String,
-}
-#[cfg(not(unix))]
-pub(crate) struct Handle {
-    pub pid: Arc<AtomicU32>,
-    pub stop: Arc<AtomicBool>,
-}
-#[cfg(not(unix))]
-impl Handle {
-    pub(crate) fn shutdown(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
-}
-#[cfg(not(unix))]
-pub(crate) fn run_blocking(_opts: Options) -> anyhow::Result<()> {
-    Err(anyhow::anyhow!("supervise requires Unix control sockets (EHYP-IPC/1); run the VM with `ehyp run --config ...` on Windows"))
-}
-#[cfg(not(unix))]
-pub(crate) fn spawn(_opts: Options) -> anyhow::Result<Handle> {
-    Err(anyhow::anyhow!("supervise requires Unix control sockets (EHYP-IPC/1); not available on Windows"))
-}
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::imp::*;
     use super::*;
@@ -406,15 +443,51 @@ mod tests {
             agent_token: String::new(),
         })
         .unwrap();
-        assert!(std::path::Path::new(&sock).exists(), "control socket bound");
-        assert_eq!(sock, format!("{}/supervise.sock", dir.display()));
-        assert_eq!(shared.run_sock, format!("{}/run.sock", dir.display()));
+        assert_eq!(sock, crate::ipc::workdir_endpoint(&dir.display().to_string(), "supervise.sock"));
+        assert_eq!(
+            *shared.run_sock.lock().unwrap(),
+            crate::ipc::workdir_endpoint(&dir.display().to_string(), "run.sock")
+        );
         assert_eq!(shared.hot_snap, format!("{}/hot.snap", dir.display()));
+        if !sock.starts_with("tcp:") {
+            assert!(std::path::Path::new(&sock).exists(), "control socket bound");
+        }
         // state replies over the unified IPC frame with the initial phase.
         let reply = crate::ipc::call(&sock, "state", br#"{"command":"state"}"#.to_vec(), Some(std::time::Duration::from_secs(2))).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&reply.payload).unwrap();
         assert_eq!(v["phase"], "starting");
         assert_eq!(v["max_restarts"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Windows transport shape: an explicit loopback TCP control endpoint (`--sock tcp:...`)
+    /// works through the same setup/serve/call path on every platform.
+    #[test]
+    fn setup_accepts_tcp_control_endpoint() {
+        let dir = std::env::temp_dir().join(format!("ehyp-sup-tcp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = format!(
+            "machine = \"microvm\"\nwork_dir = \"{}\"\nserial_log = \"{}/s.log\"\nkernel = \"/nonexistent\"\n",
+            dir.display(), dir.display()
+        );
+        let cfg_path = dir.join("m.toml");
+        std::fs::write(&cfg_path, cfg).unwrap();
+        let ep = crate::ipc::free_tcp_endpoint().unwrap();
+        let (shared, sock) = setup(Options {
+            config_path: cfg_path.to_string_lossy().into_owned(),
+            sock_path: Some(ep.clone()),
+            max_restarts: 1,
+            agent_listen: None,
+            agent_token: String::new(),
+        })
+        .unwrap();
+        assert_eq!(sock, ep);
+        assert!(shared.run_sock.lock().unwrap().starts_with("tcp:") == cfg!(windows));
+        let reply = crate::ipc::call(&sock, "state", br#"{"command":"state"}"#.to_vec(), Some(std::time::Duration::from_secs(2))).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&reply.payload).unwrap();
+        assert_eq!(v["phase"], "starting");
+        // stop lets the (not yet started) loop end cleanly if it were running.
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

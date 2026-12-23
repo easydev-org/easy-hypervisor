@@ -96,6 +96,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-net.cpio.gz net
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-hot.cpio.gz hot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/mk-virtio-blk-disk.py C:\ehyp-guest\disk.img 16
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # OVMF (x64 code.fd + vars.fd) for the q35 UEFI smoke, from the rust-osdev
@@ -328,6 +330,118 @@ jobs:
             if (-not $srv.HasExited) { try { $srv.Kill() } catch {} }
           }
           if ($rc -ne 0) { exit $rc }
+
+      - name: Windows supervise hot restart (snapshot -> terminate child -> respawn --restore, control over tcp)
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-hot"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          $toml = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd-hot.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+
+          # Pick a free loopback port for the supervisor's EHYP-IPC/1 control endpoint.
+          $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
+          $ep = "tcp:127.0.0.1:$port"
+          Write-Host "supervise endpoint: $ep"
+
+          function Get-Serial {
+            if (Test-Path "$wd\serial.log") {
+              return ((Get-Content -Raw -ErrorAction SilentlyContinue "$wd\serial.log") -replace "`0","")
+            }
+            return ""
+          }
+          function Get-LastTick {
+            $t = Get-Serial
+            $m = [regex]::Matches($t, "EHYP_TICK (\d+)")
+            if ($m.Count -gt 0) { return [int]$m[$m.Count-1].Groups[1].Value }
+            return 0
+          }
+          function Wait-For([scriptblock]$ok, [int]$secs = 120) {
+            $deadline = (Get-Date).AddSeconds($secs)
+            while ((Get-Date) -lt $deadline) {
+              if (& $ok) { return $true }
+              Start-Sleep -Milliseconds 300
+            }
+            return $false
+          }
+
+          $env:EHYP_WHPX_TRACE = "1"
+          $sup = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("supervise","--config","$wd\m.toml","--sock",$ep) `
+                -RedirectStandardOutput "$wd\sup.out" -RedirectStandardError "$wd\sup.err" -PassThru -NoNewWindow
+          $pass = $false
+          try {
+            $ok1 = Wait-For { (Get-Serial) -match "EHYP_TICK 3" } 120
+            if (-not $ok1) {
+              Write-Host "HOT FAIL: guest never reached EHYP_TICK 3"
+            } else {
+              # Let the counter advance to a stable pre-restart value.
+              Start-Sleep -Milliseconds 1500
+              $pre = Get-LastTick
+              Write-Host "guest up under supervise, pre-restart tick=$pre"
+              $state = & python scripts/ehyp-ipc.py $ep '{"command":"state"}' 20
+              Write-Host "state: $state"
+              $reply = & python scripts/ehyp-ipc.py $ep '{"command":"restart"}' 40
+              $rc = $LASTEXITCODE
+              Write-Host "restart reply: $reply"
+              if ($rc -ne 0 -or $reply -notmatch '"hot":true') {
+                Write-Host "HOT FAIL: restart was not hot (rc=$rc)"
+              } else {
+                # The respawned child truncates serial.log; wait for a tick strictly past the
+                # pre-restart value, with no fresh EHYP_HOT_OK (that would be a cold boot).
+                # Require BOTH: the old process's serial log was truncated by the respawned child
+                # (no EHYP_HOT_OK in it anymore) AND a tick strictly past the pre-restart value was
+                # written. The first condition rules out reading a stale tick the old process wrote
+                # between the snapshot and the kill.
+                $ok2 = Wait-For {
+                  $t = Get-Serial
+                  ($t -notmatch "EHYP_HOT_OK") -and ($t -match "EHYP_TICK ") -and ((Get-LastTick) -gt $pre)
+                } 90
+                $post = Get-LastTick
+                $txt = Get-Serial
+                Start-Sleep -Milliseconds 1200
+                $txt = Get-Serial
+                $post = Get-LastTick
+                if (-not $ok2) {
+                  Write-Host "HOT FAIL: restored guest did not continue ticking (pre=$pre post=$post)"
+                } elseif ($txt -match "EHYP_HOT_OK") {
+                  Write-Host "HOT FAIL: EHYP_HOT_OK re-appeared after restart (cold boot, not restore)"
+                } else {
+                  $st2 = & python scripts/ehyp-ipc.py $ep '{"command":"state"}' 20
+                  Write-Host "post-restart state: $st2"
+                  $pass = $true
+                  Write-Host "WHPX SUPERVISE HOT RESTART PASS: tick $pre -> $post, no cold-boot marker"
+                }
+              }
+            }
+          } finally {
+            # Ask the supervisor to stop (ends the child and the leader).
+            try { & python scripts/ehyp-ipc.py $ep '{"command":"stop"}' 20 | Out-Null } catch {}
+            Start-Sleep -Milliseconds 800
+            if (-not $sup.HasExited) { try { $sup.Kill() } catch {} }
+          }
+          Write-Host "--- sup.out (tail) ---"
+          if (Test-Path "$wd\sup.out") { Get-Content "$wd\sup.out" -Tail 25 }
+          Write-Host "--- sup.err (tail) ---"
+          if (Test-Path "$wd\sup.err") { Get-Content "$wd\sup.err" -Tail 25 }
+          Write-Host "--- serial (filtered) ---"
+          $t = Get-Serial
+          $t = $t -replace "`e\[[0-9;?=]*[A-Za-z]",""
+          Write-Host ($t -split "`n" | Select-Object -Last 20 | Out-String)
+          if (-not $pass) { Write-Error "WHPX supervise hot-restart smoke failed"; exit 1 }
 
       - name: Windows unsupported-config rejection (explicit platform errors, no silent downgrade)
         shell: pwsh

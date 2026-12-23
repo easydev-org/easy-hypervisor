@@ -172,6 +172,45 @@ enum Addr {
     Tcp(std::net::SocketAddr),
 }
 
+/// Stable local control endpoint for a per-VM artifact under `work_dir`.
+///
+/// Unix: `<work_dir>/<name>` (a Unix domain socket path).
+/// Windows: `tcp:127.0.0.1:<port>`, with the port derived from `work_dir` + `name` (FNV-1a over the
+/// path, range 20000..=49999) so a leader and its `run` child agree on `supervise` / `agent` /
+/// `run` endpoints without passing every address explicitly. Each VM owns its work_dir, so the
+/// derivative is stable across restarts of the same VM.
+pub(crate) fn workdir_endpoint(work_dir: &str, name: &str) -> String {
+    workdir_endpoint_for(work_dir, name, cfg!(not(unix)))
+}
+
+/// See [`workdir_endpoint`]; `tcp = true` selects the Windows-style loopback TCP endpoint so the
+/// derivation is unit-testable on Unix.
+pub(crate) fn workdir_endpoint_for(work_dir: &str, name: &str, tcp: bool) -> String {
+    let wd = work_dir.trim_end_matches(['/', '\\']);
+    if !tcp {
+        return format!("{wd}/{name}");
+    }
+    let key = format!("{wd}/{name}");
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let port = 20000 + (h % 30000) as u16;
+    format!("tcp:127.0.0.1:{port}")
+}
+
+/// Pick a currently-free loopback TCP endpoint (`tcp:127.0.0.1:<port>`). Used for tests and for
+/// callers that want an explicit non-default endpoint (e.g. the WHPX `supervise` smoke passes
+/// `--sock tcp:127.0.0.1:<port>`); the default per-VM endpoints use [`workdir_endpoint`].
+#[allow(dead_code)]
+pub(crate) fn free_tcp_endpoint() -> io::Result<String> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = l.local_addr()?.port();
+    drop(l);
+    Ok(format!("tcp:127.0.0.1:{port}"))
+}
+
 fn parse_addr(s: &str) -> io::Result<Addr> {
     if let Some(rest) = s.strip_prefix("tcp:") {
         let sa: std::net::SocketAddr = rest.parse().map_err(|e| {
@@ -367,6 +406,37 @@ where
                 })?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn windows_style_endpoint_is_stable_and_loopback_tcp() {
+        let a = workdir_endpoint_for("C:/ehyp/work", "supervise.sock", true);
+        let b = workdir_endpoint_for("C:/ehyp/work/", "supervise.sock", true);
+        assert_eq!(a, b, "trailing slash must not change the endpoint");
+        assert!(a.starts_with("tcp:127.0.0.1:"), "got {a}");
+        let port: u16 = a.rsplit(':').next().unwrap().parse().unwrap();
+        assert!((20000..50000).contains(&port), "port {port} out of range");
+        let other = workdir_endpoint_for("C:/ehyp/work", "agent.sock", true);
+        assert_ne!(a, other);
+        // Unix-style endpoint stays a path under the work_dir.
+        assert_eq!(
+            workdir_endpoint_for("/tmp/ehyp/work", "agent.sock", false),
+            "/tmp/ehyp/work/agent.sock"
+        );
+    }
+
+    #[test]
+    fn free_tcp_endpoint_roundtrips_over_tcp_transport() {
+        let ep = free_tcp_endpoint().unwrap();
+        serve(&ep, |fr| (true, fr.payload.clone())).unwrap();
+        let r = call(&ep, "ping", b"{}".to_vec(), Some(Duration::from_secs(3))).unwrap();
+        assert!(r.ok);
+        assert_eq!(r.payload_str(), "{}");
     }
 }
 

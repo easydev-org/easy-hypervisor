@@ -225,7 +225,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     #[cfg(feature = "agent-protocol")]
     if !fork {
         if let (Some(l), Some(c)) = (&agent_listener, &config) {
-            let sock = format!("{}/agent.sock", c.work_dir.trim_end_matches('/'));
+            let sock = crate::ipc::workdir_endpoint(c.work_dir.trim_end_matches('/'), "agent.sock");
             if let Err(e) = crate::agent_service::AgentService::serve_socket(l.clone(), sock) {
                 tracing::warn!(err = %e, "serve: agent.sock exposure failed (in-process agent still works)");
             }
@@ -274,7 +274,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             // restart-on-crash / hot restart.
             let handle = supervisor::spawn(supervisor::Options {
                 config_path: cfg_path.clone(),
-                sock_path: Some(format!("{wd}/supervise.sock")),
+                sock_path: Some(crate::ipc::workdir_endpoint(&wd, "supervise.sock")),
                 max_restarts: 5,
                 agent_listen: agent_listen.clone(),
                 agent_token: agent_token.clone(),
@@ -282,8 +282,8 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("serve --fork: start supervisor: {e}"))?;
             tracing::info!("serve --fork: VM runs in isolated child forked by leader (fault isolation)");
             daemon::set_fork_backend(Some(std::sync::Arc::new(daemon::ForkBackend {
-                agent_sock: format!("{wd}/agent.sock"),
-                ctrl_sock: format!("{wd}/supervise.sock"),
+                agent_sock: crate::ipc::workdir_endpoint(&wd, "agent.sock"),
+                ctrl_sock: crate::ipc::workdir_endpoint(&wd, "supervise.sock"),
                 handle,
             })));
         } else {
@@ -566,6 +566,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     let mut agent_token = String::new();
     let mut seccomp = false;
     let mut ctrl_sock: Option<String> = None;
+    let mut agent_sock_override: Option<String> = None;
     let mut restore_path: Option<String> = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -576,6 +577,9 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             // Child control socket (EHYP-IPC/1): state / snapshot / pause / resume, used by `supervise`
             // for hot restart (save -> respawn -> restore).
             "--ctrl-sock" => ctrl_sock = it.next(),
+            // Leader-selected agent data-plane endpoint (supervise passes a fresh one per child
+            // spawn on Windows; defaults to the per-work_dir endpoint).
+            "--agent-sock" => agent_sock_override = it.next(),
             // Restore the VM from a snapshot file at startup (run loop services the load while paused).
             "--restore" => restore_path = it.next(),
             // DATA-PLANE agent channel: the VM child (this process) owns the guest-facing TCP
@@ -649,7 +653,9 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     // loop so the guest's agent can dial out the moment it boots.
     #[cfg(feature = "agent-protocol")]
     let _agent_service = if let Some(addr) = &agent_listen {
-        let sock_path = format!("{}/agent.sock", config.work_dir.trim_end_matches('/'));
+        let sock_path = agent_sock_override
+            .clone()
+            .unwrap_or_else(|| crate::ipc::workdir_endpoint(config.work_dir.trim_end_matches('/'), "agent.sock"));
         match crate::agent_service::AgentService::start(addr, agent_token.clone(), sock_path.clone()) {
             Ok(svc) => {
                 tracing::info!(listen = ?svc.listen_addr, sock = %svc.sock_path,
