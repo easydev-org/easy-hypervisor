@@ -139,6 +139,7 @@ jobs:
           cmdline = "console=ttyS0 loglevel=7 initcall_debug ignore_loglevel"
           "@
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          $env:EHYP_WHPX_TRACE = "1"
           pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_SMP_OK 2" -BadMarker "EHYP_SMP_FAIL"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
