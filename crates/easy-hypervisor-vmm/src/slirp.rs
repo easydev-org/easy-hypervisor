@@ -192,6 +192,11 @@ impl Slirp {
         }
     }
 
+    /// Host DNS resolver currently used for guest queries to 10.0.2.3:53.
+    pub fn dns_server(&self) -> Option<SocketAddr> {
+        self.dns_server
+    }
+
     pub fn set_dns_server(&mut self, addr: Option<SocketAddr>) {
         if addr.is_some() {
             self.dns_server = addr;
@@ -497,19 +502,70 @@ impl Slirp {
     }
 }
 
-/// Read the first nameserver from /etc/resolv.conf (IPv4, port 53).
+/// Host DNS resolver for guest queries to 10.0.2.3:53.
+///
+/// Unix: the first IPv4 `nameserver` in /etc/resolv.conf. Windows: the first DNS server of the
+/// active network parameters via `GetNetworkParams` (iphlpapi), so a guest's DHCP-advertised
+/// resolver 10.0.2.3 actually resolves without an explicit `[network] dns` override. Returns None
+/// when no IPv4 resolver can be discovered (the guest then gets a clear DNS timeout).
 fn default_dns_server() -> Option<SocketAddr> {
-    let text = std::fs::read_to_string("/etc/resolv.conf").ok()?;
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("nameserver") {
-            let addr = rest.trim();
-            if let Ok(ip) = addr.parse::<Ipv4Addr>() {
-                return Some(SocketAddr::V4(SocketAddrV4::new(ip, 53)));
+    #[cfg(not(windows))]
+    {
+        let text = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("nameserver") {
+                let addr = rest.trim();
+                if let Ok(ip) = addr.parse::<Ipv4Addr>() {
+                    return Some(SocketAddr::V4(SocketAddrV4::new(ip, 53)));
+                }
             }
         }
+        None
     }
-    None
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetNetworkParams, FIXED_INFO_W2KSP1,
+        };
+        // First call gets the required buffer size (ERROR_BUFFER_OVERFLOW == 111).
+        let mut size: u32 = 0;
+        // SAFETY: null fixed-info pointer with a valid size out-parameter is the documented
+        // size-query call.
+        let rc = unsafe { GetNetworkParams(std::ptr::null_mut(), &mut size) };
+        if rc != 111 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        // SAFETY: buf is `size` bytes, as GetNetworkParams expects.
+        let rc = unsafe { GetNetworkParams(buf.as_mut_ptr() as *mut FIXED_INFO_W2KSP1, &mut size) };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: buf is aligned enough for FIXED_INFO_W2KSP1 (heap allocation) and initialized by
+        // the successful call.
+        let info = unsafe { &*(buf.as_ptr() as *const FIXED_INFO_W2KSP1) };
+        let mut node: *const _ = &info.DnsServerList;
+        // Walk the linked list of DNS server strings; take the first IPv4 address.
+        for _ in 0..8 {
+            if node.is_null() {
+                break;
+            }
+            // SAFETY: node points into the GetNetworkParams buffer (or its list entries).
+            let n = unsafe { &*node };
+            let raw: [u8; 16] = unsafe { std::mem::transmute(n.IpAddress.String) };
+            let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+            if let Ok(text) = std::str::from_utf8(&raw[..end]) {
+                if let Ok(ip) = text.parse::<Ipv4Addr>() {
+                    return Some(SocketAddr::V4(SocketAddrV4::new(ip, 53)));
+                }
+            }
+            // Sibling entries live in a separate allocation only for some providers; Next is
+            // null for the single-entry list GetNetworkParams returns. Stop otherwise.
+            node = n.Next as *const _;
+        }
+        None
+    }
 }
 
 /// Build an Ethernet+IPv4+UDP frame.

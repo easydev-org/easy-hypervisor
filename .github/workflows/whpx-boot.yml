@@ -98,6 +98,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-hot.cpio.gz hot
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-dhcp.cpio.gz dhcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-mq.cpio.gz mq
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/mk-virtio-blk-disk.py C:\ehyp-guest\disk.img 16
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # OVMF (x64 code.fd + vars.fd) for the q35 UEFI smoke, from the rust-osdev
@@ -769,6 +773,70 @@ jobs:
           if (Test-Path "$wdm\sup.err") { Get-Content "$wdm\sup.err" -Tail 25 }
           if (-not $pass2) { Write-Error "WHPX serve --multi smoke failed"; exit 1 }
 
+      - name: "Windows virtio-net DHCP + DNS via slirp (udhcpc lease 10.0.2.15/24, resolve through 10.0.2.3)"
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-dhcp"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          $toml = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd-dhcp.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          [network]
+          device = "virtio-net"
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          # No [network] dns: on Windows the VMM discovers the host resolver via GetNetworkParams
+          # (iphlpapi); the guest gets 10.0.2.3 from DHCP and slirp rewrites it to the host resolver.
+          pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_DHCP_OK" -BadMarker "EHYP_DHCP_FAIL" -TimeoutSec 180
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "WHPX VIRTIO-NET DHCP+DNS PASS: udhcpc lease + gateway + DNS 10.0.2.3, name resolved"
+
+      - name: "Windows virtio-net multi-queue (queue_pairs = 2, vcpus = 2: rx/tx pair 1 up + traffic works)"
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-mq"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          $toml = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 2
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd-mq.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          [network]
+          device = "virtio-net"
+          queue_pairs = 2
+          forward = ["tcp:8080:127.0.0.1:18080"]
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          $srv = Start-Process -FilePath "python" -ArgumentList @("scripts/echo-server.py","18080") `
+                -RedirectStandardOutput "$wd\echo.out" -RedirectStandardError "$wd\echo.err" -PassThru -NoNewWindow
+          Start-Sleep -Milliseconds 800
+          try {
+            pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_MQ_OK" -BadMarker "EHYP_MQ_FAIL" -TimeoutSec 180
+            $rc = $LASTEXITCODE
+          } finally {
+            if (-not $srv.HasExited) { try { $srv.Kill() } catch {} }
+          }
+          if ($rc -ne 0) { exit $rc }
+          Write-Host "WHPX VIRTIO-NET MULTI-QUEUE PASS: Linux brought up rx-1/tx-1 and traffic over the NIC worked"
+
       - name: upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -817,6 +885,14 @@ jobs:
             C:\ehyp-run-efi\run.err
             C:\ehyp-run-efi\serial.log
             C:\ehyp-run-efi\m.toml
+            C:\ehyp-run-dhcp\run.out
+            C:\ehyp-run-dhcp\run.err
+            C:\ehyp-run-dhcp\serial.log
+            C:\ehyp-run-dhcp\m.toml
+            C:\ehyp-run-mq\run.out
+            C:\ehyp-run-mq\run.err
+            C:\ehyp-run-mq\serial.log
+            C:\ehyp-run-mq\m.toml
             C:\ehyp-run-servefork\sup.out
             C:\ehyp-run-servefork\sup.err
             C:\ehyp-run-servefork\serial.log

@@ -520,8 +520,9 @@ pub struct Network {
     /// `udp:<guest_port>:<host>:<port>` (e.g. `tcp:8080:127.0.0.1:80`).
     #[serde(default)]
     pub forward: Vec<String>,
-    /// Override the host DNS resolver used for guest queries to 10.0.2.3:53 (default: first
-    /// nameserver in /etc/resolv.conf).
+    /// Override the host DNS resolver used for guest queries to 10.0.2.3:53 (default: the host
+    /// resolver discovered automatically: the first nameserver in /etc/resolv.conf on Unix, or the
+    /// active DNS server from GetNetworkParams on Windows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<String>,
 }

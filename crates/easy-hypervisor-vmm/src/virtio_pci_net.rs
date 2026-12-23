@@ -25,7 +25,12 @@ const BAR0_SIZE: u64 = 0x4000;
 // driver that wants a dedicated config vector plus one per queue (illumos vioif, OpenBSD vio) has
 // enough; queue_msix_vector only indexes 0/1 so unused entries are harmless.
 const MSIX_PBA_BAR_OFFSET: u64 = 0x1000;
+/// MSI-X table entries exposed by the NIC. qemu sizes this from the queue count (2 per queue pair
+/// + config + spare); our previous fixed 4 meant a guest with `queue_pairs = 2` (6 queues + config
+/// = 7 vectors) lost vectors 4..6 (Linux mapped them to NO_VECTOR), so TX/RX on the extra queues
+/// got no interrupt. Keep a hard ceiling and size the table from the actual queue count in `new`.
 const MSIX_ENTRIES: usize = 4;
+const MSIX_ENTRIES_MAX: usize = 20; // up to 8 pairs (16 data queues) + ctrl + config + spare
 const MSIX_PBA_SIZE: u64 = 0x1000;
 const MSIX_BAR_SIZE: u64 = MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE;
 // Where the MSI-X capability lives in config space (last in the vendor cap chain).
@@ -41,7 +46,8 @@ pub struct VirtioPciNet {
     // MSI-X state. This device offers MSI-X and keeps INTx as a fallback; the guest driver chooses.
     msix_enable: bool,
     msix_function_mask: bool,
-    msix_table: [MsixEntry; MSIX_ENTRIES],
+    /// MSI-X table, sized to the device's queue count (see `MSIX_ENTRIES_MAX`).
+    msix_table: Vec<MsixEntry>,
     /// Per-queue MSI-X vector the driver mapped (0xffff = none).
     queue_msix_vector: Vec<u16>,
     /// Pending MSIs (address, data) to deliver via KVM_SIGNAL_MSI; drained by the run loop. A QUEUE,
@@ -98,7 +104,7 @@ impl VirtioPciNet {
             msix_config: 0xffff,
             msix_enable: false,
             msix_function_mask: false,
-            msix_table: [MsixEntry::default(); MSIX_ENTRIES],
+            msix_table: vec![MsixEntry::default(); ((pairs as usize) * 2 + 2).min(MSIX_ENTRIES_MAX)],
             queue_msix_vector: vec![0xffff; (pairs as usize) * 2 + 1],
             pending_msi: Vec::new(),
             legacy_mode: false,
@@ -199,7 +205,9 @@ impl VirtioPciNet {
         if self.iommu.is_some() && self.core.tp.device_features_sel == 1 {
             dfw |= 1 << 1; // VIRTIO_F_ACCESS_PLATFORM (bit 33)
         }
-        let num_q: u16 = 3;
+        // num_queues = 2*queue_pairs data queues + 1 control queue (was hardcoded 3, so a
+        // multi-queue guest saw only 3 queues in the common config and never set up pair 1).
+        let num_q: u16 = self.core.queues.len() as u16;
         pc::read_common(&st, dfw, num_q, snap, off, data);
     }
 
@@ -228,7 +236,7 @@ impl VirtioPciNet {
             CommonWrite::SetQueueSize(n) => self.core.queues[qi].set_num((n as u32).min(QUEUE_MAX)),
             CommonWrite::SetQueueReady(en) => self.core.queues[qi].set_ready(en),
             CommonWrite::SetQueueMsixVector(v) => {
-                self.queue_msix_vector[qi] = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
+                self.queue_msix_vector[qi] = if (v as usize) < self.msix_table.len() { v } else { 0xffff };
             }
             CommonWrite::SetQueueAddr { which, high, word } => {
                 let q = &mut self.core.queues[qi];
@@ -242,7 +250,7 @@ impl VirtioPciNet {
                     0x10 => {
                         if data.len() >= 2 {
                             let v = pc::u16_at(data);
-                            self.msix_config = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
+                            self.msix_config = if (v as usize) < self.msix_table.len() { v } else { 0xffff };
                         } else if let Some(b) = data.first() {
                             self.msix_config = (self.msix_config & 0xff00) | *b as u16;
                         }
@@ -469,12 +477,12 @@ impl VirtioPciNet {
             }
             0x14..=0x15 if self.msix_enable => {
                 let v = pc::u16_at(data);
-                self.msix_config = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
+                self.msix_config = if (v as usize) < self.msix_table.len() { v } else { 0xffff };
             }
             0x16..=0x17 if self.msix_enable => {
                 let v = pc::u16_at(data);
                 let qi = (self.legacy_queue_select as usize).min(self.core.queues.len() - 1);
-                self.queue_msix_vector[qi] = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
+                self.queue_msix_vector[qi] = if (v as usize) < self.msix_table.len() { v } else { 0xffff };
             }
             0x12 => {
                 if !data.is_empty() {
@@ -518,7 +526,8 @@ impl PciDeviceInfo for VirtioPciNet {
         self.msix_config = 0xffff;
         self.msix_enable = false;
         self.msix_function_mask = false;
-        self.msix_table = [MsixEntry::default(); MSIX_ENTRIES];
+        let n_entries = self.msix_table.len();
+        self.msix_table = vec![MsixEntry::default(); n_entries];
         self.queue_msix_vector = vec![0xffff; nq];
         self.pending_msi.clear();
         self.legacy_irq = false;
@@ -640,7 +649,7 @@ impl PciDeviceInfo for VirtioPciNet {
         Some(pc::build_caps(
             self.modern_bar_index(),
             self.msix_bar_index(),
-            MSIX_ENTRIES as u16,
+            self.msix_table.len() as u16,
             self.msix_enable,
             self.msix_function_mask,
             !self.no_msix,
@@ -653,7 +662,7 @@ impl PciDeviceInfo for VirtioPciNet {
         }
         let mbar = self.msix_bar_index();
         if off >= MSIX_CAP_AT && off < MSIX_CAP_AT + 12 {
-            let c = pc::msix_cap(mbar, MSIX_ENTRIES as u16, self.msix_enable, self.msix_function_mask);
+            let c = pc::msix_cap(mbar, self.msix_table.len() as u16, self.msix_enable, self.msix_function_mask);
             return Some(c[(off - MSIX_CAP_AT) as usize]);
         }
         None
@@ -739,7 +748,7 @@ impl PciDeviceInfo for VirtioPciNet {
         let Some(core) = r.bytes() else { return false; };
         if !self.core.restore_bytes(core) { return false; }
         let (Some(qs), Some(mc), Some(me), Some(mfm)) = (r.u16(), r.u16(), r.bool(), r.bool()) else { return false; };
-        let mut table = self.msix_table;
+        let mut table = self.msix_table.clone();
         if !pc::read_msix(&mut r, &mut table) { return false; }
         let Some(nv) = r.u32() else { return false; };
         if nv as usize != self.queue_msix_vector.len() { return false; }
@@ -788,6 +797,12 @@ impl VirtioPciNet {
         {
             return false;
         }
+        // Remember each active RX queue's used index so asynchronous delivery can signal the
+        // queue(s) that actually advanced (not always queue 0: a multi-queue guest gives pair 1 its
+        // own MSI-X vector; signaling only vector 0 left frames queued on pair 1 until some
+        // unrelated exit).
+        let n = (self.core.active_rx_pairs as usize).clamp(1, self.core.queue_pairs as usize);
+        let before: Vec<u16> = (0..n).map(|p| self.core.queues[p * 2].indices().1).collect();
         let mut delivered = self.core.pump_forwarder(mem);
         // REAL TAP: deliver frames the host reader thread received into the guest RX queue.
         if self.core.pump_tap_rx(mem) {
@@ -807,9 +822,12 @@ impl VirtioPciNet {
                 self.legacy_isr |= 1;
                 self.legacy_irq = true;
             } else if self.msix_enable {
-                // Asynchronous host->guest delivery (allocated without a guest TX notify): raise the
-                // receiveq completion ourselves when MSI-X is in use.
-                self.raise_queue_msix(0);
+                for p in 0..n {
+                    let q = p * 2;
+                    if self.core.queues[q].indices().1 != before[p] {
+                        self.raise_queue_msix(q);
+                    }
+                }
             }
         }
         delivered
@@ -943,5 +961,32 @@ mod tests {
         assert_eq!(br.read_config(0, 5, 0, 0x34, 1) & 0xff, 0x40);
         // MSI-X capability present at 0x84.
         assert_eq!(br.read_config(0, 5, 0, 0x84, 1) & 0xff, 0x11, "MSI-X cap id");
+    }
+
+    /// A multi-queue NIC exposes 2*pairs+1 queues in the common config and enough MSI-X table
+    /// entries for every queue plus config (qemu: 2*pairs+2). The old fixed 3 queues / 4 vectors
+    /// meant a `queue_pairs = 2` guest could not set up pair 1 and REQ_NUM_QUEUES reported 3.
+    #[test]
+    fn mq_exposes_all_queues_and_enough_msix_vectors() {
+        use crate::pci::PciDevice;
+        let mut d = VirtioPciNet::new_with_pairs(18, 2);
+        // 2 pairs -> 5 queues (rx0,tx0,rx1,tx1,ctrl); config reads num_queues at 0x12.
+        let mut common = vec![0u8; 0x40];
+        d.mmio_read(1, 0x00, &mut common);
+        assert_eq!(u16::from_le_bytes([common[0x12], common[0x13]]), 5, "num_queues = 2*pairs+1");
+        // MSI-X message control table size field = entries - 1: 2*2+2 = 6 entries -> 5.
+        let mc = d.config_read(0x84 + 2).unwrap() as u16 | ((d.config_read(0x84 + 3).unwrap() as u16) << 8);
+        assert_eq!(mc & 0x7ff, 5, "MSI-X table has 2*pairs+2 entries");
+        // Queue 4 (ctrl) must accept vector 4 (was NO_VECTOR with the fixed 4-entry table).
+        let m = vm_memory::GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x10_0000)]).unwrap();
+        d.mmio_write(1, 0x16, &4u16.to_le_bytes(), &m);
+        d.mmio_write(1, 0x1a, &4u16.to_le_bytes(), &m);
+        let mut snap = vec![0u8; 0x40];
+        d.mmio_read(1, 0x00, &mut snap);
+        assert_eq!(u16::from_le_bytes([snap[0x1a], snap[0x1b]]), 4, "queue_msix_vector 4 stored");
+        // A single-pair NIC keeps the compact 4-entry table (2+2).
+        let d1 = VirtioPciNet::new(18);
+        let mc1 = d1.config_read(0x84 + 2).unwrap() as u16 | ((d1.config_read(0x84 + 3).unwrap() as u16) << 8);
+        assert_eq!(mc1 & 0x7ff, 3, "1 pair -> 4 entries");
     }
 }

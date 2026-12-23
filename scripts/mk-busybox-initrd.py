@@ -12,6 +12,12 @@ Modes (what the guest init asserts; the workflow greps the matching marker):
   hot             print EHYP_HOT_OK once, then loop printing EHYP_TICK <n> every second
                   (for the supervise hot-restart smoke: the restored guest must NOT print
                   EHYP_HOT_OK again and must continue from the pre-restart tick).
+  mq              require Linux to bring up 2 queue pairs (rx-0/rx-1/tx-0/tx-1) on the
+                  virtio-net device, then run DHCP + a TCP echo request to the slirp
+                  forwarder and print EHYP_MQ_OK (or EHYP_MQ_FAIL with the queue list).
+  dhcp            run busybox udhcpc on eth0 against the slirp DHCP server, require
+                  lease 10.0.2.15 + gateway 10.0.2.2 + DNS 10.0.2.3 from the lease, then
+                  resolve a name through 10.0.2.3 and print EHYP_DHCP_OK / EHYP_DHCP_FAIL.
   net             bring eth0 up (10.0.2.15/24, gateway 10.0.2.2), connect to the slirp
                   forward 10.0.2.2:8080, expect the host echo server to answer
                   EHYP_NET_OK; prints EHYP_NET_OK or EHYP_NET_FAIL.
@@ -163,7 +169,105 @@ while true; do
 done
 """
 
-INITS = {"base": _base, "smp": _smp, "disk": _disk, "snap": _snap, "net": _net, "hot": _hot}
+_dhcp = b"""#!/bin/sh
+/bin/busybox mount -t proc none /proc 2>/dev/null || true
+/bin/busybox mount -t sysfs none /sys 2>/dev/null || true
+echo "EHYP_DHCP_START" > /dev/console
+i=0
+while [ $i -lt 100 ]; do
+  [ -e /sys/class/net/eth0 ] && break
+  /bin/busybox sleep 0.1
+  i=$((i+1))
+done
+if [ ! -e /sys/class/net/eth0 ]; then
+  echo "EHYP_DHCP_FAIL no eth0" > /dev/console
+  /bin/busybox poweroff -f
+fi
+/bin/busybox ip link set eth0 up 2>/dev/null
+# Busybox's default udhcpc script lives outside the initramfs; install a minimal one that
+# applies the lease (address + default route + resolver) like the stock script does.
+cat > /etc/udhcpc.script <<'SCRIPT'
+#!/bin/sh
+case "$1" in
+  deconfig) /bin/busybox ip addr flush dev $interface 2>/dev/null ;;
+  bound|renew)
+    /bin/busybox ip addr add $ip/$mask dev $interface
+    [ -n "$router" ] && /bin/busybox ip route add default via $router
+    if [ -n "$dns" ]; then
+      for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf; done
+    fi
+    ;;
+esac
+SCRIPT
+/bin/busybox chmod +x /etc/udhcpc.script 2>/dev/null || true
+out=$(/bin/busybox udhcpc -i eth0 -n -q -t 6 -T 2 -s /etc/udhcpc.script 2>&1)
+echo "EHYP_DHCP_UDHCPC $(echo "$out" | /bin/busybox tr '\n' '|')" > /dev/console
+ip=$(/bin/busybox ip -4 addr show eth0 2>&1 | /bin/busybox grep 'inet ' | /bin/busybox head -1)
+route=$(/bin/busybox ip route 2>&1 | /bin/busybox tr '\n' '|')
+resolv=$(/bin/busybox cat /etc/resolv.conf 2>&1 | /bin/busybox tr '\n' '|')
+echo "EHYP_DHCP_STATE ip=[$ip] route=[$route] resolv=[$resolv]" > /dev/console
+case "$ip" in
+  *10.0.2.15*) ;; *) echo "EHYP_DHCP_FAIL address: $ip" > /dev/console; /bin/busybox poweroff -f ;;
+esac
+case "$route" in
+  *10.0.2.2*) ;; *) echo "EHYP_DHCP_FAIL route: $route" > /dev/console; /bin/busybox poweroff -f ;;
+esac
+case "$resolv" in
+  *10.0.2.3*) ;; *) echo "EHYP_DHCP_FAIL resolv: $resolv" > /dev/console; /bin/busybox poweroff -f ;;
+esac
+# Resolve through the DHCP-advertised resolver 10.0.2.3 (slirp rewrites to the host resolver).
+dns=$(/bin/busybox nslookup example.com 2>&1)
+echo "EHYP_DHCP_DNS $(echo "$dns" | /bin/busybox tr '\n' '|')" > /dev/console
+case "$dns" in
+  *"Address:"*|*"Name:"*)
+    if echo "$dns" | /bin/busybox grep -q "Address:.*[0-9]"; then
+      echo "EHYP_DHCP_OK" > /dev/console
+    else
+      echo "EHYP_DHCP_FAIL dns: $dns" > /dev/console
+    fi ;;
+  *) echo "EHYP_DHCP_FAIL dns: $dns" > /dev/console ;;
+esac
+/bin/busybox sleep 1
+/bin/busybox poweroff -f
+"""
+
+_mq = b"""#!/bin/sh
+/bin/busybox mount -t proc none /proc 2>/dev/null || true
+/bin/busybox mount -t sysfs none /sys 2>/dev/null || true
+echo "EHYP_MQ_START" > /dev/console
+i=0
+while [ $i -lt 100 ]; do
+  [ -e /sys/class/net/eth0 ] && break
+  /bin/busybox sleep 0.1
+  i=$((i+1))
+done
+if [ ! -e /sys/class/net/eth0 ]; then
+  echo "EHYP_MQ_FAIL no eth0" > /dev/console
+  /bin/busybox poweroff -f
+fi
+# Give the driver a moment to finish probe (MQ control command + vector setup).
+/bin/busybox sleep 1
+q=$(/bin/busybox ls /sys/class/net/eth0/queues 2>&1 | /bin/busybox tr '\n' ' ')
+echo "EHYP_MQ_QUEUES $q" > /dev/console
+case "$q" in
+  *rx-1*|*tx-1*) ;;
+  *) echo "EHYP_MQ_FAIL only one queue pair: $q" > /dev/console; /bin/busybox poweroff -f ;;
+esac
+/bin/busybox ip link set eth0 up 2>/dev/null
+/bin/busybox ip addr add 10.0.2.15/24 dev eth0 2>/dev/null
+/bin/busybox ip route add default via 10.0.2.2 2>/dev/null
+/bin/busybox sleep 1
+r=$(echo "EHYP_MQ_PING" | /bin/busybox nc -w 6 10.0.2.2 8080 2>&1)
+echo "EHYP_MQ_RESP $r" > /dev/console
+case "$r" in
+  *EHYP_NET_OK*) echo "EHYP_MQ_OK" > /dev/console ;;
+  *) echo "EHYP_MQ_FAIL tcp reply: $r" > /dev/console ;;
+esac
+/bin/busybox sleep 1
+/bin/busybox poweroff -f
+"""
+
+INITS = {"base": _base, "smp": _smp, "disk": _disk, "snap": _snap, "net": _net, "hot": _hot, "dhcp": _dhcp, "mq": _mq}
 
 
 def main():
@@ -180,14 +284,14 @@ def main():
     blob += cpio_entry(".", b"", stat.S_IFDIR | 0o755, ino); ino += 1
     blob += cpio_entry("bin", b"", stat.S_IFDIR | 0o755, ino); ino += 1
     blob += cpio_entry("dev", b"", stat.S_IFDIR | 0o755, ino); ino += 1
-    for d in ("proc", "sys", "tmp"):
+    for d in ("proc", "sys", "tmp", "etc"):
         blob += cpio_entry(d, b"", stat.S_IFDIR | 0o755, ino); ino += 1
     blob += cpio_entry("bin/busybox", bb, stat.S_IFREG | 0o755, ino); ino += 1
     # /init is a #!/bin/sh script: the kernel resolves the interpreter in the initramfs, so
     # /bin/sh (and the applets the script calls) must exist before init runs.
     for applet in (
         "sh", "mount", "poweroff", "echo", "cat", "uname", "ln", "sleep", "grep", "dd",
-        "ip", "nc", "tee", "ls",
+        "ip", "nc", "tee", "ls", "tr", "head", "grep", "udhcpc", "nslookup", "chmod",
     ):
         blob += cpio_entry(f"bin/{applet}", b"/bin/busybox", stat.S_IFLNK | 0o777, ino); ino += 1
     blob += cpio_entry("init", INITS[mode], stat.S_IFREG | 0o755, ino); ino += 1

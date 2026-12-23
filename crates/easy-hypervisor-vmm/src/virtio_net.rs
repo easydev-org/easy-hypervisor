@@ -116,6 +116,11 @@ pub struct VirtioNetMmio {
     pub(crate) queues: Vec<Queue>,
     /// Number of virtio-net queue pairs (1..=8). >1 offers VIRTIO_NET_F_MQ (qemu max 8 pairs).
     pub(crate) queue_pairs: u16,
+    /// Queue pairs the guest has activated through VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET (defaults to all
+    /// configured pairs; Linux enables max_queue_pairs at probe when online CPUs >= max). RX frames
+    /// are only delivered on pairs 0..active_rx_pairs, matching virtio-net's contract that the
+    /// device must not steer to queues the driver has not enabled.
+    pub(crate) active_rx_pairs: u16,
     /// RX queue pair currently selected for delivery of queued host frames (round-robin over pairs).
     pub(crate) active_rx_pair: usize,
     /// Next RX pair to try (round-robin across pairs).
@@ -158,6 +163,7 @@ impl VirtioNetMmio {
             queues: (0..nq).map(|_| Queue::new()).collect(),
             queue_pairs: pairs,
             active_rx_pair: 0,
+            active_rx_pairs: pairs,
             rx_rr: 0,
             rx_pending: VecDeque::new(),
             gsi,
@@ -221,6 +227,11 @@ impl VirtioNetMmio {
 
     pub fn set_mac(&mut self, mac: [u8; 6]) {
         self.mac = mac;
+    }
+
+    /// Host DNS resolver used for guest queries to 10.0.2.3:53 (diagnostics/tests).
+    pub fn dns_server(&self) -> Option<std::net::SocketAddr> {
+        self.slirp.dns_server()
     }
 
     /// Attach a real TAP backend. TX frames are written to `tap`; a background reader thread (spawned
@@ -362,6 +373,8 @@ impl VirtioNetMmio {
                 if class == 4 && cmd == 0 && buf.len() >= 4 {
                     let req = u16::from_le_bytes([buf[2], buf[3]]);
                     let active = req.clamp(1, self.queue_pairs);
+                    self.active_rx_pairs = active;
+                    self.rx_rr = 0;
                     tracing::debug!(requested = req, active, "virtio-net MQ pairs set");
                 }
                 // VIRTIO_NET_CTRL_RX (0) etc.: nothing to do, just ACK below.
@@ -748,7 +761,7 @@ impl VirtioNetMmio {
     /// Deliver queued RX frames across all queue pairs, starting from the round-robin pair so
     /// multiple pairs share the load when the guest activates MQ.
     pub(crate) fn pump_all_rx<M: GuestMem>(&mut self, mem: &M) -> bool {
-        let n = self.queue_pairs as usize;
+        let n = (self.active_rx_pairs as usize).clamp(1, self.queue_pairs as usize);
         let mut any = false;
         for k in 0..n {
             if self.rx_pending.is_empty() {
