@@ -342,7 +342,7 @@ jobs:
           code = "C:/ehyp-guest/OVMF_CODE.fd"
           vars = "$($wd.Replace('\','/'))/OVMF_VARS.fd"
           [storage]
-          controller = "virtio-blk"
+          controller = "virtio-blk-legacy"
           "@
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
           pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_UEFI_OK" -TimeoutSec 180
