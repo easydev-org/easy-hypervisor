@@ -123,6 +123,28 @@ where
                     if let Some(d) = vcpu.debug_snapshot() {
                         eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
                             d.rip, d.rsp, d.cr3, d.rflags);
+                        static LAST_STUCK: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        static STUCK_N: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(0);
+                        if LAST_STUCK.load(std::sync::atomic::Ordering::Relaxed) == d.rip {
+                            let n = STUCK_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if n == 3 {
+                                #[cfg(windows)]
+                                {
+                                    let ring = crate::hv_whpx::dump_exit_ring();
+                                    if !ring.is_empty() {
+                                        eprintln!("WHPX_RING ({} entries, tail):", ring.len());
+                                        for e in ring.iter().rev().take(24).collect::<Vec<_>>().iter().rev() {
+                                            eprintln!("  {e}");
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            LAST_STUCK.store(d.rip, std::sync::atomic::Ordering::Relaxed);
+                            STUCK_N.store(0, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                 }
                 on_interrupt();
