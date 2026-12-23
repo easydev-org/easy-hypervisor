@@ -745,7 +745,8 @@ jobs:
                 $stm = Http-Json "POST" "$basem/api/command" '{"command":"state","vm_id":"vm1"}'
                 Write-Host "multi state: $($stm | ConvertTo-Json -Compress -Depth 5)"
                 if (-not $okm) {
-                  Write-Host "MULTI FAIL: vm1 guest never reported EHYP_NET_OK (serial: $($txtm -replace "`0","" | Select-Object -Last 1))"
+                  $tail = ($txtm -replace "`0","") -split "`n" | Select-Object -Last 1
+                  Write-Host "MULTI FAIL: vm1 guest never reported EHYP_NET_OK (serial tail: $tail)"
                 } elseif (($stm | ConvertTo-Json -Compress -Depth 5) -notmatch '"status":"running"') {
                   Write-Host "MULTI FAIL: vm1 state is not running"
                 } else {
