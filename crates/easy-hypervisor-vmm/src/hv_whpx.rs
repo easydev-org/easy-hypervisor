@@ -1023,6 +1023,17 @@ enum AluRhs { Imm(u64), Reg(u8), Mem }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AluDst { Flags, Reg(u8), Mem }
 
+/// One pending REP MOVS iteration (source is the MMIO exit's GPA, destination ES:RDI).
+#[derive(Clone, Copy)]
+struct MovsState {
+    dst_gpa: u64,
+    size: usize,
+    next_rsi: u64,
+    next_rdi: u64,
+    next_rcx: u64,
+    next_rip: u64,
+}
+
 /// One pending REP INS guest-memory store.
 #[derive(Clone, Copy)]
 struct StringIn {
@@ -1095,6 +1106,9 @@ pub struct WhpxVcpu {
     pending_string_in: Option<StringIn>,
     /// Guest-physical address of the last MMIO exit (for ALU read-modify-write write-back).
     last_mmio_addr: u64,
+    /// A pending REP MOVS iteration: after the MMIO read at DS:RSI is serviced into `io_buf`,
+    /// `apply_pending` writes it to ES:RDI, advances RSI/RDI/RCX and (when RCX hits 0) RIP.
+    pending_movs: Option<MovsState>,
     /// A pending MMIO write-back from a read-modify-write ALU instruction (e.g. `ADD [mem], reg`):
     /// `apply_pending` computed the value; `run`/`run_owned` emit the write exit before entering
     /// the guest again.
@@ -1147,6 +1161,7 @@ impl WhpxVcpu {
             halt_pending: false,
             pending_regs: Vec::new(),
             pending_string_in: None,
+            pending_movs: None,
             last_mmio_addr: 0,
             pending_rmw: None,
             apic_base: if vp_index == 0 { 0x0000_0900 } else { 0x0000_0800 },
@@ -1296,6 +1311,32 @@ impl WhpxVcpu {
                 vals.push(rip);
             }
         }
+        if let Some(mv) = self.pending_movs.take() {
+            // The device read the source into `io_buf`; store it at ES:RDI and advance.
+            let n = mv.size.min(self.io_buf.len());
+            if let Some(hva) = self.gpa_to_hva(mv.dst_gpa, n) {
+                // SAFETY: hva points at n bytes of mapped guest RAM.
+                unsafe { std::ptr::copy_nonoverlapping(self.io_buf.as_ptr(), hva, n) };
+            } else {
+                tracing::warn!(gpa = format!("{:#x}", mv.dst_gpa), "WHPX MOVS: destination GPA unmapped");
+            }
+            for (reg, val) in [
+                (WHvX64RegisterRsi, mv.next_rsi),
+                (WHvX64RegisterRdi, mv.next_rdi),
+                (WHvX64RegisterRcx, mv.next_rcx),
+            ] {
+                let mut v = WHV_REGISTER_VALUE::default();
+                v.Reg64 = val;
+                names.push(reg);
+                vals.push(v);
+            }
+            if mv.next_rcx == 0 {
+                let mut rip = WHV_REGISTER_VALUE::default();
+                rip.Reg64 = mv.next_rip;
+                names.push(WHvX64RegisterRip);
+                vals.push(rip);
+            }
+        }
         if !names.is_empty() {
             set_regs_impl(self.partition, self.vp_index, &names, &vals)?;
         }
@@ -1367,6 +1408,47 @@ impl WhpxVcpu {
             });
             Ok(StringIo::In { port, size })
         }
+    }
+
+    /// Prepare one REP MOVS iteration: the source is the MMIO exit's GPA (DS:RSI), the
+    /// destination is ES:RDI translated through WHV. Advance RSI/RDI by the element size in the
+    /// direction of DF and decrement RCX; RIP advances when RCX reaches zero.
+    fn prepare_movs(&mut self, ctx: &WHV_MEMORY_ACCESS_CONTEXT, size: u8) -> Result<(), HvError> {
+        let n = size as usize;
+        let rip = self.exit_ctx.VpContext.Rip;
+        let len = {
+            let l = self.instr_len() as u64;
+            if l != 0 {
+                l
+            } else {
+                self.decode_mmio_access(ctx).map(|d| d.len as u64).unwrap_or(1)
+            }
+        };
+        let rsi = get_reg64(self.partition, self.vp_index, WHvX64RegisterRsi)?;
+        let rdi = get_reg64(self.partition, self.vp_index, WHvX64RegisterRdi)?;
+        let rcx = get_reg64(self.partition, self.vp_index, WHvX64RegisterRcx)?;
+        if rcx == 0 {
+            self.pending_rip = Some(rip + len);
+            return Ok(());
+        }
+        // ES is a WHV_X64_SEGMENT_REGISTER; its Base field is the first u64 of the union.
+        let es_base = {
+            let vals = get_regs_impl(self.partition, self.vp_index, &[WHvX64RegisterEs])?;
+            unsafe { vals[0].Segment.Base }
+        };
+        let gva = es_base.wrapping_add(rdi);
+        let dst_gpa = self.translate_gva(gva, WHvTranslateGvaFlagValidateWrite)?;
+        let df = self.exit_ctx.VpContext.Rflags & (1 << 10) != 0;
+        let delta: u64 = if df { (n as u64).wrapping_neg() } else { n as u64 };
+        self.pending_movs = Some(MovsState {
+            dst_gpa,
+            size: n,
+            next_rsi: rsi.wrapping_add(delta),
+            next_rdi: rdi.wrapping_add(delta),
+            next_rcx: rcx - 1,
+            next_rip: rip + len,
+        });
+        Ok(())
     }
 
     /// Translate a guest virtual address with WHV (used by REP string I/O).
@@ -1696,6 +1778,14 @@ impl WhpxVcpu {
         let op = bytes[i];
         i += 1;
         let rex_w = rex & 0x08 != 0;
+        let op_size = |default: u8| -> u8 {
+            if rex_w { 8 } else if p66 { 2 } else { default }
+        };
+        if op == 0xa4 || op == 0xa5 {
+            // MOVS: byte (A4) or word/dword/qword (A5, sized by REX.W / 0x66).
+            let size = if op == 0xa4 { 1u8 } else { op_size(4) };
+            return Some(MmioDecode { kind: MmioKind::Movs { size }, len: i as u8 });
+        }
         // Opcodes that carry an immediate rather than a ModRM (MOV r/m, imm): handled separately.
         if op == 0xc6 || op == 0xc7 {
             if i >= bytes.len() {
@@ -1734,9 +1824,6 @@ impl WhpxVcpu {
         // (r/m,imm), 0x84/85 (TEST r/m,r), 0xF6/F7 (TEST/NOT/NEG), 0xFE/FF (INC/DEC).
         // OVMF's pflash probing uses `CMP byte [mem], imm8` (0x80 /7), `ADD r16,[mem]` (0x66 0x03)
         // and similar, and WHP leaves the whole instruction to us.
-        let op_size = |default: u8| -> u8 {
-            if rex_w { 8 } else if p66 { 2 } else { default }
-        };
         let alu_of = |n: u8| -> Option<AluOp> {
             Some(match n {
                 0 => AluOp::Add,
@@ -1991,6 +2078,9 @@ enum MmioKind {
     ReadZx { reg: u8, size: u8, dst: u8 },
     ReadSx { reg: u8, size: u8, dst: u8 },
     Write { reg: u8, size: u8, imm: Option<i64> },
+    /// REP MOVS (F3 A4/A5): the memory operand at ctx.Gpa is the source (DS:RSI); the destination
+    /// is ES:RDI. WHP exits once per element with the source GPA.
+    Movs { size: u8 },
     /// ALU operation with a memory operand (ADD/OR/ADC/SBB/AND/SUB/XOR/CMP/TEST/NOT/NEG/INC/DEC).
     Alu {
         op: AluOp,
@@ -2943,6 +3033,11 @@ impl Vcpu for WhpxVcpu {
                                 self.last_exit_is_io_read = true;
                                 return Ok(OwnedExit::MmioRead { addr: ctx.Gpa, data: vec![0u8; size as usize] });
                             }
+                            MmioKind::Movs { size } => {
+                                self.last_exit_is_io_read = true;
+                                self.prepare_movs(&ctx, size)?;
+                                return Ok(OwnedExit::MmioRead { addr: ctx.Gpa, data: vec![0u8; size as usize] });
+                            }
                             MmioKind::Alu { op, size, lhs_mem, lhs_reg, rhs, dst, is_test } => {
                                 self.last_mmio_addr = ctx.Gpa;
                                 self.pending_read = PendingRead::Alu { op, size, lhs_mem, lhs_reg, rhs, dst, is_test };
@@ -2984,8 +3079,8 @@ impl Vcpu for WhpxVcpu {
         if !self.last_exit_is_io_read {
             return;
         }
-        if self.pending_string_in.is_some() {
-            // REP INS: apply_pending stores io_buf at ES:RDI.
+        if self.pending_string_in.is_some() || self.pending_movs.is_some() {
+            // REP INS / REP MOVS: apply_pending stores io_buf at ES:RDI.
             let n = data.len().min(self.io_buf.len());
             self.io_buf[..n].copy_from_slice(&data[..n]);
             return;
@@ -3184,6 +3279,14 @@ impl WhpxVcpu {
                 self.mmio_buf.resize(n, 0);
                 self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 2, zx: true };
                 let _ = dst;
+                Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
+            }
+            MmioKind::Movs { size } => {
+                let n = (size as usize).min(8);
+                self.mmio_buf.clear();
+                self.mmio_buf.resize(n, 0);
+                self.last_exit_is_io_read = true;
+                self.prepare_movs(ctx, size)?;
                 Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
             }
             MmioKind::Alu { op, size, lhs_mem, lhs_reg, rhs, dst, is_test } => {
