@@ -1135,7 +1135,13 @@ impl WhpxVcpu {
             debug_armed: false,
             last_rip: 0,
             last_rflags: 0,
-            trace_remaining: if trace_enabled() { 400 } else { 0 },
+            trace_remaining: if trace_enabled() {
+                crate::envcfg::get("EHYP_WHPX_TRACE_N")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(400)
+            } else {
+                0
+            },
             halt_pending: false,
             pending_regs: Vec::new(),
             pending_string_in: None,
