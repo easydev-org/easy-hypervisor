@@ -140,8 +140,18 @@ jobs:
               hr = WHvCreatePartition(&part);
               printf("WHvCreatePartition hr=0x%08lx\n", (unsigned long)hr);
               if (FAILED(hr)) return 2;
+              UINT32 nproc = 1;
+              hr = WHvSetPartitionProperty(part, WHvPartitionPropertyCodeProcessorCount, &nproc, sizeof(nproc));
+              printf("WHvSetPartitionProperty(ProcessorCount=1) hr=0x%08lx\n", (unsigned long)hr);
+              if (FAILED(hr)) { WHvDeletePartition(part); return 3; }
+              hr = WHvSetupPartition(part);
+              printf("WHvSetupPartition hr=0x%08lx\n", (unsigned long)hr);
+              if (FAILED(hr)) { WHvDeletePartition(part); return 4; }
+              hr = WHvCreateVirtualProcessor(part, 0, 0);
+              printf("WHvCreateVirtualProcessor(vp=0) hr=0x%08lx\n", (unsigned long)hr);
+              if (SUCCEEDED(hr)) WHvDeleteVirtualProcessor(part, 0);
               WHvDeletePartition(part);
-              return 0;
+              return SUCCEEDED(hr) ? 0 : 5;
           }
           '@
           Set-Content -Path probe.c -Value $src -Encoding Ascii
