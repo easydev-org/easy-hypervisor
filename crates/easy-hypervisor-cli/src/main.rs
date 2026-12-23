@@ -51,6 +51,13 @@ fn install_crash_diagnostics() {
                 ));
             }
         }
+        #[cfg(windows)]
+        {
+            let lc = easy_hypervisor_vmm::hv_whpx::last_call();
+            if !lc.is_empty() {
+                msg.push_str(&format!(" last_whpx_call={lc}"));
+            }
+        }
         eprintln!("{msg}");
         if let Some(p) = std::env::var_os("EHYP_CRASH_LOG") {
             let _ = std::fs::write(p, format!("{msg}\n"));

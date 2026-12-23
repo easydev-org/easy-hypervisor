@@ -69,6 +69,25 @@ fn trace_enabled() -> bool {
     *T.get_or_init(|| std::env::var_os("EHYP_WHPX_TRACE").is_some())
 }
 
+/// Last WHPX API call in flight (only filled when EHYP_WHPX_TRACE is set). The CLI's Windows
+/// crash handler prints it so an access violation inside WinHvPlatform can be tied to the call.
+static LAST_CALL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn last_call() -> String {
+    LAST_CALL
+        .try_lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "?".to_string())
+}
+
+fn note_call(what: &str, detail: impl FnOnce() -> String) {
+    if trace_enabled() {
+        if let Ok(mut g) = LAST_CALL.lock() {
+            *g = format!("{what} {}", detail());
+        }
+    }
+}
+
 fn ok(what: &str, hr: HRESULT) -> Result<(), HvError> {
     if hr >= 0 {
         if trace_enabled() {
@@ -825,6 +844,12 @@ const GPR_NAMES: [WHV_REGISTER_NAME; 18] = [
 ];
 
 fn get_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME]) -> Result<Vec<WHV_REGISTER_VALUE>, HvError> {
+    note_call("WHvGetVirtualProcessorRegisters", || {
+        format!(
+            "vp={vp} names={:?}",
+            names.iter().map(|n| format!("{:#x}", n)).collect::<Vec<_>>()
+        )
+    });
     let mut vals = vec![WHV_REGISTER_VALUE::default(); names.len()];
     let hr = unsafe {
         WHvGetVirtualProcessorRegisters(part, vp, names.as_ptr(), names.len() as u32, vals.as_mut_ptr())
@@ -834,6 +859,13 @@ fn get_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME
 }
 
 fn set_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME], vals: &[WHV_REGISTER_VALUE]) -> Result<(), HvError> {
+    note_call("WHvSetVirtualProcessorRegisters", || {
+        format!(
+            "vp={vp} names={:?} vals={:?}",
+            names.iter().map(|n| format!("{:#x}", n)).collect::<Vec<_>>(),
+            vals.iter().map(|v| format!("{:#x}", unsafe { v.Reg64 })).collect::<Vec<_>>()
+        )
+    });
     let hr = unsafe {
         WHvSetVirtualProcessorRegisters(part, vp, names.as_ptr(), names.len() as u32, vals.as_ptr())
     };
@@ -1488,6 +1520,7 @@ impl VcpuState for WhpxVcpu {
         // first 0x400 bytes, so copy that prefix.
         let mut full = [0u8; 4096];
         let mut written = 0u32;
+        note_call("WHvGetVirtualProcessorInterruptControllerState2", || format!("vp={}", self.vp_index));
         let hr = unsafe {
             WHvGetVirtualProcessorInterruptControllerState2(
                 self.partition,
@@ -1524,6 +1557,7 @@ impl VcpuState for WhpxVcpu {
             full[0x20..0x24].copy_from_slice(&id.to_le_bytes());
             full[0x80..0x84].copy_from_slice(&id.to_le_bytes());
         }
+        note_call("WHvSetVirtualProcessorInterruptControllerState2", || format!("vp={}", self.vp_index));
         let hr = unsafe {
             WHvSetVirtualProcessorInterruptControllerState2(
                 self.partition,
@@ -1571,6 +1605,7 @@ impl VcpuState for WhpxVcpu {
         let len = self.xsave_len();
         let mut buf = AlignedBuf::new(len, 4096);
         let mut written = 0u32;
+        note_call("WHvGetVirtualProcessorState(Xsave)", || format!("vp={} len={}", self.vp_index, len));
         let hr = unsafe {
             WHvGetVirtualProcessorState(
                 self.partition,
@@ -1595,6 +1630,7 @@ impl VcpuState for WhpxVcpu {
         }
         let mut buf = AlignedBuf::new(xsave.len(), 4096);
         buf.as_mut_slice().copy_from_slice(xsave);
+        note_call("WHvSetVirtualProcessorState(Xsave)", || format!("vp={} len={}", self.vp_index, xsave.len()));
         let hr = unsafe {
             WHvSetVirtualProcessorState(
                 self.partition,
@@ -1708,6 +1744,7 @@ impl Vcpu for WhpxVcpu {
         // needs to see. The borrowed exit references `self.io_buf`/`self.mmio_buf`, so data is
         // copied into those stable buffers before returning.
         loop {
+            note_call("WHvRunVirtualProcessor", || format!("vp={}", self.vp_index));
             let hr = unsafe {
                 WHvRunVirtualProcessor(
                     self.partition,
@@ -1825,6 +1862,7 @@ impl Vcpu for WhpxVcpu {
         // The borrowed path is what the vCPU loop uses; build an owned exit from the same decode
         // without holding a borrow across the return.
         loop {
+            note_call("WHvRunVirtualProcessor", || format!("vp={}", self.vp_index));
             let hr = unsafe {
                 WHvRunVirtualProcessor(
                     self.partition,
