@@ -115,7 +115,10 @@ fn clear_current() {
 // unix sockets. This gives the HTTP control plane FAULT ISOLATION: a VM/device crash cannot take
 // down the daemon. The in-process path (no --fork) is completely untouched.
 pub(crate) struct ForkBackend {
-    /// The `agent.sock` exposed by the child (data-plane reverse-agent interface).
+    /// The `agent.sock` exposed by the child (data-plane reverse-agent interface). Kept for
+    /// diagnostics; agent requests are relayed through the supervisor because on Windows the
+    /// child gets a fresh loopback port per spawn.
+    #[allow(dead_code)]
     pub agent_sock: String,
     /// The `supervise.sock` exposed by the supervisor (state/restart/stop).
     pub ctrl_sock: String,

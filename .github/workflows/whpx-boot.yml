@@ -589,6 +589,185 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "WHPX q35/OVMF EFI-STUB LINUX PASS: Alpine kernel booted via OVMF, guest printed EHYP_SMOKE_OK"
 
+      - name: "Windows serve --fork and --multi: HTTP control plane, fault-isolated child, hot restart"
+        shell: pwsh
+        run: |
+          function Get-FreePort {
+            $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $l.Start(); $p = $l.LocalEndpoint.Port; $l.Stop()
+            return $p
+          }
+          function Http-Json([string]$method, [string]$url, [string]$body = "") {
+            try {
+              if ($body) {
+                return Invoke-RestMethod -Method $method -Uri $url -Body $body -ContentType "application/json" -TimeoutSec 40
+              }
+              return Invoke-RestMethod -Method $method -Uri $url -TimeoutSec 20
+            } catch {
+              return $null
+            }
+          }
+          function Wait-Http([scriptblock]$ok, [int]$secs = 60) {
+            $deadline = (Get-Date).AddSeconds($secs)
+            while ((Get-Date) -lt $deadline) {
+              if (& $ok) { return $true }
+              Start-Sleep -Milliseconds 300
+            }
+            return $false
+          }
+          function Get-Serial([string]$path) {
+            if (Test-Path $path) {
+              return ((Get-Content -Raw -ErrorAction SilentlyContinue $path) -replace "`0","")
+            }
+            return ""
+          }
+          function Get-LastTick([string]$path) {
+            $t = Get-Serial $path
+            $m = [regex]::Matches($t, "EHYP_TICK (\d+)")
+            if ($m.Count -gt 0) { return [int]$m[$m.Count-1].Groups[1].Value }
+            return 0
+          }
+
+          # ---------- serve --fork: single VM in an isolated child, HTTP API in the leader ----------
+          $wd = "C:\ehyp-run-servefork"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          $toml = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd-hot.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          $port = Get-FreePort
+          $base = "http://127.0.0.1:$port"
+          $srv = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("serve","--config","$wd\m.toml","--listen","127.0.0.1:$port","--fork") `
+                -RedirectStandardOutput "$wd\sup.out" -RedirectStandardError "$wd\sup.err" -PassThru -NoNewWindow
+          $pass1 = $false
+          try {
+            $up = Wait-Http { (Http-Json "GET" "$base/healthz") -ne $null } 30
+            if (-not $up) {
+              Write-Host "FORK FAIL: HTTP control plane did not come up"
+            } else {
+              $ok1 = Wait-Http { (Get-Serial "$wd\serial.log") -match "EHYP_TICK 3" } 120
+              if (-not $ok1) {
+                Write-Host "FORK FAIL: child guest never reached EHYP_TICK 3"
+              } else {
+                $st = Http-Json "GET" "$base/api/state"
+                Write-Host "fork state: $($st | ConvertTo-Json -Compress -Depth 5)"
+                $cmd = Http-Json "POST" "$base/api/command" '{"command":"state"}'
+                Write-Host "fork command state: $($cmd | ConvertTo-Json -Compress -Depth 5)"
+                Start-Sleep -Milliseconds 1500
+                $pre = Get-LastTick "$wd\serial.log"
+                $rt = Http-Json "POST" "$base/api/command" '{"command":"restart"}'
+                Write-Host "fork restart: $($rt | ConvertTo-Json -Compress -Depth 5)"
+                $hot = $false
+                if ($rt -and ($rt | ConvertTo-Json -Compress -Depth 5) -match '"hot":true') { $hot = $true }
+                if (-not $hot) {
+                  Write-Host "FORK FAIL: restart via HTTP was not hot"
+                } else {
+                  $ok2 = Wait-Http { $t = Get-Serial "$wd\serial.log"; ($t -notmatch "EHYP_HOT_OK") -and ($t -match "EHYP_TICK ") -and ((Get-LastTick "$wd\serial.log") -gt $pre) } 90
+                  $post = Get-LastTick "$wd\serial.log"
+                  $txt = Get-Serial "$wd\serial.log"
+                  if (-not $ok2) {
+                    Write-Host "FORK FAIL: restored child did not continue ticking (pre=$pre post=$post)"
+                  } elseif ($txt -match "EHYP_HOT_OK") {
+                    Write-Host "FORK FAIL: EHYP_HOT_OK re-appeared after restart (cold boot)"
+                  } else {
+                    $pass1 = $true
+                    Write-Host "WHPX SERVE --FORK PASS: HTTP control plane + isolated child + hot restart (tick $pre -> $post)"
+                  }
+                }
+              }
+            }
+          } finally {
+            try { Http-Json "POST" "$base/api/command" '{"command":"stop"}' | Out-Null } catch {}
+            Start-Sleep -Milliseconds 600
+            if (-not $srv.HasExited) { try { $srv.Kill() } catch {} }
+          }
+          Write-Host "--- servefork sup.out (tail) ---"
+          if (Test-Path "$wd\sup.out") { Get-Content "$wd\sup.out" -Tail 20 }
+          Write-Host "--- servefork sup.err (tail) ---"
+          if (Test-Path "$wd\sup.err") { Get-Content "$wd\sup.err" -Tail 20 }
+          if (-not $pass1) { Write-Error "WHPX serve --fork smoke failed"; exit 1 }
+
+          # ---------- serve --multi: one leader, per-VM child, launch/list/state/stop by vm_id ----------
+          $wdm = "C:\ehyp-run-servemulti"
+          New-Item -ItemType Directory -Force -Path "$wdm" | Out-Null
+          $portm = Get-FreePort
+          $basem = "http://127.0.0.1:$portm"
+          $env:EHYP_MULTI_BASE = "$wdm"
+          $srvm = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("serve","--listen","127.0.0.1:$portm","--multi") `
+                 -RedirectStandardOutput "$wdm\sup.out" -RedirectStandardError "$wdm\sup.err" -PassThru -NoNewWindow
+          $pass2 = $false
+          try {
+            $upm = Wait-Http { (Http-Json "GET" "$basem/healthz") -ne $null } 30
+            if (-not $upm) {
+              Write-Host "MULTI FAIL: HTTP control plane did not come up"
+            } else {
+              $cfg = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "C:/ehyp-run-servemulti/vm1/work"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd-net.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          [network]
+          device = "virtio-net"
+          forward = ["tcp:8080:127.0.0.1:18080"]
+          "@
+              $echo = Start-Process -FilePath "python" -ArgumentList @("scripts/echo-server.py","18080") `
+                      -RedirectStandardOutput "$wdm\echo.out" -RedirectStandardError "$wdm\echo.err" -PassThru -NoNewWindow
+              Start-Sleep -Milliseconds 600
+              try {
+                $launchBody = (@{ command = "launch"; vm_id = "vm1"; config = $cfg } | ConvertTo-Json -Compress)
+                $lr = Http-Json "POST" "$basem/api/command" $launchBody
+                Write-Host "multi launch: $($lr | ConvertTo-Json -Compress -Depth 5)"
+                $okm = Wait-Http {
+                  $t = Get-Serial "$wdm\vm1\console.log"
+                  ($t -match "EHYP_NET_OK")
+                } 150
+                $txtm = Get-Serial "$wdm\vm1\console.log"
+                $ls = Http-Json "POST" "$basem/api/command" '{"command":"list"}'
+                Write-Host "multi list: $($ls | ConvertTo-Json -Compress -Depth 5)"
+                $stm = Http-Json "POST" "$basem/api/command" '{"command":"state","vm_id":"vm1"}'
+                Write-Host "multi state: $($stm | ConvertTo-Json -Compress -Depth 5)"
+                if (-not $okm) {
+                  Write-Host "MULTI FAIL: vm1 guest never reported EHYP_NET_OK (serial: $($txtm -replace "`0","" | Select-Object -Last 1))"
+                } elseif (($stm | ConvertTo-Json -Compress -Depth 5) -notmatch '"status":"running"') {
+                  Write-Host "MULTI FAIL: vm1 state is not running"
+                } else {
+                  $str = Http-Json "POST" "$basem/api/command" '{"command":"stop","vm_id":"vm1"}'
+                  Write-Host "multi stop: $($str | ConvertTo-Json -Compress -Depth 5)"
+                  $pass2 = $true
+                  Write-Host "WHPX SERVE --MULTI PASS: launch vm1 (isolated child) + virtio-net/slirp + state/list/stop"
+                }
+              } finally {
+                if (-not $echo.HasExited) { try { $echo.Kill() } catch {} }
+              }
+            }
+          } finally {
+            if (-not $srvm.HasExited) { try { $srvm.Kill() } catch {} }
+            Remove-Item Env:EHYP_MULTI_BASE -ErrorAction SilentlyContinue
+          }
+          Write-Host "--- servemulti sup.out (tail) ---"
+          if (Test-Path "$wdm\sup.out") { Get-Content "$wdm\sup.out" -Tail 25 }
+          Write-Host "--- servemulti sup.err (tail) ---"
+          if (Test-Path "$wdm\sup.err") { Get-Content "$wdm\sup.err" -Tail 25 }
+          if (-not $pass2) { Write-Error "WHPX serve --multi smoke failed"; exit 1 }
+
       - name: upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -637,4 +816,12 @@ jobs:
             C:\ehyp-run-efi\run.err
             C:\ehyp-run-efi\serial.log
             C:\ehyp-run-efi\m.toml
+            C:\ehyp-run-servefork\sup.out
+            C:\ehyp-run-servefork\sup.err
+            C:\ehyp-run-servefork\serial.log
+            C:\ehyp-run-servefork\m.toml
+            C:\ehyp-run-servemulti\sup.out
+            C:\ehyp-run-servemulti\sup.err
+            C:\ehyp-run-servemulti\vm1\console.log
+            C:\ehyp-run-servemulti\vm1\machine.toml
           if-no-files-found: warn

@@ -103,9 +103,17 @@ pub(crate) fn relay_agent(fb: &ForkBackend, req: &serde_json::Value) -> String {
         "argv": body.as_ref().and_then(|v| v.get("argv").cloned()).unwrap_or(serde_json::Value::Null),
         "timeout_sec": req.get("timeout_sec").cloned().unwrap_or(serde_json::Value::Null),
     });
-    match crate::agent_service::request_via_socket(&fb.agent_sock, &relay) {
+    // Route through the supervisor's `agent` command rather than connecting to fb.agent_sock
+    // directly: on Windows the supervisor hands the child a fresh loopback port per spawn, so the
+    // derived fb.agent_sock port is not the live one; the supervisor always knows the current
+    // child's data-plane endpoint.
+    let mut via_ctrl = relay.clone();
+    if let Some(obj) = via_ctrl.as_object_mut() {
+        obj.insert("command".into(), serde_json::json!("agent"));
+    }
+    match crate::agent_service::request_via_socket(&fb.ctrl_sock, &via_ctrl) {
         Ok(r) => r,
-        Err(e) => err_json(&format!("agent.sock: {e}")),
+        Err(e) => err_json(&format!("agent relay via supervise: {e}")),
     }
 }
 
