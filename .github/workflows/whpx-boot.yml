@@ -94,7 +94,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-snap.cpio.gz snap
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-net.cpio.gz net
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/mk-virtio-blk-disk.py C:\ehyp-guest\disk.img 16
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # OVMF (x64 code.fd + vars.fd) for the q35 UEFI smoke, from the rust-osdev
+          # ovmf-prebuilt release (the Windows runner has no apt `ovmf` package).
+          $ovmf = "C:\ehyp-guest\ovmf"
+          New-Item -ItemType Directory -Force -Path $ovmf | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/rust-osdev/ovmf-prebuilt/releases/download/edk2-stable202611-r1/edk2-stable202611-r1-bin.tar.xz" -OutFile "$ovmf\ovmf.tar.xz" -UseBasicParsing
+          tar -xJf "$ovmf\ovmf.tar.xz" -C $ovmf
+          Copy-Item "$ovmf\edk2-stable202611-r1-bin\x64\code.fd" "C:\ehyp-guest\OVMF_CODE.fd" -Force
+          Copy-Item "$ovmf\edk2-stable202611-r1-bin\x64\vars.fd" "C:\ehyp-guest\OVMF_VARS.fd" -Force
+          Copy-Item "$ovmf\edk2-stable202611-r1-bin\x64\shell.efi" "C:\ehyp-guest\shell.efi" -Force
+          # ESP image (FAT16) holding the UEFI Shell as BOOTX64.EFI + startup.nsh.
+          Set-Content -Path "C:\ehyp-guest\startup.nsh" -Value "echo EHYP_UEFI_OK" -Encoding Ascii
+          python scripts/mk-esp.py C:\ehyp-guest\esp.img --size-mib 48 --boot C:\ehyp-guest\shell.efi --startup C:\ehyp-guest\startup.nsh
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem C:\ehyp-guest | Format-List Name,Length
 
@@ -271,6 +286,107 @@ jobs:
           if (-not $pass) { Write-Error "WHPX snapshot/restore smoke failed"; exit 1 }
           Write-Host "WHPX SNAP RESTORE PASS"
 
+      - name: boot microvm guest under WHPX (virtio-net + in-process slirp TCP forward)
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-net"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          $toml = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd-net.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          [network]
+          device = "virtio-net"
+          forward = ["tcp:8080:127.0.0.1:18080"]
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          # Host echo server: the guest connects to slirp 10.0.2.2:8080, which the forwarder
+          # bridges to 127.0.0.1:18080. The init prints EHYP_NET_OK only when the reply arrives.
+          $srv = Start-Process -FilePath "python" -ArgumentList @("scripts/echo-server.py","18080") `
+                -RedirectStandardOutput "$wd\echo.out" -RedirectStandardError "$wd\echo.err" -PassThru -NoNewWindow
+          Start-Sleep -Milliseconds 800
+          try {
+            pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_NET_OK" -BadMarker "EHYP_NET_FAIL"
+            $rc = $LASTEXITCODE
+          } finally {
+            if (-not $srv.HasExited) { try { $srv.Kill() } catch {} }
+          }
+          if ($rc -ne 0) { exit $rc }
+
+      - name: boot q35 + OVMF UEFI Shell under WHPX (firmware, virtio-blk ESP, serial console)
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-q35"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          Copy-Item C:\ehyp-guest\OVMF_VARS.fd "$wd\OVMF_VARS.fd" -Force
+          $toml = @"
+          machine = "q35"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 1
+          pit = true
+          irqchip = "kernel"
+          disk = "C:/ehyp-guest/esp.img"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          [firmware]
+          code = "C:/ehyp-guest/OVMF_CODE.fd"
+          vars = "$($wd.Replace('\','/'))/OVMF_VARS.fd"
+          [storage]
+          controller = "virtio-blk"
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_UEFI_OK" -TimeoutSec 180
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Windows unsupported-config rejection (explicit platform errors, no silent downgrade)
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-reject"
+          New-Item -ItemType Directory -Force -Path "$wd" | Out-Null
+          function Test-Reject([string]$name, [string]$toml, [string]$needle) {
+            $cfg = "$wd\$name.toml"
+            Set-Content -Path $cfg -Value $toml -Encoding Ascii
+            $out = & target\release\ehyp.exe run --config $cfg 2>&1 | Out-String
+            $rc = $LASTEXITCODE
+            if ($rc -eq 0) { Write-Error "REJECT FAIL: $name exited 0 (expected a platform error)"; exit 1 }
+            if ($out -notmatch [regex]::Escape($needle)) {
+              Write-Host "--- $name output ---"; Write-Host $out
+              Write-Error "REJECT FAIL: $name output does not mention '$needle'"; exit 1
+            }
+            Write-Host "REJECT OK: $name -> $($out.Trim() -split "`n" | Select-Object -Last 1)"
+          }
+          $base = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd.cpio.gz"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          "@
+          Test-Reject "tap" ($base + "`n[network]`ntap = `"tap0`"`nup = true`n") "TAP"
+          Test-Reject "vhost_user_net" ($base + "`n[memory]`nbackend = `"memfd`"`n[network]`nbackend = `"vhost-user`"`nsocket = `"C:/x.sock`"`n") "vhost-user"
+          Test-Reject "memfd" ($base + "`n[memory]`nbackend = `"memfd`"`n") "memfd"
+          Test-Reject "hugetlbfs" ($base + "`n[memory]`nbackend = `"hugetlbfs`"`n") "hugetlbfs"
+          Test-Reject "sandbox" ($base + "`n[sandbox]`nstrict = true`n") "sandbox.strict"
+          Test-Reject "tpm" ($base + "`ntpm = true`n") "machine.tpm"
+          Test-Reject "virtio_9p" ($base + "`n[virtio.9p]`nenabled = true`nshare = `"C:/ehyp-guest`"`n") "virtio.9p"
+          Test-Reject "virtio_fs" ($base + "`n[virtio.fs]`nenabled = true`nshare = `"C:/ehyp-guest`"`n") "virtio.fs"
+          Test-Reject "virtio_pmem" ($base + "`n[virtio.pmem]`nenabled = true`npath = `"C:/ehyp-guest/pmem.img`"`n") "virtio.pmem"
+          Test-Reject "virtio_mem" ($base + "`n[virtio.mem]`nenabled = true`n") "virtio.mem"
+          Test-Reject "vsock_unix" ($base + "`n[virtio.vsock]`nenabled = true`nlisten = `"unix:/tmp/v.sock`"`n") "unix-socket targets"
+          Test-Reject "serial_unix" ($base + "`n[virtio.serial]`nenabled = true`n[[virtio.serial.port]]`nname = `"s`"`nbackend = `"unix:/tmp/s.sock`"`n") "unix-socket serial"
+          Test-Reject "agent_unix" ($base + "`n[agent]`nforward = `"unix:/tmp/a.sock`"`n") "unix-socket agent ingress"
+          Write-Host "WHPX UNSUPPORTED-CONFIG REJECTION PASS"
+
       - name: upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -300,4 +416,15 @@ jobs:
             C:\ehyp-run-snap\m.toml
             C:\ehyp-run-snap\crash1.txt
             C:\ehyp-run-snap\crash2.txt
+            C:\ehyp-run-net\run.out
+            C:\ehyp-run-net\run.err
+            C:\ehyp-run-net\serial.log
+            C:\ehyp-run-net\m.toml
+            C:\ehyp-run-net\echo.out
+            C:\ehyp-run-net\echo.err
+            C:\ehyp-run-q35\run.out
+            C:\ehyp-run-q35\run.err
+            C:\ehyp-run-q35\serial.log
+            C:\ehyp-run-q35\m.toml
+            C:\ehyp-run-q35\crash.txt
           if-no-files-found: warn

@@ -1749,6 +1749,138 @@ impl MachineConfig {
             anyhow::bail!("acpi.fseg_rsdp and acpi.reserved_page are mutually exclusive table bases");
         }
         self.virtio.validate(self)?;
+        self.validate_platform()?;
+        Ok(())
+    }
+
+    /// Reject configurations that need host facilities the current platform does not provide.
+    /// Kept separate from `validate` so the Unix/Linux checks stay host-independent and the
+    /// Windows-only rejections can be unit-tested on Linux via `validate_platform_for(true)`.
+    ///
+    /// The VMM device model is shared between platforms; what differs is the host primitive a
+    /// feature rides on (Unix domain sockets, `/dev/net/tun`, memfd/hugetlbfs, Landlock/seccomp,
+    /// POSIX metadata for 9p, an external vhost-user process). On Windows those are rejected here
+    /// with the platform reason and the supported alternative, instead of failing deep inside a
+    /// device constructor or silently downgrading to something the user did not ask for.
+    pub fn validate_platform(&self) -> anyhow::Result<()> {
+        self.validate_platform_for(cfg!(not(unix)))
+    }
+
+    /// See [`MachineConfig::validate_platform`]. `windows = true` applies the Windows rules.
+    pub fn validate_platform_for(&self, windows: bool) -> anyhow::Result<()> {
+        if !windows {
+            return Ok(());
+        }
+        // --- sandbox / TPM ----------------------------------------------------------------
+        if self.sandbox.strict {
+            anyhow::bail!(
+                "sandbox.strict requires Linux Landlock/seccomp; not available on Windows (set [sandbox] strict = false)"
+            );
+        }
+        if self.tpm {
+            anyhow::bail!("machine.tpm requires a Unix socket to swtpm; not available on Windows");
+        }
+        // --- NIC: TAP is a Linux kernel interface ------------------------------------------
+        if let Some(n) = &self.network {
+            if n.up && !n.tap.is_empty() {
+                anyhow::bail!(
+                    "[network] tap = {:?} / up = true requires Linux TAP (/dev/net/tun); not available on Windows. Use the in-process slirp backend (omit tap/up)",
+                    n.tap
+                );
+            }
+            if n.backend == "vhost-user" {
+                anyhow::bail!(
+                    "[network] backend = \"vhost-user\" requires Unix domain sockets; use the in-process backend on Windows"
+                );
+            }
+        }
+        // --- vhost-user data-plane back-ends ----------------------------------------------
+        if self.storage.backend == "vhost-user" {
+            anyhow::bail!(
+                "storage.backend = \"vhost-user\" requires Unix domain sockets; use the in-process backend on Windows"
+            );
+        }
+        if let Some(d) = &self.display {
+            if d.backend == "vhost-user" {
+                anyhow::bail!(
+                    "display.backend = \"vhost-user\" requires Unix domain sockets; use the in-process virtio-gpu on Windows"
+                );
+            }
+        }
+        if self.virtio.scsi.backend == "vhost-user" {
+            anyhow::bail!(
+                "[virtio.scsi] backend = \"vhost-user\" requires Unix; use the in-process backend on Windows"
+            );
+        }
+        if self.virtio.vsock.backend == "vhost-user" {
+            anyhow::bail!(
+                "[virtio.vsock] backend = \"vhost-user\" requires Unix; use the in-process tcp backend on Windows"
+            );
+        }
+        if self.virtio.fs.backend == "vhost-user" {
+            anyhow::bail!(
+                "[virtio.fs] backend = \"vhost-user\" requires Unix; not available on Windows"
+            );
+        }
+        if self.virtio.vhost_user.is_some() {
+            anyhow::bail!(
+                "[virtio.vhost-user] requires Unix domain sockets; not available on Windows"
+            );
+        }
+        // --- Unix-only virtio devices -----------------------------------------------------
+        if self.virtio.ninep.enabled {
+            anyhow::bail!(
+                "[virtio.9p] is Unix-only (POSIX metadata); not available on Windows"
+            );
+        }
+        if self.virtio.fs.enabled && self.virtio.fs.backend != "vhost-user" {
+            anyhow::bail!(
+                "[virtio.fs] in-process backend is Unix-only; use a platform share on Windows"
+            );
+        }
+        if self.virtio.pmem.enabled {
+            anyhow::bail!(
+                "[virtio.pmem] is Linux-only (mmap of a file); not available on Windows"
+            );
+        }
+        if self.virtio.mem.enabled {
+            anyhow::bail!(
+                "[virtio.mem] is Linux-only (anonymous mmap + memory-slot plug/unplug); not available on Windows"
+            );
+        }
+        // --- Unix-socket endpoints --------------------------------------------------------
+        if self.virtio.serial.enabled {
+            for p in &self.virtio.serial.port {
+                if p.backend.trim().starts_with("unix:") {
+                    anyhow::bail!(
+                        "[virtio.serial] port {:?} backend {:?}: unix-socket serial ports are not supported on Windows; use backend = \"console\" or \"file:<path>\"",
+                        p.name, p.backend
+                    );
+                }
+            }
+        }
+        if self.virtio.vsock.enabled && self.virtio.vsock.listen.trim().starts_with("unix:") {
+            anyhow::bail!(
+                "[virtio.vsock] listen = {:?}: unix-socket targets are not supported on Windows; use tcp:<ip:port>",
+                self.virtio.vsock.listen
+            );
+        }
+        if self.agent.forward.trim().starts_with("unix:") {
+            anyhow::bail!(
+                "[agent] forward = {:?}: unix-socket agent ingress is not supported on Windows; use tcp:127.0.0.1:PORT",
+                self.agent.forward
+            );
+        }
+        // --- guest RAM backing (last, so vhost-user gets its own message above) -----------
+        match self.memory.backend {
+            MemoryBackend::Anonymous => {}
+            MemoryBackend::Memfd => anyhow::bail!(
+                "[memory] backend = \"memfd\" is Linux-only (memfd_create); use \"anonymous\" on Windows"
+            ),
+            MemoryBackend::Hugetlbfs => anyhow::bail!(
+                "[memory] backend = \"hugetlbfs\" is Linux-only (MAP_HUGETLB); use \"anonymous\" on Windows"
+            ),
+        }
         Ok(())
     }
 
@@ -2068,5 +2200,121 @@ cpu_vendor = "GenuineIntel"
         // unknown memory backend is rejected (deny_unknown_fields + enum)
         let bad = "machine = \"q35\"\nwork_dir = \"/tmp\"\n[memory]\nbackend = \"nope\"\n";
         assert!(toml::from_str::<MachineConfig>(bad).is_err());
+    }
+
+    // ---- platform capability validation (Windows rules, testable on Linux) ----------------
+    #[test]
+    fn platform_validation_rejects_unix_only_features_on_windows() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[memory]\nbackend = \"memfd\"\n",
+                "memfd",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[memory]\nbackend = \"hugetlbfs\"\n",
+                "hugetlbfs",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[sandbox]\nstrict = true\n",
+                "sandbox.strict",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\ntpm = true\nwork_dir = \"/tmp\"\n",
+                "machine.tpm",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[network]\ntap = \"tap0\"\nup = true\n",
+                "TAP",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[memory]\nbackend = \"memfd\"\n[network]\nbackend = \"vhost-user\"\nsocket = \"/x.sock\"\n",
+                "vhost-user",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[memory]\nbackend = \"memfd\"\n[storage]\nbackend = \"vhost-user\"\nsocket = \"/x.sock\"\n",
+                "vhost-user",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[memory]\nbackend = \"memfd\"\n[display]\nbackend = \"vhost-user\"\nsocket = \"/x.sock\"\n",
+                "vhost-user",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[virtio.9p]\nenabled = true\nshare = \"/tmp\"\n",
+                "virtio.9p",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[virtio.fs]\nenabled = true\nshare = \"/tmp\"\n",
+                "virtio.fs",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[virtio.pmem]\nenabled = true\npath = \"/tmp/p.img\"\n",
+                "virtio.pmem",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[virtio.mem]\nenabled = true\n",
+                "virtio.mem",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[virtio.serial]\nenabled = true\n[[virtio.serial.port]]\nname = \"s\"\nbackend = \"unix:/tmp/s.sock\"\n",
+                "unix-socket serial",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[virtio.vsock]\nenabled = true\nlisten = \"unix:/tmp/v.sock\"\n",
+                "unix-socket targets",
+            ),
+            (
+                "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[agent]\nforward = \"unix:/tmp/a.sock\"\n",
+                "unix-socket agent ingress",
+            ),
+        ];
+        for (toml, needle) in cases {
+            // Parse on Linux (host rules accept these), then apply the Windows rules.
+            let cfg = MachineConfig::from_toml(toml).unwrap_or_else(|e| panic!("parse {toml}: {e}"));
+            let err = cfg
+                .validate_platform_for(true)
+                .expect_err(&format!("expected a Windows platform error for: {toml}"))
+                .to_string();
+            assert!(
+                err.contains(needle),
+                "error {err:?} for config {toml:?} should mention {needle:?}"
+            );
+            // And the same config is accepted by the Unix rules.
+            cfg.validate_platform_for(false).unwrap_or_else(|e| panic!("unix rules rejected {toml}: {e}"));
+        }
+    }
+
+    #[test]
+    fn platform_validation_accepts_cross_platform_configs_on_windows() {
+        // microvm with slirp virtio-net + virtio-blk + serial console + TCP vsock + TCP agent
+        // forward: everything the Windows smoke exercises must pass the Windows rules.
+        let toml = r#"
+machine = "microvm"
+hypervisor = "whpx"
+kernel = "/k"
+work_dir = "/tmp"
+[network]
+device = "virtio-net"
+forward = ["tcp:8080:127.0.0.1:80"]
+[virtio.serial]
+enabled = true
+[[virtio.serial.port]]
+name = "console"
+backend = "console"
+[virtio.vsock]
+enabled = true
+listen = "tcp:127.0.0.1:12345"
+[agent]
+forward = "tcp:127.0.0.1:47590"
+"#;
+        let cfg = MachineConfig::from_toml(toml).unwrap();
+        cfg.validate_platform_for(true).unwrap();
+        // q35 + OVMF with virtio-blk and in-process NIC is also cross-platform.
+        let q35 = "machine = \"q35\"\ndisk = \"/d.raw\"\nwork_dir = \"/tmp\"\n[storage]\ncontroller = \"virtio-blk\"\n";
+        let cfg = MachineConfig::from_toml(q35).unwrap();
+        cfg.validate_platform_for(true).unwrap();
+        // TAP configured but not brought up is only MAC derivation; allowed.
+        let tap_off = "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[network]\ntap = \"tap0\"\n";
+        let cfg = MachineConfig::from_toml(tap_off).unwrap();
+        cfg.validate_platform_for(true).unwrap();
     }
 }

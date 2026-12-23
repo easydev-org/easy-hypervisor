@@ -9,6 +9,9 @@ Modes (what the guest init asserts; the workflow greps the matching marker):
                   EHYP_SMP_OK <n>; fails loudly if only 1 CPU is online after 15s.
   disk            also wait for /dev/vda, read the first 18 bytes and print
                   EHYP_BLK_OK <marker>; fails loudly if /dev/vda or the marker is missing.
+  net             bring eth0 up (10.0.2.15/24, gateway 10.0.2.2), connect to the slirp
+                  forward 10.0.2.2:8080, expect the host echo server to answer
+                  EHYP_NET_OK; prints EHYP_NET_OK or EHYP_NET_FAIL.
 
 Used by .github/workflows/whpx-boot.yml (no disk for base/smp; a tiny raw disk for disk).
 """
@@ -115,7 +118,35 @@ while true; do
 done
 """
 
-INITS = {"base": _base, "smp": _smp, "disk": _disk, "snap": _snap}
+_net = b"""#!/bin/sh
+/bin/busybox mount -t proc none /proc 2>/dev/null || true
+/bin/busybox mount -t sysfs none /sys 2>/dev/null || true
+echo "EHYP_NET_START" > /dev/console
+i=0
+while [ $i -lt 100 ]; do
+  [ -e /sys/class/net/eth0 ] && break
+  /bin/busybox sleep 0.1
+  i=$((i+1))
+done
+if [ -e /sys/class/net/eth0 ]; then
+  /bin/busybox ip link set eth0 up 2>/dev/null
+  /bin/busybox ip addr add 10.0.2.15/24 dev eth0 2>/dev/null
+  /bin/busybox ip route add default via 10.0.2.2 2>/dev/null
+  /bin/busybox sleep 1
+  r=$(echo "EHYP_NET_PING" | /bin/busybox nc -w 6 10.0.2.2 8080 2>&1)
+  echo "EHYP_NET_RESP $r" > /dev/console
+  case "$r" in
+    *EHYP_NET_OK*) echo "EHYP_NET_OK" > /dev/console ;;
+    *) echo "EHYP_NET_FAIL unexpected reply: $r" > /dev/console ;;
+  esac
+else
+  echo "EHYP_NET_FAIL no eth0 (net: $(/bin/busybox ls /sys/class/net 2>&1))" > /dev/console
+fi
+/bin/busybox sleep 1
+/bin/busybox poweroff -f
+"""
+
+INITS = {"base": _base, "smp": _smp, "disk": _disk, "snap": _snap, "net": _net}
 
 
 def main():
@@ -139,6 +170,7 @@ def main():
     # /bin/sh (and the applets the script calls) must exist before init runs.
     for applet in (
         "sh", "mount", "poweroff", "echo", "cat", "uname", "ln", "sleep", "grep", "dd",
+        "ip", "nc", "tee", "ls",
     ):
         blob += cpio_entry(f"bin/{applet}", b"/bin/busybox", stat.S_IFLNK | 0o777, ino); ino += 1
     blob += cpio_entry("init", INITS[mode], stat.S_IFREG | 0o755, ino); ino += 1
