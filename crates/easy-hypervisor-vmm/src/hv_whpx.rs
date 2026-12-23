@@ -1851,17 +1851,14 @@ impl VcpuState for WhpxVcpu {
     }
 
     fn get_lapic(&mut self) -> Result<LapicState, HvError> {
-        // WHP LAPIC state: 256 x { u32 data; u32 padding[3] } = 4096 bytes, i.e. APIC register
-        // `offset>>4` at byte offset `offset` (16-byte stride). KVM's kvm_lapic_state.regs is the
-        // same 16-byte-stride register page, truncated to the first 0x400 bytes (registers
-        // 0x00..0x3f, which include ID/TPR/ISR/TMR/IRR/LVT/timer), so copy that prefix.
-        // WHP's state APIs read the buffer with wide/vector loads; an unaligned stack array
-        // crashes WinHvPlatform (same class as the known WHV_REGISTER_VALUE alignment crash).
+        // WHvGetVirtualProcessorState(InterruptControllerState2) returns WHP's x64 interrupt
+        // controller state: a compact HV_X64_INTERRUPT_CONTROLLER_STATE (44 x u32 = 176 bytes)
+        // in the first bytes of a 4 KiB buffer (WHP reports 4096 written). The neutral
+        // LapicState (KVM's kvm_lapic_state) is the xAPIC register page: register at APIC offset
+        // `o` lives at byte offset `o` (16-byte stride, 1024 bytes). Translate field by field.
+        // The buffer must be page-aligned (WHP uses wide loads/stores on it).
         let mut buf = AlignedBuf::new(4096, 4096);
         let mut written = 0u32;
-        // Use the non-deprecated WHvGetVirtualProcessorState(InterruptControllerState2) API:
-        // the deprecated WHvGet/SetVirtualProcessorInterruptControllerState2 family crashes
-        // WinHvPlatform on this Windows build (same as qemu's move to the state API).
         note_call("WHvGetVirtualProcessorState(Lapic)", || format!("vp={}", self.vp_index));
         let hr = unsafe {
             WHvGetVirtualProcessorState(
@@ -1874,21 +1871,49 @@ impl VcpuState for WhpxVcpu {
             )
         };
         ok("WHvGetVirtualProcessorState(Lapic)", hr)?;
-        let full: &mut [u8] = buf.as_mut_slice();
-        // x2APIC mode stores the flat 32-bit APIC id in register 0x2 (initial APIC id, byte
-        // offset 0x20); the machine's LapicState uses xAPIC convention (id << 24).
-        if self.apic_base & (1 << 10) != 0 {
-            let id = u32::from_le_bytes([full[0x20], full[0x21], full[0x22], full[0x23]]);
-            full[0x20..0x24].copy_from_slice(&(id << 24).to_le_bytes());
-        }
+        let full: &[u8] = buf.as_slice();
+        let f = |i: usize| -> u32 {
+            let o = i * 4;
+            u32::from_le_bytes([full[o], full[o + 1], full[o + 2], full[o + 3]])
+        };
         let mut regs = [0u8; 1024];
-        regs.copy_from_slice(&full[..1024]);
+        let put = |regs: &mut [u8; 1024], apic_off: usize, v: u32| {
+            regs[apic_off..apic_off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // ID: WHP reports the flat APIC id in x2APIC mode; the neutral state uses xAPIC's
+        // id<<24 convention.
+        let id = f(0);
+        put(&mut regs, 0x20, if self.apic_base & (1 << 10) != 0 { id << 24 } else { id });
+        put(&mut regs, 0x30, f(1)); // ApicVersion
+        put(&mut regs, 0xd0, f(2)); // ApicLdr
+        put(&mut regs, 0xe0, f(3)); // ApicDfr
+        put(&mut regs, 0xf0, f(4)); // ApicSpurious
+        for i in 0..8 {
+            put(&mut regs, 0x100 + i * 0x10, f(5 + i));  // ApicIsr
+            put(&mut regs, 0x180 + i * 0x10, f(13 + i)); // ApicTmr
+            put(&mut regs, 0x200 + i * 0x10, f(21 + i)); // ApicIrr
+        }
+        put(&mut regs, 0x280, f(29)); // ApicEsr
+        put(&mut regs, 0x310, f(30)); // ApicIcrHigh
+        put(&mut regs, 0x300, f(31)); // ApicIcrLow
+        put(&mut regs, 0x320, f(32)); // ApicLvtTimer
+        put(&mut regs, 0x330, f(33)); // ApicLvtThermal
+        put(&mut regs, 0x340, f(34)); // ApicLvtPerfmon
+        put(&mut regs, 0x350, f(35)); // ApicLvtLint0
+        put(&mut regs, 0x360, f(36)); // ApicLvtLint1
+        put(&mut regs, 0x370, f(37)); // ApicLvtError
+        put(&mut regs, 0x2f0, f(38)); // ApicLvtCmci
+        put(&mut regs, 0x380, f(40)); // ApicInitialCount
+        put(&mut regs, 0x390, f(41)); // ApicCounterValue
+        put(&mut regs, 0x3e0, f(42)); // ApicDivideConfiguration
+        put(&mut regs, 0x2c0, f(43)); // ApicRemoteRead
         if trace_enabled() {
             let mut d = String::new();
             for i in 0..64 {
-                let v = u32::from_le_bytes(full[i*16..i*16+4].try_into().unwrap());
+                let o = i * 16;
+                let v = u32::from_le_bytes([regs[o], regs[o + 1], regs[o + 2], regs[o + 3]]);
                 if v != 0 || i < 4 {
-                    d.push_str(&format!("{:02x}:{:08x} ", i * 16, v));
+                    d.push_str(&format!("{:02x}:{:08x} ", o, v));
                 }
             }
             tracing::info!(written, "WHPX get_lapic {}", d);
@@ -1897,33 +1922,61 @@ impl VcpuState for WhpxVcpu {
     }
 
     fn set_lapic(&mut self, lapic: &LapicState) -> Result<(), HvError> {
-        // Try two encodings of WHP's LAPIC state (256 x { u32 data; pad[3] } = 4096 bytes):
-        //  1. the raw round-trip of what get_lapic captured (register i at byte offset i*16),
-        //     translated back from the neutral xAPIC-shifted APIC id;
-        //  2. qemu's whpx_put_apic_state shape: zero buffer + only the architectural registers
-        //     (ID/version/TPR/log-dest/dest-mode/spurious/ISR/TMR/IRR/ESR/ICR/LVT/timer).
-        // WinHvPlatform rejects (0xc0350005) or faults on some fields of a live state, so fall
-        // back to the filtered form when the raw form is rejected.
-        let id_flat = |regs: &[u8; 1024]| -> u32 {
-            let shifted = u32::from_le_bytes([regs[0x20], regs[0x21], regs[0x22], regs[0x23]]);
-            if shifted == 0 { self.vp_index } else { shifted >> 24 }
+        // Inverse of get_lapic: build the compact HV_X64_INTERRUPT_CONTROLLER_STATE from the
+        // neutral xAPIC register page and pass it to WHvSetVirtualProcessorState.
+        let src = &lapic.regs;
+        let g = |apic_off: usize| -> u32 {
+            u32::from_le_bytes([
+                src[apic_off],
+                src[apic_off + 1],
+                src[apic_off + 2],
+                src[apic_off + 3],
+            ])
         };
-        let mut buf = AlignedBuf::new(4096, 4096);
-        let full: &mut [u8] = buf.as_mut_slice();
-        full[..1024].copy_from_slice(&lapic.regs);
+        let mut vals = [0u32; 44];
+        let id = g(0x20);
         if self.apic_base & (1 << 10) != 0 {
-            let id = id_flat(&lapic.regs);
-            full[0x20..0x24].copy_from_slice(&id.to_le_bytes());
+            let flat = id >> 24;
+            vals[0] = if id == 0 { self.vp_index } else { flat };
+        } else {
+            vals[0] = id;
+        }
+        vals[1] = g(0x30);
+        vals[2] = g(0xd0);
+        vals[3] = g(0xe0);
+        vals[4] = g(0xf0);
+        for i in 0..8 {
+            vals[5 + i] = g(0x100 + i * 0x10);
+            vals[13 + i] = g(0x180 + i * 0x10);
+            vals[21 + i] = g(0x200 + i * 0x10);
+        }
+        vals[29] = g(0x280);
+        vals[30] = g(0x310);
+        vals[31] = g(0x300);
+        vals[32] = g(0x320);
+        vals[33] = g(0x330);
+        vals[34] = g(0x340);
+        vals[35] = g(0x350);
+        vals[36] = g(0x360);
+        vals[37] = g(0x370);
+        vals[38] = g(0x2f0);
+        vals[40] = g(0x380);
+        vals[41] = g(0x390);
+        vals[42] = g(0x3e0);
+        vals[43] = g(0x2c0);
+        let mut buf = AlignedBuf::new(4096, 4096);
+        let out: &mut [u8] = buf.as_mut_slice();
+        for (i, v) in vals.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
         if trace_enabled() {
             let mut d = String::new();
-            for i in 0..64 {
-                let v = u32::from_le_bytes(full[i*16..i*16+4].try_into().unwrap());
-                if v != 0 || i < 4 {
-                    d.push_str(&format!("{:02x}:{:08x} ", i * 16, v));
+            for i in 0..44 {
+                if vals[i] != 0 || i < 4 {
+                    d.push_str(&format!("{}:{:08x} ", i, vals[i]));
                 }
             }
-            tracing::info!(apic_base = format!("{:#x}", self.apic_base), "WHPX set_lapic raw {}", d);
+            tracing::info!(apic_base = format!("{:#x}", self.apic_base), "WHPX set_lapic {}", d);
         }
         note_call("WHvSetVirtualProcessorState(Lapic)", || format!("vp={}", self.vp_index));
         let hr = unsafe {
@@ -1938,53 +1991,18 @@ impl VcpuState for WhpxVcpu {
         if hr >= 0 {
             return Ok(());
         }
-        tracing::warn!(hr = format!("{:#x}", hr as u32), "WHPX set_lapic raw state rejected; trying filtered state");
-        // Filtered form (qemu whpx_put_apic_state).
-        let mut buf2 = AlignedBuf::new(4096, 4096);
-        let out: &mut [u8] = buf2.as_mut_slice();
-        let src = &lapic.regs;
-        let rd = |idx: usize| -> u32 {
-            let o = idx * 16;
-            u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]])
-        };
-        let wr = |buf: &mut [u8], idx: usize, v: u32| {
-            let o = idx * 16;
-            buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
-        };
-        let mut id = rd(0x2);
-        if self.apic_base & (1 << 10) != 0 {
-            id = id_flat(&lapic.regs);
-        }
-        wr(out, 0x2, id);
-        wr(out, 0x3, rd(0x3));
-        wr(out, 0x8, rd(0x8));
-        wr(out, 0xd, rd(0xd));
-        wr(out, 0xe, rd(0xe));
-        wr(out, 0xf, rd(0xf));
-        for i in 0..8 {
-            wr(out, 0x10 + i, rd(0x10 + i));
-            wr(out, 0x18 + i, rd(0x18 + i));
-            wr(out, 0x20 + i, rd(0x20 + i));
-        }
-        wr(out, 0x28, rd(0x28));
-        wr(out, 0x30, rd(0x30));
-        wr(out, 0x31, rd(0x31));
-        for i in 0..7 {
-            wr(out, 0x32 + i, rd(0x32 + i));
-        }
-        wr(out, 0x38, rd(0x38));
-        wr(out, 0x3e, rd(0x3e));
-        note_call("WHvSetVirtualProcessorState(Lapic, filtered)", || format!("vp={}", self.vp_index));
-        let hr = unsafe {
+        // Some builds accept only the exact struct size (176 bytes).
+        note_call("WHvSetVirtualProcessorState(Lapic, 176)", || format!("vp={}", self.vp_index));
+        let hr2 = unsafe {
             WHvSetVirtualProcessorState(
                 self.partition,
                 self.vp_index,
                 WHvVirtualProcessorStateTypeInterruptControllerState2,
-                buf2.as_mut_ptr() as *const core::ffi::c_void,
-                buf2.len() as u32,
+                buf.as_mut_ptr() as *const core::ffi::c_void,
+                (44 * 4) as u32,
             )
         };
-        ok("WHvSetVirtualProcessorState(Lapic, filtered)", hr)
+        ok("WHvSetVirtualProcessorState(Lapic)", if hr2 >= 0 { hr2 } else { hr })
     }
 
     fn get_msrs(&mut self, msrs: &mut Msrs) -> Result<usize, HvError> {
