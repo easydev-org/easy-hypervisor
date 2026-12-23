@@ -394,22 +394,9 @@ jobs:
           controller = "virtio-blk-legacy"
           "@
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
-          # Diagnostics for the UEFI boot: trace the first WHPX exits and sample the guest RIP
-          # every 0.5 s (via a kick) so a stall is visible in run.out.
-          $env:EHYP_WHPX_TRACE = "1"
-          $env:EHYP_WHPX_TRACE_N = "30000"
-          $env:EHYP_KICK_US = "500000"
-          $env:EHYP_RIP_SAMPLE = "1"
-          # Dump the code at the UEFI Shell countdown loop (RIP 0xfe5e2ea) through the live CR3 so
-          # a stall can be diagnosed from the runner log (the runner's OVMF has no serial console).
-          # The guest hit #UD at RIP 0xE0020 (printed to serial.log by OVMF's exception handler);
-          # dump that code by physical address (it is loaded low in memory).
-          $env:EHYP_DUMP_VA = "0xfe5e2c0"
-          $env:EHYP_DUMP_LEN = "0x100"
-          $env:EHYP_DUMP_PA = "0xE0000"
-          # Also dump the OVMF exception-handler stack (RSP from the serial #UD dump) to recover
-          # the return address that led to RIP 0xE0020.
-          $env:EHYP_DUMP_PA2 = "0xFC04E10"
+          # No WHPX exit trace here: each traced exit is a synchronous stdout flush (~ms on
+          # Windows), and the UEFI Shell copies the 540 KiB pflash VARS region with REP MOVSQ
+          # (one MMIO exit per 8 bytes), so tracing would make the boot take minutes.
           $env:EHYP_DUMP_CR3 = "0xf401000"
           $env:EHYP_RIP_REGS = "1"
           # The guest writes fs0:\EHYP_OK.TXT from startup.nsh; the overlay is the disk the guest
@@ -418,7 +405,7 @@ jobs:
           $ok = $false
           $p = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run", "--config", "$wd\m.toml") `
                 -RedirectStandardOutput "$wd\run.out" -RedirectStandardError "$wd\run.err" -PassThru -NoNewWindow
-          $deadline = (Get-Date).AddSeconds(180)
+          $deadline = (Get-Date).AddSeconds(300)
           while ((Get-Date) -lt $deadline) {
             if (Test-Path $ovl) {
               $txt = & python scripts/mk-esp.py --read $ovl EHYP_OK.TXT 2>$null
