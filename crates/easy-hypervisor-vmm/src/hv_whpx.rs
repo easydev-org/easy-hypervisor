@@ -68,6 +68,36 @@ fn trace_enabled() -> bool {
     crate::envcfg::flag("EHYP_WHPX_TRACE")
 }
 
+/// Ring buffer of the last exits (EHYP_WHPX_RING): when a guest faults without an exit trace
+/// budget, the exception handler can still see the last few exits that preceded it.
+fn ring_enabled() -> bool {
+    crate::envcfg::flag("EHYP_WHPX_RING")
+}
+
+fn ring_record(desc: String) {
+    use std::sync::Mutex;
+    static RING: Mutex<Option<std::collections::VecDeque<String>>> = Mutex::new(None);
+    if let Ok(mut g) = RING.lock() {
+        let q = g.get_or_insert_with(|| std::collections::VecDeque::with_capacity(64));
+        if q.len() >= 64 {
+            q.pop_front();
+        }
+        q.push_back(desc);
+    }
+}
+
+/// Dump the exit ring (called from the CLI crash handler / on demand).
+pub fn dump_exit_ring() -> Vec<String> {
+    use std::sync::Mutex;
+    static RING: Mutex<Option<std::collections::VecDeque<String>>> = Mutex::new(None);
+    if let Ok(g) = RING.lock() {
+        if let Some(q) = g.as_ref() {
+            return q.iter().cloned().collect();
+        }
+    }
+    Vec::new()
+}
+
 /// Last WHPX API call in flight (only filled when EHYP_WHPX_TRACE is set). The CLI's Windows
 /// crash handler prints it so an access violation inside WinHvPlatform can be tied to the call.
 static LAST_CALL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -2813,6 +2843,36 @@ impl Vcpu for WhpxVcpu {
             let reason = self.exit_ctx.ExitReason;
             self.last_rip = self.exit_ctx.VpContext.Rip;
             self.last_rflags = self.exit_ctx.VpContext.Rflags;
+            if ring_enabled() {
+                let detail = match reason {
+                    WHvRunVpExitReasonX64IoPortAccess => {
+                        let c = unsafe { self.exit_ctx.Anonymous.IoPortAccess };
+                        format!("port={:#x} info={:#x}", c.PortNumber, unsafe { c.AccessInfo.AsUINT32 })
+                    }
+                    WHvRunVpExitReasonMemoryAccess => {
+                        let c = unsafe { self.exit_ctx.Anonymous.MemoryAccess };
+                        format!(
+                            "gpa={:#x} info={:#x} insn={:02x?}",
+                            c.Gpa,
+                            unsafe { c.AccessInfo.AsUINT32 },
+                            &c.InstructionBytes[..(c.InstructionByteCount as usize).min(8)]
+                        )
+                    }
+                    WHvRunVpExitReasonX64Cpuid => {
+                        let c = unsafe { self.exit_ctx.Anonymous.CpuidAccess };
+                        format!("leaf={:#x} sub={:#x}", c.Rax, c.Rcx)
+                    }
+                    WHvRunVpExitReasonX64MsrAccess => {
+                        let c = unsafe { self.exit_ctx.Anonymous.MsrAccess };
+                        format!("msr={:#x} info={:#x}", c.MsrNumber, unsafe { c.AccessInfo.AsUINT32 })
+                    }
+                    _ => String::new(),
+                };
+                ring_record(format!(
+                    "reason={reason} rip={:#x} rflags={:#x} {}",
+                    self.last_rip, self.last_rflags, detail
+                ));
+            }
             if self.trace_remaining > 0 {
                 self.trace_remaining -= 1;
                 let detail = match reason {
@@ -2973,6 +3033,36 @@ impl Vcpu for WhpxVcpu {
             let reason = self.exit_ctx.ExitReason;
             self.last_rip = self.exit_ctx.VpContext.Rip;
             self.last_rflags = self.exit_ctx.VpContext.Rflags;
+            if ring_enabled() {
+                let detail = match reason {
+                    WHvRunVpExitReasonX64IoPortAccess => {
+                        let c = unsafe { self.exit_ctx.Anonymous.IoPortAccess };
+                        format!("port={:#x} info={:#x}", c.PortNumber, unsafe { c.AccessInfo.AsUINT32 })
+                    }
+                    WHvRunVpExitReasonMemoryAccess => {
+                        let c = unsafe { self.exit_ctx.Anonymous.MemoryAccess };
+                        format!(
+                            "gpa={:#x} info={:#x} insn={:02x?}",
+                            c.Gpa,
+                            unsafe { c.AccessInfo.AsUINT32 },
+                            &c.InstructionBytes[..(c.InstructionByteCount as usize).min(8)]
+                        )
+                    }
+                    WHvRunVpExitReasonX64Cpuid => {
+                        let c = unsafe { self.exit_ctx.Anonymous.CpuidAccess };
+                        format!("leaf={:#x} sub={:#x}", c.Rax, c.Rcx)
+                    }
+                    WHvRunVpExitReasonX64MsrAccess => {
+                        let c = unsafe { self.exit_ctx.Anonymous.MsrAccess };
+                        format!("msr={:#x} info={:#x}", c.MsrNumber, unsafe { c.AccessInfo.AsUINT32 })
+                    }
+                    _ => String::new(),
+                };
+                ring_record(format!(
+                    "reason={reason} rip={:#x} rflags={:#x} {}",
+                    self.last_rip, self.last_rflags, detail
+                ));
+            }
             if self.trace_remaining > 0 {
                 self.trace_remaining -= 1;
                 tracing::info!(vp = self.vp_index, reason, rip = format!("{:#x}", self.last_rip), "WHPX exit");

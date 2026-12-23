@@ -398,6 +398,9 @@ jobs:
           # Windows), and the UEFI Shell copies the 540 KiB pflash VARS region with REP MOVSQ
           # (one MMIO exit per 8 bytes), so tracing would make the boot take minutes.
           # On failure dump the code at the OVMF #PF site (RIP 0x800FFF, CR2 -1) by physical address.
+          $env:EHYP_RIP_SAMPLE = "1"
+          $env:EHYP_KICK_US = "500000"
+          $env:EHYP_WHPX_RING = "1"
           $env:EHYP_DUMP_PA = "0xFC04E00"
           $env:EHYP_DUMP_LEN = "0x100"
           $env:EHYP_DUMP_VA = "0x800F80"
