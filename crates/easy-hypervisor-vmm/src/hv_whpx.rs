@@ -89,9 +89,6 @@ fn note_call(what: &str, detail: impl FnOnce() -> String) {
 
 fn ok(what: &str, hr: HRESULT) -> Result<(), HvError> {
     if hr >= 0 {
-        if trace_enabled() {
-            tracing::info!(what, "WHPX ok");
-        }
         Ok(())
     } else {
         tracing::warn!(what, hr = format!("{:#x}", hr as u32), "WHPX call failed");
@@ -1841,6 +1838,12 @@ impl Vcpu for WhpxVcpu {
                     return Err(HvError::Interrupted);
                 }
                 WHvRunVpExitReasonX64Halt => {
+                    // With no in-kernel PIC/IOAPIC, WHP cannot wake a HLT-ed vCPU by itself; it
+                    // returns this exit immediately. Re-entering in a tight loop would burn a core
+                    // until the next timer/interrupt, so park briefly (1 ms) before the loop
+                    // re-enters; the kick callback cancels an active run, and the timer thread
+                    // wakes the vCPU by raising an MSI.
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                     return Ok(Exit::Hlt);
                 }
                 WHvRunVpExitReasonX64IoPortAccess => {
