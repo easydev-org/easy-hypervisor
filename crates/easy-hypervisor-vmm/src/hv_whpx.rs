@@ -834,14 +834,6 @@ fn get_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME
 }
 
 fn set_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME], vals: &[WHV_REGISTER_VALUE]) -> Result<(), HvError> {
-    if trace_enabled() {
-        tracing::info!(
-            vp,
-            count = names.len(),
-            names = ?names.iter().map(|n| format!("{:#x}", n)).collect::<Vec<_>>(),
-            "WHPX set_regs"
-        );
-    }
     let hr = unsafe {
         WHvSetVirtualProcessorRegisters(part, vp, names.as_ptr(), names.len() as u32, vals.as_ptr())
     };
@@ -849,17 +841,11 @@ fn set_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME
 }
 
 fn get_reg64(part: WHV_PARTITION_HANDLE, vp: u32, name: WHV_REGISTER_NAME) -> Result<u64, HvError> {
-    if trace_enabled() {
-        tracing::info!(vp, name = format!("{:#x}", name), "WHPX get_reg");
-    }
     let v = get_regs_impl(part, vp, &[name])?;
     Ok(unsafe { v[0].Reg64 })
 }
 
 fn set_reg64(part: WHV_PARTITION_HANDLE, vp: u32, name: WHV_REGISTER_NAME, val: u64) -> Result<(), HvError> {
-    if trace_enabled() {
-        tracing::info!(vp, name = format!("{:#x}", name), val = format!("{:#x}", val), "WHPX set_reg");
-    }
     let mut v = WHV_REGISTER_VALUE::default();
     v.Reg64 = val;
     set_regs_impl(part, vp, &[name], &[v])
@@ -956,7 +942,7 @@ impl WhpxVcpu {
             debug_armed: false,
             last_rip: 0,
             last_rflags: 0,
-            trace_remaining: if std::env::var_os("EHYP_WHPX_TRACE").is_some() { 200 } else { 0 },
+            trace_remaining: if std::env::var_os("EHYP_WHPX_TRACE").is_some() { 400 } else { 0 },
         }
     }
 
@@ -1740,10 +1726,35 @@ impl Vcpu for WhpxVcpu {
             self.last_rflags = self.exit_ctx.VpContext.Rflags;
             if self.trace_remaining > 0 {
                 self.trace_remaining -= 1;
+                let detail = match reason {
+                    WHvRunVpExitReasonX64IoPortAccess => {
+                        let c = unsafe { self.exit_ctx.Anonymous.IoPortAccess };
+                        format!("port={:#x} info={:#x}", c.PortNumber, unsafe { c.AccessInfo.AsUINT32 })
+                    }
+                    WHvRunVpExitReasonMemoryAccess => {
+                        let c = unsafe { self.exit_ctx.Anonymous.MemoryAccess };
+                        format!(
+                            "gpa={:#x} info={:#x} insn={:02x?}",
+                            c.Gpa,
+                            unsafe { c.AccessInfo.AsUINT32 },
+                            &c.InstructionBytes[..(c.InstructionByteCount as usize).min(8)]
+                        )
+                    }
+                    WHvRunVpExitReasonX64Cpuid => {
+                        let c = unsafe { self.exit_ctx.Anonymous.CpuidAccess };
+                        format!("leaf={:#x} sub={:#x}", c.Rax, c.Rcx)
+                    }
+                    WHvRunVpExitReasonX64MsrAccess => {
+                        let c = unsafe { self.exit_ctx.Anonymous.MsrAccess };
+                        format!("msr={:#x} info={:#x}", c.MsrNumber, unsafe { c.AccessInfo.AsUINT32 })
+                    }
+                    _ => String::new(),
+                };
                 tracing::info!(
                     vp = self.vp_index,
                     reason,
                     rip = format!("{:#x}", self.last_rip),
+                    detail = %detail,
                     "WHPX exit"
                 );
             }
