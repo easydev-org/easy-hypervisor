@@ -1137,15 +1137,18 @@ impl WhpxVcpu {
     }
 
     /// Decode the MMIO instruction at the exit into a neutral read/write for the device model.
-    /// Returns (kind, size, reg_index, immediate) where kind: 0=read-from-mmio, 1=write-to-mmio,
-    /// 2=read-modify? (unsupported -> None).
+    ///
+    /// WHP's MemoryAccess exit does NOT fill `VpContext.InstructionLength` (qemu's WHPX backend
+    /// runs a full x86 emulator for the same reason), so the instruction length is computed here
+    /// from the instruction bytes: legacy/REX prefixes + opcode + ModRM (+ SIB + displacement +
+    /// immediate where the opcode has one). Only the forms the device model uses (MOV, MOVZX,
+    /// MOVSX, MOV-imm) are accepted; anything else is rejected so the caller can report it.
     fn decode_mmio_access(&self, ctx: &WHV_MEMORY_ACCESS_CONTEXT) -> Option<MmioDecode> {
         let n = (ctx.InstructionByteCount as usize).min(ctx.InstructionBytes.len());
         let bytes = &ctx.InstructionBytes[..n];
         let mut i = 0usize;
         let mut rex: u8 = 0;
         let mut p66 = false;
-        // Legacy prefixes.
         while i < bytes.len() {
             match bytes[i] {
                 0x66 => { p66 = true; i += 1; }
@@ -1159,69 +1162,119 @@ impl WhpxVcpu {
         }
         let op = bytes[i];
         i += 1;
+        let rex_w = rex & 0x08 != 0;
+        // Opcodes that carry an immediate rather than a ModRM (MOV r/m, imm): handled separately.
+        if op == 0xc6 || op == 0xc7 {
+            if i >= bytes.len() {
+                return None;
+            }
+            let modrm = bytes[i];
+            if ((modrm >> 3) & 7) != 0 {
+                return None;
+            }
+            i += 1;
+            // Consume the ModRM address bytes (SIB + displacement) before the immediate.
+            i += modrm_tail_len(modrm, bytes.get(i).copied().unwrap_or(0))?;
+            let sz = if op == 0xc6 {
+                1usize
+            } else if rex_w {
+                8
+            } else if p66 {
+                2
+            } else {
+                4
+            };
+            if i + sz > bytes.len() {
+                return None;
+            }
+            let mut v: u64 = 0;
+            for (k, b) in bytes[i..i + sz].iter().enumerate() {
+                v |= (*b as u64) << (8 * k);
+            }
+            i += sz;
+            return Some(MmioDecode {
+                kind: MmioKind::Write { reg: 0, size: sz as u8, imm: Some(v as i64) },
+                len: i as u8,
+            });
+        }
+        // Two-byte opcode 0F xx (MOVZX/MOVSX)
+        let (op2, one_byte) = if op == 0x0f {
+            if i >= bytes.len() {
+                return None;
+            }
+            let b = bytes[i];
+            i += 1;
+            (Some(b), false)
+        } else {
+            (None, true)
+        };
         if i >= bytes.len() {
             return None;
         }
         let modrm = bytes[i];
         i += 1;
+        // ModRM addressing: SIB + displacement.
+        let tail = modrm_tail_len(modrm, if (modrm & 7) == 4 { bytes.get(i).copied().unwrap_or(0) } else { 0 })?;
+        i += tail;
+        if i > bytes.len() {
+            return None;
+        }
         let mod_bits = (modrm >> 6) & 3;
         let reg_bits = ((modrm >> 3) & 7) | if rex & 0x04 != 0 { 8 } else { 0 };
-        let reg_idx = |r: u8| -> u8 { r & 15 };
-        let rex_w = rex & 0x08 != 0;
-
-        // Determine instruction kind, operand size, and whether the read result goes to GPR.
+        let reg = reg_bits & 15;
         let op_size = |default: u8| -> u8 {
             if rex_w { 8 } else if p66 { 2 } else { default }
         };
-        let kind = match op {
-            // MOV r8, r/m8
-            0x8a => MmioKind::Read { reg: reg_idx(reg_bits), size: 1 },
-            // MOV r16/32/64, r/m
-            0x8b => MmioKind::Read { reg: reg_idx(reg_bits), size: op_size(4) },
-            // MOV r/m8, r8
-            0x88 => MmioKind::Write { reg: reg_idx(reg_bits), size: 1, imm: None },
-            // MOV r/m, r
-            0x89 => MmioKind::Write { reg: reg_idx(reg_bits), size: op_size(4), imm: None },
-            // MOVZX r, r/m8
-            0x0f if i < bytes.len() && bytes[i] == 0xb6 => {
-                let sz = if rex_w { 8 } else if p66 { 2 } else { 4 };
-                MmioKind::ReadZx { reg: reg_idx(reg_bits), size: 1, dst: sz }
+        let kind = if let Some(op2) = op2 {
+            match op2 {
+                0xb6 => MmioKind::ReadZx { reg, size: 1, dst: op_size(4) },
+                0xb7 => MmioKind::ReadZx { reg, size: 2, dst: if rex_w { 8 } else { 4 } },
+                0xbe => MmioKind::ReadSx { reg, size: 1, dst: op_size(4) },
+                0xbf => MmioKind::ReadSx { reg, size: 2, dst: op_size(4) },
+                _ => return None,
             }
-            // MOVZX r, r/m16
-            0x0f if i < bytes.len() && bytes[i] == 0xb7 => {
-                let dst = if rex_w { 8 } else { 4 };
-                MmioKind::ReadZx { reg: reg_idx(reg_bits), size: 2, dst }
+        } else if one_byte {
+            match op {
+                0x8a => MmioKind::Read { reg, size: 1 },
+                0x8b => MmioKind::Read { reg, size: op_size(4) },
+                0x88 => MmioKind::Write { reg, size: 1, imm: None },
+                0x89 => MmioKind::Write { reg, size: op_size(4), imm: None },
+                _ => return None,
             }
-            // MOVSX r, r/m8 / r/m16
-            0x0f if i < bytes.len() && bytes[i] == 0xbe => {
-                let dst = if rex_w { 8 } else if p66 { 2 } else { 4 };
-                MmioKind::ReadSx { reg: reg_idx(reg_bits), size: 1, dst }
-            }
-            0x0f if i < bytes.len() && bytes[i] == 0xbf => {
-                let dst = if rex_w { 8 } else if p66 { 2 } else { 4 };
-                MmioKind::ReadSx { reg: reg_idx(reg_bits), size: 2, dst }
-            }
-            // MOV r/m8, imm8 (C6 /0)
-            0xc6 if ((modrm >> 3) & 7) == 0 && i < bytes.len() => {
-                MmioKind::Write { reg: 0, size: 1, imm: Some(bytes[i] as i64) }
-            }
-            // MOV r/m, imm (C7 /0)
-            0xc7 if ((modrm >> 3) & 7) == 0 => {
-                let sz = op_size(4) as usize;
-                if i + sz > bytes.len() {
-                    return None;
-                }
-                let mut v: u64 = 0;
-                for (k, b) in bytes[i..i + sz].iter().enumerate() {
-                    v |= (*b as u64) << (8 * k);
-                }
-                MmioKind::Write { reg: 0, size: sz as u8, imm: Some(v as i64) }
-            }
-            _ => return None,
+        } else {
+            return None;
         };
         let _ = mod_bits;
-        Some(MmioDecode { kind })
+        Some(MmioDecode { kind, len: i as u8 })
     }
+}
+
+/// Extra bytes after the ModRM byte: SIB (if rm==4), displacement (mod==1 => 1 byte, mod==2 =>
+/// 4 bytes, mod==0 with rm==5 => 4 bytes; mod==0 with SIB and base==5 => 4 bytes). `sib` is the SIB
+/// byte when rm==4 (ignored otherwise). Returns `None` if the instruction is too short.
+fn modrm_tail_len(modrm: u8, sib: u8) -> Option<usize> {
+    let mod_bits = (modrm >> 6) & 3;
+    let rm = modrm & 7;
+    if mod_bits == 3 {
+        return Some(0);
+    }
+    let mut n = 0usize;
+    let mut base = rm;
+    if rm == 4 {
+        n += 1;
+        base = sib & 7;
+    }
+    match mod_bits {
+        0 => {
+            if base == 5 {
+                n += 4;
+            }
+        }
+        1 => n += 1,
+        2 => n += 4,
+        _ => return None,
+    }
+    Some(n)
 }
 
 enum MmioKind {
@@ -1233,6 +1286,7 @@ enum MmioKind {
 
 struct MmioDecode {
     kind: MmioKind,
+    len: u8,
 }
 
 fn merge_partial(cur: u64, data: &[u8], size: u8) -> u64 {
@@ -1886,6 +1940,9 @@ impl Vcpu for WhpxVcpu {
     fn run_owned(&mut self) -> Result<OwnedExit, HvError> {
         // The borrowed path is what the vCPU loop uses; build an owned exit from the same decode
         // without holding a borrow across the return.
+        self.maybe_warm_reset();
+        self.apply_pending()?;
+        self.last_exit_is_io_read = false;
         loop {
             note_call("WHvRunVirtualProcessor", || format!("vp={}", self.vp_index));
             let hr = unsafe {
@@ -1928,7 +1985,12 @@ impl Vcpu for WhpxVcpu {
                     let ctx = unsafe { self.exit_ctx.Anonymous.IoPortAccess };
                     let access = unsafe { ctx.AccessInfo.AsUINT32 };
                     let is_write = access & 1 != 0;
-                    let size = (((access >> 1) & 7) + 1) as usize;
+                    // AccessSize is the port width in BYTES (1, 2, 4, or 8); clamp defensively.
+                    let size = (((access >> 1) & 7) as usize).clamp(1, 8);
+                    if (access >> 4) & 1 != 0 {
+                        tracing::warn!(port = ctx.PortNumber, "WHPX: string port I/O unsupported");
+                        return Ok(OwnedExit::InternalError);
+                    }
                     let port = ctx.PortNumber;
                     if is_write {
                         let mut data = ctx.Rax.to_le_bytes()[..size.min(8)].to_vec();
@@ -1948,7 +2010,9 @@ impl Vcpu for WhpxVcpu {
                         let access_type = (unsafe { ctx.AccessInfo.AsUINT32 }) & 3;
                         // AccessType: 0=read, 1=write, 2=execute.
                         let is_write = access_type == 1 || matches!(dec.kind, MmioKind::Write { .. });
-                        self.pending_rip = Some(self.exit_ctx.VpContext.Rip + self.instr_len() as u64);
+                        // WHP does not fill VpContext.InstructionLength for MemoryAccess exits; use
+                        // the length computed by our decoder.
+                        self.pending_rip = Some(self.exit_ctx.VpContext.Rip + dec.len as u64);
                         match dec.kind {
                             MmioKind::Read { reg, size } => {
                                 self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 0 };
@@ -2085,7 +2149,19 @@ impl WhpxVcpu {
             tracing::warn!(port, "WHPX: string port I/O unsupported");
             return Ok(Exit::InternalError("whpx: string port I/O unsupported"));
         }
-        let len = self.instr_len() as u64;
+        let mut len = self.instr_len() as u64;
+        if len == 0 {
+            // WHP normally fills InstructionLength for port I/O; if it is 0, compute from the
+            // captured instruction bytes (same decode path as MMIO).
+            let mut tmp = WHV_MEMORY_ACCESS_CONTEXT::default();
+            tmp.InstructionByteCount = ctx.InstructionByteCount;
+            tmp.InstructionBytes = ctx.InstructionBytes;
+            if let Some(dec) = self.decode_mmio_access(&tmp) {
+                len = dec.len as u64;
+            } else if len == 0 {
+                len = 1;
+            }
+        }
         self.pending_rip = Some(self.exit_ctx.VpContext.Rip + len);
         if is_write {
             let bytes = ctx.Rax.to_le_bytes();
@@ -2113,8 +2189,7 @@ impl WhpxVcpu {
         let Some(dec) = self.decode_mmio_access(ctx) else {
             return Ok(None);
         };
-        let len = self.instr_len() as u64;
-        self.pending_rip = Some(self.exit_ctx.VpContext.Rip + len);
+        self.pending_rip = Some(self.exit_ctx.VpContext.Rip + dec.len as u64);
         let addr = ctx.Gpa;
         match dec.kind {
             MmioKind::Read { reg, size } => {
