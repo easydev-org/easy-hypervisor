@@ -3137,6 +3137,8 @@ impl Vcpu for WhpxVcpu {
     }
 
     fn debug_snapshot(&self) -> Option<VcpuDebug> {
+        // Read the LIVE RIP/RFLAGS from WHP: `last_rip`/`last_rflags` are only from the previous
+        // exit, which is stale when the vCPU is interrupted while spinning without exits.
         let names = [
             WHvX64RegisterRsp,
             WHvX64RegisterCr3,
@@ -3148,6 +3150,8 @@ impl Vcpu for WhpxVcpu {
             WHvX64RegisterRsi,
             WHvX64RegisterR8,
             WHvX64RegisterR9,
+            WHvX64RegisterRip,
+            WHvX64RegisterRflags,
         ];
         let vals = get_regs_impl(self.partition, self.vp_index, &names).ok()?;
         if crate::envcfg::flag("EHYP_RIP_REGS") {
@@ -3158,10 +3162,10 @@ impl Vcpu for WhpxVcpu {
             );
         }
         Some(VcpuDebug {
-            rip: self.last_rip,
+            rip: unsafe { vals[10].Reg64 },
             rsp: unsafe { vals[0].Reg64 },
             cr3: unsafe { vals[1].Reg64 },
-            rflags: self.last_rflags,
+            rflags: unsafe { vals[11].Reg64 },
             cr2: unsafe { vals[2].Reg64 },
         })
     }
