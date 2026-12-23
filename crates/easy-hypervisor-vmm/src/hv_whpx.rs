@@ -96,6 +96,43 @@ fn ok(what: &str, hr: HRESULT) -> Result<(), HvError> {
     }
 }
 
+/// 16-byte-aligned storage for `WHV_REGISTER_VALUE` arrays.
+///
+/// `WHV_REGISTER_VALUE` in windows-sys is a `#[repr(C)]` union whose largest member is
+/// `WHV_UINT128` (two u64s), so its Rust alignment is only 8. WinHvPlatform (notably on Windows
+/// Server 2025 / Windows 10) requires the register-value array passed to
+/// WHvGet/SetVirtualProcessorRegisters to be 16-byte aligned: a misaligned array makes the call
+/// fault inside winhvplatform.dll with 0xC0000005 (see the libkrun/smolvm report and the
+/// MEASURED crash at WHvSetVirtualProcessorRegisters names=["0x2005"] during snapshot restore).
+/// These helpers always hand WHP 16-byte-aligned heap storage.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct RegVal([u8; 16]);
+
+impl Default for RegVal {
+    fn default() -> Self {
+        RegVal([0u8; 16])
+    }
+}
+
+impl RegVal {
+    fn as_whv(&self) -> &WHV_REGISTER_VALUE {
+        // SAFETY: WHV_REGISTER_VALUE is a 16-byte POD union; RegVal has the same size and is
+        // 16-byte aligned.
+        unsafe { &*(self.0.as_ptr() as *const WHV_REGISTER_VALUE) }
+    }
+    fn from_whv(v: &WHV_REGISTER_VALUE) -> Self {
+        let mut r = RegVal::default();
+        // SAFETY: both are 16-byte POD values.
+        unsafe { std::ptr::copy_nonoverlapping(v as *const WHV_REGISTER_VALUE as *const u8, r.0.as_mut_ptr(), 16) };
+        r
+    }
+}
+
+fn aligned_vals(n: usize) -> Vec<RegVal> {
+    vec![RegVal::default(); n.max(1)]
+}
+
 /// A heap buffer aligned to `align` bytes (for WHP state APIs that require page alignment).
 struct AlignedBuf {
     ptr: *mut u8,
@@ -599,12 +636,7 @@ impl Vm for WhpxVm {
         // Initial APIC id: the flat VP index in x2APIC mode; in xAPIC fallback the guest reads the
         // shifted value from the LAPIC id register, so seed it here (qemu does the same when the
         // in-kernel LAPIC is off).
-        let mut reg = WHvX64RegisterInitialApicId;
-        let mut val = WHV_REGISTER_VALUE::default();
-        val.Reg64 = id as u64;
-        let _ = unsafe {
-            WHvSetVirtualProcessorRegisters(self.partition, id, &mut reg, 1, &val)
-        };
+        let _ = set_reg64(self.partition, id, WHvX64RegisterInitialApicId, id as u64);
         Ok(Box::new(WhpxVcpu::new(
             self.partition,
             id,
@@ -764,11 +796,8 @@ impl Vm for WhpxVm {
 
     fn get_clock_state(&self) -> Result<Vec<u8>, HvError> {
         // Opaque clock blob: the virtual TSC of VP 0 (8 bytes LE), restored before vCPUs resume.
-        let mut reg = WHvX64RegisterTsc;
-        let mut val = WHV_REGISTER_VALUE::default();
-        let hr = unsafe { WHvGetVirtualProcessorRegisters(self.partition, 0, &mut reg, 1, &mut val) };
-        ok("get_clock_state(Tsc)", hr)?;
-        Ok(unsafe { val.Reg64 }.to_le_bytes().to_vec())
+        let tsc = get_reg64(self.partition, 0, WHvX64RegisterTsc)?;
+        Ok(tsc.to_le_bytes().to_vec())
     }
 
     fn set_clock_state(&self, state: &[u8]) -> Result<(), HvError> {
@@ -785,33 +814,12 @@ impl Vm for WhpxVm {
         if hr < 0 {
             tracing::warn!(hr = format!("{:#x}", hr as u32), "WHvSuspendPartitionTime failed before TSC restore");
         }
-        note_call("WHvSetVirtualProcessorRegisters(Tsc)", || format!("tsc={:#x}", tsc));
-        let mut reg = WHvX64RegisterTsc;
-        let mut val = WHV_REGISTER_VALUE::default();
-        val.Reg64 = tsc;
-        let hr = unsafe {
-            WHvSetVirtualProcessorRegisters(self.partition, 0, &mut reg, 1, &val)
-        };
-        ok("set_clock_state(Tsc)", hr)
+        set_reg64(self.partition, 0, WHvX64RegisterTsc, tsc)
     }
 
     fn guest_clock_ns(&self) -> Option<u64> {
         // Query the current virtual TSC of VP 0 and convert with the host clock frequency.
-        let mut reg = WHvX64RegisterTsc;
-        let mut val = WHV_REGISTER_VALUE::default();
-        let hr = unsafe {
-            WHvGetVirtualProcessorRegisters(
-                self.partition,
-                0,
-                &mut reg,
-                1,
-                &mut val,
-            )
-        };
-        if hr < 0 {
-            return None;
-        }
-        let tsc = unsafe { val.Reg64 };
+        let tsc = get_reg64(self.partition, 0, WHvX64RegisterTsc).ok()?;
         let khz = self.tsc_khz as u64;
         if khz == 0 {
             return Some(tsc);
@@ -923,12 +931,19 @@ fn get_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME
             names.iter().map(|n| format!("{:#x}", n)).collect::<Vec<_>>()
         )
     });
-    let mut vals = vec![WHV_REGISTER_VALUE::default(); names.len()];
+    // 16-byte-aligned storage: WinHvPlatform faults on a misaligned value array.
+    let mut vals = aligned_vals(names.len());
     let hr = unsafe {
-        WHvGetVirtualProcessorRegisters(part, vp, names.as_ptr(), names.len() as u32, vals.as_mut_ptr())
+        WHvGetVirtualProcessorRegisters(
+            part,
+            vp,
+            names.as_ptr(),
+            names.len() as u32,
+            vals.as_mut_ptr() as *mut WHV_REGISTER_VALUE,
+        )
     };
     ok("WHvGetVirtualProcessorRegisters", hr)?;
-    Ok(vals)
+    Ok(vals.iter().map(|r| *r.as_whv()).collect())
 }
 
 fn set_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME], vals: &[WHV_REGISTER_VALUE]) -> Result<(), HvError> {
@@ -939,8 +954,16 @@ fn set_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME
             vals.iter().map(|v| format!("{:#x}", unsafe { v.Reg64 })).collect::<Vec<_>>()
         )
     });
+    // Copy into a 16-byte-aligned array: the caller's Vec/slice is only 8-byte aligned.
+    let aligned: Vec<RegVal> = vals.iter().map(RegVal::from_whv).collect();
     let hr = unsafe {
-        WHvSetVirtualProcessorRegisters(part, vp, names.as_ptr(), names.len() as u32, vals.as_ptr())
+        WHvSetVirtualProcessorRegisters(
+            part,
+            vp,
+            names.as_ptr(),
+            names.len() as u32,
+            aligned.as_ptr() as *const WHV_REGISTER_VALUE,
+        )
     };
     ok("WHvSetVirtualProcessorRegisters", hr)
 }
