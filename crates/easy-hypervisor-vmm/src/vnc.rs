@@ -15,13 +15,14 @@ use std::sync::{Arc, Mutex};
 
 /// Start a VNC server on `listen` (e.g. "0.0.0.0:5900") serving `fb`. Returns once the listener is bound.
 pub fn spawn(listen: &str, fb: SharedFb) -> std::io::Result<std::net::SocketAddr> {
-    spawn_with_input(listen, fb, Arc::new(Mutex::new(VecDeque::new())))
+    spawn_with_input(listen, fb, Arc::new(Mutex::new(VecDeque::new())), None)
 }
 
 pub fn spawn_with_input(
     listen: &str,
     fb: SharedFb,
     input: Arc<Mutex<VecDeque<InputEvent>>>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> std::io::Result<std::net::SocketAddr> {
     let listener = TcpListener::bind(listen)?;
     let addr = listener.local_addr()?;
@@ -31,8 +32,9 @@ pub fn spawn_with_input(
                 Ok(s) => {
                     let fb = fb.clone();
                     let input = input.clone();
+                    let wake = wake.clone();
                     std::thread::spawn(move || {
-                        if let Err(e) = serve(s, fb, input) {
+                        if let Err(e) = serve(s, fb, input, wake) {
                             tracing::debug!(err = %e, "vnc client disconnected");
                         }
                     });
@@ -48,6 +50,7 @@ fn serve(
     mut s: TcpStream,
     fb: SharedFb,
     input: Arc<Mutex<VecDeque<InputEvent>>>,
+    wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> std::io::Result<()> {
     // --- ProtocolVersion: offer 3.8 ---
     s.write_all(b"RFB 003.008\n")?;
@@ -131,7 +134,7 @@ fn serve(
                     q.push_back(InputEvent::key(code, down));
                     q.push_back(InputEvent::syn());
                     drop(q);
-                    crate::wake();
+                    if let Some(w) = &wake_cb { w(); }
                 }
             }
             5 => {
@@ -164,7 +167,7 @@ fn serve(
                 prev_buttons = button_mask;
                 q.push_back(InputEvent::syn());
                 drop(q);
-                crate::wake();
+                if let Some(w) = &wake_cb { w(); }
             }
             6 => {
                 // ClientCutText: 3 pad + u32 len + text. Ignore.

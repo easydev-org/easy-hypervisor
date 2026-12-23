@@ -11,7 +11,6 @@
 //! treated as continue), `Z`/`z` (ignored, ack'd), `D` (detach), `k` (halt). Enough for gdb/WinDbg to
 //! attach, `info registers`, `x/` memory (read KiBugCheckData / win32k globals), and continue.
 
-use kvm_ioctls::VcpuFd;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,7 +80,7 @@ fn send_ok(s: &mut TcpStream, body: &[u8]) {
 
 /// Registers in the exact order gdb x86-64 expects for the `g` packet:
 /// rax rbx rcx rdx rsi rdi rbp rsp r8..r15 rip eflags. (We omit segment/fs/gs in `g`; gdb tolerates.)
-fn regs_to_g(v: &VcpuFd) -> Vec<u8> {
+fn regs_to_g(v: &mut dyn crate::hv::VcpuState) -> Vec<u8> {
     let r = match v.get_regs() {
         Ok(r) => r,
         Err(_) => return b"E00".to_vec(),
@@ -112,11 +111,10 @@ fn hex8_bytes(body: &[u8], n: usize) -> u64 {
 
 /// Service any pending RSP request by reading one packet from the client and replying. Called by the run
 /// loop while GDB_ACTIVE. `mem` is the guest memory for `m`/`M`. `regs`/`sregs` via the VcpuFd.
-pub fn service(v: &VcpuFd, mem: &std::sync::Arc<crate::GuestMem>) {
-    // Call the crate::hv::GuestMem impl on GuestMemoryMmap directly (the trait is not object-safe).
-    let mem: &crate::GuestMem = mem.as_ref();
-    fn gm_read(mem: &crate::GuestMem, gpa: u64, buf: &mut [u8]) -> bool {
-        <crate::GuestMem as crate::hv::GuestMem>::read_bytes(mem, gpa, buf).is_ok()
+pub fn service(v: &mut dyn crate::hv::VcpuState, mem: &vm_memory::GuestMemoryMmap) {
+    fn gm_read(mem: &vm_memory::GuestMemoryMmap, gpa: u64, buf: &mut [u8]) -> bool {
+        use vm_memory::Bytes;
+        mem.read_slice(buf, vm_memory::GuestAddress(gpa)).is_ok()
     }
     // Translate a guest VIRTUAL address to a PHYSICAL one via cr3 (4-level paging). gdb's `m`/`x`
     // requests are virtual addresses (e.g. a kernel VA from `info registers rip`), so we must walk
@@ -292,7 +290,7 @@ pub fn service(v: &VcpuFd, mem: &std::sync::Arc<crate::GuestMem>) {
 
 /// Bind `addr` and, on each client connect, mark GDB_ACTIVE so the run loop parks and services it.
 /// Returns the bound address string, or None if bind failed.
-pub fn spawn(addr: &str) -> Option<String> {
+pub fn spawn(addr: &str, wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) -> Option<String> {
     let listener = TcpListener::bind(addr).ok()?;
     let local = listener.local_addr().ok()?.to_string();
     std::thread::spawn(move || {
@@ -304,7 +302,7 @@ pub fn spawn(addr: &str) -> Option<String> {
                     *slot = Some(Slot { stream: Some(stream) });
                 }
                 GDB_ACTIVE.store(true, Ordering::SeqCst);
-                crate::control::kick_bsp();
+                if let Some(w) = &wake { w(); }
                 tracing::info!("gdbstub: client attached, guest paused for gdb");
             }
         }

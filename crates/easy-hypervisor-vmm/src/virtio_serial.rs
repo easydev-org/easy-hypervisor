@@ -35,6 +35,8 @@ const PORT_NAME: u16 = 7;
 pub struct UnixPort {
     pub tx: Option<std::os::unix::net::UnixStream>,
     pub rx: Arc<Mutex<VecDeque<u8>>>,
+    /// Per-VM wake callback (called by the reader thread when host bytes arrive).
+    pub wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 /// Host side of one serial port.
@@ -98,6 +100,7 @@ pub fn unix_serial_backend(path: &str) -> std::io::Result<SerialBackend> {
     let port = Arc::new(Mutex::new(UnixPort {
         tx: None,
         rx: Arc::new(Mutex::new(VecDeque::new())),
+        wake: Arc::new(Mutex::new(None)),
     }));
     let p = port.clone();
     std::thread::Builder::new()
@@ -106,9 +109,9 @@ pub fn unix_serial_backend(path: &str) -> std::io::Result<SerialBackend> {
             use std::io::Read;
             for conn in listener.incoming() {
                 let Ok(s) = conn else { break };
-                let rx = {
+                let (rx, wake) = {
                     let g = p.lock().unwrap_or_else(|e| e.into_inner());
-                    g.rx.clone()
+                    (g.rx.clone(), g.wake.clone())
                 };
                 let r = s.try_clone();
                 {
@@ -123,7 +126,8 @@ pub fn unix_serial_backend(path: &str) -> std::io::Result<SerialBackend> {
                             Ok(n) => {
                                 let mut q = rx.lock().unwrap_or_else(|e| e.into_inner());
                                 q.extend(&buf[..n]);
-                                crate::control::notify_wake();
+                                drop(q);
+                                if let Some(w) = wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { w(); }
                             }
                         }
                     }
@@ -170,6 +174,15 @@ fn ctrl_packet(id: u32, event: u16, value: u16) -> Vec<u8> {
 
 impl VirtioSerialCore {
     /// Build a serial device with `ports` (at least one; port 0 is conventionally the console).
+    /// Install the per-VM wake callback on every unix-socket serial port.
+    pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        for p in self.ports.iter_mut() {
+            if let SerialBackend::Unix(port) = &p.backend {
+                *port.lock().unwrap_or_else(|e| e.into_inner()).wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake.clone());
+            }
+        }
+    }
+
     pub fn new(ports: Vec<SerialPort>, cols: u16, rows: u16) -> Self {
         let n = ports.len().max(1);
         let nq = (n + 1) * 2;

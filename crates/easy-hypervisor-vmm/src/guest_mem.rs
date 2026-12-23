@@ -112,6 +112,7 @@ impl VmMemoryMap {
                 guest_phys_addr: r.gpa,
                 memory_size: r.len,
                 userspace_addr: r.host,
+                fd_offset: r.fd_offset,
                 fd: r.fd.and_then(|fd| {
                     // SAFETY: fd is a live fd owned by this map.
                     let d = unsafe { libc::dup(fd) };
@@ -129,23 +130,6 @@ impl VmMemoryMap {
     pub fn all_regions_have_fd(&self) -> bool {
         !self.regions.is_empty() && self.regions.iter().all(|r| r.fd.is_some())
     }
-}
-
-/// The guest RAM region of the VM currently being constructed, used to inject a [`VmMemoryMap`]
-/// into vhost-user front-ends at their construction site. Kept as an `Arc` so the map is per-VM and
-/// the global slot is only a construction-time handoff (cleared/overwritten by the next VM).
-static CURRENT: std::sync::Mutex<Option<Arc<VmMemoryMap>>> = std::sync::Mutex::new(None);
-
-/// Publish the VM's memory map for construction-time lookups (front-ends built before `MicroVm`
-/// exists). Returns the previous value.
-pub fn set_current(map: Arc<VmMemoryMap>) -> Option<Arc<VmMemoryMap>> {
-    let mut g = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-    g.replace(map)
-}
-
-/// The most recently published memory map, if any.
-pub fn current() -> Option<Arc<VmMemoryMap>> {
-    CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Test/diagnostic helper: a map over a single anonymous region (no fd).
@@ -236,10 +220,25 @@ mod tests {
         assert_eq!(regs.len(), 1);
         assert_eq!(regs[0].memory_size, 0x2000);
         assert_eq!(regs[0].userspace_addr, 0x7f00_0000_0000);
+        assert_eq!(regs[0].fd_offset, 0);
         assert!(regs[0].fd.is_some());
         // The returned dup is independent from the map's fd.
         assert!(first_fd_dup(&map).is_some());
         // SAFETY: regs[0].fd is an owned dup returned by vhost_mem_regions.
         unsafe { libc::close(regs[0].fd.unwrap()) };
+    }
+
+    #[test]
+    fn vhost_mem_regions_preserve_fd_offset_for_split_ram() {
+        // A split low+high RAM layout sharing one backing fd must report each region's offset, not 0.
+        let map = VmMemoryMap::new(vec![
+            RamRegion { gpa: 0, len: 0xC000_0000, host: 0x7f00_0000_0000, fd: None, fd_offset: 0 },
+            RamRegion { gpa: 0x1_0000_0000, len: 0x4000_0000, host: 0x7f20_0000_0000, fd: None, fd_offset: 0xC000_0000 },
+        ]);
+        let regs = map.vhost_mem_regions();
+        assert_eq!(regs.len(), 2);
+        assert_eq!(regs[0].fd_offset, 0);
+        assert_eq!(regs[1].fd_offset, 0xC000_0000);
+        assert_eq!(regs[1].guest_phys_addr, 0x1_0000_0000);
     }
 }

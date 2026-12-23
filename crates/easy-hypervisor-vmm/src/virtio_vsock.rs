@@ -121,6 +121,8 @@ pub struct VirtioVsockCore {
     next_host_port: u32,
     /// Optional shared host->guest byte queues keyed by guest port (unix backend reader threads).
     inbound: Arc<Mutex<VecDeque<(u32, Vec<u8>)>>>,
+    /// Per-VM wake callback (called by host reader threads when data arrives).
+    wake_slot: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl VirtioVsockCore {
@@ -134,7 +136,13 @@ impl VirtioVsockCore {
             evt_pending: VecDeque::new(),
             next_host_port: 1024,
             inbound: Arc::new(Mutex::new(VecDeque::new())),
+            wake_slot: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Install the per-VM wake callback (called by host reader threads on arrival).
+    pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
     }
 
     fn host_hdr(&self, c: &Conn, op: u16, len: u32) -> VsockHdr {
@@ -210,6 +218,7 @@ impl VirtioVsockCore {
                         // reader thread for host->guest data
                         if let Ok(mut rd) = r {
                             let inbox = self.inbound.clone();
+                            let wake_slot = self.wake_slot.clone();
                             let gp = gport;
                             std::thread::spawn(move || {
                                 let mut buf = [0u8; 64 * 1024];
@@ -221,7 +230,7 @@ impl VirtioVsockCore {
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner())
                                                 .push_back((gp, buf[..n].to_vec()));
-                                            crate::control::notify_wake();
+                                            if let Some(w) = wake_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { w(); }
                                         }
                                     }
                                 }
@@ -229,7 +238,7 @@ impl VirtioVsockCore {
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push_back((gp, Vec::new())); // EOF marker
-                                crate::control::notify_wake();
+                                if let Some(w) = wake_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { w(); }
                             });
                         }
                     }

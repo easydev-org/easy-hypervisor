@@ -1,24 +1,27 @@
 //! Pause-to-snapshot and restore of a running microvm's state (Cloud Hypervisor / Firecracker shape).
 //!
-//! WHAT IS CAPTURED: the BSP vCPU's architectural state (general regs, control/segment regs, LAPIC,
-//! FPU/XSAVE) plus the guest RAM. Restored into a freshly-created VMM, this reproduces the paused machine.
+//! WHAT IS CAPTURED: every vCPU's architectural state (general regs, control/segment regs, LAPIC,
+//! FPU/XSAVE, MSRs, MP state) through the backend-neutral [`crate::hv::VcpuState`] trait; the
+//! backend's interrupt-controller / PIT / clock state through [`crate::hv::Vm`]; the user-space
+//! device state; and each guest-RAM region (individually, so a split low+high RAM layout above the
+//! PCI hole is saved correctly).
 //!
-//! THE PROTOCOL: the snapshot runs ON THE RUN THREAD, because that thread owns the `VcpuFd` (a VcpuFd
-//! cannot be reconstructed from a dup'd raw fd — it owns the kvm_run mmap). The daemon requests a
-//! snapshot through [`request_save`]; the run loop, at the top of its next iteration (outside KVM_RUN),
-//! services it and writes the file; the caller polls [`take_result`]. This keeps all vCPU ioctls on the
-//! owning thread, which is the only sound way to use `get_regs()`/`get_lapic()` etc.
+//! THE PROTOCOL: the snapshot runs ON THE RUN THREAD, because that thread owns the live vCPU handle.
+//! The control thread requests a snapshot through [`request_save`]/[`request_load`] on the VM's
+//! [`crate::control::VmContext`]; the run loop, at the top of its next iteration (outside the guest
+//! run), services it and records the result; the caller polls [`take_result`]. This keeps all vCPU
+//! state accesses on a thread that is not running the vCPU, which is the only sound way.
 //!
-//! The ioctl/struct handling uses kvm-ioctls' typed `VcpuFd` methods, so request numbers and sizes are
-//! always correct — no hand-computed `_IO` encodings.
+//! Everything here is backend-neutral: no `kvm_ioctls`/`kvm_bindings` types cross this boundary.
 
-use std::sync::Mutex;
+use std::sync::Arc;
 
-use kvm_ioctls::VcpuFd;
+use crate::control::VmContext;
+use crate::hv::{self, VcpuState, Vm};
 
-/// Snapshot format magic. v03 adds: every vCPU's state (BSP + APs), the in-kernel interrupt
-/// controller state (PIC master/slave + IOAPIC + PIT), and user-space device state.
-const SNAP_MAGIC: &[u8; 8] = b"EESNAP04";
+/// Snapshot format magic. v05: neutral vCPU state, per-region RAM, opaque backend irqchip/PIT/clock
+/// bytes (each prefixed with a length so an unsupported backend simply omits it).
+const SNAP_MAGIC: &[u8; 8] = b"EESNAP05";
 const RAM_CHUNK: usize = 1 << 20;
 
 #[derive(Debug)]
@@ -32,7 +35,7 @@ impl std::fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SnapshotError::Io(e) => write!(f, "snapshot io: {e}"),
-            SnapshotError::Kvm(e) => write!(f, "snapshot kvm: {e}"),
+            SnapshotError::Kvm(e) => write!(f, "snapshot backend: {e}"),
             SnapshotError::Format(e) => write!(f, "snapshot format: {e}"),
         }
     }
@@ -40,48 +43,28 @@ impl std::fmt::Display for SnapshotError {
 impl std::error::Error for SnapshotError {}
 
 /// A pending snapshot request handled on the run thread.
-enum Req {
+#[derive(Debug, Clone)]
+pub(crate) enum SnapReq {
     Save(String),
     Load(String),
 }
 
-/// Context the BSP's `snapshot::service` call has access to for VMM-level (non-device) state:
-/// the VM fd (in-kernel irqchip/PIT) and the shared control context (AP vCPU fds, park counters).
+/// Context the BSP's `snapshot::service` call has access to for VMM-level (non-device) state: the
+/// backend VM handle (irqchip/PIT/clock state), the shared control context (AP vCPU state handles,
+/// park counters), the shared device set and guest memory.
 #[derive(Clone)]
 pub struct HostCtx {
-    pub vm: std::sync::Arc<kvm_ioctls::VmFd>,
-    pub ctl: std::sync::Arc<crate::control::VmContext>,
+    pub vm: Arc<dyn Vm>,
+    pub ctl: Arc<VmContext>,
     /// Shared device set (`Arc<Mutex<Devices>>`), used for device-state save/restore.
-    pub devices: Option<std::sync::Arc<std::sync::Mutex<crate::Devices>>>,
-    pub memory: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>>,
-}
-
-struct Slot {
-    req: Option<Req>,
-    result: Option<Result<(), String>>,
-    ram: (usize, u64),
-    host: Option<HostCtx>,
-}
-static SLOT: Mutex<Option<Slot>> = Mutex::new(None);
-
-/// Ask the run loop to save a snapshot to `path`. Services on the run thread; result via `take_result`.
-pub fn request_save(path: &str, ram: (usize, u64)) {
-    let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
-    let host = g.as_ref().and_then(|s| s.host.clone());
-    *g = Some(Slot {
-        req: Some(Req::Save(path.to_string())),
-        result: None,
-        ram,
-        host,
-    });
-    drop(g);
-    // A paused BSP loop is waiting on pause_cv; wake it so the snapshot runs immediately.
-    crate::control::active().wake_paused();
+    pub devices: Option<Arc<std::sync::Mutex<crate::Devices>>>,
+    /// Guest memory regions (each saved individually in the snapshot).
+    pub memory: Option<Arc<vm_memory::GuestMemoryMmap>>,
 }
 
 /// Startup restore request (set by the CLI before `MicroVm::run`): the run loop pauses itself,
 /// loads the snapshot, then resumes once the load completes.
-static STARTUP_RESTORE: Mutex<Option<String>> = Mutex::new(None);
+static STARTUP_RESTORE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub fn set_startup_restore(path: &str) {
     *STARTUP_RESTORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
@@ -91,40 +74,45 @@ pub fn take_startup_restore() -> Option<String> {
     STARTUP_RESTORE.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// Ask the run loop to restore from `path`.
-pub fn request_load(path: &str, ram: (usize, u64)) {
-    let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
-    let host = g.as_ref().and_then(|s| s.host.clone());
-    *g = Some(Slot {
-        req: Some(Req::Load(path.to_string())),
+/// Install the host context for `ctl` (once at VM start), so `service` can reach the irqchip/AP/device
+/// state.
+pub fn install_host_ctx(ctl: &Arc<VmContext>, host: HostCtx) {
+    *ctl.snap_host.lock().unwrap_or_else(|e| e.into_inner()) = Some(host);
+}
+
+/// Ask `ctl`'s run loop to save a snapshot to `path`. Serviced on the run thread; result via
+/// [`take_result`].
+pub fn request_save(ctl: &VmContext, path: &str) {
+    let mut g = ctl.snap.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(crate::control::SnapSlot {
+        req: Some(SnapReq::Save(path.to_string())),
         result: None,
-        ram,
-        host,
     });
     drop(g);
-    crate::control::active().wake_paused();
+    // A paused BSP loop is waiting on pause_cv; wake it so the snapshot runs immediately.
+    ctl.wake_paused();
 }
 
-/// Install the host context (once at VM start), so `service` can reach the irqchip/AP/device state.
-pub fn install_host_ctx(host: HostCtx) {
-    let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
-    match g.as_mut() {
-        Some(s) => s.host = Some(host),
-        None => {
-            *g = Some(Slot { req: None, result: None, ram: (0, 0), host: Some(host) });
-        }
-    }
+/// Ask `ctl`'s run loop to restore from `path`.
+pub fn request_load(ctl: &VmContext, path: &str) {
+    let mut g = ctl.snap.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(crate::control::SnapSlot {
+        req: Some(SnapReq::Load(path.to_string())),
+        result: None,
+    });
+    drop(g);
+    ctl.wake_paused();
 }
 
-/// The result of the last requested snapshot op, if it has completed (clears it).
-pub fn take_result() -> Option<Result<(), String>> {
-    let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+/// The result of the last requested snapshot op on `ctl`, if it has completed (clears it).
+pub fn take_result(ctl: &VmContext) -> Option<Result<(), String>> {
+    let mut g = ctl.snap.lock().unwrap_or_else(|e| e.into_inner());
     g.as_mut().and_then(|s| s.result.take())
 }
 
-/// Wait until every AP has parked outside KVM_RUN (they park on the `paused` flag). The caller has
-/// already set `paused`; this returns once all expected APs reported parked, or after a timeout.
-pub fn wait_aps_parked(ctl: &crate::control::VmContext) -> bool {
+/// Wait until every AP has parked outside the guest run (they park on the `paused` flag). The caller
+/// has already set `paused`; this returns once all expected APs reported parked, or after a timeout.
+pub fn wait_aps_parked(ctl: &VmContext) -> bool {
     use std::sync::atomic::Ordering;
     let expected = ctl.ap_expected.load(Ordering::SeqCst);
     ctl.wait_until(std::time::Duration::from_millis(500), || {
@@ -132,46 +120,29 @@ pub fn wait_aps_parked(ctl: &crate::control::VmContext) -> bool {
     })
 }
 
-/// Called by the run loop each iteration (outside KVM_RUN). If a snapshot op is pending, service it with
-/// this thread's `vcpu` and record the result.
-pub fn service(vcpu: &VcpuFd) {
-    let (req, ram, host) = {
-        let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+/// Called by the run loop each iteration (outside the guest run). If a snapshot op is pending on
+/// `ctl`, service it with the BSP's state handle and record the result.
+pub fn service(bsp: &mut dyn VcpuState, ctl: &Arc<VmContext>) {
+    let req = {
+        let mut g = ctl.snap.lock().unwrap_or_else(|e| e.into_inner());
         match g.as_mut() {
-            Some(s) if s.req.is_some() => (s.req.take(), s.ram, s.host.clone()),
+            Some(s) if s.req.is_some() => s.req.take(),
             _ => return,
         }
     };
+    let host = ctl.snap_host.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let res = match req {
-        Some(Req::Save(path)) => save(vcpu, &path, ram, host.as_ref()).map_err(|e| e.to_string()),
-        Some(Req::Load(path)) => load(vcpu, &path, ram, host.as_ref()).map_err(|e| e.to_string()),
+        Some(SnapReq::Save(path)) => save(bsp, &path, host.as_ref()).map_err(|e| e.to_string()),
+        Some(SnapReq::Load(path)) => load(bsp, &path, host.as_ref()).map_err(|e| e.to_string()),
         None => Ok(()),
     };
-    let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = ctl.snap.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = g.as_mut() {
         s.result = Some(res);
     }
     drop(g);
     // Wake the CLI's snapshot/restore waiter (condvar) that a result is ready.
-    crate::control::active().wake_paused();
-}
-
-/// One vCPU's full architectural state, as saved in the snapshot.
-#[derive(Default)]
-struct VcpuState {
-    regs: kvm_bindings::kvm_regs,
-    sregs: kvm_bindings::kvm_sregs,
-    fpu: kvm_bindings::kvm_fpu,
-    lapic: kvm_bindings::kvm_lapic_state,
-    xsave: Option<Vec<u8>>,
-    mp_state: Option<kvm_bindings::kvm_mp_state>,
-    /// Model-specific registers that are NOT covered by regs/sregs and reset to 0 on a fresh vCPU:
-    /// STAR/LSTAR/CSTAR/SFMASK/EFER, FS/GS/KERNEL_GS_BASE, TSC_AUX, PAT, SYSENTER_*, TSC, APIC_BASE,
-    /// MISC_ENABLE, ... Restoring a snapshot into a NEW process without these left the kernel's
-    /// syscall/interrupt entry points at 0, so the first interrupt after restore double-faulted
-    /// (MEASURED: RIP=0 exc_double_fault on cross-process restore; same-process restore worked only
-    /// because the vCPU was the same KVM object with its MSRs intact).
-    msrs: Vec<(u32, u64)>,
+    ctl.wake_paused();
 }
 
 /// x86_64 MSRs captured in a snapshot (guest architectural state only).
@@ -202,60 +173,88 @@ const SNAP_MSRS: &[u32] = &[
     0x0000_06e0, // IA32_TSC_DEADLINE (LAPIC timer in TSC-deadline mode)
 ];
 
-impl VcpuState {
-    fn capture(vcpu: &VcpuFd) -> Result<Self, SnapshotError> {
-        Ok(VcpuState {
-            regs: vcpu.get_regs().map_err(|e| SnapshotError::Kvm(e.to_string()))?,
-            sregs: vcpu.get_sregs().map_err(|e| SnapshotError::Kvm(e.to_string()))?,
-            fpu: vcpu.get_fpu().map_err(|e| SnapshotError::Kvm(e.to_string()))?,
-            lapic: vcpu.get_lapic().map_err(|e| SnapshotError::Kvm(e.to_string()))?,
-            xsave: vcpu.get_xsave().ok().map(|x| {
-                // SAFETY: kvm_xsave is a POD struct; reading its bytes for serialization is sound.
-                let n = std::mem::size_of::<kvm_bindings::kvm_xsave>();
-                // SAFETY: kvm_xsave is a POD struct; reading its bytes for serialization is sound.
-                unsafe { std::slice::from_raw_parts(&x as *const _ as *const u8, n) }.to_vec()
-            }),
-            mp_state: vcpu.get_mp_state().ok(),
-            msrs: capture_msrs(vcpu),
+/// One vCPU's full architectural state, as saved in the snapshot (backend-neutral types).
+#[derive(Default)]
+struct VcpuStateSnap {
+    regs: crate::hv_regs::Regs,
+    sregs: crate::hv_regs::Sregs,
+    fpu: crate::hv_regs::Fpu,
+    lapic: crate::hv_regs::LapicState,
+    xsave: Option<Vec<u8>>,
+    xcr0: Option<u64>,
+    mp_state: Option<u32>,
+    /// Model-specific registers that are NOT covered by regs/sregs and reset to 0 on a fresh vCPU:
+    /// STAR/LSTAR/CSTAR/SFMASK/EFER, FS/GS/KERNEL_GS_BASE, TSC_AUX, PAT, SYSENTER_*, TSC, APIC_BASE,
+    /// MISC_ENABLE, ... Restoring into a NEW vCPU without these left the kernel's syscall/interrupt
+    /// entry points at 0 (MEASURED: cross-process restore double-faulted).
+    msrs: Vec<(u32, u64)>,
+}
+
+fn capture_msrs(v: &mut dyn VcpuState) -> Vec<(u32, u64)> {
+    let mut out = Vec::new();
+    for &idx in SNAP_MSRS {
+        let mut m = crate::hv_regs::Msrs::new(1);
+        m.as_mut_slice()[0] = crate::hv_regs::MsrEntry { index: idx, reserved: 0, data: 0 };
+        if let Ok(n) = v.get_msrs(&mut m) {
+            if n == 1 {
+                out.push((idx, m.as_slice()[0].data));
+            }
+        }
+    }
+    out
+}
+
+fn restore_msrs(v: &mut dyn VcpuState, msrs: &[(u32, u64)]) {
+    for &(idx, val) in msrs {
+        let mut m = crate::hv_regs::Msrs::new(1);
+        m.as_mut_slice()[0] = crate::hv_regs::MsrEntry { index: idx, reserved: 0, data: val };
+        if let Err(e) = v.set_msrs(&m) {
+            tracing::debug!(idx = format!("{idx:#x}"), err = %e, "snapshot: msr restore failed");
+        }
+    }
+}
+
+impl VcpuStateSnap {
+    fn capture(v: &mut dyn VcpuState) -> Result<Self, SnapshotError> {
+        let berr = |e: hv::HvError| SnapshotError::Kvm(e.to_string());
+        Ok(VcpuStateSnap {
+            regs: v.get_regs().map_err(berr)?,
+            sregs: v.get_sregs().map_err(berr)?,
+            fpu: v.get_fpu().map_err(berr)?,
+            lapic: v.get_lapic().map_err(berr)?,
+            xsave: v.get_xsave().ok(),
+            xcr0: v.get_xcr0().ok(),
+            mp_state: v.get_mp_state().ok(),
+            msrs: capture_msrs(v),
         })
     }
 
-    fn apply(&self, vcpu: &VcpuFd) -> Result<(), SnapshotError> {
-        if let Some(mp) = &self.mp_state {
-            // Park the vCPU first: setting regs on a RUNNABLE vCPU that the kernel is about to run
-            // can race, and an AP restored as UNINITIALIZED/RUNNABLE needs the right MP state anyway.
-            let _ = vcpu.set_mp_state(*mp);
+    fn apply(&self, v: &mut dyn VcpuState) -> Result<(), SnapshotError> {
+        let berr = |e: hv::HvError| SnapshotError::Kvm(e.to_string());
+        if let Some(mp) = self.mp_state {
+            // Park the vCPU first: setting regs on a RUNNABLE vCPU can race, and an AP restored as
+            // UNINITIALIZED/RUNNABLE needs the right MP state anyway.
+            let _ = v.set_mp_state(mp);
         }
-        vcpu.set_sregs(&self.sregs).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-        vcpu.set_regs(&self.regs).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-        vcpu.set_fpu(&self.fpu).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-        vcpu.set_lapic(&self.lapic).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+        v.set_sregs(&self.sregs).map_err(berr)?;
+        v.set_regs(&self.regs).map_err(berr)?;
+        v.set_fpu(&self.fpu).map_err(berr)?;
+        v.set_lapic(&self.lapic).map_err(berr)?;
         if let Some(b) = &self.xsave {
-            if b.len() == std::mem::size_of::<kvm_bindings::kvm_xsave>() {
-                // SAFETY: `b` is exactly kvm_xsave-sized (checked) and initialized from the file.
-                let xs: &kvm_bindings::kvm_xsave = unsafe { &*(b.as_ptr() as *const _) };
-                // SAFETY: `xs` is a kvm_xsave read back from a matching KVM_GET_XSAVE; set_xsave only reads it.
-                let _ = unsafe { vcpu.set_xsave(xs) };
-            }
+            let _ = v.set_xsave(b);
         }
-        restore_msrs(vcpu, &self.msrs);
-        // A guest halted in `hlt` (or idle in the idle loop with a timer armed) is saved with
-        // MP_STATE=HALTED. Restoring HALTED into a fresh process leaves the vCPU parked in
-        // kvm_vcpu_block with no pending interrupt (the LAPIC timer was not re-armed for the new
-        // process), so the guest never resumes. Make it RUNNABLE so KVM re-enters the guest, which
-        // re-evaluates pending IRQs / timer expiry. (APs keep their saved state.)
-        let is_halted = self
-            .mp_state
-            .map(|m| m.mp_state == kvm_bindings::KVM_MP_STATE_HALTED)
-            .unwrap_or(false);
-        if is_halted {
-            let mp = kvm_bindings::kvm_mp_state {
-                mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE,
-            };
-            let _ = vcpu.set_mp_state(mp);
-            // Re-arm the LAPIC TSC-deadline timer on the now-runnable vCPU: the earlier set_msrs
-            // happened while HALTED, and KVM only (re)programs the hrtimer for a runnable vCPU.
-            restore_msrs(vcpu, &self.msrs);
+        if let Some(x) = self.xcr0 {
+            let _ = v.set_xcr0(x);
+        }
+        restore_msrs(v, &self.msrs);
+        // A guest halted in `hlt` is saved with MP_STATE=HALTED. Restoring HALTED into a fresh vCPU
+        // leaves it parked with no pending interrupt (the LAPIC timer was not re-armed for the new
+        // process), so the guest never resumes. Make it RUNNABLE so the backend re-enters the guest,
+        // which re-evaluates pending IRQs / timer expiry. (APs keep their saved state.)
+        if self.mp_state == Some(crate::hv::MP_STATE_HALTED) {
+            let _ = v.set_mp_state(crate::hv::MP_STATE_RUNNABLE);
+            // Re-arm the LAPIC TSC-deadline timer on the now-runnable vCPU.
+            restore_msrs(v, &self.msrs);
         }
         Ok(())
     }
@@ -268,15 +267,23 @@ impl VcpuState {
         wr(&write_struct_bytes(&self.lapic))?;
         match &self.xsave {
             Some(b) => {
+                wr(&1u8.to_le_bytes())?;
                 wr(&(b.len() as u32).to_le_bytes())?;
                 wr(b)?;
             }
-            None => wr(&0u32.to_le_bytes())?,
+            None => wr(&0u8.to_le_bytes())?,
         }
-        match &self.mp_state {
+        match self.xcr0 {
+            Some(x) => {
+                wr(&1u8.to_le_bytes())?;
+                wr(&x.to_le_bytes())?;
+            }
+            None => wr(&0u8.to_le_bytes())?,
+        }
+        match self.mp_state {
             Some(m) => {
                 wr(&1u8.to_le_bytes())?;
-                wr(&write_struct_bytes(m))?;
+                wr(&m.to_le_bytes())?;
             }
             None => wr(&0u8.to_le_bytes())?,
         }
@@ -293,19 +300,34 @@ impl VcpuState {
         let sregs = read_struct(f)?;
         let fpu = read_struct(f)?;
         let lapic = read_struct(f)?;
-        let mut xl = [0u8; 4];
-        f.read_exact(&mut xl).map_err(|e| SnapshotError::Io(e.to_string()))?;
-        let xn = u32::from_le_bytes(xl) as usize;
-        let xsave = if xn > 0 {
-            let mut b = vec![0u8; xn];
+        let mut has = [0u8; 1];
+        f.read_exact(&mut has).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        let xsave = if has[0] != 0 {
+            let mut lb = [0u8; 4];
+            f.read_exact(&mut lb).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            let n = u32::from_le_bytes(lb) as usize;
+            let mut b = vec![0u8; n];
             f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
             Some(b)
         } else {
             None
         };
-        let mut has = [0u8; 1];
         f.read_exact(&mut has).map_err(|e| SnapshotError::Io(e.to_string()))?;
-        let mp_state = if has[0] != 0 { Some(read_struct(f)?) } else { None };
+        let xcr0 = if has[0] != 0 {
+            let mut b = [0u8; 8];
+            f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            Some(u64::from_le_bytes(b))
+        } else {
+            None
+        };
+        f.read_exact(&mut has).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        let mp_state = if has[0] != 0 {
+            let mut b = [0u8; 4];
+            f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            Some(u32::from_le_bytes(b))
+        } else {
+            None
+        };
         let mut msrs = Vec::new();
         let mut nbuf = [0u8; 4];
         if f.read_exact(&mut nbuf).is_ok() {
@@ -322,159 +344,84 @@ impl VcpuState {
                 }
             }
         }
-        Ok(VcpuState { regs, sregs, fpu, lapic, xsave, mp_state, msrs })
+        Ok(VcpuStateSnap { regs, sregs, fpu, lapic, xsave, xcr0, mp_state, msrs })
     }
 }
 
-/// Read the architectural MSRs in [`SNAP_MSRS`], one at a time so an unsupported/read-only index
-/// is simply skipped (KVM_GET_MSRS reports per-entry errors).
-fn capture_msrs(vcpu: &VcpuFd) -> Vec<(u32, u64)> {
-    use kvm_bindings::{kvm_msr_entry, Msrs};
-    let mut out = Vec::new();
-    for &idx in SNAP_MSRS {
-        let Ok(mut m) = Msrs::new(1) else { continue };
-        m.as_mut_slice()[0] = kvm_msr_entry { index: idx, reserved: 0, data: 0 };
-        if let Ok(n) = vcpu.get_msrs(&mut m) {
-            if n == 1 {
-                out.push((idx, m.as_slice()[0].data));
-            }
-        }
-    }
-    out
-}
-
-/// Write back MSRs captured by [`capture_msrs`]. Failures are ignored per entry (some MSRs are
-/// read-only or model-specific); the ones that matter (LSTAR/STAR/EFER/GS/FS bases) always accept.
-fn restore_msrs(vcpu: &VcpuFd, msrs: &[(u32, u64)]) {
-    use kvm_bindings::{kvm_msr_entry, Msrs};
-    for &(idx, val) in msrs {
-        let Ok(mut m) = Msrs::new(1) else { continue };
-        m.as_mut_slice()[0] = kvm_msr_entry { index: idx, reserved: 0, data: val };
-        if let Err(e) = vcpu.set_msrs(&m) {
-            tracing::debug!(idx = format!("{idx:#x}"), err = %e, "snapshot: msr restore failed");
-        }
-    }
-}
-
-fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Option<&HostCtx>) -> Result<(), SnapshotError> {
+fn save(
+    bsp: &mut dyn VcpuState,
+    path: &str,
+    host: Option<&HostCtx>,
+) -> Result<(), SnapshotError> {
     use std::io::Write;
     let mut out = std::io::BufWriter::new(
         std::fs::File::create(path).map_err(|e| SnapshotError::Io(e.to_string()))?,
     );
     out.write_all(SNAP_MAGIC).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    out.write_all(&(ram_len).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
     // 1) vCPU states (BSP first, then APs in vCPU-id order).
-    let bsp = VcpuState::capture(vcpu)?;
-    out.write_all(&(1u32).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?; // BSP
-    bsp.write(&mut out)?;
-    let mut _ap_count = 0u32;
-    let mut ap_fds: Vec<std::os::unix::io::RawFd> = Vec::new();
+    let bsp_state = VcpuStateSnap::capture(bsp)?;
+    out.write_all(&1u32.to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?; // BSP
+    bsp_state.write(&mut out)?;
+    // AP states are captured through the state handles while the APs are parked.
+    let mut ap_states: Vec<VcpuStateSnap> = Vec::new();
     if let Some(h) = host {
-        ap_fds = h.ctl.ap_vcpu_fds.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    }
-    // Capture AP states through the VM fd's raw-fd constructor (each call takes a dup).
-    let mut ap_states: Vec<VcpuState> = Vec::new();
-    if let Some(h) = host {
-        for raw in ap_fds.iter().copied() {
-            use std::os::unix::io::AsRawFd;
-            let d = unsafe { libc::dup(raw) };
-            if d < 0 {
-                continue;
-            }
-            // SAFETY: d is a dup of a live vcpu fd; create_vcpu_from_rawfd takes ownership.
-            match unsafe { h.vm.create_vcpu_from_rawfd(d) } {
-                Ok(vf) => {
-                    if let Ok(st) = VcpuState::capture(&vf) {
-                        ap_states.push(st);
-                    }
-                    let _ = vf.as_raw_fd();
-                }
-                Err(_) => {
-                    // Ownership of d was consumed only on Ok; on Err close it.
-                    unsafe { libc::close(d) };
-                }
+        let mut guard = h.ctl.ap_states.lock().unwrap_or_else(|e| e.into_inner());
+        for st in guard.iter_mut() {
+            if let Ok(s) = VcpuStateSnap::capture(st.as_mut()) {
+                ap_states.push(s);
             }
         }
     }
-    _ap_count = ap_states.len() as u32;
-    out.write_all(&_ap_count.to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    out.write_all(&(ap_states.len() as u32).to_le_bytes())
+        .map_err(|e| SnapshotError::Io(e.to_string()))?;
     for st in &ap_states {
         st.write(&mut out)?;
     }
-    // 2) In-kernel irqchip state (PIC master/slave + IOAPIC) and PIT (best effort: under
-    // split-irqchip the in-kernel PIT does not exist).
-    let mut irqchips: Vec<u8> = Vec::new();
-    let mut pit: Option<Vec<u8>> = None;
-    if let Some(h) = host {
-        for chip_id in [kvm_bindings::KVM_IRQCHIP_PIC_MASTER, kvm_bindings::KVM_IRQCHIP_PIC_SLAVE, kvm_bindings::KVM_IRQCHIP_IOAPIC] {
-            let mut c: kvm_bindings::kvm_irqchip = Default::default();
-            c.chip_id = chip_id;
-            if h.vm.get_irqchip(&mut c).is_ok() {
-                // SAFETY: kvm_irqchip is a plain-old-data struct; serialize its raw bytes.
-                let n = std::mem::size_of::<kvm_bindings::kvm_irqchip>();
-                let b = unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, n) };
-                irqchips.extend_from_slice(b);
+    // 2) backend interrupt-controller / PIT / clock state (opaque, each optional).
+    {
+        let mut irqchips: Vec<u8> = Vec::new();
+        let mut pit: Option<Vec<u8>> = None;
+        let mut clock: Option<Vec<u8>> = None;
+        if let Some(h) = host {
+            for kind in [
+                hv::IRQCHIP_KIND_PIC_MASTER,
+                hv::IRQCHIP_KIND_PIC_SLAVE,
+                hv::IRQCHIP_KIND_IOAPIC,
+            ] {
+                if let Ok(b) = h.vm.get_irqchip_state(kind) {
+                    irqchips.extend_from_slice(&b);
+                }
             }
+            pit = h.vm.get_pit_state().ok();
+            clock = h.vm.get_clock_state().ok();
         }
-        if let Ok(p) = h.vm.get_pit2() {
-            pit = Some(struct_bytes(&p));
-        }
+        out.write_all(&(irqchips.len() as u32).to_le_bytes())
+            .map_err(|e| SnapshotError::Io(e.to_string()))?;
+        out.write_all(&irqchips).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        write_opt_bytes(&mut out, pit.as_deref())?;
+        write_opt_bytes(&mut out, clock.as_deref())?;
     }
-    out.write_all(&(irqchips.len() as u32).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    out.write_all(&irqchips).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    match &pit {
-        Some(b) => {
-            out.write_all(&[1u8]).map_err(|e| SnapshotError::Io(e.to_string()))?;
-            out.write_all(&(b.len() as u32).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
-            out.write_all(b).map_err(|e| SnapshotError::Io(e.to_string()))?;
-        }
-        None => out.write_all(&[0u8]).map_err(|e| SnapshotError::Io(e.to_string()))?,
-    }
-    // 2b) KVM clock (struct kvm_clock_data: clock/flags/realtime) + vCPU TSC frequency. Restoring
-    // these keeps guest time monotonic across a cross-process restore (QEMU uses KVM_GET_CLOCK /
-    // KVM_SET_CLOCK during migration); without them the guest's kvmclock jumps and `sleep` stalls.
-    let (mut clock_ok, mut clock_bytes): (bool, Vec<u8>) = (false, Vec::new());
-    if let Some(h) = host {
-        if let Ok(c) = h.vm.get_clock() {
-            // SAFETY: kvm_clock_data is a POD struct captured from KVM_GET_CLOCK.
-            let n = std::mem::size_of::<kvm_bindings::kvm_clock_data>();
-            clock_bytes = unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, n) }.to_vec();
-            clock_ok = true;
-        }
-    }
-    out.write_all(&[if clock_ok { 1u8 } else { 0u8 }]).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    if clock_ok {
-        out.write_all(&(clock_bytes.len() as u32).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
-        out.write_all(&clock_bytes).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    }
-    let tsc_khz = vcpu.get_tsc_khz().unwrap_or(0);
+    // 2b) vCPU TSC frequency (kHz; 0 = unknown).
+    let tsc_khz = bsp.get_tsc_khz().unwrap_or(0);
     out.write_all(&tsc_khz.to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    // 3) User-space device state (virtio transports/queues, chipset devices, PCI BAR/command).
-    // First let external data-plane back-ends (vhost-user) quiesce their queues.
+    // 3) User-space device state. First let external data-plane back-ends (vhost-user) quiesce.
     if let Some(d) = host.and_then(|h| h.devices.as_ref()) {
         d.lock().unwrap_or_else(|e| e.into_inner()).prepare_snapshot();
     }
     let devs: Option<Vec<u8>> = host
         .and_then(|h| h.devices.as_ref())
         .and_then(|d| d.lock().unwrap_or_else(|e| e.into_inner()).snapshot_state());
-    match &devs {
-        Some(b) => {
-            out.write_all(&[1u8]).map_err(|e| SnapshotError::Io(e.to_string()))?;
-            out.write_all(&(b.len() as u32).to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
-            out.write_all(b).map_err(|e| SnapshotError::Io(e.to_string()))?;
-        }
-        None => out.write_all(&[0u8]).map_err(|e| SnapshotError::Io(e.to_string()))?,
-    }
-    // 4) RAM.
-    if ram_host != 0 && ram_len > 0 {
-        let base = ram_host as *const u8;
-        let mut off = 0u64;
-        while off < ram_len {
-            let n = ((ram_len - off) as usize).min(RAM_CHUNK);
-            // SAFETY: base+off..+n inside the owned guest-RAM mapping.
-            let s = unsafe { std::slice::from_raw_parts(base.add(off as usize), n) };
-            out.write_all(s).map_err(|e| SnapshotError::Io(e.to_string()))?;
-            off += n as u64;
+    write_opt_bytes(&mut out, devs.as_deref())?;
+    // 4) Guest RAM: each mapped region individually (GPA + length + bytes), so the PC machine's
+    //    split low+high RAM layout above the PCI hole round-trips correctly.
+    let regions = ram_regions(host);
+    out.write_all(&(regions.len() as u32).to_le_bytes())
+        .map_err(|e| SnapshotError::Io(e.to_string()))?;
+    for r in &regions {
+        out.write_all(&r.gpa.to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        out.write_all(&r.len.to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        for chunk in r.data.chunks(RAM_CHUNK) {
+            out.write_all(chunk).map_err(|e| SnapshotError::Io(e.to_string()))?;
         }
     }
     out.flush().map_err(|e| SnapshotError::Io(e.to_string()))?;
@@ -485,22 +432,74 @@ fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
     Ok(())
 }
 
-fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Option<&HostCtx>) -> Result<(), SnapshotError> {
+struct RamRegionSnap {
+    gpa: u64,
+    len: u64,
+    data: Vec<u8>,
+}
+
+fn ram_regions(host: Option<&HostCtx>) -> Vec<RamRegionSnap> {
+    let Some(mem) = host.and_then(|h| h.memory.as_ref()) else {
+        return Vec::new();
+    };
+    use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
+    let mut out = Vec::new();
+    for region in mem.iter() {
+        let gpa = region.start_addr().0;
+        let len = region.len();
+        if len == 0 {
+            continue;
+        }
+        let host_ptr = match region.get_host_address(vm_memory::MemoryRegionAddress(0)) {
+            Ok(p) => p as *const u8,
+            Err(_) => continue,
+        };
+        // SAFETY: host_ptr..+len is this region's mapped guest RAM.
+        let data = unsafe { std::slice::from_raw_parts(host_ptr, len as usize) }.to_vec();
+        out.push(RamRegionSnap { gpa, len, data });
+    }
+    out
+}
+
+fn write_opt_bytes(out: &mut impl std::io::Write, b: Option<&[u8]>) -> Result<(), SnapshotError> {
+    match b {
+        Some(b) => {
+            out.write_all(&[1u8]).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            out.write_all(&(b.len() as u32).to_le_bytes())
+                .map_err(|e| SnapshotError::Io(e.to_string()))?;
+            out.write_all(b).map_err(|e| SnapshotError::Io(e.to_string()))
+        }
+        None => out.write_all(&[0u8]).map_err(|e| SnapshotError::Io(e.to_string())),
+    }
+}
+
+fn read_opt_bytes(f: &mut impl std::io::Read) -> Result<Option<Vec<u8>>, SnapshotError> {
+    let mut has = [0u8; 1];
+    f.read_exact(&mut has).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    if has[0] == 0 {
+        return Ok(None);
+    }
+    let mut lb = [0u8; 4];
+    f.read_exact(&mut lb).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    let n = u32::from_le_bytes(lb) as usize;
+    let mut b = vec![0u8; n];
+    f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    Ok(Some(b))
+}
+
+fn load(
+    bsp: &mut dyn VcpuState,
+    path: &str,
+    host: Option<&HostCtx>,
+) -> Result<(), SnapshotError> {
     use std::io::Read;
     let mut f = std::io::BufReader::new(
         std::fs::File::open(path).map_err(|e| SnapshotError::Io(e.to_string()))?,
     );
     let mut magic = [0u8; 8];
-    f.read_exact(&mut magic)
-        .map_err(|e| SnapshotError::Io(e.to_string()))?;
+    f.read_exact(&mut magic).map_err(|e| SnapshotError::Io(e.to_string()))?;
     if &magic != SNAP_MAGIC {
         return Err(SnapshotError::Format("bad magic".into()));
-    }
-    let mut lb = [0u8; 8];
-    f.read_exact(&mut lb)
-        .map_err(|e| SnapshotError::Io(e.to_string()))?;
-    if u64::from_le_bytes(lb) != ram_len {
-        return Err(SnapshotError::Format("RAM size mismatch".into()));
     }
     // 1) vCPU states.
     let mut u4 = [0u8; 4];
@@ -508,123 +507,99 @@ fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
     if u32::from_le_bytes(u4) != 1 {
         return Err(SnapshotError::Format("expected BSP state marker".into()));
     }
-    let bsp = VcpuState::read(&mut f)?;
+    let bsp_state = VcpuStateSnap::read(&mut f)?;
     f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
     let ap_count = u32::from_le_bytes(u4) as usize;
-    let mut ap_states: Vec<VcpuState> = Vec::with_capacity(ap_count);
-    for _ in 0..ap_count {
-        ap_states.push(VcpuState::read(&mut f)?);
+    if ap_count > 4096 {
+        return Err(SnapshotError::Format("unreasonable AP count".into()));
     }
-    // 2) irqchip + PIT.
+    let mut ap_states: Vec<VcpuStateSnap> = Vec::with_capacity(ap_count);
+    for _ in 0..ap_count {
+        ap_states.push(VcpuStateSnap::read(&mut f)?);
+    }
+    // 2) irqchip + PIT + clock.
     f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
     let irq_len = u32::from_le_bytes(u4) as usize;
     let mut irq_bytes = vec![0u8; irq_len];
     f.read_exact(&mut irq_bytes).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    let mut has_pit = [0u8; 1];
-    f.read_exact(&mut has_pit).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    let pit: Option<Vec<u8>> = if has_pit[0] != 0 {
-        f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
-        let n = u32::from_le_bytes(u4) as usize;
-        let mut b = vec![0u8; n];
-        f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
-        Some(b)
-    } else {
-        None
-    };
-    // 2b) KVM clock + TSC frequency.
-    let mut has_clock = [0u8; 1];
-    f.read_exact(&mut has_clock).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    let clock_bytes: Option<Vec<u8>> = if has_clock[0] != 0 {
-        f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
-        let n = u32::from_le_bytes(u4) as usize;
-        let mut b = vec![0u8; n];
-        f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
-        Some(b)
-    } else {
-        None
-    };
+    let pit = read_opt_bytes(&mut f)?;
+    let clock_bytes = read_opt_bytes(&mut f)?;
     let mut tkb = [0u8; 4];
     f.read_exact(&mut tkb).map_err(|e| SnapshotError::Io(e.to_string()))?;
     let tsc_khz = u32::from_le_bytes(tkb);
     // 3) Device state bytes (restored after RAM is in place, below).
-    let mut has_devs = [0u8; 1];
-    f.read_exact(&mut has_devs).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    let dev_bytes: Option<Vec<u8>> = if has_devs[0] != 0 {
-        f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
-        let n = u32::from_le_bytes(u4) as usize;
-        let mut b = vec![0u8; n];
-        f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
-        Some(b)
-    } else {
-        None
-    };
+    let dev_bytes = read_opt_bytes(&mut f)?;
     // 4) RAM into place first, so device restore that validates guest addresses sees the snapshot.
-    if ram_host != 0 && ram_len > 0 {
-        let base = ram_host as *mut u8;
-        let mut off = 0u64;
-        while off < ram_len {
-            let m = ((ram_len - off) as usize).min(RAM_CHUNK);
-            // SAFETY: base+off..+m inside the owned guest-RAM mapping.
-            let s = unsafe { std::slice::from_raw_parts_mut(base.add(off as usize), m) };
-            f.read_exact(s)
-                .map_err(|e| SnapshotError::Io(e.to_string()))?;
-            off += m as u64;
+    f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    let nreg = u32::from_le_bytes(u4) as usize;
+    let mut saved_ram: Vec<(u64, u64, Vec<u8>)> = Vec::with_capacity(nreg);
+    for _ in 0..nreg {
+        let mut hdr = [0u8; 16];
+        f.read_exact(&mut hdr).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        let gpa = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let mut data = vec![0u8; len as usize];
+        f.read_exact(&mut data).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        saved_ram.push((gpa, len, data));
+    }
+    // Write each saved region into the VM's memory at the same GPA. A region that is not mapped (or
+    // shorter) in this VM is a hard format error — the layout must match.
+    {
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend};
+        let Some(mem) = host.and_then(|h| h.memory.as_ref()) else {
+            return Err(SnapshotError::Format("no guest memory to restore into".into()));
+        };
+        for (gpa, len, data) in &saved_ram {
+            if mem.find_region(GuestAddress(*gpa)).is_none() {
+                return Err(SnapshotError::Format(format!(
+                    "snapshot RAM region {gpa:#x}+{len:#x} not present in this VM"
+                )));
+            }
+            mem.write_slice(data, GuestAddress(*gpa))
+                .map_err(|e| SnapshotError::Format(format!("restore RAM {gpa:#x}: {e}")))?;
         }
     }
-    // 5) Apply irqchip/PIT, device state, then vCPU states (the vCPU is the last to start running).
+    // 5) Apply irqchip/PIT/clock, device state, then vCPU states (the vCPU is the last to start).
     if let Some(h) = host {
-        let chip_sz = std::mem::size_of::<kvm_bindings::kvm_irqchip>();
-        for chunk in irq_bytes.chunks_exact(chip_sz) {
-            // SAFETY: chunk is exactly kvm_irqchip-sized POD bytes captured from KVM_GET_IRQCHIP.
-            let c: kvm_bindings::kvm_irqchip = unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const _) };
-            let _ = h.vm.set_irqchip(&c);
-        }
-        if let Some(b) = &pit {
-            if b.len() == std::mem::size_of::<kvm_bindings::kvm_pit_state2>() {
-                // SAFETY: exact-size POD captured from KVM_GET_PIT2.
-                let p: kvm_bindings::kvm_pit_state2 = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
-                let _ = h.vm.set_pit2(&p);
+        let chip_sz = irqchip_state_size();
+        if chip_sz > 0 {
+            for (i, chunk) in irq_bytes.chunks_exact(chip_sz).enumerate() {
+                let kind = match i {
+                    0 => hv::IRQCHIP_KIND_PIC_MASTER,
+                    1 => hv::IRQCHIP_KIND_PIC_SLAVE,
+                    _ => hv::IRQCHIP_KIND_IOAPIC,
+                };
+                let _ = h.vm.set_irqchip_state(kind, chunk);
             }
         }
-        // Align the KVM clock before restoring vCPUs/devices so guest time continues from the
+        if let Some(b) = &pit {
+            if let Err(e) = h.vm.set_pit_state(b) {
+                tracing::debug!(err = %e, "snapshot: set pit state failed");
+            }
+        }
+        // Align the guest clock before restoring vCPUs/devices so guest time continues from the
         // snapshot instead of jumping to the new process's wall clock.
         if let Some(b) = &clock_bytes {
-            if b.len() == std::mem::size_of::<kvm_bindings::kvm_clock_data>() {
-                // SAFETY: exact-size POD captured from KVM_GET_CLOCK.
-                let c: kvm_bindings::kvm_clock_data = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const _) };
-                if let Err(e) = h.vm.set_clock(&c) {
-                    tracing::warn!(err = %e, "snapshot: KVM_SET_CLOCK failed");
-                }
+            if let Err(e) = h.vm.set_clock_state(b) {
+                tracing::warn!(err = %e, "snapshot: set clock state failed");
             }
         }
         if tsc_khz > 0 {
-            let _ = vcpu.set_tsc_khz(tsc_khz);
+            let _ = bsp.set_tsc_khz(tsc_khz);
         }
         if let (Some(b), Some(d)) = (&dev_bytes, &h.devices) {
             let _ = d.lock().unwrap_or_else(|e| e.into_inner()).restore_state(b);
         }
         // APs.
-        let ap_fds = h.ctl.ap_vcpu_fds.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        for (raw, st) in ap_fds.iter().copied().zip(ap_states.iter()) {
-            use std::os::unix::io::AsRawFd;
-            let d = unsafe { libc::dup(raw) };
-            if d < 0 {
-                continue;
-            }
-            // SAFETY: d is a dup of a live vcpu fd; create_vcpu_from_rawfd takes ownership on Ok.
-            match unsafe { h.vm.create_vcpu_from_rawfd(d) } {
-                Ok(vf) => {
-                    let _ = st.apply(&vf);
-                    let _ = vf.as_raw_fd();
-                }
-                Err(_) => { unsafe { libc::close(d) }; },
-            }
+        let mut guard = h.ctl.ap_states.lock().unwrap_or_else(|e| e.into_inner());
+        for (st, snap) in guard.iter_mut().zip(ap_states.iter()) {
+            let _ = snap.apply(st.as_mut());
         }
+        drop(guard);
     }
     // BSP last.
-    bsp.apply(vcpu)?;
-    // Reconnect/re-enable any vhost-user back-ends for the restored device state (the saved front-end
-    // bookkeeping still holds the ring geometry; the back-end may have gone away while paused).
+    bsp_state.apply(bsp)?;
+    // Reconnect/re-enable any vhost-user back-ends for the restored device state.
     if let Some(h) = host {
         if let Some(d) = h.devices.as_ref() {
             d.lock().unwrap_or_else(|e| e.into_inner()).resume_after_snapshot();
@@ -633,11 +608,25 @@ fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64), host: Opti
     Ok(())
 }
 
-/// Serialize a plain-old-data KVM struct to bytes.
+/// The size of one backend irqchip state blob (0 when the backend has no in-kernel irqchip). KVM's
+/// `kvm_irqchip` is 520 bytes; the value is only used to split the saved concatenation.
+fn irqchip_state_size() -> usize {
+    // kvm_irqchip = chip_id(4) + pad(4) + union(512) = 520 when KVM is compiled in, else 0.
+    #[cfg(feature = "kvm")]
+    {
+        520
+    }
+    #[cfg(not(feature = "kvm"))]
+    {
+        0
+    }
+}
+
+/// Serialize a plain-old-data struct to bytes (used for the neutral state structs, which are POD).
 fn struct_bytes<T: Copy>(v: &T) -> Vec<u8> {
     let p = v as *const T as *const u8;
     let n = std::mem::size_of::<T>();
-    // SAFETY: a POD KVM struct; reading its bytes for serialization is sound.
+    // SAFETY: a POD struct; reading its bytes for serialization is sound.
     unsafe { std::slice::from_raw_parts(p, n).to_vec() }
 }
 /// Prefix `v`'s bytes with a u32 length (what save writes per struct).
@@ -650,8 +639,7 @@ fn write_struct_bytes<T: Copy>(v: &T) -> Vec<u8> {
 }
 fn read_struct<R: std::io::Read, T: Copy + Default>(r: &mut R) -> Result<T, SnapshotError> {
     let mut lb = [0u8; 4];
-    r.read_exact(&mut lb)
-        .map_err(|e| SnapshotError::Io(e.to_string()))?;
+    r.read_exact(&mut lb).map_err(|e| SnapshotError::Io(e.to_string()))?;
     let n = u32::from_le_bytes(lb) as usize;
     if n != std::mem::size_of::<T>() {
         return Err(SnapshotError::Format(format!(
@@ -663,8 +651,7 @@ fn read_struct<R: std::io::Read, T: Copy + Default>(r: &mut R) -> Result<T, Snap
     let p = &mut out as *mut T as *mut u8;
     // SAFETY: `out` is `size_of::<T>()` bytes of POD; filling exactly that many bytes is sound.
     let buf = unsafe { std::slice::from_raw_parts_mut(p, n) };
-    r.read_exact(buf)
-        .map_err(|e| SnapshotError::Io(e.to_string()))?;
+    r.read_exact(buf).map_err(|e| SnapshotError::Io(e.to_string()))?;
     Ok(out)
 }
 
@@ -773,12 +760,48 @@ mod tests {
     }
 
     #[test]
+    fn ram_regions_are_captured_individually_for_split_layout() {
+        // A pc machine with >3 GiB RAM maps [0, 3G) and [4G, ...) as two regions; both must be
+        // captured separately with their own GPA/length (the old `last_addr()+1` scheme overran).
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        struct NullVm;
+        impl crate::hv::Vm for NullVm {
+            fn create_vcpu(&self, _id: u32) -> Result<Box<dyn crate::hv::Vcpu>, hv::HvError> {
+                Err(hv::HvError::Unavailable("null".into()))
+            }
+        }
+        let mem = Arc::new(
+            GuestMemoryMmap::from_ranges(&[
+                (GuestAddress(0), 0x1000),
+                (GuestAddress(0x1_0000_0000), 0x2000),
+            ])
+            .unwrap(),
+        );
+        mem.write_slice(&[0xAA; 16], GuestAddress(0)).unwrap();
+        mem.write_slice(&[0xBB; 16], GuestAddress(0x1_0000_0000)).unwrap();
+        let host = HostCtx {
+            vm: Arc::new(NullVm),
+            ctl: Arc::new(VmContext::new()),
+            devices: None,
+            memory: Some(mem),
+        };
+        let regs = ram_regions(Some(&host));
+        assert_eq!(regs.len(), 2);
+        assert_eq!(regs[0].gpa, 0);
+        assert_eq!(regs[0].len, 0x1000);
+        assert_eq!(regs[0].data[0], 0xAA);
+        assert_eq!(regs[1].gpa, 0x1_0000_0000);
+        assert_eq!(regs[1].len, 0x2000);
+        assert_eq!(regs[1].data[0], 0xBB);
+    }
+
+    #[test]
     fn struct_roundtrip_preserves_bytes() {
-        let mut v: kvm_bindings::kvm_regs = Default::default();
+        let mut v = crate::hv_regs::Regs::default();
         v.rip = 0xdead_beef;
         v.rsp = 0x1234;
         let buf = write_struct_bytes(&v);
-        let back: kvm_bindings::kvm_regs = read_struct(&mut &buf[..]).unwrap();
+        let back: crate::hv_regs::Regs = read_struct(&mut &buf[..]).unwrap();
         assert_eq!(back.rip, 0xdead_beef);
         assert_eq!(back.rsp, 0x1234);
     }

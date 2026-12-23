@@ -118,12 +118,9 @@ pub mod envcfg;
 pub mod mmio_map;
 pub mod mmio_device;
 pub mod pio_map;
-// Re-export the control plane so existing `crate::request_stop`, `crate::SHUTDOWN`, ... keep working.
-pub use control::{
-    balloon_actual, kick_bsp, mem_status, notify_wake, pause_vm, request_balloon, request_free_page_hint,
-    request_hotplug, request_mem_size, request_stop, request_vm_stop, resume_vm, wake, VmContext,
-};
-pub use control::{install_signal_handlers, is_paused, is_shutdown};
+// The control plane is per-VM now: callers act on the VM's own `Arc<VmContext>` (vm.ctl); there
+// are no process-global "active VM" delegates.
+pub use control::VmContext;
 pub(crate) use control::sigusr1_noop;
 pub mod device_io;
 pub mod device_plan;
@@ -198,7 +195,6 @@ pub mod virtio_iommu;
 use std::io::Write;
 use std::sync::Arc;
 
-use kvm_ioctls::Kvm;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 use easy_hypervisor_config::{MachineConfig, MachineKind};
@@ -394,8 +390,9 @@ enum KernelFormat {
 }
 
 pub struct MicroVm {
-    pub(crate) _kvm: Kvm,
-    pub(crate) vm: std::sync::Arc<kvm_ioctls::VmFd>,
+    /// The hypervisor backend that created this VM (host capabilities, cpuid, msr list).
+    pub(crate) hv: Arc<dyn hv::Hypervisor>,
+    pub(crate) vm: Arc<dyn hv::Vm>,
     pub(crate) memory: Arc<GuestMemoryMmap>,
     /// Per-VM guest memory map (GPA -> HVA + backing fds) for vhost-user back-ends.
     #[allow(dead_code)]
@@ -433,6 +430,7 @@ pub struct MicroVm {
     /// Optional GDB stub listen address (`[debug] gdb`).
     pub(crate) gdb_addr: Option<String>,
     /// Answer forwarded IA32_MPERF/APERF (0xE7/0xE8) RDMSR with a monotonic value (macOS).
+    #[allow(dead_code)]
     pub(crate) mperf_fix: bool,
     /// The devices and their shared state (CH-style DeviceManager): every vCPU services its own
     /// MMIO/PIO exits against this set under a short lock, so an AP never forwards to the BSP.
@@ -444,6 +442,8 @@ pub struct MicroVm {
     pub(crate) vp_yield: std::sync::Arc<cpuio::NeedsYield>,
     /// Per-VM control context (stop/pause/reset/wake/hotplug), shared with DevCtx and vCPUs.
     pub(crate) ctl: std::sync::Arc<control::VmContext>,
+    /// Per-VM HID event queue (xHCI keyboard/tablet); `None` when the machine has no xHCI.
+    pub(crate) hid_queue: Option<crate::input::HidQueue>,
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> crate::hv_regs::Segment {
@@ -526,201 +526,28 @@ impl crate::hv::GuestMem for GuestMemoryMmap {
     }
 }
 
-/// Set up the in-kernel irqchip, x2APIC caps, PIT and GSI routing. Shared by the microvm and pc
-/// constructors. MEASURED: the PIT is required (the kernel calibrates TSC against it) and GSI routing
-/// is required (without it IRQFD/IRQ_LINE go nowhere).
+/// Set up the irqchip, x2APIC caps, PIT and base GSI routing through the backend `Vm` trait.
+/// Shared by the microvm and pc constructors.
 fn setup_irqchip(
-    vm: &kvm_ioctls::VmFd,
+    vm: &Arc<dyn hv::Vm>,
     max_vcpu_id: u64,
     cfg: &MachineConfig,
     ctl: &control::VmContext,
 ) -> Result<(), VmmError> {
     let use_split = cfg.irqchip == easy_hypervisor_config::Irqchip::Split;
-    // in-kernel irqchip + IOAPIC + PIT. THE PIT IS NOT OPTIONAL: MEASURED, without it the kernel
-    // stalls at `tsc: Unable to calibrate against PIT` / `No reference (HPET/PMTIMER) available`
-    // and never reaches userspace - it needs a timer to calibrate the TSC.
-    // KVM_CAP_SPLIT_IRQCHIP (userspace PIC/IOAPIC + in-kernel LAPIC) is an ALTERNATIVE to
-    // KVM_CREATE_IRQCHIP — enabling it after create_irq_chip returns EEXIST. qemu microvm uses this by
-    // default (default_kernel_irqchip_split=true), and in this pod it is what lets -smp 2 boot to login
-    // (our in-kernel-irqchip path freezes at kernel_init_freeable). Selected by `machine.irqchip`.
-    if use_split {
-        // ORDER MATTERS (Cloud Hypervisor create_hypervisor_vm does identity-map -> tss -> split in that
-        // order): set the identity-map and real-mode TSS addresses BEFORE enabling split-irqchip. With
-        // split-irqchip KVM keeps the realmode/BIOS INT emulation, which needs the TSS page; setting
-        // them after the split cap (as we did) could leave that path unconfigured. Same constants as
-        // qemu/CH (KVM_IDENTITY_MAP_START=0xfffbc000, KVM_TSS_START=0xfffbd000).
-        let identity: u64 = 0xfffbc000;
-        let tss: u64 = 0xfffbd000;
-        let _ = vm.set_identity_map_address(identity);
-        let _ = vm.set_tss_address(tss as usize);
-        // Enable before any vCPU. args[0] = number of GSI lines routed to the userspace IOAPIC.
-        let mut caps: kvm_bindings::kvm_enable_cap = Default::default();
-        caps.cap = kvm_bindings::KVM_CAP_SPLIT_IRQCHIP;
-        caps.args[0] = 24;
-        vm.enable_cap(&caps)
-            .map_err(|e| VmmError::Kvm(format!("SPLIT_IRQCHIP: {e}")))?;
-        tracing::info!("KVM_CAP_SPLIT_IRQCHIP enabled (userspace IOAPIC, 24 lines)");
+    let ic = hv::IrqchipConfig {
+        split: use_split,
+        pit: cfg.pit,
+        x2apic: true,
+        max_vcpu_id,
+    };
+    vm.init_irqchip(&ic).map_err(|e| VmmError::Kvm(e.to_string()))?;
+    if vm.tsc_deadline_timer() {
+        tracing::info!("TSC-deadline timer available");
+        ctl.tsc_deadline_ok.store(true, std::sync::atomic::Ordering::Relaxed);
     } else {
-        vm.create_irq_chip()
-            .map_err(|e| VmmError::Kvm(e.to_string()))?;
+        tracing::warn!("TSC-deadline timer NOT available");
     }
-    // = MODERN x2APIC ONLY: no legacy xAPIC/MMIO path =============================
-    // easy-hypervisor targets only the modern interrupt model. Enable KVM's x2APIC API with 32-bit
-    // IDs so the guest's `x2apic enabled` mode is fully supported, and pin the max APIC id
-    // to our single vCPU (id 0) so CPUID, MADT and the vCPUs all agree.
-    {
-        let mut cap: kvm_bindings::kvm_enable_cap = Default::default();
-        cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
-        // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
-        cap.args[0] = 0b11;
-        match vm.enable_cap(&cap) {
-            Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
-            Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
-        }
-        let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
-        cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
-        // KVM_CREATE_VCPU(id) requires id <= max_vcpu_id. MEASURED: setting this to vcpus-1 (=1 for
-        // a 2-vCPU guest) made the AP bring-up unreliable / fail ("AP #1 failed"); using the host
-        // maximum (what shipped and passed) is correct — KVM only needs id <= max and the guest
-        // drives INIT/SIPI. Keep the host maximum.
-        cap2.args[0] = max_vcpu_id.max(1);
-        match vm.enable_cap(&cap2) {
-            Ok(()) => tracing::info!(max_vcpu_id = cap2.args[0], "KVM_CAP_MAX_VCPU_ID enabled"),
-            Err(e) => {
-                tracing::warn!(max_vcpu_id = cap2.args[0], err = %e, "KVM_CAP_MAX_VCPU_ID enable failed")
-            }
-        }
-        // TSC-DEADLINE TIMER: a modern per-vCPU clock event on x2APIC + TSC guests. KVM exposes it as a
-        // plain capability (checked on the VM fd) — NOT an enable-cap. MEASURED: calling
-        // enable_cap(KVM_CAP_TSC_DEADLINE_TIMER) returns EINVAL, so TSC_DEADLINE was never advertised
-        // (leaf1 ECX bit24 = 0) and the guest fell back to a PIT/LAPIC tick that does not fire once a
-        // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
-        // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
-        if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0 {
-            tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
-            ctl.tsc_deadline_ok.store(true, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            tracing::warn!("KVM_CAP_TSC_DEADLINE_TIMER NOT available");
-        }
-    }
-    // qemu always reads the KVM clock after creating the irqchip (kvmclock_create + get_clock). It
-    // initializes KVM's in-kernel clock subsystem early; skipping it can leave the LAPIC/timer clock
-    // base uninitialized so an idle (HLT) vCPU's one-shot timer never fires. Do the same.
-    {
-        let _ = vm.get_clock();
-    }
-    // PIT is required on the in-kernel irqchip path (TSC calibration). With SPLIT_IRQCHIP the in-kernel
-    // PIT can't be created (it needs the in-kernel PIC/IOAPIC) -> create_pit2 returns ENOENT.
-    if cfg.pit && !use_split {
-        // KVM_PIT_SPEAKER_DUMMY: port 0x61 (the PC speaker control) is written by the kernel
-        // during timer setup; without this flag that write becomes a VM exit we must handle,
-        // and the timer calibration stalls. Firecracker sets exactly this.
-        let mut pit = kvm_bindings::kvm_pit_config::default();
-        pit.flags = kvm_bindings::KVM_PIT_SPEAKER_DUMMY;
-        vm.create_pit2(pit)
-            .map_err(|e| VmmError::Kvm(e.to_string()))?;
-    }
-    // GSI routing (needed with in-kernel irqchip so GSI0/1/2 and the IOAPIC pins are wired):
-    // qemu installs this; without it a GSI may have no route and IRQFD/IRQ_LINE go nowhere.
-    // With SPLIT_IRQCHIP the PIC/IOAPIC are in userspace, so IRQCHIP routing returns ENOENT — skip it
-    // (the userspace IOAPIC would service GSIs 0-23 instead).
-    if !use_split {
-        const IOAPIC: u32 = 2;
-        let mut routes: Vec<(u32, u32, u32)> = Vec::new();
-        // Every GSI 0..23 -> IOAPIC pin i. This EXACTLY includes GSI2, which the guest routes its
-        // IRQ0 timer to via the MADT ISO override (IRQ0->GSI2). The previous version skipped GSI2
-        // (`i != 2`) and added GSI0 twice (PIC + IOAPIC) — a malformed table that left the guest's
-        // timer line (GSI2) with NO route, so the 8254/PIT tick never reached the guest and its
-        // clockevent stopped. A modern x2APIC guest programs the IOAPIC itself; only the IOAPIC
-        // routes are needed here (no separate PIC pin routes for the same GSI).
-        // Match qemu's kvm_pc_setup_irq_routing() exactly:
-        //   * GSI 0 (ISA IRQ0 / PIT) -> IOAPIC pin 2 (the MADT INT_SRC_OVR IRQ0->GSI2 means the
-        //     guest programs IOAPIC pin 2 for its timer; qemu wires the PIT's GSI0 there).
-        //   * GSI 2 is NOT routed at all: qemu skips it for both PIC and IOAPIC because GSI2 on
-        //     the PIC is the slave-cascade pin, not a device line.
-        //   * every other GSI i -> IOAPIC pin i.
-        for i in 0..24u32 {
-            if i == 2 {
-                continue;
-            }
-            let pin = if i == 0 { 2 } else { i };
-            routes.push((i, IOAPIC, pin));
-        }
-        // ALSO route the legacy ISA IRQs through the 8259 PICs. KVM delivers a KVM_IRQ_LINE to
-        // BOTH the in-kernel PIC and the IOAPIC only when a route exists for each: "Not possible to
-        // detect if the guest uses the PIC or the IOAPIC. So set the bit in both"
-        // (virt/kvm/irq_comm.c). With IOAPIC-only routes, a 16-bit real-mode guest — SeaBIOS's own
-        // int16 keyboard handler hooks IRQ1 through the PIC — never saw the keyboard interrupt and
-        // spun forever in `dequeue_key`'s yield_toirq() (MEASURED: KolibriOS and ReactOS both stuck
-        // at cs=0xf000 rip=0xbdd5 with IF=1 and the scancode still sitting in the i8042). qemu's
-        // kvm_irqchip_add_irq_route installs exactly this second set: IRQ 0..7 on the PIC master,
-        // 8..15 on the slave. KVM_IRQCHIP_PIC_MASTER/SLAVE are 0/1.
-        const PIC_MASTER: u32 = 0;
-        const PIC_SLAVE: u32 = 1;
-        for i in 0..16u32 {
-            if i == 2 {
-                // qemu: the cascade pin (PIC master pin 2) has no GSI route of its own. Routing
-                // GSI2 to PIC pin 2 let an early GSI2/PIT edge be delivered by the in-kernel
-                // 8259 while the guest still had irq_base=0 (vector 0 = #DE), which crashed the
-                // 7.0 microvm guest right after local_irq_enable() with "Oops: divide error".
-                continue;
-            }
-            if i < 8 {
-                routes.push((i, PIC_MASTER, i));
-            } else {
-                routes.push((i, PIC_SLAVE, i - 8));
-            }
-        }
-        let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len())
-            .map_err(|e| VmmError::Kvm(e.to_string()))?;
-        let mut saved: Vec<kvm_bindings::kvm_irq_routing_entry> = Vec::with_capacity(routes.len());
-        for (slot, &(gsi, chip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
-            slot.gsi = gsi;
-            slot.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
-            slot.flags = 0;
-            slot.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
-                irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip: chip, pin },
-            };
-            saved.push(*slot);
-        }
-        vm.set_gsi_routing(&routing)
-            .map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
-        ctl.set_base_routes(saved);
-        tracing::info!(count = routes.len(), "gsi routing installed");
-    } else {
-        // SPLIT IRQCHIP: qemu still installs GSI routing — one MSI route per IOAPIC pin (GSI 0..23),
-        // each pointing at the BSP LAPIC — because the userspace IOAPIC raises a GSI by SIGNALING that
-        // route (KVM_SIGNAL_MSI), and the kernel needs the route to exist to deliver it to a LAPIC
-        // (kvm_arch_init_irq_routing "reserve MSI routes for signaling interrupts to the local apics").
-        // Without these, a userspace-IOAPIC-delivered interrupt (timer GSI2, serial GSI4, ...) has no
-        // route and is dropped, which is how the 2-vCPU boot wedges. We build MSI routes for GSI 0..23.
-        let mut entries: Vec<kvm_bindings::kvm_irq_routing_entry> = Vec::new();
-        for gsi in 0..24u32 {
-            let mut e: kvm_bindings::kvm_irq_routing_entry = Default::default();
-            e.gsi = gsi;
-            e.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
-            e.flags = 0;
-            // qemu sets the reserved split MSI routes with address_lo=0/data=0 (a pure reservation;
-            // the real address/vector is supplied per-call to KVM_SIGNAL_MSI). Match it.
-            e.u.msi = kvm_bindings::kvm_irq_routing_msi {
-                address_lo: 0,
-                address_hi: 0,
-                data: 0,
-                ..Default::default()
-            };
-            entries.push(e);
-        }
-        let mut routing = kvm_bindings::KvmIrqRouting::new(entries.len())
-            .map_err(|e| VmmError::Kvm(e.to_string()))?;
-        for (slot, ent) in routing.as_mut_slice().iter_mut().zip(entries.iter()) {
-            *slot = *ent;
-        }
-        vm.set_gsi_routing(&routing)
-            .map_err(|e| VmmError::Kvm(format!("set_gsi_routing(split): {e}")))?;
-        ctl.set_base_routes(entries);
-        tracing::info!("split gsi routing installed (24 MSI routes to LAPIC)");
-    }
-
     Ok(())
 }
 
@@ -758,6 +585,36 @@ impl MicroVm {
         (host, len)
     }
 
+    /// This VM's control context (stop/pause/reset/snapshot/hotplug signalling). Callers hold the
+    /// VM, so no process-global "active VM" lookup is needed.
+    pub fn control(&self) -> Arc<control::VmContext> {
+        self.ctl.clone()
+    }
+
+    /// JSON array of this VM's device inventory (daemon `inspect`).
+    pub fn devices_json(&self) -> String {
+        self.devices.lock().unwrap_or_else(|e| e.into_inner()).devices_json()
+    }
+
+    /// JSON array of this VM's vhost-user backend status.
+    pub fn vhost_user_status_json(&self) -> String {
+        self.devices.lock().unwrap_or_else(|e| e.into_inner()).vhost_user_status_json()
+    }
+
+    /// Snapshot-support helper: the guest memory map (one entry per mapped RAM region).
+    pub fn guest_memory(&self) -> Arc<GuestMemoryMmap> {
+        self.memory.clone()
+    }
+
+    /// This VM's HID event queue, if it has an xHCI controller.
+    pub fn hid_queue(&self) -> Option<crate::input::HidQueue> {
+        self.hid_queue.clone()
+    }
+
+    /// Shared handle to this VM's device set (for daemon diagnostics).
+    pub fn devices_handle(&self) -> Arc<std::sync::Mutex<Devices>> {
+        self.devices.clone()
+    }
 }
 
 /// Apply the guest-RAM memory policy: prefer transparent hugepages (`MADV_HUGEPAGE`).
@@ -776,60 +633,6 @@ impl MicroVm {
 /// Allocate guest RAM according to `config.memory`: anonymous (default), memfd (`memfd_create` +
 /// MAP_SHARED), or hugetlbfs (2 MiB hugepages; requires reserved hugepages, fails loudly otherwise).
 /// `prealloc` touches every page at startup instead of faulting on first guest access.
-/// The guest-RAM memfd kept alive for vhost-user SET_MEM_TABLE (set when `[memory] backend = "memfd"`).
-static GUEST_MEMFD: std::sync::OnceLock<std::os::unix::io::RawFd> = std::sync::OnceLock::new();
-
-/// The guest RAM (host base, length) for vhost-user SET_MEM_TABLE; set by the machine constructor.
-static GUEST_RAM_REGION: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-
-/// Record the guest RAM host mapping for vhost-user back-ends.
-pub fn set_guest_ram_region(host: u64, len: u64) {
-    let _ = GUEST_RAM_REGION.set((host, len));
-}
-
-/// The guest RAM host mapping (base, length), if a VM has been created.
-pub fn guest_ram_region() -> Option<(u64, u64)> {
-    GUEST_RAM_REGION.get().copied()
-}
-
-/// The active VM's device set (for daemon status queries); set by `MicroVm::run`.
-static ACTIVE_DEVICES: std::sync::Mutex<Option<Arc<std::sync::Mutex<Devices>>>> =
-    std::sync::Mutex::new(None);
-
-/// Publish the active VM's device set for out-of-band queries (daemon `vhost_user_status`).
-pub fn set_active_devices(devices: Arc<std::sync::Mutex<Devices>>) {
-    *ACTIVE_DEVICES.lock().unwrap_or_else(|e| e.into_inner()) = Some(devices);
-}
-
-/// JSON array of the active VM's device inventory (daemon `inspect`).
-pub fn devices_json() -> String {
-    match ACTIVE_DEVICES.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        Some(d) => d.lock().unwrap_or_else(|e| e.into_inner()).devices_json(),
-        None => "[]".to_string(),
-    }
-}
-
-/// JSON array of vhost-user device status objects for the active VM (daemon `vhost_user_status`).
-pub fn vhost_user_status_json() -> String {
-    match ACTIVE_DEVICES.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        Some(d) => d.lock().unwrap_or_else(|e| e.into_inner()).vhost_user_status_json(),
-        None => "[]".to_string(),
-    }
-}
-
-/// Register a memfd as the guest-RAM backing for vhost-user SET_MEM_TABLE (tests / custom setups).
-pub fn set_guest_memfd(fd: std::os::unix::io::RawFd) {
-    let _ = GUEST_MEMFD.set(fd);
-}
-
-/// A dup of the guest-RAM memfd (for vhost-user SET_MEM_TABLE), or None for non-memfd backends.
-pub fn guest_memfd_dup() -> Option<std::os::unix::io::RawFd> {
-    let &fd = GUEST_MEMFD.get()?;
-    // SAFETY: fd is a live memfd owned by the process; dup returns a new owned fd or -1.
-    let d = unsafe { libc::dup(fd) };
-    if d >= 0 { Some(d) } else { None }
-}
-
 #[allow(dead_code)]
 pub(crate) fn allocate_guest_memory(
     config: &MachineConfig,
@@ -864,6 +667,7 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
 ) -> Result<(Arc<GuestMemoryMmap>, Arc<crate::guest_mem::VmMemoryMap>), VmmError> {
     use easy_hypervisor_config::MemoryBackend;
     let total: u64 = ranges.iter().map(|(_, l)| *l as u64).sum();
+    let mut memfd_for_map: Option<std::os::unix::io::RawFd> = None;
     let mem: GuestMemoryMmap = match config.memory.backend {
         MemoryBackend::Anonymous => GuestMemoryMmap::from_ranges(ranges)
             .map_err(|e| VmmError::Memory(e.to_string()))?,
@@ -878,13 +682,11 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
                     std::io::Error::last_os_error()
                 )));
             }
-            // Keep a dup of the memfd for vhost-user SET_MEM_TABLE (the File is consumed by the
-            // mmap helper and dropped, but the mapping and the dup stay alive).
+            // Keep a dup of the memfd for vhost-user SET_MEM_TABLE; it is stored in the per-VM
+            // VmMemoryMap below (the File is consumed by the mmap helper and dropped, but the
+            // mapping and the dup stay alive).
             // SAFETY: fd is a live memfd; dup returns a new owned fd or -1.
             let keep = unsafe { libc::dup(fd as i32) };
-            if keep >= 0 {
-                let _ = GUEST_MEMFD.set(keep);
-            }
             // SAFETY: fd is a freshly created memfd owned by this function; File takes ownership (closes on drop,
             // but mmap keeps the mapping alive after the File is dropped).
             let file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd as i32) };
@@ -900,8 +702,11 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
                 entries.push((*addr, *len, Some(fo)));
                 off += *len as u64;
             }
-            GuestMemoryMmap::from_ranges_with_files(&entries)
-                .map_err(|e| VmmError::Memory(format!("memfd map: {e}")))?
+            let m = GuestMemoryMmap::from_ranges_with_files(&entries)
+                .map_err(|e| VmmError::Memory(format!("memfd map: {e}")))?;
+            // Remember this VM's own memfd for the per-VM memory map built below.
+            memfd_for_map = if keep >= 0 { Some(keep) } else { None };
+            m
         }
         MemoryBackend::Hugetlbfs => {
             // Map from the hugetlbfs pool. Requires `nr_hugepages` reserved by the host; guest RAM is
@@ -931,6 +736,10 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
             }
             let m = GuestMemoryMmap::from_ranges_with_files(&entries)
                 .map_err(|e| VmmError::Memory(format!("hugetlbfs map: {e}")))?;
+            // Keep a dup of the backing file for vhost-user SET_MEM_TABLE (per-VM map below).
+            use std::os::unix::io::AsRawFd;
+            let keep = unsafe { libc::dup(file.as_raw_fd()) };
+            memfd_for_map = if keep >= 0 { Some(keep) } else { None };
             // Best effort cleanup of the backing file name; the mapping stays valid.
             let _ = std::fs::remove_file(&p);
             m
@@ -955,29 +764,22 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
     }
     let mem = Arc::new(mem);
     // Build the per-VM map: one region per guest-physical range (vhost-user needs fd + offset).
+    // Build the per-VM memory map: one region per guest-physical range. For memfd/hugetlbfs the
+    // backing fd/offset is this VM's own (no process-global fd).
     let mut regions = Vec::with_capacity(ranges.len());
-    let mut backing_fd: Option<std::os::unix::io::RawFd> = None;
-    if let Some(&fd) = GUEST_MEMFD.get() {
-        // SAFETY: fd is a live memfd owned by the process; dup returns a new owned fd or -1.
-        let d = unsafe { libc::dup(fd) };
-        if d >= 0 {
-            backing_fd = Some(d);
-        }
-    }
     let mut off = 0u64;
     for (addr, len) in ranges {
         let host = mem
             .get_host_address(*addr)
             .map_err(|e| VmmError::Memory(format!("guest RAM host address: {e}")))?
             as u64;
-        let fd = if config.memory.backend == MemoryBackend::Anonymous {
-            None
-        } else if let Some(b) = backing_fd {
-            // SAFETY: b is a live owned fd; dup returns a new owned fd or -1.
-            let d = unsafe { libc::dup(b) };
-            if d >= 0 { Some(d) } else { None }
-        } else {
-            None
+        let fd = match config.memory.backend {
+            MemoryBackend::Anonymous => None,
+            _ => memfd_for_map.and_then(|b| {
+                // SAFETY: b is a live owned fd; dup returns a new owned fd or -1.
+                let d = unsafe { libc::dup(b) };
+                if d >= 0 { Some(d) } else { None }
+            }),
         };
         regions.push(crate::guest_mem::RamRegion {
             gpa: addr.0,
@@ -988,9 +790,12 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
         });
         off += *len as u64;
     }
+    if let Some(b) = memfd_for_map {
+        // SAFETY: the dup `b` was only used to make per-region dups above; the original memfd is
+        // kept alive by the mmap (and by each region's dup).
+        unsafe { libc::close(b) };
+    }
     let map = Arc::new(crate::guest_mem::VmMemoryMap::new(regions));
-    // Hand the map to construction-time lookups (vhost-user front-ends built during machine setup).
-    let _ = crate::guest_mem::set_current(map.clone());
     Ok((mem, map))
 }
 
@@ -1031,26 +836,6 @@ fn parse_virtio_mmio_irq(cmdline: &str) -> Option<u32> {
     None
 }
 
-fn signal_msi_raw(vm: &kvm_ioctls::VmFd, addr: u64, data: u32) -> Result<(), kvm_ioctls::Error> {
-    let msi = kvm_bindings::kvm_msi {
-        address_lo: (addr & 0xffff_ffff) as u32,
-        address_hi: (addr >> 32) as u32,
-        data,
-        flags: 0,
-        devid: 0,
-        pad: [0; 12],
-    };
-    match vm.signal_msi(msi) {
-        Ok(ret) => {
-            if crate::envcfg::flag("EHYP_TRACE_ATAPI") {
-                eprintln!("KVM_SIGNAL_MSI addr={:#x} data={:#x} ret={}", addr, data, ret);
-            }
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// Process-wide ACPI PM timer base. ONE instant for ALL readers (the PM1a status overflow check and
 /// the PM_TMR value at 0x608) so both handlers derive the same monotonic 3.579545 MHz counter. Two
 /// separate OnceLock STARTs initialized at different first-call times produced mutually inconsistent
@@ -1069,7 +854,7 @@ fn pm_timer_ticks() -> u32 {
 /// guest bugchecks/spins at high IRQL. OVMF points FADT PM_TMR at 0x608 and does not emulate it.
 /// Using ONE guest-clock source makes PM-timer and TSC advance together, as qemu's
 /// QEMU_CLOCK_VIRTUAL does. Fall back to the wall-clock base only if get_clock fails.
-pub(crate) fn pm_timer_ticks_clock(vm: &kvm_ioctls::VmFd) -> u32 {
+pub(crate) fn pm_timer_ticks_clock(vm: &Arc<dyn crate::hv::Vm>) -> u32 {
     // MEASURED (AMD CI runners, host_is_intel=false): KVM_GET_CLOCK returns a non-positive
     // `clock` before the guest clock is published. The old `.max(0)` clamped that to 0 forever,
     // so the PM timer at port 0x608 read constant 0; OVMF's PM-timer wait loop (`in eax,dx` at
@@ -1077,7 +862,7 @@ pub(crate) fn pm_timer_ticks_clock(vm: &kvm_ioctls::VmFd) -> u32 {
     // (Bliss black screen; RIP sampler showed 4.4M samples in that single loop).
     // While the guest clock is non-positive, fall back to the monotonic host-clock base (the
     // same source the PM1 overflow status uses), and never go backwards at the hand-over.
-    let clk = vm.get_clock();
+    let clk = vm.guest_clock_ns();
     if crate::envcfg::flag("EHYP_CLOCK_DIAG") {
         use std::sync::{Mutex, OnceLock};
         static LAST: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
@@ -1085,15 +870,12 @@ pub(crate) fn pm_timer_ticks_clock(vm: &kvm_ioctls::VmFd) -> u32 {
         let mut t = m.lock().unwrap_or_else(|e| e.into_inner());
         if t.elapsed().as_millis() >= 1000 {
             *t = std::time::Instant::now();
-            match &clk {
-                Ok(c) => eprintln!("CLOCK_DIAG clock={} flags={:#x}", c.clock, c.flags),
-                Err(e) => eprintln!("CLOCK_DIAG err={e}"),
-            }
+            eprintln!("CLOCK_DIAG clock={:?}", clk);
         }
     }
     let ticks = match clk {
-        Ok(c) if c.clock > 0 => {
-            ((c.clock as u128 * 3_579_545u128 / 1_000_000_000u128) as u32) & 0x00FF_FFFF
+        Some(c) if c > 0 => {
+            ((c as u128 * 3_579_545u128 / 1_000_000_000u128) as u32) & 0x00FF_FFFF
         }
         _ => pm_timer_ticks(),
     };

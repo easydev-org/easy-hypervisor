@@ -86,42 +86,38 @@ fn read8(mem: &vm_memory::GuestMemoryMmap, addr: u64) -> Option<u64> {
 
 impl MicroVm {
     pub fn run(&mut self) -> Result<(), VmmError> {
+        use std::os::unix::io::AsRawFd;
         self.ctl.shutdown.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ctl.vm_stop.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ctl.bsp_entered_guest.store(false, std::sync::atomic::Ordering::SeqCst);
-        crate::control::register_active(&self.ctl);
+        // Signal handlers for this VM (SIGTERM/SIGINT set its shutdown flag + kick its BSP).
+        self.ctl.install_signal_handlers();
         // Startup restore (`run --restore <snap>`): pause the loop, let it load the snapshot on the
-        // BSP thread (which owns the vCPU fd), then resume. The watcher thread polls the result.
+        // BSP thread, then resume. The watcher thread polls this VM's result slot.
         if let Some(rp) = crate::snapshot::take_startup_restore() {
-            let (host, len) = self.ram_region();
-            if host != 0 {
-                self.ctl.pause_vm();
-                crate::snapshot::request_load(&rp, (host, len));
-                tracing::info!(snapshot = %rp, "startup restore requested; VM paused until loaded");
-                std::thread::spawn(|| {
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-                    loop {
-                        if let Some(r) = crate::snapshot::take_result() {
-                            match r {
-                                Ok(()) => tracing::info!("startup restore complete; resuming"),
-                                Err(e) => tracing::error!(err = %e, "startup restore failed; resuming"),
-                            }
-                            crate::resume_vm();
-                            return;
+            self.ctl.pause_vm();
+            crate::snapshot::request_load(&self.ctl, &rp);
+            tracing::info!(snapshot = %rp, "startup restore requested; VM paused until loaded");
+            let ctl_restore = self.ctl.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                loop {
+                    if let Some(r) = crate::snapshot::take_result(&ctl_restore) {
+                        match r {
+                            Ok(()) => tracing::info!("startup restore complete; resuming"),
+                            Err(e) => tracing::error!(err = %e, "startup restore failed; resuming"),
                         }
-                        if std::time::Instant::now() >= deadline {
-                            tracing::error!("startup restore timed out; resuming");
-                            crate::resume_vm();
-                            return;
-                        }
-                        // snapshot::service() calls wake_paused() when a result is published.
-                        crate::control::active().wait_paused(std::time::Duration::from_millis(20));
+                        ctl_restore.resume_vm();
+                        return;
                     }
-                });
-            }
-        }
-        {
-            use std::os::unix::io::AsRawFd;
+                    if std::time::Instant::now() >= deadline {
+                        tracing::error!("startup restore timed out; resuming");
+                        ctl_restore.resume_vm();
+                        return;
+                    }
+                    ctl_restore.wait_paused(std::time::Duration::from_millis(20));
+                }
+            });
         }
         if crate::envcfg::flag("EHYP_DUMP_IRQCHIP") {
             // DIAGNOSTIC: dump the in-kernel IOAPIC/PIC state periodically so we can see whether the
@@ -131,28 +127,14 @@ impl MicroVm {
             std::thread::spawn(move || {
                 for round in 0..30 {
                     std::thread::sleep(std::time::Duration::from_secs(2));
-                    let mut chip: kvm_bindings::kvm_irqchip = Default::default();
-                    chip.chip_id = kvm_bindings::KVM_IRQCHIP_IOAPIC;
-                    match vm.get_irqchip(&mut chip) {
-                        Ok(()) => {
-                            // SAFETY: chip_id selects the ioapic union member.
-                            let io = unsafe { &chip.chip.ioapic };
-                            let mut out = format!("IRQCHIP round={} ioapic id={} sel={:#x}\n", round, io.id, io.ioregsel);
-                            for i in 0..24usize {
-                                let bits = unsafe { io.redirtbl[i].bits };
-                                out.push_str(&format!("  rte[{:2}]={:#018x}\n", i, bits));
-                            }
-                            out.push_str(&format!("  irr={:#x}\n", io.irr));
-                            eprint!("{}", out);
-                        }
-                        Err(e) => eprintln!("IRQCHIP get_ioapic err={}", e),
-                    }
-                    for (name, id) in [("pic0", kvm_bindings::KVM_IRQCHIP_PIC_MASTER), ("pic1", kvm_bindings::KVM_IRQCHIP_PIC_SLAVE)] {
-                        let mut c2: kvm_bindings::kvm_irqchip = Default::default();
-                        c2.chip_id = id;
-                        if vm.get_irqchip(&mut c2).is_ok() {
-                            let p = unsafe { &c2.chip.pic };
-                            eprintln!("IRQCHIP {} irr={:#x} imr={:#x} isr={:#x} elcr={:#x} base={:#x}", name, p.irr, p.imr, p.isr, p.elcr, p.irq_base);
+                    for (name, kind) in [
+                        ("pic0", crate::hv::IRQCHIP_KIND_PIC_MASTER),
+                        ("pic1", crate::hv::IRQCHIP_KIND_PIC_SLAVE),
+                        ("ioapic", crate::hv::IRQCHIP_KIND_IOAPIC),
+                    ] {
+                        match vm.get_irqchip_state(kind) {
+                            Ok(b) => eprintln!("IRQCHIP round={} {} bytes={} head={:02x?}", round, name, b.len(), &b[..b.len().min(16)]),
+                            Err(e) => eprintln!("IRQCHIP {} err={}", name, e),
                         }
                     }
                 }
@@ -471,14 +453,16 @@ impl MicroVm {
         // split-irqchip) reports the SAME frequency; a mismatch makes every TSC-deadline arm late and
         // the idle vCPU never wakes.
         let tsc_khz = vcpu.get_tsc_khz().ok().filter(|k| *k > 0);
+        // Attach this VM's control context for warm-reset coordination.
+        vcpu.set_control(&self.ctl);
         // = KVM_SET_CPUID2 IS MANDATORY, AND ITS ABSENCE IS WHY THE KERNEL HALTED ==============
         // MEASURED: without it the decompressor ran fine but the booted kernel executed `hlt` at
         // its very first instructions - Linux probes CPUID immediately on entry and a vCPU with no
         // CPUID model faults. We take the host-supported CPUID and hand it to the vCPU before the
         // first KVM_RUN. (The CPU model is the host's; pinning a specific model is a later concern.)
         let mut cpuid = self
-            ._kvm
-            .get_supported_cpuid(256usize)
+            .hv
+            .supported_cpuid()
             .map_err(|e| VmmError::Kvm(format!("get_supported_cpuid: {e}")))?;
         // Detect the HOST cpu vendor from the supported CPUID leaf 0 BEFORE we overwrite it with the
         // forced Skylake model. Several boot MSRs we mirror from qemu (IA32_ARCH_CAPABILITIES 0x10a,
@@ -535,12 +519,7 @@ impl MicroVm {
                 self.acpi_flags.madt_xapic && !self.acpi_flags.madt_both,
                 &self.cpu_features,
             );
-            if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
-                for (slot, ent) in cpuid2.as_mut_slice().iter_mut().zip(v.iter()) {
-                    *slot = *ent;
-                }
-                cpuid = cpuid2;
-            }
+            cpuid = v;
         }
         // = KVM PV TIMING INFO (CPUID 0x40000010): TSC + local-APIC bus frequency ==========
         // MEASURED/参照 CH (arch/src/x86_64/mod.rs): the host's KVM supported-CPUID does NOT include
@@ -551,27 +530,22 @@ impl MicroVm {
         // and the idle vCPU never wakes — the hard freeze at "clk: Disabling unused clocks". This is
         // the split-irqchip-only bug that FC (full irqchip + PIT) and CH (this leaf) never hit.
         if let Some(khz) = tsc_khz {
-            let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().to_vec();
+            let mut v: Vec<crate::hv::CpuidEntry> = cpuid.as_slice().to_vec();
             cpumodel::add_tsc_timing_leaf(&mut v, khz);
-            if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
-                for (slot, ent) in cpuid2.as_mut_slice().iter_mut().zip(v.iter()) {
-                    *slot = *ent;
-                }
-                cpuid = cpuid2;
-            }
+            cpuid = v;
         }
         // DIAGNOSTIC: `EHYP_CPUID_OVERRIDE=<file>` replaces the final CPUID table with entries
         // parsed from a previous EHYP_CPUID_DUMP output. Lets us replay another host's guest-visible
         // CPUID (e.g. an AMD CI runner) on this host to bisect host-dependent guest failures.
         if let Some(path) = crate::envcfg::get("EHYP_CPUID_OVERRIDE") {
             if let Ok(text) = std::fs::read_to_string(&path) {
-                let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = Vec::new();
+                let mut v: Vec<crate::hv::CpuidEntry> = Vec::new();
                 for line in text.lines() {
                     let line = line.trim();
                     if !line.starts_with("CPUID ") {
                         continue;
                     }
-                    let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
+                    let mut e: crate::hv::CpuidEntry = Default::default();
                     let mut ok = true;
                     for tok in line.split_whitespace().skip(1) {
                         let Some((k, val)) = tok.split_once('=') else { continue; };
@@ -595,13 +569,8 @@ impl MicroVm {
                     }
                 }
                 if !v.is_empty() {
-                    if let Ok(mut c) = kvm_bindings::CpuId::new(v.len()) {
-                        for (slot, ent) in c.as_mut_slice().iter_mut().zip(v.iter()) {
-                            *slot = *ent;
-                        }
-                        cpuid = c;
-                        eprintln!("CPUID_OVERRIDE loaded {} entries from {}", v.len(), path);
-                    }
+                    eprintln!("CPUID_OVERRIDE loaded {} entries from {}", v.len(), path);
+                    cpuid = v;
                 }
             }
         }
@@ -609,7 +578,7 @@ impl MicroVm {
         // entry) to stderr/serve.log so guest-visible CPUID can be compared across hosts (e.g.
         // Intel vs AMD CI runners) without attaching a debugger.
         if crate::envcfg::flag("EHYP_CPUID_DUMP") {
-            let mut ents: Vec<&kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().iter().collect();
+            let mut ents: Vec<&crate::hv::CpuidEntry> = cpuid.as_slice().iter().collect();
             ents.sort_by_key(|e| (e.function, e.index));
             for e in ents {
                 eprintln!(
@@ -618,7 +587,7 @@ impl MicroVm {
                 );
             }
         }
-        vcpu.set_cpuid2(&cpuid)
+        vcpu.set_cpuid(cpuid.as_slice())
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
         // qemu sets KVM_SET_TSC_KHZ AFTER KVM_SET_CPUID2 (strace order). We used to do it before
         // SET_CPUID2 in setup_irqchip-adjacent code; KVM reads the TSC rate when priming the
@@ -631,11 +600,9 @@ impl MicroVm {
         // without it the guest can start with a KVM-default FPU state that userspace doing FP
         // (systemd, hashing) trips over. Set it explicitly.
         {
-            let fpu = kvm_bindings::kvm_fpu {
-                fcw: 0x37f,
-                mxcsr: 0x1f80,
-                ..Default::default()
-            };
+            let mut fpu = crate::hv_regs::Fpu::default();
+            fpu.fcw = 0x37f;
+            fpu.mxcsr = 0x1f80;
             let _ = vcpu.set_fpu(&fpu);
         }
         // LINT0 = ExtINT (route the 8259 PIC through the LAPIC), LINT1 = NMI — exactly Firecracker's
@@ -650,16 +617,11 @@ impl MicroVm {
         // the vCPU run. Skipping these leaves KVM's vCPU in whatever reset state and can keep an idle
         // (HLT) vCPU from being woken by the LAPIC timer. Match qemu.
         {
-            let events = kvm_bindings::kvm_vcpu_events::default();
-            let _ = vcpu.set_vcpu_events(&events);
-            let mp = kvm_bindings::kvm_mp_state {
-                mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE,
-            };
-            let _ = vcpu.set_mp_state(mp);
+            let _ = vcpu.reset_vcpu_events();
+            let _ = vcpu.set_mp_state(crate::hv::MP_STATE_RUNNABLE);
             // Reset debug registers (qemu KVM_SET_DEBUGREGS): a stale DR6/DR7 can raise #DB and wedge
             // the vCPU. Default = all zero is the architectural reset.
-            let dr = kvm_bindings::kvm_debugregs::default();
-            let _ = vcpu.set_debug_regs(&dr);
+            let _ = vcpu.reset_debug_regs();
         }
 
         // MEASURED (ioctl dump): qemu issues KVM_SET_XSAVE twice before RUN and we never do. A vCPU
@@ -668,16 +630,10 @@ impl MicroVm {
         // never faults.
         {
             if let Ok(xsave) = vcpu.get_xsave() {
-                // SAFETY: `xsave` was just produced by get_xsave() for this same vcpu; set_xsave only reads it.
-                let _ = unsafe { vcpu.set_xsave(&xsave) };
+                let _ = vcpu.set_xsave(&xsave);
             }
-            if let Ok(mut xcrs) = vcpu.get_xcrs() {
-                // XCR0 bit0 x87 | bit1 SSE | bit2 AVX (the kernel enables more from CPUID later).
-                if let Some(xcr0) = xcrs.xcrs.iter_mut().find(|x| x.xcr == 0) {
-                    xcr0.value = 0x7; // x87 | SSE | AVX
-                }
-                let _ = vcpu.set_xcrs(&xcrs);
-            }
+            // XCR0 bit0 x87 | bit1 SSE | bit2 AVX (the kernel enables more from CPUID later).
+            let _ = vcpu.set_xcr0(0x7);
         }
         // = BOOT MSRs mirroring qemu's direct-boot (acpi=off) MSR set ========================
         // Set each MSR INDIVIDUALLY (not in one batch): KVM_SET_MSRS stops at the first entry it
@@ -686,26 +642,24 @@ impl MicroVm {
         // exact cause of the FreeBSD "inconsistent MTRRdefType" AP bring-up failure on AMD. Intel-only
         // MSRs are gated on `host_is_intel`.
         {
-            let set_msr = |vcpu: &kvm_ioctls::VcpuFd, idx: u32, data: u64| {
-                use kvm_bindings::{kvm_msr_entry, Msrs};
-                if let Ok(mut m) = Msrs::new(1) {
-                    m.as_mut_slice()[0] = kvm_msr_entry { index: idx, reserved: 0, data };
-                    let _ = vcpu.set_msrs(&m);
-                }
+            let set_msr = |vcpu: &mut dyn crate::hv::VcpuState, idx: u32, data: u64| {
+                let mut m = crate::hv_regs::Msrs::new(1);
+                m.as_mut_slice()[0] = crate::hv_regs::MsrEntry { index: idx, reserved: 0, data };
+                let _ = vcpu.set_msrs(&m);
             };
             // MTRRdefType ENABLED + write-back on EVERY host (needed for consistent SMP MTRR).
-            set_msr(&vcpu, 0x2ff, (1 << 11) | 0x6);
-            set_msr(&vcpu, 0x1a0, 1); // MISC_ENABLE fast-string (portable boot hint)
-            set_msr(&vcpu, 0x10, 0);  // IA32_TSC = 0 (CH parity)
-            set_msr(&vcpu, 0x6e0, 0); // TSC_DEADLINE cleared
+            set_msr(vcpu.as_mut(), 0x2ff, (1 << 11) | 0x6);
+            set_msr(vcpu.as_mut(), 0x1a0, 1); // MISC_ENABLE fast-string (portable boot hint)
+            set_msr(vcpu.as_mut(), 0x10, 0);  // IA32_TSC = 0 (CH parity)
+            set_msr(vcpu.as_mut(), 0x6e0, 0); // TSC_DEADLINE cleared
             // Per-entry writes are individually ignored if KVM on this host rejects an MSR, so
             // attempt the qemu boot MSRs on EVERY host vendor: gating them on host_is_intel left
             // AMD hosts without whatever KVM does accept (e.g. ARCH_CAPABILITIES is emulated by
             // KVM on AMD too and qemu writes it for -cpu host/Skylake).
-            set_msr(&vcpu, 0xFE, 0x508);              // MTRRcap (read-only, Intel)
-            set_msr(&vcpu, 0x8b, 0xd00042100000000);  // IA32_BIOS_SIGN_ID (Intel)
-            set_msr(&vcpu, 0x10a, 0xc02a0eb);         // IA32_ARCH_CAPABILITIES (Intel-only)
-            set_msr(&vcpu, 0x345, 0x2000);            // PERF_CTL (Intel)
+            set_msr(vcpu.as_mut(), 0xFE, 0x508);              // MTRRcap (read-only, Intel)
+            set_msr(vcpu.as_mut(), 0x8b, 0xd00042100000000);  // IA32_BIOS_SIGN_ID (Intel)
+            set_msr(vcpu.as_mut(), 0x10a, 0xc02a0eb);         // IA32_ARCH_CAPABILITIES (Intel-only)
+            set_msr(vcpu.as_mut(), 0x345, 0x2000);            // PERF_CTL (Intel)
             tracing::info!(host_is_intel, "boot MSRs applied (per-entry)");
         }
         // qemu additionally round-trips EVERY supported MSR, but that writes back the live host
@@ -713,19 +667,19 @@ impl MicroVm {
         // the explicit boot MSRs above.
         match self.kernel_format {
             #[cfg(feature = "boot-bzimage")]
-            KernelFormat::BzImage => self.setup_long_mode(&mut vcpu, self.memory.as_ref(), self.entry_rip)?,
+            KernelFormat::BzImage => self.setup_long_mode(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip)?,
             #[cfg(not(feature = "boot-bzimage"))]
             KernelFormat::BzImage => {
                 return Err(crate::device_support::missing("boot-bzimage", "a bzImage kernel"));
             }
-            KernelFormat::Pvh => self.setup_pvh_boot(&mut vcpu, self.memory.as_ref(), self.entry_rip, false)?,
+            KernelFormat::Pvh => self.setup_pvh_boot(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip, false)?,
             #[cfg(feature = "boot-multiboot")]
-            KernelFormat::Multiboot => self.setup_pvh_boot(&mut vcpu, self.memory.as_ref(), self.entry_rip, true)?,
+            KernelFormat::Multiboot => self.setup_pvh_boot(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip, true)?,
             #[cfg(not(feature = "boot-multiboot"))]
             KernelFormat::Multiboot => {
                 return Err(crate::device_support::missing("boot-multiboot", "a Multiboot kernel"));
             }
-            KernelFormat::Uefi => self.setup_uefi_reset(&mut vcpu)?,
+            KernelFormat::Uefi => self.setup_uefi_reset(vcpu.as_mut())?,
         }
         // = KVM_SET_LAPIC MUST COME AFTER SET_SREGS/SET_REGS (Cloud Hypervisor ordering) =====
         // CH set_state() does set_sregs BEFORE set_lapic because "SET_LAPIC must come after SET_SREGS,
@@ -735,17 +689,17 @@ impl MicroVm {
         // this; in split-irqchip (no PIT) the guest freezes at "clk: Disabling unused clocks".
         {
             if let Ok(mut lapic) = vcpu.get_lapic() {
-                let get = |l: &kvm_bindings::kvm_lapic_state, o: usize| -> u32 {
+                let get = |l: &crate::hv_regs::LapicState, o: usize| -> u32 {
                     u32::from_le_bytes([
-                        l.regs[o] as u8,
-                        l.regs[o + 1] as u8,
-                        l.regs[o + 2] as u8,
-                        l.regs[o + 3] as u8,
+                        l.regs[o],
+                        l.regs[o + 1],
+                        l.regs[o + 2],
+                        l.regs[o + 3],
                     ])
                 };
-                let set = |l: &mut kvm_bindings::kvm_lapic_state, o: usize, v: u32| {
+                let set = |l: &mut crate::hv_regs::LapicState, o: usize, v: u32| {
                     for (i, b) in v.to_le_bytes().iter().enumerate() {
-                        l.regs[o + i] = *b as i8;
+                        l.regs[o + i] = *b;
                     }
                 };
                 // APIC_LVT0=0x350 (delivery mode bits 8-10: 0b111=ExtINT), APIC_LVT1=0x360 (NMI=0b100).
@@ -760,30 +714,19 @@ impl MicroVm {
             // what qemu (and CH) do. Give it a scratch page in the low reserved area. Gated so we can
             // A/B it. KVM_SET_VAPIC_ADDR = _IO(KVMIO, 0x93) = 0xae93; arg is a u64 guest-physical addr.
             if self.split_irqchip && dbg_env("EASY_HYPERVISOR_VAPIC") {
-                use std::os::unix::io::AsRawFd;
-                const KVM_SET_VAPIC_ADDR: libc::c_ulong = 0xae93;
-                let vapic_addr: u64 = 0xfffbc000; // reuse the identity-map page qemu/CH reserve
-                                                  // SAFETY: vcpu fd is valid; arg is a pointer to a u64 (kvm_vapic_addr) that lives for
-                                                  // the duration of this ioctl, which reads it.
-                let _ = unsafe {
-                    libc::ioctl(
-                        vcpu.as_raw_fd(),
-                        KVM_SET_VAPIC_ADDR as _,
-                        &vapic_addr as *const u64,
-                    )
-                };
+                let _ = vcpu.set_vapic_addr(0xfffb_c000); // reuse the identity-map page qemu/CH reserve
             }
         }
         // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
         // x2apic mode (bit 10). If bit 11 is clear, no APIC timer can fire.
         {
-            use kvm_bindings::{kvm_msr_entry, Msrs};
-            if let Ok(mut m) = Msrs::new(1) {
-                m.as_mut_slice()[0] = kvm_msr_entry {
-                    index: 0x1B,
-                    reserved: 0,
-                    data: 0,
-                };
+            let mut m = crate::hv_regs::Msrs::new(1);
+            m.as_mut_slice()[0] = crate::hv_regs::MsrEntry {
+                index: 0x1B,
+                reserved: 0,
+                data: 0,
+            };
+            {
                 if vcpu.get_msrs(&mut m).is_ok() {
                     let v = m.as_slice()[0].data;
                     tracing::info!(
@@ -809,7 +752,8 @@ impl MicroVm {
                     Ok(e) => e,
                     Err(e) => { tracing::warn!("eventfd: {e}"); return None; }
                 };
-                match self.vm.register_irqfd(&efd, gsi) {
+                use std::os::unix::io::AsRawFd;
+                match self.vm.register_irqfd(efd.as_raw_fd(), gsi) {
                     Ok(()) => {
                         tracing::info!(gsi, "irqfd registered");
                         Some(efd)
@@ -1029,10 +973,11 @@ impl MicroVm {
                     used_seq: std::sync::atomic::AtomicU32::new(0),
                     acked_seq: std::sync::atomic::AtomicU32::new(0),
                     direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
+                    wake: Some(self.ctl.wake_callback()),
                 });
                 if let Ok(notify) = EventFd::new(libc::EFD_NONBLOCK) {
                     let addr = VIRTIO_MMIO_ADDR + 0x50;
-                    if self.vm.register_ioevent(&notify, &kvm_ioctls::IoEventAddress::Mmio(addr), 0u32).is_ok() {
+                    if self.vm.register_ioevent(notify.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), 0u16).is_ok() {
                         // Give the worker a dup of the virtio GSI's irqfd so it can wake a HLT-parked
                         // vCPU directly at completion (the run loop may never iterate while the guest
                         // waits). -1 means no irqfd (fall back to the run loop's inject_irq path).
@@ -1079,6 +1024,7 @@ impl MicroVm {
                     used_seq: std::sync::atomic::AtomicU32::new(0),
                     acked_seq: std::sync::atomic::AtomicU32::new(0),
                     direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
+                    wake: Some(self.ctl.wake_callback()),
                 });
                 if let Ok(notify) = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
                     // No GSI irqfd here: PCI virtio-blk delivers via MSI-X message (the run loop's
@@ -1122,12 +1068,13 @@ impl MicroVm {
                     .map(|(_, x)| x.notify_queues())
                     .unwrap_or_default()
             };
+            use std::os::unix::io::AsRawFd;
             let mut net_efds: Vec<(u32, vmm_sys_util::eventfd::EventFd)> = Vec::new();
             for q in net_queues {
                 if let Ok(efd) = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
                     if self
                         .vm
-                        .register_ioevent(&efd, &kvm_ioctls::IoEventAddress::Mmio(VIRTIO_NET_ADDR + 0x50), q)
+                        .register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(VIRTIO_NET_ADDR + 0x50), q as u16)
                         .is_ok()
                     {
                         // Keep the EventFd alive in Devices (KVM holds its own reference via
@@ -1201,7 +1148,7 @@ impl MicroVm {
                 let efd = unsafe { <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
                 if self
                     .vm
-                    .register_ioevent(&efd, &kvm_ioctls::IoEventAddress::Mmio(addr), q as u16)
+                    .register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), q as u16)
                     .is_ok()
                 {
                     tracing::info!(addr = format!("{addr:#x}"), q, "vhost-user mmio ioeventfd registered");
@@ -1219,8 +1166,7 @@ impl MicroVm {
         // Snapshot v3: publish the host-side context (VM fd for in-kernel irqchip/PIT, the control
         // context with AP vCPU fds, the shared device set and guest RAM) so the paused loop's
         // `snapshot::service` can capture/restore every vCPU and device, not just the BSP registers.
-        crate::set_active_devices(self.devices.clone());
-        crate::snapshot::install_host_ctx(crate::snapshot::HostCtx {
+        crate::snapshot::install_host_ctx(&self.ctl, crate::snapshot::HostCtx {
             vm: self.vm.clone(),
             ctl: self.ctl.clone(),
             devices: Some(self.devices.clone()),
@@ -1407,13 +1353,13 @@ impl MicroVm {
         // without competing with the dispatch closure for ownership.
         let int_devices = self.devices.clone();
         let int_ctx = self.ctx.clone();
-        let mut bsp_hv = crate::hv_kvm::KvmVcpu::from_vcpu_fd(vcpu, self.ctl.clone());
-        bsp_hv.set_mperf_fix(self.mperf_fix);
+        let mut bsp_hv = vcpu;
         // Optional GDB stub (`debug-gdbstub`): EASY_HYPERVISOR_GDB=<addr> binds an RSP listener so
         // gdb/WinDbg can attach and read guest registers/memory. No-op when the feature is absent.
         #[cfg(feature = "debug-gdbstub")]
         if let Some(gaddr) = self.gdb_addr.clone() {
-            if let Some(local) = crate::gdbstub::spawn(&gaddr) {
+            let c = self.ctl.clone();
+            if let Some(local) = crate::gdbstub::spawn(&gaddr, Some(std::sync::Arc::new(move || c.wake_bsp()))) {
                 tracing::info!(addr = %local, "gdbstub listening (attach with gdb `target remote`)");
             } else {
                 tracing::warn!(addr = %gaddr, "gdbstub bind failed");
@@ -1466,7 +1412,7 @@ impl MicroVm {
             || dbg_rip_sample;
         let dbg_memory = self.memory.clone();
         let _ = crate::exec::block_on(crate::vp::run_vp_async_borrowed(
-            &mut bsp_hv,
+            bsp_hv.as_mut(),
             // before_run: cooperative yield, stop, pause + snapshot, top-of-loop IRQ drive, timer publish.
             move |v| {
                 // RIP sampler for the daemon/BSP path (diagnostic). A guest spinning in a pure CPU
@@ -1509,29 +1455,13 @@ impl MicroVm {
                         let stepping = HW_STEPPING.load(Ordering::Relaxed);
                         if !armed {
                             HW_ARMED.store(true, Ordering::Relaxed);
-                            let dbg = kvm_bindings::kvm_guest_debug {
-                                control: kvm_bindings::KVM_GUESTDBG_ENABLE
-                                    | kvm_bindings::KVM_GUESTDBG_USE_HW_BP,
-                                pad: 0,
-                                arch: kvm_bindings::kvm_guest_debug_arch {
-                                    debugreg: [addr, 0, 0, 0, 0, 0, 0, 0x1],
-                                },
-                            };
-                            let _ = v.vcpu_fd().set_guest_debug(&dbg);
+                            let _ = v.set_debug(1, addr, false);
                             eprintln!("HWBP armed at {:#x}", addr);
-                        } else if let Ok(r) = v.vcpu_fd().get_regs() {
+                        } else if let Ok(r) = v.get_regs() {
                             if stepping && r.rip != addr {
                                 // instruction completed: re-arm the breakpoint
                                 HW_STEPPING.store(false, Ordering::Relaxed);
-                                let dbg = kvm_bindings::kvm_guest_debug {
-                                    control: kvm_bindings::KVM_GUESTDBG_ENABLE
-                                        | kvm_bindings::KVM_GUESTDBG_USE_HW_BP,
-                                    pad: 0,
-                                    arch: kvm_bindings::kvm_guest_debug_arch {
-                                        debugreg: [addr, 0, 0, 0, 0, 0, 0, 0x1],
-                                    },
-                                };
-                                let _ = v.vcpu_fd().set_guest_debug(&dbg);
+                                let _ = v.set_debug(1, addr, false);
                             } else if !stepping && r.rip == addr {
                                 let n = HW_COUNT.fetch_add(1, Ordering::Relaxed);
                                 if n < 64 {
@@ -1540,14 +1470,8 @@ impl MicroVm {
                                         n, r.rip, r.rsi, r.rdx, r.rcx, r.rdi, r.r8, r.rsp,
                                         r.rbp, r.rbx, r.r12, r.r13, r.r14, r.r15, r.rax
                                     );
-                                    // EHYP_HWBP_STACK: dump the first words at RSP so the CALLER's
-                                    // return address is visible (needed to find which code builds
-                                    // the (virt, phys, len) list handed to the mapper: the hit
-                                    // registers alone do not say who called). Read through the live
-                                    // CR3, falling back to the raw address when the identity map is
-                                    // in effect.
                                     if dbg_hwbp_stack {
-                                        let cr3 = v.vcpu_fd().get_sregs().map(|x| x.cr3).unwrap_or(0);
+                                        let cr3 = v.get_sregs().map(|x| x.cr3).unwrap_or(0);
                                         let mut stack = String::new();
                                         for i in 0..8u64 {
                                             let va = r.rsp.wrapping_add(i * 8);
@@ -1575,15 +1499,7 @@ impl MicroVm {
                                 }
                                 // switch to single-step for one instruction
                                 HW_STEPPING.store(true, Ordering::Relaxed);
-                                let dbg = kvm_bindings::kvm_guest_debug {
-                                    control: kvm_bindings::KVM_GUESTDBG_ENABLE
-                                        | kvm_bindings::KVM_GUESTDBG_SINGLESTEP,
-                                    pad: 0,
-                                    arch: kvm_bindings::kvm_guest_debug_arch {
-                                        debugreg: [0; 8],
-                                    },
-                                };
-                                let _ = v.vcpu_fd().set_guest_debug(&dbg);
+                                let _ = v.set_debug(2, 0, false);
                             }
                         }
                     }
@@ -1597,46 +1513,18 @@ impl MicroVm {
                         None => (0, 0),
                     };
                     if lo != 0 && hi > lo {
-                        if let Ok(r) = v.vcpu_fd().get_regs() {
+                        if let Ok(r) = v.get_regs() {
                             static ARMED: std::sync::atomic::AtomicBool =
                                 std::sync::atomic::AtomicBool::new(false);
                             let armed_now = ARMED.load(std::sync::atomic::Ordering::Relaxed);
                             if r.rip >= lo && r.rip < hi && !armed_now {
-                                if ARMED.swap(true, std::sync::atomic::Ordering::Relaxed) == false {
-                                    let mut dbg = kvm_bindings::kvm_guest_debug {
-                                        control: kvm_bindings::KVM_GUESTDBG_ENABLE
-                                            | kvm_bindings::KVM_GUESTDBG_SINGLESTEP
-                                            // EHYP_SINGLESTEP_BLOCKIRQ: also mask interrupt
-                                            // injection. DIAGNOSTIC: Sculpt's bender does
-                                            // `call kernel_entry` where the first instruction is
-                                            // `sti; cpuid` while IDT is still the reset one, so a
-                                            // pending interrupt delivered at that `sti` would fault
-                                            // with no IDT -> triple fault. Blocking IRQs here tests
-                                            // exactly that.
-                                            | if dbg_singlestep_blockirq {
-                                                kvm_bindings::KVM_GUESTDBG_BLOCKIRQ
-                                            } else {
-                                                0
-                                            },
-                                        pad: 0,
-                                        arch: kvm_bindings::kvm_guest_debug_arch {
-                                            debugreg: [0; 8],
-                                        },
-                                    };
-                                    dbg.pad = 0;
-                                    match v.vcpu_fd().set_guest_debug(&dbg) {
-                                        Ok(()) => eprintln!(
-                                            "SINGLESTEP armed at rip={:#x}",
-                                            r.rip
-                                        ),
-                                        Err(e) => eprintln!("SINGLESTEP set_guest_debug failed: {e}"),
+                                if !ARMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                    match v.set_debug(2, 0, dbg_singlestep_blockirq) {
+                                        Ok(()) => eprintln!("SINGLESTEP armed at rip={:#x}", r.rip),
+                                        Err(e) => eprintln!("SINGLESTEP set_debug failed: {e}"),
                                     }
                                 }
                             }
-                            // Record on EVERY loop iteration while single-stepping, wherever RIP is:
-                            // the arming range is in bender, but the step that faults is the first
-                            // instruction of Genode kernel (0xffffffc000054e31), so gating the record
-                            // on the range silently drops it.
                             if ARMED.load(std::sync::atomic::Ordering::Relaxed) {
                                 static LEFT: std::sync::atomic::AtomicBool =
                                     std::sync::atomic::AtomicBool::new(false);
@@ -1647,13 +1535,8 @@ impl MicroVm {
                                     if q.len() >= 200000 {
                                         q.pop_front();
                                     }
-                                    let cr3 = v.vcpu_fd().get_sregs().map(|s| s.cr3).unwrap_or(0);
+                                    let cr3 = v.get_sregs().map(|s| s.cr3).unwrap_or(0);
                                     q.push_back((r.rip, r.rsp, r.rflags, r.rcx, r.rax, cr3, r.rbp, r.r8, r.rsi));
-                                    // EHYP_SINGLESTEP stops and dumps the first time RIP leaves the
-                                    // arming range, so the interesting window is not pushed out of
-                                    // the 400-entry ring by a later kernel entry. (Measured need:
-                                    // arming on 0x215700..0x216000 to catch the page-table loop, then
-                                    // the kernel entry at 0xffffffc0... overwrote the ring.)
                                     let left = r.rip < lo || r.rip >= hi;
                                     if left && !LEFT.swap(true, std::sync::atomic::Ordering::Relaxed) {
                                         eprintln!(
@@ -1668,14 +1551,7 @@ impl MicroVm {
                                             );
                                         }
                                         q.clear();
-                                        let off = kvm_bindings::kvm_guest_debug {
-                                            control: 0,
-                                            pad: 0,
-                                            arch: kvm_bindings::kvm_guest_debug_arch {
-                                                debugreg: [0; 8],
-                                            },
-                                        };
-                                        let _ = v.vcpu_fd().set_guest_debug(&off);
+                                        let _ = v.set_debug(0, 0, false);
                                     }
                                 }
                             }
@@ -1683,8 +1559,8 @@ impl MicroVm {
                     }
                 }
                 if dbg_rip_ring {
-                    if let Ok(r) = v.vcpu_fd().get_regs() {
-                        let sg = v.vcpu_fd().get_sregs().ok();
+                    if let Ok(r) = v.get_regs() {
+                        let sg = v.get_sregs().ok();
                         let cr3 = sg.as_ref().map(|s| s.cr3).unwrap_or(0);
                         let (cs_sel, cs_base) = sg.as_ref().map(|s| (s.cs.selector, s.cs.base)).unwrap_or((0, 0));
                         let ring = RIP_RING.get_or_init(|| {
@@ -1747,86 +1623,6 @@ impl MicroVm {
                         }
                     }
                 }
-                if dbg_dump_lapic {
-                    // DIAGNOSTIC: periodically dump the BSP LAPIC registers relevant to legacy-PIC
-                    // delivery (LVT0 ExtINT, SVR, TPR/PPR, IRR/ISR) while the guest runs.
-                    static LAST_LAPIC: std::sync::OnceLock<
-                        std::sync::Mutex<std::time::Instant>,
-                    > = std::sync::OnceLock::new();
-                    let lm = LAST_LAPIC.get_or_init(|| std::sync::Mutex::new(std::time::Instant::now()));
-                    let due = lm
-                        .lock()
-                        .map(|mut g| {
-                            if g.elapsed().as_secs() >= 2 {
-                                *g = std::time::Instant::now();
-                                true
-                            } else {
-                                false
-                            }
-                        })
-                        .unwrap_or(false);
-                    if due {
-                        if let Ok(l) = v.vcpu_fd().get_lapic() {
-                            let rb = |off: usize| -> u32 { (l.regs[off] as u8) as u32 };
-                            let rd = |off: usize| -> u32 {
-                                rb(off) | (rb(off + 1) << 8) | (rb(off + 2) << 16) | (rb(off + 3) << 24)
-                            };
-                            let irr32: Vec<u32> = (0..8).map(|w| rd(0x200 + w * 4)).collect();
-                            let isr32: Vec<u32> = (0..8).map(|w| rd(0x100 + w * 4)).collect();
-                            eprintln!(
-                                "LAPIC id={:#010x} ldr={:#010x} dfr={:#010x} svr={:#010x} tpr={:#010x} ppr={:#010x} apr={:#010x} lvtt={:#010x} lvt0={:#010x} lvt1={:#010x} irr={:08x?} isr={:08x?}",
-                                rd(0x20), rd(0xd0), rd(0xe0), rd(0xf0), rd(0x80), rd(0xa0),
-                                rd(0x90), rd(0x320), rd(0x350), rd(0x360), irr32, isr32
-                            );
-                        }
-                    }
-                }
-                if dbg_rip_sample {
-                    if let Ok(r) = v.vcpu_fd().get_regs() {
-                        let sregs = v.vcpu_fd().get_sregs().ok();
-                        let cr3 = sregs.as_ref().map(|s| s.cr3).unwrap_or(0);
-                        // With paging off, RIP is not a flat address: real mode executes at
-                        // CS.base + EIP, and a 16-bit segment base can put that anywhere in the low
-                        // 1 MiB (BIOS at 0xF0000, vgabios at 0xC0000, loader at 0x0). MEASURED on
-                        // ReactOS, sampling RIP without CS made 56k samples of SeaBIOS ROM code at
-                        // CS.base=0xF0000 look like a flat address and produced a string of wrong
-                        // conclusions about where the guest was. Report CS so a real-mode point can be
-                        // disassembled at CS.base+IP instead.
-                        let (cs_sel, cs_base) = match sregs.as_ref() {
-                            Some(s) => (s.cs.selector, s.cs.base),
-                            None => (0, 0),
-                        };
-                        bsp_ctl.sample_rip.store(r.rip, std::sync::atomic::Ordering::Relaxed);
-                        bsp_ctl.sample_cr3.store(cr3, std::sync::atomic::Ordering::Relaxed);
-                        // Resolve RIP to a physical address inline, trying 4-level x86_64 paging and then
-                        // i386 two-level paging. Reported in the sample so a spin can be disassembled
-                        // straight from the log, without a second reproduction run. With CR3=0 the CPU
-                        // is unpaged, so the RIP is already physical.
-                        let phys = if cr3 == 0 {
-                            Some(r.rip)
-                        } else {
-                            virt_to_phys(&dbg_memory, cr3, r.rip)
-                                .or_else(|| virt_to_phys32(&dbg_memory, cr3, r.rip))
-                        };
-                        // Report the general registers a stall's operands are addressed through.
-                        // MEASURED need: ReactOS stops at `cmpl $0x0,0x20(%ebp)` / `mov 0x2dc(%edx),%eax`,
-                        // where the object under test is reached through EBP or EDX. Without those
-                        // registers in the sample no address can be formed from a log, which forces a
-                        // guest debugger for what 40 bytes of output settle.
-                        match phys {
-                            Some(pa) => eprintln!(
-                                "RIP_SAMPLE rip={:#x} rsp={:#x} rbp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} cr3={:#x} rflags={:#x} cs={:#x} csbase={:#x} phys={:#x}",
-                                r.rip, r.rsp, r.rbp, r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi,
-                                cr3, r.rflags, cs_sel, cs_base, pa
-                            ),
-                            None => eprintln!(
-                                "RIP_SAMPLE rip={:#x} rsp={:#x} rbp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} cr3={:#x} rflags={:#x} cs={:#x} csbase={:#x} phys=-",
-                                r.rip, r.rsp, r.rbp, r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi,
-                                cr3, r.rflags, cs_sel, cs_base
-                            ),
-                        }
-                    }
-                }
                 } // if dbg_any
                 let _ = bsp_yield.take(); // cooperative yield (async loop already yields via yield_now)
                 if bsp_ctl.shutdown.load(std::sync::atomic::Ordering::SeqCst)
@@ -1843,7 +1639,13 @@ impl MicroVm {
                         return crate::vp::Dispatch::Stop;
                     }
                     snapshot::wait_aps_parked(&bsp_ctl);
-                    snapshot::service(v.vcpu_fd());
+                    {
+                        let mut handle = v.state_handle();
+                        match handle.as_mut() {
+                            Some(h) => snapshot::service(h.as_mut(), &bsp_ctl),
+                            None => {}
+                        }
+                    }
                     // A restore may have queued frames (RST for restored TCP connections). Pump them
                     // and raise their IRQ now, while still paused, so the guest sees them right after
                     // resume instead of waiting for its next exit.
@@ -1852,7 +1654,7 @@ impl MicroVm {
                         d.drive_irq_lines(&pause_ctx);
                     }
                     if crate::gdbstub::GDB_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
-                        crate::gdbstub::service(v.vcpu_fd(), &gdb_mem);
+                        if let Some(mut h) = v.state_handle() { crate::gdbstub::service(h.as_mut(), &gdb_mem); }
                     }
                     // Event-driven wait: woken by resume_vm / a new snapshot request / a short
                     // timeout (for shutdown/gdb flags), instead of a fixed 5 ms sleep spin.
@@ -1866,7 +1668,9 @@ impl MicroVm {
                     // Snapshot/restore touches AP vCPU state through its dup'd fd, so wait until every
                     // AP has left KVM_RUN and parked on the pause flag before servicing the request.
                     snapshot::wait_aps_parked(&bsp_ctl);
-                    snapshot::service(v.vcpu_fd());
+                    if let Some(mut h) = v.state_handle() {
+                        snapshot::service(h.as_mut(), &bsp_ctl);
+                    }
                     {
                         let mut d = pause_devices.lock().unwrap_or_else(|e| e.into_inner());
                         d.drive_irq_lines(&pause_ctx);

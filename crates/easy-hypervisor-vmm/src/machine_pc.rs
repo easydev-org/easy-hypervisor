@@ -42,7 +42,6 @@ impl MicroVm {
                 let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
                 Some((port, crate::net_forward::ForwardTarget::Tcp(addr)))
             });
-        crate::control::MPERF_FIX.store(config.mperf_fix, std::sync::atomic::Ordering::SeqCst);
         let fw = config
             .resolved_firmware()
             .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
@@ -76,50 +75,40 @@ impl MicroVm {
         tracing::info!(requested_mib = config.memory_mib, low_mib = low_ram >> 20,
             high_mib = high_ram >> 20, "pc: guest RAM layout (qemu-style low+high split)");
         let (mem, memory_map) = crate::allocate_guest_memory_ranges_with_map(config, &ranges)?;
-        if let Ok(host) = mem.get_host_address(GuestAddress(0)) {
-            crate::set_guest_ram_region(host as u64, mem_size);
-        }
 
-        let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        tracing::info!(
-            max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
-            max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
-            "KVM caps"
+        let hv: std::sync::Arc<dyn hv::Hypervisor> =
+            std::sync::Arc::new(crate::hv_kvm::KvmHv::open_with_mperf(config.mperf_fix)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?);
+        tracing::info!(max_vcpus = hv.max_vcpus(), max_vcpu_id = hv.max_vcpu_id(), "hypervisor caps");
+        let vm: std::sync::Arc<dyn hv::Vm> = std::sync::Arc::from(
+            hv.create_vm(want).map_err(|e| VmmError::Kvm(e.to_string()))?,
         );
-        let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
         let ctl = std::sync::Arc::new(control::VmContext::new());
+        ctl.mperf_fix.store(config.mperf_fix, std::sync::atomic::Ordering::SeqCst);
         setup_irqchip(&vm, config.vcpus.max(1) as u64, config, &ctl)?;
 
-        // slot 0: RAM
-        let region = kvm_bindings::kvm_userspace_memory_region {
+        // slot 0: low RAM
+        vm.set_memory_slot(hv::MemorySlot {
             slot: 0,
             guest_phys_addr: 0,
             memory_size: mem_size,
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
             flags: 0,
-        };
-        // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
-        unsafe {
-            vm.set_user_memory_region(region)
-                .map_err(|e| VmmError::Kvm(e.to_string()))?
-        };
+        })
+        .map_err(|e| VmmError::Kvm(e.to_string()))?;
         if high_ram > 0 {
-            let high_region = kvm_bindings::kvm_userspace_memory_region {
+            crate::apply_memory_policy(
+                mem.get_host_address(GuestAddress(HIGH_RAM_BASE)).unwrap() as usize,
+                high_ram,
+            );
+            vm.set_memory_slot(hv::MemorySlot {
                 slot: 2,
                 guest_phys_addr: HIGH_RAM_BASE,
                 memory_size: high_ram,
                 userspace_addr: mem.get_host_address(GuestAddress(HIGH_RAM_BASE)).unwrap() as u64,
                 flags: 0,
-            };
-            crate::apply_memory_policy(
-                mem.get_host_address(GuestAddress(HIGH_RAM_BASE)).unwrap() as usize,
-                high_ram,
-            );
-            // SAFETY: high_region describes owned guest memory; KVM reads it during the call only.
-            unsafe {
-                vm.set_user_memory_region(high_region)
-                    .map_err(|e| VmmError::Kvm(e.to_string()))?
-            };
+            })
+            .map_err(|e| VmmError::Kvm(e.to_string()))?;
         }
 
         // Optional RAM-backed display framebuffer (macOS WindowServer needs plain RAM stores for
@@ -140,15 +129,14 @@ impl MicroVm {
                     vm_memory::GuestMemoryMmap::from_ranges(&[(GuestAddress(PC_FB_PADDR), fb_size as usize)])
                         .map_err(|e| VmmError::Memory(e.to_string()))?,
                 );
-                let fb_region = kvm_bindings::kvm_userspace_memory_region {
+                let fb_region = hv::MemorySlot {
                     slot: 3,
                     guest_phys_addr: PC_FB_PADDR,
                     memory_size: fb_size,
                     userspace_addr: fbm.get_host_address(GuestAddress(PC_FB_PADDR)).unwrap() as u64,
                     flags: 0,
                 };
-                // SAFETY: `fb_region` describes owned framebuffer memory that outlives the VM.
-                match unsafe { vm.set_user_memory_region(fb_region) } {
+                match vm.set_memory_slot(fb_region) {
                     Ok(()) => {
                         tracing::info!(base = format!("{:#x}", PC_FB_PADDR), size_mib = fb_size >> 20,
                             "pc: RAM-backed display framebuffer slot (no MMIO trap)");
@@ -162,15 +150,14 @@ impl MicroVm {
                     // when it does not overlap guest RAM.
                 } else if let Ok(em) = GuestMemoryMmap::from_ranges(&[(GuestAddress(extra), fb_size as usize)]) {
                     let em = std::sync::Arc::new(em);
-                    let r = kvm_bindings::kvm_userspace_memory_region {
+                    let r = hv::MemorySlot {
                         slot: 9,
                         guest_phys_addr: extra,
                         memory_size: fb_size,
                         userspace_addr: em.get_host_address(GuestAddress(extra)).unwrap() as u64,
                         flags: 0,
                     };
-                    // SAFETY: `r` describes owned framebuffer memory that outlives the VM.
-                    match unsafe { vm.set_user_memory_region(r) } {
+                    match vm.set_memory_slot(r) {
                         Ok(()) => {
                             tracing::info!(base = format!("{:#x}", extra), "pc: secondary display BAR0 RAM slot");
                             pc_fb_alt = Some((em, extra));
@@ -273,7 +260,7 @@ impl MicroVm {
                 }
             }
         }
-        let fw_region = kvm_bindings::kvm_userspace_memory_region {
+        vm.set_memory_slot(hv::MemorySlot {
             slot: 1,
             guest_phys_addr: code_base,
             memory_size: code_image.len() as u64,
@@ -281,12 +268,8 @@ impl MicroVm {
                 .get_host_address(GuestAddress(code_base))
                 .unwrap() as u64,
             flags: 0,
-        };
-        // SAFETY: `fw_region` describes the owned firmware mapping; KVM reads it during the call only.
-        unsafe {
-            vm.set_user_memory_region(fw_region)
-                .map_err(|e| VmmError::Kvm(e.to_string()))?
-        };
+        })
+        .map_err(|e| VmmError::Kvm(e.to_string()))?;
 
         // PCI host bridge: NVMe (primary), AHCI (optional), all over ECAM (MCFG) placed in the PCIe
         // MMIO window just below the firmware (32-bit, non-overlapping with RAM at load).
@@ -305,6 +288,8 @@ impl MicroVm {
             plan = ?layout.plan.entries().iter().map(|e| format!("{}@{}", e.name, e.placement.label())).collect::<Vec<_>>(),
             "pc: PCI device plan"
         );
+        #[allow(unused_mut, unused_assignments)]
+        let mut hid_queue: Option<crate::input::HidQueue> = None;
         let mut br = pci::PciBridge::with_irq_policy(pci::IrqPolicy {
             allow_msi: config.irq.allow_msi,
             allow_intx: config.irq.allow_intx(),
@@ -629,15 +614,14 @@ impl MicroVm {
                                     let (lfb_ptr, lfb_len) = v.lfb_region();
                                     const LFB_GPA: u64 = 0xFD00_0000;
                                     if lfb_ptr != 0 && LFB_GPA >= mem_size {
-                                        let region = kvm_bindings::kvm_userspace_memory_region {
+                                        let region = hv::MemorySlot {
                                             slot: 30,
                                             guest_phys_addr: LFB_GPA,
                                             memory_size: lfb_len,
                                             userspace_addr: lfb_ptr,
                                             flags: 0,
                                         };
-                                        // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga).
-                                        match unsafe { vm.set_user_memory_region(region) } {
+                                        match vm.set_memory_slot(region) {
                                             Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region"),
                                             Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed; falling back to MMIO exits"),
                                         }
@@ -725,7 +709,7 @@ impl MicroVm {
                             Ok(t) => {
                                 tracing::info!(tap = %c.tap, "virtio-net: attached real TAP backend");
                                 n.attach_tap(t);
-                                n.spawn_tap_reader(crate::control::notify_wake);
+                                { let c = ctl.clone(); n.spawn_tap_reader(move || c.notify_wake()); }
                             }
                             Err(e) => {
                                 tracing::warn!(tap = %c.tap, err = %e, "virtio-net: could not open TAP; falling back to in-process net");
@@ -746,6 +730,7 @@ impl MicroVm {
                         let dns = nc.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53)));
                         n.configure_slirp(&fwds, dns);
                     }
+                    { let c = ctl.clone(); n.set_wake(std::sync::Arc::new(move || c.notify_wake())); }
                     let p = layout.plan.require("virtio-net")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                     }
@@ -792,7 +777,7 @@ impl MicroVm {
                 msds.push(crate::usb_msd::UsbMsd::new(f, 512, false));
             }
             let xhci = crate::xhci::Xhci::with_storage(config.input.xhci_ports, msds);
-            let _ = crate::input::XHCI_HID.set(xhci.hid_queue());
+            hid_queue = Some(xhci.hid_queue());
             let p = layout.plan.require("xhci")?;
             br.add(p.bus, p.dev, p.func, Box::new(xhci));
             tracing::info!(usb_cdroms = config.usb_cdroms.len(), "pc: xHCI USB controller (keyboard + tablet)");
@@ -813,11 +798,8 @@ impl MicroVm {
                 #[cfg(feature = "dev-virtio-pmem")]
                 "virtio-pmem" => crate::virtio_extra::build_pmem_pci(config, &vm, gsi)?,
                 #[cfg(feature = "dev-virtio-mem")]
-                "virtio-mem" => {
-                    use std::os::unix::io::AsRawFd;
-                    crate::virtio_extra::build_mem_pci(config, vm.as_raw_fd(), gsi)?
-                }
-                _ => crate::virtio_extra::build_pci_extra_iommu(name, gsi, config, iommu_state.clone())?,
+                "virtio-mem" => crate::virtio_extra::build_mem_pci(config, &vm, gsi)?,
+                _ => crate::virtio_extra::build_pci_extra_iommu(name, gsi, config, iommu_state.clone(), memory_map.clone(), { let c = ctl.clone(); std::sync::Arc::new(move || c.notify_wake()) })?,
             };
             br.add(placement.bus, placement.dev, placement.func, dev);
             tracing::info!(name, slot = %placement.label(), gsi, "pc: extra virtio-pci device");
@@ -1213,7 +1195,7 @@ impl MicroVm {
                 flash_mem
                     .write_slice(&complete.tables, GuestAddress(HURD_ACPI_TABLES))
                     .map_err(|e| VmmError::Memory(e.to_string()))?;
-                let flash_region = kvm_bindings::kvm_userspace_memory_region {
+                vm.set_memory_slot(hv::MemorySlot {
                     slot: 31,
                     guest_phys_addr: HURD_ACPI_TABLES,
                     memory_size: 0x1_0000,
@@ -1221,12 +1203,8 @@ impl MicroVm {
                         .get_host_address(GuestAddress(HURD_ACPI_TABLES))
                         .unwrap() as u64,
                     flags: 0,
-                };
-                // SAFETY: flash_mem is owned here and outlives the VM; KVM reads the descriptor now.
-                unsafe {
-                    vm.set_user_memory_region(flash_region)
-                        .map_err(|e| VmmError::Kvm(e.to_string()))?
-                };
+                })
+                .map_err(|e| VmmError::Kvm(e.to_string()))?;
                 tracing::info!(base = format!("{:#x}", HURD_ACPI_TABLES), "Hurd ACPI tables mapped in reserved flash window");
                 // Leak the Arc so the guest memory outlives the function (KVM only keeps the descriptor).
                 std::mem::forget(flash_mem);
@@ -1269,6 +1247,7 @@ impl MicroVm {
             {
                 let q = serial_rx.clone();
                 let pend = serial_rx_pending.clone();
+                let ctl_wake = ctl.clone();
                 std::thread::spawn(move || {
                     use std::io::Read;
                     let mut buf = [0u8; 256];
@@ -1282,7 +1261,7 @@ impl MicroVm {
                                 }
                                 pend.store(true, std::sync::atomic::Ordering::Release);
                                 drop(g);
-                                notify_wake();
+                                ctl_wake.notify_wake();
                             }
                             Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
                         }
@@ -1302,10 +1281,10 @@ impl MicroVm {
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         let uart = uart8250::Uart8250::new(uart_sink.clone());
         let uart_irq = uart.irq.clone();
-        let vm_arc = std::sync::Arc::new(vm);
+        let vm_arc = vm.clone();
         let mem_arc = mem.clone();
         Ok(MicroVm {
-            _kvm: kvm,
+            hv,
             vm: vm_arc.clone(),
             memory: mem,
             memory_map,
@@ -1327,6 +1306,7 @@ impl MicroVm {
             acpi_flags: config.acpi_flags(),
             gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
             mperf_fix: config.mperf_fix,
+            hid_queue,
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),
@@ -1433,30 +1413,24 @@ impl MicroVm {
         let mut mem_size: u64 = (config.memory_mib as u64) << 20;
         if mem_size > PC_RAM_MAX { mem_size = PC_RAM_MAX; }
         let (mem, memory_map) = crate::allocate_guest_memory_with_map(config, mem_size)?;
-        if let Ok(host) = mem.get_host_address(GuestAddress(0)) {
-            crate::set_guest_ram_region(host as u64, mem_size);
-        }
-        let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        tracing::info!(
-            max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
-            max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
-            "KVM caps"
+        let hv: std::sync::Arc<dyn hv::Hypervisor> =
+            std::sync::Arc::new(crate::hv_kvm::KvmHv::open_with_mperf(config.mperf_fix)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?);
+        tracing::info!(max_vcpus = hv.max_vcpus(), max_vcpu_id = hv.max_vcpu_id(), "hypervisor caps");
+        let vm: std::sync::Arc<dyn hv::Vm> = std::sync::Arc::from(
+            hv.create_vm(mem_size).map_err(|e| VmmError::Kvm(e.to_string()))?,
         );
-        let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
         let ctl = std::sync::Arc::new(control::VmContext::new());
+        ctl.mperf_fix.store(config.mperf_fix, std::sync::atomic::Ordering::SeqCst);
         setup_irqchip(&vm, config.vcpus.max(1) as u64, config, &ctl)?;
-        let region = kvm_bindings::kvm_userspace_memory_region {
+        vm.set_memory_slot(hv::MemorySlot {
             slot: 0,
             guest_phys_addr: 0,
             memory_size: mem_size,
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
             flags: 0,
-        };
-        // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
-        unsafe {
-            vm.set_user_memory_region(region)
-                .map_err(|e| VmmError::Kvm(e.to_string()))?
-        };
+        })
+        .map_err(|e| VmmError::Kvm(e.to_string()))?;
 
         const PC_ECAM_ADDR: u64 = 0xE000_0000;
         // SAME plan as create_pc (kernel_boot=true also exposes the boot disk as virtio-blk beside
@@ -1476,6 +1450,8 @@ impl MicroVm {
         } else {
             crate::pirq::Scheme::Ich9
         });
+        #[allow(unused_mut, unused_assignments)]
+        let mut hid_queue: Option<crate::input::HidQueue> = None;
         let mut pc_display_fb: Option<framebuffer::SharedFb> = None;
         let hb = layout.plan.require("host-bridge")?;
         br.add(hb.bus, hb.dev, hb.func, Box::new(pci::HostBridge::new()));
@@ -1580,15 +1556,14 @@ impl MicroVm {
                             let (lfb_ptr, lfb_len) = vga.lfb_region();
                             const LFB_GPA: u64 = 0xFD00_0000;
                             if lfb_ptr != 0 && LFB_GPA >= mem_size {
-                                let region = kvm_bindings::kvm_userspace_memory_region {
+                                let region = hv::MemorySlot {
                                     slot: 30,
                                     guest_phys_addr: LFB_GPA,
                                     memory_size: lfb_len,
                                     userspace_addr: lfb_ptr,
                                     flags: 0,
                                 };
-                                // SAFETY: the LFB Vec outlives the VM (owned by the boxed Vga).
-                                match unsafe { vm.set_user_memory_region(region) } {
+                                match vm.set_memory_slot(region) {
                                     Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region (uefi path)"),
                                     Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed (uefi path)"),
                                 }
@@ -1662,6 +1637,7 @@ impl MicroVm {
                         let dns = nc.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53)));
                         n.configure_slirp(&fwds, dns);
                     }
+                    { let c = ctl.clone(); n.set_wake(std::sync::Arc::new(move || c.notify_wake())); }
                     let p = layout.plan.require("virtio-net")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                     }
@@ -1704,7 +1680,7 @@ impl MicroVm {
                 msds.push(crate::usb_msd::UsbMsd::new(f, 512, false));
             }
             let xhci = crate::xhci::Xhci::with_storage(config.input.xhci_ports, msds);
-            let _ = crate::input::XHCI_HID.set(xhci.hid_queue());
+            hid_queue = Some(xhci.hid_queue());
             let p = layout.plan.require("xhci")?;
             br.add(p.bus, p.dev, p.func, Box::new(xhci));
             tracing::info!(usb_cdroms = config.usb_cdroms.len(), "pc(kernel): xHCI USB controller (keyboard + tablet)");
@@ -1721,11 +1697,8 @@ impl MicroVm {
                 #[cfg(feature = "dev-virtio-pmem")]
                 "virtio-pmem" => crate::virtio_extra::build_pmem_pci(config, &vm, gsi)?,
                 #[cfg(feature = "dev-virtio-mem")]
-                "virtio-mem" => {
-                    use std::os::unix::io::AsRawFd;
-                    crate::virtio_extra::build_mem_pci(config, vm.as_raw_fd(), gsi)?
-                }
-                _ => crate::virtio_extra::build_pci_extra_iommu(name, gsi, config, iommu_state.clone())?,
+                "virtio-mem" => crate::virtio_extra::build_mem_pci(config, &vm, gsi)?,
+                _ => crate::virtio_extra::build_pci_extra_iommu(name, gsi, config, iommu_state.clone(), memory_map.clone(), { let c = ctl.clone(); std::sync::Arc::new(move || c.notify_wake()) })?,
             };
             br.add(placement.bus, placement.dev, placement.func, dev);
             tracing::info!(name, slot = %placement.label(), gsi, "pc(kernel): extra virtio-pci device");
@@ -1833,10 +1806,10 @@ impl MicroVm {
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         let uart = uart8250::Uart8250::new(uart_sink.clone());
         let uart_irq = uart.irq.clone();
-        let vm_arc = std::sync::Arc::new(vm);
+        let vm_arc = vm.clone();
         let mem_arc = mem.clone();
         Ok(MicroVm {
-            _kvm: kvm,
+            hv,
             vm: vm_arc.clone(),
             memory: mem,
             memory_map,
@@ -1854,6 +1827,7 @@ impl MicroVm {
             acpi_flags: config.acpi_flags(),
             gdb_addr: if config.debug.gdb.is_empty() { None } else { Some(config.debug.gdb.clone()) },
             mperf_fix: config.mperf_fix,
+            hid_queue,
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),

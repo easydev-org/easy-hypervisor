@@ -207,6 +207,8 @@ pub struct TcpForwarder {
     isn: AtomicU16,
     /// Our (gateway) MAC used as the Ethernet src on frames we send to the guest.
     mac: [u8; 6],
+    /// Per-VM wake callback (called by host reader threads when data arrives for the guest).
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// What the device should do with a forwarded frame: enqueue these Ethernet frames on RX.
@@ -217,7 +219,7 @@ pub struct ForwardResult {
 }
 
 fn self_with_target(listen_port: u16, target: ForwardTarget, mac: [u8; 6]) -> TcpForwarder {
-    TcpForwarder { host_port: listen_port, target, forwards: HashMap::new(), conns: HashMap::new(), isn: AtomicU16::new(0x1000), mac }
+    TcpForwarder { host_port: listen_port, target, forwards: HashMap::new(), conns: HashMap::new(), isn: AtomicU16::new(0x1000), mac, wake: None }
 }
 
 impl TcpForwarder {
@@ -308,6 +310,11 @@ impl TcpForwarder {
 
     pub fn new_to(listen_port: u16, target: ForwardTarget, mac: [u8; 6]) -> Self {
         self_with_target(listen_port, target, mac)
+    }
+
+    /// Install the per-VM wake callback (called by connection reader threads on host data).
+    pub fn set_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.wake = Some(wake);
     }
 
     /// Register an additional static TCP forward: guest `10.0.2.2:<guest_port>` (or the destination
@@ -437,6 +444,7 @@ impl TcpForwarder {
         // New connection: dial the host service and emit SYN-ACK.
         if syn && !self.conns.contains_key(&sport) {
             let peer_mss = Self::syn_mss(tcp, data_off);
+            let wake = self.wake.clone();
             match HostStream::connect(&target) {
                 Ok(stream) => {
                     let _ = stream.set_nonblocking();
@@ -463,7 +471,7 @@ impl TcpForwarder {
                                     // the guest RX queue. Without it the bytes sit in `to_guest` until the
                                     // guest itself transmits again (measured: the reverse-agent reply
                                     // stalled ~27 s and the host 15 s read timeout killed the session).
-                                    crate::notify_wake();
+                                    if let Some(w) = &wake { w(); }
                                 }
                                 Err(_) => break,
                             }

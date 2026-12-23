@@ -177,7 +177,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             }
         }
     }
-    easy_hypervisor_vmm::install_signal_handlers();
+    easy_hypervisor_vmm::control::install_signal_handlers(&std::sync::Arc::new(easy_hypervisor_vmm::VmContext::new()));
     if let Some(config) = &config {
         // Every MachineKind has a constructor (q35/i440fx -> create_pc*, microvm/firecracker ->
         // MicroVm::create); nothing to reject here today.
@@ -282,7 +282,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     tracing::info!("ready");
     // Serve until SIGTERM/SIGINT. A running VM is stopped cleanly by the signal handler (SHUTDOWN);
     // `launch`/`stop` replace the slot independently while the daemon keeps serving.
-    while !easy_hypervisor_vmm::is_shutdown() {
+    while !easy_hypervisor_vmm::control::process_shutdown() {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     tracing::info!("stopped");
@@ -557,7 +557,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
 
     // Install SIGTERM/SIGINT handling before creating the VM, so a stop request during setup is
     // honoured (the run loop sees SHUTDOWN and returns cleanly) instead of default-terminating.
-    easy_hypervisor_vmm::install_signal_handlers();
+    easy_hypervisor_vmm::control::install_signal_handlers(&std::sync::Arc::new(easy_hypervisor_vmm::VmContext::new()));
 
     if !easy_hypervisor_vmm::kvm_available() {
         anyhow::bail!("KVM is not available (/dev/kvm missing) - cannot boot a guest here");
@@ -614,12 +614,16 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     }
     if let Some(vnc_addr) = config.display.as_ref().and_then(|d| d.vnc.as_ref()) {
         match vm.display_fb() {
-            Some(fb) => match easy_hypervisor_vmm::vnc::spawn_with_input(vnc_addr, fb, vm.input_queue()) {
+            Some(fb) => {
+                let vctl = vm.control();
+                let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || vctl.notify_wake());
+                match easy_hypervisor_vmm::vnc::spawn_with_input(vnc_addr, fb, vm.input_queue(), Some(wake)) {
                 Ok(addr) => {
                     tracing::info!(vnc = %addr, "built-in VNC server listening (with input)")
                 }
                 Err(e) => tracing::warn!(err = %e, listen = %vnc_addr, "VNC bind failed"),
-            },
+                }
+            }
             None => tracing::warn!("display configured but no framebuffer is available"),
         }
     }
@@ -654,8 +658,8 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     }
     // Child control socket (used by `supervise` for hot restart / state).
     if let Some(cs) = &ctrl_sock {
-        let (host, len) = vm.ram_region();
         let cs2 = cs.clone();
+        let vctl = vm.control();
         let _ = crate::ipc::serve(cs, move |fr| {
             let parsed = serde_json::from_slice::<serde_json::Value>(&fr.payload).ok();
             let cmd = parsed
@@ -665,36 +669,33 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             let reply = match cmd {
                 "state" => format!(
                     "{{\"ok\":true,\"paused\":{}}}",
-                    easy_hypervisor_vmm::is_paused()
+                    vctl.is_paused()
                 ),
-                "pause" => { easy_hypervisor_vmm::pause_vm(); "{\"ok\":true}".to_string() }
-                "resume" => { easy_hypervisor_vmm::resume_vm(); "{\"ok\":true}".to_string() }
+                "pause" => { vctl.pause_vm(); "{\"ok\":true}".to_string() }
+                "resume" => { vctl.resume_vm(); "{\"ok\":true}".to_string() }
                 "snapshot" => {
                     let path = parsed
                         .as_ref()
                         .and_then(|v| v.get("path").and_then(|p| p.as_str()))
                         .unwrap_or("/tmp/easy-hypervisor.snap")
                         .to_string();
-                    if host == 0 { "{\"ok\":false,\"error\":\"no RAM region\"}".to_string() }
-                    else {
-                        easy_hypervisor_vmm::pause_vm();
-                        easy_hypervisor_vmm::snapshot::request_save(&path, (host, len));
-                        let mut waited = 0;
-                        loop {
-                            if let Some(r) = easy_hypervisor_vmm::snapshot::take_result() {
-                                easy_hypervisor_vmm::resume_vm();
-                                break match r {
-                                    Ok(()) => format!("{{\"ok\":true,\"snapshot\":{}}}", crate::agent_service::json_str_pub(&path)),
-                                    Err(e) => format!("{{\"ok\":false,\"error\":{}}}", crate::agent_service::json_str_pub(&e.to_string())),
-                                };
-                            }
-                            if waited >= 10000 {
-                                easy_hypervisor_vmm::resume_vm();
-                                break "{\"ok\":false,\"error\":\"snapshot timed out\"}".to_string();
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                            waited += 10;
+                    vctl.pause_vm();
+                    easy_hypervisor_vmm::snapshot::request_save(&vctl, &path);
+                    let mut waited = 0;
+                    loop {
+                        if let Some(r) = easy_hypervisor_vmm::snapshot::take_result(&vctl) {
+                            vctl.resume_vm();
+                            break match r {
+                                Ok(()) => format!("{{\"ok\":true,\"snapshot\":{}}}", crate::agent_service::json_str_pub(&path)),
+                                Err(e) => format!("{{\"ok\":false,\"error\":{}}}", crate::agent_service::json_str_pub(&e.to_string())),
+                            };
                         }
+                        if waited >= 10000 {
+                            vctl.resume_vm();
+                            break "{\"ok\":false,\"error\":\"snapshot timed out\"}".to_string();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        waited += 10;
                     }
                 }
                 other => format!("{{\"ok\":false,\"error\":\"unknown command {}\"}}", other),

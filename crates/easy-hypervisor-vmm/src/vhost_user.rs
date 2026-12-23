@@ -270,6 +270,8 @@ pub struct MemRegion {
     pub guest_phys_addr: u64,
     pub memory_size: u64,
     pub userspace_addr: u64,
+    /// Offset of this region within the backing fd (0 for a single-region / independent fd).
+    pub fd_offset: u64,
     /// Optional backing memfd to pass with SET_MEM_TABLE.
     pub fd: Option<RawFd>,
 }
@@ -647,7 +649,7 @@ impl VhostUserClient {
             p.extend_from_slice(&r.guest_phys_addr.to_le_bytes());
             p.extend_from_slice(&r.memory_size.to_le_bytes());
             p.extend_from_slice(&r.userspace_addr.to_le_bytes());
-            p.extend_from_slice(&0u64.to_le_bytes());
+            p.extend_from_slice(&r.fd_offset.to_le_bytes());
             if let Some(fd) = r.fd {
                 fds.push(fd);
             }
@@ -1338,6 +1340,7 @@ mod tests {
             guest_phys_addr: 0,
             memory_size: 0x1000_0000,
             userspace_addr: 0x7f00_0000_0000,
+            fd_offset: 0,
             fd: Some(dupfd),
         }])
         .unwrap();

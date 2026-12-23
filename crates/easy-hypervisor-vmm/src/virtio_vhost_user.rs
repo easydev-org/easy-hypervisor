@@ -143,7 +143,7 @@ impl VhostUserFront {
     /// The memory map to use: this front-end's per-VM map, or the construction-time current map
     /// (tests / legacy callers).
     fn memory_map(&self) -> Option<Arc<crate::guest_mem::VmMemoryMap>> {
-        self.memory.clone().or_else(crate::guest_mem::current)
+        self.memory.clone()
     }
 
     /// Signal the back-end's kick eventfd for queue `q` (fallback path when the KVM ioeventfd is
@@ -2369,14 +2369,9 @@ mod tests {
 
     /// Register a dummy guest-RAM region + memfd for the front-end's SET_MEM_TABLE / HVA translation
     /// (process-global, so done once for the whole test binary).
-    fn ensure_ram() {
-        use std::sync::Once;
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            let map = crate::guest_mem::memfd_map_for_test(0x7f00_0000_0000, 0x1000_0000);
-            crate::set_guest_ram_region(0x7f00_0000_0000, 0x1000_0000);
-            let _ = crate::guest_mem::set_current(map);
-        });
+    fn ensure_ram() {}
+    fn test_map() -> Option<Arc<crate::guest_mem::VmMemoryMap>> {
+        Some(crate::guest_mem::memfd_map_for_test(0x7f00_0000_0000, 0x1000_0000))
     }
 
     /// In-process vhost-user back-end stub: answers the handshake, records SET_MEM_TABLE and
@@ -2446,7 +2441,7 @@ mod tests {
         let h = spawn_backend(&sock_s);
         ensure_ram();
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d = VhostUserNet::with_memory(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         // program rx queue 0
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
@@ -2489,7 +2484,7 @@ mod tests {
 
     #[test]
     fn front_end_exposes_kick_and_call_fds_for_ioeventfd_and_reactor() {
-        let d = VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let d = VhostUserNet::with_memory("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         let kicks = d.front.kick_fds();
         assert_eq!(kicks.len(), 3, "one kick eventfd per queue (rx, tx, ctrl)");
         assert_eq!(kicks.iter().map(|(q, _)| *q).collect::<Vec<_>>(), vec![0, 1, 2]);
@@ -2499,7 +2494,7 @@ mod tests {
         assert_eq!(calls.iter().map(|(q, _, _, _)| *q).collect::<Vec<_>>(), vec![0, 1, 2]);
         // Through the modern-PCI transport the specs land at BAR0 NOTIFY_OFF + queue, datamatch=q.
         let p = VirtioPci::new(
-            VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
+            VhostUserNet::with_memory("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map()),
             21,
         );
         let specs = p.ioevent_specs();
@@ -2519,7 +2514,7 @@ mod tests {
         let sock_s = sock.to_string_lossy().into_owned();
         let h = spawn_backend(&sock_s);
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d = VhostUserNet::with_memory(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
         d.queues[0].avail = 0x2000;
@@ -2535,7 +2530,7 @@ mod tests {
         assert_eq!(n, 8, "notify wrote the kick eventfd");
         assert_eq!(u64::from_ne_bytes(buf), 1);
         // Queue-ready programs the backend before any notify arrives (ioeventfd path).
-        let mut d2 = VhostUserNet::new("/nonexistent2.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d2 = VhostUserNet::with_memory("/nonexistent2.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         let _ = &mut d2;
         drop(d);
         let _ = h.join();
@@ -2595,7 +2590,7 @@ mod tests {
             (set_features, addr_payload)
         });
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d = VhostUserNet::with_memory(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
         d.queues[0].avail = 0x2000;
@@ -2623,7 +2618,7 @@ mod tests {
         use crate::pci::{PciDevice, PciDeviceInfo};
         ensure_ram();
         let mut p = VirtioPci::new(
-            VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
+            VhostUserNet::with_memory("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map()),
             21,
         );
         // Program some state through the common config (driver features + queue select + status).
@@ -2633,7 +2628,7 @@ mod tests {
         p.mmio_write(0, 0x00, &1u32.to_le_bytes(), &m); // device_feature_select
         let snap = p.snapshot_state().expect("vhost-user device is snapshottable");
         let mut p2 = VirtioPci::new(
-            VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
+            VhostUserNet::with_memory("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map()),
             21,
         );
         assert!(p2.restore_state(&snap));
@@ -2699,7 +2694,7 @@ mod tests {
         let sock_s = sock.to_string_lossy().into_owned();
         let h = spawn_restarting_backend(&sock_s);
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d = VhostUserNet::with_memory(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
         d.queues[0].avail = 0x2000;
@@ -2803,7 +2798,7 @@ mod tests {
             }
         });
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d = VhostUserNet::with_memory(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
         d.queues[0].avail = 0x2000;
@@ -2879,7 +2874,7 @@ mod tests {
             (enables, got_base)
         });
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d = VhostUserNet::with_memory(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
         d.queues[0].avail = 0x2000;
@@ -2897,7 +2892,7 @@ mod tests {
 
     #[test]
     fn status_json_reports_disconnected_without_backend() {
-        let d = VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let d = VhostUserNet::with_memory("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         let s = d.vhost_user_status().unwrap();
         assert!(s.contains("\"kind\":\"virtio-net\""), "{s}");
         assert!(s.contains("\"state\":\"disconnected\""), "{s}");
@@ -2952,7 +2947,7 @@ mod tests {
             call_fds
         });
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d = VhostUserNet::with_memory(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
         d.queues[0].avail = 0x2000;
@@ -2971,7 +2966,7 @@ mod tests {
         {
             use crate::pci::PciDevice;
             let mut p = VirtioPci::new(
-                VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
+                VhostUserNet::with_memory("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map()),
                 21,
             );
             // Not enabled yet: no targets.
@@ -3061,7 +3056,7 @@ mod tests {
         cfg[32] = 1;                                              // wce
         let h = spawn_config_backend(&sock_s, 1, cfg.clone());
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserBlk::new(&sock_s);
+        let mut d = VhostUserBlk::with_memory(&sock_s, test_map());
         assert_eq!(d.device_id(), 2);
         assert_eq!(d.queues().len(), 1);
         // Features: word 1 = VERSION_1, word 0 has SEG_MAX/BLK_SIZE/CONFIG_WCE.
@@ -3084,7 +3079,7 @@ mod tests {
         assert!(!d.notify(0, &m));
         // Snapshot roundtrip preserves capacity + ring.
         let snap = d.snapshot_state().unwrap();
-        let mut d2 = VhostUserBlk::new("/nonexistent.sock");
+        let mut d2 = VhostUserBlk::with_memory("/nonexistent.sock", test_map());
         assert!(d2.restore_state(&snap));
         let mut out2 = Vec::new();
         d2.config_bytes(&mut out2);
@@ -3135,7 +3130,7 @@ mod tests {
             seen
         });
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserFs::new(&sock_s, "hostfs", 1);
+        let mut d = VhostUserFs::with_memory(&sock_s, "hostfs", 1, test_map());
         d.queues[1].set_num(8);
         d.queues[1].desc = 0x1000;
         d.queues[1].avail = 0x2000;
@@ -3168,7 +3163,7 @@ mod tests {
     #[test]
     fn fs_front_end_config_and_queues() {
         ensure_ram();
-        let d = VhostUserFs::new("/nonexistent.sock", "hostfs", 2);
+        let d = VhostUserFs::with_memory("/nonexistent.sock", "hostfs", 2, test_map());
         assert_eq!(d.device_id(), 26);
         assert_eq!(d.queues().len(), 3, "hiprio + 2 request queues");
         let mut cfg = Vec::new();
@@ -3178,7 +3173,7 @@ mod tests {
         assert_eq!(u32::from_le_bytes(cfg[36..40].try_into().unwrap()), 2, "num_request_queues");
         // Snapshot roundtrip keeps tag and queue count.
         let snap = d.snapshot_state().unwrap();
-        let mut d2 = VhostUserFs::new("/nonexistent.sock", "other", 2);
+        let mut d2 = VhostUserFs::with_memory("/nonexistent.sock", "other", 2, test_map());
         assert!(d2.restore_state(&snap));
         let mut cfg2 = Vec::new();
         d2.config_bytes(&mut cfg2);
@@ -3191,7 +3186,7 @@ mod tests {
         bcfg[0..6].copy_from_slice(b"virtfs");
         bcfg[36..40].copy_from_slice(&3u32.to_le_bytes());
         let h = spawn_config_backend(&sock_s, 4, bcfg);
-        let mut d3 = VhostUserFs::new(&sock_s, "hostfs", 3);
+        let mut d3 = VhostUserFs::with_memory(&sock_s, "hostfs", 3, test_map());
         d3.on_device_status(0x0f);
         let mut cfg3 = Vec::new();
         d3.config_bytes(&mut cfg3);
@@ -3255,7 +3250,7 @@ mod tests {
         use crate::virtio_iommu::{IommuState, REQ_ATTACH, REQ_MAP, REQ_UNMAP};
         let state = Arc::new(std::sync::Mutex::new(IommuState::new(vec![0x18])));
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d = VhostUserNet::with_memory(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         d.set_iommu_backend(0x18, state.clone());
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
@@ -3311,7 +3306,7 @@ mod tests {
         let mut cfg = Vec::new();
         d.config_bytes(&mut cfg);
         assert_eq!(u16::from_le_bytes([cfg[8], cfg[9]]), 2, "max_virtqueue_pairs");
-        let d1 = VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let d1 = VhostUserNet::with_memory("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         assert_eq!(d1.queues.len(), 3);
         assert_eq!(d1.features_word(0) & (1 << 22), 0, "no MQ for 1 pair");
         // blk: 4 queues -> 4 rings, MQ feature, num_queues=4
@@ -3338,7 +3333,7 @@ mod tests {
         let sock_s = sock.to_string_lossy().into_owned();
         let bcfg: Vec<u8> = vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
         let h = spawn_config_backend(&sock_s, 4, bcfg.clone());
-        let mut d = VhostUserGeneric::new(&sock_s, 25, 3, 8, vec![0; 8], 1 << 5, None);
+        let mut d = VhostUserGeneric::new(&sock_s, 25, 3, 8, vec![0; 8], 1 << 5, test_map());
         assert_eq!(d.device_id(), 25, "virtio-snd id");
         assert_eq!(d.queues().len(), 3);
         assert_eq!(d.features_word(1), 1);
@@ -3349,7 +3344,7 @@ mod tests {
         assert_eq!(out, bcfg, "config fetched from backend GET_CONFIG");
         // snapshot roundtrip
         let snap = d.snapshot_state().unwrap();
-        let mut d2 = VhostUserGeneric::new("/nonexistent.sock", 25, 3, 8, vec![0; 8], 1 << 5, None);
+        let mut d2 = VhostUserGeneric::new("/nonexistent.sock", 25, 3, 8, vec![0; 8], 1 << 5, test_map());
         assert!(d2.restore_state(&snap));
         let mut out2 = Vec::new();
         d2.config_bytes(&mut out2);
@@ -3406,7 +3401,7 @@ mod tests {
             (mem_userspace, addr)
         });
         let m: GuestMemoryMmap = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d = VhostUserNet::with_memory(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
         d.queues[0].avail = 0x2000;
@@ -3504,7 +3499,7 @@ mod tests {
             loaded
         });
         let m: GuestMemoryMmap = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
-        let mut d = VhostUserNet::new(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d = VhostUserNet::with_memory(&sock_s, [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
         d.queues[0].avail = 0x2000;
@@ -3520,7 +3515,7 @@ mod tests {
         let loaded = h.join().unwrap();
         assert_eq!(loaded, state_bytes, "backend received restored state");
         // Snapshot roundtrip preserves the captured bytes for a fresh front-end.
-        let mut d2 = VhostUserNet::new("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        let mut d2 = VhostUserNet::with_memory("/nonexistent.sock", [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], test_map());
         assert!(d2.restore_state(&snap));
         assert_eq!(d2.front.saved_device_state.as_deref(), Some(&state_bytes[..]));
         let _ = std::fs::remove_file(&sock);
@@ -3530,7 +3525,7 @@ mod tests {
     #[test]
     fn scsi_front_end_config_and_snapshot() {
         ensure_ram();
-        let d = VhostUserScsi::new("/nonexistent.sock", 3);
+        let d = VhostUserScsi::with_memory("/nonexistent.sock", 3, test_map());
         assert_eq!(d.device_id(), 8);
         assert_eq!(d.queues().len(), 4, "control + 3 request queues");
         assert_eq!(d.features_word(1), 1 | (1 << 1), "VERSION_1 + MQ");
@@ -3539,7 +3534,7 @@ mod tests {
         assert_eq!(cfg.len(), 36, "virtio_scsi_config size");
         assert_eq!(u32::from_le_bytes(cfg[0..4].try_into().unwrap()), 3, "num_queues");
         let snap = d.snapshot_state().unwrap();
-        let mut d2 = VhostUserScsi::new("/nonexistent.sock", 3);
+        let mut d2 = VhostUserScsi::with_memory("/nonexistent.sock", 3, test_map());
         assert!(d2.restore_state(&snap));
         assert_eq!(d2.queues.len(), 4);
         assert_eq!(d2.num_queues, 3);
@@ -3651,7 +3646,7 @@ mod tests {
             }
             mapped
         });
-        let mut d = VhostUserFs::with_dax(&sock_s, "hostfs", 2, None, 4 << 20);
+        let mut d = VhostUserFs::with_dax(&sock_s, "hostfs", 2, test_map(), 4 << 20);
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
         d.queues[0].avail = 0x2000;
@@ -3723,7 +3718,7 @@ mod tests {
                 }
             }
         });
-        let mut d = VhostUserFs::with_dax(&sock_s, "hostfs", 2, None, 4 << 20);
+        let mut d = VhostUserFs::with_dax(&sock_s, "hostfs", 2, test_map(), 4 << 20);
         d.queues[0].set_num(8);
         d.queues[0].desc = 0x1000;
         d.queues[0].avail = 0x2000;
@@ -3784,7 +3779,7 @@ mod tests {
     #[test]
     fn gpu_front_end_config_and_snapshot() {
         ensure_ram();
-        let d = VhostUserGpu::new("/nonexistent.sock", 2);
+        let d = VhostUserGpu::with_memory("/nonexistent.sock", 2, test_map());
         assert_eq!(d.device_id(), 16);
         assert_eq!(d.queues().len(), 2, "controlq + cursorq");
         assert_ne!(d.features_word(0) & (1 << 1), 0, "VIRTIO_GPU_F_EDID offered");
@@ -3793,7 +3788,7 @@ mod tests {
         assert_eq!(cfg.len(), 20);
         assert_eq!(u32::from_le_bytes(cfg[8..12].try_into().unwrap()), 2, "num_scanouts");
         let snap = d.snapshot_state().unwrap();
-        let mut d2 = VhostUserGpu::new("/nonexistent.sock", 2);
+        let mut d2 = VhostUserGpu::with_memory("/nonexistent.sock", 2, test_map());
         assert!(d2.restore_state(&snap));
         let mut cfg2 = Vec::new();
         d2.config_bytes(&mut cfg2);
@@ -3802,12 +3797,12 @@ mod tests {
 
     #[test]
     fn vsock_front_end_identity() {
-        let d = VhostUserVsock::new("/nonexistent.sock", 3);
+        let d = VhostUserVsock::with_memory("/nonexistent.sock", 3, test_map());
         assert_eq!(d.device_id(), 19);
         assert_eq!(d.features_word(0), 0);
         assert_eq!(d.features_word(1), 1);
         assert_eq!(d.queues().len(), 3);
-        let p = VirtioPci::new(VhostUserVsock::new("/x.sock", 3), 21);
+        let p = VirtioPci::new(VhostUserVsock::with_memory("/x.sock", 3, test_map()), 21);
         assert_eq!(p.device_id(), 0x1053);
         let _ = std::io::stdin().read(&mut [0u8; 0]);
     }

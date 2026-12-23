@@ -88,6 +88,9 @@ struct UdpConn {
 /// The slirp datagram NAT: UDP + ICMP.
 pub struct Slirp {
     mac: [u8; 6],
+    /// Per-VM wake callback cell (writes this VM's wake eventfd / signals its reactor), installed by
+    /// the device that owns this slirp. Host reader threads read it on each arrival.
+    wake_slot: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     udp: HashMap<u16, UdpConn>,
     /// Static `udp:<guest_port>:<host>` forwards.
     udp_forwards: HashMap<u16, SocketAddr>,
@@ -116,6 +119,7 @@ fn wait_readable(fd: std::os::unix::io::RawFd, timeout_ms: i32) -> bool {
 impl Slirp {
     pub fn new(mac: [u8; 6]) -> Self {
         let dns_server = default_dns_server();
+        let wake_slot: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
         // SAFETY: socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP) returns a new fd or -1; on success we
         // take ownership and wrap it in a UdpSocket (the unprivileged ping socket).
         let icmp = unsafe {
@@ -133,6 +137,9 @@ impl Slirp {
         let icmp_inbox: Arc<Mutex<Vec<(Vec<u8>, Option<SocketAddr>)>>> = Arc::new(Mutex::new(Vec::new()));
         if let Some(rs) = icmp.as_ref().and_then(|s| s.try_clone().ok()) {
             let ib = icmp_inbox.clone();
+            // The wake callback is installed after construction; the reader thread reads it from the
+            // shared slot on each packet.
+            let wake_slot2 = wake_slot.clone();
             std::thread::Builder::new()
                 .name("slirp-icmp-rx".into())
                 .spawn(move || {
@@ -145,7 +152,7 @@ impl Slirp {
                                 ib.lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .push((buf[..n].to_vec(), Some(from)));
-                                crate::notify_wake();
+                                if let Some(w) = wake_slot2.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { w(); }
                             }
                             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                             Err(_) => break,
@@ -163,6 +170,7 @@ impl Slirp {
             icmp_enabled,
             icmp_pending: HashMap::new(),
             icmp_inbox,
+            wake_slot,
         }
     }
 
@@ -204,6 +212,11 @@ impl Slirp {
     }
 
     /// Handle one guest Ethernet frame. Returns frames to inject + whether it consumed the frame.
+    /// Install the per-VM wake callback (called by reader threads when host packets arrive).
+    pub fn set_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        *self.wake_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+    }
+
     pub fn on_guest_frame(&mut self, frame: &[u8]) -> ForwardResult {
         let mut out = ForwardResult { frames: Vec::new(), handled: false };
         if frame.len() < 14 {
@@ -277,6 +290,7 @@ impl Slirp {
                     let inbox: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
                     if let Ok(rs) = sock.try_clone() {
                         let ib = inbox.clone();
+                        let wake_slot2 = self.wake_slot.clone();
                         std::thread::Builder::new()
                             .name("slirp-udp-rx".into())
                             .spawn(move || {
@@ -289,7 +303,7 @@ impl Slirp {
                                             ib.lock()
                                                 .unwrap_or_else(|e| e.into_inner())
                                                 .push(buf[..n].to_vec());
-                                            crate::notify_wake();
+                                            if let Some(w) = wake_slot2.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { w(); }
                                         }
                                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                                         Err(_) => break,

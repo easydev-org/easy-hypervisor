@@ -49,8 +49,14 @@ pub(crate) struct VmControl {
     pub running: Arc<AtomicBool>,
     pub started: std::time::SystemTime,
     pub vnc: Option<String>,
-    /// Guest RAM (host_base, len) so the daemon can snapshot it. None if unavailable.
+    /// This VM's control context (stop/pause/snapshot/hotplug/balloon signalling).
+    pub ctl: Arc<easy_hypervisor_vmm::control::VmContext>,
+    /// Guest RAM mapping (host_base, len) for text-mode reads. None if unavailable.
     pub ram: Option<(usize, u64)>,
+    /// This VM's HID queue when it has an xHCI controller.
+    pub hid: Option<easy_hypervisor_vmm::input::HidQueue>,
+    /// This VM's shared device set (for diagnostics JSON).
+    pub devices: Arc<Mutex<easy_hypervisor_vmm::Devices>>,
     /// The reverse agent listener (guest dials out to us). None when `serve` was not given an
     /// `--agent-listen` address (or the build has no `agent-protocol` feature).
     #[cfg(feature = "agent-protocol")]
@@ -220,6 +226,9 @@ pub(crate) fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>>
     let input = vm.input_queue();
     let fb = vm.display_fb();
     let (ram_host, ram_len) = vm.ram_region();
+    let vm_ctl = vm.control();
+    let hid = vm.hid_queue();
+    let devices = vm.devices_handle();
     let vnc = config.display.as_ref().and_then(|d| d.vnc.clone());
     let running = Arc::new(AtomicBool::new(true));
     let ctl = Arc::new(VmControl {
@@ -229,17 +238,21 @@ pub(crate) fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>>
         running: running.clone(),
         started: std::time::SystemTime::now(),
         vnc: vnc.clone(),
+        ctl: vm_ctl.clone(),
         ram: if ram_host != 0 {
             Some((ram_host, ram_len))
         } else {
             None
         },
+        hid: hid.clone(),
+        devices,
         #[cfg(feature = "agent-protocol")]
         agent: agent_listener(),
     });
     if let Some(vnc_addr) = config.display.as_ref().and_then(|d| d.vnc.as_ref()) {
         if let Some(fb) = &fb {
-            let _ = easy_hypervisor_vmm::vnc::spawn_with_input(vnc_addr, fb.clone(), input.clone());
+            let w: Arc<dyn Fn() + Send + Sync> = { let c = vm_ctl.clone(); Arc::new(move || c.notify_wake()) };
+            let _ = easy_hypervisor_vmm::vnc::spawn_with_input(vnc_addr, fb.clone(), input.clone(), Some(w));
         }
     }
     if let Some(sh) = &config.share {
@@ -498,8 +511,8 @@ fn launch_vm(req: &serde_json::Value) -> String {
     };
     // Replace the current VM: stop the old one, wait for its run thread to leave KVM_RUN and drop, then
     // build the new one. `request_vm_stop` stops only that guest, not the daemon.
-    if current().is_some() {
-        easy_hypervisor_vmm::request_vm_stop();
+    if let Some(cur) = current() {
+        cur.ctl.request_vm_stop();
         for _ in 0..50 {
             if current().is_none_or(|c| !c.running.load(Ordering::SeqCst)) {
                 break;
@@ -508,7 +521,6 @@ fn launch_vm(req: &serde_json::Value) -> String {
         }
         clear_current();
     }
-    easy_hypervisor_vmm::install_signal_handlers();
     match spawn_vm(&config) {
         Ok(ctl) => {
             set_current(ctl);
@@ -588,20 +600,20 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
         "inspect" => {
             // Device + vCPU inventory: device list from the active Devices set, vhost-user backend
             // status, and the last sampled RIP/CR3 (populated under EHYP_RIP_SAMPLE) plus pause state.
-            let paused = easy_hypervisor_vmm::control::active().is_paused();
-            let (rip, cr3) = easy_hypervisor_vmm::control::active().sampled_pc();
+            let paused = ctl.ctl.is_paused();
+            let (rip, cr3) = ctl.ctl.sampled_pc();
             format!(
                 "{{\"ok\":true,\"running\":{},\"paused\":{},\"vcpu\":{{\"rip\":\"{:#x}\",\"cr3\":\"{:#x}\"}},\"devices\":{},\"vhost_user\":{}}}",
                 ctl.running.load(Ordering::SeqCst),
                 paused,
                 rip,
                 cr3,
-                easy_hypervisor_vmm::devices_json(),
-                easy_hypervisor_vmm::vhost_user_status_json(),
+                ctl.devices.lock().unwrap_or_else(|e| e.into_inner()).devices_json(),
+                ctl.devices.lock().unwrap_or_else(|e| e.into_inner()).vhost_user_status_json(),
             )
         }
         "stop" | "shutdown" | "destroy" => {
-            easy_hypervisor_vmm::request_vm_stop();
+            ctl.ctl.request_vm_stop();
             ctl.running.store(false, Ordering::SeqCst);
             // Return the daemon to the "not_started" state so the next `state` reflects no VM and a
             // subsequent `launch` starts fresh (easyvm's stop teardown frees the slot).
@@ -622,10 +634,11 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             // xHCI USB HID keyboard (Windows/macOS): map single chars, named keys and
             // "+"-joined combos (e.g. "ctrl+alt+del") to HID boot-keyboard reports.
             // No-op when the machine has no xHCI device.
-            if easy_hypervisor_vmm::input::XHCI_HID.get().is_some() {
+            if let Some(q) = &ctl.hid {
                 if let Some(events) = hid_key_events(k) {
+                    let c = ctl.ctl.clone();
                     for ev in events {
-                        easy_hypervisor_vmm::input::inject_hid_event(ev);
+                        easy_hypervisor_vmm::input::inject_hid_event_into(q, &|| c.notify_wake(), ev);
                     }
                     return ok("");
                 }
@@ -642,11 +655,11 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                     // A guest sitting in HLT (a boot menu, a text prompt, a desktop login) is parked in
                     // KVM_RUN and only wakes on an eventfd/SIGUSR1 kick. The VNC input thread does this;
                     // the HTTP `key` path must too, or the keystroke sits in the queue forever.
-                    easy_hypervisor_vmm::notify_wake();
+                    ctl.ctl.notify_wake();
                     // Arm the i8042 trace so the next controller polls are recorded. Without this the
                     // trace budget is consumed by boot-time polls and the post-injection window is
                     // never observed (MEASURED: 300 entries all spent during startup).
-                    easy_hypervisor_vmm::control::active()
+                    ctl.ctl
                         .ps2_inject_armed
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                     ok("")
@@ -688,7 +701,7 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             if path.is_empty() {
                 return err("hotplug needs path");
             }
-            easy_hypervisor_vmm::request_hotplug(path);
+            ctl.ctl.request_hotplug(path);
             // Guest-side rescan: Linux's virtio-mmio is not a hotplug bus, so the pre-declared slot-6
             // ACPI node (LNRO0005) starts with no driver and must be (re)bound after the device appears.
             // virtio-mmio binds devices in ACPI order, so the unbound node is the one without a driver —
@@ -727,15 +740,15 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             ok(&format!(",\"hotplug\":{}", json_str(path)))
         }
         "hotunplug" | "remove_disk" => {
-            easy_hypervisor_vmm::request_hotplug("");
+            ctl.ctl.request_hotplug("");
             ok(",\"hotunplug\":true")
         }
         "pause" => {
-            easy_hypervisor_vmm::pause_vm();
+            ctl.ctl.pause_vm();
             ok("")
         }
         "resume" => {
-            easy_hypervisor_vmm::resume_vm();
+            ctl.ctl.resume_vm();
             ok("")
         }
         "restore" => {
@@ -743,26 +756,22 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                 .get("path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("/tmp/easy-hypervisor.snap");
-            let Some((host, len)) = ctl.ram.clone() else {
-                return err("no RAM region to restore");
-            };
-            easy_hypervisor_vmm::pause_vm();
-            easy_hypervisor_vmm::snapshot::request_load(path, (host, len));
+            ctl.ctl.pause_vm();
+            easy_hypervisor_vmm::snapshot::request_load(&ctl.ctl, path);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                if let Some(r) = easy_hypervisor_vmm::snapshot::take_result() {
-                    easy_hypervisor_vmm::resume_vm();
+                if let Some(r) = easy_hypervisor_vmm::snapshot::take_result(&ctl.ctl) {
+                    ctl.ctl.resume_vm();
                     return match r {
                         Ok(()) => ok(",\"restored\":true"),
                         Err(e) => err(&format!("restore: {e}")),
                     };
                 }
                 if std::time::Instant::now() >= deadline {
-                    easy_hypervisor_vmm::resume_vm();
+                    ctl.ctl.resume_vm();
                     return err("restore timed out");
                 }
-                easy_hypervisor_vmm::control::active()
-                    .wait_paused(std::time::Duration::from_millis(20));
+                ctl.ctl.wait_paused(std::time::Duration::from_millis(20));
             }
         }
         "snapshot" => {
@@ -770,48 +779,44 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                 .get("path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("/tmp/easy-hypervisor.snap");
-            let Some((host, len)) = ctl.ram.clone() else {
-                return err("no RAM region to snapshot");
-            };
             // Pause so the run loop leaves KVM_RUN; it then services request_save on its own thread
             // (which owns the vcpu). Poll for the result, then resume.
-            easy_hypervisor_vmm::pause_vm();
-            easy_hypervisor_vmm::snapshot::request_save(path, (host, len));
+            ctl.ctl.pause_vm();
+            easy_hypervisor_vmm::snapshot::request_save(&ctl.ctl, path);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                if let Some(r) = easy_hypervisor_vmm::snapshot::take_result() {
-                    easy_hypervisor_vmm::resume_vm();
+                if let Some(r) = easy_hypervisor_vmm::snapshot::take_result(&ctl.ctl) {
+                    ctl.ctl.resume_vm();
                     return match r {
                         Ok(()) => ok(&format!(",\"snapshot\":{}", json_str(path))),
                         Err(e) => err(&format!("snapshot: {e}")),
                     };
                 }
                 if std::time::Instant::now() >= deadline {
-                    easy_hypervisor_vmm::resume_vm();
+                    ctl.ctl.resume_vm();
                     return err("snapshot timed out");
                 }
-                easy_hypervisor_vmm::control::active()
-                    .wait_paused(std::time::Duration::from_millis(20));
+                ctl.ctl.wait_paused(std::time::Duration::from_millis(20));
             }
         }
         "vhost_user_status" => {
-            let json = easy_hypervisor_vmm::vhost_user_status_json();
+            let json = ctl.devices.lock().unwrap_or_else(|e| e.into_inner()).vhost_user_status_json();
             ok(&format!(",\"vhost_user\":{json}"))
         }
         "balloon" => {
             // `{"command":"balloon","pages":N}` sets the target; `{"command":"balloon","hint":true}`
             // asks the guest to report free pages (FREE_PAGE_HINT queue); omit both to query `actual`.
             if req.get("hint").and_then(|v| v.as_bool()).unwrap_or(false) {
-                easy_hypervisor_vmm::request_free_page_hint();
+                ctl.ctl.request_free_page_hint();
                 ok(",\"balloon_hint\":true")
             } else {
                 match req.get("pages").and_then(|v| v.as_u64()) {
                     Some(pages) => {
-                        easy_hypervisor_vmm::request_balloon(pages.min(u32::MAX as u64) as u32);
+                        ctl.ctl.request_balloon(pages.min(u32::MAX as u64) as u32);
                         ok(&format!(",\"balloon_pages\":{pages}"))
                     }
                     None => {
-                        let actual = easy_hypervisor_vmm::balloon_actual();
+                        let actual = ctl.ctl.balloon_actual();
                         ok(&format!(",\"balloon_actual\":{actual}"))
                     }
                 }
@@ -826,11 +831,11 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                 .or_else(|| req.get("size_mib").and_then(|v| v.as_u64()).map(|m| m.saturating_mul(1 << 20)));
             match bytes {
                 Some(b) => {
-                    easy_hypervisor_vmm::request_mem_size(b);
+                    ctl.ctl.request_mem_size(b);
                     ok(&format!(",\"mem_requested_bytes\":{b}"))
                 }
                 None => {
-                    let st = easy_hypervisor_vmm::mem_status();
+                    let st = ctl.ctl.mem_status();
                     match st {
                         Some((region, block, plugged, requested)) => ok(&format!(
                             ",\"mem\":{{\"region_bytes\":{region},\"block_bytes\":{block},\"plugged_bytes\":{plugged},\"requested_bytes\":{requested},\"region_mib\":{},\"block_mib\":{},\"plugged_mib\":{},\"requested_mib\":{}}}",

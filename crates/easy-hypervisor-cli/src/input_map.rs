@@ -97,13 +97,15 @@ pub(crate) fn token_to_keycode(tok: &str) -> Option<u16> {
 pub(crate) fn type_text(ctl: &Arc<VmControl>, text: &str, _gap_ms: u64) {
     // xHCI USB boot keyboard (Windows/macOS bind USB HID, not PS/2): push each char as a
     // key-down + key-up HID event. No-op when the machine has no xHCI device.
-    for ch in text.chars() {
-        easy_hypervisor_vmm::input::inject_hid_event(
-            easy_hypervisor_vmm::input::HidEvent::Key { ch, down: true },
-        );
-        easy_hypervisor_vmm::input::inject_hid_event(
-            easy_hypervisor_vmm::input::HidEvent::Key { ch, down: false },
-        );
+    if let Some(hq) = &ctl.hid {
+        for ch in text.chars() {
+            easy_hypervisor_vmm::input::inject_hid_event_into(
+                hq, &|| ctl.ctl.notify_wake(), easy_hypervisor_vmm::input::HidEvent::Key { ch, down: true },
+            );
+            easy_hypervisor_vmm::input::inject_hid_event_into(
+                hq, &|| ctl.ctl.notify_wake(), easy_hypervisor_vmm::input::HidEvent::Key { ch, down: false },
+            );
+        }
     }
     let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
     for ch in text.chars() {
@@ -126,7 +128,7 @@ pub(crate) fn type_text(ctl: &Arc<VmControl>, text: &str, _gap_ms: u64) {
     }
     drop(q);
     // A guest parked in HLT only wakes on an eventfd/SIGUSR1 kick; see the `key` command.
-    easy_hypervisor_vmm::notify_wake();
+    ctl.ctl.notify_wake();
 }
 
 pub(crate) fn click(ctl: &Arc<VmControl>, x: i64, y: i64, times: usize) {
@@ -135,16 +137,15 @@ pub(crate) fn click(ctl: &Arc<VmControl>, x: i64, y: i64, times: usize) {
     let (sw, sh) = (w.max(1) as i64, h.max(1) as i64);
     let hx = ((x.clamp(0, sw) * 0x7fff) / sw) as u16;
     let hy = ((y.clamp(0, sh) * 0x7fff) / sh) as u16;
-    for _ in 0..times {
-        easy_hypervisor_vmm::input::inject_hid_event(
-            easy_hypervisor_vmm::input::HidEvent::Pointer { x: hx, y: hy, buttons: 0 },
-        );
-        easy_hypervisor_vmm::input::inject_hid_event(
-            easy_hypervisor_vmm::input::HidEvent::Pointer { x: hx, y: hy, buttons: 1 },
-        );
-        easy_hypervisor_vmm::input::inject_hid_event(
-            easy_hypervisor_vmm::input::HidEvent::Pointer { x: hx, y: hy, buttons: 0 },
-        );
+    if let Some(hq) = &ctl.hid {
+        for _ in 0..times {
+            for b in [0u8, 1, 0] {
+                easy_hypervisor_vmm::input::inject_hid_event_into(
+                    hq, &|| ctl.ctl.notify_wake(),
+                    easy_hypervisor_vmm::input::HidEvent::Pointer { x: hx, y: hy, buttons: b },
+                );
+            }
+        }
     }
     let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
     let ax = scale(x, w);
@@ -158,25 +159,28 @@ pub(crate) fn click(ctl: &Arc<VmControl>, x: i64, y: i64, times: usize) {
         q.push_back(InputEvent::syn());
     }
     drop(q);
-    easy_hypervisor_vmm::notify_wake();
+    ctl.ctl.notify_wake();
 }
 
 pub(crate) fn move_to(ctl: &Arc<VmControl>, x: i64, y: i64) {
     let (w, h) = fb_dims(ctl);
     let (sw, sh) = (w.max(1) as i64, h.max(1) as i64);
-    easy_hypervisor_vmm::input::inject_hid_event(
-        easy_hypervisor_vmm::input::HidEvent::Pointer {
-            x: ((x.clamp(0, sw) * 0x7fff) / sw) as u16,
-            y: ((y.clamp(0, sh) * 0x7fff) / sh) as u16,
-            buttons: 0,
-        },
-    );
+    if let Some(hq) = &ctl.hid {
+        easy_hypervisor_vmm::input::inject_hid_event_into(
+            hq, &|| ctl.ctl.notify_wake(),
+            easy_hypervisor_vmm::input::HidEvent::Pointer {
+                x: ((x.clamp(0, sw) * 0x7fff) / sw) as u16,
+                y: ((y.clamp(0, sh) * 0x7fff) / sh) as u16,
+                buttons: 0,
+            },
+        );
+    }
     let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
     q.push_back(InputEvent::abs(0x00, scale(x, w)));
     q.push_back(InputEvent::abs(0x01, scale(y, h)));
     q.push_back(InputEvent::syn());
     drop(q);
-    easy_hypervisor_vmm::notify_wake();
+    ctl.ctl.notify_wake();
 }
 
 pub(crate) fn scale(v: i64, dim: u32) -> u32 {

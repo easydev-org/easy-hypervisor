@@ -11,8 +11,13 @@
 //!     are written against *this*, not against `kvm_ioctls::VcpuExit`.
 //!   * [`Hypervisor`] — opens the backend (`/dev/kvm` today; an MSR/ioctl handle or a capability
 //!     endpoint tomorrow) and creates a [`Vm`].
-//!   * [`Vm`] / [`Vcpu`] — the minimal mechanism a driver needs: create a vCPU, run it, and read back
-//!     the `Exit`.
+//!   * [`Vm`] — memory slots ([`Vm::set_memory_slot`]), interrupt delivery ([`Vm::set_irq_line`],
+//!     [`Vm::signal_msi`], [`Vm::register_irqfd`], [`Vm::register_ioevent`]), irqchip/clock state
+//!     ([`Vm::get_irqchip_state`], ...) and vCPU creation. Every method is object-safe and has a
+//!     default "unavailable" body so a backend only implements what it supports.
+//!   * [`Vcpu`] — run, the architectural register/state surface ([`Vcpu::get_regs`],
+//!     [`Vcpu::set_sregs`], MSRs, LAPIC, XSAVE, ...), `cpuid`/`tsc_khz`/debug hooks, and
+//!     `inject_interrupt`.
 //!
 //! The KVM implementation lives in `hv_kvm.rs` behind these traits; the rest of the VMM depends only
 //! on this file. A second backend is a new file implementing the same traits — nothing else changes.
@@ -23,6 +28,7 @@
 //! future file, not a future rewrite.
 
 use std::future::Future;
+use std::os::unix::io::RawFd;
 
 /// One MMIO or PIO access the guest asked the host to service.
 #[derive(Debug)]
@@ -90,29 +96,243 @@ impl std::fmt::Display for HvError {
 
 impl std::error::Error for HvError {}
 
-/// A named hypervisor backend (KVM, mshv, whpx, native-vmx, ...). Opening one yields a [`Vm`].
-pub trait Hypervisor {
-    /// The VM type this backend creates.
-    type Vm: Vm;
+/// One guest-memory slot (`KVM_SET_USER_MEMORY_REGION`). A zero `memory_size` deletes the slot.
+#[derive(Debug, Clone, Copy)]
+pub struct MemorySlot {
+    pub slot: u32,
+    pub guest_phys_addr: u64,
+    pub memory_size: u64,
+    pub userspace_addr: u64,
+    pub flags: u32,
+}
 
+/// Address space a KVM ioeventfd matches on: a PIO port or an MMIO address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoEventAddr {
+    Pio(u64),
+    Mmio(u64),
+}
+
+/// An x86 CPUID leaf (the neutral form of `kvm_cpuid_entry2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct CpuidEntry {
+    pub function: u32,
+    pub index: u32,
+    pub flags: u32,
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+    pub padding: [u32; 3],
+}
+
+/// An opaque, backend-owned snapshot of the interrupt-controller state. `KVM_GET_IRQCHIP` has three
+/// chips (PIC master/slave + IOAPIC) each 512 bytes; a backend without an in-kernel irqchip (or with
+/// a different topology) returns `None`/empty and the snapshot simply omits hardware irqchip state.
+pub type IrqchipState = Vec<u8>;
+
+/// The in-kernel irqchip sub-devices a snapshot captures.
+pub const IRQCHIP_KIND_PIC_MASTER: u32 = 0;
+pub const IRQCHIP_KIND_PIC_SLAVE: u32 = 1;
+pub const IRQCHIP_KIND_IOAPIC: u32 = 2;
+
+/// KVM `kvm_mp_state` values, re-exported neutrally so callers don't need `kvm_bindings`.
+pub const MP_STATE_RUNNABLE: u32 = 0;
+pub const MP_STATE_UNINITIALIZED: u32 = 1;
+pub const MP_STATE_HALTED: u32 = 3;
+
+/// A named hypervisor backend (KVM, mshv, whpx, native-vmx, ...). Opening one yields a [`Vm`].
+/// Object-safe: the VMM holds an `Arc<dyn Hypervisor>`.
+pub trait Hypervisor: Send + Sync {
     /// Human-readable backend name (for logs / choosing a backend).
     fn name(&self) -> &'static str;
 
     /// Create a VM with `mem_bytes` of guest RAM.
-    fn create_vm(&self, mem_bytes: u64) -> Result<Self::Vm, HvError>;
+    fn create_vm(&self, mem_bytes: u64) -> Result<Box<dyn Vm>, HvError>;
+
+    /// Max vCPU ids the host supports (diagnostic; 0 = unknown).
+    fn max_vcpus(&self) -> i32 { 0 }
+    fn max_vcpu_id(&self) -> i32 { 0 }
+    /// Host-supported CPUID leaf table (used to build the model-filtered guest table).
+    fn supported_cpuid(&self) -> Result<Vec<CpuidEntry>, HvError> {
+        Err(HvError::Unavailable("supported_cpuid".into()))
+    }
+    /// The list of MSR indices the host backend supports (x86; for the AP MSR round-trip).
+    fn msr_index_list(&self) -> Vec<u32> { Vec::new() }
 }
 
 /// A virtual machine on some backend.
-pub trait Vm {
-    /// The vCPU type.
-    type Vcpu: Vcpu;
-
+///
+/// Everything here is object-safe and defaults to `HvError::Unavailable`, so a minimal backend (tests,
+/// easyos) only overrides what it can actually do. The VMM holds this as `Arc<dyn Vm>`.
+pub trait Vm: Send + Sync {
     /// Create vCPU number `id` (0 = BSP).
-    fn create_vcpu(&self, id: u32) -> Result<Self::Vcpu, HvError>;
+    fn create_vcpu(&self, id: u32) -> Result<Box<dyn Vcpu>, HvError>;
+
+    /// Create/modify a guest-memory slot. A zero `memory_size` deletes it.
+    fn set_memory_slot(&self, _slot: MemorySlot) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_memory_slot".into()))
+    }
+    /// Drive a level-triggered GSI line (KVM_IRQ_LINE).
+    fn set_irq_line(&self, _gsi: u32, _level: bool) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_irq_line".into()))
+    }
+    /// Inject an MSI message.
+    fn signal_msi(&self, _addr: u64, _data: u32) -> Result<(), HvError> {
+        Err(HvError::Unavailable("signal_msi".into()))
+    }
+    /// Register an eventfd as an irqfd for `gsi` (writing the eventfd raises the GSI and wakes a
+    /// parked vCPU). Takes ownership of `fd`.
+    fn register_irqfd(&self, _fd: RawFd, _gsi: u32) -> Result<(), HvError> {
+        Err(HvError::Unavailable("register_irqfd".into()))
+    }
+    fn unregister_irqfd(&self, _fd: RawFd, _gsi: u32) -> Result<(), HvError> {
+        Err(HvError::Unavailable("unregister_irqfd".into()))
+    }
+    /// Register an eventfd as an ioeventfd: guest access to `addr` with `datamatch` signals it.
+    /// Takes ownership of `fd`.
+    fn register_ioevent(&self, _fd: RawFd, _addr: IoEventAddr, _datamatch: u16) -> Result<(), HvError> {
+        Err(HvError::Unavailable("register_ioevent".into()))
+    }
+    fn unregister_ioevent(&self, _fd: RawFd, _addr: IoEventAddr, _datamatch: u16) -> Result<(), HvError> {
+        Err(HvError::Unavailable("unregister_ioevent".into()))
+    }
+    /// Add/replace an MSI route for `gsi` (`addr`/`data`). The VM keeps the full dynamic route table
+    /// (base + these) and pushes it to the backend. Default: no-op (no in-kernel routing table).
+    fn set_msi_route(&self, _gsi: u32, _addr: u64, _data: u32) -> Result<(), HvError> { Ok(()) }
+    fn remove_msi_route(&self, _gsi: u32) -> Result<(), HvError> { Ok(()) }
+    /// Remember the base irqchip route table installed at creation (so dynamic routes are not lost).
+    fn set_base_routes(&self, _routes: Vec<IrqchipRoute>) {}
+    /// Snapshot the in-kernel irqchip state (PIC master/slave + IOAPIC). Empty when not applicable.
+    fn get_irqchip_state(&self, _kind: u32) -> Result<IrqchipState, HvError> {
+        Err(HvError::Unavailable("get_irqchip_state".into()))
+    }
+    fn set_irqchip_state(&self, _kind: u32, _state: &[u8]) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_irqchip_state".into()))
+    }
+    /// Snapshot/restore the in-kernel PIT (kernel-irqchip mode).
+    fn get_pit_state(&self) -> Result<Vec<u8>, HvError> {
+        Err(HvError::Unavailable("get_pit_state".into()))
+    }
+    fn set_pit_state(&self, _state: &[u8]) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_pit_state".into()))
+    }
+    /// Snapshot/restore the guest virtual clock (`KVM_GET_CLOCK`/`KVM_SET_CLOCK`; the neutral layout
+    /// is opaque to callers).
+    fn get_clock_state(&self) -> Result<Vec<u8>, HvError> {
+        Err(HvError::Unavailable("get_clock_state".into()))
+    }
+    fn set_clock_state(&self, _state: &[u8]) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_clock_state".into()))
+    }
+    /// The current guest clock in nanoseconds (0 if unavailable). Used by the PM timer.
+    fn guest_clock_ns(&self) -> Option<u64> { None }
+    /// Create a vCPU handle for an already-existing vCPU fd (used to read/write AP vCPU state
+    /// while parked; never run it). Default: unavailable.
+    fn vcpu_from_raw_fd(&self, _fd: RawFd) -> Result<Box<dyn Vcpu>, HvError> {
+        Err(HvError::Unavailable("vcpu_from_raw_fd".into()))
+    }
+    /// A raw identifier of the underlying VM (e.g. a VM fd for diagnostics). 0 = none.
+    fn raw_id(&self) -> i64 { 0 }
+    /// Create the backend's interrupt controller (in-kernel irqchip / split-IQCHIP) and install the
+    /// base GSI routing table. `cfg` is the neutral description; KVM implements the ioctls.
+    fn init_irqchip(&self, _cfg: &IrqchipConfig) -> Result<(), HvError> {
+        Err(HvError::Unavailable("init_irqchip".into()))
+    }
+    /// Whether the backend can deliver an x86 TSC-deadline timer (CPUID leaf 1 ECX bit 24).
+    fn tsc_deadline_timer(&self) -> bool { false }
+}
+
+/// Neutral description of the irqchip topology the machine wants.
+#[derive(Debug, Clone, Copy)]
+pub struct IrqchipConfig {
+    /// Split irqchip: userspace PIC/IOAPIC/PIT + in-kernel LAPIC.
+    pub split: bool,
+    /// Create the in-kernel PIT (only valid without split).
+    pub pit: bool,
+    /// Enable x2APIC API with 32-bit IDs.
+    pub x2apic: bool,
+    /// Host max vCPU id (diagnostic / cap plumbing).
+    pub max_vcpu_id: u64,
+}
+
+/// One static irqchip route (base routing entry) a backend keeps across dynamic updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrqchipRoute {
+    /// GSI -> (irqchip, pin). `irqchip`: 0 = PIC master, 1 = PIC slave, 2 = IOAPIC.
+    Irqchip { gsi: u32, chip: u32, pin: u32 },
+    /// GSI -> MSI (reservation or dynamic route).
+    Msi { gsi: u32, addr: u64, data: u32 },
+}
+
+/// Architectural vCPU state surface (setup, debugging and snapshots), separate from execution so a
+/// backend can hand out extra handles to a parked vCPU (e.g. a dup'd KVM vCPU fd for an AP).
+/// Every method defaults to `HvError::Unavailable`.
+pub trait VcpuState {
+    fn get_regs(&mut self) -> Result<crate::hv_regs::Regs, HvError> {
+        Err(HvError::Unavailable("get_regs".into()))
+    }
+    fn set_regs(&mut self, _regs: &crate::hv_regs::Regs) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_regs".into()))
+    }
+    fn get_sregs(&mut self) -> Result<crate::hv_regs::Sregs, HvError> {
+        Err(HvError::Unavailable("get_sregs".into()))
+    }
+    fn set_sregs(&mut self, _sregs: &crate::hv_regs::Sregs) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_sregs".into()))
+    }
+    fn get_fpu(&mut self) -> Result<crate::hv_regs::Fpu, HvError> {
+        Err(HvError::Unavailable("get_fpu".into()))
+    }
+    fn set_fpu(&mut self, _fpu: &crate::hv_regs::Fpu) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_fpu".into()))
+    }
+    fn get_lapic(&mut self) -> Result<crate::hv_regs::LapicState, HvError> {
+        Err(HvError::Unavailable("get_lapic".into()))
+    }
+    fn set_lapic(&mut self, _lapic: &crate::hv_regs::LapicState) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_lapic".into()))
+    }
+    fn get_msrs(&mut self, _msrs: &mut crate::hv_regs::Msrs) -> Result<usize, HvError> {
+        Err(HvError::Unavailable("get_msrs".into()))
+    }
+    fn set_msrs(&mut self, _msrs: &crate::hv_regs::Msrs) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_msrs".into()))
+    }
+    /// XSAVE area (opaque bytes, 4096 on x86 with AVX).
+    fn get_xsave(&mut self) -> Result<Vec<u8>, HvError> {
+        Err(HvError::Unavailable("get_xsave".into()))
+    }
+    fn set_xsave(&mut self, _xsave: &[u8]) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_xsave".into()))
+    }
+    /// XCR0 value (x87|SSE|AVX).
+    fn get_xcr0(&mut self) -> Result<u64, HvError> { Err(HvError::Unavailable("get_xcr0".into())) }
+    fn set_xcr0(&mut self, _value: u64) -> Result<(), HvError> { Err(HvError::Unavailable("set_xcr0".into())) }
+    /// MP state (RUNNABLE / UNINITIALIZED / HALTED).
+    fn get_mp_state(&mut self) -> Result<u32, HvError> { Err(HvError::Unavailable("get_mp_state".into())) }
+    fn set_mp_state(&mut self, _state: u32) -> Result<(), HvError> { Err(HvError::Unavailable("set_mp_state".into())) }
+    /// CPUID table for this vCPU.
+    fn set_cpuid(&mut self, _entries: &[CpuidEntry]) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_cpuid".into()))
+    }
+    /// TSC frequency in kHz.
+    fn get_tsc_khz(&mut self) -> Result<u32, HvError> { Err(HvError::Unavailable("get_tsc_khz".into())) }
+    fn set_tsc_khz(&mut self, _khz: u32) -> Result<(), HvError> { Err(HvError::Unavailable("set_tsc_khz".into())) }
+    /// Clear the vCPU's pending-interrupt/exception shadow state (KVM_SET_VCPU_EVENTS reset).
+    fn reset_vcpu_events(&mut self) -> Result<(), HvError> { Ok(()) }
+    /// Reset debug registers (DR6/DR7) to architectural reset.
+    fn reset_debug_regs(&mut self) -> Result<(), HvError> { Ok(()) }
+    /// KVM_GET_VAPIC / KVM_SET_VAPIC (default no-op).
+    fn set_vapic_addr(&mut self, _gpa: u64) -> Result<(), HvError> { Ok(()) }
+    /// Configure guest-debug (hw breakpoint / single step). `kind`: 0 = off, 1 = hw bp at `addr`,
+    /// 2 = single-step `block_irqs`; default no-op.
+    fn set_debug(&mut self, _kind: u8, _addr: u64, _block_irqs: bool) -> Result<(), HvError> { Ok(()) }
 }
 
 /// A virtual CPU on some backend.
-pub trait Vcpu {
+pub trait Vcpu: VcpuState + Send {
     /// Run until the next exit; return the neutral [`Exit`]. The returned borrow points into the
     /// backend's shared run page and is valid until the next `run`. Return [`HvError::NotReady`] /
     /// [`HvError::Interrupted`] for the retry/re-enter conditions so the generic loop handles them.
@@ -146,6 +366,20 @@ pub trait Vcpu {
     /// (backends that don't model interrupts yet). Easyos maps it to the VMCS VM-entry interrupt-info
     /// field (0x4016); KVM maps it to KVM_INTERRUPT / an irqfd.
     fn inject_interrupt(&mut self, _vector: u8) {}
+
+    /// An additional state handle to this vCPU that can be used while the vCPU is parked (outside
+    /// `run`), for snapshots / the gdb stub. Default: `None` (the state methods on `self` are used).
+    fn state_handle(&self) -> Option<Box<dyn VcpuState + Send>> {
+        None
+    }
+
+    /// Reset this vCPU to the x86 power-on/reset state and jump to the firmware reset vector
+    /// (CS:base 0xFFFF0000, EIP 0xFFF0). Called for a guest-requested warm reset (0xCF9).
+    fn reset_to_vector(&mut self) -> Result<(), HvError> { Ok(()) }
+
+    /// Attach the per-VM control context (warm-reset coordination). Called by the run loop after
+    /// the vCPU is created.
+    fn set_control(&mut self, _ctl: &alloc::sync::Arc<crate::control::VmContext>) {}
 }
 
 /// An owned, backend-neutral vCPU exit (I/O bytes copied out), used by [`Vcpu::run_owned`].
@@ -227,55 +461,6 @@ pub struct VcpuDebug {
 
 /// A boxed future, so trait methods that are async can stay object-safe if needed later.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
-
-/// vCPU **setup** seam: everything `machine_create.rs`/`machine_run.rs` needs to bring a vCPU from
-/// reset to "ready to run the guest's first instruction", expressed without ioctls.
-///
-/// The `kvm_bindings` structs (`kvm_regs`, `kvm_sregs`, `Msrs`, `kvm_fpu`, `kvm_lapic_state`, ...) are
-/// plain data, not syscalls — they are the *guest architectural state* (registers, segment descriptors,
-/// MSR values, LAPIC registers). Both a KVM backend (which forwards them 1:1 to `KVM_SET_*`) and an
-/// easyos backend (which translates them into VMCS guest-state fields via `SYS_VCPU_VMWRITE` /
-/// `SYS_VCPU_SETGPR`) can consume the same structs, so the machine setup code is written once against
-/// this trait and only the backend differs.
-///
-/// Default methods return `HvError::Unavailable` so a backend only implements what it supports; the
-/// planner in `machine_create` should prefer the concrete path available for the selected backend.
-///
-/// Gated behind the `kvm` feature: its register vocabulary is `kvm_bindings`, which is std-only. The
-/// backend-neutral core (`GuestMem`, `Exit`, device models) does not need it.
-// (The seam now speaks the neutral `crate::hv_regs` types, so it builds without `kvm_bindings`; it
-//  is kept available on every build that includes a vCPU setup backend.)
-pub trait VcpuSetup {
-    /// Read the architectural general-purpose register state.
-    fn get_regs(&mut self) -> Result<crate::hv_regs::Regs, HvError> {
-        Err(HvError::Unavailable("get_regs".into()))
-    }
-    /// Write general-purpose registers (RIP/RSP/RFLAGS/RSI/...). Maps to VMCS guest RIP/RSP/RFLAGS
-    /// and the GPR save area.
-    fn set_regs(&mut self, _regs: &crate::hv_regs::Regs) -> Result<(), HvError> {
-        Err(HvError::Unavailable("set_regs".into()))
-    }
-    /// Read the architectural control/segment state (CR0/3/4, EFER, CS/DS/…, GDT/IDT base/limit).
-    fn get_sregs(&mut self) -> Result<crate::hv_regs::Sregs, HvError> {
-        Err(HvError::Unavailable("get_sregs".into()))
-    }
-    /// Write control/segment state. Maps to the VMCS guest CR/segment/descriptor-table fields.
-    fn set_sregs(&mut self, _sregs: &crate::hv_regs::Sregs) -> Result<(), HvError> {
-        Err(HvError::Unavailable("set_sregs".into()))
-    }
-    /// Write one or more MSRs. Maps to `SYS_MSR` / `SYS_VCPU_SETMSRSHADOW` / VMCS entry+exit MSR lists.
-    fn set_msrs(&mut self, _msrs: &crate::hv_regs::Msrs) -> Result<(), HvError> {
-        Err(HvError::Unavailable("set_msrs".into()))
-    }
-    /// Write the FPU/SSE state.
-    fn set_fpu(&mut self, _fpu: &crate::hv_regs::Fpu) -> Result<(), HvError> {
-        Err(HvError::Unavailable("set_fpu".into()))
-    }
-    /// Write the local-APIC register block.
-    fn set_lapic(&mut self, _lapic: &crate::hv_regs::LapicState) -> Result<(), HvError> {
-        Err(HvError::Unavailable("set_lapic".into()))
-    }
-}
 
 /// Guest **memory** seam: byte access to guest physical memory, backend-neutral. KVM's guest RAM is a
 /// `GuestMemoryMmap`; easyos's is a capability-backed region mapped at a known VA. The boot page-table
@@ -440,20 +625,19 @@ mod tests {
     struct NullVm;
     struct NullVcpu;
     struct NullHv;
+    impl VcpuState for NullVcpu {}
 
     impl Hypervisor for NullHv {
-        type Vm = NullVm;
         fn name(&self) -> &'static str {
             "null"
         }
-        fn create_vm(&self, _mem: u64) -> Result<NullVm, HvError> {
-            Ok(NullVm)
+        fn create_vm(&self, _mem: u64) -> Result<Box<dyn Vm>, HvError> {
+            Ok(Box::new(NullVm))
         }
     }
     impl Vm for NullVm {
-        type Vcpu = NullVcpu;
-        fn create_vcpu(&self, _id: u32) -> Result<NullVcpu, HvError> {
-            Ok(NullVcpu)
+        fn create_vcpu(&self, _id: u32) -> Result<Box<dyn Vcpu>, HvError> {
+            Ok(Box::new(NullVcpu))
         }
     }
     impl Vcpu for NullVcpu {
@@ -464,12 +648,28 @@ mod tests {
 
     #[test]
     fn traits_are_backend_agnostic() {
-        // A non-KVM backend implements the same three traits and drives the same neutral Exit.
-        let hv: Box<dyn Hypervisor<Vm = NullVm>> = Box::new(NullHv);
+        // A non-KVM backend implements the same traits and drives the same neutral Exit.
+        let hv: Box<dyn Hypervisor> = Box::new(NullHv);
         assert_eq!(hv.name(), "null");
         let vm = hv.create_vm(0x1000).unwrap();
         let mut vcpu = vm.create_vcpu(0).unwrap();
         assert!(matches!(vcpu.run().unwrap(), Exit::Hlt));
+        // Object-safe `Vm` works through a trait object too, and unsupported operations degrade to
+        // Unavailable rather than panicking.
+        let dynvm: Box<dyn Vm> = Box::new(NullVm);
+        assert!(matches!(
+            dynvm.set_memory_slot(MemorySlot {
+                slot: 0,
+                guest_phys_addr: 0,
+                memory_size: 0x1000,
+                userspace_addr: 0,
+                flags: 0,
+            }),
+            Err(HvError::Unavailable(_))
+        ));
+        assert!(dynvm.set_irq_line(4, true).is_err());
+        assert_eq!(dynvm.guest_clock_ns(), None);
+        assert!(dynvm.vcpu_from_raw_fd(-1).is_err());
     }
 
     #[test]

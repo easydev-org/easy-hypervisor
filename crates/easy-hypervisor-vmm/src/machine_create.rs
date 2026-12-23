@@ -19,31 +19,24 @@ impl MicroVm {
         // config.memory_mib - a real bug. The guest must see exactly the RAM the config asks for.)
         let mem_size: u64 = (config.memory_mib as u64) << 20;
         let (mem, memory_map) = crate::allocate_guest_memory_with_map(config, mem_size)?;
-        if let Ok(host) = mem.get_host_address(GuestAddress(0)) {
-            crate::set_guest_ram_region(host as u64, mem_size);
-        }
 
-        let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        tracing::info!(
-            max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
-            max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
-            "KVM caps"
+        let hv: std::sync::Arc<dyn hv::Hypervisor> =
+            std::sync::Arc::new(crate::hv_kvm::KvmHv::open_with_mperf(config.mperf_fix)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?);
+        tracing::info!(max_vcpus = hv.max_vcpus(), max_vcpu_id = hv.max_vcpu_id(), "hypervisor caps");
+        let vm: std::sync::Arc<dyn hv::Vm> = std::sync::Arc::from(
+            hv.create_vm(mem_size).map_err(|e| VmmError::Kvm(e.to_string()))?,
         );
-        let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
         let ctl = std::sync::Arc::new(control::VmContext::new());
         setup_irqchip(&vm, config.vcpus.max(1) as u64, config, &ctl)?;
-        let region = kvm_bindings::kvm_userspace_memory_region {
+        vm.set_memory_slot(hv::MemorySlot {
             slot: 0,
             guest_phys_addr: 0,
             memory_size: mem_size,
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
             flags: 0,
-        };
-        // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
-        unsafe {
-            vm.set_user_memory_region(region)
-                .map_err(|e| VmmError::Kvm(e.to_string()))?
-        };
+        })
+        .map_err(|e| VmmError::Kvm(e.to_string()))?;
 
         // = IRQ TOPOLOGY / ACPI MODE (matches qemu hw/i386/microvm.c) ======================
         // With ioapic2 (ACPI-on) virtio-mmio IRQs are on GSIs 24..47; WITHOUT ioapic2 (acpi=off — the
@@ -105,7 +98,7 @@ impl MicroVm {
         // = VIRTIO-MMIO DEVICES + TPM (one named step; see build_virtio_devices) =============
         #[allow(unused_variables)]
         let VdevBundle { #[cfg(feature = "dev-virtio-blk")] blk, #[cfg(feature = "dev-virtio-blk")] blk_vhost_user, #[cfg(feature = "dev-virtio-net")] net, #[cfg(feature = "dev-virtio-net")] net_vhost_user, #[cfg(feature = "dev-virtio-gpu")] gpu_dev, #[cfg(feature = "dev-virtio-input")] input_kbd, #[cfg(feature = "dev-virtio-input")] input_tab, #[cfg(feature = "dev-virtio-balloon")] balloon, #[cfg(feature = "dev-tpm")] tpm, mmio_devs, extra_mmio, pci_bridge } =
-            build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, { let ctl_wake = ctl.clone(); move || ctl_wake.wake_bsp() }, { use std::os::unix::io::AsRawFd; vm.as_raw_fd() })?;
+            build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, { let ctl_wake = ctl.clone(); move || ctl_wake.wake_bsp() }, vm.clone(), memory_map.clone())?;
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if config.acpi.tables {
             let ecam = if pci_bridge.is_some() {
@@ -325,6 +318,8 @@ impl MicroVm {
                 Ok(mut f) => {
                     let q = serial_rx.clone();
                     let pend = serial_rx_pending.clone();
+                    let ctl_wake = ctl.clone();
+                    let wake_cb = move || ctl_wake.notify_wake();
                     std::thread::spawn(move || {
                         use std::io::Read;
                         let mut buf = [0u8; 256];
@@ -342,7 +337,7 @@ impl MicroVm {
                                     // Event-driven: wake the run loop NOW to deliver GSI4, instead of a
                                     // 5 ms poll thread checking the queue. (notify_wake = eventfd -> epoll
                                     // -> SIGUSR1 kick, all edge-triggered, no idle CPU.)
-                                    notify_wake();
+                                    wake_cb();
                                 }
                                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
                             }
@@ -359,10 +354,10 @@ impl MicroVm {
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         let uart = uart8250::Uart8250::new(uart_sink.clone());
         let uart_irq = uart.irq.clone();
-        let vm_arc = std::sync::Arc::new(vm);
+        let vm_arc = vm.clone();
         let mem_arc = mem.clone();
         Ok(MicroVm {
-            _kvm: kvm,
+            hv,
             vm: vm_arc.clone(),
             memory: mem,
             memory_map,
@@ -465,6 +460,7 @@ impl MicroVm {
             },
             vp_yield: std::sync::Arc::new(cpuio::NeedsYield::new()),
             ctl,
+            hid_queue: None,
         })
     }
 
@@ -475,8 +471,8 @@ impl MicroVm {
     /// the kernel then switches itself to long mode.
     pub(crate) fn setup_pvh_boot(
         &self,
-        vcpu: &mut impl crate::hv::VcpuSetup,
-        mem: &impl crate::hv::GuestMem,
+        vcpu: &mut dyn crate::hv::VcpuState,
+        mem: &(impl crate::hv::GuestMem + ?Sized),
         entry: u64,
         multiboot: bool,
     ) -> Result<(), VmmError> {
@@ -571,7 +567,7 @@ impl MicroVm {
     /// vector: real mode, CS.base = 0xFFFF0000, CS.selector = 0xF000, EIP = 0xFFF0 (=> linear
     /// 0xFFFFFFF0), CR0 = 0 (PE=0), paging off, all data segments flat. This is exactly what a real
     /// x86 does out of reset, and it is how OVMF's reset stub (`jmp` into 32/64-bit setup) runs.
-    pub(crate) fn setup_uefi_reset(&self, vcpu: &mut impl crate::hv::VcpuSetup) -> Result<(), VmmError> {
+    pub(crate) fn setup_uefi_reset(&self, vcpu: &mut dyn crate::hv::VcpuState) -> Result<(), VmmError> {
         let mut sregs = vcpu.get_sregs()?;
         // Real-mode code segment at the reset base with a 64 KiB limit.
         sregs.cs = crate::hv_regs::Segment {
@@ -632,7 +628,7 @@ impl MicroVm {
     }
 
     #[cfg(feature = "boot-bzimage")]
-    pub(crate) fn setup_long_mode(&self, vcpu: &mut impl crate::hv::VcpuSetup, mem: &impl crate::hv::GuestMem, rip: u64) -> Result<(), VmmError> {
+    pub(crate) fn setup_long_mode(&self, vcpu: &mut dyn crate::hv::VcpuState, mem: &(impl crate::hv::GuestMem + ?Sized), rip: u64) -> Result<(), VmmError> {
         // = EXACTLY FIRECRACKER'S LinuxBoot sregs/regs (arch/x86_64/regs.rs) ==================
         // Identity-page [0,1GiB) with 2MiB pages.
         mem.write_u64(PML4_START, PDPTE_START | 0x03)?;

@@ -1,6 +1,7 @@
 //! The emulated device set (`Devices`) and `DevCtx`, split out of lib.rs.
 
 #![allow(unused_imports)]
+use std::os::unix::io::AsRawFd;
 use crate::*;
 
 /// One direct-irqfd registration: the back-end's call eventfd is bound to a dedicated GSI via
@@ -164,7 +165,7 @@ pub struct Devices {
 /// thread can own its own copy.
 #[derive(Clone)]
 pub struct DevCtx {
-    pub vm: std::sync::Arc<kvm_ioctls::VmFd>,
+    pub vm: std::sync::Arc<dyn crate::hv::Vm>,
     pub memory: std::sync::Arc<GuestMemoryMmap>,
     pub split_irqchip: bool,
     pub virtio_irq_base: u32,
@@ -234,7 +235,7 @@ impl Devices {
 
     /// Device inventory for `inspect`: JSON array of {kind, id, ...} entries covering the virtio-mmio
     /// devices and every PCI slot (vendor/device id, class, function).
-    pub(crate) fn devices_json(&self) -> String {
+    pub fn devices_json(&self) -> String {
         let mut items: Vec<String> = Vec::new();
         for (base, dev) in self.virtio.iter() {
             let kind = match dev.device_id() {
@@ -273,7 +274,7 @@ impl Devices {
     }
 
     /// JSON array of vhost-user device status objects (for the daemon's `vhost_user_status`).
-    pub(crate) fn vhost_user_status_json(&self) -> String {
+    pub fn vhost_user_status_json(&self) -> String {
         let mut items: Vec<String> = Vec::new();
         for (_, dev) in self.virtio.iter() {
             if let Some(s) = dev.vhost_user_status() {
@@ -360,7 +361,7 @@ impl Devices {
             }
         }
         for (addr, data) in msgs {
-            if let Err(e) = signal_msi_raw(&ctx.vm, addr, data) {
+            if let Err(e) = ctx.vm.signal_msi(addr, data) {
                 tracing::warn!(err = %e, "signal_msi failed");
             } else {
                 // An asynchronous completion (e.g. PCI virtio-blk io_uring worker) may have been
@@ -406,7 +407,7 @@ impl Devices {
             }
             // SAFETY: dup is a fresh owned fd; EventFd takes ownership.
             let efd = unsafe { <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
-            let r = ctx.vm.register_ioevent(&efd, &kvm_ioctls::IoEventAddress::Mmio(addr), datamatch);
+            let r = ctx.vm.register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), datamatch);
             match r {
                 Ok(()) => {
                     tracing::info!(dev = key.0, addr = format!("{addr:#x}"), datamatch, "vhost-user ioeventfd registered");
@@ -427,7 +428,7 @@ impl Devices {
         use std::os::unix::io::AsRawFd;
         for (key, efd) in self.vhost_ioeventfds.drain(..) {
             let addr = key.2;
-            let _ = ctx.vm.unregister_ioevent(&efd, &kvm_ioctls::IoEventAddress::Mmio(addr), key.3 as u16);
+            let _ = ctx.vm.unregister_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), key.3 as u16);
             tracing::info!(dev = key.0, addr = format!("{addr:#x}"), "vhost-user ioeventfd unregistered");
         }
         self.vhost_ioevent_done.clear();
@@ -492,8 +493,8 @@ impl Devices {
             let keep = want.iter().any(|(d, qq, t, _)| *d == dev && *qq == q && t.is_some());
             if !keep {
                 let ent = self.direct_irqfds.remove(i);
-                let _ = ctx.vm.unregister_irqfd(&ent.efd, ent.gsi);
-                let _ = ctx.ctl.remove_msi_route(&ctx.vm, ent.gsi);
+                let _ = ctx.vm.unregister_irqfd(ent.efd.as_raw_fd(), ent.gsi);
+                let _ = ctx.vm.remove_msi_route(ent.gsi);
                 if let Some(slot) = self.pci.as_mut().and_then(|b| b.slots.iter_mut().find(|s| s.dev == dev)) {
                     slot.dev_obj.set_direct_irq(q as usize, false);
                     slot.dev_obj.set_irq_offloaded(q as usize, false);
@@ -516,7 +517,7 @@ impl Devices {
                     continue;
                 }
                 let gsi = self.direct_irqfds[pos].gsi;
-                match ctx.ctl.add_msi_route(&ctx.vm, gsi, addr, data) {
+                match ctx.vm.set_msi_route(gsi, addr, data) {
                     Ok(()) => {
                         self.direct_irqfds[pos].addr = addr;
                         self.direct_irqfds[pos].data = data;
@@ -548,16 +549,16 @@ impl Devices {
             }
             // SAFETY: dup is a fresh owned fd; EventFd takes ownership.
             let efd = unsafe { <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
-            if let Err(e) = ctx.ctl.add_msi_route(&ctx.vm, gsi, addr, data) {
+            if let Err(e) = ctx.vm.set_msi_route(gsi, addr, data) {
                 tracing::warn!(dev, q, gsi, err = %e, "direct irqfd: add_msi_route failed");
                 if let Some(slot) = self.pci.as_mut().and_then(|b| b.slots.iter_mut().find(|s| s.dev == dev)) {
                     slot.dev_obj.set_direct_irq(q as usize, false);
                 }
                 continue;
             }
-            if let Err(e) = ctx.vm.register_irqfd(&efd, gsi) {
+            if let Err(e) = ctx.vm.register_irqfd(efd.as_raw_fd(), gsi) {
                 tracing::warn!(dev, q, gsi, err = %e, "direct irqfd: register_irqfd failed");
-                let _ = ctx.ctl.remove_msi_route(&ctx.vm, gsi);
+                let _ = ctx.vm.remove_msi_route(gsi);
                 if let Some(slot) = self.pci.as_mut().and_then(|b| b.slots.iter_mut().find(|s| s.dev == dev)) {
                     slot.dev_obj.set_direct_irq(q as usize, false);
                 }
@@ -575,8 +576,8 @@ impl Devices {
     pub(crate) fn clear_direct_irqs(&mut self, ctx: &DevCtx) {
         self.direct_irq_gen_seen.clear();
         for ent in self.direct_irqfds.drain(..) {
-            let _ = ctx.vm.unregister_irqfd(&ent.efd, ent.gsi);
-            let _ = ctx.ctl.remove_msi_route(&ctx.vm, ent.gsi);
+            let _ = ctx.vm.unregister_irqfd(ent.efd.as_raw_fd(), ent.gsi);
+            let _ = ctx.vm.remove_msi_route(ent.gsi);
             if let Some(slot) = self.pci.as_mut().and_then(|b| b.slots.iter_mut().find(|s| s.dev == ent.dev)) {
                 slot.dev_obj.set_direct_irq(ent.q as usize, false);
                 slot.dev_obj.set_irq_offloaded(ent.q as usize, false);
@@ -827,7 +828,7 @@ impl Devices {
                         } else {
                             false
                         };
-                        if delivered || signal_msi_raw(&ctx.vm, addr, data).is_ok() {
+                        if delivered || ctx.vm.signal_msi(addr, data).is_ok() {
                             self.virtio_msi_latch[idx] = true;
                         }
                     }
@@ -878,7 +879,7 @@ impl Devices {
             None => need_register = true,
         }
         if need_route {
-            if let Err(e) = ctx.ctl.add_msi_route(&ctx.vm, gsi, addr, data) {
+            if let Err(e) = ctx.vm.set_msi_route(gsi, addr, data) {
                 tracing::warn!(gsi, err = %e, "ioapic2 msi route failed");
                 return false;
             }
@@ -892,7 +893,7 @@ impl Devices {
                 Ok(e) => e,
                 Err(_) => return false,
             };
-            if let Err(e) = ctx.vm.register_irqfd(&efd, gsi) {
+            if let Err(e) = ctx.vm.register_irqfd(efd.as_raw_fd(), gsi) {
                 tracing::warn!(gsi, err = %e, "ioapic2 irqfd register failed");
                 return false;
             }
@@ -976,7 +977,7 @@ impl Devices {
             // Userspace 8259 is the only PIC: drain every pending vector (timer IRQ0, keyboard IRQ1,
             // RTC IRQ8, ...) into the in-kernel LAPIC via KVM_SIGNAL_MSI.
             while let Some(vec) = self.pit_pic.pending_vector() {
-                let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
+                let _ = ctx.vm.signal_msi(0xFEE0_0000u64, vec as u32);
             }
         }
         let _ = ticks;
@@ -1004,7 +1005,7 @@ impl Devices {
             if ctx.split_irqchip {
                 self.pit_pic.set_line(8, true);
                 while let Some(vec) = self.pit_pic.pending_vector() {
-                    let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
+                    let _ = ctx.vm.signal_msi(0xFEE0_0000u64, vec as u32);
                 }
             } else {
                 // In-kernel IOAPIC owns GSI8; drive it as a short level pulse.
@@ -1030,7 +1031,7 @@ impl Devices {
         let pend = self.hpet.take_pending_fsb();
         let mut fired = false;
         for (addr, data) in pend {
-            let _ = signal_msi_raw(&ctx.vm, addr, data as u32);
+            let _ = ctx.vm.signal_msi(addr, data as u32);
             fired = true;
         }
         // Legacy-route / GSI-field comparator interrupts (Windows' HPET HAL): timer0 -> IRQ0.
@@ -1077,7 +1078,7 @@ impl Devices {
         if ctx.split_irqchip {
             self.pit_pic.set_line(irq, high);
             while let Some(vec) = self.pit_pic.pending_vector() {
-                let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
+                let _ = ctx.vm.signal_msi(0xFEE0_0000u64, vec as u32);
             }
         } else if irq != 2 {
             let _ = ctx.vm.set_irq_line(irq as u32, high);

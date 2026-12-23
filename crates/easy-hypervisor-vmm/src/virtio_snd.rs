@@ -28,12 +28,15 @@ use std::time::{Duration, Instant};
 /// period. One thread per device (not one per period), replacing the earlier per-period spawn.
 struct Pacer {
     slot: Arc<(Mutex<Option<Instant>>, Condvar)>,
+    wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 impl Pacer {
     fn new() -> Self {
         let slot = Arc::new((Mutex::new(None::<Instant>), Condvar::new()));
         let s = slot.clone();
+        let wake: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
+        let wake2 = wake.clone();
         std::thread::Builder::new()
             .name("virtio-snd-pace".into())
             .spawn(move || loop {
@@ -67,10 +70,13 @@ impl Pacer {
                     }
                     *g = None;
                 }
-                crate::control::notify_wake();
+                if let Some(w) = wake2.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { w(); }
             })
             .ok();
-        Pacer { slot }
+        Pacer { slot, wake }
+    }
+    fn set_wake(&self, w: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
     }
     fn arm(&self, due: Instant) {
         let (m, cv) = &*self.slot;
@@ -156,6 +162,8 @@ pub struct VirtioSndCore {
     next_period_due: Option<Instant>,
     /// Single long-lived pacing thread (created on first use).
     pacer: Option<Pacer>,
+    /// Per-VM wake callback (installed by the machine builder).
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl VirtioSndCore {
@@ -172,7 +180,15 @@ impl VirtioSndCore {
             config_irq: false,
             next_period_due: None,
             pacer: None,
+            wake: None,
         }
+    }
+    /// Install the per-VM wake callback (called by the pacing thread when a period is due).
+    pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(p) = &self.pacer {
+            p.set_wake(wake.clone());
+        }
+        self.wake = Some(wake);
     }
 
     pub fn bytes_written(&self) -> u64 {
@@ -646,7 +662,11 @@ impl VirtioDevice for VirtioSndCore {
                     // The vCPU may be parked in HLT with no exit: arm the device's long-lived
                     // pacing thread to call notify_wake() when the next period is due.
                     self.pacer
-                        .get_or_insert_with(Pacer::new)
+                        .get_or_insert_with(|| {
+                            let p = Pacer::new();
+                            if let Some(w) = &self.wake { p.set_wake(w.clone()); }
+                            p
+                        })
                         .arm(due + Duration::from_micros(200));
                 }
                 _ => {

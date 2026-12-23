@@ -93,6 +93,8 @@ pub struct Shared {
     /// involvement, like the vhost-user direct-irqfd path. Set by the PCI virtio-blk transport once
     /// the guest enables MSI-X (via `set_direct_irq`); -1 = fall back to irq_fd / notify_wake.
     pub direct_irq_fd: std::sync::atomic::AtomicI32,
+    /// Per-VM wake callback (wakes a HLT-parked vCPU when a completion needs the run loop).
+    pub wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct BlkWorker {
@@ -441,7 +443,7 @@ fn worker_main(
                 // 8 bytes is the eventfd protocol. Errors are ignored (best-effort wake).
                 let _r = unsafe { libc::write(irq_fd, one.as_ptr() as *const _, 8) };
             } else {
-                crate::notify_wake();
+                if let Some(w) = &shared.wake { w(); }
             }
         }
     }

@@ -9,7 +9,7 @@ pub static AP_CR3: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 impl MicroVm {
     /// Spawn the secondary vCPUs (INIT/SIPI + per-AP setup), each driving the generic loop.
-    pub(crate) fn spawn_ap_vcpus(&self, cpuid: &kvm_bindings::CpuId, _host_is_intel: bool) {
+    pub(crate) fn spawn_ap_vcpus(&self, cpuid: &[crate::hv::CpuidEntry], _host_is_intel: bool) {
         // = AP vCPUs (SMP) — OPT-IN (EASY_HYPERVISOR_SMP=1) ===========================================
         // run() historically created/ran only vCPU 0, so >1 vCPU produced "CPU1 failed to report
         // alive state". The AP bring-up below now DOES create the AP vCPUs and gets them through
@@ -21,7 +21,7 @@ impl MicroVm {
         // active CPU). Set EASY_HYPERVISOR_SMP=1 to exercise the real AP bring-up for further debugging.
         let smp_enabled = self.smp;
         if self.vcpus > 1 && smp_enabled {
-            let cpuid_for_ap = cpuid.clone();
+            let cpuid_for_ap: Vec<crate::hv::CpuidEntry> = cpuid.to_vec();
             // Give APs their own handle to the serial log so console output printed from an AP (e.g. an
             // AP-side panic or early printk) is captured instead of silently dropped. `serial` is now a
             // shared Arc<Mutex<File>>; dup its raw fd into an independent File for the AP thread.
@@ -48,30 +48,21 @@ impl MicroVm {
                     }
                 })
             };
-            let ap_msr_indices: Vec<u32> = self
-                ._kvm
-                .get_msr_index_list()
-                .map(|l| l.as_slice().to_vec())
-                .unwrap_or_default();
+            let ap_msr_indices: Vec<u32> = self.hv.msr_index_list();
             for ap in 1..self.vcpus {
                 let ap_msr_indices = ap_msr_indices.clone();
-                let ap_vcpu = match self.vm.create_vcpu(ap as u64) {
+                let mut ap_vcpu = match self.vm.create_vcpu(ap as u32) {
                     Ok(v) => v,
                     Err(e) => {
                         tracing::warn!(ap, err = %e, "create AP vcpu failed");
                         break;
                     }
                 };
-                // Snapshot support: keep a dup of the AP vCPU fd so the BSP thread can read/write
-                // this vCPU's registers while it is parked outside KVM_RUN (paused). Order matches
-                // vCPU id (index 0 = vCPU 1).
-                {
-                    use std::os::unix::io::AsRawFd;
-                    // SAFETY: dup() of a live vcpu fd; both fds refer to the same KVM vCPU object.
-                    let d = unsafe { libc::dup(ap_vcpu.as_raw_fd()) };
-                    if d >= 0 {
-                        self.ctl.ap_vcpu_fds.lock().unwrap_or_else(|e| e.into_inner()).push(d);
-                    }
+                ap_vcpu.set_control(&self.ctl);
+                // Snapshot support: keep a state handle for the AP vCPU (a backend-specific second
+                // handle to the same vCPU, used only while the AP thread is parked outside `run`).
+                if let Some(h) = ap_vcpu.state_handle() {
+                    self.ctl.ap_states.lock().unwrap_or_else(|e| e.into_inner()).push(h);
                 }
                 // Start each AP in KVM_MP_STATE_UNINITIALIZED, exactly like qemu's
                 // kvm_arch_reset_vcpu (mp_state = BSP ? RUNNABLE : UNINITIALIZED). A freshly
@@ -80,13 +71,8 @@ impl MicroVm {
                 // Windows Setup with 1 online CPU ("The processor needs to have two or more
                 // cores"). With UNINITIALIZED, KVM_RUN blocks (EAGAIN) until the BSP's
                 // INIT/SIPI moves the AP to RUNNABLE at the SIPI vector.
-                {
-                    let mp = kvm_bindings::kvm_mp_state {
-                        mp_state: kvm_bindings::KVM_MP_STATE_UNINITIALIZED,
-                    };
-                    if let Err(e) = ap_vcpu.set_mp_state(mp) {
-                        tracing::warn!(ap, err = %e, "AP set_mp_state(UNINITIALIZED) failed");
-                    }
+                if let Err(e) = ap_vcpu.set_mp_state(crate::hv::MP_STATE_UNINITIALIZED) {
+                    tracing::warn!(ap, err = %e, "AP set_mp_state(UNINITIALIZED) failed");
                 }
                 let ap_msr_indices = ap_msr_indices;
                 let cpuid_for_ap = cpuid_for_ap.clone();
@@ -144,7 +130,7 @@ impl MicroVm {
                             e.edx = ap as u32;
                         }
                     }
-                    if let Err(e) = ap_vcpu.set_cpuid2(&ap_cpuid) {
+                    if let Err(e) = ap_vcpu.set_cpuid(ap_cpuid.as_slice()) {
                         tracing::warn!(ap, err = %e, "AP set_cpuid2 failed");
                         return;
                     }
@@ -158,17 +144,10 @@ impl MicroVm {
                         }
                     }
                     {
-                        // SAFETY: `xsave` was just produced by get_xsave() for this same AP vcpu; set_xsave only reads it.
                         if let Ok(xsave) = ap_vcpu.get_xsave() {
-                            // SAFETY: `xsave` was just produced by get_xsave() for this same AP vcpu; set_xsave only reads it.
-                            let _ = unsafe { ap_vcpu.set_xsave(&xsave) };
+                            let _ = ap_vcpu.set_xsave(&xsave);
                         }
-                        if let Ok(mut xcrs) = ap_vcpu.get_xcrs() {
-                            if let Some(xcr0) = xcrs.xcrs.iter_mut().find(|x| x.xcr == 0) {
-                                xcr0.value = 0x7;
-                            }
-                            let _ = ap_vcpu.set_xcrs(&xcrs);
-                        }
+                        let _ = ap_vcpu.set_xcr0(0x7);
                         // Initialize the AP's LAPIC to a clean reset state (qemu does KVM_GET/SET_LAPIC per
                         // vCPU). MEASURED: without a valid LAPIC state the AP never received the BSP's
                         // smp_call_function IPI, so smp_init blocked forever. Round-tripping the LAPIC makes
@@ -180,7 +159,7 @@ impl MicroVm {
                         if let Ok(mut lapic) = ap_vcpu.get_lapic() {
                             let o = 0x20usize;
                             for (i, b) in ((ap as u32) << 24).to_le_bytes().iter().enumerate() {
-                                lapic.regs[o + i] = *b as i8;
+                                lapic.regs[o + i] = *b;
                             }
                             let _ = ap_vcpu.set_lapic(&lapic);
                         }
@@ -193,23 +172,21 @@ impl MicroVm {
                         // Per-AP full MSR round-trip (qemu parity), using the index list captured once before
                         // spawning the AP threads (see `ap_msr_indices`).
                         if !ap_msr_indices.is_empty() {
-                            use kvm_bindings::{kvm_msr_entry, Msrs};
-                            if let Ok(mut msrs) = Msrs::new(ap_msr_indices.len()) {
-                                for (slot, idx) in
-                                    msrs.as_mut_slice().iter_mut().zip(ap_msr_indices.iter())
-                                {
-                                    *slot = kvm_msr_entry {
-                                        index: *idx,
-                                        reserved: 0,
-                                        data: 0,
-                                    };
-                                }
-                                let got = ap_vcpu.get_msrs(&mut msrs).unwrap_or(0);
-                                if got > 0 {
-                                    let _ = ap_vcpu.set_msrs(&msrs);
-                                }
-                                tracing::info!(ap, n = ap_msr_indices.len(), got, "AP MSR round-trip");
+                            let mut msrs = crate::hv_regs::Msrs::new(ap_msr_indices.len());
+                            for (slot, idx) in
+                                msrs.as_mut_slice().iter_mut().zip(ap_msr_indices.iter())
+                            {
+                                *slot = crate::hv_regs::MsrEntry {
+                                    index: *idx,
+                                    reserved: 0,
+                                    data: 0,
+                                };
                             }
+                            let got = ap_vcpu.get_msrs(&mut msrs).unwrap_or(0);
+                            if got > 0 {
+                                let _ = ap_vcpu.set_msrs(&msrs);
+                            }
+                            tracing::info!(ap, n = ap_msr_indices.len(), got, "AP MSR round-trip");
                         }
                         // Mirror the BSP's MTRR/MSR boot setup on each AP. MEASURED: with only the BSP
                         // configured, the kernel logged "mtrr: your CPUs had inconsistent MTRRdefType
@@ -220,20 +197,18 @@ impl MicroVm {
                             // Per-entry MSR set (never batched: KVM_SET_MSRS stops at the first rejected
                             // entry, which would skip MTRRdefType 0x2ff on hosts that reject a read-only
                             // or Intel-only MSR — the AMD "inconsistent MTRRdefType" AP-bringup failure).
-                            let set_msr = |vcpu: &kvm_ioctls::VcpuFd, idx: u32, data: u64| {
-                                use kvm_bindings::{kvm_msr_entry, Msrs};
-                                if let Ok(mut m) = Msrs::new(1) {
-                                    m.as_mut_slice()[0] = kvm_msr_entry { index: idx, reserved: 0, data };
-                                    let _ = vcpu.set_msrs(&m);
-                                }
+                            let set_msr = |vcpu: &mut dyn crate::hv::VcpuState, idx: u32, data: u64| {
+                                let mut m = crate::hv_regs::Msrs::new(1);
+                                m.as_mut_slice()[0] = crate::hv_regs::MsrEntry { index: idx, reserved: 0, data };
+                                let _ = vcpu.set_msrs(&m);
                             };
                             // MTRRdefType MUST match the BSP on every CPU (else "inconsistent MTRRdefType").
-                            set_msr(&ap_vcpu, 0x2ff, (1 << 11) | 0x6);
-                            set_msr(&ap_vcpu, 0x1a0, 1); // MISC_ENABLE fast-string
-                            set_msr(&ap_vcpu, 0x6e0, 0); // TSC_DEADLINE cleared
+                            set_msr(ap_vcpu.as_mut(), 0x2ff, (1 << 11) | 0x6);
+                            set_msr(ap_vcpu.as_mut(), 0x1a0, 1); // MISC_ENABLE fast-string
+                            set_msr(ap_vcpu.as_mut(), 0x6e0, 0); // TSC_DEADLINE cleared
                             // Per-entry, errors ignored: attempt on every host (see BSP comment).
-                            set_msr(&ap_vcpu, 0xFE, 0x508);       // MTRRcap (Intel)
-                            set_msr(&ap_vcpu, 0x10a, 0xc02a0eb);  // IA32_ARCH_CAPABILITIES (Intel-only)
+                            set_msr(ap_vcpu.as_mut(), 0xFE, 0x508);       // MTRRcap (Intel)
+                            set_msr(ap_vcpu.as_mut(), 0x10a, 0xc02a0eb);  // IA32_ARCH_CAPABILITIES (Intel-only)
                         }
                         // Do NOT pre-enable the AP's LAPIC here: a matching qemu/KVM AP starts in
                         // KVM_MP_STATE_UNINITIALIZED and KVM_RUN blocks (EAGAIN) until the BSP's INIT/SIPI
@@ -256,13 +231,12 @@ impl MicroVm {
                     });
                     // Run the AP through the SAME generic loop as the BSP (vp::run_vp_with): the
                     // borrowed-exit form (no copy-back), so IO reads write straight into kvm_run.
-                    let mut ap_hv = crate::hv_kvm::KvmVcpu::from_ap_vcpu_fd(ap_vcpu, ctl_ap.clone());
                     let devs = devs_ap.clone();
                     let ctx = ctx_ap.clone();
                     let ctl_pause = ctl_ap.clone();
                     ctl_ap.ap_expected.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let _ = crate::exec::block_on(crate::vp::run_vp_async_borrowed(
-                        &mut ap_hv,
+                        &mut *ap_vcpu,
                         move |_v| {
                             // Park while the VM is paused (snapshot save/restore runs on the BSP
                             // thread and accesses this vCPU's state through the dup'd fd). Publish

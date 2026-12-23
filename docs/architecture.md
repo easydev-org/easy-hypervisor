@@ -1502,3 +1502,38 @@ MSI-X table（guest 编程 addr/data/vector）+ 完成时用 guest 编程的向�
 
 **阶段性最终状态**：worker（+25%，opt-in）已合并；再往上要正经做 PCI MSI 基础设施（或直接换 virtio-mmio
 上不可能、只能靠更大 qd 掩盖开销）。这是一块明确的、量级较大的后续工程。
+
+### 16. 第 1 步抽象缝（Vm/IRQ/内存/快照 trait，2026-12）
+
+目标：让 TCG、WHPX/HVF、arm/riscv 等后端可以只新增一个文件实现 trait，而不改 vCPU 循环、设备模型、
+`CpuIo`。本步补全了 `hv.rs` 的 trait 缝并清除了控制面/构造期的进程级单例（KVM 仍是唯一生产后端）：
+
+- `Hypervisor: Send + Sync`（对象安全，`create_vm -> Box<dyn Vm>`，`max_vcpus`/`max_vcpu_id`/
+  `supported_cpuid`/`msr_index_list`）。
+- `Vm: Send + Sync`：`create_vcpu -> Box<dyn Vcpu>`、`set_memory_slot`、`set_irq_line`、`signal_msi`、
+  `register/unregister_irqfd`、`register/unregister_ioevent`、`set/remove_msi_route`、`set_base_routes`、
+  `get/set_irqchip_state`、`get/set_pit_state`、`get/set_clock_state`、`guest_clock_ns`、
+  `vcpu_from_raw_fd`、`init_irqchip(IrqchipConfig)`、`tsc_deadline_timer`、`raw_id`。全部带默认
+  `Unavailable` 实现，最小后端只覆盖自己支持的部分。
+- `VcpuState`（寄存器/FPU/LAPIC/MSR/xsave/xcr0/mp_state/cpuid/tsc_khz/调试/vapic）+ `Vcpu: VcpuState + Send`
+  （`run`/`run_owned`/`commit_read`/`debug_snapshot`/`inject_interrupt`/`state_handle`/`reset_to_vector`/
+  `set_control`）。`VcpuSetup` 合并进 `VcpuState`。
+- `KvmHv`/`KvmVm`/`KvmVcpu`/`KvmVcpuHandle` 实现上述 trait；`KvmVm` 自己持有 base+动态 GSI 路由表
+  （`IrqRouting`），`init_irqchip` 接管原 `setup_irqchip` 的 ioctl/路由/时钟初始化。
+- 单例清除：`control.rs` 的 `MPERF_FIX`、`ACTIVE`/`REGISTERED` 活跃 VM 注册表、`base_routes/dyn_routes`、
+  `ap_vcpu_fds` 全部移入每 VM 的 `VmContext`/`KvmVm`；`ap_states` 改为 `Vec<Box<dyn VcpuState + Send>>`；
+  快照槽 `snap`/`snap_host`/`mperf_fix` 也在 `VmContext`。`guest_mem::CURRENT` 删除，vhost-user 前端
+  显式接收每 VM 的 `VmMemoryMap`。`input::XHCI_HID` 改为 `MicroVm::hid_queue()` 每 VM 队列。
+  `slirp`/`net_forward`/`tap`/`virtio_blk_worker`/`virtio_serial`/`virtio_vsock`/`virtio_snd`/`vnc`/
+  `gdbstub` 的唤醒改为每 VM 回调，不再调用进程级 `notify_wake`/`kick_bsp`。
+  `hv_kvm::run()` 主路径也处理 MPERF/APERF RDMSR（此前只在 `run_owned` 生效，是死代码）。
+- 快照 `EESNAP05`：vCPU 状态全部经中性 `VcpuState`；irqchip/PIT/clock 以长度前缀字节保存（后端不支持
+  就省略）；RAM 按 `GuestMemoryMmap.iter()` 的每个 region 分别保存/恢复，修复 q35/i440fx >3 GiB 时
+  `last_addr()+1` 越界与高区 RAM 丢失。`vhost_user::MemRegion` 增加 `fd_offset` 并在 `SET_MEM_TABLE`
+  写出（修复多 region/共享 memfd 时固定 0 的 bug）。
+- 验证：`cargo test --workspace`（vmm 406 passed，含新增 split-RAM 快照与 fd_offset 单测）；release
+  0 warning；pod `kvmdev-async` 实测：microvm 内核+balloon、q35 直接内核 blk、q35 UEFI 启动、SMP 2 CPU
+  `Brought up 2 CPUs`、真实 virtiofsd e2e（`READ_OK`/`WRITE_OK`）、4 GiB q35 快照/恢复与跨进程 `--restore`、
+  ReactOS q35 桌面截图 474662 非黑像素。
+- 仍未每 VM 化（仅诊断显示镜像）：`vga::RAMFB` 与 `virtio_pci_gpu::VGA_SHARED` 仍是进程级，供 daemon
+  `/api/screen.png` 刷新；多 VM 同进程时截图可能串，后续随设备句柄下放清理。

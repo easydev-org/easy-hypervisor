@@ -96,7 +96,7 @@ pub(crate) fn spawn(opts: Options) -> anyhow::Result<Handle> {
 fn setup(opts: Options) -> anyhow::Result<(Shared, String)> {
     let cfg = MachineConfig::from_toml(&std::fs::read_to_string(&opts.config_path)?)?;
     // Validate the VM-side flag combinations up front so the leader fails fast before spawning.
-    easy_hypervisor_vmm::install_signal_handlers();
+    easy_hypervisor_vmm::control::install_signal_handlers(&std::sync::Arc::new(easy_hypervisor_vmm::VmContext::new()));
     let wd = cfg.work_dir.trim_end_matches('/').to_string();
     let sock = opts
         .sock_path
@@ -192,7 +192,7 @@ fn setup(opts: Options) -> anyhow::Result<(Shared, String)> {
                     unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
                 }
                 stop_i.store(true, Ordering::SeqCst);
-                easy_hypervisor_vmm::request_stop();
+                easy_hypervisor_vmm::control::mark_process_shutdown();
                 "{\"ok\":true,\"action\":\"stop\"}".to_string()
             }
             "agent" => {
@@ -233,7 +233,7 @@ fn run_loop(shared: Shared, sock: String, exe: PathBuf) {
     // Supervision loop: (re)spawn the child, wait; relaunch on crash up to max_restarts.
     let mut backoff_ms: u64 = 100;
     loop {
-        if stop.load(Ordering::SeqCst) || easy_hypervisor_vmm::is_shutdown() {
+        if stop.load(Ordering::SeqCst) || easy_hypervisor_vmm::control::process_shutdown() {
             tracing::info!("supervise: shutdown requested");
             break;
         }
@@ -276,7 +276,7 @@ fn run_loop(shared: Shared, sock: String, exe: PathBuf) {
 
         // Wait for the child to exit (polling also watches the stop flag).
         let status = loop {
-            if stop.load(Ordering::SeqCst) || easy_hypervisor_vmm::is_shutdown() {
+            if stop.load(Ordering::SeqCst) || easy_hypervisor_vmm::control::process_shutdown() {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -296,7 +296,7 @@ fn run_loop(shared: Shared, sock: String, exe: PathBuf) {
             g.child_pid = None;
         }
         let Some(status) = status else { break }; // stop path
-        if stop.load(Ordering::SeqCst) || easy_hypervisor_vmm::is_shutdown() {
+        if stop.load(Ordering::SeqCst) || easy_hypervisor_vmm::control::process_shutdown() {
             break;
         }
 
@@ -307,7 +307,7 @@ fn run_loop(shared: Shared, sock: String, exe: PathBuf) {
             g.phase = "halted";
             drop(g);
             // Stay resident but idle until stop, so `state` still answers.
-            while !(stop.load(Ordering::SeqCst) || easy_hypervisor_vmm::is_shutdown()) {
+            while !(stop.load(Ordering::SeqCst) || easy_hypervisor_vmm::control::process_shutdown()) {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             break;
@@ -328,7 +328,7 @@ fn run_loop(shared: Shared, sock: String, exe: PathBuf) {
             let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
             g.phase = "stopped";
             drop(g);
-            while !(stop.load(Ordering::SeqCst) || easy_hypervisor_vmm::is_shutdown()) {
+            while !(stop.load(Ordering::SeqCst) || easy_hypervisor_vmm::control::process_shutdown()) {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             break;

@@ -183,6 +183,15 @@ impl VirtioNetMmio {
         self.forwarder = Some(crate::net_forward::TcpForwarder::new_to(listen_port, target, mac));
     }
 
+    /// Install the per-VM wake callback on the slirp and the TCP forwarder (host reader threads call
+    /// it when data arrives for the guest).
+    pub fn set_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.slirp.set_wake(wake.clone());
+        if let Some(f) = self.forwarder.as_mut() {
+            f.set_wake(wake);
+        }
+    }
+
     /// Configure static port forwards and optional DNS override for the slirp.
     pub fn configure_slirp(&mut self, forwards: &[crate::slirp::PortForward], dns: Option<std::net::SocketAddr>) {
         let udp: Vec<_> = forwards.iter().filter(|f| matches!(f, crate::slirp::PortForward::Udp { .. })).cloned().collect();

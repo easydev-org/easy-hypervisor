@@ -1,5 +1,17 @@
 # 剩余工作清单与优先级（2026-12）
 
+> **Round 18（2026-12-23）— 抽象缝第 1 步（Vm/IRQ/内存/快照 trait + 清单例）**：
+> `hv.rs` 补全对象安全 `Hypervisor`/`Vm`/`Vcpu`/`VcpuState`；`KvmVm` 持有 GSI 路由，`init_irqchip`
+> 接管 irqchip/PIT/clock；`control.rs` 去掉 `MPERF_FIX`/活跃 VM 注册表/路由表/AP raw fd，全部进
+> `VmContext`（AP 状态改为 `Box<dyn VcpuState + Send>`）；删除 `guest_mem::CURRENT` 与 `input::XHCI_HID`，
+> vhost-user 显式传每 VM `VmMemoryMap`，网络/串口/vsock/snd/vnc/gdbstub/blk worker 唤醒改为每 VM 回调；
+> `hv_kvm::run()` 主路径处理 MPERF RDMSR（修复死代码）。快照升级 `EESNAP05`：中性 vCPU 状态、按 RAM
+> region 保存/恢复（修 >3 GiB 越界）、irqchip/PIT/clock 可选字节；`MemRegion.fd_offset` 写入
+> `SET_MEM_TABLE`。验证：workspace 测试（vmm 406 passed）+ release 0 warning；pod 实测 microvm
+> balloon、q35 kernel blk、q35 UEFI、SMP 2 CPU、真实 virtiofsd e2e、4 GiB q35 快照/恢复与跨进程
+> `--restore`、ReactOS 桌面（474662 px）。遗留：`vga::RAMFB`/`VGA_SHARED` 仍为诊断用进程级镜像。
+>
+
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
 > `docs/ch-reuse-plan.md`、`docs/async-rewrite.md`）。

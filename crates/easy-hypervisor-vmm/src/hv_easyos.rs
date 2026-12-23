@@ -247,13 +247,11 @@ impl EasyosHv {
 }
 
 impl Hypervisor for EasyosHv {
-    type Vm = EasyosVm;
-
     fn name(&self) -> &'static str {
         "easyos"
     }
 
-    fn create_vm(&self, mem_bytes: u64) -> Result<EasyosVm, HvError> {
+    fn create_vm(&self, mem_bytes: u64) -> Result<Box<dyn Vm>, HvError> {
         let mut sys = (self.factory)();
         // Guest RAM as a capability-backed region (the seL4 way: untyped -> region -> map), then an
         // EPT identity map over it. `mem_bytes` is rounded up to 2 MiB (multiple PTs).
@@ -280,13 +278,13 @@ impl Hypervisor for EasyosHv {
         for (off, val) in writes {
             sys.region_write_u64(va, off, val);
         }
-        Ok(EasyosVm {
+        Ok(Box::new(EasyosVm {
             factory: self.factory.clone(),
             region_va: va,
             region_pa: base,
             pages,
             region_slot: region,
-        })
+        }))
     }
 }
 
@@ -331,9 +329,7 @@ impl EasyosVm {
 }
 
 impl Vm for EasyosVm {
-    type Vcpu = EasyosVcpu;
-
-    fn create_vcpu(&self, _id: u32) -> Result<EasyosVcpu, HvError> {
+    fn create_vcpu(&self, _id: u32) -> Result<Box<dyn Vcpu>, HvError> {
         let mut sys = (self.factory)();
         let slot = sys.create_vcpu_cap();
         if slot == u64::MAX {
@@ -343,7 +339,7 @@ impl Vm for EasyosVm {
         // the region base/physical so GPR/VMCS setup and the run loop can translate addresses.
         let eptp = (self.region_pa + ept::PML4_OFF) | (3 << 3) | 6;
         sys.vmwrite(slot, 0x201a, eptp); // CTL_EPTP
-        Ok(EasyosVcpu {
+        Ok(Box::new(EasyosVcpu {
             sys,
             slot,
             last_read: None,
@@ -351,7 +347,7 @@ impl Vm for EasyosVm {
             region_pa: self.region_pa,
             pages: self.pages,
             _region_slot: self.region_slot,
-        })
+        }))
     }
 }
 
@@ -555,7 +551,7 @@ mod vmcs {
     }
 }
 
-impl crate::hv::VcpuSetup for EasyosVcpu {
+impl crate::hv::VcpuState for EasyosVcpu {
     fn get_regs(&mut self) -> Result<crate::hv_regs::Regs, crate::hv::HvError> {
         // Read the GPR save area + VMCS RIP/RSP/RFLAGS that easyos keeps per-vCPU.
         let mut r = crate::hv_regs::Regs::default();
@@ -839,7 +835,7 @@ mod tests {
 
     #[test]
     fn setup_translates_sregs_regs_msrs_to_vmcs() {
-        use crate::hv::VcpuSetup;
+        use crate::hv::VcpuState;
         let s = MockSys { reasons: VecDeque::new(), qual: 0, rax: 0, rcx: 0, rdx: 0,
             last_vmwrite: None, msr_writes: 0 };
         let mut v = EasyosVcpu::from_slot(Box::new(s), 1);

@@ -39,7 +39,7 @@ pub enum Dispatch {
 /// * `dispatch` — the device boundary: services I/O exits (typically `service_devices_neutral`).
 pub fn run_vp<V, F, D>(vcpu: &mut V, mut on_exit: F, mut dispatch: D) -> VpExit
 where
-    V: Vcpu,
+    V: Vcpu + ?Sized,
     F: FnMut(&Exit<'_>),
     D: FnMut(Exit<'_>) -> Dispatch,
 {
@@ -100,7 +100,7 @@ pub fn run_vp_with<V, B, I, F, D>(
     mut dispatch: D,
 ) -> VpExit
 where
-    V: Vcpu,
+    V: Vcpu + ?Sized,
     B: FnMut(&V) -> Dispatch,
     I: FnMut(),
     F: FnMut(&Exit<'_>),
@@ -121,8 +121,6 @@ where
                 // place we can observe where it is executing. Gated on EHYP_RIP_SAMPLE.
                 if crate::envcfg::flag("EHYP_RIP_SAMPLE") {
                     if let Some(d) = vcpu.debug_snapshot() {
-                        crate::control::active().sample_rip.store(d.rip, std::sync::atomic::Ordering::Relaxed);
-                        crate::control::active().sample_cr3.store(d.cr3, std::sync::atomic::Ordering::Relaxed);
                         eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
                             d.rip, d.rsp, d.cr3, d.rflags);
                     }
@@ -165,8 +163,8 @@ pub async fn run_vp_async_borrowed<V, B, I, F, D>(
     mut dispatch: D,
 ) -> VpExit
 where
-    V: Vcpu,
-    B: FnMut(&V) -> Dispatch,
+    V: Vcpu + ?Sized,
+    B: FnMut(&mut V) -> Dispatch,
     I: FnMut(),
     F: FnMut(&Exit<'_>),
     D: for<'e> FnMut(Exit<'e>) -> Dispatch,
@@ -180,7 +178,7 @@ where
     const YIELD_EVERY: u32 = 64;
     let mut since_yield: u32 = 0;
     loop {
-        if let Dispatch::Stop = before_run(&*vcpu) {
+        if let Dispatch::Stop = before_run(&mut *vcpu) {
             return VpExit::Shutdown;
         }
         since_yield += 1;
@@ -198,8 +196,6 @@ where
                 // interrupted KVM_RUN; record the guest RIP/CR3 when the diagnostic is on.
                 if crate::envcfg::flag("EHYP_RIP_SAMPLE") {
                     if let Some(d) = vcpu.debug_snapshot() {
-                        crate::control::active().sample_rip.store(d.rip, std::sync::atomic::Ordering::Relaxed);
-                        crate::control::active().sample_cr3.store(d.cr3, std::sync::atomic::Ordering::Relaxed);
                         eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
                             d.rip, d.rsp, d.cr3, d.rflags);
                     }
@@ -260,7 +256,7 @@ pub async fn run_vp_async<V, B, I, F, DFut>(
     mut dispatch: impl FnMut(crate::hv::OwnedExit) -> DFut,
 ) -> VpExit
 where
-    V: Vcpu,
+    V: Vcpu + ?Sized,
     B: FnMut(&V) -> Dispatch,
     I: FnMut(),
     F: FnMut(&crate::hv::OwnedExit),
@@ -314,7 +310,7 @@ where
 /// `dispatch(&mut V, OwnedExit) -> (Dispatch, Option<ServicedRead>)` services the exit.
 pub fn run_vp_owned<V, F, D>(vcpu: &mut V, on_exit: F, dispatch: D) -> VpExit
 where
-    V: Vcpu,
+    V: Vcpu + ?Sized,
     F: FnMut(&mut V, &crate::hv::OwnedExit),
     D: FnMut(&mut V, crate::hv::OwnedExit) -> (Dispatch, Option<ServicedRead>),
 {
@@ -331,7 +327,7 @@ pub fn run_vp_owned_with<V, B, F, D>(
     dispatch: D,
 ) -> VpExit
 where
-    V: Vcpu,
+    V: Vcpu + ?Sized,
     B: FnMut(&mut V) -> Dispatch,
     F: FnMut(&mut V, &crate::hv::OwnedExit),
     D: FnMut(&mut V, crate::hv::OwnedExit) -> (Dispatch, Option<ServicedRead>),
@@ -350,7 +346,7 @@ pub fn run_vp_hooked<V, B, I, F, D>(
     mut dispatch: D,
 ) -> VpExit
 where
-    V: Vcpu,
+    V: Vcpu + ?Sized,
     B: FnMut(&mut V) -> Dispatch,
     I: FnMut(&mut V),
     F: FnMut(&mut V, &crate::hv::OwnedExit),
@@ -405,6 +401,7 @@ mod tests {
         script: std::collections::VecDeque<Exit<'static>>,
         runs: u32,
     }
+    impl crate::hv::VcpuState for ScriptVcpu {}
     impl Vcpu for ScriptVcpu {
         fn run(&mut self) -> Result<Exit<'_>, HvError> {
             self.runs += 1;
@@ -444,6 +441,7 @@ mod tests {
         struct Flaky {
             step: u32,
         }
+        impl crate::hv::VcpuState for Flaky {}
         impl Vcpu for Flaky {
             fn run(&mut self) -> Result<Exit<'_>, HvError> {
                 self.step += 1;
@@ -464,6 +462,7 @@ mod tests {
     fn run_vp_generic_over_any_hypervisor() {
         // The loop is generic over hv::Vcpu; a non-KVM backend (Null) drives it identically.
         struct NullVcpu;
+        impl crate::hv::VcpuState for NullVcpu {}
         impl Vcpu for NullVcpu {
             fn run(&mut self) -> Result<Exit<'_>, HvError> {
                 Ok(Exit::Shutdown)
@@ -475,18 +474,16 @@ mod tests {
         struct Nv;
         struct Nm;
         impl Hypervisor for Nv {
-            type Vm = Nm;
             fn name(&self) -> &'static str {
                 "null"
             }
-            fn create_vm(&self, _: u64) -> Result<Nm, HvError> {
-                Ok(Nm)
+            fn create_vm(&self, _: u64) -> Result<Box<dyn Vm>, HvError> {
+                Ok(Box::new(Nm))
             }
         }
         impl Vm for Nm {
-            type Vcpu = NullVcpu;
-            fn create_vcpu(&self, _: u32) -> Result<NullVcpu, HvError> {
-                Ok(NullVcpu)
+            fn create_vcpu(&self, _: u32) -> Result<Box<dyn Vcpu>, HvError> {
+                Ok(Box::new(NullVcpu))
             }
         }
         let _ = Nv.name();
@@ -500,6 +497,7 @@ mod tests {
             step: u32,
             committed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
         }
+        impl crate::hv::VcpuState for RdVcpu {}
         impl Vcpu for RdVcpu {
             fn run(&mut self) -> Result<Exit<'_>, HvError> {
                 unreachable!("owned path only")
@@ -548,6 +546,7 @@ mod tests {
         struct DeferVcpu {
             step: u32,
         }
+        impl crate::hv::VcpuState for DeferVcpu {}
         impl Vcpu for DeferVcpu {
             fn run(&mut self) -> Result<Exit<'_>, HvError> {
                 unreachable!()

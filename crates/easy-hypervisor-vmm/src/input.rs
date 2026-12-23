@@ -26,24 +26,15 @@ pub enum HidEvent {
     Pointer { x: u16, y: u16, buttons: u8 },
 }
 
-/// The xHCI HID event queue, published by the pc machine when it creates an xHCI controller so the
-/// daemon can push input even though the device lives boxed inside the PCI bridge.
-#[cfg(feature = "dev-xhci")]
-pub static XHCI_HID: std::sync::OnceLock<
-    std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<HidEvent>>>,
-> = std::sync::OnceLock::new();
+/// A per-VM HID event queue: the xHCI controller drains it, input sources push to it.
+pub type HidQueue = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<HidEvent>>>;
 
-/// Queue a HID event for the xHCI keyboard/tablet and wake the run loop. No-op if no xHCI exists.
-pub fn inject_hid_event(ev: HidEvent) {
-    #[cfg(feature = "dev-xhci")]
-    if let Some(q) = XHCI_HID.get() {
-        q.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(ev);
-        crate::control::notify_wake();
+/// Push an event onto a VM's HID queue and wake that VM (no-op for a VM without xHCI).
+pub fn inject_hid_event_into(q: &HidQueue, wake: &dyn Fn(), ev: HidEvent) {
+    if let Ok(mut g) = q.lock() {
+        g.push_back(ev);
     }
-    #[cfg(not(feature = "dev-xhci"))]
-    let _ = ev;
+    wake();
 }
 
 pub const EV_SYN: u16 = 0x00;

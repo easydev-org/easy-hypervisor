@@ -1,16 +1,27 @@
-//! KVM implementation of the [`crate::hv`] traits.
+//! KVM backend for the [`crate::hv`] traits.
 //!
-//! This file is the ONLY place that maps `kvm_ioctls` types into the hypervisor-neutral [`Exit`]. A
-//! future backend (mshv / whpx / bare VMX / an easyos `SYS_VCPU_*` capability backend) adds a sibling
-//! file that produces the same [`Exit`] values; the run loop, `CpuIo`, and the device model never see
-//! `kvm_ioctls` directly through this seam.
+//! This file is the ONLY place that maps `kvm_ioctls` / `kvm_bindings` into the neutral
+//! [`crate::hv`] surface. The run loop, the device model and `CpuIo` never see `kvm_ioctls` directly.
+//!
+//! [`KvmHv`] implements [`Hypervisor`], [`KvmVm`] implements [`Vm`] (memory slots, IRQ lines, MSI,
+//! irqfd/ioeventfd, irqchip/PIT/clock state, dynamic MSI routing), and [`KvmVcpu`] implements
+//! [`Vcpu`] + [`VcpuState`]. A second backend (easyos / mshv / whpx / TCG) is a sibling file that
+//! implements the same traits.
+
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use kvm_ioctls::VcpuExit;
 
-use crate::hv::{Exit, IoAccess};
+use crate::hv::{
+    CpuidEntry, Exit, HvError, Hypervisor, IoAccess, IoEventAddr, IrqchipRoute, IrqchipState,
+    MemorySlot, OwnedExit, Vcpu, VcpuDebug, VcpuState, Vm,
+};
+use crate::hv_regs::{LapicState, Msrs, Regs, Sregs};
 
 /// Map a raw KVM exit to the neutral [`Exit`]. Borrowed slices in the KVM exit are re-borrowed with the
-/// same lifetime, so the neutral Exit is valid exactly as long as the KVM one.
+/// same lifetime, so the neutral Exit is valid exactly as long as the KVM one is.
 pub fn from_kvm<'a>(ex: VcpuExit<'a>) -> Exit<'a> {
     match ex {
         VcpuExit::IoIn(port, data) => Exit::Io(IoAccess::PioIn { port, data }),
@@ -79,30 +90,59 @@ mod tests {
     }
 }
 
-// ============================================================================================
-// KVM as one concrete backend of the hv traits
-// ============================================================================================
-//
-// This is what "KVM is just one backend" means in code: `KvmHv`/`KvmVm`/`KvmVcpu` implement the
-// neutral `crate::hv::{Hypervisor, Vm, Vcpu}` traits. A second VMX backend (mshv/whpx/bare-VMX/easyos)
-// implements the SAME traits in a sibling file; the run loop and device model are already written
-// against the traits, so nothing else changes. This wrapper is intentionally thin: it owns a
-// `kvm_ioctls::VmFd` (the existing device setup continues to hold the rich KVM objects), and exists to
-// *prove the seam* and to be the drop-in point when the neutral traits are adopted incrementally.
+fn hv(e: kvm_ioctls::Error) -> HvError {
+    HvError::Backend(e.to_string())
+}
 
-use crate::hv::{HvError, Hypervisor, Vcpu, Vm};
-use kvm_ioctls::{VmFd, VcpuFd};
+/// Convert neutral CPUID entries into a KVM `CpuId` table.
+fn cpuid_to_kvm(entries: &[CpuidEntry]) -> Result<kvm_bindings::CpuId, HvError> {
+    let mut c = kvm_bindings::CpuId::new(entries.len()).map_err(|_| HvError::Backend("cpuid alloc".into()))?;
+    for (slot, e) in c.as_mut_slice().iter_mut().zip(entries.iter()) {
+        *slot = kvm_bindings::kvm_cpuid_entry2 {
+            function: e.function,
+            index: e.index,
+            flags: e.flags,
+            eax: e.eax,
+            ebx: e.ebx,
+            ecx: e.ecx,
+            edx: e.edx,
+            padding: e.padding,
+        };
+    }
+    Ok(c)
+}
+
+fn cpuid_from_kvm(entries: &[kvm_bindings::kvm_cpuid_entry2]) -> Vec<CpuidEntry> {
+    entries
+        .iter()
+        .map(|e| CpuidEntry {
+            function: e.function,
+            index: e.index,
+            flags: e.flags,
+            eax: e.eax,
+            ebx: e.ebx,
+            ecx: e.ecx,
+            edx: e.edx,
+            padding: e.padding,
+        })
+        .collect()
+}
+
+// ============================================================================================
+// KVM hypervisor + VM
+// ============================================================================================
 
 /// A KVM backend conforming to the neutral [`Hypervisor`] trait.
 pub struct KvmHv {
     kvm: kvm_ioctls::Kvm,
+    mperf_fix: bool,
 }
 
 impl KvmHv {
     /// Open `/dev/kvm`.
     pub fn open() -> Result<Self, HvError> {
         kvm_ioctls::Kvm::new()
-            .map(|kvm| KvmHv { kvm })
+            .map(|kvm| KvmHv { kvm, mperf_fix: false })
             .map_err(|e| match e.errno() {
                 libc::ENOENT | libc::ENODEV => {
                     HvError::Unavailable(format!("/dev/kvm unavailable: {e}"))
@@ -110,108 +150,616 @@ impl KvmHv {
                 _ => HvError::Backend(format!("open /dev/kvm: {e}")),
             })
     }
+    /// Open `/dev/kvm` and enable the IA32_MPERF/APERF RDMSR fix-up (macOS) on every vCPU.
+    pub fn open_with_mperf(mperf_fix: bool) -> Result<Self, HvError> {
+        let mut h = Self::open()?;
+        h.mperf_fix = mperf_fix;
+        Ok(h)
+    }
 }
 
 impl Hypervisor for KvmHv {
-    type Vm = KvmVm;
-
     fn name(&self) -> &'static str {
         "kvm"
     }
 
-    fn create_vm(&self, _mem_bytes: u64) -> Result<KvmVm, HvError> {
-        self.kvm
+    fn create_vm(&self, _mem_bytes: u64) -> Result<Box<dyn Vm>, HvError> {
+        let vm = self
+            .kvm
             .create_vm()
-            .map(|vm| KvmVm { vm })
-            .map_err(|e| HvError::Backend(format!("KVM_CREATE_VM: {e}")))
+            .map_err(|e| HvError::Backend(format!("KVM_CREATE_VM: {e}")))?;
+        Ok(Box::new(KvmVm {
+            inner: Arc::new(KvmVmInner {
+                vm,
+                mperf_fix: self.mperf_fix,
+                routing: Mutex::new(IrqRouting::default()),
+            }),
+        }))
     }
+
+    fn max_vcpus(&self) -> i32 {
+        self.kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus)
+    }
+    fn max_vcpu_id(&self) -> i32 {
+        self.kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId)
+    }
+    fn supported_cpuid(&self) -> Result<Vec<CpuidEntry>, HvError> {
+        let c = self
+            .kvm
+            .get_supported_cpuid(256usize)
+            .map_err(|e| HvError::Backend(format!("get_supported_cpuid: {e}")))?;
+        Ok(cpuid_from_kvm(c.as_slice()))
+    }
+    fn msr_index_list(&self) -> Vec<u32> {
+        self.kvm
+            .get_msr_index_list()
+            .map(|l| l.as_slice().to_vec())
+            .unwrap_or_default()
+    }
+}
+
+/// The base + dynamic GSI routing table. Kept per VM (previously on the process-global control
+/// context) so two VMs in one process never share routing state.
+#[derive(Default)]
+struct IrqRouting {
+    base: Vec<kvm_bindings::kvm_irq_routing_entry>,
+    dyn_routes: std::collections::BTreeMap<u32, kvm_bindings::kvm_irq_routing_entry>,
+}
+
+impl IrqRouting {
+    fn install(&self, vm: &kvm_ioctls::VmFd) -> Result<(), HvError> {
+        let mut all = self.base.clone();
+        for e in self.dyn_routes.values() {
+            if let Some(slot) = all.iter_mut().find(|x| x.gsi == e.gsi) {
+                *slot = *e;
+            } else {
+                all.push(*e);
+            }
+        }
+        if all.is_empty() {
+            return Ok(());
+        }
+        let mut routing = kvm_bindings::KvmIrqRouting::new(all.len())
+            .map_err(|_| HvError::Backend("irq routing alloc".into()))?;
+        for (slot, ent) in routing.as_mut_slice().iter_mut().zip(all.iter()) {
+            *slot = *ent;
+        }
+        vm.set_gsi_routing(&routing).map_err(hv)
+    }
+}
+
+struct KvmVmInner {
+    vm: kvm_ioctls::VmFd,
+    mperf_fix: bool,
+    routing: Mutex<IrqRouting>,
 }
 
 /// A KVM VM conforming to [`Vm`].
 pub struct KvmVm {
-    vm: VmFd,
+    inner: Arc<KvmVmInner>,
 }
 
 impl KvmVm {
-    /// Borrow the underlying KVM VM fd (for the existing device-setup path that needs it).
-    pub fn vm_fd(&self) -> &VmFd {
-        &self.vm
+    /// Borrow the underlying KVM VM fd (KVM-specific callers only: diagnostics).
+    pub fn vm_fd(&self) -> &kvm_ioctls::VmFd {
+        &self.inner.vm
+    }
+    /// The raw VM fd (diagnostics).
+    pub fn raw_vm_fd(&self) -> RawFd {
+        self.inner.vm.as_raw_fd()
     }
 }
 
-impl Vm for KvmVm {
-    type Vcpu = KvmVcpu;
+fn evfd_from_fd(fd: RawFd) -> Result<vmm_sys_util::eventfd::EventFd, HvError> {
+    // SAFETY: fd is a live eventfd owned by the caller for the duration of the call; dup gives us
+    // an independently-owned descriptor that EventFd closes on drop (the kernel holds its own
+    // reference to the registered file, so the registration survives).
+    let d = unsafe { libc::dup(fd) };
+    if d < 0 {
+        return Err(HvError::Backend("eventfd dup failed".into()));
+    }
+    // SAFETY: d was just dup'd and is >= 0; EventFd takes ownership.
+    Ok(unsafe { <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(d) })
+}
 
-    fn create_vcpu(&self, id: u32) -> Result<KvmVcpu, HvError> {
-        self.vm
+impl Vm for KvmVm {
+    fn create_vcpu(&self, id: u32) -> Result<Box<dyn Vcpu>, HvError> {
+        let vcpu = self
+            .inner
+            .vm
             .create_vcpu(id as u64)
-            .map(|vcpu| KvmVcpu {
-                vcpu,
-                is_bsp: id == 0,
-                reset_gen_seen: crate::control::active().reset_gen.load(std::sync::atomic::Ordering::SeqCst),
-                ctl: crate::control::active(),
-                mperf_fix: crate::control::MPERF_FIX.load(std::sync::atomic::Ordering::Relaxed),
-            })
-            .map_err(|e| HvError::Backend(format!("KVM_CREATE_VCPU: {e}")))
+            .map_err(|e| HvError::Backend(format!("KVM_CREATE_VCPU: {e}")))?;
+        Ok(Box::new(KvmVcpu {
+            vcpu,
+            vm: self.inner.clone(),
+            is_bsp: id == 0,
+            reset_gen_seen: 0,
+            ctl: None,
+            mperf_fix: self.inner.mperf_fix,
+        }))
+    }
+
+    fn set_memory_slot(&self, slot: MemorySlot) -> Result<(), HvError> {
+        let region = kvm_bindings::kvm_userspace_memory_region {
+            slot: slot.slot,
+            guest_phys_addr: slot.guest_phys_addr,
+            memory_size: slot.memory_size,
+            userspace_addr: slot.userspace_addr,
+            flags: slot.flags,
+        };
+        // SAFETY: `region` describes guest memory owned by the VM for its lifetime; KVM reads the
+        // descriptor during the call only.
+        unsafe { self.inner.vm.set_user_memory_region(region) }.map_err(hv)
+    }
+
+    fn set_irq_line(&self, gsi: u32, level: bool) -> Result<(), HvError> {
+        self.inner.vm.set_irq_line(gsi, level).map_err(hv)
+    }
+
+    fn signal_msi(&self, addr: u64, data: u32) -> Result<(), HvError> {
+        let msi = kvm_bindings::kvm_msi {
+            address_lo: (addr & 0xffff_ffff) as u32,
+            address_hi: (addr >> 32) as u32,
+            data,
+            flags: 0,
+            devid: 0,
+            pad: [0; 12],
+        };
+        self.inner.vm.signal_msi(msi).map(|_| ()).map_err(hv)
+    }
+
+    fn register_irqfd(&self, fd: RawFd, gsi: u32) -> Result<(), HvError> {
+        let efd = evfd_from_fd(fd)?;
+        self.inner.vm.register_irqfd(&efd, gsi).map_err(hv)
+    }
+    fn unregister_irqfd(&self, fd: RawFd, gsi: u32) -> Result<(), HvError> {
+        let efd = evfd_from_fd(fd)?;
+        self.inner.vm.unregister_irqfd(&efd, gsi).map_err(hv)
+    }
+    fn register_ioevent(&self, fd: RawFd, addr: IoEventAddr, datamatch: u16) -> Result<(), HvError> {
+        let efd = evfd_from_fd(fd)?;
+        let a = match addr {
+            IoEventAddr::Pio(p) => kvm_ioctls::IoEventAddress::Pio(p),
+            IoEventAddr::Mmio(m) => kvm_ioctls::IoEventAddress::Mmio(m),
+        };
+        self.inner
+            .vm
+            .register_ioevent(&efd, &a, datamatch)
+            .map_err(hv)
+    }
+    fn unregister_ioevent(&self, fd: RawFd, addr: IoEventAddr, datamatch: u16) -> Result<(), HvError> {
+        let efd = evfd_from_fd(fd)?;
+        let a = match addr {
+            IoEventAddr::Pio(p) => kvm_ioctls::IoEventAddress::Pio(p),
+            IoEventAddr::Mmio(m) => kvm_ioctls::IoEventAddress::Mmio(m),
+        };
+        self.inner
+            .vm
+            .unregister_ioevent(&efd, &a, datamatch)
+            .map_err(hv)
+    }
+
+    fn set_msi_route(&self, gsi: u32, addr: u64, data: u32) -> Result<(), HvError> {
+        let mut entry: kvm_bindings::kvm_irq_routing_entry = Default::default();
+        entry.gsi = gsi;
+        entry.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
+        entry.u.msi = kvm_bindings::kvm_irq_routing_msi {
+            address_lo: (addr & 0xffff_ffff) as u32,
+            address_hi: (addr >> 32) as u32,
+            data,
+            ..Default::default()
+        };
+        let r = self.inner.routing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = r;
+        guard.dyn_routes.insert(gsi, entry);
+        guard.install(&self.inner.vm)
+    }
+    fn remove_msi_route(&self, gsi: u32) -> Result<(), HvError> {
+        let mut r = self.inner.routing.lock().unwrap_or_else(|e| e.into_inner());
+        r.dyn_routes.remove(&gsi);
+        r.install(&self.inner.vm)
+    }
+    fn set_base_routes(&self, routes: Vec<IrqchipRoute>) {
+        let mut entries: Vec<kvm_bindings::kvm_irq_routing_entry> = Vec::with_capacity(routes.len());
+        for r in routes {
+            let mut e: kvm_bindings::kvm_irq_routing_entry = Default::default();
+            match r {
+                IrqchipRoute::Irqchip { gsi, chip, pin } => {
+                    e.gsi = gsi;
+                    e.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
+                    e.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
+                        irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip: chip, pin },
+                    };
+                }
+                IrqchipRoute::Msi { gsi, addr, data } => {
+                    e.gsi = gsi;
+                    e.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
+                    e.u.msi = kvm_bindings::kvm_irq_routing_msi {
+                        address_lo: (addr & 0xffff_ffff) as u32,
+                        address_hi: (addr >> 32) as u32,
+                        data,
+                        ..Default::default()
+                    };
+                }
+            }
+            entries.push(e);
+        }
+        // Install the full table now (so KVM has the routing before the first vCPU runs) and keep
+        // it as the base for later dynamic updates.
+        let mut r = self.inner.routing.lock().unwrap_or_else(|e| e.into_inner());
+        r.base = entries.clone();
+        if let Err(e) = r.install(&self.inner.vm) {
+            tracing::warn!(err = %e, "set_gsi_routing failed");
+        }
+    }
+
+    fn get_irqchip_state(&self, kind: u32) -> Result<IrqchipState, HvError> {
+        let mut c: kvm_bindings::kvm_irqchip = Default::default();
+        c.chip_id = match kind {
+            crate::hv::IRQCHIP_KIND_PIC_MASTER => kvm_bindings::KVM_IRQCHIP_PIC_MASTER,
+            crate::hv::IRQCHIP_KIND_PIC_SLAVE => kvm_bindings::KVM_IRQCHIP_PIC_SLAVE,
+            crate::hv::IRQCHIP_KIND_IOAPIC => kvm_bindings::KVM_IRQCHIP_IOAPIC,
+            _ => return Err(HvError::Backend("unknown irqchip kind".into())),
+        };
+        self.inner.vm.get_irqchip(&mut c).map_err(hv)?;
+        // SAFETY: kvm_irqchip is a plain-old-data struct; serialize its raw bytes.
+        let n = std::mem::size_of::<kvm_bindings::kvm_irqchip>();
+        Ok(unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, n) }.to_vec())
+    }
+    fn set_irqchip_state(&self, _kind: u32, state: &[u8]) -> Result<(), HvError> {
+        let n = std::mem::size_of::<kvm_bindings::kvm_irqchip>();
+        if state.len() != n {
+            return Err(HvError::Backend("bad irqchip state size".into()));
+        }
+        // SAFETY: state is n bytes copied from a KVM_GET_IRQCHIP result; KVM_SET_IRQCHIP only reads it.
+        let c: kvm_bindings::kvm_irqchip = unsafe { std::ptr::read_unaligned(state.as_ptr() as *const _) };
+        self.inner.vm.set_irqchip(&c).map_err(hv)
+    }
+    fn get_pit_state(&self) -> Result<Vec<u8>, HvError> {
+        let p = self.inner.vm.get_pit2().map_err(hv)?;
+        // SAFETY: kvm_pit_state2 is POD; serialize its raw bytes.
+        let n = std::mem::size_of::<kvm_bindings::kvm_pit_state2>();
+        Ok(unsafe { std::slice::from_raw_parts(&p as *const _ as *const u8, n) }.to_vec())
+    }
+    fn set_pit_state(&self, state: &[u8]) -> Result<(), HvError> {
+        let n = std::mem::size_of::<kvm_bindings::kvm_pit_state2>();
+        if state.len() != n {
+            return Err(HvError::Backend("bad pit state size".into()));
+        }
+        // SAFETY: state was produced by KVM_GET_PIT2; KVM_SET_PIT2 only reads it.
+        let p: kvm_bindings::kvm_pit_state2 = unsafe { std::ptr::read_unaligned(state.as_ptr() as *const _) };
+        self.inner.vm.set_pit2(&p).map_err(hv)
+    }
+    fn get_clock_state(&self) -> Result<Vec<u8>, HvError> {
+        let c = self.inner.vm.get_clock().map_err(hv)?;
+        // SAFETY: kvm_clock_data is POD; serialize its raw bytes.
+        let n = std::mem::size_of::<kvm_bindings::kvm_clock_data>();
+        Ok(unsafe { std::slice::from_raw_parts(&c as *const _ as *const u8, n) }.to_vec())
+    }
+    fn set_clock_state(&self, state: &[u8]) -> Result<(), HvError> {
+        let n = std::mem::size_of::<kvm_bindings::kvm_clock_data>();
+        if state.len() != n {
+            return Err(HvError::Backend("bad clock state size".into()));
+        }
+        // SAFETY: state was produced by KVM_GET_CLOCK; KVM_SET_CLOCK only reads it.
+        let c: kvm_bindings::kvm_clock_data = unsafe { std::ptr::read_unaligned(state.as_ptr() as *const _) };
+        self.inner.vm.set_clock(&c).map_err(hv)
+    }
+    fn guest_clock_ns(&self) -> Option<u64> {
+        self.inner.vm.get_clock().ok().map(|c| c.clock)
+    }
+    fn vcpu_from_raw_fd(&self, fd: RawFd) -> Result<Box<dyn Vcpu>, HvError> {
+        // SAFETY: fd is a dup of a live vCPU fd owned by the caller; create_vcpu_from_rawfd takes
+        // ownership and mmaps its kvm_run page via the VM fd.
+        let vcpu = unsafe { self.inner.vm.create_vcpu_from_rawfd(fd) }
+            .map_err(|e| HvError::Backend(format!("create_vcpu_from_rawfd: {e}")))?;
+        Ok(Box::new(KvmVcpu {
+            vcpu,
+            vm: self.inner.clone(),
+            is_bsp: false,
+            reset_gen_seen: 0,
+            ctl: None,
+            mperf_fix: self.inner.mperf_fix,
+        }))
+    }
+    fn raw_id(&self) -> i64 {
+        self.inner.vm.as_raw_fd() as i64
+    }
+    fn tsc_deadline_timer(&self) -> bool {
+        self.inner
+            .vm
+            .check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer)
+            > 0
+    }
+
+    fn init_irqchip(&self, cfg: &crate::hv::IrqchipConfig) -> Result<(), HvError> {
+        let vm = &self.inner.vm;
+        // Order: identity map + real-mode TSS BEFORE split-irqchip (qemu/CH order).
+        if cfg.split {
+            let _ = vm.set_identity_map_address(0xfffb_c000);
+            let _ = vm.set_tss_address(0xfffb_d000);
+            let mut caps: kvm_bindings::kvm_enable_cap = Default::default();
+            caps.cap = kvm_bindings::KVM_CAP_SPLIT_IRQCHIP;
+            caps.args[0] = 24;
+            vm.enable_cap(&caps)
+                .map_err(|e| HvError::Backend(format!("SPLIT_IRQCHIP: {e}")))?;
+            tracing::info!("KVM_CAP_SPLIT_IRQCHIP enabled (userspace IOAPIC, 24 lines)");
+        } else {
+            vm.create_irq_chip().map_err(hv)?;
+        }
+        // x2APIC API (32-bit ids) + max vcpu id cap.
+        {
+            let mut cap: kvm_bindings::kvm_enable_cap = Default::default();
+            cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
+            cap.args[0] = 0b11;
+            match vm.enable_cap(&cap) {
+                Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
+                Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
+            }
+            let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
+            cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
+            cap2.args[0] = cfg.max_vcpu_id.max(1);
+            match vm.enable_cap(&cap2) {
+                Ok(()) => tracing::info!(max_vcpu_id = cap2.args[0], "KVM_CAP_MAX_VCPU_ID enabled"),
+                Err(e) => tracing::warn!(max_vcpu_id = cap2.args[0], err = %e, "KVM_CAP_MAX_VCPU_ID enable failed"),
+            }
+        }
+        // Create IRQ chip PIT only on the in-kernel-irqchip path.
+        if cfg.pit && !cfg.split {
+            let mut pit = kvm_bindings::kvm_pit_config::default();
+            pit.flags = kvm_bindings::KVM_PIT_SPEAKER_DUMMY;
+            vm.create_pit2(pit).map_err(hv)?;
+        }
+        // Base GSI routes.
+        let mut routes: Vec<IrqchipRoute> = Vec::new();
+        if !cfg.split {
+            // GSI 0 -> IOAPIC pin 2; GSI 2 unrouted; every other GSI i -> pin i. Plus the PIC
+            // legacy routes (master 0..7, slave 8..15, skip 2).
+            for i in 0..24u32 {
+                if i == 2 {
+                    continue;
+                }
+                let pin = if i == 0 { 2 } else { i };
+                routes.push(IrqchipRoute::Irqchip { gsi: i, chip: 2, pin });
+            }
+            for i in 0..16u32 {
+                if i == 2 {
+                    continue;
+                }
+                let (chip, pin) = if i < 8 { (0, i) } else { (1, i - 8) };
+                routes.push(IrqchipRoute::Irqchip { gsi: i, chip, pin });
+            }
+        } else {
+            // Split: reserve one MSI route per GSI 0..23 (address/data 0; per-call KVM_SIGNAL_MSI).
+            for gsi in 0..24u32 {
+                routes.push(IrqchipRoute::Msi { gsi, addr: 0, data: 0 });
+            }
+        }
+        // Install the base table and keep it for later dynamic routes.
+        {
+            let mut r = self.inner.routing.lock().unwrap_or_else(|e| e.into_inner());
+            let mut entries: Vec<kvm_bindings::kvm_irq_routing_entry> = Vec::with_capacity(routes.len());
+            for rt in &routes {
+                let mut e: kvm_bindings::kvm_irq_routing_entry = Default::default();
+                match *rt {
+                    IrqchipRoute::Irqchip { gsi, chip, pin } => {
+                        e.gsi = gsi;
+                        e.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
+                        e.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
+                            irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip: chip, pin },
+                        };
+                    }
+                    IrqchipRoute::Msi { gsi, addr, data } => {
+                        e.gsi = gsi;
+                        e.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
+                        e.u.msi = kvm_bindings::kvm_irq_routing_msi {
+                            address_lo: (addr & 0xffff_ffff) as u32,
+                            address_hi: (addr >> 32) as u32,
+                            data,
+                            ..Default::default()
+                        };
+                    }
+                }
+                entries.push(e);
+            }
+            r.base = entries;
+            r.install(vm)?;
+        }
+        // qemu reads the KVM clock after creating the irqchip (initialises the clock subsystem).
+        let _ = vm.get_clock();
+        let _ = cfg.x2apic;
+        Ok(())
+    }
+}
+
+// ============================================================================================
+// KVM vCPU state + execution
+// ============================================================================================
+
+/// KVM vCPU state views. Free functions over `&VcpuFd` so both the running `KvmVcpu` and the
+/// parked state handle (`KvmVcpuHandle`) share one implementation.
+fn state_get_regs(vcpu: &kvm_ioctls::VcpuFd) -> Result<Regs, HvError> {
+    let k = vcpu.get_regs().map_err(hv)?;
+    Ok((&k).into())
+}
+fn state_set_regs(vcpu: &kvm_ioctls::VcpuFd, regs: &Regs) -> Result<(), HvError> {
+    let k: kvm_bindings::kvm_regs = regs.into();
+    vcpu.set_regs(&k).map_err(hv)
+}
+fn state_get_sregs(vcpu: &kvm_ioctls::VcpuFd) -> Result<Sregs, HvError> {
+    let k = vcpu.get_sregs().map_err(hv)?;
+    Ok((&k).into())
+}
+fn state_set_sregs(vcpu: &kvm_ioctls::VcpuFd, sregs: &Sregs) -> Result<(), HvError> {
+    let k: kvm_bindings::kvm_sregs = sregs.into();
+    vcpu.set_sregs(&k).map_err(hv)
+}
+fn state_get_fpu(vcpu: &kvm_ioctls::VcpuFd) -> Result<crate::hv_regs::Fpu, HvError> {
+    let k = vcpu.get_fpu().map_err(hv)?;
+    Ok((&k).into())
+}
+fn state_set_fpu(vcpu: &kvm_ioctls::VcpuFd, fpu: &crate::hv_regs::Fpu) -> Result<(), HvError> {
+    let k: kvm_bindings::kvm_fpu = fpu.into();
+    vcpu.set_fpu(&k).map_err(hv)
+}
+fn state_get_lapic(vcpu: &kvm_ioctls::VcpuFd) -> Result<LapicState, HvError> {
+    let k = vcpu.get_lapic().map_err(hv)?;
+    Ok((&k).into())
+}
+fn state_set_lapic(vcpu: &kvm_ioctls::VcpuFd, lapic: &LapicState) -> Result<(), HvError> {
+    let k: kvm_bindings::kvm_lapic_state = lapic.into();
+    vcpu.set_lapic(&k).map_err(hv)
+}
+fn state_get_msrs(vcpu: &kvm_ioctls::VcpuFd, msrs: &mut Msrs) -> Result<usize, HvError> {
+    let mut k = crate::hv_regs::msrs_to_kvm(msrs)
+        .ok_or_else(|| HvError::Backend("msrs alloc".into()))?;
+    let n = vcpu.get_msrs(&mut k).map_err(hv)?;
+    for (dst, src) in msrs.as_mut_slice().iter_mut().zip(k.as_slice()) {
+        dst.data = src.data;
+    }
+    Ok(n)
+}
+fn state_set_msrs(vcpu: &kvm_ioctls::VcpuFd, msrs: &Msrs) -> Result<(), HvError> {
+    let k = crate::hv_regs::msrs_to_kvm(msrs)
+        .ok_or_else(|| HvError::Backend("msrs alloc".into()))?;
+    vcpu.set_msrs(&k).map(|_| ()).map_err(hv)
+}
+
+/// A parked-vCPU state handle (an independent KVM vCPU fd used only outside `run`).
+pub struct KvmVcpuHandle {
+    vcpu: kvm_ioctls::VcpuFd,
+}
+
+impl VcpuState for KvmVcpuHandle {
+    fn get_regs(&mut self) -> Result<Regs, HvError> { state_get_regs(&self.vcpu) }
+    fn set_regs(&mut self, regs: &Regs) -> Result<(), HvError> { state_set_regs(&self.vcpu, regs) }
+    fn get_sregs(&mut self) -> Result<Sregs, HvError> { state_get_sregs(&self.vcpu) }
+    fn set_sregs(&mut self, sregs: &Sregs) -> Result<(), HvError> { state_set_sregs(&self.vcpu, sregs) }
+    fn get_fpu(&mut self) -> Result<crate::hv_regs::Fpu, HvError> { state_get_fpu(&self.vcpu) }
+    fn set_fpu(&mut self, fpu: &crate::hv_regs::Fpu) -> Result<(), HvError> { state_set_fpu(&self.vcpu, fpu) }
+    fn get_lapic(&mut self) -> Result<LapicState, HvError> { state_get_lapic(&self.vcpu) }
+    fn set_lapic(&mut self, lapic: &LapicState) -> Result<(), HvError> { state_set_lapic(&self.vcpu, lapic) }
+    fn get_msrs(&mut self, msrs: &mut Msrs) -> Result<usize, HvError> { state_get_msrs(&self.vcpu, msrs) }
+    fn set_msrs(&mut self, msrs: &Msrs) -> Result<(), HvError> { state_set_msrs(&self.vcpu, msrs) }
+    fn get_xsave(&mut self) -> Result<Vec<u8>, HvError> {
+        let x = self.vcpu.get_xsave().map_err(hv)?;
+        // SAFETY: kvm_xsave is POD; copy its bytes.
+        let n = std::mem::size_of::<kvm_bindings::kvm_xsave>();
+        Ok(unsafe { std::slice::from_raw_parts(&x as *const _ as *const u8, n) }.to_vec())
+    }
+    fn set_xsave(&mut self, xsave: &[u8]) -> Result<(), HvError> {
+        let n = std::mem::size_of::<kvm_bindings::kvm_xsave>();
+        if xsave.len() != n {
+            return Err(HvError::Backend("bad xsave size".into()));
+        }
+        // SAFETY: xsave is n bytes captured from KVM_GET_XSAVE; KVM_SET_XSAVE only reads it.
+        let xs: kvm_bindings::kvm_xsave = unsafe { std::ptr::read_unaligned(xsave.as_ptr() as *const _) };
+        // SAFETY: xs is a valid kvm_xsave.
+        unsafe { self.vcpu.set_xsave(&xs) }.map_err(hv)
+    }
+    fn get_xcr0(&mut self) -> Result<u64, HvError> {
+        let xcrs = self.vcpu.get_xcrs().map_err(hv)?;
+        Ok(xcrs
+            .xcrs
+            .iter()
+            .take(xcrs.nr_xcrs as usize)
+            .find(|x| x.xcr == 0)
+            .map(|x| x.value)
+            .unwrap_or(0))
+    }
+    fn set_xcr0(&mut self, value: u64) -> Result<(), HvError> {
+        let mut xcrs = self.vcpu.get_xcrs().map_err(hv)?;
+        if let Some(x) = xcrs.xcrs.iter_mut().find(|x| x.xcr == 0) {
+            x.value = value;
+        }
+        self.vcpu.set_xcrs(&xcrs).map_err(hv)
+    }
+    fn get_mp_state(&mut self) -> Result<u32, HvError> {
+        Ok(self.vcpu.get_mp_state().map_err(hv)?.mp_state)
+    }
+    fn set_mp_state(&mut self, state: u32) -> Result<(), HvError> {
+        self.vcpu
+            .set_mp_state(kvm_bindings::kvm_mp_state { mp_state: state })
+            .map_err(hv)
+    }
+    fn set_cpuid(&mut self, entries: &[CpuidEntry]) -> Result<(), HvError> {
+        let c = cpuid_to_kvm(entries)?;
+        self.vcpu.set_cpuid2(&c).map_err(hv)
+    }
+    fn get_tsc_khz(&mut self) -> Result<u32, HvError> {
+        self.vcpu.get_tsc_khz().map_err(hv)
+    }
+    fn set_tsc_khz(&mut self, khz: u32) -> Result<(), HvError> {
+        self.vcpu.set_tsc_khz(khz).map_err(hv)
+    }
+    fn reset_vcpu_events(&mut self) -> Result<(), HvError> {
+        self.vcpu
+            .set_vcpu_events(&kvm_bindings::kvm_vcpu_events::default())
+            .map_err(hv)
+    }
+    fn reset_debug_regs(&mut self) -> Result<(), HvError> {
+        self.vcpu
+            .set_debug_regs(&kvm_bindings::kvm_debugregs::default())
+            .map_err(hv)
+    }
+    fn set_vapic_addr(&mut self, gpa: u64) -> Result<(), HvError> {
+        const KVM_SET_VAPIC_ADDR: libc::c_ulong = 0xae93;
+        // SAFETY: vcpu fd is valid; arg points to a u64 that lives for the ioctl.
+        let rc = unsafe {
+            libc::ioctl(self.vcpu.as_raw_fd(), KVM_SET_VAPIC_ADDR as _, &gpa as *const u64)
+        };
+        if rc == 0 { Ok(()) } else { Err(HvError::Backend("KVM_SET_VAPIC_ADDR failed".into())) }
+    }
+    fn set_debug(&mut self, kind: u8, addr: u64, block_irqs: bool) -> Result<(), HvError> {
+        let dbg = match kind {
+            0 => kvm_bindings::kvm_guest_debug {
+                control: 0,
+                pad: 0,
+                arch: kvm_bindings::kvm_guest_debug_arch { debugreg: [0; 8] },
+            },
+            1 => kvm_bindings::kvm_guest_debug {
+                control: kvm_bindings::KVM_GUESTDBG_ENABLE
+                    | kvm_bindings::KVM_GUESTDBG_USE_HW_BP,
+                pad: 0,
+                arch: kvm_bindings::kvm_guest_debug_arch {
+                    debugreg: [addr, 0, 0, 0, 0, 0, 0, 0x1],
+                },
+            },
+            _ => kvm_bindings::kvm_guest_debug {
+                control: kvm_bindings::KVM_GUESTDBG_ENABLE
+                    | kvm_bindings::KVM_GUESTDBG_SINGLESTEP
+                    | if block_irqs { kvm_bindings::KVM_GUESTDBG_BLOCKIRQ } else { 0 },
+                pad: 0,
+                arch: kvm_bindings::kvm_guest_debug_arch { debugreg: [0; 8] },
+            },
+        };
+        self.vcpu.set_guest_debug(&dbg).map_err(hv)
     }
 }
 
 /// A KVM vCPU conforming to [`Vcpu`].
 pub struct KvmVcpu {
-    vcpu: VcpuFd,
+    vcpu: kvm_ioctls::VcpuFd,
+    vm: Arc<KvmVmInner>,
     /// True for the boot CPU (vCPU 0). Only the BSP jumps to the firmware reset vector on a
     /// guest-requested warm reset (0xCF9); APs are parked in KVM_MP_STATE_UNINITIALIZED instead and
     /// wait for the BSP's INIT/SIPI, exactly as qemu's machine reset does.
     is_bsp: bool,
     /// Last RESET_GEN this vCPU has acted on (AP warm-reset bookkeeping).
     reset_gen_seen: u64,
-    /// Per-VM control context (reset generation / device-reset flag).
-    ctl: std::sync::Arc<crate::control::VmContext>,
+    /// Per-VM control context (reset generation / device-reset flag), installed by the run loop.
+    ctl: Option<Arc<crate::control::VmContext>>,
     /// Answer forwarded IA32_MPERF/APERF (0xE7/0xE8) RDMSR with a monotonic value (macOS XNU
     /// derives the CPU/TSC frequency from them), and accept/ignore the matching WRMSR.
     mperf_fix: bool,
 }
 
 impl KvmVcpu {
-    /// Wrap an existing KVM vCPU fd (used to run an already-configured AP through the generic loop).
-    pub fn from_vcpu_fd(vcpu: VcpuFd, ctl: std::sync::Arc<crate::control::VmContext>) -> Self {
-        let reset_gen_seen = ctl.reset_gen.load(std::sync::atomic::Ordering::SeqCst);
-        KvmVcpu {
-            vcpu,
-            is_bsp: true,
-            reset_gen_seen,
-            ctl,
-            mperf_fix: crate::control::MPERF_FIX.load(std::sync::atomic::Ordering::Relaxed),
-        }
-    }
-    /// Wrap an AP vCPU fd (not the BSP: never jumps to the reset vector; parks on warm reset).
-    pub fn from_ap_vcpu_fd(vcpu: VcpuFd, ctl: std::sync::Arc<crate::control::VmContext>) -> Self {
-        let reset_gen_seen = ctl.reset_gen.load(std::sync::atomic::Ordering::SeqCst);
-        KvmVcpu {
-            vcpu,
-            is_bsp: false,
-            reset_gen_seen,
-            ctl,
-            mperf_fix: crate::control::MPERF_FIX.load(std::sync::atomic::Ordering::Relaxed),
-        }
-    }
-    /// Enable the IA32_MPERF/APERF RDMSR fix-up (macOS). Disabled by default.
-    pub fn set_mperf_fix(&mut self, on: bool) {
-        self.mperf_fix = on;
-    }
-    /// Borrow the underlying KVM vCPU fd.
-    pub fn vcpu_fd(&self) -> &VcpuFd {
-        &self.vcpu
-    }
-    /// Mutable borrow, for setup (regs/sregs/cpuid) by the existing path.
-    pub fn vcpu_fd_mut(&mut self) -> &mut VcpuFd {
-        &mut self.vcpu
-    }
 
     /// Reset this vCPU to the x86 power-on/reset state and jump to the firmware reset vector
     /// (CS:base 0xFFFF0000, EIP 0xFFF0 => linear 0xFFFFFFF0). Operates on an already-running vCPU
     /// for a warm reboot (guest wrote 0xCF9). Mirrors the firmware reset setup.
-    fn reset_to_vector(&mut self) -> Result<(), kvm_ioctls::Error> {
+    fn reset_to_vector_inner(&mut self) -> Result<(), kvm_ioctls::Error> {
         let mut s = self.vcpu.get_sregs()?;
         s.cs.base = 0xFFFF_0000;
         s.cs.limit = 0xFFFF;
@@ -253,7 +801,6 @@ impl KvmVcpu {
         r.rip = 0xFFF0;
         r.rflags = 0x2;
         self.vcpu.set_regs(&r)?;
-        // (device-model reset happens on the guest's 0xCF9 write itself, see device_io.rs)
         if self.is_bsp {
             let mp = kvm_bindings::kvm_mp_state {
                 mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE,
@@ -266,30 +813,28 @@ impl KvmVcpu {
     /// Perform a guest-requested warm reset (0xCF9) if one is pending. Called at the top of run()
     /// so we hold `&mut self.vcpu` with no borrow conflict.
     fn maybe_warm_reset(&mut self) {
+        let Some(ctl) = self.ctl.clone() else { return };
         if self.is_bsp {
-            if !self.ctl.take_reset() {
+            if !ctl.take_reset() {
                 return;
             }
-            match self.reset_to_vector() {
+            match self.reset_to_vector_inner() {
                 Ok(()) => tracing::info!("system reset: vCPU -> firmware reset vector (0xFFFFFFF0)"),
                 Err(e) => tracing::warn!(err = %e, "warm reset failed"),
             }
-            // Signal the BSP loop that a guest reset occurred, so it resets the device model too.
-            self.ctl.device_reset_pending
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            self.reset_gen_seen = self.ctl.reset_gen.load(std::sync::atomic::Ordering::SeqCst);
+            ctl.device_reset_pending
+                .store(true, Ordering::SeqCst);
+            self.reset_gen_seen = ctl.reset_gen.load(Ordering::SeqCst);
             return;
         }
         // AP: on a new warm-reset generation, drop out of the old kernel and enter the KVM
         // "uninitialized" MP state. KVM_RUN then blocks until the BSP's INIT/SIPI brings this AP
         // back up; without this the AP kept executing the pre-reset kernel concurrently with the
         // re-booted firmware (the AMD CI failure: stale kernel activity interleaved with OVMF).
-        let gen = self.ctl.reset_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let gen = ctl.reset_gen.load(Ordering::SeqCst);
         if gen != self.reset_gen_seen {
             self.reset_gen_seen = gen;
-            // Also reset architectural state so nothing stale leaks into the new boot before the
-            // BSP's INIT arrives.
-            let _ = self.reset_to_vector();
+            let _ = self.reset_to_vector_inner();
             let mp = kvm_bindings::kvm_mp_state {
                 mp_state: kvm_bindings::KVM_MP_STATE_UNINITIALIZED,
             };
@@ -308,10 +853,128 @@ fn mperf_value() -> u64 {
     T.fetch_add(1000, std::sync::atomic::Ordering::Relaxed)
 }
 
+impl VcpuState for KvmVcpu {
+    fn get_regs(&mut self) -> Result<Regs, HvError> { state_get_regs(&self.vcpu) }
+    fn set_regs(&mut self, regs: &Regs) -> Result<(), HvError> { state_set_regs(&self.vcpu, regs) }
+    fn get_sregs(&mut self) -> Result<Sregs, HvError> { state_get_sregs(&self.vcpu) }
+    fn set_sregs(&mut self, sregs: &Sregs) -> Result<(), HvError> { state_set_sregs(&self.vcpu, sregs) }
+    fn get_fpu(&mut self) -> Result<crate::hv_regs::Fpu, HvError> { state_get_fpu(&self.vcpu) }
+    fn set_fpu(&mut self, fpu: &crate::hv_regs::Fpu) -> Result<(), HvError> { state_set_fpu(&self.vcpu, fpu) }
+    fn get_lapic(&mut self) -> Result<LapicState, HvError> { state_get_lapic(&self.vcpu) }
+    fn set_lapic(&mut self, lapic: &LapicState) -> Result<(), HvError> { state_set_lapic(&self.vcpu, lapic) }
+    fn get_msrs(&mut self, msrs: &mut Msrs) -> Result<usize, HvError> { state_get_msrs(&self.vcpu, msrs) }
+    fn set_msrs(&mut self, msrs: &Msrs) -> Result<(), HvError> { state_set_msrs(&self.vcpu, msrs) }
+    fn get_xsave(&mut self) -> Result<Vec<u8>, HvError> {
+        let x = self.vcpu.get_xsave().map_err(hv)?;
+        let n = std::mem::size_of::<kvm_bindings::kvm_xsave>();
+        Ok(unsafe { std::slice::from_raw_parts(&x as *const _ as *const u8, n) }.to_vec())
+    }
+    fn set_xsave(&mut self, xsave: &[u8]) -> Result<(), HvError> {
+        let n = std::mem::size_of::<kvm_bindings::kvm_xsave>();
+        if xsave.len() != n {
+            return Err(HvError::Backend("bad xsave size".into()));
+        }
+        let xs: kvm_bindings::kvm_xsave = unsafe { std::ptr::read_unaligned(xsave.as_ptr() as *const _) };
+        unsafe { self.vcpu.set_xsave(&xs) }.map_err(hv)
+    }
+    fn get_xcr0(&mut self) -> Result<u64, HvError> {
+        let xcrs = self.vcpu.get_xcrs().map_err(hv)?;
+        Ok(xcrs
+            .xcrs
+            .iter()
+            .take(xcrs.nr_xcrs as usize)
+            .find(|x| x.xcr == 0)
+            .map(|x| x.value)
+            .unwrap_or(0))
+    }
+    fn set_xcr0(&mut self, value: u64) -> Result<(), HvError> {
+        let mut xcrs = self.vcpu.get_xcrs().map_err(hv)?;
+        if let Some(x) = xcrs.xcrs.iter_mut().find(|x| x.xcr == 0) {
+            x.value = value;
+        }
+        self.vcpu.set_xcrs(&xcrs).map_err(hv)
+    }
+    fn get_mp_state(&mut self) -> Result<u32, HvError> {
+        Ok(self.vcpu.get_mp_state().map_err(hv)?.mp_state)
+    }
+    fn set_mp_state(&mut self, state: u32) -> Result<(), HvError> {
+        self.vcpu
+            .set_mp_state(kvm_bindings::kvm_mp_state { mp_state: state })
+            .map_err(hv)
+    }
+    fn set_cpuid(&mut self, entries: &[CpuidEntry]) -> Result<(), HvError> {
+        let c = cpuid_to_kvm(entries)?;
+        self.vcpu.set_cpuid2(&c).map_err(hv)
+    }
+    fn get_tsc_khz(&mut self) -> Result<u32, HvError> {
+        self.vcpu.get_tsc_khz().map_err(hv)
+    }
+    fn set_tsc_khz(&mut self, khz: u32) -> Result<(), HvError> {
+        self.vcpu.set_tsc_khz(khz).map_err(hv)
+    }
+    fn reset_vcpu_events(&mut self) -> Result<(), HvError> {
+        self.vcpu
+            .set_vcpu_events(&kvm_bindings::kvm_vcpu_events::default())
+            .map_err(hv)
+    }
+    fn reset_debug_regs(&mut self) -> Result<(), HvError> {
+        self.vcpu
+            .set_debug_regs(&kvm_bindings::kvm_debugregs::default())
+            .map_err(hv)
+    }
+    fn set_vapic_addr(&mut self, gpa: u64) -> Result<(), HvError> {
+        const KVM_SET_VAPIC_ADDR: libc::c_ulong = 0xae93;
+        // SAFETY: vcpu fd is valid; arg points to a u64 that lives for the ioctl.
+        let rc = unsafe {
+            libc::ioctl(self.vcpu.as_raw_fd(), KVM_SET_VAPIC_ADDR as _, &gpa as *const u64)
+        };
+        if rc == 0 { Ok(()) } else { Err(HvError::Backend("KVM_SET_VAPIC_ADDR failed".into())) }
+    }
+    fn set_debug(&mut self, kind: u8, addr: u64, block_irqs: bool) -> Result<(), HvError> {
+        let dbg = match kind {
+            0 => kvm_bindings::kvm_guest_debug {
+                control: 0,
+                pad: 0,
+                arch: kvm_bindings::kvm_guest_debug_arch { debugreg: [0; 8] },
+            },
+            1 => kvm_bindings::kvm_guest_debug {
+                control: kvm_bindings::KVM_GUESTDBG_ENABLE
+                    | kvm_bindings::KVM_GUESTDBG_USE_HW_BP,
+                pad: 0,
+                arch: kvm_bindings::kvm_guest_debug_arch {
+                    debugreg: [addr, 0, 0, 0, 0, 0, 0, 0x1],
+                },
+            },
+            _ => kvm_bindings::kvm_guest_debug {
+                control: kvm_bindings::KVM_GUESTDBG_ENABLE
+                    | kvm_bindings::KVM_GUESTDBG_SINGLESTEP
+                    | if block_irqs { kvm_bindings::KVM_GUESTDBG_BLOCKIRQ } else { 0 },
+                pad: 0,
+                arch: kvm_bindings::kvm_guest_debug_arch { debugreg: [0; 8] },
+            },
+        };
+        self.vcpu.set_guest_debug(&dbg).map_err(hv)
+    }
+}
+
 impl Vcpu for KvmVcpu {
-    fn run(&mut self) -> Result<crate::hv::Exit<'_>, HvError> {
+    fn run(&mut self) -> Result<Exit<'_>, HvError> {
         self.maybe_warm_reset();
+        // KVM's RDMSR exit carries a writable `data` pointer into the kvm_run page, so the macOS
+        // MPERF/APERF fix-up can be answered in place without re-entering the loop.
         match self.vcpu.run() {
+            Ok(kvm_ioctls::VcpuExit::X86Rdmsr(e)) if self.mperf_fix => {
+                let val: u64 = match e.index {
+                    0xe7 | 0xe8 => mperf_value(),
+                    _ => 0,
+                };
+                // kvm-ioctls exposes the kvm_run data slot as a plain writable pointer for the
+                // lifetime of this exit; it is valid until the next KVM_RUN.
+                *e.data = val;
+                // Re-enter the guest transparently: a Yield tells the loop to retry immediately.
+                Ok(Exit::Yield)
+            }
+            Ok(kvm_ioctls::VcpuExit::X86Wrmsr(_)) if self.mperf_fix => Ok(Exit::Yield),
             Ok(ex) => Ok(from_kvm(ex)),
             Err(e) if e.errno() == libc::EINTR => Err(HvError::Interrupted),
             Err(e) if e.errno() == libc::EAGAIN => Err(HvError::NotReady),
@@ -319,16 +982,18 @@ impl Vcpu for KvmVcpu {
         }
     }
 
-    fn run_owned(&mut self) -> Result<crate::hv::OwnedExit, HvError> {
-        use crate::hv::OwnedExit;
+    fn run_owned(&mut self) -> Result<OwnedExit, HvError> {
         self.maybe_warm_reset();
         loop {
             match self.vcpu.run() {
                 Ok(kvm_ioctls::VcpuExit::X86Rdmsr(e)) if self.mperf_fix => {
-                    let val: u64 = match e.index { 0xe7 | 0xe8 => mperf_value(), _ => 0 };
-                    let kr = self.vcpu.get_kvm_run();
-                    // exit_reason is KVM_EXIT_X86_RDMSR; write only .msr.data.
-                    kr.__bindgen_anon_1.msr.data = val;
+                    let val: u64 = match e.index {
+                        0xe7 | 0xe8 => mperf_value(),
+                        _ => 0,
+                    };
+                    // kvm-ioctls exposes the kvm_run data slot as a plain writable pointer for the
+                    // lifetime of this exit; it is valid until the next KVM_RUN.
+                    *e.data = val;
                     continue;
                 }
                 Ok(kvm_ioctls::VcpuExit::X86Wrmsr(_)) if self.mperf_fix => continue,
@@ -389,10 +1054,10 @@ impl Vcpu for KvmVcpu {
         }
     }
 
-    fn debug_snapshot(&self) -> Option<crate::hv::VcpuDebug> {
+    fn debug_snapshot(&self) -> Option<VcpuDebug> {
         let r = self.vcpu.get_regs().ok()?;
         let sr = self.vcpu.get_sregs().ok()?;
-        Some(crate::hv::VcpuDebug {
+        Some(VcpuDebug {
             rip: r.rip,
             rsp: r.rsp,
             cr3: sr.cr3,
@@ -400,44 +1065,45 @@ impl Vcpu for KvmVcpu {
             cr2: sr.cr2,
         })
     }
+
+    fn state_handle(&self) -> Option<Box<dyn VcpuState + Send>> {
+        // An independent KVM vCPU fd for the same vCPU: snapshot save/restore and the gdb stub use it
+        // while the owning thread is parked outside KVM_RUN (never call run() on it).
+        // SAFETY: dup of a live vcpu fd.
+        let d = unsafe { libc::dup(self.vcpu.as_raw_fd()) };
+        if d < 0 {
+            return None;
+        }
+        // SAFETY: d is a dup of a live vcpu fd; create_vcpu_from_rawfd takes ownership on Ok.
+        match unsafe { self.vm.vm.create_vcpu_from_rawfd(d) } {
+            Ok(vcpu) => Some(Box::new(KvmVcpuHandle { vcpu })),
+            Err(_) => {
+                // Ownership was not taken on Err.
+                unsafe { libc::close(d) };
+                None
+            }
+        }
+    }
+
+    fn reset_to_vector(&mut self) -> Result<(), HvError> {
+        self.reset_to_vector_inner().map_err(hv)
+    }
+
+    fn set_control(&mut self, ctl: &Arc<crate::control::VmContext>) {
+        self.ctl = Some(ctl.clone());
+        self.reset_gen_seen = ctl.reset_gen.load(Ordering::SeqCst);
+    }
 }
 
-/// KVM implements the vCPU setup seam by forwarding the architectural-state structs 1:1 to the
-/// corresponding `KVM_SET_*` ioctls — no translation needed, which is why KVM stays the reference.
-impl crate::hv::VcpuSetup for VcpuFd {
-    fn get_regs(&mut self) -> Result<crate::hv_regs::Regs, crate::hv::HvError> {
-        let k = VcpuFd::get_regs(self)
-            .map_err(|e| crate::hv::HvError::Backend(format!("get_regs: {e}")))?;
-        Ok((&k).into())
-    }
-    fn set_regs(&mut self, regs: &crate::hv_regs::Regs) -> Result<(), crate::hv::HvError> {
-        let k: kvm_bindings::kvm_regs = regs.into();
-        VcpuFd::set_regs(self, &k).map_err(|e| crate::hv::HvError::Backend(format!("set_regs: {e}")))
-    }
-    fn get_sregs(&mut self) -> Result<crate::hv_regs::Sregs, crate::hv::HvError> {
-        let k = VcpuFd::get_sregs(self)
-            .map_err(|e| crate::hv::HvError::Backend(format!("get_sregs: {e}")))?;
-        Ok((&k).into())
-    }
-    fn set_sregs(&mut self, sregs: &crate::hv_regs::Sregs) -> Result<(), crate::hv::HvError> {
-        let k: kvm_bindings::kvm_sregs = sregs.into();
-        VcpuFd::set_sregs(self, &k)
-            .map_err(|e| crate::hv::HvError::Backend(format!("set_sregs: {e}")))
-    }
-    fn set_msrs(&mut self, msrs: &crate::hv_regs::Msrs) -> Result<(), crate::hv::HvError> {
-        let k = crate::hv_regs::msrs_to_kvm(msrs)
-            .ok_or_else(|| crate::hv::HvError::Backend("set_msrs: alloc".into()))?;
-        VcpuFd::set_msrs(self, &k)
-            .map(|_| ())
-            .map_err(|e| crate::hv::HvError::Backend(format!("set_msrs: {e}")))
-    }
-    fn set_fpu(&mut self, fpu: &crate::hv_regs::Fpu) -> Result<(), crate::hv::HvError> {
-        let k: kvm_bindings::kvm_fpu = fpu.into();
-        VcpuFd::set_fpu(self, &k).map_err(|e| crate::hv::HvError::Backend(format!("set_fpu: {e}")))
-    }
-    fn set_lapic(&mut self, lapic: &crate::hv_regs::LapicState) -> Result<(), crate::hv::HvError> {
-        let k: kvm_bindings::kvm_lapic_state = lapic.into();
-        VcpuFd::set_lapic(self, &k)
-            .map_err(|e| crate::hv::HvError::Backend(format!("set_lapic: {e}")))
-    }
+/// Diagnostic helper for callers that still hold a raw KVM VM fd (none in the core path).
+pub fn vm_fd_signal_msi(vm: &kvm_ioctls::VmFd, addr: u64, data: u32) -> Result<(), kvm_ioctls::Error> {
+    let msi = kvm_bindings::kvm_msi {
+        address_lo: (addr & 0xffff_ffff) as u32,
+        address_hi: (addr >> 32) as u32,
+        data,
+        flags: 0,
+        devid: 0,
+        pad: [0; 12],
+    };
+    vm.signal_msi(msi).map(|_| ())
 }

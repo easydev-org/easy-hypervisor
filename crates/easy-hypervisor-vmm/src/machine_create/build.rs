@@ -87,9 +87,11 @@ pub(crate) fn build_virtio_devices(
     blk_gsi: u32,
     net_gsi: u32,
     gpu_gsi: u32,
-    wake_bsp: impl Fn() + Send + 'static,
-    vm_fd: std::os::unix::io::RawFd,
+    wake_bsp: impl Fn() + Send + Sync + 'static,
+    vm: std::sync::Arc<dyn crate::hv::Vm>,
+    memory_map: std::sync::Arc<crate::guest_mem::VmMemoryMap>,
 ) -> Result<VdevBundle, VmmError> {
+        let wake_arc: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(wake_bsp);
         // virtio-blk over the first disk, described in ACPI so the guest finds it (no CMDLINE_DEVICES).
         #[cfg(feature = "dev-virtio-blk")]
         let mut blk: Option<VirtioBlkMmio> = None;
@@ -107,7 +109,7 @@ pub(crate) fn build_virtio_devices(
                     let sock = config.storage.socket.clone().unwrap_or_default();
                     let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
                         &sock,
-                        crate::guest_mem::current(),
+                        Some(memory_map.clone()),
                         config.storage.queues,
                     );
                     tracing::info!(socket = %sock, "microvm: virtio-blk backed by vhost-user");
@@ -162,7 +164,7 @@ pub(crate) fn build_virtio_devices(
                     let fe = crate::virtio_vhost_user::VhostUserGpu::with_memory(
                         &sock,
                         1,
-                        crate::guest_mem::current(),
+                        Some(memory_map.clone()),
                     );
                     gpu_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, gpu_gsi)));
                     tracing::info!(socket = %sock, "microvm: virtio-gpu backed by vhost-user");
@@ -307,7 +309,7 @@ pub(crate) fn build_virtio_devices(
                 let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(
                     &sock,
                     mac,
-                    crate::guest_mem::current(),
+                    Some(memory_map.clone()),
                     ncfg.queue_pairs,
                 );
                 tracing::info!(socket = %sock, "microvm: virtio-net backed by vhost-user");
@@ -344,6 +346,7 @@ pub(crate) fn build_virtio_devices(
                 let dns = ncfg.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53)));
                 nd.configure_slirp(&fwds, dns);
             }
+            nd.set_wake(wake_arc.clone());
             tracing::info!(mac = %format_mac(&mac), tap = %ncfg.tap, "virtio-net MAC");
             if ncfg.up && !ncfg.tap.is_empty() {
                 // REAL TAP: open the host interface and start the RX reader thread. The reader pushes
@@ -353,7 +356,8 @@ pub(crate) fn build_virtio_devices(
                         tracing::info!(tap = %ncfg.tap, "virtio-net: attached real TAP backend");
                         nd.attach_tap(t);
                         let inbox = nd.rx_inbox.clone().unwrap();
-                        nd.tap.as_ref().unwrap().spawn_reader(inbox, wake_bsp);
+                        let w = wake_arc.clone();
+                        nd.tap.as_ref().unwrap().spawn_reader(inbox, move || w());
                     }
                     Err(e) => {
                         // LOUD, not silent: a guest that boots with an unopened tap has no network and
@@ -411,10 +415,11 @@ pub(crate) fn build_virtio_devices(
                     #[cfg(not(feature = "dev-virtio-rng"))]
                     "virtio-rng" => return Err(crate::device_support::missing("dev-virtio-rng", "virtio-rng")),
                     #[cfg(feature = "dev-virtio-serial")]
-                    "virtio-serial" => Box::new(crate::virtio_core::VirtioMmio::new(
-                        crate::virtio_extra::build_serial_core(config)?,
-                        gsi,
-                    )),
+                    "virtio-serial" => {
+                        let mut sc = crate::virtio_extra::build_serial_core(config)?;
+                        sc.set_wake(wake_arc.clone());
+                        Box::new(crate::virtio_core::VirtioMmio::new(sc, gsi))
+                    }
                     #[cfg(not(feature = "dev-virtio-serial"))]
                     "virtio-serial" => return Err(crate::device_support::missing("dev-virtio-serial", "virtio-serial")),
                     #[cfg(feature = "dev-virtio-vsock")]
@@ -423,16 +428,15 @@ pub(crate) fn build_virtio_devices(
                         if vc.backend == "vhost-user" {
                             let sock = vc.socket.clone().unwrap_or_default();
                             Box::new(crate::virtio_core::VirtioMmio::new(
-                                crate::virtio_vhost_user::VhostUserVsock::with_memory(&sock, vc.cid as u64, crate::guest_mem::current()),
+                                crate::virtio_vhost_user::VhostUserVsock::with_memory(&sock, vc.cid as u64, Some(memory_map.clone())),
                                 gsi,
                             ))
                         } else {
                             let target = crate::net_forward::ForwardTarget::parse(&vc.listen)
                                 .map_err(|e| VmmError::Load(format!("[virtio.vsock] {e}")))?;
-                            Box::new(crate::virtio_core::VirtioMmio::new(
-                                crate::virtio_vsock::VirtioVsockCore::new(vc.cid as u64, target),
-                                gsi,
-                            ))
+                            let mut vc_core = crate::virtio_vsock::VirtioVsockCore::new(vc.cid as u64, target);
+                            vc_core.set_wake(wake_arc.clone());
+                            Box::new(crate::virtio_core::VirtioMmio::new(vc_core, gsi))
                         }
                     }
                     #[cfg(not(feature = "dev-virtio-vsock"))]
@@ -445,7 +449,7 @@ pub(crate) fn build_virtio_devices(
                                 crate::virtio_vhost_user::VhostUserScsi::with_memory(
                                     &sock,
                                     config.virtio.scsi.queues,
-                                    crate::guest_mem::current(),
+                                    Some(memory_map.clone()),
                                 ),
                                 gsi,
                             ))
@@ -465,7 +469,7 @@ pub(crate) fn build_virtio_devices(
                     )),
                     #[cfg(not(feature = "dev-virtio-9p"))]
                     "virtio-9p" => return Err(crate::device_support::missing("dev-virtio-9p", "virtio-9p")),
-                    "virtio-vhost-user" => crate::virtio_extra::build_vhost_user_generic_mmio(config, gsi)?,
+                    "virtio-vhost-user" => crate::virtio_extra::build_vhost_user_generic_mmio(config, gsi, memory_map.clone())?,
                     #[cfg(feature = "dev-virtio-fs")]
                     "virtio-fs" => {
                         if config.virtio.fs.backend == "vhost-user" {
@@ -475,7 +479,7 @@ pub(crate) fn build_virtio_devices(
                                     &sock,
                                     &config.virtio.fs.tag,
                                     config.virtio.fs.queues,
-                                    crate::guest_mem::current(),
+                                    Some(memory_map.clone()),
                                     (config.virtio.fs.dax_mib as u64) << 20,
                                 ),
                                 gsi,
@@ -519,19 +523,15 @@ pub(crate) fn build_virtio_devices(
                         if ptr == libc::MAP_FAILED {
                             return Err(VmmError::Load(format!("[virtio.pmem] mmap: {}", std::io::Error::last_os_error())));
                         }
-                        // Register the window with KVM directly (raw ioctl on the VM fd).
-                        let region = kvm_bindings::kvm_userspace_memory_region {
+                        // Register the window as a guest-memory slot through the backend.
+                        vm.set_memory_slot(crate::hv::MemorySlot {
                             slot: 31,
                             guest_phys_addr: start,
                             memory_size: size,
                             userspace_addr: ptr as u64,
                             flags: 0,
-                        };
-                        // SAFETY: the mapping outlives the VM; region is fully initialized.
-                        let rc = unsafe { libc::ioctl(vm_fd, 0x4020_ae46u64 as _, &region as *const _) };
-                        if rc != 0 {
-                            return Err(VmmError::Kvm(format!("[virtio.pmem] KVM slot: {}", std::io::Error::last_os_error())));
-                        }
+                        })
+                        .map_err(|e| VmmError::Kvm(format!("[virtio.pmem] memory slot: {e}")))?;
                         std::mem::forget(f);
                         let backing = std::sync::Arc::new(std::sync::Mutex::new((ptr as usize, size as usize)));
                         Box::new(crate::virtio_core::VirtioMmio::new(
@@ -567,7 +567,7 @@ pub(crate) fn build_virtio_devices(
                         }
                         let base = ptr as u64;
                         let mut core = crate::virtio_mem::VirtioMemCore::new(start, size, block, size, base as usize);
-                        let vmfd = vm_fd;
+                        let vm_cb = vm.clone();
                         let blk = block.max(1);
                         core.set_callback(Box::new(move |addr: u64, len: u64, plug: bool| {
                             // One KVM slot per block (33 + index) so non-contiguous ranges coexist.
@@ -583,15 +583,14 @@ pub(crate) fn build_virtio_devices(
                                 } else {
                                     (start + brel, 0u64, 0u64)
                                 };
-                                let r = kvm_bindings::kvm_userspace_memory_region {
+                                let r = crate::hv::MemorySlot {
                                     slot,
                                     guest_phys_addr: gpa,
                                     memory_size: msize,
                                     userspace_addr: uaddr,
                                     flags: 0,
                                 };
-                                // SAFETY: vmfd is the live KVM VM fd; r is fully initialized.
-                                unsafe { libc::ioctl(vmfd, 0x4020_ae46u64 as _, &r as *const _) };
+                                let _ = vm_cb.set_memory_slot(r);
                             }
                         }));
                         Box::new(crate::virtio_core::VirtioMmio::new(core, gsi))
@@ -599,10 +598,11 @@ pub(crate) fn build_virtio_devices(
                     #[cfg(not(feature = "dev-virtio-mem"))]
                     "virtio-mem" => return Err(crate::device_support::missing("dev-virtio-mem", "virtio-mem")),
                     #[cfg(feature = "dev-virtio-snd")]
-                    "virtio-snd" => Box::new(crate::virtio_core::VirtioMmio::new(
-                        crate::virtio_extra::build_snd_core(config)?,
-                        gsi,
-                    )),
+                    "virtio-snd" => {
+                        let mut sc = crate::virtio_extra::build_snd_core(config)?;
+                        sc.set_wake(wake_arc.clone());
+                        Box::new(crate::virtio_core::VirtioMmio::new(sc, gsi))
+                    }
                     #[cfg(not(feature = "dev-virtio-snd"))]
                     "virtio-snd" => return Err(crate::device_support::missing("dev-virtio-snd", "virtio-snd")),
                     #[cfg(feature = "dev-virtio-iommu")]

@@ -162,7 +162,7 @@ fn extra_mem_window(config: &MachineConfig, size: u64) -> Result<u64, VmmError> 
 #[cfg(feature = "dev-virtio-pmem")]
 pub(crate) fn build_pmem_pci(
     config: &MachineConfig,
-    vm: &kvm_ioctls::VmFd,
+    vm: &std::sync::Arc<dyn crate::hv::Vm>,
     gsi: u32,
 ) -> Result<Box<dyn PciDevice>, VmmError> {
     let c = &config.virtio.pmem;
@@ -202,16 +202,14 @@ pub(crate) fn build_pmem_pci(
             std::io::Error::last_os_error()
         )));
     }
-    let region = kvm_bindings::kvm_userspace_memory_region {
+    vm.set_memory_slot(crate::hv::MemorySlot {
         slot: 31,
         guest_phys_addr: start,
         memory_size: size,
         userspace_addr: ptr as u64,
         flags: 0,
-    };
-    // SAFETY: the mapping outlives the VM (never unmapped; process lifetime).
-    unsafe { vm.set_user_memory_region(region) }
-        .map_err(|e| VmmError::Kvm(format!("[virtio.pmem] KVM slot: {e}")))?;
+    })
+    .map_err(|e| VmmError::Kvm(format!("[virtio.pmem] memory slot: {e}")))?;
     // Keep the file open for the lifetime of the mapping (leak the File handle; mapping holds it).
     std::mem::forget(f);
     let backing = std::sync::Arc::new(std::sync::Mutex::new((ptr as usize, size as usize)));
@@ -225,7 +223,7 @@ pub(crate) fn build_pmem_pci(
 #[cfg(feature = "dev-virtio-mem")]
 pub(crate) fn build_mem_pci(
     config: &MachineConfig,
-    vm_fd: std::os::unix::io::RawFd,
+    vm: &std::sync::Arc<dyn crate::hv::Vm>,
     gsi: u32,
 ) -> Result<Box<dyn PciDevice>, VmmError> {
     let c = &config.virtio.mem;
@@ -258,6 +256,7 @@ pub(crate) fn build_mem_pci(
     let base = ptr as u64;
     let region_start = start;
     let mut core = crate::virtio_mem::VirtioMemCore::new(start, size, block, size, base as usize);
+    let vm_cb = vm.clone();
     // One KVM slot per virtio-mem block (33 + block index) so non-contiguous plugged blocks can
     // coexist: KVM_SET_USER_MEMORY_REGION on a single slot would replace the previous range.
     // The callback receives the absolute guest-physical range; convert to region-relative offsets.
@@ -275,21 +274,14 @@ pub(crate) fn build_mem_pci(
             } else {
                 (region_start + brel, 0u64, 0u64)
             };
-            let r = kvm_bindings::kvm_userspace_memory_region {
+            let r = crate::hv::MemorySlot {
                 slot,
                 guest_phys_addr: gpa,
                 memory_size: msize,
                 userspace_addr: uaddr,
                 flags: 0,
             };
-            // SAFETY: vm_fd is the live KVM VM fd; r is a fully-initialized region.
-            unsafe {
-                libc::ioctl(
-                    vm_fd,
-                    0x4020_ae46u64 as _, // KVM_SET_USER_MEMORY_REGION
-                    &r as *const kvm_bindings::kvm_userspace_memory_region,
-                );
-            }
+            let _ = vm_cb.set_memory_slot(r);
         }
     }));
     Ok(Box::new(crate::virtio_core::VirtioPci::new(core, gsi)))
@@ -299,6 +291,7 @@ pub(crate) fn build_mem_pci(
 pub(crate) fn build_vhost_user_generic_pci(
     config: &MachineConfig,
     gsi: u32,
+    memory_map: std::sync::Arc<crate::guest_mem::VmMemoryMap>,
 ) -> Result<Box<dyn PciDevice>, VmmError> {
     let vh = config
         .virtio
@@ -322,7 +315,7 @@ pub(crate) fn build_vhost_user_generic_pci(
         vh.config_size,
         cfg,
         fw0,
-        crate::guest_mem::current(),
+        Some(memory_map.clone()),
     );
     Ok(Box::new(crate::virtio_core::VirtioPci::new(fe, gsi)))
 }
@@ -331,6 +324,7 @@ pub(crate) fn build_vhost_user_generic_pci(
 pub(crate) fn build_vhost_user_generic_mmio(
     config: &MachineConfig,
     gsi: u32,
+    memory_map: std::sync::Arc<crate::guest_mem::VmMemoryMap>,
 ) -> Result<Box<dyn crate::virtio_dev::MmioVirtio>, VmmError> {
     let vh = config
         .virtio
@@ -354,7 +348,7 @@ pub(crate) fn build_vhost_user_generic_mmio(
         vh.config_size,
         cfg,
         fw0,
-        crate::guest_mem::current(),
+        Some(memory_map.clone()),
     );
     Ok(Box::new(crate::virtio_core::VirtioMmio::new(fe, gsi)))
 }
@@ -382,8 +376,10 @@ pub(crate) fn build_pci_extra(
     name: &str,
     gsi: u32,
     config: &MachineConfig,
+    memory_map: std::sync::Arc<crate::guest_mem::VmMemoryMap>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Box<dyn PciDevice>, VmmError> {
-    build_pci_extra_iommu(name, gsi, config, None)
+    build_pci_extra_iommu(name, gsi, config, None, memory_map, wake)
 }
 
 /// Like [`build_pci_extra`] but with an optional shared virtio-iommu state for the iommu device.
@@ -392,6 +388,8 @@ pub(crate) fn build_pci_extra_iommu(
     gsi: u32,
     config: &MachineConfig,
     iommu: Option<std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>>,
+    memory_map: std::sync::Arc<crate::guest_mem::VmMemoryMap>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Box<dyn PciDevice>, VmmError> {
     match name {
         #[cfg(feature = "dev-virtio-rng")]
@@ -402,10 +400,11 @@ pub(crate) fn build_pci_extra_iommu(
         #[cfg(not(feature = "dev-virtio-rng"))]
         "virtio-rng" => Err(crate::device_support::missing("dev-virtio-rng", "virtio-rng")),
         #[cfg(feature = "dev-virtio-serial")]
-        "virtio-serial" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
-            build_serial_core(config)?,
-            gsi,
-        ))),
+        "virtio-serial" => {
+            let mut sc = build_serial_core(config)?;
+            sc.set_wake(wake.clone());
+            Ok(Box::new(crate::virtio_core::VirtioPci::new(sc, gsi)))
+        }
         #[cfg(not(feature = "dev-virtio-serial"))]
         "virtio-serial" => Err(crate::device_support::missing("dev-virtio-serial", "virtio-serial")),
         #[cfg(feature = "dev-virtio-vsock")]
@@ -414,16 +413,15 @@ pub(crate) fn build_pci_extra_iommu(
             if vc.backend == "vhost-user" {
                 let sock = vc.socket.clone().unwrap_or_default();
                 return Ok(Box::new(crate::virtio_core::VirtioPci::new(
-                    crate::virtio_vhost_user::VhostUserVsock::with_memory(&sock, vc.cid as u64, crate::guest_mem::current()),
+                    crate::virtio_vhost_user::VhostUserVsock::with_memory(&sock, vc.cid as u64, Some(memory_map.clone())),
                     gsi,
                 )));
             }
             let target = crate::net_forward::ForwardTarget::parse(&vc.listen)
                 .map_err(|e| VmmError::Load(format!("[virtio.vsock] {e}")))?;
-            Ok(Box::new(crate::virtio_core::VirtioPci::new(
-                crate::virtio_vsock::VirtioVsockCore::new(vc.cid as u64, target),
-                gsi,
-            )))
+            let mut vc_core = crate::virtio_vsock::VirtioVsockCore::new(vc.cid as u64, target);
+            vc_core.set_wake(wake.clone());
+            Ok(Box::new(crate::virtio_core::VirtioPci::new(vc_core, gsi)))
         }
         #[cfg(not(feature = "dev-virtio-vsock"))]
         "virtio-vsock" => Err(crate::device_support::missing("dev-virtio-vsock", "virtio-vsock")),
@@ -435,7 +433,7 @@ pub(crate) fn build_pci_extra_iommu(
                     crate::virtio_vhost_user::VhostUserScsi::with_memory(
                         &sock,
                         config.virtio.scsi.queues,
-                        crate::guest_mem::current(),
+                        Some(memory_map.clone()),
                     ),
                     gsi,
                 )));
@@ -463,7 +461,7 @@ pub(crate) fn build_pci_extra_iommu(
                         &sock,
                         &config.virtio.fs.tag,
                         config.virtio.fs.queues,
-                        crate::guest_mem::current(),
+                        Some(memory_map.clone()),
                         (config.virtio.fs.dax_mib as u64) << 20,
                     ),
                     gsi,
@@ -476,12 +474,13 @@ pub(crate) fn build_pci_extra_iommu(
         }
         #[cfg(not(feature = "dev-virtio-fs"))]
         "virtio-fs" => Err(crate::device_support::missing("dev-virtio-fs", "virtio-fs")),
-        "virtio-vhost-user" => build_vhost_user_generic_pci(config, gsi),
+        "virtio-vhost-user" => build_vhost_user_generic_pci(config, gsi, memory_map),
         #[cfg(feature = "dev-virtio-snd")]
-        "virtio-snd" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
-            build_snd_core(config)?,
-            gsi,
-        ))),
+        "virtio-snd" => {
+            let mut sc = build_snd_core(config)?;
+            sc.set_wake(wake.clone());
+            Ok(Box::new(crate::virtio_core::VirtioPci::new(sc, gsi)))
+        }
         #[cfg(not(feature = "dev-virtio-snd"))]
         "virtio-snd" => Err(crate::device_support::missing("dev-virtio-snd", "virtio-snd")),
         #[cfg(feature = "dev-virtio-iommu")]
@@ -495,7 +494,7 @@ pub(crate) fn build_pci_extra_iommu(
         #[cfg(not(feature = "dev-virtio-iommu"))]
         "virtio-iommu" => Err(crate::device_support::missing("dev-virtio-iommu", "virtio-iommu")),
         other => {
-            let _ = (gsi, config);
+            let _ = (gsi, config, memory_map, wake);
             Err(VmmError::Load(format!(
                 "[virtio] {other} is not implemented on the virtio-pci transport yet"
             )))

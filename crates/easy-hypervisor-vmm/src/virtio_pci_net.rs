@@ -146,6 +146,11 @@ impl VirtioPciNet {
         self.core.forwarder = Some(crate::net_forward::TcpForwarder::new_to(listen_port, target, mac));
     }
 
+    /// Install the per-VM wake callback on the slirp and the TCP forwarder.
+    pub fn set_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.core.set_wake(wake);
+    }
+
     /// Configure static port forwards (tcp/udp) and optional DNS override for the slirp.
     pub fn configure_slirp(&mut self, forwards: &[crate::slirp::PortForward], dns: Option<std::net::SocketAddr>) {
         self.core.configure_slirp(forwards, dns);

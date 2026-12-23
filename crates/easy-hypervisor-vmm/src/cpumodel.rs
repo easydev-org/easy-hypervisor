@@ -5,7 +5,7 @@
 
 use easy_hypervisor_config::CpuModel;
 
-pub(crate) fn add_tsc_timing_leaf(entries: &mut Vec<kvm_bindings::kvm_cpuid_entry2>, tsc_khz: u32) {
+pub(crate) fn add_tsc_timing_leaf(entries: &mut Vec<crate::hv::CpuidEntry>, tsc_khz: u32) {
     let mut found = false;
     for e in entries.iter_mut() {
         if e.function == 0x4000_0010 && e.index == 0 {
@@ -17,7 +17,7 @@ pub(crate) fn add_tsc_timing_leaf(entries: &mut Vec<kvm_bindings::kvm_cpuid_entr
         }
     }
     if !found {
-        let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
+        let mut e: crate::hv::CpuidEntry = Default::default();
         e.function = 0x4000_0010;
         e.index = 0;
         e.eax = tsc_khz;
@@ -40,7 +40,7 @@ pub(crate) fn add_tsc_timing_leaf(entries: &mut Vec<kvm_bindings::kvm_cpuid_entr
 /// vcpus=2). Emit subleaf 1 (Core level, EBX=ncpus) plus the all-zero terminator subleaf 2, the
 /// same shape qemu exposes for `-smp N,cores=N,threads=1`.
 pub(crate) fn ensure_topology_subleaves(
-    entries: &mut Vec<kvm_bindings::kvm_cpuid_entry2>,
+    entries: &mut Vec<crate::hv::CpuidEntry>,
     apic_id: u32,
     ncpus: u32,
 ) {
@@ -52,7 +52,7 @@ pub(crate) fn ensure_topology_subleaves(
             continue;
         }
         if !entries.iter().any(|e| e.function == leaf && e.index == 1) {
-            let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
+            let mut e: crate::hv::CpuidEntry = Default::default();
             e.function = leaf;
             e.index = 1;
             // KVM's cpuid_entry2_find() only matches by index when this flag is set; without it
@@ -73,7 +73,7 @@ pub(crate) fn ensure_topology_subleaves(
             entries.push(e);
         }
         if !entries.iter().any(|e| e.function == leaf && e.index == 2) {
-            let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
+            let mut e: crate::hv::CpuidEntry = Default::default();
             e.function = leaf;
             e.index = 2; // terminator: all zero
             e.flags = 1; // KVM_CPUID_FLAG_SIGNIFCANT_INDEX
@@ -95,7 +95,7 @@ pub(crate) fn ensure_topology_subleaves(
 /// frequency/TSC, brand string, topology, AMD leaves - comes from the model spec, so two hosts
 /// with different vendors produce the SAME guest-visible CPUID.
 pub(crate) fn build_cpu_model(
-    host: &[kvm_bindings::kvm_cpuid_entry2],
+    host: &[crate::hv::CpuidEntry],
     tsc_deadline: bool,
     apic_id: u32,
     ncpus: u32,
@@ -103,7 +103,7 @@ pub(crate) fn build_cpu_model(
     model: CpuModel,
     madt_xapic: bool,
     feat: &easy_hypervisor_config::CpuFeatures,
-) -> Vec<kvm_bindings::kvm_cpuid_entry2> {
+) -> Vec<crate::hv::CpuidEntry> {
     if model == CpuModel::Host {
         return host.to_vec();
     }
@@ -114,8 +114,8 @@ pub(crate) fn build_cpu_model(
             .map(|e| [e.eax, e.ebx, e.ecx, e.edx])
             .unwrap_or([0; 4])
     };
-    let ent = |f: u32, i: u32, r: [u32; 4], flags: u32| -> kvm_bindings::kvm_cpuid_entry2 {
-        let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
+    let ent = |f: u32, i: u32, r: [u32; 4], flags: u32| -> crate::hv::CpuidEntry {
+        let mut e: crate::hv::CpuidEntry = Default::default();
         e.function = f;
         e.index = i;
         e.flags = flags;
@@ -141,7 +141,7 @@ pub(crate) fn build_cpu_model(
             [eax, c[1], c[2], c[3]]
         })
         .collect();
-    let mut out: Vec<kvm_bindings::kvm_cpuid_entry2> = Vec::new();
+    let mut out: Vec<crate::hv::CpuidEntry> = Vec::new();
 
     // ---- Leaf 0: max basic leaf + vendor ------------------------------------------------
     // The vendor string follows the REAL HOST CPU, not the model spec, exactly like qemu on
@@ -482,8 +482,8 @@ mod tests {
         ebx: u32,
         ecx: u32,
         edx: u32,
-    ) -> kvm_bindings::kvm_cpuid_entry2 {
-        kvm_bindings::kvm_cpuid_entry2 {
+    ) -> crate::hv::CpuidEntry {
+        crate::hv::CpuidEntry {
             function: f,
             index: i,
             flags: 0,
@@ -495,10 +495,10 @@ mod tests {
         }
     }
     fn find(
-        es: &[kvm_bindings::kvm_cpuid_entry2],
+        es: &[crate::hv::CpuidEntry],
         f: u32,
         i: u32,
-    ) -> kvm_bindings::kvm_cpuid_entry2 {
+    ) -> crate::hv::CpuidEntry {
         *es.iter()
             .find(|e| e.function == f && e.index == i)
             .expect("leaf present")
@@ -507,17 +507,17 @@ mod tests {
     /// Replay KVM's `cpuid_entry2_find()` (arch/x86/kvm/cpuid.c): an entry without
     /// KVM_CPUID_FLAG_SIGNIFCANT_INDEX (bit 0) matches every subleaf query, first match wins.
     fn kvm_lookup(
-        es: &[kvm_bindings::kvm_cpuid_entry2],
+        es: &[crate::hv::CpuidEntry],
         function: u32,
         index: u32,
-    ) -> Option<kvm_bindings::kvm_cpuid_entry2> {
+    ) -> Option<crate::hv::CpuidEntry> {
         es.iter()
             .find(|e| e.function == function && ((e.flags & 1) == 0 || e.index == index))
             .copied()
     }
 
     /// An Intel host table shaped like a real KVM_GET_SUPPORTED_CPUID result.
-    fn intel_host() -> Vec<kvm_bindings::kvm_cpuid_entry2> {
+    fn intel_host() -> Vec<crate::hv::CpuidEntry> {
         vec![
             ent(0x0, 0, 0x1f, 0x756e6547, 0x6c65746e, 0x49656e69),
             ent(0x1, 0, 0x000a0655, 0x80080000, 0x7ffafbff, 0xbfebfbff),
@@ -553,7 +553,7 @@ mod tests {
     /// An AMD host table shaped like the real AMD CI runner (captured from an actual run):
     /// lacks 0x15/0x16, leaf 2 all zero, AMD 0x80000001 signature, AMD 0x8000001d cache leaves,
     /// AMD 0x80000008 EBX, AMD 0x8000000a..0x80000021 leaves.
-    fn amd_host() -> Vec<kvm_bindings::kvm_cpuid_entry2> {
+    fn amd_host() -> Vec<crate::hv::CpuidEntry> {
         let mut v = vec![
             // Real AMD host leaf 0: max leaf 0x1b + AuthenticAMD.
             ent(0x0, 0, 0x1b, 0x6874_7541, 0x444d_4163, 0x6974_6e65),
@@ -583,7 +583,7 @@ mod tests {
         v
     }
 
-    fn build(host: &[kvm_bindings::kvm_cpuid_entry2], model: CpuModel) -> Vec<kvm_bindings::kvm_cpuid_entry2> {
+    fn build(host: &[crate::hv::CpuidEntry], model: CpuModel) -> Vec<crate::hv::CpuidEntry> {
         build_cpu_model(host, true, 0, 1, 2_300_000, model, false, &Default::default())
     }
 
@@ -670,7 +670,7 @@ mod tests {
         for model in [CpuModel::SkylakeClientV4, CpuModel::EpycRomeV3] {
             let i = build_cpu_model(&intel_host(), true, 1, 2, 2_300_000, model, false, &Default::default());
             let a = build_cpu_model(&amd_host(), true, 1, 2, 2_300_000, model, false, &Default::default());
-            let norm = |es: &[kvm_bindings::kvm_cpuid_entry2]| -> Vec<(u32, u32, u32, u32, u32, u32, u32)> {
+            let norm = |es: &[crate::hv::CpuidEntry]| -> Vec<(u32, u32, u32, u32, u32, u32, u32)> {
                 es.iter()
                     .filter(|e| {
                         !(0x4000_0000..=0x4000_00ff).contains(&e.function)
