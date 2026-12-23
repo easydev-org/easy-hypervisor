@@ -370,11 +370,6 @@ impl PitPic {
 
     /// Port write. `port` 0x40-0x43 PIT, 0x20/0x21/0xA0/0xA1 PIC, 0x61 port B.
     pub fn write(&mut self, port: u16, val: u8) {
-        tracing::info!(
-            port = format!("{:#x}", port),
-            val = format!("{:#x}", val),
-            "PIT/PIC WR"
-        );
         match port {
             PIT_CH0 | PIT_CH1 | PIT_CH2 => {
                 let ch = (port - PIT_CH0) as usize;
@@ -505,6 +500,9 @@ impl PitPic {
             PIT_CH0 | PIT_CH1 | PIT_CH2 => {
                 let ch = (port - PIT_CH0) as usize;
                 let c = &mut self.chan[ch];
+                // read_state: 0 = idle, 1 = latched pair waiting for its LSB, 2 = MSB of the pair
+                // is due next. Both a latched read (out 0x43, access=00) and a plain read
+                // (low then high) return the LSB first and the MSB second.
                 if c.read_state == 1 {
                     c.read_state = 2;
                     return c.read_low;
@@ -524,14 +522,9 @@ impl PitPic {
                 } else {
                     (c.count.max(1) - 1) as u16
                 };
-                if c.read_state == 0 {
-                    c.read_state = 1;
-                    c.read_low = (v & 0xff) as u8;
-                    (v & 0xff) as u8
-                } else {
-                    c.read_state = 0;
-                    (v >> 8) as u8
-                }
+                c.read_high = (v >> 8) as u8;
+                c.read_state = 2;
+                (v & 0xff) as u8
             }
             PORT_B => {
                 // bit5 = TIMER2 OUT. Linux's PIT-based TSC calibration programs channel 2 in
@@ -760,5 +753,41 @@ mod ch2_out_tests {
         d.write(PIT_CH0, 0x10);
         d.write(PIT_CH0, 0x00);
         assert_eq!(d.read(PORT_B) & 0x20, 0x20, "ch2 OUT independent of ch0");
+    }
+
+    /// Mirror Linux's quick_pit_calibrate() byte sequence: program ch2 mode 0 with 0xffff, then
+    /// read port 0x42 twice (LSB then MSB) and require the MSB to count down as time advances.
+    /// Before the read_state fix the second read returned the stale LSB and the third returned 0,
+    /// so the kernel's pit_verify_msb() failed at i=1 and printed "Fast TSC calibration failed".
+    #[test]
+    fn channel2_plain_reads_return_counting_msb_low_then_high() {
+        let mut d = PitPic::new();
+        d.strict = true;
+        d.write(PORT_B, 0x21);
+        d.write(PIT_CMD, 0xb0);
+        d.write(PIT_CH2, 0xff);
+        d.write(PIT_CH2, 0xff);
+        // Two reads: LSB then MSB of the 16-bit count.
+        d.advance(1_000); // a few cycles
+        let lo = d.read(PIT_CH2);
+        let hi = d.read(PIT_CH2);
+        let v0 = ((hi as u16) << 8) | lo as u16;
+        assert!(v0 > 0xff00, "initial count near 0xffff, got {v0:#x}");
+        // 256 PIT cycles = 256 * 1e9 / 1193182 ns ~= 214.5 us: the MSB must decrease by 1.
+        d.advance(214_500);
+        let lo = d.read(PIT_CH2);
+        let hi = d.read(PIT_CH2);
+        let v1 = ((hi as u16) << 8) | lo as u16;
+        assert!(v1 < v0, "count decrements: v0={v0:#x} v1={v1:#x}");
+        // Unlatched reads: three successive pairs must never return a bogus 0 MSB while counting.
+        for _ in 0..4 {
+            let _ = d.read(PIT_CH2);
+            let hi = d.read(PIT_CH2);
+            assert!(hi >= 0xf0, "MSB keeps counting near 0xff, got {hi:#x}");
+        }
+        d.advance(60_000_000);
+        let _ = d.read(PIT_CH2);
+        let hi = d.read(PIT_CH2);
+        assert_eq!(hi, 0, "terminal count reached: count 0");
     }
 }
