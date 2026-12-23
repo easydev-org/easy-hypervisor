@@ -1575,3 +1575,19 @@ MSI-X table（guest 编程 addr/data/vector）+ 完成时用 guest 编程的向�
   外已无 `kvm_ioctls`/`kvm_bindings` 类型引用。
 - 实测（pod `kvmdev-async`）：microvm 与 q35 在 `hypervisor = "kvm"` 下均到 `BENCHREADY`；
   `hypervisor = "easyos"` 在非 easyos 宿主上明确报错退出。
+
+### 19. HVF/WHPX 托管 runner 探测（2026-12-23，`.github/workflows/hv-host-smoke.yml`）
+
+在写 WHPX/HVF 后端之前，先用一个只做 `hv_vm_create` / `WHvCreateVirtualProcessor` 的最小 C 程序
+在 GitHub 托管 runner 上验证硬件虚拟化可用性（run `51276487117`，commit `6e46ec3`）：
+
+- **Windows `windows-latest`（Windows Server 2025，Xeon 8573C）**：`HypervisorPlatform` 已 Enabled，
+  `hypervisorlaunchtype=Auto`，`HypervisorPresent=True`；`WHvGetCapability(HypervisorPresent)=1`、
+  `WHvCreatePartition`/`WHvSetPartitionProperty`/`WHvSetupPartition`/`WHvCreateVirtualProcessor` 全部
+  `hr=0x0`。**WHPX 可直接用于 smoke**。
+- **macOS `macos-26-intel`（macOS 26.7.3，i7-8700B，x86_64）**：`kern.hv_support=1`、`kern.hv_vmm_present=1`，
+  **必须给二进制签 `com.apple.security.hypervisor` entitlement**（`codesign -s - --entitlements ent.plist`），
+  否则 `hv_vm_create` 返回 `HV_DENIED (0xfae94007)`；签名后 `hv_vm_create=0`、`hv_vcpu_create=0`。
+  **HVF 可直接用于 smoke**。`macos-15-intel` 同样在探测中（同一 entitlement 要求）。
+- 结论：WHPX 和 HVF 都有可用的 GitHub 托管 runner，可以按 `hv-host-smoke.yml` 的模式给后续后端加
+  `runs-on: windows-latest` / `macos-26-intel` 的 smoke job。
