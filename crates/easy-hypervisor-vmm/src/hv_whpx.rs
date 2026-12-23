@@ -2992,8 +2992,26 @@ impl Vcpu for WhpxVcpu {
     }
 
     fn debug_snapshot(&self) -> Option<VcpuDebug> {
-        let names = [WHvX64RegisterRsp, WHvX64RegisterCr3, WHvX64RegisterCr2];
+        let names = [
+            WHvX64RegisterRsp,
+            WHvX64RegisterCr3,
+            WHvX64RegisterCr2,
+            WHvX64RegisterRax,
+            WHvX64RegisterRcx,
+            WHvX64RegisterRdx,
+            WHvX64RegisterRdi,
+            WHvX64RegisterRsi,
+            WHvX64RegisterR8,
+            WHvX64RegisterR9,
+        ];
         let vals = get_regs_impl(self.partition, self.vp_index, &names).ok()?;
+        if crate::envcfg::flag("EHYP_RIP_REGS") {
+            let g = |i: usize| unsafe { vals[i].Reg64 };
+            eprintln!(
+                "RIP_REGS rax={:#x} rcx={:#x} rdx={:#x} rdi={:#x} rsi={:#x} r8={:#x} r9={:#x}",
+                g(3), g(4), g(5), g(6), g(7), g(8), g(9)
+            );
+        }
         Some(VcpuDebug {
             rip: self.last_rip,
             rsp: unsafe { vals[0].Reg64 },

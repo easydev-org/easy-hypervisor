@@ -363,6 +363,7 @@ jobs:
           $env:EHYP_DUMP_VA = "0xfe5e2c0"
           $env:EHYP_DUMP_LEN = "0x100"
           $env:EHYP_DUMP_CR3 = "0xf401000"
+          $env:EHYP_RIP_REGS = "1"
           # The guest writes fs0:\EHYP_OK.TXT from startup.nsh; the overlay is the disk the guest
           # actually wrote (the source esp.img stays pristine). Poll that file for the marker.
           $ovl = "$wd\work\esp.img.overlay"
