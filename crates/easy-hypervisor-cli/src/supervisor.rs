@@ -68,6 +68,12 @@ mod imp {
         pub agent_token: String,
     }
 
+    /// True when this supervision loop IS the process (`ehyp supervise`): `stop` marks the
+    /// process-wide shutdown so the calling thread's loop ends. False when the loop runs in a
+    /// thread of the `serve` daemon (`spawn`), where a per-VM `stop` must NOT shut the whole
+    /// daemon down (it only ends that VM's supervision thread).
+    static STANDALONE: AtomicBool = AtomicBool::new(false);
+
     /// Handles to a supervisor running in a leader thread (`spawn`).
     pub(crate) struct Handle {
         /// Current child (`run`) pid; 0 when no child is alive. Updated by the supervision loop.
@@ -107,6 +113,7 @@ mod imp {
     /// Standalone `ehyp supervise`: bind the control socket, then run the supervision loop on the
     /// calling thread (the process exits when the loop ends).
     pub(crate) fn run_blocking(opts: Options) -> anyhow::Result<()> {
+        STANDALONE.store(true, Ordering::SeqCst);
         let (shared, path) = setup(opts)?;
         let exe = std::env::current_exe()?;
         run_loop(shared, path, exe);
@@ -231,7 +238,9 @@ mod imp {
                         terminate(pid, false);
                     }
                     stop_i.store(true, Ordering::SeqCst);
-                    easy_hypervisor_vmm::control::mark_process_shutdown();
+                    if STANDALONE.load(Ordering::SeqCst) {
+                        easy_hypervisor_vmm::control::mark_process_shutdown();
+                    }
                     "{\"ok\":true,\"action\":\"stop\"}".to_string()
                 }
                 "agent" => {
