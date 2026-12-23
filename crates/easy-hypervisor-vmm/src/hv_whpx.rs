@@ -997,10 +997,29 @@ enum PendingRead {
     /// the upper bits for 8/16/32-bit operand sizes (x86 zero-extends 32-bit writes). `src`: 0 =
     /// use `data`, 1 = read back from `io_buf`, 2 = read back from `mmio_buf`.
     Gpr { reg: u8, size: u8, data: Vec<u8>, src: u8 },
-    /// An MMIO CMP/TEST: the device read the memory operand; `apply_pending` computes the
-    /// architectural flags from it and updates RFLAGS (no GPR write).
-    Flags { size: u8, rhs: u64, is_test: bool },
+    /// An MMIO ALU operation (ADD/OR/ADC/SBB/AND/SUB/XOR/CMP/TEST/NOT/NEG/INC/DEC): the device
+    /// read the memory operand; `apply_pending` computes the result + flags and writes it to
+    /// the destination register, memory (`pending_rmw`), or only RFLAGS.
+    Alu {
+        op: AluOp,
+        size: u8,
+        /// Memory operand is the lhs (r/m, r forms); else the lhs comes from `lhs_reg` (r, r/m).
+        lhs_mem: bool,
+        lhs_reg: Option<u8>,
+        rhs: AluRhs,
+        dst: AluDst,
+        is_test: bool,
+    },
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AluOp { Add, Or, Adc, Sbb, And, Sub, Xor, Cmp, Not, Neg, Inc, Dec }
+
+#[derive(Clone, Copy)]
+enum AluRhs { Imm(u64), Reg(u8), Mem }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AluDst { Flags, Reg(u8), Mem }
 
 /// One pending REP INS guest-memory store.
 #[derive(Clone, Copy)]
@@ -1072,6 +1091,12 @@ pub struct WhpxVcpu {
     /// A pending guest-memory store from a REP INS iteration: the device wrote the port value into
     /// `io_buf`; `apply_pending` writes it to `gpa` and updates RDI/RCX/RIP.
     pending_string_in: Option<StringIn>,
+    /// Guest-physical address of the last MMIO exit (for ALU read-modify-write write-back).
+    last_mmio_addr: u64,
+    /// A pending MMIO write-back from a read-modify-write ALU instruction (e.g. `ADD [mem], reg`):
+    /// `apply_pending` computed the value; `run`/`run_owned` emit the write exit before entering
+    /// the guest again.
+    pending_rmw: Option<(u64, [u8; 8], usize)>,
     /// Software-emulated IA32_APIC_BASE. WHvX64RegisterApicBase reads/writes crash
     /// WinHvPlatform on Windows Server 2025 (measured: read -> 0xC0000005 reading -1; same
     /// class as Tsc/MtrrDefType), so we keep the value ourselves and answer reads/writes
@@ -1114,6 +1139,8 @@ impl WhpxVcpu {
             halt_pending: false,
             pending_regs: Vec::new(),
             pending_string_in: None,
+            last_mmio_addr: 0,
+            pending_rmw: None,
             apic_base: if vp_index == 0 { 0x0000_0900 } else { 0x0000_0800 },
         }
     }
@@ -1144,38 +1171,72 @@ impl WhpxVcpu {
             vals.push(v);
         }
         let pending = std::mem::replace(&mut self.pending_read, PendingRead::None);
-        if let PendingRead::Flags { size, rhs, is_test } = pending {
+        if let PendingRead::Alu { op, size, lhs_mem, lhs_reg, rhs, dst, is_test } = pending {
             let n = (size as usize).min(self.mmio_buf.len());
-            let mut lhs: u64 = 0;
+            let mut mem: u64 = 0;
             for k in 0..n {
-                lhs |= (self.mmio_buf[k] as u64) << (8 * k);
+                mem |= (self.mmio_buf[k] as u64) << (8 * k);
             }
             let mask: u64 = if size >= 8 { u64::MAX } else { (1u64 << (8 * size as u32)) - 1 };
-            let lhs = lhs & mask;
-            let rhs = rhs & mask;
-            let (res, cf) = if is_test {
-                (lhs & rhs, false)
+            let lhs = if lhs_mem {
+                mem & mask
             } else {
-                (lhs.wrapping_sub(rhs) & mask, lhs < rhs)
+                let r = lhs_reg.unwrap_or(0);
+                get_reg64(self.partition, self.vp_index, GPR_REG_ORDER[r as usize & 15])? & mask
             };
-            let zf = res == 0;
-            let sf = (res >> (size as u32 * 8 - 1)) & 1 != 0;
-            let pf = (res as u8).count_ones() % 2 == 0;
-            // OF for SUB: operands have different signs and the result's sign differs from lhs.
-            let sign = 1u64 << (size as u32 * 8 - 1);
-            let of = !is_test && ((lhs ^ rhs) & (lhs ^ res) & sign) != 0;
-            let mut rflags = get_reg64(self.partition, self.vp_index, WHvX64RegisterRflags)?;
-            // Clear CF(0) PF(2) AF(4) ZF(6) SF(7) OF(11), then set the computed ones.
-            rflags &= !((1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11));
-            if cf { rflags |= 1 << 0; }
-            if pf { rflags |= 1 << 2; }
-            if zf { rflags |= 1 << 6; }
-            if sf { rflags |= 1 << 7; }
-            if of { rflags |= 1 << 11; }
-            let mut fv = WHV_REGISTER_VALUE::default();
-            fv.Reg64 = rflags;
-            names.push(WHvX64RegisterRflags);
-            vals.push(fv);
+            let rhs_v = match rhs {
+                AluRhs::Imm(v) => v & mask,
+                AluRhs::Reg(r) => get_reg64(self.partition, self.vp_index, GPR_REG_ORDER[r as usize & 15])? & mask,
+                AluRhs::Mem => mem & mask,
+            };
+            let (res, cf, of) = alu_result(op, lhs, rhs_v, size, is_test);
+            if !matches!(op, AluOp::Not | AluOp::Neg | AluOp::Inc | AluOp::Dec) {
+                // Logical/arithmetic ops set CF/PF/AF/ZF/SF/OF; NOT/INC/DEC preserve CF.
+                let zf = res == 0;
+                let sf = (res >> (size as u32 * 8 - 1)) & 1 != 0;
+                let pf = (res as u8).count_ones() % 2 == 0;
+                let mut rflags = get_reg64(self.partition, self.vp_index, WHvX64RegisterRflags)?;
+                rflags &= !((1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11));
+                if cf { rflags |= 1 << 0; }
+                if pf { rflags |= 1 << 2; }
+                if zf { rflags |= 1 << 6; }
+                if sf { rflags |= 1 << 7; }
+                if of { rflags |= 1 << 11; }
+                let mut fv = WHV_REGISTER_VALUE::default();
+                fv.Reg64 = rflags;
+                names.push(WHvX64RegisterRflags);
+                vals.push(fv);
+            } else {
+                let zf = res == 0;
+                let sf = (res >> (size as u32 * 8 - 1)) & 1 != 0;
+                let pf = (res as u8).count_ones() % 2 == 0;
+                let mut rflags = get_reg64(self.partition, self.vp_index, WHvX64RegisterRflags)?;
+                rflags &= !((1 << 2) | (1 << 6) | (1 << 7) | (1 << 11));
+                if pf { rflags |= 1 << 2; }
+                if zf { rflags |= 1 << 6; }
+                if sf { rflags |= 1 << 7; }
+                if of { rflags |= 1 << 11; }
+                let mut fv = WHV_REGISTER_VALUE::default();
+                fv.Reg64 = rflags;
+                names.push(WHvX64RegisterRflags);
+                vals.push(fv);
+            }
+            match dst {
+                AluDst::Flags => {}
+                AluDst::Reg(r) => {
+                    let rn = GPR_REG_ORDER[r as usize & 15];
+                    let cur = get_reg64(self.partition, self.vp_index, rn)?;
+                    let mut v = WHV_REGISTER_VALUE::default();
+                    v.Reg64 = merge_partial(cur, &res.to_le_bytes()[..size as usize], size);
+                    names.push(rn);
+                    vals.push(v);
+                }
+                AluDst::Mem => {
+                    let mut bytes = [0u8; 8];
+                    bytes[..n].copy_from_slice(&res.to_le_bytes()[..n]);
+                    self.pending_rmw = Some((self.last_mmio_addr, bytes, n));
+                }
+            }
         } else if let PendingRead::Gpr { reg, size, data, src } = pending {
             let n = size as usize;
             let data: Vec<u8> = if !data.is_empty() {
@@ -1661,44 +1722,122 @@ impl WhpxVcpu {
                 len: i as u8,
             });
         }
-        // CMP/TEST r/m, imm8/imm16/32 and r/m, r (OVMF pflash probing).
-        if matches!(op, 0x80 | 0x81 | 0x83 | 0xf6 | 0xf7) {
+        // ALU ops with a memory operand: 0x00..0x3D (r/m,r and r,r/m forms), 0x80/81/83
+        // (r/m,imm), 0x84/85 (TEST r/m,r), 0xF6/F7 (TEST/NOT/NEG), 0xFE/FF (INC/DEC).
+        // OVMF's pflash probing uses `CMP byte [mem], imm8` (0x80 /7), `ADD r16,[mem]` (0x66 0x03)
+        // and similar, and WHP leaves the whole instruction to us.
+        let op_size = |default: u8| -> u8 {
+            if rex_w { 8 } else if p66 { 2 } else { default }
+        };
+        let alu_of = |n: u8| -> Option<AluOp> {
+            Some(match n {
+                0 => AluOp::Add,
+                1 => AluOp::Or,
+                2 => AluOp::Adc,
+                3 => AluOp::Sbb,
+                4 => AluOp::And,
+                5 => AluOp::Sub,
+                6 => AluOp::Xor,
+                7 => AluOp::Cmp,
+                _ => return None,
+            })
+        };
+        if op <= 0x3d && (op & 0x07) <= 3 {
+            let opn = (op >> 3) & 7;
+            let form = op & 0x03;
+            let aop = alu_of(opn)?;
+            if i >= bytes.len() {
+                return None;
+            }
+            let modrm = bytes[i];
+            i += 1;
+            i += modrm_tail_len(modrm, if (modrm & 7) == 4 { bytes.get(i).copied().unwrap_or(0) } else { 0 })?;
+            if i > bytes.len() {
+                return None;
+            }
+            let reg = (((modrm >> 3) & 7) | if rex & 0x04 != 0 { 8 } else { 0 }) & 15;
+            let size = if form == 0 || form == 2 { 1u8 } else { op_size(4) };
+            let (lhs_mem, rhs, dst, is_test) = match form {
+                0 => (true, AluRhs::Reg(reg), if opn == 7 { AluDst::Flags } else { AluDst::Mem }, false),
+                1 => (true, AluRhs::Reg(reg), if opn == 7 { AluDst::Flags } else { AluDst::Mem }, false),
+                2 => (false, AluRhs::Mem, AluDst::Reg(reg), false),
+                _ => (false, AluRhs::Mem, AluDst::Reg(reg), false),
+            };
+            return Some(MmioDecode {
+                kind: MmioKind::Alu { op: aop, size, lhs_mem, lhs_reg: Some(reg), rhs, dst, is_test },
+                len: i as u8,
+            });
+        }
+        if matches!(op, 0x80 | 0x81 | 0x83 | 0xf6 | 0xf7 | 0xfe | 0xff | 0x84 | 0x85) {
             if i >= bytes.len() {
                 return None;
             }
             let modrm = bytes[i];
             i += 1;
             let sub = (modrm >> 3) & 7;
-            let is_test = matches!(op, 0xf6 | 0xf7) && (sub == 0 || sub == 1);
-            let is_cmp = matches!(op, 0x80 | 0x81 | 0x83) && sub == 7;
-            if !is_test && !is_cmp {
-                return None;
-            }
+            let reg = (((modrm >> 3) & 7) | if rex & 0x04 != 0 { 8 } else { 0 }) & 15;
             i += modrm_tail_len(modrm, if (modrm & 7) == 4 { bytes.get(i).copied().unwrap_or(0) } else { 0 })?;
-            let sz = if op == 0x80 || op == 0xf6 {
-                1usize
-            } else if rex_w {
-                8
-            } else if p66 {
-                2
-            } else {
-                4
-            };
-            let imm_len = if op == 0x83 { 1 } else { sz };
-            if i + imm_len > bytes.len() {
+            if i > bytes.len() {
                 return None;
             }
-            let mut v: u64 = 0;
-            for (k, b) in bytes[i..i + imm_len].iter().enumerate() {
-                v |= (*b as u64) << (8 * k);
-            }
-            i += imm_len;
-            if op == 0x83 {
-                // sign-extend imm8
-                v = (v as u8 as i8) as i64 as u64;
-            }
+            let sz_for = |b1: bool| -> u8 {
+                if b1 { 1 } else if rex_w { 8 } else if p66 { 2 } else { 4 }
+            };
+            let (aop, size, rhs, dst, is_test) = match op {
+                0x80 | 0x81 | 0x83 => {
+                    let aop = alu_of(sub)?;
+                    let size = if op == 0x80 { 1 } else { sz_for(false) };
+                    let imm_len = if op == 0x83 { 1 } else { size as usize };
+                    if i + imm_len > bytes.len() {
+                        return None;
+                    }
+                    let mut v: u64 = 0;
+                    for (k, b) in bytes[i..i + imm_len].iter().enumerate() {
+                        v |= (*b as u64) << (8 * k);
+                    }
+                    i += imm_len;
+                    if op == 0x83 {
+                        v = (v as u8 as i8) as i64 as u64;
+                    }
+                    let dst = if aop == AluOp::Cmp { AluDst::Flags } else { AluDst::Mem };
+                    (aop, size, AluRhs::Imm(v), dst, false)
+                }
+                0x84 | 0x85 => {
+                    let size = if op == 0x84 { 1 } else { sz_for(false) };
+                    (AluOp::And, size, AluRhs::Reg(reg), AluDst::Flags, true)
+                }
+                0xf6 | 0xf7 => {
+                    let size = sz_for(op == 0xf6);
+                    match sub {
+                        0 | 1 => {
+                            let imm_len = size as usize;
+                            if i + imm_len > bytes.len() {
+                                return None;
+                            }
+                            let mut v: u64 = 0;
+                            for (k, b) in bytes[i..i + imm_len].iter().enumerate() {
+                                v |= (*b as u64) << (8 * k);
+                            }
+                            i += imm_len;
+                            (AluOp::And, size, AluRhs::Imm(v), AluDst::Flags, true)
+                        }
+                        2 => (AluOp::Not, size, AluRhs::Imm(0), AluDst::Mem, false),
+                        3 => (AluOp::Neg, size, AluRhs::Imm(0), AluDst::Mem, false),
+                        _ => return None,
+                    }
+                }
+                0xfe | 0xff => {
+                    let size = if op == 0xfe { 1 } else { sz_for(false) };
+                    match sub {
+                        0 => (AluOp::Inc, size, AluRhs::Imm(1), AluDst::Mem, false),
+                        1 => (AluOp::Dec, size, AluRhs::Imm(1), AluDst::Mem, false),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
             return Some(MmioDecode {
-                kind: MmioKind::Compare { size: sz as u8, imm: Some(v as i64), rhs_reg: None, is_test },
+                kind: MmioKind::Alu { op: aop, size, lhs_mem: true, lhs_reg: None, rhs, dst, is_test },
                 len: i as u8,
             });
         }
@@ -1727,9 +1866,6 @@ impl WhpxVcpu {
         let mod_bits = (modrm >> 6) & 3;
         let reg_bits = ((modrm >> 3) & 7) | if rex & 0x04 != 0 { 8 } else { 0 };
         let reg = reg_bits & 15;
-        let op_size = |default: u8| -> u8 {
-            if rex_w { 8 } else if p66 { 2 } else { default }
-        };
         let kind = if let Some(op2) = op2 {
             match op2 {
                 0xb6 => MmioKind::ReadZx { reg, size: 1, dst: op_size(4) },
@@ -1744,10 +1880,6 @@ impl WhpxVcpu {
                 0x8b => MmioKind::Read { reg, size: op_size(4) },
                 0x88 => MmioKind::Write { reg, size: 1, imm: None },
                 0x89 => MmioKind::Write { reg, size: op_size(4), imm: None },
-                0x38 => MmioKind::Compare { size: 1, imm: None, rhs_reg: Some(reg), is_test: false },
-                0x39 => MmioKind::Compare { size: op_size(4), imm: None, rhs_reg: Some(reg), is_test: false },
-                0x84 => MmioKind::Compare { size: 1, imm: None, rhs_reg: Some(reg), is_test: true },
-                0x85 => MmioKind::Compare { size: op_size(4), imm: None, rhs_reg: Some(reg), is_test: true },
                 _ => return None,
             }
         } else {
@@ -1755,6 +1887,66 @@ impl WhpxVcpu {
         };
         let _ = mod_bits;
         Some(MmioDecode { kind, len: i as u8 })
+    }
+}
+
+/// Compute `(result, CF, OF)` for one ALU operation at `size` bytes (result masked to size).
+fn alu_result(op: AluOp, lhs: u64, rhs: u64, size: u8, is_test: bool) -> (u64, bool, bool) {
+    let bits = size as u32 * 8;
+    let mask: u64 = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let sign = 1u64 << (bits - 1);
+    let add_of = |a: u64, b: u64, r: u64| -> bool { ((a ^ r) & (b ^ r) & sign) != 0 };
+    let sub_of = |a: u64, b: u64, r: u64| -> bool { ((a ^ b) & (a ^ r) & sign) != 0 };
+    match op {
+        AluOp::Add => {
+            let r = lhs.wrapping_add(rhs) & mask;
+            (r, r < lhs, add_of(lhs, rhs, r))
+        }
+        AluOp::Or => {
+            let r = (lhs | rhs) & mask;
+            (r, false, false)
+        }
+        AluOp::And => {
+            let r = (lhs & rhs) & mask;
+            (r, false, false)
+        }
+        AluOp::Sub | AluOp::Cmp => {
+            let r = lhs.wrapping_sub(rhs) & mask;
+            (r, lhs < rhs, sub_of(lhs, rhs, r))
+        }
+        AluOp::Xor => {
+            let r = (lhs ^ rhs) & mask;
+            (r, false, false)
+        }
+        AluOp::Adc | AluOp::Sbb => {
+            // ADC/SBB without the incoming CF flag are approximated as ADD/SUB; OVMF does not
+            // depend on the carry chain for MMIO accesses.
+            let r = if matches!(op, AluOp::Adc) { lhs.wrapping_add(rhs) & mask } else { lhs.wrapping_sub(rhs) & mask };
+            (r, if matches!(op, AluOp::Adc) { r < lhs } else { lhs < rhs }, false)
+        }
+        AluOp::Not => (!lhs & mask, false, false),
+        AluOp::Neg => {
+            let r = (0u64.wrapping_sub(lhs)) & mask;
+            (r, lhs != 0, lhs == sign)
+        }
+        AluOp::Inc => {
+            let r = lhs.wrapping_add(1) & mask;
+            (r, false, lhs == sign - 1)
+        }
+        AluOp::Dec => {
+            let r = lhs.wrapping_sub(1) & mask;
+            (r, false, lhs == sign)
+        }
+    }
+    .into_tuple_or_test(is_test)
+}
+
+trait AluTuple {
+    fn into_tuple_or_test(self, is_test: bool) -> (u64, bool, bool);
+}
+impl AluTuple for (u64, bool, bool) {
+    fn into_tuple_or_test(self, is_test: bool) -> (u64, bool, bool) {
+        if is_test { (self.0, false, false) } else { self }
     }
 }
 
@@ -1791,9 +1983,16 @@ enum MmioKind {
     ReadZx { reg: u8, size: u8, dst: u8 },
     ReadSx { reg: u8, size: u8, dst: u8 },
     Write { reg: u8, size: u8, imm: Option<i64> },
-    /// CMP/TEST against an immediate (or a register for the `rhs_reg` form): read the memory
-    /// operand, then set RFLAGS (used by OVMF's pflash probing: `CMP byte [..], imm`).
-    Compare { size: u8, imm: Option<i64>, rhs_reg: Option<u8>, is_test: bool },
+    /// ALU operation with a memory operand (ADD/OR/ADC/SBB/AND/SUB/XOR/CMP/TEST/NOT/NEG/INC/DEC).
+    Alu {
+        op: AluOp,
+        size: u8,
+        lhs_mem: bool,
+        lhs_reg: Option<u8>,
+        rhs: AluRhs,
+        dst: AluDst,
+        is_test: bool,
+    },
 }
 
 struct MmioDecode {
@@ -2452,6 +2651,10 @@ impl Vcpu for WhpxVcpu {
         self.apply_pending()?;
         self.last_exit_is_io_read = false;
         self.halt_pending = false;
+        if let Some((addr, bytes, n)) = self.pending_rmw.take() {
+            self.io_buf[..n].copy_from_slice(&bytes[..n]);
+            return Ok(Exit::Io(IoAccess::MmioWrite { addr, data: &self.io_buf[..n] }));
+        }
         // Loop over internal exits (CPUID/MSR/APIC EOI) until something the device model or loop
         // needs to see. The borrowed exit references `self.io_buf`/`self.mmio_buf`, so data is
         // copied into those stable buffers before returning.
@@ -2614,6 +2817,9 @@ impl Vcpu for WhpxVcpu {
         self.apply_pending()?;
         self.last_exit_is_io_read = false;
         self.halt_pending = false;
+        if let Some((addr, bytes, n)) = self.pending_rmw.take() {
+            return Ok(OwnedExit::MmioWrite { addr, data: bytes[..n].to_vec() });
+        }
         loop {
             note_call("WHvRunVirtualProcessor", || format!("vp={}", self.vp_index));
             let hr = unsafe {
@@ -2725,15 +2931,9 @@ impl Vcpu for WhpxVcpu {
                                 self.last_exit_is_io_read = true;
                                 return Ok(OwnedExit::MmioRead { addr: ctx.Gpa, data: vec![0u8; size as usize] });
                             }
-                            MmioKind::Compare { size, imm, rhs_reg, is_test } => {
-                                let rhs = match imm {
-                                    Some(v) => v as u64,
-                                    None => {
-                                        let r = rhs_reg.unwrap_or(0);
-                                        get_reg64(self.partition, self.vp_index, GPR_REG_ORDER[r as usize & 15]).unwrap_or(0)
-                                    }
-                                };
-                                self.pending_read = PendingRead::Flags { size, rhs, is_test };
+                            MmioKind::Alu { op, size, lhs_mem, lhs_reg, rhs, dst, is_test } => {
+                                self.last_mmio_addr = ctx.Gpa;
+                                self.pending_read = PendingRead::Alu { op, size, lhs_mem, lhs_reg, rhs, dst, is_test };
                                 self.last_exit_is_io_read = true;
                                 return Ok(OwnedExit::MmioRead { addr: ctx.Gpa, data: vec![0u8; size as usize] });
                             }
@@ -2957,18 +3157,12 @@ impl WhpxVcpu {
                 let _ = dst;
                 Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
             }
-            MmioKind::Compare { size, imm, rhs_reg, is_test } => {
+            MmioKind::Alu { op, size, lhs_mem, lhs_reg, rhs, dst, is_test } => {
                 let n = (size as usize).min(8);
-                let rhs = match imm {
-                    Some(v) => v as u64,
-                    None => {
-                        let r = rhs_reg.unwrap_or(0);
-                        get_reg64(self.partition, self.vp_index, GPR_REG_ORDER[r as usize & 15]).unwrap_or(0)
-                    }
-                };
+                self.last_mmio_addr = addr;
                 self.mmio_buf.clear();
                 self.mmio_buf.resize(n, 0);
-                self.pending_read = PendingRead::Flags { size, rhs, is_test };
+                self.pending_read = PendingRead::Alu { op, size, lhs_mem, lhs_reg, rhs, dst, is_test };
                 Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
             }
             MmioKind::Write { reg, size, imm } => {
