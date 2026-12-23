@@ -1645,13 +1645,14 @@ PIC/IOAPIC/PIT（与 KVM split-irqchip 同一条路径），WHP LAPIC 用 x2APIC
 **实测证据**
 
 - Windows `windows-latest`（Windows Server 2025，AMD 宿主）：`.github/workflows/whpx-boot.yml`，
-  run `51324784219`（commit `466c41d`）**通过**：MSVC release 构建 `ehyp.exe`、从 GHCR 拉取
+  run `51325731586`（commit `caf3c77`；同形态的 `51324784219`/`466c41d` 亦通过）**通过**：MSVC release 构建 `ehyp.exe`、从 GHCR 拉取
   microvm bzImage、以 `hypervisor = "whpx"` 启动、guest 启动日志到 `kvm-clock` + `tsc: Detected
   2596.145 MHz processor`，用户态输出
   `EHYP_SMOKE_OK` / `WHPX guest userspace: Linux (none) 7.3.7 ... x86_64 GNU/Linux` 并 ACPI 关机。
   串口输出见该 run 的 `whpx-boot-logs` artifact（`serial.log` 192 字节）。
 - Linux：`cargo test --workspace --locked --all-targets` 全通过（411+34+16+13+11）；`ci` run
-  `51324784429` success；`cargo build --release -p easy-hypervisor-cli` 0 warning。
+  `51325731680` success、`kvm-boot` run `51325731605` success（含 split irqchip / sandbox / hot-restart /
+  soak 全部 steps）；`cargo build --release -p easy-hypervisor-cli` 0 warning。
 - Windows 交叉检查：`cargo check --workspace --target x86_64-pc-windows-gnu` 0 error 0 warning。
 - 平台明确不支持（在 Windows 上报平台原因而非静默消失）：io_uring blk worker（退回同步 virtio-blk）、
   vhost-user、9p/fs in-process、TAP、TPM swtpm、memfd/hugetlbfs、seccomp/Landlock、unix-socket
