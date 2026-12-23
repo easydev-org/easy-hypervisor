@@ -1551,10 +1551,15 @@ MSI-X table（guest 编程 addr/data/vector）+ 完成时用 guest 编程的向�
   virtio-vga 共用；`VirtioPciGpu` 新增 `vga_io()` 和 `rom_bar()`（staging 地址 `VGA_ROM_STAGE_ADDR`），
   因此 SeaBIOS 的 `vgabios-virtio.bin` 能在统一设备上跑通（BIOS 路径的 `device="virtio-gpu"` 与
   `device="stdvga"` 均可点亮；ReactOS 用 virtio-gpu 形态 303,494 非黑像素 vs stdvga 474,662）。
+- 抽出 `vga::BochsDispi`（DISPI 寄存器 + GETCAPS 探针语义 + 仅真正 ENABLE 时提交模式 + 快照），
+  stdvga 与 virtio-vga 共用；`VirtioPciGpu` 模式提交时同步重置 shared framebuffer 尺寸。
+  这修掉了之前 virtio-vga 用简化 DISPI（无 GETCAPS、无 VIRT_WIDTH/VIDEO_MEMORY 语义）导致
+  vgabios 只选到 640x480 的问题。
 - `refresh_display()`：VRAM 全 0 时不覆盖 shared framebuffer（避免把 virtio-gpu 驱动已发布的画面
   擦黑；这曾让 1024x768 virtio-gpu 截图变全黑）。
 - `snapshot_state/restore_state` 增加 DISPI + `VgaRegs`（尾部可选，旧 blob 仍可恢复）。
 - `stdvga`（`vga.rs`）保留：独立 legacy VGA 设备 + qemu stdvga 身份，用于依赖 stdvga 的 guest 回归。
-- 实测（pod `kvmdev-async`）：q35 + OVMF `virtio-gpu` 与 `virtio-vga` 均启动（截图 922KB / 3.0MB），
-  q35 + BIOS + virtio-gpu 由 `vgabios-virtio.bin` 设置 640x480x32 模式，ReactOS 以 virtio-gpu 形态
-  进入桌面 303,494 px（stdvga 仍 474,662 px）；workspace 测试 vmm 409 passed，release 0 warning。
+- 实测（pod `kvmdev-async`）：q35 + OVMF `virtio-gpu` 与 `virtio-vga` 均启动（截图 3.07MB，一致），
+  q35 + BIOS + virtio-gpu 由 `vgabios-virtio.bin` 设到 1024x768x32，ReactOS 以 virtio-gpu 形态进入
+  桌面 800x600 **474,662 px**，与 stdvga 完全一致（此前 303,494 的差异是简化 DISPI 导致的，已消除）；
+  workspace 测试 vmm 409 passed，release 0 warning。

@@ -285,11 +285,90 @@ impl VgaRegs {
     }
 }
 
+/// Bochs VBE DISPI register file (0x1CE index / 0x1CF data, or MMIO at BAR2+0x500), shared by the
+/// stdvga device and the virtio-vga compat function. Handles the VBE_DISPI_GETCAPS probe the SeaBIOS
+/// option ROM uses to decide which modes to publish, and only commits a mode on a real ENABLE write.
+#[derive(Clone)]
+pub struct BochsDispi {
+    pub index: u16,
+    pub regs: [u16; 0x10],
+}
+
+impl BochsDispi {
+    /// Seed with an initial mode (qemu `-device VGA,xres=..,yres=..`); `vgabios` can observe it.
+    pub fn with_size(w: u32, h: u32, enable: u16) -> Self {
+        let mut regs = [0u16; 0x10];
+        regs[DISPI_ID as usize] = BOCHS_ID;
+        regs[DISPI_XRES as usize] = w as u16;
+        regs[DISPI_YRES as usize] = h as u16;
+        regs[DISPI_BPP as usize] = 32;
+        regs[DISPI_ENABLE as usize] = enable;
+        regs[DISPI_VIRT_WIDTH as usize] = w as u16;
+        regs[DISPI_VIRT_HEIGHT as usize] = h as u16;
+        regs[DISPI_VIDEO_MEMORY_64K as usize] = (LFB_SIZE / (64 * 1024)) as u16;
+        BochsDispi { index: 0, regs }
+    }
+
+    pub fn read(&self) -> u16 {
+        let enable = self.regs[DISPI_ENABLE as usize];
+        if enable & DISPI_GETCAPS != 0 {
+            match self.index {
+                DISPI_XRES => return DISPI_MAX_XRES,
+                DISPI_YRES => return DISPI_MAX_YRES,
+                DISPI_BPP => return DISPI_MAX_BPP,
+                _ => {}
+            }
+        }
+        self.regs.get(self.index as usize).copied().unwrap_or(0)
+    }
+
+    /// Write the data register. Returns the committed `(w, h, bpp)` when the write completed a mode
+    /// set (ENABLE with bit0 set and GETCAPS clear); the caller updates its framebuffer.
+    pub fn write(&mut self, val: u16) -> Option<(u32, u32, u32)> {
+        let idx = self.index as usize;
+        if idx >= self.regs.len() {
+            return None;
+        }
+        self.regs[idx] = val;
+        if self.index == DISPI_ENABLE {
+            let commit = val & 0x01 != 0;
+            let probing = val & DISPI_GETCAPS != 0;
+            if commit && !probing {
+                self.regs[idx] = val & !DISPI_GETCAPS;
+                let w = self.regs[DISPI_XRES as usize] as u32;
+                let h = self.regs[DISPI_YRES as usize] as u32;
+                let bpp = self.regs[DISPI_BPP as usize] as u32;
+                if w == 0 || h == 0 || bpp == 0 {
+                    return None;
+                }
+                self.regs[DISPI_VIRT_WIDTH as usize] = w as u16;
+                self.regs[DISPI_VIRT_HEIGHT as usize] = h as u16;
+                self.regs[DISPI_VIDEO_MEMORY_64K as usize] = (LFB_SIZE / (64 * 1024)) as u16;
+                return Some((w, h, bpp));
+            } else if probing {
+                self.regs[idx] = val;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn snapshot_into(&self, w: &mut crate::snapshot::W) {
+        w.u16(self.index);
+        for v in &self.regs { w.u16(*v); }
+    }
+
+    pub(crate) fn restore_from(r: &mut crate::snapshot::R) -> Option<Self> {
+        let index = r.u16()?;
+        let mut regs = [0u16; 0x10];
+        for v in regs.iter_mut() { *v = r.u16()?; }
+        Some(BochsDispi { index, regs })
+    }
+}
+
 pub struct Vga {
     fb: crate::framebuffer::SharedFb,
-    /// Bochs dispi register file (index + data latches).
-    dispi_index: u16,
-    dispi: [u16; 0x10],
+    /// Bochs dispi register file (shared with virtio-vga).
+    dispi: BochsDispi,
     /// Current linear framebuffer: a host Vec the guest writes via BAR0 MMIO, in the guest's BPP.
     lfb: std::sync::Arc<std::sync::Mutex<AlignedLfb>>,
     /// Current mode: width, height, bpp (bytes per pixel = bpp/8).
@@ -321,19 +400,10 @@ impl Vga {
     /// size in here instead of hardcoding 640x480.
     pub fn with_size(w: u32, h: u32) -> Self {
         let (w, h) = (w.max(640), h.max(480));
-        let mut dispi = [0u16; 0x10];
-        dispi[DISPI_ID as usize] = BOCHS_ID;
-        dispi[DISPI_XRES as usize] = w as u16;
-        dispi[DISPI_YRES as usize] = h as u16;
-        dispi[DISPI_BPP as usize] = 32;
-        dispi[DISPI_ENABLE as usize] = 0;
-        dispi[DISPI_VIRT_WIDTH as usize] = w as u16;
-        dispi[DISPI_VIRT_HEIGHT as usize] = h as u16;
-        dispi[DISPI_VIDEO_MEMORY_64K as usize] = (LFB_SIZE / (64 * 1024)) as u16; // 8 MiB -> 128
+        let dispi = BochsDispi::with_size(w, h, 0);
         let vga = Vga {            fb: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::framebuffer::Framebuffer::blank(w, h),
             )),
-            dispi_index: 0,
             dispi,
             lfb: std::sync::Arc::new(std::sync::Mutex::new(AlignedLfb::new(LFB_SIZE))),
             width: w,
@@ -479,77 +549,25 @@ impl Vga {
 
     /// Bochs dispi index-port write (0x1CE): select a register.
     pub fn dispi_write_index(&mut self, val: u16) {
-        self.dispi_index = val;
+        self.dispi.index = val;
     }
 
     /// Bochs dispi data-port read (0x1CF): current register value.
     pub fn dispi_read(&self) -> u16 {
-        // When the guest sets VBE_DISPI_GETCAPS in the ENABLE register, reads of XRES/YRES/BPP must
-        // report the card's *maxima*, not the current mode (this is exactly what QEMU does in
-        // vbe_ioport_read_data). SeaBIOS relies on it to decide which VBE modes to keep; echoing the
-        // current mode back would make it prune every larger mode (see DISPI_GETCAPS above).
-        let enable = self
-            .dispi
-            .get(DISPI_ENABLE as usize)
-            .copied()
-            .unwrap_or(0);
-        if enable & DISPI_GETCAPS != 0 {
-            match self.dispi_index {
-                DISPI_XRES => return DISPI_MAX_XRES,
-                DISPI_YRES => return DISPI_MAX_YRES,
-                DISPI_BPP => return DISPI_MAX_BPP,
-                _ => {}
-            }
-        }
-        self.dispi.get(self.dispi_index as usize).copied().unwrap_or(0)
+        self.dispi.read()
     }
 
     /// Bochs dispi data-port write (0x1CF): set a register (mode set on DISPI_ENABLE).
     pub fn dispi_write(&mut self, val: u16) {
-        let idx = self.dispi_index as usize;
-        if idx >= self.dispi.len() {
-            return;
-        }
-        self.dispi[idx] = val;
-        if self.dispi_index == DISPI_ENABLE {
-            // VBE_DISPI_ENABLED (0x01) = commit the current XRES/YRES/BPP.
-            // VBE_DISPI_GETCAPS  (0x02) = a READ-ONLY probe: vgabios writes
-            //   `ENABLE = read(ENABLE) | GETCAPS`, reads XRES/BPP to learn the maxima, then writes the
-            // original value back (bochsvga.c `stdvga_init`). Committing a mode on that write is wrong:
-            // at that moment XRES/YRES still hold the *previous* mode (640x480), so it clobbers whatever
-            // the guest is about to set, and the mode the guest then believes it has is not the one the
-            // framebuffer holds. MEASURED on Sculpt OS: it set VBE mode 0x142 (1024x768x16) and ehyp
-            // logged `Bochs VBE mode set w=640 h=480 bpp=32`, i.e. the GETCAPS probe had already
-            // overwritten the resolution; the guest then painted nothing.
-            //
-            // GETCAPS is also not state: it must not persist, or every later XRES/YRES/BPP read answers
-            // with the maxima instead of the live mode.
-            let commit = val & 0x01 != 0;
-            let probing = val & DISPI_GETCAPS != 0;
-            if commit && !probing {
-                // Keep the committed value, minus the transient probe bit.
-                self.dispi[idx] = val & !DISPI_GETCAPS;
-                self.apply_mode();
-            } else if probing {
-                // Store the probe bits so dispi_read can answer with the maxima, but do NOT commit.
-                self.dispi[idx] = val;
-            }
+        if let Some((w, h, bpp)) = self.dispi.write(val) {
+            self.apply_mode(w, h, bpp);
         }
     }
 
-    fn apply_mode(&mut self) {
-        let w = self.dispi[DISPI_XRES as usize] as u32;
-        let h = self.dispi[DISPI_YRES as usize] as u32;
-        let bpp = self.dispi[DISPI_BPP as usize] as u32;
-        if w == 0 || h == 0 || bpp == 0 {
-            return;
-        }
+    fn apply_mode(&mut self, w: u32, h: u32, bpp: u32) {
         self.width = w;
         self.height = h;
         self.bpp = bpp;
-        self.dispi[DISPI_VIRT_WIDTH as usize] = w as u16;
-        self.dispi[DISPI_VIRT_HEIGHT as usize] = h as u16;
-        self.dispi[DISPI_VIDEO_MEMORY_64K as usize] = (LFB_SIZE / (64 * 1024)) as u16;
         if let Ok(mut f) = self.fb.lock() {
             f.width = w;
             f.height = h;

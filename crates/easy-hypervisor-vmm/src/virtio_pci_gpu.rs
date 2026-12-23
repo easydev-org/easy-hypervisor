@@ -56,24 +56,13 @@ pub struct VirtioPciGpu {
     vram_base: u64,
     vram_alt: Option<(Arc<vm_memory::GuestMemoryMmap>, u64)>,
     vram: Vec<u8>,
-    /// Bochs VBE DISPI register file (the VGA BIOS ROM / firmware sets a linear mode here).
-    dispi_index: u16,
-    dispi: [u16; 0x10],
+    /// Bochs VBE DISPI register file (shared with stdvga; the VGA BIOS ROM sets a linear mode here).
+    dispi: crate::vga::BochsDispi,
     /// Legacy VGA register file (CRTC / sequencer / graphics / attribute / DAC / misc) shared with
     /// stdvga; firmware option ROMs and OS loaders program it to finish a VBE mode.
     regs: crate::vga::VgaRegs,
 }
 
-fn default_dispi() -> [u16; 0x10] {
-    let mut d = [0u16; 0x10];
-    d[0] = 0xB0C5; // DISPI_ID
-    d[1] = 640;    // XRES
-    d[2] = 480;    // YRES
-    d[3] = 32;     // BPP
-    d[4] = 0x41;   // ENABLE | LFB
-    d[0x0a] = 256; // VIDEO_MEMORY_64K
-    d
-}
 
 impl VirtioPciGpu {
     pub fn new(gsi: u32) -> Self { Self::with_size(gsi, crate::virtio_gpu::DEFAULT_W, crate::virtio_gpu::DEFAULT_H) }
@@ -96,8 +85,7 @@ impl VirtioPciGpu {
             vram_base: 0,
             vram_alt: None,
             vram: vec![0u8; VGA_VRAM_SIZE as usize],
-            dispi_index: 0,
-            dispi: default_dispi(),
+            dispi: crate::vga::BochsDispi::with_size(w, h, 0x41),
             regs: crate::vga::VgaRegs::default(),
         }
     }
@@ -211,9 +199,9 @@ impl VirtioPciGpu {
     /// Republish the virtio-vga BAR0 VRAM into the shared framebuffer (BGRA, W x H from DISPI).
     /// Called by the daemon's screen API through `PciDeviceInfo::refresh_display`.
     fn refresh_vga_display(&self) {
-        let w = self.dispi[1] as u32;
-        let h = self.dispi[2] as u32;
-        let bpp = self.dispi[3] as u32;
+        let w = self.dispi.regs[1] as u32;
+        let h = self.dispi.regs[2] as u32;
+        let bpp = self.dispi.regs[3] as u32;
         if w == 0 || h == 0 || bpp == 0 {
             return;
         }
@@ -384,23 +372,20 @@ impl PciDeviceInfo for VirtioPciGpu {
     fn vga_dispi(&mut self, is_index: bool, write: bool, val: u16) -> Option<u16> {
         if is_index {
             if write {
-                self.dispi_index = val;
+                self.dispi.index = val;
             }
             return Some(0);
         }
         if write {
-            let idx = self.dispi_index as usize;
-            if idx < self.dispi.len() {
-                self.dispi[idx] = val;
-                if self.dispi_index == 4 && val & 1 != 0 {
-                    tracing::info!(w = self.dispi[1], h = self.dispi[2], bpp = self.dispi[3], "virtio-vga: DISPI mode set");
-                }
+            if let Some((w, h, bpp)) = self.dispi.write(val) {
+                self.apply_vga_mode(w, h, bpp);
             }
             Some(0)
         } else {
-            Some(self.dispi.get(self.dispi_index as usize).copied().unwrap_or(0))
+            Some(self.dispi.read())
         }
     }
+
     fn vga_io(&mut self, port: u16, write: bool, val: u8) -> Option<u8> {
         self.regs.legacy_io(port, write, val)
     }
@@ -492,7 +477,8 @@ impl PciDeviceInfo for VirtioPciGpu {
             for (i, b) in data.iter_mut().enumerate() {
                 let off = offset + i as u64;
                 let reg = ((off - 0x500) >> 1) as u16;
-                let v = self.dispi.get(reg as usize).copied().unwrap_or(0);
+                self.dispi.index = reg;
+                let v = self.dispi.read();
                 *b = if off & 1 == 0 { (v & 0xff) as u8 } else { (v >> 8) as u8 };
             }
             return;
@@ -624,8 +610,7 @@ impl PciDeviceInfo for VirtioPciGpu {
         }
         w.bool(self.vga_compat);
         // vga-compat state (unified device): DISPI + legacy VGA registers.
-        w.u16(self.dispi_index);
-        for v in &self.dispi { w.u16(*v); }
+        self.dispi.snapshot_into(&mut w);
         self.regs.snapshot_into(&mut w);
         Some(w.finished())
     }
@@ -646,21 +631,15 @@ impl PciDeviceInfo for VirtioPciGpu {
         } else { None };
         let Some(vc) = r.bool() else { return false; };
         // Optional trailing vga-compat state (kept optional so older EESNAP06 device blobs restore).
-        let mut dispi_index = self.dispi_index;
-        let mut dispi = self.dispi;
+        let mut dispi = self.dispi.clone();
         let mut regs = self.regs.clone();
-        if let Some(di) = r.u16() {
-            dispi_index = di;
-            for v in dispi.iter_mut() {
-                let Some(x) = r.u16() else { return false; };
-                *v = x;
-            }
+        if let Some(d) = crate::vga::BochsDispi::restore_from(&mut r) {
+            dispi = d;
             match crate::vga::VgaRegs::restore_from(&mut r) {
                 Some(g) => regs = g,
                 None => return false,
             }
         }
-        self.dispi_index = dispi_index;
         self.dispi = dispi;
         self.regs = regs;
         self.queue_select = qs;
@@ -674,6 +653,24 @@ impl PciDeviceInfo for VirtioPciGpu {
         true
     }
 
+}
+
+impl VirtioPciGpu {
+    /// Commit a VGA mode set (DISPI ENABLE): resize/clear the shared framebuffer so the next
+    /// `refresh_display()` publishes the new geometry, and make sure the legacy VGA regs / GpuCore
+    /// still see a sane surface.
+    fn apply_vga_mode(&mut self, w: u32, h: u32, bpp: u32) {
+        tracing::info!(w, h, bpp, "virtio-vga: DISPI mode set");
+        let fb = self.core.shared_fb();
+        let mut fb = match fb.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        fb.width = w;
+        fb.height = h;
+        fb.pixels = vec![0u8; (w * h * 4) as usize];
+        fb.generation = fb.generation.wrapping_add(1);
+    }
 }
 
 impl<M: GuestMem> PciDevice<M> for VirtioPciGpu {
@@ -710,6 +707,7 @@ impl VirtioPciGpu {
             return;
         }
         if bar == 2 && offset >= 0x500 && offset < 0x1000 {
+            // qemu virtio-vga stdvga MMIO window: DISPI register at 0x500 + (reg<<1).
             let mut i = 0usize;
             while i < data.len() {
                 let off = offset + i as u64;
@@ -717,12 +715,9 @@ impl VirtioPciGpu {
                     let reg = ((off - 0x500) >> 1) as u16;
                     let hi = if i + 1 < data.len() { data[i + 1] as u16 } else { 0 };
                     let v = (data[i] as u16) | (hi << 8);
-                    if (reg as usize) < self.dispi.len() {
-                        self.dispi[reg as usize] = v;
-                        if reg == 4 && v & 1 != 0 {
-                            tracing::info!(w = self.dispi[1], h = self.dispi[2], bpp = self.dispi[3], "virtio-vga: DISPI MMIO mode set");
-
-                        }
+                    self.dispi.index = reg;
+                    if let Some((w, h, bpp)) = self.dispi.write(v) {
+                        self.apply_vga_mode(w, h, bpp);
                     }
                     i += 2;
                 } else {
