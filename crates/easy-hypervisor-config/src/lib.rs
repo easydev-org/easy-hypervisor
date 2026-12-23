@@ -147,6 +147,17 @@ pub enum Irqchip {
     Split,
 }
 
+/// Which hypervisor backend runs the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HypervisorKind {
+    /// Linux KVM (`/dev/kvm`), the production backend.
+    #[default]
+    Kvm,
+    /// easyos `SYS_VCPU_*` capability backend (requires an easyos target build).
+    Easyos,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FirmwareKind {
@@ -1160,6 +1171,10 @@ impl VirtioConfig {
 pub struct MachineConfig {
     #[serde(default)]
     pub machine: MachineKind,
+    /// Hypervisor backend (`kvm` default, or `easyos` on the easyos target). Every other field is
+    /// backend-neutral; this selects which `hv::Hypervisor` implementation the VMM opens.
+    #[serde(default)]
+    pub hypervisor: HypervisorKind,
     #[serde(default = "default_memory")]
     pub memory_mib: u32,
     #[serde(default = "default_vcpus")]
@@ -1830,6 +1845,24 @@ mod tests {
         assert!(MachineConfig::from_toml("machine = \"pc\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"").is_err());
         assert!(MachineConfig::from_toml("machine = \"q35\"\nchipset = \"i440fx\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"").is_err());
         assert!(MachineConfig::from_toml("machine = \"q35\"\ndisk = \"/d\"\nwork_dir = \"/tmp\"\ntimer_tick_us = 1000").is_err());
+    }
+
+    #[test]
+    fn hypervisor_field_defaults_to_kvm_and_parses_easyos() {
+        let c = MachineConfig::from_toml("machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"").unwrap();
+        assert_eq!(c.hypervisor, HypervisorKind::Kvm, "default backend is kvm");
+        let e = MachineConfig::from_toml(
+            "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\nhypervisor = \"easyos\"",
+        )
+        .unwrap();
+        assert_eq!(e.hypervisor, HypervisorKind::Easyos);
+        assert!(MachineConfig::from_toml(
+            "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\nhypervisor = \"bogus\""
+        )
+        .is_err());
+        // Round-trips through TOML.
+        let t = e.to_toml().unwrap();
+        assert!(t.contains("hypervisor = \"easyos\""), "{t}");
     }
 
     #[test]

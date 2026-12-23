@@ -193,8 +193,10 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             }
         }
     }
-    if !easy_hypervisor_vmm::kvm_available() {
-        anyhow::bail!("KVM is not available (/dev/kvm missing)");
+    if let Some(c) = &config {
+        if !easy_hypervisor_vmm::hypervisor_available(c) {
+            anyhow::bail!("hypervisor {:?} is not available on this host", c.hypervisor);
+        }
     }
     // The startup machine (initial slot), if --config was given; otherwise the daemon starts EMPTY
     // ("not_started") and a client issues `launch`. `spawn_vm` builds + runs a VM and returns its
@@ -237,8 +239,8 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     } else {
         match &config {
             Some(c) => {
-                if !easy_hypervisor_vmm::kvm_available() {
-                    anyhow::bail!("KVM is not available (/dev/kvm missing)");
+                if !easy_hypervisor_vmm::hypervisor_available(c) {
+                    anyhow::bail!("hypervisor {:?} is not available on this host", c.hypervisor);
                 }
                 // A failed initial VM must NOT take the whole daemon down: the control plane should keep
                 // serving (so an operator can see the error / issue a corrected `launch`). Log and start
@@ -559,8 +561,8 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     // honoured (the run loop sees SHUTDOWN and returns cleanly) instead of default-terminating.
     easy_hypervisor_vmm::control::install_signal_handlers(&std::sync::Arc::new(easy_hypervisor_vmm::VmContext::new()));
 
-    if !easy_hypervisor_vmm::kvm_available() {
-        anyhow::bail!("KVM is not available (/dev/kvm missing) - cannot boot a guest here");
+    if !easy_hypervisor_vmm::hypervisor_available(&config) {
+        anyhow::bail!("hypervisor {:?} is not available on this host - cannot boot a guest here", config.hypervisor);
     }
 
     let mut vm = match config.machine {

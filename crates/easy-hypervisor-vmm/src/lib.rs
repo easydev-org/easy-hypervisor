@@ -293,8 +293,6 @@ pub enum VmmError {
     Load(String),
     #[error("memory: {0}")]
     Memory(String),
-    #[error(transparent)]
-    KvmIo(#[from] kvm_ioctls::Error),
     #[error("vCPU setup: {0}")]
     Setup(String),
 }
@@ -961,6 +959,44 @@ fn add_e820(
 /// Whether this environment can run KVM — fail fast with a clear message.
 pub fn kvm_available() -> bool {
     std::path::Path::new("/dev/kvm").exists()
+}
+
+/// Open the hypervisor backend selected by the machine config.
+///
+/// The rest of the VMM (device model, vCPU loop, snapshot, control plane) only sees
+/// `Arc<dyn hv::Hypervisor>` / `Arc<dyn hv::Vm>`, so this is the single place a backend is chosen.
+pub(crate) fn open_hypervisor(
+    config: &MachineConfig,
+) -> Result<Arc<dyn hv::Hypervisor>, VmmError> {
+    match config.hypervisor {
+        easy_hypervisor_config::HypervisorKind::Kvm => {
+            let hv = crate::hv_kvm::KvmHv::open_with_mperf(config.mperf_fix)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?;
+            Ok(Arc::new(hv))
+        }
+        easy_hypervisor_config::HypervisorKind::Easyos => {
+            #[cfg(feature = "easyos-real-sys")]
+            {
+                let hv = crate::hv_easyos::EasyosHv::with_factory(|| Box::new(crate::hv_easyos::RealSys));
+                Ok(Arc::new(hv))
+            }
+            #[cfg(not(feature = "easyos-real-sys"))]
+            {
+                Err(VmmError::Kvm(
+                    "hypervisor = \"easyos\" requires a build with the `easyos-real-sys` feature (easyos target)"
+                        .into(),
+                ))
+            }
+        }
+    }
+}
+
+/// Whether the configured backend can run on this host (checked by the CLI before booting).
+pub fn hypervisor_available(config: &MachineConfig) -> bool {
+    match config.hypervisor {
+        easy_hypervisor_config::HypervisorKind::Kvm => kvm_available(),
+        easy_hypervisor_config::HypervisorKind::Easyos => cfg!(feature = "easyos-real-sys"),
+    }
 }
 
 /// Install the SIGTERM/SIGINT handler early (before VM creation), so a supervisor's stop request during

@@ -20,9 +20,7 @@ impl MicroVm {
         let mem_size: u64 = (config.memory_mib as u64) << 20;
         let (mem, memory_map) = crate::allocate_guest_memory_with_map(config, mem_size)?;
 
-        let hv: std::sync::Arc<dyn hv::Hypervisor> =
-            std::sync::Arc::new(crate::hv_kvm::KvmHv::open_with_mperf(config.mperf_fix)
-                .map_err(|e| VmmError::Kvm(e.to_string()))?);
+        let hv: std::sync::Arc<dyn hv::Hypervisor> = crate::open_hypervisor(config)?;
         tracing::info!(max_vcpus = hv.max_vcpus(), max_vcpu_id = hv.max_vcpu_id(), "hypervisor caps");
         let vm: std::sync::Arc<dyn hv::Vm> = std::sync::Arc::from(
             hv.create_vm(mem_size).map_err(|e| VmmError::Kvm(e.to_string()))?,

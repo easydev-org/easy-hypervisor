@@ -211,6 +211,9 @@ impl Daemon {
 /// the control handles. Used by both `serve` (startup) and `launch` (per request). The run thread ends
 /// when the VM stops (request_stop) or the guest halts.
 pub(crate) fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
+    if !easy_hypervisor_vmm::hypervisor_available(config) {
+        anyhow::bail!("hypervisor {:?} is not available on this host", config.hypervisor);
+    }
     let mut vm = match config.machine {
         MachineKind::Q35 | MachineKind::I440fx => {
             if config.kernel.is_some() {

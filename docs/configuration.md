@@ -122,6 +122,9 @@ controller = "virtio-blk"        # virtio-blk | virtio-blk-legacy | ahci | nvme
 second_disk = "nvme"             # nvme | virtio-blk | virtio-blk-legacy (slot 5)
 
 # ---- display ----
+# ---- hypervisor backend ----
+# hypervisor = "kvm"              # kvm (default) | easyos (needs an easyos-real-sys build)
+
 [display]
 device = "virtio-gpu"            # virtio-gpu | virtio-vga | stdvga | none
                                  # virtio-gpu and virtio-vga are the same device (qemu virtio-vga

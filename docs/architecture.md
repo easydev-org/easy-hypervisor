@@ -1563,3 +1563,15 @@ MSI-X table（guest 编程 addr/data/vector）+ 完成时用 guest 编程的向�
   q35 + BIOS + virtio-gpu 由 `vgabios-virtio.bin` 设到 1024x768x32，ReactOS 以 virtio-gpu 形态进入
   桌面 800x600 **474,662 px**，与 stdvga 完全一致（此前 303,494 的差异是简化 DISPI 导致的，已消除）；
   workspace 测试 vmm 409 passed，release 0 warning。
+
+### 18. 后端选择开关（2026-12）：`hypervisor = "kvm" | "easyos"`
+
+- `MachineConfig.hypervisor: HypervisorKind`（默认 `kvm`，`hypervisor = "easyos"` 需
+  `easyos-real-sys` 构建）。`lib.rs::open_hypervisor(config)` 是**唯一**构造 `Arc<dyn Hypervisor>`
+  的地方，`machine_create.rs`/`machine_pc.rs` 不再硬编码 `KvmHv`。
+- CLI 的 `kvm_available()` 门禁改为 `hypervisor_available(&config)`；`serve` 的 `spawn_vm` 也检查。
+  不可用时报 `hypervisor Easyos is not available on this host`，KVM 路径行为不变。
+- 删除 `VmmError::KvmIo`，`crates/easy-hypervisor-vmm/src` 中除 `hv_kvm.rs`/`hv_regs.rs`/`hv.rs`
+  外已无 `kvm_ioctls`/`kvm_bindings` 类型引用。
+- 实测（pod `kvmdev-async`）：microvm 与 q35 在 `hypervisor = "kvm"` 下均到 `BENCHREADY`；
+  `hypervisor = "easyos"` 在非 easyos 宿主上明确报错退出。

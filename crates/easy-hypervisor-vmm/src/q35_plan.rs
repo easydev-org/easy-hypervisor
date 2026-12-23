@@ -347,6 +347,7 @@ mod tests {
     fn cfg(disks: Vec<Disk>, display: Option<DisplayDevice>, controller: StorageController) -> MachineConfig {
         MachineConfig {
             machine: MachineKind::Q35,
+            hypervisor: Default::default(),
             memory_mib: 1024,
             vcpus: 2,
             cpu: CpuModel::SkylakeClientV4,
