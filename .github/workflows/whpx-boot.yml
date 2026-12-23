@@ -108,7 +108,10 @@ jobs:
           Copy-Item "$ovmf\edk2-stable202611-r1-bin\x64\vars.fd" "C:\ehyp-guest\OVMF_VARS.fd" -Force
           Copy-Item "$ovmf\edk2-stable202611-r1-bin\x64\shell.efi" "C:\ehyp-guest\shell.efi" -Force
           # ESP image (FAT16) holding the UEFI Shell as BOOTX64.EFI + startup.nsh.
-          Set-Content -Path "C:\ehyp-guest\startup.nsh" -Value "echo EHYP_UEFI_OK" -Encoding Ascii
+          # The runner's OVMF build (rust-osdev ovmf-prebuilt) has no etc/sercon-port support, so
+          # the guest cannot report over COM1. The UEFI Shell instead writes a marker file onto
+          # the ESP via startup.nsh; the host reads it back with `mk-esp.py --read` after the run.
+          Set-Content -Path "C:\ehyp-guest\startup.nsh" -Value "echo EHYP_UEFI_OK > fs0:\EHYP_OK.TXT" -Encoding Ascii
           python scripts/mk-esp.py C:\ehyp-guest\esp.img --size-mib 48 --boot C:\ehyp-guest\shell.efi --startup C:\ehyp-guest\startup.nsh
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem C:\ehyp-guest | Format-List Name,Length
@@ -354,8 +357,40 @@ jobs:
           $env:EHYP_WHPX_TRACE = "1"
           $env:EHYP_KICK_US = "500000"
           $env:EHYP_RIP_SAMPLE = "1"
-          pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_UEFI_OK" -TimeoutSec 180
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The guest writes fs0:\EHYP_OK.TXT from startup.nsh; the overlay is the disk the guest
+          # actually wrote (the source esp.img stays pristine). Poll that file for the marker.
+          $ovl = "$wd\work\esp.img.overlay"
+          $ok = $false
+          $p = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run", "--config", "$wd\m.toml") `
+                -RedirectStandardOutput "$wd\run.out" -RedirectStandardError "$wd\run.err" -PassThru -NoNewWindow
+          $deadline = (Get-Date).AddSeconds(180)
+          while ((Get-Date) -lt $deadline) {
+            if (Test-Path $ovl) {
+              $txt = & python scripts/mk-esp.py --read $ovl EHYP_OK.TXT 2>$null
+              if ($LASTEXITCODE -eq 0 -and (($txt | Out-String) -match "EHYP_UEFI_OK")) { $ok = $true; break }
+            }
+            if ($p.HasExited) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not $p.HasExited) { try { $p.Kill() } catch {} }
+          Start-Sleep -Milliseconds 200
+          Write-Host "--- run.out (tail) ---"
+          if (Test-Path "$wd\run.out") { Get-Content "$wd\run.out" -Tail 20 }
+          Write-Host "--- run.err (tail) ---"
+          if (Test-Path "$wd\run.err") { Get-Content "$wd\run.err" -Tail 10 }
+          Write-Host "--- crash.txt ---"
+          if (Test-Path "$wd\crash.txt") { Get-Content "$wd\crash.txt" }
+          if (-not $ok) {
+            if (Test-Path $ovl) {
+              $raw = & python scripts/mk-esp.py --read $ovl EHYP_OK.TXT 2>&1
+              Write-Host "EHYP_OK.TXT: $raw"
+            } else {
+              Write-Host "overlay $ovl not found"
+            }
+            Write-Error "WHPX q35/OVMF smoke: guest did not write EHYP_OK.TXT with EHYP_UEFI_OK"
+            exit 1
+          }
+          Write-Host "WHPX q35/OVMF UEFI PASS: guest wrote EHYP_OK.TXT = EHYP_UEFI_OK"
 
       - name: Windows unsupported-config rejection (explicit platform errors, no silent downgrade)
         shell: pwsh

@@ -2,6 +2,11 @@
 """Build a minimal FAT16 EFI System Partition image for OVMF smoke tests (stdlib only).
 
 Usage: mk-esp.py <out.img> [--size-mib N] [--boot <BOOTX64.EFI>] [--startup <startup.nsh>]
+       mk-esp.py --read <img> <8.3NAME>
+
+With --read, print the contents of the named file in the root directory of the image
+(used by the q35/OVMF smoke to check the marker file the UEFI Shell wrote via startup.nsh;
+the runner's OVMF build has no serial console, so the guest cannot report over COM1).
 
 The image contains:
   /EFI/BOOT/BOOTX64.EFI   the UEFI application OVMF boots (e.g. the UEFI Shell)
@@ -190,6 +195,44 @@ class Fat16:
         self._write_boot()
 
 
+def _parse_fat16(img):
+    bps = struct.unpack_from("<H", img, 11)[0]
+    spc = img[13]
+    reserved = struct.unpack_from("<H", img, 14)[0]
+    nfats = img[16]
+    root_entries = struct.unpack_from("<H", img, 17)[0]
+    fat_sectors = struct.unpack_from("<H", img, 22)[0]
+    root_start = (reserved + nfats * fat_sectors) * bps
+    data_start = root_start + root_entries * 32
+    fat_off = reserved * bps
+    return bps, spc, root_entries, fat_off, root_start, data_start
+
+
+def read_file(path, name):
+    img = open(path, "rb").read()
+    bps, spc, root_entries, fat_off, root_start, data_start = _parse_fat16(img)
+    want = _dos_name(name)
+    for i in range(root_entries):
+        off = root_start + i * 32
+        if img[off] == 0:
+            break
+        if img[off] == 0xE5 or img[off + 11] == 0x0F:
+            continue
+        if img[off:off + 11] != want:
+            continue
+        hi = struct.unpack_from("<H", img, off + 20)[0]
+        lo = struct.unpack_from("<H", img, off + 26)[0]
+        cluster = (hi << 16) | lo
+        size = struct.unpack_from("<I", img, off + 28)[0]
+        out = bytearray()
+        while cluster and cluster < 0xFFF8 and len(out) < size:
+            off = data_start + (cluster - 2) * spc * bps
+            out += img[off:off + spc * bps]
+            cluster = struct.unpack_from("<H", img, fat_off + cluster * 2)[0]
+        return bytes(out[:size])
+    raise FileNotFoundError(f"{name} not found in {path}")
+
+
 def build(out_path, size_mib, boot, startup):
     fs = Fat16(size_mib)
     boot_data = open(boot, "rb").read()
@@ -208,6 +251,15 @@ def main():
     args = sys.argv[1:]
     if not args:
         sys.exit(__doc__)
+    if args[0] == "--read":
+        if len(args) != 3:
+            sys.exit("usage: mk-esp.py --read <img> <8.3NAME>")
+        try:
+            data = read_file(args[1], args[2])
+        except FileNotFoundError as e:
+            sys.exit(str(e))
+        sys.stdout.buffer.write(data)
+        return
     out = args[0]
     size_mib = 48
     boot = startup = None
