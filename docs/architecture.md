@@ -1738,6 +1738,44 @@ PIC/IOAPIC/PIT（与 KVM split-irqchip 同一条路径），WHP LAPIC 用 x2APIC
   `ci` run `51450752980` success；`kvm-boot` 含 hot-restart/soak 全绿；本地
   `cargo test --workspace --locked --all-targets` 全通过（411+34+18+16+14+11），
   `cargo check --workspace --target x86_64-pc-windows-gnu` 0 error 0 warning。
+**P2：Windows 进程监督/热重启、serve --fork/--multi、OVMF EFI-stub 启动真实 Linux（2026-12-23）**
+
+- **`supervise` 跨平台化**（`supervisor.rs` 不再 `cfg(unix)` 专属）：
+  - 子进程终止：Unix 用 `libc::kill(SIGTERM/SIGKILL)`，Windows 用 `OpenProcess(PROCESS_TERMINATE)` +
+    `TerminateProcess`（`terminate(pid, hard)` 统一入口）；
+  - 控制端点：`ipc::workdir_endpoint(work_dir, name)` 在 Unix 返回 `<work_dir>/<name>`（Unix socket），
+    在 Windows 返回由 `(work_dir, name)` FNV-1a 派生的 `tcp:127.0.0.1:<port>`（20000–49999）；
+    另外 `ipc::free_tcp_endpoint()` 为显式 `--sock tcp:...` / 每次子进程启动挑空闲端口；
+  - 每个子进程 spawn 时由 leader 选 `--ctrl-sock` 与 `--agent-sock` 两个端点传给 `run`；Windows 上
+    每次 hot 重启用新的 loopback 端口，避免上一个子进程监听的 TIME_WAIT 端口冲突；Unix 上仍是稳定的
+    `<work_dir>/run.sock` / `agent.sock`；
+  - `supervise` 控制 API 的 `restart` 仍走：`run.sock snapshot` → 终止子进程 → 带 `--restore` 重启；`stop`
+    仅独立 `ehyp supervise`（`STANDALONE`）会置进程级 shutdown，`serve --fork/--multi` 中停一个 VM 只结束
+    该 VM 的监督线程，不杀 daemon；
+  - `agent_service::AgentService::start`/`AgentListener` 接受 `tcp:host:port` 形式；`daemon/fork.rs`
+    的 `relay_agent` 经 supervisor 的 `agent` 命令转发（supervisor 掌握当前子进程的真实端口）；
+  - `serve --multi` 每 VM 的 `ingress`/`agent` 端点在 Windows 用 loopback TCP（配置校验在 Windows
+    拒绝 `unix:` 目标），`EHYP_MULTI_BASE` 可覆盖 multi 基础目录，默认平台临时目录。
+- **Windows `serve --fork` / `serve --multi`**：HTTP 控制面（`/healthz`、`/api/state`、
+  `POST /api/command`）经 `ForkBackend` 转发到隔离的子进程；`serve --fork` 的 `restart` 为热重启；
+  `serve --multi` 支持 `launch/list/state/restart/stop`（按 `vm_id`）。
+- **q35 + OVMF EFI-stub 真实 Linux 启动**：`scripts/mk-esp.py` 新增 `--add 8.3NAME=PATH` 把文件写入
+  ESP 根目录；Windows smoke 从 GHCR 取 `rootfs-alpine-minimal-vmlinuz`（真实 PE/EFI-stub 内核）+ busybox
+  基础 initrd，做成 `esp-efi.img`，OVMF UEFI Shell 的 `startup.nsh` 运行
+  `fs0:\VMLINUZ.EFI initrd=\INITRD.GZ console=ttyS0`；guest 打印 `EHYP_SMOKE_OK` 即通过。本地 qemu+OVMF
+  先行验证同路径（Alpine 6.18 内核启动到 userspace）。
+- **实测证据**：`whpx-boot` run `51458775852`（commit `d828427`，`whpx-boot` 17/17 步全过）：
+  - `WHPX SUPERVISE HOT RESTART PASS: tick 4 -> 6, no cold-boot marker`（`restart` 回复
+    `{"ok":true,"action":"restart","hot":true}`，重启后子进程 tick 延续且无 `EHYP_HOT_OK`）；
+  - `WHPX q35/OVMF UEFI PASS`；`WHPX q35/OVMF EFI-STUB LINUX PASS: Alpine kernel booted via OVMF,
+    guest printed EHYP_SMOKE_OK`；
+  - `WHPX SERVE --FORK PASS: HTTP control plane + isolated child + hot restart (tick 4 -> 5)`；
+    `WHPX SERVE --MULTI PASS: launch vm1 (isolated child) + virtio-net/slirp + state/list/stop`
+    （`multi state` 为 `running`，`multi stop` 返回 stopped）；
+  - base/SMP/virtio-blk/virtio-net/不支持配置拒绝（13 条）同样通过。
+  `ci` run `51458775810` success；`kvm-boot` 全绿；本地
+  `cargo test --workspace --locked --all-targets`（17+18+411+11+34+14 全通过）、
+  `cargo build --release -p easy-hypervisor-cli` 0 warning、Windows target check 0 error 0 warning。
 - 平台明确不支持（在 Windows 上报平台原因而非静默消失）：io_uring blk worker（退回同步 virtio-blk）、
   vhost-user、9p/fs in-process、TAP、TPM swtpm、memfd/hugetlbfs、seccomp/Landlock、unix-socket
   IPC/supervisor/agent ingress。`net_forward`/`slirp`/`virtio-net`/`virtio-blk`/`nvme`/`vsock(TCP)`/
