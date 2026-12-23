@@ -3054,8 +3054,11 @@ impl Vcpu for WhpxVcpu {
                         // AccessType: 0=read, 1=write, 2=execute.
                         let is_write = access_type == 1 || matches!(dec.kind, MmioKind::Write { .. });
                         // WHP does not fill VpContext.InstructionLength for MemoryAccess exits; use
-                        // the length computed by our decoder.
-                        self.pending_rip = Some(self.exit_ctx.VpContext.Rip + dec.len as u64);
+                        // the length computed by our decoder. REP MOVS advances RIP only when RCX
+                        // reaches zero (prepare_movs / apply_pending), so leave it alone here.
+                        if !matches!(dec.kind, MmioKind::Movs { .. }) {
+                            self.pending_rip = Some(self.exit_ctx.VpContext.Rip + dec.len as u64);
+                        }
                         match dec.kind {
                             MmioKind::Read { reg, size } => {
                                 self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 0, zx: size == 4 || size == 8 };
@@ -3296,7 +3299,9 @@ impl WhpxVcpu {
         let Some(dec) = self.decode_mmio_access(ctx) else {
             return Ok(None);
         };
-        self.pending_rip = Some(self.exit_ctx.VpContext.Rip + dec.len as u64);
+        if !matches!(dec.kind, MmioKind::Movs { .. }) {
+            self.pending_rip = Some(self.exit_ctx.VpContext.Rip + dec.len as u64);
+        }
         let addr = ctx.Gpa;
         match dec.kind {
             MmioKind::Read { reg, size } => {
