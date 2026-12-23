@@ -250,6 +250,10 @@ jobs:
               # Kill the first process (the snapshot must be self-contained on disk).
               if (-not $p1.HasExited) { try { $p1.Kill() } catch {} }
               Start-Sleep -Milliseconds 300
+              # Drop the first process's serial log: it may have received one more tick before the
+              # kill, and the waiter below would otherwise see that stale EHYP_TICK as the restored
+              # guest's output (the new process recreates serial.log when it starts).
+              Remove-Item -Force -ErrorAction SilentlyContinue "$wd\serial.log"
               # Start a NEW process restoring from the snapshot; it must resume the TICK loop past
               # the pre-snapshot counter WITHOUT re-printing EHYP_SNAP_OK (a cold boot would).
               $env:EHYP_CRASH_LOG = "$wd\crash2.txt"
