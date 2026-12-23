@@ -362,6 +362,9 @@ jobs:
           # a stall can be diagnosed from the runner log (the runner's OVMF has no serial console).
           $env:EHYP_DUMP_VA = "0xebb4320"
           $env:EHYP_DUMP_LEN = "0x100"
+          # The live RIP 0xebb4348 is unmapped under the sampled CR3; also dump the same address
+          # as a physical address in case paging is off / identity mapped at that moment.
+          $env:EHYP_DUMP_PA = "0xebb4320"
           $env:EHYP_DUMP_CR3 = "0xf401000"
           $env:EHYP_RIP_REGS = "1"
           # The guest writes fs0:\EHYP_OK.TXT from startup.nsh; the overlay is the disk the guest
