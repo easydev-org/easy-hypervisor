@@ -74,10 +74,11 @@ fn ring_enabled() -> bool {
     crate::envcfg::flag("EHYP_WHPX_RING")
 }
 
+static EXIT_RING: std::sync::Mutex<Option<std::collections::VecDeque<String>>> =
+    std::sync::Mutex::new(None);
+
 fn ring_record(desc: String) {
-    use std::sync::Mutex;
-    static RING: Mutex<Option<std::collections::VecDeque<String>>> = Mutex::new(None);
-    if let Ok(mut g) = RING.lock() {
+    if let Ok(mut g) = EXIT_RING.lock() {
         let q = g.get_or_insert_with(|| std::collections::VecDeque::with_capacity(64));
         if q.len() >= 64 {
             q.pop_front();
@@ -88,9 +89,7 @@ fn ring_record(desc: String) {
 
 /// Dump the exit ring (called from the CLI crash handler / on demand).
 pub fn dump_exit_ring() -> Vec<String> {
-    use std::sync::Mutex;
-    static RING: Mutex<Option<std::collections::VecDeque<String>>> = Mutex::new(None);
-    if let Ok(g) = RING.lock() {
+    if let Ok(g) = EXIT_RING.lock() {
         if let Some(q) = g.as_ref() {
             return q.iter().cloned().collect();
         }
