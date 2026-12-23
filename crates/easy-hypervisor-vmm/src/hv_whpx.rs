@@ -1970,8 +1970,14 @@ impl VcpuState for WhpxVcpu {
         vals[2] = g(0xd0); // ApicLdr
         vals[3] = g(0xe0); // ApicDfr
         vals[4] = g(0xf0); // ApicSpurious
-        // Pending-interrupt state (ISR/TMR/IRR) and in-flight registers (ESR/ICR) are left zero:
-        // restoring live bits faults WinHvPlatform inside WHvSetVirtualProcessorState.
+        for i in 0..8 {
+            vals[5 + i] = g(0x100 + i * 0x10);  // ApicIsr
+            vals[13 + i] = g(0x180 + i * 0x10); // ApicTmr
+            vals[21 + i] = g(0x200 + i * 0x10); // ApicIrr
+        }
+        vals[29] = g(0x280); // ApicEsr
+        vals[30] = g(0x310); // ApicIcrHigh
+        vals[31] = g(0x300); // ApicIcrLow
         vals[32] = g(0x320); // ApicLvtTimer
         vals[33] = g(0x330); // ApicLvtThermal
         vals[34] = g(0x340); // ApicLvtPerfmon
@@ -1979,10 +1985,11 @@ impl VcpuState for WhpxVcpu {
         vals[36] = g(0x360); // ApicLvtLint1
         vals[37] = g(0x370); // ApicLvtError
         vals[38] = g(0x2f0); // ApicLvtCmci
+        vals[39] = g(0x280); // ApicErrorStatus (same APIC offset as ESR read; see get_lapic)
         vals[40] = g(0x380); // ApicInitialCount
+        vals[41] = g(0x390); // ApicCounterValue
         vals[42] = g(0x3e0); // ApicDivideConfiguration
-        // Read-only / runtime fields stay zero: ErrorStatus (39), CounterValue (41),
-        // RemoteRead (43).
+        vals[43] = g(0x2c0); // ApicRemoteRead
         let mut buf = AlignedBuf::new(4096, 4096);
         let out: &mut [u8] = buf.as_mut_slice();
         for (i, v) in vals.iter().enumerate() {
