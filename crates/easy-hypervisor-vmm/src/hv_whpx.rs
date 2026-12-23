@@ -3461,10 +3461,13 @@ impl WhpxVcpu {
                         Ok(Some(Exit::Io(IoAccess::MmioWrite { addr, data: &self.io_buf[..n] })))
                     }
                     None => {
-                        self.mmio_buf.clear();
-                        self.mmio_buf.resize(n, 0);
+                        // The device read must land in `io_buf`: apply_pending stores io_buf at
+                        // ES:RDI (and commit_read copies into io_buf on the owned path).
+                        for b in &mut self.io_buf[..n] {
+                            *b = 0;
+                        }
                         self.last_exit_is_io_read = true;
-                        Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
+                        Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.io_buf[..n] })))
                     }
                 }
             }
