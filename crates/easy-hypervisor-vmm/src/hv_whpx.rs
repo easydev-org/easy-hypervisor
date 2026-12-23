@@ -834,6 +834,14 @@ fn get_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME
 }
 
 fn set_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME], vals: &[WHV_REGISTER_VALUE]) -> Result<(), HvError> {
+    if trace_enabled() {
+        tracing::info!(
+            vp,
+            count = names.len(),
+            names = ?names.iter().map(|n| format!("{:#x}", n)).collect::<Vec<_>>(),
+            "WHPX set_regs"
+        );
+    }
     let hr = unsafe {
         WHvSetVirtualProcessorRegisters(part, vp, names.as_ptr(), names.len() as u32, vals.as_ptr())
     };
@@ -841,11 +849,17 @@ fn set_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME
 }
 
 fn get_reg64(part: WHV_PARTITION_HANDLE, vp: u32, name: WHV_REGISTER_NAME) -> Result<u64, HvError> {
+    if trace_enabled() {
+        tracing::info!(vp, name = format!("{:#x}", name), "WHPX get_reg");
+    }
     let v = get_regs_impl(part, vp, &[name])?;
     Ok(unsafe { v[0].Reg64 })
 }
 
 fn set_reg64(part: WHV_PARTITION_HANDLE, vp: u32, name: WHV_REGISTER_NAME, val: u64) -> Result<(), HvError> {
+    if trace_enabled() {
+        tracing::info!(vp, name = format!("{:#x}", name), val = format!("{:#x}", val), "WHPX set_reg");
+    }
     let mut v = WHV_REGISTER_VALUE::default();
     v.Reg64 = val;
     set_regs_impl(part, vp, &[name], &[v])
