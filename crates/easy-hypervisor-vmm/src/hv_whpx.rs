@@ -442,8 +442,12 @@ impl WhpxVm {
         // CPU model and our MSR model, never the host's raw feature set).
         let mut prop = WHV_PARTITION_PROPERTY::default();
         prop.ExtendedVmExits = WHV_EXTENDED_VM_EXITS::default();
-        // X64CpuidExit bit0, X64MsrExit bit1 (x86 layout).
-        prop.ExtendedVmExits.AsUINT64 = 0b11;
+        // X64CpuidExit bit0, X64MsrExit bit1, HypercallExit bit5 (see WHV_EXTENDED_VM_EXITS).
+        // Hypercall exits are needed because advertising KVM's paravirt leaf makes Linux's
+        // ptp_kvm issue KVM_HC_CLOCK_PAIRING via vmcall; without the exit a vmcall is #UD in the
+        // guest and kvm_arch_ptp_init() dies with a missing-opcode panic. We answer every
+        // hypercall with -KVM_ENOSYS so the kernel treats KVM paravirt as unavailable.
+        prop.ExtendedVmExits.AsUINT64 = 0b10_0011;
         ok(
             "ExtendedVmExits",
             unsafe {
@@ -2049,6 +2053,25 @@ impl Vcpu for WhpxVcpu {
                     self.handle_msr(&ctx)?;
                     continue;
                 }
+                WHvRunVpExitReasonHypercall => {
+                    // WHP delivers VMCALL here. We implement no KVM hypercalls (kvm-clock is done
+                    // through MSRs), so return -KVM_ENOSYS (1000) in RAX after advancing RIP.
+                    let mut names = [
+                        WHvX64RegisterRip,
+                        WHvX64RegisterRax,
+                        WHvX64RegisterRbx,
+                        WHvX64RegisterRcx,
+                        WHvX64RegisterRdx,
+                        WHvX64RegisterRsi,
+                        WHvX64RegisterRdi,
+                        WHvX64RegisterR8,
+                    ];
+                    let mut vals = [WHV_REGISTER_VALUE::default(); 8];
+                    vals[0].Reg64 = self.exit_ctx.VpContext.Rip + self.instr_len() as u64;
+                    vals[1].Reg64 = (-1000i64) as u64; // -KVM_ENOSYS
+                    set_regs_impl(self.partition, self.vp_index, &mut names, &mut vals)?;
+                    continue;
+                }
                 WHvRunVpExitReasonX64ApicEoi => {
                     // In userspace-IOAPIC mode the EOI exits tell us a level vector was
                     // acknowledged; the userspace IOAPIC models track their own lines, so this is
@@ -2142,6 +2165,14 @@ impl Vcpu for WhpxVcpu {
                 WHvRunVpExitReasonX64MsrAccess => {
                     let ctx = unsafe { self.exit_ctx.Anonymous.MsrAccess };
                     self.handle_msr(&ctx)?;
+                    continue;
+                }
+                WHvRunVpExitReasonHypercall => {
+                    let mut names = [WHvX64RegisterRip, WHvX64RegisterRax];
+                    let mut vals = [WHV_REGISTER_VALUE::default(); 2];
+                    vals[0].Reg64 = self.exit_ctx.VpContext.Rip + self.instr_len() as u64;
+                    vals[1].Reg64 = (-1000i64) as u64; // -KVM_ENOSYS
+                    set_regs_impl(self.partition, self.vp_index, &mut names, &mut vals)?;
                     continue;
                 }
                 WHvRunVpExitReasonX64ApicEoi => continue,
