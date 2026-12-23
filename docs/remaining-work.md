@@ -93,7 +93,9 @@
 >   `bf5123b`（含 raw-deflate）从干净镜像启动到 Android 桌面。复测中还确认两个 os-compat runner 侧问题
 >   （非 ehyp）：pod 的 python 缺 `PIL/numpy` 导致 `mode="screen"` 永远 decode error；缓存镜像被
 >   `overlay = false` 的 guest 写入就地改写而第二次启动失败。已回复 os-compat issue #1。
->   `ci` 51240050684 / `kvm-boot` 51240050699 在 `bf5123b` 上 success。
+>   `ci` 51240050684 / `kvm-boot` 51240050699 在 `bf5123b` 上 success；`ci` 51244503734 在 `543ae5e` 上
+>   success。全量 smoke run `51244920714` 在 `543ae5e` 上 **23/23 PASS**（Bliss 153s、Hurd 168s、
+>   ReactOS 79s；artifact 17626850109 等）；os-compat runner 修复见 PR #2。
 
 > **最新基线（2026-12-21）**：全量 smoke `50843992221` **23/23 成功**（artifact `17453858226` 来自 `8e479a3`；
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
