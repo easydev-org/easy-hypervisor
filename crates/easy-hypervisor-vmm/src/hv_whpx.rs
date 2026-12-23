@@ -1065,6 +1065,16 @@ impl WhpxVcpu {
         }
     }
 
+    /// Publish the software IA32_APIC_BASE to WHP's LAPIC (writes work; only reads of
+    /// WHvX64RegisterApicBase crash WinHvPlatform). The guest uses this to switch the LAPIC
+    /// between xAPIC (bit 10 clear) and x2APIC (bit 10 set); the saved LAPIC state is only
+    /// valid in the mode it was captured in, so snapshot restore must switch the mode first.
+    fn publish_apic_base(&mut self) {
+        if let Err(e) = set_reg64(self.partition, self.vp_index, WHvX64RegisterApicBase, self.apic_base) {
+            tracing::debug!(err = %e, "whpx: APICBASE write failed");
+        }
+    }
+
     /// Suspend the vCPU in HLT (WHP `HaltSuspend`): WHvRunVirtualProcessor then blocks until a
     /// WHvRequestInterrupt (LAPIC interrupt from a device/timer) wakes it or a cancellation
     /// (`kick_cb`, returning WHvRunVpExitReasonCanceled) interrupts it. Returns true when the
@@ -1345,6 +1355,7 @@ impl WhpxVcpu {
             // see the apic_base field comment). Keep the BSP bit fixed and update the rest.
             if is_write {
                 self.apic_base = (val & !(1 << 8)) | (self.apic_base & (1 << 8));
+                self.publish_apic_base();
             } else {
                 out_val = self.apic_base;
             }
@@ -1632,6 +1643,7 @@ impl WhpxVcpu {
         s.gdt.limit = 0;
         s.idt.base = 0;
         s.idt.limit = 0xFFFF;
+        s.apic_base = 0x0000_0900 | (self.apic_base & (1 << 8));
         self.set_sregs(&s)?;
         let mut r = self.get_regs().unwrap_or_default();
         r.rip = 0xFFF0;
@@ -1767,6 +1779,7 @@ impl VcpuState for WhpxVcpu {
             vals.push(v);
         }
         self.apic_base = (s.apic_base & !(1 << 8)) | (self.apic_base & (1 << 8));
+        self.publish_apic_base();
         set_regs_impl(self.partition, self.vp_index, &names, &vals)
     }
 
@@ -1851,13 +1864,10 @@ impl VcpuState for WhpxVcpu {
     }
 
     fn get_lapic(&mut self) -> Result<LapicState, HvError> {
-        // WHP LAPIC state: 256 x { u32 data; u32 padding[3] } = 4096 bytes, APIC register
-        // `offset>>4` at byte offset `offset` (e.g. LVT0 0x350 at byte 0x350). KVM's
-        // kvm_lapic_state.regs is the same 32-bit value at the same byte offset, truncated to the
-        // first 0x400 bytes, so copy that prefix.
-        // WHP's state APIs read the buffer with wide/vector loads; an unaligned stack array
-        // crashes WinHvPlatform (see the known WHV_REGISTER_VALUE alignment issue on Windows).
-        // Use a page-aligned buffer like qemu's qemu_memalign for the XSAVE/XCR state.
+        // WHP LAPIC state: 256 x { u32 data; u32 padding[3] } = 4096 bytes, i.e. APIC register
+        // `offset>>4` lives at byte offset `offset` (16-byte stride). The neutral LapicState (KVM
+        // layout) is the packed APIC register file: register `offset>>4` at byte offset
+        // `offset>>4 * 4` (1024 bytes, 4-byte stride). Convert index by index.
         let mut buf = AlignedBuf::new(4096, 4096);
         let mut written = 0u32;
         note_call("WHvGetVirtualProcessorInterruptControllerState2", || format!("vp={}", self.vp_index));
@@ -1871,33 +1881,42 @@ impl VcpuState for WhpxVcpu {
             )
         };
         ok("WHvGetVirtualProcessorInterruptControllerState2", hr)?;
-        let full: &mut [u8] = buf.as_mut_slice();
+        let full: &[u8] = buf.as_slice();
+        let mut regs = [0u8; 1024];
+        for i in 0..256 {
+            regs[i * 4..i * 4 + 4].copy_from_slice(&full[i * 16..i * 16 + 4]);
+        }
         // x2APIC mode stores the flat 32-bit APIC id in register 0x2 (initial APIC id) / 0x20
         // (id); the machine's LapicState uses xAPIC convention (id << 24), so move it into the
         // high byte it expects.
-        let apicbase = self.apic_base;
-        if apicbase & (1 << 10) != 0 {
-            let id = u32::from_le_bytes([full[0x20], full[0x21], full[0x22], full[0x23]]);
-            full[0x20..0x24].copy_from_slice(&(id << 24).to_le_bytes());
+        if self.apic_base & (1 << 10) != 0 {
+            let id = u32::from_le_bytes([regs[0x20 * 4], regs[0x20 * 4 + 1], regs[0x20 * 4 + 2], regs[0x20 * 4 + 3]]);
+            regs[0x20 * 4..0x20 * 4 + 4].copy_from_slice(&(id << 24).to_le_bytes());
         }
-        let mut regs = [0u8; 1024];
-        regs.copy_from_slice(&full[..1024]);
         Ok(LapicState { regs })
     }
 
     fn set_lapic(&mut self, lapic: &LapicState) -> Result<(), HvError> {
+        // The LAPIC state layout depends on the emulation mode: make sure WHP's LAPIC is in the
+        // same xAPIC/x2APIC mode the state was captured in before restoring (writing a state
+        // captured in x2APIC mode into an xAPIC LAPIC crashes WinHvPlatform, and vice versa).
+        self.publish_apic_base();
+        // Repack the 4-byte-stride neutral register file into WHP's 16-byte-stride form.
         let mut buf = AlignedBuf::new(4096, 4096);
         let full: &mut [u8] = buf.as_mut_slice();
-        full[..1024].copy_from_slice(&lapic.regs);
-        // Inverse of get_lapic: x2APIC's 0x2/0x20 hold the flat APIC id (vp index) and 0x80 holds
-        // the x2APIC id; translate the xAPIC-shifted id the machine wrote into the flat form.
-        let apicbase = self.apic_base;
-        if apicbase & (1 << 10) != 0 {
-            let shifted = u32::from_le_bytes([full[0x20], full[0x21], full[0x22], full[0x23]]);
+        for i in 0..256 {
+            full[i * 16..i * 16 + 4].copy_from_slice(&lapic.regs[i * 4..i * 4 + 4]);
+        }
+        // Inverse of get_lapic: x2APIC's 0x2/0x20 hold the flat APIC id; translate the
+        // xAPIC-shifted id the machine wrote into the flat form.
+        if self.apic_base & (1 << 10) != 0 {
+            let o = 0x20 * 16;
+            let shifted = u32::from_le_bytes([full[o], full[o + 1], full[o + 2], full[o + 3]]);
             let flat = (shifted >> 24) as u32;
             let id = if shifted == 0 { self.vp_index } else { flat };
-            full[0x20..0x24].copy_from_slice(&id.to_le_bytes());
-            full[0x80..0x84].copy_from_slice(&id.to_le_bytes());
+            full[o..o + 4].copy_from_slice(&id.to_le_bytes());
+            let oi = 0x2 * 16;
+            full[oi..oi + 4].copy_from_slice(&id.to_le_bytes());
         }
         note_call("WHvSetVirtualProcessorInterruptControllerState2", || format!("vp={}", self.vp_index));
         let hr = unsafe {
@@ -1956,6 +1975,7 @@ impl VcpuState for WhpxVcpu {
         for e in msrs.as_slice() {
             if e.index == 0x001B {
                 self.apic_base = (e.data & !(1 << 8)) | (self.apic_base & (1 << 8));
+                self.publish_apic_base();
                 continue;
             }
             if matches!(e.index, 0x02FF | 0x00FE | 0x0010 | 0x06E0) {
