@@ -1702,6 +1702,42 @@ PIC/IOAPIC/PIT（与 KVM split-irqchip 同一条路径），WHP LAPIC 用 x2APIC
   no cold-boot marker`，无 `EHYP_SNAP_OK` 重现）。`ci` run `51368293429` success；`kvm-boot` 含
   hot restart step success。`cargo build --release -p easy-hypervisor-cli` 0 warning；
   `cargo check --workspace --target x86_64-pc-windows-gnu` 0 error 0 warning。
+**P1：Windows q35 + OVMF、virtio-net/slirp、显式平台报错（2026-12-23）**
+
+- **Windows 平台能力校验**（`easy-hypervisor-config`）：新增 `MachineConfig::validate_platform()`
+  （`validate()` 末尾调用）与可单测的 `validate_platform_for(windows)`。Windows 上显式拒绝并说明
+  原因与替代方案的配置：`[memory] backend = memfd/hugetlbfs`、`sandbox.strict`、`machine.tpm`、
+  `[network] tap/up`（Linux TAP）、network/storage/display/scsi/vsock/fs 的 `vhost-user` 与通用
+  `[virtio.vhost-user]`、`[virtio.9p]`、in-process `[virtio.fs]`、`[virtio.pmem]`、`[virtio.mem]`、
+  `unix:` 的 serial/vsock listen/agent forward。Linux 侧单测覆盖 15 条拒绝 + 跨平台接受用例。
+- **WHPX 模拟器补全（q35/OVMF 实测逐项发现）**：
+  - `REP INS/OUTS` 字符串端口 I/O（OVMF 用 `REP OUTS` 写 fw_cfg 0x511），按元素逐次退出模拟；
+  - MMIO ALU 指令族（`0x00..0x3D`、`0x80/81/83`、`0x84/85`、`0xF6/F7`、`0xFE/FF`）：读改写并回写，
+    并计算 CF/PF/ZF/SF/OF（OVMF 用 `CMP byte [pflash], imm8`、`ADD r16,[mem]` 探测 flash）；
+  - `REP MOVS`（`F3 A4/A5`）：源在 MMIO 时读后写 ES:RDI，目的在 MMIO 时读 DS:RSI 后发 MMIO 写；
+    仅在 RCX 归零时推进 RIP（OVMF 用 `REP MOVSQ` 把 pflash VARS 拷到 RAM）；
+  - MOVZX/MOVSX/32 位写清零高 32 位（`merge_partial(..., zx)`）：OVMF 的 `movzwl 0x30(%rdi),%eax`
+    读取 FV 头校验和长度，保留旧 RAX 高位会让校验和循环跑约 6600 万次、UEFI Shell 卡死；
+  - `debug_snapshot` 读取实时 RIP/RFLAGS（而非上次退出时的缓存值）。
+- **UEFI 启动路径修复**：`machine_pc` 的 UEFI 分支不再向 0xE0000 写绝对指针 RSDP，也不再在低内存
+  （`mem_size/2`，256 MiB 时为 0x08000000，落在 OVMF DXE 分配区）写 escort ACPI blob；OVMF 只通过
+  `etc/acpi/tables` + `etc/table-loader` 安装表。此前 OVMF 扫到 0xE0000 的 RSDP 后在表区触发 `#UD`。
+- **新增脚本**：`scripts/mk-esp.py`（纯 stdlib FAT16 ESP 镜像生成/读取：`--boot`/`--startup`/
+  `--read`/`--list`；runner 的 Windows 没有 mkfs.vfat）、`scripts/echo-server.py`（slirp 转发验证用的
+  主机 TCP 回显）、`scripts/mk-busybox-initrd.py` 新增 `net` 模式（eth0 10.0.2.15 → 10.0.2.2:8080，
+  校验回显 `EHYP_NET_OK`）。
+- **实测证据**：`whpx-boot` run `51450752913`（commit `29e700b`）**全部步骤通过**：
+  - base / SMP / virtio-blk / snapshot+restore（同 P0）；
+  - **virtio-net + 进程内 slirp TCP 转发**：guest `nc 10.0.2.2:8080` → 主机 echo server 回
+    `EHYP_NET_OK`；
+  - **q35 + OVMF UEFI Shell**（rust-osdev ovmf-prebuilt edk2-stable202611 x64 code.fd/vars.fd，
+    `virtio-blk-legacy` ESP 盘，`startup.nsh` 写 `fs0:\EHYP_OK.TXT`，宿主用 `mk-esp.py --read`
+    从 overlay 读回）：`WHPX q35/OVMF UEFI PASS: guest wrote EHYP_OK.TXT = EHYP_UEFI_OK`；
+  - **Windows 不支持配置拒绝**：13 条用例全部以非 0 退出并输出平台原因（TAP、vhost-user、memfd、
+    hugetlbfs、sandbox、tpm、9p、fs、pmem、mem、vsock unix、serial unix、agent unix）。
+  `ci` run `51450752980` success；`kvm-boot` 含 hot-restart/soak 全绿；本地
+  `cargo test --workspace --locked --all-targets` 全通过（411+34+18+16+14+11），
+  `cargo check --workspace --target x86_64-pc-windows-gnu` 0 error 0 warning。
 - 平台明确不支持（在 Windows 上报平台原因而非静默消失）：io_uring blk worker（退回同步 virtio-blk）、
   vhost-user、9p/fs in-process、TAP、TPM swtpm、memfd/hugetlbfs、seccomp/Landlock、unix-socket
   IPC/supervisor/agent ingress。`net_forward`/`slirp`/`virtio-net`/`virtio-blk`/`nvme`/`vsock(TCP)`/
