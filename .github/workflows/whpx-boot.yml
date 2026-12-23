@@ -92,6 +92,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-disk.cpio.gz disk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-snap.cpio.gz snap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/mk-virtio-blk-disk.py C:\ehyp-guest\disk.img 16
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem C:\ehyp-guest | Format-List Name,Length
@@ -166,6 +168,107 @@ jobs:
           pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_BLK_OK WHPX_VIRTIO_BLK_OK" -BadMarker "EHYP_BLK_FAIL"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: WHPX snapshot + cross-process restore (control socket over tcp)
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-snap"
+          $snap = "$wd\snap.bin"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          $toml = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd-snap.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+
+          # Pick a free loopback port for the EHYP-IPC/1 control socket.
+          $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
+          $ep = "tcp:127.0.0.1:$port"
+          Write-Host "control endpoint: $ep"
+
+          function Wait-Serial([scriptblock]$ok, [int]$secs = 120) {
+            $deadline = (Get-Date).AddSeconds($secs)
+            while ((Get-Date) -lt $deadline) {
+              if (Test-Path "$wd\serial.log") {
+                $t = (Get-Content -Raw -ErrorAction SilentlyContinue "$wd\serial.log") -replace "`0",""
+                if ($t -and (& $ok $t)) { return $true }
+              }
+              Start-Sleep -Milliseconds 300
+            }
+            return $false
+          }
+          function Get-LastTick {
+            if (Test-Path "$wd\serial.log") {
+              $t = (Get-Content -Raw -ErrorAction SilentlyContinue "$wd\serial.log") -replace "`0",""
+              $m = [regex]::Matches($t, "EHYP_TICK (\d+)")
+              if ($m.Count -gt 0) { return [int]$m[$m.Count-1].Groups[1].Value }
+            }
+            return 0
+          }
+
+          $env:EHYP_CRASH_LOG = "$wd\crash1.txt"
+          $p1 = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run","--config","$wd\m.toml","--ctrl-sock",$ep) `
+                -RedirectStandardOutput "$wd\run1.out" -RedirectStandardError "$wd\run1.err" -PassThru -NoNewWindow
+          $ok1 = Wait-Serial { param($t) $t -match "EHYP_TICK 3" }
+          if (-not $ok1) {
+            Write-Host "SNAP FAIL: guest never reached EHYP_TICK 3"
+          } else {
+            $pre = Get-LastTick
+            Write-Host "guest up, pre-snapshot tick=$pre"
+            python scripts/ehyp-ipc.py $ep "{`"command`":`"snapshot`",`"path`":`"$($snap.Replace('\','/'))`"}" 40
+            $snapRc = $LASTEXITCODE
+            if ($snapRc -ne 0 -or -not (Test-Path $snap)) {
+              Write-Host "SNAP FAIL: snapshot request failed (rc=$snapRc)"
+            } else {
+              Write-Host "snapshot written: $((Get-Item $snap).Length) bytes"
+              # Kill the first process (the snapshot must be self-contained on disk).
+              if (-not $p1.HasExited) { try { $p1.Kill() } catch {} }
+              Start-Sleep -Milliseconds 300
+              # Start a NEW process restoring from the snapshot; it must resume the TICK loop past
+              # the pre-snapshot counter WITHOUT re-printing EHYP_SNAP_OK (a cold boot would).
+              $env:EHYP_CRASH_LOG = "$wd\crash2.txt"
+              $p2 = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run","--config","$wd\m.toml","--restore",$snap) `
+                    -RedirectStandardOutput "$wd\run2.out" -RedirectStandardError "$wd\run2.err" -PassThru -NoNewWindow
+              $ok2 = Wait-Serial { param($t) $t -match "EHYP_TICK " -and ((Get-LastTick) -gt $pre) } 60
+              $post = Get-LastTick
+              if (-not $p2.HasExited) { try { $p2.Kill() } catch {} }
+              $txt2 = if (Test-Path "$wd\serial.log") { (Get-Content -Raw "$wd\serial.log") -replace "`0","" } else { "" }
+              if (-not $ok2) {
+                Write-Host "SNAP FAIL: restored guest did not continue ticking (pre=$pre post=$post)"
+              } elseif ($txt2 -match "EHYP_SNAP_OK") {
+                Write-Host "SNAP FAIL: EHYP_SNAP_OK re-appeared after restore (cold boot, not restored)"
+              } else {
+                Write-Host "WHPX SNAPSHOT RESTORE PASS: tick $pre -> $post, no cold-boot marker"
+              }
+            }
+          }
+          if (-not $p1.HasExited) { try { $p1.Kill() } catch {} }
+          Write-Host "--- run1.out (tail) ---"
+          if (Test-Path "$wd\run1.out") { Get-Content "$wd\run1.out" -Tail 25 }
+          Write-Host "--- run2.out (tail) ---"
+          if (Test-Path "$wd\run2.out") { Get-Content "$wd\run2.out" -Tail 25 }
+          Write-Host "--- crash logs ---"
+          foreach ($c in @("$wd\crash1.txt", "$wd\crash2.txt")) { if (Test-Path $c) { Get-Content $c } }
+          Write-Host "--- serial (filtered) ---"
+          if (Test-Path "$wd\serial.log") {
+            $t = (Get-Content -Raw "$wd\serial.log") -replace "`0",""
+            $t = $t -replace "`e\[[0-9;?=]*[A-Za-z]",""
+            Write-Host ($t -split "`n" | Select-Object -Last 30 | Out-String)
+          }
+          $pass = $ok1 -and $snapRc -eq 0 -and $ok2 -and -not ($txt2 -match "EHYP_SNAP_OK")
+          if (-not $pass) { Write-Error "WHPX snapshot/restore smoke failed"; exit 1 }
+          Write-Host "WHPX SNAP RESTORE PASS"
+
       - name: upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -187,4 +290,12 @@ jobs:
             C:\ehyp-run-disk\serial.log
             C:\ehyp-run-disk\m.toml
             C:\ehyp-run-disk\crash.txt
+            C:\ehyp-run-snap\run1.out
+            C:\ehyp-run-snap\run1.err
+            C:\ehyp-run-snap\run2.out
+            C:\ehyp-run-snap\run2.err
+            C:\ehyp-run-snap\serial.log
+            C:\ehyp-run-snap\m.toml
+            C:\ehyp-run-snap\crash1.txt
+            C:\ehyp-run-snap\crash2.txt
           if-no-files-found: warn

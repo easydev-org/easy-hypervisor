@@ -101,7 +101,21 @@ fi
 /bin/busybox poweroff -f
 """
 
-INITS = {"base": _base, "smp": _smp, "disk": _disk}
+_snap = b"""#!/bin/sh
+/bin/busybox mount -t proc none /proc 2>/dev/null || true
+/bin/busybox mount -t sysfs none /sys 2>/dev/null || true
+# Boot marker first; after a snapshot restore the loop below resumes from mid-state, so this
+# marker must NOT appear again (the test asserts exactly that).
+echo "EHYP_SNAP_OK" > /dev/console
+n=0
+while true; do
+  n=$((n + 1))
+  echo "EHYP_TICK $n" > /dev/console
+  /bin/busybox sleep 1
+done
+"""
+
+INITS = {"base": _base, "smp": _smp, "disk": _disk, "snap": _snap}
 
 
 def main():

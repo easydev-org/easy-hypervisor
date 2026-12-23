@@ -706,7 +706,32 @@ impl Vm for WhpxVm {
                     std::mem::size_of::<WHV_INTERRUPT_CONTROL>() as u32,
                 )
             },
-        )
+        )?;
+        // A vCPU parked in HLT (HaltSuspend) is not necessarily woken by WHvRequestInterrupt
+        // alone (qemu's WHPX backend clears HaltSuspend manually for the same reason). Clear the
+        // HaltSuspend bit on the destination VP (or every VP for a broadcast) so the interrupt is
+        // delivered.
+        let targets: Vec<u32> = {
+            let vps = self.vps.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if dest == 0xff || dest == 0xffff_ffff {
+                vps
+            } else {
+                vps.into_iter().filter(|vp| *vp == dest).collect()
+            }
+        };
+        for vp in targets {
+            if let Ok(cur) = get_reg64(self.partition, vp, WHvRegisterInternalActivityState) {
+                if cur & 2 != 0 {
+                    let _ = set_reg64(
+                        self.partition,
+                        vp,
+                        WHvRegisterInternalActivityState,
+                        cur & !2,
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn set_msi_route(&self, gsi: u32, addr: u64, data: u32) -> Result<(), HvError> {
@@ -751,6 +776,14 @@ impl Vm for WhpxVm {
             return Err(HvError::Backend("whpx: bad clock state length".into()));
         }
         let tsc = u64::from_le_bytes(state.try_into().unwrap_or([0; 8]));
+        // Setting WHvX64RegisterTsc requires the partition clock to be suspended first (qemu's
+        // whpx_set_tsc does exactly this): without WHvSuspendPartitionTime the write crashes
+        // WinHvPlatform on Windows Server 2025. The partition resumes automatically when the
+        // first vCPU runs after the restore.
+        let hr = unsafe { WHvSuspendPartitionTime(self.partition) };
+        if hr < 0 {
+            tracing::warn!(hr = format!("{:#x}", hr as u32), "WHvSuspendPartitionTime failed before TSC restore");
+        }
         let mut reg = WHvX64RegisterTsc;
         let mut val = WHV_REGISTER_VALUE::default();
         val.Reg64 = tsc;
@@ -986,6 +1019,8 @@ pub struct WhpxVcpu {
     last_rflags: u64,
     /// Diagnostic exit trace budget (EHYP_WHPX_TRACE).
     trace_remaining: u32,
+    /// True while the vCPU is parked in WHP HaltSuspend (spin-guard for repeated HLT exits).
+    halt_pending: bool,
 }
 
 unsafe impl Send for WhpxVcpu {}
@@ -1018,7 +1053,23 @@ impl WhpxVcpu {
             last_rip: 0,
             last_rflags: 0,
             trace_remaining: if trace_enabled() { 400 } else { 0 },
+            halt_pending: false,
         }
+    }
+
+    /// Suspend the vCPU in HLT (WHP `HaltSuspend`): WHvRunVirtualProcessor then blocks until a
+    /// WHvRequestInterrupt (LAPIC interrupt from a device/timer) wakes it or a cancellation
+    /// (`kick_cb`, returning WHvRunVpExitReasonCanceled) interrupts it. Returns true when the
+    /// register write succeeded. Returns false if WHP did not accept the write (then the caller
+    /// falls back to briefly parking the thread instead of spinning).
+    fn suspend_in_hlt(&self) -> bool {
+        let Ok(cur) = get_reg64(self.partition, self.vp_index, WHvRegisterInternalActivityState)
+        else {
+            return false;
+        };
+        // WHV_INTERNAL_ACTIVITY_REGISTER: bit0 StartupSuspend, bit1 HaltSuspend, bit2 IdleSuspend.
+        let want = (cur & !0b111) | (1 << 1);
+        set_reg64(self.partition, self.vp_index, WHvRegisterInternalActivityState, want).is_ok()
     }
 
     /// Apply pending RIP update and pending read data to the guest before re-entering.
@@ -2024,6 +2075,7 @@ impl Vcpu for WhpxVcpu {
         self.maybe_warm_reset();
         self.apply_pending()?;
         self.last_exit_is_io_read = false;
+        self.halt_pending = false;
         // Loop over internal exits (CPUID/MSR/APIC EOI) until something the device model or loop
         // needs to see. The borrowed exit references `self.io_buf`/`self.mmio_buf`, so data is
         // copied into those stable buffers before returning.
@@ -2122,13 +2174,25 @@ impl Vcpu for WhpxVcpu {
                     return Err(HvError::Interrupted);
                 }
                 WHvRunVpExitReasonX64Halt => {
-                    // With no in-kernel PIC/IOAPIC, WHP cannot wake a HLT-ed vCPU by itself; it
-                    // returns this exit immediately. Re-entering in a tight loop would burn a core
-                    // until the next timer/interrupt, so park briefly (1 ms) before the loop
-                    // re-enters; the kick callback cancels an active run, and the timer thread
-                    // wakes the vCPU by raising an MSI.
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    return Ok(Exit::Hlt);
+                    // Real HLT suspension: set WHP's HaltSuspend bit and re-enter
+                    // WHvRunVirtualProcessor, which then blocks the vCPU until an interrupt
+                    // (WHvRequestInterrupt from the LAPIC/PIT/RTC/device path) is delivered or
+                    // the kick callback cancels the run (WHvRunVpExitReasonCanceled ->
+                    // HvError::Interrupted). This replaces the old 1 ms sleep-poll, so an idle
+                    // guest consumes no host CPU.
+                    //
+                    // Guard: if WHP returns the HLT exit again immediately (HaltSuspend did not
+                    // take effect, e.g. an interrupt is pending with IF=0, or the write was
+                    // rejected), park the thread for 1 ms before re-entering so we can never
+                    // spin at 100% CPU.
+                    if self.halt_pending {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    self.halt_pending = true;
+                    if !self.suspend_in_hlt() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    continue;
                 }
                 WHvRunVpExitReasonX64IoPortAccess => {
                     let ctx = unsafe { self.exit_ctx.Anonymous.IoPortAccess };
@@ -2173,6 +2237,7 @@ impl Vcpu for WhpxVcpu {
         self.maybe_warm_reset();
         self.apply_pending()?;
         self.last_exit_is_io_read = false;
+        self.halt_pending = false;
         loop {
             note_call("WHvRunVirtualProcessor", || format!("vp={}", self.vp_index));
             let hr = unsafe {
@@ -2215,7 +2280,16 @@ impl Vcpu for WhpxVcpu {
                 WHvRunVpExitReasonX64ApicEoi => continue,
                 WHvRunVpExitReasonX64InterruptWindow => return Ok(OwnedExit::Yield),
                 WHvRunVpExitReasonCanceled => return Err(HvError::Interrupted),
-                WHvRunVpExitReasonX64Halt => return Ok(OwnedExit::Hlt),
+                WHvRunVpExitReasonX64Halt => {
+                    if self.halt_pending {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    self.halt_pending = true;
+                    if !self.suspend_in_hlt() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    continue;
+                }
                 WHvRunVpExitReasonUnrecoverableException
                 | WHvRunVpExitReasonNone
                 | WHvRunVpExitReasonInvalidVpRegisterValue => return Ok(OwnedExit::Shutdown),

@@ -26,13 +26,10 @@
 //! a peer that does not speak `EHYP-IPC/1` is rejected with a protocol error.
 
 use std::io::{self, BufRead};
-#[cfg(unix)]
 use std::io::Write;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-#[cfg(unix)]
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 /// Wire prefix and version. Bumping the version is a breaking change.
 #[allow(dead_code)]
@@ -165,85 +162,86 @@ async fn read_frame_async<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> io::
     Ok(Some(Frame { id, op, payload, ok }))
 }
 
-/// Client side: open `sock`, send one request, read one reply (matching the same id).
-#[cfg(unix)]
-pub(crate) fn call(sock_path: &str, op: &str, payload: Vec<u8>, timeout: Option<Duration>) -> Result<Frame, String> {
-    use std::os::unix::net::UnixStream;
-    let mut s = UnixStream::connect(sock_path).map_err(|e| format!("connect {sock_path}: {e}"))?;
-    if let Some(t) = timeout {
-        let _ = s.set_read_timeout(Some(t));
-        let _ = s.set_write_timeout(Some(t));
-    }
-    let req = Frame::request(1, op, payload);
-    s.write_all(&encode(&req)).map_err(|e| e.to_string())?;
-    s.flush().map_err(|e| e.to_string())?;
-    let mut rd = io::BufReader::new(s);
-    match read_frame(&mut rd).map_err(|e| e.to_string())? {
-        Some(f) => Ok(f),
-        None => Err(format!("{sock_path}: peer closed without a reply")),
-    }
+/// Transport addresses for the local control socket:
+///   * `tcp:HOST:PORT` — a loopback TCP listener (works on every platform, used on Windows where
+///     Unix domain sockets are not the control-plane transport);
+///   * anything else — a Unix domain socket path (Unix only).
+enum Addr {
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
+    Tcp(std::net::SocketAddr),
 }
 
-/// Server side: serve a socket on a current-thread tokio runtime (the same runtime family ehyp
-/// already uses in `vmm::exec` / the reactor). Each connection is a tokio task, so a slow or idle
-/// client never blocks the accept loop — without one OS thread per connection. The handler itself is
-/// synchronous (agent exec / relay may block), so it runs on tokio's blocking pool via
-/// `spawn_blocking`. Every request and reply uses the `EHYP-IPC/1` frame.
-#[cfg(unix)]
-pub(crate) fn serve<F>(sock_path: &str, handler: F) -> io::Result<()>
-where
-    F: FnMut(&Frame) -> (bool, Vec<u8>) + Send + 'static,
-{
-    let _ = std::fs::remove_file(sock_path);
-    if let Some(d) = std::path::Path::new(sock_path).parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    // Bind synchronously so callers (and tests) see the socket before `serve` returns.
-    let std_listener = std::os::unix::net::UnixListener::bind(sock_path)?;
-    std_listener.set_nonblocking(true)?;
-    let handler = std::sync::Arc::new(tokio::sync::Mutex::new(handler));
-    std::thread::Builder::new()
-        .name("ehyp-ipc".into())
-        .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt,
-                Err(e) => {
-                    tracing::warn!(err = %e, "ipc runtime build failed");
-                    return;
-                }
-            };
-            rt.block_on(async move {
-                let listener = match tokio::net::UnixListener::from_std(std_listener) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        tracing::warn!(err = %e, "ipc listener init failed");
-                        return;
-                    }
-                };
-                loop {
-                    let (stream, _) = match listener.accept().await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            tracing::debug!(err = %e, "ipc accept failed");
-                            continue;
-                        }
-                    };
-                    let handler = handler.clone();
-                    tokio::spawn(async move {
-                        serve_conn(stream, handler).await;
-                    });
-                }
-            });
+fn parse_addr(s: &str) -> io::Result<Addr> {
+    if let Some(rest) = s.strip_prefix("tcp:") {
+        let sa: std::net::SocketAddr = rest.parse().map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("bad tcp ipc address {s}: {e}"))
         })?;
-    Ok(())
+        return Ok(Addr::Tcp(sa));
+    }
+    #[cfg(unix)]
+    {
+        Ok(Addr::Unix(std::path::PathBuf::from(s)))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("EHYP-IPC Unix socket {s} is not supported on Windows; use tcp:127.0.0.1:PORT"),
+        ))
+    }
 }
 
-#[cfg(unix)]
-async fn serve_conn(
-    stream: tokio::net::UnixStream,
+/// Client side: open the control endpoint, send one request, read one reply (matching the same id).
+pub(crate) fn call(sock_path: &str, op: &str, payload: Vec<u8>, timeout: Option<Duration>) -> Result<Frame, String> {
+    let addr = parse_addr(sock_path).map_err(|e| e.to_string())?;
+    match addr {
+        Addr::Tcp(sa) => {
+            let mut s = std::net::TcpStream::connect(sa)
+                .map_err(|e| format!("connect {sa}: {e}"))?;
+            if let Some(t) = timeout {
+                let _ = s.set_read_timeout(Some(t));
+                let _ = s.set_write_timeout(Some(t));
+            }
+            let req = Frame::request(1, op, payload);
+            s.write_all(&encode(&req)).map_err(|e| e.to_string())?;
+            s.flush().map_err(|e| e.to_string())?;
+            let mut rd = io::BufReader::new(s);
+            match read_frame(&mut rd).map_err(|e| e.to_string())? {
+                Some(f) => Ok(f),
+                None => Err(format!("{sa}: peer closed without a reply")),
+            }
+        }
+        #[cfg(unix)]
+        Addr::Unix(path) => {
+            use std::os::unix::net::UnixStream;
+            let sock = sock_path;
+            let mut s = UnixStream::connect(&path).map_err(|e| format!("connect {sock}: {e}"))?;
+            if let Some(t) = timeout {
+                let _ = s.set_read_timeout(Some(t));
+                let _ = s.set_write_timeout(Some(t));
+            }
+            let req = Frame::request(1, op, payload);
+            s.write_all(&encode(&req)).map_err(|e| e.to_string())?;
+            s.flush().map_err(|e| e.to_string())?;
+            let mut rd = io::BufReader::new(s);
+            match read_frame(&mut rd).map_err(|e| e.to_string())? {
+                Some(f) => Ok(f),
+                None => Err(format!("{sock}: peer closed without a reply")),
+            }
+        }
+    }
+}
+
+/// Serve one framed connection on a tokio runtime task. Generic over the stream type so the same
+/// EHYP-IPC/1 handler loop serves both Unix sockets and loopback TCP.
+async fn serve_conn<S>(
+    stream: S,
     handler: std::sync::Arc<tokio::sync::Mutex<impl FnMut(&Frame) -> (bool, Vec<u8>) + Send + 'static>>,
-) {
-    let (rd, mut wr) = stream.into_split();
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (rd, mut wr) = tokio::io::split(stream);
     let mut rd = tokio::io::BufReader::new(rd);
     loop {
         let fr = match read_frame_async(&mut rd).await {
@@ -278,20 +276,98 @@ async fn serve_conn(
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn call(sock_path: &str, _op: &str, _payload: Vec<u8>, _timeout: Option<Duration>) -> Result<Frame, String> {
-    Err(format!("EHYP-IPC unix socket {sock_path} is not supported on Windows"))
-}
-
-#[cfg(not(unix))]
-pub(crate) fn serve<F>(sock_path: &str, _handler: F) -> io::Result<()>
+/// Server side: serve the control endpoint on a current-thread tokio runtime. Binds synchronously
+/// so callers (and tests) see the endpoint live when `serve` returns. Every request and reply uses
+/// the EHYP-IPC/1 frame; the handler runs on tokio's blocking pool.
+pub(crate) fn serve<F>(sock_path: &str, handler: F) -> io::Result<()>
 where
     F: FnMut(&Frame) -> (bool, Vec<u8>) + Send + 'static,
 {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!("EHYP-IPC unix socket {sock_path} is not supported on Windows"),
-    ))
+    let addr = parse_addr(sock_path)?;
+    let handler = std::sync::Arc::new(tokio::sync::Mutex::new(handler));
+    match addr {
+        Addr::Tcp(sa) => {
+            let std_listener = std::net::TcpListener::bind(sa)?;
+            std_listener.set_nonblocking(true)?;
+            std::thread::Builder::new()
+                .name("ehyp-ipc".into())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            tracing::warn!(err = %e, "ipc runtime build failed");
+                            return;
+                        }
+                    };
+                    rt.block_on(async move {
+                        let listener = match tokio::net::TcpListener::from_std(std_listener) {
+                            Ok(l) => l,
+                            Err(e) => {
+                                tracing::warn!(err = %e, "ipc listener init failed");
+                                return;
+                            }
+                        };
+                        loop {
+                            let (stream, _) = match listener.accept().await {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    tracing::debug!(err = %e, "ipc accept failed");
+                                    continue;
+                                }
+                            };
+                            let handler = handler.clone();
+                            tokio::spawn(async move {
+                                serve_conn(stream, handler).await;
+                            });
+                        }
+                    });
+                })?;
+            Ok(())
+        }
+        #[cfg(unix)]
+        Addr::Unix(path) => {
+            let _ = std::fs::remove_file(&path);
+            if let Some(d) = path.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let std_listener = std::os::unix::net::UnixListener::bind(&path)?;
+            std_listener.set_nonblocking(true)?;
+            std::thread::Builder::new()
+                .name("ehyp-ipc".into())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            tracing::warn!(err = %e, "ipc runtime build failed");
+                            return;
+                        }
+                    };
+                    rt.block_on(async move {
+                        let listener = match tokio::net::UnixListener::from_std(std_listener) {
+                            Ok(l) => l,
+                            Err(e) => {
+                                tracing::warn!(err = %e, "ipc listener init failed");
+                                return;
+                            }
+                        };
+                        loop {
+                            let (stream, _) = match listener.accept().await {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    tracing::debug!(err = %e, "ipc accept failed");
+                                    continue;
+                                }
+                            };
+                            let handler = handler.clone();
+                            tokio::spawn(async move {
+                                serve_conn(stream, handler).await;
+                            });
+                        }
+                    });
+                })?;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -359,6 +435,20 @@ mod tests {
         assert_eq!(r.payload_str(), "{}");
         drop(idle);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tcp_transport_roundtrip() {
+        // Pick a free port by binding to :0 and dropping the listener.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let addr = format!("tcp:127.0.0.1:{port}");
+        serve(&addr, |fr| (true, format!("tcp:{}", fr.payload_str()).into_bytes())).unwrap();
+        let r = call(&addr, "snapshot", b"{}".to_vec(), Some(Duration::from_secs(3))).unwrap();
+        assert!(r.ok);
+        assert_eq!(r.payload_str(), "tcp:{}");
     }
 
     #[test]
