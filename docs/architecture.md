@@ -1666,6 +1666,42 @@ PIC/IOAPIC/PIT（与 KVM split-irqchip 同一条路径），WHP LAPIC 用 x2APIC
   `51339636388` success、`kvm-boot` run `51339636653` success（含 split irqchip / sandbox / hot-restart /
   soak 全部 steps）；`cargo build --release -p easy-hypervisor-cli` 0 warning。
 - Windows 交叉检查：`cargo check --workspace --target x86_64-pc-windows-gnu` 0 error 0 warning。
+**P0 续：HLT 真正挂起 + 快照/跨进程恢复（2026-12-23）**
+
+- **HLT 挂起**：`WHvRunVpExitReasonX64Halt` 不再 `sleep(1ms)` 轮询，而是置
+  `WHV_INTERNAL_ACTIVITY_REGISTER.HaltSuspend (bit1)` 后重新进入 `WHvRunVirtualProcessor`，让 WHP
+  阻塞 vCPU 直到 `WHvRequestInterrupt` 投递中断或 `WHvCancelRunVirtualProcessor` 取消
+  （`WHvRunVpExitReasonCanceled` -> `HvError::Interrupted`）。`WHvRequestInterrupt` 之后清目标 VP
+  的 HaltSuspend（qemu WHPX 同样手动清），避免中断已排队但 vCPU 仍睡着。若 WHP 连续立刻返回 HLT
+  （`HaltSuspend` 未生效或 IF=0 且有挂起中断），保留 1 ms 退避守卫，不会 100% 空转。
+- **跨平台控制面 IPC**：`ipc.rs` 的 `EHYP-IPC/1` 传输改为对 tokio 流泛型，支持 `tcp:HOST:PORT`
+  （Windows 用）和 Unix socket（Unix），并新增 `scripts/ehyp-ipc.py`（纯 stdlib 客户端）。
+  Windows 快照 smoke 通过 `--ctrl-sock tcp:127.0.0.1:PORT` 发 `snapshot` 命令。
+- **快照/恢复在 WHPX 上暴露并修复的问题**：
+  - `IA32_APIC_BASE (0x1b)`：**读和写** `WHvX64RegisterApicBase` 都会让 WinHvPlatform 崩溃
+    （`0xC0000005`）。改为每 vCPU 软件模拟（BSP 位固定），CPUID.1:EDX.APIC / MSR 0x1b /
+    get/set_sregs / get/set_msrs 都从软件值应答，不触碰 WHP 寄存器；`state_handle()` 必须复制该值，
+    否则快照句柄永远报 0x900/xAPIC。
+  - `WHV_REGISTER_VALUE` 对齐：windows-sys 中该 union 最大成员是 `WHV_UINT128`，Rust 只给 8 字节
+    对齐，而 WinHvPlatform 要求传给 `WHvGet/SetVirtualProcessorRegisters` 的数组 16 字节对齐；否则
+    在 `winhvplatform.dll` 内读 `-1` 崩溃（实测于恢复时写 `0x2005` SYSENTER_CS）。新增
+    `#[repr(C, align(16))] RegVal` 包装，`get_regs_impl`/`set_regs_impl` 一律走 16 字节对齐的堆数组。
+  - **LAPIC 状态编码**：`WHvGet/SetVirtualProcessorState(InterruptControllerState2)`（非弃用的新
+    API）交换的是紧凑的 `HV_X64_INTERRUPT_CONTROLLER_STATE`（44 个 u32：ApicId/Version/Ldr/Dfr/
+    Spurious/Isr[8]/Tmr[8]/Irr[8]/Esr/IcrHigh/IcrLow/LvtTimer/Thermal/Perfmon/Lint0/Lint1/Error/
+    Cmci/ErrorStatus/InitialCount/CounterValue/DivideConfiguration/RemoteRead），在页对齐的 4 KiB
+    缓冲前 176 字节，而 KVM 的 `LapicState` 是 16 字节步长的 APIC 寄存器页（1024 字节）。两者需
+    逐字段双向转换（含 x2APIC 扁平 id <-> xAPIC id<<24），不能直接拷贝；恢复时完整回写含
+    CounterValue 的状态，WHP LAPIC timer 才能续跑并唤醒 idle guest。
+  - `set_clock_state` 写 `WHvX64RegisterTsc` 前必须 `WHvSuspendPartitionTime`（qemu 同），否则崩溃；
+    并把该调用与 TSC 写入纳入 `note_call`，否则 `last_whpx_call` 会停留在旧的 `set_lapic` 条目导致
+    误归因。
+- **实测证据**：`whpx-boot` run `51368293166`（commit `e062f22`）**四条全通过**：base / SMP /
+  virtio-blk / **snapshot + 跨进程恢复**（先跑到 `EHYP_TICK 3`，通过 TCP 控制面取快照
+  268,439,604 bytes，kill 进程，新进程 `--restore` 后 `WHPX SNAPSHOT RESTORE PASS: tick 3 -> 4,
+  no cold-boot marker`，无 `EHYP_SNAP_OK` 重现）。`ci` run `51368293429` success；`kvm-boot` 含
+  hot restart step success。`cargo build --release -p easy-hypervisor-cli` 0 warning；
+  `cargo check --workspace --target x86_64-pc-windows-gnu` 0 error 0 warning。
 - 平台明确不支持（在 Windows 上报平台原因而非静默消失）：io_uring blk worker（退回同步 virtio-blk）、
   vhost-user、9p/fs in-process、TAP、TPM swtpm、memfd/hugetlbfs、seccomp/Landlock、unix-socket
   IPC/supervisor/agent ingress。`net_forward`/`slirp`/`virtio-net`/`virtio-blk`/`nvme`/`vsock(TCP)`/
