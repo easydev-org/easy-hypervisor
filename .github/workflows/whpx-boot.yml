@@ -116,6 +116,15 @@ jobs:
           Set-Content -Path "C:\ehyp-guest\startup.nsh" -Value "echo EHYP_UEFI_OK > fs0:\EHYP_OK.TXT" -Encoding Ascii
           python scripts/mk-esp.py C:\ehyp-guest\esp.img --size-mib 48 --boot C:\ehyp-guest\shell.efi --startup C:\ehyp-guest\startup.nsh
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # A second ESP for the EFI-stub Linux boot: the OVMF UEFI Shell runs the real Alpine
+          # x86_64 kernel (PE/EFI stub) with the busybox initrd from startup.nsh. The kernel comes
+          # from the same GHCR artifact family as the microvm bzImage (rootfs-alpine-minimal-vmlinuz
+          # is the EFI-stub vmlinuz; the busybox initrd is the one built above as initrd.cpio.gz).
+          & $bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal-vmlinuz /c/ehyp-guest/alpine-vmlinuz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Set-Content -Path "C:\ehyp-guest\startup-efi.nsh" -Value "echo EHYP_EFI_START`r`nfs0:\VMLINUZ.EFI initrd=\INITRD.GZ console=ttyS0" -Encoding Ascii
+          python scripts/mk-esp.py C:\ehyp-guest\esp-efi.img --size-mib 64 --boot C:\ehyp-guest\shell.efi --startup C:\ehyp-guest\startup-efi.nsh --add VMLINUZ.EFI=C:\ehyp-guest\alpine-vmlinuz --add INITRD.GZ=C:\ehyp-guest\initrd.cpio.gz
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem C:\ehyp-guest | Format-List Name,Length
 
       - name: boot microvm guest under WHPX (base - serial + userspace)
@@ -551,6 +560,35 @@ jobs:
           }
           Write-Host "WHPX q35/OVMF UEFI PASS: guest wrote EHYP_OK.TXT = EHYP_UEFI_OK"
 
+      - name: "boot real Linux via OVMF EFI stub under WHPX (q35, virtio-blk ESP: kernel + initrd)"
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-efi"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          Copy-Item C:\ehyp-guest\OVMF_VARS.fd "$wd\OVMF_VARS.fd" -Force
+          $toml = @"
+          machine = "q35"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 1
+          pit = true
+          irqchip = "kernel"
+          disk = "C:/ehyp-guest/esp-efi.img"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          [firmware]
+          code = "C:/ehyp-guest/OVMF_CODE.fd"
+          vars = "$($wd.Replace('\','/'))/OVMF_VARS.fd"
+          [storage]
+          controller = "virtio-blk-legacy"
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          # No exit trace: the UEFI Shell loads the 12 MiB kernel + initrd from the ESP with
+          # REP MOVSQ/MMIO exits, and per-exit stdout tracing would slow the boot to minutes.
+          pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_SMOKE_OK" -TimeoutSec 300
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "WHPX q35/OVMF EFI-STUB LINUX PASS: Alpine kernel booted via OVMF, guest printed EHYP_SMOKE_OK"
+
       - name: upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -591,4 +629,12 @@ jobs:
             C:\ehyp-run-q35\serial.log
             C:\ehyp-run-q35\m.toml
             C:\ehyp-run-q35\crash.txt
+            C:\ehyp-run-hot\sup.out
+            C:\ehyp-run-hot\sup.err
+            C:\ehyp-run-hot\serial.log
+            C:\ehyp-run-hot\m.toml
+            C:\ehyp-run-efi\run.out
+            C:\ehyp-run-efi\run.err
+            C:\ehyp-run-efi\serial.log
+            C:\ehyp-run-efi\m.toml
           if-no-files-found: warn

@@ -2,6 +2,7 @@
 """Build a minimal FAT16 EFI System Partition image for OVMF smoke tests (stdlib only).
 
 Usage: mk-esp.py <out.img> [--size-mib N] [--boot <BOOTX64.EFI>] [--startup <startup.nsh>]
+                 [--add 8.3NAME=PATH ...]
        mk-esp.py --read <img> <8.3NAME>
        mk-esp.py --list <img>
 
@@ -252,18 +253,23 @@ def list_root(path):
     return "\n".join(out)
 
 
-def build(out_path, size_mib, boot, startup):
+def build(out_path, size_mib, boot, startup, extra=()):
     fs = Fat16(size_mib)
     boot_data = open(boot, "rb").read()
     efi = [{"name": "BOOT", "children": [{"name": "BOOTX64.EFI", "data": boot_data}]}]
     tree = [{"name": "EFI", "children": efi}]
     if startup:
         tree.append({"name": "STARTUP.NSH", "data": open(startup, "rb").read()})
+    for name, path in extra:
+        # Root-level extra files (e.g. a Linux EFI-stub kernel + initrd the UEFI Shell runs
+        # from startup.nsh). Name must be 8.3 (validated by _dirent in finalize).
+        tree.append({"name": name, "data": open(path, "rb").read()})
     fs.finalize(tree)
     with open(out_path, "wb") as f:
         f.write(fs.img)
     print(f"ESP image {out_path}: {len(fs.img)} bytes, BOOTX64.EFI {len(boot_data)} bytes"
-          + (f", startup.nsh {len(open(startup, 'rb').read())} bytes" if startup else ""))
+          + (f", startup.nsh {len(open(startup, 'rb').read())} bytes" if startup else "")
+          + "".join(f", {n} {len(open(path, 'rb').read())} bytes" for n, path in extra))
 
 
 def main():
@@ -287,6 +293,7 @@ def main():
     out = args[0]
     size_mib = 48
     boot = startup = None
+    extra = []
     i = 1
     while i < len(args):
         if args[i] == "--size-mib":
@@ -295,11 +302,17 @@ def main():
             boot = args[i + 1]; i += 2
         elif args[i] == "--startup":
             startup = args[i + 1]; i += 2
+        elif args[i] == "--add":
+            spec = args[i + 1]
+            if "=" not in spec:
+                sys.exit("--add expects 8.3NAME=PATH")
+            name, path = spec.split("=", 1)
+            extra.append((name, path)); i += 2
         else:
             sys.exit(f"unknown argument {args[i]!r}")
     if not boot:
         sys.exit("--boot <BOOTX64.EFI> is required")
-    build(out, size_mib, boot, startup)
+    build(out, size_mib, boot, startup, extra)
 
 
 if __name__ == "__main__":
