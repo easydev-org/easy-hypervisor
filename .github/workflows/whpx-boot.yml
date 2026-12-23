@@ -106,6 +106,8 @@ jobs:
           "@
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
 
+          $env:EHYP_WHPX_TRACE = "1"
+          $env:RUST_BACKTRACE = "1"
           $p = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run","--config","$wd\m.toml") `
                -RedirectStandardOutput "$wd\run.out" -RedirectStandardError "$wd\run.err" -PassThru -NoNewWindow
           $deadline = (Get-Date).AddSeconds(120)
@@ -124,6 +126,8 @@ jobs:
           }
           if (-not $p.HasExited) {
             try { $p.Kill() } catch {}
+          } else {
+            Write-Host "ehyp.exe exited with code $($p.ExitCode) (0x$('{0:X8}' -f $p.ExitCode))"
           }
           Write-Host "--- run.out ---"
           if (Test-Path "$wd\run.out") { Get-Content "$wd\run.out" -Tail 40 }

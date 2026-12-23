@@ -68,6 +68,7 @@ fn ok(what: &str, hr: HRESULT) -> Result<(), HvError> {
     if hr >= 0 {
         Ok(())
     } else {
+        tracing::warn!(what, hr = format!("{:#x}", hr as u32), "WHPX call failed");
         Err(hr_err(what, hr))
     }
 }
@@ -131,7 +132,9 @@ impl WhpxHv {
 fn host_cpuid_table() -> Vec<CpuidEntry> {
     let mut entries = Vec::new();
     let mut part: WHV_PARTITION_HANDLE = 0;
-    if unsafe { WHvCreatePartition(&mut part) } < 0 {
+    let hr = unsafe { WHvCreatePartition(&mut part) };
+    if hr < 0 {
+        tracing::warn!(hr = format!("{:#x}", hr as u32), "WHPX: host CPUID query partition create failed");
         return entries;
     }
     let count: u32 = 1;
@@ -143,18 +146,25 @@ fn host_cpuid_table() -> Vec<CpuidEntry> {
             std::mem::size_of::<u32>() as u32,
         );
     }
-    if unsafe { WHvSetupPartition(part) } < 0 {
+    let hr = unsafe { WHvSetupPartition(part) };
+    if hr < 0 {
+        tracing::warn!(hr = format!("{:#x}", hr as u32), "WHPX: host CPUID query partition setup failed");
         unsafe { WHvDeletePartition(part) };
         return entries;
     }
     let vc = unsafe { WHvCreateVirtualProcessor(part, 0, 0) };
     if vc < 0 {
+        tracing::warn!(hr = format!("{:#x}", vc as u32), "WHPX: host CPUID query VP create failed");
         unsafe { WHvDeletePartition(part) };
         return entries;
     }
     let mut push = |f: u32, i: u32| {
         let mut out = WHV_CPUID_OUTPUT::default();
-        if unsafe { WHvGetVirtualProcessorCpuidOutput(part, 0, f, i, &mut out) } >= 0 {
+        let hr = unsafe { WHvGetVirtualProcessorCpuidOutput(part, 0, f, i, &mut out) };
+        if hr < 0 && f == 0 {
+            tracing::warn!(hr = format!("{:#x}", hr as u32), "WHPX: host CPUID leaf 0 query failed");
+        }
+        if hr >= 0 {
             let mut e = CpuidEntry::default();
             e.function = f;
             e.index = i;
@@ -855,6 +865,8 @@ pub struct WhpxVcpu {
     /// Last observed guest RIP/RSP/RFLAGS for `debug_snapshot` without an extra register call.
     last_rip: u64,
     last_rflags: u64,
+    /// Diagnostic exit trace budget (EHYP_WHPX_TRACE).
+    trace_remaining: u32,
 }
 
 unsafe impl Send for WhpxVcpu {}
@@ -884,6 +896,7 @@ impl WhpxVcpu {
             debug_armed: false,
             last_rip: 0,
             last_rflags: 0,
+            trace_remaining: if std::env::var_os("EHYP_WHPX_TRACE").is_some() { 200 } else { 0 },
         }
     }
 
@@ -1653,6 +1666,15 @@ impl Vcpu for WhpxVcpu {
             let reason = self.exit_ctx.ExitReason;
             self.last_rip = self.exit_ctx.VpContext.Rip;
             self.last_rflags = self.exit_ctx.VpContext.Rflags;
+            if self.trace_remaining > 0 {
+                self.trace_remaining -= 1;
+                tracing::info!(
+                    vp = self.vp_index,
+                    reason,
+                    rip = format!("{:#x}", self.last_rip),
+                    "WHPX exit"
+                );
+            }
             match reason {
                 WHvRunVpExitReasonX64Cpuid => {
                     let ctx = unsafe { self.exit_ctx.Anonymous.CpuidAccess };
@@ -1734,6 +1756,10 @@ impl Vcpu for WhpxVcpu {
             let reason = self.exit_ctx.ExitReason;
             self.last_rip = self.exit_ctx.VpContext.Rip;
             self.last_rflags = self.exit_ctx.VpContext.Rflags;
+            if self.trace_remaining > 0 {
+                self.trace_remaining -= 1;
+                tracing::info!(vp = self.vp_index, reason, rip = format!("{:#x}", self.last_rip), "WHPX exit");
+            }
             match reason {
                 WHvRunVpExitReasonX64Cpuid => {
                     let ctx = unsafe { self.exit_ctx.Anonymous.CpuidAccess };
