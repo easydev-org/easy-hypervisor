@@ -357,6 +357,11 @@ jobs:
           $env:EHYP_WHPX_TRACE = "1"
           $env:EHYP_KICK_US = "500000"
           $env:EHYP_RIP_SAMPLE = "1"
+          # Dump the code at the UEFI Shell countdown loop (RIP 0xfe5e2ea) through the live CR3 so
+          # a stall can be diagnosed from the runner log (the runner's OVMF has no serial console).
+          $env:EHYP_DUMP_VA = "0xfe5e2c0"
+          $env:EHYP_DUMP_LEN = "0x100"
+          $env:EHYP_DUMP_CR3 = "0xf401000"
           # The guest writes fs0:\EHYP_OK.TXT from startup.nsh; the overlay is the disk the guest
           # actually wrote (the source esp.img stays pristine). Poll that file for the marker.
           $ovl = "$wd\work\esp.img.overlay"
