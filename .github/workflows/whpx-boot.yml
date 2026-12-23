@@ -360,11 +360,11 @@ jobs:
           $env:EHYP_RIP_SAMPLE = "1"
           # Dump the code at the UEFI Shell countdown loop (RIP 0xfe5e2ea) through the live CR3 so
           # a stall can be diagnosed from the runner log (the runner's OVMF has no serial console).
-          $env:EHYP_DUMP_VA = "0xebb4320"
+          # The guest hit #UD at RIP 0xE0020 (printed to serial.log by OVMF's exception handler);
+          # dump that code by physical address (it is loaded low in memory).
+          $env:EHYP_DUMP_VA = "0xfe5e2c0"
           $env:EHYP_DUMP_LEN = "0x100"
-          # The live RIP 0xebb4348 is unmapped under the sampled CR3; also dump the same address
-          # as a physical address in case paging is off / identity mapped at that moment.
-          $env:EHYP_DUMP_PA = "0xebb4320"
+          $env:EHYP_DUMP_PA = "0xE0000"
           $env:EHYP_DUMP_CR3 = "0xf401000"
           $env:EHYP_RIP_REGS = "1"
           # The guest writes fs0:\EHYP_OK.TXT from startup.nsh; the overlay is the disk the guest
@@ -391,6 +391,8 @@ jobs:
           if (Test-Path "$wd\run.err") { Get-Content "$wd\run.err" -Tail 10 }
           Write-Host "--- crash.txt ---"
           if (Test-Path "$wd\crash.txt") { Get-Content "$wd\crash.txt" }
+          Write-Host "--- serial.log ---"
+          if (Test-Path "$wd\serial.log") { (Get-Content -Raw "$wd\serial.log") -replace "`0","" }
           if (-not $ok) {
             if (Test-Path $ovl) {
               $raw = & python scripts/mk-esp.py --read $ovl EHYP_OK.TXT 2>&1
