@@ -329,6 +329,45 @@ jobs:
           }
           if ($rc -ne 0) { exit $rc }
 
+      - name: Windows unsupported-config rejection (explicit platform errors, no silent downgrade)
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-reject"
+          New-Item -ItemType Directory -Force -Path "$wd" | Out-Null
+          function Test-Reject([string]$name, [string]$toml, [string]$needle) {
+            $cfg = "$wd\$name.toml"
+            Set-Content -Path $cfg -Value $toml -Encoding Ascii
+            $out = & target\release\ehyp.exe run --config $cfg 2>&1 | Out-String
+            $rc = $LASTEXITCODE
+            if ($rc -eq 0) { Write-Error "REJECT FAIL: $name exited 0 (expected a platform error)"; exit 1 }
+            if ($out -notmatch [regex]::Escape($needle)) {
+              Write-Host "--- $name output ---"; Write-Host $out
+              Write-Error "REJECT FAIL: $name output does not mention '$needle'"; exit 1
+            }
+            Write-Host "REJECT OK: $name -> $($out.Trim() -split "`n" | Select-Object -Last 1)"
+          }
+          $base = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd.cpio.gz"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          "@
+          Test-Reject "tap" ($base + "`n[network]`ntap = `"tap0`"`nup = true`n") "TAP"
+          Test-Reject "vhost_user_net" ($base + "`n[memory]`nbackend = `"memfd`"`n[network]`nbackend = `"vhost-user`"`nsocket = `"C:/x.sock`"`n") "vhost-user"
+          Test-Reject "memfd" ($base + "`n[memory]`nbackend = `"memfd`"`n") "memfd"
+          Test-Reject "hugetlbfs" ($base + "`n[memory]`nbackend = `"hugetlbfs`"`n") "hugetlbfs"
+          Test-Reject "sandbox" ($base + "`n[sandbox]`nstrict = true`n") "sandbox.strict"
+          Test-Reject "tpm" ($base + "`ntpm = true`n") "machine.tpm"
+          Test-Reject "virtio_9p" ($base + "`n[virtio.9p]`nenabled = true`nshare = `"C:/ehyp-guest`"`n") "virtio.9p"
+          Test-Reject "virtio_fs" ($base + "`n[virtio.fs]`nenabled = true`nshare = `"C:/ehyp-guest`"`n") "virtio.fs"
+          Test-Reject "virtio_pmem" ($base + "`n[virtio.pmem]`nenabled = true`npath = `"C:/ehyp-guest/pmem.img`"`n") "virtio.pmem"
+          Test-Reject "virtio_mem" ($base + "`n[virtio.mem]`nenabled = true`n") "virtio.mem"
+          Test-Reject "vsock_unix" ($base + "`n[virtio.vsock]`nenabled = true`nlisten = `"unix:/tmp/v.sock`"`n") "unix-socket targets"
+          Test-Reject "serial_unix" ($base + "`n[virtio.serial]`nenabled = true`n[[virtio.serial.port]]`nname = `"s`"`nbackend = `"unix:/tmp/s.sock`"`n") "unix-socket serial"
+          Test-Reject "agent_unix" ($base + "`n[agent]`nforward = `"unix:/tmp/a.sock`"`n") "unix-socket agent ingress"
+          Write-Host "WHPX UNSUPPORTED-CONFIG REJECTION PASS"
+
       - name: boot q35 + OVMF UEFI Shell under WHPX (firmware, virtio-blk ESP, serial console)
         shell: pwsh
         run: |
@@ -365,6 +404,9 @@ jobs:
           $env:EHYP_DUMP_VA = "0xfe5e2c0"
           $env:EHYP_DUMP_LEN = "0x100"
           $env:EHYP_DUMP_PA = "0xE0000"
+          # Also dump the OVMF exception-handler stack (RSP from the serial #UD dump) to recover
+          # the return address that led to RIP 0xE0020.
+          $env:EHYP_DUMP_PA2 = "0xFC04E10"
           $env:EHYP_DUMP_CR3 = "0xf401000"
           $env:EHYP_RIP_REGS = "1"
           # The guest writes fs0:\EHYP_OK.TXT from startup.nsh; the overlay is the disk the guest
@@ -406,45 +448,6 @@ jobs:
             exit 1
           }
           Write-Host "WHPX q35/OVMF UEFI PASS: guest wrote EHYP_OK.TXT = EHYP_UEFI_OK"
-
-      - name: Windows unsupported-config rejection (explicit platform errors, no silent downgrade)
-        shell: pwsh
-        run: |
-          $wd = "C:\ehyp-run-reject"
-          New-Item -ItemType Directory -Force -Path "$wd" | Out-Null
-          function Test-Reject([string]$name, [string]$toml, [string]$needle) {
-            $cfg = "$wd\$name.toml"
-            Set-Content -Path $cfg -Value $toml -Encoding Ascii
-            $out = & target\release\ehyp.exe run --config $cfg 2>&1 | Out-String
-            $rc = $LASTEXITCODE
-            if ($rc -eq 0) { Write-Error "REJECT FAIL: $name exited 0 (expected a platform error)"; exit 1 }
-            if ($out -notmatch [regex]::Escape($needle)) {
-              Write-Host "--- $name output ---"; Write-Host $out
-              Write-Error "REJECT FAIL: $name output does not mention '$needle'"; exit 1
-            }
-            Write-Host "REJECT OK: $name -> $($out.Trim() -split "`n" | Select-Object -Last 1)"
-          }
-          $base = @"
-          machine = "microvm"
-          hypervisor = "whpx"
-          kernel = "C:/ehyp-guest/microvm-bzImage"
-          initrd = "C:/ehyp-guest/initrd.cpio.gz"
-          work_dir = "$($wd.Replace('\','/'))/work"
-          "@
-          Test-Reject "tap" ($base + "`n[network]`ntap = `"tap0`"`nup = true`n") "TAP"
-          Test-Reject "vhost_user_net" ($base + "`n[memory]`nbackend = `"memfd`"`n[network]`nbackend = `"vhost-user`"`nsocket = `"C:/x.sock`"`n") "vhost-user"
-          Test-Reject "memfd" ($base + "`n[memory]`nbackend = `"memfd`"`n") "memfd"
-          Test-Reject "hugetlbfs" ($base + "`n[memory]`nbackend = `"hugetlbfs`"`n") "hugetlbfs"
-          Test-Reject "sandbox" ($base + "`n[sandbox]`nstrict = true`n") "sandbox.strict"
-          Test-Reject "tpm" ($base + "`ntpm = true`n") "machine.tpm"
-          Test-Reject "virtio_9p" ($base + "`n[virtio.9p]`nenabled = true`nshare = `"C:/ehyp-guest`"`n") "virtio.9p"
-          Test-Reject "virtio_fs" ($base + "`n[virtio.fs]`nenabled = true`nshare = `"C:/ehyp-guest`"`n") "virtio.fs"
-          Test-Reject "virtio_pmem" ($base + "`n[virtio.pmem]`nenabled = true`npath = `"C:/ehyp-guest/pmem.img`"`n") "virtio.pmem"
-          Test-Reject "virtio_mem" ($base + "`n[virtio.mem]`nenabled = true`n") "virtio.mem"
-          Test-Reject "vsock_unix" ($base + "`n[virtio.vsock]`nenabled = true`nlisten = `"unix:/tmp/v.sock`"`n") "unix-socket targets"
-          Test-Reject "serial_unix" ($base + "`n[virtio.serial]`nenabled = true`n[[virtio.serial.port]]`nname = `"s`"`nbackend = `"unix:/tmp/s.sock`"`n") "unix-socket serial"
-          Test-Reject "agent_unix" ($base + "`n[agent]`nforward = `"unix:/tmp/a.sock`"`n") "unix-socket agent ingress"
-          Write-Host "WHPX UNSUPPORTED-CONFIG REJECTION PASS"
 
       - name: upload logs
         if: always()

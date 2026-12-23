@@ -385,6 +385,34 @@ impl MicroVm {
                 }
             });
         }
+        if let Some(pa) = crate::envcfg::get("EHYP_DUMP_PA2").and_then(|v| {
+            let t = v.trim();
+            u64::from_str_radix(t.trim_start_matches("0x"), 16).ok()
+        }) {
+            let len: u64 = crate::envcfg::get("EHYP_DUMP_LEN")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0x40);
+            let mem = self.memory.clone();
+            std::thread::spawn(move || {
+                for round in 0..4 {
+                    std::thread::sleep(std::time::Duration::from_secs(12));
+                    let mut out = String::new();
+                    out.push_str(&format!("DUMP_PA2 round={} pa={:#x} len={:#x}\n", round, pa, len));
+                    let mut off = 0u64;
+                    while off < len {
+                        let a = pa + off;
+                        let mut b = [0u8; 16];
+                        let n = ((len - off).min(16)) as usize;
+                        if mem.read_slice(&mut b[..n], vm_memory::GuestAddress(a)).is_ok() {
+                            let hex: Vec<String> = b[..n].iter().map(|x| format!("{:02x}", x)).collect();
+                            out.push_str(&format!("  {:#010x}: {}\n", a, hex.join(" ")));
+                        }
+                        off += 16;
+                    }
+                    eprintln!("{}", out);
+                }
+            });
+        }
         if crate::envcfg::flag("EHYP_SCAN_PE") {
             let mem = self.memory.clone();
             std::thread::spawn(move || {
