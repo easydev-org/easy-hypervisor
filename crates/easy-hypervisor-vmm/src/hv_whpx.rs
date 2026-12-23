@@ -1885,8 +1885,11 @@ impl VcpuState for WhpxVcpu {
         regs.copy_from_slice(&full[..1024]);
         if trace_enabled() {
             let mut d = String::new();
-            for i in 0..16 {
-                d.push_str(&format!("{:02x}:{:08x} ", i * 16, u32::from_le_bytes(full[i*16..i*16+4].try_into().unwrap())));
+            for i in 0..64 {
+                let v = u32::from_le_bytes(full[i*16..i*16+4].try_into().unwrap());
+                if v != 0 || i < 4 {
+                    d.push_str(&format!("{:02x}:{:08x} ", i * 16, v));
+                }
             }
             tracing::info!(written, "WHPX get_lapic {}", d);
         }
@@ -1914,8 +1917,11 @@ impl VcpuState for WhpxVcpu {
         }
         if trace_enabled() {
             let mut d = String::new();
-            for i in 0..16 {
-                d.push_str(&format!("{:02x}:{:08x} ", i * 16, u32::from_le_bytes(full[i*16..i*16+4].try_into().unwrap())));
+            for i in 0..64 {
+                let v = u32::from_le_bytes(full[i*16..i*16+4].try_into().unwrap());
+                if v != 0 || i < 4 {
+                    d.push_str(&format!("{:02x}:{:08x} ", i * 16, v));
+                }
             }
             tracing::info!(apic_base = format!("{:#x}", self.apic_base), "WHPX set_lapic raw {}", d);
         }
