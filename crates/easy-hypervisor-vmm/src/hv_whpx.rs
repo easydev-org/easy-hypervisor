@@ -1855,19 +1855,23 @@ impl VcpuState for WhpxVcpu {
         // `offset>>4` at byte offset `offset` (e.g. LVT0 0x350 at byte 0x350). KVM's
         // kvm_lapic_state.regs is the same 32-bit value at the same byte offset, truncated to the
         // first 0x400 bytes, so copy that prefix.
-        let mut full = [0u8; 4096];
+        // WHP's state APIs read the buffer with wide/vector loads; an unaligned stack array
+        // crashes WinHvPlatform (see the known WHV_REGISTER_VALUE alignment issue on Windows).
+        // Use a page-aligned buffer like qemu's qemu_memalign for the XSAVE/XCR state.
+        let mut buf = AlignedBuf::new(4096, 4096);
         let mut written = 0u32;
         note_call("WHvGetVirtualProcessorInterruptControllerState2", || format!("vp={}", self.vp_index));
         let hr = unsafe {
             WHvGetVirtualProcessorInterruptControllerState2(
                 self.partition,
                 self.vp_index,
-                full.as_mut_ptr() as *mut core::ffi::c_void,
-                full.len() as u32,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len() as u32,
                 &mut written,
             )
         };
         ok("WHvGetVirtualProcessorInterruptControllerState2", hr)?;
+        let full: &mut [u8] = buf.as_mut_slice();
         // x2APIC mode stores the flat 32-bit APIC id in register 0x2 (initial APIC id) / 0x20
         // (id); the machine's LapicState uses xAPIC convention (id << 24), so move it into the
         // high byte it expects.
@@ -1882,7 +1886,8 @@ impl VcpuState for WhpxVcpu {
     }
 
     fn set_lapic(&mut self, lapic: &LapicState) -> Result<(), HvError> {
-        let mut full = [0u8; 4096];
+        let mut buf = AlignedBuf::new(4096, 4096);
+        let full: &mut [u8] = buf.as_mut_slice();
         full[..1024].copy_from_slice(&lapic.regs);
         // Inverse of get_lapic: x2APIC's 0x2/0x20 hold the flat APIC id (vp index) and 0x80 holds
         // the x2APIC id; translate the xAPIC-shifted id the machine wrote into the flat form.
@@ -1899,8 +1904,8 @@ impl VcpuState for WhpxVcpu {
             WHvSetVirtualProcessorInterruptControllerState2(
                 self.partition,
                 self.vp_index,
-                full.as_ptr() as *const core::ffi::c_void,
-                full.len() as u32,
+                buf.as_mut_ptr() as *const core::ffi::c_void,
+                buf.len() as u32,
             )
         };
         ok("WHvSetVirtualProcessorInterruptControllerState2", hr)
