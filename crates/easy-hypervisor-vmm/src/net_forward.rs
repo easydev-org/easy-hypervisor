@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -99,6 +100,7 @@ impl ForwardTarget {
 /// (control-daemon per-VM ingress). Both are non-blocking and cloneable for the reader thread.
 enum HostStream {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
@@ -106,13 +108,17 @@ impl HostStream {
     fn connect(target: &ForwardTarget) -> std::io::Result<HostStream> {
         match target {
             ForwardTarget::Tcp(addr) => TcpStream::connect(addr).map(HostStream::Tcp),
+            #[cfg(unix)]
             ForwardTarget::Unix(path) => UnixStream::connect(path).map(HostStream::Unix),
+            #[cfg(not(unix))]
+            ForwardTarget::Unix(path) => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, format!("unix socket target {} is not supported on Windows; use tcp:<ip:port>", path.display()))),
         }
     }
 
     fn try_clone(&self) -> std::io::Result<HostStream> {
         match self {
             HostStream::Tcp(s) => s.try_clone().map(HostStream::Tcp),
+            #[cfg(unix)]
             HostStream::Unix(s) => s.try_clone().map(HostStream::Unix),
         }
     }
@@ -120,6 +126,7 @@ impl HostStream {
     fn set_nonblocking(&self) -> std::io::Result<()> {
         match self {
             HostStream::Tcp(s) => s.set_nonblocking(true),
+            #[cfg(unix)]
             HostStream::Unix(s) => s.set_nonblocking(true),
         }
     }
@@ -127,6 +134,7 @@ impl HostStream {
     fn set_blocking(&self) -> std::io::Result<()> {
         match self {
             HostStream::Tcp(s) => s.set_nonblocking(false),
+            #[cfg(unix)]
             HostStream::Unix(s) => s.set_nonblocking(false),
         }
     }
@@ -137,6 +145,7 @@ impl Read for HostStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             HostStream::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
             HostStream::Unix(s) => s.read(buf),
         }
     }
@@ -146,12 +155,14 @@ impl Write for HostStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             HostStream::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
             HostStream::Unix(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             HostStream::Tcp(s) => s.flush(),
+            #[cfg(unix)]
             HostStream::Unix(s) => s.flush(),
         }
     }
@@ -728,7 +739,7 @@ impl TcpForwarder {
 
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -741,8 +752,7 @@ mod tests {
         let _ = dummy;
         // Insert via a synthetic Conn (host stream is a socketpair end).
         let (a, _b) = {
-            use std::os::unix::net::UnixStream;
-            UnixStream::pair().unwrap()
+                UnixStream::pair().unwrap()
         };
         a.set_nonblocking(true).unwrap();
         let target = ForwardTarget::parse("tcp:127.0.0.1:47590").unwrap();

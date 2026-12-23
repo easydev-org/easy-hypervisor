@@ -28,7 +28,7 @@
 //! future file, not a future rewrite.
 
 use std::future::Future;
-use std::os::unix::io::RawFd;
+use crate::RawFd;
 
 /// One MMIO or PIO access the guest asked the host to service.
 #[derive(Debug)]
@@ -242,6 +242,9 @@ pub trait Vm: Send + Sync {
     }
     /// Whether the backend can deliver an x86 TSC-deadline timer (CPUID leaf 1 ECX bit 24).
     fn tsc_deadline_timer(&self) -> bool { false }
+    /// Whether the machine must run the userspace PIC/IOAPIC/PIT models (backends without an
+    /// in-kernel irqchip, e.g. WHPX) regardless of the configured `irqchip` mode.
+    fn requires_userspace_irqchip(&self) -> bool { false }
 }
 
 /// Neutral description of the irqchip topology the machine wants.

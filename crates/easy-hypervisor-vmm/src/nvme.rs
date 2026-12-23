@@ -10,7 +10,6 @@
 //! AQA 0x24, ASQ 0x28, ACQ 0x30, then doorbells at 0x1000 + (qid*2)*4 (SQ) and +4 (CQ).
 
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 
 #[cfg(test)]
 use vm_memory::{Bytes, GuestAddress};
@@ -754,9 +753,7 @@ impl Nvme {
             let mut off = 0usize;
             for (addr, len) in pages {
                 if opcode == IO_READ {
-                    if self
-                        .disk
-                        .read_exact_at(&mut gbuf[off..off + len], lba * SECTOR + off as u64)
+                    if crate::sys::read_exact_at(&self.disk, &mut gbuf[off..off + len], lba * SECTOR + off as u64)
                         .is_err()
                     {
                         return (1, 0, None);
@@ -764,9 +761,7 @@ impl Nvme {
                     let _ = mem.write_bytes(addr, &gbuf[off..off + len]);
                 } else {
                     let _ = mem.read_bytes(addr, &mut gbuf[off..off + len]);
-                    if self
-                        .disk
-                        .write_all_at(&gbuf[off..off + len], lba * SECTOR + off as u64)
+                    if crate::sys::write_all_at(&self.disk, &gbuf[off..off + len], lba * SECTOR + off as u64)
                         .is_err()
                     {
                         return (1, 0, None);

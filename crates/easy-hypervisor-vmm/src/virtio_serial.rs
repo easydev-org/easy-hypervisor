@@ -33,6 +33,7 @@ const PORT_NAME: u16 = 7;
 
 /// Shared state of a host unix-socket port: the accepted stream (if any) and host->guest bytes.
 pub struct UnixPort {
+    #[cfg(unix)]
     pub tx: Option<std::os::unix::net::UnixStream>,
     pub rx: Arc<Mutex<VecDeque<u8>>>,
     /// Per-VM wake callback (called by the reader thread when host bytes arrive).
@@ -61,8 +62,9 @@ impl SerialBackend {
             SerialBackend::File(f) => {
                 let _ = f.write_all(data);
             }
-            SerialBackend::Unix(p) => {
-                if let Ok(mut g) = p.lock() {
+            SerialBackend::Unix(_p) => {
+                #[cfg(unix)]
+                if let Ok(mut g) = _p.lock() {
                     if let Some(s) = g.tx.as_mut() {
                         let _ = s.write_all(data);
                     }
@@ -91,6 +93,7 @@ impl SerialBackend {
 
 /// Bind `path` as a unix-socket serial port: one connection at a time is accepted, its bytes are
 /// queued for the guest (rx), and guest output is written back to the stream.
+#[cfg(unix)]
 pub fn unix_serial_backend(path: &str) -> std::io::Result<SerialBackend> {
     let _ = std::fs::remove_file(path);
     if let Some(d) = std::path::Path::new(path).parent() {
@@ -138,6 +141,14 @@ pub fn unix_serial_backend(path: &str) -> std::io::Result<SerialBackend> {
         })?;
     Ok(SerialBackend::Unix(port))
 }
+#[cfg(not(unix))]
+pub fn unix_serial_backend(path: &str) -> std::io::Result<SerialBackend> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("unix-socket serial port {path} is not supported on Windows; use backend = \"console\" or \"file:...\""),
+    ))
+}
+
 
 /// One virtio-serial port.
 pub struct SerialPort {

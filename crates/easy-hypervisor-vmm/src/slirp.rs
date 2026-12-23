@@ -109,6 +109,7 @@ pub struct Slirp {
 
 /// Wait until `fd` is readable (or a short timeout elapses). Used by the nonblocking reader
 /// threads instead of a fixed sleep-poll loop: the thread sleeps in poll(2) and wakes on data.
+#[cfg(unix)]
 fn wait_readable(fd: std::os::unix::io::RawFd, timeout_ms: i32) -> bool {
     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     // SAFETY: pfd is a valid pollfd for the duration of the call.
@@ -122,6 +123,7 @@ impl Slirp {
         let wake_slot: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
         // SAFETY: socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP) returns a new fd or -1; on success we
         // take ownership and wrap it in a UdpSocket (the unprivileged ping socket).
+        #[cfg(unix)]
         let icmp = unsafe {
             let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP);
             if fd >= 0 {
@@ -133,8 +135,14 @@ impl Slirp {
                 None
             }
         };
+        // Windows: unprivileged ICMP datagram sockets are not exposed the same way; non-gateway
+        // pings are answered only for the gateway (same behavior as a host without ping sockets).
+        #[cfg(not(unix))]
+        let icmp: Option<UdpSocket> = None;
         let icmp_enabled = icmp.is_some();
         let icmp_inbox: Arc<Mutex<Vec<(Vec<u8>, Option<SocketAddr>)>>> = Arc::new(Mutex::new(Vec::new()));
+        #[cfg(unix)]
+        #[cfg(unix)]
         if let Some(rs) = icmp.as_ref().and_then(|s| s.try_clone().ok()) {
             let ib = icmp_inbox.clone();
             // The wake callback is installed after construction; the reader thread reads it from the
@@ -295,9 +303,20 @@ impl Slirp {
                             .name("slirp-udp-rx".into())
                             .spawn(move || {
                                 let mut buf = [0u8; 65535];
-                                use std::os::unix::io::AsRawFd;
                                 loop {
-                                    if !wait_readable(rs.as_raw_fd(), 200) { continue; }
+                                    // Readiness wait: poll() on Unix, short backoff on Windows
+                                    // (nonblocking recv_from otherwise).
+                                    #[cfg(unix)]
+                                    let ready = {
+                                        use std::os::unix::io::AsRawFd;
+                                        wait_readable(rs.as_raw_fd(), 200)
+                                    };
+                                    #[cfg(not(unix))]
+                                    let ready = {
+                                        std::thread::sleep(std::time::Duration::from_millis(5));
+                                        true
+                                    };
+                                    if !ready { continue; }
                                     match rs.recv_from(&mut buf) {
                                         Ok((n, _from)) => {
                                             ib.lock()

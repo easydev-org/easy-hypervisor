@@ -13,7 +13,7 @@
 //! their specialised shells (transitional BAR layouts, gpu's Windows subsystem id) while new devices
 //! use these generic wrappers so there is exactly ONE modern-PCI transport implementation.
 
-use std::os::unix::io::RawFd;
+use crate::RawFd;
 
 use vm_memory::GuestMemoryMmap;
 
@@ -99,7 +99,7 @@ pub trait VirtioDevice: Send {
     /// through an ioeventfd.
     fn queue_ready(&mut self, _qidx: usize) {}
     /// Kick eventfds to register as KVM ioeventfds: (queue index, fd). Empty for most devices.
-    fn kick_fds(&self) -> Vec<(u32, std::os::unix::io::RawFd)> {
+    fn kick_fds(&self) -> Vec<(u32, crate::RawFd)> {
         Vec::new()
     }
     /// Call/completion eventfds the run-loop reactor should watch to wake a parked vCPU:
@@ -109,7 +109,7 @@ pub trait VirtioDevice: Send {
         &self,
     ) -> Vec<(
         u32,
-        std::os::unix::io::RawFd,
+        crate::RawFd,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
     )> {
@@ -171,7 +171,7 @@ pub trait VirtioDevice: Send {
     /// Switch queue `q`'s completion eventfd between the reactor path (`on=false`) and a dedicated
     /// direct-irqfd eventfd (`on=true`, returns the raw fd to register with KVM_IRQFD). Returns
     /// None when the switch cannot be made (e.g. back-end not connected).
-    fn set_direct_irq(&mut self, _q: usize, _on: bool) -> Option<std::os::unix::io::RawFd> {
+    fn set_direct_irq(&mut self, _q: usize, _on: bool) -> Option<crate::RawFd> {
         None
     }
     /// The transport attached this device to a virtio-iommu domain as `endpoint`. Devices with an

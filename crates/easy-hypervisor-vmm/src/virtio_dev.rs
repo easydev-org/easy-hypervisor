@@ -17,7 +17,7 @@
 //! trait non-dispatchable). Async/control methods default to no-ops / None, so a simple synchronous
 //! device only implements `read`/`write`.
 
-use std::os::unix::io::RawFd;
+use crate::RawFd;
 use vm_memory::GuestMemoryMmap;
 
 /// The MMIO window length of one virtio-mmio transport (virtio 1.2 §4.2.2).

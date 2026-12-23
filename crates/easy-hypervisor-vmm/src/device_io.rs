@@ -884,11 +884,11 @@ impl Devices {
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::Tpm) => {
-                        #[cfg(feature = "dev-tpm")]
+                        #[cfg(all(feature = "dev-tpm", unix))]
                         if let Some(t) = self.tpm.as_mut() {
                             t.dev_read(addr, data);
                         }
-                        #[cfg(not(feature = "dev-tpm"))]
+                        #[cfg(not(all(feature = "dev-tpm", unix)))]
                         let _ = (addr, data);
                         return ExitAction::Continue;
                     }
@@ -1012,11 +1012,11 @@ impl Devices {
                         return ExitAction::Continue;
                     }
                     Some(crate::mmio_map::MmioDev::Tpm) => {
-                        #[cfg(feature = "dev-tpm")]
+                        #[cfg(all(feature = "dev-tpm", unix))]
                         if let Some(t) = self.tpm.as_mut() {
                             t.dev_write(addr, data);
                         }
-                        #[cfg(not(feature = "dev-tpm"))]
+                        #[cfg(not(all(feature = "dev-tpm", unix)))]
                         let _ = (addr, data);
                         return ExitAction::Continue;
                     }

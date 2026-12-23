@@ -13,8 +13,6 @@
 //! rejected with a clear error rather than mis-read.
 
 use std::fs::File;
-use std::os::unix::fs::FileExt;
-use std::os::unix::io::AsRawFd;
 
 /// One block device backend. All offsets/lengths are in bytes and SECTOR-aligned by the caller.
 pub trait Disk: Send {
@@ -34,12 +32,12 @@ pub trait Disk: Send {
     /// asynchronous (overlapped) I/O. `None` for formats that translate offsets (qcow2) — those keep
     /// the synchronous path. This is the hook that lets a raw disk reach Cloud-Hypervisor-class
     /// throughput at queue depth > 1 by overlapping reads instead of serialising them.
-    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+    fn raw_fd(&self) -> Option<crate::RawFd> {
         None
     }
     /// The O_DIRECT backing fd for a raw image, used only when the guest request is 4 KiB-aligned so
     /// the io_uring read/write can bypass the page cache and run in parallel. None = no fast path.
-    fn raw_fd_direct(&self) -> Option<std::os::unix::io::RawFd> {
+    fn raw_fd_direct(&self) -> Option<crate::RawFd> {
         None
     }
     /// ZERO-COPY read straight into a guest-memory slice (its host pointer), avoiding the
@@ -67,6 +65,7 @@ pub struct RawDisk {
     /// length and offset, so it is used only when the guest request satisfies that (measured: 100% of
     /// virtio-blk 1M requests are 4 KiB aligned); otherwise the buffered `file` is used. None if the
     /// filesystem/open does not support O_DIRECT (then everything stays buffered).
+    #[allow(dead_code)]
     file_direct: Option<File>,
     len: u64,
 }
@@ -89,6 +88,7 @@ impl RawDisk {
         })
     }
 
+    #[cfg(unix)]
     fn reopen_direct(file: &File) -> Option<File> {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
@@ -101,6 +101,11 @@ impl RawDisk {
             .open(real)
             .ok()
     }
+    #[cfg(not(unix))]
+    fn reopen_direct(_file: &File) -> Option<File> {
+        // O_DIRECT is a Linux open flag; Windows uses FILE_FLAG_NO_BUFFERING.
+        None
+    }
 }
 
 impl Disk for RawDisk {
@@ -108,28 +113,34 @@ impl Disk for RawDisk {
         self.len
     }
     fn read_at(&mut self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-        self.file.read_exact_at(buf, offset)
+        crate::sys::read_exact_at(&self.file, buf, offset)
     }
     fn write_at(&mut self, buf: &[u8], offset: u64) -> std::io::Result<()> {
-        self.file.write_all_at(buf, offset)
+        crate::sys::write_all_at(&self.file, buf, offset)
     }
     fn read_into(&mut self, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
         // Single pread straight into the guest pages (dst is the guest memory host range).
-        self.file.read_exact_at(dst, offset)
+        crate::sys::read_exact_at(&self.file, dst, offset)
     }
     fn write_from(&mut self, src: &[u8], offset: u64) -> std::io::Result<()> {
-        self.file.write_all_at(src, offset)
+        crate::sys::write_all_at(&self.file, src, offset)
     }
     fn sync(&mut self) -> std::io::Result<()> {
         self.file.sync_data()
     }
-    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+    #[cfg(unix)]
+    fn raw_fd(&self) -> Option<crate::RawFd> {
+        use std::os::unix::io::AsRawFd;
         Some(self.file.as_raw_fd())
     }
-    fn raw_fd_direct(&self) -> Option<std::os::unix::io::RawFd> {
+    #[cfg(unix)]
+    fn raw_fd_direct(&self) -> Option<crate::RawFd> {
+        use std::os::unix::io::AsRawFd;
         self.file_direct.as_ref().map(|f| f.as_raw_fd())
     }
+    #[cfg(unix)]
     fn discard(&mut self, offset: u64, len: u64) -> std::io::Result<()> {
+        use std::os::unix::io::AsRawFd;
         // FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE; failure is ignored by the caller (advisory).
         const MODE: i32 = 0x01 | 0x02;
         // SAFETY: valid fd; fallocate takes no user pointer; the result is returned, not assumed.
@@ -211,7 +222,7 @@ pub struct Qcow2Disk {
 impl Qcow2Disk {
     pub fn open(file: File) -> std::io::Result<Self> {
         let mut hdr = [0u8; 112];
-        file.read_exact_at(&mut hdr, 0)?;
+        crate::sys::read_exact_at(&file, &mut hdr, 0)?;
         let be = |o: u64, n: usize| -> u64 {
             let mut v = 0u64;
             for i in 0..n {
@@ -295,7 +306,7 @@ impl Qcow2Disk {
         let mut l1 = vec![0u64; l1_size as usize];
         if l1_size > 0 {
             let mut raw = vec![0u8; l1_size as usize * 8];
-            file.read_exact_at(&mut raw, l1_table_offset)?;
+            crate::sys::read_exact_at(&file, &mut raw, l1_table_offset)?;
             for i in 0..l1_size as usize {
                 l1[i] = u64::from_be_bytes([
                     raw[i * 8], raw[i * 8 + 1], raw[i * 8 + 2], raw[i * 8 + 3],
@@ -353,7 +364,7 @@ impl Qcow2Disk {
         }
         let n = self.l2_entries_per_cluster() as usize;
         let mut raw = vec![0u8; n * 8];
-        self.file.read_exact_at(&mut raw, host_cluster)?;
+        crate::sys::read_exact_at(&self.file, &mut raw, host_cluster)?;
         let mut table = vec![0u64; n];
         for i in 0..n {
             table[i] = u64::from_be_bytes([
@@ -383,7 +394,7 @@ impl Qcow2Disk {
         // Cluster-align the append point.
         let aligned = (cur + self.cluster_size - 1) & !(self.cluster_size - 1);
         let zero = vec![0u8; self.cluster_size as usize];
-        self.file.write_all_at(&zero, aligned)?;
+        crate::sys::write_all_at(&self.file, &zero, aligned)?;
         // Bump the refcount of the new host cluster. We keep it simple: refcount tables must be
         // pre-sized; if they are, increment the entry; if the accounting cannot be done safely we still
         // return the cluster (a leaked refcount is corrected by `qemu-img check`, never a corruption of
@@ -406,17 +417,16 @@ impl Qcow2Disk {
             return Ok(());
         }
         let mut te = [0u8; 8];
-        self.file
-            .read_exact_at(&mut te, self.refcount_table_offset + block_index * 8)?;
+        crate::sys::read_exact_at(&self.file, &mut te, self.refcount_table_offset + block_index * 8)?;
         let block_off = u64::from_be_bytes(te);
         if block_off == 0 {
             return Ok(());
         } // table not populated for this block; skip (leak, not corruption)
         let ent_off = block_off + offset_in_block * 2;
         let mut cur = [0u8; 2];
-        self.file.read_exact_at(&mut cur, ent_off)?;
+        crate::sys::read_exact_at(&self.file, &mut cur, ent_off)?;
         let v = u16::from_be_bytes(cur).saturating_add(1);
-        self.file.write_all_at(&v.to_be_bytes(), ent_off)?;
+        crate::sys::write_all_at(&self.file, &v.to_be_bytes(), ent_off)?;
         Ok(())
     }
 
@@ -457,7 +467,7 @@ impl Qcow2Disk {
             // bytes from `coffset` directly.
             let comp_len = ((csize_512 + 1) * 512) as usize;
             let mut comp = vec![0u8; comp_len];
-            self.file.read_exact_at(&mut comp, coffset)?;
+            crate::sys::read_exact_at(&self.file, &mut comp, coffset)?;
             let decompressed: Vec<u8> = if self.compression_type == 1 {
                 #[cfg(feature = "disk-qcow2-zstd")]
                 {
@@ -544,7 +554,7 @@ impl Qcow2Disk {
         if host == 0 {
             return Ok(());
         }
-        self.file.read_exact_at(out, host + off_in_cluster)?;
+        crate::sys::read_exact_at(&self.file, out, host + off_in_cluster)?;
         Ok(())
     }
 }
@@ -594,9 +604,9 @@ impl Disk for Qcow2Disk {
             if !self.load_l2(l1)? {
                 let new_l2 = self.alloc_cluster()?;
                 let zero = vec![0u8; self.cluster_size as usize];
-                self.file.write_all_at(&zero, new_l2)?;
+                crate::sys::write_all_at(&self.file, &zero, new_l2)?;
                 self.l1[l1 as usize] = new_l2 | L2_E_OFLAG;
-                self.file.write_all_at(
+                crate::sys::write_all_at(&self.file, 
                     &self.l1[l1 as usize].to_be_bytes(),
                     self.l1_table_offset + l1 * 8,
                 )?;
@@ -630,9 +640,9 @@ impl Disk for Qcow2Disk {
                 if !whole {
                     old_data[off_in as usize..off_in as usize + n]
                         .copy_from_slice(&buf[done..done + n]);
-                    self.file.write_all_at(&old_data, host)?;
+                    crate::sys::write_all_at(&self.file, &old_data, host)?;
                 } else {
-                    self.file.write_all_at(&buf[done..done + n], host)?;
+                    crate::sys::write_all_at(&self.file, &buf[done..done + n], host)?;
                 }
                 let newe = host | L2_E_OFLAG;
                 let l2_off = {
@@ -642,16 +652,15 @@ impl Disk for Qcow2Disk {
                     })? = newe;
                     t.host_cluster
                 };
-                self.file
-                    .write_all_at(&newe.to_be_bytes(), l2_off + l2 * 8)?;
+                crate::sys::write_all_at(&self.file, &newe.to_be_bytes(), l2_off + l2 * 8)?;
             } else if !whole {
                 // Standard allocated cluster, partial write: read-modify-write in place.
                 let mut cluster = vec![0u8; self.cluster_size as usize];
-                self.file.read_exact_at(&mut cluster, host)?;
+                crate::sys::read_exact_at(&self.file, &mut cluster, host)?;
                 cluster[off_in as usize..off_in as usize + n].copy_from_slice(&buf[done..done + n]);
-                self.file.write_all_at(&cluster, host)?;
+                crate::sys::write_all_at(&self.file, &cluster, host)?;
             } else {
-                self.file.write_all_at(&buf[done..done + n], host)?;
+                crate::sys::write_all_at(&self.file, &buf[done..done + n], host)?;
             }
             done += n;
         }

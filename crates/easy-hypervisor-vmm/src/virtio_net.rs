@@ -128,6 +128,7 @@ pub struct VirtioNetMmio {
     /// Real host TAP backend (qemu `-netdev tap`). When `Some`, TX frames go out the tap and a reader
     /// thread feeds received frames into `rx_inbox`; when `None`, the device is the slirp-like loopback
     /// (DHCP/ARP answered in-process), which is what boots a guest with no host privileges.
+    #[cfg(unix)]
     pub(super) tap: Option<super::tap::Tap>,
     /// Frames received from the tap by the reader thread, waiting for `process_rx` to hand them to the
     /// guest. Shared with the reader thread (Arc<Mutex>); when tap is None this stays empty.
@@ -162,6 +163,7 @@ impl VirtioNetMmio {
             gsi,
             irq_pending: false,
             deassert: false,
+            #[cfg(unix)]
             tap: None,
             rx_inbox: None,
             forwarder: None,
@@ -224,6 +226,7 @@ impl VirtioNetMmio {
     /// Attach a real TAP backend. TX frames are written to `tap`; a background reader thread (spawned
     /// by the caller with `spawn_tap_reader`) delivers received frames into `rx_inbox`. `mac` overrides
     /// the config-space MAC so the guest's NIC has the same address the host bridge/DHCP expects.
+    #[cfg(unix)]
     pub fn attach_tap(&mut self, tap: super::tap::Tap) {
         self.tap = Some(tap);
         self.rx_inbox = Some(std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())));
@@ -448,7 +451,11 @@ impl VirtioNetMmio {
                         }
                     }
                 }
+                #[allow(unused_mut)]
+                let mut tap_handled = false;
+                #[cfg(unix)]
                 if let Some(tap) = self.tap.as_ref() {
+                    tap_handled = true;
                     // REAL TAP: the host bridge is the wire. Send the frame out; the reader thread
                     // brings replies back. We do NOT synthesise DHCP/ARP here — a real DHCP server
                     // lives on the bridge, and answering in-process would fight it.
@@ -461,6 +468,9 @@ impl VirtioNetMmio {
                         }
                         Err(e) => tracing::warn!(err = %e, "NET tap write failed"),
                     }
+                }
+                if tap_handled {
+                    // Written to the host TAP; nothing else to do.
                 } else if self
                     .forwarder
                     .as_mut()
@@ -1332,6 +1342,7 @@ mod tests {
         // 12-byte virtio-net header followed by the frame, and a used entry must be posted.
         let mem = mem();
         let mut d = dev();
+        #[cfg(unix)]
         d.attach_tap(super::super::tap::Tap::dummy_for_test()); // sets rx_inbox
                                                                 // program RX queue 0: num 8, addr table, one avail buffer
         const DESC: u64 = 0x2000;

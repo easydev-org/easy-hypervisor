@@ -101,9 +101,51 @@ struct Conn {
     to_host: VecDeque<u8>,
     /// Bytes read from the host, waiting for guest rx buffers.
     to_guest: VecDeque<u8>,
-    stream: Option<std::os::unix::net::UnixStream>,
+    stream: Option<HostSock>,
     closed: bool,
     reset: bool,
+}
+
+/// Host-side stream to the vsock backend (TCP on all platforms; Unix sockets on Unix).
+pub enum HostSock {
+    Tcp(std::net::TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl std::io::Read for HostSock {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            HostSock::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            HostSock::Unix(s) => s.read(buf),
+        }
+    }
+}
+impl std::io::Write for HostSock {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            HostSock::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            HostSock::Unix(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            HostSock::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            HostSock::Unix(s) => s.flush(),
+        }
+    }
+}
+impl HostSock {
+    fn try_clone(&self) -> std::io::Result<HostSock> {
+        match self {
+            HostSock::Tcp(s) => s.try_clone().map(HostSock::Tcp),
+            #[cfg(unix)]
+            HostSock::Unix(s) => s.try_clone().map(HostSock::Unix),
+        }
+    }
 }
 
 /// virtio-vsock core.
@@ -160,20 +202,16 @@ impl VirtioVsockCore {
         }
     }
 
-    fn connect(&self) -> std::io::Result<std::os::unix::net::UnixStream> {
+    fn connect(&self) -> std::io::Result<HostSock> {
         match &self.target {
-            ForwardTarget::Tcp(addr) => {
-                let s = std::net::TcpStream::connect(addr)?;
-                // SAFETY: from_raw_fd takes ownership of a valid connected fd; the TcpStream is
-                // forgotten so the fd is not closed twice.
-                let fd = {
-                    use std::os::unix::io::IntoRawFd;
-                    s.into_raw_fd()
-                };
-                // SAFETY: fd is a live socket fd owned by us.
-                Ok(unsafe { <std::os::unix::net::UnixStream as std::os::unix::io::FromRawFd>::from_raw_fd(fd) })
-            }
-            ForwardTarget::Unix(path) => std::os::unix::net::UnixStream::connect(path),
+            ForwardTarget::Tcp(addr) => Ok(HostSock::Tcp(std::net::TcpStream::connect(addr)?)),
+            #[cfg(unix)]
+            ForwardTarget::Unix(path) => std::os::unix::net::UnixStream::connect(path).map(HostSock::Unix),
+            #[cfg(not(unix))]
+            ForwardTarget::Unix(path) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("unix socket vsock target {} is not supported on Windows; use tcp:<ip:port>", path.display()),
+            )),
         }
     }
 

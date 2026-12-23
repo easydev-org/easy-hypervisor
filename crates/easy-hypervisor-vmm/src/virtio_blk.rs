@@ -114,6 +114,7 @@ const VIRTQ_DESC_F_INDIRECT: u16 = 4; // descriptor points at a table of descrip
 #[cfg(test)]
 const VIRTQ_DESC_F_NEXT2: u16 = 1; // VIRTQ_DESC_F_NEXT (test helper: chain within a table)
 
+#[cfg(unix)]
 const QUEUE_MAX: u32 = virtio_ring::QUEUE_MAX as u32;
 
 /// State of the one queue this transport exposes: the shared ring (desc/avail/used + ready) built
@@ -142,18 +143,22 @@ pub struct VirtioBlkMmio {
     /// (the guest keeps running and posts more requests -> real queue depth), and `poll()` reaps ready
     /// completions each run-loop iteration, posting used entries + raising the IRQ. CH/FC do exactly
     /// this; serial pread made qd>=16 6x slower than CH because depth never materialised.
+    #[cfg(unix)]
     uring: Option<Box<io_uring::IoUring>>,
     /// An eventfd registered with io_uring (fires on every CQE). The VM's epoll thread watches it and
     /// kicks the vCPU out of KVM_RUN so `poll()` can post the completion + IRQ. This is what lets an
     /// I/O-bound guest parked in HLT wake exactly when its read finishes (no timer-latency stall).
-    pod: Option<vmm_sys_util::eventfd::EventFd>,
+    #[cfg(unix)]
+    pod: Option<crate::sys::EventFd>,
     /// In-flight requests, keyed by descriptor head (matched from the CQE's user_data). io_uring does
     /// not guarantee completion order equals submission order, so we match on the head explicitly.
+    #[cfg(unix)]
     inflight: Vec<InflightReq>,
     pub worker: Option<crate::virtio_blk_worker::BlkWorker>,
 }
 
 /// One outstanding io_uring request awaiting completion, in submission order.
+#[cfg(unix)]
 struct InflightReq {
     head: u16,
     status_addr: u64,
@@ -174,8 +179,11 @@ impl VirtioBlkMmio {
             gsi,
             irq_pending: false,
             deassert: false,
+            #[cfg(unix)]
             uring: None,
+            #[cfg(unix)]
             inflight: Vec::new(),
+            #[cfg(unix)]
             pod: None,
             worker: None,
         })
@@ -196,7 +204,7 @@ impl VirtioBlkMmio {
         (self.tp.queue_sel as usize).min(self.queues.len().saturating_sub(1))
     }
 
-    pub fn worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> {
+    pub fn worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> {
         self.disk.raw_fd().map(|fd| (fd, self.disk.raw_fd_direct()))
     }
     pub fn install_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) {
@@ -377,14 +385,19 @@ impl VirtioBlkMmio {
         // iteration. That is what lets queue depth actually form (serial pread made qd>=16 6x slower
         // than CH). If io_uring is unavailable (qcow2, or ring create failed), we fall back to the
         // synchronous drain, which is still correct — just not overlapped.
-        if self.uring.is_none() {
-            self.ensure_uring();
+        #[cfg(unix)]
+        {
+            if self.uring.is_none() {
+                self.ensure_uring();
+            }
+            if self.uring.is_some() {
+                self.submit_async(qi, mem);
+            } else {
+                self.process_sync(qi, mem);
+            }
         }
-        if self.uring.is_some() {
-            self.submit_async(qi, mem);
-        } else {
-            self.process_sync(qi, mem);
-        }
+        #[cfg(not(unix))]
+        self.process_sync(qi, mem);
     }
 
     #[allow(dead_code)]
@@ -393,6 +406,7 @@ impl VirtioBlkMmio {
     }
 
     /// Lazily create the io_uring if the disk is a raw file. qcow2 (raw_fd()==None) stays synchronous.
+    #[cfg(unix)]
     fn ensure_uring(&mut self) {
         // io_uring async block I/O is ENABLED by default (overlapping pread/pwrite gives queue depth
         // for bulk sequential I/O). It is correct now that the HLT-vCPU wake is fixed: on an io_uring
@@ -409,8 +423,7 @@ impl VirtioBlkMmio {
             if let Ok(r) = io_uring::IoUring::new(QUEUE_MAX as u32) {
                 // Register a completion eventfd so the epoll thread can wake the vCPU the instant I/O
                 // finishes (otherwise an HLT-parked I/O-bound guest waits for its timer tick).
-                if let Ok(efd) = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
-                    use std::os::unix::io::AsRawFd;
+                if let Ok(efd) = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK) {
                     if r.submitter().register_eventfd(efd.as_raw_fd()).is_ok() {
                         self.pod = Some(efd);
                     }
@@ -420,10 +433,13 @@ impl VirtioBlkMmio {
         }
     }
 
+    #[cfg(not(unix))]
+    fn ensure_uring(&mut self) {}
+
     /// The io_uring completion eventfd, if async I/O is active. The VM's epoll thread watches it so a
     /// completion kicks the vCPU out of KVM_RUN. `None` on the synchronous (qcow2/no-uring) path.
-    pub fn wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
-        use std::os::unix::io::AsRawFd;
+    #[cfg(unix)]
+    pub fn wake_fd(&self) -> Option<crate::RawFd> {
         // A worker owns its own io_uring and injects completion IRQs via the GSI irqfd from its thread,
         // so the reactor must NOT also watch a completion eventfd (there is none). None = reactor only
         // waits on the generic wake eventfd.
@@ -431,6 +447,12 @@ impl VirtioBlkMmio {
             return None;
         }
         self.pod.as_ref().map(|e| e.as_raw_fd())
+    }
+
+    /// Windows: no io_uring, so the device is always synchronous and the reactor has no blk fd.
+    #[cfg(not(unix))]
+    pub fn wake_fd(&self) -> Option<crate::RawFd> {
+        None
     }
 
     /// Create the io_uring + completion eventfd now (called once at VM start, before the epoll thread is
@@ -456,9 +478,15 @@ impl VirtioBlkMmio {
         }
     }
 
+    #[cfg(not(unix))]
+    pub fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
+        false
+    }
+
     /// Reap io_uring completions (non-blocking), post used entries + IRQ, and if the ring has room,
     /// submit any chains the guest posted while we were in KVM_RUN. Called each run-loop iteration.
     /// Returns true if it did any work (useful to skip a pointless KVM_RUN).
+    #[cfg(unix)]
     pub fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
         if self.worker.is_some() { return false; }
         let Some(ring) = self.uring.as_mut() else {
@@ -517,12 +545,14 @@ impl VirtioBlkMmio {
         did
     }
 
+    #[cfg(unix)]
     /// True if the guest has posted new avail entries we have not yet consumed.
     fn queue_has_avail<M: GuestMem>(&self, qi: usize, mem: &M) -> bool {
         let mut rq = self.queues[qi].clone();
         rq.has_avail(mem)
     }
 
+    #[cfg(unix)]
     /// Submit all currently-available IN/OUT chains to io_uring without waiting. Anything we cannot do
     /// as a single overlapped pread/pwrite (multi-desc, fragmented, flush/discard/get-id) is served
     /// synchronously and completed immediately.
@@ -609,10 +639,11 @@ impl VirtioBlkMmio {
         self.flush();
     }
 
+    #[cfg(unix)]
     /// Push one pread/pwrite SQE. Returns false if the submission queue is full. `user_data` is set to
     /// the descriptor head so the completion can be matched to its request exactly (io_uring does not
     /// guarantee completion order equals submission order).
-    fn push_sqe(&mut self, fd: std::os::unix::io::RawFd, ptr: *mut u8, len: u32, off: u64, write: bool, head: u16) -> bool {
+    fn push_sqe(&mut self, fd: crate::RawFd, ptr: *mut u8, len: u32, off: u64, write: bool, head: u16) -> bool {
         let Some(ring) = self.uring.as_mut() else {
             return false;
         };
@@ -629,6 +660,7 @@ impl VirtioBlkMmio {
         r.is_ok()
     }
 
+    #[cfg(unix)]
     /// Submit all queued SQEs to the kernel.
     fn flush(&mut self) {
         if let Some(ring) = self.uring.as_mut() {
@@ -637,6 +669,7 @@ impl VirtioBlkMmio {
     }
 
     /// Post a used entry immediately (for chains served synchronously inside submit_async/poll).
+    #[allow(dead_code)]
     fn complete_inline<M: GuestMem>(&mut self, qi: usize, mem: &M, head: u16, used: u32) {
         let qi = qi.min(self.queues.len().saturating_sub(1));
         let mut rq = std::mem::take(&mut self.queues[qi]);
@@ -830,8 +863,8 @@ impl MmioVirtio for VirtioBlkMmio {
     fn take_worker_irq(&mut self) -> bool { VirtioBlkMmio::take_worker_irq(self) }
     fn wants_poll(&self) -> bool { true }
     fn poll(&mut self, mem: &vm_memory::GuestMemoryMmap) { VirtioBlkMmio::poll(self, mem); }
-    fn wake_fd(&self) -> Option<std::os::unix::io::RawFd> { VirtioBlkMmio::wake_fd(self) }
-    fn worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> { VirtioBlkMmio::worker_fds(self) }
+    fn wake_fd(&self) -> Option<crate::RawFd> { VirtioBlkMmio::wake_fd(self) }
+    fn worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> { VirtioBlkMmio::worker_fds(self) }
     fn init_async(&mut self) { VirtioBlkMmio::init_async(self) }
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let mut w = crate::snapshot::W::new();

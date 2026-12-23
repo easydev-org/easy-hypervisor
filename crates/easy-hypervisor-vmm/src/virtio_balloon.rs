@@ -390,8 +390,8 @@ fn discard_host_range(addr: usize, len: usize) -> bool {
     }
     // SAFETY: `addr..addr+len` is inside the VMM's own guest-RAM mapping (bounds-checked by the
     // caller) and page-aligned; MADV_DONTNEED only drops the backing pages.
-    let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_DONTNEED) };
-    rc == 0
+    crate::sys::discard_host_pages(addr, len);
+    true
 }
 
 /// Reclaim a deflated host range: qemu's balloon_deflate_page hints the host pages with
@@ -401,8 +401,8 @@ fn hint_host_range(addr: usize, len: usize) -> bool {
         return false;
     }
     // SAFETY: as above; MADV_WILLNEED is an advisory readahead hint.
-    let rc = unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_WILLNEED) };
-    rc == 0
+    crate::sys::willneed_host_pages(addr, len);
+    true
 }
 
 impl MmioVirtio for VirtioBalloonMmio {

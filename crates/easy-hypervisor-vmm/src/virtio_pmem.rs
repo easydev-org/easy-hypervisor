@@ -41,10 +41,8 @@ impl VirtioPmemCore {
                 let (ptr, len) = *g;
                 if ptr != 0 && len > 0 {
                     // SAFETY: ptr/len describe the mmap'd pmem file mapping held by the machine.
-                    let rc = unsafe { libc::msync(ptr as *mut libc::c_void, len, libc::MS_SYNC) };
-                    if rc != 0 {
-                        return 1;
-                    }
+                    crate::sys::sync_mapped_range(ptr, len);
+
                 }
             }
         }

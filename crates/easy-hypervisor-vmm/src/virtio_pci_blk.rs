@@ -148,7 +148,7 @@ pub struct VirtioPciBlk {
     /// Direct-irqfd eventfd for the worker (created by `set_direct_irq(true)`, its fd handed to the
     /// worker through `worker.shared.direct_irq_fd`; KVM injects the guest's MSI-X directly). Kept
     /// alive for the device lifetime so a worker write racing a route teardown never hits a reused fd.
-    direct_irq_efd: Option<vmm_sys_util::eventfd::EventFd>,
+    direct_irq_efd: Option<crate::sys::EventFd>,
     /// True while the direct-irqfd route is active (the worker signals `direct_irq_efd`).
     direct_irq_on: bool,
     /// GSI the legacy INTx line asserts on (ACPI _PRT dev 2 pin INTA).
@@ -494,13 +494,13 @@ impl PciDeviceInfo for VirtioPciBlk {
         }
         false
     }
-    fn blk_worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> {
+    fn blk_worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> {
         self.worker_fds()
     }
     fn install_blk_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) {
         self.install_worker(w);
     }
-    fn pci_ioevent_specs(&self) -> Vec<(u8, u64, u32, std::os::unix::io::RawFd)> {
+    fn pci_ioevent_specs(&self) -> Vec<(u8, u64, u32, crate::RawFd)> {
         // Works for both modern (BAR0 notify window at 0x1000) and transitional (BAR1 notify at
         // 0x1000) shapes; the worker only exists on raw disks with modern or transitional layout.
         if self.worker.is_none() || self.legacy_mode {
@@ -536,18 +536,17 @@ impl PciDeviceInfo for VirtioPciBlk {
             self.msix_function_mask,
         )]
     }
-    fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<std::os::unix::io::RawFd> {
-        use std::os::unix::io::AsRawFd;
+    fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<crate::RawFd> {
         if q != 0 || self.worker.is_none() {
             return None;
         }
         let w = self.worker.as_ref()?;
         if on {
             if self.direct_irq_efd.is_none() {
-                self.direct_irq_efd = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).ok();
+                self.direct_irq_efd = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK).ok();
             }
             let fd = self.direct_irq_efd.as_ref()?.as_raw_fd();
-            w.shared.direct_irq_fd.store(fd, std::sync::atomic::Ordering::Release);
+            w.shared.direct_irq_fd.store(fd as i32, std::sync::atomic::Ordering::Release);
             self.direct_irq_on = true;
             Some(fd)
         } else {
@@ -976,7 +975,7 @@ impl VirtioPciBlk {
     }
 
     /// The backing fd pair (buffered, optional O_DIRECT) for the dedicated io_uring worker.
-    pub fn worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> {
+    pub fn worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> {
         self.disk.raw_fd().map(|fd| (fd, self.disk.raw_fd_direct()))
     }
 

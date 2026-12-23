@@ -655,12 +655,12 @@ pub trait PciDeviceInfo: Send {
     }
     /// Register KVM ioeventfds for async PCI queues once the device's BAR is programmed. Specs are
     /// (bar index, offset in BAR, datamatch, raw eventfd) — same shape as `ioevent_specs`.
-    fn pci_ioevent_specs(&self) -> Vec<(u8, u64, u32, std::os::unix::io::RawFd)> {
+    fn pci_ioevent_specs(&self) -> Vec<(u8, u64, u32, crate::RawFd)> {
         Vec::new()
     }
     /// Backing fd pair (buffered, optional O_DIRECT) for a device that runs on a dedicated io_uring
     /// worker (PCI virtio-blk). Default: none.
-    fn blk_worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> {
+    fn blk_worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> {
         None
     }
     /// Install the dedicated block worker (PCI virtio-blk). Default: ignore.
@@ -671,7 +671,7 @@ pub trait PciDeviceInfo: Send {
     /// `(bar index, offset within the BAR, datamatch value, raw eventfd)`. Devices whose data plane
     /// runs in an external process (vhost-user) return their per-queue kick fds here so a guest
     /// notify signals the back-end directly without a vmexit.
-    fn ioevent_specs(&self) -> Vec<(u8, u64, u32, std::os::unix::io::RawFd)> {
+    fn ioevent_specs(&self) -> Vec<(u8, u64, u32, crate::RawFd)> {
         Vec::new()
     }
 
@@ -681,7 +681,7 @@ pub trait PciDeviceInfo: Send {
         &self,
     ) -> Vec<(
         u32,
-        std::os::unix::io::RawFd,
+        crate::RawFd,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
     )> {
@@ -706,7 +706,7 @@ pub trait PciDeviceInfo: Send {
     }
     /// Switch queue `q`'s completion eventfd to/from direct KVM IRQFD delivery (returns the fd to
     /// register when `on`, None on failure/unsupported).
-    fn set_direct_irq(&mut self, _q: usize, _on: bool) -> Option<std::os::unix::io::RawFd> {
+    fn set_direct_irq(&mut self, _q: usize, _on: bool) -> Option<crate::RawFd> {
         None
     }
     /// Monotonic generation of the device's MSI-X configuration; bumped on guest MSI-X writes so the

@@ -10,7 +10,8 @@
 //! handler (a signal handler cannot carry user data); it is installed per VM via
 //! [`VmContext::install_signal_handlers`] and only stores a shutdown flag + ticks the registered BSP.
 
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Per-VM control state. One instance per running VM; all fields are interior-mutable so the
@@ -80,10 +81,13 @@ pub struct VmContext {
     /// threads (net/serial/vsock/snd pacing/blk worker) call `notify_wake()`, which signals this
     /// object; the run-loop reactor awaits it in its `tokio::select!` alongside the wake eventfds.
     pub(crate) host_work: OnceLock<crate::defer::EventSignal>,
-    /// Event-driven wake eventfd (input/net/serial producers write, the reactor reads).
-    pub(crate) wake_fd: OnceLock<std::os::unix::io::RawFd>,
-    /// Dedicated wake eventfd for the split-mode PIT timer thread (separate from `wake_fd`).
-    pub(crate) pit_wake_fd: OnceLock<std::os::unix::io::RawFd>,
+    /// Event-driven wake event (input/net/serial producers write, the reactor reads).
+    pub(crate) wake_fd: OnceLock<crate::sys::EventFd>,
+    /// Dedicated wake event for the split-mode PIT timer thread (separate from `wake_fd`).
+    pub(crate) pit_wake_fd: OnceLock<crate::sys::EventFd>,
+    /// Backend-provided "kick all vCPUs out of the guest run" callback (WHPX: WHvCancelRunVirtualProcessor;
+    /// KVM keeps using the direct signal path below). Installed by the vCPU run loop via `set_kick`.
+    pub(crate) kick_cb: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Per-VM snapshot request / result slot (requested from the control thread, serviced by the
     /// BSP loop which owns the vCPU handles).
     pub(crate) snap: Mutex<Option<SnapSlot>>,
@@ -140,21 +144,50 @@ impl VmContext {
             host_work: OnceLock::new(),
             wake_fd: OnceLock::new(),
             pit_wake_fd: OnceLock::new(),
+            kick_cb: OnceLock::new(),
             snap: Mutex::new(None),
             snap_host: Mutex::new(None),
             mperf_fix: AtomicBool::new(false),
         }
     }
 
-    /// Kick the BSP out of the backend run loop with a direct SIGUSR1. No-op before the run loop
-    /// records its tid.
+    /// Install the backend's "kick every vCPU out of the guest run" callback (WHPX cancellation /
+    /// KVM signal). Idempotent.
+    pub fn set_kick(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.kick_cb.set(cb);
+    }
+
+    /// Kick one vCPU thread out of the guest run.
+    fn kick_tid(&self, t: u64) {
+        if t == 0 {
+            return;
+        }
+        if let Some(cb) = self.kick_cb.get() {
+            cb();
+            return;
+        }
+        #[cfg(unix)]
+        unsafe {
+            // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+        }
+    }
+
+    /// Kick the BSP out of the backend run loop. No-op before the run loop records its tid.
     pub fn kick_bsp(&self) {
         let t = self.bsp_tid.load(Ordering::Relaxed);
-        if t != 0 {
-            // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
-            unsafe {
-                libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
-            }
+        self.kick_tid(t);
+    }
+
+    /// Kick every registered AP vCPU thread.
+    fn kick_aps(&self) {
+        let tids: Vec<u64> = self
+            .ap_tids
+            .lock()
+            .map(|g| g.iter().copied().collect())
+            .unwrap_or_default();
+        for t in tids {
+            self.kick_tid(t);
         }
     }
 
@@ -163,17 +196,13 @@ impl VmContext {
         self.host_work.get_or_init(crate::defer::EventSignal::new).clone()
     }
 
-    /// Notify the VMM that an input/net/serial event is pending (completion future + eventfd).
+    /// Notify the VMM that an input/net/serial event is pending (completion future + wake event).
     pub fn notify_wake(&self) {
         if let Some(sig) = self.host_work.get() {
             sig.signal();
         }
-        if let Some(&fd) = self.wake_fd.get() {
-            let one = 1u64.to_ne_bytes();
-            // SAFETY: fd is a valid eventfd owned by the VM; write of 8 bytes is the eventfd protocol.
-            unsafe {
-                libc::write(fd, one.as_ptr() as *const _, 8);
-            }
+        if let Some(ev) = self.wake_fd.get() {
+            crate::sys::write_event(ev.as_raw_fd());
         }
     }
 
@@ -192,64 +221,40 @@ impl VmContext {
         Arc::new(move || c.notify_wake())
     }
 
-    /// Create the dedicated split-mode PIT wake eventfd (idempotent).
-    pub fn init_pit_wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
-        if let Some(&fd) = self.pit_wake_fd.get() {
-            return Some(fd);
+    /// Create the dedicated split-mode PIT wake event (idempotent).
+    pub fn init_pit_wake_fd(&self) -> Option<crate::RawFd> {
+        if let Some(ev) = self.pit_wake_fd.get() {
+            return Some(ev.as_raw_fd());
         }
-        // SAFETY: eventfd(2) with valid flags returns a new fd or -1.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if fd < 0 {
-            return None;
-        }
-        let _ = self.pit_wake_fd.set(fd);
-        Some(fd)
+        let ev = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK).ok()?;
+        let raw = ev.as_raw_fd();
+        let _ = self.pit_wake_fd.set(ev);
+        Some(raw)
     }
 
     /// Wake the split-mode PIT timer thread (guest wrote a PIT port so the channel may be armed).
     pub fn notify_pit_wake(&self) {
-        if let Some(&fd) = self.pit_wake_fd.get() {
-            let one = 1u64.to_ne_bytes();
-            // SAFETY: fd is our valid eventfd; 8-byte write is the eventfd protocol.
-            unsafe {
-                libc::write(fd, one.as_ptr() as *const _, 8);
-            }
+        if let Some(ev) = self.pit_wake_fd.get() {
+            crate::sys::write_event(ev.as_raw_fd());
         }
     }
 
     /// Block the PIT timer thread until notified via `pit_wake_fd`, timeout, or shutdown.
     pub fn wait_pit_wake_or_timeout(&self, timeout: std::time::Duration) {
-        let Some(&fd) = self.pit_wake_fd.get() else {
+        let Some(ev) = self.pit_wake_fd.get() else {
             std::thread::sleep(timeout);
             return;
         };
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
-        // SAFETY: pfd is a valid pollfd for the lifetime of the call; poll(2) only reads/writes it.
-        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            let mut buf = [0u8; 8];
-            // SAFETY: read from our own eventfd into a local 8-byte buffer (drains the counter).
-            unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, 8) };
-        }
+        crate::sys::wait_event_timeout(ev.as_raw_fd(), timeout);
     }
 
     /// Guest requested a system reset (0xCF9): bump the generation and wake every AP.
     pub fn request_reset(&self) {
         self.reset_requested.store(true, Ordering::SeqCst);
         self.reset_gen.fetch_add(1, Ordering::SeqCst);
-        if let Ok(tids) = self.ap_tids.lock() {
-            for &t in tids.iter() {
-                if t != 0 {
-                    // SAFETY: t came from an AP thread's pthread_self(); pthread_kill only signals it.
-                    unsafe {
-                        libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
-                    }
-                }
-            }
-        }
+        self.kick_aps();
         // ALSO kick the BSP: the 0xCF9 write can come from an AP while the BSP spins in the old
-        // kernel with interrupts disabled; without a signal the BSP never leaves KVM_RUN, never
+        // kernel with interrupts disabled; without a wake the BSP never leaves the guest run, never
         // sees reset_requested, and the VM hangs with half the CPUs reset.
         self.kick_bsp();
     }
@@ -277,17 +282,8 @@ impl VmContext {
     pub fn pause_vm(&self) {
         self.paused.store(true, Ordering::SeqCst);
         self.kick_bsp();
-        // Also interrupt parked APs so they leave KVM_RUN and see the pause flag.
-        if let Ok(tids) = self.ap_tids.lock() {
-            for &t in tids.iter() {
-                if t != 0 {
-                    // SAFETY: t came from an AP thread's pthread_self(); pthread_kill only signals it.
-                    unsafe {
-                        libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
-                    }
-                }
-            }
-        }
+        // Also interrupt parked APs so they leave the guest run and see the pause flag.
+        self.kick_aps();
     }
 
     /// Wake a paused BSP loop (new snapshot request arrived).
@@ -331,19 +327,10 @@ impl VmContext {
     pub fn resume_vm(&self) {
         self.paused.store(false, Ordering::SeqCst);
         self.wake_paused();
-        // Kick the BSP out of KVM_RUN once so the loop runs `on_interrupt` -> `drive_irq_lines`
+        // Kick the BSP out of the guest run once so the loop runs `on_interrupt` -> `drive_irq_lines`
         // (pumps queued RX frames such as the post-restore RST and raises their IRQ).
         self.kick_bsp();
-        if let Ok(tids) = self.ap_tids.lock() {
-            for &t in tids.iter() {
-                if t != 0 {
-                    // SAFETY: t came from an AP thread's pthread_self(); pthread_kill only signals it.
-                    unsafe {
-                        libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
-                    }
-                }
-            }
-        }
+        self.kick_aps();
     }
 
     /// Last sampled guest RIP/CR3 (diagnostic; populated when EHYP_RIP_SAMPLE is on, else 0).
@@ -469,8 +456,35 @@ pub fn install_signal_handlers(ctx: &Arc<VmContext>) {
     }
 }
 
-#[cfg(not(unix))]
-pub fn install_signal_handlers(_ctx: &Arc<VmContext>) {}
+/// Windows: Ctrl+C / Ctrl+Break (and console close) set the process shutdown flag so `serve`'s loop
+/// and the vCPU reactor notice a stop request. The handler only uses atomics (async-safe enough for
+/// a console control handler).
+#[cfg(windows)]
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
+    // CTRL_C_EVENT=0, CTRL_BREAK_EVENT=1, CTRL_CLOSE_EVENT=2, CTRL_LOGOFF_EVENT=5, CTRL_SHUTDOWN_EVENT=6
+    PROCESS_SHUTDOWN.store(true, Ordering::SeqCst);
+    let p = SIG_CTX.load(Ordering::SeqCst);
+    if !p.is_null() {
+        let ctx = unsafe { &*p };
+        ctx.shutdown.store(true, Ordering::SeqCst);
+    }
+    1 // handled
+}
+
+#[cfg(windows)]
+pub fn install_signal_handlers(ctx: &Arc<VmContext>) {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    // Keep the latest context pinned for the console handler; previous leaked pointers are tiny
+    // and only exist across repeated installs (one per process in practice).
+    let prev = SIG_CTX.swap(Arc::into_raw(ctx.clone()) as *mut VmContext, Ordering::SeqCst);
+    if !prev.is_null() && prev as *const VmContext != Arc::as_ptr(ctx) {
+        drop(unsafe { Arc::from_raw(prev) });
+    }
+    // SAFETY: the handler is a valid extern "system" fn; registering it is idempotent.
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+    }
+}
 
 #[cfg(test)]
 mod tests {

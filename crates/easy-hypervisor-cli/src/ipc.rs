@@ -25,14 +25,20 @@
 //! implementation for `agent.sock` and `supervise.sock`. There is no legacy/bare-JSON fallback:
 //! a peer that does not speak `EHYP-IPC/1` is rejected with a protocol error.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
+#[cfg(unix)]
+use std::io::Write;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+#[cfg(unix)]
+use tokio::io::AsyncWriteExt;
 
 /// Wire prefix and version. Bumping the version is a breaking change.
+#[allow(dead_code)]
 pub(crate) const PROTO: &str = "EHYP-IPC/1";
 /// Largest payload we will read in one frame (2 MiB: JSON control payloads are tiny).
+#[allow(dead_code)]
 pub(crate) const MAX_PAYLOAD: usize = 2 << 20;
 
 /// One decoded request or reply.
@@ -45,9 +51,11 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+#[allow(dead_code)]
     pub(crate) fn request(id: u64, op: &str, payload: Vec<u8>) -> Frame {
         Frame { id, op: op.to_string(), payload, ok: true }
     }
+#[allow(dead_code)]
     pub(crate) fn reply(id: u64, ok: bool, payload: Vec<u8>) -> Frame {
         Frame { id, op: "reply".to_string(), payload, ok }
     }
@@ -57,6 +65,7 @@ impl Frame {
 }
 
 /// Encode one frame as header + payload bytes.
+#[allow(dead_code)]
 pub(crate) fn encode(f: &Frame) -> Vec<u8> {
     // Error replies carry the "ERR" kind so the peer does not need a side channel for ok/err.
     let kind = if !f.ok && f.op == "reply" { "ERR" } else { f.op.as_str() };
@@ -69,6 +78,7 @@ pub(crate) fn encode(f: &Frame) -> Vec<u8> {
 
 /// Read one frame. `None` = clean EOF before any byte. Any line that does not start with the
 /// `EHYP-IPC/` prefix is a protocol error (no legacy bare-JSON fallback).
+#[allow(dead_code)]
 pub(crate) fn read_frame<R: BufRead>(r: &mut R) -> io::Result<Option<Frame>> {
     let mut line = String::new();
     let n = r.read_line(&mut line)?;
@@ -112,6 +122,7 @@ pub(crate) fn read_frame<R: BufRead>(r: &mut R) -> io::Result<Option<Frame>> {
 }
 
 /// Async variant of [`read_frame`] used by the tokio-based server loop.
+#[allow(dead_code)]
 async fn read_frame_async<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> io::Result<Option<Frame>> {
     let mut line = String::new();
     let n = r.read_line(&mut line).await?;
@@ -155,6 +166,7 @@ async fn read_frame_async<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> io::
 }
 
 /// Client side: open `sock`, send one request, read one reply (matching the same id).
+#[cfg(unix)]
 pub(crate) fn call(sock_path: &str, op: &str, payload: Vec<u8>, timeout: Option<Duration>) -> Result<Frame, String> {
     use std::os::unix::net::UnixStream;
     let mut s = UnixStream::connect(sock_path).map_err(|e| format!("connect {sock_path}: {e}"))?;
@@ -177,6 +189,7 @@ pub(crate) fn call(sock_path: &str, op: &str, payload: Vec<u8>, timeout: Option<
 /// client never blocks the accept loop — without one OS thread per connection. The handler itself is
 /// synchronous (agent exec / relay may block), so it runs on tokio's blocking pool via
 /// `spawn_blocking`. Every request and reply uses the `EHYP-IPC/1` frame.
+#[cfg(unix)]
 pub(crate) fn serve<F>(sock_path: &str, handler: F) -> io::Result<()>
 where
     F: FnMut(&Frame) -> (bool, Vec<u8>) + Send + 'static,
@@ -225,6 +238,7 @@ where
     Ok(())
 }
 
+#[cfg(unix)]
 async fn serve_conn(
     stream: tokio::net::UnixStream,
     handler: std::sync::Arc<tokio::sync::Mutex<impl FnMut(&Frame) -> (bool, Vec<u8>) + Send + 'static>>,
@@ -264,7 +278,23 @@ async fn serve_conn(
     }
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+pub(crate) fn call(sock_path: &str, _op: &str, _payload: Vec<u8>, _timeout: Option<Duration>) -> Result<Frame, String> {
+    Err(format!("EHYP-IPC unix socket {sock_path} is not supported on Windows"))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn serve<F>(sock_path: &str, _handler: F) -> io::Result<()>
+where
+    F: FnMut(&Frame) -> (bool, Vec<u8>) + Send + 'static,
+{
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("EHYP-IPC unix socket {sock_path} is not supported on Windows"),
+    ))
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

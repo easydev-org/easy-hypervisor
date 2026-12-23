@@ -33,17 +33,24 @@ impl MicroVm {
                     .serial
                     .clone();
                 serial_sink.as_ref().and_then(|arc| {
-                    use std::os::unix::io::AsRawFd;
-                    let f = arc.lock().ok()?;
-                    // SAFETY: `f` is a live File behind an acquired lock; dup() takes no user pointer.
-                    let fd = unsafe { libc::dup(f.as_raw_fd()) };
-                    // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
-                    if fd >= 0 {
-                        // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
-                        Some(unsafe {
-                            <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd)
-                        })
-                    } else {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let f = arc.lock().ok()?;
+                        // SAFETY: `f` is a live File behind an acquired lock; dup() takes no user pointer.
+                        let fd = unsafe { libc::dup(f.as_raw_fd()) };
+                        if fd >= 0 {
+                            // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
+                            Some(unsafe {
+                                <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd)
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = arc;
                         None
                     }
                 })
@@ -77,9 +84,17 @@ impl MicroVm {
                 let ap_msr_indices = ap_msr_indices;
                 let cpuid_for_ap = cpuid_for_ap.clone();
                 let ap_serial = ap_serial.as_ref().map(|f| {
-                    use std::os::unix::io::AsRawFd;
-                    // SAFETY: f is a live File; dup() takes no user pointer.
-                    unsafe { libc::dup(f.as_raw_fd()) }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        // SAFETY: f is a live File; dup() takes no user pointer.
+                        unsafe { libc::dup(f.as_raw_fd()) }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = f;
+                        -1
+                    }
                 });
                 let _smem_ap = self.memory.clone();
                 let devs_ap = self.devices.clone();
@@ -87,18 +102,20 @@ impl MicroVm {
                 let ctl_ap = self.ctl.clone();
                 let ncpu = self.vcpus as u32;
                 std::thread::spawn(move || {
-                    // SAFETY: pthread_self() takes no args.
-                    let ap_tid = unsafe { libc::pthread_self() } as u64;
+                    let ap_tid = crate::sys::current_thread_id();
                     ctl_ap.ap_tids.lock().unwrap().push(ap_tid);
                     // Wait until the BSP has entered the guest, so APs do not race the BSP's guest setup
                     // with repeated KVM_RUN attempts during early bring-up.
                     // Materialize the per-AP serial File from the dup'd fd inside the thread.
+                    #[cfg(unix)]
                     let ap_serial: Option<std::fs::File> = ap_serial.and_then(|fd| {
                         if fd >= 0 {
                             // SAFETY: fd was just dup()'d and is >= 0; exclusive ownership (no double close).
                             Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) })
                         } else { None }
                     });
+                    #[cfg(not(unix))]
+                    let ap_serial: Option<std::fs::File> = { let _ = ap_serial; None };
                     while !ctl_ap.bsp_entered_guest.load(std::sync::atomic::Ordering::SeqCst) {
                         ctl_ap.wait_until(std::time::Duration::from_millis(50), || {
                             ctl_ap.bsp_entered_guest.load(std::sync::atomic::Ordering::SeqCst)
@@ -215,20 +232,7 @@ impl MicroVm {
                         // moves it to RUNNABLE at the SIPI vector. Forcing APICBASE/LAPIC on from reset made
                         // the AP execute at the firmware reset vector (0xF0000:0xFFF0) -> triple fault.
                     }
-                    let _ap_ser = ap_serial.as_ref().and_then(|f| {
-                        use std::os::unix::io::AsRawFd;
-                        // SAFETY: `f` is a live File behind an acquired lock; dup() takes no user pointer.
-                        let fd = unsafe { libc::dup(f.as_raw_fd()) };
-                        // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
-                        if fd >= 0 {
-                            // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
-                            Some(unsafe {
-                                <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd)
-                            })
-                        } else {
-                            None
-                        }
-                    });
+                    let _ = &ap_serial;
                     // Run the AP through the SAME generic loop as the BSP (vp::run_vp_with): the
                     // borrowed-exit form (no copy-back), so IO reads write straight into kvm_run.
                     let devs = devs_ap.clone();

@@ -1,0 +1,1947 @@
+//! Windows Hypervisor Platform (WHPX) backend for the [`crate::hv`] traits.
+//!
+//! This is the Windows sibling of `hv_kvm.rs`: the same [`Hypervisor`] / [`Vm`] / [`Vcpu`] /
+//! [`VcpuState`] traits, driven by the WHPX API (`winhvplatform.dll`), so the vCPU loop, the device
+//! model, the machine types and the snapshot/control plane run unchanged. Only this file knows
+//! about `WHv*`.
+//!
+//! ## Mapping to KVM
+//!
+//! | KVM                                  | WHPX                                                    |
+//! |--------------------------------------|---------------------------------------------------------|
+//! | `/dev/kvm` + `KVM_CREATE_VM`         | `WHvCreatePartition` + `WHvSetupPartition`              |
+//! | `KVM_SET_USER_MEMORY_REGION`         | `WHvMapGpaRange` / `WHvUnmapGpaRange`                   |
+//! | `KVM_CREATE_VCPU` + `KVM_RUN`        | `WHvCreateVirtualProcessor` + `WHvRunVirtualProcessor`  |
+//! | `KVM_GET/SET_REGS`                   | `WHvGet/SetVirtualProcessorRegisters` (GPR names)       |
+//! | `KVM_GET/SET_SREGS`                  | same (segment/table/CR/EFER names)                      |
+//! | `KVM_GET/SET_MSRS`                   | same (named MSR registers: EFER/PAT/STAR/LSTAR/MTRR…)   |
+//! | `KVM_GET/SET_CPUID2`                 | intercept CPUID via `CpuidExitList`; answer on exit     |
+//! | `KVM_SIGNAL_MSI`                     | `WHvRequestInterrupt` (decode MSI addr/data)            |
+//! | in-kernel LAPIC                      | `WHvX64LocalApicEmulationModeX2Apic` (WHP LAPIC)        |
+//! | userspace IOAPIC/PIC/PIT (split)     | same userspace models (WHP has no in-kernel IOAPIC/PIC) |
+//! | `KVM_IRQFD` / `KVM_IOEVENTFD`        | no kernel bypass: the vCPU exit path services them      |
+//! | `KVM_INTERRUPT` / irqfd wake         | `WHvRequestInterrupt` + `WHvCancelRunVirtualProcessor`  |
+//! | `KVM_GET_CLOCK` / `KVM_SET_CLOCK`    | virtual TSC registers (`WHvX64RegisterTsc` / adjust)    |
+//!
+//! There is no in-kernel PIC/IOAPIC/PIT in WHPX, so this backend always runs the userspace
+//! interrupt-controller models (the same `pit_pic` / `ioapic` code KVM uses under split-irqchip).
+//! `init_irqchip` therefore enables the WHP LAPIC in x2APIC mode and reports success; the machine
+//! treats it as split-irqchip.
+//!
+//! ## Differences that are inherent to the platform
+//!
+//! * **No irqfd/ioeventfd**: completing I/O or injecting an interrupt always goes through the
+//!   backend API (`WHvRequestInterrupt`) and cancels a parked vCPU with
+//!   `WHvCancelRunVirtualProcessor`. Functionally equivalent, fewer kernel-bypass optimizations.
+//! * **MMIO is not auto-emulated**: `WHvRunVirtualProcessor` reports a `MemoryAccess` exit with the
+//!   instruction bytes and GPA but does not advance RIP; this file decodes the (small) set of
+//!   x86 memory-operand instructions the device model uses (MOV / MOVZX / MOVSX / MOV-imm) into
+//!   the neutral [`hv::Exit`] and commits read results on the next entry. Port I/O is decoded from
+//!   the `IoPortAccess` context.
+//! * **Exception exits are off**, except the debug exception needed by the GDB stub; guest faults
+//!   are handled by the Windows hypervisor.
+//! * **Snapshots**: vCPU register/segment/MSR/FPU state is available; the WHP LAPIC state is read
+//!   via `WHvGetVirtualProcessorInterruptControllerState2` (the KVM-compatible 1024-byte block
+//!   layout, one 16-byte slot per APIC register). Dirty-page tracking is not used: snapshots copy
+//!   guest RAM directly.
+
+#![cfg(windows)]
+#![allow(non_upper_case_globals)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use windows_sys::core::HRESULT;
+use windows_sys::Win32::System::Hypervisor::*;
+
+use crate::hv::{
+    CpuidEntry, Exit, HvError, Hypervisor, IoAccess, IrqchipConfig, IrqchipState, MemorySlot,
+    OwnedExit, Vcpu, VcpuDebug, VcpuState, Vm,
+};
+use crate::hv_regs::{Dtable, Fpu, LapicState, Msrs, Regs, Segment, Sregs};
+
+fn hr_err(what: &str, hr: HRESULT) -> HvError {
+    HvError::Backend(format!("{what}: hr=0x{:08x}", hr as u32))
+}
+
+fn ok(what: &str, hr: HRESULT) -> Result<(), HvError> {
+    if hr >= 0 {
+        Ok(())
+    } else {
+        Err(hr_err(what, hr))
+    }
+}
+
+// ============================================================================================
+// Hypervisor
+// ============================================================================================
+
+pub struct WhpxHv;
+
+impl WhpxHv {
+    /// Open the backend: verify the Windows Hypervisor Platform is present and usable.
+    pub fn open() -> Result<Self, HvError> {
+        let mut cap = WHV_CAPABILITY::default();
+        let mut written: u32 = 0;
+        let hr = unsafe {
+            WHvGetCapability(
+                WHvCapabilityCodeHypervisorPresent,
+                &mut cap as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<WHV_CAPABILITY>() as u32,
+                &mut written,
+            )
+        };
+        let present: i32 = if hr >= 0 { unsafe { cap.HypervisorPresent } } else { 0 };
+        if hr < 0 {
+            return Err(HvError::Unavailable(format!(
+                "WHPX is not available (WHvGetCapability hr=0x{:08x}); enable the \
+                 'Windows Hypervisor Platform' optional feature",
+                hr as u32
+            )));
+        }
+        if present == 0 {
+            return Err(HvError::Unavailable(
+                "WHPX hypervisor not present (HypervisorPlatform feature disabled?)".into(),
+            ));
+        }
+        Ok(WhpxHv)
+    }
+
+    fn clock_khz() -> u32 {
+        let mut freq: u64 = 0;
+        let mut written: u32 = 0;
+        let hr = unsafe {
+            WHvGetCapability(
+                WHvCapabilityCodeProcessorClockFrequency,
+                &mut freq as *mut u64 as *mut core::ffi::c_void,
+                std::mem::size_of::<u64>() as u32,
+                &mut written,
+            )
+        };
+        if hr >= 0 && freq > 0 {
+            (freq / 1000) as u32
+        } else {
+            0
+        }
+    }
+}
+
+/// Enumerate the host-capability CPUID table through one temporary WHP partition (created with
+/// one VP, queried for the leaves the closed CPU model builder consults, then torn down).
+fn host_cpuid_table() -> Vec<CpuidEntry> {
+    let mut entries = Vec::new();
+    let mut part: WHV_PARTITION_HANDLE = 0;
+    if unsafe { WHvCreatePartition(&mut part) } < 0 {
+        return entries;
+    }
+    let count: u32 = 1;
+    unsafe {
+        WHvSetPartitionProperty(
+            part,
+            WHvPartitionPropertyCodeProcessorCount,
+            &count as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+    if unsafe { WHvSetupPartition(part) } < 0 {
+        unsafe { WHvDeletePartition(part) };
+        return entries;
+    }
+    let vc = unsafe { WHvCreateVirtualProcessor(part, 0, 0) };
+    if vc < 0 {
+        unsafe { WHvDeletePartition(part) };
+        return entries;
+    }
+    let mut push = |f: u32, i: u32| {
+        let mut out = WHV_CPUID_OUTPUT::default();
+        if unsafe { WHvGetVirtualProcessorCpuidOutput(part, 0, f, i, &mut out) } >= 0 {
+            let mut e = CpuidEntry::default();
+            e.function = f;
+            e.index = i;
+            e.eax = out.Eax;
+            e.ebx = out.Ebx;
+            e.ecx = out.Ecx;
+            e.edx = out.Edx;
+            entries.push(e);
+        }
+    };
+    // Basic leaves the closed models read: 0, 1, 2, 4 (caches), 6, 7/0, 0xA, 0xD/0,1, 0x15, 0x16.
+    push(0, 0);
+    push(1, 0);
+    push(2, 0);
+    for i in 0..8 {
+        push(4, i);
+    }
+    push(6, 0);
+    push(7, 0);
+    push(0xA, 0);
+    push(0xD, 0);
+    push(0xD, 1);
+    push(0x15, 0);
+    push(0x16, 0);
+    // Extended leaves.
+    push(0x8000_0000, 0);
+    push(0x8000_0001, 0);
+    push(0x8000_0002, 0);
+    push(0x8000_0003, 0);
+    push(0x8000_0004, 0);
+    push(0x8000_0005, 0);
+    push(0x8000_0006, 0);
+    push(0x8000_0007, 0);
+    push(0x8000_0008, 0);
+    push(0x8000_001D, 0);
+    push(0x8000_001E, 0);
+    drop(push);
+    unsafe {
+        WHvDeleteVirtualProcessor(part, 0);
+        WHvDeletePartition(part);
+    }
+    entries
+}
+
+impl Hypervisor for WhpxHv {
+    fn name(&self) -> &'static str {
+        "whpx"
+    }
+
+    fn create_vm(&self, _mem_bytes: u64) -> Result<Box<dyn Vm>, HvError> {
+        let mut partition: WHV_PARTITION_HANDLE = 0;
+        let hr = unsafe { WHvCreatePartition(&mut partition) };
+        if hr < 0 {
+            return Err(hr_err("WHvCreatePartition", hr));
+        }
+        let vm = WhpxVm::new(partition);
+        if let Err(e) = vm.configure_partition() {
+            unsafe { WHvDeletePartition(partition) };
+            return Err(e);
+        }
+        Ok(Box::new(vm))
+    }
+
+    fn max_vcpus(&self) -> i32 {
+        64
+    }
+    fn max_vcpu_id(&self) -> i32 {
+        63
+    }
+
+    fn supported_cpuid(&self) -> Result<Vec<CpuidEntry>, HvError> {
+        Ok(host_cpuid_table())
+    }
+}
+
+/// One mapped guest-memory range (from a `MemorySlot`).
+#[derive(Clone, Copy)]
+struct MappedRange {
+    gpa: u64,
+    len: u64,
+    #[allow(dead_code)]
+    hva: u64,
+}
+
+pub struct WhpxVm {
+    partition: WHV_PARTITION_HANDLE,
+    /// Created VP indices, for cancellation (kick) and partition teardown.
+    vps: Mutex<Vec<u32>>,
+    mapped: Mutex<Vec<MappedRange>>,
+    /// Per-VM MSI route table (gsi -> addr/data), consulted by `signal_msi` only for diagnostics;
+    /// the device model hands us the final MSI address/data directly.
+    routes: Mutex<std::collections::HashMap<u32, (u64, u32)>>,
+    tsc_khz: u32,
+    lapic_in_kernel: AtomicBool,
+    /// Number of vCPUs created so far (kick cancels 0..count).
+    vp_count: Arc<std::sync::atomic::AtomicU32>,
+}
+
+// The partition handle is an opaque pointer owned by this VM; WHP allows calls on it from any
+// thread (serialized internally).
+unsafe impl Send for WhpxVm {}
+unsafe impl Sync for WhpxVm {}
+
+impl WhpxVm {
+    fn new(partition: WHV_PARTITION_HANDLE) -> Self {
+        WhpxVm {
+            partition,
+            vps: Mutex::new(Vec::new()),
+            mapped: Mutex::new(Vec::new()),
+            routes: Mutex::new(std::collections::HashMap::new()),
+            tsc_khz: WhpxHv::clock_khz(),
+            lapic_in_kernel: AtomicBool::new(false),
+            vp_count: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+        }
+    }
+
+    fn configure_partition(&self) -> Result<(), HvError> {
+        let prop_size = std::mem::size_of::<WHV_PARTITION_PROPERTY>() as u32;
+
+        // Processor count: vCPUs are created on demand, so ask for the largest count the host
+        // accepts (the machine's vcpu count is not known at partition-creation time). Window's
+        // WHvSetPartitionProperty expects the whole WHV_PARTITION_PROPERTY union buffer.
+        let mut accepted = false;
+        let mut last_hr = 0;
+        for count in [64u32, 32, 16, 8, 4, 2, 1] {
+            let mut prop = WHV_PARTITION_PROPERTY::default();
+            prop.ProcessorCount = count;
+            let hr = unsafe {
+                WHvSetPartitionProperty(
+                    self.partition,
+                    WHvPartitionPropertyCodeProcessorCount,
+                    &prop as *const _ as *const core::ffi::c_void,
+                    prop_size,
+                )
+            };
+            if hr >= 0 {
+                accepted = true;
+                break;
+            }
+            last_hr = hr;
+        }
+        if !accepted {
+            return Err(hr_err("ProcessorCount", last_hr));
+        }
+
+        // Query features: LocalApicEmulation bit 1 of WHV_CAPABILITY_FEATURES.
+        let mut feats = WHV_CAPABILITY_FEATURES::default();
+        let mut written = 0u32;
+        let hr = unsafe {
+            WHvGetCapability(
+                WHvCapabilityCodeFeatures,
+                &mut feats as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<WHV_CAPABILITY_FEATURES>() as u32,
+                &mut written,
+            )
+        };
+        let feats_raw = if hr >= 0 { unsafe { feats.AsUINT64 } } else { 0 };
+        let local_apic = (feats_raw & (1 << 1)) != 0;
+
+        // Enable the WHP in-kernel LAPIC in x2APIC mode when available; the IOAPIC/PIC/PIT stay in
+        // userspace (the existing split-irqchip models).
+        if local_apic {
+            let mut prop = WHV_PARTITION_PROPERTY::default();
+            prop.LocalApicEmulationMode = WHvX64LocalApicEmulationModeX2Apic;
+            let hr = unsafe {
+                WHvSetPartitionProperty(
+                    self.partition,
+                    WHvPartitionPropertyCodeLocalApicEmulationMode,
+                    &prop as *const _ as *const core::ffi::c_void,
+                    prop_size,
+                )
+            };
+            if hr >= 0 {
+                self.lapic_in_kernel.store(true, Ordering::Relaxed);
+            } else {
+                tracing::warn!(hr = format!("{:#x}", hr as u32), "WHPX: x2APIC mode unavailable; trying xAPIC");
+                let mut prop = WHV_PARTITION_PROPERTY::default();
+                prop.LocalApicEmulationMode = WHvX64LocalApicEmulationModeXApic;
+                let hr = unsafe {
+                    WHvSetPartitionProperty(
+                        self.partition,
+                        WHvPartitionPropertyCodeLocalApicEmulationMode,
+                        &prop as *const _ as *const core::ffi::c_void,
+                        prop_size,
+                    )
+                };
+                if hr >= 0 {
+                    self.lapic_in_kernel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        // Extended VM exits: CPUID and MSR accesses must come to us (so the guest sees the CLOSED
+        // CPU model and our MSR model, never the host's raw feature set).
+        let mut prop = WHV_PARTITION_PROPERTY::default();
+        prop.ExtendedVmExits = WHV_EXTENDED_VM_EXITS::default();
+        // X64CpuidExit bit0, X64MsrExit bit1 (x86 layout).
+        prop.ExtendedVmExits.AsUINT64 = 0b11;
+        ok(
+            "ExtendedVmExits",
+            unsafe {
+                WHvSetPartitionProperty(
+                    self.partition,
+                    WHvPartitionPropertyCodeExtendedVmExits,
+                    &prop as *const _ as *const core::ffi::c_void,
+                    prop_size,
+                )
+            },
+        )?;
+
+        // CPUID exit list: every leaf the CPU model can define plus the extended/hypervisor ranges.
+        let cpuid_leaves: [u32; 40] = [
+            0x0, 0x1, 0x2, 0x4, 0x5, 0x6, 0x7, 0xa, 0xb, 0xd, 0x15, 0x16, 0x1f, 0x24, 0x29,
+            0x4000_0000, 0x4000_0001, 0x4000_0010, 0x8000_0000, 0x8000_0001, 0x8000_0002,
+            0x8000_0003, 0x8000_0004, 0x8000_0005, 0x8000_0006, 0x8000_0007, 0x8000_0008,
+            0x8000_000a, 0x8000_001d, 0x8000_001e, 0x8000_0021, 0x8000_0022, 0xc000_0000,
+            0xc000_0001, 0xc000_0002, 0xc000_0003, 0xc000_0004, 0x8000_001f, 0x8000_0020,
+            0x12,
+        ];
+        ok(
+            "CpuidExitList",
+            unsafe {
+                WHvSetPartitionProperty(
+                    self.partition,
+                    WHvPartitionPropertyCodeCpuidExitList,
+                    cpuid_leaves.as_ptr() as *const core::ffi::c_void,
+                    (cpuid_leaves.len() * std::mem::size_of::<u32>()) as u32,
+                )
+            },
+        )?;
+
+        // MSR exit bitmap: unhandled MSRs plus APICBASE/TSC writes come to us.
+        let mut prop = WHV_PARTITION_PROPERTY::default();
+        prop.X64MsrExitBitmap = WHV_X64_MSR_EXIT_BITMAP::default();
+        prop.X64MsrExitBitmap.AsUINT64 = 0b1011; // UnhandledMsrs | TscMsrWrite | ApicBaseMsrWrite
+        let hr = unsafe {
+            WHvSetPartitionProperty(
+                self.partition,
+                WHvPartitionPropertyCodeX64MsrExitBitmap,
+                &prop as *const _ as *const core::ffi::c_void,
+                prop_size,
+            )
+        };
+        if hr < 0 {
+            tracing::warn!(hr = format!("{:#x}", hr as u32), "WHPX: X64MsrExitBitmap unsupported; MSR exits may be missing");
+        }
+
+        // No exception exits (guest faults are handled by the hypervisor).
+        let mut prop = WHV_PARTITION_PROPERTY::default();
+        prop.ExceptionExitBitmap = 0;
+        let _ = unsafe {
+            WHvSetPartitionProperty(
+                self.partition,
+                WHvPartitionPropertyCodeExceptionExitBitmap,
+                &prop as *const _ as *const core::ffi::c_void,
+                prop_size,
+            )
+        };
+
+        // Processor features: take the host's supported bank set unchanged (the CLOSED CPU model is
+        // enforced in CPUID/MSR handling, not by stripping hypervisor execution features).
+        let mut pf = WHV_PROCESSOR_FEATURES_BANKS::default();
+        pf.BanksCount = 2;
+        let hr = unsafe {
+            WHvGetCapability(
+                WHvCapabilityCodeProcessorFeaturesBanks,
+                &mut pf as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<WHV_PROCESSOR_FEATURES_BANKS>() as u32,
+                &mut written,
+            )
+        };
+        if hr >= 0 {
+            let mut prop = WHV_PARTITION_PROPERTY::default();
+            prop.ProcessorFeaturesBanks = pf;
+            let _ = unsafe {
+                WHvSetPartitionProperty(
+                    self.partition,
+                    WHvPartitionPropertyCodeProcessorFeaturesBanks,
+                    &prop as *const _ as *const core::ffi::c_void,
+                    prop_size,
+                )
+            };
+        }
+
+        ok("WHvSetupPartition", unsafe { WHvSetupPartition(self.partition) })?;
+        tracing::info!(
+            lapic_in_kernel = self.lapic_in_kernel.load(Ordering::Relaxed),
+            tsc_khz = self.tsc_khz,
+            "WHPX partition ready"
+        );
+        Ok(())
+    }
+
+    fn unmap_range(&self, gpa: u64, len: u64) {
+        // SAFETY: partition is valid; unmapping a range we mapped (or not) is harmless.
+        let _ = unsafe { WHvUnmapGpaRange(self.partition, gpa, len) };
+        let mut m = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|r| !(r.gpa < gpa.saturating_add(len) && gpa < r.gpa.saturating_add(r.len)));
+    }
+}
+
+impl Drop for WhpxVm {
+    fn drop(&mut self) {
+        let vps: Vec<u32> = self.vps.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
+        for id in vps {
+            unsafe { WHvDeleteVirtualProcessor(self.partition, id) };
+        }
+        let _ = self.unmap_range(0, u64::MAX);
+        unsafe { WHvDeletePartition(self.partition) };
+    }
+}
+
+impl Vm for WhpxVm {
+    fn create_vcpu(&self, id: u32) -> Result<Box<dyn Vcpu>, HvError> {
+        ok(
+            "WHvCreateVirtualProcessor",
+            unsafe { WHvCreateVirtualProcessor(self.partition, id, 0) },
+        )?;
+        let ids = self.vps.lock().unwrap_or_else(|e| e.into_inner());
+        if !ids.contains(&id) {
+            // Keep the list lock while pushing; drop after.
+            drop(ids);
+            self.vps.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+        }
+        if id + 1 > self.vp_count.load(Ordering::Relaxed) {
+            self.vp_count.store(id + 1, Ordering::Relaxed);
+        }
+        // Initial APIC id: the flat VP index in x2APIC mode; in xAPIC fallback the guest reads the
+        // shifted value from the LAPIC id register, so seed it here (qemu does the same when the
+        // in-kernel LAPIC is off).
+        let mut reg = WHvX64RegisterInitialApicId;
+        let mut val = WHV_REGISTER_VALUE::default();
+        val.Reg64 = id as u64;
+        let _ = unsafe {
+            WHvSetVirtualProcessorRegisters(self.partition, id, &mut reg, 1, &val)
+        };
+        Ok(Box::new(WhpxVcpu::new(self.partition, id, self.tsc_khz, self.vp_count.clone())))
+    }
+
+    fn set_memory_slot(&self, slot: MemorySlot) -> Result<(), HvError> {
+        // A zero-length slot deletes; otherwise map (or remap) the range at the host address.
+        // Multiple KVM-style slots may describe adjacent/overlapping guest-physical ranges; WHP
+        // maps a GPA range directly, so unmap any previously mapped overlap first.
+        if slot.memory_size == 0 {
+            self.unmap_range(slot.guest_phys_addr, 1);
+            return Ok(());
+        }
+        // Unmap any overlap (WHP allows partial unmap on modern builds; fall back to full unmap).
+        {
+            let m = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
+            let start = slot.guest_phys_addr;
+            let end = start.saturating_add(slot.memory_size);
+            let overlaps: Vec<(u64, u64)> = m
+                .iter()
+                .filter(|r| r.gpa < end && start < r.gpa.saturating_add(r.len))
+                .map(|r| (r.gpa, r.len))
+                .collect();
+            drop(m);
+            for (g, l) in overlaps {
+                self.unmap_range(g, l);
+            }
+        }
+        let flags = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute;
+        ok(
+            "WHvMapGpaRange",
+            unsafe {
+                WHvMapGpaRange(
+                    self.partition,
+                    slot.userspace_addr as *const core::ffi::c_void,
+                    slot.guest_phys_addr,
+                    slot.memory_size,
+                    flags,
+                )
+            },
+        )?;
+        self.mapped.lock().unwrap_or_else(|e| e.into_inner()).push(MappedRange {
+            gpa: slot.guest_phys_addr,
+            len: slot.memory_size,
+            hva: slot.userspace_addr,
+        });
+        Ok(())
+    }
+
+    fn set_irq_line(&self, gsi: u32, level: bool) -> Result<(), HvError> {
+        if !level {
+            return Ok(());
+        }
+        // No in-kernel PIC/IOAPIC: under the userspace split-irqchip models the devices route
+        // through their own IOAPIC/PIC and call `signal_msi`. A direct level assert for a legacy
+        // ISA GSI falls back to the architectural PIC vector (IRQ0-7 -> 0x20+, 8-15 -> 0x28+).
+        if gsi < 16 {
+            let vec = if gsi < 8 { 0x20 + gsi as u32 } else { 0x28 + (gsi - 8) as u32 };
+            return self.signal_msi(0xFEE0_0000u64, vec);
+        }
+        Err(HvError::Unavailable("set_irq_line: GSI requires the userspace IOAPIC path".into()))
+    }
+
+    fn signal_msi(&self, addr: u64, data: u32) -> Result<(), HvError> {
+        // Decode an x86 MSI message (address/data) into a WHV_INTERRUPT_CONTROL.
+        let vector = data & 0xff;
+        if vector == 0 {
+            return Ok(());
+        }
+        let dest = ((addr >> 12) & 0xff) as u32;
+        let dest_mode = ((addr >> 2) & 1) as i32;
+        let trigger = ((data >> 15) & 1) as i32;
+        let delivery = ((data >> 8) & 0x7) as i32;
+        // _bitfield layout: Type:8, DestinationMode:4, TriggerMode:4, TargetVtl:8, Reserved:40.
+        let bf: u64 = (delivery as u64 & 0xff)
+            | ((dest_mode as u64 & 0xf) << 8)
+            | ((trigger as u64 & 0xf) << 12)
+            | (0u64 << 16);
+        let ctl = WHV_INTERRUPT_CONTROL {
+            _bitfield: bf,
+            Destination: dest,
+            Vector: vector,
+        };
+        ok(
+            "WHvRequestInterrupt",
+            unsafe {
+                WHvRequestInterrupt(
+                    self.partition,
+                    &ctl as *const _,
+                    std::mem::size_of::<WHV_INTERRUPT_CONTROL>() as u32,
+                )
+            },
+        )
+    }
+
+    fn set_msi_route(&self, gsi: u32, addr: u64, data: u32) -> Result<(), HvError> {
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(gsi, (addr, data));
+        Ok(())
+    }
+
+    fn remove_msi_route(&self, gsi: u32) -> Result<(), HvError> {
+        self.routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&gsi);
+        Ok(())
+    }
+
+    fn get_irqchip_state(&self, kind: u32) -> Result<IrqchipState, HvError> {
+        // PIC and IOAPIC are userspace models; only the LAPIC is in WHP, exposed per-vCPU via the
+        // vCPU state surface. Return empty for the others (snapshot records nothing for them here;
+        // the userspace Devices snapshot saves them).
+        let _ = kind;
+        Ok(Vec::new())
+    }
+
+    fn set_irqchip_state(&self, _kind: u32, _state: &[u8]) -> Result<(), HvError> {
+        Ok(())
+    }
+
+    fn guest_clock_ns(&self) -> Option<u64> {
+        // Query the current virtual TSC of VP 0 and convert with the host clock frequency.
+        let mut reg = WHvX64RegisterTsc;
+        let mut val = WHV_REGISTER_VALUE::default();
+        let hr = unsafe {
+            WHvGetVirtualProcessorRegisters(
+                self.partition,
+                0,
+                &mut reg,
+                1,
+                &mut val,
+            )
+        };
+        if hr < 0 {
+            return None;
+        }
+        let tsc = unsafe { val.Reg64 };
+        let khz = self.tsc_khz as u64;
+        if khz == 0 {
+            return Some(tsc);
+        }
+        Some(tsc * 1_000_000 / khz)
+    }
+
+    fn init_irqchip(&self, cfg: &IrqchipConfig) -> Result<(), HvError> {
+        // WHP has no in-kernel PIC/IOAPIC/PIT. The machine's split-irqchip models cover them; this
+        // call exists so `setup_irqchip` succeeds and TSC-deadline availability is reported.
+        tracing::info!(
+            split = cfg.split,
+            pit_userspace = !self.lapic_in_kernel.load(Ordering::Relaxed),
+            "WHPX: userspace IOAPIC/PIC/PIT + WHP LAPIC"
+        );
+        Ok(())
+    }
+
+    fn tsc_deadline_timer(&self) -> bool {
+        // WHP's LAPIC implements the TSC-deadline timer (x2APIC mode).
+        self.lapic_in_kernel.load(Ordering::Relaxed)
+    }
+
+    fn requires_userspace_irqchip(&self) -> bool {
+        // WHPX has no in-kernel PIC/IOAPIC/PIT; the machine must run the userspace models.
+        true
+    }
+
+    fn raw_id(&self) -> i64 {
+        self.partition as isize as i64
+    }
+}
+
+// Bitfield helpers for the WHV structures whose fields windows-sys represents as `_bitfield`.
+// Layout follows the Windows ABI (low bits first, as declared in WinHvPlatformDefs.h).
+
+fn seg_attrs(s: &Segment) -> u16 {
+    let mut v: u16 = 0;
+    v |= (s.type_ as u16) & 0xf;
+    v |= ((s.s as u16) & 1) << 4;
+    v |= ((s.dpl as u16) & 3) << 5;
+    v |= ((s.present as u16) & 1) << 7;
+    v |= ((s.avl as u16) & 1) << 12;
+    v |= ((s.l as u16) & 1) << 13;
+    v |= ((s.db as u16) & 1) << 14;
+    v |= ((s.g as u16) & 1) << 15;
+    v
+}
+
+fn to_whv_seg(s: &Segment) -> WHV_X64_SEGMENT_REGISTER {
+    let mut out = WHV_X64_SEGMENT_REGISTER::default();
+    out.Base = s.base;
+    out.Limit = s.limit;
+    out.Selector = s.selector;
+    out.Anonymous.Attributes = seg_attrs(s);
+    out
+}
+
+fn from_whv_seg(w: &WHV_X64_SEGMENT_REGISTER) -> Segment {
+    let a = unsafe { w.Anonymous.Attributes };
+    Segment {
+        base: w.Base,
+        limit: w.Limit,
+        selector: w.Selector,
+        type_: (a & 0xf) as u8,
+        s: ((a >> 4) & 1) as u8,
+        dpl: ((a >> 5) & 3) as u8,
+        present: ((a >> 7) & 1) as u8,
+        avl: ((a >> 12) & 1) as u8,
+        l: ((a >> 13) & 1) as u8,
+        db: ((a >> 14) & 1) as u8,
+        g: ((a >> 15) & 1) as u8,
+        unusable: if ((a >> 7) & 1) == 0 { 1 } else { 0 },
+        padding: 0,
+    }
+}
+
+/// Register names for the 18 GPR/instruction registers in `Regs` field order.
+const GPR_NAMES: [WHV_REGISTER_NAME; 18] = [
+    WHvX64RegisterRax,
+    WHvX64RegisterRbx,
+    WHvX64RegisterRcx,
+    WHvX64RegisterRdx,
+    WHvX64RegisterRsi,
+    WHvX64RegisterRdi,
+    WHvX64RegisterRsp,
+    WHvX64RegisterRbp,
+    WHvX64RegisterR8,
+    WHvX64RegisterR9,
+    WHvX64RegisterR10,
+    WHvX64RegisterR11,
+    WHvX64RegisterR12,
+    WHvX64RegisterR13,
+    WHvX64RegisterR14,
+    WHvX64RegisterR15,
+    WHvX64RegisterRip,
+    WHvX64RegisterRflags,
+];
+
+fn get_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME]) -> Result<Vec<WHV_REGISTER_VALUE>, HvError> {
+    let mut vals = vec![WHV_REGISTER_VALUE::default(); names.len()];
+    let hr = unsafe {
+        WHvGetVirtualProcessorRegisters(part, vp, names.as_ptr(), names.len() as u32, vals.as_mut_ptr())
+    };
+    ok("WHvGetVirtualProcessorRegisters", hr)?;
+    Ok(vals)
+}
+
+fn set_regs_impl(part: WHV_PARTITION_HANDLE, vp: u32, names: &[WHV_REGISTER_NAME], vals: &[WHV_REGISTER_VALUE]) -> Result<(), HvError> {
+    let hr = unsafe {
+        WHvSetVirtualProcessorRegisters(part, vp, names.as_ptr(), names.len() as u32, vals.as_ptr())
+    };
+    ok("WHvSetVirtualProcessorRegisters", hr)
+}
+
+fn get_reg64(part: WHV_PARTITION_HANDLE, vp: u32, name: WHV_REGISTER_NAME) -> Result<u64, HvError> {
+    let v = get_regs_impl(part, vp, &[name])?;
+    Ok(unsafe { v[0].Reg64 })
+}
+
+fn set_reg64(part: WHV_PARTITION_HANDLE, vp: u32, name: WHV_REGISTER_NAME, val: u64) -> Result<(), HvError> {
+    let mut v = WHV_REGISTER_VALUE::default();
+    v.Reg64 = val;
+    set_regs_impl(part, vp, &[name], &[v])
+}
+
+// ============================================================================================
+// vCPU
+// ============================================================================================
+
+/// One decoded MMIO/port read result waiting to be committed on the next guest entry.
+enum PendingRead {
+    None,
+    /// Write `data` into GPR `reg` (index 0..16 in x86 order: rax..r15), `size` bytes, preserving
+    /// the upper bits for 8/16/32-bit operand sizes (x86 zero-extends 32-bit writes). `src`: 0 =
+    /// use `data`, 1 = read back from `io_buf`, 2 = read back from `mmio_buf`.
+    Gpr { reg: u8, size: u8, data: Vec<u8>, src: u8 },
+}
+
+/// The WHV register indices for the general registers in x86 encoding order.
+const GPR_REG_ORDER: [WHV_REGISTER_NAME; 16] = [
+    WHvX64RegisterRax,
+    WHvX64RegisterRcx,
+    WHvX64RegisterRdx,
+    WHvX64RegisterRbx,
+    WHvX64RegisterRsp,
+    WHvX64RegisterRbp,
+    WHvX64RegisterRsi,
+    WHvX64RegisterRdi,
+    WHvX64RegisterR8,
+    WHvX64RegisterR9,
+    WHvX64RegisterR10,
+    WHvX64RegisterR11,
+    WHvX64RegisterR12,
+    WHvX64RegisterR13,
+    WHvX64RegisterR14,
+    WHvX64RegisterR15,
+];
+
+pub struct WhpxVcpu {
+    partition: WHV_PARTITION_HANDLE,
+    vp_index: u32,
+    tsc_khz: u32,
+    /// Shared count of created vCPUs (bounded kick loop).
+    vp_count: Arc<std::sync::atomic::AtomicU32>,
+    cpuid: Vec<CpuidEntry>,
+    /// Pending RIP value to apply before the next entry (after an I/O or MMIO exit).
+    pending_rip: Option<u64>,
+    /// Pending read result to apply before the next entry (PIO/MMIO read servicing).
+    pending_read: PendingRead,
+    /// The exit context returned by the last `run()`; kept for `commit_read` / diagnostics.
+    exit_ctx: Box<WHV_RUN_VP_EXIT_CONTEXT>,
+    /// Scratch data buffer backing the borrowed `Exit` returned from `run()`.
+    io_buf: [u8; 8],
+    mmio_buf: Vec<u8>,
+    /// Whether `run()` has a live borrowed exit (so `commit_read` applies to it).
+    last_exit_is_io_read: bool,
+    ctl: Option<Arc<crate::control::VmContext>>,
+    reset_gen_seen: u64,
+    is_bsp: bool,
+    /// Optional GDB stub hook: when set, exception exits are requested and reported as Yield.
+    #[allow(dead_code)]
+    debug_armed: bool,
+    /// Last observed guest RIP/RSP/RFLAGS for `debug_snapshot` without an extra register call.
+    last_rip: u64,
+    last_rflags: u64,
+}
+
+unsafe impl Send for WhpxVcpu {}
+
+impl WhpxVcpu {
+    fn new(
+        partition: WHV_PARTITION_HANDLE,
+        vp_index: u32,
+        tsc_khz: u32,
+        vp_count: Arc<std::sync::atomic::AtomicU32>,
+    ) -> Self {
+        WhpxVcpu {
+            partition,
+            vp_index,
+            tsc_khz,
+            vp_count,
+            cpuid: Vec::new(),
+            pending_rip: None,
+            pending_read: PendingRead::None,
+            exit_ctx: Box::new(unsafe { std::mem::zeroed() }),
+            io_buf: [0u8; 8],
+            mmio_buf: vec![0u8; 8],
+            last_exit_is_io_read: false,
+            ctl: None,
+            reset_gen_seen: 0,
+            is_bsp: vp_index == 0,
+            debug_armed: false,
+            last_rip: 0,
+            last_rflags: 0,
+        }
+    }
+
+    /// Apply pending RIP update and pending read data to the guest before re-entering.
+    fn apply_pending(&mut self) -> Result<(), HvError> {
+        let mut names: Vec<WHV_REGISTER_NAME> = Vec::new();
+        let mut vals: Vec<WHV_REGISTER_VALUE> = Vec::new();
+        if let Some(rip) = self.pending_rip.take() {
+            let mut v = WHV_REGISTER_VALUE::default();
+            v.Reg64 = rip;
+            names.push(WHvX64RegisterRip);
+            vals.push(v);
+        }
+        if let PendingRead::Gpr { reg, size, data, src } = std::mem::replace(&mut self.pending_read, PendingRead::None) {
+            let n = size as usize;
+            let data: Vec<u8> = if !data.is_empty() {
+                data
+            } else if src == 1 && n <= self.io_buf.len() {
+                self.io_buf[..n].to_vec()
+            } else if src == 2 && n <= self.mmio_buf.len() {
+                self.mmio_buf[..n].to_vec()
+            } else {
+                Vec::new()
+            };
+            if !data.is_empty() && size > 0 {
+                let rn = GPR_REG_ORDER[(reg as usize) & 15];
+                let cur = get_reg64(self.partition, self.vp_index, rn)?;
+                let mut v = WHV_REGISTER_VALUE::default();
+                v.Reg64 = merge_partial(cur, &data, size);
+                names.push(rn);
+                vals.push(v);
+            }
+        }
+        if !names.is_empty() {
+            set_regs_impl(self.partition, self.vp_index, &names, &vals)?;
+        }
+        Ok(())
+    }
+
+    /// Answer a CPUID exit from the configured model table (or WHP's default result when the table
+    /// has no entry for the leaf/subleaf).
+    fn handle_cpuid(&mut self, ctx: &WHV_X64_CPUID_ACCESS_CONTEXT) -> Result<(), HvError> {
+        let leaf = ctx.Rax as u32;
+        let sub = ctx.Rcx as u32;
+        let found = self.cpuid.iter().find(|e| {
+            e.function == leaf && ((e.flags & 1) == 0 || e.index == sub)
+        });
+        let (eax, ebx, ecx, edx) = match found {
+            Some(e) => (e.eax, e.ebx, e.ecx, e.edx),
+            // Hypervisor-paravirt ranges not defined by the closed model: return zeros so the guest
+            // does not see Hyper-V/WHP default leaves (which would advertise hypercalls/enlighten-
+            // ments this VMM does not service).
+            None if (0x4000_0000..=0x4fff_ffff).contains(&leaf) => (0, 0, 0, 0),
+            None => {
+                // WHP's own default result for leaves we did not intercept (bounded, not the host
+                // feature table: the CLOSED CPU model answers every leaf the model defines).
+                (
+                    ctx.DefaultResultRax as u32,
+                    ctx.DefaultResultRbx as u32,
+                    ctx.DefaultResultRcx as u32,
+                    ctx.DefaultResultRdx as u32,
+                )
+            }
+        };
+        // Dynamic bits the WHP LAPIC manages (qemu whpx does the same):
+        let mut ecx = ecx;
+        let mut edx = edx;
+        if leaf == 1 {
+            // CPUID[1].ECX.OSXSAVE mirrors CR4.OSXSAVE when the model offers XSAVE.
+            if ecx & (1 << 26) != 0 {
+                let cr4 = get_reg64(self.partition, self.vp_index, WHvX64RegisterCr4)?;
+                if cr4 & (1 << 18) != 0 {
+                    ecx |= 1 << 27;
+                } else {
+                    ecx &= !(1 << 27);
+                }
+            }
+            // CPUID[1].EDX.APIC mirrors whether the LAPIC is enabled (APICBASE.EN, bit 11).
+            let apicbase = get_reg64(self.partition, self.vp_index, WHvX64RegisterApicBase)?;
+            if apicbase & (1 << 11) != 0 {
+                edx |= 1 << 9;
+            } else {
+                edx &= !(1 << 9);
+            }
+        }
+        let mut names = [
+            WHvX64RegisterRip,
+            WHvX64RegisterRax,
+            WHvX64RegisterRbx,
+            WHvX64RegisterRcx,
+            WHvX64RegisterRdx,
+        ];
+        let mut vals = [WHV_REGISTER_VALUE::default(); 5];
+        vals[0].Reg64 = self.exit_ctx.VpContext.Rip + self.instr_len() as u64;
+        vals[1].Reg64 = eax as u64;
+        vals[2].Reg64 = ebx as u64;
+        vals[3].Reg64 = ecx as u64;
+        vals[4].Reg64 = edx as u64;
+        set_regs_impl(self.partition, self.vp_index, &mut names, &mut vals)
+    }
+
+    fn instr_len(&self) -> u8 {
+        // VpContext._bitfield: InstructionLength:4 (bits 0..4), Cr8:4 (bits 4..8).
+        (self.exit_ctx.VpContext._bitfield & 0x0f) as u8
+    }
+
+    fn handle_msr(&mut self, ctx: &WHV_X64_MSR_ACCESS_CONTEXT) -> Result<(), HvError> {
+        let is_write = (unsafe { ctx.AccessInfo.AsUINT32 } & 1) != 0;
+        let index = ctx.MsrNumber;
+        let val = ((ctx.Rdx & 0xffff_ffff) << 32) | (ctx.Rax & 0xffff_ffff);
+        let mut out_val: u64 = 0;
+
+        // Correct architectural MSR table (see Intel SDM vol. 4):
+        let reg = match index {
+            0xC000_0080 => Some(WHvX64RegisterEfer),
+            0xC000_0081 => Some(WHvX64RegisterStar),
+            0xC000_0082 => Some(WHvX64RegisterLstar),
+            0xC000_0083 => Some(WHvX64RegisterCstar),
+            0xC000_0084 => Some(WHvX64RegisterSfmask),
+            0xC000_0102 => Some(WHvX64RegisterKernelGsBase),
+            0x0000_0010 => Some(WHvX64RegisterTsc),
+            0x0000_001B => Some(WHvX64RegisterApicBase),
+            0x0000_0174 => Some(WHvX64RegisterSysenterCs),
+            0x0000_0175 => Some(WHvX64RegisterSysenterEsp),
+            0x0000_0176 => Some(WHvX64RegisterSysenterEip),
+            0x0000_0277 => Some(WHvX64RegisterPat),
+            0x0000_02FF => Some(WHvX64RegisterMsrMtrrDefType),
+            0x0000_00FE => Some(WHvX64RegisterMsrMtrrCap),
+            _ => None,
+        };
+        if let Some(name) = reg {
+            if is_write {
+                // APICBASE: keep the BSP bit and enable bit semantics; write through.
+                set_reg64(self.partition, self.vp_index, name, val)?;
+            } else {
+                out_val = get_reg64(self.partition, self.vp_index, name)?;
+            }
+        } else if !is_write {
+            // Unknown MSR read: return 0 (qemu WHPX's ignore-unknown-msr behavior; guests probe
+            // MSRs they may not have and treat 0 as "unsupported").
+            out_val = 0;
+        }
+
+        let mut names = [WHvX64RegisterRip, WHvX64RegisterRax, WHvX64RegisterRdx];
+        let mut vals = [WHV_REGISTER_VALUE::default(); 3];
+        vals[0].Reg64 = self.exit_ctx.VpContext.Rip + self.instr_len() as u64;
+        if !is_write {
+            vals[1].Reg64 = (out_val as u32) as u64;
+            vals[2].Reg64 = ((out_val >> 32) as u32) as u64;
+            set_regs_impl(self.partition, self.vp_index, &mut names, &mut vals)
+        } else {
+            set_regs_impl(self.partition, self.vp_index, &names[..1], &vals[..1])
+        }
+    }
+
+    /// Decode the MMIO instruction at the exit into a neutral read/write for the device model.
+    /// Returns (kind, size, reg_index, immediate) where kind: 0=read-from-mmio, 1=write-to-mmio,
+    /// 2=read-modify? (unsupported -> None).
+    fn decode_mmio_access(&self, ctx: &WHV_MEMORY_ACCESS_CONTEXT) -> Option<MmioDecode> {
+        let n = (ctx.InstructionByteCount as usize).min(ctx.InstructionBytes.len());
+        let bytes = &ctx.InstructionBytes[..n];
+        let mut i = 0usize;
+        let mut rex: u8 = 0;
+        let mut p66 = false;
+        // Legacy prefixes.
+        while i < bytes.len() {
+            match bytes[i] {
+                0x66 => { p66 = true; i += 1; }
+                0x67 | 0xf0 | 0xf2 | 0xf3 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 => { i += 1; }
+                0x40..=0x4f => { rex = bytes[i]; i += 1; }
+                _ => break,
+            }
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let op = bytes[i];
+        i += 1;
+        if i >= bytes.len() {
+            return None;
+        }
+        let modrm = bytes[i];
+        i += 1;
+        let mod_bits = (modrm >> 6) & 3;
+        let reg_bits = ((modrm >> 3) & 7) | if rex & 0x04 != 0 { 8 } else { 0 };
+        let reg_idx = |r: u8| -> u8 { r & 15 };
+        let rex_w = rex & 0x08 != 0;
+
+        // Determine instruction kind, operand size, and whether the read result goes to GPR.
+        let op_size = |default: u8| -> u8 {
+            if rex_w { 8 } else if p66 { 2 } else { default }
+        };
+        let kind = match op {
+            // MOV r8, r/m8
+            0x8a => MmioKind::Read { reg: reg_idx(reg_bits), size: 1 },
+            // MOV r16/32/64, r/m
+            0x8b => MmioKind::Read { reg: reg_idx(reg_bits), size: op_size(4) },
+            // MOV r/m8, r8
+            0x88 => MmioKind::Write { reg: reg_idx(reg_bits), size: 1, imm: None },
+            // MOV r/m, r
+            0x89 => MmioKind::Write { reg: reg_idx(reg_bits), size: op_size(4), imm: None },
+            // MOVZX r, r/m8
+            0x0f if i < bytes.len() && bytes[i] == 0xb6 => {
+                let sz = if rex_w { 8 } else if p66 { 2 } else { 4 };
+                MmioKind::ReadZx { reg: reg_idx(reg_bits), size: 1, dst: sz }
+            }
+            // MOVZX r, r/m16
+            0x0f if i < bytes.len() && bytes[i] == 0xb7 => {
+                let dst = if rex_w { 8 } else { 4 };
+                MmioKind::ReadZx { reg: reg_idx(reg_bits), size: 2, dst }
+            }
+            // MOVSX r, r/m8 / r/m16
+            0x0f if i < bytes.len() && bytes[i] == 0xbe => {
+                let dst = if rex_w { 8 } else if p66 { 2 } else { 4 };
+                MmioKind::ReadSx { reg: reg_idx(reg_bits), size: 1, dst }
+            }
+            0x0f if i < bytes.len() && bytes[i] == 0xbf => {
+                let dst = if rex_w { 8 } else if p66 { 2 } else { 4 };
+                MmioKind::ReadSx { reg: reg_idx(reg_bits), size: 2, dst }
+            }
+            // MOV r/m8, imm8 (C6 /0)
+            0xc6 if ((modrm >> 3) & 7) == 0 && i < bytes.len() => {
+                MmioKind::Write { reg: 0, size: 1, imm: Some(bytes[i] as i64) }
+            }
+            // MOV r/m, imm (C7 /0)
+            0xc7 if ((modrm >> 3) & 7) == 0 => {
+                let sz = op_size(4) as usize;
+                if i + sz > bytes.len() {
+                    return None;
+                }
+                let mut v: u64 = 0;
+                for (k, b) in bytes[i..i + sz].iter().enumerate() {
+                    v |= (*b as u64) << (8 * k);
+                }
+                MmioKind::Write { reg: 0, size: sz as u8, imm: Some(v as i64) }
+            }
+            _ => return None,
+        };
+        let _ = mod_bits;
+        Some(MmioDecode { kind })
+    }
+}
+
+enum MmioKind {
+    Read { reg: u8, size: u8 },
+    ReadZx { reg: u8, size: u8, dst: u8 },
+    ReadSx { reg: u8, size: u8, dst: u8 },
+    Write { reg: u8, size: u8, imm: Option<i64> },
+}
+
+struct MmioDecode {
+    kind: MmioKind,
+}
+
+fn merge_partial(cur: u64, data: &[u8], size: u8) -> u64 {
+    match size {
+        1 => (cur & !0xff) | data[0] as u64,
+        2 => {
+            let v = u16::from_le_bytes([data[0], data[1]]);
+            (cur & !0xffff) | v as u64
+        }
+        4 => {
+            let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+            (cur & !0xffff_ffff) | v as u64
+        }
+        8 => u64::from_le_bytes([
+            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+        ]),
+        _ => cur,
+    }
+}
+
+impl WhpxVcpu {
+    fn maybe_warm_reset(&mut self) {
+        let Some(ctl) = self.ctl.clone() else { return };
+        if self.is_bsp {
+            if !ctl.take_reset() {
+                return;
+            }
+            match self.reset_to_vector_inner() {
+                Ok(()) => tracing::info!("system reset: WHPX vCPU -> firmware reset vector (0xFFFFFFF0)"),
+                Err(e) => tracing::warn!(err = %e, "WHPX warm reset failed"),
+            }
+            ctl.device_reset_pending.store(true, Ordering::SeqCst);
+            self.reset_gen_seen = ctl.reset_gen.load(Ordering::SeqCst);
+            return;
+        }
+        let gen = ctl.reset_gen.load(Ordering::SeqCst);
+        if gen != self.reset_gen_seen {
+            self.reset_gen_seen = gen;
+            let _ = self.reset_to_vector_inner();
+            // AP: park in StartupSuspend (wait for INIT/SIPI) like KVM's UNINITIALIZED MP state.
+            // InternalActivityState bit0 = HaltSuspend, bit1 = StartupSuspend.
+            let _ = set_reg64(self.partition, self.vp_index, WHvRegisterInternalActivityState, 1 << 1);
+            tracing::info!("AP warm reset: parked in WHP StartupSuspend (awaiting INIT/SIPI)");
+        }
+    }
+
+    fn reset_to_vector_inner(&mut self) -> Result<(), HvError> {
+        // Architectural reset state: real-mode CS base 0xFFFF0000 / selector 0xF000, RIP 0xFFF0,
+        // CR0/CR3/CR4/EFER cleared, limit 0xFFFF gates. Mirrors KvmVcpu::reset_to_vector_inner.
+        let mut seg0 = Segment::default();
+        seg0.type_ = 0x3;
+        seg0.present = 1;
+        seg0.s = 1;
+        let cs = Segment { base: 0xFFFF_0000, limit: 0xFFFF, selector: 0xF000, type_: 0xb, present: 1, s: 1, ..Segment::default() };
+        let mut s = Sregs::default();
+        s.cs = cs.clone();
+        s.ds = seg0;
+        s.es = seg0;
+        s.fs = seg0;
+        s.gs = seg0;
+        s.ss = seg0;
+        s.tr = Segment { type_: 0xb, present: 1, s: 1, ..Segment::default() };
+        s.ldt = seg0;
+        s.gdt.base = 0;
+        s.gdt.limit = 0;
+        s.idt.base = 0;
+        s.idt.limit = 0xFFFF;
+        self.set_sregs(&s)?;
+        let mut r = self.get_regs().unwrap_or_default();
+        r.rip = 0xFFF0;
+        r.rflags = 0x2;
+        self.set_regs(&r)?;
+        if self.is_bsp {
+            // RUNNABLE: clear both suspend bits.
+            let _ = set_reg64(self.partition, self.vp_index, WHvRegisterInternalActivityState, 0);
+        }
+        Ok(())
+    }
+}
+
+impl VcpuState for WhpxVcpu {
+    fn get_regs(&mut self) -> Result<Regs, HvError> {
+        let vals = get_regs_impl(self.partition, self.vp_index, &GPR_NAMES)?;
+        let g = |i: usize| unsafe { vals[i].Reg64 };
+        Ok(Regs {
+            rax: g(0),
+            rbx: g(1),
+            rcx: g(2),
+            rdx: g(3),
+            rsi: g(4),
+            rdi: g(5),
+            rsp: g(6),
+            rbp: g(7),
+            r8: g(8),
+            r9: g(9),
+            r10: g(10),
+            r11: g(11),
+            r12: g(12),
+            r13: g(13),
+            r14: g(14),
+            r15: g(15),
+            rip: g(16),
+            rflags: g(17),
+        })
+    }
+
+    fn set_regs(&mut self, regs: &Regs) -> Result<(), HvError> {
+        let v64 = |x: u64| -> WHV_REGISTER_VALUE {
+            let mut v = WHV_REGISTER_VALUE::default();
+            v.Reg64 = x;
+            v
+        };
+        let vals = [
+            v64(regs.rax), v64(regs.rbx), v64(regs.rcx), v64(regs.rdx),
+            v64(regs.rsi), v64(regs.rdi), v64(regs.rsp), v64(regs.rbp),
+            v64(regs.r8), v64(regs.r9), v64(regs.r10), v64(regs.r11),
+            v64(regs.r12), v64(regs.r13), v64(regs.r14), v64(regs.r15),
+            v64(regs.rip), v64(regs.rflags),
+        ];
+        set_regs_impl(self.partition, self.vp_index, &GPR_NAMES, &vals)
+    }
+
+    fn get_sregs(&mut self) -> Result<Sregs, HvError> {
+        let names = [
+            WHvX64RegisterCs, WHvX64RegisterDs, WHvX64RegisterEs, WHvX64RegisterFs,
+            WHvX64RegisterGs, WHvX64RegisterSs, WHvX64RegisterTr, WHvX64RegisterLdtr,
+            WHvX64RegisterGdtr, WHvX64RegisterIdtr, WHvX64RegisterCr0, WHvX64RegisterCr2,
+            WHvX64RegisterCr3, WHvX64RegisterCr4, WHvX64RegisterCr8, WHvX64RegisterEfer,
+            WHvX64RegisterApicBase,
+        ];
+        let vals = get_regs_impl(self.partition, self.vp_index, &names)?;
+        let seg = |i: usize| from_whv_seg(unsafe { &vals[i].Segment });
+        let tab = |i: usize| Dtable {
+            base: unsafe { vals[i].Table.Base },
+            limit: unsafe { vals[i].Table.Limit },
+            padding: [0; 3],
+        };
+        let r64 = |i: usize| unsafe { vals[i].Reg64 };
+        Ok(Sregs {
+            cs: seg(0),
+            ds: seg(1),
+            es: seg(2),
+            fs: seg(3),
+            gs: seg(4),
+            ss: seg(5),
+            tr: seg(6),
+            ldt: seg(7),
+            gdt: tab(8),
+            idt: tab(9),
+            cr0: r64(10),
+            cr2: r64(11),
+            cr3: r64(12),
+            cr4: r64(13),
+            cr8: r64(14),
+            efer: r64(15),
+            apic_base: r64(16),
+            interrupt_bitmap: [0; 4],
+        })
+    }
+
+    fn set_sregs(&mut self, s: &Sregs) -> Result<(), HvError> {
+        let mut names: Vec<WHV_REGISTER_NAME> = Vec::with_capacity(17);
+        let mut vals: Vec<WHV_REGISTER_VALUE> = Vec::with_capacity(17);
+        let mut push_seg = |n: WHV_REGISTER_NAME, seg: &Segment| {
+            let mut v = WHV_REGISTER_VALUE::default();
+            v.Segment = to_whv_seg(seg);
+            names.push(n);
+            vals.push(v);
+        };
+        push_seg(WHvX64RegisterCs, &s.cs);
+        push_seg(WHvX64RegisterDs, &s.ds);
+        push_seg(WHvX64RegisterEs, &s.es);
+        push_seg(WHvX64RegisterFs, &s.fs);
+        push_seg(WHvX64RegisterGs, &s.gs);
+        push_seg(WHvX64RegisterSs, &s.ss);
+        push_seg(WHvX64RegisterTr, &s.tr);
+        push_seg(WHvX64RegisterLdtr, &s.ldt);
+        let mut push_tab = |n: WHV_REGISTER_NAME, t: &Dtable| {
+            let mut v = WHV_REGISTER_VALUE::default();
+            v.Table = WHV_X64_TABLE_REGISTER {
+                Pad: [0; 3],
+                Limit: t.limit,
+                Base: t.base,
+            };
+            names.push(n);
+            vals.push(v);
+        };
+        push_tab(WHvX64RegisterGdtr, &s.gdt);
+        push_tab(WHvX64RegisterIdtr, &s.idt);
+        for (n, x) in [
+            (WHvX64RegisterCr0, s.cr0),
+            (WHvX64RegisterCr2, s.cr2),
+            (WHvX64RegisterCr3, s.cr3),
+            (WHvX64RegisterCr4, s.cr4),
+            (WHvX64RegisterCr8, s.cr8),
+            (WHvX64RegisterEfer, s.efer),
+            (WHvX64RegisterApicBase, s.apic_base),
+        ] {
+            let mut v = WHV_REGISTER_VALUE::default();
+            v.Reg64 = x;
+            names.push(n);
+            vals.push(v);
+        }
+        set_regs_impl(self.partition, self.vp_index, &names, &vals)
+    }
+
+    fn get_fpu(&mut self) -> Result<Fpu, HvError> {
+        // XMM0..15, FpMmx0..7, FpControlStatus, XmmControlStatus.
+        let mut names: Vec<WHV_REGISTER_NAME> = Vec::with_capacity(26);
+        for i in 0..16 {
+            names.push(WHvX64RegisterXmm0 + i as i32);
+        }
+        for i in 0..8 {
+            names.push(WHvX64RegisterFpMmx0 + i as i32);
+        }
+        names.push(WHvX64RegisterFpControlStatus);
+        names.push(WHvX64RegisterXmmControlStatus);
+        let vals = get_regs_impl(self.partition, self.vp_index, &names)?;
+        let mut f = Fpu::default();
+        for i in 0..16 {
+            let lo = unsafe { vals[i].Reg128.Anonymous.Low64 }.to_le_bytes();
+            let hi = unsafe { vals[i].Reg128.Anonymous.High64 }.to_le_bytes();
+            f.xmm[i][..8].copy_from_slice(&lo);
+            f.xmm[i][8..].copy_from_slice(&hi);
+        }
+        for i in 0..8 {
+            let lo = unsafe { vals[16 + i].Reg128.Anonymous.Low64 }.to_le_bytes();
+            let hi = unsafe { vals[16 + i].Reg128.Anonymous.High64 }.to_le_bytes();
+            f.fpr[i][..8].copy_from_slice(&lo);
+            f.fpr[i][8..].copy_from_slice(&hi);
+        }
+        unsafe {
+            let fc = &vals[24].FpControlStatus.Anonymous;
+            f.fcw = fc.FpControl;
+            f.fsw = fc.FpStatus;
+            f.ftwx = fc.FpTag;
+            f.last_opcode = fc.LastFpOp;
+            let lr = fc.Anonymous.LastFpRip;
+            f.last_ip = lr;
+            let xc = &vals[25].XmmControlStatus.Anonymous;
+            f.mxcsr = xc.XmmStatusControl;
+            f.last_dp = xc.Anonymous.LastFpRdp;
+        }
+        Ok(f)
+    }
+
+    fn set_fpu(&mut self, f: &Fpu) -> Result<(), HvError> {
+        let mut names: Vec<WHV_REGISTER_NAME> = Vec::with_capacity(26);
+        let mut vals: Vec<WHV_REGISTER_VALUE> = Vec::with_capacity(26);
+        for i in 0..16 {
+            let mut v = WHV_REGISTER_VALUE::default();
+            let lo = u64::from_le_bytes(f.xmm[i][..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(f.xmm[i][8..].try_into().unwrap());
+            v.Reg128 = WHV_UINT128 {
+                Anonymous: WHV_UINT128_0 { Low64: lo, High64: hi },
+            };
+            names.push(WHvX64RegisterXmm0 + i as i32);
+            vals.push(v);
+        }
+        for i in 0..8 {
+            let mut v = WHV_REGISTER_VALUE::default();
+            let lo = u64::from_le_bytes(f.fpr[i][..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(f.fpr[i][8..].try_into().unwrap());
+            v.Reg128 = WHV_UINT128 {
+                Anonymous: WHV_UINT128_0 { Low64: lo, High64: hi },
+            };
+            names.push(WHvX64RegisterFpMmx0 + i as i32);
+            vals.push(v);
+        }
+        let mut fc = WHV_REGISTER_VALUE::default();
+        fc.FpControlStatus.Anonymous.FpControl = f.fcw;
+        fc.FpControlStatus.Anonymous.FpStatus = f.fsw;
+        fc.FpControlStatus.Anonymous.FpTag = f.ftwx;
+        fc.FpControlStatus.Anonymous.LastFpOp = f.last_opcode;
+        fc.FpControlStatus.Anonymous.Anonymous.LastFpRip = f.last_ip;
+        names.push(WHvX64RegisterFpControlStatus);
+        vals.push(fc);
+        let mut xc = WHV_REGISTER_VALUE::default();
+        xc.XmmControlStatus.Anonymous.XmmStatusControl = f.mxcsr;
+        xc.XmmControlStatus.Anonymous.XmmStatusControlMask = 0xffff;
+        xc.XmmControlStatus.Anonymous.Anonymous.LastFpRdp = f.last_dp;
+        names.push(WHvX64RegisterXmmControlStatus);
+        vals.push(xc);
+        set_regs_impl(self.partition, self.vp_index, &names, &vals)
+    }
+
+    fn get_lapic(&mut self) -> Result<LapicState, HvError> {
+        // WHP LAPIC state: 256 x { u32 data; u32 padding[3] } = 4096 bytes, APIC register
+        // `offset>>4` at byte offset `offset` (e.g. LVT0 0x350 at byte 0x350). KVM's
+        // kvm_lapic_state.regs is the same 32-bit value at the same byte offset, truncated to the
+        // first 0x400 bytes, so copy that prefix.
+        let mut full = [0u8; 4096];
+        let mut written = 0u32;
+        let hr = unsafe {
+            WHvGetVirtualProcessorInterruptControllerState2(
+                self.partition,
+                self.vp_index,
+                full.as_mut_ptr() as *mut core::ffi::c_void,
+                full.len() as u32,
+                &mut written,
+            )
+        };
+        ok("WHvGetVirtualProcessorInterruptControllerState2", hr)?;
+        // x2APIC mode stores the flat 32-bit APIC id in register 0x2 (initial APIC id) / 0x20
+        // (id); the machine's LapicState uses xAPIC convention (id << 24), so move it into the
+        // high byte it expects.
+        let apicbase = get_reg64(self.partition, self.vp_index, WHvX64RegisterApicBase).unwrap_or(0);
+        if apicbase & (1 << 10) != 0 {
+            let id = u32::from_le_bytes([full[0x20], full[0x21], full[0x22], full[0x23]]);
+            full[0x20..0x24].copy_from_slice(&(id << 24).to_le_bytes());
+        }
+        let mut regs = [0u8; 1024];
+        regs.copy_from_slice(&full[..1024]);
+        Ok(LapicState { regs })
+    }
+
+    fn set_lapic(&mut self, lapic: &LapicState) -> Result<(), HvError> {
+        let mut full = [0u8; 4096];
+        full[..1024].copy_from_slice(&lapic.regs);
+        // Inverse of get_lapic: x2APIC's 0x2/0x20 hold the flat APIC id (vp index) and 0x80 holds
+        // the x2APIC id; translate the xAPIC-shifted id the machine wrote into the flat form.
+        let apicbase = get_reg64(self.partition, self.vp_index, WHvX64RegisterApicBase).unwrap_or(0);
+        if apicbase & (1 << 10) != 0 {
+            let shifted = u32::from_le_bytes([full[0x20], full[0x21], full[0x22], full[0x23]]);
+            let flat = (shifted >> 24) as u32;
+            let id = if shifted == 0 { self.vp_index } else { flat };
+            full[0x20..0x24].copy_from_slice(&id.to_le_bytes());
+            full[0x80..0x84].copy_from_slice(&id.to_le_bytes());
+        }
+        let hr = unsafe {
+            WHvSetVirtualProcessorInterruptControllerState2(
+                self.partition,
+                self.vp_index,
+                full.as_ptr() as *const core::ffi::c_void,
+                full.len() as u32,
+            )
+        };
+        ok("WHvSetVirtualProcessorInterruptControllerState2", hr)
+    }
+
+    fn get_msrs(&mut self, msrs: &mut Msrs) -> Result<usize, HvError> {
+        let mut n = 0usize;
+        for e in msrs.as_mut_slice().iter_mut() {
+            if let Some(name) = msr_name(e.index) {
+                if let Ok(v) = get_reg64(self.partition, self.vp_index, name) {
+                    e.data = v;
+                    n += 1;
+                    continue;
+                }
+            }
+            e.data = 0;
+        }
+        Ok(n)
+    }
+
+    fn set_msrs(&mut self, msrs: &Msrs) -> Result<(), HvError> {
+        // Apply known MSRs individually so one unsupported index does not abort the rest.
+        for e in msrs.as_slice() {
+            if let Some(name) = msr_name(e.index) {
+                let _ = set_reg64(self.partition, self.vp_index, name, e.data);
+            }
+        }
+        Ok(())
+    }
+
+    fn get_xsave(&mut self) -> Result<Vec<u8>, HvError> {
+        let len = self.xsave_len();
+        let mut buf = vec![0u8; len];
+        let mut written = 0u32;
+        let hr = unsafe {
+            WHvGetVirtualProcessorState(
+                self.partition,
+                self.vp_index,
+                WHvVirtualProcessorStateTypeXsaveState,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len() as u32,
+                &mut written,
+            )
+        };
+        ok("WHvGetVirtualProcessorState(Xsave)", hr)?;
+        buf.truncate(written as usize);
+        Ok(buf)
+    }
+
+    fn set_xsave(&mut self, xsave: &[u8]) -> Result<(), HvError> {
+        if xsave.is_empty() {
+            return Ok(());
+        }
+        let hr = unsafe {
+            WHvSetVirtualProcessorState(
+                self.partition,
+                self.vp_index,
+                WHvVirtualProcessorStateTypeXsaveState,
+                xsave.as_ptr() as *const core::ffi::c_void,
+                xsave.len() as u32,
+            )
+        };
+        ok("WHvSetVirtualProcessorState(Xsave)", hr)
+    }
+
+    fn get_xcr0(&mut self) -> Result<u64, HvError> {
+        get_reg64(self.partition, self.vp_index, WHvX64RegisterXCr0)
+    }
+
+    fn set_xcr0(&mut self, value: u64) -> Result<(), HvError> {
+        set_reg64(self.partition, self.vp_index, WHvX64RegisterXCr0, value)
+    }
+
+    fn get_mp_state(&mut self) -> Result<u32, HvError> {
+        let v = get_reg64(self.partition, self.vp_index, WHvRegisterInternalActivityState)?;
+        // HaltSuspend bit0, StartupSuspend bit1.
+        if v & 1 != 0 {
+            Ok(crate::hv::MP_STATE_HALTED)
+        } else if v & 2 != 0 {
+            Ok(crate::hv::MP_STATE_UNINITIALIZED)
+        } else {
+            Ok(crate::hv::MP_STATE_RUNNABLE)
+        }
+    }
+
+    fn set_mp_state(&mut self, state: u32) -> Result<(), HvError> {
+        let v = match state {
+            crate::hv::MP_STATE_HALTED => 1u64,
+            crate::hv::MP_STATE_UNINITIALIZED => 2u64,
+            _ => 0u64,
+        };
+        set_reg64(self.partition, self.vp_index, WHvRegisterInternalActivityState, v)
+    }
+
+    fn set_cpuid(&mut self, entries: &[CpuidEntry]) -> Result<(), HvError> {
+        self.cpuid = entries.to_vec();
+        Ok(())
+    }
+
+    fn get_tsc_khz(&mut self) -> Result<u32, HvError> {
+        Ok(self.tsc_khz)
+    }
+
+    fn set_tsc_khz(&mut self, khz: u32) -> Result<(), HvError> {
+        if khz > 0 {
+            self.tsc_khz = khz;
+        }
+        Ok(())
+    }
+
+    fn reset_debug_regs(&mut self) -> Result<(), HvError> {
+        for name in [WHvX64RegisterDr0, WHvX64RegisterDr1, WHvX64RegisterDr2, WHvX64RegisterDr3, WHvX64RegisterDr6, WHvX64RegisterDr7] {
+            let _ = set_reg64(self.partition, self.vp_index, name, 0);
+        }
+        Ok(())
+    }
+
+    fn reset_vcpu_events(&mut self) -> Result<(), HvError> {
+        // Clear pending interruption / interrupt shadow.
+        let _ = set_reg64(self.partition, self.vp_index, WHvRegisterPendingInterruption, 0);
+        let _ = set_reg64(self.partition, self.vp_index, WHvRegisterInterruptState, 0);
+        Ok(())
+    }
+}
+
+impl WhpxVcpu {
+    fn xsave_len(&self) -> usize {
+        // Leaf 0xD subleaf 0 ECX is the XSAVE area size; fall back to 4096.
+        let e = self.cpuid.iter().find(|e| e.function == 0xd && e.index == 0);
+        match e {
+            Some(e) if e.ecx as usize >= 4096 => (e.ecx as usize).min(16384),
+            _ => 4096,
+        }
+    }
+}
+
+fn msr_name(index: u32) -> Option<WHV_REGISTER_NAME> {
+    Some(match index {
+        0xC000_0080 => WHvX64RegisterEfer,
+        0xC000_0081 => WHvX64RegisterStar,
+        0xC000_0082 => WHvX64RegisterLstar,
+        0xC000_0083 => WHvX64RegisterCstar,
+        0xC000_0084 => WHvX64RegisterSfmask,
+        0xC000_0102 => WHvX64RegisterKernelGsBase,
+        0x0000_0010 => WHvX64RegisterTsc,
+        0x0000_001B => WHvX64RegisterApicBase,
+        0x0000_0174 => WHvX64RegisterSysenterCs,
+        0x0000_0175 => WHvX64RegisterSysenterEsp,
+        0x0000_0176 => WHvX64RegisterSysenterEip,
+        0x0000_0277 => WHvX64RegisterPat,
+        0x0000_02FF => WHvX64RegisterMsrMtrrDefType,
+        0x0000_00FE => WHvX64RegisterMsrMtrrCap,
+        0x0000_06E0 => WHvX64RegisterTscDeadline,
+        _ => return None,
+    })
+}
+
+impl Vcpu for WhpxVcpu {
+    fn run(&mut self) -> Result<Exit<'_>, HvError> {
+        self.maybe_warm_reset();
+        self.apply_pending()?;
+        self.last_exit_is_io_read = false;
+        // Loop over internal exits (CPUID/MSR/APIC EOI) until something the device model or loop
+        // needs to see. The borrowed exit references `self.io_buf`/`self.mmio_buf`, so data is
+        // copied into those stable buffers before returning.
+        loop {
+            let hr = unsafe {
+                WHvRunVirtualProcessor(
+                    self.partition,
+                    self.vp_index,
+                    self.exit_ctx.as_mut() as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<WHV_RUN_VP_EXIT_CONTEXT>() as u32,
+                )
+            };
+            if hr < 0 {
+                // A cancelled/aborted run can surface as an error HRESULT; treat the documented
+                // cancellation as an interrupt so the loop re-enters.
+                return Err(hr_err("WHvRunVirtualProcessor", hr));
+            }
+            let reason = self.exit_ctx.ExitReason;
+            self.last_rip = self.exit_ctx.VpContext.Rip;
+            self.last_rflags = self.exit_ctx.VpContext.Rflags;
+            match reason {
+                WHvRunVpExitReasonX64Cpuid => {
+                    let ctx = unsafe { self.exit_ctx.Anonymous.CpuidAccess };
+                    self.handle_cpuid(&ctx)?;
+                    continue;
+                }
+                WHvRunVpExitReasonX64MsrAccess => {
+                    let ctx = unsafe { self.exit_ctx.Anonymous.MsrAccess };
+                    self.handle_msr(&ctx)?;
+                    continue;
+                }
+                WHvRunVpExitReasonX64ApicEoi => {
+                    // In userspace-IOAPIC mode the EOI exits tell us a level vector was
+                    // acknowledged; the userspace IOAPIC models track their own lines, so this is
+                    // informational. Continue without bothering the run loop.
+                    continue;
+                }
+                WHvRunVpExitReasonX64InterruptWindow => {
+                    return Ok(Exit::Yield);
+                }
+                WHvRunVpExitReasonCanceled => {
+                    return Err(HvError::Interrupted);
+                }
+                WHvRunVpExitReasonX64Halt => {
+                    return Ok(Exit::Hlt);
+                }
+                WHvRunVpExitReasonX64IoPortAccess => {
+                    let ctx = unsafe { self.exit_ctx.Anonymous.IoPortAccess };
+                    return self.finish_portio(&ctx);
+                }
+                WHvRunVpExitReasonMemoryAccess => {
+                    let ctx = unsafe { self.exit_ctx.Anonymous.MemoryAccess };
+                    if let Some(ex) = self.finish_mmio(&ctx)? {
+                        return Ok(ex);
+                    }
+                    // Unsupported instruction shape: inject the error via a shutdown-like
+                    // diagnostic exit so the loop does not spin silently.
+                    tracing::warn!(
+                        gpa = format!("{:#x}", ctx.Gpa),
+                        bytes = format!("{:02x?}", &ctx.InstructionBytes[..(ctx.InstructionByteCount as usize).min(16)]),
+                        "WHPX: unsupported MMIO instruction"
+                    );
+                    return Ok(Exit::InternalError("whpx: unsupported MMIO instruction"));
+                }
+                WHvRunVpExitReasonUnrecoverableException
+                | WHvRunVpExitReasonNone
+                | WHvRunVpExitReasonInvalidVpRegisterValue => {
+                    return Ok(Exit::Shutdown);
+                }
+                WHvRunVpExitReasonUnsupportedFeature => {
+                    return Ok(Exit::Other(reason as u32));
+                }
+                WHvRunVpExitReasonException => {
+                    return Ok(Exit::Yield);
+                }
+                other => {
+                    tracing::debug!(reason = other, "WHPX: unhandled exit reason");
+                    return Ok(Exit::Other(other as u32));
+                }
+            }
+        }
+    }
+
+    fn run_owned(&mut self) -> Result<OwnedExit, HvError> {
+        // The borrowed path is what the vCPU loop uses; build an owned exit from the same decode
+        // without holding a borrow across the return.
+        loop {
+            let hr = unsafe {
+                WHvRunVirtualProcessor(
+                    self.partition,
+                    self.vp_index,
+                    self.exit_ctx.as_mut() as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<WHV_RUN_VP_EXIT_CONTEXT>() as u32,
+                )
+            };
+            if hr < 0 {
+                return Err(hr_err("WHvRunVirtualProcessor", hr));
+            }
+            let reason = self.exit_ctx.ExitReason;
+            self.last_rip = self.exit_ctx.VpContext.Rip;
+            self.last_rflags = self.exit_ctx.VpContext.Rflags;
+            match reason {
+                WHvRunVpExitReasonX64Cpuid => {
+                    let ctx = unsafe { self.exit_ctx.Anonymous.CpuidAccess };
+                    self.handle_cpuid(&ctx)?;
+                    continue;
+                }
+                WHvRunVpExitReasonX64MsrAccess => {
+                    let ctx = unsafe { self.exit_ctx.Anonymous.MsrAccess };
+                    self.handle_msr(&ctx)?;
+                    continue;
+                }
+                WHvRunVpExitReasonX64ApicEoi => continue,
+                WHvRunVpExitReasonX64InterruptWindow => return Ok(OwnedExit::Yield),
+                WHvRunVpExitReasonCanceled => return Err(HvError::Interrupted),
+                WHvRunVpExitReasonX64Halt => return Ok(OwnedExit::Hlt),
+                WHvRunVpExitReasonUnrecoverableException
+                | WHvRunVpExitReasonNone
+                | WHvRunVpExitReasonInvalidVpRegisterValue => return Ok(OwnedExit::Shutdown),
+                WHvRunVpExitReasonX64IoPortAccess => {
+                    let ctx = unsafe { self.exit_ctx.Anonymous.IoPortAccess };
+                    let access = unsafe { ctx.AccessInfo.AsUINT32 };
+                    let is_write = access & 1 != 0;
+                    let size = (((access >> 1) & 7) + 1) as usize;
+                    let port = ctx.PortNumber;
+                    if is_write {
+                        let mut data = ctx.Rax.to_le_bytes()[..size.min(8)].to_vec();
+                        data.resize(size.min(8), 0);
+                        self.pending_rip = Some(self.exit_ctx.VpContext.Rip + self.instr_len() as u64);
+                        return Ok(OwnedExit::PioOut { port, data });
+                    } else {
+                        self.pending_rip = Some(self.exit_ctx.VpContext.Rip + self.instr_len() as u64);
+                        self.last_exit_is_io_read = true;
+                        self.pending_read = PendingRead::Gpr { reg: 0, size: size.min(8) as u8, data: Vec::new(), src: 0 };
+                        return Ok(OwnedExit::PioIn { port, data: vec![0u8; size.min(8)] });
+                    }
+                }
+                WHvRunVpExitReasonMemoryAccess => {
+                    let ctx = unsafe { self.exit_ctx.Anonymous.MemoryAccess };
+                    if let Some(dec) = self.decode_mmio_access(&ctx) {
+                        let access_type = (unsafe { ctx.AccessInfo.AsUINT32 }) & 3;
+                        // AccessType: 0=read, 1=write, 2=execute.
+                        let is_write = access_type == 1 || matches!(dec.kind, MmioKind::Write { .. });
+                        self.pending_rip = Some(self.exit_ctx.VpContext.Rip + self.instr_len() as u64);
+                        match dec.kind {
+                            MmioKind::Read { reg, size } => {
+                                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 0 };
+                                self.last_exit_is_io_read = true;
+                                return Ok(OwnedExit::MmioRead { addr: ctx.Gpa, data: vec![0u8; size as usize] });
+                            }
+                            MmioKind::ReadZx { reg, size, dst } | MmioKind::ReadSx { reg, size, dst } => {
+                                let _ = dst;
+                                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 0 };
+                                self.last_exit_is_io_read = true;
+                                return Ok(OwnedExit::MmioRead { addr: ctx.Gpa, data: vec![0u8; size as usize] });
+                            }
+                            MmioKind::Write { reg, size, imm } => {
+                                let mut data = vec![0u8; size as usize];
+                                match imm {
+                                    Some(v) => {
+                                        for k in 0..size as usize {
+                                            data[k] = ((v as u64) >> (8 * k)) as u8;
+                                        }
+                                    }
+                                    None => {
+                                        if let Ok(regval) = get_reg64(self.partition, self.vp_index, GPR_REG_ORDER[reg as usize & 15]) {
+                                            let b = regval.to_le_bytes();
+                                            data.copy_from_slice(&b[..size as usize]);
+                                        }
+                                    }
+                                }
+                                let _ = is_write;
+                                return Ok(OwnedExit::MmioWrite { addr: ctx.Gpa, data });
+                            }
+                        }
+                    }
+                    return Ok(OwnedExit::InternalError);
+                }
+                WHvRunVpExitReasonUnsupportedFeature => return Ok(OwnedExit::Other(reason as u32)),
+                WHvRunVpExitReasonException => return Ok(OwnedExit::Yield),
+                other => return Ok(OwnedExit::Other(other as u32)),
+            }
+        }
+    }
+
+    fn commit_read(&mut self, data: &[u8]) {
+        // The borrowed loop writes into the data slice handed out by run_owned/run directly; the
+        // owned path goes through commit_read. Both funnel into `pending_read`.
+        if !self.last_exit_is_io_read {
+            return;
+        }
+        if let PendingRead::Gpr { data: pd, src, .. } = &mut self.pending_read {
+            pd.clear();
+            pd.extend_from_slice(data);
+            *src = 0;
+        }
+    }
+
+    fn debug_snapshot(&self) -> Option<VcpuDebug> {
+        let names = [WHvX64RegisterRsp, WHvX64RegisterCr3, WHvX64RegisterCr2];
+        let vals = get_regs_impl(self.partition, self.vp_index, &names).ok()?;
+        Some(VcpuDebug {
+            rip: self.last_rip,
+            rsp: unsafe { vals[0].Reg64 },
+            cr3: unsafe { vals[1].Reg64 },
+            rflags: self.last_rflags,
+            cr2: unsafe { vals[2].Reg64 },
+        })
+    }
+
+    fn inject_interrupt(&mut self, vector: u8) {
+        // Inject a fixed interrupt to this vCPU's LAPIC (APIC id = vp_index in x2APIC mode).
+        let bf: u64 = (WHvX64InterruptTypeFixed as u64 & 0xff)
+            | ((WHvX64InterruptDestinationModePhysical as u64 & 0xf) << 8)
+            | ((WHvX64InterruptTriggerModeEdge as u64 & 0xf) << 12);
+        let ctl = WHV_INTERRUPT_CONTROL {
+            _bitfield: bf,
+            Destination: self.vp_index,
+            Vector: vector as u32,
+        };
+        let _ = unsafe {
+            WHvRequestInterrupt(
+                self.partition,
+                &ctl,
+                std::mem::size_of::<WHV_INTERRUPT_CONTROL>() as u32,
+            )
+        };
+    }
+
+    fn state_handle(&self) -> Option<Box<dyn VcpuState + Send>> {
+        // A second handle to the SAME WHP VP: register access is thread-safe and only valid while the
+        // owning thread is parked outside WHvRunVirtualProcessor (snapshot / gdb stub do exactly
+        // that). It must never be used to run the vCPU, and dropping it must not delete the VP.
+        let mut h = WhpxVcpu::new(self.partition, self.vp_index, self.tsc_khz, self.vp_count.clone());
+        h.cpuid = self.cpuid.clone();
+        h.is_bsp = self.is_bsp;
+        Some(Box::new(h))
+    }
+
+    fn reset_to_vector(&mut self) -> Result<(), HvError> {
+        self.reset_to_vector_inner()
+    }
+
+    fn set_control(&mut self, ctl: &Arc<crate::control::VmContext>) {
+        self.ctl = Some(ctl.clone());
+        self.reset_gen_seen = ctl.reset_gen.load(Ordering::SeqCst);
+        // Install the backend kick: WHPX cancels a blocked WHvRunVirtualProcessor. The cancellation
+        // applies to this VM's partition; we cancel the requested vCPU's current id space.
+        let part = self.partition;
+        let vp_count = self.vp_count.clone();
+        let _ = ctl.kick_cb.set(Arc::new(move || {
+            // Cancel every created VP: the BSP is parked inside WHvRunVirtualProcessor (HLT) and
+            // only returns through WHvRunVpExitReasonCanceled (reported as Interrupted). A kick is
+            // rare (producer wake / pause / stop), so cancelling each VP in turn is cheap.
+            let n = vp_count.load(Ordering::Relaxed).max(1);
+            for vp in 0..n {
+                // SAFETY: partition is a live partition handle owned by the VM; cancelling a VP
+                // that is not currently running is a documented no-op error.
+                unsafe {
+                    WHvCancelRunVirtualProcessor(part, vp, 0);
+                }
+            }
+        }));
+    }
+}
+
+// The borrowed `finish_portio`/`finish_mmio` helpers live in an impl block to keep `run` readable.
+impl WhpxVcpu {
+    fn finish_portio<'a>(&'a mut self, ctx: &WHV_X64_IO_PORT_ACCESS_CONTEXT) -> Result<Exit<'a>, HvError> {
+        let access = unsafe { ctx.AccessInfo.AsUINT32 };
+        let is_write = access & 1 != 0;
+        let access_size = ((access >> 1) & 7) as u8;
+        let size = (access_size + 1) as usize;
+        let size = size.min(8);
+        let port = ctx.PortNumber;
+        let len = self.instr_len() as u64;
+        self.pending_rip = Some(self.exit_ctx.VpContext.Rip + len);
+        if is_write {
+            let bytes = ctx.Rax.to_le_bytes();
+            self.io_buf[..size].copy_from_slice(&bytes[..size]);
+            Ok(Exit::Io(IoAccess::PioOut { port, data: &self.io_buf[..size] }))
+        } else {
+            // The device handler writes the read value into `data`; apply_pending copies it into
+            // RAX before the next entry.
+            for b in &mut self.io_buf[..size] {
+                *b = 0;
+            }
+            self.pending_read = PendingRead::Gpr {
+                reg: 0, // RAX
+                size: size as u8,
+                data: Vec::new(),
+                src: 1,
+            };
+            // The borrowed slice points at io_buf; the generic loop's handler writes into it, and
+            // apply_pending reads it back on the next run() (copying io_buf into pending_read).
+            Ok(Exit::Io(IoAccess::PioIn { port, data: &mut self.io_buf[..size] }))
+        }
+    }
+
+    fn finish_mmio<'a>(&'a mut self, ctx: &WHV_MEMORY_ACCESS_CONTEXT) -> Result<Option<Exit<'a>>, HvError> {
+        let Some(dec) = self.decode_mmio_access(ctx) else {
+            return Ok(None);
+        };
+        let len = self.instr_len() as u64;
+        self.pending_rip = Some(self.exit_ctx.VpContext.Rip + len);
+        let addr = ctx.Gpa;
+        match dec.kind {
+            MmioKind::Read { reg, size } => {
+                let n = (size as usize).min(8);
+                self.mmio_buf.clear();
+                self.mmio_buf.resize(n, 0);
+                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 2 };
+                Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
+            }
+            MmioKind::ReadZx { reg, size, dst } => {
+                let n = (size as usize).min(8);
+                self.mmio_buf.clear();
+                self.mmio_buf.resize(n, 0);
+                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 2 };
+                // Zero-extend is handled by merge_partial for the raw size; merging into the same
+                // GPR with zero-extension yields the architectural result for movzx.
+                let _ = dst;
+                Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
+            }
+            MmioKind::ReadSx { reg, size, dst } => {
+                let n = (size as usize).min(8);
+                self.mmio_buf.clear();
+                self.mmio_buf.resize(n, 0);
+                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 2 };
+                let _ = dst;
+                Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
+            }
+            MmioKind::Write { reg, size, imm } => {
+                let n = (size as usize).min(8);
+                let mut bytes = [0u8; 8];
+                match imm {
+                    Some(v) => {
+                        for k in 0..n {
+                            bytes[k] = ((v as u64) >> (8 * k)) as u8;
+                        }
+                    }
+                    None => {
+                        let regval = get_reg64(self.partition, self.vp_index, GPR_REG_ORDER[reg as usize & 15])?;
+                        bytes.copy_from_slice(&regval.to_le_bytes());
+                    }
+                }
+                self.io_buf[..n].copy_from_slice(&bytes[..n]);
+                Ok(Some(Exit::Io(IoAccess::MmioWrite { addr, data: &self.io_buf[..n] })))
+            }
+        }
+    }
+}

@@ -69,18 +69,10 @@ impl VirtioRngCore {
             if self.pool_pos >= self.pool.len() {
                 const POOL: usize = 64 * 1024;
                 self.pool.resize(POOL, 0);
-                // SAFETY: pool is a valid writable buffer of POOL bytes.
-                let n = unsafe {
-                    libc::getrandom(
-                        self.pool.as_mut_ptr() as *mut libc::c_void,
-                        POOL,
-                        0,
-                    )
-                };
-                if n <= 0 {
+                if !crate::sys::fill_random(&mut self.pool[..POOL]) {
                     break;
                 }
-                self.pool.truncate(n as usize);
+                self.pool.truncate(POOL);
                 self.pool_pos = 0;
             }
             let avail = self.pool.len() - self.pool_pos;

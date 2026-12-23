@@ -67,7 +67,7 @@ pub(crate) struct VdevBundle {
     pub(crate) input_tab: Option<virtio_input::VirtioInput>,
     #[cfg(feature = "dev-virtio-balloon")]
     pub(crate) balloon: Option<virtio_balloon::VirtioBalloonMmio>,
-    #[cfg(feature = "dev-tpm")]
+    #[cfg(all(feature = "dev-tpm", unix))]
     pub(crate) tpm: Option<tpm_tis::TpmTis>,
     pub(crate) mmio_devs: Vec<acpi::MmioDev>,
     /// Extra `[virtio.*]` devices on the MMIO transport (base address, device object).
@@ -88,7 +88,7 @@ pub(crate) fn build_virtio_devices(
     net_gsi: u32,
     gpu_gsi: u32,
     wake_bsp: impl Fn() + Send + Sync + 'static,
-    vm: std::sync::Arc<dyn crate::hv::Vm>,
+    #[allow(unused_variables)] vm: std::sync::Arc<dyn crate::hv::Vm>,
     memory_map: std::sync::Arc<crate::guest_mem::VmMemoryMap>,
 ) -> Result<VdevBundle, VmmError> {
         let wake_arc: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(wake_bsp);
@@ -96,6 +96,7 @@ pub(crate) fn build_virtio_devices(
         #[cfg(feature = "dev-virtio-blk")]
         let mut blk: Option<VirtioBlkMmio> = None;
         #[cfg(feature = "dev-virtio-blk")]
+        #[allow(unused_mut)]
         let mut blk_vhost_user: Option<Box<dyn crate::virtio_dev::MmioVirtio>> = None;
         let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
         if let Some(d) = config.resolved_disks().first().cloned() {
@@ -105,15 +106,25 @@ pub(crate) fn build_virtio_devices(
             #[cfg(feature = "dev-virtio-blk")]
             {
                 if config.storage.backend == "vhost-user" {
-                    let _ = file;
-                    let sock = config.storage.socket.clone().unwrap_or_default();
-                    let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
-                        &sock,
-                        Some(memory_map.clone()),
-                        config.storage.queues,
-                    );
-                    tracing::info!(socket = %sock, "microvm: virtio-blk backed by vhost-user");
-                    blk_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, blk_gsi)));
+                    #[cfg(unix)]
+                    {
+                        let _ = file;
+                        let sock = config.storage.socket.clone().unwrap_or_default();
+                        let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
+                            &sock,
+                            Some(memory_map.clone()),
+                            config.storage.queues,
+                        );
+                        tracing::info!(socket = %sock, "microvm: virtio-blk backed by vhost-user");
+                        blk_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, blk_gsi)));
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = (file, memory_map.clone());
+                        return Err(VmmError::Load(
+                            "storage.backend = \"vhost-user\" requires Unix domain sockets; use the in-process backend on Windows".into(),
+                        ));
+                    }
                 } else {
                     blk = Some(
                         if config.storage.queues > 1 {
@@ -161,13 +172,23 @@ pub(crate) fn build_virtio_devices(
                     .filter(|d| d.backend == "vhost-user")
                     .and_then(|d| d.socket.clone());
                 if let Some(sock) = vh_sock {
-                    let fe = crate::virtio_vhost_user::VhostUserGpu::with_memory(
-                        &sock,
-                        1,
-                        Some(memory_map.clone()),
-                    );
-                    gpu_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, gpu_gsi)));
-                    tracing::info!(socket = %sock, "microvm: virtio-gpu backed by vhost-user");
+                    #[cfg(unix)]
+                    {
+                        let fe = crate::virtio_vhost_user::VhostUserGpu::with_memory(
+                            &sock,
+                            1,
+                            Some(memory_map.clone()),
+                        );
+                        gpu_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, gpu_gsi)));
+                        tracing::info!(socket = %sock, "microvm: virtio-gpu backed by vhost-user");
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = sock;
+                        return Err(VmmError::Load(
+                            "display.backend = \"vhost-user\" requires Unix domain sockets; use the in-process virtio-gpu on Windows".into(),
+                        ));
+                    }
                 } else {
                     gpu_dev = Some(VirtioGpuMmio::with_size(gpu_gsi, dw, dh));
                 }
@@ -251,15 +272,19 @@ pub(crate) fn build_virtio_devices(
         // TPM 2.0 TIS over MMIO, when requested. The TPM implementation is external (swtpm); the VMM
         // connects to its unix socket at <work_dir>/swtpm.sock. The guest's tpm_tis driver binds the
         // MMIO region at 0xFED40000 (described in the DSDT) and drives commands through the FIFO.
-        #[cfg(feature = "dev-tpm")]
+        #[cfg(all(feature = "dev-tpm", unix))]
         let mut tpm: Option<tpm_tis::TpmTis> = None;
-        #[cfg(not(feature = "dev-tpm"))]
+        #[cfg(not(all(feature = "dev-tpm", unix)))]
         if config.tpm {
             return Err(VmmError::Load(
-                "machine.tpm requested but this build lacks the `dev-tpm` feature".into(),
+                if cfg!(feature = "dev-tpm") {
+                    "machine.tpm requires a Unix socket to swtpm; not available on Windows".into()
+                } else {
+                    "machine.tpm requested but this build lacks the `dev-tpm` feature".into()
+                },
             ));
         }
-        #[cfg(feature = "dev-tpm")]
+        #[cfg(all(feature = "dev-tpm", unix))]
         if config.tpm {
             let sock = format!("{}/swtpm.sock", config.work_dir.trim_end_matches('/'));
             tpm = Some(
@@ -286,6 +311,7 @@ pub(crate) fn build_virtio_devices(
         #[cfg(feature = "dev-virtio-net")]
         let mut net: Option<VirtioNetMmio> = None;
         #[cfg(feature = "dev-virtio-net")]
+        #[allow(unused_mut)]
         let mut net_vhost_user: Option<Box<dyn crate::virtio_dev::MmioVirtio>> = None;
         let net_cfg = config.network.as_ref();
         let want_net = net_cfg
@@ -300,26 +326,36 @@ pub(crate) fn build_virtio_devices(
         #[cfg(feature = "dev-virtio-net")]
         if let Some(ncfg) = net_cfg.filter(|_| want_net) {
             if ncfg.backend == "vhost-user" {
-                let sock = ncfg.socket.clone().unwrap_or_default();
-                let mac = if !ncfg.mac.is_empty() {
-                    parse_mac(&ncfg.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56])
-                } else {
-                    [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
-                };
-                let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(
-                    &sock,
-                    mac,
-                    Some(memory_map.clone()),
-                    ncfg.queue_pairs,
-                );
-                tracing::info!(socket = %sock, "microvm: virtio-net backed by vhost-user");
-                net_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, net_gsi)));
-                mmio_devs.push(acpi::MmioDev {
-                    uid: 1,
-                    addr: VIRTIO_NET_ADDR,
-                    len: VIRTIO_MMIO_LEN,
-                    gsi: net_gsi,
-                });
+                #[cfg(unix)]
+                {
+                    let sock = ncfg.socket.clone().unwrap_or_default();
+                    let mac = if !ncfg.mac.is_empty() {
+                        parse_mac(&ncfg.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56])
+                    } else {
+                        [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+                    };
+                    let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(
+                        &sock,
+                        mac,
+                        Some(memory_map.clone()),
+                        ncfg.queue_pairs,
+                    );
+                    tracing::info!(socket = %sock, "microvm: virtio-net backed by vhost-user");
+                    net_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(fe, net_gsi)));
+                    mmio_devs.push(acpi::MmioDev {
+                        uid: 1,
+                        addr: VIRTIO_NET_ADDR,
+                        len: VIRTIO_MMIO_LEN,
+                        gsi: net_gsi,
+                    });
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (memory_map.clone(), net_gsi);
+                    return Err(VmmError::Load(
+                        "network.backend = \"vhost-user\" requires Unix domain sockets; use the in-process backend on Windows".into(),
+                    ));
+                }
             } else {
             let mut nd = VirtioNetMmio::new_with_pairs(net_gsi, ncfg.queue_pairs);
             // MAC: from config if set, else derive deterministically from the tap name so two instances
@@ -351,6 +387,7 @@ pub(crate) fn build_virtio_devices(
             if ncfg.up && !ncfg.tap.is_empty() {
                 // REAL TAP: open the host interface and start the RX reader thread. The reader pushes
                 // frames into an inbox and wakes the vCPU; the run loop drains it in drive_irq_lines.
+                #[cfg(unix)]
                 match tap::Tap::open(&ncfg.tap) {
                     Ok(t) => {
                         tracing::info!(tap = %ncfg.tap, "virtio-net: attached real TAP backend");
@@ -364,6 +401,12 @@ pub(crate) fn build_virtio_devices(
                         // the reason must be in the log, not a hang later.
                         tracing::warn!(tap = %ncfg.tap, err = %e, "virtio-net: could not open TAP; falling back to loopback (no connectivity)");
                     }
+                }
+                #[cfg(not(unix))]
+                {
+                    // TAP (Linux /dev/net/tun) is unavailable; the slirp + TCP forwarder backend
+                    // above already gives the guest the 10.0.2.x network and host services.
+                    tracing::warn!(tap = %ncfg.tap, "virtio-net: TAP is Linux-only; using the in-process slirp backend");
                 }
             }
             net = Some(nd);
@@ -426,11 +469,20 @@ pub(crate) fn build_virtio_devices(
                     "virtio-vsock" => {
                         let vc = &config.virtio.vsock;
                         if vc.backend == "vhost-user" {
-                            let sock = vc.socket.clone().unwrap_or_default();
-                            Box::new(crate::virtio_core::VirtioMmio::new(
-                                crate::virtio_vhost_user::VhostUserVsock::with_memory(&sock, vc.cid as u64, Some(memory_map.clone())),
-                                gsi,
-                            ))
+                            #[cfg(unix)]
+                            {
+                                let sock = vc.socket.clone().unwrap_or_default();
+                                Box::new(crate::virtio_core::VirtioMmio::new(
+                                    crate::virtio_vhost_user::VhostUserVsock::with_memory(&sock, vc.cid as u64, Some(memory_map.clone())),
+                                    gsi,
+                                ))
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                return Err(VmmError::Load(
+                                    "[virtio.vsock] backend = \"vhost-user\" requires Unix; use the in-process tcp backend on Windows".into(),
+                                ));
+                            }
                         } else {
                             let target = crate::net_forward::ForwardTarget::parse(&vc.listen)
                                 .map_err(|e| VmmError::Load(format!("[virtio.vsock] {e}")))?;
@@ -444,15 +496,24 @@ pub(crate) fn build_virtio_devices(
                     #[cfg(feature = "dev-virtio-scsi")]
                     "virtio-scsi" => {
                         if config.virtio.scsi.backend == "vhost-user" {
-                            let sock = config.virtio.scsi.socket.clone().unwrap_or_default();
-                            Box::new(crate::virtio_core::VirtioMmio::new(
-                                crate::virtio_vhost_user::VhostUserScsi::with_memory(
-                                    &sock,
-                                    config.virtio.scsi.queues,
-                                    Some(memory_map.clone()),
-                                ),
-                                gsi,
-                            ))
+                            #[cfg(unix)]
+                            {
+                                let sock = config.virtio.scsi.socket.clone().unwrap_or_default();
+                                Box::new(crate::virtio_core::VirtioMmio::new(
+                                    crate::virtio_vhost_user::VhostUserScsi::with_memory(
+                                        &sock,
+                                        config.virtio.scsi.queues,
+                                        Some(memory_map.clone()),
+                                    ),
+                                    gsi,
+                                ))
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                return Err(VmmError::Load(
+                                    "[virtio.scsi] backend = \"vhost-user\" requires Unix; use the in-process backend on Windows".into(),
+                                ));
+                            }
                         } else {
                             Box::new(crate::virtio_core::VirtioMmio::new(
                                 crate::virtio_extra::build_scsi_core(config)?,
@@ -462,39 +523,61 @@ pub(crate) fn build_virtio_devices(
                     }
                     #[cfg(not(feature = "dev-virtio-scsi"))]
                     "virtio-scsi" => return Err(crate::device_support::missing("dev-virtio-scsi", "virtio-scsi")),
-                    #[cfg(feature = "dev-virtio-9p")]
+                    #[cfg(all(feature = "dev-virtio-9p", unix))]
                     "virtio-9p" => Box::new(crate::virtio_core::VirtioMmio::new(
                         crate::virtio_extra::build_9p_core(config)?,
                         gsi,
                     )),
+                    #[cfg(all(feature = "dev-virtio-9p", not(unix)))]
+                    "virtio-9p" => return Err(VmmError::Load("[virtio.9p] is Unix-only (POSIX metadata); not available on Windows".into())),
                     #[cfg(not(feature = "dev-virtio-9p"))]
                     "virtio-9p" => return Err(crate::device_support::missing("dev-virtio-9p", "virtio-9p")),
                     "virtio-vhost-user" => crate::virtio_extra::build_vhost_user_generic_mmio(config, gsi, memory_map.clone())?,
                     #[cfg(feature = "dev-virtio-fs")]
                     "virtio-fs" => {
                         if config.virtio.fs.backend == "vhost-user" {
-                            let sock = config.virtio.fs.socket.clone().unwrap_or_default();
-                            Box::new(crate::virtio_core::VirtioMmio::new(
-                                crate::virtio_vhost_user::VhostUserFs::with_dax(
-                                    &sock,
-                                    &config.virtio.fs.tag,
-                                    config.virtio.fs.queues,
-                                    Some(memory_map.clone()),
-                                    (config.virtio.fs.dax_mib as u64) << 20,
-                                ),
-                                gsi,
-                            ))
+                            #[cfg(unix)]
+                            {
+                                let sock = config.virtio.fs.socket.clone().unwrap_or_default();
+                                Box::new(crate::virtio_core::VirtioMmio::new(
+                                    crate::virtio_vhost_user::VhostUserFs::with_dax(
+                                        &sock,
+                                        &config.virtio.fs.tag,
+                                        config.virtio.fs.queues,
+                                        Some(memory_map.clone()),
+                                        (config.virtio.fs.dax_mib as u64) << 20,
+                                    ),
+                                    gsi,
+                                ))
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                return Err(VmmError::Load(
+                                    "[virtio.fs] backend = \"vhost-user\" requires Unix; not available on Windows".into(),
+                                ));
+                            }
                         } else {
-                            Box::new(crate::virtio_core::VirtioMmio::new(
-                                crate::virtio_extra::build_fs_core(config)?,
-                                gsi,
-                            ))
+                            #[cfg(unix)]
+                            {
+                                Box::new(crate::virtio_core::VirtioMmio::new(
+                                    crate::virtio_extra::build_fs_core(config)?,
+                                    gsi,
+                                ))
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                return Err(VmmError::Load("[virtio.fs] in-process backend is Unix-only; use a platform share on Windows".into()));
+                            }
                         }
                     }
                     #[cfg(not(feature = "dev-virtio-fs"))]
                     "virtio-fs" => return Err(crate::device_support::missing("dev-virtio-fs", "virtio-fs")),
                     #[cfg(feature = "dev-virtio-pmem")]
                     "virtio-pmem" => {
+                        #[cfg(not(unix))]
+                        { return Err(VmmError::Load("[virtio.pmem] is Linux-only (mmap of a file); not available on Windows".into())); }
+                        #[cfg(unix)]
+                        {
                         let pc = &config.virtio.pmem;
                         let size = pc.size_mib << 20;
                         // microvm ECAM is at 0xB000_0000: place the window just below it.
@@ -539,10 +622,15 @@ pub(crate) fn build_virtio_devices(
                             gsi,
                         ))
                     }
+                        }
                     #[cfg(not(feature = "dev-virtio-pmem"))]
                     "virtio-pmem" => return Err(crate::device_support::missing("dev-virtio-pmem", "virtio-pmem")),
                     #[cfg(feature = "dev-virtio-mem")]
                     "virtio-mem" => {
+                        #[cfg(not(unix))]
+                        { return Err(VmmError::Load("[virtio.mem] is Linux-only (mmap); not available on Windows".into())); }
+                        #[cfg(unix)]
+                        {
                         let mc = &config.virtio.mem;
                         let size = mc.size_mib << 20;
                         let block = mc.block_size_mib << 20;
@@ -595,6 +683,7 @@ pub(crate) fn build_virtio_devices(
                         }));
                         Box::new(crate::virtio_core::VirtioMmio::new(core, gsi))
                     }
+                        }
                     #[cfg(not(feature = "dev-virtio-mem"))]
                     "virtio-mem" => return Err(crate::device_support::missing("dev-virtio-mem", "virtio-mem")),
                     #[cfg(feature = "dev-virtio-snd")]
@@ -645,7 +734,7 @@ pub(crate) fn build_virtio_devices(
         input_tab,
         #[cfg(feature = "dev-virtio-balloon")]
         balloon,
-        #[cfg(feature = "dev-tpm")]
+        #[cfg(all(feature = "dev-tpm", unix))]
         tpm,
         mmio_devs,
         extra_mmio,
@@ -668,7 +757,7 @@ pub(crate) fn load_kernel(
         // FreeBSD publish an ELF kernel with a PVH note (XEN_ELFNOTE_PHYS32_ENTRY) entered per the PVH
         // x86/HVM direct boot ABI. Both are firmware-free; we pick by magic number.
         use linux_loader::loader::KernelLoader;
-        let mut image = std::fs::File::open(kernel)
+        let mut image = crate::sys::FileVolatile::open(kernel)
             .map_err(|e| VmmError::Load(format!("open {kernel}: {e}")))?;
         let mut magic = [0u8; 4];
         {

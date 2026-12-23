@@ -4,6 +4,7 @@
 use crate::*;
 
 /// Parse a `xx:xx:xx:xx:xx:xx` MAC string; None when empty or malformed.
+#[allow(dead_code)]
 fn parse_mac_opt(s: &str) -> Option<[u8; 6]> {
     let parts: Vec<&str> = s.split(':').collect();
     if parts.len() != 6 { return None; }
@@ -431,20 +432,30 @@ impl MicroVm {
                 {
                     let p = layout.plan.require(if layout.blk_legacy { "virtio-blk-legacy" } else { "virtio-blk" })?;
                     if config.storage.backend == "vhost-user" {
-                        let _ = ifile; // the back-end owns the disk file
-                        let sock = config.storage.socket.clone().unwrap_or_default();
-                        let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
-                            &sock,
-                            Some(memory_map.clone()),
-                            config.storage.queues,
-                        );
-                        tracing::info!(socket = %sock, "pc: virtio-blk backed by vhost-user");
-                        br.add(
-                            p.bus,
-                            p.dev,
-                            p.func,
-                            Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_BLK_GSI)),
-                        );
+                        #[cfg(unix)]
+                        {
+                            let _ = ifile; // the back-end owns the disk file
+                            let sock = config.storage.socket.clone().unwrap_or_default();
+                            let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
+                                &sock,
+                                Some(memory_map.clone()),
+                                config.storage.queues,
+                            );
+                            tracing::info!(socket = %sock, "pc: virtio-blk backed by vhost-user");
+                            br.add(
+                                p.bus,
+                                p.dev,
+                                p.func,
+                                Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_BLK_GSI)),
+                            );
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = (ifile, memory_map.clone());
+                            return Err(VmmError::Load(
+                                "storage.backend = \"vhost-user\" requires Unix domain sockets; use the in-process backend on Windows".into(),
+                            ));
+                        }
                     } else {
                         let dev = if config.storage.queues > 1 && !layout.blk_legacy {
                             crate::make_virtio_blk_mq(ifile, PCI_BLK_GSI, config.storage.queues)
@@ -645,15 +656,25 @@ impl MicroVm {
                     #[cfg(feature = "dev-virtio-gpu")]
                     {
                         if disp.backend == "vhost-user" {
-                            let sock = disp.socket.clone().unwrap_or_default();
-                            let fe = crate::virtio_vhost_user::VhostUserGpu::with_memory(
-                                &sock,
-                                1,
-                                Some(memory_map.clone()),
-                            );
-                            let p = layout.plan.require("virtio-gpu")?;
-                            br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_GPU_GSI)));
-                            tracing::info!(socket = %sock, "pc: virtio-gpu backed by vhost-user");
+                            #[cfg(unix)]
+                            {
+                                let sock = disp.socket.clone().unwrap_or_default();
+                                let fe = crate::virtio_vhost_user::VhostUserGpu::with_memory(
+                                    &sock,
+                                    1,
+                                    Some(memory_map.clone()),
+                                );
+                                let p = layout.plan.require("virtio-gpu")?;
+                                br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_GPU_GSI)));
+                                tracing::info!(socket = %sock, "pc: virtio-gpu backed by vhost-user");
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = memory_map.clone();
+                                return Err(VmmError::Load(
+                                    "display.backend = \"vhost-user\" requires Unix domain sockets; use the in-process virtio-gpu on Windows".into(),
+                                ));
+                            }
                         } else {
                             // One device shape (qemu virtio-vga): 8 MiB VGA VRAM BAR0 (RAM-backed when
                             // configured), modern windows + DISPI/legacy VGA on BAR2, MSI-X on BAR4,
@@ -685,13 +706,23 @@ impl MicroVm {
                 #[cfg(feature = "dev-virtio-net")]
                 {
                     if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
-                        let sock = nc.socket.clone().unwrap_or_default();
-                        let mac = parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-                        let pairs = nc.queue_pairs;
-                        let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(&sock, mac, Some(memory_map.clone()), pairs);
-                        let p = layout.plan.require("virtio-net")?;
-                        br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
-                        tracing::info!(socket = %sock, "pc: virtio-net backed by vhost-user");
+                        #[cfg(unix)]
+                        {
+                            let sock = nc.socket.clone().unwrap_or_default();
+                            let mac = parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+                            let pairs = nc.queue_pairs;
+                            let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(&sock, mac, Some(memory_map.clone()), pairs);
+                            let p = layout.plan.require("virtio-net")?;
+                            br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
+                            tracing::info!(socket = %sock, "pc: virtio-net backed by vhost-user");
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = (nc, memory_map.clone());
+                            return Err(VmmError::Load(
+                                "network.backend = \"vhost-user\" requires Unix domain sockets; use the in-process backend on Windows".into(),
+                            ));
+                        }
                     } else {
                     let ncfg = config.network.as_ref();
                     let mut n = virtio_pci_net::VirtioPciNet::new_with_pairs(PCI_NET_GSI, ncfg.map(|n| n.queue_pairs).unwrap_or(1));
@@ -702,6 +733,7 @@ impl MicroVm {
                     // REAL TAP: when [network] tap/up are set, the host bridge is the wire (DHCP/NAT
                     // and the HTTP share live on the host side, like qemu's -netdev tap).
                     if let Some(c) = ncfg.filter(|c| c.up && !c.tap.is_empty()) {
+                        #[cfg(unix)]
                         match crate::tap::Tap::open(&c.tap) {
                             Ok(t) => {
                                 tracing::info!(tap = %c.tap, "virtio-net: attached real TAP backend");
@@ -711,6 +743,11 @@ impl MicroVm {
                             Err(e) => {
                                 tracing::warn!(tap = %c.tap, err = %e, "virtio-net: could not open TAP; falling back to in-process net");
                             }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = c;
+                            tracing::warn!("virtio-net: TAP is Linux-only; using the in-process slirp backend");
                         }
                     }
                     // Bridge guest 10.0.2.2:47590 -> host 127.0.0.1:47590 so the reverse agent connects.
@@ -1292,7 +1329,7 @@ impl MicroVm {
                 None
             },
             ecam_base: pc_ecam_addr,
-            split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
+            split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split || vm_arc.requires_userspace_irqchip(),
             virtio_irq_base: VIRTIO_IRQ_BASE,
             kernel_format: KernelFormat::Uefi,
             entry_rip: firmware::RESET_VECTOR,
@@ -1307,7 +1344,7 @@ impl MicroVm {
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),
-                #[cfg(feature = "dev-tpm")]
+                #[cfg(all(feature = "dev-tpm", unix))]
                 tpm: None,
                 input_events: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::VecDeque::new(),
@@ -1369,7 +1406,7 @@ impl MicroVm {
                 serial_path_for_tick: config.serial_log.clone(),
                 vm: vm_arc.clone(),
                 memory: mem_arc,
-                split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
+                split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split || vm_arc.requires_userspace_irqchip(),
                 virtio_irq_base: VIRTIO_IRQ_BASE,
                 ecam_base: pc_ecam_addr,
                 ctl: ctl.clone(),
@@ -1480,20 +1517,30 @@ impl MicroVm {
             {
                 let bp = layout.plan.require(if layout.blk_legacy { "virtio-blk-legacy" } else { "virtio-blk" })?;
                 if config.storage.backend == "vhost-user" {
-                    let _ = ifile;
-                    let sock = config.storage.socket.clone().unwrap_or_default();
-                    let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
-                        &sock,
-                        Some(memory_map.clone()),
-                        config.storage.queues,
-                    );
-                    tracing::info!(socket = %sock, "pc(kernel): virtio-blk backed by vhost-user");
-                    br.add(
-                        bp.bus,
-                        bp.dev,
-                        bp.func,
-                        Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_BLK_GSI)),
-                    );
+                    #[cfg(unix)]
+                    {
+                        let _ = ifile;
+                        let sock = config.storage.socket.clone().unwrap_or_default();
+                        let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
+                            &sock,
+                            Some(memory_map.clone()),
+                            config.storage.queues,
+                        );
+                        tracing::info!(socket = %sock, "pc(kernel): virtio-blk backed by vhost-user");
+                        br.add(
+                            bp.bus,
+                            bp.dev,
+                            bp.func,
+                            Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_BLK_GSI)),
+                        );
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = (ifile, memory_map.clone());
+                        return Err(VmmError::Load(
+                            "storage.backend = \"vhost-user\" requires Unix domain sockets; use the in-process backend on Windows".into(),
+                        ));
+                    }
                 } else {
                     let dev = if config.storage.queues > 1 && !layout.blk_legacy {
                         crate::make_virtio_blk_mq(ifile, PCI_BLK_GSI, config.storage.queues)
@@ -1577,15 +1624,25 @@ impl MicroVm {
                     #[cfg(feature = "dev-virtio-gpu")]
                     {
                         if disp.backend == "vhost-user" {
-                            let sock = disp.socket.clone().unwrap_or_default();
-                            let fe = crate::virtio_vhost_user::VhostUserGpu::with_memory(
-                                &sock,
-                                1,
-                                Some(memory_map.clone()),
-                            );
-                            let p = layout.plan.require("virtio-gpu")?;
-                            br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_GPU_GSI)));
-                            tracing::info!(socket = %sock, "pc: virtio-gpu backed by vhost-user");
+                            #[cfg(unix)]
+                            {
+                                let sock = disp.socket.clone().unwrap_or_default();
+                                let fe = crate::virtio_vhost_user::VhostUserGpu::with_memory(
+                                    &sock,
+                                    1,
+                                    Some(memory_map.clone()),
+                                );
+                                let p = layout.plan.require("virtio-gpu")?;
+                                br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_GPU_GSI)));
+                                tracing::info!(socket = %sock, "pc: virtio-gpu backed by vhost-user");
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                let _ = memory_map.clone();
+                                return Err(VmmError::Load(
+                                    "display.backend = \"vhost-user\" requires Unix domain sockets; use the in-process virtio-gpu on Windows".into(),
+                                ));
+                            }
                         } else {
                             let vga_class = disp.device == DisplayDevice::VirtioVga
                                 || disp.vga_compat
@@ -1613,13 +1670,23 @@ impl MicroVm {
                 #[cfg(feature = "dev-virtio-net")]
                 {
                     if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
-                        let sock = nc.socket.clone().unwrap_or_default();
-                        let mac = parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-                        let pairs = nc.queue_pairs;
-                        let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(&sock, mac, Some(memory_map.clone()), pairs);
-                        let p = layout.plan.require("virtio-net")?;
-                        br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
-                        tracing::info!(socket = %sock, "pc: virtio-net backed by vhost-user");
+                        #[cfg(unix)]
+                        {
+                            let sock = nc.socket.clone().unwrap_or_default();
+                            let mac = parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+                            let pairs = nc.queue_pairs;
+                            let fe = crate::virtio_vhost_user::VhostUserNet::with_memory_pairs(&sock, mac, Some(memory_map.clone()), pairs);
+                            let p = layout.plan.require("virtio-net")?;
+                            br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_NET_GSI)));
+                            tracing::info!(socket = %sock, "pc: virtio-net backed by vhost-user");
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = (nc, memory_map.clone());
+                            return Err(VmmError::Load(
+                                "network.backend = \"vhost-user\" requires Unix domain sockets; use the in-process backend on Windows".into(),
+                            ));
+                        }
                     } else {
                     let mut n = virtio_pci_net::VirtioPciNet::new_with_pairs(PCI_NET_GSI, config.network.as_ref().map(|n| n.queue_pairs).unwrap_or(1));
                     if let Some(t) = &agent_forward {
@@ -1737,7 +1804,7 @@ impl MicroVm {
             .map_err(|e| VmmError::Memory(e.to_string()))?;
 
         // Load the bzImage at 1 MiB.
-        let mut image = std::fs::File::open(kernel_path)
+        let mut image = crate::sys::FileVolatile::open(kernel_path)
             .map_err(|e| VmmError::Load(format!("open kernel {kernel_path}: {e}")))?;
         use linux_loader::loader::KernelLoader;
         let loaded = linux_loader::loader::BzImage::load(
@@ -1814,7 +1881,7 @@ impl MicroVm {
             _fw_memory: None,
             fw_vars_path: None,
             ecam_base: PC_ECAM_ADDR,
-            split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
+            split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split || vm_arc.requires_userspace_irqchip(),
             virtio_irq_base: VIRTIO_IRQ_BASE,
             kernel_format: KernelFormat::BzImage,
             entry_rip: KERNEL_LOAD_ADDR + 0x200,
@@ -1829,7 +1896,7 @@ impl MicroVm {
             devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
                 serial: serial,
                 virtio: Vec::new(),
-                #[cfg(feature = "dev-tpm")]
+                #[cfg(all(feature = "dev-tpm", unix))]
                 tpm: None,
                 input_events: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::VecDeque::new(),
@@ -1887,7 +1954,7 @@ impl MicroVm {
                 serial_path_for_tick: config.serial_log.clone(),
                 vm: vm_arc.clone(),
                 memory: mem_arc,
-                split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split,
+                split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split || vm_arc.requires_userspace_irqchip(),
                 virtio_irq_base: VIRTIO_IRQ_BASE,
                 ecam_base: PC_ECAM_ADDR,
                 ctl: ctl.clone(),

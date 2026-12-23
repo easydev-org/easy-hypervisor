@@ -20,13 +20,23 @@
 // shared, backend-neutral code can `use alloc::…` directly. Under std this is a no-op re-export.
 extern crate alloc;
 
+/// Cross-platform raw descriptor type: a Unix fd on Unix, a HANDLE-sized integer on Windows.
+#[cfg(unix)]
+pub type RawFd = std::os::unix::io::RawFd;
+#[cfg(windows)]
+pub type RawFd = isize;
+
 // ---- Backend-neutral core: always built ------------------------------------------------
 // `hv` holds the hypervisor seam (Exit/IoAccess, HvError, GuestMem, the backend traits);
 // `virtio_ring` is the backend-neutral split-virtqueue walker. Both are generic over `GuestMem`
 // and pull in no KVM/vm-memory/libc/tokio. This is the "same code" the easyos build compiles.
+pub mod sys;
 pub mod hv;
 pub mod hv_easyos;
+#[cfg(unix)]
 pub mod hv_kvm;
+#[cfg(windows)]
+pub mod hv_whpx;
 pub mod vp;
 #[cfg(feature = "dev-ahci")]
 pub mod ahci;
@@ -121,6 +131,7 @@ pub mod pio_map;
 // The control plane is per-VM now: callers act on the VM's own `Arc<VmContext>` (vm.ctl); there
 // are no process-global "active VM" delegates.
 pub use control::VmContext;
+#[cfg(unix)]
 pub(crate) use control::sigusr1_noop;
 pub mod device_io;
 pub mod device_plan;
@@ -143,8 +154,9 @@ pub mod pvh;
 pub mod net_forward;
 pub mod share;
 pub mod snapshot;
+#[cfg(unix)]
 pub mod tap;
-#[cfg(feature = "dev-tpm")]
+#[cfg(all(feature = "dev-tpm", unix))]
 pub mod tpm_tis;
 pub mod uart8250;
 #[cfg(feature = "dev-virtio-balloon")]
@@ -167,7 +179,19 @@ pub mod virtio_pci_common; // unified virtio-mmio device trait + registry
 pub mod virtio_core;
 pub mod guest_mem;
 pub mod slirp;
+#[cfg(unix)]
 pub mod vhost_user;
+#[cfg(not(unix))]
+pub mod vhost_user {
+    //! Windows: vhost-user is a Unix-socket protocol and is not implemented here. The constants
+    //! are re-exported so the virtio-iommu core (which can still report IOTLB updates) compiles.
+    pub const VHOST_IOTLB_UPDATE: u8 = 2;
+    pub const VHOST_IOTLB_INVALIDATE: u8 = 3;
+    pub const VHOST_ACCESS_RO: u8 = 0x1;
+    pub const VHOST_ACCESS_WO: u8 = 0x2;
+    pub const VHOST_ACCESS_RW: u8 = 0x3;
+}
+#[cfg(unix)]
 pub mod virtio_vhost_user;
 pub mod virtio_extra;
 #[cfg(feature = "dev-virtio-rng")]
@@ -179,8 +203,10 @@ pub mod virtio_vsock;
 #[cfg(feature = "dev-virtio-scsi")]
 pub mod virtio_scsi;
 #[cfg(feature = "dev-virtio-9p")]
+#[cfg(unix)]
 pub mod virtio_9p;
 #[cfg(feature = "dev-virtio-fs")]
+#[cfg(unix)]
 pub mod virtio_fs;
 #[cfg(feature = "dev-virtio-pmem")]
 pub mod virtio_pmem;
@@ -252,6 +278,7 @@ const VIRTIO_BALLOON_ADDR: u64 = VIRTIO_MMIO_BASE + 5 * VIRTIO_MMIO_LEN;
 /// (qemu's tpm-tis default), 4 KiB per locality; we expose locality 0 at this base.
 const TPM_TIS_ADDR: u64 = 0xFED4_0000;
 const TPM_TIS_LEN: u64 = 0x1000;
+#[allow(dead_code)]
 const TPM_TIS_GSI: u32 = 8;
 // Slot 6: spare slot for a HOT-ADDED virtio-blk (machine.hotplug pre-declares it in the DSDT).
 const VIRTIO_HOTPLUG_ADDR: u64 = VIRTIO_MMIO_BASE + 6 * VIRTIO_MMIO_LEN;
@@ -404,6 +431,7 @@ pub struct MicroVm {
     pub(crate) split_irqchip: bool,
     /// Base GSI of the virtio-mmio transports: 24 (ioapic2, ACPI-on) or 5 (acpi=off). Run() uses it to
     /// decide irqfd (GSI<24, in-kernel IOAPIC0) vs KVM_SIGNAL_MSI (GSI>=24, userspace IOAPIC2).
+    #[allow(dead_code)]
     pub(crate) virtio_irq_base: u32,
     /// The ECAM (MMCONFIG) base address the machine advertises in MCFG, so the MMIO handler decodes
     /// the same window the guest was told about (microvm: 0xB0000000, pc: 0xE0000000).
@@ -532,7 +560,7 @@ fn setup_irqchip(
     cfg: &MachineConfig,
     ctl: &control::VmContext,
 ) -> Result<(), VmmError> {
-    let use_split = cfg.irqchip == easy_hypervisor_config::Irqchip::Split;
+    let use_split = cfg.irqchip == easy_hypervisor_config::Irqchip::Split || vm.requires_userspace_irqchip();
     let ic = hv::IrqchipConfig {
         split: use_split,
         pit: cfg.pit,
@@ -664,83 +692,105 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
     ranges: &[(GuestAddress, usize)],
 ) -> Result<(Arc<GuestMemoryMmap>, Arc<crate::guest_mem::VmMemoryMap>), VmmError> {
     use easy_hypervisor_config::MemoryBackend;
+    #[cfg(unix)]
     let total: u64 = ranges.iter().map(|(_, l)| *l as u64).sum();
-    let mut memfd_for_map: Option<std::os::unix::io::RawFd> = None;
+    let mut memfd_for_map: Option<crate::RawFd> = None;
+    #[cfg(not(unix))]
+    let _ = &mut memfd_for_map;
     let mem: GuestMemoryMmap = match config.memory.backend {
         MemoryBackend::Anonymous => GuestMemoryMmap::from_ranges(ranges)
             .map_err(|e| VmmError::Memory(e.to_string()))?,
         MemoryBackend::Memfd => {
-            // qemu memory-backend-memfd: anonymous shared memory file with a name, MAP_SHARED.
-            let name = std::ffi::CString::new("easy-hypervisor-guest-ram").unwrap();
-            // SAFETY: valid C string and flags; returns a new memfd or -1.
-            let fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC) };
-            if fd < 0 {
-                return Err(VmmError::Memory(format!(
-                    "memfd_create: {}",
-                    std::io::Error::last_os_error()
-                )));
+            #[cfg(unix)]
+            {
+                // qemu memory-backend-memfd: anonymous shared memory file with a name, MAP_SHARED.
+                let name = std::ffi::CString::new("easy-hypervisor-guest-ram").unwrap();
+                // SAFETY: valid C string and flags; returns a new memfd or -1.
+                let fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC) };
+                if fd < 0 {
+                    return Err(VmmError::Memory(format!(
+                        "memfd_create: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+                // Keep a dup of the memfd for vhost-user SET_MEM_TABLE; it is stored in the per-VM
+                // VmMemoryMap below (the File is consumed by the mmap helper and dropped, but the
+                // mapping and the dup stay alive).
+                // SAFETY: fd is a live memfd; dup returns a new owned fd or -1.
+                let keep = unsafe { libc::dup(fd as i32) };
+                // SAFETY: fd is a freshly created memfd owned by this function; File takes ownership (closes on drop,
+                // but mmap keeps the mapping alive after the File is dropped).
+                let file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd as i32) };
+                file.set_len(total)
+                    .map_err(|e| VmmError::Memory(format!("memfd ftruncate: {e}")))?;
+                let mut off = 0u64;
+                let mut entries = Vec::new();
+                for (addr, len) in ranges {
+                    let fo = vm_memory::FileOffset::new(
+                        file.try_clone().map_err(|e| VmmError::Memory(format!("memfd clone: {e}")))?,
+                        off,
+                    );
+                    entries.push((*addr, *len, Some(fo)));
+                    off += *len as u64;
+                }
+                let m = GuestMemoryMmap::from_ranges_with_files(&entries)
+                    .map_err(|e| VmmError::Memory(format!("memfd map: {e}")))?;
+                // Remember this VM's own memfd for the per-VM memory map built below.
+                memfd_for_map = if keep >= 0 { Some(keep) } else { None };
+                m
             }
-            // Keep a dup of the memfd for vhost-user SET_MEM_TABLE; it is stored in the per-VM
-            // VmMemoryMap below (the File is consumed by the mmap helper and dropped, but the
-            // mapping and the dup stay alive).
-            // SAFETY: fd is a live memfd; dup returns a new owned fd or -1.
-            let keep = unsafe { libc::dup(fd as i32) };
-            // SAFETY: fd is a freshly created memfd owned by this function; File takes ownership (closes on drop,
-            // but mmap keeps the mapping alive after the File is dropped).
-            let file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd as i32) };
-            file.set_len(total)
-                .map_err(|e| VmmError::Memory(format!("memfd ftruncate: {e}")))?;
-            let mut off = 0u64;
-            let mut entries = Vec::new();
-            for (addr, len) in ranges {
-                let fo = vm_memory::FileOffset::new(
-                    file.try_clone().map_err(|e| VmmError::Memory(format!("memfd clone: {e}")))?,
-                    off,
-                );
-                entries.push((*addr, *len, Some(fo)));
-                off += *len as u64;
+            #[cfg(not(unix))]
+            {
+                // No memfd on Windows: anonymous private RAM (semantically equivalent for an
+                // in-process VMM; the backing handle is not exposed through SET_MEM_TABLE).
+                GuestMemoryMmap::from_ranges(ranges)
+                    .map_err(|e| VmmError::Memory(e.to_string()))?
             }
-            let m = GuestMemoryMmap::from_ranges_with_files(&entries)
-                .map_err(|e| VmmError::Memory(format!("memfd map: {e}")))?;
-            // Remember this VM's own memfd for the per-VM memory map built below.
-            memfd_for_map = if keep >= 0 { Some(keep) } else { None };
-            m
         }
         MemoryBackend::Hugetlbfs => {
-            // Map from the hugetlbfs pool. Requires `nr_hugepages` reserved by the host; guest RAM is
-            // rounded up to 2 MiB (hugepage size) so the mapping is valid.
-            const HP: u64 = 2 << 20;
-            let alloc = (total + HP - 1) & !(HP - 1);
-            let path = crate::envcfg::hugetlbfs_dir();
-            let p = std::path::Path::new(&path).join(format!("ehyp-{}.mem", std::process::id()));
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&p)
-                .map_err(|e| VmmError::Memory(format!("hugetlbfs open {p:?}: {e}")))?;
-            file.set_len(alloc)
-                .map_err(|e| VmmError::Memory(format!("hugetlbfs ftruncate: {e}")))?;
-            let mut off = 0u64;
-            let mut entries = Vec::new();
-            for (addr, len) in ranges {
-                let fo = vm_memory::FileOffset::new(
-                    file.try_clone().map_err(|e| VmmError::Memory(format!("hugetlbfs clone: {e}")))?,
-                    off,
-                );
-                entries.push((*addr, *len, Some(fo)));
-                off += (*len as u64 + HP - 1) & !(HP - 1);
+            #[cfg(unix)]
+            {
+                // Map from the hugetlbfs pool. Requires `nr_hugepages` reserved by the host; guest RAM is
+                // rounded up to 2 MiB (hugepage size) so the mapping is valid.
+                const HP: u64 = 2 << 20;
+                let alloc = (total + HP - 1) & !(HP - 1);
+                let path = crate::envcfg::hugetlbfs_dir();
+                let p = std::path::Path::new(&path).join(format!("ehyp-{}.mem", std::process::id()));
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&p)
+                    .map_err(|e| VmmError::Memory(format!("hugetlbfs open {p:?}: {e}")))?;
+                file.set_len(alloc)
+                    .map_err(|e| VmmError::Memory(format!("hugetlbfs ftruncate: {e}")))?;
+                let mut off = 0u64;
+                let mut entries = Vec::new();
+                for (addr, len) in ranges {
+                    let fo = vm_memory::FileOffset::new(
+                        file.try_clone().map_err(|e| VmmError::Memory(format!("hugetlbfs clone: {e}")))?,
+                        off,
+                    );
+                    entries.push((*addr, *len, Some(fo)));
+                    off += (*len as u64 + HP - 1) & !(HP - 1);
+                }
+                let m = GuestMemoryMmap::from_ranges_with_files(&entries)
+                    .map_err(|e| VmmError::Memory(format!("hugetlbfs map: {e}")))?;
+                // Keep a dup of the backing file for vhost-user SET_MEM_TABLE (per-VM map below).
+                use std::os::unix::io::AsRawFd;
+                let keep = unsafe { libc::dup(file.as_raw_fd()) };
+                memfd_for_map = if keep >= 0 { Some(keep) } else { None };
+                // Best effort cleanup of the backing file name; the mapping stays valid.
+                let _ = std::fs::remove_file(&p);
+                m
             }
-            let m = GuestMemoryMmap::from_ranges_with_files(&entries)
-                .map_err(|e| VmmError::Memory(format!("hugetlbfs map: {e}")))?;
-            // Keep a dup of the backing file for vhost-user SET_MEM_TABLE (per-VM map below).
-            use std::os::unix::io::AsRawFd;
-            let keep = unsafe { libc::dup(file.as_raw_fd()) };
-            memfd_for_map = if keep >= 0 { Some(keep) } else { None };
-            // Best effort cleanup of the backing file name; the mapping stays valid.
-            let _ = std::fs::remove_file(&p);
-            m
+            #[cfg(not(unix))]
+            {
+                return Err(VmmError::Memory(
+                    "memory backend hugetlbfs is Linux-only; use \"anonymous\" on Windows".into(),
+                ));
+            }
         }
     };
     for (addr, len) in ranges {
@@ -761,7 +811,6 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
         }
     }
     let mem = Arc::new(mem);
-    // Build the per-VM map: one region per guest-physical range (vhost-user needs fd + offset).
     // Build the per-VM memory map: one region per guest-physical range. For memfd/hugetlbfs the
     // backing fd/offset is this VM's own (no process-global fd).
     let mut regions = Vec::with_capacity(ranges.len());
@@ -775,7 +824,7 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
             MemoryBackend::Anonymous => None,
             _ => memfd_for_map.and_then(|b| {
                 // SAFETY: b is a live owned fd; dup returns a new owned fd or -1.
-                let d = unsafe { libc::dup(b) };
+                let d = crate::sys::dup_raw(b);
                 if d >= 0 { Some(d) } else { None }
             }),
         };
@@ -789,9 +838,7 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
         off += *len as u64;
     }
     if let Some(b) = memfd_for_map {
-        // SAFETY: the dup `b` was only used to make per-region dups above; the original memfd is
-        // kept alive by the mmap (and by each region's dup).
-        unsafe { libc::close(b) };
+        crate::sys::close_raw(b);
     }
     let map = Arc::new(crate::guest_mem::VmMemoryMap::new(regions));
     Ok((mem, map))
@@ -801,15 +848,21 @@ pub(crate) fn apply_memory_policy(host_base: usize, len: u64) {
     if host_base == 0 || len == 0 {
         return;
     }
-    // SAFETY: host_base/len describe the guest RAM mmap owned by the VM (valid for its lifetime);
-    // madvise only advises the kernel on that range and cannot move or free it.
+    #[cfg(unix)]
     unsafe {
+        // SAFETY: host_base/len describe the guest RAM mmap owned by the VM (valid for its lifetime);
+        // madvise only advises the kernel on that range and cannot move or free it.
         let p = host_base as *mut libc::c_void;
         let l = len as libc::size_t;
         let thp = libc::madvise(p, l, libc::MADV_HUGEPAGE);
         if thp != 0 {
             tracing::debug!(len_mib = len >> 20, "guest RAM: MADV_HUGEPAGE unavailable (4K pages)");
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = host_base;
+        let _ = len;
     }
 }
 
@@ -970,9 +1023,19 @@ pub(crate) fn open_hypervisor(
 ) -> Result<Arc<dyn hv::Hypervisor>, VmmError> {
     match config.hypervisor {
         easy_hypervisor_config::HypervisorKind::Kvm => {
-            let hv = crate::hv_kvm::KvmHv::open_with_mperf(config.mperf_fix)
-                .map_err(|e| VmmError::Kvm(e.to_string()))?;
-            Ok(Arc::new(hv))
+            #[cfg(unix)]
+            {
+                let hv = crate::hv_kvm::KvmHv::open_with_mperf(config.mperf_fix)
+                    .map_err(|e| VmmError::Kvm(e.to_string()))?;
+                Ok(Arc::new(hv))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = config;
+                Err(VmmError::Kvm(
+                    "KVM is only available on Linux; on Windows use hypervisor = \"whpx\"".into(),
+                ))
+            }
         }
         easy_hypervisor_config::HypervisorKind::Easyos => {
             #[cfg(feature = "easyos-real-sys")]
@@ -988,6 +1051,21 @@ pub(crate) fn open_hypervisor(
                 ))
             }
         }
+        easy_hypervisor_config::HypervisorKind::Whpx => {
+            #[cfg(windows)]
+            {
+                let hv = crate::hv_whpx::WhpxHv::open()
+                    .map_err(|e| VmmError::Kvm(e.to_string()))?;
+                Ok(Arc::new(hv))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = config;
+                Err(VmmError::Kvm(
+                    "WHPX is only available on Windows; use hypervisor = \"kvm\" on Linux".into(),
+                ))
+            }
+        }
     }
 }
 
@@ -996,6 +1074,7 @@ pub fn hypervisor_available(config: &MachineConfig) -> bool {
     match config.hypervisor {
         easy_hypervisor_config::HypervisorKind::Kvm => kvm_available(),
         easy_hypervisor_config::HypervisorKind::Easyos => cfg!(feature = "easyos-real-sys"),
+        easy_hypervisor_config::HypervisorKind::Whpx => cfg!(windows),
     }
 }
 

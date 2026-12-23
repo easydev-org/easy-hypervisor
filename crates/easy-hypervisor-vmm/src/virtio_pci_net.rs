@@ -121,17 +121,21 @@ impl VirtioPciNet {
     }
 
     /// Attach a real host TAP backend (Linux bridge + DHCP/NAT on the host side).
+    #[cfg(unix)]
     pub fn attach_tap(&mut self, tap: crate::tap::Tap) {
         self.core.attach_tap(tap);
     }
 
     /// Start the TAP reader thread; received frames land in the core's rx_inbox and are pumped
     /// into the guest RX queue by `poll_net` on every run-loop pass.
+    #[cfg(unix)]
     pub fn spawn_tap_reader(&self, wake: impl Fn() + Send + 'static) {
         if let (Some(tap), Some(inbox)) = (self.core.tap.as_ref(), self.core.rx_inbox.as_ref()) {
             tap.spawn_reader(inbox.clone(), wake);
         }
     }
+    #[cfg(not(unix))]
+    pub fn spawn_tap_reader(&self, _wake: impl Fn() + Send + 'static) {}
 
     /// Enable the in-process slirp-style TCP forwarder so the guest can reach a host-local TCP service
     /// at `10.0.2.2:<host_port>` (used for the reverse agent on 47590). No real tap needed.

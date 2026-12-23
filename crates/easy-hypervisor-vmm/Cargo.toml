@@ -113,25 +113,30 @@ debug-gdbstub = []
 easy-hypervisor-config = { path = "../easy-hypervisor-config" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-kvm-ioctls = { workspace = true }
-kvm-bindings = { workspace = true }
 vm-memory = { workspace = true }
 linux-loader = { workspace = true, default-features = false }
-libc = "0.2"
 acpi_tables = { workspace = true }
-vmm-sys-util = { workspace = true }
 vm-superio = { workspace = true }
 zerocopy = { workspace = true }
 # Optional: only compiled in with `agent-protocol` (see the feature above).
 prost = { workspace = true, optional = true }
-# core infrastructure: the io_uring ring behind virtio-blk async I/O. NOT optional.
-io-uring = { version = "0.7.17", default-features = false }
 # Optional: pure-Rust zstd decoder for qcow2 compressed clusters (feature `disk-qcow2-zstd`).
 ruzstd = { version = "0.9", optional = true }
 # Optional: pure-Rust deflate/zlib decoder for qcow2 compression_type=0 (legacy) clusters.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
 # core infrastructure: the async runtime + reactor behind the vCPU event loop. NOT optional.
 tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util", "macros"] }
+# Linux/KVM-only dependencies: the KVM backend, io_uring block I/O and eventfd/ioctl helpers.
+[target.'cfg(unix)'.dependencies]
+kvm-ioctls = { workspace = true }
+kvm-bindings = { workspace = true }
+libc = "0.2"
+vmm-sys-util = { workspace = true }
+io-uring = { version = "0.7.17", default-features = false }
+# Windows Hypervisor Platform (WHPX) backend.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+libc = "0.2"
 
 [build-dependencies]
 # Build-time only: does not affect the binary size. Kept unconditional because build scripts do not

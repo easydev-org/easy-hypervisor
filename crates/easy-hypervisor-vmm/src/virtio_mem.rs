@@ -132,15 +132,15 @@ impl VirtioMemCore {
             if self.ram_host != 0 {
                 // SAFETY: ram_host is the host mapping base of the pluggable region (offset 0);
                 // rel/len are bounds-checked against plugged.len() by blocks_in.
-                let p = (self.ram_host as u64 + rel) as *mut libc::c_void;
+                let p = (self.ram_host as u64 + rel) as *mut u8;
                 if plug {
                     for pg in 0..(len / 4096) {
                         // SAFETY: writable anonymous mapping inside the region.
-                        unsafe { *(p as *mut u8).add((pg * 4096) as usize) = 0 };
+                        unsafe { *p.add((pg * 4096) as usize) = 0 };
                     }
                 } else {
                     // SAFETY: MADV_DONTNEED on our own anonymous mapping drops the backing pages.
-                    unsafe { libc::madvise(p, len as usize, libc::MADV_DONTNEED) };
+                    crate::sys::discard_host_pages(p as usize, len as usize);
                 }
             }
             if let Some(cb) = self.cb.as_mut() {

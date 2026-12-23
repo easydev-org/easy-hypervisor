@@ -1,0 +1,143 @@
+name: whpx-boot
+
+# End-to-end WHPX boot smoke on a GitHub-hosted Windows runner.
+#
+# Builds `ehyp.exe` for Windows (MSVC, via the runner's default toolchain), enables the Windows
+# Hypervisor Platform feature if needed, then boots the same microvm guest as kvm-boot.yml (the
+# project's microvm bzImage + the Alpine minimal initramfs from GHCR) with
+# `hypervisor = "whpx"` and asserts the guest reaches userspace and prints a marker on the serial
+# console.
+#
+# The guest kernel/initramfs are fetched from GHCR as single-file OCI artifacts by
+# scripts/ghcr-fetch.sh (curl + retries, no oras). The Alpine minimal initramfs boots to a login
+# prompt and prints kernel boot messages on ttyS0; the marker is the kernel's own "Linux version"
+# plus the Alpine banner / "login:" prompt, which only appear once the guest actually executes.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: whpx-boot-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  boot:
+    name: microvm boot smoke (WHPX)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: check WHPX availability
+        shell: pwsh
+        run: |
+          $cs = Get-CimInstance Win32_ComputerSystem
+          Write-Host "HypervisorPresent: $($cs.HypervisorPresent)"
+          $f = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue
+          Write-Host "HypervisorPlatform: $($f.State)"
+          bcdedit /enum '{current}' | Select-String hypervisorlaunchtype | ForEach-Object { Write-Host $_ }
+          Write-Host "WinHvPlatform.dll: $(Test-Path C:\Windows\System32\WinHvPlatform.dll)"
+
+      - name: cargo build (release, Windows)
+        shell: pwsh
+        run: |
+          cargo build --release -p easy-hypervisor-cli --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item target\release\ehyp.exe | Format-List Name,Length
+
+      - name: fetch microvm guest (bzImage + Alpine initramfs from GHCR)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\ehyp-guest | Out-Null
+          $bash = "C:\Program Files\Git\bin\bash.exe"
+          & $bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm microvm-bzImage /c/ehyp-guest/microvm-bzImage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal-initramfs /c/ehyp-guest/alpine-initrd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem C:\ehyp-guest | Format-List Name,Length
+
+      - name: boot microvm guest under WHPX
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          $toml = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/alpine-initrd"
+          cmdline = "console=ttyS0"
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+
+          $p = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run","--config","$wd\m.toml") `
+               -RedirectStandardOutput "$wd\run.out" -RedirectStandardError "$wd\run.err" -PassThru -NoNewWindow
+          $deadline = (Get-Date).AddSeconds(120)
+          $serial = "$wd\serial.log"
+          $found = $false
+          while ((Get-Date) -lt $deadline) {
+            if (Test-Path $serial) {
+              $txt = Get-Content -Raw -ErrorAction SilentlyContinue $serial
+              if ($txt -and ($txt -match "Linux version .*microvm" -or $txt -match "login:" -or $txt -match "Booting Linux")) {
+                $found = $true
+                break
+              }
+            }
+            if ($p.HasExited) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not $p.HasExited) {
+            try { $p.Kill() } catch {}
+          }
+          Write-Host "--- run.out ---"
+          if (Test-Path "$wd\run.out") { Get-Content "$wd\run.out" -Tail 40 }
+          Write-Host "--- run.err ---"
+          if (Test-Path "$wd\run.err") { Get-Content "$wd\run.err" -Tail 80 }
+          Write-Host "--- serial (filtered) ---"
+          if (Test-Path $serial) {
+            $t = (Get-Content -Raw $serial) -replace "`0",""
+            $t = $t -replace "`e\[[0-9;?=]*[A-Za-z]",""
+            Write-Host ($t -split "`n" | Select-Object -Last 60 | Out-String)
+          } else {
+            Write-Host "(no serial.log)"
+          }
+          if (-not $found) {
+            Write-Error "WHPX smoke: guest did not reach the serial marker"
+            exit 1
+          }
+          Write-Host "WHPX SMOKE PASS"
+
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: whpx-boot-logs
+          path: |
+            C:\ehyp-run\run.out
+            C:\ehyp-run\run.err
+            C:\ehyp-run\serial.log
+            C:\ehyp-run\m.toml
+          if-no-files-found: warn

@@ -134,24 +134,32 @@ pub struct AgentSession {
 /// (the VM's own TcpForwarder connecting to a per-VM control-daemon ingress socket).
 pub enum AgentStream {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
 }
 
 impl AgentStream {
     fn set_nodelay(&self) {
+        #[cfg(unix)]
         if let AgentStream::Tcp(s) = self {
             let _ = s.set_nodelay(true);
         }
+        #[cfg(not(unix))]
+        let AgentStream::Tcp(s) = self;
+        #[cfg(not(unix))]
+        let _ = s.set_nodelay(true);
     }
     fn set_read_timeout(&self, d: Option<std::time::Duration>) {
         match self {
             AgentStream::Tcp(s) => { let _ = s.set_read_timeout(d); }
+            #[cfg(unix)]
             AgentStream::Unix(s) => { let _ = s.set_read_timeout(d); }
         }
     }
     fn set_write_timeout(&self, d: Option<std::time::Duration>) {
         match self {
             AgentStream::Tcp(s) => { let _ = s.set_write_timeout(d); }
+            #[cfg(unix)]
             AgentStream::Unix(s) => { let _ = s.set_write_timeout(d); }
         }
     }
@@ -161,6 +169,7 @@ impl Read for AgentStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             AgentStream::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
             AgentStream::Unix(s) => s.read(buf),
         }
     }
@@ -170,12 +179,14 @@ impl Write for AgentStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             AgentStream::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
             AgentStream::Unix(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             AgentStream::Tcp(s) => s.flush(),
+            #[cfg(unix)]
             AgentStream::Unix(s) => s.flush(),
         }
     }
@@ -197,6 +208,7 @@ impl AgentSession {
     }
 
     /// Wrap an accepted unix-socket connection.
+    #[cfg(unix)]
     pub fn from_unix(stream: std::os::unix::net::UnixStream, token: String) -> Self {
         Self::new_stream(AgentStream::Unix(stream), token)
     }
@@ -221,6 +233,7 @@ impl AgentSession {
     pub fn peer_label(&self) -> String {
         match &*self.inner.stream.lock().unwrap_or_else(|e| e.into_inner()) {
             AgentStream::Tcp(s) => s.peer_addr().map(|a| a.to_string()).unwrap_or_default(),
+            #[cfg(unix)]
             AgentStream::Unix(_) => "unix".to_string(),
         }
     }
@@ -506,6 +519,7 @@ impl AgentListener {
     /// Bind a per-VM unix-socket ingress (`unix:/path`) and adopt every connection under `id`
     /// (typically the `vm_id`). Removes a stale socket file first; the file is left for the OS to
     /// clean on process exit.
+    #[cfg(unix)]
     pub fn bind_unix(path: &str, id: &str, token: String) -> std::io::Result<AgentListener> {
         let p = std::path::PathBuf::from(path);
         let _ = std::fs::remove_file(&p);
@@ -535,6 +549,16 @@ impl AgentListener {
             }
         });
         Ok(AgentListener { sessions, local: None, unix_path: Some(p), id: id.to_string(), shutdown })
+    }
+
+    /// Windows: unix-domain ingress is not implemented; use a TCP listen address (`--agent-listen
+    /// 127.0.0.1:PORT`), which is fully supported.
+    #[cfg(not(unix))]
+    pub fn bind_unix(path: &str, _id: &str, _token: String) -> std::io::Result<AgentListener> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("unix-socket agent ingress {path} is not supported on Windows; use 127.0.0.1:PORT"),
+        ))
     }
 
     pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
@@ -739,6 +763,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn unix_listener_accepts_and_ids_session() {
         let path = std::env::temp_dir().join(format!("ehyp-agent-test-{}.sock", std::process::id()));
         let l = AgentListener::bind_unix(&path.to_string_lossy(), "vmA", String::new()).unwrap();
@@ -754,6 +779,7 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(unix)]
     fn spawn_fake_agent_unix(path: std::path::PathBuf) {
         std::thread::spawn(move || {
             let mut s = std::os::unix::net::UnixStream::connect(path).expect("connect unix listener");

@@ -156,6 +156,8 @@ pub enum HypervisorKind {
     Kvm,
     /// easyos `SYS_VCPU_*` capability backend (requires an easyos target build).
     Easyos,
+    /// Windows Hypervisor Platform (WHPX) on Windows 10/11 / Server 2019+.
+    Whpx,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

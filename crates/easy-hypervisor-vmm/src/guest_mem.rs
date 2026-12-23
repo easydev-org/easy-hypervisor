@@ -8,12 +8,13 @@
 //! silently sent a null fd when the RAM was anonymous. This module replaces them with a value owned
 //! by each VM and handed to its vhost-user front-ends at construction.
 
-use std::os::unix::io::{AsRawFd, RawFd};
+use crate::RawFd;
 use std::sync::Arc;
 
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 
+#[cfg(unix)]
 use crate::vhost_user::MemRegion;
 use crate::VmmError;
 
@@ -37,8 +38,7 @@ impl Drop for RamRegion {
     fn drop(&mut self) {
         if let Some(fd) = self.fd.take() {
             if fd >= 0 {
-                // SAFETY: fd is an owned dup stored in this region.
-                unsafe { libc::close(fd) };
+                crate::sys::close_raw(fd);
             }
         }
     }
@@ -105,6 +105,7 @@ impl VmMemoryMap {
     /// Regions in the vhost-user `SET_MEM_TABLE` shape. Each entry carries a fresh dup of the
     /// region's fd (so the caller can send it and close its copy); `None` when the region has no
     /// backing fd (anonymous RAM — the protocol requires a fd, so the front-end rejects this).
+    #[cfg(unix)]
     pub fn vhost_mem_regions(&self) -> Vec<MemRegion> {
         self.regions
             .iter()
@@ -114,8 +115,7 @@ impl VmMemoryMap {
                 userspace_addr: r.host,
                 fd_offset: r.fd_offset,
                 fd: r.fd.and_then(|fd| {
-                    // SAFETY: fd is a live fd owned by this map.
-                    let d = unsafe { libc::dup(fd) };
+                    let d = crate::sys::dup_raw(fd);
                     if d >= 0 {
                         Some(d)
                     } else {
@@ -144,6 +144,7 @@ pub fn anonymous_map(host: u64, len: u64) -> Arc<VmMemoryMap> {
 }
 
 /// A memfd-backed map for tests: creates a memfd of `len` bytes at a fake host base `host`.
+#[cfg(unix)]
 pub fn memfd_map_for_test(host: u64, len: u64) -> Arc<VmMemoryMap> {
     // SAFETY: memfd_create returns a new fd or -1.
     let fd = unsafe {
@@ -167,8 +168,7 @@ pub fn memfd_map_for_test(host: u64, len: u64) -> Arc<VmMemoryMap> {
 /// A dup of the map's first region fd (compat shim for callers that only need one memfd).
 pub fn first_fd_dup(map: &VmMemoryMap) -> Option<RawFd> {
     let fd = map.regions.first()?.fd?;
-    // SAFETY: fd is a live fd owned by the map.
-    let d = unsafe { libc::dup(fd) };
+    let d = crate::sys::dup_raw(fd);
     if d >= 0 {
         Some(d)
     } else {
@@ -178,7 +178,9 @@ pub fn first_fd_dup(map: &VmMemoryMap) -> Option<RawFd> {
 
 /// Silence unused-import warnings on platforms/tests that only use some helpers.
 #[allow(dead_code)]
+#[cfg(unix)]
 fn _touch(f: &std::fs::File) -> RawFd {
+    use std::os::unix::io::AsRawFd;
     f.as_raw_fd()
 }
 

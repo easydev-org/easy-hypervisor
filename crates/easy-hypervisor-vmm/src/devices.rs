@@ -1,7 +1,6 @@
 //! The emulated device set (`Devices`) and `DevCtx`, split out of lib.rs.
 
 #![allow(unused_imports)]
-use std::os::unix::io::AsRawFd;
 use crate::*;
 
 /// One direct-irqfd registration: the back-end's call eventfd is bound to a dedicated GSI via
@@ -10,7 +9,7 @@ pub struct DirectIrq {
     pub dev: u8,
     pub q: u32,
     pub gsi: u32,
-    pub efd: vmm_sys_util::eventfd::EventFd,
+    pub efd: crate::sys::EventFd,
     pub addr: u64,
     pub data: u32,
     pub gen: u64,
@@ -71,8 +70,8 @@ pub struct Devices {
     /// Gated behind EASY_HYPERVISOR_INPUT because the guest kernel must have CONFIG_VIRTIO_INPUT to bind them.
     /// virtio-balloon, when machine.balloon. Holds the RAM host base for madvise.
     /// TPM 2.0 TIS over MMIO, when machine.tpm. Relays TPM commands to an external swtpm socket.
-    #[cfg(feature = "dev-tpm")]
-    pub(crate) tpm: Option<tpm_tis::TpmTis>,
+    #[cfg(all(feature = "dev-tpm", unix))]
+    pub(crate) tpm: Option<super::tpm_tis::TpmTis>,
     /// A block device hot-added at runtime on slot 6 (machine.hotplug reserves the ACPI slot).
     /// Shared queue of VNC input events (key/pointer) drained into the input devices each loop.
     pub(crate) input_events:
@@ -82,24 +81,25 @@ pub struct Devices {
     /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASY_HYPERVISOR_PCI.
     pub(crate) pci: Option<pci::PciBridge>,
     /// The eventfd registered on the virtio GSI; writing it raises the virtio IRQ (KVM_IRQFD).
-    pub(crate) blk_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
-    pub(crate) net_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
-    pub(crate) gpu_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
-    pub(crate) pci_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    pub(crate) blk_irqfd: Option<crate::sys::EventFd>,
+    pub(crate) net_irqfd: Option<crate::sys::EventFd>,
+    pub(crate) gpu_irqfd: Option<crate::sys::EventFd>,
+    pub(crate) pci_irqfd: Option<crate::sys::EventFd>,
     /// KVM_IRQFD registered on GSI 2 (the i8254 PIT's IRQ0 route). A guest that fully HLTs waiting
     /// for its timer (Haiku's kernel idles in `hlt`) is only woken by an irqfd write, not by
     /// KVM_IRQ_LINE, so advance_pit must raise IRQ0 through this fd in kernel-irqchip mode.
-    pub(crate) pit_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    pub(crate) pit_irqfd: Option<crate::sys::EventFd>,
     /// COM1 serial IRQ (GSI4) irqfd. KVM_IRQ_LINE cannot wake a HLT-parked vCPU, and Hurd's console/
     /// syslogd block waiting on the serial IRQ while idle -> we must wake via an irqfd edge, exactly
     /// like the PIT (GSI2). Without this, Hurd's console server RPCs time out at runlevel 2.
-    pub(crate) serial_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    pub(crate) serial_irqfd: Option<crate::sys::EventFd>,
     /// Keeps the virtio-net ioeventfd EventFd objects alive (one per TX/control queue).
-    pub(crate) net_ioeventfds: Vec<(u32, vmm_sys_util::eventfd::EventFd)>,
+    #[allow(dead_code)]
+    pub(crate) net_ioeventfds: Vec<(u32, crate::sys::EventFd)>,
     /// Keeps the vhost-user PCI ioeventfd EventFd objects alive, keyed by (dev, bar, offset,
     /// datamatch): a guest notify write to the BAR's NOTIFY register signals the backend's kick fd
     /// without a vmexit. Registered lazily once the guest programs the BAR and enables the queue.
-    pub(crate) vhost_ioeventfds: Vec<((u8, u8, u64, u32), vmm_sys_util::eventfd::EventFd)>,
+    pub(crate) vhost_ioeventfds: Vec<((u8, u8, u64, u32), crate::sys::EventFd)>,
     /// (dev, bar, offset, datamatch) keys whose KVM ioeventfd has already been registered.
     pub(crate) vhost_ioevent_done: std::collections::HashSet<(u8, u8, u64, u32)>,
     /// Direct KVM_IRQFD registrations for vhost-user queues (zero-vmexit completion path):
@@ -110,14 +110,14 @@ pub struct Devices {
     pub(crate) direct_irq_gen_seen: Vec<(u8, u64)>,
     /// Keeps dup'd vhost-user call eventfds alive for the reactor / completion drain.
     #[allow(dead_code)]
-    pub(crate) vhost_call_fds: Vec<(u8, u8, std::os::unix::io::RawFd)>,
+    pub(crate) vhost_call_fds: Vec<(u8, u8, crate::RawFd)>,
     /// Per-GSI KVM_IRQFD eventfds for PCI devices whose INTx is routed onto a GSI < 24 (in-kernel
     /// IOAPIC0). Keyed by GSI. MEASURED: KVM_IRQ_LINE does NOT wake a vCPU parked in KVM_RUN on HLT,
     /// but a KVM_IRQFD write does. Every PCI device that can assert an interrupt while the guest is
     /// idle (AHCI completion while gnumach/rump blocks in ata_wait_cmd, etc.) therefore needs an irqfd
     /// or its completion IRQ is lost and the driver times out (Hurd rump: "wd0: IDENTIFY failed" after
     /// a 3s x2 timeout). Registered in run() from each slot's gsi().
-    pub(crate) pci_irqfds: std::collections::HashMap<u32, vmm_sys_util::eventfd::EventFd>,
+    pub(crate) pci_irqfds: std::collections::HashMap<u32, crate::sys::EventFd>,
     /// Per PCI slot (bridge slot index) INTx line level latch updated from `irq_actions()`.
     /// PIRQ lines are the OR of their slots' latches; non-PIRQ layouts ignore this and use the
     /// device's static gsi() directly.
@@ -128,7 +128,7 @@ pub struct Devices {
     /// the MSI (addr, data) currently programmed in KVM's GSI routing table. Signalling the
     /// eventfd delivers the completion directly from the kernel's eventfd wakeup path, avoiding
     /// one KVM_SIGNAL_MSI ioctl per virtio-mmio completion (rng: one per 32-byte request).
-    pub(crate) ioapic2_irqfds: std::collections::HashMap<u32, (vmm_sys_util::eventfd::EventFd, u64, u32)>,
+    pub(crate) ioapic2_irqfds: std::collections::HashMap<u32, (crate::sys::EventFd, u64, u32)>,
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     pub(crate) serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
     /// Set by the serial_in reader thread after pushing bytes; the per-exit IRQ drive only takes the
@@ -379,10 +379,12 @@ impl Devices {
     /// the same eventfd object handed to the backend via SET_VRING_KICK, so a guest notify write
     /// signals the backend directly with no vmexit. Runs lazily from the MMIO write path because
     /// the guest assigns the BAR base before enabling queues.
+    #[allow(unreachable_code)]
     pub(crate) fn register_vhost_ioevents(&mut self, ctx: &DevCtx) {
-        use std::os::unix::io::AsRawFd;
+        #[cfg(not(unix))]
+        { let _ = ctx; return; }
         let Some(br) = self.pci.as_ref() else { return };
-        let mut todo: Vec<((u8, u8, u64, u32), u64, u16, std::os::unix::io::RawFd)> = Vec::new();
+        let mut todo: Vec<((u8, u8, u64, u32), u64, u16, crate::RawFd)> = Vec::new();
         for slot in br.slots.iter() {
             let dev = slot.dev;
             let mut specs = slot.dev_obj.ioevent_specs();
@@ -400,13 +402,11 @@ impl Devices {
             }
         }
         for (key, addr, datamatch, fd) in todo {
-            // SAFETY: fd is a live eventfd owned by the front-end; dup returns a new owned fd.
-            let dup = unsafe { libc::dup(fd) };
-            if dup < 0 {
+            let dup = crate::sys::dup_raw(fd);
+            if dup <= 0 {
                 continue;
             }
-            // SAFETY: dup is a fresh owned fd; EventFd takes ownership.
-            let efd = unsafe { <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
+            let Ok(efd) = crate::sys::event_from_raw(dup) else { continue; };
             let r = ctx.vm.register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), datamatch);
             match r {
                 Ok(()) => {
@@ -424,8 +424,10 @@ impl Devices {
 
     /// Unregister every KVM ioeventfd this bridge registered for vhost-user kick fds (call when the
     /// BAR layout changes or a device resets, so a stale mapping cannot signal a dead queue).
+    #[allow(unreachable_code)]
     pub(crate) fn unregister_vhost_ioevents(&mut self, ctx: &DevCtx) {
-        use std::os::unix::io::AsRawFd;
+        #[cfg(not(unix))]
+        { let _ = ctx; for (key, _efd) in self.vhost_ioeventfds.drain(..) { let _ = key; } self.vhost_ioevent_done.clear(); return; }
         for (key, efd) in self.vhost_ioeventfds.drain(..) {
             let addr = key.2;
             let _ = ctx.vm.unregister_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), key.3 as u16);
@@ -438,7 +440,10 @@ impl Devices {
     /// configuration: for each queue with a valid MSI-X target, switch the back-end's SET_VRING_CALL
     /// to a dedicated eventfd, install an MSI route on a dedicated GSI and register KVM_IRQFD. When
     /// the guest changes MSI-X (generation bump), disables MSI-X or resets, update/unregister.
+    #[allow(unreachable_code)]
     pub(crate) fn sync_vhost_direct_irqs(&mut self, ctx: &DevCtx) {
+        #[cfg(not(unix))]
+        { let _ = ctx; return; }
         const DIRECT_GSI_BASE: u32 = 64;
         const DIRECT_GSI_MAX: u32 = 192;
         if self.pci.is_none() {
@@ -541,14 +546,11 @@ impl Devices {
             else {
                 continue;
             };
-            // SAFETY: fd is a live eventfd owned by the front-end device; dup makes an independent
-            // descriptor referring to the same eventfd object for KVM_IRQFD.
-            let dup = unsafe { libc::dup(fd) };
-            if dup < 0 {
+            let dup = crate::sys::dup_raw(fd);
+            if dup <= 0 {
                 continue;
             }
-            // SAFETY: dup is a fresh owned fd; EventFd takes ownership.
-            let efd = unsafe { <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
+            let Ok(efd) = crate::sys::event_from_raw(dup) else { continue; };
             if let Err(e) = ctx.vm.set_msi_route(gsi, addr, data) {
                 tracing::warn!(dev, q, gsi, err = %e, "direct irqfd: add_msi_route failed");
                 if let Some(slot) = self.pci.as_mut().and_then(|b| b.slots.iter_mut().find(|s| s.dev == dev)) {
@@ -573,7 +575,10 @@ impl Devices {
     }
 
     /// Tear down every direct irqfd (device reset / shutdown).
+    #[allow(unreachable_code)]
     pub(crate) fn clear_direct_irqs(&mut self, ctx: &DevCtx) {
+        #[cfg(not(unix))]
+        { let _ = ctx; self.direct_irqfds.clear(); self.direct_irq_gen_seen.clear(); return; }
         self.direct_irq_gen_seen.clear();
         for ent in self.direct_irqfds.drain(..) {
             let _ = ctx.vm.unregister_irqfd(ent.efd.as_raw_fd(), ent.gsi);
@@ -591,7 +596,7 @@ impl Devices {
         &self,
     ) -> Vec<(
         u32,
-        std::os::unix::io::RawFd,
+        crate::RawFd,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
     )> {
@@ -610,7 +615,7 @@ impl Devices {
         &self,
     ) -> Vec<(
         u32,
-        std::os::unix::io::RawFd,
+        crate::RawFd,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
         std::sync::Arc<std::sync::atomic::AtomicU64>,
     )> {
@@ -876,9 +881,11 @@ impl Devices {
     /// reprogrammed the RTE (new vector/destination), the route is refreshed first (KVM's
     /// `KVM_SET_GSI_ROUTING` updates the irqfd's cached routing entry). Returns true if the eventfd
     /// was signalled; false lets the caller fall back to `signal_msi_raw`.
+    #[allow(unreachable_code)]
     fn signal_ioapic2_irqfd(&mut self, gsi: u32, addr: u64, data: u32, ctx: &DevCtx) -> bool {
-        use std::os::unix::io::AsRawFd;
-        let mut need_route = true;
+        #[cfg(not(unix))]
+        { let _ = (gsi, addr, data, ctx); return false; }
+                let mut need_route = true;
         let mut need_register = false;
         match self.ioapic2_irqfds.get(&gsi) {
             Some((_, a, d)) => {
@@ -899,7 +906,7 @@ impl Devices {
             }
         }
         if need_register {
-            let efd = match vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
+            let efd = match crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK) {
                 Ok(e) => e,
                 Err(_) => return false,
             };
@@ -911,9 +918,8 @@ impl Devices {
             self.ioapic2_irqfds.insert(gsi, (efd, addr, data));
         }
         let Some((efd, _, _)) = self.ioapic2_irqfds.get(&gsi) else { return false };
-        let one = 1u64.to_ne_bytes();
-        // SAFETY: efd is a live eventfd owned by this Devices; the 8-byte write is the protocol.
-        unsafe { libc::write(efd.as_raw_fd(), one.as_ptr() as *const _, 8) == 8 }
+        crate::sys::write_event(efd.as_raw_fd());
+        true
     }
 
     /// Raise `gsi` by writing its registered KVM_IRQFD (which also wakes a HLT-parked vCPU). Returns
@@ -921,7 +927,10 @@ impl Devices {
     /// should use KVM_IRQ_LINE". An irqfd write delivers an EDGE on that GSI, which is what a virtio
     /// completion needs.
     #[allow(dead_code)]
+    #[allow(unreachable_code)]
     fn raise_via_irqfd(&mut self, gsi: u32, ctx: &DevCtx) -> bool {
+        #[cfg(not(unix))]
+        { let _ = (gsi, ctx); return false; }
         let base = ctx.virtio_irq_base;
         let fd = if gsi == base {
             self.blk_irqfd.as_ref()
@@ -942,12 +951,8 @@ impl Devices {
         };
         match fd {
             Some(efd) => {
-                // An eventfd write is 8 bytes of a u64; ignore errors (best-effort raise).
-                let one = 1u64.to_ne_bytes();
-                use std::os::unix::io::AsRawFd;
-                // SAFETY: efd is a live eventfd owned by this Devices; write of 8 bytes is the protocol.
-                let rc = unsafe { libc::write(efd.as_raw_fd(), one.as_ptr() as *const _, 8) };
-                rc == 8
+                crate::sys::write_event(efd.as_raw_fd());
+                true
             }
             None => false,
         }
@@ -1142,7 +1147,7 @@ impl Devices {
         self.advance_rtc(ctx);
         self.advance_hpet(ctx);
         // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off).
-        #[cfg(feature = "dev-tpm")]
+        #[cfg(all(feature = "dev-tpm", unix))]
         if let Some(t) = self.tpm.as_mut() {
             if std::mem::take(&mut t.deassert) {
                 self.inject_irq(TPM_TIS_GSI, false, ctx);

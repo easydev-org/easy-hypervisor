@@ -309,7 +309,7 @@ impl EasyosVm {
     /// KVM-only: this is a convenience for the host-side tests and any KVM-shaped consumer. The real
     /// easyos path hands device models `EasyosGuestMem` directly (they are generic over `GuestMem`),
     /// so the easyos build never needs `vm-memory`/mmap.
-    #[cfg(feature = "kvm")]
+    #[cfg(all(feature = "kvm", unix))]
     pub fn guest_memory(&self) -> Result<std::sync::Arc<vm_memory::GuestMemoryMmap>, HvError> {
         let len = (self.pages * 0x1000) as usize;
         // SAFETY: `region_va` is the base of a region the VM reserved and `SYS_REGION_MAP` mapped,

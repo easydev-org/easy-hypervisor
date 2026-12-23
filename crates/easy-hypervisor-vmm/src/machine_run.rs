@@ -86,7 +86,6 @@ fn read8(mem: &vm_memory::GuestMemoryMmap, addr: u64) -> Option<u64> {
 
 impl MicroVm {
     pub fn run(&mut self) -> Result<(), VmmError> {
-        use std::os::unix::io::AsRawFd;
         self.ctl.shutdown.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ctl.vm_stop.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ctl.bsp_entered_guest.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -738,6 +737,8 @@ impl MicroVm {
                 }
             }
         }
+        #[cfg(unix)]
+        {
         // = INTERRUPT DELIVERY VIA KVM_IRQFD (Firecracker's model, the modern one) ============
         // MEASURED: KVM_IRQ_LINE (and its STATUS variant) did not wake a vCPU parked in KVM_RUN on
         // this in-kernel irqchip. KVM_IRQFD registers an eventfd on a GSI: any thread that writes the
@@ -746,9 +747,9 @@ impl MicroVm {
         // eventfds for the ISA timer line (GSI0), the COM1 line (GSI4) and the virtio line, and drive
         // them from background threads.
         {
-            use vmm_sys_util::eventfd::EventFd;
+            use crate::sys::EventFd;
             let mk = |gsi: u32| -> Option<EventFd> {
-                let efd = match EventFd::new(libc::EFD_NONBLOCK) {
+                let efd = match EventFd::new(crate::sys::EFD_NONBLOCK) {
                     Ok(e) => e,
                     Err(e) => { tracing::warn!("eventfd: {e}"); return None; }
                 };
@@ -863,6 +864,7 @@ impl MicroVm {
                 }
             }
         }
+        }
         // = HOST PIT TICK THREAD (split-irqchip only, program-driven) ====================
         // Under split there is no in-kernel PIT, so our userspace i8254 must be advanced from THIS
         // thread on wall-clock time: the run loop also advances it on every vCPU exit, but a guest
@@ -957,6 +959,7 @@ impl MicroVm {
                 })
                 .ok();
         }
+        #[cfg(unix)] {
         // virtio-blk runs on a dedicated I/O thread by default (the same model qemu/Firecracker/CH use:
         // one thread waits for completions, reaps them, and injects the IRQ via KVM_IRQFD — no reactor
         // round-trip, no completion-notify race). This is the correct async path for raw disks. Opt out
@@ -967,7 +970,7 @@ impl MicroVm {
             let fds = d.virtio.iter().find(|(_,x)| x.device_id()==2).and_then(|(_,b)| b.worker_fds());
             if let Some((fd_buf, fd_dir)) = fds {
                 use std::os::unix::io::AsRawFd;
-                use vmm_sys_util::eventfd::EventFd;
+                use crate::sys::EventFd;
                 let shared = std::sync::Arc::new(crate::virtio_blk_worker::Shared {
                     geom: std::sync::Mutex::new(Default::default()),
                     used_seq: std::sync::atomic::AtomicU32::new(0),
@@ -975,7 +978,7 @@ impl MicroVm {
                     direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
                     wake: Some(self.ctl.wake_callback()),
                 });
-                if let Ok(notify) = EventFd::new(libc::EFD_NONBLOCK) {
+                if let Ok(notify) = EventFd::new(crate::sys::EFD_NONBLOCK) {
                     let addr = VIRTIO_MMIO_ADDR + 0x50;
                     if self.vm.register_ioevent(notify.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), 0u16).is_ok() {
                         // Give the worker a dup of the virtio GSI's irqfd so it can wake a HLT-parked
@@ -1001,6 +1004,8 @@ impl MicroVm {
                 }
             }
         }
+}
+        #[cfg(unix)] {
         // PCI virtio-blk on q35/i440fx: same dedicated io_uring worker as the mmio path (the PCI
         // device otherwise services each request synchronously inside the MMIO exit, blocking the
         // vCPU; MEASURED q35 blk 1.9x slower than qemu). The worker is handed the buffered fd; the
@@ -1026,7 +1031,7 @@ impl MicroVm {
                     direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
                     wake: Some(self.ctl.wake_callback()),
                 });
-                if let Ok(notify) = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
+                if let Ok(notify) = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK) {
                     // No GSI irqfd here: PCI virtio-blk delivers via MSI-X message (the run loop's
                     // drain_pci_msi) or INTx line; the worker's notify_wake fallback wakes the loop.
                     use std::os::unix::io::AsRawFd;
@@ -1053,6 +1058,8 @@ impl MicroVm {
                 }
             }
         }
+}
+        #[cfg(unix)] {
         // = VIRTIO-NET I/OEVENTFD (event-driven TX/control queues) =================================
         // Register one KVM ioeventfd per transmit/control queue at the virtio-mmio QUEUE_NOTIFY
         // register (datamatch = queue index, length 4, matching the guest's 32-bit write). The
@@ -1069,9 +1076,9 @@ impl MicroVm {
                     .unwrap_or_default()
             };
             use std::os::unix::io::AsRawFd;
-            let mut net_efds: Vec<(u32, vmm_sys_util::eventfd::EventFd)> = Vec::new();
+            let mut net_efds: Vec<(u32, crate::sys::EventFd)> = Vec::new();
             for q in net_queues {
-                if let Ok(efd) = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
+                if let Ok(efd) = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK) {
                     if self
                         .vm
                         .register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(VIRTIO_NET_ADDR + 0x50), q as u16)
@@ -1123,12 +1130,14 @@ impl MicroVm {
             let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
             d.net_ioeventfds = net_efds;
         }
+}
+        #[cfg(unix)] {
         // = VHOST-USER MMIO KICK I/OEVENTFDS ===================================================
         // A vhost-user front-end on virtio-mmio exposes its per-queue kick eventfds; register them
         // at QUEUE_NOTIFY (+0x50) with datamatch = queue index so a guest notify signals the
         // backend directly (no vmexit, no reactor round-trip).
         {
-            let mut todo: Vec<(u64, u32, std::os::unix::io::RawFd)> = Vec::new();
+            let mut todo: Vec<(u64, u32, crate::RawFd)> = Vec::new();
             {
                 let d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
                 for (base, dev) in d.virtio.iter() {
@@ -1137,7 +1146,7 @@ impl MicroVm {
                     }
                 }
             }
-            let mut registered: Vec<((u8, u8, u64, u32), vmm_sys_util::eventfd::EventFd)> = Vec::new();
+            let mut registered: Vec<((u8, u8, u64, u32), crate::sys::EventFd)> = Vec::new();
             for (addr, q, fd) in todo {
                 // SAFETY: fd is a live eventfd owned by the front-end device.
                 let dup = unsafe { libc::dup(fd) };
@@ -1145,7 +1154,7 @@ impl MicroVm {
                     continue;
                 }
                 // SAFETY: dup is a fresh owned fd; EventFd takes ownership.
-                let efd = unsafe { <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
+                let Ok(efd) = crate::sys::event_from_raw(dup) else { continue; };
                 if self
                     .vm
                     .register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), q as u16)
@@ -1163,6 +1172,7 @@ impl MicroVm {
                 }
             }
         }
+}
         // Snapshot v3: publish the host-side context (VM fd for in-kernel irqchip/PIT, the control
         // context with AP vCPU fds, the shared device set and guest RAM) so the paused loop's
         // `snapshot::service` can capture/restore every vCPU and device, not just the BSP registers.
@@ -1174,41 +1184,37 @@ impl MicroVm {
         });
         self.spawn_ap_vcpus(&cpuid, host_is_intel);
         // = INPUT WAKE PATH =========================================================================
-        // The vCPU parks in KVM_RUN on HLT when the guest is idle (a desktop sitting at the login
-        // prompt is exactly this). VNC pushes key/mouse events from its own thread; without a wake the
-        // run loop never reaches drive_irq_lines() to drain them into the virtio-input queue, so the
-        // guest sees nothing. Install a benign SIGUSR1 handler, remember our thread id, and spawn a
-        // watcher that sends SIGUSR1 to us whenever the input queue is non-empty. KVM_RUN then returns
-        // EINTR, the loop drains + fills the event buffers + raises the input IRQ, and re-enters.
+        // The vCPU parks in the guest run on HLT when the guest is idle. Producers (VNC input, tap
+        // RX, serial RX, device workers) call `notify_wake()`; a reactor thread blocks on the wake
+        // event and kicks the BSP out of the run so the loop drains the queues and injects IRQs.
+        // Unix: eventfd + tokio AsyncFd + SIGUSR1 (interrupts KVM_RUN). Windows: Win32 events +
+        // WHvCancelRunVirtualProcessor (the backend kick callback installed by the vCPU's
+        // set_control), with a plain blocking wait thread in place of AsyncFd.
         {
-            // SAFETY: `sa` is a zeroed, fully-initialized sigaction for SIGUSR1; sigaction reads it for the call only.
-            unsafe {
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = sigusr1_noop as *const () as usize;
-                sa.sa_flags = 0; // no SA_RESTART: we WANT KVM_RUN to return EINTR
-                libc::sigemptyset(&mut sa.sa_mask);
-                libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+            #[cfg(unix)]
+            {
+                // SAFETY: `sa` is a zeroed, fully-initialized sigaction for SIGUSR1; sigaction reads it for the call only.
+                unsafe {
+                    let mut sa: libc::sigaction = std::mem::zeroed();
+                    sa.sa_sigaction = sigusr1_noop as *const () as usize;
+                    sa.sa_flags = 0; // no SA_RESTART: we WANT KVM_RUN to return EINTR
+                    libc::sigemptyset(&mut sa.sa_mask);
+                    libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+                }
+                // SAFETY: pthread_self() takes no arguments and cannot fail.
+                let bsp_tid = unsafe { libc::pthread_self() } as u64;
+                self.ctl.bsp_tid.store(bsp_tid, std::sync::atomic::Ordering::Relaxed);
             }
-            // SAFETY: pthread_self() takes no arguments and cannot fail.
-            let bsp_tid = unsafe { libc::pthread_self() } as u64;
-            self.ctl.bsp_tid.store(bsp_tid, std::sync::atomic::Ordering::Relaxed);
-            // NOTE: there is deliberately NO periodic heartbeat/kick of the BSP. Cloud Hypervisor and
-            // qemu leave each vCPU blocked in vcpu.run() and wake it only on real events (an interrupt
-            // becoming injectable, an exit/reset/debug eventfd, or a pause/kick). A blind periodic
-            // kick burns CPU and is not what the reference VMMs do; the split-irqchip interrupt
-            // routing (virtio + serial via the userspace IOAPIC0) is what actually keeps the guest
-            // moving. If a host-specific HLT-wake bug ever needs a workaround, it is opt-in only.
-            // EVENT-DRIVEN WAKE: create the eventfd, publish it, and run ONE epoll thread that blocks on
-            // it. Any producer (VNC input, tap RX, serial RX) calls notify_wake(); this thread wakes,
-            // immediately kicks the BSP out of KVM_RUN, and the run loop drains the queues. No 5ms poll.
-            // SAFETY: eventfd(2) with valid flags returns a new fd or -1.
-            let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-            if efd >= 0 {
-                let _ = self.ctl.wake_fd.set(efd);
-                // Tokio reactor: one task awaits readiness on the wake eventfd AND the virtio-blk
-                // completion eventfd (registered with io_uring) via tokio::io::unix::AsyncFd, then
-                // kicks the BSP out of KVM_RUN. Replaces the hand-written epoll loop with tokio; the
-                // wake is still a signal because KVM_RUN is a blocking ioctl on the vCPU thread.
+            #[cfg(not(unix))]
+            {
+                // Windows: no signals; the backend kick callback cancels the run.
+                let tid = crate::sys::current_thread_id();
+                self.ctl.bsp_tid.store(tid, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Ok(wake_ev) = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK) {
+                let wake_raw = wake_ev.as_raw_fd();
+                let _ = self.ctl.wake_fd.set(wake_ev);
+                // Virtio-blk async completion fd (io_uring on Unix; none on Windows).
                 let blk_fd = {
                     let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
                     d.virtio_find_mut(2).and_then(|b| {
@@ -1216,14 +1222,11 @@ impl MicroVm {
                         b.wake_fd()
                     })
                 };
-                let wake_efd = efd;
                 let ctl_reactor = self.ctl.clone();
                 // Future-based device-completion signal: host producer threads signal this
-                // EventSignal from notify_wake(); the reactor awaits it in select! below.
+                // EventSignal from notify_wake(); the reactor awaits it alongside the wake event.
                 let host_work_sig = ctl_reactor.host_work_signal();
-                // vhost-user completion (call) eventfds: the backend writes one on queue completion.
-                // Watch them on the same reactor so an idle/HLT-parked vCPU is kicked and the run
-                // loop's poll_net raises the queue's MSI-X vector.
+                // vhost-user completion (call) eventfds (Unix only).
                 let call_watches = {
                     let d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
                     d.completion_watch_fds()
@@ -1231,100 +1234,100 @@ impl MicroVm {
                 std::thread::Builder::new()
                     .name("easy-hypervisor-reactor".into())
                     .spawn(move || {
-                        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                            Ok(r) => r,
-                            Err(_) => return,
-                        };
-                        let handle = rt.handle().clone();
-                        for (q, fd, pending, direct) in call_watches {
-                            // SAFETY: fd is a live eventfd owned by the front-end device.
-                            let dup = unsafe { libc::dup(fd) };
-                            if dup < 0 {
-                                continue;
-                            }
-                            // SAFETY: dup is a fresh owned fd; File takes ownership.
-                            let file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
-                            let ctl_wake = ctl_reactor.clone();
-                            handle.spawn(async move {
-                                use std::os::unix::io::AsRawFd;
-                                use tokio::io::unix::AsyncFd;
-                                // SAFETY: `file` owns a live eventfd for the task lifetime.
-                                let afd = match unsafe { AsyncFd::register(file) } {
-                                    Ok(a) => a,
-                                    Err(_) => return,
-                                };
-                                loop {
-                                    let mut guard = match afd.readable().await {
-                                        Ok(g) => g,
+                        #[cfg(unix)]
+                        {
+                            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                                Ok(r) => r,
+                                Err(_) => return,
+                            };
+                            let handle = rt.handle().clone();
+                            for (q, fd, pending, direct) in call_watches {
+                                let dup = unsafe { libc::dup(fd) };
+                                if dup < 0 {
+                                    continue;
+                                }
+                                let file = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(dup) };
+                                let ctl_wake = ctl_reactor.clone();
+                                handle.spawn(async move {
+                                    use std::os::unix::io::AsRawFd;
+                                    use tokio::io::unix::AsyncFd;
+                                    let afd = match unsafe { AsyncFd::register(file) } {
+                                        Ok(a) => a,
                                         Err(_) => return,
                                     };
-                                    guard.clear_ready();
-                                    let mut buf = [0u8; 8];
-                                    // SAFETY: draining the eventfd counter (nonblocking).
-                                    let n = unsafe {
-                                        libc::read(
-                                            afd.get_ref().as_raw_fd(),
-                                            buf.as_mut_ptr() as *mut libc::c_void,
-                                            8,
-                                        )
-                                    };
-                                    if n == 8 {
-                                        // A queue switched to direct KVM_IRQFD delivery has its
-                                        // interrupt injected by KVM from the dedicated call eventfd;
-                                        // the reactor only drains its old (reactor) call fd so a
-                                        // stale event does not leave the vCPU kicked forever.
-                                        if direct.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << q) == 0 {
-                                            pending.fetch_or(1u64 << q, std::sync::atomic::Ordering::Relaxed);
-                                            ctl_wake.kick_bsp();
+                                    loop {
+                                        let mut guard = match afd.readable().await {
+                                            Ok(g) => g,
+                                            Err(_) => return,
+                                        };
+                                        guard.clear_ready();
+                                        let mut buf = [0u8; 8];
+                                        let n = unsafe {
+                                            libc::read(
+                                                afd.get_ref().as_raw_fd(),
+                                                buf.as_mut_ptr() as *mut libc::c_void,
+                                                8,
+                                            )
+                                        };
+                                        if n == 8 {
+                                            if direct.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << q) == 0 {
+                                                pending.fetch_or(1u64 << q, std::sync::atomic::Ordering::Relaxed);
+                                                ctl_wake.kick_bsp();
+                                            }
                                         }
                                     }
+                                });
+                            }
+                            rt.block_on(async move {
+                                use tokio::io::unix::AsyncFd;
+                                let wfile = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(wake_raw) };
+                                let wafd = match unsafe { AsyncFd::register(wfile) } { Ok(a) => a, Err(_) => return };
+                                let host_sig = host_work_sig;
+                                let bafd = blk_fd.and_then(|fd| {
+                                    let f = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
+                                    unsafe { AsyncFd::register(f) }.ok()
+                                });
+                                loop {
+                                    if let Some(b) = &bafd {
+                                        tokio::select! {
+                                            r = wafd.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
+                                            r = b.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
+                                            _ = host_sig.wait_once() => { host_sig.take_pending(); }
+                                        }
+                                    } else {
+                                        tokio::select! {
+                                            r = wafd.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
+                                            _ = host_sig.wait_once() => { host_sig.take_pending(); }
+                                        }
+                                    }
+                                    ctl_reactor.kick_bsp();
                                 }
                             });
                         }
-                        rt.block_on(async move {
-                            use tokio::io::unix::AsyncFd;
-                            // SAFETY: wake_efd is our eventfd (valid for the process lifetime).
-                            let wfile = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(wake_efd) };
-                            // SAFETY: `wfile` owns the live wake eventfd for the reactor lifetime.
-                            let wafd = match unsafe { AsyncFd::register(wfile) } { Ok(a) => a, Err(_) => return };
-                            let host_sig = host_work_sig;
-                            let bafd = blk_fd.and_then(|fd| {
-                                // SAFETY: blk_fd is the io_uring completion eventfd (process lifetime).
-                                let f = unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) };
-                                unsafe { AsyncFd::register(f) }.ok()
-                            });
-                            // Event-driven reactor: no fixed-cadence fallback kick. The loop wakes on
-                            // the shared wake eventfd or the io_uring completion eventfd and then kicks
-                            // the BSP. (The completion-reap path is also safe on EINTR: on_interrupt()
-                            // services devices, so a coalesced/missed eventfd is handled the next time
-                            // the vCPU is kicked for any reason.)
+                        #[cfg(not(unix))]
+                        {
+                            // Windows: block on the wake event with a bounded timeout; kick the BSP
+                            // when it fires. A timeout bounds the worst-case wait for a coalesced
+                            // event to a few milliseconds (no AsyncFd / no poll reactor here).
+                            let _ = (blk_fd, host_work_sig, call_watches);
                             loop {
-                                if let Some(b) = &bafd {
-                                    // Event-driven: wake on the shared wake eventfd or an io_uring
-                                    // completion. The completion-reap correctness no longer depends on
-                                    // this notification: on EINTR the run loop's on_interrupt() services
-                                    // devices (drive_irq_lines -> blk.poll) so a missed/coalesced eventfd
-                                    // is still handled the next time the vCPU is kicked for any reason.
-                                    tokio::select! {
-                                        r = wafd.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
-                                        r = b.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
-                                        _ = host_sig.wait_once() => { host_sig.take_pending(); }
-                                    }
-                                } else {
-                                    tokio::select! {
-                                        r = wafd.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
-                                        _ = host_sig.wait_once() => { host_sig.take_pending(); }
-                                    }
+                                let fired = crate::sys::wait_event_timeout(
+                                    wake_raw,
+                                    std::time::Duration::from_millis(10),
+                                );
+                                if fired {
+                                    ctl_reactor.kick_bsp();
+                                } else if ctl_reactor.is_shutdown() || ctl_reactor.vm_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                    // Keep sleeping cheaply when idle; the timeout also lets a
+                                    // shutdown propagate promptly.
+                                    std::thread::sleep(std::time::Duration::from_millis(5));
                                 }
-                                ctl_reactor.kick_bsp();
                             }
-                        });
+                        }
                     })
                     .ok();
-            // Keep the input queue handle alive for the VNC path (VNC calls `notify_wake` after pushing;
-            // we also expose the queue itself). No polling thread — the epoll thread above handles wake.
-            let _ = &self.devices;
-        }
+                let _ = &self.devices;
+            }
         }
         // No periodic vCPU kick: qemu leaves each vCPU blocked in KVM_RUN and wakes it only on
         // real events (injectable interrupt, device completion, pause/reset/debug).

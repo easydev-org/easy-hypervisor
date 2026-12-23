@@ -7,7 +7,8 @@
 //! loop, posts used-ring entries, and flags the vCPU to raise the completion IRQ (which sets
 //! interrupt_status so the guest's ISR drains rather than treating it as spurious).
 
-use std::os::unix::io::{AsRawFd, RawFd};
+use crate::RawFd;
+#[cfg(unix)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -63,8 +64,10 @@ impl GuestMem for WorkerMem {
     }
 }
 
+#[cfg(unix)]
 use crate::virtio_ring::{Desc, Ring, QUEUE_MAX};
 
+#[cfg(unix)]
 const SECTOR: u64 = 512;
 
 #[derive(Clone, Copy, Default)]
@@ -99,7 +102,7 @@ pub struct Shared {
 
 pub struct BlkWorker {
     pub shared: Arc<Shared>,
-    notify: Option<vmm_sys_util::eventfd::EventFd>,
+    notify: Option<crate::sys::EventFd>,
     /// The guest-kick eventfd passed to spawn (registered as the KVM ioeventfd for QUEUE_NOTIFY).
     guest_kick: RawFd,
     /// Optional IOMMU translator (when the device is behind a virtio-iommu): DMA addresses in the
@@ -126,6 +129,7 @@ impl BlkWorker {
     }
 }
 
+#[cfg(unix)]
 pub fn spawn(
     mem: Arc<GuestMemoryMmap>,
     fd_buf: RawFd,
@@ -137,9 +141,25 @@ pub fn spawn(
     spawn_with_dma(mem, fd_buf, fd_dir, notify_fd, shared, irq_fd, None)
 }
 
+#[cfg(not(unix))]
+pub fn spawn(
+    _mem: Arc<GuestMemoryMmap>,
+    _fd_buf: RawFd,
+    _fd_dir: Option<RawFd>,
+    _notify_fd: RawFd,
+    _shared: Arc<Shared>,
+    _irq_fd: RawFd,
+) -> std::io::Result<BlkWorker> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "virtio-blk io_uring worker is Linux-only; using the synchronous device path on Windows",
+    ))
+}
+
 /// Like [`spawn`] but with an optional IOMMU translator for devices behind a virtio-iommu. All DMA
 /// addresses in the queue (rings, descriptors, data buffers) are translated through `dma` before
 /// guest memory is touched.
+#[cfg(unix)]
 pub fn spawn_with_dma(
     mem: Arc<GuestMemoryMmap>,
     fd_buf: RawFd,
@@ -149,7 +169,7 @@ pub fn spawn_with_dma(
     irq_fd: RawFd,
     dma: Option<crate::virtio_iommu::IommuView>,
 ) -> std::io::Result<BlkWorker> {
-    let notify = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK).ok();
+    let notify = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK).ok();
     let wake_fd = notify.as_ref().map(|e| e.as_raw_fd());
     let shared_w = shared.clone();
     std::thread::Builder::new()
@@ -158,6 +178,26 @@ pub fn spawn_with_dma(
     Ok(BlkWorker { shared, notify, guest_kick: notify_fd, dma: None })
 }
 
+/// Windows: the dedicated worker is io_uring-based (Linux-only), so the caller keeps the
+/// synchronous virtio-blk path. This returns an unusable-worker error; callers log and fall back
+/// to the in-device synchronous service path, which is fully functional.
+#[cfg(not(unix))]
+pub fn spawn_with_dma(
+    _mem: Arc<GuestMemoryMmap>,
+    _fd_buf: RawFd,
+    _fd_dir: Option<RawFd>,
+    _notify_fd: RawFd,
+    _shared: Arc<Shared>,
+    _irq_fd: RawFd,
+    _dma: Option<crate::virtio_iommu::IommuView>,
+) -> std::io::Result<BlkWorker> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "virtio-blk io_uring worker is Linux-only; using the synchronous device path on Windows",
+    ))
+}
+
+#[cfg(unix)]
 fn worker_main(
     mem_plain: Arc<GuestMemoryMmap>,
     fd_buf: RawFd,
@@ -191,9 +231,8 @@ fn worker_main(
     // us. With _async, an inline-completed CQE while the guest is HLT-ed left us blocked in poll(-1) with
     // a CQE forever unread (MEASURED: the "worker hangs at mount" deadlock — mount re-reads metadata the
     // boot already cached, so those reads complete inline and never signalled).
-    let cq_efd = match vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
+    let cq_efd = match crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK) {
         Ok(e) => {
-            use std::os::unix::io::AsRawFd;
             if ring.submitter().register_eventfd(e.as_raw_fd()).is_ok() {
                 Some(e)
             } else {
@@ -202,10 +241,7 @@ fn worker_main(
         }
         Err(_) => None,
     };
-    let _cq_fd = cq_efd.as_ref().map(|e| {
-        use std::os::unix::io::AsRawFd;
-        e.as_raw_fd()
-    });
+    let _cq_fd = cq_efd.as_ref().map(|e| e.as_raw_fd());
     let mut q = Ring::new();
     let mut first = true;
     let mut inflight: Vec<(u16, u64, bool, u32, bool)> = Vec::new();
@@ -452,6 +488,7 @@ fn worker_main(
 /// Small single-chain request fast path: a read/write of <= 64 KiB with contiguous guest buffers
 /// goes straight through pread/pwrite into guest memory, bypassing io_uring submission overhead.
 /// Returns the used-ring length, or None to fall back to the io_uring path.
+#[cfg(unix)]
 fn inline_small_io<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> Option<u32> {
     if chain.len() < 3 {
         return None;
@@ -502,6 +539,7 @@ fn inline_small_io<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> Option<u3
 }
 
 /// Serve a non-overlappable chain synchronously via pread/pwrite; return used length.
+#[cfg(unix)]
 fn inline_complete<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> u32 {
     if chain.len() < 2 {
         return 0;
