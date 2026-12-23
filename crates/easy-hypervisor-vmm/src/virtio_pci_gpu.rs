@@ -1,10 +1,14 @@
 //! A modern virtio-pci transport for virtio-gpu, wrapping the shared [`GpuCore`].
 //!
-//! WHY: the pc/UEFI machine exposes virtio-gpu over PCIe so OVMF's `VirtioGpuDxe` can bind it and
-//! produce a GOP framebuffer (then the OS's virtio-gpu DRM driver takes over). Layout is byte-for-byte
-//! the same modern transport as `virtio_pci_blk`: BAR0 holds CAP_COMMON_CFG / CAP_NOTIFY_CFG /
-//! CAP_ISR_CFG / CAP_DEVICE_CFG windows, with four PCI vendor capabilities in config space starting at
-//! 0x40. virtio-gpu has TWO virtqueues (controlq 0 + cursorq 1), so num_queues = 2.
+//! ONE device shape for both `virtio-gpu` and `virtio-vga`: the qemu `-device virtio-vga` memory map
+//! (BAR0 = 8 MiB VGA VRAM, BAR2 = modern virtio windows + Bochs DISPI / legacy VGA registers,
+//! BAR4 = MSI-X, VGA option ROM in config 0x30). The only difference between the two config names is
+//! the PCI class: 0x0380 (`display, other`, what EDK2's Virtio10Dxe requires for the UEFI GOP) or
+//! 0x0300 (`display, VGA`, what Android-x86's DRM driver and macOS's IONDRVFramebuffer bind).
+//! Firmware option ROMs (SeaBIOS) drive the same device through the legacy VGA ports, so the BIOS
+//! and UEFI boot paths no longer need a separate device model.
+//!
+//! virtio-gpu has TWO virtqueues (controlq 0 + cursorq 1), so num_queues = 2.
 
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
@@ -41,23 +45,23 @@ pub struct VirtioPciGpu {
     queue_msix_vector: [u16; 2],
     /// A completion MSI armed for the run loop to inject via KVM's signal_msi.
     pending_msi: Option<(u64, u32)>,
-    /// Advertise the VGA-compatible class 0x0300 (BlissOS/Android-x86 DRM driver requires it).
+    /// Advertise the VGA-compatible class 0x0300 (BlissOS/Android-x86 DRM driver, macOS, SeaBIOS).
+    /// false keeps 0x0380, which OVMF's Virtio10Dxe requires for a 0x1050 device.
     vga_compat: bool,
     /// Interrupt fallback policy (`[irq]`): INTx is exposed/driven only when allow_intx is set.
     irq: crate::pci::IrqPolicy,
     /// virtio-iommu translation for this device (endpoint = PCI BDF, shared state).
     iommu: Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)>,
-    /// virtio-vga mode: qemu's `-device virtio-vga` memory map (BAR0 8 MiB VGA VRAM, BAR2 modern
-    /// windows + DISPI MMIO at 0x500, BAR4 MSI-X, class 0x0300). macOS binds this via
-    /// IONDRVFramebuffer/AppleVirtIO.
-    vga_mode: bool,
     vram_mem: Option<Arc<vm_memory::GuestMemoryMmap>>,
     vram_base: u64,
     vram_alt: Option<(Arc<vm_memory::GuestMemoryMmap>, u64)>,
     vram: Vec<u8>,
-    /// Bochs VBE DISPI register file used in vga_mode (stdvga VGA BIOS ROM sets a linear mode).
+    /// Bochs VBE DISPI register file (the VGA BIOS ROM / firmware sets a linear mode here).
     dispi_index: u16,
     dispi: [u16; 0x10],
+    /// Legacy VGA register file (CRTC / sequencer / graphics / attribute / DAC / misc) shared with
+    /// stdvga; firmware option ROMs and OS loaders program it to finish a VBE mode.
+    regs: crate::vga::VgaRegs,
 }
 
 fn default_dispi() -> [u16; 0x10] {
@@ -74,7 +78,7 @@ fn default_dispi() -> [u16; 0x10] {
 impl VirtioPciGpu {
     pub fn new(gsi: u32) -> Self { Self::with_size(gsi, crate::virtio_gpu::DEFAULT_W, crate::virtio_gpu::DEFAULT_H) }
     pub fn with_size(gsi: u32, w: u32, h: u32) -> Self { Self::with_size_mode(gsi, w, h, false) }
-    /// `vga_compat` advertises the VGA-compatible class 0x0300.
+    /// `vga_compat` advertises the VGA-compatible class 0x0300; otherwise 0x0380 (UEFI GOP).
     pub fn with_size_mode(gsi: u32, w: u32, h: u32, vga_compat: bool) -> Self {
         VirtioPciGpu {
             core: GpuCore::with_size(w, h),
@@ -88,19 +92,18 @@ impl VirtioPciGpu {
             vga_compat,
             irq: crate::pci::IrqPolicy::default(),
             iommu: None,
-            vga_mode: false,
             vram_mem: None,
             vram_base: 0,
             vram_alt: None,
-            vram: Vec::new(),
+            vram: vec![0u8; VGA_VRAM_SIZE as usize],
             dispi_index: 0,
             dispi: default_dispi(),
+            regs: crate::vga::VgaRegs::default(),
         }
     }
 
-    /// Build the qemu `-device virtio-vga` shape: class 0x0300, 8 MiB VGA-compat BAR0 VRAM
-    /// (RAM-backed when the framebuffer memory is supplied), modern windows on BAR2, MSI-X on
-    /// BAR4, and the VGA option ROM in config 0x30.
+    /// Build the same device with a RAM-backed 8 MiB BAR0 VRAM (macOS WindowServer / qemu
+    /// `-device virtio-vga,ramfb` shape): pixel writes become plain guest-RAM stores.
     pub fn with_vga(
         gsi: u32,
         w: u32,
@@ -109,13 +112,26 @@ impl VirtioPciGpu {
         base: u64,
         alt: Option<(Arc<vm_memory::GuestMemoryMmap>, u64)>,
     ) -> Self {
-        let mut g = Self::with_size_mode(gsi, w, h, true);
-        g.vga_mode = true;
+        Self::with_vga_class(gsi, w, h, mem, base, alt, true)
+    }
+
+    /// Unified device with a RAM-backed BAR0 and an explicit PCI class choice
+    /// (`vga_class=true` -> 0x0300, else 0x0380).
+    pub fn with_vga_class(
+        gsi: u32,
+        w: u32,
+        h: u32,
+        mem: Option<Arc<vm_memory::GuestMemoryMmap>>,
+        base: u64,
+        alt: Option<(Arc<vm_memory::GuestMemoryMmap>, u64)>,
+        vga_class: bool,
+    ) -> Self {
+        let mut g = Self::with_size_mode(gsi, w, h, vga_class);
         g.vram_mem = mem;
         g.vram_base = base;
         g.vram_alt = alt;
-        if g.vram_mem.is_none() {
-            g.vram = vec![0u8; VGA_VRAM_SIZE as usize];
+        if g.vram_mem.is_some() {
+            g.vram = Vec::new();
         }
         g
     }
@@ -160,9 +176,6 @@ impl VirtioPciGpu {
     /// Window classification in virtio-vga mode: the modern windows live at the end of BAR2 so the
     /// first 0x1000 bytes stay free for stdvga MMIO (DISPI at 0x500, legacy ports at 0x400).
     fn classify_win(&self, offset: u64) -> pc::Window {
-        if !self.vga_mode {
-            return pc::classify(offset);
-        }
         let win = |base: u64, len: u64| -> Option<u64> {
             if offset >= base && offset < base + len { Some(offset - base) } else { None }
         };
@@ -198,9 +211,6 @@ impl VirtioPciGpu {
     /// Republish the virtio-vga BAR0 VRAM into the shared framebuffer (BGRA, W x H from DISPI).
     /// Called by the daemon's screen API through `PciDeviceInfo::refresh_display`.
     fn refresh_vga_display(&self) {
-        if !self.vga_mode {
-            return;
-        }
         let w = self.dispi[1] as u32;
         let h = self.dispi[2] as u32;
         let bpp = self.dispi[3] as u32;
@@ -231,6 +241,12 @@ impl VirtioPciGpu {
             have = true;
         }
         if !have {
+            return;
+        }
+        // A guest driving the virtio-gpu driver (virtqueue TRANSFER_TO_HOST_2D) never writes the VGA
+        // VRAM window: its pixels are already published to the shared framebuffer by GpuCore. Only
+        // overwrite the shared framebuffer from VRAM when the VGA window actually holds a frame.
+        if src.iter().all(|&b| b == 0) {
             return;
         }
         if crate::envcfg::flag("EASY_HYPERVISOR_VGA_DUMP") {
@@ -366,9 +382,6 @@ impl PciDeviceInfo for VirtioPciGpu {
         self.irq = policy;
     }
     fn vga_dispi(&mut self, is_index: bool, write: bool, val: u16) -> Option<u16> {
-        if !self.vga_mode {
-            return None;
-        }
         if is_index {
             if write {
                 self.dispi_index = val;
@@ -387,6 +400,9 @@ impl PciDeviceInfo for VirtioPciGpu {
         } else {
             Some(self.dispi.get(self.dispi_index as usize).copied().unwrap_or(0))
         }
+    }
+    fn vga_io(&mut self, port: u16, write: bool, val: u8) -> Option<u8> {
+        self.regs.legacy_io(port, write, val)
     }
     fn vendor_id(&self) -> u16 {
         0x1AF4
@@ -415,42 +431,46 @@ impl PciDeviceInfo for VirtioPciGpu {
         // Android-x86 kernel enumerates 00:01.0 [1af4:1050] but never binds a virtio-gpu driver
         // (black screen, no GPU commands); with 0x0300 it binds the DRM driver and renders the
         // lockscreen (1.1M px).
-        if self.vga_compat || self.vga_mode {
+        if self.vga_compat {
             (0x03, 0x00, 0x00)
         } else {
             (0x03, 0x80, 0x00)
         }
     } // display, other
     fn expansion_rom(&self) -> Option<&'static [u8]> {
-        if self.vga_mode {
-            Some(include_bytes!("../res/vgabios-stdvga.bin"))
+        // VGA option ROM with a VBE mode table (SeaVGABIOS). Exposed only in the VGA-compatible
+        // shape (class 0x0300, qemu `-device virtio-vga`): the UEFI-GOP shape (0x0380, qemu
+        // `virtio-gpu-pci`) has no ROM so OVMF never runs vgabios against it.
+        if self.vga_compat {
+            Some(include_bytes!("../res/vgabios-virtio.bin"))
         } else {
             None
         }
     }
+    fn rom_bar(&self) -> u32 {
+        // High staging copy of the vgabios (see VGA_ROM_STAGE_ADDR), required by SeaBIOS's
+        // map_pcirom() (it rejects ROM BARs below 20 MiB).
+        if self.vga_compat { crate::vga::VGA_ROM_STAGE_ADDR as u32 } else { 0 }
+    }
     fn bars(&self) -> Vec<Bar> {
-        if self.vga_mode {
-            // qemu virtio-vga: BAR0 = 8 MiB VGA VRAM, BAR2 = modern virtio windows + DISPI MMIO,
-            // BAR4 = MSI-X (BAR1/BAR3 placeholders keep the indices; ROM is config 0x30).
-            let mut b0 = Bar::mem(VGA_VRAM_SIZE);
-            if self.vram_mem.is_some() {
-                b0.base = self.vram_base;
-            }
-            return vec![
-                b0,
-                Bar::mem(VGA_DUMMY_BAR),
-                Bar::mem(BAR0_SIZE),
-                Bar::mem(VGA_DUMMY_BAR),
-                Bar::mem(MSIX_BAR_SIZE),
-            ];
+        // qemu virtio-vga: BAR0 = 8 MiB VGA VRAM, BAR2 = modern virtio windows + DISPI/legacy VGA,
+        // BAR4 = MSI-X (BAR1/BAR3 placeholders keep the indices; ROM is config 0x30).
+        let mut b0 = Bar::mem(VGA_VRAM_SIZE);
+        if self.vram_mem.is_some() {
+            b0.base = self.vram_base;
         }
-        // BAR0 = modern virtio windows; BAR1 = dedicated MSI-X table+PBA (mirrors virtio-blk).
-        vec![Bar::mem(BAR0_SIZE), Bar::mem(MSIX_BAR_SIZE)]
+        vec![
+            b0,
+            Bar::mem(VGA_DUMMY_BAR),
+            Bar::mem(BAR0_SIZE),
+            Bar::mem(VGA_DUMMY_BAR),
+            Bar::mem(MSIX_BAR_SIZE),
+        ]
     }
 
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
-        let (modern_bar, msix_bar) = if self.vga_mode { (2u8, 4u8) } else { (0u8, 1u8) };
-        if self.vga_mode && bar == 0 {
+        let (modern_bar, msix_bar) = (2u8, 4u8);
+        if bar == 0 {
             let bytes = self.vga_vram(offset, data.len());
             data.copy_from_slice(&bytes);
             return;
@@ -459,7 +479,15 @@ impl PciDeviceInfo for VirtioPciGpu {
             pc::msix_bar_read(&self.msix_table, offset, data);
             return;
         }
-        if self.vga_mode && bar == 2 && offset >= 0x500 && offset < 0x1000 {
+        if bar == 2 && (0x400..0x4e0).contains(&offset) {
+            // qemu pci_std_vga_mmio_region_init: 0x400 = VGA ports 0x3C0.. remapped.
+            let base = (offset - 0x400) as u16 + 0x3c0;
+            for (k, b) in data.iter_mut().enumerate() {
+                *b = self.regs.legacy_io(base + k as u16, false, 0).unwrap_or(0xff);
+            }
+            return;
+        }
+        if bar == 2 && offset >= 0x500 && offset < 0x1000 {
             // qemu virtio-vga stdvga MMIO window: DISPI register at 0x500 + (reg<<1).
             for (i, b) in data.iter_mut().enumerate() {
                 let off = offset + i as u64;
@@ -521,13 +549,10 @@ impl PciDeviceInfo for VirtioPciGpu {
         // DEVICE_CFG@0x74 -> MSI-X@0x84. In virtio-vga mode the modern windows live at the END of
         // BAR2 (common 0x1000, isr 0x1800, device 0x2000, notify 0x3000, multiplier 4) so the first
         // 0x1000 bytes hold the stdvga MMIO registers (DISPI at 0x500); MSI-X is on BAR4.
-        if self.vga_mode {
-            return Some(pc::build_caps_at(
-                2, 4, MSIX_ENTRIES as u16, false, false, true,
-                0x1000, 0x3000, 0x1800, 0x2000, 4, 0x40, 0x800, &[],
-            ));
-        }
-        Some(pc::build_caps(0, 1, MSIX_ENTRIES as u16, false, false, true))
+        Some(pc::build_caps_at(
+            2, 4, MSIX_ENTRIES as u16, false, false, true,
+            0x1000, 0x3000, 0x1800, 0x2000, 4, 0x40, 0x800, &[],
+        ))
     }
 
     fn gsi(&self) -> Option<u32> {
@@ -543,8 +568,8 @@ impl PciDeviceInfo for VirtioPciGpu {
     fn config_read(&self, off: u8) -> Option<u8> {
         let msix_at: u8 = 0x84;
         if off >= msix_at && off < msix_at + 12 {
-            // MSI-X table+PBA live in BAR1 (offset 0 / 0x1000), matching build_caps.
-            let c = pc::msix_cap(1, MSIX_ENTRIES as u16, self.msix_enable, self.msix_function_mask);
+            // MSI-X table+PBA live in BAR4 (offset 0 / 0x1000), matching build_caps_at.
+            let c = pc::msix_cap(4, MSIX_ENTRIES as u16, self.msix_enable, self.msix_function_mask);
             return Some(c[(off - msix_at) as usize]);
         }
         None
@@ -598,6 +623,10 @@ impl PciDeviceInfo for VirtioPciGpu {
             None => w.u8(0),
         }
         w.bool(self.vga_compat);
+        // vga-compat state (unified device): DISPI + legacy VGA registers.
+        w.u16(self.dispi_index);
+        for v in &self.dispi { w.u16(*v); }
+        self.regs.snapshot_into(&mut w);
         Some(w.finished())
     }
     fn restore_state(&mut self, b: &[u8]) -> bool {
@@ -616,6 +645,24 @@ impl PciDeviceInfo for VirtioPciGpu {
             Some((a, d))
         } else { None };
         let Some(vc) = r.bool() else { return false; };
+        // Optional trailing vga-compat state (kept optional so older EESNAP06 device blobs restore).
+        let mut dispi_index = self.dispi_index;
+        let mut dispi = self.dispi;
+        let mut regs = self.regs.clone();
+        if let Some(di) = r.u16() {
+            dispi_index = di;
+            for v in dispi.iter_mut() {
+                let Some(x) = r.u16() else { return false; };
+                *v = x;
+            }
+            match crate::vga::VgaRegs::restore_from(&mut r) {
+                Some(g) => regs = g,
+                None => return false,
+            }
+        }
+        self.dispi_index = dispi_index;
+        self.dispi = dispi;
+        self.regs = regs;
         self.queue_select = qs;
         self.gsi = gsi;
         self.msix_table = table;
@@ -646,8 +693,8 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciGpu {
 
 impl VirtioPciGpu {
     fn mmio_write_impl<M: GuestMem>(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
-        let (modern_bar, msix_bar) = if self.vga_mode { (2u8, 4u8) } else { (0u8, 1u8) };
-        if self.vga_mode && bar == 0 {
+        let (modern_bar, msix_bar) = (2u8, 4u8);
+        if bar == 0 {
             self.vga_vram_write(offset, data);
             return;
         }
@@ -655,7 +702,14 @@ impl VirtioPciGpu {
             pc::msix_bar_write(&mut self.msix_table, offset, data);
             return;
         }
-        if self.vga_mode && bar == 2 && offset >= 0x500 && offset < 0x1000 {
+        if bar == 2 && (0x400..0x4e0).contains(&offset) {
+            let base = (offset - 0x400) as u16 + 0x3c0;
+            for (k, b) in data.iter().enumerate() {
+                let _ = self.regs.legacy_io(base + k as u16, true, *b);
+            }
+            return;
+        }
+        if bar == 2 && offset >= 0x500 && offset < 0x1000 {
             let mut i = 0usize;
             while i < data.len() {
                 let off = offset + i as u64;
@@ -719,6 +773,61 @@ impl VirtioPciGpu {
 mod tests {
     use super::*;
     use crate::pci::PciBridge;
+
+    #[test]
+    fn unified_vga_shape_and_class_switch() {
+        // One device shape: qemu virtio-vga's 5 BARs (8 MiB VRAM BAR0, modern windows on BAR2,
+        // MSI-X on BAR4). The class is the only difference: 0x0380 for UEFI GOP, 0x0300 + VGA ROM
+        // for BIOS/Android/macOS.
+        let uefi = VirtioPciGpu::new(16);
+        assert_eq!(uefi.class(), (0x03, 0x80, 0x00));
+        assert!(uefi.expansion_rom().is_none(), "no ROM in the UEFI-GOP shape");
+        let bars = uefi.bars();
+        assert_eq!(bars.len(), 5, "virtio-vga BAR layout");
+        assert_eq!(bars[0].size, VGA_VRAM_SIZE);
+        assert_eq!(bars[2].size, BAR0_SIZE);
+        assert_eq!(bars[4].size, MSIX_BAR_SIZE);
+
+        let mut vga = VirtioPciGpu::with_size_mode(16, 640, 480, true);
+        assert_eq!(vga.class(), (0x03, 0x00, 0x00));
+        assert!(vga.expansion_rom().is_some(), "VGA-compat shape exposes the option ROM");
+        assert_eq!(vga.rom_bar(), crate::vga::VGA_ROM_STAGE_ADDR as u32);
+
+        // Legacy VGA registers + DISPI are decoded on the unified device.
+        assert_eq!(vga.vga_dispi(true, true, 1), Some(0)); // select XRES
+        assert_eq!(vga.vga_dispi(false, true, 1024), Some(0));
+        assert_eq!(vga.vga_dispi(true, true, 2), Some(0)); // select YRES
+        assert_eq!(vga.vga_dispi(false, true, 768), Some(0));
+        assert_eq!(vga.vga_dispi(true, true, 3), Some(0)); // select BPP
+        assert_eq!(vga.vga_dispi(false, true, 32), Some(0));
+        assert_eq!(vga.vga_dispi(true, true, 4), Some(0)); // ENABLE
+        assert_eq!(vga.vga_dispi(false, true, 0x41), Some(0));
+        assert_eq!(vga.vga_dispi(true, true, 1), Some(0)); // re-select XRES
+        assert_eq!(vga.vga_dispi(false, false, 0), Some(1024), "XRES committed");
+        // CRTC index/data through the legacy port hook (0x3D4/0x3D5).
+        assert_eq!(vga.vga_io(0x3D4, true, 0x0C), Some(0));
+        assert_eq!(vga.vga_io(0x3D5, true, 0x55), Some(0));
+        assert_eq!(vga.vga_io(0x3D4, true, 0x0C), Some(0));
+        assert_eq!(vga.vga_io(0x3D5, false, 0), Some(0x55));
+    }
+
+    #[test]
+    fn snapshot_roundtrip_keeps_dispi_and_legacy_regs() {
+        let mut d = VirtioPciGpu::with_size_mode(16, 800, 600, true);
+        assert_eq!(d.vga_dispi(true, true, 1), Some(0));
+        assert_eq!(d.vga_dispi(false, true, 800), Some(0));
+        assert_eq!(d.vga_dispi(true, true, 4), Some(0));
+        assert_eq!(d.vga_dispi(false, true, 0x41), Some(0));
+        assert_eq!(d.vga_io(0x3D4, true, 0x0D), Some(0));
+        assert_eq!(d.vga_io(0x3D5, true, 0x42), Some(0));
+        let b = d.snapshot_state().unwrap();
+        let mut d2 = VirtioPciGpu::with_size_mode(16, 640, 480, true);
+        assert!(d2.restore_state(&b));
+        assert_eq!(d2.vga_dispi(true, true, 1), Some(0));
+        assert_eq!(d2.vga_dispi(false, false, 0), Some(800));
+        assert_eq!(d2.vga_io(0x3D4, true, 0x0D), Some(0));
+        assert_eq!(d2.vga_io(0x3D5, false, 0), Some(0x42));
+    }
 
     #[test]
     fn ids_and_caps() {

@@ -119,10 +119,11 @@ impl MicroVm {
         let mut pc_fb_alt: Option<(std::sync::Arc<vm_memory::GuestMemoryMmap>, u64)> = None;
         const PC_FB_PADDR: u64 = 0xC000_0000;
         if let Some(disp) = config.display.as_ref().filter(|d| d.ramfb) {
-            let fb_size: u64 = if disp.device == DisplayDevice::VirtioVga {
-                8 * 1024 * 1024
-            } else {
+            let fb_size: u64 = if disp.device == DisplayDevice::Stdvga {
                 16 * 1024 * 1024
+            } else {
+                // Unified virtio-vga device: BAR0 is an 8 MiB VGA VRAM window.
+                8 * 1024 * 1024
             };
             if PC_FB_PADDR >= mem_size && PC_FB_PADDR + fb_size <= firmware::FIRMWARE_BASE {
                 let fbm = std::sync::Arc::new(
@@ -656,16 +657,14 @@ impl MicroVm {
                             br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_GPU_GSI)));
                             tracing::info!(socket = %sock, "pc: virtio-gpu backed by vhost-user");
                         } else {
-                            let gpu = if disp.device == DisplayDevice::VirtioVga {
-                                // qemu `-device virtio-vga` shape: 8 MiB VGA VRAM BAR0 (RAM-backed when
-                                // configured), modern windows on BAR2, MSI-X on BAR4, VGA option ROM.
-                                let alt = pc_fb_alt.clone().map(|(m, _)| (m, 0x8000_0000u64));
-                                virtio_pci_gpu::VirtioPciGpu::with_vga(
-                                    PCI_GPU_GSI, dw, dh, pc_fb_mem.clone(), PC_FB_PADDR, alt,
-                                )
-                            } else {
-                                virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat)
-                            };
+                            // One device shape (qemu virtio-vga): 8 MiB VGA VRAM BAR0 (RAM-backed when
+                            // configured), modern windows + DISPI/legacy VGA on BAR2, MSI-X on BAR4,
+                            // VGA option ROM. The PCI class follows the firmware/`vga_compat`:
+                            // OVMF's Virtio10Dxe requires 0x0380; SeaBIOS and Android/macOS want 0x0300.
+                            let vga_class = disp.device == DisplayDevice::VirtioVga
+                                || disp.vga_compat
+                                || fw.is_bios();
+                            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, vga_class);
                             pc_display_fb = Some(gpu.shared_fb());
                             let p = layout.plan.require("virtio-gpu")?;
                             br.add(p.bus, p.dev, p.func, Box::new(gpu));
@@ -1592,7 +1591,10 @@ impl MicroVm {
                             br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(fe, PCI_GPU_GSI)));
                             tracing::info!(socket = %sock, "pc: virtio-gpu backed by vhost-user");
                         } else {
-                            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, disp.vga_compat);
+                            let vga_class = disp.device == DisplayDevice::VirtioVga
+                                || disp.vga_compat
+                                || config.firmware.as_ref().map(|f| f.resolve().is_bios()).unwrap_or(false);
+                            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, vga_class);
                             pc_display_fb = Some(gpu.shared_fb());
                             let p = layout.plan.require("virtio-gpu")?;
                             br.add(p.bus, p.dev, p.func, Box::new(gpu));

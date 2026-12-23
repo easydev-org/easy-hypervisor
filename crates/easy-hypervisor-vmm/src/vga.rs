@@ -129,6 +129,162 @@ impl Drop for AlignedLfb {
     }
 }
 
+/// Legacy VGA register file (CRTC / sequencer / graphics / attribute / DAC / misc output).
+///
+/// Shared by the stdvga device and the virtio-vga compat function: both must decode the standard
+/// ports 0x3B0..=0x3DF so firmware option ROMs and OS loaders can finish programming a VBE mode
+/// (Haiku, Sculpt, 9front, ReactOS' bochsmp, ...). Extracted so the two devices cannot drift.
+#[derive(Clone)]
+pub struct VgaRegs {
+    pub crtc_index: u8,
+    pub crtc: [u8; 0x19],
+    pub seq_index: u8,
+    pub seq: [u8; 0x05],
+    pub gfx_index: u8,
+    pub gfx: [u8; 0x09],
+    pub attr_index: u8,
+    /// Attribute controller index/data flip-flop (0x3C0 is index then data, toggling).
+    pub attr_flipflop: bool,
+    pub attr: [u8; 0x15],
+    /// DAC (palette) register: 0x3C8 index, 0x3C9 data, 6 bits per channel, 3 bytes/entry.
+    pub dac_index: u8,
+    pub dac_read_index: u8,
+    pub dac_state: u8, // 0..2 = which of R/G/B is next on 0x3C9 reads
+    pub dac: [[u8; 3]; 256],
+    pub misc_out: u8,
+    /// Feature-control latch (0x3DA/0x3BA high bits toggling): emulated via a counter so a guest
+    /// that polls bit3 (vertical retrace) to synchronize palette writes eventually sees both states.
+    pub retrace_toggle: bool,
+}
+
+impl Default for VgaRegs {
+    fn default() -> Self {
+        VgaRegs {
+            crtc_index: 0,
+            crtc: [0u8; 0x19],
+            seq_index: 0,
+            seq: [0u8; 0x05],
+            gfx_index: 0,
+            gfx: [0u8; 0x09],
+            attr_index: 0,
+            attr_flipflop: false,
+            attr: [0u8; 0x15],
+            dac_index: 0,
+            dac_read_index: 0,
+            dac_state: 0,
+            dac: [[0u8; 3]; 256],
+            misc_out: 0,
+            retrace_toggle: false,
+        }
+    }
+}
+
+impl VgaRegs {
+    /// Legacy VGA I/O port access for ports 0x3B0..=0x3DF (VGA standard register set). Returns Some(v)
+    /// for a read, or Some(0) for a write that was consumed, or None if the device does not decode
+    /// the port. A relocated VGA I/O window (offset 0..0x40) is remapped to 0x3B0.. .
+    /// Legacy VGA I/O port access (see [`VgaRegs::legacy_io`]).
+    pub fn legacy_io(&mut self, port: u16, write: bool, val: u8) -> Option<u8> {
+        let port = if (0x00..0x40).contains(&port) { 0x3B0 + port } else { port };
+        match port {
+            0x3C2 if write => { self.misc_out = val; Some(0) }
+            0x3CC if !write => Some(self.misc_out),
+            0x3DA | 0x3BA if !write => {
+                self.retrace_toggle = !self.retrace_toggle;
+                Some(if self.retrace_toggle { 0x09 } else { 0x00 })
+            }
+            0x3C4 if write => { self.seq_index = val; Some(0) }
+            0x3C5 => {
+                if write {
+                    if (self.seq_index as usize) < self.seq.len() { self.seq[self.seq_index as usize] = val; }
+                    Some(0)
+                } else {
+                    Some(self.seq.get(self.seq_index as usize).copied().unwrap_or(0))
+                }
+            }
+            0x3CE if write => { self.gfx_index = val; Some(0) }
+            0x3CF => {
+                if write {
+                    if (self.gfx_index as usize) < self.gfx.len() { self.gfx[self.gfx_index as usize] = val; }
+                    Some(0)
+                } else {
+                    Some(self.gfx.get(self.gfx_index as usize).copied().unwrap_or(0))
+                }
+            }
+            0x3D4 | 0x3B4 if write => { self.crtc_index = val; Some(0) }
+            0x3D5 | 0x3B5 => {
+                if write {
+                    if (self.crtc_index as usize) < self.crtc.len() { self.crtc[self.crtc_index as usize] = val; }
+                    Some(0)
+                } else {
+                    Some(self.crtc.get(self.crtc_index as usize).copied().unwrap_or(0))
+                }
+            }
+            0x3C0 => {
+                if self.attr_flipflop {
+                    if (self.attr_index as usize) < self.attr.len() { self.attr[self.attr_index as usize] = val; }
+                    self.attr_flipflop = false;
+                    Some(0)
+                } else {
+                    self.attr_index = val & 0x1f;
+                    self.attr_flipflop = true;
+                    Some(0)
+                }
+            }
+            0x3C1 if !write => Some(self.attr.get(self.attr_index as usize).copied().unwrap_or(0)),
+            0x3C6 => Some(0xFF),
+            0x3C7 if write => { self.dac_index = val; self.dac_state = 0; Some(0) }
+            0x3C8 => {
+                if write { self.dac_read_index = val; self.dac_index = val; self.dac_state = 0; }
+                Some(0)
+            }
+            0x3C9 => {
+                if write {
+                    let idx = self.dac_index as usize;
+                    let ch = self.dac_state as usize;
+                    self.dac[idx][ch] = val & 0x3f;
+                    self.dac_state += 1;
+                    if self.dac_state == 3 { self.dac_state = 0; self.dac_index = self.dac_index.wrapping_add(1); }
+                    Some(0)
+                } else {
+                    let idx = self.dac_read_index as usize;
+                    let ch = self.dac_state as usize;
+                    let v = self.dac[idx][ch];
+                    self.dac_state += 1;
+                    if self.dac_state == 3 { self.dac_state = 0; self.dac_read_index = self.dac_read_index.wrapping_add(1); }
+                    Some(v)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn snapshot_into(&self, w: &mut crate::snapshot::W) {
+        w.u8(self.crtc_index); w.bytes(&self.crtc);
+        w.u8(self.seq_index); w.bytes(&self.seq);
+        w.u8(self.gfx_index); w.bytes(&self.gfx);
+        w.u8(self.attr_index); w.bool(self.attr_flipflop); w.bytes(&self.attr);
+        w.u8(self.dac_index); w.u8(self.dac_read_index); w.u8(self.dac_state);
+        let mut dac = Vec::with_capacity(256 * 3);
+        for e in &self.dac { dac.extend_from_slice(e); }
+        w.bytes(&dac);
+        w.u8(self.misc_out); w.bool(self.retrace_toggle);
+    }
+
+    pub(crate) fn restore_from(r: &mut crate::snapshot::R) -> Option<Self> {
+        let mut g = VgaRegs::default();
+        g.crtc_index = r.u8()?; let c = r.bytes()?; if c.len() != g.crtc.len() { return None; } g.crtc.copy_from_slice(c);
+        g.seq_index = r.u8()?; let sq = r.bytes()?; if sq.len() != g.seq.len() { return None; } g.seq.copy_from_slice(sq);
+        g.gfx_index = r.u8()?; let x = r.bytes()?; if x.len() != g.gfx.len() { return None; } g.gfx.copy_from_slice(x);
+        g.attr_index = r.u8()?; g.attr_flipflop = r.bool()?; let a = r.bytes()?; if a.len() != g.attr.len() { return None; } g.attr.copy_from_slice(a);
+        g.dac_index = r.u8()?; g.dac_read_index = r.u8()?; g.dac_state = r.u8()?;
+        let d = r.bytes()?; if d.len() != 768 { return None; }
+        for i in 0..256 { g.dac[i].copy_from_slice(&d[i * 3..i * 3 + 3]); }
+        g.misc_out = r.u8()?; g.retrace_toggle = r.bool()?;
+        Some(g)
+    }
+}
+
 pub struct Vga {
     fb: crate::framebuffer::SharedFb,
     /// Bochs dispi register file (index + data latches).
@@ -141,33 +297,9 @@ pub struct Vga {
     height: u32,
     bpp: u32,
     sync_mode: std::sync::Arc<std::sync::Mutex<(u32, u32, u32)>>,
-    // ==== VGA legacy register set (CRTC / sequencer / graphics / attribute / DAC / misc) ====
-    // Haiku's loader (and many OS loaders) program the VGA CRTC/DAC/sequencer directly to finish
-    // bringing up a VBE graphics mode -- the Bochs dispi alone is not enough. It writes 0x3C8/0x3C9
-    // (DAC palette), 0x3D4/0x3D5 (CRTC), 0x3C0/0x3C1 (attribute), 0x3C4/0x3C5 (sequencer),
-    // 0x3CE/0x3CF (graphics). Without these the loader's mode setup fails and it stalls after picking
-    // the mode (observed: Haiku sits on its boot splash, 0 disk reads). We model them as a plain
-    // indexed register file: reads return what was last written where the guest reads back, and the
-    // few status bits the guest polls (0x3DA vertical-retrace, 0x3C2 misc) are synthesized.
-    crtc_index: u8,
-    crtc: [u8; 0x19],
-    seq_index: u8,
-    seq: [u8; 0x05],
-    gfx_index: u8,
-    gfx: [u8; 0x09],
-    attr_index: u8,
-    /// Attribute controller index/data flip-flop (0x3C0 is index then data, toggling).
-    attr_flipflop: bool,
-    attr: [u8; 0x15],
-    /// DAC (palette) register: 0x3C8 index, 0x3C9 data, 6 bits per channel, 3 bytes/entry.
-    dac_index: u8,
-    dac_read_index: u8,
-    dac_state: u8, // 0..2 = which of R/G/B is next on 0x3C9 reads
-    dac: [[u8; 3]; 256],
-    misc_out: u8,
-    /// Feature-control latch (0x3DA/0x3BA high bits toggling): emulated via a counter so a guest that
-    /// polls bit3 (vertical retrace) to synchronize palette writes eventually sees both states.
-    retrace_toggle: bool,
+    /// Legacy VGA register set (CRTC / sequencer / graphics / attribute / DAC / misc), shared with
+    /// the virtio-vga compat function.
+    regs: VgaRegs,
     /// RAM-backed linear framebuffer (macOS WindowServer): BAR0 pre-based at `ramfb_base` and backed
     /// by a KVM guest-RAM slot, so pixel writes are plain RAM stores with no MMIO trap.
     fb_mem: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>>,
@@ -207,21 +339,7 @@ impl Vga {
             width: w,
             height: h,
             bpp: 32,
-            crtc_index: 0,
-            crtc: [0u8; 0x19],
-            seq_index: 0,
-            seq: [0u8; 0x05],
-            gfx_index: 0,
-            gfx: [0u8; 0x09],
-            attr_index: 0,
-            attr_flipflop: false,
-            attr: [0u8; 0x15],
-            dac_index: 0,
-            dac_read_index: 0,
-            dac_state: 0,
-            dac: [[0u8; 3]; 256],
-            misc_out: 0,
-            retrace_toggle: false,
+            regs: VgaRegs::default(),
             fb_mem: None,
             ramfb_base: 0,
             alt_mem: None,
@@ -280,128 +398,9 @@ impl Vga {
     /// the port (so the machine falls through to the next device / default). This is what lets an OS
     /// loader (e.g. Haiku) finish programming a VBE mode via the CRTC/DAC/sequencer/graphics/attr
     /// registers after selecting it through int10/VBE.
+    /// Legacy VGA I/O port access (see [`VgaRegs::legacy_io`]).
     pub fn legacy_io(&mut self, port: u16, write: bool, val: u8) -> Option<u8> {
-        // A VGA I/O BAR is a relocate-able window onto 0x3B0..0x3DF: offset 0 == 0x3B0.
-        let port = if (0x00..0x40).contains(&port) { 0x3B0 + port } else { port };
-        match port {
-            // Misc output write (0x3C2) / read (0x3CC).
-            0x3C2 if write => {
-                self.misc_out = val;
-                Some(0)
-            }
-            0x3CC if !write => Some(self.misc_out),
-            // Feature control / input status 0 (0x3DA mono, 0x3BA color): synthesized toggling bits.
-            0x3DA | 0x3BA if !write => {
-                self.retrace_toggle = !self.retrace_toggle;
-                // bit0 = display enable (off during retrace), bit3 = vertical retrace. Alternate so a
-                // palette-sync poll loop terminates in both directions.
-                Some(if self.retrace_toggle { 0x09 } else { 0x00 })
-            }
-            // Sequencer: index 0x3C4, data 0x3C5.
-            0x3C4 if write => {
-                self.seq_index = val;
-                Some(0)
-            }
-            0x3C5 => {
-                if write {
-                    if (self.seq_index as usize) < self.seq.len() {
-                        self.seq[self.seq_index as usize] = val;
-                    }
-                    Some(0)
-                } else {
-                    Some(self.seq.get(self.seq_index as usize).copied().unwrap_or(0))
-                }
-            }
-            // Graphics controller: index 0x3CE, data 0x3CF.
-            0x3CE if write => {
-                self.gfx_index = val;
-                Some(0)
-            }
-            0x3CF => {
-                if write {
-                    if (self.gfx_index as usize) < self.gfx.len() {
-                        self.gfx[self.gfx_index as usize] = val;
-                    }
-                    Some(0)
-                } else {
-                    Some(self.gfx.get(self.gfx_index as usize).copied().unwrap_or(0))
-                }
-            }
-            // CRTC: index 0x3D4 (or 0x3B4 mono), data 0x3D5 (or 0x3B5).
-            0x3D4 | 0x3B4 if write => {
-                self.crtc_index = val;
-                Some(0)
-            }
-            0x3D5 | 0x3B5 => {
-                if write {
-                    if (self.crtc_index as usize) < self.crtc.len() {
-                        self.crtc[self.crtc_index as usize] = val;
-                    }
-                    Some(0)
-                } else {
-                    Some(self.crtc.get(self.crtc_index as usize).copied().unwrap_or(0))
-                }
-            }
-            // Attribute controller: 0x3C0 toggles index/data; 0x3C1 data read.
-            0x3C0 => {
-                if self.attr_flipflop {
-                    // Second access = data write.
-                    if (self.attr_index as usize) < self.attr.len() {
-                        self.attr[self.attr_index as usize] = val;
-                    }
-                    self.attr_flipflop = false;
-                    Some(0)
-                } else {
-                    // First access = index write; bit5 = palette-address-source.
-                    self.attr_index = val & 0x1f;
-                    self.attr_flipflop = true;
-                    Some(0)
-                }
-            }
-            0x3C1 if !write => Some(self.attr.get(self.attr_index as usize).copied().unwrap_or(0)),
-            // DAC: 0x3C6 pixel mask, 0x3C7 write index, 0x3C8 read index, 0x3C9 data.
-            0x3C6 => Some(0xFF), // pixel mask always 0xFF
-            0x3C7 if write => {
-                self.dac_index = val;
-                self.dac_state = 0;
-                Some(0)
-            }
-            0x3C8 => {
-                // 3C8 is "read index" on write, but writers usually use 3C8 too; treat writes as
-                // read-index select for read-back compatibility.
-                if write {
-                    self.dac_read_index = val;
-                    self.dac_index = val;
-                    self.dac_state = 0;
-                }
-                Some(0)
-            }
-            0x3C9 => {
-                if write {
-                    // Write one of R/G/B (6-bit scaled to 8-bit storage).
-                    let idx = self.dac_index as usize;
-                    let ch = self.dac_state as usize;
-                    self.dac[idx][ch] = val & 0x3f;
-                    self.dac_state += 1;
-                    if self.dac_state == 3 {
-                        self.dac_state = 0;
-                        self.dac_index = self.dac_index.wrapping_add(1);
-                    }
-                    Some(0)
-                } else {
-                    let idx = self.dac_read_index as usize;
-                    let ch = self.dac_state as usize;
-                    let v = self.dac[idx][ch];
-                    self.dac_state += 1;
-                    if self.dac_state == 3 {
-                        self.dac_state = 0;
-                        self.dac_read_index = self.dac_read_index.wrapping_add(1);
-                    }
-                    Some(v)
-                }
-            }
-            _ => None,
-        }
+        self.regs.legacy_io(port, write, val)
     }
 
     /// Build a VGA whose linear framebuffer BAR0 lives in a RAM-backed KVM slot at `fb_base`
@@ -627,7 +626,7 @@ impl Vga {
                         break;
                     }
                     let idx = lfb[i] as usize;
-                    let e = &self.dac[idx & 0xff];
+                    let e = &self.regs.dac[idx & 0xff];
                     let d = i * 4;
                     // DAC channels are 6-bit; replicate high bits to fill 8 bits.
                     px[d] = (e[2] << 2) | (e[2] >> 4); // B

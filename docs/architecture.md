@@ -1540,3 +1540,21 @@ MSI-X table（guest 编程 addr/data/vector）+ 完成时用 guest 编程的向�
   `Brought up 2 CPUs`、真实 virtiofsd e2e（`READ_OK`/`WRITE_OK`）、4 GiB q35 快照/恢复与跨进程 `--restore`、
   ReactOS q35 桌面截图 474662 非黑像素。
 
+### 17. 显示设备统一（2026-12）：`virtio-gpu` 与 `virtio-vga` 同一个 `VirtioPciGpu`
+
+- `VirtioPciGpu` 现在是 qemu `-device virtio-vga` 的单一形态：BAR0 = 8 MiB VGA VRAM（`ramfb=true` 时
+  RAM-backed）、BAR2 = modern virtio 窗口（common 0x1000 / isr 0x1800 / device 0x2000 / notify 0x3000）
+  + DISPI@0x500 + legacy VGA 端口窗口@0x400、BAR4 = MSI-X、config 0x30 = VGA option ROM（`vga_compat` 时）。
+  不再有 `vga_mode` 开关；`with_size_mode(gsi,w,h,vga_compat)` 只选 PCI class：`0x0300`（virtio-vga /
+  `vga_compat=true` / BIOS 固件）或 `0x0380`（OVMF Virtio10Dxe 的 UEFI GOP）。
+- 抽出 `vga::VgaRegs`（CRTC/sequencer/graphics/attribute/DAC/misc + `legacy_io` + 快照）供 stdvga 与
+  virtio-vga 共用；`VirtioPciGpu` 新增 `vga_io()` 和 `rom_bar()`（staging 地址 `VGA_ROM_STAGE_ADDR`），
+  因此 SeaBIOS 的 `vgabios-virtio.bin` 能在统一设备上跑通（BIOS 路径的 `device="virtio-gpu"` 与
+  `device="stdvga"` 均可点亮；ReactOS 用 virtio-gpu 形态 303,494 非黑像素 vs stdvga 474,662）。
+- `refresh_display()`：VRAM 全 0 时不覆盖 shared framebuffer（避免把 virtio-gpu 驱动已发布的画面
+  擦黑；这曾让 1024x768 virtio-gpu 截图变全黑）。
+- `snapshot_state/restore_state` 增加 DISPI + `VgaRegs`（尾部可选，旧 blob 仍可恢复）。
+- `stdvga`（`vga.rs`）保留：独立 legacy VGA 设备 + qemu stdvga 身份，用于依赖 stdvga 的 guest 回归。
+- 实测（pod `kvmdev-async`）：q35 + OVMF `virtio-gpu` 与 `virtio-vga` 均启动（截图 922KB / 3.0MB），
+  q35 + BIOS + virtio-gpu 由 `vgabios-virtio.bin` 设置 640x480x32 模式，ReactOS 以 virtio-gpu 形态
+  进入桌面 303,494 px（stdvga 仍 474,662 px）；workspace 测试 vmm 409 passed，release 0 warning。

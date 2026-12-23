@@ -124,10 +124,15 @@ second_disk = "nvme"             # nvme | virtio-blk | virtio-blk-legacy (slot 5
 # ---- display ----
 [display]
 device = "virtio-gpu"            # virtio-gpu | virtio-vga | stdvga | none
+                                 # virtio-gpu and virtio-vga are the same device (qemu virtio-vga
+                                 # memory map: 8 MiB VRAM BAR0, modern windows + DISPI/legacy VGA on
+                                 # BAR2, MSI-X BAR4, VGA option ROM). Only the PCI class differs:
+                                 # 0x0380 by default (OVMF Virtio10Dxe GOP), 0x0300 for virtio-vga /
+                                 # vga_compat=true / BIOS firmware (SeaBIOS vgabios, Android, macOS).
 vnc = "127.0.0.1:5900"           # omit for headless / screen.png only
 width = 1024
 height = 768
-vga_compat = false               # virtio-gpu class 0x0300 (BlissOS)
+vga_compat = false               # force virtio-gpu class 0x0300 (BlissOS/Android, macOS)
 vgabios = "/usr/share/seabios/vgabios-stdvga.bin"   # optional stdvga ROM override
 ramfb = false                    # back the display linear framebuffer with KVM RAM (macOS WindowServer)
 sercon = false                   # also add the OVMF serial console next to graphics
@@ -233,7 +238,7 @@ irqchip = "kernel"
 mperf_fix = true                 # IA32_MPERF/APERF RDMSR fix-up
 work_dir = "/tmp/ehyp/macos"
 [display]
-device = "virtio-vga"            # qemu virtio-vga shape (1af4:1050, class 0x0300, VGA ROM)
+device = "virtio-vga"            # unified virtio-gpu device with class 0x0300 + VGA option ROM
 ramfb = true                     # RAM-backed 8 MiB BAR0 VRAM (no MMIO trap per pixel write)
 sercon = true
 width = 1920
