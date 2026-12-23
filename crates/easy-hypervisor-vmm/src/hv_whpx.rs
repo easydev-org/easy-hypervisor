@@ -1103,7 +1103,11 @@ impl WhpxVcpu {
             _ => None,
         };
         if let Some(name) = reg {
-            if is_write {
+            if index == 0x10 && is_write {
+                // IA32_TSC: writing WHvX64RegisterTsc crashes WinHvPlatform on Windows Server 2025
+                // unless the partition clock is suspended (qemu calls WHvSuspendPartitionTime first
+                // and only writes it at reset). The guest TSC starts at the host TSC; leave it.
+            } else if is_write {
                 // APICBASE: keep the BSP bit and enable bit semantics; write through.
                 set_reg64(self.partition, self.vp_index, name, val)?;
             } else {
@@ -1602,8 +1606,8 @@ impl VcpuState for WhpxVcpu {
     fn set_msrs(&mut self, msrs: &Msrs) -> Result<(), HvError> {
         // Apply known MSRs individually so one unsupported index does not abort the rest.
         for e in msrs.as_slice() {
-            if matches!(e.index, 0x02FF | 0x00FE) {
-                // MTRRdefType/MTRRcap: see handle_msr (WHP register access crashes).
+            if matches!(e.index, 0x02FF | 0x00FE | 0x0010) {
+                // MTRRdefType/MTRRcap/TSC: see handle_msr (WHP register writes crash WinHvPlatform).
                 continue;
             }
             if let Some(name) = msr_name(e.index) {
