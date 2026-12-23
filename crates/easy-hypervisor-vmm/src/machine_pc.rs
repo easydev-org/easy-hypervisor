@@ -1016,30 +1016,13 @@ impl MicroVm {
             // The blob must not collide with firmware/OVMF's own allocations: 126 MiB is below OVMF's
             // low-memory allocation area for our RAM sizes (>= 512 MiB) and inside the reboot-visible
             // RAM range (OVMF's boot RAM map covers 0..mem_size). For tiny RAM, place it near the top.
-            let escort_base: u64 = if mem_size > 0x1000_0000 {
-                0x07E0_0000u64
-            } else {
-                (mem_size / 2) & !0xFFF
-            };
-            let complete = acpi::build_with_pci_at_viot(
-                config.vcpus,
-                IOAPIC_GSI_BASE,
-                &mmio_devs,
-                Some(acpi::Ecam {
-                    base: pc_ecam_addr,
-                    bus_end: 0xff,
-                    ram_top: mem_size,
-                    pirq: Some(if config.machine.is_i440fx() { crate::pirq::Scheme::Piix } else { crate::pirq::Scheme::Ich9 }),
-                }),
-                Some(0x608),
-                &pci_irqs[..],
-                config.tpm,
-                escort_base,
-                acpi_flags,
-                viot.clone(),
-            );
-            let _ = mem.write_slice(&complete.tables, GuestAddress(escort_base));
-            let _ = mem.write_slice(&complete.rsdp, GuestAddress(acpi::RSDP_ADDR));
+            // NOTE: do NOT write an RSDP at 0xE0000 or an "escort" table blob into low RAM here.
+            // OVMF's QemuFwCfgAcpiPlatform installs the tables from etc/acpi/tables +
+            // etc/table-loader and publishes its own RSDP in the F-segment. Writing our RSDP at
+            // 0xE0000 puts a pointer to a low-RAM blob into the scan range: on the WHPX q35 smoke
+            // OVMF picked it up and executed the blob's first bytes (#UD at RIP 0xE0020, inside the
+            // RSDP), and for 256 MiB RAM the old escort base (mem_size/2 = 0x08000000) also
+            // overlapped OVMF's DXE allocations.
             None
         };
         // Dump the whole ACPI region (RSDP + tables) to a file so we can validate the XSDT/MCFG chain
