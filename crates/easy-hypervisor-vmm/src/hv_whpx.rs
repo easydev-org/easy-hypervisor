@@ -1021,6 +1021,13 @@ pub struct WhpxVcpu {
     trace_remaining: u32,
     /// True while the vCPU is parked in WHP HaltSuspend (spin-guard for repeated HLT exits).
     halt_pending: bool,
+    /// Software-emulated IA32_APIC_BASE. WHvX64RegisterApicBase reads/writes crash
+    /// WinHvPlatform on Windows Server 2025 (measured: read -> 0xC0000005 reading -1; same
+    /// class as Tsc/MtrrDefType), so we keep the value ourselves and answer reads/writes
+    /// without touching WHP. The WHP in-kernel LAPIC is always enabled independent of this
+    /// value (it is configured via LocalApicEmulationMode at partition setup), and the BSP bit
+    /// is fixed per vCPU.
+    apic_base: u64,
 }
 
 unsafe impl Send for WhpxVcpu {}
@@ -1054,6 +1061,7 @@ impl WhpxVcpu {
             last_rflags: 0,
             trace_remaining: if trace_enabled() { 400 } else { 0 },
             halt_pending: false,
+            apic_base: if vp_index == 0 { 0x0000_0900 } else { 0x0000_0800 },
         }
     }
 
@@ -1252,7 +1260,7 @@ impl WhpxVcpu {
                 }
             }
             // CPUID[1].EDX.APIC mirrors whether the LAPIC is enabled (APICBASE.EN, bit 11).
-            let apicbase = get_reg64(self.partition, self.vp_index, WHvX64RegisterApicBase)?;
+            let apicbase = self.apic_base;
             if apicbase & (1 << 11) != 0 {
                 edx |= 1 << 9;
             } else {
@@ -1325,14 +1333,22 @@ impl WhpxVcpu {
             0xC000_0084 => Some(WHvX64RegisterSfmask),
             0xC000_0102 => Some(WHvX64RegisterKernelGsBase),
             0x0000_0010 => Some(WHvX64RegisterTsc),
-            0x0000_001B => Some(WHvX64RegisterApicBase),
+            0x0000_001B => None,
             0x0000_0174 => Some(WHvX64RegisterSysenterCs),
             0x0000_0175 => Some(WHvX64RegisterSysenterEsp),
             0x0000_0176 => Some(WHvX64RegisterSysenterEip),
             0x0000_0277 => Some(WHvX64RegisterPat),
             _ => None,
         };
-        if let Some(name) = reg {
+        if index == 0x0000_001B {
+            // IA32_APIC_BASE: emulate in software (WHvX64RegisterApicBase crashes WinHvPlatform;
+            // see the apic_base field comment). Keep the BSP bit fixed and update the rest.
+            if is_write {
+                self.apic_base = (val & !(1 << 8)) | (self.apic_base & (1 << 8));
+            } else {
+                out_val = self.apic_base;
+            }
+        } else if let Some(name) = reg {
             if index == 0x10 && is_write {
                 // IA32_TSC: writing WHvX64RegisterTsc crashes WinHvPlatform on Windows Server 2025
                 // unless the partition clock is suspended (qemu calls WHvSuspendPartitionTime first
@@ -1677,7 +1693,6 @@ impl VcpuState for WhpxVcpu {
             WHvX64RegisterGs, WHvX64RegisterSs, WHvX64RegisterTr, WHvX64RegisterLdtr,
             WHvX64RegisterGdtr, WHvX64RegisterIdtr, WHvX64RegisterCr0, WHvX64RegisterCr2,
             WHvX64RegisterCr3, WHvX64RegisterCr4, WHvX64RegisterCr8, WHvX64RegisterEfer,
-            WHvX64RegisterApicBase,
         ];
         let vals = get_regs_impl(self.partition, self.vp_index, &names)?;
         let seg = |i: usize| from_whv_seg(unsafe { &vals[i].Segment });
@@ -1704,7 +1719,7 @@ impl VcpuState for WhpxVcpu {
             cr4: r64(13),
             cr8: r64(14),
             efer: r64(15),
-            apic_base: r64(16),
+            apic_base: self.apic_base,
             interrupt_bitmap: [0; 4],
         })
     }
@@ -1745,13 +1760,13 @@ impl VcpuState for WhpxVcpu {
             (WHvX64RegisterCr4, s.cr4),
             (WHvX64RegisterCr8, s.cr8),
             (WHvX64RegisterEfer, s.efer),
-            (WHvX64RegisterApicBase, s.apic_base),
         ] {
             let mut v = WHV_REGISTER_VALUE::default();
             v.Reg64 = x;
             names.push(n);
             vals.push(v);
         }
+        self.apic_base = (s.apic_base & !(1 << 8)) | (self.apic_base & (1 << 8));
         set_regs_impl(self.partition, self.vp_index, &names, &vals)
     }
 
@@ -1856,7 +1871,7 @@ impl VcpuState for WhpxVcpu {
         // x2APIC mode stores the flat 32-bit APIC id in register 0x2 (initial APIC id) / 0x20
         // (id); the machine's LapicState uses xAPIC convention (id << 24), so move it into the
         // high byte it expects.
-        let apicbase = get_reg64(self.partition, self.vp_index, WHvX64RegisterApicBase).unwrap_or(0);
+        let apicbase = self.apic_base;
         if apicbase & (1 << 10) != 0 {
             let id = u32::from_le_bytes([full[0x20], full[0x21], full[0x22], full[0x23]]);
             full[0x20..0x24].copy_from_slice(&(id << 24).to_le_bytes());
@@ -1871,7 +1886,7 @@ impl VcpuState for WhpxVcpu {
         full[..1024].copy_from_slice(&lapic.regs);
         // Inverse of get_lapic: x2APIC's 0x2/0x20 hold the flat APIC id (vp index) and 0x80 holds
         // the x2APIC id; translate the xAPIC-shifted id the machine wrote into the flat form.
-        let apicbase = get_reg64(self.partition, self.vp_index, WHvX64RegisterApicBase).unwrap_or(0);
+        let apicbase = self.apic_base;
         if apicbase & (1 << 10) != 0 {
             let shifted = u32::from_le_bytes([full[0x20], full[0x21], full[0x22], full[0x23]]);
             let flat = (shifted >> 24) as u32;
@@ -1904,6 +1919,11 @@ impl VcpuState for WhpxVcpu {
                 n += 1;
                 continue;
             }
+            if e.index == 0x001B {
+                e.data = self.apic_base;
+                n += 1;
+                continue;
+            }
             if e.index == 0x02FF {
                 e.data = (1 << 11) | 0x6;
                 n += 1;
@@ -1929,6 +1949,10 @@ impl VcpuState for WhpxVcpu {
     fn set_msrs(&mut self, msrs: &Msrs) -> Result<(), HvError> {
         // Apply known MSRs individually so one unsupported index does not abort the rest.
         for e in msrs.as_slice() {
+            if e.index == 0x001B {
+                self.apic_base = (e.data & !(1 << 8)) | (self.apic_base & (1 << 8));
+                continue;
+            }
             if matches!(e.index, 0x02FF | 0x00FE | 0x0010 | 0x06E0) {
                 // MTRRdefType/MTRRcap/TSC/TSC_DEADLINE: see handle_msr (WHP register writes crash
                 // WinHvPlatform on this Windows build during early setup).
@@ -2070,7 +2094,6 @@ fn msr_name(index: u32) -> Option<WHV_REGISTER_NAME> {
         0xC000_0084 => WHvX64RegisterSfmask,
         0xC000_0102 => WHvX64RegisterKernelGsBase,
         0x0000_0010 => WHvX64RegisterTsc,
-        0x0000_001B => WHvX64RegisterApicBase,
         0x0000_0174 => WHvX64RegisterSysenterCs,
         0x0000_0175 => WHvX64RegisterSysenterEsp,
         0x0000_0176 => WHvX64RegisterSysenterEip,
