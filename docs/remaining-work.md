@@ -89,6 +89,11 @@
 >   `VFS-E2E mounted` → `READ_OK: hello-from-host` → `WRITE_OK`，宿主 `/tmp/vfs-share/from-guest.txt`
 >   内容 `written-by-guest`；`cargo test --workspace` vmm 404 + config 15 + cli 13 + fuzz 11 全过。
 >   真实 e2e 操作方法见 `docs/vhost-user-design.md` 第 9.3 节。
+> - **os-compat `android/blissos` 复测 PASS**（91s，1920x1088，`pixels_nonblack=322519`）：用 ehyp
+>   `bf5123b`（含 raw-deflate）从干净镜像启动到 Android 桌面。复测中还确认两个 os-compat runner 侧问题
+>   （非 ehyp）：pod 的 python 缺 `PIL/numpy` 导致 `mode="screen"` 永远 decode error；缓存镜像被
+>   `overlay = false` 的 guest 写入就地改写而第二次启动失败。已回复 os-compat issue #1。
+>   `ci` 51240050684 / `kvm-boot` 51240050699 在 `bf5123b` 上 success。
 
 > **最新基线（2026-12-21）**：全量 smoke `50843992221` **23/23 成功**（artifact `17453858226` 来自 `8e479a3`；
 > 含删除 e1000/e1000e、设备缺陷修复与 balloon daemon API；Bliss/Hurd/ReactOS 均 PASS）；`ci`/`kvm-boot`
