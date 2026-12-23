@@ -1172,9 +1172,19 @@ impl WhpxVcpu {
                 )
             }
         };
-        // Dynamic bits the WHP LAPIC manages (qemu whpx does the same):
+        // Dynamic bits the WHP LAPIC/cpu manages (qemu whpx does the same):
+        let mut ebx = ebx;
         let mut ecx = ecx;
         let mut edx = edx;
+        if leaf == 0xD && (sub == 0 || sub == 1) {
+            // CPUID[0xD,{0,1}].EBX is the XSAVE area size for the guest's CURRENT XCR0 (and
+            // XCR0|IA32_XSS). WHP computes it from the live XCR0 in the exit context's default
+            // result; the static host table was captured at reset (XCR0=1) and would report
+            // 0x240 while the subleaf offsets describe AVX at 0x240 + 0x100 = 0x340, which made
+            // Linux warn "XSAVE consistency problem: size 832 != kernel_size 576" and disable
+            // XSAVE. qemu takes DefaultResultRbx here for the same reason.
+            ebx = ctx.DefaultResultRbx as u32;
+        }
         if leaf == 1 {
             // CPUID[1].ECX.OSXSAVE mirrors CR4.OSXSAVE when the model offers XSAVE.
             if ecx & (1 << 26) != 0 {
