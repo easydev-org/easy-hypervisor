@@ -1961,9 +1961,11 @@ impl VcpuState for WhpxVcpu {
         vals[37] = g(0x370);
         vals[38] = g(0x2f0);
         vals[40] = g(0x380);
-        vals[41] = g(0x390);
         vals[42] = g(0x3e0);
-        vals[43] = g(0x2c0);
+        // Leave read-only / runtime fields zero like qemu's whpx_put_apic_state:
+        //   ErrorStatus (39), CounterValue (41), RemoteRead (43).
+        // Passing a live snapshot's values for these faults WinHvPlatform inside
+        // WHvSetVirtualProcessorState (0xC0000005) on restore.
         let mut buf = AlignedBuf::new(4096, 4096);
         let out: &mut [u8] = buf.as_mut_slice();
         for (i, v) in vals.iter().enumerate() {
