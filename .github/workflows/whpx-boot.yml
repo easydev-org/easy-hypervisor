@@ -4,7 +4,7 @@ name: whpx-boot
 #
 # Builds `ehyp.exe` for Windows (MSVC, via the runner's default toolchain), enables the Windows
 # Hypervisor Platform feature if needed, then boots the same microvm guest as kvm-boot.yml (the
-# project's microvm bzImage + the Alpine minimal initramfs from GHCR) with
+# project's microvm bzImage + a tiny busybox initramfs built in the step) with
 # `hypervisor = "whpx"` and asserts the guest reaches userspace and prints a marker on the serial
 # console.
 #
@@ -74,14 +74,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item target\release\ehyp.exe | Format-List Name,Length
 
-      - name: fetch microvm guest (bzImage + Alpine initramfs from GHCR)
+      - name: fetch microvm guest (bzImage from GHCR) + build tiny busybox initramfs
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path C:\ehyp-guest | Out-Null
           $bash = "C:\Program Files\Git\bin\bash.exe"
           & $bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm microvm-bzImage /c/ehyp-guest/microvm-bzImage
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal-initramfs /c/ehyp-guest/alpine-initrd
+          # Static busybox (musl) + a tiny init that prints a marker on ttyS0 and powers off,
+          # the same shape as scripts/ci-boot-smoke.sh on the KVM workflow. The Alpine initramfs
+          # is a disk-boot initramfs (nlplug-findfs waits for boot media), not suitable for a
+          # diskless microvm smoke.
+          Invoke-WebRequest -Uri "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox" -OutFile "C:\ehyp-guest\busybox" -UseBasicParsing
+          python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd.cpio.gz
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem C:\ehyp-guest | Format-List Name,Length
 
@@ -101,8 +106,8 @@ jobs:
           work_dir = "$($wd.Replace('\','/'))/work"
           serial_log = "$($wd.Replace('\','/'))/serial.log"
           kernel = "C:/ehyp-guest/microvm-bzImage"
-          initrd = "C:/ehyp-guest/alpine-initrd"
-          cmdline = "console=ttyS0"
+          initrd = "C:/ehyp-guest/initrd.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
           "@
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
 
@@ -118,7 +123,7 @@ jobs:
           while ((Get-Date) -lt $deadline) {
             if (Test-Path $serial) {
               $txt = Get-Content -Raw -ErrorAction SilentlyContinue $serial
-              if ($txt -and ($txt -match "Linux version .*microvm" -or $txt -match "login:" -or $txt -match "Booting Linux")) {
+              if ($txt -and ($txt -match "EHYP_SMOKE_OK")) {
                 $found = $true
                 break
               }
