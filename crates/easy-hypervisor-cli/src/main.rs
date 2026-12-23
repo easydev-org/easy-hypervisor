@@ -19,63 +19,35 @@ mod seccomp;
 mod supervisor;
 
 /// Windows: if the process dies with an access violation, print the faulting address and the
-/// module-relative code address to stderr (and to `<work_dir>/crash.txt` if the env names one), so
-/// a hosted-runner smoke log shows where the crash happened without a debugger.
+/// module-relative code address to stderr (and to `EHYP_CRASH_LOG` if set), so a hosted-runner smoke
+/// log shows where the crash happened without a debugger.
 #[cfg(windows)]
 fn install_crash_diagnostics() {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_POINTERS,
     };
-    #[repr(C)]
-    struct ExceptionRecord {
-        exception_code: u32,
-        exception_flags: u32,
-        exception_record: *mut ExceptionRecord,
-        exception_address: *mut core::ffi::c_void,
-        number_parameters: u32,
-        exception_information: [usize; 15],
-    }
-    #[repr(C)]
-    struct Ctx64 {
-        // Only the fields we read are named; offsets follow the Windows x64 CONTEXT layout.
-        poke_flags: [u64; 6], // 0..48
-        context_flags: u32,   // 48
-        _pad_mxcsr: u32,      // 52
-        _mxcsr: u32,          // 56
-        _pad_seg: u32,        // 60
-        _seg: [u64; 6],       // 64..112
-        _eflags: u32,         // 112
-        _pad2: u32,           // 116
-        _dr: [u64; 6],        // 120..168
-        _rax_rcx_rdx_rbx_rsp_rbp_rsi_rdi: [u64; 8], // 168..232: rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi
-        r8_r15: [u64; 8],     // 232..296
-        rip: u64,             // 296
-    }
     unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         let ep = unsafe { &*info };
-        let er = ep.ExceptionRecord as *const ExceptionRecord;
-        let ctx = ep.ContextRecord as *const u8;
         let mut msg = String::new();
-        if !er.is_null() {
-            let er = unsafe { &*er };
-            let code = er.exception_code;
-            let addr = er.exception_address as usize;
-            let rw = er.exception_information[0];
-            let target = er.exception_information[1];
+        if !ep.ExceptionRecord.is_null() {
+            let er = unsafe { &*ep.ExceptionRecord };
+            let code = er.ExceptionCode;
+            let addr = er.ExceptionAddress as usize;
+            let mut target = 0usize;
+            let mut rw: u32 = 255;
+            if er.NumberParameters >= 2 {
+                rw = er.ExceptionInformation[0] as u32;
+                target = er.ExceptionInformation[1];
+            }
             msg.push_str(&format!(
                 "WHPX-CRASH code=0x{code:08x} access={} target=0x{target:x} at=0x{addr:x}",
                 match rw { 0 => "read", 1 => "write", 8 => "execute", _ => "?" }
             ));
-            if !ctx.is_null() {
-                let cx = unsafe { &*(ctx as *const Ctx64) };
+            if !ep.ContextRecord.is_null() {
+                let cx = unsafe { &*ep.ContextRecord };
                 msg.push_str(&format!(
-                    " rip=0x{:x} rsp=0x{:x} rax=0x{:x} rcx=0x{:x} rdx=0x{:x} rbx=0x{:x}",
-                    cx.rip,
-                    cx._rax_rcx_rdx_rbx_rsp_rbp_rsi_rdi[4],
-                    cx._rax_rcx_rdx_rbx_rsp_rbp_rsi_rdi[0],
-                    cx._rax_rcx_rdx_rbx_rsp_rbp_rsi_rdi[1],
-                    cx._rax_rcx_rdx_rbx_rsp_rbp_rsi_rdi[2],
-                    cx._rax_rcx_rdx_rbx_rsp_rbp_rsi_rdi[3],
+                    " rip=0x{:x} rsp=0x{:x} rax=0x{:x} rcx=0x{:x} rdx=0x{:x} rbx=0x{:x} rsi=0x{:x} rdi=0x{:x}",
+                    cx.Rip, cx.Rsp, cx.Rax, cx.Rcx, cx.Rdx, cx.Rbx, cx.Rsi, cx.Rdi,
                 ));
             }
         }

@@ -64,12 +64,58 @@ fn hr_err(what: &str, hr: HRESULT) -> HvError {
     HvError::Backend(format!("{what}: hr=0x{:08x}", hr as u32))
 }
 
+fn trace_enabled() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("EHYP_WHPX_TRACE").is_some())
+}
+
 fn ok(what: &str, hr: HRESULT) -> Result<(), HvError> {
     if hr >= 0 {
+        if trace_enabled() {
+            tracing::info!(what, "WHPX ok");
+        }
         Ok(())
     } else {
         tracing::warn!(what, hr = format!("{:#x}", hr as u32), "WHPX call failed");
         Err(hr_err(what, hr))
+    }
+}
+
+/// A heap buffer aligned to `align` bytes (for WHP state APIs that require page alignment).
+struct AlignedBuf {
+    ptr: *mut u8,
+    len: usize,
+    layout: std::alloc::Layout,
+}
+
+impl AlignedBuf {
+    fn new(len: usize, align: usize) -> Self {
+        let align = align.max(1);
+        let len = len.max(1);
+        let layout = std::alloc::Layout::from_size_align(len, align)
+            .unwrap_or_else(|_| std::alloc::Layout::from_size_align(1, 1).unwrap());
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        AlignedBuf { ptr, len: layout.size(), layout }
+    }
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        unsafe {
+            std::alloc::dealloc(self.ptr, self.layout);
+        }
     }
 }
 
@@ -1515,8 +1561,15 @@ impl VcpuState for WhpxVcpu {
     }
 
     fn get_xsave(&mut self) -> Result<Vec<u8>, HvError> {
+        // qemu only touches the XSAVE state once the guest has enabled XSAVE (CR4.OSXSAVE):
+        // WHP rejects (and on some builds crashes on) XsaveState before that. The buffer must be
+        // page-aligned (qemu uses qemu_memalign(page_size, xsave_len)).
+        let cr4 = get_reg64(self.partition, self.vp_index, WHvX64RegisterCr4)?;
+        if cr4 & (1 << 18) == 0 {
+            return Err(HvError::Unavailable("xsave state: CR4.OSXSAVE not set".into()));
+        }
         let len = self.xsave_len();
-        let mut buf = vec![0u8; len];
+        let mut buf = AlignedBuf::new(len, 4096);
         let mut written = 0u32;
         let hr = unsafe {
             WHvGetVirtualProcessorState(
@@ -1529,21 +1582,26 @@ impl VcpuState for WhpxVcpu {
             )
         };
         ok("WHvGetVirtualProcessorState(Xsave)", hr)?;
-        buf.truncate(written as usize);
-        Ok(buf)
+        Ok(buf.as_slice()[..(written as usize).min(buf.len())].to_vec())
     }
 
     fn set_xsave(&mut self, xsave: &[u8]) -> Result<(), HvError> {
         if xsave.is_empty() {
             return Ok(());
         }
+        let cr4 = get_reg64(self.partition, self.vp_index, WHvX64RegisterCr4)?;
+        if cr4 & (1 << 18) == 0 {
+            return Err(HvError::Unavailable("xsave state: CR4.OSXSAVE not set".into()));
+        }
+        let mut buf = AlignedBuf::new(xsave.len(), 4096);
+        buf.as_mut_slice().copy_from_slice(xsave);
         let hr = unsafe {
             WHvSetVirtualProcessorState(
                 self.partition,
                 self.vp_index,
                 WHvVirtualProcessorStateTypeXsaveState,
-                xsave.as_ptr() as *const core::ffi::c_void,
-                xsave.len() as u32,
+                buf.as_mut_ptr() as *const core::ffi::c_void,
+                buf.len() as u32,
             )
         };
         ok("WHvSetVirtualProcessorState(Xsave)", hr)
