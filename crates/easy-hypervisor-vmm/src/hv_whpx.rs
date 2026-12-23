@@ -1065,16 +1065,6 @@ impl WhpxVcpu {
         }
     }
 
-    /// Publish the software IA32_APIC_BASE to WHP's LAPIC (writes work; only reads of
-    /// WHvX64RegisterApicBase crash WinHvPlatform). The guest uses this to switch the LAPIC
-    /// between xAPIC (bit 10 clear) and x2APIC (bit 10 set); the saved LAPIC state is only
-    /// valid in the mode it was captured in, so snapshot restore must switch the mode first.
-    fn publish_apic_base(&mut self) {
-        if let Err(e) = set_reg64(self.partition, self.vp_index, WHvX64RegisterApicBase, self.apic_base) {
-            tracing::debug!(err = %e, "whpx: APICBASE write failed");
-        }
-    }
-
     /// Suspend the vCPU in HLT (WHP `HaltSuspend`): WHvRunVirtualProcessor then blocks until a
     /// WHvRequestInterrupt (LAPIC interrupt from a device/timer) wakes it or a cancellation
     /// (`kick_cb`, returning WHvRunVpExitReasonCanceled) interrupts it. Returns true when the
@@ -1355,7 +1345,6 @@ impl WhpxVcpu {
             // see the apic_base field comment). Keep the BSP bit fixed and update the rest.
             if is_write {
                 self.apic_base = (val & !(1 << 8)) | (self.apic_base & (1 << 8));
-                self.publish_apic_base();
             } else {
                 out_val = self.apic_base;
             }
@@ -1643,7 +1632,6 @@ impl WhpxVcpu {
         s.gdt.limit = 0;
         s.idt.base = 0;
         s.idt.limit = 0xFFFF;
-        s.apic_base = 0x0000_0900 | (self.apic_base & (1 << 8));
         self.set_sregs(&s)?;
         let mut r = self.get_regs().unwrap_or_default();
         r.rip = 0xFFF0;
@@ -1779,7 +1767,6 @@ impl VcpuState for WhpxVcpu {
             vals.push(v);
         }
         self.apic_base = (s.apic_base & !(1 << 8)) | (self.apic_base & (1 << 8));
-        self.publish_apic_base();
         set_regs_impl(self.partition, self.vp_index, &names, &vals)
     }
 
@@ -1897,10 +1884,10 @@ impl VcpuState for WhpxVcpu {
     }
 
     fn set_lapic(&mut self, lapic: &LapicState) -> Result<(), HvError> {
-        // The LAPIC state layout depends on the emulation mode: make sure WHP's LAPIC is in the
-        // same xAPIC/x2APIC mode the state was captured in before restoring (writing a state
-        // captured in x2APIC mode into an xAPIC LAPIC crashes WinHvPlatform, and vice versa).
-        self.publish_apic_base();
+        // WHP's LAPIC is configured in x2APIC emulation mode at partition setup (and the
+        // software IA32_APIC_BASE never touches WHP: both reads and writes of
+        // WHvX64RegisterApicBase crash WinHvPlatform on Windows Server 2025), so the saved
+        // state is always in WHP's 16-byte-stride x2APIC layout.
         // Repack the 4-byte-stride neutral register file into WHP's 16-byte-stride form.
         let mut buf = AlignedBuf::new(4096, 4096);
         let full: &mut [u8] = buf.as_mut_slice();
@@ -1975,7 +1962,6 @@ impl VcpuState for WhpxVcpu {
         for e in msrs.as_slice() {
             if e.index == 0x001B {
                 self.apic_base = (e.data & !(1 << 8)) | (self.apic_base & (1 << 8));
-                self.publish_apic_base();
                 continue;
             }
             if matches!(e.index, 0x02FF | 0x00FE | 0x0010 | 0x06E0) {
