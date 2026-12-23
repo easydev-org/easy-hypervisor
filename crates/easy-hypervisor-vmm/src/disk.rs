@@ -486,10 +486,52 @@ impl Qcow2Disk {
                     ));
                 }
             } else {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "qcow2 deflate-compressed clusters not supported (only zstd)",
-                ));
+                // compression_type 0 = legacy deflate stream. qemu's qcow2 v3 deflate clusters are
+                // RAW deflate (no zlib header, e.g. android-blissos-install starts with 0xed 0xd2);
+                // older writers may emit zlib-wrapped streams. Try raw deflate first, then zlib.
+                #[cfg(feature = "disk-qcow2-zstd")]
+                {
+                    fn read_all<R: std::io::Read>(mut r: R, cap: usize) -> std::io::Result<Vec<u8>> {
+                        let mut v = vec![0u8; cap];
+                        let mut filled = 0usize;
+                        while filled < v.len() {
+                            match r.read(&mut v[filled..]) {
+                                Ok(0) => break,
+                                Ok(n) => filled += n,
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        v.truncate(filled);
+                        Ok(v)
+                    }
+                    let raw = flate2::read::DeflateDecoder::new(comp.as_slice());
+                    match read_all(raw, self.cluster_size as usize) {
+                        Ok(v) if !v.is_empty() => {
+                            let mut out_v = vec![0u8; self.cluster_size as usize];
+                            out_v[..v.len()].copy_from_slice(&v);
+                            out_v
+                        }
+                        _ => {
+                            let z = flate2::read::ZlibDecoder::new(comp.as_slice());
+                            let v = read_all(z, self.cluster_size as usize).map_err(|err| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!("qcow2 deflate decode: {err}"),
+                                )
+                            })?;
+                            let mut out_v = vec![0u8; self.cluster_size as usize];
+                            out_v[..v.len()].copy_from_slice(&v);
+                            out_v
+                        }
+                    }
+                }
+                #[cfg(not(feature = "disk-qcow2-zstd"))]
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "qcow2 deflate-compressed clusters need the `disk-qcow2-zstd` feature in this build",
+                    ));
+                }
             };
             let n = (self.cluster_size - off_in_cluster) as usize;
             out[..n].copy_from_slice(&decompressed[off_in_cluster as usize..off_in_cluster as usize + n]);
@@ -701,6 +743,56 @@ mod tests {
         // Original cluster 0 untouched.
         disk.read_at(&mut b, 0).unwrap();
         assert_eq!(&b, b"HELLOQCO");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// qemu qcow2 v3 compression_type=0 clusters are RAW deflate (no zlib header); read one back.
+    #[test]
+    fn qcow2_reads_raw_deflate_cluster() {
+        use std::io::Write;
+        let cluster_bits = 16u32;
+        let cluster = 1u64 << cluster_bits; // 64 KiB
+        let vsize = cluster * 4;
+        // Compress one cluster worth of repeating pattern as raw deflate.
+        let payload = vec![0x5au8; cluster as usize];
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&payload).unwrap();
+        let comp = enc.finish().unwrap();
+        let comp_sectors = ((comp.len() + 511) / 512) as u64; // in 512-byte sectors
+        let data_cluster = 4u64; // compressed stream starts at cluster 4
+        let total_clusters = data_cluster + comp_sectors.div_ceil(cluster / 512) + 1;
+        let mut img = vec![0u8; (cluster * total_clusters) as usize];
+        // (file must cover comp_len bytes from coffset)
+        let be =
+            |v: u64, n: usize| -> Vec<u8> { (0..n).rev().map(|i| (v >> (i * 8)) as u8).collect() };
+        img[0..4].copy_from_slice(&QCOW2_MAGIC.to_be_bytes());
+        img[4..8].copy_from_slice(&3u32.to_be_bytes()); // version 3
+        let feat = 1u64 << 3; // COMPRESSION incompat bit
+        img[72..80].copy_from_slice(&be(feat, 8));
+        img[8..16].copy_from_slice(&be(0, 8)); // backing offset
+        img[20..24].copy_from_slice(&cluster_bits.to_be_bytes());
+        img[24..32].copy_from_slice(&be(vsize, 8));
+        img[36..40].copy_from_slice(&1u32.to_be_bytes()); // l1_size
+        img[40..48].copy_from_slice(&be(cluster, 8)); // l1_table_offset
+        img[100..104].copy_from_slice(&0u32.to_be_bytes()); // compression_type = deflate
+        let l1_off = cluster as usize;
+        img[l1_off..l1_off + 8].copy_from_slice(&be((cluster * 2) | L2_E_OFLAG, 8));
+        let l2_off = (cluster * 2) as usize;
+        // Compressed L2 entry: bit 62 set, x = 62 - cluster_bits; coffset in bits 0..x-1,
+        // csize (additional 512-byte sectors) in bits x..61.
+        let x = 62 - cluster_bits;
+        let entry = (1u64 << 62) | ((data_cluster * cluster) & ((1u64 << x) - 1)) | ((comp_sectors - 1) << x);
+        img[l2_off..l2_off + 8].copy_from_slice(&be(entry, 8));
+        let comp_off = (data_cluster * cluster) as usize;
+        img[comp_off..comp_off + comp.len()].copy_from_slice(&comp);
+        let d = tmp("deflate");
+        let p = d.join("d.qcow2");
+        std::fs::write(&p, &img).unwrap();
+        let file = File::open(&p).unwrap();
+        let mut disk = Qcow2Disk::open(file).unwrap();
+        let mut b = vec![0u8; cluster as usize];
+        disk.read_at(&mut b, 0).unwrap();
+        assert_eq!(b, payload, "raw deflate cluster decoded");
         let _ = std::fs::remove_dir_all(&d);
     }
 
