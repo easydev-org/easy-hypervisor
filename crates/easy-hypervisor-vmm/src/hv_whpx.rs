@@ -1916,7 +1916,7 @@ impl VcpuState for WhpxVcpu {
                     d.push_str(&format!("{:02x}:{:08x} ", o, v));
                 }
             }
-            tracing::info!(written, "WHPX get_lapic {}", d);
+            eprintln!("WHPX get_lapic written={} {}", written, d);
         }
         Ok(LapicState { regs })
     }
@@ -1941,49 +1941,39 @@ impl VcpuState for WhpxVcpu {
         } else {
             vals[0] = id;
         }
-        vals[1] = g(0x30);
-        vals[2] = g(0xd0);
-        vals[3] = g(0xe0);
-        vals[4] = g(0xf0);
-        for i in 0..8 {
-            vals[5 + i] = g(0x100 + i * 0x10);
-            vals[13 + i] = g(0x180 + i * 0x10);
-            vals[21 + i] = g(0x200 + i * 0x10);
-        }
-        vals[29] = g(0x280);
-        vals[30] = g(0x310);
-        vals[31] = g(0x300);
-        vals[32] = g(0x320);
-        vals[33] = g(0x330);
-        vals[34] = g(0x340);
-        vals[35] = g(0x350);
-        vals[36] = g(0x360);
-        vals[37] = g(0x370);
-        vals[38] = g(0x2f0);
-        vals[40] = g(0x380);
-        vals[42] = g(0x3e0);
-        // Leave read-only / runtime fields zero like qemu's whpx_put_apic_state:
-        //   ErrorStatus (39), CounterValue (41), RemoteRead (43).
-        // Passing a live snapshot's values for these faults WinHvPlatform inside
-        // WHvSetVirtualProcessorState (0xC0000005) on restore.
+        vals[1] = g(0x30); // ApicVersion
+        vals[2] = g(0xd0); // ApicLdr
+        vals[3] = g(0xe0); // ApicDfr
+        vals[4] = g(0xf0); // ApicSpurious
+        // Pending-interrupt state (ISR/TMR/IRR) and in-flight registers (ESR/ICR) are left zero:
+        // restoring live bits faults WinHvPlatform inside WHvSetVirtualProcessorState.
+        vals[32] = g(0x320); // ApicLvtTimer
+        vals[33] = g(0x330); // ApicLvtThermal
+        vals[34] = g(0x340); // ApicLvtPerfmon
+        vals[35] = g(0x350); // ApicLvtLint0
+        vals[36] = g(0x360); // ApicLvtLint1
+        vals[37] = g(0x370); // ApicLvtError
+        vals[38] = g(0x2f0); // ApicLvtCmci
+        vals[40] = g(0x380); // ApicInitialCount
+        vals[42] = g(0x3e0); // ApicDivideConfiguration
+        // Read-only / runtime fields stay zero: ErrorStatus (39), CounterValue (41),
+        // RemoteRead (43).
         let mut buf = AlignedBuf::new(4096, 4096);
         let out: &mut [u8] = buf.as_mut_slice();
         for (i, v) in vals.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
+        let detail: String = vals
+            .iter()
+            .enumerate()
+            .filter(|(i, v)| **v != 0 || *i < 5)
+            .map(|(i, v)| format!("{i}:{v:08x}"))
+            .collect::<Vec<_>>()
+            .join(",");
         if trace_enabled() {
-            let mut d = String::new();
-            for i in 0..44 {
-                if vals[i] != 0 || i < 4 {
-                    d.push_str(&format!("{}:{:08x} ", i, vals[i]));
-                }
-            }
-            tracing::info!(apic_base = format!("{:#x}", self.apic_base), "WHPX set_lapic {}", d);
+            eprintln!("WHPX set_lapic apic_base={:#x} {}", self.apic_base, detail);
         }
-        // Pass the exact HV_X64_INTERRUPT_CONTROLLER_STATE size (44 x u32 = 176 bytes), like
-        // qemu's new whpx set_lapic does. Handing the API the full 4 KiB page faults inside
-        // WinHvPlatform on this Windows build.
-        note_call("WHvSetVirtualProcessorState(Lapic)", || format!("vp={}", self.vp_index));
+        note_call("WHvSetVirtualProcessorState(Lapic)", || format!("vp={} {}", self.vp_index, detail));
         let hr = unsafe {
             WHvSetVirtualProcessorState(
                 self.partition,
@@ -2546,6 +2536,9 @@ impl Vcpu for WhpxVcpu {
         );
         h.cpuid = self.cpuid.clone();
         h.is_bsp = self.is_bsp;
+        // Carry the software IA32_APIC_BASE across: the snapshot/gdb handle must read and restore
+        // the same xAPIC/x2APIC mode as the running vCPU.
+        h.apic_base = self.apic_base;
         Some(Box::new(h))
     }
 
