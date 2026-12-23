@@ -3,6 +3,7 @@
 
 Usage: mk-esp.py <out.img> [--size-mib N] [--boot <BOOTX64.EFI>] [--startup <startup.nsh>]
        mk-esp.py --read <img> <8.3NAME>
+       mk-esp.py --list <img>
 
 With --read, print the contents of the named file in the root directory of the image
 (used by the q35/OVMF smoke to check the marker file the UEFI Shell wrote via startup.nsh;
@@ -233,6 +234,24 @@ def read_file(path, name):
     raise FileNotFoundError(f"{name} not found in {path}")
 
 
+def list_root(path):
+    img = open(path, "rb").read()
+    bps, spc, root_entries, fat_off, root_start, data_start = _parse_fat16(img)
+    out = []
+    for i in range(root_entries):
+        off = root_start + i * 32
+        if img[off] == 0:
+            break
+        if img[off] == 0xE5 or img[off + 11] == 0x0F:
+            continue
+        name = img[off:off + 11].decode("latin1")
+        hi = struct.unpack_from("<H", img, off + 20)[0]
+        lo = struct.unpack_from("<H", img, off + 26)[0]
+        size = struct.unpack_from("<I", img, off + 28)[0]
+        out.append(f"{name!r} attr={img[off + 11]:#x} cluster={(hi << 16) | lo} size={size}")
+    return "\n".join(out)
+
+
 def build(out_path, size_mib, boot, startup):
     fs = Fat16(size_mib)
     boot_data = open(boot, "rb").read()
@@ -251,6 +270,11 @@ def main():
     args = sys.argv[1:]
     if not args:
         sys.exit(__doc__)
+    if args[0] == "--list":
+        if len(args) != 2:
+            sys.exit("usage: mk-esp.py --list <img>")
+        print(list_root(args[1]))
+        return
     if args[0] == "--read":
         if len(args) != 3:
             sys.exit("usage: mk-esp.py --read <img> <8.3NAME>")

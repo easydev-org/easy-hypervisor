@@ -367,7 +367,8 @@ jobs:
           while ((Get-Date) -lt $deadline) {
             if (Test-Path $ovl) {
               $txt = & python scripts/mk-esp.py --read $ovl EHYP_OK.TXT 2>$null
-              if ($LASTEXITCODE -eq 0 -and (($txt | Out-String) -match "EHYP_UEFI_OK")) { $ok = $true; break }
+              $flat = (($txt | Out-String) -replace "`0", "")
+              if ($LASTEXITCODE -eq 0 -and ($flat -match "EHYP_UEFI_OK")) { $ok = $true; break }
             }
             if ($p.HasExited) { break }
             Start-Sleep -Milliseconds 500
@@ -384,6 +385,8 @@ jobs:
             if (Test-Path $ovl) {
               $raw = & python scripts/mk-esp.py --read $ovl EHYP_OK.TXT 2>&1
               Write-Host "EHYP_OK.TXT: $raw"
+              Write-Host "--- overlay root dir ---"
+              & python scripts/mk-esp.py --list $ovl
             } else {
               Write-Host "overlay $ovl not found"
             }
