@@ -315,14 +315,22 @@ impl VhostUserFront {
     }
 
     /// Notify the back-end of the driver's device status (`DRIVER_OK` etc.). Connects lazily if
-    /// needed; a status of 0 resets the back-end (RESET_OWNER + SET_STATUS(0)) and drops the
-    /// connection so the next driver bind starts a fresh session.
+    /// needed; a status of 0 resets the back-end and drops the connection so the next driver bind
+    /// starts a fresh session. The reset sequence follows the negotiated protocol features (like
+    /// QEMU): `SET_STATUS` only when `PROTOCOL_F_STATUS` is supported, `RESET_DEVICE` only when
+    /// `PROTOCOL_F_RESET_DEVICE` is supported, and never the deprecated `RESET_OWNER` (modern
+    /// back-ends such as virtiofsd reject it as InvalidMessage and drop the connection).
     pub fn on_device_status(&mut self, status: u8) {
         if status == 0 {
             if let Some(c) = self.client.as_ref() {
-                let _ = c.set_vring_enable(0, false);
-                let _ = c.reset_owner();
-                let _ = c.set_status(0);
+                if self.programmed.first().copied().unwrap_or(false) {
+                    let _ = c.set_vring_enable(0, false);
+                }
+                if c.supports_status() {
+                    let _ = c.set_status(0);
+                } else if c.supports_reset_device() {
+                    let _ = c.reset_device();
+                }
             }
             self.client = None;
             self.programmed.iter_mut().for_each(|p| *p = false);
@@ -333,7 +341,9 @@ impl VhostUserFront {
             // DRIVER_OK: make sure the back-end knows the negotiated features/status.
             if self.ensure_backend() {
                 if let Some(c) = self.client.as_ref() {
-                    let _ = c.set_status(status);
+                    if c.supports_status() {
+                        let _ = c.set_status(status);
+                    }
                 }
             }
         }
@@ -443,7 +453,9 @@ impl VhostUserFront {
         }
         // Re-send status if the driver had already reached DRIVER_OK.
         if let Some(c) = self.client.as_ref() {
-            let _ = c.set_status(0x04);
+            if c.supports_status() {
+                let _ = c.set_status(0x04);
+            }
         }
         self.reconnect_delay_ms = 100;
         let pending: Vec<usize> = self
@@ -3083,6 +3095,73 @@ mod tests {
         for req in [vhost_user::GET_FEATURES, vhost_user::SET_MEM_TABLE, vhost_user::SET_VRING_NUM, vhost_user::SET_VRING_ENABLE] {
             assert!(seen.contains(&req), "blk backend saw {req}");
         }
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn reset_only_sends_messages_for_negotiated_features() {
+        ensure_ram();
+        let sock = std::env::temp_dir().join(format!("ehyp-vhu-reset-{}.sock", std::process::id()));
+        let sock_s = sock.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&sock);
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let h = std::thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            let mut seen = Vec::new();
+            loop {
+                let m = match vhost_user::recv_msg(&s) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                };
+                seen.push((m.request, m.flags, m.payload.len()));
+                match m.request {
+                    vhost_user::GET_FEATURES => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_FEATURES, 0x1_0000_0001));
+                    }
+                    vhost_user::GET_PROTOCOL_FEATURES => {
+                        // Like virtiofsd 1.13: RESET_DEVICE yes, STATUS no.
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_PROTOCOL_FEATURES,
+                            vhost_user::PROTOCOL_F_RESET_DEVICE));
+                    }
+                    vhost_user::GET_QUEUE_NUM => {
+                        let _ = vhost_user::send_msg(&s, &vhost_user::VhostUserMsg::u64_value(
+                            vhost_user::GET_QUEUE_NUM, 2));
+                    }
+                    _ => {}
+                }
+            }
+            seen
+        });
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VhostUserFs::new(&sock_s, "hostfs", 1);
+        d.queues[1].set_num(8);
+        d.queues[1].desc = 0x1000;
+        d.queues[1].avail = 0x2000;
+        d.queues[1].used = 0x3000;
+        d.queues[1].set_ready(true);
+        d.queue_ready(1);
+        assert!(d.front.programmed[1]);
+        // DRIVER_OK: must NOT send SET_STATUS (feature not negotiated).
+        d.on_device_status(0x0f);
+        // Reset: must NOT send RESET_OWNER or SET_STATUS; RESET_DEVICE is the negotiated path.
+        d.on_device_status(0);
+        let _ = d.notify(0, &m);
+        drop(d);
+        let seen = h.join().unwrap();
+        assert!(
+            !seen.iter().any(|(r, _, _)| *r == vhost_user::RESET_OWNER),
+            "RESET_OWNER must never be sent to a modern back-end: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|(r, _, _)| *r == vhost_user::SET_STATUS),
+            "SET_STATUS must be gated on PROTOCOL_F_STATUS: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|(r, _, _)| *r == vhost_user::RESET_DEVICE),
+            "RESET_DEVICE sent when PROTOCOL_F_RESET_DEVICE was negotiated: {seen:?}"
+        );
         let _ = std::fs::remove_file(&sock);
     }
 

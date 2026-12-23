@@ -325,6 +325,16 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
     fn kick_fds(&self) -> Vec<(u32, RawFd)> {
         self.inner.kick_fds()
     }
+    fn completion_watch_fds(
+        &self,
+    ) -> Vec<(
+        u32,
+        RawFd,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    )> {
+        self.inner.call_watch_fds()
+    }
     fn request_mem_size(&mut self, size: u64) {
         self.inner.request_mem_size(size);
     }

@@ -603,6 +603,23 @@ impl Devices {
         out
     }
 
+    /// Completion (call) eventfds of every vhost-user device, both PCI transports and virtio-mmio
+    /// (microvm) devices, so a back-end completion wakes a HLT-parked vCPU on either machine type.
+    pub(crate) fn completion_watch_fds(
+        &self,
+    ) -> Vec<(
+        u32,
+        std::os::unix::io::RawFd,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    )> {
+        let mut out = self.pci_completion_watch_fds();
+        for (_, dev) in self.virtio.iter() {
+            out.extend(dev.completion_watch_fds());
+        }
+        out
+    }
+
     /// Build the DMA view for PCI slot index `si` from the slot's IOMMU binding (if any).
     /// The returned view borrows `mem`; callers use it within the same statement.
     pub(crate) fn pci_slot_dma_view<'a>(

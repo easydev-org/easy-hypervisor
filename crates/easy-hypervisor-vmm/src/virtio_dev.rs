@@ -113,6 +113,19 @@ pub trait MmioVirtio: Send {
     fn kick_fds(&self) -> Vec<(u32, RawFd)> {
         Vec::new()
     }
+    /// Completion (call) eventfds for the run-loop reactor to watch: `(queue, fd, pending mask,
+    /// direct-irqfd mask)`. A vhost-user device's back-end writes these on queue completion, so a
+    /// HLT-parked vCPU must be woken when one becomes readable. Default: none.
+    fn completion_watch_fds(
+        &self,
+    ) -> Vec<(
+        u32,
+        RawFd,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    )> {
+        Vec::new()
+    }
     // ---- VM snapshot state ---------------------------------------------------------------------
     /// Serialize device-visible state that lives outside guest RAM (virtio transport registers,
     /// queue cursors, device config state). Guest memory holds the rings/buffers themselves.

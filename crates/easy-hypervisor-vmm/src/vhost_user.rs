@@ -733,8 +733,16 @@ impl VhostUserClient {
         self.send_acked(VhostUserMsg::new(SET_VRING_ENABLE, p))
     }
 
+    /// SET_STATUS: qemu sends the status as a u64 payload (`vhost_user_set_u64`), not a single byte.
+    /// A 1-byte payload makes real back-ends (virtiofsd) reject the message as InvalidMessage and
+    /// drop the connection.
+    /// Callers must check [`Self::supports_status`] first: a back-end that did not negotiate
+    /// `PROTOCOL_F_STATUS` (e.g. virtiofsd) rejects the message as InvalidMessage.
     pub fn set_status(&self, status: u8) -> std::io::Result<()> {
-        send_msg(self.stream.as_ref(), &VhostUserMsg::new(SET_STATUS, vec![status]))
+        send_msg(
+            self.stream.as_ref(),
+            &VhostUserMsg::u64_value(SET_STATUS, status as u64),
+        )
     }
 
     /// True when the back-end negotiated `PROTOCOL_F_GPA_ADDRESSES` (addresses in SET_MEM_TABLE /
@@ -808,9 +816,30 @@ impl VhostUserClient {
         send_msg(self.stream.as_ref(), &VhostUserMsg::new(SET_VRING_ERR, p).with_fd(dup))
     }
 
-    /// Release ownership (back-end resets device state).
+    /// Release ownership (back-end resets device state). Legacy: modern back-ends (virtiofsd)
+    /// reject `VHOST_USER_RESET_OWNER`; prefer [`Self::set_status`]/[`Self::reset_device`] when the
+    /// corresponding protocol feature was negotiated.
     pub fn reset_owner(&self) -> std::io::Result<()> {
         send_msg(self.stream.as_ref(), &VhostUserMsg::new(RESET_OWNER, Vec::new()))
+    }
+
+    /// True when the back-end negotiated `PROTOCOL_F_STATUS` (SET_STATUS/GET_STATUS valid).
+    pub fn supports_status(&self) -> bool {
+        self.protocol_features & PROTOCOL_F_STATUS != 0
+    }
+
+    /// True when the back-end negotiated `PROTOCOL_F_RESET_DEVICE` (RESET_DEVICE valid).
+    pub fn supports_reset_device(&self) -> bool {
+        self.protocol_features & PROTOCOL_F_RESET_DEVICE != 0
+    }
+
+    /// Ask the back-end to reset its device state (`VHOST_USER_RESET_DEVICE`). Only valid when
+    /// `PROTOCOL_F_RESET_DEVICE` was negotiated; otherwise returns `ENOSYS` like QEMU.
+    pub fn reset_device(&self) -> std::io::Result<()> {
+        if !self.supports_reset_device() {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
+        }
+        send_msg(self.stream.as_ref(), &VhostUserMsg::new(RESET_DEVICE, Vec::new()))
     }
 
     /// Drain the shared-memory mappings requested by the back-end since the last call.
@@ -1001,7 +1030,12 @@ impl VhostUserClient {
     /// Query the back-end's current device status (0 on error / unsupported).
     pub fn get_status(&self) -> std::io::Result<u8> {
         let r = self.request(GET_STATUS, Vec::new())?;
-        Ok(r.payload.first().copied().unwrap_or(0))
+        // qemu sends/receives GET_STATUS as u64; accept a short legacy reply too.
+        if r.payload.len() >= 8 {
+            Ok(r.u64_payload() as u8)
+        } else {
+            Ok(r.payload.first().copied().unwrap_or(0))
+        }
     }
 
     /// Fetch device config bytes at `offset` (`PROTOCOL_F_CONFIG`). Request payload is
@@ -1181,7 +1215,7 @@ mod tests {
             // GET_STATUS -> 0x0f
             let m = recv_msg(&server_s).unwrap();
             assert_eq!(m.request, GET_STATUS);
-            send_msg(&server_s, &VhostUserMsg::new(GET_STATUS, vec![0x0f])).unwrap();
+            send_msg(&server_s, &VhostUserMsg::u64_value(GET_STATUS, 0x0f)).unwrap();
             // GET_CONFIG -> VhostUserConfig header + 8 data bytes
             let m = recv_msg(&server_s).unwrap();
             assert_eq!(m.request, GET_CONFIG);
@@ -1209,6 +1243,33 @@ mod tests {
         assert_eq!(c.get_status().unwrap(), 0x0f);
         assert_eq!(c.get_config(0, 8).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
         c.set_config(0, &[0xaa, 0xbb]).unwrap();
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn reset_device_and_status_feature_gating() {
+        let (client_s, server_s) = pair();
+        let h = std::thread::spawn(move || {
+            // SET_STATUS carries an 8-byte u64 payload, not a single byte.
+            let m = recv_msg(&server_s).unwrap();
+            assert_eq!(m.request, SET_STATUS);
+            assert_eq!(m.payload.len(), 8);
+            assert_eq!(m.u64_payload(), 0x0f);
+            // RESET_DEVICE carries no payload.
+            let m = recv_msg(&server_s).unwrap();
+            assert_eq!(m.request, RESET_DEVICE);
+            assert!(m.payload.is_empty());
+        });
+        let c = VhostUserClient::from_stream(client_s);
+        assert!(!c.supports_status());
+        assert!(!c.supports_reset_device());
+        assert_eq!(c.reset_device().unwrap_err().raw_os_error(), Some(libc::ENOSYS));
+        let mut c = c;
+        c.protocol_features = PROTOCOL_F_STATUS | PROTOCOL_F_RESET_DEVICE;
+        assert!(c.supports_status());
+        assert!(c.supports_reset_device());
+        c.set_status(0x0f).unwrap();
+        c.reset_device().unwrap();
         h.join().unwrap();
     }
 

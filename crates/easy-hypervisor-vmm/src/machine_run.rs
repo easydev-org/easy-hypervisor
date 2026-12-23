@@ -1280,7 +1280,7 @@ impl MicroVm {
                 // loop's poll_net raises the queue's MSI-X vector.
                 let call_watches = {
                     let d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
-                    d.pci_completion_watch_fds()
+                    d.completion_watch_fds()
                 };
                 std::thread::Builder::new()
                     .name("easy-hypervisor-reactor".into())

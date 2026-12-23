@@ -46,6 +46,12 @@ pub const QUEUE_DRIVER_LOW: u64 = 0x090;
 pub const QUEUE_DRIVER_HIGH: u64 = 0x094;
 pub const QUEUE_DEVICE_LOW: u64 = 0x0a0;
 pub const QUEUE_DEVICE_HIGH: u64 = 0x0a4;
+/// Shared-memory region selector / geometry (virtio 1.2 §4.2.2, 0x0ac..0x0bc).
+pub const SHM_SEL: u64 = 0x0ac;
+pub const SHM_LEN_LOW: u64 = 0x0b0;
+pub const SHM_LEN_HIGH: u64 = 0x0b4;
+pub const SHM_BASE_LOW: u64 = 0x0b8;
+pub const SHM_BASE_HIGH: u64 = 0x0bc;
 pub const CONFIG_GENERATION: u64 = 0x0fc;
 pub const CONFIG_SPACE: u64 = 0x100;
 
@@ -167,6 +173,10 @@ pub fn read<D: DevInfo>(t: &Transport, dev: &D, rings: &[Ring], offset: u64, dat
         QUEUE_DEVICE_HIGH => q.map(|r| (r.used >> 32) as u32).unwrap_or(0),
         QUEUE_READY => q.map(|r| r.ready as u32).unwrap_or(0),
         QUEUE_NUM => q.map(|r| r.num).unwrap_or(0),
+        // virtio-mmio carries no shared-memory regions (QEMU's virtio-mmio does not implement
+        // SHM_SEL either): report length = ~0 so drivers treat the cache region as absent instead
+        // of accepting a bogus addr=0/len=0 region (which made virtiofs fail probe with -EBUSY).
+        SHM_LEN_LOW | SHM_LEN_HIGH => u32::MAX,
         _ => 0,
     };
     store_le_u32(data, val);
@@ -251,6 +261,7 @@ pub fn write(t: &mut Transport, rings: &mut [Ring], num_queues: usize, offset: u
                 q.used = (q.used & 0xffff_ffff) | ((val as u64) << 32);
             }
         }
+        SHM_SEL | SHM_LEN_LOW | SHM_LEN_HIGH | SHM_BASE_LOW | SHM_BASE_HIGH => {}
         QUEUE_NOTIFY => {
             let n = num_queues.max(1);
             let q = (val as usize).min(n - 1);
@@ -348,6 +359,35 @@ mod tests {
             _ => panic!("expected InterruptAck"),
         }
         assert_eq!(t.interrupt_status, 0);
+    }
+
+    #[test]
+    fn shm_registers_report_no_region() {
+        // QEMU's virtio-mmio has no shared-memory region: SHM_LEN reads ~0 so drivers (virtiofs)
+        // skip DAX instead of accepting a bogus addr=0/len=0 region and failing probe with -EBUSY.
+        let dev = Probe;
+        let t = Transport::new();
+        let rings = [Ring::new()];
+        let mut b = [0u8; 4];
+        read(&t, &dev, &rings, SHM_LEN_LOW, &mut b);
+        assert_eq!(u32::from_le_bytes(b), u32::MAX);
+        read(&t, &dev, &rings, SHM_LEN_HIGH, &mut b);
+        assert_eq!(u32::from_le_bytes(b), u32::MAX);
+        // Writes to SHM_SEL / SHM_BASE must be ignored by the transport (not forwarded as Extra).
+        let mut t = Transport::new();
+        let mut rings = [Ring::new()];
+        assert!(matches!(
+            write(&mut t, &mut rings, 1, SHM_SEL, &0u32.to_le_bytes()),
+            WriteOutcome::None
+        ));
+        assert!(matches!(
+            write(&mut t, &mut rings, 1, SHM_BASE_LOW, &0x1000u32.to_le_bytes()),
+            WriteOutcome::None
+        ));
+        assert!(matches!(
+            write(&mut t, &mut rings, 1, SHM_BASE_HIGH, &0u32.to_le_bytes()),
+            WriteOutcome::None
+        ));
     }
 
     #[test]
