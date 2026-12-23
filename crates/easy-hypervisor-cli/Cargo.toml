@@ -42,5 +42,8 @@ tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util"] }
 [target.'cfg(unix)'.dependencies]
 seccompiler = "0.5"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
 [lints]
 workspace = true

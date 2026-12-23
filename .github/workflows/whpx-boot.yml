@@ -107,6 +107,7 @@ jobs:
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
 
           $env:EHYP_WHPX_TRACE = "1"
+          $env:EHYP_CRASH_LOG = "$wd\crash.txt"
           $env:RUST_BACKTRACE = "1"
           $p = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run","--config","$wd\m.toml") `
                -RedirectStandardOutput "$wd\run.out" -RedirectStandardError "$wd\run.err" -PassThru -NoNewWindow
@@ -133,6 +134,8 @@ jobs:
           if (Test-Path "$wd\run.out") { Get-Content "$wd\run.out" -Tail 40 }
           Write-Host "--- run.err ---"
           if (Test-Path "$wd\run.err") { Get-Content "$wd\run.err" -Tail 80 }
+          Write-Host "--- crash.txt ---"
+          if (Test-Path "$wd\crash.txt") { Get-Content "$wd\crash.txt" }
           Write-Host "--- serial (filtered) ---"
           if (Test-Path $serial) {
             $t = (Get-Content -Raw $serial) -replace "`0",""
@@ -157,4 +160,5 @@ jobs:
             C:\ehyp-run\run.err
             C:\ehyp-run\serial.log
             C:\ehyp-run\m.toml
+            C:\ehyp-run\crash.txt
           if-no-files-found: warn
