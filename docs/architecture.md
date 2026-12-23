@@ -1527,13 +1527,16 @@ MSI-X table（guest 编程 addr/data/vector）+ 完成时用 guest 编程的向�
   `slirp`/`net_forward`/`tap`/`virtio_blk_worker`/`virtio_serial`/`virtio_vsock`/`virtio_snd`/`vnc`/
   `gdbstub` 的唤醒改为每 VM 回调，不再调用进程级 `notify_wake`/`kick_bsp`。
   `hv_kvm::run()` 主路径也处理 MPERF/APERF RDMSR（此前只在 `run_owned` 生效，是死代码）。
-- 快照 `EESNAP05`：vCPU 状态全部经中性 `VcpuState`；irqchip/PIT/clock 以长度前缀字节保存（后端不支持
-  就省略）；RAM 按 `GuestMemoryMmap.iter()` 的每个 region 分别保存/恢复，修复 q35/i440fx >3 GiB 时
+- 快照 `EESNAP06`：vCPU 状态全部经中性 `VcpuState`；irqchip 每个 blob 带 `(kind, len)` 自描述头
+  （不假定后端 `kvm_irqchip` 的 520 字节大小），PIT/clock 以可选长度前缀字节保存（后端不支持就省略）；
+  RAM 按 `GuestMemoryMmap.iter()` 的每个 region 分别保存/恢复，修复 q35/i440fx >3 GiB 时
   `last_addr()+1` 越界与高区 RAM 丢失。`vhost_user::MemRegion` 增加 `fd_offset` 并在 `SET_MEM_TABLE`
   写出（修复多 region/共享 memfd 时固定 0 的 bug）。
+- 显示截图不再用进程级镜像：`vga::RAMFB` 与 `virtio_pci_gpu::VGA_SHARED`/`VGA_W/H/BPP` 已删除，
+  `PciDeviceInfo::refresh_display()` 下放到 `Vga`/`VirtioPciGpu` 自身，`Devices::refresh_display()`
+  遍历本 VM 的 PCI 槽；daemon 的 `/api/screen.png` 只刷新当前 VM。
 - 验证：`cargo test --workspace`（vmm 406 passed，含新增 split-RAM 快照与 fd_offset 单测）；release
   0 warning；pod `kvmdev-async` 实测：microvm 内核+balloon、q35 直接内核 blk、q35 UEFI 启动、SMP 2 CPU
   `Brought up 2 CPUs`、真实 virtiofsd e2e（`READ_OK`/`WRITE_OK`）、4 GiB q35 快照/恢复与跨进程 `--restore`、
   ReactOS q35 桌面截图 474662 非黑像素。
-- 仍未每 VM 化（仅诊断显示镜像）：`vga::RAMFB` 与 `virtio_pci_gpu::VGA_SHARED` 仍是进程级，供 daemon
-  `/api/screen.png` 刷新；多 VM 同进程时截图可能串，后续随设备句柄下放清理。
+

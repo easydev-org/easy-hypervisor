@@ -643,6 +643,16 @@ impl Devices {
         self.display_fb.clone()
     }
 
+    /// Re-blit every RAM-backed display device's guest-written framebuffer into its shared
+    /// screenshot buffer (called before encoding `/api/screen.png`).
+    pub fn refresh_display(&self) {
+        if let Some(br) = self.pci.as_ref() {
+            for slot in br.slots.iter() {
+                slot.dev_obj.refresh_display();
+            }
+        }
+    }
+
     /// True if a virtio-mmio device with this id (blk=2, net=1, gpu=16, input=18, balloon=5) exists.
     pub fn virtio_has(&self, device_id: u32) -> bool {
         self.virtio.iter().any(|(_, d)| d.device_id() == device_id)

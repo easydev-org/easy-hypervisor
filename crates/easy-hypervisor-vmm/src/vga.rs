@@ -19,89 +19,6 @@ use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 pub const VGA_DISPI_INDEX: u16 = 0x1CE;
 pub const VGA_DISPI_DATA: u16 = 0x1CF;
 
-/// Global mirror of the RAM-backed framebuffer, so a screenshot handler can call `refresh()` without
-/// a handle to the `Vga` device (which lives boxed inside the PCI bridge behind a lock).
-static RAMFB: std::sync::Mutex<Option<RamFbMirror>> = std::sync::Mutex::new(None);
-
-struct RamFbMirror {
-    fb: crate::framebuffer::SharedFb,
-    mem: std::sync::Arc<vm_memory::GuestMemoryMmap>,
-    base: u64,
-    alt_mem: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>>,
-    alt_base: u64,
-    width: u32,
-    height: u32,
-    bpp: u32,
-}
-
-/// Re-blit the live guest framebuffer into the shared screenshot framebuffer. No-op unless a
-/// RAM-backed VGA is registered. Called by the daemon before encoding screen.png (the guest writes
-/// RAM-backed pixels with no device callback, so nothing else triggers a sync).
-pub fn refresh() {
-    let guard = match RAMFB.lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
-    let m = match guard.as_ref() {
-        Some(m) => m,
-        None => return,
-    };
-    if m.width == 0 || m.height == 0 || m.bpp == 0 {
-        return;
-    }
-    let (w, h, bpp) = (m.width, m.height, m.bpp);
-    let row = w as usize * (bpp / 8).max(1) as usize;
-    let need = row * h as usize;
-    use vm_memory::{Bytes, GuestAddress};
-    let mut src = vec![0u8; need];
-    if m.mem.read_slice(&mut src, GuestAddress(m.base)).is_err() {
-        return;
-    }
-    // OpenCore programs BAR0 first to 0x80000000 (XNU console), then 0xC0000000 (WindowServer).
-    // Read both windows and use whichever holds a real frame.
-    if let Some(alt) = &m.alt_mem {
-        let nz_primary = src.iter().filter(|&&b| b != 0).count();
-        let mut alt_src = vec![0u8; need];
-        if alt.read_slice(&mut alt_src, GuestAddress(m.alt_base)).is_ok() {
-            let nz_alt = alt_src.iter().filter(|&&b| b != 0).count();
-            if nz_alt > nz_primary {
-                src = alt_src;
-            }
-        }
-    }
-    let mut fb = match m.fb.lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
-    let need32 = (w * h * 4) as usize;
-    if fb.pixels.len() != need32 {
-        fb.pixels.resize(need32, 0);
-    }
-    fb.width = w;
-    fb.height = h;
-    for i in 0..(w * h) as usize {
-        let d = i * 4;
-        if bpp == 32 {
-            if d + 4 <= src.len() && d + 4 <= need32 {
-                fb.pixels[d..d + 4].copy_from_slice(&src[d..d + 4]);
-            }
-        } else if bpp == 16 {
-            let so = i * 2;
-            if so + 2 <= src.len() && d + 4 <= need32 {
-                let v = u16::from_le_bytes([src[so], src[so + 1]]);
-                let r = ((v >> 11) & 0x1f) as u8;
-                let g = ((v >> 5) & 0x3f) as u8;
-                let b = (v & 0x1f) as u8;
-                fb.pixels[d] = (b << 3) | (b >> 2);
-                fb.pixels[d + 1] = (g << 2) | (g >> 4);
-                fb.pixels[d + 2] = (r << 3) | (r >> 2);
-                fb.pixels[d + 3] = 0xff;
-            }
-        }
-    }
-    fb.generation = fb.generation.wrapping_add(1);
-}
-
 // Bochs dispi register indices we model.
 const DISPI_ID: u16 = 0x0;
 const DISPI_XRES: u16 = 0x1;
@@ -500,36 +417,11 @@ impl Vga {
         v.ramfb_base = fb_base;
         v.alt_mem = alt_mem.clone();
         v.alt_base = alt_base;
-        if let Ok(mut g) = RAMFB.lock() {
-            *g = Some(RamFbMirror {
-                fb: v.fb.clone(),
-                mem: fb_mem,
-                base: fb_base,
-                alt_mem,
-                alt_base,
-                width: v.width,
-                height: v.height,
-                bpp: v.bpp,
-            });
-        }
         v
     }
 
     fn is_ram_backed(&self) -> bool {
         self.fb_mem.is_some()
-    }
-
-    fn publish_mode(&self) {
-        if !self.is_ram_backed() {
-            return;
-        }
-        if let Ok(mut g) = RAMFB.lock() {
-            if let Some(m) = g.as_mut() {
-                m.width = self.width;
-                m.height = self.height;
-                m.bpp = self.bpp;
-            }
-        }
     }
 
     /// Read `len` bytes of the current framebuffer at `off` (BAR0 offset). When RAM-backed this reads
@@ -666,7 +558,6 @@ impl Vga {
             f.generation = f.generation.wrapping_add(1);
         }
         if let Ok(mut m) = self.sync_mode.lock() { *m = (w, h, bpp); }
-        self.publish_mode();
         tracing::info!(w, h, bpp, "VGA: Bochs VBE mode set");
     }
 
@@ -758,6 +649,11 @@ impl Default for Vga {
 }
 
 impl PciDeviceInfo for Vga {
+    /// On-demand screenshot sync: re-read the guest-written LFB (RAM slot or host Vec) into the
+    /// shared framebuffer. Called by the daemon's screen API instead of on every pixel write.
+    fn refresh_display(&self) {
+        self.sync_fb();
+    }
 
     fn vendor_id(&self) -> u16 {
         0x1234 // qemu stdvga vendor

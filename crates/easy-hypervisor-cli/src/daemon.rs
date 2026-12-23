@@ -892,10 +892,9 @@ pub(crate) fn fb_dims(ctl: &Arc<VmControl>) -> (u32, u32) {
 
 /// Encode the current framebuffer (BGRA) as a PNG. None if no display.
 fn screenshot_png(ctl: &Arc<VmControl>) -> Option<Vec<u8>> {
-    // RAM-backed display framebuffers (BochsVBE RAMFB / virtio-vga BAR0 VRAM): the guest writes
-    // pixels straight into KVM RAM with no device callback, so re-blit them before encoding.
-    easy_hypervisor_vmm::vga::refresh();
-    easy_hypervisor_vmm::virtio_pci_gpu::refresh_vga();
+    // RAM-backed display framebuffers (BochsVBE / virtio-vga BAR0 VRAM): the guest writes pixels
+    // straight into KVM RAM with no device callback, so re-blit them before encoding.
+    ctl.devices.lock().unwrap_or_else(|e| e.into_inner()).refresh_display();
     let fb = ctl.fb.as_ref()?;
     let (px, w, h) = {
         let f = fb.lock().unwrap_or_else(|e| e.into_inner());

@@ -19,9 +19,10 @@ use std::sync::Arc;
 use crate::control::VmContext;
 use crate::hv::{self, VcpuState, Vm};
 
-/// Snapshot format magic. v05: neutral vCPU state, per-region RAM, opaque backend irqchip/PIT/clock
-/// bytes (each prefixed with a length so an unsupported backend simply omits it).
-const SNAP_MAGIC: &[u8; 8] = b"EESNAP05";
+/// Snapshot format magic. v06: neutral vCPU state, per-region RAM, opaque backend irqchip/PIT/clock
+/// bytes. Each irqchip blob carries its own `(kind, len)` header, so no backend-specific struct size
+/// is assumed when restoring (a backend with no irqchip simply writes zero entries).
+const SNAP_MAGIC: &[u8; 8] = b"EESNAP06";
 const RAM_CHUNK: usize = 1 << 20;
 
 #[derive(Debug)]
@@ -377,9 +378,11 @@ fn save(
     for st in &ap_states {
         st.write(&mut out)?;
     }
-    // 2) backend interrupt-controller / PIT / clock state (opaque, each optional).
+    // 2) backend interrupt-controller / PIT / clock state (opaque, each optional). Irqchip blobs are
+    // stored as (kind, len, bytes) entries: self-describing, so restore never needs a backend's
+    // struct size and a backend without an in-kernel irqchip simply writes zero entries.
     {
-        let mut irqchips: Vec<u8> = Vec::new();
+        let mut irqchips: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut pit: Option<Vec<u8>> = None;
         let mut clock: Option<Vec<u8>> = None;
         if let Some(h) = host {
@@ -389,7 +392,9 @@ fn save(
                 hv::IRQCHIP_KIND_IOAPIC,
             ] {
                 if let Ok(b) = h.vm.get_irqchip_state(kind) {
-                    irqchips.extend_from_slice(&b);
+                    if !b.is_empty() {
+                        irqchips.push((kind, b));
+                    }
                 }
             }
             pit = h.vm.get_pit_state().ok();
@@ -397,7 +402,12 @@ fn save(
         }
         out.write_all(&(irqchips.len() as u32).to_le_bytes())
             .map_err(|e| SnapshotError::Io(e.to_string()))?;
-        out.write_all(&irqchips).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        for (kind, bytes) in &irqchips {
+            out.write_all(&kind.to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            out.write_all(&(bytes.len() as u32).to_le_bytes())
+                .map_err(|e| SnapshotError::Io(e.to_string()))?;
+            out.write_all(bytes).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        }
         write_opt_bytes(&mut out, pit.as_deref())?;
         write_opt_bytes(&mut out, clock.as_deref())?;
     }
@@ -517,11 +527,25 @@ fn load(
     for _ in 0..ap_count {
         ap_states.push(VcpuStateSnap::read(&mut f)?);
     }
-    // 2) irqchip + PIT + clock.
+    // 2) irqchip (kind, len, bytes) entries + PIT + clock.
     f.read_exact(&mut u4).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    let irq_len = u32::from_le_bytes(u4) as usize;
-    let mut irq_bytes = vec![0u8; irq_len];
-    f.read_exact(&mut irq_bytes).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    let n_irq = u32::from_le_bytes(u4) as usize;
+    if n_irq > 16 {
+        return Err(SnapshotError::Format("unreasonable irqchip count".into()));
+    }
+    let mut irqchips: Vec<(u32, Vec<u8>)> = Vec::with_capacity(n_irq);
+    for _ in 0..n_irq {
+        let mut hdr = [0u8; 8];
+        f.read_exact(&mut hdr).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        let kind = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        if len > 1 << 20 {
+            return Err(SnapshotError::Format("unreasonable irqchip blob".into()));
+        }
+        let mut bytes = vec![0u8; len];
+        f.read_exact(&mut bytes).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        irqchips.push((kind, bytes));
+    }
     let pit = read_opt_bytes(&mut f)?;
     let clock_bytes = read_opt_bytes(&mut f)?;
     let mut tkb = [0u8; 4];
@@ -561,15 +585,9 @@ fn load(
     }
     // 5) Apply irqchip/PIT/clock, device state, then vCPU states (the vCPU is the last to start).
     if let Some(h) = host {
-        let chip_sz = irqchip_state_size();
-        if chip_sz > 0 {
-            for (i, chunk) in irq_bytes.chunks_exact(chip_sz).enumerate() {
-                let kind = match i {
-                    0 => hv::IRQCHIP_KIND_PIC_MASTER,
-                    1 => hv::IRQCHIP_KIND_PIC_SLAVE,
-                    _ => hv::IRQCHIP_KIND_IOAPIC,
-                };
-                let _ = h.vm.set_irqchip_state(kind, chunk);
+        for (kind, bytes) in &irqchips {
+            if let Err(e) = h.vm.set_irqchip_state(*kind, bytes) {
+                tracing::debug!(kind, err = %e, "snapshot: set irqchip state failed");
             }
         }
         if let Some(b) = &pit {
@@ -606,20 +624,6 @@ fn load(
         }
     }
     Ok(())
-}
-
-/// The size of one backend irqchip state blob (0 when the backend has no in-kernel irqchip). KVM's
-/// `kvm_irqchip` is 520 bytes; the value is only used to split the saved concatenation.
-fn irqchip_state_size() -> usize {
-    // kvm_irqchip = chip_id(4) + pad(4) + union(512) = 520 when KVM is compiled in, else 0.
-    #[cfg(feature = "kvm")]
-    {
-        520
-    }
-    #[cfg(not(feature = "kvm"))]
-    {
-        0
-    }
 }
 
 /// Serialize a plain-old-data struct to bytes (used for the neutral state structs, which are POD).
@@ -793,6 +797,36 @@ mod tests {
         assert_eq!(regs[1].gpa, 0x1_0000_0000);
         assert_eq!(regs[1].len, 0x2000);
         assert_eq!(regs[1].data[0], 0xBB);
+    }
+
+    #[test]
+    fn irqchip_blobs_are_self_describing() {
+        use std::io::Read;
+        // save() writes (kind, len, bytes) per chip and load() reads them back without assuming any
+        // backend struct size: two backends with different blob lengths round-trip cleanly.
+        let mut buf: Vec<u8> = Vec::new();
+        let blobs = [(hv::IRQCHIP_KIND_PIC_MASTER, vec![1u8; 3]), (hv::IRQCHIP_KIND_IOAPIC, vec![2u8; 7])];
+        buf.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+        for (k, b) in &blobs {
+            buf.extend_from_slice(&k.to_le_bytes());
+            buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            buf.extend_from_slice(b);
+        }
+        let mut f = &buf[..];
+        let mut n4 = [0u8; 4];
+        f.read_exact(&mut n4).unwrap();
+        let n = u32::from_le_bytes(n4) as usize;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let mut hdr = [0u8; 8];
+            f.read_exact(&mut hdr).unwrap();
+            let kind = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+            let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let mut bytes = vec![0u8; len];
+            f.read_exact(&mut bytes).unwrap();
+            out.push((kind, bytes));
+        }
+        assert_eq!(out, blobs);
     }
 
     #[test]

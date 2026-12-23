@@ -13,8 +13,7 @@ use crate::virtio_pci_common::{
 };
 use crate::virtio_gpu::{GpuCore, QUEUE_MAX};
 use crate::hv::GuestMem;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 // BAR0 layout (same silicon as the blk transport).
 const BAR0_SIZE: u64 = 0x4000;
@@ -26,109 +25,6 @@ const NUM_QUEUES: u16 = 2;
 /// qemu virtio-vga: BAR0 is an 8 MiB VGA VRAM BAR, BAR2 the modern virtio windows, BAR4 MSI-X.
 const VGA_VRAM_SIZE: u64 = 8 * 1024 * 1024;
 const VGA_DUMMY_BAR: u64 = 0x1000;
-
-/// Global mirror of the virtio-vga BAR0 VRAM so the daemon's screenshot path can read it without a
-/// handle to the (boxed, locked) PCI device — the same pattern as `vga::RAMFB` for BochsVBE.
-pub static VGA_W: AtomicU32 = AtomicU32::new(0);
-pub static VGA_H: AtomicU32 = AtomicU32::new(0);
-pub static VGA_BPP: AtomicU32 = AtomicU32::new(0);
-
-struct VgaMirror {
-    fb: crate::framebuffer::SharedFb,
-    mem: Option<Arc<vm_memory::GuestMemoryMmap>>,
-    base: u64,
-    mem_alt: Option<(Arc<vm_memory::GuestMemoryMmap>, u64)>,
-    host_vram: Option<Arc<Mutex<Vec<u8>>>>,
-}
-static VGA_SHARED: Mutex<Option<VgaMirror>> = Mutex::new(None);
-
-/// Republish the virtio-vga BAR0 VRAM into the shared framebuffer (BGRA, W x H from DISPI). Called
-/// by the daemon before every screenshot. No-op unless a virtio-vga device is active.
-pub fn refresh_vga() {
-    let w = VGA_W.load(Ordering::Relaxed);
-    let h = VGA_H.load(Ordering::Relaxed);
-    let bpp = VGA_BPP.load(Ordering::Relaxed);
-    if w == 0 || h == 0 || bpp == 0 {
-        return;
-    }
-    let mut guard = VGA_SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    let m = match guard.as_mut() {
-        Some(m) => m,
-        None => return,
-    };
-    let need = (w as usize) * (h as usize) * (bpp as usize / 8);
-    let mut src = vec![0u8; need];
-    let mut have = false;
-    if let Some(mem) = &m.mem {
-        use vm_memory::{Bytes, GuestAddress};
-        if mem.read_slice(&mut src, GuestAddress(m.base)).is_ok() {
-            have = true;
-            if let Some((am, ab)) = &m.mem_alt {
-                let mut alt = vec![0u8; need];
-                if am.read_slice(&mut alt, GuestAddress(*ab)).is_ok() {
-                    let nz_a = alt.iter().filter(|&&b| b != 0).count();
-                    let nz_p = src.iter().filter(|&&b| b != 0).count();
-                    if nz_a > nz_p {
-                        src = alt;
-                    }
-                }
-            }
-        }
-    } else if let Some(hv) = &m.host_vram {
-        if let Ok(v) = hv.lock() {
-            let n = need.min(v.len());
-            src[..n].copy_from_slice(&v[..n]);
-            have = true;
-        }
-    }
-    if !have {
-        return;
-    }
-    if crate::envcfg::flag("EASY_HYPERVISOR_VGA_DUMP") {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let nz = src.iter().filter(|&&b| b != 0).count();
-        if n % 20 == 0 {
-            let mut nza = 0usize;
-            if let Some((am, ab)) = &m.mem_alt {
-                use vm_memory::{Bytes, GuestAddress};
-                let mut alt = vec![0u8; need];
-                if am.read_slice(&mut alt, GuestAddress(*ab)).is_ok() {
-                    nza = alt.iter().filter(|&&b| b != 0).count();
-                }
-            }
-            tracing::info!(n, w, h, bpp, nz, nz_alt = nza, base = format!("{:#x}", m.base), "virtio-vga: refresh_vga window stats");
-        }
-    }
-    let mut fb = match m.fb.lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
-    if fb.pixels.len() != (w * h * 4) as usize {
-        fb.pixels.resize((w * h * 4) as usize, 0);
-    }
-    fb.width = w;
-    fb.height = h;
-    match bpp {
-        32 => {
-            let n = ((w * h * 4) as usize).min(src.len());
-            fb.pixels[..n].copy_from_slice(&src[..n]);
-        }
-        24 => {
-            for i in 0..(w * h) as usize {
-                let s = i * 3;
-                if s + 2 >= src.len() { break; }
-                let d = i * 4;
-                fb.pixels[d] = src[s + 2];
-                fb.pixels[d + 1] = src[s + 1];
-                fb.pixels[d + 2] = src[s];
-                fb.pixels[d + 3] = 0xff;
-            }
-        }
-        _ => {}
-    }
-    fb.generation = fb.generation.wrapping_add(1);
-}
 
 pub struct VirtioPciGpu {
     core: GpuCore,
@@ -221,7 +117,6 @@ impl VirtioPciGpu {
         if g.vram_mem.is_none() {
             g.vram = vec![0u8; VGA_VRAM_SIZE as usize];
         }
-        g.publish_vga_mirror();
         g
     }
 
@@ -262,31 +157,6 @@ impl VirtioPciGpu {
         }
     }
 
-    fn publish_vga_mirror(&self) {
-        if !self.vga_mode {
-            return;
-        }
-        *VGA_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = Some(VgaMirror {
-            fb: self.core.shared_fb(),
-            mem: self.vram_mem.clone(),
-            base: self.vram_base,
-            mem_alt: self.vram_alt.clone(),
-            host_vram: if self.vram_mem.is_none() { Some(Arc::new(Mutex::new(self.vram.clone()))) } else { None },
-        });
-        VGA_W.store(self.dispi[1] as u32, Ordering::Relaxed);
-        VGA_H.store(self.dispi[2] as u32, Ordering::Relaxed);
-        VGA_BPP.store(self.dispi[3] as u32, Ordering::Relaxed);
-    }
-
-    fn sync_vga_mirror_dims(&self) {
-        if !self.vga_mode {
-            return;
-        }
-        VGA_W.store(self.dispi[1] as u32, Ordering::Relaxed);
-        VGA_H.store(self.dispi[2] as u32, Ordering::Relaxed);
-        VGA_BPP.store(self.dispi[3] as u32, Ordering::Relaxed);
-    }
-
     /// Window classification in virtio-vga mode: the modern windows live at the end of BAR2 so the
     /// first 0x1000 bytes stay free for stdvga MMIO (DISPI at 0x500, legacy ports at 0x400).
     fn classify_win(&self, offset: u64) -> pc::Window {
@@ -324,6 +194,79 @@ impl VirtioPciGpu {
         self.core.shared_fb()
     }
 
+
+    /// Republish the virtio-vga BAR0 VRAM into the shared framebuffer (BGRA, W x H from DISPI).
+    /// Called by the daemon's screen API through `PciDeviceInfo::refresh_display`.
+    fn refresh_vga_display(&self) {
+        if !self.vga_mode {
+            return;
+        }
+        let w = self.dispi[1] as u32;
+        let h = self.dispi[2] as u32;
+        let bpp = self.dispi[3] as u32;
+        if w == 0 || h == 0 || bpp == 0 {
+            return;
+        }
+        let need = (w as usize) * (h as usize) * (bpp as usize / 8);
+        let mut src = vec![0u8; need];
+        let mut have = false;
+        if let Some(mem) = &self.vram_mem {
+            use vm_memory::{Bytes, GuestAddress};
+            if mem.read_slice(&mut src, GuestAddress(self.vram_base)).is_ok() {
+                have = true;
+                if let Some((am, ab)) = &self.vram_alt {
+                    let mut alt = vec![0u8; need];
+                    if am.read_slice(&mut alt, GuestAddress(*ab)).is_ok() {
+                        let nz_a = alt.iter().filter(|&&b| b != 0).count();
+                        let nz_p = src.iter().filter(|&&b| b != 0).count();
+                        if nz_a > nz_p {
+                            src = alt;
+                        }
+                    }
+                }
+            }
+        } else {
+            let n = need.min(self.vram.len());
+            src[..n].copy_from_slice(&self.vram[..n]);
+            have = true;
+        }
+        if !have {
+            return;
+        }
+        if crate::envcfg::flag("EASY_HYPERVISOR_VGA_DUMP") {
+            let nz = src.iter().filter(|&&b| b != 0).count();
+            tracing::info!(w, h, bpp, nz, base = format!("{:#x}", self.vram_base), "virtio-vga: refresh_vga window stats");
+        }
+        let fb = self.core.shared_fb();
+        let mut fb = match fb.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if fb.pixels.len() != (w * h * 4) as usize {
+            fb.pixels.resize((w * h * 4) as usize, 0);
+        }
+        fb.width = w;
+        fb.height = h;
+        match bpp {
+            32 => {
+                let n = ((w * h * 4) as usize).min(src.len());
+                fb.pixels[..n].copy_from_slice(&src[..n]);
+            }
+            24 => {
+                for i in 0..(w * h) as usize {
+                    let s = i * 3;
+                    if s + 2 >= src.len() { break; }
+                    let d = i * 4;
+                    fb.pixels[d] = src[s + 2];
+                    fb.pixels[d + 1] = src[s + 1];
+                    fb.pixels[d + 2] = src[s];
+                    fb.pixels[d + 3] = 0xff;
+                }
+            }
+            _ => {}
+        }
+        fb.generation = fb.generation.wrapping_add(1);
+    }
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
         let st = CommonCfg {
@@ -388,6 +331,9 @@ impl VirtioPciGpu {
 }
 
 impl PciDeviceInfo for VirtioPciGpu {
+    fn refresh_display(&self) {
+        self.refresh_vga_display();
+    }
     fn set_iommu(
         &mut self,
         endpoint: u32,
@@ -435,8 +381,6 @@ impl PciDeviceInfo for VirtioPciGpu {
                 self.dispi[idx] = val;
                 if self.dispi_index == 4 && val & 1 != 0 {
                     tracing::info!(w = self.dispi[1], h = self.dispi[2], bpp = self.dispi[3], "virtio-vga: DISPI mode set");
-                    self.sync_vga_mirror_dims();
-                    self.publish_vga_mirror();
                 }
             }
             Some(0)
@@ -723,8 +667,7 @@ impl VirtioPciGpu {
                         self.dispi[reg as usize] = v;
                         if reg == 4 && v & 1 != 0 {
                             tracing::info!(w = self.dispi[1], h = self.dispi[2], bpp = self.dispi[3], "virtio-vga: DISPI MMIO mode set");
-                            self.sync_vga_mirror_dims();
-                            self.publish_vga_mirror();
+
                         }
                     }
                     i += 2;

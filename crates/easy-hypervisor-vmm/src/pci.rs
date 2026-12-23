@@ -521,6 +521,10 @@ pub trait PciDeviceInfo: Send {
     /// Apply the machine's interrupt fallback policy. Default: devices without MSI/MSI-X/INTx
     /// choices ignore it.
     fn set_irq_policy(&mut self, _policy: IrqPolicy) {}
+    /// Re-blit a RAM-backed display device's guest-written framebuffer into its shared screenshot
+    /// buffer on demand (the daemon's `/api/screen.png`). Default: nothing to sync. Per-device, so
+    /// two VMs in one process never share a display mirror.
+    fn refresh_display(&self) {}
     fn vendor_id(&self) -> u16;
     fn device_id(&self) -> u16;
     fn class(&self) -> (u8, u8, u8); // (class, subclass, prog-if)
