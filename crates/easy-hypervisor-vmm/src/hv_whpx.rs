@@ -1606,8 +1606,9 @@ impl VcpuState for WhpxVcpu {
     fn set_msrs(&mut self, msrs: &Msrs) -> Result<(), HvError> {
         // Apply known MSRs individually so one unsupported index does not abort the rest.
         for e in msrs.as_slice() {
-            if matches!(e.index, 0x02FF | 0x00FE | 0x0010) {
-                // MTRRdefType/MTRRcap/TSC: see handle_msr (WHP register writes crash WinHvPlatform).
+            if matches!(e.index, 0x02FF | 0x00FE | 0x0010 | 0x06E0) {
+                // MTRRdefType/MTRRcap/TSC/TSC_DEADLINE: see handle_msr (WHP register writes crash
+                // WinHvPlatform on this Windows build during early setup).
                 continue;
             }
             if let Some(name) = msr_name(e.index) {
