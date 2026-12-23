@@ -1980,7 +1980,7 @@ impl VcpuState for WhpxVcpu {
                 self.vp_index,
                 WHvVirtualProcessorStateTypeInterruptControllerState2,
                 buf.as_mut_ptr() as *const core::ffi::c_void,
-                (44 * 4) as u32,
+                buf.len() as u32,
             )
         };
         ok("WHvSetVirtualProcessorState(Lapic)", hr)
