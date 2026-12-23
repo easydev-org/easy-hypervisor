@@ -993,10 +993,12 @@ enum StringIo {
 /// One decoded MMIO/port read result waiting to be committed on the next guest entry.
 enum PendingRead {
     None,
-    /// Write `data` into GPR `reg` (index 0..16 in x86 order: rax..r15), `size` bytes, preserving
-    /// the upper bits for 8/16/32-bit operand sizes (x86 zero-extends 32-bit writes). `src`: 0 =
-    /// use `data`, 1 = read back from `io_buf`, 2 = read back from `mmio_buf`.
-    Gpr { reg: u8, size: u8, data: Vec<u8>, src: u8 },
+    /// Write `data` into GPR `reg` (index 0..16 in x86 order: rax..r15), `size` bytes. `src`: 0 =
+    /// use `data`, 1 = read back from `io_buf`, 2 = read back from `mmio_buf`. `zx`: true when
+    /// the instruction zero-extends the result to the full 64-bit register (MOVZX/MOVSX/MOV to a
+    /// 32-bit register, and 32-bit operands which always clear the upper half); false keeps the
+    /// upper bits (8/16-bit MOV).
+    Gpr { reg: u8, size: u8, data: Vec<u8>, src: u8, zx: bool },
     /// An MMIO ALU operation (ADD/OR/ADC/SBB/AND/SUB/XOR/CMP/TEST/NOT/NEG/INC/DEC): the device
     /// read the memory operand; `apply_pending` computes the result + flags and writes it to
     /// the destination register, memory (`pending_rmw`), or only RFLAGS.
@@ -1233,7 +1235,7 @@ impl WhpxVcpu {
                     let rn = GPR_REG_ORDER[r as usize & 15];
                     let cur = get_reg64(self.partition, self.vp_index, rn)?;
                     let mut v = WHV_REGISTER_VALUE::default();
-                    v.Reg64 = merge_partial(cur, &res.to_le_bytes()[..size as usize], size);
+                    v.Reg64 = merge_partial(cur, &res.to_le_bytes()[..size as usize], size, size == 4);
                     names.push(rn);
                     vals.push(v);
                 }
@@ -1243,7 +1245,7 @@ impl WhpxVcpu {
                     self.pending_rmw = Some((self.last_mmio_addr, bytes, n));
                 }
             }
-        } else if let PendingRead::Gpr { reg, size, data, src } = pending {
+        } else if let PendingRead::Gpr { reg, size, data, src, zx } = pending {
             let n = size as usize;
             let data: Vec<u8> = if !data.is_empty() {
                 data
@@ -1258,7 +1260,7 @@ impl WhpxVcpu {
                 let rn = GPR_REG_ORDER[(reg as usize) & 15];
                 let cur = get_reg64(self.partition, self.vp_index, rn)?;
                 let mut v = WHV_REGISTER_VALUE::default();
-                v.Reg64 = merge_partial(cur, &data, size);
+                v.Reg64 = merge_partial(cur, &data, size, zx);
                 names.push(rn);
                 vals.push(v);
             }
@@ -2028,21 +2030,25 @@ fn pvclock_mul_shift(tsc_khz: u32) -> (u32, i8) {
     }
 }
 
-fn merge_partial(cur: u64, data: &[u8], size: u8) -> u64 {
-    match size {
-        1 => (cur & !0xff) | data[0] as u64,
-        2 => {
-            let v = u16::from_le_bytes([data[0], data[1]]);
-            (cur & !0xffff) | v as u64
-        }
-        4 => {
-            let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-            (cur & !0xffff_ffff) | v as u64
-        }
+fn merge_partial(cur: u64, data: &[u8], size: u8, zx: bool) -> u64 {
+    let v = match size {
+        1 => data[0] as u64,
+        2 => u16::from_le_bytes([data[0], data[1]]) as u64,
+        4 => u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as u64,
         8 => u64::from_le_bytes([
             data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
         ]),
-        _ => cur,
+        _ => return cur,
+    };
+    // x86-64: a 32-bit write always clears the upper 32 bits; MOVZX/MOVSX also zero-extend the
+    // full destination. MEASURED: `movzwl 0x30(%rdi),%eax` on the OVMF FV header kept the old
+    // RAX high half (0x7eb0024) and turned the 72-byte header checksum loop into millions of
+    // iterations, hanging the UEFI Shell.
+    if zx || size == 4 {
+        v
+    } else {
+        let mask: u64 = if size == 1 { !0xff } else { !0xffff };
+        (cur & mask) | v
     }
 }
 
@@ -2912,7 +2918,7 @@ impl Vcpu for WhpxVcpu {
                     } else {
                         self.pending_rip = Some(self.exit_ctx.VpContext.Rip + self.instr_len() as u64);
                         self.last_exit_is_io_read = true;
-                        self.pending_read = PendingRead::Gpr { reg: 0, size: size.min(8) as u8, data: Vec::new(), src: 0 };
+                        self.pending_read = PendingRead::Gpr { reg: 0, size: size.min(8) as u8, data: Vec::new(), src: 0, zx: size == 4 || size == 8 };
                         return Ok(OwnedExit::PioIn { port, data: vec![0u8; size.min(8)] });
                     }
                 }
@@ -2927,13 +2933,13 @@ impl Vcpu for WhpxVcpu {
                         self.pending_rip = Some(self.exit_ctx.VpContext.Rip + dec.len as u64);
                         match dec.kind {
                             MmioKind::Read { reg, size } => {
-                                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 0 };
+                                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 0, zx: size == 4 || size == 8 };
                                 self.last_exit_is_io_read = true;
                                 return Ok(OwnedExit::MmioRead { addr: ctx.Gpa, data: vec![0u8; size as usize] });
                             }
                             MmioKind::ReadZx { reg, size, dst } | MmioKind::ReadSx { reg, size, dst } => {
                                 let _ = dst;
-                                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 0 };
+                                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 0, zx: true };
                                 self.last_exit_is_io_read = true;
                                 return Ok(OwnedExit::MmioRead { addr: ctx.Gpa, data: vec![0u8; size as usize] });
                             }
@@ -3142,6 +3148,7 @@ impl WhpxVcpu {
                 size: size as u8,
                 data: Vec::new(),
                 src: 1,
+                zx: size == 4,
             };
             // The borrowed slice points at io_buf; the generic loop's handler writes into it, and
             // apply_pending reads it back on the next run() (copying io_buf into pending_read).
@@ -3160,16 +3167,14 @@ impl WhpxVcpu {
                 let n = (size as usize).min(8);
                 self.mmio_buf.clear();
                 self.mmio_buf.resize(n, 0);
-                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 2 };
+                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 2, zx: size == 4 || size == 8 };
                 Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
             }
             MmioKind::ReadZx { reg, size, dst } => {
                 let n = (size as usize).min(8);
                 self.mmio_buf.clear();
                 self.mmio_buf.resize(n, 0);
-                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 2 };
-                // Zero-extend is handled by merge_partial for the raw size; merging into the same
-                // GPR with zero-extension yields the architectural result for movzx.
+                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 2, zx: true };
                 let _ = dst;
                 Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
             }
@@ -3177,7 +3182,7 @@ impl WhpxVcpu {
                 let n = (size as usize).min(8);
                 self.mmio_buf.clear();
                 self.mmio_buf.resize(n, 0);
-                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 2 };
+                self.pending_read = PendingRead::Gpr { reg, size, data: Vec::new(), src: 2, zx: true };
                 let _ = dst;
                 Ok(Some(Exit::Io(IoAccess::MmioRead { addr, data: &mut self.mmio_buf[..n] })))
             }
