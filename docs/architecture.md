@@ -1776,6 +1776,34 @@ PIC/IOAPIC/PIT（与 KVM split-irqchip 同一条路径），WHP LAPIC 用 x2APIC
   `ci` run `51458775810` success；`kvm-boot` 全绿；本地
   `cargo test --workspace --locked --all-targets`（17+18+411+11+34+14 全通过）、
   `cargo build --release -p easy-hypervisor-cli` 0 warning、Windows target check 0 error 0 warning。
+**P2 续：virtio-net DHCP/DNS 与多队列（Windows WHPX，2026-12-23）**
+
+- **Windows 默认 DNS 发现**：`slirp::default_dns_server()` 在 Windows 上调用 iphlpapi
+  `GetNetworkParams` 取活动网卡的第一个 IPv4 DNS（Unix 仍读 `/etc/resolv.conf`），因此 guest 从
+  DHCP 拿到 `10.0.2.3` 后无需显式 `[network] dns` 即可解析；`[network] dns` 仍可覆盖。
+- **多队列修复**（`virtio_pci_net` / `virtio_net`）：
+  - `read_common` 的 `num_queues` 由硬编码 3 改为 `queues.len()`（2·pairs+1）；此前 `queue_pairs=2`
+    的 guest 在 common config 只看见 3 个队列，Linux 不会创建 pair 1；
+  - MSI-X 表大小由固定 4 改为 `2·pairs+2`（上限 20），MSI-X cap 的 table-size 字段同步；此前 pair 2
+    的队列/配置向量落到 NO_VECTOR；
+  - `active_rx_pairs` 跟随 `VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET`，RX 只投递到已启用的 pair；
+  - 一次 TX/RX 处理后，对所有 used index 前进的活跃 RX 队列分别触发其 MSI-X 向量（遵守
+    EVENT_IDX），不再只触发被 notify 队列的配对 RX——多队列下 round-robin RX 可能把回复放到
+    另一个 pair 的队列上，旧实现不会唤醒该队列；
+  - 新增单测 `mq_exposes_all_queues_and_enough_msix_vectors`（2 pair：num_queues=5、MSI-X 6 项）。
+- **initrd 模式**：`scripts/mk-busybox-initrd.py` 新增 `dhcp`（udhcpc 对 slirp 租约，校验地址
+  10.0.2.15 / 网关 10.0.2.2 / DNS 10.0.2.3，再用 10.0.2.3 解析域名，通过打印 `EHYP_DHCP_OK`）与
+  `mq`（要求 `/sys/class/net/eth0/queues` 出现 rx-1/tx-1，然后向 slirp 转发端口发 TCP 请求，通过
+  打印 `EHYP_MQ_OK`）。本地 qemu usernet 先验证 `dhcp` 模式可拿到租约并解析。
+- **实测证据**：`whpx-boot` run `51466388323`（commit `ad10155`）**19/19 步全部通过**，其中：
+  - `Windows virtio-net DHCP + DNS via slirp`：serial 输出 `EHYP_DHCP_OK`，
+    `WHPX VIRTIO-NET DHCP+DNS PASS: udhcpc lease + gateway + DNS 10.0.2.3, name resolved`；
+  - `Windows virtio-net multi-queue`：serial 输出 `EHYP_MQ_QUEUES rx-0 rx-1 tx-0 tx-1` 与
+    `EHYP_MQ_OK`，`WHPX VIRTIO-NET MULTI-QUEUE PASS: Linux brought up rx-1/tx-1 and traffic over
+    the NIC worked`。
+  `ci` run `51466388432` success；`kvm-boot` run `51466388143` success；本地
+  `cargo test --workspace --locked --all-targets` 412+34+18+11+17+14 全通过、release 0 warning、
+  Windows target check 0 error 0 warning。
 - 平台明确不支持（在 Windows 上报平台原因而非静默消失）：io_uring blk worker（退回同步 virtio-blk）、
   vhost-user、9p/fs in-process、TAP、TPM swtpm、memfd/hugetlbfs、seccomp/Landlock、unix-socket
   IPC/supervisor/agent ingress。`net_forward`/`slirp`/`virtio-net`/`virtio-blk`/`nvme`/`vsock(TCP)`/
