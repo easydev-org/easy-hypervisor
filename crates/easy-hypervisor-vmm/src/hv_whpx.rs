@@ -1978,22 +1978,11 @@ impl VcpuState for WhpxVcpu {
             }
             tracing::info!(apic_base = format!("{:#x}", self.apic_base), "WHPX set_lapic {}", d);
         }
+        // Pass the exact HV_X64_INTERRUPT_CONTROLLER_STATE size (44 x u32 = 176 bytes), like
+        // qemu's new whpx set_lapic does. Handing the API the full 4 KiB page faults inside
+        // WinHvPlatform on this Windows build.
         note_call("WHvSetVirtualProcessorState(Lapic)", || format!("vp={}", self.vp_index));
         let hr = unsafe {
-            WHvSetVirtualProcessorState(
-                self.partition,
-                self.vp_index,
-                WHvVirtualProcessorStateTypeInterruptControllerState2,
-                buf.as_mut_ptr() as *const core::ffi::c_void,
-                buf.len() as u32,
-            )
-        };
-        if hr >= 0 {
-            return Ok(());
-        }
-        // Some builds accept only the exact struct size (176 bytes).
-        note_call("WHvSetVirtualProcessorState(Lapic, 176)", || format!("vp={}", self.vp_index));
-        let hr2 = unsafe {
             WHvSetVirtualProcessorState(
                 self.partition,
                 self.vp_index,
@@ -2002,7 +1991,7 @@ impl VcpuState for WhpxVcpu {
                 (44 * 4) as u32,
             )
         };
-        ok("WHvSetVirtualProcessorState(Lapic)", if hr2 >= 0 { hr2 } else { hr })
+        ok("WHvSetVirtualProcessorState(Lapic)", hr)
     }
 
     fn get_msrs(&mut self, msrs: &mut Msrs) -> Result<usize, HvError> {
