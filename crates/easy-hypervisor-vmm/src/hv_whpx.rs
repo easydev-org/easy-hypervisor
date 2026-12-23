@@ -65,8 +65,7 @@ fn hr_err(what: &str, hr: HRESULT) -> HvError {
 }
 
 fn trace_enabled() -> bool {
-    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var_os("EHYP_WHPX_TRACE").is_some())
+    crate::envcfg::flag("EHYP_WHPX_TRACE")
 }
 
 /// Last WHPX API call in flight (only filled when EHYP_WHPX_TRACE is set). The CLI's Windows
@@ -974,7 +973,7 @@ impl WhpxVcpu {
             debug_armed: false,
             last_rip: 0,
             last_rflags: 0,
-            trace_remaining: if std::env::var_os("EHYP_WHPX_TRACE").is_some() { 400 } else { 0 },
+            trace_remaining: if trace_enabled() { 400 } else { 0 },
         }
     }
 
