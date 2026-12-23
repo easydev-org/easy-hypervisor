@@ -80,6 +80,7 @@ fi
 _disk = b"""#!/bin/sh
 /bin/busybox mount -t proc none /proc 2>/dev/null || true
 /bin/busybox mount -t sysfs none /sys 2>/dev/null || true
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 i=0
 while [ $i -lt 200 ]; do
   [ -b /dev/vda ] && break
@@ -94,7 +95,7 @@ if [ -b /dev/vda ]; then
     *) echo "EHYP_BLK_FAIL bad marker '$m'" > /dev/console ;;
   esac
 else
-  echo "EHYP_BLK_FAIL no /dev/vda" > /dev/console
+  echo "EHYP_BLK_FAIL no /dev/vda dev=$(/bin/busybox ls -m /dev 2>/dev/null)" > /dev/console
 fi
 /bin/busybox sleep 1
 /bin/busybox poweroff -f
