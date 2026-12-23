@@ -796,8 +796,13 @@ impl Vm for WhpxVm {
     }
 
     fn tsc_deadline_timer(&self) -> bool {
-        // WHP's LAPIC implements the TSC-deadline timer (x2APIC mode).
-        self.lapic_in_kernel.load(Ordering::Relaxed)
+        // Do NOT advertise CPUID leaf 1 ECX bit24: WHP's emulated LAPIC does not accept the
+        // runtime IA32_TSC_DEADLINE MSR write (WHvX64RegisterTscDeadline fails with
+        // WHV_E_INVALID_REGISTER_VALUE on this Windows build, and a reset-time 0 write crashed
+        // WinHvPlatform). With the bit clear Linux uses the LAPIC timer (LVT timer), which WHP
+        // emulates in-kernel; KVM's TSC-deadline is a KVM-specific optimisation that degrades
+        // semantically to the APIC timer here.
+        false
     }
 
     fn requires_userspace_irqchip(&self) -> bool {
@@ -1288,17 +1293,12 @@ impl WhpxVcpu {
                 out_val = get_reg64(self.partition, self.vp_index, name)?;
             }
         } else if index == 0x0000_06E0 {
-            // IA32_TSC_DEADLINE: arming the LAPIC timer must reach WHP's in-kernel LAPIC via
-            // WHvX64RegisterTscDeadline. Without it the guest never receives its timer interrupt
-            // (SMP APs stay halted; even a 1-vCPU guest's `sleep` hangs). Clearing (val == 0) is a
-            // no-op: writing 0 during early setup crashed WinHvPlatform on this Windows build.
-            if is_write {
-                if val != 0 {
-                    set_reg64(self.partition, self.vp_index, WHvX64RegisterTscDeadline, val)?;
-                }
-            } else {
-                out_val = get_reg64(self.partition, self.vp_index, WHvX64RegisterTscDeadline).unwrap_or(0);
-            }
+            // IA32_TSC_DEADLINE: not advertised to the guest (tsc_deadline_timer() is false on
+            // WHPX). WinHvPlatform rejects WHvX64RegisterTscDeadline at runtime with
+            // WHV_E_INVALID_REGISTER_VALUE (0xc0350005) and crashed on a reset-time write of 0 on
+            // Windows Server 2025. The WHP LAPIC's standard timer (LVT timer / APIC timer, which
+            // WHP emulates in-kernel) is what the guest uses instead. Ignore writes, read 0.
+            out_val = 0;
         } else if index == 0x02FF {
             // IA32_MTRR_DEF_TYPE: WHP's dedicated MtrrDefType register crashes WinHvPlatform on
             // write (measured 0xC0000005 inside WinHvPlatform.dll), so keep the architectural
