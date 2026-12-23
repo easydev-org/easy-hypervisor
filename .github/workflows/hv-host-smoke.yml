@@ -1,0 +1,113 @@
+name: hv-host-smoke
+
+# Probe whether the GitHub-hosted macOS (Intel) and Windows runners expose hardware virtualization
+# to userspace: Apple Hypervisor.framework (HVF) on macos-26-intel, Windows Hypervisor Platform
+# (WHPX) on windows-latest. This is the first step toward WHPX/HVF backends: a backend can only be
+# smoke-tested on a runner that actually lets a userspace VMM create a VM.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/hv-host-smoke.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  macos-hvf:
+    name: macOS HVF probe (macos-26-intel)
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - name: host info
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n machdep.cpu.brand_string || true
+          echo "kern.hv_support=$(sysctl -n kern.hv_support 2>&1 || true)"
+
+      - name: build + run Hypervisor.framework probe
+        run: |
+          set -euo pipefail
+          cat > probe.c <<'EOF'
+          #include <Hypervisor/hv.h>
+          #include <stdio.h>
+          #include <string.h>
+          int main(void) {
+              hv_return_t r = hv_vm_create(NULL);
+              printf("hv_vm_create=%d (%s)\n", (int)r, hv_error_string(r));
+              if (r != HV_SUCCESS) return 1;
+              hv_vcpu_t vcpu; hv_vcpu_exit_t *exit;
+              hv_return_t rv = hv_vcpu_create(&vcpu, &exit, NULL);
+              printf("hv_vcpu_create=%d (%s)\n", (int)rv, hv_error_string(rv));
+              if (rv == HV_SUCCESS) hv_vcpu_destroy(vcpu);
+              hv_vm_destroy();
+              return rv == HV_SUCCESS ? 0 : 1;
+          }
+          EOF
+          clang -O2 -Wall -framework Hypervisor probe.c -o probe
+          ./probe
+
+  windows-whpx:
+    name: Windows WHPX probe (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: host info
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "OS: $($os.Caption) $($os.Version) build $($os.BuildNumber)"
+          $cs = Get-CimInstance Win32_ComputerSystem
+          Write-Host "HypervisorPresent: $($cs.HypervisorPresent)"
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          Write-Host "CPU: $($cpu.Name) VirtualizationFirmwareEnabled=$($cpu.VirtualizationFirmwareEnabled) VMMonitorModeExtensions=$($cpu.VMMonitorModeExtensions)"
+          $f = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue
+          Write-Host "HypervisorPlatform feature: $($f.State)"
+          $h = Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -ErrorAction SilentlyContinue
+          Write-Host "Microsoft-Hyper-V-All feature: $($h.State)"
+          bcdedit /enum '{current}' | Select-String -Pattern 'hypervisorlaunchtype' | ForEach-Object { Write-Host $_ }
+          Write-Host "WinHvPlatform.dll: $(Test-Path C:\Windows\System32\WinHvPlatform.dll)"
+
+      - name: enable HypervisorPlatform (no reboot)
+        shell: pwsh
+        run: |
+          $f = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue
+          if ($f -and $f.State -eq 'Enabled') {
+            Write-Host "already enabled"
+          } else {
+            DISM /online /Enable-Feature /FeatureName:HypervisorPlatform /All /NoRestart
+            Write-Host "dism exit: $LASTEXITCODE"
+          }
+          $f2 = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue
+          Write-Host "state after: $($f2.State)"
+          bcdedit /enum '{current}' | Select-String -Pattern 'hypervisorlaunchtype' | ForEach-Object { Write-Host $_ }
+
+      - name: build + run WHPX probe (C via vcvars)
+        shell: pwsh
+        run: |
+          $src = @'
+          #include <windows.h>
+          #include <stdio.h>
+          #include <WinHvPlatform.h>
+          #pragma comment(lib, "WinHvPlatform.lib")
+          int main(void) {
+              UINT64 caps = 0;
+              HRESULT hr = WHvGetCapability(WHvCapabilityCodeHypervisorPresent, &caps, sizeof(caps), NULL);
+              printf("WHvGetCapability(HypervisorPresent) hr=0x%08lx caps=%llu\n",
+                     (unsigned long)hr, (unsigned long long)caps);
+              if (FAILED(hr) || caps == 0) return 1;
+              WHV_PARTITION_HANDLE part = NULL;
+              hr = WHvCreatePartition(&part);
+              printf("WHvCreatePartition hr=0x%08lx\n", (unsigned long)hr);
+              if (FAILED(hr)) return 2;
+              WHvDeletePartition(part);
+              return 0;
+          }
+          '@
+          Set-Content -Path probe.c -Value $src -Encoding Ascii
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          cmd /c "`"$vcvars`" && cl /nologo /W3 probe.c /Fe:probe.exe && probe.exe"
+          Write-Host "probe exit: $LASTEXITCODE"
