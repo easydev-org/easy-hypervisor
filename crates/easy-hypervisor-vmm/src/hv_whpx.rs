@@ -1101,8 +1101,6 @@ impl WhpxVcpu {
             0x0000_0175 => Some(WHvX64RegisterSysenterEsp),
             0x0000_0176 => Some(WHvX64RegisterSysenterEip),
             0x0000_0277 => Some(WHvX64RegisterPat),
-            0x0000_02FF => Some(WHvX64RegisterMsrMtrrDefType),
-            0x0000_00FE => Some(WHvX64RegisterMsrMtrrCap),
             _ => None,
         };
         if let Some(name) = reg {
@@ -1112,6 +1110,14 @@ impl WhpxVcpu {
             } else {
                 out_val = get_reg64(self.partition, self.vp_index, name)?;
             }
+        } else if index == 0x02FF {
+            // IA32_MTRR_DEF_TYPE: WHP's dedicated MtrrDefType register crashes WinHvPlatform on
+            // write (measured 0xC0000005 inside WinHvPlatform.dll), so keep the architectural
+            // default (MTRRs enabled, write-back) and ignore writes. qemu's WHPX backend likewise
+            // never programs MTRR registers.
+            out_val = if is_write { 0 } else { (1 << 11) | 0x6 };
+        } else if index == 0x00FE {
+            out_val = if is_write { 0 } else { 0x508 };
         } else if !is_write {
             // Unknown MSR read: return 0 (qemu WHPX's ignore-unknown-msr behavior; guests probe
             // MSRs they may not have and treat 0 as "unsupported").
@@ -1572,6 +1578,16 @@ impl VcpuState for WhpxVcpu {
     fn get_msrs(&mut self, msrs: &mut Msrs) -> Result<usize, HvError> {
         let mut n = 0usize;
         for e in msrs.as_mut_slice().iter_mut() {
+            if e.index == 0x02FF {
+                e.data = (1 << 11) | 0x6;
+                n += 1;
+                continue;
+            }
+            if e.index == 0x00FE {
+                e.data = 0x508;
+                n += 1;
+                continue;
+            }
             if let Some(name) = msr_name(e.index) {
                 if let Ok(v) = get_reg64(self.partition, self.vp_index, name) {
                     e.data = v;
@@ -1587,6 +1603,10 @@ impl VcpuState for WhpxVcpu {
     fn set_msrs(&mut self, msrs: &Msrs) -> Result<(), HvError> {
         // Apply known MSRs individually so one unsupported index does not abort the rest.
         for e in msrs.as_slice() {
+            if matches!(e.index, 0x02FF | 0x00FE) {
+                // MTRRdefType/MTRRcap: see handle_msr (WHP register access crashes).
+                continue;
+            }
             if let Some(name) = msr_name(e.index) {
                 let _ = set_reg64(self.partition, self.vp_index, name, e.data);
             }
@@ -1728,8 +1748,6 @@ fn msr_name(index: u32) -> Option<WHV_REGISTER_NAME> {
         0x0000_0175 => WHvX64RegisterSysenterEsp,
         0x0000_0176 => WHvX64RegisterSysenterEip,
         0x0000_0277 => WHvX64RegisterPat,
-        0x0000_02FF => WHvX64RegisterMsrMtrrDefType,
-        0x0000_00FE => WHvX64RegisterMsrMtrrCap,
         0x0000_06E0 => WHvX64RegisterTscDeadline,
         _ => return None,
     })
