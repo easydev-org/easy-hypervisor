@@ -983,6 +983,13 @@ fn set_reg64(part: WHV_PARTITION_HANDLE, vp: u32, name: WHV_REGISTER_NAME, val: 
 // vCPU
 // ============================================================================================
 
+/// Result of one REP INS/OUTS iteration.
+enum StringIo {
+    Yield,
+    Out { port: u16, data: Vec<u8> },
+    In { port: u16, size: usize },
+}
+
 /// One decoded MMIO/port read result waiting to be committed on the next guest entry.
 enum PendingRead {
     None,
@@ -990,6 +997,16 @@ enum PendingRead {
     /// the upper bits for 8/16/32-bit operand sizes (x86 zero-extends 32-bit writes). `src`: 0 =
     /// use `data`, 1 = read back from `io_buf`, 2 = read back from `mmio_buf`.
     Gpr { reg: u8, size: u8, data: Vec<u8>, src: u8 },
+}
+
+/// One pending REP INS guest-memory store.
+#[derive(Clone, Copy)]
+struct StringIn {
+    gpa: u64,
+    size: usize,
+    next_rdi: u64,
+    next_rcx: u64,
+    next_rip: u64,
 }
 
 /// The WHV register indices for the general registers in x86 encoding order.
@@ -1046,6 +1063,12 @@ pub struct WhpxVcpu {
     trace_remaining: u32,
     /// True while the vCPU is parked in WHP HaltSuspend (spin-guard for repeated HLT exits).
     halt_pending: bool,
+    /// Pending register updates (RSI/RDI/RCX/RIP for a REP string port I/O iteration) applied
+    /// together with the pending read at the top of the next `run`.
+    pending_regs: Vec<(WHV_REGISTER_NAME, u64)>,
+    /// A pending guest-memory store from a REP INS iteration: the device wrote the port value into
+    /// `io_buf`; `apply_pending` writes it to `gpa` and updates RDI/RCX/RIP.
+    pending_string_in: Option<StringIn>,
     /// Software-emulated IA32_APIC_BASE. WHvX64RegisterApicBase reads/writes crash
     /// WinHvPlatform on Windows Server 2025 (measured: read -> 0xC0000005 reading -1; same
     /// class as Tsc/MtrrDefType), so we keep the value ourselves and answer reads/writes
@@ -1086,6 +1109,8 @@ impl WhpxVcpu {
             last_rflags: 0,
             trace_remaining: if trace_enabled() { 400 } else { 0 },
             halt_pending: false,
+            pending_regs: Vec::new(),
+            pending_string_in: None,
             apic_base: if vp_index == 0 { 0x0000_0900 } else { 0x0000_0800 },
         }
     }
@@ -1135,10 +1160,132 @@ impl WhpxVcpu {
                 vals.push(v);
             }
         }
+        for (n, v) in self.pending_regs.drain(..) {
+            let mut val = WHV_REGISTER_VALUE::default();
+            val.Reg64 = v;
+            names.push(n);
+            vals.push(val);
+        }
+        if let Some(si) = self.pending_string_in.take() {
+            // The device wrote the port value into `io_buf` during dispatch (owned or borrowed
+            // path). Store it at ES:RDI, then advance RDI/RCX (and RIP when the count reaches 0).
+            let n = si.size.min(self.io_buf.len());
+            if let Some(hva) = self.gpa_to_hva(si.gpa, n) {
+                // SAFETY: hva points at n bytes of mapped guest RAM.
+                unsafe { std::ptr::copy_nonoverlapping(self.io_buf.as_ptr(), hva, n) };
+            } else {
+                tracing::warn!(gpa = format!("{:#x}", si.gpa), "WHPX REP INS: target GPA unmapped");
+            }
+            let mut rdi = WHV_REGISTER_VALUE::default();
+            rdi.Reg64 = si.next_rdi;
+            names.push(WHvX64RegisterRdi);
+            vals.push(rdi);
+            let mut rcx = WHV_REGISTER_VALUE::default();
+            rcx.Reg64 = si.next_rcx;
+            names.push(WHvX64RegisterRcx);
+            vals.push(rcx);
+            if si.next_rcx == 0 {
+                let mut rip = WHV_REGISTER_VALUE::default();
+                rip.Reg64 = si.next_rip;
+                names.push(WHvX64RegisterRip);
+                vals.push(rip);
+            }
+        }
         if !names.is_empty() {
             set_regs_impl(self.partition, self.vp_index, &names, &vals)?;
         }
         Ok(())
+    }
+
+    /// One iteration of a REP INS/OUTS (string port I/O) exit.
+    ///
+    /// WHP reports the string-port exit with `AccessInfo.StringOp = 1` and the architectural
+    /// RSI/RDI/RCX/Rax snapshot. WinHvPlatform does not emulate the instruction itself (qemu runs
+    /// its x86 emulator for the same exit), so we do one element per exit: emit a normal PIO
+    /// exit for the element, advance RSI (OUTS) or RDI (INS) by `size`, decrement RCX, and
+    /// advance RIP past the instruction when RCX reaches 0. OVMF uses REP OUTS to write the
+    /// fw_cfg data port (0x511) and the ACPI table-loader script, so this is required for any
+    /// UEFI boot under WHPX.
+    fn string_portio(&mut self, ctx: &WHV_X64_IO_PORT_ACCESS_CONTEXT) -> Result<StringIo, HvError> {
+        let access = unsafe { ctx.AccessInfo.AsUINT32 };
+        let is_write = access & 1 != 0;
+        let size = (((access >> 1) & 7) as usize).clamp(1, 8);
+        let port = ctx.PortNumber;
+        let len = {
+            let l = self.instr_len() as u64;
+            if l != 0 {
+                l
+            } else {
+                let mut tmp = WHV_MEMORY_ACCESS_CONTEXT::default();
+                tmp.InstructionByteCount = ctx.InstructionByteCount;
+                tmp.InstructionBytes = ctx.InstructionBytes;
+                self.decode_mmio_access(&tmp).map(|d| d.len as u64).unwrap_or(1)
+            }
+        };
+        let rip = self.exit_ctx.VpContext.Rip;
+        let rcx = ctx.Rcx;
+        if rcx == 0 {
+            // REP with a zero count is a no-op (the CPU normally would not exit at all).
+            self.pending_rip = Some(rip + len);
+            return Ok(StringIo::Yield);
+        }
+        let df = self.exit_ctx.VpContext.Rflags & (1 << 10) != 0;
+        let delta: u64 = if df { (size as u64).wrapping_neg() } else { size as u64 };
+        let next_rcx = rcx - 1;
+        let next_rip = rip + len;
+        if is_write {
+            let gva = ctx.Ds.Base.wrapping_add(ctx.Rsi);
+            let gpa = self.translate_gva(gva, WHvTranslateGvaFlagValidateRead)?;
+            let mut bytes = [0u8; 8];
+            if let Some(hva) = self.gpa_to_hva(gpa, size) {
+                // SAFETY: hva points at `size` bytes of mapped guest RAM.
+                unsafe { std::ptr::copy_nonoverlapping(hva, bytes.as_mut_ptr(), size) };
+            } else {
+                tracing::warn!(gpa = format!("{:#x}", gpa), "WHPX REP OUTS: source GPA unmapped");
+                return Err(HvError::Backend("WHPX REP OUTS: source GPA unmapped".into()));
+            }
+            self.pending_regs.push((WHvX64RegisterRsi, ctx.Rsi.wrapping_add(delta)));
+            self.pending_regs.push((WHvX64RegisterRcx, next_rcx));
+            if next_rcx == 0 {
+                self.pending_regs.push((WHvX64RegisterRip, next_rip));
+            }
+            Ok(StringIo::Out { port, data: bytes[..size].to_vec() })
+        } else {
+            let gva = ctx.Es.Base.wrapping_add(ctx.Rdi);
+            let gpa = self.translate_gva(gva, WHvTranslateGvaFlagValidateWrite)?;
+            self.pending_string_in = Some(StringIn {
+                gpa,
+                size,
+                next_rdi: ctx.Rdi.wrapping_add(delta),
+                next_rcx,
+                next_rip,
+            });
+            Ok(StringIo::In { port, size })
+        }
+    }
+
+    /// Translate a guest virtual address with WHV (used by REP string I/O).
+    fn translate_gva(&self, gva: u64, flags: WHV_TRANSLATE_GVA_FLAGS) -> Result<u64, HvError> {
+        let mut res = WHV_TRANSLATE_GVA_RESULT::default();
+        let mut gpa: u64 = 0;
+        let hr = unsafe {
+            WHvTranslateGva(
+                self.partition,
+                self.vp_index,
+                gva,
+                flags,
+                &mut res,
+                &mut gpa,
+            )
+        };
+        ok("WHvTranslateGva", hr)?;
+        if res.ResultCode != WHvTranslateGvaResultSuccess {
+            return Err(HvError::Backend(format!(
+                "WHvTranslateGva gva={gva:#x}: result code {}",
+                res.ResultCode
+            )));
+        }
+        Ok(gpa)
     }
 
     /// Guest-physical address -> host virtual address using the VM's mapped slots, or None when
@@ -2445,8 +2592,20 @@ impl Vcpu for WhpxVcpu {
                     // AccessSize is the port width in BYTES (1, 2, 4, or 8); clamp defensively.
                     let size = (((access >> 1) & 7) as usize).clamp(1, 8);
                     if (access >> 4) & 1 != 0 {
-                        tracing::warn!(port = ctx.PortNumber, "WHPX: string port I/O unsupported");
-                        return Ok(OwnedExit::InternalError);
+                        match self.string_portio(&ctx)? {
+                            StringIo::Yield => continue,
+                            StringIo::Out { port, data } => {
+                                return Ok(OwnedExit::PioOut { port, data });
+                            }
+                            StringIo::In { port, size } => {
+                                let n = size.min(self.io_buf.len());
+                                for b in &mut self.io_buf[..n] {
+                                    *b = 0;
+                                }
+                                self.last_exit_is_io_read = true;
+                                return Ok(OwnedExit::PioIn { port, data: vec![0u8; n] });
+                            }
+                        }
                     }
                     let port = ctx.PortNumber;
                     if is_write {
@@ -2515,6 +2674,12 @@ impl Vcpu for WhpxVcpu {
         // The borrowed loop writes into the data slice handed out by run_owned/run directly; the
         // owned path goes through commit_read. Both funnel into `pending_read`.
         if !self.last_exit_is_io_read {
+            return;
+        }
+        if self.pending_string_in.is_some() {
+            // REP INS: apply_pending stores io_buf at ES:RDI.
+            let n = data.len().min(self.io_buf.len());
+            self.io_buf[..n].copy_from_slice(&data[..n]);
             return;
         }
         if let PendingRead::Gpr { data: pd, src, .. } = &mut self.pending_read {
@@ -2611,9 +2776,22 @@ impl WhpxVcpu {
         let port = ctx.PortNumber;
         let string_op = (access >> 4) & 1 != 0;
         if string_op {
-            // String I/O (REP INS/OUTS): rare, and each iteration must bump RSI/RDI/RCX; unsupported.
-            tracing::warn!(port, "WHPX: string port I/O unsupported");
-            return Ok(Exit::InternalError("whpx: string port I/O unsupported"));
+            match self.string_portio(ctx)? {
+                StringIo::Yield => return Ok(Exit::Yield),
+                StringIo::Out { port, data } => {
+                    let n = data.len().min(self.io_buf.len());
+                    self.io_buf[..n].copy_from_slice(&data[..n]);
+                    return Ok(Exit::Io(IoAccess::PioOut { port, data: &self.io_buf[..n] }));
+                }
+                StringIo::In { port, size } => {
+                    let n = size.min(self.io_buf.len());
+                    for b in &mut self.io_buf[..n] {
+                        *b = 0;
+                    }
+                    self.last_exit_is_io_read = true;
+                    return Ok(Exit::Io(IoAccess::PioIn { port, data: &mut self.io_buf[..n] }));
+                }
+            }
         }
         let mut len = self.instr_len() as u64;
         if len == 0 {
