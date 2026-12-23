@@ -397,6 +397,9 @@ jobs:
           # No WHPX exit trace here: each traced exit is a synchronous stdout flush (~ms on
           # Windows), and the UEFI Shell copies the 540 KiB pflash VARS region with REP MOVSQ
           # (one MMIO exit per 8 bytes), so tracing would make the boot take minutes.
+          # On failure dump the code at the OVMF #PF site (RIP 0x800FFF, CR2 -1) by physical address.
+          $env:EHYP_DUMP_PA = "0x800F80"
+          $env:EHYP_DUMP_LEN = "0x200"
           $env:EHYP_DUMP_CR3 = "0xf401000"
           $env:EHYP_RIP_REGS = "1"
           # The guest writes fs0:\EHYP_OK.TXT from startup.nsh; the overlay is the disk the guest
