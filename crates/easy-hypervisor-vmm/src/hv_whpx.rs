@@ -780,10 +780,12 @@ impl Vm for WhpxVm {
         // whpx_set_tsc does exactly this): without WHvSuspendPartitionTime the write crashes
         // WinHvPlatform on Windows Server 2025. The partition resumes automatically when the
         // first vCPU runs after the restore.
+        note_call("WHvSuspendPartitionTime", || format!("tsc={:#x}", tsc));
         let hr = unsafe { WHvSuspendPartitionTime(self.partition) };
         if hr < 0 {
             tracing::warn!(hr = format!("{:#x}", hr as u32), "WHvSuspendPartitionTime failed before TSC restore");
         }
+        note_call("WHvSetVirtualProcessorRegisters(Tsc)", || format!("tsc={:#x}", tsc));
         let mut reg = WHvX64RegisterTsc;
         let mut val = WHV_REGISTER_VALUE::default();
         val.Reg64 = tsc;
