@@ -3250,8 +3250,41 @@ impl Vcpu for WhpxVcpu {
                 g(3), g(4), g(5), g(6), g(7), g(8), g(9)
             );
         }
+        let rip = unsafe { vals[10].Reg64 };
+        if crate::envcfg::flag("EHYP_DUMP_RIP_BYTES") {
+            // Translate the live RIP through WHV (the page walk in machine_run cannot resolve it on
+            // this OVMF mapping) and dump the bytes around it, so a spin loop can be disassembled.
+            let mut res = WHV_TRANSLATE_GVA_RESULT::default();
+            let mut gpa: u64 = 0;
+            let hr = unsafe {
+                WHvTranslateGva(
+                    self.partition,
+                    self.vp_index,
+                    rip,
+                    WHvTranslateGvaFlagValidateExecute,
+                    &mut res,
+                    &mut gpa,
+                )
+            };
+            let mut line = format!(
+                "RIP_BYTES rip={:#x} hr={:#x} code={} gpa={:#x}",
+                rip, hr as u32, res.ResultCode, gpa
+            );
+            if hr >= 0 && res.ResultCode == WHvTranslateGvaResultSuccess {
+                let start = gpa.saturating_sub(0x20);
+                if let Some(hva) = self.gpa_to_hva(start, 0x60) {
+                    // SAFETY: hva points at 0x60 bytes of mapped guest RAM.
+                    let bytes = unsafe { std::slice::from_raw_parts(hva, 0x60) };
+                    line.push_str(&format!(" bytes@{start:#x}="));
+                    for b in bytes {
+                        line.push_str(&format!("{b:02x}"));
+                    }
+                }
+            }
+            eprintln!("{line}");
+        }
         Some(VcpuDebug {
-            rip: unsafe { vals[10].Reg64 },
+            rip,
             rsp: unsafe { vals[0].Reg64 },
             cr3: unsafe { vals[1].Reg64 },
             rflags: unsafe { vals[11].Reg64 },

@@ -401,10 +401,7 @@ jobs:
           $env:EHYP_RIP_SAMPLE = "1"
           $env:EHYP_KICK_US = "500000"
           $env:EHYP_WHPX_RING = "1"
-          $env:EHYP_DUMP_PA = "0xFC04E00"
-          $env:EHYP_DUMP_LEN = "0x100"
-          $env:EHYP_DUMP_VA = "0x800F80"
-          $env:EHYP_DUMP_CR3 = "0xf401000"
+          $env:EHYP_DUMP_RIP_BYTES = "1"
           $env:EHYP_DUMP_CR3 = "0xf401000"
           $env:EHYP_RIP_REGS = "1"
           # The guest writes fs0:\EHYP_OK.TXT from startup.nsh; the overlay is the disk the guest
