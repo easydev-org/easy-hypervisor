@@ -1591,3 +1591,69 @@ MSI-X table（guest 编程 addr/data/vector）+ 完成时用 guest 编程的向�
   **HVF 可直接用于 smoke**。`macos-15-intel` 同样在探测中（同一 entitlement 要求）。
 - 结论：WHPX 和 HVF 都有可用的 GitHub 托管 runner，可以按 `hv-host-smoke.yml` 的模式给后续后端加
   `runs-on: windows-latest` / `macos-26-intel` 的 smoke job。
+
+### 20. WHPX 后端（`hv_whpx.rs`，2026-12-23）
+
+Windows Hypervisor Platform 是 KVM 的**完整同构后端**：同一套 `Hypervisor`/`Vm`/`Vcpu`/`VcpuState`
+trait、同一个 vCPU 循环（`vp.rs`/`machine_run.rs`）、同一个设备模型与机器类型（microvm/q35/i440fx）。
+只有 `hv_whpx.rs` 出现 `WHv*`。宿主 CPU 特性不透传：guest 看到的是闭集 `cpumodel`，仅 leaf 0 vendor
+跟随宿主；WHPX 没有内核 irqchip，`Vm::requires_userspace_irqchip()` 返回 true，机器强制走用户态
+PIC/IOAPIC/PIT（与 KVM split-irqchip 同一条路径），WHP LAPIC 用 x2APIC 模式。
+
+**映射与差异**
+
+| KVM | WHPX |
+|---|---|
+| `/dev/kvm` + `KVM_CREATE_VM` | `WHvCreatePartition` + `WHvSetupPartition` |
+| `KVM_SET_USER_MEMORY_REGION` | `WHvMapGpaRange`/`WHvUnmapGpaRange`（按 KVM slot 记录，替换/删除槽位时 unmap 正确范围） |
+| `KVM_RUN` | `WHvRunVirtualProcessor`（CPUID/MSR/Hypercall/VMCALL 退出由本文件应答） |
+| `KVM_GET/SET_REGS/SREGS/MSRS` | 命名 WHV 寄存器（GPR/分段/表/CR/EFER/PAT/STAR/LSTAR…） |
+| `KVM_SIGNAL_MSI` | `WHvRequestInterrupt`（解码 MSI addr/data） |
+| `KVM_IRQFD`/`KVM_IOEVENTFD` | 无内核旁路：vCPU 退出路径直接服务，`kick` 用 `WHvCancelRunVirtualProcessor` |
+| in-kernel PIC/IOAPIC/PIT | 无，机器使用用户态模型（split 路径） |
+| `KVM_GET/SET_CLOCK` | 虚拟 TSC 寄存器（`get/set_clock_state` 存取 VP0 TSC） |
+
+**平台实测缺陷与规避（均在 windows-latest runner 上测到）**
+
+- 写 `WHV_X64_REGISTER_MSR_MTRR_DEF_TYPE (0x200e)`、`TSC (0x2000)`、`TSC_DEADLINE (0x2095)` 会让
+  `WinHvPlatform.dll` 读 `-1` 触发访问冲突（`0xC0000005`，`WHPX-CRASH` 定位）。规避：软件模拟
+  MTRRdefType/MTRRcap 读写、跳过这几个寄存器的写（qemu WHPX 同样不写 MTRR）。
+- WHP 的 `MemoryAccess` 退出不填 `VpContext.InstructionLength`（qemu 也是自己解码指令）。本后端按
+  前缀+opcode+ModRM+SIB+disp+imm 解码并计算长度推进 RIP（支持 MOV/MOVZX/MOVSX/MOV-imm）。
+- `IoPortAccess.AccessSize` 是**字节数**（1/2/4/8），不是 log2。
+- 只在 `CR4.OSXSAVE` 置位后才调 `WHvGet/SetVirtualProcessorState(Xsave)`，缓冲页对齐。
+- `WHvSetPartitionProperty` 传完整 `WHV_PARTITION_PROPERTY` union 大小；`WHvGetCapability` 传完整
+  `WHV_CAPABILITY`；`ProcessorCount` 依次尝试 64→1；创建 vCPU 后设置 `InitialApicId`。
+- CPUID 0xD 的 EBX 是动态值（当前 XCR0 的 XSAVE 大小），取退出上下文 `DefaultResultRbx`；带子叶的
+  leaf（4/7/0xB/0xD/0x1F）在宿主表上打 `KVM_CPUID_FLAG_SIGNIFCANT_INDEX` 并按 (leaf,subleaf) 精确应答，
+  否则 Linux 报 XSAVE 一致性错误并禁用 XSAVE。
+- **kvm-clock**：闭集 CPU 模型带 KVM paravirt 叶子；WHPX 自己实现 `MSR_KVM_SYSTEM_TIME(_NEW)` /
+  `MSR_KVM_WALL_CLOCK(_NEW)`，通过 VM 映射表把 `pvclock_vcpu_time_info`（tsc_timestamp /
+  tsc_to_system_mul/shift / PVCLOCK_TSC_STABLE_BIT）与 `pvclock_wall_clock` 页写进 guest RAM，并只声明
+  CLOCKSOURCE(bit0)/CLOCKSOURCE2(bit3)/STABLE(bit24) 三个真正实现的能力位。原因：宿主 vendor 为 AMD 时
+  Linux 的 CPUID 0x15/0x16 TSC 校准返回 0，退回 PIT 校准在 WHPX 上（每次 PIT 读都是 VM exit）会失败，
+  TSC 被标 unstable、时钟冻结。另启用 `HypercallExit` 并以 `-KVM_ENOSYS` 应答 VMCALL，避免 Linux 的
+  `ptp_kvm` 执行 `KVM_HC_CLOCK_PAIRING` 时因无退出而触发 guest #UD panic。
+
+**用户态 PIT 修复（与 KVM split 共用，Linux 启动必需）**
+
+- `pit_pic.rs`：每个通道独立计 OUT（通道 2 mode 0 在 terminal count 置高，port 0x61 bit5 反映通道 2
+  而非通道 0），以及普通 16 位端口读（LSB 后 MSB，之前第二次读返回过期 LSB）。这两处是排查 WHPX 启动
+  时用串口日志逐段定位出来的，并在 `pit_pic.rs` 的单测里用 Linux `quick_pit_calibrate` 的字节序列回归
+  （WHPX 最终走 kvm-clock 不需要 PIT 校准，但不开 kvm-clock 的 guest 以及 KVM split 路径依赖它们）。
+
+**实测证据**
+
+- Windows `windows-latest`（Windows Server 2025，AMD 宿主）：`.github/workflows/whpx-boot.yml`，
+  run `51324784219`（commit `466c41d`）**通过**：MSVC release 构建 `ehyp.exe`、从 GHCR 拉取
+  microvm bzImage、以 `hypervisor = "whpx"` 启动、guest 启动日志到 `kvm-clock` + `tsc: Detected
+  2596.145 MHz processor`，用户态输出
+  `EHYP_SMOKE_OK` / `WHPX guest userspace: Linux (none) 7.3.7 ... x86_64 GNU/Linux` 并 ACPI 关机。
+  串口输出见该 run 的 `whpx-boot-logs` artifact（`serial.log` 192 字节）。
+- Linux：`cargo test --workspace --locked --all-targets` 全通过（411+34+16+13+11）；`ci` run
+  `51324784429` success；`cargo build --release -p easy-hypervisor-cli` 0 warning。
+- Windows 交叉检查：`cargo check --workspace --target x86_64-pc-windows-gnu` 0 error 0 warning。
+- 平台明确不支持（在 Windows 上报平台原因而非静默消失）：io_uring blk worker（退回同步 virtio-blk）、
+  vhost-user、9p/fs in-process、TAP、TPM swtpm、memfd/hugetlbfs、seccomp/Landlock、unix-socket
+  IPC/supervisor/agent ingress。`net_forward`/`slirp`/`virtio-net`/`virtio-blk`/`nvme`/`vsock(TCP)`/
+  `rng`/`balloon`/`mem`/`pmem` 已跨平台化；Unix-only 入口在 Windows 上返回显式错误。

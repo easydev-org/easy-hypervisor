@@ -112,9 +112,6 @@ jobs:
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
 
           $env:EHYP_CRASH_LOG = "$wd\crash.txt"
-          $env:RUST_BACKTRACE = "1"
-          $env:EHYP_KICK_US = "100000"
-          $env:EHYP_RIP_SAMPLE = "1"
           $p = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run","--config","$wd\m.toml") `
                -RedirectStandardOutput "$wd\run.out" -RedirectStandardError "$wd\run.err" -PassThru -NoNewWindow
           $deadline = (Get-Date).AddSeconds(120)
