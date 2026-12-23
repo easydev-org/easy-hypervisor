@@ -231,6 +231,9 @@ impl PitPic {
             if c.count == 0 {
                 continue;
             }
+            // Every channel sees the full elapsed cycles for this interval; `acc` is reset after
+            // the loop. (Channel 2 in mode 0 is what Linux polls through port 0x61 bit5 to
+            // calibrate the TSC.)
             let mut remaining = self.acc;
             if remaining >= c.count {
                 let rem = remaining - c.count;

@@ -106,7 +106,6 @@ jobs:
           "@
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
 
-          $env:EHYP_WHPX_TRACE = "1"
           $env:EHYP_CRASH_LOG = "$wd\crash.txt"
           $env:RUST_BACKTRACE = "1"
           $p = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run","--config","$wd\m.toml") `
