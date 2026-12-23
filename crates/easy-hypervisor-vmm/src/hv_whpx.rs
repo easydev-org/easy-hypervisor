@@ -229,6 +229,14 @@ fn host_cpuid_table() -> Vec<CpuidEntry> {
             let mut e = CpuidEntry::default();
             e.function = f;
             e.index = i;
+            // KVM_CPUID_FLAG_SIGNIFCANT_INDEX for leaves whose subleaves are distinct (cache 4,
+            // topology 0xB, XSAVE 0xD). The shared model builder finds the XSAVE table by
+            // function only, and the WHPX handle_cpuid matches exact (leaf, subleaf); without
+            // the flag a guest CPUID(0xD, n) returned subleaf 0 for every n -> Linux reported
+            // "AVX registers: struct is 256 bytes, cpu state 7 bytes" and refused to exec init.
+            if matches!(f, 4 | 7 | 0xB | 0xD | 0x1F) {
+                e.flags = 1;
+            }
             e.eax = out.Eax;
             e.ebx = out.Ebx;
             e.ecx = out.Ecx;
@@ -246,8 +254,9 @@ fn host_cpuid_table() -> Vec<CpuidEntry> {
     push(6, 0);
     push(7, 0);
     push(0xA, 0);
-    push(0xD, 0);
-    push(0xD, 1);
+    for i in 0..64 {
+        push(0xD, i);
+    }
     push(0x15, 0);
     push(0x16, 0);
     // Extended leaves.
@@ -1137,9 +1146,15 @@ impl WhpxVcpu {
         //   bit 3  KVM_FEATURE_CLOCKSOURCE2
         //   bit 24 KVM_FEATURE_CLOCKSOURCE_STABLE_BIT
         let kvm_clock_only = (0x4000_0000..=0x4fff_ffff).contains(&leaf);
-        let found = self.cpuid.iter().find(|e| {
-            e.function == leaf && ((e.flags & 1) == 0 || e.index == sub)
-        });
+        let found = self
+            .cpuid
+            .iter()
+            .find(|e| e.function == leaf && e.index == sub)
+            .or_else(|| {
+                self.cpuid
+                    .iter()
+                    .find(|e| e.function == leaf && (e.flags & 1) == 0)
+            });
         let (eax, ebx, ecx, edx) = match found {
             Some(e) if kvm_clock_only && leaf == 0x4000_0001 => {
                 // Feature word: keep only the pvclock bits we service.
