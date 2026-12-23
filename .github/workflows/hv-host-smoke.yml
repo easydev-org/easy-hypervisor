@@ -26,6 +26,9 @@ jobs:
           uname -m
           sysctl -n machdep.cpu.brand_string || true
           echo "kern.hv_support=$(sysctl -n kern.hv_support 2>&1 || true)"
+          echo "kern.hv_vmm_present=$(sysctl -n kern.hv_vmm_present 2>&1 || true)"
+          echo "vmx=$(sysctl -n machdep.cpu.features 2>&1 | tr ' ' '\n' | grep -x VMX || echo absent)"
+          echo "sysctl hv=$(sysctl -a 2>/dev/null | grep -i 'hv_' | head -20 || true)"
 
       - name: build + run Hypervisor.framework probe
         run: |
@@ -35,7 +38,7 @@ jobs:
           #include <stdio.h>
           int main(void) {
               hv_return_t r = hv_vm_create(HV_VM_DEFAULT);
-              printf("hv_vm_create=%d\n", (int)r);
+              printf("hv_vm_create=%d (0x%08x)\n", (int)r, (unsigned)r);
               if (r != HV_SUCCESS) return 1;
               hv_vcpuid_t vcpu;
               hv_return_t rv = hv_vcpu_create(&vcpu, HV_VCPU_DEFAULT);
