@@ -1526,8 +1526,8 @@ impl WhpxVcpu {
             self.reset_gen_seen = gen;
             let _ = self.reset_to_vector_inner();
             // AP: park in StartupSuspend (wait for INIT/SIPI) like KVM's UNINITIALIZED MP state.
-            // InternalActivityState bit0 = HaltSuspend, bit1 = StartupSuspend.
-            let _ = set_reg64(self.partition, self.vp_index, WHvRegisterInternalActivityState, 1 << 1);
+            // InternalActivityState: bit0 = StartupSuspend, bit1 = HaltSuspend, bit2 = IdleSuspend.
+            let _ = set_reg64(self.partition, self.vp_index, WHvRegisterInternalActivityState, 1 << 0);
             tracing::info!("AP warm reset: parked in WHP StartupSuspend (awaiting INIT/SIPI)");
         }
     }
@@ -1927,10 +1927,10 @@ impl VcpuState for WhpxVcpu {
 
     fn get_mp_state(&mut self) -> Result<u32, HvError> {
         let v = get_reg64(self.partition, self.vp_index, WHvRegisterInternalActivityState)?;
-        // HaltSuspend bit0, StartupSuspend bit1.
-        if v & 1 != 0 {
+        // WHV_INTERNAL_ACTIVITY_REGISTER: bit0 StartupSuspend, bit1 HaltSuspend, bit2 IdleSuspend.
+        if v & 2 != 0 {
             Ok(crate::hv::MP_STATE_HALTED)
-        } else if v & 2 != 0 {
+        } else if v & 1 != 0 {
             Ok(crate::hv::MP_STATE_UNINITIALIZED)
         } else {
             Ok(crate::hv::MP_STATE_RUNNABLE)
@@ -1939,8 +1939,8 @@ impl VcpuState for WhpxVcpu {
 
     fn set_mp_state(&mut self, state: u32) -> Result<(), HvError> {
         let v = match state {
-            crate::hv::MP_STATE_HALTED => 1u64,
-            crate::hv::MP_STATE_UNINITIALIZED => 2u64,
+            crate::hv::MP_STATE_HALTED => 2u64,
+            crate::hv::MP_STATE_UNINITIALIZED => 1u64,
             _ => 0u64,
         };
         set_reg64(self.partition, self.vp_index, WHvRegisterInternalActivityState, v)

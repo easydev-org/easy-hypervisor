@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Build a tiny static busybox initramfs (newc cpio, gzip) for microvm smoke tests.
 
-Usage: mk-busybox-initrd.py <busybox-binary> <out.cpio.gz>
+Usage: mk-busybox-initrd.py <busybox-binary> <out.cpio.gz> [mode]
 
-The guest init prints EHYP_SMOKE_OK on /dev/console, reports `uname -a` (proving the guest
-reached POSIX userspace with syscalls, mmap, execve, etc.), and powers off via ACPI S5.
-Used by .github/workflows/whpx-boot.yml (no disk: the Alpine initramfs is a disk-boot
-initramfs whose nlplug-findfs waits for boot media).
+Modes (what the guest init asserts; the workflow greps the matching marker):
+  base  (default) print EHYP_SMOKE_OK, report uname -a, power off.
+  smp             also wait for all vCPUs to come online (\\d+ CPUs) and print
+                  EHYP_SMP_OK <n>; fails loudly if only 1 CPU is online after 15s.
+  disk            also wait for /dev/vda, read the first 18 bytes and print
+                  EHYP_BLK_OK <marker>; fails loudly if /dev/vda or the marker is missing.
+
+Used by .github/workflows/whpx-boot.yml (no disk for base/smp; a tiny raw disk for disk).
 """
 import gzip
 import os
@@ -37,20 +41,71 @@ def cpio_entry(name, data, mode, ino, rdevmajor=0, rdevminor=0):
     return out
 
 
-INIT = b"""#!/bin/sh
+_base = b"""#!/bin/sh
 /bin/busybox mount -t proc none /proc 2>/dev/null || true
 /bin/busybox mount -t sysfs none /sys 2>/dev/null || true
 echo "EHYP_SMOKE_OK" > /dev/console
 echo "EHYP_SMOKE_OK" > /dev/kmsg 2>/dev/null || true
 echo "WHPX guest userspace: $(/bin/busybox uname -a)" > /dev/console
+/bin/busybox sleep 1
 /bin/busybox poweroff -f
 """
 
+_smp = b"""#!/bin/sh
+/bin/busybox mount -t proc none /proc 2>/dev/null || true
+/bin/busybox mount -t sysfs none /sys 2>/dev/null || true
+n=0
+i=0
+while [ $i -lt 300 ]; do
+  n=$(/bin/busybox grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 0)
+  [ "$n" -ge 2 ] && break
+  /bin/busybox sleep 0.05
+  i=$((i+1))
+done
+echo "EHYP_SMP_CPUS=$n" > /dev/console
+if [ "$n" -ge 2 ]; then
+  echo "EHYP_SMP_OK $n" > /dev/console
+else
+  echo "EHYP_SMP_FAIL only $n CPU online" > /dev/console
+  echo "EHYP_SMP_FAIL only $n CPU online" > /dev/kmsg 2>/dev/null || true
+fi
+/bin/busybox sleep 1
+/bin/busybox poweroff -f
+"""
+
+_disk = b"""#!/bin/sh
+/bin/busybox mount -t proc none /proc 2>/dev/null || true
+/bin/busybox mount -t sysfs none /sys 2>/dev/null || true
+i=0
+while [ $i -lt 200 ]; do
+  [ -b /dev/vda ] && break
+  /bin/busybox sleep 0.05
+  i=$((i+1))
+done
+if [ -b /dev/vda ]; then
+  m=$(/bin/busybox dd if=/dev/vda bs=18 count=1 2>/dev/null)
+  echo "EHYP_BLK_DEV=/dev/vda DATA=$m" > /dev/console
+  case "$m" in
+    WHPX_VIRTIO_BLK_OK*) echo "EHYP_BLK_OK $m" > /dev/console ;;
+    *) echo "EHYP_BLK_FAIL bad marker '$m'" > /dev/console ;;
+  esac
+else
+  echo "EHYP_BLK_FAIL no /dev/vda" > /dev/console
+fi
+/bin/busybox sleep 1
+/bin/busybox poweroff -f
+"""
+
+INITS = {"base": _base, "smp": _smp, "disk": _disk}
+
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) < 3:
         sys.exit(__doc__)
     busybox, outfile = sys.argv[1], sys.argv[2]
+    mode = sys.argv[3] if len(sys.argv) > 3 else "base"
+    if mode not in INITS:
+        sys.exit(f"unknown mode {mode!r}; expected one of {sorted(INITS)}")
     with open(busybox, "rb") as f:
         bb = f.read()
     blob = b""
@@ -61,17 +116,17 @@ def main():
     blob += cpio_entry("bin/busybox", bb, stat.S_IFREG | 0o755, ino); ino += 1
     # /init is a #!/bin/sh script: the kernel resolves the interpreter in the initramfs, so
     # /bin/sh (and the applets the script calls) must exist before init runs.
-    for applet in ("sh", "mount", "poweroff", "echo", "cat", "uname", "ln"):
-        blob += cpio_entry(
-            f"bin/{applet}", b"/bin/busybox", stat.S_IFLNK | 0o777, ino
-        ); ino += 1
-    blob += cpio_entry("init", INIT, stat.S_IFREG | 0o755, ino); ino += 1
+    for applet in (
+        "sh", "mount", "poweroff", "echo", "cat", "uname", "ln", "sleep", "grep", "dd",
+    ):
+        blob += cpio_entry(f"bin/{applet}", b"/bin/busybox", stat.S_IFLNK | 0o777, ino); ino += 1
+    blob += cpio_entry("init", INITS[mode], stat.S_IFREG | 0o755, ino); ino += 1
     blob += cpio_entry("dev/console", b"", stat.S_IFCHR | 0o600, ino, 5, 1); ino += 1
     blob += cpio_entry("dev/null", b"", stat.S_IFCHR | 0o666, ino, 1, 3); ino += 1
     blob += cpio_entry("TRAILER!!!", b"", 0, 0)
     with gzip.open(outfile, "wb", compresslevel=9) as g:
         g.write(blob)
-    print("initrd bytes:", os.path.getsize(outfile))
+    print("initrd bytes:", os.path.getsize(outfile), "mode:", mode)
 
 
 if __name__ == "__main__":

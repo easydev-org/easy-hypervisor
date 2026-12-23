@@ -86,14 +86,20 @@ jobs:
           # is a disk-boot initramfs (nlplug-findfs waits for boot media), not suitable for a
           # diskless microvm smoke.
           Invoke-WebRequest -Uri "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox" -OutFile "C:\ehyp-guest\busybox" -UseBasicParsing
-          python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd.cpio.gz
+          python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd.cpio.gz base
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-smp.cpio.gz smp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-disk.cpio.gz disk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/mk-virtio-blk-disk.py C:\ehyp-guest\disk.img 16
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem C:\ehyp-guest | Format-List Name,Length
 
-      - name: boot microvm guest under WHPX
+      - name: boot microvm guest under WHPX (base - serial + userspace)
         shell: pwsh
         run: |
-          $wd = "C:\ehyp-run"
+          $wd = "C:\ehyp-run-base"
           New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
           $toml = @"
           machine = "microvm"
@@ -110,48 +116,55 @@ jobs:
           cmdline = "console=ttyS0 quiet"
           "@
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_SMOKE_OK"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $env:EHYP_CRASH_LOG = "$wd\crash.txt"
-          $p = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run","--config","$wd\m.toml") `
-               -RedirectStandardOutput "$wd\run.out" -RedirectStandardError "$wd\run.err" -PassThru -NoNewWindow
-          $deadline = (Get-Date).AddSeconds(120)
-          $serial = "$wd\serial.log"
-          $found = $false
-          while ((Get-Date) -lt $deadline) {
-            if (Test-Path $serial) {
-              $txt = Get-Content -Raw -ErrorAction SilentlyContinue $serial
-              if ($txt -and ($txt -match "EHYP_SMOKE_OK")) {
-                $found = $true
-                break
-              }
-            }
-            if ($p.HasExited) { break }
-            Start-Sleep -Milliseconds 500
-          }
-          if (-not $p.HasExited) {
-            try { $p.Kill() } catch {}
-          } else {
-            Write-Host "ehyp.exe exited with code $($p.ExitCode) (0x$('{0:X8}' -f $p.ExitCode))"
-          }
-          Write-Host "--- run.out ---"
-          if (Test-Path "$wd\run.out") { Get-Content "$wd\run.out" -Tail 120 }
-          Write-Host "--- run.err ---"
-          if (Test-Path "$wd\run.err") { Get-Content "$wd\run.err" -Tail 80 }
-          Write-Host "--- crash.txt ---"
-          if (Test-Path "$wd\crash.txt") { Get-Content "$wd\crash.txt" }
-          Write-Host "--- serial (filtered) ---"
-          if (Test-Path $serial) {
-            $t = (Get-Content -Raw $serial) -replace "`0",""
-            $t = $t -replace "`e\[[0-9;?=]*[A-Za-z]",""
-            Write-Host ($t -split "`n" | Select-Object -Last 60 | Out-String)
-          } else {
-            Write-Host "(no serial.log)"
-          }
-          if (-not $found) {
-            Write-Error "WHPX smoke: guest did not reach the serial marker"
-            exit 1
-          }
-          Write-Host "WHPX SMOKE PASS"
+      - name: boot microvm guest under WHPX (SMP - 2 vCPUs online)
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-smp"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          $toml = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 2
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd-smp.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_SMP_OK 2" -BadMarker "EHYP_SMP_FAIL"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: boot microvm guest under WHPX (virtio-blk read)
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-disk"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          $toml = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd-disk.cpio.gz"
+          disk = "C:/ehyp-guest/disk.img"
+          cmdline = "console=ttyS0 quiet"
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_BLK_OK WHPX_VIRTIO_BLK_OK" -BadMarker "EHYP_BLK_FAIL"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: upload logs
         if: always()
@@ -159,9 +172,19 @@ jobs:
         with:
           name: whpx-boot-logs
           path: |
-            C:\ehyp-run\run.out
-            C:\ehyp-run\run.err
-            C:\ehyp-run\serial.log
-            C:\ehyp-run\m.toml
-            C:\ehyp-run\crash.txt
+            C:\ehyp-run-base\run.out
+            C:\ehyp-run-base\run.err
+            C:\ehyp-run-base\serial.log
+            C:\ehyp-run-base\m.toml
+            C:\ehyp-run-base\crash.txt
+            C:\ehyp-run-smp\run.out
+            C:\ehyp-run-smp\run.err
+            C:\ehyp-run-smp\serial.log
+            C:\ehyp-run-smp\m.toml
+            C:\ehyp-run-smp\crash.txt
+            C:\ehyp-run-disk\run.out
+            C:\ehyp-run-disk\run.err
+            C:\ehyp-run-disk\serial.log
+            C:\ehyp-run-disk\m.toml
+            C:\ehyp-run-disk\crash.txt
           if-no-files-found: warn
