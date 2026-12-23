@@ -54,6 +54,19 @@ jobs:
           bcdedit /enum '{current}' | Select-String hypervisorlaunchtype | ForEach-Object { Write-Host $_ }
           Write-Host "WinHvPlatform.dll: $(Test-Path C:\Windows\System32\WinHvPlatform.dll)"
 
+      - name: install protoc (agent protobuf build step)
+        shell: pwsh
+        run: |
+          choco install protoc -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $protoc = (Get-Command protoc -ErrorAction SilentlyContinue).Source
+          if (-not $protoc) {
+            $protoc = (Get-ChildItem -Path "C:\ProgramData\chocolatey" -Recurse -Filter protoc.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          Write-Host "PROTOC=$protoc"
+          "PROTOC=$protoc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $protoc --version
+
       - name: cargo build (release, Windows)
         shell: pwsh
         run: |

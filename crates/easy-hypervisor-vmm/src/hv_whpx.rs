@@ -243,7 +243,9 @@ pub struct WhpxVm {
     partition: WHV_PARTITION_HANDLE,
     /// Created VP indices, for cancellation (kick) and partition teardown.
     vps: Mutex<Vec<u32>>,
-    mapped: Mutex<Vec<MappedRange>>,
+    /// Mapped ranges keyed by KVM-style slot number, so replacing or deleting a slot unmaps the
+    /// right GPA range (virtio-mem plugs/unplugs blocks via separate slots).
+    mapped: Mutex<std::collections::HashMap<u32, MappedRange>>,
     /// Per-VM MSI route table (gsi -> addr/data), consulted by `signal_msi` only for diagnostics;
     /// the device model hands us the final MSI address/data directly.
     routes: Mutex<std::collections::HashMap<u32, (u64, u32)>>,
@@ -263,7 +265,7 @@ impl WhpxVm {
         WhpxVm {
             partition,
             vps: Mutex::new(Vec::new()),
-            mapped: Mutex::new(Vec::new()),
+            mapped: Mutex::new(std::collections::HashMap::new()),
             routes: Mutex::new(std::collections::HashMap::new()),
             tsc_khz: WhpxHv::clock_khz(),
             lapic_in_kernel: AtomicBool::new(false),
@@ -448,11 +450,21 @@ impl WhpxVm {
         Ok(())
     }
 
-    fn unmap_range(&self, gpa: u64, len: u64) {
-        // SAFETY: partition is valid; unmapping a range we mapped (or not) is harmless.
-        let _ = unsafe { WHvUnmapGpaRange(self.partition, gpa, len) };
-        let mut m = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
-        m.retain(|r| !(r.gpa < gpa.saturating_add(len) && gpa < r.gpa.saturating_add(r.len)));
+    fn unmap_slot(&self, slot: u32) {
+        let prev = self.mapped.lock().unwrap_or_else(|e| e.into_inner()).remove(&slot);
+        if let Some(r) = prev {
+            // SAFETY: partition is valid and r describes a range this VM mapped; unmapping it is
+            // the documented teardown operation.
+            let _ = unsafe { WHvUnmapGpaRange(self.partition, r.gpa, r.len) };
+        }
+    }
+    fn unmap_all(&self) {
+        let all: Vec<MappedRange> =
+            self.mapped.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, r)| r).collect();
+        for r in all {
+            // SAFETY: same as unmap_slot.
+            let _ = unsafe { WHvUnmapGpaRange(self.partition, r.gpa, r.len) };
+        }
     }
 }
 
@@ -462,7 +474,7 @@ impl Drop for WhpxVm {
         for id in vps {
             unsafe { WHvDeleteVirtualProcessor(self.partition, id) };
         }
-        let _ = self.unmap_range(0, u64::MAX);
+        self.unmap_all();
         unsafe { WHvDeletePartition(self.partition) };
     }
 }
@@ -495,28 +507,35 @@ impl Vm for WhpxVm {
     }
 
     fn set_memory_slot(&self, slot: MemorySlot) -> Result<(), HvError> {
-        // A zero-length slot deletes; otherwise map (or remap) the range at the host address.
-        // Multiple KVM-style slots may describe adjacent/overlapping guest-physical ranges; WHP
-        // maps a GPA range directly, so unmap any previously mapped overlap first.
+        // A zero-length slot deletes the previously mapped range for that slot; otherwise map the
+        // range at the host address (replacing any previous mapping of the same slot).
         if slot.memory_size == 0 {
-            self.unmap_range(slot.guest_phys_addr, 1);
+            self.unmap_slot(slot.slot);
             return Ok(());
         }
-        // Unmap any overlap (WHP allows partial unmap on modern builds; fall back to full unmap).
-        {
+        // If the new range differs from the existing one for this slot: unmap any overlap with
+        // OTHER slots first (WHP allows partial unmap; fall back to the whole previous range when
+        // the host rejects a partial unmap), then map.
+        let new_start = slot.guest_phys_addr;
+        let new_end = new_start.saturating_add(slot.memory_size);
+        let conflicts: Vec<(u32, MappedRange)> = {
             let m = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
-            let start = slot.guest_phys_addr;
-            let end = start.saturating_add(slot.memory_size);
-            let overlaps: Vec<(u64, u64)> = m
-                .iter()
-                .filter(|r| r.gpa < end && start < r.gpa.saturating_add(r.len))
-                .map(|r| (r.gpa, r.len))
-                .collect();
-            drop(m);
-            for (g, l) in overlaps {
-                self.unmap_range(g, l);
+            m.iter()
+                .filter(|(s, r)| {
+                    **s != slot.slot && r.gpa < new_end && new_start < r.gpa.saturating_add(r.len)
+                })
+                .map(|(s, r)| (*s, *r))
+                .collect()
+        };
+        for (sid, r) in conflicts {
+            // SAFETY: r is a range this VM mapped.
+            let hr = unsafe { WHvUnmapGpaRange(self.partition, r.gpa, r.len) };
+            if hr < 0 {
+                tracing::warn!(slot = sid, gpa = format!("{:#x}", r.gpa), "WHPX: unmap on slot replace failed");
             }
+            self.mapped.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
         }
+        self.unmap_slot(slot.slot);
         let flags = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute;
         ok(
             "WHvMapGpaRange",
@@ -530,26 +549,24 @@ impl Vm for WhpxVm {
                 )
             },
         )?;
-        self.mapped.lock().unwrap_or_else(|e| e.into_inner()).push(MappedRange {
-            gpa: slot.guest_phys_addr,
-            len: slot.memory_size,
-            hva: slot.userspace_addr,
-        });
+        self.mapped.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            slot.slot,
+            MappedRange {
+                gpa: slot.guest_phys_addr,
+                len: slot.memory_size,
+                hva: slot.userspace_addr,
+            },
+        );
         Ok(())
     }
 
-    fn set_irq_line(&self, gsi: u32, level: bool) -> Result<(), HvError> {
-        if !level {
-            return Ok(());
-        }
-        // No in-kernel PIC/IOAPIC: under the userspace split-irqchip models the devices route
-        // through their own IOAPIC/PIC and call `signal_msi`. A direct level assert for a legacy
-        // ISA GSI falls back to the architectural PIC vector (IRQ0-7 -> 0x20+, 8-15 -> 0x28+).
-        if gsi < 16 {
-            let vec = if gsi < 8 { 0x20 + gsi as u32 } else { 0x28 + (gsi - 8) as u32 };
-            return self.signal_msi(0xFEE0_0000u64, vec);
-        }
-        Err(HvError::Unavailable("set_irq_line: GSI requires the userspace IOAPIC path".into()))
+    fn set_irq_line(&self, gsi: u32, _level: bool) -> Result<(), HvError> {
+        // WHP has no in-kernel PIC/IOAPIC; with the userspace models the machine routes every
+        // line through the userspace IOAPIC/PIC and calls `signal_msi` instead. A raw level assert
+        // has no target here (inventing a vector would race the guest's own PIC/IOAPIC programming).
+        Err(HvError::Unavailable(format!(
+            "set_irq_line(gsi={gsi}): WHPX has no in-kernel PIC/IOAPIC; use the userspace irqchip path"
+        )))
     }
 
     fn signal_msi(&self, addr: u64, data: u32) -> Result<(), HvError> {
@@ -610,6 +627,29 @@ impl Vm for WhpxVm {
 
     fn set_irqchip_state(&self, _kind: u32, _state: &[u8]) -> Result<(), HvError> {
         Ok(())
+    }
+
+    fn get_clock_state(&self) -> Result<Vec<u8>, HvError> {
+        // Opaque clock blob: the virtual TSC of VP 0 (8 bytes LE), restored before vCPUs resume.
+        let mut reg = WHvX64RegisterTsc;
+        let mut val = WHV_REGISTER_VALUE::default();
+        let hr = unsafe { WHvGetVirtualProcessorRegisters(self.partition, 0, &mut reg, 1, &mut val) };
+        ok("get_clock_state(Tsc)", hr)?;
+        Ok(unsafe { val.Reg64 }.to_le_bytes().to_vec())
+    }
+
+    fn set_clock_state(&self, state: &[u8]) -> Result<(), HvError> {
+        if state.len() != 8 {
+            return Err(HvError::Backend("whpx: bad clock state length".into()));
+        }
+        let tsc = u64::from_le_bytes(state.try_into().unwrap_or([0; 8]));
+        let mut reg = WHvX64RegisterTsc;
+        let mut val = WHV_REGISTER_VALUE::default();
+        val.Reg64 = tsc;
+        let hr = unsafe {
+            WHvSetVirtualProcessorRegisters(self.partition, 0, &mut reg, 1, &val)
+        };
+        ok("set_clock_state(Tsc)", hr)
     }
 
     fn guest_clock_ns(&self) -> Option<u64> {
@@ -1864,10 +1904,15 @@ impl WhpxVcpu {
     fn finish_portio<'a>(&'a mut self, ctx: &WHV_X64_IO_PORT_ACCESS_CONTEXT) -> Result<Exit<'a>, HvError> {
         let access = unsafe { ctx.AccessInfo.AsUINT32 };
         let is_write = access & 1 != 0;
-        let access_size = ((access >> 1) & 7) as u8;
-        let size = (access_size + 1) as usize;
-        let size = size.min(8);
+        // AccessSize is the port width in BYTES (1, 2, 4, or 8); clamp defensively.
+        let size = (((access >> 1) & 7) as usize).clamp(1, 8);
         let port = ctx.PortNumber;
+        let string_op = (access >> 4) & 1 != 0;
+        if string_op {
+            // String I/O (REP INS/OUTS): rare, and each iteration must bump RSI/RDI/RCX; unsupported.
+            tracing::warn!(port, "WHPX: string port I/O unsupported");
+            return Ok(Exit::InternalError("whpx: string port I/O unsupported"));
+        }
         let len = self.instr_len() as u64;
         self.pending_rip = Some(self.exit_ctx.VpContext.Rip + len);
         if is_write {
