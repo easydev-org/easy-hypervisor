@@ -157,7 +157,13 @@ pub(crate) fn multi_base() -> String {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-        .unwrap_or_else(|| "/tmp/easy-hypervisor-multi".to_string())
+        .or_else(|| std::env::var("EHYP_MULTI_BASE").ok())
+        .unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join("easy-hypervisor-multi")
+                .to_string_lossy()
+                .into_owned()
+        })
 }
 
 /// Install the fork backend (`serve --fork`). Once set, dispatch routes VM commands to the child.
