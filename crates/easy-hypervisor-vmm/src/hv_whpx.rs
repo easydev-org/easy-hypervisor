@@ -1859,17 +1859,21 @@ impl VcpuState for WhpxVcpu {
         // crashes WinHvPlatform (same class as the known WHV_REGISTER_VALUE alignment crash).
         let mut buf = AlignedBuf::new(4096, 4096);
         let mut written = 0u32;
-        note_call("WHvGetVirtualProcessorInterruptControllerState2", || format!("vp={}", self.vp_index));
+        // Use the non-deprecated WHvGetVirtualProcessorState(InterruptControllerState2) API:
+        // the deprecated WHvGet/SetVirtualProcessorInterruptControllerState2 family crashes
+        // WinHvPlatform on this Windows build (same as qemu's move to the state API).
+        note_call("WHvGetVirtualProcessorState(Lapic)", || format!("vp={}", self.vp_index));
         let hr = unsafe {
-            WHvGetVirtualProcessorInterruptControllerState2(
+            WHvGetVirtualProcessorState(
                 self.partition,
                 self.vp_index,
+                WHvVirtualProcessorStateTypeInterruptControllerState2,
                 buf.as_mut_ptr() as *mut core::ffi::c_void,
                 buf.len() as u32,
                 &mut written,
             )
         };
-        ok("WHvGetVirtualProcessorInterruptControllerState2", hr)?;
+        ok("WHvGetVirtualProcessorState(Lapic)", hr)?;
         let full: &mut [u8] = buf.as_mut_slice();
         // x2APIC mode stores the flat 32-bit APIC id in register 0x2 (initial APIC id, byte
         // offset 0x20); the machine's LapicState uses xAPIC convention (id << 24).
@@ -1928,16 +1932,17 @@ impl VcpuState for WhpxVcpu {
         }
         wr(full, 0x38, rd(0x38));
         wr(full, 0x3e, rd(0x3e));
-        note_call("WHvSetVirtualProcessorInterruptControllerState2", || format!("vp={}", self.vp_index));
+        note_call("WHvSetVirtualProcessorState(Lapic)", || format!("vp={}", self.vp_index));
         let hr = unsafe {
-            WHvSetVirtualProcessorInterruptControllerState2(
+            WHvSetVirtualProcessorState(
                 self.partition,
                 self.vp_index,
+                WHvVirtualProcessorStateTypeInterruptControllerState2,
                 buf.as_mut_ptr() as *const core::ffi::c_void,
                 buf.len() as u32,
             )
         };
-        ok("WHvSetVirtualProcessorInterruptControllerState2", hr)
+        ok("WHvSetVirtualProcessorState(Lapic)", hr)
     }
 
     fn get_msrs(&mut self, msrs: &mut Msrs) -> Result<usize, HvError> {
