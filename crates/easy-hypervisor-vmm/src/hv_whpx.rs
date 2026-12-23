@@ -1287,6 +1287,18 @@ impl WhpxVcpu {
             } else {
                 out_val = get_reg64(self.partition, self.vp_index, name)?;
             }
+        } else if index == 0x0000_06E0 {
+            // IA32_TSC_DEADLINE: arming the LAPIC timer must reach WHP's in-kernel LAPIC via
+            // WHvX64RegisterTscDeadline. Without it the guest never receives its timer interrupt
+            // (SMP APs stay halted; even a 1-vCPU guest's `sleep` hangs). Clearing (val == 0) is a
+            // no-op: writing 0 during early setup crashed WinHvPlatform on this Windows build.
+            if is_write {
+                if val != 0 {
+                    set_reg64(self.partition, self.vp_index, WHvX64RegisterTscDeadline, val)?;
+                }
+            } else {
+                out_val = get_reg64(self.partition, self.vp_index, WHvX64RegisterTscDeadline).unwrap_or(0);
+            }
         } else if index == 0x02FF {
             // IA32_MTRR_DEF_TYPE: WHP's dedicated MtrrDefType register crashes WinHvPlatform on
             // write (measured 0xC0000005 inside WinHvPlatform.dll), so keep the architectural
