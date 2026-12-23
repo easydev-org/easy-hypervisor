@@ -217,6 +217,7 @@ jobs:
           }
 
           $env:EHYP_CRASH_LOG = "$wd\crash1.txt"
+          $env:EHYP_WHPX_TRACE = "1"
           $p1 = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run","--config","$wd\m.toml","--ctrl-sock",$ep) `
                 -RedirectStandardOutput "$wd\run1.out" -RedirectStandardError "$wd\run1.err" -PassThru -NoNewWindow
           $ok1 = Wait-Serial { param($t) $t -match "EHYP_TICK 3" }
@@ -237,6 +238,7 @@ jobs:
               # Start a NEW process restoring from the snapshot; it must resume the TICK loop past
               # the pre-snapshot counter WITHOUT re-printing EHYP_SNAP_OK (a cold boot would).
               $env:EHYP_CRASH_LOG = "$wd\crash2.txt"
+              $env:EHYP_WHPX_TRACE = "1"
               $p2 = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("run","--config","$wd\m.toml","--restore",$snap) `
                     -RedirectStandardOutput "$wd\run2.out" -RedirectStandardError "$wd\run2.err" -PassThru -NoNewWindow
               $ok2 = Wait-Serial { param($t) $t -match "EHYP_TICK " -and ((Get-LastTick) -gt $pre) } 60

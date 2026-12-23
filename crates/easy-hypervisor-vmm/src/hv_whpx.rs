@@ -1894,6 +1894,16 @@ impl VcpuState for WhpxVcpu {
     fn get_msrs(&mut self, msrs: &mut Msrs) -> Result<usize, HvError> {
         let mut n = 0usize;
         for e in msrs.as_mut_slice().iter_mut() {
+            if matches!(e.index, 0x02FF | 0x00FE | 0x06E0) {
+                // Software-emulated / unsupported WHP registers (see handle_msr).
+                e.data = match e.index {
+                    0x02FF => (1 << 11) | 0x6,
+                    0x00FE => 0x508,
+                    _ => 0,
+                };
+                n += 1;
+                continue;
+            }
             if e.index == 0x02FF {
                 e.data = (1 << 11) | 0x6;
                 n += 1;
