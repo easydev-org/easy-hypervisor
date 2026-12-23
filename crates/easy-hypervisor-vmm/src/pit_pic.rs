@@ -64,6 +64,11 @@ struct PitChan {
     /// OneShot/Count: set when it has fired, so it doesn't re-fire every advance (a real 8254
     /// one-shot stays low after the count expires until reprogrammed).
     fired: bool,
+    /// Output level of this channel (port 0x61 bit5 mirrors channel 2's OUT; Linux calibrates the
+    /// TSC by programming channel 2 in mode 0 and polling that bit until it goes high on terminal
+    /// count). Mode 0/1: low while counting, high after the count expires. Mode 2/3: high (one-shot
+    /// pulse at terminal count is not modelled). Unprogrammed: high after reset (8254 default).
+    out: bool,
 }
 
 impl Default for PitChan {
@@ -79,6 +84,7 @@ impl Default for PitChan {
             write_state: 0,
             write_low: 0,
             fired: false,
+            out: true,
         }
     }
 }
@@ -91,7 +97,6 @@ pub struct PitPic {
     /// (a tight `in 0x40` DELAY loop calls advance with a few hundred ns) truncate `ns*PIT_HZ/1e9` to
     /// 0 so the i8254 counter never decrements and FreeBSD's PIT-based DELAY() spins forever.
     rem_ns: u64,
-    ch0_out: bool,
     /// Free-running counter for unprogrammed channels (so a guest delay() that reads the counter
     /// sees it change even when no divisor was programmed).
     free_run: u16,
@@ -135,7 +140,6 @@ impl PitPic {
             chan: [PitChan::default(); 3],
             acc: 0,
             rem_ns: 0,
-            ch0_out: false,
             free_run: 0,
             pic: [Pic8259::default(); 2],
             eoi_needs_slave: false,
@@ -235,14 +239,18 @@ impl PitPic {
                         let n = 1 + rem / period;
                         remaining = rem % period;
                         c.count = period - remaining;
+                        c.out = true;
                         if ch == 0 {
                             irq0 = n.min(64) as u32;
                         }
                     }
                     PitMode::OneShot | PitMode::Count => {
-                        if ch == 0 && !c.fired {
+                        if !c.fired {
                             c.fired = true;
-                            irq0 = 1;
+                            c.out = true; // terminal count: OUT goes high (port 0x61 bit5)
+                            if ch == 0 {
+                                irq0 = 1;
+                            }
                         }
                         c.count = 0;
                         remaining = 0;
@@ -256,7 +264,6 @@ impl PitPic {
         }
         self.acc = 0;
         if irq0 > 0 {
-            self.ch0_out = true;
             self.set_line(0, true);
         }
         irq0
@@ -378,6 +385,7 @@ impl PitPic {
                     c.count = if v == 0 { 65536 } else { v as u64 };
                     c.fired = false;
                     c.programmed = true;
+                    c.out = matches!(c.mode, PitMode::Rate | PitMode::Square);
                     c.write_state = 0;
                 }
             }
@@ -417,6 +425,7 @@ impl PitPic {
                 let c = &mut self.chan[ch];
                 c.mode = mode;
                 c.fired = false;
+                c.out = matches!(mode, PitMode::Rate | PitMode::Square);
                 match access {
                     1 => {
                         c.write_state = 0;
@@ -522,10 +531,13 @@ impl PitPic {
                 }
             }
             PORT_B => {
-                // bit5 = TIMER2 OUT (mirror of ch0 out is fine for our purposes), bit4 toggles
-                // (refresh) so a two-read delay loop sees a difference.
+                // bit5 = TIMER2 OUT. Linux's PIT-based TSC calibration programs channel 2 in
+                // mode 0 (one-shot) and polls this bit until it rises at terminal count; it must
+                // reflect channel 2, not channel 0 (returning ch0's IRQ state made the kernel
+                // spin forever when channel 0 was not programmed, which is the split-mode boot).
+                // bit4 toggles (refresh) so a two-read delay loop sees a difference.
                 let refresh = ((self.acc >> 4) & 1) as u8;
-                (refresh << 4) | ((self.ch0_out as u8) << 5) | 0x02
+                (refresh << 4) | ((self.chan[2].out as u8) << 5) | 0x02
             }
             PIC1_CMD | PIC2_CMD => {
                 let idx = if port >= PIC2_CMD { 1 } else { 0 };
@@ -714,5 +726,36 @@ mod tests {
             d.advance(1_000_000);
         }
         assert!(d.pending_vector().is_none(), "masked IRQ0 must not deliver");
+    }
+}
+
+#[cfg(test)]
+mod ch2_out_tests {
+    use super::*;
+
+    /// Linux's PIT-based TSC calibration programs channel 2 in mode 0 (one-shot) and polls port
+    /// 0x61 bit5 (TIMER2 OUT) until it rises at terminal count. Before this was modelled, bit5
+    /// mirrored channel 0's IRQ line, which never asserts on a split-irqchip guest that has not
+    /// programmed channel 0 yet -> the kernel spun forever at tsc_init.
+    #[test]
+    fn channel2_out_pulses_high_at_terminal_count_for_tsc_calibration() {
+        let mut d = PitPic::new();
+        // Linux: outb((inb(0x61) & ~0x02) | 0x01, 0x61); outb(0xb0, 0x43); outb(latch lo, 0x42); ...
+        d.write(PORT_B, 0x01);
+        d.write(PIT_CMD, 0xb0); // ch2, lobyte/hibyte, mode 0 (interrupt on terminal count)
+        assert_eq!(d.read(PORT_B) & 0x20, 0, "counting: OUT low");
+        let latch: u16 = 0xffff; // ~54.9 ms
+        d.write(PIT_CH2, (latch & 0xff) as u8);
+        d.write(PIT_CH2, (latch >> 8) as u8);
+        assert_eq!(d.read(PORT_B) & 0x20, 0, "loaded: OUT still low");
+        d.advance(10_000_000);
+        assert_eq!(d.read(PORT_B) & 0x20, 0, "10 ms of 55 ms: still low");
+        d.advance(50_000_000);
+        assert_eq!(d.read(PORT_B) & 0x20, 0x20, "terminal count: OUT high");
+        // A fresh channel 0 periodic program must not disturb channel 2's OUT.
+        d.write(PIT_CMD, 0x34);
+        d.write(PIT_CH0, 0x10);
+        d.write(PIT_CH0, 0x00);
+        assert_eq!(d.read(PORT_B) & 0x20, 0x20, "ch2 OUT independent of ch0");
     }
 }
