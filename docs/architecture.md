@@ -1644,14 +1644,26 @@ PIC/IOAPIC/PIT（与 KVM split-irqchip 同一条路径），WHP LAPIC 用 x2APIC
 
 **实测证据**
 
-- Windows `windows-latest`（Windows Server 2025，AMD 宿主）：`.github/workflows/whpx-boot.yml`，
-  run `51325731586`（commit `caf3c77`；同形态的 `51324784219`/`466c41d` 亦通过）**通过**：MSVC release 构建 `ehyp.exe`、从 GHCR 拉取
-  microvm bzImage、以 `hypervisor = "whpx"` 启动、guest 启动日志到 `kvm-clock` + `tsc: Detected
-  2596.145 MHz processor`，用户态输出
-  `EHYP_SMOKE_OK` / `WHPX guest userspace: Linux (none) 7.3.7 ... x86_64 GNU/Linux` 并 ACPI 关机。
-  串口输出见该 run 的 `whpx-boot-logs` artifact（`serial.log` 192 字节）。
+- Windows `windows-latest`（Windows Server 2025）：`.github/workflows/whpx-boot.yml`，run
+  `51339636370`（commit `c38957b`）**三条 smoke 全通过**：
+  - base（1 vCPU）：串口 `EHYP_SMOKE_OK` / `WHPX guest userspace: Linux (none) 7.3.7 ... x86_64
+    GNU/Linux`；
+  - SMP（2 vCPU）：guest `EHYP_SMP_CPUS=2` / `EHYP_SMP_OK 2`（`/proc/cpuinfo` 两个 processor），
+    内核日志 `smp: Brought up 1 node, 2 CPUs`；
+  - virtio-blk（microvm + `disk = 16 MiB raw`）：guest 枚举 `/dev/vda` 并读首扇区
+    `EHYP_BLK_OK WHPX_VIRTIO_BLK_OK`。
+  三条用例共用 `scripts/whpx-smoke.ps1`（启动/轮询串口/失败打印/超时 kill）。提交 `c38957b` 之前
+  的 `51325731586`（`caf3c77`）已通过 base 用例。
+- 本轮 SMP/磁盘 smoke 暴露并修复的 WHPX 语义缺陷：
+  - `WHV_INTERNAL_ACTIVITY_REGISTER` 位序：`StartupSuspend=bit0, HaltSuspend=bit1, IdleSuspend=bit2`
+    （原实现写反，AP 以 UNINITIALIZED 创建后停在 HaltSuspend，收不到 INIT/SIPI）；
+  - **不声明 TSC-deadline**：`WHvX64RegisterTscDeadline` 在运行期写返回 `WHV_E_INVALID_REGISTER_VALUE
+    (0xc0350005)`，reset 期写 0 会让 WinHvPlatform 崩溃（`0xC0000005`）；`tsc_deadline_timer()`
+    改为 false，Linux 走 WHP 内核模拟的标准 LAPIC timer（LVT timer），KVM 的 TSC-deadline 属专属
+    优化，语义降级为 APIC timer；
+  - 启动用 `initcall_debug` 会因 WHPX 每次 PIO 退出很慢而把 120s 超时耗尽（不是 guest 卡住）。
 - Linux：`cargo test --workspace --locked --all-targets` 全通过（411+34+16+13+11）；`ci` run
-  `51325731680` success、`kvm-boot` run `51325731605` success（含 split irqchip / sandbox / hot-restart /
+  `51339636388` success、`kvm-boot` run `51339636653` success（含 split irqchip / sandbox / hot-restart /
   soak 全部 steps）；`cargo build --release -p easy-hypervisor-cli` 0 warning。
 - Windows 交叉检查：`cargo check --workspace --target x86_64-pc-windows-gnu` 0 error 0 warning。
 - 平台明确不支持（在 Windows 上报平台原因而非静默消失）：io_uring blk worker（退回同步 virtio-blk）、
