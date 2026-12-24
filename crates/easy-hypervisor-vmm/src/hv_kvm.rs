@@ -316,27 +316,31 @@ impl Vm for KvmVm {
         let efd = evfd_from_fd(fd)?;
         self.inner.vm.unregister_irqfd(&efd, gsi).map_err(hv)
     }
-    fn register_ioevent(&self, fd: RawFd, addr: IoEventAddr, datamatch: u32) -> Result<(), HvError> {
+    fn register_ioevent(&self, fd: RawFd, addr: IoEventAddr, datamatch: u32, len: u8) -> Result<(), HvError> {
         let efd = evfd_from_fd(fd)?;
         let a = match addr {
             IoEventAddr::Pio(p) => kvm_ioctls::IoEventAddress::Pio(p),
             IoEventAddr::Mmio(m) => kvm_ioctls::IoEventAddress::Mmio(m),
         };
-        self.inner
-            .vm
-            .register_ioevent(&efd, &a, datamatch)
-            .map_err(hv)
+        // kvm-ioctls derives the match length from the datamatch type, so pick the Rust type whose
+        // width equals the guest access width (2 = virtio-pci Queue Notify, 4 = virtio-mmio).
+        match len {
+            2 => self.inner.vm.register_ioevent(&efd, &a, datamatch as u16).map_err(hv),
+            4 => self.inner.vm.register_ioevent(&efd, &a, datamatch).map_err(hv),
+            other => Err(HvError::Backend(format!("ioeventfd: unsupported match length {other}"))),
+        }
     }
-    fn unregister_ioevent(&self, fd: RawFd, addr: IoEventAddr, datamatch: u32) -> Result<(), HvError> {
+    fn unregister_ioevent(&self, fd: RawFd, addr: IoEventAddr, datamatch: u32, len: u8) -> Result<(), HvError> {
         let efd = evfd_from_fd(fd)?;
         let a = match addr {
             IoEventAddr::Pio(p) => kvm_ioctls::IoEventAddress::Pio(p),
             IoEventAddr::Mmio(m) => kvm_ioctls::IoEventAddress::Mmio(m),
         };
-        self.inner
-            .vm
-            .unregister_ioevent(&efd, &a, datamatch)
-            .map_err(hv)
+        match len {
+            2 => self.inner.vm.unregister_ioevent(&efd, &a, datamatch as u16).map_err(hv),
+            4 => self.inner.vm.unregister_ioevent(&efd, &a, datamatch).map_err(hv),
+            other => Err(HvError::Backend(format!("ioeventfd: unsupported match length {other}"))),
+        }
     }
 
     fn set_msi_route(&self, gsi: u32, addr: u64, data: u32) -> Result<(), HvError> {

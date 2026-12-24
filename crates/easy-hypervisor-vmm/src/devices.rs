@@ -407,7 +407,7 @@ impl Devices {
                 continue;
             }
             let Ok(efd) = crate::sys::event_from_raw(dup) else { continue; };
-            let r = ctx.vm.register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), datamatch);
+            let r = ctx.vm.register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), datamatch, 2);
             match r {
                 Ok(()) => {
                     tracing::info!(dev = key.0, addr = format!("{addr:#x}"), datamatch, "vhost-user ioeventfd registered");
@@ -430,7 +430,7 @@ impl Devices {
         { let _ = ctx; for (key, _efd) in self.vhost_ioeventfds.drain(..) { let _ = key; } self.vhost_ioevent_done.clear(); return; }
         for (key, efd) in self.vhost_ioeventfds.drain(..) {
             let addr = key.2;
-            let _ = ctx.vm.unregister_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), key.3);
+            let _ = ctx.vm.unregister_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), key.3, 2);
             tracing::info!(dev = key.0, addr = format!("{addr:#x}"), "vhost-user ioeventfd unregistered");
         }
         self.vhost_ioevent_done.clear();

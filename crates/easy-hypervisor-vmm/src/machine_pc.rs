@@ -678,11 +678,14 @@ impl MicroVm {
                         } else {
                             // One device shape (qemu virtio-vga): 8 MiB VGA VRAM BAR0 (RAM-backed when
                             // configured), modern windows + DISPI/legacy VGA on BAR2, MSI-X on BAR4,
-                            // VGA option ROM. The PCI class follows the firmware/`vga_compat`:
-                            // OVMF's Virtio10Dxe requires 0x0380; SeaBIOS and Android/macOS want 0x0300.
+                            // VGA option ROM. The PCI class follows `virtio-vga`/`vga_compat`:
+                            // 0x0300 + SeaVGABIOS ROM for virtio-vga / Android / macOS; 0x0380 with no
+                            // ROM for plain virtio-gpu (OVMF's Virtio10Dxe needs 0x0380, and a BIOS
+                            // guest like Redox that drives virtio-gpud itself must NOT get a VGA BIOS:
+                            // MEASURED, forcing the 0x0300+ROM shape for every BIOS guest made Redox
+                            // spin in SeaVGABIOS "VBE mode info request: 406a" and never reach login).
                             let vga_class = disp.device == DisplayDevice::VirtioVga
-                                || disp.vga_compat
-                                || fw.is_bios();
+                                || disp.vga_compat;
                             let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, vga_class);
                             pc_display_fb = Some(gpu.shared_fb());
                             let p = layout.plan.require("virtio-gpu")?;
@@ -1628,8 +1631,7 @@ impl MicroVm {
                             }
                         } else {
                             let vga_class = disp.device == DisplayDevice::VirtioVga
-                                || disp.vga_compat
-                                || config.firmware.as_ref().map(|f| f.resolve().is_bios()).unwrap_or(false);
+                                || disp.vga_compat;
                             let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, vga_class);
                             pc_display_fb = Some(gpu.shared_fb());
                             let p = layout.plan.require("virtio-gpu")?;

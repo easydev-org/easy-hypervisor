@@ -190,12 +190,15 @@ pub trait Vm: Send + Sync {
     fn unregister_irqfd(&self, _fd: RawFd, _gsi: u32) -> Result<(), HvError> {
         Err(HvError::Unavailable("unregister_irqfd".into()))
     }
-    /// Register an eventfd as an ioeventfd: guest access to `addr` with `datamatch` signals it.
+    /// Register an eventfd as an ioeventfd: a guest write to `addr` of `len` bytes (2 or 4)
+    /// whose value equals `datamatch` signals it. `len` must match the guest's access width:
+    /// virtio-mmio QUEUE_NOTIFY is a 4-byte write, virtio-pci modern Queue Notify is a 2-byte
+    /// write (an ioeventfd with the wrong width never matches and the guest hangs).
     /// Takes ownership of `fd`.
-    fn register_ioevent(&self, _fd: RawFd, _addr: IoEventAddr, _datamatch: u32) -> Result<(), HvError> {
+    fn register_ioevent(&self, _fd: RawFd, _addr: IoEventAddr, _datamatch: u32, _len: u8) -> Result<(), HvError> {
         Err(HvError::Unavailable("register_ioevent".into()))
     }
-    fn unregister_ioevent(&self, _fd: RawFd, _addr: IoEventAddr, _datamatch: u32) -> Result<(), HvError> {
+    fn unregister_ioevent(&self, _fd: RawFd, _addr: IoEventAddr, _datamatch: u32, _len: u8) -> Result<(), HvError> {
         Err(HvError::Unavailable("unregister_ioevent".into()))
     }
     /// Add/replace an MSI route for `gsi` (`addr`/`data`). The VM keeps the full dynamic route table
