@@ -112,6 +112,18 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 23（2026-12-24）— packed virtio-blk 后端同步（快照/迁移 I/O 收尾）**：
+> - 根因：`virtio_pci_blk` 协商 `VIRTIO_F_RING_PACKED` 后只改了自己的 `Queue`，**没有把 packed 布局推给 io_uring worker**；worker
+>   私有 Ring 仍是 split，按 split 解析 guest 的 packed ring（avail/used 游标错乱、永不完成）。旧 kernel 或尚未协商 packed
+>   的早期启动窗口里 guest 走 split，所以此前只在登录点后或部分场景暴露。
+> - 修复：`SetDriverFeatures` 置 packed 位后立即 `set_geometry_to(worker)`/`publish_geom_proc()`；worker 每批把私有 Ring 的
+>   packed 游标（avail_idx/wrap、used_idx/wrap）持续同步到共享 `parked_cursors`（及子进程 `BackendCtrl.parked_*`），
+>   `prepare_snapshot` 把它们写入 transport 队列供快照；`hold` 检查移到 `ready` 门控之前（早期启动点快照队列尚未 ready 时
+>   也能 park，不再超时后丢游标）。
+> - 实测 Ubuntu 24.04 q35：早启动点（Linux version 处）快照恢复后 ext4 根盘成功挂载、systemd 启动（仅剩 udev 对
+>   `/dev/disk/by-label/BOOT` 的等待超时，与镜像/udev 时序相关）；登录点 live migration 仍为 2 轮 pre-copy、约 52 脏页、
+>   meta 12629B、停机 30ms，目的端登录进 shell 输出 `MIGRATED_SHELL_OK`。
+>
 > **Round 22（2026-12-24）— 快照/迁移后块设备 I/O 修复（Ubuntu q35 实测）**：用 Ubuntu 24.04 minimal cloudimg
 > （q35+OVMF，非 FileOS）复现 `--restore`/迁移后客机停在早期启动：根因是 virtio-blk 的异步 io_uring 后端在快照/迁移
 > 时没有暂停（quiesce），在途请求 + 已发布未消费的 avail 条目在快照里不一致；且恢复后 worker 以空队列起机、packed

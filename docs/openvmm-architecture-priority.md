@@ -152,7 +152,9 @@ launch vm1 → list → state(running) → inspect(设备/vCPU) → stop，guest
   `{"command":"migrate","endpoint":"unix:/path"}`。实测 microvm 256MiB：downtime 25-30ms、meta 7.5KB、终轮 45-91 页，
   目的端 tick 3→9 连续无 fault。**块设备**：快照/迁移前 virtio-blk 异步后端 quiesce（排空在途 I/O + 已发布 avail
   并 park），恢复时推送队列几何 + packed 游标 + 未确认完成标志，修复恢复后磁盘请求挂死；Ubuntu 24.04 q35 login 点
-  live migration（2 轮预拷贝、25ms 停机）目的端可进 shell。未接 vhost-user `SET_LOG_BASE`/`SET_LOG_FD`（in-process 设备状态可迁移）。
+  live migration（2 轮预拷贝、25-30ms 停机）目的端可进 shell。packed 协商后同步把队列布局推给异步后端，worker 私有 Ring
+  的 packed 游标持续同步到共享快照位置，早期启动点快照恢复也能重新挂载 ext4 根盘。未接 vhost-user `SET_LOG_BASE`/`SET_LOG_FD`
+  （in-process 设备状态可迁移）。
 
 ## 一页结论
 

@@ -847,6 +847,12 @@ impl VirtioPciBlk {
                     }
                     if any {
                         tracing::info!("virtio-pci-blk: VIRTIO_F_RING_PACKED negotiated");
+                        // The async backend must learn the packed layout too: its private ring is
+                        // otherwise split and parses the guest's packed ring as split (garbage
+                        // avail/used cursors, no completions).
+                        if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); }
+                        #[cfg(unix)]
+                        self.publish_geom_proc();
                     }
                 }
             }
@@ -1052,6 +1058,12 @@ impl VirtioPciBlk {
             if !w.quiesce(std::time::Duration::from_secs(2)) {
                 tracing::warn!("virtio-pci-blk: worker quiesce timed out before snapshot");
             }
+            if self.queues[0].packed {
+                let (a, aw, u, uw) = w.parked_packed_cursors();
+                let q = &mut self.queues[0];
+                q.avail_idx = a; q.avail_wrap = aw;
+                q.used_idx = u; q.used_wrap = uw;
+            }
         }
         #[cfg(unix)]
         if let Some(p) = self.blk_proc.as_ref() {
@@ -1059,6 +1071,12 @@ impl VirtioPciBlk {
             p.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);
             if !p.quiesce(std::time::Duration::from_secs(2)) {
                 tracing::warn!("virtio-pci-blk: backend process quiesce timed out before snapshot");
+            }
+            if self.queues[0].packed {
+                let (a, aw, u, uw) = p.parked_packed_cursors();
+                let q = &mut self.queues[0];
+                q.avail_idx = a; q.avail_wrap = aw;
+                q.used_idx = u; q.used_wrap = uw;
             }
         }
     }

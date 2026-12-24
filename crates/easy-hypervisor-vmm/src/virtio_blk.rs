@@ -250,6 +250,10 @@ impl VirtioBlkMmio {
             if !w.quiesce(std::time::Duration::from_secs(2)) {
                 tracing::warn!("virtio-blk: worker quiesce timed out before snapshot");
             }
+            if self.queues[0].packed {
+                let (a, aw, u, uw) = w.parked_packed_cursors();
+                self.queues[0].set_packed_cursors(a, aw, u, uw);
+            }
         }
         #[cfg(unix)]
         if let Some(p) = self.blk_proc.as_ref() {
@@ -257,6 +261,10 @@ impl VirtioBlkMmio {
             p.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);
             if !p.quiesce(std::time::Duration::from_secs(2)) {
                 tracing::warn!("virtio-blk: backend process quiesce timed out before snapshot");
+            }
+            if self.queues[0].packed {
+                let (a, aw, u, uw) = p.parked_packed_cursors();
+                self.queues[0].set_packed_cursors(a, aw, u, uw);
             }
         }
     }
