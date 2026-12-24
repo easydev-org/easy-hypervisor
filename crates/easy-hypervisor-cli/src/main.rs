@@ -370,6 +370,16 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // Unified EHYP-IPC/1 local control socket for the leader process: in --fork/--multi the leader
     // itself has no in-process VM, so this is where local IPC clients talk to the control plane
     // (same JSON payloads as POST /api/command, multiplexed frames with request ids + cancel).
+    // Propagate an explicit --ctrl-listen/--ctrl-token to VM child processes in --fork mode (the
+    // child's `run` reads these env vars, falling back to `[display] ctrl`).
+    if fork && !multi {
+        if let Some(a) = ctrl_listen.as_deref() {
+            std::env::set_var("EHYP_CTRL_LISTEN", a);
+        }
+        if !ctrl_token.is_empty() {
+            std::env::set_var("EHYP_CTRL_TOKEN", &ctrl_token);
+        }
+    }
     if fork || multi {
         let endpoint = control_sock.clone().unwrap_or_else(|| {
             if multi {
@@ -391,7 +401,12 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     tracing::info!(addr = %d.addr, "easy-hypervisor serve: control API listening (POST /api/command, GET /api/state, /api/screen.png)");
     // ehctrl cloud-desktop control protocol: WebSocket at /ctrl (+ minimal UI at /ctrl-ui), served
     // on the dedicated --ctrl-listen address (in-process VM only; --fork/--multi have no local VM).
-    if let Some(ctrl_addr) = ctrl_listen.as_deref() {
+    let ctrl_ep = ctrl::resolve_endpoint(
+        ctrl_listen.as_deref(),
+        &ctrl_token,
+        config.as_ref().and_then(|c| c.display.as_ref()),
+    );
+    if let Some((ctrl_addr, token)) = ctrl_ep.as_ref() {
         match &control {
             Some(ctl) => {
                 let backend = std::sync::Arc::new(ctrl::VmBackend::from_control(
@@ -401,21 +416,18 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
                         .map(|c| format!("{:?}", c.machine).to_lowercase())
                         .unwrap_or_else(|| "easy-hypervisor".to_string()),
                 ));
-                let cfg = easy_hypervisor_vmm::ctrl::CtrlConfig {
-                    control_token: ctrl_token.clone(),
-                    server_name: "easy-hypervisor".to_string(),
-                    tile: 64,
-                    default_fps: 30,
-                    default_bitrate: 8_000_000,
-                    codec: 0, // auto: H.264 when built with ctrl-h264, else raw BGRA
-                    keyint: 60,
-                };
-                match ctrl::spawn_ctrl_listener(ctrl_addr, backend, cfg) {
+                match ctrl::start_listener(ctrl_addr, backend, token, "easy-hypervisor") {
                     Ok(a) => tracing::info!(addr = %a, "ehctrl control listener (ws /ctrl, UI /ctrl-ui)"),
                     Err(e) => tracing::warn!(err = %e, addr = %ctrl_addr, "ehctrl listener bind failed"),
                 }
             }
-            None => tracing::warn!("--ctrl-listen given but no in-process VM (--fork/--multi): ehctrl not started"),
+            None => {
+                // In --fork/--multi mode each VM's ehctrl listener is started by its supervisor
+                // thread (per-VM backend), so there is nothing to do in the leader here.
+                if !fork && !multi {
+                    tracing::warn!(addr = %ctrl_addr, "ehctrl requested but no in-process VM");
+                }
+            }
         }
     }
     tracing::info!("ready");
@@ -585,7 +597,7 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
 
 fn print_usage() {
     println!(
-        "easy-hypervisor — a KVM microvm/pc daemon\n\nUSAGE:\n  easy-hypervisor run --config machine.toml [--no-boot]\n  easy-hypervisor supervise --config machine.toml   # leader + isolated VM child (fault isolation)\n  easy-hypervisor serve --config machine.toml --listen 127.0.0.1:8080   # HTTP control plane\n  easy-hypervisor agent --host <guest-ip> exec|get|put|ls|rm|shutdown|health ...\n"
+        "easy-hypervisor — a KVM microvm/pc daemon\n\nUSAGE:\n  easy-hypervisor run --config machine.toml [--no-boot]\n  easy-hypervisor supervise --config machine.toml   # leader + isolated VM child (fault isolation)\n  easy-hypervisor serve --config machine.toml --listen 127.0.0.1:8080   # HTTP control plane\n  easy-hypervisor serve --config machine.toml --ctrl-listen 127.0.0.1:18080  # ehctrl WebSocket UI (/ctrl-ui)\n  easy-hypervisor run --config machine.toml [--ctrl-listen ADDR] [--ctrl-token TOKEN]\n  easy-hypervisor agent --host <guest-ip> exec|get|put|ls|rm|shutdown|health ...\n"
     );
 }
 
@@ -652,6 +664,8 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     let mut agent_sock_override: Option<String> = None;
     let mut restore_path: Option<String> = None;
     let mut migration_listen: Option<String> = None;
+    let mut ctrl_listen: Option<String> = None;
+    let mut ctrl_token = String::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -669,6 +683,13 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             // Live migration destination: listen for the source's page stream + meta snapshot.
             "--migration-listen" => {
                 migration_listen = Some(it.next().ok_or_else(|| anyhow::anyhow!("--migration-listen needs a value"))?)
+            }
+            // ehctrl cloud-desktop listener overrides (also settable via `[display] ctrl`).
+            "--ctrl-listen" => {
+                ctrl_listen = Some(it.next().ok_or_else(|| anyhow::anyhow!("--ctrl-listen needs a value"))?)
+            }
+            "--ctrl-token" => {
+                ctrl_token = it.next().ok_or_else(|| anyhow::anyhow!("--ctrl-token needs a value"))?
             }
             // DATA-PLANE agent channel: the VM child (this process) owns the guest-facing TCP
             // listener and the live session, and serves the leader over <work_dir>/agent.sock.
@@ -775,6 +796,30 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 }
             }
             None => tracing::warn!("display configured but no framebuffer is available"),
+        }
+    }
+    // ehctrl cloud-desktop channel (preferred over VNC; VNC above stays as compatibility fallback).
+    // Endpoint: --ctrl-listen > env (propagated from `serve --fork`) > [display] ctrl.
+    let env_ctrl_listen = std::env::var("EHYP_CTRL_LISTEN").ok();
+    let env_ctrl_token = std::env::var("EHYP_CTRL_TOKEN").unwrap_or_default();
+    let ctrl_ep = ctrl::resolve_endpoint(
+        ctrl_listen.as_deref().or(env_ctrl_listen.as_deref()),
+        if !ctrl_token.is_empty() { &ctrl_token } else { &env_ctrl_token },
+        config.display.as_ref(),
+    );
+    if let Some((addr, token)) = ctrl_ep {
+        let backend = std::sync::Arc::new(ctrl::VmBackend::from_parts(
+            vm.display_fb(),
+            vm.hid_queue(),
+            vm.input_queue(),
+            vm.control(),
+            vm.devices_handle(),
+            vm.snd_tap(),
+            format!("{:?}", config.machine).to_lowercase(),
+        ));
+        match ctrl::start_listener(&addr, backend, &token, "easy-hypervisor") {
+            Ok(a) => tracing::info!(addr = %a, "ehctrl control listener (ws /ctrl, UI /ctrl-ui)"),
+            Err(e) => tracing::warn!(err = %e, addr = %addr, "ehctrl listener bind failed"),
         }
     }
     if let Some(sh) = &config.share {

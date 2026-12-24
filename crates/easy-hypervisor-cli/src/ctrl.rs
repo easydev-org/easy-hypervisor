@@ -45,6 +45,23 @@ impl VmBackend {
     }
 }
 
+impl VmBackend {
+    /// Build a backend directly from a running `MicroVm` (used by the standalone `run` process,
+    /// which does not go through the daemon's `VmControl`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        fb: Option<SharedFb>,
+        hid: Option<HidQueue>,
+        input: Arc<std::sync::Mutex<VecDeque<InputEvent>>>,
+        ctl: Arc<easy_hypervisor_vmm::control::VmContext>,
+        devices: Arc<std::sync::Mutex<easy_hypervisor_vmm::Devices>>,
+        snd_tap: Option<Arc<std::sync::Mutex<easy_hypervisor_vmm::virtio_snd::PcmTap>>>,
+        name: String,
+    ) -> Self {
+        VmBackend { fb, hid, input, ctl, devices, snd_tap, name }
+    }
+}
+
 impl CtrlBackend for VmBackend {
     fn framebuffer(&self) -> Option<SharedFb> {
         self.fb.clone()
@@ -206,6 +223,49 @@ pub(crate) fn serve_ws_session(mut s: TcpStream, req: &WsRequest, backend: Arc<d
     }
 }
 
+/// Build the `CtrlConfig` for a VM from defaults + optional token.
+pub(crate) fn default_config(token: &str) -> CtrlConfig {
+    CtrlConfig {
+        control_token: token.to_string(),
+        server_name: "easy-hypervisor".to_string(),
+        tile: 64,
+        default_fps: 30,
+        default_bitrate: 8_000_000,
+        codec: 0, // auto: H.264 when built with ctrl-h264, else raw BGRA
+        keyint: 60,
+    }
+}
+
+/// Resolve the ehctrl listen endpoint + token from CLI overrides and `[display] ctrl` config.
+pub(crate) fn resolve_endpoint(
+    cli_listen: Option<&str>,
+    cli_token: &str,
+    display: Option<&easy_hypervisor_config::Display>,
+) -> Option<(String, String)> {
+    let listen = cli_listen
+        .map(|s| s.to_string())
+        .or_else(|| display.and_then(|d| d.ctrl.clone()))?;
+    let token = if !cli_token.is_empty() {
+        cli_token.to_string()
+    } else {
+        display.and_then(|d| d.ctrl_token.clone()).unwrap_or_default()
+    };
+    Some((listen, token))
+}
+
+/// Start the ehctrl listener for an arbitrary `CtrlBackend` (in-process VM, child VM, or a
+/// superviser-side backend that relays to a child over IPC).
+pub(crate) fn start_listener(
+    listen: &str,
+    backend: Arc<dyn CtrlBackend>,
+    token: &str,
+    server_name: &str,
+) -> std::io::Result<std::net::SocketAddr> {
+    let mut cfg = default_config(token);
+    cfg.server_name = server_name.to_string();
+    spawn_ctrl_listener(listen, backend, cfg)
+}
+
 /// Start a dedicated `--ctrl-listen <addr>` server for one VM backend. `GET /ctrl` upgrades to a
 /// control session; `GET /ctrl-ui` serves the minimal browser UI.
 pub(crate) fn spawn_ctrl_listener(listen: &str, backend: Arc<dyn CtrlBackend>, cfg: CtrlConfig) -> std::io::Result<std::net::SocketAddr> {
@@ -249,4 +309,36 @@ pub(crate) fn spawn_ctrl_listener(listen: &str, backend: Arc<dyn CtrlBackend>, c
         }
     });
     Ok(addr)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_endpoint_prefers_cli_over_config() {
+        let d = easy_hypervisor_config::Display {
+            device: easy_hypervisor_config::DisplayDevice::VirtioGpu,
+            vnc: None,
+            ctrl: Some("127.0.0.1:18080".into()),
+            ctrl_token: Some("cfg".into()),
+            width: 1024,
+            height: 768,
+            vga_compat: false,
+            vgabios: None,
+            backend: "in-process".into(),
+            socket: None,
+            ramfb: false,
+            sercon: false,
+        };
+        let (a, t) = resolve_endpoint(Some("127.0.0.1:19000"), "cli", Some(&d)).unwrap();
+        assert_eq!(a, "127.0.0.1:19000");
+        assert_eq!(t, "cli");
+        let (a, t) = resolve_endpoint(None, "", Some(&d)).unwrap();
+        assert_eq!(a, "127.0.0.1:18080");
+        assert_eq!(t, "cfg");
+        assert!(resolve_endpoint(None, "tok", None).is_none());
+        assert!(resolve_endpoint(Some("127.0.0.1:1"), "", Some(&d)).is_some());
+    }
 }

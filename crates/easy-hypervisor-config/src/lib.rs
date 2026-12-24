@@ -446,6 +446,14 @@ pub struct Display {
     /// is still available through `/api/screen.png` when serving).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vnc: Option<String>,
+    /// ehctrl cloud-desktop listen address (WebSocket `/ctrl` + browser UI `/ctrl-ui`), e.g.
+    /// `127.0.0.1:18080`. The preferred remote-desktop channel; VNC stays available as a
+    /// compatibility fallback if `vnc` is also set. `--ctrl-listen` overrides this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctrl: Option<String>,
+    /// ehctrl CONTROL token; empty/absent disables auth (every connection is CONTROL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctrl_token: Option<String>,
     #[serde(default = "default_width")]
     pub width: u32,
     #[serde(default = "default_height")]
@@ -1969,6 +1977,15 @@ impl MachineConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_ctrl_config_parses() {
+        let toml = "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\n[display]\nctrl = \"127.0.0.1:18080\"\nctrl_token = \"secret\"\n";
+        let cfg = MachineConfig::from_toml(toml).unwrap();
+        let d = cfg.display.unwrap();
+        assert_eq!(d.ctrl.as_deref(), Some("127.0.0.1:18080"));
+        assert_eq!(d.ctrl_token.as_deref(), Some("secret"));
+    }
 
     #[test]
     fn machine_presets_fill_defaults_and_explicit_fields_win() {

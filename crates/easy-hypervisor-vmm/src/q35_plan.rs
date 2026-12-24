@@ -378,6 +378,8 @@ mod tests {
             display: display.map(|device| Display {
                 device,
                 vnc: Some("127.0.0.1:5900".into()),
+                ctrl: None,
+                ctrl_token: None,
                 width: 1024,
                 height: 768,
                 vga_compat: false,

@@ -209,6 +209,19 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 24（2026-12-24）— 合并 feat/ctrl（ehctrl 云桌面协议）并接入 run/serve/--fork/supervise**：
+> - 合并 `origin/feat/ctrl`（`42e236c`，9 commits）到 main：WebSocket `/ctrl` + `/ctrl-ui`、OpenH264 H.264（`ctrl-h264`）、
+>   virtio-snd PCM tap + Opus（`ctrl-opus`，默认开启）、`CtrlSession`/`CtrlBackend`/`WsServer`。冲突仅在
+>   `crates/easy-hypervisor-cli/src/main.rs`（保留 main 的 `--control-sock`/leader `control.sock` + feat/ctrl 的
+>   `--ctrl-listen`/`--ctrl-token` 与 `control.clone()`）；`kvm-boot.yml` 补 `musl-tools nasm`（musl 静态构建编 OpenH264/Opus）。
+> - 接线扩到所有入口：`run`、`serve`（in-process）、`serve --fork`、`supervise` 子进程（`run` 支持 `--ctrl-listen`/
+>   `--ctrl-token`，以及 `[display] ctrl` / `ctrl_token` 配置；`serve --fork` 把显式参数经 `EHYP_CTRL_LISTEN`/
+>   `EHYP_CTRL_TOKEN` 传给子进程）。VNC 保留为兼容回退（`[display] vnc`）；`docs/configuration.md`、`--help`、
+>   `docs/ctrl-protocol.md` 同步。
+> - 实测（kvmdev-async，q35+OVMF Linux）：`[display] ctrl` 启动 `run` 后 `/ctrl-ui`=200、WS `/ctrl` 101 + `ehctrl.v1`
+>   子协议、收到 Hello 帧；`serve --fork` 下子进程同样监听 `/ctrl-ui`=200。
+> - 验证：workspace 全过（vmm 464 / cli 22 / config 19 / fuzz 11 / 34）；release 0 warning；Windows check。
+>
 > **Round 23（2026-12-24）— packed virtio-blk 后端同步（快照/迁移 I/O 收尾）**：
 > - 根因：`virtio_pci_blk` 协商 `VIRTIO_F_RING_PACKED` 后只改了自己的 `Queue`，**没有把 packed 布局推给 io_uring worker**；worker
 >   私有 Ring 仍是 split，按 split 解析 guest 的 packed ring（avail/used 游标错乱、永不完成）。旧 kernel 或尚未协商 packed

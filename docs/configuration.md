@@ -54,7 +54,15 @@ controller = "ahci"
 [display]
 device = "stdvga"
 vnc = "127.0.0.1:5900"
+# ehctrl cloud-desktop channel (WebSocket /ctrl + browser UI /ctrl-ui; preferred over VNC):
+ctrl = "127.0.0.1:18080"
+# ctrl_token = "secret"            # CONTROL token; omit = auth off (everyone CONTROL)
 ```
+
+`ehctrl` (protocol: `docs/ctrl-protocol.md`) streams the VM's framebuffer as H.264 (OpenH264,
+WebCodecs in the browser), virtio-snd playback as Opus (WebAudio) and forwards keyboard/mouse to
+xHCI HID + virtio-input. It is served for `run`, `serve` (in-process), `serve --fork` and
+`supervise` (per-VM child). VNC (`[display] vnc`) remains as a compatibility fallback.
 
 ### 3. ACPI quirks + timer tick
 
@@ -133,6 +141,8 @@ device = "virtio-gpu"            # virtio-gpu | virtio-vga | stdvga | none
                                  # 0x0380 by default (OVMF Virtio10Dxe GOP), 0x0300 for virtio-vga /
                                  # vga_compat=true / BIOS firmware (SeaBIOS vgabios, Android, macOS).
 vnc = "127.0.0.1:5900"           # omit for headless / screen.png only
+# ctrl = "127.0.0.1:18080"       # ehctrl WebSocket /ctrl + /ctrl-ui (replaces VNC as the preferred channel)
+# ctrl_token = ""                # ehctrl CONTROL token; empty = auth disabled
 width = 1024
 height = 768
 vga_compat = false               # force virtio-gpu class 0x0300 (BlissOS/Android, macOS)

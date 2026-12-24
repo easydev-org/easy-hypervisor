@@ -1,6 +1,6 @@
 # easy-hypervisor 云桌面控制协议（`ehctrl` / `ech://`）
 
-> 状态：**M1 + M3（H.264）已实现（feat/ctrl 分支，2026-12）**；M1 = raw BGRA + 输入/截图/鉴权，M3 = OpenH264 Annex-B + WebCodecs 解码（feature `ctrl-h264`，启用后只发 H.264，不做 raw 回退），M4 = virtio-snd PCM tap + Opus（feature `ctrl-opus`）+ WebAudio；无 token 时 auth 关闭、连接即 CONTROL。目标：为 ehyp 设计一个全新的云桌面（远程显示 +
+> 状态：**M1 + M3 + M4 已合并到 main（2026-12-24）**；M1 = raw BGRA + 输入/截图/鉴权，M3 = OpenH264 Annex-B + WebCodecs 解码（feature `ctrl-h264`，启用后只发 H.264，不做 raw 回退），M4 = virtio-snd PCM tap + Opus（feature `ctrl-opus`）+ WebAudio（默认开启）；无 token 时 auth 关闭、连接即 CONTROL。CLI：`--ctrl-listen`/`--ctrl-token`（`run`/`serve`）或 `[display] ctrl` / `ctrl_token`（`run`/`serve`/`--fork`/`supervise` 子进程）；VNC 保留为兼容回退。目标：为 ehyp 设计一个全新的云桌面（远程显示 +
 > 声音 + 输入 + 控制）协议，取代 VNC（RFB 3.8）作为默认远程桌面通道，同时保留 VNC 兼容作为
 > 可选回退。
 >
