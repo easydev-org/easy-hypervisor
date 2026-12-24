@@ -43,8 +43,8 @@ pub(crate) fn legacy_read_impl(&mut self, offset: u64, data: &mut [u8]) {
         }
         0x14..=0x63 => {
             // Config starts at 0x14 (no MSI-X) or 0x18 (MSI-X, after the two vector-select regs).
-            let cfg_off: u64 = if self.msix_enable { 0x18 } else { 0x14 };
-            if self.msix_enable {
+            let cfg_off: u64 = if self.msix.enable { 0x18 } else { 0x14 };
+            if self.msix.enable {
                 if offset == 0x14 {
                     img[0x14..0x16].copy_from_slice(&self.legacy_cfg_vector.to_le_bytes());
                 } else if offset == 0x16 {
@@ -110,13 +110,13 @@ pub(crate) fn legacy_write_impl<M: GuestMem>(&mut self, offset: u64, data: &[u8]
                 self.raise_queue_msix();
             }
         }
-        0x14..=0x15 if self.msix_enable => {
+        0x14..=0x15 if self.msix.enable => {
             self.legacy_cfg_vector = pc::u16_at(data); // legacy MSI-X config-change vector
         }
-        0x16..=0x17 if self.msix_enable => {
+        0x16..=0x17 if self.msix.enable => {
             // Legacy MSI-X queue vector selector -> the vector the queue raises on completion.
             self.legacy_queue_vector = pc::u16_at(data);
-            if let Some(slot) = self.queue_msix_vector.get_mut(0) { *slot = self.legacy_queue_vector; }
+            if let Some(slot) = self.msix.queue_vectors.get_mut(0) { *slot = self.legacy_queue_vector; }
         }
         0x12 => {
             if !data.is_empty() {

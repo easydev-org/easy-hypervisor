@@ -25,7 +25,7 @@ pub const DEVICE_CFG_OFF: u64 = 0x3000; // device-specific config space
 pub const DEFAULT_QUEUE_MAX: u16 = 256;
 
 /// One MSI-X table entry (PCI MSI-X, 16 bytes). `masked()` reflects the vector-control mask bit.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct MsixEntry {
     pub msg_addr_lo: u32,
     pub msg_addr_hi: u32,
@@ -548,6 +548,152 @@ pub fn msix_bar_index(transitional: bool) -> u8 {
     }
 }
 
+/// Shared MSI-X state for a PCI virtio function: the table, the per-queue vectors, enable/function-mask,
+/// pending MSIs and the MSI-X capability location. All five PCI virtio devices (blk, blk-legacy, net,
+/// gpu, generic `VirtioPci<D>`) carried their own copy of this state and the same read/write/raise
+/// helpers; this owns it once.
+///
+/// `table_size` = 1 config vector + N queue vectors (the device decides N; `queue_vectors` is the queue
+/// count). `msix_bar` is the BAR holding the table (offset 0) + PBA (offset 0x1000). `cap_at` is the
+/// config-space offset of the 12-byte MSI-X capability (0x84 = modern chain without shmem, 0x98 for the
+/// transitional blk/net chains).
+#[derive(Clone, Debug)]
+pub struct MsixState {
+    pub enable: bool,
+    pub function_mask: bool,
+    pub table: Vec<MsixEntry>,
+    /// Per-queue vector (0xFFFF = none). Length = queue count.
+    pub queue_vectors: Vec<u16>,
+    /// Pending MSI messages the run loop drains (one per raised queue; net MQ can arm several).
+    pub pending: Vec<(u64, u32)>,
+    /// BAR index holding the MSI-X table + PBA (used for the capability image).
+    pub msix_bar: u8,
+    /// Config-space offset of the MSI-X capability.
+    pub cap_at: u8,
+    /// Some devices expose the config vector separately (generic virtio-pci's msix_config field).
+    pub config_vector: u16,
+    /// Optional config-change pending vector (generic virtio-pci uses it for config interrupts).
+    pub config_pending: Option<(u64, u32)>,
+}
+
+impl MsixState {
+    /// Build with `table_entries` (config + queues) and `queue_vectors` per-queue vectors.
+    pub fn new(msix_bar: u8, cap_at: u8, table_entries: usize, queue_vectors: usize) -> Self {
+        MsixState {
+            enable: false,
+            function_mask: false,
+            table: vec![MsixEntry::default(); table_entries],
+            queue_vectors: vec![0xffff; queue_vectors],
+            pending: Vec::new(),
+            msix_bar,
+            cap_at,
+            config_vector: 0xffff,
+            config_pending: None,
+        }
+    }
+
+    /// True when MSI-X may deliver: enabled and not function-masked.
+    pub fn active(&self) -> bool {
+        self.enable && !self.function_mask
+    }
+
+    /// Resolve the MSI message for queue `qidx` (None when MSI-X is off/masked/unprogrammed).
+    pub fn msi_for_queue(&self, qidx: usize) -> Option<(u64, u32)> {
+        msi_for(&self.table, &self.queue_vectors, qidx, self.enable, self.function_mask)
+    }
+
+    /// Resolve the config-change MSI message (None when disabled/unmapped/masked).
+    pub fn msi_for_config(&self) -> Option<(u64, u32)> {
+        if !self.active() {
+            return None;
+        }
+        let v = self.config_vector as usize;
+        let e = self.table.get(v)?;
+        if e.masked() {
+            return None;
+        }
+        let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
+        if addr == 0 {
+            return None;
+        }
+        Some((addr, e.msg_data))
+    }
+
+    /// Read the MSI-X table+PBA BAR bytes (returns true when `offset` falls in the table/PBA space;
+    /// data is zero-filled for the PBA and out-of-range offsets).
+    pub fn bar_read(&self, offset: u64, data: &mut [u8]) -> bool {
+        if offset >= 0x2000 {
+            for b in data.iter_mut() { *b = 0; }
+            return true;
+        }
+        msix_bar_read(&self.table, offset, data);
+        true
+    }
+
+    /// Write the MSI-X table BAR bytes; returns true when the table was updated (caller bumps its
+    /// irq_gen).
+    pub fn bar_write(&mut self, offset: u64, data: &[u8]) -> bool {
+        if offset >= 0x2000 {
+            return false;
+        }
+        msix_bar_write(&mut self.table, offset, data);
+        true
+    }
+
+    /// Serve the live 12-byte MSI-X capability (`off` = config-space offset): the Message Control
+    /// enable/function-mask bits are live, the rest is static.
+    pub fn read_cap(&self, off: u8) -> Option<u8> {
+        if off < self.cap_at || off >= self.cap_at + 12 {
+            return None;
+        }
+        let c = msix_cap(self.msix_bar, self.table.len() as u16, self.enable, self.function_mask);
+        Some(c[(off - self.cap_at) as usize])
+    }
+
+    /// Accept a write to the live Message Control field (enable bit 15, function mask bit 14).
+    /// Returns true when the message control changed.
+    pub fn write_cap(&mut self, off: u8, val: u8) -> bool {
+        if off == self.cap_at + 3 {
+            self.enable = val & 0x80 != 0;
+            self.function_mask = val & 0x40 != 0;
+            return true;
+        }
+        false
+    }
+
+    /// Record a queue completion MSI (appends to `pending`).
+    pub fn raise_queue(&mut self, qidx: usize) {
+        if let Some(msg) = self.msi_for_queue(qidx) {
+            self.pending.push(msg);
+        }
+    }
+
+    /// Record a config-change MSI.
+    pub fn raise_config(&mut self) {
+        if let Some(msg) = self.msi_for_config() {
+            self.config_pending = Some(msg);
+        }
+    }
+
+    /// Take the next pending MSI (queue interrupts first, then config-change).
+    pub fn take_pending(&mut self) -> Option<(u64, u32)> {
+        if !self.pending.is_empty() {
+            return Some(self.pending.remove(0));
+        }
+        self.config_pending.take()
+    }
+
+    /// Reset to power-on MSI-X state (vectors none, table cleared, disabled).
+    pub fn reset(&mut self) {
+        self.enable = false;
+        self.function_mask = false;
+        for e in self.table.iter_mut() { *e = MsixEntry::default(); }
+        for v in self.queue_vectors.iter_mut() { *v = 0xffff; }
+        self.pending.clear();
+        self.config_pending = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +846,47 @@ mod tests {
         assert_ne!(mc & (1 << 14), 0); // function mask
         assert_eq!(u32::from_le_bytes([c[4], c[5], c[6], c[7]]), 1); // table BAR1 off 0
         assert_eq!(u32::from_le_bytes([c[8], c[9], c[10], c[11]]), 1 | 0x1000); // PBA BAR1 off 0x1000
+    }
+
+    #[test]
+    fn msix_state_lifecycle_and_cap_read_write() {
+        let mut m = MsixState::new(4, 0x84, 3, 2);
+        assert!(!m.active(), "disabled by default");
+        assert!(m.read_cap(0x84).is_some());
+        assert!(m.read_cap(0x83).is_none());
+        // Enable via Message Control high byte (bit 15), then function mask (bit 14).
+        assert!(m.write_cap(0x84 + 3, 0x80));
+        assert!(m.active());
+        let c = m.read_cap(0x84 + 3).unwrap();
+        assert_eq!(c & 0x80, 0x80, "enable bit reads back");
+        assert!(m.write_cap(0x84 + 3, 0xc0));
+        assert!(!m.active(), "function masked");
+        assert!(m.write_cap(0x84 + 3, 0x80));
+        // Program queue 0 vector 1 -> entry 1.
+        m.queue_vectors[0] = 1;
+        m.table[1] = MsixEntry { msg_addr_lo: 0xfee0_0000, msg_addr_hi: 0, msg_data: 0x41, vector_ctl: 0 };
+        m.raise_queue(0);
+        assert_eq!(m.take_pending(), Some((0xfee0_0000, 0x41)));
+        assert_eq!(m.take_pending(), None);
+        // Unmapped vector -> nothing raised.
+        m.queue_vectors[1] = 0xffff;
+        m.raise_queue(1);
+        assert_eq!(m.take_pending(), None);
+        // Config vector + raise_config.
+        m.config_vector = 2;
+        m.table[2] = MsixEntry { msg_addr_lo: 0xfee0_0000, msg_addr_hi: 0, msg_data: 0x42, vector_ctl: 0 };
+        m.raise_config();
+        assert_eq!(m.take_pending(), Some((0xfee0_0000, 0x42)));
+        // BAR write/read round-trip through the shared helper.
+        let mut b = [0u8; 4];
+        m.bar_write(16 + 8, &0x7bu32.to_le_bytes());
+        m.bar_read(16 + 8, &mut b);
+        assert_eq!(u32::from_le_bytes(b), 0x7b);
+        // Reset clears enabled/vectors/table/pending.
+        m.reset();
+        assert!(!m.active());
+        assert_eq!(m.queue_vectors, vec![0xffff, 0xffff]);
+        assert_eq!(m.take_pending(), None);
     }
 
     #[test]

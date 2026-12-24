@@ -68,8 +68,14 @@
 >    验收：3–7 次中位对比，有收益才保留。
 >
 > **P2 架构重构与可维护性（按需，不阻塞功能）**
-> 8. **老 transport 公共层收敛**：把 `virtio_pci_blk/net/gpu` 与新 `VirtioPci<D>` 重复的 cap 链/MSI-X/ISR/notify
->    状态机抽公共层（不改变 legacy/transitional 行为）；验收：单测 + q35 BSD 回归。
+> 8. **老 transport 公共层收敛（部分完成）**：`virtio_pci_common.rs` 已有 common-cfg/queue-addr/msix bar/caps/
+>    window classify/msi_for/msix_cap 公共层；本轮新增 `MsixState`（table/vectors/enable/function-mask/pending/
+>    cap 读写/BAR 读写/raise_queue/raise_config/reset），`virtio_pci_blk`、`virtio_pci_blk_legacy`、
+>    `virtio_pci_net`、`virtio_pci_gpu` 与 `VirtioPci<D>` 五处全部改用它，删掉各自重复的 5–10 个字段与
+>    手写 `msi_for`/`config_read`/`config_write`/`take_pending_msi`；单测覆盖 cap 读写/enable/function mask/
+>    BAR 往返/reset。仍各自保留的：各设备自有 BAR 布局与 legacy/transitional 特例（blk-legacy 的 0x98 cap 链、
+>    net 的 transitional/legacy I/O 窗口、gpu 的 BAR4 MSI-X + DISPI/legacy VGA）；验收：workspace 425 tests、
+>    release 0 warning、Windows check 通过；kvmdev-async q35+OVMF Linux login=1、microvm BENCHREADY。
 > 9. **设备 I/O async 收尾（P1-3，blk 完成 future 已接入，见下 Round 18）**：`virtio-blk` io_uring worker
 >    在完成批次后 signal `defer::EventSignal`，run-loop reactor 在 `tokio::select!` 中 await 该 future（与
 >    wake eventfd/io_uring fd 并列）；剩余 net/gpu 的 future await 按需再做。

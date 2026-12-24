@@ -13,7 +13,7 @@
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_pci_common::{
-    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap,
+    self as pc, CommonCfg, CommonWrite, MsixState, QueueSnap,
 };
 use crate::virtio_gpu::{GpuCore, QUEUE_MAX};
 use crate::hv::GuestMem;
@@ -34,17 +34,8 @@ pub struct VirtioPciGpu {
     core: GpuCore,
     queue_select: u16,
     gsi: u32,
-    /// MSI-X vector table (2 entries), served from BAR1 (like virtio-blk, which OVMF's modern virtio
-    /// driver binds). A single-BAR, MSI-X-less GPU was enumerated but never bound by OVMF's
-    /// VirtioGpuDxe; virtio-blk (with MSI-X) binds fine, so mirror that shape.
-    msix_table: [MsixEntry; MSIX_ENTRIES],
-    /// Message Control enable / function-mask bits the guest sets (live, unlike the static config_caps).
-    msix_enable: bool,
-    msix_function_mask: bool,
-    /// Vector the guest selected for each virtqueue (queue_msix_vector). 0xffff = none.
-    queue_msix_vector: [u16; 2],
-    /// A completion MSI armed for the run loop to inject via KVM's signal_msi.
-    pending_msi: Option<(u64, u32)>,
+    /// Shared MSI-X state (table on BAR4, cap at 0x84, 1 config + 2 queue vectors).
+    msix: MsixState,
     /// Advertise the VGA-compatible class 0x0300 (BlissOS/Android-x86 DRM driver, macOS, SeaBIOS).
     /// false keeps 0x0380, which OVMF's Virtio10Dxe requires for a 0x1050 device.
     vga_compat: bool,
@@ -73,11 +64,7 @@ impl VirtioPciGpu {
             core: GpuCore::with_size(w, h),
             queue_select: 0,
             gsi,
-            msix_table: [MsixEntry::default(); MSIX_ENTRIES],
-            msix_enable: false,
-            msix_function_mask: false,
-            queue_msix_vector: [0xffff; 2],
-            pending_msi: None,
+            msix: MsixState::new(4, 0x84, MSIX_ENTRIES, 2),
             vga_compat,
             irq: crate::pci::IrqPolicy::default(),
             iommu: None,
@@ -179,15 +166,7 @@ impl VirtioPciGpu {
     /// completion interrupt after each control command. Without this the driver hung after the first
     /// few commands (20 commands then a black screen, 100% CPU spin).
     fn raise_queue_msix(&mut self, qidx: usize) {
-        if let Some(msg) = pc::msi_for(
-            &self.msix_table,
-            &self.queue_msix_vector,
-            qidx,
-            self.msix_enable,
-            self.msix_function_mask,
-        ) {
-            self.pending_msi = Some(msg);
-        }
+        self.msix.raise_queue(qidx);
     }
 
     /// Share the framebuffer with a display backend (VNC).
@@ -287,7 +266,7 @@ impl VirtioPciGpu {
         let snap = QueueSnap {
             size: if q.num == 0 { QUEUE_MAX } else { q.num },
             ready: q.ready,
-            msix_vector: self.queue_msix_vector[qi],
+            msix_vector: self.msix.queue_vectors.get(qi).copied().unwrap_or(0xffff),
             notify_off: self.queue_select,
             desc: q.desc,
             avail: q.avail,
@@ -318,7 +297,7 @@ impl VirtioPciGpu {
             }
             CommonWrite::SetQueueMsixVector(v) => {
                 if qi < 2 {
-                    self.queue_msix_vector[qi] = v;
+                    if qi < self.msix.queue_vectors.len() { self.msix.queue_vectors[qi] = v; }
                 }
             }
             CommonWrite::SetQueueAddr { which, high, word } => {
@@ -360,11 +339,7 @@ impl PciDeviceInfo for VirtioPciGpu {
         self.core.irq_pending = false;
         self.core.deassert = false;
         self.queue_select = 0;
-        self.msix_enable = false;
-        self.msix_function_mask = false;
-        self.msix_table = [MsixEntry::default(); MSIX_ENTRIES];
-        self.queue_msix_vector = [0xffff; 2];
-        self.pending_msi = None;
+        self.msix.reset();
     }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
         self.irq = policy;
@@ -461,7 +436,7 @@ impl PciDeviceInfo for VirtioPciGpu {
             return;
         }
         if bar == msix_bar {
-            pc::msix_bar_read(&self.msix_table, offset, data);
+            self.msix.bar_read(offset, data);
             return;
         }
         if bar == 2 && (0x400..0x4e0).contains(&offset) {
@@ -552,23 +527,13 @@ impl PciDeviceInfo for VirtioPciGpu {
     /// config_caps() returns a static chain; the guest's enable/mask writes must persist and be
     /// readable, or the driver's MSI-X setup never completes. Mirrors virtio-blk.
     fn config_read(&self, off: u8) -> Option<u8> {
-        let msix_at: u8 = 0x84;
-        if off >= msix_at && off < msix_at + 12 {
-            // MSI-X table+PBA live in BAR4 (offset 0 / 0x1000), matching build_caps_at.
-            let c = pc::msix_cap(4, MSIX_ENTRIES as u16, self.msix_enable, self.msix_function_mask);
-            return Some(c[(off - msix_at) as usize]);
-        }
-        None
+        self.msix.read_cap(off)
     }
     fn config_write(&mut self, off: u8, val: u8) {
-        let msix_at: u8 = 0x84;
-        if off == msix_at + 3 {
-            self.msix_enable = val & 0x80 != 0;
-            self.msix_function_mask = val & 0x40 != 0;
-        }
+        self.msix.write_cap(off, val);
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
-        self.pending_msi.take()
+        self.msix.take_pending()
     }
 
     fn irq_actions(&mut self) -> (bool, bool) {
@@ -579,7 +544,7 @@ impl PciDeviceInfo for VirtioPciGpu {
         // NOT also drive the legacy INTx line: an MSI-X driver never reads the ISR to clear
         // core.irq_pending, so asserting the GSI would storm forever (and can break Windows bootmgr).
         // Only fall back to INTx when MSI-X is off (e.g. OVMF before it sets up MSI-X).
-        if self.msix_enable {
+        if self.msix.enable {
             self.core.irq_pending = false;
             self.core.deassert = false;
             return (false, false);
@@ -592,7 +557,7 @@ impl PciDeviceInfo for VirtioPciGpu {
         (assert, deassert)
     }
     fn intx_level(&self) -> bool {
-        self.irq.allow_intx && !self.msix_enable && self.core.irq_pending
+        self.irq.allow_intx && !self.msix.enable && self.core.irq_pending
     }
 
     fn snapshot_state(&self) -> Option<Vec<u8>> {
@@ -600,11 +565,11 @@ impl PciDeviceInfo for VirtioPciGpu {
         w.bytes(&self.core.snapshot_bytes());
         w.u16(self.queue_select);
         w.u32(self.gsi);
-        pc::write_msix(&mut w, &self.msix_table);
-        w.bool(self.msix_enable);
-        w.bool(self.msix_function_mask);
-        for v in &self.queue_msix_vector { w.u16(*v); }
-        match self.pending_msi {
+        pc::write_msix(&mut w, &self.msix.table);
+        w.bool(self.msix.enable);
+        w.bool(self.msix.function_mask);
+        for v in &self.msix.queue_vectors { w.u16(*v); }
+        match self.msix.pending.first().copied() {
             Some((a, d)) => { w.u8(1); w.u64(a); w.u32(d); }
             None => w.u8(0),
         }
@@ -620,15 +585,15 @@ impl PciDeviceInfo for VirtioPciGpu {
         if !self.core.restore_bytes(core) { return false; }
         let Some(qs) = r.u16() else { return false; };
         let Some(gsi) = r.u32() else { return false; };
-        let mut table = self.msix_table;
+        let mut table = self.msix.table.clone();
         if !pc::read_msix(&mut r, &mut table) { return false; }
         let (Some(me), Some(mfm)) = (r.bool(), r.bool()) else { return false; };
         let (Some(v0), Some(v1)) = (r.u16(), r.u16()) else { return false; };
         let Some(ph) = r.u8() else { return false; };
         let pending_msi = if ph != 0 {
             let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
-            Some((a, d))
-        } else { None };
+            vec![(a, d)]
+        } else { Vec::new() };
         let Some(vc) = r.bool() else { return false; };
         // Optional trailing vga-compat state (kept optional so older EESNAP06 device blobs restore).
         let mut dispi = self.dispi.clone();
@@ -644,11 +609,11 @@ impl PciDeviceInfo for VirtioPciGpu {
         self.regs = regs;
         self.queue_select = qs;
         self.gsi = gsi;
-        self.msix_table = table;
-        self.msix_enable = me;
-        self.msix_function_mask = mfm;
-        self.queue_msix_vector = [v0, v1];
-        self.pending_msi = pending_msi;
+        self.msix.table = table;
+        self.msix.enable = me;
+        self.msix.function_mask = mfm;
+        self.msix.queue_vectors = vec![v0, v1];
+        self.msix.pending = pending_msi;
         self.vga_compat = vc;
         true
     }
@@ -696,7 +661,7 @@ impl VirtioPciGpu {
             return;
         }
         if bar == msix_bar {
-            pc::msix_bar_write(&mut self.msix_table, offset, data);
+            self.msix.bar_write(offset, data);
             return;
         }
         if bar == 2 && (0x400..0x4e0).contains(&offset) {

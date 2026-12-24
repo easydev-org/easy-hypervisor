@@ -135,9 +135,9 @@ mod msix_e2e {
         dev.write_common(0x1a, &1u16.to_le_bytes());
 
         // --- enable MSI-X (write Message Control high byte at 0x43: bit7 enable) ---
-        dev.msix_enable = true;
+        dev.msix.enable = true;
         // map table entry 1 -> addr 0xFEE00000, data 0x41
-        dev.msix_table[1] = MsixEntry {
+        dev.msix.table[1] = MsixEntry {
             msg_addr_lo: 0xFEE0_0000,
             msg_addr_hi: 0,
             msg_data: 0x41,
@@ -216,8 +216,8 @@ mod msix_e2e {
     fn no_msi_when_msix_disabled() {
         let f = tmp_disk();
         let mut dev = VirtioPciBlk::new(f, 15).unwrap();
-        dev.queue_msix_vector[0] = 1;
-        dev.msix_table[1] = MsixEntry { msg_addr_lo: 0xFEE0_0000, msg_addr_hi: 0, msg_data: 0x41, vector_ctl: 0 };
+        dev.msix.queue_vectors[0] = 1;
+        dev.msix.table[1] = MsixEntry { msg_addr_lo: 0xFEE0_0000, msg_addr_hi: 0, msg_data: 0x41, vector_ctl: 0 };
         dev.raise_queue_msix();
         assert_eq!(dev.take_pending_msi(), None);
     }

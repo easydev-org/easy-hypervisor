@@ -13,7 +13,7 @@
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_pci_common::{
-    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap,
+    self as pc, CommonCfg, CommonWrite, MsixState, QueueSnap,
 };
 use crate::virtio_net::{Queue, VirtioNetMmio, QUEUE_MAX};
 use crate::hv::GuestMem;
@@ -41,20 +41,9 @@ const MSIX_CAP_AT: u8 = 0x84;
 pub struct VirtioPciNet {
     core: VirtioNetMmio,
     queue_select: u16,
-    /// MSI-X vector the driver assigned to the CONFIG (device config change) source (0xffff=none).
-    msix_config: u16,
-    // MSI-X state. This device offers MSI-X and keeps INTx as a fallback; the guest driver chooses.
-    msix_enable: bool,
-    msix_function_mask: bool,
-    /// MSI-X table, sized to the device's queue count (see `MSIX_ENTRIES_MAX`).
-    msix_table: Vec<MsixEntry>,
-    /// Per-queue MSI-X vector the driver mapped (0xffff = none).
-    queue_msix_vector: Vec<u16>,
-    /// Pending MSIs (address, data) to deliver via KVM_SIGNAL_MSI; drained by the run loop. A QUEUE,
-    /// not a single slot: one notify can raise the RX and TX vectors in the same pass (the slirp path
-    /// answers on the RX queue while the guest notified TX), and a single Option dropped whichever
-    /// fired first (the RX/DHCP-OFFER interrupt), starving the guest.
-    pending_msi: Vec<(u64, u32)>,
+    /// Shared MSI-X state (table sized to the queue count; pending is a queue: one notify can
+    /// raise RX and TX vectors in the same pass).
+    msix: MsixState,
     /// LEGACY/TRANSITIONAL mode (EASY_HYPERVISOR_NET_LEGACY=1): expose a legacy 0.9.5 I/O-port BAR0 (device id
     /// 0x1000, revision 0, INTx) so a legacy-only driver (DragonFly's virtio_pci, which binds ids
     /// 0x1000..0x103F with revision 0) can drive the NIC. The same `VirtioNetMmio` core is reused; the
@@ -101,12 +90,12 @@ impl VirtioPciNet {
         VirtioPciNet {
             core: VirtioNetMmio::new_with_pairs(gsi, pairs),
             queue_select: 0,
-            msix_config: 0xffff,
-            msix_enable: false,
-            msix_function_mask: false,
-            msix_table: vec![MsixEntry::default(); ((pairs as usize) * 2 + 2).min(MSIX_ENTRIES_MAX)],
-            queue_msix_vector: vec![0xffff; (pairs as usize) * 2 + 1],
-            pending_msi: Vec::new(),
+            msix: MsixState::new(
+                pc::msix_bar_index(false),
+                0x84,
+                ((pairs as usize) * 2 + 2).min(MSIX_ENTRIES_MAX),
+                (pairs as usize) * 2 + 1,
+            ),
             legacy_mode: false,
             legacy_irq: false,
             legacy_irq_asserted: false,
@@ -186,7 +175,7 @@ impl VirtioPciNet {
             device_feature_select: self.core.tp.device_features_sel,
             driver_feature_select: self.core.tp.driver_features_sel,
             driver_features: self.core.tp.driver_features,
-            msix_config: self.msix_config,
+            msix_config: self.msix.config_vector,
             device_status: self.core.tp.status as u8,
             config_generation: self.core.tp.config_generation as u8,
             queue_select: self.queue_select,
@@ -199,7 +188,7 @@ impl VirtioPciNet {
             // (RAX=0x81..0x2ca) and page-fault on NULL.
             size: if q.num == 0 { QUEUE_MAX } else { q.num },
             ready: q.ready,
-            msix_vector: self.queue_msix_vector[qi],
+            msix_vector: self.msix.queue_vectors.get(qi).copied().unwrap_or(0xffff),
             notify_off: qi as u16,
             desc: q.desc,
             avail: q.avail,
@@ -233,15 +222,17 @@ impl VirtioPciNet {
                 self.core.tp.status = v as u32;
                 if v == 0 {
                     self.core.queues = (0..(self.core.queue_pairs as usize * 2 + 1)).map(|_| Queue::new()).collect();
-                    self.queue_msix_vector = vec![0xffff; self.core.queues.len()];
-                    self.msix_config = 0xffff;
+                    self.msix.queue_vectors = vec![0xffff; self.core.queues.len()];
+                    self.msix.config_vector = 0xffff;
                 }
             }
             CommonWrite::SetQueueSelect(v) => self.queue_select = v.min((self.core.queues.len() - 1) as u16),
             CommonWrite::SetQueueSize(n) => self.core.queues[qi].set_num((n as u32).min(QUEUE_MAX)),
             CommonWrite::SetQueueReady(en) => self.core.queues[qi].set_ready(en),
             CommonWrite::SetQueueMsixVector(v) => {
-                self.queue_msix_vector[qi] = if (v as usize) < self.msix_table.len() { v } else { 0xffff };
+                if qi < self.msix.queue_vectors.len() {
+                    self.msix.queue_vectors[qi] = if (v as usize) < self.msix.table.len() { v } else { 0xffff };
+                }
             }
             CommonWrite::SetQueueAddr { which, high, word } => {
                 let q = &mut self.core.queues[qi];
@@ -255,14 +246,14 @@ impl VirtioPciNet {
                     0x10 => {
                         if data.len() >= 2 {
                             let v = pc::u16_at(data);
-                            self.msix_config = if (v as usize) < self.msix_table.len() { v } else { 0xffff };
+                            self.msix.config_vector = if (v as usize) < self.msix.table.len() { v } else { 0xffff };
                         } else if let Some(b) = data.first() {
-                            self.msix_config = (self.msix_config & 0xff00) | *b as u16;
+                            self.msix.config_vector = (self.msix.config_vector & 0xff00) | *b as u16;
                         }
                     }
                     0x11 => {
                         if let Some(b) = data.first() {
-                            self.msix_config = (self.msix_config & 0x00ff) | ((*b as u16) << 8);
+                            self.msix.config_vector = (self.msix.config_vector & 0x00ff) | ((*b as u16) << 8);
                         }
                     }
                     _ => {}
@@ -312,15 +303,7 @@ impl VirtioPciNet {
     }
 
     fn raise_queue_msix(&mut self, queue: usize) {
-        if let Some(msg) = pc::msi_for(
-            &self.msix_table,
-            &self.queue_msix_vector,
-            queue,
-            self.msix_enable,
-            self.msix_function_mask,
-        ) {
-            self.pending_msi.push(msg);
-        }
+        self.msix.raise_queue(queue);
     }
 
     /// Legacy virtio-0.9.5 device-features low 32 bits: the net feature set without the modern-only
@@ -393,17 +376,17 @@ impl VirtioPciNet {
                 self.legacy_isr = 0; // read clears ISR
                 self.legacy_irq = false; // ...and deasserts the level INTx line
             }
-            0x14..=0x15 if self.msix_enable => {
+            0x14..=0x15 if self.msix.enable => {
                 // Transitional legacy layout with MSI-X enabled (virtio 0.9.5 A): 0x14 = config
                 // vector, 0x16 = queue vector, device config starts at 0x18. NetBSD's legacy
                 // virtio_pci writes/reads these here and aborts attach if they don't round-trip.
-                img[0x14..0x16].copy_from_slice(&self.msix_config.to_le_bytes());
+                img[0x14..0x16].copy_from_slice(&self.msix.config_vector.to_le_bytes());
             }
-            0x16..=0x17 if self.msix_enable => {
+            0x16..=0x17 if self.msix.enable => {
                 let qi = (self.legacy_queue_select as usize).min(self.core.queues.len() - 1);
-                img[0x16..0x18].copy_from_slice(&self.queue_msix_vector[qi].to_le_bytes());
+                img[0x16..0x18].copy_from_slice(&self.msix.queue_vectors[qi].to_le_bytes());
             }
-            _ if self.msix_enable && offset >= 0x18 => {
+            _ if self.msix.enable && offset >= 0x18 => {
                 let cfg = self.core.config_bytes();
                 let i = (offset - 0x18) as usize;
                 for (k, b) in data.iter_mut().enumerate() {
@@ -483,19 +466,19 @@ impl VirtioPciNet {
                 } else if qidx == n_data {
                     ctrl_used = self.core.process_ctrl(mem);
                 }
-                if self.msix_enable {
+                if self.msix.enable {
                     // MSI-X enabled from the legacy I/O BAR (transitional + NetBSD): raise only the
                     // per-queue vectors whose used ring actually advanced.
                     if tx_used { self.raise_queue_msix_ev(tx_q, prev_tx.unwrap_or(0), mem); }
                     let _ = rx_used;
                     self.raise_advanced_rx_msix(&prev_rx_all, mem);
                     if ctrl_used {
-                        if self.msix_config < MSIX_ENTRIES as u16 {
-                            let e = self.msix_table[self.msix_config as usize];
+                        if self.msix.config_vector < MSIX_ENTRIES as u16 {
+                            let e = self.msix.table[self.msix.config_vector as usize];
                             if !e.masked() {
                                 let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
                                 if addr != 0 {
-                                    self.pending_msi.push((addr, e.msg_data));
+                                    self.msix.pending.push((addr, e.msg_data));
                                 }
                             }
                         }
@@ -507,14 +490,16 @@ impl VirtioPciNet {
                     self.legacy_irq = true;
                 }
             }
-            0x14..=0x15 if self.msix_enable => {
+            0x14..=0x15 if self.msix.enable => {
                 let v = pc::u16_at(data);
-                self.msix_config = if (v as usize) < self.msix_table.len() { v } else { 0xffff };
+                self.msix.config_vector = if (v as usize) < self.msix.table.len() { v } else { 0xffff };
             }
-            0x16..=0x17 if self.msix_enable => {
+            0x16..=0x17 if self.msix.enable => {
                 let v = pc::u16_at(data);
                 let qi = (self.legacy_queue_select as usize).min(self.core.queues.len() - 1);
-                self.queue_msix_vector[qi] = if (v as usize) < self.msix_table.len() { v } else { 0xffff };
+                if qi < self.msix.queue_vectors.len() {
+                    self.msix.queue_vectors[qi] = if (v as usize) < self.msix.table.len() { v } else { 0xffff };
+                }
             }
             0x12 => {
                 if !data.is_empty() {
@@ -558,13 +543,11 @@ impl PciDeviceInfo for VirtioPciNet {
         self.core.irq_pending = false;
         self.core.deassert = false;
         self.queue_select = 0;
-        self.msix_config = 0xffff;
-        self.msix_enable = false;
-        self.msix_function_mask = false;
-        let n_entries = self.msix_table.len();
-        self.msix_table = vec![MsixEntry::default(); n_entries];
-        self.queue_msix_vector = vec![0xffff; nq];
-        self.pending_msi.clear();
+        self.msix.config_vector = 0xffff;
+        self.msix.enable = false;
+        self.msix.function_mask = false;
+        self.msix.reset();
+        self.msix.queue_vectors = vec![0xffff; nq];
         self.legacy_irq = false;
         self.legacy_irq_asserted = false;
         self.legacy_isr = 0;
@@ -639,14 +622,14 @@ impl PciDeviceInfo for VirtioPciNet {
         }
         // The MSI-X table (0..0x1000) + PBA (0x1000..0x2000) live on their own BAR.
         if bar as usize == self.msix_bar_index() as usize {
-            pc::msix_bar_read(&self.msix_table, offset, data);
+            pc::msix_bar_read(&self.msix.table, offset, data);
             return;
         }
         match pc::classify(offset) {
             pc::Window::Common(o) => self.read_common(o, data),
             pc::Window::Isr(_) => {
                 if !data.is_empty() {
-                    if self.msix_enable {
+                    if self.msix.enable {
                         // MSI-X in use: the ISR byte is unused (virtio 1.2 4.1.5.1.2).
                         data[0] = 0;
                     } else {
@@ -684,9 +667,9 @@ impl PciDeviceInfo for VirtioPciNet {
         Some(pc::build_caps(
             self.modern_bar_index(),
             self.msix_bar_index(),
-            self.msix_table.len() as u16,
-            self.msix_enable,
-            self.msix_function_mask,
+            self.msix.table.len() as u16,
+            self.msix.enable,
+            self.msix.function_mask,
             !self.no_msix,
         ))
     }
@@ -697,7 +680,7 @@ impl PciDeviceInfo for VirtioPciNet {
         }
         let mbar = self.msix_bar_index();
         if off >= MSIX_CAP_AT && off < MSIX_CAP_AT + 12 {
-            let c = pc::msix_cap(mbar, self.msix_table.len() as u16, self.msix_enable, self.msix_function_mask);
+            let c = pc::msix_cap(mbar, self.msix.table.len() as u16, self.msix.enable, self.msix.function_mask);
             return Some(c[(off - MSIX_CAP_AT) as usize]);
         }
         None
@@ -706,8 +689,8 @@ impl PciDeviceInfo for VirtioPciNet {
     fn config_write(&mut self, off: u8, val: u8) {
         // Message Control lives at MSIX_CAP_AT+2 .. +4 (table-size bits RO; enable/mask in high byte).
         if off == MSIX_CAP_AT + 3 {
-            self.msix_enable = val & 0x80 != 0;
-            self.msix_function_mask = val & 0x40 != 0;
+            self.msix.enable = val & 0x80 != 0;
+            self.msix.function_mask = val & 0x40 != 0;
         }
     }
 
@@ -728,20 +711,20 @@ impl PciDeviceInfo for VirtioPciNet {
         if !self.irq.allow_intx {
             return (false, false);
         }
-        if !self.msix_enable {
+        if !self.msix.enable {
             // Level INTx: inject_irq is idempotent on a steady level (resample irqfd).
             return (self.legacy_irq, !self.legacy_irq);
         }
         (false, false)
     }
     fn intx_level(&self) -> bool {
-        self.irq.allow_intx && !self.msix_enable && self.legacy_irq
+        self.irq.allow_intx && !self.msix.enable && self.legacy_irq
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
-        if self.pending_msi.is_empty() {
+        if self.msix.pending.is_empty() {
             None
         } else {
-            Some(self.pending_msi.remove(0))
+            Some(self.msix.pending.remove(0))
         }
     }
 
@@ -759,14 +742,14 @@ impl PciDeviceInfo for VirtioPciNet {
         let mut w = crate::snapshot::W::new();
         w.bytes(&self.core.snapshot_bytes());
         w.u16(self.queue_select);
-        w.u16(self.msix_config);
-        w.bool(self.msix_enable);
-        w.bool(self.msix_function_mask);
-        pc::write_msix(&mut w, &self.msix_table);
-        w.u32(self.queue_msix_vector.len() as u32);
-        for v in &self.queue_msix_vector { w.u16(*v); }
-        w.u32(self.pending_msi.len() as u32);
-        for (a, d) in &self.pending_msi { w.u64(*a); w.u32(*d); }
+        w.u16(self.msix.config_vector);
+        w.bool(self.msix.enable);
+        w.bool(self.msix.function_mask);
+        pc::write_msix(&mut w, &self.msix.table);
+        w.u32(self.msix.queue_vectors.len() as u32);
+        for v in &self.msix.queue_vectors { w.u16(*v); }
+        w.u32(self.msix.pending.len() as u32);
+        for (a, d) in &self.msix.pending { w.u64(*a); w.u32(*d); }
         w.bool(self.legacy_mode);
         w.bool(self.legacy_irq);
         w.bool(self.legacy_irq_asserted);
@@ -783,11 +766,11 @@ impl PciDeviceInfo for VirtioPciNet {
         let Some(core) = r.bytes() else { return false; };
         if !self.core.restore_bytes(core) { return false; }
         let (Some(qs), Some(mc), Some(me), Some(mfm)) = (r.u16(), r.u16(), r.bool(), r.bool()) else { return false; };
-        let mut table = self.msix_table.clone();
+        let mut table = self.msix.table.clone();
         if !pc::read_msix(&mut r, &mut table) { return false; }
         let Some(nv) = r.u32() else { return false; };
-        if nv as usize != self.queue_msix_vector.len() { return false; }
-        for v in self.queue_msix_vector.iter_mut() {
+        if nv as usize != self.msix.queue_vectors.len() { return false; }
+        for v in self.msix.queue_vectors.iter_mut() {
             let Some(x) = r.u16() else { return false; };
             *v = x;
         }
@@ -801,11 +784,11 @@ impl PciDeviceInfo for VirtioPciNet {
         let (Some(ldr), Some(lgw), Some(lgf)) = (r.u8(), r.u8(), r.u64()) else { return false; };
         let (Some(lqs), Some(nm)) = (r.u16(), r.bool()) else { return false; };
         self.queue_select = qs;
-        self.msix_config = mc;
-        self.msix_enable = me;
-        self.msix_function_mask = mfm;
-        self.msix_table = table;
-        self.pending_msi = pmsi;
+        self.msix.config_vector = mc;
+        self.msix.enable = me;
+        self.msix.function_mask = mfm;
+        self.msix.table = table;
+        self.msix.pending = pmsi;
         self.legacy_mode = lm;
         self.legacy_irq = li;
         self.legacy_irq_asserted = lia;
@@ -850,13 +833,13 @@ impl VirtioPciNet {
             delivered = true;
         }
         if delivered {
-            if !self.msix_enable && self.irq.allow_intx {
+            if !self.msix.enable && self.irq.allow_intx {
                 // INTx fallback: a delivered RX frame must raise the used bit + assert INTA.
                 self.core.tp.interrupt_status |= 1;
                 self.core.irq_pending = true;
                 self.legacy_isr |= 1;
                 self.legacy_irq = true;
-            } else if self.msix_enable {
+            } else if self.msix.enable {
                 for p in 0..n {
                     let q = p * 2;
                     if self.core.queues[q].indices().1 != before[p] {
@@ -895,7 +878,7 @@ impl VirtioPciNet {
             return;
         }
         if bar as usize == self.msix_bar_index() as usize {
-            pc::msix_bar_write(&mut self.msix_table, offset, data);
+            pc::msix_bar_write(&mut self.msix.table, offset, data);
             return;
         }
         match pc::classify(offset) {
@@ -941,7 +924,7 @@ impl VirtioPciNet {
                     ctrl_used = self.core.process_ctrl(mem);
                 }
                 tracing::debug!(idx, tx_used, rx_used, ctrl_used, "NET notify");
-                if self.msix_enable {
+                if self.msix.enable {
                     if tx_used {
                         self.raise_queue_msix_ev(tx_q, prev_tx.unwrap_or(0), mem);
                     }
@@ -950,12 +933,12 @@ impl VirtioPciNet {
                     self.raise_advanced_rx_msix(&prev_rx_all, mem);
                     if ctrl_used {
                         self.raise_queue_msix(idx);
-                        if self.msix_config < MSIX_ENTRIES as u16 {
-                            let e = self.msix_table[self.msix_config as usize];
+                        if self.msix.config_vector < MSIX_ENTRIES as u16 {
+                            let e = self.msix.table[self.msix.config_vector as usize];
                             if !e.masked() {
                                 let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
                                 if addr != 0 {
-                                    self.pending_msi.push((addr, e.msg_data));
+                                    self.msix.pending.push((addr, e.msg_data));
                                 }
                             }
                         }

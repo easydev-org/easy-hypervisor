@@ -22,7 +22,7 @@ use crate::pci::{Bar, IrqPolicy, PciDevice, PciDeviceInfo};
 use crate::virtio_dev::MmioVirtio;
 use crate::virtio_mmio::{self, DevInfo, Transport, WriteOutcome};
 use crate::virtio_pci_common::{
-    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap, NOTIFY_OFF,
+    self as pc, CommonCfg, CommonWrite, QueueSnap, NOTIFY_OFF,
 };
 #[cfg(test)]
 use crate::virtio_pci_common::{COMMON_OFF, DEVICE_CFG_OFF, ISR_OFF};
@@ -402,12 +402,8 @@ pub struct VirtioPci<D: VirtioDevice> {
     device_status: u8,
     config_generation: u8,
     queue_select: u16,
-    msix_config: u16,
-    msix_enable: bool,
-    msix_function_mask: bool,
-    msix_table: Vec<MsixEntry>,
-    queue_msix_vector: Vec<u16>,
-    pending_msi: Vec<(u64, u32)>,
+    /// Shared MSI-X state (table on BAR1, cap after any shmem caps, 1 config + nq queue vectors).
+    msix: pc::MsixState,
     // INTx fallback state
     irq_pending: bool,
     deassert: bool,
@@ -431,12 +427,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
             device_status: 0,
             config_generation: 0,
             queue_select: 0,
-            msix_config: 0xffff,
-            msix_enable: false,
-            msix_function_mask: false,
-            msix_table: vec![MsixEntry::default(); 1 + nq],
-            queue_msix_vector: vec![0xffff; nq],
-            pending_msi: Vec::new(),
+            msix: pc::MsixState::new(1, pc::MSIX_CAP_AT_BASE, 1 + nq, nq),
             irq_pending: false,
             deassert: false,
             intx_asserted: false,
@@ -498,7 +489,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
             device_feature_select: self.device_feature_select,
             driver_feature_select: self.driver_feature_select,
             driver_features: self.driver_features,
-            msix_config: self.msix_config,
+            msix_config: self.msix.config_vector,
             device_status: self.device_status,
             config_generation: self.config_generation,
             queue_select: self.queue_select,
@@ -506,7 +497,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
         let snap = QueueSnap {
             size: q.num,
             ready: q.ready,
-            msix_vector: self.queue_msix_vector[qi],
+            msix_vector: self.msix.queue_vectors.get(qi).copied().unwrap_or(0xffff),
             notify_off: qi as u16,
             desc: q.desc,
             avail: q.avail,
@@ -527,7 +518,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
     fn write_common(&mut self, off: u64, data: &[u8]) {
         // msix_config (common cfg 0x10) is not decoded by pc::write_common; handle it here.
         if off == 0x10 {
-            self.msix_config = pc::u16_at(data);
+            self.msix.config_vector = pc::u16_at(data);
             return;
         }
         let qi = self.qidx();
@@ -587,8 +578,8 @@ impl<D: VirtioDevice> VirtioPci<D> {
                 }
             }
             CommonWrite::SetQueueMsixVector(v) => {
-                if qi < self.queue_msix_vector.len() {
-                    self.queue_msix_vector[qi] = v;
+                if qi < self.msix.queue_vectors.len() {
+                    self.msix.queue_vectors[qi] = v;
                 }
                 self.irq_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -611,17 +602,8 @@ impl<D: VirtioDevice> VirtioPci<D> {
         if self.inner.irq_offloaded(qidx) {
             return;
         }
-        if self.msix_enable && !self.msix_function_mask {
-            if let Some(msg) = pc::msi_for(
-                &self.msix_table,
-                &self.queue_msix_vector,
-                qidx,
-                self.msix_enable,
-                self.msix_function_mask,
-            ) {
-                self.pending_msi.push(msg);
-                return;
-            }
+        if self.msix.active() {
+            self.msix.raise_queue(qidx);
             // MSI-X enabled but this queue's vector is unset/masked: no interrupt (driver's choice).
             return;
         }
@@ -632,15 +614,8 @@ impl<D: VirtioDevice> VirtioPci<D> {
 
     /// Raise the config-change interrupt (vector `msix_config`).
     fn raise_config(&mut self) {
-        if self.msix_enable && !self.msix_function_mask {
-            let v = self.msix_config as usize;
-            if v < self.msix_table.len() && !self.msix_table[v].masked() {
-                let e = self.msix_table[v];
-                let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
-                if addr != 0 {
-                    self.pending_msi.push((addr, e.msg_data));
-                }
-            }
+        if self.msix.active() {
+            self.msix.raise_config();
         } else if self.irq.allow_intx {
             self.irq_pending = true;
         }
@@ -650,7 +625,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
         if data.is_empty() {
             return;
         }
-        if self.msix_enable {
+        if self.msix.enable {
             data[0] = 0;
         } else {
             data[0] = (self.device_status_interrupt() & 0xff) as u8;
@@ -703,7 +678,7 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     }
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
         if bar == 1 {
-            pc::msix_bar_read(&self.msix_table, offset, data);
+            self.msix.bar_read(offset, data);
             return;
         }
         if bar >= 2 {
@@ -737,8 +712,8 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
             0,
             1,
             entries,
-            self.msix_enable,
-            self.msix_function_mask,
+            self.msix.enable,
+            self.msix.function_mask,
             true,
             &shmem,
         ))
@@ -746,18 +721,21 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     fn config_read(&self, off: u8) -> Option<u8> {
         let shmem = self.shmem_caps();
         let msix_at = pc::msix_cap_at(&shmem);
-        if off >= msix_at && off < msix_at + 12 {
-            let entries = (1 + self.num_queues()) as u16;
-            let c = pc::msix_cap(1, entries, self.msix_enable, self.msix_function_mask);
-            return Some(c[(off - msix_at) as usize]);
+        if off < msix_at || off >= msix_at + 12 {
+            return None;
         }
-        None
+        let entries = (1 + self.num_queues()) as u16;
+        let c = pc::msix_cap(1, entries, self.msix.enable, self.msix.function_mask);
+        Some(c[(off - msix_at) as usize])
     }
     fn config_write(&mut self, off: u8, val: u8) {
         let shmem = self.shmem_caps();
-        if off == pc::msix_cap_at(&shmem) + 3 {
-            self.msix_enable = val & 0x80 != 0;
-            self.msix_function_mask = val & 0x40 != 0;
+        let msix_at = pc::msix_cap_at(&shmem);
+        let mut cap = self.msix.clone();
+        cap.cap_at = msix_at;
+        if cap.write_cap(off, val) {
+            self.msix.enable = cap.enable;
+            self.msix.function_mask = cap.function_mask;
             self.irq_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -774,13 +752,13 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     fn irq_actions(&mut self) -> (bool, bool) {
         // Level INTx: inject_irq() is idempotent on a steady level (resample irqfd in kernel mode,
         // MSI latch under split), so just report the current line state.
-        if !self.irq.allow_intx || self.msix_enable {
+        if !self.irq.allow_intx || self.msix.enable {
             return (false, false);
         }
         (self.irq_pending, !self.irq_pending)
     }
     fn intx_level(&self) -> bool {
-        self.irq.allow_intx && !self.msix_enable && self.irq_pending
+        self.irq.allow_intx && !self.msix.enable && self.irq_pending
     }
     fn request_mem_size(&mut self, size: u64) {
         self.inner.request_mem_size(size);
@@ -789,11 +767,7 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         self.inner.mem_status()
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
-        if self.pending_msi.is_empty() {
-            None
-        } else {
-            Some(self.pending_msi.remove(0))
-        }
+        self.msix.take_pending()
     }
     fn ioevent_specs(&self) -> Vec<(u8, u64, u32, RawFd)> {
         self.inner
@@ -831,13 +805,7 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         let nq = self.num_queues();
         let mut out = vec![None; nq];
         for q in 0..nq {
-            if let Some(msg) = pc::msi_for(
-                &self.msix_table,
-                &self.queue_msix_vector,
-                q,
-                self.msix_enable,
-                self.msix_function_mask,
-            ) {
+            if let Some(msg) = self.msix.msi_for_queue(q) {
                 out[q] = Some(msg);
             }
         }
@@ -864,14 +832,14 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         w.u8(self.device_status);
         w.u8(self.config_generation);
         w.u16(self.queue_select);
-        w.u16(self.msix_config);
-        w.bool(self.msix_enable);
-        w.bool(self.msix_function_mask);
-        pc::write_msix(&mut w, &self.msix_table);
-        w.u32(self.queue_msix_vector.len() as u32);
-        for v in &self.queue_msix_vector { w.u16(*v); }
-        w.u32(self.pending_msi.len() as u32);
-        for (a, d) in &self.pending_msi { w.u64(*a); w.u32(*d); }
+        w.u16(self.msix.config_vector);
+        w.bool(self.msix.enable);
+        w.bool(self.msix.function_mask);
+        pc::write_msix(&mut w, &self.msix.table);
+        w.u32(self.msix.queue_vectors.len() as u32);
+        for v in &self.msix.queue_vectors { w.u16(*v); }
+        w.u32(self.msix.pending.len() as u32);
+        for (a, d) in &self.msix.pending { w.u64(*a); w.u32(*d); }
         w.bool(self.irq_pending);
         w.bool(self.deassert);
         w.bool(self.intx_asserted);
@@ -884,13 +852,14 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         let (Some(ds), Some(cg)) = (r.u8(), r.u8()) else { return false; };
         let (Some(qs), Some(mc)) = (r.u16(), r.u16()) else { return false; };
         let (Some(me), Some(mfm)) = (r.bool(), r.bool()) else { return false; };
-        let mut table = self.msix_table.clone();
+        let mut table = self.msix.table.clone();
         if !pc::read_msix(&mut r, &mut table) { return false; }
         let Some(nv) = r.u32() else { return false; };
-        if nv as usize != self.queue_msix_vector.len() { return false; }
-        for v in self.queue_msix_vector.iter_mut() {
+        if nv as usize != self.msix.queue_vectors.len() { return false; }
+        let mut qvs = Vec::with_capacity(nv as usize);
+        for _ in 0..nv {
             let Some(x) = r.u16() else { return false; };
-            *v = x;
+            qvs.push(x);
         }
         let Some(np) = r.u32() else { return false; };
         let mut pmsi = Vec::with_capacity(np as usize);
@@ -907,11 +876,12 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         self.device_status = ds;
         self.config_generation = cg;
         self.queue_select = qs;
-        self.msix_config = mc;
-        self.msix_enable = me;
-        self.msix_function_mask = mfm;
-        self.msix_table = table;
-        self.pending_msi = pmsi;
+        self.msix.config_vector = mc;
+        self.msix.enable = me;
+        self.msix.function_mask = mfm;
+        self.msix.table = table;
+        self.msix.queue_vectors = qvs;
+        self.msix.pending = pmsi;
         self.irq_pending = irq;
         self.deassert = de;
         self.intx_asserted = ia;
@@ -1005,7 +975,7 @@ impl<D: VirtioDevice> PciDevice<GuestMemoryMmap> for VirtioPci<D> {
         mem: &crate::virtio_iommu::DmaView<'_, GuestMemoryMmap>,
     ) {
         if bar == 1 {
-            pc::msix_bar_write(&mut self.msix_table, offset, data);
+            self.msix.bar_write(offset, data);
             self.irq_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return;
         }
@@ -1218,7 +1188,7 @@ mod tests {
         let mut tbl = [0u8; 16];
         tbl[0..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
         tbl[8..12].copy_from_slice(&0x40u32.to_le_bytes());
-        pc::msix_bar_write(&mut d.msix_table, 16, &tbl);
+        pc::msix_bar_write(&mut d.msix.table, 16, &tbl);
         // common: queue 0 select/ready/vector 1, addresses
         d.write_common(0x16, &0u16.to_le_bytes());
         d.write_common(0x18, &8u16.to_le_bytes());

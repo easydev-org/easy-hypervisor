@@ -16,7 +16,7 @@
 
 use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_pci_common::{
-    self as pc, CommonCfg, CommonWrite, MsixEntry, QueueSnap,
+    self as pc, CommonCfg, CommonWrite, MsixEntry, MsixState, QueueSnap,
 };
 use crate::virtio_ring;
 use crate::hv::GuestMem;
@@ -104,16 +104,8 @@ pub struct VirtioPciBlkLegacy {
     queue: Queue,
     // interrupt (MSI-X only; legacy INTx GSI is intentionally not stored/used)
     wce: bool,
-    // MSI-X state (function mask lives in the capability's Message Control; per-entry mask in the
-    // table's vector_ctl). This device is MSI-X ONLY: no INTx pin/line is exposed. A modern OS driver
-    // picks MSI-X; the legacy INTx path is intentionally omitted.
-    msix_enable: bool,
-    msix_function_mask: bool,
-    msix_table: [MsixEntry; MSIX_ENTRIES],
-    /// Vector the guest selected for the virtqueue (queue_msix_vector). 0xffff = none.
-    queue_msix_vector: u16,
-    /// Pending MSI (address, data) to deliver via KVM_SIGNAL_MSI; drained by the run loop.
-    pending_msi: Option<(u64, u32)>,
+    /// Shared MSI-X state (table on BAR1, cap at 0x84/0x98, 1 config + 1 queue vector).
+    msix: MsixState,
     // Legacy virtio-0.9.5 transport state (OVMF/illumos).
     /// Legacy Device Features read toggles: 0 => return low 32 features, 1 => high 32.
     legacy_devfeat_read: u8,
@@ -187,11 +179,7 @@ impl VirtioPciBlkLegacy {
                 ..Default::default()
             },
             wce: true,
-            msix_enable: false,
-            msix_function_mask: false,
-            msix_table: [MsixEntry::default(); MSIX_ENTRIES],
-            queue_msix_vector: 0xffff,
-            pending_msi: None,
+            msix: MsixState::new(1, 0x98, MSIX_ENTRIES, 1),
             legacy_devfeat_read: 0,
             legacy_guestfeat_write: 0,
             legacy_guest_features: 0,
@@ -317,7 +305,7 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
         }
         // The MSI-X table (offset 0..0x1000) + PBA (0x1000..0x2000) live on their own BAR.
         if bar as usize == self.msix_bar_index() as usize {
-            pc::msix_bar_read(&self.msix_table, offset, data);
+            self.msix.bar_read(offset, data);
             return;
         }
         match pc::classify(offset) {
@@ -358,8 +346,8 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
                 self.modern_bar_index(),
                 self.msix_bar_index(),
                 MSIX_ENTRIES as u16,
-                self.msix_enable,
-                self.msix_function_mask,
+                self.msix.enable,
+                self.msix.function_mask,
                 true,
             ));
         }
@@ -393,8 +381,8 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
         m[0] = 0x11;
         m[1] = 0x84;
         let mut mc: u16 = (MSIX_ENTRIES as u16).saturating_sub(1);
-        if self.msix_function_mask { mc |= 1 << 14; }
-        if self.msix_enable { mc |= 1 << 15; }
+        if self.msix.function_mask { mc |= 1 << 14; }
+        if self.msix.enable { mc |= 1 << 15; }
         m[2..4].copy_from_slice(&mc.to_le_bytes());
         // table: BAR1 offset 0; PBA: BAR1 offset 0x800 (qemu layout).
         m[4..8].copy_from_slice(&(self.msix_bar_index() as u32).to_le_bytes());
@@ -423,18 +411,18 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
         if !self.irq.allow_intx {
             return (false, false);
         }
-        if self.legacy_mode || (self.is_transitional() && !self.msix_enable) {
+        if self.legacy_mode || (self.is_transitional() && !self.msix.enable) {
             return (self.legacy_irq, !self.legacy_irq);
         }
         (false, false)
     }
     fn intx_level(&self) -> bool {
         self.irq.allow_intx
-            && (self.legacy_mode || (self.is_transitional() && !self.msix_enable))
+            && (self.legacy_mode || (self.is_transitional() && !self.msix.enable))
             && self.legacy_irq
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
-        self.pending_msi.take()
+        self.msix.take_pending()
     }
     fn reset(&mut self) {
         self.reset_device();
@@ -454,8 +442,8 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
             let mut c = pc::msix_cap(
                 self.msix_bar_index(),
                 MSIX_ENTRIES as u16,
-                self.msix_enable,
-                self.msix_function_mask,
+                self.msix.enable,
+                self.msix.function_mask,
             );
             if self.is_transitional() {
                 // Match qemu's MSI-X cap byte-for-byte (and config_caps()): the cap is the head
@@ -479,8 +467,7 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
         if off == msix_at + 2 {
             // low byte: table-size bits are read-only; ignore. (enable bit is in high byte)
         } else if off == msix_at + 3 {
-            self.msix_enable = val & 0x80 != 0;
-            self.msix_function_mask = val & 0x40 != 0;
+            self.msix.write_cap(off, val);
         }
     }
 
@@ -494,11 +481,11 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
         pc::write_legacy_queue(&mut w, self.queue.num, self.queue.ready, self.queue.desc,
             self.queue.avail, self.queue.used, self.queue.last_avail, self.queue.notify_off);
         w.bool(self.wce);
-        w.bool(self.msix_enable);
-        w.bool(self.msix_function_mask);
-        pc::write_msix(&mut w, &self.msix_table);
-        w.u16(self.queue_msix_vector);
-        match self.pending_msi {
+        w.bool(self.msix.enable);
+        w.bool(self.msix.function_mask);
+        pc::write_msix(&mut w, &self.msix.table);
+        w.u16(self.msix.queue_vectors[0]);
+        match self.msix.pending.first().copied() {
             Some((a, d)) => { w.u8(1); w.u64(a); w.u32(d); }
             None => w.u8(0),
         }
@@ -522,14 +509,14 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
         let (Some(ds), Some(cg)) = (r.u8(), r.u8()) else { return false; };
         let Some((num, ready, desc, avail, used, last_avail, notify_off)) = pc::read_legacy_queue(&mut r) else { return false; };
         let (Some(wce), Some(me), Some(mfm)) = (r.bool(), r.bool(), r.bool()) else { return false; };
-        let mut table = self.msix_table;
+        let mut table = self.msix.table.clone();
         if !pc::read_msix(&mut r, &mut table) { return false; }
         let Some(qmv) = r.u16() else { return false; };
         let Some(ph) = r.u8() else { return false; };
         let pending_msi = if ph != 0 {
             let (Some(a), Some(d)) = (r.u64(), r.u32()) else { return false; };
-            Some((a, d))
-        } else { None };
+            vec![(a, d)]
+        } else { Vec::new() };
         let (Some(ldr), Some(lgw), Some(lgf)) = (r.u8(), r.u8(), r.u64()) else { return false; };
         let (Some(lqs), Some(lpfn), Some(lisr)) = (r.u16(), r.u32(), r.u8()) else { return false; };
         let (Some(lcv), Some(lqv)) = (r.u16(), r.u16()) else { return false; };
@@ -541,11 +528,11 @@ impl PciDeviceInfo for VirtioPciBlkLegacy {
         self.config_generation = cg;
         self.queue = Queue { num, ready, desc, avail, used, last_avail, notify_off };
         self.wce = wce;
-        self.msix_enable = me;
-        self.msix_function_mask = mfm;
-        self.msix_table = table;
-        self.queue_msix_vector = qmv;
-        self.pending_msi = pending_msi;
+        self.msix.enable = me;
+        self.msix.function_mask = mfm;
+        self.msix.table = table;
+        self.msix.queue_vectors[0] = qmv;
+        self.msix.pending = pending_msi;
         self.legacy_devfeat_read = ldr;
         self.legacy_guestfeat_write = lgw;
         self.legacy_guest_features = lgf;
@@ -578,7 +565,7 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciBlkLegacy {
             return;
         }
         if bar as usize == self.msix_bar_index() as usize {
-            pc::msix_bar_write(&mut self.msix_table, offset, data);
+            self.msix.bar_write(offset, data);
             return;
         }
         match pc::classify(offset) {
@@ -588,7 +575,7 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciBlkLegacy {
                 // servicing, deliver a completion interrupt: MSI-X when enabled, else assert the
                 // legacy INTA line (a transitional/modern-without-MSI-X guest must still see it).
                 self.process(mem);
-                if self.msix_enable {
+                if self.msix.enable {
                     self.raise_queue_msix();
                 } else {
                     self.legacy_isr |= 1;
@@ -618,7 +605,7 @@ impl VirtioPciBlkLegacy {
             // clamped the queue to 128, corrupting the ring (illumos panicked in kobj_text_alloc).
             size: if self.queue.num == 0 { QUEUE_MAX as u32 } else { self.queue.num as u32 },
             ready: self.queue.ready,
-            msix_vector: self.queue_msix_vector,
+            msix_vector: self.msix.queue_vectors[0],
             notify_off: self.queue.notify_off,
             desc: self.queue.desc,
             avail: self.queue.avail,
@@ -642,7 +629,7 @@ impl VirtioPciBlkLegacy {
                 self.device_status = v;
                 if v == 0 {
                     self.queue = Queue { notify_off: 0, ..Default::default() };
-                    self.queue_msix_vector = 0xffff;
+                    self.msix.queue_vectors[0] = 0xffff;
                 }
             }
             CommonWrite::SetQueueSelect(_) => {} // single queue; ignore
@@ -656,7 +643,7 @@ impl VirtioPciBlkLegacy {
                 }
             }
             CommonWrite::SetQueueMsixVector(v) => {
-                self.queue_msix_vector = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
+                self.msix.queue_vectors[0] = if v < MSIX_ENTRIES as u16 { v } else { 0xffff };
             }
             CommonWrite::SetQueueAddr { which, high, word } => {
                 let (mut d, mut a, mut u) = (self.queue.desc, self.queue.avail, self.queue.used);
@@ -801,16 +788,7 @@ impl VirtioPciBlkLegacy {
         if self.legacy_mode {
             return; // legacy INTx path handled in legacy_write (ISR + legacy_irq)
         }
-        let vectors = [self.queue_msix_vector];
-        if let Some(msg) = pc::msi_for(
-            &self.msix_table,
-            &vectors,
-            0,
-            self.msix_enable,
-            self.msix_function_mask,
-        ) {
-            self.pending_msi = Some(msg);
-        }
+        self.msix.raise_queue(0);
     }
 
     /// Device-level reset to power-on state on a guest-requested system reset (0xCF9): the OS
@@ -823,11 +801,8 @@ impl VirtioPciBlkLegacy {
         self.config_generation = 0;
         self.queue = Queue { notify_off: 0, ..Default::default() };
         self.wce = true;
-        self.msix_enable = false;
-        self.msix_function_mask = false;
-        self.msix_table = [MsixEntry::default(); MSIX_ENTRIES];
-        self.queue_msix_vector = 0xffff;
-        self.pending_msi = None;
+        self.msix.reset();
+        self.msix.table = vec![MsixEntry::default(); MSIX_ENTRIES];
         self.legacy_devfeat_read = 0;
         self.legacy_guestfeat_write = 0;
         self.legacy_guest_features = 0;
@@ -983,8 +958,8 @@ pub(crate) fn legacy_read_impl(&mut self, offset: u64, data: &mut [u8]) {
         }
         0x14..=0x63 => {
             // Config starts at 0x14 (no MSI-X) or 0x18 (MSI-X, after the two vector-select regs).
-            let cfg_off: u64 = if self.msix_enable { 0x18 } else { 0x14 };
-            if self.msix_enable {
+            let cfg_off: u64 = if self.msix.enable { 0x18 } else { 0x14 };
+            if self.msix.enable {
                 if offset == 0x14 {
                     img[0x14..0x16].copy_from_slice(&self.legacy_cfg_vector.to_le_bytes());
                 } else if offset == 0x16 {
@@ -1043,10 +1018,10 @@ pub(crate) fn legacy_write_impl<M: GuestMem>(&mut self, offset: u64, data: &[u8]
             if crate::envcfg::flag("EHYP_TRACE_LEGACY_BLK") {
                 eprintln!(
                     "VBLK_NOTIFY msix_enable={} msix_fn_mask={} queue_msix_vector={:#x} legacy_queue_vector={:#x}",
-                    self.msix_enable, self.msix_function_mask, self.queue_msix_vector, self.legacy_queue_vector
+                    self.msix.enable, self.msix.function_mask, self.msix.queue_vectors[0], self.legacy_queue_vector
                 );
             }
-            if self.legacy_mode || !self.msix_enable {
+            if self.legacy_mode || !self.msix.enable {
                 // Legacy/transitional INTx: set the ISR used bit and assert INTA. Also required in
                 // transitional mode when the guest does not enable MSI-X: otherwise a completion
                 // delivers NEITHER an MSI NOR an INTx and the driver spins waiting.
@@ -1056,13 +1031,13 @@ pub(crate) fn legacy_write_impl<M: GuestMem>(&mut self, offset: u64, data: &[u8]
                 self.raise_queue_msix();
             }
         }
-        0x14..=0x15 if self.msix_enable => {
+        0x14..=0x15 if self.msix.enable => {
             self.legacy_cfg_vector = pc::u16_at(data); // legacy MSI-X config-change vector
         }
-        0x16..=0x17 if self.msix_enable => {
+        0x16..=0x17 if self.msix.enable => {
             // Legacy MSI-X queue vector selector -> the vector the queue raises on completion.
             self.legacy_queue_vector = pc::u16_at(data);
-            self.queue_msix_vector = self.legacy_queue_vector;
+            self.msix.queue_vectors[0] = self.legacy_queue_vector;
         }
         0x12 => {
             if !data.is_empty() {
