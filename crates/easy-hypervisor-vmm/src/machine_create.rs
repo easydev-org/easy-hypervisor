@@ -5,6 +5,21 @@ mod build;
 use build::{build_pci_bridge, build_virtio_devices, load_kernel, VdevBundle};
 use crate::*;
 
+/// Create the shared PCM tap for `[virtio.snd]` when the device is enabled, and install it on the
+/// virtio-snd core during device construction. Returns `None` when virtio-snd is not configured.
+pub(crate) fn build_snd_tap(
+    config: &MachineConfig,
+) -> Option<std::sync::Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>> {
+    #[cfg(feature = "dev-virtio-snd")]
+    {
+        if config.virtio.snd.enabled {
+            return Some(std::sync::Arc::new(std::sync::Mutex::new(crate::virtio_snd::PcmTap::new())));
+        }
+    }
+    let _ = config;
+    None
+}
+
 impl MicroVm {
     pub fn create(config: &MachineConfig) -> Result<Self, VmmError> {
         if !config.machine.is_direct() {
@@ -96,8 +111,10 @@ impl MicroVm {
 
         // = VIRTIO-MMIO DEVICES + TPM (one named step; see build_virtio_devices) =============
         #[allow(unused_variables)]
+        // virtio-snd PCM tap (ehctrl audio): created once and shared with Devices + the snd device.
+        let snd_tap = build_snd_tap(config);
         let VdevBundle { #[cfg(feature = "dev-virtio-blk")] blk, #[cfg(feature = "dev-virtio-blk")] blk_vhost_user, #[cfg(feature = "dev-virtio-net")] net, #[cfg(feature = "dev-virtio-net")] net_vhost_user, #[cfg(feature = "dev-virtio-gpu")] gpu_dev, #[cfg(feature = "dev-virtio-input")] input_kbd, #[cfg(feature = "dev-virtio-input")] input_tab, #[cfg(feature = "dev-virtio-balloon")] balloon, #[cfg(all(feature = "dev-tpm", unix))] tpm, mmio_devs, extra_mmio, pci_bridge } =
-            build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, { let ctl_wake = ctl.clone(); move || ctl_wake.wake_bsp() }, vm.clone(), memory_map.clone())?;
+            build_virtio_devices(config, &mem, mem_size, virtio_irq_base, blk_gsi, net_gsi, gpu_gsi, { let ctl_wake = ctl.clone(); move || ctl_wake.wake_bsp() }, vm.clone(), memory_map.clone(), snd_tap.clone())?;
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if config.acpi.tables {
             let ecam = if pci_bridge.is_some() {
@@ -426,6 +443,7 @@ impl MicroVm {
                     std::collections::VecDeque::new(),
                 )),
                 display_fb: gpu_fb,
+                snd_tap: snd_tap,
                 pci: pci_bridge,
                 serial_rx: serial_rx,
                 serial_rx_pending: serial_rx_pending,

@@ -12,6 +12,103 @@
 > 测试（vmm 407 passed）+ release 0 warning；pod 实测 microvm balloon、q35 kernel blk、q35 UEFI、SMP 2 CPU、
 > 真实 virtiofsd e2e、4 GiB q35 快照/恢复与跨进程 `--restore`、ReactOS 桌面（474662 px）。
 >
+> **feat/ctrl（2026-12-24）— 新云桌面协议 `ehctrl` M1（`docs/ctrl-protocol.md`）**：
+> 协议/线格式/状态机/WS 服务端手写零依赖（`crates/easy-hypervisor-vmm/src/ctrl/`：`protocol.rs`
+> 帧与全部 type 编解码 + `MORE` 分片重组、`auth.rs` VIEW/CONTROL 常量时间 token、`keys.rs`
+> W3C 键名→Linux keycode/USB HID、`session.rs` transport-neutral `CtrlSession` + 脏 tile 差分/缩放/
+> 几何变更 Hello、`png.rs` store-only PNG、`ws.rs` RFC6455 + SHA1/base64、`fuzz.rs` 确定性 fuzz）；
+> CLI 接线（`--ctrl-listen <addr>` / `--ctrl-token`，`GET /ctrl` WS 升级 + `GET /ctrl-ui` 最小浏览器
+> UI；`VmBackend` 只读 VMM 设备：`VmControl.fb/hid/input/devices`，与 VNC 同层）。提交 `192b2d1`
+> （设计）+ `8907663`（M1 实现）。
+> 验证：vmm `ctrl::` 23 tests（含 fuzz）+ workspace 全量 `cargo test --workspace --locked --all-targets`
+> 通过（vmm 447 passed / 2 ignored）；release 构建 0 warning；`x86_64-pc-windows-gnu` check 通过。
+> pod 实测（`ehypdev-ctrl`，q35 + OVMF 4M + Redox 桌面镜像 1280×800，`--ctrl-listen 127.0.0.1:18080
+> --ctrl-token secret`）：脚本 WS 客户端校验 101 + `Sec-WebSocket-Accept` + `ehctrl.v1` 回显；
+> 初始 Hello（1280×800）；Auth 错 token→VIEW（输入/ConfigSet 被拒且画面不变）、正确→CONTROL；
+> 输入经 xHCI HID + VIRTIO-INPUT 生效——`ArrowDown` 让 Redox bootloader 高亮移动，收到 6 个
+> 64×64 脏 tile `VideoRaw` 且截图 hash 变化（`before/after` PNG 有效、CRC+inflate 校验通过）；
+> Ping/Pong、ConfigSet（非法值拒绝不改配置；640×480 合法值顺序 Hello→ConfigAck→全帧 640×480）、
+> KeyFrameReq 强制全帧、ShotReq PNG（1024×768/1280×800 CRC 校验）均通过。
+> 已知限制（M1）：仅 raw BGRA（无 H.264/VP9/AV1，M3）；`hasAudio=0`（virtio-snd tee 留 M4）；
+> 无 guest 剪贴板通道（ClipGet 返回空）；`--fork/--multi` 暂不启动 ehctrl；`/ctrl-ui` 为最小示例。
+>
+> **feat/ctrl 后续（2026-12-24）— Ubuntu 26.04 桌面实测 + 浏览器输入修复**：
+> 用 GHCR 发布盘 `easy-hypervisor-os-compat:linux-ubuntu`（zstd 3.4 GiB → 64 GiB 稀疏 raw，GNOME 自动登录）
+> 起 q35+OVMF 4M+`virtio-gpu` 1920×1080（guest 取 1280×832）+ xHCI USB 键盘/平板 + virtio-input；
+> 经 `k3s` Service `sandbox/ehypdev-ctrl:18080` + 集群 `infra/caddy` 的
+> `18080--ehypdev-ctrl.sandbox.10.199.64.20.nip.io`（TLS/WSS）在真实 Chrome 中验证：点击 canvas 后
+> `Super` 打开 GNOME overview、键入 `terminal` 搜索出 Terminal 图标；串口日志确认 guest 枚举到
+> `QEMU USB Keyboard`/`QEMU USB Tablet`（xHCI）与 virtio-input。修复 UI：键盘监听从 canvas 改为
+> window（工具栏输入框除外，避免必须先精确点中 canvas）、Auth 成功自动聚焦、画布内本地指针标记
+> （virtio-gpu 光标走 cursorq 不进 framebuffer）、提示条显示 `keyboard/mouse captured`；
+> `keys.rs` 补 US 布局 shifted 符号（`!@#…?` → 物理键 + Shift）并更新单测。
+> 验证：vmm `ctrl::` 23 tests、workspace 全量测试通过、release 0 warning、Windows check 通过。
+>
+> **feat/ctrl 后续（2026-12-24）— M3 H.264（OpenH264）+ WebCodecs**：
+> 新增 `crates/easy-hypervisor-vmm/src/ctrl/h264.rs`（OpenH264 0.9，BSD-2，源码编译；ScreenContentRealTime +
+> Bitrate 码控 + Baseline + keyint 60；BGRA→I420 用 OpenH264 `BgraSliceU8`；IDR 带 SPS/PPS）；
+> 协议 `Video`(0x10) 帧头 `encode_video_header`/`VideoHeader`（display u8, codec u8, seq u64, pts_us u64）
+> + `ENC_OPENH264=7`；会话 `CtrlConfig.codec/keyint`、`Hello` 广告 `CODEC_H264` + `codec_mask`、
+> `HelloAck` 按客户端能力切 codec（H.264↔raw，切换先发新 Hello 再发帧，并强制 IDR）、`KeyFrameReq`
+> 强制 IDR、`ConfigSet` 支持 `codec`/`encoder` 校验；`emit_h264` 复用 scratch，奇数尺寸偶数补齐；
+> 无 `ctrl-h264` 构建自动回退 raw BGRA。CLI/`ctrl-ui.html`：`HelloAck` 携带首选 codec，WebCodecs
+> `VideoDecoder`（`avc1.*` 从 SPS 提取，`EncodedVideoChunk` key/delta，`drawImage` 上屏，解码错误自动
+> 请求 raw 回退）；修复 `TextDecoder` 与 decoder 变量重名。musl 静态构建：`.cargo/config.toml` +
+> `scripts/musl-cxx.sh`（musl-gcc 作 C++ 驱动）+ `ctrl::cxx_shim`（`operator new/delete`、
+> `__cxa_guard_*`、`__cxa_pure_virtual`）——`x86_64-unknown-linux-musl` 静态 6.7 MB 无 NEEDED。
+> 实测（Ubuntu 26.04 GNOME 1280×832）：raw 整帧 4.26 MB；H.264 首 IDR ~24–37 KB、delta 0.3–45 KB
+> （打字动画 5s 50 帧仅 171 KB，约 0.04 MB/s；编码 ~12 ms/帧@1280×832）；真实 Chrome 通过 nip.io
+> WSS 打开 `/ctrl-ui`，WebCodecs 解码显示 GNOME、Super+输入 `terminal` 正常，解码错误回退 raw 路径
+> 与 codec 切换（raw→H.264→raw）均实测通过。新增 `full-noh264` feature（raw-only 回退构建，
+> 单测 24 passed）；musl 静态与 GNU release 均 0 warning；workspace 全量 451 passed（含 H.264 单测）。
+>
+> **feat/ctrl 后续（2026-12-24）— 去掉 raw 回退 + 无 token 开放模式**：
+> `ctrl-h264` 构建只提供 H.264：`Hello.video.codec_mask` 只广告 H.264|PNG（不再含 raw），`codec_supported`
+> 只认 H.264，`HelloAck`/`ConfigSet` 请求 raw 被忽略/拒绝，编码器初始化/编码失败只丢帧（记 warn），
+> 绝不降级发 `VideoRaw`；`full-noh264` 构建仍 raw-only。`ctrl-ui.html` 同步：`HelloAck` 固定请求
+> H.264，WebCodecs 不可用/解码失败只显示错误不请求 raw。部署去掉 `--ctrl-token`（空 token = auth
+> 关闭，连接即 CONTROL，无需 secret）。实测（Ubuntu VM，`--ctrl-listen 0.0.0.0:18080` 无 token）：
+> Hello `mask=0x11 active=H264 enc=OpenH264`；无 Auth 直接 PING/输入生效；Super 触发 12 帧 Video、
+> 0 帧 raw；HelloAck/ConfigSet 请求 raw 被拒且不发 raw/Hello；真实 Chrome 页面 status 直接 CONTROL、
+> 画面正常。测试：`ctrl::` 26 passed（h264）/ 24 passed（no-h264）；musl 静态 6.7 MB 无 NEEDED。
+>
+> **feat/ctrl 后续（2026-12-24）— 音频现状核查（ehctrl 音频 M4 尚未实现）**：
+> 底层 virtio-snd 正常：Ubuntu 26.04 guest 枚举到 `card 0: SoundCard [VirtIO SoundCard] device 0:
+> virtio-snd [VirtIO PCM 0]`、`/dev/snd/pcmC0D0p`，`lsmod` 有 `virtio_snd/snd_pcm`；`speaker-test -t sine
+> -f 440` 写入 `[virtio.snd] sink="file:/disks/ctrlwork3/snd.pcm"`（2.6 MB），解析为 32-bit LE 立体声、
+> 左声道过零 880 次/秒 = **440 Hz**，峰值正常。但 ehctrl 协议侧音频仍是占位：`Hello.caps` 无
+> `CAP_AUDIO`（caps=0x1d）、`AudioBlock.hasAudio=0`，`AudioReq/AudioOff` 只置 `audio_on`，不产生
+> `Audio(0x20)` 帧，也没有 `SndTap`/Opus 编码器/WebAudio；实测发 `AudioReq` 后 2s 内 0 个 0x20 帧。
+> 另修复 `ctrl-ui.html` 解析 Hello display 条目偏移（7 字节而非 6 字节，状态栏此前误显示 raw）。
+> 该轮测试中 pod 因在 64 GiB 磁盘上 `grep -a` 触发 OOMKilled，已重建 pod（IP 172.17.0.223）并恢复
+> VM；后续大文件检索避免整盘 grep。
+>
+> **feat/ctrl 后续（2026-12-24）— M4 音频（Opus + WebAudio）**：
+> `virtio_snd.rs` 新增 `PcmTap`（`SndSink` 旁路 ring，2s@48k 上限、溢出丢最旧；`set_params` 记录
+> format/channels/rate；支持 U8/S8/S16/U16/S24_3/U24_3/S32/U32/FLOAT，立体声/单声道，线性重采样到
+> 48k stereo s16；`VirtioSndCore::set_tap` 在 `write_output` 旁路）并在 `Devices`/`MicroVm`/`VmControl`/
+> `VmBackend` 暴露 `snd_tap()`（PCI 与 MMIO 两条构建路径都接上；`[virtio.snd] enabled=true` 即创建）。
+> 新 feature `ctrl-opus`（`opus` 0.4 / libopus 0.7.9，CMake 源码编译，musl 静态也通过）：`ctrl/audio.rs`
+> `AudioEncoder`（48k stereo，20ms=960 帧一包，96kbps，Audio 应用，complexity 5）；`CtrlSession`：
+> `Hello.caps` 含 `CAP_AUDIO`、`AudioBlock.hasAudio=1`（有 tap + `ctrl-opus` 时）、`AudioReq` 懒建编码器
+> 并清空陈旧缓冲、`AudioOff` 停止、`pump_audio` 排空 tap → Opus → `Audio`(0x20, `encode_audio_header`
+> seq u32 + pts_us u64 + Opus 包)；CLI 会话循环同时 `pump_video`+`pump_audio`；`ctrl-ui.html` 增加
+> `Audio: off/on` 按钮（无 `hasAudio` 时禁用）、WebCodecs `AudioDecoder`（`opus` + 手写 OpusHead
+> description）→ WebAudio `AudioContext` 播放（`AudioData`→`AudioBuffer`→`AudioBufferSourceNode`，带
+> 欠载重同步）；另修复 `Hello` display 条目偏移（7 字节）与开放模式下 UI 未发空 `Auth` 导致 `ctrl=false`
+> 的问题（现在总是发 Auth；`/ctrl-ui` 加 `Cache-Control: no-store`）。
+> 实测（Ubuntu 26.04 guest，串口 `speaker-test -t sine -f 440` 经 virtio-snd）：`Hello caps=0x1f`
+> `CAP_AUDIO=1 hasAudio=1`；WS 收到 199 个 `Audio` 帧（seq 连续、pts 约 20ms 间隔），用 libopus 解码
+> 得 3.98s 音频、正弦波 440.0 Hz；真实 Chrome 页面点 `Audio: on` 后 123 包/28KB 经 AudioDecoder 解码
+> 并在 AudioContext 调度（state=running，decState=configured）。单测：vmm 457 passed（含 audio tap/
+> opus/会话 audio 3+ 测试）、`full-noh264` 30 passed、release 0 warning、Windows cross-check 通过、
+> musl 静态 7.4 MB 无 NEEDED。
+> 后续（2026-12-24）：音频改为**默认开启**——`ctrl-ui.html` 在首个 Hello 显示 `hasAudio` 且
+> `AuthOk` 为 CONTROL 后自动 `enableAudio()`（无需点击），按钮初始/状态显示 `Audio: on`；浏览器
+> 自动播放策略下若 `AudioContext` 处于 suspended，则在首次 pointerdown/keydown 时 resume；用户仍可
+> 点按钮关掉（`Audio: off` 发 AudioOff）。实测无点击打开页面即 `audioOn=true, dec=configured,
+> ctx=running`，guest 播 440Hz 后收到 78 包/14.7KB 并调度播放。
+>
 
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、

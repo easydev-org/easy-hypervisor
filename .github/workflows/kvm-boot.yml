@@ -68,7 +68,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             protobuf-compiler build-essential pkg-config busybox-static cpio gzip \
-            linux-image-generic
+            linux-image-generic musl-tools nasm
           protoc --version
           ls -l /boot/vmlinuz-* 2>/dev/null || echo "no /boot/vmlinuz"
 

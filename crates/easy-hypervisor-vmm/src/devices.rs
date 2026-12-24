@@ -78,6 +78,8 @@ pub struct Devices {
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<crate::input::InputEvent>>>,
     /// Shared framebuffer of the display device (mmio or pci), for the built-in VNC backend.
     pub(crate) display_fb: Option<crate::framebuffer::SharedFb>,
+    /// Shared PCM tap of the virtio-snd playback stream (installed when the device is built).
+    pub(crate) snd_tap: Option<std::sync::Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>>,
     /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASY_HYPERVISOR_PCI.
     pub(crate) pci: Option<pci::PciBridge>,
     /// The eventfd registered on the virtio GSI; writing it raises the virtio IRQ (KVM_IRQFD).
@@ -646,6 +648,11 @@ impl Devices {
     /// Shared framebuffer of the display device (if a display is configured), for a VNC backend.
     pub fn display_fb(&self) -> Option<crate::framebuffer::SharedFb> {
         self.display_fb.clone()
+    }
+
+    /// Shared PCM tap of the virtio-snd playback stream, if the VM has virtio-snd.
+    pub fn snd_tap(&self) -> Option<std::sync::Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>> {
+        self.snd_tap.clone()
     }
 
     /// Re-blit every RAM-backed display device's guest-written framebuffer into its shared

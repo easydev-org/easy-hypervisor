@@ -129,6 +129,7 @@ pub mod bus;
 pub mod cpumodel;
 pub mod defer;
 pub mod control;
+pub mod ctrl;
 pub mod envcfg;
 pub mod mmio_map;
 pub mod mmio_device;
@@ -656,6 +657,11 @@ impl MicroVm {
     /// Shared handle to this VM's device set (for daemon diagnostics).
     pub fn devices_handle(&self) -> Arc<std::sync::Mutex<Devices>> {
         self.devices.clone()
+    }
+
+    /// Shared PCM tap of this VM's virtio-snd playback stream (ehctrl audio source), if present.
+    pub fn snd_tap(&self) -> Option<std::sync::Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>> {
+        self.devices.lock().unwrap_or_else(|e| e.into_inner()).snd_tap()
     }
 }
 

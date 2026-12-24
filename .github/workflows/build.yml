@@ -30,7 +30,7 @@ jobs:
         # the rest is the C toolchain the musl target links with.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler build-essential
+          sudo apt-get install -y --no-install-recommends protobuf-compiler build-essential musl-tools nasm
           protoc --version
 
       - name: rust toolchain + musl target
