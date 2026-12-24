@@ -103,6 +103,11 @@
 >   await（`blk_any_signal` 聚合多个 worker），完成即 kick BSP；新增 reactor 信号单测。
 > - 验证：`cargo test --workspace --locked --all-targets` 全过（vmm 419 / config 18 / cli 17 / fuzz 11）；
 >   release build 0 warning；`cargo check --workspace --target x86_64-pc-windows-gnu` 通过。
+> - **pod `kvmdev-async`（有 `/dev/kvm`）实测**：新二进制跑 `/tmp/hb/runner/dev_bench.py --vmm ehyp`
+>   （microvm，3 reps，guest 内 `VIRTIO_F_RING_PACKED negotiated` 日志）：blk 2693.5 MB/s、rng 3.2、
+>   net 281.5、p9 167.7、pmem 898.6、seed 1408.1，全部 `status=OK`；q35 `virtio-pci-blk` packed
+>   实测 2990.7 MB/s（1 rep）。对照：同树关闭 packed（去掉 feature bit34）net 283.2 MB/s，说明
+>   net 与旧 `/usr/local/bin/ehyp`（369）的差异来自该基线二进制版本而非 packed；packed 未劣于 split。
 
 > **Round 15（2026-12-23）**：真实 `virtiofsd` 1.13.2 端到端跑通，并修掉 4 个前端协议/传输缺陷：
 > - **vhost-user status/reset 按协商 feature 条件化**（`vhost_user.rs`/`virtio_vhost_user.rs`）：
