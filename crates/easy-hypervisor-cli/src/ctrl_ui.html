@@ -7,7 +7,11 @@
   html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px/1.4 system-ui, sans-serif; }
   #bar { display: flex; gap: 8px; align-items: center; padding: 6px 10px; background: #1c1c1c; border-bottom: 1px solid #333; }
   #wrap { display: flex; justify-content: center; align-items: center; height: calc(100% - 34px); overflow: hidden; }
-  canvas { background: #000; outline: 1px solid #333; max-width: 100%; max-height: 100%; cursor: crosshair; }
+  canvas { background: #000; outline: 1px solid #333; max-width: 100%; max-height: 100%; cursor: none; }
+  #wrap { position: relative; }
+  #cursor { position: fixed; width: 16px; height: 16px; pointer-events: none; z-index: 10; display: none;
+            background: no-repeat center/contain url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1 1 L1 12 L4 9 L6.5 14.5 L8.5 13.5 L6 8 L10.5 8 Z' fill='white' stroke='black' stroke-width='1'/%3E%3C/svg%3E"); }
+  #hint { color: #aaa; font-size: 12px; }
   input, button { background: #2a2a2a; color: #ddd; border: 1px solid #444; border-radius: 3px; padding: 2px 6px; }
   #status { color: #8c8; }
 </style>
@@ -18,13 +22,14 @@
   <input id="token" type="password" placeholder="control token" size="14">
   <button id="btnAuth">Connect/Auth</button>
   <span id="status">disconnected</span>
+  <span id="hint">click canvas to capture keyboard/mouse</span>
   <select id="quality">
     <option value="native">native</option>
     <option value="hd">HD 1080p</option>
     <option value="sd">SD 720p</option>
   </select>
 </div>
-<div id="wrap"><canvas id="cv" width="1024" height="768"></canvas></div>
+<div id="wrap"><canvas id="cv" width="1024" height="768" tabindex="0"></canvas><div id="cursor"></div></div>
 <script>
 "use strict";
 // Minimal ehctrl client: WebSocket binary frames, raw BGRA tiles/full frames -> putImageData,
@@ -112,6 +117,7 @@ function handle(type, flags, p) {
   } else if (type === T_AUTH_OK) {
     ctrl = p[0] === 1;
     setStatus(ctrl ? "CONTROL" : "VIEW (read-only)", ctrl);
+    if (ctrl) cv.focus();
   } else if (type === T_VIDEO_RAW) {
     drawVideoRaw(p);
   } else if (type === T_CONFIG_ACK) {
@@ -143,7 +149,16 @@ function norm(ev) {
   const y = Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height));
   return [Math.round(x * 32767), Math.round(y * 32767)];
 }
+const cursorEl = document.getElementById("cursor");
+const hintEl = document.getElementById("hint");
+function showCursor(ev) {
+  const r = cv.getBoundingClientRect();
+  cursorEl.style.display = "block";
+  cursorEl.style.left = (ev.clientX - 1) + "px";
+  cursorEl.style.top = (ev.clientY - 1) + "px";
+}
 function moveEv(ev) {
+  showCursor(ev);
   if (!ctrl) return;
   const [x, y] = norm(ev);
   const p = new Uint8Array(5); p[0] = 0; p[1] = x >> 8; p[2] = x & 255; p[3] = y >> 8; p[4] = y & 255;
@@ -151,6 +166,9 @@ function moveEv(ev) {
 }
 const btnMap = { 0: 0, 1: 1, 2: 2 };
 cv.addEventListener("mousemove", moveEv);
+cv.addEventListener("mouseleave", () => { cursorEl.style.display = "none"; });
+cv.addEventListener("focus", () => { hintEl.textContent = "keyboard/mouse captured"; hintEl.style.color = "#8c8"; });
+cv.addEventListener("blur", () => { hintEl.textContent = "click canvas to capture keyboard/mouse"; hintEl.style.color = "#aaa"; });
 cv.addEventListener("mousedown", (ev) => {
   if (!ctrl) return; ev.preventDefault(); cv.focus();
   moveEv(ev);
@@ -170,9 +188,11 @@ cv.addEventListener("wheel", (ev) => {
 }, { passive: false });
 
 const MOD = { Control: 1, Shift: 2, Alt: 4, Meta: 8 };
-cv.tabIndex = 0;
-cv.addEventListener("keydown", (ev) => {
-  if (!ctrl) return;
+function isToolbarTarget(t) {
+  return t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.tagName === "BUTTON");
+}
+window.addEventListener("keydown", (ev) => {
+  if (!ctrl || isToolbarTarget(ev.target)) return;
   let mods = 0;
   if (ev.ctrlKey) mods |= 1; if (ev.shiftKey) mods |= 2; if (ev.altKey) mods |= 4; if (ev.metaKey) mods |= 8;
   let name = ev.key;
@@ -190,8 +210,8 @@ cv.addEventListener("keydown", (ev) => {
   sendFrame(T_KEY, p);
   ev.preventDefault();
 });
-cv.addEventListener("keyup", (ev) => {
-  if (!ctrl) return;
+window.addEventListener("keyup", (ev) => {
+  if (!ctrl || isToolbarTarget(ev.target)) return;
   let mods = 0;
   if (ev.ctrlKey) mods |= 1; if (ev.shiftKey) mods |= 2; if (ev.altKey) mods |= 4; if (ev.metaKey) mods |= 8;
   let name = ev.key;
@@ -218,6 +238,9 @@ function sendConfig(width, height) {
   sendFrame(T_CONFIG_SET, new Uint8Array(parts));
 }
 document.getElementById("btnAuth").onclick = connect;
+document.getElementById("token").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") { ev.preventDefault(); connect(); }
+});
 document.getElementById("quality").onchange = (ev) => {
   if (!ctrl) return;
   if (ev.target.value === "sd") sendConfig(1280, 720);

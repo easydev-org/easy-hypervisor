@@ -32,6 +32,18 @@
 > 已知限制（M1）：仅 raw BGRA（无 H.264/VP9/AV1，M3）；`hasAudio=0`（virtio-snd tee 留 M4）；
 > 无 guest 剪贴板通道（ClipGet 返回空）；`--fork/--multi` 暂不启动 ehctrl；`/ctrl-ui` 为最小示例。
 >
+> **feat/ctrl 后续（2026-12-24）— Ubuntu 26.04 桌面实测 + 浏览器输入修复**：
+> 用 GHCR 发布盘 `easy-hypervisor-os-compat:linux-ubuntu`（zstd 3.4 GiB → 64 GiB 稀疏 raw，GNOME 自动登录）
+> 起 q35+OVMF 4M+`virtio-gpu` 1920×1080（guest 取 1280×832）+ xHCI USB 键盘/平板 + virtio-input；
+> 经 `k3s` Service `sandbox/ehypdev-ctrl:18080` + 集群 `infra/caddy` 的
+> `18080--ehypdev-ctrl.sandbox.10.199.64.20.nip.io`（TLS/WSS）在真实 Chrome 中验证：点击 canvas 后
+> `Super` 打开 GNOME overview、键入 `terminal` 搜索出 Terminal 图标；串口日志确认 guest 枚举到
+> `QEMU USB Keyboard`/`QEMU USB Tablet`（xHCI）与 virtio-input。修复 UI：键盘监听从 canvas 改为
+> window（工具栏输入框除外，避免必须先精确点中 canvas）、Auth 成功自动聚焦、画布内本地指针标记
+> （virtio-gpu 光标走 cursorq 不进 framebuffer）、提示条显示 `keyboard/mouse captured`；
+> `keys.rs` 补 US 布局 shifted 符号（`!@#…?` → 物理键 + Shift）并更新单测。
+> 验证：vmm `ctrl::` 23 tests、workspace 全量测试通过、release 0 warning、Windows check 通过。
+>
 
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、

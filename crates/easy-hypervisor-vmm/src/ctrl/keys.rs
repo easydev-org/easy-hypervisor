@@ -27,6 +27,12 @@ pub fn key_to_linux(name: &str) -> Option<u16> {
             '-' => Some(12), '=' => Some(13), '[' => Some(26), ']' => Some(27), '\\' => Some(43),
             ';' => Some(39), '\'' => Some(40), '`' => Some(41), ',' => Some(51), '.' => Some(52),
             '/' => Some(53), ' ' => Some(57),
+            // US-layout shifted symbols map to their physical key; the frame's `mods` carries Shift.
+            '!' => Some(2), '@' => Some(3), '#' => Some(4), '$' => Some(5), '%' => Some(6),
+            '^' => Some(7), '&' => Some(8), '*' => Some(9), '(' => Some(10), ')' => Some(11),
+            '_' => Some(12), '+' => Some(13), '{' => Some(26), '}' => Some(27), '|' => Some(43),
+            ':' => Some(39), '"' => Some(40), '~' => Some(41), '<' => Some(51), '>' => Some(52),
+            '?' => Some(53),
             _ => None,
         };
     }
@@ -114,6 +120,11 @@ pub fn key_to_hid(name: &str) -> Option<(u8, u8)> {
             '-' => 0x2d, '=' => 0x2e, '[' => 0x2f, ']' => 0x30, '\\' => 0x31,
             ';' => 0x33, '\'' => 0x34, '`' => 0x35, ',' => 0x36, '.' => 0x37, '/' => 0x38,
             ' ' => 0x2c,
+            // US-layout shifted symbols map to their physical key; Shift is in the frame's mods.
+            '!' => 0x1e, '@' => 0x1f, '#' => 0x20, '$' => 0x21, '%' => 0x22, '^' => 0x23,
+            '&' => 0x24, '*' => 0x25, '(' => 0x26, ')' => 0x27, '_' => 0x2d, '+' => 0x2e,
+            '{' => 0x2f, '}' => 0x30, '|' => 0x31, ':' => 0x33, '"' => 0x34, '~' => 0x35,
+            '<' => 0x36, '>' => 0x37, '?' => 0x38,
             _ => return None,
         };
         return Some((code, implicit_mods));
@@ -127,7 +138,9 @@ pub fn char_to_linux(c: char) -> Option<(u16, bool)> {
     if c.is_ascii_uppercase() {
         return key_to_linux(&c.to_ascii_lowercase().to_string()).map(|k| (k, true));
     }
-    key_to_linux(&c.to_string()).map(|k| (k, false))
+    let shifted = matches!(c, '!' | '@' | '#' | '$' | '%' | '^' | '&' | '*' | '(' | ')' | '_' | '+'
+        | '{' | '}' | '|' | ':' | '"' | '~' | '<' | '>' | '?');
+    key_to_linux(&c.to_string()).map(|k| (k, shifted))
 }
 
 #[cfg(test)]
@@ -158,6 +171,7 @@ mod tests {
         assert_eq!(char_to_linux('a'), Some((30, false)));
         assert_eq!(char_to_linux('A'), Some((30, true)));
         assert_eq!(char_to_linux('1'), Some((2, false)));
-        assert_eq!(char_to_linux('?'), None);
+        assert_eq!(char_to_linux('?'), Some((53, true)));
+        assert_eq!(char_to_linux('!'), Some((2, true)));
     }
 }
