@@ -498,19 +498,24 @@ impl VirtioNetMmio {
                 {
                     // Host-service TCP bridge handled it (guest 10.0.2.2:<port> -> host 127.0.0.1:<port>);
                     // replies were queued on rx_pending above.
-                } else if self
-                    .slirp
-                    .on_guest_frame(&frame)
-                    .handled
-                {
-                    // Slirp NAT handled the datagram (UDP/DNS/ICMP); replies arrive via pump.
-                } else if let Some(reply) = self.respond(&frame) {
-                    // LOOPBACK (no tap): answer DHCP/ARP in-process so a privileges-free guest still
-                    // brings its interface up (slirp-like; no real connectivity).
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        tracing::debug!(len = reply.len(), "NET reply queued");
+                } else {
+                    // Slirp NAT: UDP/DNS replies arrive asynchronously via pump, but locally
+                    // answered ICMP echo (gateway/DNS) is returned synchronously in `frames`.
+                    // MEASURED: dropping those frames made `ping 10.0.2.2` time out on WHPX
+                    // (the host-side UDP/DNS path still worked).
+                    let slirp = self.slirp.on_guest_frame(&frame);
+                    if slirp.handled {
+                        for f in slirp.frames {
+                            self.rx_pending.push_back(f);
+                        }
+                    } else if let Some(reply) = self.respond(&frame) {
+                        // LOOPBACK (no tap): answer DHCP/ARP in-process so a privileges-free guest
+                        // still brings its interface up (slirp-like; no real connectivity).
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            tracing::debug!(len = reply.len(), "NET reply queued");
+                        }
+                        self.rx_pending.push_back(reply);
                     }
-                    self.rx_pending.push_back(reply);
                 }
             }
             Some(0)
