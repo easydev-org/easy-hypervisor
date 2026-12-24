@@ -1819,6 +1819,28 @@ PIC/IOAPIC/PIT（与 KVM split-irqchip 同一条路径），WHP LAPIC 用 x2APIC
   `WHPX VIRTIO-NET UDP+ICMP PASS: gateway ping answered and UDP forward echoed through slirp`。
   `ci` run `51472047487` success；`kvm-boot` 全绿；本地 `cargo test --workspace --locked --all-targets`
   412+34+18+11+17+14 全通过，Windows target check 0 error 0 warning。
+**P2 续：Windows q35+OVMF 启动 easy-hypervisor-os-compat 发布的 Linux 磁盘（2026-12-23/24）**
+
+- **`scripts/zstd-sparse.py`**：把 `.zst` 流式解压成稀疏 raw 盘（stdlib + zstd CLI）。原因：Windows 版
+  zstd CLI 从不调用 `FSCTL_SET_SPARSE`（`platform.h` 里有宏但没被使用），`zstd -d --sparse` 在 Windows 上
+  仍会按 64 GiB 密集写入，塞满 runner 盘；脚本先 `DeviceIoControl(FSCTL_SET_SPARSE)` 标记稀疏，再按
+  4 KiB 全零块 seek 跳过（1 MiB 分块流式，内存有界）。本地验证：与 `zstd -d --sparse` 逐字节一致
+  （68 GiB 盘），稀疏分配几乎相同（4918672 vs 4919864 块）。
+- **`scripts/whpx-disk-smoke.ps1`**：从 `ghcr.io/easydev-org/easy-hypervisor-os-compat:<tag>` 拉取发布盘，
+  稀疏解压，生成 q35+OVMF+skylake-client-v4（virtio-blk/virtio-gpu/virtio-net/xhci）TOML 并跑
+  `whpx-smoke.ps1`，finally 里删除 raw 盘（单个 64 GiB 盘实际占用约 2–8 GiB）以便一个 job 连跑多个发行版。
+- **`whpx-boot.yml`**：guest-fetch 步骤下载 zstd win64 CLI；新增步骤 “Windows q35+OVMF published Linux
+  disks” 依次启动 3 个有代表性的发行版（openSUSE Leap 16.1、Ubuntu 26.04、Fedora Workstation 45）直到
+  串口 `login:` 提示；job 超时提高到 120 分钟。本地先用 qemu+OVMF 验证同镜像可到 `easyvm-<distro> login:`。
+- **同时修复**：各网络步骤的 slirp 回显端口改为互不相同（18080/18081/18082），避免 Windows 上一步
+  关闭连接进入 TIME_WAIT 导致下一步 `echo-server.py` 绑定失败（曾致 MQ 步骤 `EHYP_MQ_RESP` 为空）。
+- **实测证据**：`whpx-boot` run `51492712147`（commit `9878ba1`）**21/21 步全部通过**：
+  `WHPX PUBLISHED-DISK PASS: linux-opensuse-leap-16.1 booted to /login:/`、
+  `WHPX PUBLISHED-DISK PASS: linux-ubuntu booted to /login:/`、
+  `WHPX PUBLISHED-DISK PASS: linux-fedora-workstation booted to /login:/`、
+  `WHPX PUBLISHED-DISK MATRIX PASS: 3 distros booted from their published disks`。
+  `ci` run `51492712163` success；`kvm-boot` run `51492712156` success；本地
+  `cargo test --workspace --locked --all-targets` 412+34+18+11+17+14 全通过。
 - 平台明确不支持（在 Windows 上显式报平台原因，不静默降级）：io_uring blk worker（退回同步
   virtio-blk）、vhost-user、9p/fs in-process、TAP、TPM swtpm、memfd/hugetlbfs、seccomp/Landlock、
   `[virtio.pmem]`/`[virtio.mem]`、unix-socket 端点（serial/vsock listen/agent forward）。控制面 IPC /
