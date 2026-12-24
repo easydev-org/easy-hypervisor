@@ -38,6 +38,40 @@ full = [
     "boot-bzimage",
     "boot-multiboot",
     "disk-qcow2-zstd",
+    "ctrl-h264",
+    "agent-protocol",
+    "debug-gdbstub",
+]
+# `full-noh264` = `full` without `ctrl-h264` (raw BGRA fallback build; used to test the fallback).
+full-noh264 = [
+    "kvm",
+    "dev-virtio-blk",
+    "dev-virtio-blk-legacy",
+    "dev-virtio-net",
+    "dev-virtio-gpu",
+    "dev-virtio-input",
+    "dev-virtio-balloon",
+    "dev-virtio-rng",
+    "dev-virtio-serial",
+    "dev-virtio-vsock",
+    "dev-virtio-9p",
+    "dev-virtio-scsi",
+    "dev-virtio-fs",
+    "dev-virtio-iommu",
+    "dev-virtio-pmem",
+    "dev-virtio-mem",
+    "dev-virtio-snd",
+    "dev-vga",
+    "dev-ahci",
+    "dev-nvme",
+    "dev-tpm",
+    "dev-xhci",
+    "dev-pflash",
+    "dev-applesmc",
+    "boot-pvh",
+    "boot-bzimage",
+    "boot-multiboot",
+    "disk-qcow2-zstd",
     "agent-protocol",
     "debug-gdbstub",
 ]
@@ -70,6 +104,9 @@ boot-multiboot = ["boot-pvh"]
 # qcow2 compressed-cluster decoding (zstd). The published easyvm disks are qcow2 with zstd clusters;
 # a raw-only build (or one that only opens raw images) does not need the pure-Rust decoder.
 disk-qcow2-zstd = ["dep:ruzstd", "dep:flate2"]
+# ehctrl H.264 (Baseline/Main Annex-B) encoding via OpenH264 (BSD-2-Clause, C++ built from source).
+# Keeps the raw BGRA tile path as the always-available fallback.
+ctrl-h264 = ["dep:openh264"]
 # The reverse agent protocol (protobuf v2 over the guest-dialled TCP channel). Depends on prost;
 # a build without the easyvm-agent does not need the generated message types or the proto compiler.
 agent-protocol = ["dep:prost"]
@@ -124,6 +161,9 @@ prost = { workspace = true, optional = true }
 ruzstd = { version = "0.9", optional = true }
 # Optional: pure-Rust deflate/zlib decoder for qcow2 compression_type=0 (legacy) clusters.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
+# Optional: H.264 encoder for ehctrl (feature `ctrl-h264`). OpenH264 is compiled from the vendored
+# source (nasm + C++ toolchain); no system codec library is required at runtime.
+openh264 = { version = "0.9", optional = true }
 # core infrastructure: the async runtime + reactor behind the vCPU event loop. NOT optional.
 tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util", "macros"] }
 # Linux/KVM-only dependencies: the KVM backend, io_uring block I/O and eventfd/ioctl helpers.

@@ -363,6 +363,8 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
                     tile: 64,
                     default_fps: 30,
                     default_bitrate: 8_000_000,
+                    codec: 0, // auto: H.264 when built with ctrl-h264, else raw BGRA
+                    keyint: 60,
                 };
                 match ctrl::spawn_ctrl_listener(ctrl_addr, backend, cfg) {
                     Ok(a) => tracing::info!(addr = %a, "ehctrl control listener (ws /ctrl, UI /ctrl-ui)"),

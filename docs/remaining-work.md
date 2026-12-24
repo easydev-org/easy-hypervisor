@@ -44,6 +44,24 @@
 > `keys.rs` 补 US 布局 shifted 符号（`!@#…?` → 物理键 + Shift）并更新单测。
 > 验证：vmm `ctrl::` 23 tests、workspace 全量测试通过、release 0 warning、Windows check 通过。
 >
+> **feat/ctrl 后续（2026-12-24）— M3 H.264（OpenH264）+ WebCodecs**：
+> 新增 `crates/easy-hypervisor-vmm/src/ctrl/h264.rs`（OpenH264 0.9，BSD-2，源码编译；ScreenContentRealTime +
+> Bitrate 码控 + Baseline + keyint 60；BGRA→I420 用 OpenH264 `BgraSliceU8`；IDR 带 SPS/PPS）；
+> 协议 `Video`(0x10) 帧头 `encode_video_header`/`VideoHeader`（display u8, codec u8, seq u64, pts_us u64）
+> + `ENC_OPENH264=7`；会话 `CtrlConfig.codec/keyint`、`Hello` 广告 `CODEC_H264` + `codec_mask`、
+> `HelloAck` 按客户端能力切 codec（H.264↔raw，切换先发新 Hello 再发帧，并强制 IDR）、`KeyFrameReq`
+> 强制 IDR、`ConfigSet` 支持 `codec`/`encoder` 校验；`emit_h264` 复用 scratch，奇数尺寸偶数补齐；
+> 无 `ctrl-h264` 构建自动回退 raw BGRA。CLI/`ctrl-ui.html`：`HelloAck` 携带首选 codec，WebCodecs
+> `VideoDecoder`（`avc1.*` 从 SPS 提取，`EncodedVideoChunk` key/delta，`drawImage` 上屏，解码错误自动
+> 请求 raw 回退）；修复 `TextDecoder` 与 decoder 变量重名。musl 静态构建：`.cargo/config.toml` +
+> `scripts/musl-cxx.sh`（musl-gcc 作 C++ 驱动）+ `ctrl::cxx_shim`（`operator new/delete`、
+> `__cxa_guard_*`、`__cxa_pure_virtual`）——`x86_64-unknown-linux-musl` 静态 6.7 MB 无 NEEDED。
+> 实测（Ubuntu 26.04 GNOME 1280×832）：raw 整帧 4.26 MB；H.264 首 IDR ~24–37 KB、delta 0.3–45 KB
+> （打字动画 5s 50 帧仅 171 KB，约 0.04 MB/s；编码 ~12 ms/帧@1280×832）；真实 Chrome 通过 nip.io
+> WSS 打开 `/ctrl-ui`，WebCodecs 解码显示 GNOME、Super+输入 `terminal` 正常，解码错误回退 raw 路径
+> 与 codec 切换（raw→H.264→raw）均实测通过。新增 `full-noh264` feature（raw-only 回退构建，
+> 单测 24 passed）；musl 静态与 GNU release 均 0 warning；workspace 全量 451 passed（含 H.264 单测）。
+>
 
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、

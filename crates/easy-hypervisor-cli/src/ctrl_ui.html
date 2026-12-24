@@ -35,15 +35,20 @@
 // Minimal ehctrl client: WebSocket binary frames, raw BGRA tiles/full frames -> putImageData,
 // pointer + keyboard input. Protocol constants mirror docs/ctrl-protocol.md.
 const T_HELLO = 0x01, T_HELLO_ACK = 0x02, T_AUTH = 0x03, T_AUTH_OK = 0x04;
-const T_VIDEO_RAW = 0x11, T_KEY = 0x33, T_TEXT = 0x34, T_POINTER_MOVE = 0x30,
+const T_VIDEO = 0x10, T_VIDEO_RAW = 0x11, T_KEY = 0x33, T_TEXT = 0x34, T_POINTER_MOVE = 0x30,
       T_POINTER_BUTTON = 0x31, T_POINTER_SCROLL = 0x32, T_CONFIG_SET = 0x40, T_CONFIG_ACK = 0x41,
-      T_KEY_RELEASE_ALL = 0x35, T_PING = 0x50, T_PONG = 0x51, T_CLOSE = 0x7f;
-const CODEC_RAW = 4;
+      T_KEY_RELEASE_ALL = 0x35, T_KEYFRAME_REQ = 0x42, T_PING = 0x50, T_PONG = 0x51, T_CLOSE = 0x7f;
+const CODEC_H264 = 1, CODEC_RAW = 4;
+const F_KEYFRAME = 0x04;
 const enc = new TextEncoder();
-const dec = new TextDecoder();
+const textDec = new TextDecoder();
 
 let ws = null, ctrl = false, geom = { w: 0, h: 0 };
 let pending = new Uint8Array(0);
+// Video codec state: 'h264' (WebCodecs) or 'raw' (BGRA tiles). `wantCodec` is what we ask the
+// server for in HelloAck; `dec` is the WebCodecs VideoDecoder when decoding H.264.
+let codec = null, dec = null, decConfigured = false, decError = false, decPending = [];
+const hasWebCodecs = typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined";
 const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
 const statusEl = document.getElementById("status");
 const tokenEl = document.getElementById("token");
@@ -66,6 +71,95 @@ function sendFrame(type, payload) {
   ws.send(out);
 }
 
+function sendHelloAck(want) {
+  const name = enc.encode("browser");
+  const ack = new Uint8Array(1 + 1 + name.length + 1 + 4);
+  ack[0] = 1; ack[1] = name.length; ack.set(name, 2); ack[2 + name.length] = want;
+  sendFrame(T_HELLO_ACK, ack);
+}
+
+// ---- H.264 / WebCodecs decoding ----------------------------------------------------------
+function findNal(au, type) {
+  // Annex-B: scan 00 00 01 / 00 00 00 01 start codes.
+  for (let i = 0; i + 4 < au.length; i++) {
+    let sc = 0;
+    if (au[i] === 0 && au[i+1] === 0 && au[i+2] === 1) sc = 3;
+    else if (au[i] === 0 && au[i+1] === 0 && au[i+2] === 0 && au[i+3] === 1) sc = 4;
+    if (!sc) continue;
+    const hdr = au[i + sc];
+    if ((hdr & 0x1f) === type) return { nal: hdr, data: au.subarray(i + sc + 1) };
+    i += sc - 1;
+  }
+  return null;
+}
+
+function resetDecoder() {
+  if (dec) { try { dec.close(); } catch (e) {} }
+  dec = null; decConfigured = false; decPending = [];
+}
+
+function h264CodecString(au) {
+  const sps = findNal(au, 7);
+  if (!sps || sps.data.length < 3) return "avc1.42E01F";
+  const hex = (v) => v.toString(16).padStart(2, "0").toUpperCase();
+  return "avc1." + hex(sps.data[0]) + hex(sps.data[1]) + hex(sps.data[2]);
+}
+
+function onDecodedFrame(frame) {
+  try { ctx.drawImage(frame, 0, 0, cv.width, cv.height); } catch (e) {}
+  frame.close();
+}
+
+function configureDecoder(au) {
+  const cs = h264CodecString(au);
+  try {
+    dec = new VideoDecoder({
+      output: onDecodedFrame,
+      error: (e) => {
+        decError = true;
+        resetDecoder();
+        // Decoder failed: ask the server for raw BGRA tiles and say so.
+        setStatus("h264 decoder error: " + (e && e.message ? e.message : e) + " — falling back to raw", false);
+        if (ws && ws.readyState === 1) sendHelloAck(CODEC_RAW);
+      },
+    });
+    dec.configure({ codec: cs, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+    decConfigured = true;
+    // Replay any frames that arrived before configure completed.
+    const q = decPending; decPending = [];
+    for (const item of q) decodeAu(item.au, item.pts, item.key);
+  } catch (e) {
+    decError = true; resetDecoder();
+    setStatus("h264 configure failed: " + e + " — falling back to raw", false);
+    if (ws && ws.readyState === 1) sendHelloAck(CODEC_RAW);
+  }
+}
+
+let lastKeyReq = 0;
+function decodeAu(au, pts, key) {
+  if (decError) return;
+  if (!decConfigured) {
+    if (!key) {
+      // No keyframe yet: ask the server for an IDR (rate-limited to 1/s) and drop deltas.
+      const now = Date.now();
+      if (now - lastKeyReq > 1000) { lastKeyReq = now; sendFrame(T_KEYFRAME_REQ, new Uint8Array([0])); }
+      return;
+    }
+    configureDecoder(au);
+    return;
+  }
+  if (!dec) return;
+  try {
+    if (dec.state !== "configured") { decPending.push({ au, pts, key }); if (dec.state === "closed") resetDecoder(); return; }
+    const chunk = new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: pts, data: au });
+    dec.decode(chunk);
+  } catch (e) {
+    decError = true; resetDecoder();
+    setStatus("h264 decode error: " + e + " — falling back to raw", false);
+    if (ws && ws.readyState === 1) sendHelloAck(CODEC_RAW);
+  }
+}
+
 function connect() {
   if (ws && ws.readyState <= 1) { ws.close(); }
   ws = new WebSocket(url, proto);
@@ -73,11 +167,8 @@ function connect() {
   setStatus("connecting…", false);
   ws.onopen = () => {
     setStatus("connected (view)", true);
-    // HelloAck: version 1, client name, codec raw
-    const name = enc.encode("browser");
-    const ack = new Uint8Array(1 + 1 + name.length + 1 + 4);
-    ack[0] = 1; ack[1] = name.length; ack.set(name, 2); ack[2 + name.length] = CODEC_RAW;
-    sendFrame(T_HELLO_ACK, ack);
+    // HelloAck: version 1, client name, preferred codec (H.264 via WebCodecs, else raw BGRA).
+    sendHelloAck(hasWebCodecs ? CODEC_H264 : CODEC_RAW);
     const tok = tokenEl.value;
     if (tok) sendFrame(T_AUTH, enc.encode(tok));
   };
@@ -101,19 +192,44 @@ function connect() {
 
 function handle(type, flags, p) {
   if (type === T_HELLO) {
-    // v1: version u8, caps u32, n_display u8, displays[], blocks.
+    // v1: version u8, caps u32, n_display u8, displays[], blocks (tag u8, len u16, payload).
     const ver = p[0]; const caps = u32(p, 1); const n = p[5];
     let o = 6;
-    if (n > 0) {
+    for (let i = 0; i < n; i++) {
       const id = p[o], w = u16(p, o + 1), h = u16(p, o + 3), fps = p[o + 5];
       o += 6;
-      if (w > 0 && h > 0 && (w !== cv.width || h !== cv.height)) {
-        cv.width = w; cv.height = h;
+      if (i === 0 && w > 0 && h > 0) {
+        if (w !== cv.width || h !== cv.height) { cv.width = w; cv.height = h; }
+        geom = { w, h };
+        document.title = `ehctrl ${w}×${h} v${ver}`;
       }
-      geom = { w, h };
-      document.title = `ehctrl ${w}×${h} v${ver}`;
     }
-    setStatus(`control session (${geom.w}×${geom.h})`, ctrl);
+    let activeCodec = CODEC_RAW, encW = geom.w, encH = geom.h;
+    while (o + 3 <= p.length) {
+      const tag = p[o], blen = u16(p, o + 1);
+      const bp = p.subarray(o + 3, o + 3 + blen);
+      o += 3 + blen;
+      if (tag === 0x01 && bp.length >= 14) {
+        activeCodec = bp[2];
+        encW = u16(bp, 10); encH = u16(bp, 12);
+      }
+    }
+    if (activeCodec !== codec) {
+      // Codec changed (initial Hello, ConfigSet, or fallback): reset the decoder so the next IDR
+      // configures a fresh one.
+      if (activeCodec === CODEC_H264) { resetDecoder(); decError = false; }
+      codec = activeCodec;
+    }
+    setStatus(`control session (${geom.w}×${geom.h}, ${codec === CODEC_H264 ? "H.264" : "raw"})`, ctrl);
+  } else if (type === T_VIDEO) {
+    // display u8, codec u8, seq u64, pts_us u64, Annex-B AU
+    const vcodec = p[1];
+    const seq = u64(p, 2);
+    const pts = u64(p, 10);
+    const au = p.subarray(18);
+    if (vcodec === CODEC_H264 && au.length > 0) {
+      decodeAu(au, pts, (flags & F_KEYFRAME) !== 0);
+    }
   } else if (type === T_AUTH_OK) {
     ctrl = p[0] === 1;
     setStatus(ctrl ? "CONTROL" : "VIEW (read-only)", ctrl);
@@ -122,7 +238,7 @@ function handle(type, flags, p) {
     drawVideoRaw(p);
   } else if (type === T_CONFIG_ACK) {
     const ok = p[0] === 1;
-    if (!ok) { const n = p[1]; setStatus("config refused: " + dec.decode(p.subarray(2, 2 + n)), false); }
+    if (!ok) { const n = p[1]; setStatus("config refused: " + textDec.decode(p.subarray(2, 2 + n)), false); }
   } else if (type === T_PING) {
     sendFrame(T_PONG, p);
   }

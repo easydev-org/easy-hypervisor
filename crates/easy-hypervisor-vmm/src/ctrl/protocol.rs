@@ -89,6 +89,7 @@ pub const ENC_MFT: u8 = 3;
 pub const ENC_VIDEOTOOLBOX: u8 = 4;
 pub const ENC_MEDIACODEC: u8 = 5;
 pub const ENC_RAW: u8 = 6;
+pub const ENC_OPENH264: u8 = 7;
 
 pub const AUDIO_OPUS: u8 = 1;
 
@@ -579,6 +580,38 @@ impl VideoRawHeader {
     }
 }
 
+/// `Video` (0x10) payload header: display_id u8, codec u8, seq u64, pts_us u64; then the codec
+/// bitstream (H.264 Annex-B AU). Flags.KEYFRAME marks an AU that starts with SPS/PPS + IDR.
+pub fn encode_video_header(display: u8, codec: u8, seq: u64, pts_us: u64) -> Vec<u8> {
+    let mut o = W::new();
+    o.u8(display);
+    o.u8(codec);
+    o.u64(seq);
+    o.u64(pts_us);
+    o.into_vec()
+}
+pub const VIDEO_HEADER_LEN: usize = 1 + 1 + 8 + 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoHeader {
+    pub display: u8,
+    pub codec: u8,
+    pub seq: u64,
+    pub pts_us: u64,
+}
+impl VideoHeader {
+    pub fn decode(b: &[u8]) -> Option<(VideoHeader, &[u8])> {
+        let mut r = R::new(b);
+        let h = VideoHeader {
+            display: r.u8()?,
+            codec: r.u8()?,
+            seq: r.u64()?,
+            pts_us: r.u64()?,
+        };
+        Some((h, r.rest()))
+    }
+}
+
 /// Shot request: id u32, display u8, format u8, region (u8 len + utf8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShotReq { pub id: u32, pub display: u8, pub format: u8, pub region: String }
@@ -695,6 +728,15 @@ pub fn is_mutation(typ: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_header_roundtrip() {
+        let h = encode_video_header(0, CODEC_H264, 42, 123_456);
+        assert_eq!(h.len(), VIDEO_HEADER_LEN);
+        let (v, rest) = VideoHeader::decode(&h).unwrap();
+        assert_eq!((v.display, v.codec, v.seq, v.pts_us), (0, CODEC_H264, 42, 123_456));
+        assert!(rest.is_empty());
+    }
 
     #[test]
     fn frame_roundtrip_and_truncation() {

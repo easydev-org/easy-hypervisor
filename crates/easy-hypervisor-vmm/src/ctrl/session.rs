@@ -71,8 +71,13 @@ pub struct CtrlConfig {
     pub tile: u32,
     /// Default frame rate when the client has not sent a ConfigSet.
     pub default_fps: u8,
-    /// Default bitrate advertised in Hello (informational for raw mode).
+    /// Default bitrate advertised in Hello (and used by the H.264 rate controller).
     pub default_bitrate: u32,
+    /// Preferred video codec: 0 = auto (H.264 when built with `ctrl-h264`, else raw BGRA),
+    /// or an explicit `CODEC_*` value (e.g. `CODEC_RAW_BGRA`).
+    pub codec: u8,
+    /// H.264 IDR interval in frames (0 = default 60).
+    pub keyint: u8,
 }
 
 /// Per-connection session.
@@ -89,6 +94,19 @@ pub struct CtrlSession {
     pub height: Option<u16>,
     pub fps: u8,
     pub bitrate: u32,
+    /// Active video codec (`CODEC_H264` or `CODEC_RAW_BGRA`).
+    pub codec: u8,
+    /// H.264 IDR interval (frames).
+    pub keyint: u8,
+    /// Per-session H.264 encoder (lazily (re)created on geometry/config change).
+    #[cfg(feature = "ctrl-h264")]
+    h264: Option<crate::ctrl::h264::H264Encoder>,
+    /// (width, height, fps, bitrate, keyint) the H.264 encoder was built for.
+    #[cfg(feature = "ctrl-h264")]
+    h264_params: (u32, u32, u8, u32, u8),
+    /// Even-padded BGRA scratch used only when the output size has an odd dimension.
+    #[cfg(feature = "ctrl-h264")]
+    h264_pad: Option<Vec<u8>>,
     pub audio_on: bool,
     pub hello_acked: bool,
     /// Video seq counter.
@@ -119,6 +137,13 @@ impl CtrlSession {
         let mode = auth.initial_mode();
         let fps = cfg.default_fps.max(1);
         let bitrate = cfg.default_bitrate;
+        let keyint = if cfg.keyint == 0 { 60 } else { cfg.keyint };
+        #[cfg(feature = "ctrl-h264")]
+        let codec = if cfg.codec == 0 { CODEC_H264 } else { cfg.codec };
+        #[cfg(not(feature = "ctrl-h264"))]
+        let codec = CODEC_RAW_BGRA;
+        #[cfg(not(feature = "ctrl-h264"))]
+        let _ = &cfg.codec;
         CtrlSession {
             auth,
             mode,
@@ -130,6 +155,14 @@ impl CtrlSession {
             height: None,
             fps,
             bitrate,
+            codec,
+            keyint,
+            #[cfg(feature = "ctrl-h264")]
+            h264: None,
+            #[cfg(feature = "ctrl-h264")]
+            h264_params: (0, 0, 0, 0, 0),
+            #[cfg(feature = "ctrl-h264")]
+            h264_pad: None,
             audio_on: false,
             hello_acked: false,
             seq: 0,
@@ -171,15 +204,22 @@ impl CtrlSession {
             clipboard: false,
             key_layout: 0,
         };
+        let h264 = self.codec == CODEC_H264;
+        let mut codec_mask = (1 << (CODEC_RAW_BGRA - 1)) | (1 << (CODEC_PNG - 1));
+        #[cfg(feature = "ctrl-h264")]
+        {
+            codec_mask |= 1 << (CODEC_H264 - 1);
+        }
+        let (enc_w, enc_h) = if h264 { ((prod_w + 1) & !1, (prod_h + 1) & !1) } else { (prod_w, prod_h) };
         let video = VideoBlock {
-            codec_mask: (1 << (CODEC_RAW_BGRA - 1)) | (1 << (CODEC_PNG - 1)),
-            active_codec: CODEC_RAW_BGRA,
-            encoder: ENC_RAW,
+            codec_mask,
+            active_codec: self.codec,
+            encoder: if h264 { ENC_OPENH264 } else { ENC_RAW },
             flags: 1 << 1, // runtime-configurable
             bitrate: self.bitrate,
-            keyint: 0,
-            enc_width: prod_w,
-            enc_height: prod_h,
+            keyint: if h264 { self.keyint } else { 0 },
+            enc_width: enc_w,
+            enc_height: enc_h,
         };
         let mut caps = CAP_VIDEO | CAP_INPUT | CAP_CONFIG | CAP_SCREENSHOT;
         if fw > 0 && fh > 0 {
@@ -237,6 +277,28 @@ impl CtrlSession {
                 if let Some(ack) = HelloAck::decode(&payload) {
                     self.client_name = ack.client_name;
                     self.hello_acked = true;
+                    // A client that cannot decode H.264 asks for raw BGRA (or vice versa). Switching
+                    // is authoritative via a new Hello, sent before any frame in the new codec.
+                    let want = match ack.codec {
+                        CODEC_RAW_BGRA => Some(CODEC_RAW_BGRA),
+                        CODEC_H264 => Some(CODEC_H264),
+                        _ => None,
+                    };
+                    if let Some(want) = want {
+                        if want != self.codec && self.codec_supported(want) {
+                            self.set_codec(want);
+                            let hello = self.build_hello();
+                            link.send_frame(T_HELLO, 0, &hello.encode());
+                            self.announced = self.announced_geom();
+                        }
+                        // A client that just completed the handshake must start from a keyframe
+                        // (its decoder may have missed anything sent before HelloAck).
+                        self.prev = None;
+                        #[cfg(feature = "ctrl-h264")]
+                        if let Some(enc) = self.h264.as_mut() {
+                            enc.force_idr();
+                        }
+                    }
                 }
                 true
             }
@@ -246,7 +308,7 @@ impl CtrlSession {
             }
             T_CLOSE => false,
             T_KEYFRAME_REQ => {
-                // Not a mutation: VIEW may ask for a fresh frame. Raw mode: send a full frame now.
+                // Not a mutation: VIEW may ask for a fresh frame (H.264: forced IDR; raw: full frame).
                 self.force_full(link);
                 true
             }
@@ -518,6 +580,26 @@ impl CtrlSession {
 
     // ---- configuration -------------------------------------------------------------------
 
+    /// True when this build can serve `codec`.
+    fn codec_supported(&self, codec: u8) -> bool {
+        match codec {
+            CODEC_RAW_BGRA => true,
+            CODEC_H264 => cfg!(feature = "ctrl-h264"),
+            _ => false,
+        }
+    }
+
+    /// Switch the active codec, dropping any encoder state and forcing a fresh keyframe.
+    fn set_codec(&mut self, codec: u8) {
+        self.codec = codec;
+        #[cfg(feature = "ctrl-h264")]
+        {
+            self.h264 = None;
+            self.h264_params = (0, 0, 0, 0, 0);
+        }
+        self.prev = None;
+    }
+
     fn apply_config(&mut self, payload: &[u8]) -> Result<(), String> {
         let c = ConfigSet::decode(payload)?;
         if let Some(w) = c.width {
@@ -533,19 +615,25 @@ impl CtrlSession {
             if b < 100_000 || b > 50_000_000 { return Err(format!("bitrate {b} out of range")); }
         }
         if let Some(enc) = c.encoder {
-            if enc != ENC_UNKNOWN && enc != ENC_RAW {
-                return Err(format!("encoder {enc} not available (raw only in M1)"));
+            let ok = enc == ENC_UNKNOWN
+                || enc == ENC_RAW
+                || (enc == ENC_OPENH264 && cfg!(feature = "ctrl-h264"));
+            if !ok {
+                return Err(format!("encoder {enc} not available (available: raw/openh264)"));
             }
         }
         if let Some(codec) = c.codec {
-            if codec != CODEC_RAW_BGRA {
-                return Err(format!("codec {codec} not available (raw BGRA only in M1)"));
+            if !self.codec_supported(codec) {
+                return Err(format!("codec {codec} not available"));
             }
         }
         if let Some(w) = c.width { self.width = Some(w); }
         if let Some(h) = c.height { self.height = Some(h); }
         if let Some(f) = c.fps { self.fps = f; }
         if let Some(b) = c.bitrate { self.bitrate = b; }
+        if let Some(codec) = c.codec {
+            self.set_codec(codec);
+        }
         Ok(())
     }
 
@@ -670,8 +758,14 @@ impl CtrlSession {
             link.send_frame(T_HELLO, 0, &hello.encode());
             self.announced = geom;
         }
-        // Send each dirty rect as its own VideoRaw frame (a full frame when `full`).
         let pts_us = self.start.elapsed().as_micros() as u64;
+        #[cfg(feature = "ctrl-h264")]
+        if self.codec == CODEC_H264 {
+            return self.emit_h264(link, &full, w, h, pts_us);
+        }
+        #[cfg(not(feature = "ctrl-h264"))]
+        let _ = (w, h, pts_us);
+        // Raw BGRA path: send each dirty rect as its own VideoRaw frame (a full frame when `full`).
         for (rx, ry, rw, rh) in rects {
             let hdr = encode_video_raw_header(
                 0,
@@ -694,6 +788,83 @@ impl CtrlSession {
             self.seq += 1;
             self.frames_sent += 1;
             link.send_frame(T_VIDEO_RAW, 0, &payload);
+        }
+        self.prev = Some(self.scratch.clone());
+        self.prev_geom = (w as u16, h as u16);
+        self.last_frame = Some(std::time::Instant::now());
+        true
+    }
+
+    /// Encode the current `scratch` BGRA frame as one H.264 Annex-B access unit and send it as a
+    /// `Video` frame (0x10). Full frames only (no tiles); `full` forces an IDR.
+    #[cfg(feature = "ctrl-h264")]
+    fn emit_h264(&mut self, link: &mut dyn CtrlLink, full: &bool, w: u32, h: u32, pts_us: u64) -> bool {
+        // H.264 4:2:0 needs even dimensions: encode at the even-rounded-up geometry and crop on
+        // the decoder side? No — the browser draws into the canvas at the negotiated size, so we
+        // round the *output* geometry to even before scaling (the Hello announces the same size).
+        // Here w/h are already even when the source size is even; for odd sources the caller's
+        // scratch is padded by one pixel and the extra row/column is clipped by the canvas.
+        let ew = (w + 1) & !1;
+        let eh = (h + 1) & !1;
+        let need = (ew * eh * 4) as usize;
+        if self.scratch.len() < (w * h * 4) as usize {
+            return false;
+        }
+        // Rebuild the padded frame only when w/h is odd.
+        let frame: &[u8] = if (ew, eh) == (w, h) {
+            &self.scratch
+        } else {
+            let padded = self.h264_pad.get_or_insert_with(|| Vec::new());
+            padded.resize(need, 0);
+            for y in 0..eh {
+                let sy = y.min(h - 1);
+                for x in 0..ew {
+                    let sx = x.min(w - 1);
+                    let si = ((sy * w + sx) * 4) as usize;
+                    let di = ((y * ew + x) * 4) as usize;
+                    padded[di..di + 4].copy_from_slice(&self.scratch[si..si + 4]);
+                }
+            }
+            padded
+        };
+        let params = (ew, eh, self.fps, self.bitrate, self.keyint);
+        let recreate = self.h264.is_none() || self.h264_params != params;
+        if recreate {
+            match crate::ctrl::h264::H264Encoder::new(ew, eh, self.fps, self.bitrate, self.keyint) {
+                Ok(enc) => {
+                    self.h264 = Some(enc);
+                    self.h264_params = params;
+                }
+                Err(e) => {
+                    tracing::warn!(err = %e, "ctrl: h264 encoder init failed; falling back to raw");
+                    self.codec = CODEC_RAW_BGRA;
+                    return false;
+                }
+            }
+        }
+        let enc = match self.h264.as_mut() {
+            Some(e) => e,
+            None => return false,
+        };
+        if *full {
+            enc.force_idr();
+        }
+        match enc.encode(frame) {
+            Ok(Some(au)) => {
+                let flags = if au.keyframe { F_KEYFRAME } else { 0 };
+                let hdr = encode_video_header(0, CODEC_H264, self.seq, pts_us);
+                let mut payload = Vec::with_capacity(hdr.len() + au.data.len());
+                payload.extend_from_slice(&hdr);
+                payload.extend_from_slice(&au.data);
+                self.seq += 1;
+                self.frames_sent += 1;
+                link.send_frame(T_VIDEO, flags, &payload);
+            }
+            Ok(None) => {} // rate control skipped this frame
+            Err(e) => {
+                tracing::warn!(err = %e, "ctrl: h264 encode failed");
+                return false;
+            }
         }
         self.prev = Some(self.scratch.clone());
         self.prev_geom = (w as u16, h as u16);
@@ -788,7 +959,7 @@ mod tests {
     }
 
     fn cfg(token: &str) -> CtrlConfig {
-        CtrlConfig { control_token: token.into(), server_name: "ehyp-test".into(), tile: 64, default_fps: 30, default_bitrate: 8_000_000 }
+        CtrlConfig { control_token: token.into(), server_name: "ehyp-test".into(), tile: 64, default_fps: 30, default_bitrate: 8_000_000, codec: CODEC_RAW_BGRA, keyint: 60 }
     }
 
     #[test]
@@ -943,7 +1114,7 @@ mod tests {
             ConfigSet { fps: Some(0), ..Default::default() },
             ConfigSet { bitrate: Some(1), ..Default::default() },
             ConfigSet { encoder: Some(ENC_X264), ..Default::default() },
-            ConfigSet { codec: Some(CODEC_H264), ..Default::default() },
+            ConfigSet { codec: Some(CODEC_VP9), ..Default::default() },
         ] {
             link.frames.clear();
             assert!(s.on_client_frame(T_CONFIG_SET, 0, &bad.encode(), &mut link));
@@ -998,6 +1169,81 @@ mod tests {
         assert_eq!(st, 0);
         assert_eq!(&data[16..20], &8u32.to_be_bytes());
         assert_eq!(&data[20..24], &4u32.to_be_bytes());
+    }
+
+    #[cfg(feature = "ctrl-h264")]
+    #[test]
+    fn h264_session_sends_video_frames_with_sps_pps_and_idr_on_request() {
+        let be = Arc::new(TestBackend::new(128, 64, false));
+        let mut s = CtrlSession::new(be.clone(), CtrlConfig { codec: CODEC_H264, ..cfg("") });
+        let mut link = CaptureLink::default();
+        s.send_hello(&mut link);
+        let h = Hello::decode(&link.frames[0].2).unwrap();
+        let v = h.video.unwrap();
+        assert_eq!(v.active_codec, CODEC_H264);
+        assert_eq!(v.encoder, ENC_OPENH264);
+        assert_ne!(v.codec_mask & (1 << (CODEC_H264 - 1)), 0);
+        link.frames.clear();
+        // First pump: one Video frame (0x10), KEYFRAME flag, Annex-B with SPS+PPS+IDR.
+        assert!(s.pump_video(&mut link));
+        let (typ, flags, payload) = link.frames.iter().find(|(t, _, _)| *t == T_VIDEO).expect("Video frame");
+        assert_eq!(*typ, T_VIDEO);
+        assert_ne!(*flags & F_KEYFRAME, 0, "first AU is an IDR");
+        let (vh, au) = VideoHeader::decode(payload).unwrap();
+        assert_eq!((vh.display, vh.codec), (0, CODEC_H264));
+        assert_eq!(&au[..4], &[0, 0, 0, 1]);
+        let has_nal = |t: u8| au.windows(5).any(|w| w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 1 && (w[4] & 0x1f) == t);
+        assert!(has_nal(7) && has_nal(8) && has_nal(5), "SPS+PPS+IDR");
+        // Static screen -> no frames.
+        link.frames.clear();
+        s.last_frame = None;
+        assert!(!s.pump_video(&mut link));
+        assert!(link.frames.is_empty());
+        // Paint a pixel -> a delta Video frame (no KEYFRAME).
+        {
+            let mut g = be.fb.lock().unwrap();
+            let i = ((10 * 128) + 50) * 4;
+            g.pixels[i] = 0xee; g.pixels[i + 1] = 0x11; g.pixels[i + 2] = 0x22;
+        }
+        s.last_frame = None;
+        assert!(s.pump_video(&mut link));
+        let (typ, flags, payload) = link.frames.iter().find(|(t, _, _)| *t == T_VIDEO).unwrap();
+        assert_eq!(*typ, T_VIDEO);
+        assert_eq!(*flags & F_KEYFRAME, 0, "delta frame");
+        let (_, au) = VideoHeader::decode(payload).unwrap();
+        assert!(!au.is_empty());
+        // KeyFrameReq -> forced IDR.
+        link.frames.clear();
+        assert!(s.on_client_frame(T_KEYFRAME_REQ, 0, &[], &mut link));
+        let (_, flags, _) = link.frames.iter().find(|(t, _, _)| *t == T_VIDEO).unwrap();
+        assert_ne!(*flags & F_KEYFRAME, 0, "KeyFrameReq forces IDR");
+        // ConfigSet raw -> switches codec and sends a Hello with raw active codec first.
+        link.frames.clear();
+        let cs = ConfigSet { codec: Some(CODEC_RAW_BGRA), ..Default::default() };
+        assert!(s.on_client_frame(T_CONFIG_SET, 0, &cs.encode(), &mut link));
+        let hello_idx = link.frames.iter().position(|(t, _, _)| *t == T_HELLO).unwrap();
+        let ack_idx = link.frames.iter().position(|(t, _, _)| *t == T_CONFIG_ACK).unwrap();
+        assert!(hello_idx < ack_idx, "Hello before ConfigAck");
+        let h2 = Hello::decode(&link.frames[hello_idx].2).unwrap();
+        assert_eq!(h2.video.unwrap().active_codec, CODEC_RAW_BGRA);
+        assert!(link.frames.iter().any(|(t, _, _)| *t == T_VIDEO_RAW), "raw full frame after switch");
+    }
+
+    #[cfg(feature = "ctrl-h264")]
+    #[test]
+    fn hello_ack_codec_switch_announces_hello_before_frames() {
+        let be = Arc::new(TestBackend::new(64, 64, false));
+        let mut s = CtrlSession::new(be, CtrlConfig { codec: CODEC_H264, ..cfg("") });
+        let mut link = CaptureLink::default();
+        s.send_hello(&mut link);
+        link.frames.clear();
+        // Client says it can only do raw BGRA.
+        let ack = HelloAck { version: 1, client_name: "raw-only".into(), codec: CODEC_RAW_BGRA, flags: 0 };
+        assert!(s.on_client_frame(T_HELLO_ACK, 0, &ack.encode(), &mut link));
+        let (typ, _, p) = link.frames.iter().find(|(t, _, _)| *t == T_HELLO).expect("Hello after codec switch");
+        assert_eq!(*typ, T_HELLO);
+        assert_eq!(Hello::decode(p).unwrap().video.unwrap().active_codec, CODEC_RAW_BGRA);
+        assert_eq!(s.codec, CODEC_RAW_BGRA);
     }
 
     #[test]

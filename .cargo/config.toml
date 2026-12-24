@@ -1,0 +1,10 @@
+# musl static builds with `ctrl-h264` (OpenH264 is C++): use the musl C driver in C++ mode and
+# skip libstdc++ (the few C++ runtime symbols OpenH264 needs are provided by ctrl::cxx_shim).
+# Requires `musl-tools` (provides x86_64-linux-musl-gcc + musl headers).
+[target.x86_64-unknown-linux-musl]
+rustflags = []
+
+[env]
+CXX_x86_64_unknown_linux_musl = { value = "scripts/musl-cxx.sh", relative = true }
+CXXSTDLIB_x86_64_unknown_linux_musl = ""
+CXXFLAGS_x86_64_unknown_linux_musl = "-fno-exceptions -fno-rtti"
