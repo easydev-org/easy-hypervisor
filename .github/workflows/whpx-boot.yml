@@ -102,6 +102,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-mq.cpio.gz mq
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/mk-busybox-initrd.py C:\ehyp-guest\busybox C:\ehyp-guest\initrd-udp.cpio.gz udp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/mk-virtio-blk-disk.py C:\ehyp-guest\disk.img 16
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # OVMF (x64 code.fd + vars.fd) for the q35 UEFI smoke, from the rust-osdev
@@ -837,6 +839,41 @@ jobs:
           if ($rc -ne 0) { exit $rc }
           Write-Host "WHPX VIRTIO-NET MULTI-QUEUE PASS: Linux brought up rx-1/tx-1 and traffic over the NIC worked"
 
+      - name: "Windows virtio-net UDP port-forward + gateway ICMP via slirp (udp:9090 to host echo)"
+        shell: pwsh
+        run: |
+          $wd = "C:\ehyp-run-udp"
+          New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
+          $toml = @"
+          machine = "microvm"
+          hypervisor = "whpx"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$($wd.Replace('\','/'))/work"
+          serial_log = "$($wd.Replace('\','/'))/serial.log"
+          kernel = "C:/ehyp-guest/microvm-bzImage"
+          initrd = "C:/ehyp-guest/initrd-udp.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          [network]
+          device = "virtio-net"
+          forward = ["udp:9090:127.0.0.1:19090"]
+          "@
+          Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
+          $srv = Start-Process -FilePath "python" -ArgumentList @("scripts/udp-echo-server.py","19090") `
+                -RedirectStandardOutput "$wd\echo.out" -RedirectStandardError "$wd\echo.err" -PassThru -NoNewWindow
+          Start-Sleep -Milliseconds 800
+          try {
+            pwsh -NoProfile -File scripts/whpx-smoke.ps1 -Config "$wd\m.toml" -WorkDir $wd -Marker "EHYP_UDP_OK" -BadMarker "EHYP_UDP_FAIL" -TimeoutSec 180
+            $rc = $LASTEXITCODE
+          } finally {
+            if (-not $srv.HasExited) { try { $srv.Kill() } catch {} }
+          }
+          if ($rc -ne 0) { exit $rc }
+          Write-Host "WHPX VIRTIO-NET UDP+ICMP PASS: gateway ping answered and UDP forward echoed through slirp"
+
       - name: upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -893,6 +930,12 @@ jobs:
             C:\ehyp-run-mq\run.err
             C:\ehyp-run-mq\serial.log
             C:\ehyp-run-mq\m.toml
+            C:\ehyp-run-udp\run.out
+            C:\ehyp-run-udp\run.err
+            C:\ehyp-run-udp\serial.log
+            C:\ehyp-run-udp\m.toml
+            C:\ehyp-run-udp\echo.out
+            C:\ehyp-run-udp\echo.err
             C:\ehyp-run-servefork\sup.out
             C:\ehyp-run-servefork\sup.err
             C:\ehyp-run-servefork\serial.log

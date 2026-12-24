@@ -18,6 +18,9 @@ Modes (what the guest init asserts; the workflow greps the matching marker):
   dhcp            run busybox udhcpc on eth0 against the slirp DHCP server, require
                   lease 10.0.2.15 + gateway 10.0.2.2 + DNS 10.0.2.3 from the lease, then
                   resolve a name through 10.0.2.3 and print EHYP_DHCP_OK / EHYP_DHCP_FAIL.
+  udp             bring eth0 up, verify ICMP echo to the gateway 10.0.2.2, then send a UDP
+                  datagram to the slirp forward 10.0.2.2:9090 and require the host UDP echo
+                  reply (prints EHYP_UDP_OK / EHYP_UDP_FAIL).
   net             bring eth0 up (10.0.2.15/24, gateway 10.0.2.2), connect to the slirp
                   forward 10.0.2.2:8080, expect the host echo server to answer
                   EHYP_NET_OK; prints EHYP_NET_OK or EHYP_NET_FAIL.
@@ -267,7 +270,41 @@ esac
 /bin/busybox poweroff -f
 """
 
-INITS = {"base": _base, "smp": _smp, "disk": _disk, "snap": _snap, "net": _net, "hot": _hot, "dhcp": _dhcp, "mq": _mq}
+_udp = b"""#!/bin/sh
+/bin/busybox mount -t proc none /proc 2>/dev/null || true
+/bin/busybox mount -t sysfs none /sys 2>/dev/null || true
+echo "EHYP_UDP_START" > /dev/console
+i=0
+while [ $i -lt 100 ]; do
+  [ -e /sys/class/net/eth0 ] && break
+  /bin/busybox sleep 0.1
+  i=$((i+1))
+done
+if [ ! -e /sys/class/net/eth0 ]; then
+  echo "EHYP_UDP_FAIL no eth0" > /dev/console
+  /bin/busybox poweroff -f
+fi
+/bin/busybox ip link set eth0 up 2>/dev/null
+/bin/busybox ip addr add 10.0.2.15/24 dev eth0 2>/dev/null
+/bin/busybox ip route add default via 10.0.2.2 2>/dev/null
+/bin/busybox sleep 1
+p=$(/bin/busybox ping -c 1 -W 3 10.0.2.2 2>&1)
+echo "EHYP_UDP_PING $(echo "$p" | /bin/busybox tr '\n' '|')" > /dev/console
+case "$p" in
+  *"1 packets received"*) ;;
+  *) echo "EHYP_UDP_FAIL ping: $p" > /dev/console; /bin/busybox poweroff -f ;;
+esac
+r=$(echo "EHYP_UDP_PING" | /bin/busybox nc -u -w 4 10.0.2.2 9090 2>&1)
+echo "EHYP_UDP_RESP $r" > /dev/console
+case "$r" in
+  *EHYP_UDP_OK*) echo "EHYP_UDP_OK" > /dev/console ;;
+  *) echo "EHYP_UDP_FAIL udp reply: $r" > /dev/console ;;
+esac
+/bin/busybox sleep 1
+/bin/busybox poweroff -f
+"""
+
+INITS = {"base": _base, "smp": _smp, "disk": _disk, "snap": _snap, "net": _net, "hot": _hot, "dhcp": _dhcp, "mq": _mq, "udp": _udp}
 
 
 def main():
@@ -291,7 +328,7 @@ def main():
     # /bin/sh (and the applets the script calls) must exist before init runs.
     for applet in (
         "sh", "mount", "poweroff", "echo", "cat", "uname", "ln", "sleep", "grep", "dd",
-        "ip", "nc", "tee", "ls", "tr", "head", "grep", "udhcpc", "nslookup", "chmod",
+        "ip", "nc", "tee", "ls", "tr", "head", "grep", "udhcpc", "nslookup", "chmod", "ping",
     ):
         blob += cpio_entry(f"bin/{applet}", b"/bin/busybox", stat.S_IFLNK | 0o777, ino); ino += 1
     blob += cpio_entry("init", INITS[mode], stat.S_IFREG | 0o755, ino); ino += 1
