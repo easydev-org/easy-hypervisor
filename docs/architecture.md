@@ -1819,7 +1819,8 @@ PIC/IOAPIC/PIT（与 KVM split-irqchip 同一条路径），WHP LAPIC 用 x2APIC
   `WHPX VIRTIO-NET UDP+ICMP PASS: gateway ping answered and UDP forward echoed through slirp`。
   `ci` run `51472047487` success；`kvm-boot` 全绿；本地 `cargo test --workspace --locked --all-targets`
   412+34+18+11+17+14 全通过，Windows target check 0 error 0 warning。
-- 平台明确不支持（在 Windows 上报平台原因而非静默消失）：io_uring blk worker（退回同步 virtio-blk）、
-  vhost-user、9p/fs in-process、TAP、TPM swtpm、memfd/hugetlbfs、seccomp/Landlock、unix-socket
-  IPC/supervisor/agent ingress。`net_forward`/`slirp`/`virtio-net`/`virtio-blk`/`nvme`/`vsock(TCP)`/
-  `rng`/`balloon`/`mem`/`pmem` 已跨平台化；Unix-only 入口在 Windows 上返回显式错误。
+- 平台明确不支持（在 Windows 上显式报平台原因，不静默降级）：io_uring blk worker（退回同步
+  virtio-blk）、vhost-user、9p/fs in-process、TAP、TPM swtpm、memfd/hugetlbfs、seccomp/Landlock、
+  `[virtio.pmem]`/`[virtio.mem]`、unix-socket 端点（serial/vsock listen/agent forward）。控制面 IPC /
+  supervisor / agent ingress 在 Windows 上改用 `tcp:127.0.0.1:<port>`（见上 P2）；`net_forward`/`slirp`/
+  `virtio-net`/`virtio-blk`/`nvme`/`vsock(TCP)`/`rng`/`balloon` 已跨平台化。
