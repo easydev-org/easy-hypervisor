@@ -109,6 +109,7 @@ pub(crate) fn build_9p_core(
 #[cfg(feature = "dev-virtio-snd")]
 pub(crate) fn build_snd_core(
     config: &MachineConfig,
+    tap: Option<std::sync::Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>>,
 ) -> Result<crate::virtio_snd::VirtioSndCore, VmmError> {
     let c = &config.virtio.snd;
     let sink_spec = c.sink.trim();
@@ -126,7 +127,11 @@ pub(crate) fn build_snd_core(
             "[virtio.snd] sink {sink_spec:?}: expected \"dummy\" or \"file:<path>\""
         )));
     };
-    Ok(crate::virtio_snd::VirtioSndCore::new(sink, c.capture))
+    let mut core = crate::virtio_snd::VirtioSndCore::new(sink, c.capture);
+    if let Some(t) = tap {
+        core.set_tap(t);
+    }
+    Ok(core)
 }
 
 /// Build the virtio-fs core from `[virtio.fs]` (shared by the PCI and MMIO transports).
@@ -427,6 +432,19 @@ pub(crate) fn build_pci_extra_iommu(
     memory_map: std::sync::Arc<crate::guest_mem::VmMemoryMap>,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Box<dyn PciDevice>, VmmError> {
+    build_pci_extra_with_tap(name, gsi, config, iommu, memory_map, wake, None)
+}
+
+/// Like [`build_pci_extra_iommu`] but also installs the shared PCM tap on virtio-snd.
+pub(crate) fn build_pci_extra_with_tap(
+    name: &str,
+    gsi: u32,
+    config: &MachineConfig,
+    iommu: Option<std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>>,
+    memory_map: std::sync::Arc<crate::guest_mem::VmMemoryMap>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    snd_tap: Option<std::sync::Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>>,
+) -> Result<Box<dyn PciDevice>, VmmError> {
     match name {
         #[cfg(feature = "dev-virtio-rng")]
         "virtio-rng" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
@@ -552,7 +570,7 @@ pub(crate) fn build_pci_extra_iommu(
         "virtio-vhost-user" => build_vhost_user_generic_pci(config, gsi, memory_map),
         #[cfg(feature = "dev-virtio-snd")]
         "virtio-snd" => {
-            let mut sc = build_snd_core(config)?;
+            let mut sc = build_snd_core(config, snd_tap.clone())?;
             sc.set_wake(wake.clone());
             Ok(Box::new(crate::virtio_core::VirtioPci::new(sc, gsi)))
         }
@@ -569,7 +587,7 @@ pub(crate) fn build_pci_extra_iommu(
         #[cfg(not(feature = "dev-virtio-iommu"))]
         "virtio-iommu" => Err(crate::device_support::missing("dev-virtio-iommu", "virtio-iommu")),
         other => {
-            let _ = (gsi, config, memory_map, wake);
+            let _ = (gsi, config, memory_map, wake, snd_tap);
             Err(VmmError::Load(format!(
                 "[virtio] {other} is not implemented on the virtio-pci transport yet"
             )))

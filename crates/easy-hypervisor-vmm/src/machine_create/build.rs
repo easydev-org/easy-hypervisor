@@ -90,6 +90,7 @@ pub(crate) fn build_virtio_devices(
     wake_bsp: impl Fn() + Send + Sync + 'static,
     #[allow(unused_variables)] vm: std::sync::Arc<dyn crate::hv::Vm>,
     memory_map: std::sync::Arc<crate::guest_mem::VmMemoryMap>,
+    snd_tap: Option<std::sync::Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>>,
 ) -> Result<VdevBundle, VmmError> {
         let wake_arc: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(wake_bsp);
         // virtio-blk over the first disk, described in ACPI so the guest finds it (no CMDLINE_DEVICES).
@@ -786,7 +787,7 @@ pub(crate) fn build_virtio_devices(
                     "virtio-mem" => return Err(crate::device_support::missing("dev-virtio-mem", "virtio-mem")),
                     #[cfg(feature = "dev-virtio-snd")]
                     "virtio-snd" => {
-                        let mut sc = crate::virtio_extra::build_snd_core(config)?;
+                        let mut sc = crate::virtio_extra::build_snd_core(config, snd_tap.clone())?;
                         sc.set_wake(wake_arc.clone());
                         Box::new(crate::virtio_core::VirtioMmio::new(sc, gsi))
                     }

@@ -36,6 +36,10 @@ pub trait CtrlBackend: Send + Sync {
     fn input_queue(&self) -> Arc<std::sync::Mutex<VecDeque<InputEvent>>>;
     /// Wake a HLT-parked vCPU after injecting input.
     fn wake(&self);
+    /// Shared PCM tap of the VM's virtio-snd playback stream (ehctrl audio source), if any.
+    fn snd_tap(&self) -> Option<Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>> {
+        None
+    }
     /// Human-readable VM name for the Hello ServerBlock.
     fn name(&self) -> String {
         "easy-hypervisor".to_string()
@@ -108,9 +112,14 @@ pub struct CtrlSession {
     #[cfg(feature = "ctrl-h264")]
     h264_pad: Option<Vec<u8>>,
     pub audio_on: bool,
+    /// Per-session Opus encoder (created lazily when the client sends AudioReq).
+    #[cfg(feature = "ctrl-opus")]
+    audio_enc: Option<crate::ctrl::audio::AudioEncoder>,
     pub hello_acked: bool,
     /// Video seq counter.
     pub seq: u64,
+    /// Audio packet sequence counter (Audio frame header).
+    pub audio_seq: u32,
     pub start: std::time::Instant,
     /// Previous full frame (BGRA at tile resolution = announced w*h) for dirty detection.
     prev: Option<Vec<u8>>,
@@ -165,8 +174,11 @@ impl CtrlSession {
             #[cfg(feature = "ctrl-h264")]
             h264_pad: None,
             audio_on: false,
+            #[cfg(feature = "ctrl-opus")]
+            audio_enc: None,
             hello_acked: false,
             seq: 0,
+            audio_seq: 0,
             start: std::time::Instant::now(),
             prev: None,
             prev_geom: (0, 0),
@@ -223,9 +235,13 @@ impl CtrlSession {
             enc_width: enc_w,
             enc_height: enc_h,
         };
+        let has_audio = self.audio_available();
         let mut caps = CAP_VIDEO | CAP_INPUT | CAP_CONFIG | CAP_SCREENSHOT;
         if fw > 0 && fh > 0 {
             caps |= CAP_VIDEO;
+        }
+        if has_audio {
+            caps |= CAP_AUDIO;
         }
         Hello {
             version: PROTOCOL_VERSION,
@@ -233,7 +249,7 @@ impl CtrlSession {
             displays: vec![DisplayInfo { id: 0, width: prod_w, height: prod_h, fps: self.fps, rotation: 0 }],
             video: Some(video),
             audio: Some(AudioBlock {
-                has_audio: false, // M4: virtio-snd PCM tap; M1 advertises no audio
+                has_audio,
                 codec: AUDIO_OPUS,
                 sample_rate: 48_000,
                 channels: 2,
@@ -245,6 +261,20 @@ impl CtrlSession {
                 protocol_min: 1,
                 protocol_max: 1,
             }),
+        }
+    }
+
+    /// True when this build can encode Opus and the VM has a virtio-snd PCM tap with a playback
+    /// stream the guest has programmed (a device without a stream still reports hasAudio=1 so a
+    /// viewer can opt in before the guest starts playing; the tap just has no data yet).
+    pub fn audio_available(&self) -> bool {
+        #[cfg(feature = "ctrl-opus")]
+        {
+            self.backend.snd_tap().is_some()
+        }
+        #[cfg(not(feature = "ctrl-opus"))]
+        {
+            false
         }
     }
 
@@ -304,8 +334,33 @@ impl CtrlSession {
                 self.force_full(link);
                 true
             }
-            T_AUDIO_REQ => { self.audio_on = true; true }
-            T_AUDIO_OFF => { self.audio_on = false; true }
+            T_AUDIO_REQ => {
+                if self.audio_available() {
+                    self.audio_on = true;
+                    #[cfg(feature = "ctrl-opus")]
+                    {
+                        if self.audio_enc.is_none() {
+                            match crate::ctrl::audio::AudioEncoder::new(crate::ctrl::audio::DEFAULT_BITRATE) {
+                                Ok(enc) => self.audio_enc = Some(enc),
+                                Err(e) => tracing::warn!(err = %e, "ctrl: opus encoder init failed"),
+                            }
+                        }
+                        // Start from a fresh tap buffer (no stale backlog from before opt-in).
+                        if let Some(tap) = self.backend.snd_tap() {
+                            tap.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        }
+                    }
+                }
+                true
+            }
+            T_AUDIO_OFF => {
+                self.audio_on = false;
+                #[cfg(feature = "ctrl-opus")]
+                {
+                    self.audio_enc = None;
+                }
+                true
+            }
             T_POINTER_MOVE => {
                 if !self.is_control() { return true; }
                 let mut r = R::new(&payload);
@@ -680,6 +735,58 @@ impl CtrlSession {
         self.emit_frame(link, false)
     }
 
+    /// Drain the virtio-snd PCM tap and send Opus `Audio` (0x20) frames when audio is enabled.
+    /// Returns true when at least one Audio frame was sent.
+    pub fn pump_audio(&mut self, link: &mut dyn CtrlLink) -> bool {
+        #[cfg(feature = "ctrl-opus")]
+        {
+            if !self.audio_on {
+                return false;
+            }
+            let Some(tap) = self.backend.snd_tap() else { return false };
+            let samples = {
+                let mut t = tap.lock().unwrap_or_else(|e| e.into_inner());
+                if t.buffered_frames() == 0 {
+                    return false;
+                }
+                t.drain()
+            };
+            if self.audio_enc.is_none() {
+                match crate::ctrl::audio::AudioEncoder::new(crate::ctrl::audio::DEFAULT_BITRATE) {
+                    Ok(enc) => self.audio_enc = Some(enc),
+                    Err(e) => {
+                        tracing::warn!(err = %e, "ctrl: opus encoder init failed");
+                        return false;
+                    }
+                }
+            }
+            let packets = match self.audio_enc.as_mut().unwrap().push(&samples) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(err = %e, "ctrl: opus encode failed");
+                    return false;
+                }
+            };
+            let mut sent = false;
+            let pts_us = self.start.elapsed().as_micros() as u64;
+            for p in packets {
+                let hdr = encode_audio_header(self.audio_seq, pts_us);
+                let mut payload = Vec::with_capacity(hdr.len() + p.data.len());
+                payload.extend_from_slice(&hdr);
+                payload.extend_from_slice(&p.data);
+                self.audio_seq = self.audio_seq.wrapping_add(1);
+                link.send_frame(T_AUDIO, 0, &payload);
+                sent = true;
+            }
+            sent
+        }
+        #[cfg(not(feature = "ctrl-opus"))]
+        {
+            let _ = link;
+            false
+        }
+    }
+
     fn emit_frame(&mut self, link: &mut dyn CtrlLink, force_full: bool) -> bool {
         self.backend.refresh_display();
         let Some(fb) = self.backend.framebuffer() else { return false; };
@@ -928,6 +1035,7 @@ mod tests {
         hid: Option<HidQueue>,
         input: Arc<std::sync::Mutex<VecDeque<InputEvent>>>,
         wakes: std::sync::atomic::AtomicU32,
+        tap: Option<Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>>,
     }
     impl TestBackend {
         fn new(w: u32, h: u32, with_hid: bool) -> Self {
@@ -936,7 +1044,12 @@ mod tests {
                 hid: if with_hid { Some(Arc::new(std::sync::Mutex::new(VecDeque::new()))) } else { None },
                 input: Arc::new(std::sync::Mutex::new(VecDeque::new())),
                 wakes: std::sync::atomic::AtomicU32::new(0),
+                tap: None,
             }
+        }
+        fn with_tap(mut self) -> Self {
+            self.tap = Some(Arc::new(std::sync::Mutex::new(crate::virtio_snd::PcmTap::new())));
+            self
         }
     }
     impl CtrlBackend for TestBackend {
@@ -945,6 +1058,7 @@ mod tests {
         fn hid_queue(&self) -> Option<HidQueue> { self.hid.clone() }
         fn input_queue(&self) -> Arc<std::sync::Mutex<VecDeque<InputEvent>>> { self.input.clone() }
         fn wake(&self) { self.wakes.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        fn snd_tap(&self) -> Option<Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>> { self.tap.clone() }
         fn name(&self) -> String { "test-vm".into() }
     }
 
@@ -1263,6 +1377,77 @@ mod tests {
         assert!(!s.pump_video(&mut link), "no frame when encoder init fails");
         assert!(link.frames.iter().all(|(t, _, _)| *t != T_VIDEO_RAW && *t != T_VIDEO));
         assert_eq!(s.codec, CODEC_H264, "codec never downgrades to raw");
+    }
+
+    #[cfg(feature = "ctrl-opus")]
+    #[test]
+    fn audio_req_streams_opus_frames_from_the_snd_tap() {
+        let be = Arc::new(TestBackend::new(64, 64, false).with_tap());
+        // Program the tap like the guest's SET_PARAMS would: S16 stereo 48 kHz.
+        {
+            let tap = be.tap.as_ref().unwrap();
+            let mut t = tap.lock().unwrap();
+            t.set_params(crate::virtio_snd::TapParams { format: 5, channels: 2, rate: 7 });
+        }
+        let mut s = CtrlSession::new(be.clone(), cfg(""));
+        let mut link = CaptureLink::default();
+        s.send_hello(&mut link);
+        let h = Hello::decode(&link.frames[0].2).unwrap();
+        assert!(h.caps & CAP_AUDIO != 0, "CAP_AUDIO advertised with tap+opus");
+        assert!(h.audio.unwrap().has_audio);
+        // Audio is opt-in: no Audio frames before AudioReq.
+        link.frames.clear();
+        assert!(!s.pump_audio(&mut link));
+        assert!(link.frames.is_empty());
+        // AudioReq -> opt in (the tap is cleared of stale backlog); the guest then plays 100 ms
+        // of a 440 Hz tone -> five 20 ms Opus packets.
+        assert!(s.on_client_frame(T_AUDIO_REQ, 0, &[], &mut link));
+        assert!(s.audio_on);
+        {
+            let tap = be.tap.as_ref().unwrap();
+            let mut t = tap.lock().unwrap();
+            let mut pcm = Vec::new();
+            for i in 0..4800 {
+                let v = ((i as f64 * 2.0 * std::f64::consts::PI * 440.0 / 48000.0).sin() * 0.4 * i16::MAX as f64) as i16;
+                pcm.extend_from_slice(&v.to_le_bytes());
+                pcm.extend_from_slice(&v.to_le_bytes());
+            }
+            t.push_bytes(&pcm);
+        }
+        link.frames.clear();
+        assert!(s.pump_audio(&mut link));
+        let audio: Vec<_> = link.frames.iter().filter(|(t, _, _)| *t == T_AUDIO).collect();
+        assert_eq!(audio.len(), 5, "100 ms -> five 20 ms Opus frames");
+        for (_, _, p) in &audio {
+            let (ah, opus) = AudioHeader::decode(p).unwrap();
+            assert!(opus.len() > 5 && opus.len() < 4000, "opus packet size {}", opus.len());
+            let _ = ah.pts_us; // session-relative microseconds
+        }
+        // seq increments per packet.
+        let (h0, _) = AudioHeader::decode(&audio[0].2).unwrap();
+        let (h1, _) = AudioHeader::decode(&audio[1].2).unwrap();
+        assert_eq!(h1.seq, h0.seq + 1);
+        // AudioOff stops frames.
+        assert!(s.on_client_frame(T_AUDIO_OFF, 0, &[], &mut link));
+        assert!(!s.audio_on);
+        link.frames.clear();
+        assert!(!s.pump_audio(&mut link));
+        assert!(link.frames.is_empty());
+    }
+
+    #[test]
+    fn no_audio_when_build_or_vm_lacks_audio() {
+        // No tap on the backend: hasAudio=0 and CAP_AUDIO clear even in a ctrl-opus build.
+        let be = Arc::new(TestBackend::new(64, 64, false));
+        let mut s = CtrlSession::new(be, cfg(""));
+        let mut link = CaptureLink::default();
+        s.send_hello(&mut link);
+        let h = Hello::decode(&link.frames[0].2).unwrap();
+        assert_eq!(h.caps & CAP_AUDIO, 0);
+        assert!(!h.audio.unwrap().has_audio);
+        // AudioReq is ignored without a tap.
+        assert!(s.on_client_frame(T_AUDIO_REQ, 0, &[], &mut link));
+        assert!(!s.audio_on);
     }
 
     #[test]

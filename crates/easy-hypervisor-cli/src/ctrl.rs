@@ -27,6 +27,7 @@ pub(crate) struct VmBackend {
     pub input: Arc<std::sync::Mutex<VecDeque<InputEvent>>>,
     pub ctl: Arc<easy_hypervisor_vmm::control::VmContext>,
     pub devices: Arc<std::sync::Mutex<easy_hypervisor_vmm::Devices>>,
+    pub snd_tap: Option<Arc<std::sync::Mutex<easy_hypervisor_vmm::virtio_snd::PcmTap>>>,
     pub name: String,
 }
 
@@ -38,6 +39,7 @@ impl VmBackend {
             input: ctl.input.clone(),
             ctl: ctl.ctl.clone(),
             devices: ctl.devices.clone(),
+            snd_tap: ctl.snd_tap.clone(),
             name,
         }
     }
@@ -58,6 +60,9 @@ impl CtrlBackend for VmBackend {
     }
     fn wake(&self) {
         self.ctl.notify_wake();
+    }
+    fn snd_tap(&self) -> Option<Arc<std::sync::Mutex<easy_hypervisor_vmm::virtio_snd::PcmTap>>> {
+        self.snd_tap.clone()
     }
     fn name(&self) -> String {
         self.name.clone()
@@ -166,8 +171,10 @@ pub(crate) fn serve_ws_session(mut s: TcpStream, req: &WsRequest, backend: Arc<d
     let frame_period = Duration::from_millis(8);
     let mut pending: Vec<u8> = Vec::new();
     loop {
-        // Pump video (timing-gated inside the session; cheap when the screen is static).
+        // Pump video (timing-gated inside the session; cheap when the screen is static) and audio
+        // (only when the client opted in with AudioReq).
         session.pump_video(&mut link);
+        session.pump_audio(&mut link);
         match rx.recv_timeout(frame_period) {
             Ok(WsMessage::Binary(data)) | Ok(WsMessage::Text(data)) => {
                 pending.extend_from_slice(&data);
@@ -220,7 +227,7 @@ pub(crate) fn spawn_ctrl_listener(listen: &str, backend: Arc<dyn CtrlBackend>, c
                 if path == "/ctrl-ui" || path == "/ctrl" && !head.to_ascii_lowercase().contains("upgrade: websocket") {
                     let body = CTRL_UI_HTML.as_bytes();
                     let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = s.write_all(hdr.as_bytes());

@@ -39,6 +39,7 @@ full = [
     "boot-multiboot",
     "disk-qcow2-zstd",
     "ctrl-h264",
+    "ctrl-opus",
     "agent-protocol",
     "debug-gdbstub",
 ]
@@ -72,6 +73,7 @@ full-noh264 = [
     "boot-bzimage",
     "boot-multiboot",
     "disk-qcow2-zstd",
+    "ctrl-opus",
     "agent-protocol",
     "debug-gdbstub",
 ]
@@ -107,6 +109,9 @@ disk-qcow2-zstd = ["dep:ruzstd", "dep:flate2"]
 # ehctrl H.264 (Baseline/Main Annex-B) encoding via OpenH264 (BSD-2-Clause, C++ built from source).
 # Keeps the raw BGRA tile path as the always-available fallback.
 ctrl-h264 = ["dep:openh264"]
+# ehctrl audio: Opus encoding of the virtio-snd playback PCM tap (libopus built from the bundled
+# source via the `opus` crate). Without it the Hello advertises hasAudio=0.
+ctrl-opus = ["dep:opus"]
 # The reverse agent protocol (protobuf v2 over the guest-dialled TCP channel). Depends on prost;
 # a build without the easyvm-agent does not need the generated message types or the proto compiler.
 agent-protocol = ["dep:prost"]
@@ -164,6 +169,8 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 # Optional: H.264 encoder for ehctrl (feature `ctrl-h264`). OpenH264 is compiled from the vendored
 # source (nasm + C++ toolchain); no system codec library is required at runtime.
 openh264 = { version = "0.9", optional = true }
+# Optional: Opus encoder for ehctrl audio (feature `ctrl-opus`).
+opus = { version = "0.4", optional = true }
 # core infrastructure: the async runtime + reactor behind the vCPU event loop. NOT optional.
 tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util", "macros"] }
 # Linux/KVM-only dependencies: the KVM backend, io_uring block I/O and eventfd/ioctl helpers.

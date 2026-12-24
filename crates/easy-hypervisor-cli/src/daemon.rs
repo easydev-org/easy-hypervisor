@@ -57,6 +57,8 @@ pub(crate) struct VmControl {
     pub hid: Option<easy_hypervisor_vmm::input::HidQueue>,
     /// This VM's shared device set (for diagnostics JSON).
     pub devices: Arc<Mutex<easy_hypervisor_vmm::Devices>>,
+    /// Shared PCM tap of this VM's virtio-snd playback stream (ehctrl audio).
+    pub snd_tap: Option<Arc<Mutex<easy_hypervisor_vmm::virtio_snd::PcmTap>>>,
     /// The reverse agent listener (guest dials out to us). None when `serve` was not given an
     /// `--agent-listen` address (or the build has no `agent-protocol` feature).
     #[cfg(feature = "agent-protocol")]
@@ -240,6 +242,7 @@ pub(crate) fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>>
     let (ram_host, ram_len) = vm.ram_region();
     let vm_ctl = vm.control();
     let hid = vm.hid_queue();
+    let snd_tap = vm.snd_tap();
     let devices = vm.devices_handle();
     let vnc = config.display.as_ref().and_then(|d| d.vnc.clone());
     let running = Arc::new(AtomicBool::new(true));
@@ -257,6 +260,7 @@ pub(crate) fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>>
             None
         },
         hid: hid.clone(),
+        snd_tap,
         devices,
         #[cfg(feature = "agent-protocol")]
         agent: agent_listener(),

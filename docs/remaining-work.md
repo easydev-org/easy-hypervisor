@@ -83,6 +83,27 @@
 > 该轮测试中 pod 因在 64 GiB 磁盘上 `grep -a` 触发 OOMKilled，已重建 pod（IP 172.17.0.223）并恢复
 > VM；后续大文件检索避免整盘 grep。
 >
+> **feat/ctrl 后续（2026-12-24）— M4 音频（Opus + WebAudio）**：
+> `virtio_snd.rs` 新增 `PcmTap`（`SndSink` 旁路 ring，2s@48k 上限、溢出丢最旧；`set_params` 记录
+> format/channels/rate；支持 U8/S8/S16/U16/S24_3/U24_3/S32/U32/FLOAT，立体声/单声道，线性重采样到
+> 48k stereo s16；`VirtioSndCore::set_tap` 在 `write_output` 旁路）并在 `Devices`/`MicroVm`/`VmControl`/
+> `VmBackend` 暴露 `snd_tap()`（PCI 与 MMIO 两条构建路径都接上；`[virtio.snd] enabled=true` 即创建）。
+> 新 feature `ctrl-opus`（`opus` 0.4 / libopus 0.7.9，CMake 源码编译，musl 静态也通过）：`ctrl/audio.rs`
+> `AudioEncoder`（48k stereo，20ms=960 帧一包，96kbps，Audio 应用，complexity 5）；`CtrlSession`：
+> `Hello.caps` 含 `CAP_AUDIO`、`AudioBlock.hasAudio=1`（有 tap + `ctrl-opus` 时）、`AudioReq` 懒建编码器
+> 并清空陈旧缓冲、`AudioOff` 停止、`pump_audio` 排空 tap → Opus → `Audio`(0x20, `encode_audio_header`
+> seq u32 + pts_us u64 + Opus 包)；CLI 会话循环同时 `pump_video`+`pump_audio`；`ctrl-ui.html` 增加
+> `Audio: off/on` 按钮（无 `hasAudio` 时禁用）、WebCodecs `AudioDecoder`（`opus` + 手写 OpusHead
+> description）→ WebAudio `AudioContext` 播放（`AudioData`→`AudioBuffer`→`AudioBufferSourceNode`，带
+> 欠载重同步）；另修复 `Hello` display 条目偏移（7 字节）与开放模式下 UI 未发空 `Auth` 导致 `ctrl=false`
+> 的问题（现在总是发 Auth；`/ctrl-ui` 加 `Cache-Control: no-store`）。
+> 实测（Ubuntu 26.04 guest，串口 `speaker-test -t sine -f 440` 经 virtio-snd）：`Hello caps=0x1f`
+> `CAP_AUDIO=1 hasAudio=1`；WS 收到 199 个 `Audio` 帧（seq 连续、pts 约 20ms 间隔），用 libopus 解码
+> 得 3.98s 音频、正弦波 440.0 Hz；真实 Chrome 页面点 `Audio: on` 后 123 包/28KB 经 AudioDecoder 解码
+> 并在 AudioContext 调度（state=running，decState=configured）。单测：vmm 457 passed（含 audio tap/
+> opus/会话 audio 3+ 测试）、`full-noh264` 30 passed、release 0 warning、Windows cross-check 通过、
+> musl 静态 7.4 MB 无 NEEDED。
+>
 
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、

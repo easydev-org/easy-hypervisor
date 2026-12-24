@@ -126,6 +126,197 @@ pub enum SndSink {
     File(std::fs::File),
 }
 
+/// Parameters of the guest's playback stream, as last programmed by PCM_SET_PARAMS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TapParams {
+    pub format: u8,
+    pub channels: u8,
+    pub rate: u8,
+}
+
+/// Host-side PCM tap: a bounded ring of 48 kHz stereo interleaved `i16` samples fed from the
+/// virtio-snd playback path (`write_output`), consumed by `ehctrl` audio sessions (M4). The guest
+/// can program any supported format/rate/channels; the tap converts to 48k stereo s16 on the fly.
+/// When no viewer is draining it, the ring drops the OLDEST frames (low latency for the next viewer).
+pub struct PcmTap {
+    ring: std::collections::VecDeque<i16>,
+    /// Capacity in stereo frames (2 seconds at 48 kHz).
+    max_frames: usize,
+    /// Leftover bytes of an incomplete source frame across `write_output` calls.
+    pending: Vec<u8>,
+    params: Option<TapParams>,
+    /// Linear-resampler state (fractional position in source frames + last source frame).
+    resample_pos: f64,
+    last_l: i16,
+    last_r: i16,
+    have_last: bool,
+    /// Total source frames converted and pushed (diagnostic).
+    pub total_frames: u64,
+    /// Frames dropped because the ring was full (no viewer draining).
+    pub dropped_frames: u64,
+    /// Total bytes received from the guest.
+    pub pushed_bytes: u64,
+}
+
+impl Default for PcmTap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PcmTap {
+    pub fn new() -> Self {
+        PcmTap {
+            ring: std::collections::VecDeque::with_capacity(48000),
+            max_frames: 48000 * 2,
+            pending: Vec::new(),
+            params: None,
+            resample_pos: 0.0,
+            last_l: 0,
+            last_r: 0,
+            have_last: false,
+            total_frames: 0,
+            dropped_frames: 0,
+            pushed_bytes: 0,
+        }
+    }
+
+    /// Record the stream parameters (called on SET_PARAMS / each write). Resets conversion state
+    /// when the format/rate/channels change.
+    pub fn set_params(&mut self, p: TapParams) {
+        if self.params != Some(p) {
+            self.params = Some(p);
+            self.pending.clear();
+            self.resample_pos = 0.0;
+            self.have_last = false;
+        }
+    }
+
+    /// Number of stereo frames currently buffered.
+    pub fn buffered_frames(&self) -> usize {
+        self.ring.len() / 2
+    }
+
+    /// Drain all buffered 48 kHz stereo s16 samples (interleaved L,R).
+    pub fn drain(&mut self) -> Vec<i16> {
+        self.ring.drain(..).collect()
+    }
+
+    /// Clear the ring (e.g. when a viewer enables audio: start fresh, no stale backlog).
+    pub fn clear(&mut self) {
+        self.ring.clear();
+    }
+
+    fn push_frame(&mut self, l: i16, r: i16) {
+        if self.buffered_frames() >= self.max_frames {
+            // Drop the oldest frame to keep latency bounded.
+            self.ring.pop_front();
+            self.ring.pop_front();
+            self.dropped_frames += 1;
+        }
+        self.ring.push_back(l);
+        self.ring.push_back(r);
+        self.total_frames += 1;
+    }
+
+    /// Push raw guest PCM bytes (format/rate/channels from the current stream params).
+    pub fn push_bytes(&mut self, data: &[u8]) {
+        let Some(p) = self.params else { return };
+        self.pushed_bytes += data.len() as u64;
+        let ch = p.channels.max(1) as usize;
+        let bps = match p.format {
+            3 | 4 => 1,          // S8 / U8
+            5 | 6 => 2,          // S16 / U16
+            11 | 12 => 3,        // S24_3 / U24_3
+            17 | 18 | 19 => 4,   // S32 / U32 / FLOAT
+            _ => 2,
+        };
+        let frame_bytes = bps * ch;
+        self.pending.extend_from_slice(data);
+        let nframes = self.pending.len() / frame_bytes;
+        if nframes == 0 {
+            return;
+        }
+        let src_rate = Self::rate_hz(p.rate) as f64;
+        let ratio = src_rate / 48000.0;
+        let mut frames: Vec<(i16, i16)> = Vec::with_capacity(nframes);
+        for i in 0..nframes {
+            let off = i * frame_bytes;
+            let s = &self.pending[off..off + frame_bytes];
+            let mut vals = [0i16; 2];
+            for c in 0..ch.min(2) {
+                vals[c] = Self::sample_to_i16(p.format, &s[c * bps..(c + 1) * bps]);
+            }
+            let (l, r) = if ch == 1 { (vals[0], vals[0]) } else { (vals[0], vals[1]) };
+            frames.push((l, r));
+        }
+        self.pending.drain(..nframes * frame_bytes);
+        // Cap leftover partial frame to one frame's worth (malformed stream safety).
+        if self.pending.len() >= frame_bytes {
+            self.pending.clear();
+        }
+        if (src_rate - 48000.0).abs() < 0.5 {
+            for (l, r) in frames {
+                self.push_frame(l, r);
+            }
+            return;
+        }
+        // Streaming linear resampler from src_rate to 48 kHz.
+        for (l, r) in frames {
+            if !self.have_last {
+                self.last_l = l;
+                self.last_r = r;
+                self.have_last = true;
+                self.resample_pos = 0.0;
+            }
+            // Output samples at fractional positions in [0, 1) between the previous and current
+            // source frame, then advance by src_rate/48000.
+            while self.resample_pos < 1.0 {
+                let t = self.resample_pos;
+                let ol = (self.last_l as f64 + (l as f64 - self.last_l as f64) * t).round() as i16;
+                let or = (self.last_r as f64 + (r as f64 - self.last_r as f64) * t).round() as i16;
+                self.push_frame(ol, or);
+                self.resample_pos += ratio;
+            }
+            self.resample_pos -= 1.0;
+            self.last_l = l;
+            self.last_r = r;
+        }
+    }
+
+    fn sample_to_i16(format: u8, b: &[u8]) -> i16 {
+        match format {
+            5 => i16::from_le_bytes([b[0], b[1]]),                       // S16
+            6 => (u16::from_le_bytes([b[0], b[1]]) ^ 0x8000) as i16,     // U16
+            3 => (b[0] as i8 as i16) << 8,                                // S8
+            4 => ((b[0] as i16) - 128) << 8,                              // U8
+            11 => {
+                let v = (b[0] as i32) | ((b[1] as i32) << 8) | ((b[2] as i8 as i32) << 16);
+                (v >> 8) as i16
+            }
+            12 => {
+                let v = (b[0] as i32) | ((b[1] as i32) << 8) | ((b[2] as i32) << 16);
+                ((v ^ 0x80_0000) >> 8) as i16
+            }
+            17 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) .wrapping_shr(16) as i16, // S32
+            18 => ((u32::from_le_bytes([b[0], b[1], b[2], b[3]]) ^ 0x8000_0000) >> 16) as i16, // U32
+            19 => {
+                let f = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                (f.clamp(-1.0, 1.0) * 32767.0).round() as i16 // FLOAT
+            }
+            _ => 0,
+        }
+    }
+
+    fn rate_hz(rate: u8) -> u64 {
+        match rate {
+            0 => 5512, 1 => 8000, 2 => 11025, 3 => 16000, 4 => 22050, 5 => 32000,
+            6 => 44100, 7 => 48000, 8 => 64000, 9 => 88200, 10 => 96000,
+            11 => 176400, 12 => 192000, 13 => 384000, _ => 48000,
+        }
+    }
+}
+
 /// Per-stream (stream 0 = stereo playback) state.
 #[derive(Debug, Clone, Default)]
 pub struct PcmStream {
@@ -149,6 +340,9 @@ pub struct VirtioSndCore {
     sink: SndSink,
     capture: bool,
     pub stream: PcmStream,
+    /// Optional host-side PCM tap for `ehctrl` audio (installed by the machine builder when
+    /// `ctrl-opus` is enabled).
+    tap: Option<Arc<Mutex<PcmTap>>>,
     /// Total PCM bytes written to the sink (also the file offset for `SndSink::File`).
     pub bytes_written: u64,
     /// Events delivered on the event queue.
@@ -176,6 +370,7 @@ impl VirtioSndCore {
             sink,
             capture,
             stream: PcmStream::default(),
+            tap: None,
             bytes_written: 0,
             events_sent: 0,
             pending_events: Vec::new(),
@@ -186,6 +381,11 @@ impl VirtioSndCore {
             completion: crate::defer::EventSignal::new(),
         }
     }
+    /// Install the host-side PCM tap (the `ehctrl` audio source).
+    pub fn set_tap(&mut self, tap: Arc<Mutex<PcmTap>>) {
+        self.tap = Some(tap);
+    }
+
     /// Install the per-VM wake callback (called by the pacing thread when a period is due).
     pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
         let sig = self.completion.clone();
@@ -407,7 +607,7 @@ impl VirtioSndCore {
     }
 
     fn write_output(&mut self, data: &[u8]) -> bool {
-        match &mut self.sink {
+        let ok = match &mut self.sink {
             SndSink::Dummy => {
                 self.bytes_written += data.len() as u64;
                 true
@@ -419,7 +619,15 @@ impl VirtioSndCore {
                 }
                 Err(_) => false,
             },
+        };
+        if ok {
+            if let (Some(tap), Some(p)) = (&self.tap, self.stream.params) {
+                let mut t = tap.lock().unwrap_or_else(|e| e.into_inner());
+                t.set_params(TapParams { format: p.format, channels: p.channels, rate: p.rate });
+                t.push_bytes(data);
+            }
         }
+        ok
     }
 
     /// Drain a TX chain: first descriptor is `virtio_snd_pcm_xfer`, readable descriptors carry
@@ -935,6 +1143,38 @@ mod tests {
         let mut used = [0u8; 8];
         m.read_slice(&mut used, GuestAddress(0x3004)).unwrap();
         assert_eq!(u32::from_le_bytes(used[4..8].try_into().unwrap()), 8);
+    }
+
+    #[test]
+    fn pcm_tap_converts_s32_stereo_48k_and_resamples() {
+        let mut tap = PcmTap::new();
+        tap.set_params(TapParams { format: 17, channels: 2, rate: 7 }); // S32 stereo 48k
+        // 480 frames of a 440 Hz sine (left = right).
+        let mut bytes = Vec::new();
+        for i in 0..480 {
+            let v = ((i as f64 * 2.0 * std::f64::consts::PI * 440.0 / 48000.0).sin() * 0.5 * i32::MAX as f64) as i32;
+            bytes.extend_from_slice(&v.to_le_bytes());
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        tap.push_bytes(&bytes);
+        assert_eq!(tap.buffered_frames(), 480);
+        let out = tap.drain();
+        assert_eq!(out.len(), 960);
+        assert!(out.iter().any(|&x| x != 0));
+        // Left == right, and peak near half scale.
+        assert!(out.chunks(2).all(|p| p[0] == p[1]));
+        let peak = out.iter().map(|&x| x.abs()).max().unwrap();
+        assert!(peak > 14000 && peak < 18000, "peak {peak}");
+        // 24 kHz mono -> 48 kHz stereo doubles the frame count.
+        tap.set_params(TapParams { format: 5, channels: 1, rate: 5 }); // S16 mono 32k
+        let mut m = Vec::new();
+        for i in 0..320i16 {
+            m.extend_from_slice(&(i.wrapping_mul(100)).to_le_bytes());
+        }
+        tap.push_bytes(&m);
+        let out = tap.drain();
+        assert!((out.len() / 2).abs_diff(480) <= 1, "32k -> 48k gives ~1.5x frames (got {})", out.len() / 2);
+        assert!(out.chunks(2).all(|p| p[0] == p[1]), "mono duplicated to stereo");
     }
 
     #[test]

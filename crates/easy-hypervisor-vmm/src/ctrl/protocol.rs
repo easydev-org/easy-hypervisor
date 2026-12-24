@@ -612,6 +612,28 @@ impl VideoHeader {
     }
 }
 
+/// `Audio` (0x20) payload header: seq u32, pts_us u64; then the Opus packet.
+pub fn encode_audio_header(seq: u32, pts_us: u64) -> Vec<u8> {
+    let mut o = W::new();
+    o.u32(seq);
+    o.u64(pts_us);
+    o.into_vec()
+}
+pub const AUDIO_HEADER_LEN: usize = 4 + 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioHeader {
+    pub seq: u32,
+    pub pts_us: u64,
+}
+impl AudioHeader {
+    pub fn decode(b: &[u8]) -> Option<(AudioHeader, &[u8])> {
+        let mut r = R::new(b);
+        let h = AudioHeader { seq: r.u32()?, pts_us: r.u64()? };
+        Some((h, r.rest()))
+    }
+}
+
 /// Shot request: id u32, display u8, format u8, region (u8 len + utf8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShotReq { pub id: u32, pub display: u8, pub format: u8, pub region: String }
@@ -735,6 +757,15 @@ mod tests {
         assert_eq!(h.len(), VIDEO_HEADER_LEN);
         let (v, rest) = VideoHeader::decode(&h).unwrap();
         assert_eq!((v.display, v.codec, v.seq, v.pts_us), (0, CODEC_H264, 42, 123_456));
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn audio_header_roundtrip() {
+        let h = encode_audio_header(7, 123_456);
+        assert_eq!(h.len(), AUDIO_HEADER_LEN);
+        let (v, rest) = AudioHeader::decode(&h).unwrap();
+        assert_eq!((v.seq, v.pts_us), (7, 123_456));
         assert!(rest.is_empty());
     }
 

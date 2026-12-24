@@ -644,6 +644,11 @@ impl MicroVm {
     pub fn devices_handle(&self) -> Arc<std::sync::Mutex<Devices>> {
         self.devices.clone()
     }
+
+    /// Shared PCM tap of this VM's virtio-snd playback stream (ehctrl audio source), if present.
+    pub fn snd_tap(&self) -> Option<std::sync::Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>> {
+        self.devices.lock().unwrap_or_else(|e| e.into_inner()).snd_tap()
+    }
 }
 
 /// Apply the guest-RAM memory policy: prefer transparent hugepages (`MADV_HUGEPAGE`).

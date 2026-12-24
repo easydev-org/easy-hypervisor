@@ -17,6 +17,8 @@
 //!     Lives in the CLI (`daemon`) for the in-process VM; the session logic here is shared.
 
 pub mod auth;
+#[cfg(feature = "ctrl-opus")]
+pub mod audio;
 #[cfg(feature = "ctrl-h264")]
 pub mod h264;
 #[cfg(all(feature = "ctrl-h264", target_env = "musl"))]

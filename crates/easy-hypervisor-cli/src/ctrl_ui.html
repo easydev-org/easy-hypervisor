@@ -22,6 +22,7 @@
   <input id="token" type="password" placeholder="control token" size="14">
   <button id="btnAuth">Connect/Auth</button>
   <span id="status">disconnected</span>
+  <button id="btnAudio">Audio: off</button>
   <span id="hint">click canvas to capture keyboard/mouse</span>
   <select id="quality">
     <option value="native">native</option>
@@ -39,6 +40,7 @@ const T_HELLO = 0x01, T_HELLO_ACK = 0x02, T_AUTH = 0x03, T_AUTH_OK = 0x04;
 const T_VIDEO = 0x10, T_VIDEO_RAW = 0x11, T_KEY = 0x33, T_TEXT = 0x34, T_POINTER_MOVE = 0x30,
       T_POINTER_BUTTON = 0x31, T_POINTER_SCROLL = 0x32, T_CONFIG_SET = 0x40, T_CONFIG_ACK = 0x41,
       T_KEY_RELEASE_ALL = 0x35, T_KEYFRAME_REQ = 0x42, T_PING = 0x50, T_PONG = 0x51, T_CLOSE = 0x7f;
+const T_AUDIO = 0x20, T_AUDIO_REQ = 0x21, T_AUDIO_OFF = 0x22;
 const CODEC_H264 = 1, CODEC_RAW = 4;
 const F_KEYFRAME = 0x04;
 const enc = new TextEncoder();
@@ -163,6 +165,108 @@ function decodeAu(au, pts, key) {
   }
 }
 
+// ---- audio (M4): Opus over WebCodecs AudioDecoder -> WebAudio --------------------------------
+// Opt-in: the server sends Audio frames only after AudioReq. Decoding prefers WebCodecs
+// AudioDecoder (Opus) feeding an AudioContext; if the browser lacks AudioDecoder we say so.
+let audioOn = false, audioCtx = null, audioDec = null, audioGain = null, audioNextT = 0, audioSeq = -1;
+let audioPackets = 0, audioBytes = 0;
+const hasAudioDecoder = typeof AudioDecoder !== "undefined" && typeof AudioData !== "undefined";
+
+function opusHead() {
+  // RFC 7845 OpusHead: magic, version=1, channels=2, pre-skip=0, input rate=48000, gain=0, mapping=0
+  const d = new Uint8Array([79,112,117,115,72,101,97,100, 1, 2, 0,0, 0x80,0xbb,0,0, 0,0, 0]);
+  return d;
+}
+
+function setupAudioDecoder() {
+  if (!hasAudioDecoder) return false;
+  try {
+    audioDec = new AudioDecoder({
+      output: (audioData) => {
+        try {
+          const ch = audioData.numberOfChannels;
+          const frames = audioData.numberOfFrames;
+          const rate = audioData.sampleRate;
+          const buf = audioCtx.createBuffer(ch, frames, rate);
+          for (let c = 0; c < ch; c++) {
+            const arr = new Float32Array(frames);
+            audioData.copyTo(arr, { planeIndex: c, format: "f32-planar" });
+            buf.copyToChannel(arr, c);
+          }
+          const src = audioCtx.createBufferSource();
+          src.buffer = buf;
+          src.connect(audioGain);
+          const now = audioCtx.currentTime;
+          if (audioNextT < now + 0.02) audioNextT = now + 0.05; // resync after underrun
+          src.start(audioNextT);
+          audioNextT += frames / rate;
+        } catch (e) { /* ignore a bad frame */ }
+        audioData.close();
+      },
+      error: (e) => { setStatus("audio decoder error: " + (e && e.message ? e.message : e), false); },
+    });
+    audioDec.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2, description: opusHead() });
+    return true;
+  } catch (e) {
+    setStatus("audio configure failed: " + e, false);
+    audioDec = null;
+    return false;
+  }
+}
+
+function setAudioUi() {
+  const b = document.getElementById("btnAudio");
+  if (b) b.textContent = audioOn ? "Audio: on" : "Audio: off";
+}
+
+function toggleAudio() {
+  if (!ctrl) return;
+  if (!audioOn) {
+    if (!hasAudioDecoder) {
+      setStatus("this browser lacks WebCodecs AudioDecoder; audio unavailable", false);
+      return;
+    }
+    try {
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000, latencyHint: "interactive" });
+        audioGain = audioCtx.createGain();
+        audioGain.gain.value = 1.0;
+        audioGain.connect(audioCtx.destination);
+      }
+      if (audioCtx.state === "suspended") audioCtx.resume();
+    } catch (e) {
+      setStatus("WebAudio init failed: " + e, false);
+      return;
+    }
+    if (!audioDec && !setupAudioDecoder()) return;
+    audioNextT = audioCtx.currentTime + 0.08;
+    audioSeq = -1; audioPackets = 0; audioBytes = 0;
+    audioOn = true;
+    sendFrame(T_AUDIO_REQ, new Uint8Array(0));
+  } else {
+    audioOn = false;
+    sendFrame(T_AUDIO_OFF, new Uint8Array(0));
+    if (audioDec) { try { audioDec.close(); } catch (e) {} audioDec = null; }
+  }
+  setAudioUi();
+}
+
+function handleAudio(p) {
+  if (!audioOn || !audioDec) return;
+  if (p.length <= 12) return;
+  const seq = u32(p, 0);
+  const pts = u64(p, 4);
+  const packet = p.subarray(12);
+  audioSeq = seq; audioPackets++; audioBytes += packet.length;
+  try {
+    const chunk = new EncodedAudioChunk({ type: "key", timestamp: pts, data: packet });
+    audioDec.decode(chunk);
+  } catch (e) {
+    // A decode error should not tear down video; report once.
+    setStatus("audio decode error: " + e, false);
+  }
+}
+
 function connect() {
   if (ws && ws.readyState <= 1) { ws.close(); }
   ws = new WebSocket(url, proto);
@@ -174,10 +278,14 @@ function connect() {
     // cannot decode H.264 (no WebCodecs / unsupported profile), the canvas stays blank and the
     // status says so — frames are not downgraded to raw.
     sendHelloAck(CODEC_H264);
-    const tok = tokenEl.value;
-    if (tok) sendFrame(T_AUTH, enc.encode(tok));
+    // Always send Auth (empty token is fine: an open server grants CONTROL and answers AuthOk).
+    sendFrame(T_AUTH, enc.encode(tokenEl.value));
   };
-  ws.onclose = () => setStatus("closed", false);
+  ws.onclose = () => {
+    setStatus("closed", false);
+    audioOn = false; setAudioUi();
+    if (audioDec) { try { audioDec.close(); } catch (e) {} audioDec = null; }
+  };
   ws.onerror = () => setStatus("error", false);
   ws.onmessage = async (ev) => {
     const chunk = new Uint8Array(ev.data);
@@ -209,7 +317,7 @@ function handle(type, flags, p) {
         document.title = `ehctrl ${w}×${h} v${ver}`;
       }
     }
-    let activeCodec = CODEC_RAW, encW = geom.w, encH = geom.h;
+    let activeCodec = CODEC_RAW, encW = geom.w, encH = geom.h, hasAudio = false;
     while (o + 3 <= p.length) {
       const tag = p[o], blen = u16(p, o + 1);
       const bp = p.subarray(o + 3, o + 3 + blen);
@@ -217,8 +325,12 @@ function handle(type, flags, p) {
       if (tag === 0x01 && bp.length >= 14) {
         activeCodec = bp[2];
         encW = u16(bp, 10); encH = u16(bp, 12);
+      } else if (tag === 0x02 && bp.length >= 8) {
+        hasAudio = bp[0] !== 0;
       }
     }
+    const ab = document.getElementById("btnAudio");
+    if (ab) { ab.disabled = !hasAudio; if (!hasAudio) ab.title = "server has no audio"; }
     if (activeCodec !== codec) {
       // New Hello (initial or after ConfigSet): reset the decoder so the next IDR configures a
       // fresh one.
@@ -235,6 +347,8 @@ function handle(type, flags, p) {
     if (vcodec === CODEC_H264 && au.length > 0) {
       decodeAu(au, pts, (flags & F_KEYFRAME) !== 0);
     }
+  } else if (type === T_AUDIO) {
+    handleAudio(p);
   } else if (type === T_AUTH_OK) {
     ctrl = p[0] === 1;
     setStatus(ctrl ? "CONTROL" : "VIEW (read-only)", ctrl);
@@ -359,6 +473,7 @@ function sendConfig(width, height) {
   sendFrame(T_CONFIG_SET, new Uint8Array(parts));
 }
 document.getElementById("btnAuth").onclick = connect;
+document.getElementById("btnAudio").onclick = toggleAudio;
 document.getElementById("token").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") { ev.preventDefault(); connect(); }
 });

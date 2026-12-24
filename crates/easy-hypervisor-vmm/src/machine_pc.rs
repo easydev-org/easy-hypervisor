@@ -303,6 +303,7 @@ impl MicroVm {
             crate::pirq::Scheme::Ich9
         });
         let mut pc_display_fb: Option<framebuffer::SharedFb> = None;
+        let snd_tap = crate::machine_create::build_snd_tap(config);
         // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
         // first slot reads all-ones).
         // HOST BRIDGE IDENTITY: `machine = "i440fx"` selects the legacy 440FX personality (8086:1237);
@@ -882,7 +883,7 @@ impl MicroVm {
                 "virtio-pmem" => crate::virtio_extra::build_pmem_pci(config, &vm, gsi)?,
                 #[cfg(feature = "dev-virtio-mem")]
                 "virtio-mem" => crate::virtio_extra::build_mem_pci(config, &vm, gsi)?,
-                _ => crate::virtio_extra::build_pci_extra_iommu(name, gsi, config, iommu_state.clone(), memory_map.clone(), { let c = ctl.clone(); std::sync::Arc::new(move || c.notify_wake()) })?,
+                _ => crate::virtio_extra::build_pci_extra_with_tap(name, gsi, config, iommu_state.clone(), memory_map.clone(), { let c = ctl.clone(); std::sync::Arc::new(move || c.notify_wake()) }, snd_tap.clone())?,
             };
             br.add(placement.bus, placement.dev, placement.func, dev);
             tracing::info!(name, slot = %placement.label(), gsi, "pc: extra virtio-pci device");
@@ -1382,6 +1383,7 @@ impl MicroVm {
                     std::collections::VecDeque::new(),
                 )),
                 display_fb: pc_display_fb,
+                snd_tap: snd_tap.clone(),
                 pci: pci_bridge,
                 fw_cfg: Some(fwc),
                 port92: 0x02, // bit1 = A20 gate enabled, as a real PC is after reset
@@ -1517,6 +1519,7 @@ impl MicroVm {
         #[allow(unused_mut, unused_assignments)]
         let mut hid_queue: Option<crate::input::HidQueue> = None;
         let mut pc_display_fb: Option<framebuffer::SharedFb> = None;
+        let snd_tap = crate::machine_create::build_snd_tap(config);
         let hb = layout.plan.require("host-bridge")?;
         br.add(hb.bus, hb.dev, hb.func, Box::new(pci::HostBridge::new()));
         let lpc = layout.plan.require("ich9-lpc")?;
@@ -1794,7 +1797,7 @@ impl MicroVm {
                 "virtio-pmem" => crate::virtio_extra::build_pmem_pci(config, &vm, gsi)?,
                 #[cfg(feature = "dev-virtio-mem")]
                 "virtio-mem" => crate::virtio_extra::build_mem_pci(config, &vm, gsi)?,
-                _ => crate::virtio_extra::build_pci_extra_iommu(name, gsi, config, iommu_state.clone(), memory_map.clone(), { let c = ctl.clone(); std::sync::Arc::new(move || c.notify_wake()) })?,
+                _ => crate::virtio_extra::build_pci_extra_with_tap(name, gsi, config, iommu_state.clone(), memory_map.clone(), { let c = ctl.clone(); std::sync::Arc::new(move || c.notify_wake()) }, snd_tap.clone())?,
             };
             br.add(placement.bus, placement.dev, placement.func, dev);
             tracing::info!(name, slot = %placement.label(), gsi, "pc(kernel): extra virtio-pci device");
@@ -1933,6 +1936,7 @@ impl MicroVm {
                     std::collections::VecDeque::new(),
                 )),
                 display_fb: pc_display_fb,
+                snd_tap: snd_tap.clone(),
                 pci: pci_bridge,
                 fw_cfg: None,
                 port92: 0x02, // bit1 = A20 gate enabled, as a real PC is after reset

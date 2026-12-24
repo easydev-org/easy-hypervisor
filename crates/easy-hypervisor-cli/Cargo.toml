@@ -18,6 +18,7 @@ full = [
     "log-env-filter",
     "disk-qcow2-zstd",
     "ctrl-h264",
+    "ctrl-opus",
 ]
 # A PVH-only, virtio-blk-only build: see easy-hypervisor-vmm's `minimal` feature. It also leaves
 # out the reverse-agent protocol (prost), RUST_LOG parsing (regex), and qcow2 zstd decoding.
@@ -30,6 +31,8 @@ agent-protocol = ["easy-hypervisor-vmm/agent-protocol"]
 disk-qcow2-zstd = ["easy-hypervisor-vmm/disk-qcow2-zstd"]
 # ehctrl H.264 encoding (OpenH264); raw BGRA fallback remains when off.
 ctrl-h264 = ["easy-hypervisor-vmm/ctrl-h264"]
+# ehctrl audio (Opus encode of virtio-snd PCM).
+ctrl-opus = ["easy-hypervisor-vmm/ctrl-opus"]
 
 [dependencies]
 easy-hypervisor-config = { path = "../easy-hypervisor-config" }
