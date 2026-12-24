@@ -173,6 +173,8 @@ pub struct VirtioSerialCore {
     ctrl_out: VecDeque<Vec<u8>>,
     /// Guest posted control-in buffers? They are kept as pending writable descriptors.
     device_ready: bool,
+    /// P1-3 completion future fired when a host reader queues bytes for the guest.
+    completion: crate::defer::EventSignal,
 }
 
 fn ctrl_packet(id: u32, event: u16, value: u16) -> Vec<u8> {
@@ -187,11 +189,18 @@ impl VirtioSerialCore {
     /// Build a serial device with `ports` (at least one; port 0 is conventionally the console).
     /// Install the per-VM wake callback on every unix-socket serial port.
     pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let sig = self.completion.clone();
+        let wake = Arc::new(move || { sig.signal(); wake(); }) as Arc<dyn Fn() + Send + Sync>;
         for p in self.ports.iter_mut() {
             if let SerialBackend::Unix(port) = &p.backend {
                 *port.lock().unwrap_or_else(|e| e.into_inner()).wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake.clone());
             }
         }
+    }
+
+    /// Completion future fired when a host reader queues bytes for the guest (P1-3).
+    pub fn completion_signal(&self) -> crate::defer::EventSignal {
+        self.completion.clone()
     }
 
     pub fn new(ports: Vec<SerialPort>, cols: u16, rows: u16) -> Self {
@@ -204,6 +213,7 @@ impl VirtioSerialCore {
             rows,
             ctrl_out: VecDeque::new(),
             device_ready: false,
+            completion: crate::defer::EventSignal::new(),
         }
     }
 
@@ -467,6 +477,9 @@ impl VirtioDevice for VirtioSerialCore {
     }
     fn kind(&self) -> Option<&'static str> {
         Some("virtio-serial")
+    }
+    fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
+        Some(self.completion.clone())
     }
     fn reset(&mut self) {
         for q in self.queues.iter_mut() {

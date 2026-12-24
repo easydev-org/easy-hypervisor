@@ -62,6 +62,11 @@ pub trait VirtioDevice: Send {
     fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         false
     }
+    /// P1-3: future-based completion signal a host producer fires when it queues work for the
+    /// guest; the run-loop reactor awaits these alongside its eventfds.
+    fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
+        None
+    }
     /// Consume a pending host-initiated device-config-change interrupt. The transport bumps its
     /// config generation and raises the config-change interrupt (device-specific; e.g. virtio-mem
     /// `requested_size` updates after a daemon `mem` command).
@@ -334,6 +339,9 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
         std::sync::Arc<std::sync::atomic::AtomicU64>,
     )> {
         self.inner.call_watch_fds()
+    }
+    fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
+        self.inner.completion_signal()
     }
     fn request_mem_size(&mut self, size: u64) {
         self.inner.request_mem_size(size);
@@ -834,6 +842,9 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
             }
         }
         out
+    }
+    fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
+        self.inner.completion_signal()
     }
     fn prepare_snapshot(&mut self) {
         self.inner.prepare_snapshot();

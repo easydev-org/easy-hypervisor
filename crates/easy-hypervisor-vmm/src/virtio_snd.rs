@@ -164,6 +164,8 @@ pub struct VirtioSndCore {
     pacer: Option<Pacer>,
     /// Per-VM wake callback (installed by the machine builder).
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// P1-3 completion future fired by the pacing thread when a period is due.
+    completion: crate::defer::EventSignal,
 }
 
 impl VirtioSndCore {
@@ -181,14 +183,22 @@ impl VirtioSndCore {
             next_period_due: None,
             pacer: None,
             wake: None,
+            completion: crate::defer::EventSignal::new(),
         }
     }
     /// Install the per-VM wake callback (called by the pacing thread when a period is due).
     pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let sig = self.completion.clone();
+        let wake = Arc::new(move || { sig.signal(); wake(); }) as Arc<dyn Fn() + Send + Sync>;
         if let Some(p) = &self.pacer {
             p.set_wake(wake.clone());
         }
         self.wake = Some(wake);
+    }
+
+    /// Completion future fired when the pacing thread wakes the run loop (P1-3).
+    pub fn completion_signal(&self) -> crate::defer::EventSignal {
+        self.completion.clone()
     }
 
     pub fn bytes_written(&self) -> u64 {
@@ -615,6 +625,9 @@ impl VirtioSndCore {
 impl VirtioDevice for VirtioSndCore {
     fn device_id(&self) -> u32 {
         25
+    }
+    fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
+        Some(self.completion.clone())
     }
 
     fn features_word(&self, sel: u32) -> u32 {

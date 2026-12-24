@@ -147,6 +147,9 @@ pub struct VirtioNetMmio {
     /// instance when many VMs share one host/network (otherwise ARP collides). Fed from
     /// `config.net.mac`. Used in the virtio-net config space and as the source MAC of slirp replies.
     mac: [u8; 6],
+    /// P1-3 completion future: fired from the per-VM wake callback when a host producer (slirp/
+    /// forwarder/TAP reader) has queued a frame, so the reactor can await it in `select!`.
+    completion: crate::defer::EventSignal,
 }
 
 impl VirtioNetMmio {
@@ -175,6 +178,7 @@ impl VirtioNetMmio {
             forwarder: None,
             slirp: crate::slirp::Slirp::new(GATEWAY_MAC),
             mac: MAC,
+            completion: crate::defer::EventSignal::new(),
         }
     }
 
@@ -194,10 +198,25 @@ impl VirtioNetMmio {
     /// Install the per-VM wake callback on the slirp and the TCP forwarder (host reader threads call
     /// it when data arrives for the guest).
     pub fn set_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        // Also fire the completion future (P1-3) so the reactor's `select!` wakes without
+        // relying only on the wake eventfd.
+        let sig = self.completion.clone();
+        let wake = {
+            let wake = wake.clone();
+            std::sync::Arc::new(move || {
+                sig.signal();
+                wake();
+            }) as std::sync::Arc<dyn Fn() + Send + Sync>
+        };
         self.slirp.set_wake(wake.clone());
         if let Some(f) = self.forwarder.as_mut() {
             f.set_wake(wake);
         }
+    }
+
+    /// Completion future fired whenever a host producer queues data for the guest (P1-3).
+    pub fn completion_signal(&self) -> crate::defer::EventSignal {
+        self.completion.clone()
     }
 
     /// Configure static port forwards and optional DNS override for the slirp.
@@ -1078,6 +1097,9 @@ impl MmioVirtio for VirtioNetMmio {
         let tap = self.pump_tap_rx(mem);
         let fwd = self.pump_forwarder(mem);
         tap || fwd
+    }
+    fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
+        Some(VirtioNetMmio::completion_signal(self))
     }
     fn notify_queues(&self) -> Vec<u32> {
         // Transmit queues (odd indices < 2*pairs) and the control queue (2*pairs) are handled by

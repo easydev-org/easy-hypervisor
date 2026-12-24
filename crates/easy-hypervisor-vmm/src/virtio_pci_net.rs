@@ -160,6 +160,10 @@ impl VirtioPciNet {
     pub fn set_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
         self.core.set_wake(wake);
     }
+    /// Completion future fired on host-producer data (P1-3).
+    pub fn completion_signal(&self) -> crate::defer::EventSignal {
+        self.core.completion_signal()
+    }
 
     /// Configure static port forwards (tcp/udp) and optional DNS override for the slirp.
     pub fn configure_slirp(&mut self, forwards: &[crate::slirp::PortForward], dns: Option<std::net::SocketAddr>) {
@@ -541,6 +545,9 @@ impl PciDeviceInfo for VirtioPciNet {
     }
     fn iommu_kind(&self) -> Option<&'static str> {
         Some("virtio-net")
+    }
+    fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
+        Some(self.core.completion_signal())
     }
     /// Warm reset (0xCF9): return to power-on state so the post-reboot driver probe starts clean.
     fn reset(&mut self) {
