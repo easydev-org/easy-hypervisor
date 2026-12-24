@@ -22,7 +22,7 @@
   <input id="token" type="password" placeholder="control token" size="14">
   <button id="btnAuth">Connect/Auth</button>
   <span id="status">disconnected</span>
-  <button id="btnAudio">Audio: off</button>
+  <button id="btnAudio">Audio: on</button>
   <span id="hint">click canvas to capture keyboard/mouse</span>
   <select id="quality">
     <option value="native">native</option>
@@ -169,6 +169,7 @@ function decodeAu(au, pts, key) {
 // Opt-in: the server sends Audio frames only after AudioReq. Decoding prefers WebCodecs
 // AudioDecoder (Opus) feeding an AudioContext; if the browser lacks AudioDecoder we say so.
 let audioOn = false, audioCtx = null, audioDec = null, audioGain = null, audioNextT = 0, audioSeq = -1;
+let serverHasAudio = false;
 let audioPackets = 0, audioBytes = 0;
 const hasAudioDecoder = typeof AudioDecoder !== "undefined" && typeof AudioData !== "undefined";
 
@@ -219,37 +220,63 @@ function setAudioUi() {
   if (b) b.textContent = audioOn ? "Audio: on" : "Audio: off";
 }
 
-function toggleAudio() {
-  if (!ctrl) return;
-  if (!audioOn) {
-    if (!hasAudioDecoder) {
-      setStatus("this browser lacks WebCodecs AudioDecoder; audio unavailable", false);
-      return;
-    }
-    try {
-      if (!audioCtx) {
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000, latencyHint: "interactive" });
-        audioGain = audioCtx.createGain();
-        audioGain.gain.value = 1.0;
-        audioGain.connect(audioCtx.destination);
-      }
-      if (audioCtx.state === "suspended") audioCtx.resume();
-    } catch (e) {
-      setStatus("WebAudio init failed: " + e, false);
-      return;
-    }
-    if (!audioDec && !setupAudioDecoder()) return;
-    audioNextT = audioCtx.currentTime + 0.08;
-    audioSeq = -1; audioPackets = 0; audioBytes = 0;
-    audioOn = true;
-    sendFrame(T_AUDIO_REQ, new Uint8Array(0));
-  } else {
-    audioOn = false;
-    sendFrame(T_AUDIO_OFF, new Uint8Array(0));
-    if (audioDec) { try { audioDec.close(); } catch (e) {} audioDec = null; }
+function enableAudio(silent) {
+  if (!ctrl) return false;
+  if (audioOn) return true;
+  if (!hasAudioDecoder) {
+    if (!silent) setStatus("this browser lacks WebCodecs AudioDecoder; audio unavailable", false);
+    return false;
   }
+  try {
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000, latencyHint: "interactive" });
+      audioGain = audioCtx.createGain();
+      audioGain.gain.value = 1.0;
+      audioGain.connect(audioCtx.destination);
+    }
+    // Autoplay policy: if the context is suspended before a user gesture, resume on first click/key.
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  } catch (e) {
+    setStatus("WebAudio init failed: " + e, false);
+    return false;
+  }
+  if (!audioDec && !setupAudioDecoder()) return false;
+  audioNextT = audioCtx.currentTime + 0.08;
+  audioSeq = -1; audioPackets = 0; audioBytes = 0;
+  audioOn = true;
+  sendFrame(T_AUDIO_REQ, new Uint8Array(0));
+  setAudioUi();
+  return true;
+}
+
+function disableAudio() {
+  if (audioOn) {
+    sendFrame(T_AUDIO_OFF, new Uint8Array(0));
+  }
+  audioOn = false;
+  if (audioDec) { try { audioDec.close(); } catch (e) {} audioDec = null; }
   setAudioUi();
 }
+
+function toggleAudio() {
+  if (!ctrl) return;
+  if (!audioOn) enableAudio(false); else disableAudio();
+}
+
+// Audio is ON by default: after the first Hello (which tells us whether the server has audio) and
+// a CONTROL AuthOk, enable it without waiting for a click. Browsers may keep the AudioContext
+// suspended until the first user gesture; we resume it on any pointer/key event.
+let audioAutoTried = false;
+function maybeAutoEnableAudio() {
+  if (audioAutoTried || audioOn || !ctrl || !serverHasAudio) return;
+  audioAutoTried = true;
+  enableAudio(true);
+}
+function resumeAudioOnGesture() {
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+}
+window.addEventListener("pointerdown", resumeAudioOnGesture, { capture: true });
+window.addEventListener("keydown", resumeAudioOnGesture, { capture: true });
 
 function handleAudio(p) {
   if (!audioOn || !audioDec) return;
@@ -284,6 +311,7 @@ function connect() {
   ws.onclose = () => {
     setStatus("closed", false);
     audioOn = false; setAudioUi();
+    audioAutoTried = false;
     if (audioDec) { try { audioDec.close(); } catch (e) {} audioDec = null; }
   };
   ws.onerror = () => setStatus("error", false);
@@ -329,8 +357,10 @@ function handle(type, flags, p) {
         hasAudio = bp[0] !== 0;
       }
     }
+    serverHasAudio = hasAudio;
     const ab = document.getElementById("btnAudio");
     if (ab) { ab.disabled = !hasAudio; if (!hasAudio) ab.title = "server has no audio"; }
+    maybeAutoEnableAudio();
     if (activeCodec !== codec) {
       // New Hello (initial or after ConfigSet): reset the decoder so the next IDR configures a
       // fresh one.
@@ -353,6 +383,7 @@ function handle(type, flags, p) {
     ctrl = p[0] === 1;
     setStatus(ctrl ? "CONTROL" : "VIEW (read-only)", ctrl);
     if (ctrl) cv.focus();
+    maybeAutoEnableAudio();
   } else if (type === T_VIDEO_RAW) {
     drawVideoRaw(p);
   } else if (type === T_CONFIG_ACK) {
@@ -474,6 +505,7 @@ function sendConfig(width, height) {
 }
 document.getElementById("btnAuth").onclick = connect;
 document.getElementById("btnAudio").onclick = toggleAudio;
+setAudioUi();
 document.getElementById("token").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") { ev.preventDefault(); connect(); }
 });

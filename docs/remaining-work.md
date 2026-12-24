@@ -103,6 +103,11 @@
 > 并在 AudioContext 调度（state=running，decState=configured）。单测：vmm 457 passed（含 audio tap/
 > opus/会话 audio 3+ 测试）、`full-noh264` 30 passed、release 0 warning、Windows cross-check 通过、
 > musl 静态 7.4 MB 无 NEEDED。
+> 后续（2026-12-24）：音频改为**默认开启**——`ctrl-ui.html` 在首个 Hello 显示 `hasAudio` 且
+> `AuthOk` 为 CONTROL 后自动 `enableAudio()`（无需点击），按钮初始/状态显示 `Audio: on`；浏览器
+> 自动播放策略下若 `AudioContext` 处于 suspended，则在首次 pointerdown/keydown 时 resume；用户仍可
+> 点按钮关掉（`Audio: off` 发 AudioOff）。实测无点击打开页面即 `audioOn=true, dec=configured,
+> ctx=running`，guest 播 440Hz 后收到 78 包/14.7KB 并调度播放。
 >
 
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档
