@@ -32,7 +32,7 @@ jobs:
   boot:
     name: microvm boot smoke (WHPX)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -131,6 +131,13 @@ jobs:
           Set-Content -Path "C:\ehyp-guest\startup-efi.nsh" -Value "echo EHYP_EFI_START`r`nfs0:\VMLINUZ.EFI initrd=\INITRD.GZ console=ttyS0" -Encoding Ascii
           python scripts/mk-esp.py C:\ehyp-guest\esp-efi.img --size-mib 64 --boot C:\ehyp-guest\shell.efi --startup C:\ehyp-guest\startup-efi.nsh --add VMLINUZ.EFI=C:\ehyp-guest\alpine-vmlinuz --add INITRD.GZ=C:\ehyp-guest\initrd.cpio.gz
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # zstd CLI (win64) for streaming the published 64 GiB OS disks out of .zst in sparse mode
+          # (the Windows zstd CLI does not mark its output sparse; scripts/zstd-sparse.py does).
+          $zdir = "C:\ehyp-guest\zstd"
+          New-Item -ItemType Directory -Force -Path $zdir | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-v1.6.0-win64.zip" -OutFile "$zdir\zstd.zip" -UseBasicParsing
+          Expand-Archive -Path "$zdir\zstd.zip" -DestinationPath $zdir -Force
+          Get-ChildItem $zdir -Recurse -Filter zstd.exe | Select-Object -First 1 | ForEach-Object { Write-Host "ZSTD=$($_.FullName)" }
           Get-ChildItem C:\ehyp-guest | Format-List Name,Length
 
       - name: boot microvm guest under WHPX (base - serial + userspace)
@@ -874,6 +881,30 @@ jobs:
           if ($rc -ne 0) { exit $rc }
           Write-Host "WHPX VIRTIO-NET UDP+ICMP PASS: gateway ping answered and UDP forward echoed through slirp"
 
+      - name: "Windows q35+OVMF published Linux disks (easy-hypervisor-os-compat GHCR: opensuse-leap, ubuntu, fedora)"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $disks = @(
+            @{ tag = "linux-opensuse-leap-16.1"; name = "openSUSE-Leap-16.1"; timeout = 900 },
+            @{ tag = "linux-ubuntu"; name = "Ubuntu-26.04"; timeout = 900 },
+            @{ tag = "linux-fedora-workstation"; name = "Fedora-45"; timeout = 1200 }
+          )
+          $failed = @()
+          foreach ($d in $disks) {
+            $wd = "C:\ehyp-run-disk-$($d.tag)"
+            Write-Host "=============== published disk: $($d.name) ($($d.tag)) ==============="
+            try {
+              pwsh -NoProfile -File scripts/whpx-disk-smoke.ps1 -Tag $d.tag -WorkDir $wd -Marker "login:" -TimeoutSec $d.timeout -MemoryMib 2048 -Vcpus 2
+              if ($LASTEXITCODE -ne 0) { $failed += $d.tag; Write-Host "DISK FAIL: $($d.tag) rc=$LASTEXITCODE" }
+            } catch {
+              $failed += $d.tag
+              Write-Host "DISK FAIL: $($d.tag) exception: $_"
+            }
+          }
+          if ($failed.Count -gt 0) { Write-Error "WHPX published-disk smoke failed: $($failed -join ', ')"; exit 1 }
+          Write-Host "WHPX PUBLISHED-DISK MATRIX PASS: $($disks.Count) distros booted from their published disks"
+
       - name: upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -936,6 +967,15 @@ jobs:
             C:\ehyp-run-udp\m.toml
             C:\ehyp-run-udp\echo.out
             C:\ehyp-run-udp\echo.err
+            C:\ehyp-run-disk-linux-opensuse-leap-16.1\serial.log
+            C:\ehyp-run-disk-linux-opensuse-leap-16.1\run.out
+            C:\ehyp-run-disk-linux-opensuse-leap-16.1\m.toml
+            C:\ehyp-run-disk-linux-ubuntu\serial.log
+            C:\ehyp-run-disk-linux-ubuntu\run.out
+            C:\ehyp-run-disk-linux-ubuntu\m.toml
+            C:\ehyp-run-disk-linux-fedora-workstation\serial.log
+            C:\ehyp-run-disk-linux-fedora-workstation\run.out
+            C:\ehyp-run-disk-linux-fedora-workstation\m.toml
             C:\ehyp-run-servefork\sup.out
             C:\ehyp-run-servefork\sup.err
             C:\ehyp-run-servefork\serial.log
