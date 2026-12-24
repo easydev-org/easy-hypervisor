@@ -325,6 +325,60 @@ pub(crate) fn build_virtio_devices(
         }
         #[cfg(feature = "dev-virtio-net")]
         if let Some(ncfg) = net_cfg.filter(|_| want_net) {
+            if ncfg.backend == "vhost-kernel" {
+                // Optional kernel vhost-net data plane. /dev/vhost-net + the configured TAP are
+                // required; when the device is absent (pod/CI) or the TAP cannot be opened we log
+                // the reason and fall through to the in-process virtio-net model unchanged.
+                #[cfg(unix)]
+                {
+                    let mac = if !ncfg.mac.is_empty() {
+                        parse_mac(&ncfg.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56])
+                    } else {
+                        [0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
+                    };
+                    let probe = crate::vhost_kernel::probe_kind(crate::vhost_kernel::KernelVhostKind::Net);
+                    match probe {
+                        crate::vhost_kernel::KernelVhostProbe::Available { .. } => {
+                            match crate::vhost_kernel::KernelVhostNet::new(
+                                &ncfg.tap,
+                                crate::vhost_kernel::VHOST_NET_PATH,
+                                mac,
+                                ncfg.queue_pairs,
+                                Some(memory_map.clone()),
+                            ) {
+                                Ok(mut kd) => {
+                                    match tap::Tap::open(&ncfg.tap) {
+                                        Ok(t) => match kd.attach_tap(t.raw_fd()) {
+                                            Ok(()) => {
+                                                tracing::info!(tap = %ncfg.tap, "microvm: virtio-net backed by kernel vhost-net");
+                                                net_vhost_user = Some(Box::new(crate::virtio_core::VirtioMmio::new(kd, net_gsi)));
+                                                mmio_devs.push(acpi::MmioDev {
+                                                    uid: 1,
+                                                    addr: VIRTIO_NET_ADDR,
+                                                    len: VIRTIO_MMIO_LEN,
+                                                    gsi: net_gsi,
+                                                });
+                                                std::mem::forget(t);
+                                            }
+                                            Err(e) => tracing::warn!(tap = %ncfg.tap, err = %e, "vhost-kernel: attaching TAP failed; falling back to the in-process virtio-net"),
+                                        },
+                                        Err(e) => tracing::warn!(tap = %ncfg.tap, err = %e, "vhost-kernel: opening TAP failed; falling back to the in-process virtio-net"),
+                                    }
+                                }
+                                Err(e) => tracing::warn!(err = %e, "vhost-kernel: net device setup failed; falling back to the in-process virtio-net"),
+                            }
+                        }
+                        crate::vhost_kernel::KernelVhostProbe::Fallback(reason) => {
+                            tracing::info!(reason = %reason, "vhost-kernel: /dev/vhost-net unavailable; using the in-process virtio-net");
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (memory_map.clone(), net_gsi);
+                    tracing::warn!("vhost-kernel is Linux-only; using the in-process virtio-net");
+                }
+            }
             if ncfg.backend == "vhost-user" {
                 #[cfg(unix)]
                 {
@@ -356,7 +410,7 @@ pub(crate) fn build_virtio_devices(
                         "network.backend = \"vhost-user\" requires Unix domain sockets; use the in-process backend on Windows".into(),
                     ));
                 }
-            } else {
+            } else if net_vhost_user.is_none() {
             let mut nd = VirtioNetMmio::new_with_pairs(net_gsi, ncfg.queue_pairs);
             // MAC: from config if set, else derive deterministically from the tap name so two instances
             // never share a MAC by accident (the fixed default would collide on a shared L2 segment).
@@ -468,7 +522,51 @@ pub(crate) fn build_virtio_devices(
                     #[cfg(feature = "dev-virtio-vsock")]
                     "virtio-vsock" => {
                         let vc = &config.virtio.vsock;
-                        if vc.backend == "vhost-user" {
+                        if vc.backend == "vhost-kernel" {
+                            #[cfg(unix)]
+                            {
+                                let probe = crate::vhost_kernel::probe_kind(crate::vhost_kernel::KernelVhostKind::Vsock);
+                                match probe {
+                                    crate::vhost_kernel::KernelVhostProbe::Available { .. } => {
+                                        match crate::vhost_kernel::KernelVhostVsock::new(
+                                            crate::vhost_kernel::VHOST_VSOCK_PATH,
+                                            vc.cid as u64,
+                                            Some(memory_map.clone()),
+                                        ) {
+                                            Ok(kd) => {
+                                                tracing::info!("microvm: virtio-vsock backed by kernel vhost-vsock");
+                                                Box::new(crate::virtio_core::VirtioMmio::new(kd, gsi))
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(err = %e, "vhost-kernel: vsock setup failed; falling back to the in-process virtio-vsock");
+                                                let target = crate::net_forward::ForwardTarget::parse(&vc.listen)
+                                                    .map_err(|e| VmmError::Load(format!("[virtio.vsock] {e}")))?;
+                                                let mut vc_core = crate::virtio_vsock::VirtioVsockCore::new(vc.cid as u64, target);
+                                                vc_core.set_wake(wake_arc.clone());
+                                                Box::new(crate::virtio_core::VirtioMmio::new(vc_core, gsi))
+                                            }
+                                        }
+                                    }
+                                    crate::vhost_kernel::KernelVhostProbe::Fallback(reason) => {
+                                        tracing::info!(reason = %reason, "vhost-kernel: /dev/vhost-vsock unavailable; using the in-process virtio-vsock");
+                                        let target = crate::net_forward::ForwardTarget::parse(&vc.listen)
+                                            .map_err(|e| VmmError::Load(format!("[virtio.vsock] {e}")))?;
+                                        let mut vc_core = crate::virtio_vsock::VirtioVsockCore::new(vc.cid as u64, target);
+                                        vc_core.set_wake(wake_arc.clone());
+                                        Box::new(crate::virtio_core::VirtioMmio::new(vc_core, gsi))
+                                    }
+                                }
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                tracing::warn!("vhost-kernel is Linux-only; using the in-process virtio-vsock");
+                                let target = crate::net_forward::ForwardTarget::parse(&vc.listen)
+                                    .map_err(|e| VmmError::Load(format!("[virtio.vsock] {e}")))?;
+                                let mut vc_core = crate::virtio_vsock::VirtioVsockCore::new(vc.cid as u64, target);
+                                vc_core.set_wake(wake_arc.clone());
+                                Box::new(crate::virtio_core::VirtioMmio::new(vc_core, gsi))
+                            }
+                        } else if vc.backend == "vhost-user" {
                             #[cfg(unix)]
                             {
                                 let sock = vc.socket.clone().unwrap_or_default();

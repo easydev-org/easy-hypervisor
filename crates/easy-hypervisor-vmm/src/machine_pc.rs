@@ -708,6 +708,51 @@ impl MicroVm {
             crate::q35_plan::NicKind::Virtio => {
                 #[cfg(feature = "dev-virtio-net")]
                 {
+                    // Optional kernel vhost-net data plane (opt-in): /dev/vhost-net + the configured
+                    // TAP must exist; otherwise log and fall through to the in-process virtio-net.
+                    let mut kernel_net = false;
+                    if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-kernel") {
+                        #[cfg(unix)]
+                        {
+                            let probe = crate::vhost_kernel::probe_kind(crate::vhost_kernel::KernelVhostKind::Net);
+                            match probe {
+                                crate::vhost_kernel::KernelVhostProbe::Available { .. } => {
+                                    let mac = parse_mac_opt(&nc.mac).unwrap_or([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+                                    match crate::vhost_kernel::KernelVhostNet::new(
+                                        &nc.tap,
+                                        crate::vhost_kernel::VHOST_NET_PATH,
+                                        mac,
+                                        nc.queue_pairs,
+                                        Some(memory_map.clone()),
+                                    ) {
+                                        Ok(mut kd) => match crate::tap::Tap::open(&nc.tap) {
+                                            Ok(t) => match kd.attach_tap(t.raw_fd()) {
+                                                Ok(()) => {
+                                                    tracing::info!(tap = %nc.tap, "pc: virtio-net backed by kernel vhost-net");
+                                                    let p = layout.plan.require("virtio-net")?;
+                                                    br.add(p.bus, p.dev, p.func, Box::new(crate::virtio_core::VirtioPci::new(kd, PCI_NET_GSI)));
+                                                    std::mem::forget(t);
+                                                    kernel_net = true;
+                                                }
+                                                Err(e) => tracing::warn!(tap = %nc.tap, err = %e, "vhost-kernel: attaching TAP failed; falling back to the in-process virtio-net"),
+                                            },
+                                            Err(e) => tracing::warn!(tap = %nc.tap, err = %e, "vhost-kernel: opening TAP failed; falling back to the in-process virtio-net"),
+                                        },
+                                        Err(e) => tracing::warn!(err = %e, "vhost-kernel: net device setup failed; falling back to the in-process virtio-net"),
+                                    }
+                                }
+                                crate::vhost_kernel::KernelVhostProbe::Fallback(reason) => {
+                                    tracing::info!(reason = %reason, "vhost-kernel: /dev/vhost-net unavailable; using the in-process virtio-net");
+                                }
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let _ = (nc, memory_map.clone());
+                            tracing::warn!("vhost-kernel is Linux-only; using the in-process virtio-net");
+                        }
+                    }
+                    if !kernel_net {
                     if let Some(nc) = config.network.as_ref().filter(|n| n.backend == "vhost-user") {
                         #[cfg(unix)]
                         {
@@ -771,6 +816,7 @@ impl MicroVm {
                     let p = layout.plan.require("virtio-net")?;
                     br.add(p.bus, p.dev, p.func, Box::new(n));
                     }
+                }
                 }
                 #[cfg(not(feature = "dev-virtio-net"))]
                 {

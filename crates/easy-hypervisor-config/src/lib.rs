@@ -1378,8 +1378,11 @@ impl VirtioConfig {
                     }
 
                 }
+                // Optional Linux kernel vhost-vsock data plane; missing /dev/vhost-vsock falls back
+                // to the in-process TCP/Unix backend (same guest-visible device).
+                "vhost-kernel" => {}
                 other => anyhow::bail!(
-                    "[virtio.vsock] backend {other:?}: expected \"in-process\" or \"vhost-user\""
+                    "[virtio.vsock] backend {other:?}: expected \"in-process\", \"vhost-user\" or \"vhost-kernel\""
                 ),
             }
             let l = self.vsock.listen.trim();
@@ -1563,8 +1566,19 @@ impl MachineConfig {
                         anyhow::bail!("[network] backend = \"vhost-user\" requires device = \"virtio-net\"");
                     }
                 }
+                // Optional Linux kernel vhost-net data plane. When /dev/vhost-net is missing the
+                // machine falls back to the in-process device model (logged, guest sees the same
+                // device), so no host capability is required at validation time.
+                "vhost-kernel" => {
+                    if n.device != NicDevice::VirtioNet {
+                        anyhow::bail!("[network] backend = \"vhost-kernel\" requires device = \"virtio-net\"");
+                    }
+                    if n.tap.is_empty() {
+                        anyhow::bail!("[network] backend = \"vhost-kernel\" needs `tap = \"<ifname>\"` (the TAP the kernel vhost-net backend attaches)");
+                    }
+                }
                 other => anyhow::bail!(
-                    "[network] backend {other:?}: expected \"in-process\" or \"vhost-user\""
+                    "[network] backend {other:?}: expected \"in-process\", \"vhost-user\" or \"vhost-kernel\""
                 ),
             }
         }

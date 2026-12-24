@@ -85,6 +85,30 @@
 > **明确不做**：virtio-gpu 3D（virglrenderer/vhost-user-gpu）、crypto/i2c/gpio/spi/can in-process 核心、
 > vhost-user/virtio-fs 真实后端 e2e（按用户要求）。
 
+> **Round 19（2026-12-24）— P0 全量 smoke 回归修复 + P1 vhost-user-net/kernel-vhost 收尾**：
+> - **ioeventfd 宽度按传输区分**（`7ea82c4`）：`Vm::register_ioevent` 增加显式 `len`（2/4）。
+>   virtio-mmio QUEUE_NOTIFY 是 4 字节写、modern virtio-pci Queue Notify 是 2 字节写；`d96c288`
+>   统一用 u32(len=4) 后 PCI notify ioeventfd 永不命中，q35+OVMF Linux 卡在 userspace 前
+>   （仅 `EASY_HYPERVISOR_BLK_SYNC=1` 可启动）。修复后 `q35+OVMF FileOS login=1`。
+> - **virtio-gpu 非 VGA 保持纯 virtio-gpu**：BIOS 下 `device="virtio-gpu"` 不再强制 0x0300 +
+>   SeaVGABIOS（只在 `virtio-vga`/`vga_compat=true` 时启用）；GHCR `redox` ISO 复测从
+>   `VBE mode info request: 406a` 死循环恢复到 `redox login:`。
+> - **vhost-user-net 最小帧转发用户态后端**（`scripts/vhost-user-net-demo.py`）：完整 vhost-user
+>   握手（GET/SET_FEATURES、SET_MEM_TABLE memfd SCM_RIGHTS、SET_VRING_*）+ split ring 数据面，
+>   TX 帧转发到主机 TAP 或内置 10.0.2.2 ARP/ICMP 网关，RX 交付 guest。kvmdev-async 实测
+>   （microvm + `[network] backend="vhost-user"` + memfd + 5.0 内核 + 静态 busybox initrd）：
+>   内置网关 `ping 10.0.2.2` 2/2 收到 0% loss；`--tap vun-tap0` 模式 guest `ping 10.0.3.1` 2/2
+>   收到，验证了双向以太网帧转发。
+> - **kernel vhost 可选路径**（`vhost_kernel.rs`）：`/dev/vhost-net`、`/dev/vhost-vsock` 的 ioctl
+>   ABI（`VHOST_SET_OWNER/FEATURES/MEM_TABLE/VRING_*`、`VHOST_NET_SET_BACKEND`、
+>   `VHOST_VSOCK_SET_GUEST_CID/RUNNING`，ioctl 号按 Linux UAPI 校验）；`[network] backend =
+>   "vhost-kernel"`（需 `tap`）与 `[virtio.vsock] backend = "vhost-kernel"` 配置；
+>   `KernelVhostNet`/`KernelVhostVsock` 前端（同一 guest 可见设备，`VirtioPci`/`VirtioMmio` 包装）；
+>   缺设备/握手失败时记日志并回退 in-process。单测覆盖 ioctl 号、队列编程/feature 交集、
+>   失败回退；kvmdev-async（无 `/dev/vhost-*`）实测 `vhost-kernel` 配置启动：日志
+>   `vhost-kernel: /dev/vhost-net unavailable; using the in-process virtio-net`，guest ping 10.0.2.2
+>   2/2 收到。有 `/dev/vhost-*` 宿主的吞吐对比待环境。
+
 > **Round 18（2026-12-24）— packed ring 收尾 + virtio-blk 完成 future**：
 > - **packed ring 修正/收尾**（`virtio_ring.rs`）：
 >   - packed 间接表按 virtio 1.2 §2.8.19 解析（`len/16` 个 packed 描述符，顺序读取，无 NEXT 链）。
@@ -429,7 +453,7 @@
 | 子项 | 现状 | 要做什么 | 工作量 |
 |---|---|---|---|
 | **6a virtio-blk 多队列** | **已完成（全部路径）**：vhost-user `VhostUserBlk::with_memory_queues`（`95a6b78`）；in-process PCI `VirtioPciBlk::new_mq`（`543934f`）；microvm mmio `VirtioBlkMmio::new_mq`（多 ring + `VIRTIO_BLK_F_MQ` + config `num_queues` + 快照），`[storage] queues` 统一接线 | — | 已完成 |
-| **6b packed ring / EVENT_IDX** | **EVENT_IDX 已完成**（`1335925`）：virtio-net 提供 bit29；设备写 `avail_event`（`used+4+8*qsize`，之前缺失导致 Linux 首次 notify 后不再 kick → TX timeout），传输层 `raise_queue_msix_ev` 按 `used_event` 抑制中断；pod Linux FileOS 实测 agent ok、0 TX timeout。packed ring 未做 | 可选：packed ring（需重写 ring walker） | 已完成（EVENT_IDX）；packed 按需 |
+| **6b packed ring / EVENT_IDX** | **均已完成**：EVENT_IDX（`1335925`）virtio-net bit29 + `avail_event` + `used_event` 抑制中断；packed ring（`fbc29a7`/`d77ff7e`）bit34 通告与协商覆盖 blk(mmio/worker/pci)/net/gpu，packed walker 支持链长游标跨 wrap、packed indirect 表、EVENT_IDX off_wrap/flags，pod 实测见 Round 18 | 可选：packed EVENT_IDX 更细粒度完成合并 | 已完成 |
 | **6c virtio-gpu 3D / 多 scanout** | **多 scanout 已做**（`MAX_SCANOUTS=4` + `GET_DISPLAY_INFO` 各 rect，`f03561f`）；仍仅 2D，feature 仅 `EDID`，无 `VIRGL`/blob/UUID | 3D 需先评估 virglrenderer 集成或改为 vhost-user-gpu（见 P2-2）；blob/UUID 按需 | 大（3D） |
 | **6d virtio-fs 多队列/xattr / balloon stats** | **已完成**（`49a85d5`、`99147e4`）：fs `FUSE_SETXATTR/GETXATTR/LISTXATTR/REMOVEXATTR`；balloon stats 队列 + `STATS_VQ`；`REPORTING`（队列 4）与 `FREE_PAGE_HINT`（队列 3，feature bit3，config cmd id，daemon `balloon hint`）均已实现 | — | 已完成 |
 
@@ -452,7 +476,7 @@
 |---|---|---|---|
 | **vhost-user-net MQ** | **已完成**（`95a6b78`）：`with_memory_pairs` 建 `2*pairs+1` 队列，`VIRTIO_NET_F_MQ`，config `max_virtqueue_pairs=pairs`；q35/microvm 均按 `[network] queue_pairs` 接线 | — | 已完成 |
 | **vhost-user-blk MQ** | **已完成**（`95a6b78`）：`with_memory_queues`，`VIRTIO_BLK_F_MQ`，config `num_queues`，`[storage] queues` 配置；q35/microvm 接线 | — | 已完成 |
-| **vhost-user-fs DAX** | **前端已实现（`PROTOCOL_F_SHMEM`）**：`[virtio.fs] dax_mib` 分配 memfd DAX region（shmid 0 = `VIRTIO_FS_SHMCAP_ID_CACHE`），`VirtioPci` 暴露 `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`（cfg_type 8, `virtio_pci_cap64`, BAR2）并移位 MSI-X cap；协议层 `GET_SHMEM_CONFIG` 解析与 `SHMEM_MAP/UNMAP` 后端消息记录；单测覆盖 capability/BAR 读写/握手。**已完成**（`0e6c441`）：`SHMEM_MAP`/`SHMEM_UNMAP` 真正映射/撤销 DAX 窗口（零拷贝 `MAP_FIXED` + 只读 fd 降级 + 非对齐拷贝）。**未做**：真实 virtiofsd 端到端（pod 无 virtiofsd） | 视后端环境补 e2e | 前端已完成 |
+| **vhost-user-fs DAX** | **已完成**（`0e6c441` + Round 15）：`PROTOCOL_F_SHMEM`、`SHMEM_MAP`/`SHMEM_UNMAP` 真映射/撤销 DAX 窗口（零拷贝 `MAP_FIXED` + 只读 fd 降级 + 非对齐拷贝）；真实 `virtiofsd 1.13.2` 端到端跑通（microvm + memfd + virtiofs.ko，`VFS-E2E mounted`/`READ_OK`/`WRITE_OK`，宿主出现 `from-guest.txt`），vfsbench 实测见 `docs/vhost-user-design.md` 顶部（写中位 ~676 MB/s、读 ~1552 MB/s、元数据 ~401 µs） | — | 已完成 |
 | **vhost-user-gpu** | **前端已实现**（`VhostUserGpu`，device id 16，controlq+cursorq，`virtio_gpu_config` 含 num_scanouts，`VIRTIO_GPU_F_EDID`，`[display] backend = "vhost-user"` + `socket`，q35/microvm 接线，快照/重连/直接 irqfd/IOTLB）。**未做**：scanout 接回 VNC/截图（需 virglrenderer 后端）、真实 vhost-user-gpu e2e | 视后端环境补 | 前端已完成 |
 | **vhost-user-scsi** | **已完成**（`75e34c3`）：`VhostUserScsi`（control + N request queues，`VIRTIO_SCSI_F_MQ`，`virtio_scsi_config`，`[virtio.scsi] backend/socket`）；真实 SPDK 后端 e2e 视环境补 | — | 已完成 |
 
@@ -463,7 +487,7 @@
 | **`PROTOCOL_F_DEVICE_STATE`** | **已完成**（`18c6344`）：quiesce 用 `SET_DEVICE_STATE_FD(SAVE)` 读取后端内部状态并随快照保存；恢复时 `SET_DEVICE_STATE_FD(LOAD)` + `CHECK_DEVICE_STATE`；不支持时回退到队列边界语义 | — | 已完成 |
 | **`PROTOCOL_F_GPA_ADDRESSES`** | **已完成**（`d8b245e`）：后端协商后 `SET_MEM_TABLE`/`SET_VRING_ADDR` 传 GPA（`userspace_addr = guest_phys_addr`、ring 用 GPA），否则 HVA | — | 已完成 |
 | **live migration 脏页日志** | 无 `SET_LOG_BASE`/`SET_LOG_FD` | 若要支持跨进程迁移，需增加脏页日志内存与消息；当前设计非目标，按需评估 | 大（按需） |
-| **真实后端 e2e** | pod 无 `vhost-device-net/blk/fs`、`virtiofsd`；仅有 Python 桩验证 net 控制面 | 在有后端的 CI/机器上补 blk/fs guest 挂载 smoke；或把桩升级为能转发以太网帧的最小用户态后端验证 net 数据面 | 中（环境依赖） |
+| **真实后端 e2e** | **virtiofs done**（`virtiofsd 1.13.2`，Round 15，vfsbench 数字见 `docs/vhost-user-design.md`）；**net 数据面 done**（`scripts/vhost-user-net-demo.py` 最小帧转发后端，TAP 与内置网关两种模式实测，Round 19） | 在 CI/机器有 `vhost-device-*`/SPDK 时补 blk guest smoke | 中（环境依赖） |
 | **fuzz 覆盖** | **已完成**（随机字节/截断/超大 payload 的 `recv_msg` + `VirtioPci<VhostUserGeneric>` 随机 MMIO；`tests/device_fuzz.rs`） | 可选：vhost-user-blk/fs 前端的 MMIO fuzz | 已完成（可选扩展） |
 
 ### P2-4 kernel vhost 可选路径
@@ -471,6 +495,8 @@
 - `/dev/vhost-net`、`/dev/vhost-vsock`（后续 `/dev/vhost-scsi`/`vhost-blk`）：与 vhost-user 共用
   `QueueBackend` 抽象，无外部进程、延迟更低；pod/CI 无 `/dev/vhost-*`，应做 feature 开关 +
   自动回退到 in-process，不改变 guest 可见面。工作量：中（2–3 天，环境受限）。
+  现状：协议层单测 + 无设备自动回退已实现（`vhost_kernel.rs`，见 Round 19）；有 `/dev/vhost-*`
+  宿主上的吞吐对比待环境。
 
 ---
 

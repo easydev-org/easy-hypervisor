@@ -181,6 +181,8 @@ pub mod guest_mem;
 pub mod slirp;
 #[cfg(unix)]
 pub mod vhost_user;
+#[cfg(unix)]
+pub mod vhost_kernel;
 #[cfg(not(unix))]
 pub mod vhost_user {
     //! Windows: vhost-user is a Unix-socket protocol and is not implemented here. The constants
