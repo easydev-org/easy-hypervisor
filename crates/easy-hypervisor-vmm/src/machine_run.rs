@@ -1034,8 +1034,9 @@ impl MicroVm {
                     completion: crate::defer::EventSignal::new(),
                 });
                 if let Ok(notify) = EventFd::new(crate::sys::EFD_NONBLOCK) {
+                    let notify_raw = notify.as_raw_fd();
                     let addr = VIRTIO_MMIO_ADDR + 0x50;
-                    if self.vm.register_ioevent(notify.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), 0u32, 4).is_ok() {
+                    if self.vm.register_ioevent(notify_raw, crate::hv::IoEventAddr::Mmio(addr), 0u32, 4).is_ok() {
                         // Give the worker a dup of the virtio GSI's irqfd so it can wake a HLT-parked
                         // vCPU directly at completion (the run loop may never iterate while the guest
                         // waits). -1 means no irqfd (fall back to the run loop's inject_irq path).
@@ -1048,13 +1049,54 @@ impl MicroVm {
                             }
                             fd
                         };
-                        match crate::virtio_blk_worker::spawn(self.memory.clone(), fd_buf, fd_dir, notify.as_raw_fd(), shared.clone(), irq_fd) {
-                            Ok(w) => {
-                                if let Some(b) = d.virtio_find_mut(2) { b.install_worker(w); }
-                                std::mem::forget(notify);
+                        // P5 device process isolation: run the io_uring backend in a child process
+                        // when `[sandbox] device_process = true` and the guest RAM has memfd backing.
+                        #[cfg(unix)]
+                        let proc_spawned = if self.device_process {
+                            let regions: Vec<(u64, u64, u64, crate::RawFd, u64)> = self
+                                .memory_map
+                                .regions()
+                                .iter()
+                                .filter_map(|r| r.fd.map(|fd| (r.gpa, r.len, r.host, fd, r.fd_offset)))
+                                .collect();
+                            if regions.len() == self.memory_map.regions().len() && !regions.is_empty() {
+                                match crate::virtio_blk_worker::spawn_process(
+                                    self.memory.clone(),
+                                    &regions,
+                                    fd_buf,
+                                    fd_dir,
+                                    notify_raw,
+                                    shared.clone(),
+                                    irq_fd,
+                                ) {
+                                    Ok(p) => {
+                                        tracing::info!(pid = p.pid, "blk backend running in isolated child process");
+                                        if let Some(b) = d.virtio_find_mut(2) { b.install_blk_proc(p); }
+                                        true
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(err = %e, "blk backend process spawn failed; using thread worker");
+                                        false
+                                    }
+                                }
+                            } else {
+                                tracing::warn!("device_process: guest RAM is not memfd-backed; using thread worker for blk");
+                                false
                             }
-                            Err(e) => tracing::warn!(err = %e, "blk worker spawn failed"),
+                        } else {
+                            false
+                        };
+                        #[cfg(not(unix))]
+                        let proc_spawned = false;
+                        if !proc_spawned {
+                            match crate::virtio_blk_worker::spawn(self.memory.clone(), fd_buf, fd_dir, notify_raw, shared.clone(), irq_fd) {
+                                Ok(w) => {
+                                    if let Some(b) = d.virtio_find_mut(2) { b.install_worker(w); }
+                                }
+                                Err(e) => tracing::warn!(err = %e, "blk worker spawn failed"),
+                            }
                         }
+                        std::mem::forget(notify);
                     } else { tracing::warn!("blk ioeventfd(datamatch=0) register failed"); }
                 }
             }
@@ -1088,29 +1130,79 @@ impl MicroVm {
                     completion: crate::defer::EventSignal::new(),
                 });
                 if let Ok(notify) = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK) {
+                    let notify_raw = notify.as_raw_fd();
                     // No GSI irqfd here: PCI virtio-blk delivers via MSI-X message (the run loop's
                     // drain_pci_msi) or INTx line; the worker's notify_wake fallback wakes the loop.
                     use std::os::unix::io::AsRawFd;
                     // Behind a virtio-iommu the worker gets an IommuView over the same guest RAM so
                     // every ring/descriptor/data DMA goes through the guest-programmed IOVA mappings.
-                    let dma_view = dma_binding.map(|(ep, st)| {
-                        crate::virtio_iommu::IommuView::new(self.memory.clone(), ep, st)
-                    });
-                    match crate::virtio_blk_worker::spawn_with_dma(self.memory.clone(), fd_buf, fd_dir, notify.as_raw_fd(), shared.clone(), -1, dma_view) {
-                        Ok(w) => {
-                            if let Some(br) = d.pci.as_mut() {
-                                for sl in br.slots.iter_mut() {
-                                    let info = sl.dev_obj.device_id();
-                                    if info == 0x1042 || info == 0x1001 {
-                                        sl.dev_obj.install_blk_worker(w);
-                                        break;
+                    let has_dma = dma_binding.is_some();
+                    // P5 device process isolation for the PCI virtio-blk backend (no IOMMU view:
+                    // the child maps raw guest RAM, so an IOMMU-attached disk keeps the thread worker).
+                    #[cfg(unix)]
+                    let proc_spawned = if self.device_process && !has_dma {
+                        let regions: Vec<(u64, u64, u64, crate::RawFd, u64)> = self
+                            .memory_map
+                            .regions()
+                            .iter()
+                            .filter_map(|r| r.fd.map(|fd| (r.gpa, r.len, r.host, fd, r.fd_offset)))
+                            .collect();
+                        if regions.len() == self.memory_map.regions().len() && !regions.is_empty() {
+                            match crate::virtio_blk_worker::spawn_process(
+                                self.memory.clone(),
+                                &regions,
+                                fd_buf,
+                                fd_dir,
+                                notify_raw,
+                                shared.clone(),
+                                -1,
+                            ) {
+                                Ok(p) => {
+                                    tracing::info!(pid = p.pid, "pci blk backend running in isolated child process");
+                                    if let Some(br) = d.pci.as_mut() {
+                                        for sl in br.slots.iter_mut() {
+                                            let info = sl.dev_obj.device_id();
+                                            if info == 0x1042 || info == 0x1001 {
+                                                sl.dev_obj.install_blk_proc(p);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    true
+                                }
+                                Err(e) => {
+                                    tracing::warn!(err = %e, "pci blk backend process spawn failed; using thread worker");
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    #[cfg(not(unix))]
+                    let proc_spawned = false;
+                    if !proc_spawned {
+                        let dma_view = dma_binding.map(|(ep, st)| {
+                            crate::virtio_iommu::IommuView::new(self.memory.clone(), ep, st)
+                        });
+                        match crate::virtio_blk_worker::spawn_with_dma(self.memory.clone(), fd_buf, fd_dir, notify_raw, shared.clone(), -1, dma_view) {
+                            Ok(w) => {
+                                if let Some(br) = d.pci.as_mut() {
+                                    for sl in br.slots.iter_mut() {
+                                        let info = sl.dev_obj.device_id();
+                                        if info == 0x1042 || info == 0x1001 {
+                                            sl.dev_obj.install_blk_worker(w);
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                            std::mem::forget(notify);
+                            Err(e) => tracing::warn!(err = %e, "pci blk worker spawn failed"),
                         }
-                        Err(e) => tracing::warn!(err = %e, "pci blk worker spawn failed"),
                     }
+                    std::mem::forget(notify);
                 }
             }
         }

@@ -359,6 +359,7 @@ impl MicroVm {
             vm: vm_arc.clone(),
             memory: mem,
             memory_map,
+            device_process: config.sandbox.device_process,
             _fw_memory: None,
             fw_vars_path: None,
             split_irqchip: config.irqchip == easy_hypervisor_config::Irqchip::Split || vm_arc.requires_userspace_irqchip(),

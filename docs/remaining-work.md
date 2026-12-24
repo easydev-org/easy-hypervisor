@@ -89,7 +89,10 @@
 > **P3 长线/环境受限**
 > 11. **live migration 脏页日志**：KVM dirty log 位图 + pre-copy/stop-and-copy 状态机；验收：两实例迁移闭环 + 停机时间/传输量。
 > 12. **vhost-user/virtio-fs 真实后端 e2e**（需要宿主有 `virtiofsd`/`vhost-device-*`/SPDK 时）：按用户要求不做，保留记录。
-> 13. **设备进程隔离扩展到 virtio-blk/net（P5）**、**namespace 沙箱（P3-1 P3，需 CAP_SYS_ADMIN）**：长线。
+> 13. **设备进程隔离扩展到 virtio-blk/net（P5，已完成可选边界）**：`[sandbox] device_process = true`（默认 off）→
+>     `ehyp blk-backend`（io_uring 引擎在子进程，SCM_RIGHTS 传磁盘/kick/完成 eventfd/控制页/guest-RAM memfd，
+>     MAP_SHARED|MAP_FIXED 同地址映射）与 `ehyp net-backend`（slirp+forwarder+TAP 在子进程，SEQPACKET 传帧）；
+>     实测 q35+OVMF login、microvm ping 10.0.2.2 2/2、TAP vun-tap0 ping 10.0.3.1 2/2；**namespace 沙箱（P3-1 P3，需 CAP_SYS_ADMIN）**：长线。
 > 14. **文档同步**：`docs/ch-reuse-plan.md`（本轮已加勘误表）、`docs/openvmm-architecture-priority.md`、`docs/async-rewrite.md`
 >     的进度/现状按最新提交刷新。
 >
@@ -544,7 +547,7 @@
 | P2 | `supervise` 升级为 Worker 模型（热重启 / inspect） | `inspect` 已完成；**热重启已完成**（`0b55094` 快照含 MSR + `--restore`；恢复后按快照连接表发 RST，agent 自动重连） | 仅剩 leader 直接 fork `run` 减少 supervise 层（可选） |
 | P3 | `run` 子进程沙箱（namespace/Landlock/cap drop/seccomp） | **已做 Landlock + no_new_privs + seccomp（`[sandbox] strict = true`，`sandbox.rs`）**；pod 无 CAP_SYS_ADMIN，未做 mount/net namespace | namespace 隔离留给宿主 `unshare` 包装 |
 | P4 | 状态快照补全 | **已做 v3（多 vCPU/irqchip/设备）**，文档需同步更新 | 文档更新 + 剩余设备（如 vhost-user `DEVICE_STATE`） |
-| P5 | 设备进程隔离扩展到 virtio-blk/net | 仅 TPM 独立进程 + blk 线程级 worker | 未做（长线） |
+| P5 | 设备进程隔离扩展到 virtio-blk/net | **已完成可选边界**（`[sandbox] device_process = true`）：`ehyp blk-backend` / `ehyp net-backend` 子进程 + SCM_RIGHTS/SEQPACKET + memfd guest RAM；默认仍进程内 | 未做子进程状态并入快照；namespace 沙箱需 CAP_SYS_ADMIN |
 
 ### P3-3 异步改写（`docs/async-rewrite.md`）
 

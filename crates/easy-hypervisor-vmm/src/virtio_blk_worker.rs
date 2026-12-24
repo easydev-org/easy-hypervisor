@@ -210,6 +210,171 @@ pub fn spawn_with_dma(
     ))
 }
 
+
+/// One pass of the io_uring request/completion engine shared by the thread worker and the P5
+/// backend process: reap ready CQEs, collect the guest's available chains, submit non-blocking
+/// overlapped I/O, serve non-overlappable chains inline, and return true when any used-ring entry
+/// was posted this pass.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn service_ring<M: GuestMem>(
+    mem: &M,
+    ring: &mut io_uring::IoUring,
+    q: &mut Ring,
+    inflight: &mut Vec<(u16, u64, bool, u32, bool)>,
+    vecs: &mut std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)>,
+    fd_buf: RawFd,
+    fd_dir: Option<RawFd>,
+) -> bool {
+    let _ = fd_dir;
+    // 1) Reap any ready completions (non-blocking), post used entries.
+    let mut posted = false;
+    {
+        let mut cq = ring.completion();
+        cq.sync();
+        while let Some(cqe) = cq.next() {
+            let head = cqe.user_data() as u16;
+            let ok = cqe.result() >= 0;
+            if let Some(pos) = inflight.iter().position(|(h, ..)| *h == head) {
+                let (h, addr, sw, used, _v) = inflight.remove(pos);
+                vecs.remove(&h);
+                if !ok {
+                    tracing::debug!(head = h, res = cqe.result(), "virtio-blk worker: request failed");
+                }
+                if sw {
+                    let _ = GuestMem::write_u8(&*mem, addr, if ok { 0u8 } else { 1u8 });
+                }
+                let _ = q.post_used(&*mem, h, used);
+                posted = true;
+            }
+        }
+    }
+
+    // 2) Drain all currently-available chains and SUBMIT them (no wait) — the guest keeps running and
+    //    adding more, so this batch can be large. Non-overlappable chains served inline.
+    let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
+    q.collect_avail(&*mem, &mut chains);
+    if !chains.is_empty() {
+        {
+            let mut sq = ring.submission();
+            for (head, chain) in &chains {
+                if chain.len() < 2 {
+                    let _ = q.post_used(&*mem, *head, 0);
+                    posted = true;
+                    continue;
+                }
+                // SMALL-REQUEST INLINE FAST PATH: with nothing in flight and a single small
+                // (<=64 KiB) contiguous data chain, a direct pread/pwrite in the worker avoids
+                // the io_uring submit_and_wait round-trip for qd1 sequential streams (e.g. the
+                // 64 KiB seed reads). Deep queues (qd32 4 KiB) still use io_uring unchanged.
+                if inflight.is_empty() && chains.len() == 1 {
+                    if let Some(used) = inline_small_io(&*mem, fd_buf, chain) {
+                        let _ = q.post_used(&*mem, *head, used);
+                        posted = true;
+                        continue;
+                    }
+                }
+                let mut hdr = [0u8; 16];
+                let _ = GuestMem::read_bytes(&*mem, chain[0].addr, &mut hdr);
+                let req_type = crate::virtio_ring::le_u32(&hdr, 0).unwrap_or(u32::MAX);
+                let sector = crate::virtio_ring::le_u64(&hdr, 8).unwrap_or(0);
+                let status_desc = *chain.last().unwrap();
+                let data = &chain[1..chain.len() - 1];
+                let is_in = req_type == 0;
+                let is_out = req_type == 1;
+                let mut overlapped = false;
+                if (is_in || is_out) && data.len() > 1 {
+                    let mut total: usize = 0;
+                    let mut iov: Vec<libc::iovec> = Vec::with_capacity(data.len());
+                    let mut ok = true;
+                    for d in data {
+                        let ptr = if is_out {
+                            mem.host_slice(d.addr, d.len as usize).map(|s| s.as_ptr() as *const u8 as *mut u8)
+                        } else {
+                            mem.host_slice_mut(d.addr, d.len as usize).map(|s| s.as_mut_ptr())
+                        };
+                        match ptr {
+                            Some(p) => { iov.push(libc::iovec { iov_base: p as *mut libc::c_void, iov_len: d.len as usize }); total += d.len as usize; }
+                            None => { ok = false; break; }
+                        }
+                    }
+                    if ok && total > 0 {
+                        let iov: Box<[libc::iovec]> = iov.into_boxed_slice();
+                        let off = sector * SECTOR;
+                        let fd = fd_buf;
+                        let f = io_uring::types::Fd(fd);
+                        let entry = if is_out {
+                            io_uring::opcode::Writev::new(f, iov.as_ptr(), iov.len() as u32).offset(off).build()
+                        } else {
+                            io_uring::opcode::Readv::new(f, iov.as_ptr() as *const libc::iovec, iov.len() as u32).offset(off).build()
+                        }
+                        .user_data(*head as u64);
+                        // SAFETY: guest buffers are stable mmaps; iovec array lives in `vecs` until reap.
+                        if unsafe { sq.push(&entry) }.is_ok() {
+                            let used = if is_in { total as u32 + 1 } else { 1 };
+                            vecs.insert(*head, (iov, Box::new([])));
+                            inflight.push((*head, status_desc.addr, status_desc.flags & 2 != 0, used, true));
+                            overlapped = true;
+                        }
+                    }
+                }
+                // ONE io_uring request for the whole contiguous data run. Linux splits each
+                // read() into a chain of descriptors; submitting each descriptor separately made a
+                // 1 MiB read complete as many sequential CQEs (the worker's own instrumentation
+                // showed a 1 MiB request taking 1.2–2.4 ms on a multi-descriptor chain vs 0.22 ms
+                // when it happened to arrive as one descriptor). Coalesce consecutive descriptors
+                // that are physically contiguous into a single Read/Write of the total length.
+                if (is_in || is_out) && !data.is_empty() {
+                    let d0 = data[0];
+                    let mut total: u64 = d0.len as u64;
+                    for d in &data[1..] {
+                        if d.addr == d0.addr + total {
+                            total += d.len as u64;
+                        } else {
+                            total = 0;
+                            break;
+                        }
+                    }
+                    if total > 0 && total <= u32::MAX as u64 {
+                        let host = if is_out {
+                            mem.host_slice(d0.addr, total as usize).map(|s| s.as_ptr() as usize)
+                        } else {
+                            mem.host_slice_mut(d0.addr, total as usize).map(|s| s.as_mut_ptr() as usize)
+                        };
+                        if let Some(ptr) = host {
+                            let off = sector * SECTOR;
+                            let fd = fd_buf;
+                            let f = io_uring::types::Fd(fd);
+                            let entry = if is_out {
+                                io_uring::opcode::Write::new(f, ptr as *const u8, total as u32).offset(off).build()
+                            } else {
+                                io_uring::opcode::Read::new(f, ptr as *mut u8, total as u32).offset(off).build()
+                            }
+                            .user_data(*head as u64);
+                            // SAFETY: guest buffer is a stable mmap for the VM lifetime.
+                            if unsafe { sq.push(&entry) }.is_ok() {
+                                let used = if is_in { total as u32 + 1 } else { 1 };
+                                inflight.push((*head, status_desc.addr, status_desc.flags & 2 != 0, used, false));
+                                overlapped = true;
+                            }
+                        }
+                    }
+                }
+                if !overlapped {
+                    let used = inline_complete(&*mem, fd_buf, chain);
+                    if status_desc.flags & 2 != 0 {
+                        let _ = GuestMem::write_u8(&*mem, status_desc.addr, 0u8);
+                    }
+                    let _ = q.post_used(&*mem, *head, used);
+                    posted = true;
+                }
+            }
+        }
+        let _ = ring.submit();
+    }
+    posted
+}
+
 #[cfg(unix)]
 fn worker_main(
     mem_plain: Arc<GuestMemoryMmap>,
@@ -327,152 +492,7 @@ fn worker_main(
             }
         }
 
-        // 1) Reap any ready completions (non-blocking), post used entries.
-        let mut posted = false;
-        {
-            let mut cq = ring.completion();
-            cq.sync();
-            while let Some(cqe) = cq.next() {
-                let head = cqe.user_data() as u16;
-                let ok = cqe.result() >= 0;
-                if let Some(pos) = inflight.iter().position(|(h, ..)| *h == head) {
-                    let (h, addr, sw, used, _v) = inflight.remove(pos);
-                    vecs.remove(&h);
-                    if !ok {
-                        tracing::debug!(head = h, res = cqe.result(), "virtio-blk worker: request failed");
-                    }
-                    if sw {
-                        let _ = GuestMem::write_u8(&*mem, addr, if ok { 0u8 } else { 1u8 });
-                    }
-                    let _ = q.post_used(&*mem, h, used);
-                    posted = true;
-                }
-            }
-        }
-
-        // 2) Drain all currently-available chains and SUBMIT them (no wait) — the guest keeps running and
-        //    adding more, so this batch can be large. Non-overlappable chains served inline.
-        let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
-        q.collect_avail(&*mem, &mut chains);
-        if !chains.is_empty() {
-            {
-                let mut sq = ring.submission();
-                for (head, chain) in &chains {
-                    if chain.len() < 2 {
-                        let _ = q.post_used(&*mem, *head, 0);
-                        posted = true;
-                        continue;
-                    }
-                    // SMALL-REQUEST INLINE FAST PATH: with nothing in flight and a single small
-                    // (<=64 KiB) contiguous data chain, a direct pread/pwrite in the worker avoids
-                    // the io_uring submit_and_wait round-trip for qd1 sequential streams (e.g. the
-                    // 64 KiB seed reads). Deep queues (qd32 4 KiB) still use io_uring unchanged.
-                    if inflight.is_empty() && chains.len() == 1 {
-                        if let Some(used) = inline_small_io(&*mem, fd_buf, chain) {
-                            let _ = q.post_used(&*mem, *head, used);
-                            posted = true;
-                            continue;
-                        }
-                    }
-                    let mut hdr = [0u8; 16];
-                    let _ = GuestMem::read_bytes(&*mem, chain[0].addr, &mut hdr);
-                    let req_type = crate::virtio_ring::le_u32(&hdr, 0).unwrap_or(u32::MAX);
-                    let sector = crate::virtio_ring::le_u64(&hdr, 8).unwrap_or(0);
-                    let status_desc = *chain.last().unwrap();
-                    let data = &chain[1..chain.len() - 1];
-                    let is_in = req_type == 0;
-                    let is_out = req_type == 1;
-                    let mut overlapped = false;
-                    if (is_in || is_out) && data.len() > 1 {
-                        let mut total: usize = 0;
-                        let mut iov: Vec<libc::iovec> = Vec::with_capacity(data.len());
-                        let mut ok = true;
-                        for d in data {
-                            let ptr = if is_out {
-                                mem.host_slice(d.addr, d.len as usize).map(|s| s.as_ptr() as *const u8 as *mut u8)
-                            } else {
-                                mem.host_slice_mut(d.addr, d.len as usize).map(|s| s.as_mut_ptr())
-                            };
-                            match ptr {
-                                Some(p) => { iov.push(libc::iovec { iov_base: p as *mut libc::c_void, iov_len: d.len as usize }); total += d.len as usize; }
-                                None => { ok = false; break; }
-                            }
-                        }
-                        if ok && total > 0 {
-                            let iov: Box<[libc::iovec]> = iov.into_boxed_slice();
-                            let off = sector * SECTOR;
-                            let fd = fd_buf;
-                            let f = io_uring::types::Fd(fd);
-                            let entry = if is_out {
-                                io_uring::opcode::Writev::new(f, iov.as_ptr(), iov.len() as u32).offset(off).build()
-                            } else {
-                                io_uring::opcode::Readv::new(f, iov.as_ptr() as *const libc::iovec, iov.len() as u32).offset(off).build()
-                            }
-                            .user_data(*head as u64);
-                            // SAFETY: guest buffers are stable mmaps; iovec array lives in `vecs` until reap.
-                            if unsafe { sq.push(&entry) }.is_ok() {
-                                let used = if is_in { total as u32 + 1 } else { 1 };
-                                vecs.insert(*head, (iov, Box::new([])));
-                                inflight.push((*head, status_desc.addr, status_desc.flags & 2 != 0, used, true));
-                                overlapped = true;
-                            }
-                        }
-                    }
-                    // ONE io_uring request for the whole contiguous data run. Linux splits each
-                    // read() into a chain of descriptors; submitting each descriptor separately made a
-                    // 1 MiB read complete as many sequential CQEs (the worker's own instrumentation
-                    // showed a 1 MiB request taking 1.2–2.4 ms on a multi-descriptor chain vs 0.22 ms
-                    // when it happened to arrive as one descriptor). Coalesce consecutive descriptors
-                    // that are physically contiguous into a single Read/Write of the total length.
-                    if (is_in || is_out) && !data.is_empty() {
-                        let d0 = data[0];
-                        let mut total: u64 = d0.len as u64;
-                        for d in &data[1..] {
-                            if d.addr == d0.addr + total {
-                                total += d.len as u64;
-                            } else {
-                                total = 0;
-                                break;
-                            }
-                        }
-                        if total > 0 && total <= u32::MAX as u64 {
-                            let host = if is_out {
-                                mem.host_slice(d0.addr, total as usize).map(|s| s.as_ptr() as usize)
-                            } else {
-                                mem.host_slice_mut(d0.addr, total as usize).map(|s| s.as_mut_ptr() as usize)
-                            };
-                            if let Some(ptr) = host {
-                                let off = sector * SECTOR;
-                                let fd = fd_buf;
-                                let f = io_uring::types::Fd(fd);
-                                let entry = if is_out {
-                                    io_uring::opcode::Write::new(f, ptr as *const u8, total as u32).offset(off).build()
-                                } else {
-                                    io_uring::opcode::Read::new(f, ptr as *mut u8, total as u32).offset(off).build()
-                                }
-                                .user_data(*head as u64);
-                                // SAFETY: guest buffer is a stable mmap for the VM lifetime.
-                                if unsafe { sq.push(&entry) }.is_ok() {
-                                    let used = if is_in { total as u32 + 1 } else { 1 };
-                                    inflight.push((*head, status_desc.addr, status_desc.flags & 2 != 0, used, false));
-                                    overlapped = true;
-                                }
-                            }
-                        }
-                    }
-                    if !overlapped {
-                        let used = inline_complete(&*mem, fd_buf, chain);
-                        if status_desc.flags & 2 != 0 {
-                            let _ = GuestMem::write_u8(&*mem, status_desc.addr, 0u8);
-                        }
-                        let _ = q.post_used(&*mem, *head, used);
-                        posted = true;
-                    }
-                }
-            }
-            let _ = ring.submit();
-        }
-
+        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir);
         if posted {
             // Publish "used ring advanced" BEFORE kicking, so the guest's ISR read always sees it.
             shared.used_seq.fetch_add(1, Ordering::SeqCst);
@@ -619,4 +639,531 @@ fn inline_complete<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> u32 {
     } else {
         1
     }
+}
+
+
+// ---- P5 device-process isolation: virtio-blk backend child process -----------------------------
+//
+// The io_uring worker can run in a dedicated child process (`ehyp blk-backend`) instead of a thread
+// in the VMM process. The child gets: the disk fds, the guest-kick eventfd, a completion eventfd,
+// a small shared control page (memfd) for used_seq/acked_seq/direct_irq, and the guest-RAM memfd
+// regions which it maps at the SAME host virtual addresses as the parent (MAP_SHARED) so the ring
+// and descriptor pointers stay valid. The parent keeps the transport, MSI-X and interrupt path;
+// the child only serves virtqueue requests.
+#[cfg(unix)]
+pub struct BackendProc {
+    pub pid: libc::pid_t,
+    sock: RawFd,
+    ctrl_ptr: u64,
+    ctrl_len: usize,
+    ctrl_fd: RawFd,
+    notify: crate::sys::EventFd,
+    guest_kick: RawFd,
+    completion: crate::defer::EventSignal,
+    io_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+unsafe impl Send for BackendProc {}
+#[cfg(unix)]
+unsafe impl Sync for BackendProc {}
+
+/// Shared control page between the parent and the backend child (MAP_SHARED memfd).
+#[cfg(unix)]
+#[repr(C)]
+#[derive(Default)]
+pub struct BackendCtrl {
+    pub used_seq: std::sync::atomic::AtomicU32,
+    pub acked_seq: std::sync::atomic::AtomicU32,
+    pub direct_irq: std::sync::atomic::AtomicI32,
+    pub reserved: std::sync::atomic::AtomicI32,
+}
+
+#[cfg(unix)]
+const CTL_PAGE: usize = 4096;
+
+#[cfg(unix)]
+impl BackendProc {
+    fn ctrl(&self) -> &BackendCtrl {
+        // SAFETY: ctrl_ptr is a live MAP_SHARED mapping of one page for the BackendProc lifetime.
+        unsafe { &*(self.ctrl_ptr as *const BackendCtrl) }
+    }
+    pub fn ctrl_used_seq(&self) -> u32 { self.ctrl().used_seq.load(Ordering::SeqCst) }
+    pub fn ctrl_acked_seq(&self) -> u32 { self.ctrl().acked_seq.load(Ordering::SeqCst) }
+    /// True when the child posted a completion batch the guest has not acknowledged yet.
+    pub fn completion_pending(&self) -> bool {
+        self.ctrl().used_seq.load(Ordering::SeqCst) != self.ctrl().acked_seq.load(Ordering::SeqCst)
+    }
+    /// The guest read the ISR: acknowledge the current completion sequence.
+    pub fn ack_completions(&self) {
+        let cur = self.ctrl().used_seq.load(Ordering::SeqCst);
+        self.ctrl().acked_seq.store(cur, Ordering::SeqCst);
+    }
+    /// Publish the queue geometry to the child (sendmsg on the control socket).
+    pub fn set_geometry_packed(&self, size: u16, desc: u64, avail: u64, used: u64, ready: bool, packed: bool) {
+        let mut b = [0u8; 38];
+        b[0..2].copy_from_slice(&size.to_le_bytes());
+        b[2..10].copy_from_slice(&desc.to_le_bytes());
+        b[10..18].copy_from_slice(&avail.to_le_bytes());
+        b[18..26].copy_from_slice(&used.to_le_bytes());
+        b[26] = ready as u8;
+        b[27] = packed as u8;
+        let _ = crate::ipc_fd::send_fds(self.sock, &b, &[]);
+    }
+    pub fn set_geometry(&self, size: u16, desc: u64, avail: u64, used: u64, ready: bool) {
+        self.set_geometry_packed(size, desc, avail, used, ready, false);
+    }
+    pub fn completion_signal(&self) -> crate::defer::EventSignal {
+        self.completion.clone()
+    }
+    pub fn kick_fd(&self) -> Option<RawFd> {
+        if self.guest_kick >= 0 { Some(self.guest_kick) } else { None }
+    }
+    /// The completion eventfd the reactor should watch (parent side).
+    pub fn notify_fd(&self) -> RawFd {
+        self.notify.as_raw_fd()
+    }
+    /// Set/clear the direct-irqfd target (a shared-page value the child reads on completion).
+    pub fn set_direct_irq_fd(&self, fd: RawFd) {
+        self.ctrl().direct_irq.store(fd, Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BackendProc {
+    fn drop(&mut self) {
+        // Ask the child to quit, then terminate it as a backstop.
+        let _ = crate::ipc_fd::send_fds(self.sock, &[0xFF], &[]);
+        // SAFETY: pid is a child we spawned; SIGTERM ends its poll loop.
+        unsafe { libc::kill(self.pid, libc::SIGTERM) };
+        if let Some(t) = self.io_thread.take() {
+            let _ = t.join();
+        }
+        // Reap the child so it does not linger as a zombie.
+        let mut status = 0;
+        // SAFETY: waitpid on our own child; WNOHANG avoids blocking if it is still exiting.
+        unsafe { libc::waitpid(self.pid, &mut status, 0) };
+        // SAFETY: sock/ctrl_fd/ctrl_ptr are owned by this BackendProc.
+        unsafe {
+            libc::close(self.sock);
+            libc::close(self.ctrl_fd);
+            if self.ctrl_ptr != 0 && self.ctrl_len > 0 {
+                libc::munmap(self.ctrl_ptr as *mut libc::c_void, self.ctrl_len);
+            }
+        }
+    }
+}
+
+/// Guest-RAM view for the backend child: maps the parent's shared memfd regions at the same host
+/// addresses, so GPA -> host is a fixed table lookup (no per-access mmap).
+#[cfg(unix)]
+struct SharedRam {
+    /// (gpa, len, host_addr)
+    regions: Vec<(u64, u64, u64)>,
+}
+
+#[cfg(unix)]
+impl SharedRam {
+    fn host_of(&self, gpa: u64, len: usize) -> Option<*mut u8> {
+        for &(g, l, h) in &self.regions {
+            if gpa >= g && gpa - g < l && (len as u64) <= l - (gpa - g) {
+                return Some((h + (gpa - g)) as *mut u8);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(unix)]
+impl GuestMem for SharedRam {
+    fn write_u64(&self, gpa: u64, value: u64) -> Result<(), HvError> {
+        self.write_bytes(gpa, &value.to_le_bytes())
+    }
+    fn write_bytes(&self, gpa: u64, bytes: &[u8]) -> Result<(), HvError> {
+        let p = self.host_of(gpa, bytes.len()).ok_or_else(|| HvError::Unavailable("blk-backend: gpa oob".into()))?;
+        // SAFETY: p is inside a live MAP_SHARED region of at least bytes.len() bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+        Ok(())
+    }
+    fn write_u8(&self, gpa: u64, b: u8) -> Result<(), HvError> {
+        self.write_bytes(gpa, &[b])
+    }
+    fn read_u64(&self, gpa: u64) -> Result<u64, HvError> {
+        let mut b = [0u8; 8];
+        self.read_bytes(gpa, &mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn read_bytes(&self, gpa: u64, buf: &mut [u8]) -> Result<(), HvError> {
+        let p = self.host_of(gpa, buf.len()).ok_or_else(|| HvError::Unavailable("blk-backend: gpa oob".into()))?;
+        // SAFETY: p is inside a live MAP_SHARED region of at least buf.len() bytes.
+        unsafe { std::ptr::copy_nonoverlapping(p, buf.as_mut_ptr(), buf.len()) };
+        Ok(())
+    }
+    fn read_u8(&self, gpa: u64) -> Result<u8, HvError> {
+        let mut b = [0u8; 1];
+        self.read_bytes(gpa, &mut b)?;
+        Ok(b[0])
+    }
+    fn size(&self) -> u64 {
+        self.regions.iter().map(|(_, l, _)| *l).sum()
+    }
+    fn host_slice(&self, gpa: u64, len: usize) -> Option<&[u8]> {
+        let p = self.host_of(gpa, len)?;
+        Some(unsafe { std::slice::from_raw_parts(p, len) })
+    }
+    fn host_slice_mut(&self, gpa: u64, len: usize) -> Option<&mut [u8]> {
+        let p = self.host_of(gpa, len)?;
+        Some(unsafe { std::slice::from_raw_parts_mut(p, len) })
+    }
+}
+
+#[cfg(unix)]
+fn read_full_msg(fd: RawFd, buf: &mut [u8], fds: &mut Vec<RawFd>) -> std::io::Result<usize> {
+    loop {
+        let (n, got) = crate::ipc_fd::recv_fds(fd, buf)?;
+        fds.extend(got);
+        return Ok(n);
+    }
+}
+
+/// Spawn the virtio-blk backend in a child process (`ehyp blk-backend`). The child receives the
+/// disk fds, guest-kick/notify eventfds, control page and guest-RAM memfds over `sockpair`, maps
+/// the guest RAM at the parent's addresses, then runs the shared io_uring pass loop.
+#[cfg(unix)]
+pub fn spawn_process(
+    mem: Arc<GuestMemoryMmap>,
+    regions: &[(u64, u64, u64, RawFd, u64)], // (gpa, len, parent host, fd, fd_offset)
+    fd_buf: RawFd,
+    fd_dir: Option<RawFd>,
+    notify_fd: RawFd,
+    shared: Arc<Shared>,
+    irq_fd: RawFd,
+) -> std::io::Result<BackendProc> {
+    let (parent_sock, child_sock) = crate::ipc_fd::seqpacket_pair()?;
+    // Control page memfd: used_seq/acked_seq/direct_irq shared between parent and child.
+    let name = std::ffi::CString::new("ehyp-blk-ctrl").unwrap();
+    let ctrl_fd = unsafe { libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC) } as RawFd;
+    if ctrl_fd < 0 {
+        unsafe { libc::close(parent_sock); libc::close(child_sock); }
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::ftruncate(ctrl_fd, CTL_PAGE as libc::off_t) } < 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(parent_sock); libc::close(child_sock); libc::close(ctrl_fd); }
+        return Err(e);
+    }
+    let ctrl = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            CTL_PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            ctrl_fd,
+            0,
+        )
+    };
+    if ctrl == libc::MAP_FAILED {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(parent_sock); libc::close(child_sock); libc::close(ctrl_fd); }
+        return Err(e);
+    }
+    let ctrl_ptr = ctrl as u64;
+    // SAFETY: ctrl points to a fresh zero-filled MAP_SHARED page.
+    unsafe { std::ptr::write_bytes(ctrl as *mut u8, 0, CTL_PAGE) };
+    // Completion eventfd (child writes, parent's reactor reads).
+    let notify = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK)?;
+    let notify_child = notify.as_raw_fd();
+    let exe = std::env::current_exe()?;
+    // Build the init datagram (all regions + fds).
+    let mut init = Vec::new();
+    init.extend_from_slice(&[1u8]); // REQ_INIT
+    init.extend_from_slice(&(regions.len() as u32).to_le_bytes());
+    init.extend_from_slice(&(ctrl_ptr).to_le_bytes());
+    init.extend_from_slice(&(fd_dir.unwrap_or(-1) as i32).to_le_bytes());
+    for (gpa, len, host, _fd, off) in regions {
+        init.extend_from_slice(&gpa.to_le_bytes());
+        init.extend_from_slice(&len.to_le_bytes());
+        init.extend_from_slice(&host.to_le_bytes());
+        init.extend_from_slice(&off.to_le_bytes());
+    }
+    let mut fds: Vec<RawFd> = Vec::new();
+    for (_gpa, _len, _host, fd, _off) in regions {
+        fds.push(*fd);
+    }
+    fds.push(ctrl_fd);
+    fds.push(fd_buf);
+    fds.push(fd_dir.unwrap_or(-1));
+    fds.push(notify_fd);
+    fds.push(notify_child);
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("blk-backend");
+    // SAFETY: in the child before exec, dup2 the child socket to fd 3 and clear CLOEXEC.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        let cs = child_sock;
+        cmd.pre_exec(move || {
+            if libc::dup2(cs, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(3, libc::F_GETFD);
+            libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            Ok(())
+        });
+    }
+    let child = cmd.spawn();
+    unsafe { libc::close(child_sock) };
+    let child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            unsafe {
+                libc::close(parent_sock);
+                libc::close(ctrl_fd);
+                libc::munmap(ctrl as *mut libc::c_void, CTL_PAGE);
+            }
+            return Err(e);
+        }
+    };
+    let pid = child.id() as libc::pid_t;
+    // Do not let the Child handle wait on drop: we reap explicitly in Drop.
+    std::mem::forget(child);
+    // Send the init datagram with all fds.
+    if let Err(e) = crate::ipc_fd::send_fds(parent_sock, &init, &fds) {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::close(parent_sock);
+            libc::close(ctrl_fd);
+            libc::munmap(ctrl as *mut libc::c_void, CTL_PAGE);
+        }
+        return Err(e);
+    }
+    let parent_ctrl = unsafe { &*(ctrl_ptr as *const BackendCtrl) };
+    parent_ctrl.used_seq.store(0, Ordering::SeqCst);
+    parent_ctrl.acked_seq.store(0, Ordering::SeqCst);
+    parent_ctrl.direct_irq.store(-1, Ordering::Release);
+    // Completion propagation thread: the child writes the completion eventfd after each batch;
+    // this thread turns that into the P1-3 completion future + per-VM wake callback (and, for the
+    // mmio path, writes the GSI irqfd directly so a HLT-parked vCPU wakes even if the run loop
+    // does not iterate). Keeps the parent VMM thread free of the poll.
+    let notify_dup = notify.try_clone()?;
+    let _ = &notify;
+    let completion = crate::defer::EventSignal::new();
+    let completion_t = completion.clone();
+    let wake = shared.wake.clone();
+    let ctrl_ptr_t = ctrl_ptr;
+    let io_thread = std::thread::Builder::new()
+        .name("blk-backend-notify".into())
+        .spawn(move || loop {
+            let mut pfd = libc::pollfd { fd: notify_dup.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+            if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted { continue; }
+                break;
+            }
+            if rc == 0 {
+                // Timed wait: check whether the child exited (its socket closed) by probing the
+                // ctrl page's pid-independent state; the parent drop kills us, so just continue.
+                continue;
+            }
+            if pfd.revents & libc::POLLIN != 0 {
+                let _ = notify_dup.read();
+                completion_t.signal();
+                // The child already wrote direct_irq if the guest programmed one; the wake callback
+                // handles the run-loop path (drain_pci_msi / take_worker_irq / GSI injection).
+                if let Some(w) = &wake { w(); }
+            }
+        })?;
+    let _ = (mem, irq_fd, ctrl_ptr_t);
+    Ok(BackendProc {
+        pid,
+        sock: parent_sock,
+        ctrl_ptr,
+        ctrl_len: CTL_PAGE,
+        ctrl_fd,
+        notify,
+        guest_kick: notify_fd,
+        completion,
+        io_thread: Some(io_thread),
+    })
+}
+
+/// Child entry point (`ehyp blk-backend`): read the init datagram from fd 3, map guest RAM at the
+/// parent's addresses, then run the shared io_uring loop with geometry from the control socket.
+#[cfg(unix)]
+pub fn run_backend_process() -> std::io::Result<()> {
+    let sock = 3 as RawFd;
+    let mut buf = vec![0u8; 4096];
+    let mut fds = Vec::new();
+    let n = read_full_msg(sock, &mut buf, &mut fds)?;
+    if n < 1 + 4 + 8 + 4 || buf[0] != 1 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad blk-backend init"));
+    }
+    let nreg = u32::from_le_bytes(buf[1..5].try_into().unwrap()) as usize;
+    let ctrl_addr = u64::from_le_bytes(buf[5..13].try_into().unwrap());
+    let _fd_dir_meta = i32::from_le_bytes(buf[13..17].try_into().unwrap());
+    let mut off = 17usize;
+    let mut regions = Vec::new();
+    let mut regions_offsets: Vec<u64> = Vec::new();
+    for _ in 0..nreg {
+        let gpa = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+        let len = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
+        let host = u64::from_le_bytes(buf[off + 16..off + 24].try_into().unwrap());
+        let foff = u64::from_le_bytes(buf[off + 24..off + 32].try_into().unwrap());
+        off += 32;
+        regions.push((gpa, len, host));
+        regions_offsets.push(foff);
+    }
+    // fds: regions..., ctrl_fd, fd_buf, fd_dir, kick_fd, notify_fd
+    if fds.len() < nreg + 5 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "blk-backend: missing fds"));
+    }
+    let ctrl_fd = fds[nreg];
+    let fd_buf = fds[nreg + 1];
+    let fd_dir = if fds[nreg + 2] >= 0 { Some(fds[nreg + 2]) } else { None };
+    let notify_fd = fds[nreg + 3];
+    let completion_fd = fds[nreg + 4];
+    // Map the guest RAM memfd regions at the SAME host virtual addresses the parent used
+    // (MAP_SHARED | MAP_FIXED on the fd at its fd_offset), so every ring/descriptor pointer the
+    // parent and guest computed stays valid. A small adapter implementing GuestMem over the
+    // resulting (gpa -> host) table gives the shared ring walker the same view the parent has.
+    let mut mapped: Vec<(u64, u64, u64)> = Vec::new(); // gpa, len, host_ptr
+    for (i, (gpa, len, host)) in regions.iter().enumerate() {
+        let fd = fds[i];
+        let off = regions_offsets[i];
+        let r = unsafe {
+            libc::mmap(
+                *host as *mut libc::c_void,
+                *len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                fd,
+                off as libc::off_t,
+            )
+        };
+        if r == libc::MAP_FAILED {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("blk-backend: mmap gpa {gpa:#x} len {len:#x} at {host:#x} failed: {}", std::io::Error::last_os_error()),
+            ));
+        }
+        mapped.push((*gpa, *len, *host));
+    }
+    let mem = Arc::new(SharedRam { regions: mapped });
+    // Control page: map the shared memfd at any address in the child; the parent has its own
+    // mapping of the same memfd (MAP_SHARED => same physical page, same atomic values).
+    let ctl = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            CTL_PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            ctrl_fd,
+            0,
+        )
+    };
+    if ctl == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _ = ctrl_addr;
+    let ctrl = unsafe { &*(ctl as *const BackendCtrl) };
+    // Geometry lives in a local mutex updated from the control socket; the main thread polls the
+    // socket + kick + completion via poll(), then runs one service_ring pass.
+    struct ProcGeom {
+        size: u16,
+        desc: u64,
+        avail: u64,
+        used: u64,
+        ready: bool,
+        packed: bool,
+        dirty: bool,
+    }
+    let geom = Arc::new(Mutex::new(ProcGeom { size: 0, desc: 0, avail: 0, used: 0, ready: false, packed: false, dirty: false }));
+    // Geometry reader thread: reads datagrams from `sock`, updates `geom`, writes the kick eventfd.
+    let geom_r = geom.clone();
+    let kick_fd = notify_fd;
+    std::thread::Builder::new().name("blk-backend-ctl".into()).spawn(move || {
+        let mut buf = vec![0u8; 128];
+        loop {
+            let (n, _fds) = match crate::ipc_fd::recv_fds(sock, &mut buf) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if n == 0 || buf[0] == 0xFF { break; }
+            if n >= 38 {
+                let mut g = geom_r.lock().unwrap_or_else(|e| e.into_inner());
+                g.size = u16::from_le_bytes([buf[0], buf[1]]);
+                g.desc = u64::from_le_bytes(buf[2..10].try_into().unwrap());
+                g.avail = u64::from_le_bytes(buf[10..18].try_into().unwrap());
+                g.used = u64::from_le_bytes(buf[18..26].try_into().unwrap());
+                g.ready = buf[26] != 0;
+                g.packed = buf[27] != 0;
+                g.dirty = true;
+                let one = 1u64.to_ne_bytes();
+                unsafe { libc::write(kick_fd, one.as_ptr() as *const _, 8); }
+            }
+        }
+    })?;
+    let mut ring = io_uring::IoUring::new(QUEUE_MAX as u32)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("blk-backend: io_uring: {e}")))?;
+    let mut q = Ring::new();
+    let mut first = true;
+    let mut inflight: Vec<(u16, u64, bool, u32, bool)> = Vec::new();
+    let mut vecs: std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)> = std::collections::HashMap::new();
+    let wake_fd = None::<RawFd>;
+    loop {
+        if !inflight.is_empty() {
+            let _ = ring.submit_and_wait(1);
+        } else {
+            let mut fds = [
+                libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+            ];
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if rc > 0 {
+                for pfd in fds.iter() {
+                    if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
+                        let mut b = [0u8; 8];
+                        unsafe { libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8); }
+                    }
+                }
+            } else if rc < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted { continue; }
+                break;
+            }
+        }
+        {
+            let mut g = geom.lock().unwrap_or_else(|e| e.into_inner());
+            if g.dirty || first {
+                let was_packed = q.packed;
+                let saved = if was_packed { Some(q.packed_cursors()) } else { None };
+                q.num = g.size.max(1).min(QUEUE_MAX) as u32;
+                q.desc = g.desc;
+                q.avail = g.avail;
+                q.used = g.used;
+                if g.packed && !q.packed { q.set_packed(); }
+                q.set_ready(g.ready);
+                if let Some((a, aw, u, uw)) = saved {
+                    if g.ready && g.packed { q.set_packed_cursors(a, aw, u, uw); }
+                }
+                g.dirty = false;
+                first = false;
+                if g.ready && !q.packed { q.align_cursors(&*mem); }
+            }
+            if !g.ready { continue; }
+        }
+        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir);
+        if posted {
+            ctrl.used_seq.fetch_add(1, Ordering::SeqCst);
+            let one = 1u64.to_ne_bytes();
+            // Direct irqfd if the guest programmed one, else completion eventfd to wake the reactor.
+            let direct = ctrl.direct_irq.load(Ordering::Acquire);
+            if direct >= 0 {
+                unsafe { libc::write(direct, one.as_ptr() as *const _, 8); }
+            } else {
+                unsafe { libc::write(completion_fd, one.as_ptr() as *const _, 8); }
+            }
+        }
+    }
+    Ok(())
 }

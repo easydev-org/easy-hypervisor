@@ -102,6 +102,26 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        // P5 device-process isolation: virtio-blk io_uring backend child process, spawned by
+        // `machine_run` when `[sandbox] device_process = true`. The init datagram + fds arrive on
+        // fd 3 (socketpair); this process only serves virtqueue requests.
+        #[cfg(unix)]
+        Some("blk-backend") => match easy_hypervisor_vmm::virtio_blk_worker::run_backend_process() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("easy-hypervisor blk-backend: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        // P5 device-process isolation: virtio-net host-side backend child process.
+        #[cfg(unix)]
+        Some("net-backend") => match easy_hypervisor_vmm::net_backend::run_backend_process() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("easy-hypervisor net-backend: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("supervise") => match supervise(args.collect()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {

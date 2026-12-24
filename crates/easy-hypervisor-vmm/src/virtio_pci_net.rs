@@ -149,6 +149,11 @@ impl VirtioPciNet {
     pub fn set_wake(&mut self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
         self.core.set_wake(wake);
     }
+    /// P5: route the host-side network backend to a child process.
+    #[cfg(unix)]
+    pub fn set_net_process(&mut self, p: crate::net_backend::NetBackendProc) {
+        self.core.set_net_process(p);
+    }
     /// Completion future fired on host-producer data (P1-3).
     pub fn completion_signal(&self) -> crate::defer::EventSignal {
         self.core.completion_signal()

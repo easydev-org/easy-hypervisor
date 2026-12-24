@@ -155,6 +155,10 @@ pub struct VirtioBlkMmio {
     #[cfg(unix)]
     inflight: Vec<InflightReq>,
     pub worker: Option<crate::virtio_blk_worker::BlkWorker>,
+    /// P5 device process isolation: optional backend child process instead of the thread worker.
+    /// Mutually exclusive with `worker`; the transport uses whichever is Some.
+    #[cfg(unix)]
+    pub blk_proc: Option<crate::virtio_blk_worker::BackendProc>,
 }
 
 /// One outstanding io_uring request awaiting completion, in submission order.
@@ -186,6 +190,8 @@ impl VirtioBlkMmio {
             #[cfg(unix)]
             pod: None,
             worker: None,
+            #[cfg(unix)]
+            blk_proc: None,
         })
     }
 
@@ -207,6 +213,28 @@ impl VirtioBlkMmio {
     pub fn worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> {
         self.disk.raw_fd().map(|fd| (fd, self.disk.raw_fd_direct()))
     }
+    /// True when an async backend (thread worker or P5 child process) owns the queue.
+    fn has_backend(&self) -> bool {
+        self.worker.is_some() || {
+            #[cfg(unix)] { self.blk_proc.is_some() }
+            #[cfg(not(unix))] { false }
+        }
+    }
+    /// P5: install the child-process backend.
+    #[cfg(unix)]
+    pub fn install_proc(&mut self, p: crate::virtio_blk_worker::BackendProc) {
+        self.set_geometry_to_proc(&p);
+        self.blk_proc = Some(p);
+    }
+    #[cfg(unix)]
+    fn set_geometry_to_proc(&self, p: &crate::virtio_blk_worker::BackendProc) {
+        let q = &self.queues[0];
+        p.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);
+    }
+    #[cfg(unix)]
+    fn publish_geom_proc(&self) {
+        if let Some(p) = self.blk_proc.as_ref() { self.set_geometry_to_proc(p); }
+    }
     pub fn install_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) {
         self.set_geometry_to(&w);
         self.worker = Some(w);
@@ -221,7 +249,12 @@ impl VirtioBlkMmio {
                 w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
                     != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
             }
-            None => false,
+            None => {
+                #[cfg(unix)]
+                { self.blk_proc.as_ref().map(|p| p.completion_pending()).unwrap_or(false) }
+                #[cfg(not(unix))]
+                { false }
+            }
         };
         if pending { self.tp.interrupt_status |= 1; }
         pending
@@ -266,11 +299,17 @@ impl VirtioBlkMmio {
             for q in self.queues.iter_mut() { q.set_packed(); }
             tracing::info!("virtio-blk: VIRTIO_F_RING_PACKED negotiated");
             self.publish_geom();
+            #[cfg(unix)]
+            self.publish_geom_proc();
         }
-        if geom_reg { self.publish_geom(); }
+        if geom_reg { self.publish_geom(); #[cfg(unix)] self.publish_geom_proc(); }
         match outcome {
             virtio_mmio::WriteOutcome::Notify(q) => {
-                if self.worker.is_some() { self.publish_geom(); } else { self.process_q(q, mem); }
+                if self.has_backend() {
+                    self.publish_geom();
+                    #[cfg(unix)]
+                    self.publish_geom_proc();
+                } else { self.process_q(q, mem); }
                 return true;
             }
             virtio_mmio::WriteOutcome::InterruptAck(val) => {
@@ -279,6 +318,8 @@ impl VirtioBlkMmio {
                         let cur = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
                         w.shared.acked_seq.store(cur, std::sync::atomic::Ordering::SeqCst);
                     }
+                    #[cfg(unix)]
+                    if let Some(p) = self.blk_proc.as_ref() { p.ack_completions(); }
                 }
                 if self.tp.interrupt_status == 0 {
                     self.irq_pending = false;
@@ -386,7 +427,7 @@ impl VirtioBlkMmio {
         if !self.queues[qi].ready || self.queues[qi].num == 0 {
             return;
         }
-        if self.worker.is_some() { return; }
+        if self.has_backend() { return; }
         // ASYNC: submit whatever the guest made available, WITHOUT blocking for completion. The vCPU
         // thread returns to the guest, which posts the next request; `poll()` reaps completions each run
         // iteration. That is what lets queue depth actually form (serial pread made qd>=16 6x slower
@@ -450,7 +491,7 @@ impl VirtioBlkMmio {
         // A worker owns its own io_uring and injects completion IRQs via the GSI irqfd from its thread,
         // so the reactor must NOT also watch a completion eventfd (there is none). None = reactor only
         // waits on the generic wake eventfd.
-        if self.worker.is_some() {
+        if self.has_backend() {
             return None;
         }
         self.pod.as_ref().map(|e| e.as_raw_fd())
@@ -468,7 +509,7 @@ impl VirtioBlkMmio {
         // When the dedicated worker thread owns the io_uring, the device must NOT open a second ring
         // on the same fd. The worker writes the GSI irqfd directly on completion, so the reactor does
         // not need a blk completion eventfd at all (wake_fd returns None in that case).
-        if self.worker.is_some() {
+        if self.has_backend() {
             return;
         }
         self.ensure_uring();
@@ -495,7 +536,7 @@ impl VirtioBlkMmio {
     /// Returns true if it did any work (useful to skip a pointless KVM_RUN).
     #[cfg(unix)]
     pub fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
-        if self.worker.is_some() { return false; }
+        if self.has_backend() { return false; }
         let Some(ring) = self.uring.as_mut() else {
             return false;
         };
@@ -855,7 +896,12 @@ impl crate::virtio_mmio::DevInfo for VirtioBlkMmio {
         let pending = self.worker.as_ref().map(|w| {
             w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
                 != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
-        }).unwrap_or(false);
+        }).unwrap_or(false) || {
+            #[cfg(unix)]
+            { self.blk_proc.as_ref().map(|p| p.completion_pending()).unwrap_or(false) }
+            #[cfg(not(unix))]
+            { false }
+        };
         tval | u32::from(pending)
     }
 }
@@ -864,6 +910,12 @@ impl crate::virtio_mmio::DevInfo for VirtioBlkMmio {
 impl MmioVirtio for VirtioBlkMmio {
     fn device_id(&self) -> u32 { 2 }
     fn install_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) { VirtioBlkMmio::install_worker(self, w) }
+    #[cfg(unix)]
+    fn install_blk_proc(&mut self, p: crate::virtio_blk_worker::BackendProc) { VirtioBlkMmio::install_proc(self, p) }
+    #[cfg(unix)]
+    fn blk_backend_notify_fd(&self) -> Option<crate::RawFd> {
+        self.blk_proc.as_ref().map(|p| p.notify_fd())
+    }
     fn read(&self, off: u64, data: &mut [u8]) { VirtioBlkMmio::read(self, off, data) }
     fn write(&mut self, off: u64, data: &[u8], mem: &vm_memory::GuestMemoryMmap) { VirtioBlkMmio::write(self, off, data, mem); }
     fn irq_state(&mut self) -> (bool, bool) { let d = std::mem::take(&mut self.deassert); (self.irq_pending, d) }
@@ -872,7 +924,12 @@ impl MmioVirtio for VirtioBlkMmio {
     fn poll(&mut self, mem: &vm_memory::GuestMemoryMmap) { VirtioBlkMmio::poll(self, mem); }
     fn wake_fd(&self) -> Option<crate::RawFd> { VirtioBlkMmio::wake_fd(self) }
     fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
-        self.worker.as_ref().map(|w| w.completion_signal())
+        self.worker.as_ref().map(|w| w.completion_signal()).or_else(|| {
+            #[cfg(unix)]
+            { self.blk_proc.as_ref().map(|p| p.completion_signal()) }
+            #[cfg(not(unix))]
+            { None }
+        })
     }
     fn worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> { VirtioBlkMmio::worker_fds(self) }
     fn init_async(&mut self) { VirtioBlkMmio::init_async(self) }

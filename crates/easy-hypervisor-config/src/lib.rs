@@ -624,6 +624,12 @@ pub struct SandboxConfig {
     /// Enable the sandbox (Landlock + no_new_privs + seccomp denylist). Default false.
     #[serde(default)]
     pub strict: bool,
+    /// P5 device process isolation: run the virtio-blk I/O backend and the virtio-net host-side
+    /// backend (slirp / TCP forwarder / TAP) in dedicated child processes instead of threads in the
+    /// VMM process. Linux only; requires guest RAM backed by memfd (auto-selected for blk).
+    /// Default false (in-process remains the default for latency and the OS regression matrix).
+    #[serde(default)]
+    pub device_process: bool,
     /// Extra read-only paths to allow (beyond the built-in set: /dev/kvm, firmware, /usr/share,
     /// /etc/ld.so*, /proc, /sys, /dev/null/zero/urandom, config/work_dir/serial_log parents).
     #[serde(default)]
@@ -1790,6 +1796,11 @@ impl MachineConfig {
         if self.sandbox.strict {
             anyhow::bail!(
                 "sandbox.strict requires Linux Landlock/seccomp; not available on Windows (set [sandbox] strict = false)"
+            );
+        }
+        if self.sandbox.device_process {
+            anyhow::bail!(
+                "sandbox.device_process requires Unix domain sockets + memfd; not available on Windows (set [sandbox] device_process = false)"
             );
         }
         if self.tpm {

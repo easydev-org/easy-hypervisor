@@ -666,6 +666,12 @@ pub trait PciDeviceInfo: Send {
     /// Install the dedicated block worker (PCI virtio-blk). Default: ignore.
     #[cfg(feature = "dev-virtio-blk")]
     fn install_blk_worker(&mut self, _w: crate::virtio_blk_worker::BlkWorker) {}
+    /// P5: install the child-process virtio-blk backend (Unix only).
+    #[cfg(unix)]
+    fn install_blk_proc(&mut self, _p: crate::virtio_blk_worker::BackendProc) {}
+    /// P5: completion eventfd the reactor should watch for a child-process backend.
+    #[cfg(unix)]
+    fn blk_backend_notify_fd(&self) -> Option<crate::RawFd> { None }
 
     /// Kick eventfds that should be registered as KVM ioeventfds once the BAR is programmed:
     /// `(bar index, offset within the BAR, datamatch value, raw eventfd)`. Devices whose data plane

@@ -35,6 +35,9 @@ pub mod hv;
 pub mod hv_easyos;
 #[cfg(unix)]
 pub mod hv_kvm;
+/// SCM_RIGHTS fd-passing helpers for the device-process isolation boundary (P5).
+#[cfg(unix)]
+pub mod ipc_fd;
 #[cfg(windows)]
 pub mod hv_whpx;
 pub mod vp;
@@ -154,6 +157,9 @@ pub mod metrics;
 pub mod multiboot;
 pub mod pvh;
 pub mod net_forward;
+/// P5 device-process isolation for virtio-net (host-side backend child process).
+#[cfg(unix)]
+pub mod net_backend;
 pub mod share;
 pub mod snapshot;
 #[cfg(unix)]
@@ -426,6 +432,10 @@ pub struct MicroVm {
     /// Per-VM guest memory map (GPA -> HVA + backing fds) for vhost-user back-ends.
     #[allow(dead_code)]
     pub(crate) memory_map: Arc<crate::guest_mem::VmMemoryMap>,
+    /// P5 device process isolation (`[sandbox] device_process = true`): run the virtio-blk and
+    /// virtio-net host-side backends in dedicated child processes instead of threads.
+    #[allow(dead_code)]
+    pub(crate) device_process: bool,
     /// Backing store for the OVMF firmware region (slot 1), kept alive for the VM's lifetime.
     pub(crate) _fw_memory: Option<Arc<GuestMemoryMmap>>,
     /// Path of the OVMF variable-store (VARS) file, so the CFI pflash contents can be flushed back on
@@ -701,7 +711,14 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
     let mut memfd_for_map: Option<crate::RawFd> = None;
     #[cfg(not(unix))]
     let _ = &mut memfd_for_map;
-    let mem: GuestMemoryMmap = match config.memory.backend {
+    #[cfg(unix)]
+    let effective_backend = match config.memory.backend {
+        MemoryBackend::Anonymous if config.sandbox.device_process => MemoryBackend::Memfd,
+        b => b,
+    };
+    #[cfg(not(unix))]
+    let effective_backend = config.memory.backend;
+    let mem: GuestMemoryMmap = match effective_backend {
         MemoryBackend::Anonymous => GuestMemoryMmap::from_ranges(ranges)
             .map_err(|e| VmmError::Memory(e.to_string()))?,
         MemoryBackend::Memfd => {
@@ -824,7 +841,7 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
             .get_host_address(*addr)
             .map_err(|e| VmmError::Memory(format!("guest RAM host address: {e}")))?
             as u64;
-        let fd = match config.memory.backend {
+        let fd = match effective_backend {
             MemoryBackend::Anonymous => None,
             _ => memfd_for_map.and_then(|b| {
                 // SAFETY: b is a live owned fd; dup returns a new owned fd or -1.

@@ -133,6 +133,9 @@ pub struct VirtioPciBlk {
     /// worker via a KVM ioeventfd and the vCPU never blocks on disk I/O. Mirrors VirtioBlkMmio.
     #[cfg(feature = "dev-virtio-blk")]
     worker: Option<crate::virtio_blk_worker::BlkWorker>,
+    /// P5 device process isolation: backend child process instead of the thread worker.
+    #[cfg(unix)]
+    blk_proc: Option<crate::virtio_blk_worker::BackendProc>,
     /// Pending MSI to deliver when the worker completes a batch (taken by the run loop's
     /// drain_pci_msi). Separate from `pending_msi` so a worker completion never clobbers a BAR-write MSI.
     worker_msi: Option<(u64, u32)>,
@@ -226,6 +229,8 @@ impl VirtioPciBlk {
             legacy_cfg_vector: 0xffff,
             legacy_queue_vector: 0xffff,
             worker: None,
+            #[cfg(unix)]
+            blk_proc: None,
             worker_msi: None,
             worker_armed_seq: 0,
             irq_gen: 0,
@@ -373,10 +378,7 @@ impl PciDeviceInfo for VirtioPciBlk {
                     // MSI-X mode, the driver still reads it as part of the modern ISR handshake)
                     // once per completion; without this `poll_pci_dma` re-armed the MSI on EVERY
                     // vCPU exit after the first worker completion (per-exit signal_msi + kick_bsp).
-                    if let Some(w) = self.worker.as_ref() {
-                        let cur = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
-                        w.shared.acked_seq.store(cur, std::sync::atomic::Ordering::SeqCst);
-                    }
+                    self.ack_backend();
                 }
             }
             // NOTIFY reads as zero; anything else 0.
@@ -441,9 +443,15 @@ impl PciDeviceInfo for VirtioPciBlk {
         // (arming a used_seq counter); the run loop's drive_irq_lines calls us each pass to turn
         // an unacknowledged completion into an MSI-X message. With a worker installed, the notify
         // vmexit is bypassed by the KVM ioeventfd, so this is the only place the MSI is raised.
-        let Some(w) = self.worker.as_ref() else { return false; };
-        let seq = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
-        let pending = seq != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(unix)]
+        let seqs = self.backend_seq();
+        #[cfg(not(unix))]
+        let seqs: Option<(u32, u32)> = self.worker.as_ref().map(|w| (
+            w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst),
+            w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst),
+        ));
+        let Some((seq, acked)) = seqs else { return false; };
+        let pending = seq != acked;
         if !pending || seq == self.worker_armed_seq {
             return false;
         }
@@ -465,19 +473,31 @@ impl PciDeviceInfo for VirtioPciBlk {
         self.worker_fds()
     }
     fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
-        self.worker.as_ref().map(|w| w.completion_signal())
+        self.worker.as_ref().map(|w| w.completion_signal()).or_else(|| {
+            #[cfg(unix)]
+            { self.blk_proc.as_ref().map(|p| p.completion_signal()) }
+            #[cfg(not(unix))]
+            { None }
+        })
     }
     fn install_blk_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) {
         self.install_worker(w);
     }
+    #[cfg(unix)]
+    fn install_blk_proc(&mut self, p: crate::virtio_blk_worker::BackendProc) {
+        self.install_proc(p);
+    }
+    #[cfg(unix)]
+    fn blk_backend_notify_fd(&self) -> Option<crate::RawFd> {
+        self.blk_proc.as_ref().map(|p| p.notify_fd())
+    }
     fn pci_ioevent_specs(&self) -> Vec<(u8, u64, u32, crate::RawFd)> {
         // Works for both modern (BAR0 notify window at 0x1000) and transitional (BAR1 notify at
         // 0x1000) shapes; the worker only exists on raw disks with modern or transitional layout.
-        if self.worker.is_none() || self.legacy_mode {
+        if !self.has_backend() || self.legacy_mode {
             return Vec::new();
         }
-        let Some(w) = self.worker.as_ref() else { return Vec::new() };
-        let fd = match w.kick_fd() {
+        let fd = match self.kick_fd_backend() {
             Some(f) => f,
             None => return Vec::new(),
         };
@@ -495,26 +515,33 @@ impl PciDeviceInfo for VirtioPciBlk {
         self.irq_gen
     }
     fn direct_irq_targets(&self) -> Vec<Option<(u64, u32)>> {
-        if self.worker.is_none() {
+        if !self.has_backend() {
             return Vec::new();
         }
         vec![self.msix.msi_for_queue(0)]
     }
     fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<crate::RawFd> {
-        if q != 0 || self.worker.is_none() {
+        if q != 0 || !self.has_backend() {
             return None;
         }
-        let w = self.worker.as_ref()?;
         if on {
             if self.direct_irq_efd.is_none() {
                 self.direct_irq_efd = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK).ok();
             }
             let fd = self.direct_irq_efd.as_ref()?.as_raw_fd();
-            w.shared.direct_irq_fd.store(fd as i32, std::sync::atomic::Ordering::Release);
+            #[cfg(unix)]
+            if let Some(p) = self.blk_proc.as_ref() { p.set_direct_irq_fd(fd); }
+            if let Some(w) = self.worker.as_ref() {
+                w.shared.direct_irq_fd.store(fd as i32, std::sync::atomic::Ordering::Release);
+            }
             self.direct_irq_on = true;
             Some(fd)
         } else {
-            w.shared.direct_irq_fd.store(-1, std::sync::atomic::Ordering::Release);
+            #[cfg(unix)]
+            if let Some(p) = self.blk_proc.as_ref() { p.set_direct_irq_fd(-1); }
+            if let Some(w) = self.worker.as_ref() {
+                w.shared.direct_irq_fd.store(-1, std::sync::atomic::Ordering::Release);
+            }
             self.direct_irq_on = false;
             None
         }
@@ -697,11 +724,13 @@ impl VirtioPciBlk {
                 // the KVM ioeventfd and never reaches this vmexit path. If it does (worker installed
                 // but ioeventfd not registered yet / non-raw disk fallback), let the WORKER service
                 // the queue: just hand it the geometry and return, do not block the vCPU in disk I/O.
-                if qi == 0 && self.worker.is_some() {
+                if qi == 0 && self.has_backend() {
                     self.queues[0].last_avail = self.queues[0].last_avail;
                     if let Some(w) = self.worker.as_ref() {
                         self.set_geometry_to(w);
                     }
+                    #[cfg(unix)]
+                    self.publish_geom_proc();
                     return;
                 }
                 self.process_q(qi, mem);
@@ -782,7 +811,11 @@ impl VirtioPciBlk {
             CommonWrite::SetQueueSize(n) => {
                 let qi = self.qidx();
                 self.queues[qi].num = n.min(QUEUE_MAX);
-                if qi == 0 { if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); } }
+                if qi == 0 {
+                    if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); }
+                    #[cfg(unix)]
+                    self.publish_geom_proc();
+                }
             }
             CommonWrite::SetQueueReady(en) => {
                 let qi = self.qidx();
@@ -792,7 +825,11 @@ impl VirtioPciBlk {
                 } else {
                     self.queues[qi] = Queue::default();
                 }
-                if qi == 0 { if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); } }
+                if qi == 0 {
+                    if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); }
+                    #[cfg(unix)]
+                    self.publish_geom_proc();
+                }
             }
             CommonWrite::SetQueueMsixVector(v) => {
                 let qi = self.qidx();
@@ -807,7 +844,11 @@ impl VirtioPciBlk {
                 let (mut d, mut a, mut u) = (self.queues[qi].desc, self.queues[qi].avail, self.queues[qi].used);
                 pc::apply_queue_addr(&mut d, &mut a, &mut u, which, high, word);
                 self.queues[qi].desc = d; self.queues[qi].avail = a; self.queues[qi].used = u;
-                if qi == 0 { if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); } }
+                if qi == 0 {
+                    if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); }
+                    #[cfg(unix)]
+                    self.publish_geom_proc();
+                }
             }
             CommonWrite::None => {}
         }
@@ -899,6 +940,58 @@ impl VirtioPciBlk {
         self.disk.raw_fd().map(|fd| (fd, self.disk.raw_fd_direct()))
     }
 
+    /// True when an async backend (thread worker or P5 child process) owns the queue.
+    fn has_backend(&self) -> bool {
+        self.worker.is_some() || {
+            #[cfg(unix)] { self.blk_proc.is_some() }
+            #[cfg(not(unix))] { false }
+        }
+    }
+
+    /// P5: attach the child-process backend and push the current queue geometry to it.
+    #[cfg(unix)]
+    pub fn install_proc(&mut self, p: crate::virtio_blk_worker::BackendProc) {
+        self.set_geometry_to_proc(&p);
+        self.blk_proc = Some(p);
+    }
+    #[cfg(unix)]
+    fn set_geometry_to_proc(&self, p: &crate::virtio_blk_worker::BackendProc) {
+        let q = &self.queues[0];
+        p.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);
+    }
+    #[cfg(unix)]
+    fn publish_geom_proc(&self) {
+        if let Some(p) = self.blk_proc.as_ref() { self.set_geometry_to_proc(p); }
+    }
+
+    #[cfg(unix)]
+    fn backend_seq(&self) -> Option<(u32, u32)> {
+        if let Some(p) = self.blk_proc.as_ref() {
+            return Some((
+                p.ctrl_used_seq(),
+                p.ctrl_acked_seq(),
+            ));
+        }
+        self.worker.as_ref().map(|w| (
+            w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst),
+            w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst),
+        ))
+    }
+    fn kick_fd_backend(&self) -> Option<crate::RawFd> {
+        if let Some(w) = self.worker.as_ref() { return w.kick_fd(); }
+        #[cfg(unix)]
+        if let Some(p) = self.blk_proc.as_ref() { return p.kick_fd(); }
+        None
+    }
+    fn ack_backend(&self) {
+        if let Some(w) = self.worker.as_ref() {
+            let cur = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
+            w.shared.acked_seq.store(cur, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(unix)]
+        if let Some(p) = self.blk_proc.as_ref() { p.ack_completions(); }
+    }
+
     /// Attach the dedicated block worker and push the current queue geometry to it.
     pub fn install_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) {
         self.set_geometry_to(&w);
@@ -929,6 +1022,8 @@ impl VirtioPciBlk {
         if let Some(w) = self.worker.as_ref() {
             w.shared.direct_irq_fd.store(-1, std::sync::atomic::Ordering::Release);
         }
+        #[cfg(unix)]
+        if let Some(p) = self.blk_proc.as_ref() { p.set_direct_irq_fd(-1); }
         self.direct_irq_on = false;
         self.irq_gen = self.irq_gen.wrapping_add(1);
         let _ = self.disk.sync();

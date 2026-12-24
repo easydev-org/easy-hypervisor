@@ -160,6 +160,12 @@ pub trait MmioVirtio: Send {
     /// Install a dedicated async block worker (virtio-blk only; other devices ignore it). Default: none.
     #[cfg(feature = "dev-virtio-blk")]
     fn install_worker(&mut self, _w: crate::virtio_blk_worker::BlkWorker) {}
+    /// P5: install the child-process virtio-blk backend (Unix only).
+    #[cfg(unix)]
+    fn install_blk_proc(&mut self, _p: crate::virtio_blk_worker::BackendProc) {}
+    /// P5: completion eventfd the reactor should watch for a child-process backend.
+    #[cfg(unix)]
+    fn blk_backend_notify_fd(&self) -> Option<crate::RawFd> { None }
 }
 
 /// Find the registry entry whose `[base, base+VIRTIO_MMIO_WINDOW)` contains `addr`, returning

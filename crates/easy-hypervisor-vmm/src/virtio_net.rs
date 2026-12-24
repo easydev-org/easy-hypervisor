@@ -150,6 +150,11 @@ pub struct VirtioNetMmio {
     /// P1-3 completion future: fired from the per-VM wake callback when a host producer (slirp/
     /// forwarder/TAP reader) has queued a frame, so the reactor can await it in `select!`.
     completion: crate::defer::EventSignal,
+    /// P5 device process isolation: when `Some`, TX frames go to a child backend process
+    /// (`ehyp net-backend`, running slirp + TCP forwarder + optional TAP) and RX frames come back
+    /// from it; the in-process slirp/forwarder/tap above stay unused.
+    #[cfg(unix)]
+    net_proc: Option<crate::net_backend::NetBackendProc>,
 }
 
 impl VirtioNetMmio {
@@ -179,7 +184,16 @@ impl VirtioNetMmio {
             slirp: crate::slirp::Slirp::new(GATEWAY_MAC),
             mac: MAC,
             completion: crate::defer::EventSignal::new(),
+            #[cfg(unix)]
+            net_proc: None,
         }
+    }
+
+    /// P5: route the host-side data plane to a child backend process (mutually exclusive with the
+    /// in-process slirp/forwarder/tap).
+    #[cfg(unix)]
+    pub fn set_net_process(&mut self, p: crate::net_backend::NetBackendProc) {
+        self.net_proc = Some(p);
     }
 
     /// Enable the in-process TCP forwarder for guest connections to 10.0.2.2:`host_port` -> host
@@ -216,6 +230,10 @@ impl VirtioNetMmio {
 
     /// Completion future fired whenever a host producer queues data for the guest (P1-3).
     pub fn completion_signal(&self) -> crate::defer::EventSignal {
+        #[cfg(unix)]
+        if let Some(p) = self.net_proc.as_ref() {
+            return p.completion_signal();
+        }
         self.completion.clone()
     }
 
@@ -493,6 +511,20 @@ impl VirtioNetMmio {
                             tracing::debug!(fwd=self.forwarder.is_some(), sport=u16::from_be_bytes([t[0],t[1]]), dport, dst=format!("{}.{}.{}.{}",ip[16],ip[17],ip[18],ip[19]), flags=t[13], "TX TCP");
                         }
                     }
+                }
+                #[cfg(unix)]
+                if let Some(p) = self.net_proc.as_ref() {
+                    let handled = p.tx_frame(&frame);
+                    let frames = p.take_rx();
+                    for f in frames { self.rx_pending.push_back(f); }
+                    if !handled {
+                        // The child has no TAP (slirp/forwarder run in the child); the parent only
+                        // answers gateway-local ARP/DHCP so the guest can configure its interface.
+                        if let Some(reply) = self.respond(&frame) {
+                            self.rx_pending.push_back(reply);
+                        }
+                    }
+                    return Some(0);
                 }
                 #[allow(unused_mut)]
                 let mut tap_handled = false;
@@ -889,6 +921,20 @@ impl VirtioNetMmio {
     /// isn't transmitting. Returns true if any frame was queued.
     pub fn pump_forwarder<M: GuestMem>(&mut self, mem: &M) -> bool {
         let mut any = false;
+        #[cfg(unix)]
+        if let Some(p) = self.net_proc.as_ref() {
+            let frames = p.take_rx();
+            if !frames.is_empty() {
+                any = true;
+                for f in frames {
+                    self.rx_pending.push_back(f);
+                }
+            }
+            if any {
+                self.pump_all_rx(mem);
+            }
+            return any;
+        }
         let tcp_frames = match self.forwarder.as_mut() {
             Some(f) => f.pump(),
             None => Vec::new(),
@@ -932,6 +978,10 @@ impl VirtioNetMmio {
     /// real TAP would never reach the guest (MEASURED: macOS bake over TAP sat at the desktop with
     /// the agent never connecting because pump_tap_rx was skipped).
     pub fn tap_rx_pending(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(p) = self.net_proc.as_ref() {
+            return p.rx_pending();
+        }
         self.rx_inbox
             .as_ref()
             .map(|i| !i.lock().unwrap_or_else(|e| e.into_inner()).is_empty())

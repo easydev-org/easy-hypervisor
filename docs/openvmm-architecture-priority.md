@@ -19,7 +19,7 @@
 | 异步设备 I/O（`read_io(..).await`、`Defer/PollToken`、`PollDevice`） | 骨架已有：`vp.rs` 的 `run_vp_async*`、`defer.rs` 的 `IoResult::Defer/PollToken/EventSignal`、`cpuio.rs`；**BSP/AP 主路径已切到 `run_vp_async_borrowed` + 事件驱动 reactor**（无 1 ms 兜底踢）；virtio-blk io_uring worker 完成时 signal `EventSignal`，reactor 在 `tokio::select!` 中 await（`blk_any_signal`） | 剩余：net/gpu 的完成 future 化（可选结构优化） |
 | 进程沙箱（prepare/spawn/apply/tighten：mount ns、user/ipc/net ns、Landlock、cap drop、no_new_privs、seccomp） | 只有 `--seccomp` 的 opt-in denylist（`seccomp.rs`），无 namespace / Landlock / cap drop | 无文件系统边界、无 netns 隔离 |
 | 多 VM 控制面（`WorkerHost` + per-worker 进程） | `serve --multi` 已有 control daemon + 每 VM `supervise`→`run` 两层子进程 + 每 VM 独立 `ingress.sock`（本次完成） | 层数多（leader→supervise→run）、控制面协议仍是 ad-hoc JSON |
-| 设备 worker 进程化（OpenHCL 目前只做 TPM） | `virtio_blk_worker.rs` 是线程级 io_uring worker；TPM 已是独立的 swtpm 进程 | 进程化只对 TPM/块等少数点有意义 |
+| 设备 worker 进程化（OpenHCL 目前只做 TPM） | **P5 可选进程边界已实现**（`[sandbox] device_process = true`，Linux）：virtio-blk 的 io_uring worker 跑在 `ehyp blk-backend` 子进程（磁盘 fd / guest-kick / 完成 eventfd / 控制页 memfd / guest-RAM memfd 经 SCM_RIGHTS 传入，子进程 MAP_SHARED 同地址映射直接读写 guest RAM 与 used ring，父进程保留传输/MSI-X/中断）；virtio-net 的 host 侧后端（slirp + TCP forwarder + TAP）跑在 `ehyp net-backend` 子进程（SOCK_SEQPACKET 传 Ethernet 帧，网关 ARP/DHCP 仍在父进程以兼容 in-process 行为）。默认仍在进程内（延迟 + 20 OS 回归），TPM 仍是 swtpm 独立进程 | 已覆盖 blk/net 可切换；未做跨进程设备快照状态合并（子进程随 VM 生命周期存亡） |
 | 快照 / 热恢复 | `snapshot.rs`（`EESNAP03`：BSP+AP、irqchip/PIT、设备状态含 AHCI/NVMe/xHCI/virtio/vhost-user、RAM）；q35 2 vCPU 实测可恢复；热重启已接入 `supervise` | 仅剩 leader 直接 fork `run` 减少一层（可选） |
 | 点对点跨主机 mesh | 无 | 当前单机不需要 |
 
@@ -121,11 +121,15 @@ launch vm1 → list → state(running) → inspect(设备/vCPU) → stop，guest
 
 > **状态：已完成（v3，`02ef7ee`）**：多 vCPU + irqchip/PIT + 设备状态 + vhost-user 设备
 > 状态（quiesce/resume、DEVICE_STATE）+ PCI 设备 BAR/command。
-### P5 — 设备进程隔离扩展到 virtio-blk / net（长线，按收益触发）
+### P5 — 设备进程隔离扩展到 virtio-blk / net（**已实现可选边界**）
 
-- 仅在 P2/P3 完成后、且有安全或故障隔离诉求时做。
-- 参考 OpenVMM `chipset_device_worker` 的代理形状：主进程转发 MMIO/PIO/PCI config 到 worker，guest 内存用共享 memfd，资源用 `SCM_RIGHTS` 传 eventfd；设备状态走 P4 的 save/restore。
-- 代价：每次 I/O 多一次进程/调度跳转；对桌面和 20 OS 回归的延迟敏感，因此默认进程内，仅 TPM 和可选的块设备 worker 可切换。
+- **状态（2026-12-24 完成）**：`[sandbox] device_process = true`（默认 off，Linux）把两个设备的数据面后端移到子进程：
+  - **virtio-blk**（`virtio_blk_worker::spawn_process` / `ehyp blk-backend`）：共享 `service_ring` io_uring 引擎；父进程通过 `SOCK_SEQPACKET` + `SCM_RIGHTS` 传磁盘 fd、kick eventfd、完成 eventfd、控制页 memfd（`used_seq`/`acked_seq`/`direct_irq`）、guest-RAM memfd；子进程用 `MAP_SHARED|MAP_FIXED` 在父进程相同 HVA 映射 guest RAM 直接完成 IO 并写 used ring，完成经控制页/eventfd/可选 direct irqfd 通知父进程。PCI（modern/transitional）与 mmio 两条路径都接。
+  - **virtio-net**（`net_backend::spawn_process` / `ehyp net-backend`）：slirp + TCP forwarder + 可选 TAP 及其 reader 线程全在子进程；父子用 `SOCK_SEQPACKET` 传 Ethernet 帧；父进程只保留 virtqueue 传输/中断和网关本地 ARP/DHCP 应答（与 in-process slirp 行为一致）。guest RAM 走 memfd（`device_process` 时 anonymous 自动切 memfd）。
+  - guest RAM：`device_process` 时匿名内存自动改用 memfd（不改用户配置）。
+- **实测（kvmdev-async）**：q35+OVMF FileOS Linux `login=1`，日志同时有 `pci net backend running in isolated child process` 与 `pci blk backend running in isolated child process`；microvm 双后端子进程启动、`BENCHREADY`；`vun-initrd.cpio.gz` 下 `ping 10.0.2.2` 2/2 0% loss；真实 TAP 模式（`vun-tap0`）`ping 10.0.3.1` 2/2 0% loss；`ipc_fd` 单测覆盖 SCM_RIGHTS 传 fd + 无 fd payload。workspace 全过、release 0 warning、Windows check 通过。
+- **代价/边界**：每次 I/O 多一次进程/调度跳转，默认仍在进程内（延迟 + 20 OS 回归敏感）；子进程生命周期随 VM，不参与快照状态合并；带 virtio-iommu 的 blk 保持线程 worker。
+- 参考 OpenVMM `chipset_device_worker` 的代理形状：主进程保持 MMIO/PIO/PCI config，guest 内存用共享 memfd，资源用 `SCM_RIGHTS`；后续可把 worker 状态并入 P4 save/restore。
 
 ---
 

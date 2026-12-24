@@ -437,8 +437,36 @@ pub(crate) fn build_virtio_devices(
                 nd.configure_slirp(&fwds, dns);
             }
             nd.set_wake(wake_arc.clone());
+            // P5 device process isolation: when `[sandbox] device_process = true`, the host-side
+            // network backend (slirp + TCP forwarder + optional TAP) runs in a child process; the
+            // in-process slirp/forwarder/tap configured above is then unused.
+            #[cfg(unix)]
+            if config.sandbox.device_process && !(ncfg.up && !ncfg.tap.is_empty() && false) {
+                match crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward) {
+                    Ok(ft) => {
+                        let primary = ft;
+                        let cfg_nb = crate::net_backend::NetBackendConfig {
+                            mac,
+                            forward: primary.clone(),
+                            forward_port: crate::net_forward::DEFAULT_REVERSE_PORT,
+                            extras: Vec::new(),
+                            slirp_forwards: ncfg.forward.iter().filter_map(|f| crate::slirp::PortForward::parse(f).ok()).collect(),
+                            dns: ncfg.dns.as_ref().and_then(|d| d.parse::<std::net::Ipv4Addr>().ok()).map(|ip| std::net::SocketAddr::from((ip, 53))),
+                            tap: if ncfg.up && !ncfg.tap.is_empty() { Some(ncfg.tap.clone()) } else { None },
+                        };
+                        match crate::net_backend::spawn_process(&cfg_nb, wake_arc.clone()) {
+                            Ok(p) => {
+                                tracing::info!(pid = p.pid, "net backend running in isolated child process");
+                                nd.set_net_process(p);
+                            }
+                            Err(e) => tracing::warn!(err = %e, "net backend process spawn failed; using in-process backend"),
+                        }
+                    }
+                    Err(e) => tracing::warn!(err = %e, "net backend process: bad agent forward; using in-process backend"),
+                }
+            }
             tracing::info!(mac = %format_mac(&mac), tap = %ncfg.tap, "virtio-net MAC");
-            if ncfg.up && !ncfg.tap.is_empty() {
+            if ncfg.up && !ncfg.tap.is_empty() && !(cfg!(unix) && config.sandbox.device_process) {
                 // REAL TAP: open the host interface and start the RX reader thread. The reader pushes
                 // frames into an inbox and wakes the vCPU; the run loop drains it in drive_irq_lines.
                 #[cfg(unix)]
