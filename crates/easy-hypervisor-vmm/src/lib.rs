@@ -66,6 +66,8 @@ pub mod vnc;
 pub mod smbios;
 #[cfg(feature = "dev-virtio-blk")]
 pub mod virtio_pci_blk;
+#[cfg(feature = "dev-virtio-blk")]
+pub(crate) mod virtio_pci_blk_proto;
 #[cfg(feature = "dev-virtio-blk-legacy")]
 pub mod virtio_pci_blk_legacy;
 #[cfg(feature = "dev-virtio-gpu")]

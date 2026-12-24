@@ -18,31 +18,10 @@ use crate::pci::{Bar, PciDevice, PciDeviceInfo};
 use crate::virtio_pci_common::{
     self as pc, CommonCfg, CommonWrite, MsixEntry, MsixState, QueueSnap,
 };
-use crate::virtio_ring;
 use crate::hv::GuestMem;
 
 
-const SECTOR: u64 = 512;
-
-// virtio-blk feature bits (same set as the mmio transport).
-const BLK_F_SEG_MAX: u32 = 2;
-const BLK_F_GEOMETRY: u32 = 4;
-const BLK_F_BLK_SIZE: u32 = 6;
-const BLK_F_FLUSH: u32 = 9;
-const BLK_F_TOPOLOGY: u32 = 10;
-const BLK_F_DISCARD: u32 = 13;
-const BLK_F_CONFIG_WCE: u32 = 11;
-const VIRTIO_F_INDIRECT_DESC: u32 = 28;
-
-const VIRTIO_BLK_T_IN: u32 = 0;
-const VIRTIO_BLK_T_OUT: u32 = 1;
-const VIRTIO_BLK_T_FLUSH: u32 = 4;
-const VIRTIO_BLK_T_DISCARD: u32 = 11;
-const VIRTIO_BLK_T_GET_ID: u32 = 8;
-
-const VIRTQ_DESC_F_NEXT: u16 = 1;
-const VIRTQ_DESC_F_WRITE: u16 = 2;
-const VIRTQ_DESC_F_INDIRECT: u16 = 4;
+use crate::virtio_pci_blk_proto::{self as proto, Desc, SECTOR};
 
 // BAR0 layout: TRANSITIONAL device — serves BOTH the legacy virtio-0.9.5 window (0x00..) that
 // OVMF's VirtioPciDeviceDxe and illumos require (they reject modern-only ids 0x1040+), AND the
@@ -72,14 +51,6 @@ const MSIX_PBA_SIZE: u64 = 0x1000;
 const MSIX_BAR_SIZE: u64 = MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE;
 
 const QUEUE_MAX: u16 = 128;
-
-#[derive(Clone, Copy, Default)]
-struct Desc {
-    addr: u64,
-    len: u32,
-    flags: u16,
-    next: u16,
-}
 
 #[derive(Default, Clone, Copy)]
 struct Queue {
@@ -197,33 +168,11 @@ impl VirtioPciBlkLegacy {
     }
 
     fn device_features(&self) -> u32 {
-        match self.device_feature_select {
-            0 => {
-                (1u32 << BLK_F_SEG_MAX)
-                    | (1u32 << BLK_F_GEOMETRY)
-                    | (1u32 << BLK_F_BLK_SIZE)
-                    | (1u32 << BLK_F_FLUSH)
-                    | (1u32 << BLK_F_TOPOLOGY)
-                    | (1u32 << VIRTIO_F_INDIRECT_DESC)
-                    | (1u32 << BLK_F_DISCARD)
-                    | (1u32 << BLK_F_CONFIG_WCE)
-            }
-            1 => 1, // VIRTIO_F_VERSION_1
-            _ => 0,
-        }
+        proto::device_features(self.device_feature_select, 1, false, false)
     }
 
     fn device_config_bytes(&self) -> Vec<u8> {
-        // Same struct virtio_blk_config layout as the mmio transport.
-        let mut c = vec![0u8; 48];
-        c[0..8].copy_from_slice(&self.capacity_sectors.to_le_bytes());
-        c[12..16].copy_from_slice(&126u32.to_le_bytes()); // seg_max
-        c[20..24].copy_from_slice(&512u32.to_le_bytes()); // blk_size
-        c[32] = if self.wce { 1 } else { 0 };
-        c[36..40].copy_from_slice(&32768u32.to_le_bytes()); // max_discard_sectors
-        c[40..44].copy_from_slice(&1u32.to_le_bytes()); // max_discard_seg
-        c[44..48].copy_from_slice(&1u32.to_le_bytes()); // discard_sector_alignment
-        c
+        proto::device_config_bytes(self.capacity_sectors, self.wce, 0)
     }
 }
 
@@ -619,11 +568,8 @@ impl VirtioPciBlkLegacy {
             CommonWrite::SetDeviceFeatureSelect(v) => self.device_feature_select = v,
             CommonWrite::SetDriverFeatureSelect(v) => self.guest_feature_select = v,
             CommonWrite::SetDriverFeatures { word, .. } => {
-                if self.guest_feature_select == 0 {
-                    self.driver_features = (self.driver_features & !0xffff_ffff) | word as u64;
-                } else {
-                    self.driver_features = (self.driver_features & 0xffff_ffff) | ((word as u64) << 32);
-                }
+                self.driver_features =
+                    proto::apply_driver_features(self.driver_features, self.guest_feature_select, word);
             }
             CommonWrite::SetDeviceStatus(v) => {
                 self.device_status = v;
@@ -654,16 +600,8 @@ impl VirtioPciBlkLegacy {
         }
     }
 
-    /// Legacy 0.9.5 device features (blk bitmask, no modern-only VERSION_1 bit 32).
     fn legacy_device_features(&self) -> u64 {
-        // Legacy low-32 feature set = the modern blk feature bits (VERSION_1 is bit 32, not legacy).
-        (1u64 << BLK_F_SEG_MAX)
-            | (1u64 << BLK_F_GEOMETRY)
-            | (1u64 << BLK_F_BLK_SIZE)
-            | (1u64 << BLK_F_FLUSH)
-            | (1u64 << BLK_F_TOPOLOGY)
-            | (1u64 << BLK_F_DISCARD)
-            | (1u64 << BLK_F_CONFIG_WCE)
+        proto::legacy_device_features()
     }
 
     fn legacy_read(&mut self, offset: u64, data: &mut [u8]) {
@@ -681,73 +619,8 @@ impl VirtioPciBlkLegacy {
     }
 
 
-    fn read_desc<M: GuestMem>(&self, mem: &M, idx: u16) -> Desc {
-        let base = self.queue.desc + (idx as u64) * 16;
-        let mut b = [0u8; 16];
-        mem.read_bytes(base, &mut b).ok();
-        Desc {
-            addr: virtio_ring::le_u64(&b, 0).unwrap_or(0),
-            len: virtio_ring::le_u32(&b, 8).unwrap_or(0),
-            flags: virtio_ring::le_u16(&b, 12).unwrap_or(0),
-            next: virtio_ring::le_u16(&b, 14).unwrap_or(0),
-        }
-    }
-
     fn collect_chain<M: GuestMem>(&self, mem: &M, head: u16) -> Vec<Desc> {
-        let mut chain = Vec::new();
-        let mut idx = head;
-        let mut guard = 0;
-        loop {
-            guard += 1;
-            if guard > 512 {
-                break;
-            }
-            let d = self.read_desc(mem, idx);
-            if d.flags & VIRTQ_DESC_F_INDIRECT != 0 {
-                // The indirect descriptor points at an array of count = len/16 descriptors. The
-                // USED entries form a chain starting at index 0 and are linked by NEXT; the
-                // remaining array slots are unused garbage. Walk the chain (do NOT push all
-                // count slots -- that fed unused entries to the block I/O path as bogus data
-                // descriptors and corrupted large transfers such as savecore's core dump).
-                let count = (d.len / 16) as u16;
-                let mut j: u16 = 0;
-                let mut inner_guard = 0;
-                loop {
-                    inner_guard += 1;
-                    if inner_guard > count || chain.len() >= 512 {
-                        break;
-                    }
-                    let mut b = [0u8; 16];
-                    if mem
-                        .read_bytes(d.addr + (j as u64) * 16, &mut b)
-                        .is_err()
-                    {
-                        break;
-                    }
-                    let e = Desc {
-                        addr: virtio_ring::le_u64(&b, 0).unwrap_or(0),
-                        len: virtio_ring::le_u32(&b, 8).unwrap_or(0),
-                        flags: virtio_ring::le_u16(&b, 12).unwrap_or(0),
-                        next: virtio_ring::le_u16(&b, 14).unwrap_or(0),
-                    };
-                    chain.push(e);
-                    if e.flags & VIRTQ_DESC_F_NEXT == 0 {
-                        break;
-                    }
-                    j = e.next;
-                    if j >= count {
-                        break;
-                    }
-                }
-                break;
-            }
-            chain.push(d);
-            if d.flags & VIRTQ_DESC_F_NEXT == 0 {
-                break;
-            }
-            idx = d.next;
-        }
-        chain
+        proto::collect_chain(mem, self.queue.desc, head)
     }
 
     fn process<M: GuestMem>(&mut self, mem: &M) {
@@ -818,110 +691,16 @@ impl VirtioPciBlkLegacy {
 
     fn handle_chain<M: GuestMem>(&mut self, mem: &M, head: u16) -> u32 {
         let chain = self.collect_chain(mem, head);
-        if chain.len() < 2 {
-            return 0;
-        }
-        let mut hdr = [0u8; 16];
-        mem.read_bytes(chain[0].addr, &mut hdr).ok();
-        let Some(req_type) = virtio_ring::le_u32(&hdr, 0) else {
-            return 0;
-        };
-        let Some(sector) = virtio_ring::le_u64(&hdr, 8) else {
-            return 0;
-        };
-        let Some(status_desc) = chain.last().copied() else {
-            return 0;
-        };
         if crate::envcfg::flag("EHYP_TRACE_LEGACY_BLK") {
-            eprintln!("VBLK_REQ type={} sector={} chain={} status_desc_addr={:#x} len={}", req_type, sector, chain.len(), status_desc.addr, status_desc.len);
+            eprintln!("VBLK_REQ chain={} head={}", chain.len(), head);
             for (di, d) in chain.iter().enumerate() {
                 eprintln!("VBLK_DESC[{}] addr={:#x} len={} flags={:#x} next={}", di, d.addr, d.len, d.flags, d.next);
             }
         }
-        let data_descs = &chain[1..chain.len() - 1];
-        let mut status: u8 = 0;
-        match req_type {
-            VIRTIO_BLK_T_IN => {
-                let mut off = sector * SECTOR;
-                for d in data_descs {
-                    let mut buf = vec![0u8; d.len as usize];
-                    if self.disk.read_at(&mut buf, off).is_err() {
-                        status = 1;
-                        break;
-                    }
-                    let _ = mem.write_bytes(d.addr, &buf);
-                    off += d.len as u64;
-                }
-            }
-            VIRTIO_BLK_T_OUT => {
-                let mut off = sector * SECTOR;
-                for d in data_descs {
-                    let mut buf = vec![0u8; d.len as usize];
-                    let _ = mem.read_bytes(d.addr, &mut buf);
-                    if self.disk.write_at(&buf, off).is_err() {
-                        status = 1;
-                        break;
-                    }
-                    off += d.len as u64;
-                }
-            }
-            VIRTIO_BLK_T_FLUSH => {
-                let _ = self.disk.sync();
-            }
-            VIRTIO_BLK_T_DISCARD => {
-                
-                for d in data_descs {
-                    let n = (d.len / 16) as usize;
-                    for i in 0..n {
-                        let mut rec = [0u8; 16];
-                        if mem
-                            .read_bytes(d.addr + (i as u64) * 16, &mut rec)
-                            .is_err()
-                        {
-                            break;
-                        }
-                        let Some(sec) = virtio_ring::le_u64(&rec, 0) else {
-                            break;
-                        };
-                        let Some(num) = virtio_ring::le_u32(&rec, 8) else {
-                            break;
-                        };
-                        // Best-effort discard; the Disk backend holes-punches or ignores. qcow2 keeps
-                        // its allocation map consistent; raw fallocates PUNCH_HOLE.
-                        let _ = self.disk.discard(sec * SECTOR, num as u64 * SECTOR);
-                    }
-                }
-            }
-            VIRTIO_BLK_T_GET_ID => {
-                // Return a 20-byte device serial (virtio-blk spec: max 20 bytes, no NUL required).
-                // FreeBSD's vtblk calls this during attach; returning UNSUPP makes it log
-                // "error getting device identifier" and (in some paths) retry. Give it a stable id.
-                if let Some(d) = data_descs.first() {
-                    let id = b"easy-hypervisor-vblk0";
-                    let mut buf = vec![0u8; d.len as usize];
-                    let n = id.len().min(buf.len());
-                    buf[..n].copy_from_slice(&id[..n]);
-                    let _ = mem.write_bytes(d.addr, &buf);
-                }
-            }
-            _ => status = 2,
-        }
-        if status_desc.flags & VIRTQ_DESC_F_WRITE != 0 {
-            let _ = mem.write_obj(status, status_desc.addr);
-        }
-        // The used-ring "len" is the number of bytes written INTO the guest's writable descriptors:
-        // the data-in bytes for VIRTIO_BLK_T_IN plus the 1 status byte. For a data-out request
-        // (T_OUT) the driver wrote its own data, so only the status byte is reported back. The old
-        // code returned 1 for T_OUT and T_IN-with-1-descriptor-equally fine, but returned 0 for
-        // any zero-length T_IN; matching qemu keeps Windows' viostor used-ring accounting correct.
-        let data_in: u32 = if req_type == VIRTIO_BLK_T_IN {
-            data_descs.iter().map(|d| d.len).sum::<u32>()
-        } else {
-            0
-        };
-        data_in + 1
+        proto::serve_chain(mem, self.disk.as_mut(), &chain)
     }
 }
+
 
 
 impl VirtioPciBlkLegacy {

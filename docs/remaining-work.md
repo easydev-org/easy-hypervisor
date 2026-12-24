@@ -74,8 +74,13 @@
 >    `virtio_pci_net`、`virtio_pci_gpu` 与 `VirtioPci<D>` 五处全部改用它，删掉各自重复的 5–10 个字段与
 >    手写 `msi_for`/`config_read`/`config_write`/`take_pending_msi`；单测覆盖 cap 读写/enable/function mask/
 >    BAR 往返/reset。仍各自保留的：各设备自有 BAR 布局与 legacy/transitional 特例（blk-legacy 的 0x98 cap 链、
->    net 的 transitional/legacy I/O 窗口、gpu 的 BAR4 MSI-X + DISPI/legacy VGA）；验收：workspace 425 tests、
->    release 0 warning、Windows check 通过；kvmdev-async q35+OVMF Linux login=1、microvm BENCHREADY。
+>    net 的 transitional/legacy I/O 窗口、gpu 的 BAR4 MSI-X + DISPI/legacy VGA）。
+>    **blk 协议合并（完成）**：新增 `virtio_pci_blk_proto.rs` 统一两份 blk 的 feature words/config 字节镜像/
+>    driver-features 应用/descriptor 链（含 indirect）/请求执行（IN/OUT/FLUSH/DISCARD/GET_ID，零拷贝读入），
+>    `virtio_pci_blk` 与 `virtio_pci_blk_legacy` 不再各自保留 `collect_chain`/`handle_chain`/config 逻辑；
+>    两份 transport 仍各自保留 BAR 布局、0x98 cap 链 + PBA 0x800、legacy I/O 窗口与 snapshot 字节格式；
+>    验收：workspace 425 tests、release 0 warning、Windows check 通过；kvmdev-async q35+OVMF Linux login=1
+>    （`virtio-blk-legacy` 与默认 modern 均验证）。
 > 9. **设备 I/O async 收尾（P1-3，blk 完成 future 已接入，见下 Round 18）**：`virtio-blk` io_uring worker
 >    在完成批次后 signal `defer::EventSignal`，run-loop reactor 在 `tokio::select!` 中 await 该 future（与
 >    wake eventfd/io_uring fd 并列）；剩余 net/gpu 的 future await 按需再做。
