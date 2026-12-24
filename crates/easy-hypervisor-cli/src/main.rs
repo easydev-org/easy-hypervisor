@@ -13,6 +13,7 @@ mod daemon;
 mod png;
 mod input_map;
 mod agent_service;
+mod ctrl;
 mod ipc;
 mod sandbox;
 mod seccomp;
@@ -139,6 +140,8 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     let mut fork = false;
     let mut multi = false;
     let mut seccomp = false;
+    let mut ctrl_listen: Option<String> = None;
+    let mut ctrl_token = String::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -149,6 +152,13 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("--listen needs a value"))?
             }
             "--seccomp" => seccomp = true,
+            // ehctrl cloud-desktop WebSocket listener (GET /ctrl + /ctrl-ui) for this VM's devices.
+            "--ctrl-listen" => {
+                ctrl_listen = Some(it.next().ok_or_else(|| anyhow::anyhow!("--ctrl-listen needs a value"))?)
+            }
+            "--ctrl-token" => {
+                ctrl_token = it.next().ok_or_else(|| anyhow::anyhow!("--ctrl-token needs a value"))?
+            }
             // Fault isolation: run the VM in a separate child process (leader + child), so a VM/device
             // crash cannot take down the HTTP control plane. The VM commands route to the child.
             "--fork" => fork = true,
@@ -333,8 +343,35 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
         });
     }
 
-    let d = daemon::Daemon::serve(&listen, control)?;
+    let d = daemon::Daemon::serve(&listen, control.clone())?;
     tracing::info!(addr = %d.addr, "easy-hypervisor serve: control API listening (POST /api/command, GET /api/state, /api/screen.png)");
+    // ehctrl cloud-desktop control protocol: WebSocket at /ctrl (+ minimal UI at /ctrl-ui), served
+    // on the dedicated --ctrl-listen address (in-process VM only; --fork/--multi have no local VM).
+    if let Some(ctrl_addr) = ctrl_listen.as_deref() {
+        match &control {
+            Some(ctl) => {
+                let backend = std::sync::Arc::new(ctrl::VmBackend::from_control(
+                    ctl,
+                    config
+                        .as_ref()
+                        .map(|c| format!("{:?}", c.machine).to_lowercase())
+                        .unwrap_or_else(|| "easy-hypervisor".to_string()),
+                ));
+                let cfg = easy_hypervisor_vmm::ctrl::CtrlConfig {
+                    control_token: ctrl_token.clone(),
+                    server_name: "easy-hypervisor".to_string(),
+                    tile: 64,
+                    default_fps: 30,
+                    default_bitrate: 8_000_000,
+                };
+                match ctrl::spawn_ctrl_listener(ctrl_addr, backend, cfg) {
+                    Ok(a) => tracing::info!(addr = %a, "ehctrl control listener (ws /ctrl, UI /ctrl-ui)"),
+                    Err(e) => tracing::warn!(err = %e, addr = %ctrl_addr, "ehctrl listener bind failed"),
+                }
+            }
+            None => tracing::warn!("--ctrl-listen given but no in-process VM (--fork/--multi): ehctrl not started"),
+        }
+    }
     tracing::info!("ready");
     // Serve until SIGTERM/SIGINT. A running VM is stopped cleanly by the signal handler (SHUTDOWN);
     // `launch`/`stop` replace the slot independently while the daemon keeps serving.

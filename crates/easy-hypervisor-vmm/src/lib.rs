@@ -124,6 +124,7 @@ pub mod bus;
 pub mod cpumodel;
 pub mod defer;
 pub mod control;
+pub mod ctrl;
 pub mod envcfg;
 pub mod mmio_map;
 pub mod mmio_device;

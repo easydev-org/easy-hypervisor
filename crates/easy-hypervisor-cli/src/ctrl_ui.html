@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>easy-hypervisor — control</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px/1.4 system-ui, sans-serif; }
+  #bar { display: flex; gap: 8px; align-items: center; padding: 6px 10px; background: #1c1c1c; border-bottom: 1px solid #333; }
+  #wrap { display: flex; justify-content: center; align-items: center; height: calc(100% - 34px); overflow: hidden; }
+  canvas { background: #000; outline: 1px solid #333; max-width: 100%; max-height: 100%; cursor: crosshair; }
+  input, button { background: #2a2a2a; color: #ddd; border: 1px solid #444; border-radius: 3px; padding: 2px 6px; }
+  #status { color: #8c8; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <span>ehctrl</span>
+  <input id="token" type="password" placeholder="control token" size="14">
+  <button id="btnAuth">Connect/Auth</button>
+  <span id="status">disconnected</span>
+  <select id="quality">
+    <option value="native">native</option>
+    <option value="hd">HD 1080p</option>
+    <option value="sd">SD 720p</option>
+  </select>
+</div>
+<div id="wrap"><canvas id="cv" width="1024" height="768"></canvas></div>
+<script>
+"use strict";
+// Minimal ehctrl client: WebSocket binary frames, raw BGRA tiles/full frames -> putImageData,
+// pointer + keyboard input. Protocol constants mirror docs/ctrl-protocol.md.
+const T_HELLO = 0x01, T_HELLO_ACK = 0x02, T_AUTH = 0x03, T_AUTH_OK = 0x04;
+const T_VIDEO_RAW = 0x11, T_KEY = 0x33, T_TEXT = 0x34, T_POINTER_MOVE = 0x30,
+      T_POINTER_BUTTON = 0x31, T_POINTER_SCROLL = 0x32, T_CONFIG_SET = 0x40, T_CONFIG_ACK = 0x41,
+      T_KEY_RELEASE_ALL = 0x35, T_PING = 0x50, T_PONG = 0x51, T_CLOSE = 0x7f;
+const CODEC_RAW = 4;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+let ws = null, ctrl = false, geom = { w: 0, h: 0 };
+let pending = new Uint8Array(0);
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+const statusEl = document.getElementById("status");
+const tokenEl = document.getElementById("token");
+const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ctrl";
+const proto = location.pathname.startsWith("/ctrl-ui") ? "ehctrl.v1" : "ehctrl.v1";
+
+function setStatus(s, ok) { statusEl.textContent = s; statusEl.style.color = ok ? "#8c8" : "#c88"; }
+function u16(b, o) { return (b[o] << 8) | b[o + 1]; }
+function u32(b, o) { return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; }
+function u64(b, o) { return Number((BigInt(u32(b, o)) << 32n) | BigInt(u32(b, o + 4))); }
+
+function sendFrame(type, payload) {
+  if (!ws || ws.readyState !== 1) return;
+  const p = payload || new Uint8Array(0);
+  const out = new Uint8Array(6 + p.length);
+  out[0] = type; out[1] = 0;
+  out[2] = (p.length >>> 24) & 255; out[3] = (p.length >>> 16) & 255;
+  out[4] = (p.length >>> 8) & 255; out[5] = p.length & 255;
+  out.set(p, 6);
+  ws.send(out);
+}
+
+function connect() {
+  if (ws && ws.readyState <= 1) { ws.close(); }
+  ws = new WebSocket(url, proto);
+  ws.binaryType = "arraybuffer";
+  setStatus("connecting…", false);
+  ws.onopen = () => {
+    setStatus("connected (view)", true);
+    // HelloAck: version 1, client name, codec raw
+    const name = enc.encode("browser");
+    const ack = new Uint8Array(1 + 1 + name.length + 1 + 4);
+    ack[0] = 1; ack[1] = name.length; ack.set(name, 2); ack[2 + name.length] = CODEC_RAW;
+    sendFrame(T_HELLO_ACK, ack);
+    const tok = tokenEl.value;
+    if (tok) sendFrame(T_AUTH, enc.encode(tok));
+  };
+  ws.onclose = () => setStatus("closed", false);
+  ws.onerror = () => setStatus("error", false);
+  ws.onmessage = async (ev) => {
+    const chunk = new Uint8Array(ev.data);
+    const merged = new Uint8Array(pending.length + chunk.length);
+    merged.set(pending); merged.set(chunk, pending.length);
+    pending = merged;
+    while (pending.length >= 6) {
+      const type = pending[0], flags = pending[1];
+      const len = u32(pending, 2);
+      if (pending.length < 6 + len) break;
+      const payload = pending.subarray(6, 6 + len);
+      pending = pending.slice(6 + len);
+      handle(type, flags, payload);
+    }
+  };
+}
+
+function handle(type, flags, p) {
+  if (type === T_HELLO) {
+    // v1: version u8, caps u32, n_display u8, displays[], blocks.
+    const ver = p[0]; const caps = u32(p, 1); const n = p[5];
+    let o = 6;
+    if (n > 0) {
+      const id = p[o], w = u16(p, o + 1), h = u16(p, o + 3), fps = p[o + 5];
+      o += 6;
+      if (w > 0 && h > 0 && (w !== cv.width || h !== cv.height)) {
+        cv.width = w; cv.height = h;
+      }
+      geom = { w, h };
+      document.title = `ehctrl ${w}×${h} v${ver}`;
+    }
+    setStatus(`control session (${geom.w}×${geom.h})`, ctrl);
+  } else if (type === T_AUTH_OK) {
+    ctrl = p[0] === 1;
+    setStatus(ctrl ? "CONTROL" : "VIEW (read-only)", ctrl);
+  } else if (type === T_VIDEO_RAW) {
+    drawVideoRaw(p);
+  } else if (type === T_CONFIG_ACK) {
+    const ok = p[0] === 1;
+    if (!ok) { const n = p[1]; setStatus("config refused: " + dec.decode(p.subarray(2, 2 + n)), false); }
+  } else if (type === T_PING) {
+    sendFrame(T_PONG, p);
+  }
+}
+
+function drawVideoRaw(p) {
+  // display u8, seq u64, pts u64, flags u8, x u16, y u16, w u16, h u16, bpp u8, BGRA bytes
+  const flags = p[17];
+  const x = u16(p, 18), y = u16(p, 20), w = u16(p, 22), h = u16(p, 24), bpp = p[26];
+  if (bpp !== 4 || w === 0 || h === 0) return;
+  const px = p.subarray(27, 27 + w * h * 4);
+  if (px.length < w * h * 4) return;
+  const img = new ImageData(new Uint8ClampedArray(px.buffer.slice(px.byteOffset, px.byteOffset + px.length)), w, h);
+  // BGRA -> RGBA: swap B and R in place.
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) { const b = d[i]; d[i] = d[i + 2]; d[i + 2] = b; d[i + 3] = 255; }
+  ctx.putImageData(img, x, y);
+}
+
+// ---- input ------------------------------------------------------------------------------
+function norm(ev) {
+  const r = cv.getBoundingClientRect();
+  const x = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+  const y = Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height));
+  return [Math.round(x * 32767), Math.round(y * 32767)];
+}
+function moveEv(ev) {
+  if (!ctrl) return;
+  const [x, y] = norm(ev);
+  const p = new Uint8Array(5); p[0] = 0; p[1] = x >> 8; p[2] = x & 255; p[3] = y >> 8; p[4] = y & 255;
+  sendFrame(T_POINTER_MOVE, p);
+}
+const btnMap = { 0: 0, 1: 1, 2: 2 };
+cv.addEventListener("mousemove", moveEv);
+cv.addEventListener("mousedown", (ev) => {
+  if (!ctrl) return; ev.preventDefault(); cv.focus();
+  moveEv(ev);
+  const p = new Uint8Array([0, btnMap[ev.button] ?? 0, 1]); sendFrame(T_POINTER_BUTTON, p);
+});
+cv.addEventListener("mouseup", (ev) => {
+  if (!ctrl) return; ev.preventDefault();
+  const p = new Uint8Array([0, btnMap[ev.button] ?? 0, 0]); sendFrame(T_POINTER_BUTTON, p);
+});
+cv.addEventListener("contextmenu", (ev) => ev.preventDefault());
+cv.addEventListener("wheel", (ev) => {
+  if (!ctrl) return; ev.preventDefault();
+  const dy = Math.max(-10, Math.min(10, Math.round(-ev.deltaY / 40)));
+  const dx = Math.max(-10, Math.min(10, Math.round(ev.deltaX / 40)));
+  const p = new Uint8Array(5); p[0] = 0; p[1] = (dx >> 8) & 255; p[2] = dx & 255; p[3] = (dy >> 8) & 255; p[4] = dy & 255;
+  sendFrame(T_POINTER_SCROLL, p);
+}, { passive: false });
+
+const MOD = { Control: 1, Shift: 2, Alt: 4, Meta: 8 };
+cv.tabIndex = 0;
+cv.addEventListener("keydown", (ev) => {
+  if (!ctrl) return;
+  let mods = 0;
+  if (ev.ctrlKey) mods |= 1; if (ev.shiftKey) mods |= 2; if (ev.altKey) mods |= 4; if (ev.metaKey) mods |= 8;
+  let name = ev.key;
+  if (name === "Control" || name === "Shift" || name === "Alt" || name === "Meta") {
+    // Send modifier-only as Key with mods of itself? Protocol uses `mods` for held modifiers;
+    // simplest: send the named modifier as a key with mods=0; the guest sees it as Ctrl etc.
+    if (name === "Shift" && ev.shiftKey) mods = 0;
+    if (name === "Control" && ev.ctrlKey) mods = 0;
+    if (name === "Alt" && ev.altKey) mods = 0;
+    if (name === "Meta" && ev.metaKey) mods = 0;
+  }
+  const nb = enc.encode(name);
+  const p = new Uint8Array(2 + nb.length + 1);
+  p[0] = nb.length; p.set(nb, 1); p[1 + nb.length] = 1; p[2 + nb.length] = mods;
+  sendFrame(T_KEY, p);
+  ev.preventDefault();
+});
+cv.addEventListener("keyup", (ev) => {
+  if (!ctrl) return;
+  let mods = 0;
+  if (ev.ctrlKey) mods |= 1; if (ev.shiftKey) mods |= 2; if (ev.altKey) mods |= 4; if (ev.metaKey) mods |= 8;
+  let name = ev.key;
+  if (name === "Control" && !ev.ctrlKey) mods = 0;
+  if (name === "Shift" && !ev.shiftKey) mods = 0;
+  if (name === "Alt" && !ev.altKey) mods = 0;
+  if (name === "Meta" && !ev.metaKey) mods = 0;
+  const nb = enc.encode(name);
+  const p = new Uint8Array(2 + nb.length + 1);
+  p[0] = nb.length; p.set(nb, 1); p[1 + nb.length] = 0; p[2 + nb.length] = mods;
+  sendFrame(T_KEY, p);
+  ev.preventDefault();
+});
+window.addEventListener("blur", () => { if (ctrl) sendFrame(T_KEY_RELEASE_ALL, new Uint8Array(0)); });
+
+// Quality presets -> ConfigSet (has* fields; raw encoder only in M1 so encoder=0).
+function sendConfig(width, height) {
+  const parts = [0, 1]; // display 0, hasWidth=1
+  parts.push((width >> 8) & 255, width & 255);
+  parts.push(1, (height >> 8) & 255, height & 255); // hasHeight=1
+  parts.push(1, 30); // hasFps=1, 30
+  parts.push(1, 0, 0x3d, 0x09, 0x00); // hasBitrate=1, 4_000_000
+  parts.push(0, 0, 0); // hasEncoder=0, hasCodec=0, hasQuality=0
+  sendFrame(T_CONFIG_SET, new Uint8Array(parts));
+}
+document.getElementById("btnAuth").onclick = connect;
+document.getElementById("quality").onchange = (ev) => {
+  if (!ctrl) return;
+  if (ev.target.value === "sd") sendConfig(1280, 720);
+  else if (ev.target.value === "hd") sendConfig(1920, 1080);
+  else sendConfig(geom.w || 1024, geom.h || 768);
+};
+setInterval(() => { if (ws && ws.readyState === 1) sendFrame(T_PING, new TextEncoder().encode("t")); }, 5000);
+connect();
+</script>
+</body>
+</html>
