@@ -79,6 +79,13 @@ pub struct Geom {
     pub ready: bool,
     pub packed: bool,
     pub dirty: bool,
+    /// Packed-ring cursors restored from a snapshot (valid when `cursors_dirty` is set): the worker
+    /// adopts them instead of starting its fresh packed ring at avail/used = 0 / wrap = 1.
+    pub avail_idx: u16,
+    pub avail_wrap: bool,
+    pub used_idx: u16,
+    pub used_wrap: bool,
+    pub cursors_dirty: bool,
 }
 
 pub struct Shared {
@@ -104,6 +111,13 @@ pub struct Shared {
     /// polling `used_seq`. Mirrors the `defer::EventSignal` future used by the other host-producer
     /// devices.
     pub completion: crate::defer::EventSignal,
+    /// Snapshot/migration quiesce: when set, the worker stops consuming new avail entries, lets
+    /// in-flight requests complete (posting their used entries), then sets `parked` and waits
+    /// until the flag clears. This makes the guest RAM (used ring + data + status) and the
+    /// device's ring cursors consistent at snapshot / stop-and-copy time.
+    pub hold: std::sync::atomic::AtomicBool,
+    /// Set by the worker once `hold` is set and all in-flight requests have completed.
+    pub parked: std::sync::atomic::AtomicBool,
 }
 
 pub struct BlkWorker {
@@ -125,7 +139,23 @@ impl BlkWorker {
     pub fn set_geometry_packed(&self, size: u16, desc: u64, avail: u64, used: u64, ready: bool, packed: bool) {
         {
             let mut g = self.shared.geom.lock().unwrap_or_else(|e| e.into_inner());
-            *g = Geom { size, desc, avail, used, ready, packed, dirty: true };
+            let (cd, ai, aw, ui, uw) = (g.cursors_dirty, g.avail_idx, g.avail_wrap, g.used_idx, g.used_wrap);
+            *g = Geom { size, desc, avail, used, ready, packed, dirty: true, avail_idx: ai, avail_wrap: aw, used_idx: ui, used_wrap: uw, cursors_dirty: cd };
+        }
+        if let Some(n) = self.notify.as_ref() {
+            let _ = n.write(1);
+        }
+    }
+    /// Adopt packed-ring cursors restored from a snapshot (the worker's fresh packed ring starts at
+    /// 0/wrap=1, which would desync from the guest's restored packed ring).
+    pub fn set_packed_cursors(&self, avail_idx: u16, avail_wrap: bool, used_idx: u16, used_wrap: bool) {
+        {
+            let mut g = self.shared.geom.lock().unwrap_or_else(|e| e.into_inner());
+            g.avail_idx = avail_idx;
+            g.avail_wrap = avail_wrap;
+            g.used_idx = used_idx;
+            g.used_wrap = used_wrap;
+            g.cursors_dirty = true;
         }
         if let Some(n) = self.notify.as_ref() {
             let _ = n.write(1);
@@ -134,6 +164,31 @@ impl BlkWorker {
     /// The completion future signalled by the worker after each batch of used-ring posts.
     pub fn completion_signal(&self) -> crate::defer::EventSignal {
         self.shared.completion.clone()
+    }
+    /// Ask the worker to drain in-flight I/O and park; returns once it is parked (or timed out).
+    pub fn quiesce(&self, timeout: std::time::Duration) -> bool {
+        use std::sync::atomic::Ordering;
+        self.shared.hold.store(true, Ordering::SeqCst);
+        if let Some(n) = self.notify.as_ref() {
+            let _ = n.write(1);
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if self.shared.parked.load(Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        false
+    }
+    /// Release a quiesce and let the worker consume new avail entries again.
+    pub fn unquiesce(&self) {
+        use std::sync::atomic::Ordering;
+        self.shared.hold.store(false, Ordering::SeqCst);
+        self.shared.parked.store(false, Ordering::SeqCst);
+        if let Some(n) = self.notify.as_ref() {
+            let _ = n.write(1);
+        }
     }
     /// Attach an IOMMU translator (device behind virtio-iommu). Must be called before the worker
     /// starts servicing queues; the worker reads it at start via `spawn_with_dma`.
@@ -210,6 +265,36 @@ pub fn spawn_with_dma(
     ))
 }
 
+
+/// Reap ready completions only (no new submissions): used by the snapshot quiesce path. Posts
+/// the used-ring entries for the completed requests so guest RAM is consistent before a snapshot
+/// or migration stop-and-copy.
+#[cfg(unix)]
+fn reap_completions<M: GuestMem>(
+    mem: &M,
+    ring: &mut io_uring::IoUring,
+    q: &mut Ring,
+    inflight: &mut Vec<(u16, u64, bool, u32, bool)>,
+    vecs: &mut std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)>,
+) -> bool {
+    let mut posted = false;
+    let mut cq = ring.completion();
+    cq.sync();
+    while let Some(cqe) = cq.next() {
+        let head = cqe.user_data() as u16;
+        let ok = cqe.result() >= 0;
+        if let Some(pos) = inflight.iter().position(|(h, ..)| *h == head) {
+            let (h, addr, sw, used, _v) = inflight.remove(pos);
+            vecs.remove(&h);
+            if sw {
+                let _ = GuestMem::write_u8(&*mem, addr, if ok { 0u8 } else { 1u8 });
+            }
+            let _ = q.post_used(&*mem, h, used);
+            posted = true;
+        }
+    }
+    posted
+}
 
 /// One pass of the io_uring request/completion engine shared by the thread worker and the P5
 /// backend process: reap ready CQEs, collect the guest's available chains, submit non-blocking
@@ -422,6 +507,11 @@ fn worker_main(
     let _cq_fd = cq_efd.as_ref().map(|e| e.as_raw_fd());
     let mut q = Ring::new();
     let mut first = true;
+    // Last ring geometry the worker applied, so a geometry refresh with unchanged addresses does
+    // not reset the cursor: re-aligning `next_avail` on every refresh would silently discard the
+    // avail entry a guest just posted (and on restore/migration the PCI notify ioeventfd is not
+    // registered yet, so every notify publishes geometry and triggers that reset).
+    let mut last_geom: (u16, u64, u64, u64, bool) = (0, 0, 0, 0, false);
     let mut inflight: Vec<(u16, u64, bool, u32, bool)> = Vec::new();
     // Pinned iovec arrays + guest pointers for in-flight vectored requests (readv/writev): freed on
     // CQE reap. Keeps the kernel's iovec pointers valid until completion.
@@ -444,8 +534,11 @@ fn worker_main(
                 libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
             ];
+            // When a snapshot/migration quiesce is pending, poll with a short timeout so we reach
+            // the hold branch instead of blocking until the next guest kick.
+            let timeout = if shared.hold.load(Ordering::SeqCst) { 5 } else { -1 };
             // SAFETY: valid 2-element array; poll writes at most 2 revents and blocks.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
             if rc > 0 {
                 for pfd in fds.iter() {
                     if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
@@ -463,7 +556,11 @@ fn worker_main(
             let mut g = shared.geom.lock().unwrap_or_else(|e| e.into_inner());
             if g.dirty || first {
                 let was_packed = q.packed;
-                let saved = if was_packed { Some(q.packed_cursors()) } else { None };
+                let mut saved = if was_packed { Some(q.packed_cursors()) } else { None };
+                if g.cursors_dirty {
+                    saved = Some((g.avail_idx, g.avail_wrap, g.used_idx, g.used_wrap));
+                    g.cursors_dirty = false;
+                }
                 q.num = g.size.max(1).min(QUEUE_MAX) as u32;
                 q.desc = g.desc;
                 q.avail = g.avail;
@@ -481,17 +578,64 @@ fn worker_main(
                 }
                 g.dirty = false;
                 first = false;
-                // The worker's Ring is fresh; sync its cursors to where the guest already is so the
-                // first completion is posted at the used slot the guest expects (see align_cursors).
-                if g.ready && !q.packed {
+                // Only re-align the device cursors when the ring layout actually (re)appeared or
+                // changed. A refresh with the same addresses must keep next_avail/next_used so a
+                // pending avail entry is not skipped (see last_geom above).
+                let new_geom = (g.size, g.desc, g.avail, g.used, g.ready);
+                if g.ready && !q.packed && new_geom != last_geom {
                     q.align_cursors(&*mem);
                 }
+                last_geom = new_geom;
             }
             if !g.ready {
                 continue;
             }
         }
 
+        // Snapshot/migration quiesce: stop taking new avail chains; finish in-flight requests so
+        // their used entries (and data/status writes) land in guest RAM, then park until released.
+        if shared.hold.load(Ordering::SeqCst) {
+            // Drain: consume any avail entries the guest posted (vCPUs are stopped, so the ring no
+            // longer grows) and finish in-flight I/O, posting used entries. Only then park, so
+            // device cursors (next_avail/next_used) match the guest-visible ring at snapshot time
+            // and a restore can safely align to avail.idx/used.idx.
+            if !inflight.is_empty() {
+                let _ = ring.submit_and_wait(1);
+                let posted = reap_completions(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs);
+                if posted {
+                    shared.used_seq.fetch_add(1, Ordering::SeqCst);
+                    shared.completion.signal();
+                }
+                continue;
+            }
+            if q.has_pending(&*mem) {
+                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir);
+                if posted {
+                    shared.used_seq.fetch_add(1, Ordering::SeqCst);
+                    shared.completion.signal();
+                }
+                continue;
+            }
+            shared.parked.store(true, Ordering::SeqCst);
+            // Sleep briefly; unquiesce writes the notify eventfd which wakes poll() below.
+            let mut fds = [
+                libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+            ];
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 5) };
+            if rc > 0 {
+                for pfd in fds.iter() {
+                    if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
+                        let mut b = [0u8; 8];
+                        unsafe { libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8); }
+                    }
+                }
+            }
+            if shared.hold.load(Ordering::SeqCst) {
+                continue;
+            }
+            shared.parked.store(false, Ordering::SeqCst);
+        }
         let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir);
         if posted {
             // Publish "used ring advanced" BEFORE kicking, so the guest's ISR read always sees it.
@@ -676,7 +820,16 @@ pub struct BackendCtrl {
     pub used_seq: std::sync::atomic::AtomicU32,
     pub acked_seq: std::sync::atomic::AtomicU32,
     pub direct_irq: std::sync::atomic::AtomicI32,
-    pub reserved: std::sync::atomic::AtomicI32,
+    /// Snapshot/migration quiesce: parent sets hold=1; child drains in-flight I/O then sets parked=1.
+    pub hold: std::sync::atomic::AtomicI32,
+    pub parked: std::sync::atomic::AtomicI32,
+    /// Restored packed-ring cursors (valid when `cursors_valid` = 1): avail_idx, flags(bit0 wrap),
+    /// used_idx, flags(bit1 wrap).
+    pub avail_idx: std::sync::atomic::AtomicU32,
+    pub avail_wrap: std::sync::atomic::AtomicI32,
+    pub used_idx: std::sync::atomic::AtomicU32,
+    pub used_wrap: std::sync::atomic::AtomicI32,
+    pub cursors_valid: std::sync::atomic::AtomicI32,
 }
 
 #[cfg(unix)]
@@ -715,6 +868,34 @@ impl BackendProc {
     }
     pub fn completion_signal(&self) -> crate::defer::EventSignal {
         self.completion.clone()
+    }
+    /// Ask the child to drain in-flight I/O and park (snapshot/migration quiesce).
+    pub fn quiesce(&self, timeout: std::time::Duration) -> bool {
+        self.ctrl().hold.store(1, Ordering::SeqCst);
+        // Wake the child's poll via the kick eventfd (it polls notify_fd too).
+        crate::sys::write_event(self.guest_kick);
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if self.ctrl().parked.load(Ordering::SeqCst) != 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        false
+    }
+    pub fn unquiesce(&self) {
+        self.ctrl().parked.store(0, Ordering::SeqCst);
+        self.ctrl().hold.store(0, Ordering::SeqCst);
+        crate::sys::write_event(self.guest_kick);
+    }
+    /// Adopt packed-ring cursors restored from a snapshot in the child process.
+    pub fn set_packed_cursors(&self, avail_idx: u16, avail_wrap: bool, used_idx: u16, used_wrap: bool) {
+        let c = self.ctrl();
+        c.avail_idx.store(avail_idx as u32, Ordering::SeqCst);
+        c.avail_wrap.store(avail_wrap as i32, Ordering::SeqCst);
+        c.used_idx.store(used_idx as u32, Ordering::SeqCst);
+        c.used_wrap.store(used_wrap as i32, Ordering::SeqCst);
+        c.cursors_valid.store(1, Ordering::SeqCst);
     }
     pub fn kick_fd(&self) -> Option<RawFd> {
         if self.guest_kick >= 0 { Some(self.guest_kick) } else { None }
@@ -940,6 +1121,9 @@ pub fn spawn_process(
     parent_ctrl.used_seq.store(0, Ordering::SeqCst);
     parent_ctrl.acked_seq.store(0, Ordering::SeqCst);
     parent_ctrl.direct_irq.store(-1, Ordering::Release);
+    parent_ctrl.hold.store(0, Ordering::SeqCst);
+    parent_ctrl.parked.store(0, Ordering::SeqCst);
+    parent_ctrl.cursors_valid.store(0, Ordering::SeqCst);
     // Completion propagation thread: the child writes the completion eventfd after each batch;
     // this thread turns that into the P1-3 completion future + per-VM wake callback (and, for the
     // mmio path, writes the GSI irqfd directly so a HLT-parked vCPU wakes even if the run loop
@@ -1076,8 +1260,9 @@ pub fn run_backend_process() -> std::io::Result<()> {
         ready: bool,
         packed: bool,
         dirty: bool,
+        save_cursors: bool,
     }
-    let geom = Arc::new(Mutex::new(ProcGeom { size: 0, desc: 0, avail: 0, used: 0, ready: false, packed: false, dirty: false }));
+    let geom = Arc::new(Mutex::new(ProcGeom { size: 0, desc: 0, avail: 0, used: 0, ready: false, packed: false, dirty: false, save_cursors: false }));
     // Geometry reader thread: reads datagrams from `sock`, updates `geom`, writes the kick eventfd.
     let geom_r = geom.clone();
     let kick_fd = notify_fd;
@@ -1135,8 +1320,21 @@ pub fn run_backend_process() -> std::io::Result<()> {
         {
             let mut g = geom.lock().unwrap_or_else(|e| e.into_inner());
             if g.dirty || first {
+                if ctrl.cursors_valid.load(Ordering::SeqCst) != 0 {
+                    g.save_cursors = true;
+                }
                 let was_packed = q.packed;
-                let saved = if was_packed { Some(q.packed_cursors()) } else { None };
+                let mut saved = if was_packed { Some(q.packed_cursors()) } else { None };
+                if g.save_cursors {
+                    saved = Some((
+                        ctrl.avail_idx.load(Ordering::SeqCst) as u16,
+                        ctrl.avail_wrap.load(Ordering::SeqCst) != 0,
+                        ctrl.used_idx.load(Ordering::SeqCst) as u16,
+                        ctrl.used_wrap.load(Ordering::SeqCst) != 0,
+                    ));
+                    // Clear the one-shot flag once adopted (parent resets cursors_valid separately).
+                    g.save_cursors = false;
+                }
                 q.num = g.size.max(1).min(QUEUE_MAX) as u32;
                 q.desc = g.desc;
                 q.avail = g.avail;
@@ -1152,6 +1350,54 @@ pub fn run_backend_process() -> std::io::Result<()> {
             }
             if !g.ready { continue; }
         }
+        // Snapshot/migration quiesce: drain in-flight I/O, park, and wait for release.
+        if ctrl.hold.load(Ordering::SeqCst) != 0 {
+            if !inflight.is_empty() {
+                let _ = ring.submit_and_wait(1);
+                let posted = reap_completions(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs);
+                if posted {
+                    ctrl.used_seq.fetch_add(1, Ordering::SeqCst);
+                    let one = 1u64.to_ne_bytes();
+                    let direct = ctrl.direct_irq.load(Ordering::Acquire);
+                    if direct >= 0 {
+                        unsafe { libc::write(direct, one.as_ptr() as *const _, 8); }
+                    } else {
+                        unsafe { libc::write(completion_fd, one.as_ptr() as *const _, 8); }
+                    }
+                }
+                continue;
+            }
+            if q.has_pending(&*mem) {
+                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir);
+                if posted {
+                    ctrl.used_seq.fetch_add(1, Ordering::SeqCst);
+                    let one = 1u64.to_ne_bytes();
+                    let direct = ctrl.direct_irq.load(Ordering::Acquire);
+                    if direct >= 0 {
+                        unsafe { libc::write(direct, one.as_ptr() as *const _, 8); }
+                    } else {
+                        unsafe { libc::write(completion_fd, one.as_ptr() as *const _, 8); }
+                    }
+                }
+                continue;
+            }
+            ctrl.parked.store(1, Ordering::SeqCst);
+            // Sleep-poll until the parent clears hold (it writes the kick eventfd).
+            let mut fds = [
+                libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: -1, events: 0, revents: 0 },
+            ];
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 5) };
+            if rc > 0 && fds[0].revents & libc::POLLIN != 0 {
+                let mut b = [0u8; 8];
+                unsafe { libc::read(notify_fd, b.as_mut_ptr() as *mut _, 8); }
+            }
+            if ctrl.hold.load(Ordering::SeqCst) != 0 {
+                continue;
+            }
+            ctrl.parked.store(0, Ordering::SeqCst);
+            continue;
+        }
         let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir);
         if posted {
             ctrl.used_seq.fetch_add(1, Ordering::SeqCst);
@@ -1166,4 +1412,51 @@ pub fn run_backend_process() -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod quiesce_tests {
+    use super::*;
+    #[test]
+    fn geometry_preserves_restored_packed_cursors() {
+        let shared = Arc::new(Shared {
+            geom: Mutex::new(Geom::default()),
+            used_seq: std::sync::atomic::AtomicU32::new(0),
+            acked_seq: std::sync::atomic::AtomicU32::new(0),
+            direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
+            wake: None,
+            completion: crate::defer::EventSignal::new(),
+            hold: std::sync::atomic::AtomicBool::new(false),
+            parked: std::sync::atomic::AtomicBool::new(false),
+        });
+        let w = BlkWorker { shared: shared.clone(), notify: None, guest_kick: -1, dma: None };
+        // Simulate a snapshot restore: packed cursors set first, then geometry published.
+        w.set_packed_cursors(7, false, 5, true);
+        w.set_geometry_packed(128, 0x1000, 0x2000, 0x3000, true, true);
+        let g = shared.geom.lock().unwrap();
+        assert!(g.ready && g.packed && g.dirty);
+        assert!(g.cursors_dirty);
+        assert_eq!((g.avail_idx, g.avail_wrap, g.used_idx, g.used_wrap), (7, false, 5, true));
+    }
+
+    #[test]
+    fn quiesce_sets_hold_and_unquiesce_clears_it() {
+        let shared = Arc::new(Shared {
+            geom: Mutex::new(Geom::default()),
+            used_seq: std::sync::atomic::AtomicU32::new(0),
+            acked_seq: std::sync::atomic::AtomicU32::new(0),
+            direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
+            wake: None,
+            completion: crate::defer::EventSignal::new(),
+            hold: std::sync::atomic::AtomicBool::new(false),
+            parked: std::sync::atomic::AtomicBool::new(false),
+        });
+        let w = BlkWorker { shared: shared.clone(), notify: None, guest_kick: -1, dma: None };
+        // Without a running worker thread, quiesce times out but must still set hold.
+        assert!(!w.quiesce(std::time::Duration::from_millis(5)));
+        assert!(shared.hold.load(std::sync::atomic::Ordering::SeqCst));
+        w.unquiesce();
+        assert!(!shared.hold.load(std::sync::atomic::Ordering::SeqCst));
+    }
 }

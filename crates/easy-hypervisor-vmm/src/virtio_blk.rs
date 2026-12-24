@@ -159,6 +159,8 @@ pub struct VirtioBlkMmio {
     /// Mutually exclusive with `worker`; the transport uses whichever is Some.
     #[cfg(unix)]
     pub blk_proc: Option<crate::virtio_blk_worker::BackendProc>,
+    /// Restored from a snapshot: the source had an unacknowledged async completion.
+    restored_unacked: bool,
 }
 
 /// One outstanding io_uring request awaiting completion, in submission order.
@@ -192,6 +194,7 @@ impl VirtioBlkMmio {
             worker: None,
             #[cfg(unix)]
             blk_proc: None,
+            restored_unacked: false,
         })
     }
 
@@ -238,6 +241,50 @@ impl VirtioBlkMmio {
     pub fn install_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) {
         self.set_geometry_to(&w);
         self.worker = Some(w);
+    }
+    /// Snapshot/migration quiesce: publish the current geometry, let the async backend drain
+    /// in-flight I/O and park so guest RAM used ring/data/status are consistent when captured.
+    pub fn prepare_snapshot_impl(&mut self) {
+        if let Some(w) = self.worker.as_ref() {
+            self.set_geometry_to(w);
+            if !w.quiesce(std::time::Duration::from_secs(2)) {
+                tracing::warn!("virtio-blk: worker quiesce timed out before snapshot");
+            }
+        }
+        #[cfg(unix)]
+        if let Some(p) = self.blk_proc.as_ref() {
+            let q = &self.queues[0];
+            p.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);
+            if !p.quiesce(std::time::Duration::from_secs(2)) {
+                tracing::warn!("virtio-blk: backend process quiesce timed out before snapshot");
+            }
+        }
+    }
+    /// Release a snapshot quiesce so the backend resumes consuming avail entries.
+    pub fn resume_after_snapshot_impl(&mut self) {
+        if let Some(w) = self.worker.as_ref() {
+            w.unquiesce();
+        }
+        #[cfg(unix)]
+        if let Some(p) = self.blk_proc.as_ref() {
+            p.unquiesce();
+        }
+        // See VirtioPciBlk::resume_after_snapshot_impl: re-arm the completion interrupt if the
+        // quiesce posted a used entry the guest has not acknowledged.
+        let unacked = self.restored_unacked || self.worker.as_ref().map(|w| {
+            w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
+                != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
+        }).unwrap_or(false) || {
+            #[cfg(unix)]
+            { self.blk_proc.as_ref().map(|p| p.completion_pending()).unwrap_or(false) }
+            #[cfg(not(unix))]
+            { false }
+        };
+        self.restored_unacked = false;
+        if unacked {
+            self.tp.interrupt_status |= 1;
+            self.irq_pending = true;
+        }
     }
     pub fn take_worker_irq(&mut self) -> bool {
         // Report an unacked completion (used_seq != acked_seq). Do NOT clear it here: the guest clears
@@ -933,6 +980,8 @@ impl MmioVirtio for VirtioBlkMmio {
     }
     fn worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> { VirtioBlkMmio::worker_fds(self) }
     fn init_async(&mut self) { VirtioBlkMmio::init_async(self) }
+    fn prepare_snapshot(&mut self) { VirtioBlkMmio::prepare_snapshot_impl(self) }
+    fn resume_after_snapshot(&mut self) { VirtioBlkMmio::resume_after_snapshot_impl(self) }
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let mut w = crate::snapshot::W::new();
         self.tp.snapshot_into(&mut w);
@@ -942,6 +991,17 @@ impl MmioVirtio for VirtioBlkMmio {
         w.bool(self.wce);
         w.bool(self.irq_pending);
         w.bool(self.deassert);
+        // Trailing async-backend completion flag (see VirtioPciBlk::snapshot_state).
+        let unacked = self.worker.as_ref().map(|w| {
+            w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
+                != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
+        }).unwrap_or(false) || {
+            #[cfg(unix)]
+            { self.blk_proc.as_ref().map(|p| p.completion_pending()).unwrap_or(false) }
+            #[cfg(not(unix))]
+            { false }
+        };
+        w.bool(unacked);
         Some(w.finished())
     }
     fn restore_state(&mut self, b: &[u8]) -> bool {
@@ -957,12 +1017,37 @@ impl MmioVirtio for VirtioBlkMmio {
         }
         if qs.is_empty() { qs.push(Queue::default()); }
         let (Some(wce), Some(irq), Some(de)) = (r.bool(), r.bool(), r.bool()) else { return false; };
+        let restored_unacked = if r.1 < b.len() { r.bool().unwrap_or(false) } else { false };
+        self.restored_unacked = restored_unacked;
         self.tp = tp;
         self.num_queues = nq;
         self.queues = qs;
         self.wce = wce;
         self.irq_pending = irq;
         self.deassert = de;
+        // Push the restored queue geometry to the async backend (the worker was installed at VM
+        // startup with an empty queue) and clear any pending completion flag so restored / migrated
+        // guests can continue disk I/O instead of hanging on a request the worker never sees.
+        if let Some(w) = self.worker.as_ref() {
+            let q = &self.queues[0];
+            if q.packed {
+                let (a, aw, u, uw) = q.packed_cursors();
+                w.set_packed_cursors(a, aw, u, uw);
+            }
+            self.set_geometry_to(w);
+            let cur = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
+            w.shared.acked_seq.store(cur, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(unix)]
+        if let Some(p) = self.blk_proc.as_ref() {
+            let q = &self.queues[0];
+            p.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);
+            if q.packed {
+                let (a, aw, u, uw) = q.packed_cursors();
+                p.set_packed_cursors(a, aw, u, uw);
+            }
+            p.ack_completions();
+        }
         true
     }
 }

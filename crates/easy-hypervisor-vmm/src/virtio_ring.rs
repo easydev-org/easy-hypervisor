@@ -323,6 +323,15 @@ impl Ring {
         Some(idx.wrapping_sub(self.next_avail))
     }
 
+    /// True when the guest has published avail entries the device has not consumed yet. Used by
+    /// the snapshot/migration quiesce path to drain the ring before parking.
+    pub fn has_pending<M: GuestMem>(&self, mem: &M) -> bool {
+        if self.packed {
+            return self.packed_avail_count(mem) > 0;
+        }
+        self.pending(mem).map(|n| n > 0).unwrap_or(false)
+    }
+
     /// Read the `head` descriptor index for avail slot `slot` (`next_avail`'s position).
     fn avail_head<M: GuestMem>(&self, mem: &M, slot: u16) -> Option<u16> {
         let off = self.avail

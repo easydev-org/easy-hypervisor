@@ -150,7 +150,9 @@ launch vm1 → list → state(running) → inspect(设备/vCPU) → stop，guest
   meta-only EESNAP06（`SaveMeta`，不含 RAM）→ 目的端 ack；目的端 `run --migration-listen unix:/sock` 建暂停 VM，
   收页写入 RAM、`LoadMeta` 恢复 vCPU/irqchip/PIT/clock/设备状态后 resume。控制面：run ctrl-sock
   `{"command":"migrate","endpoint":"unix:/path"}`。实测 microvm 256MiB：downtime 25-30ms、meta 7.5KB、终轮 45-91 页，
-  目的端 tick 3→9 连续无 fault。未接 vhost-user `SET_LOG_BASE`/`SET_LOG_FD`（in-process 设备状态可迁移）。
+  目的端 tick 3→9 连续无 fault。**块设备**：快照/迁移前 virtio-blk 异步后端 quiesce（排空在途 I/O + 已发布 avail
+  并 park），恢复时推送队列几何 + packed 游标 + 未确认完成标志，修复恢复后磁盘请求挂死；Ubuntu 24.04 q35 login 点
+  live migration（2 轮预拷贝、25ms 停机）目的端可进 shell。未接 vhost-user `SET_LOG_BASE`/`SET_LOG_FD`（in-process 设备状态可迁移）。
 
 ## 一页结论
 

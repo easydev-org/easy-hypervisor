@@ -1039,6 +1039,8 @@ impl MicroVm {
                     direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
                     wake: Some(self.ctl.wake_callback()),
                     completion: crate::defer::EventSignal::new(),
+                    hold: std::sync::atomic::AtomicBool::new(false),
+                    parked: std::sync::atomic::AtomicBool::new(false),
                 });
                 if let Ok(notify) = EventFd::new(crate::sys::EFD_NONBLOCK) {
                     let notify_raw = notify.as_raw_fd();
@@ -1135,6 +1137,8 @@ impl MicroVm {
                     direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
                     wake: Some(self.ctl.wake_callback()),
                     completion: crate::defer::EventSignal::new(),
+                    hold: std::sync::atomic::AtomicBool::new(false),
+                    parked: std::sync::atomic::AtomicBool::new(false),
                 });
                 if let Ok(notify) = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK) {
                     let notify_raw = notify.as_raw_fd();

@@ -112,6 +112,19 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 22（2026-12-24）— 快照/迁移后块设备 I/O 修复（Ubuntu q35 实测）**：用 Ubuntu 24.04 minimal cloudimg
+> （q35+OVMF，非 FileOS）复现 `--restore`/迁移后客机停在早期启动：根因是 virtio-blk 的异步 io_uring 后端在快照/迁移
+> 时没有暂停（quiesce），在途请求 + 已发布未消费的 avail 条目在快照里不一致；且恢复后 worker 以空队列起机、packed
+> 游标复位、未确认完成的中断丢失、notify 走 vmexit 时 `align_cursors` 把刚提交的条目跳过。修复：
+> - `virtio_blk_worker`：`Shared/{BackendCtrl}` 增加 `hold/parked` + packed 游标；worker 增加 `quiesce(timeout)`/
+>   `unquiesce()`（排空在途 CQE + 消费已发布 avail 并写 used，再 park；轮询在 hold 时用短超时避免卡在 poll(-1)）；
+>   几何刷新仅在环地址变化时 `align_cursors`；恢复时接受快照里的 packed 游标（`set_packed_cursors`）。
+> - `virtio_pci_blk`/`virtio_blk`：实现 `prepare_snapshot`/`resume_after_snapshot`（quiesce + 恢复时推几何/packed 游标/
+>   清 acked_seq，快照尾部记录 `restored_unacked`，恢复时补发 MSI-X/INTx，避免丢失 quiesce 期间完成的完成中断）。
+> - 实测 Ubuntu 24.04 q35（login 点）：live migration 2 轮 pre-copy、终轮 ~40-90 脏页、meta 12629B、downtime 25ms，
+>   目的端输入 `ubuntu/ubuntu` 后回显 `MIGRATED_SHELL_OK`（完整 shell）。早启动点（Linux version 处）快照恢复仍停在
+>   md autorun（virtio_blk 探测未完成，待续查），不再停在 clocksource watchdog。
+>
 > **Round 21（2026-12-24）— live migration（脏页日志 + pre-copy/stop-and-copy）**：`hv::Vm::get_dirty_log` +
 > `MEM_LOG_DIRTY_PAGES`；`control.ram_slots` 记录 RAM 槽位；`snapshot` 增 `SaveMeta`/`LoadMeta`（零 RAM 字节）；
 > `migration.rs` 实现源端 initial full pass → 周期 dirty-bitmap 预拷贝 → pause/AP park/最终脏页 → meta 快照 → ack；

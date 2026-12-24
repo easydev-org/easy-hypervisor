@@ -373,12 +373,12 @@ fn receive_inner(
                     .join(format!("ehyp-migrate-recv-meta-{}-{}.snap", std::process::id(), total_pages));
                 let meta_path_s = meta_path.to_string_lossy().into_owned();
                 std::fs::write(&meta_path, &meta).map_err(|e| format!("migration write meta file: {e}"))?;
-                tracing::info!(meta_len = meta.len(), path = %meta_path_s, "migration: loading meta snapshot");
+                tracing::debug!(meta_len = meta.len(), path = %meta_path_s, "migration: loading meta snapshot");
                 crate::snapshot::request_load_meta(ctl, &meta_path_s);
                 let deadline = Instant::now() + Duration::from_secs(20);
                 loop {
                     if let Some(r) = crate::snapshot::take_result(ctl) {
-                        tracing::info!(ok = r.is_ok(), "migration: meta load result");
+                        tracing::debug!(ok = r.is_ok(), "migration: meta load result");
                         r.map_err(|e| format!("migration meta load: {e}"))?;
                         break;
                     }
@@ -396,7 +396,7 @@ fn receive_inner(
                 // re-enters KVM_RUN with the freshly loaded architectural state.
                 ctl.wake_paused();
                 ctl.resume_vm();
-                tracing::info!("migration: destination resumed");
+                tracing::debug!("migration: destination resumed");
                 return Ok(());
             }
             other => return Err(format!("migration: unexpected tag {other}")),

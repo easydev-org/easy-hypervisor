@@ -144,6 +144,10 @@ pub struct VirtioPciBlk {
     /// MSI-X configuration generation (bumped on enable / table / vector writes) so the run loop's
     /// direct-irqfd sync refreshes the KVM route + IRQFD when the guest reprograms MSI-X.
     irq_gen: u64,
+    /// Restored from a snapshot: the source's async backend had an unacknowledged completion
+    /// (used_seq != acked_seq), so resume must re-raise the queue interrupt even though this
+    /// process's fresh backend starts at seq 0/0.
+    restored_unacked: bool,
     /// Direct-irqfd eventfd for the worker (created by `set_direct_irq(true)`, its fd handed to the
     /// worker through `worker.shared.direct_irq_fd`; KVM injects the guest's MSI-X directly). Kept
     /// alive for the device lifetime so a worker write racing a route teardown never hits a reused fd.
@@ -234,6 +238,7 @@ impl VirtioPciBlk {
             worker_msi: None,
             worker_armed_seq: 0,
             irq_gen: 0,
+            restored_unacked: false,
             direct_irq_efd: None,
             direct_irq_on: false,
             legacy_mode,
@@ -569,6 +574,13 @@ impl PciDeviceInfo for VirtioPciBlk {
         }
     }
 
+    fn prepare_snapshot(&mut self) {
+        self.prepare_snapshot_impl();
+    }
+    fn resume_after_snapshot(&mut self) {
+        self.resume_after_snapshot_impl();
+    }
+
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let mut w = crate::snapshot::W::new();
         w.u32(self.device_feature_select);
@@ -611,6 +623,16 @@ impl PciDeviceInfo for VirtioPciBlk {
             let (a, aw, u, uw) = (q.avail_idx, q.avail_wrap, q.used_idx, q.used_wrap);
             w.u16(a); w.bool(aw); w.u16(u); w.bool(uw);
         }
+        // Trailing async-backend completion flag: true when the quiesced backend posted a used
+        // entry the guest had not acknowledged yet, so a restored process must re-raise the
+        // completion interrupt (the worker's used_seq/acked_seq are process-local).
+        let unacked = {
+            #[cfg(unix)]
+            { self.backend_seq().map(|(s, a)| s != a).unwrap_or(false) }
+            #[cfg(not(unix))]
+            { self.worker.as_ref().map(|w| w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst) != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) }
+        };
+        w.bool(unacked);
         Some(w.finished())
     }
     fn restore_state(&mut self, b: &[u8]) -> bool {
@@ -667,6 +689,7 @@ impl PciDeviceInfo for VirtioPciBlk {
         self.legacy_irq = lirq;
         self.legacy_irq_asserted = lia;
         // Optional trailing packed-queue extension.
+        let mut restored_unacked = false;
         if r.1 < b.len() {
             let Some(n) = r.u32() else { return false; };
             if n as usize != self.queues.len() { return false; }
@@ -677,7 +700,37 @@ impl PciDeviceInfo for VirtioPciBlk {
                 q.avail_idx = a; q.avail_wrap = aw;
                 q.used_idx = u; q.used_wrap = uw;
             }
+            if r.1 < b.len() {
+                restored_unacked = r.bool().unwrap_or(false);
+            }
         }
+        self.restored_unacked = restored_unacked;
+        // Push the restored queue geometry to the async backend (thread worker or P5 child
+        // process): the worker was installed at VM startup with an empty queue (num=0), so without
+        // this it never sees the restored ring and guest disk I/O hangs after snapshot restore /
+        // live migration. Also clear the worker's unacked completion flag so the restored guest
+        // is not immediately interrupted for a pre-snapshot completion.
+        if let Some(w) = self.worker.as_ref() {
+            let q = &self.queues[0];
+            if q.packed {
+                w.set_packed_cursors(q.avail_idx, q.avail_wrap, q.used_idx, q.used_wrap);
+            }
+            self.set_geometry_to(w);
+            let cur = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
+            w.shared.acked_seq.store(cur, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(unix)]
+        {
+            self.publish_geom_proc();
+            if let Some(p) = self.blk_proc.as_ref() {
+                let q = &self.queues[0];
+                if q.packed {
+                    p.set_packed_cursors(q.avail_idx, q.avail_wrap, q.used_idx, q.used_wrap);
+                }
+                self.set_geometry_to_proc(p);
+            }
+        }
+        self.worker_armed_seq = 0;
         true
     }
 
@@ -990,6 +1043,51 @@ impl VirtioPciBlk {
         }
         #[cfg(unix)]
         if let Some(p) = self.blk_proc.as_ref() { p.ack_completions(); }
+    }
+
+    /// Snapshot/migration quiesce for the PCI transport: drain in-flight I/O and park the backend.
+    pub fn prepare_snapshot_impl(&mut self) {
+        if let Some(w) = self.worker.as_ref() {
+            self.set_geometry_to(w);
+            if !w.quiesce(std::time::Duration::from_secs(2)) {
+                tracing::warn!("virtio-pci-blk: worker quiesce timed out before snapshot");
+            }
+        }
+        #[cfg(unix)]
+        if let Some(p) = self.blk_proc.as_ref() {
+            let q = &self.queues[0];
+            p.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);
+            if !p.quiesce(std::time::Duration::from_secs(2)) {
+                tracing::warn!("virtio-pci-blk: backend process quiesce timed out before snapshot");
+            }
+        }
+    }
+    pub fn resume_after_snapshot_impl(&mut self) {
+        if let Some(w) = self.worker.as_ref() {
+            w.unquiesce();
+        }
+        #[cfg(unix)]
+        if let Some(p) = self.blk_proc.as_ref() {
+            p.unquiesce();
+        }
+        // Snapshot quiesce may have completed an in-flight request (posting its used entry) after
+        // the source vCPU was already parked, so the guest never saw the completion interrupt. On
+        // restore/migration the guest would then wait forever for that interrupt. Re-arm the
+        // queue's MSI-X (or INTx) when the backend has an unacknowledged completion.
+        #[cfg(unix)]
+        let unacked = self.restored_unacked
+            || self.backend_seq().map(|(s, a)| s != a).unwrap_or(false);
+        #[cfg(not(unix))]
+        let unacked = self.restored_unacked;
+        if unacked {
+            if self.msix.enable {
+                self.msix.raise_queue(self.qidx());
+            } else if self.irq.allow_intx {
+                self.legacy_isr |= 1;
+                self.legacy_irq = true;
+            }
+        }
+        self.restored_unacked = false;
     }
 
     /// Attach the dedicated block worker and push the current queue geometry to it.
