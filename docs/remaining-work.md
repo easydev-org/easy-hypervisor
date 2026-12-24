@@ -225,7 +225,15 @@
 >   Solaris 11.4 的其余两个子问题（xHCI panic 清理路径、live ramdisk 占用/慢）仍需后续跟进。
 > - **xhci 诊断日志降级**：`xhci.rs` 里 88 处 `tracing::info!`（每次 USBSTS/PORTSC/doorbell/command 读都打）全部改为
 >   `tracing::debug!`，默认 info 级别不再产生百万行日志；需要诊断时用 `RUST_LOG=debug`（`EASY_HYPERVISOR_XHCI_TRACE`
->   门控的 trace 不变）。这是 issue 中 OpenIndiana 比 qemu 慢 10–20× 的可疑原因之一，仍在实测。
+>   门控的 trace 不变）。这是 issue 中 OpenIndiana 比 qemu 慢 10–20× 的可疑原因之一。
+> - **实测修正（OpenIndiana 2026.10 GUI ISO，kvmdev-async）**：日志降级后 ehyp 与 qemu（同一 ISO、OVMF、
+>   q35、4 vCPU/4 GiB，同一 pod）在 2 分钟内**都停在 loader 的 `Booting...`**，串口输出不再增长（qemu 参照也
+>   一样），说明先前“ehyp 卡在 Booting...”的判断不能归因于 xHCI/AHCI（guest 尚未进入内核 USB/SATA 初始化），
+>   且 qemu 在该 pod 上同样慢（CPU 共享宿主）。后续定位需从 loader / OVMF / 计时器路径入手，而非 xHCI。
+> - **未做/待查**：Solaris 11.4 的 xHCI panic（`xhci_free_event_ring` 清理路径）本次未改动 xhci 的 RUN 事件策略
+>   （曾尝试去掉 RUN 时的 Port Status Change 事件以匹配 qemu，但会破坏 macOS/Windows 依赖的枚举时序，已回退，
+>   需专门研究 illumos attach 失败路径）；OpenIndiana 的 live ramdisk 96% 满/lightdm 失败与 10–20× 慢需先在
+>   qemu 参照下复现 loader 阶段耗时后再定。
 >
 > **Round 27（2026-12-24）— HTTP 控制面 token + per-VM ehctrl 端点 + vm_id 校验 + leader 退出清理**：
 > - HTTP 鉴权：`--api-token TOKEN` 或 `EHYP_API_TOKEN`；配置后除 `/healthz` 外所有路径需
