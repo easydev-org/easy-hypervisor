@@ -1035,7 +1035,7 @@ impl MicroVm {
                 });
                 if let Ok(notify) = EventFd::new(crate::sys::EFD_NONBLOCK) {
                     let addr = VIRTIO_MMIO_ADDR + 0x50;
-                    if self.vm.register_ioevent(notify.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), 0u16).is_ok() {
+                    if self.vm.register_ioevent(notify.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), 0u32).is_ok() {
                         // Give the worker a dup of the virtio GSI's irqfd so it can wake a HLT-parked
                         // vCPU directly at completion (the run loop may never iterate while the guest
                         // waits). -1 means no irqfd (fall back to the run loop's inject_irq path).
@@ -1137,7 +1137,7 @@ impl MicroVm {
                 if let Ok(efd) = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK) {
                     if self
                         .vm
-                        .register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(VIRTIO_NET_ADDR + 0x50), q as u16)
+                        .register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(VIRTIO_NET_ADDR + 0x50), q)
                         .is_ok()
                     {
                         // Keep the EventFd alive in Devices (KVM holds its own reference via
@@ -1213,7 +1213,7 @@ impl MicroVm {
                 let Ok(efd) = crate::sys::event_from_raw(dup) else { continue; };
                 if self
                     .vm
-                    .register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), q as u16)
+                    .register_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), q)
                     .is_ok()
                 {
                     tracing::info!(addr = format!("{addr:#x}"), q, "vhost-user mmio ioeventfd registered");

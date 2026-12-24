@@ -384,7 +384,7 @@ impl Devices {
         #[cfg(not(unix))]
         { let _ = ctx; return; }
         let Some(br) = self.pci.as_ref() else { return };
-        let mut todo: Vec<((u8, u8, u64, u32), u64, u16, crate::RawFd)> = Vec::new();
+        let mut todo: Vec<((u8, u8, u64, u32), u64, u32, crate::RawFd)> = Vec::new();
         for slot in br.slots.iter() {
             let dev = slot.dev;
             let mut specs = slot.dev_obj.ioevent_specs();
@@ -398,7 +398,7 @@ impl Devices {
                 if self.vhost_ioevent_done.contains(&key) {
                     continue;
                 }
-                todo.push((key, b.base + off, datamatch as u16, fd));
+                todo.push((key, b.base + off, datamatch, fd));
             }
         }
         for (key, addr, datamatch, fd) in todo {
@@ -430,7 +430,7 @@ impl Devices {
         { let _ = ctx; for (key, _efd) in self.vhost_ioeventfds.drain(..) { let _ = key; } self.vhost_ioevent_done.clear(); return; }
         for (key, efd) in self.vhost_ioeventfds.drain(..) {
             let addr = key.2;
-            let _ = ctx.vm.unregister_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), key.3 as u16);
+            let _ = ctx.vm.unregister_ioevent(efd.as_raw_fd(), crate::hv::IoEventAddr::Mmio(addr), key.3);
             tracing::info!(dev = key.0, addr = format!("{addr:#x}"), "vhost-user ioeventfd unregistered");
         }
         self.vhost_ioevent_done.clear();

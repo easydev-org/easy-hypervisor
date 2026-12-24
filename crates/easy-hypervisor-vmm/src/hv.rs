@@ -192,10 +192,10 @@ pub trait Vm: Send + Sync {
     }
     /// Register an eventfd as an ioeventfd: guest access to `addr` with `datamatch` signals it.
     /// Takes ownership of `fd`.
-    fn register_ioevent(&self, _fd: RawFd, _addr: IoEventAddr, _datamatch: u16) -> Result<(), HvError> {
+    fn register_ioevent(&self, _fd: RawFd, _addr: IoEventAddr, _datamatch: u32) -> Result<(), HvError> {
         Err(HvError::Unavailable("register_ioevent".into()))
     }
-    fn unregister_ioevent(&self, _fd: RawFd, _addr: IoEventAddr, _datamatch: u16) -> Result<(), HvError> {
+    fn unregister_ioevent(&self, _fd: RawFd, _addr: IoEventAddr, _datamatch: u32) -> Result<(), HvError> {
         Err(HvError::Unavailable("unregister_ioevent".into()))
     }
     /// Add/replace an MSI route for `gsi` (`addr`/`data`). The VM keeps the full dynamic route table

@@ -316,7 +316,7 @@ impl Vm for KvmVm {
         let efd = evfd_from_fd(fd)?;
         self.inner.vm.unregister_irqfd(&efd, gsi).map_err(hv)
     }
-    fn register_ioevent(&self, fd: RawFd, addr: IoEventAddr, datamatch: u16) -> Result<(), HvError> {
+    fn register_ioevent(&self, fd: RawFd, addr: IoEventAddr, datamatch: u32) -> Result<(), HvError> {
         let efd = evfd_from_fd(fd)?;
         let a = match addr {
             IoEventAddr::Pio(p) => kvm_ioctls::IoEventAddress::Pio(p),
@@ -327,7 +327,7 @@ impl Vm for KvmVm {
             .register_ioevent(&efd, &a, datamatch)
             .map_err(hv)
     }
-    fn unregister_ioevent(&self, fd: RawFd, addr: IoEventAddr, datamatch: u16) -> Result<(), HvError> {
+    fn unregister_ioevent(&self, fd: RawFd, addr: IoEventAddr, datamatch: u32) -> Result<(), HvError> {
         let efd = evfd_from_fd(fd)?;
         let a = match addr {
             IoEventAddr::Pio(p) => kvm_ioctls::IoEventAddress::Pio(p),
