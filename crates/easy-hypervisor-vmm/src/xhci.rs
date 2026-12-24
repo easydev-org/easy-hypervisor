@@ -596,7 +596,7 @@ impl Xhci {
                 let c = self.usbsts_read_count.get();
                 if c < 6000 {
                     self.usbsts_read_count.set(c + 1);
-                    tracing::info!(v = format!("{:#x}", self.usbsts), n = c, "xhci: USBSTS read");
+                    tracing::debug!(v = format!("{:#x}", self.usbsts), n = c, "xhci: USBSTS read");
                 }
                 self.usbsts
             }
@@ -627,7 +627,7 @@ impl Xhci {
                             let c = self.port_read_count[idx].get();
                             if c < 40 {
                                 self.port_read_count[idx].set(c + 1);
-                                tracing::info!(port = idx + 1, v = format!("{:#x}", self.portsc[idx]), n = c,
+                                tracing::debug!(port = idx + 1, v = format!("{:#x}", self.portsc[idx]), n = c,
                                     "xhci: PORTSC read");
                             }
                         }
@@ -682,12 +682,12 @@ impl Xhci {
             let n = self.oper_write_count.get();
             if n < 120 {
                 self.oper_write_count.set(n + 1);
-                tracing::info!(off = format!("{:#x}", offset), val = format!("{:#x}", val), n,
+                tracing::debug!(off = format!("{:#x}", offset), val = format!("{:#x}", val), n,
                     "xhci: oper write");
             }
         }
         if offset == self.op(OP_USBCMD) {
-            tracing::info!(val = format!("{:#x}", val), "xhci: USBCMD written");
+            tracing::debug!(val = format!("{:#x}", val), "xhci: USBCMD written");
             // HCRST: reset, then clear RUN. Host controller reset returns STS to CNR then clear.
             if val & CMD_HCRST != 0 {
                 self.reset();
@@ -752,9 +752,9 @@ impl Xhci {
                 }
                 let stop_ev = self.make_cmd_completion_cc(addr, 0, CC_CMD_RING_STOP);
                 self.post_event(stop_ev, mem);
-                tracing::info!(cs, ca, crr = false, addr = format!("{addr:#x}"), "xhci: command ring stopped");
+                tracing::debug!(cs, ca, crr = false, addr = format!("{addr:#x}"), "xhci: command ring stopped");
             }
-            tracing::info!(val = format!("{:#x}", val), crcr = format!("{:#x}", self.crcr),
+            tracing::debug!(val = format!("{:#x}", val), crcr = format!("{:#x}", self.crcr),
                 "xhci: CRCR written");
             return;
         }
@@ -773,7 +773,7 @@ impl Xhci {
         if offset == self.op(OP_CONFIG) {
             // MaxSlotsEn (low 8 bits) must be clamped to MAX_SLOTS. qemu-xhci reports/allows 64.
             self.config = (val as u8).min(MAX_SLOTS);
-            tracing::info!(config = self.config, maxslots = MAX_SLOTS, "xhci: CONFIG written");
+            tracing::debug!(config = self.config, maxslots = MAX_SLOTS, "xhci: CONFIG written");
             return;
         }
         // Port registers (only the real per-port window: OP_PORTS .. OP_PORTS + MAX_PORTS*0x10).
@@ -791,12 +791,12 @@ impl Xhci {
                 //     xhci_port_notify(port, PORTSC_PRC);
                 // i.e. it gates on PRC, which is clear before the reset. Capture PRC instead.
                 let prc_before = (p & PORTSC_PRC) != 0;
-                tracing::info!(port = idx + 1, val = format!("{:#x}", val), before = format!("{:#x}", p), "xhci: PORTSC write");
+                tracing::debug!(port = idx + 1, val = format!("{:#x}", val), before = format!("{:#x}", p), "xhci: PORTSC write");
                 // W1C change bits
                 p &= !(val & PORTSC_W1C);
                 // Port reset: PR self-clears; a device on the port becomes enabled at high speed.
                 if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                    tracing::info!(port = idx + 1, pr = val & PORTSC_PR != 0, ccs = p & PORTSC_CCS != 0,
+                    tracing::debug!(port = idx + 1, pr = val & PORTSC_PR != 0, ccs = p & PORTSC_CCS != 0,
                         "xhci: PORTSC write reset-check");
                 }
                 if val & PORTSC_PR != 0 && p & PORTSC_CCS != 0 {
@@ -893,7 +893,7 @@ impl Xhci {
                         15 => {} // PLS_RESUME: ignored, like qemu
                         _ => {}
                     }
-                    tracing::info!(port = idx + 1, req_pls, old_pls, notify_plc,
+                    tracing::debug!(port = idx + 1, req_pls, old_pls, notify_plc,
                         "xhci: PORTSC LWS link-state write");
                     if notify_plc {
                         let port_id = (idx as u32) + 1;
@@ -911,7 +911,7 @@ impl Xhci {
                         }
                     }
                 }
-                tracing::info!(port = idx + 1, after = format!("{:#x}", p), "xhci: PORTSC write result");
+                tracing::debug!(port = idx + 1, after = format!("{:#x}", p), "xhci: PORTSC write result");
                 self.portsc[idx] = p;
                 // A guest that is programming ports is clearly past the reset, so deliver any events the
                 // HCRST queued (qemu posts them immediately from xhci_port_update).
@@ -945,14 +945,14 @@ impl Xhci {
                     0x04 => {} // IMOD
                     0x08 => {
                         self.int_ersz[ir] = val;
-                        tracing::info!(ir, erstsz = val, "xhci: ERSTSZ written");
+                        tracing::debug!(ir, erstsz = val, "xhci: ERSTSZ written");
                     }
                     0x10 => {
                         self.erstba[ir] = (self.erstba[ir] & 0xffff_ffff_0000_0000) | ((val & 0xffff_fff0) as u64);
                         let n = self.rt_write_count.get();
                         if n < 60 {
                             self.rt_write_count.set(n + 1);
-                            tracing::info!(ir, sub = 0x10, val = format!("{:#x}", val),
+                            tracing::debug!(ir, sub = 0x10, val = format!("{:#x}", val),
                                 erstba = format!("{:#x}", self.erstba[ir]), n, "xhci: intr write");
                         }
                     }
@@ -961,7 +961,7 @@ impl Xhci {
                         let n = self.rt_write_count.get();
                         if n < 60 {
                             self.rt_write_count.set(n + 1);
-                            tracing::info!(ir, sub = 0x14, val = format!("{:#x}", val),
+                            tracing::debug!(ir, sub = 0x14, val = format!("{:#x}", val),
                                 erstba = format!("{:#x}", self.erstba[ir]), n, "xhci: intr write");
                         }
                         // qemu: writing ERSTBA high triggers xhci_er_reset -> producer index 0, pcs 1,
@@ -976,7 +976,7 @@ impl Xhci {
                         let n = self.rt_write_count.get();
                         if n < 60 {
                             self.rt_write_count.set(n + 1);
-                            tracing::info!(ir, sub = 0x18, val = format!("{:#x}", val), n, "xhci: intr write");
+                            tracing::debug!(ir, sub = 0x18, val = format!("{:#x}", val), n, "xhci: intr write");
                         }
                         // qemu xhci_intr_write ERDP low (hcd-xhci.c): clear EHB if the guest wrote it,
                         // keep the guest's dequeue, and RE-RAISE the interrupt (set EINT) when the new
@@ -1044,7 +1044,7 @@ impl Xhci {
             let epid = (val & 0xff) as u8;
             let streamid = (val >> 16) & 0xffff;
             if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                tracing::info!(slot, epid, streamid, raw = format!("{:#x}", val), erdp0 = format!("{:#x}", self.erdp[0]), "xhci: doorbell write");
+                tracing::debug!(slot, epid, streamid, raw = format!("{:#x}", val), erdp0 = format!("{:#x}", self.erdp[0]), "xhci: doorbell write");
             }
             // PORT OF qemu xhci_doorbell_write: `if (!xhci_running(xhci)) return;` -- doorbells
             // written while the controller is stopped (USBSTS.HCH) or paused are ignored.
@@ -1238,7 +1238,7 @@ impl Xhci {
             }
             self.evt_seg_base[ir] = base;
             self.evt_seg_size[ir] = size;
-            tracing::info!(ir, base = format!("{:#x}", base), size, "xhci: event ring segment resolved");
+            tracing::debug!(ir, base = format!("{:#x}", base), size, "xhci: event ring segment resolved");
             self.evt_prod[ir] = 0;   // producer index, qemu er_ep_idx
             self.evt_cycle[ir] = true; // qemu er_pcs = 1
         }
@@ -1259,7 +1259,7 @@ impl Xhci {
         if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             let ty = (ev[3] >> 10) & 0x3f;
             let label = match ty { 32 => "TRANSFER", 33 => "CMD_COMPLETE", 34 => "PORT_STATUS", _ => "OTHER" };
-            tracing::info!(ir, ty, label, at = format!("{:#x}", write_at), idx,
+            tracing::debug!(ir, ty, label, at = format!("{:#x}", write_at), idx,
                 dw0 = format!("{:#x}", ev[0]), dw1 = format!("{:#x}", ev[1]),
                 dw2 = format!("{:#x}", ev[2]), dw3 = format!("{:#x}", ev[3]),
                 cyc = (ev[3] & 1) != 0, "xhci: EVENT posted");
@@ -1284,7 +1284,7 @@ impl Xhci {
         self.intr_ip |= 1 << ir;
         if pending {
             if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                tracing::info!(ir, erdp = format!("{:#x}", self.erdp[ir]), "xhci: post_event skipped MSI-X: EHB pending");
+                tracing::debug!(ir, erdp = format!("{:#x}", self.erdp[ir]), "xhci: post_event skipped MSI-X: EHB pending");
             }
             return;
         }
@@ -1297,14 +1297,14 @@ impl Xhci {
             self.pending_msix.push_back(ir as u8);
             self.intr_ip &= !(1 << ir);
             if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                tracing::info!(ir, "xhci: post_event queued MSI-X vector");
+                tracing::debug!(ir, "xhci: post_event queued MSI-X vector");
             }
         } else if self.irq.allow_msi && self.msi_enabled && self.msi_addr != 0 {
             // Opt-in MSI fallback (qemu xhci_pci_intr_raise): only when [irq] allow_msi = true.
             self.pending_msi = true;
             self.intr_ip &= !(1 << ir);
         } else if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-            tracing::info!(ir, msix_enabled = self.msix_enabled, mask = self.msix_function_mask,
+            tracing::debug!(ir, msix_enabled = self.msix_enabled, mask = self.msix_function_mask,
                 entry_masked = self.msix_table[ir].masked(), "xhci: post_event MSI-X suppressed");
         }
     }
@@ -1336,7 +1336,7 @@ impl Xhci {
         let mut addr = self.crcr & CRCR_MASK;
         let mut ccs = (self.crcr & 1) != 0;
         let mut count = 0usize;
-        tracing::info!(crcr = format!("{:#x}", self.crcr), ccs, "xhci: process_command_ring");
+        tracing::debug!(crcr = format!("{:#x}", self.crcr), ccs, "xhci: process_command_ring");
         loop {
             // qemu COMMAND_LIMIT guard: a malformed ring must not spin forever.
             if count > 256 {
@@ -1360,14 +1360,14 @@ impl Xhci {
                 let n = self.cmd_empty_count.get();
                 if n < 12 {
                     self.cmd_empty_count.set(n + 1);
-                    tracing::info!(addr = format!("{:#x}", addr), cycle, ccs, n,
+                    tracing::debug!(addr = format!("{:#x}", addr), cycle, ccs, n,
                         dw0 = format!("{:#x}", trb[0]), dw2 = format!("{:#x}", trb[2]), dw3 = format!("{:#x}", trb[3]),
                         "xhci: cmd ring empty (cycle mismatch)");
                 }
                 break; // ring empty
             }
             let trb_type = (trb[3] >> 10) & 0x3f;
-            tracing::info!(trb_type, dw0 = format!("{:#x}", trb[0]), dw1 = format!("{:#x}", trb[1]), dw3 = format!("{:#x}", trb[3]), "xhci: command");
+            tracing::debug!(trb_type, dw0 = format!("{:#x}", trb[0]), dw1 = format!("{:#x}", trb[1]), dw3 = format!("{:#x}", trb[3]), "xhci: command");
             let cc = self.handle_command(trb, trb_type, mem);
             // Post command completion event for real commands, carrying the real completion code.
             // PORT OF qemu xhci_process_commands: `event.slotid = slotid;` where slotid comes from
@@ -1421,7 +1421,7 @@ impl Xhci {
             let n = self.cmd_trace_count.get();
             if n < 40 {
                 self.cmd_trace_count.set(n + 1);
-                tracing::info!(trb_type, slot = ((trb[3] >> 24) & 0xff),
+                tracing::debug!(trb_type, slot = ((trb[3] >> 24) & 0xff),
                     dci = ((trb[3] >> 16) & 0x1f), n,
                     dw0 = format!("{:#x}", trb[0]), dw3 = format!("{:#x}", trb[3]),
                     "xhci: COMMAND");
@@ -1487,13 +1487,13 @@ impl Xhci {
                             let d1 = u32::from_le_bytes([icc[4],icc[5],icc[6],icc[7]]);
                             if let Some(sc) = Self::read_context(mem, ic + 32) {
                                 let port = (sc[1] >> 16) & 0xff;
-                                tracing::info!(slot, icc_dw0 = format!("{:#x}", d0), icc_dw1 = format!("{:#x}", d1), slot_ctx_dw1 = format!("{:#x}", sc[1]), root_port = port, "xhci: AddressDevice IC");
+                                tracing::debug!(slot, icc_dw0 = format!("{:#x}", d0), icc_dw1 = format!("{:#x}", d1), slot_ctx_dw1 = format!("{:#x}", sc[1]), root_port = port, "xhci: AddressDevice IC");
                             }
                         }
                         if let Some(ep0_ctx) = Self::read_context(mem, ic + 64) {
                             let ep0_deq = (ep0_ctx[3] as u64) << 32 | (ep0_ctx[2] as u64 & 0xffff_ffff_ffff_fff0);
                             if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                                tracing::info!(slot, ep0_deq = format!("{:#x}", ep0_deq), dw2 = format!("{:#x}", ep0_ctx[2]),
+                                tracing::debug!(slot, ep0_deq = format!("{:#x}", ep0_deq), dw2 = format!("{:#x}", ep0_ctx[2]),
                                     "xhci: AddressDevice EP0 in-ctx deq (this is the ring macOS wants)");
                             }
                             if ep0_deq != 0 {
@@ -1567,12 +1567,12 @@ impl Xhci {
                             }
                         }
                     }
-                    tracing::info!(slot, wrote_slot_ctx = wrote, "xhci: Reset Device (slot -> Default)");
+                    tracing::debug!(slot, wrote_slot_ctx = wrote, "xhci: Reset Device (slot -> Default)");
                 }
             }
             TRB_DISABLE_SLOT => {
                 let slot = cmd_slot;
-                tracing::info!(slot, "xhci: Disable Slot (macOS gave up on this device)");
+                tracing::debug!(slot, "xhci: Disable Slot (macOS gave up on this device)");
                 if slot > 0 && slot < self.slots.len() {
                     self.slots[slot].enabled = false;
                     self.slots[slot].addressed = false;
@@ -1613,7 +1613,7 @@ impl Xhci {
                                 (TRB_TRANSFER << 10) | (1 << 0) | (1u32 << 16) | ((slot as u32) << 24),
                             ];
                             self.post_event(ev, mem);
-                            tracing::info!(slot, pend = format!("{:#x}", pend),
+                            tracing::debug!(slot, pend = format!("{:#x}", pend),
                                 "xhci: reported CC_STOPPED for killed EP0 transfer");
                         }
                     } else if self.slots[slot].ep_in.as_ref().map(|e| e.ep_id) == Some(dci) {
@@ -1645,12 +1645,12 @@ impl Xhci {
                                     | ((slot as u32) << 24),
                             ];
                             self.post_event_ir(ir, ev, mem);
-                            tracing::info!(slot, dci, trb = format!("{:#x}", trb_addr), len,
+                            tracing::debug!(slot, dci, trb = format!("{:#x}", trb_addr), len,
                                 "xhci: reported CC_STOPPED for killed EP_IN transfer");
                         }
                         self.write_ep_in_context_state(slot, mem);
                     }
-                    tracing::info!(slot, dci, "xhci: Stop Endpoint -> stopped");
+                    tracing::debug!(slot, dci, "xhci: Stop Endpoint -> stopped");
                 }
             }
             // Reset Endpoint (xHCI §6.4.3.4): also leaves the endpoint STOPPED with a reset ring.
@@ -1673,7 +1673,7 @@ impl Xhci {
                     self.slots[slot].ep_in.as_ref().map(|e| e.stopped).unwrap_or(false)
                 };
                 if !halted {
-                    tracing::info!(slot, dci, "xhci: Reset Endpoint refused (endpoint not halted)");
+                    tracing::debug!(slot, dci, "xhci: Reset Endpoint refused (endpoint not halted)");
                     cc = 19; // CC_CONTEXT_STATE_ERROR
                 } else {
                     if dci == 1 {
@@ -1681,7 +1681,7 @@ impl Xhci {
                     } else if let Some(ep) = self.slots[slot].ep_in.as_mut() {
                         ep.stopped = true;
                     }
-                    tracing::info!(slot, dci, "xhci: Reset Endpoint -> stopped");
+                    tracing::debug!(slot, dci, "xhci: Reset Endpoint -> stopped");
                 }
                 }
             }
@@ -1736,7 +1736,7 @@ impl Xhci {
                                         }
                                     }
                                 }
-                                tracing::info!(slot, ictl_d0 = format!("{:#x}", d0),
+                                tracing::debug!(slot, ictl_d0 = format!("{:#x}", d0),
                                     ictl_d1 = format!("{:#x}", d1), "xhci: Evaluate Context applied");
                             }
                         }
@@ -1795,7 +1795,7 @@ impl Xhci {
                             });
                         }
                     }
-                    tracing::info!(slot, dci, addr = format!("{:#x}", addr), dcs, "xhci: Set TR Dequeue Pointer");
+                    tracing::debug!(slot, dci, addr = format!("{:#x}", addr), dcs, "xhci: Set TR Dequeue Pointer");
                     if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
                         // Sweep the whole ring the guest asked about: dump TRBs from a plausible base
                         // (addr - 0x140, the 20-TRB span macOS uses) through addr so we can see exactly
@@ -1806,7 +1806,7 @@ impl Xhci {
                             if let Some(t) = Self::read_trb(mem, a) {
                                 let ty = (t[3] >> 10) & 0x3f;
                                 if ty != 0 {
-                                    tracing::info!(slot, a = format!("{:#x}", a), trb_type = ty,
+                                    tracing::debug!(slot, a = format!("{:#x}", a), trb_type = ty,
                                         cyc = (t[3] & 1) != 0, dw0 = format!("{:#x}", t[0]),
                                         "xhci: EP0 ring TRB map");
                                 }
@@ -1818,7 +1818,7 @@ impl Xhci {
                             let a = (addr as i64 + delta * 16).max(0) as u64;
                             if let Some(t) = Self::read_trb(mem, a) {
                                 let ty = (t[3] >> 10) & 0x3f;
-                                tracing::info!(slot, dci, a = format!("{:#x}", a), trb_type = ty,
+                                tracing::debug!(slot, dci, a = format!("{:#x}", a), trb_type = ty,
                                     dw0 = format!("{:#x}", t[0]), dw3 = format!("{:#x}", t[3]),
                                     "xhci: TRB near Set-Dequeue target");
                             }
@@ -1844,7 +1844,7 @@ impl Xhci {
             let n = self.cmd_fail_count.get();
             if n < 20 {
                 self.cmd_fail_count.set(n + 1);
-                tracing::info!(cmd_addr = format!("{:#x}", cmd_addr), cmd_type, cc, n,
+                tracing::debug!(cmd_addr = format!("{:#x}", cmd_addr), cmd_type, cc, n,
                     "xhci: command rejected (non-success CC sent to guest)");
             }
         }
@@ -1861,7 +1861,7 @@ impl Xhci {
         let _ = cmd_type;
         let slot = self.last_cmd_slot as u32;
         if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-            tracing::info!(cmd_addr = format!("{:#x}", cmd_addr), cmd_type, slot, "xhci: make_cmd_completion");
+            tracing::debug!(cmd_addr = format!("{:#x}", cmd_addr), cmd_type, slot, "xhci: make_cmd_completion");
         }
         let ev = [
             cmd_addr as u32,
@@ -1872,7 +1872,7 @@ impl Xhci {
         if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             // qemu reference (macOS 26 trace): Configure Endpoint slot1 -> c 0x01008400,
             // slot2 -> c 0x02008401. i.e. DW3 = (slot<<24) | 0x8401 (+cycle). Print ours to compare.
-            tracing::info!(cmd_type, slot, dw2 = format!("{:#x}", ev[2]), dw3 = format!("{:#x}", ev[3]),
+            tracing::debug!(cmd_type, slot, dw2 = format!("{:#x}", ev[2]), dw3 = format!("{:#x}", ev[3]),
                 "xhci: CMD COMPLETION EV");
         }
         ev
@@ -2022,13 +2022,13 @@ impl Xhci {
         // CErr = 3 (DW1 bits 2:1); error handling required for EP0.
         ep0_out[1] = (ep0_out[1] & !0x6) | (3u32 << 1);
         ep0_out[0] = (ep0_out[0] & !0x7) | 1; // EP_RUNNING
-        tracing::info!(slot, ep0_dw0 = format!("{:#x}", ep0_out[0]), ep0_dw1 = format!("{:#x}", ep0_out[1]),
+        tracing::debug!(slot, ep0_dw0 = format!("{:#x}", ep0_out[0]), ep0_dw1 = format!("{:#x}", ep0_out[1]),
             ep0_dw2 = format!("{:#x}", ep0_out[2]), ep0_dw3 = format!("{:#x}", ep0_out[3]), mps_in = mps,
             "xhci: EP0 output ctx (post Address Device)");
         for (i, c) in ep0_out.iter().enumerate() {
             let _ = mem.write_bytes(dev_ctx + 32 + (i as u64) * 4, &c.to_le_bytes());
         }
-        tracing::info!(slot, dev_ctx = format!("{:#x}", dev_ctx), "xhci: wrote Output Device Context (Addressed)");
+        tracing::debug!(slot, dev_ctx = format!("{:#x}", dev_ctx), "xhci: wrote Output Device Context (Addressed)");
         // Keep the output EP0 dequeue consistent with our tracked producer state.
         self.write_ep0_dequeue(slot, mem);
     }
@@ -2068,7 +2068,7 @@ impl Xhci {
         }
         let base = self.slots[slot].ep0_ring_base;
         let deq = self.slots[slot].ep0_dequeue;
-        tracing::info!(slot, why, base = format!("{:#x}", base), deq = format!("{:#x}", deq),
+        tracing::debug!(slot, why, base = format!("{:#x}", base), deq = format!("{:#x}", deq),
             dcs = self.slots[slot].ep0_dcs, "xhci: EP0 ring dump");
         if base == 0 {
             return;
@@ -2078,7 +2078,7 @@ impl Xhci {
             if let Some(t) = Self::read_trb(mem, a) {
                 let ty = (t[3] >> 10) & 0x3f;
                 if ty != 0 {
-                    tracing::info!(slot, a = format!("{:#x}", a), ty,
+                    tracing::debug!(slot, a = format!("{:#x}", a), ty,
                         cyc = (t[3] & 1) != 0, dw0 = format!("{:#x}", t[0]),
                         dw2 = format!("{:#x}", t[2]), "xhci: EP0 ring TRB");
                 }
@@ -2097,7 +2097,7 @@ impl Xhci {
         }
         let octx = u64::from_le_bytes(p) & 0xffff_ffff_ffff_fff0;
         if octx == 0 {
-            tracing::info!(slot, dcbaa = format!("{:#x}", dcbaa),
+            tracing::debug!(slot, dcbaa = format!("{:#x}", dcbaa),
                 "xhci: Configure Endpoint aborting -- DCBAA[slot] is empty (no device context)");
             return;
         }
@@ -2119,7 +2119,7 @@ impl Xhci {
         // post-Configure 3.4 s silence and Disable Slot). EP0 is established by Address Device and is
         // left untouched here, exactly like qemu.
         let add_eps = add_eps & !(1 << 1);
-        tracing::info!("xhci: configure add_eps slot={} add_eps={:#x} ic={:#x}", slot, add_eps, ic);
+        tracing::debug!("xhci: configure add_eps slot={} add_eps={:#x} ic={:#x}", slot, add_eps, ic);
         for i in 2..32u64 {
             if add_eps & (1 << i) == 0 {
                 continue;
@@ -2159,7 +2159,7 @@ impl Xhci {
                     // Only fall back to the tracked value if the input context carried no dequeue.
                     let in_deq = (dummy[3] as u64) << 32 | (dummy[2] as u64 & 0xffff_ffff_ffff_fff0);
                     if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                        tracing::info!(slot, in_deq = format!("{:#x}", in_deq), dc = dummy[2] & 1,
+                        tracing::debug!(slot, in_deq = format!("{:#x}", in_deq), dc = dummy[2] & 1,
                             "xhci: configure EP0 in-ctx deq (qemu-trace: expect a post-configure GET_DESCRIPTOR(report) len74 then first ep_kick epid3)");
                     }
                     {
@@ -2227,7 +2227,7 @@ impl Xhci {
                         let binterval = ((ep_ctx[0] >> 16) & 0xff) as u32;
                         let microframes = 1u64 << binterval.min(15);
                         self.intr_interval_us = (microframes * 125).max(1000);
-                        tracing::info!(slot, dci = i, deq = format!("{:#x}", deq), ep_type,
+                        tracing::debug!(slot, dci = i, deq = format!("{:#x}", deq), ep_type,
                             binterval, interval_us = self.intr_interval_us,
                             "xhci: configure loaded IN endpoint");
                     } else if is_out && (deq != 0 || ep_ctx[2] != 0 || ep_ctx[3] != 0) {
@@ -2239,7 +2239,7 @@ impl Xhci {
                             stopped: false,
                             pending_trb: None,
                         });
-                        tracing::info!(slot, dci = i, deq = format!("{:#x}", deq), ep_type,
+                        tracing::debug!(slot, dci = i, deq = format!("{:#x}", deq), ep_type,
                             "xhci: configure loaded OUT endpoint");
                     }
                 }
@@ -2260,7 +2260,7 @@ impl Xhci {
                 // (DW0[31:27]). If it only says 1 (EP0 alone) macOS believes no interrupt endpoint
                 // exists and never posts a TRB to EP3 -- which is exactly what we observe (EP3 ring
                 // 0x5e528ac0 / 0x5e52b300 stay all-zero).
-                tracing::info!(slot, in_entries = entries, out_entries = (slot_ctx[0] >> 27) & 0x1f,
+                tracing::debug!(slot, in_entries = entries, out_entries = (slot_ctx[0] >> 27) & 0x1f,
                     add_eps = format!("{:#x}", add_eps),
                     "xhci: slot Context Entries (input -> output)");
             }
@@ -2269,13 +2269,13 @@ impl Xhci {
             }
             // Dump the final output EP0 context so we can compare to what a working pipe needs.
             if let Some(ep0) = Self::read_context(mem, octx + 32) {
-                tracing::info!(slot, ep0_0 = format!("{:#x}", ep0[0]), ep0_1 = format!("{:#x}", ep0[1]), ep0_2 = format!("{:#x}", ep0[2]), ep0_3 = format!("{:#x}", ep0[3]), ep0_4 = format!("{:#x}", ep0[4]), "xhci: Configure Endpoint -> CONFIGURED");
+                tracing::debug!(slot, ep0_0 = format!("{:#x}", ep0[0]), ep0_1 = format!("{:#x}", ep0[1]), ep0_2 = format!("{:#x}", ep0[2]), ep0_3 = format!("{:#x}", ep0[3]), ep0_4 = format!("{:#x}", ep0[4]), "xhci: Configure Endpoint -> CONFIGURED");
                 // Dump the OUTPUT endpoint contexts macOS will read to build its pipes. DCI3 lives at
                 // octx + 32*3. If its state/type/MPS are wrong macOS never opens the interrupt pipe and
                 // therefore never posts an interrupt-IN TRB (qemu's trace shows 14,604 EP3 transfers).
                 for dci in 2..=4u64 {
                     if let Some(c3) = Self::read_context(mem, octx + 32 * dci) {
-                        tracing::info!(slot, dci, e0 = format!("{:#x}", c3[0]), e1 = format!("{:#x}", c3[1]),
+                        tracing::debug!(slot, dci, e0 = format!("{:#x}", c3[0]), e1 = format!("{:#x}", c3[1]),
                             e2 = format!("{:#x}", c3[2]), e3 = format!("{:#x}", c3[3]),
                             "xhci: OUTPUT ep context (post Configure)");
                     }
@@ -2290,7 +2290,7 @@ impl Xhci {
             // Dump the DCI-3 output endpoint context too: macOS reads this after SET_CONFIGURATION to
             // create the interrupt-IN pipe, and DS_* fields must be Running + valid ring + correct type.
             if let Some(ep3) = Self::read_context(mem, octx + 32 * 3) {
-                tracing::info!(slot, dci = 3u32, dw0 = format!("{:#x}", ep3[0]), dw1 = format!("{:#x}", ep3[1]), dw2 = format!("{:#x}", ep3[2]), dw3 = format!("{:#x}", ep3[3]), "xhci: output EP3 ctx");
+                tracing::debug!(slot, dci = 3u32, dw0 = format!("{:#x}", ep3[0]), dw1 = format!("{:#x}", ep3[1]), dw2 = format!("{:#x}", ep3[2]), dw3 = format!("{:#x}", ep3[3]), "xhci: output EP3 ctx");
             }
         }
     }
@@ -2304,7 +2304,7 @@ impl Xhci {
         if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             for dci in 1u64..8 {
                 if let Some(c) = Self::read_context(mem, ic + (dci + 1) * 32) {
-                    tracing::info!(slot, dci, dw0 = format!("{:#x}", c[0]), dw1 = format!("{:#x}", c[1]), dw2 = format!("{:#x}", c[2]), dw3 = format!("{:#x}", c[3]), "xhci: ConfigEP IC ctx");
+                    tracing::debug!(slot, dci, dw0 = format!("{:#x}", c[0]), dw1 = format!("{:#x}", c[1]), dw2 = format!("{:#x}", c[2]), dw3 = format!("{:#x}", c[3]), "xhci: ConfigEP IC ctx");
                 }
             }
         }
@@ -2329,7 +2329,7 @@ impl Xhci {
                         stopped: false,
                         pending_trb: None,
                     });
-                    tracing::info!(slot, dci, ep_type, deq = format!("{:#x}", deq), "xhci: Configure Endpoint IN ep");
+                    tracing::debug!(slot, dci, ep_type, deq = format!("{:#x}", deq), "xhci: Configure Endpoint IN ep");
                     return;
                 }
             }
@@ -2465,7 +2465,7 @@ impl Xhci {
                     if n < 300 {
                         self.msd_trace_count.set(n + 1);
                         let t = Self::read_trb(mem, deq);
-                        tracing::info!(slot, deq = format!("{:#x}", deq), dcs, trb = ?t, "xhci: MSD OUT chain empty");
+                        tracing::debug!(slot, deq = format!("{:#x}", deq), dcs, trb = ?t, "xhci: MSD OUT chain empty");
                     }
                 }
                 return;
@@ -2490,7 +2490,7 @@ impl Xhci {
                         let n = self.msd_trace_count.get();
                         if n < 300 {
                             self.msd_trace_count.set(n + 1);
-                            tracing::info!(slot, cdb = format!("{:02x?}", &data[15..27]), "xhci: MSD CBW");
+                            tracing::debug!(slot, cdb = format!("{:02x?}", &data[15..27]), "xhci: MSD CBW");
                         }
                     }
                     total = total.saturating_add(accepted as u32);
@@ -2597,7 +2597,7 @@ impl Xhci {
                     if !ok && n < 20 {
                         self.ep0_kick_bad.set(n + 1);
                         let t = Self::read_trb(mem, deq);
-                        tracing::info!(slot, deq = format!("{:#x}", deq), dcs = self.slots[slot].ep0_dcs,
+                        tracing::debug!(slot, deq = format!("{:#x}", deq), dcs = self.slots[slot].ep0_dcs,
                             ty = t.map(|x| (x[3] >> 10) & 0x3f).unwrap_or(999),
                             cyc = t.map(|x| (x[3] & 1) != 0).unwrap_or(false), n,
                             "xhci: EP0 doorbell but ring head not a live SETUP");
@@ -2621,7 +2621,7 @@ impl Xhci {
                     return;
                 }
                 if !matches {
-                    tracing::info!(slot, dci, loaded = ?self.slots[slot].ep_in.as_ref().map(|e| e.ep_id),
+                    tracing::debug!(slot, dci, loaded = ?self.slots[slot].ep_in.as_ref().map(|e| e.ep_id),
                         "xhci: doorbell for non-EP0 endpoint with no loaded endpoint");
                     return;
                 }
@@ -2643,7 +2643,7 @@ impl Xhci {
                                     }
                                 }
                             }
-                            tracing::info!(slot, dci, deq = format!("{:#x}", deq), dcs,
+                            tracing::debug!(slot, dci, deq = format!("{:#x}", deq), dcs,
                                 head = ?head, nearby_normal = %found.join(","),
                                 "xhci: non-EP0 doorbell ring state");
                         }
@@ -2829,7 +2829,7 @@ impl Xhci {
                     if n < 4 {
                         self.msd_empty_trace.set(n + 1);
                         let t = Self::read_trb(mem, deq);
-                        tracing::info!(slot, deq = format!("{:#x}", deq), dcs, trb = ?t, "xhci: MSD IN chain empty");
+                        tracing::debug!(slot, deq = format!("{:#x}", deq), dcs, trb = ?t, "xhci: MSD IN chain empty");
                     }
                 }
                 return;
@@ -2900,7 +2900,7 @@ impl Xhci {
                 let n = self.msd_trace_count.get();
                 if n < 300 {
                     self.msd_trace_count.set(n + 1);
-                    tracing::info!(slot, deq = format!("{:#x}", deq), n, ev_len, ccode, "xhci: MSD IN event");
+                    tracing::debug!(slot, deq = format!("{:#x}", deq), n, ev_len, ccode, "xhci: MSD IN event");
                 }
             }
             self.post_event_ir(ir, ev, mem);
@@ -2923,12 +2923,12 @@ impl Xhci {
             let (deq, dcs) = match &self.slots[slot].ep_in {
                 Some(ep) => (ep.tr_dequeue, ep.dcs),
                 None => {
-                    tracing::info!(slot, "xhci: EP_IN no endpoint loaded (ep_in=None)");
+                    tracing::debug!(slot, "xhci: EP_IN no endpoint loaded (ep_in=None)");
                     return;
                 }
             };
             if deq == 0 {
-                tracing::info!(slot, "xhci: EP_IN deq==0");
+                tracing::debug!(slot, "xhci: EP_IN deq==0");
                 return;
             }
             let trb = match Self::read_trb(mem, deq) {
@@ -2954,7 +2954,7 @@ impl Xhci {
                             if let Some(t) = Self::read_trb(mem, a) {
                                 let ty = (t[3] >> 10) & 0x3f;
                                 if (1..=4).contains(&ty) && t != [0u32; 4] && hits < 4 {
-                                    tracing::info!(slot, deq = format!("{:#x}", deq), dcs, n,
+                                    tracing::debug!(slot, deq = format!("{:#x}", deq), dcs, n,
                                         a = format!("{:#x}", a), ty,
                                         dw0 = format!("{:#x}", t[0]), dw2 = format!("{:#x}", t[2]),
                                         dw3 = format!("{:#x}", t[3]), "xhci: nearby TRB-like block");
@@ -2970,7 +2970,7 @@ impl Xhci {
                     let n = self.ep_in_scan_diag.get();
                     if n < 16 {
                         self.ep_in_scan_diag.set(n + 1);
-                        tracing::info!(slot, deq = format!("{:#x}", deq), dcs, cyc = (trb[3] & 1 != 0), dw3 = format!("{:#x}", trb[3]), "xhci: EP_IN cycle mismatch (ring empty)");
+                        tracing::debug!(slot, deq = format!("{:#x}", deq), dcs, cyc = (trb[3] & 1 != 0), dw3 = format!("{:#x}", trb[3]), "xhci: EP_IN cycle mismatch (ring empty)");
                     }
                 }
                 return; // no more TRBs
@@ -3064,10 +3064,10 @@ impl Xhci {
             }
             let buf = (trb[1] as u64) << 32 | trb[0] as u64;
             let len = (trb[2] & 0x1_ffff) as usize;
-            tracing::info!(slot, deq = format!("{:#x}", deq), len, "xhci: EP_IN delivering report");
+            tracing::debug!(slot, deq = format!("{:#x}", deq), len, "xhci: EP_IN delivering report");
             if crate::envcfg::flag("EASY_HYPERVISOR_HIDTR") && deq != self.last_hid_log_deq {
                 self.last_hid_log_deq = deq;
-                tracing::info!(slot, kind = if matches!(kind, HidKind::Keyboard) { "kbd" } else { "tablet" }, ptr_x = self.ptr_x, ptr_y = self.ptr_y,
+                tracing::debug!(slot, kind = if matches!(kind, HidKind::Keyboard) { "kbd" } else { "tablet" }, ptr_x = self.ptr_x, ptr_y = self.ptr_y,
                     buttons = self.ptr_buttons, kb_mod = self.kb_mod,
                     keys = ?self.kb_keys, "xhci: EP_IN report state");
             }
@@ -3165,7 +3165,7 @@ impl Xhci {
             return; // ring empty at this dequeue (qemu returns 0)
         }
         if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-            tracing::info!(slot, deq = format!("{:#x}", deq), trb_type, dw3 = format!("{:#x}", setup[3]), "xhci: EP0 head TRB");
+            tracing::debug!(slot, deq = format!("{:#x}", deq), trb_type, dw3 = format!("{:#x}", setup[3]), "xhci: EP0 head TRB");
             // When the head TRB is not a setup stage, sweep the neighbouring ring slots (both before and
             // after deq, as well as the base passed at Address Device) and report ANY slot that looks
             // like a setup TRB. This distinguishes "macOS wrote the ring at a different address than our
@@ -3176,7 +3176,7 @@ impl Xhci {
                     if let Some(t) = Self::read_trb(mem, a) {
                         let ty = (t[3] >> 10) & 0x3f;
                         if ty == TRB_SETUP {
-                            tracing::info!(slot, addr = format!("{:#x}", a), delta,
+                            tracing::debug!(slot, addr = format!("{:#x}", a), delta,
                                 "xhci: EP0 found SETUP TRB NEARBY (dequeue desync)");
                         }
                     }
@@ -3229,7 +3229,7 @@ impl Xhci {
                 .map(|d| d.as_micros() as u64).unwrap_or(0);
             self.hid_idle_next_us[ki] = now_us + (self.hid_idle[ki] as u64) * 4000;
             self.hid_idle_pending[ki] = false;
-            tracing::info!(slot, idle = self.hid_idle[ki], "xhci: HID SET_IDLE");
+            tracing::debug!(slot, idle = self.hid_idle[ki], "xhci: HID SET_IDLE");
         }
         // Data stage TRB follows the setup TRB.
         // PORT OF qemu xhci_kick_epctx/xhci_ring_chain_length: establish the exact number of TRBs that
@@ -3247,7 +3247,7 @@ impl Xhci {
             let setup_len = setup[2] & 0x1_ffff;
             if !idt || setup_len != 8 {
                 if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                    tracing::info!(slot, idt, setup_len, "xhci: EP0 SETUP failed qemu sanity check");
+                    tracing::debug!(slot, idt, setup_len, "xhci: EP0 SETUP failed qemu sanity check");
                 }
             }
         }
@@ -3288,13 +3288,13 @@ impl Xhci {
             let kinds: Vec<String> = trbs.iter()
                 .map(|(a, t)| format!("{:#x}:{}:{}:{}", a, (t[3] >> 10) & 0x3f, (t[3] >> 5) & 1, t[2] & 0x1ffff))
                 .collect();
-            tracing::info!(slot, chain = chain_len, kinds = %kinds.join(","), "xhci: EP0 chain trbs");
+            tracing::debug!(slot, chain = chain_len, kinds = %kinds.join(","), "xhci: EP0 chain trbs");
         }
         let dev = self.slots[slot].dev;
         let mut payload =
             self.control_response(dev, bm_request_type, b_request, w_value, w_index, w_length);
         if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-            tracing::info!(slot, bm = format!("{:#x}", bm_request_type), req = b_request,
+            tracing::debug!(slot, bm = format!("{:#x}", bm_request_type), req = b_request,
                 wval = format!("{:#x}", w_value), wlen = w_length, plen = payload.len(),
                 "xhci: EP0 control");
         }
@@ -3312,7 +3312,7 @@ impl Xhci {
                     transferred = n;
                     payload.truncate(n);
                     if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                        tracing::info!(slot, buf = format!("{:#x}", buf), n,
+                        tracing::debug!(slot, buf = format!("{:#x}", buf), n,
                             b0 = payload.first().copied().unwrap_or(0), "xhci: EP0 DATA written");
                     }
                 } else {
@@ -3504,7 +3504,7 @@ impl Xhci {
                     // rejected as "ring head not a live SETUP" and Windows Stop-Endpointed EP0.
                     self.slots[slot].ep0_dcs = cyc;
                     if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                        tracing::info!(slot, link_at = format!("{:#x}", a),
+                        tracing::debug!(slot, link_at = format!("{:#x}", a),
                             next = format!("{:#x}", next), dcs = cyc,
                             "xhci: EP0 chain LINK followed (dcs toggled)");
                     }
@@ -3544,7 +3544,7 @@ impl Xhci {
                 self.slots[slot].ep0_dcs = !self.slots[slot].ep0_dcs;
             }
             if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                tracing::info!(slot, link_at = format!("{:#x}", a), next = format!("{:#x}", next),
+                tracing::debug!(slot, link_at = format!("{:#x}", a), next = format!("{:#x}", next),
                     tc = (t[3] & (1 << 1)) != 0, dcs = self.slots[slot].ep0_dcs, "xhci: EP0 advance_ring followed LINK");
             }
             a = next;
@@ -4066,7 +4066,7 @@ impl PciDeviceInfo for Xhci {
         }
         if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
             let v = u32::from_le_bytes([data[0], *data.get(1).unwrap_or(&0), *data.get(2).unwrap_or(&0), *data.get(3).unwrap_or(&0)]);
-            tracing::info!(off = format!("{:#x}", offset), val = format!("{:#x}", v), len = data.len(), "xhci rd");
+            tracing::debug!(off = format!("{:#x}", offset), val = format!("{:#x}", v), len = data.len(), "xhci rd");
         }
     }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
@@ -4119,7 +4119,7 @@ impl PciDeviceInfo for Xhci {
             }
             let msg = e.message();
             if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                tracing::info!(ir = v, addr = format!("{:#x}", msg.0), data = format!("{:#x}", msg.1), "xhci: MSI-X take_pending_msi");
+                tracing::debug!(ir = v, addr = format!("{:#x}", msg.0), data = format!("{:#x}", msg.1), "xhci: MSI-X take_pending_msi");
             }
             return Some(msg);
         }
@@ -4134,7 +4134,7 @@ impl PciDeviceInfo for Xhci {
     }
     fn config_read(&self, off: u8) -> Option<u8> {
         if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") && off >= 0x34 {
-            tracing::info!(off = format!("{:#x}", off), "xhci cfg rd");
+            tracing::debug!(off = format!("{:#x}", off), "xhci cfg rd");
         }
         // Capability chain: 0x34 -> MSI-X at 0x90 -> PCIe endpoint at 0xa0 (qemu-xhci layout).
         // MSI-X is always present. The optional MSI capability at qemu's 0x70 sits first in the
@@ -4186,7 +4186,7 @@ impl PciDeviceInfo for Xhci {
     fn config_write(&mut self, off: u8, val: u8) {
         match off {
             0x84 => {
-                tracing::info!(off = 0x84, val = format!("{:#x}", val), "xhci: PMCSR write (PCI PM)");
+                tracing::debug!(off = 0x84, val = format!("{:#x}", val), "xhci: PMCSR write (PCI PM)");
                 // PMCSR low byte: keep PowerState forced to D0 (bits1:0 = 0) regardless of what the guest
                 // requests, and latch PME_Status (bit15) writes. Reporting D0 immediately is what lets
                 // macOS's PM callout complete instead of timing out after 2000 ms.
@@ -4204,7 +4204,7 @@ impl PciDeviceInfo for Xhci {
             0x72 => {
                 if self.irq.allow_msi {
                     self.msi_enabled = (val & 1) != 0;
-                    tracing::info!(val = format!("{:#x}", val), en = self.msi_enabled, "xhci: MSI ctrl write");
+                    tracing::debug!(val = format!("{:#x}", val), en = self.msi_enabled, "xhci: MSI ctrl write");
                 } else {
                     self.msi_enabled = false;
                 }
@@ -4224,7 +4224,7 @@ impl PciDeviceInfo for Xhci {
             0x93 => {
                 self.msix_enabled = (val & 0x80) != 0;
                 self.msix_function_mask = (val & 0x40) != 0;
-                tracing::info!(val = format!("{:#x}", val), en = self.msix_enabled,
+                tracing::debug!(val = format!("{:#x}", val), en = self.msix_enabled,
                     mask = self.msix_function_mask, "xhci: MSI-X ctrl write");
             }
             _ => {}
@@ -4478,7 +4478,7 @@ impl PciDeviceInfo for Xhci {
                     let ev = [((idx as u32) + 1) << 24, 0, 1u32 << 24, (TRB_PORT_STATUS << 10) | 1];
                     self.post_event(ev, mem);
                     if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                        tracing::info!(port = idx + 1, "xhci: remote wakeup (port U3 -> RESUME, PLC event)");
+                        tracing::debug!(port = idx + 1, "xhci: remote wakeup (port U3 -> RESUME, PLC event)");
                     }
                 }
             }
@@ -4497,7 +4497,7 @@ impl PciDeviceInfo for Xhci {
                             armed.push((sl, ep.ep_id, format!("{:#x}", ep.tr_dequeue), live));
                         }
                     }
-                    tracing::info!(armed = ?armed, n, "xhci: HID event arrived (wake path)");
+                    tracing::debug!(armed = ?armed, n, "xhci: HID event arrived (wake path)");
                 }
             }
             // Events stay queued; process_ep_in below pops one per report.
@@ -4548,7 +4548,7 @@ impl PciDeviceInfo for Xhci {
                         if self.slots[slot].ep0_dequeue != before {
                             delivered = true;
                             if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                                tracing::info!(slot, before = format!("{:#x}", before),
+                                tracing::debug!(slot, before = format!("{:#x}", before),
                                     after = format!("{:#x}", self.slots[slot].ep0_dequeue),
                                     "xhci: EP0 advanced from poll (host-driven)");
                             }
@@ -4591,7 +4591,7 @@ impl<M: GuestMem> PciDevice<M> for Xhci {
             }
             let off = offset + i as u64;
             if crate::envcfg::flag("EASY_HYPERVISOR_XHCI_TRACE") {
-                tracing::info!(off = format!("{:#x}", off), val = format!("{:#x}", val),
+                tracing::debug!(off = format!("{:#x}", off), val = format!("{:#x}", val),
                     len = chunk.len(), "xhci wr");
             }
             self.write_reg(off, val, mem);

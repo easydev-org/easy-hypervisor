@@ -223,8 +223,9 @@
 >   `Booting...` 约 2 分钟无进展；改后同样时间已过 `Booting...` 进入内核（串口停在引导阶段，日志显示
 >   xHCI 已枚举到 2 个 HID 槽并完成 Configure Endpoint，USBSTS 轮询到 0x8）。OpenIndiana 完整桌面与
 >   Solaris 11.4 的其余两个子问题（xHCI panic 清理路径、live ramdisk 占用/慢）仍需后续跟进。
-> - 未做：xhci 的 88 处 `tracing::info!` 诊断日志（illumos/xHCI 启动阶段每读一次 USBSTS 都打日志，可能造成
->   明显变慢，issue 提到 OpenIndiana 比 qemu 慢 10–20×，需评估降级为 debug）。
+> - **xhci 诊断日志降级**：`xhci.rs` 里 88 处 `tracing::info!`（每次 USBSTS/PORTSC/doorbell/command 读都打）全部改为
+>   `tracing::debug!`，默认 info 级别不再产生百万行日志；需要诊断时用 `RUST_LOG=debug`（`EASY_HYPERVISOR_XHCI_TRACE`
+>   门控的 trace 不变）。这是 issue 中 OpenIndiana 比 qemu 慢 10–20× 的可疑原因之一，仍在实测。
 >
 > **Round 27（2026-12-24）— HTTP 控制面 token + per-VM ehctrl 端点 + vm_id 校验 + leader 退出清理**：
 > - HTTP 鉴权：`--api-token TOKEN` 或 `EHYP_API_TOKEN`；配置后除 `/healthz` 外所有路径需
