@@ -62,6 +62,16 @@
 > 与 codec 切换（raw→H.264→raw）均实测通过。新增 `full-noh264` feature（raw-only 回退构建，
 > 单测 24 passed）；musl 静态与 GNU release 均 0 warning；workspace 全量 451 passed（含 H.264 单测）。
 >
+> **feat/ctrl 后续（2026-12-24）— 去掉 raw 回退 + 无 token 开放模式**：
+> `ctrl-h264` 构建只提供 H.264：`Hello.video.codec_mask` 只广告 H.264|PNG（不再含 raw），`codec_supported`
+> 只认 H.264，`HelloAck`/`ConfigSet` 请求 raw 被忽略/拒绝，编码器初始化/编码失败只丢帧（记 warn），
+> 绝不降级发 `VideoRaw`；`full-noh264` 构建仍 raw-only。`ctrl-ui.html` 同步：`HelloAck` 固定请求
+> H.264，WebCodecs 不可用/解码失败只显示错误不请求 raw。部署去掉 `--ctrl-token`（空 token = auth
+> 关闭，连接即 CONTROL，无需 secret）。实测（Ubuntu VM，`--ctrl-listen 0.0.0.0:18080` 无 token）：
+> Hello `mask=0x11 active=H264 enc=OpenH264`；无 Auth 直接 PING/输入生效；Super 触发 12 帧 Video、
+> 0 帧 raw；HelloAck/ConfigSet 请求 raw 被拒且不发 raw/Hello；真实 Chrome 页面 status 直接 CONTROL、
+> 画面正常。测试：`ctrl::` 26 passed（h264）/ 24 passed（no-h264）；musl 静态 6.7 MB 无 NEEDED。
+>
 
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、

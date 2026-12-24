@@ -32,8 +32,9 @@
 <div id="wrap"><canvas id="cv" width="1024" height="768" tabindex="0"></canvas><div id="cursor"></div></div>
 <script>
 "use strict";
-// Minimal ehctrl client: WebSocket binary frames, raw BGRA tiles/full frames -> putImageData,
-// pointer + keyboard input. Protocol constants mirror docs/ctrl-protocol.md.
+// Minimal ehctrl client: WebSocket binary frames, H.264 Annex-B -> WebCodecs VideoDecoder -> canvas
+// (no raw fallback: decode failure drops frames), pointer + keyboard input. Protocol constants
+// mirror docs/ctrl-protocol.md.
 const T_HELLO = 0x01, T_HELLO_ACK = 0x02, T_AUTH = 0x03, T_AUTH_OK = 0x04;
 const T_VIDEO = 0x10, T_VIDEO_RAW = 0x11, T_KEY = 0x33, T_TEXT = 0x34, T_POINTER_MOVE = 0x30,
       T_POINTER_BUTTON = 0x31, T_POINTER_SCROLL = 0x32, T_CONFIG_SET = 0x40, T_CONFIG_ACK = 0x41,
@@ -45,8 +46,8 @@ const textDec = new TextDecoder();
 
 let ws = null, ctrl = false, geom = { w: 0, h: 0 };
 let pending = new Uint8Array(0);
-// Video codec state: 'h264' (WebCodecs) or 'raw' (BGRA tiles). `wantCodec` is what we ask the
-// server for in HelloAck; `dec` is the WebCodecs VideoDecoder when decoding H.264.
+// Video codec state: the server is H.264-only (raw BGRA is only for builds without the encoder).
+// `dec` is the WebCodecs VideoDecoder; a decode failure drops frames, it never asks for raw.
 let codec = null, dec = null, decConfigured = false, decError = false, decPending = [];
 const hasWebCodecs = typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined";
 const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
@@ -118,9 +119,8 @@ function configureDecoder(au) {
       error: (e) => {
         decError = true;
         resetDecoder();
-        // Decoder failed: ask the server for raw BGRA tiles and say so.
-        setStatus("h264 decoder error: " + (e && e.message ? e.message : e) + " — falling back to raw", false);
-        if (ws && ws.readyState === 1) sendHelloAck(CODEC_RAW);
+        // No raw fallback: keep the last picture and report the error (frames are dropped).
+        setStatus("h264 decoder error: " + (e && e.message ? e.message : e), false);
       },
     });
     dec.configure({ codec: cs, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
@@ -130,14 +130,18 @@ function configureDecoder(au) {
     for (const item of q) decodeAu(item.au, item.pts, item.key);
   } catch (e) {
     decError = true; resetDecoder();
-    setStatus("h264 configure failed: " + e + " — falling back to raw", false);
-    if (ws && ws.readyState === 1) sendHelloAck(CODEC_RAW);
+    setStatus("h264 configure failed: " + e, false);
   }
 }
 
 let lastKeyReq = 0;
 function decodeAu(au, pts, key) {
   if (decError) return;
+  if (!hasWebCodecs) {
+    decError = true;
+    setStatus("H.264 video requires WebCodecs (VideoDecoder); this browser cannot decode it", false);
+    return;
+  }
   if (!decConfigured) {
     if (!key) {
       // No keyframe yet: ask the server for an IDR (rate-limited to 1/s) and drop deltas.
@@ -155,8 +159,7 @@ function decodeAu(au, pts, key) {
     dec.decode(chunk);
   } catch (e) {
     decError = true; resetDecoder();
-    setStatus("h264 decode error: " + e + " — falling back to raw", false);
-    if (ws && ws.readyState === 1) sendHelloAck(CODEC_RAW);
+    setStatus("h264 decode error: " + e, false);
   }
 }
 
@@ -167,8 +170,10 @@ function connect() {
   setStatus("connecting…", false);
   ws.onopen = () => {
     setStatus("connected (view)", true);
-    // HelloAck: version 1, client name, preferred codec (H.264 via WebCodecs, else raw BGRA).
-    sendHelloAck(hasWebCodecs ? CODEC_H264 : CODEC_RAW);
+    // HelloAck: version 1, client name, codec H.264. There is no raw fallback: if this browser
+    // cannot decode H.264 (no WebCodecs / unsupported profile), the canvas stays blank and the
+    // status says so — frames are not downgraded to raw.
+    sendHelloAck(CODEC_H264);
     const tok = tokenEl.value;
     if (tok) sendFrame(T_AUTH, enc.encode(tok));
   };
@@ -215,8 +220,8 @@ function handle(type, flags, p) {
       }
     }
     if (activeCodec !== codec) {
-      // Codec changed (initial Hello, ConfigSet, or fallback): reset the decoder so the next IDR
-      // configures a fresh one.
+      // New Hello (initial or after ConfigSet): reset the decoder so the next IDR configures a
+      // fresh one.
       if (activeCodec === CODEC_H264) { resetDecoder(); decError = false; }
       codec = activeCodec;
     }
@@ -343,7 +348,7 @@ window.addEventListener("keyup", (ev) => {
 });
 window.addEventListener("blur", () => { if (ctrl) sendFrame(T_KEY_RELEASE_ALL, new Uint8Array(0)); });
 
-// Quality presets -> ConfigSet (has* fields; raw encoder only in M1 so encoder=0).
+// Quality presets -> ConfigSet (has* fields; encoder=0 = leave unchanged).
 function sendConfig(width, height) {
   const parts = [0, 1]; // display 0, hasWidth=1
   parts.push((width >> 8) & 255, width & 255);
