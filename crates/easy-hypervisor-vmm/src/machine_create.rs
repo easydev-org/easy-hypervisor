@@ -35,6 +35,7 @@ impl MicroVm {
             flags: 0,
         })
         .map_err(|e| VmmError::Kvm(e.to_string()))?;
+        ctl.ram_slots.lock().unwrap_or_else(|e| e.into_inner()).push((0, 0, mem_size));
 
         // = IRQ TOPOLOGY / ACPI MODE (matches qemu hw/i386/microvm.c) ======================
         // With ioapic2 (ACPI-on) virtio-mmio IRQs are on GSIs 24..47; WITHOUT ioapic2 (acpi=off — the

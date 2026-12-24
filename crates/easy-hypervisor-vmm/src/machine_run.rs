@@ -144,6 +144,13 @@ impl MicroVm {
                 }
             });
         }
+        // Live migration destination (`--migration-listen`): start paused, accept the page stream
+        // + meta snapshot from the source, load them, then resume. `receive_startup` calls
+        // `resume_vm` itself after the meta load completes.
+        if let Some(ep) = crate::migration::take_startup_listen() {
+            self.ctl.pause_vm();
+            crate::migration::receive_startup(self.ctl.clone(), self.memory.clone(), ep);
+        }
         if crate::envcfg::flag("EHYP_DUMP_IRQCHIP") {
             // DIAGNOSTIC: dump the in-kernel IOAPIC/PIC state periodically so we can see whether the
             // guest actually programmed the GSI (e.g. AHCI INTx 11) and whether the LAPIC has pending

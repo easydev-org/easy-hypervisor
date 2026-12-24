@@ -162,6 +162,8 @@ pub mod net_forward;
 pub mod net_backend;
 pub mod share;
 pub mod snapshot;
+/// Live migration (pre-copy dirty-page logging + stop-and-copy).
+pub mod migration;
 #[cfg(unix)]
 pub mod tap;
 #[cfg(all(feature = "dev-tpm", unix))]

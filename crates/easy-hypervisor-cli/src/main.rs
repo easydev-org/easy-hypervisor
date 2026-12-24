@@ -612,6 +612,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     let mut ctrl_sock: Option<String> = None;
     let mut agent_sock_override: Option<String> = None;
     let mut restore_path: Option<String> = None;
+    let mut migration_listen: Option<String> = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -626,6 +627,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             "--agent-sock" => agent_sock_override = it.next(),
             // Restore the VM from a snapshot file at startup (run loop services the load while paused).
             "--restore" => restore_path = it.next(),
+            // Live migration destination: listen for the source's page stream + meta snapshot.
+            "--migration-listen" => {
+                migration_listen = Some(it.next().ok_or_else(|| anyhow::anyhow!("--migration-listen needs a value"))?)
+            }
             // DATA-PLANE agent channel: the VM child (this process) owns the guest-facing TCP
             // listener and the live session, and serves the leader over <work_dir>/agent.sock.
             "--agent-listen" => {
@@ -762,6 +767,9 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     if let Some(rp) = &restore_path {
         easy_hypervisor_vmm::snapshot::set_startup_restore(rp);
     }
+    if let Some(ep) = &migration_listen {
+        easy_hypervisor_vmm::migration::set_startup_listen(ep);
+    }
     // Child control socket (used by `supervise` for hot restart / state).
     if let Some(cs) = &ctrl_sock {
         let cs2 = cs.clone();
@@ -780,6 +788,24 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 ),
                 "pause" => { vctl.pause_vm(); "{\"ok\":true}".to_string() }
                 "resume" => { vctl.resume_vm(); "{\"ok\":true}".to_string() }
+                "migrate" => {
+                    let ep = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("endpoint").and_then(|p| p.as_str()))
+                        .unwrap_or("")
+                        .to_string();
+                    if ep.is_empty() {
+                        "{\"ok\":false,\"error\":\"migrate needs endpoint\"}".to_string()
+                    } else {
+                        match easy_hypervisor_vmm::migration::send(&vctl, &ep) {
+                            Ok(st) => format!(
+                                "{{\"ok\":true,\"rounds\":{},\"precopy_pages\":{},\"final_pages\":{},\"meta_bytes\":{},\"downtime_ms\":{}}}",
+                                st.precopy_rounds, st.precopy_pages, st.final_pages, st.meta_bytes, st.downtime_ms
+                            ),
+                            Err(e) => format!("{{\"ok\":false,\"error\":{}}}", crate::agent_service::json_str_pub(&e)),
+                        }
+                    }
+                }
                 "inspect" => {
                     let paused = vctl.is_paused();
                     let (rip, cr3) = vctl.sampled_pc();

@@ -48,6 +48,11 @@ impl std::error::Error for SnapshotError {}
 pub(crate) enum SnapReq {
     Save(String),
     Load(String),
+    /// Live migration stop-and-copy: save everything except guest RAM (the RAM was already
+    /// streamed as dirty pages over the migration channel).
+    SaveMeta(String),
+    /// Load a meta-only snapshot into a VM whose RAM is already in place.
+    LoadMeta(String),
 }
 
 /// Context the BSP's `snapshot::service` call has access to for VMM-level (non-device) state: the
@@ -95,6 +100,33 @@ pub fn request_save(ctl: &VmContext, path: &str) {
 }
 
 /// Ask `ctl`'s run loop to restore from `path`.
+/// Ask for a meta-only save (no RAM bytes) — used by live migration's stop-and-copy phase.
+pub fn request_save_meta(ctl: &VmContext, path: &str) {
+    let mut g = ctl.snap.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(crate::control::SnapSlot {
+        req: Some(SnapReq::SaveMeta(path.to_string())),
+        result: None,
+    });
+    drop(g);
+    ctl.wake_paused();
+}
+
+/// Ask for a meta-only load (RAM already transferred) — live migration's destination phase.
+pub fn request_load_meta(ctl: &VmContext, path: &str) {
+    let mut g = ctl.snap.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(crate::control::SnapSlot {
+        req: Some(SnapReq::LoadMeta(path.to_string())),
+        result: None,
+    });
+    drop(g);
+    ctl.wake_paused();
+}
+
+/// Clone of the installed host context (vm handle, devices, memory), for migration.
+pub fn host_ctx(ctl: &VmContext) -> Option<HostCtx> {
+    ctl.snap_host.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn request_load(ctl: &VmContext, path: &str) {
     let mut g = ctl.snap.lock().unwrap_or_else(|e| e.into_inner());
     *g = Some(crate::control::SnapSlot {
@@ -133,8 +165,10 @@ pub fn service(bsp: &mut dyn VcpuState, ctl: &Arc<VmContext>) {
     };
     let host = ctl.snap_host.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let res = match req {
-        Some(SnapReq::Save(path)) => save(bsp, &path, host.as_ref()).map_err(|e| e.to_string()),
+        Some(SnapReq::Save(path)) => save_full(bsp, &path, host.as_ref(), true).map_err(|e| e.to_string()),
         Some(SnapReq::Load(path)) => load(bsp, &path, host.as_ref()).map_err(|e| e.to_string()),
+        Some(SnapReq::SaveMeta(path)) => save_full(bsp, &path, host.as_ref(), false).map_err(|e| e.to_string()),
+        Some(SnapReq::LoadMeta(path)) => load(bsp, &path, host.as_ref()).map_err(|e| e.to_string()),
         None => Ok(()),
     };
     let mut g = ctl.snap.lock().unwrap_or_else(|e| e.into_inner());
@@ -349,10 +383,20 @@ impl VcpuStateSnap {
     }
 }
 
+#[allow(dead_code)]
 fn save(
     bsp: &mut dyn VcpuState,
     path: &str,
     host: Option<&HostCtx>,
+) -> Result<(), SnapshotError> {
+    save_full(bsp, path, host, true)
+}
+
+fn save_full(
+    bsp: &mut dyn VcpuState,
+    path: &str,
+    host: Option<&HostCtx>,
+    include_ram: bool,
 ) -> Result<(), SnapshotError> {
     use std::io::Write;
     let mut out = std::io::BufWriter::new(
@@ -424,7 +468,7 @@ fn save(
     write_opt_bytes(&mut out, devs.as_deref())?;
     // 4) Guest RAM: each mapped region individually (GPA + length + bytes), so the PC machine's
     //    split low+high RAM layout above the PCI hole round-trips correctly.
-    let regions = ram_regions(host);
+    let regions = if include_ram { ram_regions(host) } else { Vec::new() };
     out.write_all(&(regions.len() as u32).to_le_bytes())
         .map_err(|e| SnapshotError::Io(e.to_string()))?;
     for r in &regions {

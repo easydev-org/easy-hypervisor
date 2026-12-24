@@ -87,7 +87,14 @@
 >     + cli/daemon 测试。
 >
 > **P3 长线/环境受限**
-> 11. **live migration 脏页日志**：KVM dirty log 位图 + pre-copy/stop-and-copy 状态机；验收：两实例迁移闭环 + 停机时间/传输量。
+> 11. **live migration 脏页日志（已完成）**：`migration.rs` + `Vm::get_dirty_log`（KVM `KVM_GET_DIRTY_LOG`）+ `MEM_LOG_DIRTY_PAGES`；
+>     源端 initial full RAM pass → 周期 dirty bitmap 预拷贝（≤1024 页或 20 轮后收尾）→ 停发：pause/等 AP park/最终脏页 →
+>     meta-only 快照（`SaveMeta`，零 RAM 字节）→ 目的端 ack 后恢复；目的端 `--migration-listen` 建暂停 VM，收页写入 RAM、
+>     `LoadMeta` 恢复 vCPU/irqchip/PIT/时钟/设备状态后 resume。控制命令：run ctrl-sock `{"command":"migrate","endpoint":"unix:/path"}`。
+>     实测 kvmdev-async microvm（256MiB）：precopy 65536 页全量 + 终轮 ~45-91 脏页，meta 7516B，downtime 25-30ms；
+>     目的端从快照 tick 继续（迁移时 tick=3 → 目的端 7,8,9 继续，无 EHYP_HOT_OK 冷启动标记、无 fault）。
+>     **注意**：用 hbker/hb-initrd 这类“跑完就 poweroff”的单次 workload 时迁移后目的端会继续执行到 poweroff（不是失败）；
+>     q35+OVMF FileOS 迁移后目的端停在 clocksource watchdog 输出（与既有 snapshot --restore 相同，属 FileOS 镜像快照兼容问题，非迁移独有）。
 > 12. **vhost-user/virtio-fs 真实后端 e2e**（需要宿主有 `virtiofsd`/`vhost-device-*`/SPDK 时）：按用户要求不做，保留记录。
 > 13. **设备进程隔离扩展到 virtio-blk/net（P5，已完成可选边界）**：`[sandbox] device_process = true`（默认 off）→
 >     `ehyp blk-backend`（io_uring 引擎在子进程，SCM_RIGHTS 传磁盘/kick/完成 eventfd/控制页/guest-RAM memfd，
@@ -104,6 +111,12 @@
 > leader 新增本地 `control.sock`（`daemon::serve_local_control`，与 `/api/command` 同 JSON 形状），`supervise`/`run.sock` 新增
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
+>
+> **Round 21（2026-12-24）— live migration（脏页日志 + pre-copy/stop-and-copy）**：`hv::Vm::get_dirty_log` +
+> `MEM_LOG_DIRTY_PAGES`；`control.ram_slots` 记录 RAM 槽位；`snapshot` 增 `SaveMeta`/`LoadMeta`（零 RAM 字节）；
+> `migration.rs` 实现源端 initial full pass → 周期 dirty-bitmap 预拷贝 → pause/AP park/最终脏页 → meta 快照 → ack；
+> 目的端 `--migration-listen` 收页写 RAM + LoadMeta 后 resume，ctrl-sock 增 `migrate` 命令。实测 kvmdev-async microvm：
+> 256MiB 全量 65536 页 + 终轮 45~91 页、meta 7516B、downtime 25-30ms，目的端 tick 3→7/8/9 连续且无 EHYP_HOT_OK 冷启动标记。
 >
 > **Round 19（2026-12-24）— P0 全量 smoke 回归修复 + P1 vhost-user-net/kernel-vhost 收尾**：
 > - **全量 smoke 新基线（run `51545380566`，artifact 对应 `7ea82c4`）**：**17 PASS / 6 FAIL**。
@@ -522,7 +535,7 @@
 |---|---|---|---|
 | **`PROTOCOL_F_DEVICE_STATE`** | **已完成**（`18c6344`）：quiesce 用 `SET_DEVICE_STATE_FD(SAVE)` 读取后端内部状态并随快照保存；恢复时 `SET_DEVICE_STATE_FD(LOAD)` + `CHECK_DEVICE_STATE`；不支持时回退到队列边界语义 | — | 已完成 |
 | **`PROTOCOL_F_GPA_ADDRESSES`** | **已完成**（`d8b245e`）：后端协商后 `SET_MEM_TABLE`/`SET_VRING_ADDR` 传 GPA（`userspace_addr = guest_phys_addr`、ring 用 GPA），否则 HVA | — | 已完成 |
-| **live migration 脏页日志** | 无 `SET_LOG_BASE`/`SET_LOG_FD` | 若要支持跨进程迁移，需增加脏页日志内存与消息；当前设计非目标，按需评估 | 大（按需） |
+| **live migration 脏页日志** | KVM dirty log（`MEM_LOG_DIRTY_PAGES` + `get_dirty_log`）+ pre-copy/stop-and-copy 状态机已实现（`migration.rs`，`--migration-listen` + ctrl-sock `migrate`）；实测 microvm 256MiB：全量 65536 页 + 45-91 终页、meta 7.5KB、停机 25-30ms，目的端 tick 3→9 连续无 fault | vhost-user `SET_LOG_BASE`/`SET_LOG_FD` 在 vhost-user 设备迁移路径未接（当前只迁移 in-process 设备状态）；跨主机传输未做（unix/tcp loopback 已支持） | 已完成 in-process live migration |
 | **真实后端 e2e** | **virtiofs done**（`virtiofsd 1.13.2`，Round 15，vfsbench 数字见 `docs/vhost-user-design.md`）；**net 数据面 done**（`scripts/vhost-user-net-demo.py` 最小帧转发后端，TAP 与内置网关两种模式实测，Round 19） | 在 CI/机器有 `vhost-device-*`/SPDK 时补 blk guest smoke | 中（环境依赖） |
 | **fuzz 覆盖** | **已完成**（随机字节/截断/超大 payload 的 `recv_msg` + `VirtioPci<VhostUserGeneric>` 随机 MMIO；`tests/device_fuzz.rs`） | 可选：vhost-user-blk/fs 前端的 MMIO fuzz | 已完成（可选扩展） |
 

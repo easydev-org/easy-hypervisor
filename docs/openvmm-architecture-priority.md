@@ -143,6 +143,15 @@ launch vm1 → list → state(running) → inspect(设备/vCPU) → stop，guest
 | OpenHCL paravisor / VTL2 / sidecar / PIP（机密计算形态） | 把 VMM 放进 guest 的产品形态，与 ehyp 的 host-side VMM + guest agent 不同层 |
 | 全设备 worker 进程化 | OpenVMM 自己目前也只做 TPM；延迟与复杂度收益不匹配 |
 
+### Live migration（已完成，2026-12-24）
+
+- `migration.rs` + `Vm::get_dirty_log`（KVM `KVM_GET_DIRTY_LOG`）+ `MEM_LOG_DIRTY_PAGES`：源端全量 RAM 一遍 →
+  按 KVM dirty bitmap 周期预拷贝（阈值 1024 页 / 最多 20 轮）→ 停发 pause + 等 AP park + 最终脏页 →
+  meta-only EESNAP06（`SaveMeta`，不含 RAM）→ 目的端 ack；目的端 `run --migration-listen unix:/sock` 建暂停 VM，
+  收页写入 RAM、`LoadMeta` 恢复 vCPU/irqchip/PIT/clock/设备状态后 resume。控制面：run ctrl-sock
+  `{"command":"migrate","endpoint":"unix:/path"}`。实测 microvm 256MiB：downtime 25-30ms、meta 7.5KB、终轮 45-91 页，
+  目的端 tick 3→9 连续无 fault。未接 vhost-user `SET_LOG_BASE`/`SET_LOG_FD`（in-process 设备状态可迁移）。
+
 ## 一页结论
 
 1. **先做 P0（统一 IPC）**：把 `serve --multi` 控制面、`supervise`、`agent.sock` 收敛到一套帧协议，再加 `inspect`；这是后续所有架构工作的地基。

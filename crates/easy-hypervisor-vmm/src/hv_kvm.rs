@@ -292,6 +292,10 @@ impl Vm for KvmVm {
         unsafe { self.inner.vm.set_user_memory_region(region) }.map_err(hv)
     }
 
+    fn get_dirty_log(&self, slot: u32, memory_size: usize) -> Result<Vec<u64>, HvError> {
+        self.inner.vm.get_dirty_log(slot, memory_size).map_err(hv)
+    }
+
     fn set_irq_line(&self, gsi: u32, level: bool) -> Result<(), HvError> {
         self.inner.vm.set_irq_line(gsi, level).map_err(hv)
     }

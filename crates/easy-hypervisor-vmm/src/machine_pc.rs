@@ -95,6 +95,7 @@ impl MicroVm {
             flags: 0,
         })
         .map_err(|e| VmmError::Kvm(e.to_string()))?;
+        ctl.ram_slots.lock().unwrap_or_else(|e| e.into_inner()).push((0, 0, mem_size));
         if high_ram > 0 {
             crate::apply_memory_policy(
                 mem.get_host_address(GuestAddress(HIGH_RAM_BASE)).unwrap() as usize,
@@ -108,6 +109,7 @@ impl MicroVm {
                 flags: 0,
             })
             .map_err(|e| VmmError::Kvm(e.to_string()))?;
+            ctl.ram_slots.lock().unwrap_or_else(|e| e.into_inner()).push((2, HIGH_RAM_BASE, high_ram));
         }
 
         // Optional RAM-backed display framebuffer (macOS WindowServer needs plain RAM stores for
@@ -1519,6 +1521,7 @@ impl MicroVm {
             flags: 0,
         })
         .map_err(|e| VmmError::Kvm(e.to_string()))?;
+        ctl.ram_slots.lock().unwrap_or_else(|e| e.into_inner()).push((0, 0, mem_size));
 
         const PC_ECAM_ADDR: u64 = 0xE000_0000;
         // SAME plan as create_pc (kernel_boot=true also exposes the boot disk as virtio-blk beside

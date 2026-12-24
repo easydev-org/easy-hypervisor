@@ -93,6 +93,9 @@ pub struct VmContext {
     pub(crate) snap: Mutex<Option<SnapSlot>>,
     /// Host-side snapshot context, installed once by the run loop.
     pub(crate) snap_host: Mutex<Option<crate::snapshot::HostCtx>>,
+    /// Guest-RAM KVM memory slots (`(slot, gpa, size)`), recorded at VM creation so live migration
+    /// can toggle `MEM_LOG_DIRTY_PAGES` and read the dirty bitmap per slot.
+    pub(crate) ram_slots: Mutex<Vec<(u32, u64, u64)>>,
     /// macOS MPERF/APERF RDMSR fix-up: copied into each vCPU by the run loop.
     pub(crate) mperf_fix: AtomicBool,
 }
@@ -147,6 +150,7 @@ impl VmContext {
             kick_cb: OnceLock::new(),
             snap: Mutex::new(None),
             snap_host: Mutex::new(None),
+            ram_slots: Mutex::new(Vec::new()),
             mperf_fix: AtomicBool::new(false),
         }
     }

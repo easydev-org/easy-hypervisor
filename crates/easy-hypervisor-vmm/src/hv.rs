@@ -96,6 +96,10 @@ impl std::fmt::Display for HvError {
 
 impl std::error::Error for HvError {}
 
+/// Memory-slot flag: let the hypervisor track writes to this slot in a dirty-page bitmap
+/// (`KVM_MEM_LOG_DIRTY_PAGES` on KVM). Used by live migration's pre-copy phase.
+pub const MEM_LOG_DIRTY_PAGES: u32 = 1;
+
 /// One guest-memory slot (`KVM_SET_USER_MEMORY_REGION`). A zero `memory_size` deletes the slot.
 #[derive(Debug, Clone, Copy)]
 pub struct MemorySlot {
@@ -173,6 +177,12 @@ pub trait Vm: Send + Sync {
     /// Create/modify a guest-memory slot. A zero `memory_size` deletes it.
     fn set_memory_slot(&self, _slot: MemorySlot) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_memory_slot".into()))
+    }
+    /// Read and clear the dirty-page bitmap for a memory slot that was registered with
+    /// [`MEM_LOG_DIRTY_PAGES`]. One bit per host page (bit i = page i of the slot is dirty).
+    /// Default: unsupported.
+    fn get_dirty_log(&self, _slot: u32, _memory_size: usize) -> Result<Vec<u64>, HvError> {
+        Err(HvError::Unavailable("get_dirty_log".into()))
     }
     /// Drive a level-triggered GSI line (KVM_IRQ_LINE).
     fn set_irq_line(&self, _gsi: u32, _level: bool) -> Result<(), HvError> {
