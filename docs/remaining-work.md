@@ -209,6 +209,22 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 27（2026-12-24）— HTTP 控制面 token + per-VM ehctrl 端点 + vm_id 校验 + leader 退出清理**：
+> - HTTP 鉴权：`--api-token TOKEN` 或 `EHYP_API_TOKEN`；配置后除 `/healthz` 外所有路径需
+>   `Authorization: Bearer <t>` / `X-Ehyp-Token: <t>` / `?token=<t>`（常量时间比较），无/错 token 返回 401；
+>   未配置时保持开放，绑定非回环地址时打印警告。本地 `control.sock` 不鉴权（靠文件权限）。
+> - per-VM ehctrl：`launch` 的 `ctrl_listen`/启动 flag/`[display] ctrl` 作为配置端口；除启动 `default` VM
+>   外，其余 VM 从启动配置继承的固定端口会自动改为一个空闲回环端口（避免多 VM 冲突），token 继承
+>   `ctrl_token`/`[display] ctrl_token`；`state`/`list.vms_info` 返回每 VM 的 `ctrl` 地址与 `ctrl_auth`。
+> - `vm_id` 校验：`validate_vm_id` 只允许 1..=64 字符 `[A-Za-z0-9._-]`、不得以 `.` 开头（阻止 `../` 路径穿越）；
+>   `launch` 失败回滚已写入的 `machine.toml`。
+> - leader 优雅退出：`serve` 收到 SIGTERM/SIGINT 时遍历 `MULTI` 逐个 stop + `handle.shutdown()` 并等待子进程退出，
+>   清理 `control.sock`（子进程的 `supervise.sock` 随监督循环退出删除）。
+> - 单测：`validate_vm_id_rejects_path_traversal_and_bad_chars`、`http_token_gates_api_but_not_healthz`；
+>   kvmdev-async 实测：无 token 401、Bearer/`X-Ehyp-Token`/`?token=` 均通过、`/healthz` 200、`launch ../evil`
+>   被拒、两个 VM 共享配置端口自动分配 2 个独立 ehctrl 端点且 `/ctrl-ui` 均 200、SIGTERM 后 leader 与 `run`
+>   子进程全部退出。
+>
 > **Round 26（2026-12-24）— 默认隔离模式补齐完整命令面（leader → supervisor → run 透传）**：
 > - `dispatch_multi` 把生命周期/列表之外的所有 VM 命令按 `vm_id` 转发到 `supervise.sock`；supervisor 的
 >   `match cmd` 增加通配分支，把原始 payload 透传到子进程 `run.sock`（`launch` 仍只在 leader 处理）。

@@ -137,6 +137,83 @@ pub(crate) struct ForkBackend {
     /// In-leader supervisor handle (current `run` pid, stop flag). The leader runs the supervision
     /// loop itself and forks `run` directly, so there is no separate `supervise` process.
     pub handle: crate::supervisor::Handle,
+    /// The ehctrl WebSocket listen address for this VM (explicit, `[display] ctrl`, or a
+    /// leader-allocated per-VM loopback port). Reported in `state`/`inspect`/`list`.
+    pub ctrl_listen: Option<String>,
+    /// True when ehctrl requires a CONTROL token (i.e. a `ctrl_token` is configured).
+    pub ctrl_auth: bool,
+}
+
+/// Allowed `vm_id` shape: it is used as a path component under the multi base dir, so reject
+/// empty, `.`/`..`, path separators and anything outside `[A-Za-z0-9._-]` (max 64 chars).
+pub(crate) fn validate_vm_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 64 {
+        return Err(format!("invalid vm_id {id:?}: must be 1..=64 chars"));
+    }
+    if id == "." || id == ".." || id.starts_with('.') {
+        return Err(format!("invalid vm_id {id:?}: must not start with '.'"));
+    }
+    if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.') {
+        return Err(format!("invalid vm_id {id:?}: allowed chars are [A-Za-z0-9._-]"));
+    }
+    Ok(())
+}
+
+/// HTTP control-plane token (`--api-token` / `EHYP_API_TOKEN`). Empty = auth disabled (logged).
+static API_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn set_api_token(token: Option<String>) {
+    *API_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = token.filter(|t| !t.is_empty());
+}
+
+/// Constant-time comparison for HTTP token checks (length is not secret here: we compare fixed
+/// short tokens; still avoid early exit on content).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut d = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        d |= x ^ y;
+    }
+    d == 0
+}
+
+/// Check whether an HTTP request may access the control surface. `/healthz` is always open; all
+/// other paths require the configured token (if any) via `Authorization: Bearer <t>`,
+/// `X-Ehyp-Token: <t>` or `?token=<t>`. Returns true when allowed.
+fn http_authorized(head: &str, target: &str) -> bool {
+    if head.starts_with("GET /healthz") || head.starts_with("GET /healthz?") {
+        return true;
+    }
+    let token = match API_TOKEN.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        Some(t) => t,
+        None => return true,
+    };
+    let want = token.as_bytes();
+    for line in head.split("\r\n").skip(1) {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("authorization") {
+            if let Some(rest) = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")) {
+                if ct_eq(rest.trim().as_bytes(), want) {
+                    return true;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("x-ehyp-token") && ct_eq(value.as_bytes(), want) {
+            return true;
+        }
+    }
+    if let Some((_, q)) = target.split_once('?') {
+        for kv in q.split('&') {
+            if let Some(v) = kv.strip_prefix("token=") {
+                if ct_eq(v.as_bytes(), want) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 static MULTI: Mutex<Option<Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>>>> =
     Mutex::new(None);
@@ -348,6 +425,14 @@ fn handle_conn_inner(s: &mut TcpStream) -> std::io::Result<()> {
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     let path = target.split('?').next().unwrap_or("");
+    if !http_authorized(&head_str, target) {
+        return respond(
+            s,
+            401,
+            "application/json",
+            b"{\"ok\":false,\"error\":\"unauthorized (set Authorization: Bearer <api-token>)\"}",
+        );
+    }
 
     // Body (Content-Length only; the daemon API uses small JSON bodies).
     let clen = head_str
@@ -1289,6 +1374,32 @@ mod tests {
     }
 
     #[test]
+    fn validate_vm_id_rejects_path_traversal_and_bad_chars() {
+        for ok in ["vm1", "default", "vm-2_x.y", "A"] {
+            assert!(validate_vm_id(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b", ".hidden", "sp ace", &"x".repeat(65)] {
+            assert!(validate_vm_id(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn http_token_gates_api_but_not_healthz() {
+        // No token configured -> everything open.
+        set_api_token(None);
+        assert!(http_authorized("GET /api/state HTTP/1.1\r\nHost: x\r\n", "/api/state"));
+        set_api_token(Some("secret".into()));
+        assert!(http_authorized("GET /healthz HTTP/1.1\r\nHost: x\r\n", "/healthz"));
+        assert!(!http_authorized("GET /api/state HTTP/1.1\r\nHost: x\r\n", "/api/state"));
+        assert!(!http_authorized("POST /api/command HTTP/1.1\r\nAuthorization: Bearer wrong\r\n", "/api/command"));
+        assert!(http_authorized("POST /api/command HTTP/1.1\r\nAuthorization: Bearer secret\r\n", "/api/command"));
+        assert!(http_authorized("POST /api/command HTTP/1.1\r\nX-Ehyp-Token: secret\r\n", "/api/command"));
+        assert!(http_authorized("GET /api/text HTTP/1.1\r\nHost: x\r\n", "/api/text?token=secret"));
+        assert!(!http_authorized("GET /api/text HTTP/1.1\r\nHost: x\r\n", "/api/text?token=nope"));
+        set_api_token(None);
+    }
+
+    #[test]
     fn resolve_vm_defaults_and_ambiguity() {
         // Pure registry logic over fake backends (no child is spawned).
         fn fb() -> Arc<ForkBackend> {
@@ -1299,6 +1410,8 @@ mod tests {
                     pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                     stop: Arc::new(AtomicBool::new(false)),
                 },
+                ctrl_listen: None,
+                ctrl_auth: false,
             })
         }
         let map: Arc<Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>> =

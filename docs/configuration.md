@@ -214,6 +214,12 @@ forward = "tcp:127.0.0.1:47590"
 # may be omitted, otherwise `state` without vm_id returns a summary. `stop`/`restart` take vm_id.
 # The bare in-process single-VM daemon is `ehyp serve --standalone --config machine.toml` (a
 # startup config is required; fault isolation is lost). `--fork`/`--multi` are deprecated no-ops.
+# HTTP control-plane auth: `--api-token TOKEN` (or env EHYP_API_TOKEN) makes every path except
+# /healthz require `Authorization: Bearer <t>`, `X-Ehyp-Token: <t>` or `?token=<t>`; unset = open
+# (bind to loopback). The local `control.sock` is unauthenticated (filesystem permissions).
+# Per-VM ehctrl endpoints: a launch's `ctrl_listen`/`ctrl_token`, a startup `--ctrl-listen`, or
+# `[display] ctrl`/`ctrl_token`; non-default VMs sharing a fixed [display] ctrl port get a free
+# loopback port allocated at launch, and `list`/`state` report each VM's `ctrl` + `ctrl_auth`.
 
 # ---- optional services ----
 [share]

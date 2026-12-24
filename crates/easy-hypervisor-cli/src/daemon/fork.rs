@@ -56,7 +56,20 @@ pub(crate) fn dispatch_multi(cmd: &str, req: &serde_json::Value) -> String {
         "list" => {
             let g = map.lock().unwrap_or_else(|e| e.into_inner());
             let ids: Vec<String> = g.keys().map(|k| format!("\"{}\"", k)).collect();
-            format!("{{\"ok\":true,\"vms\":[{}]}}", ids.join(","))
+            // Also expose `vms_info` with per-VM ctrl endpoint/auth (kept additive so existing
+            // clients reading `vms` are unaffected).
+            let infos: Vec<String> = g.iter().map(|(id, fb)| {
+                let pid = fb.handle.pid.load(std::sync::atomic::Ordering::SeqCst);
+                let ctrl = match &fb.ctrl_listen {
+                    Some(a) => format!("\"{}\"", a),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "{{\"vm_id\":\"{}\",\"pid\":{},\"running\":{},\"ctrl\":{},\"ctrl_auth\":{}}}",
+                    id, pid, pid != 0, ctrl, fb.ctrl_auth
+                )
+            }).collect();
+            format!("{{\"ok\":true,\"vms\":[{}],\"vms_info\":[{}]}}", ids.join(","), infos.join(","))
         }
         "state" | "status" => {
             if !vm_id.is_empty() {
@@ -87,7 +100,11 @@ pub(crate) fn dispatch_multi(cmd: &str, req: &serde_json::Value) -> String {
             let entries: Vec<String> = g.iter().map(|(id, fb)| {
                 let pid = fb.handle.pid.load(std::sync::atomic::Ordering::SeqCst);
                 let running = pid != 0;
-                format!("{{\"vm_id\":\"{}\",\"pid\":{},\"running\":{}}}", id, pid, running)
+                let ctrl = match &fb.ctrl_listen {
+                    Some(a) => format!("\"{}\"", a),
+                    None => "null".to_string(),
+                };
+                format!("{{\"vm_id\":\"{}\",\"pid\":{},\"running\":{},\"ctrl\":{},\"ctrl_auth\":{}}}", id, pid, running, ctrl, fb.ctrl_auth)
             }).collect();
             format!("{{\"ok\":true,\"count\":{},\"vms\":[{}]}}", entries.len(), entries.join(","))
         }
@@ -149,11 +166,16 @@ pub(crate) fn relay_state(fb: &ForkBackend, vm_id: &str) -> String {
             let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
             let running = matches!(phase, "running" | "restarting");
             let status = if running { "running" } else { "not_started" };
+            let ctrl = match &fb.ctrl_listen {
+                Some(a) => format!("\"{}\"", a),
+                None => "null".to_string(),
+            };
             format!(
-                "{{\"ok\":true,\"vm_id\":\"{}\",\"state\":{{\"status\":\"{}\",\"qemu\":{{\"running\":{}}},\"child_pid\":{},\"restarts\":{}}}}}",
+                "{{\"ok\":true,\"vm_id\":\"{}\",\"state\":{{\"status\":\"{}\",\"qemu\":{{\"running\":{}}},\"child_pid\":{},\"restarts\":{},\"ctrl\":{},\"ctrl_auth\":{}}}}}",
                 vm_id, status, running,
                 v.get("child_pid").cloned().unwrap_or(serde_json::Value::Null),
-                v.get("restarts").cloned().unwrap_or(serde_json::Value::Null))
+                v.get("restarts").cloned().unwrap_or(serde_json::Value::Null),
+                ctrl, fb.ctrl_auth)
         }
         Err(e) => err_json(&format!("vm {vm_id} supervise socket: {e}")),
     }
@@ -202,9 +224,7 @@ pub(crate) fn launch_child(
     text: &str,
     mode: LaunchMode,
 ) -> Result<(), String> {
-    if vm_id.is_empty() {
-        return Err("launch needs vm_id".into());
-    }
+    crate::daemon::validate_vm_id(vm_id)?;
     {
         let g = map.lock().unwrap_or_else(|e| e.into_inner());
         if g.contains_key(vm_id) {
@@ -219,6 +239,23 @@ pub(crate) fn launch_child(
         }
     };
     let _ = std::fs::create_dir_all(&base);
+    // Per-VM ehctrl endpoint. The effective endpoint comes from (in order): the launch request /
+    // startup flag `ctrl_listen`, or `[display] ctrl` in the VM config. A config that shares one
+    // fixed `[display] ctrl = "127.0.0.1:18080"` across several VMs would collide, so for any VM
+    // other than the startup `default` one we derive a free loopback port for it; and the token
+    // comes from `ctrl_token` or `[display] ctrl_token`. `None` keeps the child headless.
+    let cfg_ctrl_token = cfg.display.as_ref().and_then(|d| d.ctrl_token.clone()).unwrap_or_default();
+    let ctrl_token = if ctrl_token.is_empty() { cfg_ctrl_token } else { ctrl_token };
+    let ctrl_listen = match ctrl_listen.or_else(|| cfg.display.as_ref().and_then(|d| d.ctrl.clone())) {
+        Some(addr) if vm_id == DEFAULT_VM_ID => Some(addr),
+        Some(_) => {
+            // Derive a per-VM loopback port (EHYP_CTRL_BASE_PORT can pin the first port; we simply
+            // ask the OS for a free one at launch time and the supervisor hands it to every child).
+            let port = pick_free_port().or_else(|| derive_port(&base)).unwrap_or(18080);
+            Some(format!("127.0.0.1:{port}"))
+        }
+        None => None,
+    };
     // Per-VM reverse-agent ingress: each VM child binds its OWN endpoint (`<base>/ingress.sock`
     // on Unix, `tcp:127.0.0.1:<port>` on Windows where the config validator rejects unix: targets;
     // adopted as the multi-session AgentListener) and its slirp forwarder delivers guest
@@ -251,13 +288,14 @@ pub(crate) fn launch_child(
         .map_err(|e| format!("write config {cfg_path}: {e}"))?;
     // Leader-thread supervision: the leader forks `run` directly (leader -> run) instead of
     // leader -> supervise -> run, so each VM costs one fewer process while keeping fault isolation.
+    let ctrl_auth = !ctrl_token.is_empty();
     match crate::supervisor::spawn(crate::supervisor::Options {
         config_path: cfg_path.clone(),
         sock_path: Some(crate::ipc::workdir_endpoint(&base, "supervise.sock")),
         max_restarts: 5,
         agent_listen: Some(agent_listen),
         agent_token,
-        ctrl_listen,
+        ctrl_listen: ctrl_listen.clone(),
         ctrl_token,
     }) {
         Ok(handle) => {
@@ -265,11 +303,18 @@ pub(crate) fn launch_child(
                 agent_sock: crate::ipc::workdir_endpoint(&base, "agent.sock"),
                 ctrl_sock: crate::ipc::workdir_endpoint(&base, "supervise.sock"),
                 handle,
+                ctrl_listen,
+                ctrl_auth,
             });
             map.lock().unwrap_or_else(|e| e.into_inner()).insert(vm_id.to_string(), fb);
             Ok(())
         }
-        Err(e) => Err(format!("spawn vm {vm_id}: {e}")),
+        Err(e) => {
+            // Roll back the effective config we just wrote so a failed launch leaves no partial
+            // VM state behind; the vm_id was never inserted into the registry.
+            let _ = std::fs::remove_file(&cfg_path);
+            Err(format!("spawn vm {vm_id}: {e}"))
+        }
     }
 }
 
@@ -282,6 +327,9 @@ pub(crate) fn launch_from_request(
 ) -> String {
     if vm_id.is_empty() {
         return err_json("launch needs vm_id");
+    }
+    if let Err(e) = crate::daemon::validate_vm_id(vm_id) {
+        return err_json(&e);
     }
     let base = format!("{}/{}", multi_base(), vm_id);
     let _ = std::fs::create_dir_all(&base);
@@ -337,6 +385,21 @@ pub(crate) fn remap_inline_config(text: &str, base: &str) -> Result<String, Stri
     cfg.work_dir = base.to_string();
     cfg.serial_log = Some(format!("{base}/console.log"));
     cfg.to_toml().map_err(|e| format!("serialize config: {e}"))
+}
+
+/// Pick a currently-free loopback TCP port for a per-VM ehctrl listener.
+fn pick_free_port() -> Option<u16> {
+    std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok().map(|a| a.port())
+}
+
+/// Deterministic fallback port for a per-VM work dir (FNV-1a over the path, 18000..=28000).
+fn derive_port(key: &str) -> Option<u16> {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(18000 + (h % 10000) as u16)
 }
 
 /// Map the daemon agent path (`text`: /exec,/healthz,/info,/shutdown) to the data-plane `op` field.

@@ -166,6 +166,11 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     let mut control_sock: Option<String> = None;
     let mut ctrl_listen: Option<String> = None;
     let mut ctrl_token = String::new();
+    // Optional token for the HTTP control plane. Empty = open (loopback-only by convention);
+    // when set, every path except /healthz requires `Authorization: Bearer <t>`,
+    // `X-Ehyp-Token: <t>` or `?token=<t>`. The local EHYP-IPC `control.sock` is unauthenticated
+    // (protected by filesystem permissions).
+    let mut api_token: Option<String> = std::env::var("EHYP_API_TOKEN").ok().filter(|s| !s.is_empty());
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -199,6 +204,9 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             // Unified EHYP-IPC/1 local control endpoint for the leader process (isolated mode).
             // Default: `<multi_base>/control.sock` (or `<work_dir>/control.sock` with no config).
             "--control-sock" => control_sock = it.next(),
+            "--api-token" => {
+                api_token = Some(it.next().ok_or_else(|| anyhow::anyhow!("--api-token needs a value"))?)
+            }
             // Reverse agent listener: bind this (usually the bridge IP, e.g. 172.30.0.1:47590) so the
             // guest's `easyvm-agent -connect` can dial OUT to us. Optional; without it the `agent`
             // command falls back to the forward HTTP client.
@@ -391,6 +399,12 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             Err(e) => tracing::warn!(err = %e, sock = %endpoint, "serve: leader local control socket bind failed"),
         }
     }
+    daemon::set_api_token(api_token.clone());
+    if api_token.is_some() {
+        tracing::info!("serve: HTTP control plane requires a token (Authorization: Bearer / X-Ehyp-Token / ?token=)");
+    } else if !listen.starts_with("127.") && !listen.starts_with("localhost") && !listen.starts_with("[::1]") {
+        tracing::warn!(listen = %listen, "serve: HTTP control plane has no token and is bound to a non-loopback address; set --api-token or EHYP_API_TOKEN");
+    }
     let d = daemon::Daemon::serve(&listen, control.clone())?;
     tracing::info!(addr = %d.addr, "easy-hypervisor serve: control API listening (POST /api/command, GET /api/state, /api/screen.png)");
     // ehctrl cloud-desktop control protocol: WebSocket at /ctrl (+ minimal UI at /ctrl-ui), served
@@ -428,6 +442,28 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // `launch`/`stop` replace the slot independently while the daemon keeps serving.
     while !easy_hypervisor_vmm::control::process_shutdown() {
         std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    // Stop every supervised VM child and remove its control socket before the leader exits, so
+    // SIGTERM/SIGINT leaves no orphan `run` processes / stale sockets behind.
+    if let Some(map) = daemon::multi_map() {
+        let vms: Vec<(String, std::sync::Arc<daemon::ForkBackend>)> = {
+            let g = map.lock().unwrap_or_else(|e| e.into_inner());
+            g.iter().map(|(id, fb)| (id.clone(), fb.clone())).collect()
+        };
+        for (id, fb) in vms {
+            tracing::info!(vm_id = %id, "serve: stopping VM child on leader shutdown");
+            let _ = crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"stop"}));
+            fb.handle.shutdown();
+        }
+        // Give supervisor threads a moment to terminate the children and unlink sockets.
+        for _ in 0..30 {
+            let any_alive = map.lock().unwrap_or_else(|e| e.into_inner()).values()
+                .any(|fb| fb.handle.pid.load(std::sync::atomic::Ordering::SeqCst) != 0);
+            if !any_alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
     tracing::info!("stopped");
     Ok(())
@@ -590,7 +626,7 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
 
 fn print_usage() {
     println!(
-        "easy-hypervisor — a KVM microvm/pc daemon\n\nUSAGE:\n  easy-hypervisor run --config machine.toml [--no-boot]\n  easy-hypervisor supervise --config machine.toml   # leader + isolated VM child (fault isolation)\n  easy-hypervisor serve [--config machine.toml] [--vm-id ID] --listen 127.0.0.1:8080\n      # default: isolated leader; --config starts one VM, more via POST /api/command launch (vm_id + config)\n  easy-hypervisor serve --standalone --config machine.toml --listen 127.0.0.1:8080\n      # single-process daemon (one VM in-process; --config required)\n  easy-hypervisor serve --config machine.toml --ctrl-listen 127.0.0.1:18080  # ehctrl WebSocket UI (/ctrl-ui)\n  easy-hypervisor run --config machine.toml [--ctrl-listen ADDR] [--ctrl-token TOKEN]\n  easy-hypervisor agent --host <guest-ip> exec|get|put|ls|rm|shutdown|health ...\n"
+        "easy-hypervisor — a KVM microvm/pc daemon\n\nUSAGE:\n  easy-hypervisor run --config machine.toml [--no-boot]\n  easy-hypervisor supervise --config machine.toml   # leader + isolated VM child (fault isolation)\n  easy-hypervisor serve [--config machine.toml] [--vm-id ID] --listen 127.0.0.1:8080\n      # default: isolated leader; --config starts one VM, more via POST /api/command launch (vm_id + config)\n  easy-hypervisor serve --standalone --config machine.toml --listen 127.0.0.1:8080\n      # optional HTTP auth: --api-token TOKEN (or EHYP_API_TOKEN); /healthz stays open\n      # single-process daemon (one VM in-process; --config required)\n  easy-hypervisor serve --config machine.toml --ctrl-listen 127.0.0.1:18080  # ehctrl WebSocket UI (/ctrl-ui)\n  easy-hypervisor run --config machine.toml [--ctrl-listen ADDR] [--ctrl-token TOKEN]\n  easy-hypervisor agent --host <guest-ip> exec|get|put|ls|rm|shutdown|health ...\n"
     );
 }
 
