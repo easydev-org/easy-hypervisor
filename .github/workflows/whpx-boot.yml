@@ -739,9 +739,9 @@ jobs:
           cmdline = "console=ttyS0 quiet"
           [network]
           device = "virtio-net"
-          forward = ["tcp:8080:127.0.0.1:18080"]
+          forward = ["tcp:8080:127.0.0.1:18081"]
           "@
-              $echo = Start-Process -FilePath "python" -ArgumentList @("scripts/echo-server.py","18080") `
+              $echo = Start-Process -FilePath "python" -ArgumentList @("scripts/echo-server.py","18081") `
                       -RedirectStandardOutput "$wdm\echo.out" -RedirectStandardError "$wdm\echo.err" -PassThru -NoNewWindow
               Start-Sleep -Milliseconds 600
               try {
@@ -831,10 +831,10 @@ jobs:
           [network]
           device = "virtio-net"
           queue_pairs = 2
-          forward = ["tcp:8080:127.0.0.1:18080"]
+          forward = ["tcp:8080:127.0.0.1:18082"]
           "@
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
-          $srv = Start-Process -FilePath "python" -ArgumentList @("scripts/echo-server.py","18080") `
+          $srv = Start-Process -FilePath "python" -ArgumentList @("scripts/echo-server.py","18082") `
                 -RedirectStandardOutput "$wd\echo.out" -RedirectStandardError "$wd\echo.err" -PassThru -NoNewWindow
           Start-Sleep -Milliseconds 800
           try {
@@ -961,6 +961,8 @@ jobs:
             C:\ehyp-run-mq\run.err
             C:\ehyp-run-mq\serial.log
             C:\ehyp-run-mq\m.toml
+            C:\ehyp-run-mq\echo.out
+            C:\ehyp-run-mq\echo.err
             C:\ehyp-run-udp\run.out
             C:\ehyp-run-udp\run.err
             C:\ehyp-run-udp\serial.log
