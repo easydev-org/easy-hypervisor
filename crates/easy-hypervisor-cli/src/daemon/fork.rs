@@ -294,18 +294,9 @@ pub(crate) fn launch_from_request(
     // Inline configs keep caller-provided work_dir/serial_log unless they did not set them; the
     // caller's path is then remapped under the per-VM base so two VMs never collide.
     let text = match req.get("config").and_then(|v| v.as_str()) {
-        Some(_) => match MachineConfig::from_toml(&text) {
-            Ok(mut cfg) => {
-                cfg.work_dir = base.clone();
-                if cfg.serial_log.is_none() {
-                    cfg.serial_log = Some(format!("{base}/console.log"));
-                }
-                match cfg.to_toml() {
-                    Ok(t) => t,
-                    Err(e) => return err_json(&format!("serialize config: {e}")),
-                }
-            }
-            Err(e) => return err_json(&format!("bad config: {e}")),
+        Some(_) => match remap_inline_config(&text, &base) {
+            Ok(t) => t,
+            Err(e) => return err_json(&e),
         },
         None => text,
     };
@@ -330,6 +321,16 @@ pub(crate) fn launch_from_request(
     }
 }
 
+/// Remap an inline `launch` config under the per-VM base dir: `work_dir` -> base and the serial
+/// log -> `<base>/console.log` (from_toml fills a default serial log under the old work_dir, so it
+/// must be rewritten too or the guest's serial output lands outside the per-VM dir).
+pub(crate) fn remap_inline_config(text: &str, base: &str) -> Result<String, String> {
+    let mut cfg = MachineConfig::from_toml(text).map_err(|e| format!("bad config: {e}"))?;
+    cfg.work_dir = base.to_string();
+    cfg.serial_log = Some(format!("{base}/console.log"));
+    cfg.to_toml().map_err(|e| format!("serialize config: {e}"))
+}
+
 /// Map the daemon agent path (`text`: /exec,/healthz,/info,/shutdown) to the data-plane `op` field.
 pub(crate) fn fork_agent_op(req: &serde_json::Value) -> &'static str {
     let p = req.get("text").and_then(|v| v.as_str()).unwrap_or("/exec");
@@ -338,5 +339,20 @@ pub(crate) fn fork_agent_op(req: &serde_json::Value) -> &'static str {
         "info" => "info",
         "shutdown" => "shutdown",
         _ => "exec",
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_launch_config_remaps_work_dir_and_serial_log() {
+        let text = "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/caller/wd\"\n";
+        let out = remap_inline_config(text, "/multi/vm1").unwrap();
+        let cfg = MachineConfig::from_toml(&out).unwrap();
+        assert_eq!(cfg.work_dir, "/multi/vm1");
+        assert_eq!(cfg.serial_log.as_deref(), Some("/multi/vm1/console.log"));
     }
 }
