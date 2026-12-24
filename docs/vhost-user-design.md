@@ -448,6 +448,11 @@ cid = 3
        协商的 `PROTOCOL_F_STATUS`/`PROTOCOL_F_RESET_DEVICE` 条件发送、不再发 `RESET_OWNER`；
        virtio-mmio `SHM_LEN` 返回 `0xffffffff`（无 DAX 区，避免 guest `-EBUSY`）；reactor 监视
        virtio-mmio vhost-user 的 call eventfd 唤醒 HLT 的 vCPU。
+   - **最小 vhost-user-net 帧转发后端（2026-12-24）**：`scripts/vhost-user-net-demo.py` 实现完整握手 +
+     split ring 数据面，TX 帧写入主机 TAP（`--tap <ifname>`）或内置 10.0.2.2 ARP/ICMP 网关，
+     RX 帧写回 guest。pod `kvmdev-async`（microvm + `[network] backend="vhost-user"` + memfd +
+     静态 busybox initrd）实测：内置网关 `ping 10.0.2.2` 2/2；`--tap vun-tap0` guest
+     `ping 10.0.3.1` 2/2，确认双向以太网帧转发。
 4. **回归**
    - 现有全部 smoke（23/23）不变：默认仍是 `in-process`；
    - 多 VM 同进程（若 daemon 支持）各自 memfd/region 不串。
