@@ -68,8 +68,11 @@
 >    验收：3–7 次中位对比，有收益才保留。
 >
 > **P2 架构重构与可维护性（按需，不阻塞功能）**
-> 8. **CH `pci` 小步试点**：只替换 `pci.rs` 的 config/BAR sizing/capability 编码层，保留 `PciBridge`/`PciDevice`
->    trait 与设备计划；验收：23 OS smoke + benchmark 无回归，不行即回退。详见 `docs/ch-reuse-plan.md` 勘误。
+> 8. ~~**CH `pci` 小步试点**~~ **已评估，暂不做（非目标）**：无明确 PCI/MSI-X bug 时收益仅为“换编码层”，
+>    却要带 CH `pci` 依赖树并重跑 23 OS smoke + benchmark；`pci.rs` 还承载 CH `PciConfiguration` 不管的
+>    ICH9/PIIX PIRQ 路由、PAM/i440fx shadow、HostBridge PCIe RC cap、SeaBIOS ROM BAR 与设备 config 优先级，
+>    替换后会留下大量适配胶水，详见 `docs/ch-reuse-plan.md` 勘误。仅在出现真实 PCIe/热插拔/多段 BAR
+>    需求或 PCI/MSI-X 兼容 bug 时再评估。
 > 9. **老 transport 公共层收敛**：把 `virtio_pci_blk/net/gpu` 与新 `VirtioPci<D>` 重复的 cap 链/MSI-X/ISR/notify
 >    状态机抽公共层（不改变 legacy/transitional 行为）；验收：单测 + q35 BSD 回归。
 > 10. **设备 I/O async 收尾（P1-3）**：把 `PollToken`/`defer` 深度接入 `VirtioDevice::notify`，慢设备在 VP 循环内
@@ -470,10 +473,12 @@
 - 文档列出“应换 CH crate”的项（PCI 桥、virtio-pci transport、virtio-queue 适配、MSI-X 抽象、
   设备总线、KVM 封装、设备 IO 后端）与“应保留自研”的项（CPU 模型、PIT/PIC/IOAPIC、ACPI/MP/
   SMBIOS、机器定义、virtio-gpu/VNC/input、快照/agent/disk 等）。
-- **需要先核对现状**：文档写于早期，其中“MSI-X 表嵌在 BAR0 0x4000（旧布局）”等问题已在后续
-  修复（`virtio_pci_common.rs` 现在独立 MSI-X BAR；`VirtioPci<D>` 已泛化）。剩余实际工作主要是
-  评估是否用 CH crate 替换 `pci.rs` 的 config/BAR 层与 `virtio_ring.rs` 适配层——属于**重构类**，
-  非功能缺陷，优先级低于上面 P0–P2，建议在需要修 PCI/MSI-X 复杂 bug 时再评估。
+- **已核对现状并决策（2026-12-24）**：文档写于早期，其中“MSI-X 表嵌在 BAR0 0x4000（旧布局）”等问题
+  已在后续修复（`virtio_pci_common.rs` 现在独立 MSI-X BAR；`VirtioPci<D>` 已泛化）。剩余两项
+  （`pci.rs` config/BAR 编码层、`virtio_ring.rs` 适配层）均为**重构类、非功能缺陷**：`virtio_ring.rs`
+  明确保留自研；`pci.rs` 的 CH 试点**评估后暂不做**（当前仓库不依赖 CH `pci` crate，替换无功能收益，
+  且 `pci.rs` 的 PIRQ/PAM/PCIe RC/ROM BAR 语义需保留，见 `docs/ch-reuse-plan.md` 勘误）。仅在出现真实
+  PCIe/热插拔/多段 BAR 需求或 PCI/MSI-X 兼容 bug 时重新评估。
 
 ### P3-3 异步改写（`docs/async-rewrite.md`）
 

@@ -3,9 +3,8 @@
 > **状态更新（2026-12-22，main `57f7efc`）**：本文写于早期，部分“证据”已被后续提交推翻或自研补齐。
 > 当前实际状态见文末「现状勘误与重构评估（2026-12）」。已落地：MSI-X 独立 BAR（§15）、INTx fallback（§16）、
 > HPET（§17）、HostBridge PCIe Root Complex cap、泛型 `VirtioPci<D>`/`VirtioMmio<D>` transport（新设备统一）。
-> 仍待评估：`pci.rs` capability/BAR 层 → CH `pci`（唯一推荐试点）；`virtio_ring.rs → virtio-queue` 与
-> `virtio-devices/block/net` 替换已被评估为不划算（自研已支持 packed ring/no_std GuestMem/io_uring worker/
-> slirp/IOMMU/快照）。CH 不是依赖，只是同源 rust-vmm 下的成熟度参考。
+> 已评估暂不做：`pci.rs` capability/BAR 层 → CH `pci`、`virtio_ring.rs → virtio-queue` 与
+> `virtio-devices/block/net` 替换（详见文末勘误表；CH 不是依赖，只是同源 rust-vmm 下的成熟度参考）。
 
 > 结论先行：**easy-hypervisor 不是 Cloud Hypervisor（CH）的 fork**，是一个基于 rust-vmm 的独立精简 VMM。
 > 它在"qemu 兼容层"上（固定 Skylake CPU 模型、i8254 PIT/PIC、第二 IOAPIC、modern virtio-pci、
@@ -451,7 +450,7 @@ seg_max/dmamap 假设做 A/B（调 seg_max、去 DISCARD/TOPOLOGY/GEOMETRY 特�
 
 | 文档原项 | 过程结论（2026-12） | 后续动作 |
 |---|---|---|
-| §1 `pci.rs` → CH `pci` crate | **未做**；自研但已补 PCIe RC cap（00:00.0 reward FreeBSD MSI-X）、64-bit BAR/ROM BAR、INTx line 读写、capability 链（PR #1 加强）。当前 `pci.rs` ~1.6k 行 | **唯一推荐的 CH 试点**：只替换 config/BAR sizing/capability 层（`PciConfiguration` 语义），保留 `PciBridge`/`PciDevice` trait 与 q35/i440fx 设备计划；小步 PR + 23 OS smoke + benchmark。无明确 PCI/MSI-X bug 前优先级低于功能项 |
+| §1 `pci.rs` → CH `pci` crate | **已评估，暂不做（非目标）**：自研已补 PCIe RC cap（00:00.0 → FreeBSD MSI-X）、64-bit BAR/ROM BAR、INTx line 读写、capability 链，现有 15 个 `pci::*` 单测（含 golden type-0/BAR/AHCI cap 链）全过；仓库当前不依赖 CH `pci` crate。`pci.rs` 还承载 CH `PciConfiguration` 不覆盖的 ICH9/PIIX PIRQ 路由、PAM/i440fx shadow、SeaBIOS ROM BAR、设备 `config_read` 优先级，只换编码层会留下适配胶水且需 23 OS smoke + benchmark | 不列入待办；仅出现真实 PCIe/热插拔/多段 BAR 需求或 PCI/MSI-X 兼容 bug 时重新评估 |
 | §2 三套手写 virtio-pci transport | **部分解决**：新设备统一 `VirtioPci<D>`/`VirtioMmio<D>`（`virtio_core.rs`）；老 `virtio_pci_blk/net/gpu` 仍专用 transport（transitional/legacy/MSI-X/多队列差异，PR #1 又扩了 legacy blk + virtio-vga） | 可选收敛：只把与旧设备无差异的公共状态机（cap 链/MSI-X/ISR/notify）再抽一层；不整换 CH `VirtioPciDevice`（会丢 legacy/transitional/INTx/snapshot） |
 | §3 `virtio_ring.rs` → `virtio-queue` / CH 封装 | **不推荐替换**：`virtio_ring.rs` 现为自研、支持 split + packed ring（VIRTIO_F_RING_PACKED）、no_std `GuestMem`（easyos 后端），并带快照；引入 `virtio-queue` 需 `GuestMemory` 且 packed/快照要重做 | 保留自研；补 packed 下 EVENT_IDX、把 packed 覆盖扩到专用 blk/net/gpu transport |
 | §4 MSI-X/中断抽象 → CH `MsixConfig` | **部分类似**：新 transport 已统一 `MsixEntry`+`build_caps`+`pending_msi`（`virtio_pci_common.rs`）；老 transport 仍各自维护 | 随 §2 收敛；无独立动作 |
@@ -462,4 +461,4 @@ seg_max/dmamap 假设做 A/B（调 seg_max、去 DISCARD/TOPOLOGY/GEOMETRY 特�
 | §15 MSI-X 旧布局（BAR0 内嵌） | **已完成**：`VirtioPci` 为 BAR0 modern + 独立 BAR1 MSI-X；旧 transport 也独立 MSI-X BAR | 关闭 |
 | §16 virtio-pci INTx fallback | **已完成**：`IrqPolicy { allow_msi, allow_intx }` + INTx 路径 + `VirtioPci` 支持 | 关闭 |
 | §17 HPET | **已完成**：`hpet.rs`（q35 `hpet_enabled`；PR #1 加 legacy route/GSI comparator） | 关闭 |
-| §四/§六 落地顺序 | 改为“先清回归/质量基线 → 小步 CH `pci` 试点 → 其余按需求” | 见 `docs/remaining-work.md` §后续计划 |
+| §四/§六 落地顺序 | 改为“先清回归/质量基线 → 其余按需求”；CH `pci` 试点已评估暂不做 | 见 `docs/remaining-work.md` §后续计划 |
