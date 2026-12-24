@@ -86,6 +86,15 @@
 > vhost-user/virtio-fs 真实后端 e2e（按用户要求）。
 
 > **Round 19（2026-12-24）— P0 全量 smoke 回归修复 + P1 vhost-user-net/kernel-vhost 收尾**：
+> - **全量 smoke 新基线（run `51545380566`，artifact 对应 `7ea82c4`）**：**17 PASS / 6 FAIL**。
+>   PASS：microvm-linux / microvm-netbsd / microvm-freebsd、redox、bliss、hurd、haiku、ninefront、
+>   kolibri、toaru、aros、sculpt、reactos、solaris、linux-virtio-a/b（此前 9 项失败的
+>   microvm-linux/netbsd/freebsd 与 redox 全部恢复）。FAIL：linux / freebsd / netbsd / openbsd /
+>   dragonfly / illumos —— 全部是 q35+OVMF 的 FileOS 镜像；GHCR `disk-*` 镜像已重建并加入 guest
+>   侧 `evcore` 模块（启动时 detach `virtio-blk` 接管块设备：freebsd 报
+>   `UFS: root fs would be forcibly unmounted`，其余 agent 无法连上）。用回归前旧二进制
+>   `543ae5e` 在这批新镜像上复测同样失败（freebsd 同样 panic、linux agent=0），确认是镜像侧变化
+>   而非 VMM 回归；按用户指示先跳过 illumos。
 > - **ioeventfd 宽度按传输区分**（`7ea82c4`）：`Vm::register_ioevent` 增加显式 `len`（2/4）。
 >   virtio-mmio QUEUE_NOTIFY 是 4 字节写、modern virtio-pci Queue Notify 是 2 字节写；`d96c288`
 >   统一用 u32(len=4) 后 PCI notify ioeventfd 永不命中，q35+OVMF Linux 卡在 userspace 前
