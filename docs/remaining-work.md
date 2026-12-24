@@ -95,6 +95,13 @@
 >   `UFS: root fs would be forcibly unmounted`，其余 agent 无法连上）。用回归前旧二进制
 >   `543ae5e` 在这批新镜像上复测同样失败（freebsd 同样 panic、linux agent=0），确认是镜像侧变化
 >   而非 VMM 回归；按用户指示先跳过 illumos。
+> - **决定（2026-12-24）**：EVRP/virtio-serial 控制通道切换**暂缓**，继续保留旧 agent 反向链路
+>   （`agent_reverse` + `--agent-listen` + `[agent] forward`）；FileOS 的 q35+OVMF `disk-*` 镜像
+>   在修复 evcore（detach virtio-blk 导致 freebsd 根盘 panic 等）前**不用于回归测试**。
+>   已实测确认 ehyp 的 virtio-serial 可承载 EVRP（`evcore` 在 q35 上 port=1，PING/INFO/EXEC 通过；
+>   注意 evcore 把 port 0 当 console 保留、非 console 端口必须占 id 1+，且只配一个 name="fileos"
+>   端口时当前 ehyp 会给它 id 0 导致 `no named port opened`）。后续若重启切换需先改 port id 分配
+>   并新增 EVRP 客户端。
 > - **ioeventfd 宽度按传输区分**（`7ea82c4`）：`Vm::register_ioevent` 增加显式 `len`（2/4）。
 >   virtio-mmio QUEUE_NOTIFY 是 4 字节写、modern virtio-pci Queue Notify 是 2 字节写；`d96c288`
 >   统一用 u32(len=4) 后 PCI notify ioeventfd 永不命中，q35+OVMF Linux 卡在 userspace 前
