@@ -84,6 +84,32 @@ fn read8(mem: &vm_memory::GuestMemoryMmap, addr: u64) -> Option<u64> {
 /// Read 4 bytes of guest physical memory (best-effort; None on error).
 
 
+/// Resolves when ANY of `signals` has a pending completion (or never, when empty). Used by the
+/// run-loop reactor so the virtual CPU is woken through the same `tokio::select!` as its eventfds.
+#[cfg_attr(not(unix), allow(dead_code))]
+async fn blk_any_signal(signals: &[crate::defer::EventSignal]) {
+    if signals.is_empty() {
+        std::future::pending::<()>().await;
+        return;
+    }
+    std::future::poll_fn(|cx| {
+        for s in signals {
+            if s.poll_ready() {
+                return std::task::Poll::Ready(());
+            }
+        }
+        // Register this waker on every signal via one wait_once poll.
+        for s in signals {
+            let mut fut = std::pin::pin!(s.wait_once());
+            if let std::task::Poll::Ready(()) = std::future::Future::poll(fut.as_mut(), cx) {
+                return std::task::Poll::Ready(());
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
 impl MicroVm {
     pub fn run(&mut self) -> Result<(), VmmError> {
         self.ctl.shutdown.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1005,6 +1031,7 @@ impl MicroVm {
                     acked_seq: std::sync::atomic::AtomicU32::new(0),
                     direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
                     wake: Some(self.ctl.wake_callback()),
+                    completion: crate::defer::EventSignal::new(),
                 });
                 if let Ok(notify) = EventFd::new(crate::sys::EFD_NONBLOCK) {
                     let addr = VIRTIO_MMIO_ADDR + 0x50;
@@ -1058,6 +1085,7 @@ impl MicroVm {
                     acked_seq: std::sync::atomic::AtomicU32::new(0),
                     direct_irq_fd: std::sync::atomic::AtomicI32::new(-1),
                     wake: Some(self.ctl.wake_callback()),
+                    completion: crate::defer::EventSignal::new(),
                 });
                 if let Ok(notify) = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK) {
                     // No GSI irqfd here: PCI virtio-blk delivers via MSI-X message (the run loop's
@@ -1259,6 +1287,21 @@ impl MicroVm {
                     let d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
                     d.completion_watch_fds()
                 };
+                // Future-based completion signals of dedicated async workers (virtio-blk io_uring):
+                // the reactor awaits these alongside the eventfds so a worker completion wakes the
+                // parked vCPU through the same select! path (P1-3).
+                #[cfg(unix)]
+                let blk_signals: Vec<crate::defer::EventSignal> = {
+                    let d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut v: Vec<crate::defer::EventSignal> = d.virtio.iter()
+                        .filter_map(|(_, dev)| dev.completion_signal()).collect();
+                    if let Some(br) = d.pci.as_ref() {
+                        for sl in br.slots.iter() {
+                            if let Some(sig) = sl.dev_obj.completion_signal() { v.push(sig); }
+                        }
+                    }
+                    v
+                };
                 std::thread::Builder::new()
                     .name("easy-hypervisor-reactor".into())
                     .spawn(move || {
@@ -1316,16 +1359,23 @@ impl MicroVm {
                                     unsafe { AsyncFd::register(f) }.ok()
                                 });
                                 loop {
+                                    // Await the wake eventfd, the optional io_uring wake fd, the
+                                    // generic host-work signal, and every async-worker completion
+                                    // future (virtio-blk io_uring). Any of them wakes the vCPU.
+                                    let blk_any = blk_any_signal(&blk_signals);
+                                    tokio::pin!(blk_any);
                                     if let Some(b) = &bafd {
                                         tokio::select! {
                                             r = wafd.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
                                             r = b.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
                                             _ = host_sig.wait_once() => { host_sig.take_pending(); }
+                                            _ = &mut blk_any => { for s in &blk_signals { s.take_pending(); } }
                                         }
                                     } else {
                                         tokio::select! {
                                             r = wafd.readable() => { let _ = r.map(|mut g| g.clear_ready()); }
                                             _ = host_sig.wait_once() => { host_sig.take_pending(); }
+                                            _ = &mut blk_any => { for s in &blk_signals { s.take_pending(); } }
                                         }
                                     }
                                     ctl_reactor.kick_bsp();
@@ -1878,5 +1928,48 @@ impl MicroVm {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reactor_signal_tests {
+    use super::blk_any_signal;
+    use crate::defer::EventSignal;
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    #[test]
+    fn any_signal_resolves_when_any_signal_fires() {
+        let a = EventSignal::new();
+        let b = EventSignal::new();
+        let sigs = vec![a.clone(), b.clone()];
+        let b2 = b.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            b2.signal();
+        });
+        crate::exec::block_on(blk_any_signal(&sigs));
+        assert!(b.poll_ready(), "the signalled completion is observed");
+        assert!(!a.poll_ready(), "other signals stay untouched");
+    }
+
+    #[test]
+    fn empty_signal_set_stays_pending() {
+        let noop = std::task::Waker::noop();
+        let mut cx = Context::from_waker(&noop);
+        let mut fut = std::pin::pin!(blk_any_signal(&[]));
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+    }
+
+    #[test]
+    fn already_pending_signal_resolves_immediately() {
+        let s = EventSignal::new();
+        s.signal();
+        let sigs = vec![s.clone()];
+        // One poll must complete without any waker firing.
+        let noop = std::task::Waker::noop();
+        let mut cx = Context::from_waker(&noop);
+        let mut fut = std::pin::pin!(blk_any_signal(&sigs));
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(()));
     }
 }

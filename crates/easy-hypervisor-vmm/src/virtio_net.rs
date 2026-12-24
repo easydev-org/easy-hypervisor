@@ -250,6 +250,7 @@ impl VirtioNetMmio {
     pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
         let nq = self.queues.len();
         let outcome = virtio_mmio::write(&mut self.tp, &mut self.queues, nq, offset, data);
+        self.negotiate_packed();
         match outcome {
             virtio_mmio::WriteOutcome::Notify(q) => {
                 // The value written to QUEUE_NOTIFY is the virtqueue index (virtio 1.2 §4.2.2).
@@ -276,6 +277,16 @@ impl VirtioNetMmio {
             virtio_mmio::WriteOutcome::StatusReset => false,
             virtio_mmio::WriteOutcome::None => false,
             virtio_mmio::WriteOutcome::Extra(_, _) => false,
+        }
+    }
+
+    /// Switch all queues to packed layout once VIRTIO_F_RING_PACKED (bit 34) is negotiated.
+    pub(crate) fn negotiate_packed(&mut self) {
+        if self.tp.driver_features & (1u64 << 34) != 0 && self.queues.iter().any(|q| !q.packed) {
+            for q in self.queues.iter_mut() {
+                q.set_packed();
+            }
+            tracing::info!("virtio-net: VIRTIO_F_RING_PACKED negotiated");
         }
     }
 
@@ -311,7 +322,7 @@ impl VirtioNetMmio {
                 }
                 base
             }
-            1 => 1, // VIRTIO_F_VERSION_1
+            1 => 1 | (1 << 2), // VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED (bit 34)
             _ => 0,
         }
     }
@@ -1171,7 +1182,7 @@ mod tests {
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
         let mut f1 = [0u8; 4];
         d.read(DEVICE_FEATURES, &mut f1);
-        assert_eq!(u32::from_le_bytes(f1), 1, "word 1 = VERSION_1 only");
+        assert_eq!(u32::from_le_bytes(f1), 1 | (1 << 2), "word 1 = VERSION_1 + RING_PACKED (bit 34)");
         let cfg = d.config_bytes();
         assert_eq!(cfg.len(), 20, "virtio_net_config struct size");
         assert_eq!(&cfg[0..6], &MAC, "mac[0..6]");
@@ -1209,7 +1220,7 @@ mod tests {
         assert_ne!(f & (1 << NET_F_MAC), 0, "MAC");
         assert_ne!(f & (1 << NET_F_STATUS), 0, "STATUS");
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
-        assert_eq!(rd(&d, DEVICE_FEATURES), 1, "VIRTIO_F_VERSION_1");
+        assert_eq!(rd(&d, DEVICE_FEATURES), 1 | (1 << 2), "VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED");
     }
 
     #[test]
@@ -1282,6 +1293,27 @@ mod tests {
         d.write(QUEUE_NOTIFY, &1u32.to_le_bytes(), &m);
         m.read_slice(&mut u, GuestAddress(USED + 2)).unwrap();
         assert_eq!(u16::from_le_bytes(u), 1, "tx0 notify does not drain tx1");
+    }
+
+    #[test]
+    fn packed_ring_tx_notify_negotiates_and_drains() {
+        // Negotiate bit 34 (word 1 bit 2) through the mmio transport and make sure every queue
+        // switches to the packed layout (and a packed TX chain is served).
+        let m = mem();
+        let mut d = dev();
+        d.write(DEVICE_FEATURES_SEL, &0u32.to_le_bytes(), &m);
+        let mut f0 = [0u8; 4];
+        d.read(DEVICE_FEATURES, &mut f0);
+        assert_ne!(u32::from_le_bytes(f0) & (1 << 28), 0, "indirect offered");
+        d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
+        let mut f1 = [0u8; 4];
+        d.read(DEVICE_FEATURES, &mut f1);
+        assert_ne!(u32::from_le_bytes(f1) & (1 << 2), 0, "RING_PACKED (bit 34) offered");
+        assert!(!d.queues[0].packed);
+        // Driver features word 1 = VERSION_1 | RING_PACKED (bit 33/34 => word1 bits 0/2).
+        d.write(crate::virtio_mmio::DRIVER_FEATURES_SEL, &1u32.to_le_bytes(), &m);
+        d.write(crate::virtio_mmio::DRIVER_FEATURES, &((1u32 << 0) | (1u32 << 2)).to_le_bytes(), &m);
+        assert!(d.queues.iter().all(|q| q.packed), "all queues switched to packed");
     }
 
     #[test]

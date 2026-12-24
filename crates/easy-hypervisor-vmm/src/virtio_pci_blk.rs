@@ -77,7 +77,7 @@ struct Desc {
     next: u16,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Queue {
     num: u16,
     ready: bool,
@@ -86,6 +86,36 @@ struct Queue {
     used: u64,
     last_avail: u16,
     notify_off: u16,
+    /// VIRTIO_F_RING_PACKED negotiated: this queue uses the packed ring layout.
+    packed: bool,
+    /// Packed ring cursors (avail slot/wrap, used slot/wrap) - unused in split mode.
+    avail_idx: u16,
+    avail_wrap: bool,
+    used_idx: u16,
+    used_wrap: bool,
+}
+
+impl Queue {
+    /// Build the shared `Ring` view over this queue for packed walker calls.
+    fn ring_view(&self) -> virtio_ring::Ring {
+        let mut r = virtio_ring::Ring::new();
+        r.set_num(self.num as u32);
+        r.desc = self.desc;
+        r.avail = self.avail;
+        r.used = self.used;
+        r.set_packed();
+        r.set_ready(self.ready);
+        r.set_packed_cursors(self.avail_idx, self.avail_wrap, self.used_idx, self.used_wrap);
+        r
+    }
+    /// Copy the cursors back from a `Ring` after walking packing chains.
+    fn sync_from_ring(&mut self, r: &virtio_ring::Ring) {
+        let (a, aw, u, uw) = r.packed_cursors();
+        self.avail_idx = a;
+        self.avail_wrap = aw;
+        self.used_idx = u;
+        self.used_wrap = uw;
+    }
 }
 
 pub struct VirtioPciBlk {
@@ -262,7 +292,7 @@ impl VirtioPciBlk {
                     | if self.num_queues > 1 { 1u32 << 22 } else { 0 } // VIRTIO_BLK_F_MQ
             }
             1 => {
-                let mut w = 1u32; // VIRTIO_F_VERSION_1
+                let mut w = 1u32 | (1 << 2); // VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED (bit 34)
                 if self.iommu.is_some() {
                     w |= 1 << 1; // VIRTIO_F_ACCESS_PLATFORM (bit 33)
                 }
@@ -497,6 +527,9 @@ impl PciDeviceInfo for VirtioPciBlk {
     fn blk_worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> {
         self.worker_fds()
     }
+    fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
+        self.worker.as_ref().map(|w| w.completion_signal())
+    }
     fn install_blk_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) {
         self.install_worker(w);
     }
@@ -629,6 +662,13 @@ impl PciDeviceInfo for VirtioPciBlk {
         w.u32(self.gsi);
         w.bool(self.legacy_irq);
         w.bool(self.legacy_irq_asserted);
+        // Trailing packed-queue extension (older snapshots end before this marker).
+        w.u32(self.queues.len() as u32);
+        for q in &self.queues {
+            w.bool(q.packed);
+            let (a, aw, u, uw) = (q.avail_idx, q.avail_wrap, q.used_idx, q.used_wrap);
+            w.u16(a); w.bool(aw); w.u16(u); w.bool(uw);
+        }
         Some(w.finished())
     }
     fn restore_state(&mut self, b: &[u8]) -> bool {
@@ -646,7 +686,7 @@ impl PciDeviceInfo for VirtioPciBlk {
         let mut qv = Vec::with_capacity(nlen as usize);
         for _ in 0..nlen {
             let Some((num, ready, desc, avail, used, last_avail, notify_off)) = pc::read_legacy_queue(&mut r) else { return false; };
-            qv.push(Queue { num, ready, desc, avail, used, last_avail, notify_off });
+            qv.push(Queue { num, ready, desc, avail, used, last_avail, notify_off, ..Default::default() });
         }
         if qv.is_empty() { qv.push(Queue::default()); }
         let Some(ph) = r.u8() else { return false; };
@@ -684,6 +724,18 @@ impl PciDeviceInfo for VirtioPciBlk {
         self.gsi = gsi;
         self.legacy_irq = lirq;
         self.legacy_irq_asserted = lia;
+        // Optional trailing packed-queue extension.
+        if r.1 < b.len() {
+            let Some(n) = r.u32() else { return false; };
+            if n as usize != self.queues.len() { return false; }
+            for q in self.queues.iter_mut() {
+                let (Some(p), Some(a), Some(aw), Some(u), Some(uw)) =
+                    (r.bool(), r.u16(), r.bool(), r.u16(), r.bool()) else { return false; };
+                q.packed = p;
+                q.avail_idx = a; q.avail_wrap = aw;
+                q.used_idx = u; q.used_wrap = uw;
+            }
+        }
         true
     }
 
@@ -789,11 +841,20 @@ impl VirtioPciBlk {
                 } else {
                     self.driver_features = (self.driver_features & 0xffff_ffff) | ((word as u64) << 32);
                 }
+                if self.driver_features & (1u64 << 34) != 0 {
+                    for q in self.queues.iter_mut() {
+                        if !q.packed {
+                            q.packed = true;
+                            q.avail_idx = 0; q.avail_wrap = true;
+                            q.used_idx = 0; q.used_wrap = true;
+                        }
+                    }
+                }
             }
             CommonWrite::SetDeviceStatus(v) => {
                 self.device_status = v;
                 if v == 0 {
-                    for q in self.queues.iter_mut() { *q = Queue { notify_off: 0, ..Default::default() }; }
+                    for q in self.queues.iter_mut() { *q = Queue::default(); }
                     self.queue_msix_vector.iter_mut().for_each(|v| *v = 0xffff);
                 }
             }
@@ -812,7 +873,7 @@ impl VirtioPciBlk {
                     if self.queues[qi].num == 0 { self.queues[qi].num = QUEUE_MAX; }
                     self.queues[qi].ready = true;
                 } else {
-                    self.queues[qi] = Queue { notify_off: 0, ..Default::default() };
+                    self.queues[qi] = Queue::default();
                 }
                 if qi == 0 { if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); } }
             }
@@ -926,8 +987,31 @@ impl VirtioPciBlk {
     }
 
     fn process_q<M: GuestMem>(&mut self, qi: usize, mem: &M) {
-        let q = self.queues[qi];
+        let q = self.queues[qi].clone();
         if !q.ready || q.num == 0 {
+            return;
+        }
+        if q.packed {
+            // Packed ring (virtio 1.2 §2.8): walk available chains through the shared Ring walker,
+            // serve each, and post used entries at the chain's head slot with chain-length cursor
+            // advance. Poll repeatedly so chains whose head became available after a preceding
+            // completion are also handled.
+            let mut r = q.ring_view();
+            loop {
+                let mut chains: Vec<(u16, Vec<virtio_ring::Desc>)> = Vec::new();
+                r.collect_packed_async(mem, &mut chains);
+                if chains.is_empty() {
+                    break;
+                }
+                for (id, chain) in chains {
+                    let chain: Vec<Desc> = chain.iter().map(|d| Desc {
+                        addr: d.addr, len: d.len, flags: d.flags, next: d.next,
+                    }).collect();
+                    let written = self.handle_chain_descs(mem, &chain);
+                    let _ = r.post_used_packed(mem, id, written);
+                }
+            }
+            self.queues[qi].sync_from_ring(&r);
             return;
         }
         let mut idx_b = [0u8; 2];
@@ -987,7 +1071,7 @@ impl VirtioPciBlk {
 
     fn set_geometry_to(&self, w: &crate::virtio_blk_worker::BlkWorker) {
         let q = &self.queues[0];
-        w.set_geometry(q.num as u16, q.desc, q.avail, q.used, q.ready);
+        w.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);
     }
 
     /// True once if the worker posted a completion batch (used by the run loop's poll path).
@@ -1002,7 +1086,7 @@ impl VirtioPciBlk {
         self.driver_features = 0;
         self.device_status = 0;
         self.config_generation = 0;
-        for q in self.queues.iter_mut() { *q = Queue { notify_off: 0, ..Default::default() }; }
+        for q in self.queues.iter_mut() { *q = Queue::default(); }
         self.wce = true;
         self.msix_enable = false;
         self.msix_function_mask = false;
@@ -1019,6 +1103,10 @@ impl VirtioPciBlk {
 
     fn handle_chain<M: GuestMem>(&mut self, mem: &M, head: u16) -> u32 {
         let chain = self.collect_chain(mem, head);
+        self.handle_chain_descs(mem, &chain)
+    }
+
+    fn handle_chain_descs<M: GuestMem>(&mut self, mem: &M, chain: &[Desc]) -> u32 {
         if chain.len() < 2 {
             return 0;
         }

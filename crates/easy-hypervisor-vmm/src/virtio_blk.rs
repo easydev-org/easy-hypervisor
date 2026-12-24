@@ -228,7 +228,7 @@ impl VirtioBlkMmio {
     }
     fn set_geometry_to(&self, w: &crate::virtio_blk_worker::BlkWorker) {
         let q = &self.queues[0];
-        w.set_geometry(q.num as u16, q.desc, q.avail, q.used, q.ready);
+        w.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);
     }
     fn publish_geom(&self) {
         if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); }
@@ -260,6 +260,12 @@ impl VirtioBlkMmio {
             offset,
             data,
         );
+        // VIRTIO_F_RING_PACKED (bit 34): once the driver selects it, switch every queue to the
+        // packed layout before it programs the rings.
+        if self.tp.driver_features & (1u64 << 34) != 0 && self.queues.iter().any(|q| !q.packed) {
+            for q in self.queues.iter_mut() { q.set_packed(); }
+            self.publish_geom();
+        }
         if geom_reg { self.publish_geom(); }
         match outcome {
             virtio_mmio::WriteOutcome::Notify(q) => {
@@ -312,7 +318,7 @@ impl VirtioBlkMmio {
             // Word 1 bit 0 = VIRTIO_F_VERSION_1 (feature bit 32). A version-2 (modern) mmio transport
             // MUST offer it; MEASURED: without it the kernel refuses the device with
             // `must provide VIRTIO_F_VERSION_1 feature`.
-            1 => 1,
+            1 => 1 | (1 << 2), // VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED (bit 34)
             _ => 0,
         }
     }
@@ -836,7 +842,7 @@ impl crate::virtio_mmio::DevInfo for VirtioBlkMmio {
     fn features_word(&self, sel: u32) -> u32 {
         match sel {
             0 => (1u32<<BLK_F_SEG_MAX)|(1u32<<BLK_F_GEOMETRY)|(1u32<<BLK_F_BLK_SIZE)|(1u32<<BLK_F_FLUSH)|(1u32<<BLK_F_TOPOLOGY)|(1u32<<VIRTIO_F_INDIRECT_DESC)|(1u32<<BLK_F_DISCARD)|(1u32<<BLK_F_CONFIG_WCE) | if self.num_queues > 1 { 1u32 << 22 } else { 0 },
-            1 => 1,
+            1 => 1 | (1 << 2), // VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED (bit 34)
             _ => 0,
         }
     }
@@ -864,6 +870,9 @@ impl MmioVirtio for VirtioBlkMmio {
     fn wants_poll(&self) -> bool { true }
     fn poll(&mut self, mem: &vm_memory::GuestMemoryMmap) { VirtioBlkMmio::poll(self, mem); }
     fn wake_fd(&self) -> Option<crate::RawFd> { VirtioBlkMmio::wake_fd(self) }
+    fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
+        self.worker.as_ref().map(|w| w.completion_signal())
+    }
     fn worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> { VirtioBlkMmio::worker_fds(self) }
     fn init_async(&mut self) { VirtioBlkMmio::init_async(self) }
     fn snapshot_state(&self) -> Option<Vec<u8>> {

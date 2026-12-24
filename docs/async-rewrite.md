@@ -49,11 +49,17 @@ directly from the source:
 - Tests: `exec` (immediate ready, yield-once, cross-thread wake) and `cpuio`
   (classify, `NeedsYield` edge semantics, `maybe_yield` under `block_on`). 161 lib tests pass.
 
+## Progress (2026-12-24)
+
+- BSP/AP loops are on `vp::run_vp_async_borrowed`; the reactor is fully event-driven (`tokio::select!`
+  over the wake eventfd + io_uring completion fd + `defer::EventSignal` host-work/completion futures,
+  no 1 ms fallback tick).
+- `defer::EventSignal` is the reusable completion future; `virtio-blk`'s io_uring worker now signals it
+  on every posted used batch and the reactor awaits it alongside its eventfds (`blk_any_signal`).
+- `pause`/`snapshot` sleep-spins were replaced with `VmContext::pause_cv` condvar (20 ms shutdown check).
+
 ## Next phases
 
-1. Real async block I/O: move `virtio_blk` io_uring completions onto the `CpuIo` future path so the
-   VP task `await`s a completion instead of the current kick-and-recheck.
-2. Same for virtio-net (tap RX) and virtio-gpu (frame copy).
-3. Convert the AP `KVM_RUN` thread body to the same `service_exit` path.
-4. Drive `pause`/`stop`/`snapshot` through `vp_yield` end-to-end (retire the sleep-spin hold).
-5. Verify the boot matrix (Linux/BSD/illumos/Windows/macOS) after each step.
+1. Extend the same completion-future await to virtio-net (TAP RX / slirp forwarder) and virtio-gpu.
+2. Drive the remaining control paths through `vp_yield` if a non-condvar pause is ever needed.
+3. Verify the boot matrix (Linux/BSD/illumos/Windows/macOS) after each step.

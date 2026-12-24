@@ -77,6 +77,7 @@ pub struct Geom {
     pub avail: u64,
     pub used: u64,
     pub ready: bool,
+    pub packed: bool,
     pub dirty: bool,
 }
 
@@ -98,6 +99,11 @@ pub struct Shared {
     pub direct_irq_fd: std::sync::atomic::AtomicI32,
     /// Per-VM wake callback (wakes a HLT-parked vCPU when a completion needs the run loop).
     pub wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Reusable completion future (P1-3): the worker signals this whenever it posts a batch of
+    /// used-ring entries, so the run-loop reactor can AWAIT the device completion instead of
+    /// polling `used_seq`. Mirrors the `defer::EventSignal` future used by the other host-producer
+    /// devices.
+    pub completion: crate::defer::EventSignal,
 }
 
 pub struct BlkWorker {
@@ -114,13 +120,20 @@ pub struct BlkWorker {
 
 impl BlkWorker {
     pub fn set_geometry(&self, size: u16, desc: u64, avail: u64, used: u64, ready: bool) {
+        self.set_geometry_packed(size, desc, avail, used, ready, false);
+    }
+    pub fn set_geometry_packed(&self, size: u16, desc: u64, avail: u64, used: u64, ready: bool, packed: bool) {
         {
             let mut g = self.shared.geom.lock().unwrap_or_else(|e| e.into_inner());
-            *g = Geom { size, desc, avail, used, ready, dirty: true };
+            *g = Geom { size, desc, avail, used, ready, packed, dirty: true };
         }
         if let Some(n) = self.notify.as_ref() {
             let _ = n.write(1);
         }
+    }
+    /// The completion future signalled by the worker after each batch of used-ring posts.
+    pub fn completion_signal(&self) -> crate::defer::EventSignal {
+        self.shared.completion.clone()
     }
     /// Attach an IOMMU translator (device behind virtio-iommu). Must be called before the worker
     /// starts servicing queues; the worker reads it at start via `spawn_with_dma`.
@@ -284,16 +297,28 @@ fn worker_main(
         {
             let mut g = shared.geom.lock().unwrap_or_else(|e| e.into_inner());
             if g.dirty || first {
+                let was_packed = q.packed;
+                let saved = if was_packed { Some(q.packed_cursors()) } else { None };
                 q.num = g.size.max(1).min(QUEUE_MAX) as u32;
                 q.desc = g.desc;
                 q.avail = g.avail;
                 q.used = g.used;
+                if g.packed && !q.packed {
+                    q.set_packed();
+                }
                 q.set_ready(g.ready);
+                // A geometry refresh on an already-active packed queue must not rewind the
+                // device's avail/used cursors: restore them after set_ready's fresh-ring reset.
+                if let Some((a, aw, u, uw)) = saved {
+                    if g.ready && g.packed {
+                        q.set_packed_cursors(a, aw, u, uw);
+                    }
+                }
                 g.dirty = false;
                 first = false;
                 // The worker's Ring is fresh; sync its cursors to where the guest already is so the
                 // first completion is posted at the used slot the guest expects (see align_cursors).
-                if g.ready {
+                if g.ready && !q.packed {
                     q.align_cursors(&*mem);
                 }
             }
@@ -451,6 +476,8 @@ fn worker_main(
         if posted {
             // Publish "used ring advanced" BEFORE kicking, so the guest's ISR read always sees it.
             shared.used_seq.fetch_add(1, Ordering::SeqCst);
+            // Signal the completion future (P1-3): the reactor awaits this instead of polling.
+            shared.completion.signal();
             // DIRECT KVM_IRQFD WAKE: write the virtio GSI's irqfd from THIS thread, so KVM raises the
             // interrupt AND kicks the vCPU even if it is parked in KVM_RUN on HLT. This is what makes a
             // guest mounting its root over virtio-blk work: the run loop may never iterate while the

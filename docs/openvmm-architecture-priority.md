@@ -16,7 +16,7 @@
 |---|---|---|
 | 统一 typed channel（`Sender/Receiver/Rpc/oneshot/pipe/Cancel`） | 没有：`supervise.sock`、`agent.sock`、`ingress.sock`、`supervise.sock` 各自一行 JSON over unix socket（`agent_service.rs`、`daemon/fork.rs`、`main.rs::supervise`） | 无统一帧/路由/取消/背压 |
 | Worker 生命周期（`Parameters/State/run`、热重启、Inspect） | `supervise` 只做崩溃后冷重启（`main.rs::supervise`）；`snapshot` 可保存/恢复 RAM+vCPU（`snapshot.rs`，仅 BSP、仅 save/load），两者未打通 | 无热重启状态、无设备级 inspect/restart |
-| 异步设备 I/O（`read_io(..).await`、`Defer/PollToken`、`PollDevice`） | 骨架已有：`vp.rs` 的 `run_vp_async*`、`defer.rs` 的 `IoResult::Defer/PollToken`、`cpuio.rs`；**BSP/AP 主路径已切到 `run_vp_async_borrowed` + 事件驱动 reactor**（无 1 ms 兜底踢，见 `docs/remaining-work.md` P1-3，`05ece26`/`3dd0da8`）；virtio-blk 用独立 io_uring worker 线程 + KVM ioeventfd/irqfd 完成 | 仅剩把慢设备完成改写成 VP 循环内的 future await（可选结构优化） |
+| 异步设备 I/O（`read_io(..).await`、`Defer/PollToken`、`PollDevice`） | 骨架已有：`vp.rs` 的 `run_vp_async*`、`defer.rs` 的 `IoResult::Defer/PollToken/EventSignal`、`cpuio.rs`；**BSP/AP 主路径已切到 `run_vp_async_borrowed` + 事件驱动 reactor**（无 1 ms 兜底踢）；virtio-blk io_uring worker 完成时 signal `EventSignal`，reactor 在 `tokio::select!` 中 await（`blk_any_signal`） | 剩余：net/gpu 的完成 future 化（可选结构优化） |
 | 进程沙箱（prepare/spawn/apply/tighten：mount ns、user/ipc/net ns、Landlock、cap drop、no_new_privs、seccomp） | 只有 `--seccomp` 的 opt-in denylist（`seccomp.rs`），无 namespace / Landlock / cap drop | 无文件系统边界、无 netns 隔离 |
 | 多 VM 控制面（`WorkerHost` + per-worker 进程） | `serve --multi` 已有 control daemon + 每 VM `supervise`→`run` 两层子进程 + 每 VM 独立 `ingress.sock`（本次完成） | 层数多（leader→supervise→run）、控制面协议仍是 ad-hoc JSON |
 | 设备 worker 进程化（OpenHCL 目前只做 TPM） | `virtio_blk_worker.rs` 是线程级 io_uring worker；TPM 已是独立的 swtpm 进程 | 进程化只对 TPM/块等少数点有意义 |

@@ -38,8 +38,10 @@ const USED_ELEMENT_SIZE: u64 = 8; // id(4) + len(4)
 pub const VRING_PACKED_DESC_F_AVAIL: u16 = 1 << 7;
 pub const VRING_PACKED_DESC_F_USED: u16 = 1 << 15;
 const VRING_PACKED_DESC_SIZE: u64 = 16;
-#[allow(dead_code)]
 const VRING_PACKED_EVENT_F_WRAP_CTR: u16 = 15;
+const VRING_PACKED_EVENT_FLAG_ENABLE: u16 = 0;
+const VRING_PACKED_EVENT_FLAG_DISABLE: u16 = 1;
+const VRING_PACKED_EVENT_FLAG_DESC: u16 = 2;
 
 /// One split virtqueue: the driver-programmed ring addresses plus the device cursors
 /// (`next_avail`/`next_used`). The cursors live here, across calls, because rebuilding the queue each
@@ -134,7 +136,50 @@ impl Ring {
     /// (next_avail, next_used) device cursors — for diagnostics: a persistent gap means the guest
     /// posted requests the device did not consume.
     pub fn indices(&self) -> (u16, u16) {
-        (self.next_avail, self.next_used)
+        if self.packed {
+            (self.avail_idx, self.used_idx)
+        } else {
+            (self.next_avail, self.next_used)
+        }
+    }
+
+    /// Packed ring: the ring's four cursors (avail slot/wrap, used slot/wrap). Used by transports
+    /// that keep their own queue struct (the dedicated virtio-pci-blk transport) and by snapshot
+    /// code, which serializes them.
+    pub fn packed_cursors(&self) -> (u16, bool, u16, bool) {
+        (self.avail_idx, self.avail_wrap, self.used_idx, self.used_wrap)
+    }
+
+    /// Restore cursors saved by [`Ring::packed_cursors`].
+    pub fn set_packed_cursors(&mut self, avail_idx: u16, avail_wrap: bool, used_idx: u16, used_wrap: bool) {
+        self.avail_idx = avail_idx;
+        self.avail_wrap = avail_wrap;
+        self.used_idx = used_idx;
+        self.used_wrap = used_wrap;
+    }
+
+    pub fn is_packed(&self) -> bool {
+        self.packed
+    }
+
+    /// Packed ring: expose a chain's descriptor id + slot count so a dedicated transport (which
+    /// keeps its own queue struct instead of embedding `Ring`) can complete it later. Decomposes the
+    /// chain into its flattened descriptors without posting a used entry.
+    pub fn collect_packed_async<M: GuestMem>(&mut self, mem: &M, out: &mut Vec<(u16, Vec<Desc>)>) {
+        debug_assert!(self.packed);
+        loop {
+            let (head_slot, head_wrap) = (self.avail_idx, self.avail_wrap);
+            let Some((id, chain, slots)) = self.packed_consume_chain(mem) else { break };
+            self.packed_meta.push((id, head_slot, head_wrap, slots));
+            out.push((id, chain));
+        }
+    }
+
+    /// Packed ring: post one used entry for `id` (the id returned by `collect_packed_async` /
+    /// `collect_avail`) and advance the device cursor by that chain's slot count.
+    pub fn post_used_packed<M: GuestMem>(&mut self, mem: &M, id: u16, len: u32) -> bool {
+        debug_assert!(self.packed);
+        self.add_used_packed(mem, id, len)
     }
 
     /// Serialize the queue state for VM snapshots: the driver-programmed ring geometry plus the
@@ -395,23 +440,26 @@ impl Ring {
             }
             let clean = flags & !(VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED);
             if clean & VRING_DESC_F_INDIRECT != 0 {
-                // Indirect table is an ordinary split descriptor table.
-                if len % 16 == 0 && len / 16 > 0 {
-                    let max = (len / 16) as u16;
-                    let mut i = 0u16;
-                    for _ in 0..max {
-                        let Some(sd) = read_desc_at(mem, addr + i as u64 * DESC_SIZE) else { break };
-                        let has_next = sd.flags & VRING_DESC_F_NEXT != 0;
-                        out.push(Desc {
-                            addr: sd.addr,
-                            len: sd.len,
-                            flags: sd.flags & !(VRING_DESC_F_INDIRECT | VRING_DESC_F_NEXT),
-                            next: sd.next,
-                        });
-                        if !has_next {
+                // Packed indirect table (virtio 1.2 §2.8.19): an array of `len / 16` packed
+                // descriptors (addr, len, id, flags), in order, with no NEXT chain (the ids are
+                // unused and flags carry only WRITE). NOT a split descriptor table.
+                if len % VRING_PACKED_DESC_SIZE as u32 == 0 && len > 0 {
+                    let max = len / VRING_PACKED_DESC_SIZE as u32;
+                    for i in 0..max {
+                        let base = addr + i as u64 * VRING_PACKED_DESC_SIZE;
+                        let mut b = [0u8; 16];
+                        if mem.read_bytes(base, &mut b).is_err() {
                             break;
                         }
-                        i = sd.next;
+                        let addr = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                        let len = u32::from_le_bytes(b[8..12].try_into().unwrap());
+                        let flags = u16::from_le_bytes(b[14..16].try_into().unwrap());
+                        out.push(Desc {
+                            addr,
+                            len,
+                            flags: flags & !(VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED),
+                            next: 0,
+                        });
                     }
                 }
                 slots += 1;
@@ -474,13 +522,17 @@ impl Ring {
         if mem.write_bytes(off, &flags.to_le_bytes()).is_err() {
             return false;
         }
-        let mut next = slot + 1;
-        if next >= qsize {
-            next = 0;
+        // Advance the device's used cursor by the whole chain length (virtio 1.2 §2.8.12):
+        // the driver advances last_used_idx by desc_state[id].num descriptors. Crossing the
+        // ring end toggles the device wrap counter.
+        let mut next = slot + slots.max(1);
+        let mut wrap = head_wrap;
+        while next >= qsize {
+            next -= qsize;
+            wrap = !wrap;
         }
         self.used_idx = next;
-        self.used_wrap = if slot + 1 >= qsize { !head_wrap } else { head_wrap };
-        let _ = slots;
+        self.used_wrap = wrap;
         true
     }
 
@@ -696,8 +748,11 @@ impl Ring {
     /// device should raise an interrupt for a used-index transition `prev_used -> cur_used`.
     /// Uses the spec's modulo test `(cur - event - 1) < (cur - prev)`.
     pub fn should_notify_event_idx<M: GuestMem>(&self, mem: &M, prev_used: u16, cur_used: u16) -> bool {
-        if self.avail == 0 || !self.ready {
+        if !self.ready || self.avail == 0 {
             return true;
+        }
+        if self.packed {
+            return self.packed_should_notify(mem, prev_used, cur_used);
         }
         let qsize = self.qsize() as u64;
         let off = self.avail + AVAIL_RING_HEADER_SIZE + qsize * AVAIL_ELEMENT_SIZE;
@@ -705,11 +760,49 @@ impl Ring {
         cur_used.wrapping_sub(event).wrapping_sub(1) < cur_used.wrapping_sub(prev_used)
     }
 
+    /// Packed driver-event suppression (virtio 1.2 §2.8.10/§2.8.14): the Driver Event Suppression
+    /// structure lives in the Driver Area (`self.avail`). flags 0 = interrupt on every used buffer,
+    /// 1 = interrupt disabled, 2 = interrupt when the used position passes `off_wrap` (requires
+    /// VIRTIO_F_EVENT_IDX). `prev_used`/`cur_used` are the device's used slot positions before and
+    /// after the batch. The wrap comparison mirrors qemu's `vring_packed_need_event`.
+    fn packed_should_notify<M: GuestMem>(&self, mem: &M, prev_used: u16, cur_used: u16) -> bool {
+        let off_wrap = read_u16(mem, self.avail).unwrap_or(VRING_PACKED_EVENT_FLAG_ENABLE);
+        let flags = read_u16(mem, self.avail + 2).unwrap_or(VRING_PACKED_EVENT_FLAG_ENABLE) & 0x3;
+        match flags {
+            VRING_PACKED_EVENT_FLAG_ENABLE => true,
+            VRING_PACKED_EVENT_FLAG_DISABLE => false,
+            VRING_PACKED_EVENT_FLAG_DESC => {
+                let qsize = self.qsize();
+                if qsize == 0 || prev_used == cur_used {
+                    return false;
+                }
+                let mut event = off_wrap & !(1u16 << VRING_PACKED_EVENT_F_WRAP_CTR);
+                let event_wrap = off_wrap & (1u16 << VRING_PACKED_EVENT_F_WRAP_CTR) != 0;
+                if event_wrap != self.used_wrap {
+                    event = event.wrapping_sub(qsize);
+                }
+                cur_used.wrapping_sub(event).wrapping_sub(1) < cur_used.wrapping_sub(prev_used)
+            }
+            _ => true,
+        }
+    }
+
     /// Device side of VIRTIO_F_EVENT_IDX (virtio 1.2 §2.6.4.2): publish `avail_event` at
     /// `used + 4 + 8*qsize` with the next avail index the driver should notify us for. Without this
     /// the Linux driver stops kicking the queue after its first notification (observed TX timeout).
     pub fn publish_avail_event<M: GuestMem>(&self, mem: &M) {
         if !self.ready || self.used == 0 {
+            return;
+        }
+        if self.packed {
+            // Packed Device Event Suppression structure lives in the Device Area (`self.used`):
+            // off_wrap = next available slot | driver-wrap<<15, flags = DESC (kick when the next
+            // buffer at/after this position is made available). Write off_wrap before flags.
+            let off_wrap = self.avail_idx
+                | ((self.avail_wrap as u16) << VRING_PACKED_EVENT_F_WRAP_CTR);
+            let _ = mem.write_bytes(self.used, &off_wrap.to_le_bytes());
+            let flags = VRING_PACKED_EVENT_FLAG_DESC;
+            let _ = mem.write_bytes(self.used + 2, &flags.to_le_bytes());
             return;
         }
         let qsize = self.qsize() as u64;
@@ -948,17 +1041,19 @@ mod packed_tests {
     #[test]
     fn packed_indirect_chain() {
         let m = mem();
-        // Indirect table at 0x3000 with 2 split descriptors.
+        // Indirect table at 0x3000: TWO packed descriptors (virtio 1.2 §2.8.19): addr/len/id/flags.
+        // The second descriptor is device-writable; no NEXT flag is used in a packed indirect table.
         let mut sd = [0u8; 16];
         sd[0..8].copy_from_slice(&0x4000u64.to_le_bytes());
         sd[8..12].copy_from_slice(&4u32.to_le_bytes());
-        sd[12..14].copy_from_slice(&1u16.to_le_bytes());
-        sd[14..16].copy_from_slice(&1u16.to_le_bytes());
+        sd[12..14].copy_from_slice(&0u16.to_le_bytes());
+        sd[14..16].copy_from_slice(&0u16.to_le_bytes());
         m.write_slice(&sd, GuestAddress(0x3000)).unwrap();
         sd = [0u8; 16];
         sd[0..8].copy_from_slice(&0x4100u64.to_le_bytes());
         sd[8..12].copy_from_slice(&4u32.to_le_bytes());
-        sd[12..14].copy_from_slice(&2u16.to_le_bytes());
+        sd[12..14].copy_from_slice(&0u16.to_le_bytes());
+        sd[14..16].copy_from_slice(&VRING_DESC_F_WRITE.to_le_bytes());
         m.write_slice(&sd, GuestAddress(0x3010)).unwrap();
         let mut r = Ring::new();
         r.set_num(4);
@@ -976,6 +1071,83 @@ mod packed_tests {
             Some(8)
         });
         assert_eq!(d.serviced, 1);
+    }
+
+    #[test]
+    fn packed_used_cursor_advances_by_chain_length_across_wrap() {
+        let m = mem();
+        let mut r = Ring::new();
+        r.set_num(4);
+        r.desc = 0x1000;
+        r.set_packed();
+        r.set_ready(true);
+        // A 3-descriptor chain at slots 0,1,2; the used cursor must jump to slot 3 afterwards.
+        put_desc(&m, 0x1000, 0, 0x2000, 4, 5, VRING_PACKED_DESC_F_AVAIL | VRING_DESC_F_NEXT);
+        put_desc(&m, 0x1000, 1, 0x2100, 4, 5, VRING_PACKED_DESC_F_AVAIL | VRING_DESC_F_NEXT);
+        put_desc(&m, 0x1000, 2, 0x2200, 4, 5, VRING_PACKED_DESC_F_AVAIL | VRING_DESC_F_WRITE);
+        let d = r.drain(&m, |_h, c| { assert_eq!(c.len(), 3); Some(4) });
+        assert_eq!(d.serviced, 1);
+        assert_eq!((r.used_idx, r.used_wrap), (3, true), "used cursor advances by slots");
+        // Complete a 2-descriptor chain at slots 3,0 (crossing the ring end): wrap flips to 0.
+        put_desc(&m, 0x1000, 3, 0x2300, 4, 6, VRING_PACKED_DESC_F_AVAIL | VRING_DESC_F_NEXT);
+        put_desc(&m, 0x1000, 0, 0x2400, 4, 6, VRING_PACKED_DESC_F_AVAIL | VRING_DESC_F_WRITE);
+        let d = r.drain(&m, |h, c| { assert_eq!(h, 6); assert_eq!(c.len(), 2); Some(4) });
+        assert_eq!(d.serviced, 1);
+        assert_eq!((r.used_idx, r.used_wrap), (1, false), "crossing end wraps to slot 1, wrap=0");
+        assert_eq!(r.indices(), (1, 1), "packed indices() report slot positions");
+    }
+
+    #[test]
+    fn packed_event_idx_flags_and_off_wrap() {
+        let m = mem();
+        let mut r = Ring::new();
+        r.set_num(4);
+        r.desc = 0x1000;
+        r.avail = 0x5000; // Driver Event Suppression (off_wrap u16, flags u16)
+        r.used = 0x6000;  // Device Event Suppression
+        r.set_packed();
+        r.set_ready(true);
+        // ENABLE (0): notify on every used transition.
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x5002)).unwrap();
+        assert!(r.should_notify_event_idx(&m, 0, 1));
+        // DISABLE (1): suppress everything.
+        m.write_slice(&1u16.to_le_bytes(), GuestAddress(0x5002)).unwrap();
+        assert!(!r.should_notify_event_idx(&m, 0, 1));
+        // DESC (2): off_wrap = slot 0, wrap 1 (matches used_wrap=true). Notify only when used
+        // passes the event descriptor ((cur - event - 1) < (cur - prev)).
+        m.write_slice(&(0u16 | (1u16 << 15)).to_le_bytes(), GuestAddress(0x5000)).unwrap();
+        m.write_slice(&2u16.to_le_bytes(), GuestAddress(0x5002)).unwrap();
+        assert!(r.should_notify_event_idx(&m, 0, 1), "used 0->1 passes event 0");
+        assert!(!r.should_notify_event_idx(&m, 0, 0), "no used advance => no interrupt");
+        // event at slot 1: used 0->1 does NOT pass it yet, 0->2 does.
+        m.write_slice(&(1u16 | (1u16 << 15)).to_le_bytes(), GuestAddress(0x5000)).unwrap();
+        assert!(!r.should_notify_event_idx(&m, 0, 1));
+        assert!(r.should_notify_event_idx(&m, 0, 2));
+        // Wrap mismatch: event slot 3 with wrap 0 while device used_wrap is 1 refers to the NEXT
+        // lap; qemu subtracts qsize (3-4=-1), so it must NOT fire during the wrap-1 lap...
+        m.write_slice(&3u16.to_le_bytes(), GuestAddress(0x5000)).unwrap();
+        assert!(!r.should_notify_event_idx(&m, 0, 1));
+        // ...but once the device wraps to a new lap (used_wrap=false) the wrap matches and it fires
+        // when used passes slot 3 (new - event - 1 < new - old), i.e. the transition that uses the
+        // event descriptor itself.
+        r.used_wrap = false;
+        assert!(r.should_notify_event_idx(&m, 3, 4));
+        assert!(!r.should_notify_event_idx(&m, 2, 3));
+        r.used_wrap = true;
+        // publish_avail_event writes the packed Device Event Suppression area (used area).
+        r.avail_idx = 2;
+        r.avail_wrap = false;
+        r.publish_avail_event(&m);
+        let mut b = [0u8; 4];
+        m.read_slice(&mut b, GuestAddress(0x6000)).unwrap();
+        assert_eq!(u16::from_le_bytes([b[0], b[1]]), 2, "off_wrap slot");
+        assert_eq!(u16::from_le_bytes([b[2], b[3]]), 2, "flags=DESC");
+        // off_wrap bit15 encodes the driver wrap counter.
+        r.avail_idx = 1;
+        r.avail_wrap = true;
+        r.publish_avail_event(&m);
+        m.read_slice(&mut b, GuestAddress(0x6000)).unwrap();
+        assert_eq!(u16::from_le_bytes([b[0], b[1]]), 1 | (1 << 15));
     }
 
     #[test]

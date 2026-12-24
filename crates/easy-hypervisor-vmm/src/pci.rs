@@ -677,6 +677,10 @@ pub trait PciDeviceInfo: Send {
 
     /// Completion eventfds the run-loop reactor should watch to wake a parked vCPU (vhost-user
     /// call fds written by the back-end): (queue, raw fd, pending completion bitmask).
+    /// Future-based completion signal of a dedicated async worker (P1-3), if any.
+    fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
+        None
+    }
     fn completion_watch_fds(
         &self,
     ) -> Vec<(

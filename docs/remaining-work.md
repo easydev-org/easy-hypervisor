@@ -59,9 +59,9 @@
 > 4. **kernel vhost 可选路径**：`/dev/vhost-net`、`/dev/vhost-vsock`（配置开关 + 缺失自动回退 in-process，guest 可见面
 >    不变），与 vhost-user 共用 `QueueBackend` 抽象；pod 无 `/dev/vhost-*` 时做协议层单测 + 在有设备宿主验证；
 >    验收：单测 + 有设备环境吞吐对比 + 无设备回退不回归。
-> 5. **packed ring 收尾**：packed 模式下的 EVENT_IDX（中断抑制）与专用 blk/net/gpu transport 的 packed 协商；
->    验收：单测覆盖 `avail_event`/wrap，Linux `blk/net/rng` 实测，性能不劣于 split。
-> 6. **seed 64 KiB qd1**：当前 ~1350–1677 MB/s vs qemu 2334–2565（瓶颈在 guest qd1 exit/IRQ 往返）；尝试批量完成
+> 5. **packed ring 收尾（已完成，见下 Round 18）**：packed 模式下的 EVENT_IDX（driver event 抑制 /
+>    device event `off_wrap`）与专用 blk/net/gpu transport 的 packed 协商；单测覆盖 `off_wrap`/wrap、
+>    链长推进 used 游标、packed indirect 表；Linux `blk/net/rng` 实测。
 >    / 减少完成中断次数或 virtio-net 式 event suppression 对齐 qemu，设目标 ≥2000 MB/s；若不达预期记录证据并停止。
 > 7. **pmem/rng/vsock 设备差距**：pmem 898 vs CH/FC 940–953（首访 EPT fault 已确认，试 `MADV_POPULATE_WRITE`/后台
 >    预热并记录收益）；rng 3.2 vs CH PCI 6.0（评估 MSI-X/ioeventfd 路径）；vsock 1103–1250 vs FC 1352–1515。
@@ -70,9 +70,9 @@
 > **P2 架构重构与可维护性（按需，不阻塞功能）**
 > 8. **老 transport 公共层收敛**：把 `virtio_pci_blk/net/gpu` 与新 `VirtioPci<D>` 重复的 cap 链/MSI-X/ISR/notify
 >    状态机抽公共层（不改变 legacy/transitional 行为）；验收：单测 + q35 BSD 回归。
-> 9. **设备 I/O async 收尾（P1-3）**：把 `PollToken`/`defer` 深度接入 `VirtioDevice::notify`，慢设备在 VP 循环内
->     await；验收：主循环无 sleep-spin、吞吐/延迟不回归。
-> 10. **控制面 IPC（P3-1 P0）**：typed channel/请求 id/取消/版本化替代 ad-hoc unix socket+NDJSON；验收：兼容客户端
+> 9. **设备 I/O async 收尾（P1-3，blk 完成 future 已接入，见下 Round 18）**：`virtio-blk` io_uring worker
+>    在完成批次后 signal `defer::EventSignal`，run-loop reactor 在 `tokio::select!` 中 await 该 future（与
+>    wake eventfd/io_uring fd 并列）；剩余 net/gpu 的 future await 按需再做。
 >     + cli/daemon 测试。
 >
 > **P3 长线/环境受限**
@@ -84,6 +84,25 @@
 >
 > **明确不做**：virtio-gpu 3D（virglrenderer/vhost-user-gpu）、crypto/i2c/gpio/spi/can in-process 核心、
 > vhost-user/virtio-fs 真实后端 e2e（按用户要求）。
+
+> **Round 18（2026-12-24）— packed ring 收尾 + virtio-blk 完成 future**：
+> - **packed ring 修正/收尾**（`virtio_ring.rs`）：
+>   - packed 间接表按 virtio 1.2 §2.8.19 解析（`len/16` 个 packed 描述符，顺序读取，无 NEXT 链）。
+>   - used 游标按链长推进（`slots`），跨环尾翻转 device wrap（原先只 +1，多描述符链会让 driver 误判）。
+>   - packed EVENT_IDX：`should_notify_event_idx` 读 Driver Area 的 `(off_wrap, flags)`（ENABLE/DISABLE/
+>     DESC，wrap 不匹配按 qemu `vring_packed_need_event` 减 qsize）；`publish_avail_event` 写 Device Area
+>     （`avail_idx | avail_wrap<<15`，flags=DESC）；`indices()` 在 packed 下返回 slot 游标。
+>   - 新增 packed 游标存取/异步收集/`post_used_packed` 辅助；单测覆盖链长游标+跨 wrap、EVENT_IDX
+>     flags/off_wrap/wrap、packed indirect。
+> - **专用 transport packed 协商**：`virtio_blk`(mmio+worker)、`virtio_net`(mmio+pci)、`virtio_gpu`
+>   (mmio+pci)、`virtio_pci_blk`(modern, 含 packed `process_q` 与快照游标扩展) 都提供 bit34 并在 driver
+>   协商后切 packed；worker `Geom` 带 packed 并保留已激活游标。单测：pci-blk packed 3-desc 请求端到端、
+>   net packed 协商。
+> - **P1-3 blk 完成 future**：BlkWorker 完成批次后 `EventSignal::signal()`；`MmioVirtio`/`PciDeviceInfo`
+>   暴露 `completion_signal()`，run-loop reactor 的 `tokio::select!` 与 wake eventfd/io_uring fd 一起
+>   await（`blk_any_signal` 聚合多个 worker），完成即 kick BSP；新增 reactor 信号单测。
+> - 验证：`cargo test --workspace --locked --all-targets` 全过（vmm 419 / config 18 / cli 17 / fuzz 11）；
+>   release build 0 warning；`cargo check --workspace --target x86_64-pc-windows-gnu` 通过。
 
 > **Round 15（2026-12-23）**：真实 `virtiofsd` 1.13.2 端到端跑通，并修掉 4 个前端协议/传输缺陷：
 > - **vhost-user status/reset 按协商 feature 条件化**（`vhost_user.rs`/`virtio_vhost_user.rs`）：

@@ -223,6 +223,7 @@ impl VirtioPciNet {
                     self.core.tp.driver_features = (self.core.tp.driver_features & 0xffff_ffff) | ((word as u64) << 32);
                 }
                 tracing::debug!(sel = self.core.tp.driver_features_sel, word = format!("{:#x}", word), total = format!("{:#x}", self.core.tp.driver_features), "NET driver features");
+                self.core.negotiate_packed();
             }
             CommonWrite::SetDeviceStatus(v) => {
                 self.core.tp.status = v as u32;

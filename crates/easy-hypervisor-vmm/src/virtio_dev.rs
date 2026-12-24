@@ -109,6 +109,12 @@ pub trait MmioVirtio: Send {
     fn wake_fd(&self) -> Option<RawFd> {
         None
     }
+    /// Future-based completion signal for a dedicated async worker (P1-3): the run-loop reactor
+    /// awaits this alongside its eventfds so a device completion wakes the vCPU through the same
+    /// `tokio::select!` path as every other host producer. Default: none.
+    fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
+        None
+    }
     /// Kick eventfds to register as KVM ioeventfds at QUEUE_NOTIFY: (queue index, raw fd).
     fn kick_fds(&self) -> Vec<(u32, RawFd)> {
         Vec::new()

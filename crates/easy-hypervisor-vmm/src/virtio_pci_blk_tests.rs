@@ -152,6 +152,65 @@ mod msix_e2e {
         assert_eq!(msi, Some((0xFEE0_0000u64, 0x41u32)), "queue notify must raise the mapped MSI-X vector");
     }
 
+    // Packed ring end-to-end through the dedicated modern PCI transport: negotiate bit 34, program
+    // a packed descriptor ring, post a T_IN request and assert the used descriptor carries the
+    // used flags + written length and the disk data lands in guest memory.
+    #[test]
+    fn packed_ring_request_completes_over_pci_blk() {
+        let mut dev = VirtioPciBlk::new(tmp_disk(), 15).unwrap();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let desc_base = 0x1000u64;
+        let driver_ev = 0x2000u64;
+        let device_ev = 0x3000u64;
+        let req_addr = 0x4000u64;
+        let data_addr = 0x5000u64;
+        let status_addr = 0x6000u64;
+        // 3-descriptor packed chain: header (OUT, NEXT), data (IN, WRITE|NEXT), status (IN, WRITE).
+        for (i, (addr, len, flags)) in [
+            (req_addr, 16u32, VIRTQ_DESC_F_NEXT),
+            (data_addr, 512u32, VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE),
+            (status_addr, 1u32, VIRTQ_DESC_F_WRITE),
+        ].iter().enumerate() {
+            let base = desc_base + i as u64 * 16;
+            vm_memory::Bytes::write_obj(&mem, *addr, GuestAddress(base)).unwrap();
+            vm_memory::Bytes::write_obj(&mem, *len, GuestAddress(base + 8)).unwrap();
+            vm_memory::Bytes::write_obj(&mem, 0u16, GuestAddress(base + 12)).unwrap();
+            // wrap=1: AVAIL set, USED clear (AVAIL bit 7 = 0x80).
+            let f = *flags | (1u16 << 7);
+            vm_memory::Bytes::write_obj(&mem, f, GuestAddress(base + 14)).unwrap();
+        }
+        vm_memory::Bytes::write_obj(&mem, VIRTIO_BLK_T_IN, GuestAddress(req_addr)).unwrap();
+        // Driver event suppression structure: ENABLE (interrupt always).
+        vm_memory::Bytes::write_obj(&mem, 0u16, GuestAddress(driver_ev)).unwrap();
+        vm_memory::Bytes::write_obj(&mem, 0u16, GuestAddress(driver_ev + 2)).unwrap();
+        // Negotiate VIRTIO_F_RING_PACKED (bit 34 = word 1 bit 2).
+        dev.write_common(0x08, &1u32.to_le_bytes());
+        dev.write_common(0x0c, &(1u32 << 2).to_le_bytes());
+        dev.write_common(0x18, &8u16.to_le_bytes());
+        dev.write_common(0x20, &(desc_base as u32).to_le_bytes());
+        dev.write_common(0x24, &0u32.to_le_bytes());
+        dev.write_common(0x28, &(driver_ev as u32).to_le_bytes());
+        dev.write_common(0x2c, &0u32.to_le_bytes());
+        dev.write_common(0x30, &(device_ev as u32).to_le_bytes());
+        dev.write_common(0x34, &0u32.to_le_bytes());
+        dev.write_common(0x1c, &1u16.to_le_bytes());
+        assert!(dev.queues[0].packed, "queue switched to packed on bit 34");
+        dev.process(&mem);
+        // Head descriptor at slot 0 must be USED with wrap=1 (AVAIL|USED) and len=513.
+        let mut f = [0u8; 2];
+        vm_memory::Bytes::read_slice(&mem, &mut f, GuestAddress(desc_base + 14)).unwrap();
+        assert_eq!(u16::from_le_bytes(f) & 0x8080, 0x8080, "head marked used");
+        let mut len = [0u8; 4];
+        vm_memory::Bytes::read_slice(&mem, &mut len, GuestAddress(desc_base + 8)).unwrap();
+        assert_eq!(u32::from_le_bytes(len), 513, "used len = data + status");
+        let mut status = [0u8; 1];
+        vm_memory::Bytes::read_slice(&mem, &mut status, GuestAddress(status_addr)).unwrap();
+        assert_eq!(status[0], 0, "request OK");
+        let mut data = [0u8; 4];
+        vm_memory::Bytes::read_slice(&mem, &mut data, GuestAddress(data_addr)).unwrap();
+        assert_eq!(data, [0xAB; 4], "disk data copied to guest");
+    }
+
     // If MSI-X is not enabled, no MSI is raised (this device is MSI-X only; no INTx fallback).
     #[test]
     fn no_msi_when_msix_disabled() {

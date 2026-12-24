@@ -200,8 +200,18 @@ impl GpuCore {
     pub fn device_features(&self, sel: u32) -> u32 {
         match sel {
             0 => 1u32 << GPU_F_EDID, // EDID only (2D is the base; no VIRGL/BLOB/UUID)
-            1 => 1,                  // VIRTIO_F_VERSION_1
+            1 => 1 | (1 << 2),       // VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED (bit 34)
             _ => 0,
+        }
+    }
+
+    /// Switch all queues to packed layout once VIRTIO_F_RING_PACKED (bit 34) is negotiated.
+    pub fn negotiate_packed(&mut self) {
+        if self.tp.driver_features & (1u64 << 34) != 0 && self.queues.iter().any(|q| !q.packed) {
+            for q in self.queues.iter_mut() {
+                q.set_packed();
+            }
+            tracing::info!("virtio-gpu: VIRTIO_F_RING_PACKED negotiated");
         }
     }
 
@@ -222,6 +232,7 @@ impl GpuCore {
         } else {
             self.tp.driver_features = (self.tp.driver_features & 0xffff_ffff) | ((val as u64) << 32);
         }
+        self.negotiate_packed();
     }
 
     pub fn set_status(&mut self, val: u32) {
@@ -656,6 +667,7 @@ impl VirtioGpuMmio {
 
     pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
         let outcome = virtio_mmio::write(&mut self.core.tp, &mut self.core.queues, 2, offset, data);
+        self.core.negotiate_packed();
         match outcome {
             virtio_mmio::WriteOutcome::Notify(idx) => {
                 self.core.notify(idx as u32, mem);
@@ -778,7 +790,7 @@ mod tests {
             "EDID offered"
         );
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
-        assert_eq!(rd(&d, DEVICE_FEATURES), 1, "VIRTIO_F_VERSION_1");
+        assert_eq!(rd(&d, DEVICE_FEATURES), 1 | (1 << 2), "VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED");
     }
 
     fn run_cmd(d: &mut VirtioGpuMmio, m: &GuestMemoryMmap, cmd: &[u8]) -> Vec<u8> {
