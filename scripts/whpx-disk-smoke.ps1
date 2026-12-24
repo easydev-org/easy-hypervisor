@@ -40,7 +40,6 @@ try {
     $toml = @"
 machine = "q35"
 hypervisor = "whpx"
-firmware = "ovmf"
 memory_mib = $MemoryMib
 vcpus = $Vcpus
 cpu = "skylake-client-v4"
