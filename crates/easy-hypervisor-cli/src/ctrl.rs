@@ -189,9 +189,14 @@ pub(crate) fn serve_ws_session(mut s: TcpStream, req: &WsRequest, backend: Arc<d
         }
     }
     session.on_close();
-    let mut g = out.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = ws::write_frame(&mut g, 0x8, &[]);
-    let _ = g.flush();
+    {
+        let mut g = out.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = ws::write_frame(&mut g, 0x8, &[]);
+        let _ = g.flush();
+        // Wake the reader thread (it may be blocked in `read_message` on its cloned handle) and
+        // release the fd promptly instead of waiting for the peer to close.
+        let _ = g.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 /// Start a dedicated `--ctrl-listen <addr>` server for one VM backend. `GET /ctrl` upgrades to a

@@ -12,6 +12,26 @@
 > 测试（vmm 407 passed）+ release 0 warning；pod 实测 microvm balloon、q35 kernel blk、q35 UEFI、SMP 2 CPU、
 > 真实 virtiofsd e2e、4 GiB q35 快照/恢复与跨进程 `--restore`、ReactOS 桌面（474662 px）。
 >
+> **feat/ctrl（2026-12-24）— 新云桌面协议 `ehctrl` M1（`docs/ctrl-protocol.md`）**：
+> 协议/线格式/状态机/WS 服务端手写零依赖（`crates/easy-hypervisor-vmm/src/ctrl/`：`protocol.rs`
+> 帧与全部 type 编解码 + `MORE` 分片重组、`auth.rs` VIEW/CONTROL 常量时间 token、`keys.rs`
+> W3C 键名→Linux keycode/USB HID、`session.rs` transport-neutral `CtrlSession` + 脏 tile 差分/缩放/
+> 几何变更 Hello、`png.rs` store-only PNG、`ws.rs` RFC6455 + SHA1/base64、`fuzz.rs` 确定性 fuzz）；
+> CLI 接线（`--ctrl-listen <addr>` / `--ctrl-token`，`GET /ctrl` WS 升级 + `GET /ctrl-ui` 最小浏览器
+> UI；`VmBackend` 只读 VMM 设备：`VmControl.fb/hid/input/devices`，与 VNC 同层）。提交 `192b2d1`
+> （设计）+ `8907663`（M1 实现）。
+> 验证：vmm `ctrl::` 23 tests（含 fuzz）+ workspace 全量 `cargo test --workspace --locked --all-targets`
+> 通过（vmm 447 passed / 2 ignored）；release 构建 0 warning；`x86_64-pc-windows-gnu` check 通过。
+> pod 实测（`ehypdev-ctrl`，q35 + OVMF 4M + Redox 桌面镜像 1280×800，`--ctrl-listen 127.0.0.1:18080
+> --ctrl-token secret`）：脚本 WS 客户端校验 101 + `Sec-WebSocket-Accept` + `ehctrl.v1` 回显；
+> 初始 Hello（1280×800）；Auth 错 token→VIEW（输入/ConfigSet 被拒且画面不变）、正确→CONTROL；
+> 输入经 xHCI HID + VIRTIO-INPUT 生效——`ArrowDown` 让 Redox bootloader 高亮移动，收到 6 个
+> 64×64 脏 tile `VideoRaw` 且截图 hash 变化（`before/after` PNG 有效、CRC+inflate 校验通过）；
+> Ping/Pong、ConfigSet（非法值拒绝不改配置；640×480 合法值顺序 Hello→ConfigAck→全帧 640×480）、
+> KeyFrameReq 强制全帧、ShotReq PNG（1024×768/1280×800 CRC 校验）均通过。
+> 已知限制（M1）：仅 raw BGRA（无 H.264/VP9/AV1，M3）；`hasAudio=0`（virtio-snd tee 留 M4）；
+> 无 guest 剪贴板通道（ClipGet 返回空）；`--fork/--multi` 暂不启动 ehctrl；`/ctrl-ui` 为最小示例。
+>
 
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
