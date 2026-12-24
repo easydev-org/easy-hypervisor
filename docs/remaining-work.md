@@ -72,6 +72,17 @@
 > 0 帧 raw；HelloAck/ConfigSet 请求 raw 被拒且不发 raw/Hello；真实 Chrome 页面 status 直接 CONTROL、
 > 画面正常。测试：`ctrl::` 26 passed（h264）/ 24 passed（no-h264）；musl 静态 6.7 MB 无 NEEDED。
 >
+> **feat/ctrl 后续（2026-12-24）— 音频现状核查（ehctrl 音频 M4 尚未实现）**：
+> 底层 virtio-snd 正常：Ubuntu 26.04 guest 枚举到 `card 0: SoundCard [VirtIO SoundCard] device 0:
+> virtio-snd [VirtIO PCM 0]`、`/dev/snd/pcmC0D0p`，`lsmod` 有 `virtio_snd/snd_pcm`；`speaker-test -t sine
+> -f 440` 写入 `[virtio.snd] sink="file:/disks/ctrlwork3/snd.pcm"`（2.6 MB），解析为 32-bit LE 立体声、
+> 左声道过零 880 次/秒 = **440 Hz**，峰值正常。但 ehctrl 协议侧音频仍是占位：`Hello.caps` 无
+> `CAP_AUDIO`（caps=0x1d）、`AudioBlock.hasAudio=0`，`AudioReq/AudioOff` 只置 `audio_on`，不产生
+> `Audio(0x20)` 帧，也没有 `SndTap`/Opus 编码器/WebAudio；实测发 `AudioReq` 后 2s 内 0 个 0x20 帧。
+> 另修复 `ctrl-ui.html` 解析 Hello display 条目偏移（7 字节而非 6 字节，状态栏此前误显示 raw）。
+> 该轮测试中 pod 因在 64 GiB 磁盘上 `grep -a` 触发 OOMKilled，已重建 pod（IP 172.17.0.223）并恢复
+> VM；后续大文件检索避免整盘 grep。
+>
 
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、

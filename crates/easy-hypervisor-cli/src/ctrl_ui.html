@@ -202,7 +202,7 @@ function handle(type, flags, p) {
     let o = 6;
     for (let i = 0; i < n; i++) {
       const id = p[o], w = u16(p, o + 1), h = u16(p, o + 3), fps = p[o + 5];
-      o += 6;
+      o += 7; // id u8, width u16, height u16, fps u8, rotation u8
       if (i === 0 && w > 0 && h > 0) {
         if (w !== cv.width || h !== cv.height) { cv.width = w; cv.height = h; }
         geom = { w, h };
