@@ -264,6 +264,7 @@ impl VirtioBlkMmio {
         // packed layout before it programs the rings.
         if self.tp.driver_features & (1u64 << 34) != 0 && self.queues.iter().any(|q| !q.packed) {
             for q in self.queues.iter_mut() { q.set_packed(); }
+            tracing::info!("virtio-blk: VIRTIO_F_RING_PACKED negotiated");
             self.publish_geom();
         }
         if geom_reg { self.publish_geom(); }
