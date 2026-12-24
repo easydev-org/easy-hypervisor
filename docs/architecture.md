@@ -1804,6 +1804,21 @@ PIC/IOAPIC/PIT（与 KVM split-irqchip 同一条路径），WHP LAPIC 用 x2APIC
   `ci` run `51466388432` success；`kvm-boot` run `51466388143` success；本地
   `cargo test --workspace --locked --all-targets` 412+34+18+11+17+14 全通过、release 0 warning、
   Windows target check 0 error 0 warning。
+**P2 续：virtio-net UDP 端口转发与网关 ICMP（Windows WHPX，2026-12-23/24）**
+
+- **修复**：`virtio_net::process_tx` 之前只取 `slirp.on_guest_frame()` 的 `handled` 而丢弃了返回的
+  `frames`。slirp 对 10.0.2.2/10.0.2.3 的 ICMP echo 是本地同步应答（放在 `frames` 里），因此 guest
+  `ping 10.0.2.2` 超时（runner 实测 `1 packets transmitted, 0 packets received`；UDP/DNS 回复走异步
+  pump 所以不受影响）。修复后把 `slirp.frames` 推入 `rx_pending`，与 forwarder 的帧同样投递。
+- **新增**：`scripts/udp-echo-server.py`（stdlib 主机 UDP 回显）；`scripts/mk-busybox-initrd.py` 新增
+  `udp` 模式（eth0 10.0.2.15 → ping 网关 10.0.2.2 必须收到回复 → 向 slirp 转发 10.0.2.2:9090 发 UDP
+  并校验主机回显，通过打印 `EHYP_UDP_OK`）。本地 qemu usernet 先行验证。
+- **实测证据**：`whpx-boot` run `51472047506`（commit `c79bb8d`）**20/20 步全部通过**，其中：
+  serial 输出 `EHYP_UDP_PING ... 64 bytes from 10.0.2.2: seq=0 ... 1 packets received`、
+  `EHYP_UDP_RESP EHYP_UDP_OK host got: EHYP_UDP_PING`、`EHYP_UDP_OK`，
+  `WHPX VIRTIO-NET UDP+ICMP PASS: gateway ping answered and UDP forward echoed through slirp`。
+  `ci` run `51472047487` success；`kvm-boot` 全绿；本地 `cargo test --workspace --locked --all-targets`
+  412+34+18+11+17+14 全通过，Windows target check 0 error 0 warning。
 - 平台明确不支持（在 Windows 上报平台原因而非静默消失）：io_uring blk worker（退回同步 virtio-blk）、
   vhost-user、9p/fs in-process、TAP、TPM swtpm、memfd/hugetlbfs、seccomp/Landlock、unix-socket
   IPC/supervisor/agent ingress。`net_forward`/`slirp`/`virtio-net`/`virtio-blk`/`nvme`/`vsock(TCP)`/
