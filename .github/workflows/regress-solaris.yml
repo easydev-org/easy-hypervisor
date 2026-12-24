@@ -1,12 +1,15 @@
 name: regress-solaris
 
-# MANUAL-ONLY regression on a standard GitHub-hosted x86_64 runner (ubuntu-24.04, which exposes
-# /dev/kvm for nested virt). One of EIGHT independent regression workflows; each runs on its OWN
-# runner instance and is started only by hand (workflow_dispatch), never on push/PR. The guest disk is
+# NIGHTLY (scheduled) + MANUAL (workflow_dispatch) regression on a standard GitHub-hosted x86_64
+# runner (ubuntu-24.04, which exposes /dev/kvm for nested virt). One of EIGHT independent regression
+# workflows; each runs on its OWN runner instance and is staggered across the nightly window so they
+# do not contend for hosted-runner concurrency. Never runs on push/PR. The guest disk is
 # fetched from GHCR at run time (single-layer OCI artifact, zstd raw) with curl+retry, decompressed
 # sparse, and opened overlay=true so the source image is never written (proven by md5 before/after:
 # DISK UNCHANGED_OK). OVMF firmware comes from the runner's apt `ovmf` package.
 on:
+  schedule:
+    - cron: '22 3 * * *'
   workflow_dispatch:
     inputs:
       ehyp_bin:

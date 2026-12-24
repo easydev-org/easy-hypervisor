@@ -15,7 +15,7 @@
 | OpenVMM 概念 | ehyp 现状 | 差距 |
 |---|---|---|
 | 统一 typed channel（`Sender/Receiver/Rpc/oneshot/pipe/Cancel`） | 没有：`supervise.sock`、`agent.sock`、`ingress.sock`、`supervise.sock` 各自一行 JSON over unix socket（`agent_service.rs`、`daemon/fork.rs`、`main.rs::supervise`） | 无统一帧/路由/取消/背压 |
-| Worker 生命周期（`Parameters/State/run`、热重启、Inspect） | `supervise` 只做崩溃后冷重启（`main.rs::supervise`）；`snapshot` 可保存/恢复 RAM+vCPU（`snapshot.rs`，仅 BSP、仅 save/load），两者未打通 | 无热重启状态、无设备级 inspect/restart |
+| Worker 生命周期（`Parameters/State/run`、热重启、Inspect） | `supervise` 已在 `0b55094` 打通热重启（`restart` = 快照→杀→`--restore`），`inspect` 返回设备/vCPU/后端状态；快照 v3（`02ef7ee`）含多 vCPU + irqchip/PIT + 设备状态，非“仅 BSP” | 仅剩 leader 直接 fork `run` 减一层（可选） |
 | 异步设备 I/O（`read_io(..).await`、`Defer/PollToken`、`PollDevice`） | 骨架已有：`vp.rs` 的 `run_vp_async*`、`defer.rs` 的 `IoResult::Defer/PollToken/EventSignal`、`cpuio.rs`；**BSP/AP 主路径已切到 `run_vp_async_borrowed` + 事件驱动 reactor**（无 1 ms 兜底踢）；virtio-blk io_uring worker 完成时 signal `EventSignal`，reactor 在 `tokio::select!` 中 await（`blk_any_signal`） | 剩余：net/gpu 的完成 future 化（可选结构优化） |
 | 进程沙箱（prepare/spawn/apply/tighten：mount ns、user/ipc/net ns、Landlock、cap drop、no_new_privs、seccomp） | 只有 `--seccomp` 的 opt-in denylist（`seccomp.rs`），无 namespace / Landlock / cap drop | 无文件系统边界、无 netns 隔离 |
 | 多 VM 控制面（`WorkerHost` + per-worker 进程） | `serve --multi` 已有 control daemon + 每 VM `supervise`→`run` 两层子进程 + 每 VM 独立 `ingress.sock`（本次完成） | 层数多（leader→supervise→run）、控制面协议仍是 ad-hoc JSON |
@@ -46,10 +46,10 @@
 
 **为什么**：这是 `docs/async-rewrite.md` 已经立过的目标，也是 OpenVMM 最核心的架构收益：设备 IO 返回 `Future`/`IoResult::Defer`，VP 循环 `await` 完成而不是"踢出 KVM_RUN → 轮询 `poll` → 再进 KVM_RUN"。现状：BSP/AP 主路径已是 `run_vp_async_borrowed`，reactor 完全事件驱动（`tokio::select!`，无 1 ms 兜底踢），virtio-blk 的 io_uring worker + KVM ioeventfd/irqfd 是预取的异步路径；剩余只是把更多设备（net/gpu）的完成通知也做成 future await（见 `docs/remaining-work.md` P1-3）。
 
-**做什么**：
-1. 把 BSP 主循环切到 `run_vp_async`（先在一个设备上启用，其他设备继续返回同步 `Ok`，行为不变）。
-2. `virtio_blk`：把 `virtio_blk_worker.rs` 的 io_uring 完成改为 `PollToken::complete_read/complete_write`，由 reactor 唤醒 `PollTokenWaiter`，VP 循环 `await`；去掉 1 ms 兜底轮询。
-3. `virtio-net`：TAP RX / forwarder 的 host→guest 数据到达由 `notify_wake` 改为设备完成 future（目前靠 `notify_wake()` + `pump_forwarder`，见 `net_forward.rs`）。
+**做什么**（1/2 已完成）：
+1. ~~把 BSP 主循环切到 `run_vp_async`~~ **已完成**：BSP/AP 都在 `vp::run_vp_async_borrowed`，reactor 用 `tokio::select!` 等 eventfd/future。
+2. ~~`virtio_blk` 完成 future~~ **已完成（Round 18）**：io_uring worker 完成批次后 `EventSignal::signal()`，reactor 在 select! 里 await `blk_any_signal`；未改 `PollToken`（用可复用 `EventSignal`，语义等价且不需每 I/O 分配）。
+3. `virtio-net`：TAP RX / forwarder 的 host→guest 数据到达由 `notify_wake` 改为设备完成 future。
 4. virtio-gpu：帧拷贝同样走 defer 路径。
 5. 每步后跑 20 OS smoke（至少 linux/freebsd/openbsd/netbsd/dragonfly/redox/hurd）防回归。
 
@@ -72,7 +72,7 @@
 > **已知**：microvm 恢复后依赖 `sleep` 的 guest 定时器未重新装载（q35 整机正常，忙循环正常）。
 > **未做**：leader 直接 fork `run` 减少 supervise 层。
 
-**为什么**：OpenVMM 的 `Worker` 有 `Parameters/State` 和 `Stop/Restart/Inspect`，OpenHCL servicing 依赖它做"不重启 VM 的热更新"。ehyp 的 `supervise` 只会"非零退出→冷启动"，而 `snapshot.rs` 已经能保存/恢复 BSP 状态+RAM，只是没有接上（且只覆盖 BSP，没有 AP、设备队列、irqchip 状态）。
+**为什么**：OpenVMM 的 `Worker` 有 `Parameters/State` 和 `Stop/Restart/Inspect`，OpenHCL servicing 依赖它做"不重启 VM 的热更新"。ehyp 已把 `restart` 接上快照/恢复（多 vCPU + irqchip/PIT + 设备状态，`0b55094`/`02ef7ee`），并补了 `inspect`；剩余架构差是 leader→supervise→run 两层进程与 ad-hoc 控制面协议。
 
 **做什么**：
 1. **先统一进程层数**：现在 `serve --multi` 是 leader → `supervise` → `run` 三层；可让 `run` 直接支持 supervised 模式（由 leader 直接 fork/exec，`supervise` 降级为兼容入口），减少一层 PID 与 socket。

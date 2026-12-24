@@ -15,6 +15,13 @@
 > 实测：q35+OVMF Linux virtio_net 绑定 + 协议全流程（Python 桩），2 vCPU 默认路径回归正常；
 > 直接 irqfd（V4）日志确认 `direct irqfd registered dev=<slot> q=0 gsi=64`，无性能回退；
 > 单测 365 项全过。
+> **V4/V5 实测数据说明（2026-12-24）**：现有证据是功能/回归级，不是吞吐级——
+> V4：日志 `direct irqfd registered dev=<slot> q=0 gsi=64`，q35+OVMF 2 vCPU 默认路径回归通过；
+> V5：单测 + Python 桩（协议/快照/DAX 映射/设备状态），真实 `virtiofsd 1.13.2` 端到端（microvm +
+> memfd + virtiofs.ko，`VFS-E2E mounted`/`READ_OK`/`WRITE_OK`，宿主出现 `from-guest.txt`）；
+> **未做**同机 vhost-user vs in-process 的延迟/吞吐 benchmark（宿主无 `vhost-device-net`/SPDK 时
+> 只能测协议层；virtiofs 读写只验证正确性未计时），也未在 q35 2 vCPU 下做 V4 vs 非直接 irqfd 的
+> 延迟 A/B。后续若补齐 benchmark，把数字补到这里。
 
 ---
 
@@ -453,8 +460,8 @@ cid = 3
 | V1 | `VmMemoryMap` 替换全局 `OnceLock`；多 region `SET_MEM_TABLE`；`REPLY_ACK`；`GET/SET_VRING_BASE`；`SET_VRING_ERR`；`RESET_OWNER`；状态机（connect/program/reset） | 3–4 天 | 同进程后端测试覆盖；无全局状态 |
 | V2 | 后端主动消息（tokio 读任务）+ `GET/SET_CONFIG` + config change 中断；后端断开重连；microvm net 接入；ioeventfd 反注册 | 3–4 天 | 重连测试；q35+microvm 实机 DHCP |
 | V3 | 快照/恢复完整支持（quiesce、保存/恢复前端状态、`DEVICE_STATE` 可选）；daemon 状态查询 | 2–3 天 | 快照恢复后发包 |
-| V4 | 直接 irqfd（MSI-X GSI 路由 + INTx irqfd）零 vmexit 优化 | **已完成** | 日志确认注册成功；默认路径回归正常 |
-| V5 | 泛化到 vhost-user-blk / vhost-user-fs；virtio-iommu IOTLB | **已完成**（真实后端 e2e 视环境） | 单测 + Python 桩 |
+| V4 | 直接 irqfd（MSI-X GSI 路由 + INTx irqfd）零 vmexit 优化 | **已完成**（功能验证；无吞吐 A/B 数据，见顶部说明） | 日志确认注册成功；默认路径回归正常 |
+| V5 | 泛化到 vhost-user-blk / vhost-user-fs；virtio-iommu IOTLB | **已完成**（真实 `virtiofsd` e2e + 单测/Python 桩；无 benchmark 数字，见顶部说明） | 单测 + Python 桩 + virtiofsd e2e |
 
 总计核心（V0–V3）约 10–13 个工作日；V4/V5 独立评估。
 
