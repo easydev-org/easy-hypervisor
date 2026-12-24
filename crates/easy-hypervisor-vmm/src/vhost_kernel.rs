@@ -165,8 +165,10 @@ impl KernelVhost {
     }
 
     fn ioctl_ptr(&self, req: u64, arg: *const libc::c_void) -> Result<(), i32> {
+        // libc::ioctl's request type is c_ulong on glibc and c_int on musl; go through a raw syscall
+        // so one unsigned 64-bit constant works on both.
         // SAFETY: `req`/`arg` describe the vhost ioctl ABI; the caller owns the pointed-to struct.
-        let rc = unsafe { libc::ioctl(self.fd, req as libc::c_ulong, arg) };
+        let rc = unsafe { libc::syscall(libc::SYS_ioctl, self.fd, req, arg) } as libc::c_int;
         if rc < 0 {
             Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))
         } else {
