@@ -229,6 +229,15 @@ mod imp {
                     }
                     format!("{{\"ok\":true,\"action\":\"restart\",\"hot\":{hot}}}")
                 }
+                "inspect" => {
+                    // Relay the child's device/vCPU inventory (the child owns the VM objects). The
+                    // child's `run.sock` serves `state|pause|resume|snapshot|inspect`.
+                    let run_ep = run_sock_i.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    match crate::ipc::call(&run_ep, "inspect", b"{\"command\":\"inspect\"}".to_vec(), Some(std::time::Duration::from_secs(5))) {
+                        Ok(reply) => reply.payload_str().trim().to_string(),
+                        Err(e) => format!("{{\"ok\":false,\"error\":{}}}", crate::agent_service::json_str_pub(&e)),
+                    }
+                }
                 "stop" => {
                     let mut g = state_i.lock().unwrap_or_else(|e| e.into_inner());
                     g.phase = "stopped";

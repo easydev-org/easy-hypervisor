@@ -96,6 +96,12 @@
 > **明确不做**：virtio-gpu 3D（virglrenderer/vhost-user-gpu）、crypto/i2c/gpio/spi/can in-process 核心、
 > vhost-user/virtio-fs 真实后端 e2e（按用户要求）。
 
+> **Round 20（2026-12-24）— 统一控制面 IPC（P0）**：`cli/src/ipc.rs` 升级为可多路复用/可取消的 `EHYP-IPC/1`
+> （`Frame::{request,reply,error,cancel}`、`Client` 按 id 乱序重排、`serve` 并发 handler + `cancel` 帧 + 64 in-flight 上限）；
+> leader 新增本地 `control.sock`（`daemon::serve_local_control`，与 `/api/command` 同 JSON 形状），`supervise`/`run.sock` 新增
+> `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
+> Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
+>
 > **Round 19（2026-12-24）— P0 全量 smoke 回归修复 + P1 vhost-user-net/kernel-vhost 收尾**：
 > - **全量 smoke 新基线（run `51545380566`，artifact 对应 `7ea82c4`）**：**17 PASS / 6 FAIL**。
 >   PASS：microvm-linux / microvm-netbsd / microvm-freebsd、redox、bliss、hurd、haiku、ninefront、

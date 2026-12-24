@@ -25,8 +25,11 @@
 //! implementation for `agent.sock` and `supervise.sock`. There is no legacy/bare-JSON fallback:
 //! a peer that does not speak `EHYP-IPC/1` is rejected with a protocol error.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -37,6 +40,13 @@ pub(crate) const PROTO: &str = "EHYP-IPC/1";
 /// Largest payload we will read in one frame (2 MiB: JSON control payloads are tiny).
 #[allow(dead_code)]
 pub(crate) const MAX_PAYLOAD: usize = 2 << 20;
+/// Control op used to cancel an in-flight request by id. The server drops the reply for a
+/// cancelled id (a queued request is skipped if the cancel arrives before it starts).
+#[allow(dead_code)]
+pub(crate) const CANCEL_OP: &str = "cancel";
+/// Per-connection in-flight cap for multiplexed clients/servers (backpressure).
+#[allow(dead_code)]
+pub(crate) const MAX_INFLIGHT: usize = 64;
 
 /// One decoded request or reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +65,16 @@ impl Frame {
 #[allow(dead_code)]
     pub(crate) fn reply(id: u64, ok: bool, payload: Vec<u8>) -> Frame {
         Frame { id, op: "reply".to_string(), payload, ok }
+    }
+    /// A reply with an explicit error payload (encoded with the `ERR` kind).
+    #[allow(dead_code)]
+    pub(crate) fn error(id: u64, payload: Vec<u8>) -> Frame {
+        Frame { id, op: "reply".to_string(), payload, ok: false }
+    }
+    /// Control frame asking the peer to cancel request `id`.
+    #[allow(dead_code)]
+    pub(crate) fn cancel(id: u64) -> Frame {
+        Frame { id, op: CANCEL_OP.to_string(), payload: Vec::new(), ok: true }
     }
     pub(crate) fn payload_str(&self) -> String {
         String::from_utf8_lossy(&self.payload).into_owned()
@@ -274,14 +294,24 @@ pub(crate) fn call(sock_path: &str, op: &str, payload: Vec<u8>, timeout: Option<
 
 /// Serve one framed connection on a tokio runtime task. Generic over the stream type so the same
 /// EHYP-IPC/1 handler loop serves both Unix sockets and loopback TCP.
-async fn serve_conn<S>(
-    stream: S,
-    handler: std::sync::Arc<tokio::sync::Mutex<impl FnMut(&Frame) -> (bool, Vec<u8>) + Send + 'static>>,
-) where
+///
+/// Requests on one connection are multiplexed: each request invokes the handler on tokio's blocking
+/// pool and its reply is written as soon as it finishes (replies may therefore complete out of
+/// request order; clients correlate by frame id). At most [`MAX_INFLIGHT`] requests may be in
+/// flight per connection; overflow gets an immediate ERR reply (backpressure). A frame with op
+/// [`CANCEL_OP`] records its id in `cancelled`: a not-yet-started request is skipped, and a
+/// completed request whose id was cancelled has its reply suppressed (a synchronous handler cannot
+/// be interrupted mid-call, but the client stops waiting and the connection stays usable).
+async fn serve_conn<S, H>(stream: S, handler: Arc<tokio::sync::Mutex<H>>)
+where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    H: FnMut(&Frame) -> (bool, Vec<u8>) + Send + 'static,
 {
-    let (rd, mut wr) = tokio::io::split(stream);
+    let (rd, wr) = tokio::io::split(stream);
     let mut rd = tokio::io::BufReader::new(rd);
+    let wr = Arc::new(tokio::sync::Mutex::new(wr));
+    let cancelled: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
     loop {
         let fr = match read_frame_async(&mut rd).await {
             Ok(Some(f)) => f,
@@ -291,27 +321,64 @@ async fn serve_conn<S>(
                 break;
             }
         };
-        let h = handler.clone();
-        let req = fr.clone();
-        let (ok, payload) = match tokio::task::spawn_blocking(move || {
-            let mut g = h.blocking_lock();
-            g(&req)
-        })
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(err = %e, "ipc handler panicked");
+        if fr.op == CANCEL_OP {
+            cancelled.lock().unwrap_or_else(|e| e.into_inner()).insert(fr.id);
+            continue;
+        }
+        let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        if cur > MAX_INFLIGHT {
+            inflight.fetch_sub(1, Ordering::SeqCst);
+            let reply = Frame::error(
+                fr.id,
+                format!("too many in-flight IPC requests (max {MAX_INFLIGHT})").into_bytes(),
+            );
+            let mut w = wr.lock().await;
+            if w.write_all(&encode(&reply)).await.is_err() || w.flush().await.is_err() {
                 break;
             }
-        };
-        let reply = Frame::reply(fr.id, ok, payload);
-        if wr.write_all(&encode(&reply)).await.is_err() {
-            break;
+            continue;
         }
-        if wr.flush().await.is_err() {
-            break;
-        }
+        let h = handler.clone();
+        let wr2 = wr.clone();
+        let cancelled2 = cancelled.clone();
+        let inflight2 = inflight.clone();
+        let req = fr.clone();
+        tokio::spawn(async move {
+            let id = req.id;
+            let cancelled_before = cancelled2
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&id);
+            let result: Option<(bool, Vec<u8>)> = if cancelled_before {
+                None
+            } else {
+                match tokio::task::spawn_blocking(move || {
+                    let mut g = h.blocking_lock();
+                    g(&req)
+                })
+                .await
+                {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        tracing::warn!(err = %e, "ipc handler panicked");
+                        None
+                    }
+                }
+            };
+            inflight2.fetch_sub(1, Ordering::SeqCst);
+            let Some((ok, payload)) = result else { return; };
+            let cancelled_after = cancelled2
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            if cancelled_after {
+                return; // cancel arrived while the handler was running; drop the reply
+            }
+            let reply = Frame::reply(id, ok, payload);
+            let mut w = wr2.lock().await;
+            let _ = w.write_all(&encode(&reply)).await;
+            let _ = w.flush().await;
+        });
     }
 }
 
@@ -323,7 +390,7 @@ where
     F: FnMut(&Frame) -> (bool, Vec<u8>) + Send + 'static,
 {
     let addr = parse_addr(sock_path)?;
-    let handler = std::sync::Arc::new(tokio::sync::Mutex::new(handler));
+    let handler = Arc::new(tokio::sync::Mutex::new(handler));
     match addr {
         Addr::Tcp(sa) => {
             let std_listener = std::net::TcpListener::bind(sa)?;
@@ -406,6 +473,155 @@ where
                 })?;
             Ok(())
         }
+    }
+}
+
+/// One blocking client connection that can multiplex requests over a single stream: request ids are
+/// allocated monotonically, replies may arrive in any order and are buffered by id, and an in-flight
+/// request can be cancelled by id. Used by the multi-VM control plane and by tests; the simple
+/// one-shot [`call`] remains for callers that issue a single synchronous request.
+#[allow(dead_code)]
+pub(crate) struct Client {
+    reader: io::BufReader<WireStream>,
+    writer: WireStream,
+    next_id: u64,
+    pending: HashMap<u64, Frame>,
+}
+
+#[allow(dead_code)]
+enum WireStream {
+    Tcp(std::net::TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+#[allow(dead_code)]
+impl WireStream {
+    fn try_clone(&self) -> io::Result<WireStream> {
+        match self {
+            WireStream::Tcp(s) => s.try_clone().map(WireStream::Tcp),
+            #[cfg(unix)]
+            WireStream::Unix(s) => s.try_clone().map(WireStream::Unix),
+        }
+    }
+    fn set_timeout(&self, t: Option<Duration>) {
+        match self {
+            WireStream::Tcp(s) => {
+                let _ = s.set_read_timeout(t);
+                let _ = s.set_write_timeout(t);
+            }
+            #[cfg(unix)]
+            WireStream::Unix(s) => {
+                let _ = s.set_read_timeout(t);
+                let _ = s.set_write_timeout(t);
+            }
+        }
+    }
+    fn write_all(&mut self, b: &[u8]) -> io::Result<()> {
+        match self {
+            WireStream::Tcp(s) => s.write_all(b),
+            #[cfg(unix)]
+            WireStream::Unix(s) => s.write_all(b),
+        }
+    }
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        match self {
+            WireStream::Tcp(s) => io::Read::read(s, b),
+            #[cfg(unix)]
+            WireStream::Unix(s) => io::Read::read(s, b),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            WireStream::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            WireStream::Unix(s) => s.flush(),
+        }
+    }
+}
+
+impl io::Read for WireStream {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        WireStream::read(self, b)
+    }
+}
+
+#[allow(dead_code)]
+impl Client {
+    pub(crate) fn connect(sock_path: &str) -> Result<Client, String> {
+        let addr = parse_addr(sock_path).map_err(|e| e.to_string())?;
+        let ws = match addr {
+            Addr::Tcp(sa) => {
+                let s = std::net::TcpStream::connect(sa).map_err(|e| format!("connect {sa}: {e}"))?;
+                let _ = s.set_nodelay(true);
+                WireStream::Tcp(s)
+            }
+            #[cfg(unix)]
+            Addr::Unix(path) => WireStream::Unix(
+                std::os::unix::net::UnixStream::connect(&path)
+                    .map_err(|e| format!("connect {sock_path}: {e}"))?,
+            ),
+        };
+        let reader = io::BufReader::new(ws.try_clone().map_err(|e| e.to_string())?);
+        Ok(Client { reader, writer: ws, next_id: 1, pending: HashMap::new() })
+    }
+
+    /// Number of requests sent whose reply has not been consumed yet.
+    pub(crate) fn in_flight(&self) -> usize {
+        (self.next_id.saturating_sub(1) as usize).saturating_sub(self.pending.len())
+    }
+
+    /// Send a request with a fresh id and return that id without waiting for the reply. Enforces
+    /// the per-connection in-flight cap.
+    pub(crate) fn send(&mut self, op: &str, payload: Vec<u8>) -> Result<u64, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let f = Frame::request(id, op, payload);
+        self.writer.write_all(&encode(&f)).map_err(|e| e.to_string())?;
+        self.writer.flush().map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// Send a request with an explicit id (for tests / deterministic ids).
+    pub(crate) fn send_with_id(&mut self, id: u64, op: &str, payload: Vec<u8>) -> Result<(), String> {
+        if id >= self.next_id {
+            self.next_id = id + 1;
+        }
+        let f = Frame::request(id, op, payload);
+        self.writer.write_all(&encode(&f)).map_err(|e| e.to_string())?;
+        self.writer.flush().map_err(|e| e.to_string())
+    }
+
+    /// Ask the peer to cancel request `id` (control frame; no reply is expected).
+    pub(crate) fn cancel(&mut self, id: u64) -> Result<(), String> {
+        self.writer.write_all(&encode(&Frame::cancel(id))).map_err(|e| e.to_string())?;
+        self.writer.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Wait for the reply to `id`, buffering replies for other ids that arrive first.
+    pub(crate) fn take_reply(&mut self, id: u64, timeout: Option<Duration>) -> Result<Frame, String> {
+        if let Some(f) = self.pending.remove(&id) {
+            return Ok(f);
+        }
+        self.writer.set_timeout(timeout);
+        loop {
+            match read_frame(&mut self.reader).map_err(|e| e.to_string())? {
+                Some(f) => {
+                    if f.id == id {
+                        return Ok(f);
+                    }
+                    self.pending.insert(f.id, f);
+                }
+                None => return Err("peer closed without a reply".to_string()),
+            }
+        }
+    }
+
+    /// Send one request and wait for its reply (single-flight convenience over `send`/`take_reply`).
+    pub(crate) fn call(&mut self, op: &str, payload: Vec<u8>, timeout: Option<Duration>) -> Result<Frame, String> {
+        let id = self.send(op, payload)?;
+        self.take_reply(id, timeout)
     }
 }
 
@@ -519,6 +735,77 @@ mod tests {
         let r = call(&addr, "snapshot", b"{}".to_vec(), Some(Duration::from_secs(3))).unwrap();
         assert!(r.ok);
         assert_eq!(r.payload_str(), "tcp:{}");
+    }
+
+    #[test]
+    fn client_multiplexes_out_of_order_replies() {
+        let ep = free_tcp_endpoint().unwrap();
+        // Handler: "slow" sleeps so "fast" replies first; replies are correlated by frame id.
+        serve(&ep, |fr| match fr.op.as_str() {
+            "slow" => {
+                std::thread::sleep(Duration::from_millis(120));
+                (true, b"slow".to_vec())
+            }
+            "fast" => (true, b"fast".to_vec()),
+            _ => (true, fr.payload.clone()),
+        })
+        .unwrap();
+        let mut c = Client::connect(&ep).unwrap();
+        let id_slow = c.send("slow", b"{}".to_vec()).unwrap();
+        let id_fast = c.send("fast", b"{}".to_vec()).unwrap();
+        let r_fast = c.take_reply(id_fast, Some(Duration::from_secs(3))).unwrap();
+        assert_eq!(r_fast.payload, b"fast");
+        let r_slow = c.take_reply(id_slow, Some(Duration::from_secs(3))).unwrap();
+        assert_eq!(r_slow.payload, b"slow");
+        assert!(r_slow.ok);
+    }
+
+    #[test]
+    fn client_cancels_in_flight_request() {
+        let ep = free_tcp_endpoint().unwrap();
+        serve(&ep, |fr| match fr.op.as_str() {
+            "slow" => {
+                std::thread::sleep(Duration::from_millis(200));
+                (true, b"slow".to_vec())
+            }
+            _ => (true, fr.payload.clone()),
+        })
+        .unwrap();
+        let mut c = Client::connect(&ep).unwrap();
+        let id = c.send("slow", b"{}".to_vec()).unwrap();
+        c.cancel(id).unwrap();
+        // The connection must stay usable and the cancelled id's reply is not delivered.
+        let r = c.call("ping", b"{}".to_vec(), Some(Duration::from_secs(3))).unwrap();
+        assert!(r.ok);
+        assert_eq!(r.payload_str(), "{}");
+    }
+
+    #[test]
+    fn server_rejects_over_cap_with_err_reply() {
+        let ep = free_tcp_endpoint().unwrap();
+        serve(&ep, |fr| {
+            if fr.op == "block" {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (true, b"ok".to_vec())
+        })
+        .unwrap();
+        let mut c = Client::connect(&ep).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..(MAX_INFLIGHT + 2) {
+            ids.push(c.send("block", b"{}".to_vec()).unwrap());
+        }
+        // The overflow request gets an immediate ERR reply; the connection stays usable.
+        let mut errs = 0;
+        let mut oks = 0;
+        for id in ids {
+            if let Ok(r) = c.take_reply(id, Some(Duration::from_secs(10))) {
+                if r.ok { oks += 1 } else { errs += 1 }
+            }
+        }
+        assert_eq!(errs, 2, "two requests over the cap must get ERR replies; oks={oks}");
+        let r = c.call("ping", b"{}".to_vec(), Some(Duration::from_secs(3))).unwrap();
+        assert!(r.ok);
     }
 
     #[test]

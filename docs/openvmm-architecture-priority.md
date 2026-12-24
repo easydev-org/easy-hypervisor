@@ -14,7 +14,7 @@
 
 | OpenVMM 概念 | ehyp 现状 | 差距 |
 |---|---|---|
-| 统一 typed channel（`Sender/Receiver/Rpc/oneshot/pipe/Cancel`） | 没有：`supervise.sock`、`agent.sock`、`ingress.sock`、`supervise.sock` 各自一行 JSON over unix socket（`agent_service.rs`、`daemon/fork.rs`、`main.rs::supervise`） | 无统一帧/路由/取消/背压 |
+| 统一 typed channel（`Sender/Receiver/Rpc/oneshot/pipe/Cancel`） | **`EHYP-IPC/1` 统一帧**（`cli/src/ipc.rs`）：版本头 + `id` + `op` + 长度前缀 payload；`agent.sock`/`supervise.sock`/`run.sock`/`ingress.sock` 及新增 leader 本地 `control.sock` 全走它；服务端按连接多路复用（乱序完成按 id 关联）、`cancel` 控制帧、每连接 64 in-flight 上限（超限返回 ERR）、阻塞 handler 在 blocking pool；远端 guest 反向 agent 仍是既有 `agent_reverse` 线协议 | 已覆盖本地控制面；HTTP `/api/command` 保留 JSON 兼容层；无跨主机 mesh（不需要） |
 | Worker 生命周期（`Parameters/State/run`、热重启、Inspect） | `supervise` 已在 `0b55094` 打通热重启（`restart` = 快照→杀→`--restore`），`inspect` 返回设备/vCPU/后端状态；快照 v3（`02ef7ee`）含多 vCPU + irqchip/PIT + 设备状态，非“仅 BSP” | 仅剩 leader 直接 fork `run` 减一层（可选） |
 | 异步设备 I/O（`read_io(..).await`、`Defer/PollToken`、`PollDevice`） | 骨架已有：`vp.rs` 的 `run_vp_async*`、`defer.rs` 的 `IoResult::Defer/PollToken/EventSignal`、`cpuio.rs`；**BSP/AP 主路径已切到 `run_vp_async_borrowed` + 事件驱动 reactor**（无 1 ms 兜底踢）；virtio-blk io_uring worker 完成时 signal `EventSignal`，reactor 在 `tokio::select!` 中 await（`blk_any_signal`） | 剩余：net/gpu 的完成 future 化（可选结构优化） |
 | 进程沙箱（prepare/spawn/apply/tighten：mount ns、user/ipc/net ns、Landlock、cap drop、no_new_privs、seccomp） | 只有 `--seccomp` 的 opt-in denylist（`seccomp.rs`），无 namespace / Landlock / cap drop | 无文件系统边界、无 netns 隔离 |
@@ -38,7 +38,14 @@
 - `serve --multi` 的控制面统一走它，并加入 `vm_id` 维度与 `inspect` 操作。
 - 不引入 mesh 的 Port/Node/`ChangePeer`/`Proxying`：单机静态拓扑不需要端口迁移。若未来有跨主机需求，再按 OpenVMM 的 `PointToPointMesh` 思路给同一套 `Frame` 加 TCP 传输即可。
 
-**验收**：除 `/api/command` 外的所有本地 IPC 走同一编解码；`serve --multi` 的 `launch/list/state/agent/stop/restart` 全经该协议；有单测覆盖帧编解码/乱序 id/取消。
+**状态（已完成，2026-12-24）**：`cli/src/ipc.rs` 提供 `Frame`（`request/reply/error/cancel`）、`encode/read_frame/read_frame_async`、`call`、
+`Client`（单连接多路复用：`send`/`send_with_id`/`take_reply` 按 id 重排缓冲/`cancel`）、`serve`（每连接 tokio task，handler 在
+blocking pool 并发执行，回复可按完成顺序乱序发出，`cancel` 抑制已完成回复/跳过未开始请求，超 `MAX_INFLIGHT=64` 立即回 ERR）。
+`serve --fork/--multi` leader 新增本地 `control.sock`（`daemon::serve_local_control`，payload 与 `/api/command` 完全同形，走同一
+`dispatch`），`supervise.sock`/`run.sock` 新增 `inspect`（设备清单 + vCPU 采样 + vhost-user 状态），`--multi` 支持
+`launch/list/state/inspect/stop/restart/agent`。单测覆盖帧编解码/错误/超大载荷/协议版本拒绝、多路复用乱序 id、取消后连接仍可用、
+in-flight 上限 ERR、leader `control.sock` 的 ping/list/未知 vm_id ERR。pod 实测 `serve --multi` + unix `control.sock`：
+launch vm1 → list → state(running) → inspect(设备/vCPU) → stop，guest 到 `BENCHREADY`。
 
 ---
 

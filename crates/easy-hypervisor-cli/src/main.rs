@@ -139,6 +139,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     let mut fork = false;
     let mut multi = false;
     let mut seccomp = false;
+    let mut control_sock: Option<String> = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -154,6 +155,9 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             "--fork" => fork = true,
             // Multi-VM: one leader manages N isolated VM children, keyed by vm_id in the control API.
             "--multi" => multi = true,
+            // Unified EHYP-IPC/1 local control endpoint for the leader (fork/multi modes). Default:
+            // `<work_dir>/control.sock` in --fork mode, `<multi_base>/control.sock` in --multi.
+            "--control-sock" => control_sock = it.next(),
             // Reverse agent listener: bind this (usually the bridge IP, e.g. 172.30.0.1:47590) so the
             // guest's `easyvm-agent -connect` can dial OUT to us. Optional; without it the `agent`
             // command falls back to the forward HTTP client.
@@ -333,6 +337,26 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
         });
     }
 
+    // Unified EHYP-IPC/1 local control socket for the leader process: in --fork/--multi the leader
+    // itself has no in-process VM, so this is where local IPC clients talk to the control plane
+    // (same JSON payloads as POST /api/command, multiplexed frames with request ids + cancel).
+    if fork || multi {
+        let endpoint = control_sock.clone().unwrap_or_else(|| {
+            if multi {
+                crate::ipc::workdir_endpoint(daemon::multi_base().trim_end_matches('/'), "control.sock")
+            } else {
+                let wd = config
+                    .as_ref()
+                    .map(|c| c.work_dir.trim_end_matches('/').to_string())
+                    .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
+                crate::ipc::workdir_endpoint(&wd, "control.sock")
+            }
+        });
+        match daemon::serve_local_control(&endpoint, control.clone()) {
+            Ok(()) => tracing::info!(sock = %endpoint, "serve: leader local control socket listening (EHYP-IPC/1)"),
+            Err(e) => tracing::warn!(err = %e, sock = %endpoint, "serve: leader local control socket bind failed"),
+        }
+    }
     let d = daemon::Daemon::serve(&listen, control)?;
     tracing::info!(addr = %d.addr, "easy-hypervisor serve: control API listening (POST /api/command, GET /api/state, /api/screen.png)");
     tracing::info!("ready");
@@ -722,6 +746,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     if let Some(cs) = &ctrl_sock {
         let cs2 = cs.clone();
         let vctl = vm.control();
+        let devices = vm.devices_handle();
         let _ = crate::ipc::serve(cs, move |fr| {
             let parsed = serde_json::from_slice::<serde_json::Value>(&fr.payload).ok();
             let cmd = parsed
@@ -735,6 +760,15 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 ),
                 "pause" => { vctl.pause_vm(); "{\"ok\":true}".to_string() }
                 "resume" => { vctl.resume_vm(); "{\"ok\":true}".to_string() }
+                "inspect" => {
+                    let paused = vctl.is_paused();
+                    let (rip, cr3) = vctl.sampled_pc();
+                    let devs = devices.lock().unwrap_or_else(|e| e.into_inner());
+                    format!(
+                        "{{\"ok\":true,\"paused\":{},\"vcpu\":{{\"rip\":\"{:#x}\",\"cr3\":\"{:#x}\"}},\"devices\":{},\"vhost_user\":{}}}",
+                        paused, rip, cr3, devs.devices_json(), devs.vhost_user_status_json()
+                    )
+                }
                 "snapshot" => {
                     let path = parsed
                         .as_ref()

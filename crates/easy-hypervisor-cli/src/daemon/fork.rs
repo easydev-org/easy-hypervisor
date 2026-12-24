@@ -69,9 +69,22 @@ pub(crate) fn dispatch_multi(cmd: &str, req: &serde_json::Value) -> String {
                 Err(e) => err_json(&format!("vm {vm_id} supervise socket: {e}")),
             }
         }
+        "inspect" => {
+            if vm_id.is_empty() {
+                return err_json("inspect needs vm_id");
+            }
+            let fb = {
+                let g = map.lock().unwrap_or_else(|e| e.into_inner());
+                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
+            };
+            match crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"inspect"})) {
+                Ok(r) => r.trim().to_string(),
+                Err(e) => err_json(&format!("vm {vm_id} supervise socket: {e}")),
+            }
+        }
         other => err_json(&format!(
             "command '{}' is not available in --multi mode; it needs the in-process VM. \
-             --multi supports: ping, launch, list, state, stop, restart, agent",
+             --multi supports: ping, launch, list, state, inspect, stop, restart, agent",
             other
         )),
     }
@@ -253,12 +266,19 @@ pub(crate) fn dispatch_fork(fb: &ForkBackend, cmd: &str, req: &serde_json::Value
                 Err(e) => err_json(&format!("supervise socket: {e}")),
             }
         }
+        "inspect" => match crate::agent_service::request_via_socket(
+            &fb.ctrl_sock,
+            &serde_json::json!({"command":"inspect"}),
+        ) {
+            Ok(r) => r.trim().to_string(),
+            Err(e) => err_json(&format!("supervise socket: {e}")),
+        },
         "launch" => err_json(
             "launch/replace is not supported in --fork mode; restart the daemon with the desired config",
         ),
         other => err_json(&format!(
             "command '{}' is not available in --fork mode; it needs the in-process VM (screenshot/input/pause/snapshot). \
-             --fork supports: ping, state, stop, restart, agent",
+             --fork supports: ping, state, inspect, stop, restart, agent",
             other
         )),
     }

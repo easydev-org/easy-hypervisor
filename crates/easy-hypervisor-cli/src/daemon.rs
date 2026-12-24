@@ -391,6 +391,29 @@ fn handle_conn_inner(s: &mut TcpStream) -> std::io::Result<()> {
     }
 }
 
+/// Serve the unified EHYP-IPC/1 local control endpoint for the leader process (fault-isolated
+/// `serve --fork` / `serve --multi`). Every local control-plane operation goes through the same
+/// JSON payloads the HTTP `/api/command` compatibility layer uses (`dispatch`), so both surfaces
+/// stay in lockstep; requests are multiplexed on one connection with ids and cancellation handled
+/// by `ipc::serve`.
+pub(crate) fn serve_local_control(endpoint: &str, control: Option<Arc<VmControl>>) -> std::io::Result<()> {
+    crate::ipc::serve(endpoint, move |fr| {
+        let req = match serde_json::from_slice::<serde_json::Value>(&fr.payload) {
+            Ok(v) => v,
+            Err(e) => {
+                let reply = format!("{{\"ok\":false,\"error\":\"bad json: {e}\"}}");
+                return (false, reply.into_bytes());
+            }
+        };
+        let reply = dispatch(control.clone(), &req);
+        let ok = serde_json::from_str::<serde_json::Value>(&reply)
+            .ok()
+            .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+        (ok, reply.into_bytes())
+    })
+}
+
 /// Dispatch one `{command, ...}` request and return a JSON response body `{ok, ...}`.
 /// Build a `MachineConfig` from an easyvm-style `launch` request. Accepts `kernel`, `disk`, `cmdline`,
 /// `memory_mib`, `vcpus`, `work_dir`, `acpi`, and easyvm's verbatim `args` (a qemu argv) — we parse the
@@ -1139,5 +1162,28 @@ mod tests {
         });
         let cfg2 = translate_launch(&req2).unwrap();
         assert!(cfg2.acpi.tables);
+    }
+
+    #[test]
+    fn local_control_socket_serves_multi_ops_via_ehyp_ipc() {
+        // Enable multi mode and bind the leader local control socket on a loopback port.
+        enable_multi(Some(
+            std::env::temp_dir().join(format!("ehyp-multi-ipc-{}", std::process::id())).to_string_lossy().into_owned(),
+        ));
+        let ep = crate::ipc::free_tcp_endpoint().unwrap();
+        serve_local_control(&ep, None).unwrap();
+        let mut c = crate::ipc::Client::connect(&ep).unwrap();
+        // ping / list / missing-vm errors all go through the unified frame protocol.
+        let r = c.call("ping", br#"{"command":"ping"}"#.to_vec(), Some(std::time::Duration::from_secs(3))).unwrap();
+        assert!(r.ok);
+        assert!(r.payload_str().contains("\"pong\":true"));
+        let r = c.call("list", br#"{"command":"list"}"#.to_vec(), Some(std::time::Duration::from_secs(3))).unwrap();
+        assert!(r.ok);
+        assert!(r.payload_str().contains("\"vms\":[]"));
+        let r = c.call("state", br#"{"command":"state","vm_id":"nope"}"#.to_vec(), Some(std::time::Duration::from_secs(3))).unwrap();
+        assert!(!r.ok, "unknown vm_id is an ERR frame");
+        assert!(r.payload_str().contains("no such vm_id"));
+        // Normalize state so later tests in this process see fork-mode (no leak of the multi flag).
+        *multi_map().unwrap().lock().unwrap() = Default::default();
     }
 }
