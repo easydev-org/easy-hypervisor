@@ -8,8 +8,11 @@ name: regress-solaris
 # sparse, and opened overlay=true so the source image is never written (proven by md5 before/after:
 # DISK UNCHANGED_OK). OVMF firmware comes from the runner's apt `ovmf` package.
 on:
-  schedule:
-    - cron: '22 3 * * *'
+  # DISABLED 2026-12-24: the GHCR easyfsmod FileOS disk now ships the guest evcore module,
+  # which detaches virtio-blk and panics FreeBSD's root UFS (and leaves no agent in Linux).
+  # FileOS 镜像调整为不再用于回归; re-enable the schedule once the evcore/agent issue is fixed.
+  # schedule:
+  #   - cron: '47 3 * * *'
   workflow_dispatch:
     inputs:
       ehyp_bin:
