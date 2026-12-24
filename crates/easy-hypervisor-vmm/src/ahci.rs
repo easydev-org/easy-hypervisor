@@ -497,10 +497,21 @@ impl Ahci {
                         }
                     }
                 }
-                // SET FEATURES / FLUSH / everything else on a CD: succeed as a no-op.
-                _ => {
-                    tracing::debug!(port = p, cmd = format!("{:#04x}", command), "AHCI ATAPI other cmd (unhandled)");
+                // SET FEATURES / FLUSH on a CD: succeed as a no-op (qemu's ide core accepts
+                // them). Everything else — notably IDENTIFY DEVICE (0xEC) and the ATA disk
+                // read/write commands — is INVALID on an ATAPI device and must ABORT with ERR.
+                // MEASURED (illumos/Solaris SATA framework): it first sends IDENTIFY DEVICE
+                // (0xEC) to every port and classifies a successful all-zero reply as an ATA disk
+                // with word 49 (LBA) = 0, then loops forever on "SATA disk device at port 0 does
+                // not support LBA" and never issues IDENTIFY PACKET DEVICE. qemu's ide-cd aborts
+                // 0xEC, so illumos retries with 0xA1 and sees the CD-ROM.
+                0xEF | 0xE7 | 0xEA => {
                     let _ = (feat_low, lba, count);
+                }
+                _ => {
+                    tracing::debug!(port = p, cmd = format!("{:#04x}", command), "AHCI ATAPI invalid cmd -> ABRT");
+                    status = TFD_READY | TFD_ERR | ERR_ABRT;
+                    is = PX_IS_DHRS;
                 }
             }
         } else {
@@ -1476,22 +1487,35 @@ fn identify_block(len: u64) -> Vec<u8> {
 /// `ahci_port_setup()` applies (`((buffer[0] >> 8) & 0x1f) == 0x05`) before it registers the drive as
 /// a CD. Words 27..46 carry the model and 47..62 the firmware revision.
 fn identify_packet() -> Vec<u8> {
+    // Modelled on qemu's ide_atapi_identify() (hw/ide/core.c, USE_DMA_CDROM off):
+    // word 0 = 0x85c0 (ATAPI CD-ROM, removable, 12-byte packets); words 49/53/63/64-68 give the
+    // PIO/DMA capability picture qemu reports. illumos/Solaris's SATA framework reads these.
     let mut w = [0u16; 256];
-    w[0] = 0x8580; // ATAPI, removable, device type 5 (CD-ROM)
-    w[1] = 0; // no geometry for a packet device
+    w[0] = 0x85c0; // (2<<14)|(5<<8)|(1<<7)|(2<<5): ATAPI, device type 5 (CD-ROM)
     let put = |w: &mut [u16; 256], start: usize, s: &[u8]| {
         // ATA strings are byte-swapped words, space padded to their field width.
         for i in 0..s.len() / 2 {
             w[start + i] = u16::from_be_bytes([s[i * 2], s[i * 2 + 1]]);
         }
     };
-    put(&mut w, 27, b"QEMU DVD-ROM    ");
-    put(&mut w, 47, b"2.5+            ");
-    // Word 49 bit 9: LBA supported (packet devices use LBA).
-    w[49] = 1 << 9;
-    // Word 63/88: report DMA/UDMA capability so a driver picks DMA.
-    w[63] = 0x0007;
-    w[88] = 0x20;
+    put(&mut w, 10, b"QM00001             ");
+    w[20] = 3; // buffer type
+    w[21] = 512; // cache size in sectors
+    w[22] = 4; // ECC bytes
+    put(&mut w, 23, b"2.5+    ");
+    put(&mut w, 27, b"QEMU DVD-ROM                            ");
+    w[48] = 1; // dword I/O
+    w[49] = 1 << 9; // LBA supported
+    w[53] = 3; // words 64-70, 54-58 valid
+    w[63] = 0x0103; // DMA modes (qemu, no DMA CD-ROM)
+    w[64] = 3; // pio3-4 supported
+    w[65] = 0xb4;
+    w[66] = 0xb4;
+    w[67] = 0x12c;
+    w[68] = 0xb4;
+    w[71] = 30;
+    w[72] = 30;
+    w[80] = 0x70; // ATA/ATAPI-6
     words_to_bytes(&w)
 }
 
@@ -2218,7 +2242,7 @@ mod tests {
         let id = identify_packet();
         assert_eq!(id.len(), 512);
         let w0 = u16::from_le_bytes([id[0], id[1]]);
-        assert_eq!(w0, 0x8580, "ATAPI, removable, device type 5 (CD-ROM)");
+        assert_eq!(w0, 0x85c0, "ATAPI, removable, device type 5 (CD-ROM)");
         // SeaBIOS's exact classification test.
         assert_eq!((w0 >> 8) & 0x1f, 0x05);
     }

@@ -209,6 +209,23 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 28（2026-12-24）— issue #2（illumos/Solaris ISO 与 qemu 的差异）首轮修复**：
+> - **AHCI SATAPI 收到 ATA 专用命令必须 ABORT**：ATAPI 端口此前把 `IDENTIFY DEVICE (0xEC)` 等未知 ATA 命令当 no-op
+>   成功返回（0 字节），illumos `sata` 框架对每个端口先发 0xEC，拿到全零 identify → 判成 ATA 盘、word 49
+>   LBA=0 → 死循环 `SATA disk device at port 0 does not support LBA`，从不发 0xA1。对照 qemu `ide-cd`：仅
+>   SET FEATURES(0xEF)/FLUSH(0xE7/0xEA) 接受，其余 ABORT（status ERR|ABRT）。`identify_packet()` 对齐 qemu
+>   `ide_atapi_identify()`（word0=0x85c0、serial/model/firmware、word49/53/63/64-68/71/72/80）。
+> - **q35 `virtio-scsi` + `stdvga` 槽位冲突**：`virtio_scsi` 也占用 SLOT_BLK(2)，stdvga 现在与 virtio_blk/NVMe
+>   一样移到溢出槽（`virtio_scsi_with_cdrom_and_stdvga_do_not_share_slot_two` 单测）。修复 issue 中
+>   `PCI placement conflict at 0:2.0: 'virtio-scsi' and 'stdvga'`。
+> - **xHCI PCI config 0x60 = 0x30**（qemu `PCI_XHCI_USBREV`，illumos 读 USB release）。
+> - 实测（kvmdev-async，OpenIndiana 2026.10 GUI ISO + OVMF + qemu-xhci + stdvga）：改前卡在 loader
+>   `Booting...` 约 2 分钟无进展；改后同样时间已过 `Booting...` 进入内核（串口停在引导阶段，日志显示
+>   xHCI 已枚举到 2 个 HID 槽并完成 Configure Endpoint，USBSTS 轮询到 0x8）。OpenIndiana 完整桌面与
+>   Solaris 11.4 的其余两个子问题（xHCI panic 清理路径、live ramdisk 占用/慢）仍需后续跟进。
+> - 未做：xhci 的 88 处 `tracing::info!` 诊断日志（illumos/xHCI 启动阶段每读一次 USBSTS 都打日志，可能造成
+>   明显变慢，issue 提到 OpenIndiana 比 qemu 慢 10–20×，需评估降级为 debug）。
+>
 > **Round 27（2026-12-24）— HTTP 控制面 token + per-VM ehctrl 端点 + vm_id 校验 + leader 退出清理**：
 > - HTTP 鉴权：`--api-token TOKEN` 或 `EHYP_API_TOKEN`；配置后除 `/healthz` 外所有路径需
 >   `Authorization: Bearer <t>` / `X-Ehyp-Token: <t>` / `?token=<t>`（常量时间比较），无/错 token 返回 401；

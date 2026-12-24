@@ -4145,6 +4145,7 @@ impl PciDeviceInfo for Xhci {
         match off {
             0x34 => Some(if self.irq.allow_msi { 0x70 } else { 0x90 }),
             0x06 => Some(0x10),                 // status: CAPABILITIES_LIST (bit4)
+            0x60 => Some(0x30),                 // qemu-xhci PCI_XHCI_USBREV (USB release 3.0)
             // MSI capability at 0x70 (qemu xhci_pci msi_init(dev, 0x70, ...); 64-bit MSI).
             0x70 => Some(0x05),                 // cap id: MSI
             0x71 => Some(0x90),                 // next cap: MSI-X at 0x90

@@ -217,8 +217,9 @@ impl Q35Layout {
         let display = match config.display.as_ref().map(|d| d.device) {
             None | Some(DisplayDevice::None) => DisplayKind::None,
             Some(DisplayDevice::Stdvga) => {
-                // Slot 2 holds the primary virtio-blk OR primary NVMe disk; never shadow it.
-                let slot = if virtio_blk || primary_nvme {
+                // Slot 2 holds the primary virtio-blk / NVMe disk OR the virtio-scsi controller;
+                // never shadow it (either slot conflict or the device is silently displaced).
+                let slot = if virtio_blk || primary_nvme || virtio_scsi {
                     if xhci { SLOT_SPARE2 } else { SLOT_SPARE }
                 } else {
                     SLOT_BLK
@@ -529,6 +530,20 @@ mod tests {
         let l = Q35Layout::resolve(&c, false, false).expect("layout");
         let gpu = l.plan.require("virtio-gpu").expect("gpu");
         assert!(l.plan.prt().iter().any(|(d, _, g)| *d == gpu.dev && *g == crate::PCI_GPU_GSI));
+    }
+
+    #[test]
+    fn virtio_scsi_with_cdrom_and_stdvga_do_not_share_slot_two() {
+        // MEASURED (Solaris ISO, issue #2): with virtio-scsi owning the disk and a CD-ROM, and
+        // stdvga configured, both were placed at 0:2.0 -> "PCI placement conflict". stdvga must
+        // move to an overflow slot.
+        let mut c = cfg(vec![disk("/d.raw")], Some(DisplayDevice::Stdvga), StorageController::VirtioScsi);
+        c.cdroms.push("/cd.iso".into());
+        let l = Q35Layout::resolve(&c, false, false).expect("virtio-scsi + stdvga layout");
+        let scsi = l.plan.require("virtio-scsi").expect("scsi");
+        let vga = l.plan.require("stdvga").expect("vga");
+        assert_eq!(scsi.dev, SLOT_BLK);
+        assert_ne!(vga.dev, scsi.dev, "stdvga must not collide with virtio-scsi");
     }
 
 }
