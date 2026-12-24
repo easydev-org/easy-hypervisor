@@ -117,3 +117,44 @@ Phase 3 — drop external binaries
   smoke.
 - Licensing: macOS guest use is subject to Apple's EULA; this is research on the loader, not a
   distribution of macOS.
+
+## 5. Shape A prototype status (2026-12-24, measured)
+
+Prototype lives in `loader/macos-xnu/` (a fork of PureDarwin/xnu-loader, C + GNU-EFI, built to
+`xnu-loader.efi` and placed on the ESP as `\EFI\BOOT\BOOTX64.EFI`, with the Preboot
+`BootKernelExtensions.kc` at `\EFI\BOOT\kernel` and boot args in `\EFI\BOOT\boot-args.txt`).
+
+What was needed beyond the upstream loader to boot the `macos14-slim` kernel collection:
+
+1. **`MH_FILESET` is not `MH_DYLIB_IN_CACHE`.** The slim KC header has flags `0` and filetype
+   `MH_FILESET (0xc)`; `boot_args->KC_hdrs_vaddr` must be set for fileset KCs too, otherwise XNU
+   skips `i386_slide_and_rebase_image()` and `kalloc_type_view_parse` panics
+   (`kc_format = 2`).
+2. **CPU model / leaf 0x15.** With `-cpu host` XNU's `tsc_init` divides by zero on the host CPU's
+   ART leaf; it boots when the guest CPUID matches the qemu macOS recipe
+   (`Skylake-Client-v4,vendor=GenuineIntel,vmx=off,vmware-cpuid-freq=on,-pdpe1gb,+invtsc,...`).
+   ehyp's `cpumodel.rs` already pins vendor + Skylake model.
+3. **ACPI/SMBIOS must be copied into kernel-image RAM.** OVMF keeps ACPI tables in
+   `EfiRuntimeServicesData`/`ACPIReclaim`, which XNU does not map in the physmap (runtime pages are
+   remapped at SVAM VAs). The loader now copies RSDP, RSDT/XSDT and every ACPI table plus SMBIOS
+   into the boot-info window (`0x4020000..0x4200000`, inside the inflated `ksize`), rewrites the
+   configuration table + `/efi/configuration-table` DT nodes to point at the copies, and recomputes
+   the RSDP/XSDT/RSDT checksums.
+4. **DT node names are UPPERCASE GUIDs.** AppleACPIPlatform looks up
+   `/efi/configuration-table/8868E871-...` (upper case); the upstream loader emitted lower-case
+   names, so ACPI was never found.
+5. **`/chosen/memory-map/DeviceTree` entry.** Several kexts log
+   `unable to find chosen/memory-map in the device tree: -1` without it.
+6. **`root-matching` only for explicit `root-uuid`.** Emitting a `root-matching` dict makes
+   IOKitBSDInit match on the IOMedia UUID (GPT partition GUID) instead of `/chosen/boot-uuid`;
+   for APFS boots leave `root-matching` out and set `boot-uuid` + `apfs-preboot-uuid`.
+
+Result: the slim KC boots to XNU **without OpenCore** and gets as far as ACPI setup, NVMe/virtio-blk
+enumeration and kext loading (AppleKeyStore, AppleSSE, AppleCredentialManager, CoreAnalyticsHub,
+AppleLockdownMode, IONVMeFamily, APFS module). The remaining gap is the storage stack: both the
+virtio-blk and NVMe paths enumerate the media (`Apple Inc. VirtIO Block Media` / `QEMU NVMe Ctrl
+Media`) and attach `IOBlockStorageDriver`, but `IOGUIDPartitionScheme::probe` fails and never
+reaches `IOGUIDPartitionScheme::start`/`IOApplePartitionScheme`/`AppleAPFSContainerScheme::start`
+(the same disk, under OpenCore in qemu, reaches `Got boot device` / `BSD root: disk2s4`). The
+partition-scheme probe is the next thing to debug (it reads LBA 1 via the block storage driver's
+DMA path — likely a memory-map / DMA-window or `IOBufferMemoryDescriptor` issue rather than ACPI).
