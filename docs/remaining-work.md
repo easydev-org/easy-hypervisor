@@ -209,6 +209,18 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 26（2026-12-24）— 默认隔离模式补齐完整命令面（leader → supervisor → run 透传）**：
+> - `dispatch_multi` 把生命周期/列表之外的所有 VM 命令按 `vm_id` 转发到 `supervise.sock`；supervisor 的
+>   `match cmd` 增加通配分支，把原始 payload 透传到子进程 `run.sock`（`launch` 仍只在 leader 处理）。
+> - 子进程 `run` 的 ctrl socket 用完整 `VmControl` 句柄组调用 `daemon::dispatch`，因此 `screenshot/key/type/
+>   click/double/move/pause/resume/snapshot/restore/hotplug/add_disk/hotunplug/remove_disk/balloon/mem/text/
+>   vhost_user_status/inspect` 在默认隔离模式下与 `--standalone` 一致；新增 `{"command":"text"}`（VGA 文本缓冲）。
+> - `/api/screen.png`、`/api/text` 在隔离模式下也经 `dispatch_multi` 向子进程取（base64 PNG 解码）；`EHYP-IPC/1`
+>   `MAX_PAYLOAD` 从 2 MiB 提到 32 MiB（1024x768 截图的 base64 约 4 MiB，4K 约 20 MiB）。
+> - 实测（kvmdev-async，q35+stdvga）：默认隔离 `serve --config` 下 `inspect/screenshot/屏幕PNG(200, 3.07 MB,
+>   1280x800)/pause/resume/key/type/click/move/balloon/mem/vhost_user_status/snapshot/restore/hotunplug` 全部 ok，
+>   未知命令报 `unknown command "bogus"`；`base64_decode_roundtrip` 单测。
+>
 > **Round 25（2026-12-24）— `serve` 合并 `--fork`/`--multi` 为默认隔离 leader，单进程改为 `--standalone`**：
 > - `serve` 默认即 leader + 按 `vm_id` 管理的隔离 `run` 子进程：`--config machine.toml` 作为启动 VM
 >   （id `default`，`--vm-id` 可改），不带 `--config` 则空 leader 等待 `{"command":"launch","vm_id":...}`；

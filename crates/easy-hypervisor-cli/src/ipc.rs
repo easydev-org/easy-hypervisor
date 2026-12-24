@@ -37,9 +37,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 /// Wire prefix and version. Bumping the version is a breaking change.
 #[allow(dead_code)]
 pub(crate) const PROTO: &str = "EHYP-IPC/1";
-/// Largest payload we will read in one frame (2 MiB: JSON control payloads are tiny).
+/// Largest payload we will read in one frame (32 MiB: JSON control payloads are usually tiny,
+/// but relayed `screenshot` replies carry a base64 PNG — a 1024x768 frame is ~4 MiB, a 4K one
+/// ~20 MiB — and `inspect`/device JSON is a few KiB).
 #[allow(dead_code)]
-pub(crate) const MAX_PAYLOAD: usize = 2 << 20;
+pub(crate) const MAX_PAYLOAD: usize = 32 << 20;
 /// Control op used to cancel an in-flight request by id. The server drops the reply for a
 /// cancelled id (a queued request is skipped if the cancel arrives before it starts).
 #[allow(dead_code)]

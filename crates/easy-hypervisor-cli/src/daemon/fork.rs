@@ -126,11 +126,19 @@ pub(crate) fn dispatch_multi(cmd: &str, req: &serde_json::Value) -> String {
             }
             Err(e) => err_json(&e),
         },
-        other => err_json(&format!(
-            "command '{}' is not available in the isolated leader mode; it needs the in-process VM \
-             (`serve --standalone`). Supported: ping, launch, list, state, inspect, stop, restart, agent",
-            other
-        )),
+        // Any other VM command (screenshot/key/type/click/double/move/pause/resume/snapshot/restore/
+        // hotplug/add_disk/hotunplug/remove_disk/balloon/mem/text/vhost_user_status/...) is relayed
+        // to the target VM's supervisor, which forwards it to the child `run` control socket — the
+        // same command surface as the in-process `--standalone` daemon.
+        other => match resolve_vm(&map, req) {
+            Ok((id, fb)) => {
+                match crate::agent_service::request_via_socket(&fb.ctrl_sock, req) {
+                    Ok(r) => r.trim().to_string(),
+                    Err(e) => err_json(&format!("vm {id} supervise socket: {e}")),
+                }
+            }
+            Err(e) => err_json(&format!("{e} (command '{other}')")),
+        },
     }
 }
 

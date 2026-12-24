@@ -384,18 +384,36 @@ fn handle_conn_inner(s: &mut TcpStream) -> std::io::Result<()> {
             respond(s, 200, "application/json", st.as_bytes())
         }
         ("GET", "/api/screen.png") | ("GET", "/screen.png") => {
-            match current().as_ref().and_then(screenshot_png) {
-                Some(png) => respond(s, 200, "image/png", &png),
-                None => respond(s, 404, "text/plain", b"no framebuffer\n"),
+            if multi_map().is_some() {
+                // Isolated leader: ask the target VM's child for a PNG (base64 in the JSON reply).
+                let reply = dispatch_multi("screenshot", &serde_json::json!({"command":"screenshot"}));
+                if let Some(png) = reply_png_b64(&reply) {
+                    respond(s, 200, "image/png", &png)
+                } else {
+                    respond(s, 404, "text/plain", b"no framebuffer\n")
+                }
+            } else {
+                match current().as_ref().and_then(screenshot_png) {
+                    Some(png) => respond(s, 200, "image/png", &png),
+                    None => respond(s, 404, "text/plain", b"no framebuffer\n"),
+                }
             }
         }
         ("GET", "/api/text") | ("GET", "/text") => {
             // Decode the legacy VGA text buffer (0xB8000, 80x25, char+attr pairs) straight out of
             // guest physical RAM, so a text-mode guest console (e.g. Solaris's VGA console) can be
             // read without a full VGA device: the guest writes there as ordinary RAM.
-            let txt = match current() {
-                Some(c) => vga_text(&c),
-                None => String::new(),
+            let txt = if multi_map().is_some() {
+                let reply = dispatch_multi("text", &serde_json::json!({"command":"text"}));
+                serde_json::from_str::<serde_json::Value>(&reply)
+                    .ok()
+                    .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_default()
+            } else {
+                match current() {
+                    Some(c) => vga_text(&c),
+                    None => String::new(),
+                }
             };
             respond(s, 200, "text/plain", txt.as_bytes())
         }
@@ -592,7 +610,7 @@ fn launch_vm(req: &serde_json::Value) -> String {
     }
 }
 
-fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String {
+pub(crate) fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String {
     let cmd = req.get("command").and_then(|c| c.as_str()).unwrap_or("");
     // ISOLATED LEADER MODE (the default `serve`): one leader, one or N supervised VM children keyed
     // by `vm_id`. Short-circuits the in-process path entirely, which is only used by `--standalone`.
@@ -686,6 +704,10 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             }
             None => err("no framebuffer"),
         },
+        "text" => {
+            let txt = vga_text(ctl);
+            format!("{{\"ok\":true,\"text\":{}}}", json_str(&txt))
+        }
         "key" => {
             let k = req.get("key").and_then(|v| v.as_str()).unwrap_or("");
             // xHCI USB HID keyboard (Windows/macOS): map single chars, named keys and
@@ -972,6 +994,50 @@ fn screenshot_png(ctl: &Arc<VmControl>) -> Option<Vec<u8>> {
     Some(encode_png_rgb(&px, w, h))
 }
 
+/// Decode a `{"ok":true,"screen":{"png":"<base64>"}}` reply into raw PNG bytes.
+fn reply_png_b64(reply: &str) -> Option<Vec<u8>> {
+    let v: serde_json::Value = serde_json::from_str(reply).ok()?;
+    let b64 = v.get("screen")?.get("png")?.as_str()?;
+    base64_decode(b64)
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = s.bytes().filter(|&c| c != b'\n' && c != b'\r').collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let a = val(bytes[i])? as u32;
+        let b = val(bytes[i + 1])? as u32;
+        let c = match bytes[i + 2] {
+            b'=' => 64,
+            x => val(x)? as u32,
+        };
+        let d = match bytes[i + 3] {
+            b'=' => 64,
+            x => val(x)? as u32,
+        };
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if c != 64 {
+            out.push((((b & 0xf) << 4) | (c >> 2)) as u8);
+        }
+        if d != 64 {
+            out.push((((c & 0x3) << 6) | d) as u8);
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
 /// Decode the legacy VGA text buffer (guest phys 0xB8000: 80x25 cells, each a char byte then an
 /// attribute byte) out of the guest RAM host mapping. A text-mode guest console (Solaris/illumos VGA
 /// console) writes plain ASCII here as ordinary RAM, so this reads the screen without a VGA device.
@@ -1134,6 +1200,14 @@ mod tests {
         assert_eq!(c[0], (29, true));
         assert_eq!(c[1], (56, true));
     }
+    #[test]
+    fn base64_decode_roundtrip() {
+        for data in [b"".as_slice(), b"abc", b"ab", b"a", b"\x89PNG\r\n\x1a\n0123"] {
+            let enc = base64(data);
+            assert_eq!(base64_decode(&enc).unwrap(), data);
+        }
+    }
+
     #[test]
     fn base64_roundtrip_len() {
         assert_eq!(base64(b"abc"), "YWJj");

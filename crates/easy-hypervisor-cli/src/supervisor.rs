@@ -273,7 +273,16 @@ mod imp {
                         Err(e) => format!("{{\"ok\":false,\"error\":{}}}", crate::agent_service::json_str_pub(&e)),
                     }
                 }
-                other => format!("{{\"ok\":false,\"error\":\"unknown command {}\"}}", other),
+                // Everything else (screenshot/key/type/click/move/pause/resume/snapshot/restore/
+                // hotplug/balloon/mem/text/vhost_user_status/...) is owned by the child `run`: relay
+                // the original request untouched to its control socket.
+                _ => {
+                    let run_ep = run_sock_i.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    match crate::ipc::call(&run_ep, &cmd, fr.payload.clone(), Some(std::time::Duration::from_secs(60))) {
+                        Ok(reply) => reply.payload_str().trim().to_string(),
+                        Err(e) => format!("{{\"ok\":false,\"error\":{}}}", crate::agent_service::json_str_pub(&e)),
+                    }
+                }
             };
             let ok = serde_json::from_str::<serde_json::Value>(&reply)
                 .ok()

@@ -855,6 +855,26 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         let cs2 = cs.clone();
         let vctl = vm.control();
         let devices = vm.devices_handle();
+        // Full VmControl handle set for interactive/diagnostic commands relayed by the leader
+        // (screenshot/key/type/click/move/hotplug/balloon/mem/restore/text...), so the isolated
+        // default mode supports the same command surface as the in-process daemon.
+        let (ram_host, ram_len) = vm.ram_region();
+        let child_ctl = std::sync::Arc::new(daemon::VmControl {
+            input: vm.input_queue(),
+            fb: vm.display_fb(),
+            agent_addr: None,
+            running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            started: std::time::SystemTime::now(),
+            vnc: config.display.as_ref().and_then(|d| d.vnc.clone()),
+            ctl: vctl.clone(),
+            ram: if ram_host != 0 { Some((ram_host, ram_len)) } else { None },
+            hid: vm.hid_queue(),
+            devices: devices.clone(),
+            snd_tap: vm.snd_tap(),
+            #[cfg(feature = "agent-protocol")]
+            agent: None,
+        });
+        let child_ctl2 = child_ctl.clone();
         let _ = crate::ipc::serve(cs, move |fr| {
             let parsed = serde_json::from_slice::<serde_json::Value>(&fr.payload).ok();
             let cmd = parsed
@@ -920,7 +940,13 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                         waited += 10;
                     }
                 }
-                other => format!("{{\"ok\":false,\"error\":\"unknown command {}\"}}", other),
+                "launch" => {
+                    "{\"ok\":false,\"error\":\"launch is handled by the leader\"}".to_string()
+                }
+                _ => match &parsed {
+                    Some(req) => daemon::dispatch(Some(child_ctl2.clone()), req),
+                    None => "{\"ok\":false,\"error\":\"bad json\"}".to_string(),
+                },
             };
             let ok = serde_json::from_str::<serde_json::Value>(&reply)
                 .ok()
