@@ -408,8 +408,10 @@ impl Ring {
         n
     }
 
-    /// Packed ring: consume the next available chain. Returns `(id, chain, slots_used)`.
-    fn packed_consume_chain<M: GuestMem>(&mut self, mem: &M) -> Option<(u16, Vec<Desc>, u16)> {
+    /// Packed ring: consume the next available chain into `out` (cleared first, capacity reused).
+    /// Returns `(id, slots_used)` or `None` when no chain is available.
+    fn packed_consume_chain_into<M: GuestMem>(&mut self, mem: &M, out: &mut Vec<Desc>) -> Option<(u16, u16)> {
+        out.clear();
         let qsize = self.qsize() as u16;
         if !self.ready || self.desc == 0 || qsize == 0 {
             return None;
@@ -419,7 +421,6 @@ impl Ring {
         if !self.packed_slot_available(mem, slot, wrap) {
             return None;
         }
-        let mut out = Vec::new();
         let mut id = 0u16;
         let mut slots = 0u16;
         loop {
@@ -484,6 +485,13 @@ impl Ring {
         }
         self.avail_idx = slot;
         self.avail_wrap = wrap;
+        Some((id, slots))
+    }
+
+    /// Packed ring: consume the next available chain. Returns `(id, chain, slots_used)`.
+    fn packed_consume_chain<M: GuestMem>(&mut self, mem: &M) -> Option<(u16, Vec<Desc>, u16)> {
+        let mut out = Vec::new();
+        let (id, slots) = self.packed_consume_chain_into(mem, &mut out)?;
         Some((id, out, slots))
     }
 
@@ -558,12 +566,47 @@ impl Ring {
         let mut serviced = 0u32;
         let mut any_used = false;
         let mut done = 0usize;
+        let mut chain_buf: Vec<Desc> = Vec::new();
         while done < limit {
             let qsize = self.qsize() as u16;
             let (head_slot, head_wrap) = (self.avail_idx, self.avail_wrap);
-            let Some((id, chain, slots)) = self.packed_consume_chain(mem) else { break };
+            // Single direct-descriptor fast path (same shape as the split fast path): avoid the
+            // per-chain Vec allocation for the common one-buffer chain (net/rng/serial).
+            if self.packed_slot_available(mem, head_slot, head_wrap) {
+                let base = self.desc + head_slot as u64 * VRING_PACKED_DESC_SIZE;
+                let mut b = [0u8; 16];
+                if mem.read_bytes(base, &mut b).is_ok() {
+                    let addr = u64::from_le_bytes(b[0..8].try_into().unwrap());
+                    let len = u32::from_le_bytes(b[8..12].try_into().unwrap());
+                    let id = u16::from_le_bytes(b[12..14].try_into().unwrap());
+                    let raw_flags = u16::from_le_bytes(b[14..16].try_into().unwrap());
+                    let flags = raw_flags & !(VRING_PACKED_DESC_F_AVAIL | VRING_PACKED_DESC_F_USED);
+                    if flags & (VRING_DESC_F_NEXT | VRING_DESC_F_INDIRECT) == 0 {
+                        let d = Desc { addr, len, flags, next: 0 };
+                        let mut next = head_slot + 1;
+                        let mut wrap = head_wrap;
+                        if next >= qsize { next = 0; wrap = !wrap; }
+                        self.avail_idx = next;
+                        self.avail_wrap = wrap;
+                        done += 1;
+                        match serve(id, &[d]) {
+                            Some(len) => {
+                                if self.add_used_packed_at(mem, head_slot, head_wrap, 1, len) {
+                                    serviced += 1;
+                                    any_used = true;
+                                } else {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                        continue;
+                    }
+                }
+            }
+            let Some((id, slots)) = self.packed_consume_chain_into(mem, &mut chain_buf) else { break };
             done += 1;
-            match serve(id, &chain) {
+            match serve(id, &chain_buf) {
                 Some(len) => {
                     let _ = qsize;
                     if self.add_used_packed_at(mem, head_slot, head_wrap, slots, len) {
