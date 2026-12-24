@@ -62,7 +62,10 @@ cleanup
 rm -f "$SER" "$SRV"
 PORT=$(( 18090 + RANDOM % 500 ))
 
-setsid "$EHYP" serve --config "$TOML" --listen "127.0.0.1:$PORT" \
+# --standalone: single-process daemon with the VM in-process; a startup config is required, and
+# the config's work_dir/serial_log are used as-is (the default isolated leader would launch it as a
+# child under a per-VM work dir).
+setsid "$EHYP" serve --standalone --config "$TOML" --listen "127.0.0.1:$PORT" \
   --agent-listen "0.0.0.0:$AGENT_PORT" </dev/null >"$SRV" 2>&1 &
 ok=0; reason=""
 end=$(( $(date +%s) + TMO ))

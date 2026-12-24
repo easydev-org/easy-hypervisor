@@ -1756,9 +1756,11 @@ PIC/IOAPIC/PIT（与 KVM split-irqchip 同一条路径），WHP LAPIC 用 x2APIC
     的 `relay_agent` 经 supervisor 的 `agent` 命令转发（supervisor 掌握当前子进程的真实端口）；
   - `serve --multi` 每 VM 的 `ingress`/`agent` 端点在 Windows 用 loopback TCP（配置校验在 Windows
     拒绝 `unix:` 目标），`EHYP_MULTI_BASE` 可覆盖 multi 基础目录，默认平台临时目录。
-- **Windows `serve --fork` / `serve --multi`**：HTTP 控制面（`/healthz`、`/api/state`、
-  `POST /api/command`）经 `ForkBackend` 转发到隔离的子进程；`serve --fork` 的 `restart` 为热重启；
-  `serve --multi` 支持 `launch/list/state/restart/stop`（按 `vm_id`）。
+- **Windows `serve`（默认隔离 leader；原 `--fork`/`--multi` 已合并为默认，`--standalone` 才是单进程）**：
+  HTTP 控制面（`/healthz`、`/api/state`、`POST /api/command`）经 `ForkBackend` 转发到隔离的子进程；
+  `--config` 启动一个初始 VM（id `default`/`--vm-id`），不带 `--config` 时从空 leader 开始，支持
+  `launch/list/state/restart/stop`（按 `vm_id`；单 VM 或 `default` 存在时可省略 `vm_id`），`restart` 为热重启。
+  `serve --standalone --config ...` 保留原有进程内单 VM 行为（必须带启动配置）。
 - **q35 + OVMF EFI-stub 真实 Linux 启动**：`scripts/mk-esp.py` 新增 `--add 8.3NAME=PATH` 把文件写入
   ESP 根目录；Windows smoke 从 GHCR 取 `rootfs-alpine-minimal-vmlinuz`（真实 PE/EFI-stub 内核）+ busybox
   基础 initrd，做成 `esp-efi.img`，OVMF UEFI Shell 的 `startup.nsh` 运行

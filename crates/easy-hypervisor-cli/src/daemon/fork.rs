@@ -1,90 +1,134 @@
-//! Fork / multi-VM dispatch for the daemon: relay VM commands to isolated child processes over their
-//! unix sockets. The daemon stays alive regardless of child health (fault isolation), returning the
-//! same JSON shapes as the in-process path. Split out of daemon.rs to stay under the file-size budget.
+//! Isolated-VM leader dispatch for the daemon: `serve` (default mode) relays VM commands to
+//! supervised `run` child processes over their unix sockets. The daemon stays alive regardless of
+//! child health (fault isolation), returning the same JSON shapes as the in-process (`--standalone`)
+//! path. Split out of daemon.rs to stay under the file-size budget.
 
 use std::sync::Arc;
 
-use crate::daemon::{multi_base, multi_map, translate_launch, ForkBackend};
+use crate::daemon::{multi_base, multi_map, translate_launch, ForkBackend, DEFAULT_VM_ID};
 use easy_hypervisor_config::MachineConfig;
 use super::wire::err_json;
 
-/// Fork-mode dispatch: relay VM commands to the isolated child process over its unix sockets.
-/// The daemon stays alive regardless of child health (fault isolation). Returns the SAME JSON shapes
-/// the in-process path returns, so clients (and the 7-OS sweep) can't tell the difference.
-/// Multi-VM dispatch: one leader, N isolated VM children keyed by `vm_id`.
+/// Resolve which VM a command targets. An explicit `vm_id` wins; otherwise the single VM (or the
+/// `default` VM from a startup `--config`) is used. Returns `None` when the choice is ambiguous or
+/// when no VM matches.
+pub(crate) fn resolve_vm(
+    map: &Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>>,
+    req: &serde_json::Value,
+) -> Result<(String, Arc<ForkBackend>), String> {
+    let g = map.lock().unwrap_or_else(|e| e.into_inner());
+    let explicit = req.get("vm_id").and_then(|v| v.as_str()).unwrap_or("");
+    if !explicit.is_empty() {
+        return match g.get(explicit) {
+            Some(f) => Ok((explicit.to_string(), f.clone())),
+            None => Err(format!("no such vm_id {explicit}")),
+        };
+    }
+    if let Some(f) = g.get(DEFAULT_VM_ID) {
+        return Ok((DEFAULT_VM_ID.to_string(), f.clone()));
+    }
+    match g.len() {
+        1 => {
+            let (id, f) = g.iter().next().unwrap();
+            Ok((id.clone(), f.clone()))
+        }
+        0 => Err("no VM running (not started); POST launch first".to_string()),
+        _ => Err("vm_id is required (multiple VMs running; POST list to see them)".to_string()),
+    }
+}
+
+/// Isolated-leader dispatch: one leader, one or N supervised VM children keyed by `vm_id`.
 pub(crate) fn dispatch_multi(cmd: &str, req: &serde_json::Value) -> String {
     let map = match multi_map() {
         Some(m) => m,
-        None => return err_json("multi mode not enabled"),
+        None => return err_json("isolated leader mode not enabled"),
     };
     let vm_id = req.get("vm_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     match cmd {
         "ping" => "{\"ok\":true,\"pong\":true}".to_string(),
-        "launch" => multi_launch(&map, &vm_id, req),
+        "launch" => {
+            // `launch` needs a vm_id; if one VM already exists (startup `--config`) and the caller
+            // didn't pass one, target the default slot only when it is free? No: launching a new
+            // VM is explicit — require vm_id, falling back to "default" when it is free.
+            let id = if vm_id.is_empty() { DEFAULT_VM_ID.to_string() } else { vm_id };
+            launch_from_request(&map, &id, req)
+        }
         "list" => {
             let g = map.lock().unwrap_or_else(|e| e.into_inner());
             let ids: Vec<String> = g.keys().map(|k| format!("\"{}\"", k)).collect();
             format!("{{\"ok\":true,\"vms\":[{}]}}", ids.join(","))
         }
         "state" | "status" => {
-            if vm_id.is_empty() {
-                // Summary of all VMs.
-                let g = map.lock().unwrap_or_else(|e| e.into_inner());
-                let entries: Vec<String> = g.iter().map(|(id, fb)| {
-                    let pid = fb.handle.pid.load(std::sync::atomic::Ordering::SeqCst);
-                    let running = pid != 0;
-                    format!("{{\"vm_id\":\"{}\",\"pid\":{},\"running\":{}}}", id, pid, running)
-                }).collect();
-                return format!("{{\"ok\":true,\"count\":{},\"vms\":[{}]}}", entries.len(), entries.join(","));
+            if !vm_id.is_empty() {
+                return match resolve_vm(&map, req) {
+                    Ok((id, fb)) => relay_state(&fb, &id),
+                    Err(e) => err_json(&e),
+                };
             }
-            let fb = {
-                let g = map.lock().unwrap_or_else(|e| e.into_inner());
-                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
-            };
-            relay_state(&fb, &vm_id)
+            // No vm_id: the startup `default` VM (if present) or the single VM -> its state; zero
+            // VMs -> not started; several VMs without a default -> summary list.
+            let g = map.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_empty() {
+                return format!(
+                    "{{\"ok\":true,\"state\":{},\"count\":0,\"vms\":[]}}",
+                    crate::daemon::state_absent_pub()
+                );
+            }
+            let target = g.get(DEFAULT_VM_ID).cloned().map(|f| (DEFAULT_VM_ID.to_string(), f))
+                .or_else(|| if g.len() == 1 {
+                    g.iter().next().map(|(id, f)| (id.clone(), f.clone()))
+                } else {
+                    None
+                });
+            if let Some((id, fb)) = target {
+                drop(g);
+                return relay_state(&fb, &id);
+            }
+            let entries: Vec<String> = g.iter().map(|(id, fb)| {
+                let pid = fb.handle.pid.load(std::sync::atomic::Ordering::SeqCst);
+                let running = pid != 0;
+                format!("{{\"vm_id\":\"{}\",\"pid\":{},\"running\":{}}}", id, pid, running)
+            }).collect();
+            format!("{{\"ok\":true,\"count\":{},\"vms\":[{}]}}", entries.len(), entries.join(","))
         }
         "stop" | "shutdown" | "destroy" => {
-            let fb = {
-                let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
-                match g.remove(&vm_id) { Some(f) => f, None => return err_json(&format!("no such vm_id {vm_id}")) }
+            let (id, fb) = match resolve_vm(&map, req) {
+                Ok(x) => x,
+                Err(e) => return err_json(&e),
             };
+            map.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             let r = crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"stop"}));
             fb.handle.shutdown();
-            match r { Ok(_) => format!("{{\"ok\":true,\"stopped\":\"{vm_id}\"}}"), Err(_) => format!("{{\"ok\":true,\"stopped\":\"{vm_id}\"}}") }
-        }
-        "agent" | "qga" => {
-            let fb = {
-                let g = map.lock().unwrap_or_else(|e| e.into_inner());
-                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
-            };
-            relay_agent(&fb, req)
-        }
-        "restart" => {
-            let fb = {
-                let g = map.lock().unwrap_or_else(|e| e.into_inner());
-                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
-            };
-            match crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"restart"})) {
-                Ok(r) => r.trim().to_string(),
-                Err(e) => err_json(&format!("vm {vm_id} supervise socket: {e}")),
+            match r {
+                Ok(_) => format!("{{\"ok\":true,\"stopped\":\"{id}\"}}"),
+                Err(_) => format!("{{\"ok\":true,\"stopped\":\"{id}\"}}"),
             }
         }
-        "inspect" => {
-            if vm_id.is_empty() {
-                return err_json("inspect needs vm_id");
+        "agent" | "qga" => match resolve_vm(&map, req) {
+            Ok((_, fb)) => relay_agent(&fb, req),
+            Err(e) => err_json(&e),
+        },
+        "restart" => match resolve_vm(&map, req) {
+            Ok((id, fb)) => {
+                match crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"restart"})) {
+                    Ok(r) => r.trim().to_string(),
+                    Err(e) => err_json(&format!("vm {id} supervise socket: {e}")),
+                }
             }
-            let fb = {
-                let g = map.lock().unwrap_or_else(|e| e.into_inner());
-                match g.get(&vm_id) { Some(f) => f.clone(), None => return err_json(&format!("no such vm_id {vm_id}")) }
-            };
-            match crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"inspect"})) {
-                Ok(r) => r.trim().to_string(),
-                Err(e) => err_json(&format!("vm {vm_id} supervise socket: {e}")),
+            Err(e) => err_json(&e),
+        },
+        "inspect" => match resolve_vm(&map, req) {
+            Ok((id, fb)) => {
+                match crate::agent_service::request_via_socket(&fb.ctrl_sock, &serde_json::json!({"command":"inspect"})) {
+                    Ok(r) => r.trim().to_string(),
+                    Err(e) => err_json(&format!("vm {id} supervise socket: {e}")),
+                }
             }
-        }
+            Err(e) => err_json(&e),
+        },
         other => err_json(&format!(
-            "command '{}' is not available in --multi mode; it needs the in-process VM. \
-             --multi supports: ping, launch, list, state, inspect, stop, restart, agent",
+            "command '{}' is not available in the isolated leader mode; it needs the in-process VM \
+             (`serve --standalone`). Supported: ping, launch, list, state, inspect, stop, restart, agent",
             other
         )),
     }
@@ -130,39 +174,49 @@ pub(crate) fn relay_agent(fb: &ForkBackend, req: &serde_json::Value) -> String {
     }
 }
 
-/// Spawn a NEW isolated VM child for `vm_id` (multi mode). Per-VM work dir keeps sockets separate.
-pub(crate) fn multi_launch(map: &Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>>, vm_id: &str, req: &serde_json::Value) -> String {
+/// Where a launched VM's config comes from.
+pub(crate) enum LaunchMode {
+    /// A config-file VM: work_dir/serial_log from the file are honoured as-is; only a default
+    /// `[agent] forward` is pointed at a per-VM ingress socket when no explicit `agent_listen` was
+    /// given. The effective TOML is written to `<work_dir>/machine.toml` for the supervisor.
+    StartupFile {
+        agent_listen: Option<String>,
+        agent_token: String,
+        ctrl_listen: Option<String>,
+        ctrl_token: String,
+    },
+}
+
+/// Build a per-VM config + spawn its isolated child. `text` is the config TOML source.
+pub(crate) fn launch_child(
+    map: &Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>>,
+    vm_id: &str,
+    text: &str,
+    mode: LaunchMode,
+) -> Result<(), String> {
     if vm_id.is_empty() {
-        return err_json("launch in multi mode needs vm_id");
+        return Err("launch needs vm_id".into());
     }
     {
         let g = map.lock().unwrap_or_else(|e| e.into_inner());
         if g.contains_key(vm_id) {
-            return err_json(&format!("vm_id {vm_id} already exists; stop it first"));
+            return Err(format!("vm_id {vm_id} already exists; stop it first"));
         }
     }
-    // Build a per-VM config TOML. Keep the caller's config but force a distinct work_dir + serial_log.
-    let base = format!("{}/{}", multi_base(), vm_id);
-    let _ = std::fs::create_dir_all(&base);
-    let mut cfg = match req.get("config").and_then(|v| v.as_str()) {
-        Some(t) => match MachineConfig::from_toml(t) {
-            Ok(c) => c,
-            Err(e) => return err_json(&format!("bad config: {e}")),
-        },
-        None => match translate_launch(req) {
-            Ok(c) => c,
-            Err(e) => return err_json(&e),
-        },
+    let mut cfg = MachineConfig::from_toml(text).map_err(|e| format!("bad config: {e}"))?;
+    let (base, agent_listen, agent_token, ctrl_listen, ctrl_token) = match mode {
+        LaunchMode::StartupFile { agent_listen, agent_token, ctrl_listen, ctrl_token } => {
+            let base = cfg.work_dir.trim_end_matches(['/', '\\']).to_string();
+            (base, agent_listen, agent_token, ctrl_listen, ctrl_token)
+        }
     };
-    // Distinct per-VM work dir + serial log so sockets/logs never collide across VMs.
-    cfg.work_dir = base.clone();
-    cfg.serial_log = Some(format!("{base}/console.log"));
+    let _ = std::fs::create_dir_all(&base);
     // Per-VM reverse-agent ingress: each VM child binds its OWN endpoint (`<base>/ingress.sock`
     // on Unix, `tcp:127.0.0.1:<port>` on Windows where the config validator rejects unix: targets;
     // adopted as the multi-session AgentListener) and its slirp forwarder delivers guest
     // 10.0.2.2:47590 there. This is the control-daemon split: no shared host port 47590, so any
     // number of VMs can run concurrently and each keeps its own guest session. Unless the caller
-    // explicitly supplied [agent] forward, override it with this per-VM endpoint.
+    // explicitly supplied [agent] forward or `agent_listen`, override it with this per-VM endpoint.
     let ingress = crate::ipc::workdir_endpoint(&base, "ingress.sock");
     let ingress_listen = if let Some(rest) = ingress.strip_prefix("tcp:") {
         // AgentListener::bind wants a bare `host:port`, while the config forward spec uses `tcp:`.
@@ -170,28 +224,23 @@ pub(crate) fn multi_launch(map: &Arc<std::sync::Mutex<std::collections::HashMap<
     } else {
         format!("unix:{ingress}")
     };
-    if req.get("config").is_none() || cfg.agent.forward == easy_hypervisor_config::AgentConfig::default().forward {
+    if cfg.agent.forward == easy_hypervisor_config::AgentConfig::default().forward {
         cfg.agent.forward = if ingress.starts_with("tcp:") {
             ingress.clone()
         } else {
             format!("unix:{ingress}")
         };
     }
-    let toml = match cfg.to_toml() {
-        Ok(t) => t,
-        Err(e) => return err_json(&format!("serialize config: {e}")),
-    };
-    let cfg_path = format!("{base}/machine.toml");
-    if let Err(e) = std::fs::write(&cfg_path, &toml) {
-        return err_json(&format!("write config: {e}"));
-    }
-    // The VM child owns its per-VM unix ingress (multi-session AgentListener); the config's
-    // [agent] forward is already set to that socket so the guest's 10.0.2.2:47590 reaches it.
-    let agent_listen = match req.get("agent_listen").and_then(|v| v.as_str()) {
+    let agent_listen = match agent_listen {
         // Explicit override for remote/cross-host setups (e.g. tcp:0.0.0.0:47590).
         Some(al) => al.replace("{vm_id}", vm_id),
         None => ingress_listen,
     };
+    // The child's supervisor respawns from this file, so write the EFFECTIVE config (with the
+    // per-VM agent forward) to the per-VM work_dir; the caller's original TOML is left untouched.
+    let cfg_path = format!("{base}/machine.toml");
+    std::fs::write(&cfg_path, cfg.to_toml().map_err(|e| format!("serialize config: {e}"))?)
+        .map_err(|e| format!("write config {cfg_path}: {e}"))?;
     // Leader-thread supervision: the leader forks `run` directly (leader -> run) instead of
     // leader -> supervise -> run, so each VM costs one fewer process while keeping fault isolation.
     match crate::supervisor::spawn(crate::supervisor::Options {
@@ -199,7 +248,9 @@ pub(crate) fn multi_launch(map: &Arc<std::sync::Mutex<std::collections::HashMap<
         sock_path: Some(crate::ipc::workdir_endpoint(&base, "supervise.sock")),
         max_restarts: 5,
         agent_listen: Some(agent_listen),
-        agent_token: String::new(),
+        agent_token,
+        ctrl_listen,
+        ctrl_token,
     }) {
         Ok(handle) => {
             let fb = std::sync::Arc::new(ForkBackend {
@@ -208,79 +259,74 @@ pub(crate) fn multi_launch(map: &Arc<std::sync::Mutex<std::collections::HashMap<
                 handle,
             });
             map.lock().unwrap_or_else(|e| e.into_inner()).insert(vm_id.to_string(), fb);
-            format!("{{\"ok\":true,\"launched\":true,\"vm_id\":\"{vm_id}\"}}")
+            Ok(())
         }
-        Err(e) => err_json(&format!("spawn vm {vm_id}: {e}")),
+        Err(e) => Err(format!("spawn vm {vm_id}: {e}")),
     }
 }
 
-pub(crate) fn dispatch_fork(fb: &ForkBackend, cmd: &str, req: &serde_json::Value) -> String {
-    match cmd {
-        "ping" => "{\"ok\":true,\"pong\":true}".to_string(),
-        "state" | "status" => {
-            // Ask the child supervisor for its phase; map to the same {status,qemu:{running}} shape.
-            match crate::agent_service::request_via_socket(
-                &fb.ctrl_sock,
-                &serde_json::json!({"command":"state"}),
-            ) {
-                Ok(line) => {
-                    let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
-                    let phase = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
-                    let running = matches!(phase, "running" | "restarting");
-                    let status = if running { "running" } else { "not_started" };
-                    format!(
-                        "{{\"ok\":true,\"state\":{{\"status\":\"{}\",\"qemu\":{{\"running\":{}}},\"child_pid\":{},\"restarts\":{}}}}}",
-                        status,
-                        running,
-                        v.get("child_pid").cloned().unwrap_or(serde_json::Value::Null),
-                        v.get("restarts").cloned().unwrap_or(serde_json::Value::Null)
-                    )
+/// Spawn a NEW isolated VM child for `vm_id` from a `launch` API request. Per-VM work dir keeps
+/// sockets/logs separate.
+pub(crate) fn launch_from_request(
+    map: &Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>>,
+    vm_id: &str,
+    req: &serde_json::Value,
+) -> String {
+    if vm_id.is_empty() {
+        return err_json("launch needs vm_id");
+    }
+    let base = format!("{}/{}", multi_base(), vm_id);
+    let _ = std::fs::create_dir_all(&base);
+    let text = match req.get("config").and_then(|v| v.as_str()) {
+        Some(t) => t.to_string(),
+        None => match translate_launch(req) {
+            Ok(mut cfg) => {
+                cfg.work_dir = base.clone();
+                cfg.serial_log = Some(format!("{base}/console.log"));
+                match cfg.to_toml() {
+                    Ok(t) => t,
+                    Err(e) => return err_json(&format!("serialize config: {e}")),
                 }
-                Err(e) => err_json(&format!("supervise socket: {e}")),
             }
-        }
-        "stop" | "shutdown" | "destroy" => {
-            // Ask the child supervisor to stop, and signal it so the child exits too.
-            let r = crate::agent_service::request_via_socket(
-                &fb.ctrl_sock,
-                &serde_json::json!({"command":"stop"}),
-            );
-            fb.handle.shutdown();
-            match r {
-                Ok(_) => "{\"ok\":true}".to_string(),
-                Err(e) => err_json(&format!("supervise socket: {e}")),
-            }
-        }
-        "agent" | "qga" => {
-            // Relay the agent request to the child's DATA-PLANE agent socket. Same op/sh/argv fields.
-            relay_agent(fb, req)
-        }
-        "restart" => {
-            // Ask the child supervisor to restart the VM (kill + relaunch); it auto-restarts on crash
-            // already, this is the explicit ask.
-            match crate::agent_service::request_via_socket(
-                &fb.ctrl_sock,
-                &serde_json::json!({"command":"restart"}),
-            ) {
-                Ok(r) => r.trim().to_string(),
-                Err(e) => err_json(&format!("supervise socket: {e}")),
-            }
-        }
-        "inspect" => match crate::agent_service::request_via_socket(
-            &fb.ctrl_sock,
-            &serde_json::json!({"command":"inspect"}),
-        ) {
-            Ok(r) => r.trim().to_string(),
-            Err(e) => err_json(&format!("supervise socket: {e}")),
+            Err(e) => return err_json(&e),
         },
-        "launch" => err_json(
-            "launch/replace is not supported in --fork mode; restart the daemon with the desired config",
-        ),
-        other => err_json(&format!(
-            "command '{}' is not available in --fork mode; it needs the in-process VM (screenshot/input/pause/snapshot). \
-             --fork supports: ping, state, inspect, stop, restart, agent",
-            other
-        )),
+    };
+    // Inline configs keep caller-provided work_dir/serial_log unless they did not set them; the
+    // caller's path is then remapped under the per-VM base so two VMs never collide.
+    let text = match req.get("config").and_then(|v| v.as_str()) {
+        Some(_) => match MachineConfig::from_toml(&text) {
+            Ok(mut cfg) => {
+                cfg.work_dir = base.clone();
+                if cfg.serial_log.is_none() {
+                    cfg.serial_log = Some(format!("{base}/console.log"));
+                }
+                match cfg.to_toml() {
+                    Ok(t) => t,
+                    Err(e) => return err_json(&format!("serialize config: {e}")),
+                }
+            }
+            Err(e) => return err_json(&format!("bad config: {e}")),
+        },
+        None => text,
+    };
+    let agent_listen = req.get("agent_listen").and_then(|v| v.as_str()).map(|s| s.to_string());
+    // Per-VM ehctrl endpoint: `ctrl_listen` / `ctrl_token` in the launch request, else `[display]
+    // ctrl` in the VM's config (the child `run` resolves both; empty keeps the child headless).
+    let ctrl_listen = req.get("ctrl_listen").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let ctrl_token = req.get("ctrl_token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match launch_child(
+        map,
+        vm_id,
+        &text,
+        LaunchMode::StartupFile {
+            agent_listen,
+            agent_token: String::new(),
+            ctrl_listen,
+            ctrl_token,
+        },
+    ) {
+        Ok(()) => format!("{{\"ok\":true,\"launched\":true,\"vm_id\":\"{vm_id}\"}}"),
+        Err(e) => err_json(&e),
     }
 }
 
@@ -294,4 +340,3 @@ pub(crate) fn fork_agent_op(req: &serde_json::Value) -> &'static str {
         _ => "exec",
     }
 }
-

@@ -157,8 +157,11 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     let mut listen = "127.0.0.1:8080".to_string();
     let mut agent_listen: Option<String> = None;
     let mut agent_token = String::new();
-    let mut fork = false;
-    let mut multi = false;
+    // Default mode: isolated leader (one or N supervised VM children keyed by vm_id; `--config` is
+    // an optional initial VM, more come from `launch`). `--standalone` keeps the VM in-process
+    // (single VM, no fault isolation) and requires `--config`.
+    let mut standalone = false;
+    let mut vm_id = daemon::DEFAULT_VM_ID.to_string();
     let mut seccomp = false;
     let mut control_sock: Option<String> = None;
     let mut ctrl_listen: Option<String> = None;
@@ -180,13 +183,21 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             "--ctrl-token" => {
                 ctrl_token = it.next().ok_or_else(|| anyhow::anyhow!("--ctrl-token needs a value"))?
             }
-            // Fault isolation: run the VM in a separate child process (leader + child), so a VM/device
-            // crash cannot take down the HTTP control plane. The VM commands route to the child.
-            "--fork" => fork = true,
-            // Multi-VM: one leader manages N isolated VM children, keyed by vm_id in the control API.
-            "--multi" => multi = true,
-            // Unified EHYP-IPC/1 local control endpoint for the leader (fork/multi modes). Default:
-            // `<work_dir>/control.sock` in --fork mode, `<multi_base>/control.sock` in --multi.
+            // Single-process mode: the VM runs in THIS process (no fault isolation, one VM slot)
+            // and a startup `--config` is required. Opt-in because fault isolation is the default.
+            "--standalone" => standalone = true,
+            // Deprecated no-op aliases: `--fork`/`--multi` are now the default behavior.
+            "--fork" | "--multi" => {
+                tracing::warn!("{a} is deprecated and ignored: isolated leader mode is the default (use --standalone for the in-process daemon)");
+            }
+            // vm_id for the startup `--config` VM in the isolated leader (default: "default").
+            "--vm-id" => {
+                vm_id = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--vm-id needs a value"))?
+            }
+            // Unified EHYP-IPC/1 local control endpoint for the leader process (isolated mode).
+            // Default: `<multi_base>/control.sock` (or `<work_dir>/control.sock` with no config).
             "--control-sock" => control_sock = it.next(),
             // Reverse agent listener: bind this (usually the bridge IP, e.g. 172.30.0.1:47590) so the
             // guest's `easyvm-agent -connect` can dial OUT to us. Optional; without it the `agent`
@@ -213,9 +224,10 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     }
     // Bind the reverse agent listener (if requested) BEFORE the VM starts: the guest's agent dials out
     // the moment it boots, so a listener that appeared later would miss the first connect.
-    // In --fork mode the CHILD owns this listener (data plane), so the leader does NOT bind it.
+    // In the default isolated mode the CHILD owns this listener (data plane), so the leader does NOT
+    // bind it; only `--standalone` binds it in-process.
     #[cfg(feature = "agent-protocol")]
-    let agent_listener = if fork {
+    let agent_listener = if !standalone {
         None
     } else {
         match &agent_listen {
@@ -237,8 +249,12 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     } else {
         None
     };
-    // --config is OPTIONAL: without it the daemon starts with NO VM ("not_started") and a client issues
-    // POST /api/command {"command":"launch", ...} to start one. With it, that VM is the initial occupant.
+    // --config is OPTIONAL in the default isolated mode: without it the leader starts with NO VM
+    // ("not_started") and VMs are added with POST /api/command {"command":"launch","vm_id":...}; with
+    // it, that VM is launched at startup. `--standalone` REQUIRES a startup config.
+    if standalone && config_path.is_none() {
+        anyhow::bail!("serve --standalone requires --config <machine.toml> (omit --standalone for the isolated multi-VM leader)");
+    }
     let config = match &config_path {
         Some(path) => {
             let text = std::fs::read_to_string(path)?;
@@ -255,9 +271,9 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     };
     // Expose the guest session over the SAME data-plane unix-socket interface the child (`run`) uses
     // under `supervise`, so clients see one uniform `agent.sock` regardless of in-process vs child VM.
-    // (In --fork mode the CHILD serves agent.sock; the leader must NOT bind it.)
+    // (In the default isolated mode the CHILD serves agent.sock; the leader must NOT bind it.)
     #[cfg(feature = "agent-protocol")]
-    if !fork {
+    if standalone {
         if let (Some(l), Some(c)) = (&agent_listener, &config) {
             let sock = crate::ipc::workdir_endpoint(c.work_dir.trim_end_matches('/'), "agent.sock");
             if let Err(e) = crate::agent_service::AgentService::serve_socket(l.clone(), sock) {
@@ -271,11 +287,11 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
         // MicroVm::create); nothing to reject here today.
         let _ = &config.machine;
     }
-    // Opt-in worker sandbox (`[sandbox] strict = true`) for in-process `serve`: apply before the VM
-    // worker thread is spawned so every VM thread inherits the Landlock/seccomp boundary. (In
-    // `--fork`/`--multi` mode the child `run`/`supervise` process applies it itself.)
+    // Opt-in worker sandbox (`[sandbox] strict = true`) for in-process `serve --standalone`: apply
+    // before the VM worker thread is spawned so every VM thread inherits the Landlock/seccomp
+    // boundary. In the default isolated mode the child `run` process applies it itself.
     if let Some(c) = &config {
-        if c.sandbox.strict && !fork && !multi {
+        if c.sandbox.strict && standalone {
             if let Err(e) = crate::sandbox::apply(c) {
                 anyhow::bail!("{e}");
             }
@@ -286,45 +302,11 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             anyhow::bail!("hypervisor {:?} is not available on this host", c.hypervisor);
         }
     }
-    // The startup machine (initial slot), if --config was given; otherwise the daemon starts EMPTY
-    // ("not_started") and a client issues `launch`. `spawn_vm` builds + runs a VM and returns its
-    // control handles (shared with the daemon).
-    let control: Option<std::sync::Arc<daemon::VmControl>> = if multi {
-        // MULTI-VM MODE: the leader manages N isolated VM children; each `launch {vm_id}` spawns one.
-        // No initial VM is created here (start with `serve --multi` then POST launch per vm_id).
-        daemon::enable_multi(None);
-        tracing::info!("serve --multi: multi-VM leader ready (POST launch with vm_id to add VMs)");
-        None
-    } else if fork {
-        // FORK MODE: run the VM in an isolated child process (leader + child) for fault isolation.
-        // The child is a `supervise` invocation which itself spawns `run` and exposes both sockets:
-        //   <work_dir>/supervise.sock  (state/restart/stop)   <work_dir>/agent.sock (agent data plane)
-        // The leader only relays. This is delegated to retain auto-restart-on-crash too.
-        if let Some(c) = &config {
-            let wd = c.work_dir.trim_end_matches('/').to_string();
-            let cfg_path = config_path.clone().ok_or_else(|| anyhow::anyhow!("--fork needs --config"))?;
-            // Leader-thread supervision: the leader forks `run` directly (leader -> run, no
-            // intermediate `supervise` process), while still exposing supervise.sock and handling
-            // restart-on-crash / hot restart.
-            let handle = supervisor::spawn(supervisor::Options {
-                config_path: cfg_path.clone(),
-                sock_path: Some(crate::ipc::workdir_endpoint(&wd, "supervise.sock")),
-                max_restarts: 5,
-                agent_listen: agent_listen.clone(),
-                agent_token: agent_token.clone(),
-            })
-            .map_err(|e| anyhow::anyhow!("serve --fork: start supervisor: {e}"))?;
-            tracing::info!("serve --fork: VM runs in isolated child forked by leader (fault isolation)");
-            daemon::set_fork_backend(Some(std::sync::Arc::new(daemon::ForkBackend {
-                agent_sock: crate::ipc::workdir_endpoint(&wd, "agent.sock"),
-                ctrl_sock: crate::ipc::workdir_endpoint(&wd, "supervise.sock"),
-                handle,
-            })));
-        } else {
-            tracing::warn!("serve --fork: no --config; nothing to launch (fork mode needs an initial VM)");
-        }
-        None
-    } else {
+    // ISOLATED LEADER MODE (default): the leader owns no VM; it supervises one or N `run` children
+    // keyed by vm_id. A startup `--config` becomes the initial VM (id `--vm-id`, default
+    // `default`); without it the leader starts empty and VMs come from `launch`. `--standalone`
+    // keeps the legacy in-process single-VM daemon instead.
+    let control: Option<std::sync::Arc<daemon::VmControl>> = if standalone {
         match &config {
             Some(c) => {
                 if !easy_hypervisor_vmm::hypervisor_available(c) {
@@ -350,10 +332,32 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
                     }
                 }
             }
-            None => None,
+            None => unreachable!("--standalone requires --config (checked above)"),
         }
+    } else {
+        daemon::enable_multi(None);
+        if let Some(cfg_path) = config_path.as_deref() {
+            match daemon::launch_from_file(
+                &vm_id,
+                cfg_path,
+                agent_listen.as_deref(),
+                &agent_token,
+                ctrl_listen.as_deref(),
+                &ctrl_token,
+            ) {
+                Ok(()) => tracing::info!(vm_id = %vm_id, config = cfg_path, "serve: startup VM launched as isolated child"),
+                Err(e) => {
+                    // Same principle as standalone: a failed startup VM keeps the control plane up.
+                    tracing::error!(err = %e, vm_id = %vm_id, "serve: startup VM failed to launch; leader stays up (use launch)");
+                }
+            }
+        } else {
+            tracing::info!("serve: isolated leader ready with no VM (POST launch with vm_id to add VMs)");
+        }
+        None
     };
-    // The daemon-wide listener, so a VM started later by `launch` also gets the agent channel.
+    // The daemon-wide listener (used by --standalone only; the leader's agent channel lives in each
+    // VM child).
     daemon::set_agent_listener(agent_listener.clone());
     // Periodic metrics snapshot for a log-scraping supervisor.
     if let Some(secs) = config
@@ -367,29 +371,19 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
         });
     }
 
-    // Unified EHYP-IPC/1 local control socket for the leader process: in --fork/--multi the leader
-    // itself has no in-process VM, so this is where local IPC clients talk to the control plane
-    // (same JSON payloads as POST /api/command, multiplexed frames with request ids + cancel).
-    // Propagate an explicit --ctrl-listen/--ctrl-token to VM child processes in --fork mode (the
-    // child's `run` reads these env vars, falling back to `[display] ctrl`).
-    if fork && !multi {
-        if let Some(a) = ctrl_listen.as_deref() {
-            std::env::set_var("EHYP_CTRL_LISTEN", a);
-        }
-        if !ctrl_token.is_empty() {
-            std::env::set_var("EHYP_CTRL_TOKEN", &ctrl_token);
-        }
-    }
-    if fork || multi {
+    // Unified EHYP-IPC/1 local control socket for the leader process: in the default isolated mode
+    // the leader itself has no in-process VM, so this is where local IPC clients talk to the
+    // control plane (same JSON payloads as POST /api/command, multiplexed frames with ids + cancel).
+    if !standalone {
         let endpoint = control_sock.clone().unwrap_or_else(|| {
-            if multi {
-                crate::ipc::workdir_endpoint(daemon::multi_base().trim_end_matches('/'), "control.sock")
-            } else {
+            if config.is_some() {
                 let wd = config
                     .as_ref()
                     .map(|c| c.work_dir.trim_end_matches('/').to_string())
-                    .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
+                    .unwrap_or_default();
                 crate::ipc::workdir_endpoint(&wd, "control.sock")
+            } else {
+                crate::ipc::workdir_endpoint(daemon::multi_base().trim_end_matches('/'), "control.sock")
             }
         });
         match daemon::serve_local_control(&endpoint, control.clone()) {
@@ -400,33 +394,32 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     let d = daemon::Daemon::serve(&listen, control.clone())?;
     tracing::info!(addr = %d.addr, "easy-hypervisor serve: control API listening (POST /api/command, GET /api/state, /api/screen.png)");
     // ehctrl cloud-desktop control protocol: WebSocket at /ctrl (+ minimal UI at /ctrl-ui), served
-    // on the dedicated --ctrl-listen address (in-process VM only; --fork/--multi have no local VM).
-    let ctrl_ep = ctrl::resolve_endpoint(
-        ctrl_listen.as_deref(),
-        &ctrl_token,
-        config.as_ref().and_then(|c| c.display.as_ref()),
-    );
-    if let Some((ctrl_addr, token)) = ctrl_ep.as_ref() {
-        match &control {
-            Some(ctl) => {
-                let backend = std::sync::Arc::new(ctrl::VmBackend::from_control(
-                    ctl,
-                    config
-                        .as_ref()
-                        .map(|c| format!("{:?}", c.machine).to_lowercase())
-                        .unwrap_or_else(|| "easy-hypervisor".to_string()),
-                ));
-                match ctrl::start_listener(ctrl_addr, backend, token, "easy-hypervisor") {
-                    Ok(a) => tracing::info!(addr = %a, "ehctrl control listener (ws /ctrl, UI /ctrl-ui)"),
-                    Err(e) => tracing::warn!(err = %e, addr = %ctrl_addr, "ehctrl listener bind failed"),
+    // on the dedicated --ctrl-listen address. In --standalone the leader starts it for the
+    // in-process VM; in the default isolated mode each VM child's `run` starts its own listener
+    // from `[display] ctrl` / the launch request's `ctrl_listen` (or `--ctrl-listen` at startup,
+    // forwarded via the VM config).
+    if standalone {
+        let ctrl_ep = ctrl::resolve_endpoint(
+            ctrl_listen.as_deref(),
+            &ctrl_token,
+            config.as_ref().and_then(|c| c.display.as_ref()),
+        );
+        if let Some((ctrl_addr, token)) = ctrl_ep.as_ref() {
+            match &control {
+                Some(ctl) => {
+                    let backend = std::sync::Arc::new(ctrl::VmBackend::from_control(
+                        ctl,
+                        config
+                            .as_ref()
+                            .map(|c| format!("{:?}", c.machine).to_lowercase())
+                            .unwrap_or_else(|| "easy-hypervisor".to_string()),
+                    ));
+                    match ctrl::start_listener(ctrl_addr, backend, token, "easy-hypervisor") {
+                        Ok(a) => tracing::info!(addr = %a, "ehctrl control listener (ws /ctrl, UI /ctrl-ui)"),
+                        Err(e) => tracing::warn!(err = %e, addr = %ctrl_addr, "ehctrl listener bind failed"),
+                    }
                 }
-            }
-            None => {
-                // In --fork/--multi mode each VM's ehctrl listener is started by its supervisor
-                // thread (per-VM backend), so there is nothing to do in the leader here.
-                if !fork && !multi {
-                    tracing::warn!(addr = %ctrl_addr, "ehctrl requested but no in-process VM");
-                }
+                None => tracing::warn!(addr = %ctrl_addr, "ehctrl requested but no in-process VM"),
             }
         }
     }
@@ -597,7 +590,7 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
 
 fn print_usage() {
     println!(
-        "easy-hypervisor — a KVM microvm/pc daemon\n\nUSAGE:\n  easy-hypervisor run --config machine.toml [--no-boot]\n  easy-hypervisor supervise --config machine.toml   # leader + isolated VM child (fault isolation)\n  easy-hypervisor serve --config machine.toml --listen 127.0.0.1:8080   # HTTP control plane\n  easy-hypervisor serve --config machine.toml --ctrl-listen 127.0.0.1:18080  # ehctrl WebSocket UI (/ctrl-ui)\n  easy-hypervisor run --config machine.toml [--ctrl-listen ADDR] [--ctrl-token TOKEN]\n  easy-hypervisor agent --host <guest-ip> exec|get|put|ls|rm|shutdown|health ...\n"
+        "easy-hypervisor — a KVM microvm/pc daemon\n\nUSAGE:\n  easy-hypervisor run --config machine.toml [--no-boot]\n  easy-hypervisor supervise --config machine.toml   # leader + isolated VM child (fault isolation)\n  easy-hypervisor serve [--config machine.toml] [--vm-id ID] --listen 127.0.0.1:8080\n      # default: isolated leader; --config starts one VM, more via POST /api/command launch (vm_id + config)\n  easy-hypervisor serve --standalone --config machine.toml --listen 127.0.0.1:8080\n      # single-process daemon (one VM in-process; --config required)\n  easy-hypervisor serve --config machine.toml --ctrl-listen 127.0.0.1:18080  # ehctrl WebSocket UI (/ctrl-ui)\n  easy-hypervisor run --config machine.toml [--ctrl-listen ADDR] [--ctrl-token TOKEN]\n  easy-hypervisor agent --host <guest-ip> exec|get|put|ls|rm|shutdown|health ...\n"
     );
 }
 
@@ -651,6 +644,9 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
         max_restarts,
         agent_listen,
         agent_token,
+        // `supervise` has no ehctrl flags of its own; the child's `[display] ctrl` applies.
+        ctrl_listen: None,
+        ctrl_token: String::new(),
     })
 }
 
@@ -799,7 +795,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         }
     }
     // ehctrl cloud-desktop channel (preferred over VNC; VNC above stays as compatibility fallback).
-    // Endpoint: --ctrl-listen > env (propagated from `serve --fork`) > [display] ctrl.
+    // Endpoint: --ctrl-listen > env (EHYP_CTRL_LISTEN/EHYP_CTRL_TOKEN, honored in `run`) > [display] ctrl.
     let env_ctrl_listen = std::env::var("EHYP_CTRL_LISTEN").ok();
     let env_ctrl_token = std::env::var("EHYP_CTRL_TOKEN").unwrap_or_default();
     let ctrl_ep = ctrl::resolve_endpoint(

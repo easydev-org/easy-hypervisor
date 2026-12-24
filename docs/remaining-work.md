@@ -209,6 +209,21 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 25（2026-12-24）— `serve` 合并 `--fork`/`--multi` 为默认隔离 leader，单进程改为 `--standalone`**：
+> - `serve` 默认即 leader + 按 `vm_id` 管理的隔离 `run` 子进程：`--config machine.toml` 作为启动 VM
+>   （id `default`，`--vm-id` 可改），不带 `--config` 则空 leader 等待 `{"command":"launch","vm_id":...}`；
+>   单 VM 或存在 `default` 时命令可省略 `vm_id`，多 VM 且无 `default` 时 `state` 省略 `vm_id` 返回汇总。
+> - `serve --standalone --config ...` 保留原来的进程内单 VM daemon（必须带启动配置，无故障隔离）；
+>   `--fork`/`--multi` 变为 deprecated no-op（日志警告）。
+> - `launch` 请求新增 `ctrl_listen`/`ctrl_token`（per-VM ehctrl 端点，由子进程 `run` 启动）；
+>   `ForkBackend.FORK` 单槽删除，统一走 `MULTI` 表和 `daemon/fork.rs::launch_child`。
+> - 启动配置的 VM 在 `<work_dir>/machine.toml` 写出生效配置（只改写默认的 per-VM `[agent] forward`），
+>   原配置文件不动；leader 的 `control.sock` 默认在 `<multi_base>/control.sock`（无 config）或启动配置的
+>   `work_dir/control.sock`。
+> - 同步：`scripts/regress-one.sh` 显式 `serve --standalone`；`whpx-boot.yml` 改测默认隔离模式
+>   （启动 `--config` 热重启 + 无 `--config` 的 `launch`/`list`/`state`/`stop`）；`--help`、配置/架构文档。
+> - 单测新增 `resolve_vm_defaults_and_ambiguity`（默认目标/歧义/显式 id）；workspace 全过、release 0 warning。
+>
 > **Round 24（2026-12-24）— 合并 feat/ctrl（ehctrl 云桌面协议）并接入 run/serve/--fork/supervise**：
 > - 合并 `origin/feat/ctrl`（`42e236c`，9 commits）到 main：WebSocket `/ctrl` + `/ctrl-ui`、OpenH264 H.264（`ctrl-h264`）、
 >   virtio-snd PCM tap + Opus（`ctrl-opus`，默认开启）、`CtrlSession`/`CtrlBackend`/`WsServer`。冲突仅在

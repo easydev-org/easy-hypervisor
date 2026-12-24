@@ -1,6 +1,6 @@
 # Machine configuration (TOML)
 
-Every VM is described by one TOML file (`ehyp run --config file.toml`, `ehyp serve --config file.toml`,
+Every VM is described by one TOML file (`ehyp run --config file.toml`, `ehyp serve --config file.toml`, `ehyp serve --standalone --config file.toml`,
 `ehyp supervise --config file.toml`, or the daemon `{"command":"launch","config":"..."}` field). There
 are **no legacy aliases**: unknown/old keys are rejected at parse time (`deny_unknown_fields`), so a
 stale config fails loudly instead of silently changing the machine.
@@ -61,8 +61,10 @@ ctrl = "127.0.0.1:18080"
 
 `ehctrl` (protocol: `docs/ctrl-protocol.md`) streams the VM's framebuffer as H.264 (OpenH264,
 WebCodecs in the browser), virtio-snd playback as Opus (WebAudio) and forwards keyboard/mouse to
-xHCI HID + virtio-input. It is served for `run`, `serve` (in-process), `serve --fork` and
-`supervise` (per-VM child). VNC (`[display] vnc`) remains as a compatibility fallback.
+xHCI HID + virtio-input. It is served for `run`, `supervise` (per-VM child), the default isolated
+`serve` (each VM child starts its own listener from its config, or from `ctrl_listen`/`ctrl_token`
+in a `launch` request) and `serve --standalone` (in-process). VNC (`[display] vnc`) remains as a
+compatibility fallback.
 
 ### 3. ACPI quirks + timer tick
 
@@ -200,13 +202,18 @@ gdb = ""                         # e.g. "127.0.0.1:1234" (needs debug-gdbstub fe
 # own control-daemon ingress: unix:/run/ehyp/agent/<vm_id>.sock (or tcp:127.0.0.1:<port>).
 forward = "tcp:127.0.0.1:47590"
 
-# ---- multi-VM control daemon ----
-# `ehyp serve --multi --listen 127.0.0.1:8080` is a control daemon: one leader manages N isolated
-# VM children keyed by vm_id. `POST /api/command {"command":"launch","vm_id":"vm1","config":"..."}`
-# spawns a child; each child binds its OWN unix ingress socket (<base>/<vm_id>/ingress.sock) and
-# its config's [agent] forward is set to it automatically, so guests never share host port 47590.
-# `{"command":"agent","vm_id":"vm1","text":"/exec",...}` routes to that VM's session;
-# `{"command":"list"}` / `{"command":"state"}` list VMs; `stop`/`restart` take vm_id.
+# ---- control daemon (default `serve` mode: isolated leader) ----
+# `ehyp serve --listen 127.0.0.1:8080` is a control daemon: one leader manages N isolated VM
+# children keyed by vm_id. `--config machine.toml` launches one VM at startup (id `default`, or
+# `--vm-id ID`); without `--config` the leader starts empty. Add VMs with
+# `POST /api/command {"command":"launch","vm_id":"vm1","config":"..."}`; each child binds its OWN
+# unix ingress socket (<base>/<vm_id>/ingress.sock) and its config's [agent] forward is set to it
+# automatically, so guests never share host port 47590. A launch request may also carry
+# `"agent_listen"`, `"ctrl_listen"` and `"ctrl_token"`. `{"command":"agent","vm_id":"vm1",...}`
+# routes to that VM's session; `{"command":"list"}` lists VMs; with one VM (or `default`) `vm_id`
+# may be omitted, otherwise `state` without vm_id returns a summary. `stop`/`restart` take vm_id.
+# The bare in-process single-VM daemon is `ehyp serve --standalone --config machine.toml` (a
+# startup config is required; fault isolation is lost). `--fork`/`--multi` are deprecated no-ops.
 
 # ---- optional services ----
 [share]

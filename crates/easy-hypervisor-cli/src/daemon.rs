@@ -39,7 +39,7 @@ mod wire;
 use wire::{agent_cmd_standalone, base64, json_str, now_secs, respond};
 mod fork;
 #[cfg(feature = "agent-protocol")]
-use fork::{dispatch_fork, dispatch_multi};
+use fork::dispatch_multi;
 
 /// Shared control handles for one running VM. Cheap to clone into the HTTP threads.
 pub(crate) struct VmControl {
@@ -110,12 +110,22 @@ fn clear_current() {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-// ---- fork backend: the VM runs in an isolated CHILD process (serve --fork) --------------------
+// ---- isolated-VM leader (default `serve` mode) ----------------------------------------------
 //
-// When `serve --fork` is used, the leader does NOT own an in-process VM. Instead it supervises a
-// child `run` process (same logic as `supervise`) and routes VM commands to it over the child's
-// unix sockets. This gives the HTTP control plane FAULT ISOLATION: a VM/device crash cannot take
-// down the daemon. The in-process path (no --fork) is completely untouched.
+// By default `serve` is a leader that does NOT own an in-process VM: it manages one or N isolated
+// `run` children keyed by `vm_id` (supervisor thread + `run` process per VM). A `--config` given at
+// startup becomes the initial VM (id `default` unless `--vm-id` is set); without `--config` the
+// leader starts empty and VMs are added with `{"command":"launch","vm_id":...}`. The bare
+// in-process single-VM daemon is requested with `serve --standalone --config ...`.
+//
+// Each VM has an id (caller-chosen, e.g. "vm1"); the leader keeps a map id -> ForkBackend (child
+// supervisor pid + its sockets under <base>/<id>/). Commands carry an optional `vm_id`:
+//   launch  -> spawn a NEW supervised child for that id (fails if it already exists)
+//   state   -> that VM's state; if no vm_id (and several VMs), a summary of all VMs
+//   stop    -> stop that VM's child
+//   agent   -> relay to that VM's agent.sock
+// When only one VM exists (or the `default` id exists), commands without `vm_id` target it, so
+// single-VM workflows (`serve --config ...` + `agent`/`stop`) work unchanged.
 pub(crate) struct ForkBackend {
     /// The `agent.sock` exposed by the child (data-plane reverse-agent interface). Kept for
     /// diagnostics; agent requests are relayed through the supervisor because on Windows the
@@ -124,27 +134,16 @@ pub(crate) struct ForkBackend {
     pub agent_sock: String,
     /// The `supervise.sock` exposed by the supervisor (state/restart/stop).
     pub ctrl_sock: String,
-    /// In-leader supervisor handle (current `run` pid, stop flag). In `--fork`/`--multi` the
-    /// leader runs the supervision loop itself and forks `run` directly, so there is no separate
-    /// `supervise` process to signal.
+    /// In-leader supervisor handle (current `run` pid, stop flag). The leader runs the supervision
+    /// loop itself and forks `run` directly, so there is no separate `supervise` process.
     pub handle: crate::supervisor::Handle,
 }
-static FORK: Mutex<Option<Arc<ForkBackend>>> = Mutex::new(None);
-
-// ---- multi-VM registry: one leader manages N isolated VM children (each a supervise process) ------
-//
-// Enabled by `serve --multi`. Each VM has an id (caller-chosen, e.g. "vm1"); the leader keeps a map
-// id -> ForkBackend (child supervisor pid + its sockets under <base>/<id>/). Commands carry a `vm_id`;
-//   launch  -> spawn a NEW supervise child for that id (fails if it already exists)
-//   state   -> that VM's state; if no vm_id, a summary of all VMs
-//   stop    -> stop that VM's child
-//   agent   -> relay to that VM's agent.sock
-// This is the practical subset of OpenVMM's multi-VM model: one leader, N VM subprocesses, per-VM
-// fault isolation — WITHOUT the distributed mesh/leader-election machinery (single host).
 static MULTI: Mutex<Option<Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>>>> =
     Mutex::new(None);
-/// Base dir for per-VM work dirs in multi mode (e.g. /tmp/easy-hypervisor-multi).
+/// Base dir for per-VM work dirs (e.g. /tmp/easy-hypervisor-multi).
 static MULTI_BASE: Mutex<Option<String>> = Mutex::new(None);
+/// Default VM id for a startup `--config` (and for `launch` requests that omit `vm_id`).
+pub(crate) const DEFAULT_VM_ID: &str = "default";
 
 pub(crate) fn enable_multi(base_dir: Option<String>) {
     let map = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -168,12 +167,35 @@ pub(crate) fn multi_base() -> String {
         })
 }
 
-/// Install the fork backend (`serve --fork`). Once set, dispatch routes VM commands to the child.
-pub(crate) fn set_fork_backend(b: Option<Arc<ForkBackend>>) {
-    *FORK.lock().unwrap_or_else(|e| e.into_inner()) = b;
-}
-fn fork_backend() -> Option<Arc<ForkBackend>> {
-    FORK.lock().unwrap_or_else(|e| e.into_inner()).clone()
+/// Launch a VM child from a config file for the default isolated `serve` mode (the initial
+/// `--config` VM). Returns the assigned vm_id on success. If `agent_listen` is given it is passed
+/// to the child as the guest-facing reverse-agent address; otherwise a per-VM unix/TCP ingress
+/// socket under the config's work_dir is used and the config's default `[agent] forward` is
+/// rewritten to it.
+pub(crate) fn launch_from_file(
+    vm_id: &str,
+    path: &str,
+    agent_listen: Option<&str>,
+    agent_token: &str,
+    ctrl_listen: Option<&str>,
+    ctrl_token: &str,
+) -> Result<(), String> {
+    let map = match multi_map() {
+        Some(m) => m,
+        None => return Err("isolated leader not enabled".into()),
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read config {path}: {e}"))?;
+    fork::launch_child(
+        &map,
+        vm_id,
+        &text,
+        fork::LaunchMode::StartupFile {
+            agent_listen: agent_listen.map(|s| s.to_string()),
+            agent_token: agent_token.to_string(),
+            ctrl_listen: ctrl_listen.map(|s| s.to_string()),
+            ctrl_token: ctrl_token.to_string(),
+        },
+    )
 }
 
 impl Daemon {
@@ -349,9 +371,10 @@ fn handle_conn_inner(s: &mut TcpStream) -> std::io::Result<()> {
     match (method, path) {
         ("GET", "/healthz") => respond(s, 200, "text/plain", b"ok\n"),
         ("GET", "/api/state") | ("GET", "/api/status") => {
-            // Fork mode: report the child's state; else the in-process VM slot.
-            let st = if let Some(fb) = fork_backend() {
-                dispatch_fork(&fb, "state", &serde_json::json!({"command":"state"}))
+            // Isolated leader mode (default): report the child's state; else the in-process slot
+            // used by `--standalone`.
+            let st = if multi_map().is_some() {
+                dispatch_multi("state", &serde_json::json!({"command":"state"}))
             } else {
                 match current() {
                     Some(c) => state_json(&c),
@@ -396,7 +419,7 @@ fn handle_conn_inner(s: &mut TcpStream) -> std::io::Result<()> {
 }
 
 /// Serve the unified EHYP-IPC/1 local control endpoint for the leader process (fault-isolated
-/// `serve --fork` / `serve --multi`). Every local control-plane operation goes through the same
+/// isolated leader / `--standalone`). Every local control-plane operation goes through the same
 /// JSON payloads the HTTP `/api/command` compatibility layer uses (`dispatch`), so both surfaces
 /// stay in lockstep; requests are multiplexed on one connection with ids and cancellation handled
 /// by `ipc::serve`.
@@ -571,15 +594,10 @@ fn launch_vm(req: &serde_json::Value) -> String {
 
 fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String {
     let cmd = req.get("command").and_then(|c| c.as_str()).unwrap_or("");
-    // MULTI-VM MODE: one leader, N isolated VM children keyed by `vm_id`. Checked first.
+    // ISOLATED LEADER MODE (the default `serve`): one leader, one or N supervised VM children keyed
+    // by `vm_id`. Short-circuits the in-process path entirely, which is only used by `--standalone`.
     if multi_map().is_some() {
         return dispatch_multi(cmd, req);
-    }
-    // FORK MODE: the VM runs in an isolated child. Route everything to the child's unix sockets so the
-    // daemon (this process) stays alive even if the VM crashes. This is checked FIRST and short-circuits
-    // the in-process path entirely (which is only used without --fork).
-    if let Some(fb) = fork_backend() {
-        return dispatch_fork(&fb, cmd, req);
     }
     let ok = |extra: &str| format!("{{\"ok\":true{extra}}}");
     let err = |m: &str| format!("{{\"ok\":false,\"error\":{}}}", json_str(m));
@@ -895,6 +913,11 @@ fn state_absent() -> String {
     "{\"status\":\"not_started\",\"qemu\":{\"running\":false}}".to_string()
 }
 
+/// `state_absent` for the isolated-leader dispatch module.
+pub(crate) fn state_absent_pub() -> String {
+    state_absent()
+}
+
 fn state_json(ctl: &Arc<VmControl>) -> String {
     let running = ctl.running.load(Ordering::SeqCst);
     let status = if running { "running" } else { "finished" };
@@ -1189,5 +1212,43 @@ mod tests {
         assert!(r.payload_str().contains("no such vm_id"));
         // Normalize state so later tests in this process see fork-mode (no leak of the multi flag).
         *multi_map().unwrap().lock().unwrap() = Default::default();
+    }
+
+    #[test]
+    fn resolve_vm_defaults_and_ambiguity() {
+        // Pure registry logic over fake backends (no child is spawned).
+        fn fb() -> Arc<ForkBackend> {
+            Arc::new(ForkBackend {
+                agent_sock: String::new(),
+                ctrl_sock: String::new(),
+                handle: crate::supervisor::Handle {
+                    pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                    stop: Arc::new(AtomicBool::new(false)),
+                },
+            })
+        }
+        let map: Arc<Mutex<std::collections::HashMap<String, Arc<ForkBackend>>>> =
+            Arc::new(Mutex::new(Default::default()));
+        let req = |id: &str| serde_json::json!({"vm_id": id});
+        // Empty: no vm_id is an error ("not started"); explicit id is "no such vm_id".
+        let e = fork::resolve_vm(&map, &req("")).err().unwrap();
+        assert!(e.contains("no VM running"), "{e}");
+        let e = fork::resolve_vm(&map, &req("nope")).err().unwrap();
+        assert!(e.contains("no such vm_id"), "{e}");
+        // A single VM is addressed implicitly by commands without vm_id.
+        map.lock().unwrap().insert("vm1".into(), fb());
+        assert_eq!(fork::resolve_vm(&map, &req("")).unwrap().0, "vm1");
+        assert_eq!(fork::resolve_vm(&map, &req("vm1")).unwrap().0, "vm1");
+        // The startup `default` VM wins over a second VM when vm_id is omitted.
+        map.lock().unwrap().insert("default".into(), fb());
+        map.lock().unwrap().insert("vm2".into(), fb());
+        assert_eq!(fork::resolve_vm(&map, &req("")).unwrap().0, "default");
+        // Without `default`, several VMs make an omitted vm_id ambiguous.
+        map.lock().unwrap().remove("default");
+        map.lock().unwrap().insert("vm3".into(), fb());
+        let e = fork::resolve_vm(&map, &req("")).err().unwrap();
+        assert!(e.contains("vm_id is required"), "{e}");
+        // Explicit id still works with many VMs.
+        assert_eq!(fork::resolve_vm(&map, &req("vm3")).unwrap().0, "vm3");
     }
 }

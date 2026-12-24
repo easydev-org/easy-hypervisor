@@ -6,7 +6,7 @@ mod imp {
     //!
     //! Two entry points share the same implementation:
     //!   * `run_blocking` — the standalone `ehyp supervise` subcommand (supervisor + child = 2 procs);
-    //!   * `spawn` — used by `serve --fork` and `serve --multi` to run the supervisor in a thread of
+    //!   * `spawn` — used by the default isolated `serve` to run the supervisor in a thread of
     //!     the leader process. The leader then forks `run` directly (leader → run = 2 procs instead of
     //!     leader → supervise → run = 3), while keeping the same control socket and fault isolation.
 
@@ -66,6 +66,10 @@ mod imp {
         pub max_restarts: u32,
         pub agent_listen: Option<String>,
         pub agent_token: String,
+        /// Optional per-VM ehctrl WebSocket listen address / CONTROL token, forwarded to the
+        /// child `run` (which starts the listener for its own devices).
+        pub ctrl_listen: Option<String>,
+        pub ctrl_token: String,
     }
 
     /// True when this supervision loop IS the process (`ehyp supervise`): `stop` marks the
@@ -102,6 +106,9 @@ mod imp {
         /// Current child control endpoint (regenerated per child spawn on Windows so a hot
         /// respawn never collides with a TIME_WAIT socket from the previous child's listener).
         pub(crate) run_sock: Arc<Mutex<String>>,
+        /// Per-VM ehctrl endpoint forwarded to every child spawn (`--ctrl-listen`/`--ctrl-token`).
+        pub(crate) ctrl_listen: Option<String>,
+        pub(crate) ctrl_token: String,
         /// Current child agent endpoint (same per-spawn regeneration on Windows).
         pub(crate) agent_sock: Arc<Mutex<String>>,
         pub(crate) hot_snap: String,
@@ -120,7 +127,7 @@ mod imp {
         Ok(())
     }
 
-    /// Leader-thread mode (`serve --fork` / `serve --multi`): bind the control socket synchronously so
+    /// Leader-thread mode (default isolated `serve`): bind the control socket synchronously so
     /// clients can connect immediately, then run the supervision loop on a background thread.
     pub(crate) fn spawn(opts: Options) -> anyhow::Result<Handle> {
         let (shared, path) = setup(opts)?;
@@ -175,6 +182,8 @@ mod imp {
             config_path: opts.config_path.clone(),
             agent_listen: opts.agent_listen.clone(),
             agent_token: opts.agent_token.clone(),
+            ctrl_listen: opts.ctrl_listen.clone(),
+            ctrl_token: opts.ctrl_token.clone(),
         };
         let state_i = state.clone();
         let stop_i = shared.stop.clone();
@@ -292,6 +301,8 @@ mod imp {
             config_path: path,
             agent_listen,
             agent_token,
+            ctrl_listen,
+            ctrl_token,
         } = shared;
         // Supervision loop: (re)spawn the child, wait; relaunch on crash up to max_restarts.
         let mut backoff_ms: u64 = 100;
@@ -346,6 +357,13 @@ mod imp {
                 cmd.arg("--agent-listen").arg(al);
                 if !agent_token.is_empty() {
                     cmd.arg("--agent-token").arg(&agent_token);
+                }
+            }
+            // Per-VM ehctrl endpoint (WebSocket /ctrl + UI /ctrl-ui), owned by the child.
+            if let Some(cl) = &ctrl_listen {
+                cmd.arg("--ctrl-listen").arg(cl);
+                if !ctrl_token.is_empty() {
+                    cmd.arg("--ctrl-token").arg(&ctrl_token);
                 }
             }
             let mut child = match cmd.spawn() {
@@ -459,6 +477,8 @@ mod tests {
             max_restarts: 2,
             agent_listen: None,
             agent_token: String::new(),
+            ctrl_listen: None,
+            ctrl_token: String::new(),
         })
         .unwrap();
         assert_eq!(sock, crate::ipc::workdir_endpoint(&dir.display().to_string(), "supervise.sock"));
@@ -498,6 +518,8 @@ mod tests {
             max_restarts: 1,
             agent_listen: None,
             agent_token: String::new(),
+            ctrl_listen: None,
+            ctrl_token: String::new(),
         })
         .unwrap();
         assert_eq!(sock, ep);

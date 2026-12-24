@@ -602,7 +602,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "WHPX q35/OVMF EFI-STUB LINUX PASS: Alpine kernel booted via OVMF, guest printed EHYP_SMOKE_OK"
 
-      - name: "Windows serve --fork and --multi: HTTP control plane, fault-isolated child, hot restart"
+      - name: "Windows serve: default isolated leader (startup --config + launch), hot restart, list/state/stop"
         shell: pwsh
         run: |
           function Get-FreePort {
@@ -641,7 +641,7 @@ jobs:
             return 0
           }
 
-          # ---------- serve --fork: single VM in an isolated child, HTTP API in the leader ----------
+          # ---------- default serve mode: startup --config -> isolated VM child, HTTP API in the leader ----------
           $wd = "C:\ehyp-run-servefork"
           New-Item -ItemType Directory -Force -Path "$wd\work" | Out-Null
           $toml = @"
@@ -661,7 +661,7 @@ jobs:
           Set-Content -Path "$wd\m.toml" -Value $toml -Encoding Ascii
           $port = Get-FreePort
           $base = "http://127.0.0.1:$port"
-          $srv = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("serve","--config","$wd\m.toml","--listen","127.0.0.1:$port","--fork") `
+          $srv = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("serve","--config","$wd\m.toml","--listen","127.0.0.1:$port") `
                 -RedirectStandardOutput "$wd\sup.out" -RedirectStandardError "$wd\sup.err" -PassThru -NoNewWindow
           $pass1 = $false
           try {
@@ -695,7 +695,7 @@ jobs:
                     Write-Host "FORK FAIL: EHYP_HOT_OK re-appeared after restart (cold boot)"
                   } else {
                     $pass1 = $true
-                    Write-Host "WHPX SERVE --FORK PASS: HTTP control plane + isolated child + hot restart (tick $pre -> $post)"
+                    Write-Host "WHPX SERVE DEFAULT ISOLATED PASS: HTTP control plane + isolated child + hot restart (tick $pre -> $post)"
                   }
                 }
               }
@@ -709,15 +709,15 @@ jobs:
           if (Test-Path "$wd\sup.out") { Get-Content "$wd\sup.out" -Tail 20 }
           Write-Host "--- servefork sup.err (tail) ---"
           if (Test-Path "$wd\sup.err") { Get-Content "$wd\sup.err" -Tail 20 }
-          if (-not $pass1) { Write-Error "WHPX serve --fork smoke failed"; exit 1 }
+          if (-not $pass1) { Write-Error "WHPX serve default isolated smoke failed"; exit 1 }
 
-          # ---------- serve --multi: one leader, per-VM child, launch/list/state/stop by vm_id ----------
+          # ---------- default serve mode with no --config: launch per-VM child, list/state/stop by vm_id ----------
           $wdm = "C:\ehyp-run-servemulti"
           New-Item -ItemType Directory -Force -Path "$wdm" | Out-Null
           $portm = Get-FreePort
           $basem = "http://127.0.0.1:$portm"
           $env:EHYP_MULTI_BASE = "$wdm"
-          $srvm = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("serve","--listen","127.0.0.1:$portm","--multi") `
+          $srvm = Start-Process -FilePath "target\release\ehyp.exe" -ArgumentList @("serve","--listen","127.0.0.1:$portm") `
                  -RedirectStandardOutput "$wdm\sup.out" -RedirectStandardError "$wdm\sup.err" -PassThru -NoNewWindow
           $pass2 = $false
           try {
@@ -766,7 +766,7 @@ jobs:
                   $str = Http-Json "POST" "$basem/api/command" '{"command":"stop","vm_id":"vm1"}'
                   Write-Host "multi stop: $($str | ConvertTo-Json -Compress -Depth 5)"
                   $pass2 = $true
-                  Write-Host "WHPX SERVE --MULTI PASS: launch vm1 (isolated child) + virtio-net/slirp + state/list/stop"
+                  Write-Host "WHPX SERVE DEFAULT LAUNCH PASS: launch vm1 (isolated child) + virtio-net/slirp + state/list/stop"
                 }
               } finally {
                 if (-not $echo.HasExited) { try { $echo.Kill() } catch {} }
@@ -780,7 +780,7 @@ jobs:
           if (Test-Path "$wdm\sup.out") { Get-Content "$wdm\sup.out" -Tail 25 }
           Write-Host "--- servemulti sup.err (tail) ---"
           if (Test-Path "$wdm\sup.err") { Get-Content "$wdm\sup.err" -Tail 25 }
-          if (-not $pass2) { Write-Error "WHPX serve --multi smoke failed"; exit 1 }
+          if (-not $pass2) { Write-Error "WHPX serve default launch smoke failed"; exit 1 }
 
       - name: "Windows virtio-net DHCP + DNS via slirp (udhcpc lease 10.0.2.15/24, resolve through 10.0.2.3)"
         shell: pwsh

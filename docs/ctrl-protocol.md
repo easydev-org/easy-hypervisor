@@ -1,6 +1,7 @@
 # easy-hypervisor 云桌面控制协议（`ehctrl` / `ech://`）
 
-> 状态：**M1 + M3 + M4 已合并到 main（2026-12-24）**；M1 = raw BGRA + 输入/截图/鉴权，M3 = OpenH264 Annex-B + WebCodecs 解码（feature `ctrl-h264`，启用后只发 H.264，不做 raw 回退），M4 = virtio-snd PCM tap + Opus（feature `ctrl-opus`）+ WebAudio（默认开启）；无 token 时 auth 关闭、连接即 CONTROL。CLI：`--ctrl-listen`/`--ctrl-token`（`run`/`serve`）或 `[display] ctrl` / `ctrl_token`（`run`/`serve`/`--fork`/`supervise` 子进程）；VNC 保留为兼容回退。目标：为 ehyp 设计一个全新的云桌面（远程显示 +
+> 状态：**M1 + M3 + M4 已合并到 main（2026-12-24）**；M1 = raw BGRA + 输入/截图/鉴权，M3 = OpenH264 Annex-B + WebCodecs 解码（feature `ctrl-h264`，启用后只发 H.264，不做 raw 回退），M4 = virtio-snd PCM tap + Opus（feature `ctrl-opus`）+ WebAudio（默认开启）；无 token 时 auth 关闭、连接即 CONTROL。CLI：`--ctrl-listen`/`--ctrl-token`（`run`/`serve`）或 `[display] ctrl` / `ctrl_token`（`run`/`supervise` 子进程/默认隔离 `serve` 的 VM 子进程/`--standalone`），
+或 `launch` 请求里的 `ctrl_listen`/`ctrl_token`；VNC 保留为兼容回退。目标：为 ehyp 设计一个全新的云桌面（远程显示 +
 > 声音 + 输入 + 控制）协议，取代 VNC（RFB 3.8）作为默认远程桌面通道，同时保留 VNC 兼容作为
 > 可选回退。
 >
@@ -296,7 +297,7 @@ client                              server (ehyp daemon / VMM)
 **统一到“VMM 设备”的要点**（与用户要求一致）：
 - 所有远端显示/声音/输入后端都从 `Devices`/`VmControl` 取，**不在 guest 内运行 easystream 类
   daemon**；同一个 `ehyp` 二进制既是 VMM 也是流媒体服务器。
-- 由于 xHCI/input/framebuffer 都是 per-VM 的（`VmControl` 持有），多 VM（`--multi`）天然隔离：
+- 由于 xHCI/input/framebuffer 都是 per-VM 的（`VmControl` 持有），多 VM（默认隔离 leader）天然隔离：
   每个 VM 的 WS 会话只读它自己的 `fb/hid/input`。
 - 复用现有 `defer::EventSignal` 作为“帧变化/音频数据”唤醒：设备完成/帧发布时 signal，服务端
   pump 任务（tokio task）`select!` 等待，不忙等。
