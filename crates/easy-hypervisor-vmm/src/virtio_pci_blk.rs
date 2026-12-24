@@ -842,12 +842,17 @@ impl VirtioPciBlk {
                     self.driver_features = (self.driver_features & 0xffff_ffff) | ((word as u64) << 32);
                 }
                 if self.driver_features & (1u64 << 34) != 0 {
+                    let mut any = false;
                     for q in self.queues.iter_mut() {
                         if !q.packed {
                             q.packed = true;
                             q.avail_idx = 0; q.avail_wrap = true;
                             q.used_idx = 0; q.used_wrap = true;
+                            any = true;
                         }
+                    }
+                    if any {
+                        tracing::info!("virtio-pci-blk: VIRTIO_F_RING_PACKED negotiated");
                     }
                 }
             }
