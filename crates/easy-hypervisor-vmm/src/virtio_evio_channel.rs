@@ -209,19 +209,6 @@ impl VirtioEvioChannelCore {
         }
     }
 
-    fn host_hdr(&self, c: &Conn, op: u16, len: u32) -> EvioHdr {
-        EvioHdr {
-            magic: EVIO_MAGIC,
-            version: EVIO_VERSION,
-            op,
-            rsvd: 0,
-            channel: c.channel,
-            flags: 0,
-            len,
-            seq: self.seq.get(&c.channel).copied().unwrap_or(0),
-            credit: BUF_ALLOC.saturating_sub(c.rx_cnt),
-        }
-    }
 
     fn queue_frame(&mut self, channel: u32, op: u16, payload: Vec<u8>) {
         let seq = self.next_seq(channel);
