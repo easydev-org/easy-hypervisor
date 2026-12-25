@@ -119,10 +119,6 @@ impl MicroVm {
         let mut pc_fb_mem: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>> = None;
         let mut pc_fb_alt: Option<(std::sync::Arc<vm_memory::GuestMemoryMmap>, u64)> = None;
         const PC_FB_PADDR: u64 = 0xC000_0000;
-        // `ramfb` (macOS WindowServer / virtio-vga) allocates a separate RAM-backed BAR0 at
-        // 0xC0000000 (+ an alternate window for XNU). stdvga without `ramfb` instead aliases its
-        // one host LFB into KVM slots at both addresses firmware programs BAR0 to (0xFD000000 for
-        // SeaBIOS, 0xC0000000 for OVMF) — see the stdvga branch below.
         if let Some(disp) = config.display.as_ref().filter(|d| d.ramfb) {
             let fb_size: u64 = if disp.device == DisplayDevice::Stdvga {
                 16 * 1024 * 1024
@@ -629,27 +625,21 @@ impl MicroVm {
                                 // space so pixel writes are plain memory stores (zero exits).
                                 {
                                     let (lfb_ptr, lfb_len) = v.lfb_region();
-                                    // Map the same host LFB at BOTH addresses firmware programs BAR0 to:
-                                    // SeaBIOS puts stdvga's BAR0 at 0xFD000000, OVMF at 0xC0000000. A guest
-                                    // that writes to a BAR0 address without a RAM slot goes through KVM's
-                                    // MMIO emulator, which does not decode 32-byte AVX non-temporal stores
-                                    // (vmovntdq -> #UD; OpenIndiana's illumosfb dies with SIGILL). Aliasing
-                                    // one LFB into two KVM slots makes both firmware layouts plain RAM.
-                                    for (slot, gpa) in [(30u32, 0xFD00_0000u64), (29u32, PC_FB_PADDR)] {
-                                        if lfb_ptr == 0 || gpa < mem_size || gpa + lfb_len > firmware::FIRMWARE_BASE {
-                                            continue;
-                                        }
+                                    const LFB_GPA: u64 = 0xFD00_0000;
+                                    if lfb_ptr != 0 && LFB_GPA >= mem_size {
                                         let region = hv::MemorySlot {
-                                            slot,
-                                            guest_phys_addr: gpa,
+                                            slot: 30,
+                                            guest_phys_addr: LFB_GPA,
                                             memory_size: lfb_len,
                                             userspace_addr: lfb_ptr,
                                             flags: 0,
                                         };
                                         match vm.set_memory_slot(region) {
-                                            Ok(()) => tracing::info!(gpa = format!("{:#x}", gpa), len = lfb_len, "VGA LFB mapped as KVM memory region"),
-                                            Err(e) => tracing::warn!(%e, gpa = format!("{:#x}", gpa), "VGA LFB KVM mapping failed; falling back to MMIO exits"),
+                                            Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region"),
+                                            Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed; falling back to MMIO exits"),
                                         }
+                                    } else if LFB_GPA < mem_size {
+                                        tracing::warn!(mem_size, "VGA LFB overlaps guest RAM; keeping MMIO path");
                                     }
                                 }
                                 v
@@ -1679,23 +1669,18 @@ impl MicroVm {
                         pc_display_fb = Some(vga.fb());
                         {
                             let (lfb_ptr, lfb_len) = vga.lfb_region();
-                            // Same dual mapping as the UEFI path below: SeaBIOS programs BAR0 at
-                            // 0xFD000000 and OVMF at 0xC0000000, so alias the one host LFB into
-                            // both KVM slots (see the non-ramfb stdvga branch for why).
-                            for (slot, gpa) in [(30u32, 0xFD00_0000u64), (29u32, 0xC000_0000)] {
-                                if lfb_ptr == 0 || gpa < mem_size || gpa + lfb_len > firmware::FIRMWARE_BASE {
-                                    continue;
-                                }
+                            const LFB_GPA: u64 = 0xFD00_0000;
+                            if lfb_ptr != 0 && LFB_GPA >= mem_size {
                                 let region = hv::MemorySlot {
-                                    slot,
-                                    guest_phys_addr: gpa,
+                                    slot: 30,
+                                    guest_phys_addr: LFB_GPA,
                                     memory_size: lfb_len,
                                     userspace_addr: lfb_ptr,
                                     flags: 0,
                                 };
                                 match vm.set_memory_slot(region) {
-                                    Ok(()) => tracing::info!(gpa = format!("{:#x}", gpa), len = lfb_len, "VGA LFB mapped as KVM memory region (uefi path)"),
-                                    Err(e) => tracing::warn!(%e, gpa = format!("{:#x}", gpa), "VGA LFB KVM mapping failed (uefi path)"),
+                                    Ok(()) => tracing::info!(gpa = format!("{:#x}", LFB_GPA), len = lfb_len, "VGA LFB mapped as KVM memory region (uefi path)"),
+                                    Err(e) => tracing::warn!(%e, "VGA LFB KVM mapping failed (uefi path)"),
                                 }
                             }
                         }
