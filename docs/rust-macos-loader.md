@@ -149,6 +149,56 @@ What was needed beyond the upstream loader to boot the `macos14-slim` kernel col
    IOKitBSDInit match on the IOMedia UUID (GPT partition GUID) instead of `/chosen/boot-uuid`;
    for APFS boots leave `root-matching` out and set `boot-uuid` + `apfs-preboot-uuid`.
 
+## 6. Root causes found and fixed (2026-12-25)
+
+The earlier "GPT/partition probe" theory was wrong: `IOGUIDPartitionScheme::scan()` succeeds and
+`probe` returns `this`; the storage stack only stalls because the kernel bootstrap thread is dead.
+
+1. **`/options` must not be pre-created in the device tree.** `AppleEFINVRAM::start()` fails if
+   `IORegistryEntry::fromPath("/options")` already exists (it creates and registers `/options`
+   itself). Without `AppleEFINVRAM`, `IOPlatformExpert::registerNVRAMController()` never runs,
+   `publishPlatformUUIDAndSerial()` never publishes `IOPlatformUUID`, and
+   `KLDBootstrap::~KLDBootstrap()` blocks forever in `waitForService()` during
+   `OSKext::removeKextBootstrap()`. That stalled `machine_lockdown`/`bsd_init`, so `IOBSD` was
+   never published and `IOMediaBSDClient` stalled in `checkResources()` forever. Remove the
+   `/options` node from `dt_build()` (platform UUID comes from `/efi/platform/system-id`).
+2. **`/chosen/root-snapshot-name`.** APFS on macOS 14 mounts a sealed snapshot named
+   `com.apple.os.update-<hash>`; `boot.efi` reads it from the Preboot volume. The loader accepts
+   `root-snapshot-name=<name>` in boot-args and emits it on `/chosen` (full Preboot parsing TODO).
+3. **ARV root hash + manifest.** APFS `authenticate_efi_forwarded_roothash` needs
+   `boot_args->arvRootHashStart/Size` and `arvManifestStart/Size`. The loader reads
+   `\EFI\BOOT\arv_root_hash` and `\EFI\BOOT\arv_manifest` (extracted from Preboot
+   `usr/standalone/OS.dmg.root_hash` and `OS.dmg.root_hash.x86legacyap.im4m`) and fills the
+   `boot_args` fields.
+4. **Apple Secure Boot NVRAM variables.** AppleImage4 evaluates the image4 manifest against
+   `94B73556-2197-4702-82A8-3E1337DAFBFB:ApBoardID`, `ApChipID`, `ApECID`, `CertificateEpoch`,
+   `ApSecurityDomain`, `ApProductionStatus`, `ApSecurityMode`, `EffectiveProductionStatus`,
+   `EffectiveSecurityMode`, `MixNMatchPreventionStatus`, `CryptoDigestMethod`,
+   `HardwareModel`, `InternalUseOnlyUnit`. The loader's `nvram_sb.c` bootstraps the generic x86
+   (`x86legacy`) values exactly like `boot.efi` (ECID from the Apple vendor `system-id` variable).
+5. **`ForceSecureBootScheme`.** The AppleImage4 chip-select function must return `__img4_chip_x86`
+   (OpenCore's `ForceSecureBootScheme=True`). Without it macOS picks
+   `CHIP_CRYPTEX1_BOOT_X86`, whose CPRO odometer query fails (`CPRO: 2`) and cryptex grafting is
+   rejected with `MACH Reboot`. Patch `_img4_chip_select_effective_ap` to
+   `lea rax,[rip+__img4_chip_x86]; ret` (KC file offset `0x1840b7a`, 8 bytes
+   `48 8d 05 37 33 02 00 c3`).
+6. **EFI runtime services must be callable from XNU.** `SetVirtualAddressMap` must be invoked via
+   `uefi_call_wrapper` (ms_abi), the runtime `VirtualStart` values must be kernel VAs
+   (`0xFFFFFF8000000000 | va`), the conventional-memory copy of `EFI_RUNTIME_SERVICES` must be
+   refreshed after SVAM (the firmware patches the original table in place and rewrites
+   `gST->RuntimeServices`), its function pointers translated and its header CRC32 recomputed.
+   Otherwise every runtime service fails (`AppleEFINVRAM` cannot enumerate/read variables,
+   `Bad EFI runtime table checksum`, or a page fault in `getNextVariableName`).
+
+With these fixes the slim KC boots **without OpenCore and without any KC patch other than the
+AppleImage4 chip-select byte patch** to `launchd` (`Early boot complete. Continuing system boot.`),
+APFS mounts the sealed root snapshot, cryptexes graft successfully and no panic occurs. The
+remaining gap for a desktop is display/GPU: with `-display none` + OVMF the Bochs VGA framebuffer
+is probed (`AppleBochVGAFB::start`), but no `WindowServer`/`loginWindow`/`IOConsoleUsers` session
+appears on the serial log (the same is true of the OpenCore reference run in qemu). Next: a
+graphics device/driver combination that gives `WindowServer` a display (virtio-gpu, stdvga with
+QEMU display, or ehyp's GPU), then Shape B (in-VMM loader, no OVMF).
+
 Result: the slim KC boots to XNU **without OpenCore** and gets as far as ACPI setup, NVMe/virtio-blk
 enumeration and kext loading (AppleKeyStore, AppleSSE, AppleCredentialManager, CoreAnalyticsHub,
 AppleLockdownMode, IONVMeFamily, APFS module). The remaining gap is the storage stack: both the

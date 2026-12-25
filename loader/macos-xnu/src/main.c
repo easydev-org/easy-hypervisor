@@ -248,6 +248,10 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
 
   log_info(L"XNU EFI loader start\r\n");
 
+  /* Apple Secure Boot NVRAM variables are normally written by boot.efi.
+   * AppleImage4 needs them to validate the system volume's image4 manifest. */
+  app_bootstrap_secure_boot_nvram(&ctx);
+
   {
     EFI_LOADED_IMAGE *li = NULL;
     if (!EFI_ERROR(app_get_loaded_image(&ctx, &li)))
@@ -503,10 +507,59 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
   //  }
   //}
 
+  /* ARV root hash + manifest (normally extracted by boot.efi from the
+   * Preboot volume) are needed by APFS to authenticate a sealed system
+   * snapshot.  Load them from the ESP if present; their physical addresses go
+   * into boot_args. */
+  {
+    FileBuffer arv = {0};
+    if (!EFI_ERROR(file_read_all_from_any_volume(
+            &ctx, L"\\EFI\\BOOT\\arv_root_hash", &arv, NULL)) && arv.size > 0) {
+      EFI_PHYSICAL_ADDRESS pages = 0xFFFFFFFFULL;
+      UINTN npages = (arv.size + EFI_PAGE_SIZE - 1) >> EFI_PAGE_SHIFT;
+      status = uefi_call_wrapper(ctx.bs->AllocatePages, 4, AllocateMaxAddress,
+                                 EfiReservedMemoryType, npages, &pages);
+      if (!EFI_ERROR(status)) {
+        CopyMem((VOID *)(UINTN)pages, arv.data, arv.size);
+        ctx.arv_root_hash_phys = pages;
+        ctx.arv_root_hash_size = arv.size;
+        log_info(L"ARV: root hash at 0x%lx size %lu\r\n",
+                 (UINT64)pages, (UINT64)arv.size);
+      } else {
+        log_error(L"ARV: root hash alloc failed: %r\r\n", status);
+      }
+      file_free(&ctx, &arv);
+    }
+    if (!EFI_ERROR(file_read_all_from_any_volume(
+            &ctx, L"\\EFI\\BOOT\\arv_manifest", &arv, NULL)) && arv.size > 0) {
+      EFI_PHYSICAL_ADDRESS pages = 0xFFFFFFFFULL;
+      UINTN npages = (arv.size + EFI_PAGE_SIZE - 1) >> EFI_PAGE_SHIFT;
+      status = uefi_call_wrapper(ctx.bs->AllocatePages, 4, AllocateMaxAddress,
+                                 EfiReservedMemoryType, npages, &pages);
+      if (!EFI_ERROR(status)) {
+        CopyMem((VOID *)(UINTN)pages, arv.data, arv.size);
+        ctx.arv_manifest_phys = pages;
+        ctx.arv_manifest_size = arv.size;
+        log_info(L"ARV: manifest at 0x%lx size %lu\r\n",
+                 (UINT64)pages, (UINT64)arv.size);
+      } else {
+        log_error(L"ARV: manifest alloc failed: %r\r\n", status);
+      }
+      file_free(&ctx, &arv);
+    }
+  }
+
   status = boot_build_args(&ctx, cmdline, &load_result, &boot_state);
   if (EFI_ERROR(status)) {
     log_error(L"failed to build boot_args: %r\r\n", status);
     return status;
+  }
+
+  if (boot_state.args) {
+    boot_state.args->arvRootHashStart = ctx.arv_root_hash_phys;
+    boot_state.args->arvRootHashSize = ctx.arv_root_hash_size;
+    boot_state.args->arvManifestStart = ctx.arv_manifest_phys;
+    boot_state.args->arvManifestSize = ctx.arv_manifest_size;
   }
 
 #if defined(__aarch64__)

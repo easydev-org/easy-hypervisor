@@ -87,6 +87,12 @@ typedef struct AppContext {
   /* Page-rounded RAMDisk retained through ExitBootServices. */
   EFI_PHYSICAL_ADDRESS ramdisk_phys;
   UINT64 ramdisk_size;
+  /* ARV (Apple Root Verification) blobs from the Preboot volume, passed to
+   * XNU through boot_args so APFS can mount a sealed system snapshot. */
+  EFI_PHYSICAL_ADDRESS arv_root_hash_phys;
+  UINT64 arv_root_hash_size;
+  EFI_PHYSICAL_ADDRESS arv_manifest_phys;
+  UINT64 arv_manifest_size;
 #if defined(__aarch64__)
   /* Release XNU expects the trust-cache EXTRADATA range below the KC. */
   EFI_PHYSICAL_ADDRESS trustcache_phys;

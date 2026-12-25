@@ -923,6 +923,18 @@ EFI_STATUS dt_build(
     }
   }
 
+  /* root-snapshot-name: APFS sealed-snapshot volume name, normally read by
+   * Apple's boot.efi from the Preboot volume (com.apple.os.update-<hash>).
+   * Pass through an explicit boot-arg override; full Preboot parsing is a
+   * later step. */
+  {
+    CHAR8 snap_name[256];
+    if (boot_arg_get_value(boot_args, "root-snapshot-name",
+                           snap_name, sizeof(snap_name))) {
+      dt_prop_str(ctx, chosen, "root-snapshot-name", snap_name);
+    }
+  }
+
   /* boot-file: path to the kernel on the boot volume. */
   dt_prop_str(ctx, chosen, "boot-file", "\\EFI\\BOOT\\kernel");
 
@@ -1377,20 +1389,17 @@ EFI_STATUS dt_build(
   dt_prop_str(ctx, root, "model", "ACPI");
   dt_add_child(ctx, root, chosen);
 
-  /* XNU's IODTPlatformExpert requires the standard NVRAM options node. */
-  {
-    DeviceTreeNode *options = dt_create_node(ctx);
-    dt_prop_str(ctx, options, "name", "options");
-
-    {
-      UINT8 pu[16];
-      BOOLEAN have = smbios_system_uuid(ctx, pu);
-      if (!have && boot_uuid_str[0]) have = uuid_str_to_bytes(boot_uuid_str, pu);
-      if (have) dt_prop(ctx, options, "platform-uuid", pu, sizeof(pu));
-    }
-
-    dt_add_child(ctx, root, options);
-  }
+  /*
+   * NOTE: do NOT create /options here.  Real Apple firmware / boot.efi do not
+   * provide it in the device tree; AppleEFINVRAM::start() explicitly fails if
+   * /options already exists (it expects to create and register the NVRAM node
+   * itself at /options via IORegistryEntry::fromPath("/")).  Without
+   * AppleEFINVRAM, IOPlatformExpert::registerNVRAMController() never runs,
+   * publishPlatformUUIDAndSerial() never publishes IOPlatformUUID, and
+   * KLDBootstrap::~KLDBootstrap() deadlocks in waitForService() during
+   * OSKext::removeKextBootstrap().  Platform UUID is derived from
+   * /efi/platform's system-id property instead.
+   */
 #if defined(__aarch64__)
   dt_add_child(ctx, root, cpus);
 #if !defined(XNU_LOADER_QEMU_VIRT)

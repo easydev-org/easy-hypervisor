@@ -55,6 +55,7 @@ set(SOURCES
   src/jump.S
   src/lowmem.c
   src/macho.c
+  src/nvram_sb.c
   src/serial.c
 )
 

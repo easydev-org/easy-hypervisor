@@ -5,6 +5,7 @@
 #include "uefi/smbios.h"
 
 EFI_STATUS app_init(AppContext *ctx, EFI_HANDLE image, EFI_SYSTEM_TABLE *st);
+EFI_STATUS app_bootstrap_secure_boot_nvram(AppContext *ctx);
 EFI_STATUS app_get_loaded_image(AppContext *ctx, EFI_LOADED_IMAGE **loaded_image);
 EFI_STATUS app_open_self_volume(AppContext *ctx, EFI_FILE_PROTOCOL **root);
 EFI_STATUS app_alloc_pool(AppContext *ctx, UINTN size, VOID **ptr);

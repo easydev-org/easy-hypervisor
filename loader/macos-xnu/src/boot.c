@@ -883,6 +883,17 @@ VOID boot_log_args(BootArgsState *state) {
  * BootServices call, CopyMem here is the loader's own XnuCopyMem.  descriptor
  * records are ~48 bytes; guard against anything larger than the temp buffer.
  */
+static UINT32 boot_crc32(const VOID *buf, UINTN len) {
+  const UINT8 *p = (const UINT8 *)buf;
+  UINT32 crc = 0xFFFFFFFFU;
+  for (UINTN i = 0; i < len; i++) {
+    crc ^= p[i];
+    for (int b = 0; b < 8; b++)
+      crc = (crc >> 1) ^ (0xEDB88320U & (UINT32)(-(INT32)(crc & 1)));
+  }
+  return ~crc;
+}
+
 static VOID boot_sort_memory_map(UINT8 *map, UINTN map_sz, UINTN desc_sz) {
   if (!map || desc_sz == 0)
     return;
@@ -1011,10 +1022,15 @@ EFI_STATUS exit_boot_services_retry(
         if (!(d->Attribute & EFI_MEMORY_RUNTIME))
           continue;
         UINT64 sz = (UINT64)d->NumberOfPages << EFI_PAGE_SHIFT;
-        d->VirtualStart = va_cursor;
+        /* Place runtime mappings in the kernel VA range, like Apple's
+         * boot.efi.  XNU's efi_init maps them at
+         * VM_MIN_KERNEL_ADDRESS | VirtualStart (a no-op here), and the
+         * firmware's own converted data pointers then stay consistent with
+         * the code pointers XNU invokes. */
+        d->VirtualStart = 0xFFFFFF8000000000ULL | va_cursor;
         va_cursor += sz;
 
-        UINT32 vpg = (UINT32)(d->VirtualStart >> EFI_PAGE_SHIFT);
+        UINT32 vpg = (UINT32)((d->VirtualStart & 0x3FFFFFFFULL) >> EFI_PAGE_SHIFT);
         if (vpg < rmin_virt_pg) rmin_virt_pg = vpg;
       }
 
@@ -1033,12 +1049,78 @@ EFI_STATUS exit_boot_services_retry(
       }
       serial_mark((CONST CHAR8 *)"calling SetVirtualAddressMap");
 
-      rt->SetVirtualAddressMap(rmap_sz, rdesc_sz,
-                               state->descriptor_version,
-                               (EFI_MEMORY_DESCRIPTOR *)rmap);
+      {
+        /* Save the physical address of the original runtime services table:
+         * SetVirtualAddressMap converts gST->RuntimeServices itself to a
+         * virtual address, so it cannot be dereferenced in physical mode
+         * afterwards.  The table contents (function pointers) are patched in
+         * place at this physical address. */
+        EFI_RUNTIME_SERVICES *rt_orig_phys = ctx->st->RuntimeServices;
+        /* Must go through uefi_call_wrapper (ms_abi): EFI_FUNCTION_WRAPPER
+         * means the firmware pointers do not carry the ms_abi attribute. */
+        EFI_STATUS sv = uefi_call_wrapper(
+            ctx->rt->SetVirtualAddressMap, 4,
+            rmap_sz, rdesc_sz,
+            state->descriptor_version,
+            (EFI_MEMORY_DESCRIPTOR *)rmap);
+        serial_trace((CONST CHAR8 *)"SVAM status ", (UINT64)sv);
+        ctx->st->RuntimeServices = rt_orig_phys;
+      }
 
       serial_reinit();
       serial_mark((CONST CHAR8 *)"SetVirtualAddressMap returned");
+
+      /* SetVirtualAddressMap rewrites the function pointers in the *original*
+       * EFI_RUNTIME_SERVICES table (in runtime memory) to their virtual
+       * addresses.  XNU reads our conventional-memory copy (rt_copy) made
+       * before EBS, so refresh it now; otherwise XNU calls stale physical
+       * addresses (< VM_MIN_KERNEL_ADDRESS) and every runtime service fails
+       * (e.g. AppleEFINVRAM cannot enumerate or read variables).
+       * Some firmware leaves the table untouched, so also translate any
+       * remaining physical function pointers through the runtime map
+       * (VirtualStart is mapped at VA | VM_MIN_KERNEL_ADDRESS by XNU). */
+      if (ctx->st && ctx->st->RuntimeServices) {
+        EFI_RUNTIME_SERVICES *rt_copy =
+            (EFI_RUNTIME_SERVICES *)(UINTN)state->rt_table_phys;
+        XnuCopyMem(rt_copy, (VOID *)ctx->st->RuntimeServices,
+                   sizeof(EFI_RUNTIME_SERVICES));
+        UINT64 *fn_slots = (UINT64 *)rt_copy;
+        UINTN nslots = sizeof(EFI_RUNTIME_SERVICES) / sizeof(UINT64);
+        for (UINTN si = 0; si < nslots; si++) {
+          UINT64 p = fn_slots[si];
+          if (p == 0 || p >= 0xFFFFFF8000000000ULL)
+            continue;
+          /* Case 1: firmware left the physical address untouched. */
+          BOOLEAN mapped = FALSE;
+          for (UINTN roff = 0; roff + rdesc_sz <= rmap_sz; roff += rdesc_sz) {
+            EFI_MEMORY_DESCRIPTOR *d = (EFI_MEMORY_DESCRIPTOR *)(rmap + roff);
+            if (!(d->Attribute & EFI_MEMORY_RUNTIME))
+              continue;
+            UINT64 ps = d->PhysicalStart;
+            UINT64 pe = ps + ((UINT64)d->NumberOfPages << EFI_PAGE_SHIFT);
+            if (p >= ps && p < pe) {
+              fn_slots[si] = 0xFFFFFF8000000000ULL | (d->VirtualStart + (p - ps));
+              mapped = TRUE;
+              break;
+            }
+          }
+          /* Case 2: firmware already translated it to the low virtual
+           * address it was given; XNU maps runtime memory at
+           * VM_MIN_KERNEL_ADDRESS | VirtualStart, so add the kernel base. */
+          if (!mapped && p < 0x40000000ULL) {
+            fn_slots[si] = 0xFFFFFF8000000000ULL | p;
+          }
+        }
+        /* Refresh the runtime services table header CRC32, since we
+         * modified its function pointers. */
+        rt_copy->Hdr.CRC32 = 0;
+        rt_copy->Hdr.CRC32 =
+            boot_crc32(rt_copy, rt_copy->Hdr.HeaderSize);
+        serial_trace((CONST CHAR8 *)"rt_copy GetVariable ",
+                     (UINT64)(UINTN)rt_copy->GetVariable);
+        serial_trace((CONST CHAR8 *)"rt_copy GetNextVar ",
+                     (UINT64)(UINTN)rt_copy->GetNextVariableName);
+      }
 
       /* Update boot_args: virtual page start only.
        * efiSystemTable was already set to the conventional-memory copy
