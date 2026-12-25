@@ -328,7 +328,7 @@ supports, so a model can never advertise a feature the host cannot emulate.
 | value | identity | notes |
 |---|---|---|
 | `skylake-client-v4` (default) | `GenuineIntel`, family 6 model 0x5e stepping 3, xlevel `0x80000008` | established default; XSAVES, no TSX |
-| `x86-64-v3` | `GenuineIntel`, family 6 model 0x3c stepping 1, xlevel `0x80000008` | x86-64-v3 psABI baseline: complete feature set (incl. INVPCID, OSXSAVE dynamic, XCR0=0x7 layout) on any v3-capable Intel or AMD host; no TSX/AVX-512. Use this for portable/baked images (`cpu = "host"` is intentionally not portable) |
+| `x86-64-v3` | `GenuineIntel`, family 6 model 0x3c stepping 4, xlevel `0x80000008` | x86-64-v3 psABI baseline: complete feature set (incl. INVPCID, OSXSAVE dynamic, XCR0=0x7 layout) on any v3-capable Intel or AMD host; no TSX/AVX-512. Use this for portable/baked images (`cpu = "host"` is intentionally not portable) |
 | `epyc-rome-v3` | `AuthenticAMD`, family 0x17 model 0x31 stepping 0, xlevel `0x8000001e` | AMD extended leaves + brand string |
 | `host` | KVM's supported CPUID passed through | qemu `-cpu host` equivalent |
 
