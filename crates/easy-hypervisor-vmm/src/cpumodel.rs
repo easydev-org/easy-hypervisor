@@ -241,17 +241,31 @@ pub(crate) fn build_cpu_model(
     out.push(ent(0xb, 0, [0, 1, 0x100, apic_id], 1));
     ensure_topology_subleaves(&mut out, apic_id, ncpus);
 
-    // ---- Leaf 0xD: XSAVE state layout (KVM/hardware-owned, only state masks applied) ----
-    for e in host.iter().filter(|e| e.function == 0xd) {
-        let mut e = *e;
-        if e.index == 0 && !feat.raw_xsave {
-            e.eax &= 0x7; // x87|SSE|AVX only (matches XCR0=0x7)
-            e.edx = 0;
+    // ---- Leaf 0xD: XSAVE state layout ---------------------------------------------------
+    // For the closed models we advertise XCR0 = x87|SSE|AVX (0x7), and machine_run.rs programs
+    // XCR0=0x7 on every vCPU. Passing the host's leaf 0xD through after only masking EAX leaks
+    // an inconsistent layout: on an AVX-512 host the guest still sees the host's EBX/ECX maximum
+    // XSAVE size (0xa88 vs 0x340) plus subleaves 5/6/7/9 for AVX-512/PKRU states that XCR0 has
+    // disabled. MEASURED (OpenIndiana 2026.10 illumosfb_drv.so): it sized its FPU save area and
+    // XSTATE masks from that inconsistent leaf and took SIGILL in ilfb_stream_copy_avx2 even
+    // though AVX2 itself worked. Emit qemu Skylake-Client-v4's self-consistent XCR0=0x7 layout:
+    //   0xD/0: EAX=0x7 (x87|SSE|AVX), EBX=0x340 (max size), ECX=0x340 (size with XCR0=7)
+    //   0xD/1: EAX=0xf, EBX=0x340 (XSAVEOPT/XSAVEC/XGETBV1/XSAVES feature bits qemu reports)
+    //   0xD/2: EAX=0x100 (YMM size), EBX=0x240 (YMM offset)
+    // raw_xsave keeps the host table verbatim (explicit opt-in for debugging).
+    if feat.raw_xsave {
+        for e in host.iter().filter(|e| e.function == 0xd) {
+            out.push(*e);
         }
-        if e.index == 1 && !feat.raw_xsave {
-            e.eax &= !(1 << 3); // clear XSAVES (FreeBSD #UD path)
-        }
-        out.push(e);
+    } else if host.iter().any(|e| e.function == 0xd) {
+        // Capability-AND the 0xD/1 feature word with the host: a host that lacks XSAVES/XSAVEC
+        // (e.g. early AMD Zen) must not be advertised those instructions. XFD (bit 4) is excluded
+        // because the model exposes no dynamic xfeatures (XCR0 is fixed to 0x7).
+        let d1_eax = host_reg(0xd, 1)[0] & 0xf;
+        out.push(ent(0xd, 0, [0x7, 0x340, 0x340, 0], 1));
+        out.push(ent(0xd, 1, [d1_eax, 0x340, 0, 0], 1));
+        out.push(ent(0xd, 2, [0x100, 0x240, 0, 0], 1));
+        out.push(ent(0xd, 3, [0, 0, 0, 0], 1));
     }
 
     // ---- Leaf 0x15/0x16: TSC ratio and frequency (model-computed; only if in model range) --
@@ -407,7 +421,11 @@ fn model_spec(m: CpuModel) -> ModelSpec {
             caches: SKYLAKE_CACHES,
             leaf_80000008_ebx: 0,
         },
-        // x86-64-v3 baseline (Haswell-class): family 6 model 0x3c stepping 1, no TSX, no AVX-512.
+        // x86-64-v3 psABI baseline (Haswell-class): family 6 model 0x3c stepping 1, no TSX, no
+        // AVX-512. Contract: on ANY Intel/AMD host that supports x86-64-v3, this model exposes the
+        // complete v3 feature set (leaf1 ECX/EDX, leaf7 EBX incl. INVPCID, leaf 0x80000001) and the
+        // self-consistent XCR0=0x7 XSAVE layout, capability-ANDed with KVM so no advertised feature
+        // can be missing. `cpu = "host"` remains available but is host-specific (not for baked images).
         CpuModel::X8664V3 => ModelSpec {
             max_basic: 0x16,
             max_ext: 0x8000_0008,
@@ -415,7 +433,11 @@ fn model_spec(m: CpuModel) -> ModelSpec {
             leaf1_eax: 0x0003_06c1,
             leaf1_ecx_mask: 0x77fa_3203,
             leaf1_edx_mask: 0x078b_fbff,
-            leaf7_ebx_mask: 0x0000_03e9,
+            // FSGSBASE|BMI1|AVX2|SMEP|BMI2|ERMS|INVPCID: the complete x86-64-v3 leaf 7 EBX set.
+            // MEASURED bug: the old 0x3e9 mask omitted INVPCID (bit 10), so a v3 guest saw a
+            // non-conforming baseline and software compiled for x86-64-v3 could take #UD on
+            // INVPCID (glibc/kernel TLB shootdown paths) despite CPUID claiming v3.
+            leaf7_ebx_mask: 0x0000_07e9,
             xlevel: 0x8000_0008,
             ext1_ecx_mask: 0x0000_0021,
             ext1_edx_mask: 0x2810_0800,
@@ -667,7 +689,7 @@ mod tests {
         //   - leaf 7 EBX (model bits AND'd with KVM capability), already identical for the fixtures.
         // Everything else - identity, leaf 2, cache tables, brand, topology, TSC, AMD leaves -
         // must be byte-identical between the two hosts.
-        for model in [CpuModel::SkylakeClientV4, CpuModel::EpycRomeV3] {
+        for model in [CpuModel::SkylakeClientV4, CpuModel::X8664V3, CpuModel::EpycRomeV3] {
             let i = build_cpu_model(&intel_host(), true, 1, 2, 2_300_000, model, false, &Default::default());
             let a = build_cpu_model(&amd_host(), true, 1, 2, 2_300_000, model, false, &Default::default());
             let norm = |es: &[crate::hv::CpuidEntry]| -> Vec<(u32, u32, u32, u32, u32, u32, u32)> {
@@ -896,10 +918,73 @@ mod tests {
         let safe = build_cpu_model(&host, true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false,
             &CpuFeatures { safe_cpu: true, ..Default::default() });
         assert_eq!(find(&safe, 7, 0).ebx, 0, "safe_cpu blanks leaf 7 EBX");
-        assert_eq!(find(&base, 0xd, 0).eax & !7, 0, "XCR0 clamped by default");
+        // Closed models expose qemu's self-consistent XCR0=0x7 XSAVE layout, never the host's
+        // AVX-512/PKRU subleaves or its larger max size.
+        let d0 = find(&base, 0xd, 0);
+        assert_eq!((d0.eax, d0.ebx, d0.ecx, d0.edx), (0x7, 0x340, 0x340, 0), "XCR0=7 layout");
+        let d1 = find(&base, 0xd, 1);
+        assert_eq!((d1.eax, d1.ebx), (0xf, 0x340), "XSAVE feature bits / size");
+        let d2 = find(&base, 0xd, 2);
+        assert_eq!((d2.eax, d2.ebx), (0x100, 0x240), "YMM component size/offset");
+        assert!(base.iter().all(|e| e.function != 0xd || e.index <= 3),
+            "no host AVX-512/PKRU subleaves leak through");
         let raw = build_cpu_model(&host, true, 0, 1, 2_300_000, CpuModel::SkylakeClientV4, false,
             &CpuFeatures { raw_xsave: true, ..Default::default() });
         assert_ne!(find(&raw, 0xd, 0).eax & !7, 0, "raw_xsave passes the host XCR0 layout");
+    }
+
+    #[test]
+    fn x86_64_v3_baseline_is_complete_on_intel_and_amd_hosts() {
+        // x86-64-v3 psABI baseline: the exact feature bits a v3 guest (or a v3 binary it runs)
+        // may rely on. On ANY v3-capable Intel or AMD host the closed x86-64-v3 model must expose
+        // every one of them, plus the self-consistent XCR0=7 XSAVE layout, and must never leak
+        // AVX-512 or TSX.
+        use easy_hypervisor_config::CpuFeatures;
+        for (name, host) in [("intel", intel_host()), ("amd", amd_host())] {
+            let es = build_cpu_model(&host, true, 0, 1, 2_300_000, CpuModel::X8664V3, false,
+                &CpuFeatures::default());
+            let l1 = find(&es, 1, 0);
+            // leaf 1 ECX: SSE3, PCLMUL, SSSE3, FMA, CX16, SSE4.1, SSE4.2, MOVBE, POPCNT, XSAVE,
+            // AVX, F16C. (OSXSAVE bit 27 is dynamic: KVM/WHPX mirror CR4.OSXSAVE.)
+            for (bit, feat) in [(0, "SSE3"), (1, "PCLMUL"), (9, "SSSE3"), (12, "FMA"),
+                                (13, "CX16"), (19, "SSE4.1"), (20, "SSE4.2"), (22, "MOVBE"),
+                                (23, "POPCNT"), (26, "XSAVE"), (28, "AVX"), (29, "F16C")] {
+                assert_ne!(l1.ecx & (1 << bit), 0, "{name}: v3 requires leaf1.ecx {feat}");
+            }
+            assert_eq!(l1.ecx & (1 << 27), 0, "{name}: OSXSAVE stays dynamic");
+            // leaf 7 EBX: FSGSBASE, BMI1, AVX2, SMEP, BMI2, ERMS, INVPCID; no HLE/RTM/AVX-512.
+            let l7 = find(&es, 7, 0);
+            for (bit, feat) in [(0, "FSGSBASE"), (3, "BMI1"), (5, "AVX2"), (7, "SMEP"),
+                                (8, "BMI2"), (9, "ERMS"), (10, "INVPCID")] {
+                assert_ne!(l7.ebx & (1 << bit), 0, "{name}: v3 requires leaf7.ebx {feat}");
+            }
+            assert_eq!(l7.ebx & ((1 << 4) | (1 << 11)), 0, "{name}: no TSX (HLE/RTM)");
+            assert_eq!(l7.ebx & 0x7fff_0000, 0, "{name}: no AVX-512 in leaf7.ebx");
+            // leaf 0x80000001: LAHF_LM + LZCNT/ABM, SYSCALL/NX/RDTSCP/LM.
+            let e1 = find(&es, 0x8000_0001, 0);
+            assert_ne!(e1.ecx & ((1 << 0) | (1 << 5)), 0, "{name}: LAHF_LM + ABM");
+            assert_ne!(e1.edx & ((1 << 11) | (1 << 20) | (1 << 27) | (1 << 29)), 0,
+                "{name}: SYSCALL/NX/RDTSCP/LM");
+            // XSAVE layout: fixed XCR0=0x7, no host AVX-512/PKRU subleaves.
+            let d0 = find(&es, 0xd, 0);
+            assert_eq!((d0.eax, d0.ebx, d0.ecx, d0.edx), (0x7, 0x340, 0x340, 0),
+                "{name}: XCR0=7 layout");
+            let d1 = find(&es, 0xd, 1);
+            assert_eq!(d1.eax & 0xf, 0xf, "{name}: XSAVEOPT/XSAVEC/XGETBV1/XSAVES");
+            assert_eq!(d1.eax & !0xf, 0, "{name}: no XFD leak");
+            assert!(es.iter().all(|e| e.function != 0xd || e.index <= 3),
+                "{name}: no host AVX-512/PKRU subleaves leak through");
+        }
+        // A host lacking XSAVES/XSAVEC (early AMD Zen) must not be told it has them.
+        let mut old_amd = amd_host();
+        for e in old_amd.iter_mut() {
+            if e.function == 0xd && e.index == 1 {
+                e.eax = 0x3; // XSAVEOPT | XSAVEC only
+            }
+        }
+        let es = build_cpu_model(&old_amd, true, 0, 1, 2_300_000, CpuModel::X8664V3, false,
+            &CpuFeatures::default());
+        assert_eq!(find(&es, 0xd, 1).eax, 0x3, "0xD/1 feature word is capability-ANDed");
     }
 
     #[test]

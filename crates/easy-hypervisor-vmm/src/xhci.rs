@@ -602,13 +602,16 @@ impl Xhci {
             }
             _ if offset == self.op(OP_PAGESIZE) => 0x1, // 4 KiB
             _ if offset == self.op(OP_DNCTRL) => 0,
-            // PORT OF qemu: 'ret = xhci->crcr_low & ~0xe;' -- CRR/CA/CS (bits 1-3) are not readable
-            // back, but bit0 (Command Ring Dequeue Cycle State) and bit4 (CRR? no: bit4 is reserved/0)
-            // ARE returned. MEASURED on Win11: masking with 0xffff_fff0 cleared bit0, so Windows read
-            // CRCR with DCS=0 while the controller's ccs was 1; every command it then wrote used the
-            // wrong cycle bit and the ring appeared empty (repeated LINK + cmd ring empty), then
-            // Windows Disable-Slot'd both HID devices.
-            _ if offset == self.op(OP_CRCR) => ((self.crcr & 0xffff_ffff) & !0xe) as u32,
+            // PORT OF qemu: 'ret = xhci->crcr_low & ~0xe;' -- CA/CS (bits 1-2) are write-only
+            // command bits and read back as 0, but bit0 (RCS) and bit3 (CRR, Command Ring Running)
+            // ARE real status bits. MEASURED on Win11: masking with 0xffff_fff0 cleared bit0, so
+            // Windows read CRCR with DCS=0 while the controller's ccs was 1; every command it then
+            // wrote used the wrong cycle bit and the ring appeared empty, then Windows Disable-Slot'd
+            // both HID devices. MEASURED on Solaris 11.4: hiding CRR made its xHCI driver poll CRCR
+            // 5000 times (~5s) after every command doorbell waiting for Command Ring Running, then
+            // reset the controller and retry forever (command ring page had only the LINK TRB, no
+            // command ever consumed). Real xHC returns CRR=1 while the command ring is running.
+            _ if offset == self.op(OP_CRCR) => ((self.crcr & 0xffff_ffff) & !0x6) as u32,
             _ if offset == self.op(OP_CRCR) + 4 => (self.crcr >> 32) as u32,
             _ if offset == self.op(OP_DCBAAP) => (self.dcbaap & 0xffff_fff0) as u32,
             _ if offset == self.op(OP_DCBAAP) + 4 => (self.dcbaap >> 32) as u32,
@@ -700,23 +703,17 @@ impl Xhci {
             self.usbcmd = val & 0xc0f;
             if val & CMD_RUN != 0 {
                 self.usbsts &= !STS_HCH;
-                // On RUN, signal a Port Status Change Event for each attached port so macOS (which reads
-                // port state and then relies on the change event to (re)enumerate) starts enumeration.
-                // qemu's first posted event is ER_PORT_STATUS_CHANGE right after RUN.
-                let ports = self.portsc.len();
-                let mut evs = Vec::new();
-                for i in 0..ports {
-                    if self.portsc[i] & PORTSC_CCS != 0 {
-                        let port_id = (i as u32) + 1;
-                        evs.push([port_id << 24, 0, 1u32 << 24, (TRB_PORT_STATUS << 10) | 1]);
-                    }
-                }
-                for ev in evs {
-                    self.post_event(ev, mem);
-                }
-                // Also deliver any Port Status Change Events queued by a preceding HCRST (qemu posts them
-                // from xhci_port_update; ehyp defers them until it has guest memory).
-                self.flush_pending_port_events(mem);
+                // qemu xhci_run() ONLY clears USBSTS.HCH. It posts no Port Status Change Events here:
+                // qemu's xhci_port_notify() sets CSC while the controller is stopped and returns before
+                // xhci_event(), so the pending HCRST port-change notifications are NOT delivered on RUN.
+                // The first PSC a guest sees comes from its own port-reset write after RUN
+                // (xhci_port_reset -> xhci_port_notify(PORTSC_PRC)).
+                // MEASURED on Solaris 11.4: synthesizing PSC events on RUN (and flushing the ones queued
+                // by reset) delivered duplicate PSCs before the guest had enabled interrupter 0 / INTE;
+                // Solaris' event callback then blocked in xhci_event_process and the attach timeout ran
+                // xhci_cleanup -> xhci_free_event_ring -> mutex_destroy(#not owner) panic. qemu on the
+                // same ISO posts its first PSC only after the guest's port-reset write and attaches fine.
+                // Keep the reset-queued notifications pending until a port write (see PORTSC write path).
             } else {
                 self.usbsts |= STS_HCH;
                 // qemu xhci_stop: 'xhci->crcr_low &= ~CRCR_CRR;'
@@ -1099,15 +1096,11 @@ impl Xhci {
         // meaning across a controller reset; clear it to keep state honest.
         self.kbd_assigned = false;
         // HCRST port reset: PORT OF qemu xhci_reset, which calls xhci_port_update(port, 0) for every
-        // root port, and xhci_port_update ends with xhci_port_notify(port, PORTSC_CSC).
-        // MEASURED BUG: ehyp rebuilt the per-port state here but never posted a Port Status Change Event.
-        // In the 2-port default layout a whole boot produced ZERO PORT_STATUS events while qemu emits
-        // 1055 of them, and macOS depends on that notification to (re)start enumeration after a
-        // controller reset -- which is exactly the point where qemu issues its second pass and finally
-        // kicks EP3 (ep_kick epid 3) for the HID interrupt endpoint.
-        // qemu semantics: portsc is rebuilt from scratch (so CSC is *set*), and notify() sets CSC and
-        // posts the event. The event must therefore be posted once per attached port after the rebuild.
-        let mut notify_ports: [bool; 8] = [false; 8];
+        // root port and ends with xhci_port_notify(port, PORTSC_CSC). Because the controller is stopped
+        // at that point (USBSTS.HCH set), qemu's xhci_port_notify only sets PORTSC.CSC and returns
+        // BEFORE xhci_event(): no event TRB is queued. ehyp's reset() therefore rebuilds the port state
+        // with CSC set but must NOT queue Port Status Change Events. They are delivered later from the
+        // guest's own port-reset write (PORTSC write path, PRC -> PSC), exactly like qemu.
         for (i, p) in self.portsc.iter_mut().enumerate() {
             // MEASURED BUG (earlier): this loop used to mark EVERY port enabled/connected
             // (PP|CCS|PED|speed3|U0), which contradicted the attach layout built in new(): with 8 ports
@@ -1121,18 +1114,6 @@ impl Xhci {
             } else {
                 0x0002_02a0
             };
-            if dev_port && i < notify_ports.len() {
-                notify_ports[i] = true;
-            }
-        }
-        // Queue one Port Status Change Event per attached port, exactly like qemu's xhci_reset ->
-        // xhci_port_update -> xhci_port_notify(PORTSC_CSC). reset() has no guest-memory handle, so the
-        // events are remembered here and flushed by flush_pending_port_events() on the next write that
-        // carries one (USBCMD Run, a port write, or a doorbell).
-        for (i, notify) in notify_ports.iter().enumerate() {
-            if *notify {
-                self.pending_port_events[i] = true;
-            }
         }
     }
 
@@ -1360,9 +1341,27 @@ impl Xhci {
                 let n = self.cmd_empty_count.get();
                 if n < 12 {
                     self.cmd_empty_count.set(n + 1);
+                    // Diagnostic: when the head TRB reads as all-zero, scan the page for any TRB
+                    // with a valid cycle bit (tells whether the guest wrote at a different index
+                    // than our dequeue, i.e. ring-head mismatch vs truly unwritten memory).
+                    let mut probe = Vec::new();
+                    if trb == [0u32; 4] {
+                        // Scan the whole 4 KiB page: any non-zero TRB (e.g. the LINK TRB at the
+                        // last entry) proves this is the guest's ring page; all-zero means the
+                        // page we're pointed at was never initialized by the guest.
+                        let page = addr & !0xfff;
+                        for k in 0..256u64 {
+                            if let Some(t) = Self::read_trb(mem, page + k * 16) {
+                                if t != [0u32; 4] {
+                                    probe.push(format!("+{:#x}:{:08x}:{:08x}", k * 16, t[0], t[3]));
+                                    if probe.len() >= 6 { break; }
+                                }
+                            }
+                        }
+                    }
                     tracing::debug!(addr = format!("{:#x}", addr), cycle, ccs, n,
                         dw0 = format!("{:#x}", trb[0]), dw2 = format!("{:#x}", trb[2]), dw3 = format!("{:#x}", trb[3]),
-                        "xhci: cmd ring empty (cycle mismatch)");
+                        found = %probe.join(","), "xhci: cmd ring empty (cycle mismatch)");
                 }
                 break; // ring empty
             }

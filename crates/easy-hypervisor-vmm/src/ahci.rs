@@ -144,6 +144,10 @@ struct Port {
     /// FIS receive engine starts) replaces it with the real signature. So right after an HBA
     /// reset (GHC.HR), PxSIG reads 0xFFFFFFFF until the guest enables FRE.
     hr_sig_reset: bool,
+    /// True between the two halves of an ATA software reset (SRST): the first H2D FIS with
+    /// PxCI's C bit (cmd_fis[1]&0x80) clear and SRST (fis[15]&0x04) set enters the reset state,
+    /// the second with SRST clear performs the port reset + D2H FIS (qemu `port_state`).
+    srst_pending: bool,
 }
 
 impl Port {
@@ -169,6 +173,7 @@ impl Port {
             tfd: if atapi { 0x150 } else { 0x130 },
             init_d2h_sent: false,
             hr_sig_reset: false,
+            srst_pending: false,
         }
     }
 
@@ -192,6 +197,7 @@ impl Port {
             tfd: 0x7f,
             init_d2h_sent: false,
             hr_sig_reset: false,
+            srst_pending: false,
         }
     }
 
@@ -316,6 +322,34 @@ impl Ahci {
         let mut fis = [0u8; 64];
         let cfis_len = (cfl.max(5) * 4).min(64);
         let _ = mem.read_bytes(cfis_gpa, &mut fis[..cfis_len]);
+
+        // qemu handle_reg_h2d_fis: a H2D FIS without the C (command) bit (fis[1] & 0x80) is NOT
+        // an ATA command — it is the ATA software-reset (SRST) control FIS. illumos's
+        // ahci_software_reset() sends two of them (SRST set, then clear) directly into slot 0
+        // without registering ahciport_slot_pkts[0]. Treating the first as command 0x00 and
+        // aborting it with PxIS.TFES triggered fatal error recovery on that null slot packet
+        // (ahci_mop_commands -> ahci_add_doneq(NULL) -> #pf at 0xc8). Mirror qemu's SRST state
+        // machine: first FIS enters RESET, second FIS (SRST clear) resets the device and sends
+        // the signature D2H FIS + DHRS.
+        if fis[1] & 0x80 == 0 {
+            let srst = fis[15] & 0x04 != 0; // ATA_DEVCTL_SRST
+            let was_pending = self.ports.get(p).map(|x| x.srst_pending).unwrap_or(false);
+            if srst {
+                if let Some(port) = self.ports.get_mut(p) {
+                    port.srst_pending = true;
+                    // qemu: opts & AHCI_CMD_CLR_BUSY clears the slot's PxCI bit on the SRST-set FIS.
+                    port.pending_ci &= !(1u32 << slot);
+                }
+                tracing::debug!(port = p, "AHCI H2D SRST set");
+            } else if was_pending {
+                if let Some(port) = self.ports.get_mut(p) {
+                    port.srst_pending = false;
+                }
+                tracing::debug!(port = p, "AHCI H2D SRST clear -> port reset + D2H");
+                self.port_soft_reset(p, mem);
+            }
+            return;
+        }
 
         let command = fis[2]; // ATA command byte in a H2D register FIS
         let cmd_t0_ns = dbg_ns();
@@ -505,13 +539,23 @@ impl Ahci {
                 // with word 49 (LBA) = 0, then loops forever on "SATA disk device at port 0 does
                 // not support LBA" and never issues IDENTIFY PACKET DEVICE. qemu's ide-cd aborts
                 // 0xEC, so illumos retries with 0xA1 and sees the CD-ROM.
+                //
+                // CRITICAL (illumos ahci.c): a failed ATA command is ONLY surfaced as
+                // SATA_PKT_DEV_ERROR when PxIS.TFES is set (qemu's ahci_write_fis_d2h raises TFES
+                // whenever status has ERR_STAT, and only raises DHRS otherwise). Returning DHRS
+                // with ERR|ABRT in the D2H FIS makes illumos's ahci_mop_commands treat the slot as
+                // SATA_PKT_COMPLETED with status 0x51, and sata_fetch_device_identify_data then
+                // copies a zeroed 512-byte identify buffer and classifies the CD as an ATA disk
+                // with capacity 0 -> the infinite "does not support LBA" loop. TFES routes it
+                // through ahci_intr_fatal_error -> SATA_PKT_DEV_ERROR -> SATA_RETRY, and the sata
+                // framework falls back to IDENTIFY PACKET DEVICE (0xA1) as intended.
                 0xEF | 0xE7 | 0xEA => {
                     let _ = (feat_low, lba, count);
                 }
                 _ => {
                     tracing::debug!(port = p, cmd = format!("{:#04x}", command), "AHCI ATAPI invalid cmd -> ABRT");
                     status = TFD_READY | TFD_ERR | ERR_ABRT;
-                    is = PX_IS_DHRS;
+                    is = PX_IS_TFES;
                 }
             }
         } else {
@@ -709,6 +753,14 @@ impl Ahci {
             port.last_cmd_bytes = xfer;
         }
         self.complete(p, status, is);
+        // qemu ahci_clear_cmd_issue: PxCI bit clears only when the command finished without
+        // ERR_STAT (and without BSY/DRQ). A failed command keeps its PxCI bit set so the guest's
+        // fatal-error recovery can still identify the slot as outstanding.
+        if status & TFD_ERR == 0 {
+            if let Some(port) = self.ports.get_mut(p) {
+                port.pending_ci &= !(1u32 << slot);
+            }
+        }
         // Write PRDBC (bytes transferred) into the command header (offset 4). NetBSD/OpenBSD-style
         // AHCI drivers set AT_XFDONE from cmdh_prdbc != 0; leaving it 0 makes an IDENTIFY look like it
         // transferred nothing, so the drive's identify data is discarded ("wd0: IDENTIFY failed").
@@ -1354,6 +1406,42 @@ impl Ahci {
         off >= buf.len()
     }
 
+    /// qemu `ahci_reset_port()` for an ATA software reset (the SRST-clear H2D FIS): reset the port
+    /// task file, restore the device signature (CD 0xeb1401 / disk 0x0001) and send the initial
+    /// D2H Register FIS with DHRS, so the guest's SRST sequence completes.
+    fn port_soft_reset<M: GuestMem>(&mut self, p: usize, mem: &M) {
+        let (fb, atapi) = match self.ports.get(p) {
+            Some(port) => (port.fb, port.atapi),
+            None => return,
+        };
+        // qemu: CD -> status = SEEK|WRERR|READY (0x70), disk -> SEEK|WRERR (0x30); error = 1.
+        // tfd packs (error << 8) | status: 0x150 for the CD, 0x130 for the disk.
+        let (r4, r5, r6, r12, tfd) = if atapi {
+            (0x01u8, 0x14u8, 0xebu8, 0x01u8, 0x150u32)
+        } else {
+            (0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x130u32)
+        };
+        if fb != 0 {
+            let mut d = [0u8; 32];
+            d[0] = 0x34; // D2H Register FIS
+            d[1] = 1 << 6; // interrupt bit
+            d[2] = (tfd & 0xff) as u8; // status
+            d[3] = ((tfd >> 8) & 0xff) as u8; // error
+            d[4] = r4;
+            d[5] = r5;
+            d[6] = r6;
+            d[12] = r12;
+            let _ = mem.write_bytes(fb + 0x40, &d);
+        }
+        if let Some(port) = self.ports.get_mut(p) {
+            port.init_d2h_sent = true;
+            port.hr_sig_reset = false;
+            // qemu ahci_reset_port: pr->cmd_issue = 0
+            port.pending_ci = 0;
+        }
+        self.complete(p, tfd, PX_IS_DHRS);
+    }
+
     /// Finish a command on port `p`: set PxIS and assert the interrupt if enabled. The slot is cleared
     /// implicitly because PxCI always reads 0 after a synchronous completion.
     fn complete(&mut self, p: usize, _status: u32, is: u32) {
@@ -1551,6 +1639,7 @@ impl PciDeviceInfo for Ahci {
             p.tfd = 0x7f;
             p.init_d2h_sent = false;
             p.hr_sig_reset = true;
+            p.srst_pending = false;
         }
     }
     fn set_irq_policy(&mut self, policy: crate::pci::IrqPolicy) {
@@ -1706,6 +1795,7 @@ impl PciDeviceInfo for Ahci {
             w.u32(p.is);
             w.u32(p.pending_ci);
             w.bool(p.irq_asserted);
+            w.bool(p.srst_pending);
         }
         Some(w.finished())
     }
@@ -1724,8 +1814,8 @@ impl PciDeviceInfo for Ahci {
         if np as usize != self.ports.len() { return false; }
         let mut ports = Vec::with_capacity(np as usize);
         for _ in &self.ports {
-            let (Some(atapi), Some(clb), Some(fb), Some(cmd), Some(ie), Some(is), Some(pending_ci), Some(irq_asserted)) =
-                (r.bool(), r.u64(), r.u64(), r.u32(), r.u32(), r.u32(), r.u32(), r.bool())
+            let (Some(atapi), Some(clb), Some(fb), Some(cmd), Some(ie), Some(is), Some(pending_ci), Some(irq_asserted), Some(srst_pending)) =
+                (r.bool(), r.u64(), r.u64(), r.u32(), r.u32(), r.u32(), r.u32(), r.bool(), r.bool())
             else { return false; };
             let mut np = Port {
                 disk: None, // restored below by index without moving the Box<dyn Disk>
@@ -1737,6 +1827,7 @@ impl PciDeviceInfo for Ahci {
                 is,
                 pending_ci,
                 irq_asserted,
+                srst_pending,
                 ..Port::empty(atapi)
             };
             let _ = &mut np;
@@ -1757,6 +1848,7 @@ impl PciDeviceInfo for Ahci {
             dst.is = src.is;
             dst.pending_ci = src.pending_ci;
             dst.irq_asserted = src.irq_asserted;
+            dst.srst_pending = src.srst_pending;
         }
         true
     }
@@ -1921,7 +2013,13 @@ impl PciDeviceInfo for Ahci {
                         PX_SCTL => 0,
                         PX_SERR => 0,
                         PX_SACT => 0,
-                        PX_CI => 0,
+                        // qemu ahci_port_read: PxCI returns pr->cmd_issue. Completion clears the
+                        // slot bit ONLY when the command succeeded (no ERR_STAT); an aborted/failed
+                        // command keeps its bit set (ahci_clear_cmd_issue skips ERR_STAT). illumos's
+                        // ahci_mop_commands computes finished_tags = pending_tags & ~PxCI and
+                        // otherwise treats the failed slot as already completed, frees
+                        // slot_pkts[0], then crashes in the failed-tags branch on the NULL packet.
+                        PX_CI => port.pending_ci,
                         _ => 0,
                     },
                     None => 0,
@@ -1983,6 +2081,7 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                         p.tfd = 0x7f;
                         p.init_d2h_sent = false;
                         p.hr_sig_reset = true;
+                        p.srst_pending = false;
                         p.irq_asserted = false;
                         p.irq_last = None;
                     }
@@ -2076,11 +2175,11 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                         // qemu calls check_cmd() after a PxCMD write: if ST is now enabled, run any
                         // command-issue bits latched while ST was 0.
                         if self.ports[idx].cmd & PX_CMD_ST != 0 && self.ports[idx].pending_ci != 0 {
-                            let mut bits = std::mem::take(&mut self.ports[idx].pending_ci);
+                            let mut bits = self.ports[idx].pending_ci;
                             while bits != 0 {
                                 let slot = bits.trailing_zeros();
-                                self.execute(idx, slot, mem);
                                 bits &= bits - 1;
+                                self.execute(idx, slot, mem);
                             }
                         }
 
@@ -2088,17 +2187,18 @@ impl<M: GuestMem> PciDevice<M> for Ahci {
                     PX_CI => {
                         // qemu ahci_port_write: pr->cmd_issue |= val; check_cmd() only runs them
                         // when PxCMD.ST is set. Bits written while ST=0 are remembered and run when
-                        // ST is enabled (Redox ahcid writes PxCI first, then sets ST).
+                        // ST is enabled (Redox ahcid writes PxCI first, then sets ST). Bits are NOT
+                        // cleared up-front: execute() clears a slot bit on success and leaves it set
+                        // on error (qemu ahci_clear_cmd_issue), which is what illumos relies on.
                         self.ports[idx].pending_ci |= val;
                         if self.ports[idx].cmd & PX_CMD_ST != 0 {
-                            let mut bits = std::mem::take(&mut self.ports[idx].pending_ci);
+                            let mut bits = self.ports[idx].pending_ci;
                             while bits != 0 {
                                 let slot = bits.trailing_zeros();
-                                self.execute(idx, slot, mem);
                                 bits &= bits - 1;
+                                self.execute(idx, slot, mem);
                             }
                         }
-                        // CI is cleared by completion (level register, read returns 0).
                     }
                     _ => {}
                 }

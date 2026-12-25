@@ -209,6 +209,34 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 29（2026-12-25）— issue #2 续：Solaris xHCI 命令环 CRR、AHCI SRST、XSAVE 布局与 x86-64-v3 基线**：
+> - **xHCI CRCR 读回隐藏了 CRR（bit3）**：`xhci.rs` 读 CRCR 用 `& !0xe` 把 bit3 清掉，Solaris 11.4
+>   `xhci_command_submit` 在每条命令后轮询 CRCR.CRR 等 5 秒超时 → `xhci_fm_runtime_reset` → 停控制器、
+>   写新 CRCR、doorbell 后命令环页里只有 LINK TRB（首 TRB 全 0）→ 每 5 秒死循环重试；第二次 attach
+>   没有端点，USB HID 按键无处投递。qemu 的 CRCR 读回同样 `& ~0xe`，在同一 ISO 上也复现了 5 秒
+>   重试循环（其菜单能显示但按键不生效）。改为只隐藏写专用位 CA/CS（`& !0x6`），保留 RCS+CRR。
+>   实测：第二次 attach 正常处理 Enable Slot/Address Device/Stop Endpoint/Configure Endpoint/HID
+>   SET_IDLE，EP3 加载；经 `/api/command key` 输入 `2`、`7`、`ret` 后 Solaris 键盘布局菜单接受输入
+>   并进入语言选择页（USB keyboard 路径生效，未引入 PS/2）。
+> - **AHCI**：ATAPI 端口对 ATA-only 命令 ABORT 时同时置 `PxIS.TFES`（illumos 走 `ahci_intr_fatal_error`
+>   → `SATA_PKT_DEV_ERROR` → `SATA_RETRY` → 改发 0xA1）；按 qemu `handle_reg_h2d_fis` 实现 SRST 状态机
+>   （`Port.srst_pending` + `port_soft_reset`），`PxCI` 返回 `pending_ci`，成功才清 slot 位，SRST 清位。
+> - **CPUID leaf 0xD**：闭集模型不再透传宿主 leaf 0xD（会泄露 AVX-512/PKRU 子叶与 0xa88 大小），
+>   固定输出 XCR0=0x7 布局（0xD/0: 7/0x340/0x340；0xD/1: 0xf/0x340；0xD/2: 0x100/0x240；0xD/3 零），
+>   0xD/1 特性字与宿主 capability-AND（无 XSAVES 的早期 AMD 不谎报）；`raw_xsave` 保留作调试透传。
+> - **x86-64-v3 基线补全**：leaf 7 EBX mask 0x3e9 → 0x7e9（补 INVPCID，完整 v3 psABI 基线）；新增
+>   `x86_64_v3_baseline_is_complete_on_intel_and_amd_hosts` 单测，在 Intel/AMD 宿主表上断言 v3 必需位
+>   齐全、无 TSX/AVX-512、XSAVE 布局自洽；host-independence 测试纳入 `X8664V3`。`cpu = "host"` 保留，
+>   但烤盘/兼容矩阵全部改用 `x86-64-v3`（`easy-hypervisor-os-compat` 44 个 system.toml + 14 个 bake/
+>   smoke 脚本、`easy-hypervisor-os` 38 个 microvm 清单），约定“v3 模型在任何 v3+ Intel/AMD 宿主上给出
+>   同一套完整 v3 基线”。
+> - 验证：Linux microvm 探针 guest `cpu=x86-64-v3`：`leaf1 ecx=fffa3203 osxsave=1`、
+>   `leaf7 ebx=7e9 avx2=1 invpcid=1 hle=0 rtm=0 avx512f=0`、`leafD0=7/340/340`、`leafD1=f/340`；
+>   AVX2/xgetbv 探针 `xgetbv0=7 ymm=16 stream=7`；v3 下 Debian/NetBSD microvm 正常到 login，
+>   FreeBSD microvm 枚举到 `AVX2/INVPCID` 并进入内核。`cargo test --workspace` 27+19+466+11+34 全过。
+> - 仍待：OpenIndiana Xorg AVX2 SIGILL（leaf 0xD 修正后仍 SIGILL，需查 illumos 内核 XSAVE/XCR0
+>   恢复路径）；Solaris 完整安装到桌面回归；os-compat 全量 smoke（v3 清单）。
+>
 > **Round 28（2026-12-24）— issue #2（illumos/Solaris ISO 与 qemu 的差异）首轮修复**：
 > - **AHCI SATAPI 收到 ATA 专用命令必须 ABORT**：ATAPI 端口此前把 `IDENTIFY DEVICE (0xEC)` 等未知 ATA 命令当 no-op
 >   成功返回（0 字节），illumos `sata` 框架对每个端口先发 0xEC，拿到全零 identify → 判成 ATA 盘、word 49
