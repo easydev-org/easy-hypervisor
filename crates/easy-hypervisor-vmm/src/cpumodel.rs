@@ -258,10 +258,11 @@ pub(crate) fn build_cpu_model(
             out.push(*e);
         }
     } else if host.iter().any(|e| e.function == 0xd) {
-        // Capability-AND the 0xD/1 feature word with the host: a host that lacks XSAVES/XSAVEC
-        // (e.g. early AMD Zen) must not be advertised those instructions. XFD (bit 4) is excluded
-        // because the model exposes no dynamic xfeatures (XCR0 is fixed to 0x7).
-        let d1_eax = host_reg(0xd, 1)[0] & 0xf;
+        // Capability-AND the 0xD/1 feature word with the host, and keep the known workaround:
+        // clear XSAVES (bit 3) because guests (FreeBSD/NetBSD) take #UD when XSAVES is advertised
+        // with the model's fixed XCR0=0x7 and no supervisor-state support. Keep
+        // XSAVEOPT|XSAVEC|XGETBV1 (0x7); XFD (bit 4) is excluded too (no dynamic xfeatures).
+        let d1_eax = host_reg(0xd, 1)[0] & 0x7;
         out.push(ent(0xd, 0, [0x7, 0x340, 0x340, 0], 1));
         out.push(ent(0xd, 1, [d1_eax, 0x340, 0, 0], 1));
         out.push(ent(0xd, 2, [0x100, 0x240, 0, 0], 1));
@@ -923,7 +924,7 @@ mod tests {
         let d0 = find(&base, 0xd, 0);
         assert_eq!((d0.eax, d0.ebx, d0.ecx, d0.edx), (0x7, 0x340, 0x340, 0), "XCR0=7 layout");
         let d1 = find(&base, 0xd, 1);
-        assert_eq!((d1.eax, d1.ebx), (0xf, 0x340), "XSAVE feature bits / size");
+        assert_eq!((d1.eax, d1.ebx), (0x7, 0x340), "XSAVEOPT/XSAVEC/XGETBV1, XSAVES cleared");
         let d2 = find(&base, 0xd, 2);
         assert_eq!((d2.eax, d2.ebx), (0x100, 0x240), "YMM component size/offset");
         assert!(base.iter().all(|e| e.function != 0xd || e.index <= 3),
@@ -970,7 +971,7 @@ mod tests {
             assert_eq!((d0.eax, d0.ebx, d0.ecx, d0.edx), (0x7, 0x340, 0x340, 0),
                 "{name}: XCR0=7 layout");
             let d1 = find(&es, 0xd, 1);
-            assert_eq!(d1.eax & 0xf, 0xf, "{name}: XSAVEOPT/XSAVEC/XGETBV1/XSAVES");
+            assert_eq!(d1.eax & 0xf, 0x7, "{name}: XSAVEOPT/XSAVEC/XGETBV1, XSAVES cleared");
             assert_eq!(d1.eax & !0xf, 0, "{name}: no XFD leak");
             assert!(es.iter().all(|e| e.function != 0xd || e.index <= 3),
                 "{name}: no host AVX-512/PKRU subleaves leak through");
@@ -985,6 +986,9 @@ mod tests {
         let es = build_cpu_model(&old_amd, true, 0, 1, 2_300_000, CpuModel::X8664V3, false,
             &CpuFeatures::default());
         assert_eq!(find(&es, 0xd, 1).eax, 0x3, "0xD/1 feature word is capability-ANDed");
+        // XSAVES stays cleared even on hosts that support it (FreeBSD/NetBSD #UD path).
+        let full = build(&intel_host(), CpuModel::X8664V3);
+        assert_eq!(find(&full, 0xd, 1).eax & (1 << 3), 0, "XSAVES cleared");
     }
 
     #[test]

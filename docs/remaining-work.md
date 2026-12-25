@@ -223,7 +223,9 @@
 >   （`Port.srst_pending` + `port_soft_reset`），`PxCI` 返回 `pending_ci`，成功才清 slot 位，SRST 清位。
 > - **CPUID leaf 0xD**：闭集模型不再透传宿主 leaf 0xD（会泄露 AVX-512/PKRU 子叶与 0xa88 大小），
 >   固定输出 XCR0=0x7 布局（0xD/0: 7/0x340/0x340；0xD/1: 0xf/0x340；0xD/2: 0x100/0x240；0xD/3 零），
->   0xD/1 特性字与宿主 capability-AND（无 XSAVES 的早期 AMD 不谎报）；`raw_xsave` 保留作调试透传。
+>   0xD/1 特性字与宿主 capability-AND，并保留原规避：清 XSAVES（bit3，FreeBSD/NetBSD 在固定
+>   XCR0=0x7 下会 #UD；首版恢复 0xf 导致 compat 的 bsd/netbsd smoke 在 `root on dk1` 后
+>   `softints stuck` panic，已恢复为 0x7）；`raw_xsave` 保留作调试透传。
 > - **x86-64-v3 基线补全**：leaf 7 EBX mask 0x3e9 → 0x7e9（补 INVPCID，完整 v3 psABI 基线）；新增
 >   `x86_64_v3_baseline_is_complete_on_intel_and_amd_hosts` 单测，在 Intel/AMD 宿主表上断言 v3 必需位
 >   齐全、无 TSX/AVX-512、XSAVE 布局自洽；host-independence 测试纳入 `X8664V3`。`cpu = "host"` 保留，
