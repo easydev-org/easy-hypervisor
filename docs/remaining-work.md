@@ -230,10 +230,15 @@
 >   但 `/api/screen.png` 停在 EFI banner。`GpuCore` 新增 `scanout_published`（SET_SCANOUT with
 >   transfer 或 RESOURCE_FLUSH 置位，快照尾部向后兼容），置位后跳过 VRAM 重刷。实测 x86-64-v3
 >   2 vCPU 约 2 分钟显示 Android “Select a Home app” 界面；CI run 51809853203 PASS。
+> - **全量 smoke 回归与修正**：首版 stdvga 自动 ramfb（`e72607c`）让 SeaBIOS 客户机（AROS/Haiku/
+>   Kolibri/Toaru）的 BAR0（0xFD000000）与 ramfb slot（0xC0000000）地址错位、且 0x80000000 备用
+>   slot 压到低端 RAM，MidnightBSD/OpenBSD/Tribblix 也异常；改为**不启用 ramfb**、把 stdvga 原有的
+>   单块 host LFB 同时 alias 到两个 KVM slot（slot30=0xFD000000、slot29=0xC0000000）后，
+>   OpenIndiana（Xorg 到 lightdm）和 MidnightBSD（到 X 桌面）都恢复正常（`87e7eb2`）。
 > - 验证：workspace tests 28+19+468+11+34 全过、release 0 warning、Windows check 通过、musl 静态
 >   构建通过；os-compat 单系统 CI：android/blissos 51809853203 success、windows/windows-tiny11core
 >   51809865559 success、illumos/tribblix 51802792468 success、bsd/netbsd 51802783161 success；
->   全量 44 OS smoke run 51831382213（ehyp main e72607c）进行中。
+>   全量 44 OS smoke run 51836697793（ehyp main 87e7eb2）进行中。
 >
 > **Round 29（2026-12-25）— issue #2 续：Solaris xHCI 命令环 CRR、AHCI SRST、XSAVE 布局与 x86-64-v3 基线**：
 > - **xHCI CRCR 读回隐藏了 CRR（bit3）**：`xhci.rs` 读 CRCR 用 `& !0xe` 把 bit3 清掉，Solaris 11.4
