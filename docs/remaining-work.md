@@ -209,6 +209,32 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 30（2026-12-25）— issue #2 收尾：OpenIndiana Xorg SIGILL 根因（stdvga 槽位 + RAM-backed BAR0）、BlissOS 截图回归**：
+> - **OpenIndiana Xorg SIGILL 根因 1：q35 stdvga 槽位**。qemu `-device VGA` 在 q35 上是 `0:1.0`；
+>   illumos 的 devfs 用 PCI 路径生成 `/dev/fb0 -> fbs/text-0 -> devices/pci@0,0/display@1:text-0`。
+>   ehyp 的 `Q35Layout` 把 stdvga 放在 `0:2.0`（有 xhci 时 `0:8.0`），已安装盘的 `/dev/fb0`
+>   因此指向不存在的 `display@1`，Xorg 日志 `illumosfb: No devices detected`，lightdm 进
+>   maintenance。`q35_plan.rs` 改为 q35/OVMF（`!piix3`）下 stdvga 固定 `0:1.0`（与 qemu 一致），
+>   SeaBIOS/i440fx 仍走 slot 2 / 溢出槽。实测 `/devices/pci@0,0/display@1` 出现，Xorg 能探测到
+>   `illumos_fb 1280x800 32bpp`。
+> - **OpenIndiana Xorg SIGILL 根因 2：trapped BAR0 上的 AVX 非临时存储**。BAR0 未 RAM-backed 时
+>   每个像素写都是 MMIO exit，KVM 的 MMIO 指令模拟器不解码 32 字节 `vmovntdq`（`c5 fd e7 58 80`），
+>   注入 #UD → illumos 映射为 SIGILL，栈顶 `IlFbShadowUpdate+0x125` / 地址 `...3a1b`。guest 探针
+>   实测：`vmovntdq` 对 anon 内存 300 次 ×16 进程全 OK，对 `/dev/fb0` 映射必 SIGILL；`movdqu`/
+>   普通 `mov` 写 fb 正常；`ramfb=true` 时 Xorg 直达 lightdm 桌面。`machine_pc.rs` 改为 stdvga 始终
+>   使用 KVM RAM slot（`PC_FB_PADDR=0xC0000000`，16 MiB）承载 BAR0；`ramfb` 仍保留给 virtio-gpu/
+>   macOS。实测 `ramfb=false` 默认配置下 OpenIndiana 约 60s 到 lightdm 登录界面（1280x800，1023514
+>   非黑像素）。
+> - **BlissOS 截图回归**：`virtio-gpu` 驱动发布 scanout 0 后，`VirtioPciGpu::refresh_vga_display()`
+>   仍把 BAR0 里 OVMF 文本控制台残留像素覆盖到共享帧缓冲，Android 已起 `system_server`/`systemui`
+>   但 `/api/screen.png` 停在 EFI banner。`GpuCore` 新增 `scanout_published`（SET_SCANOUT with
+>   transfer 或 RESOURCE_FLUSH 置位，快照尾部向后兼容），置位后跳过 VRAM 重刷。实测 x86-64-v3
+>   2 vCPU 约 2 分钟显示 Android “Select a Home app” 界面；CI run 51809853203 PASS。
+> - 验证：workspace tests 28+19+468+11+34 全过、release 0 warning、Windows check 通过、musl 静态
+>   构建通过；os-compat 单系统 CI：android/blissos 51809853203 success、windows/windows-tiny11core
+>   51809865559 success、illumos/tribblix 51802792468 success、bsd/netbsd 51802783161 success；
+>   全量 44 OS smoke run 51831382213（ehyp main e72607c）进行中。
+>
 > **Round 29（2026-12-25）— issue #2 续：Solaris xHCI 命令环 CRR、AHCI SRST、XSAVE 布局与 x86-64-v3 基线**：
 > - **xHCI CRCR 读回隐藏了 CRR（bit3）**：`xhci.rs` 读 CRCR 用 `& !0xe` 把 bit3 清掉，Solaris 11.4
 >   `xhci_command_submit` 在每条命令后轮询 CRCR.CRR 等 5 秒超时 → `xhci_fm_runtime_reset` → 停控制器、
