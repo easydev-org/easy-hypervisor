@@ -178,6 +178,14 @@ impl VirtioPciGpu {
     /// Republish the virtio-vga BAR0 VRAM into the shared framebuffer (BGRA, W x H from DISPI).
     /// Called by the daemon's screen API through `PciDeviceInfo::refresh_display`.
     fn refresh_vga_display(&self) {
+        // Once the guest's virtio-gpu driver has published scanout 0, that frame is authoritative.
+        // BAR0 still contains the firmware's text-console pixels (OVMF/SeaBIOS wrote there before
+        // handoff), so re-blitting it on every screenshot would hide the live desktop (MEASURED:
+        // BlissOS Android booted system_server/systemui but /api/screen.png stayed on the EFI
+        // console banner).
+        if self.core.scanout_published() {
+            return;
+        }
         let w = self.dispi.regs[1] as u32;
         let h = self.dispi.regs[2] as u32;
         let bpp = self.dispi.regs[3] as u32;

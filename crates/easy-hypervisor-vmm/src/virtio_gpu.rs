@@ -142,6 +142,10 @@ pub struct GpuCore {
     fb: SharedFb,
     fb_w: u32,
     fb_h: u32,
+    /// Set once the guest's virtio-gpu driver has published scanout 0 (SET_SCANOUT on a resource
+    /// with transferred pixels, or RESOURCE_FLUSH). The virtio-vga transport uses this to stop
+    /// re-blitting the firmware's stale BAR0 text console over the driver's live frame.
+    scanout_published: bool,
     pub irq_pending: bool,
     pub deassert: bool,
 }
@@ -164,6 +168,7 @@ impl GpuCore {
             fb,
             fb_w: w,
             fb_h: h,
+            scanout_published: false,
             irq_pending: false,
             deassert: false,
         }
@@ -191,10 +196,18 @@ impl GpuCore {
 
     /// Publish composed scanout pixels to the shared framebuffer (called on SET_SCANOUT/FLUSH).
     fn publish_fb(&mut self, pixels: &[u8], w: u32, h: u32) {
+        self.scanout_published = true;
         self.fb
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .publish(pixels, w, h);
+    }
+
+    /// True once the guest's virtio-gpu driver owns scanout 0 (it has published at least one frame).
+    /// A virtio-vga device must then leave the shared framebuffer alone: BAR0 still holds whatever
+    /// the firmware's text console left there, and re-blitting it would hide the driver's output.
+    pub fn scanout_published(&self) -> bool {
+        self.scanout_published
     }
 
     pub fn device_features(&self, sel: u32) -> u32 {
@@ -709,6 +722,8 @@ impl GpuCore {
         w.u32(self.fb_h);
         w.bool(self.irq_pending);
         w.bool(self.deassert);
+        // Appended after the legacy fields so older snapshots still restore.
+        w.bool(self.scanout_published);
         w.finished()
     }
     pub(crate) fn restore_bytes(&mut self, b: &[u8]) -> bool {
@@ -722,10 +737,13 @@ impl GpuCore {
         let mut scan = [0u32; MAX_SCANOUTS];
         for s in scan.iter_mut() { let Some(v) = r.u32() else { return false; }; *s = v; }
         let (Some(fw), Some(fh), Some(irq), Some(de)) = (r.u32(), r.u32(), r.bool(), r.bool()) else { return false; };
+        // Older snapshots (before scanout_published) end here: infer the flag from the scanout map.
+        let sp = r.bool().unwrap_or(scan[0] != 0);
         self.tp = tp;
         self.events_read = er;
         self.scanouts = scan;
         self.fb_w = fw; self.fb_h = fh;
+        self.scanout_published = sp;
         self.irq_pending = irq; self.deassert = de;
         true
     }
@@ -976,5 +994,26 @@ mod tests {
             &pat[..16],
             "scanout framebuffer == transferred pixels"
         );
+        assert!(d.core.scanout_published(), "driver now owns scanout 0");
+    }
+
+    #[test]
+    fn scanout_published_only_after_driver_publishes() {
+        let mut d = dev();
+        let m = mem();
+        assert!(!d.core.scanout_published(), "fresh device: firmware owns the screen");
+        // SET_SCANOUT on a never-transferred resource must not claim the scanout.
+        let mut c = hdr(CMD_RESOURCE_CREATE_2D);
+        c.extend_from_slice(&2u32.to_le_bytes());
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&4u32.to_le_bytes());
+        c.extend_from_slice(&4u32.to_le_bytes());
+        let _ = run_cmd(&mut d, &m, &c);
+        let mut s = hdr(CMD_SET_SCANOUT);
+        s.extend_from_slice(&[0u8; 16]);
+        s.extend_from_slice(&0u32.to_le_bytes());
+        s.extend_from_slice(&2u32.to_le_bytes());
+        let _ = run_cmd(&mut d, &m, &s);
+        assert!(!d.core.scanout_published(), "zero-frame scanout is not a published frame");
     }
 }
