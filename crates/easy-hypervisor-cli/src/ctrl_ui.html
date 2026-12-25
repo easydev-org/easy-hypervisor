@@ -2,40 +2,174 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>easy-hypervisor — control</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px/1.4 system-ui, sans-serif; }
-  #bar { display: flex; gap: 8px; align-items: center; padding: 6px 10px; background: #1c1c1c; border-bottom: 1px solid #333; }
-  #wrap { display: flex; justify-content: center; align-items: center; height: calc(100% - 34px); overflow: hidden; }
-  canvas { background: #000; outline: 1px solid #333; max-width: 100%; max-height: 100%; cursor: none; }
-  #wrap { position: relative; }
-  #cursor { position: fixed; width: 16px; height: 16px; pointer-events: none; z-index: 10; display: none;
-            background: no-repeat center/contain url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1 1 L1 12 L4 9 L6.5 14.5 L8.5 13.5 L6 8 L10.5 8 Z' fill='white' stroke='black' stroke-width='1'/%3E%3C/svg%3E"); }
-  #hint { color: #aaa; font-size: 12px; }
-  input, button { background: #2a2a2a; color: #ddd; border: 1px solid #444; border-radius: 3px; padding: 2px 6px; }
-  #status { color: #8c8; }
+  :root {
+    --bg: #0b0d10; --panel: #151a21; --panel2: #1c232d; --line: #2a3340;
+    --fg: #e6edf3; --dim: #8b98a9; --ok: #3fb950; --bad: #f85149; --accent: #2f81f7;
+    --safe-t: env(safe-area-inset-top, 0px); --safe-b: env(safe-area-inset-bottom, 0px);
+    --safe-l: env(safe-area-inset-left, 0px); --safe-r: env(safe-area-inset-right, 0px);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans CJK SC", sans-serif; }
+  #app { display: flex; flex-direction: column; height: 100dvh; width: 100vw; padding: var(--safe-t) var(--safe-r) var(--safe-b) var(--safe-l); }
+
+  /* ---- top bar ---- */
+  #topbar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: var(--panel);
+    border-bottom: 1px solid var(--line); flex: 0 0 auto; min-height: 46px; }
+  #dot { width: 9px; height: 9px; border-radius: 50%; background: var(--dim); flex: 0 0 auto; }
+  #dot.ok { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+  #dot.bad { background: var(--bad); }
+  #title { font-weight: 600; letter-spacing: .2px; flex: 0 0 auto; }
+  #status { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 auto; }
+  .btn { background: var(--panel2); color: var(--fg); border: 1px solid var(--line); border-radius: 9px;
+    padding: 8px 12px; min-height: 38px; font: inherit; cursor: pointer; user-select: none; }
+  .btn:active { background: #263243; }
+  .btn.icon { min-width: 42px; padding: 6px 9px; font-size: 16px; }
+  .btn.on { border-color: var(--accent); color: #cfe3ff; }
+  .btn[disabled] { opacity: .45; cursor: default; }
+  .spacer { flex: 1 1 auto; }
+
+  /* ---- stage / canvas ---- */
+  #stage { position: relative; flex: 1 1 auto; min-height: 0; background: #000; overflow: hidden;
+    display: flex; align-items: center; justify-content: center; touch-action: none; }
+  #viewport { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; height: 100%;
+    transform-origin: center center; will-change: transform; }
+  canvas { background: #000; display: block; max-width: 100%; max-height: 100%; outline: none; cursor: none;
+    touch-action: none; user-select: none; -webkit-user-select: none; }
+  #cursor { position: fixed; width: 18px; height: 18px; pointer-events: none; z-index: 20; display: none;
+    background: no-repeat center/contain url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1 1 L1 12 L4 9 L6.5 14.5 L8.5 13.5 L6 8 L10.5 8 Z' fill='white' stroke='black' stroke-width='1'/%3E%3C/svg%3E"); }
+  #toast { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); background: rgba(0,0,0,.82);
+    border: 1px solid var(--line); color: var(--fg); padding: 7px 12px; border-radius: 999px; font-size: 12px;
+    max-width: 92%; text-align: center; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 30; }
+  #toast.show { opacity: 1; }
+  #zoomHud { position: absolute; right: 10px; top: 10px; background: rgba(0,0,0,.6); border: 1px solid var(--line);
+    color: var(--dim); font-size: 11px; padding: 3px 8px; border-radius: 999px; display: none; z-index: 15; }
+
+  /* ---- key bar ---- */
+  #keybar { display: flex; gap: 6px; padding: 6px 8px; background: var(--panel); border-top: 1px solid var(--line);
+    overflow-x: auto; overflow-y: hidden; flex: 0 0 auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  #keybar::-webkit-scrollbar { display: none; }
+  #keybar[hidden] { display: none; }
+  #keybar .key { flex: 0 0 auto; min-width: 46px; min-height: 42px; padding: 6px 10px; font-size: 13px;
+    background: var(--panel2); border: 1px solid var(--line); color: var(--fg); border-radius: 9px; }
+  #keybar .key:active { background: #263243; }
+  #keybar .key.mod.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #keybar .key.wide { min-width: 68px; }
+
+  /* ---- bottom sheet ---- */
+  #sheetMask { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 40; }
+  #sheetMask[hidden] { display: none; }
+  #sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 41; background: var(--panel);
+    border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; padding: 12px 14px calc(14px + var(--safe-b));
+    max-height: 82dvh; overflow-y: auto; }
+  #sheet[hidden] { display: none; }
+  #sheet h3 { margin: 2px 0 10px; font-size: 15px; }
+  .row { display: flex; gap: 8px; align-items: center; margin: 8px 0; flex-wrap: wrap; }
+  .row label { color: var(--dim); font-size: 12px; min-width: 64px; }
+  input[type=password], input[type=text], select { background: var(--panel2); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 9px; padding: 9px 10px; font: inherit; font-size: 16px; min-height: 40px; flex: 1 1 140px; min-width: 0; }
+  .info { color: var(--dim); font-size: 12px; line-height: 1.6; }
+  .info b { color: var(--fg); font-weight: 600; }
+  .hintbox { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; margin-top: 8px;
+    color: var(--dim); font-size: 12px; line-height: 1.7; }
+  .hintbox kbd { background: #0f1318; border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; font-family: inherit; color: var(--fg); }
+
+  /* ---- hidden IME input (soft keyboard) ---- */
+  #ime { position: fixed; left: 0; top: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; margin: 0;
+    font-size: 16px; pointer-events: none; z-index: -1; }
+
+  @media (max-width: 520px) {
+    #title { display: none; }
+    #status { font-size: 11px; }
+    .btn.icon { min-width: 38px; padding: 5px 7px; }
+  }
+  @media (min-width: 900px) {
+    #sheet { left: auto; right: 12px; bottom: 12px; width: 380px; border-radius: 14px; border: 1px solid var(--line); }
+    #sheetMask { display: none; }
+  }
 </style>
 </head>
 <body>
-<div id="bar">
-  <span>ehctrl</span>
-  <input id="token" type="password" placeholder="control token" size="14">
-  <button id="btnAuth">Connect/Auth</button>
-  <span id="status">disconnected</span>
-  <button id="btnAudio">Audio: on</button>
-  <span id="hint">click canvas to capture keyboard/mouse</span>
-  <select id="quality">
-    <option value="native">native</option>
-    <option value="hd">HD 1080p</option>
-    <option value="sd">SD 720p</option>
-  </select>
+<div id="app">
+  <header id="topbar">
+    <span id="dot"></span>
+    <span id="title">ehctrl</span>
+    <span id="status">connecting…</span>
+    <span class="spacer"></span>
+    <button id="btnAudio" class="btn icon" title="audio">Audio: on</button>
+    <button id="btnKeys" class="btn icon" title="on-screen keys">⌨</button>
+    <button id="btnMenu" class="btn icon" title="menu">☰</button>
+  </header>
+  <main id="stage">
+    <div id="viewport"><canvas id="cv" width="1024" height="768" tabindex="0"></canvas></div>
+    <div id="cursor"></div>
+    <div id="zoomHud">1.0×</div>
+    <div id="toast"></div>
+  </main>
+  <div id="keybar" hidden>
+    <button class="key mod" data-mod="1">Ctrl</button>
+    <button class="key mod" data-mod="4">Alt</button>
+    <button class="key mod" data-mod="2">Shift</button>
+    <button class="key mod" data-mod="8">Meta</button>
+    <button class="key" data-key="Escape">Esc</button>
+    <button class="key" data-key="Tab">Tab</button>
+    <button class="key wide" data-key="Backspace">⌫</button>
+    <button class="key wide" data-key="Enter">Enter</button>
+    <button class="key" data-key="ArrowLeft">←</button>
+    <button class="key" data-key="ArrowUp">↑</button>
+    <button class="key" data-key="ArrowDown">↓</button>
+    <button class="key" data-key="ArrowRight">→</button>
+    <button class="key" data-key="Delete">Del</button>
+    <button class="key" data-key="Home">Home</button>
+    <button class="key" data-key="End">End</button>
+    <button class="key" data-key="PageUp">PgUp</button>
+    <button class="key" data-key="PageDown">PgDn</button>
+    <button class="key" data-key="F1">F1</button>
+    <button class="key" data-key="F5">F5</button>
+    <button class="key" data-key="F11">F11</button>
+    <button class="key" data-key="F12">F12</button>
+    <button class="key wide" id="keyIme">Type…</button>
+  </div>
 </div>
-<div id="wrap"><canvas id="cv" width="1024" height="768" tabindex="0"></canvas><div id="cursor"></div></div>
+<div id="sheetMask" hidden></div>
+<aside id="sheet" hidden>
+  <h3>Connection</h3>
+  <div class="row">
+    <input id="token" type="password" placeholder="control token (empty if open)" autocomplete="off">
+    <button id="btnAuth" class="btn">Connect</button>
+  </div>
+  <div class="row">
+    <label for="quality">Quality</label>
+    <select id="quality">
+      <option value="native">Native</option>
+      <option value="hd">HD 1080p</option>
+      <option value="sd">SD 720p</option>
+    </select>
+  </div>
+  <div class="row">
+    <button id="btnZoomReset" class="btn">Reset zoom</button>
+    <button id="btnReload" class="btn">Reconnect</button>
+  </div>
+  <h3 style="margin-top:14px">Session</h3>
+  <div class="info" id="info">—</div>
+  <div class="hintbox">
+    <b>Touch</b>: tap = left click · drag = move/drag · long-press = right click · two-finger drag = scroll · pinch = zoom.<br>
+    <b>Keyboard</b>: tap <kbd>⌨</kbd> for the key bar, <kbd>Type…</kbd> to open the phone keyboard (IME text is sent as text).<br>
+    <b>Desktop</b>: click the canvas, then mouse/keyboard work directly.
+  </div>
+</aside>
+<textarea id="ime" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true"></textarea>
 <script>
 "use strict";
-// Minimal ehctrl client: WebSocket binary frames, H.264 Annex-B -> WebCodecs VideoDecoder -> canvas
-// (no raw fallback: decode failure drops frames), pointer + keyboard input. Protocol constants
-// mirror docs/ctrl-protocol.md.
+// ehctrl browser client: WebSocket binary frames, H.264 Annex-B -> WebCodecs VideoDecoder -> canvas,
+// Opus -> AudioDecoder -> WebAudio, touch/mouse/keyboard input. Protocol constants mirror
+// docs/ctrl-protocol.md.
 const T_HELLO = 0x01, T_HELLO_ACK = 0x02, T_AUTH = 0x03, T_AUTH_OK = 0x04;
 const T_VIDEO = 0x10, T_VIDEO_RAW = 0x11, T_KEY = 0x33, T_TEXT = 0x34, T_POINTER_MOVE = 0x30,
       T_POINTER_BUTTON = 0x31, T_POINTER_SCROLL = 0x32, T_CONFIG_SET = 0x40, T_CONFIG_ACK = 0x41,
@@ -48,17 +182,25 @@ const textDec = new TextDecoder();
 
 let ws = null, ctrl = false, geom = { w: 0, h: 0 };
 let pending = new Uint8Array(0);
-// Video codec state: the server is H.264-only (raw BGRA is only for builds without the encoder).
-// `dec` is the WebCodecs VideoDecoder; a decode failure drops frames, it never asks for raw.
 let codec = null, dec = null, decConfigured = false, decError = false, decPending = [];
 const hasWebCodecs = typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined";
 const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
-const statusEl = document.getElementById("status");
+const statusEl = document.getElementById("status"), dotEl = document.getElementById("dot");
 const tokenEl = document.getElementById("token");
 const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ctrl";
-const proto = location.pathname.startsWith("/ctrl-ui") ? "ehctrl.v1" : "ehctrl.v1";
+const proto = "ehctrl.v1";
 
-function setStatus(s, ok) { statusEl.textContent = s; statusEl.style.color = ok ? "#8c8" : "#c88"; }
+function setStatus(s, ok) {
+  statusEl.textContent = s;
+  statusEl.style.color = ok ? "#9fd6a8" : (ok === false ? "#f0a3a3" : "var(--dim)");
+  dotEl.className = ok ? "ok" : (ok === false ? "bad" : "");
+}
+let toastTimer = 0;
+function toast(s) {
+  const t = document.getElementById("toast");
+  t.textContent = s; t.classList.add("show");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 2600);
+}
 function u16(b, o) { return (b[o] << 8) | b[o + 1]; }
 function u32(b, o) { return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; }
 function u64(b, o) { return Number((BigInt(u32(b, o)) << 32n) | BigInt(u32(b, o + 4))); }
@@ -73,17 +215,32 @@ function sendFrame(type, payload) {
   out.set(p, 6);
   ws.send(out);
 }
-
 function sendHelloAck(want) {
   const name = enc.encode("browser");
   const ack = new Uint8Array(1 + 1 + name.length + 1 + 4);
   ack[0] = 1; ack[1] = name.length; ack.set(name, 2); ack[2 + name.length] = want;
   sendFrame(T_HELLO_ACK, ack);
 }
+function sendKey(name, down, mods) {
+  const nb = enc.encode(name);
+  const p = new Uint8Array(2 + nb.length + 1);
+  p[0] = nb.length; p.set(nb, 1); p[1 + nb.length] = down ? 1 : 0; p[2 + nb.length] = mods || 0;
+  sendFrame(T_KEY, p);
+}
+function sendPointerMove(x, y) {
+  const p = new Uint8Array(5); p[0] = 0; p[1] = x >> 8; p[2] = x & 255; p[3] = y >> 8; p[4] = y & 255;
+  sendFrame(T_POINTER_MOVE, p);
+}
+function sendPointerButton(button, down) {
+  sendFrame(T_POINTER_BUTTON, new Uint8Array([0, button, down ? 1 : 0]));
+}
+function sendPointerScroll(dx, dy) {
+  const p = new Uint8Array(5); p[0] = 0; p[1] = (dx >> 8) & 255; p[2] = dx & 255; p[3] = (dy >> 8) & 255; p[4] = dy & 255;
+  sendFrame(T_POINTER_SCROLL, p);
+}
 
 // ---- H.264 / WebCodecs decoding ----------------------------------------------------------
 function findNal(au, type) {
-  // Annex-B: scan 00 00 01 / 00 00 00 01 start codes.
   for (let i = 0; i + 4 < au.length; i++) {
     let sc = 0;
     if (au[i] === 0 && au[i+1] === 0 && au[i+2] === 1) sc = 3;
@@ -95,39 +252,35 @@ function findNal(au, type) {
   }
   return null;
 }
-
 function resetDecoder() {
   if (dec) { try { dec.close(); } catch (e) {} }
   dec = null; decConfigured = false; decPending = [];
 }
-
 function h264CodecString(au) {
   const sps = findNal(au, 7);
   if (!sps || sps.data.length < 3) return "avc1.42E01F";
   const hex = (v) => v.toString(16).padStart(2, "0").toUpperCase();
   return "avc1." + hex(sps.data[0]) + hex(sps.data[1]) + hex(sps.data[2]);
 }
-
 function onDecodedFrame(frame) {
   try { ctx.drawImage(frame, 0, 0, cv.width, cv.height); } catch (e) {}
   frame.close();
 }
-
 function configureDecoder(au) {
   const cs = h264CodecString(au);
   try {
     dec = new VideoDecoder({
       output: onDecodedFrame,
       error: (e) => {
-        decError = true;
-        resetDecoder();
-        // No raw fallback: keep the last picture and report the error (frames are dropped).
+        decError = true; resetDecoder();
         setStatus("h264 decoder error: " + (e && e.message ? e.message : e), false);
+        toast("video decoder error — retrying on next keyframe");
+        // Ask for a fresh keyframe so a transient error can recover.
+        setTimeout(() => { if (ws && ws.readyState === 1) { decError = false; sendFrame(T_KEYFRAME_REQ, new Uint8Array([0])); } }, 500);
       },
     });
     dec.configure({ codec: cs, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
     decConfigured = true;
-    // Replay any frames that arrived before configure completed.
     const q = decPending; decPending = [];
     for (const item of q) decodeAu(item.au, item.pts, item.key);
   } catch (e) {
@@ -135,7 +288,6 @@ function configureDecoder(au) {
     setStatus("h264 configure failed: " + e, false);
   }
 }
-
 let lastKeyReq = 0;
 function decodeAu(au, pts, key) {
   if (decError) return;
@@ -146,7 +298,6 @@ function decodeAu(au, pts, key) {
   }
   if (!decConfigured) {
     if (!key) {
-      // No keyframe yet: ask the server for an IDR (rate-limited to 1/s) and drop deltas.
       const now = Date.now();
       if (now - lastKeyReq > 1000) { lastKeyReq = now; sendFrame(T_KEYFRAME_REQ, new Uint8Array([0])); }
       return;
@@ -166,19 +317,13 @@ function decodeAu(au, pts, key) {
 }
 
 // ---- audio (M4): Opus over WebCodecs AudioDecoder -> WebAudio --------------------------------
-// Opt-in: the server sends Audio frames only after AudioReq. Decoding prefers WebCodecs
-// AudioDecoder (Opus) feeding an AudioContext; if the browser lacks AudioDecoder we say so.
 let audioOn = false, audioCtx = null, audioDec = null, audioGain = null, audioNextT = 0, audioSeq = -1;
 let serverHasAudio = false;
 let audioPackets = 0, audioBytes = 0;
 const hasAudioDecoder = typeof AudioDecoder !== "undefined" && typeof AudioData !== "undefined";
-
 function opusHead() {
-  // RFC 7845 OpusHead: magic, version=1, channels=2, pre-skip=0, input rate=48000, gain=0, mapping=0
-  const d = new Uint8Array([79,112,117,115,72,101,97,100, 1, 2, 0,0, 0x80,0xbb,0,0, 0,0, 0]);
-  return d;
+  return new Uint8Array([79,112,117,115,72,101,97,100, 1, 2, 0,0, 0x80,0xbb,0,0, 0,0, 0]);
 }
-
 function setupAudioDecoder() {
   if (!hasAudioDecoder) return false;
   try {
@@ -198,10 +343,10 @@ function setupAudioDecoder() {
           src.buffer = buf;
           src.connect(audioGain);
           const now = audioCtx.currentTime;
-          if (audioNextT < now + 0.02) audioNextT = now + 0.05; // resync after underrun
+          if (audioNextT < now + 0.02) audioNextT = now + 0.05;
           src.start(audioNextT);
           audioNextT += frames / rate;
-        } catch (e) { /* ignore a bad frame */ }
+        } catch (e) {}
         audioData.close();
       },
       error: (e) => { setStatus("audio decoder error: " + (e && e.message ? e.message : e), false); },
@@ -214,12 +359,10 @@ function setupAudioDecoder() {
     return false;
   }
 }
-
 function setAudioUi() {
   const b = document.getElementById("btnAudio");
-  if (b) b.textContent = audioOn ? "Audio: on" : "Audio: off";
+  if (b) { b.textContent = audioOn ? "Audio: on" : "Audio: off"; b.classList.toggle("on", audioOn); }
 }
-
 function enableAudio(silent) {
   if (!ctrl) return false;
   if (audioOn) return true;
@@ -234,7 +377,6 @@ function enableAudio(silent) {
       audioGain.gain.value = 1.0;
       audioGain.connect(audioCtx.destination);
     }
-    // Autoplay policy: if the context is suspended before a user gesture, resume on first click/key.
     if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
   } catch (e) {
     setStatus("WebAudio init failed: " + e, false);
@@ -248,33 +390,21 @@ function enableAudio(silent) {
   setAudioUi();
   return true;
 }
-
 function disableAudio() {
-  if (audioOn) {
-    sendFrame(T_AUDIO_OFF, new Uint8Array(0));
-  }
+  if (audioOn) sendFrame(T_AUDIO_OFF, new Uint8Array(0));
   audioOn = false;
   if (audioDec) { try { audioDec.close(); } catch (e) {} audioDec = null; }
   setAudioUi();
 }
-
-function toggleAudio() {
-  if (!ctrl) return;
-  if (!audioOn) enableAudio(false); else disableAudio();
-}
-
-// Audio is ON by default: after the first Hello (which tells us whether the server has audio) and
-// a CONTROL AuthOk, enable it without waiting for a click. Browsers may keep the AudioContext
-// suspended until the first user gesture; we resume it on any pointer/key event.
+function toggleAudio() { if (!ctrl) return; if (!audioOn) enableAudio(false); else disableAudio(); }
+// Audio is ON by default once the server advertises hasAudio and the session is CONTROL.
 let audioAutoTried = false;
 function maybeAutoEnableAudio() {
   if (audioAutoTried || audioOn || !ctrl || !serverHasAudio) return;
   audioAutoTried = true;
   enableAudio(true);
 }
-function resumeAudioOnGesture() {
-  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
-}
+function resumeAudioOnGesture() { if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {}); }
 window.addEventListener("pointerdown", resumeAudioOnGesture, { capture: true });
 window.addEventListener("keydown", resumeAudioOnGesture, { capture: true });
 
@@ -286,35 +416,32 @@ function handleAudio(p) {
   const packet = p.subarray(12);
   audioSeq = seq; audioPackets++; audioBytes += packet.length;
   try {
-    const chunk = new EncodedAudioChunk({ type: "key", timestamp: pts, data: packet });
-    audioDec.decode(chunk);
+    audioDec.decode(new EncodedAudioChunk({ type: "key", timestamp: pts, data: packet }));
   } catch (e) {
-    // A decode error should not tear down video; report once.
     setStatus("audio decode error: " + e, false);
   }
 }
 
+// ---- connection ------------------------------------------------------------------------------
 function connect() {
   if (ws && ws.readyState <= 1) { ws.close(); }
   ws = new WebSocket(url, proto);
   ws.binaryType = "arraybuffer";
-  setStatus("connecting…", false);
+  setStatus("connecting…", null);
   ws.onopen = () => {
-    setStatus("connected (view)", true);
-    // HelloAck: version 1, client name, codec H.264. There is no raw fallback: if this browser
-    // cannot decode H.264 (no WebCodecs / unsupported profile), the canvas stays blank and the
-    // status says so — frames are not downgraded to raw.
+    setStatus("connected", true);
     sendHelloAck(CODEC_H264);
-    // Always send Auth (empty token is fine: an open server grants CONTROL and answers AuthOk).
     sendFrame(T_AUTH, enc.encode(tokenEl.value));
   };
   ws.onclose = () => {
-    setStatus("closed", false);
-    audioOn = false; setAudioUi();
-    audioAutoTried = false;
+    setStatus("disconnected", false);
+    audioOn = false; setAudioUi(); audioAutoTried = false;
     if (audioDec) { try { audioDec.close(); } catch (e) {} audioDec = null; }
+    // Auto-reconnect after a short delay (keeps mobile sessions alive across sleep/network blips).
+    clearTimeout(connect._t);
+    connect._t = setTimeout(() => { if (!ws || ws.readyState > 1) connect(); }, 2000);
   };
-  ws.onerror = () => setStatus("error", false);
+  ws.onerror = () => setStatus("connection error", false);
   ws.onmessage = async (ev) => {
     const chunk = new Uint8Array(ev.data);
     const merged = new Uint8Array(pending.length + chunk.length);
@@ -331,9 +458,22 @@ function connect() {
   };
 }
 
+let infoEl = null;
+function updateInfo() {
+  if (!infoEl) infoEl = document.getElementById("info");
+  const d = document.getElementById("dot");
+  const parts = [
+    `state: <b>${ctrl ? "CONTROL" : "VIEW"}</b>`,
+    `display: <b>${geom.w}×${geom.h}</b>`,
+    `video: <b>${codec === CODEC_H264 ? "H.264" : "raw"}</b>`,
+    `audio: <b>${audioOn ? "on" : "off"}</b> (${serverHasAudio ? "available" : "unavailable"})`,
+    `zoom: <b>${zoom.toFixed(1)}×</b>`,
+  ];
+  infoEl.innerHTML = parts.join("<br>");
+}
+
 function handle(type, flags, p) {
   if (type === T_HELLO) {
-    // v1: version u8, caps u32, n_display u8, displays[], blocks (tag u8, len u16, payload).
     const ver = p[0]; const caps = u32(p, 1); const n = p[5];
     let o = 6;
     for (let i = 0; i < n; i++) {
@@ -342,7 +482,7 @@ function handle(type, flags, p) {
       if (i === 0 && w > 0 && h > 0) {
         if (w !== cv.width || h !== cv.height) { cv.width = w; cv.height = h; }
         geom = { w, h };
-        document.title = `ehctrl ${w}×${h} v${ver}`;
+        document.title = `ehctrl ${w}×${h}`;
       }
     }
     let activeCodec = CODEC_RAW, encW = geom.w, encH = geom.h, hasAudio = false;
@@ -351,8 +491,7 @@ function handle(type, flags, p) {
       const bp = p.subarray(o + 3, o + 3 + blen);
       o += 3 + blen;
       if (tag === 0x01 && bp.length >= 14) {
-        activeCodec = bp[2];
-        encW = u16(bp, 10); encH = u16(bp, 12);
+        activeCodec = bp[2]; encW = u16(bp, 10); encH = u16(bp, 12);
       } else if (tag === 0x02 && bp.length >= 8) {
         hasAudio = bp[0] !== 0;
       }
@@ -362,160 +501,352 @@ function handle(type, flags, p) {
     if (ab) { ab.disabled = !hasAudio; if (!hasAudio) ab.title = "server has no audio"; }
     maybeAutoEnableAudio();
     if (activeCodec !== codec) {
-      // New Hello (initial or after ConfigSet): reset the decoder so the next IDR configures a
-      // fresh one.
       if (activeCodec === CODEC_H264) { resetDecoder(); decError = false; }
       codec = activeCodec;
     }
-    setStatus(`control session (${geom.w}×${geom.h}, ${codec === CODEC_H264 ? "H.264" : "raw"})`, ctrl);
+    setStatus(`CONTROL · ${geom.w}×${geom.h} · ${codec === CODEC_H264 ? "H.264" : "raw"}`, ctrl);
+    updateInfo();
+    if (!rotHintShown && geom.w > geom.h && window.innerHeight > window.innerWidth) {
+      rotHintShown = true;
+      setTimeout(() => toast("Rotate phone to landscape for a larger view · double-tap to zoom"), 600);
+    }
   } else if (type === T_VIDEO) {
-    // display u8, codec u8, seq u64, pts_us u64, Annex-B AU
     const vcodec = p[1];
     const seq = u64(p, 2);
     const pts = u64(p, 10);
     const au = p.subarray(18);
-    if (vcodec === CODEC_H264 && au.length > 0) {
-      decodeAu(au, pts, (flags & F_KEYFRAME) !== 0);
-    }
+    if (vcodec === CODEC_H264 && au.length > 0) decodeAu(au, pts, (flags & F_KEYFRAME) !== 0);
   } else if (type === T_AUDIO) {
     handleAudio(p);
   } else if (type === T_AUTH_OK) {
     ctrl = p[0] === 1;
     setStatus(ctrl ? "CONTROL" : "VIEW (read-only)", ctrl);
-    if (ctrl) cv.focus();
     maybeAutoEnableAudio();
+    updateInfo();
   } else if (type === T_VIDEO_RAW) {
     drawVideoRaw(p);
   } else if (type === T_CONFIG_ACK) {
     const ok = p[0] === 1;
     if (!ok) { const n = p[1]; setStatus("config refused: " + textDec.decode(p.subarray(2, 2 + n)), false); }
+    else toast("video config applied");
   } else if (type === T_PING) {
     sendFrame(T_PONG, p);
   }
 }
 
 function drawVideoRaw(p) {
-  // display u8, seq u64, pts u64, flags u8, x u16, y u16, w u16, h u16, bpp u8, BGRA bytes
   const flags = p[17];
   const x = u16(p, 18), y = u16(p, 20), w = u16(p, 22), h = u16(p, 24), bpp = p[26];
   if (bpp !== 4 || w === 0 || h === 0) return;
   const px = p.subarray(27, 27 + w * h * 4);
   if (px.length < w * h * 4) return;
   const img = new ImageData(new Uint8ClampedArray(px.buffer.slice(px.byteOffset, px.byteOffset + px.length)), w, h);
-  // BGRA -> RGBA: swap B and R in place.
   const d = img.data;
   for (let i = 0; i < d.length; i += 4) { const b = d[i]; d[i] = d[i + 2]; d[i + 2] = b; d[i + 3] = 255; }
   ctx.putImageData(img, x, y);
 }
 
-// ---- input ------------------------------------------------------------------------------
-function norm(ev) {
+// ---- zoom / pan (pinch on touch; reset via menu) ---------------------------------------------
+let zoom = 1, panX = 0, panY = 0, rotHintShown = false;
+const viewportEl = document.getElementById("viewport");
+const zoomHud = document.getElementById("zoomHud");
+function applyZoom() {
+  viewportEl.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+  zoomHud.style.display = zoom !== 1 ? "block" : "none";
+  zoomHud.textContent = zoom.toFixed(1) + "×";
+  updateInfo();
+}
+function resetZoom() { zoom = 1; panX = 0; panY = 0; applyZoom(); }
+
+// ---- pointer coordinate mapping ------------------------------------------------------------
+const cursorEl = document.getElementById("cursor");
+function normXY(clientX, clientY) {
   const r = cv.getBoundingClientRect();
-  const x = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
-  const y = Math.max(0, Math.min(1, (ev.clientY - r.top) / r.height));
+  const x = Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)));
+  const y = Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height)));
   return [Math.round(x * 32767), Math.round(y * 32767)];
 }
-const cursorEl = document.getElementById("cursor");
-const hintEl = document.getElementById("hint");
-function showCursor(ev) {
-  const r = cv.getBoundingClientRect();
+function showCursor(clientX, clientY) {
   cursorEl.style.display = "block";
-  cursorEl.style.left = (ev.clientX - 1) + "px";
-  cursorEl.style.top = (ev.clientY - 1) + "px";
+  cursorEl.style.left = (clientX - 2) + "px";
+  cursorEl.style.top = (clientY - 2) + "px";
 }
-function moveEv(ev) {
-  showCursor(ev);
-  if (!ctrl) return;
-  const [x, y] = norm(ev);
-  const p = new Uint8Array(5); p[0] = 0; p[1] = x >> 8; p[2] = x & 255; p[3] = y >> 8; p[4] = y & 255;
-  sendFrame(T_POINTER_MOVE, p);
-}
+
+// ---- mouse (desktop) -------------------------------------------------------------------------
 const btnMap = { 0: 0, 1: 1, 2: 2 };
-cv.addEventListener("mousemove", moveEv);
-cv.addEventListener("mouseleave", () => { cursorEl.style.display = "none"; });
-cv.addEventListener("focus", () => { hintEl.textContent = "keyboard/mouse captured"; hintEl.style.color = "#8c8"; });
-cv.addEventListener("blur", () => { hintEl.textContent = "click canvas to capture keyboard/mouse"; hintEl.style.color = "#aaa"; });
-cv.addEventListener("mousedown", (ev) => {
-  if (!ctrl) return; ev.preventDefault(); cv.focus();
-  moveEv(ev);
-  const p = new Uint8Array([0, btnMap[ev.button] ?? 0, 1]); sendFrame(T_POINTER_BUTTON, p);
+cv.addEventListener("mousemove", (ev) => {
+  if (ev.pointerType === "touch") return;
+  showCursor(ev.clientX, ev.clientY);
+  if (!ctrl) return;
+  const [x, y] = normXY(ev.clientX, ev.clientY);
+  sendPointerMove(x, y);
 });
-cv.addEventListener("mouseup", (ev) => {
-  if (!ctrl) return; ev.preventDefault();
-  const p = new Uint8Array([0, btnMap[ev.button] ?? 0, 0]); sendFrame(T_POINTER_BUTTON, p);
+cv.addEventListener("mouseleave", () => { cursorEl.style.display = "none"; });
+cv.addEventListener("mousedown", (ev) => {
+  ev.preventDefault(); cv.focus();
+  if (!ctrl) return;
+  showCursor(ev.clientX, ev.clientY);
+  const [x, y] = normXY(ev.clientX, ev.clientY);
+  sendPointerMove(x, y);
+  sendPointerButton(btnMap[ev.button] ?? 0, true);
+});
+window.addEventListener("mouseup", (ev) => {
+  if (!ctrl) return;
+  if (ev.target && ev.target.tagName === "CANVAS") {
+    ev.preventDefault();
+    sendPointerButton(btnMap[ev.button] ?? 0, false);
+  }
 });
 cv.addEventListener("contextmenu", (ev) => ev.preventDefault());
 cv.addEventListener("wheel", (ev) => {
   if (!ctrl) return; ev.preventDefault();
   const dy = Math.max(-10, Math.min(10, Math.round(-ev.deltaY / 40)));
   const dx = Math.max(-10, Math.min(10, Math.round(ev.deltaX / 40)));
-  const p = new Uint8Array(5); p[0] = 0; p[1] = (dx >> 8) & 255; p[2] = dx & 255; p[3] = (dy >> 8) & 255; p[4] = dy & 255;
-  sendFrame(T_POINTER_SCROLL, p);
+  sendPointerScroll(dx, dy);
 }, { passive: false });
 
-const MOD = { Control: 1, Shift: 2, Alt: 4, Meta: 8 };
+// ---- touch (mobile) --------------------------------------------------------------------------
+// Tap = left click; drag = left-button drag; long-press = right click; two-finger drag = scroll;
+// pinch = zoom (when zoomed, two-finger drag pans the view). All coordinates normalized via rect.
+const touches = new Map(); // identifier -> {x, y, sx, sy, t0, moved, dragging}
+let twoFinger = null; // {d0, zoom0, mx, my, panX0, panY0}
+function touchList(ev) { return Array.from(ev.touches); }
+function dist(t1, t2) { return Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY); }
+function cancelDrag(t) {
+  if (t && t.dragging) { sendPointerButton(0, false); t.dragging = false; }
+}
+cv.addEventListener("touchstart", (ev) => {
+  ev.preventDefault();
+  if (!ctrl) return;
+  for (const t of touchList(ev)) {
+    if (!touches.has(t.identifier)) {
+      touches.set(t.identifier, { x: t.clientX, y: t.clientY, sx: t.clientX, sy: t.clientY, t0: performance.now(), moved: false, dragging: false });
+    }
+  }
+  if (ev.touches.length === 1) {
+    const t = ev.touches[0];
+    const [x, y] = normXY(t.clientX, t.clientY);
+    showCursor(t.clientX, t.clientY);
+    sendPointerMove(x, y);
+  } else if (ev.touches.length === 2) {
+    // Cancel any single-finger drag and start pinch/scroll/pan tracking.
+    for (const st of touches.values()) cancelDrag(st);
+    const [a, b] = [ev.touches[0], ev.touches[1]];
+    twoFinger = { d0: Math.max(1, dist(a, b)), zoom0: zoom, mx: (a.clientX + b.clientX) / 2, my: (a.clientY + b.clientY) / 2, panX0: panX, panY0: panY };
+  }
+}, { passive: false });
+
+cv.addEventListener("touchmove", (ev) => {
+  ev.preventDefault();
+  if (!ctrl) return;
+  const list = touchList(ev);
+  if (list.length >= 2) {
+    if (!twoFinger) {
+      const [a, b] = [list[0], list[1]];
+      twoFinger = { d0: Math.max(1, dist(a, b)), zoom0: zoom, mx: (a.clientX + b.clientX) / 2, my: (a.clientY + b.clientY) / 2, panX0: panX, panY0: panY };
+    }
+    const [a, b] = [list[0], list[1]];
+    const d = dist(a, b);
+    const mx = (a.clientX + b.clientX) / 2, my = (a.clientY + b.clientY) / 2;
+    const ratio = d / twoFinger.d0;
+    if (Math.abs(ratio - 1) > 0.06) {
+      // Pinch zoom.
+      zoom = Math.max(1, Math.min(4, twoFinger.zoom0 * ratio));
+      panX = twoFinger.panX0 + (mx - twoFinger.mx);
+      panY = twoFinger.panY0 + (my - twoFinger.my);
+      if (zoom <= 1.01) { zoom = 1; panX = 0; panY = 0; }
+      applyZoom();
+    } else if (zoom > 1) {
+      // Pan the zoomed view with two fingers.
+      panX = twoFinger.panX0 + (mx - twoFinger.mx);
+      panY = twoFinger.panY0 + (my - twoFinger.my);
+      applyZoom();
+    } else {
+      // Two-finger drag = wheel scroll in the guest.
+      const dx = Math.round((mx - twoFinger.mx) / 12);
+      const dy = Math.round((my - twoFinger.my) / 12);
+      if (dx !== 0 || dy !== 0) {
+        sendPointerScroll(Math.max(-10, Math.min(10, dx)), Math.max(-10, Math.min(10, dy)));
+        twoFinger.mx = mx; twoFinger.my = my;
+      }
+    }
+    return;
+  }
+  if (twoFinger) return; // wait for fingers to lift
+  const t = list[0];
+  const st = touches.get(t.identifier);
+  if (!st) return;
+  st.x = t.clientX; st.y = t.clientY;
+  const moved = Math.hypot(t.clientX - st.sx, t.clientY - st.sy);
+  if (moved > 9) st.moved = true;
+  showCursor(t.clientX, t.clientY);
+  const [x, y] = normXY(t.clientX, t.clientY);
+  sendPointerMove(x, y);
+  if (st.moved && !st.dragging) {
+    st.dragging = true;
+    sendPointerButton(0, true);
+  }
+}, { passive: false });
+
+let lastTap = { t: 0, x: 0, y: 0 };
+function toggleFitZoom() {
+  // Double-tap: toggle between 1x (fit) and fit-width zoom for a landscape desktop on a phone.
+  if (zoom > 1.01) { resetZoom(); toast("zoom reset"); return; }
+  const r = cv.getBoundingClientRect();
+  const z = Math.min(4, Math.max(1.2, window.innerWidth / Math.max(1, r.width)));
+  zoom = z; panX = 0; panY = 0; applyZoom();
+  toast("zoom " + z.toFixed(1) + "× — two-finger drag to pan");
+}
+function endTouch(ev, cancelled) {
+  ev.preventDefault();
+  if (!ctrl) { touches.clear(); twoFinger = null; return; }
+  if (ev.touches.length === 0) {
+    // Last finger lifted: resolve a single-finger gesture.
+    const changed = ev.changedTouches && ev.changedTouches.length ? ev.changedTouches[0] : null;
+    const st = changed ? touches.get(changed.identifier) : null;
+    if (st && !twoFinger && !cancelled) {
+      const [x, y] = normXY(st.x, st.y);
+      sendPointerMove(x, y);
+      if (st.dragging) {
+        sendPointerButton(0, false);
+      } else {
+        const held = performance.now() - st.t0;
+        const now = performance.now();
+        const isDouble = now - lastTap.t < 320 && Math.hypot(st.x - lastTap.x, st.y - lastTap.y) < 36;
+        if (isDouble) {
+          lastTap = { t: 0, x: 0, y: 0 };
+          toggleFitZoom();
+        } else {
+          lastTap = { t: now, x: st.x, y: st.y };
+          const btn = held > 520 ? 2 : 0; // long-press = right click
+          sendPointerButton(btn, true);
+          sendPointerButton(btn, false);
+        }
+      }
+    }
+    touches.clear();
+    twoFinger = null;
+  } else {
+    // One finger remains after a multi-touch: remove lifted ones; remaining finger must not click.
+    for (const t of ev.changedTouches || []) {
+      const st = touches.get(t.identifier);
+      if (st) cancelDrag(st);
+      touches.delete(t.identifier);
+    }
+    for (const st of touches.values()) { st.moved = true; st.dragging = false; }
+    twoFinger = null;
+  }
+}
+cv.addEventListener("touchend", (ev) => endTouch(ev, false), { passive: false });
+cv.addEventListener("touchcancel", (ev) => endTouch(ev, true), { passive: false });
+
+// ---- keyboard (desktop physical) -------------------------------------------------------------
 function isToolbarTarget(t) {
   return t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.tagName === "BUTTON");
 }
+function eventMods(ev) {
+  let m = 0;
+  if (ev.ctrlKey) m |= 1; if (ev.shiftKey) m |= 2; if (ev.altKey) m |= 4; if (ev.metaKey) m |= 8;
+  return m;
+}
 window.addEventListener("keydown", (ev) => {
   if (!ctrl || isToolbarTarget(ev.target)) return;
-  let mods = 0;
-  if (ev.ctrlKey) mods |= 1; if (ev.shiftKey) mods |= 2; if (ev.altKey) mods |= 4; if (ev.metaKey) mods |= 8;
-  let name = ev.key;
-  if (name === "Control" || name === "Shift" || name === "Alt" || name === "Meta") {
-    // Send modifier-only as Key with mods of itself? Protocol uses `mods` for held modifiers;
-    // simplest: send the named modifier as a key with mods=0; the guest sees it as Ctrl etc.
-    if (name === "Shift" && ev.shiftKey) mods = 0;
-    if (name === "Control" && ev.ctrlKey) mods = 0;
-    if (name === "Alt" && ev.altKey) mods = 0;
-    if (name === "Meta" && ev.metaKey) mods = 0;
-  }
-  const nb = enc.encode(name);
-  const p = new Uint8Array(2 + nb.length + 1);
-  p[0] = nb.length; p.set(nb, 1); p[1 + nb.length] = 1; p[2 + nb.length] = mods;
-  sendFrame(T_KEY, p);
+  let mods = eventMods(ev);
+  const name = ev.key;
+  if (name === "Shift" || name === "Control" || name === "Alt" || name === "Meta") mods = 0;
+  sendKey(name, true, mods);
   ev.preventDefault();
 });
 window.addEventListener("keyup", (ev) => {
   if (!ctrl || isToolbarTarget(ev.target)) return;
-  let mods = 0;
-  if (ev.ctrlKey) mods |= 1; if (ev.shiftKey) mods |= 2; if (ev.altKey) mods |= 4; if (ev.metaKey) mods |= 8;
-  let name = ev.key;
-  if (name === "Control" && !ev.ctrlKey) mods = 0;
-  if (name === "Shift" && !ev.shiftKey) mods = 0;
-  if (name === "Alt" && !ev.altKey) mods = 0;
-  if (name === "Meta" && !ev.metaKey) mods = 0;
-  const nb = enc.encode(name);
-  const p = new Uint8Array(2 + nb.length + 1);
-  p[0] = nb.length; p.set(nb, 1); p[1 + nb.length] = 0; p[2 + nb.length] = mods;
-  sendFrame(T_KEY, p);
+  let mods = eventMods(ev);
+  const name = ev.key;
+  if (name === "Shift" || name === "Control" || name === "Alt" || name === "Meta") mods = 0;
+  sendKey(name, false, mods);
   ev.preventDefault();
 });
 window.addEventListener("blur", () => { if (ctrl) sendFrame(T_KEY_RELEASE_ALL, new Uint8Array(0)); });
 
-// Quality presets -> ConfigSet (has* fields; encoder=0 = leave unchanged).
-function sendConfig(width, height) {
-  const parts = [0, 1]; // display 0, hasWidth=1
-  parts.push((width >> 8) & 255, width & 255);
-  parts.push(1, (height >> 8) & 255, height & 255); // hasHeight=1
-  parts.push(1, 30); // hasFps=1, 30
-  parts.push(1, 0, 0x3d, 0x09, 0x00); // hasBitrate=1, 4_000_000
-  parts.push(0, 0, 0); // hasEncoder=0, hasCodec=0, hasQuality=0
-  sendFrame(T_CONFIG_SET, new Uint8Array(parts));
+// ---- on-screen key bar + IME (mobile soft keyboard) ------------------------------------------
+const keybar = document.getElementById("keybar");
+const btnKeys = document.getElementById("btnKeys");
+btnKeys.onclick = () => { keybar.hidden = !keybar.hidden; btnKeys.classList.toggle("on", !keybar.hidden); };
+let stickyMods = 0;
+keybar.querySelectorAll(".key").forEach((b) => {
+  if (b.dataset.mod) {
+    b.addEventListener("click", () => {
+      const bit = Number(b.dataset.mod);
+      stickyMods ^= bit;
+      b.classList.toggle("active", (stickyMods & bit) !== 0);
+    });
+    return;
+  }
+  if (b.dataset.key) {
+    b.addEventListener("click", () => {
+      const name = b.dataset.key;
+      sendKey(name, true, stickyMods);
+      sendKey(name, false, stickyMods);
+      clearStickyMods();
+    });
+  }
+});
+function clearStickyMods() {
+  stickyMods = 0;
+  keybar.querySelectorAll(".key.mod").forEach((b) => b.classList.remove("active"));
 }
-document.getElementById("btnAuth").onclick = connect;
+const ime = document.getElementById("ime");
+document.getElementById("keyIme").addEventListener("click", () => {
+  ime.value = "";
+  ime.focus();
+});
+ime.addEventListener("input", () => {
+  if (!ctrl) { ime.value = ""; return; }
+  const v = ime.value;
+  if (v) { sendFrame(T_TEXT, enc.encode(v)); ime.value = ""; }
+});
+ime.addEventListener("keydown", (ev) => {
+  if (!ctrl) return;
+  const special = ["Backspace", "Enter", "Tab", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Delete", "Home", "End"];
+  if (special.includes(ev.key)) {
+    ev.preventDefault();
+    sendKey(ev.key, true, eventMods(ev));
+    sendKey(ev.key, false, eventMods(ev));
+  }
+});
+ime.addEventListener("blur", () => { ime.value = ""; });
+
+// ---- menu sheet ------------------------------------------------------------------------------
+const sheet = document.getElementById("sheet"), sheetMask = document.getElementById("sheetMask");
+function openSheet(open) { sheet.hidden = !open; sheetMask.hidden = !open; }
+document.getElementById("btnMenu").onclick = () => openSheet(sheet.hidden);
+sheetMask.onclick = () => openSheet(false);
+document.getElementById("btnZoomReset").onclick = () => { resetZoom(); toast("zoom reset"); };
+document.getElementById("btnReload").onclick = () => { openSheet(false); connect(); };
+document.getElementById("btnAuth").onclick = () => { openSheet(false); connect(); };
 document.getElementById("btnAudio").onclick = toggleAudio;
 setAudioUi();
-document.getElementById("token").addEventListener("keydown", (ev) => {
-  if (ev.key === "Enter") { ev.preventDefault(); connect(); }
-});
+
+// Quality presets -> ConfigSet (has* fields; encoder=0 = leave unchanged).
+function sendConfig(width, height) {
+  const parts = [0, 1];
+  parts.push((width >> 8) & 255, width & 255);
+  parts.push(1, (height >> 8) & 255, height & 255);
+  parts.push(1, 30);
+  parts.push(1, 0, 0x3d, 0x09, 0x00); // 4_000_000 bps
+  parts.push(0, 0, 0);
+  sendFrame(T_CONFIG_SET, new Uint8Array(parts));
+}
 document.getElementById("quality").onchange = (ev) => {
   if (!ctrl) return;
   if (ev.target.value === "sd") sendConfig(1280, 720);
   else if (ev.target.value === "hd") sendConfig(1920, 1080);
   else sendConfig(geom.w || 1024, geom.h || 768);
 };
-setInterval(() => { if (ws && ws.readyState === 1) sendFrame(T_PING, new TextEncoder().encode("t")); }, 5000);
+document.getElementById("token").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") { ev.preventDefault(); openSheet(false); connect(); }
+});
+setInterval(() => { if (ws && ws.readyState === 1) sendFrame(T_PING, enc.encode("t")); }, 5000);
+applyZoom();
 connect();
 </script>
 </body>

@@ -109,6 +109,21 @@
 > 点按钮关掉（`Audio: off` 发 AudioOff）。实测无点击打开页面即 `audioOn=true, dec=configured,
 > ctx=running`，guest 播 440Hz 后收到 78 包/14.7KB 并调度播放。
 >
+> **feat/ctrl 后续（2026-12-25）— 前端重设计（手机友好）**：
+> `ctrl-ui.html` 重写为响应式移动优先布局：`viewport` 禁缩放 + safe-area inset、100dvh 弹性
+> 布局；顶栏只留状态点/状态文字 + 三个大按钮（Audio 开关、⌨ 按键栏、☰ 菜单），窄屏隐藏标题；
+> 主区 canvas 自适应（object-fit 式等比缩放，`touch-action:none`）。触控：单指点按=左键、拖动=
+> 移动+左键拖拽、长按 520ms=右键、双指拖动=滚轮滚动、捏合=1–4× 缩放（放大后双指平移视图）、
+> 双击=切换 fit-width 缩放/复位（右上角 zoom HUD + toast）；桌面端鼠标/键盘路径保留。底部可滚动
+> 虚拟按键栏：Ctrl/Alt/Shift/Meta 粘滞修饰键（高亮）、Esc/Tab/⌫/Enter/方向/Home/End/PgUp/PgDn/
+> F1/F5/F11/F12 + `Type…`（隐藏 textarea 唤起手机软键盘，`input` 事件整段发 `Text`，Backspace/
+> Enter/方向等发 `Key`）；`☰` 打开底部 sheet（宽屏为右侧卡片）：token 输入+Connect、画质预设、
+> Reset zoom、Reconnect、会话信息（state/display/video/audio/zoom）和手势说明。连接断开 2s 自动
+> 重连；视频解码错误后 500ms 自动请求 keyframe 恢复；音频仍默认 on。
+> 实测（Chrome 移动仿真 390×844 竖屏 + 844×390 横屏，真实 pod 上的 Ubuntu VM）：竖屏 `cv` 等比
+> 显示、按键栏/菜单/遮罩开合正常、捏合到 3× 并复位、双击横屏 1.62× 再双击回 1×；桌面 1400×950
+> 点击画布后 Super+`terminal` 搜索正常、音频默认 on；`/ctrl-ui` 仍 200。
+>
 
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档
 > （`docs/vhost-user-design.md`、`docs/virtio-family-plan.md`、`docs/openvmm-architecture-priority.md`、
