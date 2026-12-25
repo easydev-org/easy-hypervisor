@@ -64,8 +64,6 @@ mod imp {
         /// Control socket path; default `<work_dir>/supervise.sock`.
         pub sock_path: Option<String>,
         pub max_restarts: u32,
-        pub agent_listen: Option<String>,
-        pub agent_token: String,
         /// Optional per-VM ehctrl WebSocket listen address / CONTROL token, forwarded to the
         /// child `run` (which starts the listener for its own devices).
         pub ctrl_listen: Option<String>,
@@ -109,12 +107,8 @@ mod imp {
         /// Per-VM ehctrl endpoint forwarded to every child spawn (`--ctrl-listen`/`--ctrl-token`).
         pub(crate) ctrl_listen: Option<String>,
         pub(crate) ctrl_token: String,
-        /// Current child agent endpoint (same per-spawn regeneration on Windows).
-        pub(crate) agent_sock: Arc<Mutex<String>>,
         pub(crate) hot_snap: String,
         config_path: String,
-        agent_listen: Option<String>,
-        agent_token: String,
     }
 
     /// Standalone `ehyp supervise`: bind the control socket, then run the supervision loop on the
@@ -153,7 +147,6 @@ mod imp {
             .unwrap_or_else(|| crate::ipc::workdir_endpoint(&wd, "supervise.sock"));
         let run_sock = crate::ipc::workdir_endpoint(&wd, "run.sock");
         let hot_snap = format!("{wd}/hot.snap");
-        let agent_sock = crate::ipc::workdir_endpoint(&wd, "agent.sock");
         // Only Unix domain sockets are files to remove/create the parent directory for; a tcp:
         // endpoint has no path.
         if !sock.starts_with("tcp:") {
@@ -177,11 +170,8 @@ mod imp {
             pid: Arc::new(AtomicU32::new(0)),
             hot_ready: Arc::new(AtomicBool::new(false)),
             run_sock: Arc::new(Mutex::new(run_sock.clone())),
-            agent_sock: Arc::new(Mutex::new(agent_sock.clone())),
             hot_snap: hot_snap.clone(),
             config_path: opts.config_path.clone(),
-            agent_listen: opts.agent_listen.clone(),
-            agent_token: opts.agent_token.clone(),
             ctrl_listen: opts.ctrl_listen.clone(),
             ctrl_token: opts.ctrl_token.clone(),
         };
@@ -190,11 +180,9 @@ mod imp {
         let pid_i = shared.pid.clone();
         let hot_ready_i = shared.hot_ready.clone();
         let run_sock_i = shared.run_sock.clone();
-        let agent_sock_i = shared.agent_sock.clone();
         let hot_snap_i = hot_snap.clone();
         crate::ipc::serve(&sock, move |fr| {
             let parsed = serde_json::from_slice::<serde_json::Value>(&fr.payload).ok();
-            let last_req = parsed.clone().unwrap_or(serde_json::Value::Null);
             let cmd = parsed
                 .as_ref()
                 .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(|s| s.to_string()))
@@ -261,15 +249,12 @@ mod imp {
                     }
                     "{\"ok\":true,\"action\":\"stop\"}".to_string()
                 }
-                "agent" => {
-                    let agent_ep = agent_sock_i.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    match crate::agent_service::request_via_socket(&agent_ep, &serde_json::json!({
-                        "op": last_req.get("op").cloned().unwrap_or(serde_json::Value::Null),
-                        "sh": last_req.get("sh").cloned().unwrap_or(serde_json::Value::Null),
-                        "argv": last_req.get("argv").cloned().unwrap_or(serde_json::Value::Null),
-                        "timeout_sec": last_req.get("timeout_sec").cloned().unwrap_or(serde_json::Value::Null),
-                    })) {
-                        Ok(r) => r,
+                "agent" | "qga" => {
+                    // Guest control (EVRP over evio-channel) lives in the VM child process: relay
+                    // the request to its control socket, where daemon::dispatch answers it.
+                    let run_ep = run_sock_i.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    match crate::ipc::call(&run_ep, "agent", fr.payload.clone(), Some(std::time::Duration::from_secs(120))) {
+                        Ok(reply) => reply.payload_str().trim().to_string(),
                         Err(e) => format!("{{\"ok\":false,\"error\":{}}}", crate::agent_service::json_str_pub(&e)),
                     }
                 }
@@ -305,11 +290,8 @@ mod imp {
             pid,
             hot_ready,
             run_sock,
-            agent_sock,
             hot_snap,
             config_path: path,
-            agent_listen,
-            agent_token,
             ctrl_listen,
             ctrl_token,
         } = shared;
@@ -333,40 +315,20 @@ mod imp {
             let child_wd = MachineConfig::from_toml(&cfg_text)
                 .map(|c| c.work_dir.trim_end_matches(['/', '\\']).to_string())
                 .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
-            let (run_ep, agent_ep) = if cfg!(windows) {
-                let r = crate::ipc::free_tcp_endpoint().unwrap_or_else(|_| {
+            let run_ep = if cfg!(windows) {
+                crate::ipc::free_tcp_endpoint().unwrap_or_else(|_| {
                     crate::ipc::workdir_endpoint_for(&child_wd, "run.sock", true)
-                });
-                let a = if agent_listen.is_some() {
-                    crate::ipc::free_tcp_endpoint().unwrap_or_else(|_| {
-                        crate::ipc::workdir_endpoint_for(&child_wd, "agent.sock", true)
-                    })
-                } else {
-                    crate::ipc::workdir_endpoint_for(&child_wd, "agent.sock", true)
-                };
-                (r, a)
+                })
             } else {
-                (
-                    crate::ipc::workdir_endpoint_for(&child_wd, "run.sock", false),
-                    crate::ipc::workdir_endpoint_for(&child_wd, "agent.sock", false),
-                )
+                crate::ipc::workdir_endpoint_for(&child_wd, "run.sock", false)
             };
             *run_sock.lock().unwrap_or_else(|e| e.into_inner()) = run_ep.clone();
-            *agent_sock.lock().unwrap_or_else(|e| e.into_inner()) = agent_ep.clone();
             let mut cmd = std::process::Command::new(&exe);
             cmd.arg("run").arg("--config").arg(&path);
             cmd.arg("--ctrl-sock").arg(&run_ep);
-            cmd.arg("--agent-sock").arg(&agent_ep);
             if hot_ready.swap(false, Ordering::SeqCst) {
                 cmd.arg("--restore").arg(&hot_snap);
                 tracing::info!(snapshot = %hot_snap, "supervise: respawning VM with snapshot restore (hot restart)");
-            }
-            // The VM child (data plane) owns the agent channel: hand it the guest-facing listen address.
-            if let Some(al) = &agent_listen {
-                cmd.arg("--agent-listen").arg(al);
-                if !agent_token.is_empty() {
-                    cmd.arg("--agent-token").arg(&agent_token);
-                }
             }
             // Per-VM ehctrl endpoint (WebSocket /ctrl + UI /ctrl-ui), owned by the child.
             if let Some(cl) = &ctrl_listen {
@@ -484,8 +446,6 @@ mod tests {
             config_path: cfg_path.to_string_lossy().into_owned(),
             sock_path: None,
             max_restarts: 2,
-            agent_listen: None,
-            agent_token: String::new(),
             ctrl_listen: None,
             ctrl_token: String::new(),
         })
@@ -525,8 +485,6 @@ mod tests {
             config_path: cfg_path.to_string_lossy().into_owned(),
             sock_path: Some(ep.clone()),
             max_restarts: 1,
-            agent_listen: None,
-            agent_token: String::new(),
             ctrl_listen: None,
             ctrl_token: String::new(),
         })

@@ -41,7 +41,6 @@ full = [
     "disk-qcow2-zstd",
     "ctrl-h264",
     "ctrl-opus",
-    "agent-protocol",
     "debug-gdbstub",
 ]
 # `full-noh264` = `full` without `ctrl-h264` (raw BGRA fallback build; used to test the fallback).
@@ -76,7 +75,6 @@ full-noh264 = [
     "boot-multiboot",
     "disk-qcow2-zstd",
     "ctrl-opus",
-    "agent-protocol",
     "debug-gdbstub",
 ]
 # `minimal` is qemu `-M microvm`-shaped: an ELF **PVH** kernel entered directly in 32-bit protected
@@ -114,9 +112,6 @@ ctrl-h264 = ["dep:openh264"]
 # ehctrl audio: Opus encoding of the virtio-snd playback PCM tap (libopus built from the bundled
 # source via the `opus` crate). Without it the Hello advertises hasAudio=0.
 ctrl-opus = ["dep:opus"]
-# The reverse agent protocol (protobuf v2 over the guest-dialled TCP channel). Depends on prost;
-# a build without the easyvm-agent does not need the generated message types or the proto compiler.
-agent-protocol = ["dep:prost"]
 
 # ---- device models (one feature per model; `full` turns them all on) -------------------------
 # A model is compiled in only when its feature is on. The constructors (`machine_create`,
@@ -164,8 +159,6 @@ linux-loader = { workspace = true, default-features = false }
 acpi_tables = { workspace = true }
 vm-superio = { workspace = true }
 zerocopy = { workspace = true }
-# Optional: only compiled in with `agent-protocol` (see the feature above).
-prost = { workspace = true, optional = true }
 # Optional: pure-Rust zstd decoder for qcow2 compressed clusters (feature `disk-qcow2-zstd`).
 ruzstd = { version = "0.9", optional = true }
 # Optional: pure-Rust deflate/zlib decoder for qcow2 compression_type=0 (legacy) clusters.
@@ -188,11 +181,6 @@ io-uring = { version = "0.7.17", default-features = false }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 libc = "0.2"
-
-[build-dependencies]
-# Build-time only: does not affect the binary size. Kept unconditional because build scripts do not
-# receive cfg(feature); the generator call itself is gated on CARGO_FEATURE_AGENT_PROTOCOL.
-prost-build = { workspace = true }
 
 [lints]
 workspace = true

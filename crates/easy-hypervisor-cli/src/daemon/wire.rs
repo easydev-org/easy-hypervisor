@@ -5,11 +5,6 @@
 use std::io::Write;
 use std::net::TcpStream;
 
-#[cfg(feature = "agent-protocol")]
-use easy_hypervisor_vmm::agent_reverse::AgentSession;
-#[cfg(feature = "agent-protocol")]
-use super::agent_listener;
-
 pub(crate) fn parse_agent_request(req: &serde_json::Value) -> (String, String, u64) {
     let path = req
         .get("text")
@@ -32,74 +27,110 @@ pub(crate) fn parse_agent_request(req: &serde_json::Value) -> (String, String, u
     (path, body, timeout)
 }
 
-#[cfg(feature = "agent-protocol")]
+/// HTTP `/api/command {"command":"agent","text":"/healthz|/info|/exec|/shutdown", ...}` over the
+/// evio-channel EVRP bridge. This is the replacement for the reverse `easyvm-agent` channel: the
+/// guest's evcore serves EVRP on the evio-channel device; `evio_evrp` speaks the host side.
 pub(crate) fn agent_cmd_standalone(req: &serde_json::Value) -> String {
     let (path, body, timeout) = parse_agent_request(req);
-    match agent_listener() {
-        Some(listener) => match listener.session() {
-            Some(sess) => match agent_reverse_dispatch(&sess, &path, &body, timeout) {
-                Ok((output, status)) => format!(
-                    "{{\"ok\":true,\"output\":{},\"status\":{}}}", json_str(&output), status),
-                Err(e) => err_json(&e),
-            },
-            None => err_json("the guest agent has not connected yet (it must run `easyvm-agent -connect <host>:<port>` at boot)"),
-        },
-        None => err_json("no agent channel: start `serve` with --agent-listen <bridge-ip:47590> so the guest's easyvm-agent can connect out"),
+    match evio_agent_dispatch(&path, &body, timeout) {
+        Ok((output, status)) => format!(
+            "{{\"ok\":true,\"output\":{},\"status\":{}}}", json_str(&output), status),
+        Err(e) => err_json(&e),
     }
-}
-
-/// Without the `agent-protocol` feature there is no reverse-agent channel to talk over; the
-/// `agent` command reports that instead of pretending the guest is unreachable.
-#[cfg(not(feature = "agent-protocol"))]
-pub(crate) fn agent_cmd_standalone(_req: &serde_json::Value) -> String {
-    err_json("this build has no agent protocol (agent-protocol feature)")
 }
 
 pub(crate) fn err_json(m: &str) -> String {
     format!("{{\"ok\":false,\"error\":{}}}", json_str(m))
 }
 
-/// Map the easyvm `/api` agent path onto a protocol-v2 op over the reverse session. Returns
-/// `(output, status)` where `status` is the exec exit code (or 200 for non-exec ops), matching how
-/// easyvm's `Response{Output, Status}` is read by clients.
-#[cfg(feature = "agent-protocol")]
-pub(crate) fn agent_reverse_dispatch(
-    sess: &AgentSession,
-    path: &str,
-    body: &str,
-    timeout_secs: u64,
-) -> Result<(String, i32), String> {
+/// Map the easyvm `/api` agent path onto an EVRP operation over evio-channel. Returns
+/// `(output, status)` where `status` is the exec exit code (or 200 for non-exec ops).
+#[cfg(feature = "dev-evio")]
+pub(crate) fn evio_agent_dispatch(path: &str, body: &str, timeout_secs: u64) -> Result<(String, i32), String> {
+    use easy_hypervisor_vmm::evio_evrp;
     let path = if path.starts_with('/') {
         path.to_string()
     } else {
         format!("/{path}")
     };
-    let t = std::time::Duration::from_secs(timeout_secs.max(1));
     match path.as_str() {
-        "/healthz" => { sess.ping().map_err(|e| e.to_string())?; Ok((r#"{"ok":true}"#.to_string(), 200)) }
+        "/healthz" => { evio_evrp::ping()?; Ok((r#"{"ok":true}"#.to_string(), 200)) }
         "/info" => {
-            let i = sess.info().map_err(|e| e.to_string())?;
-            let ops: Vec<String> = i.ops.iter().map(|o| format!("\"{}\"", o.replace('"', "\\\""))).collect();
+            let i = evio_evrp::info()?;
+            let ops: Vec<String> = i.ops.iter().map(|o| json_str(o)).collect();
             Ok((format!(
-                "{{\"version\":{},\"protocol\":{},\"os\":{},\"arch\":{},\"privileged\":{},\"ops\":[{}]}}",
-                json_str(&i.version), i.protocol, json_str(&i.os), json_str(&i.arch), i.privileged, ops.join(",")),
+                "{{\"version\":{},\"protocol\":1,\"os\":{},\"arch\":{},\"privileged\":{},\"ops\":[{}]}}",
+                json_str(&i.version), json_str(&i.os), json_str(&i.arch), i.privileged, ops.join(",")),
                 200))
         }
         "/exec" => {
             let (sh, argv) = parse_exec_body(body)?;
-            let r = sess.exec(&sh, &argv, t).map_err(|e| e.to_string())?;
+            let r = evio_evrp::exec(&sh, &argv, timeout_secs)?;
             let mut out = r.stdout;
             out.extend_from_slice(&r.stderr);
             Ok((String::from_utf8_lossy(&out).into_owned(), r.code))
         }
-        "/shutdown" => { sess.shutdown().map_err(|e| e.to_string())?; Ok((r#"{"shutting_down":true}"#.to_string(), 200)) }
+        "/shutdown" => { evio_evrp::shutdown(0)?; Ok((r#"{"shutting_down":true}"#.to_string(), 200)) }
+        "/list" => {
+            let v: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            let dir = v.get("path").and_then(|x| x.as_str()).unwrap_or("/");
+            let names = evio_evrp::list_dir(dir)?;
+            Ok((serde_json::json!({ "path": dir, "entries": names }).to_string(), 200))
+        }
+        "/get" => {
+            let v: serde_json::Value =
+                serde_json::from_str(body).map_err(|e| format!("get body is not JSON: {e}"))?;
+            let path = v.get("path").and_then(|x| x.as_str())
+                .ok_or_else(|| "get needs path".to_string())?;
+            let data = evio_evrp::read_file(path)?;
+            Ok((serde_json::json!({ "path": path, "size": data.len(), "data_b64": base64(&data) }).to_string(), 200))
+        }
+        "/put" => {
+            let v: serde_json::Value =
+                serde_json::from_str(body).map_err(|e| format!("put body is not JSON: {e}"))?;
+            let path = v.get("path").and_then(|x| x.as_str())
+                .ok_or_else(|| "put needs path".to_string())?;
+            let data = if let Some(b64) = v.get("data_b64").and_then(|x| x.as_str()) {
+                base64_decode(b64).ok_or_else(|| "put data_b64 is invalid".to_string())?
+            } else if let Some(text) = v.get("text").and_then(|x| x.as_str()) {
+                text.as_bytes().to_vec()
+            } else {
+                return Err("put needs data_b64 or text".into());
+            };
+            let n = evio_evrp::write_file(path, &data)?;
+            Ok((serde_json::json!({ "path": path, "written": n }).to_string(), 200))
+        }
+        "/rm" | "/delete" => {
+            let v: serde_json::Value =
+                serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+            let path = v.get("path").and_then(|x| x.as_str())
+                .ok_or_else(|| "rm needs path".to_string())?;
+            evio_evrp::delete_file(path)?;
+            Ok((r#"{"deleted":true}"#.to_string(), 200))
+        }
+        "/set_display" => {
+            let v: serde_json::Value =
+                serde_json::from_str(body).map_err(|e| format!("set_display body is not JSON: {e}"))?;
+            let w = v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let h = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            if w == 0 || h == 0 {
+                return Err("set_display needs width and height".into());
+            }
+            evio_evrp::set_display(w, h)?;
+            Ok((r#"{"ok":true}"#.to_string(), 200))
+        }
         other => Err(format!(
-            "`agent` does not serve {other} over the reverse channel; it serves /healthz, /info, /exec, /shutdown")),
+            "`agent` does not serve {other} over evio-channel; it serves /healthz, /info, /exec, /shutdown, /set_display, /list, /get, /put, /rm")),
     }
 }
 
+#[cfg(not(feature = "dev-evio"))]
+pub(crate) fn evio_agent_dispatch(_path: &str, _body: &str, _timeout_secs: u64) -> Result<(String, i32), String> {
+    Err("this build lacks the dev-evio feature (evio-channel EVRP)".into())
+}
+
 /// Parse an `/exec` body: `{"sh":"..."}` or `{"argv":["prog",...]}` (exactly one).
-#[cfg(feature = "agent-protocol")]
 pub(crate) fn parse_exec_body(body: &str) -> Result<(String, Vec<String>), String> {
     let v: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("the /exec body is not JSON: {e}"))?;
@@ -175,6 +206,38 @@ pub(crate) fn base64(data: &[u8]) -> String {
         });
     }
     o
+}
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = s.bytes().filter(|&c| c != b'\n' && c != b'\r').collect();
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let a = val(bytes[i])?;
+        let b = val(bytes[i + 1])?;
+        let c = if bytes[i + 2] == b'=' { 0 } else { val(bytes[i + 2])? };
+        let d = if bytes[i + 3] == b'=' { 0 } else { val(bytes[i + 3])? };
+        let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | d as u32;
+        out.push((n >> 16) as u8);
+        if bytes[i + 2] != b'=' {
+            out.push((n >> 8) as u8);
+        }
+        if bytes[i + 3] != b'=' {
+            out.push(n as u8);
+        }
+        i += 4;
+    }
+    Some(out)
 }
 
 pub(crate) fn respond(s: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {

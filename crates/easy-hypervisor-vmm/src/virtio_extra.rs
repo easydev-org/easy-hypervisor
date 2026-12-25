@@ -432,7 +432,10 @@ pub(crate) fn build_evio_channel_pci(
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Box<dyn PciDevice>, VmmError> {
     let c = &config.virtio.evio_channel;
-    let target = crate::net_forward::ForwardTarget::parse(&c.listen)
+    // `listen = "evrp:"` starts the in-process EVRP bridge that replaces easyvm-agent: the guest's
+    // evcore connects on this channel and EVRP requests (PING/INFO/FS_*/EXEC/SHUTDOWN/SET_DISPLAY)
+    // ride that stream. Explicit `unix:`/`tcp:` targets keep dialing out as before.
+    let target = crate::evio_evrp::prepare_target(&config.work_dir, &c.listen)
         .map_err(|e| VmmError::Load(format!("[virtio.evio-channel] {e}")))?;
     let mut core = crate::virtio_evio_channel::VirtioEvioChannelCore::new(target);
     core.set_wake(wake);

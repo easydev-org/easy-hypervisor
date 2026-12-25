@@ -1,161 +1,23 @@
-//! Per-VM **data-plane** agent service.
+//! Shared JSON/IPC helpers for the daemon: the JSON string escaper and EHYP-IPC/1 socket client.
 //!
-//! DESIGN (step 1 toward the OpenVMM/mesh layering): the reverse-agent *channel* (the TCP
-//! listener the guest's `vm-agent` dials out to, plus the live `AgentSession`) belongs to the VM's
-//! DATA PLANE — i.e. it runs in the VM child process (`run`), not in the leader/control plane. The
-//! leader (`supervise`) does not touch the guest session directly; it forwards `agent` requests over
-//! a unix socket (`<work_dir>/agent.sock`) that this module serves. That keeps the control plane free
-//! of guest-facing socket state and matches "channel belongs to the data plane".
-//!
-//! Wire protocol on the unix socket: EHYP-IPC/1 frames (see `crate::ipc`), payload is one JSON
-//! request `{"op":"info|healthz|exec|shutdown", ...}` and one JSON reply. `exec` carries `{"sh":..}` or `{"argv":[..]}`, `timeout_sec`.
-//! The leader's `agent` command and the HTTP `/api/command {"command":"agent",...}` both translate to
-//! this. No new crate deps (std + serde_json + the existing agent_reverse module).
+//! The per-VM guest control plane no longer uses a reverse-agent TCP channel: the HTTP `agent`
+//! command is served over the evio-channel EVRP bridge (`easy_hypervisor_vmm::evio_evrp`). This
+//! module keeps only the transport-agnostic helpers the leader/supervisor/child sockets share.
 
-#[cfg(feature = "agent-protocol")]
-use easy_hypervisor_vmm::agent_reverse::AgentListener;
-#[cfg(feature = "agent-protocol")]
-use std::sync::Arc;
-
-/// The data-plane agent handle held by the VM child. The TCP listener is bound here (guest dials out);
-/// the session table is a single live session (one guest). A unix-socket RPC loop is spawned so the
-/// leader (or an operator tool) can run exec/info/etc. without owning the TCP channel.
-#[cfg(feature = "agent-protocol")]
-mod proto_impl {
-    use super::*;
-pub(crate) struct AgentService {
-    /// Bound TCP address (None for a per-VM unix-socket ingress).
-    pub listen_addr: Option<std::net::SocketAddr>,
-    pub sock_path: String,
+/// Leader-side client: send one request to a VM child's unix socket with the unified IPC framing
+/// (`EHYP-IPC/1 <id> <op> <len>`) and return the reply payload (a JSON string, as before).
+pub(crate) fn request_via_socket(sock_path: &str, req: &serde_json::Value) -> Result<String, String> {
+    let payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    let timeout = req
+        .get("timeout_sec")
+        .and_then(|v| v.as_u64())
+        .map(|s| std::time::Duration::from_secs(s + 15));
+    let reply = crate::ipc::call(sock_path, "agent", payload, timeout)?;
+    Ok(reply.payload_str().trim().to_string())
 }
 
-impl AgentService {
-    /// Serve the leader-facing unix socket around an ALREADY-bound `AgentListener` (e.g. the one the
-    /// in-process `serve` daemon owns). Used to expose the SAME data-plane `agent.sock` interface
-    /// whether the VM runs in-process (`serve`) or in a child (`supervise`), so clients are identical.
-    pub(crate) fn serve_socket(listener: Arc<AgentListener>, sock_path: String) -> std::io::Result<()> {
-        let listen_addr = listener.local_addr();
-        // Unified ehyp IPC framing (EHYP-IPC/1); no legacy fallback.
-        crate::ipc::serve(&sock_path, move |fr| {
-            let text = fr.payload_str();
-            let reply = handle_request(&listener, text.trim());
-            (reply_ok(&reply), reply.into_bytes())
-        })?;
-        tracing::info!(listen = ?listen_addr, sock = %sock_path,
-            "agent channel (data plane interface) served over unix socket");
-        Ok(())
-    }
-
-    /// Bind the guest-facing TCP listener AND the leader-facing unix socket. Spawns the accept loop
-    /// (already inside `AgentListener::bind`) and the unix-socket RPC loop. Returns the handles.
-    pub(crate) fn start(
-        listen: &str,
-        token: String,
-        sock_path: String,
-    ) -> std::io::Result<AgentService> {
-        let listener = Arc::new(if let Some(path) = listen.strip_prefix("unix:") {
-            AgentListener::bind_unix(path, "", token).map_err(|e| {
-                std::io::Error::new(e.kind(), format!("agent-listen {listen}: {e}"))
-            })?
-        } else {
-            // Accept both a bare `host:port` and the `tcp:` endpoint form used by control sockets
-            // and `[agent] forward`.
-            let addr = listen.strip_prefix("tcp:").unwrap_or(listen);
-            AgentListener::bind(addr, token).map_err(|e| {
-                std::io::Error::new(e.kind(), format!("agent-listen {listen}: {e}"))
-            })?
-        });
-        let listen_addr = listener.local_addr();
-
-        // Bind the leader-facing unix socket now (so clients don't race), then serve it on a thread.
-        let l = listener.clone();
-        crate::ipc::serve(&sock_path, move |fr| {
-            let text = fr.payload_str();
-            let reply = handle_request(&l, text.trim());
-            (reply_ok(&reply), reply.into_bytes())
-        })?;
-
-        Ok(AgentService {
-            listen_addr,
-            sock_path,
-        })
-    }
-}
-
-/// Handle one JSON request line against the live guest session and return a JSON response line.
-fn handle_request(listener: &AgentListener, line: &str) -> String {
-    let req: serde_json::Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => return err(&format!("bad json: {e}")),
-    };
-    let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("");
-    let sess = match listener.session() {
-        Some(s) => s,
-        None => return err("guest agent not connected (it must run `vm-agent -connect <host>:<port>`)"),
-    };
-    match op {
-        "healthz" => match sess.ping() {
-            Ok(_) => r#"{"ok":true,"output":"{\"ok\":true}","status":200}"#.to_string(),
-            Err(e) => err(&e.to_string()),
-        },
-        "info" => match sess.info() {
-            Ok(i) => {
-                let ops: Vec<String> =
-                    i.ops.iter().map(|o| json_str(o)).collect();
-                let out = format!(
-                    "{{\"version\":{},\"protocol\":{},\"os\":{},\"arch\":{},\"privileged\":{},\"ops\":[{}]}}",
-                    json_str(&i.version), i.protocol, json_str(&i.os), json_str(&i.arch),
-                    i.privileged, ops.join(",")
-                );
-                ok_wrap(&out, 200)
-            }
-            Err(e) => err(&e.to_string()),
-        },
-        "exec" => {
-            let sh = req.get("sh").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let argv: Vec<String> = req
-                .get("argv")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
-            let timeout = req.get("timeout_sec").and_then(|v| v.as_u64()).unwrap_or(120);
-            if sh.is_empty() && argv.is_empty() {
-                return err("exec needs sh or argv");
-            }
-            let t = std::time::Duration::from_secs(timeout.max(1));
-            match sess.exec(&sh, &argv, t) {
-                Ok(r) => {
-                    let mut out = r.stdout;
-                    out.extend_from_slice(&r.stderr);
-                    ok_wrap(&String::from_utf8_lossy(&out), r.code)
-                }
-                Err(e) => err(&e.to_string()),
-            }
-        }
-        "shutdown" => match sess.shutdown() {
-            Ok(()) => ok_wrap("{\"shutting_down\":true}", 200),
-            Err(e) => err(&e.to_string()),
-        },
-        other => err(&format!("unknown op {other}")),
-    }
-}
-
-}
-#[cfg(feature = "agent-protocol")]
-pub(crate) use proto_impl::AgentService;
-
-fn ok_wrap(output: &str, status: i32) -> String {
-    format!("{{\"ok\":true,\"output\":{},\"status\":{}}}", json_str(output), status)
-}
-fn err(m: &str) -> String {
-    format!("{{\"ok\":false,\"error\":{}}}", json_str(m))
-}
-/// Public JSON-string escaper for the leader's error replies (kept separate from the private one used
-/// in responses here to avoid a second escaping implementation).
+/// JSON-string escaper for error replies assembled by the leader/supervisor/child control sockets.
 pub(crate) fn json_str_pub(s: &str) -> String {
-    json_str(s)
-}
-fn json_str(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
     for c in s.chars() {
@@ -171,25 +33,4 @@ fn json_str(s: &str) -> String {
     }
     o.push('"');
     o
-}
-
-
-/// Leader-side client: send one request to a VM child's unix socket with the unified IPC framing
-/// (`EHYP-IPC/1 <id> <op> <len>`) and return the reply payload (a JSON string, as before).
-pub(crate) fn request_via_socket(sock_path: &str, req: &serde_json::Value) -> Result<String, String> {
-    let payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
-    let timeout = req
-        .get("timeout_sec")
-        .and_then(|v| v.as_u64())
-        .map(|s| std::time::Duration::from_secs(s + 15));
-    let reply = crate::ipc::call(sock_path, "agent", payload, timeout)?;
-    Ok(reply.payload_str().trim().to_string())
-}
-
-/// Whether a JSON reply string carries `"ok":true` at the top level (drives the IPC frame flag).
-fn reply_ok(reply: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(reply)
-        .ok()
-        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
-        .unwrap_or(false)
 }

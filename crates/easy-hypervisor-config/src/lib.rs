@@ -1107,7 +1107,8 @@ pub struct VirtioEvioChannelConfig {
     pub transport: VirtioTransport,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<u8>,
-    /// Host target for guest CONNECT: `unix:<path>` or `tcp:<ip:port>`.
+    /// Host target for guest CONNECT: `evrp:` (in-process EVRP bridge, replaces easyvm-agent),
+    /// `unix:<path>` or `tcp:<ip:port>`.
     #[serde(default = "default_evio_listen")]
     pub listen: String,
 }
@@ -1547,11 +1548,14 @@ impl VirtioConfig {
         }
         if self.evio_channel.enabled {
             let l = self.evio_channel.listen.trim();
-            let ok = (l.starts_with("unix:") && l.len() > 5)
+            // `evrp:` starts ehyp's in-process EVRP-over-evio bridge (replaces easyvm-agent);
+            // `unix:`/`tcp:` dial an external host target as before.
+            let ok = matches!(l, "evrp:" | "evrp" | "inproc:evrp" | "inproc:")
+                || (l.starts_with("unix:") && l.len() > 5)
                 || (l.starts_with("tcp:") && l[4..].parse::<std::net::SocketAddr>().is_ok());
             if !ok {
                 anyhow::bail!(
-                    "[virtio.evio-channel] listen = {:?}: expected `unix:<path>` or `tcp:<ip:port>`",
+                    "[virtio.evio-channel] listen = {:?}: expected `evrp:` (in-process EVRP bridge), `unix:<path>` or `tcp:<ip:port>`",
                     self.evio_channel.listen
                 );
             }

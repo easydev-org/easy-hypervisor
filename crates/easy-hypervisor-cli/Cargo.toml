@@ -14,7 +14,7 @@ path = "src/main.rs"
 default = ["full"]
 full = [
     "easy-hypervisor-vmm/full",
-    "agent-protocol",
+    "dev-evio",
     "log-env-filter",
     "disk-qcow2-zstd",
     "ctrl-h264",
@@ -23,10 +23,10 @@ full = [
 # A PVH-only, virtio-blk-only build: see easy-hypervisor-vmm's `minimal` feature. It also leaves
 # out the reverse-agent protocol (prost), RUST_LOG parsing (regex), and qcow2 zstd decoding.
 minimal = ["easy-hypervisor-vmm/minimal"]
+# evio-channel EVRP bridge (guest control replaces easyvm-agent).
+dev-evio = ["easy-hypervisor-vmm/dev-evio"]
 # `RUST_LOG` / `--log` filter-string parsing (tracing-subscriber env-filter -> regex).
 log-env-filter = ["tracing-subscriber/env-filter"]
-# The reverse agent channel + the generated protobuf messages (prost).
-agent-protocol = ["easy-hypervisor-vmm/agent-protocol"]
 # qcow2 compressed-cluster decoding (zstd).
 disk-qcow2-zstd = ["easy-hypervisor-vmm/disk-qcow2-zstd"]
 # ehctrl H.264 encoding (OpenH264); raw BGRA fallback remains when off.

@@ -109,6 +109,9 @@ struct Conn {
     closed: bool,
     reset: bool,
     host_eof: bool,
+    /// Connection generation: threads spawned for an older `Conn` on the same channel tag their
+    /// inbound data with it so a stale reader cannot feed or EOF a newer connection.
+    gen: u64,
 }
 
 /// Host-side stream to the channel target (TCP everywhere; Unix sockets on Unix).
@@ -160,8 +163,9 @@ pub struct VirtioEvioChannelCore {
     conns: HashMap<u32, Conn>,
     /// Outgoing frames waiting for guest rx buffers: (header, payload).
     rx_pending: VecDeque<(EvioHdr, Vec<u8>)>,
-    /// Host reader bytes keyed by channel.
-    inbound: Arc<Mutex<VecDeque<(u32, Vec<u8>)>>>,
+    /// Host reader bytes keyed by (channel, generation).
+    inbound: Arc<Mutex<VecDeque<(u32, u64, Vec<u8>)>>>,
+    next_gen: u64,
     /// Per-VM wake callback (called by host reader threads when data arrives).
     wake_slot: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     /// Next sequence number for host->guest frames per channel.
@@ -176,6 +180,7 @@ impl VirtioEvioChannelCore {
             conns: HashMap::new(),
             rx_pending: VecDeque::new(),
             inbound: Arc::new(Mutex::new(VecDeque::new())),
+            next_gen: 1,
             wake_slot: Arc::new(Mutex::new(None)),
             seq: HashMap::new(),
         }
@@ -231,6 +236,21 @@ impl VirtioEvioChannelCore {
         match h.op {
             OP_CONNECT => {
                 let ch = h.channel;
+                // Drop any previous host stream for this channel so the old reader thread sees EOF
+                // and exits (guest reconnect after a stream reset).
+                if let Some(old) = self.conns.remove(&ch) {
+                    if let Some(s) = old.stream.as_ref() {
+                        if let HostSock::Tcp(t) = s {
+                            let _ = t.shutdown(std::net::Shutdown::Both);
+                        }
+                        #[cfg(unix)]
+                        if let HostSock::Unix(u) = s {
+                            let _ = u.shutdown(std::net::Shutdown::Both);
+                        }
+                    }
+                }
+                let gen = self.next_gen;
+                self.next_gen = self.next_gen.wrapping_add(1);
                 let mut conn = Conn {
                     channel: ch,
                     to_host: VecDeque::new(),
@@ -244,6 +264,7 @@ impl VirtioEvioChannelCore {
                     closed: false,
                     reset: false,
                     host_eof: false,
+                    gen,
                 };
                 match self.connect() {
                     Ok(stream) => {
@@ -265,7 +286,7 @@ impl VirtioEvioChannelCore {
                                             inbox
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner())
-                                                .push_back((ch, buf[..n].to_vec()));
+                                                .push_back((ch, gen, buf[..n].to_vec()));
                                             if let Some(w) =
                                                 wake_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                                             {
@@ -277,7 +298,7 @@ impl VirtioEvioChannelCore {
                                 inbox
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .push_back((ch, Vec::new())); // EOF marker
+                                    .push_back((ch, gen, Vec::new())); // EOF marker
                                 if let Some(w) = wake_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                                     w();
                                 }
@@ -326,7 +347,15 @@ impl VirtioEvioChannelCore {
             OP_SHUTDOWN | OP_RESET => {
                 if let Some(c) = self.conns.get_mut(&h.channel) {
                     c.closed = true;
-                    c.stream = None;
+                    if let Some(s) = c.stream.take() {
+                        match s {
+                            HostSock::Tcp(t) => { let _ = t.shutdown(std::net::Shutdown::Both); }
+                            #[cfg(unix)]
+                            HostSock::Unix(u) => { let _ = u.shutdown(std::net::Shutdown::Both); }
+                        }
+                    }
+                    c.to_host.clear();
+                    c.to_guest.clear();
                 }
             }
             OP_PING => {
@@ -377,14 +406,17 @@ impl VirtioEvioChannelCore {
         // Pull host reader bytes into conn.to_guest.
         {
             let mut q = self.inbound.lock().unwrap_or_else(|e| e.into_inner());
-            while let Some((ch, data)) = q.pop_front() {
-                if data.is_empty() {
-                    if let Some(c) = self.conns.get_mut(&ch) {
-                        c.host_eof = true;
-                    }
+            while let Some((ch, gen, data)) = q.pop_front() {
+                let Some(c) = self.conns.get_mut(&ch) else { continue };
+                // Only honour data/EOF from the current connection generation: after the guest
+                // reconnects (new `Conn`) an old reader thread's bytes must not feed or tear down
+                // the fresh host stream.
+                if c.gen != gen {
                     continue;
                 }
-                if let Some(c) = self.conns.get_mut(&ch) {
+                if data.is_empty() {
+                    c.host_eof = true;
+                } else {
                     c.to_guest.extend(data);
                 }
             }

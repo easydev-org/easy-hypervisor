@@ -28,17 +28,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use easy_hypervisor_config::{MachineConfig, MachineKind};
-#[cfg(feature = "agent-protocol")]
-use easy_hypervisor_vmm::agent_reverse::AgentListener;
-use easy_hypervisor_vmm::guest_agent::AgentClient;
 use easy_hypervisor_vmm::framebuffer::SharedFb;
 use easy_hypervisor_vmm::input::InputEvent;
 
 mod wire;
-#[cfg(feature = "agent-protocol")]
 use wire::{agent_cmd_standalone, base64, json_str, now_secs, respond};
 mod fork;
-#[cfg(feature = "agent-protocol")]
 use fork::dispatch_multi;
 
 /// Shared control handles for one running VM. Cheap to clone into the HTTP threads.
@@ -59,10 +54,6 @@ pub(crate) struct VmControl {
     pub devices: Arc<Mutex<easy_hypervisor_vmm::Devices>>,
     /// Shared PCM tap of this VM's virtio-snd playback stream (ehctrl audio).
     pub snd_tap: Option<Arc<Mutex<easy_hypervisor_vmm::virtio_snd::PcmTap>>>,
-    /// The reverse agent listener (guest dials out to us). None when `serve` was not given an
-    /// `--agent-listen` address (or the build has no `agent-protocol` feature).
-    #[cfg(feature = "agent-protocol")]
-    pub agent: Option<Arc<AgentListener>>,
 }
 
 /// The daemon: VM control + its bound HTTP address.
@@ -78,27 +69,6 @@ pub(crate) struct Daemon {
 /// occupant. VM-specific commands (state/screenshot/key/…/stop/snapshot) act on whatever is current.
 /// (`easy-hypervisor serve` is one-VM-at-a-time, like easyvm's single slot.)
 static CURRENT: Mutex<Option<Arc<VmControl>>> = Mutex::new(None);
-
-/// The daemon-wide reverse agent listener, shared by every VM slot (a `launch` replaces the VM but the
-/// agent channel is a property of the daemon, not the guest). Set once by `serve`.
-#[cfg(feature = "agent-protocol")]
-static AGENT_LISTENER: Mutex<Option<Arc<AgentListener>>> = Mutex::new(None);
-
-/// Install the daemon-wide reverse agent listener (`serve --agent-listen`). Later `launch`ed VMs
-/// inherit it in `spawn_vm`. No-op in a build without `agent-protocol`.
-#[cfg(feature = "agent-protocol")]
-pub(crate) fn set_agent_listener(l: Option<Arc<AgentListener>>) {
-    *AGENT_LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = l;
-}
-#[cfg(not(feature = "agent-protocol"))]
-pub fn set_agent_listener(_l: Option<std::sync::Arc<()>>) {}
-#[cfg(feature = "agent-protocol")]
-pub(crate) fn agent_listener() -> Option<Arc<AgentListener>> {
-    AGENT_LISTENER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
 
 fn set_current(c: Arc<VmControl>) {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
@@ -127,11 +97,6 @@ fn clear_current() {
 // When only one VM exists (or the `default` id exists), commands without `vm_id` target it, so
 // single-VM workflows (`serve --config ...` + `agent`/`stop`) work unchanged.
 pub(crate) struct ForkBackend {
-    /// The `agent.sock` exposed by the child (data-plane reverse-agent interface). Kept for
-    /// diagnostics; agent requests are relayed through the supervisor because on Windows the
-    /// child gets a fresh loopback port per spawn.
-    #[allow(dead_code)]
-    pub agent_sock: String,
     /// The `supervise.sock` exposed by the supervisor (state/restart/stop).
     pub ctrl_sock: String,
     /// In-leader supervisor handle (current `run` pid, stop flag). The leader runs the supervision
@@ -252,8 +217,6 @@ pub(crate) fn multi_base() -> String {
 pub(crate) fn launch_from_file(
     vm_id: &str,
     path: &str,
-    agent_listen: Option<&str>,
-    agent_token: &str,
     ctrl_listen: Option<&str>,
     ctrl_token: &str,
 ) -> Result<(), String> {
@@ -267,8 +230,6 @@ pub(crate) fn launch_from_file(
         vm_id,
         &text,
         fork::LaunchMode::StartupFile {
-            agent_listen: agent_listen.map(|s| s.to_string()),
-            agent_token: agent_token.to_string(),
             ctrl_listen: ctrl_listen.map(|s| s.to_string()),
             ctrl_token: ctrl_token.to_string(),
         },
@@ -361,8 +322,6 @@ pub(crate) fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>>
         hid: hid.clone(),
         snd_tap,
         devices,
-        #[cfg(feature = "agent-protocol")]
-        agent: agent_listener(),
     });
     if let Some(vnc_addr) = config.display.as_ref().and_then(|d| d.vnc.as_ref()) {
         if let Some(fb) = &fb {
@@ -866,38 +825,31 @@ pub(crate) fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value)
                 return err("hotplug needs path");
             }
             ctl.ctl.request_hotplug(path);
-            // Guest-side rescan: Linux's virtio-mmio is not a hotplug bus, so the pre-declared slot-6
-            // ACPI node (LNRO0005) starts with no driver and must be (re)bound after the device appears.
-            // virtio-mmio binds devices in ACPI order, so the unbound node is the one without a driver —
-            // we bind whichever LNRO node has no driver. This needs the guest agent reachable; if a
-            // `guest` IP is given (or the daemon has one), do it and report the resulting device.
-            let guest = req
-                .get("guest")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .or_else(|| ctl.agent_addr.clone());
-            if let Some(g) = guest {
+            // Guest-side rescan over the evio-channel EVRP bridge (replaces the old forward
+            // HTTP agent): Linux's virtio-mmio is not a hotplug bus, so bind whichever LNRO node
+            // has no driver and report the resulting block device.
+            if req.get("guest").and_then(|v| v.as_str()).is_some()
+                || ctl.agent_addr.is_some()
+                || cfg!(feature = "dev-evio")
+            {
                 std::thread::sleep(std::time::Duration::from_millis(150)); // let the mmio device settle
-                let host = g.rsplit_once(':').map(|(h, _)| h).unwrap_or(&g).to_string();
-                if let Ok(c) = AgentClient::new(&host, 47590) {
-                    let sh = "for d in /sys/bus/platform/devices/LNRO*; do \
-                              if [ ! -e $d/driver ]; then echo $(basename $d) > /sys/bus/platform/drivers/virtio-mmio/bind; fi; \
-                              done; sleep 1; grep vdb /proc/partitions || true";
-                    match c.exec_sh(sh, 30) {
-                        Ok(r) => {
-                            return ok(&format!(
-                                ",\"hotplug\":{},\"guest_rescan\":{}",
-                                json_str(path),
-                                json_str(r.stdout.trim())
-                            ))
-                        }
-                        Err(e) => {
-                            return ok(&format!(
-                                ",\"hotplug\":{},\"rescan_error\":{}",
-                                json_str(path),
-                                json_str(&e.to_string())
-                            ))
-                        }
+                let sh = "for d in /sys/bus/platform/devices/LNRO*; do \
+                          if [ ! -e $d/driver ]; then echo $(basename $d) > /sys/bus/platform/drivers/virtio-mmio/bind; fi; \
+                          done; sleep 1; grep vdb /proc/partitions || true";
+                match wire::evio_agent_dispatch("/exec", &format!("{{\"sh\":{}}}", json_str(sh)), 30) {
+                    Ok((out, _)) => {
+                        return ok(&format!(
+                            ",\"hotplug\":{},\"guest_rescan\":{}",
+                            json_str(path),
+                            json_str(out.trim())
+                        ))
+                    }
+                    Err(e) => {
+                        return ok(&format!(
+                            ",\"hotplug\":{},\"rescan_error\":{}",
+                            json_str(path),
+                            json_str(&e)
+                        ))
                     }
                 }
             }
@@ -1404,8 +1356,7 @@ mod tests {
         // Pure registry logic over fake backends (no child is spawned).
         fn fb() -> Arc<ForkBackend> {
             Arc::new(ForkBackend {
-                agent_sock: String::new(),
-                ctrl_sock: String::new(),
+                    ctrl_sock: String::new(),
                 handle: crate::supervisor::Handle {
                     pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                     stop: Arc::new(AtomicBool::new(false)),

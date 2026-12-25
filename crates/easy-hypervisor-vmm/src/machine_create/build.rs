@@ -831,7 +831,7 @@ pub(crate) fn build_virtio_devices(
                     #[cfg(feature = "dev-evio")]
                     "evio-channel" => {
                         let c = &config.virtio.evio_channel;
-                        let target = crate::net_forward::ForwardTarget::parse(&c.listen)
+                        let target = crate::evio_evrp::prepare_target(&config.work_dir, &c.listen)
                             .map_err(|e| VmmError::Load(format!("[virtio.evio-channel] {e}")))?;
                         let mut core = crate::virtio_evio_channel::VirtioEvioChannelCore::new(target);
                         core.set_wake(wake_arc.clone());

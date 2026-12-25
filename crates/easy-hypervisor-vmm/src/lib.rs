@@ -123,8 +123,6 @@ pub(crate) fn make_virtio_blk_mq(
     Ok(Box::new(virtio_pci_blk::VirtioPciBlk::new_mq(disk, gsi, queues)?))
 }
 
-#[cfg(feature = "agent-protocol")]
-pub mod agent_reverse;
 pub mod bus;
 pub mod cpumodel;
 pub mod defer;
@@ -148,7 +146,6 @@ pub mod devices;
 pub use devices::{DevCtx, Devices};
 pub mod disk;
 pub mod diskfile;
-pub mod guest_agent;
 pub mod machine_ap;
 pub mod machine_create;
 pub mod machine_pc;
@@ -229,6 +226,8 @@ pub mod virtio_mem;
 pub mod virtio_snd;
 #[cfg(feature = "dev-virtio-iommu")]
 pub mod virtio_iommu;
+#[cfg(feature = "dev-evio")]
+pub mod evio_evrp;
 #[cfg(feature = "dev-evio")]
 pub mod virtio_evio_channel;
 #[cfg(feature = "dev-evio")]

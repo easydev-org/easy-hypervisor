@@ -155,8 +155,6 @@ fn main() -> ExitCode {
 fn serve(args: Vec<String>) -> anyhow::Result<()> {
     let mut config_path: Option<String> = None;
     let mut listen = "127.0.0.1:8080".to_string();
-    let mut agent_listen: Option<String> = None;
-    let mut agent_token = String::new();
     // Default mode: isolated leader (one or N supervised VM children keyed by vm_id; `--config` is
     // an optional initial VM, more come from `launch`). `--standalone` keeps the VM in-process
     // (single VM, no fault isolation) and requires `--config`.
@@ -207,19 +205,11 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             "--api-token" => {
                 api_token = Some(it.next().ok_or_else(|| anyhow::anyhow!("--api-token needs a value"))?)
             }
-            // Reverse agent listener: bind this (usually the bridge IP, e.g. 172.30.0.1:47590) so the
-            // guest's `easyvm-agent -connect` can dial OUT to us. Optional; without it the `agent`
-            // command falls back to the forward HTTP client.
-            "--agent-listen" => {
-                agent_listen = Some(
-                    it.next()
-                        .ok_or_else(|| anyhow::anyhow!("--agent-listen needs a value"))?,
-                )
-            }
-            "--agent-token" => {
-                agent_token = it
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("--agent-token needs a value"))?
+            // Deprecated no-op: the reverse-agent TCP listener was removed. The `agent` command
+            // is served over evio-channel EVRP (configure `[virtio.evio-channel]` in the VM).
+            "--agent-listen" | "--agent-token" => {
+                let _ = it.next();
+                tracing::warn!("{a} is ignored: easyvm-agent reverse channel removed; EVRP runs over evio-channel");
             }
             other => anyhow::bail!("unknown flag {other:?}"),
         }
@@ -230,33 +220,6 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     if seccomp {
         std::env::set_var("EASY_HYPERVISOR_SECCOMP", "1");
     }
-    // Bind the reverse agent listener (if requested) BEFORE the VM starts: the guest's agent dials out
-    // the moment it boots, so a listener that appeared later would miss the first connect.
-    // In the default isolated mode the CHILD owns this listener (data plane), so the leader does NOT
-    // bind it; only `--standalone` binds it in-process.
-    #[cfg(feature = "agent-protocol")]
-    let agent_listener = if !standalone {
-        None
-    } else {
-        match &agent_listen {
-            Some(addr) => {
-                let l = easy_hypervisor_vmm::agent_reverse::AgentListener::bind(addr, agent_token.clone())
-                    .map_err(|e| anyhow::anyhow!("--agent-listen {addr}: {e}"))?;
-                tracing::info!(addr = ?l.local_addr(), "agent reverse listener bound (guest dials out here)");
-                Some(std::sync::Arc::new(l))
-            }
-            None => None,
-        }
-    };
-    // No reverse-agent protocol in this build (`agent-protocol` off): the listener is absent and the
-    // `agent` command reports that instead of opening a socket.
-    #[cfg(not(feature = "agent-protocol"))]
-    let agent_listener: Option<std::sync::Arc<()>> = if agent_listen.is_some() {
-        tracing::warn!("--agent-listen ignored: this build lacks the `agent-protocol` feature");
-        None
-    } else {
-        None
-    };
     // --config is OPTIONAL in the default isolated mode: without it the leader starts with NO VM
     // ("not_started") and VMs are added with POST /api/command {"command":"launch","vm_id":...}; with
     // it, that VM is launched at startup. `--standalone` REQUIRES a startup config.
@@ -277,18 +240,6 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             None
         }
     };
-    // Expose the guest session over the SAME data-plane unix-socket interface the child (`run`) uses
-    // under `supervise`, so clients see one uniform `agent.sock` regardless of in-process vs child VM.
-    // (In the default isolated mode the CHILD serves agent.sock; the leader must NOT bind it.)
-    #[cfg(feature = "agent-protocol")]
-    if standalone {
-        if let (Some(l), Some(c)) = (&agent_listener, &config) {
-            let sock = crate::ipc::workdir_endpoint(c.work_dir.trim_end_matches('/'), "agent.sock");
-            if let Err(e) = crate::agent_service::AgentService::serve_socket(l.clone(), sock) {
-                tracing::warn!(err = %e, "serve: agent.sock exposure failed (in-process agent still works)");
-            }
-        }
-    }
     easy_hypervisor_vmm::control::install_signal_handlers(&std::sync::Arc::new(easy_hypervisor_vmm::VmContext::new()));
     if let Some(config) = &config {
         // Every MachineKind has a constructor (q35/i440fx -> create_pc*, microvm/firecracker ->
@@ -324,16 +275,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
                 // serving (so an operator can see the error / issue a corrected `launch`). Log and start
                 // with no VM slot instead of `?`-propagating (which exited the process).
                 match daemon::spawn_vm(c) {
-                    Ok(mut ctl) => {
-                        // Share the reverse listener with the VM's control so `agent` can use it.
-                        #[cfg(feature = "agent-protocol")]
-                        if let Some(l) = &agent_listener {
-                            std::sync::Arc::get_mut(&mut ctl).map(|v| v.agent = Some(l.clone()));
-                        }
-                        #[cfg(not(feature = "agent-protocol"))]
-                        let _ = &agent_listener;
-                        Some(ctl)
-                    }
+                    Ok(ctl) => Some(ctl),
                     Err(e) => {
                         tracing::error!(err = %e, "serve: initial VM failed to start; control plane stays up (state=not_started)");
                         None
@@ -348,8 +290,6 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             match daemon::launch_from_file(
                 &vm_id,
                 cfg_path,
-                agent_listen.as_deref(),
-                &agent_token,
                 ctrl_listen.as_deref(),
                 &ctrl_token,
             ) {
@@ -364,9 +304,6 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
         }
         None
     };
-    // The daemon-wide listener (used by --standalone only; the leader's agent channel lives in each
-    // VM child).
-    daemon::set_agent_listener(agent_listener.clone());
     // Periodic metrics snapshot for a log-scraping supervisor.
     if let Some(secs) = config
         .as_ref()
@@ -469,42 +406,23 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `easy-hypervisor agent` — drive the in-guest easyvm-agent over HTTP (the guest must be reachable on the
-/// bridge, which our real TAP provides). Subcommands: exec, get, put, health.
-///
-///   easy-hypervisor agent --host 172.30.1.2 exec -- uname -a
-///   easy-hypervisor agent --host 172.30.1.2 exec --sh "curl -fsS http://172.30.1.1:8080/shared/x"
-///   easy-hypervisor agent --host 172.30.1.2 get /etc/os-release
-///   easy-hypervisor agent --host 172.30.1.2 put /tmp/x ./local-file
-///   easy-hypervisor agent --host 172.30.1.2 ls /var/log
-///   easy-hypervisor agent --host 172.30.1.2 rm /tmp/x
-///   easy-hypervisor agent --host 172.30.1.2 shutdown
-///   easy-hypervisor agent --host 172.30.1.2 health --wait 60
+/// `easy-hypervisor agent` — the old easyvm-agent HTTP client is gone. Guest control (exec, file
+/// transfer, shutdown, display resize) now runs over the guest's evio-channel EVRP server, driven
+/// through the daemon's HTTP API: POST /api/command {"command":"agent","text":"/exec",...}.
+/// Use `curl` against a running `serve`, or `ehyp agent --api <host:port> ...`.
 fn agent(args: Vec<String>) -> anyhow::Result<i32> {
-    use easy_hypervisor_vmm::guest_agent::AgentClient;
-    use std::time::Duration;
-    let mut host = String::new();
-    let mut port: u16 = 0;
-    let mut token = String::new();
+    let mut api = "127.0.0.1:8080".to_string();
     let mut rest: Vec<String> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--host" => {
-                host = it
+            "--api" => {
+                api = it
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("--host needs a value"))?
+                    .ok_or_else(|| anyhow::anyhow!("--api needs host:port"))?
             }
-            "--port" => {
-                port = it
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("--port needs a value"))?
-                    .parse()?
-            }
-            "--token" => {
-                token = it
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("--token needs a value"))?
+            "--host" | "--port" | "--token" => {
+                let _ = it.next();
             }
             other => {
                 rest.push(other.to_string());
@@ -513,120 +431,64 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
             }
         }
     }
-    if host.is_empty() {
-        anyhow::bail!("--host <guest-ip> is required");
-    }
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
-    let mut client = AgentClient::new(&host, port)?;
-    if !token.is_empty() {
-        client = client.with_token(token);
-    }
-    match sub {
-        "health" => {
-            let wait = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(30u64);
-            client
-                .wait_ready(Duration::from_secs(wait))
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            match client.health() {
-                Ok(h) => println!(
-                    "agent at {host} reachable: root={} version={}",
-                    h.root, h.version
-                ),
-                Err(_) => println!("agent at {host} reachable"),
-            }
-            Ok(0)
-        }
+    let (text, body) = match sub {
+        "health" | "healthz" => ("/healthz", serde_json::json!({})),
+        "info" => ("/info", serde_json::json!({})),
         "exec" => {
-            // after "exec": either "--sh <line>" or "--" argv...
-            let mut i = 1;
-            let (code, out, err) = if rest.get(i).map(|s| s.as_str()) == Some("--sh") {
-                let sh = rest
-                    .get(i + 1)
-                    .ok_or_else(|| anyhow::anyhow!("--sh needs a line"))?;
-                let r = client
-                    .exec_sh(sh, 3600)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                (r.code, r.stdout, r.stderr)
+            if rest.get(1).map(|s| s.as_str()) == Some("--sh") {
+                let sh = rest.get(2).ok_or_else(|| anyhow::anyhow!("--sh needs a line"))?;
+                ("/exec", serde_json::json!({"sh": sh}))
             } else {
-                if rest.get(i).map(|s| s.as_str()) == Some("--") {
-                    i += 1;
+                let mut argv: Vec<&str> = rest[1..].iter().map(|s| s.as_str()).collect();
+                if argv.first() == Some(&"--") {
+                    argv.remove(0);
                 }
-                let argv: Vec<&str> = rest[i..].iter().map(|s| s.as_str()).collect();
                 if argv.is_empty() {
                     anyhow::bail!("exec needs a command (or --sh <line>)");
                 }
-                let r = client
-                    .exec_argv(&argv, 3600)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                (r.code, r.stdout, r.stderr)
-            };
-            print!("{out}");
-            if !err.is_empty() {
-                eprint!("{err}");
+                ("/exec", serde_json::json!({"argv": argv}))
             }
-            Ok(code)
         }
-        "get" => {
-            let path = rest
-                .get(1)
-                .ok_or_else(|| anyhow::anyhow!("get needs a guest path"))?;
-            let data = client.read_file(path).map_err(|e| anyhow::anyhow!("{e}"))?;
-            use std::io::Write;
-            std::io::stdout().write_all(&data)?;
-            Ok(0)
-        }
-        "put" => {
-            let gpath = rest
-                .get(1)
-                .ok_or_else(|| anyhow::anyhow!("put needs <guest-path> <local-file>"))?;
-            let lpath = rest
-                .get(2)
-                .ok_or_else(|| anyhow::anyhow!("put needs <guest-path> <local-file>"))?;
-            let data = std::fs::read(lpath)?;
-            client
-                .write_file(gpath, &data)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            eprintln!("wrote {} bytes to {gpath}", data.len());
-            Ok(0)
-        }
-        "ls" => {
-            let path = rest.get(1).map(|s| s.as_str()).unwrap_or("/");
-            let entries = client.list_dir(path).map_err(|e| anyhow::anyhow!("{e}"))?;
-            for e in entries {
-                let kind = if e.is_dir {
-                    "d"
-                } else if e.symlink {
-                    "l"
-                } else {
-                    "-"
-                };
-                println!("{kind} {:>12}  {}", e.size, e.name);
-            }
-            Ok(0)
-        }
-        "rm" => {
-            let path = rest
-                .get(1)
-                .ok_or_else(|| anyhow::anyhow!("rm needs a guest path"))?;
-            client
-                .delete_file(path)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(0)
-        }
-        "shutdown" => {
-            client.shutdown().map_err(|e| anyhow::anyhow!("{e}"))?;
-            eprintln!("agent at {host}: shutdown requested");
-            Ok(0)
-        }
-        other => {
-            anyhow::bail!("unknown agent subcommand {other:?} (exec|get|put|ls|rm|shutdown|health)")
-        }
+        "shutdown" => ("/shutdown", serde_json::json!({})),
+        other => anyhow::bail!("unknown agent subcommand {other:?} (exec|health|info|shutdown); guest control is EVRP over evio-channel, use the HTTP `agent` command"),
+    };
+    let req = serde_json::json!({
+        "command": "agent",
+        "text": text,
+        "agent_body": body.to_string(),
+        "timeout_sec": 3600,
+    });
+    let payload = serde_json::to_vec(&req)?;
+    let addr: std::net::SocketAddr = api
+        .parse()
+        .map_err(|e| anyhow::anyhow!("--api {api}: {e}"))?;
+    let mut s = std::net::TcpStream::connect(addr)?;
+    use std::io::{Read, Write};
+    write!(
+        s,
+        "POST /api/command HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        api,
+        payload.len()
+    )?;
+    s.write_all(&payload)?;
+    let mut resp = String::new();
+    s.read_to_string(&mut resp)?;
+    let body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+    if !v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+        eprintln!("{}", v.get("error").and_then(|e| e.as_str()).unwrap_or(body));
+        return Ok(1);
     }
+    let out = v.get("output").and_then(|o| o.as_str()).unwrap_or("");
+    print!("{out}");
+    let code = v.get("status").and_then(|s| s.as_i64()).unwrap_or(0);
+    Ok(if code == 200 { 0 } else { code as i32 })
 }
 
 fn print_usage() {
     println!(
-        "easy-hypervisor — a KVM microvm/pc daemon\n\nUSAGE:\n  easy-hypervisor run --config machine.toml [--no-boot]\n  easy-hypervisor supervise --config machine.toml   # leader + isolated VM child (fault isolation)\n  easy-hypervisor serve [--config machine.toml] [--vm-id ID] --listen 127.0.0.1:8080\n      # default: isolated leader; --config starts one VM, more via POST /api/command launch (vm_id + config)\n  easy-hypervisor serve --standalone --config machine.toml --listen 127.0.0.1:8080\n      # optional HTTP auth: --api-token TOKEN (or EHYP_API_TOKEN); /healthz stays open\n      # single-process daemon (one VM in-process; --config required)\n  easy-hypervisor serve --config machine.toml --ctrl-listen 127.0.0.1:18080  # ehctrl WebSocket UI (/ctrl-ui)\n  easy-hypervisor run --config machine.toml [--ctrl-listen ADDR] [--ctrl-token TOKEN]\n  easy-hypervisor agent --host <guest-ip> exec|get|put|ls|rm|shutdown|health ...\n"
+        "easy-hypervisor — a KVM microvm/pc daemon\n\nUSAGE:\n  easy-hypervisor run --config machine.toml [--no-boot]\n  easy-hypervisor supervise --config machine.toml   # leader + isolated VM child (fault isolation)\n  easy-hypervisor serve [--config machine.toml] [--vm-id ID] --listen 127.0.0.1:8080\n      # default: isolated leader; --config starts one VM, more via POST /api/command launch (vm_id + config)\n  easy-hypervisor serve --standalone --config machine.toml --listen 127.0.0.1:8080\n      # optional HTTP auth: --api-token TOKEN (or EHYP_API_TOKEN); /healthz stays open\n      # single-process daemon (one VM in-process; --config required)\n  easy-hypervisor serve --config machine.toml --ctrl-listen 127.0.0.1:18080  # ehctrl WebSocket UI (/ctrl-ui)\n  easy-hypervisor run --config machine.toml [--ctrl-listen ADDR] [--ctrl-token TOKEN]\n  easy-hypervisor agent [--api 127.0.0.1:8080] exec|info|health|shutdown ...   # EVRP over evio-channel\n"
     );
 }
 
@@ -646,8 +508,6 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
     let mut config_path: Option<String> = None;
     let mut sock_path: Option<String> = None;
     let mut max_restarts: u32 = 5;
-    let mut agent_listen: Option<String> = None;
-    let mut agent_token = String::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -656,12 +516,9 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
                     Some(it.next().ok_or_else(|| anyhow::anyhow!("--config needs a value"))?)
             }
             "--sock" => sock_path = Some(it.next().ok_or_else(|| anyhow::anyhow!("--sock needs a value"))?),
-            // Passed straight to the VM child: the child (data plane) owns the agent channel.
-            "--agent-listen" => {
-                agent_listen = Some(it.next().ok_or_else(|| anyhow::anyhow!("--agent-listen needs a value"))?)
-            }
-            "--agent-token" => {
-                agent_token = it.next().ok_or_else(|| anyhow::anyhow!("--agent-token needs a value"))?
+            // Deprecated no-op: reverse-agent TCP listener removed (EVRP runs over evio-channel).
+            "--agent-listen" | "--agent-token" => {
+                let _ = it.next();
             }
             "--max-restarts" => {
                 max_restarts = it
@@ -678,8 +535,6 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
         config_path: path,
         sock_path,
         max_restarts,
-        agent_listen,
-        agent_token,
         // `supervise` has no ehctrl flags of its own; the child's `[display] ctrl` applies.
         ctrl_listen: None,
         ctrl_token: String::new(),
@@ -689,11 +544,8 @@ fn supervise(args: Vec<String>) -> anyhow::Result<()> {
 fn run(args: Vec<String>) -> anyhow::Result<()> {
     let mut config_path: Option<String> = None;
     let mut no_boot = false;
-    let mut agent_listen: Option<String> = None;
-    let mut agent_token = String::new();
     let mut seccomp = false;
     let mut ctrl_sock: Option<String> = None;
-    let mut agent_sock_override: Option<String> = None;
     let mut restore_path: Option<String> = None;
     let mut migration_listen: Option<String> = None;
     let mut ctrl_listen: Option<String> = None;
@@ -707,9 +559,8 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             // Child control socket (EHYP-IPC/1): state / snapshot / pause / resume, used by `supervise`
             // for hot restart (save -> respawn -> restore).
             "--ctrl-sock" => ctrl_sock = it.next(),
-            // Leader-selected agent data-plane endpoint (supervise passes a fresh one per child
-            // spawn on Windows; defaults to the per-work_dir endpoint).
-            "--agent-sock" => agent_sock_override = it.next(),
+            // Deprecated no-op (the reverse-agent data plane was removed).
+            "--agent-sock" => { let _ = it.next(); }
             // Restore the VM from a snapshot file at startup (run loop services the load while paused).
             "--restore" => restore_path = it.next(),
             // Live migration destination: listen for the source's page stream + meta snapshot.
@@ -723,14 +574,8 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             "--ctrl-token" => {
                 ctrl_token = it.next().ok_or_else(|| anyhow::anyhow!("--ctrl-token needs a value"))?
             }
-            // DATA-PLANE agent channel: the VM child (this process) owns the guest-facing TCP
-            // listener and the live session, and serves the leader over <work_dir>/agent.sock.
-            "--agent-listen" => {
-                agent_listen = Some(it.next().ok_or_else(|| anyhow::anyhow!("--agent-listen needs a value"))?)
-            }
-            "--agent-token" => {
-                agent_token = it.next().ok_or_else(|| anyhow::anyhow!("--agent-token needs a value"))?
-            }
+            // Deprecated no-op: reverse-agent TCP listener removed (EVRP runs over evio-channel).
+            "--agent-listen" | "--agent-token" => { let _ = it.next(); }
             other => anyhow::bail!("unknown flag {other:?}"),
         }
     }
@@ -788,32 +633,6 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(3600));
         }
-    }
-    // DATA-PLANE agent: this VM child owns the guest-facing reverse-agent TCP listener + live session
-    // and serves the leader over <work_dir>/agent.sock (see agent_service). Started before the run
-    // loop so the guest's agent can dial out the moment it boots.
-    #[cfg(feature = "agent-protocol")]
-    let _agent_service = if let Some(addr) = &agent_listen {
-        let sock_path = agent_sock_override
-            .clone()
-            .unwrap_or_else(|| crate::ipc::workdir_endpoint(config.work_dir.trim_end_matches('/'), "agent.sock"));
-        match crate::agent_service::AgentService::start(addr, agent_token.clone(), sock_path.clone()) {
-            Ok(svc) => {
-                tracing::info!(listen = ?svc.listen_addr, sock = %svc.sock_path,
-                    "agent channel (data plane): guest dials out here; leader talks over agent.sock");
-                Some(svc)
-            }
-            Err(e) => {
-                tracing::warn!(err = %e, "agent channel bind failed; continuing without it");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    #[cfg(not(feature = "agent-protocol"))]
-    if agent_listen.is_some() {
-        tracing::warn!("--agent-listen ignored: this build lacks the `agent-protocol` feature");
     }
     if let Some(vnc_addr) = config.display.as_ref().and_then(|d| d.vnc.as_ref()) {
         match vm.display_fb() {
@@ -907,8 +726,6 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             hid: vm.hid_queue(),
             devices: devices.clone(),
             snd_tap: vm.snd_tap(),
-            #[cfg(feature = "agent-protocol")]
-            agent: None,
         });
         let child_ctl2 = child_ctl.clone();
         let _ = crate::ipc::serve(cs, move |fr| {
