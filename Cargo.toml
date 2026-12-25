@@ -63,8 +63,6 @@ vmm-sys-util = "0.15"
 vm-superio = "0.8"
 # zerocopy: repr(C) ACPI subtable structs for the acpi_tables MADT builder.
 zerocopy = { version = "0.8", features = ["derive"] }
-# prost: the easyvm-agent protocol v2 wire (protobuf), generated from proto/agent.proto.
-prost = "0.14"
-prost-build = "0.14"
+# (prost removed: the reverse easyvm-agent protobuf protocol was deleted; EVRP runs over evio-channel.)
 # Windows Hypervisor Platform (WHPX) API for the Windows backend.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Hypervisor", "Win32_System_Threading", "Win32_System_IO", "Win32_System_WindowsProgramming", "Win32_Security", "Win32_System_Memory", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }

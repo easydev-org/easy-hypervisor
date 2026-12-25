@@ -97,8 +97,27 @@
 enabled = true
 transport = "auto"        # auto | pci | mmio
 slot = 12                 # 可选
-listen = "unix:/tmp/evio.sock"   # 或 tcp:127.0.0.1:PORT
+# `evrp:` = ehyp 内嵌的 EVRP 桥（替代 easyvm-agent：HTTP `agent` 命令和 `ehyp agent` CLI 都走
+# 这条通道上的 EVRP）；`unix:<path>` / `tcp:<ip:port>` 仍连接外部宿主目标。
+listen = "evrp:"
 ```
+
+### 宿主侧 EVRP（替代 easyvm-agent）
+
+`crates/easy-hypervisor-vmm/src/evio_evrp.rs`：`listen = "evrp:"` 时在 VM 进程内启动一个
+loopback/unix 监听器作为 `ForwardTarget`；guest 在 evio-channel 上 `CONNECT` 后，宿主在该
+字节流上作为 EVRP 客户端发请求（PING / INFO / FS_* / EXEC / JOB / KILL / SHUTDOWN /
+SET_DISPLAY），响应由 guest evcore 的 RPC 线程通过 `virtio_rpc_poll_evio()` 回送。
+
+- HTTP `POST /api/command {"command":"agent","text":"/healthz|/info|/exec|/shutdown|/set_display|/list|/get|/put|/rm", ...}`
+  全部映射到 EVRP；`/exec` 在宿主机侧轮询 `JOB` 直到退出，超时则 `KILL`。
+- 旧的 TCP 反向 agent（`easyvm-agent -connect`、protobuf v2、`agent-protocol` feature /
+  `agent_reverse.rs` / `guest_agent.rs` / `--agent-listen`）已删除；`--agent-listen` /
+  `--agent-token` / `--agent-sock` 仅作为弃用的 no-op 接受。
+- 隔离 leader 模式下 `agent` 请求由 leader 经 `supervise.sock` / `run.sock` 转发到持有
+  evio-channel 设备的 VM 子进程执行。
+- 非 EVRP 的字节（evio-channel 自检字符串）由桥原样回显，因此 guest `EVIO_CHANNEL_TEST`
+  仍能通过。
 
 ## evio-shmem
 
