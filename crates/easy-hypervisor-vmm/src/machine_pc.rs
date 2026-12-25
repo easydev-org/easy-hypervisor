@@ -119,7 +119,15 @@ impl MicroVm {
         let mut pc_fb_mem: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>> = None;
         let mut pc_fb_alt: Option<(std::sync::Arc<vm_memory::GuestMemoryMmap>, u64)> = None;
         const PC_FB_PADDR: u64 = 0xC000_0000;
-        if let Some(disp) = config.display.as_ref().filter(|d| d.ramfb) {
+        // Always back stdvga's framebuffer with a KVM RAM slot: a trapped BAR0 makes every pixel
+        // store an MMIO exit, and KVM's MMIO instruction emulator does not decode 32-byte AVX
+        // non-temporal stores (vmovntdq) — it injects #UD, which illumos turns into SIGILL inside
+        // illumosfb_drv.so's IlFbShadowUpdate (MEASURED on OpenIndiana 2026.10: Xorg dies with
+        // signal 4 on the first shadow blit with ramfb=false, and comes up to lightdm with
+        // ramfb=true). virtio-gpu/virtio-vga keep `ramfb` opt-in (macOS WindowServer needs it).
+        if let Some(disp) = config.display.as_ref().filter(|d| {
+            d.device != DisplayDevice::None && (d.ramfb || d.device == DisplayDevice::Stdvga)
+        }) {
             let fb_size: u64 = if disp.device == DisplayDevice::Stdvga {
                 16 * 1024 * 1024
             } else {

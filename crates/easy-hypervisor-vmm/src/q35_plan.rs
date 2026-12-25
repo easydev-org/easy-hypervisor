@@ -217,9 +217,15 @@ impl Q35Layout {
         let display = match config.display.as_ref().map(|d| d.device) {
             None | Some(DisplayDevice::None) => DisplayKind::None,
             Some(DisplayDevice::Stdvga) => {
-                // Slot 2 holds the primary virtio-blk / NVMe disk OR the virtio-scsi controller;
-                // never shadow it (either slot conflict or the device is silently displaced).
-                let slot = if virtio_blk || primary_nvme || virtio_scsi {
+                // qemu's `-device VGA` on q35 (UEFI) is at 0:1.0. OpenIndiana's illumosfb driver
+                // opens /dev/fb0, whose devfs link is built from the PCI path (display@1); moving
+                // the VGA to another slot (2 or 8) makes the installed disk's Xorg fail with
+                // "illumosfb: No devices detected" even though the framebuffer itself works.
+                // Slot 1 is free on q35/OVMF (ICH9 LPC is at 0:1f.0); SeaBIOS and i440fx keep the
+                // PIIX3 there, so those still fall back to slot 2 / an overflow slot.
+                let slot = if !piix3 {
+                    SLOT_PIIX3
+                } else if virtio_blk || primary_nvme || virtio_scsi {
                     if xhci { SLOT_SPARE2 } else { SLOT_SPARE }
                 } else {
                     SLOT_BLK
@@ -439,10 +445,15 @@ mod tests {
 
     #[test]
     fn ahci_plus_stdvga_keeps_qemu_slot_two() {
+        // BIOS boot: PIIX3 owns 0:1.0, so stdvga stays on slot 2 next to AHCI at slot 4.
         let c = cfg(vec![disk("/d.raw")], Some(DisplayDevice::Stdvga), StorageController::Ahci);
         let l = Q35Layout::resolve(&c, true, false).expect("layout");
         assert_eq!(l.plan.require("stdvga").unwrap().dev, SLOT_BLK);
         assert_eq!(l.plan.require("ahci").unwrap().dev, SLOT_AHCI);
+        // UEFI boot: qemu puts stdvga at 0:1.0, so ehyp does too.
+        let u = Q35Layout::resolve(&c, false, false).expect("uefi layout");
+        assert_eq!(u.plan.require("stdvga").unwrap().dev, SLOT_PIIX3);
+        assert_eq!(u.plan.require("ahci").unwrap().dev, SLOT_AHCI);
     }
 
     #[test]
@@ -489,11 +500,16 @@ mod tests {
     fn xhci_placement_has_prt_and_moves_overflow_display() {
         let mut c = cfg(vec![disk("/d.raw")], Some(DisplayDevice::Stdvga), StorageController::VirtioBlk);
         c.input.xhci = true;
+        // q35/OVMF: stdvga sits at 0:1.0 like qemu `-device VGA` (illumosfb's /dev/fb0 devfs path
+        // depends on display@1); xHCI keeps its usual slot 7.
         let l = Q35Layout::resolve(&c, false, false).expect("layout");
         assert!(l.xhci);
         assert_eq!(l.plan.require("xhci").unwrap().dev, SLOT_XHCI);
         assert!(l.plan.prt().iter().any(|(d, _, g)| *d == SLOT_XHCI && *g == crate::PCI_XHCI_GSI));
-        assert_eq!(l.plan.require("stdvga").unwrap().dev, SLOT_SPARE2);
+        assert_eq!(l.plan.require("stdvga").unwrap().dev, SLOT_PIIX3);
+        // SeaBIOS/i440fx have the PIIX3 at 0:1.0, so stdvga still falls back to an overflow slot.
+        let lb = Q35Layout::resolve(&c, true, false).expect("bios layout");
+        assert_eq!(lb.plan.require("stdvga").unwrap().dev, SLOT_SPARE2);
     }
 
     #[test]
