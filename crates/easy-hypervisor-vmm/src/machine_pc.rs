@@ -689,7 +689,18 @@ impl MicroVm {
                             // spin in SeaVGABIOS "VBE mode info request: 406a" and never reach login).
                             let vga_class = disp.device == DisplayDevice::VirtioVga
                                 || disp.vga_compat;
-                            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size_mode(PCI_GPU_GSI, dw, dh, vga_class);
+                            // Keep the RAM-backed BAR0 mapping alive: the KVM memslots 3/9 registered
+                            // above point at this mmap, so dropping the Arc here leaves KVM with a
+                            // dangling HVA and the guest's first VRAM access makes KVM_RUN fail with
+                            // EFAULT ("Bad address"). MEASURED on macOS: regression from the unified
+                            // display refactor, which replaced with_vga(.., pc_fb_mem, ..) with
+                            // with_size_mode().
+                            let alt = pc_fb_alt
+                                .clone()
+                                .map(|(m, _)| (m, 0x8000_0000u64));
+                            let gpu = virtio_pci_gpu::VirtioPciGpu::with_vga_class(
+                                PCI_GPU_GSI, dw, dh, pc_fb_mem.clone(), PC_FB_PADDR, alt, vga_class,
+                            );
                             pc_display_fb = Some(gpu.shared_fb());
                             let p = layout.plan.require("virtio-gpu")?;
                             br.add(p.bus, p.dev, p.func, Box::new(gpu));
