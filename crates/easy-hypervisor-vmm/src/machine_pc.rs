@@ -919,6 +919,8 @@ impl MicroVm {
                 "virtio-pmem" => crate::virtio_extra::build_pmem_pci(config, &vm, gsi)?,
                 #[cfg(feature = "dev-virtio-mem")]
                 "virtio-mem" => crate::virtio_extra::build_mem_pci(config, &vm, gsi)?,
+                #[cfg(feature = "dev-evio")]
+                "evio-shmem" => crate::virtio_extra::build_evio_shmem_pci(config, &vm, gsi)?,
                 _ => crate::virtio_extra::build_pci_extra_with_tap(name, gsi, config, iommu_state.clone(), memory_map.clone(), { let c = ctl.clone(); std::sync::Arc::new(move || c.notify_wake()) }, snd_tap.clone())?,
             };
             br.add(placement.bus, placement.dev, placement.func, dev);
@@ -1856,6 +1858,8 @@ impl MicroVm {
                 "virtio-pmem" => crate::virtio_extra::build_pmem_pci(config, &vm, gsi)?,
                 #[cfg(feature = "dev-virtio-mem")]
                 "virtio-mem" => crate::virtio_extra::build_mem_pci(config, &vm, gsi)?,
+                #[cfg(feature = "dev-evio")]
+                "evio-shmem" => crate::virtio_extra::build_evio_shmem_pci(config, &vm, gsi)?,
                 _ => crate::virtio_extra::build_pci_extra_with_tap(name, gsi, config, iommu_state.clone(), memory_map.clone(), { let c = ctl.clone(); std::sync::Arc::new(move || c.notify_wake()) }, snd_tap.clone())?,
             };
             br.add(placement.bus, placement.dev, placement.func, dev);

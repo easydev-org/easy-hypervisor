@@ -27,6 +27,7 @@ full = [
     "dev-virtio-pmem",
     "dev-virtio-mem",
     "dev-virtio-snd",
+    "dev-evio",
     "dev-vga",
     "dev-ahci",
     "dev-nvme",
@@ -62,6 +63,7 @@ full-noh264 = [
     "dev-virtio-pmem",
     "dev-virtio-mem",
     "dev-virtio-snd",
+    "dev-evio",
     "dev-vga",
     "dev-ahci",
     "dev-nvme",
@@ -138,6 +140,8 @@ dev-virtio-iommu = []
 dev-virtio-pmem = []
 dev-virtio-mem = []
 dev-virtio-snd = []
+# evio private devices: evio-channel (id 42) + evio-shmem (id 43)
+dev-evio = []
 dev-vga = []
 dev-ahci = []
 dev-nvme = []

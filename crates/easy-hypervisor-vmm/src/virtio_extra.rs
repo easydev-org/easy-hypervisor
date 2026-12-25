@@ -158,7 +158,7 @@ pub(crate) fn build_fs_core(
 /// Linux assigns upward from the host bridge _CRS start) so BAR MMIO can never overlap the
 /// window; the range is outside e820 RAM so the kernel never treats it as RAM.
 #[allow(dead_code)]
-fn extra_mem_window(config: &MachineConfig, size: u64) -> Result<u64, VmmError> {
+pub(crate) fn extra_mem_window(config: &MachineConfig, size: u64) -> Result<u64, VmmError> {
     let mem_top = (config.memory_mib as u64) << 20;
     let ecam = if config.machine.is_pc() { 0xE000_0000u64 } else { 0xB000_0000u64 };
     let top = (ecam - 0x1000_0000) & !0x1F_FFFF; // 256 MiB below ECAM, 2 MiB aligned
@@ -312,6 +312,125 @@ pub(crate) fn build_mem_pci(_config: &MachineConfig, _vm: &std::sync::Arc<dyn cr
     Err(VmmError::Load("[virtio.mem] is Linux-only (anonymous mmap + memory-slot plug/unplug)".into()))
 }
 
+
+/// Allocate the shared window for evio-shmem and map it as KVM memory slot 32.
+/// Returns `(guest_phys_base, size, window)`.
+#[cfg(feature = "dev-evio")]
+pub(crate) fn build_evio_shmem_window(
+    config: &MachineConfig,
+    vm: &std::sync::Arc<dyn crate::hv::Vm>,
+) -> Result<(u64, u64, std::sync::Arc<std::sync::Mutex<crate::virtio_evio_shmem::ShmemWindow>>), VmmError> {
+    let c = &config.virtio.evio_shmem;
+    let size = c.size_mib << 20;
+    if size == 0 || size > (4096u64 << 20) {
+        return Err(VmmError::Load(format!("[virtio.evio-shmem] invalid size_mib {}", c.size_mib)));
+    }
+    let start = extra_mem_window(config, size)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let (ptr, file_backed, file): (*mut libc::c_void, bool, Option<std::fs::File>) = if c.path.is_empty() {
+            // SAFETY: anonymous MAP_SHARED mapping of `size` bytes; fd = -1.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            (p, false, None)
+        } else {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&c.path)
+                .map_err(|e| VmmError::Load(format!("[virtio.evio-shmem] open {}: {e}", c.path)))?;
+            if f.metadata().map(|m| m.len()).unwrap_or(0) < size {
+                f.set_len(size)
+                    .map_err(|e| VmmError::Load(format!("[virtio.evio-shmem] truncate {}: {e}", c.path)))?;
+            }
+            // SAFETY: f is a live file fd; mmap maps `size` bytes of it shared read-write.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size as usize,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            (p, true, Some(f))
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(VmmError::Load(format!(
+                "[virtio.evio-shmem] mmap: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // Zero the window so the guest starts from a known state.
+        // SAFETY: ptr is a valid mapping of `size` bytes just created above.
+        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, size as usize) };
+        vm.set_memory_slot(crate::hv::MemorySlot {
+            slot: 32,
+            guest_phys_addr: start,
+            memory_size: size,
+            userspace_addr: ptr as u64,
+            flags: 0,
+        })
+        .map_err(|e| VmmError::Kvm(format!("[virtio.evio-shmem] memory slot: {e}")))?;
+        if let Some(f) = file {
+            // Keep the file open for the lifetime of the mapping.
+            std::mem::forget(f);
+        }
+        let win = std::sync::Arc::new(std::sync::Mutex::new(crate::virtio_evio_shmem::ShmemWindow {
+            ptr: ptr as usize,
+            len: size,
+            file_backed,
+        }));
+        Ok((start, size, win))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vm, size, start);
+        Err(VmmError::Load(
+            "[virtio.evio-shmem] is Unix-only (anonymous mmap + KVM memory slot)".into(),
+        ))
+    }
+}
+
+/// Build the evio-shmem PCI device (allocates the shared window + KVM slot 32).
+#[cfg(feature = "dev-evio")]
+pub(crate) fn build_evio_shmem_pci(
+    config: &MachineConfig,
+    vm: &std::sync::Arc<dyn crate::hv::Vm>,
+    gsi: u32,
+) -> Result<Box<dyn PciDevice>, VmmError> {
+    let (start, size, win) = build_evio_shmem_window(config, vm)?;
+    Ok(Box::new(crate::virtio_core::VirtioPci::new(
+        crate::virtio_evio_shmem::VirtioEvioShmemCore::new(start, size, Some(win)),
+        gsi,
+    )))
+}
+
+/// Build the evio-channel PCI device.
+#[cfg(feature = "dev-evio")]
+pub(crate) fn build_evio_channel_pci(
+    config: &MachineConfig,
+    gsi: u32,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+) -> Result<Box<dyn PciDevice>, VmmError> {
+    let c = &config.virtio.evio_channel;
+    let target = crate::net_forward::ForwardTarget::parse(&c.listen)
+        .map_err(|e| VmmError::Load(format!("[virtio.evio-channel] {e}")))?;
+    let mut core = crate::virtio_evio_channel::VirtioEvioChannelCore::new(target);
+    core.set_wake(wake);
+    Ok(Box::new(crate::virtio_core::VirtioPci::new(core, gsi)))
+}
 
 /// Build a generic vhost-user device (`[virtio.vhost-user]`) as a PCI device.
 #[cfg(unix)]
@@ -567,6 +686,19 @@ pub(crate) fn build_pci_extra_with_tap(
         }
         #[cfg(not(feature = "dev-virtio-fs"))]
         "virtio-fs" => Err(crate::device_support::missing("dev-virtio-fs", "virtio-fs")),
+        #[cfg(feature = "dev-evio")]
+        "evio-channel" => build_evio_channel_pci(config, gsi, wake.clone()),
+        #[cfg(not(feature = "dev-evio"))]
+        "evio-channel" => Err(crate::device_support::missing("dev-evio", "evio-channel")),
+        #[cfg(feature = "dev-evio")]
+        "evio-shmem" => {
+            // The shared window needs a KVM memory slot; callers with a `vm` handle use
+            // `build_evio_shmem_pci`. This fallback path has no vm handle.
+            let _ = (config, gsi, memory_map, wake);
+            Err(VmmError::Load("[virtio.evio-shmem] needs the VM handle (built via build_evio_shmem_pci)".into()))
+        }
+        #[cfg(not(feature = "dev-evio"))]
+        "evio-shmem" => Err(crate::device_support::missing("dev-evio", "evio-shmem")),
         "virtio-vhost-user" => build_vhost_user_generic_pci(config, gsi, memory_map),
         #[cfg(feature = "dev-virtio-snd")]
         "virtio-snd" => {

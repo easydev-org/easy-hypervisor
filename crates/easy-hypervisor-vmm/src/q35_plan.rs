@@ -299,6 +299,8 @@ impl Q35Layout {
                     "virtio-pmem" => "virtio-pmem",
                     "virtio-mem" => "virtio-mem",
                     "virtio-snd" => "virtio-snd",
+                    "evio-channel" => "evio-channel",
+                    "evio-shmem" => "evio-shmem",
                     "virtio-vhost-user" => "virtio-vhost-user",
                     _ => "virtio-extra",
                 };

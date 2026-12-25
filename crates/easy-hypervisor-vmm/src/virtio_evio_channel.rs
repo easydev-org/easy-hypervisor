@@ -1,0 +1,607 @@
+//! evio-channel (device id 42, PCI `1af4:106a`): private connection-oriented byte-stream channel.
+//!
+//! This is easy-virtio's own host<->guest channel, replacing virtio-vsock's role for our own
+//! evcore/EVRP without any OS socket integration. It is **not** virtio-vsock: the frame format,
+//! opcodes and error semantics are defined by `docs/evio-devices.md`.
+//!
+//! Queues: 0 = rx (host -> guest), 1 = tx (guest -> host). Every descriptor chain is one evio
+//! frame (32-byte header + payload). Guest `CONNECT` connects to the configured host target
+//! (`unix:<path>` or `tcp:<ip:port>`); a host reader thread queues inbound bytes which `poll()`
+//! turns into `DATA` frames subject to the guest's advertised credit.
+//!
+//! Config space (32 bytes): version u32, max_channels u32, max_frame u32, features u32,
+//! rx_queue_size u32, tx_queue_size u32, reserved u32, reserved u32.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+
+use crate::hv::GuestMem;
+use crate::net_forward::ForwardTarget;
+use crate::virtio_core::VirtioDevice;
+use crate::virtio_ring::Ring;
+
+pub const EVIO_MAGIC: u32 = 0x4556_494f; // "EVIO"
+pub const EVIO_VERSION: u16 = 1;
+pub const HDR_LEN: usize = 32;
+pub const MAX_FRAME: u32 = 64 * 1024;
+pub const MAX_CHANNELS: u32 = 16;
+pub const BUF_ALLOC: u32 = 256 * 1024;
+/// Device type used for PCI id `0x1040 + 42 = 0x106a`.
+pub const EVIO_CHANNEL_DEVICE_ID: u32 = 42;
+
+pub const OP_CONNECT: u16 = 1;
+pub const OP_CONNECT_ACK: u16 = 2;
+pub const OP_DATA: u16 = 3;
+pub const OP_CREDIT_UPDATE: u16 = 4;
+pub const OP_SHUTDOWN: u16 = 5;
+pub const OP_RESET: u16 = 6;
+pub const OP_PING: u16 = 7;
+pub const OP_PONG: u16 = 8;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct EvioHdr {
+    pub magic: u32,
+    pub version: u16,
+    pub op: u16,
+    pub rsvd: u16,
+    pub channel: u32,
+    pub flags: u32,
+    pub len: u32,
+    pub seq: u32,
+    pub credit: u32,
+}
+
+impl EvioHdr {
+    pub fn encode(&self) -> [u8; HDR_LEN] {
+        let mut b = [0u8; HDR_LEN];
+        b[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        b[4..6].copy_from_slice(&self.version.to_le_bytes());
+        b[6..8].copy_from_slice(&self.op.to_le_bytes());
+        b[8..10].copy_from_slice(&self.rsvd.to_le_bytes());
+        b[10..14].copy_from_slice(&self.channel.to_le_bytes());
+        b[14..18].copy_from_slice(&self.flags.to_le_bytes());
+        b[18..22].copy_from_slice(&self.len.to_le_bytes());
+        b[22..26].copy_from_slice(&self.seq.to_le_bytes());
+        b[26..30].copy_from_slice(&self.credit.to_le_bytes());
+        b
+    }
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < HDR_LEN {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+        let h = EvioHdr {
+            magic: u32_at(0),
+            version: u16_at(4),
+            op: u16_at(6),
+            rsvd: u16_at(8),
+            channel: u32_at(10),
+            flags: u32_at(14),
+            len: u32_at(18),
+            seq: u32_at(22),
+            credit: u32_at(26),
+        };
+        if h.magic != EVIO_MAGIC || h.version != EVIO_VERSION {
+            return None;
+        }
+        Some(h)
+    }
+}
+
+struct Conn {
+    channel: u32,
+    /// Bytes accepted from the guest and awaiting the host socket (only while disconnected).
+    to_host: VecDeque<u8>,
+    /// Bytes read from the host, waiting for guest rx buffers / credit.
+    to_guest: VecDeque<u8>,
+    stream: Option<HostSock>,
+    /// Guest advertised receive window (bytes).
+    peer_buf_alloc: u32,
+    /// Bytes the host has sent to the guest (reported as credit/fwd_cnt to the guest).
+    tx_cnt: u32,
+    /// Bytes the guest has acknowledged (guest's credit field).
+    ack_cnt: u32,
+    /// Bytes the host has consumed from the guest and forwarded (host receive window).
+    rx_cnt: u32,
+    last_credit: u32,
+    closed: bool,
+    reset: bool,
+    host_eof: bool,
+}
+
+/// Host-side stream to the channel target (TCP everywhere; Unix sockets on Unix).
+pub enum HostSock {
+    Tcp(std::net::TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl std::io::Read for HostSock {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            HostSock::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            HostSock::Unix(s) => s.read(buf),
+        }
+    }
+}
+impl std::io::Write for HostSock {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            HostSock::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            HostSock::Unix(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            HostSock::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            HostSock::Unix(s) => s.flush(),
+        }
+    }
+}
+impl HostSock {
+    fn try_clone(&self) -> std::io::Result<HostSock> {
+        match self {
+            HostSock::Tcp(s) => s.try_clone().map(HostSock::Tcp),
+            #[cfg(unix)]
+            HostSock::Unix(s) => s.try_clone().map(HostSock::Unix),
+        }
+    }
+}
+
+/// evio-channel device core.
+pub struct VirtioEvioChannelCore {
+    queues: Vec<Ring>,
+    target: ForwardTarget,
+    conns: HashMap<u32, Conn>,
+    /// Outgoing frames waiting for guest rx buffers: (header, payload).
+    rx_pending: VecDeque<(EvioHdr, Vec<u8>)>,
+    /// Host reader bytes keyed by channel.
+    inbound: Arc<Mutex<VecDeque<(u32, Vec<u8>)>>>,
+    /// Per-VM wake callback (called by host reader threads when data arrives).
+    wake_slot: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// Next sequence number for host->guest frames per channel.
+    seq: HashMap<u32, u32>,
+}
+
+impl VirtioEvioChannelCore {
+    pub fn new(target: ForwardTarget) -> Self {
+        VirtioEvioChannelCore {
+            queues: (0..2).map(|_| Ring::new()).collect(),
+            target,
+            conns: HashMap::new(),
+            rx_pending: VecDeque::new(),
+            inbound: Arc::new(Mutex::new(VecDeque::new())),
+            wake_slot: Arc::new(Mutex::new(None)),
+            seq: HashMap::new(),
+        }
+    }
+
+    /// Install the per-VM wake callback (called by host reader threads on arrival).
+    pub fn set_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+    }
+
+    fn next_seq(&mut self, channel: u32) -> u32 {
+        let s = self.seq.entry(channel).or_insert(0);
+        let v = *s;
+        *s = s.wrapping_add(1);
+        v
+    }
+
+    fn connect(&self) -> std::io::Result<HostSock> {
+        match &self.target {
+            ForwardTarget::Tcp(addr) => Ok(HostSock::Tcp(std::net::TcpStream::connect(addr)?)),
+            #[cfg(unix)]
+            ForwardTarget::Unix(path) => std::os::unix::net::UnixStream::connect(path).map(HostSock::Unix),
+            #[cfg(not(unix))]
+            ForwardTarget::Unix(path) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "unix socket evio-channel target {} is not supported on Windows; use tcp:<ip:port>",
+                    path.display()
+                ),
+            )),
+        }
+    }
+
+    fn host_hdr(&self, c: &Conn, op: u16, len: u32) -> EvioHdr {
+        EvioHdr {
+            magic: EVIO_MAGIC,
+            version: EVIO_VERSION,
+            op,
+            rsvd: 0,
+            channel: c.channel,
+            flags: 0,
+            len,
+            seq: self.seq.get(&c.channel).copied().unwrap_or(0),
+            credit: BUF_ALLOC.saturating_sub(c.rx_cnt),
+        }
+    }
+
+    fn queue_frame(&mut self, channel: u32, op: u16, payload: Vec<u8>) {
+        let seq = self.next_seq(channel);
+        let h = EvioHdr {
+            magic: EVIO_MAGIC,
+            version: EVIO_VERSION,
+            op,
+            rsvd: 0,
+            channel,
+            flags: 0,
+            len: payload.len() as u32,
+            seq,
+            credit: BUF_ALLOC,
+        };
+        self.rx_pending.push_back((h, payload));
+    }
+
+    /// Handle one guest->host frame.
+    fn handle_guest_frame(&mut self, h: EvioHdr, payload: &[u8]) {
+        match h.op {
+            OP_CONNECT => {
+                let ch = h.channel;
+                let mut conn = Conn {
+                    channel: ch,
+                    to_host: VecDeque::new(),
+                    to_guest: VecDeque::new(),
+                    stream: None,
+                    peer_buf_alloc: h.credit.max(4096),
+                    tx_cnt: 0,
+                    ack_cnt: 0,
+                    rx_cnt: 0,
+                    last_credit: 0,
+                    closed: false,
+                    reset: false,
+                    host_eof: false,
+                };
+                match self.connect() {
+                    Ok(stream) => {
+                        let r = stream.try_clone();
+                        conn.stream = Some(stream);
+                        self.conns.insert(ch, conn);
+                        let mut ack = Vec::with_capacity(4);
+                        ack.extend_from_slice(&0u32.to_le_bytes());
+                        self.queue_frame(ch, OP_CONNECT_ACK, ack);
+                        if let Ok(mut rd) = r {
+                            let inbox = self.inbound.clone();
+                            let wake_slot = self.wake_slot.clone();
+                            std::thread::spawn(move || {
+                                let mut buf = [0u8; 64 * 1024];
+                                loop {
+                                    match rd.read(&mut buf) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            inbox
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .push_back((ch, buf[..n].to_vec()));
+                                            if let Some(w) =
+                                                wake_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                                            {
+                                                w();
+                                            }
+                                        }
+                                    }
+                                }
+                                inbox
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push_back((ch, Vec::new())); // EOF marker
+                                if let Some(w) = wake_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                                    w();
+                                }
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        let code = e.raw_os_error().unwrap_or(111) as u32;
+                        self.queue_frame(ch, OP_CONNECT_ACK, code.to_le_bytes().to_vec());
+                    }
+                }
+            }
+            OP_DATA => {
+                if let Some(c) = self.conns.get_mut(&h.channel) {
+                    // Guest's credit field acknowledges host->guest bytes.
+                    c.ack_cnt = h.credit;
+                    if let Some(s) = c.stream.as_mut() {
+                        if c.to_host.is_empty() {
+                            let _ = s.write_all(payload);
+                        } else {
+                            c.to_host.extend(payload.iter().copied());
+                            let (a, b) = c.to_host.as_slices();
+                            let _ = s.write_all(a);
+                            let _ = s.write_all(b);
+                            c.to_host.clear();
+                        }
+                    } else {
+                        c.to_host.extend(payload.iter().copied());
+                    }
+                    c.rx_cnt = c.rx_cnt.wrapping_add(payload.len() as u32);
+                    let need_credit = c.rx_cnt.wrapping_sub(c.last_credit) >= 128 * 1024;
+                    if need_credit {
+                        c.last_credit = c.rx_cnt;
+                        let ch = c.channel;
+                        self.queue_frame(ch, OP_CREDIT_UPDATE, Vec::new());
+                    }
+                }
+            }
+            OP_CREDIT_UPDATE => {
+                if let Some(c) = self.conns.get_mut(&h.channel) {
+                    c.peer_buf_alloc = h.credit.max(4096);
+                    c.ack_cnt = h.credit;
+                }
+            }
+            OP_SHUTDOWN | OP_RESET => {
+                if let Some(c) = self.conns.get_mut(&h.channel) {
+                    c.closed = true;
+                    c.stream = None;
+                }
+            }
+            OP_PING => {
+                let ch = h.channel;
+                self.queue_frame(ch, OP_PONG, payload.to_vec());
+            }
+            _ => {}
+        }
+    }
+
+    /// Drain guest tx queue (queue 1).
+    fn process_tx<M: GuestMem>(&mut self, mem: &M) -> bool {
+        let mut ring = std::mem::take(&mut self.queues[1]);
+        let mut any = false;
+        let mut buf: Vec<u8> = Vec::new();
+        let _ = ring.drain(mem, |_head, chain| {
+            buf.clear();
+            for d in chain.iter() {
+                if d.flags & 2 != 0 {
+                    continue;
+                }
+                if let Some(host) = mem.host_slice(d.addr, d.len as usize) {
+                    buf.extend_from_slice(host);
+                } else {
+                    let start = buf.len();
+                    buf.resize(start + d.len as usize, 0);
+                    let _ = mem.read_bytes(d.addr, &mut buf[start..]);
+                }
+            }
+            if let Some(h) = EvioHdr::decode(&buf) {
+                let n = h.len as usize;
+                if buf.len() >= HDR_LEN + n {
+                    // Copy the payload so `self` can be borrowed mutably.
+                    let payload = buf[HDR_LEN..HDR_LEN + n].to_vec();
+                    self.handle_guest_frame(h, &payload);
+                }
+            }
+            any = true;
+            Some(0)
+        });
+        self.queues[1] = ring;
+        any
+    }
+
+    /// Deliver pending host->guest frames into guest rx buffers (queue 0).
+    fn pump_rx<M: GuestMem>(&mut self, mem: &M) -> bool {
+        let mut any = false;
+        // Pull host reader bytes into conn.to_guest.
+        {
+            let mut q = self.inbound.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some((ch, data)) = q.pop_front() {
+                if data.is_empty() {
+                    if let Some(c) = self.conns.get_mut(&ch) {
+                        c.host_eof = true;
+                    }
+                    continue;
+                }
+                if let Some(c) = self.conns.get_mut(&ch) {
+                    c.to_guest.extend(data);
+                }
+            }
+        }
+        // Chunk conn.to_guest into DATA frames subject to guest credit.
+        let keys: Vec<u32> = self.conns.keys().copied().collect();
+        for ch in keys {
+            let (hdr, chunk) = {
+                let Some(c) = self.conns.get_mut(&ch) else { continue };
+                if c.to_guest.is_empty() {
+                    if c.host_eof && !c.reset {
+                        c.reset = true;
+                        let seq = *self.seq.entry(ch).or_insert(0);
+                        *self.seq.entry(ch).or_insert(0) = seq.wrapping_add(1);
+                        let h = EvioHdr {
+                            magic: EVIO_MAGIC,
+                            version: EVIO_VERSION,
+                            op: OP_SHUTDOWN,
+                            rsvd: 0,
+                            channel: ch,
+                            flags: 0,
+                            len: 0,
+                            seq,
+                            credit: BUF_ALLOC,
+                        };
+                        (h, Vec::new())
+                    } else {
+                        continue;
+                    }
+                } else {
+                    let in_flight = c.tx_cnt.wrapping_sub(c.ack_cnt);
+                    let credit = c.peer_buf_alloc.saturating_sub(in_flight) as usize;
+                    if credit == 0 {
+                        continue;
+                    }
+                    let n = c.to_guest.len().min(64 * 1024).min(credit);
+                    let chunk: Vec<u8> = c.to_guest.drain(..n).collect();
+                    c.tx_cnt = c.tx_cnt.wrapping_add(chunk.len() as u32);
+                    let seq = *self.seq.entry(ch).or_insert(0);
+                    *self.seq.entry(ch).or_insert(0) = seq.wrapping_add(1);
+                    let h = EvioHdr {
+                        magic: EVIO_MAGIC,
+                        version: EVIO_VERSION,
+                        op: OP_DATA,
+                        rsvd: 0,
+                        channel: ch,
+                        flags: 0,
+                        len: chunk.len() as u32,
+                        seq,
+                        credit: BUF_ALLOC.saturating_sub(c.rx_cnt),
+                    };
+                    (h, chunk)
+                }
+            };
+            self.rx_pending.push_back((hdr, chunk));
+        }
+        // Drain rx_pending into the rx queue (q0).
+        if !self.rx_pending.is_empty() {
+            let mut ring = std::mem::take(&mut self.queues[0]);
+            let mut outq = std::mem::take(&mut self.rx_pending);
+            let _ = ring.drain_limited(mem, outq.len(), |_head, chain| {
+                let Some((hdr, payload)) = outq.front() else {
+                    return None;
+                };
+                let hb = hdr.encode();
+                let total = HDR_LEN + payload.len();
+                let mut written = 0usize;
+                for d in chain.iter() {
+                    if d.flags & 2 == 0 {
+                        continue;
+                    }
+                    let dlen = d.len as usize;
+                    let mut off = 0usize;
+                    while off < dlen && written < total {
+                        let take = (dlen - off).min(total - written);
+                        let src_off = written;
+                        let res = if src_off < HDR_LEN {
+                            let htake = take.min(HDR_LEN - src_off);
+                            let r = mem.write_bytes(d.addr + off as u64, &hb[src_off..src_off + htake]);
+                            if r.is_ok() && htake < take {
+                                mem.write_bytes(d.addr + (off + htake) as u64, &payload[..take - htake])
+                            } else {
+                                r
+                            }
+                        } else {
+                            let poff = src_off - HDR_LEN;
+                            mem.write_bytes(d.addr + off as u64, &payload[poff..poff + take])
+                        };
+                        if res.is_err() {
+                            break;
+                        }
+                        off += take;
+                        written += take;
+                    }
+                    if written >= total {
+                        break;
+                    }
+                }
+                outq.pop_front();
+                any = true;
+                Some(written as u32)
+            });
+            self.rx_pending = outq;
+            self.queues[0] = ring;
+        }
+        any
+    }
+}
+
+impl VirtioDevice for VirtioEvioChannelCore {
+    fn device_id(&self) -> u32 {
+        EVIO_CHANNEL_DEVICE_ID
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        if sel == 1 {
+            1
+        } else {
+            0
+        }
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&1u32.to_le_bytes()); // version
+        out.extend_from_slice(&MAX_CHANNELS.to_le_bytes());
+        out.extend_from_slice(&MAX_FRAME.to_le_bytes());
+        out.extend_from_slice(&0x3u32.to_le_bytes()); // features: credit + shmem handle
+        out.extend_from_slice(&256u32.to_le_bytes()); // rx queue size
+        out.extend_from_slice(&256u32.to_le_bytes()); // tx queue size
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+    fn queues(&self) -> &[Ring] {
+        &self.queues
+    }
+    fn queues_mut(&mut self) -> &mut [Ring] {
+        &mut self.queues
+    }
+    fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
+        match qidx {
+            1 => self.process_tx(mem),
+            0 => self.pump_rx(mem),
+            _ => false,
+        }
+    }
+    fn supports_packed(&self) -> bool {
+        true
+    }
+    fn kind(&self) -> Option<&'static str> {
+        Some("evio-channel")
+    }
+    fn reset(&mut self) {
+        for q in self.queues.iter_mut() {
+            *q = Ring::new();
+        }
+        self.conns.clear();
+        self.rx_pending.clear();
+        self.seq.clear();
+    }
+    fn needs_host_poll(&self) -> bool {
+        true
+    }
+    fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
+        self.pump_rx(mem)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pci::PciDeviceInfo;
+    use crate::virtio_core::VirtioPci;
+
+    #[test]
+    fn header_layout_is_32_bytes_little_endian() {
+        let h = EvioHdr {
+            magic: EVIO_MAGIC,
+            version: EVIO_VERSION,
+            op: OP_DATA,
+            rsvd: 0,
+            channel: 0x1122_3344,
+            flags: 1,
+            len: 0x99aa_bbcc,
+            seq: 7,
+            credit: 0x10000,
+        };
+        let b = h.encode();
+        assert_eq!(b.len(), HDR_LEN);
+        assert_eq!(EvioHdr::decode(&b), Some(h));
+        // bad magic rejected
+        let mut bad = b;
+        bad[0] = 0;
+        assert_eq!(EvioHdr::decode(&bad), None);
+    }
+
+    #[test]
+    fn golden_identity_and_config() {
+        let d = VirtioEvioChannelCore::new(ForwardTarget::Tcp("127.0.0.1:1".parse().unwrap()));
+        assert_eq!(d.device_id(), 42);
+        assert_eq!(d.features_word(0), 0);
+        assert_eq!(d.features_word(1), 1);
+        let mut cfg = Vec::new();
+        d.config_bytes(&mut cfg);
+        assert_eq!(cfg.len(), 32);
+        assert_eq!(u32::from_le_bytes(cfg[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(cfg[4..8].try_into().unwrap()), MAX_CHANNELS);
+        let p = VirtioPci::new(d, 21);
+        assert_eq!(p.device_id(), 0x106A, "0x1040 + 42");
+    }
+}

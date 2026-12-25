@@ -828,6 +828,27 @@ pub(crate) fn build_virtio_devices(
                     )),
                     #[cfg(not(feature = "dev-virtio-iommu"))]
                     "virtio-iommu" => return Err(crate::device_support::missing("dev-virtio-iommu", "virtio-iommu")),
+                    #[cfg(feature = "dev-evio")]
+                    "evio-channel" => {
+                        let c = &config.virtio.evio_channel;
+                        let target = crate::net_forward::ForwardTarget::parse(&c.listen)
+                            .map_err(|e| VmmError::Load(format!("[virtio.evio-channel] {e}")))?;
+                        let mut core = crate::virtio_evio_channel::VirtioEvioChannelCore::new(target);
+                        core.set_wake(wake_arc.clone());
+                        Box::new(crate::virtio_core::VirtioMmio::new(core, gsi))
+                    }
+                    #[cfg(not(feature = "dev-evio"))]
+                    "evio-channel" => return Err(crate::device_support::missing("dev-evio", "evio-channel")),
+                    #[cfg(feature = "dev-evio")]
+                    "evio-shmem" => {
+                        let (start, size, win) = crate::virtio_extra::build_evio_shmem_window(config, &vm)?;
+                        Box::new(crate::virtio_core::VirtioMmio::new(
+                            crate::virtio_evio_shmem::VirtioEvioShmemCore::new(start, size, Some(win)),
+                            gsi,
+                        ))
+                    }
+                    #[cfg(not(feature = "dev-evio"))]
+                    "evio-shmem" => return Err(crate::device_support::missing("dev-evio", "evio-shmem")),
                     other => {
                         return Err(VmmError::Load(format!(
                             "[virtio] {other} is not implemented on the virtio-mmio transport yet"

@@ -1095,6 +1095,73 @@ impl Default for VhostUserGenericConfig {
     }
 }
 
+/// `[virtio.evio-channel]`: private easy-virtio channel device (device id 42, PCI 1af4:106a).
+/// A connection-oriented byte-stream channel for our own evcore/EVRP; it is NOT virtio-vsock and
+/// has no OS socket integration. The host target is `unix:<path>` or `tcp:<ip:port>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioEvioChannelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// Host target for guest CONNECT: `unix:<path>` or `tcp:<ip:port>`.
+    #[serde(default = "default_evio_listen")]
+    pub listen: String,
+}
+
+fn default_evio_listen() -> String {
+    "unix:/tmp/ehyp-evio.sock".to_string()
+}
+impl Default for VirtioEvioChannelConfig {
+    fn default() -> Self {
+        VirtioEvioChannelConfig {
+            enabled: false,
+            transport: VirtioTransport::Auto,
+            slot: None,
+            listen: default_evio_listen(),
+        }
+    }
+}
+
+/// `[virtio.evio-shmem]`: private easy-virtio shared-memory data plane (device id 43, PCI 1af4:106b).
+/// The host allocates a page-aligned shared window, maps it as a KVM memory slot at a fixed
+/// guest-physical address, and advertises base/size in device config space. The guest maps the
+/// window and uses queue 0 as a doorbell/control channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioEvioShmemConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+    /// Shared window size in MiB (default 16, max 4096).
+    #[serde(default = "default_evio_shmem_size")]
+    pub size_mib: u64,
+    /// Optional backing file; empty = anonymous shared memory.
+    #[serde(default)]
+    pub path: String,
+}
+
+fn default_evio_shmem_size() -> u64 {
+    16
+}
+impl Default for VirtioEvioShmemConfig {
+    fn default() -> Self {
+        VirtioEvioShmemConfig {
+            enabled: false,
+            transport: VirtioTransport::Auto,
+            slot: None,
+            size_mib: 16,
+            path: String::new(),
+        }
+    }
+}
+
 /// `[virtio]`: extra virtio devices beyond the built-in storage/display/network/input ones. Every
 /// device defaults to disabled; enabled devices are placed on the machine's default transport
 /// (PCI for q35/i440fx, MMIO for microvm/firecracker) unless `transport` says otherwise.
@@ -1121,6 +1188,10 @@ pub struct VirtioConfig {
     pub mem: VirtioMemConfig,
     #[serde(default)]
     pub snd: VirtioSndConfig,
+    #[serde(default, rename = "evio-channel")]
+    pub evio_channel: VirtioEvioChannelConfig,
+    #[serde(default, rename = "evio-shmem")]
+    pub evio_shmem: VirtioEvioShmemConfig,
     /// Generic vhost-user device (`[virtio.vhost-user]`), optional.
     #[serde(default, rename = "vhost-user", skip_serializing_if = "Option::is_none")]
     pub vhost_user: Option<VhostUserGenericConfig>,
@@ -1140,6 +1211,8 @@ impl VirtioConfig {
         if self.pmem.enabled { v.push("virtio-pmem"); }
         if self.mem.enabled { v.push("virtio-mem"); }
         if self.snd.enabled { v.push("virtio-snd"); }
+        if self.evio_channel.enabled { v.push("evio-channel"); }
+        if self.evio_shmem.enabled { v.push("evio-shmem"); }
         if self.vhost_user.is_some() { v.push("virtio-vhost-user"); }
         v
     }
@@ -1159,6 +1232,8 @@ impl VirtioConfig {
             "virtio-pmem" => self.pmem.slot,
             "virtio-mem" => self.mem.slot,
             "virtio-snd" => self.snd.slot,
+            "evio-channel" => self.evio_channel.slot,
+            "evio-shmem" => self.evio_shmem.slot,
             "virtio-vhost-user" => self.vhost_user.as_ref().and_then(|v| v.slot),
             _ => None,
         }
@@ -1176,6 +1251,8 @@ impl VirtioConfig {
             "virtio-pmem" => self.pmem.transport,
             "virtio-mem" => self.mem.transport,
             "virtio-snd" => self.snd.transport,
+            "evio-channel" => self.evio_channel.transport,
+            "evio-shmem" => self.evio_shmem.transport,
             "virtio-vhost-user" => self.vhost_user.as_ref().map(|v| v.transport).unwrap_or(VirtioTransport::Auto),
             _ => VirtioTransport::Auto,
         }
@@ -1466,6 +1543,25 @@ impl VirtioConfig {
                 if path.is_empty() {
                     anyhow::bail!("[virtio.snd] sink \"file:\" needs a path");
                 }
+            }
+        }
+        if self.evio_channel.enabled {
+            let l = self.evio_channel.listen.trim();
+            let ok = (l.starts_with("unix:") && l.len() > 5)
+                || (l.starts_with("tcp:") && l[4..].parse::<std::net::SocketAddr>().is_ok());
+            if !ok {
+                anyhow::bail!(
+                    "[virtio.evio-channel] listen = {:?}: expected `unix:<path>` or `tcp:<ip:port>`",
+                    self.evio_channel.listen
+                );
+            }
+        }
+        if self.evio_shmem.enabled {
+            if self.evio_shmem.size_mib == 0 || self.evio_shmem.size_mib > 4096 {
+                anyhow::bail!(
+                    "[virtio.evio-shmem] size_mib must be 1..=4096 (got {})",
+                    self.evio_shmem.size_mib
+                );
             }
         }
         if self.mem.enabled {

@@ -229,6 +229,10 @@ pub mod virtio_mem;
 pub mod virtio_snd;
 #[cfg(feature = "dev-virtio-iommu")]
 pub mod virtio_iommu;
+#[cfg(feature = "dev-evio")]
+pub mod virtio_evio_channel;
+#[cfg(feature = "dev-evio")]
+pub mod virtio_evio_shmem;
 
 
 use std::io::Write;
