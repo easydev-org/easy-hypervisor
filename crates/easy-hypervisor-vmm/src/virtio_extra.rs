@@ -159,12 +159,19 @@ pub(crate) fn build_fs_core(
 /// window; the range is outside e820 RAM so the kernel never treats it as RAM.
 #[allow(dead_code)]
 pub(crate) fn extra_mem_window(config: &MachineConfig, size: u64) -> Result<u64, VmmError> {
-    let mem_top = (config.memory_mib as u64) << 20;
+    // RAM below the PCI hole is capped at LOW_RAM_MAX (3 GiB) and, when memory_low_mib is set,
+    // at that value: the rest lives above 4 GiB. The window sits just below ECAM, so only the
+    // low RAM block can collide with it.
+    const LOW_RAM_MAX: u64 = 0xC000_0000;
+    let low_ram = match config.memory_low_mib {
+        Some(mib) => ((mib as u64) << 20).min(LOW_RAM_MAX),
+        None => ((config.memory_mib as u64) << 20).min(LOW_RAM_MAX),
+    };
     let ecam = if config.machine.is_pc() { 0xE000_0000u64 } else { 0xB000_0000u64 };
     let top = (ecam - 0x1000_0000) & !0x1F_FFFF; // 256 MiB below ECAM, 2 MiB aligned
-    if size > top || top - size < mem_top.max(0x4000_0000) {
+    if size > top || top - size < low_ram {
         return Err(VmmError::Load(format!(
-            "[virtio.pmem/mem] window {size:#x} does not fit below the PCI ECAM area (top {top:#x}, RAM top {mem_top:#x})"
+            "[virtio.pmem/mem] window {size:#x} does not fit below the PCI ECAM area (top {top:#x}, low RAM top {low_ram:#x})"
         )));
     }
     Ok(top - size)
