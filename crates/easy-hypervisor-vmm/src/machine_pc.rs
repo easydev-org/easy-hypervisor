@@ -46,6 +46,10 @@ impl MicroVm {
         let fw = config
             .resolved_firmware()
             .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
+        #[cfg(not(feature = "dev-applesmc"))]
+        if config.input.applesmc {
+            return Err(crate::device_support::missing("dev-applesmc", "AppleSMC"));
+        }
 
         // Guest RAM is ONE contiguous range at guest-physical 0. The 32-bit PCI MMIO window (ACPI DWord
         // Memory) + ECAM (0xE0000000) + firmware (0xFFC00000) live in the hole above it, so RAM must not
@@ -1485,6 +1489,10 @@ impl MicroVm {
     pub fn create_pc_kernel(config: &MachineConfig) -> Result<Self, VmmError> {
         if !config.machine.is_pc() {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
+        }
+        #[cfg(not(feature = "dev-applesmc"))]
+        if config.input.applesmc {
+            return Err(crate::device_support::missing("dev-applesmc", "AppleSMC"));
         }
         let agent_forward = crate::net_forward::ForwardTarget::from_config_spec(&config.agent.forward)
             .map_err(VmmError::Load)?;

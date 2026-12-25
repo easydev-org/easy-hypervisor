@@ -349,6 +349,8 @@ pub struct AcpiFlags {
     pub top_reserved: bool,
     pub e820_qemu: bool,
     pub cpus: bool,
+    /// Emit the AppleSMC ACPI node (`APP0001`, IO 0x300 + 64 KiB MMIO window at 0xFEF00000).
+    pub smc: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1524,7 +1526,11 @@ impl MachineConfig {
     }
 
     pub fn acpi_flags(&self) -> AcpiFlags {
-        self.acpi.resolved()
+        let mut f = self.acpi.resolved();
+        // `[input] applesmc` also publishes the ACPI SMC device (APP0001) that AppleSMC.kext
+        // matches; it declares both the legacy PMIO port window and the 2nd-gen MMIO window.
+        f.smc |= self.input.applesmc;
+        f
     }
 
     /// Fail with a sentence when the description is internally inconsistent.
