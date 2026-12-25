@@ -459,7 +459,7 @@ pub fn build_with_pci_at_viot(
                 // `_PIC`/PICF live at the root scope, LNK/GSI devices in \_SB next to PCI0.
                 inner.extend_from_slice(&aml_pirq_sb_devices(pirq.unwrap()));
             }
-            inner.extend_from_slice(&aml_pci_host_bridge(e, pci_irqs, flags.eisa_hid, pirq));
+            inner.extend_from_slice(&aml_pci_host_bridge(e, pci_irqs, flags.eisa_hid, pirq, flags.smc));
         }
         // qemu-verbatim \_SB.CPUS processor-container (ACPI0010) + PNP0A06 CPLK present bitmap,
         // so macOS's AppleACPICPU registers CPUs and brings up APs.

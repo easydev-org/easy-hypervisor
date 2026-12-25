@@ -167,8 +167,9 @@ impl Devices {
                 #[cfg(feature = "dev-applesmc")]
                 if let Some(smc) = self.applesmc.as_mut() {
                     if smc.owns(addr) {
-                        if let Some(&b) = data.first() {
-                            smc.write(addr - applesmc::DEFAULT_IOBASE, b);
+                        let off = addr - applesmc::DEFAULT_IOBASE;
+                        for &b in data {
+                            smc.write(off, b);
                         }
                         return ExitAction::Continue;
                     }
@@ -425,8 +426,11 @@ impl Devices {
                 #[cfg(feature = "dev-applesmc")]
                 if let Some(smc) = self.applesmc.as_mut() {
                     if smc.owns(addr) {
-                        for (i, b) in data.iter_mut().enumerate() {
-                            *b = smc.read(addr + i as u16 - applesmc::DEFAULT_IOBASE);
+                        let off = addr - applesmc::DEFAULT_IOBASE;
+                        for b in data.iter_mut() {
+                            // `insb` from DATA reads the next data byte each time; other ports
+                            // have a single byte so repeating is harmless.
+                            *b = smc.read(off);
                         }
                         return ExitAction::Continue;
                     }
@@ -864,6 +868,17 @@ impl Devices {
                     }
                     return ExitAction::Continue;
                 }
+                // = AppleSMC 2nd-gen MMIO window (0xFEF00000..0xFEF0FFFF): macOS AppleSMC ====
+                // `smcInitKeyInterface` maps this Memory32Fixed resource as `fSMC12NKIAddr` and
+                // switches to the MMIO command interface when LDKN >= 2. Checked before the
+                // fixed-MMIO map (which does not cover this range).
+                #[cfg(feature = "dev-applesmc")]
+                if let Some(smc) = self.applesmc.as_mut() {
+                    if applesmc::AppleSmc::owns_mmio(addr) {
+                        smc.mmio_read((addr - applesmc::MMIO_BASE) as u16, data);
+                        return ExitAction::Continue;
+                    }
+                }
                 // = Fixed-MMIO devices (GED / HPET / IOAPIC0 / IOAPIC2 / TPM): route by address ====
                 // One declarative map instead of an order-sensitive if-chain; see mmio_map::route.
                 match crate::mmio_map::route(addr, self.hpet_enabled, ctx.split_irqchip) {
@@ -971,6 +986,14 @@ impl Devices {
                     // doorbell -> command done). Inject it now.
                     self.drain_pci_msi(ctx);
                     return ExitAction::Continue;
+                }
+                // = AppleSMC 2nd-gen MMIO window (0xFEF00000..0xFEF0FFFF): macOS AppleSMC ====
+                #[cfg(feature = "dev-applesmc")]
+                if let Some(smc) = self.applesmc.as_mut() {
+                    if applesmc::AppleSmc::owns_mmio(addr) {
+                        smc.mmio_write((addr - applesmc::MMIO_BASE) as u16, data);
+                        return ExitAction::Continue;
+                    }
                 }
                 // = Fixed-MMIO devices (GED / HPET / IOAPIC0 / IOAPIC2 / TPM): route by address ====
                 match crate::mmio_map::route(addr, self.hpet_enabled, ctx.split_irqchip) {

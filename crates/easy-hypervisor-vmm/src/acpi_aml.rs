@@ -15,6 +15,7 @@ pub(crate) fn aml_pci_host_bridge(
     pci_irqs: &[(u8, u8, u32)],
     eisa_hid: bool,
     pirq: Option<crate::pirq::Scheme>,
+    smc: bool,
 ) -> Vec<u8> {
     // The PCI MMIO window MUST start at the RAM ceiling: OVMF's resource allocator places device BARs
     // immediately above guest RAM. A fixed 0xC0000000 window (the old 3 GiB assumption) made
@@ -202,7 +203,7 @@ pub(crate) fn aml_pci_host_bridge(
     }
     // LPC/ISA bridge at PCI 0x1F.0 with COM1 nested inside it (qemu q35 does the same). See
     // aml_lpc_with_serial: a bare \_SB.COM1 has no parent I/O window and FreeBSD rejects its _CRS.
-    body.extend_from_slice(&aml_lpc_with_serial());
+    body.extend_from_slice(&aml_lpc_with_serial(smc));
 
     let name = b"PCI0";
     let content_len = name.len() + body.len();
@@ -930,7 +931,7 @@ pub(crate) fn aml_device(name: &[u8], body: &[u8], children: &[u8]) -> Vec<u8> {
 /// \_SB has no parent I/O-space window, so FreeBSD's acpi_io_range() rejects its _CRS with "unknown:
 /// I/O range not supported" and never attaches uart0 (-> /dev/ttyu0 missing -> getty/rc stalls). Under
 /// the LPC bridge (which owns the legacy I/O window) the range is valid and uart0 attaches.
-pub(crate) fn aml_lpc_with_serial() -> Vec<u8> {
+pub(crate) fn aml_lpc_with_serial(smc: bool) -> Vec<u8> {
     let mut body = Vec::new();
     // NOTE: deliberately NO `_ADR` here. A node with both `_ADR` (a PCI child) and a container
     // `_HID` (PNP0A06) is claimed by two illumos acpidev class drivers (PCI and container); both call
@@ -975,7 +976,75 @@ pub(crate) fn aml_lpc_with_serial() -> Vec<u8> {
     body.extend_from_slice(&crs);
     let mut children = aml_serial();
     children.extend_from_slice(&aml_rtc());
+    if smc {
+        children.extend_from_slice(&aml_smc());
+    }
     aml_device(b"LPCB", &body, &children)
+}
+
+/// Apple SMC (`APP0001`) ACPI node, matching a real Intel Mac / qemu's `build_applesmc_aml`:
+///   Device (SMC) {
+///     Name (_HID, EisaId ("APP0001"))
+///     Name (_CID, "smc-huronriver")
+///     Name (_STA, 0x0B)
+///     Name (_CRS, ResourceTemplate () {
+///       IO (Decode16, 0x0300, 0x0300, 0x01, 0x20)
+///       Memory32Fixed (ReadWrite, 0xFEF00000, 0x00010000)
+///       IRQNoFlags () {6}
+///     })
+///   }
+/// AppleSMC.kext's `smcInitKeyInterface` (recovered from macOS 14) first maps the IO window for
+/// the 1st-gen PMIO interface, then looks up the `Memory32Fixed` resource as index 1 and maps it
+/// as `fSMC12NKIAddr`; it probes byte 0x4005 (KEY_STATUS, must not be 0xFF), reads `LDKN`
+/// (must be >= 2) and if that succeeds switches to the 2nd-gen MMIO interface (`IOMode=MMIO`).
+/// The IO + Memory32Fixed layout is the real iMac14,2/iMac17,1 DSDT shape; IRQ6 is declared for
+/// parity (the emulation does not raise it; the guest polls KEY_STATUS bit 5).
+pub(crate) fn aml_smc() -> Vec<u8> {
+    let mut res = Vec::new();
+    // IO (Decode16, 0x0300, 0x0300, align 1, len 0x20): small descriptor 0x47.
+    res.push(0x47);
+    res.push(0x01); // 16-bit decode
+    res.extend_from_slice(&0x0300u16.to_le_bytes());
+    res.extend_from_slice(&0x0300u16.to_le_bytes());
+    res.push(0x01);
+    res.push(0x20);
+    // Memory32Fixed (ReadWrite, 0xFEF00000, 0x00010000): large descriptor 0x86, len 9.
+    res.push(0x86);
+    res.extend_from_slice(&9u16.to_le_bytes());
+    res.push(0x01);
+    res.extend_from_slice(&0xFEF0_0000u32.to_le_bytes());
+    res.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    // IRQNoFlags {6}: 0x22 + 2-byte mask (1 << 6).
+    res.push(0x22);
+    res.extend_from_slice(&(1u16 << 6).to_le_bytes());
+    res.push(0x79);
+    res.push(0x00);
+
+    let mut crs = Vec::new();
+    crs.push(0x11);
+    crs.extend_from_slice(&aml_pkg_length(2 + res.len()));
+    crs.push(0x0A);
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&aml_name_eisa(b"_HID", "APP0001"));
+    // Name(_CID, "smc-huronriver") -- the real 2nd-gen SMC compatible id; AppleSMC does not
+    // require it but it selects the modern SMC personality on models that check it.
+    body.push(0x08);
+    body.extend_from_slice(b"_CID");
+    body.push(0x0D);
+    body.extend_from_slice(b"smc-huronriver");
+    body.push(0x00);
+    // Name(_STA, 0x0B): present, enabled, not shown in UI, functioning.
+    body.push(0x08);
+    body.extend_from_slice(b"_STA");
+    body.push(0x0A);
+    body.push(0x0B);
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
+    aml_device(b"SMC_", &body, &[])
 }
 
 /// MC146818 RTC (PNP0B00) under LPCB, matching qemu q35's DSDT RTC node. MEASURED (both BlissOS

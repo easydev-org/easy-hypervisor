@@ -200,6 +200,11 @@ impl Devices {
         for b in self.virtio_msi_latch { w.bool(b); }
         w.bytes(&self.uart.snapshot_state());
         w.bytes(&self.uart2.snapshot_state());
+        #[cfg(feature = "dev-applesmc")]
+        match self.applesmc.as_ref() {
+            Some(smc) => { w.u8(1); w.bytes(&smc.snapshot_state()); }
+            None => w.u8(0),
+        }
         w.u32(self.virtio.len() as u32);
         for (base, dev) in self.virtio.iter() {
             w.u64(*base);
@@ -329,6 +334,15 @@ impl Devices {
         {
             let Some(b) = r.bytes() else { return false; };
             if !self.uart2.restore_state(b) { return false; }
+        }
+        #[cfg(feature = "dev-applesmc")]
+        {
+            let Some(has_smc) = r.u8() else { return false; };
+            if has_smc != 0 {
+                let Some(b) = r.bytes() else { return false; };
+                let Some(smc) = self.applesmc.as_mut() else { return false; };
+                if !smc.restore_state(b) { return false; }
+            }
         }
         let Some(nv) = r.u32() else { return false; };
         if nv as usize != self.virtio.len() { return false; }
@@ -1087,6 +1101,10 @@ impl Devices {
         self.ioapic0 = ioapic::IoApic2::new();
         self.ioapic2 = ioapic::IoApic2::new();
         self.i8042 = i8042::I8042::new();
+        #[cfg(feature = "dev-applesmc")]
+        if let Some(smc) = self.applesmc.as_mut() {
+            smc.reset();
+        }
         self.virtio_msi_latch.iter_mut().for_each(|b| *b = false);
         self.level_asserted.iter_mut().for_each(|b| *b = false);
         tracing::info!("device reset: PCI devices + PIT + IOAPIC + i8042 reset to power-on state");
