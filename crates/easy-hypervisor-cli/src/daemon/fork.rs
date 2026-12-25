@@ -269,18 +269,27 @@ pub(crate) fn launch_child(
     } else {
         format!("unix:{ingress}")
     };
-    if cfg.agent.forward == easy_hypervisor_config::AgentConfig::default().forward {
-        cfg.agent.forward = if ingress.starts_with("tcp:") {
-            ingress.clone()
-        } else {
-            format!("unix:{ingress}")
-        };
-    }
     let agent_listen = match agent_listen {
         // Explicit override for remote/cross-host setups (e.g. tcp:0.0.0.0:47590).
         Some(al) => al.replace("{vm_id}", vm_id),
         None => ingress_listen,
     };
+    if cfg.agent.forward == easy_hypervisor_config::AgentConfig::default().forward {
+        // The guest's slirp forwarder (10.0.2.2:47590) must target where the child's AgentService
+        // actually listens. When an explicit `--agent-listen host:port` (or launch `agent_listen`)
+        // is given the listener binds THAT address, not the per-VM ingress socket; pointing the
+        // forward at ingress.sock made the guest's agent connect nowhere (MEASURED:
+        // windows/windows-server2025 agent never connected under the default isolated leader
+        // mode). Bind all-interfaces/loopback addresses are reached on 127.0.0.1:<port>.
+        cfg.agent.forward = if let Some(rest) = agent_listen.strip_prefix("unix:") {
+            format!("unix:{rest}")
+        } else {
+            match agent_listen.parse::<std::net::SocketAddr>() {
+                Ok(a) => format!("tcp:127.0.0.1:{}", a.port()),
+                Err(_) => format!("tcp:{agent_listen}"),
+            }
+        };
+    }
     // The child's supervisor respawns from this file, so write the EFFECTIVE config (with the
     // per-VM agent forward) to the per-VM work_dir; the caller's original TOML is left untouched.
     let cfg_path = format!("{base}/machine.toml");
@@ -417,6 +426,25 @@ pub(crate) fn fork_agent_op(req: &serde_json::Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_agent_listen_rewrites_forward_to_that_port() {
+        // The guest dials 10.0.2.2:47590; when `--agent-listen 0.0.0.0:47590` is passed the child
+        // binds that address, so the slirp forward must target 127.0.0.1:47590, not ingress.sock.
+        let fwd = |al: &str| -> String {
+            if let Some(rest) = al.strip_prefix("unix:") {
+                format!("unix:{rest}")
+            } else {
+                match al.parse::<std::net::SocketAddr>() {
+                    Ok(a) => format!("tcp:127.0.0.1:{}", a.port()),
+                    Err(_) => format!("tcp:{al}"),
+                }
+            }
+        };
+        assert_eq!(fwd("0.0.0.0:47590"), "tcp:127.0.0.1:47590");
+        assert_eq!(fwd("127.0.0.1:50000"), "tcp:127.0.0.1:50000");
+        assert_eq!(fwd("unix:/tmp/x.sock"), "unix:/tmp/x.sock");
+    }
 
     #[test]
     fn inline_launch_config_remaps_work_dir_and_serial_log() {
