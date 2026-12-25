@@ -292,8 +292,9 @@ impl VirtioEvioChannelCore {
             }
             OP_DATA => {
                 if let Some(c) = self.conns.get_mut(&h.channel) {
-                    // Guest's credit field acknowledges host->guest bytes.
-                    c.ack_cnt = h.credit;
+                    // Guest's credit field is its current free receive window.
+                    let outstanding = c.peer_buf_alloc.saturating_sub(h.credit);
+                    c.ack_cnt = c.tx_cnt.wrapping_sub(outstanding);
                     if let Some(s) = c.stream.as_mut() {
                         if c.to_host.is_empty() {
                             let _ = s.write_all(payload);
@@ -318,8 +319,8 @@ impl VirtioEvioChannelCore {
             }
             OP_CREDIT_UPDATE => {
                 if let Some(c) = self.conns.get_mut(&h.channel) {
-                    c.peer_buf_alloc = h.credit.max(4096);
-                    c.ack_cnt = h.credit;
+                    let outstanding = c.peer_buf_alloc.saturating_sub(h.credit);
+                    c.ack_cnt = c.tx_cnt.wrapping_sub(outstanding);
                 }
             }
             OP_SHUTDOWN | OP_RESET => {
