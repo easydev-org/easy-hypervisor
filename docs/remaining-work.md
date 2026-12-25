@@ -239,8 +239,12 @@
 >   的清单与安装驱动显式 `ramfb = true`（`0xC0000000` 的 RAM-backed BAR0，Xorg 的 AVX
 >   `vmovntdq` 不再走 KVM MMIO 模拟；OpenBSD 等其余系统不受影响）。
 > - 实测：OpenIndiana `stdvga@0:1.0 + ramfb=true` 60s 到 lightdm；OpenBSD `stdvga@0:1.0` 无
->   ramfb 正常到 X 桌面；MidnightBSD 正常到桌面；`cargo test -p easy-hypervisor-vmm q35_plan`
->   12 passed。
+>   ramfb 正常到 X 桌面；`cargo test -p easy-hypervisor-vmm q35_plan` 12 passed。
+> - **全量 smoke 收尾**：run 51846532985（ehyp 0423a57 + os-compat 2eef29d）42/44 通过，仅
+>   `bsd/midnightbsd`、`bsd/ghostbsd` 因 stdvga 移到 0:1.0 后其 UEFI efifb Xorg 不再绘制 trapped
+>   BAR0 而超时；给这两个清单加 `display.ramfb = true`（RAM-backed BAR0）后，单跑
+>   51850404465（midnightbsd）与 51850412029（ghostbsd）均 success，实测 MidnightBSD 到 Xfce
+>   桌面（1280x800，1023946 非黑像素）。至此 44/44 OS smoke 全部通过。
 >
 > **Round 29（2026-12-25）— issue #2 续：Solaris xHCI 命令环 CRR、AHCI SRST、XSAVE 布局与 x86-64-v3 基线**：
 > - **xHCI CRCR 读回隐藏了 CRR（bit3）**：`xhci.rs` 读 CRCR 用 `& !0xe` 把 bit3 清掉，Solaris 11.4
