@@ -236,8 +236,14 @@
 >   `leaf7 ebx=7e9 avx2=1 invpcid=1 hle=0 rtm=0 avx512f=0`、`leafD0=7/340/340`、`leafD1=f/340`；
 >   AVX2/xgetbv 探针 `xgetbv0=7 ymm=16 stream=7`；v3 下 Debian/NetBSD microvm 正常到 login，
 >   FreeBSD microvm 枚举到 `AVX2/INVPCID` 并进入内核。`cargo test --workspace` 27+19+466+11+34 全过。
+> - **macOS KVM_RUN EFAULT 回归修复**（`ae263c9`）：`a62058d` 统一 virtio-gpu/virtio-vga 时把
+>   `with_vga(.., pc_fb_mem, ..)` 误换成 `with_size_mode()`，RAM-backed BAR0 的 `Arc` 在 `build()`
+>   返回后释放，而 KVM memslot 3/9 仍指向该 mmap；guest 首次写 VRAM 即 `KVM_RUN: Bad address`，
+>   macOS 14/15/26 约 1 秒后 VM 停止并 timeout。恢复 `with_vga_class(.., pc_fb_mem, PC_FB_PADDR,
+>   alt, vga_class)`；实测 macOS 14（macos14-slim.raw）无 backend error，DISPI 640x480/1280x800/
+>   1920x1080，串口到 `EB|LOG:HANDOFF TO XNU`。
 > - 仍待：OpenIndiana Xorg AVX2 SIGILL（leaf 0xD 修正后仍 SIGILL，需查 illumos 内核 XSAVE/XCR0
->   恢复路径）；Solaris 完整安装到桌面回归；os-compat 全量 smoke（v3 清单）。
+>   恢复路径）；Solaris 完整安装到桌面回归；os-compat 全量 smoke（v3 清单，macOS/server2025 重跑中）。
 >
 > **Round 28（2026-12-24）— issue #2（illumos/Solaris ISO 与 qemu 的差异）首轮修复**：
 > - **AHCI SATAPI 收到 ATA 专用命令必须 ABORT**：ATAPI 端口此前把 `IDENTIFY DEVICE (0xEC)` 等未知 ATA 命令当 no-op
