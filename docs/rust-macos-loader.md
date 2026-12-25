@@ -208,3 +208,49 @@ reaches `IOGUIDPartitionScheme::start`/`IOApplePartitionScheme`/`AppleAPFSContai
 (the same disk, under OpenCore in qemu, reaches `Got boot device` / `BSD root: disk2s4`). The
 partition-scheme probe is the next thing to debug (it reads LBA 1 via the block storage driver's
 DMA path — likely a memory-map / DMA-window or `IOBufferMemoryDescriptor` issue rather than ACPI).
+
+## 7. Desktop reached without OpenCore (2026-12-25)
+
+The remaining blocker was not GPU/display at all: **`Dont_Steal_Mac_OS_X` needs an Apple SMC
+device to install the DSMOS page-decrypt hook**, and QEMU only exposes one when explicitly asked.
+
+7. **Add `-device isa-applesmc,osk="ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc"`.**
+   Without it `AppleSMC::probe` never matches (the ACPI DSDT has no `SMC`/`APP0001` node on
+   `-machine q35`), `Dont_Steal_Mac_OS_X::start` returns before reading SMC keys `K0`/`K1`,
+   `dsmos_page_transform_hook` is never called and every encrypted page faults into
+   `Waiting for DSMOS...`. With it:
+   - `AppleSMC::start(SMC) <1>`, `SMCWatchDogTimer`, `KextAudit::start(AppleSMC)` start normally
+   - `Dont_Steal_Mac_OS_X::start(IOResources) <1>` -> `DSMOS has arrived`
+   - `IOConsoleUsers: gIOScreenLockState 1` and a full WindowServer/loginwindow session appear
+   - qemu screendump is a 1280x800 macOS desktop (Finder menu bar, Dock); no panic, no
+     `busy timeout`, `launchd` boot tasks complete and `gui/501` session is created.
+
+The same `-vga std` (Bochs VGA) device that OpenCore uses is enough; no virtio-gpu, no kext
+injection (Lilu/VirtualSMC/WhateverGreen), no SSDT-EC/SSDT-USBX and no SMBIOS injection are
+required for the desktop to come up. The `-vga virtio` experiment only confused the picture: the
+virtio-gpu PCI function is not driven by any in-box kext, so the console stayed at the VGA text
+framebuffer (serial text) and `WindowServer` never got a display.
+
+Reproducible Shape A recipe (pod `/work/macos14/pdtest`):
+
+```
+qemu-system-x86_64 -machine q35,accel=kvm,vmport=off -m 4096 \
+  -cpu "Skylake-Client-v4,vendor=GenuineIntel,vmx=off,vmware-cpuid-freq=on,-pdpe1gb,+invtsc,..." \
+  -smp 2 -device isa-applesmc,osk="ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc" \
+  -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+  -drive if=pflash,format=raw,file=vars.fd \
+  -drive file=gptesp.img,format=raw,if=none,id=esp -device virtio-blk-pci,drive=esp,bootindex=0 \
+  -drive file=/work/macos14/macos14-slim.raw,if=none,format=raw,id=target,snapshot=on \
+  -device virtio-blk-pci,drive=target,bootindex=1 \
+  -serial file:serial.log -display none -no-reboot -no-shutdown \
+  -monitor unix:/work/macos14/pdtest/mon.sock,server,nowait
+```
+
+Evidence: `/work/macos14/pdtest/sb20.txt` (serial log) and `shot6.ppm` (1280x800 desktop,
+`nonblack=1.000`, `uniq=181`). Note for the smoke gate: a mostly-white macOS desktop has
+`colorful` ~0.005 (same for the OpenCore reference, 0.004), so the generic `colorful>=0.02`
+smoke threshold must be relaxed or adapted for macOS.
+
+Next (Shape B): move the loader into ehyp's VMM (read APFS Preboot KC, build `boot_args` + device
+tree, skip OVMF), emulate the Apple SMC key store (or expose an SMC device) in the VMM, and build
+the AppleImage4 chip-select patch into the loader so the KC file is never hand-edited.
