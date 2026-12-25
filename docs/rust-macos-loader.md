@@ -254,3 +254,16 @@ smoke threshold must be relaxed or adapted for macOS.
 Next (Shape B): move the loader into ehyp's VMM (read APFS Preboot KC, build `boot_args` + device
 tree, skip OVMF), emulate the Apple SMC key store (or expose an SMC device) in the VMM, and build
 the AppleImage4 chip-select patch into the loader so the KC file is never hand-edited.
+
+### Built-in AppleImage4 chip-select patch
+
+The loader now applies the `ForceSecureBootScheme` equivalent itself in
+`macho_patch_image4_chip_select()` (`loader/macos-xnu/src/macho.c`): for an
+in-memory `MH_FILESET` KC it walks `LC_FILESET_ENTRY`, finds
+`com.apple.security.AppleImage4`, reads its `LC_SYMTAB` (absolute offsets into
+the KC file in a fileset), resolves `_img4_chip_select_effective_ap` and
+`__img4_chip_x86` by symbol name, and overwrites the function entry with
+`lea rax, [rip+disp32]; ret` pointing at `__img4_chip_x86`. The KC on disk no
+longer needs to be hand-edited: booting the unmodified
+`/work/macos14/BootKernelExtensions.kc` (md5 `2ab1c3ac3db747642bf4cd6ac73e12f5`)
+reaches the same desktop (`/work/macos14/pdtest/sb21.txt`, `shot7.ppm`).

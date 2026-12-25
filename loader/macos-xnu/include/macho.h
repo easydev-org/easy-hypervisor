@@ -12,6 +12,8 @@
 #define LC_UNIXTHREAD 0x5
 #define LC_MAIN       0x80000028
 #define LC_DYSYMTAB   0xb
+#define LC_SYMTAB     0x2
+#define LC_FILESET_ENTRY 0x80000035
 
 #define KASLR_SLIDE_GRANULE 0x200000ULL   /* 2 MB per slide unit */
 
@@ -138,6 +140,34 @@ typedef struct macho_relocation_info {
   UINT32 r_type      : 4;
 } macho_relocation_info;
 
+typedef struct macho_symtab_command {
+  UINT32 cmd;
+  UINT32 cmdsize;
+  UINT32 symoff;
+  UINT32 nsyms;
+  UINT32 stroff;
+  UINT32 strsize;
+} macho_symtab_command;
+
+typedef struct macho_nlist_64 {
+  UINT32 n_strx;
+  UINT8  n_type;
+  UINT8  n_sect;
+  UINT16 n_desc;
+  UINT64 n_value;
+} macho_nlist_64;
+
+/* LC_FILESET_ENTRY: one embedded Mach-O (kext) inside an MH_FILESET KC.
+ * fileoff is relative to the START of the KC file, vmaddr is unslid. */
+typedef struct macho_fileset_entry_command {
+  UINT32 cmd;
+  UINT32 cmdsize;
+  UINT64 vmaddr;
+  UINT64 fileoff;
+  UINT32 entry_id_offset;
+  UINT32 reserved;
+} macho_fileset_entry_command;
+
 typedef struct MachoImage {
   VOID *data;
   UINTN size;
@@ -257,6 +287,12 @@ EFI_STATUS macho_patch_header_slide(
     MachoImage      *image,
     MachoLoadResult *load_result,
     UINT32           kslide);
+
+/* Apply OpenCore's ForceSecureBootScheme equivalent to an in-memory KC:
+ * rewrite AppleImage4's _img4_chip_select_effective_ap to return
+ * __img4_chip_x86.  Call before macho_load_segments_contiguous(). */
+EFI_STATUS macho_patch_image4_chip_select(
+    MachoImage *image);
 
 EFI_STATUS macho_compute_vm_range_pub(
     MachoImage *image,

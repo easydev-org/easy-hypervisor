@@ -294,6 +294,13 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     return status;
   }
 
+  /* OpenCore's ForceSecureBootScheme equivalent: make AppleImage4 pick the
+   * generic x86 chip personality instead of CHIP_CRYPTEX1_BOOT_X86.  Done in
+   * memory so the KC on disk stays pristine. */
+  status = macho_patch_image4_chip_select(&image_info);
+  if (EFI_ERROR(status))
+    log_error(L"Image4 chip-select patch failed (%r); continuing\r\n", status);
+
   {
 #ifdef KASLR_ENABLED
     ctx.kslide = 2 * KASLR_SLIDE_GRANULE;

@@ -1018,3 +1018,154 @@ VOID macho_log_section_host_info(
       (UINT64)(UINTN)host_addr,
       size);
 }
+/* ---- AppleImage4 chip-select patch (OpenCore ForceSecureBootScheme) ----
+ *
+ * Without OpenCore's ForceSecureBootScheme quirk macOS 14 selects the
+ * CHIP_CRYPTEX1_BOOT_X86 personality in AppleImage4, whose CPRO odometer
+ * query fails (`CPRO: 2`) and cryptex grafting is rejected with MACH Reboot.
+ * OpenCore implements the quirk by patching
+ *   _img4_chip_select_effective_ap -> `mov rax, __img4_chip_x86; ret`
+ * in the boot KC.  We do the same in memory before loading the KC so the
+ * KC file itself is never edited by hand.
+ *
+ * The KC is an MH_FILESET whose embedded kexts are found via
+ * LC_FILESET_ENTRY; each embedded Mach-O has its own LC_SYMTAB with unslid
+ * n_value addresses in the KC's vmaddr space.
+ */
+
+static BOOLEAN macho_str_eq(const CHAR8 *a, const CHAR8 *b) {
+  while (*a && *b) {
+    if (*a != *b) return FALSE;
+    a++; b++;
+  }
+  return *a == *b;
+}
+
+static EFI_STATUS macho_patch_fileset_image4(MachoImage *image) {
+  macho_header_64 *hdr = image->header;
+  UINT8 *p = (UINT8 *)(hdr + 1);
+  UINT8 *end = (UINT8 *)image->data + image->size;
+  UINT32 i;
+
+  for (i = 0; i < hdr->ncmds; i++) {
+    macho_load_command *lc;
+    macho_fileset_entry_command *fe;
+    const CHAR8 *eid;
+    UINT64 entry_fileoff, entry_vmaddr;
+    UINT8 *emb;
+    macho_header_64 *eh;
+    UINT8 *ep;
+    UINT32 j;
+
+    if (p + sizeof(macho_load_command) > end) return EFI_COMPROMISED_DATA;
+    lc = (macho_load_command *)p;
+    if (lc->cmdsize < sizeof(macho_load_command) || p + lc->cmdsize > end)
+      return EFI_COMPROMISED_DATA;
+    if (lc->cmd != LC_FILESET_ENTRY) { p += lc->cmdsize; continue; }
+
+    fe = (macho_fileset_entry_command *)p;
+    if (fe->cmdsize < sizeof(*fe) || fe->entry_id_offset >= fe->cmdsize) {
+      p += lc->cmdsize; continue;
+    }
+    eid = (const CHAR8 *)(p + fe->entry_id_offset);
+    if (!macho_str_eq(eid, "com.apple.security.AppleImage4")) {
+      p += lc->cmdsize; continue;
+    }
+
+    entry_fileoff = fe->fileoff;
+    entry_vmaddr = fe->vmaddr;
+    if (entry_fileoff + sizeof(macho_header_64) > image->size)
+      return EFI_COMPROMISED_DATA;
+    emb = (UINT8 *)image->data + entry_fileoff;
+    eh = (macho_header_64 *)emb;
+    if (eh->magic != MH_MAGIC_64) return EFI_COMPROMISED_DATA;
+
+    {
+      macho_symtab_command *symtab = NULL;
+      UINT64 chip_vmaddr = 0;
+      UINT64 sel_vmaddr = 0;
+      UINT64 sel_vmaddr_end = 0;
+
+      ep = (UINT8 *)(eh + 1);
+      for (j = 0; j < eh->ncmds; j++) {
+        macho_load_command *elc;
+        if (ep + sizeof(macho_load_command) > end) return EFI_COMPROMISED_DATA;
+        elc = (macho_load_command *)ep;
+        if (elc->cmdsize < sizeof(macho_load_command) || ep + elc->cmdsize > end)
+          return EFI_COMPROMISED_DATA;
+        if (elc->cmd == LC_SYMTAB)
+          symtab = (macho_symtab_command *)ep;
+        ep += elc->cmdsize;
+      }
+      if (!symtab) return EFI_NOT_FOUND;
+
+      /* In a KC fileset the embedded Mach-O's symoff/stroff are absolute
+       * offsets into the KC file (not relative to the embedded header). */
+      if ((UINT64)symtab->symoff +
+              (UINT64)symtab->nsyms * sizeof(macho_nlist_64) > image->size ||
+          (UINT64)symtab->stroff + symtab->strsize > image->size)
+        return EFI_COMPROMISED_DATA;
+
+      for (j = 0; j < symtab->nsyms; j++) {
+        macho_nlist_64 *nl = (macho_nlist_64 *)((UINT8 *)image->data +
+                                                symtab->symoff +
+                                                (UINT64)j * sizeof(macho_nlist_64));
+        const CHAR8 *str;
+        if (nl->n_strx >= symtab->strsize) continue;
+        str = (const CHAR8 *)((UINT8 *)image->data + symtab->stroff + nl->n_strx);
+        if (macho_str_eq(str, "__img4_chip_x86"))
+          chip_vmaddr = nl->n_value;
+        else if (macho_str_eq(str, "_img4_chip_select_effective_ap")) {
+          sel_vmaddr = nl->n_value;
+          sel_vmaddr_end = sel_vmaddr;
+        }
+      }
+      if (sel_vmaddr == 0 || chip_vmaddr == 0) return EFI_NOT_FOUND;
+
+      /* Find the end of the function: next symbol with a larger address in
+       * __text, or a hard cap of 64 bytes; we only overwrite the first 8. */
+      for (j = 0; j < symtab->nsyms; j++) {
+        macho_nlist_64 *nl = (macho_nlist_64 *)((UINT8 *)image->data +
+                                                symtab->symoff +
+                                                (UINT64)j * sizeof(macho_nlist_64));
+        if (nl->n_value > sel_vmaddr && nl->n_value < sel_vmaddr + 0x100 &&
+            (sel_vmaddr_end == sel_vmaddr || nl->n_value < sel_vmaddr_end))
+          sel_vmaddr_end = nl->n_value;
+      }
+      if (sel_vmaddr_end == sel_vmaddr) sel_vmaddr_end = sel_vmaddr + 0x20;
+      if (sel_vmaddr_end - sel_vmaddr < 8) return EFI_NOT_FOUND;
+      if (sel_vmaddr < entry_vmaddr) return EFI_COMPROMISED_DATA;
+
+      {
+        UINT64 off = entry_fileoff + (sel_vmaddr - entry_vmaddr);
+        INT64 disp = (INT64)chip_vmaddr - (INT64)(sel_vmaddr + 7);
+        UINT8 patch[8];
+        if (off + sizeof(patch) > image->size) return EFI_COMPROMISED_DATA;
+        patch[0] = 0x48; patch[1] = 0x8d; patch[2] = 0x05; /* lea rax,[rip+disp32] */
+        patch[3] = (UINT8)(disp & 0xff);
+        patch[4] = (UINT8)((disp >> 8) & 0xff);
+        patch[5] = (UINT8)((disp >> 16) & 0xff);
+        patch[6] = (UINT8)((disp >> 24) & 0xff);
+        patch[7] = 0xc3;                                   /* ret */
+        CopyMem((UINT8 *)image->data + off, patch, sizeof(patch));
+        log_info(L"Image4: patched chip-select at vm=0x%lx (file 0x%lx) -> __img4_chip_x86 vm=0x%lx\r\n",
+                 sel_vmaddr, off, chip_vmaddr);
+      }
+      return EFI_SUCCESS;
+    }
+  }
+  return EFI_NOT_FOUND;
+}
+
+EFI_STATUS macho_patch_image4_chip_select(MachoImage *image) {
+  EFI_STATUS status;
+  if (!image || !image->header || !image->data)
+    return EFI_INVALID_PARAMETER;
+  if (image->header->filetype != MH_FILESET &&
+      !(image->header->flags & 0x80000000u /* MH_DYLIB_IN_CACHE */))
+    return EFI_UNSUPPORTED;
+  status = macho_patch_fileset_image4(image);
+  if (EFI_ERROR(status))
+    log_error(L"Image4: chip-select patch not applied: %r\r\n", status);
+  return status;
+}
