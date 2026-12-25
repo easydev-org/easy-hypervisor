@@ -129,6 +129,15 @@
 > 双指捏合与菜单里的 `Zoom to fit width`/`Reset zoom`，放大后平移加 `clampPan` 边界约束。
 > 实测 Chrome 移动仿真：竖屏 390×844 → 横屏 844×390 → 竖屏，canvas 均完整落在舞台内、zoom=1；
 > 双击后 zoom 保持 1；菜单 fit-width 得到 1.2×。
+> 后续（2026-12-25）：修复软键盘弹出时画面比例失真 + 增加全屏——canvas 去掉 `max-width/max-height`
+> （会把单轴钳住导致变形），尺寸完全由 `fitCanvas()` 用单一 `min(sw/cw, sh/ch)` 比例同时设置
+> 宽高；`#app` 高度改由 `--app-h`（`visualViewport.height`）驱动，`visualViewport` resize/scroll、
+> `ResizeObserver(stage)`、`Type…` 聚焦/失焦都触发 `scheduleRefit()`（立即 + 250ms/550ms 补算），
+> 软键盘压缩 stage 时画面等比缩小而非拉伸。全屏：顶栏/菜单加 `⛶`，优先 `requestFullscreen({navigationUI:"hide"})`
+> （Android Chrome），不支持时退回 immersive 布局（隐藏顶栏/按键栏、显示浮动 `⛶ exit`，iPhone Safari 可用）；
+> 进入/退出全屏都会重新 fitCanvas。实测（390×844 移动仿真，viewport 高度 844→460→380→844 模拟软键盘）：
+> 每个阶段 canvas 宽高比误差 <2%、`h ≤ viewport`、zoom=1；全屏 immersive 后 topbar display=none、
+> 退出按钮可见、退出恢复 topbar；旋转/双击回归测试仍通过。
 >
 
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档

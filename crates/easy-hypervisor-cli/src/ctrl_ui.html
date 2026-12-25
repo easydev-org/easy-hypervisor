@@ -17,7 +17,15 @@
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg);
     font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans CJK SC", sans-serif; }
-  #app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; width: 100%; padding: var(--safe-t) var(--safe-r) var(--safe-b) var(--safe-l); }
+  #app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; height: var(--app-h, 100dvh); width: 100%;
+    padding: var(--safe-t) var(--safe-r) var(--safe-b) var(--safe-l); }
+  /* Fullscreen / immersive: hide all chrome, canvas gets the whole viewport. */
+  body.immersive #topbar, body.immersive #keybar { display: none; }
+  body.immersive #app { padding: 0; }
+  #btnExitFull { position: fixed; right: calc(10px + var(--safe-r)); top: calc(10px + var(--safe-t)); z-index: 60;
+    display: none; background: rgba(0,0,0,.55); color: #fff; border: 1px solid rgba(255,255,255,.25); border-radius: 999px;
+    min-width: 40px; min-height: 40px; font-size: 16px; padding: 4px 10px; }
+  body.immersive #btnExitFull { display: block; }
 
   /* ---- top bar ---- */
   #topbar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: var(--panel);
@@ -40,7 +48,7 @@
     display: flex; align-items: center; justify-content: center; touch-action: none; }
   #viewport { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; height: 100%;
     transform-origin: center center; will-change: transform; }
-  canvas { background: #000; display: block; max-width: 100%; max-height: 100%; outline: none; cursor: none;
+  canvas { background: #000; display: block; outline: none; cursor: none; flex: 0 0 auto;
     touch-action: none; user-select: none; -webkit-user-select: none; }
   #stage { position: relative; }
   #cursor { position: fixed; width: 18px; height: 18px; pointer-events: none; z-index: 20; display: none;
@@ -103,6 +111,7 @@
     <span id="title">ehctrl</span>
     <span id="status">connecting…</span>
     <span class="spacer"></span>
+    <button id="btnFull" class="btn icon" title="fullscreen">⛶</button>
     <button id="btnAudio" class="btn icon" title="audio">Audio: on</button>
     <button id="btnKeys" class="btn icon" title="on-screen keys">⌨</button>
     <button id="btnMenu" class="btn icon" title="menu">☰</button>
@@ -156,6 +165,7 @@
   <div class="row">
     <button id="btnZoomReset" class="btn">Reset zoom</button>
     <button id="btnZoomFit" class="btn">Zoom to fit width</button>
+    <button id="btnFullMenu" class="btn">Fullscreen</button>
     <button id="btnReload" class="btn">Reconnect</button>
   </div>
   <h3 style="margin-top:14px">Session</h3>
@@ -163,9 +173,11 @@
   <div class="hintbox">
     <b>Touch</b>: tap = left click (two taps = double-click) · drag = move/drag · long-press = right click · two-finger drag = scroll · pinch = zoom.<br>
     <b>Keyboard</b>: tap <kbd>⌨</kbd> for the key bar, <kbd>Type…</kbd> to open the phone keyboard (IME text is sent as text).<br>
+    <b>Fullscreen</b>: tap <kbd>⛶</kbd> (or this menu) — hides the top bar and gives the picture the whole screen; <kbd>⛶ exit</kbd> restores it.<br>
     <b>Desktop</b>: click the canvas, then mouse/keyboard work directly.
   </div>
 </aside>
+<button id="btnExitFull" title="exit fullscreen">⛶ exit</button>
 <textarea id="ime" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true"></textarea>
 <script>
 "use strict";
@@ -563,6 +575,9 @@ function resetZoom() { zoom = 1; panX = 0; panY = 0; applyZoom(); }
 // Fit the canvas inside the stage preserving the guest aspect ratio. Recomputed on rotation and
 // window resize so the page reflows correctly when the phone turns (portrait <-> landscape).
 function fitCanvas() {
+  // The canvas is a fixed-ratio bitmap (cv.width x cv.height). Its CSS box is ALWAYS derived from
+  // ONE scale factor for both axes, so it can never be stretched — including while the soft
+  // keyboard animates the stage smaller. No max-width/max-height CSS that could clamp one axis.
   const sw = stageEl.clientWidth, sh = stageEl.clientHeight;
   if (!sw || !sh || !cv.width || !cv.height) return;
   const scale = Math.min(sw / cv.width, sh / cv.height);
@@ -575,6 +590,20 @@ function fitCanvas() {
   else { clampPan(); }
   applyZoom();
 }
+// Track the visual viewport height (shrinks when the phone keyboard opens on iOS/Android) so the
+// stage shrinks instead of the keyboard covering or stretching the picture.
+function appHeight() {
+  const h = Math.round(window.visualViewport ? window.visualViewport.height : window.innerHeight);
+  document.documentElement.style.setProperty("--app-h", h + "px");
+}
+let refitTimer = 0;
+function scheduleRefit() {
+  appHeight();
+  fitCanvas();
+  clearTimeout(refitTimer);
+  refitTimer = setTimeout(() => { appHeight(); fitCanvas(); }, 250);
+  setTimeout(() => { appHeight(); fitCanvas(); }, 550);
+}
 function clampPan() {
   const r = cv.getBoundingClientRect();
   const maxX = Math.max(0, (r.width * zoom - stageEl.clientWidth) / 2);
@@ -585,6 +614,7 @@ function clampPan() {
 let lastOrient = "";
 function onViewportChange() {
   const o = (window.orientation !== undefined ? window.orientation : (window.innerWidth > window.innerHeight ? 90 : 0)) + ":" + window.innerWidth + "x" + window.innerHeight;
+  appHeight();
   fitCanvas();
   if (lastOrient && lastOrient !== o) {
     // Rotated: drop any pinch zoom/pan so the new orientation gets a clean fit.
@@ -595,8 +625,63 @@ function onViewportChange() {
   lastOrient = o;
 }
 window.addEventListener("resize", onViewportChange);
-window.addEventListener("orientationchange", () => setTimeout(onViewportChange, 120));
-if (window.visualViewport) window.visualViewport.addEventListener("resize", onViewportChange);
+window.addEventListener("orientationchange", () => { setTimeout(onViewportChange, 120); setTimeout(onViewportChange, 400); });
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", scheduleRefit);
+  window.visualViewport.addEventListener("scroll", scheduleRefit);
+}
+// Any stage size change (keyboard, rotation, fullscreen, keybar toggle) refits immediately.
+if (window.ResizeObserver) new ResizeObserver(() => fitCanvas()).observe(stageEl);
+
+// ---- fullscreen (mobile-friendly) ------------------------------------------------------------
+// Real Fullscreen API where available; otherwise (iOS Safari iPhone) an "immersive" layout that
+// hides the browser chrome we control (top bar + key bar) and gives the stage the full viewport.
+let immersive = false;
+function isRealFullscreen() { return !!(document.fullscreenElement || document.webkitFullscreenElement); }
+function setImmersive(on) {
+  immersive = on;
+  document.body.classList.toggle("immersive", on);
+  document.getElementById("btnFull").classList.toggle("on", on);
+  const kb = document.getElementById("keybar"), bk = document.getElementById("btnKeys");
+  if (on && kb) { kb.hidden = true; bk.classList.remove("on"); }
+  requestAnimationFrame(() => { scheduleRefit(); });
+}
+async function toggleFullscreen() {
+  const el = document.documentElement;
+  const req = el.requestFullscreen || el.webkitRequestFullscreen;
+  const exit = document.exitFullscreen || document.webkitExitFullscreen;
+  if (isRealFullscreen()) {
+    try { if (exit) await exit.call(document); } catch (e) {}
+    setImmersive(false);
+    return;
+  }
+  if (req) {
+    try {
+      await req.call(el, { navigationUI: "hide" });
+      setImmersive(true);
+      return;
+    } catch (e) { /* denied or unsupported: fall through to immersive */ }
+  }
+  // No Fullscreen API (iPhone Safari): toggle our own immersive layout.
+  setImmersive(!immersive);
+}
+document.addEventListener("fullscreenchange", () => {
+  const on = isRealFullscreen();
+  if (!on && immersive) setImmersive(false);
+  else if (on && !immersive) setImmersive(true);
+  scheduleRefit();
+});
+document.addEventListener("webkitfullscreenchange", () => { scheduleRefit(); });
+document.getElementById("btnFull").onclick = toggleFullscreen;
+document.getElementById("btnFullMenu").onclick = () => { openSheet(false); toggleFullscreen(); };
+document.getElementById("btnExitFull").onclick = () => {
+  if (isRealFullscreen()) {
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    try { if (exit) exit.call(document); } catch (e) {}
+  }
+  setImmersive(false);
+  scheduleRefit();
+};
 
 // ---- pointer coordinate mapping ------------------------------------------------------------
 const cursorEl = document.getElementById("cursor");
@@ -801,7 +886,7 @@ window.addEventListener("blur", () => { if (ctrl) sendFrame(T_KEY_RELEASE_ALL, n
 // ---- on-screen key bar + IME (mobile soft keyboard) ------------------------------------------
 const keybar = document.getElementById("keybar");
 const btnKeys = document.getElementById("btnKeys");
-btnKeys.onclick = () => { keybar.hidden = !keybar.hidden; btnKeys.classList.toggle("on", !keybar.hidden); };
+btnKeys.onclick = () => { keybar.hidden = !keybar.hidden; btnKeys.classList.toggle("on", !keybar.hidden); scheduleRefit(); };
 let stickyMods = 0;
 keybar.querySelectorAll(".key").forEach((b) => {
   if (b.dataset.mod) {
@@ -829,6 +914,9 @@ const ime = document.getElementById("ime");
 document.getElementById("keyIme").addEventListener("click", () => {
   ime.value = "";
   ime.focus();
+  // Soft keyboard opening shrinks the visual viewport: refit the canvas at once and after the
+  // keyboard animation settles, keeping the guest aspect ratio exact.
+  scheduleRefit();
 });
 ime.addEventListener("input", () => {
   if (!ctrl) { ime.value = ""; return; }
@@ -844,7 +932,7 @@ ime.addEventListener("keydown", (ev) => {
     sendKey(ev.key, false, eventMods(ev));
   }
 });
-ime.addEventListener("blur", () => { ime.value = ""; });
+ime.addEventListener("blur", () => { ime.value = ""; scheduleRefit(); });
 
 // ---- menu sheet ------------------------------------------------------------------------------
 const sheet = document.getElementById("sheet"), sheetMask = document.getElementById("sheetMask");
@@ -878,6 +966,7 @@ document.getElementById("token").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") { ev.preventDefault(); openSheet(false); connect(); }
 });
 setInterval(() => { if (ws && ws.readyState === 1) sendFrame(T_PING, enc.encode("t")); }, 5000);
+appHeight();
 fitCanvas();
 onViewportChange();
 connect();
