@@ -123,6 +123,12 @@
 > 实测（Chrome 移动仿真 390×844 竖屏 + 844×390 横屏，真实 pod 上的 Ubuntu VM）：竖屏 `cv` 等比
 > 显示、按键栏/菜单/遮罩开合正常、捏合到 3× 并复位、双击横屏 1.62× 再双击回 1×；桌面 1400×950
 > 点击画布后 Super+`terminal` 搜索正常、音频默认 on；`/ctrl-ui` 仍 200。
+> 后续（2026-12-25）：修正手机旋转与双击行为——`fitCanvas()` 按舞台尺寸等比计算 canvas 的
+> CSS 宽高（`resize`/`orientationchange`/`visualViewport.resize` 触发，旋转时复位缩放并重排，
+> `#app` 用 `100vh`+`100dvh` 兜底）；移除双击缩放（双击=两次普通点击→guest 双击），缩放只保留
+> 双指捏合与菜单里的 `Zoom to fit width`/`Reset zoom`，放大后平移加 `clampPan` 边界约束。
+> 实测 Chrome 移动仿真：竖屏 390×844 → 横屏 844×390 → 竖屏，canvas 均完整落在舞台内、zoom=1；
+> 双击后 zoom 保持 1；菜单 fit-width 得到 1.2×。
 >
 
 > 本文件汇总 easy-hypervisor 当前**尚未完成**的工作，作为后续排期依据。已完成项见各自设计文档

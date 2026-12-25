@@ -17,7 +17,7 @@
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg);
     font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans CJK SC", sans-serif; }
-  #app { display: flex; flex-direction: column; height: 100dvh; width: 100vw; padding: var(--safe-t) var(--safe-r) var(--safe-b) var(--safe-l); }
+  #app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; width: 100%; padding: var(--safe-t) var(--safe-r) var(--safe-b) var(--safe-l); }
 
   /* ---- top bar ---- */
   #topbar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: var(--panel);
@@ -42,6 +42,7 @@
     transform-origin: center center; will-change: transform; }
   canvas { background: #000; display: block; max-width: 100%; max-height: 100%; outline: none; cursor: none;
     touch-action: none; user-select: none; -webkit-user-select: none; }
+  #stage { position: relative; }
   #cursor { position: fixed; width: 18px; height: 18px; pointer-events: none; z-index: 20; display: none;
     background: no-repeat center/contain url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1 1 L1 12 L4 9 L6.5 14.5 L8.5 13.5 L6 8 L10.5 8 Z' fill='white' stroke='black' stroke-width='1'/%3E%3C/svg%3E"); }
   #toast { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); background: rgba(0,0,0,.82);
@@ -154,12 +155,13 @@
   </div>
   <div class="row">
     <button id="btnZoomReset" class="btn">Reset zoom</button>
+    <button id="btnZoomFit" class="btn">Zoom to fit width</button>
     <button id="btnReload" class="btn">Reconnect</button>
   </div>
   <h3 style="margin-top:14px">Session</h3>
   <div class="info" id="info">—</div>
   <div class="hintbox">
-    <b>Touch</b>: tap = left click · drag = move/drag · long-press = right click · two-finger drag = scroll · pinch = zoom.<br>
+    <b>Touch</b>: tap = left click (two taps = double-click) · drag = move/drag · long-press = right click · two-finger drag = scroll · pinch = zoom.<br>
     <b>Keyboard</b>: tap <kbd>⌨</kbd> for the key bar, <kbd>Type…</kbd> to open the phone keyboard (IME text is sent as text).<br>
     <b>Desktop</b>: click the canvas, then mouse/keyboard work directly.
   </div>
@@ -480,7 +482,7 @@ function handle(type, flags, p) {
       const id = p[o], w = u16(p, o + 1), h = u16(p, o + 3), fps = p[o + 5];
       o += 7; // id u8, width u16, height u16, fps u8, rotation u8
       if (i === 0 && w > 0 && h > 0) {
-        if (w !== cv.width || h !== cv.height) { cv.width = w; cv.height = h; }
+        if (w !== cv.width || h !== cv.height) { cv.width = w; cv.height = h; fitCanvas(); }
         geom = { w, h };
         document.title = `ehctrl ${w}×${h}`;
       }
@@ -508,7 +510,7 @@ function handle(type, flags, p) {
     updateInfo();
     if (!rotHintShown && geom.w > geom.h && window.innerHeight > window.innerWidth) {
       rotHintShown = true;
-      setTimeout(() => toast("Rotate phone to landscape for a larger view · double-tap to zoom"), 600);
+      setTimeout(() => toast("Rotate phone to landscape for a larger view"), 600);
     }
   } else if (type === T_VIDEO) {
     const vcodec = p[1];
@@ -549,6 +551,7 @@ function drawVideoRaw(p) {
 // ---- zoom / pan (pinch on touch; reset via menu) ---------------------------------------------
 let zoom = 1, panX = 0, panY = 0, rotHintShown = false;
 const viewportEl = document.getElementById("viewport");
+const stageEl = document.getElementById("stage");
 const zoomHud = document.getElementById("zoomHud");
 function applyZoom() {
   viewportEl.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
@@ -557,6 +560,43 @@ function applyZoom() {
   updateInfo();
 }
 function resetZoom() { zoom = 1; panX = 0; panY = 0; applyZoom(); }
+// Fit the canvas inside the stage preserving the guest aspect ratio. Recomputed on rotation and
+// window resize so the page reflows correctly when the phone turns (portrait <-> landscape).
+function fitCanvas() {
+  const sw = stageEl.clientWidth, sh = stageEl.clientHeight;
+  if (!sw || !sh || !cv.width || !cv.height) return;
+  const scale = Math.min(sw / cv.width, sh / cv.height);
+  const w = Math.max(1, Math.floor(cv.width * scale));
+  const h = Math.max(1, Math.floor(cv.height * scale));
+  cv.style.width = w + "px";
+  cv.style.height = h + "px";
+  // Keep the zoomed view inside the stage.
+  if (zoom <= 1.01) { panX = 0; panY = 0; }
+  else { clampPan(); }
+  applyZoom();
+}
+function clampPan() {
+  const r = cv.getBoundingClientRect();
+  const maxX = Math.max(0, (r.width * zoom - stageEl.clientWidth) / 2);
+  const maxY = Math.max(0, (r.height * zoom - stageEl.clientHeight) / 2);
+  panX = Math.max(-maxX, Math.min(maxX, panX));
+  panY = Math.max(-maxY, Math.min(maxY, panY));
+}
+let lastOrient = "";
+function onViewportChange() {
+  const o = (window.orientation !== undefined ? window.orientation : (window.innerWidth > window.innerHeight ? 90 : 0)) + ":" + window.innerWidth + "x" + window.innerHeight;
+  fitCanvas();
+  if (lastOrient && lastOrient !== o) {
+    // Rotated: drop any pinch zoom/pan so the new orientation gets a clean fit.
+    zoom = 1; panX = 0; panY = 0;
+    fitCanvas();
+    updateInfo();
+  }
+  lastOrient = o;
+}
+window.addEventListener("resize", onViewportChange);
+window.addEventListener("orientationchange", () => setTimeout(onViewportChange, 120));
+if (window.visualViewport) window.visualViewport.addEventListener("resize", onViewportChange);
 
 // ---- pointer coordinate mapping ------------------------------------------------------------
 const cursorEl = document.getElementById("cursor");
@@ -688,12 +728,9 @@ cv.addEventListener("touchmove", (ev) => {
   }
 }, { passive: false });
 
-let lastTap = { t: 0, x: 0, y: 0 };
-function toggleFitZoom() {
-  // Double-tap: toggle between 1x (fit) and fit-width zoom for a landscape desktop on a phone.
-  if (zoom > 1.01) { resetZoom(); toast("zoom reset"); return; }
+function zoomFitWidth() {
   const r = cv.getBoundingClientRect();
-  const z = Math.min(4, Math.max(1.2, window.innerWidth / Math.max(1, r.width)));
+  const z = Math.min(4, Math.max(1.2, stageEl.clientWidth / Math.max(1, r.width)));
   zoom = z; panX = 0; panY = 0; applyZoom();
   toast("zoom " + z.toFixed(1) + "× — two-finger drag to pan");
 }
@@ -711,17 +748,11 @@ function endTouch(ev, cancelled) {
         sendPointerButton(0, false);
       } else {
         const held = performance.now() - st.t0;
-        const now = performance.now();
-        const isDouble = now - lastTap.t < 320 && Math.hypot(st.x - lastTap.x, st.y - lastTap.y) < 36;
-        if (isDouble) {
-          lastTap = { t: 0, x: 0, y: 0 };
-          toggleFitZoom();
-        } else {
-          lastTap = { t: now, x: st.x, y: st.y };
-          const btn = held > 520 ? 2 : 0; // long-press = right click
-          sendPointerButton(btn, true);
-          sendPointerButton(btn, false);
-        }
+        // Every tap is a normal click (two quick taps = double-click in the guest). Zoom is only
+        // via pinch or the menu button.
+        const btn = held > 520 ? 2 : 0; // long-press = right click
+        sendPointerButton(btn, true);
+        sendPointerButton(btn, false);
       }
     }
     touches.clear();
@@ -821,6 +852,7 @@ function openSheet(open) { sheet.hidden = !open; sheetMask.hidden = !open; }
 document.getElementById("btnMenu").onclick = () => openSheet(sheet.hidden);
 sheetMask.onclick = () => openSheet(false);
 document.getElementById("btnZoomReset").onclick = () => { resetZoom(); toast("zoom reset"); };
+document.getElementById("btnZoomFit").onclick = () => { openSheet(false); zoomFitWidth(); };
 document.getElementById("btnReload").onclick = () => { openSheet(false); connect(); };
 document.getElementById("btnAuth").onclick = () => { openSheet(false); connect(); };
 document.getElementById("btnAudio").onclick = toggleAudio;
@@ -846,7 +878,8 @@ document.getElementById("token").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter") { ev.preventDefault(); openSheet(false); connect(); }
 });
 setInterval(() => { if (ws && ws.readyState === 1) sendFrame(T_PING, enc.encode("t")); }, 5000);
-applyZoom();
+fitCanvas();
+onViewportChange();
 connect();
 </script>
 </body>
