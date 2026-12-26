@@ -228,6 +228,7 @@ pub mod virtio_snd;
 pub mod virtio_iommu;
 #[cfg(feature = "dev-evio")]
 pub mod evio_evrp;
+pub mod evio_ctrl;
 #[cfg(feature = "dev-evio")]
 pub mod virtio_evio_channel;
 #[cfg(feature = "dev-evio")]

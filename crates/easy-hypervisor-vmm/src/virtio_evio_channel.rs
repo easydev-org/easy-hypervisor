@@ -170,6 +170,12 @@ pub struct VirtioEvioChannelCore {
     wake_slot: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     /// Next sequence number for host->guest frames per channel.
     seq: HashMap<u32, u32>,
+    /// evio control plane (channel CH_CTRL): negotiated capability set from the guest's HELLO.
+    ctrl_caps: Option<u32>,
+    /// Last control-plane message received from the guest (opcode), for diagnostics.
+    ctrl_last_op: Option<u8>,
+    /// Capabilities the host offers in CAPS (intersection with guest caps).
+    ctrl_host_caps: u32,
 }
 
 impl VirtioEvioChannelCore {
@@ -183,6 +189,61 @@ impl VirtioEvioChannelCore {
             next_gen: 1,
             wake_slot: Arc::new(Mutex::new(None)),
             seq: HashMap::new(),
+            ctrl_caps: None,
+            ctrl_last_op: None,
+            ctrl_host_caps: crate::evio_ctrl::cap::ALL,
+        }
+    }
+
+    /// True once the guest sent a valid evio control-plane HELLO on channel CH_CTRL.
+    pub fn ctrl_negotiated(&self) -> bool {
+        self.ctrl_caps.is_some()
+    }
+
+    /// Capability bits agreed with the guest (guest HELLO caps & host caps).
+    pub fn ctrl_caps(&self) -> u32 {
+        self.ctrl_caps.unwrap_or(0) & self.ctrl_host_caps
+    }
+
+    /// Push a host->guest control message on channel CH_CTRL.
+    pub fn send_ctrl(&mut self, msg: &crate::evio_ctrl::CtrlMsg) {
+        let frame = crate::evio_ctrl::encode_frame(crate::evio_ctrl::CH_CTRL, msg);
+        let seq = self.next_seq(crate::evio_ctrl::CH_CTRL);
+        let h = EvioHdr {
+            magic: EVIO_MAGIC,
+            version: EVIO_VERSION,
+            op: OP_DATA,
+            rsvd: 0,
+            channel: crate::evio_ctrl::CH_CTRL,
+            flags: 0,
+            len: frame.len() as u32,
+            seq,
+            credit: BUF_ALLOC,
+        };
+        self.rx_pending.push_back((h, frame));
+    }
+
+    /// Handle a control-plane frame received on channel CH_CTRL.
+    fn handle_ctrl_frame(&mut self, payload: &[u8]) {
+        let Some((_ch, msg)) = crate::evio_ctrl::decode_frame(payload) else { return };
+        use crate::evio_ctrl::CtrlMsg;
+        self.ctrl_last_op = Some(crate::evio_ctrl::CtrlMsg::opcode(&msg));
+        match msg {
+            CtrlMsg::Hello { version: _, caps } => {
+                self.ctrl_caps = Some(caps);
+                let agreed = caps & self.ctrl_host_caps;
+                self.send_ctrl(&CtrlMsg::Caps { caps: agreed, instance: 1 });
+            }
+            CtrlMsg::DisplayAck { .. }
+            | CtrlMsg::VolumeAck { .. }
+            | CtrlMsg::PortAck { .. }
+            | CtrlMsg::SnapshotAck { .. }
+            | CtrlMsg::ResumeAck { .. }
+            | CtrlMsg::StatsReply { .. }
+            | CtrlMsg::Error { .. } => {
+                // Acknowledgements/counters are consumed by callers polling ctrl_last_op.
+            }
+            _ => {}
         }
     }
 
@@ -312,6 +373,10 @@ impl VirtioEvioChannelCore {
                 }
             }
             OP_DATA => {
+                if h.channel == crate::evio_ctrl::CH_CTRL {
+                    self.handle_ctrl_frame(payload);
+                    return;
+                }
                 if let Some(c) = self.conns.get_mut(&h.channel) {
                     // Guest's credit field is its current free receive window.
                     let outstanding = c.peer_buf_alloc.saturating_sub(h.credit);
@@ -573,6 +638,8 @@ impl VirtioDevice for VirtioEvioChannelCore {
         self.conns.clear();
         self.rx_pending.clear();
         self.seq.clear();
+        self.ctrl_caps = None;
+        self.ctrl_last_op = None;
     }
     fn needs_host_poll(&self) -> bool {
         true
@@ -619,6 +686,11 @@ impl VirtioDevice for VirtioEvioChannelCore {
             w.u32(k);
             w.u32(self.seq[&k]);
         }
+        // evio control-plane negotiation state (v2 extension).
+        w.bool(self.ctrl_caps.is_some());
+        w.u32(self.ctrl_caps.unwrap_or(0));
+        w.u32(self.ctrl_host_caps);
+        w.u8(self.ctrl_last_op.unwrap_or(0));
         Some(w.finished())
     }
     fn restore_state(&mut self, b: &[u8]) -> bool {
@@ -671,6 +743,14 @@ impl VirtioDevice for VirtioEvioChannelCore {
         for _ in 0..ns {
             let (Some(k), Some(v)) = (r.u32(), r.u32()) else { return false; };
             seq.insert(k, v);
+        }
+        // Optional v2 control-plane tail (older snapshots end here).
+        if let (Some(has_caps), Some(caps), Some(host_caps), Some(last_op)) =
+            (r.bool(), r.u32(), r.u32(), r.u8())
+        {
+            self.ctrl_caps = if has_caps { Some(caps) } else { None };
+            self.ctrl_host_caps = host_caps;
+            self.ctrl_last_op = if last_op == 0 { None } else { Some(last_op) };
         }
         self.queues = qs;
         self.rx_pending = rxp;
@@ -800,5 +880,51 @@ mod tests {
         assert_eq!(d2.seq.get(&3).copied(), Some(1));
         // Truncated blob rejected.
         assert!(!d2.restore_state(&blob[..8]));
+    }
+
+    #[test]
+    fn ctrl_plane_hello_caps_display_set_roundtrip() {
+        use crate::evio_ctrl::{encode_frame, decode_frame, CtrlMsg, CH_CTRL};
+        let mut d = VirtioEvioChannelCore::new(ForwardTarget::Tcp("127.0.0.1:1".parse().unwrap()));
+        assert!(!d.ctrl_negotiated());
+        assert_eq!(d.ctrl_caps(), 0);
+
+        // Guest sends HELLO on CH_CTRL (not an OP_CONNECT stream).
+        let hello = encode_frame(CH_CTRL, &CtrlMsg::Hello { version: 1, caps: crate::evio_ctrl::cap::ALL });
+        let h = EvioHdr {
+            magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0,
+            channel: CH_CTRL, flags: 0, len: hello.len() as u32, seq: 1, credit: BUF_ALLOC,
+        };
+        d.handle_guest_frame(h, &hello);
+        assert!(d.ctrl_negotiated());
+        assert_eq!(d.ctrl_caps(), crate::evio_ctrl::cap::ALL);
+        // Host queued CAPS as the first rx_pending frame.
+        assert_eq!(d.rx_pending.len(), 1);
+        let (rh, rp) = d.rx_pending.pop_front().unwrap();
+        assert_eq!(rh.channel, CH_CTRL);
+        let (_ch, msg) = decode_frame(&rp).expect("CAPS decodes");
+        assert_eq!(msg, CtrlMsg::Caps { caps: crate::evio_ctrl::cap::ALL, instance: 1 });
+
+        // Host sends DISPLAY_SET; guest would receive it.
+        d.send_ctrl(&CtrlMsg::DisplaySet { width: 1920, height: 1080 });
+        let (dh, dp) = d.rx_pending.pop_front().unwrap();
+        assert_eq!(dh.channel, CH_CTRL);
+        let (_ch, msg) = decode_frame(&dp).expect("DISPLAY_SET decodes");
+        assert_eq!(msg, CtrlMsg::DisplaySet { width: 1920, height: 1080 });
+
+        // Guest acknowledges; state survives snapshot/restore.
+        let ack = encode_frame(CH_CTRL, &CtrlMsg::DisplayAck { status: 0, width: 1920, height: 1080 });
+        let ah = EvioHdr {
+            magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0,
+            channel: CH_CTRL, flags: 0, len: ack.len() as u32, seq: 2, credit: BUF_ALLOC,
+        };
+        d.handle_guest_frame(ah, &ack);
+        assert_eq!(d.ctrl_last_op, Some(crate::evio_ctrl::op::DISPLAY_ACK));
+        let blob = d.snapshot_state().unwrap();
+        let mut d2 = VirtioEvioChannelCore::new(ForwardTarget::Tcp("127.0.0.1:1".parse().unwrap()));
+        assert!(d2.restore_state(&blob));
+        assert!(d2.ctrl_negotiated());
+        assert_eq!(d2.ctrl_caps(), crate::evio_ctrl::cap::ALL);
+        assert_eq!(d2.ctrl_last_op, Some(crate::evio_ctrl::op::DISPLAY_ACK));
     }
 }
