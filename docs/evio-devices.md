@@ -175,3 +175,120 @@ size_mib = 16
   virtio-serial 控制台/fallback。
 - core 删除 `p9.rs`/`p9_dev.rs`、`scsi.rs`/`scsi_dev.rs`；`vsock.rs`/`vsock_dev.rs` 被
   evio-channel 取代（不再提供 OS socket 集成）。
+
+## evio 控制通道（协议冻结 v1，2026-12-26）
+
+所有设备的控制/事件统一走 evio-channel 的独立控制流（channel 0..9），仅当 guest 协商
+`EVIO_MANAGED` 时启用。编码实现：guest 侧 `easy-vm-virtio/crates/virtio-core/src/evio_ctrl.rs`
+（host 侧对应 `easy-hypervisor-vmm/src/evio_ctrl.rs`）。
+
+### channel 分配
+
+| channel | 用途 |
+|---|---|
+| 0 | 主机控制（HELLO/CAPS、SNAPSHOT、STATS） |
+| 1 | EVRP 字节流（现有 `evio_channel_rpc`） |
+| 2 | blk（卷增删） |
+| 3 | net（端口增删、链路状态） |
+| 4 | serial（控制台端口） |
+| 5 | rng |
+| 6 | balloon |
+| 7 | gpu（DISPLAY_SET/ACK） |
+| 8 | input |
+| 9 | snd |
+
+### 帧格式（little-endian）
+
+```text
+magic u32 ("ECP1" = 0x31504345) | version u8 (=1) | op u8 | rsvd u16 | channel u32 | payload...
+```
+
+帧头 12 字节，payload 长度由 opcode 固定决定。
+
+### 操作码与 payload
+
+| op | 名称 | 方向 | payload（字节） |
+|---|---|---|---|
+| 1 | `HELLO` | g→h | `u32 version, u32 caps` |
+| 2 | `CAPS` | h→g | `u32 caps, u32 instance` |
+| 3 | `DISPLAY_SET` | h→g | `u32 width, u32 height` |
+| 4 | `DISPLAY_ACK` | g→h | `i32 status, u32 width, u32 height` |
+| 5 | `VOLUME_ADD` | h→g | `u32 volume, u64 sectors, u8 read_only, u8[3] pad` |
+| 6 | `VOLUME_REMOVE` | h→g | `u32 volume` |
+| 7 | `VOLUME_ACK` | g→h | `u32 volume, i32 status` |
+| 8 | `PORT_ADD` | h→g | `u32 port, u8 mac[6], u8[2] pad` |
+| 9 | `PORT_REMOVE` | h→g | `u32 port` |
+| 10 | `PORT_ACK` | g→h | `u32 port, i32 status` |
+| 11 | `SNAPSHOT_PREPARE` | h→g | 空 |
+| 12 | `SNAPSHOT_ACK` | g→h | `i32 status` |
+| 13 | `SNAPSHOT_RESUME` | h→g | 空 |
+| 14 | `RESUME_ACK` | g→h | `i32 status` |
+| 15 | `STATS_REQ` | h→g | 空 |
+| 16 | `STATS_REPLY` | g→h | `u64 rx_bytes, u64 tx_bytes, u64 requests` |
+| 17 | `LINK_STATE` | h→g | `u32 port, u32 up` |
+| 18 | `ERROR` | g→h | `i32 code` |
+
+### 能力位（HELLO/CAPS `caps`）
+
+| bit | 名称 | 含义 |
+|---|---|---|
+| 0 | `DISPLAY` | 支持 DISPLAY_SET/ACK（GPU 绑定后生效） |
+| 1 | `VOLUME_HOTPLUG` | 支持卷增删 |
+| 2 | `PORT_HOTPLUG` | 支持网卡端口增删 |
+| 3 | `SNAPSHOT` | 支持 SNAPSHOT_PREPARE/RESUME 握手 |
+| 4 | `STATS` | 支持 STATS_REQ/REPLY |
+| 5 | `SHMEM` | 支持下层 evio-shmem 数据面 |
+| 6 | `HOST_EVENTS` | 支持主机事件推送（LINK_STATE 等） |
+
+### 语义约定
+
+1. 协商顺序：guest 打开 channel 0 发送 `HELLO`（上报自身能力），host 回 `CAPS`（交集能力 +
+   实例号）；之后 host 才可发控制请求。未收到 `HELLO` 前 host 不得假设 guest 支持扩展。
+2. `DISPLAY_SET` 在 guest 侧必须走 OS 正规显示路径（Windows DMM `CommitVidPn`、macOS
+   `setDisplayMode`/IOFramebuffer、Linux DRM modeset）；设备侧不允许用热插拔脉冲伪装。
+3. `VOLUME_ADD/REMOVE`、`PORT_ADD/REMOVE` 对应稳定控制器上的动态子实体：驱动受控地调用 OS
+   块设备/网卡注册与注销 API，不触发 PCI 热插拔；id 在设备生命周期内单调不复用。
+4. `SNAPSHOT_PREPARE` 要求 guest 停止接收新请求、flush 数据面并把在途 I/O 清零后回 ACK；
+   `SNAPSHOT_RESUME` 要求 guest 重新装载队列状态并恢复服务后回 ACK。ACK 超时（默认 5s）
+   则快照失败、不产生不一致镜像。
+5. 未知 opcode / 版本必须回 `ERROR(-38)`（ENOSYS）且不破坏已建立状态。
+
+## evio-shmem 上层窗口协议（规格 v1 草案）
+
+窗口由 host 分配（默认 16 MiB，可在 `[virtio.evio-shmem] size_mib` 配置 1..=4096 MiB），
+guest 通过配置空间 `base/size` 映射。窗口内布局：
+
+```text
+offset 0x0000  struct evio_shm_hdr {       // 64 B
+  u32 magic;        // "EVSH" = 0x48535645
+  u16 version;      // 1
+  u16 kind;         // 1 = ring, 2 = blk, 3 = gpu-fb, 4 = net-pair, 5 = kv
+  u32 ring_size;    // descriptor ring 字节数
+  u32 data_off;     // 数据区起点（页对齐）
+  u32 data_len;     // 数据区长度
+  u32 flags;        // bit0 host-owned, bit1 writable
+  u32 head; u32 tail; u32 seq; // host 维护的环游标
+  u8  reserved[24];
+}
+offset 0x0040  descriptor ring: N * struct evio_shm_desc {  // 32 B
+  u32 op;           // 1 = READ, 2 = WRITE, 3 = ACK, 4 = SYNC
+  u32 flags;
+  u64 offset;       // 窗口内偏移（数据区）
+  u64 len;
+  u64 cookie;       // guest 关联值
+}
+offset data_off data area
+```
+
+- 门铃：guest 通过 evio-shmem queue 0 发 24B `ShmemMsg{NORTIFY/ACK/SYNC, flags, offset, len}`；
+  host 在 `notify()` 时消费 ring 中新增描述符并在完成后通过 MSI-X 通知 guest。
+- 版本协商：hdr.version 与配置空间 version 必须都等于 1；不匹配时 guest 退回 evio-channel
+  控制面（EVRP `/put` `/get` 保持 channel 回退路径）。
+- 边界校验：host 对每个 descriptor 检查 `offset + len <= data_len` 且不跨页回绕；越界返回
+  ACK 状态 `-22`（EINVAL）。
+- 快照：`snapshot_state` 在窗口 ≤1 GiB 时把整个窗口写入设备 blob；更大窗口或 `path` 文件
+  后端由 host 单独保留文件并在恢复时重建（blob 只存 hdr + 游标），恢复时校验 magic/version/
+  kind/size，不匹配则拒绝恢复。
+- 多 VM 共享（“网线”）：两个 VM 的 evio-shmem 可指向同一 `path` 文件（host 侧同一 inode），
+  hdr.kind=4，各自使用独立的 `head/tail` 半区，host 负责 mmap 并对页做 `msync`；首次打开时
+  host 清零并写 magic，后续打开只校验不重置。
