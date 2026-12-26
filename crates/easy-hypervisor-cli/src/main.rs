@@ -159,6 +159,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // an optional initial VM, more come from `launch`). `--standalone` keeps the VM in-process
     // (single VM, no fault isolation) and requires `--config`.
     let mut standalone = false;
+    let mut restore_path: Option<String> = None;
     let mut vm_id = daemon::DEFAULT_VM_ID.to_string();
     let mut seccomp = false;
     let mut control_sock: Option<String> = None;
@@ -189,6 +190,8 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             // Single-process mode: the VM runs in THIS process (no fault isolation, one VM slot)
             // and a startup `--config` is required. Opt-in because fault isolation is the default.
             "--standalone" => standalone = true,
+            // Restore the in-process VM from a snapshot file at startup (standalone mode).
+            "--restore" => restore_path = it.next(),
             // Deprecated no-op aliases: `--fork`/`--multi` are now the default behavior.
             "--fork" | "--multi" => {
                 tracing::warn!("{a} is deprecated and ignored: isolated leader mode is the default (use --standalone for the in-process daemon)");
@@ -274,6 +277,9 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
                 // A failed initial VM must NOT take the whole daemon down: the control plane should keep
                 // serving (so an operator can see the error / issue a corrected `launch`). Log and start
                 // with no VM slot instead of `?`-propagating (which exited the process).
+                if let Some(rp) = &restore_path {
+                    easy_hypervisor_vmm::snapshot::set_startup_restore(rp);
+                }
                 match daemon::spawn_vm(c) {
                     Ok(ctl) => Some(ctl),
                     Err(e) => {
