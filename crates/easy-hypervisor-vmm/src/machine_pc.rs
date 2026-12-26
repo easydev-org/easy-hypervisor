@@ -27,6 +27,7 @@ impl MicroVm {
     /// PCIe host bridge with an NVMe disk (and optional AHCI + virtio), ACPI with MCFG. The vCPU is
     /// entered at the x86 reset vector and runs the firmware, which finds and boots the disk.
     pub fn create_pc(config: &MachineConfig) -> Result<Self, VmmError> {
+        crate::virtio_core::set_evio_offer(if config.virtio.evio_offer { crate::virtio_core::EVIO_F_MANAGED | crate::virtio_core::EVIO_F_SHMEM | crate::virtio_core::EVIO_F_HOST_EVENTS } else { 0 });
         if !config.machine.is_pc() {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }
@@ -1496,6 +1497,7 @@ impl MicroVm {
     /// and directly observe the guest.
     #[cfg(feature = "boot-bzimage")]
     pub fn create_pc_kernel(config: &MachineConfig) -> Result<Self, VmmError> {
+        crate::virtio_core::set_evio_offer(if config.virtio.evio_offer { crate::virtio_core::EVIO_F_MANAGED | crate::virtio_core::EVIO_F_SHMEM | crate::virtio_core::EVIO_F_HOST_EVENTS } else { 0 });
         if !config.machine.is_pc() {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }

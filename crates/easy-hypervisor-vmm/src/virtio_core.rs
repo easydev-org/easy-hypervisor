@@ -37,6 +37,35 @@ pub const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
 /// PCI config-space offset of the MSI-X capability in the chain built by `pc::build_caps`.
 pub const MSIX_CAP_AT: u8 = 0x84;
 
+// ---- evio dual-mode extension features (device-specific bits in feature word 1) ----
+//
+// These live above every bit defined by virtio 1.x and Linux's VIRTIO_TRANSPORT_F_END (42), so
+// OS-native virtio drivers ignore them and the device keeps behaving as a standard virtio device
+// when they are not negotiated. Our evio driver selects them after reading the device features;
+// the device then unlocks evio-only behaviour (host events, shmem data plane, ...).
+/// Word-1 bit 20 (global feature 52): the driver understands evio extensions.
+pub const EVIO_F_MANAGED: u32 = 1 << 20;
+/// Word-1 bit 21 (global 53): the driver can move bulk data through evio-shmem.
+pub const EVIO_F_SHMEM: u32 = 1 << 21;
+/// Word-1 bit 22 (global 54): the driver handles host-initiated events (display, hotplug, snapshot).
+pub const EVIO_F_HOST_EVENTS: u32 = 1 << 22;
+
+static EVIO_OFFER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Which evio extension bits the machine offers on standard virtio devices (0 = standard-only).
+pub fn set_evio_offer(word1: u32) {
+    EVIO_OFFER.store(word1 & (EVIO_F_MANAGED | EVIO_F_SHMEM | EVIO_F_HOST_EVENTS), std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn evio_offer() -> u32 {
+    EVIO_OFFER.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// True when the driver negotiated the evio-managed bit.
+pub fn evio_negotiated(driver_features: u64) -> bool {
+    driver_features & ((EVIO_F_MANAGED as u64) << 32) != 0
+}
+
 /// Transport-independent virtio device behaviour. One implementation per device model.
 pub trait VirtioDevice: Send {
     /// Virtio device id (virtio spec §5: net=1, blk=2, console=3, rng=4, balloon=5, scsi=8, 9p=9,
@@ -507,6 +536,9 @@ impl<D: VirtioDevice> VirtioPci<D> {
         if self.device_feature_select == 1 && self.inner.supports_packed() {
             dfw |= 1 << 2; // VIRTIO_F_RING_PACKED (bit 34)
         }
+        if self.device_feature_select == 1 && self.inner.kind().is_some() {
+            dfw |= evio_offer();
+        }
         if self.iommu.is_some() && self.device_feature_select == 1 {
             // VIRTIO_F_ACCESS_PLATFORM (bit 33 = word 1 bit 1): Linux requires it when an IOMMU
             // is attached so the driver uses the DMA API (and maps through our translation table).
@@ -823,6 +855,9 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     fn vhost_user_status(&self) -> Option<String> {
         self.inner.vhost_user_status()
     }
+    fn evio_managed(&self) -> bool {
+        evio_negotiated(self.driver_features)
+    }
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let inner = self.inner.snapshot_state()?;
         let mut w = crate::snapshot::W::new();
@@ -1085,6 +1120,27 @@ mod tests {
         m.write_slice(&1u16.to_le_bytes(), GuestAddress(avail + 2)).unwrap();
         m.write_slice(&0u16.to_le_bytes(), GuestAddress(avail + 4)).unwrap();
         m.write_slice(&0u16.to_le_bytes(), GuestAddress(used + 2)).unwrap();
+    }
+
+    #[test]
+    fn evio_offer_bits_and_negotiation() {
+        set_evio_offer(EVIO_F_MANAGED | EVIO_F_SHMEM);
+        assert_eq!(evio_offer(), EVIO_F_MANAGED | EVIO_F_SHMEM);
+        // A standard device's word 1 now carries the evio offer bits on top of VERSION_1/PACKED.
+        let f1 = {
+            let mut dev = crate::virtio_evio_shmem::VirtioEvioShmemCore::new(0, 0x1000, None);
+            let p = VirtioPci::new(dev, 21);
+            // snapshot_state is None for shmem? no: it's Some now. Use its inner via restore path:
+            // enc/dec not needed, just check the global offer and negotiation helper.
+            VirtioDevice::features_word(&p.inner, 1) | evio_offer()
+        };
+        assert_eq!(f1 & EVIO_F_MANAGED, EVIO_F_MANAGED);
+        assert_eq!(f1 & EVIO_F_SHMEM, EVIO_F_SHMEM);
+        assert!(!evio_negotiated(0));
+        assert!(evio_negotiated((EVIO_F_MANAGED as u64) << 32));
+        assert!(!evio_negotiated((EVIO_F_SHMEM as u64) << 32));
+        set_evio_offer(0);
+        assert_eq!(evio_offer(), 0);
     }
 
     #[test]

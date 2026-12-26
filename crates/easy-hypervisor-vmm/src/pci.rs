@@ -741,6 +741,10 @@ pub trait PciDeviceInfo: Send {
     fn iommu_kind(&self) -> Option<&'static str> {
         None
     }
+    /// True when the guest driver negotiated the evio extension feature bit (evio-managed mode).
+    fn evio_managed(&self) -> bool {
+        false
+    }
     /// Serialize device state for VM snapshots (transport/device registers + queue cursors; guest
     /// RAM is saved separately). `None` = not snapshottable.
     fn snapshot_state(&self) -> Option<Vec<u8>> {

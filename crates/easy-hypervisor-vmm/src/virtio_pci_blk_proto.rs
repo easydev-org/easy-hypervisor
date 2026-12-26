@@ -67,6 +67,8 @@ pub(crate) fn device_features(sel: u32, num_queues: u16, iommu: bool, packed: bo
             if iommu {
                 w |= 1 << 1; // VIRTIO_F_ACCESS_PLATFORM (bit 33)
             }
+            // evio dual-mode extension bits (ignored unless the evio driver negotiates them).
+            w |= crate::virtio_core::evio_offer();
             w
         }
         _ => 0,

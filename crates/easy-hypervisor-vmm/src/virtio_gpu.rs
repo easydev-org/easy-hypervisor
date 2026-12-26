@@ -200,7 +200,7 @@ impl GpuCore {
     pub fn device_features(&self, sel: u32) -> u32 {
         match sel {
             0 => 1u32 << GPU_F_EDID, // EDID only (2D is the base; no VIRGL/BLOB/UUID)
-            1 => 1 | (1 << 2),       // VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED (bit 34)
+            1 => 1 | (1 << 2) | crate::virtio_core::evio_offer(), // VERSION_1 + PACKED + evio bits
             _ => 0,
         }
     }

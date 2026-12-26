@@ -22,6 +22,7 @@ pub(crate) fn build_snd_tap(
 
 impl MicroVm {
     pub fn create(config: &MachineConfig) -> Result<Self, VmmError> {
+        crate::virtio_core::set_evio_offer(if config.virtio.evio_offer { crate::virtio_core::EVIO_F_MANAGED | crate::virtio_core::EVIO_F_SHMEM | crate::virtio_core::EVIO_F_HOST_EVENTS } else { 0 });
         if !config.machine.is_direct() {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }

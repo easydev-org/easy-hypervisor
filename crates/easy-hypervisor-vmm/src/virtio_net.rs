@@ -359,7 +359,7 @@ impl VirtioNetMmio {
                 }
                 base
             }
-            1 => 1 | (1 << 2), // VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED (bit 34)
+            1 => 1 | (1 << 2) | crate::virtio_core::evio_offer(), // VERSION_1 + PACKED + evio bits
             _ => 0,
         }
     }

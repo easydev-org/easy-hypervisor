@@ -1196,6 +1196,11 @@ pub struct VirtioConfig {
     /// Generic vhost-user device (`[virtio.vhost-user]`), optional.
     #[serde(default, rename = "vhost-user", skip_serializing_if = "Option::is_none")]
     pub vhost_user: Option<VhostUserGenericConfig>,
+    /// Offer the evio dual-mode extension feature bits on the standard virtio devices
+    /// (word 1 bits 20..22). Standard OS drivers ignore them; the evio driver negotiates them to
+    /// unlock evio-only behaviour. Off by default (pure standard virtio).
+    #[serde(default)]
+    pub evio_offer: bool,
 }
 
 impl VirtioConfig {
