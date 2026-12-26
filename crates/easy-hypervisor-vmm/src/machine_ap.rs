@@ -173,12 +173,16 @@ impl MicroVm {
                         // at 0 (the reset value we read back), the AP shares the BSP's APIC ID 0, so an IPI
                         // the BSP sends to "CPU 1" (APIC ID 1) targets a non-existent LAPIC and is dropped —
                         // the AP never wakes ("Watchdog remote CPU 1 read timed out"). This is the SMP root cause.
-                        if let Ok(mut lapic) = ap_vcpu.get_lapic() {
-                            let o = 0x20usize;
-                            for (i, b) in ((ap as u32) << 24).to_le_bytes().iter().enumerate() {
-                                lapic.regs[o + i] = *b;
+                        // A/B: leave the AP LAPIC at its reset state; KVM derives the xAPIC/x2APIC
+                        // id from vcpu_id itself (qemu does not KVM_SET_LAPIC on a fresh AP).
+                        if std::env::var_os("EHYP_AB_AP_SET_LAPIC").is_some() {
+                            if let Ok(mut lapic) = ap_vcpu.get_lapic() {
+                                let o = 0x20usize;
+                                for (i, b) in ((ap as u32) << 24).to_le_bytes().iter().enumerate() {
+                                    lapic.regs[o + i] = *b;
+                                }
+                                let _ = ap_vcpu.set_lapic(&lapic);
                             }
-                            let _ = ap_vcpu.set_lapic(&lapic);
                         }
                         // PER-AP MSR ROUND-TRIP (qemu parity): qemu does KVM_GET_MSR_INDEX_LIST +
                         // GET/SET of EVERY supported MSR on EACH vCPU, not just the BSP. This forces KVM to
