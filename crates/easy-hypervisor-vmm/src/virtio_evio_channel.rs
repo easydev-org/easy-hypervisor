@@ -580,6 +580,144 @@ impl VirtioDevice for VirtioEvioChannelCore {
     fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
         self.pump_rx(mem)
     }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u32(self.queues.len() as u32);
+        for q in &self.queues {
+            w.bytes(&q.snapshot_bytes());
+        }
+        let mut keys: Vec<u32> = self.conns.keys().copied().collect();
+        keys.sort_unstable();
+        w.u32(keys.len() as u32);
+        for k in keys {
+            let c = &self.conns[&k];
+            w.u32(c.channel);
+            w.u32(c.peer_buf_alloc);
+            w.u32(c.tx_cnt);
+            w.u32(c.ack_cnt);
+            w.u32(c.rx_cnt);
+            w.u32(c.last_credit);
+            w.bool(c.closed);
+            w.bool(c.reset);
+            w.bool(c.host_eof);
+            w.u64(c.gen);
+            let to_host: Vec<u8> = c.to_host.iter().copied().collect();
+            let to_guest: Vec<u8> = c.to_guest.iter().copied().collect();
+            w.bytes(&to_host);
+            w.bytes(&to_guest);
+        }
+        w.u32(self.rx_pending.len() as u32);
+        for (h, pl) in &self.rx_pending {
+            w.bytes(&h.encode());
+            w.bytes(pl);
+        }
+        w.u64(self.next_gen);
+        let mut skeys: Vec<u32> = self.seq.keys().copied().collect();
+        skeys.sort_unstable();
+        w.u32(skeys.len() as u32);
+        for k in skeys {
+            w.u32(k);
+            w.u32(self.seq[&k]);
+        }
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(nq) = r.u32() else { return false; };
+        let mut qs = Vec::with_capacity(nq as usize);
+        for _ in 0..nq {
+            let Some(qb) = r.bytes() else { return false; };
+            let mut q = Ring::new();
+            if !q.restore_bytes(qb) { return false; }
+            qs.push(q);
+        }
+        if qs.len() != 2 { return false; }
+        let Some(nc) = r.u32() else { return false; };
+        let mut conns: HashMap<u32, Conn> = HashMap::new();
+        for _ in 0..nc {
+            let (Some(ch), Some(pba), Some(tx), Some(ack), Some(rx), Some(lc)) =
+                (r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32())
+            else { return false; };
+            let (Some(closed), Some(reset), Some(eof), Some(gen)) =
+                (r.bool(), r.bool(), r.bool(), r.u64())
+            else { return false; };
+            let (Some(th), Some(tg)) = (r.bytes(), r.bytes()) else { return false; };
+            conns.insert(ch, Conn {
+                channel: ch,
+                to_host: th.iter().copied().collect(),
+                to_guest: tg.iter().copied().collect(),
+                stream: None,
+                peer_buf_alloc: pba,
+                tx_cnt: tx,
+                ack_cnt: ack,
+                rx_cnt: rx,
+                last_credit: lc,
+                closed,
+                reset,
+                host_eof: eof,
+                gen,
+            });
+        }
+        let Some(np) = r.u32() else { return false; };
+        let mut rxp = VecDeque::new();
+        for _ in 0..np {
+            let (Some(hb), Some(pl)) = (r.bytes(), r.bytes()) else { return false; };
+            let Some(h) = EvioHdr::decode(hb) else { return false; };
+            rxp.push_back((h, pl.to_vec()));
+        }
+        let Some(ng) = r.u64() else { return false; };
+        let Some(ns) = r.u32() else { return false; };
+        let mut seq = HashMap::new();
+        for _ in 0..ns {
+            let (Some(k), Some(v)) = (r.u32(), r.u32()) else { return false; };
+            seq.insert(k, v);
+        }
+        self.queues = qs;
+        self.rx_pending = rxp;
+        self.next_gen = ng;
+        self.seq = seq;
+        for c in self.conns.values_mut() {
+            if let Some(s) = c.stream.take() {
+                match s {
+                    HostSock::Tcp(t) => { let _ = t.shutdown(std::net::Shutdown::Both); }
+                    #[cfg(unix)]
+                    HostSock::Unix(u) => { let _ = u.shutdown(std::net::Shutdown::Both); }
+                }
+            }
+        }
+        for (ch, mut c) in conns {
+            if !c.closed && !c.reset {
+                if let Ok(stream) = self.connect() {
+                    if let Ok(mut rd) = stream.try_clone() {
+                        c.stream = Some(stream);
+                        let inbox = self.inbound.clone();
+                        let wake_slot = self.wake_slot.clone();
+                        let gen = c.gen;
+                        std::thread::spawn(move || {
+                            let mut buf = [0u8; 64 * 1024];
+                            loop {
+                                match rd.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        inbox.lock().unwrap_or_else(|e| e.into_inner())
+                                            .push_back((ch, gen, buf[..n].to_vec()));
+                                        if let Some(w) = wake_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { w(); }
+                                    }
+                                }
+                            }
+                            inbox.lock().unwrap_or_else(|e| e.into_inner())
+                                .push_back((ch, gen, Vec::new()));
+                            if let Some(w) = wake_slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { w(); }
+                        });
+                    } else {
+                        c.stream = Some(stream);
+                    }
+                }
+            }
+            self.conns.insert(ch, c);
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -587,6 +725,7 @@ mod tests {
     use super::*;
     use crate::pci::PciDeviceInfo;
     use crate::virtio_core::VirtioPci;
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
     #[test]
     fn header_layout_is_32_bytes_little_endian() {
@@ -623,5 +762,43 @@ mod tests {
         assert_eq!(u32::from_le_bytes(cfg[4..8].try_into().unwrap()), MAX_CHANNELS);
         let p = VirtioPci::new(d, 21);
         assert_eq!(p.device_id(), 0x106A, "0x1040 + 42");
+    }
+
+    #[test]
+    fn snapshot_roundtrip_preserves_queues_and_conn_state() {
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VirtioEvioChannelCore::new(ForwardTarget::Tcp("127.0.0.1:1".parse().unwrap()));
+        d.queues[1].set_num(16);
+        d.queues[1].set_ready(true);
+        d.queues[1].desc = 0x1000;
+        d.queues[1].avail = 0x2000;
+        d.queues[1].used = 0x3000;
+        // Guest PING frame -> device queues PONG (rx_pending) and advances seq.
+        let h = EvioHdr {
+            magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_PING, rsvd: 0,
+            channel: 3, flags: 0, len: 4, seq: 1, credit: BUF_ALLOC,
+        };
+        let mut frame = h.encode().to_vec();
+        frame.extend_from_slice(b"ping");
+        m.write_slice(&frame, GuestAddress(0x4000)).unwrap();
+        let mut desc = [0u8; 16];
+        desc[0..8].copy_from_slice(&0x4000u64.to_le_bytes());
+        desc[8..12].copy_from_slice(&(frame.len() as u32).to_le_bytes());
+        m.write_slice(&desc, GuestAddress(0x1000)).unwrap();
+        m.write_slice(&1u16.to_le_bytes(), GuestAddress(0x2002)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x2004)).unwrap();
+        assert!(d.notify(1, &m));
+        assert_eq!(d.rx_pending.len(), 1);
+        let blob = d.snapshot_state().unwrap();
+        let mut d2 = VirtioEvioChannelCore::new(ForwardTarget::Tcp("127.0.0.1:1".parse().unwrap()));
+        assert!(d2.restore_state(&blob));
+        assert!(d2.queues[1].ready);
+        assert_eq!(d2.queues[1].num, 16);
+        assert_eq!(d2.rx_pending.len(), 1);
+        assert_eq!(d2.rx_pending[0].0.op, OP_PONG);
+        assert_eq!(d2.rx_pending[0].1, b"ping");
+        assert_eq!(d2.seq.get(&3).copied(), Some(1));
+        // Truncated blob rejected.
+        assert!(!d2.restore_state(&blob[..8]));
     }
 }

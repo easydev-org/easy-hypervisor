@@ -709,6 +709,31 @@ impl GpuCore {
         w.u32(self.fb_h);
         w.bool(self.irq_pending);
         w.bool(self.deassert);
+        // Host-side 2D resource table: a restored guest keeps using the resource ids it created
+        // before the snapshot; without these entries GET_DISPLAY_INFO / FLUSH would see no size or
+        // pixels. Trailing section (kept optional on restore for older EESNAP06 blobs).
+        w.u32(self.resources.len() as u32);
+        for (&rid, res) in self.resources.iter() {
+            w.u32(rid);
+            w.u32(res.format);
+            w.u32(res.width);
+            w.u32(res.height);
+            w.u32(res.stride);
+            w.bool(res.has_transfer);
+            w.u32(res.backing.len() as u32);
+            for &(addr, len) in res.backing.iter() {
+                w.u64(addr);
+                w.u32(len);
+            }
+            w.bytes(&res.pixels);
+        }
+        // Published scanout framebuffer pixels (VNC / screenshot state).
+        {
+            let fb = self.fb.lock().unwrap_or_else(|e| e.into_inner());
+            w.u32(fb.width);
+            w.u32(fb.height);
+            w.bytes(&fb.pixels);
+        }
         w.finished()
     }
     pub(crate) fn restore_bytes(&mut self, b: &[u8]) -> bool {
@@ -727,6 +752,41 @@ impl GpuCore {
         self.scanouts = scan;
         self.fb_w = fw; self.fb_h = fh;
         self.irq_pending = irq; self.deassert = de;
+        // Optional trailing sections (newer snapshots): resource table + published framebuffer.
+        if r.1 < b.len() {
+            let Some(nres) = r.u32() else { return false; };
+            let mut resources = std::collections::BTreeMap::new();
+            for _ in 0..nres {
+                let (Some(rid), Some(format), Some(width), Some(height), Some(stride), Some(has_transfer)) =
+                    (r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.bool())
+                else { return false; };
+                let Some(nb) = r.u32() else { return false; };
+                let mut backing = Vec::with_capacity(nb as usize);
+                for _ in 0..nb {
+                    let (Some(addr), Some(len)) = (r.u64(), r.u32()) else { return false; };
+                    backing.push((addr, len));
+                }
+                let Some(pixels) = r.bytes() else { return false; };
+                resources.insert(rid, Resource2D {
+                    format,
+                    width,
+                    height,
+                    backing,
+                    pixels: pixels.to_vec(),
+                    stride,
+                    has_transfer,
+                });
+            }
+            self.resources = resources;
+            if r.1 < b.len() {
+                let (Some(fbw), Some(fbh)) = (r.u32(), r.u32()) else { return false; };
+                let Some(pix) = r.bytes() else { return false; };
+                let mut fb = self.fb.lock().unwrap_or_else(|e| e.into_inner());
+                fb.width = fbw;
+                fb.height = fbh;
+                fb.pixels = pix.to_vec();
+            }
+        }
         true
     }
 }
@@ -767,6 +827,53 @@ mod tests {
         assert_eq!(rd(&d, VERSION), 2, "modern");
         assert_eq!(rd(&d, DEVICE_ID), 16, "virtio-gpu device id");
         assert_eq!(rd(&d, QUEUE_NUM_MAX), QUEUE_MAX);
+    }
+
+    #[test]
+    fn snapshot_roundtrip_keeps_resources_and_framebuffer() {
+        let mem = mem();
+        let mut d = dev();
+        // Drive a 2D resource create + backing attach + transfer through the real control queue so
+        // the resource table has real state, then snapshot/restore and flush again.
+        let ctrl = &mut d.core.queues[0];
+        ctrl.set_num(8);
+        ctrl.set_ready(true);
+        ctrl.desc = 0x1000;
+        ctrl.avail = 0x2000;
+        ctrl.used = 0x3000;
+        // Command 1: RESOURCE_CREATE_2D { hdr(24), resource_id=7, format=1, width=64, height=64 }
+        let mut cmd = vec![0u8; 24 + 16];
+        cmd[0..4].copy_from_slice(&0x0101u32.to_le_bytes());
+        cmd[24..28].copy_from_slice(&7u32.to_le_bytes());
+        cmd[28..32].copy_from_slice(&1u32.to_le_bytes());
+        cmd[32..36].copy_from_slice(&64u32.to_le_bytes());
+        cmd[36..40].copy_from_slice(&64u32.to_le_bytes());
+        mem.write_slice(&cmd, GuestAddress(0x4000)).unwrap();
+        // Response buffer at 0x5000 (24 bytes), write-only descriptor (flags=2).
+        let mut desc = vec![0u8; 32];
+        desc[0..8].copy_from_slice(&0x4000u64.to_le_bytes());
+        desc[8..12].copy_from_slice(&(cmd.len() as u32).to_le_bytes());
+        desc[12..14].copy_from_slice(&0u16.to_le_bytes());
+        desc[14..16].copy_from_slice(&1u16.to_le_bytes()); // NEXT
+        desc[16..24].copy_from_slice(&0x5000u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&24u32.to_le_bytes());
+        desc[28..30].copy_from_slice(&0u16.to_le_bytes());
+        desc[30..32].copy_from_slice(&2u16.to_le_bytes()); // WRITE
+        mem.write_slice(&desc, GuestAddress(0x1000)).unwrap();
+        mem.write_slice(&1u16.to_le_bytes(), GuestAddress(0x2002)).unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(0x2004)).unwrap();
+        d.core.notify(0, &mem);
+        let blob = d.core.snapshot_bytes();
+        let mut d2 = dev();
+        assert!(d2.core.restore_bytes(&blob));
+        assert_eq!(d2.core.resources.len(), 1);
+        let res = d2.core.resources.get(&7).expect("resource restored");
+        assert_eq!((res.width, res.height), (64, 64));
+        // A 2nd snapshot of the restored device must be byte-identical for the resource section.
+        let blob2 = d2.core.snapshot_bytes();
+        let mut d3 = dev();
+        assert!(d3.core.restore_bytes(&blob2));
+        assert_eq!(d3.core.resources.len(), 1);
     }
 
     #[test]

@@ -193,6 +193,80 @@ impl VirtioDevice for VirtioEvioShmemCore {
             *q = Ring::new();
         }
     }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.u64(self.base);
+        w.u64(self.size);
+        w.u32(self.queues.len() as u32);
+        for q in &self.queues {
+            w.bytes(&q.snapshot_bytes());
+        }
+        match &self.last_notify {
+            Some(m) => {
+                w.bool(true);
+                w.u32(m.op);
+                w.u32(m.flags);
+                w.u64(m.offset);
+                w.u64(m.len);
+            }
+            None => w.bool(false),
+        }
+        w.u64(self.notify_count);
+        w.u64(self.sync_count);
+        match &self.window {
+            Some(win) => {
+                let g = win.lock().unwrap_or_else(|e| e.into_inner());
+                let ok = g.ptr != 0 && g.len > 0 && g.len <= (1u64 << 30);
+                w.bool(ok);
+                if ok {
+                    let data = unsafe { std::slice::from_raw_parts(g.ptr as *const u8, g.len as usize) };
+                    w.bytes(data);
+                }
+            }
+            None => w.bool(false),
+        }
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let (Some(base), Some(size)) = (r.u64(), r.u64()) else { return false; };
+        let Some(nq) = r.u32() else { return false; };
+        let mut qs = Vec::with_capacity(nq as usize);
+        for _ in 0..nq {
+            let Some(qb) = r.bytes() else { return false; };
+            let mut q = Ring::new();
+            if !q.restore_bytes(qb) { return false; }
+            qs.push(q);
+        }
+        let Some(has_ln) = r.bool() else { return false; };
+        let last_notify = if has_ln {
+            let (Some(op), Some(flags), Some(offset), Some(len)) =
+                (r.u32(), r.u32(), r.u64(), r.u64())
+            else { return false; };
+            Some(ShmemMsg { op, flags, offset, len })
+        } else { None };
+        let (Some(nc), Some(sc)) = (r.u64(), r.u64()) else { return false; };
+        let Some(has_win) = r.bool() else { return false; };
+        let win_data = if has_win {
+            let Some(d) = r.bytes() else { return false; };
+            Some(d.to_vec())
+        } else { None };
+        if base != self.base || size != self.size { return false; }
+        self.queues = qs;
+        self.last_notify = last_notify;
+        self.notify_count = nc;
+        self.sync_count = sc;
+        if let (Some(d), Some(win)) = (win_data, &self.window) {
+            let g = win.lock().unwrap_or_else(|e| e.into_inner());
+            if g.ptr != 0 && g.len as usize == d.len() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(d.as_ptr(), g.ptr as *mut u8, d.len());
+                }
+                g.sync();
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -259,5 +333,56 @@ mod tests {
         assert!(d.notify(0, &m));
         assert_eq!(d.notify_count(), 1);
         assert_eq!(d.last_notify().unwrap().offset, 0x100);
+    }
+
+    #[test]
+    fn snapshot_roundtrip_with_window() {
+        use std::sync::{Arc, Mutex};
+        // 4 KiB host window backing the shared-memory device.
+        let mut buf = vec![0u8; 4096];
+        for (i, v) in buf.iter_mut().enumerate() { *v = (i % 251) as u8; }
+        let win = Arc::new(Mutex::new(ShmemWindow {
+            ptr: buf.as_mut_ptr() as usize,
+            len: buf.len() as u64,
+            file_backed: false,
+        }));
+        let mut d = VirtioEvioShmemCore::new(0x1000_0000, 4096, Some(win.clone()));
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let q = &mut d.queues[0];
+        q.set_num(8);
+        q.desc = 0x1000;
+        q.avail = 0x2000;
+        q.used = 0x3000;
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&OP_NOTIFY.to_le_bytes());
+        msg.extend_from_slice(&0u32.to_le_bytes());
+        msg.extend_from_slice(&0x100u64.to_le_bytes());
+        msg.extend_from_slice(&0x200u64.to_le_bytes());
+        m.write_slice(&msg, GuestAddress(0x4000)).unwrap();
+        let mut desc = [0u8; 16];
+        desc[0..8].copy_from_slice(&0x4000u64.to_le_bytes());
+        desc[8..12].copy_from_slice(&(MSG_LEN as u32).to_le_bytes());
+        m.write_slice(&desc, GuestAddress(0x1000)).unwrap();
+        m.write_slice(&1u16.to_le_bytes(), GuestAddress(0x2002)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x2004)).unwrap();
+        q.ready = true;
+        assert!(d.notify(0, &m));
+        let blob = d.snapshot_state().unwrap();
+        // Fresh device + zeroed window: restore must bring back cursors, counters and window bytes.
+        let mut buf2 = vec![0u8; 4096];
+        let win2 = Arc::new(Mutex::new(ShmemWindow {
+            ptr: buf2.as_mut_ptr() as usize,
+            len: buf2.len() as u64,
+            file_backed: false,
+        }));
+        let mut d2 = VirtioEvioShmemCore::new(0x1000_0000, 4096, Some(win2));
+        assert!(d2.restore_state(&blob));
+        assert_eq!(d2.notify_count(), 1);
+        assert_eq!(d2.last_notify().unwrap().offset, 0x100);
+        assert_eq!(d2.queues[0].ready, true);
+        assert_eq!(buf2, buf);
+        // A mismatched window base is rejected.
+        let mut d3 = VirtioEvioShmemCore::new(0x2000_0000, 4096, None);
+        assert!(!d3.restore_state(&blob));
     }
 }
