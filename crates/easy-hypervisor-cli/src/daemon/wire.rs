@@ -64,8 +64,8 @@ pub(crate) fn evio_agent_dispatch(path: &str, body: &str, timeout_secs: u64) -> 
                 200))
         }
         "/exec" => {
-            let (sh, argv) = parse_exec_body(body)?;
-            let r = evio_evrp::exec(&sh, &argv, timeout_secs)?;
+            let (sh, argv, cwd, env) = parse_exec_body(body)?;
+            let r = evio_evrp::exec(&sh, &argv, &cwd, &env, timeout_secs)?;
             let mut out = r.stdout;
             out.extend_from_slice(&r.stderr);
             Ok((String::from_utf8_lossy(&out).into_owned(), r.code))
@@ -130,8 +130,9 @@ pub(crate) fn evio_agent_dispatch(_path: &str, _body: &str, _timeout_secs: u64) 
     Err("this build lacks the dev-evio feature (evio-channel EVRP)".into())
 }
 
-/// Parse an `/exec` body: `{"sh":"..."}` or `{"argv":["prog",...]}` (exactly one).
-pub(crate) fn parse_exec_body(body: &str) -> Result<(String, Vec<String>), String> {
+/// Parse an `/exec` body: `{"sh":"..."}` or `{"argv":["prog",...]}` (exactly one), plus
+/// optional `cwd` and `env` (array of `"K=V"` strings or an object).
+pub(crate) fn parse_exec_body(body: &str) -> Result<(String, Vec<String>, String, Vec<String>), String> {
     let v: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("the /exec body is not JSON: {e}"))?;
     let sh = v
@@ -148,10 +149,26 @@ pub(crate) fn parse_exec_body(body: &str) -> Result<(String, Vec<String>), Strin
                 .collect()
         })
         .unwrap_or_default();
+    let cwd = v
+        .get("cwd")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    let env: Vec<String> = match v.get("env") {
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect(),
+        Some(serde_json::Value::Object(o)) => o
+            .iter()
+            .map(|(k, val)| format!("{k}={}", val.as_str().unwrap_or("")))
+            .collect(),
+        _ => Vec::new(),
+    };
     if sh.is_empty() && argv.is_empty() {
         return Err("`/exec` needs `sh` or `argv`".into());
     }
-    Ok((sh, argv))
+    Ok((sh, argv, cwd, env))
 }
 
 // ---- PNG encoder (store-only deflate; no external deps) ------------------------------------

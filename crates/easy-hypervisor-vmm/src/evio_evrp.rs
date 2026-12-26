@@ -422,22 +422,25 @@ pub fn list_dir(path: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-fn encode_exec(shell: &str, argv: &[String], timeout_secs: u32) -> Vec<u8> {
+fn encode_exec(shell: &str, argv: &[String], cwd: &str, env: &[String], timeout_secs: u32) -> Vec<u8> {
     let mut p = Vec::new();
     put_blob(&mut p, shell.as_bytes());
     p.extend_from_slice(&(argv.len() as u32).to_le_bytes());
     for a in argv {
         put_blob(&mut p, a.as_bytes());
     }
-    put_blob(&mut p, b""); // cwd
-    p.extend_from_slice(&0u32.to_le_bytes()); // envc
+    put_blob(&mut p, cwd.as_bytes());
+    p.extend_from_slice(&(env.len() as u32).to_le_bytes());
+    for e in env {
+        put_blob(&mut p, e.as_bytes());
+    }
     p.extend_from_slice(&timeout_secs.to_le_bytes());
     p
 }
 
-pub fn exec(shell: &str, argv: &[String], timeout_secs: u64) -> Result<ExecResult, String> {
+pub fn exec(shell: &str, argv: &[String], cwd: &str, env: &[String], timeout_secs: u64) -> Result<ExecResult, String> {
     let t = timeout_secs.max(1) as u32;
-    let p = encode_exec(shell, argv, t);
+    let p = encode_exec(shell, argv, cwd, env, t);
     let r = call(kind::EXEC, &p, 15)?;
     let mut c = Cur::new(&r);
     let st = c.i32()?;

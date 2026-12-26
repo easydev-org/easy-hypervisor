@@ -1272,6 +1272,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_exec_body_cwd_env() {
+        let (sh, argv, cwd, env) = crate::daemon::wire::parse_exec_body(
+            r#"{"sh":"pwd","cwd":"C:\\Temp","env":{"A":"1"}}"#).unwrap();
+        assert_eq!(sh, "pwd");
+        assert!(argv.is_empty());
+        assert_eq!(cwd, "C:\\Temp");
+        assert_eq!(env, vec!["A=1".to_string()]);
+        let (_, _, cwd, env) = crate::daemon::wire::parse_exec_body(r#"{"argv":["id"]}"#).unwrap();
+        assert_eq!(cwd, "");
+        assert!(env.is_empty());
+        assert!(crate::daemon::wire::parse_exec_body("{}").is_err());
+    }
+
+    #[test]
     fn translate_launch_honours_machine_acpi_off() {
         // easyvm's BSD walkthrough passes acpi=off inside -machine; translate_launch must honour it,
         // otherwise the guest runs with acpi=true and boot fails (FreeBSD mountroot / NetBSD IRQ).
