@@ -203,63 +203,42 @@ impl CtrlMsg {
         }
     }
 
-    pub fn payload(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(payload_len(self.opcode()));
+    /// Encode the payload into `out` (must be at least `payload_len` bytes); returns length.
+    pub fn encode_payload(&self, out: &mut [u8]) -> usize {
+        let need = payload_len(self.opcode());
+        if out.len() < need {
+            return 0;
+        }
+        let mut o = 0usize;
+        macro_rules! put_u32 { ($v:expr) => { out[o..o + 4].copy_from_slice(&$v.to_le_bytes()); o += 4; } }
+        macro_rules! put_u64 { ($v:expr) => { out[o..o + 8].copy_from_slice(&$v.to_le_bytes()); o += 8; } }
+        macro_rules! put_i32 { ($v:expr) => { out[o..o + 4].copy_from_slice(&$v.to_le_bytes()); o += 4; } }
         match self {
-            CtrlMsg::Hello { version, caps } => {
-                v.extend_from_slice(&version.to_le_bytes());
-                v.extend_from_slice(&caps.to_le_bytes());
-            }
-            CtrlMsg::Caps { caps, instance } => {
-                v.extend_from_slice(&caps.to_le_bytes());
-                v.extend_from_slice(&instance.to_le_bytes());
-            }
-            CtrlMsg::DisplaySet { width, height } => {
-                v.extend_from_slice(&width.to_le_bytes());
-                v.extend_from_slice(&height.to_le_bytes());
-            }
-            CtrlMsg::DisplayAck { status, width, height } => {
-                v.extend_from_slice(&status.to_le_bytes());
-                v.extend_from_slice(&width.to_le_bytes());
-                v.extend_from_slice(&height.to_le_bytes());
-            }
+            CtrlMsg::Hello { version, caps } => { put_u32!(*version); put_u32!(*caps); }
+            CtrlMsg::Caps { caps, instance } => { put_u32!(*caps); put_u32!(*instance); }
+            CtrlMsg::DisplaySet { width, height } => { put_u32!(*width); put_u32!(*height); }
+            CtrlMsg::DisplayAck { status, width, height } => { put_i32!(*status); put_u32!(*width); put_u32!(*height); }
             CtrlMsg::VolumeAdd { volume, sectors, read_only } => {
-                v.extend_from_slice(&volume.to_le_bytes());
-                v.extend_from_slice(&sectors.to_le_bytes());
-                v.push(*read_only as u8);
-                v.extend_from_slice(&[0, 0, 0]);
+                put_u32!(*volume); put_u64!(*sectors); out[o] = *read_only as u8; o += 4;
             }
-            CtrlMsg::VolumeRemove { volume } => v.extend_from_slice(&volume.to_le_bytes()),
-            CtrlMsg::VolumeAck { volume, status } => {
-                v.extend_from_slice(&volume.to_le_bytes());
-                v.extend_from_slice(&status.to_le_bytes());
-            }
+            CtrlMsg::VolumeRemove { volume } => { put_u32!(*volume); }
+            CtrlMsg::VolumeAck { volume, status } => { put_u32!(*volume); put_i32!(*status); }
             CtrlMsg::PortAdd { port, mac } => {
-                v.extend_from_slice(&port.to_le_bytes());
-                v.extend_from_slice(&mac[..6]);
-                v.extend_from_slice(&[0, 0]);
+                put_u32!(*port); out[o..o + 6].copy_from_slice(&mac[..6]); o += 8;
             }
-            CtrlMsg::PortRemove { port } => v.extend_from_slice(&port.to_le_bytes()),
-            CtrlMsg::PortAck { port, status } => {
-                v.extend_from_slice(&port.to_le_bytes());
-                v.extend_from_slice(&status.to_le_bytes());
-            }
+            CtrlMsg::PortRemove { port } => { put_u32!(*port); }
+            CtrlMsg::PortAck { port, status } => { put_u32!(*port); put_i32!(*status); }
             CtrlMsg::SnapshotPrepare | CtrlMsg::SnapshotResume | CtrlMsg::StatsReq => {}
-            CtrlMsg::SnapshotAck { status } | CtrlMsg::ResumeAck { status } => {
-                v.extend_from_slice(&status.to_le_bytes());
-            }
+            CtrlMsg::SnapshotAck { status } | CtrlMsg::ResumeAck { status } => { put_i32!(*status); }
             CtrlMsg::StatsReply { rx_bytes, tx_bytes, requests } => {
-                v.extend_from_slice(&rx_bytes.to_le_bytes());
-                v.extend_from_slice(&tx_bytes.to_le_bytes());
-                v.extend_from_slice(&requests.to_le_bytes());
+                put_u64!(*rx_bytes); put_u64!(*tx_bytes); put_u64!(*requests);
             }
             CtrlMsg::LinkState { port, up } => {
-                v.extend_from_slice(&port.to_le_bytes());
-                v.extend_from_slice(&(*up as u32).to_le_bytes());
+                put_u32!(*port); put_u32!(*up as u32);
             }
-            CtrlMsg::Error { code } => v.extend_from_slice(&code.to_le_bytes()),
+            CtrlMsg::Error { code } => { put_i32!(*code); }
         }
-        v
+        o
     }
 
     /// Decode a payload for `op` (header already validated).
@@ -308,13 +287,26 @@ impl CtrlMsg {
     }
 }
 
-/// Encode a complete control frame: header + channel + payload.
-pub fn encode_frame(channel: u32, msg: &CtrlMsg) -> Vec<u8> {
+/// Maximum encoded control frame size (12-byte header + 24-byte payload).
+pub const CTRL_MAX_FRAME: usize = CTRL_HDR_LEN + 24;
+
+/// Encode a complete control frame into `out`; returns the number of bytes written (0 if too small).
+pub fn encode_frame_into(out: &mut [u8], channel: u32, msg: &CtrlMsg) -> usize {
+    let need = CTRL_HDR_LEN + payload_len(msg.opcode());
+    if out.len() < need {
+        return 0;
+    }
     let h = CtrlHeader::new(msg.opcode(), channel);
-    let mut out = Vec::with_capacity(CTRL_HDR_LEN + payload_len(msg.opcode()));
-    out.extend_from_slice(&h.encode());
-    out.extend_from_slice(&msg.payload());
-    out
+    out[..CTRL_HDR_LEN].copy_from_slice(&h.encode());
+    let n = msg.encode_payload(&mut out[CTRL_HDR_LEN..]);
+    CTRL_HDR_LEN + n
+}
+
+/// Encode into a caller-provided fixed buffer (no heap).
+pub fn encode_frame(channel: u32, msg: &CtrlMsg) -> ([u8; CTRL_MAX_FRAME], usize) {
+    let mut buf = [0u8; CTRL_MAX_FRAME];
+    let n = encode_frame_into(&mut buf, channel, msg);
+    (buf, n)
 }
 
 /// Decode a complete control frame into `(channel, msg)`.
@@ -329,8 +321,8 @@ mod tests {
     use super::*;
 
     fn roundtrip(ch: u32, m: CtrlMsg) {
-        let b = encode_frame(ch, &m);
-        let (c, d) = decode_frame(&b).expect("decode");
+        let (b, n) = encode_frame(ch, &m);
+        let (c, d) = decode_frame(&b[..n]).expect("decode");
         assert_eq!(c, ch);
         assert_eq!(d, m);
     }
@@ -359,9 +351,10 @@ mod tests {
 
     #[test]
     fn rejects_bad_header_and_short_payload() {
-        let b = encode_frame(CH_GPU, &CtrlMsg::DisplaySet { width: 800, height: 600 });
+        let (bb, n) = encode_frame(CH_GPU, &CtrlMsg::DisplaySet { width: 800, height: 600 });
+        let b = &bb[..n];
         assert!(decode_frame(&b[..7]).is_none());
-        let mut bad = b.clone();
+        let mut bad = b.to_vec();
         bad[0] ^= 0xff;
         assert!(decode_frame(&bad).is_none());
         // truncate payload -> decode must fail for fixed-length ops

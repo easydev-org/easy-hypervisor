@@ -207,7 +207,8 @@ impl VirtioEvioChannelCore {
 
     /// Push a host->guest control message on channel CH_CTRL.
     pub fn send_ctrl(&mut self, msg: &crate::evio_ctrl::CtrlMsg) {
-        let frame = crate::evio_ctrl::encode_frame(crate::evio_ctrl::CH_CTRL, msg);
+        let (buf, n) = crate::evio_ctrl::encode_frame(crate::evio_ctrl::CH_CTRL, msg);
+        let frame = buf[..n].to_vec();
         let seq = self.next_seq(crate::evio_ctrl::CH_CTRL);
         let h = EvioHdr {
             magic: EVIO_MAGIC,
@@ -890,12 +891,13 @@ mod tests {
         assert_eq!(d.ctrl_caps(), 0);
 
         // Guest sends HELLO on CH_CTRL (not an OP_CONNECT stream).
-        let hello = encode_frame(CH_CTRL, &CtrlMsg::Hello { version: 1, caps: crate::evio_ctrl::cap::ALL });
+        let (hb, hn) = encode_frame(CH_CTRL, &CtrlMsg::Hello { version: 1, caps: crate::evio_ctrl::cap::ALL });
+        let hello = &hb[..hn];
         let h = EvioHdr {
             magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0,
             channel: CH_CTRL, flags: 0, len: hello.len() as u32, seq: 1, credit: BUF_ALLOC,
         };
-        d.handle_guest_frame(h, &hello);
+        d.handle_guest_frame(h, hello);
         assert!(d.ctrl_negotiated());
         assert_eq!(d.ctrl_caps(), crate::evio_ctrl::cap::ALL);
         // Host queued CAPS as the first rx_pending frame.
@@ -913,12 +915,13 @@ mod tests {
         assert_eq!(msg, CtrlMsg::DisplaySet { width: 1920, height: 1080 });
 
         // Guest acknowledges; state survives snapshot/restore.
-        let ack = encode_frame(CH_CTRL, &CtrlMsg::DisplayAck { status: 0, width: 1920, height: 1080 });
+        let (ab, an) = encode_frame(CH_CTRL, &CtrlMsg::DisplayAck { status: 0, width: 1920, height: 1080 });
+        let ack = &ab[..an];
         let ah = EvioHdr {
             magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0,
             channel: CH_CTRL, flags: 0, len: ack.len() as u32, seq: 2, credit: BUF_ALLOC,
         };
-        d.handle_guest_frame(ah, &ack);
+        d.handle_guest_frame(ah, ack);
         assert_eq!(d.ctrl_last_op, Some(crate::evio_ctrl::op::DISPLAY_ACK));
         let blob = d.snapshot_state().unwrap();
         let mut d2 = VirtioEvioChannelCore::new(ForwardTarget::Tcp("127.0.0.1:1".parse().unwrap()));
