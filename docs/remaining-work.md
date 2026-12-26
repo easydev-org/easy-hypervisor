@@ -209,6 +209,37 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 31（2026-12-26）— issue #2 收尾：Solaris 11.4 完整安装/登录、solaris smoke、全量 45/45**：
+> - **Solaris 11.4 安装到登录**：在重建后的 kvmdev-async pod 中用 `xhci=true` + `stdvga@0:1.0`
+>   + AHCI 磁盘运行 `sol-11_4-text-x86.iso`（md5 `20489697e97bdcf14ff0c25de1b4cfda`），安装器经
+>   键盘布局（识别 `USB keyboard`）→ Welcome → Local Disks（30 GiB sata）→ GPT 整盘 → System
+>   Identity → Network（跳过）→ Time Zone → Locale → Date/Time → Keyboard → Users（root/admin1）
+>   → Installation Summary → F2_Install → 99% `generate-sc-profile completed`。安装盘实际写在
+>   `work_dir/disk.raw.overlay`（`/tmp/sol2/wd/disk.raw.overlay`，GPT：ESP + zfs 分区），不是传入的
+>   `disk.raw`（仍为空稀疏文件）——最初从 `disk.raw` 启动报 `UEFI QEMU HARDDISK ... Not Found`。
+>   直接以该 overlay 作磁盘、`controller="ahci"`、`stdvga + ramfb=true`、`xhci=true` 启动，约 95s
+>   到 `solaris console login:`，以 root/admin1 登录进入 shell。
+> - **solaris smoke**：把安装盘 zstd（1.11 GiB）发布为 GHCR `solaris-install`
+>   （sha256 `454184f2...58866`），新增 `systems/illumos/solaris/system.toml`（q35/OVMF、4 vCPU、
+>   `x86-64-v3`、ahci、stdvga `ramfb=true`、xhci、ocr marker
+>   `solaris console login|console login`、timeout 900），锁定 `assets.lock.json`；早期单跑
+>   run 51857021783 PASS（89.3s）。
+> - **全量 45/45**：run `51885599946`（os-compat `9aafc5a`）单次矩阵 45/45 全 success（含新增
+>   `illumos/solaris`），耗时 ~19 min。此前几次全量失败的根因与修复：
+>   - **Tribblix 在 AMD CI runner 上必挂**：guest CPUID.0 vendor 按设计跟随宿主（AMD 宿主上为
+>     AuthenticAMD），而闭集 `x86-64-v3` 模型是 Intel Haswell（06-3c-04）；illumos 的 AMD 路径
+>     让 init 反复 `fatal signal 9` 重启。pod 上（Intel 宿主）用 `cpu_vendor="AuthenticAMD"`
+>     复现同一循环，改回 `GenuineIntel` 后约 4 分钟到 `tribblix console login:`；os-compat 给
+>     tribblix 清单固定 `[cpu_features] cpu_vendor = "GenuineIntel"`（`9aafc5a`），单跑 285.7s PASS。
+>   - **BlissOS 2 vCPU rcu_preempt stall 偶发**：pod 实测 `vcpus=1` 约 180s 到 Android “Select a
+>     Home app”，且无任何 rcu/soft-lockup 日志；清单与 bake 驱动改 `vcpus=1`。
+>   - **超时余量**：全量矩阵并行 20 个 runner 时，FreeBSD/OpenBSD/NetBSD/illumos 系在 600s 上限
+>     边缘波动（FreeBSD 通过耗时 281-413s、超时一次），Windows 系在 900s 边缘；相应上调为
+>     900s / 1200s，Windows 系统一 1200s。
+> - 验证：easy-hypervisor `main` = `1ffa24e`（无新代码改动；本轮只有 os-compat manifest/文档）；
+>   os-compat `main` = `9aafc5a`：`2316d8e` solaris smoke、`fe8955d` README、`8a1491e`/`bbc6cbd`/
+>   `c6b0508` smoke 超时与 BlissOS vCPU、`9aafc5a` tribblix cpu_vendor。
+>
 > **Round 30（2026-12-25）— issue #2 收尾：OpenIndiana Xorg SIGILL 根因（stdvga 槽位 + RAM-backed BAR0）、BlissOS 截图回归**：
 > - **OpenIndiana Xorg SIGILL 根因 1：q35 stdvga 槽位**。qemu `-device VGA` 在 q35 上是 `0:1.0`；
 >   illumos 的 devfs 用 PCI 路径生成 `/dev/fb0 -> fbs/text-0 -> devices/pci@0,0/display@1:text-0`。
