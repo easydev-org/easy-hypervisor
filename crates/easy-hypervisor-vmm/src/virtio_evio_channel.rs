@@ -176,6 +176,13 @@ pub struct VirtioEvioChannelCore {
     ctrl_last_op: Option<u8>,
     /// Capabilities the host offers in CAPS (intersection with guest caps).
     ctrl_host_caps: u32,
+    /// Stable multi-volume table (Phase G): id -> (sectors, read_only).
+    volumes: std::collections::BTreeMap<u32, (u64, bool)>,
+    /// Network ports (Phase H): id -> mac.
+    ports: std::collections::BTreeMap<u32, [u8; 6]>,
+    /// Last VOLUME_ACK / PORT_ACK seen from the guest.
+    last_volume_ack: Option<(u32, i32)>,
+    last_port_ack: Option<(u32, i32)>,
 }
 
 impl VirtioEvioChannelCore {
@@ -192,6 +199,10 @@ impl VirtioEvioChannelCore {
             ctrl_caps: None,
             ctrl_last_op: None,
             ctrl_host_caps: crate::evio_ctrl::cap::ALL,
+            volumes: std::collections::BTreeMap::new(),
+            ports: std::collections::BTreeMap::new(),
+            last_volume_ack: None,
+            last_port_ack: None,
         }
     }
 
@@ -253,9 +264,13 @@ impl VirtioEvioChannelCore {
                 let agreed = caps & self.ctrl_host_caps;
                 self.send_ctrl(&CtrlMsg::Caps { caps: agreed, instance: 1 });
             }
+            CtrlMsg::VolumeAck { volume, status } => {
+                self.last_volume_ack = Some((volume, status));
+            }
+            CtrlMsg::PortAck { port, status } => {
+                self.last_port_ack = Some((port, status));
+            }
             CtrlMsg::DisplayAck { .. }
-            | CtrlMsg::VolumeAck { .. }
-            | CtrlMsg::PortAck { .. }
             | CtrlMsg::SnapshotAck { .. }
             | CtrlMsg::ResumeAck { .. }
             | CtrlMsg::StatsReply { .. }
@@ -264,6 +279,60 @@ impl VirtioEvioChannelCore {
             }
             _ => {}
         }
+    }
+
+    /// Phase G: register a volume in the stable table and announce VOLUME_ADD to the guest.
+    /// Returns false if the id is already present or the control plane is not negotiated.
+    pub fn volume_add(&mut self, volume: u32, sectors: u64, read_only: bool) -> bool {
+        if !self.ctrl_negotiated() || self.volumes.contains_key(&volume) {
+            return false;
+        }
+        self.volumes.insert(volume, (sectors, read_only));
+        self.send_ctrl(&crate::evio_ctrl::CtrlMsg::VolumeAdd { volume, sectors, read_only });
+        true
+    }
+
+    /// Phase G: remove a volume and announce VOLUME_REMOVE.
+    pub fn volume_remove(&mut self, volume: u32) -> bool {
+        if !self.ctrl_negotiated() || self.volumes.remove(&volume).is_none() {
+            return false;
+        }
+        self.send_ctrl(&crate::evio_ctrl::CtrlMsg::VolumeRemove { volume });
+        true
+    }
+
+    pub fn volumes(&self) -> &std::collections::BTreeMap<u32, (u64, bool)> {
+        &self.volumes
+    }
+
+    pub fn last_volume_ack(&self) -> Option<(u32, i32)> {
+        self.last_volume_ack
+    }
+
+    /// Phase H: register a network port and announce PORT_ADD.
+    pub fn port_add(&mut self, port: u32, mac: [u8; 6]) -> bool {
+        if !self.ctrl_negotiated() || self.ports.contains_key(&port) {
+            return false;
+        }
+        self.ports.insert(port, mac);
+        self.send_ctrl(&crate::evio_ctrl::CtrlMsg::PortAdd { port, mac });
+        true
+    }
+
+    pub fn port_remove(&mut self, port: u32) -> bool {
+        if !self.ctrl_negotiated() || self.ports.remove(&port).is_none() {
+            return false;
+        }
+        self.send_ctrl(&crate::evio_ctrl::CtrlMsg::PortRemove { port });
+        true
+    }
+
+    pub fn ports(&self) -> &std::collections::BTreeMap<u32, [u8; 6]> {
+        &self.ports
+    }
+
+    pub fn last_port_ack(&self) -> Option<(u32, i32)> {
+        self.last_port_ack
     }
 
     /// Install the per-VM wake callback (called by host reader threads on arrival).
@@ -671,6 +740,10 @@ impl VirtioDevice for VirtioEvioChannelCore {
         self.seq.clear();
         self.ctrl_caps = None;
         self.ctrl_last_op = None;
+        self.volumes.clear();
+        self.ports.clear();
+        self.last_volume_ack = None;
+        self.last_port_ack = None;
     }
     fn needs_host_poll(&self) -> bool {
         true
@@ -951,6 +1024,42 @@ mod tests {
         assert_eq!(d2.seq.get(&3).copied(), Some(1));
         // Truncated blob rejected.
         assert!(!d2.restore_state(&blob[..8]));
+    }
+
+    #[test]
+    fn ctrl_plane_volume_and_port_hotplug() {
+        use crate::evio_ctrl::{encode_frame, decode_frame, CtrlMsg, CH_CTRL};
+        let mut d = VirtioEvioChannelCore::new(ForwardTarget::Tcp("127.0.0.1:1".parse().unwrap()));
+        // Not negotiated yet: add/remove refused.
+        assert!(!d.volume_add(1, 4096, false));
+        assert!(!d.port_add(1, [0x52, 0x54, 0, 0, 0, 1]));
+        // HELLO -> CAPS
+        let (hb, hn) = encode_frame(CH_CTRL, &CtrlMsg::Hello { version: 1, caps: crate::evio_ctrl::cap::ALL });
+        let h = EvioHdr { magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0, channel: CH_CTRL, flags: 0, len: hn as u32, seq: 1, credit: BUF_ALLOC };
+        d.handle_guest_frame(h, &hb[..hn]);
+        assert!(d.ctrl_negotiated());
+        let _ = d.rx_pending.pop_front();
+        assert!(d.volume_add(2, 8192, true));
+        assert!(!d.volume_add(2, 8192, true), "duplicate id rejected");
+        let (_h, pl) = d.rx_pending.pop_front().unwrap();
+        assert_eq!(decode_frame(&pl).unwrap().1, CtrlMsg::VolumeAdd { volume: 2, sectors: 8192, read_only: true });
+        assert_eq!(d.volumes().get(&2), Some(&(8192, true)));
+        assert!(d.volume_remove(2));
+        let (_h, pl) = d.rx_pending.pop_front().unwrap();
+        assert_eq!(decode_frame(&pl).unwrap().1, CtrlMsg::VolumeRemove { volume: 2 });
+        assert!(d.volume_remove(2) == false);
+        assert!(d.port_add(4, [0x52, 0x54, 0, 0, 0, 9]));
+        let (_h, pl) = d.rx_pending.pop_front().unwrap();
+        assert_eq!(decode_frame(&pl).unwrap().1, CtrlMsg::PortAdd { port: 4, mac: [0x52, 0x54, 0, 0, 0, 9] });
+        // Guest ACKs are consumed into last_*_ack.
+        let (ab, an) = encode_frame(CH_CTRL, &CtrlMsg::VolumeAck { volume: 2, status: 0 });
+        let ah = EvioHdr { magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0, channel: CH_CTRL, flags: 0, len: an as u32, seq: 2, credit: BUF_ALLOC };
+        d.handle_guest_frame(ah, &ab[..an]);
+        assert_eq!(d.last_volume_ack(), Some((2, 0)));
+        let (pb, pn) = encode_frame(CH_CTRL, &CtrlMsg::PortAck { port: 4, status: -22 });
+        let ph = EvioHdr { magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0, channel: CH_CTRL, flags: 0, len: pn as u32, seq: 3, credit: BUF_ALLOC };
+        d.handle_guest_frame(ph, &pb[..pn]);
+        assert_eq!(d.last_port_ack(), Some((4, -22)));
     }
 
     #[test]
