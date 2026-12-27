@@ -82,6 +82,10 @@ pub struct VirtioEvioShmemCore {
     last_notify: Option<ShmemMsg>,
     notify_count: u64,
     sync_count: u64,
+    /// Window protocol v1 consumer state (g2h descriptors consumed / h2g posted).
+    win_consumed: u64,
+    win_posted: u64,
+    win_ready: bool,
 }
 
 impl VirtioEvioShmemCore {
@@ -94,7 +98,147 @@ impl VirtioEvioShmemCore {
             last_notify: None,
             notify_count: 0,
             sync_count: 0,
+            win_consumed: 0,
+            win_posted: 0,
+            win_ready: false,
         }
+    }
+
+    /// Initialise the frozen v1 window header in the shared window if it is not already
+    /// initialised (magic/version mismatch or zeroed). Keeps an existing valid header so a
+    /// file-backed window shared by two VMs is not reset on the second open.
+    pub fn init_window(&mut self) -> Result<(), i32> {
+        let Some(win) = &self.window else { return Err(E_NOENT) };
+        let g = win.lock().unwrap_or_else(|e| e.into_inner());
+        if g.ptr == 0 || g.len < HDR_LEN as u64 {
+            return Err(E_INVAL);
+        }
+        let base = g.ptr as *mut u8;
+        let cur = unsafe { std::slice::from_raw_parts(base, HDR_LEN) };
+        if WindowHeader::decode(cur).is_some() {
+            if let Some(mut h) = WindowHeader::decode(cur) {
+                if h.validate(g.len).is_ok() {
+                    h.flags |= WIN_F_HOST_READY;
+                    unsafe { std::ptr::copy_nonoverlapping(h.encode().as_ptr(), base, HDR_LEN) };
+                    drop(g);
+                    self.win_ready = true;
+                    return Ok(());
+                }
+            }
+        }
+        let Some(mut h) = WindowHeader::new_layout(g.len, 256, 0, g.file_backed) else {
+            return Err(E_INVAL);
+        };
+        h.flags |= WIN_F_HOST_READY;
+        let enc = h.encode();
+        unsafe { std::ptr::copy_nonoverlapping(enc.as_ptr(), base, HDR_LEN) };
+        drop(g);
+        self.win_ready = true;
+        Ok(())
+    }
+
+    /// Read the current window header (validated against the real window size).
+    pub fn window_header(&self) -> Option<WindowHeader> {
+        let win = self.window.as_ref()?;
+        let g = win.lock().unwrap_or_else(|e| e.into_inner());
+        if g.ptr == 0 || g.len < HDR_LEN as u64 {
+            return None;
+        }
+        let base = g.ptr as *const u8;
+        let cur = unsafe { std::slice::from_raw_parts(base, HDR_LEN) };
+        let h = WindowHeader::decode(cur)?;
+        h.validate(g.len).ok()?;
+        Some(h)
+    }
+
+    /// Consume up to `max` new guest->host descriptors from the window ring. Each consumed
+    /// descriptor is validated, marked DONE in place, its payload is returned (offset, len,
+    /// kind, seq, flags), and the ring tail/credit are advanced. Returns an empty vec when the
+    /// window is absent or the ring is empty.
+    pub fn consume_g2h(&mut self, max: usize) -> Vec<WindowDesc> {
+        let mut out = Vec::new();
+        let Some(win) = &self.window else { return out };
+        let g = win.lock().unwrap_or_else(|e| e.into_inner());
+        if g.ptr == 0 || g.len < HDR_LEN as u64 {
+            return out;
+        }
+        let base = g.ptr as *mut u8;
+        let cur = unsafe { std::slice::from_raw_parts(base, HDR_LEN) };
+        let Some(mut h) = WindowHeader::decode(cur) else { return out };
+        if h.validate(g.len).is_err() {
+            return out;
+        }
+        let entries = h.ring_entries;
+        let mut consumed = 0usize;
+        while h.g2h_tail != h.g2h_head && consumed < max {
+            let slot = ring_slot(h.g2h_tail, entries);
+            let off = h.g2h_ring_off + (slot as u64) * DESC_LEN as u64;
+            let raw = unsafe { std::slice::from_raw_parts(base.add(off as usize), DESC_LEN) };
+            let Some(mut d) = WindowDesc::decode(raw) else { break };
+            if d.validate(&h).is_err() {
+                d.status = E_INVAL;
+            } else if d.flags & DESC_F_HOST_OWNED == 0 {
+                d.status = E_INVAL;
+            } else {
+                d.status = E_OK;
+                d.flags |= DESC_F_DONE;
+            }
+            let enc = d.encode();
+            unsafe { std::ptr::copy_nonoverlapping(enc.as_ptr(), base.add(off as usize), DESC_LEN) };
+            h.g2h_tail = h.g2h_tail.wrapping_add(1);
+            h.g2h_credit = h.g2h_credit.saturating_add(d.len).min(h.data_len.min(u32::MAX as u64) as u32);
+            consumed += 1;
+            out.push(d);
+        }
+        if consumed > 0 {
+            let enc = h.encode();
+            unsafe { std::ptr::copy_nonoverlapping(enc.as_ptr(), base, HDR_LEN) };
+            self.win_consumed = self.win_consumed.wrapping_add(consumed as u64);
+        }
+        out
+    }
+
+    /// Post one host->guest descriptor into the window ring. Returns the sequence number on
+    /// success or a negative errno. The payload bytes must already be written at
+    /// `data_off + off` in the window.
+    pub fn post_h2g(&mut self, off: u64, len: u32, kind: u32, flags: u32) -> Result<u32, i32> {
+        let Some(win) = &self.window else { return Err(E_NOENT) };
+        let g = win.lock().unwrap_or_else(|e| e.into_inner());
+        if g.ptr == 0 || g.len < HDR_LEN as u64 {
+            return Err(E_INVAL);
+        }
+        let base = g.ptr as *mut u8;
+        let cur = unsafe { std::slice::from_raw_parts(base, HDR_LEN) };
+        let Some(mut h) = WindowHeader::decode(cur) else { return Err(E_INVAL) };
+        if h.validate(g.len).is_err() {
+            return Err(E_INVAL);
+        }
+        let d = WindowDesc::new(off, len, kind, h.h2g_head, flags);
+        d.validate(&h)?;
+        if WindowHeader::ring_full(h.h2g_head, h.h2g_tail, h.ring_entries) {
+            return Err(E_BUSY);
+        }
+        if len > h.h2g_credit {
+            return Err(E_NOSPC);
+        }
+        let slot = ring_slot(h.h2g_head, h.ring_entries);
+        let roff = h.h2g_ring_off + (slot as u64) * DESC_LEN as u64;
+        let enc = d.encode();
+        unsafe { std::ptr::copy_nonoverlapping(enc.as_ptr(), base.add(roff as usize), DESC_LEN) };
+        h.h2g_head = h.h2g_head.wrapping_add(1);
+        h.h2g_credit -= len;
+        let henc = h.encode();
+        unsafe { std::ptr::copy_nonoverlapping(henc.as_ptr(), base, HDR_LEN) };
+        drop(g);
+        self.win_posted = self.win_posted.wrapping_add(1);
+        Ok(d.seq)
+    }
+
+    pub fn win_consumed(&self) -> u64 {
+        self.win_consumed
+    }
+    pub fn win_posted(&self) -> u64 {
+        self.win_posted
     }
 
     pub fn base(&self) -> u64 {
@@ -163,6 +307,7 @@ impl VirtioDevice for VirtioEvioShmemCore {
                         OP_NOTIFY => {
                             self.last_notify = Some(m);
                             self.notify_count = self.notify_count.wrapping_add(1);
+                            let _ = self.consume_g2h(64);
                         }
                         OP_SYNC => {
                             if let Some(w) = &self.window {
@@ -213,6 +358,8 @@ impl VirtioDevice for VirtioEvioShmemCore {
         }
         w.u64(self.notify_count);
         w.u64(self.sync_count);
+        w.u64(self.win_consumed);
+        w.u64(self.win_posted);
         match &self.window {
             Some(win) => {
                 let g = win.lock().unwrap_or_else(|e| e.into_inner());
@@ -246,6 +393,7 @@ impl VirtioDevice for VirtioEvioShmemCore {
             Some(ShmemMsg { op, flags, offset, len })
         } else { None };
         let (Some(nc), Some(sc)) = (r.u64(), r.u64()) else { return false; };
+        let (Some(wc), Some(wp)) = (r.u64(), r.u64()) else { return false; };
         let Some(has_win) = r.bool() else { return false; };
         let win_data = if has_win {
             let Some(d) = r.bytes() else { return false; };
@@ -256,6 +404,8 @@ impl VirtioDevice for VirtioEvioShmemCore {
         self.last_notify = last_notify;
         self.notify_count = nc;
         self.sync_count = sc;
+        self.win_consumed = wc;
+        self.win_posted = wp;
         if let (Some(d), Some(win)) = (win_data, &self.window) {
             let g = win.lock().unwrap_or_else(|e| e.into_inner());
             if g.ptr != 0 && g.len as usize == d.len() {
@@ -702,5 +852,66 @@ mod window_proto_tests {
         let mut bad = h;
         bad.h2g_ring_off = bad.g2h_ring_off;
         assert_eq!(bad.validate(64 << 10), Err(E_INVAL));
+    }
+
+    #[test]
+    fn window_ring_consume_and_post() {
+        use std::sync::{Arc, Mutex};
+        let mut buf = vec![0u8; 64 << 10];
+        let win = Arc::new(Mutex::new(ShmemWindow {
+            ptr: buf.as_mut_ptr() as usize,
+            len: buf.len() as u64,
+            file_backed: false,
+        }));
+        let mut d = VirtioEvioShmemCore::new(0x1000_0000, buf.len() as u64, Some(win.clone()));
+        d.init_window().expect("window header initialised");
+        let h = d.window_header().expect("header readable");
+        assert_eq!(h.magic, WIN_MAGIC);
+        assert_eq!(h.version, WIN_VERSION);
+        assert_eq!(h.flags & WIN_F_HOST_READY, WIN_F_HOST_READY);
+        assert_eq!(h.ring_entries, 256);
+        assert_eq!(h.validate(buf.len() as u64), Ok(()));
+
+        // Re-init is idempotent and preserves the valid header.
+        d.init_window().unwrap();
+        let h2 = d.window_header().unwrap();
+        assert_eq!(h2.g2h_head, 0);
+
+        // Guest appends one descriptor to the g2h ring.
+        {
+            let mut g = win.lock().unwrap();
+            let base = g.ptr as *mut u8;
+            let mut h = WindowHeader::decode(unsafe { std::slice::from_raw_parts(base, HDR_LEN) }).unwrap();
+            let desc = WindowDesc::new(0x40, 0x100, KIND_FILE, 1, DESC_F_HOST_OWNED);
+            let off = h.g2h_ring_off + (ring_slot(h.g2h_head, h.ring_entries) as u64) * DESC_LEN as u64;
+            let enc = desc.encode();
+            unsafe { std::ptr::copy_nonoverlapping(enc.as_ptr(), base.add(off as usize), DESC_LEN) };
+            h.g2h_head = h.g2h_head.wrapping_add(1);
+            let henc = h.encode();
+            unsafe { std::ptr::copy_nonoverlapping(henc.as_ptr(), base, HDR_LEN) };
+            let _ = &mut g;
+        }
+        let got = d.consume_g2h(8);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].kind, KIND_FILE);
+        assert_eq!(got[0].status, E_OK);
+        assert!(got[0].flags & DESC_F_DONE != 0);
+        assert_eq!(d.win_consumed(), 1);
+        // Tail advanced and credit restored; second consume is empty.
+        let h3 = d.window_header().unwrap();
+        assert_eq!(h3.g2h_tail, 1);
+        assert_eq!(h3.g2h_credit, h3.data_len.min(u32::MAX as u64) as u32);
+        assert!(d.consume_g2h(8).is_empty());
+
+        // Host posts one h2g descriptor: head advances, credit decreases, ring-full rejected.
+        let seq = d.post_h2g(0x80, 0x200, KIND_EVRP, 0).unwrap();
+        assert_eq!(seq, 0);
+        let h4 = d.window_header().unwrap();
+        assert_eq!(h4.h2g_head, 1);
+        assert_eq!(h4.h2g_credit, h3.h2g_credit - 0x200);
+        assert_eq!(d.win_posted(), 1);
+        // Invalid descriptor (zero length / out of bounds) rejected.
+        assert_eq!(d.post_h2g(0, 0, KIND_FILE, 0), Err(E_INVAL));
+        assert_eq!(d.post_h2g(h4.data_len, 8, KIND_FILE, 0), Err(E_NOSPC));
     }
 }

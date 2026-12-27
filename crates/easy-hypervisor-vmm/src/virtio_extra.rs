@@ -399,6 +399,12 @@ pub(crate) fn build_evio_shmem_window(
             len: size,
             file_backed,
         }));
+        // Publish the frozen v1 window header (or keep an existing valid one for a shared
+        // file-backed window) and mark HOST_READY before the guest can map the window.
+        let mut probe = crate::virtio_evio_shmem::VirtioEvioShmemCore::new(start, size, Some(win.clone()));
+        probe
+            .init_window()
+            .map_err(|e| VmmError::Load(format!("[virtio.evio-shmem] window header init: {e}")))?;
         Ok((start, size, win))
     }
     #[cfg(not(unix))]
