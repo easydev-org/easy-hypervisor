@@ -209,6 +209,28 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 32（2026-12-27）— issue #2 收尾：BlissOS 2 vCPU rcu_preempt stall 根因（virtio-gpu BAR0 MMIO 陷阱）**：
+> - **根因**：ehyp 的 `virtio-gpu`/`virtio-vga` BAR0（8 MiB VGA VRAM）只有显式 `display.ramfb = true`
+>   才走 KVM RAM slot，默认是 MMIO 陷阱。Android-x86 6.1 早期启动用 `fbcon` 往 `0xC0000000`
+>   画字，每个字形存储都是一次 VM exit（trace 实测 1518 次 `EPT_MISCONFIG` + 1545 次 `kvm_mmio`
+>   写全落在 `0xc0000000..0xc0800000`），guest 在 KVM MMIO 模拟器里耗时数十秒到数百秒，跨 CPU
+>   协议（`smp_call_function_many_cond` / `text_poke` / RCU）在极端时间失真下失步，表现为
+>   `rcu_preempt detected stalls`、AP `mp=3` 且 vIRR 挂 `0xec`/`0xfc` 而宿主睡在
+>   `kvm_vcpu_block`。qemu 的 virtio-vga BAR0 本身就是真实 VRAM，所以 qemu `-smp 2` 5/5 正常。
+> - **对照证据**（同一 runner + 同一磁盘，`IPI shorthand broadcast: enabled` 出现时间）：
+>   MMIO 路径 98–436s（run 52024049400/52029267015），RAM-backed BAR0 2.6–3.3s
+>   （run 52035150159/52036233472 等）；BlissOS 2 vCPU 从 ~130–470s 到界面 / 偶发 stall 变成
+>   5/5 PASS ~35–40s。
+> - **修复**：`machine_pc.rs` 对 `DisplayDevice::VirtioGpu`/`VirtioVga` 默认给 BAR0 建 RAM slot
+>   （0xC0000000，8 MiB；另保留 0x80000000 备用窗），`display.ramfb` 仍作为 stdvga 的显式开关
+>   （stdvga 的 0xC0000000 slot 曾回归 SeaBIOS 客机与 OpenBSD efifb，维持原 aliased-LFB 路径）。
+> - **验证**：BlissOS 2 vCPU 单系统 5/5 PASS（run 52038158962/52038165920/52038172361/
+>   52038179059/52038185684，35.9–40.4s，无 rcu/soft-lockup）；全量 45 系统 run 52042521519
+>   47/47 全 success（含 `android/blissos` 35.6s PASS）。workspace tests 560 passed、
+>   release 0 warning、Windows check 通过、musl 静态构建通过。
+> - **清理**：删除 os-compat 的 `ab/*` 诊断分支与 `qemu-ab` 临时 workflow/脚本；BlissOS 清单
+>   `vcpus = 2`（bake 驱动同步）。
+>
 > **Round 31（2026-12-26）— issue #2 收尾：Solaris 11.4 完整安装/登录、solaris smoke、全量 45/45**：
 > - **Solaris 11.4 安装到登录**：在重建后的 kvmdev-async pod 中用 `xhci=true` + `stdvga@0:1.0`
 >   + AHCI 磁盘运行 `sol-11_4-text-x86.iso`（md5 `20489697e97bdcf14ff0c25de1b4cfda`），安装器经

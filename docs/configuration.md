@@ -149,7 +149,7 @@ width = 1024
 height = 768
 vga_compat = false               # force virtio-gpu class 0x0300 (BlissOS/Android, macOS)
 vgabios = "/usr/share/seabios/vgabios-stdvga.bin"   # optional stdvga ROM override
-ramfb = false                    # back the display linear framebuffer with KVM RAM (macOS WindowServer)
+ramfb = false                    # stdvga only: back the linear framebuffer with KVM RAM (virtio-gpu/virtio-vga do this by default, like qemu)
 sercon = false                   # also add the OVMF serial console next to graphics
 
 # ---- network ----
@@ -265,7 +265,7 @@ mperf_fix = true                 # IA32_MPERF/APERF RDMSR fix-up
 work_dir = "/tmp/ehyp/macos"
 [display]
 device = "virtio-vga"            # unified virtio-gpu device with class 0x0300 + VGA option ROM
-ramfb = true                     # RAM-backed 8 MiB BAR0 VRAM (no MMIO trap per pixel write)
+ramfb = true                     # RAM-backed 8 MiB BAR0 VRAM (already the default for virtio-vga; kept explicit here)
 sercon = true
 width = 1920
 height = 1080
