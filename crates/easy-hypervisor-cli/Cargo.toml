@@ -45,7 +45,7 @@ serde_json = { workspace = true }
 libc = "0.2"
 tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util"] }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 seccompiler = "0.5"
 
 [target.'cfg(windows)'.dependencies]

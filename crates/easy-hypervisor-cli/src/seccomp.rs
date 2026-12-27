@@ -1,4 +1,4 @@
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod imp {
     //! Optional seccomp syscall filter for the VM process (opt-in, default OFF).
     //!
@@ -98,14 +98,14 @@ mod imp {
         flag || std::env::var_os("EASY_HYPERVISOR_SECCOMP").is_some()
     }
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) use imp::{install_default_filter, requested};
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn requested(flag: bool) -> bool {
     flag
 }
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn install_default_filter() -> Result<(), String> {
-    Err("seccomp is Linux-only; not available on Windows".into())
+    Err("seccomp is Linux-only; not available on this host".into())
 }

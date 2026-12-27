@@ -1,4 +1,4 @@
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod imp {
     //! Opt-in worker sandbox for the `run` VM process (`[sandbox] strict = true`).
     //!
@@ -293,16 +293,16 @@ mod imp {
         Ok(())
     }
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) use imp::apply;
-#[cfg(all(unix, test))]
+#[cfg(all(target_os = "linux", test))]
 pub(crate) use imp::landlock_abi;
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn apply(_config: &easy_hypervisor_config::MachineConfig) -> Result<(), String> {
     Err("sandbox.strict requires Linux Landlock/seccomp; not available on Windows (set [sandbox] strict = false)".into())
 }
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::imp::*;
     use super::*;

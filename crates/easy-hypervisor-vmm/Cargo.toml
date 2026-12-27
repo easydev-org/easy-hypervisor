@@ -173,11 +173,13 @@ openh264 = { version = "0.9", optional = true }
 opus = { version = "0.4", optional = true }
 # core infrastructure: the async runtime + reactor behind the vCPU event loop. NOT optional.
 tokio = { version = "1", features = ["rt", "time", "sync", "net", "io-util", "macros"] }
-# Linux/KVM-only dependencies: the KVM backend, io_uring block I/O and eventfd/ioctl helpers.
+# Unix (Linux, macOS) platform shims.
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
+# Linux/KVM-only dependencies: the KVM backend, io_uring block I/O and eventfd/ioctl helpers.
+[target.'cfg(target_os = "linux")'.dependencies]
 kvm-ioctls = { workspace = true }
 kvm-bindings = { workspace = true }
-libc = "0.2"
 vmm-sys-util = { workspace = true }
 io-uring = { version = "0.7.17", default-features = false }
 # Windows Hypervisor Platform (WHPX) backend.

@@ -178,7 +178,7 @@ impl Msrs {
 // KVM conversions: reinterpret the POD mirrors to/from kvm_bindings at the ioctl boundary.
 // Kept behind `kvm` so the neutral types above pull in no kvm-bindings/std on easyos.
 // ============================================================================================
-#[cfg(all(feature = "kvm", unix, target_arch = "x86_64"))]
+#[cfg(all(feature = "kvm", target_os = "linux", target_arch = "x86_64"))]
 mod kvm_conv {
     use super::*;
 
@@ -306,7 +306,7 @@ mod kvm_conv {
     }
 }
 
-#[cfg(all(feature = "kvm", unix, target_arch = "x86_64"))]
+#[cfg(all(feature = "kvm", target_os = "linux", target_arch = "x86_64"))]
 pub use kvm_conv::msrs_to_kvm;
 
 #[cfg(test)]

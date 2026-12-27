@@ -8,7 +8,7 @@
 //! interrupt_status so the guest's ISR drains rather than treating it as spurious).
 
 use crate::RawFd;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -64,10 +64,10 @@ impl GuestMem for WorkerMem {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use crate::virtio_ring::{Desc, Ring, QUEUE_MAX};
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const SECTOR: u64 = 512;
 
 #[derive(Clone, Copy, Default)]
@@ -205,7 +205,7 @@ impl BlkWorker {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn spawn(
     mem: Arc<GuestMemoryMmap>,
     fd_buf: RawFd,
@@ -217,7 +217,7 @@ pub fn spawn(
     spawn_with_dma(mem, fd_buf, fd_dir, notify_fd, shared, irq_fd, None)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub fn spawn(
     _mem: Arc<GuestMemoryMmap>,
     _fd_buf: RawFd,
@@ -235,7 +235,7 @@ pub fn spawn(
 /// Like [`spawn`] but with an optional IOMMU translator for devices behind a virtio-iommu. All DMA
 /// addresses in the queue (rings, descriptors, data buffers) are translated through `dma` before
 /// guest memory is touched.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn spawn_with_dma(
     mem: Arc<GuestMemoryMmap>,
     fd_buf: RawFd,
@@ -257,7 +257,7 @@ pub fn spawn_with_dma(
 /// Windows: the dedicated worker is io_uring-based (Linux-only), so the caller keeps the
 /// synchronous virtio-blk path. This returns an unusable-worker error; callers log and fall back
 /// to the in-device synchronous service path, which is fully functional.
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub fn spawn_with_dma(
     _mem: Arc<GuestMemoryMmap>,
     _fd_buf: RawFd,
@@ -277,7 +277,7 @@ pub fn spawn_with_dma(
 /// Reap ready completions only (no new submissions): used by the snapshot quiesce path. Posts
 /// the used-ring entries for the completed requests so guest RAM is consistent before a snapshot
 /// or migration stop-and-copy.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn reap_completions<M: GuestMem>(
     mem: &M,
     ring: &mut io_uring::IoUring,
@@ -308,7 +308,7 @@ fn reap_completions<M: GuestMem>(
 /// backend process: reap ready CQEs, collect the guest's available chains, submit non-blocking
 /// overlapped I/O, serve non-overlappable chains inline, and return true when any used-ring entry
 /// was posted this pass.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn service_ring<M: GuestMem>(
     mem: &M,
@@ -468,7 +468,7 @@ fn service_ring<M: GuestMem>(
     posted
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn worker_main(
     mem_plain: Arc<GuestMemoryMmap>,
     fd_buf: RawFd,
@@ -691,7 +691,7 @@ fn worker_main(
 /// Small single-chain request fast path: a read/write of <= 64 KiB with contiguous guest buffers
 /// goes straight through pread/pwrite into guest memory, bypassing io_uring submission overhead.
 /// Returns the used-ring length, or None to fall back to the io_uring path.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn inline_small_io<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> Option<u32> {
     if chain.len() < 3 {
         return None;
@@ -742,7 +742,7 @@ fn inline_small_io<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> Option<u3
 }
 
 /// Serve a non-overlappable chain synchronously via pread/pwrite; return used length.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn inline_complete<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> u32 {
     if chain.len() < 2 {
         return 0;
@@ -798,6 +798,50 @@ fn inline_complete<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> u32 {
 }
 
 
+
+/// Non-Linux: the P5 device-process backend is Linux-only (memfd + io_uring + fork); this
+/// zero-sized placeholder keeps the type names compiling and `spawn_process` reports Unsupported.
+#[cfg(not(target_os = "linux"))]
+pub struct BackendProc {
+    pub pid: i32,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl BackendProc {
+    pub fn ctrl_used_seq(&self) -> u32 { 0 }
+    pub fn ctrl_acked_seq(&self) -> u32 { 0 }
+    pub fn completion_pending(&self) -> bool { false }
+    pub fn ack_completions(&self) {}
+    pub fn notify_fd(&self) -> RawFd { -1 }
+    pub fn set_direct_irq_fd(&self, _fd: RawFd) {}
+    pub fn set_geometry_packed(&self, _size: u16, _desc: u64, _avail: u64, _used: u64, _ready: bool, _packed: bool) {}
+    pub fn set_geometry(&self, _size: u16, _desc: u64, _avail: u64, _used: u64, _ready: bool) {}
+    pub fn completion_signal(&self) -> crate::defer::EventSignal { crate::defer::EventSignal::new() }
+    pub fn quiesce(&self, _timeout: std::time::Duration) -> bool { true }
+    pub fn unquiesce(&self) {}
+    pub fn parked_packed_cursors(&self) -> (u16, bool, u16, bool) { (0, false, 0, false) }
+    pub fn set_packed_cursors(&self, _avail_idx: u16, _avail_wrap: bool, _used_idx: u16, _used_wrap: bool) {}
+    pub fn kick_fd(&self) -> Option<RawFd> { None }
+}
+
+/// Non-Linux placeholder: always reports Unsupported (callers fall back to the thread worker or the
+/// synchronous device path).
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_process(
+    _mem: Arc<GuestMemoryMmap>,
+    _regions: &[(u64, u64, u64, RawFd, u64)],
+    _fd_buf: RawFd,
+    _fd_dir: Option<RawFd>,
+    _notify_fd: RawFd,
+    _shared: Arc<Shared>,
+    _irq_fd: RawFd,
+) -> std::io::Result<BackendProc> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "virtio-blk device-process backend is Linux-only",
+    ))
+}
+
 // ---- P5 device-process isolation: virtio-blk backend child process -----------------------------
 //
 // The io_uring worker can run in a dedicated child process (`ehyp blk-backend`) instead of a thread
@@ -806,7 +850,7 @@ fn inline_complete<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> u32 {
 // regions which it maps at the SAME host virtual addresses as the parent (MAP_SHARED) so the ring
 // and descriptor pointers stay valid. The parent keeps the transport, MSI-X and interrupt path;
 // the child only serves virtqueue requests.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub struct BackendProc {
     pub pid: libc::pid_t,
     sock: RawFd,
@@ -819,13 +863,13 @@ pub struct BackendProc {
     io_thread: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 unsafe impl Send for BackendProc {}
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 unsafe impl Sync for BackendProc {}
 
 /// Shared control page between the parent and the backend child (MAP_SHARED memfd).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Default)]
 pub struct BackendCtrl {
@@ -849,10 +893,10 @@ pub struct BackendCtrl {
     pub parked_used_wrap: std::sync::atomic::AtomicI32,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const CTL_PAGE: usize = 4096;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl BackendProc {
     fn ctrl(&self) -> &BackendCtrl {
         // SAFETY: ctrl_ptr is a live MAP_SHARED mapping of one page for the BackendProc lifetime.
@@ -937,7 +981,7 @@ impl BackendProc {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for BackendProc {
     fn drop(&mut self) {
         // Ask the child to quit, then terminate it as a backstop.
@@ -964,13 +1008,13 @@ impl Drop for BackendProc {
 
 /// Guest-RAM view for the backend child: maps the parent's shared memfd regions at the same host
 /// addresses, so GPA -> host is a fixed table lookup (no per-access mmap).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct SharedRam {
     /// (gpa, len, host_addr)
     regions: Vec<(u64, u64, u64)>,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl SharedRam {
     fn host_of(&self, gpa: u64, len: usize) -> Option<*mut u8> {
         for &(g, l, h) in &self.regions {
@@ -982,7 +1026,7 @@ impl SharedRam {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl GuestMem for SharedRam {
     fn write_u64(&self, gpa: u64, value: u64) -> Result<(), HvError> {
         self.write_bytes(gpa, &value.to_le_bytes())
@@ -1025,7 +1069,7 @@ impl GuestMem for SharedRam {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn read_full_msg(fd: RawFd, buf: &mut [u8], fds: &mut Vec<RawFd>) -> std::io::Result<usize> {
     loop {
         let (n, got) = crate::ipc_fd::recv_fds(fd, buf)?;
@@ -1034,10 +1078,16 @@ fn read_full_msg(fd: RawFd, buf: &mut [u8], fds: &mut Vec<RawFd>) -> std::io::Re
     }
 }
 
+/// Non-Linux: no device-process backend.
+#[cfg(not(target_os = "linux"))]
+pub fn run_backend_process() -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "blk-backend is Linux-only"))
+}
+
 /// Spawn the virtio-blk backend in a child process (`ehyp blk-backend`). The child receives the
 /// disk fds, guest-kick/notify eventfds, control page and guest-RAM memfds over `sockpair`, maps
 /// the guest RAM at the parent's addresses, then runs the shared io_uring pass loop.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn spawn_process(
     mem: Arc<GuestMemoryMmap>,
     regions: &[(u64, u64, u64, RawFd, u64)], // (gpa, len, parent host, fd, fd_offset)
@@ -1200,7 +1250,7 @@ pub fn spawn_process(
 
 /// Child entry point (`ehyp blk-backend`): read the init datagram from fd 3, map guest RAM at the
 /// parent's addresses, then run the shared io_uring loop with geometry from the control socket.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn run_backend_process() -> std::io::Result<()> {
     let sock = 3 as RawFd;
     let mut buf = vec![0u8; 4096];

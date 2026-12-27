@@ -90,16 +90,21 @@ pub fn recv_fds(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, Vec<RawFd>)> {
 pub fn seqpacket_pair() -> io::Result<(RawFd, RawFd)> {
     let mut sv = [0i32; 2];
     // SAFETY: sv is a valid 2-element array; socketpair fills it on success.
-    let rc = unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-            0,
-            sv.as_mut_ptr(),
-        )
-    };
+    #[cfg(target_os = "linux")]
+    let ty = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let ty = libc::SOCK_SEQPACKET;
+    let rc = unsafe { libc::socketpair(libc::AF_UNIX, ty, 0, sv.as_mut_ptr()) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    for fd in sv {
+        // SAFETY: fd is a fresh socket; set close-on-exec like Linux SOCK_CLOEXEC.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
     }
     Ok((sv[0], sv[1]))
 }

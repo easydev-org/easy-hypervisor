@@ -55,7 +55,7 @@ pub struct Devices {
     /// Gated behind EASY_HYPERVISOR_INPUT because the guest kernel must have CONFIG_VIRTIO_INPUT to bind them.
     /// virtio-balloon, when machine.balloon. Holds the RAM host base for madvise.
     /// TPM 2.0 TIS over MMIO, when machine.tpm. Relays TPM commands to an external swtpm socket.
-    #[cfg(all(feature = "dev-tpm", unix))]
+    #[cfg(all(feature = "dev-tpm", target_os = "linux"))]
     pub(crate) tpm: Option<super::tpm_tis::TpmTis>,
     /// A block device hot-added at runtime on slot 6 (machine.hotplug reserves the ACPI slot).
     /// Shared queue of VNC input events (key/pointer) drained into the input devices each loop.
@@ -1174,7 +1174,7 @@ impl Devices {
             self.advance_hpet(ctx);
         }
         // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off).
-        #[cfg(all(feature = "dev-tpm", unix))]
+        #[cfg(all(feature = "dev-tpm", target_os = "linux"))]
         if let Some(t) = self.tpm.as_mut() {
             if std::mem::take(&mut t.deassert) {
                 self.inject_irq(TPM_TIS_GSI, false, ctx);

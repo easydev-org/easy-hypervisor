@@ -20,18 +20,20 @@ pub use crate::RawFd;
 
 /// Flags accepted by [`EventFd::new`]. On Unix these are passed to `eventfd(2)`; on Windows the
 /// event object is always non-blocking on read (try-read) and close-on-exec is implicit.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub const EFD_NONBLOCK: i32 = libc::EFD_NONBLOCK;
+#[cfg(target_os = "macos")]
+pub const EFD_NONBLOCK: i32 = 2;
 #[cfg(windows)]
 pub const EFD_NONBLOCK: i32 = 0;
 
-// ---- Unix: real eventfd (via vmm-sys-util) ------------------------------------------------
-#[cfg(unix)]
+// ---- Linux: real eventfd (via vmm-sys-util) ------------------------------------------------
+#[cfg(target_os = "linux")]
 pub struct EventFd {
     inner: vmm_sys_util::eventfd::EventFd,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl EventFd {
     pub fn new(flags: i32) -> std::io::Result<Self> {
         Ok(EventFd {
@@ -58,6 +60,107 @@ impl EventFd {
             <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(d)
         };
         Ok(EventFd { inner })
+    }
+}
+
+// ---- macOS: pipe-backed event (eventfd is Linux-only) --------------------------------------
+// Same surface as the Linux EventFd: write() writes an 8-byte counter to the write end and read()
+// drains the 8-byte counter from the read end; `as_raw_fd` returns the readable end so tokio's
+// AsyncFd / poll can await it. Semantics are edge/counter-like (coalesced wakeups), matching the
+// eventfd contract the device model relies on.
+#[cfg(target_os = "macos")]
+pub struct EventFd {
+    r: RawFd,
+    w: RawFd,
+}
+
+#[cfg(target_os = "macos")]
+impl EventFd {
+    pub fn new(_flags: i32) -> std::io::Result<Self> {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: fds is a valid 2-element array; pipe fills it or returns -1.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for fd in fds {
+            // SAFETY: fd is a fresh pipe end; fcntl sets non-blocking + close-on-exec.
+            unsafe {
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                let fdfl = libc::fcntl(fd, libc::F_GETFD);
+                libc::fcntl(fd, libc::F_SETFD, fdfl | libc::FD_CLOEXEC);
+            }
+        }
+        Ok(EventFd { r: fds[0], w: fds[1] })
+    }
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.r
+    }
+    pub fn write(&self, v: u64) -> std::io::Result<()> {
+        if v == 0 {
+            return Ok(());
+        }
+        let buf = v.to_ne_bytes();
+        // SAFETY: w is our owned write end; 8-byte write fits the pipe buffer.
+        let n = unsafe { libc::write(self.w, buf.as_ptr() as *const _, 8) };
+        if n == 8 {
+            Ok(())
+        } else if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+            Ok(()) // coalesced wakeup, like a saturated eventfd
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    pub fn try_read(&self) -> std::io::Result<u64> {
+        let mut buf = [0u8; 8];
+        // SAFETY: r is our owned read end; 8-byte read into a local buffer.
+        let n = unsafe { libc::read(self.r, buf.as_mut_ptr() as *mut _, 8) };
+        if n == 8 {
+            Ok(u64::from_ne_bytes(buf))
+        } else if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock {
+            Ok(0)
+        } else if n == 0 {
+            Ok(0)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    pub fn read(&self) -> std::io::Result<u64> {
+        loop {
+            match self.try_read() {
+                Ok(0) => {
+                    // Wait for readability (poll), then retry; handles spurious wakeups.
+                    let mut pfd = libc::pollfd { fd: self.r, events: libc::POLLIN, revents: 0 };
+                    // SAFETY: pfd is valid for the call; poll only reads/writes it.
+                    unsafe { libc::poll(&mut pfd, 1, -1) };
+                }
+                other => return other,
+            }
+        }
+    }
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        // SAFETY: r/w are live fds; dup returns new owned fds.
+        let r = unsafe { libc::dup(self.r) };
+        let w = unsafe { libc::dup(self.w) };
+        if r < 0 || w < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(EventFd { r, w })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for EventFd {
+    fn drop(&mut self) {
+        // SAFETY: r/w are owned fds; close them (avoid double close if they alias).
+        unsafe {
+            if self.r >= 0 {
+                libc::close(self.r);
+            }
+            if self.w >= 0 && self.w != self.r {
+                libc::close(self.w);
+            }
+        }
     }
 }
 
@@ -446,11 +549,19 @@ pub fn sync_mapped_range(addr: usize, len: usize) {
 }
 
 /// Fill `buf` with OS randomness.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn fill_random(buf: &mut [u8]) -> bool {
     // SAFETY: buf is a valid writable slice for the call.
     let n = unsafe { libc::getrandom(buf.as_mut_ptr() as *mut _, buf.len(), 0) };
     n == buf.len() as isize
+}
+
+/// Fill `buf` with OS randomness (macOS arc4random_buf never fails).
+#[cfg(target_os = "macos")]
+pub fn fill_random(buf: &mut [u8]) -> bool {
+    // SAFETY: buf is a valid writable slice for the call.
+    unsafe { libc::arc4random_buf(buf.as_mut_ptr() as *mut _, buf.len()) };
+    true
 }
 
 /// Fill `buf` with OS randomness (BCryptGenRandom, system-preferred RNG).
@@ -545,7 +656,7 @@ impl vm_memory::ReadVolatile for FileVolatile {
 // ---- EventFd ownership from a raw descriptor/handle ----------------------------------------
 
 /// Wrap a freshly duplicated/owned raw event descriptor as an [`EventFd`] (takes ownership).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn event_from_raw(raw: RawFd) -> std::io::Result<EventFd> {
     if raw < 0 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid fd"));
@@ -555,6 +666,22 @@ pub fn event_from_raw(raw: RawFd) -> std::io::Result<EventFd> {
         <vmm_sys_util::eventfd::EventFd as std::os::unix::io::FromRawFd>::from_raw_fd(raw)
     };
     Ok(EventFd { inner })
+}
+
+/// macOS: wrap a raw fd. `raw` is the readable end; the write end is a dup of it (a pipe created
+/// by `EventFd::new` is normally used directly; this path exists for the vhost-user/kvm-key
+/// registration sites, which are inert on macOS since there is no KVM ioeventfd).
+#[cfg(target_os = "macos")]
+pub fn event_from_raw(raw: RawFd) -> std::io::Result<EventFd> {
+    if raw < 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid fd"));
+    }
+    // SAFETY: raw is a live fd; dup gives an owned second descriptor.
+    let w = unsafe { libc::dup(raw) };
+    if w < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(EventFd { r: raw, w })
 }
 
 /// Wrap a freshly duplicated/owned raw event handle as an [`EventFd`] (takes ownership).

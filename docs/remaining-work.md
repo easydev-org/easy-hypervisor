@@ -1114,7 +1114,14 @@ P0 平台层（三 OS 可编译）
 （HVF: 仅保留 HVF-x86 可选；HVF-arm 不做）
 ```
 
-### P0 — 平台原语与依赖（让三 OS 都能编译）
+### P0 — 平台原语与依赖（让三 OS 都能编译）【2026-12-27 已完成第一版】
+- 已完成（提交见 git log）：`Cargo.toml` KVM/io_uring/vmm-sys-util 依赖收紧到 `target_os = "linux"`；
+  `sys.rs` 新增 macOS `EventFd`（pipe）、`fill_random`（arc4random_buf）、`event_from_raw`/`EFD_NONBLOCK`；
+  `hv_kvm`/`arch::aarch64::kvm`/vhost-kernel/vhost-user/io_uring/virtio_fs/9p/TPM/disk fallocate/landlock/
+  seccomp/CLI 全部按 `target_os = "linux"` 门控，非 Linux 走 fallback（同步 blk、无 vhost、无 memfd）。
+  验证：`cargo check --target aarch64-apple-darwin` 与 `x86_64-apple-darwin`（`--no-default-features
+  --features "<除 ctrl-h264/ctrl-opus 外全部>"`）通过、`x86_64-pc-windows-gnu` 通过、Linux workspace
+  测试全过（477 passed）。剩余：macOS 上 TCG 的端到端启动测试（CI）、ctrl-h264/opus C 依赖的 macOS 构建。
 - `Cargo.toml`：`kvm-ioctls`/`kvm-bindings`/`vmm-sys-util`/`io-uring` 从 `cfg(unix)` 收紧为
   `cfg(target_os = "linux")`；`hv_kvm.rs`/`arch/aarch64/kvm.rs` 的 KVM 模块对应改 cfg；
 - `sys.rs` 增加 `cfg(target_os = "macos")` 实现：`EventFd`（pipe）、`fill_random`（arc4random_buf）、

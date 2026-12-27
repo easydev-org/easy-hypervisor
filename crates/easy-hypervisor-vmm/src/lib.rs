@@ -50,7 +50,7 @@ pub type RawFd = isize;
 pub mod sys;
 pub mod hv;
 pub mod hv_easyos;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod hv_kvm;
 /// SCM_RIGHTS fd-passing helpers for the device-process isolation boundary (P5).
 #[cfg(unix)]
@@ -190,7 +190,7 @@ pub mod snapshot;
 pub mod migration;
 #[cfg(unix)]
 pub mod tap;
-#[cfg(all(feature = "dev-tpm", unix))]
+#[cfg(all(feature = "dev-tpm", target_os = "linux"))]
 pub mod tpm_tis;
 pub mod uart8250;
 #[cfg(feature = "dev-virtio-balloon")]
@@ -213,11 +213,11 @@ pub mod virtio_pci_common; // unified virtio-mmio device trait + registry
 pub mod virtio_core;
 pub mod guest_mem;
 pub mod slirp;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod vhost_user;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod vhost_kernel;
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub mod vhost_user {
     //! Windows: vhost-user is a Unix-socket protocol and is not implemented here. The constants
     //! are re-exported so the virtio-iommu core (which can still report IOTLB updates) compiles.
@@ -227,7 +227,7 @@ pub mod vhost_user {
     pub const VHOST_ACCESS_WO: u8 = 0x2;
     pub const VHOST_ACCESS_RW: u8 = 0x3;
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod virtio_vhost_user;
 pub mod virtio_extra;
 #[cfg(feature = "dev-virtio-rng")]
@@ -239,10 +239,10 @@ pub mod virtio_vsock;
 #[cfg(feature = "dev-virtio-scsi")]
 pub mod virtio_scsi;
 #[cfg(feature = "dev-virtio-9p")]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod virtio_9p;
 #[cfg(feature = "dev-virtio-fs")]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod virtio_fs;
 #[cfg(feature = "dev-virtio-pmem")]
 pub mod virtio_pmem;
@@ -678,23 +678,22 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
     ranges: &[(GuestAddress, usize)],
 ) -> Result<(Arc<GuestMemoryMmap>, Arc<crate::guest_mem::VmMemoryMap>), VmmError> {
     use easy_hypervisor_config::MemoryBackend;
-    #[cfg(unix)]
     let total: u64 = ranges.iter().map(|(_, l)| *l as u64).sum();
     let mut memfd_for_map: Option<crate::RawFd> = None;
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     let _ = &mut memfd_for_map;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let effective_backend = match config.memory.backend {
         MemoryBackend::Anonymous if config.sandbox.device_process => MemoryBackend::Memfd,
         b => b,
     };
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     let effective_backend = config.memory.backend;
     let mem: GuestMemoryMmap = match effective_backend {
         MemoryBackend::Anonymous => GuestMemoryMmap::from_ranges(ranges)
             .map_err(|e| VmmError::Memory(e.to_string()))?,
         MemoryBackend::Memfd => {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             {
                 // qemu memory-backend-memfd: anonymous shared memory file with a name, MAP_SHARED.
                 let name = std::ffi::CString::new("easy-hypervisor-guest-ram").unwrap();
@@ -732,16 +731,16 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
                 memfd_for_map = if keep >= 0 { Some(keep) } else { None };
                 m
             }
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             {
-                // No memfd on Windows: anonymous private RAM (semantically equivalent for an
+                // No memfd on Windows/macOS: anonymous private RAM (semantically equivalent for an
                 // in-process VMM; the backing handle is not exposed through SET_MEM_TABLE).
                 GuestMemoryMmap::from_ranges(ranges)
                     .map_err(|e| VmmError::Memory(e.to_string()))?
             }
         }
         MemoryBackend::Hugetlbfs => {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             {
                 // Map from the hugetlbfs pool. Requires `nr_hugepages` reserved by the host; guest RAM is
                 // rounded up to 2 MiB (hugepage size) so the mapping is valid.
@@ -778,10 +777,10 @@ pub(crate) fn allocate_guest_memory_ranges_with_map(
                 let _ = std::fs::remove_file(&p);
                 m
             }
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             {
                 return Err(VmmError::Memory(
-                    "memory backend hugetlbfs is Linux-only; use \"anonymous\" on Windows".into(),
+                    "memory backend hugetlbfs is Linux-only; use \"anonymous\" on this host".into(),
                 ));
             }
         }
@@ -841,7 +840,7 @@ pub(crate) fn apply_memory_policy(host_base: usize, len: u64) {
     if host_base == 0 || len == 0 {
         return;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     unsafe {
         // SAFETY: host_base/len describe the guest RAM mmap owned by the VM (valid for its lifetime);
         // madvise only advises the kernel on that range and cannot move or free it.
@@ -852,7 +851,7 @@ pub(crate) fn apply_memory_policy(host_base: usize, len: u64) {
             tracing::debug!(len_mib = len >> 20, "guest RAM: MADV_HUGEPAGE unavailable (4K pages)");
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = host_base;
         let _ = len;
@@ -1032,13 +1031,13 @@ pub(crate) fn open_hypervisor(
             }
         }
         easy_hypervisor_config::HypervisorKind::Kvm => {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             {
                 let hv = crate::hv_kvm::KvmHv::open_with_mperf(config.mperf_fix)
                     .map_err(|e| VmmError::Kvm(e.to_string()))?;
                 Ok(Arc::new(hv))
             }
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             {
                 let _ = config;
                 Err(VmmError::Kvm(

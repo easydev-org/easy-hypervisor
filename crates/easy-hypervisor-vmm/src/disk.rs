@@ -88,7 +88,7 @@ impl RawDisk {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn reopen_direct(file: &File) -> Option<File> {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
@@ -101,7 +101,7 @@ impl RawDisk {
             .open(real)
             .ok()
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     fn reopen_direct(_file: &File) -> Option<File> {
         // O_DIRECT is a Linux open flag; Windows uses FILE_FLAG_NO_BUFFERING.
         None
@@ -128,17 +128,17 @@ impl Disk for RawDisk {
     fn sync(&mut self) -> std::io::Result<()> {
         self.file.sync_data()
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn raw_fd(&self) -> Option<crate::RawFd> {
         use std::os::unix::io::AsRawFd;
         Some(self.file.as_raw_fd())
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn raw_fd_direct(&self) -> Option<crate::RawFd> {
         use std::os::unix::io::AsRawFd;
         self.file_direct.as_ref().map(|f| f.as_raw_fd())
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn discard(&mut self, offset: u64, len: u64) -> std::io::Result<()> {
         use std::os::unix::io::AsRawFd;
         // FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE; failure is ignored by the caller (advisory).

@@ -94,7 +94,7 @@ pub(crate) fn build_scsi_core(
 
 /// Build the virtio-9p core from `[virtio.9p]` (shared by the PCI and MMIO transports).
 #[cfg(feature = "dev-virtio-9p")]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn build_9p_core(
     config: &MachineConfig,
 ) -> Result<crate::virtio_9p::Virtio9pCore, VmmError> {
@@ -136,7 +136,7 @@ pub(crate) fn build_snd_core(
 
 /// Build the virtio-fs core from `[virtio.fs]` (shared by the PCI and MMIO transports).
 #[cfg(feature = "dev-virtio-fs")]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn build_fs_core(
     config: &MachineConfig,
 ) -> Result<crate::virtio_fs::VirtioFsCore, VmmError> {
@@ -172,7 +172,7 @@ fn extra_mem_window(config: &MachineConfig, size: u64) -> Result<u64, VmmError> 
 
 /// Build the virtio-pmem core and map its backing file as a KVM memory region.
 #[cfg(feature = "dev-virtio-pmem")]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn build_pmem_pci(
     config: &MachineConfig,
     vm: &std::sync::Arc<dyn crate::hv::Vm>,
@@ -232,7 +232,7 @@ pub(crate) fn build_pmem_pci(
     )))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn build_pmem_pci(_config: &MachineConfig, _vm: &std::sync::Arc<dyn crate::hv::Vm>, _gsi: u32) -> Result<Box<dyn PciDevice>, VmmError> {
     Err(VmmError::Load("[virtio.pmem] is Linux-only (file mmap into guest memory)".into()))
 }
@@ -240,7 +240,7 @@ pub(crate) fn build_pmem_pci(_config: &MachineConfig, _vm: &std::sync::Arc<dyn c
 
 /// Build the virtio-mem core with its own mmap'd region and KVM slot plug/unplug callback.
 #[cfg(feature = "dev-virtio-mem")]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn build_mem_pci(
     config: &MachineConfig,
     vm: &std::sync::Arc<dyn crate::hv::Vm>,
@@ -307,14 +307,14 @@ pub(crate) fn build_mem_pci(
     Ok(Box::new(crate::virtio_core::VirtioPci::new(core, gsi)))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn build_mem_pci(_config: &MachineConfig, _vm: &std::sync::Arc<dyn crate::hv::Vm>, _gsi: u32) -> Result<Box<dyn PciDevice>, VmmError> {
     Err(VmmError::Load("[virtio.mem] is Linux-only (anonymous mmap + memory-slot plug/unplug)".into()))
 }
 
 
 /// Build a generic vhost-user device (`[virtio.vhost-user]`) as a PCI device.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn build_vhost_user_generic_pci(
     config: &MachineConfig,
     gsi: u32,
@@ -347,14 +347,14 @@ pub(crate) fn build_vhost_user_generic_pci(
     Ok(Box::new(crate::virtio_core::VirtioPci::new(fe, gsi)))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn build_vhost_user_generic_pci(_config: &MachineConfig, _gsi: u32, _memory_map: std::sync::Arc<crate::guest_mem::VmMemoryMap>) -> Result<Box<dyn PciDevice>, VmmError> {
     Err(VmmError::Load("[virtio.vhost-user] requires Unix domain sockets + fd passing; not available on Windows".into()))
 }
 
 
 /// Build a generic vhost-user device (`[virtio.vhost-user]`) as an MMIO device.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn build_vhost_user_generic_mmio(
     config: &MachineConfig,
     gsi: u32,
@@ -387,7 +387,7 @@ pub(crate) fn build_vhost_user_generic_mmio(
     Ok(Box::new(crate::virtio_core::VirtioMmio::new(fe, gsi)))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn build_vhost_user_generic_mmio(_config: &MachineConfig, _gsi: u32, _memory_map: std::sync::Arc<crate::guest_mem::VmMemoryMap>) -> Result<Box<dyn crate::virtio_dev::MmioVirtio>, VmmError> {
     Err(VmmError::Load("[virtio.vhost-user] requires Unix domain sockets + fd passing; not available on Windows".into()))
 }
@@ -465,7 +465,7 @@ pub(crate) fn build_pci_extra_with_tap(
         "virtio-vsock" => {
             let vc = &config.virtio.vsock;
             if vc.backend == "vhost-user" {
-                #[cfg(unix)]
+                #[cfg(target_os = "linux")]
                 {
                     let sock = vc.socket.clone().unwrap_or_default();
                     return Ok(Box::new(crate::virtio_core::VirtioPci::new(
@@ -473,7 +473,7 @@ pub(crate) fn build_pci_extra_with_tap(
                         gsi,
                     )));
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(target_os = "linux"))]
                 {
                     return Err(VmmError::Load("[virtio.vsock] backend = \"vhost-user\" requires Unix; use in-process tcp on Windows".into()));
                 }
@@ -489,7 +489,7 @@ pub(crate) fn build_pci_extra_with_tap(
         #[cfg(feature = "dev-virtio-scsi")]
         "virtio-scsi" => {
             if config.virtio.scsi.backend == "vhost-user" {
-                #[cfg(unix)]
+                #[cfg(target_os = "linux")]
                 {
                     let sock = config.virtio.scsi.socket.clone().unwrap_or_default();
                     return Ok(Box::new(crate::virtio_core::VirtioPci::new(
@@ -501,7 +501,7 @@ pub(crate) fn build_pci_extra_with_tap(
                         gsi,
                     )));
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(target_os = "linux"))]
                 {
                     return Err(VmmError::Load("[virtio.scsi] backend = \"vhost-user\" requires Unix; use in-process on Windows".into()));
                 }
@@ -515,14 +515,14 @@ pub(crate) fn build_pci_extra_with_tap(
         "virtio-scsi" => Err(crate::device_support::missing("dev-virtio-scsi", "virtio-scsi")),
         #[cfg(feature = "dev-virtio-9p")]
         "virtio-9p" => {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             {
                 Ok(Box::new(crate::virtio_core::VirtioPci::new(
                     build_9p_core(config)?,
                     gsi,
                 )))
             }
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             {
                 let _ = (config, gsi);
                 Err(VmmError::Load("[virtio.9p] is Unix-only; not available on Windows".into()))
@@ -533,7 +533,7 @@ pub(crate) fn build_pci_extra_with_tap(
         #[cfg(feature = "dev-virtio-fs")]
         "virtio-fs" => {
             if config.virtio.fs.backend == "vhost-user" {
-                #[cfg(unix)]
+                #[cfg(target_os = "linux")]
                 {
                     let sock = config.virtio.fs.socket.clone().unwrap_or_default();
                     return Ok(Box::new(crate::virtio_core::VirtioPci::new(
@@ -547,19 +547,19 @@ pub(crate) fn build_pci_extra_with_tap(
                         gsi,
                     )));
                 }
-                #[cfg(not(unix))]
+                #[cfg(not(target_os = "linux"))]
                 {
                     return Err(VmmError::Load("[virtio.fs] backend = \"vhost-user\" requires Unix; not available on Windows".into()));
                 }
             }
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             {
                 Ok(Box::new(crate::virtio_core::VirtioPci::new(
                     build_fs_core(config)?,
                     gsi,
                 )))
             }
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             {
                 let _ = config;
                 Err(VmmError::Load("[virtio.fs] in-process backend is Unix-only; not available on Windows".into()))

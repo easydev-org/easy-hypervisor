@@ -139,12 +139,12 @@ pub trait VhostBackend: Send {
 }
 
 /// Real `/dev/vhost-*` fd wrapper.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub struct KernelVhost {
     fd: RawFd,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl KernelVhost {
     /// Open `path` (e.g. [`VHOST_NET_PATH`]). Returns the OS error when the device is absent or
     /// unopenable so the caller can log and fall back to the in-process data plane.
@@ -177,7 +177,7 @@ impl KernelVhost {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for KernelVhost {
     fn drop(&mut self) {
         if self.fd >= 0 {
@@ -187,7 +187,7 @@ impl Drop for KernelVhost {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl VhostBackend for KernelVhost {
     fn get_features(&self) -> Result<u64, i32> {
         let mut v = 0u64;
@@ -301,12 +301,12 @@ pub fn probe_kind(kind: KernelVhostKind) -> KernelVhostProbe {
 /// reset owner. Never fails: an unavailable device reports [`KernelVhostProbe::Fallback`] with the
 /// reason so the caller can log it and keep the in-process device.
 pub fn probe(path: &str) -> KernelVhostProbe {
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = path;
         return KernelVhostProbe::Fallback("kernel vhost is Linux-only".into());
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let dev = match KernelVhost::open(path) {
             Ok(d) => d,
@@ -659,7 +659,7 @@ mod tests {
 // Guest-visible front-end devices for the kernel vhost data plane
 // ============================================================================================
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod kernel_devices {
     use super::*;
     use crate::hv::GuestMem;
@@ -971,5 +971,5 @@ mod kernel_devices {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub use kernel_devices::{KernelVhostNet, KernelVhostVsock};

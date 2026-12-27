@@ -14,7 +14,7 @@ use std::sync::Arc;
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use crate::vhost_user::MemRegion;
 use crate::VmmError;
 
@@ -105,7 +105,7 @@ impl VmMemoryMap {
     /// Regions in the vhost-user `SET_MEM_TABLE` shape. Each entry carries a fresh dup of the
     /// region's fd (so the caller can send it and close its copy); `None` when the region has no
     /// backing fd (anonymous RAM — the protocol requires a fd, so the front-end rejects this).
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub fn vhost_mem_regions(&self) -> Vec<MemRegion> {
         self.regions
             .iter()
@@ -144,7 +144,7 @@ pub fn anonymous_map(host: u64, len: u64) -> Arc<VmMemoryMap> {
 }
 
 /// A memfd-backed map for tests: creates a memfd of `len` bytes at a fake host base `host`.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn memfd_map_for_test(host: u64, len: u64) -> Arc<VmMemoryMap> {
     // SAFETY: memfd_create returns a new fd or -1.
     let fd = unsafe {
@@ -178,7 +178,7 @@ pub fn first_fd_dup(map: &VmMemoryMap) -> Option<RawFd> {
 
 /// Silence unused-import warnings on platforms/tests that only use some helpers.
 #[allow(dead_code)]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn _touch(f: &std::fs::File) -> RawFd {
     use std::os::unix::io::AsRawFd;
     f.as_raw_fd()

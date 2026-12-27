@@ -528,7 +528,11 @@ impl MicroVm {
                 self.entry_rip,
                 self.dtb_addr,
             )?;
-            vcpu.vcpu_init(&[crate::arch::aarch64::kvm::KVM_ARM_VCPU_PSCI_0_2])
+            #[cfg(target_os = "linux")]
+            let psci_feat = crate::arch::aarch64::kvm::KVM_ARM_VCPU_PSCI_0_2;
+            #[cfg(not(target_os = "linux"))]
+            let psci_feat = 2u32; // KVM_ARM_VCPU_PSCI_0_2 value; TCG accepts it too
+            vcpu.vcpu_init(&[psci_feat])
                 .unwrap_or_else(|e| tracing::warn!(err = %e, "AArch64 vcpu_init failed"));
         }
         #[cfg(unix)]

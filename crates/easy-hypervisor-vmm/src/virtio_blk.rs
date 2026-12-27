@@ -114,7 +114,7 @@ const VIRTQ_DESC_F_INDIRECT: u16 = 4; // descriptor points at a table of descrip
 #[cfg(test)]
 const VIRTQ_DESC_F_NEXT2: u16 = 1; // VIRTQ_DESC_F_NEXT (test helper: chain within a table)
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const QUEUE_MAX: u32 = virtio_ring::QUEUE_MAX as u32;
 
 /// State of the one queue this transport exposes: the shared ring (desc/avail/used + ready) built
@@ -143,28 +143,28 @@ pub struct VirtioBlkMmio {
     /// (the guest keeps running and posts more requests -> real queue depth), and `poll()` reaps ready
     /// completions each run-loop iteration, posting used entries + raising the IRQ. CH/FC do exactly
     /// this; serial pread made qd>=16 6x slower than CH because depth never materialised.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     uring: Option<Box<io_uring::IoUring>>,
     /// An eventfd registered with io_uring (fires on every CQE). The VM's epoll thread watches it and
     /// kicks the vCPU out of KVM_RUN so `poll()` can post the completion + IRQ. This is what lets an
     /// I/O-bound guest parked in HLT wake exactly when its read finishes (no timer-latency stall).
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pod: Option<crate::sys::EventFd>,
     /// In-flight requests, keyed by descriptor head (matched from the CQE's user_data). io_uring does
     /// not guarantee completion order equals submission order, so we match on the head explicitly.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     inflight: Vec<InflightReq>,
     pub worker: Option<crate::virtio_blk_worker::BlkWorker>,
     /// P5 device process isolation: optional backend child process instead of the thread worker.
     /// Mutually exclusive with `worker`; the transport uses whichever is Some.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub blk_proc: Option<crate::virtio_blk_worker::BackendProc>,
     /// Restored from a snapshot: the source had an unacknowledged async completion.
     restored_unacked: bool,
 }
 
 /// One outstanding io_uring request awaiting completion, in submission order.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct InflightReq {
     head: u16,
     status_addr: u64,
@@ -185,14 +185,14 @@ impl VirtioBlkMmio {
             gsi,
             irq_pending: false,
             deassert: false,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             uring: None,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             inflight: Vec::new(),
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             pod: None,
             worker: None,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             blk_proc: None,
             restored_unacked: false,
         })
@@ -219,22 +219,22 @@ impl VirtioBlkMmio {
     /// True when an async backend (thread worker or P5 child process) owns the queue.
     fn has_backend(&self) -> bool {
         self.worker.is_some() || {
-            #[cfg(unix)] { self.blk_proc.is_some() }
-            #[cfg(not(unix))] { false }
+            #[cfg(target_os = "linux")] { self.blk_proc.is_some() }
+            #[cfg(not(target_os = "linux"))] { false }
         }
     }
     /// P5: install the child-process backend.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub fn install_proc(&mut self, p: crate::virtio_blk_worker::BackendProc) {
         self.set_geometry_to_proc(&p);
         self.blk_proc = Some(p);
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn set_geometry_to_proc(&self, p: &crate::virtio_blk_worker::BackendProc) {
         let q = &self.queues[0];
         p.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn publish_geom_proc(&self) {
         if let Some(p) = self.blk_proc.as_ref() { self.set_geometry_to_proc(p); }
     }
@@ -255,7 +255,7 @@ impl VirtioBlkMmio {
                 self.queues[0].set_packed_cursors(a, aw, u, uw);
             }
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if let Some(p) = self.blk_proc.as_ref() {
             let q = &self.queues[0];
             p.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);
@@ -273,7 +273,7 @@ impl VirtioBlkMmio {
         if let Some(w) = self.worker.as_ref() {
             w.unquiesce();
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if let Some(p) = self.blk_proc.as_ref() {
             p.unquiesce();
         }
@@ -283,9 +283,9 @@ impl VirtioBlkMmio {
             w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
                 != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
         }).unwrap_or(false) || {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             { self.blk_proc.as_ref().map(|p| p.completion_pending()).unwrap_or(false) }
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             { false }
         };
         self.restored_unacked = false;
@@ -305,9 +305,9 @@ impl VirtioBlkMmio {
                     != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
             }
             None => {
-                #[cfg(unix)]
+                #[cfg(target_os = "linux")]
                 { self.blk_proc.as_ref().map(|p| p.completion_pending()).unwrap_or(false) }
-                #[cfg(not(unix))]
+                #[cfg(not(target_os = "linux"))]
                 { false }
             }
         };
@@ -354,15 +354,15 @@ impl VirtioBlkMmio {
             for q in self.queues.iter_mut() { q.set_packed(); }
             tracing::info!("virtio-blk: VIRTIO_F_RING_PACKED negotiated");
             self.publish_geom();
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             self.publish_geom_proc();
         }
-        if geom_reg { self.publish_geom(); #[cfg(unix)] self.publish_geom_proc(); }
+        if geom_reg { self.publish_geom(); #[cfg(target_os = "linux")] self.publish_geom_proc(); }
         match outcome {
             virtio_mmio::WriteOutcome::Notify(q) => {
                 if self.has_backend() {
                     self.publish_geom();
-                    #[cfg(unix)]
+                    #[cfg(target_os = "linux")]
                     self.publish_geom_proc();
                 } else { self.process_q(q, mem); }
                 return true;
@@ -373,7 +373,7 @@ impl VirtioBlkMmio {
                         let cur = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
                         w.shared.acked_seq.store(cur, std::sync::atomic::Ordering::SeqCst);
                     }
-                    #[cfg(unix)]
+                    #[cfg(target_os = "linux")]
                     if let Some(p) = self.blk_proc.as_ref() { p.ack_completions(); }
                 }
                 if self.tp.interrupt_status == 0 {
@@ -488,7 +488,7 @@ impl VirtioBlkMmio {
         // iteration. That is what lets queue depth actually form (serial pread made qd>=16 6x slower
         // than CH). If io_uring is unavailable (qcow2, or ring create failed), we fall back to the
         // synchronous drain, which is still correct — just not overlapped.
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             if self.uring.is_none() {
                 self.ensure_uring();
@@ -499,7 +499,7 @@ impl VirtioBlkMmio {
                 self.process_sync(qi, mem);
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         self.process_sync(qi, mem);
     }
 
@@ -509,7 +509,7 @@ impl VirtioBlkMmio {
     }
 
     /// Lazily create the io_uring if the disk is a raw file. qcow2 (raw_fd()==None) stays synchronous.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn ensure_uring(&mut self) {
         // io_uring async block I/O is ENABLED by default (overlapping pread/pwrite gives queue depth
         // for bulk sequential I/O). It is correct now that the HLT-vCPU wake is fixed: on an io_uring
@@ -536,12 +536,12 @@ impl VirtioBlkMmio {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     fn ensure_uring(&mut self) {}
 
     /// The io_uring completion eventfd, if async I/O is active. The VM's epoll thread watches it so a
     /// completion kicks the vCPU out of KVM_RUN. `None` on the synchronous (qcow2/no-uring) path.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub fn wake_fd(&self) -> Option<crate::RawFd> {
         // A worker owns its own io_uring and injects completion IRQs via the GSI irqfd from its thread,
         // so the reactor must NOT also watch a completion eventfd (there is none). None = reactor only
@@ -553,7 +553,7 @@ impl VirtioBlkMmio {
     }
 
     /// Windows: no io_uring, so the device is always synchronous and the reactor has no blk fd.
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     pub fn wake_fd(&self) -> Option<crate::RawFd> {
         None
     }
@@ -581,7 +581,7 @@ impl VirtioBlkMmio {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     pub fn poll<M: GuestMem>(&mut self, _mem: &M) -> bool {
         false
     }
@@ -589,7 +589,7 @@ impl VirtioBlkMmio {
     /// Reap io_uring completions (non-blocking), post used entries + IRQ, and if the ring has room,
     /// submit any chains the guest posted while we were in KVM_RUN. Called each run-loop iteration.
     /// Returns true if it did any work (useful to skip a pointless KVM_RUN).
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
         if self.has_backend() { return false; }
         let Some(ring) = self.uring.as_mut() else {
@@ -648,14 +648,14 @@ impl VirtioBlkMmio {
         did
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     /// True if the guest has posted new avail entries we have not yet consumed.
     fn queue_has_avail<M: GuestMem>(&self, qi: usize, mem: &M) -> bool {
         let mut rq = self.queues[qi].clone();
         rq.has_avail(mem)
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     /// Submit all currently-available IN/OUT chains to io_uring without waiting. Anything we cannot do
     /// as a single overlapped pread/pwrite (multi-desc, fragmented, flush/discard/get-id) is served
     /// synchronously and completed immediately.
@@ -742,7 +742,7 @@ impl VirtioBlkMmio {
         self.flush();
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     /// Push one pread/pwrite SQE. Returns false if the submission queue is full. `user_data` is set to
     /// the descriptor head so the completion can be matched to its request exactly (io_uring does not
     /// guarantee completion order equals submission order).
@@ -763,7 +763,7 @@ impl VirtioBlkMmio {
         r.is_ok()
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     /// Submit all queued SQEs to the kernel.
     fn flush(&mut self) {
         if let Some(ring) = self.uring.as_mut() {
@@ -952,9 +952,9 @@ impl crate::virtio_mmio::DevInfo for VirtioBlkMmio {
             w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
                 != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
         }).unwrap_or(false) || {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             { self.blk_proc.as_ref().map(|p| p.completion_pending()).unwrap_or(false) }
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             { false }
         };
         tval | u32::from(pending)
@@ -965,9 +965,9 @@ impl crate::virtio_mmio::DevInfo for VirtioBlkMmio {
 impl MmioVirtio for VirtioBlkMmio {
     fn device_id(&self) -> u32 { 2 }
     fn install_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) { VirtioBlkMmio::install_worker(self, w) }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn install_blk_proc(&mut self, p: crate::virtio_blk_worker::BackendProc) { VirtioBlkMmio::install_proc(self, p) }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn blk_backend_notify_fd(&self) -> Option<crate::RawFd> {
         self.blk_proc.as_ref().map(|p| p.notify_fd())
     }
@@ -980,9 +980,9 @@ impl MmioVirtio for VirtioBlkMmio {
     fn wake_fd(&self) -> Option<crate::RawFd> { VirtioBlkMmio::wake_fd(self) }
     fn completion_signal(&self) -> Option<crate::defer::EventSignal> {
         self.worker.as_ref().map(|w| w.completion_signal()).or_else(|| {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             { self.blk_proc.as_ref().map(|p| p.completion_signal()) }
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             { None }
         })
     }
@@ -1004,9 +1004,9 @@ impl MmioVirtio for VirtioBlkMmio {
             w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst)
                 != w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst)
         }).unwrap_or(false) || {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             { self.blk_proc.as_ref().map(|p| p.completion_pending()).unwrap_or(false) }
-            #[cfg(not(unix))]
+            #[cfg(not(target_os = "linux"))]
             { false }
         };
         w.bool(unacked);
@@ -1046,7 +1046,7 @@ impl MmioVirtio for VirtioBlkMmio {
             let cur = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
             w.shared.acked_seq.store(cur, std::sync::atomic::Ordering::SeqCst);
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         if let Some(p) = self.blk_proc.as_ref() {
             let q = &self.queues[0];
             p.set_geometry_packed(q.num as u16, q.desc, q.avail, q.used, q.ready, q.packed);

@@ -13,6 +13,6 @@ pub mod machine;
 #[cfg(target_arch = "aarch64")]
 pub mod snapshot;
 
-#[cfg(all(target_arch = "aarch64", unix))]
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub mod kvm;
 pub mod tcg;

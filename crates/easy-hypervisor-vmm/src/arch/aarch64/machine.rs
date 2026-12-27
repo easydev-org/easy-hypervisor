@@ -171,7 +171,7 @@ impl MicroVm {
         let devices = Devices {
             serial: serial.clone(),
             virtio,
-            #[cfg(all(feature = "dev-tpm", unix))]
+            #[cfg(all(feature = "dev-tpm", target_os = "linux"))]
             tpm: None,
             input_events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb: None,
