@@ -16,7 +16,6 @@ use super::bus::{Bus, Clint};
 use super::psci::Psci;
 use super::{Cpu, Stop};
 use crate::arch::aarch64::tcg::sext;
-use std::collections::HashMap;
 
 mod crypto;
 mod fp;
@@ -131,7 +130,10 @@ pub struct Aarch64 {
     sp_other: u64,
     /// Exclusive monitor: (address, size) of the last LDXR.
     excl: Option<(u64, usize)>,
-    sysregs: HashMap<u32, u64>,
+    /// System registers, indexed by the 15-bit MRS/MSR key `(op0-2)<<14|op1<<11|crn<<7|crm<<3|op2`.
+    /// A flat array (QEMU's `cp15` idea) instead of a HashMap: `pre()` reads VBAR_EL1 every batch
+    /// and EL0/EL1 code hits TPIDR_EL0/CNTKCTL/etc. on hot paths.
+    sysregs: Box<[u64; 0x8000]>,
     // MMU
     sctlr: u64,
     tcr: u64,
@@ -162,7 +164,6 @@ pub struct Aarch64 {
     id: usize,
     /// Interrupt-relevant state changed: end the current batch so `pre` runs again.
     recheck: bool,
-    bitmask_cache: Vec<(u32, Option<(u64, u64)>)>,
 }
 
 #[inline(always)]
@@ -179,6 +180,44 @@ fn ror(v: u64, r: u32, size: u32) -> u64 {
     }
 }
 
+/// Precomputed `DecodeBitMasks` table (QEMU keeps the same kind of cache in
+/// `translate-a64.c:logic_imm_decode_wmask`): 8192 entries `(N<<12)|(immr<<6)|imms`, built once.
+/// Invalid encodings are `None`. For logical immediates the all-ones pattern is rejected at
+/// lookup time (identical to the ARM ARM rule `imms & levels == levels`).
+static BITMASK_TABLE: std::sync::OnceLock<Vec<Option<(u64, u64)>>> = std::sync::OnceLock::new();
+
+#[inline(always)]
+fn bitmasks_cached(n: u32, imms: u32, immr: u32, immediate: bool, datasize: u32) -> Option<(u64, u64)> {
+    let key = ((n as usize) << 12) | ((immr as usize) << 6) | (imms as usize);
+    let tbl = BITMASK_TABLE.get_or_init(|| {
+        let mut v = vec![None; 8192];
+        for n in 0..2u32 {
+            for immr in 0..64u32 {
+                for imms in 0..64u32 {
+                    let k = ((n as usize) << 12) | ((immr as usize) << 6) | (imms as usize);
+                    v[k] = decode_bitmasks(n, imms, immr, false, 64);
+                }
+            }
+        }
+        v
+    });
+    let (wmask, tmask) = (*tbl.get(key).unwrap_or(&None))?;
+    if datasize == 32 {
+        if wmask as u32 == u32::MAX && tmask as u32 == u32::MAX {
+            return None;
+        }
+        if immediate && wmask as u32 == u32::MAX {
+            return None; // logical immediate cannot be all-ones
+        }
+        return Some((wmask as u32 as u64, tmask as u32 as u64));
+    }
+    if immediate && wmask == u64::MAX {
+        return None;
+    }
+    Some((wmask, tmask))
+}
+
+/// ARM ARM `DecodeBitMasks`: returns (wmask, tmask).
 /// ARM ARM `DecodeBitMasks`: returns (wmask, tmask).
 fn decode_bitmasks(n: u32, imms: u32, immr: u32, immediate: bool, datasize: u32) -> Option<(u64, u64)> {
     let x = (n << 6) | (!imms & 0x3f);
@@ -283,10 +322,13 @@ impl Aarch64 {
 
     /// Timers and interrupts, checked between instructions. Returns true if an IRQ was taken.
     #[inline(always)]
+    #[inline(always)]
     fn pre(&mut self, bus: &mut Bus) -> bool {
         if bus.clint.mtime >= self.timer_deadline {
             self.update_timers(bus);
         }
+        // QEMU checks `cpu_test_interrupt` before reading the vector base; keep VBAR last so the
+        // common (no IRQ) path is one bool load.
         if bus.gic.irq_line[self.id] && self.daif & 2 == 0 && self.sysreg(SYS_VBAR_EL1) != 0 {
             self.irq_exception();
             return true;
@@ -345,7 +387,7 @@ impl Aarch64 {
             daif: 0xf,
             sp_other: 0,
             excl: None,
-            sysregs: HashMap::new(),
+            sysregs: Box::new([0u64; 0x8000]),
             sctlr: 0x30d0_0800, // RES1 bits
             tcr: 0,
             ttbr0: 0,
@@ -367,7 +409,6 @@ impl Aarch64 {
             last_insn: 0,
             id,
             recheck: false,
-            bitmask_cache: vec![(0, None); 256],
         }
     }
 
@@ -549,7 +590,7 @@ impl Aarch64 {
             SYS_FPCR => self.fpcr = v as u32 & 0x07ff_9f00,
             SYS_FPSR => self.fpsr = v as u32 & 0xf800_009f,
             _ => {
-                self.sysregs.insert(key, v);
+                self.set_sysreg(key, v);
             }
         }
     }
@@ -582,16 +623,9 @@ impl Aarch64 {
     /// `decode_bitmasks` through a small direct-mapped cache (logical immediates and
     /// bitfield moves decode the same few patterns over and over).
     #[inline(always)]
+    #[inline(always)]
     fn cached_bitmasks(&mut self, n: u32, imms: u32, immr: u32, immediate: bool, datasize: u32) -> Option<(u64, u64)> {
-        let key = 1 + (n | imms << 1 | immr << 7 | (immediate as u32) << 13 | (datasize >> 5) << 14);
-        let slot = (key as usize ^ (key as usize >> 6)) & 255;
-        let (k, r) = self.bitmask_cache[slot];
-        if k == key {
-            return r;
-        }
-        let r = decode_bitmasks(n, imms, immr, immediate, datasize);
-        self.bitmask_cache[slot] = (key, r);
-        r
+        bitmasks_cached(n, imms, immr, immediate, datasize)
     }
 
     fn undef(&self, _i: u32) -> Ex {
@@ -625,8 +659,13 @@ impl Aarch64 {
         if Self::uses_sp1(self.el, self.spsel) { self.sp_other = v } else { self.sp = v }
     }
 
+    #[inline(always)]
     fn sysreg(&self, key: u32) -> u64 {
-        *self.sysregs.get(&key).unwrap_or(&0)
+        self.sysregs[(key as usize) & 0x7fff]
+    }
+    #[inline(always)]
+    fn set_sysreg(&mut self, key: u32, v: u64) {
+        self.sysregs[(key as usize) & 0x7fff] = v;
     }
 
     /// Take an IRQ exception to EL1 (the return address is the interrupted instruction).
@@ -636,8 +675,8 @@ impl Aarch64 {
             (1, true) => 0x280,
             _ => 0x480,
         };
-        self.sysregs.insert(SYS_SPSR_EL1, self.pstate());
-        self.sysregs.insert(SYS_ELR_EL1, self.pc);
+        self.set_sysreg(SYS_SPSR_EL1, self.pstate());
+        self.set_sysreg(SYS_ELR_EL1, self.pc);
         self.excl = None;
         self.daif = 0xf;
         self.set_mode(1, true);
@@ -653,11 +692,11 @@ impl Aarch64 {
             (1, true) => 0x200,
             _ => 0x400,
         };
-        self.sysregs.insert(SYS_SPSR_EL1, self.pstate());
-        self.sysregs.insert(SYS_ELR_EL1, ret);
-        self.sysregs.insert(SYS_ESR_EL1, (ec as u64) << 26 | 1 << 25 | iss as u64);
+        self.set_sysreg(SYS_SPSR_EL1, self.pstate());
+        self.set_sysreg(SYS_ELR_EL1, ret);
+        self.set_sysreg(SYS_ESR_EL1, (ec as u64) << 26 | 1 << 25 | iss as u64);
         if let Some(a) = far {
-            self.sysregs.insert(SYS_FAR_EL1, a);
+            self.set_sysreg(SYS_FAR_EL1, a);
         }
         self.excl = None;
         self.daif = 0xf;
