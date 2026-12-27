@@ -167,6 +167,89 @@ size_mib = 16
 # path = "/tmp/evio-shmem.img"   # 可选；省略则匿名共享内存
 ```
 
+
+### 上层窗口协议（evio-shmem v1，协议冻结 2026-12-27）
+
+共享窗口（`base/size` 来自设备配置空间）的布局、描述符环和 credit 协议固定如下。所有多字节
+字段为 little-endian；host 侧实现于 `easy-hypervisor-vmm/src/virtio_evio_shmem.rs`
+（`WindowHeader` / `WindowDesc`），guest 侧实现于 `virtio-core/src/evio_shmem.rs` 与
+`easy-vm-virtio/shims/common/evio_shmem_abi.h`（`struct evio_shm_hdr` / `struct evio_shm_desc`）。
+
+#### 窗口布局
+
+```text
+offset 0                    WindowHeader (128 B)
+g2h_ring_off (128)          guest -> host descriptor ring (ring_entries * 64 B)
+h2g_ring_off (128 + n*64)   host -> guest descriptor ring (ring_entries * 64 B)
+data_off (64-byte aligned)  data area (data_len = window_size - data_off)
+```
+
+- 规范布局：`ring_entries` 默认 256，`max_chunk` 默认 `min(data_len, 1 MiB)`，`data_off =
+  align64(128 + 2 * ring_entries * 64)`。窗口至少需要 `128 + 2*ring_entries*64` 字节。
+- 快照/多 VM：窗口始终是独立的 KVM memory slot（slot 32）或文件后端（`[virtio.evio-shmem]
+  path`）；快照只保存窗口内的协议头与环状态，窗口内容由宿主后端重建，不塞进 1 GiB 的
+  snapshot blob 限制。文件后端在 `SYNC` doorbell 时做 `msync`。
+- 数据区字节由描述符的 `off`（相对 `data_off`）和 `len` 指定；所有数据均为零拷贝映射，
+  host 与 guest 读写同一批页。
+
+#### WindowHeader（128 B）
+
+| 偏移 | 大小 | 字段 | 说明 |
+|---|---|---|---|
+| 0 | u32 | magic | `0x314D5345`（"ESM1"） |
+| 4 | u32 | version | 1 |
+| 8 | u32 | flags | bit0 `HOST_READY`、bit1 `GUEST_READY`、bit2 `FILE_BACKED` |
+| 12 | u32 | hdr_size | 128 |
+| 16 | u64 | window_size | 整个窗口字节数（必须等于设备配置空间的 size） |
+| 24 | u64 | data_off | 数据区起点（相对窗口基址） |
+| 32 | u64 | data_len | 数据区长度 |
+| 40 | u64 | g2h_ring_off | guest→host 环起点 |
+| 48 | u64 | h2g_ring_off | host→guest 环起点 |
+| 56 | u32 | ring_entries | 每个环的描述符槽数 |
+| 60 | u32 | desc_size | 64 |
+| 64 | u32 | g2h_head | guest 写计数（单调递增） |
+| 68 | u32 | g2h_tail | host 读计数 |
+| 72 | u32 | h2g_head | host 写计数 |
+| 76 | u32 | h2g_tail | guest 读计数 |
+| 80 | u32 | g2h_credit | guest→host 方向剩余 credit（字节） |
+| 84 | u32 | h2g_credit | host→guest 方向剩余 credit（字节） |
+| 88 | u32 | max_chunk | 单个描述符最大负载 |
+| 92 | u32 | generation | 窗口重建/恢复时递增 |
+| 96 | 32 | reserved | 必须为 0 |
+
+#### WindowDesc（64 B）
+
+| 偏移 | 大小 | 字段 | 说明 |
+|---|---|---|---|
+| 0 | u64 | off | 相对 `data_off` 的负载偏移 |
+| 8 | u32 | len | 负载长度（1..=max_chunk） |
+| 12 | u32 | flags | bit0 `HOST_OWNED`、bit1 `DONE`、bit2 `READONLY`、bit3 `ZEROCOPY` |
+| 16 | u32 | seq | 方向内单调序号 |
+| 20 | u32 | kind | 0 CONTROL、1 FILE、2 GPU_FB、3 EVRP、4 NET |
+| 24 | i32 | status | `0` 或负 errno（`-22` EINVAL、`-38` ENOSYS、`-5` EIO、`-12` ENOMEM、`-16` EBUSY、`-28` ENOSPC、`-2` ENOENT） |
+| 28 | u32 | pad0 | 0 |
+| 32 | 32 | reserved | 0 |
+
+#### 环与 credit 语义
+
+- 生产者把描述符写入 `ring[idx % ring_entries]`，然后递增 `head`（release）；消费者读取
+  `tail` 到 `head` 之间的条目并递增 `tail`。保留一个空槽语义：`head - tail >= ring_entries`
+  表示环满，`head == tail` 表示空。计数器为回绕 u32，差值按无符号计算。
+- `HOST_OWNED` 表示 host 负责消费该描述符；host 消费后置 `DONE` 并写 `status`。
+  `READONLY` 表示 host 不得修改该负载（guest→host 输入）。`ZEROCOPY` 提示负载可长期驻留。
+- 每个方向在途字节数不得超过 `credit`；消费方释放空间后以 `u32` 增量更新 `credit`（在窗口
+  头部原子写入，或通过 doorbell `ACK` 通知）。`max_chunk` 限制单描述符长度，便于 host 分批。
+- Doorbell 队列（evio-shmem queue 0）的 24 B `ShmemMsg`（op=NOTIFY/ACK/SYNC, offset, len）
+  只负责通知；数据与描述符都在窗口内，doorbell 不携带负载。
+- 错误处理：描述符越界返回 `ENOSPC`，长度非法返回 `EINVAL`，未知 kind/版本返回 `ENOSYS`；
+  出错时生产者不得推进 `tail`，由上层在 `status` 中记录并回滚 credit。
+
+#### 版本协商
+
+`WindowHeader.version` 与设备配置空间 `version` 必须都为 1；不匹配时接收方拒绝并返回
+`E_NOSYS`，不得解析窗口其余部分。`generation` 在窗口重建、快照恢复或 host 重新初始化时
+递增，guest 看到 generation 变化后必须重置本地 head/tail 缓存并从头部重新读取。
+
 ## 与 easy-vm-virtio core 的对应
 
 - core 新增 `evio_channel.rs` / `evio_channel_dev.rs`（帧编解码 + 队列驱动 + C ABI）与
@@ -255,40 +338,5 @@ magic u32 ("ECP1" = 0x31504345) | version u8 (=1) | op u8 | rsvd u16 | channel u
 
 ## evio-shmem 上层窗口协议（规格 v1 草案）
 
-窗口由 host 分配（默认 16 MiB，可在 `[virtio.evio-shmem] size_mib` 配置 1..=4096 MiB），
-guest 通过配置空间 `base/size` 映射。窗口内布局：
-
-```text
-offset 0x0000  struct evio_shm_hdr {       // 64 B
-  u32 magic;        // "EVSH" = 0x48535645
-  u16 version;      // 1
-  u16 kind;         // 1 = ring, 2 = blk, 3 = gpu-fb, 4 = net-pair, 5 = kv
-  u32 ring_size;    // descriptor ring 字节数
-  u32 data_off;     // 数据区起点（页对齐）
-  u32 data_len;     // 数据区长度
-  u32 flags;        // bit0 host-owned, bit1 writable
-  u32 head; u32 tail; u32 seq; // host 维护的环游标
-  u8  reserved[24];
-}
-offset 0x0040  descriptor ring: N * struct evio_shm_desc {  // 32 B
-  u32 op;           // 1 = READ, 2 = WRITE, 3 = ACK, 4 = SYNC
-  u32 flags;
-  u64 offset;       // 窗口内偏移（数据区）
-  u64 len;
-  u64 cookie;       // guest 关联值
-}
-offset data_off data area
-```
-
-- 门铃：guest 通过 evio-shmem queue 0 发 24B `ShmemMsg{NORTIFY/ACK/SYNC, flags, offset, len}`；
-  host 在 `notify()` 时消费 ring 中新增描述符并在完成后通过 MSI-X 通知 guest。
-- 版本协商：hdr.version 与配置空间 version 必须都等于 1；不匹配时 guest 退回 evio-channel
-  控制面（EVRP `/put` `/get` 保持 channel 回退路径）。
-- 边界校验：host 对每个 descriptor 检查 `offset + len <= data_len` 且不跨页回绕；越界返回
-  ACK 状态 `-22`（EINVAL）。
-- 快照：`snapshot_state` 在窗口 ≤1 GiB 时把整个窗口写入设备 blob；更大窗口或 `path` 文件
-  后端由 host 单独保留文件并在恢复时重建（blob 只存 hdr + 游标），恢复时校验 magic/version/
-  kind/size，不匹配则拒绝恢复。
-- 多 VM 共享（“网线”）：两个 VM 的 evio-shmem 可指向同一 `path` 文件（host 侧同一 inode），
-  hdr.kind=4，各自使用独立的 `head/tail` 半区，host 负责 mmap 并对页做 `msync`；首次打开时
-  host 清零并写 magic，后续打开只校验不重置。
+> 已由上文「evio-shmem v1（协议冻结 2026-12-27）」取代；此处保留历史草案链接以便追溯。
+> 实现与冻结版本一致：`WindowHeader` 128 B + 双向 `WindowDesc` 环（64 B）+ 数据区 + credit。

@@ -386,3 +386,321 @@ mod tests {
         assert!(!d3.restore_state(&blob));
     }
 }
+
+// ---- Upper-layer window protocol (evio-shmem v1, frozen 2026-12-27) ------------------------
+//
+// The shared window starts with a 128-byte header, followed by two descriptor rings (guest->host
+// and host->guest) and a data area. All multi-byte fields are little-endian. The layout is frozen
+// in docs/evio-devices.md and mirrored by easy-vm-virtio's evio_shmem_abi.h / evio_shmem.rs.
+
+pub const WIN_MAGIC: u32 = 0x314D_5345; // "ESM1" little-endian
+pub const WIN_VERSION: u32 = 1;
+pub const HDR_LEN: usize = 128;
+pub const DESC_LEN: usize = 64;
+
+pub const WIN_F_HOST_READY: u32 = 1 << 0;
+pub const WIN_F_GUEST_READY: u32 = 1 << 1;
+pub const WIN_F_FILE_BACKED: u32 = 1 << 2;
+
+pub const DESC_F_HOST_OWNED: u32 = 1 << 0;
+pub const DESC_F_DONE: u32 = 1 << 1;
+pub const DESC_F_READONLY: u32 = 1 << 2;
+pub const DESC_F_ZEROCOPY: u32 = 1 << 3;
+
+pub const KIND_CONTROL: u32 = 0;
+pub const KIND_FILE: u32 = 1;
+pub const KIND_GPU_FB: u32 = 2;
+pub const KIND_EVRP: u32 = 3;
+pub const KIND_NET: u32 = 4;
+
+pub const E_OK: i32 = 0;
+pub const E_INVAL: i32 = -22;
+pub const E_NOSYS: i32 = -38;
+pub const E_IO: i32 = -5;
+pub const E_NOMEM: i32 = -12;
+pub const E_BUSY: i32 = -16;
+pub const E_NOSPC: i32 = -28;
+pub const E_NOENT: i32 = -2;
+
+/// Fixed-size window header at offset 0 of the shared window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowHeader {
+    pub magic: u32,
+    pub version: u32,
+    pub flags: u32,
+    pub hdr_size: u32,
+    pub window_size: u64,
+    pub data_off: u64,
+    pub data_len: u64,
+    pub g2h_ring_off: u64,
+    pub h2g_ring_off: u64,
+    pub ring_entries: u32,
+    pub desc_size: u32,
+    pub g2h_head: u32,
+    pub g2h_tail: u32,
+    pub h2g_head: u32,
+    pub h2g_tail: u32,
+    pub g2h_credit: u32,
+    pub h2g_credit: u32,
+    pub max_chunk: u32,
+    pub generation: u32,
+    pub reserved: [u8; 32],
+}
+
+impl WindowHeader {
+    pub fn new_layout(window_size: u64, ring_entries: u32, max_chunk: u32, file_backed: bool) -> Option<Self> {
+        let ring_bytes = (ring_entries as u64).checked_mul(DESC_LEN as u64)?;
+        let data_off = (HDR_LEN as u64)
+            .checked_add(ring_bytes.checked_mul(2)?)?
+            .checked_add(63)?
+            & !63u64;
+        if ring_entries == 0 || data_off >= window_size {
+            return None;
+        }
+        let data_len = window_size - data_off;
+        let max_chunk = if max_chunk == 0 {
+            core::cmp::min(data_len, 1 << 20) as u32
+        } else {
+            core::cmp::min(max_chunk as u64, data_len) as u32
+        };
+        Some(WindowHeader {
+            magic: WIN_MAGIC,
+            version: WIN_VERSION,
+            flags: if file_backed { WIN_F_FILE_BACKED } else { 0 },
+            hdr_size: HDR_LEN as u32,
+            window_size,
+            data_off,
+            data_len,
+            g2h_ring_off: HDR_LEN as u64,
+            h2g_ring_off: HDR_LEN as u64 + ring_bytes,
+            ring_entries,
+            desc_size: DESC_LEN as u32,
+            g2h_head: 0,
+            g2h_tail: 0,
+            h2g_head: 0,
+            h2g_tail: 0,
+            g2h_credit: data_len.min(u32::MAX as u64) as u32,
+            h2g_credit: data_len.min(u32::MAX as u64) as u32,
+            max_chunk,
+            generation: 1,
+            reserved: [0; 32],
+        })
+    }
+
+    pub fn encode(&self) -> [u8; HDR_LEN] {
+        let mut b = [0u8; HDR_LEN];
+        b[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        b[4..8].copy_from_slice(&self.version.to_le_bytes());
+        b[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        b[12..16].copy_from_slice(&self.hdr_size.to_le_bytes());
+        b[16..24].copy_from_slice(&self.window_size.to_le_bytes());
+        b[24..32].copy_from_slice(&self.data_off.to_le_bytes());
+        b[32..40].copy_from_slice(&self.data_len.to_le_bytes());
+        b[40..48].copy_from_slice(&self.g2h_ring_off.to_le_bytes());
+        b[48..56].copy_from_slice(&self.h2g_ring_off.to_le_bytes());
+        b[56..60].copy_from_slice(&self.ring_entries.to_le_bytes());
+        b[60..64].copy_from_slice(&self.desc_size.to_le_bytes());
+        b[64..68].copy_from_slice(&self.g2h_head.to_le_bytes());
+        b[68..72].copy_from_slice(&self.g2h_tail.to_le_bytes());
+        b[72..76].copy_from_slice(&self.h2g_head.to_le_bytes());
+        b[76..80].copy_from_slice(&self.h2g_tail.to_le_bytes());
+        b[80..84].copy_from_slice(&self.g2h_credit.to_le_bytes());
+        b[84..88].copy_from_slice(&self.h2g_credit.to_le_bytes());
+        b[88..92].copy_from_slice(&self.max_chunk.to_le_bytes());
+        b[92..96].copy_from_slice(&self.generation.to_le_bytes());
+        b[96..128].copy_from_slice(&self.reserved);
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < HDR_LEN {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let u64_at = |o: usize| {
+            u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+        };
+        let mut reserved = [0u8; 32];
+        reserved.copy_from_slice(&b[96..128]);
+        let h = WindowHeader {
+            magic: u32_at(0),
+            version: u32_at(4),
+            flags: u32_at(8),
+            hdr_size: u32_at(12),
+            window_size: u64_at(16),
+            data_off: u64_at(24),
+            data_len: u64_at(32),
+            g2h_ring_off: u64_at(40),
+            h2g_ring_off: u64_at(48),
+            ring_entries: u32_at(56),
+            desc_size: u32_at(60),
+            g2h_head: u32_at(64),
+            g2h_tail: u32_at(68),
+            h2g_head: u32_at(72),
+            h2g_tail: u32_at(76),
+            g2h_credit: u32_at(80),
+            h2g_credit: u32_at(84),
+            max_chunk: u32_at(88),
+            generation: u32_at(92),
+            reserved,
+        };
+        if h.magic != WIN_MAGIC || h.version != WIN_VERSION {
+            return None;
+        }
+        Some(h)
+    }
+
+    pub fn validate(&self, window_size: u64) -> Result<(), i32> {
+        if self.magic != WIN_MAGIC || self.version != WIN_VERSION {
+            return Err(E_NOSYS);
+        }
+        if self.hdr_size as usize != HDR_LEN || self.desc_size as usize != DESC_LEN {
+            return Err(E_INVAL);
+        }
+        if self.window_size != window_size || self.ring_entries == 0 {
+            return Err(E_INVAL);
+        }
+        let ring_bytes = (self.ring_entries as u64).checked_mul(DESC_LEN as u64).ok_or(E_INVAL)?;
+        let g2h_end = self.g2h_ring_off.checked_add(ring_bytes).ok_or(E_INVAL)?;
+        let h2g_end = self.h2g_ring_off.checked_add(ring_bytes).ok_or(E_INVAL)?;
+        if self.g2h_ring_off < HDR_LEN as u64
+            || self.h2g_ring_off < g2h_end
+            || h2g_end > self.data_off
+            || self.data_off > self.window_size
+            || self.data_off.checked_add(self.data_len) != Some(self.window_size)
+        {
+            return Err(E_INVAL);
+        }
+        Ok(())
+    }
+
+    pub fn ring_full(head: u32, tail: u32, entries: u32) -> bool {
+        head.wrapping_sub(tail) >= entries
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowDesc {
+    pub off: u64,
+    pub len: u32,
+    pub flags: u32,
+    pub seq: u32,
+    pub kind: u32,
+    pub status: i32,
+    pub reserved: [u8; 32],
+}
+
+impl WindowDesc {
+    pub fn new(off: u64, len: u32, kind: u32, seq: u32, flags: u32) -> Self {
+        WindowDesc { off, len, flags, seq, kind, status: E_OK, reserved: [0; 32] }
+    }
+
+    pub fn encode(&self) -> [u8; DESC_LEN] {
+        let mut b = [0u8; DESC_LEN];
+        b[0..8].copy_from_slice(&self.off.to_le_bytes());
+        b[8..12].copy_from_slice(&self.len.to_le_bytes());
+        b[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        b[16..20].copy_from_slice(&self.seq.to_le_bytes());
+        b[20..24].copy_from_slice(&self.kind.to_le_bytes());
+        b[24..28].copy_from_slice(&self.status.to_le_bytes());
+        b[32..64].copy_from_slice(&self.reserved);
+        b
+    }
+
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() < DESC_LEN {
+            return None;
+        }
+        let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        let u64_at = |o: usize| {
+            u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+        };
+        let mut reserved = [0u8; 32];
+        reserved.copy_from_slice(&b[32..64]);
+        Some(WindowDesc {
+            off: u64_at(0),
+            len: u32_at(8),
+            flags: u32_at(12),
+            seq: u32_at(16),
+            kind: u32_at(20),
+            status: u32_at(24) as i32,
+            reserved,
+        })
+    }
+
+    pub fn validate(&self, hdr: &WindowHeader) -> Result<(), i32> {
+        if self.len == 0 || self.len > hdr.max_chunk {
+            return Err(E_INVAL);
+        }
+        let end = self.off.checked_add(self.len as u64).ok_or(E_INVAL)?;
+        if end > hdr.data_len {
+            return Err(E_NOSPC);
+        }
+        Ok(())
+    }
+}
+
+pub fn ring_slot(idx: u32, entries: u32) -> u32 {
+    idx % entries
+}
+
+#[cfg(test)]
+mod window_proto_tests {
+    use super::*;
+
+    #[test]
+    fn header_layout_roundtrip_and_validate() {
+        let h = WindowHeader::new_layout(16 << 20, 256, 0, false).unwrap();
+        assert_eq!(h.data_off, 128 + 256 * 64 * 2);
+        assert_eq!(h.data_len, (16 << 20) - h.data_off);
+        let enc = h.encode();
+        assert_eq!(enc.len(), HDR_LEN);
+        let dec = WindowHeader::decode(&enc).unwrap();
+        assert_eq!(dec, h);
+        assert_eq!(h.validate(16 << 20), Ok(()));
+        assert_eq!(h.validate(8 << 20), Err(E_INVAL));
+        let mut bad = enc;
+        bad[0] ^= 0xff;
+        assert_eq!(WindowHeader::decode(&bad), None);
+        let mut badv = enc;
+        badv[4] = 9;
+        assert_eq!(WindowHeader::decode(&badv), None);
+        assert!(WindowHeader::new_layout(128, 4, 0, false).is_none());
+        assert!(WindowHeader::new_layout(1 << 20, 0, 0, false).is_none());
+        let f = WindowHeader::new_layout(1 << 20, 64, 1 << 30, true).unwrap();
+        assert_eq!(f.flags & WIN_F_FILE_BACKED, WIN_F_FILE_BACKED);
+        assert_eq!(f.max_chunk as u64, f.data_len);
+    }
+
+    #[test]
+    fn descriptor_layout_and_bounds() {
+        let h = WindowHeader::new_layout(1 << 20, 64, 4096, false).unwrap();
+        let d = WindowDesc::new(0x100, 0x800, KIND_FILE, 7, DESC_F_HOST_OWNED);
+        let enc = d.encode();
+        assert_eq!(enc.len(), DESC_LEN);
+        let dec = WindowDesc::decode(&enc).unwrap();
+        assert_eq!(dec, d);
+        assert_eq!(d.validate(&h), Ok(()));
+        assert_eq!(WindowDesc::new(0, 0, KIND_FILE, 0, 0).validate(&h), Err(E_INVAL));
+        assert_eq!(WindowDesc::new(0, 4097, KIND_FILE, 0, 0).validate(&h), Err(E_INVAL));
+        assert_eq!(WindowDesc::new(u64::MAX, 8, KIND_FILE, 0, 0).validate(&h), Err(E_INVAL));
+        assert_eq!(WindowDesc::new(h.data_len - 4, 8, KIND_FILE, 0, 0).validate(&h), Err(E_NOSPC));
+        assert_eq!(WindowDesc::decode(&enc[..10]), None);
+    }
+
+    #[test]
+    fn ring_geometry_and_wraparound() {
+        let h = WindowHeader::new_layout(64 << 10, 8, 0, false).unwrap();
+        assert_eq!(ring_slot(0, 8), 0);
+        assert_eq!(ring_slot(7, 8), 7);
+        assert_eq!(ring_slot(8, 8), 0);
+        assert!(WindowHeader::ring_full(8, 0, 8));
+        assert!(!WindowHeader::ring_full(7, 0, 8));
+        // Wrapping counters still detect full: head=4, tail=0xfffffffc -> 4 - (-4) = 8.
+        assert!(WindowHeader::ring_full(4, u32::MAX - 3, 8));
+        assert!(!WindowHeader::ring_full(3, u32::MAX - 3, 8));
+        let mut bad = h;
+        bad.h2g_ring_off = bad.g2h_ring_off;
+        assert_eq!(bad.validate(64 << 10), Err(E_INVAL));
+    }
+}
