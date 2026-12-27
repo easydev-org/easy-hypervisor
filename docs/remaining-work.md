@@ -1026,3 +1026,37 @@ x86 os-compat 全量 smoke（`ehyp_ref=feat/aarch64`）：
 
 正确性：新增 `tests/jit_check.rs` 差分测试（JIT vs 纯解释器逐寄存器/sp/pc/stop 比对，
 int-loop、ldp/stp、ldr/str、ALU、内存寻址变体、分支、乘除移位等全部一致），workspace 测试全过。
+
+---
+
+## Round 36 — macOS (arm64) 上跑 arm64 VM（Linux / Windows on Arm）差距评估
+
+盘点（2026-12-27，`feat/aarch64` @ `438114a`）：
+
+1. **编译不了 darwin**：`[target.'cfg(unix)'.dependencies]` 下无条件依赖 `kvm-ioctls`/`kvm-bindings`/
+   `vmm-sys-util`/`io-uring`（Linux-only），`cargo check --target x86_64-apple-darwin -p easy-hypervisor-vmm`
+   直接挂在 `kvm-ioctls → vmm_sys_util::ioctl/eventfd`；且 macOS 无 `memfd_create`/`eventfd`/`folly` 等。
+   需要按 `target_os = "linux"` 拆依赖，macOS 用 `mmap(MAP_ANON)` + `kqueue`/pipe 替代 eventfd。
+2. **没有 HVF 后端**：`hv.rs` 的 `Hypervisor`/`Vm`/`Vcpu` trait 已中性化（与 WHPX 同一缝），但只有
+   KVM/WHPX/EasyOS/TCG，`HypervisorKind` 无 `Hvf`；需要新写 `hyv_hvf`（`hv_vm_create`/`hv_vcpu_create`、
+   `hv_vm_map`、`hv_vcpu_run`、`hv_vcpu_get/set_reg`），以及 AArch64 的 GIC/计时器（HVF 不提供 vGIC，
+   需用户态 GICv3 或复用 TCG 的 `gic.rs` 模拟，并在 exit 时注入 IRQ）。
+3. **AArch64 machine 只覆盖了最小路径**：目前 `virt` 只有「直接 Image 启动 + FDT + GIC + PL011 + virtio-mmio
+   blk/net/rng/gpu」。Windows on Arm 需要 **UEFI 固件（EDK2 ArmVirtQemu / AAVMF）+ ACPI + virtio-pci/PCIe
+   ECAM + GICv3 ITS/MSI + SBSA UART**，Linux 若要 UEFI 盘引导/Cloud-init 也要 ACPI+UEFI。
+   当前 `pci: None`、`ecam_base: 0`、无 ACPI 表、无 SMBIOS、无 pflash、无 RTC（PL031）、无 UEFI 加载路径。
+4. **设备补齐**：virtio-mmio 仅 4 个（blk/net/rng/gpu），缺 virtio-input/console/balloon/scsi/9p/fs/vsock；
+   显示/输入路径 `display_fb: None`、无 xHCI USB HID（Windows on Arm 需 xHCI + HID 键盘/鼠标）。
+5. **TCG 的 AArch64 宿主后端**：JIT 目前只有 x86-64 emitter（`jit.rs`+`trans.rs`），arm64 宿主上
+   继续走解释器（~125 MIPS）；macOS arm64 上若无 HVF 支持（旧机型/GitHub runner）需补 AArch64 emitter
+   或线程化解释器。arm64 有 HVF 时走 HVF，不需要 TCG。
+6. **构建/CI**：没有 `aarch64-apple-darwin` 的 CI job，`openh264/opus` 第三方 C 依赖在 macOS 交叉
+   check 也会挡路（默认 feature 含 ctrl-h264/ctrl-opus）。
+
+优先级建议（按“能跑起来”排序）：
+- P0：`cfg(target_os = "linux")` 依赖拆分 + macOS eventfd/guest-ram 替代，让 `aarch64-apple-darwin` 能 `cargo check`/构建；
+- P0：`hv_hvf.rs`（AArch64 HVF 后端：虚拟机/内存槽/4 vCPU/exit 映射到已有 `hv` trait）；
+- P1：用户态 GICv3 + timer 注入（HVF 的 `hv_vcpu_set_vtimer_mask`/`hv_vcpus_exit` 等），先跑通现有 `virt` + Linux Image；
+- P1：AArch64 `virt` 补 PL031 RTC、virtio-pci（ECAM）、ACPI 生成 + EDK2 UEFI 启动（`KernelFormat::Uefi`）；
+- P2：Windows on Arm：SBSA UART、GICv3 ITS/MSI、xHCI HID、virtio-input/gpu 接线、SMBIOS；
+- P2：可选 arm64 TCG emitter（无 HVF 时兜底）。
