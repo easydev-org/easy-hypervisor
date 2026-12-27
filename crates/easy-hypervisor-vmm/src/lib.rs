@@ -158,7 +158,6 @@ pub mod machine_run;
 pub use crate::arch::x86_64::machine::machine_create;
 pub use crate::arch::x86_64::machine::machine_pc;
 pub mod metrics;
-#[cfg(feature = "boot-multiboot")]
 pub mod net_forward;
 /// P5 device-process isolation for virtio-net (host-side backend child process).
 #[cfg(unix)]
