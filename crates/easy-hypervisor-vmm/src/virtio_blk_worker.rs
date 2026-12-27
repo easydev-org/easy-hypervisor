@@ -122,6 +122,9 @@ pub struct Shared {
     /// Ring, kept up to date after every batch (and when parked). The transport's own queue
     /// cursors are never updated by the worker, so snapshot must read/restore these.
     pub parked_cursors: Mutex<(u16, bool, u16, bool)>,
+    /// Phase G: evio-blk extra volumes (volume id -> (raw fd, read_only)). Requests with a non-zero
+    /// `reserved` volume id in the virtio-blk request header route to the matching fd.
+    pub vols: Mutex<Vec<(u32, RawFd, bool)>>,
 }
 
 pub struct BlkWorker {
@@ -318,6 +321,7 @@ fn service_ring<M: GuestMem>(
     vecs: &mut std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)>,
     fd_buf: RawFd,
     fd_dir: Option<RawFd>,
+    vols: &Mutex<Vec<(u32, RawFd, bool)>>,
 ) -> bool {
     let _ = fd_dir;
     // 1) Reap any ready completions (non-blocking), post used entries.
@@ -356,25 +360,47 @@ fn service_ring<M: GuestMem>(
                     posted = true;
                     continue;
                 }
-                // SMALL-REQUEST INLINE FAST PATH: with nothing in flight and a single small
-                // (<=64 KiB) contiguous data chain, a direct pread/pwrite in the worker avoids
-                // the io_uring submit_and_wait round-trip for qd1 sequential streams (e.g. the
-                // 64 KiB seed reads). Deep queues (qd32 4 KiB) still use io_uring unchanged.
-                if inflight.is_empty() && chains.len() == 1 {
-                    if let Some(used) = inline_small_io(&*mem, fd_buf, chain) {
-                        let _ = q.post_used(&*mem, *head, used);
-                        posted = true;
-                        continue;
-                    }
-                }
                 let mut hdr = [0u8; 16];
                 let _ = GuestMem::read_bytes(&*mem, chain[0].addr, &mut hdr);
                 let req_type = crate::virtio_ring::le_u32(&hdr, 0).unwrap_or(u32::MAX);
+                let vol = crate::virtio_ring::le_u32(&hdr, 4).unwrap_or(0);
                 let sector = crate::virtio_ring::le_u64(&hdr, 8).unwrap_or(0);
                 let status_desc = *chain.last().unwrap();
                 let data = &chain[1..chain.len() - 1];
                 let is_in = req_type == 0;
                 let is_out = req_type == 1;
+                // Phase G: route evio volume requests (header reserved != 0) to the volume fd.
+                let mut fd_use = fd_buf;
+                if vol != 0 {
+                    let entry = vols
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .find(|(id, _, _)| *id == vol)
+                        .copied();
+                    match entry {
+                        Some((_, fd, ro)) if !(ro && (is_out || req_type == 4)) => fd_use = fd,
+                        _ => {
+                            if status_desc.flags & 2 != 0 {
+                                let _ = GuestMem::write_u8(&*mem, status_desc.addr, 1u8);
+                            }
+                            let _ = q.post_used(&*mem, *head, 1);
+                            posted = true;
+                            continue;
+                        }
+                    }
+                }
+                // SMALL-REQUEST INLINE FAST PATH: with nothing in flight and a single small
+                // (<=64 KiB) contiguous data chain, a direct pread/pwrite in the worker avoids
+                // the io_uring submit_and_wait round-trip for qd1 sequential streams (e.g. the
+                // 64 KiB seed reads). Deep queues (qd32 4 KiB) still use io_uring unchanged.
+                if inflight.is_empty() && chains.len() == 1 {
+                    if let Some(used) = inline_small_io(&*mem, fd_use, chain) {
+                        let _ = q.post_used(&*mem, *head, used);
+                        posted = true;
+                        continue;
+                    }
+                }
                 let mut overlapped = false;
                 if (is_in || is_out) && data.len() > 1 {
                     let mut total: usize = 0;
@@ -394,7 +420,7 @@ fn service_ring<M: GuestMem>(
                     if ok && total > 0 {
                         let iov: Box<[libc::iovec]> = iov.into_boxed_slice();
                         let off = sector * SECTOR;
-                        let fd = fd_buf;
+                        let fd = fd_use;
                         let f = io_uring::types::Fd(fd);
                         let entry = if is_out {
                             io_uring::opcode::Writev::new(f, iov.as_ptr(), iov.len() as u32).offset(off).build()
@@ -436,7 +462,7 @@ fn service_ring<M: GuestMem>(
                         };
                         if let Some(ptr) = host {
                             let off = sector * SECTOR;
-                            let fd = fd_buf;
+                            let fd = fd_use;
                             let f = io_uring::types::Fd(fd);
                             let entry = if is_out {
                                 io_uring::opcode::Write::new(f, ptr as *const u8, total as u32).offset(off).build()
@@ -454,7 +480,7 @@ fn service_ring<M: GuestMem>(
                     }
                 }
                 if !overlapped {
-                    let used = inline_complete(&*mem, fd_buf, chain);
+                    let used = inline_complete(&*mem, fd_use, chain);
                     if status_desc.flags & 2 != 0 {
                         let _ = GuestMem::write_u8(&*mem, status_desc.addr, 0u8);
                     }
@@ -574,7 +600,7 @@ fn worker_main(
                 continue;
             }
             if q.ready && q.has_pending(&*mem) {
-                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir);
+                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir, &shared.vols);
                 if posted {
                     shared.used_seq.fetch_add(1, Ordering::SeqCst);
                     shared.completion.signal();
@@ -645,7 +671,7 @@ fn worker_main(
             }
         }
 
-        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir);
+        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir, &shared.vols);
         if q.packed {
             *shared.parked_cursors.lock().unwrap_or_else(|e| e.into_inner()) = q.packed_cursors();
         }
@@ -1317,6 +1343,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
     })?;
     let mut ring = io_uring::IoUring::new(QUEUE_MAX as u32)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("blk-backend: io_uring: {e}")))?;
+    let empty_vols: Mutex<Vec<(u32, RawFd, bool)>> = Mutex::new(Vec::new());
     let mut q = Ring::new();
     let mut first = true;
     let mut inflight: Vec<(u16, u64, bool, u32, bool)> = Vec::new();
@@ -1363,7 +1390,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
                 continue;
             }
             if q.ready && q.has_pending(&*mem) {
-                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir);
+                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &empty_vols);
                 if posted {
                     ctrl.used_seq.fetch_add(1, Ordering::SeqCst);
                     let one = 1u64.to_ne_bytes();
@@ -1432,7 +1459,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
             }
             if !g.ready { continue; }
         }
-        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir);
+        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &empty_vols);
         if q.packed {
             let (a, aw, u, uw) = q.packed_cursors();
             ctrl.parked_avail_idx.store(a as u32, Ordering::SeqCst);
@@ -1471,6 +1498,7 @@ mod quiesce_tests {
             hold: std::sync::atomic::AtomicBool::new(false),
             parked: std::sync::atomic::AtomicBool::new(false),
             parked_cursors: Mutex::new((0, true, 0, true)),
+            vols: Mutex::new(Vec::new()),
         });
         let w = BlkWorker { shared: shared.clone(), notify: None, guest_kick: -1, dma: None };
         // Simulate a snapshot restore: packed cursors set first, then geometry published.
@@ -1494,6 +1522,7 @@ mod quiesce_tests {
             hold: std::sync::atomic::AtomicBool::new(false),
             parked: std::sync::atomic::AtomicBool::new(false),
             parked_cursors: Mutex::new((0, true, 0, true)),
+            vols: Mutex::new(Vec::new()),
         });
         let w = BlkWorker { shared: shared.clone(), notify: None, guest_kick: -1, dma: None };
         // Without a running worker thread, quiesce times out but must still set hold.

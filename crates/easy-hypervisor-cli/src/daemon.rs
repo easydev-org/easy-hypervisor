@@ -819,6 +819,49 @@ pub(crate) fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value)
             move_to(ctl, x, y);
             ok("")
         }
+        "evio_volume" => {
+            // Phase G: manage evio-blk volumes on the stable PCI controller.
+            // {"command":"evio_volume","op":"add","path":"...","read_only":false}
+            // {"command":"evio_volume","op":"remove","id":N}
+            // {"command":"evio_volume","op":"list"}
+            let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("list");
+            let mut dev = ctl.devices.lock().unwrap_or_else(|e| e.into_inner());
+            match op {
+                "add" => {
+                    let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    if path.is_empty() {
+                        return err("evio_volume add needs path");
+                    }
+                    let ro = req.get("read_only").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let id = req.get("id").and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or_else(|| {
+                        dev.evio_volume_ids().into_iter().max().unwrap_or(0).saturating_add(1)
+                    });
+                    let work = path.rsplit_once('/').map(|(d, _)| d).unwrap_or(".").to_string();
+                    let file = match easy_hypervisor_vmm::diskfile::open_disk(path, false, &work) {
+                        Ok(f) => f,
+                        Err(e) => return err(&format!("evio_volume open {path}: {e}")),
+                    };
+                    match dev.evio_volume_add(id, file, ro) {
+                        Ok(()) => ok(&format!(",\"volume\":{id},\"read_only\":{ro}")),
+                        Err(e) => err(&format!("evio_volume add: {e}")),
+                    }
+                }
+                "remove" => {
+                    let Some(id) = req.get("id").and_then(|v| v.as_u64()) else {
+                        return err("evio_volume remove needs id");
+                    };
+                    match dev.evio_volume_remove(id as u32) {
+                        Ok(()) => ok(&format!(",\"volume\":{id},\"removed\":true")),
+                        Err(e) => err(&format!("evio_volume remove: {e}")),
+                    }
+                }
+                _ => {
+                    let ids = dev.evio_volume_ids();
+                    let list: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+                    ok(&format!(",\"volumes\":[{}]", list.join(",")))
+                }
+            }
+        }
         "hotplug" | "add_disk" => {
             let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
             if path.is_empty() {

@@ -692,6 +692,76 @@ impl Devices {
             .map(|(_, d)| d.as_mut())
     }
 
+    /// Phase G: attach an evio-blk volume disk on the virtio-blk PCI function and announce
+    /// VOLUME_ADD on the evio-channel control plane. Returns the announced volume id.
+    pub fn evio_volume_add(
+        &mut self,
+        id: u32,
+        disk: Box<dyn crate::disk::Disk>,
+        read_only: bool,
+    ) -> Result<(), String> {
+        if id == 0 {
+            return Err("evio volume id 0 is reserved for the default disk".into());
+        }
+        let sectors = disk.len() / 512;
+        let br = self.pci.as_mut().ok_or_else(|| "no PCI bus".to_string())?;
+        let blk = br
+            .slots
+            .iter_mut()
+            .find(|s| s.dev_obj.device_id() == 0x1042)
+            .ok_or_else(|| "no virtio-blk PCI device".to_string())?;
+        if !blk.dev_obj.add_volume(id, disk, read_only) {
+            return Err(format!("evio-blk volume {id} already exists"));
+        }
+        let chan = br
+            .slots
+            .iter_mut()
+            .find(|s| s.dev_obj.device_id() == 0x106a)
+            .ok_or_else(|| "no evio-channel PCI device".to_string())?;
+        if !chan.dev_obj.evio_volume_add(id, sectors, read_only) {
+            // Roll back the backend if the control plane refused (not negotiated / duplicate).
+            if let Some(blk) = br.slots.iter_mut().find(|s| s.dev_obj.device_id() == 0x1042) {
+                blk.dev_obj.remove_volume(id);
+            }
+            return Err("evio-channel control plane not negotiated or volume already present".into());
+        }
+        Ok(())
+    }
+
+    /// Phase G: detach an evio-blk volume and announce VOLUME_REMOVE.
+    pub fn evio_volume_remove(&mut self, id: u32) -> Result<(), String> {
+        if id == 0 {
+            return Err("evio volume id 0 is reserved".into());
+        }
+        let br = self.pci.as_mut().ok_or_else(|| "no PCI bus".to_string())?;
+        let chan = br
+            .slots
+            .iter_mut()
+            .find(|s| s.dev_obj.device_id() == 0x106a)
+            .ok_or_else(|| "no evio-channel PCI device".to_string())?;
+        let announced = chan.dev_obj.evio_volume_remove(id);
+        let blk = br
+            .slots
+            .iter_mut()
+            .find(|s| s.dev_obj.device_id() == 0x1042)
+            .ok_or_else(|| "no virtio-blk PCI device".to_string())?;
+        let removed = blk.dev_obj.remove_volume(id);
+        if announced || removed {
+            Ok(())
+        } else {
+            Err(format!("evio-blk volume {id} not present"))
+        }
+    }
+
+    /// List evio-blk volume ids currently attached on the virtio-blk PCI device.
+    pub fn evio_volume_ids(&self) -> Vec<u32> {
+        self.pci
+            .as_ref()
+            .and_then(|br| br.slots.iter().find(|s| s.dev_obj.device_id() == 0x1042))
+            .map(|s| s.dev_obj.volume_ids())
+            .unwrap_or_default()
+    }
+
     /// Ask the guest to give back `pages` pages via virtio-balloon (no-op if balloon is disabled).
     /// This writes config `num_pages` and raises a config interrupt; the guest's balloon driver then
     /// inflates on its own. Drive it from a host loop / metrics threshold for memory overcommit.
@@ -768,6 +838,27 @@ impl Devices {
         path: &str,
         work_dir: &str,
     ) -> Result<(), VmmError> {
+        // Phase G: if a PCI virtio-blk (0x1042) + evio-channel (0x106a) pair exists, hotplug the
+        // disk as a new evio volume on the stable controller (VOLUME_ADD) instead of a new PCI /
+        // mmio device. Standard guests still see only the default volume.
+        if let Some(br) = self.pci.as_ref() {
+            let has_blk = br.slots.iter().any(|s| s.dev_obj.device_id() == 0x1042);
+            let has_chan = br.slots.iter().any(|s| s.dev_obj.device_id() == 0x106a);
+            if has_blk && has_chan {
+                let next = self
+                    .evio_volume_ids()
+                    .into_iter()
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let file = diskfile::open_disk(path, false, work_dir)
+                    .map_err(|e| VmmError::Load(format!("hotplug open {path}: {e}")))?;
+                self.evio_volume_add(next, file, false)
+                    .map_err(VmmError::Load)?;
+                tracing::info!(path = %path, volume = next, "hotplug: evio-blk volume attached");
+                return Ok(());
+            }
+        }
         const HOT_BASE: u64 = crate::VIRTIO_MMIO_BASE + 6 * crate::virtio_dev::VIRTIO_MMIO_WINDOW;
         if self.virtio.iter().any(|(b, _)| *b == HOT_BASE) {
             return Err(VmmError::Load("hotplug slot 6 already occupied".into()));
@@ -797,6 +888,13 @@ impl Devices {
     /// HOT-REMOVE the slot-6 block device (the guest should unmount first; we detach the device and the
     /// next MMIO access to the slot returns all-ones as an absent device would).
     pub fn hotunplug_disk(&mut self, ctx: &DevCtx) -> bool {
+        // Phase G: remove the highest-numbered evio volume when the PCI controller is present.
+        if let Some(id) = self.evio_volume_ids().into_iter().max() {
+            if self.evio_volume_remove(id).is_ok() {
+                tracing::info!(volume = id, "hotplug: evio-blk volume removed");
+                return true;
+            }
+        }
         let hot_base = crate::VIRTIO_MMIO_BASE + 6 * crate::virtio_dev::VIRTIO_MMIO_WINDOW;
         if let Some(pos) = self.virtio.iter().position(|(b, _)| *b == hot_base) {
             self.virtio.remove(pos);

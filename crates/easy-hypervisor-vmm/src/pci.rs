@@ -644,6 +644,29 @@ pub trait PciDeviceInfo: Send {
     }
     /// Host-side device-specific control: change virtio-mem requested size (no-op for others).
     fn request_mem_size(&mut self, _size: u64) {}
+    /// Phase G: attach/remove an evio-blk volume backend disk (virtio-blk only).
+    fn add_volume(&mut self, _id: u32, _disk: Box<dyn crate::disk::Disk>, _read_only: bool) -> bool {
+        false
+    }
+    fn remove_volume(&mut self, _id: u32) -> bool {
+        false
+    }
+    fn volume_ids(&self) -> Vec<u32> {
+        Vec::new()
+    }
+    /// Phase G/H: announce an evio volume/port over the evio-channel control plane.
+    fn evio_volume_add(&mut self, _id: u32, _sectors: u64, _read_only: bool) -> bool {
+        false
+    }
+    fn evio_volume_remove(&mut self, _id: u32) -> bool {
+        false
+    }
+    fn evio_port_add(&mut self, _port: u32, _mac: [u8; 6]) -> bool {
+        false
+    }
+    fn evio_port_remove(&mut self, _port: u32) -> bool {
+        false
+    }
     /// Host-side balloon control: ask the guest to return `pages` pages (virtio-balloon).
     fn request_inflate(&mut self, _pages: u32) {}
     /// Host-side input event (virtio-input).

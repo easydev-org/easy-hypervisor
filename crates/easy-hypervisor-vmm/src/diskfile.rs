@@ -235,7 +235,7 @@ pub(crate) fn sparse_copy(src: &std::path::Path, dst: &std::path::Path) -> std::
 
 /// Open a disk as a `Disk` backend: qcow2 by magic (needs no overlay copy — its own COW is the
 /// overlay), otherwise a raw file (optionally reflinked/sparse-copied for `overlay`).
-pub(crate) fn open_disk(
+pub fn open_disk(
     path: &str,
     overlay: bool,
     work_dir: &str,

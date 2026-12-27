@@ -166,6 +166,10 @@ pub struct VirtioPciBlk {
     /// virtio-iommu translation for this device: (PCI BDF endpoint, shared state). When set the
     /// device advertises VIRTIO_F_ACCESS_PLATFORM and translates every DMA access via IommuMem.
     iommu: Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)>,
+    /// evio-blk multi-volume table (Phase G): volume id -> backend disk. Volume 0 is `disk`.
+    volumes: std::collections::BTreeMap<u32, Box<dyn crate::disk::Disk>>,
+    /// Volume ids mounted read-only.
+    readonly_vols: std::collections::BTreeSet<u32>,
 }
 
 /// Legacy virtio-0.9.5 I/O-port BAR size (register window + device config from 0x14).
@@ -247,6 +251,8 @@ impl VirtioPciBlk {
             legacy_irq_asserted: false,
             irq: crate::pci::IrqPolicy::default(),
             iommu: None,
+            volumes: std::collections::BTreeMap::new(),
+            readonly_vols: std::collections::BTreeSet::new(),
         })
     }
 
@@ -270,6 +276,15 @@ impl VirtioPciBlk {
 }
 
 impl PciDeviceInfo for VirtioPciBlk {
+    fn add_volume(&mut self, id: u32, disk: Box<dyn crate::disk::Disk>, read_only: bool) -> bool {
+        VirtioPciBlk::add_volume(self, id, disk, read_only)
+    }
+    fn remove_volume(&mut self, id: u32) -> bool {
+        VirtioPciBlk::remove_volume(self, id)
+    }
+    fn volume_ids(&self) -> Vec<u32> {
+        VirtioPciBlk::volume_ids(self)
+    }
     fn set_iommu(
         &mut self,
         endpoint: u32,
@@ -1151,7 +1166,50 @@ impl VirtioPciBlk {
     }
 
     fn handle_chain_descs<M: GuestMem>(&mut self, mem: &M, chain: &[Desc]) -> u32 {
-        proto::serve_chain(mem, self.disk.as_mut(), chain)
+        proto::serve_chain_vol(mem, self.disk.as_mut(), &mut self.volumes, &self.readonly_vols, chain)
+    }
+
+    /// Phase G: attach a backend disk as evio volume `id` (0 is reserved for the default disk).
+    pub fn add_volume(&mut self, id: u32, disk: Box<dyn crate::disk::Disk>, read_only: bool) -> bool {
+        if id == 0 || self.volumes.contains_key(&id) {
+            return false;
+        }
+        // The async io_uring worker routes volume requests by fd: register the volume fd in its
+        // table when the worker is active (raw disks only; qcow2 volumes use the sync path).
+        #[cfg(unix)]
+        if let (Some(w), Some(fd)) = (self.worker.as_ref(), disk.raw_fd()) {
+            w.shared
+                .vols
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((id, fd, read_only));
+        }
+        self.volumes.insert(id, disk);
+        if read_only {
+            self.readonly_vols.insert(id);
+        }
+        true
+    }
+
+    /// Phase G: detach volume `id`.
+    pub fn remove_volume(&mut self, id: u32) -> bool {
+        self.readonly_vols.remove(&id);
+        let removed = self.volumes.remove(&id).is_some();
+        if removed {
+            #[cfg(unix)]
+            if let Some(w) = self.worker.as_ref() {
+                w.shared
+                    .vols
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(vid, _, _)| *vid != id);
+            }
+        }
+        removed
+    }
+
+    pub fn volume_ids(&self) -> Vec<u32> {
+        self.volumes.keys().copied().collect()
     }
 }
 

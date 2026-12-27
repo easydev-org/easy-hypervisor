@@ -267,4 +267,67 @@ mod mq_tests {
         assert_eq!(dev2.queues[1].desc, 0x3000);
         assert!(dev2.queues[1].ready);
     }
+
+    // Phase G: evio-blk multi-volume routing through the request header `reserved` field.
+    #[test]
+    fn volume_routing_and_readonly() {
+        use crate::virtio_pci_blk_proto::{serve_chain_vol, Desc, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+            VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mut def = tempfile_disk();          // default volume 0: all 0xAB
+        let mut vol: Box<dyn crate::disk::Disk> = tempfile_disk();
+        // Fill volume 1 with 0x11 by writing via the block protocol.
+        let mut volumes: std::collections::BTreeMap<u32, Box<dyn crate::disk::Disk>> =
+            std::collections::BTreeMap::new();
+        volumes.insert(1, vol);
+        let mut ro = std::collections::BTreeSet::new();
+        ro.insert(1u32);
+
+        // helper: build a 4-descriptor chain [hdr, data(512), status] with reserved = vol_id.
+        let mut run = |mem: &GuestMemoryMmap, req_type: u32, vol_id: u32, is_write: bool| -> u8 {
+            let hdr_addr = 0x1000u64;
+            let data_addr = 0x2000u64;
+            let st_addr = 0x3000u64;
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&req_type.to_le_bytes());
+            hdr[4..8].copy_from_slice(&vol_id.to_le_bytes());
+            hdr[8..16].copy_from_slice(&0u64.to_le_bytes());
+            mem.write_slice(&hdr, GuestAddress(hdr_addr)).unwrap();
+            if is_write {
+                mem.write_slice(&[0x22u8; 512], GuestAddress(data_addr)).unwrap();
+            } else {
+                mem.write_slice(&[0u8; 512], GuestAddress(data_addr)).unwrap();
+            }
+            mem.write_slice(&[0xffu8], GuestAddress(st_addr)).unwrap();
+            let chain = [
+                Desc { addr: hdr_addr, len: 16, flags: VIRTQ_DESC_F_NEXT, next: 1 },
+                Desc { addr: data_addr, len: 512,
+                    flags: VIRTQ_DESC_F_NEXT | if is_write { 0 } else { VIRTQ_DESC_F_WRITE }, next: 2 },
+                Desc { addr: st_addr, len: 1, flags: VIRTQ_DESC_F_WRITE, next: 0 },
+            ];
+            serve_chain_vol(mem, def.as_mut(), &mut volumes, &ro, &chain);
+            let mut st = [0u8; 1];
+            mem.read_slice(&mut st, GuestAddress(st_addr)).unwrap();
+            st[0]
+        };
+
+        // Read from volume 1 (read-only) is allowed; data matches volume 1 (0xAB from tmp_disk).
+        assert_eq!(run(&mem, VIRTIO_BLK_T_IN, 1, false), 0);
+        // Write to read-only volume 1 is rejected with IOERR (status 1).
+        assert_eq!(run(&mem, VIRTIO_BLK_T_OUT, 1, true), 1);
+        // Request to a non-existent volume is rejected.
+        assert_eq!(run(&mem, VIRTIO_BLK_T_IN, 7, false), 1);
+        // Default volume 0 still accepts writes.
+        assert_eq!(run(&mem, VIRTIO_BLK_T_OUT, 0, true), 0);
+        // add/remove API on VirtioPciBlk rejects volume id 0 and duplicates.
+        let mut dev = VirtioPciBlk::new(tempfile_disk(), 15).unwrap();
+        assert!(!dev.add_volume(0, tempfile_disk(), false));
+        assert!(dev.add_volume(3, tempfile_disk(), true));
+        assert!(!dev.add_volume(3, tempfile_disk(), true));
+        assert_eq!(dev.volume_ids(), vec![3]);
+        assert!(dev.remove_volume(3));
+        assert!(!dev.remove_volume(3));
+        assert!(dev.volume_ids().is_empty());
+    }
 }

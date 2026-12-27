@@ -102,6 +102,30 @@ pub trait VirtioDevice: Send {
     fn take_config_irq(&mut self) -> bool {
         false
     }
+    /// Phase G: attach/remove an evio-blk volume backend disk (virtio-blk only).
+    fn add_volume(&mut self, _id: u32, _disk: Box<dyn crate::disk::Disk>, _read_only: bool) -> bool {
+        false
+    }
+    fn remove_volume(&mut self, _id: u32) -> bool {
+        false
+    }
+    fn volume_ids(&self) -> Vec<u32> {
+        Vec::new()
+    }
+    /// Phase G/H: announce an evio volume/port hotplug event on the control plane
+    /// (implemented by the evio-channel core; other devices ignore it).
+    fn evio_volume_add(&mut self, _id: u32, _sectors: u64, _read_only: bool) -> bool {
+        false
+    }
+    fn evio_volume_remove(&mut self, _id: u32) -> bool {
+        false
+    }
+    fn evio_port_add(&mut self, _port: u32, _mac: [u8; 6]) -> bool {
+        false
+    }
+    fn evio_port_remove(&mut self, _port: u32) -> bool {
+        false
+    }
     /// Host-side device-specific control: change virtio-mem requested size (no-op for others).
     fn request_mem_size(&mut self, _size: u64) {}
     /// Host-side balloon control: ask the guest to return `pages` pages (virtio-balloon).
@@ -697,6 +721,27 @@ impl<D: VirtioDevice> VirtioPci<D> {
 }
 
 impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
+    fn add_volume(&mut self, id: u32, disk: Box<dyn crate::disk::Disk>, read_only: bool) -> bool {
+        self.inner.add_volume(id, disk, read_only)
+    }
+    fn remove_volume(&mut self, id: u32) -> bool {
+        self.inner.remove_volume(id)
+    }
+    fn volume_ids(&self) -> Vec<u32> {
+        self.inner.volume_ids()
+    }
+    fn evio_volume_add(&mut self, id: u32, sectors: u64, read_only: bool) -> bool {
+        self.inner.evio_volume_add(id, sectors, read_only)
+    }
+    fn evio_volume_remove(&mut self, id: u32) -> bool {
+        self.inner.evio_volume_remove(id)
+    }
+    fn evio_port_add(&mut self, port: u32, mac: [u8; 6]) -> bool {
+        self.inner.evio_port_add(port, mac)
+    }
+    fn evio_port_remove(&mut self, port: u32) -> bool {
+        self.inner.evio_port_remove(port)
+    }
     fn set_irq_policy(&mut self, policy: IrqPolicy) {
         self.irq = policy;
         if !self.irq.allow_intx {

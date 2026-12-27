@@ -796,6 +796,18 @@ impl VirtioDevice for VirtioEvioChannelCore {
         self.ctrl_tx_frames = 0;
         self.ctrl_requests = 0;
     }
+    fn evio_volume_add(&mut self, id: u32, sectors: u64, read_only: bool) -> bool {
+        self.volume_add(id, sectors, read_only)
+    }
+    fn evio_volume_remove(&mut self, id: u32) -> bool {
+        self.volume_remove(id)
+    }
+    fn evio_port_add(&mut self, port: u32, mac: [u8; 6]) -> bool {
+        self.port_add(port, mac)
+    }
+    fn evio_port_remove(&mut self, port: u32) -> bool {
+        self.port_remove(port)
+    }
     fn needs_host_poll(&self) -> bool {
         true
     }

@@ -182,6 +182,19 @@ pub(crate) fn collect_chain<M: GuestMem>(mem: &M, desc_base: u64, head: u16) -> 
 /// Serve one descriptor chain against `disk`; returns the used-ring "len" (bytes written to
 /// guest-writable buffers: data-in bytes + status for IN, just status otherwise).
 pub(crate) fn serve_chain<M: GuestMem>(mem: &M, disk: &mut dyn Disk, chain: &[Desc]) -> u32 {
+    serve_chain_vol(mem, disk, &mut std::collections::BTreeMap::new(), &std::collections::BTreeSet::new(), chain)
+}
+
+/// Serve one chain selecting the evio volume from the request header's `reserved` field
+/// (0 = the default `disk`). Volume ids come from evio-channel VOLUME_ADD/REMOVE; a request to a
+/// missing volume, or a write to a read-only volume, completes with status IOERR.
+pub(crate) fn serve_chain_vol<M: GuestMem>(
+    mem: &M,
+    default_disk: &mut dyn Disk,
+    volumes: &mut std::collections::BTreeMap<u32, Box<dyn Disk>>,
+    readonly: &std::collections::BTreeSet<u32>,
+    chain: &[Desc],
+) -> u32 {
     if chain.len() < 2 {
         return 0;
     }
@@ -190,7 +203,42 @@ pub(crate) fn serve_chain<M: GuestMem>(mem: &M, disk: &mut dyn Disk, chain: &[De
     let Some(req_type) = virtio_ring::le_u32(&hdr, 0) else {
         return 0;
     };
-    let Some(sector) = virtio_ring::le_u64(&hdr, 8) else {
+    let vol = virtio_ring::le_u32(&hdr, 4).unwrap_or(0);
+    let Some(status_desc) = chain.last().copied() else {
+        return 0;
+    };
+    let data_descs = &chain[1..chain.len() - 1];
+    if vol != 0 {
+        let is_write = matches!(
+            req_type,
+            VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_FLUSH | VIRTIO_BLK_T_DISCARD
+        );
+        let ok = volumes.contains_key(&vol) && !(is_write && readonly.contains(&vol));
+        if !ok {
+            if status_desc.flags & VIRTQ_DESC_F_WRITE != 0 {
+                let _ = mem.write_obj(1u8, status_desc.addr);
+            }
+            return 1;
+        }
+    }
+    // Split borrow: look up the selected volume, fall back to the default disk.
+    if vol == 0 {
+        return serve_chain_impl(mem, default_disk, chain, &hdr, req_type);
+    }
+    match volumes.get_mut(&vol) {
+        Some(vd) => serve_chain_impl(mem, vd.as_mut(), chain, &hdr, req_type),
+        None => 1,
+    }
+}
+
+fn serve_chain_impl<M: GuestMem>(
+    mem: &M,
+    disk: &mut dyn Disk,
+    chain: &[Desc],
+    hdr: &[u8; 16],
+    req_type: u32,
+) -> u32 {
+    let Some(sector) = virtio_ring::le_u64(hdr, 8) else {
         return 0;
     };
     let Some(status_desc) = chain.last().copied() else {
