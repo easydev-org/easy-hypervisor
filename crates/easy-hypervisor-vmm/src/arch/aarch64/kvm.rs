@@ -49,6 +49,9 @@ pub fn from_kvm<'a>(ex: VcpuExit<'a>) -> Exit<'a> {
     }
 }
 
+/// `KVM_ARM_VCPU_INIT` feature bit: enable PSCI 0.2 (HVC conduit; guests use `PSCI_CPU_ON`/`SYSTEM_OFF`).
+pub const KVM_ARM_VCPU_PSCI_0_2: u32 = 2;
+
 /// `KVM_REG_ARM64_SYSREG` encoding for a system register.
 /// `KVM_REG_ARM64 = 0x6000_0000_0000_0000`, `KVM_REG_ARM64_SYSREG = 0x0013_0000`,
 /// `KVM_REG_SIZE_U64 = 3 << 52`; the op0/op1/crn/crm/op2 fields go into bits 0..15.

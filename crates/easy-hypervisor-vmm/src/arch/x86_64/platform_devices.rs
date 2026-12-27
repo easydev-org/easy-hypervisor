@@ -51,7 +51,7 @@ impl crate::Devices {
     // 8250 console does one 0x3F8 write per byte). Handle them before the general
     // device dispatch chain so a console flood does not walk every unrelated model.
     if let Some(off) = uart8250::port_offset(addr) {
-        let uart = if addr >= 0x2F8 && addr <= 0x2FF { &mut self.x86.uart2 } else { &mut self.x86.uart };
+        let uart = if addr >= 0x2F8 && addr <= 0x2FF { &mut self.x86_mut().uart2 } else { &mut self.x86_mut().uart };
         for &b in data {
             uart.write(off, b);
         }
@@ -120,7 +120,7 @@ impl crate::Devices {
     }
     // = q35 CPU hotplug I/O block (0x0CD8..): selector/command/flags ============
     if cpu_hotplug::CpuHotplug::owns(addr) {
-        self.x86.cpu_hotplug.write(addr, data);
+        self.x86_mut().cpu_hotplug.write(addr, data);
         return ExitAction::Continue;
     }
     // = ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604) =======
@@ -130,22 +130,22 @@ impl crate::Devices {
             let v = u16::from_le_bytes([data[0], data[1]]);
             match addr {
                 0x600 => {
-                    self.x86.acpi_pm.write(0x600, v as u8);
-                    self.x86.acpi_pm.write(0x601, (v >> 8) as u8);
+                    self.x86_mut().acpi_pm.write(0x600, v as u8);
+                    self.x86_mut().acpi_pm.write(0x601, (v >> 8) as u8);
                 }
                 0x602 => {
-                    self.x86.acpi_pm.write(0x602, v as u8);
-                    self.x86.acpi_pm.write(0x603, (v >> 8) as u8);
+                    self.x86_mut().acpi_pm.write(0x602, v as u8);
+                    self.x86_mut().acpi_pm.write(0x603, (v >> 8) as u8);
                 }
-                0x604 => self.x86.acpi_pm.write_cnt(v),
+                0x604 => self.x86_mut().acpi_pm.write_cnt(v),
                 _ => {}
             }
         } else {
             for (i, &b) in data.iter().enumerate() {
-                self.x86.acpi_pm.write(addr + i as u16, b);
+                self.x86_mut().acpi_pm.write(addr + i as u16, b);
             }
         }
-        if self.x86.acpi_pm.power_off {
+        if self.x86_mut().acpi_pm.power_off {
             tracing::info!("guest requested ACPI S5 poweroff");
             return ExitAction::Stop;
         }
@@ -154,7 +154,7 @@ impl crate::Devices {
     // = ACPI SMI command port (0xB2): ACPI_ENABLE/ACPI_DISABLE =================
     if addr == 0xB2 {
         if let Some(&b) = data.first() {
-            self.x86.acpi_pm.smi_command(b);
+            self.x86_mut().acpi_pm.smi_command(b);
         }
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::info!(val = ?data, "SMI_CMD 0xB2");
@@ -212,7 +212,7 @@ impl crate::Devices {
             // and SeaBIOS's A20 probe (in $0x92 / set / verify) otherwise concludes the
             // gate is stuck shut and jumps to the wrap address. MEASURED: that probe
             // failing is what sent the q35 boot to 0xbeffbadc and triple-faulted.
-            self.x86.port92 = b | 0x02;
+            self.x86_mut().port92 = b | 0x02;
         }
         return ExitAction::Continue;
     }
@@ -220,14 +220,14 @@ impl crate::Devices {
     // One map + a match instead of an order-sensitive if-chain; see pio_map::route.
     match crate::pio_map::route(addr) {
         Some(crate::pio_map::PioDev::Dma) => {
-            for &b in data { self.x86.dma.write(addr, b); }
+            for &b in data { self.x86_mut().dma.write(addr, b); }
             return ExitAction::Continue;
         }
         Some(crate::pio_map::PioDev::PitPic) => {
-            self.x86.pit_pic.write(addr, data.first().copied().unwrap_or(0));
+            self.x86_mut().pit_pic.write(addr, data.first().copied().unwrap_or(0));
             // Split mode: the PIT timer thread sleeps until channel 0 is programmed;
             // wake it so it re-reads next_tick_ns() instead of waiting for its poll window.
-            if ctx.split_irqchip && self.x86.pit_pic.ch0_programmed() {
+            if ctx.split_irqchip && self.x86_mut().pit_pic.ch0_programmed() {
                 ctx.ctl.notify_pit_wake();
             }
             return ExitAction::Continue;
@@ -236,10 +236,10 @@ impl crate::Devices {
             if let Some(&b) = data.first() {
                 if addr == 0x70 {
                     if env_flag("EASY_HYPERVISOR_CMOSTR") { eprintln!("CMOSIDX b={:#x}", b); }
-                    self.x86.cmos.write_index(b);
+                    self.x86_mut().cmos.write_index(b);
                 } else {
-                    if env_flag("EASY_HYPERVISOR_CMOSW") { eprintln!("CMOSWR rawidx={:#x} idx={:#x} v={:#x}", self.x86.cmos.peek_raw_index(), self.x86.cmos.peek_index(), b); }
-                    self.x86.cmos.write_data(b);
+                    if env_flag("EASY_HYPERVISOR_CMOSW") { eprintln!("CMOSWR rawidx={:#x} idx={:#x} v={:#x}", self.x86_mut().cmos.peek_raw_index(), self.x86_mut().cmos.peek_index(), b); }
+                    self.x86_mut().cmos.write_data(b);
                     // RTC register A/B may have enabled PIE; wake the RTC timer thread.
                     ctx.ctl.notify_pit_wake();
                 }
@@ -251,12 +251,12 @@ impl crate::Devices {
     }
     // = fw_cfg selector port (0x510): the guest `outw`s the key, so the bytes arrive
     // little-endian (LSB first). Parse LE, not BE. ==========================
-    if addr == fw_cfg::SELECTOR_PORT && self.x86.fw_cfg.is_some() {
+    if addr == fw_cfg::SELECTOR_PORT && self.x86_mut().fw_cfg.is_some() {
         let mut v = 0u16;
         for (i, &b) in data.iter().take(2).enumerate() {
             v |= (b as u16) << (8 * i);
         }
-        self.x86.fw_cfg.as_mut().unwrap().write_selector(v);
+        self.x86_mut().fw_cfg.as_mut().unwrap().write_selector(v);
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::info!(key = format!("{:#x}", v), "fw_cfg SELECT");
         }
@@ -265,7 +265,7 @@ impl crate::Devices {
     // = fw_cfg DMA address register (0x514..0x51b) =========================
     // Firmware writes the HIGH dword to 0x514, then the LOW dword to 0x518, which
     // triggers the transfer. Support the split (two 4-byte) and single 8-byte forms.
-    if self.x86.fw_cfg.is_some() && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
+    if self.x86_mut().fw_cfg.is_some() && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
     {
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::info!(
@@ -279,7 +279,7 @@ impl crate::Devices {
             for (i, &b) in data.iter().take(8).enumerate() {
                 v |= (b as u64) << (8 * i);
             }
-            let fa = self.x86.fw_cfg.as_mut().unwrap();
+            let fa = self.x86_mut().fw_cfg.as_mut().unwrap();
             fa.write_dma(v);
             fa.dma_transfer(&ctx.memory);
         } else if data.len() == 4 && addr == fw_cfg::DMA_PORT {
@@ -287,13 +287,13 @@ impl crate::Devices {
             if tracing::enabled!(tracing::Level::DEBUG) {
                 tracing::info!(val = format!("{:#x}", v), "DMA HIGH(0x514)");
             }
-            self.x86.fw_cfg.as_mut().unwrap().set_dma_high(v);
+            self.x86_mut().fw_cfg.as_mut().unwrap().set_dma_high(v);
         } else if data.len() == 4 && addr == fw_cfg::DMA_PORT + 4 {
             let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
             if tracing::enabled!(tracing::Level::DEBUG) {
                 tracing::info!(val = format!("{:#x}", v), "DMA LOW(0x518)");
             }
-            let fa = self.x86.fw_cfg.as_mut().unwrap();
+            let fa = self.x86_mut().fw_cfg.as_mut().unwrap();
             fa.set_dma_low(v);
             fa.dma_transfer(&ctx.memory);
         }
@@ -352,7 +352,7 @@ impl crate::Devices {
         // build would then take a different boot path from a release build - the worst kind
         // of diagnostic skew. Keep the model authoritative and only tee THR to the sink.
         let port_is_com2 = addr >= 0x2F8 && addr <= 0x2FF;
-        let uart = if port_is_com2 { &mut self.x86.uart2 } else { &mut self.x86.uart };
+        let uart = if port_is_com2 { &mut self.x86_mut().uart2 } else { &mut self.x86_mut().uart };
         for &b in data {
             uart.write(off, b);
         }
@@ -364,9 +364,9 @@ impl crate::Devices {
         // keyboard bug that did not exist. The i8042 side was verified clean at the same
         // time: one key event -> one PUSH_KEY -> one 0x60 read -> OBF back to 0.
     } else if addr == i8042::STATUS {
-        self.x86.i8042.write_status(data.first().copied().unwrap_or(0));
+        self.x86_mut().i8042.write_status(data.first().copied().unwrap_or(0));
     } else if addr == i8042::DATA {
-        self.x86.i8042.write_data(data.first().copied().unwrap_or(0));
+        self.x86_mut().i8042.write_data(data.first().copied().unwrap_or(0));
     } else if (0x3b0..=0x3df).contains(&addr) || (0xb000..=0xb02f).contains(&addr) {
         if crate::envcfg::flag("EHYP_TRACE_VGA") {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -418,7 +418,7 @@ impl crate::Devices {
                 incoming.extend(q.drain(..));
             }
         }
-        let uart = if addr >= 0x2F8 && addr <= 0x2FF { &mut self.x86.uart2 } else { &mut self.x86.uart };
+        let uart = if addr >= 0x2F8 && addr <= 0x2FF { &mut self.x86_mut().uart2 } else { &mut self.x86_mut().uart };
         if !incoming.is_empty() {
             uart.enqueue_input(&incoming);
         }
@@ -471,7 +471,7 @@ impl crate::Devices {
     // = Port 0x92 (system control) read: return the latched byte (A20 state) ==========
     if addr == 0x92 {
         for b in data.iter_mut() {
-            *b = self.x86.port92 | 0x02; // A20 is physically always on (flat memory map)
+            *b = self.x86_mut().port92 | 0x02; // A20 is physically always on (flat memory map)
         }
         return ExitAction::Continue;
     }
@@ -518,19 +518,19 @@ impl crate::Devices {
                 let v = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 for b in data.iter_mut() { *b = v; }
             } else {
-                let v = self.x86.dma.read(addr);
+                let v = self.x86_mut().dma.read(addr);
                 for b in data.iter_mut() { *b = v; }
             }
             return ExitAction::Continue;
         }
         Some(crate::pio_map::PioDev::PitPic) => {
-            let v = self.x86.pit_pic.read(addr);
+            let v = self.x86_mut().pit_pic.read(addr);
             for b in data.iter_mut() { *b = v; }
             return ExitAction::Continue;
         }
         Some(crate::pio_map::PioDev::Cmos) => {
             if addr == 0x71 {
-                let v = self.x86.cmos.read_data();
+                let v = self.x86_mut().cmos.read_data();
                 
                 if env_flag("EASY_HYPERVISOR_CMOSTR") { eprintln!("CMOSRD v={:#x}", v); }
                 for b in data.iter_mut() { *b = v; }
@@ -585,7 +585,7 @@ impl crate::Devices {
     }
     // = q35 CPU hotplug I/O block read (present bitmap / CPU flags) =========
     if cpu_hotplug::CpuHotplug::owns(addr) {
-        self.x86.cpu_hotplug.read(addr, data);
+        self.x86_mut().cpu_hotplug.read(addr, data);
         return ExitAction::Continue;
     }
     // = ACPI fixed-hardware PM block reads (PM1a_EVT 0x600, PM1a_CNT 0x604) ==
@@ -593,7 +593,7 @@ impl crate::Devices {
         // PM timer overflow flag: the timer is 24-bit; bit 23 was set on the last tick.
         let overflow = crate::pm_timer_ticks_clock(&ctx.vm) & (1 << 23) != 0;
         for (i, b) in data.iter_mut().enumerate() {
-            *b = self.x86.acpi_pm.read(addr + i as u16, overflow);
+            *b = self.x86_mut().acpi_pm.read(addr + i as u16, overflow);
         }
         return ExitAction::Continue;
     }
@@ -609,14 +609,14 @@ impl crate::Devices {
         return ExitAction::Continue;
     }
     // = fw_cfg data port (0x511): next byte of the selected item ============
-    if addr == fw_cfg::DATA_PORT && self.x86.fw_cfg.is_some() {
+    if addr == fw_cfg::DATA_PORT && self.x86_mut().fw_cfg.is_some() {
         for b in data.iter_mut() {
-            *b = self.x86.fw_cfg.as_mut().unwrap().read_data_keyed();
+            *b = self.x86_mut().fw_cfg.as_mut().unwrap().read_data_keyed();
         }
         
         if tracing::enabled!(tracing::Level::DEBUG) {
             let (k, off) = {
-                let f = self.x86.fw_cfg.as_ref().unwrap();
+                let f = self.x86_mut().fw_cfg.as_ref().unwrap();
                 (f.cur_key(), f.cur_offset())
             };
             tracing::info!(
@@ -629,7 +629,7 @@ impl crate::Devices {
         return ExitAction::Continue;
     }
     // = fw_cfg DMA signature read (0x514..0x51b): "QEMU CFG" ================
-    if self.x86.fw_cfg.is_some() && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
+    if self.x86_mut().fw_cfg.is_some() && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
     {
         let rel = (addr - fw_cfg::DMA_PORT) as usize;
         let sig = fw_cfg::DMA_SIGNATURE.to_be_bytes(); // bytes as laid out in memory
@@ -646,8 +646,9 @@ impl crate::Devices {
     // WRITE, so the read-back returned all-ones and the probe failed. Return the latched
     // address, honoring the byte lane for 1/2/4-byte accesses (some probes read CF8 a byte
     // or word at a time). The latch is only meaningful once a 4-byte write set it.
+    let legacy_cfg = self.x86_mut().legacy_pci_config;
     if let Some(br) = self.pci.as_ref() {
-        if self.x86.legacy_pci_config && (pci::CONFIG_ADDRESS..pci::CONFIG_ADDRESS + 4).contains(&addr) {
+        if legacy_cfg && (pci::CONFIG_ADDRESS..pci::CONFIG_ADDRESS + 4).contains(&addr) {
             let lane = (addr - pci::CONFIG_ADDRESS) as usize;
             let v = br.addr_latch.to_le_bytes();
             for (k, b) in data.iter_mut().enumerate() {
@@ -710,7 +711,7 @@ impl crate::Devices {
             }
         }
         let port_is_com2 = addr >= 0x2F8 && addr <= 0x2FF;
-        let uart = if port_is_com2 { &mut self.x86.uart2 } else { &mut self.x86.uart };
+        let uart = if port_is_com2 { &mut self.x86_mut().uart2 } else { &mut self.x86_mut().uart };
         if !incoming.is_empty() {
             uart.enqueue_input(&incoming);
         }
@@ -743,13 +744,13 @@ impl crate::Devices {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 600 {
-                eprintln!("I8042_STATUS_RD obf={}", self.x86.i8042.has_output());
+                eprintln!("I8042_STATUS_RD obf={}", self.x86_mut().i8042.has_output());
             }
         }
         // i8042 status: OBF (bit0) reflects whether a response byte is queued; IBF (bit1)
         // is always clear. See crate::i8042 for why a constant byte cannot satisfy both
         // the kernel DELAY poll and the atkbdc/atkbd command protocol.
-        let v = self.x86.i8042.read_status();
+        let v = self.x86_mut().i8042.read_status();
         for b in data.iter_mut() {
             *b = v;
         }
@@ -760,10 +761,10 @@ impl crate::Devices {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 200 {
-                eprintln!("I8042_DATA_RD queued={}", self.x86.i8042.has_output());
+                eprintln!("I8042_DATA_RD queued={}", self.x86_mut().i8042.has_output());
             }
         }
-        let v = self.x86.i8042.read_data();
+        let v = self.x86_mut().i8042.read_data();
         for b in data.iter_mut() {
             *b = v;
         }
@@ -904,21 +905,21 @@ impl crate::Devices {
                 }
                 // = Fixed-MMIO devices (GED / HPET / IOAPIC0 / IOAPIC2 / TPM): route by address ====
                 // One declarative map instead of an order-sensitive if-chain; see mmio_map::route.
-                match crate::mmio_map::route(addr, self.x86.hpet_enabled, ctx.split_irqchip) {
+                match crate::mmio_map::route(addr, self.x86_mut().hpet_enabled, ctx.split_irqchip) {
                     Some(crate::mmio_map::MmioDev::Ged) => {
-                        self.x86.ged.dev_read(addr, &mut data[..]);
+                        self.x86_mut().ged.dev_read(addr, &mut data[..]);
                         return Some(ExitAction::Continue);
                     }
                     Some(crate::mmio_map::MmioDev::Hpet) => {
-                        self.x86.hpet.dev_read(addr, &mut data[..]);
+                        self.x86_mut().hpet.dev_read(addr, &mut data[..]);
                         return Some(ExitAction::Continue);
                     }
                     Some(crate::mmio_map::MmioDev::IoApic2) => {
-                        self.x86.ioapic2.dev_read(addr, &mut data[..]);
+                        self.x86_mut().ioapic2.dev_read(addr, &mut data[..]);
                         return Some(ExitAction::Continue);
                     }
                     Some(crate::mmio_map::MmioDev::IoApic0) => {
-                        self.x86.ioapic0.dev_read(addr, &mut data[..]);
+                        self.x86_mut().ioapic0.dev_read(addr, &mut data[..]);
                         return Some(ExitAction::Continue);
                     }
                     Some(crate::mmio_map::MmioDev::Tpm) => {
@@ -1007,29 +1008,29 @@ impl crate::Devices {
                     return Some(ExitAction::Continue);
                 }
                 // = Fixed-MMIO devices (GED / HPET / IOAPIC0 / IOAPIC2 / TPM): route by address ====
-                match crate::mmio_map::route(addr, self.x86.hpet_enabled, ctx.split_irqchip) {
+                match crate::mmio_map::route(addr, self.x86_mut().hpet_enabled, ctx.split_irqchip) {
                     Some(crate::mmio_map::MmioDev::Ged) => {
-                        self.x86.ged.dev_write(addr, data);
-                        if self.x86.ged.power_off {
+                        self.x86_mut().ged.dev_write(addr, data);
+                        if self.x86_mut().ged.power_off {
                             tracing::info!("guest requested poweroff via ACPI GED");
                             return Some(ExitAction::Stop);
                         }
-                        if self.x86.ged.reset {
+                        if self.x86_mut().ged.reset {
                             tracing::info!("guest requested reset via ACPI GED (unsupported)");
-                            self.x86.ged.reset = false;
+                            self.x86_mut().ged.reset = false;
                         }
                         return Some(ExitAction::Continue);
                     }
                     Some(crate::mmio_map::MmioDev::Hpet) => {
-                        self.x86.hpet.dev_write(addr, data);
+                        self.x86_mut().hpet.dev_write(addr, data);
                         return Some(ExitAction::Continue);
                     }
                     Some(crate::mmio_map::MmioDev::IoApic2) => {
-                        self.x86.ioapic2.dev_write(addr, data);
+                        self.x86_mut().ioapic2.dev_write(addr, data);
                         return Some(ExitAction::Continue);
                     }
                     Some(crate::mmio_map::MmioDev::IoApic0) => {
-                        self.x86.ioapic0.dev_write(addr, data);
+                        self.x86_mut().ioapic0.dev_write(addr, data);
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             let v = data
                                 .iter()
@@ -1039,7 +1040,7 @@ impl crate::Devices {
                             tracing::info!(
                                 addr = format!("{:#x}", addr),
                                 val = format!("{:#x}", v),
-                                sel = self.x86.ioapic0.sel(),
+                                sel = self.x86_mut().ioapic0.sel(),
                                 "IOAPIC0 WR"
                             );
                         }

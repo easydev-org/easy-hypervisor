@@ -30,6 +30,14 @@ pub(crate) fn build_snd_tap(
 
 impl MicroVm {
     pub fn create(config: &MachineConfig) -> Result<Self, VmmError> {
+        // AArch64 builds construct the `virt` machine (Image + DTB + GICv3 + PL011 + virtio-mmio)
+        // instead of the x86 microvm/PC machine.
+        #[cfg(target_arch = "aarch64")]
+        {
+            return Self::create_aarch64(config);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
         if !config.machine.is_direct() {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }
@@ -415,6 +423,7 @@ impl MicroVm {
             ecam_base: PCI_ECAM_ADDR,
             kernel_format: kernel_format,
             entry_rip: entry_rip,
+            dtb_addr: 0,
             vcpus: config.vcpus.max(1),
             smp: config.smp,
             cpu_model: config.cpu,
@@ -477,7 +486,7 @@ impl MicroVm {
                 pci_intx_level: Vec::new(),
                 ioapic2_irqfds: std::collections::HashMap::new(),
                 level_asserted: [false; 48],
-                x86: crate::arch::x86_64::platform_devices::X86Platform {
+                x86: Some(crate::arch::x86_64::platform_devices::X86Platform {
                 uart,
                 fw_cfg: None,
                 port92: 0x02, // bit1 = A20 gate enabled, as a real PC is after reset
@@ -497,8 +506,9 @@ impl MicroVm {
                 i8042: i8042::I8042::new(),
                 uart_irq: uart_irq.clone(),
                 uart2: uart8250::Uart8250::with_sink(uart8250::MutexFile::new(uart_sink)),
-                },
-            })),
+                }),
+                arm_uart: None,
+                arm_uart_irq_latched: false,            })),
             ctx: DevCtx {
                 serial_path_for_tick: config.serial_log.clone(),
                 vm: vm_arc.clone(),
@@ -515,5 +525,6 @@ impl MicroVm {
     }
 
         }
+    }
 
 }

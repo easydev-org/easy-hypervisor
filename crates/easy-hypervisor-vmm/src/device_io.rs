@@ -36,6 +36,14 @@ impl Devices {
                 }
             }
             HvExit::Io(IoAccess::MmioRead { addr, data }) => {
+                // AArch64 PL011 UART at 0x0900_0000 (virt machine).
+                #[cfg(target_arch = "aarch64")]
+                if let Some(u) = self.arm_uart.as_mut() {
+                    if u.owns(addr) {
+                        u.read(addr, data);
+                        return ExitAction::Continue;
+                    }
+                }
                 // virtio-mmio transports (arch-neutral: bases are registered per machine).
                 if let Some((off, d)) = crate::virtio_dev::resolve(&mut self.virtio, addr) {
                     d.read(off, data);
@@ -54,6 +62,13 @@ impl Devices {
                 for b in data.iter_mut() { *b = 0xff; }
             }
             HvExit::Io(IoAccess::MmioWrite { addr, data }) => {
+                #[cfg(target_arch = "aarch64")]
+                if let Some(u) = self.arm_uart.as_mut() {
+                    if u.owns(addr) {
+                        u.write(addr, data);
+                        return ExitAction::Continue;
+                    }
+                }
                 // virtio-mmio transports (arch-neutral: bases are registered per machine).
                 if let Some((off, d)) = crate::virtio_dev::resolve(&mut self.virtio, addr) {
                     d.write(off, data, &ctx.memory);

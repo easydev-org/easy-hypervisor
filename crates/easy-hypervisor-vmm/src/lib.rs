@@ -434,6 +434,9 @@ pub struct MicroVm {
     pub(crate) kernel_format: KernelFormat,
     /// The RIP the vCPU must start at (bzImage 64-bit entry, or the PVH 32-bit entry).
     pub(crate) entry_rip: u64,
+    /// AArch64: physical address of the DTB handed to the guest in x0 (0 on x86_64).
+    #[allow(dead_code)]
+    pub(crate) dtb_addr: u64,
     /// Number of vCPUs to run (BSP + APs). APs are spawned as bare KVM_RUN threads.
     pub(crate) vcpus: u8,
     /// Bring up secondary vCPUs (APIC INIT/SIPI). From `machine.smp`.

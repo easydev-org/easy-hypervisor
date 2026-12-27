@@ -520,6 +520,17 @@ impl MicroVm {
         let (cpuid, host_is_intel) = self.setup_x86_bsp(&mut vcpu)?;
         #[cfg(not(target_arch = "x86_64"))]
         let (cpuid, host_is_intel): (Vec<crate::hv::CpuidEntry>, bool) = (Vec::new(), false);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // AArch64 direct Image boot: PC = entry, x0 = DTB address, EL1h with MMU off.
+            crate::arch::aarch64::boot::setup_image_boot(
+                vcpu.as_mut(),
+                self.entry_rip,
+                self.dtb_addr,
+            )?;
+            vcpu.vcpu_init(&[crate::arch::aarch64::kvm::KVM_ARM_VCPU_PSCI_0_2])
+                .unwrap_or_else(|e| tracing::warn!(err = %e, "AArch64 vcpu_init failed"));
+        }
         #[cfg(unix)]
         {
         // = INTERRUPT DELIVERY VIA KVM_IRQFD (Firecracker's model, the modern one) ============
@@ -674,8 +685,8 @@ impl MicroVm {
                     // Ask the PIT when the next expiry is (ns). None = channel 0 unprogrammed.
                     let (wait_us, armed) = {
                         let d = devs_tick.lock().unwrap_or_else(|e| e.into_inner());
-                        let armed = d.x86.pit_pic.ch0_programmed();
-                        let wait = d.x86.pit_pic.next_tick_ns().map(|ns| (ns / 1000).max(50));
+                        let armed = d.x86_ref().pit_pic.ch0_programmed();
+                        let wait = d.x86_ref().pit_pic.next_tick_ns().map(|ns| (ns / 1000).max(50));
                         (wait, armed)
                     };
                     match (armed, wait_us) {
@@ -685,7 +696,7 @@ impl MicroVm {
                             let fired = {
                                 let mut d = devs_tick.lock().unwrap_or_else(|e| e.into_inner());
                                 d.advance_pit(&ctx_tick);
-                                d.x86.pit_pic.ch0_programmed()
+                                d.x86_ref().pit_pic.ch0_programmed()
                             };
                             if fired {
                                 ctl_tick.wake_bsp();
@@ -716,8 +727,8 @@ impl MicroVm {
                     }
                     let wait_ns = {
                         let d = devs_rtc.lock().unwrap_or_else(|e| e.into_inner());
-                        let rtc = d.x86.cmos.next_periodic_ns();
-                        let hpet = if d.x86.hpet_enabled { d.x86.hpet.next_event_ns() } else { None };
+                        let rtc = d.x86_ref().cmos.next_periodic_ns();
+                        let hpet = if d.x86_ref().hpet_enabled { d.x86_ref().hpet.next_event_ns() } else { None };
                         match (rtc, hpet) {
                             (Some(a), Some(b)) => Some(a.min(b)),
                             (a, b) => a.or(b),
