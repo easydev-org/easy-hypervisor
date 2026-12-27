@@ -659,6 +659,10 @@ impl MicroVm {
             }
         }
         }
+        // x86 PC platform timer threads (userspace PIT for split-irqchip, MC146818 RTC + HPET).
+        // AArch64 has no PIT/RTC/HPET: the architected generic timer is part of the GIC/CPU model.
+        #[cfg(target_arch = "x86_64")]
+        {
         // = HOST PIT TICK THREAD (split-irqchip only, program-driven) ====================
         // Under split there is no in-kernel PIT, so our userspace i8254 must be advanced from THIS
         // thread on wall-clock time: the run loop also advances it on every vCPU exit, but a guest
@@ -752,6 +756,7 @@ impl MicroVm {
                     }
                 })
                 .ok();
+        }
         }
         #[cfg(unix)] {
         // virtio-blk runs on a dedicated I/O thread by default (the same model qemu/Firecracker/CH use:
