@@ -1133,12 +1133,21 @@ P0 平台层（三 OS 可编译）
 - 验证：`cargo check --target {x86_64,aarch64}-apple-darwin`、`{x86_64,aarch64}-unknown-linux-gnu`、
   `x86_64-pc-windows-gnu` 全绿，加 macos-arm64 CI job（编译 + TCG 启动 Linux Image）。
 
-### P1 — TCG 解耦 guest/host，x86_64 宿主开放 arm64 guest
-- 解耦 `arch/aarch64/{machine,boot,virtio,pl011}.rs` 的 `cfg(target_arch = "aarch64")`：guest
-  架构由 `MachineConfig.arch` 决定而不是编译目标决定；
-- `open_hypervisor` 的 `HypervisorKind::Tcg` 对 x86_64 宿主开放（转发到 `arch/aarch64/tcg::TcgAarch64`）；
-- x86_64 宿主的 `ehyp run` 走现有 JIT（x86-64 emitter），`machine = "virt"` 可启动 arm64 Linux；
-- 验证：x86_64 CI 跑 arm64-tcg boot smoke（已有）、tcg_bench 回归。
+### P1 — TCG 解耦 guest/host，x86_64 宿主开放 arm64 guest【2026-12-27 基本完成，剩 JIT 内核启动 bug】
+- 已完成：`arch/aarch64/{machine,virtio,snapshot}.rs` 在所有宿主编译；`open_hypervisor(Tcg)` 全平台开放；
+  `MicroVm::create` 在 `machine=virt` 或 `arch=aarch64` 时构造 arm virt 机；`device_io`/`devices`/
+  `machine_run` 里 arm PL011、GIC 中断、Image 启动、PSCI vcpu_init 改为运行时判断（不再 `cfg(target_arch)`）；
+  x86_64 宿主 `ehyp run --config` 用 x86-64 JIT 跑 arm64 裸机 bench5（201M insn）实测 **~650 MIPS**（超出
+  QEMU 同机 746–835 MIPS 的 ~80%，通过 `BENCH-DONE` 正常退出）。
+- 修复的 JIT 边界 bug（由新增的 `tests/jit_step_diff.rs` 指令级差分 + 真内核 Image 发现）：
+  `LSLV/LSRV/ASRV/RORV` 移位量错误（用了被右移的值）、`BFM` 合并逻辑、pair 用 `opc==2` 判 64-bit 写反
+  （LDP 32/64 与 LDPSW 的 scale/sign 搞混）、`do_ldst` 把 64-bit `opc==2` 当 PRFM、`LDRSB/LDRSH` 32-bit
+  条件写错、`EXIT_INTERP` 未回滚预算计数导致解释器多算一条指令、MRS/MSR 被 NOP 掩码误匹配。
+  差分：`jit_check` 全过；`jit_step_diff` 对真实内核 Image 跑 **200,000,000 条指令逐 512 条对比完全一致**。
+- **剩余**：x86_64 宿主 `ehyp run --config` 启动真实 arm64 Linux（Ubuntu Image+initrd）时，JIT 路径在
+  `Ignoring spurious kernel translation fault` 后停住（解释器路径可继续解包 initramfs 到 217 行日志）。
+  说明还有一条只在内核 MMU/异常路径触发的 JIT 语义差异（差分测试在 200M 条内未覆盖到该路径）；需要
+  继续用内核日志+单指令差分定位修复。P2（UEFI/ACPI/PCIe/ITS/WoA）待 P1 内核启动修好后推进。
 
 ### P2 — AArch64 机器补全（UEFI / ACPI / PCIe / ITS）— 为 WoA 做准备
 - `virt` 补 PL031 RTC、`KernelFormat::Uefi`（EDK2 ArmVirtQemu/AAVMF LNG/LTSC 固件 + pflash vars）、

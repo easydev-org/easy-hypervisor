@@ -52,6 +52,8 @@ fn jit_matches_interpreter() {
     check("br1", &[0xf100047f, 0x54000040, 0x91000442, 0xd503201f], &[(3, 0), (2, 0)], 4);
     // mul, madd, udiv, sdiv, lslv, rorv, clz, rev
     check("mul1", &[0x9b067ca4, 0x9b061ca5, 0x9ac608c6, 0x9ac60cc7, 0x9ac620c8, 0x9ac62cc9, 0xdac010ca, 0xdac00ccb], &[(4, 7), (5, 3), (6, 100), (7, -9i64 as u64), (8, 3)], 8);
+    // stp x29, x30, [sp, #16] ; add x29, sp, #16
+    check("stp-x29", &[0xa9017bfd, 0x910043fd], &[(31, 0x4000_8000), (29, 0x4455_cfa0), (30, 0x1111)], 2);
     // ldr literal + adr
     check("lit1", &[0x58000044, 0x10000063, 0xd503201f, 0xd503201f, 0x11223344, 0x55667788], &[], 5);
 }

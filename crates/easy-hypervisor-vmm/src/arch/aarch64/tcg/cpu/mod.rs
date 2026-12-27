@@ -177,6 +177,8 @@ pub struct Aarch64 {
     /// `run_tcg` on the next iteration.
     #[cfg(all(target_arch = "x86_64", unix))]
     pub(super) jit_stop: Option<Stop>,
+    /// Per-CPU JIT switch: `None` = default (JIT on unless EH_NO_JIT), `Some(true/false)` = forced.
+    pub(super) jit_forced: Option<bool>,
 }
 
 #[inline(always)]
@@ -300,9 +302,6 @@ fn extend(v: u64, opt: u32) -> u64 {
 }
 
 /// AddWithCarry; returns (result, (N, Z, C, V)).
-#[cfg(all(target_arch = "x86_64", unix))]
-static JIT_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
 fn awc(a: u64, b: u64, cin: bool, sf: bool) -> (u64, (bool, bool, bool, bool)) {
     if sf {
         let (r1, c1) = a.overflowing_add(b);
@@ -464,6 +463,7 @@ impl Aarch64 {
             recheck: false,
             #[cfg(all(target_arch = "x86_64", unix))]
             jit_stop: None,
+            jit_forced: None,
         }
     }
 
@@ -1495,19 +1495,18 @@ impl Cpu for Aarch64 {
 impl Aarch64 {
     /// `EH_NO_JIT` forces the interpreter path (used by correctness tests to compare both).
     fn jit_disabled(&self) -> bool {
-        use std::sync::atomic::Ordering;
-        let v = JIT_STATE.load(Ordering::Relaxed);
-        if v != 0 {
-            return v == 2;
+        match self.jit_forced {
+            Some(on) => !on,
+            None => {
+                static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *OFF.get_or_init(|| crate::envcfg::get("EH_NO_JIT").is_some())
+            }
         }
-        let off = crate::envcfg::get("EH_NO_JIT").is_some() as u8;
-        JIT_STATE.store(1 + off, Ordering::Relaxed);
-        off == 1
     }
 
-    /// Test hook: force the x86-64 JIT on (`true`) or the interpreter (`false`).
+    /// Test hook: force the x86-64 JIT on (`true`) or the interpreter (`false`) for this CPU.
     pub fn set_jit_enabled(&mut self, on: bool) {
-        JIT_STATE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+        self.jit_forced = Some(on);
     }
 
     fn jit_prepare(&mut self, bus: &Bus) {

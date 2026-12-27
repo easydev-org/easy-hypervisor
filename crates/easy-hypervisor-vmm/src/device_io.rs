@@ -36,8 +36,8 @@ impl Devices {
                 }
             }
             HvExit::Io(IoAccess::MmioRead { addr, data }) => {
-                // AArch64 PL011 UART at 0x0900_0000 (virt machine).
-                #[cfg(target_arch = "aarch64")]
+                // AArch64 PL011 UART at 0x0900_0000 (virt machine); runtime-checked so an
+                // x86_64 host can also run an arm64 guest with TCG.
                 if let Some(u) = self.arm_uart.as_mut() {
                     if u.owns(addr) {
                         u.read(addr, data);
@@ -62,7 +62,6 @@ impl Devices {
                 for b in data.iter_mut() { *b = 0xff; }
             }
             HvExit::Io(IoAccess::MmioWrite { addr, data }) => {
-                #[cfg(target_arch = "aarch64")]
                 if let Some(u) = self.arm_uart.as_mut() {
                     if u.owns(addr) {
                         u.write(addr, data);

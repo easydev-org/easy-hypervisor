@@ -30,13 +30,14 @@ pub(crate) fn build_snd_tap(
 
 impl MicroVm {
     pub fn create(config: &MachineConfig) -> Result<Self, VmmError> {
-        // AArch64 builds construct the `virt` machine (Image + DTB + GICv3 + PL011 + virtio-mmio)
-        // instead of the x86 microvm/PC machine.
-        #[cfg(target_arch = "aarch64")]
+        // AArch64 guest (machine = "virt" or arch = "aarch64"): construct the arm `virt` machine
+        // (Image + DTB + GIC + PL011 + virtio-mmio) on every host architecture. Guest ISA is a
+        // config choice, not a compile target.
+        if config.machine == easy_hypervisor_config::MachineKind::Virt
+            || config.arch == easy_hypervisor_config::Arch::Aarch64
         {
             return Self::create_aarch64(config);
         }
-        #[cfg(not(target_arch = "aarch64"))]
         {
         if !config.machine.is_direct() {
             return Err(VmmError::NotMicrovm(config.machine.clone()));

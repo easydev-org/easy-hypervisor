@@ -1015,20 +1015,12 @@ pub(crate) fn open_hypervisor(
 ) -> Result<Arc<dyn hv::Hypervisor>, VmmError> {
     match config.hypervisor {
         easy_hypervisor_config::HypervisorKind::Tcg => {
-            #[cfg(target_arch = "aarch64")]
-            {
-                let hv = crate::arch::aarch64::tcg::TcgAarch64::open()
-                    .map_err(|e| VmmError::Kvm(e.to_string()))?;
-                Ok(Arc::new(hv))
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                let _ = config;
-                Err(VmmError::Kvm(
-                    "hypervisor = \"tcg\" is the AArch64 software emulator; this build targets x86_64"
-                        .into(),
-                ))
-            }
+            // The TCG backend is the AArch64 software emulator; it runs on any host (x86-64 JIT
+            // on x86_64 hosts, interpreter elsewhere). The guest machine is chosen by
+            // `machine = "virt"` / `arch = "aarch64"`.
+            let hv = crate::arch::aarch64::tcg::TcgAarch64::open()
+                .map_err(|e| VmmError::Kvm(e.to_string()))?;
+            Ok(Arc::new(hv))
         }
         easy_hypervisor_config::HypervisorKind::Kvm => {
             #[cfg(target_os = "linux")]
@@ -1080,7 +1072,7 @@ pub(crate) fn open_hypervisor(
 /// Whether the configured backend can run on this host (checked by the CLI before booting).
 pub fn hypervisor_available(config: &MachineConfig) -> bool {
     match config.hypervisor {
-        easy_hypervisor_config::HypervisorKind::Tcg => cfg!(target_arch = "aarch64"),
+        easy_hypervisor_config::HypervisorKind::Tcg => true,
         easy_hypervisor_config::HypervisorKind::Kvm => kvm_available(),
         easy_hypervisor_config::HypervisorKind::Easyos => cfg!(feature = "easyos-real-sys"),
         easy_hypervisor_config::HypervisorKind::Whpx => cfg!(windows),

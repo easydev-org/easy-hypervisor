@@ -186,6 +186,9 @@ impl Devices {
     /// devices (transport registers + queue cursors) and the PCI bridge (BARs/command + each
     /// device's transport state). Guest memory (the rings/buffers themselves) is saved separately.
     pub(crate) fn snapshot_state(&self) -> Option<Vec<u8>> {
+        if self.x86.is_none() {
+            return None;
+        }
         let mut w = crate::snapshot::W::new();
         w.u8(self.x86_ref().port92);
         w.bytes(&self.x86_ref().cmos.snapshot_state());
@@ -295,6 +298,9 @@ impl Devices {
     /// Restore state written by [`Devices::snapshot_state`]. Every section must decode cleanly; a
     /// mismatched topology (different device count) returns false without half-applying.
     pub(crate) fn restore_state(&mut self, bytes: &[u8]) -> bool {
+        if self.x86.is_none() {
+            return false;
+        }
         let mut r = crate::snapshot::R::new(bytes);
         let Some(port92) = r.u8() else { return false; };
         self.x86_mut().port92 = port92;
@@ -752,7 +758,7 @@ impl Devices {
         self.virtio.push((HOT_BASE, Box::new(dev)));
         // Nudge the guest to rescan the virtio-mmio bus: raise a GED device-hotplug event (bit 2) and
         // IRQ9, matching qemu's ACPI hotplug notify. The guest's acpi_ged handler reads it.
-        self.x86_mut().ged.set_event(1 << 2);
+        if let Some(x) = self.x86.as_mut() { x.ged.set_event(1 << 2); }
         let _ = ctx.vm.set_irq_line(9, true);
         tracing::info!(path = %path, "hotplug: virtio-blk attached at slot 6");
         Ok(())
@@ -773,7 +779,7 @@ impl Devices {
         let hot_base = crate::VIRTIO_MMIO_BASE + 6 * crate::virtio_dev::VIRTIO_MMIO_WINDOW;
         if let Some(pos) = self.virtio.iter().position(|(b, _)| *b == hot_base) {
             self.virtio.remove(pos);
-            self.x86_mut().ged.set_event(1 << 2);
+            if let Some(x) = self.x86.as_mut() { x.ged.set_event(1 << 2); }
             let _ = ctx.vm.set_irq_line(9, true);
             tracing::info!("hotplug: virtio-blk at slot 6 removed");
             true
@@ -801,9 +807,14 @@ impl Devices {
     /// the four hand-written copies of the same logic that used to live at each device site.
     pub(crate) fn inject_irq(&mut self, gsi: u32, level: bool, ctx: &DevCtx) {
         // AArch64 `virt`: a device line number is a GIC SPI (PL011 = 1, virtio slot i = 16+i).
+        // Checked at runtime so an x86_64 host can run an arm64 guest under TCG.
+        if self.x86.is_none() {
+            let _ = ctx.vm.set_arm_irq_line(0, crate::hv::ARM_IRQ_TYPE_SPI, gsi, level);
+            return;
+        }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = ctx.vm.set_arm_irq_line(0, crate::hv::ARM_IRQ_TYPE_SPI, gsi, level);
+            let _ = (gsi, level, ctx);
             return;
         }
         #[cfg(target_arch = "x86_64")]
@@ -1095,10 +1106,12 @@ impl Devices {
             br.pirq_level = [false; crate::pirq::MAX_PIRQS];
             br.pic_irq_level = [false; 16];
         }
-        self.x86_mut().pit_pic = pit_pic::PitPic::new();
-        self.x86_mut().ioapic0 = ioapic::IoApic2::new();
-        self.x86_mut().ioapic2 = ioapic::IoApic2::new();
-        self.x86_mut().i8042 = i8042::I8042::new();
+        if let Some(x) = self.x86.as_mut() {
+            x.pit_pic = pit_pic::PitPic::new();
+            x.ioapic0 = ioapic::IoApic2::new();
+            x.ioapic2 = ioapic::IoApic2::new();
+            x.i8042 = i8042::I8042::new();
+        }
         self.virtio_msi_latch.iter_mut().for_each(|b| *b = false);
         self.level_asserted.iter_mut().for_each(|b| *b = false);
         tracing::info!("device reset: PCI devices + PIT + IOAPIC + i8042 reset to power-on state");
@@ -1109,6 +1122,9 @@ impl Devices {
     /// GSI route `(i, PIC_MASTER/SLAVE, i)` puts the level on the PIC as well as the IOAPIC (GSI 2 is
     /// the unrouted cascade pin and is skipped). Under split-irqchip the userspace PIC owns it.
     fn drive_pic_isa_irq(&mut self, irq: u8, high: bool, ctx: &DevCtx) {
+        if self.x86.is_none() {
+            return;
+        }
         if ctx.split_irqchip {
             self.x86_mut().pit_pic.set_line(irq, high);
             while let Some(vec) = self.x86_mut().pit_pic.pending_vector() {
@@ -1144,10 +1160,9 @@ impl Devices {
                 q.drain(..).collect()
             };
             if !incoming.is_empty() {
-                #[cfg(target_arch = "x86_64")]
-                self.x86_mut().uart.enqueue_input(&incoming);
-                #[cfg(not(target_arch = "x86_64"))]
-                if let Some(u) = self.arm_uart.as_mut() {
+                if let Some(x) = self.x86.as_mut() {
+                    x.uart.enqueue_input(&incoming);
+                } else if let Some(u) = self.arm_uart.as_mut() {
                     u.enqueue_input(&incoming);
                 }
             }
@@ -1168,7 +1183,7 @@ impl Devices {
         // for delay and are unaffected. Under split there is no in-kernel PIT, so this userspace
         // model is the only source of IRQ0.
         #[cfg(target_arch = "x86_64")]
-        {
+        if self.x86.is_some() {
             self.advance_pit(ctx);
             self.advance_rtc(ctx);
             self.advance_hpet(ctx);
@@ -1294,14 +1309,12 @@ impl Devices {
         }
         // COM1 serial IRQ (GSI4): level line driven by the UART model's irq flag; lowered when the
         // guest reads IIR. inject_irq is idempotent on a steady level.
-        #[cfg(target_arch = "x86_64")]
-        {
-            let want = self.x86_ref().uart_irq.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(x) = self.x86.as_ref() {
+            let want = x.uart_irq.load(std::sync::atomic::Ordering::Relaxed);
             self.inject_irq(4, want, ctx);
         }
         // AArch64 PL011 serial IRQ (GIC SPI 1): drive its GIC line when the UART's masked interrupt
         // status changes. `set_arm_irq_line` maps SPI n -> GIC line 32+n.
-        #[cfg(target_arch = "aarch64")]
         if let Some(u) = self.arm_uart.as_ref() {
             let want = u.irq_level();
             if want != self.arm_uart_irq_latched {

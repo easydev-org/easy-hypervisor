@@ -6,11 +6,8 @@
 pub mod boot;
 pub mod pl011;
 pub mod regs;
-#[cfg(target_arch = "aarch64")]
 pub mod virtio;
-#[cfg(all(target_arch = "aarch64", unix))]
 pub mod machine;
-#[cfg(target_arch = "aarch64")]
 pub mod snapshot;
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]

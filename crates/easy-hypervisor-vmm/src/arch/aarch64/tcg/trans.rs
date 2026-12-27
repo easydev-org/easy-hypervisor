@@ -335,13 +335,13 @@ impl Tr {
                 self.mem_load(size, false, R15);
                 self.st_zr(rt, R15, true);
             }
-            2 if size == 3 => return true, // PRFM
+            2 if size == 8 => return true, // PRFM
             2 => {
                 self.mem_addr(size, 1, false);
                 self.mem_load(size, true, R15);
                 self.st_zr(rt, R15, true);
             }
-            3 if size < 2 => {
+            3 if size < 4 => {
                 self.mem_addr(size, 1, false);
                 self.mem_load(size, true, R15);
                 self.st_zr(rt, R15, false);
@@ -421,10 +421,14 @@ impl Tr {
         self.ld_sp(RAX, rn);
         self.ld_zr(RCX, rm);
         self.emit_extend_rcx((i >> 13) & 7);
+        // For 32-bit (W) register offsets the extended value is truncated to 32 bits.
+        if i >> 31 == 0 {
+            self.a.mov_rr(false, RCX, RCX);
+        }
         if (i >> 12) & 1 == 1 {
-            let sh = (i >> 30) as u8;
+            let sh = i >> 30;
             if sh != 0 {
-                self.a.shift_imm(true, 4, RCX, sh);
+                self.a.shift_imm(true, 4, RCX, sh as u8);
             }
         }
         self.a.add_rr(true, RAX, RCX);
@@ -440,6 +444,7 @@ impl Tr {
             return false;
         }
         let load = (i >> 22) & 1 == 1;
+        // opc 0 = 32-bit pair, 1 = LDPSW (two sign-extended 32-bit words), 2 = 64-bit pair.
         let scale = if opc == 2 { 3 } else { 2 };
         let size = 1usize << scale;
         let off = (super::sext(((i >> 15) & 0x7f) as u64, 7) as i64) << scale;
@@ -650,15 +655,21 @@ impl Tr {
                 self.st_zr(rd, RAX, sf);
             }
             _ => {
-                // BFM: merge into rd
+                // BFM: bot = (dst & !wmask) | (rot & wmask); res = (dst & !tmask) | (bot & tmask).
+                // RAX currently holds rot & (wmask & tmask); add the dst bits that fill the
+                // tmask-selected positions outside wmask.
                 self.ld_zr(RDX, rd);
                 if !sf {
                     self.a.mov_rr(false, RDX, RDX);
                 }
-                self.a.mov_r_imm64(RCX, !tmask);
-                self.a.and_rr(sf, RDX, RCX);
+                self.a.mov_rr(true, RSI, RDX);
+                self.a.mov_r_imm64(RCX, !wmask);
+                self.a.and_rr(sf, RSI, RCX); // dst & !wmask
                 self.a.mov_r_imm64(RCX, tmask);
-                self.a.and_rr(sf, RAX, RCX);
+                self.a.and_rr(sf, RSI, RCX); // (dst & !wmask) & tmask
+                self.a.or_rr(sf, RAX, RSI); // bot & tmask
+                self.a.mov_r_imm64(RCX, !tmask);
+                self.a.and_rr(sf, RDX, RCX); // dst & !tmask
                 self.a.or_rr(sf, RAX, RDX);
                 self.st_zr(rd, RAX, sf);
             }
@@ -710,15 +721,12 @@ impl Tr {
 
 impl Tr {
     /// Shift the 64/32-bit value in RSI by the amount in RCX (mod width) by `kind` (0 LSL,1 LSR,2 ASR,3 ROR).
-    fn shift_rsi_by_cl(&mut self, sf: bool, kind: u32) {
-        self.a.mov_rr(true, RAX, RSI);
-        self.a.mov_rr(true, RCX, RSI); // low byte of RSI holds the shift amount
-        // For 32-bit forms use 32-bit operand ops (upper zeroed).
+    /// Shift the value in RAX by the amount in RSI (low bits), writing the result to RAX.
+    /// `kind`: 0 LSL, 1 LSR, 2 ASR, 3 ROR.
+    fn shift_rax_by_rsi(&mut self, sf: bool, kind: u32) {
+        self.a.mov_rr(true, RCX, RSI);
         let m = if sf { 63 } else { 31 };
         self.a.and_r_imm32(false, RCX, m);
-        if !sf {
-            self.a.mov_rr(false, RSI, RSI);
-        }
         match kind {
             0 => self.a.shift_cl(sf, 4, RAX),
             1 => self.a.shift_cl(sf, 5, RAX),
@@ -1020,7 +1028,7 @@ impl Tr {
                 }
                 8..=11 => {
                     let kind = opcode - 8;
-                    self.shift_rsi_by_cl(sf, kind);
+                    self.shift_rax_by_rsi(sf, kind);
                     self.st_zr(rd, RAX, sf);
                     return true;
                 }
@@ -1358,6 +1366,10 @@ impl Tr {
                 false // WFI / WFE / YIELD: interpreter parks/yields
             } else if i & 0xfffff01f == 0xd503201f || i & 0xfffff01f == 0xd503301f {
                 true // NOP / hints / barriers
+            } else if i & 0xffff_f0ff == 0xd503_305f {
+                true // CLREX: exclusives run in the interpreter, so this is a no-op here
+            } else if i & 0xfffff01f == 0xd503201f || i & 0xfffff01f == 0xd503301f {
+                true // NOP / hints / barriers
             } else if i & 0xfff8f01f == 0xd500401f || i & 0xfff8_0000 == 0xd508_0000 || i & 0xffd0_0000 == 0xd510_0000 {
                 false // MSR imm, SYS, MRS/MSR: interpreter
             } else if i & 0xffe0_001f == 0xd440_0000 || i & 0xffe0_001f == 0xd420_0000 || i & 0xffe0_001f == 0xd400_0001 || i & 0xffe0_001f == 0xd400_0002 || i & 0xffe0_001f == 0xd400_0003 {
@@ -1428,7 +1440,12 @@ impl Tr {
 impl Tr {
     fn finish(mut self) -> BlockBuild {
         // Interpreter-exit stub: cpu.pc = rbp; exit_code = EXIT_INTERP.
+        // The budget/counter were decremented/incremented before the instruction was emitted, but
+        // a mem_addr slow-path exit happens before any guest state changed: undo both so the
+        // interpreter executes this instruction and the caller counts it exactly once.
         let interp = self.a.buf.len();
+        self.a.dec_r(true, R14);
+        self.a.inc_r(true, R12);
         self.a.mov_mem_r(true, RBX, O_PC as i32, RBP);
         self.a.mov_mem_r_imm32(true, R13, off_ctx_exit() as i32, EXIT_INTERP as i32);
         let j = self.a.jmp();

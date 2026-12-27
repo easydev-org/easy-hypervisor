@@ -516,21 +516,29 @@ impl MicroVm {
         vcpu.set_control(&self.ctl);
         // x86_64 BSP setup (CPUID/TSC/FPU/MSRs/boot entry/LAPIC) lives in arch/x86_64/machine/run.rs.
         // AArch64 has no x86 CPUID/MSR/LAPIC; its boot path is `arch::aarch64::boot::setup_image_boot`.
-        #[cfg(target_arch = "x86_64")]
-        let (cpuid, host_is_intel) = self.setup_x86_bsp(&mut vcpu)?;
-        #[cfg(not(target_arch = "x86_64"))]
-        let (cpuid, host_is_intel): (Vec<crate::hv::CpuidEntry>, bool) = (Vec::new(), false);
-        #[cfg(target_arch = "aarch64")]
-        {
+        let is_arm_guest = self.kernel_format == crate::KernelFormat::Image && self.dtb_addr != 0;
+        let (cpuid, host_is_intel): (Vec<crate::hv::CpuidEntry>, bool) = if is_arm_guest {
+            (Vec::new(), false)
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            {
+                self.setup_x86_bsp(&mut vcpu)?
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                (Vec::new(), false)
+            }
+        };
+        if is_arm_guest {
             // AArch64 direct Image boot: PC = entry, x0 = DTB address, EL1h with MMU off.
             crate::arch::aarch64::boot::setup_image_boot(
                 vcpu.as_mut(),
                 self.entry_rip,
                 self.dtb_addr,
             )?;
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let psci_feat = crate::arch::aarch64::kvm::KVM_ARM_VCPU_PSCI_0_2;
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let psci_feat = 2u32; // KVM_ARM_VCPU_PSCI_0_2 value; TCG accepts it too
             vcpu.vcpu_init(&[psci_feat])
                 .unwrap_or_else(|e| tracing::warn!(err = %e, "AArch64 vcpu_init failed"));
@@ -665,8 +673,10 @@ impl MicroVm {
         }
         // x86 PC platform timer threads (userspace PIT for split-irqchip, MC146818 RTC + HPET).
         // AArch64 has no PIT/RTC/HPET: the architected generic timer is part of the GIC/CPU model.
+        // An x86_64 host running an arm64 guest (TCG) must not start them either.
+        let arm_guest = self.dtb_addr != 0;
         #[cfg(target_arch = "x86_64")]
-        {
+        if !arm_guest {
         // = HOST PIT TICK THREAD (split-irqchip only, program-driven) ====================
         // Under split there is no in-kernel PIT, so our userspace i8254 must be advanced from THIS
         // thread on wall-clock time: the run loop also advances it on every vCPU exit, but a guest
