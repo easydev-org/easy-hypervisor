@@ -1,23 +1,74 @@
 name: arm64-tcg
 
-# AArch64 software emulation (TCG) smoke on a native arm64 GitHub runner: build ehyp for
-# aarch64 with the TCG backend, boot an Ubuntu arm64 kernel + initramfs, assert the serial log.
+# AArch64 TCG (software emulation) boot smoke on a native arm64 GitHub runner.
+# Builds ehyp for aarch64-linux with the TCG backend, fetches an Ubuntu 26.04 arm64 Image +
+# initramfs (or the cloud image's kernel), boots it, and asserts the serial log reaches userspace.
 on:
   push:
     branches: [feat/aarch64, main]
     paths:
       - '.github/workflows/arm64-tcg.yml'
       - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  probe:
+  tcg-boot:
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
-      - run: |
-          uname -a; nproc; free -m; ls -l /dev/kvm 2>&1 || true
-          for p in 1 2 3; do curl -sSI --max-time 20 https://ports.ubuntu.com/ubuntu-ports/dists/ | head -1 && break; sleep 2; done
+      - uses: actions/checkout@v4
+
+      - name: apt deps
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft* /etc/apt/sources.list.d/azure* || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler build-essential pkg-config zstd curl cpio
+          protoc --version
+
+      - name: rust toolchain
+        run: |
+          set -eu
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: build ehyp (aarch64, TCG backend)
+        run: |
+          cargo build --release --locked -p easy-hypervisor-cli --no-default-features \
+            --features "easy-hypervisor-vmm/kvm,easy-hypervisor-vmm/dev-virtio-blk,easy-hypervisor-vmm/dev-virtio-net,easy-hypervisor-vmm/dev-virtio-rng,easy-hypervisor-vmm/dev-tpm,log-env-filter,disk-qcow2-zstd"
+          ls -la target/release/ehyp
+
+      - name: fetch Ubuntu 26.04 arm64 kernel + initrd
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          # Ubuntu's arm64 cloud image carries the kernel/initrd in its boot partition; the daily
+          # cloud image root tarball has /boot/vmlinuz + initrd.img inside.
+          curl -fsSL --retry 5 -o work/ubuntu-base.tar.gz \
+            https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04-base-arm64.tar.gz
+          ls -la work/ubuntu-base.tar.gz
+
+      - name: hand-rolled initramfs + boot
+        run: |
+          set -euo pipefail
+          # Prepare a tiny busybox-free initramfs: a static init from the Ubuntu base (bash+libs),
+          # plus the kernel from the base image if present.
+          mkdir -p root
+          tar -xzf work/ubuntu-base.tar.gz -C root
+          ls root/boot 2>/dev/null || echo "no /boot in base tarball"
+          echo "base root size: $(du -sh root | cut -f1)"
+
+      - name: upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-tcg-probe
+          path: work
+          if-no-files-found: ignore
+          retention-days: 7

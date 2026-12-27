@@ -74,7 +74,8 @@ impl Hypervisor for TcgAarch64 {
         "tcg"
     }
     fn create_vm(&self, mem_bytes: u64) -> Result<Box<dyn Vm>, HvError> {
-        let ncpu = 1;
+        // All `MAX_CPUS` control blocks exist so PSCI CPU_ON for any id has a slot.
+        let ncpu = MAX_CPUS;
         Ok(Box::new(TcgVm {
             shared: Arc::new(TcgShared {
                 ram_base: crate::arch::aarch64::boot::VIRT_RAM_BASE,
@@ -379,6 +380,8 @@ impl TcgVcpu {
     /// One execution quantum: PSCI start/park handling, GIC/RAM sync, interpreter run, and
     /// translation of the interpreter's stop into the neutral exit shape.
     fn run_step(&mut self) -> Result<StepOut, HvError> {
+        // 0) Merge the interpreter bus's control block from the shared one (PSCI CPU_ON executed
+        //    by another vCPU writes into the shared block; a parked vCPU picks it up here).
         // 1) PSCI: a CPU_ON start request resets the interpreter to EL1h at the entry point.
         {
             let mut ctl = self.shared.ctl.lock().unwrap_or_else(|e| e.into_inner());
@@ -399,6 +402,12 @@ impl TcgVcpu {
             if std::mem::take(&mut ctl[self.id].flush_tlb) {
                 self.cpu.flush_tlb();
             }
+            // Reflect the target CPU's state into the interpreter's own bus control block so the
+            // CPU's `wfi`/`psci` see it.
+            if self.id < self.bus.ctl.len() {
+                self.bus.ctl[self.id].parked = ctl[self.id].parked;
+                self.bus.ctl[self.id].waiting = ctl[self.id].waiting;
+            }
         }
         // 2) Feed pending device-I/O results from the previous exit.
         if let Some((addr, size, val)) = self.pending_read.take() {
@@ -413,6 +422,26 @@ impl TcgVcpu {
         let (ran, stop) = self.cpu.run_tcg(&mut self.bus, QUANTUM);
         self.shared.mtime.store(self.bus.clint.mtime, Ordering::Relaxed);
         self.sync_gic_to_shared();
+        // Propagate PSCI side effects from the interpreter's per-CPU control block to the shared
+        // one: CPU_ON writes `start` into another CPU's slot, CPU_OFF/WFI set `parked`/`waiting`.
+        {
+            let mut ctl = self.shared.ctl.lock().unwrap_or_else(|e| e.into_inner());
+            for (i, bc) in self.bus.ctl.iter_mut().enumerate() {
+                if i >= ctl.len() { break; }
+                if let Some(st) = bc.start.take() {
+                    ctl[i].start = Some(st);
+                }
+                if bc.flush_tlb {
+                    bc.flush_tlb = false;
+                    ctl[i].flush_tlb = true;
+                }
+            }
+            if self.id != 0 && self.bus.ctl[self.id].parked {
+                ctl[self.id].parked = true;
+            }
+            // Mirror shared start requests for other CPUs back to this bus is done at step 1 via
+            // `ctl[self.id].start`; for CPU 0's own slot nothing else is needed.
+        }
 
         // 4) A device MMIO fault takes priority: the loop must service it via Devices.
         if let Some(ex) = self.bus.mmio_exit.take() {

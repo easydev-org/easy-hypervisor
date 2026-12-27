@@ -298,6 +298,10 @@ impl Aarch64 {
     #[cold]
     #[inline(never)]
     fn handle_ex(&mut self, bus: &mut Bus, e: Ex) -> Result<(), Stop> {
+        // A device-MMIO fault is not a guest exception: stop the step and let the VMM service it.
+        if bus.mmio_exit.is_some() {
+            return Ok(());
+        }
         match *e.0 {
             ExKind::Stop(s) => Err(s),
             ExKind::Sync { ec, iss, far, next } => {
@@ -1402,6 +1406,16 @@ impl Aarch64 {
     pub fn run_tcg(&mut self, bus: &mut Bus, n: u64) -> (u64, Option<Stop>) {
         const BATCH: u64 = 32;
         bus.cur_cpu = self.id;
+        // WFI: stay parked until an interrupt is pending on this CPU; then resume.
+        if bus.ctl[self.id].waiting {
+            if bus.clint.mtime >= self.timer_deadline {
+                self.update_timers(bus);
+            }
+            if !bus.gic.irq_line[self.id] {
+                return (0, None);
+            }
+            bus.ctl[self.id].waiting = false;
+        }
         let mut done = 0;
         while done < n {
             let k = (n - done).min(BATCH);
