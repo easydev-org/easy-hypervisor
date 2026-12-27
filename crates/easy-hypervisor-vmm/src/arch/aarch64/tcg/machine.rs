@@ -54,6 +54,13 @@ pub(crate) struct TcgShared {
     pub reset: AtomicBool,
     /// Host address + length of the guest RAM region (set by `set_memory_slot`).
     pub ram: Mutex<Option<(usize, usize)>>,
+    /// ARM pflash devices (firmware CODE/VARS), shared into each vCPU's bus at create_vcpu.
+    pub pflash: Mutex<Vec<(u64, std::sync::Arc<std::sync::Mutex<crate::pflash::PFlash>>)>>,
+    /// Whether the bus exposes the qemu fw-cfg MMIO device at 0x0902_0000 (UEFI boots need it).
+    pub has_fwcfg: AtomicBool,
+    /// RAM size + cpu count for the fw_cfg RAM_SIZE / NB_CPUS items (set at first pflash map).
+    pub fwcfg_ram: AtomicU64,
+    pub fwcfg_cpus: AtomicU32,
 }
 
 /// The TCG `Hypervisor`: software emulation, no host hypervisor needed.
@@ -88,6 +95,10 @@ impl Hypervisor for TcgAarch64 {
                 stop: AtomicBool::new(false),
                 reset: AtomicBool::new(false),
                 ram: Mutex::new(None),
+                pflash: Mutex::new(Vec::new()),
+                has_fwcfg: AtomicBool::new(false),
+                fwcfg_ram: AtomicU64::new(0),
+                fwcfg_cpus: AtomicU32::new(1),
             }),
             vcpus: AtomicU32::new(0),
         }))
@@ -154,6 +165,18 @@ impl Vm for TcgVm {
         // vCPU only executes while the map is alive (it is owned by `MicroVm` alongside this VM).
         let mut bus = unsafe { Bus::with_raw_ram(sc.ram_base, ptr as *mut u8, len, sc.ncpu) };
         bus.map_gic(GIC_BASE);
+        // ARM pflash (firmware CODE/VARS). Each vCPU gets a wrapper device that forwards to the
+        // shared PFlash under its mutex so a flash write from EL3/firmware is visible to all.
+        for (base, pf) in sc.pflash.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let p = pf.clone();
+            bus.map(*base, 0x400_0000, Box::new(ArmPFlash { pf: p, base: *base }));
+        }
+        if sc.has_fwcfg.load(Ordering::Relaxed) {
+            bus.map(0x0902_0000, 0x18, Box::new(ArmFwCfg::new(
+                sc.fwcfg_ram.load(Ordering::Relaxed),
+                sc.fwcfg_cpus.load(Ordering::Relaxed),
+            )));
+        }
         Ok(Box::new(TcgVcpu {
             id: id as usize,
             shared: sc,
@@ -183,7 +206,26 @@ impl Vm for TcgVm {
         self.set_line(vcpu, irq_type, num, level)
     }
 
+    fn map_arm_pflash(&self, base: u64, storage: Vec<u8>) -> Result<(), HvError> {
+        let pf = crate::pflash::PFlash::new(base, storage);
+        self.shared
+            .pflash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((base, std::sync::Arc::new(std::sync::Mutex::new(pf))));
+        // UEFI firmware needs fw_cfg for RAM size / CPU count / ACPI.
+        if base == 0 {
+            self.shared.has_fwcfg.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     fn init_gic(&self, _its: bool) -> Result<(), HvError> {
+        Ok(())
+    }
+    fn arm_fwcfg(&self, ram_size: u64, cpus: u32) -> Result<(), HvError> {
+        self.shared.fwcfg_ram.store(ram_size, Ordering::Relaxed);
+        self.shared.fwcfg_cpus.store(cpus, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -472,6 +514,92 @@ impl TcgVcpu {
                 }
                 Ok(StepOut::Yield)
             }
+        }
+    }
+}
+
+/// ARM `virt` fw_cfg MMIO device (qemu fw-cfg@9020000): 0x00 data (8/16/32/64-bit accesses),
+/// 0x08 selector (16-bit big-endian), 0x10 DMA address low, 0x14 DMA address high, 0x18 DMA trigger.
+/// AAVMF/EDK2 ArmVirtQemu reads FW_CFG_RAM_SIZE, NB_CPUS, the DTB (FW_CFG_KERNEL_*? no: DTB comes
+/// in x0) and ACPI through this interface, and OVMF-style firmware needs the FW_CFG_ID version bits.
+struct ArmFwCfg {
+    inner: crate::fw_cfg::FwCfg,
+}
+
+impl ArmFwCfg {
+    fn new(ram_size: u64, cpus: u32) -> Self {
+        let mut f = crate::fw_cfg::FwCfg::new();
+        f.set_nographic(true);
+        f.set_ram_size(ram_size);
+        f.set_max_cpus(cpus.max(1));
+        f.set_nb_cpus(cpus.max(1));
+        ArmFwCfg { inner: f }
+    }
+}
+
+impl super::bus::Device for ArmFwCfg {
+    fn read(&mut self, off: u64, size: usize) -> u64 {
+        match off {
+            0x00..=0x07 => {
+                // data port: read `size` bytes from the currently selected item (little-endian
+                // assembly of the byte stream, matching qemu's fw_cfg_data_mem_ops).
+                let mut v = 0u64;
+                for i in 0..size.min(8) {
+                    v |= (self.inner.read_data_keyed() as u64) << (8 * i);
+                }
+                v
+            }
+            0x08..=0x0f => (self.inner.cur_key() as u64) << 48, // selector reads back in the
+            // big-endian high half (qemu fw_cfg_ctl_mem_ops returns the selector in the top 16 bits
+            // for a 16-bit read: the value was stored BE).
+            0x10..=0x17 => self.inner.read_dma() & 0xffff_ffff,
+            0x18..=0x1f => 0,
+            _ => 0,
+        }
+    }
+    fn write(&mut self, off: u64, size: usize, val: u64) {
+        match off {
+            0x08..=0x0f => {
+                // selector: qemu writes a 16-bit big-endian value at offset 8 (or 32-bit where the
+                // BE selector sits in the low half). For a 16-bit access, val holds the BE value.
+                let key = if size <= 2 { val as u16 } else { (val & 0xffff) as u16 };
+                self.inner.write_selector(key);
+            }
+            0x10..=0x17 => self.inner.write_dma(val & 0xffff_ffff),
+            0x18..=0x1f => {
+                // DMA trigger: not implemented for MMIO (AAVMF falls back to byte reads).
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Bus device wrapper: one ARM pflash bank (CFI command set) shared across vCPUs.
+struct ArmPFlash {
+    pf: std::sync::Arc<std::sync::Mutex<crate::pflash::PFlash>>,
+    base: u64,
+}
+
+impl super::bus::Device for ArmPFlash {
+    fn read(&mut self, off: u64, size: usize) -> u64 {
+        let mut buf = [0u8; 8];
+        let n = size.min(8);
+        if let Ok(pf) = self.pf.lock() {
+            pf.read(self.base + off, &mut buf[..n]);
+        } else {
+            buf[..n].fill(0xFF);
+        }
+        let mut v = 0u64;
+        for (i, &b) in buf[..n].iter().enumerate() {
+            v |= (b as u64) << (8 * i);
+        }
+        v
+    }
+    fn write(&mut self, off: u64, size: usize, val: u64) {
+        let n = size.min(8);
+        let bytes = val.to_le_bytes();
+        if let Ok(mut pf) = self.pf.lock() {
+            pf.write(self.base + off, &bytes[..n]);
         }
     }
 }

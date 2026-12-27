@@ -58,6 +58,12 @@ impl ImageHeader {
     }
 }
 
+/// AArch64 UEFI boot: start at EL1h with x0 = DTB address, PC = `entry` (0 for a pflash CODE image
+/// loaded at address 0, i.e. EDK2 ArmVirtQemu/AAVMF).
+pub fn setup_uefi_boot(vcpu: &mut dyn VcpuState, entry: u64, dtb_addr: u64) -> Result<(), HvError> {
+    setup_image_boot(vcpu, entry, dtb_addr)
+}
+
 /// Set the initial AArch64 vCPU state for a direct Image boot: PC = entry, x0 = DTB address,
 /// EL1h with DAIF masked, MMU off.
 pub fn setup_image_boot(vcpu: &mut dyn VcpuState, entry: u64, dtb_addr: u64) -> Result<(), HvError> {
@@ -207,7 +213,7 @@ pub fn build_virt_dtb(
     dtb_size: u64,
     gicv3: bool,
 ) -> Vec<u8> {
-    build_virt_dtb_reserved(vcpus, ram_size, bootargs, virtio, initrd, dtb_load, dtb_size, gicv3, &[])
+    build_virt_dtb_reserved(vcpus, ram_size, bootargs, virtio, initrd, dtb_load, dtb_size, gicv3, &[], &[])
 }
 
 /// [`build_virt_dtb`] plus extra `/reserved-memory` regions (base, size) — used to reserve the
@@ -223,6 +229,7 @@ pub fn build_virt_dtb_reserved(
     dtb_size: u64,
     gicv3: bool,
     reserved: &[(u64, u64)],
+    flash: &[(u64, u64)],
 ) -> Vec<u8> {
     let mut f = FdtBuilder::new();
     f.reserve(dtb_load, dtb_size);
@@ -234,6 +241,7 @@ pub fn build_virt_dtb_reserved(
     f.prop_u32("#size-cells", 2);
     f.prop_str("compatible", "linux,dummy-virt");
     f.prop_str("model", "easy-hypervisor virt");
+    f.prop_empty("dma-coherent");
     f.prop_u32("interrupt-parent", 1);
 
     // /chosen
@@ -362,6 +370,29 @@ pub fn build_virt_dtb_reserved(
     f.prop_u32("phandle", 2);
     f.end_node();
 
+    // /fw-cfg@9020000: fw_cfg MMIO device (AAVMF reads RAM size/CPUs/ACPI through it).
+    f.begin_node("fw-cfg@9020000");
+    f.prop_str("compatible", "qemu,fw-cfg-mmio");
+    f.prop_reg(0x0902_0000, 0x18);
+    f.prop_empty("dma-coherent");
+    f.end_node();
+
+    // /flash@0: qemu's virt DT emits ONE `flash@0` node whose `reg` lists both pflash banks
+    // (CODE at 0, VARS at 0x0400_0000) as consecutive <addr size> pairs. AAVMF's QemuFlash driver
+    // matches on that single node + two ranges; two separate nodes leave the VARS bank unseen.
+    if !flash.is_empty() {
+        f.begin_node("flash@0");
+        f.prop_str("compatible", "cfi-flash");
+        f.prop_u32("bank-width", 4);
+        let mut v = Vec::new();
+        for &(base, size) in flash {
+            v.extend_from_slice(&base.to_be_bytes());
+            v.extend_from_slice(&size.to_be_bytes());
+        }
+        f.prop("reg", &v);
+        f.end_node();
+    }
+
     // /virtio_mmio@a000000 + ...: GIC SPI `irq` (GIC interrupt id = irq; SPIs start at 32).
     for &(base, irq) in virtio {
         let name = format!("virtio_mmio@{:x}", base);
@@ -438,3 +469,4 @@ mod tests {
         let _ = V;
     }
 }
+

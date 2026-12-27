@@ -8,9 +8,9 @@
 //!
 //! Layout: RSDP at `RSDP_ADDR`, all other tables consecutively from `TABLES_ADDR`.
 
-use super::boot::{
-    VIRT_GIC_DIST, VIRT_GIC_REDIST, VIRT_UART0, VIRT_VIRTIO_MMIO, VIRT_VIRTIO_MMIO_STRIDE,
-};
+#[cfg(test)]
+use super::boot::{VIRT_VIRTIO_MMIO, VIRT_VIRTIO_MMIO_STRIDE};
+use super::boot::{VIRT_GIC_DIST, VIRT_GIC_REDIST, VIRT_UART0};
 
 /// Default guest-physical address of the RSDP structure: the top 2 MiB of RAM is reserved for the
 /// ACPI blob (reserved in the DTB `/reserved-memory` node so Linux's DT boot does not allocate it).

@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use crate::arch::aarch64::boot::{
-    build_virt_dtb, build_virt_dtb_reserved, ImageHeader, VIRT_RAM_BASE, VIRT_VIRTIO_MMIO, VIRT_VIRTIO_MMIO_COUNT,
+    build_virt_dtb_reserved, ImageHeader, VIRT_RAM_BASE, VIRT_VIRTIO_MMIO, VIRT_VIRTIO_MMIO_COUNT,
     VIRT_VIRTIO_MMIO_STRIDE,
 };
 use crate::arch::aarch64::pl011::Pl011;
@@ -32,6 +32,7 @@ pub(crate) fn load_image_and_dtb(
     virtio: &[(u64, u32)],
     gicv3: bool,
     reserved: &[(u64, u64)],
+    flash: &[(u64, u64)],
 ) -> Result<(u64, u64), VmmError> {
     let image = std::fs::read(kernel)
         .map_err(|e| VmmError::Load(format!("read {kernel}: {e}")))?;
@@ -81,7 +82,7 @@ pub(crate) fn load_image_and_dtb(
         return Err(VmmError::Load("not enough RAM for the DTB".into()));
     }
     let bootargs = config.cmdline.clone().unwrap_or_default();
-    let dtb = build_virt_dtb_reserved(vcpus, mem_size, &bootargs, virtio, initrd_range, dtb_addr, dtb_max, gicv3, reserved);
+    let dtb = build_virt_dtb_reserved(vcpus, mem_size, &bootargs, virtio, initrd_range, dtb_addr, dtb_max, gicv3, reserved, flash);
     mem.write_slice(&dtb, GuestAddress(dtb_addr))
         .map_err(|e| VmmError::Memory(format!("load DTB: {e}")))?;
     tracing::info!(
@@ -97,6 +98,10 @@ pub(crate) fn load_image_and_dtb(
 impl MicroVm {
     /// Build the AArch64 `virt` machine (direct Image boot, GICv3, PL011, virtio-mmio).
     pub fn create_aarch64(config: &MachineConfig) -> Result<Self, VmmError> {
+        let fw = config.resolved_firmware();
+        if let Some(fw) = fw.as_ref() {
+            return Self::create_aarch64_uefi(config, fw);
+        }
         let kernel = config
             .kernel
             .as_ref()
@@ -158,6 +163,7 @@ impl MicroVm {
             &virtio_irqs,
             config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg,
             &[(acpi_base, crate::arch::aarch64::acpi::ACPI_SIZE)],
+            &[],
         )?;
 
         // ACPI tables for the arm virt machine (used by UEFI firmware and UEFI-aware OSes; the
@@ -243,6 +249,215 @@ impl MicroVm {
             kernel_format: KernelFormat::Image,
             entry_rip: entry,
             dtb_addr: dtb_addr,
+            vcpus: config.vcpus.max(1),
+            smp: config.smp,
+            cpu_model: config.cpu,
+            cpu_features: config.cpu_features.clone(),
+            acpi_flags: config.acpi_flags(),
+            gdb_addr: if config.debug.gdb.is_empty() {
+                None
+            } else {
+                Some(config.debug.gdb.clone())
+            },
+            mperf_fix: false,
+            devices: Arc::new(std::sync::Mutex::new(devices)),
+            ctx: DevCtx {
+                serial_path_for_tick: config.serial_log.clone(),
+                vm: vm_arc.clone(),
+                memory: mem_arc,
+                split_irqchip: false,
+                virtio_irq_base: 48,
+                ecam_base: 0,
+                ctl: ctl.clone(),
+            },
+            vp_yield: Arc::new(crate::cpuio::NeedsYield::new()),
+            ctl,
+            hid_queue: None,
+        })
+    }
+}
+
+/// Shared post-setup helper for the arm virt machine: build the Devices struct and MicroVm.
+impl MicroVm {
+    /// Build the AArch64 `virt` machine with UEFI firmware (AAVMF / EDK2 ArmVirtQemu):
+    ///   * CODE pflash at guest-physical 0 (64 MiB), VARS pflash at 0x0400_0000 (64 MiB);
+    ///   * RAM at 0x4000_0000 (the firmware's PciHostBridge and loader use the DT /memory node);
+    ///   * DT built with /flash@0 (the firmware's flash driver finds the pflash) + ACPI blob in
+    ///     the top-of-RAM reserved area, exposed to the firmware via `/chosen/linux,initrd-*` not
+    ///     needed: EDK2 reads ACPI from its own tables if it finds the RSDP in the EFI config table,
+    ///     which the firmware's virt platform (ArmVirtQemu) gets from the DT `chosen` node's
+    ///     `linux,uefi-system-table`? No — the firmware ITSELF creates ACPI if given the DT; a
+    ///     UEFI-booted Linux finds ACPI through the EFI config table the firmware publishes.
+    ///   * the BSP starts at EL1h with PC = 0 (the CODE pflash reset vector) and x0 = DTB.
+    pub(crate) fn create_aarch64_uefi(
+        config: &MachineConfig,
+        fw: &easy_hypervisor_config::Firmware,
+    ) -> Result<Self, VmmError> {
+        let mem_size: u64 = (config.memory_mib as u64) << 20;
+        if mem_size == 0 {
+            return Err(VmmError::Memory("memory_mib must be > 0".into()));
+        }
+        let code = std::fs::read(&fw.code)
+            .map_err(|e| VmmError::Load(format!("read UEFI CODE {}: {e}", fw.code)))?;
+        let vars = if fw.vars.is_empty() {
+            Vec::new()
+        } else {
+            std::fs::read(&fw.vars)
+                .map_err(|e| VmmError::Load(format!("read UEFI VARS {}: {e}", fw.vars)))?
+        };
+        // ARM virt pflash layout (qemu): two 64 MiB banks. CODE at 0, VARS at 0x0400_0000.
+        const PFLASH_BANK: usize = 0x400_0000;
+        let mut code_img = vec![0xFFu8; PFLASH_BANK];
+        let n = code.len().min(PFLASH_BANK);
+        code_img[..n].copy_from_slice(&code[..n]);
+        let mut vars_img = vec![0xFFu8; PFLASH_BANK];
+        let nv = vars.len().min(PFLASH_BANK);
+        vars_img[..nv].copy_from_slice(&vars[..nv]);
+        if code.len() > PFLASH_BANK {
+            tracing::warn!(len = code.len(), "UEFI CODE larger than 64 MiB bank; truncated");
+        }
+        let (mem, memory_map) = crate::allocate_guest_memory_ranges_with_map(
+            config,
+            &[(GuestAddress(VIRT_RAM_BASE), mem_size as usize)],
+        )?;
+        let hv: Arc<dyn hv::Hypervisor> = crate::open_hypervisor(config)?;
+        let vm: Arc<dyn hv::Vm> = Arc::from(
+            hv.create_vm(mem_size)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?,
+        );
+        let ctl = Arc::new(crate::control::VmContext::new());
+        vm.init_gic(false).map_err(|e| VmmError::Kvm(e.to_string()))?;
+        let host_base = {
+            use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
+            let region = mem
+                .find_region(GuestAddress(VIRT_RAM_BASE))
+                .ok_or_else(|| VmmError::Memory("RAM region not found".into()))?;
+            region
+                .get_host_address(vm_memory::MemoryRegionAddress(0))
+                .map_err(|e| VmmError::Memory(e.to_string()))? as u64
+        };
+        vm.set_memory_slot(hv::MemorySlot {
+            slot: 0,
+            guest_phys_addr: VIRT_RAM_BASE,
+            memory_size: mem_size,
+            userspace_addr: host_base,
+            flags: 0,
+        })
+        .map_err(|e| VmmError::Kvm(e.to_string()))?;
+        ctl.ram_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((0, VIRT_RAM_BASE, mem_size));
+        // Map the two pflash banks into the VM (backend-side device; TCG only for now).
+        vm.arm_fwcfg(mem_size, config.vcpus.max(1) as u32)
+            .map_err(|e| VmmError::Kvm(format!("arm fwcfg: {e}")))?;
+        vm.map_arm_pflash(0, code_img)
+            .map_err(|e| VmmError::Kvm(format!("map arm pflash CODE: {e}")))?;
+        vm.map_arm_pflash(0x0400_0000, vars_img)
+            .map_err(|e| VmmError::Kvm(format!("map arm pflash VARS: {e}")))?;
+
+        let mut virtio_irqs: Vec<(u64, u32)> = Vec::new();
+        for i in 0..VIRT_VIRTIO_MMIO_COUNT.min(8) {
+            virtio_irqs.push((VIRT_VIRTIO_MMIO + i * VIRT_VIRTIO_MMIO_STRIDE, 48 + i as u32));
+        }
+        let acpi_base = crate::arch::aarch64::acpi::reserved_base(VIRT_RAM_BASE, mem_size);
+        // DTB placed at the top of the low 2 MiB of RAM? The firmware expects the DTB pointer in
+        // x0 at entry, anywhere in RAM that does not overlap the firmware's own allocations: put
+        // it at a fixed low RAM address (0x4000_0000 + 0x100000 = 1 MiB into RAM).
+        let dtb_addr = VIRT_RAM_BASE + 0x10_0000;
+        let dtb_max = 0x10000u64;
+        let flash: Vec<(u64, u64)> = vec![(0u64, PFLASH_BANK as u64), (0x0400_0000u64, PFLASH_BANK as u64)];
+        let bootargs = config.cmdline.clone().unwrap_or_default();
+        let dtb = crate::arch::aarch64::boot::build_virt_dtb_reserved(
+            config.vcpus.max(1) as u32,
+            mem_size,
+            &bootargs,
+            &virtio_irqs,
+            None,
+            dtb_addr,
+            dtb_max,
+            false,
+            &[(acpi_base, crate::arch::aarch64::acpi::ACPI_SIZE)],
+            &flash,
+        );
+        use vm_memory::Bytes;
+        mem.write_slice(&dtb, GuestAddress(dtb_addr))
+            .map_err(|e| VmmError::Memory(format!("load UEFI DTB: {e}")))?;
+        {
+            let mmio: Vec<crate::arch::aarch64::acpi::MmioDev> = virtio_irqs
+                .iter()
+                .enumerate()
+                .map(|(i, &(base, gsi))| crate::arch::aarch64::acpi::MmioDev { uid: i as u8, addr: base, gsi })
+                .collect();
+            let built = crate::arch::aarch64::acpi::build(
+                config.vcpus.max(1) as u32, false, &mmio, acpi_base + 0x1000);
+            mem.write_slice(&built.rsdp, GuestAddress(acpi_base))
+                .map_err(|e| VmmError::Memory(format!("load arm ACPI RSDP: {e}")))?;
+            mem.write_slice(&built.tables, GuestAddress(acpi_base + 0x1000))
+                .map_err(|e| VmmError::Memory(format!("load arm ACPI tables: {e}")))?;
+            tracing::info!(rsdp = format!("{:#x}", acpi_base), tables = built.tables.len(), "arm ACPI tables loaded (UEFI)");
+        }
+        let serial = config
+            .serial_log
+            .as_ref()
+            .and_then(|p| std::fs::File::create(p).ok())
+            .map(|f| Arc::new(std::sync::Mutex::new(f)));
+        let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
+        let serial_rx_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let uart = Pl011::new(crate::arch::aarch64::boot::VIRT_UART0, 33, serial.clone());
+        let virtio = build_arm_virtio(config, &mem, &virtio_irqs)?;
+        let devices = Devices {
+            serial: serial.clone(),
+            virtio,
+            #[cfg(all(feature = "dev-tpm", target_os = "linux"))]
+            tpm: None,
+            input_events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            display_fb: None,
+            snd_tap: None,
+            pci: None,
+            blk_irqfd: None,
+            net_irqfd: None,
+            gpu_irqfd: None,
+            pci_irqfd: None,
+            pit_irqfd: None,
+            serial_irqfd: None,
+            net_ioeventfds: Vec::new(),
+            vhost_ioeventfds: Vec::new(),
+            vhost_ioevent_done: std::collections::HashSet::new(),
+            direct_irqfds: Vec::new(),
+            direct_irq_gen_seen: Vec::new(),
+            vhost_call_fds: Vec::new(),
+            pci_irqfds: std::collections::HashMap::new(),
+            pci_intx_level: Vec::new(),
+            level_asserted: [false; 48],
+            virtio_msi_latch: [false; 48],
+            ioapic2_irqfds: std::collections::HashMap::new(),
+            serial_rx: serial_rx.clone(),
+            serial_rx_pending: serial_rx_pending.clone(),
+            #[cfg(feature = "dev-pflash")]
+            pflash: None,
+            #[cfg(feature = "dev-applesmc")]
+            applesmc: None,
+            x86: None,
+            arm_uart: Some(uart),
+            arm_uart_irq_latched: false,
+        };
+        let vm_arc = vm.clone();
+        let mem_arc = mem.clone();
+        Ok(MicroVm {
+            hv,
+            vm: vm_arc.clone(),
+            memory: mem,
+            memory_map,
+            device_process: config.sandbox.device_process,
+            _fw_memory: None,
+            fw_vars_path: None,
+            split_irqchip: false,
+            virtio_irq_base: 48,
+            ecam_base: 0,
+            kernel_format: KernelFormat::Uefi,
+            entry_rip: 0,
+            dtb_addr,
             vcpus: config.vcpus.max(1),
             smp: config.smp,
             cpu_model: config.cpu,

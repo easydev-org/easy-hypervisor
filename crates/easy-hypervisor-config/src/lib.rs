@@ -1736,11 +1736,10 @@ impl MachineConfig {
         }
         match self.machine {
             MachineKind::Virt => {
-                if self.kernel.is_none() {
-                    anyhow::bail!("a virt (AArch64) machine needs `kernel` (the arm64 Image it boots directly)");
-                }
-                if self.firmware.is_some() {
-                    anyhow::bail!("a virt machine boots a kernel directly; `firmware` is for the PC machines");
+                if self.kernel.is_none() && self.firmware.is_none() {
+                    anyhow::bail!(
+                        "a virt (AArch64) machine needs `kernel` (the arm64 Image it boots directly) or `firmware` (UEFI CODE+VARS, e.g. AAVMF)"
+                    );
                 }
                 if self.pci {
                     anyhow::bail!("a virt (AArch64) machine has no PCI/PCIe bus; `pci` must be false");

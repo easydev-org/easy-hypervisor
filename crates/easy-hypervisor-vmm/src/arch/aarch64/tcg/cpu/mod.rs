@@ -1602,6 +1602,12 @@ impl Aarch64 {
         };
         let f: extern "C" fn(*mut Aarch64, *mut JitCtx) = unsafe { std::mem::transmute(code) };
         f(self as *mut Aarch64, &mut ctx as *mut JitCtx);
+        if crate::envcfg::get("EH_JIT_TRACE").is_some() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 200 || n % 20000 == 0 { eprintln!("[jit] #{n} entry={:#x} exit={:#x} insns={} code={}", key.0, self.pc, ctx.insns, ctx.exit_code); }
+        }
         if ctx.exit_code == EXIT_INTERP {
             // Run the unsupported / slow instruction in the interpreter. The interpreter may
             // write code (self-modifying code), which clears the TB cache if needed.

@@ -285,6 +285,15 @@ pub trait Vm: Send + Sync {
     fn init_gic(&self, _its: bool) -> Result<(), HvError> {
         Err(HvError::Unavailable("init_gic".into()))
     }
+    /// Map a CFI pflash region at guest-physical `base` (ARM virt firmware: two 64 MiB pflash
+    /// devices, CODE at 0 and VARS at 0x400_0000). Default: unsupported (backend has no pflash).
+    fn map_arm_pflash(&self, _base: u64, _storage: Vec<u8>) -> Result<(), HvError> {
+        Err(HvError::Unavailable("map_arm_pflash".into()))
+    }
+    /// ARM virt: configure the fw_cfg MMIO device (RAM size in bytes, CPU count).
+    fn arm_fwcfg(&self, _ram_size: u64, _cpus: u32) -> Result<(), HvError> {
+        Err(HvError::Unavailable("arm_fwcfg".into()))
+    }
     /// Whether the backend can deliver an x86 TSC-deadline timer (CPUID leaf 1 ECX bit 24).
     fn tsc_deadline_timer(&self) -> bool { false }
     /// Whether the machine must run the userspace PIC/IOAPIC/PIT models (backends without an

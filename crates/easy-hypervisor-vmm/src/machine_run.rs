@@ -516,7 +516,8 @@ impl MicroVm {
         vcpu.set_control(&self.ctl);
         // x86_64 BSP setup (CPUID/TSC/FPU/MSRs/boot entry/LAPIC) lives in arch/x86_64/machine/run.rs.
         // AArch64 has no x86 CPUID/MSR/LAPIC; its boot path is `arch::aarch64::boot::setup_image_boot`.
-        let is_arm_guest = self.kernel_format == crate::KernelFormat::Image && self.dtb_addr != 0;
+        let is_arm_guest = matches!(self.kernel_format, crate::KernelFormat::Image | crate::KernelFormat::Uefi)
+            && self.dtb_addr != 0;
         let (cpuid, host_is_intel): (Vec<crate::hv::CpuidEntry>, bool) = if is_arm_guest {
             (Vec::new(), false)
         } else {
@@ -530,7 +531,7 @@ impl MicroVm {
             }
         };
         if is_arm_guest {
-            // AArch64 direct Image boot: PC = entry, x0 = DTB address, EL1h with MMU off.
+            // AArch64 direct Image / UEFI boot: PC = entry (0 for UEFI pflash), x0 = DTB address, EL1h.
             crate::arch::aarch64::boot::setup_image_boot(
                 vcpu.as_mut(),
                 self.entry_rip,

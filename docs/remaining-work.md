@@ -1182,9 +1182,19 @@ P0 平台层（三 OS 可编译）
   XSDT、RSDP(rev2)，全部校验和验证（单测 `acpi::tests`）；放在 RAM 顶部保留区（DT
   `/reserved-memory` 声明），启动日志 `arm ACPI tables loaded rsdp=0xbfe00000 tables=1432`；
   DT-boot arm64 Linux 回归不受影响（仍到 `/init` + systemd）。
-- 待做：UEFI 固件加载（AAVMF CODE/VARS 各 64 MiB 两个 pflash 设备，`firmware` 配置对 virt 放开）+
-  `KernelFormat::Uefi` + `fdt /chosen` 暴露 UEFI 系统表；PCIe ECAM + virtio-pci（含 host bridge、
-  MCFG、_PRT）；GICv3 ITS/MSI；然后 P3 Windows on Arm 11 LTSC。
+- 本轮继续（UEFI 初步）：
+  - `firmware` 配置在 `virt` 机放开（`kernel` 或 `firmware` 二选一）；新增 `MicroVm::create_aarch64_uefi`：
+    读 AAVMF CODE/VARS，映射两个 64 MiB pflash bank（CODE @0、VARS @0x0400_0000）到 TCG bus（`PFlash`
+    状态机，CFI 命令集），`KernelFormat::Uefi`，BSP 从 EL1h PC=0 启动，x0=DTB；
+  - DT 增加 `/flash@0`（单节点 reg 列两个 bank，同 qemu）+ `/fw-cfg@9020000`；TCG 新增 qemu fw-cfg
+    MMIO 设备（data 0x00、selector 0x08 BE16、DMA 0x10..0x18；提供 RAM_SIZE / MAX_CPUS / NB_CPUS）；
+  - 新 Vm trait 钩子 `map_arm_pflash` / `arm_fwcfg`（TCG 实现）。
+- 现状/阻塞：AAVMF 启动后约 2200 条指令就启用 MMU（TTBR0=0x47fff000，128 MiB 默认值而非 DT 的
+  1024 MiB），随后在 0x18e54 取指 translation fault（level 0），进入向量 0x5200 再次 fault 循环；
+  AAVMF 早期 PrePI 阶段未从我们的 DT 取得内存大小（qemu 的 DT 同结构但 AAVMF 在 qemu 下正常，
+  差异待查：可能缺 `platform-bus`/`v2m`/`pl031`/`pmu` 节点或 fw_cfg 的 DMA/文件项，或 DTB 布局细节）。
+  下一步：补齐 qemu virt DT 的节点（platform-bus、v2m、pl031、pmu、aliases）并对照 AAVMF 的 PrePi
+  FDT 解析，修好后继续 PCIe ECAM/virtio-pci/MCFG/_PRT 与 GICv3 ITS/MSI。
 
 ### P3/P4/P5 — 未开始
 
