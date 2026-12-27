@@ -314,10 +314,49 @@ pub enum IrqchipRoute {
     Msi { gsi: u32, addr: u64, data: u32 },
 }
 
-/// Architectural vCPU state surface (setup, debugging and snapshots), separate from execution so a
-/// backend can hand out extra handles to a parked vCPU (e.g. a dup'd KVM vCPU fd for an AP).
-/// Every method defaults to `HvError::Unavailable`.
-pub trait VcpuState {
+/// Architecture-neutral vCPU state surface (execution + lifecycle). The register/state accessors
+/// are architecture-specific: x86_64 backends additionally implement [`X86VcpuState`] and AArch64
+/// backends implement the `*_arm_*` methods below (or a dedicated trait in `arch/aarch64`).
+///
+/// Every method defaults to `HvError::Unavailable`/no-op so a minimal backend (tests, easyos) only
+/// overrides what it can actually do.
+pub trait VcpuState: Send {
+    /// Configure guest-debug (hw breakpoint / single step). `kind`: 0 = off, 1 = hw bp at `addr`,
+    /// 2 = single-step `block_irqs`; default no-op.
+    fn set_debug(&mut self, _kind: u8, _addr: u64, _block_irqs: bool) -> Result<(), HvError> { Ok(()) }
+
+    /// x86_64 register/state view of this state handle, when the backend implements
+    /// [`X86VcpuState`]. AArch64 state handles return `None`.
+    fn as_x86(&mut self) -> Option<&mut dyn X86VcpuState> { None }
+
+    // ---- AArch64 architectural state (default: unsupported; x86_64 never calls these) ----------
+    /// AArch64 general registers (x0..x30, SP, PC, PSTATE).
+    fn get_arm_regs(&mut self) -> Result<crate::arch::arm_types::ArmRegs, HvError> {
+        Err(HvError::Unavailable("get_arm_regs".into()))
+    }
+    fn set_arm_regs(&mut self, _regs: &crate::arch::arm_types::ArmRegs) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_arm_regs".into()))
+    }
+    /// AArch64: read/write a single `KVM_REG_ARM64` one-reg id (sysregs, core regs, timer).
+    fn get_one_reg(&mut self, _id: u64) -> Result<u64, HvError> {
+        Err(HvError::Unavailable("get_one_reg".into()))
+    }
+    fn set_one_reg(&mut self, _id: u64, _value: u64) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_one_reg".into()))
+    }
+    /// AArch64: per-vCPU init (`KVM_ARM_VCPU_INIT`) with the requested feature bits.
+    fn vcpu_init(&mut self, _features: &[u32]) -> Result<(), HvError> {
+        Err(HvError::Unavailable("vcpu_init".into()))
+    }
+    /// AArch64: park/unpark the vCPU (`KVM_ARM_VCPU_POWER_OFF`).
+    fn get_arm_mp_state(&mut self) -> Result<u32, HvError> { Err(HvError::Unavailable("get_arm_mp_state".into())) }
+    fn set_arm_mp_state(&mut self, _state: u32) -> Result<(), HvError> { Err(HvError::Unavailable("set_arm_mp_state".into())) }
+}
+
+/// x86_64 architectural vCPU state surface (registers, segments, LAPIC, MSRs, XSAVE, CPUID, TSC).
+/// Implemented by the x86_64 backends (KVM/WHPX/easyos); compiled on every target so the shared
+/// seam stays one trait object, but its payload types live in `arch/x86_64/regs.rs`.
+pub trait X86VcpuState: VcpuState {
     fn get_regs(&mut self) -> Result<crate::arch::x86_64::regs::Regs, HvError> {
         Err(HvError::Unavailable("get_regs".into()))
     }
@@ -374,32 +413,6 @@ pub trait VcpuState {
     fn reset_debug_regs(&mut self) -> Result<(), HvError> { Ok(()) }
     /// KVM_GET_VAPIC / KVM_SET_VAPIC (default no-op).
     fn set_vapic_addr(&mut self, _gpa: u64) -> Result<(), HvError> { Ok(()) }
-    /// Configure guest-debug (hw breakpoint / single step). `kind`: 0 = off, 1 = hw bp at `addr`,
-    /// 2 = single-step `block_irqs`; default no-op.
-    fn set_debug(&mut self, _kind: u8, _addr: u64, _block_irqs: bool) -> Result<(), HvError> { Ok(()) }
-
-    // ---- AArch64 architectural state (default: unsupported; x86_64 never calls these) ----------
-    /// AArch64 general registers (x0..x30, SP, PC, PSTATE).
-    fn get_arm_regs(&mut self) -> Result<crate::arch::arm_types::ArmRegs, HvError> {
-        Err(HvError::Unavailable("get_arm_regs".into()))
-    }
-    fn set_arm_regs(&mut self, _regs: &crate::arch::arm_types::ArmRegs) -> Result<(), HvError> {
-        Err(HvError::Unavailable("set_arm_regs".into()))
-    }
-    /// AArch64: read/write a single `KVM_REG_ARM64` one-reg id (sysregs, core regs, timer).
-    fn get_one_reg(&mut self, _id: u64) -> Result<u64, HvError> {
-        Err(HvError::Unavailable("get_one_reg".into()))
-    }
-    fn set_one_reg(&mut self, _id: u64, _value: u64) -> Result<(), HvError> {
-        Err(HvError::Unavailable("set_one_reg".into()))
-    }
-    /// AArch64: per-vCPU init (`KVM_ARM_VCPU_INIT`) with the requested feature bits.
-    fn vcpu_init(&mut self, _features: &[u32]) -> Result<(), HvError> {
-        Err(HvError::Unavailable("vcpu_init".into()))
-    }
-    /// AArch64: park/unpark the vCPU (`KVM_ARM_VCPU_POWER_OFF`).
-    fn get_arm_mp_state(&mut self) -> Result<u32, HvError> { Err(HvError::Unavailable("get_arm_mp_state".into())) }
-    fn set_arm_mp_state(&mut self, _state: u32) -> Result<(), HvError> { Err(HvError::Unavailable("set_arm_mp_state".into())) }
 }
 
 /// A virtual CPU on some backend.
@@ -451,6 +464,18 @@ pub trait Vcpu: VcpuState + Send {
     /// Attach the per-VM control context (warm-reset coordination). Called by the run loop after
     /// the vCPU is created.
     fn set_control(&mut self, _ctl: &alloc::sync::Arc<crate::control::VmContext>) {}
+}
+
+/// Borrow the x86_64 state view of a vCPU, or `HvError::Unavailable` when the backend has none
+/// (e.g. an AArch64 build). Used by the shared machine code instead of calling x86-only methods on
+/// `dyn VcpuState` directly.
+pub fn x86_state<'a>(v: &'a mut dyn VcpuState) -> Result<&'a mut dyn X86VcpuState, HvError> {
+    v.as_x86().ok_or_else(|| HvError::Unavailable("x86_64 vCPU state".into()))
+}
+
+/// Borrow the x86_64 state view of a vCPU if the backend has one.
+pub fn x86_state_opt<'a>(v: &'a mut dyn VcpuState) -> Option<&'a mut dyn X86VcpuState> {
+    v.as_x86()
 }
 
 /// An owned, backend-neutral vCPU exit (I/O bytes copied out), used by [`Vcpu::run_owned`].

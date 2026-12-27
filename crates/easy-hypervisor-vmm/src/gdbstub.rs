@@ -81,9 +81,9 @@ fn send_ok(s: &mut TcpStream, body: &[u8]) {
 /// Registers in the exact order gdb x86-64 expects for the `g` packet:
 /// rax rbx rcx rdx rsi rdi rbp rsp r8..r15 rip eflags. (We omit segment/fs/gs in `g`; gdb tolerates.)
 fn regs_to_g(v: &mut dyn crate::hv::VcpuState) -> Vec<u8> {
-    let r = match v.get_regs() {
-        Ok(r) => r,
-        Err(_) => return b"E00".to_vec(),
+    let r = match v.as_x86().map(|x| x.get_regs()) {
+        Some(Ok(r)) => r,
+        _ => return b"E00".to_vec(),
     };
     let order = [
         r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp, r.r8, r.r9, r.r10, r.r11, r.r12,
@@ -119,7 +119,7 @@ pub fn service(v: &mut dyn crate::hv::VcpuState, mem: &vm_memory::GuestMemoryMma
     // Translate a guest VIRTUAL address to a PHYSICAL one via cr3 (4-level paging). gdb's `m`/`x`
     // requests are virtual addresses (e.g. a kernel VA from `info registers rip`), so we must walk
     // the page table, not treat them as physical. Returns None if unmapped.
-    let cr3 = v.get_sregs().map(|sr| sr.cr3).unwrap_or(0);
+    let cr3 = v.as_x86().and_then(|x| x.get_sregs().ok()).map(|sr| sr.cr3).unwrap_or(0);
     if crate::envcfg::flag("EASY_HYPERVISOR_GDBLOG") {
         tracing::info!(cr3 = format!("{:#x}", cr3), "gdbstub cr3");
     }
@@ -246,12 +246,12 @@ pub fn service(v: &mut dyn crate::hv::VcpuState, mem: &vm_memory::GuestMemoryMma
                         // LAPIC reg byte offsets in the 1024-byte kvm_lapic_state.regs array:
                         //  0x20 ID, 0x80 TPR, 0xF0 SVR, 0x320 LVT timer, 0x380 initial count,
                         //  0x390 current count, 0x100 ISR, 0x180 TMR, 0x200 IRR.
-                        match v.get_lapic() {
+                        match v.as_x86().map(|x| x.get_lapic()).unwrap_or_else(|| Err(crate::hv::HvError::Unavailable("lapic".into()))) {
                             Ok(l) => {
                                 let d = |o: usize| -> u32 {
                                     u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8])
                                 };
-                                let apicbase = v.get_sregs().map(|sr| sr.apic_base).unwrap_or(0);
+                                let apicbase = v.as_x86().and_then(|x| x.get_sregs().ok()).map(|sr| sr.apic_base).unwrap_or(0);
                                 let s2 = format!(
                                     "ID={:#x};TPR={:#x};SVR={:#x};LVTT={:#x};INITCNT={:#x};CURCNT={:#x};ISR0={:#x};TMR0={:#x};IRR0={:#x};APICBASE={:#x}",
                                     d(0x20)&0xff000000, d(0x80), d(0xF0), d(0x320), d(0x380), d(0x390),

@@ -5,7 +5,7 @@
 //! `machine_create`/`machine_run` call them through [`crate::arch::x86_64::boot`] instead of
 //! containing x86 register layouts themselves.
 
-use crate::hv::VcpuState;
+use crate::hv::X86VcpuState;
 use crate::hv_regs::{Regs, Segment, Sregs};
 use crate::{multiboot, VmmError};
 
@@ -83,7 +83,7 @@ pub(crate) const EFER_LMA: u64 = 1 << 10;
 /// (the guest sets up its own stack). This is the value-for-value PVH contract; the 32-bit stub in
 /// the kernel then switches itself to long mode.
 pub(crate) fn setup_pvh_boot(
-    vcpu: &mut dyn crate::hv::VcpuState,
+    vcpu: &mut dyn X86VcpuState,
     mem: &(impl crate::hv::GuestMem + ?Sized),
     entry: u64,
     multiboot: bool,
@@ -179,7 +179,7 @@ pub(crate) fn setup_pvh_boot(
 /// vector: real mode, CS.base = 0xFFFF0000, CS.selector = 0xF000, EIP = 0xFFF0 (=> linear
 /// 0xFFFFFFF0), CR0 = 0 (PE=0), paging off, all data segments flat. This is exactly what a real
 /// x86 does out of reset, and it is how OVMF's reset stub (`jmp` into 32/64-bit setup) runs.
-pub(crate) fn setup_uefi_reset(vcpu: &mut dyn crate::hv::VcpuState) -> Result<(), VmmError> {
+pub(crate) fn setup_uefi_reset(vcpu: &mut dyn X86VcpuState) -> Result<(), VmmError> {
     let mut sregs = vcpu.get_sregs()?;
     // Real-mode code segment at the reset base with a 64 KiB limit.
     sregs.cs = crate::arch::x86_64::regs::Segment {
@@ -240,7 +240,7 @@ pub(crate) fn setup_uefi_reset(vcpu: &mut dyn crate::hv::VcpuState) -> Result<()
 }
 
 #[cfg(feature = "boot-bzimage")]
-pub(crate) fn setup_long_mode(vcpu: &mut dyn crate::hv::VcpuState, mem: &(impl crate::hv::GuestMem + ?Sized), rip: u64) -> Result<(), VmmError> {
+pub(crate) fn setup_long_mode(vcpu: &mut dyn X86VcpuState, mem: &(impl crate::hv::GuestMem + ?Sized), rip: u64) -> Result<(), VmmError> {
     // = EXACTLY FIRECRACKER'S LinuxBoot sregs/regs (arch/x86_64/regs.rs) ==================
     // Identity-page [0,1GiB) with 2MiB pages.
     mem.write_u64(PML4_START, PDPTE_START | 0x03)?;

@@ -56,7 +56,7 @@ use windows_sys::Win32::System::Hypervisor::*;
 
 use crate::hv::{
     CpuidEntry, Exit, HvError, Hypervisor, IoAccess, IrqchipConfig, IrqchipState, MemorySlot,
-    OwnedExit, Vcpu, VcpuDebug, VcpuState, Vm,
+    OwnedExit, Vcpu, VcpuDebug, VcpuState, Vm, X86VcpuState,
 };
 use crate::arch::x86_64::regs::{Dtable, Fpu, LapicState, Msrs, Regs, Segment, Sregs};
 
@@ -2267,6 +2267,12 @@ impl WhpxVcpu {
 }
 
 impl VcpuState for WhpxVcpu {
+    fn as_x86(&mut self) -> Option<&mut dyn crate::hv::X86VcpuState> {
+        Some(self)
+    }
+}
+
+impl X86VcpuState for WhpxVcpu {
     fn get_regs(&mut self) -> Result<Regs, HvError> {
         let vals = get_regs_impl(self.partition, self.vp_index, &GPR_NAMES)?;
         let g = |i: usize| unsafe { vals[i].Reg64 };

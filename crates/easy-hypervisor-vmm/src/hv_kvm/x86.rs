@@ -16,7 +16,7 @@ use kvm_ioctls::VcpuExit;
 
 use crate::hv::{
     CpuidEntry, Exit, HvError, Hypervisor, IoAccess, IoEventAddr, IrqchipRoute, IrqchipState,
-    MemorySlot, OwnedExit, Vcpu, VcpuDebug, VcpuState, Vm,
+    MemorySlot, OwnedExit, Vcpu, VcpuDebug, VcpuState, Vm, X86VcpuState,
 };
 use crate::arch::x86_64::regs::{LapicState, Msrs, Regs, Sregs};
 
@@ -639,6 +639,12 @@ pub struct KvmVcpuHandle {
 }
 
 impl VcpuState for KvmVcpuHandle {
+    fn as_x86(&mut self) -> Option<&mut dyn X86VcpuState> {
+        Some(self)
+    }
+}
+
+impl X86VcpuState for KvmVcpuHandle {
     fn get_regs(&mut self) -> Result<Regs, HvError> { state_get_regs(&self.vcpu) }
     fn set_regs(&mut self, regs: &Regs) -> Result<(), HvError> { state_set_regs(&self.vcpu, regs) }
     fn get_sregs(&mut self) -> Result<Sregs, HvError> { state_get_sregs(&self.vcpu) }
@@ -717,31 +723,6 @@ impl VcpuState for KvmVcpuHandle {
             libc::ioctl(self.vcpu.as_raw_fd(), KVM_SET_VAPIC_ADDR as _, &gpa as *const u64)
         };
         if rc == 0 { Ok(()) } else { Err(HvError::Backend("KVM_SET_VAPIC_ADDR failed".into())) }
-    }
-    fn set_debug(&mut self, kind: u8, addr: u64, block_irqs: bool) -> Result<(), HvError> {
-        let dbg = match kind {
-            0 => kvm_bindings::kvm_guest_debug {
-                control: 0,
-                pad: 0,
-                arch: kvm_bindings::kvm_guest_debug_arch { debugreg: [0; 8] },
-            },
-            1 => kvm_bindings::kvm_guest_debug {
-                control: kvm_bindings::KVM_GUESTDBG_ENABLE
-                    | kvm_bindings::KVM_GUESTDBG_USE_HW_BP,
-                pad: 0,
-                arch: kvm_bindings::kvm_guest_debug_arch {
-                    debugreg: [addr, 0, 0, 0, 0, 0, 0, 0x1],
-                },
-            },
-            _ => kvm_bindings::kvm_guest_debug {
-                control: kvm_bindings::KVM_GUESTDBG_ENABLE
-                    | kvm_bindings::KVM_GUESTDBG_SINGLESTEP
-                    | if block_irqs { kvm_bindings::KVM_GUESTDBG_BLOCKIRQ } else { 0 },
-                pad: 0,
-                arch: kvm_bindings::kvm_guest_debug_arch { debugreg: [0; 8] },
-            },
-        };
-        self.vcpu.set_guest_debug(&dbg).map_err(hv)
     }
 }
 
@@ -862,6 +843,37 @@ fn mperf_value() -> u64 {
 }
 
 impl VcpuState for KvmVcpu {
+    fn as_x86(&mut self) -> Option<&mut dyn X86VcpuState> {
+        Some(self)
+    }
+    fn set_debug(&mut self, kind: u8, addr: u64, block_irqs: bool) -> Result<(), HvError> {
+        let dbg = match kind {
+            0 => kvm_bindings::kvm_guest_debug {
+                control: 0,
+                pad: 0,
+                arch: kvm_bindings::kvm_guest_debug_arch { debugreg: [0; 8] },
+            },
+            1 => kvm_bindings::kvm_guest_debug {
+                control: kvm_bindings::KVM_GUESTDBG_ENABLE
+                    | kvm_bindings::KVM_GUESTDBG_USE_HW_BP,
+                pad: 0,
+                arch: kvm_bindings::kvm_guest_debug_arch {
+                    debugreg: [addr, 0, 0, 0, 0, 0, 0, 0x1],
+                },
+            },
+            _ => kvm_bindings::kvm_guest_debug {
+                control: kvm_bindings::KVM_GUESTDBG_ENABLE
+                    | kvm_bindings::KVM_GUESTDBG_SINGLESTEP
+                    | if block_irqs { kvm_bindings::KVM_GUESTDBG_BLOCKIRQ } else { 0 },
+                pad: 0,
+                arch: kvm_bindings::kvm_guest_debug_arch { debugreg: [0; 8] },
+            },
+        };
+        self.vcpu.set_guest_debug(&dbg).map_err(hv)
+    }
+}
+
+impl X86VcpuState for KvmVcpu {
     fn get_regs(&mut self) -> Result<Regs, HvError> { state_get_regs(&self.vcpu) }
     fn set_regs(&mut self, regs: &Regs) -> Result<(), HvError> { state_set_regs(&self.vcpu, regs) }
     fn get_sregs(&mut self) -> Result<Sregs, HvError> { state_get_sregs(&self.vcpu) }
@@ -937,31 +949,6 @@ impl VcpuState for KvmVcpu {
             libc::ioctl(self.vcpu.as_raw_fd(), KVM_SET_VAPIC_ADDR as _, &gpa as *const u64)
         };
         if rc == 0 { Ok(()) } else { Err(HvError::Backend("KVM_SET_VAPIC_ADDR failed".into())) }
-    }
-    fn set_debug(&mut self, kind: u8, addr: u64, block_irqs: bool) -> Result<(), HvError> {
-        let dbg = match kind {
-            0 => kvm_bindings::kvm_guest_debug {
-                control: 0,
-                pad: 0,
-                arch: kvm_bindings::kvm_guest_debug_arch { debugreg: [0; 8] },
-            },
-            1 => kvm_bindings::kvm_guest_debug {
-                control: kvm_bindings::KVM_GUESTDBG_ENABLE
-                    | kvm_bindings::KVM_GUESTDBG_USE_HW_BP,
-                pad: 0,
-                arch: kvm_bindings::kvm_guest_debug_arch {
-                    debugreg: [addr, 0, 0, 0, 0, 0, 0, 0x1],
-                },
-            },
-            _ => kvm_bindings::kvm_guest_debug {
-                control: kvm_bindings::KVM_GUESTDBG_ENABLE
-                    | kvm_bindings::KVM_GUESTDBG_SINGLESTEP
-                    | if block_irqs { kvm_bindings::KVM_GUESTDBG_BLOCKIRQ } else { 0 },
-                pad: 0,
-                arch: kvm_bindings::kvm_guest_debug_arch { debugreg: [0; 8] },
-            },
-        };
-        self.vcpu.set_guest_debug(&dbg).map_err(hv)
     }
 }
 
@@ -1101,6 +1088,7 @@ impl Vcpu for KvmVcpu {
         self.ctl = Some(ctl.clone());
         self.reset_gen_seen = ctl.reset_gen.load(Ordering::SeqCst);
     }
+
 }
 
 /// Diagnostic helper for callers that still hold a raw KVM VM fd (none in the core path).

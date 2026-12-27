@@ -443,6 +443,7 @@ impl Vcpu for EasyosVcpu {
         let info = 0x8000_0000u64 | (vector as u64 & 0xff);
         self.sys.vmwrite(self.slot, VM_ENTRY_INTR_INFO, info);
     }
+
 }
 
 // ============================================================================
@@ -552,6 +553,12 @@ mod vmcs {
 }
 
 impl crate::hv::VcpuState for EasyosVcpu {
+    fn as_x86(&mut self) -> Option<&mut dyn crate::hv::X86VcpuState> {
+        Some(self)
+    }
+}
+
+impl crate::hv::X86VcpuState for EasyosVcpu {
     fn get_regs(&mut self) -> Result<crate::arch::x86_64::regs::Regs, crate::hv::HvError> {
         // Read the GPR save area + VMCS RIP/RSP/RFLAGS that easyos keeps per-vCPU.
         let mut r = crate::arch::x86_64::regs::Regs::default();
@@ -835,7 +842,7 @@ mod tests {
 
     #[test]
     fn setup_translates_sregs_regs_msrs_to_vmcs() {
-        use crate::hv::VcpuState;
+        use crate::hv::X86VcpuState;
         let s = MockSys { reasons: VecDeque::new(), qual: 0, rax: 0, rcx: 0, rdx: 0,
             last_vmwrite: None, msr_writes: 0 };
         let mut v = EasyosVcpu::from_slot(Box::new(s), 1);

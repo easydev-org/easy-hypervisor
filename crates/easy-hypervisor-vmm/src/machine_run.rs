@@ -512,9 +512,13 @@ impl MicroVm {
         // TSC-rate derivation, used when there is no in-kernel PIT to calibrate against — i.e. in
         // split-irqchip) reports the SAME frequency; a mismatch makes every TSC-deadline arm late and
         // the idle vCPU never wakes.
-        let tsc_khz = vcpu.get_tsc_khz().ok().filter(|k| *k > 0);
         // Attach this VM's control context for warm-reset coordination.
         vcpu.set_control(&self.ctl);
+        // x86_64 register/state view of the BSP (the setup block below is x86-specific; on AArch64
+        // the boot path uses `arch::aarch64` instead).
+        let x86_bsp = crate::hv::x86_state(vcpu.as_mut())
+            .map_err(|e| VmmError::Kvm(format!("x86_64 vCPU state unavailable: {e}")))?;
+        let tsc_khz = x86_bsp.get_tsc_khz().ok().filter(|k| *k > 0);
         // = KVM_SET_CPUID2 IS MANDATORY, AND ITS ABSENCE IS WHY THE KERNEL HALTED ==============
         // MEASURED: without it the decompressor ran fine but the booted kernel executed `hlt` at
         // its very first instructions - Linux probes CPUID immediately on entry and a vCPU with no
@@ -647,13 +651,13 @@ impl MicroVm {
                 );
             }
         }
-        vcpu.set_cpuid(cpuid.as_slice())
+        x86_bsp.set_cpuid(cpuid.as_slice())
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
         // qemu sets KVM_SET_TSC_KHZ AFTER KVM_SET_CPUID2 (strace order). We used to do it before
         // SET_CPUID2 in setup_irqchip-adjacent code; KVM reads the TSC rate when priming the
         // TSC-deadline, so match qemu's ordering: pin the vCPU TSC rate right after CPUID.
         if let Some(khz) = tsc_khz {
-            let _ = vcpu.set_tsc_khz(khz);
+            let _ = x86_bsp.set_tsc_khz(khz);
         }
         // = INITIALIZE FPU / XSAVE / XCRS LIKE FIRECRACKER + QEMU ==========================
         // Firecracker setup_fpu() sets a specific control word + MXCSR (fcw=0x37f, mxcsr=0x1f80);
@@ -663,7 +667,7 @@ impl MicroVm {
             let mut fpu = crate::arch::x86_64::regs::Fpu::default();
             fpu.fcw = 0x37f;
             fpu.mxcsr = 0x1f80;
-            let _ = vcpu.set_fpu(&fpu);
+            let _ = x86_bsp.set_fpu(&fpu);
         }
         // LINT0 = ExtINT (route the 8259 PIC through the LAPIC), LINT1 = NMI — exactly Firecracker's
         // set_lint() / qemu. Without LINT0=ExtINT the guest's legacy PIC interrupts are not delivered
@@ -677,11 +681,11 @@ impl MicroVm {
         // the vCPU run. Skipping these leaves KVM's vCPU in whatever reset state and can keep an idle
         // (HLT) vCPU from being woken by the LAPIC timer. Match qemu.
         {
-            let _ = vcpu.reset_vcpu_events();
-            let _ = vcpu.set_mp_state(crate::hv::MP_STATE_RUNNABLE);
+            let _ = x86_bsp.reset_vcpu_events();
+            let _ = x86_bsp.set_mp_state(crate::hv::MP_STATE_RUNNABLE);
             // Reset debug registers (qemu KVM_SET_DEBUGREGS): a stale DR6/DR7 can raise #DB and wedge
             // the vCPU. Default = all zero is the architectural reset.
-            let _ = vcpu.reset_debug_regs();
+            let _ = x86_bsp.reset_debug_regs();
         }
 
         // MEASURED (ioctl dump): qemu issues KVM_SET_XSAVE twice before RUN and we never do. A vCPU
@@ -689,11 +693,11 @@ impl MicroVm {
         // state and set XCR0 to the architectural x87|SSE|AVX set the CPUID advertises, so FPU init
         // never faults.
         {
-            if let Ok(xsave) = vcpu.get_xsave() {
-                let _ = vcpu.set_xsave(&xsave);
+            if let Ok(xsave) = x86_bsp.get_xsave() {
+                let _ = x86_bsp.set_xsave(&xsave);
             }
             // XCR0 bit0 x87 | bit1 SSE | bit2 AVX (the kernel enables more from CPUID later).
-            let _ = vcpu.set_xcr0(0x7);
+            let _ = x86_bsp.set_xcr0(0x7);
         }
         // = BOOT MSRs mirroring qemu's direct-boot (acpi=off) MSR set ========================
         // Set each MSR INDIVIDUALLY (not in one batch): KVM_SET_MSRS stops at the first entry it
@@ -702,24 +706,24 @@ impl MicroVm {
         // exact cause of the FreeBSD "inconsistent MTRRdefType" AP bring-up failure on AMD. Intel-only
         // MSRs are gated on `host_is_intel`.
         {
-            let set_msr = |vcpu: &mut dyn crate::hv::VcpuState, idx: u32, data: u64| {
+            fn set_msr(vcpu: &mut dyn crate::hv::X86VcpuState, idx: u32, data: u64) {
                 let mut m = crate::arch::x86_64::regs::Msrs::new(1);
                 m.as_mut_slice()[0] = crate::arch::x86_64::regs::MsrEntry { index: idx, reserved: 0, data };
                 let _ = vcpu.set_msrs(&m);
-            };
+            }
             // MTRRdefType ENABLED + write-back on EVERY host (needed for consistent SMP MTRR).
-            set_msr(vcpu.as_mut(), 0x2ff, (1 << 11) | 0x6);
-            set_msr(vcpu.as_mut(), 0x1a0, 1); // MISC_ENABLE fast-string (portable boot hint)
-            set_msr(vcpu.as_mut(), 0x10, 0);  // IA32_TSC = 0 (CH parity)
-            set_msr(vcpu.as_mut(), 0x6e0, 0); // TSC_DEADLINE cleared
+            set_msr(&mut *x86_bsp, 0x2ff, (1 << 11) | 0x6);
+            set_msr(&mut *x86_bsp, 0x1a0, 1); // MISC_ENABLE fast-string (portable boot hint)
+            set_msr(&mut *x86_bsp, 0x10, 0);  // IA32_TSC = 0 (CH parity)
+            set_msr(&mut *x86_bsp, 0x6e0, 0); // TSC_DEADLINE cleared
             // Per-entry writes are individually ignored if KVM on this host rejects an MSR, so
             // attempt the qemu boot MSRs on EVERY host vendor: gating them on host_is_intel left
             // AMD hosts without whatever KVM does accept (e.g. ARCH_CAPABILITIES is emulated by
             // KVM on AMD too and qemu writes it for -cpu host/Skylake).
-            set_msr(vcpu.as_mut(), 0xFE, 0x508);              // MTRRcap (read-only, Intel)
-            set_msr(vcpu.as_mut(), 0x8b, 0xd00042100000000);  // IA32_BIOS_SIGN_ID (Intel)
-            set_msr(vcpu.as_mut(), 0x10a, 0xc02a0eb);         // IA32_ARCH_CAPABILITIES (Intel-only)
-            set_msr(vcpu.as_mut(), 0x345, 0x2000);            // PERF_CTL (Intel)
+            set_msr(&mut *x86_bsp, 0xFE, 0x508);              // MTRRcap (read-only, Intel)
+            set_msr(&mut *x86_bsp, 0x8b, 0xd00042100000000);  // IA32_BIOS_SIGN_ID (Intel)
+            set_msr(&mut *x86_bsp, 0x10a, 0xc02a0eb);         // IA32_ARCH_CAPABILITIES (Intel-only)
+            set_msr(&mut *x86_bsp, 0x345, 0x2000);            // PERF_CTL (Intel)
             tracing::info!(host_is_intel, "boot MSRs applied (per-entry)");
         }
         // qemu additionally round-trips EVERY supported MSR, but that writes back the live host
@@ -727,19 +731,19 @@ impl MicroVm {
         // the explicit boot MSRs above.
         match self.kernel_format {
             #[cfg(feature = "boot-bzimage")]
-            KernelFormat::BzImage => crate::arch::x86_64::boot::setup_long_mode(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip)?,
+            KernelFormat::BzImage => crate::arch::x86_64::boot::setup_long_mode(&mut *x86_bsp, self.memory.as_ref(), self.entry_rip)?,
             #[cfg(not(feature = "boot-bzimage"))]
             KernelFormat::BzImage => {
                 return Err(crate::device_support::missing("boot-bzimage", "a bzImage kernel"));
             }
-            KernelFormat::Pvh => crate::arch::x86_64::boot::setup_pvh_boot(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip, false)?,
+            KernelFormat::Pvh => crate::arch::x86_64::boot::setup_pvh_boot(&mut *x86_bsp, self.memory.as_ref(), self.entry_rip, false)?,
             #[cfg(feature = "boot-multiboot")]
-            KernelFormat::Multiboot => crate::arch::x86_64::boot::setup_pvh_boot(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip, true)?,
+            KernelFormat::Multiboot => crate::arch::x86_64::boot::setup_pvh_boot(&mut *x86_bsp, self.memory.as_ref(), self.entry_rip, true)?,
             #[cfg(not(feature = "boot-multiboot"))]
             KernelFormat::Multiboot => {
                 return Err(crate::device_support::missing("boot-multiboot", "a Multiboot kernel"));
             }
-            KernelFormat::Uefi => crate::arch::x86_64::boot::setup_uefi_reset(vcpu.as_mut())?,
+            KernelFormat::Uefi => crate::arch::x86_64::boot::setup_uefi_reset(&mut *x86_bsp)?,
         }
         // = KVM_SET_LAPIC MUST COME AFTER SET_SREGS/SET_REGS (Cloud Hypervisor ordering) =====
         // CH set_state() does set_sregs BEFORE set_lapic because "SET_LAPIC must come after SET_SREGS,
@@ -748,7 +752,7 @@ impl MicroVm {
         // LAPIC we configured -> the in-kernel LAPIC timer never arms. In full-irqchip the PIT masks
         // this; in split-irqchip (no PIT) the guest freezes at "clk: Disabling unused clocks".
         {
-            if let Ok(mut lapic) = vcpu.get_lapic() {
+            if let Ok(mut lapic) = x86_bsp.get_lapic() {
                 let get = |l: &crate::arch::x86_64::regs::LapicState, o: usize| -> u32 {
                     u32::from_le_bytes([
                         l.regs[o],
@@ -767,14 +771,14 @@ impl MicroVm {
                 let l1 = get(&lapic, 0x360) & !0x700 | (0x4 << 8);
                 set(&mut lapic, 0x350, l0);
                 set(&mut lapic, 0x360, l1);
-                let _ = vcpu.set_lapic(&lapic);
+                let _ = x86_bsp.set_lapic(&lapic);
             }
             // split-irqchip + qemu parity: qemu issues KVM_SET_VAPIC_ADDR on each vCPU (strace #38),
             // we never did. With split-irqchip KVM keeps an in-kernel LAPIC; wiring a vAPIC page is
             // what qemu (and CH) do. Give it a scratch page in the low reserved area. Gated so we can
             // A/B it. KVM_SET_VAPIC_ADDR = _IO(KVMIO, 0x93) = 0xae93; arg is a u64 guest-physical addr.
             if self.split_irqchip && dbg_env("EASY_HYPERVISOR_VAPIC") {
-                let _ = vcpu.set_vapic_addr(0xfffb_c000); // reuse the identity-map page qemu/CH reserve
+                let _ = x86_bsp.set_vapic_addr(0xfffb_c000); // reuse the identity-map page qemu/CH reserve
             }
         }
         // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
@@ -787,7 +791,7 @@ impl MicroVm {
                 data: 0,
             };
             {
-                if vcpu.get_msrs(&mut m).is_ok() {
+                if crate::hv::x86_state(vcpu.as_mut()).and_then(|x| x.get_msrs(&mut m)).is_ok() {
                     let v = m.as_slice()[0].data;
                     tracing::info!(
                         apicbase = format!("{:#x}", v),
@@ -1643,7 +1647,7 @@ impl MicroVm {
                             HW_ARMED.store(true, Ordering::Relaxed);
                             let _ = v.set_debug(1, addr, false);
                             eprintln!("HWBP armed at {:#x}", addr);
-                        } else if let Ok(r) = v.get_regs() {
+                        } else if let Some(r) = v.as_x86().and_then(|x| x.get_regs().ok()) {
                             if stepping && r.rip != addr {
                                 // instruction completed: re-arm the breakpoint
                                 HW_STEPPING.store(false, Ordering::Relaxed);
@@ -1657,7 +1661,7 @@ impl MicroVm {
                                         r.rbp, r.rbx, r.r12, r.r13, r.r14, r.r15, r.rax
                                     );
                                     if dbg_hwbp_stack {
-                                        let cr3 = v.get_sregs().map(|x| x.cr3).unwrap_or(0);
+                                        let cr3 = v.as_x86().and_then(|x| x.get_sregs().ok()).map(|x| x.cr3).unwrap_or(0);
                                         let mut stack = String::new();
                                         for i in 0..8u64 {
                                             let va = r.rsp.wrapping_add(i * 8);
@@ -1699,7 +1703,7 @@ impl MicroVm {
                         None => (0, 0),
                     };
                     if lo != 0 && hi > lo {
-                        if let Ok(r) = v.get_regs() {
+                        if let Some(r) = v.as_x86().and_then(|x| x.get_regs().ok()) {
                             static ARMED: std::sync::atomic::AtomicBool =
                                 std::sync::atomic::AtomicBool::new(false);
                             let armed_now = ARMED.load(std::sync::atomic::Ordering::Relaxed);
@@ -1721,7 +1725,7 @@ impl MicroVm {
                                     if q.len() >= 200000 {
                                         q.pop_front();
                                     }
-                                    let cr3 = v.get_sregs().map(|s| s.cr3).unwrap_or(0);
+                                    let cr3 = v.as_x86().and_then(|x| x.get_sregs().ok()).map(|s| s.cr3).unwrap_or(0);
                                     q.push_back((r.rip, r.rsp, r.rflags, r.rcx, r.rax, cr3, r.rbp, r.r8, r.rsi));
                                     let left = r.rip < lo || r.rip >= hi;
                                     if left && !LEFT.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1745,8 +1749,8 @@ impl MicroVm {
                     }
                 }
                 if dbg_rip_ring {
-                    if let Ok(r) = v.get_regs() {
-                        let sg = v.get_sregs().ok();
+                    if let Some(r) = v.as_x86().and_then(|x| x.get_regs().ok()) {
+                        let sg = v.as_x86().and_then(|x| x.get_sregs().ok());
                         let cr3 = sg.as_ref().map(|s| s.cr3).unwrap_or(0);
                         let (cs_sel, cs_base) = sg.as_ref().map(|s| (s.cs.selector, s.cs.base)).unwrap_or((0, 0));
                         let ring = RIP_RING.get_or_init(|| {

@@ -78,8 +78,10 @@ impl MicroVm {
                 // Windows Setup with 1 online CPU ("The processor needs to have two or more
                 // cores"). With UNINITIALIZED, KVM_RUN blocks (EAGAIN) until the BSP's
                 // INIT/SIPI moves the AP to RUNNABLE at the SIPI vector.
-                if let Err(e) = ap_vcpu.set_mp_state(crate::hv::MP_STATE_UNINITIALIZED) {
-                    tracing::warn!(ap, err = %e, "AP set_mp_state(UNINITIALIZED) failed");
+                if let Ok(x) = crate::hv::x86_state(ap_vcpu.as_mut()) {
+                    if let Err(e) = x.set_mp_state(crate::hv::MP_STATE_UNINITIALIZED) {
+                        tracing::warn!(ap, err = %e, "AP set_mp_state(UNINITIALIZED) failed");
+                    }
                 }
                 let ap_msr_indices = ap_msr_indices;
                 let cpuid_for_ap = cpuid_for_ap.clone();
@@ -121,6 +123,17 @@ impl MicroVm {
                             ctl_ap.bsp_entered_guest.load(std::sync::atomic::Ordering::SeqCst)
                         });
                     }
+                    // x86_64 register/state view of this AP vCPU (the shared machine code is
+                    // arch-neutral; AArch64 APs use the PSCI/SBI path instead of these calls).
+                    // Scoped so the borrow ends before the run loop takes `&mut *ap_vcpu`.
+                    {
+                    let ap_x86 = match crate::hv::x86_state(ap_vcpu.as_mut()) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            tracing::warn!(ap, err = %e, "AP x86_64 state unavailable");
+                            return;
+                        }
+                    };
                     // Patch the x2APIC topology leaf so THIS AP reports its own apic id (ap) and the total
                     // cpu count. Otherwise every AP claims apic id 0 (colliding with the BSP) and IPIs
                     // misroute, deadlocking smp_init.
@@ -147,7 +160,7 @@ impl MicroVm {
                             e.edx = ap as u32;
                         }
                     }
-                    if let Err(e) = ap_vcpu.set_cpuid(ap_cpuid.as_slice()) {
+                    if let Err(e) = ap_x86.set_cpuid(ap_cpuid.as_slice()) {
                         tracing::warn!(ap, err = %e, "AP set_cpuid2 failed");
                         return;
                     }
@@ -155,16 +168,16 @@ impl MicroVm {
                     // fd, not just the BSP). Without a matching TSC rate on the AP, its TSC-deadline timer
                     // is armed against the wrong frequency, never fires on time, and the AP stays HLT — so
                     // the BSP's cross-CPU call hangs and the guest freezes at "clk: Disabling unused clocks".
-                    if let Ok(khz) = ap_vcpu.get_tsc_khz() {
+                    if let Ok(khz) = ap_x86.get_tsc_khz() {
                         if khz > 0 {
-                            let _ = ap_vcpu.set_tsc_khz(khz);
+                            let _ = ap_x86.set_tsc_khz(khz);
                         }
                     }
                     {
-                        if let Ok(xsave) = ap_vcpu.get_xsave() {
-                            let _ = ap_vcpu.set_xsave(&xsave);
+                        if let Ok(xsave) = ap_x86.get_xsave() {
+                            let _ = ap_x86.set_xsave(&xsave);
                         }
-                        let _ = ap_vcpu.set_xcr0(0x7);
+                        let _ = ap_x86.set_xcr0(0x7);
                         // Initialize the AP's LAPIC to a clean reset state (qemu does KVM_GET/SET_LAPIC per
                         // vCPU). MEASURED: without a valid LAPIC state the AP never received the BSP's
                         // smp_call_function IPI, so smp_init blocked forever. Round-tripping the LAPIC makes
@@ -173,12 +186,12 @@ impl MicroVm {
                         // at 0 (the reset value we read back), the AP shares the BSP's APIC ID 0, so an IPI
                         // the BSP sends to "CPU 1" (APIC ID 1) targets a non-existent LAPIC and is dropped —
                         // the AP never wakes ("Watchdog remote CPU 1 read timed out"). This is the SMP root cause.
-                        if let Ok(mut lapic) = ap_vcpu.get_lapic() {
+                        if let Ok(mut lapic) = ap_x86.get_lapic() {
                             let o = 0x20usize;
                             for (i, b) in ((ap as u32) << 24).to_le_bytes().iter().enumerate() {
                                 lapic.regs[o + i] = *b;
                             }
-                            let _ = ap_vcpu.set_lapic(&lapic);
+                            let _ = ap_x86.set_lapic(&lapic);
                         }
                         // PER-AP MSR ROUND-TRIP (qemu parity): qemu does KVM_GET_MSR_INDEX_LIST +
                         // GET/SET of EVERY supported MSR on EACH vCPU, not just the BSP. This forces KVM to
@@ -199,9 +212,9 @@ impl MicroVm {
                                     data: 0,
                                 };
                             }
-                            let got = ap_vcpu.get_msrs(&mut msrs).unwrap_or(0);
+                            let got = ap_x86.get_msrs(&mut msrs).unwrap_or(0);
                             if got > 0 {
-                                let _ = ap_vcpu.set_msrs(&msrs);
+                                let _ = ap_x86.set_msrs(&msrs);
                             }
                             tracing::info!(ap, n = ap_msr_indices.len(), got, "AP MSR round-trip");
                         }
@@ -214,23 +227,24 @@ impl MicroVm {
                             // Per-entry MSR set (never batched: KVM_SET_MSRS stops at the first rejected
                             // entry, which would skip MTRRdefType 0x2ff on hosts that reject a read-only
                             // or Intel-only MSR — the AMD "inconsistent MTRRdefType" AP-bringup failure).
-                            let set_msr = |vcpu: &mut dyn crate::hv::VcpuState, idx: u32, data: u64| {
+                            let set_msr = |vcpu: &mut dyn crate::hv::X86VcpuState, idx: u32, data: u64| {
                                 let mut m = crate::arch::x86_64::regs::Msrs::new(1);
                                 m.as_mut_slice()[0] = crate::arch::x86_64::regs::MsrEntry { index: idx, reserved: 0, data };
                                 let _ = vcpu.set_msrs(&m);
                             };
                             // MTRRdefType MUST match the BSP on every CPU (else "inconsistent MTRRdefType").
-                            set_msr(ap_vcpu.as_mut(), 0x2ff, (1 << 11) | 0x6);
-                            set_msr(ap_vcpu.as_mut(), 0x1a0, 1); // MISC_ENABLE fast-string
-                            set_msr(ap_vcpu.as_mut(), 0x6e0, 0); // TSC_DEADLINE cleared
+                            set_msr(&mut *ap_x86, 0x2ff, (1 << 11) | 0x6);
+                            set_msr(&mut *ap_x86, 0x1a0, 1); // MISC_ENABLE fast-string
+                            set_msr(&mut *ap_x86, 0x6e0, 0); // TSC_DEADLINE cleared
                             // Per-entry, errors ignored: attempt on every host (see BSP comment).
-                            set_msr(ap_vcpu.as_mut(), 0xFE, 0x508);       // MTRRcap (Intel)
-                            set_msr(ap_vcpu.as_mut(), 0x10a, 0xc02a0eb);  // IA32_ARCH_CAPABILITIES (Intel-only)
+                            set_msr(&mut *ap_x86, 0xFE, 0x508);       // MTRRcap (Intel)
+                            set_msr(&mut *ap_x86, 0x10a, 0xc02a0eb);  // IA32_ARCH_CAPABILITIES (Intel-only)
                         }
                         // Do NOT pre-enable the AP's LAPIC here: a matching qemu/KVM AP starts in
                         // KVM_MP_STATE_UNINITIALIZED and KVM_RUN blocks (EAGAIN) until the BSP's INIT/SIPI
                         // moves it to RUNNABLE at the SIPI vector. Forcing APICBASE/LAPIC on from reset made
                         // the AP execute at the firmware reset vector (0xF0000:0xFFF0) -> triple fault.
+                    }
                     }
                     let _ = &ap_serial;
                     // Run the AP through the SAME generic loop as the BSP (vp::run_vp_with): the

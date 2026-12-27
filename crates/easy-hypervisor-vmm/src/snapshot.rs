@@ -227,10 +227,11 @@ struct VcpuStateSnap {
 
 fn capture_msrs(v: &mut dyn VcpuState) -> Vec<(u32, u64)> {
     let mut out = Vec::new();
+    let Ok(x) = hv::x86_state(v) else { return out; };
     for &idx in SNAP_MSRS {
         let mut m = crate::arch::x86_64::regs::Msrs::new(1);
         m.as_mut_slice()[0] = crate::arch::x86_64::regs::MsrEntry { index: idx, reserved: 0, data: 0 };
-        if let Ok(n) = v.get_msrs(&mut m) {
+        if let Ok(n) = x.get_msrs(&mut m) {
             if n == 1 {
                 out.push((idx, m.as_slice()[0].data));
             }
@@ -240,10 +241,11 @@ fn capture_msrs(v: &mut dyn VcpuState) -> Vec<(u32, u64)> {
 }
 
 fn restore_msrs(v: &mut dyn VcpuState, msrs: &[(u32, u64)]) {
+    let Ok(x) = hv::x86_state(v) else { return; };
     for &(idx, val) in msrs {
         let mut m = crate::arch::x86_64::regs::Msrs::new(1);
         m.as_mut_slice()[0] = crate::arch::x86_64::regs::MsrEntry { index: idx, reserved: 0, data: val };
-        if let Err(e) = v.set_msrs(&m) {
+        if let Err(e) = x.set_msrs(&m) {
             tracing::debug!(idx = format!("{idx:#x}"), err = %e, "snapshot: msr restore failed");
         }
     }
@@ -252,34 +254,37 @@ fn restore_msrs(v: &mut dyn VcpuState, msrs: &[(u32, u64)]) {
 impl VcpuStateSnap {
     fn capture(v: &mut dyn VcpuState) -> Result<Self, SnapshotError> {
         let berr = |e: hv::HvError| SnapshotError::Kvm(e.to_string());
+        let msrs = capture_msrs(v);
+        let x = hv::x86_state(v).map_err(berr)?;
         Ok(VcpuStateSnap {
-            regs: v.get_regs().map_err(berr)?,
-            sregs: v.get_sregs().map_err(berr)?,
-            fpu: v.get_fpu().map_err(berr)?,
-            lapic: v.get_lapic().map_err(berr)?,
-            xsave: v.get_xsave().ok(),
-            xcr0: v.get_xcr0().ok(),
-            mp_state: v.get_mp_state().ok(),
-            msrs: capture_msrs(v),
+            regs: x.get_regs().map_err(berr)?,
+            sregs: x.get_sregs().map_err(berr)?,
+            fpu: x.get_fpu().map_err(berr)?,
+            lapic: x.get_lapic().map_err(berr)?,
+            xsave: x.get_xsave().ok(),
+            xcr0: x.get_xcr0().ok(),
+            mp_state: x.get_mp_state().ok(),
+            msrs,
         })
     }
 
     fn apply(&self, v: &mut dyn VcpuState) -> Result<(), SnapshotError> {
         let berr = |e: hv::HvError| SnapshotError::Kvm(e.to_string());
+        let x = hv::x86_state(v).map_err(berr)?;
         if let Some(mp) = self.mp_state {
             // Park the vCPU first: setting regs on a RUNNABLE vCPU can race, and an AP restored as
             // UNINITIALIZED/RUNNABLE needs the right MP state anyway.
-            let _ = v.set_mp_state(mp);
+            let _ = x.set_mp_state(mp);
         }
-        v.set_sregs(&self.sregs).map_err(berr)?;
-        v.set_regs(&self.regs).map_err(berr)?;
-        v.set_fpu(&self.fpu).map_err(berr)?;
-        v.set_lapic(&self.lapic).map_err(berr)?;
+        x.set_sregs(&self.sregs).map_err(berr)?;
+        x.set_regs(&self.regs).map_err(berr)?;
+        x.set_fpu(&self.fpu).map_err(berr)?;
+        x.set_lapic(&self.lapic).map_err(berr)?;
         if let Some(b) = &self.xsave {
-            let _ = v.set_xsave(b);
+            let _ = x.set_xsave(b);
         }
-        if let Some(x) = self.xcr0 {
-            let _ = v.set_xcr0(x);
+        if let Some(xc) = self.xcr0 {
+            let _ = x.set_xcr0(xc);
         }
         restore_msrs(v, &self.msrs);
         // A guest halted in `hlt` is saved with MP_STATE=HALTED. Restoring HALTED into a fresh vCPU
@@ -287,7 +292,9 @@ impl VcpuStateSnap {
         // process), so the guest never resumes. Make it RUNNABLE so the backend re-enters the guest,
         // which re-evaluates pending IRQs / timer expiry. (APs keep their saved state.)
         if self.mp_state == Some(crate::hv::MP_STATE_HALTED) {
-            let _ = v.set_mp_state(crate::hv::MP_STATE_RUNNABLE);
+            if let Ok(x) = hv::x86_state(v) {
+                let _ = x.set_mp_state(crate::hv::MP_STATE_RUNNABLE);
+            }
             // Re-arm the LAPIC TSC-deadline timer on the now-runnable vCPU.
             restore_msrs(v, &self.msrs);
         }
@@ -456,7 +463,7 @@ fn save_full(
         write_opt_bytes(&mut out, clock.as_deref())?;
     }
     // 2b) vCPU TSC frequency (kHz; 0 = unknown).
-    let tsc_khz = bsp.get_tsc_khz().unwrap_or(0);
+    let tsc_khz = hv::x86_state(bsp).and_then(|x| x.get_tsc_khz()).unwrap_or(0);
     out.write_all(&tsc_khz.to_le_bytes()).map_err(|e| SnapshotError::Io(e.to_string()))?;
     // 3) User-space device state. First let external data-plane back-ends (vhost-user) quiesce.
     if let Some(d) = host.and_then(|h| h.devices.as_ref()) {
@@ -647,7 +654,9 @@ fn load(
             }
         }
         if tsc_khz > 0 {
-            let _ = bsp.set_tsc_khz(tsc_khz);
+            if let Ok(x) = hv::x86_state(bsp) {
+                let _ = x.set_tsc_khz(tsc_khz);
+            }
         }
         if let (Some(b), Some(d)) = (&dev_bytes, &h.devices) {
             let _ = d.lock().unwrap_or_else(|e| e.into_inner()).restore_state(b);
