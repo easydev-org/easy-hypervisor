@@ -518,7 +518,11 @@ impl VirtioEvioChannelCore {
                     if credit == 0 {
                         continue;
                     }
-                    let n = c.to_guest.len().min(64 * 1024).min(credit);
+                    // The guest shim posts one 4096-byte RX buffer per frame
+                    // (evio_channel_dev RX_BUF_LEN), so a DATA frame payload must
+                    // stay within 4096 - 32 = 4064 bytes. Larger chunks were
+                    // silently truncated by the guest and corrupted the EVRP stream.
+                    let n = c.to_guest.len().min(4064).min(credit);
                     let chunk: Vec<u8> = c.to_guest.drain(..n).collect();
                     c.tx_cnt = c.tx_cnt.wrapping_add(chunk.len() as u32);
                     let seq = *self.seq.entry(ch).or_insert(0);
@@ -828,6 +832,46 @@ mod tests {
         let mut bad = b;
         bad[0] = 0;
         assert_eq!(EvioHdr::decode(&bad), None);
+    }
+
+    #[test]
+    fn pump_rx_chunks_to_guest_rx_buffer() {
+        // The guest shim posts 4096-byte RX buffers; DATA frames must be <= 4064 payload.
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VirtioEvioChannelCore::new(ForwardTarget::Tcp("127.0.0.1:1".parse().unwrap()));
+        d.queues[0].set_num(16);
+        d.queues[0].set_ready(true);
+        d.queues[0].desc = 0x1000;
+        d.queues[0].avail = 0x2000;
+        d.queues[0].used = 0x3000;
+        // post one 4096-byte rx buffer
+        let mut desc = [0u8; 16];
+        desc[0..8].copy_from_slice(&0x10000u64.to_le_bytes());
+        desc[8..12].copy_from_slice(&4096u32.to_le_bytes());
+        desc[12..14].copy_from_slice(&2u16.to_le_bytes());
+        m.write_slice(&desc, GuestAddress(0x1000)).unwrap();
+        m.write_slice(&1u16.to_le_bytes(), GuestAddress(0x2002)).unwrap();
+        m.write_slice(&0u16.to_le_bytes(), GuestAddress(0x2004)).unwrap();
+        // fake host->guest data of 10000 bytes on channel 1
+        let mut c = Conn {
+            channel: 1,
+            to_host: VecDeque::new(),
+            to_guest: (0..10000usize).map(|i| (i & 0xff) as u8).collect(),
+            stream: None,
+            peer_buf_alloc: 256 * 1024,
+            tx_cnt: 0, ack_cnt: 0, rx_cnt: 0, last_credit: 0,
+            closed: false, reset: false, host_eof: false, gen: 1,
+        };
+        c.peer_buf_alloc = 256 * 1024;
+        d.conns.insert(1, c);
+        // pump once delivers what the ring can drain (one 4096-byte buffer);
+        // the DATA frame payload must be <= 4064 so the 32-byte header + payload fits.
+        let _ = d.pump_rx(&m);
+        let mut hdr = [0u8; 32];
+        m.read_slice(&mut hdr, GuestAddress(0x10000)).unwrap();
+        let h = EvioHdr::decode(&hdr).expect("frame header written");
+        assert_eq!(h.op, OP_DATA);
+        assert!(h.len as usize <= 4064, "payload {} exceeds guest RX buffer", h.len);
     }
 
     #[test]
