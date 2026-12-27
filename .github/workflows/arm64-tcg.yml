@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft* /etc/apt/sources.list.d/azure* || true
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler build-essential pkg-config zstd curl cpio e2fsprogs qemu-utils
+          sudo apt-get install -y --no-install-recommends protobuf-compiler build-essential cmake pkg-config zstd curl cpio e2fsprogs qemu-utils
           protoc --version
 
       - name: rust toolchain
@@ -41,8 +41,7 @@ jobs:
 
       - name: build ehyp (aarch64, TCG backend)
         run: |
-          cargo build --release --locked -p easy-hypervisor-cli --no-default-features \
-            --features "easy-hypervisor-vmm/kvm,easy-hypervisor-vmm/dev-virtio-blk,easy-hypervisor-vmm/dev-virtio-net,easy-hypervisor-vmm/dev-virtio-rng,easy-hypervisor-vmm/dev-tpm,log-env-filter,disk-qcow2-zstd"
+          cargo build --release --locked -p easy-hypervisor-cli
           ls -la target/release/ehyp
 
       - name: fetch Ubuntu 26.04 arm64 cloud image and extract kernel/initrd
