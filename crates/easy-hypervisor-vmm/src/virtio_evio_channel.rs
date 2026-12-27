@@ -183,6 +183,12 @@ pub struct VirtioEvioChannelCore {
     /// Last VOLUME_ACK / PORT_ACK seen from the guest.
     last_volume_ack: Option<(u32, i32)>,
     last_port_ack: Option<(u32, i32)>,
+    /// Phase I: last guest STATS_REPLY received on channel 0.
+    last_stats_reply: Option<(u64, u64, u64)>,
+    /// Phase I: control-plane counters (frames received/sent, requests serviced).
+    ctrl_rx_frames: u64,
+    ctrl_tx_frames: u64,
+    ctrl_requests: u64,
 }
 
 impl VirtioEvioChannelCore {
@@ -203,6 +209,10 @@ impl VirtioEvioChannelCore {
             ports: std::collections::BTreeMap::new(),
             last_volume_ack: None,
             last_port_ack: None,
+            last_stats_reply: None,
+            ctrl_rx_frames: 0,
+            ctrl_tx_frames: 0,
+            ctrl_requests: 0,
         }
     }
 
@@ -220,6 +230,7 @@ impl VirtioEvioChannelCore {
     pub fn send_ctrl(&mut self, msg: &crate::evio_ctrl::CtrlMsg) {
         let (buf, n) = crate::evio_ctrl::encode_frame(crate::evio_ctrl::CH_CTRL, msg);
         let frame = buf[..n].to_vec();
+        self.ctrl_tx_frames = self.ctrl_tx_frames.wrapping_add(1);
         let seq = self.next_seq(crate::evio_ctrl::CH_CTRL);
         let h = EvioHdr {
             magic: EVIO_MAGIC,
@@ -257,12 +268,25 @@ impl VirtioEvioChannelCore {
         }
         let Some((_ch, msg)) = crate::evio_ctrl::decode_frame(payload) else { return };
         use crate::evio_ctrl::CtrlMsg;
+        self.ctrl_rx_frames = self.ctrl_rx_frames.wrapping_add(1);
         self.ctrl_last_op = Some(crate::evio_ctrl::CtrlMsg::opcode(&msg));
         match msg {
             CtrlMsg::Hello { version: _, caps } => {
                 self.ctrl_caps = Some(caps);
                 let agreed = caps & self.ctrl_host_caps;
                 self.send_ctrl(&CtrlMsg::Caps { caps: agreed, instance: 1 });
+            }
+            CtrlMsg::StatsReq => {
+                self.ctrl_requests = self.ctrl_requests.wrapping_add(1);
+                let (rx, tx) = self.conn_byte_totals();
+                self.send_ctrl(&CtrlMsg::StatsReply {
+                    rx_bytes: rx,
+                    tx_bytes: tx,
+                    requests: self.ctrl_requests,
+                });
+            }
+            CtrlMsg::StatsReply { rx_bytes, tx_bytes, requests } => {
+                self.last_stats_reply = Some((rx_bytes, tx_bytes, requests));
             }
             CtrlMsg::VolumeAck { volume, status } => {
                 self.last_volume_ack = Some((volume, status));
@@ -273,12 +297,35 @@ impl VirtioEvioChannelCore {
             CtrlMsg::DisplayAck { .. }
             | CtrlMsg::SnapshotAck { .. }
             | CtrlMsg::ResumeAck { .. }
-            | CtrlMsg::StatsReply { .. }
             | CtrlMsg::Error { .. } => {
                 // Acknowledgements/counters are consumed by callers polling ctrl_last_op.
             }
             _ => {}
         }
+    }
+
+    /// Phase I: total bytes received from / sent to the guest across all data channels.
+    fn conn_byte_totals(&self) -> (u64, u64) {
+        let mut rx = 0u64;
+        let mut tx = 0u64;
+        for c in self.conns.values() {
+            rx = rx.wrapping_add(c.rx_cnt as u64);
+            tx = tx.wrapping_add(c.tx_cnt as u64);
+        }
+        (rx, tx)
+    }
+
+    pub fn ctrl_rx_frames(&self) -> u64 {
+        self.ctrl_rx_frames
+    }
+    pub fn ctrl_tx_frames(&self) -> u64 {
+        self.ctrl_tx_frames
+    }
+    pub fn ctrl_requests(&self) -> u64 {
+        self.ctrl_requests
+    }
+    pub fn last_stats_reply(&self) -> Option<(u64, u64, u64)> {
+        self.last_stats_reply
     }
 
     /// Phase G: register a volume in the stable table and announce VOLUME_ADD to the guest.
@@ -744,6 +791,10 @@ impl VirtioDevice for VirtioEvioChannelCore {
         self.ports.clear();
         self.last_volume_ack = None;
         self.last_port_ack = None;
+        self.last_stats_reply = None;
+        self.ctrl_rx_frames = 0;
+        self.ctrl_tx_frames = 0;
+        self.ctrl_requests = 0;
     }
     fn needs_host_poll(&self) -> bool {
         true
@@ -1024,6 +1075,30 @@ mod tests {
         assert_eq!(d2.seq.get(&3).copied(), Some(1));
         // Truncated blob rejected.
         assert!(!d2.restore_state(&blob[..8]));
+    }
+
+    #[test]
+    fn ctrl_plane_stats_req_replies_with_counters() {
+        use crate::evio_ctrl::{encode_frame, decode_frame, CtrlMsg, CH_CTRL};
+        let mut d = VirtioEvioChannelCore::new(ForwardTarget::Tcp("127.0.0.1:1".parse().unwrap()));
+        let (hb, hn) = encode_frame(CH_CTRL, &CtrlMsg::Hello { version: 1, caps: crate::evio_ctrl::cap::ALL });
+        let h = EvioHdr { magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0, channel: CH_CTRL, flags: 0, len: hn as u32, seq: 1, credit: BUF_ALLOC };
+        d.handle_guest_frame(h, &hb[..hn]);
+        let _ = d.rx_pending.pop_front();
+        // Guest asks for stats; host replies STATS_REPLY with requests=1.
+        let (sb, sn) = encode_frame(CH_CTRL, &CtrlMsg::StatsReq);
+        let sh = EvioHdr { magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0, channel: CH_CTRL, flags: 0, len: sn as u32, seq: 2, credit: BUF_ALLOC };
+        d.handle_guest_frame(sh, &sb[..sn]);
+        let (_rh, rp) = d.rx_pending.pop_front().expect("STATS_REPLY queued");
+        assert_eq!(decode_frame(&rp).unwrap().1, CtrlMsg::StatsReply { rx_bytes: 0, tx_bytes: 0, requests: 1 });
+        assert_eq!(d.ctrl_requests(), 1);
+        assert!(d.ctrl_rx_frames() >= 2);
+        assert!(d.ctrl_tx_frames() >= 2);
+        // Guest STATS_REPLY is recorded.
+        let (gb, gn) = encode_frame(CH_CTRL, &CtrlMsg::StatsReply { rx_bytes: 11, tx_bytes: 22, requests: 33 });
+        let gh = EvioHdr { magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0, channel: CH_CTRL, flags: 0, len: gn as u32, seq: 3, credit: BUF_ALLOC };
+        d.handle_guest_frame(gh, &gb[..gn]);
+        assert_eq!(d.last_stats_reply(), Some((11, 22, 33)));
     }
 
     #[test]
