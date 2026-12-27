@@ -218,6 +218,13 @@ pub(crate) fn bitmasks_cached(n: u32, imms: u32, immr: u32, immediate: bool, dat
     });
     let (wmask, tmask) = (*tbl.get(key).unwrap_or(&None))?;
     if datasize == 32 {
+        // decode_bitmasks rejects esize > datasize; the table is built for 64-bit, so re-apply
+        // the 32-bit element-size rule (N=1 or imms bit4? -> len too large).
+        let x = (n << 6) | (!imms & 0x3f);
+        let len = 31 - x.leading_zeros();
+        if len < 1 || (1u32 << len) > 32 {
+            return None;
+        }
         if wmask as u32 == u32::MAX && tmask as u32 == u32::MAX {
             return None;
         }
@@ -958,7 +965,8 @@ impl Aarch64 {
             if (i >> 22) & 1 == 1 {
                 imm <<= 12;
             }
-            let a = self.rs(rn);
+            // S=1: Rn=31 is XZR; S=0: Rn=31 is SP (ARM ARM Add/sub (immediate)).
+            let a = if s { self.rz(rn) } else { self.rs(rn) };
             self.addsub(rd, a, imm, sub, s, sf, !s);
         } else if (i >> 24) & 0x1f == 0b10000 {
             // ---- ADR / ADRP
@@ -994,7 +1002,7 @@ impl Aarch64 {
             let opc = (i >> 29) & 3;
             let (n, immr, imms) = ((i >> 22) & 1, (i >> 16) & 0x3f, (i >> 10) & 0x3f);
             let ds = if sf { 64 } else { 32 };
-            if (sf as u32) != n {
+            if (sf as u32) != n || (!sf && (immr >= 32 || imms >= 32)) {
                 return Err(self.undef(i));
             }
             let (wmask, tmask) = self.cached_bitmasks(n, imms, immr, false, ds).ok_or_else(|| self.undef(i))?;
@@ -1016,6 +1024,14 @@ impl Aarch64 {
             self.wz(rd, res, sf);
         } else if (i >> 23) & 0x3f == 0b100111 {
             // ---- EXTR (ROR immediate when Rn == Rm)
+            // bits 30:29 = 00, bit 22 (N) = sf, bit 21 = 0, bit 15 (o0) = 0.
+            if (i >> 29) & 3 != 0
+                || (i >> 22) & 1 != (sf as u32)
+                || (i >> 21) & 1 != 0
+                || (!sf && ((i >> 10) & 0x3f) >= 32)
+            {
+                return Err(self.undef(i));
+            }
             let lsb = (i >> 10) & 0x3f;
             let res = if sf {
                 (((self.rz(rn) as u128) << 64 | self.rz(rm) as u128) >> lsb) as u64
@@ -1250,7 +1266,8 @@ impl Aarch64 {
                 self.addsub(rd, a, b, sub, s, sf, false);
             } else {
                 let b = extend(self.rz(rm), (i >> 13) & 7) << ((i >> 10) & 7);
-                let a = self.rs(rn);
+                // S=1: Rn=31 is XZR; S=0: Rn=31 is SP.
+                let a = if s { self.rz(rn) } else { self.rs(rn) };
                 self.addsub(rd, a, b, sub, s, sf, !s);
             }
         } else if (i >> 24) & 0x1f == 0b01010 {
@@ -1567,6 +1584,11 @@ impl Aarch64 {
         if self.jit_disabled() || self.pc & 3 != 0 {
             return None;
         }
+        // Diagnostic bisect: EH_EL0_INTERP runs EL0 in the interpreter, kernel in JIT.
+        if self.el == 0 && crate::envcfg::get("EH_EL0_INTERP").is_some() {
+            return None;
+        }
+
         if !self.jit_block(bus) {
             return None;
         }

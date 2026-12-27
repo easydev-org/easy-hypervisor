@@ -214,6 +214,7 @@ pub fn build_virt_dtb(
     f.prop_u32("#size-cells", 2);
     f.prop_str("compatible", "linux,dummy-virt");
     f.prop_str("model", "easy-hypervisor virt");
+    f.prop_u32("interrupt-parent", 1);
 
     // /chosen
     f.begin_node("chosen");
@@ -265,6 +266,10 @@ pub fn build_virt_dtb(
     f.begin_node("intc@8000000");
     f.prop_u32("#interrupt-cells", 3);
     f.prop_u32("#address-cells", 0);
+    // phandle 1: the root node's `interrupt-parent` points here so every device node (PL011,
+    // timer PPIs, virtio-mmio) resolves its `interrupts` specifier. Without it Linux logs
+    // "IRQ index 0 not found" and the virtio-blk/PL011 drivers cannot take interrupts.
+    f.prop_u32("phandle", 1);
     f.prop_empty("interrupt-controller");
     if gicv3 {
         f.prop_str("compatible", "arm,gic-v3");

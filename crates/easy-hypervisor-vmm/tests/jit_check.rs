@@ -61,6 +61,10 @@ fn jit_matches_interpreter() {
     check("msub2", &[0x1b048821, 0xf101903f], &[(1, 0x64), (2, 0x0000_0002_0000_0002), (4, 0x0000_0000_0000_0002)], 2);
     check("msub3", &[0x1b048821], &[(1, 5), (2, 0), (4, 0)], 1);
     check("msub4", &[0x1b048821], &[(1, 1), (2, 0x9abc_def0), (4, 2)], 1);
+    // adc x4,x5,x6 ; sbc x7,x5,x6 (with C=0 and C=1 via msr-free: use subs to set flags)
+    check("adc", &[0xf10004a5, 0x9a0600a4, 0xda0600a7, 0x9a0600a4], &[(5, 5), (6, 3)], 4);
+    check("adc2", &[0xf10004a5, 0x9a0600a4, 0x9a0600a7], &[(5, 5), (6, 0x8000_0000_0000_0000)], 3);
+    check("sbc2", &[0xf10004a5, 0xda0600a4, 0xda0600a7], &[(5, 5), (6, 7)], 3);
     // ldr literal + adr
     check("lit1", &[0x58000044, 0x10000063, 0xd503201f, 0xd503201f, 0x11223344, 0x55667788], &[], 5);
 }

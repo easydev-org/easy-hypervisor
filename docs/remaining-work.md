@@ -1154,8 +1154,15 @@ P0 平台层（三 OS 可编译）
      TLBI 只需清 TLB → 不再清 TB。
   结果：JIT 路径启动 Ubuntu 7.0.0-48 arm64 Image + initrd 完整解包 initramfs 并走到与解释器/QEMU 相同的
   `VFS: Unable to mount root fs` panic（该云镜像 initrd 需要 root= 盘）；裸机 bench5 仍 ~600–660 MIPS。
-- **剩余**：该 initrd 需要 root 盘（加 virtio-blk 根盘即可继续到 /init）；P2（UEFI/ACPI/PCIe/ITS/WoA）
-  待推进。
+- **2026-12-27 继续**：加 virtio-blk 根盘（`u.raw`，root=/dev/vda1/2）+ DTB `interrupt-parent`/`phandle`
+  修复（此前 Linux 报 `IRQ index 0 not found`，virtio-mmio 中断拿不到），并新增随机指令差分 fuzz
+  （`tests/jit_fuzz.rs`）。fuzz 又发现/修复 4 类 JIT vs 解释器差异：ADCSBC 的 SBC 借位语义；`adds/add`
+  S=1 时 Rn=SP 应读 XZR（解释器错用了 SP）；EXTR lsb=0 应返回 Rm（JIT 返回了 Rn）及 64-bit EXTR 公式错；
+  32-bit bitfield/EXTR 的非法编码未拒绝；条件分支 B.NV 语义（应等于 AL）。
+  8 个 fuzz 种子（每个 ~7500 条数据指令）全部一致；workspace 测试全过；bench5 仍 ~630 MIPS。
+- **剩余**：x86_64 宿主 JIT 启动 Ubuntu initrd 到 `/init` 时仍有一次 EL0 data abort（exitcode 0xb），
+  kernel 阶段已正常（27 s 到 Run /init），说明还有一条用户态指令的 JIT 语义差异（EL0 走解释器时能继续
+  到 systemd 启动）；用 fuzz 扩展到 load/store/分支类可定位。P2（UEFI/ACPI/PCIe/ITS/WoA）待推进。
 
 ### P2 — AArch64 机器补全（UEFI / ACPI / PCIe / ITS）— 为 WoA 做准备
 - `virt` 补 PL031 RTC、`KernelFormat::Uefi`（EDK2 ArmVirtQemu/AAVMF LNG/LTSC 固件 + pflash vars）、

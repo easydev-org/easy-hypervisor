@@ -618,6 +618,10 @@ impl Tr {
         if (sf as u32) != n || opc == 3 {
             return false;
         }
+        // 32-bit forms require immr<32 and imms<32 (ARM ARM: otherwise UNDEFINED).
+        if !sf && (immr >= 32 || imms >= 32) {
+            return false;
+        }
         let Some((wmask, tmask)) = bitmasks_cached(n, imms, immr, false, ds) else {
             return false;
         };
@@ -698,17 +702,15 @@ impl Tr {
             self.st_zr(rd, RAX, false);
         } else {
             if lsb == 0 {
-                self.st_zr(rd, R15, true);
+                // bits [63:0] of Rn:Rm = Rm
+                self.st_zr(rd, RDI, true);
                 return true;
             }
-            // result = (rn >> lsb) | (rn << (64-lsb)) | (rm >> lsb)
-            self.a.mov_r_imm32(false, RCX, lsb as u32);
-            self.a.mov_rr(true, RAX, R15);
-            self.a.shift_cl(true, 5, RAX); // rn >> lsb
-            self.a.mov_rr(true, RDX, R15);
+            // EXTR Rd, Rn, Rm, lsb = bits [lsb+64 : lsb] of the concatenation Rn:Rm
+            //   = (Rn << (64 - lsb)) | (Rm >> lsb)
             self.a.mov_r_imm32(false, RCX, (64 - lsb) as u32);
-            self.a.shift_cl(true, 4, RDX); // rn << (64-lsb)
-            self.a.or_rr(true, RAX, RDX);
+            self.a.mov_rr(true, RAX, R15);
+            self.a.shift_cl(true, 4, RAX); // rn << (64-lsb)
             self.a.mov_rr(true, RDX, RDI);
             self.a.mov_r_imm32(false, RCX, lsb as u32);
             self.a.shift_cl(true, 5, RDX); // rm >> lsb
@@ -856,11 +858,12 @@ impl Tr {
             self.a.mov_rr(false, RAX, RAX);
             self.a.mov_rr(false, RSI, RSI);
         }
-        if sub {
-            self.a.not_r(sf, RSI);
-        }
-        // Load ARM C into host CF via `bt rcx, 0`.
+        // ARM ADC: a + b + C -> x86 adc with CF=C.
+        // ARM SBC: a - b - (1-C) -> x86 sbb with CF=(1-C) and the original b.
         self.a.movzx8_r_mem(RCX, RBX, O_C as i32);
+        if sub {
+            self.a.xor_r_imm32(false, RCX, 1);
+        }
         self.a.bt_r_imm(false, RCX, 0);
         if sub {
             self.a.sbb_rr(sf, RAX, RSI);
@@ -1221,7 +1224,8 @@ impl Tr {
                 self.a.test_rr(false, RAX, RAX);
                 out.push(self.a.jcc(if cond == 12 { CC_E } else { CC_NE }));
             }
-            14 => {
+            14 | 15 => {
+                // AL / NV both mean "always" in A64 conditional branches.
                 let j = self.a.jmp();
                 out.push(j);
             }
@@ -1232,8 +1236,8 @@ impl Tr {
 
     fn emit_branch_cond(&mut self, cond: u32, target: u64, next: u64, pc: u64) {
         let in_block = (target & !0xfff) == (self.pc0 & !0xfff);
-        if cond == 14 {
-            // b.al: unconditional
+        if cond == 14 || cond == 15 {
+            // b.al / b.nv: unconditional
             self.a.mov_r_imm64(RBP, target);
             self.jmp_goto();
             return;
@@ -1311,7 +1315,16 @@ impl Tr {
             } else if (i >> 23) & 0x3f == 0b100110 {
                 self.emit_bitfield(i)
             } else if (i >> 23) & 0x3f == 0b100111 {
-                self.emit_extr(i)
+                // EXTR: bits 30:29 = 00, N = sf, bit 21 = 0, o0 = 0, and 32-bit lsb<32.
+                if (i >> 29) & 3 != 0
+                    || (i >> 22) & 1 != (i >> 31)
+                    || (i >> 21) & 1 != 0
+                    || ((i >> 31) == 0 && ((i >> 10) & 0x3f) >= 32)
+                {
+                    false
+                } else {
+                    self.emit_extr(i)
+                }
             } else {
                 false
             }

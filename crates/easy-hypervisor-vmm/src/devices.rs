@@ -1336,10 +1336,28 @@ impl Devices {
         // its base to a slot -> GSI (virtio_irq_base + slot) and inject via the single primitive.
         let vbase = ctx.virtio_irq_base;
         let mmio_base = crate::VIRTIO_MMIO_BASE;
+        // On the arm `virt` machine the transports sit at 0x0a00_0000 + slot*0x200 and the GIC id
+        // is 48 + slot (== vbase + slot with vbase = 48). Compute the slot from the arm window
+        // when the transport is not in the x86 microvm window, so both machines share this path.
+        let arm_irq0 = 48u32;
+        let slot0 = |_base: u64| 0u32;
+        let _ = slot0;
         #[cfg(target_arch = "x86_64")]
-        let slot_of = |base: u64| ((base.wrapping_sub(mmio_base)) / crate::virtio_dev::VIRTIO_MMIO_WINDOW) as u32;
+        let slot_of = |base: u64| {
+            if base >= crate::VIRTIO_MMIO_BASE {
+                ((base.wrapping_sub(mmio_base)) / crate::virtio_dev::VIRTIO_MMIO_WINDOW) as u32
+            } else {
+                // arm virt window: 0x0a00_0000, gic id 48 + slot (encoded directly as vbase+slot)
+                ((base.wrapping_sub(crate::arch::aarch64::boot::VIRT_VIRTIO_MMIO))
+                    / crate::virtio_dev::VIRTIO_MMIO_WINDOW) as u32
+            }
+        };
         #[cfg(not(target_arch = "x86_64"))]
-        let slot_of = |_base: u64| 0u32;
+        let slot_of = |base: u64| {
+            ((base.wrapping_sub(crate::arch::aarch64::boot::VIRT_VIRTIO_MMIO))
+                / crate::virtio_dev::VIRTIO_MMIO_WINDOW) as u32
+        };
+        let _ = arm_irq0;
         // No per-exit heap allocation: collect into a stack array (bounded by the device count)
         // instead of a fresh Vec every exit. With <=16 virtio-mmio devices this is fully inline;
         // the rare overflow falls back to applying immediately.
