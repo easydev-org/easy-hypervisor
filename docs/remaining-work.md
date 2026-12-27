@@ -1193,8 +1193,13 @@ P0 平台层（三 OS 可编译）
   1024 MiB），随后在 0x18e54 取指 translation fault（level 0），进入向量 0x5200 再次 fault 循环；
   AAVMF 早期 PrePI 阶段未从我们的 DT 取得内存大小（qemu 的 DT 同结构但 AAVMF 在 qemu 下正常，
   差异待查：可能缺 `platform-bus`/`v2m`/`pl031`/`pmu` 节点或 fw_cfg 的 DMA/文件项，或 DTB 布局细节）。
-  下一步：补齐 qemu virt DT 的节点（platform-bus、v2m、pl031、pmu、aliases）并对照 AAVMF 的 PrePi
-  FDT 解析，修好后继续 PCIe ECAM/virtio-pci/MCFG/_PRT 与 GICv3 ITS/MSI。
+  本轮补充（已提交）：DT 已补齐 qemu virt 的 `platform-bus@c000000`、`v2m@8020000`（GICv2 MSI frame）、
+  `pl031@9010000`、`pmu`、`aliases` 节点；排查确认 0x18e54 fault 不是 RAM 大小问题（AAVMF PrePi 固定
+  用 128 MiB 建初始页表，属正常行为），而是 PrePi 在 0x47fff000 处的页表只被 memset 清零、没有写入
+  任何映射项（`EH_WR_TRACE=0x47f00000,0x47ffffff` 下仅 2 次清零写），因此开启 MMU 后第一条取指即
+  fault。下一步需要对照 AAVMF 的 PrePi/Relocate 流程找出页表填充被跳过或写到别处的原因（怀疑
+  `Relocate` 后地址/入口约定或需要把 DTB 放在固件期望的位置，qemu 默认 DTB 在 RAM 末尾附近）。
+  修好后继续 PCIe ECAM/virtio-pci/MCFG/_PRT 与 GICv3 ITS/MSI。
 
 ### P3/P4/P5 — 未开始
 

@@ -320,6 +320,13 @@ pub fn build_virt_dtb_reserved(
             v.extend_from_slice(&0x1_0000u64.to_be_bytes());
             v
         });
+        // GICv2 MSI frame (v2m) — qemu virt exposes it; AAVMF's GIC driver reads it for MSI.
+        f.begin_node("v2m@8020000");
+        f.prop_str("compatible", "arm,gic-v2m-frame");
+        f.prop_reg(0x0802_0000, 0x1000);
+        f.prop_u32("phandle", 3);
+        f.prop_empty("msi-controller");
+        f.end_node();
     }
     f.end_node();
 
@@ -362,6 +369,53 @@ pub fn build_virt_dtb_reserved(
     f.end_node();
 
     // /apb-pclk: fixed 24 MHz reference clock (phandle 2) for the PL011.
+    // /platform-bus@c000000: qemu's virt platform bus (sysbus devices such as fw_cfg/rtc attach to
+    // it in AAVMF's device tree parsing; missing this makes some drivers not bind).
+    f.begin_node("platform-bus@c000000");
+    f.prop_str("compatible", "qemu,platform\0simple-bus\0");
+    f.prop("ranges", &{
+        let mut v = Vec::new();
+        for x in [0u32, 0, 0x0c00_0000u32, 0, 0x0200_0000u32] {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        v
+    });
+    f.prop_u32("#address-cells", 1);
+    f.prop_u32("#size-cells", 1);
+    f.end_node();
+
+    // /pmu: required by AAVMF's PMU driver (optional but harmless; Linux probes it too).
+    f.begin_node("pmu");
+    f.prop_str("compatible", "arm,armv8-pmuv3");
+    f.prop("interrupts", &{
+        let mut v = Vec::new();
+        for x in [1u32, 7, 0x104] {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        v
+    });
+    f.end_node();
+
+    // /pl031@9010000: PL031 RTC (qemu virt default; firmware binds the RTC driver from it).
+    f.begin_node("pl031@9010000");
+    f.prop_str("compatible", "arm,pl031\0arm,primecell\0");
+    f.prop_reg(0x0901_0000, 0x1000);
+    f.prop("interrupts", &{
+        let mut v = Vec::new();
+        for x in [0u32, 2, 4] {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        v
+    });
+    f.prop_u32("clocks", 2);
+    f.prop("clock-names", b"apb_pclk\0");
+    f.end_node();
+
+    // /aliases
+    f.begin_node("aliases");
+    f.prop_str("serial0", "/pl011@9000000");
+    f.end_node();
+
     f.begin_node("apb-pclk");
     f.prop_str("compatible", "fixed-clock");
     f.prop_u32("#clock-cells", 0);
@@ -469,4 +523,5 @@ mod tests {
         let _ = V;
     }
 }
+
 
