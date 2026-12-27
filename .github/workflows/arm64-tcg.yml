@@ -86,8 +86,10 @@ jobs:
           assert j>0, "no zstd payload in vmlinuz"
           open('work/kernel.zst','wb').write(d[j:])
           PY
-          zstd -d -f work/kernel.zst -o work/Image
-          python3 -c "d=open('work/Image','rb').read(64); assert d[0x38:0x3c]==b'ARMd', d[0x38:0x3c]; print('ARM64 Image OK')"
+          # The zstd frame is followed by the rest of the PE file, so the CLI reports trailing
+          # garbage after decoding the frame (rc=1); keep the decoded bytes.
+          zstd -d -c work/kernel.zst > work/Image || true
+          python3 -c "d=open('work/Image','rb').read(64); assert d[0x38:0x3c]==b'ARMd', d[0x38:0x3c]; print('ARM64 Image OK', len(open('work/Image','rb').read()))"
           ls -la work/Image work/initrd.img
 
       - name: boot under ehyp TCG
