@@ -746,17 +746,25 @@ impl VirtioSndCore {
                 return Some(0);
             };
             let (status, payload) = self.handle_ctl(&req);
-            let slen = (status_desc.len as usize).min(4);
-            let _ = mem.write_bytes(status_desc.addr, &status.to_le_bytes()[..slen]);
-            let mut written = slen as u32;
-            // Extra writable descriptors receive the response payload in order.
+            // The response is `status (4 bytes)` followed by the payload, written into the
+            // writable descriptors in order. A driver may post the status and the payload in
+            // separate IN descriptors, or a single IN buffer holding both (the shared Rust core
+            // and QEMU both accept the combined form), so keep the write cursor across
+            // descriptors instead of requiring the payload to start in writables[1].
+            let mut written = 0u32;
             let mut off = 0usize;
-            for d in writables.iter().skip(1) {
-                if off >= payload.len() {
+            let status_bytes = status.to_le_bytes();
+            for d in writables.iter() {
+                if off >= 4 + payload.len() {
                     break;
                 }
-                let n = (d.len as usize).min(payload.len() - off);
-                let _ = mem.write_bytes(d.addr, &payload[off..off + n]);
+                let n = (d.len as usize).min(4 + payload.len() - off);
+                let mut chunk = Vec::with_capacity(n);
+                for i in 0..n {
+                    let pos = off + i;
+                    chunk.push(if pos < 4 { status_bytes[pos] } else { payload[pos - 4] });
+                }
+                let _ = mem.write_bytes(d.addr, &chunk);
                 off += n;
                 written += n as u32;
             }
