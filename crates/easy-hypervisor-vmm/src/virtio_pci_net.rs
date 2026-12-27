@@ -229,6 +229,14 @@ impl VirtioPciNet {
                     self.core.queues = (0..(self.core.queue_pairs as usize * 2 + 1)).map(|_| Queue::new()).collect();
                     self.msix.queue_vectors = vec![0xffff; self.core.queues.len()];
                     self.msix.config_vector = 0xffff;
+                    // Full reset: forget the previous driver's feature negotiation, otherwise a
+                    // re-init that writes feature word 0 first still sees the old word 1 (e.g.
+                    // VIRTIO_F_RING_PACKED from a previous driver) and switches the fresh queues
+                    // to packed layout.
+                    self.core.tp.driver_features = 0;
+                    self.core.tp.driver_features_sel = 0;
+                    self.core.tp.device_features_sel = 0;
+                    self.queue_select = 0;
                 }
             }
             CommonWrite::SetQueueSelect(v) => self.queue_select = v.min((self.core.queues.len() - 1) as u16),
