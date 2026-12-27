@@ -53,6 +53,7 @@ mod imp {
             libc::SYS_swapoff,
             libc::SYS_acct,
             libc::SYS_quotactl,
+            #[cfg(target_arch = "x86_64")]
             libc::SYS_mknod,
             libc::SYS_mknodat,
         ]

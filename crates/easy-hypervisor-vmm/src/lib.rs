@@ -157,6 +157,28 @@ pub mod machine_run;
 pub use crate::arch::x86_64::machine::machine_create;
 #[cfg(target_arch = "x86_64")]
 pub use crate::arch::x86_64::machine::machine_pc;
+
+#[cfg(target_arch = "aarch64")]
+impl MicroVm {
+    /// The direct-boot machine on AArch64: the `virt` machine (Image + DTB + GIC + PL011 +
+    /// virtio-mmio). `create()` is the same entry point the CLI/daemon use on all targets.
+    pub fn create(config: &MachineConfig) -> Result<Self, VmmError> {
+        Self::create_aarch64(config)
+    }
+    // The PC machine is an x86 concept; keep the names so the shared CLI/daemon compile on
+    // aarch64 and return a clear message instead of failing to link.
+    fn pc_machine_only() -> Result<Self, VmmError> {
+        Err(VmmError::Load(
+            "machine = q35/i440fx is x86_64-only; on aarch64 use machine = \"virt\"".into(),
+        ))
+    }
+    pub fn create_pc(_config: &MachineConfig) -> Result<Self, VmmError> {
+        Self::pc_machine_only()
+    }
+    pub fn create_pc_kernel(_config: &MachineConfig) -> Result<Self, VmmError> {
+        Self::pc_machine_only()
+    }
+}
 pub mod metrics;
 pub mod net_forward;
 /// P5 device-process isolation for virtio-net (host-side backend child process).
