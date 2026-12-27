@@ -1444,7 +1444,6 @@ impl Aarch64 {
         const BATCH: u64 = 32;
         bus.cur_cpu = self.id;
         self.fetch_vpn = 0; // re-derive the code-page host pointer for this bus
-        let single_cpu = bus.ncpus == 1;
         // One tick per instruction for a single vCPU (avoids a div-ceil in the inner batch loop,
         // QEMU's icount/clock fast path when ncpus == 1).
         let single_cpu = bus.ncpus == 1;
