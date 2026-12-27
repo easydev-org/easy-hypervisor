@@ -226,6 +226,24 @@ impl VirtioEvioChannelCore {
 
     /// Handle a control-plane frame received on channel CH_CTRL.
     fn handle_ctrl_frame(&mut self, payload: &[u8]) {
+        // A frame with the ECP1 magic but an unknown version/opcode must be answered with
+        // ERROR(-38) so the peer learns it is unsupported (evio-devices.md control semantics).
+        if let Some(hdr) = crate::evio_ctrl::CtrlHeader::decode(payload) {
+            if crate::evio_ctrl::CtrlMsg::decode(hdr.op, &payload[crate::evio_ctrl::CTRL_HDR_LEN..]).is_none() {
+                self.ctrl_last_op = Some(crate::evio_ctrl::op::ERROR);
+                self.send_ctrl(&crate::evio_ctrl::CtrlMsg::Error { code: -38 });
+                return;
+            }
+        } else if payload.len() >= crate::evio_ctrl::CTRL_HDR_LEN
+            && u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) == crate::evio_ctrl::CTRL_MAGIC
+        {
+            // Valid magic, unsupported version.
+            self.ctrl_last_op = Some(crate::evio_ctrl::op::ERROR);
+            self.send_ctrl(&crate::evio_ctrl::CtrlMsg::Error { code: -38 });
+            return;
+        } else {
+            return;
+        }
         let Some((_ch, msg)) = crate::evio_ctrl::decode_frame(payload) else { return };
         use crate::evio_ctrl::CtrlMsg;
         self.ctrl_last_op = Some(crate::evio_ctrl::CtrlMsg::opcode(&msg));
@@ -298,6 +316,14 @@ impl VirtioEvioChannelCore {
         match h.op {
             OP_CONNECT => {
                 let ch = h.channel;
+                // Channel 0 is the evio control plane (ECP1 frames), not a host byte stream:
+                // acknowledge the connect and leave `conns` alone.
+                if ch == crate::evio_ctrl::CH_CTRL {
+                    let mut ack = Vec::with_capacity(4);
+                    ack.extend_from_slice(&0u32.to_le_bytes());
+                    self.queue_frame(ch, OP_CONNECT_ACK, ack);
+                    return;
+                }
                 // Drop any previous host stream for this channel so the old reader thread sees EOF
                 // and exits (guest reconnect after a stream reset).
                 if let Some(old) = self.conns.remove(&ch) {
@@ -925,6 +951,59 @@ mod tests {
         assert_eq!(d2.seq.get(&3).copied(), Some(1));
         // Truncated blob rejected.
         assert!(!d2.restore_state(&blob[..8]));
+    }
+
+    #[test]
+    fn ctrl_plane_channel0_connect_and_unknown_op_error() {
+        use crate::evio_ctrl::{encode_frame, decode_frame, CtrlHeader, CtrlMsg, CH_CTRL};
+        let mut d = VirtioEvioChannelCore::new(ForwardTarget::Tcp("127.0.0.1:1".parse().unwrap()));
+        // Guest CONNECT on channel 0: no host socket dial, CONNECT_ACK(0) queued.
+        let ch = EvioHdr {
+            magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_CONNECT, rsvd: 0,
+            channel: CH_CTRL, flags: 0, len: 0, seq: 1, credit: BUF_ALLOC,
+        };
+        d.handle_guest_frame(ch, &[]);
+        assert!(!d.conns.contains_key(&CH_CTRL));
+        let (ah, ap) = d.rx_pending.pop_front().expect("CONNECT_ACK queued");
+        assert_eq!(ah.channel, CH_CTRL);
+        assert_eq!(ah.op, OP_CONNECT_ACK);
+        assert_eq!(u32::from_le_bytes([ap[0], ap[1], ap[2], ap[3]]), 0);
+
+        // Unknown opcode 0x7e -> host replies ERROR(-38) on channel 0.
+        let mut frame = [0u8; crate::evio_ctrl::CTRL_HDR_LEN];
+        frame.copy_from_slice(&CtrlHeader::new(0x7e, CH_CTRL).encode());
+        let dh = EvioHdr {
+            magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0,
+            channel: CH_CTRL, flags: 0, len: frame.len() as u32, seq: 2, credit: BUF_ALLOC,
+        };
+        d.handle_guest_frame(dh, &frame);
+        assert_eq!(d.ctrl_last_op, Some(crate::evio_ctrl::op::ERROR));
+        let (_eh, ep) = d.rx_pending.pop_front().expect("ERROR queued");
+        let (_c, msg) = decode_frame(&ep).expect("ERROR decodes");
+        assert_eq!(msg, CtrlMsg::Error { code: -38 });
+
+        // Unsupported version with valid magic also gets ERROR(-38).
+        let mut bad = [0u8; crate::evio_ctrl::CTRL_HDR_LEN];
+        bad.copy_from_slice(&CtrlHeader::new(crate::evio_ctrl::op::CAPS, CH_CTRL).encode());
+        bad[4] = 9;
+        let bh = EvioHdr {
+            magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0,
+            channel: CH_CTRL, flags: 0, len: bad.len() as u32, seq: 3, credit: BUF_ALLOC,
+        };
+        d.handle_guest_frame(bh, &bad);
+        let (_eh, ep) = d.rx_pending.pop_front().expect("ERROR queued");
+        assert_eq!(decode_frame(&ep).unwrap().1, CtrlMsg::Error { code: -38 });
+
+        // A HELLO still gets CAPS after the error exchanges.
+        let (hb, hn) = encode_frame(CH_CTRL, &CtrlMsg::Hello { version: 1, caps: crate::evio_ctrl::cap::ALL });
+        let hh = EvioHdr {
+            magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0,
+            channel: CH_CTRL, flags: 0, len: hn as u32, seq: 4, credit: BUF_ALLOC,
+        };
+        d.handle_guest_frame(hh, &hb[..hn]);
+        assert!(d.ctrl_negotiated());
+        let (_ch, msg) = decode_frame(&d.rx_pending.pop_front().unwrap().1).unwrap();
+        assert!(matches!(msg, CtrlMsg::Caps { .. }));
     }
 
     #[test]
