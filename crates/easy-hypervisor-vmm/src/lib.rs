@@ -154,9 +154,9 @@ pub mod disk;
 pub mod diskfile;
 pub mod guest_agent;
 pub mod machine_ap;
-pub mod machine_create;
-pub mod machine_pc;
 pub mod machine_run;
+pub use crate::arch::x86_64::machine::machine_create;
+pub use crate::arch::x86_64::machine::machine_pc;
 pub mod metrics;
 #[cfg(feature = "boot-multiboot")]
 pub mod net_forward;

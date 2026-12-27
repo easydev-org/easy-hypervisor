@@ -1,6 +1,7 @@
 //! Machine construction (MicroVm::create + boot setup), split out of lib.rs.
 
 #![allow(unused_imports)]
+#[path = "build.rs"]
 mod build;
 #[cfg(target_arch = "x86_64")]
 use build::load_kernel;
