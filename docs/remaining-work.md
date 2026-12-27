@@ -933,3 +933,41 @@
 | **P2** | 通用 vhost-user-device；vhost-user net/blk MQ、fs DAX；DEVICE_STATE/GPA_ADDRESSES；vhost-user-gpu/scsi；真实后端 e2e；fuzz | vhost-user 架构延伸，按后端生态与需求投入 |
 | **P3** | OpenVMM P0（控制面 IPC）、P2（Worker 模型）、P3（沙箱）、P5（设备进程隔离）；CH crate 重构评估 | 架构长期收益，非紧急功能 |
 | **P4** | warning、文档同步、快照剩余设备、fuzz 扩展、性能基准 | 工程卫生与测量 |
+
+---
+
+## Round 33 — 多架构拆分（AArch64 第一步）进展
+
+目标：把强绑定 x86 的代码提取到 `arch/x86_64` 并通过 arch trait / cfg 与共享层解耦，新增 AArch64 骨架；
+保持 x86 零回归。
+
+### 已落地
+
+| 模块 | 内容 |
+|---|---|
+| `arch/mod.rs` | `Arch` 枚举、`CURRENT`/`CURRENT_KIND`、`arm_types`（AArch64 寄存器 POD）、`current_snapshot` 类型别名 |
+| `arch/x86_64/` | `regs.rs`（原 `hv_regs.rs`）、`boot.rs`（PVH/UEFI/long-mode/load_kernel + x86 启动常量）、`platform/`（21 个 PC 平台模型 + `mmio_map`/`mmio_device`/`pio_map` + `acpi_tests`）、`platform_devices.rs`（`Devices.x86: Option<X86Platform>` + x86 PIO/MMIO 分发）、`machine/{pc,create,build,run,ap}.rs`、`snapshot.rs` |
+| `arch/aarch64/` | `kvm.rs`（KVM 后端：VGICv3、`KVM_ARM_VCPU_INIT`、ONE_REG、MMIO exit）、`boot.rs`（Image 头解析 + 自写 FDT 生成器）、`regs.rs`、`pl011.rs`（PL011 模型）、`virtio.rs`（virt 机 virtio-mmio 构建）、`machine.rs`（`create_aarch64`：Image+DTB/GICv3/PL011/virtio-mmio）、`snapshot.rs`（ArmRegs+sysregs） |
+| `hv.rs` | `VcpuState` 架构无关 + `X86VcpuState` x86 子 trait；`x86_state()`；`Vm::set_arm_irq_line`/`init_gic`；`ArchKind`/`ARM_*` 常量 |
+| `hv_kvm.rs` | 共享 exit 转译 + `hv_kvm/x86.rs`；按 `target_arch` 重导出 |
+| 共享层 | `machine_run.rs` 的 x86 BSP 初始化抽到 `setup_x86_bsp`（`arch/x86_64/machine/run.rs`）；`machine_ap.rs` 的 AP 初始化抽到 `setup_x86_ap`（`ap.rs`）；`snapshot.rs` 的 `VcpuStateSnap` 按架构分文件；`device_io.rs` 的 PIO/MMIO 分发按 `cfg(target_arch)` 委派；`lib.rs` 保留历史模块路径的 `pub use` 兼容 |
+
+### 验证证据
+
+```
+cargo test --workspace --locked --all-targets
+  28 + 19 + 477 + 11 + 34 passed，0 failed（新增 PL011 2 个单测）
+cargo build --release -p easy-hypervisor-cli --locked   → 0 warning
+cargo check --target aarch64-unknown-linux-gnu -p easy-hypervisor-vmm --no-default-features \
+  --features "<除 ctrl-h264/ctrl-opus 外的完整 feature 集>"   → 0 errors
+```
+
+x86 os-compat 全量 smoke（`ehyp_ref=feat/aarch64`）：
+- run **52091820369**（`0419511`，45 系统 + ehyp/plan 前置 job）：**47 success / 0 failure**。
+- 历史 run：52081454723（`f7f847c`）46 success + 1 偶发失败（windows-tiny11，重跑 success；main 基线 success）；
+  52072876276（`2ab38c3`）45 success + 2 偶发失败（midnightbsd/windows-tiny11core，重跑均 success；main 基线均 success）。
+
+### 仍待（AArch64 真正启动 guest）
+
+- `create_aarch64` 尚未在真机/arm64 KVM 上跑过（CI 无 arm64 KVM runner）；需要 arm64 Linux Image + initramfs 做端到端验证。
+- 其余受 feature 开关控制的 x86 设备模型（`virtio_pci_*`、`xhci`、`ahci`、`nvme`、`vga`）仍位于共享目录，按需再迁。
