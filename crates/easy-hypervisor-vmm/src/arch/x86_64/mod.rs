@@ -8,7 +8,5 @@ pub mod regs;
 pub mod boot;
 #[cfg(target_arch = "x86_64")]
 pub mod machine;
-#[cfg(target_arch = "x86_64")]
 pub mod platform;
-#[cfg(target_arch = "x86_64")]
 pub mod platform_devices;

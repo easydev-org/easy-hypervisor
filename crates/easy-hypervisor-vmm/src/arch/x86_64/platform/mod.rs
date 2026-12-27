@@ -3,6 +3,11 @@
 //! structures, AppleSMC, CFI pflash). None of these exist on AArch64; the shared machine code
 //! reaches them through this module so an AArch64 build can omit the whole tree.
 
+// Pure-data x86 models that the shared seam names on every target (CPUID table, PIRQ routing).
+pub mod cpumodel;
+pub mod pirq;
+
+// The PC chipset / firmware-visible device models: x86_64 only.
 pub mod acpi;
 pub mod acpi_aml;
 pub mod acpi_pm;
@@ -10,7 +15,6 @@ pub mod acpi_pm;
 pub mod applesmc;
 pub mod cmos;
 pub mod cpu_hotplug;
-pub mod cpumodel;
 pub mod dma;
 pub mod fw_cfg;
 pub mod ged;
@@ -24,7 +28,6 @@ pub mod mptable;
 pub mod multiboot;
 #[cfg(feature = "dev-pflash")]
 pub mod pflash;
-pub mod pirq;
 pub mod pit_pic;
 pub mod pio_map;
 pub mod pvh;

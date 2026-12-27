@@ -26,16 +26,15 @@ pub mod arch;
 /// x86_64 platform models re-exported at the crate root under their historical names, so the
 /// shared code keeps using `crate::acpi`/`crate::ioapic`/... on x86_64 builds while the whole tree
 /// lives in [`arch::x86_64::platform`]. (AArch64 builds have no PC chipset.)
-#[cfg(target_arch = "x86_64")]
 pub use crate::arch::x86_64::platform::{
     acpi, acpi_aml, acpi_pm, cmos, cpu_hotplug, cpumodel, dma, fw_cfg, ged, hpet, i8042, ioapic,
-    mmio_device, mmio_map, mptable, pio_map, pirq, pit_pic, pvh, q35_plan, smbios,
+    mmio_device, mmio_map, mptable, pirq, pio_map, pit_pic, pvh, q35_plan, smbios,
 };
-#[cfg(all(feature = "dev-applesmc", target_arch = "x86_64"))]
+#[cfg(feature = "dev-applesmc")]
 pub use crate::arch::x86_64::platform::applesmc;
-#[cfg(all(feature = "dev-pflash", target_arch = "x86_64"))]
+#[cfg(feature = "dev-pflash")]
 pub use crate::arch::x86_64::platform::pflash;
-#[cfg(all(feature = "boot-multiboot", target_arch = "x86_64"))]
+#[cfg(feature = "boot-multiboot")]
 pub use crate::arch::x86_64::platform::multiboot;
 
 /// Cross-platform raw descriptor type: a Unix fd on Unix, a HANDLE-sized integer on Windows.
