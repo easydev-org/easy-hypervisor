@@ -18,7 +18,7 @@ use crate::hv::{
     CpuidEntry, Exit, HvError, Hypervisor, IoAccess, IoEventAddr, IrqchipRoute, IrqchipState,
     MemorySlot, OwnedExit, Vcpu, VcpuDebug, VcpuState, Vm,
 };
-use crate::hv_regs::{LapicState, Msrs, Regs, Sregs};
+use crate::arch::x86_64::regs::{LapicState, Msrs, Regs, Sregs};
 
 /// Map a raw KVM exit to the neutral [`Exit`]. Borrowed slices in the KVM exit are re-borrowed with the
 /// same lifetime, so the neutral Exit is valid exactly as long as the KVM one is.
@@ -602,11 +602,11 @@ fn state_set_sregs(vcpu: &kvm_ioctls::VcpuFd, sregs: &Sregs) -> Result<(), HvErr
     let k: kvm_bindings::kvm_sregs = sregs.into();
     vcpu.set_sregs(&k).map_err(hv)
 }
-fn state_get_fpu(vcpu: &kvm_ioctls::VcpuFd) -> Result<crate::hv_regs::Fpu, HvError> {
+fn state_get_fpu(vcpu: &kvm_ioctls::VcpuFd) -> Result<crate::arch::x86_64::regs::Fpu, HvError> {
     let k = vcpu.get_fpu().map_err(hv)?;
     Ok((&k).into())
 }
-fn state_set_fpu(vcpu: &kvm_ioctls::VcpuFd, fpu: &crate::hv_regs::Fpu) -> Result<(), HvError> {
+fn state_set_fpu(vcpu: &kvm_ioctls::VcpuFd, fpu: &crate::arch::x86_64::regs::Fpu) -> Result<(), HvError> {
     let k: kvm_bindings::kvm_fpu = fpu.into();
     vcpu.set_fpu(&k).map_err(hv)
 }
@@ -619,7 +619,7 @@ fn state_set_lapic(vcpu: &kvm_ioctls::VcpuFd, lapic: &LapicState) -> Result<(), 
     vcpu.set_lapic(&k).map_err(hv)
 }
 fn state_get_msrs(vcpu: &kvm_ioctls::VcpuFd, msrs: &mut Msrs) -> Result<usize, HvError> {
-    let mut k = crate::hv_regs::msrs_to_kvm(msrs)
+    let mut k = crate::arch::x86_64::regs::msrs_to_kvm(msrs)
         .ok_or_else(|| HvError::Backend("msrs alloc".into()))?;
     let n = vcpu.get_msrs(&mut k).map_err(hv)?;
     for (dst, src) in msrs.as_mut_slice().iter_mut().zip(k.as_slice()) {
@@ -628,7 +628,7 @@ fn state_get_msrs(vcpu: &kvm_ioctls::VcpuFd, msrs: &mut Msrs) -> Result<usize, H
     Ok(n)
 }
 fn state_set_msrs(vcpu: &kvm_ioctls::VcpuFd, msrs: &Msrs) -> Result<(), HvError> {
-    let k = crate::hv_regs::msrs_to_kvm(msrs)
+    let k = crate::arch::x86_64::regs::msrs_to_kvm(msrs)
         .ok_or_else(|| HvError::Backend("msrs alloc".into()))?;
     vcpu.set_msrs(&k).map(|_| ()).map_err(hv)
 }
@@ -643,8 +643,8 @@ impl VcpuState for KvmVcpuHandle {
     fn set_regs(&mut self, regs: &Regs) -> Result<(), HvError> { state_set_regs(&self.vcpu, regs) }
     fn get_sregs(&mut self) -> Result<Sregs, HvError> { state_get_sregs(&self.vcpu) }
     fn set_sregs(&mut self, sregs: &Sregs) -> Result<(), HvError> { state_set_sregs(&self.vcpu, sregs) }
-    fn get_fpu(&mut self) -> Result<crate::hv_regs::Fpu, HvError> { state_get_fpu(&self.vcpu) }
-    fn set_fpu(&mut self, fpu: &crate::hv_regs::Fpu) -> Result<(), HvError> { state_set_fpu(&self.vcpu, fpu) }
+    fn get_fpu(&mut self) -> Result<crate::arch::x86_64::regs::Fpu, HvError> { state_get_fpu(&self.vcpu) }
+    fn set_fpu(&mut self, fpu: &crate::arch::x86_64::regs::Fpu) -> Result<(), HvError> { state_set_fpu(&self.vcpu, fpu) }
     fn get_lapic(&mut self) -> Result<LapicState, HvError> { state_get_lapic(&self.vcpu) }
     fn set_lapic(&mut self, lapic: &LapicState) -> Result<(), HvError> { state_set_lapic(&self.vcpu, lapic) }
     fn get_msrs(&mut self, msrs: &mut Msrs) -> Result<usize, HvError> { state_get_msrs(&self.vcpu, msrs) }
@@ -866,8 +866,8 @@ impl VcpuState for KvmVcpu {
     fn set_regs(&mut self, regs: &Regs) -> Result<(), HvError> { state_set_regs(&self.vcpu, regs) }
     fn get_sregs(&mut self) -> Result<Sregs, HvError> { state_get_sregs(&self.vcpu) }
     fn set_sregs(&mut self, sregs: &Sregs) -> Result<(), HvError> { state_set_sregs(&self.vcpu, sregs) }
-    fn get_fpu(&mut self) -> Result<crate::hv_regs::Fpu, HvError> { state_get_fpu(&self.vcpu) }
-    fn set_fpu(&mut self, fpu: &crate::hv_regs::Fpu) -> Result<(), HvError> { state_set_fpu(&self.vcpu, fpu) }
+    fn get_fpu(&mut self) -> Result<crate::arch::x86_64::regs::Fpu, HvError> { state_get_fpu(&self.vcpu) }
+    fn set_fpu(&mut self, fpu: &crate::arch::x86_64::regs::Fpu) -> Result<(), HvError> { state_set_fpu(&self.vcpu, fpu) }
     fn get_lapic(&mut self) -> Result<LapicState, HvError> { state_get_lapic(&self.vcpu) }
     fn set_lapic(&mut self, lapic: &LapicState) -> Result<(), HvError> { state_set_lapic(&self.vcpu, lapic) }
     fn get_msrs(&mut self, msrs: &mut Msrs) -> Result<usize, HvError> { state_get_msrs(&self.vcpu, msrs) }

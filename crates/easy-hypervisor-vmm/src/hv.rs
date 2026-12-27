@@ -286,34 +286,34 @@ pub enum IrqchipRoute {
 /// backend can hand out extra handles to a parked vCPU (e.g. a dup'd KVM vCPU fd for an AP).
 /// Every method defaults to `HvError::Unavailable`.
 pub trait VcpuState {
-    fn get_regs(&mut self) -> Result<crate::hv_regs::Regs, HvError> {
+    fn get_regs(&mut self) -> Result<crate::arch::x86_64::regs::Regs, HvError> {
         Err(HvError::Unavailable("get_regs".into()))
     }
-    fn set_regs(&mut self, _regs: &crate::hv_regs::Regs) -> Result<(), HvError> {
+    fn set_regs(&mut self, _regs: &crate::arch::x86_64::regs::Regs) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_regs".into()))
     }
-    fn get_sregs(&mut self) -> Result<crate::hv_regs::Sregs, HvError> {
+    fn get_sregs(&mut self) -> Result<crate::arch::x86_64::regs::Sregs, HvError> {
         Err(HvError::Unavailable("get_sregs".into()))
     }
-    fn set_sregs(&mut self, _sregs: &crate::hv_regs::Sregs) -> Result<(), HvError> {
+    fn set_sregs(&mut self, _sregs: &crate::arch::x86_64::regs::Sregs) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_sregs".into()))
     }
-    fn get_fpu(&mut self) -> Result<crate::hv_regs::Fpu, HvError> {
+    fn get_fpu(&mut self) -> Result<crate::arch::x86_64::regs::Fpu, HvError> {
         Err(HvError::Unavailable("get_fpu".into()))
     }
-    fn set_fpu(&mut self, _fpu: &crate::hv_regs::Fpu) -> Result<(), HvError> {
+    fn set_fpu(&mut self, _fpu: &crate::arch::x86_64::regs::Fpu) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_fpu".into()))
     }
-    fn get_lapic(&mut self) -> Result<crate::hv_regs::LapicState, HvError> {
+    fn get_lapic(&mut self) -> Result<crate::arch::x86_64::regs::LapicState, HvError> {
         Err(HvError::Unavailable("get_lapic".into()))
     }
-    fn set_lapic(&mut self, _lapic: &crate::hv_regs::LapicState) -> Result<(), HvError> {
+    fn set_lapic(&mut self, _lapic: &crate::arch::x86_64::regs::LapicState) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_lapic".into()))
     }
-    fn get_msrs(&mut self, _msrs: &mut crate::hv_regs::Msrs) -> Result<usize, HvError> {
+    fn get_msrs(&mut self, _msrs: &mut crate::arch::x86_64::regs::Msrs) -> Result<usize, HvError> {
         Err(HvError::Unavailable("get_msrs".into()))
     }
-    fn set_msrs(&mut self, _msrs: &crate::hv_regs::Msrs) -> Result<(), HvError> {
+    fn set_msrs(&mut self, _msrs: &crate::arch::x86_64::regs::Msrs) -> Result<(), HvError> {
         Err(HvError::Unavailable("set_msrs".into()))
     }
     /// XSAVE area (opaque bytes, 4096 on x86 with AVX).

@@ -211,10 +211,10 @@ const SNAP_MSRS: &[u32] = &[
 /// One vCPU's full architectural state, as saved in the snapshot (backend-neutral types).
 #[derive(Default)]
 struct VcpuStateSnap {
-    regs: crate::hv_regs::Regs,
-    sregs: crate::hv_regs::Sregs,
-    fpu: crate::hv_regs::Fpu,
-    lapic: crate::hv_regs::LapicState,
+    regs: crate::arch::x86_64::regs::Regs,
+    sregs: crate::arch::x86_64::regs::Sregs,
+    fpu: crate::arch::x86_64::regs::Fpu,
+    lapic: crate::arch::x86_64::regs::LapicState,
     xsave: Option<Vec<u8>>,
     xcr0: Option<u64>,
     mp_state: Option<u32>,
@@ -228,8 +228,8 @@ struct VcpuStateSnap {
 fn capture_msrs(v: &mut dyn VcpuState) -> Vec<(u32, u64)> {
     let mut out = Vec::new();
     for &idx in SNAP_MSRS {
-        let mut m = crate::hv_regs::Msrs::new(1);
-        m.as_mut_slice()[0] = crate::hv_regs::MsrEntry { index: idx, reserved: 0, data: 0 };
+        let mut m = crate::arch::x86_64::regs::Msrs::new(1);
+        m.as_mut_slice()[0] = crate::arch::x86_64::regs::MsrEntry { index: idx, reserved: 0, data: 0 };
         if let Ok(n) = v.get_msrs(&mut m) {
             if n == 1 {
                 out.push((idx, m.as_slice()[0].data));
@@ -241,8 +241,8 @@ fn capture_msrs(v: &mut dyn VcpuState) -> Vec<(u32, u64)> {
 
 fn restore_msrs(v: &mut dyn VcpuState, msrs: &[(u32, u64)]) {
     for &(idx, val) in msrs {
-        let mut m = crate::hv_regs::Msrs::new(1);
-        m.as_mut_slice()[0] = crate::hv_regs::MsrEntry { index: idx, reserved: 0, data: val };
+        let mut m = crate::arch::x86_64::regs::Msrs::new(1);
+        m.as_mut_slice()[0] = crate::arch::x86_64::regs::MsrEntry { index: idx, reserved: 0, data: val };
         if let Err(e) = v.set_msrs(&m) {
             tracing::debug!(idx = format!("{idx:#x}"), err = %e, "snapshot: msr restore failed");
         }
@@ -875,11 +875,11 @@ mod tests {
 
     #[test]
     fn struct_roundtrip_preserves_bytes() {
-        let mut v = crate::hv_regs::Regs::default();
+        let mut v = crate::arch::x86_64::regs::Regs::default();
         v.rip = 0xdead_beef;
         v.rsp = 0x1234;
         let buf = write_struct_bytes(&v);
-        let back: crate::hv_regs::Regs = read_struct(&mut &buf[..]).unwrap();
+        let back: crate::arch::x86_64::regs::Regs = read_struct(&mut &buf[..]).unwrap();
         assert_eq!(back.rip, 0xdead_beef);
         assert_eq!(back.rsp, 0x1234);
     }

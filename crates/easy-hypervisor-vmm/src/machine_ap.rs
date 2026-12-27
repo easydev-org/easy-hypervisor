@@ -189,11 +189,11 @@ impl MicroVm {
                         // Per-AP full MSR round-trip (qemu parity), using the index list captured once before
                         // spawning the AP threads (see `ap_msr_indices`).
                         if !ap_msr_indices.is_empty() {
-                            let mut msrs = crate::hv_regs::Msrs::new(ap_msr_indices.len());
+                            let mut msrs = crate::arch::x86_64::regs::Msrs::new(ap_msr_indices.len());
                             for (slot, idx) in
                                 msrs.as_mut_slice().iter_mut().zip(ap_msr_indices.iter())
                             {
-                                *slot = crate::hv_regs::MsrEntry {
+                                *slot = crate::arch::x86_64::regs::MsrEntry {
                                     index: *idx,
                                     reserved: 0,
                                     data: 0,
@@ -215,8 +215,8 @@ impl MicroVm {
                             // entry, which would skip MTRRdefType 0x2ff on hosts that reject a read-only
                             // or Intel-only MSR — the AMD "inconsistent MTRRdefType" AP-bringup failure).
                             let set_msr = |vcpu: &mut dyn crate::hv::VcpuState, idx: u32, data: u64| {
-                                let mut m = crate::hv_regs::Msrs::new(1);
-                                m.as_mut_slice()[0] = crate::hv_regs::MsrEntry { index: idx, reserved: 0, data };
+                                let mut m = crate::arch::x86_64::regs::Msrs::new(1);
+                                m.as_mut_slice()[0] = crate::arch::x86_64::regs::MsrEntry { index: idx, reserved: 0, data };
                                 let _ = vcpu.set_msrs(&m);
                             };
                             // MTRRdefType MUST match the BSP on every CPU (else "inconsistent MTRRdefType").

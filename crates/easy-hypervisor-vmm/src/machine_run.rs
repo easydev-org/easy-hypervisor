@@ -660,7 +660,7 @@ impl MicroVm {
         // without it the guest can start with a KVM-default FPU state that userspace doing FP
         // (systemd, hashing) trips over. Set it explicitly.
         {
-            let mut fpu = crate::hv_regs::Fpu::default();
+            let mut fpu = crate::arch::x86_64::regs::Fpu::default();
             fpu.fcw = 0x37f;
             fpu.mxcsr = 0x1f80;
             let _ = vcpu.set_fpu(&fpu);
@@ -703,8 +703,8 @@ impl MicroVm {
         // MSRs are gated on `host_is_intel`.
         {
             let set_msr = |vcpu: &mut dyn crate::hv::VcpuState, idx: u32, data: u64| {
-                let mut m = crate::hv_regs::Msrs::new(1);
-                m.as_mut_slice()[0] = crate::hv_regs::MsrEntry { index: idx, reserved: 0, data };
+                let mut m = crate::arch::x86_64::regs::Msrs::new(1);
+                m.as_mut_slice()[0] = crate::arch::x86_64::regs::MsrEntry { index: idx, reserved: 0, data };
                 let _ = vcpu.set_msrs(&m);
             };
             // MTRRdefType ENABLED + write-back on EVERY host (needed for consistent SMP MTRR).
@@ -727,19 +727,19 @@ impl MicroVm {
         // the explicit boot MSRs above.
         match self.kernel_format {
             #[cfg(feature = "boot-bzimage")]
-            KernelFormat::BzImage => self.setup_long_mode(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip)?,
+            KernelFormat::BzImage => crate::arch::x86_64::boot::setup_long_mode(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip)?,
             #[cfg(not(feature = "boot-bzimage"))]
             KernelFormat::BzImage => {
                 return Err(crate::device_support::missing("boot-bzimage", "a bzImage kernel"));
             }
-            KernelFormat::Pvh => self.setup_pvh_boot(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip, false)?,
+            KernelFormat::Pvh => crate::arch::x86_64::boot::setup_pvh_boot(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip, false)?,
             #[cfg(feature = "boot-multiboot")]
-            KernelFormat::Multiboot => self.setup_pvh_boot(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip, true)?,
+            KernelFormat::Multiboot => crate::arch::x86_64::boot::setup_pvh_boot(vcpu.as_mut(), self.memory.as_ref(), self.entry_rip, true)?,
             #[cfg(not(feature = "boot-multiboot"))]
             KernelFormat::Multiboot => {
                 return Err(crate::device_support::missing("boot-multiboot", "a Multiboot kernel"));
             }
-            KernelFormat::Uefi => self.setup_uefi_reset(vcpu.as_mut())?,
+            KernelFormat::Uefi => crate::arch::x86_64::boot::setup_uefi_reset(vcpu.as_mut())?,
         }
         // = KVM_SET_LAPIC MUST COME AFTER SET_SREGS/SET_REGS (Cloud Hypervisor ordering) =====
         // CH set_state() does set_sregs BEFORE set_lapic because "SET_LAPIC must come after SET_SREGS,
@@ -749,7 +749,7 @@ impl MicroVm {
         // this; in split-irqchip (no PIT) the guest freezes at "clk: Disabling unused clocks".
         {
             if let Ok(mut lapic) = vcpu.get_lapic() {
-                let get = |l: &crate::hv_regs::LapicState, o: usize| -> u32 {
+                let get = |l: &crate::arch::x86_64::regs::LapicState, o: usize| -> u32 {
                     u32::from_le_bytes([
                         l.regs[o],
                         l.regs[o + 1],
@@ -757,7 +757,7 @@ impl MicroVm {
                         l.regs[o + 3],
                     ])
                 };
-                let set = |l: &mut crate::hv_regs::LapicState, o: usize, v: u32| {
+                let set = |l: &mut crate::arch::x86_64::regs::LapicState, o: usize, v: u32| {
                     for (i, b) in v.to_le_bytes().iter().enumerate() {
                         l.regs[o + i] = *b;
                     }
@@ -780,8 +780,8 @@ impl MicroVm {
         // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
         // x2apic mode (bit 10). If bit 11 is clear, no APIC timer can fire.
         {
-            let mut m = crate::hv_regs::Msrs::new(1);
-            m.as_mut_slice()[0] = crate::hv_regs::MsrEntry {
+            let mut m = crate::arch::x86_64::regs::Msrs::new(1);
+            m.as_mut_slice()[0] = crate::arch::x86_64::regs::MsrEntry {
                 index: 0x1B,
                 reserved: 0,
                 data: 0,

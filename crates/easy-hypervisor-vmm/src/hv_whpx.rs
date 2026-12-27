@@ -58,7 +58,7 @@ use crate::hv::{
     CpuidEntry, Exit, HvError, Hypervisor, IoAccess, IrqchipConfig, IrqchipState, MemorySlot,
     OwnedExit, Vcpu, VcpuDebug, VcpuState, Vm,
 };
-use crate::hv_regs::{Dtable, Fpu, LapicState, Msrs, Regs, Segment, Sregs};
+use crate::arch::x86_64::regs::{Dtable, Fpu, LapicState, Msrs, Regs, Segment, Sregs};
 
 fn hr_err(what: &str, hr: HRESULT) -> HvError {
     HvError::Backend(format!("{what}: hr=0x{:08x}", hr as u32))

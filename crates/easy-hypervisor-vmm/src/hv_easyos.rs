@@ -539,7 +539,7 @@ mod vmcs {
 
     /// Pack a `kvm_segment` access-rights field: type | s | dpl<<5 | p<<7, with the "unusable" bit
     /// (bit 16) set when the descriptor is not present — matches what VMX expects.
-    pub fn seg_ar(s: &crate::hv_regs::Segment) -> u64 {
+    pub fn seg_ar(s: &crate::arch::x86_64::regs::Segment) -> u64 {
         let mut ar = (s.type_ as u64)
             | ((s.s as u64) << 4)
             | ((s.dpl as u64) << 5)
@@ -552,16 +552,16 @@ mod vmcs {
 }
 
 impl crate::hv::VcpuState for EasyosVcpu {
-    fn get_regs(&mut self) -> Result<crate::hv_regs::Regs, crate::hv::HvError> {
+    fn get_regs(&mut self) -> Result<crate::arch::x86_64::regs::Regs, crate::hv::HvError> {
         // Read the GPR save area + VMCS RIP/RSP/RFLAGS that easyos keeps per-vCPU.
-        let mut r = crate::hv_regs::Regs::default();
+        let mut r = crate::arch::x86_64::regs::Regs::default();
         r.rip = self.sys.vmread(self.slot, vmcs::GUEST_RIP);
         r.rsp = self.sys.vmread(self.slot, vmcs::GUEST_RSP);
         r.rflags = self.sys.vmread(self.slot, vmcs::GUEST_RFLAGS);
         Ok(r)
     }
 
-    fn set_regs(&mut self, regs: &crate::hv_regs::Regs) -> Result<(), crate::hv::HvError> {
+    fn set_regs(&mut self, regs: &crate::arch::x86_64::regs::Regs) -> Result<(), crate::hv::HvError> {
         // RIP/RSP/RFLAGS are VMCS guest-state fields; the general registers go to the GPR save area
         // that the easyos kernel reloads on VM-entry (SYS_VCPU_SETGPR).
         self.sys.vmwrite(self.slot, vmcs::GUEST_RIP, regs.rip);
@@ -590,8 +590,8 @@ impl crate::hv::VcpuState for EasyosVcpu {
         Ok(())
     }
 
-    fn get_sregs(&mut self) -> Result<crate::hv_regs::Sregs, crate::hv::HvError> {
-        let mut s = crate::hv_regs::Sregs::default();
+    fn get_sregs(&mut self) -> Result<crate::arch::x86_64::regs::Sregs, crate::hv::HvError> {
+        let mut s = crate::arch::x86_64::regs::Sregs::default();
         s.cr0 = self.sys.vmread(self.slot, vmcs::GUEST_CR0);
         s.cr3 = self.sys.vmread(self.slot, vmcs::GUEST_CR3);
         s.cr4 = self.sys.vmread(self.slot, vmcs::GUEST_CR4);
@@ -603,7 +603,7 @@ impl crate::hv::VcpuState for EasyosVcpu {
         Ok(s)
     }
 
-    fn set_sregs(&mut self, s: &crate::hv_regs::Sregs) -> Result<(), crate::hv::HvError> {
+    fn set_sregs(&mut self, s: &crate::arch::x86_64::regs::Sregs) -> Result<(), crate::hv::HvError> {
         self.sys.vmwrite(self.slot, vmcs::GUEST_CR0, s.cr0);
         self.sys.vmwrite(self.slot, vmcs::GUEST_CR3, s.cr3);
         self.sys.vmwrite(self.slot, vmcs::GUEST_CR4, s.cr4);
@@ -635,7 +635,7 @@ impl crate::hv::VcpuState for EasyosVcpu {
         Ok(())
     }
 
-    fn set_msrs(&mut self, msrs: &crate::hv_regs::Msrs) -> Result<(), crate::hv::HvError> {
+    fn set_msrs(&mut self, msrs: &crate::arch::x86_64::regs::Msrs) -> Result<(), crate::hv::HvError> {
         // Forward each MSR to the socket via SYS_MSR (write=1). The easyos kernel owns the MSR model
         // (EFER → VMCS guest EFER, GS/STAR/LSTAR → shadow/hardware, others emulated), which is exactly
         // what these boot MSRs need.
@@ -841,7 +841,7 @@ mod tests {
         let mut v = EasyosVcpu::from_slot(Box::new(s), 1);
 
         // set_regs writes RIP/RSP/RFLAGS to VMCS guest fields (last one wins in the mock).
-        let mut regs = crate::hv_regs::Regs::default();
+        let mut regs = crate::arch::x86_64::regs::Regs::default();
         regs.rip = 0x1_0000;
         regs.rsp = 0x2_0000;
         regs.rflags = 0x2;
@@ -849,7 +849,7 @@ mod tests {
         v.set_regs(&regs).unwrap();
 
         // set_sregs establishes long mode the way Firecracker's LinuxBoot does.
-        let mut sregs = crate::hv_regs::Sregs::default();
+        let mut sregs = crate::arch::x86_64::regs::Sregs::default();
         sregs.cr0 = 0x8000_0001;
         sregs.cr3 = 0x1000;
         sregs.cr4 = 0x20;
@@ -864,8 +864,8 @@ mod tests {
         v.set_sregs(&sregs).unwrap();
 
         // set_msrs forwards each entry to SYS_MSR.
-        let mut msrs = crate::hv_regs::Msrs::new(1);
-        msrs.as_mut_slice()[0] = crate::hv_regs::MsrEntry { index: 0x2ff, reserved: 0, data: 0x806 };
+        let mut msrs = crate::arch::x86_64::regs::Msrs::new(1);
+        msrs.as_mut_slice()[0] = crate::arch::x86_64::regs::MsrEntry { index: 0x2ff, reserved: 0, data: 0x806 };
         v.set_msrs(&msrs).unwrap();
     }
 

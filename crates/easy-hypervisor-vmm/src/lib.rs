@@ -20,6 +20,9 @@
 // shared, backend-neutral code can `use alloc::…` directly. Under std this is a no-op re-export.
 extern crate alloc;
 
+/// Architecture-specific guest code (registers, boot, KVM ioctl layer), split by guest ISA.
+pub mod arch;
+
 /// Cross-platform raw descriptor type: a Unix fd on Unix, a HANDLE-sized integer on Windows.
 #[cfg(unix)]
 pub type RawFd = std::os::unix::io::RawFd;
@@ -59,7 +62,20 @@ pub mod nvme;
 pub mod pci;
 pub mod pirq;
 pub mod pit_pic;
-pub mod hv_regs;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use crate::arch::x86_64::boot::{
+    CMDLINE_ADDR, E820_RAM, E820_RESERVED, KERNEL_LOAD_ADDR, PVH_CMDLINE_ADDR, PVH_MEMMAP_ADDR,
+    PVH_START_INFO_ADDR, XEN_HVM_START_MAGIC_VALUE, ZERO_PAGE_START, EFER_LMA, EFER_LME,
+    X86_CR0_PE, X86_CR0_PG, X86_CR4_PAE, BOOT_GDT_OFFSET, BOOT_IDT_OFFSET, BOOT_STACK_POINTER,
+    PDE_START, PDPTE_START, PML4_START,
+};
+
+#[cfg(target_arch = "x86_64")]
+pub mod hv_regs {
+    //! Compatibility alias: the x86_64 architectural register PODs now live in
+    //! [`crate::arch::x86_64::regs`].
+    pub use crate::arch::x86_64::regs::*;
+}
 pub mod acpi;
 pub mod acpi_aml;
 pub mod acpi_pm;
@@ -244,29 +260,6 @@ use virtio_gpu::VirtioGpuMmio;
 #[cfg(feature = "dev-virtio-net")]
 use virtio_net::VirtioNetMmio;
 
-// Linux boot protocol memory layout (the addresses Cloud Hypervisor and Firecracker use).
-const KERNEL_LOAD_ADDR: u64 = 0x10_0000; // 1 MiB
-const CMDLINE_ADDR: u64 = 0x2_0000;
-const ZERO_PAGE_START: u64 = 0x7000;
-const BOOT_GDT_OFFSET: u64 = 0x500;
-const BOOT_IDT_OFFSET: u64 = 0x520;
-const PML4_START: u64 = 0x9000;
-const PDPTE_START: u64 = 0xA000;
-const PDE_START: u64 = 0xB000;
-const BOOT_STACK_POINTER: u64 = 0x8FF0;
-
-// = PVH (x86/HVM direct boot ABI) layout for ELF kernels (NetBSD/FreeBSD, and Linux vmlinux) =========
-// The guest is entered in 32-bit protected mode with %ebx -> hvm_start_info; see
-// include/hw/xen/start_info.h and qemu's pvh_main.c. Nothing is loaded at physical 0, so these low
-// addresses are free: we place the start_info, its memmap table and the kernel command line below
-// 1 MiB (where the CPU's first fetch and the 16-bit->32-bit path can reach them).
-const PVH_START_INFO_ADDR: u64 = 0x6000; // hvm_start_info struct
-const PVH_MEMMAP_ADDR: u64 = 0x7000; // hvm_memmap_table_entry array
-const PVH_CMDLINE_ADDR: u64 = 0x2_0000; // zero-terminated command line (same slot as bzImage's)
-const XEN_HVM_START_MAGIC_VALUE: u32 = 0x336e_c578;
-const E820_RAM: u32 = 1;
-const E820_RESERVED: u32 = 2;
-
 // virtio-mmio transport region and its IRQ. Aligned to qemu's microvm reference
 // (hw/i386/microvm.c + include/hw/i386/microvm.h): VIRTIO_MMIO_BASE = 0xfeb00000, one transport per
 // `base + i*512` slot. qemu's DEFAULT microvm enables a second IOAPIC (ioapic2) and puts virtio IRQs on
@@ -313,13 +306,6 @@ const PCI_SEED_GSI: u32 = 19;
 pub const PCI_XHCI_GSI: u32 = 20;
 const PCI_AHCI_GSI: u32 = 11;
 const IOAPIC_GSI_BASE: u32 = 0;
-
-// control-register / EFER bits for long mode.
-const X86_CR0_PE: u64 = 1 << 0;
-const X86_CR0_PG: u64 = 1 << 31;
-const X86_CR4_PAE: u64 = 1 << 5;
-const EFER_LME: u64 = 1 << 8;
-const EFER_LMA: u64 = 1 << 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VmmError {
@@ -487,42 +473,6 @@ pub struct MicroVm {
     pub(crate) ctl: std::sync::Arc<control::VmContext>,
     /// Per-VM HID event queue (xHCI keyboard/tablet); `None` when the machine has no xHCI.
     pub(crate) hid_queue: Option<crate::input::HidQueue>,
-}
-
-fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> crate::hv_regs::Segment {
-    let _get = |v: u64, shift: u64, mask: u64| ((v & mask) >> shift) as u32;
-    let base: u64 = ((entry & 0xFF00_0000_0000_0000) >> 32)
-        | ((entry & 0x0000_00FF_0000_0000) >> 16)
-        | ((entry & 0x0000_0000_FFFF_0000) >> 16);
-    let mut limit = (((entry & 0x000F_0000_0000_0000) >> 32) | (entry & 0xFFFF)) as u32;
-    let g = ((entry >> 55) & 1) as u8;
-    if g == 1 {
-        limit = (limit << 12) | 0xFFF;
-    }
-    let p = ((entry >> 47) & 1) as u8;
-    crate::hv_regs::Segment {
-        base,
-        limit,
-        selector: (table_index as u16) * 8,
-        type_: ((entry >> 40) & 0xF) as u8,
-        present: p,
-        dpl: ((entry >> 45) & 0x3) as u8,
-        db: ((entry >> 54) & 1) as u8,
-        s: ((entry >> 44) & 1) as u8,
-        l: ((entry >> 53) & 1) as u8,
-        g,
-        avl: ((entry >> 52) & 1) as u8,
-        padding: 0,
-        unusable: if p == 0 { 1 } else { 0 },
-    }
-}
-
-fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
-    ((u64::from(base) & 0xff00_0000) << (56 - 24))
-        | ((u64::from(flags) & 0x0000_f0ff) << 40)
-        | ((u64::from(limit) & 0x000f_0000) << (48 - 16))
-        | ((u64::from(base) & 0x00ff_ffff) << 16)
-        | (u64::from(limit) & 0x0000_ffff)
 }
 
 /// `GuestMem` over a KVM `GuestMemoryMmap`: the main path's guest RAM. The `vm-memory` write already
@@ -1143,7 +1093,7 @@ mod tests {
     #[test]
     fn gdt_code_descriptor() {
         // 64-bit code: flags 0xa09b -> access 0x9b, flags 0xa (L=1, G=1).
-        let e = gdt_entry(0xa09b, 0, 0xfffff);
+        let e = crate::arch::x86_64::boot::gdt_entry(0xa09b, 0, 0xfffff);
         assert_eq!(e & 0xffff, 0xffff); // limit low
         assert_eq!((e >> 40) & 0xff, 0x9b); // access
     }
