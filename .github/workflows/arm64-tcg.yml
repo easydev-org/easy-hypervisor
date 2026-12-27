@@ -3,6 +3,11 @@ name: arm64-tcg
 # AArch64 software emulation (TCG) smoke on a native arm64 GitHub runner: build ehyp for
 # aarch64 with the TCG backend, boot an Ubuntu arm64 kernel + initramfs, assert the serial log.
 on:
+  push:
+    branches: [feat/aarch64, main]
+    paths:
+      - '.github/workflows/arm64-tcg.yml'
+      - 'crates/**'
   workflow_dispatch:
 
 permissions:
