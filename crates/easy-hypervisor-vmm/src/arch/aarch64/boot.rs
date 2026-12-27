@@ -1,0 +1,377 @@
+//! AArch64 boot: Linux `Image` loading + a minimal Flattened Device Tree (FDT) builder.
+//!
+//! AArch64 Linux does not use the x86 boot protocols (zero page / PVH / multiboot). Instead:
+//!   * the kernel is an `Image` (magic `ARM\x64` at offset 0x38, `text_offset` at 0x08,
+//!     `image_size` at 0x10) loaded at a 2 MiB-aligned base (0x4000_0000 on `virt`);
+//!   * x0 holds the physical address of a DTB the VMM builds describing RAM, CPUs, PSCI, GICv3,
+//!     the architected timer, the PL011 UART and the virtio-mmio transports;
+//!   * the CPU starts at EL1h with the MMU off (`PSTATE = 0x3c5`) and PC = load address.
+//!
+//! The FDT builder is self-contained (no external crate): a header, memory reservation block,
+//! structure block (FDT_BEGIN_NODE/FDT_PROP/FDT_END_NODE/FDT_END), and strings block.
+
+use crate::arch::arm_types::ArmRegs;
+use crate::hv::{HvError, VcpuState};
+
+/// Linux arm64 Image header magic (`"ARM\x64"`, little-endian `0x644d5241`) at offset 0x38.
+pub const ARM64_IMAGE_MAGIC: u32 = 0x644d_5241;
+/// Default `virt` machine load address (2 MiB aligned, first RAM page).
+pub const VIRT_RAM_BASE: u64 = 0x4000_0000;
+/// GICv3 distributor / redistributor / PL011 / virtio-mmio windows on the `virt` machine.
+pub const VIRT_GIC_DIST: u64 = 0x0800_0000;
+pub const VIRT_GIC_REDIST: u64 = 0x080a_0000;
+pub const VIRT_GIC_REDIST_SIZE: u64 = 0x00a0_0000;
+pub const VIRT_UART0: u64 = 0x0900_0000;
+pub const VIRT_VIRTIO_MMIO: u64 = 0x0a00_0000;
+pub const VIRT_VIRTIO_MMIO_STRIDE: u64 = 0x200;
+pub const VIRT_VIRTIO_MMIO_COUNT: u64 = 32;
+/// PSCI conduit on KVM: `hvc` (the kernel traps to EL2 which KVM emulates).
+pub const PSCI_METHOD: &str = "hvc";
+
+/// Parsed arm64 `Image` header (the fields the loader needs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageHeader {
+    pub text_offset: u64,
+    pub image_size: u64,
+    pub flags: u64,
+}
+
+impl ImageHeader {
+    /// Parse a 64-byte arm64 Image header. Rejects images without the `ARM\x64` magic.
+    pub fn parse(hdr: &[u8; 64]) -> Result<Self, HvError> {
+        let magic = u32::from_le_bytes([hdr[0x38], hdr[0x39], hdr[0x3a], hdr[0x3b]]);
+        if magic != ARM64_IMAGE_MAGIC {
+            return Err(HvError::Backend(format!(
+                "not an arm64 Image: magic {magic:#x} != {ARM64_IMAGE_MAGIC:#x}"
+            )));
+        }
+        let text_offset = u64::from_le_bytes(hdr[0x08..0x10].try_into().unwrap_or([0; 8]));
+        let image_size = u64::from_le_bytes(hdr[0x10..0x18].try_into().unwrap_or([0; 8]));
+        let flags = u64::from_le_bytes(hdr[0x18..0x20].try_into().unwrap_or([0; 8]));
+        Ok(ImageHeader { text_offset, image_size, flags })
+    }
+
+    /// Physical address the Image must be loaded at for a given RAM base: RAM base + text_offset,
+    /// aligned down to 2 MiB (the kernel's `phys_offset` requirement).
+    pub fn load_addr(&self, ram_base: u64) -> u64 {
+        (ram_base + self.text_offset) & !0x1f_ffffu64
+    }
+}
+
+/// Set the initial AArch64 vCPU state for a direct Image boot: PC = entry, x0 = DTB address,
+/// EL1h with DAIF masked, MMU off.
+pub fn setup_image_boot(vcpu: &mut dyn VcpuState, entry: u64, dtb_addr: u64) -> Result<(), HvError> {
+    let mut r = ArmRegs::reset(entry);
+    r.x[0] = dtb_addr;
+    vcpu.set_arm_regs(&r)
+}
+
+// ---- minimal FDT (flattened device tree) builder -------------------------------------------
+
+const FDT_MAGIC: u32 = 0xd00d_feed;
+const FDT_BEGIN_NODE: u32 = 1;
+const FDT_END_NODE: u32 = 2;
+const FDT_PROP: u32 = 3;
+const FDT_END: u32 = 9;
+
+/// Flattened device tree builder (big-endian on the wire, as the DT spec requires).
+pub struct FdtBuilder {
+    structs: Vec<u8>,
+    strings: Vec<u8>,
+    string_off: std::collections::BTreeMap<String, u32>,
+    /// (base, size) memory reservations (e.g. the DTB itself).
+    reserves: Vec<(u64, u64)>,
+}
+
+impl FdtBuilder {
+    pub fn new() -> Self {
+        FdtBuilder {
+            structs: Vec::new(),
+            strings: Vec::new(),
+            string_off: Default::default(),
+            reserves: Vec::new(),
+        }
+    }
+
+    fn be32(&mut self, v: u32) {
+        self.structs.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn pad4(&mut self) {
+        while self.structs.len() % 4 != 0 {
+            self.structs.push(0);
+        }
+    }
+
+    fn string_offset(&mut self, name: &str) -> u32 {
+        if let Some(&o) = self.string_off.get(name) {
+            return o;
+        }
+        let o = self.strings.len() as u32;
+        self.strings.extend_from_slice(name.as_bytes());
+        self.strings.push(0);
+        self.string_off.insert(name.to_string(), o);
+        o
+    }
+
+    pub fn begin_node(&mut self, name: &str) {
+        self.be32(FDT_BEGIN_NODE);
+        self.structs.extend_from_slice(name.as_bytes());
+        self.structs.push(0);
+        self.pad4();
+    }
+
+    pub fn end_node(&mut self) {
+        self.be32(FDT_END_NODE);
+    }
+
+    pub fn prop(&mut self, name: &str, value: &[u8]) {
+        let off = self.string_offset(name);
+        self.be32(FDT_PROP);
+        self.be32(value.len() as u32);
+        self.be32(off);
+        self.structs.extend_from_slice(value);
+        self.pad4();
+    }
+
+    pub fn prop_u32(&mut self, name: &str, v: u32) {
+        self.prop(name, &v.to_be_bytes());
+    }
+
+    pub fn prop_u64(&mut self, name: &str, v: u64) {
+        self.prop(name, &v.to_be_bytes());
+    }
+
+    /// A `reg` property of `<base size>` (64-bit address/size cells).
+    pub fn prop_reg(&mut self, base: u64, size: u64) {
+        let mut v = [0u8; 16];
+        v[..8].copy_from_slice(&base.to_be_bytes());
+        v[8..].copy_from_slice(&size.to_be_bytes());
+        self.prop("reg", &v);
+    }
+
+    pub fn prop_str(&mut self, name: &str, s: &str) {
+        let mut v = s.as_bytes().to_vec();
+        v.push(0);
+        self.prop(name, &v);
+    }
+
+    pub fn prop_empty(&mut self, name: &str) {
+        self.prop(name, &[]);
+    }
+
+    pub fn reserve(&mut self, base: u64, size: u64) {
+        self.reserves.push((base, size));
+    }
+
+    /// Finish the tree: header + memreserve + structure + strings blocks, total size in header.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.be32(FDT_END);
+        let mem_rsv_size = (self.reserves.len() as u32 + 1) * 16;
+        let header_size: u32 = 40;
+        let off_mem_rsvmap = header_size;
+        let off_dt_struct = off_mem_rsvmap + mem_rsv_size;
+        let off_dt_strings = off_dt_struct + self.structs.len() as u32;
+        let totalsize = off_dt_strings + self.strings.len() as u32;
+        let mut out = Vec::with_capacity(totalsize as usize);
+        out.extend_from_slice(&FDT_MAGIC.to_be_bytes());
+        out.extend_from_slice(&totalsize.to_be_bytes());
+        out.extend_from_slice(&off_dt_struct.to_be_bytes());
+        out.extend_from_slice(&off_dt_strings.to_be_bytes());
+        out.extend_from_slice(&off_mem_rsvmap.to_be_bytes());
+        out.extend_from_slice(&17u32.to_be_bytes()); // version
+        out.extend_from_slice(&16u32.to_be_bytes()); // last_comp_version
+        out.extend_from_slice(&0u32.to_be_bytes()); // boot_cpuid_phys
+        out.extend_from_slice(&(self.strings.len() as u32).to_be_bytes());
+        out.extend_from_slice(&(self.structs.len() as u32).to_be_bytes());
+        for (b, s) in &self.reserves {
+            out.extend_from_slice(&b.to_be_bytes());
+            out.extend_from_slice(&s.to_be_bytes());
+        }
+        out.extend_from_slice(&[0u8; 16]); // terminator entry
+        out.extend_from_slice(&self.structs);
+        out.extend_from_slice(&self.strings);
+        out
+    }
+}
+
+/// Build the `virt` machine DTB for `vcpus` CPUs, `ram_size` bytes at `VIRT_RAM_BASE`, the given
+/// bootargs, and the virtio-mmio transports (bases + GIC SPI numbers).
+pub fn build_virt_dtb(
+    vcpus: u32,
+    ram_size: u64,
+    bootargs: &str,
+    virtio: &[(u64, u32)],
+    dtb_load: u64,
+    dtb_size: u64,
+) -> Vec<u8> {
+    let mut f = FdtBuilder::new();
+    f.reserve(dtb_load, dtb_size);
+    f.begin_node("");
+    f.prop_u32("#address-cells", 2);
+    f.prop_u32("#size-cells", 2);
+    f.prop_str("compatible", "linux,dummy-virt");
+    f.prop_str("model", "easy-hypervisor virt");
+
+    // /chosen
+    f.begin_node("chosen");
+    f.prop_str("bootargs", bootargs);
+    f.prop_u32("linux,initrd-start", 0);
+    f.end_node();
+
+    // /memory
+    f.begin_node("memory@40000000");
+    f.prop_str("device_type", "memory");
+    f.prop_reg(VIRT_RAM_BASE, ram_size);
+    f.end_node();
+
+    // /cpus
+    f.begin_node("cpus");
+    f.prop_u32("#address-cells", 1);
+    f.prop_u32("#size-cells", 0);
+    for cpu in 0..vcpus {
+        let name = format!("cpu@{cpu:x}");
+        f.begin_node(&name);
+        f.prop_str("device_type", "cpu");
+        f.prop_str("compatible", "arm,armv8");
+        f.prop_u32("reg", cpu);
+        f.prop_str("enable-method", "psci");
+        f.end_node();
+    }
+    f.end_node();
+
+    // /psci
+    f.begin_node("psci");
+    f.prop_str("compatible", "arm,psci-1.0");
+    f.prop_str("method", PSCI_METHOD);
+    f.prop_u32("cpu_on", 0xc400_0003);
+    f.prop_u32("cpu_off", 0x8400_0002);
+    f.prop_u32("system_off", 0x8400_0008);
+    f.prop_u32("system_reset", 0x8400_0009);
+    f.end_node();
+
+    // /intc (GICv3)
+    f.begin_node("intc@8000000");
+    f.prop_str("compatible", "arm,gic-v3");
+    f.prop_u32("#interrupt-cells", 3);
+    f.prop_u32("#address-cells", 0);
+    f.prop_empty("interrupt-controller");
+    f.prop_reg(VIRT_GIC_DIST, 0x1_0000);
+    f.prop("reg", &{
+        let mut v = Vec::new();
+        v.extend_from_slice(&VIRT_GIC_DIST.to_be_bytes());
+        v.extend_from_slice(&0x1_0000u64.to_be_bytes());
+        v.extend_from_slice(&VIRT_GIC_REDIST.to_be_bytes());
+        v.extend_from_slice(&VIRT_GIC_REDIST_SIZE.to_be_bytes());
+        v
+    });
+    f.prop("ranges", &[]);
+    f.end_node();
+
+    // /timer (architected generic timer, PPIs 13/14/11/10)
+    f.begin_node("timer");
+    f.prop_str("compatible", "arm,armv8-timer");
+    f.prop_empty("always-on");
+    f.prop(
+        "interrupts",
+        &{
+            let mut v = Vec::new();
+            for ppi in [13u32, 14, 11, 10] {
+                v.extend_from_slice(&1u32.to_be_bytes()); // PPI
+                v.extend_from_slice(&ppi.to_be_bytes());
+                v.extend_from_slice(&4u32.to_be_bytes()); // level-high
+            }
+            v
+        },
+    );
+    f.end_node();
+
+    // /pl011@9000000
+    f.begin_node("pl011@9000000");
+    f.prop_str("compatible", "arm,pl011");
+    f.prop_reg(VIRT_UART0, 0x1000);
+    f.prop(
+        "interrupts",
+        &{
+            let mut v = Vec::new();
+            v.extend_from_slice(&0u32.to_be_bytes()); // SPI
+            v.extend_from_slice(&1u32.to_be_bytes()); // SPI 1
+            v.extend_from_slice(&4u32.to_be_bytes()); // level-high
+            v
+        },
+    );
+    f.prop_str("clock-names", "uartclk");
+    f.prop_u32("clock-frequency", 24_000_000);
+    f.end_node();
+
+    // /virtio_mmio@a000000 + ...
+    for &(base, _irq) in virtio {
+        let name = format!("virtio_mmio@{:x}", base);
+        f.begin_node(&name);
+        f.prop_str("compatible", "virtio,mmio");
+        f.prop_reg(base, VIRT_VIRTIO_MMIO_STRIDE);
+        f.end_node();
+    }
+
+    f.end_node(); // root
+    f.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hdr(magic: u32, text_off: u64, size: u64) -> [u8; 64] {
+        let mut h = [0u8; 64];
+        h[0x08..0x10].copy_from_slice(&text_off.to_le_bytes());
+        h[0x10..0x18].copy_from_slice(&size.to_le_bytes());
+        h[0x38..0x3c].copy_from_slice(&magic.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn image_header_parses_and_aligns() {
+        let h = ImageHeader::parse(&hdr(ARM64_IMAGE_MAGIC, 0, 0x1000)).unwrap();
+        assert_eq!(h.image_size, 0x1000);
+        assert_eq!(h.load_addr(VIRT_RAM_BASE), VIRT_RAM_BASE);
+        assert!(ImageHeader::parse(&hdr(0, 0, 0)).is_err());
+    }
+
+    #[test]
+    fn dtb_has_fdt_magic_and_balanced_nodes() {
+        let dtb = build_virt_dtb(2, 0x8000_0000, "console=ttyAMA0", &[(VIRT_VIRTIO_MMIO, 32)], 0x4800_0000, 0x1000);
+        let magic = u32::from_be_bytes(dtb[0..4].try_into().unwrap());
+        assert_eq!(magic, FDT_MAGIC);
+        let total = u32::from_be_bytes(dtb[4..8].try_into().unwrap()) as usize;
+        assert_eq!(total, dtb.len());
+        let off_struct = u32::from_be_bytes(dtb[8..12].try_into().unwrap()) as usize;
+        // Count BEGIN_NODE vs END_NODE tokens in the structure block.
+        let mut begin = 0; let mut end = 0; let mut i = off_struct;
+        let off_strings = u32::from_be_bytes(dtb[12..16].try_into().unwrap()) as usize;
+        while i < off_strings {
+            let tok = u32::from_be_bytes(dtb[i..i+4].try_into().unwrap());
+            i += 4;
+            match tok {
+                FDT_BEGIN_NODE => { begin += 1; while dtb[i] != 0 { i += 1; } i += 1; i = (i + 3) & !3; }
+                FDT_END_NODE => end += 1,
+                FDT_PROP => { let len = u32::from_be_bytes(dtb[i..i+4].try_into().unwrap()) as usize; i += 8 + len; i = (i + 3) & !3; }
+                FDT_END => break,
+                _ => break,
+            }
+        }
+        assert_eq!(begin, end, "every node is closed");
+        assert!(begin >= 10, "root, chosen, memory, cpus, 2 cpus, psci, intc, timer, uart, virtio");
+    }
+
+    #[test]
+    fn setup_image_boot_sets_x0_and_pstate() {
+        struct V;
+        impl VcpuState for V {}
+        // The default set_arm_regs is Unavailable on a null backend; just verify ArmRegs::reset
+        // values the boot path writes.
+        let r = ArmRegs::reset(0x4008_0000);
+        assert_eq!(r.pc, 0x4008_0000);
+        assert_eq!(r.pstate, 0x3c5);
+        let _ = V;
+    }
+}

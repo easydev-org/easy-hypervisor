@@ -70,7 +70,6 @@ pub(crate) use crate::arch::x86_64::boot::{
     PDE_START, PDPTE_START, PML4_START,
 };
 
-#[cfg(target_arch = "x86_64")]
 pub mod hv_regs {
     //! Compatibility alias: the x86_64 architectural register PODs now live in
     //! [`crate::arch::x86_64::regs`].
