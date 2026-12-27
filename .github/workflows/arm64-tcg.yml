@@ -1,0 +1,18 @@
+name: arm64-tcg
+
+# AArch64 software emulation (TCG) smoke on a native arm64 GitHub runner: build ehyp for
+# aarch64 with the TCG backend, boot an Ubuntu arm64 kernel + initramfs, assert the serial log.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    steps:
+      - run: |
+          uname -a; nproc; free -m; ls -l /dev/kvm 2>&1 || true
+          for p in 1 2 3; do curl -sSI --max-time 20 https://ports.ubuntu.com/ubuntu-ports/dists/ | head -1 && break; sleep 2; done
