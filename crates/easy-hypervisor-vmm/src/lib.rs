@@ -407,6 +407,10 @@ enum KernelFormat {
     /// UEFI: the vCPU is entered at the x86 reset vector and runs OVMF (the `pc` machine). No kernel
     /// is loaded by easy-hypervisor - the firmware finds and boots the disk.
     Uefi,
+    /// AArch64 Linux `Image` (magic `ARM\x64`): loaded at a 2 MiB-aligned RAM base, x0 = DTB address,
+    /// entered at EL1h with the MMU off. Produced by `arch::aarch64::boot`.
+    #[allow(dead_code)]
+    Image,
 }
 
 pub struct MicroVm {
@@ -966,7 +970,7 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
 /// which has no in-kernel PIT — so without it the TSC-deadline timer is armed against the wrong
 /// frequency and the idle vCPU never wakes.
 
-#[cfg(feature = "boot-bzimage")]
+#[cfg(all(feature = "boot-bzimage", target_arch = "x86_64"))]
 fn add_e820(
     params: &mut linux_loader::loader::bootparam::boot_params,
     addr: u64,

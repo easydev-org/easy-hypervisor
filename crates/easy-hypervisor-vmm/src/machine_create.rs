@@ -2,7 +2,9 @@
 
 #![allow(unused_imports)]
 mod build;
-use build::{build_pci_bridge, build_virtio_devices, load_kernel, VdevBundle};
+#[cfg(target_arch = "x86_64")]
+use build::load_kernel;
+use build::{build_pci_bridge, build_virtio_devices, VdevBundle};
 use crate::*;
 #[cfg(target_arch = "x86_64")]
 use crate::arch::x86_64::boot::{
@@ -112,7 +114,17 @@ impl MicroVm {
         let gpu_gsi = virtio_irq_base + 2;
 
         // 1. DETECT THE KERNEL FORMAT AND LOAD IT (named step; see load_kernel).
+        #[cfg(target_arch = "x86_64")]
         let (kernel_format, setup_header, pvh_entry) = load_kernel(config, kernel, &mem, mem_size)?;
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (config, kernel, &mem, mem_size);
+            return Err(VmmError::Load(
+                "direct kernel boot on non-x86_64 is not wired into this constructor yet".into(),
+            ));
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
 
         // = VIRTIO-MMIO DEVICES + TPM (one named step; see build_virtio_devices) =============
         #[allow(unused_variables)]
@@ -199,7 +211,12 @@ impl MicroVm {
         let entry_rip = match kernel_format {
             // create() (the microvm constructor) never produces Uefi; that is create_pc().
             KernelFormat::Uefi => unreachable!("microvm constructor produced Uefi format"),
-            #[cfg(feature = "boot-bzimage")]
+            KernelFormat::Image => {
+                return Err(VmmError::Load(
+                    "arm64 Image boot is only supported on aarch64 builds".into(),
+                ));
+            }
+            #[cfg(all(feature = "boot-bzimage", target_arch = "x86_64"))]
             KernelFormat::BzImage => {
                 // Zero page (boot_params) at 0x7000: setup header + loader tag + e820.
                 let mut params = linux_loader::loader::bootparam::boot_params {
@@ -246,7 +263,7 @@ impl MicroVm {
                 }
                 KERNEL_LOAD_ADDR + 0x200
             }
-            #[cfg(not(feature = "boot-bzimage"))]
+            #[cfg(not(all(feature = "boot-bzimage", target_arch = "x86_64")))]
             KernelFormat::BzImage => {
                 return Err(crate::device_support::missing("boot-bzimage", "a bzImage kernel"));
             }
@@ -261,6 +278,7 @@ impl MicroVm {
             KernelFormat::Multiboot => {
                 return Err(crate::device_support::missing("boot-multiboot", "a Multiboot kernel"));
             }
+            #[cfg(target_arch = "x86_64")]
             KernelFormat::Pvh => {
                 // Command line: zero-terminated ASCII, reachable below 1 MiB.
                 if !cmdline.is_empty() {
@@ -314,6 +332,12 @@ impl MicroVm {
                     "PVH boot params written"
                 );
                 pvh_entry.ok_or_else(|| VmmError::Load("PVH kernel has no entry point".into()))?
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            KernelFormat::Pvh => {
+                return Err(VmmError::Load(
+                    "PVH boot is only supported on x86_64 builds".into(),
+                ));
             }
         };
 
@@ -486,5 +510,7 @@ impl MicroVm {
             hid_queue: None,
         })
     }
+
+        }
 
 }

@@ -85,6 +85,7 @@ pub(crate) const EFER_LMA: u64 = 1 << 10;
 /// descriptor has limit 0xffff_ffff, a real TSS (limit 0x67), %rbx = hvm_start_info, and NO rsp
 /// (the guest sets up its own stack). This is the value-for-value PVH contract; the 32-bit stub in
 /// the kernel then switches itself to long mode.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn setup_pvh_boot(
     vcpu: &mut dyn X86VcpuState,
     mem: &(impl crate::hv::GuestMem + ?Sized),
@@ -182,6 +183,7 @@ pub(crate) fn setup_pvh_boot(
 /// vector: real mode, CS.base = 0xFFFF0000, CS.selector = 0xF000, EIP = 0xFFF0 (=> linear
 /// 0xFFFFFFF0), CR0 = 0 (PE=0), paging off, all data segments flat. This is exactly what a real
 /// x86 does out of reset, and it is how OVMF's reset stub (`jmp` into 32/64-bit setup) runs.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn setup_uefi_reset(vcpu: &mut dyn X86VcpuState) -> Result<(), VmmError> {
     let mut sregs = vcpu.get_sregs()?;
     // Real-mode code segment at the reset base with a 64 KiB limit.
@@ -243,6 +245,7 @@ pub(crate) fn setup_uefi_reset(vcpu: &mut dyn X86VcpuState) -> Result<(), VmmErr
 }
 
 #[cfg(feature = "boot-bzimage")]
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn setup_long_mode(vcpu: &mut dyn X86VcpuState, mem: &(impl crate::hv::GuestMem + ?Sized), rip: u64) -> Result<(), VmmError> {
     // = EXACTLY FIRECRACKER'S LinuxBoot sregs/regs (arch/x86_64/regs.rs) ==================
     // Identity-page [0,1GiB) with 2MiB pages.
@@ -302,6 +305,7 @@ pub(crate) fn setup_long_mode(vcpu: &mut dyn X86VcpuState, mem: &(impl crate::hv
 /// ELF32-PVH]) and returning the format plus the loader outputs the caller needs (the bzImage setup
 /// header, or the PVH/multiboot 32-bit entry point). Extracted from `create()` so the constructor reads
 /// as named steps; this is a self-contained ~190-line format-detection + load routine.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn load_kernel(
     config: &MachineConfig,
     kernel: &str,

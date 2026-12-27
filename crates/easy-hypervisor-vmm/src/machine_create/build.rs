@@ -3,6 +3,7 @@
 //! Kept in their own submodule so `machine_create.rs` stays under the file-size budget.
 
 use crate::*;
+#[cfg(target_arch = "x86_64")]
 pub(crate) use crate::arch::x86_64::boot::load_kernel;
 
 /// Assemble the q35 PCI host bridge from `config` (machine.pci): a modern virtio-pci-blk on 0:2.0, plus

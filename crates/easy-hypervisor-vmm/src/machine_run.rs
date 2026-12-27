@@ -729,6 +729,7 @@ impl MicroVm {
         // qemu additionally round-trips EVERY supported MSR, but that writes back the live host
         // IA32_TSC and can perturb TSC-deadline priming; ehyp follows Cloud Hypervisor and sets only
         // the explicit boot MSRs above.
+        #[cfg(target_arch = "x86_64")]
         match self.kernel_format {
             #[cfg(feature = "boot-bzimage")]
             KernelFormat::BzImage => crate::arch::x86_64::boot::setup_long_mode(&mut *x86_bsp, self.memory.as_ref(), self.entry_rip)?,
@@ -744,6 +745,14 @@ impl MicroVm {
                 return Err(crate::device_support::missing("boot-multiboot", "a Multiboot kernel"));
             }
             KernelFormat::Uefi => crate::arch::x86_64::boot::setup_uefi_reset(&mut *x86_bsp)?,
+            KernelFormat::Image => {
+                return Err(VmmError::Load("arm64 Image boot is only supported on aarch64 builds".into()));
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = &mut *x86_bsp;
+            return Err(VmmError::Load("x86 boot protocols are only supported on x86_64 builds".into()));
         }
         // = KVM_SET_LAPIC MUST COME AFTER SET_SREGS/SET_REGS (Cloud Hypervisor ordering) =====
         // CH set_state() does set_sregs BEFORE set_lapic because "SET_LAPIC must come after SET_SREGS,
