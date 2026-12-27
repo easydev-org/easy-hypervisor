@@ -378,6 +378,10 @@ impl VirtioEvioChannelCore {
         &self.ports
     }
 
+    pub fn port_ids(&self) -> Vec<u32> {
+        self.ports.keys().copied().collect()
+    }
+
     pub fn last_port_ack(&self) -> Option<(u32, i32)> {
         self.last_port_ack
     }
@@ -807,6 +811,9 @@ impl VirtioDevice for VirtioEvioChannelCore {
     }
     fn evio_port_remove(&mut self, port: u32) -> bool {
         self.port_remove(port)
+    }
+    fn evio_port_ids(&self) -> Vec<u32> {
+        self.port_ids()
     }
     fn needs_host_poll(&self) -> bool {
         true

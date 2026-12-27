@@ -126,6 +126,9 @@ pub trait VirtioDevice: Send {
     fn evio_port_remove(&mut self, _port: u32) -> bool {
         false
     }
+    fn evio_port_ids(&self) -> Vec<u32> {
+        Vec::new()
+    }
     /// Host-side device-specific control: change virtio-mem requested size (no-op for others).
     fn request_mem_size(&mut self, _size: u64) {}
     /// Host-side balloon control: ask the guest to return `pages` pages (virtio-balloon).
@@ -741,6 +744,9 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     }
     fn evio_port_remove(&mut self, port: u32) -> bool {
         self.inner.evio_port_remove(port)
+    }
+    fn evio_port_ids(&self) -> Vec<u32> {
+        self.inner.evio_port_ids()
     }
     fn set_irq_policy(&mut self, policy: IrqPolicy) {
         self.irq = policy;

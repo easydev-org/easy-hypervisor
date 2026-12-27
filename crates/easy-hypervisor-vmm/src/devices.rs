@@ -762,6 +762,52 @@ impl Devices {
             .unwrap_or_default()
     }
 
+    /// Phase H: register a network port on the stable virtio-net controller and announce
+    /// PORT_ADD on the evio-channel control plane.
+    pub fn evio_port_add(&mut self, port: u32, mac: [u8; 6]) -> Result<(), String> {
+        if port == 0 {
+            return Err("evio port id 0 is reserved for the default port".into());
+        }
+        let br = self.pci.as_mut().ok_or_else(|| "no PCI bus".to_string())?;
+        let chan = br
+            .slots
+            .iter_mut()
+            .find(|s| s.dev_obj.device_id() == 0x106a)
+            .ok_or_else(|| "no evio-channel PCI device".to_string())?;
+        if chan.dev_obj.evio_port_add(port, mac) {
+            Ok(())
+        } else {
+            Err("evio-channel control plane not negotiated or port already present".into())
+        }
+    }
+
+    /// Phase H: remove a network port and announce PORT_REMOVE.
+    pub fn evio_port_remove(&mut self, port: u32) -> Result<(), String> {
+        if port == 0 {
+            return Err("evio port id 0 is reserved".into());
+        }
+        let br = self.pci.as_mut().ok_or_else(|| "no PCI bus".to_string())?;
+        let chan = br
+            .slots
+            .iter_mut()
+            .find(|s| s.dev_obj.device_id() == 0x106a)
+            .ok_or_else(|| "no evio-channel PCI device".to_string())?;
+        if chan.dev_obj.evio_port_remove(port) {
+            Ok(())
+        } else {
+            Err(format!("evio port {port} not present"))
+        }
+    }
+
+    /// List evio network port ids registered on the evio-channel control plane.
+    pub fn evio_port_ids(&self) -> Vec<u32> {
+        self.pci
+            .as_ref()
+            .and_then(|br| br.slots.iter().find(|s| s.dev_obj.device_id() == 0x106a))
+            .map(|s| s.dev_obj.evio_port_ids())
+            .unwrap_or_default()
+    }
+
     /// Ask the guest to give back `pages` pages via virtio-balloon (no-op if balloon is disabled).
     /// This writes config `num_pages` and raises a config interrupt; the guest's balloon driver then
     /// inflates on its own. Drive it from a host loop / metrics threshold for memory overcommit.

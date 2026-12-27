@@ -654,6 +654,18 @@ fn launch_vm(req: &serde_json::Value) -> String {
     }
 }
 
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = s.split(|c| c == ':' || c == '-').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        mac[i] = u8::from_str_radix(p, 16).ok()?;
+    }
+    Some(mac)
+}
+
 pub(crate) fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String {
     let cmd = req.get("command").and_then(|c| c.as_str()).unwrap_or("");
     // ISOLATED LEADER MODE (the default `serve`): one leader, one or N supervised VM children keyed
@@ -693,6 +705,8 @@ pub(crate) fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value)
             | "restore"
             | "hotplug"
             | "add_disk"
+            | "evio_volume"
+            | "evio_port"
             | "hotunplug"
             | "remove_disk"
             | "inspect"
@@ -859,6 +873,44 @@ pub(crate) fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value)
                     let ids = dev.evio_volume_ids();
                     let list: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
                     ok(&format!(",\"volumes\":[{}]", list.join(",")))
+                }
+            }
+        }
+        "evio_port" => {
+            // Phase H: manage evio-net ports on the stable PCI controller.
+            // {"command":"evio_port","op":"add","id":N,"mac":"52:54:00:12:34:56"}
+            // {"command":"evio_port","op":"remove","id":N}
+            // {"command":"evio_port","op":"list"}
+            let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("list");
+            let mut dev = ctl.devices.lock().unwrap_or_else(|e| e.into_inner());
+            match op {
+                "add" => {
+                    let id = req.get("id").and_then(|v| v.as_u64()).map(|v| v as u32).unwrap_or_else(|| {
+                        dev.evio_port_ids().into_iter().max().unwrap_or(0).saturating_add(1)
+                    });
+                    let mac_s = req.get("mac").and_then(|v| v.as_str()).unwrap_or("");
+                    let mac = match parse_mac(mac_s) {
+                        Some(m) => m,
+                        None => return err("evio_port add needs mac like 52:54:00:12:34:56"),
+                    };
+                    match dev.evio_port_add(id, mac) {
+                        Ok(()) => ok(&format!(",\"port\":{id},\"mac\":\"{}\"", mac_s)),
+                        Err(e) => err(&format!("evio_port add: {e}")),
+                    }
+                }
+                "remove" => {
+                    let Some(id) = req.get("id").and_then(|v| v.as_u64()) else {
+                        return err("evio_port remove needs id");
+                    };
+                    match dev.evio_port_remove(id as u32) {
+                        Ok(()) => ok(&format!(",\"port\":{id},\"removed\":true")),
+                        Err(e) => err(&format!("evio_port remove: {e}")),
+                    }
+                }
+                _ => {
+                    let ids = dev.evio_port_ids();
+                    let list: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+                    ok(&format!(",\"ports\":[{}]", list.join(",")))
                 }
             }
         }

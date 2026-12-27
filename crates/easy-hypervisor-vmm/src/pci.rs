@@ -667,6 +667,9 @@ pub trait PciDeviceInfo: Send {
     fn evio_port_remove(&mut self, _port: u32) -> bool {
         false
     }
+    fn evio_port_ids(&self) -> Vec<u32> {
+        Vec::new()
+    }
     /// Host-side balloon control: ask the guest to return `pages` pages (virtio-balloon).
     fn request_inflate(&mut self, _pages: u32) {}
     /// Host-side input event (virtio-input).
