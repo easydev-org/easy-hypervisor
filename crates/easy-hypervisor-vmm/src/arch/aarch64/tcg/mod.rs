@@ -6,6 +6,7 @@
 //! GICv2 / PSCI / bus models are vendored from the MIT-licensed `ruvm` project (see
 //! `THIRD_PARTY_LICENSES.md`). `machine` implements the `hv` seam (`TcgAarch64` / `TcgVm` /
 //! `TcgVcpu`) and bridges every MMIO access into the shared `Devices` model (virtio-mmio, PL011).
+#![allow(dead_code, unreachable_pub)]
 
 pub mod bus;
 pub mod cpu;

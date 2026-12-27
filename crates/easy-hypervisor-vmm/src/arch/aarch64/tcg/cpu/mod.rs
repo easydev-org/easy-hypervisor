@@ -322,7 +322,6 @@ impl Aarch64 {
 
     /// Timers and interrupts, checked between instructions. Returns true if an IRQ was taken.
     #[inline(always)]
-    #[inline(always)]
     fn pre(&mut self, bus: &mut Bus) -> bool {
         if bus.clint.mtime >= self.timer_deadline {
             self.update_timers(bus);
@@ -622,7 +621,6 @@ impl Aarch64 {
 
     /// `decode_bitmasks` through a small direct-mapped cache (logical immediates and
     /// bitfield moves decode the same few patterns over and over).
-    #[inline(always)]
     #[inline(always)]
     fn cached_bitmasks(&mut self, n: u32, imms: u32, immr: u32, immediate: bool, datasize: u32) -> Option<(u64, u64)> {
         bitmasks_cached(n, imms, immr, immediate, datasize)
