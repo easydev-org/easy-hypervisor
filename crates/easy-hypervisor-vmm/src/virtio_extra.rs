@@ -592,6 +592,20 @@ pub(crate) fn build_pci_extra_with_tap(
         }
         #[cfg(not(feature = "dev-virtio-balloon"))]
         "virtio-balloon" => Err(crate::device_support::missing("dev-virtio-balloon", "virtio-balloon")),
+        #[cfg(feature = "dev-virtio-input")]
+        "virtio-input" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
+            crate::virtio_input::VirtioInput::new(crate::virtio_input::InputKind::Keyboard, gsi),
+            gsi,
+        ))),
+        #[cfg(not(feature = "dev-virtio-input"))]
+        "virtio-input" => Err(crate::device_support::missing("dev-virtio-input", "virtio-input")),
+        #[cfg(feature = "dev-virtio-input")]
+        "virtio-input-tab" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
+            crate::virtio_input::VirtioInput::new(crate::virtio_input::InputKind::Tablet, gsi),
+            gsi,
+        ))),
+        #[cfg(not(feature = "dev-virtio-input"))]
+        "virtio-input-tab" => Err(crate::device_support::missing("dev-virtio-input", "virtio-input")),
         #[cfg(feature = "dev-virtio-rng")]
         "virtio-rng" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
             crate::virtio_rng::VirtioRngCore::new(),

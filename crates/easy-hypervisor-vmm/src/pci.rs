@@ -646,6 +646,8 @@ pub trait PciDeviceInfo: Send {
     fn request_mem_size(&mut self, _size: u64) {}
     /// Host-side balloon control: ask the guest to return `pages` pages (virtio-balloon).
     fn request_inflate(&mut self, _pages: u32) {}
+    /// Host-side input event (virtio-input).
+    fn push_input_event(&mut self, _ev: crate::input::InputEvent) {}
     /// Host-side balloon control: ask the guest to report free pages (FREE_PAGE_HINT).
     fn request_free_page_hint(&mut self) {}
     /// Pages currently ballooned (virtio-balloon `actual`).

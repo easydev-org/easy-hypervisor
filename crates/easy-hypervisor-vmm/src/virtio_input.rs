@@ -17,6 +17,86 @@ use crate::hv::GuestMem;
 
 use crate::virtio_ring::{self, Ring, QUEUE_MAX};
 use crate::virtio_mmio;
+// ---- generic virtio-pci device (VirtioDevice) ---------------------------------------------
+
+impl crate::virtio_core::VirtioDevice for VirtioInput {
+    fn device_id(&self) -> u32 {
+        DEVICE_ID_INPUT
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        self.device_features(sel)
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        *out = self.config_bytes_inner();
+    }
+    fn config_write(&mut self, off: u64, data: &[u8]) {
+        match off {
+            0 => {
+                if let Some(b) = data.first() {
+                    self.cfg_select = *b;
+                }
+            }
+            1 => {
+                if let Some(b) = data.first() {
+                    self.cfg_subsel = *b;
+                }
+            }
+            _ => {}
+        }
+    }
+    fn queues(&self) -> &[crate::virtio_ring::Ring] {
+        std::slice::from_ref(&self.ring)
+    }
+    fn queues_mut(&mut self) -> &mut [crate::virtio_ring::Ring] {
+        std::slice::from_mut(&mut self.ring)
+    }
+    fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
+        if qidx == 0 {
+            self.flush_events(mem)
+        } else {
+            false
+        }
+    }
+    fn reset(&mut self) {
+        self.ring = crate::virtio_ring::Ring::new();
+        self.last_avail = 0;
+        self.cfg_select = 0;
+        self.cfg_subsel = 0;
+    }
+    fn push_input_event(&mut self, ev: crate::virtio_input::InputEvent) {
+        self.pending.push_back(ev);
+    }
+    fn needs_host_poll(&self) -> bool {
+        true
+    }
+    fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
+        self.flush_events(mem)
+    }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        w.bytes(&self.ring.snapshot_bytes());
+        w.u8(self.cfg_select);
+        w.u8(self.cfg_subsel);
+        w.u16(self.last_avail);
+        w.bool(self.irq_pending);
+        w.bool(self.deassert);
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        let Some(qb) = r.bytes() else { return false; };
+        if !self.ring.restore_bytes(qb) { return false; }
+        let (Some(cs), Some(csub), Some(la), Some(irq), Some(de)) =
+            (r.u8(), r.u8(), r.u16(), r.bool(), r.bool()) else { return false; };
+        self.cfg_select = cs;
+        self.cfg_subsel = csub;
+        self.last_avail = la;
+        self.irq_pending = irq;
+        self.deassert = de;
+        true
+    }
+}
+
 #[cfg(test)]
 use crate::virtio_mmio::{CONFIG_SPACE, QUEUE_DESC_LOW, QUEUE_DEVICE_LOW, QUEUE_DRIVER_LOW, QUEUE_NUM, QUEUE_READY, QUEUE_SEL, STATUS};
 use crate::virtio_dev::MmioVirtio;
@@ -433,23 +513,6 @@ fn event_bytes(e: &InputEvent) -> [u8; 8] {
     b[2..4].copy_from_slice(&e.code.to_le_bytes());
     b[4..8].copy_from_slice(&e.value.to_le_bytes());
     b
-}
-
-
-impl crate::virtio_mmio::DevInfo for VirtioInput {
-    fn device_id(&self) -> u32 {
-        DEVICE_ID_INPUT
-    }
-    fn vendor_id(&self) -> u32 {
-        // virtio-input's real vendor; matches qemu's virtio devices (0x1af4).
-        VENDOR
-    }
-    fn features_word(&self, sel: u32) -> u32 {
-        self.device_features(sel)
-    }
-    fn config_bytes(&self, out: &mut Vec<u8>) {
-        *out = self.config_bytes_inner();
-    }
 }
 
 

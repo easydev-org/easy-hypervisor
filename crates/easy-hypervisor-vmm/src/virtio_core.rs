@@ -106,6 +106,8 @@ pub trait VirtioDevice: Send {
     fn request_mem_size(&mut self, _size: u64) {}
     /// Host-side balloon control: ask the guest to return `pages` pages (virtio-balloon).
     fn request_inflate(&mut self, _pages: u32) {}
+    /// Host-side input event (virtio-input).
+    fn push_input_event(&mut self, _ev: crate::input::InputEvent) {}
     /// Host-side balloon control: ask the guest to report free pages (FREE_PAGE_HINT).
     fn request_free_page_hint(&mut self) {}
     /// Pages currently ballooned (virtio-balloon `actual`).
@@ -820,6 +822,9 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     }
     fn balloon_actual(&self) -> u32 {
         self.inner.balloon_actual()
+    }
+    fn push_input_event(&mut self, ev: crate::input::InputEvent) {
+        self.inner.push_input_event(ev);
     }
     fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
         self.inner.mem_status()

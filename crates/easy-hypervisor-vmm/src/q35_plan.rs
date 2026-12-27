@@ -291,6 +291,7 @@ impl Q35Layout {
                 let static_name: &'static str = match name {
                     "virtio-rng" => "virtio-rng",
                     "virtio-balloon" => "virtio-balloon",
+                    "virtio-input" => "virtio-input",
                     "virtio-serial" => "virtio-serial",
                     "virtio-vsock" => "virtio-vsock",
                     "virtio-9p" => "virtio-9p",
@@ -312,6 +313,28 @@ impl Q35Layout {
                     virtio_scsi_queues = config.virtio.scsi.queues;
                 }
                 virtio_extra.push((static_name, Placement::new(0, slot, 0), gsi));
+                // virtio-input is a keyboard + tablet pair: place the tablet at the next slot.
+                if static_name == "virtio-input" {
+                    let mut slot2 = slot + 1;
+                    while slot2 == SLOT_XHCI || slot2 == SLOT_SPARE || slot2 == SLOT_SPARE2 {
+                        slot2 += 1;
+                    }
+                    if slot2 < SLOT_VIRTIO_EXTRA_START
+                        || slot2 >= SLOT_VIRTIO_EXTRA_START + VIRTIO_EXTRA_SLOTS
+                    {
+                        return Err(VmmError::Load(format!(
+                            "no free PCI slot for virtio-input tablet (reserved extra virtio slots are 9..={})",
+                            SLOT_VIRTIO_EXTRA_START + VIRTIO_EXTRA_SLOTS - 1
+                        )));
+                    }
+                    let gsi2 = gsi + 1;
+                    plan.place_intx("virtio-input-tab", Placement::new(0, slot2, 0), gsi2)?;
+                    virtio_extra.push(("virtio-input-tab", Placement::new(0, slot2, 0), gsi2));
+                    // Keep the auto-slot cursor past the tablet so later devices do not collide.
+                    if next_auto <= slot2 {
+                        next_auto = slot2 + 1;
+                    }
+                }
             }
         }
         if !config.irq.allow_intx() {

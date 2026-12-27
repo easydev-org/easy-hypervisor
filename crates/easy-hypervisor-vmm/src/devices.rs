@@ -1298,6 +1298,12 @@ impl Devices {
                 for (_, d) in self.virtio.iter_mut() {
                     d.push_input(ev.clone());
                 }
+                #[cfg(feature = "dev-virtio-input")]
+                if let Some(br) = self.pci.as_mut() {
+                    for slot in br.slots.iter_mut() {
+                        slot.dev_obj.push_input_event(ev.clone());
+                    }
+                }
             }
             #[cfg(feature = "dev-virtio-input")]
             if have_input {
@@ -1307,6 +1313,19 @@ impl Devices {
             }
             #[cfg(not(feature = "dev-virtio-input"))]
             let _ = have_input;
+            // Flush any queued events on PCI virtio-input devices every loop (keyboard + tablet).
+            #[cfg(feature = "dev-virtio-input")]
+            if let Some(br) = self.pci.as_mut() {
+                let mem = ctx.memory.clone();
+                for si in 0..br.slots.len() {
+                    let is_input = br.slots[si].dev_obj.device_id() == 0x1052;
+                    if !is_input {
+                        continue;
+                    }
+                    let view = Self::pci_slot_dma_view(br, si, &mem);
+                    let _ = br.slots[si].dev_obj.poll_net_dma(&view);
+                }
+            }
         }
         // COM1 serial IRQ (GSI4): level line driven by the UART model's irq flag; lowered when the
         // guest reads IIR. inject_irq is idempotent on a steady level.
