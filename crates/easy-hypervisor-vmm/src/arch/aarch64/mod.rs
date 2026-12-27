@@ -15,3 +15,4 @@ pub mod snapshot;
 
 #[cfg(all(target_arch = "aarch64", unix))]
 pub mod kvm;
+pub mod tcg;

@@ -800,6 +800,14 @@ impl Devices {
     /// the device deasserts), so a level re-asserted every loop does not storm the guest. This replaces
     /// the four hand-written copies of the same logic that used to live at each device site.
     pub(crate) fn inject_irq(&mut self, gsi: u32, level: bool, ctx: &DevCtx) {
+        // AArch64 `virt`: a device line number is a GIC SPI (PL011 = 1, virtio slot i = 16+i).
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = ctx.vm.set_arm_irq_line(0, crate::hv::ARM_IRQ_TYPE_SPI, gsi, level);
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
         // EHYP_IRQ_STATS diagnostic (unchanged).
         if level && crate::envcfg::irq_stats() {
             use std::sync::{Mutex, OnceLock};
@@ -883,6 +891,7 @@ impl Devices {
         } else if idx < self.level_asserted.len() && self.level_asserted[idx] {
             self.level_asserted[idx] = false;
             let _ = ctx.vm.set_irq_line(gsi, false);
+        }
         }
     }
 
@@ -1135,7 +1144,12 @@ impl Devices {
                 q.drain(..).collect()
             };
             if !incoming.is_empty() {
+                #[cfg(target_arch = "x86_64")]
                 self.x86_mut().uart.enqueue_input(&incoming);
+                #[cfg(not(target_arch = "x86_64"))]
+                if let Some(u) = self.arm_uart.as_mut() {
+                    u.enqueue_input(&incoming);
+                }
             }
         }
         // ASYNC virtio-blk: reap any io_uring completions that finished since the last loop, post their
@@ -1153,9 +1167,12 @@ impl Devices {
         // to the PIT control port (0x43) — the observed NetBSD freeze. Linux/FreeBSD use TSC/LAPIC
         // for delay and are unaffected. Under split there is no in-kernel PIT, so this userspace
         // model is the only source of IRQ0.
-        self.advance_pit(ctx);
-        self.advance_rtc(ctx);
-        self.advance_hpet(ctx);
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.advance_pit(ctx);
+            self.advance_rtc(ctx);
+            self.advance_hpet(ctx);
+        }
         // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off).
         #[cfg(all(feature = "dev-tpm", unix))]
         if let Some(t) = self.tpm.as_mut() {
@@ -1277,6 +1294,7 @@ impl Devices {
         }
         // COM1 serial IRQ (GSI4): level line driven by the UART model's irq flag; lowered when the
         // guest reads IIR. inject_irq is idempotent on a steady level.
+        #[cfg(target_arch = "x86_64")]
         {
             let want = self.x86_ref().uart_irq.load(std::sync::atomic::Ordering::Relaxed);
             self.inject_irq(4, want, ctx);
@@ -1305,15 +1323,40 @@ impl Devices {
         // its base to a slot -> GSI (virtio_irq_base + slot) and inject via the single primitive.
         let vbase = ctx.virtio_irq_base;
         let mmio_base = crate::VIRTIO_MMIO_BASE;
+        #[cfg(target_arch = "x86_64")]
         let slot_of = |base: u64| ((base.wrapping_sub(mmio_base)) / crate::virtio_dev::VIRTIO_MMIO_WINDOW) as u32;
+        #[cfg(not(target_arch = "x86_64"))]
+        let slot_of = |_base: u64| 0u32;
         // No per-exit heap allocation: collect into a stack array (bounded by the device count)
         // instead of a fresh Vec every exit. With <=16 virtio-mmio devices this is fully inline;
         // the rare overflow falls back to applying immediately.
         let mut edges = [(0u32, false, false); 24];
         let mut nedges = 0usize;
         let mut spill: Vec<(u32, bool, bool)> = Vec::new();
+        #[cfg(target_arch = "x86_64")]
         for (base, d) in self.virtio.iter_mut() {
             let gsi = vbase + slot_of(*base);
+            if d.take_worker_irq() {
+                if nedges < edges.len() {
+                    edges[nedges] = (gsi, true, false);
+                    nedges += 1;
+                } else {
+                    spill.push((gsi, true, false));
+                }
+            }
+            let (pending, deassert) = d.irq_state();
+            if pending || deassert {
+                if nedges < edges.len() {
+                    edges[nedges] = (gsi, pending, deassert);
+                    nedges += 1;
+                } else {
+                    spill.push((gsi, pending, deassert));
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        for (slot, (_base, d)) in self.virtio.iter_mut().enumerate() {
+            let gsi = vbase + slot as u32;
             if d.take_worker_irq() {
                 if nedges < edges.len() {
                     edges[nedges] = (gsi, true, false);
@@ -1340,6 +1383,8 @@ impl Devices {
             }
         }
 
+        #[cfg(target_arch = "x86_64")]
+        {
         // ---- PCI INTx delivery -------------------------------------------------------
         // Two models, one dispatch:
         //   * PIRQ (pc machines): each device's INTx pin swizzles onto a south-bridge PIRQ line
@@ -1444,6 +1489,7 @@ impl Devices {
         // vector while the guest may be parked in HLT with no BAR write in flight; without draining
         // here that MSI sat in pending_msi until the guest's NEXT MMIO exit, so an idle guest never
         // saw its RX completion (OpenBSD's dhcpleased ignored ~7/8 OFFERs and re-DISCOVERed).
+        }
         self.drain_pci_msi(ctx);
     }
 }

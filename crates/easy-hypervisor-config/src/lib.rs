@@ -46,6 +46,8 @@ pub enum MachineKind {
     Microvm,
     #[serde(rename = "firecracker")]
     Firecracker,
+    /// AArch64 `virt` machine: RAM at 0x4000_0000, GIC, PL011, virtio-mmio, direct Linux Image boot.
+    Virt,
 }
 
 impl MachineKind {
@@ -53,9 +55,9 @@ impl MachineKind {
     pub fn is_pc(&self) -> bool {
         matches!(self, MachineKind::Q35 | MachineKind::I440fx)
     }
-    /// True for the direct-kernel personalities (microvm / firecracker).
+    /// True for the direct-kernel personalities (microvm / firecracker / virt).
     pub fn is_direct(&self) -> bool {
-        matches!(self, MachineKind::Microvm | MachineKind::Firecracker)
+        matches!(self, MachineKind::Microvm | MachineKind::Firecracker | MachineKind::Virt)
     }
     /// True for the qemu `-machine pc` chipset personality.
     pub fn is_i440fx(&self) -> bool {
@@ -158,6 +160,9 @@ pub enum HypervisorKind {
     Easyos,
     /// Windows Hypervisor Platform (WHPX) on Windows 10/11 / Server 2019+.
     Whpx,
+    /// Pure-software AArch64 interpreter (TCG). No host hypervisor or `/dev/kvm` needed; used for
+    /// AArch64 guests on hosts without an arm64 KVM/arm hardware (CI runners, x86_64 hosts).
+    Tcg,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1182,12 +1187,24 @@ impl VirtioConfig {
     }
 }
 
+/// Guest CPU architecture. Defaults to x86_64 so every existing config is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Arch {
+    #[default]
+    X86_64,
+    Aarch64,
+}
+
 /// The whole machine description.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineConfig {
     #[serde(default)]
     pub machine: MachineKind,
+    /// Guest CPU architecture (x86_64 | aarch64). Defaults to x86_64.
+    #[serde(default)]
+    pub arch: Arch,
     /// Hypervisor backend (`kvm` default, or `easyos` on the easyos target). Every other field is
     /// backend-neutral; this selects which `hv::Hypervisor` implementation the VMM opens.
     #[serde(default)]
@@ -1718,6 +1735,17 @@ impl MachineConfig {
             anyhow::bail!("vcpus={} is outside 1..=64", self.vcpus);
         }
         match self.machine {
+            MachineKind::Virt => {
+                if self.kernel.is_none() {
+                    anyhow::bail!("a virt (AArch64) machine needs `kernel` (the arm64 Image it boots directly)");
+                }
+                if self.firmware.is_some() {
+                    anyhow::bail!("a virt machine boots a kernel directly; `firmware` is for the PC machines");
+                }
+                if self.pci {
+                    anyhow::bail!("a virt (AArch64) machine has no PCI/PCIe bus; `pci` must be false");
+                }
+            }
             MachineKind::Microvm => {
                 if self.kernel.is_none() {
                     anyhow::bail!("a microvm needs `kernel` (the image it boots directly)");
@@ -1949,7 +1977,7 @@ impl MachineConfig {
                     cfg.irqchip = Irqchip::Kernel;
                 }
             }
-            MachineKind::Microvm => {}
+            MachineKind::Microvm | MachineKind::Virt => {}
             MachineKind::Firecracker => {
                 // Firecracker ABI: no PCI, no ACPI, in-kernel irqchip.
                 if raw.get("pci").is_none() {

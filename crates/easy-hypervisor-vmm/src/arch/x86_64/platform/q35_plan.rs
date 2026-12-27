@@ -353,6 +353,7 @@ mod tests {
 
     fn cfg(disks: Vec<Disk>, display: Option<DisplayDevice>, controller: StorageController) -> MachineConfig {
         MachineConfig {
+            arch: easy_hypervisor_config::Arch::X86_64,
             machine: MachineKind::Q35,
             hypervisor: Default::default(),
             memory_mib: 1024,

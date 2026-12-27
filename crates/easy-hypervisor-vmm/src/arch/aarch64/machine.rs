@@ -30,6 +30,7 @@ pub(crate) fn load_image_and_dtb(
     mem_size: u64,
     vcpus: u32,
     virtio: &[(u64, u32)],
+    gicv3: bool,
 ) -> Result<(u64, u64), VmmError> {
     let image = std::fs::read(kernel)
         .map_err(|e| VmmError::Load(format!("read {kernel}: {e}")))?;
@@ -58,7 +59,7 @@ pub(crate) fn load_image_and_dtb(
         return Err(VmmError::Load("not enough RAM for the DTB".into()));
     }
     let bootargs = config.cmdline.clone().unwrap_or_default();
-    let dtb = build_virt_dtb(vcpus, mem_size, &bootargs, virtio, dtb_addr, dtb_max);
+    let dtb = build_virt_dtb(vcpus, mem_size, &bootargs, virtio, dtb_addr, dtb_max, gicv3);
     mem.write_slice(&dtb, GuestAddress(dtb_addr))
         .map_err(|e| VmmError::Memory(format!("load DTB: {e}")))?;
     tracing::info!(
@@ -115,11 +116,13 @@ impl MicroVm {
             .unwrap_or_else(|e| e.into_inner())
             .push((0, VIRT_RAM_BASE, mem_size));
 
+        // GIC interrupt ids: SPIs start at 32; virtio-mmio slot i uses SPI 16+i (GIC id 48+i),
+        // matching qemu's `virt` machine layout.
         let mut virtio_irqs: Vec<(u64, u32)> = Vec::new();
         for i in 0..VIRT_VIRTIO_MMIO_COUNT.min(8) {
             virtio_irqs.push((
                 VIRT_VIRTIO_MMIO + i * VIRT_VIRTIO_MMIO_STRIDE,
-                32 + i as u32,
+                48 + i as u32,
             ));
         }
         let (entry, dtb_addr) = load_image_and_dtb(
@@ -129,6 +132,7 @@ impl MicroVm {
             mem_size,
             config.vcpus.max(1) as u32,
             &virtio_irqs,
+            config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg,
         )?;
 
         // Serial sink: the PL011 writes to the configured serial log (the same SharedSink the x86
@@ -140,7 +144,7 @@ impl MicroVm {
             .map(|f| Arc::new(std::sync::Mutex::new(f)));
         let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
         let serial_rx_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let uart = Pl011::new(crate::arch::aarch64::boot::VIRT_UART0, 1, serial.clone());
+        let uart = Pl011::new(crate::arch::aarch64::boot::VIRT_UART0, 33, serial.clone()); // GIC ID 33 = SPI 1
         let virtio = build_arm_virtio(config, &mem, &virtio_irqs)?;
         let devices = Devices {
             serial: serial.clone(),
@@ -189,7 +193,7 @@ impl MicroVm {
             _fw_memory: None,
             fw_vars_path: None,
             split_irqchip: false,
-            virtio_irq_base: 32,
+            virtio_irq_base: 48,
             ecam_base: 0,
             kernel_format: KernelFormat::Image,
             entry_rip: entry,
@@ -211,7 +215,7 @@ impl MicroVm {
                 vm: vm_arc.clone(),
                 memory: mem_arc,
                 split_irqchip: false,
-                virtio_irq_base: 32,
+                virtio_irq_base: 48,
                 ecam_base: 0,
                 ctl: ctl.clone(),
             },

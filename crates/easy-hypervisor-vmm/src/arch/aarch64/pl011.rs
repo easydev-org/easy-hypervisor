@@ -88,7 +88,7 @@ impl Pl011 {
     }
 
     fn mis(&self) -> u32 {
-        self.ris & self.imsc
+        (self.ris | INT_TX) & self.imsc
     }
 
     fn refresh_irq(&mut self) {

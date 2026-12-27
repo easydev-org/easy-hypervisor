@@ -204,6 +204,7 @@ pub fn build_virt_dtb(
     virtio: &[(u64, u32)],
     dtb_load: u64,
     dtb_size: u64,
+    gicv3: bool,
 ) -> Vec<u8> {
     let mut f = FdtBuilder::new();
     f.reserve(dtb_load, dtb_size);
@@ -250,22 +251,34 @@ pub fn build_virt_dtb(
     f.prop_u32("system_reset", 0x8400_0009);
     f.end_node();
 
-    // /intc (GICv3)
+    // /intc: GICv3 (KVM, in-kernel vgic) or GICv2 (TCG interpreter model; dist @0x8000000,
+    // CPU interface @0x8010000).
     f.begin_node("intc@8000000");
-    f.prop_str("compatible", "arm,gic-v3");
     f.prop_u32("#interrupt-cells", 3);
     f.prop_u32("#address-cells", 0);
     f.prop_empty("interrupt-controller");
-    f.prop_reg(VIRT_GIC_DIST, 0x1_0000);
-    f.prop("reg", &{
-        let mut v = Vec::new();
-        v.extend_from_slice(&VIRT_GIC_DIST.to_be_bytes());
-        v.extend_from_slice(&0x1_0000u64.to_be_bytes());
-        v.extend_from_slice(&VIRT_GIC_REDIST.to_be_bytes());
-        v.extend_from_slice(&VIRT_GIC_REDIST_SIZE.to_be_bytes());
-        v
-    });
-    f.prop("ranges", &[]);
+    if gicv3 {
+        f.prop_str("compatible", "arm,gic-v3");
+        f.prop("reg", &{
+            let mut v = Vec::new();
+            v.extend_from_slice(&VIRT_GIC_DIST.to_be_bytes());
+            v.extend_from_slice(&0x1_0000u64.to_be_bytes());
+            v.extend_from_slice(&VIRT_GIC_REDIST.to_be_bytes());
+            v.extend_from_slice(&VIRT_GIC_REDIST_SIZE.to_be_bytes());
+            v
+        });
+        f.prop("ranges", &[]);
+    } else {
+        f.prop_str("compatible", "arm,cortex-a15-gic");
+        f.prop("reg", &{
+            let mut v = Vec::new();
+            v.extend_from_slice(&VIRT_GIC_DIST.to_be_bytes());
+            v.extend_from_slice(&0x1_0000u64.to_be_bytes());
+            v.extend_from_slice(&(VIRT_GIC_DIST + 0x1_0000).to_be_bytes());
+            v.extend_from_slice(&0x1_0000u64.to_be_bytes());
+            v
+        });
+    }
     f.end_node();
 
     // /timer (architected generic timer, PPIs 13/14/11/10)
@@ -304,12 +317,17 @@ pub fn build_virt_dtb(
     f.prop_u32("clock-frequency", 24_000_000);
     f.end_node();
 
-    // /virtio_mmio@a000000 + ...
-    for &(base, _irq) in virtio {
+    // /virtio_mmio@a000000 + ...: GIC SPI `irq` (GIC interrupt id = irq; SPIs start at 32).
+    for &(base, irq) in virtio {
         let name = format!("virtio_mmio@{:x}", base);
         f.begin_node(&name);
         f.prop_str("compatible", "virtio,mmio");
         f.prop_reg(base, VIRT_VIRTIO_MMIO_STRIDE);
+        let mut intr = Vec::new();
+        intr.extend_from_slice(&0u32.to_be_bytes()); // SPI
+        intr.extend_from_slice(&(irq.saturating_sub(32)).to_be_bytes()); // GIC id -> SPI number
+        intr.extend_from_slice(&4u32.to_be_bytes()); // level-high
+        f.prop("interrupts", &intr);
         f.end_node();
     }
 
@@ -339,7 +357,7 @@ mod tests {
 
     #[test]
     fn dtb_has_fdt_magic_and_balanced_nodes() {
-        let dtb = build_virt_dtb(2, 0x8000_0000, "console=ttyAMA0", &[(VIRT_VIRTIO_MMIO, 32)], 0x4800_0000, 0x1000);
+        let dtb = build_virt_dtb(2, 0x8000_0000, "console=ttyAMA0", &[(VIRT_VIRTIO_MMIO, 48)], 0x4800_0000, 0x1000, true);
         let magic = u32::from_be_bytes(dtb[0..4].try_into().unwrap());
         assert_eq!(magic, FDT_MAGIC);
         let total = u32::from_be_bytes(dtb[4..8].try_into().unwrap()) as usize;

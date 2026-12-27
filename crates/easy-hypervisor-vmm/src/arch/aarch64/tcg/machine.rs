@@ -1,0 +1,448 @@
+//! TCG `hv` backend for AArch64: [`TcgAarch64`] (the `Hypervisor`), [`TcgVm`], [`TcgVcpu`].
+//!
+//! The A64 interpreter (`cpu::Aarch64` over `bus::Bus`) executes instructions natively in Rust with
+//! a software MMU, GICv2 and generic timer. The VMM's devices (virtio-mmio, PL011) live outside the
+//! interpreter's bus: whenever the guest touches an address that is not RAM / GIC / timer, `Bus`
+//! records an [`MmioExit`] and returns a bus fault. `TcgVcpu::run_owned` then reports an
+//! `OwnedExit::MmioRead`/`MmioWrite` to the shared device dispatch (`Devices::handle_exit`), and
+//! on the next `run_owned` it feeds the serviced bytes back into the interpreter's `pending_read`
+//! latch (or skips the already-serviced store via `pending_write`).
+//!
+//! RAM is borrowed zero-copy from the VMM's `GuestMemoryMmap` (the same `Arc<GuestMemoryMmap>` the
+//! device model DMAs into), so virtio completions are visible to the guest immediately.
+//!
+//! AArch64 `virt` interrupts: GICv2 at 0x0800_0000 (distributor + CPU interface); the interpreter
+//! drives the architected timer PPIs into the GIC itself, while device SPIs (PL011 = SPI 1,
+//! virtio-mmio slot i = SPI 32+i) are applied by [`TcgVm::set_line`] via the shared GIC state.
+//!
+//! PSCI (HVC) is handled inside the interpreter (`psci::call`); `CPU_ON` writes a start request into
+//! the shared per-CPU control block, which the target vCPU picks up at the top of its next
+//! `run_owned`.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::bus::{Bus, CpuCtl};
+use super::cpu::Aarch64;
+use super::gic::Gic;
+use super::{Cpu, MAX_CPUS};
+use crate::arch::arm_types::ArmRegs;
+use crate::hv::{
+    Exit, HvError, Hypervisor, MemorySlot, OwnedExit, Vcpu, VcpuDebug, VcpuState, Vm,
+    ARM_IRQ_TYPE_PPI, ARM_IRQ_TYPE_SGI, ARM_IRQ_TYPE_SPI,
+};
+
+/// GICv2 distributor + CPU interface window on the `virt` machine.
+pub const GIC_BASE: u64 = 0x0800_0000;
+
+/// Shared state of one emulated VM.
+pub(crate) struct TcgShared {
+    pub ram_base: u64,
+    pub ram_len: usize,
+    pub ncpu: usize,
+    /// Pipeline BSP for secondary vCPUs (PSCI CPU_ON).
+    pub ctl: Mutex<Vec<CpuCtl>>,
+    /// GICv2 state, shared by every vCPU (levels set by devices; CPU interface banked per CPU).
+    pub gic: Mutex<Gic>,
+    /// Pending SPI levels (GIC id >= 32), re-applied to each vCPU's GIC copy when its GIC is
+    /// synced from the shared one.
+    pub spi_levels: Mutex<[bool; 128]>,
+    /// Board time (generic timer counter) shared by all vCPUs.
+    pub mtime: AtomicU64,
+    /// PSCI SYSTEM_OFF / RESET observed.
+    pub stop: AtomicBool,
+    pub reset: AtomicBool,
+    /// Host address + length of the guest RAM region (set by `set_memory_slot`).
+    pub ram: Mutex<Option<(usize, usize)>>,
+}
+
+/// The TCG `Hypervisor`: software emulation, no host hypervisor needed.
+#[derive(Default)]
+pub struct TcgAarch64;
+
+impl TcgAarch64 {
+    pub fn open() -> Result<Self, HvError> {
+        Ok(TcgAarch64)
+    }
+    pub fn open_with_mperf(_mperf_fix: bool) -> Result<Self, HvError> {
+        Ok(TcgAarch64)
+    }
+}
+
+impl Hypervisor for TcgAarch64 {
+    fn name(&self) -> &'static str {
+        "tcg"
+    }
+    fn create_vm(&self, mem_bytes: u64) -> Result<Box<dyn Vm>, HvError> {
+        let ncpu = 1;
+        Ok(Box::new(TcgVm {
+            shared: Arc::new(TcgShared {
+                ram_base: crate::arch::aarch64::boot::VIRT_RAM_BASE,
+                ram_len: mem_bytes as usize,
+                ncpu,
+                ctl: Mutex::new(vec![CpuCtl::default(); MAX_CPUS]),
+                gic: Mutex::new(Gic::new(MAX_CPUS)),
+                spi_levels: Mutex::new([false; 128]),
+                mtime: AtomicU64::new(0),
+                stop: AtomicBool::new(false),
+                reset: AtomicBool::new(false),
+                ram: Mutex::new(None),
+            }),
+            vcpus: AtomicU32::new(0),
+        }))
+    }
+    fn max_vcpus(&self) -> i32 {
+        MAX_CPUS as i32
+    }
+    fn max_vcpu_id(&self) -> i32 {
+        MAX_CPUS as i32 - 1
+    }
+}
+
+/// A TCG emulated VM.
+pub struct TcgVm {
+    pub(crate) shared: Arc<TcgShared>,
+    vcpus: AtomicU32,
+}
+
+impl TcgVm {
+    /// Drive a device interrupt line: SPIs (`irq_type == SPI`) apply to all CPUs; PPIs/SGIs are
+    /// banked and target `vcpu`.
+    pub fn set_line(&self, vcpu: u32, irq_type: u32, num: u32, level: bool) -> Result<(), HvError> {
+        // `num` is the GIC interrupt ID: SPI n is GIC 32+n (PL011 = 33, virtio slot i = 48+i).
+        let gic_id = match irq_type {
+            ARM_IRQ_TYPE_SPI => num,
+            ARM_IRQ_TYPE_PPI | ARM_IRQ_TYPE_SGI => num,
+            _ => return Err(HvError::Backend(format!("bad irq type {irq_type}"))),
+        };
+        if gic_id >= 128 {
+            return Err(HvError::Backend(format!("GIC id {gic_id} out of range")));
+        }
+        if gic_id >= 32 {
+            self.shared.spi_levels.lock().unwrap_or_else(|e| e.into_inner())[gic_id as usize] = level;
+        }
+        let mut gic = self.shared.gic.lock().unwrap_or_else(|e| e.into_inner());
+        gic.set_line(vcpu as usize, gic_id, level);
+        Ok(())
+    }
+
+}
+
+impl Vm for TcgVm {
+    fn create_vcpu(&self, id: u32) -> Result<Box<dyn Vcpu>, HvError> {
+        if id as usize >= MAX_CPUS {
+            return Err(HvError::Backend(format!("vCPU id {id} > {MAX_CPUS}")));
+        }
+        let n = self.vcpus.fetch_max(id + 1, Ordering::Relaxed).max(id + 1) as usize;
+        // Reserve (parked) CPUs >= 1 until PSCI CPU_ON starts them.
+        {
+            let mut ctl = self.shared.ctl.lock().unwrap_or_else(|e| e.into_inner());
+            for c in ctl.iter_mut().skip(1) {
+                c.parked = true;
+            }
+        }
+        let _ = n;
+        let sc = self.shared.clone();
+        let (ptr, len) = self.shared.ram.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or((0, 0));
+        if ptr == 0 || len < self.shared.ram_len {
+            return Err(HvError::Backend(
+                "tcg: create_vcpu before set_memory_slot (no guest RAM)".into(),
+            ));
+        }
+        // SAFETY: `ptr..ptr+len` is the VMM's `GuestMemoryMmap` backing for the VM's lifetime; the
+        // vCPU only executes while the map is alive (it is owned by `MicroVm` alongside this VM).
+        let mut bus = unsafe { Bus::with_raw_ram(sc.ram_base, ptr as *mut u8, len, sc.ncpu) };
+        bus.map_gic(GIC_BASE);
+        Ok(Box::new(TcgVcpu {
+            id: id as usize,
+            shared: sc,
+            cpu: Aarch64::new(id as usize),
+            bus,
+            pending_read: None,
+            pending_write: None,
+            mmio_pending: None,
+            exit_buf: vec![0u8; 8],
+            exit_info: None,
+            ctl: None,
+        }))
+    }
+
+    fn set_memory_slot(&self, slot: MemorySlot) -> Result<(), HvError> {
+        *self.shared.ram.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((slot.userspace_addr as usize, slot.memory_size as usize));
+        Ok(())
+    }
+
+    fn set_irq_line(&self, gsi: u32, level: bool) -> Result<(), HvError> {
+        // AArch64 `virt`: device GSI == GIC SPI number (PL011 = 1, virtio slot i = 32+i).
+        self.set_line(0, ARM_IRQ_TYPE_SPI, gsi, level)
+    }
+
+    fn set_arm_irq_line(&self, vcpu: u32, irq_type: u32, num: u32, level: bool) -> Result<(), HvError> {
+        self.set_line(vcpu, irq_type, num, level)
+    }
+
+    fn init_gic(&self, _its: bool) -> Result<(), HvError> {
+        Ok(())
+    }
+}
+
+/// One TCG vCPU.
+pub struct TcgVcpu {
+    id: usize,
+    shared: Arc<TcgShared>,
+    cpu: Aarch64,
+    bus: Bus,
+    /// Serviced device read to feed into the interpreter on the next run.
+    pending_read: Option<(u64, usize, u64)>,
+    /// Already-serviced device write for the instruction the interpreter will retry.
+    pending_write: Option<(u64, usize)>,
+    /// The device exit whose read data `commit_read` will install as `pending_read`.
+    mmio_pending: Option<(u64, usize)>,
+    /// Scratch buffer for the borrowed-exit (`Vcpu::run`) path: the device handler writes read
+    /// bytes into it; the next `run` consumes it into `pending_read`.
+    exit_buf: Vec<u8>,
+    /// Address/size/write-kind of the exit currently held in `exit_buf` (borrowed path).
+    exit_info: Option<(u64, usize, bool)>,
+    ctl: Option<Arc<crate::control::VmContext>>,
+}
+
+impl TcgVcpu {
+    fn sync_gic_from_shared(&mut self) {
+        let mut g = self.shared.gic.lock().unwrap_or_else(|e| e.into_inner());
+        // Merge: the interpreter owns the timer PPI levels; the shared GIC owns device SPIs.
+        let spi = self.shared.spi_levels.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (id, &lv) in spi.iter().enumerate() {
+            if id >= 32 {
+                g.set_level(id as u32, lv);
+            }
+        }
+        self.bus.gic = g.clone();
+    }
+    fn sync_gic_to_shared(&mut self) {
+        let mut g = self.shared.gic.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep the shared GIC's SPI state; take this vCPU's PPI/SGI + CPU-interface state.
+        let spi = self.shared.spi_levels.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        *g = self.bus.gic.clone();
+        for (id, &lv) in spi.iter().enumerate() {
+            if id >= 32 {
+                g.set_level(id as u32, lv);
+            }
+        }
+    }
+}
+
+impl VcpuState for TcgVcpu {
+    fn get_arm_regs(&mut self) -> Result<ArmRegs, HvError> {
+        let mut r = ArmRegs::default();
+        for i in 0..31 {
+            r.x[i] = self.cpu.reg(i);
+        }
+        r.sp_el0 = self.cpu.sp();
+        r.sp_el1 = self.cpu.sp();
+        r.pc = self.cpu.pc();
+        r.pstate = self.cpu.pstate();
+        Ok(r)
+    }
+    fn set_arm_regs(&mut self, regs: &ArmRegs) -> Result<(), HvError> {
+        for i in 0..31 {
+            self.cpu.set_reg(i, regs.x[i]);
+        }
+        self.cpu.set_sp(regs.sp_el1);
+        self.cpu.set_pc(regs.pc);
+        self.cpu.set_pstate(regs.pstate);
+        Ok(())
+    }
+    fn vcpu_init(&mut self, _features: &[u32]) -> Result<(), HvError> {
+        Ok(())
+    }
+    fn set_arm_mp_state(&mut self, state: u32) -> Result<(), HvError> {
+        let mut ctl = self.shared.ctl.lock().unwrap_or_else(|e| e.into_inner());
+        ctl[self.id].parked = state == crate::hv::ARM_MP_STATE_POWER_OFF;
+        ctl[self.id].waiting = false;
+        Ok(())
+    }
+    fn get_arm_mp_state(&mut self) -> Result<u32, HvError> {
+        let ctl = self.shared.ctl.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(if ctl[self.id].parked {
+            crate::hv::ARM_MP_STATE_POWER_OFF
+        } else {
+            crate::hv::ARM_MP_STATE_RUNNABLE
+        })
+    }
+}
+
+impl Vcpu for TcgVcpu {
+    fn run(&mut self) -> Result<Exit<'_>, HvError> {
+        // Consume the previous borrowed exit (the device handler has filled `exit_buf` for reads,
+        // or the write was already serviced).
+        if let Some((addr, size, write)) = self.exit_info.take() {
+            if write {
+                self.pending_write = Some((addr, size));
+            } else {
+                let mut v = 0u64;
+                for (i, &b) in self.exit_buf.iter().take(size).enumerate() {
+                    v |= (b as u64) << (8 * i);
+                }
+                self.pending_read = Some((addr, size, v));
+            }
+        }
+        match self.run_step()? {
+            StepOut::Yield => Ok(Exit::Yield),
+            StepOut::Shutdown => Ok(Exit::Shutdown),
+            StepOut::MmioRead(addr, size) => {
+                for b in self.exit_buf[..size].iter_mut() {
+                    *b = 0;
+                }
+                self.exit_info = Some((addr, size, false));
+                Ok(Exit::Io(crate::hv::IoAccess::MmioRead {
+                    addr,
+                    data: &mut self.exit_buf[..size],
+                }))
+            }
+            StepOut::MmioWrite(addr, size, val) => {
+                let bytes = val.to_le_bytes();
+                let n = size.min(8);
+                self.exit_buf[..n].copy_from_slice(&bytes[..n]);
+                self.exit_info = Some((addr, size, true));
+                Ok(Exit::Io(crate::hv::IoAccess::MmioWrite {
+                    addr,
+                    data: &self.exit_buf[..n],
+                }))
+            }
+        }
+    }
+
+    fn run_owned(&mut self) -> Result<OwnedExit, HvError> {
+        // Flush the borrowed-path exit info if the caller mixed paths.
+        if let Some((addr, size, write)) = self.exit_info.take() {
+            if write {
+                self.pending_write = Some((addr, size));
+            } else {
+                let mut v = 0u64;
+                for (i, &b) in self.exit_buf.iter().take(size).enumerate() {
+                    v |= (b as u64) << (8 * i);
+                }
+                self.pending_read = Some((addr, size, v));
+            }
+        }
+        match self.run_step()? {
+            StepOut::Yield => Ok(OwnedExit::Yield),
+            StepOut::Shutdown => Ok(OwnedExit::Shutdown),
+            StepOut::MmioRead(addr, size) => {
+                self.mmio_pending = Some((addr, size));
+                Ok(OwnedExit::MmioRead { addr, data: vec![0u8; size] })
+            }
+            StepOut::MmioWrite(addr, size, val) => {
+                self.pending_write = Some((addr, size));
+                Ok(OwnedExit::MmioWrite {
+                    addr,
+                    data: val.to_le_bytes()[..size].to_vec(),
+                })
+            }
+        }
+    }
+
+    fn commit_read(&mut self, data: &[u8]) {
+        let Some((addr, size)) = self.mmio_pending.take() else { return; };
+        let mut v = 0u64;
+        for (i, &b) in data.iter().take(size).enumerate() {
+            v |= (b as u64) << (8 * i);
+        }
+        self.pending_read = Some((addr, size, v));
+    }
+
+    fn debug_snapshot(&self) -> Option<VcpuDebug> {
+        Some(VcpuDebug {
+            rip: self.cpu.pc(),
+            rsp: self.cpu.sp(),
+            cr3: 0,
+            rflags: self.cpu.pstate(),
+            cr2: 0,
+        })
+    }
+
+    fn set_control(&mut self, ctl: &Arc<crate::control::VmContext>) {
+        self.ctl = Some(ctl.clone());
+    }
+}
+
+/// What one `run_step` quantum produced.
+enum StepOut {
+    Yield,
+    Shutdown,
+    MmioRead(u64, usize),
+    MmioWrite(u64, usize, u64),
+}
+
+impl TcgVcpu {
+    /// One execution quantum: PSCI start/park handling, GIC/RAM sync, interpreter run, and
+    /// translation of the interpreter's stop into the neutral exit shape.
+    fn run_step(&mut self) -> Result<StepOut, HvError> {
+        // 1) PSCI: a CPU_ON start request resets the interpreter to EL1h at the entry point.
+        {
+            let mut ctl = self.shared.ctl.lock().unwrap_or_else(|e| e.into_inner());
+            if self.id == 0 {
+                ctl[0].parked = false;
+            }
+            if ctl[self.id].parked {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                return Ok(StepOut::Yield);
+            }
+            if let Some((pc, ctx)) = ctl[self.id].start.take() {
+                self.cpu = Aarch64::new(self.id);
+                self.cpu.set_pc(pc);
+                self.cpu.set_reg(0, ctx);
+                ctl[self.id].parked = false;
+                ctl[self.id].waiting = false;
+            }
+            if std::mem::take(&mut ctl[self.id].flush_tlb) {
+                self.cpu.flush_tlb();
+            }
+        }
+        // 2) Feed pending device-I/O results from the previous exit.
+        if let Some((addr, size, val)) = self.pending_read.take() {
+            self.bus.pending_read = Some((addr, size, val));
+        }
+        self.bus.pending_write = self.pending_write.take();
+        self.sync_gic_from_shared();
+        self.bus.clint.mtime = self.shared.mtime.load(Ordering::Relaxed);
+
+        // 3) Execute a quantum.
+        const QUANTUM: u64 = 2048;
+        let (ran, stop) = self.cpu.run_tcg(&mut self.bus, QUANTUM);
+        self.shared.mtime.store(self.bus.clint.mtime, Ordering::Relaxed);
+        self.sync_gic_to_shared();
+
+        // 4) A device MMIO fault takes priority: the loop must service it via Devices.
+        if let Some(ex) = self.bus.mmio_exit.take() {
+            if ex.write {
+                return Ok(StepOut::MmioWrite(ex.addr, ex.size, ex.value));
+            }
+            return Ok(StepOut::MmioRead(ex.addr, ex.size));
+        }
+        let _ = ran;
+        match stop {
+            Some(super::Stop::Halt(_code)) => {
+                // PSCI SYSTEM_OFF (or SVC halt): the guest powered off.
+                self.shared.stop.store(true, Ordering::SeqCst);
+                Ok(StepOut::Shutdown)
+            }
+            Some(super::Stop::Reset) => {
+                self.shared.reset.store(true, Ordering::SeqCst);
+                Ok(StepOut::Shutdown)
+            }
+            Some(super::Stop::Fatal(msg)) => {
+                tracing::warn!(vcpu = self.id, err = %msg, "TCG guest stopped");
+                Ok(StepOut::Shutdown)
+            }
+            None => {
+                // WFI/sleeping or quantum exhausted: yield so the loop can drive device IRQs.
+                if self.bus.ctl.get(self.id).map(|c| c.waiting).unwrap_or(false) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                Ok(StepOut::Yield)
+            }
+        }
+    }
+}

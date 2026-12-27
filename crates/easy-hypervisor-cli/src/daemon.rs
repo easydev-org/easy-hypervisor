@@ -332,7 +332,7 @@ pub(crate) fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>>
                 easy_hypervisor_vmm::MicroVm::create_pc(config)?
             }
         }
-        MachineKind::Microvm | MachineKind::Firecracker => {
+        MachineKind::Microvm | MachineKind::Firecracker | MachineKind::Virt => {
             easy_hypervisor_vmm::MicroVm::create(config)?
         }
     };

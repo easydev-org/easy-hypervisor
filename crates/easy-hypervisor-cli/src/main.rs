@@ -773,7 +773,8 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
         }
         easy_hypervisor_config::MachineKind::Microvm
-        | easy_hypervisor_config::MachineKind::Firecracker => {
+        | easy_hypervisor_config::MachineKind::Firecracker
+        | easy_hypervisor_config::MachineKind::Virt => {
             easy_hypervisor_vmm::MicroVm::create(&config)?
         }
     };
