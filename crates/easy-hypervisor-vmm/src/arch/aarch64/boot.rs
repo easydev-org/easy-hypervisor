@@ -207,8 +207,28 @@ pub fn build_virt_dtb(
     dtb_size: u64,
     gicv3: bool,
 ) -> Vec<u8> {
+    build_virt_dtb_reserved(vcpus, ram_size, bootargs, virtio, initrd, dtb_load, dtb_size, gicv3, &[])
+}
+
+/// [`build_virt_dtb`] plus extra `/reserved-memory` regions (base, size) — used to reserve the
+/// top-of-RAM ACPI blob so the DT-boot kernel never allocates over it.
+#[allow(clippy::too_many_arguments)]
+pub fn build_virt_dtb_reserved(
+    vcpus: u32,
+    ram_size: u64,
+    bootargs: &str,
+    virtio: &[(u64, u32)],
+    initrd: Option<(u64, u64)>,
+    dtb_load: u64,
+    dtb_size: u64,
+    gicv3: bool,
+    reserved: &[(u64, u64)],
+) -> Vec<u8> {
     let mut f = FdtBuilder::new();
     f.reserve(dtb_load, dtb_size);
+    for &(base, size) in reserved {
+        f.reserve(base, size);
+    }
     f.begin_node("");
     f.prop_u32("#address-cells", 2);
     f.prop_u32("#size-cells", 2);

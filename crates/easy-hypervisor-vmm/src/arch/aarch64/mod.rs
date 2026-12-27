@@ -3,6 +3,7 @@
 //! The neutral register types live in [`crate::arch::arm_types`] and are re-exported here. The
 //! KVM AArch64 ioctl layer is implemented by `arch::aarch64::kvm` (compiled when targeting aarch64).
 
+pub mod acpi;
 pub mod boot;
 pub mod pl011;
 pub mod regs;

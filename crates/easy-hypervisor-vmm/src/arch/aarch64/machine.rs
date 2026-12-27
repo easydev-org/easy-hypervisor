@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use crate::arch::aarch64::boot::{
-    build_virt_dtb, ImageHeader, VIRT_RAM_BASE, VIRT_VIRTIO_MMIO, VIRT_VIRTIO_MMIO_COUNT,
+    build_virt_dtb, build_virt_dtb_reserved, ImageHeader, VIRT_RAM_BASE, VIRT_VIRTIO_MMIO, VIRT_VIRTIO_MMIO_COUNT,
     VIRT_VIRTIO_MMIO_STRIDE,
 };
 use crate::arch::aarch64::pl011::Pl011;
@@ -31,6 +31,7 @@ pub(crate) fn load_image_and_dtb(
     vcpus: u32,
     virtio: &[(u64, u32)],
     gicv3: bool,
+    reserved: &[(u64, u64)],
 ) -> Result<(u64, u64), VmmError> {
     let image = std::fs::read(kernel)
         .map_err(|e| VmmError::Load(format!("read {kernel}: {e}")))?;
@@ -80,7 +81,7 @@ pub(crate) fn load_image_and_dtb(
         return Err(VmmError::Load("not enough RAM for the DTB".into()));
     }
     let bootargs = config.cmdline.clone().unwrap_or_default();
-    let dtb = build_virt_dtb(vcpus, mem_size, &bootargs, virtio, initrd_range, dtb_addr, dtb_max, gicv3);
+    let dtb = build_virt_dtb_reserved(vcpus, mem_size, &bootargs, virtio, initrd_range, dtb_addr, dtb_max, gicv3, reserved);
     mem.write_slice(&dtb, GuestAddress(dtb_addr))
         .map_err(|e| VmmError::Memory(format!("load DTB: {e}")))?;
     tracing::info!(
@@ -147,6 +148,7 @@ impl MicroVm {
                 48 + i as u32,
             ));
         }
+        let acpi_base = crate::arch::aarch64::acpi::reserved_base(VIRT_RAM_BASE, mem_size);
         let (entry, dtb_addr) = load_image_and_dtb(
             config,
             kernel,
@@ -155,7 +157,28 @@ impl MicroVm {
             config.vcpus.max(1) as u32,
             &virtio_irqs,
             config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg,
+            &[(acpi_base, crate::arch::aarch64::acpi::ACPI_SIZE)],
         )?;
+
+        // ACPI tables for the arm virt machine (used by UEFI firmware and UEFI-aware OSes; the
+        // DT-boot Linux path ignores them). Placed in the top-of-RAM reserved area (DTB
+        // /reserved-memory keeps the DT-boot kernel away from it).
+        {
+            let gicv3_hw = config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg;
+            let mmio: Vec<crate::arch::aarch64::acpi::MmioDev> = virtio_irqs
+                .iter()
+                .enumerate()
+                .map(|(i, &(base, gsi))| crate::arch::aarch64::acpi::MmioDev { uid: i as u8, addr: base, gsi })
+                .collect();
+            let built = crate::arch::aarch64::acpi::build(
+                config.vcpus.max(1) as u32, gicv3_hw, &mmio, acpi_base + 0x1000);
+            use vm_memory::Bytes;
+            mem.write_slice(&built.rsdp, GuestAddress(acpi_base))
+                .map_err(|e| VmmError::Memory(format!("load arm ACPI RSDP: {e}")))?;
+            mem.write_slice(&built.tables, GuestAddress(acpi_base + 0x1000))
+                .map_err(|e| VmmError::Memory(format!("load arm ACPI tables: {e}")))?;
+            tracing::info!(rsdp = format!("{:#x}", acpi_base), tables = built.tables.len(), "arm ACPI tables loaded");
+        }
 
         // Serial sink: the PL011 writes to the configured serial log (the same SharedSink the x86
         // machines use); None when no log path is configured.

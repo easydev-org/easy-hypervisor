@@ -1171,7 +1171,22 @@ P0 平台层（三 OS 可编译）
   - 验证：JIT 下 arm64 Ubuntu initrd 完整走到 systemd initrd（`Detected architecture arm64` /
     `Running in initrd`，与解释器同一位置 293 行日志，无 panic）；workspace 测试全过；bench5 ~630 MIPS。
 - **剩余**：无根盘时 initrd 停在 `systemd-tmpfiles-setup-dev`（需要 root= 盘才能 switch root；解释器
-  行为相同，属 rootfs/驱动支持范围）。P2（UEFI/ACPI/PCIe/ITS/WoA）待推进。
+  行为相同，属 rootfs/驱动支持范围）；加根盘（`u.raw` + `root=/dev/vda1`）后 JIT 下 arm64 Ubuntu
+  initrd 走到 systemd initrd 启动（`Detected architecture arm64` / `Running in initrd`），并进入
+  systemd 服务启动（与解释器一致）。P2 进行中。
+
+### P2 — AArch64 UEFI/ACPI/PCIe/ITS【进行中】
+- 已完成（本轮）：`arch/aarch64/acpi.rs` —— 手写 ACPI 6.3 表：FADT(rev6 HW-reduced, ARM_BOOT_ARCH
+  = PSCI)、MADT(GICC/GICD/GICR, GICv2/GICv3 可切)、GTDT(PPI 27/30)、IORT(零节点)、SPCR(PL011
+  @0x09000000, GIC 33)、DSDT(PL011 + 每个 virtio-mmio 的 LNRO0005 设备 + _CRS 内存/中断描述符)、
+  XSDT、RSDP(rev2)，全部校验和验证（单测 `acpi::tests`）；放在 RAM 顶部保留区（DT
+  `/reserved-memory` 声明），启动日志 `arm ACPI tables loaded rsdp=0xbfe00000 tables=1432`；
+  DT-boot arm64 Linux 回归不受影响（仍到 `/init` + systemd）。
+- 待做：UEFI 固件加载（AAVMF CODE/VARS 各 64 MiB 两个 pflash 设备，`firmware` 配置对 virt 放开）+
+  `KernelFormat::Uefi` + `fdt /chosen` 暴露 UEFI 系统表；PCIe ECAM + virtio-pci（含 host bridge、
+  MCFG、_PRT）；GICv3 ITS/MSI；然后 P3 Windows on Arm 11 LTSC。
+
+### P3/P4/P5 — 未开始
 
 ### P2 — AArch64 机器补全（UEFI / ACPI / PCIe / ITS）— 为 WoA 做准备
 - `virt` 补 PL031 RTC、`KernelFormat::Uefi`（EDK2 ArmVirtQemu/AAVMF LNG/LTSC 固件 + pflash vars）、
