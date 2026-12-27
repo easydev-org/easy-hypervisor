@@ -62,7 +62,6 @@ pub mod nvme;
 pub mod pci;
 pub mod pirq;
 pub mod pit_pic;
-#[cfg(target_arch = "x86_64")]
 pub(crate) use crate::arch::x86_64::boot::{
     CMDLINE_ADDR, E820_RAM, E820_RESERVED, KERNEL_LOAD_ADDR, XEN_HVM_START_MAGIC_VALUE,
     ZERO_PAGE_START,

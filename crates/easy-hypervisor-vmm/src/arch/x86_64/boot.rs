@@ -6,7 +6,9 @@
 //! containing x86 register layouts themselves.
 
 use crate::hv::X86VcpuState;
-use crate::{multiboot, VmmError};
+#[cfg(feature = "boot-multiboot")]
+use crate::multiboot;
+use crate::VmmError;
 
 // Linux boot protocol memory layout (the addresses Cloud Hypervisor and Firecracker use).
 pub(crate) const KERNEL_LOAD_ADDR: u64 = 0x10_0000; // 1 MiB
