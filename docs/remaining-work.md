@@ -1079,3 +1079,98 @@ int-loop、ldp/stp、ldr/str、ALU、内存寻址变体、分支、乘除移位�
 - **结论**：“加一个 macOS 上编译”**不困难，但也不是一行 cfg**：把依赖从 `cfg(unix)` 收紧为 `cfg(target_os="linux")`、
   给 `sys.rs` 补 macOS `EventFd`/wake 实现、把这 ~10 类 Linux 原语包进平台层（或 `cfg(target_os="linux")`），
   是 1~2 天量级的机械工作；之后 `aarch64-apple-darwin` 就能编、能跑 TCG（解释器）或接 HVF。
+
+---
+
+## Round 37 — 三 OS（Linux/Windows/macOS）× 双端模拟（x86_64/aarch64）路线图
+
+> 目标：`ehyp` 同一份代码在 Linux / Windows / macOS 上都能编译运行；guest ISA 可选 x86_64 或
+> aarch64，宿主 ISA 可选 x86_64 或 aarch64；每个 (guest, host) 组合都能选一个可用后端（KVM / WHPX /
+> HVF / TCG），且设备模型、控制面、快照逻辑只写一份。
+
+### 组合矩阵（最终形态）
+
+| guest \ host | x86_64 Linux | x86_64 Windows | x86_64 macOS(Intel) | aarch64 Linux | aarch64 macOS(AS) |
+|---|---|---|---|---|---|
+| **x86_64** | KVM（已有） | WHPX（已有） | HVF-x86（新增，可选） | TCG-x86（新增：A64 宿主 emitter，兜底） | TCG-x86（新增） |
+| **aarch64** | TCG-arm（已有 x86-64 JIT；补 CLI 开放 + emitter 可移植） | TCG-arm（同上） | TCG-arm（同上） | KVM（已有，待真机验证） | **HVF-arm（新增，主目标）** |
+| 无硬件虚拟化时 | 各有 TCG 兜底（x86 guest 走 TCG-x86，arm guest 走 TCG-arm） | 同左 | 同左 | 同左 | 同左（如旧机型/嵌套不可用） |
+
+> 注：QEMU 也是同一思路（TCG 前端语义一份 + 每宿主一个后端），所以“宿主 ISA”只影响 emitter 和
+> 平台原语，不影响 guest 语义与设备模型。
+
+### 依赖关系
+
+```
+平台层（P1）──► HVF-arm（P2）──► arm 机器补全（P3）──► Windows on Arm（P4）
+   │                                    
+   └──► TCG 开放给 x86_64 宿主（P0）
+   └──► TCG-x86 guest（P5，可后置）
+   └──► TCG arm64 宿主 emitter（P6，可选兜底）
+```
+
+### P0 — 平台原语与依赖（让三 OS 都能编译）
+- `Cargo.toml`：`kvm-ioctls`/`kvm-bindings`/`vmm-sys-util`/`io-uring` 从 `cfg(unix)` 收紧为
+  `cfg(target_os = "linux")`；`hv_kvm.rs`/`arch/aarch64/kvm.rs`/`snapshot.rs` 的 KVM 模块对应改 cfg；
+- `sys.rs` 增加 `cfg(target_os = "macos")` 实现：`EventFd`（pipe/kqueue）、`wait_event_timeout`、
+  `write_event`、`dup_raw`、`event_from_raw`；
+- 清掉散落的 Linux 原语（`SYS_memfd_create`→`mmap(MAP_ANON)`、`MADV_DONTFORK`/`MAP_POPULATE`/
+  `cpu_set_t`/`EHWPOISON` 包 cfg、`SIGUSR1` 唤醒、`io_uring` 走同步/线程路径）；
+- CLI 里 `cfg(unix)` 的 Linux syscall（landlock/seccomp/fork）加 macOS 分支；
+- 验证：`cargo check --target {x86_64,aarch64}-apple-darwin`、`{x86_64,aarch64}-unknown-linux-gnu`、
+  `x86_64-pc-windows-gnu` 全绿，加 macos-arm64 CI job（编译 + TCG 启动 Linux Image）。
+
+### P1 — TCG 解耦 guest/host，x86_64 宿主开放 arm64 guest
+- 解耦 `arch/aarch64/{machine,boot,virtio,pl011}.rs` 的 `cfg(target_arch = "aarch64")`：guest
+  架构由 `MachineConfig.arch` 决定而不是编译目标决定；
+- `open_hypervisor` 的 `HypervisorKind::Tcg` 对 x86_64 宿主开放（转发到 `arch/aarch64/tcg::TcgAarch64`）；
+- x86_64 宿主的 `ehyp run` 走现有 JIT（x86-64 emitter），`machine = "virt"` 可启动 arm64 Linux；
+- 验证：x86_64 CI 跑 arm64-tcg boot smoke（已有）、tcg_bench 回归。
+
+### P2 — macOS arm64：HVF-arm 后端
+- `HypervisorKind::Hvf` + `hypervisor_available` / `open_hypervisor` 接线；
+- `arch/aarch64/hvf.rs`：`hv_vm_create`/`hv_vm_map`（guest RAM 槽）、`hv_vcpu_create/destroy`、
+  `hv_vcpu_run` 退出解码（`ESR_EL2` data abort→MMIO、HVC→PSCI、WFI）、`hv_vcpu_get/set_reg` 映射到
+  `VcpuState`（`ArmRegs` + `one_reg`）、GICv3（`hv_gic_*`，macOS 14+）、vtimer（`hv_vcpu_set_vtimer_mask`）、
+  多 vCPU + PSCI CPU_ON 启动从核、`hv_vcpus_exit` 唤醒；
+- 签名：`com.apple.security.hypervisor` entitlements + codesign；
+- 验证：macOS arm64 GitHub runner 上 HVF 启动 arm64 Linux Image（virtio-mmio 根盘）进入用户态。
+
+### P3 — AArch64 机器补全（UEFI / ACPI / PCIe）
+- `virt` 补 PL031 RTC、`KernelFormat::Uefi`（EDK2 ArmVirtQemu/AAVMF + pflash vars）、ACPI 表生成
+  （GTDT/MADT/IORT 等）、SMBIOS；
+- PCIe ECAM + virtio-pci（可复用 x86 侧 `pci.rs`/virtio-pci 公共层）+ GICv3 ITS/MSI；
+- 更多 virtio-mmio：input/console/balloon/scsi/9p/fs/vsock；显示/输入接线（`display_fb`、xHCI HID）；
+- 快照：TCG state 校验、HVF state 捕获（`ArmRegs`+sysregs 已有脚手架）。
+
+### P4 — Windows on Arm（arm64 guest）
+- SBSA UART、GICv3 ITS、xHCI USB HID（键盘只走 xHCI）、virtio-gpu/input、SMBIOS、ACPI 细节；
+- Windows 对 EL2/PMU/ID 寄存器探测适配（HVF 能力/ID 值）；
+- 验证：WoA 安装镜像 + 启动到桌面/installer。
+
+### P5 — x86_64 guest 的 TCG（非硬件虚拟化兜底）
+- 新写 `arch/x86_64/tcg/`：x86-64 指令语义（实模式/保护模式/长模式、分页、中断/异常）+ 复用同一套
+  TB 缓存与 JIT 框架（`jit.rs`/`trans.rs` 的编码器可复用，A64 翻译规则另写）；
+- 用途：aarch64 宿主（无嵌套虚拟化）、macOS/Windows 上也支持 x86 guest；优先级低于 P2/P3，
+  因 x86 宿主已有 KVM/WHPX/HVF-x86；
+- 可选把 x86 侧已有单测/引导路径作为 correctness 基准。
+
+### P6 — TCG arm64 宿主 emitter（可选兜底）
+- 同一份 A64 IR，新增 AArch64 emitter（`jit_arm64.rs` + 相同 `trans.rs` 规则）；仅在没有
+  HVF/KVM 的 arm64 宿主（旧机型、嵌套禁用、CI 无 HVF 时）使用；
+- 预期 ~500–800 MIPS 量级。
+
+### 关键设计原则（不变）
+1. **guest 语义只写一份**（A64 译码/异常/TLB/PSCI 已有；x86 guest 后在 `arch/x86_64/tcg/` 同样分层）；
+2. **emitter 按宿主 ISA 一份**（x86-64 已有、aarch64 可选、x86 guest 的 emitter 视 P5 共享）；
+3. **后端按宿主 OS 一份**（KVM/WHPX/HVF，TCG 跨 OS 纯 Rust）；
+4. **设备模型/控制面/快照只写一份**，通过 `hv` trait 与 `Devices` 对接；arch 差异只留在 `arch/<isa>/` 与
+   `sys.rs` 平台原语层。
+
+### 里程碑验收
+- M1（P0）：三 OS 交叉 check 全绿 + macOS arm64 CI 能跑 TCG 启动 Linux。
+- M2（P1）：x86_64 宿主 `ehyp run` + TCG 启动 arm64 Linux。
+- M3（P2）：macOS arm64 HVF 启动 arm64 Linux（硬件速度）。
+- M4（P3）：UEFI arm64 Linux / 发行版安装盘可启动。
+- M5（P4）：Windows on Arm 启动到桌面。
+- M6（P5/P6）：无硬件虚拟化时 x86/arm guest 都有 TCG 兜底。
