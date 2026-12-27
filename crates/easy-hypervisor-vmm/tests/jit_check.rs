@@ -65,6 +65,8 @@ fn jit_matches_interpreter() {
     check("adc", &[0xf10004a5, 0x9a0600a4, 0xda0600a7, 0x9a0600a4], &[(5, 5), (6, 3)], 4);
     check("adc2", &[0xf10004a5, 0x9a0600a4, 0x9a0600a7], &[(5, 5), (6, 0x8000_0000_0000_0000)], 3);
     check("sbc2", &[0xf10004a5, 0xda0600a4, 0xda0600a7], &[(5, 5), (6, 7)], 3);
+    // cmp sp, #16 ; adds x0, sp, #16 ; subs x1, sp, #4  (Rn=SP even when S=1)
+    check("cmp-sp", &[0xf10043ff, 0xb10043e0, 0xf10013e1], &[(0, 0), (1, 0)], 3);
     // ldr literal + adr
     check("lit1", &[0x58000044, 0x10000063, 0xd503201f, 0xd503201f, 0x11223344, 0x55667788], &[], 5);
 }

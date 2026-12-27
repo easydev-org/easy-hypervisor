@@ -51,7 +51,8 @@ fn invert_cc(cc: u8) -> u8 {
 impl Tr {
     fn new(pc0: u64, el: u32) -> Self {
         let mut a = Asm::new();
-        for r in [RBX, RBP, R12, R13, R15] {
+        // Save every callee-saved host register the block uses (R14 is the instruction counter).
+        for r in [RBX, RBP, R12, R13, R14, R15] {
             a.push(r);
         }
         a.sub_rsp(8);
@@ -375,20 +376,35 @@ impl Tr {
         let rt = i & 31;
         let rn = (i >> 5) & 31;
         let imm9 = super::sext(((i >> 12) & 0x1ff) as u64, 9) as i64;
+        let is_load = opc == 1 || opc == 2 || (opc == 3 && size < 4);
         self.ld_sp(RAX, rn);
         if mode != 1 {
             self.a.mov_r_imm64(RCX, imm9 as u64);
             self.a.add_rr(true, RAX, RCX);
         }
+        // For a pre/post-index LOAD, writeback must use the ORIGINAL base, not the value just
+        // loaded into Rt (Rt == Rn is legal and the writeback wins). Compute the new base into
+        // RDI (mem_addr's load path does not touch RDI) before the load overwrites Rn.
+        if is_load && (mode == 1 || mode == 3) {
+            self.a.mov_rr(true, RDI, RAX);
+            if mode == 1 {
+                self.a.mov_r_imm64(RCX, imm9 as u64);
+                self.a.add_rr(true, RDI, RCX);
+            }
+        }
         if !self.do_ldst(size, opc, rt) {
             return false;
         }
         if mode == 1 || mode == 3 {
-            // writeback: base = base + imm9 (re-read base from guest state)
-            self.ld_sp(RAX, rn);
-            self.a.mov_r_imm64(RCX, imm9 as u64);
-            self.a.add_rr(true, RAX, RCX);
-            self.st_sp(rn, RAX, true);
+            if is_load {
+                self.st_sp(rn, RDI, true);
+            } else {
+                // writeback: base = base + imm9 (re-read base from guest state)
+                self.ld_sp(RAX, rn);
+                self.a.mov_r_imm64(RCX, imm9 as u64);
+                self.a.add_rr(true, RAX, RCX);
+                self.st_sp(rn, RAX, true);
+            }
         }
         true
     }
@@ -528,7 +544,8 @@ impl Tr {
         if (i >> 22) & 1 == 1 {
             imm <<= 12;
         }
-        if s { self.ld_zr(RAX, rn) } else { self.ld_sp(RAX, rn) }
+        // Rn=31 is always SP (even for CMP SP,#imm with S=1).
+        self.ld_sp(RAX, rn);
         if imm <= 0x7fff_ffff {
             if sub { self.a.sub_r_imm32(sf, RAX, imm as i32) } else { self.a.add_r_imm32(sf, RAX, imm as i32) }
         } else {
@@ -794,7 +811,7 @@ impl Tr {
         if amt != 0 {
             self.a.shift_imm(sf, 4, RSI, amt as u8);
         }
-        if s { self.ld_zr(RAX, rn) } else { self.ld_sp(RAX, rn) }
+        self.ld_sp(RAX, rn);
         if sub { self.a.sub_rr(sf, RAX, RSI) } else { self.a.add_rr(sf, RAX, RSI) }
         if s {
             self.store_flags_arith(sub);
@@ -1499,7 +1516,7 @@ impl Tr {
         self.a.add_rr(true, RAX, R14);
         self.a.mov_mem_r(true, R13, off_ctx_insns() as i32, RAX);
         self.a.add_rsp(8);
-        for r in [RBX, RBP, R12, R13, R15].iter().rev() {
+        for r in [RBX, RBP, R12, R13, R14, R15].iter().rev() {
             self.a.pop(*r);
         }
         self.a.ret();

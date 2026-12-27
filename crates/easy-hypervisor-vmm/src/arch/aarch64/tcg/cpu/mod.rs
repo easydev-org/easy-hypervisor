@@ -965,8 +965,8 @@ impl Aarch64 {
             if (i >> 22) & 1 == 1 {
                 imm <<= 12;
             }
-            // S=1: Rn=31 is XZR; S=0: Rn=31 is SP (ARM ARM Add/sub (immediate)).
-            let a = if s { self.rz(rn) } else { self.rs(rn) };
+            // Rn=31 is always SP for add/sub (immediate), even when S=1 (CMP SP,#imm).
+            let a = self.rs(rn);
             self.addsub(rd, a, imm, sub, s, sf, !s);
         } else if (i >> 24) & 0x1f == 0b10000 {
             // ---- ADR / ADRP
@@ -1266,8 +1266,8 @@ impl Aarch64 {
                 self.addsub(rd, a, b, sub, s, sf, false);
             } else {
                 let b = extend(self.rz(rm), (i >> 13) & 7) << ((i >> 10) & 7);
-                // S=1: Rn=31 is XZR; S=0: Rn=31 is SP.
-                let a = if s { self.rz(rn) } else { self.rs(rn) };
+                // Rn=31 is always SP for extended-register add/sub, even when S=1.
+                let a = self.rs(rn);
                 self.addsub(rd, a, b, sub, s, sf, !s);
             }
         } else if (i >> 24) & 0x1f == 0b01010 {
@@ -1582,10 +1582,6 @@ impl Aarch64 {
     fn try_jit(&mut self, bus: &mut Bus, budget: u64) -> Option<u64> {
         use super::jit::{JitCtx, EXIT_INTERP};
         if self.jit_disabled() || self.pc & 3 != 0 {
-            return None;
-        }
-        // Diagnostic bisect: EH_EL0_INTERP runs EL0 in the interpreter, kernel in JIT.
-        if self.el == 0 && crate::envcfg::get("EH_EL0_INTERP").is_some() {
             return None;
         }
 

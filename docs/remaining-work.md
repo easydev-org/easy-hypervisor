@@ -1160,9 +1160,18 @@ P0 平台层（三 OS 可编译）
   S=1 时 Rn=SP 应读 XZR（解释器错用了 SP）；EXTR lsb=0 应返回 Rm（JIT 返回了 Rn）及 64-bit EXTR 公式错；
   32-bit bitfield/EXTR 的非法编码未拒绝；条件分支 B.NV 语义（应等于 AL）。
   8 个 fuzz 种子（每个 ~7500 条数据指令）全部一致；workspace 测试全过；bench5 仍 ~630 MIPS。
-- **剩余**：x86_64 宿主 JIT 启动 Ubuntu initrd 到 `/init` 时仍有一次 EL0 data abort（exitcode 0xb），
-  kernel 阶段已正常（27 s 到 Run /init），说明还有一条用户态指令的 JIT 语义差异（EL0 走解释器时能继续
-  到 systemd 启动）；用 fuzz 扩展到 load/store/分支类可定位。P2（UEFI/ACPI/PCIe/ITS/WoA）待推进。
+- **2026-12-27（第二轮 fuzz/修复，已完成）**：
+  - 期间我一度把 `adds x0, sp, #16` 的 Rn=31 改成 XZR（错误，ARM ARM：add/sub 的 Rn=31 始终是 SP，
+    与 S 无关），这是一次回归，已改回，并加 `cmp-sp` 单测固定；
+  - 把 `jit_fuzz` 扩展到 load/store（所有寄存器指向 RAM、比对 pstate+RAM）后抓到：**pre/post-index
+    加载且 Rt==Rn 时，写回用的是刚加载进 Rt 的新值而不是原基址**（ARM 规定写回优先）。修复：
+    `emit_ldst_imm9` 在加载前把写回基址算进 RDI，加载完成后写 RDI；
+  - 另外修掉 JIT 块未保存/恢复 callee-saved r14（指令计数寄存器），在宿主回调场景会破坏调用者 r14
+    （表现为偶发 host SIGSEGV）；`jit_fuzz_all`（随机全 class 60000 条）全部一致。
+  - 验证：JIT 下 arm64 Ubuntu initrd 完整走到 systemd initrd（`Detected architecture arm64` /
+    `Running in initrd`，与解释器同一位置 293 行日志，无 panic）；workspace 测试全过；bench5 ~630 MIPS。
+- **剩余**：无根盘时 initrd 停在 `systemd-tmpfiles-setup-dev`（需要 root= 盘才能 switch root；解释器
+  行为相同，属 rootfs/驱动支持范围）。P2（UEFI/ACPI/PCIe/ITS/WoA）待推进。
 
 ### P2 — AArch64 机器补全（UEFI / ACPI / PCIe / ITS）— 为 WoA 做准备
 - `virt` 补 PL031 RTC、`KernelFormat::Uefi`（EDK2 ArmVirtQemu/AAVMF LNG/LTSC 固件 + pflash vars）、
