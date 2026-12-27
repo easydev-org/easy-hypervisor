@@ -699,6 +699,11 @@ impl Devices {
         for (_, d) in self.virtio.iter_mut() {
             d.request_inflate(pages);
         }
+        if let Some(br) = self.pci.as_mut() {
+            for slot in br.slots.iter_mut() {
+                slot.dev_obj.request_inflate(pages);
+            }
+        }
     }
 
     /// Ask the virtio-balloon guest to report free pages on the FREE_PAGE_HINT queue.
@@ -706,11 +711,22 @@ impl Devices {
         for (_, d) in self.virtio.iter_mut() {
             d.request_free_page_hint();
         }
+        if let Some(br) = self.pci.as_mut() {
+            for slot in br.slots.iter_mut() {
+                slot.dev_obj.request_free_page_hint();
+            }
+        }
     }
 
     /// Pages the guest has currently ballooned (returned to the host).
     pub fn balloon_actual(&self) -> u32 {
-        self.virtio.iter().map(|(_, d)| d.balloon_actual()).sum()
+        let mut n: u32 = self.virtio.iter().map(|(_, d)| d.balloon_actual()).sum();
+        if let Some(br) = self.pci.as_ref() {
+            for slot in br.slots.iter() {
+                n = n.saturating_add(slot.dev_obj.balloon_actual());
+            }
+        }
+        n
     }
 
     /// Ask every virtio-mem device (MMIO or PCI) to set its requested size to `size` bytes.
@@ -1207,7 +1223,9 @@ impl Devices {
         }
         // Only publish `actual` when a balloon exists (skips a per-exit atomic RMW on every VM
         // that has no balloon device), and only on the loops where it can have changed.
-        if self.virtio.iter().any(|(_, d)| d.device_id() == 5) {
+        let has_balloon = self.virtio.iter().any(|(_, d)| d.device_id() == 5)
+            || self.pci.as_ref().map(|br| br.slots.iter().any(|s| s.dev_obj.device_id() == 0x1045)).unwrap_or(false);
+        if has_balloon {
             ctx.ctl
                 .balloon_actual
                 .store(self.balloon_actual(), std::sync::atomic::Ordering::SeqCst);

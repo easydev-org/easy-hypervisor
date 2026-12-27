@@ -290,6 +290,7 @@ impl Q35Layout {
                 // (disks stay on their controller; the SCSI LUNs come from config.disks/cdroms).
                 let static_name: &'static str = match name {
                     "virtio-rng" => "virtio-rng",
+                    "virtio-balloon" => "virtio-balloon",
                     "virtio-serial" => "virtio-serial",
                     "virtio-vsock" => "virtio-vsock",
                     "virtio-9p" => "virtio-9p",

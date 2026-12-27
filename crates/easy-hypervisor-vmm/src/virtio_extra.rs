@@ -575,6 +575,23 @@ pub(crate) fn build_pci_extra_with_tap(
     snd_tap: Option<std::sync::Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>>,
 ) -> Result<Box<dyn PciDevice>, VmmError> {
     match name {
+        #[cfg(feature = "dev-virtio-balloon")]
+        "virtio-balloon" => {
+            // The balloon needs the host base of guest RAM for madvise. Resolve it from the
+            // first RAM region of the memory map (gpa 0).
+            let (ram_host, ram_len) = memory_map
+                .regions()
+                .first()
+                .map(|r| (r.host as usize, r.len))
+                .unwrap_or((0, 0));
+            let _ = &wake;
+            Ok(Box::new(crate::virtio_core::VirtioPci::new(
+                crate::virtio_balloon::VirtioBalloonMmio::new(gsi, ram_host, ram_len),
+                gsi,
+            )))
+        }
+        #[cfg(not(feature = "dev-virtio-balloon"))]
+        "virtio-balloon" => Err(crate::device_support::missing("dev-virtio-balloon", "virtio-balloon")),
         #[cfg(feature = "dev-virtio-rng")]
         "virtio-rng" => Ok(Box::new(crate::virtio_core::VirtioPci::new(
             crate::virtio_rng::VirtioRngCore::new(),

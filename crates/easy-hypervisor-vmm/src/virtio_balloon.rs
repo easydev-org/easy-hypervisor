@@ -78,6 +78,8 @@ pub struct VirtioBalloonMmio {
     pub gsi: u32,
     pub irq_pending: bool,
     pub deassert: bool,
+    /// Set by request_inflate/request_free_page_hint; consumed by the PCI transport poll.
+    config_irq: bool,
 }
 
 impl VirtioBalloonMmio {
@@ -96,6 +98,7 @@ impl VirtioBalloonMmio {
             gsi,
             irq_pending: false,
             deassert: false,
+            config_irq: false,
         }
     }
 
@@ -111,6 +114,7 @@ impl VirtioBalloonMmio {
         // request (actual stayed 0 forever).
         self.tp.interrupt_status |= 2;
         self.irq_pending = true;
+        self.config_irq = true;
     }
 
     /// Ask the guest to report free pages via the FREE_PAGE_HINT queue (queue 3). Writes a new
@@ -124,6 +128,7 @@ impl VirtioBalloonMmio {
         self.tp.config_generation = self.tp.config_generation.wrapping_add(1);
         self.tp.interrupt_status |= 2;
         self.irq_pending = true;
+        self.config_irq = true;
     }
 
     /// Number of pages currently ballooned (returned to the host).
@@ -359,29 +364,6 @@ impl VirtioBalloonMmio {
     }
 }
 
-impl DevInfo for VirtioBalloonMmio {
-    fn device_id(&self) -> u32 {
-        5 // VIRTIO_ID_BALLOON
-    }
-    fn features_word(&self, sel: u32) -> u32 {
-        match sel {
-            // STATS_VQ(1) | DEFLATE_ON_OOM(2) | FREE_PAGE_HINT(3) | REPORTING(5), like qemu.
-            0 => (1 << F_STATS_VQ) | (1 << F_DEFLATE_ON_OOM) | (1 << F_FREE_PAGE_HINT) | (1 << F_REPORTING),
-            1 => 1, // VIRTIO_F_VERSION_1 (modern device)
-            _ => 0,
-        }
-    }
-    fn config_bytes(&self, out: &mut Vec<u8>) {
-        out.resize(16, 0);
-        out[CFG_NUM_PAGES as usize..CFG_NUM_PAGES as usize + 4]
-            .copy_from_slice(&self.num_pages.to_le_bytes());
-        out[CFG_ACTUAL as usize..CFG_ACTUAL as usize + 4]
-            .copy_from_slice(&self.actual.to_le_bytes());
-        out[CFG_FREE_PAGE_HINT as usize..CFG_FREE_PAGE_HINT as usize + 4]
-            .copy_from_slice(&self.free_page_hint_cmd_id.to_le_bytes());
-    }
-}
-
 /// Discard a host range (drop contents + backing). Returns false on failure. The caller bounds-checks
 /// the range against the guest-RAM mapping and ensures page alignment.
 fn discard_host_range(addr: usize, len: usize) -> bool {
@@ -441,6 +423,96 @@ impl MmioVirtio for VirtioBalloonMmio {
         }
         let (Some(np), Some(ac), Some(fph), Some(irq), Some(de)) = (r.u32(), r.u32(), r.u32(), r.bool(), r.bool()) else { return false; };
         self.tp = tp; self.stats = stats; self.num_pages = np; self.actual = ac;
+        self.free_page_hint_cmd_id = fph; self.irq_pending = irq; self.deassert = de;
+        true
+    }
+}
+
+// ---- generic virtio-pci device (VirtioDevice) ---------------------------------------------
+
+impl crate::virtio_core::VirtioDevice for VirtioBalloonMmio {
+    fn device_id(&self) -> u32 {
+        5
+    }
+    fn features_word(&self, sel: u32) -> u32 {
+        match sel {
+            0 => (1 << F_STATS_VQ) | (1 << F_DEFLATE_ON_OOM) | (1 << F_FREE_PAGE_HINT) | (1 << F_REPORTING),
+            1 => 1,
+            _ => 0,
+        }
+    }
+    fn config_bytes(&self, out: &mut Vec<u8>) {
+        out.resize(16, 0);
+        out[CFG_NUM_PAGES as usize..CFG_NUM_PAGES as usize + 4]
+            .copy_from_slice(&self.num_pages.to_le_bytes());
+        out[CFG_ACTUAL as usize..CFG_ACTUAL as usize + 4]
+            .copy_from_slice(&self.actual.to_le_bytes());
+        out[CFG_FREE_PAGE_HINT as usize..CFG_FREE_PAGE_HINT as usize + 4]
+            .copy_from_slice(&self.free_page_hint_cmd_id.to_le_bytes());
+    }
+    fn queues(&self) -> &[virtio_ring::Ring] {
+        &self.queues
+    }
+    fn queues_mut(&mut self) -> &mut [virtio_ring::Ring] {
+        &mut self.queues
+    }
+    fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
+        match qidx {
+            Q_INFLATE | Q_DEFLATE => self.process_queue(mem, qidx),
+            Q_STATS => self.process_stats_queue(mem),
+            Q_FREE_PAGE => self.process_free_page_queue(mem),
+            Q_REPORTING => self.process_reporting_queue(mem),
+            _ => {}
+        }
+        true
+    }
+    fn reset(&mut self) {
+        for q in self.queues.iter_mut() {
+            *q = virtio_ring::Ring::new();
+        }
+        self.actual = 0;
+    }
+    fn needs_host_poll(&self) -> bool {
+        true
+    }
+    fn take_config_irq(&mut self) -> bool {
+        std::mem::take(&mut self.config_irq)
+    }
+    fn request_inflate(&mut self, pages: u32) {
+        VirtioBalloonMmio::request_inflate(self, pages);
+    }
+    fn request_free_page_hint(&mut self) {
+        VirtioBalloonMmio::request_free_page_hint(self);
+    }
+    fn balloon_actual(&self) -> u32 {
+        self.actual
+    }
+    fn snapshot_state(&self) -> Option<Vec<u8>> {
+        let mut w = crate::snapshot::W::new();
+        for q in &self.queues { w.bytes(&q.snapshot_bytes()); }
+        w.u32(self.stats.len() as u32);
+        for (k, v) in &self.stats { w.u16(*k); w.u64(*v); }
+        w.u32(self.num_pages);
+        w.u32(self.actual);
+        w.u32(self.free_page_hint_cmd_id);
+        w.bool(self.irq_pending);
+        w.bool(self.deassert);
+        Some(w.finished())
+    }
+    fn restore_state(&mut self, b: &[u8]) -> bool {
+        let mut r = crate::snapshot::R::new(b);
+        for q in self.queues.iter_mut() {
+            let Some(qb) = r.bytes() else { return false; };
+            if !q.restore_bytes(qb) { return false; }
+        }
+        let Some(ns) = r.u32() else { return false; };
+        let mut stats = std::collections::BTreeMap::new();
+        for _ in 0..ns {
+            let (Some(k), Some(v)) = (r.u16(), r.u64()) else { return false; };
+            stats.insert(k, v);
+        }
+        let (Some(np), Some(ac), Some(fph), Some(irq), Some(de)) = (r.u32(), r.u32(), r.u32(), r.bool(), r.bool()) else { return false; };
+        self.stats = stats; self.num_pages = np; self.actual = ac;
         self.free_page_hint_cmd_id = fph; self.irq_pending = irq; self.deassert = de;
         true
     }

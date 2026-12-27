@@ -104,6 +104,14 @@ pub trait VirtioDevice: Send {
     }
     /// Host-side device-specific control: change virtio-mem requested size (no-op for others).
     fn request_mem_size(&mut self, _size: u64) {}
+    /// Host-side balloon control: ask the guest to return `pages` pages (virtio-balloon).
+    fn request_inflate(&mut self, _pages: u32) {}
+    /// Host-side balloon control: ask the guest to report free pages (FREE_PAGE_HINT).
+    fn request_free_page_hint(&mut self) {}
+    /// Pages currently ballooned (virtio-balloon `actual`).
+    fn balloon_actual(&self) -> u32 {
+        0
+    }
     /// Host-side device-specific status: `(region, block, plugged, requested)` for virtio-mem.
     fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
         None
@@ -374,6 +382,15 @@ impl<D: VirtioDevice> MmioVirtio for VirtioMmio<D> {
     }
     fn request_mem_size(&mut self, size: u64) {
         self.inner.request_mem_size(size);
+    }
+    fn request_inflate(&mut self, pages: u32) {
+        self.inner.request_inflate(pages);
+    }
+    fn request_free_page_hint(&mut self) {
+        self.inner.request_free_page_hint();
+    }
+    fn balloon_actual(&self) -> u32 {
+        self.inner.balloon_actual()
     }
     fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
         self.inner.mem_status()
@@ -795,6 +812,15 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     fn request_mem_size(&mut self, size: u64) {
         self.inner.request_mem_size(size);
     }
+    fn request_inflate(&mut self, pages: u32) {
+        self.inner.request_inflate(pages);
+    }
+    fn request_free_page_hint(&mut self) {
+        self.inner.request_free_page_hint();
+    }
+    fn balloon_actual(&self) -> u32 {
+        self.inner.balloon_actual()
+    }
     fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
         self.inner.mem_status()
     }
@@ -1024,11 +1050,17 @@ impl<D: VirtioDevice> PciDevice<GuestMemoryMmap> for VirtioPci<D> {
         match pc::classify(offset) {
             pc::Window::Common(o) => self.write_common(o, data),
             pc::Window::Notify(o) => {
+                // virtio 1.x: the value written to Queue Notify is the virtqueue index; the
+                // register offset is queue_notify_off * notify_off_multiplier (e.g. queue 1 at
+                // offset 4), so the offset must not be mistaken for the queue number.
                 let nq = self.num_queues();
-                let q = if (o as usize) < nq {
+                let val = pc::u16_at(data) as usize;
+                let q = if val < nq {
+                    val
+                } else if (o as usize) < nq {
                     o as usize
                 } else {
-                    pc::u16_at(data) as usize
+                    usize::MAX
                 };
                 if q < nq && self.inner.notify(q, mem) {
                     self.raise_queue(q);

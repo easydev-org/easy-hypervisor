@@ -727,6 +727,19 @@ pub struct VirtioRngConfig {
     pub slot: Option<u8>,
 }
 
+/// `[virtio.balloon]`: virtio-balloon (device id 5). The host writes `num_pages` in config
+/// space and the guest returns pages (inflate/deflate) on the standard queues.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtioBalloonConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: VirtioTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u8>,
+}
+
 /// One virtio-serial port: guest-visible name + host backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1174,6 +1187,8 @@ pub struct VirtioConfig {
     #[serde(default)]
     pub rng: VirtioRngConfig,
     #[serde(default)]
+    pub balloon: VirtioBalloonConfig,
+    #[serde(default)]
     pub serial: VirtioSerialConfig,
     #[serde(default)]
     pub vsock: VirtioVsockConfig,
@@ -1210,6 +1225,7 @@ impl VirtioConfig {
     pub fn enabled_names(&self) -> Vec<&'static str> {
         let mut v = Vec::new();
         if self.rng.enabled { v.push("virtio-rng"); }
+        if self.balloon.enabled { v.push("virtio-balloon"); }
         if self.serial.enabled { v.push("virtio-serial"); }
         if self.vsock.enabled { v.push("virtio-vsock"); }
         if self.ninep.enabled { v.push("virtio-9p"); }
@@ -1231,6 +1247,7 @@ impl VirtioConfig {
     pub fn slot_of(&self, name: &str) -> Option<u8> {
         match name {
             "virtio-rng" => self.rng.slot,
+            "virtio-balloon" => self.balloon.slot,
             "virtio-serial" => self.serial.slot,
             "virtio-vsock" => self.vsock.slot,
             "virtio-9p" => self.ninep.slot,
@@ -1250,6 +1267,7 @@ impl VirtioConfig {
     pub fn transport_of(&self, name: &str) -> VirtioTransport {
         match name {
             "virtio-rng" => self.rng.transport,
+            "virtio-balloon" => self.balloon.transport,
             "virtio-serial" => self.serial.transport,
             "virtio-vsock" => self.vsock.transport,
             "virtio-9p" => self.ninep.transport,

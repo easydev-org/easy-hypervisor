@@ -644,6 +644,14 @@ pub trait PciDeviceInfo: Send {
     }
     /// Host-side device-specific control: change virtio-mem requested size (no-op for others).
     fn request_mem_size(&mut self, _size: u64) {}
+    /// Host-side balloon control: ask the guest to return `pages` pages (virtio-balloon).
+    fn request_inflate(&mut self, _pages: u32) {}
+    /// Host-side balloon control: ask the guest to report free pages (FREE_PAGE_HINT).
+    fn request_free_page_hint(&mut self) {}
+    /// Pages currently ballooned (virtio-balloon `actual`).
+    fn balloon_actual(&self) -> u32 {
+        0
+    }
     /// Host-side device-specific status: `(region, block, plugged, requested)` for virtio-mem.
     fn mem_status(&self) -> Option<(u64, u64, u64, u64)> {
         None
