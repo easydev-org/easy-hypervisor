@@ -8,13 +8,9 @@
 //! [`Vcpu`] + [`VcpuState`]. A second backend (easyos / mshv / whpx / TCG) is a sibling file that
 //! implements the same traits.
 
-use std::os::unix::io::{AsRawFd, RawFd};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-
 use kvm_ioctls::VcpuExit;
 
-use crate::hv::{Exit, HvError, Hypervisor, IoAccess, IoEventAddr, MemorySlot, OwnedExit, Vcpu, Vm};
+use crate::hv::{Exit, IoAccess};
 
 /// Map a raw KVM exit to the neutral [`Exit`]. Borrowed slices in the KVM exit are re-borrowed with the
 /// same lifetime, so the neutral Exit is valid exactly as long as the KVM one is.

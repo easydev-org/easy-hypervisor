@@ -22,7 +22,7 @@ use crate::arch::x86_64::regs::{LapicState, Msrs, Regs, Sregs};
 
 /// Map a raw KVM exit to the neutral [`Exit`]. Borrowed slices in the KVM exit are re-borrowed with the
 /// same lifetime, so the neutral Exit is valid exactly as long as the KVM one is.
-pub fn from_kvm<'a>(ex: VcpuExit<'a>) -> Exit<'a> {
+pub(super) fn from_kvm<'a>(ex: VcpuExit<'a>) -> Exit<'a> {
     match ex {
         VcpuExit::IoIn(port, data) => Exit::Io(IoAccess::PioIn { port, data }),
         VcpuExit::IoOut(port, data) => Exit::Io(IoAccess::PioOut { port, data }),
@@ -47,7 +47,7 @@ pub fn from_kvm<'a>(ex: VcpuExit<'a>) -> Exit<'a> {
 }
 
 /// A stable numeric code for a KVM exit the neutral enum does not model, for diagnostics only.
-fn kvm_exit_code(ex: &VcpuExit<'_>) -> u32 {
+pub(super) fn kvm_exit_code(ex: &VcpuExit<'_>) -> u32 {
     match ex {
         VcpuExit::Unknown => 0,
         VcpuExit::Exception => 1,

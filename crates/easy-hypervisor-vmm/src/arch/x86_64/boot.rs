@@ -6,7 +6,6 @@
 //! containing x86 register layouts themselves.
 
 use crate::hv::X86VcpuState;
-use crate::hv_regs::{Regs, Segment, Sregs};
 use crate::{multiboot, VmmError};
 
 // Linux boot protocol memory layout (the addresses Cloud Hypervisor and Firecracker use).
