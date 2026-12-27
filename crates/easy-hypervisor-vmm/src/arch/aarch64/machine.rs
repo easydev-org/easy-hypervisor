@@ -53,20 +53,42 @@ pub(crate) fn load_image_and_dtb(
     }
     mem.write_slice(&image, GuestAddress(load))
         .map_err(|e| VmmError::Memory(format!("load Image: {e}")))?;
-    let dtb_addr = (end + 0xfff) & !0xfff;
+    // Optional initramfs: placed 2 MiB-aligned after the kernel image (its declared image_size
+    // covers .bss, so use that when it is larger than the file length).
+    let kernel_end = load + h.image_size.max(image.len() as u64);
+    let mut initrd_range = None;
+    let mut next_free = (end + 0xfff) & !0xfff;
+    if let Some(path) = config.initrd.as_ref() {
+        let initrd = std::fs::read(path)
+            .map_err(|e| VmmError::Load(format!("read initrd {path}: {e}")))?;
+        let start = (kernel_end + 0x1f_ffff) & !0x1f_ffff;
+        let istart = start;
+        let iend = istart + initrd.len() as u64;
+        if iend > VIRT_RAM_BASE + mem_size {
+            return Err(VmmError::Load(format!(
+                "initrd {:#x}..{:#x} exceeds RAM", istart, iend
+            )));
+        }
+        mem.write_slice(&initrd, GuestAddress(istart))
+            .map_err(|e| VmmError::Memory(format!("load initrd: {e}")))?;
+        initrd_range = Some((istart, iend));
+        next_free = (iend + 0xfff) & !0xfff;
+    }
+    let dtb_addr = next_free;
     let dtb_max = 0x10000u64;
     if dtb_addr + dtb_max > VIRT_RAM_BASE + mem_size {
         return Err(VmmError::Load("not enough RAM for the DTB".into()));
     }
     let bootargs = config.cmdline.clone().unwrap_or_default();
-    let dtb = build_virt_dtb(vcpus, mem_size, &bootargs, virtio, dtb_addr, dtb_max, gicv3);
+    let dtb = build_virt_dtb(vcpus, mem_size, &bootargs, virtio, initrd_range, dtb_addr, dtb_max, gicv3);
     mem.write_slice(&dtb, GuestAddress(dtb_addr))
         .map_err(|e| VmmError::Memory(format!("load DTB: {e}")))?;
     tracing::info!(
         entry = format!("{:#x}", load),
         dtb = format!("{:#x}", dtb_addr),
         dtb_len = dtb.len(),
-        "loaded arm64 Image + DTB"
+        initrd = ?initrd_range,
+        "loaded arm64 Image + initrd + DTB"
     );
     Ok((load, dtb_addr))
 }

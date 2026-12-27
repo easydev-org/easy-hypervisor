@@ -202,6 +202,7 @@ pub fn build_virt_dtb(
     ram_size: u64,
     bootargs: &str,
     virtio: &[(u64, u32)],
+    initrd: Option<(u64, u64)>,
     dtb_load: u64,
     dtb_size: u64,
     gicv3: bool,
@@ -217,7 +218,15 @@ pub fn build_virt_dtb(
     // /chosen
     f.begin_node("chosen");
     f.prop_str("bootargs", bootargs);
-    f.prop_u32("linux,initrd-start", 0);
+    f.prop_str("stdout-path", "/pl011@9000000");
+    if let Some((start, end)) = initrd {
+        // 64-bit values as two big-endian cells (root #address-cells = 2).
+        let mut v = [0u8; 8];
+        v.copy_from_slice(&start.to_be_bytes());
+        f.prop("linux,initrd-start", &v);
+        v.copy_from_slice(&end.to_be_bytes());
+        f.prop("linux,initrd-end", &v);
+    }
     f.end_node();
 
     // /memory
@@ -357,7 +366,7 @@ mod tests {
 
     #[test]
     fn dtb_has_fdt_magic_and_balanced_nodes() {
-        let dtb = build_virt_dtb(2, 0x8000_0000, "console=ttyAMA0", &[(VIRT_VIRTIO_MMIO, 48)], 0x4800_0000, 0x1000, true);
+        let dtb = build_virt_dtb(2, 0x8000_0000, "console=ttyAMA0", &[(VIRT_VIRTIO_MMIO, 48)], None, 0x4800_0000, 0x1000, true);
         let magic = u32::from_be_bytes(dtb[0..4].try_into().unwrap());
         assert_eq!(magic, FDT_MAGIC);
         let total = u32::from_be_bytes(dtb[4..8].try_into().unwrap()) as usize;
