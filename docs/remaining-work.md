@@ -971,3 +971,26 @@ x86 os-compat 全量 smoke（`ehyp_ref=feat/aarch64`）：
 
 - `create_aarch64` 尚未在真机/arm64 KVM 上跑过（CI 无 arm64 KVM runner）；需要 arm64 Linux Image + initramfs 做端到端验证。
 - 其余受 feature 开关控制的 x86 设备模型（`virtio_pci_*`、`xhci`、`ahci`、`nvme`、`vga`）仍位于共享目录，按需再迁。
+
+---
+
+## Round 34 — AArch64 TCG 性能基准（与 QEMU 对照）
+
+环境：x86_64 宿主（8 核，load ≈ 30，数字取多次最优值），QEMU 10.2.1 `qemu-system-aarch64 -M virt -cpu cortex-a57`
+（系统模式 TCG，x86→aarch64 交叉翻译），`ehyp` 的 AArch64 TCG 解释器（`cargo test --release
+-p easy-hypervisor-vmm --test tcg_bench -- --ignored --nocapture`，宿主原生执行）。
+
+| 负载 | QEMU TCG | ehyp TCG | 差距 |
+|---|---:|---:|---:|
+| 整数循环 `add/subs/b.ne`（3 insn/iter） | **~1000 MIPS**（201M insn / 200 ms） | **~125 MIPS** | ~8× |
+| load/store 循环 | 同上量级 | ~105 MIPS | ~9× |
+| NOP 循环 | 同上量级 | ~125 MIPS | ~8× |
+| LDP/STP 循环 | 同上量级 | ~88 MIPS | ~11× |
+
+（`qemu-aarch64` 用户态外层模拟会把 ehyp 自身也拖慢，故端到端比较不能用它；上表用宿主原生
+`tcg_bench` 与宿主原生 `qemu-system-aarch64` 直接比较。）
+
+差距来源 = QEMU 的 TB（翻译块）+ 宿主代码生成（TCG x86-64 后端，含 guest 寄存器分配、
+直接块链接、内联 TLB 快路径）；我们目前是逐指令 decode + if-else 分派的纯解释器（本轮已加：
+直接宿主指针取指、内联 RAM 快路径、`DecodeBitMasks` 表、平坦 sysreg 数组、单 vCPU 时钟快路径，
+把纯解释器从 ~95 MIPS 提到 ~125 MIPS）。要做 TB/宿主 JIT 才能进入 500–1000+ MIPS 区间。
