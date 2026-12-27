@@ -1,0 +1,29 @@
+//! x86_64 platform models: the PC chipset and firmware-visible devices (ACPI, CMOS/RTC, DMA,
+//! HPET, i8042, IOAPIC, PIT/PIC, MP table, PIRQ, fw_cfg, SMBIOS, q35 layout, PVH/Multiboot boot
+//! structures, AppleSMC, CFI pflash). None of these exist on AArch64; the shared machine code
+//! reaches them through this module so an AArch64 build can omit the whole tree.
+
+pub mod acpi;
+pub mod acpi_aml;
+pub mod acpi_pm;
+#[cfg(feature = "dev-applesmc")]
+pub mod applesmc;
+pub mod cmos;
+pub mod cpu_hotplug;
+pub mod cpumodel;
+pub mod dma;
+pub mod fw_cfg;
+pub mod ged;
+pub mod hpet;
+pub mod i8042;
+pub mod ioapic;
+pub mod mptable;
+#[cfg(feature = "boot-multiboot")]
+pub mod multiboot;
+#[cfg(feature = "dev-pflash")]
+pub mod pflash;
+pub mod pirq;
+pub mod pit_pic;
+pub mod pvh;
+pub mod q35_plan;
+pub mod smbios;

@@ -23,6 +23,20 @@ extern crate alloc;
 /// Architecture-specific guest code (registers, boot, KVM ioctl layer), split by guest ISA.
 pub mod arch;
 
+/// x86_64 platform models re-exported at the crate root under their historical names, so the
+/// shared code keeps using `crate::acpi`/`crate::ioapic`/... on x86_64 builds while the whole tree
+/// lives in [`arch::x86_64::platform`]. (AArch64 builds have no PC chipset.)
+pub use crate::arch::x86_64::platform::{
+    acpi, acpi_aml, acpi_pm, cmos, cpu_hotplug, cpumodel, dma, fw_cfg, ged, hpet, i8042, ioapic,
+    mptable, pirq, pit_pic, pvh, q35_plan, smbios,
+};
+#[cfg(feature = "dev-applesmc")]
+pub use crate::arch::x86_64::platform::applesmc;
+#[cfg(feature = "dev-pflash")]
+pub use crate::arch::x86_64::platform::pflash;
+#[cfg(feature = "boot-multiboot")]
+pub use crate::arch::x86_64::platform::multiboot;
+
 /// Cross-platform raw descriptor type: a Unix fd on Unix, a HANDLE-sized integer on Windows.
 #[cfg(unix)]
 pub type RawFd = std::os::unix::io::RawFd;
@@ -46,22 +60,10 @@ pub mod hv_whpx;
 pub mod vp;
 #[cfg(feature = "dev-ahci")]
 pub mod ahci;
-pub mod cmos;
-
-pub mod cpu_hotplug;
-pub mod dma;
 pub mod firmware;
-pub mod fw_cfg;
-pub mod ged;
-pub mod hpet;
-pub mod i8042;
-pub mod ioapic;
-pub mod mptable;
 #[cfg(feature = "dev-nvme")]
 pub mod nvme;
 pub mod pci;
-pub mod pirq;
-pub mod pit_pic;
 pub(crate) use crate::arch::x86_64::boot::{
     CMDLINE_ADDR, E820_RAM, E820_RESERVED, KERNEL_LOAD_ADDR, XEN_HVM_START_MAGIC_VALUE,
     ZERO_PAGE_START,
@@ -72,13 +74,9 @@ pub mod hv_regs {
     //! [`crate::arch::x86_64::regs`].
     pub use crate::arch::x86_64::regs::*;
 }
-pub mod acpi;
-pub mod acpi_aml;
-pub mod acpi_pm;
 pub mod cpuio;
 pub mod exec;
 pub mod vnc;
-pub mod smbios;
 #[cfg(feature = "dev-virtio-blk")]
 pub mod virtio_pci_blk;
 #[cfg(feature = "dev-virtio-blk")]
@@ -92,11 +90,7 @@ pub mod virtio_pci_net;
 #[cfg(feature = "dev-vga")]
 pub mod vga;
 /// CFI pflash for the OVMF VARS half (writable NVRAM). `dev-pflash`.
-#[cfg(feature = "dev-pflash")]
-pub mod pflash;
 /// AppleSMC at I/O 0x300 (macOS XNU platform expert). `dev-applesmc`.
-#[cfg(feature = "dev-applesmc")]
-pub mod applesmc;
 /// xHCI USB host controller (qemu-xhci + HID keyboard/tablet). `dev-xhci`.
 #[cfg(feature = "dev-xhci")]
 pub mod usb_msd;
@@ -138,7 +132,6 @@ pub(crate) fn make_virtio_blk_mq(
 #[cfg(feature = "agent-protocol")]
 pub mod agent_reverse;
 pub mod bus;
-pub mod cpumodel;
 pub mod defer;
 pub mod control;
 pub mod ctrl;
@@ -155,7 +148,6 @@ pub mod device_io;
 pub mod device_plan;
 pub mod device_support;
 pub mod framebuffer;
-pub mod q35_plan;
 pub mod devices;
 pub use devices::{DevCtx, Devices};
 pub mod disk;
@@ -167,8 +159,6 @@ pub mod machine_pc;
 pub mod machine_run;
 pub mod metrics;
 #[cfg(feature = "boot-multiboot")]
-pub mod multiboot;
-pub mod pvh;
 pub mod net_forward;
 /// P5 device-process isolation for virtio-net (host-side backend child process).
 #[cfg(unix)]
