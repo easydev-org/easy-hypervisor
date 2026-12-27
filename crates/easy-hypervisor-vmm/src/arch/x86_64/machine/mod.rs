@@ -6,3 +6,7 @@
 pub mod machine_create;
 #[path = "pc.rs"]
 pub mod machine_pc;
+#[path = "ap.rs"]
+pub mod ap;
+#[path = "run.rs"]
+pub mod run;
