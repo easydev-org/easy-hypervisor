@@ -308,9 +308,10 @@ pub fn build_virt_dtb(
     );
     f.end_node();
 
-    // /pl011@9000000
+    // /pl011@9000000: an AMBA PrimeCell, so the compatible list must carry "arm,primecell"
+    // (Linux's of_amba_device_create ignores the node otherwise and ttyAMA0 never appears).
     f.begin_node("pl011@9000000");
-    f.prop_str("compatible", "arm,pl011");
+    f.prop("compatible", b"arm,pl011\0arm,primecell\0");
     f.prop_reg(VIRT_UART0, 0x1000);
     f.prop(
         "interrupts",
@@ -322,8 +323,18 @@ pub fn build_virt_dtb(
             v
         },
     );
-    f.prop_str("clock-names", "uartclk");
+    f.prop_u32("clocks", 2);
+    f.prop("clock-names", b"uartclk\0apb_pclk\0");
     f.prop_u32("clock-frequency", 24_000_000);
+    f.end_node();
+
+    // /apb-pclk: fixed 24 MHz reference clock (phandle 2) for the PL011.
+    f.begin_node("apb-pclk");
+    f.prop_str("compatible", "fixed-clock");
+    f.prop_u32("#clock-cells", 0);
+    f.prop_u32("clock-frequency", 24_000_000);
+    f.prop_str("clock-output-names", "clk24mhz");
+    f.prop_u32("phandle", 2);
     f.end_node();
 
     // /virtio_mmio@a000000 + ...: GIC SPI `irq` (GIC interrupt id = irq; SPIs start at 32).

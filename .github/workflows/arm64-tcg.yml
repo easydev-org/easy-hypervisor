@@ -103,7 +103,7 @@ jobs:
           vcpus = 1
           kernel = "$PWD/work/Image"
           initrd = "$PWD/work/initrd.img"
-          cmdline = "console=ttyAMA0 rdinit=/sbin/init"
+          cmdline = "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/sbin/init"
           work_dir = "$PWD/work"
           serial_log = "$PWD/work/serial.log"
           TOML
@@ -111,7 +111,7 @@ jobs:
           echo "=== serial tail ==="; tail -40 work/serial.log || true
           echo "=== serve tail ==="; tail -20 work/serve.log || true
           grep -q "Booting Linux" work/serial.log
-          grep -qE "Run /init|initramfs|systemd|Linux version" work/serial.log
+          grep -qE "pl011|ttyAMA|initramfs|systemd|Linux version" work/serial.log
 
       - name: upload artifacts
         if: always()
