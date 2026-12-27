@@ -142,9 +142,9 @@ pub struct Aarch64 {
     asid: u16,
     tlb: Vec<TlbEntry>,
     tlb_gen: u32,
-    /// Instruction-fetch fast path: VPN + 1 of the current code page, RAM offset of the page.
+    /// Instruction-fetch fast path: VPN + 1 of the current code page, host pointer to the page.
     fetch_vpn: u64,
-    fetch_off: usize,
+    fetch_ptr: usize,
     fetch_el: u32,
     /// Next data access is an unprivileged one (LDTR/STTR).
     unpriv: bool,
@@ -395,7 +395,7 @@ impl Aarch64 {
             tlb: vec![TlbEntry::default(); mmu::TLB_SIZE],
             tlb_gen: 1,
             fetch_vpn: 0,
-            fetch_off: 0,
+            fetch_ptr: 0,
             fetch_el: 0,
             unpriv: false,
             timer: [(0, 0); 2],
@@ -435,21 +435,21 @@ impl Aarch64 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn rz(&self, r: usize) -> u64 {
         if r == 31 { 0 } else { self.x[r] }
     }
-    #[inline]
+    #[inline(always)]
     fn rs(&self, r: usize) -> u64 {
         if r == 31 { self.sp } else { self.x[r] }
     }
-    #[inline]
+    #[inline(always)]
     fn wz(&mut self, r: usize, v: u64, sf: bool) {
         if r != 31 {
             self.x[r] = if sf { v } else { v as u32 as u64 };
         }
     }
-    #[inline]
+    #[inline(always)]
     fn ws(&mut self, r: usize, v: u64, sf: bool) {
         let v = if sf { v } else { v as u32 as u64 };
         if r == 31 { self.sp = v } else { self.x[r] = v }
@@ -1443,6 +1443,11 @@ impl Aarch64 {
     pub fn run_tcg(&mut self, bus: &mut Bus, n: u64) -> (u64, Option<Stop>) {
         const BATCH: u64 = 32;
         bus.cur_cpu = self.id;
+        self.fetch_vpn = 0; // re-derive the code-page host pointer for this bus
+        let single_cpu = bus.ncpus == 1;
+        // One tick per instruction for a single vCPU (avoids a div-ceil in the inner batch loop,
+        // QEMU's icount/clock fast path when ncpus == 1).
+        let single_cpu = bus.ncpus == 1;
         // WFI: stay parked until an interrupt is pending on this CPU; then resume.
         if bus.ctl[self.id].waiting {
             if bus.clint.mtime >= self.timer_deadline {
@@ -1456,7 +1461,7 @@ impl Aarch64 {
         let mut done = 0;
         while done < n {
             let k = (n - done).min(BATCH);
-            bus.clint.mtime += bus.ticks(k);
+            if single_cpu { bus.clint.mtime += k; } else { bus.clint.mtime += bus.ticks(k); }
             if self.pre(bus) {
                 done += 1;
                 continue;
@@ -1481,7 +1486,7 @@ impl Aarch64 {
             if bus.mmio_exit.is_some() {
                 return (done + j, None);
             }
-            bus.clint.mtime -= bus.ticks(k) - bus.ticks(j);
+            if single_cpu { bus.clint.mtime -= k - j; } else { bus.clint.mtime -= bus.ticks(k) - bus.ticks(j); }
             done += j;
             if let Some(code) = bus.halt {
                 return (done, Some(Stop::Halt(code)));

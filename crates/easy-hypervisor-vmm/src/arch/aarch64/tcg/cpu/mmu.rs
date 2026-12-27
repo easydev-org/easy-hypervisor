@@ -240,18 +240,33 @@ impl Aarch64 {
     }
 
     /// Fetch the instruction word at pc.
+    ///
+    /// Fast path: one unaligned 32-bit load through `fetch_ptr` (host address of the current guest
+    /// code page), like QEMU's direct host-pointer instruction fetch. The page is re-derived only
+    /// when the virtual page or EL changes (or `run_tcg` resets the cache).
+    #[inline(always)]
     pub(super) fn fetch(&mut self, bus: &mut Bus) -> Result<u32, Ex> {
         let pc = self.pc;
-        let po = (pc & 0xfff) as usize;
         if self.fetch_vpn == (pc >> 12) + 1 && self.fetch_el == self.el {
-            let off = self.fetch_off + po;
-            return Ok(u32::from_le_bytes(bus.ram()[off..off + 4].try_into().unwrap()));
+            let po = (pc & 0xfff) as usize;
+            // SAFETY: `fetch_ptr` is the host address of a 4 KiB guest code page inside the
+            // bus's RAM (which never moves during a vCPU run); `po` is within that page.
+            let w = unsafe { std::ptr::read_unaligned((self.fetch_ptr as *const u8).add(po) as *const u32) };
+            return Ok(u32::from_le(w));
         }
+        self.fetch_slow(bus)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fetch_slow(&mut self, bus: &mut Bus) -> Result<u32, Ex> {
+        let pc = self.pc;
         let pa = self.translate(bus, pc, Access::Fetch, false)?;
         let w = bus.read(pa, 4).map_err(|_| Ex::sync(EC_IABORT_LOWER, 0x10, Some(pc), false))?;
         if let Some(off) = bus.ram_off(pa & !0xfff, 0x1000) {
+            // SAFETY: `off` is inside the bus's RAM slice, which outlives the vCPU run.
+            self.fetch_ptr = unsafe { bus.ram().as_ptr().add(off) } as usize;
             self.fetch_vpn = (pc >> 12) + 1;
-            self.fetch_off = off;
             self.fetch_el = self.el;
         }
         Ok(w as u32)

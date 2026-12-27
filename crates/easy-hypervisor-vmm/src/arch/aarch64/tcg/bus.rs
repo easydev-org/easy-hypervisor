@@ -342,14 +342,28 @@ impl Bus {
         Some(&mut self.ram[off..off + len])
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read(&mut self, addr: u64, size: usize) -> Result<u64, BusError> {
         debug_assert!(matches!(size, 1 | 2 | 4 | 8));
-        if let Some(off) = self.ram_off(addr, size) {
-            let mut b = [0u8; 8];
-            b[..size].copy_from_slice(&self.ram[off..off + size]);
-            return Ok(u64::from_le_bytes(b));
+        // QEMU softmmu fast path: RAM hit = one bounds check + one unaligned load.
+        let off = addr.wrapping_sub(self.ram_base) as usize;
+        if off < self.ram.len() && off + size <= self.ram.len() {
+            // SAFETY: the bounds check above guarantees the read stays in the RAM slice.
+            let p = unsafe { self.ram.as_ptr().add(off) };
+            let v = match size {
+                1 => (unsafe { *p }) as u64,
+                2 => (unsafe { std::ptr::read_unaligned(p as *const u16) }) as u64,
+                4 => (unsafe { std::ptr::read_unaligned(p as *const u32) }) as u64,
+                _ => unsafe { std::ptr::read_unaligned(p as *const u64) },
+            };
+            return Ok(u64::from_le(v));
         }
+        self.read_slow(addr, size)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_slow(&mut self, addr: u64, size: usize) -> Result<u64, BusError> {
         if let Some((pa, sz, v)) = self.pending_read {
             if pa == addr && sz == size {
                 self.pending_read = None;
@@ -364,13 +378,27 @@ impl Bus {
         Err(BusError(addr))
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn write(&mut self, addr: u64, size: usize, val: u64) -> Result<(), BusError> {
         debug_assert!(matches!(size, 1 | 2 | 4 | 8));
-        if let Some(off) = self.ram_off(addr, size) {
-            self.ram[off..off + size].copy_from_slice(&val.to_le_bytes()[..size]);
+        let off = addr.wrapping_sub(self.ram_base) as usize;
+        if off < self.ram.len() && off + size <= self.ram.len() {
+            // SAFETY: the bounds check above guarantees the write stays in the RAM slice.
+            let p = unsafe { self.ram.as_mut_ptr().add(off) };
+            match size {
+                1 => unsafe { *p = val as u8 },
+                2 => unsafe { std::ptr::write_unaligned(p as *mut u16, (val as u16).to_le()) },
+                4 => unsafe { std::ptr::write_unaligned(p as *mut u32, (val as u32).to_le()) },
+                _ => unsafe { std::ptr::write_unaligned(p as *mut u64, val.to_le()) },
+            }
             return Ok(());
         }
+        self.write_slow(addr, size, val)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_slow(&mut self, addr: u64, size: usize, val: u64) -> Result<(), BusError> {
         if let Some((pa, sz)) = self.pending_write {
             if pa == addr && sz == size {
                 self.pending_write = None;
