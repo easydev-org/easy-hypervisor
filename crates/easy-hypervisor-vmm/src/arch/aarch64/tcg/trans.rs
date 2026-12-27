@@ -684,14 +684,14 @@ impl Tr {
         let rd = i & 31;
         let lsb = (i >> 10) & 0x3f;
         self.ld_zr(R15, rn);
-        self.ld_zr(R12, rm);
+        self.ld_zr(RDI, rm);
         if !sf {
             self.a.mov_rr(false, R15, R15);
-            self.a.mov_rr(false, R12, R12);
+            self.a.mov_rr(false, RDI, RDI);
             // ((rn as u64) << 32 | rm) >> (lsb & 31)
             self.a.mov_r_imm32(false, RCX, lsb & 31);
             // build 64-bit: (rn << 32) | rm, then >> (lsb & 31)
-            self.a.mov_rr(true, RAX, R12);
+            self.a.mov_rr(true, RAX, RDI);
             self.a.shl_r_imm(true, R15, 32);
             self.a.or_rr(true, RAX, R15);
             self.a.shift_cl(true, 5, RAX);
@@ -709,7 +709,7 @@ impl Tr {
             self.a.mov_r_imm32(false, RCX, (64 - lsb) as u32);
             self.a.shift_cl(true, 4, RDX); // rn << (64-lsb)
             self.a.or_rr(true, RAX, RDX);
-            self.a.mov_rr(true, RDX, R12);
+            self.a.mov_rr(true, RDX, RDI);
             self.a.mov_r_imm32(false, RCX, lsb as u32);
             self.a.shift_cl(true, 5, RDX); // rm >> lsb
             self.a.or_rr(true, RAX, RDX);
@@ -1116,7 +1116,16 @@ impl Tr {
         }
         match kind {
             0 => {
-                self.a.imul_rr(sf, RAX, RSI);
+                if !sf {
+                    // 32-bit multiply: compute in 64-bit and truncate (0xffffffff * 0xffffffff must
+                    // wrap to the low 32 bits, not the sign-extended imm32 of imul r32,r32).
+                    self.a.mov_rr(true, RAX, RAX);
+                    self.a.mov_rr(true, RSI, RSI);
+                    self.a.imul_rr(true, RAX, RSI);
+                    self.a.mov_rr(false, RAX, RAX);
+                } else {
+                    self.a.imul_rr(true, RAX, RSI);
+                }
             }
             1 if sf => {
                 // SMADDL / SMSUBL: sign-extend w* w* -> 64, add/sub x
@@ -1136,14 +1145,20 @@ impl Tr {
             self.a.mov_rr(false, RAX, RAX);
         }
         if ra != 31 {
+            // MSUB/MSUBL: Ra - Rn*Rm (the accumulator is subtracted FROM), MADD: Ra + Rn*Rm.
             self.ld_zr(RSI, ra);
             if o0 == 0 {
                 self.a.add_rr(sf, RAX, RSI);
             } else {
-                self.a.sub_rr(sf, RAX, RSI);
+                self.a.mov_rr(sf, RDX, RSI);
+                self.a.sub_rr(sf, RDX, RAX);
+                self.a.mov_rr(sf, RAX, RDX);
             }
         } else if o0 == 1 {
             self.a.neg_r(sf, RAX);
+        }
+        if !sf {
+            self.a.mov_rr(false, RAX, RAX);
         }
         self.st_zr(rd, RAX, sf);
         true

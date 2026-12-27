@@ -1144,10 +1144,18 @@ P0 平台层（三 OS 可编译）
   （LDP 32/64 与 LDPSW 的 scale/sign 搞混）、`do_ldst` 把 64-bit `opc==2` 当 PRFM、`LDRSB/LDRSH` 32-bit
   条件写错、`EXIT_INTERP` 未回滚预算计数导致解释器多算一条指令、MRS/MSR 被 NOP 掩码误匹配。
   差分：`jit_check` 全过；`jit_step_diff` 对真实内核 Image 跑 **200,000,000 条指令逐 512 条对比完全一致**。
-- **剩余**：x86_64 宿主 `ehyp run --config` 启动真实 arm64 Linux（Ubuntu Image+initrd）时，JIT 路径在
-  `Ignoring spurious kernel translation fault` 后停住（解释器路径可继续解包 initramfs 到 217 行日志）。
-  说明还有一条只在内核 MMU/异常路径触发的 JIT 语义差异（差分测试在 200M 条内未覆盖到该路径）；需要
-  继续用内核日志+单指令差分定位修复。P2（UEFI/ACPI/PCIe/ITS/WoA）待 P1 内核启动修好后推进。
+- **2026-12-27 后续（已修复）**：x86_64 宿主 `ehyp run --config` 启动真实 arm64 Linux（Ubuntu Image+initrd）
+  停在 `Ignoring spurious kernel translation fault`，根因两个：
+  1. `MSUB` 语义搞成 `Ra - Rn*Rm` 的顺序错 + 32-bit W-form 未截断，导致 kernel 的 32 位取模
+     `msub w1,w1,w4,w2` 算出负数索引、查表加载越界页（`ldrh [x5, x1, lsl #1]`），触发 FC=5
+     翻译 fault，内核把它当 spurious fault 循环。修复后差分测试加入 msub/msub2 用例；
+  2. `flush_tlb_impl`/`update_asid` 里 `clear_tbs()` 把 TB 缓存每次 TLBI 全清，内核上下文切换/页表更新
+     后要重新翻译 6000+ 个块，吞吐掉到 1/50。TB 不缓存翻译结果（每次内存访问内联重查 TLB），
+     TLBI 只需清 TLB → 不再清 TB。
+  结果：JIT 路径启动 Ubuntu 7.0.0-48 arm64 Image + initrd 完整解包 initramfs 并走到与解释器/QEMU 相同的
+  `VFS: Unable to mount root fs` panic（该云镜像 initrd 需要 root= 盘）；裸机 bench5 仍 ~600–660 MIPS。
+- **剩余**：该 initrd 需要 root 盘（加 virtio-blk 根盘即可继续到 /init）；P2（UEFI/ACPI/PCIe/ITS/WoA）
+  待推进。
 
 ### P2 — AArch64 机器补全（UEFI / ACPI / PCIe / ITS）— 为 WoA 做准备
 - `virt` 补 PL031 RTC、`KernelFormat::Uefi`（EDK2 ArmVirtQemu/AAVMF LNG/LTSC 固件 + pflash vars）、

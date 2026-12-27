@@ -57,8 +57,11 @@ impl Aarch64 {
     pub(super) fn flush_tlb_impl(&mut self) {
         self.tlb_gen = self.tlb_gen.wrapping_add(1);
         self.fetch_vpn = 0;
-        #[cfg(all(target_arch = "x86_64", unix))]
-        self.clear_tbs();
+        // Compiled blocks are keyed by guest VA and do not bake in any translation: every memory
+        // access re-checks the software TLB inline (and exits to the interpreter on a miss). A
+        // guest TLBI therefore only invalidates the TLB, NOT the translation-block cache. Clearing
+        // TBs here made every kernel TLBI (context switches, page-table updates) re-translate the
+        // whole working set and dropped throughput by >50x.
     }
 
     /// ASID currently in effect (TCR_EL1.A1 picks which TTBR holds it).
@@ -66,8 +69,6 @@ impl Aarch64 {
         let src = if self.tcr >> 22 & 1 == 1 { self.ttbr1 } else { self.ttbr0 };
         self.asid = (src >> 48) as u16;
         self.fetch_vpn = 0;
-        #[cfg(all(target_arch = "x86_64", unix))]
-        self.clear_tbs();
     }
 
     fn fault(&self, acc: Access, va: u64, fsc: u32) -> Ex {

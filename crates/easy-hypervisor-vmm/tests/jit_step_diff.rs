@@ -16,12 +16,31 @@ fn kernel_step_diff() {
     let Ok(image) = std::fs::read(&path) else { eprintln!("skip: no image at {path}"); return; };
     let n: u64 = std::env::var("EHYP_DIFF_N").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
     let chunk: u64 = std::env::var("EHYP_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
+    // Mirror the virt machine's load_image_and_dtb: Image at 0x4000_0000, initrd 2 MiB-aligned
+    // after image_size, DTB after initrd, x0 = DTB.
+    let initrd = std::env::var("EHYP_INITRD").ok().and_then(|p| std::fs::read(&p).ok());
+    let image_size = u64::from_le_bytes(image[0x10..0x18].try_into().unwrap()).max(image.len() as u64);
+    let mem_size: u64 = (std::env::var("EHYP_MEM_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(2048)) << 20;
+    let mut next_free = (0x4000_0000u64 + image_size + 0xfff) & !0xfff;
+    let mut initrd_range = None;
+    if let Some(rd) = initrd.as_ref() {
+        let start = (0x4000_0000u64 + image_size + 0x1f_ffff) & !0x1f_ffff;
+        initrd_range = Some((start, start + rd.len() as u64));
+        next_free = (start + rd.len() as u64 + 0xfff) & !0xfff;
+    }
+    let dtb_addr = next_free;
+    let cmdline = std::env::var("EHYP_CMDLINE").unwrap_or_else(|_| "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/sbin/init".into());
+    let dtb = easy_hypervisor_vmm::arch::aarch64::boot::build_virt_dtb(1, mem_size, &cmdline, &[], initrd_range, dtb_addr, 0x10000, false);
     let fresh = || {
-        let mut bus = Bus::new(0x4000_0000, 2048 << 20);
+        let mut bus = Bus::new(0x4000_0000, mem_size as usize);
         bus.load(0x4000_0000, &image).unwrap();
+        if let Some(rd) = initrd.as_ref() {
+            bus.load(initrd_range.unwrap().0, rd).unwrap();
+        }
+        bus.load(dtb_addr, &dtb).unwrap();
         let mut c = Aarch64::new(0);
         c.set_pc(0x4000_0000);
-        c.set_reg(0, 0x4000_1000);
+        c.set_reg(0, dtb_addr);
         (bus, c)
     };
     let (mut bj, mut cj) = fresh();

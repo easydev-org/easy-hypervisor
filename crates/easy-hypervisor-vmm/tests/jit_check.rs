@@ -54,6 +54,13 @@ fn jit_matches_interpreter() {
     check("mul1", &[0x9b067ca4, 0x9b061ca5, 0x9ac608c6, 0x9ac60cc7, 0x9ac620c8, 0x9ac62cc9, 0xdac010ca, 0xdac00ccb], &[(4, 7), (5, 3), (6, 100), (7, -9i64 as u64), (8, 3)], 8);
     // stp x29, x30, [sp, #16] ; add x29, sp, #16
     check("stp-x29", &[0xa9017bfd, 0x910043fd], &[(31, 0x4000_8000), (29, 0x4455_cfa0), (30, 0x1111)], 2);
+    // msub w1, w1, w4, w2 ; cmp x1, #0x64 ; b.cs ; adrp x5 ; add x5, x5, #0x230 ; ldrh w0, [x5, x1, lsl #1]
+    // (the exact sequence that faulted in the kernel: x1 = 0xffffffcb - 100*2 ... check the
+    // 32-bit MSUB and the 32-bit truncation feeding the 64-bit unsigned compare.)
+    check("msub", &[0x1b048821, 0xf101903f], &[(1, 0x64), (2, 0x1234_5678_9abc_def0), (4, 0x0000_0000_0000_0002)], 2);
+    check("msub2", &[0x1b048821, 0xf101903f], &[(1, 0x64), (2, 0x0000_0002_0000_0002), (4, 0x0000_0000_0000_0002)], 2);
+    check("msub3", &[0x1b048821], &[(1, 5), (2, 0), (4, 0)], 1);
+    check("msub4", &[0x1b048821], &[(1, 1), (2, 0x9abc_def0), (4, 2)], 1);
     // ldr literal + adr
     check("lit1", &[0x58000044, 0x10000063, 0xd503201f, 0xd503201f, 0x11223344, 0x55667788], &[], 5);
 }
