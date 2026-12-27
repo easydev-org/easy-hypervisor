@@ -112,14 +112,36 @@ impl MicroVm {
             ctl.ram_slots.lock().unwrap_or_else(|e| e.into_inner()).push((2, HIGH_RAM_BASE, high_ram));
         }
 
-        // Optional RAM-backed display framebuffer (macOS WindowServer needs plain RAM stores for
-        // its per-pixel writes; an MMIO-trapped BAR0 makes it never finish a frame). Two KVM slots:
-        // primary at 0xC0000000 (WindowServer's BAR0 target) and alternate at 0x80000000 (XNU's
-        // early console window — OpenCore programs BAR0 twice).
+        // RAM-backed display framebuffer: give the display's linear framebuffer a KVM RAM slot so
+        // pixel writes are plain guest stores ("no MMIO trap"), which is what qemu does for
+        // virtio-vga (BAR0 *is* the 8 MiB VRAM), stdvga's linear window and macOS WindowServer.
+        //
+        // WHY this is not opt-in anymore (BlissOS 2-vCPU rcu_preempt stall, issue #2): with a
+        // trapped BAR0 every `fbcon` glyph store and every guest blit became one VM exit. Measured on
+        // the same runner + disk: with the MMIO path the Android-x86 6.1 kernel reached "IPI shorthand
+        // broadcast: enabled" only after 98-436 s and intermittently blew up in
+        // `smp_call_function_many_cond` (the BSP spins waiting for a CALL_FUNCTION IPI while the AP is
+        // parked in `native_safe_halt`, vIRR pending but `irr_pending` stale). With the RAM-backed
+        // BAR0 the same boot takes 2.6-3.3 s to that line and 5/5 runs pass in ~35 s. The console
+        // path also stops starving RCU because the guest no longer spends its early boot in the MMIO
+        // emulator with interrupts off.
+        //
+        // Two KVM slots: primary at 0xC0000000 (what firmware programs BAR0 to on q35/OVMF) and an
+        // alternate at 0x80000000 (XNU's early console window — OpenCore programs BAR0 twice).
+        // stdvga keeps its own aliased host-LFB path further below (a second slot at 0xC0000000 for
+        // stdvga regressed SeaBIOS guests whose BAR0 lives at 0xFD000000 and OpenBSD's efifb), so it
+        // still needs `display.ramfb = true` to opt in.
         let mut pc_fb_mem: Option<std::sync::Arc<vm_memory::GuestMemoryMmap>> = None;
         let mut pc_fb_alt: Option<(std::sync::Arc<vm_memory::GuestMemoryMmap>, u64)> = None;
         const PC_FB_PADDR: u64 = 0xC000_0000;
-        if let Some(disp) = config.display.as_ref().filter(|d| d.ramfb) {
+        // Default ON for virtio-gpu/virtio-vga (the device shapes whose BAR0 is a plain VRAM window);
+        // stdvga keeps its own aliased-LFB path below unless the manifest opts in.
+        let ram_fb_default = config
+            .display
+            .as_ref()
+            .map(|d| matches!(d.device, DisplayDevice::VirtioGpu | DisplayDevice::VirtioVga))
+            .unwrap_or(false);
+        if let Some(disp) = config.display.as_ref().filter(|d| d.ramfb || ram_fb_default) {
             let fb_size: u64 = if disp.device == DisplayDevice::Stdvga {
                 16 * 1024 * 1024
             } else {
