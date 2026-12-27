@@ -1060,3 +1060,22 @@ int-loop、ldp/stp、ldr/str、ALU、内存寻址变体、分支、乘除移位�
 - P1：AArch64 `virt` 补 PL031 RTC、virtio-pci（ECAM）、ACPI 生成 + EDK2 UEFI 启动（`KernelFormat::Uefi`）；
 - P2：Windows on Arm：SBSA UART、GICv3 ITS/MSI、xHCI HID、virtio-input/gpu 接线、SMBIOS；
 - P2：可选 arm64 TCG emitter（无 HVF 时兜底）。
+
+### Round 36 补充 — “为什么 Windows 能编而 macOS 不能编？加 macOS 编译难吗？”
+
+盘点（`cargo check --target aarch64-apple-darwin -p easy-hypervisor-vmm --no-default-features`）：
+
+- **Windows 能编的原因**：`[target.'cfg(windows)'.dependencies]` 没有 `kvm-ioctls`/`vmm-sys-util`/
+  `io-uring`；且 `sys.rs` 已为 Windows 做了整套抽象（`EventFd` = Win32 event、`wait_event_timeout`、
+  `write_event`、`dup_raw` 等），`hv_kvm` 被 `#[cfg(unix)]` 排除，`hv_whpx` 替代。也就是说 Windows 走的是
+  “**Linux-only 代码全部在 `cfg(windows)`/`cfg(not(unix))` 分支外**”的路线，并不是 `hv` 抽象层本身把
+  KVM/Linux 解耦了——`hv_kvm.rs` 和 `arch/aarch64/kvm.rs` 只是用 `cfg(unix)` 圈住，**Linux 专属符号（eventfd/
+  memfd_create/io_uring/SIGUSR1/CPU_SET）仍散落在 35 个 src 文件里**，`cfg(unix)` = Linux 的假设从未改过。
+- **macOS 上真正的硬伤**：`Cargo.toml` 的 `[target.'cfg(unix)'.dependencies]` 把 `kvm-ioctls`/`kvm-bindings`/
+  `vmm-sys-util`/`io-uring` 挂在所有 Unix 上，macOS 一条 `cargo check` 就挂在依赖编译（不是我们的代码）；
+  拆掉依赖后，还有 244 处 `#[cfg(unix)]` 需要按 `target_os = "linux"` 重新审视（eventfd/vmm_sys_util::eventfd、
+  memfd_create、MADV_DONTFORK、MAP_POPULATE、cpu_set_t、EHWPOISON、SIGUSR1、io_uring 的 `SYS_io_uring_*`），
+  以及 `sys.rs` 目前只有 `cfg(unix)`（=Linux eventfd）和 `cfg(windows)` 两个实现，需要加 macOS（kqueue/pipe）分支。
+- **结论**：“加一个 macOS 上编译”**不困难，但也不是一行 cfg**：把依赖从 `cfg(unix)` 收紧为 `cfg(target_os="linux")`、
+  给 `sys.rs` 补 macOS `EventFd`/wake 实现、把这 ~10 类 Linux 原语包进平台层（或 `cfg(target_os="linux")`），
+  是 1~2 天量级的机械工作；之后 `aarch64-apple-darwin` 就能编、能跑 TCG（解释器）或接 HVF。
