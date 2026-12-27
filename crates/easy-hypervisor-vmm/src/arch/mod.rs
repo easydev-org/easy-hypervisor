@@ -13,6 +13,17 @@
 
 pub mod arm_types;
 
+/// The architecture's snapshot vCPU-state type (`arch/x86_64/snapshot.rs` or
+/// `arch/aarch64/snapshot.rs`), named uniformly by the shared snapshot layer.
+#[cfg(target_arch = "x86_64")]
+pub mod current_snapshot {
+    pub(crate) use super::x86_64::snapshot::VcpuStateSnap;
+}
+#[cfg(target_arch = "aarch64")]
+pub mod current_snapshot {
+    pub(crate) use super::aarch64::snapshot::VcpuStateSnap;
+}
+
 pub mod x86_64;
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;

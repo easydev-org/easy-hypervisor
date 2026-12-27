@@ -5,6 +5,8 @@
 
 pub mod boot;
 pub mod regs;
+#[cfg(target_arch = "aarch64")]
+pub mod snapshot;
 
 #[cfg(all(target_arch = "aarch64", unix))]
 pub mod kvm;
