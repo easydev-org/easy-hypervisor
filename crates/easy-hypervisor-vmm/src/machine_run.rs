@@ -965,8 +965,8 @@ impl MicroVm {
                     // Ask the PIT when the next expiry is (ns). None = channel 0 unprogrammed.
                     let (wait_us, armed) = {
                         let d = devs_tick.lock().unwrap_or_else(|e| e.into_inner());
-                        let armed = d.pit_pic.ch0_programmed();
-                        let wait = d.pit_pic.next_tick_ns().map(|ns| (ns / 1000).max(50));
+                        let armed = d.x86.pit_pic.ch0_programmed();
+                        let wait = d.x86.pit_pic.next_tick_ns().map(|ns| (ns / 1000).max(50));
                         (wait, armed)
                     };
                     match (armed, wait_us) {
@@ -976,7 +976,7 @@ impl MicroVm {
                             let fired = {
                                 let mut d = devs_tick.lock().unwrap_or_else(|e| e.into_inner());
                                 d.advance_pit(&ctx_tick);
-                                d.pit_pic.ch0_programmed()
+                                d.x86.pit_pic.ch0_programmed()
                             };
                             if fired {
                                 ctl_tick.wake_bsp();
@@ -1007,8 +1007,8 @@ impl MicroVm {
                     }
                     let wait_ns = {
                         let d = devs_rtc.lock().unwrap_or_else(|e| e.into_inner());
-                        let rtc = d.cmos.next_periodic_ns();
-                        let hpet = if d.hpet_enabled { d.hpet.next_event_ns() } else { None };
+                        let rtc = d.x86.cmos.next_periodic_ns();
+                        let hpet = if d.x86.hpet_enabled { d.x86.hpet.next_event_ns() } else { None };
                         match (rtc, hpet) {
                             (Some(a), Some(b)) => Some(a.min(b)),
                             (a, b) => a.or(b),

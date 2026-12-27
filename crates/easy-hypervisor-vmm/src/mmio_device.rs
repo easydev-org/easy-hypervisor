@@ -3,7 +3,7 @@
 //! `mmio_map::route` already turns the address map into one declarative table, but the four read arms
 //! and four write arms in `device_io` still called each device with a *different* argument convention:
 //! the IOAPICs and GED take the ABSOLUTE guest address, while the HPET and TPM take an offset from
-//! their own base (`self.hpet.read(addr - HPET_BASE, ..)`, `t.read(addr - TPM_TIS_ADDR, ..)`). That
+//! their own base (`self.x86.hpet.read(addr - HPET_BASE, ..)`, `t.read(addr - TPM_TIS_ADDR, ..)`). That
 //! mix is the remaining per-device inconsistency in an otherwise-table-driven dispatch.
 //!
 //! [`MmioDevice`] gives every one of them the SAME `read(addr, ..)` / `write(addr, ..)` surface taking

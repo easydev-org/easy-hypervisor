@@ -20,39 +20,24 @@ pub struct DirectIrq {
 /// against the same instance — Cloud Hypervisor's shared-`Bus` model, without cross-vCPU forwarding.
 pub struct Devices {
     /// QEMU fw_cfg (firmware config) for the pc/UEFI machine; None for microvm.
-    pub(crate) fw_cfg: Option<fw_cfg::FwCfg>,
     /// System control port 0x92 (A20 gate + fast-reset latch); latched and returned on read.
-    pub(crate) port92: u8,
     /// CMOS/RTC at 0x70/0x71 (memory-size regs that UEFI/SeaBIOS read at boot).
-    pub(crate) cmos: cmos::Cmos,
     /// ISA DMA controller (8237 master+slave) at 0x00-0x0F / 0xC0-0xDF / page regs.
-    pub(crate) dma: dma::Dma8237,
     /// ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604); pc machine's ACPI init uses it.
-    pub(crate) acpi_pm: acpi_pm::AcpiPm,
     /// q35 CPU hotplug I/O block at 0x0CD8 (CPU present bitmap / modern selector+flags).
-    pub(crate) cpu_hotplug: cpu_hotplug::CpuHotplug,
     /// ACPI Generic Event Device (microvm): poweroff/reset via the hw-reduced ACPI path.
-    pub(crate) ged: ged::Ged,
     /// Second IOAPIC (microvm): userspace-emulated at 0xfed00000; its RTEs deliver GSI 24+ as MSI.
-    pub(crate) ioapic2: ioapic::IoApic2,
     /// ACPI HPET at 0xfed00000 (pc machine), matching qemu q35. Shares the address with ioapic2, which
     /// is only instantiated for the microvm, so the two never coexist.
-    pub(crate) hpet: hpet::Hpet,
     /// True when the pc machine should service HPET at 0xfed00000 (microvm uses ioapic2 there instead).
-    pub(crate) hpet_enabled: bool,
     /// Answer legacy PCI CF8 reads (opt-in; see MachineConfig::legacy_pci_config).
-    pub(crate) legacy_pci_config: bool,
     /// Userspace IOAPIC0 at 0xfec00000 for split-irqchip (KVM drops the in-kernel one). Serviced via
     /// MMIO below; drives GSI 0-23 (PIT timer GSI2, GED GSI9, ...). Always present but only read/written
     /// when split is enabled (otherwise KVM's in-kernel IOAPIC handles it).
-    pub(crate) ioapic0: ioapic::IoApic2,
     /// Last time we injected a split-mode GSI2 (8254) tick via IOAPIC0's RTE.
-    pub(crate) split_last_tick: std::time::Instant,
     /// Last time the MC146818 periodic-interrupt phase was advanced.
-    pub(crate) rtc_last_tick: std::time::Instant,
     /// Userspace i8254 PIT + i8259 PIC for split-irqchip mode (KVM's are not in the kernel under
     /// split). The run loop advances it and injects its IRQ0 to the in-kernel LAPIC.
-    pub(crate) pit_pic: pit_pic::PitPic,
     /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
     /// the guest acks (device deasserts).
     /// Per-GSI MSI edge latch: a level assert injects one MSI; cleared when the device deasserts.
@@ -140,18 +125,14 @@ pub struct Devices {
     /// Owned directly (no `Arc<Mutex<...>>`): every access to `Devices` already holds the run-loop
     /// mutex, and the register file is never touched outside `Devices` (the only external handle is
     /// the `uart_irq` atomic mirror). This removes two mutex lock/unlock pairs per console byte.
-    pub(crate) uart: uart8250::Uart8250,
     /// The 16550A model behind COM2 (0x2F8..0x2FF), a SEPARATE register file sharing COM1's log
     /// sink. Not an alias of COM1: a probing guest (ReactOS HAL) needs scratch to round-trip, while
     /// a guest that trusts the probe (illumos) would attach a phantom asy1 and hang if COM2's
     /// registers were COM1's (measured: illumos stops right after `ISA-device: asy1`).
-    pub(crate) uart2: uart8250::Uart8250,
     /// Lock-free mirror of the COM1 UART's IRQ flag (same Arc as `uart.irq`), so the per-exit IRQ
     /// drive can read it without taking the UART register mutex on every vCPU exit.
-    pub(crate) uart_irq: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Minimal i8042 keyboard controller (ports 0x64 status / 0x60 data) so atkbdc/atkbd and the
     /// kernel's status-poll DELAY loops both terminate promptly.
-    pub(crate) i8042: i8042::I8042,
     /// CFI pflash emulation for the OVMF variable store (the VARS half of the firmware region).
     /// Trapped as MMIO so OVMF's QemuFlashDetected() sees writable flash; a plain RAM mapping makes
     /// OVMF run with a read-only store (SetVariable cannot persist BootOrder). `dev-pflash`.
@@ -161,7 +142,11 @@ pub struct Devices {
     /// HANDOFF TO XNU. Present only when EASY_HYPERVISOR_APPLESMC is set. `dev-applesmc`.
     #[cfg(feature = "dev-applesmc")]
     pub(crate) applesmc: Option<applesmc::AppleSmc>,
+    /// x86_64 PC platform state (chipset models + legacy PIO devices). Kept in its own struct so
+    /// the shared device set stays architecture-neutral and an AArch64 build carries no PC chipset.
+    pub(crate) x86: crate::arch::x86_64::platform_devices::X86Platform,
 }
+
 
 /// Immutable context a device-manager method needs. Cheap to `Clone` (two `Arc` bumps) so an AP
 /// thread can own its own copy.
@@ -184,22 +169,22 @@ impl Devices {
     /// device's transport state). Guest memory (the rings/buffers themselves) is saved separately.
     pub(crate) fn snapshot_state(&self) -> Option<Vec<u8>> {
         let mut w = crate::snapshot::W::new();
-        w.u8(self.port92);
-        w.bytes(&self.cmos.snapshot_state());
-        w.bytes(&self.dma.snapshot_state());
-        w.bytes(&self.acpi_pm.snapshot_state());
-        w.bytes(&self.ged.snapshot_state());
-        w.bytes(&self.ioapic2.snapshot_state());
-        w.bytes(&self.ioapic0.snapshot_state());
-        w.bytes(&self.hpet.snapshot_state());
-        w.bytes(&self.pit_pic.snapshot_state());
-        w.bytes(&self.i8042.snapshot_state());
-        w.bool(self.hpet_enabled);
+        w.u8(self.x86.port92);
+        w.bytes(&self.x86.cmos.snapshot_state());
+        w.bytes(&self.x86.dma.snapshot_state());
+        w.bytes(&self.x86.acpi_pm.snapshot_state());
+        w.bytes(&self.x86.ged.snapshot_state());
+        w.bytes(&self.x86.ioapic2.snapshot_state());
+        w.bytes(&self.x86.ioapic0.snapshot_state());
+        w.bytes(&self.x86.hpet.snapshot_state());
+        w.bytes(&self.x86.pit_pic.snapshot_state());
+        w.bytes(&self.x86.i8042.snapshot_state());
+        w.bool(self.x86.hpet_enabled);
         w.u32(self.pci_intx_level.len() as u32);
         for b in self.pci_intx_level.iter() { w.bool(*b); }
         for b in self.virtio_msi_latch { w.bool(b); }
-        w.bytes(&self.uart.snapshot_state());
-        w.bytes(&self.uart2.snapshot_state());
+        w.bytes(&self.x86.uart.snapshot_state());
+        w.bytes(&self.x86.uart2.snapshot_state());
         w.u32(self.virtio.len() as u32);
         for (base, dev) in self.virtio.iter() {
             w.u64(*base);
@@ -294,24 +279,24 @@ impl Devices {
     pub(crate) fn restore_state(&mut self, bytes: &[u8]) -> bool {
         let mut r = crate::snapshot::R::new(bytes);
         let Some(port92) = r.u8() else { return false; };
-        self.port92 = port92;
+        self.x86.port92 = port92;
         macro_rules! restore_blob {
             ($dst:expr) => {{
                 let Some(b) = r.bytes() else { return false; };
                 if !$dst.restore_state(b) { return false; }
             }};
         }
-        restore_blob!(self.cmos);
-        restore_blob!(self.dma);
-        restore_blob!(self.acpi_pm);
-        restore_blob!(self.ged);
-        restore_blob!(self.ioapic2);
-        restore_blob!(self.ioapic0);
-        restore_blob!(self.hpet);
-        restore_blob!(self.pit_pic);
-        restore_blob!(self.i8042);
+        restore_blob!(self.x86.cmos);
+        restore_blob!(self.x86.dma);
+        restore_blob!(self.x86.acpi_pm);
+        restore_blob!(self.x86.ged);
+        restore_blob!(self.x86.ioapic2);
+        restore_blob!(self.x86.ioapic0);
+        restore_blob!(self.x86.hpet);
+        restore_blob!(self.x86.pit_pic);
+        restore_blob!(self.x86.i8042);
         let Some(he) = r.bool() else { return false; };
-        self.hpet_enabled = he;
+        self.x86.hpet_enabled = he;
         let Some(niv) = r.u32() else { return false; };
         self.pci_intx_level.clear();
         for _ in 0..niv {
@@ -324,11 +309,11 @@ impl Devices {
         }
         {
             let Some(b) = r.bytes() else { return false; };
-            if !self.uart.restore_state(b) { return false; }
+            if !self.x86.uart.restore_state(b) { return false; }
         }
         {
             let Some(b) = r.bytes() else { return false; };
-            if !self.uart2.restore_state(b) { return false; }
+            if !self.x86.uart2.restore_state(b) { return false; }
         }
         let Some(nv) = r.u32() else { return false; };
         if nv as usize != self.virtio.len() { return false; }
@@ -749,7 +734,7 @@ impl Devices {
         self.virtio.push((HOT_BASE, Box::new(dev)));
         // Nudge the guest to rescan the virtio-mmio bus: raise a GED device-hotplug event (bit 2) and
         // IRQ9, matching qemu's ACPI hotplug notify. The guest's acpi_ged handler reads it.
-        self.ged.set_event(1 << 2);
+        self.x86.ged.set_event(1 << 2);
         let _ = ctx.vm.set_irq_line(9, true);
         tracing::info!(path = %path, "hotplug: virtio-blk attached at slot 6");
         Ok(())
@@ -770,7 +755,7 @@ impl Devices {
         let hot_base = crate::VIRTIO_MMIO_BASE + 6 * crate::virtio_dev::VIRTIO_MMIO_WINDOW;
         if let Some(pos) = self.virtio.iter().position(|(b, _)| *b == hot_base) {
             self.virtio.remove(pos);
-            self.ged.set_event(1 << 2);
+            self.x86.ged.set_event(1 << 2);
             let _ = ctx.vm.set_irq_line(9, true);
             tracing::info!("hotplug: virtio-blk at slot 6 removed");
             true
@@ -830,9 +815,9 @@ impl Devices {
         // userspace IOAPIC0): KVM_SIGNAL_MSI is edge-delivered, so latch the level and inject one
         // MSI per assertion; clear the latch when the device deasserts.
         let routed_msi = if gsi >= 24 {
-            Some(self.ioapic2.msi_for_gsi(gsi, true))
+            Some(self.x86.ioapic2.msi_for_gsi(gsi, true))
         } else if ctx.split_irqchip {
-            Some(self.ioapic0.msi_for_gsi(gsi, true))
+            Some(self.x86.ioapic0.msi_for_gsi(gsi, true))
         } else {
             None
         };
@@ -988,17 +973,17 @@ impl Devices {
             return;
         }
         let now = std::time::Instant::now();
-        let ns = now.duration_since(self.split_last_tick).as_nanos() as u64;
-        self.split_last_tick = now;
+        let ns = now.duration_since(self.x86.split_last_tick).as_nanos() as u64;
+        self.x86.split_last_tick = now;
         if ns == 0 {
             return;
         }
-        self.pit_pic.strict = true;
-        let ticks = self.pit_pic.advance(ns);
+        self.x86.pit_pic.strict = true;
+        let ticks = self.x86.pit_pic.advance(ns);
         if ctx.split_irqchip {
             // Userspace 8259 is the only PIC: drain every pending vector (timer IRQ0, keyboard IRQ1,
             // RTC IRQ8, ...) into the in-kernel LAPIC via KVM_SIGNAL_MSI.
-            while let Some(vec) = self.pit_pic.pending_vector() {
+            while let Some(vec) = self.x86.pit_pic.pending_vector() {
                 let _ = ctx.vm.signal_msi(0xFEE0_0000u64, vec as u32);
             }
         }
@@ -1012,21 +997,21 @@ impl Devices {
         // Fast path: when PIE is disabled (and no periodic rate is armed), there is nothing to
         // advance. Skips an Instant::now() syscall (vDSO) on EVERY vCPU exit, which is a measurable
         // per-exit tax on serial/device-exit floods.
-        if !self.cmos.periodic_enabled() {
+        if !self.x86.cmos.periodic_enabled() {
             return false;
         }
         let now = std::time::Instant::now();
-        let ns = now.duration_since(self.rtc_last_tick).as_nanos() as u64;
-        self.rtc_last_tick = now;
+        let ns = now.duration_since(self.x86.rtc_last_tick).as_nanos() as u64;
+        self.x86.rtc_last_tick = now;
         if ns == 0 {
             return false;
         }
-        let hpet_legacy = self.hpet_enabled && self.hpet.legacy_mode();
-        let fired = self.cmos.advance_periodic(ns) && !hpet_legacy;
+        let hpet_legacy = self.x86.hpet_enabled && self.x86.hpet.legacy_mode();
+        let fired = self.x86.cmos.advance_periodic(ns) && !hpet_legacy;
         if fired {
             if ctx.split_irqchip {
-                self.pit_pic.set_line(8, true);
-                while let Some(vec) = self.pit_pic.pending_vector() {
+                self.x86.pit_pic.set_line(8, true);
+                while let Some(vec) = self.x86.pit_pic.pending_vector() {
                     let _ = ctx.vm.signal_msi(0xFEE0_0000u64, vec as u32);
                 }
             } else {
@@ -1042,15 +1027,15 @@ impl Devices {
     /// interrupt was delivered. Called from the run loop and the host timer thread so an idle guest
     /// waiting on an HPET comparator is woken.
     pub fn advance_hpet(&mut self, ctx: &DevCtx) -> bool {
-        if !self.hpet_enabled {
+        if !self.x86.hpet_enabled {
             return false;
         }
         // Fast path: no comparator interrupt enabled -> nothing can fire, and no busy work needed.
-        if !self.hpet.any_interrupt_enabled() {
+        if !self.x86.hpet.any_interrupt_enabled() {
             return false;
         }
-        self.hpet.advance();
-        let pend = self.hpet.take_pending_fsb();
+        self.x86.hpet.advance();
+        let pend = self.x86.hpet.take_pending_fsb();
         let mut fired = false;
         for (addr, data) in pend {
             let _ = ctx.vm.signal_msi(addr, data as u32);
@@ -1059,7 +1044,7 @@ impl Devices {
         // Legacy-route / GSI-field comparator interrupts (Windows' HPET HAL): timer0 -> IRQ0.
         // Legacy-route HPET timer0 is IRQ0 -> IOAPIC pin 2, which in kernel-irqchip mode is
         // routed as GSI 0 (GSI 2 is the unrouted PIC cascade pin). Map it like the PIT tick.
-        let gsis = self.hpet.take_pending_gsi();
+        let gsis = self.x86.hpet.take_pending_gsi();
         for gsi in gsis {
             let g = if !ctx.split_irqchip && gsi == 2 { 0 } else { gsi };
             self.inject_irq(g, true, ctx);
@@ -1083,10 +1068,10 @@ impl Devices {
             br.pirq_level = [false; crate::pirq::MAX_PIRQS];
             br.pic_irq_level = [false; 16];
         }
-        self.pit_pic = pit_pic::PitPic::new();
-        self.ioapic0 = ioapic::IoApic2::new();
-        self.ioapic2 = ioapic::IoApic2::new();
-        self.i8042 = i8042::I8042::new();
+        self.x86.pit_pic = pit_pic::PitPic::new();
+        self.x86.ioapic0 = ioapic::IoApic2::new();
+        self.x86.ioapic2 = ioapic::IoApic2::new();
+        self.x86.i8042 = i8042::I8042::new();
         self.virtio_msi_latch.iter_mut().for_each(|b| *b = false);
         self.level_asserted.iter_mut().for_each(|b| *b = false);
         tracing::info!("device reset: PCI devices + PIT + IOAPIC + i8042 reset to power-on state");
@@ -1098,8 +1083,8 @@ impl Devices {
     /// the unrouted cascade pin and is skipped). Under split-irqchip the userspace PIC owns it.
     fn drive_pic_isa_irq(&mut self, irq: u8, high: bool, ctx: &DevCtx) {
         if ctx.split_irqchip {
-            self.pit_pic.set_line(irq, high);
-            while let Some(vec) = self.pit_pic.pending_vector() {
+            self.x86.pit_pic.set_line(irq, high);
+            while let Some(vec) = self.x86.pit_pic.pending_vector() {
                 let _ = ctx.vm.signal_msi(0xFEE0_0000u64, vec as u32);
             }
         } else if irq != 2 {
@@ -1132,7 +1117,7 @@ impl Devices {
                 q.drain(..).collect()
             };
             if !incoming.is_empty() {
-                self.uart.enqueue_input(&incoming);
+                self.x86.uart.enqueue_input(&incoming);
             }
         }
         // ASYNC virtio-blk: reap any io_uring completions that finished since the last loop, post their
@@ -1275,7 +1260,7 @@ impl Devices {
         // COM1 serial IRQ (GSI4): level line driven by the UART model's irq flag; lowered when the
         // guest reads IIR. inject_irq is idempotent on a steady level.
         {
-            let want = self.uart_irq.load(std::sync::atomic::Ordering::Relaxed);
+            let want = self.x86.uart_irq.load(std::sync::atomic::Ordering::Relaxed);
             self.inject_irq(4, want, ctx);
         }
 
