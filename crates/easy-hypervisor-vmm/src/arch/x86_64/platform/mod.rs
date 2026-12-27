@@ -17,6 +17,8 @@ pub mod ged;
 pub mod hpet;
 pub mod i8042;
 pub mod ioapic;
+pub mod mmio_device;
+pub mod mmio_map;
 pub mod mptable;
 #[cfg(feature = "boot-multiboot")]
 pub mod multiboot;
@@ -24,6 +26,7 @@ pub mod multiboot;
 pub mod pflash;
 pub mod pirq;
 pub mod pit_pic;
+pub mod pio_map;
 pub mod pvh;
 pub mod q35_plan;
 pub mod smbios;

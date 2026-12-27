@@ -26,15 +26,16 @@ pub mod arch;
 /// x86_64 platform models re-exported at the crate root under their historical names, so the
 /// shared code keeps using `crate::acpi`/`crate::ioapic`/... on x86_64 builds while the whole tree
 /// lives in [`arch::x86_64::platform`]. (AArch64 builds have no PC chipset.)
+#[cfg(target_arch = "x86_64")]
 pub use crate::arch::x86_64::platform::{
     acpi, acpi_aml, acpi_pm, cmos, cpu_hotplug, cpumodel, dma, fw_cfg, ged, hpet, i8042, ioapic,
-    mptable, pirq, pit_pic, pvh, q35_plan, smbios,
+    mmio_device, mmio_map, mptable, pio_map, pirq, pit_pic, pvh, q35_plan, smbios,
 };
-#[cfg(feature = "dev-applesmc")]
+#[cfg(all(feature = "dev-applesmc", target_arch = "x86_64"))]
 pub use crate::arch::x86_64::platform::applesmc;
-#[cfg(feature = "dev-pflash")]
+#[cfg(all(feature = "dev-pflash", target_arch = "x86_64"))]
 pub use crate::arch::x86_64::platform::pflash;
-#[cfg(feature = "boot-multiboot")]
+#[cfg(all(feature = "boot-multiboot", target_arch = "x86_64"))]
 pub use crate::arch::x86_64::platform::multiboot;
 
 /// Cross-platform raw descriptor type: a Unix fd on Unix, a HANDLE-sized integer on Windows.
@@ -64,6 +65,7 @@ pub mod firmware;
 #[cfg(feature = "dev-nvme")]
 pub mod nvme;
 pub mod pci;
+#[cfg(target_arch = "x86_64")]
 pub(crate) use crate::arch::x86_64::boot::{
     CMDLINE_ADDR, E820_RAM, E820_RESERVED, KERNEL_LOAD_ADDR, XEN_HVM_START_MAGIC_VALUE,
     ZERO_PAGE_START,
@@ -136,9 +138,6 @@ pub mod defer;
 pub mod control;
 pub mod ctrl;
 pub mod envcfg;
-pub mod mmio_map;
-pub mod mmio_device;
-pub mod pio_map;
 // The control plane is per-VM now: callers act on the VM's own `Arc<VmContext>` (vm.ctl); there
 // are no process-global "active VM" delegates.
 pub use control::VmContext;
@@ -155,7 +154,9 @@ pub mod diskfile;
 pub mod guest_agent;
 pub mod machine_ap;
 pub mod machine_run;
+#[cfg(target_arch = "x86_64")]
 pub use crate::arch::x86_64::machine::machine_create;
+#[cfg(target_arch = "x86_64")]
 pub use crate::arch::x86_64::machine::machine_pc;
 pub mod metrics;
 pub mod net_forward;
