@@ -11,6 +11,8 @@
 //! the module matching `target_arch` is compiled, so the x86_64 backend never sees AArch64 types and
 //! vice versa.
 
+pub mod arm_types;
+
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 #[cfg(target_arch = "aarch64")]
@@ -28,6 +30,12 @@ pub enum Arch {
 pub const CURRENT: Arch = Arch::X86_64;
 #[cfg(target_arch = "aarch64")]
 pub const CURRENT: Arch = Arch::Aarch64;
+
+/// Compile-time arch kind used by [`crate::hv::ARCH`] (defined here to avoid a dependency cycle).
+#[cfg(target_arch = "x86_64")]
+pub const CURRENT_KIND: crate::hv::ArchKind = crate::hv::ArchKind::X86_64;
+#[cfg(target_arch = "aarch64")]
+pub const CURRENT_KIND: crate::hv::ArchKind = crate::hv::ArchKind::Aarch64;
 
 /// Backwards-compatible re-export of the x86_64 register PODs under the old `hv_regs` name.
 #[cfg(target_arch = "x86_64")]

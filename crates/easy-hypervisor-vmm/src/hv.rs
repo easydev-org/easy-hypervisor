@@ -146,6 +146,29 @@ pub const MP_STATE_RUNNABLE: u32 = 0;
 pub const MP_STATE_UNINITIALIZED: u32 = 1;
 pub const MP_STATE_HALTED: u32 = 3;
 
+/// The guest ISA this build targets. The `VcpuState` methods below are the x86_64 register surface;
+/// AArch64 backends implement the `ArmVcpuState` side in [`crate::arch::aarch64::regs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchKind {
+    X86_64,
+    Aarch64,
+}
+
+/// Compile-time guest architecture of this build.
+pub const ARCH: ArchKind = crate::arch::CURRENT_KIND;
+
+/// AArch64 MP-state values (KVM `KVM_ARM_VCPU_POWER_OFF` etc.), re-exported neutrally.
+pub const ARM_MP_STATE_RUNNABLE: u32 = 0;
+pub const ARM_MP_STATE_POWER_OFF: u32 = 1;
+
+/// AArch64 GIC interrupt types for `Vm::set_arm_irq_line`.
+pub const ARM_IRQ_TYPE_SGI: u32 = 0;
+pub const ARM_IRQ_TYPE_PPI: u32 = 1;
+pub const ARM_IRQ_TYPE_SPI: u32 = 2;
+
+/// Snapshot kind for the AArch64 GICv3 distributor/redistributor state.
+pub const IRQCHIP_KIND_GIC_V3: u32 = 0x100;
+
 /// A named hypervisor backend (KVM, mshv, whpx, native-vmx, ...). Opening one yields a [`Vm`].
 /// Object-safe: the VMM holds an `Arc<dyn Hypervisor>`.
 pub trait Hypervisor: Send + Sync {
@@ -253,6 +276,15 @@ pub trait Vm: Send + Sync {
     fn init_irqchip(&self, _cfg: &IrqchipConfig) -> Result<(), HvError> {
         Err(HvError::Unavailable("init_irqchip".into()))
     }
+    /// AArch64: drive a GIC interrupt line (`irq_type` = SGI/PPI/SPI, `num` the GIC number,
+    /// `vcpu` the target for SGIs/PPIs, 0 for SPIs). Default: unsupported.
+    fn set_arm_irq_line(&self, _vcpu: u32, _irq_type: u32, _num: u32, _level: bool) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_arm_irq_line".into()))
+    }
+    /// AArch64: create the in-kernel GICv3 (and optional ITS) for this VM. Default: unsupported.
+    fn init_gic(&self, _its: bool) -> Result<(), HvError> {
+        Err(HvError::Unavailable("init_gic".into()))
+    }
     /// Whether the backend can deliver an x86 TSC-deadline timer (CPUID leaf 1 ECX bit 24).
     fn tsc_deadline_timer(&self) -> bool { false }
     /// Whether the machine must run the userspace PIC/IOAPIC/PIT models (backends without an
@@ -345,6 +377,29 @@ pub trait VcpuState {
     /// Configure guest-debug (hw breakpoint / single step). `kind`: 0 = off, 1 = hw bp at `addr`,
     /// 2 = single-step `block_irqs`; default no-op.
     fn set_debug(&mut self, _kind: u8, _addr: u64, _block_irqs: bool) -> Result<(), HvError> { Ok(()) }
+
+    // ---- AArch64 architectural state (default: unsupported; x86_64 never calls these) ----------
+    /// AArch64 general registers (x0..x30, SP, PC, PSTATE).
+    fn get_arm_regs(&mut self) -> Result<crate::arch::arm_types::ArmRegs, HvError> {
+        Err(HvError::Unavailable("get_arm_regs".into()))
+    }
+    fn set_arm_regs(&mut self, _regs: &crate::arch::arm_types::ArmRegs) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_arm_regs".into()))
+    }
+    /// AArch64: read/write a single `KVM_REG_ARM64` one-reg id (sysregs, core regs, timer).
+    fn get_one_reg(&mut self, _id: u64) -> Result<u64, HvError> {
+        Err(HvError::Unavailable("get_one_reg".into()))
+    }
+    fn set_one_reg(&mut self, _id: u64, _value: u64) -> Result<(), HvError> {
+        Err(HvError::Unavailable("set_one_reg".into()))
+    }
+    /// AArch64: per-vCPU init (`KVM_ARM_VCPU_INIT`) with the requested feature bits.
+    fn vcpu_init(&mut self, _features: &[u32]) -> Result<(), HvError> {
+        Err(HvError::Unavailable("vcpu_init".into()))
+    }
+    /// AArch64: park/unpark the vCPU (`KVM_ARM_VCPU_POWER_OFF`).
+    fn get_arm_mp_state(&mut self) -> Result<u32, HvError> { Err(HvError::Unavailable("get_arm_mp_state".into())) }
+    fn set_arm_mp_state(&mut self, _state: u32) -> Result<(), HvError> { Err(HvError::Unavailable("set_arm_mp_state".into())) }
 }
 
 /// A virtual CPU on some backend.
