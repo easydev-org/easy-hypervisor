@@ -19,7 +19,7 @@ use crate::arch::aarch64::tcg::sext;
 
 mod crypto;
 mod fp;
-mod mmu;
+pub(super) mod mmu;
 mod neon;
 mod simd;
 use mmu::TlbEntry;
@@ -114,56 +114,69 @@ impl From<Stop> for Ex {
     }
 }
 
+#[repr(C)]
 pub struct Aarch64 {
-    x: [u64; 31],
-    sp: u64,
-    pc: u64,
-    n: bool,
-    z: bool,
-    c: bool,
-    v: bool,
+    pub(super) x: [u64; 31],
+    pub(super) sp: u64,
+    pub(super) pc: u64,
+    pub(super) n: u8,
+    pub(super) z: u8,
+    pub(super) c: u8,
+    pub(super) v: u8,
     /// Current exception level (0 or 1) and PSTATE.SP / PSTATE.DAIF.
-    el: u32,
-    spsel: bool,
-    daif: u32,
+    pub(super) el: u32,
+    pub(super) spsel: bool,
+    pub(super) daif: u32,
     /// The banked stack pointer that is not currently selected (SP_EL0 or SP_EL1).
-    sp_other: u64,
+    pub(super) sp_other: u64,
     /// Exclusive monitor: (address, size) of the last LDXR.
-    excl: Option<(u64, usize)>,
+    pub(super) excl: Option<(u64, usize)>,
     /// System registers, indexed by the 15-bit MRS/MSR key `(op0-2)<<14|op1<<11|crn<<7|crm<<3|op2`.
     /// A flat array (QEMU's `cp15` idea) instead of a HashMap: `pre()` reads VBAR_EL1 every batch
     /// and EL0/EL1 code hits TPIDR_EL0/CNTKCTL/etc. on hot paths.
     sysregs: Box<[u64; 0x8000]>,
     // MMU
-    sctlr: u64,
-    tcr: u64,
-    ttbr0: u64,
-    ttbr1: u64,
-    asid: u16,
-    tlb: Vec<TlbEntry>,
-    tlb_gen: u32,
+    pub(super) sctlr: u64,
+    pub(super) tcr: u64,
+    pub(super) ttbr0: u64,
+    pub(super) ttbr1: u64,
+    pub(super) asid: u16,
+    pub(super) tlb: Vec<TlbEntry>,
+    /// Host pointer to `tlb.as_ptr()` (stable: the Vec is never resized). Read by the x86-64 JIT
+    /// for its inline TLB lookup.
+    pub(super) tlb_ptr: usize,
+    pub(super) tlb_gen: u32,
+    /// Compiled translation blocks (x86-64 JIT cache) and the per-page "has code" map used to
+    /// detect self-modifying-code stores.
+    #[cfg(all(target_arch = "x86_64", unix))]
+    pub(super) tbs: std::collections::HashMap<(u64, u32), super::trans::Tb>,
+    pub(super) code_map: Vec<u8>,
     /// Instruction-fetch fast path: VPN + 1 of the current code page, host pointer to the page.
-    fetch_vpn: u64,
-    fetch_ptr: usize,
-    fetch_el: u32,
+    pub(super) fetch_vpn: u64,
+    pub(super) fetch_ptr: usize,
+    pub(super) fetch_el: u32,
     /// Next data access is an unprivileged one (LDTR/STTR).
-    unpriv: bool,
+    pub(super) unpriv: bool,
     /// Generic timers: [0] = physical (CNTP), [1] = virtual (CNTV): (ctl, cval).
-    timer: [(u64, u64); 2],
+    pub(super) timer: [(u64, u64); 2],
     /// `mtime` value at which a timer comparator next changes state.
-    timer_deadline: u64,
-    cntkctl: u64,
-    fpcr: u32,
-    fpsr: u32,
+    pub(super) timer_deadline: u64,
+    pub(super) cntkctl: u64,
+    pub(super) fpcr: u32,
+    pub(super) fpsr: u32,
     /// SIMD & FP register file (scalar B/H/S/D/Q registers are the low bits).
-    vr: [u128; 32],
+    pub(super) vr: [u128; 32],
     /// Debug aid (env RUVM_LOG_UNDEF): log every undefined-instruction exception.
     log_undef: bool,
     last_insn: u32,
     /// CPU number (MPIDR Aff0).
-    id: usize,
+    pub(super) id: usize,
     /// Interrupt-relevant state changed: end the current batch so `pre` runs again.
-    recheck: bool,
+    pub(super) recheck: bool,
+    /// A stop raised by an interpreter fallback instruction inside the JIT loop, surfaced by
+    /// `run_tcg` on the next iteration.
+    #[cfg(all(target_arch = "x86_64", unix))]
+    pub(super) jit_stop: Option<Stop>,
 }
 
 #[inline(always)]
@@ -187,7 +200,7 @@ fn ror(v: u64, r: u32, size: u32) -> u64 {
 static BITMASK_TABLE: std::sync::OnceLock<Vec<Option<(u64, u64)>>> = std::sync::OnceLock::new();
 
 #[inline(always)]
-fn bitmasks_cached(n: u32, imms: u32, immr: u32, immediate: bool, datasize: u32) -> Option<(u64, u64)> {
+pub(crate) fn bitmasks_cached(n: u32, imms: u32, immr: u32, immediate: bool, datasize: u32) -> Option<(u64, u64)> {
     let key = ((n as usize) << 12) | ((immr as usize) << 6) | (imms as usize);
     let tbl = BITMASK_TABLE.get_or_init(|| {
         let mut v = vec![None; 8192];
@@ -287,7 +300,9 @@ fn extend(v: u64, opt: u32) -> u64 {
 }
 
 /// AddWithCarry; returns (result, (N, Z, C, V)).
-#[inline(always)]
+#[cfg(all(target_arch = "x86_64", unix))]
+static JIT_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 fn awc(a: u64, b: u64, cin: bool, sf: bool) -> (u64, (bool, bool, bool, bool)) {
     if sf {
         let (r1, c1) = a.overflowing_add(b);
@@ -372,15 +387,50 @@ impl Aarch64 {
         self.flush_tlb_impl();
     }
 
+    /// Drop all compiled translation blocks and the per-page code map (x86-64 JIT cache).
+    #[cfg(all(target_arch = "x86_64", unix))]
+    pub(super) fn clear_tbs(&mut self) {
+        self.tbs.clear();
+        self.code_map.clear();
+    }
+
+    /// If the CPU is about to write guest RAM at `pa` that belongs to a page with compiled
+    /// code, drop the JIT cache (self-modifying code).
+    #[cfg(all(target_arch = "x86_64", unix))]
+    #[inline]
+    pub(super) fn check_code_write(&mut self, bus: &Bus, pa: u64) {
+        if self.code_map.is_empty() {
+            return;
+        }
+        let off = pa.wrapping_sub(bus.ram_base());
+        let idx = (off >> 12) as usize;
+        if idx < self.code_map.len() && self.code_map[idx] != 0 {
+            self.clear_tbs();
+        }
+    }
+
+    /// Fetch the instruction word at `pc` for translation without changing `self.pc`.
+    pub(super) fn code_word(&mut self, bus: &mut Bus, pc: u64) -> Option<u32> {
+        let pa = self.translate(bus, pc, mmu::Access::Fetch, false).ok()?;
+        bus.read(pa, 4).ok().map(|w| w as u32)
+    }
+
+    /// Physical page number backing the code at `pc` (used to tag translation blocks).
+    pub(super) fn code_page(&mut self, bus: &mut Bus, pc: u64) -> Option<u64> {
+        self.translate(bus, pc & !0xfff, mmu::Access::Fetch, false).ok().map(|pa| pa >> 12)
+    }
+
     pub fn new(id: usize) -> Self {
+        let tlb = vec![TlbEntry::default(); mmu::TLB_SIZE];
+        let tlb_ptr = tlb.as_ptr() as usize;
         Aarch64 {
             x: [0; 31],
             sp: 0,
             pc: 0,
-            n: false,
-            z: false,
-            c: false,
-            v: false,
+            n: 0,
+            z: 0,
+            c: 0,
+            v: 0,
             el: 1,
             spsel: true,
             daif: 0xf,
@@ -392,8 +442,12 @@ impl Aarch64 {
             ttbr0: 0,
             ttbr1: 0,
             asid: 0,
-            tlb: vec![TlbEntry::default(); mmu::TLB_SIZE],
+            tlb,
+            tlb_ptr,
             tlb_gen: 1,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            tbs: std::collections::HashMap::new(),
+            code_map: Vec::new(),
             fetch_vpn: 0,
             fetch_ptr: 0,
             fetch_el: 0,
@@ -408,6 +462,8 @@ impl Aarch64 {
             last_insn: 0,
             id,
             recheck: false,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            jit_stop: None,
         }
     }
 
@@ -457,10 +513,10 @@ impl Aarch64 {
 
     #[inline(always)]
     fn set_flags(&mut self, f: (bool, bool, bool, bool)) {
-        self.n = f.0;
-        self.z = f.1;
-        self.c = f.2;
-        self.v = f.3;
+        self.n = f.0 as u8;
+        self.z = f.1 as u8;
+        self.c = f.2 as u8;
+        self.v = f.3 as u8;
     }
 
     #[inline(always)]
@@ -471,13 +527,13 @@ impl Aarch64 {
     #[inline(always)]
     fn cond(&self, c: u32) -> bool {
         let r = match c >> 1 {
-            0 => self.z,
-            1 => self.c,
-            2 => self.n,
-            3 => self.v,
-            4 => self.c && !self.z,
+            0 => self.z != 0,
+            1 => self.c != 0,
+            2 => self.n != 0,
+            3 => self.v != 0,
+            4 => self.c != 0 && self.z == 0,
             5 => self.n == self.v,
-            6 => self.n == self.v && !self.z,
+            6 => self.n == self.v && self.z == 0,
             _ => true,
         };
         if c & 1 == 1 && c != 15 { !r } else { r }
@@ -1223,7 +1279,7 @@ impl Aarch64 {
             if sub {
                 b = !b;
             }
-            let (res, fl) = awc(self.rz(rn), b, self.c, sf);
+            let (res, fl) = awc(self.rz(rn), b, self.c != 0, sf);
             if s {
                 self.set_flags(fl);
             }
@@ -1357,7 +1413,7 @@ impl Cpu for Aarch64 {
     }
 
     fn run(&mut self, bus: &mut Bus, n: u64) -> (u64, Option<Stop>) {
-        const BATCH: u64 = 32;
+        const BATCH: u64 = 512;
         bus.cur_cpu = self.id;
         self.service_ctl(bus);
         if bus.ctl[self.id].parked {
@@ -1435,13 +1491,122 @@ impl Cpu for Aarch64 {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", unix))]
+impl Aarch64 {
+    /// `EH_NO_JIT` forces the interpreter path (used by correctness tests to compare both).
+    fn jit_disabled(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let v = JIT_STATE.load(Ordering::Relaxed);
+        if v != 0 {
+            return v == 2;
+        }
+        let off = crate::envcfg::get("EH_NO_JIT").is_some() as u8;
+        JIT_STATE.store(1 + off, Ordering::Relaxed);
+        off == 1
+    }
+
+    /// Test hook: force the x86-64 JIT on (`true`) or the interpreter (`false`).
+    pub fn set_jit_enabled(&mut self, on: bool) {
+        JIT_STATE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn jit_prepare(&mut self, bus: &Bus) {
+        let pages = (bus.ram_size() as usize) >> 12;
+        if self.code_map.len() != pages {
+            self.code_map.clear();
+            self.code_map.resize(pages, 0);
+            self.tbs.clear();
+        }
+    }
+
+    /// Ensure a translation block exists for `self.pc`; returns false if the first instruction
+    /// cannot be translated (the caller runs it in the interpreter).
+    fn jit_block(&mut self, bus: &mut Bus) -> bool {
+        use super::{trans, jit};
+        let key = (self.pc, self.el);
+        if self.tbs.contains_key(&key) {
+            return true;
+        }
+        let page_start = self.pc & !0xfff;
+        let page_end = page_start + 0x1000;
+        let mut words = Vec::with_capacity(trans::MAX_BLOCK);
+        let mut p = self.pc;
+        while p < page_end && words.len() < trans::MAX_BLOCK {
+            let Some(w) = self.code_word(bus, p) else { break };
+            let end = trans::is_block_end_ext(w);
+            words.push((p, w));
+            if end {
+                break;
+            }
+            p += 4;
+        }
+        if words.is_empty() {
+            return false;
+        }
+        let Some(build) = trans::translate_block(&words, self.el) else {
+            return false;
+        };
+        let ppage = self.code_page(bus, self.pc).unwrap_or(u64::MAX);
+        let Some(tb) = jit::alloc_exec(self.pc, self.el, ppage, &build.code, build.ninstr) else {
+            return false;
+        };
+        if ppage != u64::MAX {
+            let off = ppage.wrapping_mul(0x1000).wrapping_sub(bus.ram_base());
+            let idx = (off >> 12) as usize;
+            if idx < self.code_map.len() {
+                self.code_map[idx] = 1;
+            }
+        }
+        self.tbs.insert(key, tb);
+        true
+    }
+
+    /// Run generated code at `self.pc`. Returns the number of guest instructions completed
+    /// (0 if no block could be run and the caller should use the interpreter).
+    fn try_jit(&mut self, bus: &mut Bus, budget: u64) -> Option<u64> {
+        use super::jit::{JitCtx, EXIT_INTERP};
+        if self.jit_disabled() || self.pc & 3 != 0 {
+            return None;
+        }
+        if !self.jit_block(bus) {
+            return None;
+        }
+        let key = (self.pc, self.el);
+        let code = self.tbs.get(&key)?.code;
+        let mut ctx = JitCtx {
+            budget,
+            insns: 0,
+            exit_code: 0,
+            ram_host: bus.ram().as_ptr() as u64,
+            ram_len: bus.ram_size(),
+            ram_base: bus.ram_base(),
+            code_map: if self.code_map.is_empty() { 0 } else { self.code_map.as_ptr() as u64 },
+            code_map_len: self.code_map.len() as u64,
+        };
+        let f: extern "C" fn(*mut Aarch64, *mut JitCtx) = unsafe { std::mem::transmute(code) };
+        f(self as *mut Aarch64, &mut ctx as *mut JitCtx);
+        if ctx.exit_code == EXIT_INTERP {
+            // Run the unsupported / slow instruction in the interpreter. The interpreter may
+            // write code (self-modifying code), which clears the TB cache if needed.
+            let ran = ctx.insns;
+            if let Err(e) = self.exec(bus) {
+                if let Err(s) = self.handle_ex(bus, e) {
+                    self.jit_stop = Some(s);
+                }
+            }
+            return Some(ran + 1);
+        }
+        Some(ctx.insns)
+    }
+}
+
 impl Aarch64 {
     /// Execute a quantum of instructions for the VMM's TCG driver. Unlike [`Cpu::run`] this does
     /// not consult the bus's own per-CPU control block (the VMM owns start/park state); it stops
     /// when the interpreter raises a device-MMIO fault (`bus.mmio_exit`), hits a fatal/halt
     /// condition, or the quantum expires.
     pub fn run_tcg(&mut self, bus: &mut Bus, n: u64) -> (u64, Option<Stop>) {
-        const BATCH: u64 = 32;
+        const BATCH: u64 = 512;
         bus.cur_cpu = self.id;
         self.fetch_vpn = 0; // re-derive the code-page host pointer for this bus
         // One tick per instruction for a single vCPU (avoids a div-ceil in the inner batch loop,
@@ -1457,6 +1622,8 @@ impl Aarch64 {
             }
             bus.ctl[self.id].waiting = false;
         }
+        #[cfg(all(target_arch = "x86_64", unix))]
+        self.jit_prepare(bus);
         let mut done = 0;
         while done < n {
             let k = (n - done).min(BATCH);
@@ -1467,6 +1634,17 @@ impl Aarch64 {
             }
             let mut j = 0;
             while j < k {
+                #[cfg(all(target_arch = "x86_64", unix))]
+                if let Some(ran) = self.try_jit(bus, k - j) {
+                    j += ran as u64;
+                    if let Some(s) = self.jit_stop.take() {
+                        return (done + j, Some(s));
+                    }
+                    if ran == 0 || bus.mmio_exit.is_some() || self.recheck || bus.irq_dirty {
+                        break;
+                    }
+                    continue;
+                }
                 j += 1;
                 if let Err(e) = self.exec(bus) {
                     if let Err(s) = self.handle_ex(bus, e) {

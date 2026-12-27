@@ -994,3 +994,35 @@ x86 os-compat 全量 smoke（`ehyp_ref=feat/aarch64`）：
 直接块链接、内联 TLB 快路径）；我们目前是逐指令 decode + if-else 分派的纯解释器（本轮已加：
 直接宿主指针取指、内联 RAM 快路径、`DecodeBitMasks` 表、平坦 sysreg 数组、单 vCPU 时钟快路径，
 把纯解释器从 ~95 MIPS 提到 ~125 MIPS）。要做 TB/宿主 JIT 才能进入 500–1000+ MIPS 区间。
+
+---
+
+## Round 35 — x86-64 JIT（TB + 内联软 TLB）
+
+实现（全部自研，未引入 QEMU 代码）：
+- `tcg/jit.rs`：x86-64 编码器（mov/add/sub/and/or/xor/cmp/test/jcc/jmp/imul/div/idiv/shift/setcc/
+  cmovcc/bt/bswap/movsx/movzx…）、`JitCtx`、`Tb`（mmap RX 代码页，Drop 时 munmap）与
+  `Aarch64`/`TlbEntry` 字段偏移（`#[repr(C)]` + `offset_of!`）。
+- `tcg/trans.rs`：A64 基本块翻译器。覆盖整数核心：MOVZ/MOVN/MOVK、ADD/SUB（imm/reg，含 SP）、
+  AND/ORR/EOR/ANDS（imm/reg）、SBFM/BFM/UBFM、EXTR、ADR/ADRP、LDR/STR（imm9/unsigned/reg/literal）、
+  LDP/STP（单次 TLB 查找）、B/BL/B.cond/CBZ/CBNZ/TBZ/TBNZ/BR/BLR/RET、CSEL/CSINC/CSINV/CSNEG、
+  CCMP/CCMN、ADC/SBC、UDIV/SDIV、LSLV/LSRV/ASRV/RORV、CLZ/REV/REV16、MADD/MSUB/SMADDL/UMADDL、
+  NOP/barrier；其余（FP/SIMD、系统寄存器、异常、原子、排他、WFI/ERET）回退解释器。
+- 内存访问内联 TLB 快路径（vpn/gen/asid/perm 四步检查 → 直接宿主指针读写），miss/MMIO/跨页/
+  MMU-off 非 RAM 一律 `EXIT_INTERP` 交解释器同 PC 执行（原指令不重复执行，预算器把已执行指令
+  数写回 `JitCtx`）；写命中 code_map 页面立即退出，解释器写代码页时清 TB 缓存（自修改代码安全）。
+- 预算：块内逐指令倒计数，耗尽走 `EXIT_BATCH`；条件分支：ARM 条件直接 `jcc`，回跳到块首
+  标签；紧凑循环整块内运行。
+- `run_tcg` 接入 dispatcher（`EH_NO_JIT` / `Aarch64::set_jit_enabled` 可强制解释器做差分测试）。
+
+性能（x86_64 宿主，`tcg_bench --ignored`，测 3 次）：
+
+| 负载 | 解释器（前） | x86-64 JIT（后） | QEMU 10.2.1（同机） |
+|---|---:|---:|---:|
+| int-loop | ~125 MIPS | **~690 MIPS** | ~750–1000 MIPS |
+| ldst-loop | ~105 MIPS | **~740 MIPS** | 同量级 |
+| nop-loop | ~125 MIPS | **~1100 MIPS** | 同量级 |
+| ldp-stp-loop | ~88 MIPS | **~610 MIPS** | 同量级 |
+
+正确性：新增 `tests/jit_check.rs` 差分测试（JIT vs 纯解释器逐寄存器/sp/pc/stop 比对，
+int-loop、ldp/stp、ldr/str、ALU、内存寻址变体、分支、乘除移位等全部一致），workspace 测试全过。

@@ -12,6 +12,10 @@ pub mod bus;
 pub mod cpu;
 mod gic;
 mod machine;
+#[cfg(all(target_arch = "x86_64", unix))]
+pub mod jit;
+#[cfg(all(target_arch = "x86_64", unix))]
+pub mod trans;
 pub mod psci;
 pub mod softfloat;
 

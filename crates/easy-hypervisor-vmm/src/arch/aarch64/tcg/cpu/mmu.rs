@@ -11,6 +11,16 @@ use super::super::bus::Bus;
 
 pub const TLB_SIZE: usize = 1024;
 
+/// Field offsets of [`TlbEntry`] used by the x86-64 JIT memory helpers.
+pub(super) mod entry_off {
+    pub const VPN: usize = std::mem::offset_of!(super::TlbEntry, vpn);
+    pub const PPN: usize = std::mem::offset_of!(super::TlbEntry, ppn);
+    pub const GEN: usize = std::mem::offset_of!(super::TlbEntry, gen);
+    pub const ASID: usize = std::mem::offset_of!(super::TlbEntry, asid);
+    pub const NG: usize = std::mem::offset_of!(super::TlbEntry, ng);
+    pub const PERM: usize = std::mem::offset_of!(super::TlbEntry, perm);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     Fetch = 0,
@@ -19,20 +29,22 @@ pub enum Access {
 }
 
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 pub struct TlbEntry {
     /// VA >> 12 (full, so TTBR0 / TTBR1 regions never alias).
-    vpn: u64,
-    gen: u32,
-    ppn: u64,
-    asid: u16,
-    ng: bool,
+    pub(crate) vpn: u64,
+    /// Physical page number (PA >> 12).
+    pub(crate) ppn: u64,
+    pub(crate) gen: u32,
+    pub(crate) asid: u16,
+    pub(crate) ng: u8,
     /// Effective AP[2:1] after hierarchical APTable, UXN, PXN, and the leaf level.
-    ap: u8,
-    uxn: bool,
-    pxn: bool,
-    level: u8,
+    pub(crate) ap: u8,
+    pub(crate) uxn: u8,
+    pub(crate) pxn: u8,
+    pub(crate) level: u8,
     /// Precomputed permissions: bit `el0 * 3 + access` (Fetch = 0, Read = 1, Write = 2).
-    perm: u8,
+    pub(crate) perm: u8,
 }
 
 // SCTLR_EL1 bits
@@ -45,6 +57,8 @@ impl Aarch64 {
     pub(super) fn flush_tlb_impl(&mut self) {
         self.tlb_gen = self.tlb_gen.wrapping_add(1);
         self.fetch_vpn = 0;
+        #[cfg(all(target_arch = "x86_64", unix))]
+        self.clear_tbs();
     }
 
     /// ASID currently in effect (TCR_EL1.A1 picks which TTBR holds it).
@@ -52,6 +66,8 @@ impl Aarch64 {
         let src = if self.tcr >> 22 & 1 == 1 { self.ttbr1 } else { self.ttbr0 };
         self.asid = (src >> 48) as u16;
         self.fetch_vpn = 0;
+        #[cfg(all(target_arch = "x86_64", unix))]
+        self.clear_tbs();
     }
 
     fn fault(&self, acc: Access, va: u64, fsc: u32) -> Ex {
@@ -68,10 +84,10 @@ impl Aarch64 {
         match acc {
             Access::Fetch => {
                 if el0 {
-                    ap_el0 && !e.uxn
+                    ap_el0 && e.uxn == 0
                 } else {
                     // PXN, WXN (writable -> XN) and UWXN (EL0-writable -> not executable at EL1)
-                    !e.pxn
+                    e.pxn == 0
                         && !(self.sctlr & SCTLR_WXN != 0 && writable)
                         && !(self.sctlr & SCTLR_UWXN != 0 && ap_el0 && writable)
                 }
@@ -90,7 +106,7 @@ impl Aarch64 {
         let el0 = el0 || self.el == 0;
         let vpn = va >> 12;
         let e = &self.tlb[(vpn as usize) & (TLB_SIZE - 1)];
-        if e.vpn == vpn && e.gen == self.tlb_gen && (!e.ng || e.asid == self.asid) {
+        if e.vpn == vpn && e.gen == self.tlb_gen && (e.ng == 0 || e.asid == self.asid) {
             if e.perm >> (el0 as u8 * 3 + acc as u8) & 1 != 0 {
                 return Ok(e.ppn << 12 | (va & 0xfff));
             }
@@ -184,10 +200,10 @@ impl Aarch64 {
             gen: self.tlb_gen,
             ppn: pa >> 12,
             asid: self.asid,
-            ng: desc >> 11 & 1 == 1,
+            ng: (desc >> 11 & 1 == 1) as u8,
             ap,
-            uxn: desc >> 54 & 1 == 1 || uxnt,
-            pxn: desc >> 53 & 1 == 1 || pxnt,
+            uxn: (desc >> 54 & 1 == 1 || uxnt) as u8,
+            pxn: (desc >> 53 & 1 == 1 || pxnt) as u8,
             level: level as u8,
             perm: 0,
         };
@@ -232,11 +248,16 @@ impl Aarch64 {
             }
             for (k, pa) in pas.iter().enumerate().take(n) {
                 bus.write(*pa, 1, v >> (8 * k)).map_err(|_| self.abort(va, true))?;
+                #[cfg(all(target_arch = "x86_64", unix))]
+                self.check_code_write(bus, *pa);
             }
             return Ok(());
         }
         let pa = self.translate(bus, va, Access::Write, self.unpriv)?;
-        bus.write(pa, n, v).map_err(|_| self.abort(va, true))
+        bus.write(pa, n, v).map_err(|_| self.abort(va, true))?;
+        #[cfg(all(target_arch = "x86_64", unix))]
+        self.check_code_write(bus, pa & !0xfff);
+        Ok(())
     }
 
     /// Fetch the instruction word at pc.
@@ -279,6 +300,8 @@ impl Aarch64 {
         for k in 0..8 {
             bus.write(pa + 8 * k, 8, 0).map_err(|_| self.abort(base, true))?;
         }
+        #[cfg(all(target_arch = "x86_64", unix))]
+        self.check_code_write(bus, pa & !0xfff);
         Ok(())
     }
 }
