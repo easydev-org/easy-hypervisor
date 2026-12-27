@@ -364,7 +364,11 @@ impl MicroVm {
         // DTB placed at the top of the low 2 MiB of RAM? The firmware expects the DTB pointer in
         // x0 at entry, anywhere in RAM that does not overlap the firmware's own allocations: put
         // it at a fixed low RAM address (0x4000_0000 + 0x100000 = 1 MiB into RAM).
-        let dtb_addr = VIRT_RAM_BASE + 0x10_0000;
+        // AAVMF's PrePi parses the DT from a FIXED address (the start of RAM, 0x4000_0000), unlike
+        // the Linux Image path where x0 = wherever we place it. QEMU's firmware boot puts the DTB
+        // at the RAM base; do the same here or the firmware sees no /memory node (defaults to
+        // 128 MiB) and builds an empty page table.
+        let dtb_addr = VIRT_RAM_BASE;
         let dtb_max = 0x10000u64;
         let flash: Vec<(u64, u64)> = vec![(0u64, PFLASH_BANK as u64), (0x0400_0000u64, PFLASH_BANK as u64)];
         let bootargs = config.cmdline.clone().unwrap_or_default();

@@ -1193,6 +1193,18 @@ P0 平台层（三 OS 可编译）
   1024 MiB），随后在 0x18e54 取指 translation fault（level 0），进入向量 0x5200 再次 fault 循环；
   AAVMF 早期 PrePI 阶段未从我们的 DT 取得内存大小（qemu 的 DT 同结构但 AAVMF 在 qemu 下正常，
   差异待查：可能缺 `platform-bus`/`v2m`/`pl031`/`pmu` 节点或 fw_cfg 的 DMA/文件项，或 DTB 布局细节）。
+  **2026-12-27 突破**：AAVMF 启动路径已完全跑通到 UEFI BDS：
+  1. 根因修正：AAVMF PrePi 从 **RAM 基址 (0x4000_0000)** 固定位置读 DTB（不是 x0 指向的任意位置），把
+     UEFI 路径的 DTB 改放到 `0x4000_0000` 后 PrePi 正确解析 `/memory` 并建立页表，顺利过 MMU；
+  2. pflash CFI 补齐 qemu `pflash_cfi01` 语义：`write-to-buffer` 序列 `0xE8 -> 0x1F -> 数据字 -> 0xD0`、
+     16-bit lane 命令字（0x00E800E8 等）、`0x50` clear-status 后 status 仍为 `0x80` (ready)、数据阶段
+     读返回 `0x80`；此前 AAVMF 写变量报 `Could not create variable: Device Error` 并卡在 0x70 轮询；
+  3. 结果：`ehyp run --config uefi3.toml`（x86_64 宿主 TCG + AAVMF + 64MiB CODE/VARS pflash + u.raw
+     磁盘）打印 `UEFI firmware (version 2025.11-3ubuntu7.4 ...)`，进入 BDS：`BdsDxe: loading Boot0003
+     "UEFI Misc Device" ...` / `BdsDxe: starting Boot0003 ...`，并开始通过 virtio-blk 读盘（BLK REQ
+     sector 0x800/0x840/0x74fa0...）；变量存储在 pflash write-to-buffer 写成功。
+  - 现状：BDS 已开始加载磁盘上的 EFI 应用（`EFI/ubuntu/shimaa64.efi` 等），TCG 下加载较慢（qemu 对照
+    在同一配置下能走 shim/grub 启动 Linux 内核）；下一步待其加载完成验证 UEFI 启动 arm64 Linux 到用户态。
   本轮补充（已提交）：DT 已补齐 qemu virt 的 `platform-bus@c000000`、`v2m@8020000`（GICv2 MSI frame）、
   `pl031@9010000`、`pmu`、`aliases` 节点；排查确认 0x18e54 fault 不是 RAM 大小问题（AAVMF PrePi 固定
   用 128 MiB 建初始页表，属正常行为），而是 PrePi 在 0x47fff000 处的页表只被 memset 清零、没有写入
