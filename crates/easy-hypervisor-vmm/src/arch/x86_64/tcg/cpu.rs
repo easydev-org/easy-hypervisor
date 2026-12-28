@@ -926,6 +926,12 @@ impl X86Cpu {
     /// Deliver an exception/interrupt through the IDT. Returns the new RIP/CS or Shutdown when the
     /// IDT is unusable (triple fault).
     pub fn deliver(&mut self, bus: &mut Bus, vector: u8, error_code: Option<u64>, is_intr: bool) -> Result<(), Stop> {
+        if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+            eprintln!(
+                "[x86-tcg] exc vec={} err={:?} rip={:#x} cr2={:#x} rsp={:#x} rax={:#x} rdx={:#x} cr3={:#x}",
+                vector, error_code, self.rip, self.cr2, self.regs[RSP], self.regs[RAX], self.regs[RDX], self.cr3
+            );
+        }
         let long = self.long_mode();
         let some = self.read_gate(bus, vector);
         let gate = match some {

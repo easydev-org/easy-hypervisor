@@ -451,35 +451,56 @@ impl<'a> Exec<'a> {
             return val;
         }
         let sign = 1u64 << (bits - 1);
+        // Group-2 encodings: /0 ROL, /1 ROR, /2 RCL, /3 RCR, /4 SHL, /5 SHR, /6 SAL (== SHL),
+        // /7 SAR.
         let (r, cf) = match op {
-            0 | 6 => {
-                // ROL / RCL (RCL treated as ROL for count semantics)
+            0 => {
+                // ROL
                 let s = masked_count % bits;
                 let r = ((val << s) | (val >> (bits - s))) & m;
                 (r, r & 1 != 0)
             }
-            1 | 7 => {
+            1 => {
+                // ROR
                 let s = masked_count % bits;
                 let r = ((val >> s) | (val << (bits - s))) & m;
                 (r, (r & sign) != 0)
             }
-            2 | 3 => {
-                // RCL/RCR (simple)
+            2 => {
+                // RCL
                 let s = masked_count % bits;
-                let r = if op == 2 { (val << s) & m } else { val >> s };
-                let cf = if op == 2 { (val >> (bits - s)) & 1 != 0 } else { (val >> (s - 1)) & 1 != 0 };
+                let cin = if self.flags() & CF != 0 { 1u64 } else { 0 };
+                let r = if s == 0 {
+                    val
+                } else {
+                    (((val << s) | (cin << (s - 1)) | (val >> (bits - s + 1))) & m)
+                };
+                let cf = if s == 0 { cin != 0 } else { (val >> (bits - s)) & 1 != 0 };
                 (r, cf)
             }
-            4 | 8 => {
+            3 => {
+                // RCR
+                let s = masked_count % bits;
+                let cin = if self.flags() & CF != 0 { 1u64 } else { 0 };
+                let r = if s == 0 {
+                    val
+                } else {
+                    (((val >> s) | (cin << (bits - s)) | (val << (bits - s + 1))) & m)
+                };
+                let cf = if s == 0 { cin != 0 } else { (val >> (s - 1)) & 1 != 0 };
+                (r, cf)
+            }
+            4 | 6 => {
                 // SHL / SAL
                 let cf = if masked_count <= bits { (val >> (bits - masked_count)) & 1 != 0 } else { false };
                 (val.wrapping_shl(masked_count) & m, cf)
             }
             5 => {
+                // SHR
                 let cf = if masked_count <= bits { (val >> (masked_count - 1)) & 1 != 0 } else { false };
-                ((val as u128 >> masked_count.min(64)) as u64 & m, cf)
+                (((val & m) >> masked_count.min(63)) & m, cf)
             }
-            9 => {
+            7 => {
                 // SAR
                 let cf = if masked_count <= bits { (val >> (masked_count - 1)) & 1 != 0 } else { (val & sign) != 0 };
                 let sv = sign_extend(val, bits);
@@ -488,8 +509,8 @@ impl<'a> Exec<'a> {
             _ => (val, false),
         };
         self.setf(CF, cf);
-        if op == 4 || op == 5 || op == 8 || op == 9 {
-            if op == 9 {
+        if op == 4 || op == 5 || op == 6 || op == 7 {
+            if op == 7 {
                 let sv = sign_extend(val, bits);
                 let full = (sv >> masked_count.min(63)) as u64;
                 self.set_szp(full, sz);
@@ -508,6 +529,19 @@ impl<'a> Exec<'a> {
         let start_rip = self.cpu.rip;
         if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
             ring_push(start_rip, self.cpu.regs[RSP]);
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n % 20_000_000 == 0 {
+                let rsp = self.cpu.regs[RSP];
+                let mut st = String::new();
+                for i in 0..16u64 {
+                    let v = self.cpu.read_linear(self.bus, rsp.wrapping_add(i * 8), 8).unwrap_or(0);
+                    st.push_str(&format!(" {:#x}", v));
+                }
+                eprintln!("[x86-tcg] sample n={} rip={:#x} rsp={:#x} rax={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r11={:#x} stack:{}",
+                    n, start_rip, rsp, self.cpu.regs[RAX], self.cpu.regs[RCX], self.cpu.regs[RDX], self.cpu.regs[RSI], self.cpu.regs[RDI], self.cpu.regs[R8], self.cpu.regs[R11], st);
+            }
         }
         // Check pending interrupts before executing (only at instruction boundaries).
         if self.cpu.try_interrupt(self.bus, self.now_ns)? {
@@ -1029,7 +1063,9 @@ impl<'a> Exec<'a> {
                 let osz = if op == 0xf6 { Sz::B } else { sz };
                 let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
                 let opn = reg & 7;
-                let imm = if opn == 0 || opn == 1 { Some(self.imm(osz, false)?) } else { None };
+                // TEST r/m, imm: the immediate is sign-extended to the operand size, so a 64-bit
+                // operand still encodes only imm32 (imm(Sz::Q, true) reads 4 bytes).
+                let imm = if opn == 0 || opn == 1 { Some(self.imm(osz, true)?) } else { None };
                 let a = self.read_operand(va, rm, osz, has_rex)?;
                 match opn {
                     0 | 1 => {
@@ -1186,7 +1222,8 @@ impl<'a> Exec<'a> {
             // ---- TEST AL, imm8 / TEST rAX, imm ----
             0xa8 | 0xa9 => {
                 let osz = if op == 0xa8 { Sz::B } else { sz };
-                let imm = self.imm(osz, false)?;
+                // TEST rAX, imm sign-extends the immediate, so a 64-bit operand still encodes imm32.
+                let imm = self.imm(osz, true)?;
                 let a = if op == 0xa8 { self.get_r(0, Sz::B, has_rex) } else { self.reg(0, osz) };
                 self.alu(4, a, imm, osz);
                 Ok(StepDone::Done)
@@ -1753,6 +1790,38 @@ impl<'a> Exec<'a> {
                 }
                 Ok(StepDone::Done)
             }
+            // SHLD/SHRD r/m, r, imm8 (0F A4 / 0F AC) and r/m, r, CL (0F A5 / 0F AD)
+            0xa4 | 0xa5 | 0xac | 0xad => {
+                let osz = sz;
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let count: u64 = if op2 == 0xa4 || op2 == 0xac { self.fetch8()? as u64 } else { self.reg(1, Sz::B) };
+                let dst = self.read_operand(va, rm, osz, has_rex)?;
+                let src = self.reg(reg, osz);
+                let bits = osz.bytes() as u32 * 8;
+                let m = mask_or_all(osz);
+                let c = (count as u32) & if osz == Sz::Q { 0x3f } else { 0x1f };
+                let left = op2 == 0xa4 || op2 == 0xa5;
+                if c == 0 {
+                    Ok(StepDone::Done)
+                } else if c as u32 >= bits {
+                    // Result comes entirely from the other operand (count is masked to 31/63).
+                    let r = if left {
+                        (src.wrapping_shl(c)) & m
+                    } else {
+                        (src & m) >> c
+                    };
+                    self.write_operand(va, rm, osz, r, has_rex)?;
+                    Ok(StepDone::Done)
+                } else {
+                    let r = if left {
+                        ((dst << c) | (src >> (bits - c))) & m
+                    } else {
+                        ((dst & m) >> c) | ((src << (bits - c)) & m)
+                    };
+                    self.write_operand(va, rm, osz, r, has_rex)?;
+                    Ok(StepDone::Done)
+                }
+            }
             // BT/BTS/BTR/BTC r/m, r and imm8
             0xa3 => {
                 let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
@@ -1795,6 +1864,37 @@ impl<'a> Exec<'a> {
                     7 => self.bit_test(va, rm, sz, a, bit, has_rex, 3)?,
                     _ => return Err(Stop::Exception { vector: EX_UD, error_code: None }),
                 }
+                Ok(StepDone::Done)
+            }
+            // CMPXCHG8B / CMPXCHG16B (0F C7 /1)
+            0xc7 => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                if reg & 7 != 1 {
+                    return Err(Stop::Exception { vector: EX_UD, error_code: None });
+                }
+                let addr = va.ok_or(Stop::Exception { vector: EX_UD, error_code: None })?;
+                let wide = p.rex & 8 != 0;
+                let lo = self.cpu.read_linear(self.bus, addr, 8)?;
+                let hi = if wide { self.cpu.read_linear(self.bus, addr.wrapping_add(8), 8)? } else { 0 };
+                let acc_lo = self.reg(0, Sz::D);
+                let acc_hi = self.reg(2, Sz::D);
+                let equal = lo == acc_lo && (!wide || hi == acc_hi);
+                if equal {
+                    self.setf(ZF, true);
+                    let new_lo = self.reg(3, Sz::D);
+                    let new_hi = self.reg(1, Sz::D);
+                    self.cpu.write_linear(self.bus, addr, 8, new_lo)?;
+                    if wide {
+                        self.cpu.write_linear(self.bus, addr.wrapping_add(8), 8, new_hi)?;
+                    }
+                } else {
+                    self.setf(ZF, false);
+                    self.set_reg(0, Sz::D, lo);
+                    if wide {
+                        self.set_reg(2, Sz::D, hi);
+                    }
+                }
+                let _ = rm;
                 Ok(StepDone::Done)
             }
             // BSWAP
@@ -1911,6 +2011,48 @@ impl<'a> Exec<'a> {
                     let _ = v;
                 } else {
                     self.set_reg(gpr, Sz::Q, 0);
+                }
+                Ok(StepDone::Done)
+            }
+            // 0F 00 /r: SLDT, STR, LLDT, LTR, VERR, VERW
+            0x00 => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let opn = reg & 7;
+                match opn {
+                    0 => {
+                        // SLDT r/m16
+                        let v = self.cpu.ldt_sel as u64;
+                        self.write_operand(va, rm, Sz::W, v, has_rex)?;
+                    }
+                    1 => {
+                        // STR r/m16
+                        let v = self.cpu.tr_sel as u64;
+                        self.write_operand(va, rm, Sz::W, v, has_rex)?;
+                    }
+                    2 => {
+                        // LLDT r/m16
+                        let sel = self.read_operand(va, rm, Sz::W, has_rex)? as u16;
+                        if sel == 0 {
+                            self.cpu.ldt_sel = 0;
+                        } else {
+                            self.cpu.load_seg(self.bus, LDTR, sel)?;
+                        }
+                    }
+                    3 => {
+                        // LTR r/m16
+                        let sel = self.read_operand(va, rm, Sz::W, has_rex)? as u16;
+                        self.cpu.tr_sel = sel;
+                        if sel != 0 {
+                            let _ = self.cpu.load_seg(self.bus, TR, sel);
+                        }
+                    }
+                    4 | 5 => {
+                        // VERR / VERW: set ZF from the descriptor's present/type.
+                        let sel = self.read_operand(va, rm, Sz::W, has_rex)? as u16;
+                        let ok = sel != 0 && (sel & 3) <= 3;
+                        self.setf(ZF, ok);
+                    }
+                    _ => return Err(Stop::Exception { vector: EX_UD, error_code: None }),
                 }
                 Ok(StepDone::Done)
             }
