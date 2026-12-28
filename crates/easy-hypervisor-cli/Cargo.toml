@@ -20,6 +20,14 @@ full = [
     "ctrl-h264",
     "ctrl-opus",
 ]
+# `full-noh264` = `full` without the C/C++ codec crates (openh264/opus): used for macOS CI builds
+# where no nasm/C++ toolchain is set up (the raw BGRA / no-audio fallback path).
+full-noh264 = [
+    "easy-hypervisor-vmm/full-noh264",
+    "agent-protocol",
+    "log-env-filter",
+    "disk-qcow2-zstd",
+]
 # A PVH-only, virtio-blk-only build: see easy-hypervisor-vmm's `minimal` feature. It also leaves
 # out the reverse-agent protocol (prost), RUST_LOG parsing (regex), and qcow2 zstd decoding.
 minimal = ["easy-hypervisor-vmm/minimal"]

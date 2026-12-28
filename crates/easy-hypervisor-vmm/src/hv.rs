@@ -187,6 +187,10 @@ pub trait Hypervisor: Send + Sync {
     }
     /// The list of MSR indices the host backend supports (x86; for the AP MSR round-trip).
     fn msr_index_list(&self) -> Vec<u32> { Vec::new() }
+    /// Whether the guest CPU must be restricted to xAPIC mode (CPUID leaf 1 ECX bit 21 clear) and
+    /// use the legacy LAPIC MMIO page. Backends that emulate the local APIC in userspace (HVF)
+    /// return true; KVM and WHPX use x2APIC and return false.
+    fn wants_xapic(&self) -> bool { false }
 }
 
 /// A virtual machine on some backend.

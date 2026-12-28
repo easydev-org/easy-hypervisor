@@ -1,0 +1,211 @@
+name: hv-hvf-boot
+
+# End-to-end Apple Hypervisor.framework (HVF) boot smoke on a GitHub-hosted macOS Intel runner.
+#
+# Builds `ehyp` for x86_64 macOS with `hypervisor = "hvf"`, then boots the same microvm guest as
+# kvm-boot.yml / whpx-boot.yml (GHCR microvm-bzImage + tiny busybox initramfs built in the step):
+#   base  - serial console + userspace marker
+#   smp   - 2 vCPUs online (INIT/SIPI via the userspace LAPIC)
+#   disk  - virtio-blk read
+#   snap  - snapshot + cross-process restore (control socket over tcp)
+# The macOS runner (macos-26-intel) exposes VT-x through Hypervisor.framework (verified by
+# hv-host-smoke.yml: hv_vm_create=0 / hv_vcpu_create=0).
+on:
+  push:
+    branches: [feat/aarch64, main]
+    paths:
+      - '.github/workflows/hv-hvf-boot.yml'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  pull_request:
+    paths:
+      - '.github/workflows/hv-hvf-boot.yml'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hv-hvf-boot-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  boot:
+    name: microvm boot smoke (HVF x86_64)
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: host info
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n machdep.cpu.brand_string || true
+          echo "kern.hv_support=$(sysctl -n kern.hv_support 2>&1 || true)"
+          echo "vmx=$(sysctl -n machdep.cpu.features 2>&1 | tr ' ' '\n' | grep -x VMX || echo absent)"
+
+      - name: rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: install protoc + nasm
+        run: |
+          brew install protobuf nasm || true
+          protoc --version
+          nasm -v || true
+
+      - name: cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-hvf-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-hvf-
+
+      # The HVF backend lives behind cfg(all(target_os = "macos", target_arch = "x86_64")). The full
+      # CLI feature set includes the openh264 (C++/nasm) and opus (C) codec crates, which build
+      # natively on the macOS runner.
+      - name: cargo build (release, macOS x86_64)
+        run: |
+          set -euo pipefail
+          cargo build --release -p easy-hypervisor-cli --locked
+          ls -la target/release/ehyp
+
+      - name: fetch microvm guest (bzImage from GHCR) + build tiny busybox initramfs
+        run: |
+          set -euo pipefail
+          mkdir -p guest
+          bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm microvm-bzImage guest/microvm-bzImage
+          curl -fsSL --retry 5 -o guest/busybox https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox
+          chmod +x guest/busybox
+          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd.cpio.gz base
+          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd-smp.cpio.gz smp
+          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd-disk.cpio.gz disk
+          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd-snap.cpio.gz snap
+          python3 scripts/mk-virtio-blk-disk.py guest/disk.img 16
+          ls -la guest
+
+      - name: boot microvm guest under HVF (base - serial + userspace)
+        run: |
+          set -euo pipefail
+          wd="$PWD/run-base"
+          mkdir -p "$wd/work"
+          cat > "$wd/m.toml" <<EOF
+          machine = "microvm"
+          hypervisor = "hvf"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$wd/work"
+          serial_log = "$wd/serial.log"
+          kernel = "$PWD/guest/microvm-bzImage"
+          initrd = "$PWD/guest/initrd.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          EOF
+          bash scripts/hvf-smoke.sh "$wd/m.toml" "$wd" "EHYP_SMOKE_OK" "" 180
+          grep -a "Linux version" "$wd/serial.log"
+
+      - name: boot microvm guest under HVF (SMP - 2 vCPUs online)
+        run: |
+          set -euo pipefail
+          wd="$PWD/run-smp"
+          mkdir -p "$wd/work"
+          cat > "$wd/m.toml" <<EOF
+          machine = "microvm"
+          hypervisor = "hvf"
+          memory_mib = 256
+          vcpus = 2
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$wd/work"
+          serial_log = "$wd/serial.log"
+          kernel = "$PWD/guest/microvm-bzImage"
+          initrd = "$PWD/guest/initrd-smp.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          EOF
+          bash scripts/hvf-smoke.sh "$wd/m.toml" "$wd" "EHYP_SMP_OK 2" "EHYP_SMP_FAIL" 180
+
+      - name: boot microvm guest under HVF (virtio-blk read)
+        run: |
+          set -euo pipefail
+          wd="$PWD/run-disk"
+          mkdir -p "$wd/work"
+          cat > "$wd/m.toml" <<EOF
+          machine = "microvm"
+          hypervisor = "hvf"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$wd/work"
+          serial_log = "$wd/serial.log"
+          kernel = "$PWD/guest/microvm-bzImage"
+          initrd = "$PWD/guest/initrd-disk.cpio.gz"
+          disk = "$PWD/guest/disk.img"
+          cmdline = "console=ttyS0 quiet"
+          EOF
+          bash scripts/hvf-smoke.sh "$wd/m.toml" "$wd" "EHYP_BLK_OK WHPX_VIRTIO_BLK_OK" "EHYP_BLK_FAIL" 180
+
+      - name: HVF snapshot + cross-process restore (control socket over tcp)
+        run: |
+          set -euo pipefail
+          wd="$PWD/run-snap"
+          mkdir -p "$wd/work"
+          cat > "$wd/m.toml" <<EOF
+          machine = "microvm"
+          hypervisor = "hvf"
+          memory_mib = 256
+          vcpus = 1
+          mptable = true
+          pit = true
+          irqchip = "kernel"
+          work_dir = "$wd/work"
+          serial_log = "$wd/serial.log"
+          kernel = "$PWD/guest/microvm-bzImage"
+          initrd = "$PWD/guest/initrd-snap.cpio.gz"
+          cmdline = "console=ttyS0 quiet"
+          EOF
+          bash scripts/hvf-snapshot.sh "$wd/m.toml" "$wd"
+
+      - name: upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hvf-boot-logs
+          path: |
+            run-base/run.out
+            run-base/run.err
+            run-base/serial.log
+            run-base/m.toml
+            run-smp/run.out
+            run-smp/run.err
+            run-smp/serial.log
+            run-smp/m.toml
+            run-disk/run.out
+            run-disk/run.err
+            run-disk/serial.log
+            run-disk/m.toml
+            run-snap/run1.out
+            run-snap/run1.err
+            run-snap/run2.out
+            run-snap/run2.err
+            run-snap/serial.log
+            run-snap/m.toml
+          if-no-files-found: warn

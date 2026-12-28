@@ -57,6 +57,8 @@ pub mod hv_kvm;
 pub mod ipc_fd;
 #[cfg(windows)]
 pub mod hv_whpx;
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub mod hv_hvf;
 pub mod vp;
 #[cfg(feature = "dev-ahci")]
 pub mod ahci;
@@ -1066,6 +1068,21 @@ pub(crate) fn open_hypervisor(
                 ))
             }
         }
+        easy_hypervisor_config::HypervisorKind::Hvf => {
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            {
+                let hv = crate::hv_hvf::HvfHv::open()
+                    .map_err(|e| VmmError::Kvm(e.to_string()))?;
+                Ok(Arc::new(hv))
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+            {
+                let _ = config;
+                Err(VmmError::Kvm(
+                    "HVF is only available on macOS x86_64 hosts; use hypervisor = \"tcg\" on Apple Silicon and other platforms".into(),
+                ))
+            }
+        }
     }
 }
 
@@ -1076,6 +1093,7 @@ pub fn hypervisor_available(config: &MachineConfig) -> bool {
         easy_hypervisor_config::HypervisorKind::Kvm => kvm_available(),
         easy_hypervisor_config::HypervisorKind::Easyos => cfg!(feature = "easyos-real-sys"),
         easy_hypervisor_config::HypervisorKind::Whpx => cfg!(windows),
+        easy_hypervisor_config::HypervisorKind::Hvf => cfg!(all(target_os = "macos", target_arch = "x86_64")),
     }
 }
 

@@ -21,6 +21,7 @@ pub mod ged;
 pub mod hpet;
 pub mod i8042;
 pub mod ioapic;
+pub mod lapic;
 pub mod mmio_device;
 pub mod mmio_map;
 pub mod mptable;

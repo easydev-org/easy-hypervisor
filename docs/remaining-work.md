@@ -1114,6 +1114,31 @@ P0 平台层（三 OS 可编译）
 （HVF: 仅保留 HVF-x86 可选；HVF-arm 不做）
 ```
 
+### HVF-x86 后端（P1 可选后端）【2026-12-28 已实现，CI 验证中】
+- `easy-hypervisor-config`：`HypervisorKind::Hvf`（serde `hvf`），macOS x86_64 宿主可选；
+  `Hypervisor::wants_xapic()` 让 HVF 把 guest 限制在 xAPIC 模式（CPUID 清 x2APIC 位，LAPIC 页
+  0xFEE00000 作为未映射 MMIO 陷入用户态）。
+- 新文件 `crates/easy-hypervisor-vmm/src/arch/x86_64/platform/lapic.rs`：纯用户态 xAPIC 模型
+  （ID/VER/TPR/PPR/LDR/DFR/SVR/ISR/TMR/IRR/ESR/ICR + INIT/SIPI IPI + LVT 定时器 one-shot/periodic
+  + APICBASE 状态序列化），带 5 个单元测试（任意宿主可跑）。
+- 新文件 `crates/easy-hypervisor-vmm/src/arch/x86_64/mmio_decode.rs`：共享 x86-64 MMIO 指令解码器
+  （MOV/MOVZX/MOVSX/MOV imm/ALU RMW/REP MOVS）+ ALU 结果/标志 + 部分寄存器合并，7 个单元测试。
+- 新文件 `crates/easy-hypervisor-vmm/src/hv_hvf.rs`（`cfg(all(target_os="macos", target_arch="x86_64"))`）：
+  `HvfHv`/`HvfVm`/`HvfVcpu` 实现 `Hypervisor`/`Vm`/`Vcpu`/`X86VcpuState`：
+  `hv_vm_create`/`hv_vm_map`/`hv_vcpu_create`（在 vCPU 所属线程懒创建，带 owner-thread 校验）/
+  `hv_vcpu_run_until`/`hv_vcpu_read/write_register`/`hv_vmx_vcpu_read/write_vmcs`（段、CR0/3/4、EFER、
+  GDTR/IDTR、entry/exit controls、PDPTE）、`hv_vcpu_read/write_fpstate`、native MSR + MSR 退出回退、
+  CPUID 退出（闭集模型表）、CR 访问退出（CR0/2/3/4/8/CLTS）、EPT violation MMIO 解码与模拟、
+  PIO/REP INS/OUTS、kvm-clock MSR（pvclock 页）、HLT/MWAIT 停车 + IRQ-window exiting、
+  APIC 页 MMIO 分发到用户态 LAPIC、IPI（fixed/NMI/INIT/SIPI）、MSI → LAPIC IRR + `hv_vcpu_interrupt`
+  唤醒、用户态 LAPIC 定时器线程、快照/恢复状态（regs/sregs/fpu/lapic/xsave/xcr0/msr/mp_state/clock）。
+- 新 CI `.github/workflows/hv-hvf-boot.yml`（macos-26-intel）：构建 `ehyp`，跑 base（serial+userspace）、
+  SMP（2 vCPU）、virtio-blk、snapshot+跨进程 restore 四个 smoke；辅助脚本 `scripts/hvf-smoke.sh`、
+  `scripts/hvf-snapshot.sh`。
+- 验证：`cargo check --target x86_64-apple-darwin` 与 `aarch64-apple-darwin`（vmm 全特性，CLI 到
+  vmm 依赖）通过；Linux `cargo test --workspace --locked --all-targets` 491+28+19+11+1+34 全过；
+  release 构建 warning 数 6（与基线一致）。
+
 ### P0 — 平台原语与依赖（让三 OS 都能编译）【2026-12-27 已完成第一版】
 - 已完成（提交见 git log）：`Cargo.toml` KVM/io_uring/vmm-sys-util 依赖收紧到 `target_os = "linux"`；
   `sys.rs` 新增 macOS `EventFd`（pipe）、`fill_random`（arc4random_buf）、`event_from_raw`/`EFD_NONBLOCK`；

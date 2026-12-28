@@ -163,6 +163,9 @@ pub enum HypervisorKind {
     /// Pure-software AArch64 interpreter (TCG). No host hypervisor or `/dev/kvm` needed; used for
     /// AArch64 guests on hosts without an arm64 KVM/arm hardware (CI runners, x86_64 hosts).
     Tcg,
+    /// Apple Hypervisor.framework (HVF) on macOS x86_64 hosts (Intel). Optional backend for
+    /// x86_64 guests; Apple Silicon macOS hosts use TCG (HVF-arm is not supported).
+    Hvf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2064,6 +2067,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(e.hypervisor, HypervisorKind::Easyos);
+        let h = MachineConfig::from_toml(
+            "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\nhypervisor = \"hvf\"",
+        )
+        .unwrap();
+        assert_eq!(h.hypervisor, HypervisorKind::Hvf);
+        let ht = h.to_toml().unwrap();
+        assert!(ht.contains("hypervisor = \"hvf\""), "{ht}");
         assert!(MachineConfig::from_toml(
             "machine = \"microvm\"\nkernel = \"/k\"\nwork_dir = \"/tmp\"\nhypervisor = \"bogus\""
         )

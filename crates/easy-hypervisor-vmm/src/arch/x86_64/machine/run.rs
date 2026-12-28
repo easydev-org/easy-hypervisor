@@ -80,7 +80,7 @@ impl MicroVm {
                 self.vcpus as u32,
                 tsc_khz.unwrap_or(0),
                 self.cpu_model,
-                self.acpi_flags.madt_xapic && !self.acpi_flags.madt_both,
+                (self.acpi_flags.madt_xapic && !self.acpi_flags.madt_both) || self.hv.wants_xapic(),
                 &self.cpu_features,
             );
             cpuid = v;
