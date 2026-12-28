@@ -692,9 +692,6 @@ impl X86Cpu {
     }
 
     pub fn write_linear(&mut self, bus: &mut Bus, va: u64, size: usize, val: u64) -> Result<(), Stop> {
-        if crate::envcfg::flag("EHYP_X86_TCG_TRACE") && (0xffffffff825637d0..=0xffffffff825637f0).contains(&va) {
-            eprintln!("[x86-tcg] WRITE TEXT va={:#x} size={} val={:#x} rip={:#x}", va, size, val, self.rip);
-        }
         let pa = match self.translate(bus, va, true, false) {
             Ok(p) => p,
             Err((v, e)) => {
@@ -1007,10 +1004,6 @@ impl X86Cpu {
         }
         self.last_interrupt = Some(vector);
         Ok(())
-    }
-
-    fn cs_attr_is_64(&self) -> bool {
-        self.long_mode() && (self.cs.attr & (1 << 13)) != 0 && (self.cs.attr & (1 << 14)) == 0
     }
 
     /// Try to take a pending interrupt (NMI or LAPIC vector) before the next instruction.

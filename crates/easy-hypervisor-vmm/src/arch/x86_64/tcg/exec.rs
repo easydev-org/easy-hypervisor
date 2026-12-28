@@ -473,7 +473,7 @@ impl<'a> Exec<'a> {
                 let r = if s == 0 {
                     val
                 } else {
-                    (((val << s) | (cin << (s - 1)) | (val >> (bits - s + 1))) & m)
+                    ((val << s) | (cin << (s - 1)) | (val >> (bits - s + 1))) & m
                 };
                 let cf = if s == 0 { cin != 0 } else { (val >> (bits - s)) & 1 != 0 };
                 (r, cf)
@@ -485,7 +485,7 @@ impl<'a> Exec<'a> {
                 let r = if s == 0 {
                     val
                 } else {
-                    (((val >> s) | (cin << (bits - s)) | (val << (bits - s + 1))) & m)
+                    ((val >> s) | (cin << (bits - s)) | (val << (bits - s + 1))) & m
                 };
                 let cf = if s == 0 { cin != 0 } else { (val >> (s - 1)) & 1 != 0 };
                 (r, cf)
@@ -529,19 +529,6 @@ impl<'a> Exec<'a> {
         let start_rip = self.cpu.rip;
         if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
             ring_push(start_rip, self.cpu.regs[RSP]);
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static N: AtomicU64 = AtomicU64::new(0);
-            let n = N.fetch_add(1, Ordering::Relaxed);
-            if n % 20_000_000 == 0 {
-                let rsp = self.cpu.regs[RSP];
-                let mut st = String::new();
-                for i in 0..16u64 {
-                    let v = self.cpu.read_linear(self.bus, rsp.wrapping_add(i * 8), 8).unwrap_or(0);
-                    st.push_str(&format!(" {:#x}", v));
-                }
-                eprintln!("[x86-tcg] sample n={} rip={:#x} rsp={:#x} rax={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r11={:#x} stack:{}",
-                    n, start_rip, rsp, self.cpu.regs[RAX], self.cpu.regs[RCX], self.cpu.regs[RDX], self.cpu.regs[RSI], self.cpu.regs[RDI], self.cpu.regs[R8], self.cpu.regs[R11], st);
-            }
         }
         // Check pending interrupts before executing (only at instruction boundaries).
         if self.cpu.try_interrupt(self.bus, self.now_ns)? {
