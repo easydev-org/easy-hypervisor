@@ -242,7 +242,9 @@ jobs:
           ok=0
           for try in 1 2 3; do
             echo "fetch attempt $try ($(date -u +%H:%M:%S))"
-            if timeout 120 git -C guest -c http.extraheader="AUTHORIZATION: basic $auth" \
+            # No GNU `timeout` on macOS; bound the fetch with git's own low-speed abort instead.
+            if git -C guest -c http.extraheader="AUTHORIZATION: basic $auth" \
+                -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
                 fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" ci/hvf-guest; then
               ok=1
               break
