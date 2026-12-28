@@ -956,20 +956,18 @@ impl<'a> Exec<'a> {
                 Ok(StepDone::Done)
             }
             0xcf => {
-                // IRET/IRETQ
-                let is64 = self.long() && self.cpu.cs.attr & (1 << 13) != 0;
-                let (rip, cs, f) = if is64 {
-                    let rip = self.cpu.pop(self.bus)?;
-                    let cs = self.cpu.pop(self.bus)? as u16;
-                    let f = self.cpu.pop(self.bus)?;
-                    // skip RSP/SS popped when returning to same privilege
-                    (rip, cs, f)
-                } else {
-                    let rip = self.cpu.pop(self.bus)?;
-                    let cs = self.cpu.pop(self.bus)? as u16;
-                    let f = self.cpu.pop(self.bus)?;
-                    (rip, cs, f)
-                };
+                // IRET / IRETQ. In 64-bit mode the hardware interrupt frame always contains
+                // SS:RSP in addition to RFLAGS:CS:RIP, and IRETQ pops all five words.
+                let is64 = self.long();
+                let rip = self.cpu.pop(self.bus)?;
+                let cs = self.cpu.pop(self.bus)? as u16;
+                let f = self.cpu.pop(self.bus)?;
+                if is64 {
+                    let rsp = self.cpu.pop(self.bus)?;
+                    let ss = self.cpu.pop(self.bus)? as u16;
+                    self.cpu.regs[RSP] = rsp;
+                    self.cpu.load_seg(self.bus, SS, ss)?;
+                }
                 if self.cpu.protected_mode() {
                     self.cpu.load_seg(self.bus, CS, cs)?;
                 } else {
@@ -1397,6 +1395,20 @@ impl<'a> Exec<'a> {
                 self.cpu.inhibit_irq = true;
                 Ok(StepDone::Done)
             }
+            // ---- x87 escapes (D8..DF): kernel only needs fninit/fxsave-style state; treat the
+            // arithmetic/stack ops as NOPs and consume the ModRM operand. ----
+            0xd8..=0xdf => {
+                let (va, reg, _m, _rm) = self.fetch_ea_rm_index(p)?;
+                let _ = (va, reg);
+                if op == 0xdb {
+                    // DB E3 = FNINIT: reset x87 + MXCSR to the architectural defaults.
+                    self.cpu.fpu.fcw = 0x37f;
+                    self.cpu.fpu.fsw = 0;
+                    self.cpu.fpu.ftwx = 0;
+                    self.cpu.fpu.mxcsr = 0x1f80;
+                }
+                Ok(StepDone::Done)
+            }
             // ---- HLT ----
             0xf4 => {
                 self.cpu.halted = true;
@@ -1776,16 +1788,60 @@ impl<'a> Exec<'a> {
                 self.set_reg(reg, sz, lo);
                 Ok(StepDone::Done)
             }
-            // BSF/BSR
+            // POPCNT r, r/m (F3 0F B8 /r)
+            0xb8 => {
+                if p.rep != 0xf3 {
+                    return Err(Stop::Exception { vector: EX_UD, error_code: None });
+                }
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let v = self.read_operand(va, rm, sz, has_rex)? & mask_or_all(sz);
+                let c = match sz {
+                    Sz::W => (v as u16).count_ones(),
+                    Sz::D => (v as u32).count_ones(),
+                    _ => v.count_ones(),
+                };
+                self.setf(ZF, v == 0);
+                self.setf(CF, false);
+                self.setf(OF, false);
+                self.setf(SF, false);
+                self.setf(AF, false);
+                self.setf(PF, false);
+                self.set_reg(reg, sz, c as u64);
+                Ok(StepDone::Done)
+            }
+            // BSF/BSR (0F BC/BD) and TZCNT/LZCNT (F3-prefixed forms)
             0xbc | 0xbd => {
                 let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
                 let v = self.read_operand(va, rm, sz, has_rex)? & mask_or_all(sz);
+                let bits = sz.bytes() as u32 * 8;
+                if p.rep == 0xf3 {
+                    // TZCNT/LZCNT: count in the full operand width when the input is zero; CF set
+                    // when the input is zero, ZF set when the result is zero (input != 0).
+                    let (tz, lz) = match sz {
+                        Sz::B => ((v as u8).trailing_zeros(), (v as u8).leading_zeros()),
+                        Sz::W => ((v as u16).trailing_zeros(), (v as u16).leading_zeros()),
+                        Sz::D => ((v as u32).trailing_zeros(), (v as u32).leading_zeros()),
+                        Sz::Q => (v.trailing_zeros(), v.leading_zeros()),
+                    };
+                    let r = if op2 == 0xbc { tz } else { lz };
+                    self.setf(CF, v == 0);
+                    self.setf(ZF, r == 0);
+                    self.set_reg(reg, sz, r as u64);
+                    return Ok(StepDone::Done);
+                }
                 if v == 0 {
                     self.setf(ZF, true);
                 } else {
                     self.setf(ZF, false);
-                    let bits = sz.bytes() as u32 * 8;
-                    let r = if op2 == 0xbc { v.trailing_zeros() } else { bits - 1 - v.leading_zeros() };
+                    // BSF/BSR index is within the *operand* width: a 32-bit operand must not be
+                    // counted with u64::leading_zeros (which would underflow to a huge index).
+                    let (tz, lz) = match sz {
+                        Sz::B => ((v as u8).trailing_zeros(), (v as u8).leading_zeros()),
+                        Sz::W => ((v as u16).trailing_zeros(), (v as u16).leading_zeros()),
+                        Sz::D => ((v as u32).trailing_zeros(), (v as u32).leading_zeros()),
+                        Sz::Q => (v.trailing_zeros(), v.leading_zeros()),
+                    };
+                    let r = if op2 == 0xbc { tz } else { bits - 1 - lz };
                     self.set_reg(reg, sz, r as u64);
                 }
                 Ok(StepDone::Done)
@@ -1866,7 +1922,9 @@ impl<'a> Exec<'a> {
                 }
                 Ok(StepDone::Done)
             }
-            // CMPXCHG8B / CMPXCHG16B (0F C7 /1)
+            // CMPXCHG8B (no REX.W) / CMPXCHG16B (REX.W) — 0F C7 /1.
+            // Compares RDX:RAX (or EDX:EAX) with the 16-byte (or 8-byte) memory operand; on equality
+            // stores RCX:RBX (or ECX:EBX) and sets ZF, otherwise loads RDX:RAX and clears ZF.
             0xc7 => {
                 let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
                 if reg & 7 != 1 {
@@ -1875,23 +1933,28 @@ impl<'a> Exec<'a> {
                 let addr = va.ok_or(Stop::Exception { vector: EX_UD, error_code: None })?;
                 let wide = p.rex & 8 != 0;
                 let lo = self.cpu.read_linear(self.bus, addr, 8)?;
-                let hi = if wide { self.cpu.read_linear(self.bus, addr.wrapping_add(8), 8)? } else { 0 };
-                let acc_lo = self.reg(0, Sz::D);
-                let acc_hi = self.reg(2, Sz::D);
-                let equal = lo == acc_lo && (!wide || hi == acc_hi);
-                if equal {
-                    self.setf(ZF, true);
-                    let new_lo = self.reg(3, Sz::D);
-                    let new_hi = self.reg(1, Sz::D);
-                    self.cpu.write_linear(self.bus, addr, 8, new_lo)?;
-                    if wide {
-                        self.cpu.write_linear(self.bus, addr.wrapping_add(8), 8, new_hi)?;
+                if wide {
+                    let hi = self.cpu.read_linear(self.bus, addr.wrapping_add(8), 8)?;
+                    if lo == self.cpu.regs[RAX] && hi == self.cpu.regs[RDX] {
+                        self.setf(ZF, true);
+                        self.cpu.write_linear(self.bus, addr, 8, self.cpu.regs[RBX])?;
+                        self.cpu.write_linear(self.bus, addr.wrapping_add(8), 8, self.cpu.regs[RCX])?;
+                    } else {
+                        self.setf(ZF, false);
+                        self.cpu.regs[RAX] = lo;
+                        self.cpu.regs[RDX] = hi;
                     }
                 } else {
-                    self.setf(ZF, false);
-                    self.set_reg(0, Sz::D, lo);
-                    if wide {
-                        self.set_reg(2, Sz::D, hi);
+                    let m64 = lo;
+                    let cmp = ((self.cpu.regs[RDX] as u32 as u64) << 32) | (self.cpu.regs[RAX] as u32 as u64);
+                    if m64 == cmp {
+                        self.setf(ZF, true);
+                        let nv = ((self.cpu.regs[RCX] as u32 as u64) << 32) | (self.cpu.regs[RBX] as u32 as u64);
+                        self.cpu.write_linear(self.bus, addr, 8, nv)?;
+                    } else {
+                        self.setf(ZF, false);
+                        self.cpu.regs[RAX] = (self.cpu.regs[RAX] & !0xffff_ffff) | (m64 & 0xffff_ffff);
+                        self.cpu.regs[RDX] = (self.cpu.regs[RDX] & !0xffff_ffff) | (m64 >> 32);
                     }
                 }
                 let _ = rm;
@@ -1953,6 +2016,26 @@ impl<'a> Exec<'a> {
                 if m == 0xf8 {
                     std::mem::swap(&mut self.cpu.msr.gs_base, &mut self.cpu.msr.kernel_gs_base);
                     self.cpu.gs.base = self.cpu.msr.gs_base;
+                    return Ok(StepDone::Done);
+                }
+                if m == 0xd0 {
+                    // XGETBV: EDX:EAX = XCR[ECX].
+                    let xcr = self.reg(1, Sz::D) as u32;
+                    let v = match xcr {
+                        0 => self.cpu.xcr0,
+                        _ => 0,
+                    };
+                    self.set_reg(0, Sz::D, v & 0xffff_ffff);
+                    self.set_reg(2, Sz::D, v >> 32);
+                    return Ok(StepDone::Done);
+                }
+                if m == 0xd1 {
+                    // XSETBV: XCR[ECX] = EDX:EAX (XCR0 only; keep x87 bit 0 set).
+                    let xcr = self.reg(1, Sz::D) as u32;
+                    if xcr == 0 {
+                        let v = (self.reg(2, Sz::D) << 32) | self.reg(0, Sz::D);
+                        self.cpu.xcr0 = v | 1;
+                    }
                     return Ok(StepDone::Done);
                 }
                 let md = m >> 6;
@@ -2077,9 +2160,56 @@ impl<'a> Exec<'a> {
                     Err(Stop::Exception { vector: EX_UD, error_code: None })
                 }
             }
-            // LFENCE/MFENCE/SFENCE (0F AE)
+            // 0F AE /r: LFENCE/MFENCE/SFENCE, LDMXCSR/STMXCSR, FXSAVE/FXRSTOR, XSAVE/XRSTOR/XSAVEOPT,
+            // CLFLUSH. The FPU/XSAVE state is kept in `cpu.fpu` / `cpu.xcr0` and serialized in the
+            // standard 512-byte FXSAVE layout.
             0xae => {
-                let _ = self.fetch_ea_rm_index(p)?;
+                let (va, reg, is_mem, _rm) = self.fetch_ea_rm_index(p)?;
+                if !is_mem {
+                    // mod == 3: fences / clflush / ldmxcsr / stmxcsr are not used on registers.
+                    return Ok(StepDone::Done);
+                }
+                let va = self.fix_va(va).ok_or(Stop::Exception { vector: EX_UD, error_code: None })?;
+                match reg & 7 {
+                    0 | 1 => {
+                        // LDMXCSR / STMXCSR
+                        if reg & 7 == 0 {
+                            let v = self.cpu.read_linear(self.bus, va, 4)? as u32;
+                            self.cpu.fpu.mxcsr = v & 0xffff;
+                        } else {
+                            let v = self.cpu.fpu.mxcsr as u64;
+                            self.cpu.write_linear(self.bus, va, 4, v)?;
+                        }
+                    }
+                    2 | 3 => {
+                        // XSAVE (0F AE /4) and XSAVEOPT (0F AE /6) are reg 4/6; FXSAVE is 0F AE /0.
+                        // (reg 2/3 are LDMXCSR/STMXCSR above.)
+                    }
+                    4 | 6 => {
+                        // FXSAVE/XSAVE: write the legacy 512-byte region + XSAVE header.
+                        let mut buf = [0u8; 576];
+                        self.write_fxsave(&mut buf[..512]);
+                        if reg & 7 == 4 {
+                            // XSAVE header: xstate_bv = x87|SSE (bits 0,1) enabled by XCR0.
+                            let xbv = self.cpu.xcr0 & 0x3;
+                            buf[512..520].copy_from_slice(&xbv.to_le_bytes());
+                        }
+                        for (i, chunk) in buf.chunks(8).enumerate() {
+                            self.cpu.write_linear(self.bus, va.wrapping_add(i as u64 * 8), 8, u64::from_le_bytes(chunk.try_into().unwrap()))?;
+                        }
+                    }
+                    5 => {
+                        // XRSTOR (0F AE /5) or FXRSTOR (0F AE /1 with mod != 3 — see reg 1 above).
+                        let mut buf = [0u8; 576];
+                        for i in 0..72u64 {
+                            let v = self.cpu.read_linear(self.bus, va.wrapping_add(i * 8), 8)?;
+                            buf[i as usize * 8..i as usize * 8 + 8].copy_from_slice(&v.to_le_bytes());
+                        }
+                        let xbv = u64::from_le_bytes(buf[512..520].try_into().unwrap());
+                        self.read_fxsave(&buf[..512], xbv);
+                    }
+                    _ => {}
+                }
                 Ok(StepDone::Done)
             }
             // CLFLUSH / WBINVD
@@ -2208,6 +2338,47 @@ impl<'a> Exec<'a> {
             Sz::D => hi == (if (lo as i32) < 0 { 0xffff_ffff } else { 0 }),
             Sz::Q => hi == (if (lo as i64) < 0 { u64::MAX } else { 0 }),
             Sz::B => true,
+        }
+    }
+
+    /// Serialize the architectural FPU/SSE state into the 512-byte FXSAVE layout.
+    fn write_fxsave(&self, out: &mut [u8]) {
+        let f = &self.cpu.fpu;
+        out[0..2].copy_from_slice(&f.fcw.to_le_bytes());
+        out[2..4].copy_from_slice(&f.fsw.to_le_bytes());
+        out[4] = f.ftwx;
+        out[6..8].copy_from_slice(&f.last_opcode.to_le_bytes());
+        out[8..16].copy_from_slice(&f.last_ip.to_le_bytes());
+        out[16..24].copy_from_slice(&f.last_dp.to_le_bytes());
+        out[24..28].copy_from_slice(&f.mxcsr.to_le_bytes());
+        out[28..32].copy_from_slice(&0xffffu32.to_le_bytes());
+        for i in 0..8 {
+            out[32 + i * 16..48 + i * 16].copy_from_slice(&f.fpr[i]);
+        }
+        for i in 0..16 {
+            out[160 + i * 16..176 + i * 16].copy_from_slice(&f.xmm[i]);
+        }
+    }
+
+    /// Restore FPU/SSE state from the 512-byte FXSAVE layout (masked by the XSAVE `xstate_bv`).
+    fn read_fxsave(&mut self, inp: &[u8], xstate_bv: u64) {
+        let f = &mut self.cpu.fpu;
+        if xstate_bv & 1 != 0 {
+            f.fcw = u16::from_le_bytes(inp[0..2].try_into().unwrap());
+            f.fsw = u16::from_le_bytes(inp[2..4].try_into().unwrap());
+            f.ftwx = inp[4];
+            f.last_opcode = u16::from_le_bytes(inp[6..8].try_into().unwrap());
+            f.last_ip = u64::from_le_bytes(inp[8..16].try_into().unwrap());
+            f.last_dp = u64::from_le_bytes(inp[16..24].try_into().unwrap());
+            for i in 0..8 {
+                f.fpr[i].copy_from_slice(&inp[32 + i * 16..48 + i * 16]);
+            }
+        }
+        if xstate_bv & 2 != 0 || xstate_bv == 0 {
+            f.mxcsr = u32::from_le_bytes(inp[24..28].try_into().unwrap()) & 0xffff;
+            for i in 0..16 {
+                f.xmm[i].copy_from_slice(&inp[160 + i * 16..176 + i * 16]);
+            }
         }
     }
 

@@ -692,6 +692,9 @@ impl X86Cpu {
     }
 
     pub fn write_linear(&mut self, bus: &mut Bus, va: u64, size: usize, val: u64) -> Result<(), Stop> {
+        if crate::envcfg::flag("EHYP_X86_TCG_TRACE") && (0xffffffff825637d0..=0xffffffff825637f0).contains(&va) {
+            eprintln!("[x86-tcg] WRITE TEXT va={:#x} size={} val={:#x} rip={:#x}", va, size, val, self.rip);
+        }
         let pa = match self.translate(bus, va, true, false) {
             Ok(p) => p,
             Err((v, e)) => {
@@ -934,6 +937,11 @@ impl X86Cpu {
         }
         let long = self.long_mode();
         let some = self.read_gate(bus, vector);
+        if crate::envcfg::flag("EHYP_X86_TCG_TRACE") && vector == 3 {
+            if let Some(g) = some {
+                eprintln!("[x86-tcg] int3 gate sel={:#x} off={:#x} present={} rsp={:#x}", g.selector, g.offset, g.present, self.regs[RSP]);
+            }
+        }
         let gate = match some {
             Some(g) if g.present => g,
             _ => {
@@ -949,28 +957,17 @@ impl X86Cpu {
         };
         // Push interrupt frame on the current stack.
         if long {
+            // In 64-bit mode the CPU always pushes SS:RSP even for a same-privilege interrupt;
+            // Linux's pt_regs layout and entry code rely on the full 5-word frame.
             let old_rsp = self.regs[RSP];
             let old_ss = self.ss_sel;
-            if self.cs_attr_is_64() {
-                // Stack switch when coming from ring 3 to ring 0.
-                if self.rflags & 0x3 != 0 {
-                    let (new_ss, new_rsp) = (self.tr_sel, old_rsp);
-                    let _ = (new_ss, new_rsp);
-                }
-                self.push(bus, self.rflags)?;
-                self.push(bus, self.cs_sel as u64)?;
-                self.push(bus, self.rip)?;
-                if let Some(ec) = error_code {
-                    self.push(bus, ec & 0xffff_ffff)?;
-                }
-                let _ = (old_ss, old_rsp);
-            } else {
-                self.push(bus, self.rflags as u32 as u64)?;
-                self.push(bus, self.cs_sel as u64)?;
-                self.push(bus, self.rip as u32 as u64)?;
-                if let Some(ec) = error_code {
-                    self.push(bus, ec & 0xffff_ffff)?;
-                }
+            self.push(bus, old_ss as u64)?;
+            self.push(bus, old_rsp)?;
+            self.push(bus, self.rflags)?;
+            self.push(bus, self.cs_sel as u64)?;
+            self.push(bus, self.rip)?;
+            if let Some(ec) = error_code {
+                self.push(bus, ec & 0xffff_ffff)?;
             }
         } else if self.cr0 & CR0_PE != 0 {
             self.push(bus, self.rflags as u32 as u64)?;
