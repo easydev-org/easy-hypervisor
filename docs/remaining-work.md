@@ -1193,6 +1193,29 @@ P0 平台层（三 OS 可编译）
   1024 MiB），随后在 0x18e54 取指 translation fault（level 0），进入向量 0x5200 再次 fault 循环；
   AAVMF 早期 PrePI 阶段未从我们的 DT 取得内存大小（qemu 的 DT 同结构但 AAVMF 在 qemu 下正常，
   差异待查：可能缺 `platform-bus`/`v2m`/`pl031`/`pmu` 节点或 fw_cfg 的 DMA/文件项，或 DTB 布局细节）。
+  **2026-12-28（继续 2）PCIe + GICv2m 完成，UEFI+ACPI 到 systemd initrd**:
+  - `arch/aarch64/pcie.rs`：AArch64 PCIe 主机桥 MMIO 分发（ECAM @0x40_1000_0000 256 MiB + 设备 BAR），
+    复用通用 `pci::PciBridge`/virtio-pci 设备模型；`device_io.rs` 运行时接入。
+  - ACPI：新增 `MCFG` 表（ECAM 0x4010000000, bus 0..0xff）、`MADT` GIC MSI frame(0xD)（GICv2m @0x8020000,
+    SPI 64..127）、DSDT `Device (PCI0)`（PNP0A08/PNP0A03, `_CBA`=ECAM 基址, `_CRS` 含 WordBusNumber/
+    DWordMemory 32-bit/ QWordMemory 64-bit/ WordIO, `_PRT` 128 项）+ 4 个 Link 设备 `L000..L003`
+    （PNP0C0F, GIC SPI 35..38）；修复 DSDT `Scope(\_SB_)` 编码（多写了 0x2E DualNamePrefix 导致整个
+    DSDT 解析错位，现在 Linux 正确识别 PCI0/links/BA）。
+  - TCG：GICv2m `setspi-ns` 写（base+0x40）→ `Gic::pulse_spi`；`TcgVm::signal_msi` 脉冲 SPI；
+    `Gic::cpu_read` IAR 对 SPI 无条件清 pending（MSI 脉冲无 level 线）；arm `pci = true` 配置放开并
+    构造 `PciBridge`（0:2.0 modern virtio-pci blk，INTx→SPI 37）；arm PCI INTx 投递（`self.x86.is_none()`
+    路径）在 `Devices::drive_irq_lines`；`device_io` 对 arm guest 不调用 x86 MMIO 路径（修复 panic）。
+  - DT：新增 `pcie@10000000` 节点（兼容 `pci-host-ecam-generic`、ranges、interrupt-map-mask/map 到
+    GIC SPI 3..6）。
+  - 实测（`ehyp run --config uefi6.toml`，qemu 同配置 u.raw 的 grub 无 acpi=off）:
+    `ACPI: MCFG table detected, 1 entries`；`GICv2m: range[mem 0x08020000-0x08020fff], SPI[64:127]`；
+    `ACPI: PCI: Interrupt link L000..L003 configured`；`PCI host bridge to bus 0000:00`；
+    `pci 0000:00:02.0: [1af4:1042] type 00 class 0x010000`；`BAR 0 [mem 0x10000000-0x10003fff]: assigned`；
+    `virtio-pci 0000:00:02.0: enabling device`；`virtio_blk virtio0: [vda] 7340032 512-byte logical blocks`；
+    `[27.12] Run /init as init process`；`systemd[1]: Detected architecture arm64 / Running in initrd`
+    （352 行日志，ACPI+PCIe 全程 27s 到 init）。
+  - 回归：DT-boot arm64 Linux（diskb.toml）仍到 `Run /init` + systemd initrd（263 行）；
+    `cargo test --workspace --locked --all-targets` 全过（479 + ...）；release 0 warning。
   **2026-12-28（继续）**:
   - 修复 fw_cfg 字节序：qemu fw_cfg MMIO selector 是大端（guest 写 0x1900 实为 key 0x0019），数据寄存器
     按小端组装；修正后 AAVMF 读到 FILE_DIR / RAM_SIZE / ACPI 文件；
