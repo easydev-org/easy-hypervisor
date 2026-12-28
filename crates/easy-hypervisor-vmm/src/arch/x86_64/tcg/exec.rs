@@ -529,6 +529,19 @@ impl<'a> Exec<'a> {
         let start_rip = self.cpu.rip;
         if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
             ring_push(start_rip, self.cpu.regs[RSP]);
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n % 40_000_000 == 0 {
+                let rsp = self.cpu.regs[RSP];
+                let mut st = String::new();
+                for i in 0..12u64 {
+                    let v = self.cpu.read_linear(self.bus, rsp.wrapping_add(i * 8), 8).unwrap_or(0);
+                    st.push_str(&format!(" {:#x}", v));
+                }
+                eprintln!("[x86-tcg] sample n={} rip={:#x} rsp={:#x} rax={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} stack:{}",
+                    n, start_rip, rsp, self.cpu.regs[RAX], self.cpu.regs[RCX], self.cpu.regs[RDX], self.cpu.regs[RSI], self.cpu.regs[RDI], self.cpu.regs[R8], st);
+            }
         }
         // Check pending interrupts before executing (only at instruction boundaries).
         if self.cpu.try_interrupt(self.bus, self.now_ns)? {
@@ -1382,6 +1395,8 @@ impl<'a> Exec<'a> {
                 self.cpu.inhibit_irq = true;
                 Ok(StepDone::Done)
             }
+            // ---- VEX prefixes (C4 = 3-byte, C5 = 2-byte): BMI1/BMI2 and a few VEX ops ----
+            0xc4 | 0xc5 if self.long() || self.cpu.protected_mode() => self.exec_vex(op, p),
             // ---- x87 escapes (D8..DF): kernel only needs fninit/fxsave-style state; treat the
             // arithmetic/stack ops as NOPs and consume the ModRM operand. ----
             0xd8..=0xdf => {
@@ -1408,6 +1423,17 @@ impl<'a> Exec<'a> {
                 // Unsupported instruction: #UD at the current RIP.
                 if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
                     eprintln!("[x86-tcg] UD op={:#x} rip={:#x} rex={:#x} p66={} rep={:#x}", op, self.cpu.rip, p.rex, p.p66, p.rep);
+                    let mut bytes = String::new();
+                    for i in -24i64..24 {
+                        let a = self.cpu.rip.wrapping_add(i as u64);
+                        match self.cpu.translate(self.bus, a, false, false).ok().and_then(|pa| {
+                            if pa + 1 <= self.bus.len as u64 { Some(unsafe { *self.bus.ram.add(pa as usize) }) } else { None }
+                        }) {
+                            Some(b) => bytes.push_str(&format!("{:02x} ", b)),
+                            None => bytes.push_str("?? "),
+                        }
+                    }
+                    eprintln!("[x86-tcg] UD bytes {}", bytes);
                     eprintln!("[x86-tcg] ring {}", ring_dump());
                 }
                 Err(Stop::Exception { vector: EX_UD, error_code: None })
@@ -1655,6 +1681,208 @@ impl<'a> Exec<'a> {
 
     fn check_ret_irq_shadow(&mut self) {
         self.cpu.inhibit_irq = false;
+    }
+
+    // ---- VEX-encoded instructions (BMI1/BMI2, RORX) ------------------------------------
+
+    fn exec_vex(&mut self, lead: u8, p: &mut Prefix) -> Result<StepDone, Stop> {
+        // Parse the VEX prefix; translate it into the legacy Prefix fields (REX bits, implied
+        // 66/F2/F3) so ModRM decoding works unchanged, and keep vvvv separate.
+        let (r, x, b, w, vvvv, map, pp);
+        if lead == 0xc5 {
+            let b1 = self.fetch8()?;
+            r = (b1 >> 7) & 1 == 0;
+            x = false;
+            b = false;
+            vvvv = (!b1 >> 3) & 0xf;
+            w = false;
+            map = 1; // 0F
+            pp = b1 & 3;
+        } else {
+            let b1 = self.fetch8()?;
+            let b2 = self.fetch8()?;
+            r = (b1 >> 7) & 1 == 0;
+            x = (b1 >> 6) & 1 == 0;
+            b = (b1 >> 5) & 1 == 0;
+            map = b1 & 0x1f;
+            w = (b2 >> 7) & 1 != 0;
+            vvvv = (!b2 >> 3) & 0xf;
+            pp = b2 & 3;
+        }
+        let saved_rex = p.rex;
+        let saved_p66 = p.p66;
+        let saved_rep = p.rep;
+        p.rex = (if w { 8 } else { 0 })
+            | (if r { 4 } else { 0 })
+            | (if x { 2 } else { 0 })
+            | (if b { 1 } else { 0 });
+        p.p66 = pp == 1;
+        p.rep = match pp {
+            2 => 0xf3,
+            3 => 0xf2,
+            _ => 0,
+        };
+        let op = self.fetch8()?;
+        let res = self.exec_vex_op(map, op, vvvv as u8, p);
+        p.rex = saved_rex;
+        p.p66 = saved_p66;
+        p.rep = saved_rep;
+        res
+    }
+
+    fn exec_vex_op(&mut self, map: u8, op: u8, vvvv: u8, p: &mut Prefix) -> Result<StepDone, Stop> {
+        let osz = if p.rex & 8 != 0 { Sz::Q } else { Sz::D };
+        let has_rex = true;
+        let m = mask_or_all(osz);
+        match (map, op) {
+            // VEX 0F 38:
+            (2, 0xf2) => {
+                // ANDN r, vvvv, r/m
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src2 = self.read_operand(va, rm, osz, has_rex)? & m;
+                let src1 = self.reg(vvvv, osz) & m;
+                let r = (!src1) & src2 & m;
+                self.setf(CF, false);
+                self.setf(OF, false);
+                self.set_szp(r, osz);
+                self.set_reg(reg, osz, r);
+                Ok(StepDone::Done)
+            }
+            (2, 0xf3) => {
+                // BLSR (/1), BLSMSK (/2), BLSI (/3): dest = VEX.vvvv, src = r/m
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_operand(va, rm, osz, has_rex)? & m;
+                let sub = reg & 7;
+                let (r, cf) = match sub {
+                    1 => (src & src.wrapping_sub(1), src == 0),
+                    2 => (src ^ src.wrapping_sub(1), src == 0),
+                    3 => (src & src.wrapping_neg(), src == 0),
+                    _ => return Err(Stop::Exception { vector: EX_UD, error_code: None }),
+                };
+                self.setf(CF, cf);
+                self.setf(OF, false);
+                self.set_szp(r & m, osz);
+                self.set_reg(vvvv, osz, r & m);
+                Ok(StepDone::Done)
+            }
+            (2, 0xf5) if p.rep == 0 => {
+                // BZHI r, r/m, vvvv
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_operand(va, rm, osz, has_rex)? & m;
+                let idx = self.reg(vvvv, Sz::B) as u32;
+                let bits = osz.bytes() as u32 * 8;
+                let r = if idx >= bits { src } else { src & ((1u64 << idx) - 1) };
+                self.setf(CF, idx >= bits);
+                self.setf(OF, false);
+                self.set_szp(r, osz);
+                self.set_reg(reg, osz, r);
+                Ok(StepDone::Done)
+            }
+            (2, 0xf5) if p.rep == 0xf3 => {
+                // PEXT r, vvvv, r/m: dest = ModRM.reg, src = r/m, mask = vvvv
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_operand(va, rm, osz, has_rex)? & m;
+                let mask = self.reg(vvvv, osz) & m;
+                let mut out = 0u64;
+                let mut k = 0u32;
+                for i in 0..(osz.bytes() * 8) {
+                    if (mask >> i) & 1 != 0 {
+                        if (src >> i) & 1 != 0 {
+                            out |= 1 << k;
+                        }
+                        k += 1;
+                    }
+                }
+                self.set_reg(reg, osz, out);
+                Ok(StepDone::Done)
+            }
+            (2, 0xf5) if p.rep == 0xf2 => {
+                // PDEP r, vvvv, r/m: dest = ModRM.reg, src = r/m, mask = vvvv
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_operand(va, rm, osz, has_rex)? & m;
+                let mask = self.reg(vvvv, osz) & m;
+                let mut out = 0u64;
+                let mut k = 0u32;
+                for i in 0..(osz.bytes() * 8) {
+                    if (mask >> i) & 1 != 0 {
+                        if (src >> k) & 1 != 0 {
+                            out |= 1 << i;
+                        }
+                        k += 1;
+                    }
+                }
+                self.set_reg(reg, osz, out);
+                Ok(StepDone::Done)
+            }
+            (2, 0xf6) => {
+                // MULX r_hi(ModRM.reg), r_lo(vvvv), r/m (unsigned, implicit RDX)
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let b = self.read_operand(va, rm, osz, has_rex)? & m;
+                let a = self.reg(2, osz) & m;
+                let (hi, lo) = self.mul_unsigned(a, b, osz);
+                self.set_reg(reg, osz, hi);
+                self.set_reg(vvvv, osz, lo);
+                Ok(StepDone::Done)
+            }
+            (2, 0xf7) => {
+                // SHLX (66), SARX (F3), SHRX (F2): dest = ModRM.reg, src = r/m, count = vvvv
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_operand(va, rm, osz, has_rex)? & m;
+                let count = self.reg(vvvv, Sz::B) as u32;
+                let bits = osz.bytes() as u32 * 8;
+                let c = count & (bits - 1);
+                let r = match p.rep {
+                    0xf3 => {
+                        // SARX
+                        let sv = sign_extend(src, bits);
+                        ((sv >> c) as u64) & m
+                    }
+                    0xf2 => (src & m) >> c,
+                    _ => (src << c) & m,
+                };
+                self.set_reg(reg, osz, r);
+                Ok(StepDone::Done)
+            }
+            (2, 0xf0) => {
+                // BEXTR r, r/m, vvvv (control in vvvv: start = bits 7:0, len = bits 15:8)
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_operand(va, rm, osz, has_rex)? & m;
+                let ctl = self.reg(vvvv, osz);
+                let start = (ctl & 0xff) as u32;
+                let len = ((ctl >> 8) & 0xff) as u32;
+                let bits = osz.bytes() as u32 * 8;
+                let r = if start >= bits || len == 0 {
+                    0
+                } else {
+                    let l = len.min(bits - start);
+                    let mask = if l >= 64 { u64::MAX } else { (1u64 << l) - 1 };
+                    (src >> start) & mask
+                };
+                self.setf(ZF, r == 0);
+                self.setf(CF, false);
+                self.setf(OF, false);
+                self.set_szp(r, osz);
+                self.set_reg(reg, osz, r);
+                Ok(StepDone::Done)
+            }
+            (3, 0xf0) if p.rep == 0xf2 => {
+                // RORX r, r/m, imm8 (VEX.LZ.F2.0F3A)
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let imm = self.fetch8()? as u32;
+                let src = self.read_operand(va, rm, osz, has_rex)? & m;
+                let bits = osz.bytes() as u32 * 8;
+                let c = imm & (bits - 1);
+                let r = if c == 0 { src } else { ((src >> c) | (src << (bits - c))) & m };
+                self.set_reg(reg, osz, r);
+                Ok(StepDone::Done)
+            }
+            _ => {
+                if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+                    eprintln!("[x86-tcg] UD VEX map={:#x} op={:#x} pp={:#x} W={} rip={:#x}", map, op, p.rep, p.rex & 8 != 0, self.cpu.rip);
+                }
+                Err(Stop::Exception { vector: EX_UD, error_code: None })
+            }
+        }
     }
 
     // ---- 0F opcodes ---------------------------------------------------------------------
