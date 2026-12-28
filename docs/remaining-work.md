@@ -1193,6 +1193,17 @@ P0 平台层（三 OS 可编译）
   1024 MiB），随后在 0x18e54 取指 translation fault（level 0），进入向量 0x5200 再次 fault 循环；
   AAVMF 早期 PrePI 阶段未从我们的 DT 取得内存大小（qemu 的 DT 同结构但 AAVMF 在 qemu 下正常，
   差异待查：可能缺 `platform-bus`/`v2m`/`pl031`/`pmu` 节点或 fw_cfg 的 DMA/文件项，或 DTB 布局细节）。
+  **2026-12-28（继续）**:
+  - 修复 fw_cfg 字节序：qemu fw_cfg MMIO selector 是大端（guest 写 0x1900 实为 key 0x0019），数据寄存器
+    按小端组装；修正后 AAVMF 读到 FILE_DIR / RAM_SIZE / ACPI 文件；
+  - 实现 AArch64 ACPI table-loader（`acpi::build_loader`）通过 fw_cfg 文件 `etc/acpi/tables`、
+    `etc/table-loader`、`etc/acpi/rsdp` 交给固件（新 Vm 钩子 `arm_fwcfg_files`）；RSDP rev2 补 v1 校验和；
+  - FADT 偏移按 ACPI 6.3 修正（36 FACS、40 DSDT、46 SCI_INT、112 FLAGS、129 ARM_BOOT_ARCH=PSCI|HVC、
+    140 X_DSDT）；SPCR GAS 改 8 字节地址（Linux 解析为 `pl011,mmio32,0x9000000`）；
+  - 验证：`ehyp run --config uefi3.toml` 下 Linux 解析 `ACPI: RSDP 0x7f0d7018` / XSDT / FACP v06 / DSDT /
+    GTDT / IORT / SPCR，`ACPI: Interpreter enabled`、`ACPI: Using GIC`，grub 参数 `root=LABEL=cloudimg-rootfs`，
+    解包 initramfs（`Freeing initrd memory: 89228K`）后继续走 `/init` + systemd initrd（ACPI on 时 TCG 较慢，
+    420s 到 Freeing initrd；加 `acpi=off` 27s 到 Run /init）。
   **2026-12-27 突破**：AAVMF 启动路径已完全跑通到 UEFI BDS：
   1. 根因修正：AAVMF PrePi 从 **RAM 基址 (0x4000_0000)** 固定位置读 DTB（不是 x0 指向的任意位置），把
      UEFI 路径的 DTB 改放到 `0x4000_0000` 后 PrePi 正确解析 `/memory` 并建立页表，顺利过 MMU；
