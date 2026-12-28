@@ -1370,6 +1370,35 @@ P0 平台层（三 OS 可编译）
   `cargo build --release -p easy-hypervisor-cli --locked` warning 6（基线一致）；
   `cargo check --target aarch64-apple-darwin` 与 `aarch64-unknown-linux-gnu`（vmm 全特性）通过。
 
+### P4 — x86_64 guest TCG【2026-12-28 进行中：解释器已可启动 Linux bzImage 到内核早期初始化】
+- 新 `crates/easy-hypervisor-vmm/src/arch/x86_64/tcg/{mod,cpu,exec,machine}.rs`：纯 Rust x86-64
+  解释器（实模式/保护模式/长模式、4 级分页/PAE/32 位分页、异常/中断 5 字长模式帧 + IRETQ、
+  MSR/CPUID、用户态 xAPIC 复用 `platform/lapic.rs`、`hv` trait 后端 `TcgX86`/`TcgX86Vm`/`TcgX86Vcpu`），
+  与 `Devices` 通过 `Exit::Io`/PIO/MMIO 对接；`open_hypervisor` 在 TCG 下按 guest ISA 分发
+  （`machine == Virt || arch == Aarch64` → `TcgAarch64`，否则 `TcgX86`）。
+- 覆盖指令：MOV/ALU/shift/rotate(ROL/ROR/RCL/RCR/SHL/SHR/SAL/SAR)/IMUL/MUL/DIV/IDIV/CMOVcc/SETcc/
+  MOVZX/MOVSX/MOVSXD/LEA/string(REP MOVS/STOS/LODS/SCAS/CMPS/INS/OUTS)/IN/OUT/stack/CALL/RET/RETFQ/
+  IRETQ/INT/SYSCALL/SYSRET/SYSENTER/CPUID/RDTSC/RDTSCP/RDMSR/WRMSR/CR 访问/LGDT/LIDT/LTR/LLDT/
+  CLTS/HLT/CLI/STI/x87 FNINIT/FXSAVE/XRSTOR/XGETBV/XSETBV/SHLD/SHRD/BT/BTS/BTR/BTC/BSF/BSR/
+  POPCNT/TZCNT/LZCNT/XADD/CMPXCHG/CMPXCHG8B/16B/VEX 前缀 + BMI1/BMI2/RORX
+  （ANDN/BLSR/BLSMSK/BLSI/BZHI/PEXT/PDEP/MULX/SHLX/SARX/SHRX/BEXTR）、最小 SSE（MOV/XOR/PXOR/MOVD）。
+- 修复过程中定位的关键 bug：RIP 相对寻址在带立即数指令下必须用「整条指令结束后的 RIP」（延迟解析
+  `riprel`）；长模式下 CS/SS/DS 描述符 L/DB/G 位布局；`retfq` 需加载 CS 描述符；字节寄存器
+  AL..BL / AH..BH 与 REX 的别名规则；GDT/IDT 基址是线性地址需经分页读取；`0F 01` 分支吞掉
+  LGDT/LIDT；shift 操作码表（/4 SHL /5 SHR /6 SAL /7 SAR）；64 位 TEST 立即数只编码 imm32；
+  BSF/BSR 32 位下 `leading_zeros` 位宽；`0F 00` 组 LTR/SLDT；长模式中断帧必须压入 SS:RSP 五字。
+- 现状（实测，7.3.7 内核 `/tmp/test-bzImage` 等价资产）：`ehyp run`（machine=microvm,
+  hypervisor=tcg）可完成 bzImage 解压、进入 64 位入口、跑过 `start_kernel` 到约 9s 的内核日志
+  （`smpboot: Total of 1 processors activated`）；随后在 `kthread` 创建阶段 `current->stack`
+  为 0 触发 NULL 解引用（`kthread+0x111`），尚未到 initramfs/用户态。7.3.9 内核（`/root/bt/bzImage`）
+  已补 VEX/BMI 后可解压并进入内核，仍在早期初始化中。**剩余工作**：修 `kthread` 阶段 task_struct
+  栈指针问题、继续补齐内核后续路径所需指令/设备交互，并在 9 个单测基础上增加更多指令差分测试。
+- 单测：`tcg::tests` 9 passed（长模式 ALU/MOV、RIP 相对+立即数、LEA RIP 相对、字节寄存器别名/REX、
+  MOVSXD、CPUID subleaf 枚举、CALL/RET 栈、分页直映射/缺页、CPUID 无 KVM paravirt/AVX）。
+- 回归：`cargo test --workspace --locked --all-targets` 全过（500+28+19+11+1+34）；
+  `cargo build --release -p easy-hypervisor-cli --locked` warning 6（基线一致）；
+  aarch64 交叉 check（vmm 全特性）通过。
+
 ### P4 — x86_64 guest 的 TCG（非硬件虚拟化兜底，可后置）
 - 新写 `arch/x86_64/tcg/`：x86-64 指令语义（实模式/保护模式/长模式、分页、中断/异常）+ 复用同一套
   TB 缓存与 JIT 框架（`jit.rs`/`trans.rs` 的编码器可复用，A64 翻译规则另写）；
