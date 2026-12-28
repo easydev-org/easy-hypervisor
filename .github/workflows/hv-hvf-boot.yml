@@ -59,11 +59,20 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: install protoc + nasm
+      - name: protoc (preinstalled via Homebrew on the runner; verify or fetch a prebuilt binary)
         run: |
-          brew install protobuf nasm || true
-          protoc --version
-          nasm -v || true
+          set -euo pipefail
+          if command -v protoc >/dev/null 2>&1; then
+            protoc --version
+          else
+            PB_VER=29.3
+            curl -fsSL --retry 5 -o /tmp/protoc.zip \
+              "https://github.com/protocolbuffers/protobuf/releases/download/v${PB_VER}/protoc-${PB_VER}-osx-x86_64.zip"
+            mkdir -p "$RUNNER_TEMP/protoc"
+            unzip -q -o /tmp/protoc.zip -d "$RUNNER_TEMP/protoc"
+            echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+            "$RUNNER_TEMP/protoc/bin/protoc" --version
+          fi
 
       - name: cargo cache
         uses: actions/cache@v4
