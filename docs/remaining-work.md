@@ -1349,6 +1349,27 @@ P0 平台层（三 OS 可编译）
 - 引导：从 LTSC ISO/安装镜像（UEFI+GPT+FAT ESP）安装或直接部署 VHDX 到 virtio-blk，启动到桌面；
 - 验证：CI/本地跑 WoA 11 LTSC 安装 + 首次启动到登录/桌面（截图/串口日志）。
 
+### P5 — arm64 宿主 TCG emitter【2026-12-28 已完成】
+- 新 `crates/easy-hypervisor-vmm/src/arch/aarch64/tcg/jit_arm64.rs`：AArch64 宿主 `Asm`，接口与
+  x86-64 emitter 一致（`jit.rs` 的 `Asm` 方法面 + `setc_flag` 钩子）；逻辑寄存器映射到 AArch64
+  物理寄存器（x4/x2/x3/x1/x0/x5-x9, x19-x23, SP），x16/x17 scratch；条件码按 x86 语义（`CC_B`=CF=1
+  -> HS，`CC_AE`=CF=0 -> LO）；`setc_flag` 直接取 AArch64 NZCV.C（ADDS/SUBS 均已符合 A64 的 C 语义）。
+  带 11 个编码/执行单测（3 个真实执行测试在 qemu-aarch64 下运行）。
+- `jit.rs`/`trans.rs`/`cpu/mod.rs`/`cpu/mmu.rs` 的 `#[cfg(target_arch = "x86_64", unix)]` 放宽为
+  `#[cfg(unix)]`；`trans.rs` 共用一份，按宿主 ISA 选择 emitter；`mod.rs` 在 aarch64 上挂载
+  `jit_arm64`；`tests/jit_{check,fuzz,step_diff,kernel_diff}.rs` 改为 `#![cfg(unix)]`。
+- 顺带修复：`neon.rs` 的 `simd_shift_imm` 位宽计算（`immh` 最高位索引），以及 `arch/aarch64/kvm.rs`
+  两个单测在 aarch64 上的编译错误。
+- 验证（aarch64-unknown-linux-gnu 交叉编译 + qemu-aarch64 用户态运行）：
+  - `jit_arm64`：11 passed；
+  - `jit_check`（JIT vs 解释器差分）：1 passed（4.39s）；
+  - `jit_fuzz --ignored`（40000+60000 随机指令）：2 passed（72s，0 mismatch）；
+  - `jit_step_diff --ignored`（真实内核 Image，50k/300k 指令）：passed；
+  - `jit_kernel_diff --ignored`（真实内核 Image，100k 指令）：passed。
+- 本地回归：`cargo test --workspace --locked --all-targets` 全过（491+28+19+11+1+34）；
+  `cargo build --release -p easy-hypervisor-cli --locked` warning 6（基线一致）；
+  `cargo check --target aarch64-apple-darwin` 与 `aarch64-unknown-linux-gnu`（vmm 全特性）通过。
+
 ### P4 — x86_64 guest 的 TCG（非硬件虚拟化兜底，可后置）
 - 新写 `arch/x86_64/tcg/`：x86-64 指令语义（实模式/保护模式/长模式、分页、中断/异常）+ 复用同一套
   TB 缓存与 JIT 框架（`jit.rs`/`trans.rs` 的编码器可复用，A64 翻译规则另写）；
