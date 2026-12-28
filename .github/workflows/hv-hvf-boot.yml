@@ -230,10 +230,31 @@ jobs:
           codesign -d --entitlements :- target/release/ehyp
 
       - name: fetch guest assets (ci/hvf-guest branch)
-        uses: actions/checkout@v4
-        with:
-          ref: ci/hvf-guest
-          path: guest
+        timeout-minutes: 8
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rm -rf guest
+          mkdir -p guest
+          git -C guest init -q
+          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          ok=0
+          for try in 1 2 3; do
+            echo "fetch attempt $try ($(date -u +%H:%M:%S))"
+            if timeout 120 git -C guest -c http.extraheader="AUTHORIZATION: basic $auth" \
+                fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" ci/hvf-guest; then
+              ok=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$ok" != 1 ]; then
+            echo "failed to fetch ci/hvf-guest" >&2
+            exit 1
+          fi
+          git -C guest checkout -q FETCH_HEAD
+          ls -la guest
 
       - name: boot microvm guest under HVF (base - serial + userspace)
         timeout-minutes: 5
