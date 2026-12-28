@@ -42,14 +42,10 @@ done
 if kill -0 "$PID" 2>/dev/null; then
   kill -9 "$PID" 2>/dev/null || true
 fi
-# Do not block forever on `wait`: if a vCPU thread is wedged inside a kernel
-# Hypervisor.framework call, SIGKILL may not take effect promptly. Wait briefly, then move on
-# (the smoke result is already decided by the serial marker).
-for _ in 1 2 3 4 5; do
-  kill -0 "$PID" 2>/dev/null || break
-  sleep 0.4
-done
-wait "$PID" 2>/dev/null || true &
+# Do not `wait` on the process: if a vCPU thread is wedged inside a kernel Hypervisor.framework
+# call, SIGKILL may not take effect promptly, and a background wait would keep this step's stdout
+# pipe open (hanging the CI step). The smoke result is decided by the serial marker.
+sleep 0.5
 
 echo "--- run.out (tail) ---"
 tail -60 "$OUT" 2>/dev/null || true
