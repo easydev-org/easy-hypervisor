@@ -111,7 +111,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: guest
-          key: hvf-guest-v1
+          key: hvf-guest-v2
 
       - name: fetch microvm guest (bzImage from GHCR)
         env:
