@@ -67,25 +67,28 @@ fn table(sig: &[u8; 4], table_id: &[u8; 8], rev: u8, body: &[u8]) -> Vec<u8> {
 
 /// GTDT — generic timer. PPIs: secure 29, non-secure EL1 physical 30, virtual 27, hypervisor 26.
 fn build_gtdt() -> Vec<u8> {
-    let mut b = Vec::with_capacity(104);
-    let flags: u32 = 0; // no secure EL1 timer, no trap to EL2/EL3
-    b.extend_from_slice(&flags.to_le_bytes());
-    b.extend_from_slice(&u32::MAX.to_le_bytes()); // counter frequency: read from CNTFRQ
-    b.extend_from_slice(&0u32.to_le_bytes()); // CNTFRQ read via sysreg
-    b.extend_from_slice(&30u32.to_le_bytes()); // CNTP_EL0? (ACPI: non-secure EL1 physical timer)
-    b.extend_from_slice(&(0x2u32).to_le_bytes()); // level, non-secure
-    b.extend_from_slice(&30u32.to_le_bytes()); // CNTP NS EL1 interrupt
-    b.extend_from_slice(&(0x2u32).to_le_bytes()); // flags
-    b.extend_from_slice(&30u32.to_le_bytes()); // CNTP NS EL1 virtual timer (ACPI 6.3: VT_EL0?)
-    b.extend_from_slice(&0u32.to_le_bytes()); // CNTV_EL0? placeholder
-    b.extend_from_slice(&27u32.to_le_bytes()); // CNTV EL1 interrupt (PPI 27)
-    b.extend_from_slice(&(0x2u32).to_le_bytes()); // flags level
-    b.extend_from_slice(&0u32.to_le_bytes()); // EL2 timer interrupt (absent)
-    b.extend_from_slice(&0u32.to_le_bytes()); // EL2 flags
-    b.extend_from_slice(&0u32.to_le_bytes()); // reserved
-    b.extend_from_slice(&0u64.to_le_bytes()); // virtual EL2 timer base
-    b.extend_from_slice(&0u64.to_le_bytes()); // reserved
-    table(b"GTDT", b"EASYARGT", 3, &b)
+    // ACPI GTDT layout (table offsets): 36 CounterBlockAddress(8), 44 Reserved(4),
+    // 48 SecureEL1Interrupt(4), 52 SecureEL1Flags(4), 56 NonSecureEL1Interrupt(4),
+    // 60 NonSecureEL1Flags(4), 64 VirtualTimerInterrupt(4), 68 VirtualTimerFlags(4),
+    // 72 NonSecureEL2Interrupt(4), 76 NonSecureEL2Flags(4), 80 CounterReadBlock(8),
+    // 88 PlatformTimerCount(4), 92 PlatformTimerOffset(4).
+    let mut body = vec![0u8; 96 - 36];
+    let w32 = |b: &mut Vec<u8>, off: usize, v: u32| b[off - 36..off - 32].copy_from_slice(&v.to_le_bytes());
+    let w64 = |b: &mut Vec<u8>, off: usize, v: u64| b[off - 36..off - 28].copy_from_slice(&v.to_le_bytes());
+    w64(&mut body, 36, 0); // CounterBlockAddress (0: use sysreg)
+    w32(&mut body, 44, 0); // Reserved
+    w32(&mut body, 48, 0); // SecureEL1Interrupt (none)
+    w32(&mut body, 52, 0); // SecureEL1Flags
+    w32(&mut body, 56, 30); // NonSecureEL1Interrupt: CNTP NS EL1 PPI 30
+    w32(&mut body, 60, 0x2); // NonSecureEL1Flags: level, active-high
+    w32(&mut body, 64, 27); // VirtualTimerInterrupt: CNTV EL1 PPI 27
+    w32(&mut body, 68, 0x2); // VirtualTimerFlags: level, active-high
+    w32(&mut body, 72, 0); // NonSecureEL2Interrupt (none)
+    w32(&mut body, 76, 0); // NonSecureEL2Flags
+    w64(&mut body, 80, 0); // CounterReadBlockAddress
+    w32(&mut body, 88, 0); // PlatformTimerCount
+    w32(&mut body, 92, 0); // PlatformTimerOffset
+    table(b"GTDT", b"EASYARGT", 3, &body)
 }
 
 /// MADT (APIC) with GICC / GICD / GICR entries (GICv2 if `!gicv3`, GICv3 otherwise).
