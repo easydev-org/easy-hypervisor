@@ -406,8 +406,9 @@ pub fn build_virt_dtb_reserved(
     f.begin_node("platform-bus@c000000");
     f.prop_str("compatible", "qemu,platform\0simple-bus\0");
     f.prop("ranges", &{
+        // parent addr (2 cells: root #address-cells=2), child addr (1), size (1).
         let mut v = Vec::new();
-        for x in [0u32, 0, 0x0c00_0000u32, 0, 0x0200_0000u32] {
+        for x in [0u32, 0x0c00_0000u32, 0u32, 0x0200_0000u32] {
             v.extend_from_slice(&x.to_be_bytes());
         }
         v
@@ -540,6 +541,8 @@ pub fn build_virt_dtb_reserved(
         let mut im = Vec::new();
         for dev in 0..32u32 {
             for pin in 0..4u32 {
+                // interrupt-map entry: 4 PCI cells + phandle + 5 GIC cells (type, number, pad,
+                // pad, flags) — the format qemu's virt DT uses (10 cells per entry).
                 let cells = [
                     dev << 11,
                     0,
@@ -547,8 +550,9 @@ pub fn build_virt_dtb_reserved(
                     pin + 1,
                     1, // GIC phandle
                     0, // GIC type: SPI
-                    0,
                     3 + ((dev + pin) % 4), // SPI number -> GIC id 32+n
+                    0,
+                    0,
                     4, // level-high
                 ];
                 for c in cells {
@@ -644,5 +648,7 @@ mod tests {
         let _ = V;
     }
 }
+
+
 
 

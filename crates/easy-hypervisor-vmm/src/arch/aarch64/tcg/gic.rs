@@ -142,6 +142,28 @@ impl Gic {
         }
     }
 
+    /// Set the number of implemented CPUs (the GICR_TYPER.LAST bit marks the last redistributor
+    /// frame, which EDK2 uses to terminate its redistributor scan).
+    pub fn set_ncpu(&mut self, n: usize) {
+        let n = n.clamp(1, MAX_CPUS);
+        if n == self.ncpu {
+            return;
+        }
+        self.ncpu = n;
+        self.cpu.resize_with(n, Default::default);
+        self.irq_line.resize(n, false);
+        self.icc_sre.resize(n, 0);
+        self.icc_ctlr.resize(n, 0);
+        self.icc_pmr.resize(n, 0xff);
+        self.icc_igrpen1.resize(n, 0);
+        self.icc_bpr1.resize(n, 0);
+        self.rd_waker.resize(n, 0);
+        self.rd_ctlr.resize(n, 0);
+        self.rd_propbaser.resize(n, 0);
+        self.rd_pendbaser.resize(n, 0);
+        self.lpi_pending.resize_with(n, Vec::new);
+    }
+
     /// Switch the GIC into GICv3 mode: distributor v3 register map, GICR redistributors
     /// at `redist_base` (32 KiB each, stride 0x20000), ITS at `its_base`.
     pub fn set_v3(&mut self, redist_base: u64, its_base: u64) {
@@ -581,7 +603,12 @@ impl Gic {
         const IAR1: u32 = sr(3, 0, 12, 12, 0);
         const RPR1: u32 = sr(3, 0, 12, 11, 3);
         const HPPIR1: u32 = sr(3, 0, 12, 12, 2);
+        const SRE_EL2: u32 = sr(3, 4, 12, 9, 5);
         let c = cpu.min(self.ncpu - 1);
+        if key == SRE_EL2 {
+            // ICC_SRE_EL2: SRE|DFB|DIB always set (system-register interface available at EL1).
+            return Some(0x7);
+        }
         match key {
             SRE => Some(self.icc_sre[c] as u64),
             CTLR => Some(self.icc_ctlr[c] as u64),
@@ -670,7 +697,12 @@ impl Gic {
         const DIR: u32 = sr(3, 0, 12, 11, 1);
         const SGI1R: u32 = sr(3, 0, 12, 11, 5);
         const ASGI1R: u32 = sr(3, 0, 12, 11, 6);
+        const SRE_EL2: u32 = sr(3, 4, 12, 9, 5);
         let c = cpu.min(self.ncpu - 1);
+        if key == SRE_EL2 {
+            // Accept writes; keep SRE/DFB/DIB set (we always implement the sysreg interface).
+            return true;
+        }
         match key {
             SRE => { self.icc_sre[c] = (val as u32) | 0x7; } // SRE|DFB|DIB always implemented
             CTLR => { self.icc_ctlr[c] = val as u32 & 0x201; }

@@ -1193,6 +1193,23 @@ P0 平台层（三 OS 可编译）
   1024 MiB），随后在 0x18e54 取指 translation fault（level 0），进入向量 0x5200 再次 fault 循环；
   AAVMF 早期 PrePI 阶段未从我们的 DT 取得内存大小（qemu 的 DT 同结构但 AAVMF 在 qemu 下正常，
   差异待查：可能缺 `platform-bus`/`v2m`/`pl031`/`pmu` 节点或 fw_cfg 的 DMA/文件项，或 DTB 布局细节）。
+  **2026-12-28（继续 4）UEFI+ACPI+PCIe+GICv3+ITS 全线打通**:
+  - 根因：EDK2 ArmGicDxe 用 `ID_AA64PFR0_EL1.GIC`（bits 27:24）判断是否支持 GIC 系统寄存器接口，
+    为 0 时走 GICv2 MMIO 驱动（写 ICDIPTR/ICC*，GICv3 下无效，定时器永不触发，固件事件循环空转）。
+    修正 `id_reg`：`arm_gic=v3` 时该字段返回 1；补 `ICC_SRE_EL2`（S3_4_C12_C9_5，读返回 SRE|DFB|DIB）；
+    并按配置 vCPU 数 `Gic::set_ncpu`（`GICR_TYPER.LAST` 在最后一个 redistributor，EDK2 靠它终止扫描）。
+  - MADT GICR 条目字段修正：2 字节保留 + 8 字节 base + 4 字节 length（之前 base 偏移错位，length=0 导致
+    Linux `GICv3: Couldn't map GICR region`）；IORT 节点头修正为 16 字节（Type/Length/Revision/Identifier/
+    MappingCount/MappingOffset），PCI root complex 56 字节、ID mapping 偏移 36。
+  - DT：`platform-bus@c000000` ranges 改为 4 cells（16 字节），`pcie@10000000` interrupt-map 改为 10-cell
+    格式（4 PCI + phandle + 5 GIC cells，与 qemu 一致），dtc 无警告。
+  - 实测（`ehyp run --config uefi7.toml`，UEFI+ACPI+PCIe+arm_gic=v3，u.raw 原 grub）：
+    AAVMF 进入 BDS → grub → Linux：`ACPI: IORT/XSDT/MCFG`、`CPU features: detected: GICv3 CPU interface`、
+    `GICv3: 96 SPIs implemented`、`GICv3: CPU0: found redistributor 0 region 0:0x080a0000`、
+    `ITS@0x8080000: allocated 8192`、`GICv3: using LPI property table`、`fsl-mc MSI: ITS@0x8080000 domain
+    created`、`pci 0000:00:02.0: [1af4:1042]`、`virtio_blk virtio0: [vda] 7340032 512-byte logical blocks`、
+    `[27.16] Run /init as init process`、`systemd[1]: Detected architecture arm64 / Running in initrd`。
+  - 全量测试 `cargo test --workspace --locked --all-targets` 全过（480+...）；release 0 warning。
   **2026-12-28（继续 3）GICv3 + ITS（DT 启动路径验证通过）**:
   - `tcg/gic.rs`：GICv3 distributor 寄存器映射（GICD_CTLR ARE_NS/EnableG1、TYPER ITLinesNumber=3/
     IDbits-1=6/LPIS、IROUTER 0x6000、PIDR2=0x3b）、per-CPU redistributor（RD_base + SGI_base：

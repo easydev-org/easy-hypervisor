@@ -274,6 +274,9 @@ impl Vm for TcgVm {
     fn arm_fwcfg(&self, ram_size: u64, cpus: u32) -> Result<(), HvError> {
         self.shared.fwcfg_ram.store(ram_size, Ordering::Relaxed);
         self.shared.fwcfg_cpus.store(cpus, Ordering::Relaxed);
+        // The GIC only implements the configured vCPUs (GICR_TYPER.LAST on the last frame, and
+        // GICD_TYPER.CPUNumber). EDK2's GICv3 driver scans redistributors until LAST.
+        self.shared.gic.lock().unwrap_or_else(|e| e.into_inner()).set_ncpu(cpus.max(1) as usize);
         Ok(())
     }
     fn arm_fwcfg_files(&self, files: Vec<(String, Vec<u8>)>) -> Result<(), HvError> {

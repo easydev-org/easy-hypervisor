@@ -158,6 +158,8 @@ impl MicroVm {
         );
         let ctl = Arc::new(crate::control::VmContext::new());
         // GICv3: SPIs start at 32 on the virt machine; virtio-mmio uses SPI 32..
+        vm.arm_fwcfg(mem_size, config.vcpus.max(1) as u32)
+            .map_err(|e| VmmError::Kvm(format!("arm fwcfg: {e}")))?;
         vm.init_gic(config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg || config.arm_gic.as_deref() == Some("v3")).map_err(|e| VmmError::Kvm(e.to_string()))?;
         let host_base = {
             use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};

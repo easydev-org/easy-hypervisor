@@ -576,6 +576,12 @@ impl Aarch64 {
     fn sysreg_read(&mut self, bus: &mut Bus, key: u32) -> u64 {
         let now = bus.clint.mtime;
         if let Some(v) = id_reg(key) {
+            // ID_AA64PFR0_EL1.GIC (bits 27:24): 1 = GICv3 system register interface implemented.
+            // EDK2's ArmHasGicSystemRegisters() reads this field to choose the GICv3 driver vs
+            // the GICv2 MMIO path; Linux also checks it for GICv3.
+            if key == sr(3, 0, 0, 4, 0) && bus.gic.is_v3() {
+                return v | (1 << 24);
+            }
             return v;
         }
         // GICv3 CPU-interface system registers (ICC_*_EL1).
@@ -625,7 +631,9 @@ impl Aarch64 {
             SYS_TCR_EL1 => self.tcr,
             SYS_FPCR => self.fpcr as u64,
             SYS_FPSR => self.fpsr as u64,
-            _ => self.sysreg(key),
+            _ => {
+                self.sysreg(key)
+            }
         }
     }
 
@@ -637,7 +645,7 @@ impl Aarch64 {
             const fn icc(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
                 (op0 - 2) << 14 | op1 << 11 | crn << 7 | crm << 3 | op2
             }
-            const ICC_KEYS: [u32; 9] = [
+            const ICC_KEYS: [u32; 10] = [
                 icc(3, 0, 12, 12, 5), // SRE
                 icc(3, 0, 12, 12, 4), // CTLR
                 icc(3, 0, 4, 6, 0),   // PMR
@@ -647,6 +655,7 @@ impl Aarch64 {
                 icc(3, 0, 12, 11, 1), // DIR
                 icc(3, 0, 12, 11, 5), // SGI1R
                 icc(3, 0, 12, 11, 6), // ASGI1R
+                icc(3, 4, 12, 9, 5),  // ICC_SRE_EL2
             ];
             if ICC_KEYS.contains(&key) {
                 if bus.gic.icc_write(self.id, key, v) {

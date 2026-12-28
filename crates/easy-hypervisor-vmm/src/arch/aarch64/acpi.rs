@@ -139,17 +139,16 @@ fn build_madt(vcpus: u32, gicv3: bool) -> Vec<u8> {
         b.extend_from_slice(&e);
     }
     if gicv3 {
-        // GICR (type 0xE, 16 bytes) per CPU: discovery range base + length 0x20000 (128 KiB).
-        for cpu in 0..vcpus {
-            let mut e = [0u8; 16];
-            e[0] = 0x0e;
-            e[1] = 16;
-            e[2..10].copy_from_slice(&(VIRT_GIC_REDIST + cpu as u64 * 0x2_0000).to_le_bytes());
-            // Length: bytes [14:10] = 0 -> single redistributor region of 128 KiB (one per GICR
-            // entry in ACPI: the length field counts additional 128 KiB frames after the first).
-            e[10..14].copy_from_slice(&0u32.to_le_bytes());
-            b.extend_from_slice(&e);
-        }
+        // GICR (type 0xE, 16 bytes): 2 reserved bytes, 8-byte discovery range base, 4-byte length.
+        // One entry covers the whole redistributor region (one 128 KiB frame per CPU, stride
+        // 0x20000).
+        let mut e = [0u8; 16];
+        e[0] = 0x0e;
+        e[1] = 16;
+        e[4..12].copy_from_slice(&VIRT_GIC_REDIST.to_le_bytes());
+        let len = (vcpus.max(1) as u64 * 0x2_0000).min(super::boot::VIRT_GIC_REDIST_SIZE) as u32;
+        e[12..16].copy_from_slice(&len.to_le_bytes());
+        b.extend_from_slice(&e);
         // GIC ITS (type 0xF, 20 bytes): base 0x0808_0000, type ACPI_MADT_ITS_TYPE (0? m->type?)
         // Layout: 0 type=0xF, 1 length=20, 2..4 reserved, 4..8 ITS ID, 8..16 base addr,
         // 16..20 reserved.
@@ -173,8 +172,9 @@ fn build_iort(gicv3: bool) -> Vec<u8> {
         b.extend_from_slice(&0u32.to_le_bytes()); // reserved
         return table(b"IORT", b"EASYARIO", 0, &b);
     }
-    // Two nodes: (0) ITS group with one ITS id 0, (1) PCI root complex mapping device IDs to ITS 0.
-    // Node 0: ITS group (type 0, length 24: header 20 + ItsCount(4) + Identifiers[0](4))
+    // IORT node header (16 bytes): Type(1), Length(2), Revision(1), Identifier(4),
+    // MappingCount(4), MappingOffset(4). Offsets in mappings are relative to the IORT table.
+    // Node 0: ITS group (type 0, length 24): header 16 + ItsCount(4) + Identifiers[1](4).
     let mut its_node = Vec::new();
     its_node.push(0); // type ITS_GROUP
     its_node.extend_from_slice(&24u16.to_le_bytes()); // length
@@ -183,35 +183,27 @@ fn build_iort(gicv3: bool) -> Vec<u8> {
     its_node.extend_from_slice(&0u32.to_le_bytes()); // mapping count
     its_node.extend_from_slice(&0u32.to_le_bytes()); // mapping offset
     its_node.extend_from_slice(&1u32.to_le_bytes()); // ItsCount = 1
-    its_node.extend_from_slice(&0u32.to_le_bytes()); // Identifiers[0] = 0 (ITS id)
-    // Node 0 offset = 16+16? IORT header: 36 + node count(4) + node offset(4) + reserved(4) = 48,
-    // then nodes start at offset 48 (relative to table start). NodeOffset is from table start.
-    // Node 1: PCI root complex (type 2, length 60: header 20 + root complex data 20 (4+4+1+2+pad)
-    // + mapping 20).
-    let node0_off = 48u32;
+    its_node.extend_from_slice(&0u32.to_le_bytes()); // Identifiers[0] = ITS id 0
+    // Node 1: PCI root complex (type 2, length 56): header 16 + node data 20 + ID mapping 20.
+    let node0_off = 48u32; // IORT header: 36 SDT + 4 node count + 4 node offset + 4 reserved
     let mut rc = Vec::new();
     rc.push(2); // type PCI_ROOT_COMPLEX
-    rc.extend_from_slice(&60u16.to_le_bytes()); // length 60
+    rc.extend_from_slice(&56u16.to_le_bytes()); // length
     rc.push(0); // revision
     rc.extend_from_slice(&0u32.to_le_bytes()); // identifier
     rc.extend_from_slice(&1u32.to_le_bytes()); // mapping count
-    // MappingOffset (from node start): header 20 + node data 20 = 40
-    rc.extend_from_slice(&40u32.to_le_bytes());
-    // Root complex node data (20 bytes): MemoryProperties(8) = coherent, AtsAttribute(4)=0,
-    // PciSegmentNumber(4)=0, MemoryAddressLimit(1)=0, PasidCapabilities(2)=0, reserved(1)
-    rc.extend_from_slice(&1u64.to_le_bytes()); // memory properties: coherent
-    rc.extend_from_slice(&0u32.to_le_bytes()); // ATS
-    rc.extend_from_slice(&0u32.to_le_bytes()); // PCI segment 0
-    rc.push(0); // memory address limit
-    rc.extend_from_slice(&0u16.to_le_bytes()); // PASID caps
+    rc.extend_from_slice(&36u32.to_le_bytes()); // mapping offset (16 header + 20 data)
+    rc.extend_from_slice(&1u64.to_le_bytes()); // MemoryProperties: coherent
+    rc.extend_from_slice(&0u32.to_le_bytes()); // AtsAttribute
+    rc.extend_from_slice(&0u32.to_le_bytes()); // PciSegmentNumber 0
+    rc.push(0); // MemoryAddressLimit
+    rc.extend_from_slice(&0u16.to_le_bytes()); // PasidCapabilities
     rc.push(0); // reserved
-    // ID mapping (20 bytes): InputBase=0, IdCount=0x10000 (all 16-bit device IDs), OutputBase=0,
-    // OutputReference=node0_off (ITS group), Flags=0.
-    rc.extend_from_slice(&0u32.to_le_bytes());
-    rc.extend_from_slice(&0x10000u32.to_le_bytes());
-    rc.extend_from_slice(&0u32.to_le_bytes());
-    rc.extend_from_slice(&node0_off.to_le_bytes());
-    rc.extend_from_slice(&0u32.to_le_bytes());
+    rc.extend_from_slice(&0u32.to_le_bytes()); // InputBase 0
+    rc.extend_from_slice(&0x10000u32.to_le_bytes()); // IdCount: all 16-bit device IDs
+    rc.extend_from_slice(&0u32.to_le_bytes()); // OutputBase 0
+    rc.extend_from_slice(&node0_off.to_le_bytes()); // OutputReference: ITS group node
+    rc.extend_from_slice(&0u32.to_le_bytes()); // Flags
     let mut b = Vec::new();
     b.extend_from_slice(&2u32.to_le_bytes()); // node count
     b.extend_from_slice(&node0_off.to_le_bytes()); // node offset (from table start)
