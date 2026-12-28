@@ -26,15 +26,23 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 /// Build the AArch64 PCIe host bridge when `config.pci` is enabled: a modern virtio-pci block
 /// device on 0:2.0 (slot 2, same as x86/qemu virt), using the GICv2m MSI frame for MSI-X and
 /// INTx fallback via the DSDT PCI0._PRT (SPI link devices L000..L003).
-fn build_arm_pci(config: &MachineConfig) -> Result<Option<crate::pci::PciBridge>, VmmError> {
+fn build_arm_pci(
+    config: &MachineConfig,
+) -> Result<(
+    Option<crate::pci::PciBridge>,
+    Option<crate::input::HidQueue>,
+    Option<crate::framebuffer::SharedFb>,
+), VmmError> {
     if !config.pci {
-        return Ok(None);
+        return Ok((None, None, None));
     }
     let mut br = crate::pci::PciBridge::with_irq_policy(crate::pci::IrqPolicy {
         allow_msi: config.irq.allow_msi,
         allow_intx: config.irq.allow_intx(),
     });
     // INTx routing: link devices L000..L003 map to GIC SPIs 35..38 (from aml_pci_host_bridge).
+    // Each device's INTx pin maps to GIC SPI 35 + ((dev + pin) % 4) (the same swizzle the ACPI
+    // _PRT and the DT interrupt-map use).
     if let Some(d) = config.resolved_disks().first().cloned() {
         #[cfg(feature = "dev-virtio-blk")]
         {
@@ -56,7 +64,58 @@ fn build_arm_pci(config: &MachineConfig) -> Result<Option<crate::pci::PciBridge>
             ));
         }
     }
-    Ok(Some(br))
+    // xHCI USB controller (qemu-xhci 1B36:000D) with HID keyboard + tablet on 0:3.0, for the
+    // Windows/macOS input path (also used by the WoA installer's USB HID stack). The HID queue is
+    // returned to the caller so the VNC/ctrl input path can feed it.
+    #[cfg(feature = "dev-xhci")]
+    let mut hid_queue = None;
+    #[cfg(feature = "dev-xhci")]
+    if config.input.xhci {
+        let xhci = crate::xhci::Xhci::with_ports(config.input.xhci_ports);
+        hid_queue = Some(xhci.hid_queue());
+        // 0:3.0 pin INTA -> (3+0)%4 = 3 -> link L003 -> GIC SPI 38.
+        br.add(0, 3, 0, Box::new(xhci));
+        tracing::info!("arm pci: xHCI USB controller (keyboard + tablet) at 0:3.0");
+    }
+    #[cfg(not(feature = "dev-xhci"))]
+    if config.input.xhci {
+        return Err(VmmError::Load("input.xhci requested but this build lacks `dev-xhci`".into()));
+    }
+    // virtio-gpu-pci (0:4.0) when a display is configured: class 0x0380 (UEFI GOP) unless vga_compat.
+    let mut display_fb = None;
+    #[cfg(feature = "dev-virtio-gpu")]
+    if let Some(disp) = config.display.as_ref() {
+        let dw = disp.width.max(640);
+        let dh = disp.height.max(480);
+        let vga = disp.device == easy_hypervisor_config::DisplayDevice::VirtioVga || disp.vga_compat;
+        let gpu = crate::virtio_pci_gpu::VirtioPciGpu::with_size_mode(39, dw, dh, vga);
+        display_fb = Some(gpu.shared_fb());
+        // 0:4.0 pin INTA -> (4+0)%4 = 0 -> link L000 -> GIC SPI 35.
+        br.add(0, 4, 0, Box::new(gpu));
+        tracing::info!(w = dw, h = dh, "arm pci: virtio-gpu-pci at 0:4.0");
+    }
+    #[cfg(not(feature = "dev-virtio-gpu"))]
+    if config.display.is_some() {
+        return Err(VmmError::Load("display requested but this build lacks `dev-virtio-gpu`".into()));
+    }
+    // virtio-net-pci (0:5.0) when a network is configured (in-process slirp backend).
+    #[cfg(feature = "dev-virtio-net")]
+    if let Some(ncfg) = config.network.as_ref() {
+        let mut n = crate::virtio_pci_net::VirtioPciNet::new_with_pairs(36, ncfg.queue_pairs);
+        // No PCI I/O port space on the arm PCIe host bridge: modern-only (mem BAR0 + MSI-X BAR1).
+        n.set_modern_only();
+        if let Some(m) = crate::parse_mac(&ncfg.mac) {
+            n.set_mac(m);
+        }
+        // 0:5.0 pin INTA -> (5+0)%4 = 1 -> link L001 -> GIC SPI 36.
+        br.add(0, 5, 0, Box::new(n));
+        tracing::info!("arm pci: virtio-net-pci at 0:5.0");
+    }
+    #[cfg(not(feature = "dev-virtio-net"))]
+    if config.network.is_some() {
+        return Err(VmmError::Load("network requested but this build lacks `dev-virtio-net`".into()));
+    }
+    Ok((Some(br), hid_queue, display_fb))
 }
 
 /// Load an arm64 `Image` and place the DTB right after it. Returns `(entry, dtb_addr)`.
@@ -239,14 +298,14 @@ impl MicroVm {
         let serial_rx_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let uart = Pl011::new(crate::arch::aarch64::boot::VIRT_UART0, 33, serial.clone()); // GIC ID 33 = SPI 1
         let virtio = build_arm_virtio(config, &mem, &virtio_irqs)?;
-        let pci = build_arm_pci(config)?;
+        let (pci, hid_queue, display_fb) = build_arm_pci(config)?;
         let devices = Devices {
             serial: serial.clone(),
             virtio,
             #[cfg(all(feature = "dev-tpm", target_os = "linux"))]
             tpm: None,
             input_events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-            display_fb: None,
+            display_fb,
             snd_tap: None,
             pci,
             blk_irqfd: None,
@@ -315,7 +374,7 @@ impl MicroVm {
             },
             vp_yield: Arc::new(crate::cpuio::NeedsYield::new()),
             ctl,
-            hid_queue: None,
+            hid_queue,
         })
     }
 }
@@ -417,10 +476,19 @@ impl MicroVm {
                 || config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg;
             let la = crate::arch::aarch64::acpi::build_loader(
                 config.vcpus.max(1) as u32, gicv3_hw, &mmio_acpi);
+            // SMBIOS/DMI tables (AAVMF's SmbiosPlatformDxe reads etc/smbios/smbios-tables +
+            // etc/smbios/smbios-anchor from fw_cfg, exactly like OVMF/qemu).
+            let smbios_tables = crate::smbios::build_table_n(
+                config.vcpus.max(1) as u32,
+                (mem_size >> 20) as u32,
+                false,
+            );
             vm.arm_fwcfg_files(vec![
                 ("etc/acpi/tables".to_string(), la.tables),
                 ("etc/table-loader".to_string(), la.loader),
                 ("etc/acpi/rsdp".to_string(), la.rsdp),
+                ("etc/smbios/smbios-tables".to_string(), smbios_tables.clone()),
+                ("etc/smbios/smbios-anchor".to_string(), crate::smbios::build_anchor(smbios_tables.len())),
             ])
             .map_err(|e| VmmError::Kvm(format!("arm fwcfg files: {e}")))?;
         }
@@ -463,14 +531,14 @@ impl MicroVm {
         let serial_rx_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let uart = Pl011::new(crate::arch::aarch64::boot::VIRT_UART0, 33, serial.clone());
         let virtio = build_arm_virtio(config, &mem, &virtio_irqs)?;
-        let pci = build_arm_pci(config)?;
+        let (pci, hid_queue, display_fb) = build_arm_pci(config)?;
         let devices = Devices {
             serial: serial.clone(),
             virtio,
             #[cfg(all(feature = "dev-tpm", target_os = "linux"))]
             tpm: None,
             input_events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-            display_fb: None,
+            display_fb,
             snd_tap: None,
             pci,
             blk_irqfd: None,
@@ -539,7 +607,7 @@ impl MicroVm {
             },
             vp_yield: Arc::new(crate::cpuio::NeedsYield::new()),
             ctl,
-            hid_queue: None,
+            hid_queue,
         })
     }
 }

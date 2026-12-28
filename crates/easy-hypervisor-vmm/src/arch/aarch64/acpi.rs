@@ -189,14 +189,14 @@ fn build_iort(gicv3: bool) -> Vec<u8> {
     let mut rc = Vec::new();
     rc.push(2); // type PCI_ROOT_COMPLEX
     rc.extend_from_slice(&56u16.to_le_bytes()); // length
-    rc.push(0); // revision
+    rc.push(1); // revision (Linux's rc_dma_get_range requires >= 1)
     rc.extend_from_slice(&0u32.to_le_bytes()); // identifier
     rc.extend_from_slice(&1u32.to_le_bytes()); // mapping count
     rc.extend_from_slice(&36u32.to_le_bytes()); // mapping offset (16 header + 20 data)
     rc.extend_from_slice(&1u64.to_le_bytes()); // MemoryProperties: coherent
     rc.extend_from_slice(&0u32.to_le_bytes()); // AtsAttribute
     rc.extend_from_slice(&0u32.to_le_bytes()); // PciSegmentNumber 0
-    rc.push(0); // MemoryAddressLimit
+    rc.push(64); // MemoryAddressLimit: 64-bit DMA (Linux reads this for the DMA mask)
     rc.extend_from_slice(&0u16.to_le_bytes()); // PasidCapabilities
     rc.push(0); // reserved
     rc.extend_from_slice(&0u32.to_le_bytes()); // InputBase 0
@@ -591,6 +591,11 @@ fn aml_pci_host_bridge() -> Vec<u8> {
     pci.extend(name(b"_SEG", &[0x00]));
     pci.extend(name(b"_BBN", &[0x00]));
     pci.extend(name(b"_UID", &[0x00]));
+    // _CCA = 1: the PCIe host bridge (and everything under it) is cache-coherent for DMA.
+    // MEASURED: arm64 kernels built with CONFIG_ACPI_CCA_REQUIRED=y treat a PCI device with no
+    // _CCA as DEV_DMA_NOT_SUPPORTED, install dma_dummy_ops, and then dma_set_mask() fails with
+    // -EIO ("virtio-pci: Failed to enable 64-bit or 32-bit DMA", "xhci_hcd: can't setup: -5").
+    pci.extend(name(b"_CCA", &[0x01]));
     // _PRT: for each device 0..32, 4 pins -> link devices L000..L003 round-robin.
     let mut prt_entries = Vec::new();
     for dev in 0..32u32 {
@@ -954,5 +959,6 @@ mod tests {
         assert_eq!(s1, 0);
     }
 }
+
 
 

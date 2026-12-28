@@ -708,6 +708,9 @@ impl VirtioPciGpu {
                 off = format!("{:#x}", offset),
                 val = format!("{:#x}", v),
                 len = data.len(),
+                status = self.core.tp.status,
+                qnum = self.core.queues[(self.queue_select as usize).min(1)].num,
+                qready = self.core.queues[(self.queue_select as usize).min(1)].ready,
                 "VWR RAW"
             );
         }

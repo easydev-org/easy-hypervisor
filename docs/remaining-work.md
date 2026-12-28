@@ -1193,6 +1193,21 @@ P0 平台层（三 OS 可编译）
   1024 MiB），随后在 0x18e54 取指 translation fault（level 0），进入向量 0x5200 再次 fault 循环；
   AAVMF 早期 PrePI 阶段未从我们的 DT 取得内存大小（qemu 的 DT 同结构但 AAVMF 在 qemu 下正常，
   差异待查：可能缺 `platform-bus`/`v2m`/`pl031`/`pmu` 节点或 fw_cfg 的 DMA/文件项，或 DTB 布局细节）。
+  **2026-12-28（继续 5）arm PCIe 设备补齐（xHCI / virtio-gpu-pci / virtio-net-pci）+ SMBIOS + `_CCA`**:
+  - `arch/aarch64/machine.rs`：arm PCI 桥新增 0:3.0 xHCI（HID 键盘/平板，`input.xhci`）、0:4.0 virtio-gpu-pci
+    （`[display]`，class 0x0380 UEFI GOP / 0x0300 vga_compat）、0:5.0 virtio-net-pci（`[network]`，
+    现代 0x1041 形态 `set_modern_only`，无 I/O BAR）；`hid_queue`/`display_fb` 接入 `Devices`；
+  - `acpi.rs`：DSDT `PCI0` 增加 `_CCA=1`（arm64 `CONFIG_ACPI_CCA_REQUIRED=y` 下缺失会导致
+    `dma_set_mask` 返回 -EIO：`virtio-pci: Failed to enable 64-bit or 32-bit DMA`、`xhci_hcd: can't setup: -5`）；
+    IORT PCI root complex revision=1、MemoryAddressLimit=64（Linux `rc_dma_get_range` 需要）；
+  - fw_cfg 增加 SMBIOS：`etc/smbios/smbios-tables` + `etc/smbios/smbios-anchor`（Linux 打印
+    `DMI: EASY-HYPERVISOR Easy Hypervisor Virtual Machine/Easy Hypervisor`）；
+  - 修复 virtio-gpu 固件卡死：`process_control` 在设备重置后 `num==0` 时直接丢弃 notify，EDK2
+    `VirtioFlush` 永远轮询 `Used.Idx` → 改为 `ready` 判定（`qsize()` 已有 QUEUE_MAX 回退）；
+  - 实测（`uefi11.toml`：xHCI；`uefi12.toml`：display；`uefi10.toml`：display+network+xhci）：
+    Linux 枚举 `00:02.0 [1af4:1042]` blk、`00:03.0 [1b36:000d]` xHCI（`QEMU USB Keyboard` / `QEMU USB Tablet`
+    绑定成功）、`00:04.0 [1af4:1050]` virtio-gpu、`00:05.0 [1af4:1041]` virtio-net，均 `Run /init` + systemd initrd；
+    `cargo test --workspace --locked --all-targets` 全过。
   **2026-12-28（继续 4）UEFI+ACPI+PCIe+GICv3+ITS 全线打通**:
   - 根因：EDK2 ArmGicDxe 用 `ID_AA64PFR0_EL1.GIC`（bits 27:24）判断是否支持 GIC 系统寄存器接口，
     为 0 时走 GICv2 MMIO 驱动（写 ICDIPTR/ICC*，GICv3 下无效，定时器永不触发，固件事件循环空转）。

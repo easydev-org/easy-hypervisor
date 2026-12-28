@@ -294,7 +294,10 @@ impl GpuCore {
                 "gpu ctrl entry"
             );
         }
-        if self.queues[0].num == 0 {
+        // qsize() falls back to QUEUE_MAX when num==0 (modern devices fix the queue size), so do
+        // not drop the notification on num==0: after a device reset (status=0) the firmware may
+        // notify with the size left at 0 while the ring is live.
+        if !self.queues[0].ready {
             return;
         }
         let mut ring = std::mem::take(&mut self.queues[0]);

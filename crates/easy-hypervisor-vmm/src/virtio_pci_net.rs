@@ -70,6 +70,8 @@ pub struct VirtioPciNet {
     /// shape illumos's vioif accepted earlier (it attaches but its mac_register fails when MSI-X is
     /// offered); the modern virtio vendor caps + config are unchanged, only the MSI-X cap/BAR is dropped.
     no_msix: bool,
+    /// False for modern-only (no legacy I/O BAR); true for the qemu transitional shape.
+    transitional: bool,
     /// Interrupt fallback policy (`[irq]`): INTx is exposed/driven only when allow_intx is set.
     irq: crate::pci::IrqPolicy,
     /// virtio-iommu translation for this device (endpoint = PCI BDF, shared state).
@@ -105,6 +107,7 @@ impl VirtioPciNet {
             legacy_guest_features: 0,
             legacy_queue_select: 0,
             no_msix: false,
+            transitional: true,
             irq: crate::pci::IrqPolicy::default(),
             iommu: None,
         }
@@ -113,6 +116,15 @@ impl VirtioPciNet {
     /// Override the NIC MAC (from `[network] mac`). Must be called before the guest runs.
     pub fn set_mac(&mut self, mac: [u8; 6]) {
         self.core.set_mac(mac);
+    }
+
+    /// Present a modern-only virtio-net-pci (device id 0x1041, revision 1): modern memory BAR0
+    /// + MSI-X BAR1, no legacy 0x9.5 I/O BAR. Used on the AArch64 PCIe host bridge, which has no
+    /// I/O port space (the transitional shape's I/O BAR cannot be assigned there).
+    pub fn set_modern_only(&mut self) {
+        self.legacy_mode = false;
+        self.no_msix = false;
+        self.transitional = false;
     }
 
     /// Attach a real host TAP backend (Linux bridge + DHCP/NAT on the host side).
@@ -319,9 +331,9 @@ impl VirtioPciNet {
     /// modern windows via the PCI vendor capabilities. This is exactly what qemu's `virtio-net-pci`
     /// advertises, so it is the single universal shape.
     fn is_transitional(&self) -> bool {
-        // The universal shape is always transitional (qemu's virtio-net-pci): legacy I/O BAR0 +
-        // modern windows + MSI-X. Each guest's own driver picks its transport; there is no per-OS knob.
-        !self.legacy_mode && !self.no_msix
+        // The universal shape is transitional (qemu's virtio-net-pci): legacy I/O BAR0 +
+        // modern windows + MSI-X. `set_modern_only` turns that off for hosts without I/O space.
+        !self.legacy_mode && !self.no_msix && self.transitional
     }
     /// BAR index that holds the modern virtio windows (shared layout rule; see virtio_pci_common).
     fn modern_bar_index(&self) -> u8 {
