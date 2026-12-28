@@ -3,13 +3,16 @@ name: hv-hvf-boot
 # End-to-end Apple Hypervisor.framework (HVF) boot smoke on a GitHub-hosted macOS Intel runner.
 #
 # Builds `ehyp` for x86_64 macOS with `hypervisor = "hvf"`, then boots the same microvm guest as
-# kvm-boot.yml / whpx-boot.yml (GHCR microvm-bzImage + tiny busybox initramfs built in the step):
+# kvm-boot.yml / whpx-boot.yml (GHCR microvm-bzImage + tiny busybox initramfs built in the prep job):
 #   base  - serial console + userspace marker
 #   smp   - 2 vCPUs online (INIT/SIPI via the userspace LAPIC)
 #   disk  - virtio-blk read
 #   snap  - snapshot + cross-process restore (control socket over tcp)
 # The macOS runner (macos-26-intel) exposes VT-x through Hypervisor.framework (verified by
 # hv-host-smoke.yml: hv_vm_create=0 / hv_vcpu_create=0).
+#
+# Guest assets are fetched/built in a fast ubuntu-latest prep job and passed to the macOS job as an
+# artifact: ghcr.io downloads are very slow from the macOS runners (~15 min for a 9 MiB blob).
 on:
   push:
     branches: [feat/aarch64, main]
@@ -37,10 +40,114 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prep:
+    name: prepare guest assets (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: fetch microvm bzImage + busybox, build initramfs images and disk
+        run: |
+          set -euo pipefail
+          mkdir -p guest
+          bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm microvm-bzImage guest/microvm-bzImage
+          bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal-initramfs guest/alpine-initramfs.cpio.gz
+          python3 - <<'PY'
+          import sys, zlib
+          want = {
+              "bin/busybox": "guest/busybox",
+              "usr/bin/busybox": "guest/busybox",
+              "usr/lib/ld-musl-x86_64.so.1": "guest/busybox.interp",
+              "usr/lib/libc.musl-x86_64.so.1": "guest/busybox.libc",
+          }
+          got = {}
+          d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+          buf = bytearray()
+          f = open("guest/alpine-initramfs.cpio.gz", "rb")
+          state = "hdr"
+          need = 110
+          cur_name = ""
+          cur_size = 0
+          while True:
+              chunk = f.read(1 << 20)
+              if chunk:
+                  buf += d.decompress(chunk)
+              elif not buf:
+                  break
+              while True:
+                  if state == "hdr":
+                      if len(buf) < 110:
+                          break
+                      hdr = bytes(buf[:110])
+                      del buf[:110]
+                      namesize = int(hdr[94:102], 16)
+                      filesize = int(hdr[54:62], 16)
+                      state = "name"
+                      need = namesize
+                  elif state == "name":
+                      if len(buf) < need:
+                          break
+                      name = bytes(buf[:need - 1]).decode(errors="replace").lstrip("./")
+                      del buf[:need]
+                      need = (4 - ((110 + need) & 3)) & 3
+                      state = "namepad"
+                  elif state == "namepad":
+                      if len(buf) < need:
+                          break
+                      del buf[:need]
+                      state = "data"
+                      need = filesize
+                      cur_name = name
+                      cur_size = filesize
+                  elif state == "data":
+                      if len(buf) < need:
+                          break
+                      data = bytes(buf[:need])
+                      del buf[:need]
+                      if cur_name in want and want[cur_name] not in got:
+                          open(want[cur_name], "wb").write(data)
+                          got[want[cur_name]] = cur_size
+                      state = "datapad"
+                      need = (4 - (cur_size & 3)) & 3
+                  elif state == "datapad":
+                      if len(buf) < need:
+                          break
+                      del buf[:need]
+                      if cur_name == "TRAILER!!!":
+                          raise SystemExit(0)
+                      state = "hdr"
+                  if not chunk and not buf:
+                      break
+              if not chunk:
+                  break
+          if "guest/busybox" not in got or "guest/busybox.interp" not in got:
+              sys.exit("missing busybox/ld-musl in alpine initramfs")
+          if "guest/busybox.libc" not in got:
+              open("guest/busybox.libc", "wb").write(b"")
+          print("extracted", got)
+          PY
+          rm -f guest/alpine-initramfs.cpio.gz
+          chmod +x guest/busybox
+          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd.cpio.gz base
+          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd-smp.cpio.gz smp
+          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd-disk.cpio.gz disk
+          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd-snap.cpio.gz snap
+          python3 scripts/mk-virtio-blk-disk.py guest/disk.img 16
+          ls -la guest
+
+      - name: upload guest assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: hvf-guest
+          path: guest/
+          retention-days: 7
+
   boot:
     name: microvm boot smoke (HVF x86_64)
+    needs: prep
     runs-on: macos-26-intel
-    timeout-minutes: 150
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -107,127 +214,11 @@ jobs:
           codesign -s - --entitlements "$RUNNER_TEMP/ent.plist" -f target/release/ehyp
           codesign -d --entitlements :- target/release/ehyp
 
-      - name: cache fetched guest assets
-        uses: actions/cache@v4
+      - name: download guest assets
+        uses: actions/download-artifact@v4
         with:
+          name: hvf-guest
           path: guest
-          key: hvf-guest-v2
-
-      - name: fetch microvm guest (bzImage from GHCR)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GHCR_USER: ${{ github.actor }}
-        run: |
-          set -euo pipefail
-          mkdir -p guest
-          if [ ! -s guest/microvm-bzImage ]; then
-            bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm microvm-bzImage guest/microvm-bzImage
-          fi
-          ls -la guest/microvm-bzImage
-
-      - name: build tiny busybox initramfs
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GHCR_USER: ${{ github.actor }}
-        run: |
-          set -euo pipefail
-          # busybox.net is slow/unreliable from GitHub runners; the project's own GHCR artifact
-          # (rootfs-alpine-minimal-initramfs) carries Alpine's musl-linked /usr/bin/busybox. Stream
-          # the gzip+newc cpio in Python and extract just the three files we need (busybox,
-          # ld-musl, libc symlink target) without decompressing the whole 10 MiB image in memory
-          # twice (the runner is slow at python gzip).
-          if [ ! -s guest/busybox ] || [ ! -s guest/busybox.interp ]; then
-            bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal-initramfs guest/alpine-initramfs.cpio.gz
-          fi
-          if [ ! -s guest/busybox ] || [ ! -s guest/busybox.interp ]; then
-          python3 - <<'PY'
-          import gzip, sys, zlib
-          # Stream-decompress and parse cpio headers; only keep the wanted entries.
-          want = {
-              "bin/busybox": "guest/busybox",
-              "usr/bin/busybox": "guest/busybox",
-              "usr/lib/ld-musl-x86_64.so.1": "guest/busybox.interp",
-              "usr/lib/libc.musl-x86_64.so.1": "guest/busybox.libc",
-          }
-          got = {}
-          d = zlib.decompressobj(16 + zlib.MAX_WBITS)
-          buf = bytearray()
-          f = open("guest/alpine-initramfs.cpio.gz", "rb")
-          state = "hdr"   # hdr -> name -> data -> pad
-          hdr = b""
-          need = 110
-          while True:
-              chunk = f.read(1 << 20)
-              if chunk:
-                  buf += d.decompress(chunk)
-              elif not buf:
-                  break
-              while True:
-                  if state == "hdr":
-                      if len(buf) < 110:
-                          break
-                      hdr = bytes(buf[:110])
-                      del buf[:110]
-                      namesize = int(hdr[94:102], 16)
-                      filesize = int(hdr[54:62], 16)
-                      state = "name"
-                      need = namesize
-                  elif state == "name":
-                      if len(buf) < need:
-                          break
-                      name = bytes(buf[:need - 1]).decode(errors="replace").lstrip("./")
-                      del buf[:need]
-                      need = (4 - ((110 + need) & 3)) & 3
-                      state = "namepad"
-                  elif state == "namepad":
-                      if len(buf) < need:
-                          break
-                      del buf[:need]
-                      state = "data"
-                      need = filesize
-                      cur_name = name
-                      cur_size = filesize
-                  elif state == "data":
-                      if len(buf) < need:
-                          break
-                      data = bytes(buf[:need])
-                      del buf[:need]
-                      if cur_name in want and want[cur_name] not in got:
-                          open(want[cur_name], "wb").write(data)
-                          got[want[cur_name]] = cur_size
-                      state = "datapad"
-                      need = (4 - (cur_size & 3)) & 3
-                  elif state == "datapad":
-                      if len(buf) < need:
-                          break
-                      del buf[:need]
-                      if cur_name == "TRAILER!!!":
-                          print("done", got)
-                          if "guest/busybox" not in got or "guest/busybox.interp" not in got:
-                              sys.exit("missing busybox/ld-musl in alpine initramfs")
-                          if "guest/busybox.libc" not in got:
-                              open("guest/busybox.libc", "wb").write(b"")
-                          raise SystemExit(0)
-                      state = "hdr"
-                  if not chunk and not buf:
-                      break
-              if not chunk:
-                  break
-          print("eof", got)
-          if "guest/busybox" not in got or "guest/busybox.interp" not in got:
-              sys.exit("missing busybox/ld-musl in alpine initramfs")
-          if "guest/busybox.libc" not in got:
-              open("guest/busybox.libc", "wb").write(b"")
-          PY
-          fi
-          chmod +x guest/busybox
-          file guest/busybox || true
-          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd.cpio.gz base
-          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd-smp.cpio.gz smp
-          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd-disk.cpio.gz disk
-          python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd-snap.cpio.gz snap
-          python3 scripts/mk-virtio-blk-disk.py guest/disk.img 16
-          ls -la guest
 
       - name: boot microvm guest under HVF (base - serial + userspace)
         env:
