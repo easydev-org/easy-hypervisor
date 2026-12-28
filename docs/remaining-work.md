@@ -1387,17 +1387,27 @@ P0 平台层（三 OS 可编译）
   AL..BL / AH..BH 与 REX 的别名规则；GDT/IDT 基址是线性地址需经分页读取；`0F 01` 分支吞掉
   LGDT/LIDT；shift 操作码表（/4 SHL /5 SHR /6 SAL /7 SAR）；64 位 TEST 立即数只编码 imm32；
   BSF/BSR 32 位下 `leading_zeros` 位宽；`0F 00` 组 LTR/SLDT；长模式中断帧必须压入 SS:RSP 五字。
-- 现状（实测，7.3.7 内核 `/tmp/test-bzImage` 等价资产）：`ehyp run`（machine=microvm,
+- 现状（实测，7.3.7 内核，`ci/hvf-guest` 分支 `microvm-bzImage` 7.3.7）：`ehyp run`（machine=microvm,
   hypervisor=tcg）可完成 bzImage 解压、进入 64 位入口、跑过 `start_kernel` 到约 9s 的内核日志
   （`smpboot: Total of 1 processors activated`）；随后在 `kthread` 创建阶段 `current->stack`
-  为 0 触发 NULL 解引用（`kthread+0x111`），尚未到 initramfs/用户态。7.3.9 内核（`/root/bt/bzImage`）
-  已补 VEX/BMI 后可解压并进入内核，仍在早期初始化中。**剩余工作**：修 `kthread` 阶段 task_struct
-  栈指针问题、继续补齐内核后续路径所需指令/设备交互，并在 9 个单测基础上增加更多指令差分测试。
+  为 0 触发 NULL 解引用（`kthread+0x111`，`cmp qword [rax], 0x57ac6e9d`），尚未到 initramfs/用户态。
+  7.3.9 内核（`/root/bt/bzImage`）已补 VEX/BMI 后可解压并进入内核，仍在早期初始化中（在
+  `__delay`/`delay_tsc` 的 rdtsc 轮询处较慢）。
+- `kthread` NULL 崩溃定位进展：`dup_task_struct`（`0xffffffff812718e1`）确实把新的栈指针写入
+  `task+0x20`（`STKSET` 探针可见 `task+0x20 = 0xffffc900...`），之后 `current->stack` 被一次
+  `memset`（`0xffffffff81e978da`，源自 `0xffffffff8123c070`/`0xffffffff8123c13f` 的
+  `memset(rdi,0,0x240)` 路径）字节清零。该调用本不应覆盖 `task+0x20`（`task->stack`），怀疑
+  解释器在计算该 memset 目标指针时某条指令（LEA/带位移寻址或高位截断）结果与硬件不符；下一步
+  用 QEMU gdbstub 对照该调用点的 rdi/rbx 即可定位到具体指令。
 - 单测：`tcg::tests` 9 passed（长模式 ALU/MOV、RIP 相对+立即数、LEA RIP 相对、字节寄存器别名/REX、
   MOVSXD、CPUID subleaf 枚举、CALL/RET 栈、分页直映射/缺页、CPUID 无 KVM paravirt/AVX）。
 - 回归：`cargo test --workspace --locked --all-targets` 全过（500+28+19+11+1+34）；
   `cargo build --release -p easy-hypervisor-cli --locked` warning 6（基线一致）；
   aarch64 交叉 check（vmm 全特性）通过。
+- 注：HVF-x86 CI（`hv-hvf-boot.yml`）已修复两处 macOS runner 问题：`actions/checkout` 拉取
+  `ci/hvf-guest` 分支会卡死，改为带 `http.lowSpeed*` 限时/重试的 `git fetch`；vCPU 改用 5ms
+  `hv_vcpu_run_until` deadline（VMX preemption timer）+ `EXIT_VMX_PREEMPT` 处理，避免永久
+  VM-entry 导致线程不可杀。
 
 ### P4 — x86_64 guest 的 TCG（非硬件虚拟化兜底，可后置）
 - 新写 `arch/x86_64/tcg/`：x86-64 指令语义（实模式/保护模式/长模式、分页、中断/异常）+ 复用同一套
