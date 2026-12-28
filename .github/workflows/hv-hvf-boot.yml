@@ -117,16 +117,36 @@ jobs:
       - name: build tiny busybox initramfs
         run: |
           set -euo pipefail
-          # busybox.net can be slow from the runner; try it with a bounded timeout, then fall back
-          # to the alpine-minimal rootfs tarball's /bin/busybox from the same GHCR artifact family.
-          if ! curl -fsSL --connect-timeout 15 --max-time 180 --retry 2 --retry-delay 3 \
-              -o guest/busybox https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox; then
-            bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal /tmp/alpine-rootfs.tar.gz
-            mkdir -p /tmp/alpine-rootfs
-            tar -xzf /tmp/alpine-rootfs.tar.gz -C /tmp/alpine-rootfs ./bin/busybox 2>/dev/null || \
-              tar -xzf /tmp/alpine-rootfs.tar.gz -C /tmp/alpine-rootfs bin/busybox
-            cp /tmp/alpine-rootfs/bin/busybox guest/busybox
-          fi
+          # busybox.net is slow/unreliable from GitHub runners; the project's own GHCR artifact
+          # (rootfs-alpine-minimal-disk, a raw disk image) carries a static /bin/busybox. Extract
+          # it via the filesystem tools macOS ships (no ext4 mount needed: parse the ext4 inode
+          # with debugfs-like python, or simpler: use the alpine initramfs artifact, which is a
+          # gzipped newc cpio we can unpack with python).
+          bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal-initramfs guest/alpine-initramfs.cpio.gz
+          python3 - <<'PY'
+          import gzip, os, sys
+          data = gzip.open("guest/alpine-initramfs.cpio.gz", "rb").read()
+          off = 0
+          found = None
+          while off + 110 <= len(data):
+              if data[off:off+6] not in (b"070701", b"070702"):
+                  off += 1
+                  continue
+              hdr = data[off:off+110]
+              namesize = int(hdr[94:102], 16)
+              filesize = int(hdr[54:62], 16)
+              name = data[off+110:off+110+namesize-1].decode(errors="replace")
+              data_off = off + 110 + namesize
+              data_off = (data_off + 3) & ~3
+              if name in ("bin/busybox", "./bin/busybox", "/bin/busybox"):
+                  found = data[data_off:data_off+filesize]
+                  break
+              off = data_off + ((filesize + 3) & ~3)
+          if not found:
+              sys.exit("bin/busybox not found in alpine initramfs")
+          open("guest/busybox", "wb").write(found)
+          print("extracted busybox", len(found), "bytes")
+          PY
           chmod +x guest/busybox
           file guest/busybox || true
           python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd.cpio.gz base
