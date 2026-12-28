@@ -2,7 +2,7 @@
 //! interpreter and compare architectural state (registers, PC, stop). Ignored unless the image is
 //! present at EHYP_ARM64_IMAGE (or /tmp/ubboot/Image).
 
-#![cfg(all(target_arch = "x86_64", unix))]
+#![cfg(unix)]
 
 use easy_hypervisor_vmm::arch::aarch64::tcg::{bus::Bus, cpu::Aarch64, Cpu};
 

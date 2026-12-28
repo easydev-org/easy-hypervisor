@@ -1,7 +1,7 @@
 //! Randomized differential test: generate A64 instructions (data-processing, load/store,
 //! conditional branches), run each in the JIT and in the interpreter from identical random
 //! registers/memory, and compare full architectural state + RAM.
-#![cfg(all(target_arch = "x86_64", unix))]
+#![cfg(unix)]
 
 use easy_hypervisor_vmm::arch::aarch64::tcg::{bus::Bus, cpu::Aarch64, Cpu};
 

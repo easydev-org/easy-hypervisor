@@ -1,7 +1,7 @@
 //! Differential correctness tests: run a small A64 program with the x86-64 JIT and with the
 //! interpreter only (`set_jit_enabled(false)`), and require identical architectural state.
 
-#![cfg(all(target_arch = "x86_64", unix))]
+#![cfg(unix)]
 
 use easy_hypervisor_vmm::arch::aarch64::tcg::{bus::Bus, cpu::Aarch64, Cpu};
 

@@ -495,7 +495,7 @@ mod tests {
     #[test]
     fn spi_irq_line_encoding() {
         // type SPI=2, vcpu ignored, num 32 -> (2<<24)|32.
-        let irq = (ARM_IRQ_TYPE_SPI << 24) | 32;
+        let irq = (crate::hv::ARM_IRQ_TYPE_SPI << 24) | 32;
         assert_eq!(irq, 0x0200_0020);
     }
 
@@ -507,6 +507,6 @@ mod tests {
             Exit::Io(IoAccess::MmioRead { addr: 0x1000, .. })
         ));
         assert!(matches!(from_kvm(VcpuExit::Shutdown), Exit::Shutdown));
-        assert!(matches!(from_kvm(VcpuExit::SystemEvent(0, 0)), Exit::Shutdown));
+        assert!(matches!(from_kvm(VcpuExit::SystemEvent(0, &[])), Exit::Shutdown));
     }
 }

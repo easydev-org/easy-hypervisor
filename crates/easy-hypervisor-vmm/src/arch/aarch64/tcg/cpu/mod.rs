@@ -148,7 +148,7 @@ pub struct Aarch64 {
     pub(super) tlb_gen: u32,
     /// Compiled translation blocks (x86-64 JIT cache) and the per-page "has code" map used to
     /// detect self-modifying-code stores.
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(unix)]
     pub(super) tbs: std::collections::HashMap<(u64, u32), super::trans::Tb>,
     pub(super) code_map: Vec<u8>,
     /// Instruction-fetch fast path: VPN + 1 of the current code page, host pointer to the page.
@@ -175,7 +175,7 @@ pub struct Aarch64 {
     pub(super) recheck: bool,
     /// A stop raised by an interpreter fallback instruction inside the JIT loop, surfaced by
     /// `run_tcg` on the next iteration.
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(unix)]
     pub(super) jit_stop: Option<Stop>,
     /// Per-CPU JIT switch: `None` = default (JIT on unless EH_NO_JIT), `Some(true/false)` = forced.
     pub(super) jit_forced: Option<bool>,
@@ -394,7 +394,7 @@ impl Aarch64 {
     }
 
     /// Drop all compiled translation blocks and the per-page code map (x86-64 JIT cache).
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(unix)]
     pub(super) fn clear_tbs(&mut self) {
         self.tbs.clear();
         self.code_map.clear();
@@ -402,7 +402,7 @@ impl Aarch64 {
 
     /// If the CPU is about to write guest RAM at `pa` that belongs to a page with compiled
     /// code, drop the JIT cache (self-modifying code).
-    #[cfg(all(target_arch = "x86_64", unix))]
+    #[cfg(unix)]
     #[inline]
     pub(super) fn check_code_write(&mut self, bus: &Bus, pa: u64) {
         if self.code_map.is_empty() {
@@ -451,7 +451,7 @@ impl Aarch64 {
             tlb,
             tlb_ptr,
             tlb_gen: 1,
-            #[cfg(all(target_arch = "x86_64", unix))]
+            #[cfg(unix)]
             tbs: std::collections::HashMap::new(),
             code_map: Vec::new(),
             fetch_vpn: 0,
@@ -468,7 +468,7 @@ impl Aarch64 {
             last_insn: 0,
             id,
             recheck: false,
-            #[cfg(all(target_arch = "x86_64", unix))]
+            #[cfg(unix)]
             jit_stop: None,
             jit_forced: None,
         }
@@ -1559,7 +1559,7 @@ impl Cpu for Aarch64 {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(unix)]
 impl Aarch64 {
     /// `EH_NO_JIT` forces the interpreter path (used by correctness tests to compare both).
     fn jit_disabled(&self) -> bool {
@@ -1690,7 +1690,7 @@ impl Aarch64 {
             }
             bus.ctl[self.id].waiting = false;
         }
-        #[cfg(all(target_arch = "x86_64", unix))]
+        #[cfg(unix)]
         self.jit_prepare(bus);
         let mut done = 0;
         while done < n {
@@ -1702,7 +1702,7 @@ impl Aarch64 {
             }
             let mut j = 0;
             while j < k {
-                #[cfg(all(target_arch = "x86_64", unix))]
+                #[cfg(unix)]
                 if let Some(ran) = self.try_jit(bus, k - j) {
                     j += ran as u64;
                     if let Some(s) = self.jit_stop.take() {

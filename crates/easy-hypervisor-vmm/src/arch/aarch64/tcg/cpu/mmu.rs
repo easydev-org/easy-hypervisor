@@ -249,14 +249,14 @@ impl Aarch64 {
             }
             for (k, pa) in pas.iter().enumerate().take(n) {
                 bus.write(*pa, 1, v >> (8 * k)).map_err(|_| self.abort(va, true))?;
-                #[cfg(all(target_arch = "x86_64", unix))]
+                #[cfg(unix)]
                 self.check_code_write(bus, *pa);
             }
             return Ok(());
         }
         let pa = self.translate(bus, va, Access::Write, self.unpriv)?;
         bus.write(pa, n, v).map_err(|_| self.abort(va, true))?;
-        #[cfg(all(target_arch = "x86_64", unix))]
+        #[cfg(unix)]
         self.check_code_write(bus, pa & !0xfff);
         Ok(())
     }
@@ -301,7 +301,7 @@ impl Aarch64 {
         for k in 0..8 {
             bus.write(pa + 8 * k, 8, 0).map_err(|_| self.abort(base, true))?;
         }
-        #[cfg(all(target_arch = "x86_64", unix))]
+        #[cfg(unix)]
         self.check_code_write(bus, pa & !0xfff);
         Ok(())
     }

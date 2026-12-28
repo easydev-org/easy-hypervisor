@@ -1130,6 +1130,7 @@ mod tests {
         assert_eq!(format_mac(&a1).split(':').count(), 6);
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn gdt_code_descriptor() {
         // 64-bit code: flags 0xa09b -> access 0x9b, flags 0xa (L=1, G=1).
@@ -1138,7 +1139,7 @@ mod tests {
         assert_eq!((e >> 40) & 0xff, 0x9b); // access
     }
 
-    #[cfg(feature = "boot-bzimage")]
+    #[cfg(all(feature = "boot-bzimage", target_arch = "x86_64"))]
     #[test]
     fn e820_fills_entries() {
         let mut p = linux_loader::loader::bootparam::boot_params::default();

@@ -871,8 +871,8 @@ impl Aarch64 {
         if immh == 0 {
             return Err(self.undef(i));
         }
-        let esz = 3 - immh.leading_zeros() + 28; // index of the highest set bit of immh
-        let esz = esz.min(3);
+        // esz is the index (0..3) of the highest set bit of immh.
+        let esz = (31 - immh.leading_zeros()).min(3);
         let bits = bits_of(esz);
         let imm = (immh << 3 | immb) as i32;
         let rshift = (2 * bits as i32 - imm) as u32; // 1..=bits

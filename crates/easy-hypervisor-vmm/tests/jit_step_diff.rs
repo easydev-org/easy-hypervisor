@@ -1,7 +1,7 @@
 //! Fine-grained JIT-vs-interpreter differential check on the real arm64 kernel Image: run both
 //! with the same chunked budget, and on divergence bisect down to the exact instruction.
 
-#![cfg(all(target_arch = "x86_64", unix))]
+#![cfg(unix)]
 
 use easy_hypervisor_vmm::arch::aarch64::tcg::{bus::Bus, cpu::Aarch64, Cpu};
 

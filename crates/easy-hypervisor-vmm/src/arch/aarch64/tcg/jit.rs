@@ -23,7 +23,7 @@
 //! Host registers: rax, rcx, rdx, rsi, rdi, r8-r11, r15 scratch (r15 kept unused by the encoder);
 //! rbx/rbp/r12/r13/r14 callee-saved (saved in the block prologue).
 
-#![cfg(all(target_arch = "x86_64", unix))]
+#![cfg(unix)]
 #![allow(dead_code, unreachable_pub)]
 
 use super::cpu::Aarch64;
@@ -85,6 +85,7 @@ pub(crate) const fn off_ctx_code_map() -> usize { std::mem::offset_of!(JitCtx, c
 pub(crate) const fn off_ctx_code_map_len() -> usize { std::mem::offset_of!(JitCtx, code_map_len) }
 
 // ===== x86-64 encoder =======================================================================
+#[cfg(target_arch = "x86_64")]
 pub mod x86 {
     pub const RAX: u8 = 0;
     pub const RCX: u8 = 1;
@@ -412,6 +413,11 @@ pub mod x86 {
             self.modrm_rr(0, r);
             self.i32(imm);
         }
+        /// Store the guest C flag after an add/sub into `r`. On x86 the host CF is a borrow for
+        /// `sub`, so the ARM carry is CF inverted; on AArch64 the emitter overrides this.
+        pub fn setc_flag(&mut self, r: u8, sub: bool) {
+            self.setcc(if sub { CC_AE } else { CC_B }, r);
+        }
         pub fn setcc(&mut self, cc: u8, r: u8) {
             self.rex_w(false, 0, 0, r);
             self.b(0x0F);
@@ -615,7 +621,7 @@ impl Drop for Tb {
 }
 
 /// Allocate an executable mapping, copy `code` into it and make it read-only executable.
-#[cfg(all(target_arch = "x86_64", unix))]
+#[cfg(unix)]
 pub fn alloc_exec(pc: u64, el: u32, ppage: u64, code: &[u8], ninstr: u32) -> Option<Tb> {
     let len = code.len().max(1);
     // SAFETY: anonymous private mapping; we copy `code` and then flip it to RX.

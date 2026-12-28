@@ -13,13 +13,16 @@
 //!   rbx = &mut Aarch64, r13 = &mut JitCtx, r12 = instruction budget remaining,
 //!   rbp = current guest PC. rax/rcx/rdx/rsi/rdi/r8-r11 scratch, r14/r15 persistent temporaries.
 //!   Guest state lives in `Aarch64::{x, sp, n, z, c, v}`.
-#![cfg(all(target_arch = "x86_64", unix))]
+#![cfg(unix)]
 #![allow(dead_code, unreachable_pub)]
 
 use super::cpu::bitmasks_cached;
 use super::jit::*;
 pub use super::jit::Tb;
+#[cfg(target_arch = "x86_64")]
 use super::jit::x86::*;
+#[cfg(target_arch = "aarch64")]
+use super::jit_arm64::*;
 
 pub const MAX_BLOCK: usize = 128;
 
@@ -176,7 +179,7 @@ impl Tr {
         self.a.mov_mem8_r(RBX, O_Z as i32, R8);
         self.a.setcc(CC_O, R8);
         self.a.mov_mem8_r(RBX, O_V as i32, R8);
-        self.a.setcc(if sub { CC_AE } else { CC_B }, R8);
+        self.a.setc_flag(R8, sub);
         self.a.mov_mem8_r(RBX, O_C as i32, R8);
     }
     fn store_flags_logic(&mut self) {
