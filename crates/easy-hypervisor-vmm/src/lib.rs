@@ -993,12 +993,20 @@ pub(crate) fn open_hypervisor(
 ) -> Result<Arc<dyn hv::Hypervisor>, VmmError> {
     match config.hypervisor {
         easy_hypervisor_config::HypervisorKind::Tcg => {
-            // The TCG backend is the AArch64 software emulator; it runs on any host (x86-64 JIT
-            // on x86_64 hosts, interpreter elsewhere). The guest machine is chosen by
-            // `machine = "virt"` / `arch = "aarch64"`.
-            let hv = crate::arch::aarch64::tcg::TcgAarch64::open()
-                .map_err(|e| VmmError::Kvm(e.to_string()))?;
-            Ok(Arc::new(hv))
+            // TCG software emulation: the guest ISA picks the emulator. AArch64 guests run the
+            // A64 interpreter/JIT (see `arch::aarch64::tcg`); x86_64 guests run the x86_64
+            // interpreter (`arch::x86_64::tcg`).
+            let aarch64_guest = config.machine == easy_hypervisor_config::MachineKind::Virt
+                || config.arch == easy_hypervisor_config::Arch::Aarch64;
+            if aarch64_guest {
+                let hv = crate::arch::aarch64::tcg::TcgAarch64::open()
+                    .map_err(|e| VmmError::Kvm(e.to_string()))?;
+                Ok(Arc::new(hv))
+            } else {
+                let hv = crate::arch::x86_64::tcg::TcgX86::open()
+                    .map_err(|e| VmmError::Kvm(e.to_string()))?;
+                Ok(Arc::new(hv))
+            }
         }
         easy_hypervisor_config::HypervisorKind::Kvm => {
             #[cfg(target_os = "linux")]

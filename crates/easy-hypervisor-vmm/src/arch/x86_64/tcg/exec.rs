@@ -1,0 +1,2193 @@
+//! x86-64 instruction interpreter for the TCG backend.
+//!
+//! Decodes and executes one instruction per `step()`. Supports the common integer instructions
+//! (MOV/ALU/shift/bit ops/string ops/stack/branches/calls/returns), the system instructions a
+//! Linux kernel needs (CPUID, RDMSR/WRMSR, CR accesses, IN/OUT, HLT, SYSCALL/SYSRET, IRET, CLI/STI,
+//! LGDT/LIDT, MOV to/from segments), and x87/SSE as NOPs where the kernel only probes for them.
+
+use super::cpu::*;
+
+/// Recent RIP ring (diagnostics under EHYP_X86_TCG_TRACE).
+pub static RIP_RING: std::sync::Mutex<Option<std::collections::VecDeque<(u64, u64)>>> =
+    std::sync::Mutex::new(None);
+
+fn ring_push(rip: u64, rsp: u64) {
+    let mut g = RIP_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let q = g.get_or_insert_with(|| std::collections::VecDeque::with_capacity(1024));
+    if q.len() >= 1024 {
+        q.pop_front();
+    }
+    q.push_back((rip, rsp));
+}
+
+pub fn ring_dump() -> String {
+    let g = RIP_RING.lock().unwrap_or_else(|e| e.into_inner());
+    match g.as_ref() {
+        Some(q) => q.iter().rev().take(1024).rev().map(|x| format!("{:#x}:{:#x}", x.0, x.1)).collect::<Vec<_>>().join(" "),
+        None => String::new(),
+    }
+}
+
+/// What one `step` produced.
+pub enum StepDone {
+    /// One instruction completed (RIP advanced).
+    Done,
+    /// HLT executed.
+    Halt,
+    /// Shutdown / triple fault.
+    Shutdown,
+}
+
+/// Operand size in bytes for the current instruction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sz {
+    B = 1,
+    W = 2,
+    D = 4,
+    Q = 8,
+}
+
+impl Sz {
+    fn bytes(self) -> usize {
+        self as usize
+    }
+}
+
+pub struct Exec<'a> {
+    pub cpu: &'a mut X86Cpu,
+    pub bus: &'a mut Bus,
+    pub now_ns: u64,
+    /// Deferred RIP-relative base (segment base + disp) for the current instruction's memory
+    /// operand. Resolved against the RIP *after* any immediate bytes have been fetched.
+    riprel: Option<u64>,
+}
+
+struct Prefix {
+    p66: bool,
+    p67: bool,
+    rep: u8, // 0, 0xf2 (repne), 0xf3 (rep)
+    seg: Option<usize>,
+    rex: u8,
+    lock: bool,
+}
+
+impl<'a> Exec<'a> {
+    pub fn new(cpu: &'a mut X86Cpu, bus: &'a mut Bus, now_ns: u64) -> Self {
+        Exec { cpu, bus, now_ns, riprel: None }
+    }
+
+    fn long(&self) -> bool {
+        self.cpu.long_mode()
+    }
+
+    fn default_sz(&self, p: &Prefix) -> Sz {
+        if p.rex & 8 != 0 {
+            Sz::Q
+        } else if p.p66 {
+            Sz::W
+        } else if self.cpu.code_mode16() && self.cpu.cr0 & CR0_PE != 0 && !p.p66 {
+            Sz::W
+        } else if self.cpu.code_mode16() && !self.cpu.protected_mode() && !p.p66 {
+            Sz::W
+        } else {
+            Sz::D
+        }
+    }
+
+    fn fetch8(&mut self) -> Result<u8, Stop> {
+        let va = self.cpu.rip;
+        let b = self.cpu.fetch8(self.bus, va)?;
+        self.cpu.rip = va.wrapping_add(1);
+        Ok(b)
+    }
+
+    fn fetch(&mut self, n: usize) -> Result<u64, Stop> {
+        let mut v = 0u64;
+        for i in 0..n {
+            v |= (self.fetch8()? as u64) << (8 * i);
+        }
+        Ok(v)
+    }
+
+    fn s8(&mut self) -> Result<i64, Stop> {
+        Ok(self.fetch8()? as i8 as i64)
+    }
+
+    fn s32(&mut self) -> Result<i64, Stop> {
+        Ok(self.fetch(4)? as u32 as i32 as i64)
+    }
+
+    /// Fetch an immediate of the given size (sign-extended when `sext`).
+    fn imm(&mut self, sz: Sz, sext: bool) -> Result<u64, Stop> {
+        let n = if sext && sz == Sz::Q { 4 } else { sz.bytes() };
+        let v = self.fetch(n.min(8))?;
+        if sext && n < 8 {
+            let sign = 1u64 << (n * 8 - 1);
+            let mask = if n == 4 { !0u32 as u64 } else { (1u64 << (n * 8)) - 1 };
+            if v & sign != 0 {
+                return Ok((v | !mask) & mask_or_all(sz));
+            }
+            return Ok(v & mask_or_all(sz));
+        }
+        Ok(v & mask_or_all(sz))
+    }
+
+    fn zx(v: u64, sz: Sz) -> u64 {
+        v & mask_or_all(sz)
+    }
+
+    fn reg(&self, r: u8, sz: Sz) -> u64 {
+        self.cpu.regs[(r & 15) as usize] & mask_or_all(sz)
+    }
+
+    fn set_reg(&mut self, r: u8, sz: Sz, v: u64) {
+        let idx = (r & 15) as usize;
+        let v = v & mask_or_all(sz);
+        match sz {
+            Sz::Q => self.cpu.regs[idx] = v,
+            Sz::D => self.cpu.regs[idx] = v,
+            Sz::W => self.cpu.regs[idx] = (self.cpu.regs[idx] & !0xffff) | v,
+            Sz::B => self.cpu.regs[idx] = (self.cpu.regs[idx] & !0xff) | v,
+        }
+    }
+
+    fn read_gpr_byte(&self, r: u8, has_rex: bool) -> u64 {
+        // Without REX: 0..3 = AL/CL/DL/BL, 4..7 = AH/CH/DH/BH. With REX, 4..7 mean SPL/BPL/SIL/DIL.
+        if !has_rex && (4..8).contains(&r) {
+            (self.cpu.regs[(r - 4) as usize] >> 8) & 0xff
+        } else {
+            self.cpu.regs[(r & 15) as usize] & 0xff
+        }
+    }
+
+    fn write_gpr_byte(&mut self, r: u8, has_rex: bool, v: u64) {
+        if !has_rex && (4..8).contains(&r) {
+            let idx = (r - 4) as usize;
+            self.cpu.regs[idx] = (self.cpu.regs[idx] & !0xff00) | ((v & 0xff) << 8);
+        } else {
+            let idx = (r & 15) as usize;
+            self.cpu.regs[idx] = (self.cpu.regs[idx] & !0xff) | (v & 0xff);
+        }
+    }
+
+    fn get_r(&self, r: u8, sz: Sz, has_rex: bool) -> u64 {
+        if sz == Sz::B {
+            self.read_gpr_byte(r, has_rex)
+        } else {
+            self.reg(r, sz)
+        }
+    }
+
+    fn put_r(&mut self, r: u8, sz: Sz, v: u64, has_rex: bool) {
+        if sz == Sz::B {
+            self.write_gpr_byte(r, has_rex, v)
+        } else {
+            self.set_reg(r, sz, v)
+        }
+    }
+
+    fn flags(&self) -> u64 {
+        self.cpu.rflags
+    }
+    fn setf(&mut self, mask: u64, on: bool) {
+        if on {
+            self.cpu.rflags |= mask;
+        } else {
+            self.cpu.rflags &= !mask;
+        }
+    }
+
+    fn seg_base(&self, p: &Prefix) -> Result<u64, Stop> {
+        if !self.cpu.protected_mode() {
+            return Ok(0);
+        }
+        let s = p.seg.unwrap_or(DS);
+        if self.long() {
+            match s {
+                FS => return Ok(self.cpu.msr.fs_base),
+                GS => return Ok(self.cpu.msr.gs_base),
+                _ => return Ok(0),
+            }
+        }
+        Ok(match s {
+            ES => self.cpu.es.base,
+            CS => self.cpu.cs.base,
+            SS => self.cpu.ss.base,
+            DS => self.cpu.ds.base,
+            FS => self.cpu.fs.base,
+            GS => self.cpu.gs.base,
+            _ => 0,
+        })
+    }
+
+    fn fetch_ea_rm_index(&mut self, p: &Prefix) -> Result<(Option<u64>, u8, bool, u8), Stop> {
+        // ea() returns (addr, reg, is_mem); recompute rm index from the last ModRM byte is
+        // awkward, so this helper duplicates the fetch and returns rm too.
+        let m = self.fetch8()?;
+        let md = m >> 6;
+        let reg = ((m >> 3) & 7) | if p.rex & 4 != 0 { 8 } else { 0 };
+        let rm_low = m & 7;
+        let rm = rm_low | if p.rex & 1 != 0 { 8 } else { 0 };
+        if md == 3 {
+            return Ok((None, reg, false, rm));
+        }
+        let mut base: Option<u8> = None;
+        let mut index: Option<(u8, u8)> = None;
+        let mut disp: i64 = 0;
+        let mut riprel = false;
+        let addr_sz_long = self.long() && !p.p67;
+        if rm_low == 4 {
+            let sib = self.fetch8()?;
+            let scale = sib >> 6;
+            let idx = ((sib >> 3) & 7) | if p.rex & 2 != 0 { 8 } else { 0 };
+            let b = (sib & 7) | if p.rex & 1 != 0 { 8 } else { 0 };
+            if idx != 4 {
+                index = Some((idx, scale));
+            }
+            if md == 0 && (sib & 7) == 5 {
+                disp = self.s32()?;
+            } else {
+                base = Some(b);
+            }
+        } else if md == 0 && rm_low == 5 {
+            if addr_sz_long {
+                riprel = true;
+                disp = self.s32()?;
+            } else {
+                disp = self.fetch(4)? as u32 as i64;
+            }
+        } else {
+            base = Some(rm);
+        }
+        if md == 1 && !riprel {
+            disp = self.s8()?;
+        } else if md == 2 && !riprel {
+            disp = self.s32()?;
+        }
+        let sb = self.seg_base(p)?;
+        if self.long() && !p.p67 {
+            if riprel {
+                self.riprel = Some(sb.wrapping_add(disp as u64));
+                return Ok((Some(0), reg, true, rm));
+            }
+            let mut a = base.map(|b| self.reg(b, Sz::Q)).unwrap_or(0);
+            if let Some((idx, scale)) = index {
+                a = a.wrapping_add(self.reg(idx, Sz::Q).wrapping_shl(scale as u32));
+            }
+            a = a.wrapping_add(disp as u64);
+            return Ok((Some(a.wrapping_add(sb)), reg, true, rm));
+        }
+        let mut a: u64 = 0;
+        if let Some(b) = base {
+            a = a.wrapping_add(self.reg(b, Sz::D));
+        }
+        if let Some((idx, scale)) = index {
+            a = a.wrapping_add((self.reg(idx, Sz::D) as u32 as u64).wrapping_shl(scale as u32));
+        }
+        a = a.wrapping_add(disp as u64);
+        if !self.long() {
+            a &= 0xffff_ffff;
+        }
+        Ok((Some(a.wrapping_add(sb)), reg, true, rm))
+    }
+
+    /// Resolve a deferred RIP-relative address now that all immediate bytes are fetched.
+    fn fix_va(&mut self, va: Option<u64>) -> Option<u64> {
+        // Idempotent: a read-then-write instruction resolves the same deferred RIP-relative
+        // address twice; `riprel` is cleared at the start of the next instruction.
+        if let Some(base) = self.riprel {
+            return Some(self.cpu.rip.wrapping_add(base));
+        }
+        va
+    }
+
+    fn read_operand(&mut self, va: Option<u64>, rm: u8, sz: Sz, has_rex: bool) -> Result<u64, Stop> {
+        let va = self.fix_va(va);
+        match va {
+            Some(a) => self.cpu.read_linear(self.bus, a, sz.bytes()),
+            None => Ok(self.get_r(rm, sz, has_rex)),
+        }
+    }
+
+    fn write_operand(&mut self, va: Option<u64>, rm: u8, sz: Sz, v: u64, has_rex: bool) -> Result<(), Stop> {
+        let va = self.fix_va(va);
+        match va {
+            Some(a) => self.cpu.write_linear(self.bus, a, sz.bytes(), v),
+            None => {
+                self.put_r(rm, sz, v, has_rex);
+                Ok(())
+            }
+        }
+    }
+
+    // ---- flag helpers -------------------------------------------------------------------
+
+    fn parity(b: u8) -> bool {
+        (b.count_ones() & 1) == 0
+    }
+
+    fn set_szp(&mut self, r: u64, sz: Sz) {
+        let bits = sz.bytes() * 8;
+        let m = mask_or_all(sz);
+        let r = r & m;
+        let sign = 1u64 << (bits - 1);
+        self.setf(PF, Self::parity(r as u8));
+        self.setf(ZF, r == 0);
+        self.setf(SF, r & sign != 0);
+        let _ = m;
+    }
+
+    fn alu(&mut self, op: u8, a: u64, b: u64, sz: Sz) -> u64 {
+        let bits = sz.bytes() as u32 * 8;
+        let m = mask_or_all(sz);
+        let a = a & m;
+        let b = b & m;
+        let sign = 1u64 << (bits - 1);
+        let carry_in = if self.flags() & CF != 0 { 1u64 } else { 0 };
+        let (r, cf, of, af) = match op {
+            0 => {
+                // ADD
+                let r = a.wrapping_add(b) & m;
+                let cf = (a as u128 + b as u128) >> bits != 0;
+                let of = ((a ^ r) & (b ^ r) & sign) != 0;
+                let af = ((a ^ b ^ r) & 0x10) != 0;
+                (r, cf, of, af)
+            }
+            1 => {
+                // OR
+                let r = (a | b) & m;
+                (r, false, false, false)
+            }
+            2 => {
+                // ADC
+                let r = a.wrapping_add(b).wrapping_add(carry_in) & m;
+                let cf = (a as u128 + b as u128 + carry_in as u128) >> bits != 0;
+                let of = ((a ^ r) & (b ^ r) & sign) != 0;
+                let af = ((a ^ b ^ r) & 0x10) != 0;
+                (r, cf, of, af)
+            }
+            3 => {
+                // SBB
+                let sub = b.wrapping_add(carry_in);
+                let r = a.wrapping_sub(sub) & m;
+                let cf = (a as u128) < (b as u128 + carry_in as u128);
+                let of = ((a ^ b) & (a ^ r) & sign) != 0;
+                let af = ((a ^ b ^ r) & 0x10) != 0;
+                (r, cf, of, af)
+            }
+            4 => {
+                // AND
+                let r = (a & b) & m;
+                (r, false, false, false)
+            }
+            5 | 7 => {
+                // SUB / CMP
+                let r = a.wrapping_sub(b) & m;
+                let cf = (a & m) < (b & m);
+                let of = ((a ^ b) & (a ^ r) & sign) != 0;
+                let af = ((a ^ b ^ r) & 0x10) != 0;
+                (r, cf, of, af)
+            }
+            6 => {
+                // XOR
+                let r = (a ^ b) & m;
+                (r, false, false, false)
+            }
+            _ => (a, false, false, false),
+        };
+        self.setf(CF, cf);
+        self.setf(OF, of);
+        self.setf(AF, af);
+        self.set_szp(r, sz);
+        r
+    }
+
+    fn cond(&self, cc: u8) -> bool {
+        let f = self.flags();
+        let cf = f & CF != 0;
+        let zf = f & ZF != 0;
+        let sf = f & SF != 0;
+        let of = f & OF != 0;
+        let pf = f & PF != 0;
+        match cc & 15 {
+            0 => of,
+            1 => !of,
+            2 => cf,
+            3 => !cf,
+            4 => zf,
+            5 => !zf,
+            6 => cf || zf,
+            7 => !cf && !zf,
+            8 => sf,
+            9 => !sf,
+            10 => pf,
+            11 => !pf,
+            12 => sf != of,
+            13 => sf == of,
+            14 => zf || sf != of,
+            _ => !zf && sf == of,
+        }
+    }
+
+    fn jmp_rel(&mut self, rel: i64) {
+        if self.long() {
+            self.cpu.rip = self.cpu.rip.wrapping_add(rel as u64);
+        } else if self.cpu.code_mode16() && self.cpu.code_mode16() {
+            self.cpu.rip = (self.cpu.rip as u32).wrapping_add(rel as u32) as u64 & 0xffff_ffff;
+            // 16-bit IP wrap
+            self.cpu.rip &= !0xffff | ((self.cpu.rip.wrapping_add(rel as u64)) & 0xffff);
+        } else {
+            self.cpu.rip = (self.cpu.rip as u32).wrapping_add(rel as u32) as u64 & 0xffff_ffff;
+        }
+    }
+
+    fn shift(&mut self, op: u8, val: u64, count: u64, sz: Sz) -> u64 {
+        let bits = sz.bytes() as u32 * 8;
+        let m = mask_or_all(sz);
+        let c = (count & 0x3f) as u32;
+        let masked_count = if sz == Sz::Q { c } else { c & 31 };
+        let val = val & m;
+        if masked_count == 0 {
+            return val;
+        }
+        let sign = 1u64 << (bits - 1);
+        let (r, cf) = match op {
+            0 | 6 => {
+                // ROL / RCL (RCL treated as ROL for count semantics)
+                let s = masked_count % bits;
+                let r = ((val << s) | (val >> (bits - s))) & m;
+                (r, r & 1 != 0)
+            }
+            1 | 7 => {
+                let s = masked_count % bits;
+                let r = ((val >> s) | (val << (bits - s))) & m;
+                (r, (r & sign) != 0)
+            }
+            2 | 3 => {
+                // RCL/RCR (simple)
+                let s = masked_count % bits;
+                let r = if op == 2 { (val << s) & m } else { val >> s };
+                let cf = if op == 2 { (val >> (bits - s)) & 1 != 0 } else { (val >> (s - 1)) & 1 != 0 };
+                (r, cf)
+            }
+            4 | 8 => {
+                // SHL / SAL
+                let cf = if masked_count <= bits { (val >> (bits - masked_count)) & 1 != 0 } else { false };
+                (val.wrapping_shl(masked_count) & m, cf)
+            }
+            5 => {
+                let cf = if masked_count <= bits { (val >> (masked_count - 1)) & 1 != 0 } else { false };
+                ((val as u128 >> masked_count.min(64)) as u64 & m, cf)
+            }
+            9 => {
+                // SAR
+                let cf = if masked_count <= bits { (val >> (masked_count - 1)) & 1 != 0 } else { (val & sign) != 0 };
+                let sv = sign_extend(val, bits);
+                ((sv >> masked_count.min(63)) as u64 & m, cf)
+            }
+            _ => (val, false),
+        };
+        self.setf(CF, cf);
+        if op == 4 || op == 5 || op == 8 || op == 9 {
+            if op == 9 {
+                let sv = sign_extend(val, bits);
+                let full = (sv >> masked_count.min(63)) as u64;
+                self.set_szp(full, sz);
+            } else {
+                self.set_szp(r, sz);
+            }
+            self.setf(OF, false);
+        }
+        r
+    }
+
+    // ---- main step ----------------------------------------------------------------------
+
+    pub fn step(&mut self) -> Result<StepDone, Stop> {
+        self.bus.req = None;
+        let start_rip = self.cpu.rip;
+        if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+            ring_push(start_rip, self.cpu.regs[RSP]);
+        }
+        // Check pending interrupts before executing (only at instruction boundaries).
+        if self.cpu.try_interrupt(self.bus, self.now_ns)? {
+            return Ok(StepDone::Done);
+        }
+        let mut p = Prefix { p66: false, p67: false, rep: 0, seg: None, rex: 0, lock: false };
+        let op = loop {
+            let b = match self.fetch8() {
+                Ok(b) => b,
+                Err(Stop::Exception { vector: EX_PF, error_code }) => {
+                    // Instruction fetch fault -> translate to #PF; if no handler -> shutdown.
+                    return self.cpu.deliver(self.bus, EX_PF, error_code, false).map(|_| StepDone::Done);
+                }
+                Err(e) => return Err(e),
+            };
+            match b {
+                0x66 => p.p66 = true,
+                0x67 => p.p67 = true,
+                0xf2 | 0xf3 => p.rep = b,
+                0xf0 => p.lock = true,
+                0x26 => p.seg = Some(ES),
+                0x2e => p.seg = Some(CS),
+                0x36 => p.seg = Some(SS),
+                0x3e => p.seg = Some(DS),
+                0x64 => p.seg = Some(FS),
+                0x65 => p.seg = Some(GS),
+                0x40..=0x4f if self.cpu.is_64() => p.rex = b,
+                _ => break b,
+            }
+        };
+        self.riprel = None;
+        let res = self.exec_op(op, &mut p);
+        match res {
+            Ok(done) => Ok(done),
+            Err(Stop::Io(req)) => {
+                // I/O access: rewind RIP to the start of the instruction so the replay re-executes
+                // it once the device has serviced the access.
+                self.cpu.rip = start_rip;
+                Err(Stop::Io(req))
+            }
+            Err(Stop::Exception { vector, error_code }) => {
+                self.cpu.rip = start_rip;
+                // Retry semantics: an exception raised while an I/O is in flight must not lose it.
+                self.cpu.deliver(self.bus, vector, error_code, false)?;
+                Ok(StepDone::Done)
+            }
+            Err(e) => {
+                self.cpu.rip = start_rip;
+                Err(e)
+            }
+        }
+    }
+
+    fn exec_op(&mut self, op: u8, p: &mut Prefix) -> Result<StepDone, Stop> {
+        let sz = self.default_sz(p);
+        let has_rex = p.rex != 0;
+        match op {
+            // ---- ALU r/m,r and r,r/m forms (00..3D) ----
+            0x00..=0x3d if (op & 7) <= 5 => {
+                let opn = op >> 3;
+                let form = op & 7;
+                if form <= 3 {
+                    let (va, reg, _is_mem, rm) = self.fetch_ea_rm_index(p)?;
+                    if form <= 1 {
+                        // r/m, r
+                        let osz = if form == 1 { sz } else { Sz::B };
+                        let a = self.read_operand(va, rm, osz, has_rex)?;
+                        let b = self.get_r(reg, osz, has_rex);
+                        let r = self.alu(opn, a, b, osz);
+                        if opn != 7 {
+                            self.write_operand(va, rm, osz, r, has_rex)?;
+                        }
+                    } else {
+                        // r, r/m
+                        let osz = if form == 3 { sz } else { Sz::B };
+                        let a = self.get_r(reg, osz, has_rex);
+                        let b = self.read_operand(va, rm, osz, has_rex)?;
+                        let r = self.alu(opn, a, b, osz);
+                        if opn != 7 {
+                            self.put_r(reg, osz, r, has_rex);
+                        }
+                    }
+                } else {
+                    // AL, imm8 (form 4) / rAX, imm (form 5): no ModRM byte
+                    let osz = if form == 4 { Sz::B } else { sz };
+                    let b = self.imm(osz, true)?;
+                    let a = if form == 4 { self.get_r(0, Sz::B, has_rex) } else { self.reg(0, osz) };
+                    let r = self.alu(opn, a, b, osz);
+                    if opn != 7 {
+                        if form == 4 {
+                            self.put_r(0, Sz::B, r, has_rex);
+                        } else {
+                            self.set_reg(0, osz, r);
+                        }
+                    }
+                }
+                Ok(StepDone::Done)
+            }
+            // ---- PUSH/POP reg ----
+            0x50..=0x57 => {
+                let r = (op - 0x50) | if p.rex & 1 != 0 { 8 } else { 0 };
+                let v = self.reg(r, if self.long() { Sz::Q } else { Sz::D });
+                let v = if !self.long() && p.p66 { v & 0xffff } else if !self.long() { v & 0xffff_ffff } else { v };
+                self.cpu.push(self.bus, v)?;
+                Ok(StepDone::Done)
+            }
+            0x58..=0x5f => {
+                let r = (op - 0x58) | if p.rex & 1 != 0 { 8 } else { 0 };
+                let v = self.cpu.pop(self.bus)?;
+                let osz = if self.long() { Sz::Q } else { Sz::D };
+                self.set_reg(r, osz, v);
+                Ok(StepDone::Done)
+            }
+            // ---- PUSH imm ----
+            0x68 => {
+                let v = if self.long() && p.p66 {
+                    self.fetch(2)?
+                } else if self.long() {
+                    self.fetch(4)? as u32 as i32 as i64 as u64
+                } else if p.p66 {
+                    self.fetch(2)?
+                } else {
+                    self.fetch(4)? as u32 as u64
+                };
+                self.cpu.push(self.bus, v)?;
+                Ok(StepDone::Done)
+            }
+            0x6a => {
+                let v = if self.long() && p.p66 {
+                    self.fetch(1)? as i8 as i16 as u16 as u64
+                } else {
+                    self.fetch(1)? as i8 as i64 as u64
+                };
+                self.cpu.push(self.bus, v)?;
+                Ok(StepDone::Done)
+            }
+            // ---- IMUL r, r/m, imm (0x69 imm32/16, 0x6b imm8) ----
+            0x69 | 0x6b => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let imm = if op == 0x6b {
+                    self.s8()? as i64 as u64 & mask_or_all(sz)
+                } else {
+                    self.imm(sz, true)?
+                };
+                let a = self.read_operand(va, rm, sz, has_rex)?;
+                let (hi, lo) = self.mul_signed(a, imm, sz);
+                let ov = !self.mul_fits(a, imm, sz);
+                self.setf(CF, ov);
+                self.setf(OF, ov);
+                let _ = hi;
+                self.set_reg(reg, sz, lo);
+                Ok(StepDone::Done)
+            }
+            // ---- 0x0f two-byte ----
+            0x0f => self.exec_0f(p),
+            // ---- MOV r/m, r and r, r/m ----
+            0x88 | 0x89 => {
+                let osz = if op == 0x88 { Sz::B } else { sz };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let v = self.get_r(reg, osz, has_rex);
+                self.write_operand(va, rm, osz, v, has_rex)?;
+                Ok(StepDone::Done)
+            }
+            0x8a | 0x8b => {
+                let osz = if op == 0x8a { Sz::B } else { sz };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let v = self.read_operand(va, rm, osz, has_rex)?;
+                self.put_r(reg, osz, v, has_rex);
+                Ok(StepDone::Done)
+            }
+            // ---- LEA ----
+            0x8d => {
+                let (va, reg, _m, _rm) = self.fetch_ea_rm_index(p)?;
+                let va = self.fix_va(va);
+                let v = va.ok_or(Stop::Exception { vector: EX_UD, error_code: None })?;
+                self.set_reg(reg, sz, v);
+                Ok(StepDone::Done)
+            }
+            // ---- MOVSXD r64, r/m32 (64-bit mode; ARPL in legacy mode -> NOP) ----
+            0x63 => {
+                if self.long() && p.rex & 8 != 0 {
+                    let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                    let v = self.read_operand(va, rm, Sz::D, has_rex)?;
+                    let sv = (v as u32 as i32 as i64) as u64;
+                    self.set_reg(reg, Sz::Q, sv);
+                    Ok(StepDone::Done)
+                } else {
+                    // ARPL r/m16, r16 (legacy): read both, leave unchanged.
+                    let (va, _reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                    let _ = self.read_operand(va, rm, Sz::W, has_rex)?;
+                    Ok(StepDone::Done)
+                }
+            }
+            // ---- MOV Sreg ----
+            0x8c => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let s = (reg & 7) as usize;
+                let (_, sel) = self.cpu.seg_sel_of(s);
+                self.write_operand(va, rm, if self.long() { Sz::W } else { Sz::W }, sel as u64, has_rex)?;
+                Ok(StepDone::Done)
+            }
+            0x8e => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let sel = self.read_operand(va, rm, Sz::W, has_rex)? as u16;
+                let s = (reg & 7) as usize;
+                if s >= 6 {
+                    return Err(Stop::Exception { vector: EX_UD, error_code: None });
+                }
+                self.cpu.load_seg(self.bus, s, sel)?;
+                Ok(StepDone::Done)
+            }
+            // ---- POP r/m ----
+            0x8f => {
+                let (va, _reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let v = self.cpu.pop(self.bus)?;
+                let osz = if self.long() { Sz::Q } else { Sz::D };
+                self.write_operand(va, rm, osz, v, has_rex)?;
+                Ok(StepDone::Done)
+            }
+            // ---- NOP / XCHG rAX, r ----
+            0x90 => {
+                if p.rex & 1 != 0 {
+                    // XCHG rAX, r8
+                    let r = 8;
+                    let a = self.reg(0, sz);
+                    let b = self.reg(r, sz);
+                    self.set_reg(0, sz, b);
+                    self.set_reg(r, sz, a);
+                }
+                Ok(StepDone::Done)
+            }
+            0x91..=0x97 => {
+                let r = (op - 0x90) | if p.rex & 1 != 0 { 8 } else { 0 };
+                let a = self.reg(0, sz);
+                let b = self.reg(r, sz);
+                self.set_reg(0, sz, b);
+                self.set_reg(r, sz, a);
+                Ok(StepDone::Done)
+            }
+            // ---- CBW/CWDE/CDQE ----
+            0x98 => {
+                match sz {
+                    Sz::W => {
+                        let v = self.reg(0, Sz::B) as i8 as i16 as u16 as u64;
+                        self.set_reg(0, Sz::W, v);
+                    }
+                    Sz::D => {
+                        let v = self.reg(0, Sz::W) as i16 as i32 as u32 as u64;
+                        self.set_reg(0, Sz::D, v);
+                    }
+                    Sz::Q => {
+                        self.set_reg(0, Sz::Q, self.reg(0, Sz::D) as i32 as i64 as u64);
+                    }
+                    Sz::B => {}
+                }
+                Ok(StepDone::Done)
+            }
+            0x99 => {
+                // CWD/CDQ/CQO
+                match sz {
+                    Sz::W => {
+                        let v = if (self.reg(0, Sz::W) as i16) < 0 { 0xffff } else { 0 };
+                        self.set_reg(2, Sz::W, v);
+                    }
+                    Sz::D => {
+                        let v = if (self.reg(0, Sz::D) as i32) < 0 { 0xffff_ffff } else { 0 };
+                        self.set_reg(2, Sz::D, v);
+                    }
+                    Sz::Q => {
+                        let v = if (self.reg(0, Sz::Q) as i64) < 0 { u64::MAX } else { 0 };
+                        self.set_reg(2, Sz::Q, v);
+                    }
+                    Sz::B => {}
+                }
+                Ok(StepDone::Done)
+            }
+            // ---- PUSHF/POPF ----
+            0x9c => {
+                let f = self.cpu.rflags | 0x2;
+                self.cpu.push(self.bus, f)?;
+                Ok(StepDone::Done)
+            }
+            0x9d => {
+                let f = self.cpu.pop(self.bus)?;
+                // Privilege-sensitive bits are forced.
+                self.cpu.rflags = (f & !(IOPL | VM | RF)) | 0x2 | (self.cpu.rflags & 0x3000 & 0); // IOPL cleared (ring 0)
+                Ok(StepDone::Done)
+            }
+            // ---- SAHF/LAHF ----
+            0x9e => {
+                let ah = (self.cpu.regs[0] >> 8) & 0xff;
+                let mut f = self.cpu.rflags & !(CF | PF | AF | ZF | SF);
+                if ah & 1 != 0 { f |= CF; }
+                if ah & 4 != 0 { f |= PF; }
+                if ah & 0x10 != 0 { f |= AF; }
+                if ah & 0x40 != 0 { f |= ZF; }
+                if ah & 0x80 != 0 { f |= SF; }
+                self.cpu.rflags = f;
+                Ok(StepDone::Done)
+            }
+            0x9f => {
+                let mut ah = 0u64;
+                let f = self.cpu.rflags;
+                if f & CF != 0 { ah |= 1; }
+                if f & PF != 0 { ah |= 4; }
+                if f & AF != 0 { ah |= 0x10; }
+                if f & ZF != 0 { ah |= 0x40; }
+                if f & SF != 0 { ah |= 0x80; }
+                ah |= 0x2;
+                self.cpu.regs[0] = (self.cpu.regs[0] & !0xff00) | (ah << 8);
+                Ok(StepDone::Done)
+            }
+            // ---- MOV r8, imm8 / MOV r, imm ----
+            0xb0..=0xb7 => {
+                let r = (op - 0xb0) | if p.rex & 1 != 0 { 8 } else { 0 };
+                let v = self.fetch8()? as u64;
+                self.put_r(r, Sz::B, v, has_rex);
+                Ok(StepDone::Done)
+            }
+            0xb8..=0xbf => {
+                let r = (op - 0xb8) | if p.rex & 1 != 0 { 8 } else { 0 };
+                let imm_sz = if sz == Sz::Q { 8 } else if sz == Sz::W { 2 } else { 4 };
+                let v = self.fetch(imm_sz)?;
+                self.set_reg(r, sz, v);
+                Ok(StepDone::Done)
+            }
+            // ---- MOV r/m, imm ----
+            0xc6 | 0xc7 => {
+                let osz = if op == 0xc6 { Sz::B } else { sz };
+                let (va, _reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let v = self.imm(osz, true)?;
+                self.write_operand(va, rm, osz, v, has_rex)?;
+                Ok(StepDone::Done)
+            }
+            // ---- shifts by immediate ----
+            0xc0 | 0xc1 => {
+                let osz = if op == 0xc0 { Sz::B } else { sz };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let cnt = self.fetch8()? as u64;
+                let v = self.read_operand(va, rm, osz, has_rex)?;
+                let r = self.shift(reg & 7, v, cnt, osz);
+                self.write_operand(va, rm, osz, r, has_rex)?;
+                Ok(StepDone::Done)
+            }
+            0xd0 | 0xd1 | 0xd2 | 0xd3 => {
+                let osz = if op == 0xd0 || op == 0xd2 { Sz::B } else { sz };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let cnt = if op == 0xd0 || op == 0xd1 { 1 } else { self.reg(1, Sz::B) };
+                let v = self.read_operand(va, rm, osz, has_rex)?;
+                let r = self.shift(reg & 7, v, cnt, osz);
+                self.write_operand(va, rm, osz, r, has_rex)?;
+                Ok(StepDone::Done)
+            }
+            // ---- RET / RET imm16 ----
+            0xc2 | 0xc3 => {
+                let imm = if op == 0xc2 { self.fetch(2)? } else { 0 };
+                let target = self.cpu.pop(self.bus)?;
+                if self.long() {
+                    self.cpu.rip = target;
+                } else {
+                    self.cpu.rip = target & 0xffff_ffff;
+                }
+                if imm != 0 {
+                    if self.long() {
+                        self.cpu.regs[RSP] = self.cpu.regs[RSP].wrapping_add(imm);
+                    } else {
+                        self.cpu.regs[RSP] = (self.cpu.regs[RSP] as u32).wrapping_add(imm as u32) as u64;
+                    }
+                }
+                self.check_ret_irq_shadow();
+                Ok(StepDone::Done)
+            }
+            // ---- RETF / RETFQ ----
+            0xca | 0xcb => {
+                let imm = if op == 0xca { self.fetch(2)? } else { 0 };
+                if self.long() {
+                    // 64-bit far return: pop RIP (8), CS (8), load CS descriptor, set L bit.
+                    let rsp = self.cpu.regs[RSP];
+                    let target = self.cpu.read_seg(self.bus, SS, rsp, 8)?;
+                    let sel = self.cpu.read_seg(self.bus, SS, rsp + 8, 8)? as u16;
+                    self.cpu.regs[RSP] = rsp.wrapping_add(16);
+                    self.cpu.load_seg(self.bus, CS, sel)?;
+                    self.cpu.rip = target;
+                    if imm != 0 {
+                        self.cpu.regs[RSP] = self.cpu.regs[RSP].wrapping_add(imm);
+                    }
+                } else {
+                    let target = self.cpu.pop(self.bus)?;
+                    let sel = self.cpu.pop(self.bus)? as u16;
+                    self.cpu.rip = target & 0xffff_ffff;
+                    self.cpu.load_seg(self.bus, CS, sel)?;
+                    if imm != 0 {
+                        self.cpu.regs[RSP] = self.cpu.regs[RSP].wrapping_add(imm);
+                    }
+                }
+                Ok(StepDone::Done)
+            }
+            // ---- INT imm8 / INT3 / INTO ----
+            0xcc => {
+                self.cpu.deliver(self.bus, EX_BP, None, false)?;
+                Ok(StepDone::Done)
+            }
+            0xcd => {
+                let v = self.fetch8()?;
+                self.cpu.deliver(self.bus, v, None, false)?;
+                Ok(StepDone::Done)
+            }
+            0xce => {
+                if self.cpu.rflags & OF != 0 {
+                    self.cpu.deliver(self.bus, EX_OF, None, false)?;
+                }
+                Ok(StepDone::Done)
+            }
+            0xcf => {
+                // IRET/IRETQ
+                let is64 = self.long() && self.cpu.cs.attr & (1 << 13) != 0;
+                let (rip, cs, f) = if is64 {
+                    let rip = self.cpu.pop(self.bus)?;
+                    let cs = self.cpu.pop(self.bus)? as u16;
+                    let f = self.cpu.pop(self.bus)?;
+                    // skip RSP/SS popped when returning to same privilege
+                    (rip, cs, f)
+                } else {
+                    let rip = self.cpu.pop(self.bus)?;
+                    let cs = self.cpu.pop(self.bus)? as u16;
+                    let f = self.cpu.pop(self.bus)?;
+                    (rip, cs, f)
+                };
+                if self.cpu.protected_mode() {
+                    self.cpu.load_seg(self.bus, CS, cs)?;
+                } else {
+                    self.cpu.cs_sel = cs;
+                    self.cpu.cs.base = (cs as u64) << 4;
+                }
+                self.cpu.rip = if is64 { rip } else { rip & 0xffff_ffff };
+                self.cpu.rflags = (f & !(VM | RF)) | 0x2;
+                Ok(StepDone::Done)
+            }
+            // ---- CALL rel32 ----
+            0xe8 => {
+                let rel = if self.cpu.code_mode16() && !p.p66 { self.s16()? } else { self.s32()? };
+                let next = self.cpu.rip;
+                self.cpu.push(self.bus, next)?;
+                self.jmp_rel(rel);
+                Ok(StepDone::Done)
+            }
+            // ---- JMP rel ----
+            0xe9 => {
+                let rel = if self.cpu.code_mode16() && !p.p66 { self.s16()? } else { self.s32()? };
+                self.jmp_rel(rel);
+                Ok(StepDone::Done)
+            }
+            0xeb => {
+                let rel = self.s8()?;
+                self.jmp_rel(rel);
+                Ok(StepDone::Done)
+            }
+            // ---- Jcc rel8 ----
+            0x70..=0x7f => {
+                let rel = self.s8()?;
+                if self.cond(op & 15) {
+                    self.jmp_rel(rel);
+                }
+                Ok(StepDone::Done)
+            }
+            // ---- Jcc rel32 (0F 8x handled in exec_0f) ----
+            // ---- LOOP/JRCXZ ----
+            0xe0..=0xe3 => {
+                let rel = self.s8()?;
+                let taken = match op {
+                    0xe0 => {
+                        let c = self.counter_add(-1);
+                        c != 0 && self.cpu.rflags & ZF == 0
+                    }
+                    0xe1 => {
+                        let c = self.counter_add(-1);
+                        c != 0 && self.cpu.rflags & ZF != 0
+                    }
+                    0xe2 => {
+                        let c = self.counter_add(-1);
+                        c != 0
+                    }
+                    _ => self.counter_get() == 0,
+                };
+                if taken {
+                    self.jmp_rel(rel);
+                }
+                Ok(StepDone::Done)
+            }
+            // ---- Group 1 ALU r/m, imm ----
+            0x80 | 0x81 | 0x83 => {
+                let osz = if op == 0x80 { Sz::B } else { sz };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let imm = if op == 0x83 {
+                    (self.s8()? as u64) & mask_or_all(osz)
+                } else if op == 0x81 && osz == Sz::Q {
+                    self.fetch(4)? as u32 as i32 as i64 as u64
+                } else {
+                    self.imm(osz, false)?
+                };
+                let a = self.read_operand(va, rm, osz, has_rex)?;
+                let opn = reg & 7;
+                let r = self.alu(opn, a, imm, osz);
+                if opn != 7 {
+                    self.write_operand(va, rm, osz, r, has_rex)?;
+                }
+                Ok(StepDone::Done)
+            }
+            // ---- TEST r/m, r and r/m, imm ----
+            0x84 | 0x85 => {
+                let osz = if op == 0x84 { Sz::B } else { sz };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let a = self.read_operand(va, rm, osz, has_rex)?;
+                let b = self.get_r(reg, osz, has_rex);
+                self.alu(4, a, b, osz);
+                Ok(StepDone::Done)
+            }
+            0xf6 | 0xf7 => {
+                let osz = if op == 0xf6 { Sz::B } else { sz };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let opn = reg & 7;
+                let imm = if opn == 0 || opn == 1 { Some(self.imm(osz, false)?) } else { None };
+                let a = self.read_operand(va, rm, osz, has_rex)?;
+                match opn {
+                    0 | 1 => {
+                        let imm = imm.unwrap_or(0);
+                        self.alu(4, a, imm, osz);
+                    }
+                    2 => {
+                        let r = Self::zx(!a, osz);
+                        self.write_operand(va, rm, osz, r, has_rex)?;
+                    }
+                    3 => {
+                        let r = self.alu(5, 0, a, osz);
+                        self.write_operand(va, rm, osz, r, has_rex)?;
+                    }
+                    4 => {
+                        // MUL
+                        let (hi, lo) = self.mul_unsigned(a, self.reg(0, osz), osz);
+                        self.setf(CF, hi != 0);
+                        self.setf(OF, hi != 0);
+                        self.set_rm(0, osz, lo);
+                        if osz != Sz::B {
+                            self.set_reg(2, osz, hi);
+                        } else {
+                            self.regs_set_ah(hi as u8);
+                        }
+                    }
+                    5 => {
+                        // IMUL
+                        let (hi, lo) = self.mul_signed(a, self.reg(0, osz), osz);
+                        let ov = hi != (if (lo as i64) < 0 { !0u64 } else { 0 }) & if osz == Sz::Q { u64::MAX } else { mask_or_all(Sz::D) };
+                        self.setf(CF, ov);
+                        self.setf(OF, ov);
+                        self.set_rm(0, osz, lo);
+                        if osz != Sz::B {
+                            self.set_reg(2, osz, hi);
+                        } else {
+                            self.regs_set_ah(hi as u8);
+                        }
+                    }
+                    6 => {
+                        // DIV
+                        self.div(a, self.reg(0, osz), osz, false)?;
+                    }
+                    7 => {
+                        // IDIV
+                        self.div(a, self.reg(0, osz), osz, true)?;
+                    }
+                    _ => return Err(Stop::Exception { vector: EX_UD, error_code: None }),
+                }
+                Ok(StepDone::Done)
+            }
+            // ---- INC/DEC r/m8 ----
+            0xfe | 0xff => {
+                let osz = if op == 0xfe { Sz::B } else { sz };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                match reg & 7 {
+                    0 => {
+                        let a = self.read_operand(va, rm, osz, has_rex)?;
+                        let cf = self.cpu.rflags & CF;
+                        let r = self.alu(0, a, 1, osz);
+                        self.cpu.rflags = (self.cpu.rflags & !CF) | cf;
+                        self.write_operand(va, rm, osz, r, has_rex)?;
+                        Ok(StepDone::Done)
+                    }
+                    1 => {
+                        let a = self.read_operand(va, rm, osz, has_rex)?;
+                        let cf = self.cpu.rflags & CF;
+                        let r = self.alu(5, a, 1, osz);
+                        self.cpu.rflags = (self.cpu.rflags & !CF) | cf;
+                        self.write_operand(va, rm, osz, r, has_rex)?;
+                        Ok(StepDone::Done)
+                    }
+                    2 => {
+                        // CALL r/m64
+                        let target = self.read_operand(va, rm, if self.long() { Sz::Q } else { Sz::D }, has_rex)?;
+                        let next = self.cpu.rip;
+                        self.cpu.push(self.bus, next)?;
+                        self.cpu.rip = if self.long() { target } else { target & 0xffff_ffff };
+                        Ok(StepDone::Done)
+                    }
+                    4 => {
+                        // JMP r/m
+                        let target = self.read_operand(va, rm, if self.long() { Sz::Q } else { Sz::D }, has_rex)?;
+                        self.cpu.rip = if self.long() { target } else { target & 0xffff_ffff };
+                        Ok(StepDone::Done)
+                    }
+                    6 => {
+                        // PUSH r/m
+                        let v = self.read_operand(va, rm, if self.long() { Sz::Q } else { Sz::D }, has_rex)?;
+                        self.cpu.push(self.bus, v)?;
+                        Ok(StepDone::Done)
+                    }
+                    _ => Err(Stop::Exception { vector: EX_UD, error_code: None }),
+                }
+            }
+            // ---- IN/OUT ----
+            0xe4 | 0xe5 => {
+                let port = self.fetch8()? as u16;
+                let osz = if op == 0xe4 { Sz::B } else { sz };
+                let v = self.bus.pio_in(port, osz.bytes())?;
+                self.set_rm(0, osz, v);
+                Ok(StepDone::Done)
+            }
+            0xec | 0xed => {
+                let port = self.reg(2, Sz::W) as u16;
+                let osz = if op == 0xec { Sz::B } else { sz };
+                let v = self.bus.pio_in(port, osz.bytes())?;
+                self.set_rm(0, osz, v);
+                Ok(StepDone::Done)
+            }
+            0xe6 | 0xe7 => {
+                let port = self.fetch8()? as u16;
+                let osz = if op == 0xe6 { Sz::B } else { sz };
+                let v = self.reg(0, osz);
+                self.bus.pio_out(port, osz.bytes(), v)?;
+                Ok(StepDone::Done)
+            }
+            0xee | 0xef => {
+                let port = self.reg(2, Sz::W) as u16;
+                let osz = if op == 0xee { Sz::B } else { sz };
+                let v = self.reg(0, osz);
+                self.bus.pio_out(port, osz.bytes(), v)?;
+                Ok(StepDone::Done)
+            }
+            // ---- INSB/INSW/INSD and OUTSB/OUTSW/OUTSD ----
+            0x6c | 0x6d => {
+                let osz = if op == 0x6c { Sz::B } else { sz };
+                let port = self.reg(2, Sz::W) as u16;
+                let cnt = self.rep_count(p);
+                self.rep_io(p, cnt, |this, _| {
+                    let v = this.bus.pio_in(port, osz.bytes())?;
+                    let rdi = this.addr_reg(RDI, p);
+                    this.cpu.write_seg(this.bus, ES, rdi, osz.bytes(), v)?;
+                    let step = osz.bytes() as i64 * this.dir();
+                    this.set_addr_reg(RDI, p, rdi.wrapping_add(step as u64));
+                    Ok(())
+                })?;
+                Ok(StepDone::Done)
+            }
+            0x6e | 0x6f => {
+                let osz = if op == 0x6e { Sz::B } else { sz };
+                let port = self.reg(2, Sz::W) as u16;
+                let cnt = self.rep_count(p);
+                self.rep_io(p, cnt, |this, _| {
+                    let rsi = this.addr_reg(RSI, p);
+                    let v = this.cpu.read_seg(this.bus, DS, rsi, osz.bytes())?;
+                    this.bus.pio_out(port, osz.bytes(), v)?;
+                    let step = osz.bytes() as i64 * this.dir();
+                    this.set_addr_reg(RSI, p, rsi.wrapping_add(step as u64));
+                    Ok(())
+                })?;
+                Ok(StepDone::Done)
+            }
+            // ---- TEST AL, imm8 / TEST rAX, imm ----
+            0xa8 | 0xa9 => {
+                let osz = if op == 0xa8 { Sz::B } else { sz };
+                let imm = self.imm(osz, false)?;
+                let a = if op == 0xa8 { self.get_r(0, Sz::B, has_rex) } else { self.reg(0, osz) };
+                self.alu(4, a, imm, osz);
+                Ok(StepDone::Done)
+            }
+            // ---- MOV AL/rAX, moffs and reverse ----
+            0xa0..=0xa3 => {
+                // MOV AL/rAX, moffs and reverse
+                let addr_sz = if self.long() { 8 } else { 4 };
+                let moffs = self.fetch(addr_sz)?;
+                let va = moffs.wrapping_add(self.seg_base(p)?);
+                let osz = if op == 0xa0 || op == 0xa2 { Sz::B } else { sz };
+                if op == 0xa0 || op == 0xa1 {
+                    let v = self.cpu.read_linear(self.bus, va, osz.bytes())?;
+                    self.set_rm(0, osz, v);
+                } else {
+                    let v = self.reg(0, osz);
+                    self.cpu.write_linear(self.bus, va, osz.bytes(), v)?;
+                }
+                Ok(StepDone::Done)
+            }
+            0xa4 | 0xa5 => {
+                let osz = if op == 0xa4 { Sz::B } else { sz };
+                let cnt = self.rep_count(p);
+                self.rep_io(p, cnt, |this, _| {
+                    let rsi = this.addr_reg(RSI, p);
+                    let rdi = this.addr_reg(RDI, p);
+                    let v = this.cpu.read_seg(this.bus, DS, rsi, osz.bytes())?;
+                    this.cpu.write_seg(this.bus, ES, rdi, osz.bytes(), v)?;
+                    let step = osz.bytes() as i64 * this.dir();
+                    this.set_addr_reg(RSI, p, rsi.wrapping_add(step as u64));
+                    this.set_addr_reg(RDI, p, rdi.wrapping_add(step as u64));
+                    Ok(())
+                })?;
+                Ok(StepDone::Done)
+            }
+            0xa6 | 0xa7 => {
+                let osz = if op == 0xa6 { Sz::B } else { sz };
+                let cnt = self.rep_count(p);
+                self.rep_io(p, cnt, |this, _| {
+                    let rsi = this.addr_reg(RSI, p);
+                    let rdi = this.addr_reg(RDI, p);
+                    let a = this.cpu.read_seg(this.bus, DS, rsi, osz.bytes())?;
+                    let b = this.cpu.read_seg(this.bus, ES, rdi, osz.bytes())?;
+                    this.alu(7, a, b, osz);
+                    let step = osz.bytes() as i64 * this.dir();
+                    this.set_addr_reg(RSI, p, rsi.wrapping_add(step as u64));
+                    this.set_addr_reg(RDI, p, rdi.wrapping_add(step as u64));
+                    Ok(())
+                })?;
+                Ok(StepDone::Done)
+            }
+            0xaa | 0xab => {
+                let osz = if op == 0xaa { Sz::B } else { sz };
+                let cnt = self.rep_count(p);
+                let v = self.reg(0, osz);
+                self.rep_io(p, cnt, |this, _| {
+                    let rdi = this.addr_reg(RDI, p);
+                    this.cpu.write_seg(this.bus, ES, rdi, osz.bytes(), v)?;
+                    let step = osz.bytes() as i64 * this.dir();
+                    this.set_addr_reg(RDI, p, rdi.wrapping_add(step as u64));
+                    Ok(())
+                })?;
+                Ok(StepDone::Done)
+            }
+            0xac | 0xad => {
+                let osz = if op == 0xac { Sz::B } else { sz };
+                let cnt = self.rep_count(p);
+                self.rep_io(p, cnt, |this, _| {
+                    let rsi = this.addr_reg(RSI, p);
+                    let v = this.cpu.read_seg(this.bus, DS, rsi, osz.bytes())?;
+                    this.set_rm(0, osz, v);
+                    let step = osz.bytes() as i64 * this.dir();
+                    this.set_addr_reg(RSI, p, rsi.wrapping_add(step as u64));
+                    Ok(())
+                })?;
+                Ok(StepDone::Done)
+            }
+            0xae | 0xaf => {
+                let osz = if op == 0xae { Sz::B } else { sz };
+                let cnt = self.rep_count(p);
+                let a = self.reg(0, osz);
+                self.rep_io(p, cnt, |this, _| {
+                    let rdi = this.addr_reg(RDI, p);
+                    let b = this.cpu.read_seg(this.bus, ES, rdi, osz.bytes())?;
+                    this.alu(7, a, b, osz);
+                    let step = osz.bytes() as i64 * this.dir();
+                    this.set_addr_reg(RDI, p, rdi.wrapping_add(step as u64));
+                    Ok(())
+                })?;
+                Ok(StepDone::Done)
+            }
+            // ---- LEAVE ----
+            0xc9 => {
+                let rsp = if self.long() { self.cpu.regs[RBP] } else { self.cpu.regs[RBP] as u32 as u64 };
+                if self.long() {
+                    self.cpu.regs[RSP] = rsp;
+                    let v = self.cpu.pop(self.bus)?;
+                    self.cpu.regs[RBP] = v;
+                } else {
+                    self.cpu.regs[RSP] = rsp;
+                    let osz = if p.p66 { Sz::W } else { Sz::D };
+                    let v = self.cpu.pop(self.bus)?;
+                    self.set_reg(RBP as u8, osz, v);
+                }
+                Ok(StepDone::Done)
+            }
+            // ---- ENTER ----
+            0xc8 => {
+                let frame = self.fetch(2)?;
+                let level = self.fetch8()? & 0x1f;
+                self.cpu.push(self.bus, self.cpu.regs[RBP])?;
+                let mut frame_ptr = if self.long() { self.cpu.regs[RSP] } else { self.cpu.regs[RSP] as u32 as u64 };
+                for _ in 0..level {
+                    let rbp = if self.long() { self.cpu.regs[RBP] } else { self.cpu.regs[RBP] as u32 as u64 };
+                    frame_ptr = frame_ptr.wrapping_sub(if self.long() { 8 } else { 4 });
+                    let v = self.cpu.read_seg(self.bus, SS, frame_ptr, if self.long() { 8 } else { 4 })?;
+                    let _ = rbp;
+                    self.cpu.write_seg(self.bus, SS, frame_ptr, if self.long() { 8 } else { 4 }, v)?;
+                }
+                self.cpu.push(self.bus, frame_ptr)?;
+                if self.long() {
+                    self.cpu.regs[RBP] = self.cpu.regs[RSP];
+                    self.cpu.regs[RSP] = self.cpu.regs[RSP].wrapping_sub(frame);
+                } else {
+                    let osz = if p.p66 { Sz::W } else { Sz::D };
+                    let rbp_new = self.cpu.regs[RSP] as u32 as u64;
+                    self.set_reg(RBP as u8, osz, rbp_new);
+                    let sp = self.cpu.regs[RSP] as u32 as u64;
+                    self.cpu.regs[RSP] = (sp.wrapping_sub(frame)) & 0xffff_ffff;
+                }
+                Ok(StepDone::Done)
+            }
+            // ---- XCHG r/m, r ----
+            0x86 | 0x87 => {
+                let osz = if op == 0x86 { Sz::B } else { sz };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let a = self.read_operand(va, rm, osz, has_rex)?;
+                let b = self.get_r(reg, osz, has_rex);
+                self.write_operand(va, rm, osz, b, has_rex)?;
+                self.put_r(reg, osz, a, has_rex);
+                Ok(StepDone::Done)
+            }
+            // ---- Flag manipulation ----
+            0xf8 => {
+                self.setf(CF, false);
+                Ok(StepDone::Done)
+            }
+            0xf9 => {
+                self.setf(CF, true);
+                Ok(StepDone::Done)
+            }
+            0xf5 => {
+                self.setf(CF, self.cpu.rflags & CF == 0);
+                Ok(StepDone::Done)
+            }
+            0xfc => {
+                self.setf(DF, false);
+                Ok(StepDone::Done)
+            }
+            0xfd => {
+                self.setf(DF, true);
+                Ok(StepDone::Done)
+            }
+            // ---- CLI/STI ----
+            0xfa => {
+                self.setf(IF, false);
+                Ok(StepDone::Done)
+            }
+            0xfb => {
+                self.setf(IF, true);
+                self.cpu.inhibit_irq = true;
+                Ok(StepDone::Done)
+            }
+            // ---- HLT ----
+            0xf4 => {
+                self.cpu.halted = true;
+                self.cpu.mp_state = crate::hv::MP_STATE_HALTED;
+                Ok(StepDone::Halt)
+            }
+            // ---- CMC/CLC/STC/CLD/STD done; WAIT/NOP ----
+            0x9b => Ok(StepDone::Done),
+            _ => {
+                // Unsupported instruction: #UD at the current RIP.
+                if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+                    eprintln!("[x86-tcg] UD op={:#x} rip={:#x} rex={:#x} p66={} rep={:#x}", op, self.cpu.rip, p.rex, p.p66, p.rep);
+                    eprintln!("[x86-tcg] ring {}", ring_dump());
+                }
+                Err(Stop::Exception { vector: EX_UD, error_code: None })
+            }
+        }
+    }
+
+    fn s16(&mut self) -> Result<i64, Stop> {
+        Ok(self.fetch(2)? as u16 as i16 as i64)
+    }
+
+    fn dir(&self) -> i64 {
+        if self.cpu.rflags & DF != 0 {
+            -1
+        } else {
+            1
+        }
+    }
+
+    fn rep_count(&self, p: &Prefix) -> u64 {
+        if p.rep == 0 {
+            1
+        } else if self.long() {
+            self.cpu.regs[RCX]
+        } else {
+            self.cpu.regs[RCX] & 0xffff_ffff
+        }
+    }
+
+    fn rep_io(&mut self, p: &Prefix, cnt: u64, mut f: impl FnMut(&mut Self, u64) -> Result<(), Stop>) -> Result<(), Stop> {
+        if p.rep == 0 {
+            return f(self, 0);
+        }
+        let mut c = cnt;
+        while c > 0 {
+            if let Err(Stop::Io(req)) = f(self, c) {
+                // Save the remaining count so the replay resumes correctly.
+                if self.long() {
+                    self.cpu.regs[RCX] = c;
+                } else {
+                    self.cpu.regs[RCX] = (self.cpu.regs[RCX] & !0xffff_ffff) | (c & 0xffff_ffff);
+                }
+                self.cpu.rip = self.cpu.rip.wrapping_sub(0); // rip already advanced past prefixes+opcode
+                // The instruction was decoded with prefixes; resetting RIP must be done by caller.
+                return Err(Stop::Io(req));
+            }
+            if p.rep == 0xf3 && (0xa6..=0xa7).contains(&0) {
+                // handled elsewhere
+            }
+            c -= 1;
+            if p.rep == 0xf2 || p.rep == 0xf3 {
+                // For SCAS/CMPS the repeat condition depends on ZF; handled in caller-specific way.
+            }
+        }
+        if self.long() {
+            self.cpu.regs[RCX] = 0;
+        } else {
+            self.cpu.regs[RCX] &= !0xffff_ffff;
+        }
+        Ok(())
+    }
+
+    fn addr_reg(&self, r: usize, p: &Prefix) -> u64 {
+        if self.long() && !p.p67 {
+            self.cpu.regs[r]
+        } else {
+            self.cpu.regs[r] & 0xffff_ffff
+        }
+    }
+
+    fn set_addr_reg(&mut self, r: usize, p: &Prefix, v: u64) {
+        if self.long() && !p.p67 {
+            self.cpu.regs[r] = v;
+        } else {
+            self.cpu.regs[r] = (self.cpu.regs[r] & !0xffff_ffff) | (v & 0xffff_ffff);
+        }
+    }
+
+    fn counter_get(&self) -> u64 {
+        if self.long() {
+            self.cpu.regs[RCX]
+        } else {
+            self.cpu.regs[RCX] & 0xffff_ffff
+        }
+    }
+
+    fn counter_add(&mut self, d: i64) -> u64 {
+        if self.long() {
+            self.cpu.regs[RCX] = self.cpu.regs[RCX].wrapping_add(d as u64);
+            self.cpu.regs[RCX]
+        } else {
+            let v = (self.cpu.regs[RCX] as u32).wrapping_add(d as u32);
+            self.cpu.regs[RCX] = v as u64;
+            v as u64
+        }
+    }
+
+    fn set_rm(&mut self, r: usize, sz: Sz, v: u64) {
+        match sz {
+            Sz::Q => self.cpu.regs[r] = v,
+            Sz::D => self.cpu.regs[r] = v & 0xffff_ffff,
+            Sz::W => self.cpu.regs[r] = (self.cpu.regs[r] & !0xffff) | (v & 0xffff),
+            Sz::B => self.cpu.regs[r] = (self.cpu.regs[r] & !0xff) | (v & 0xff),
+        }
+    }
+
+    fn regs_set_ah(&mut self, v: u8) {
+        self.cpu.regs[0] = (self.cpu.regs[0] & !0xff00) | ((v as u64) << 8);
+    }
+
+    fn mul_unsigned(&self, a: u64, b: u64, sz: Sz) -> (u64, u64) {
+        match sz {
+            Sz::B => {
+                let r = (a as u8 as u16) * (b as u8 as u16);
+                ((r >> 8) as u64, (r & 0xff) as u64)
+            }
+            Sz::W => {
+                let r = (a as u16 as u32) * (b as u16 as u32);
+                ((r >> 16) as u64, (r & 0xffff) as u64)
+            }
+            Sz::D => {
+                let r = (a as u32 as u64) * (b as u32 as u64);
+                (r >> 32, r & 0xffff_ffff)
+            }
+            Sz::Q => {
+                let r = (a as u128) * (b as u128);
+                ((r >> 64) as u64, r as u64)
+            }
+        }
+    }
+
+    fn mul_signed(&self, a: u64, b: u64, sz: Sz) -> (u64, u64) {
+        match sz {
+            Sz::B => {
+                let r = (a as i8 as i16) * (b as i8 as i16);
+                ((r >> 8) as u8 as u64, (r & 0xff) as u64)
+            }
+            Sz::W => {
+                let r = (a as i16 as i32) * (b as i16 as i32);
+                ((r >> 16) as u16 as u64, (r & 0xffff) as u64)
+            }
+            Sz::D => {
+                let r = (a as i32 as i64) * (b as i32 as i64);
+                ((r >> 32) as u32 as u64, (r & 0xffff_ffff) as u64)
+            }
+            Sz::Q => {
+                let r = (a as i64 as i128) * (b as i64 as i128);
+                ((r >> 64) as u64, r as u64)
+            }
+        }
+    }
+
+    fn div(&mut self, divisor: u64, dividend: u64, sz: Sz, signed: bool) -> Result<(), Stop> {
+        if divisor == 0 {
+            return Err(Stop::Exception { vector: EX_DE, error_code: None });
+        }
+        let hi = self.reg(2, sz);
+        match sz {
+            Sz::B => {
+                let num = ((hi as u16) << 8) | (dividend as u8 as u16);
+                let (q, r) = if signed {
+                    let n = num as i16;
+                    let d = divisor as i8 as i16;
+                    let q = n / d;
+                    let r = n % d;
+                    if q > 127 || q < -128 {
+                        return Err(Stop::Exception { vector: EX_DE, error_code: None });
+                    }
+                    (q as u16, r as u16)
+                } else {
+                    if num / divisor as u16 > 0xff {
+                        return Err(Stop::Exception { vector: EX_DE, error_code: None });
+                    }
+                    (num / divisor as u16, num % divisor as u16)
+                };
+                self.cpu.regs[0] = (self.cpu.regs[0] & !0xffff) | ((r as u64) << 8) | (q as u64 & 0xff);
+            }
+            Sz::W => {
+                let num = ((hi as u32) << 16) | (dividend as u16 as u32);
+                let (q, r) = if signed {
+                    let n = num as i32;
+                    let d = divisor as i16 as i32;
+                    let q = n / d;
+                    let r = n % d;
+                    if q > 0x7fff || q < -0x8000 {
+                        return Err(Stop::Exception { vector: EX_DE, error_code: None });
+                    }
+                    (q as u32, r as u32)
+                } else {
+                    if num / divisor as u32 > 0xffff {
+                        return Err(Stop::Exception { vector: EX_DE, error_code: None });
+                    }
+                    (num / divisor as u32, num % divisor as u32)
+                };
+                self.set_reg(0, Sz::W, q as u64);
+                self.set_reg(2, Sz::W, r as u64);
+            }
+            Sz::D => {
+                let num = ((hi as u64) << 32) | (dividend as u32 as u64);
+                let (q, r) = if signed {
+                    let n = num as i64;
+                    let d = divisor as i32 as i64;
+                    let q = n.checked_div(d).ok_or(Stop::Exception { vector: EX_DE, error_code: None })?;
+                    let r = n % d;
+                    if q > i32::MAX as i64 || q < i32::MIN as i64 {
+                        return Err(Stop::Exception { vector: EX_DE, error_code: None });
+                    }
+                    (q as u64, r as u64)
+                } else {
+                    if (num as u128) / (divisor as u32 as u128) > u32::MAX as u128 {
+                        return Err(Stop::Exception { vector: EX_DE, error_code: None });
+                    }
+                    ((num as u128 / divisor as u32 as u128) as u64, (num as u128 % divisor as u32 as u128) as u64)
+                };
+                self.set_reg(0, Sz::D, q);
+                self.set_reg(2, Sz::D, r);
+            }
+            Sz::Q => {
+                let (q, r) = if signed {
+                    if dividend == i64::MIN as u64 && divisor == (-1i64) as u64 {
+                        return Err(Stop::Exception { vector: EX_DE, error_code: None });
+                    }
+                    let n = dividend as i64 as i128;
+                    let d = divisor as i64 as i128;
+                    let q = n / d;
+                    let r = n % d;
+                    if q > i64::MAX as i128 || q < i64::MIN as i128 {
+                        return Err(Stop::Exception { vector: EX_DE, error_code: None });
+                    }
+                    (q as i64 as u64, r as i64 as u64)
+                } else {
+                    let num = ((hi as u128) << 64) | (dividend as u128);
+                    let d = divisor as u128;
+                    if num / d > u64::MAX as u128 {
+                        return Err(Stop::Exception { vector: EX_DE, error_code: None });
+                    }
+                    ((num / d) as u64, (num % d) as u64)
+                };
+                self.cpu.regs[0] = q;
+                self.cpu.regs[2] = r;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_ret_irq_shadow(&mut self) {
+        self.cpu.inhibit_irq = false;
+    }
+
+    // ---- 0F opcodes ---------------------------------------------------------------------
+
+    fn exec_0f(&mut self, p: &mut Prefix) -> Result<StepDone, Stop> {
+        let op2 = self.fetch8()?;
+        let sz = self.default_sz(p);
+        let has_rex = p.rex != 0;
+        match op2 {
+            // SYSCALL
+            0x05 => {
+                self.do_syscall();
+                Ok(StepDone::Done)
+            }
+            // SYSRET
+            0x07 => {
+                self.do_sysret();
+                Ok(StepDone::Done)
+            }
+            // CLTS
+            0x06 => {
+                self.cpu.cr0 &= !CR0_TS;
+                Ok(StepDone::Done)
+            }
+            // WRMSR / RDMSR
+            0x30 => {
+                let idx = self.reg(1, Sz::D) as u32;
+                let val = (self.reg(2, Sz::D) << 32) | self.reg(0, Sz::D);
+                self.cpu.set_msr(idx, val, self.now_ns).map_err(|_| Stop::Exception { vector: EX_GP, error_code: None })?;
+                Ok(StepDone::Done)
+            }
+            0x32 => {
+                let idx = self.reg(1, Sz::D) as u32;
+                match self.cpu.get_msr(idx, self.now_ns) {
+                    Some(v) => {
+                        self.set_reg(0, Sz::D, v & 0xffff_ffff);
+                        self.set_reg(2, Sz::D, v >> 32);
+                    }
+                    None => {
+                        self.set_reg(0, Sz::D, 0);
+                        self.set_reg(2, Sz::D, 0);
+                    }
+                }
+                Ok(StepDone::Done)
+            }
+            // RDTSC
+            0x31 => {
+                let t = self.cpu.now_tsc(self.now_ns);
+                self.set_reg(0, Sz::D, t & 0xffff_ffff);
+                self.set_reg(2, Sz::D, t >> 32);
+                Ok(StepDone::Done)
+            }
+            // CPUID
+            0xa2 => {
+                let leaf = self.reg(0, Sz::D) as u32;
+                let sub = self.reg(1, Sz::D) as u32;
+                let [eax, ebx, ecx, edx] = self.cpu.cpuid(leaf, sub);
+                self.set_reg(0, Sz::D, eax as u64);
+                self.set_reg(3, Sz::D, ebx as u64);
+                self.set_reg(1, Sz::D, ecx as u64);
+                self.set_reg(2, Sz::D, edx as u64);
+                Ok(StepDone::Done)
+            }
+            // Jcc rel32
+            0x80..=0x8f => {
+                let rel = self.s32()?;
+                if self.cond(op2 & 15) {
+                    self.jmp_rel(rel);
+                }
+                Ok(StepDone::Done)
+            }
+            // SETcc r/m8
+            0x90..=0x9f => {
+                let (va, _reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let v = if self.cond(op2 & 15) { 1 } else { 0 };
+                self.write_operand(va, rm, Sz::B, v, has_rex)?;
+                Ok(StepDone::Done)
+            }
+            // CMOVcc r, r/m
+            0x40..=0x4f => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let v = self.read_operand(va, rm, sz, has_rex)?;
+                if self.cond(op2 & 15) {
+                    self.set_reg(reg, sz, v);
+                }
+                Ok(StepDone::Done)
+            }
+            // MOVZX r, r/m8 and r/m16
+            0xb6 | 0xb7 => {
+                let src_sz = if op2 == 0xb6 { Sz::B } else { Sz::W };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let v = self.read_operand(va, rm, src_sz, has_rex)?;
+                self.set_reg(reg, sz, v & mask_or_all(src_sz));
+                Ok(StepDone::Done)
+            }
+            // MOVSX r, r/m8 and r/m16
+            0xbe | 0xbf => {
+                let (src_sz, bits) = if op2 == 0xbe { (Sz::B, 8u32) } else { (Sz::W, 16) };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let v = self.read_operand(va, rm, src_sz, has_rex)?;
+                let sv = sign_extend(v, bits) as u64 & mask_or_all(sz);
+                self.set_reg(reg, sz, sv);
+                Ok(StepDone::Done)
+            }
+            // IMUL r, r/m (0F AF)
+            0xaf => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let b = self.read_operand(va, rm, sz, has_rex)?;
+                let a = self.reg(reg, sz);
+                let (hi, lo) = self.mul_signed(a, b, sz);
+                let ov = if sz == Sz::B { hi != 0 } else {
+                    let sign = if (lo as i128) < 0 { true } else { false };
+                    let _ = sign;
+                    !self.mul_fits(a, b, sz)
+                };
+                self.setf(CF, ov);
+                self.setf(OF, ov);
+                self.set_reg(reg, sz, lo);
+                Ok(StepDone::Done)
+            }
+            // BSF/BSR
+            0xbc | 0xbd => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let v = self.read_operand(va, rm, sz, has_rex)? & mask_or_all(sz);
+                if v == 0 {
+                    self.setf(ZF, true);
+                } else {
+                    self.setf(ZF, false);
+                    let bits = sz.bytes() as u32 * 8;
+                    let r = if op2 == 0xbc { v.trailing_zeros() } else { bits - 1 - v.leading_zeros() };
+                    self.set_reg(reg, sz, r as u64);
+                }
+                Ok(StepDone::Done)
+            }
+            // BT/BTS/BTR/BTC r/m, r and imm8
+            0xa3 => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let bit = self.reg(reg, sz) as u32;
+                let a = self.read_operand(va, rm, sz, has_rex)?;
+                self.bit_test(va, rm, sz, a, bit, has_rex, 0)?;
+                Ok(StepDone::Done)
+            }
+            0xab => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let bit = self.reg(reg, sz) as u32;
+                let a = self.read_operand(va, rm, sz, has_rex)?;
+                self.bit_test(va, rm, sz, a, bit, has_rex, 1)?;
+                Ok(StepDone::Done)
+            }
+            0xb3 => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let bit = self.reg(reg, sz) as u32;
+                let a = self.read_operand(va, rm, sz, has_rex)?;
+                self.bit_test(va, rm, sz, a, bit, has_rex, 2)?;
+                Ok(StepDone::Done)
+            }
+            0xbb => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let bit = self.reg(reg, sz) as u32;
+                let a = self.read_operand(va, rm, sz, has_rex)?;
+                self.bit_test(va, rm, sz, a, bit, has_rex, 3)?;
+                Ok(StepDone::Done)
+            }
+            0xba => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let bit = self.fetch8()? as u32;
+                let opn = reg & 7;
+                let a = self.read_operand(va, rm, sz, has_rex)?;
+                match opn {
+                    // BT / BTS / BTR / BTC r/m, imm8
+                    4 => self.bit_test(va, rm, sz, a, bit, has_rex, 0)?,
+                    5 => self.bit_test(va, rm, sz, a, bit, has_rex, 1)?,
+                    6 => self.bit_test(va, rm, sz, a, bit, has_rex, 2)?,
+                    7 => self.bit_test(va, rm, sz, a, bit, has_rex, 3)?,
+                    _ => return Err(Stop::Exception { vector: EX_UD, error_code: None }),
+                }
+                Ok(StepDone::Done)
+            }
+            // BSWAP
+            0xc8..=0xcf => {
+                let r = (op2 - 0xc8) | if p.rex & 1 != 0 { 8 } else { 0 };
+                if sz == Sz::Q {
+                    let v = self.reg(r, Sz::Q).swap_bytes();
+                    self.set_reg(r, Sz::Q, v);
+                } else {
+                    let v = (self.reg(r, Sz::D) as u32).swap_bytes() as u64;
+                    self.set_reg(r, Sz::D, v);
+                }
+                Ok(StepDone::Done)
+            }
+            // XADD
+            0xc0 | 0xc1 => {
+                let osz = if op2 == 0xc0 { Sz::B } else { sz };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let a = self.read_operand(va, rm, osz, has_rex)?;
+                let b = self.get_r(reg, osz, has_rex);
+                let r = self.alu(0, a, b, osz);
+                self.write_operand(va, rm, osz, r, has_rex)?;
+                self.put_r(reg, osz, a, has_rex);
+                Ok(StepDone::Done)
+            }
+            // CMPXCHG
+            0xb0 | 0xb1 => {
+                let osz = if op2 == 0xb0 { Sz::B } else { sz };
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let acc = self.reg(0, osz);
+                let a = self.read_operand(va, rm, osz, has_rex)?;
+                let _ = self.alu(7, acc, a, osz);
+                if acc == a {
+                    let b = self.get_r(reg, osz, has_rex);
+                    self.write_operand(va, rm, osz, b, has_rex)?;
+                } else {
+                    self.set_reg(0, osz, a);
+                }
+                Ok(StepDone::Done)
+            }
+            // SYSENTER
+            0x34 => {
+                self.do_syscall();
+                Ok(StepDone::Done)
+            }
+            // LGDT/LIDT/LMSW/SMSW, plus RDTSCP (0F 01 F9) and SWAPGS (0F 01 F8)
+            0x01 => {
+                let m = self.fetch8()?;
+                if m == 0xf9 {
+                    let t = self.cpu.now_tsc(self.now_ns);
+                    self.set_reg(0, Sz::D, t & 0xffff_ffff);
+                    self.set_reg(2, Sz::D, t >> 32);
+                    self.set_reg(1, Sz::D, self.cpu.msr.tsc_aux);
+                    return Ok(StepDone::Done);
+                }
+                if m == 0xf8 {
+                    std::mem::swap(&mut self.cpu.msr.gs_base, &mut self.cpu.msr.kernel_gs_base);
+                    self.cpu.gs.base = self.cpu.msr.gs_base;
+                    return Ok(StepDone::Done);
+                }
+                let md = m >> 6;
+                let reg = (m >> 3) & 7;
+                let rm = m & 7;
+                let base = self.modrm_rest(md, rm, p)?;
+                match reg {
+                    2 => {
+                        // LGDT: 2-byte limit followed by an 8-byte base (64-bit descriptor table).
+                        let limit = self.cpu.read_linear(self.bus, base, 2)? as u16;
+                        let b = self.cpu.read_linear(self.bus, base + 2, 8)?;
+                        self.cpu.gdtr.base = b;
+                        self.cpu.gdtr.limit = limit;
+                    }
+                    3 => {
+                        // LIDT: same 2-byte limit + 8-byte base layout.
+                        let limit = self.cpu.read_linear(self.bus, base, 2)? as u16;
+                        let b = self.cpu.read_linear(self.bus, base + 2, 8)?;
+                        self.cpu.idtr.base = b;
+                        self.cpu.idtr.limit = limit;
+                    }
+                    6 => {
+                        // LMSW
+                        let v = self.cpu.read_linear(self.bus, base, 2)?;
+                        let cur = self.cpu.cr0 & !0xffff;
+                        self.cpu.cr0 = cur | ((cur & 0) | (v & 0x000f) | 0x10 | (if v & 1 != 0 { CR0_PE } else { 0 }));
+                    }
+                    7 => {
+                        // INVLPG
+                    }
+                    _ => {}
+                }
+                Ok(StepDone::Done)
+            }
+            // MOV to/from CR: 0F 20 /r = MOV r64, CRn; 0F 22 /r = MOV CRn, r64.
+            // The ModRM reg field selects the control register, rm selects the GPR.
+            0x20 | 0x22 => {
+                let m = self.fetch8()?;
+                let cr = ((m >> 3) & 7) | if p.rex & 4 != 0 { 8 } else { 0 };
+                let gpr = (m & 7) | if p.rex & 1 != 0 { 8 } else { 0 };
+                if op2 == 0x22 {
+                    let v = self.reg(gpr, Sz::Q);
+                    self.cpu.write_cr(cr as u8, v)?;
+                } else {
+                    let v = self.cpu.read_cr(cr as u8)?;
+                    self.set_reg(gpr, Sz::Q, v);
+                }
+                Ok(StepDone::Done)
+            }
+            // MOV to/from DR: reg selects the debug register, rm the GPR (DRs read as 0).
+            0x21 | 0x23 => {
+                let m = self.fetch8()?;
+                let gpr = (m & 7) | if p.rex & 1 != 0 { 8 } else { 0 };
+                if op2 == 0x23 {
+                    let v = self.reg(gpr, Sz::Q);
+                    let _ = v;
+                } else {
+                    self.set_reg(gpr, Sz::Q, 0);
+                }
+                Ok(StepDone::Done)
+            }
+            // LSL/LAR (return 0)
+            0x02 | 0x03 => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let _ = self.read_operand(va, rm, Sz::W, has_rex)?;
+                self.set_reg(reg, sz, 0);
+                self.setf(ZF, true);
+                Ok(StepDone::Done)
+            }
+            // NOP with prefix (0F 1F /0), and CET ENDBR64/ENDBR32 (0F 1E FA/FB) as NOP.
+            0x1f => {
+                let _ = self.fetch_ea_rm_index(p)?;
+                Ok(StepDone::Done)
+            }
+            0x1e => {
+                let m = self.fetch8()?;
+                if m == 0xfa || m == 0xfb {
+                    Ok(StepDone::Done)
+                } else {
+                    Err(Stop::Exception { vector: EX_UD, error_code: None })
+                }
+            }
+            // LFENCE/MFENCE/SFENCE (0F AE)
+            0xae => {
+                let _ = self.fetch_ea_rm_index(p)?;
+                Ok(StepDone::Done)
+            }
+            // CLFLUSH / WBINVD
+            0x09 => Ok(StepDone::Done),
+            // UD2
+            0x0b => Err(Stop::Exception { vector: EX_UD, error_code: None }),
+            // SSE: MOVAPS/MOVUPS/MOVDQA/MOVDQU/MOVQ etc. (minimal support: load/store + reg copies)
+            // PXOR, XORPS, MOVSS/MOVSD, ADDSS/SUBSS/MULSS/DIVSS, CVTSI2SS, CVTTSS2SI, UCOMISS
+            0x10 | 0x11 | 0x28 | 0x29 | 0x6f | 0x7f => self.exec_sse_move(op2, p),
+            0x57 => {
+                // XORPS/XORPD
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                if va.is_some() {
+                    let _ = self.cpu.read_linear(self.bus, va.unwrap(), 16);
+                }
+                let src = self.read_xmm(va, rm)?;
+                let dst = self.xmm_get(reg);
+                self.xmm_set(reg, dst ^ src);
+                Ok(StepDone::Done)
+            }
+            0xef => {
+                // PXOR
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let _ = va;
+                let src = self.read_xmm(va, rm)?;
+                let dst = self.xmm_get(reg);
+                self.xmm_set(reg, dst ^ src);
+                Ok(StepDone::Done)
+            }
+            0x6e | 0x7e => {
+                // MOVD/MOVQ xmm, r/m
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                if op2 == 0x6e {
+                    let v = self.read_operand(va, rm, if p.p66 || p.rex & 8 != 0 { Sz::Q } else { Sz::D }, has_rex)?;
+                    self.xmm_set(reg, v as u128);
+                } else {
+                    let v = self.read_xmm(va, rm)?;
+                    self.write_operand(va, rm, Sz::Q, v as u64, has_rex)?;
+                }
+                Ok(StepDone::Done)
+            }
+            // Unsupported 0F opcode: #UD
+            _ => {
+                if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+                    eprintln!("[x86-tcg] UD 0F op2={:#x} rip={:#x}", op2, self.cpu.rip);
+                    eprintln!("[x86-tcg] ring {}", ring_dump());
+                }
+                Err(Stop::Exception { vector: EX_UD, error_code: None })
+            }
+        }
+    }
+
+    fn modrm_rest(&mut self, md: u8, rm_low: u8, p: &Prefix) -> Result<u64, Stop> {
+        // Used only by 0F 01 (already consumed ModRM byte): compute the operand address.
+        let mut base: Option<u8> = None;
+        let mut index: Option<(u8, u8)> = None;
+        let mut disp: i64 = 0;
+        let mut riprel = false;
+        let rm = rm_low | if p.rex & 1 != 0 { 8 } else { 0 };
+        let addr_sz_long = self.long() && !p.p67;
+        if rm_low == 4 {
+            let sib = self.fetch8()?;
+            let scale = sib >> 6;
+            let idx = ((sib >> 3) & 7) | if p.rex & 2 != 0 { 8 } else { 0 };
+            let b = (sib & 7) | if p.rex & 1 != 0 { 8 } else { 0 };
+            if idx != 4 {
+                index = Some((idx, scale));
+            }
+            if md == 0 && (sib & 7) == 5 {
+                disp = self.s32()?;
+            } else {
+                base = Some(b);
+            }
+        } else if md == 0 && rm_low == 5 {
+            riprel = true;
+            disp = self.s32()?;
+        } else {
+            base = Some(rm);
+        }
+        if md == 1 && !riprel {
+            disp = self.s8()?;
+        } else if md == 2 && !riprel {
+            disp = self.s32()?;
+        }
+        let sb = self.seg_base(p)?;
+        let a = if riprel {
+            self.cpu.rip.wrapping_add(disp as u64)
+        } else {
+            let mut a = base.map(|b| self.reg(b, if addr_sz_long { Sz::Q } else { Sz::D })).unwrap_or(0);
+            if let Some((idx, scale)) = index {
+                a = a.wrapping_add(self.reg(idx, if addr_sz_long { Sz::Q } else { Sz::D }).wrapping_shl(scale as u32));
+            }
+            a.wrapping_add(disp as u64)
+        };
+        Ok(a.wrapping_add(sb))
+    }
+
+    fn bit_test(&mut self, va: Option<u64>, rm: u8, sz: Sz, a: u64, bit: u32, has_rex: bool, kind: u8) -> Result<(), Stop> {
+        let bits = sz.bytes() as u32 * 8;
+        let b = bit % bits;
+        let mask = 1u64 << b;
+        let isset = a & mask != 0;
+        self.setf(CF, isset);
+        match kind {
+            1 => {
+                // BTS
+                self.write_operand(va, rm, sz, a | mask, has_rex)?;
+            }
+            2 => {
+                // BTR
+                self.write_operand(va, rm, sz, a & !mask, has_rex)?;
+            }
+            3 => {
+                // BTC
+                self.write_operand(va, rm, sz, a ^ mask, has_rex)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn mul_fits(&self, a: u64, b: u64, sz: Sz) -> bool {
+        let (hi, lo) = self.mul_signed(a, b, sz);
+        match sz {
+            Sz::W => hi == (if (lo as i16) < 0 { 0xffff } else { 0 }),
+            Sz::D => hi == (if (lo as i32) < 0 { 0xffff_ffff } else { 0 }),
+            Sz::Q => hi == (if (lo as i64) < 0 { u64::MAX } else { 0 }),
+            Sz::B => true,
+        }
+    }
+
+    fn xmm_get(&self, r: u8) -> u128 {
+        let idx = (r & 15) as usize;
+        u128::from_le_bytes(self.cpu.fpu.xmm[idx])
+    }
+
+    fn xmm_set(&mut self, r: u8, v: u128) {
+        let idx = (r & 15) as usize;
+        self.cpu.fpu.xmm[idx] = v.to_le_bytes();
+    }
+
+    fn read_xmm(&mut self, va: Option<u64>, rm: u8) -> Result<u128, Stop> {
+        match va {
+            None => Ok(self.xmm_get(rm)),
+            Some(a) => {
+                let lo = self.cpu.read_linear(self.bus, a, 8)?;
+                let hi = self.cpu.read_linear(self.bus, a.wrapping_add(8), 8)?;
+                Ok(((hi as u128) << 64) | lo as u128)
+            }
+        }
+    }
+
+    fn write_xmm(&mut self, va: Option<u64>, rm: u8, v: u128) -> Result<(), Stop> {
+        match va {
+            None => {
+                self.xmm_set(rm, v);
+                Ok(())
+            }
+            Some(a) => {
+                self.cpu.write_linear(self.bus, a, 8, v as u64)?;
+                self.cpu.write_linear(self.bus, a.wrapping_add(8), 8, (v >> 64) as u64)
+            }
+        }
+    }
+
+    fn exec_sse_move(&mut self, op2: u8, p: &mut Prefix) -> Result<StepDone, Stop> {
+        let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+        let load = matches!(op2, 0x10 | 0x28 | 0x6f);
+        if load {
+            let v = self.read_xmm(va, rm)?;
+            // MOVSS/MOVSD (F3/F2 prefix): merge low 4/8 bytes.
+            if va.is_some() && p.rep == 0xf3 {
+                let old = self.xmm_get(reg);
+                self.xmm_set(reg, (old & !0xffff_ffffu128) | (v & 0xffff_ffffu128));
+            } else if va.is_some() && p.rep == 0xf2 {
+                let old = self.xmm_get(reg);
+                self.xmm_set(reg, (old & !u64::MAX as u128) | (v & u64::MAX as u128));
+            } else {
+                self.xmm_set(reg, v);
+            }
+        } else if va.is_some() {
+            let v = if p.rep == 0xf3 {
+                self.xmm_get(reg) & 0xffff_ffffu128
+            } else if p.rep == 0xf2 {
+                self.xmm_get(reg) & u64::MAX as u128
+            } else {
+                self.xmm_get(reg)
+            };
+            self.write_xmm(va, rm, v)?;
+        } else {
+            let v = self.read_xmm(va, rm)?;
+            self.xmm_set(reg, v);
+        }
+        Ok(StepDone::Done)
+    }
+
+    fn do_syscall(&mut self) {
+        // SYSCALL: RCX = next RIP, R11 = RFLAGS, RIP = LSTAR, CS/SS from STAR.
+        self.cpu.regs[RCX] = self.cpu.rip;
+        self.cpu.regs[R11] = self.cpu.rflags;
+        let star = self.cpu.msr.star;
+        let cs_sel = ((star >> 32) & 0xffff) as u16 & !3;
+        let ss_sel = (cs_sel + 8) & !3;
+        self.cpu.cs_sel = cs_sel;
+        self.cpu.cs.base = 0;
+        self.cpu.cs.limit = 0xffff;
+        self.cpu.cs.attr = 0x0a9b;
+        self.cpu.ss_sel = ss_sel;
+        self.cpu.ss.base = 0;
+        self.cpu.ss.limit = 0xffff;
+        self.cpu.ss.attr = 0x0c93;
+        self.cpu.rflags &= !(VM | IF | TF | RF | AC);
+        self.cpu.rip = self.cpu.msr.lstar;
+        self.cpu.efer |= EFER_LMA;
+    }
+
+    fn do_sysret(&mut self) {
+        let star = self.cpu.msr.star;
+        let is64 = self.long() && self.cpu.cs.attr & (1 << 13) != 0;
+        let (cs_sel, ss_sel) = if is64 {
+            let cs = ((star >> 48) & 0xffff) as u16 | 3;
+            (cs, (cs & !3) + 8 | 3)
+        } else {
+            let cs = ((star >> 48) & 0xffff) as u16 | 3;
+            (cs, ((star >> 48) & 0xffff) as u16)
+        };
+        self.cpu.cs_sel = cs_sel;
+        self.cpu.cs.attr = if is64 { 0x0afb } else { 0x0cfb };
+        self.cpu.cs.base = 0;
+        self.cpu.cs.limit = 0xffff;
+        self.cpu.ss_sel = ss_sel;
+        self.cpu.ss.attr = 0x0cf3;
+        self.cpu.ss.base = 0;
+        self.cpu.ss.limit = 0xffff;
+        self.cpu.rflags = (self.cpu.regs[R11] & !(VM | RF)) | 0x2;
+        self.cpu.rip = self.cpu.regs[RCX];
+        self.cpu.inhibit_irq = true;
+    }
+}
+
+fn mask_or_all(sz: Sz) -> u64 {
+    match sz {
+        Sz::B => 0xff,
+        Sz::W => 0xffff,
+        Sz::D => 0xffff_ffff,
+        Sz::Q => u64::MAX,
+    }
+}
+
+fn sign_extend(v: u64, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((v << shift) as i64) >> shift
+}
