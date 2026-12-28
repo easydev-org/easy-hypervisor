@@ -746,6 +746,11 @@ impl MicroVm {
                     }
                     let wait_ns = {
                         let d = devs_rtc.lock().unwrap_or_else(|e| e.into_inner());
+                        if d.x86.is_none() {
+                            drop(d);
+                            ctl_rtc.wait_pit_wake_or_timeout(std::time::Duration::from_millis(50));
+                            continue;
+                        }
                         let rtc = d.x86_ref().cmos.next_periodic_ns();
                         let hpet = if d.x86_ref().hpet_enabled { d.x86_ref().hpet.next_event_ns() } else { None };
                         match (rtc, hpet) {

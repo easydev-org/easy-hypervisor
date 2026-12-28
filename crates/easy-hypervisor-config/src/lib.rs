@@ -1741,9 +1741,8 @@ impl MachineConfig {
                         "a virt (AArch64) machine needs `kernel` (the arm64 Image it boots directly) or `firmware` (UEFI CODE+VARS, e.g. AAVMF)"
                     );
                 }
-                if self.pci {
-                    anyhow::bail!("a virt (AArch64) machine has no PCI/PCIe bus; `pci` must be false");
-                }
+                // `pci = true` enables the AArch64 PCIe host bridge (ECAM + virtio-pci on the
+                // `virt` machine, matching qemu's virt pcie@10000000).
             }
             MachineKind::Microvm => {
                 if self.kernel.is_none() {

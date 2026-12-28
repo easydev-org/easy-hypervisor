@@ -22,6 +22,43 @@ use crate::{DevCtx, Devices, KernelFormat, MicroVm, VmmError};
 use easy_hypervisor_config::MachineConfig;
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
+
+/// Build the AArch64 PCIe host bridge when `config.pci` is enabled: a modern virtio-pci block
+/// device on 0:2.0 (slot 2, same as x86/qemu virt), using the GICv2m MSI frame for MSI-X and
+/// INTx fallback via the DSDT PCI0._PRT (SPI link devices L000..L003).
+fn build_arm_pci(config: &MachineConfig) -> Result<Option<crate::pci::PciBridge>, VmmError> {
+    if !config.pci {
+        return Ok(None);
+    }
+    let mut br = crate::pci::PciBridge::with_irq_policy(crate::pci::IrqPolicy {
+        allow_msi: config.irq.allow_msi,
+        allow_intx: config.irq.allow_intx(),
+    });
+    // INTx routing: link devices L000..L003 map to GIC SPIs 35..38 (from aml_pci_host_bridge).
+    if let Some(d) = config.resolved_disks().first().cloned() {
+        #[cfg(feature = "dev-virtio-blk")]
+        {
+            let file = crate::diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
+            // INTx: 0:2.0 pin INTA -> _PRT entry (dev+pin)%4 = 2 -> link L002 -> GIC SPI 37.
+            let gsi = 37;
+            let legacy = config.storage.controller
+                == easy_hypervisor_config::StorageController::VirtioBlkLegacy;
+            let dev = crate::make_virtio_blk(file, gsi, legacy)
+                .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
+            br.add(0, 2, 0, dev);
+        }
+        #[cfg(not(feature = "dev-virtio-blk"))]
+        {
+            let _ = d;
+            return Err(VmmError::Load(
+                "machine.pci disk requested but this build lacks the `dev-virtio-blk` feature".into(),
+            ));
+        }
+    }
+    Ok(Some(br))
+}
+
 /// Load an arm64 `Image` and place the DTB right after it. Returns `(entry, dtb_addr)`.
 pub(crate) fn load_image_and_dtb(
     config: &MachineConfig,
@@ -197,6 +234,7 @@ impl MicroVm {
         let serial_rx_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let uart = Pl011::new(crate::arch::aarch64::boot::VIRT_UART0, 33, serial.clone()); // GIC ID 33 = SPI 1
         let virtio = build_arm_virtio(config, &mem, &virtio_irqs)?;
+        let pci = build_arm_pci(config)?;
         let devices = Devices {
             serial: serial.clone(),
             virtio,
@@ -205,7 +243,7 @@ impl MicroVm {
             input_events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb: None,
             snd_tap: None,
-            pci: None,
+            pci,
             blk_irqfd: None,
             net_irqfd: None,
             gpu_irqfd: None,
@@ -245,7 +283,7 @@ impl MicroVm {
             fw_vars_path: None,
             split_irqchip: false,
             virtio_irq_base: 48,
-            ecam_base: 0,
+            ecam_base: crate::arch::aarch64::boot::VIRT_PCIE_ECAM_BASE,
             kernel_format: KernelFormat::Image,
             entry_rip: entry,
             dtb_addr: dtb_addr,
@@ -267,7 +305,7 @@ impl MicroVm {
                 memory: mem_arc,
                 split_irqchip: false,
                 virtio_irq_base: 48,
-                ecam_base: 0,
+                ecam_base: crate::arch::aarch64::boot::VIRT_PCIE_ECAM_BASE,
                 ctl: ctl.clone(),
             },
             vp_yield: Arc::new(crate::cpuio::NeedsYield::new()),
@@ -416,6 +454,7 @@ impl MicroVm {
         let serial_rx_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let uart = Pl011::new(crate::arch::aarch64::boot::VIRT_UART0, 33, serial.clone());
         let virtio = build_arm_virtio(config, &mem, &virtio_irqs)?;
+        let pci = build_arm_pci(config)?;
         let devices = Devices {
             serial: serial.clone(),
             virtio,
@@ -424,7 +463,7 @@ impl MicroVm {
             input_events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb: None,
             snd_tap: None,
-            pci: None,
+            pci,
             blk_irqfd: None,
             net_irqfd: None,
             gpu_irqfd: None,
@@ -464,7 +503,7 @@ impl MicroVm {
             fw_vars_path: None,
             split_irqchip: false,
             virtio_irq_base: 48,
-            ecam_base: 0,
+            ecam_base: crate::arch::aarch64::boot::VIRT_PCIE_ECAM_BASE,
             kernel_format: KernelFormat::Uefi,
             entry_rip: 0,
             dtb_addr,
@@ -486,7 +525,7 @@ impl MicroVm {
                 memory: mem_arc,
                 split_irqchip: false,
                 virtio_irq_base: 48,
-                ecam_base: 0,
+                ecam_base: crate::arch::aarch64::boot::VIRT_PCIE_ECAM_BASE,
                 ctl: ctl.clone(),
             },
             vp_yield: Arc::new(crate::cpuio::NeedsYield::new()),

@@ -10,7 +10,11 @@
 
 #[cfg(test)]
 use super::boot::{VIRT_VIRTIO_MMIO, VIRT_VIRTIO_MMIO_STRIDE};
-use super::boot::{VIRT_GIC_DIST, VIRT_GIC_REDIST, VIRT_UART0};
+use super::boot::{
+    VIRT_GIC_DIST, VIRT_GIC_REDIST, VIRT_GIC_V2M_BASE, VIRT_GIC_V2M_NUM_SPIS, VIRT_GIC_V2M_SPI_BASE,
+    VIRT_PCIE_ECAM_BASE, VIRT_PCIE_MMIO32_BASE, VIRT_PCIE_MMIO32_LAST,
+    VIRT_PCIE_MMIO64_BASE, VIRT_PCIE_MMIO64_SIZE, VIRT_UART0,
+};
 
 /// Default guest-physical address of the RSDP structure: the top 2 MiB of RAM is reserved for the
 /// ACPI blob (reserved in the DTB `/reserved-memory` node so Linux's DT boot does not allocate it).
@@ -120,6 +124,20 @@ fn build_madt(vcpus: u32, gicv3: bool) -> Vec<u8> {
     gicd[8..16].copy_from_slice(&VIRT_GIC_DIST.to_le_bytes());
     gicd[16..20].copy_from_slice(&(if gicv3 { 3u32 } else { 2u32 }).to_le_bytes());
     b.extend_from_slice(&gicd);
+    if !gicv3 {
+        // GIC MSI frame (type 0xD, 24 bytes): GICv2m at VIRT_GIC_V2M_BASE (SPI base 64, 64 SPIs).
+        // Linux's gicv2m driver reads the MSI_TYPER register of the frame (base<<16 | num), or the
+        // explicit SpiBase/SpiCount when Flags bit0 (ACPI_MADT_OVERRIDE_SPI_VALUES) is set.
+        let mut e = [0u8; 24];
+        e[0] = 0x0d;
+        e[1] = 24;
+        e[4..8].copy_from_slice(&0u32.to_le_bytes()); // MSI frame ID
+        e[8..16].copy_from_slice(&VIRT_GIC_V2M_BASE.to_le_bytes());
+        e[16..20].copy_from_slice(&1u32.to_le_bytes()); // flags: override SPI values
+        e[20..22].copy_from_slice(&(VIRT_GIC_V2M_NUM_SPIS as u16).to_le_bytes());
+        e[22..24].copy_from_slice(&(VIRT_GIC_V2M_SPI_BASE as u16).to_le_bytes());
+        b.extend_from_slice(&e);
+    }
     if gicv3 {
         // GICR (type 0xE, 16 bytes) per CPU: discovery range base + length 0x20000 (128 KiB).
         for cpu in 0..vcpus {
@@ -373,20 +391,264 @@ fn build_dsdt(mmio: &[MmioDev]) -> Vec<u8> {
         nm[3] = b'0' + (m.uid % 10);
         aml.extend(device(&nm, &d));
     }
+    // PCIe host bridge (ECAM/MCFG/DSDT PCI0). Always present on the arm virt machine (qemu emits
+    // it even with no devices); Linux then enumerates the PCI bus from the MCFG/ECAM tables.
+    aml.extend(aml_pci_host_bridge());
     // Power button? Not modeled on arm virt; skip.
     let _ = crs;
     let _ = interrupt;
 
     // Scope (\_SB_) { aml }
-    let esc_sb: [u8; 6] = [0x5c, 0x2e, 0x5f, 0x53, 0x42, 0x5f]; // \._SB_ is 6 bytes
+    // Scope (\_SB_) { aml }: RootChar(0x5C) + NameSeg("_SB_") = 5 bytes. (0x2E is DualNamePrefix and
+    // would consume the NEXT 4 bytes as a second NameSeg, desyncing the whole DSDT parse.)
+    let esc_sb: [u8; 5] = [0x5c, 0x5f, 0x53, 0x42, 0x5f];
     let mut sb_inner = Vec::new();
-    sb_inner.extend_from_slice(&esc_sb[..6]);
+    sb_inner.extend_from_slice(&esc_sb[..5]);
     sb_inner.extend_from_slice(&aml);
     let mut dsdt_aml = vec![0x10];
     let mut pk = pkg_len(&sb_inner);
     dsdt_aml.append(&mut pk);
     dsdt_aml.extend_from_slice(&sb_inner);
+    // Pad the AML body to a 4-byte multiple (the tables blob is walked in 4-byte steps by some
+    // consumers); the ACPI table length covers the padding and the checksum is over all bytes.
+    while dsdt_aml.len() % 4 != 0 {
+        dsdt_aml.push(0);
+    }
     table(b"DSDT", b"EASYARDT", 5, &dsdt_aml)
+}
+
+/// ACPI MCFG (PCI Express ECAM) table for the arm `virt` PCIe host bridge.
+fn build_mcfg() -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&0u64.to_le_bytes()); // reserved
+    b.extend_from_slice(&VIRT_PCIE_ECAM_BASE.to_le_bytes()); // base address
+    b.extend_from_slice(&0u16.to_le_bytes()); // PCI segment group
+    b.push(0); // start bus
+    b.push(0xff); // end bus
+    b.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    table(b"MCFG", b"EASYARMF", 1, &b)
+}
+
+/// DSDT AML for the PCIe host bridge: Link devices L000..L003 (PNP0C0F, GIC SPIs 35..38) and
+/// `Device (PCI0)` (PNP0A08/PNP0A03) with `_CRS` (bus range, 32-bit MMIO window, 64-bit MMIO
+/// window, 32-bit IO window), `_PRT` (INTx routing: link devices -> SPIs 35..38) and `_CBA`
+/// (configuration base address = ECAM base, read by Linux's ACPI PCI root driver).
+fn aml_pci_host_bridge() -> Vec<u8> {
+    fn pkg_len(content_len: usize) -> Vec<u8> {
+        let mut nbytes = 1;
+        loop {
+            let total = content_len + nbytes;
+            let need = if total < 0x40 { 1 } else if total < 0x1000 { 2 } else if total < 0x10_0000 { 3 } else { 4 };
+            if need <= nbytes {
+                let mut out = Vec::new();
+                if nbytes == 1 {
+                    out.push((total & 0x3f) as u8);
+                } else {
+                    out.push((((nbytes as u8) - 1) << 6) | ((total & 0x0f) as u8));
+                    let mut v = total >> 4;
+                    for _ in 1..nbytes {
+                        out.push((v & 0xff) as u8);
+                        v >>= 8;
+                    }
+                }
+                return out;
+            }
+            nbytes = need;
+        }
+    }
+    fn int(v: u64, out: &mut Vec<u8>) {
+        match v {
+            0 => out.push(0x00),
+            1 => out.push(0x01),
+            _ if v < 0x100 => { out.push(0x0a); out.push(v as u8); }
+            _ if v < 0x10000 => { out.push(0x0b); out.extend_from_slice(&(v as u16).to_le_bytes()); }
+            _ => { out.push(0x0c); out.extend_from_slice(&(v as u32).to_le_bytes()); }
+        }
+    }
+    fn buffer(res: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x11];
+        let mut inner = Vec::new();
+        if res.len() < 0x100 {
+            inner.push(0x0a);
+            inner.push(res.len() as u8);
+        } else {
+            inner.push(0x0c);
+            inner.extend_from_slice(&(res.len() as u32).to_le_bytes());
+        }
+        inner.extend_from_slice(res);
+        out.extend_from_slice(&pkg_len(inner.len()));
+        out.extend_from_slice(&inner);
+        out
+    }
+    fn name(n: &[u8; 4], value: &[u8]) -> Vec<u8> {
+        let mut o = vec![0x08];
+        o.extend_from_slice(n);
+        o.extend_from_slice(value);
+        o
+    }
+    fn string(s: &str) -> Vec<u8> {
+        let mut v = vec![0x0d];
+        v.extend_from_slice(s.as_bytes());
+        v.push(0);
+        v
+    }
+    // EISA ID encoding for PNP ids (constant DWord).
+    fn eisa(three: &[u8; 3], id: u16) -> Vec<u8> {
+        let mut v = vec![0x0c];
+        let mut chars = [0u32; 3];
+        let at = b'@' as u32;
+        for (i, &c) in three.iter().enumerate() {
+            let c = c as u32;
+            chars[i] = c.saturating_sub(at);
+        }
+        let hi = ((chars[0] << 2) | (chars[1] >> 3)) & 0x1f;
+        let mid = ((chars[1] << 5) | (chars[2] << 2)) & 0xff;
+        let lo = id & 0xff;
+        let v32: u32 = (hi << 10) | ((mid as u32) << 2) | ((lo as u32) >> 6) | 0; // wrong; see below
+        let _ = v32;
+        // EISA ID = 4 bytes: b0 = (c0<<2)|(c1>>3), b1 = (c1<<5)|(c2), b2 = id_hi, b3 = id_lo
+        let b0 = (((chars[0] << 2) | (chars[1] >> 3)) & 0xff) as u8;
+        let b1 = (((chars[1] << 5) | chars[2]) & 0xff) as u8;
+        let b2 = (id >> 8) as u8;
+        let b3 = (id & 0xff) as u8;
+        v.extend_from_slice(&[b0, b1, b2, b3]);
+        v
+    }
+    fn device(name_: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        inner.extend_from_slice(name_);
+        inner.extend_from_slice(body);
+        let mut o = vec![0x5b, 0x82];
+        o.extend_from_slice(&pkg_len(inner.len()));
+        o.extend_from_slice(&inner);
+        o
+    }
+    fn link_device(nm: [u8; 4], uid: u32, gsi: u32) -> Vec<u8> {
+        let mut res = Vec::new();
+        res.push(0x89);
+        res.push(6);
+        res.push(0x09); // bridging, level, active high, exclusive
+        res.extend_from_slice(&gsi.to_le_bytes());
+        res.extend_from_slice(&[0x79, 0x00]);
+        let buf = buffer(&res);
+        let mut d = Vec::new();
+        d.extend(name(b"_HID", &eisa(b"PNP", 0x0C0F)));
+        d.extend(name(b"_UID", &{ let mut o = Vec::new(); int(uid as u64, &mut o); o }));
+        d.extend(name(b"_PRS", &buf));
+        d.extend(name(b"_CRS", &buf));
+        device(&nm, &d)
+    }
+    let mut aml = Vec::new();
+    for (i, gsi) in [(0u32, 35u32), (1, 36), (2, 37), (3, 38)] {
+        let mut nm = *b"L000";
+        nm[3] = b'0' + i as u8;
+        aml.extend(link_device(nm, i, gsi));
+    }
+    // PCI0:
+    let mut pci = Vec::new();
+    pci.extend(name(b"_HID", &eisa(b"PNP", 0x0A08)));
+    pci.extend(name(b"_CID", &eisa(b"PNP", 0x0A03)));
+    pci.extend(name(b"_SEG", &[0x00]));
+    pci.extend(name(b"_BBN", &[0x00]));
+    pci.extend(name(b"_UID", &[0x00]));
+    // _PRT: for each device 0..32, 4 pins -> link devices L000..L003 round-robin.
+    let mut prt_entries = Vec::new();
+    for dev in 0..32u32 {
+        for pin in 0..4u32 {
+            let mut e = Vec::new();
+            int(((dev << 16) | 0xffff) as u64, &mut e);
+            int(pin as u64, &mut e);
+            let mut nm = *b"L000";
+            nm[3] = b'0' + ((dev + pin) % 4) as u8;
+            e.clear();
+            int(((dev << 16) | 0xffff) as u64, &mut e);
+            int(pin as u64, &mut e);
+            e.extend_from_slice(&nm);
+            int(0, &mut e);
+            let mut pkg = vec![0x12];
+            let body = vec![0x04u8]; // 4 elements
+            let mut inner = body;
+            inner.extend_from_slice(&e);
+            pkg.extend_from_slice(&pkg_len(inner.len()));
+            pkg.extend_from_slice(&inner);
+            prt_entries.extend_from_slice(&pkg);
+        }
+    }
+    let mut prt = vec![0x12];
+    let mut prt_inner = Vec::new();
+    let n = 32 * 4usize; // 128 < 256: one-byte NumElements
+    prt_inner.push(n as u8);
+    prt_inner.extend_from_slice(&prt_entries);
+    prt.extend_from_slice(&pkg_len(prt_inner.len()));
+    prt.extend_from_slice(&prt_inner);
+    pci.extend(name(b"_PRT", &prt));
+    // _CBA: configuration base address (ECAM base) -- Linux reads it for the ECAM window.
+    {
+        let mut cba = vec![0x14]; // MethodOp
+        let mut inner = Vec::new();
+        inner.extend_from_slice(b"_CBA");
+        inner.push(0x00); // flags 0, 0 args
+        // Return(QWordConst)
+        inner.push(0xa4);
+        inner.push(0x0e);
+        inner.extend_from_slice(&VIRT_PCIE_ECAM_BASE.to_le_bytes());
+        cba.extend_from_slice(&pkg_len(inner.len()));
+        cba.extend_from_slice(&inner);
+        pci.extend(cba);
+    }
+    // _CRS
+    {
+        let mut res = Vec::new();
+        // WordBusNumber (0x88, type 1) 0..0xff
+        res.push(0x88);
+        res.extend_from_slice(&0x0du16.to_le_bytes());
+        res.push(0x02); // bus number
+        res.push(0x0c);
+        res.push(0x00);
+        res.extend_from_slice(&0u16.to_le_bytes());
+        res.extend_from_slice(&0u16.to_le_bytes());
+        res.extend_from_slice(&0xffu16.to_le_bytes());
+        res.extend_from_slice(&0u16.to_le_bytes());
+        res.extend_from_slice(&0x100u16.to_le_bytes());
+        // DWordMemory (0x87, len 23): 32-bit MMIO window
+        res.push(0x87);
+        res.extend_from_slice(&23u16.to_le_bytes());
+        res.push(0x00);
+        res.push(0x0c);
+        res.push(0x01);
+        res.extend_from_slice(&0u32.to_le_bytes());
+        res.extend_from_slice(&(VIRT_PCIE_MMIO32_BASE as u32).to_le_bytes());
+        res.extend_from_slice(&(VIRT_PCIE_MMIO32_LAST as u32).to_le_bytes());
+        res.extend_from_slice(&0u32.to_le_bytes());
+        res.extend_from_slice(&((VIRT_PCIE_MMIO32_LAST - VIRT_PCIE_MMIO32_BASE + 1) as u32).to_le_bytes());
+        // QWordMemory (0x8a, len 43): 64-bit MMIO window
+        res.push(0x8a);
+        res.extend_from_slice(&43u16.to_le_bytes());
+        res.push(0x00);
+        res.push(0x0c);
+        res.push(0x01);
+        res.extend_from_slice(&0u64.to_le_bytes());
+        res.extend_from_slice(&VIRT_PCIE_MMIO64_BASE.to_le_bytes());
+        res.extend_from_slice(&(VIRT_PCIE_MMIO64_BASE + VIRT_PCIE_MMIO64_SIZE - 1).to_le_bytes());
+        res.extend_from_slice(&0u64.to_le_bytes());
+        res.extend_from_slice(&VIRT_PCIE_MMIO64_SIZE.to_le_bytes());
+        // WordIO (0x88, type 2) 0x0000..0xffff, translation 0
+        res.push(0x88);
+        res.extend_from_slice(&0x0du16.to_le_bytes());
+        res.push(0x01); // IO range
+        res.push(0x0c);
+        res.push(0x03);
+        res.extend_from_slice(&0u16.to_le_bytes());
+        res.extend_from_slice(&0u16.to_le_bytes());
+        res.extend_from_slice(&0xffffu16.to_le_bytes());
+        res.extend_from_slice(&0u16.to_le_bytes());
+        res.extend_from_slice(&0x0000u16.to_le_bytes()); // length cell in the 13-byte form (0 = 64K)
+        res.push(0x79);
+        res.push(0x00);
+        pci.extend(name(b"_CRS", &buffer(&res)));
+    }
+    aml.extend(device(b"PCI0", &pci));
+    aml
 }
 
 fn build_rsdp(xsdt: u64) -> Vec<u8> {
@@ -439,7 +701,7 @@ fn put_name(dst: &mut [u8], name: &str) {
 /// Layout: XSDT at blob offset 0, then FADT(rev6, 276 bytes), MADT, GTDT, IORT, SPCR, DSDT.
 /// All internal pointers are emitted as offsets (the loader adds the allocated base).
 pub fn build_loader(vcpus: u32, gicv3: bool, mmio: &[MmioDev]) -> LoaderAcpi {
-    let xsdt_len = 36 + 5 * 8;
+    let xsdt_len = 36 + 6 * 8;
     let fadt_off = xsdt_len as u64;
     let fadt_len = 276u64;
     let madt_off = fadt_off + fadt_len;
@@ -450,7 +712,9 @@ pub fn build_loader(vcpus: u32, gicv3: bool, mmio: &[MmioDev]) -> LoaderAcpi {
     let iort = build_iort();
     let spcr_off = iort_off + iort.len() as u64;
     let spcr = build_spcr();
-    let dsdt_off = spcr_off + spcr.len() as u64;
+    let mcfg_off = spcr_off + spcr.len() as u64;
+    let mcfg = build_mcfg();
+    let dsdt_off = mcfg_off + mcfg.len() as u64;
     let dsdt = build_dsdt(mmio);
     let xsdt_off = 0u64;
     let _ = &xsdt_off;
@@ -463,7 +727,7 @@ pub fn build_loader(vcpus: u32, gicv3: bool, mmio: &[MmioDev]) -> LoaderAcpi {
 
     // XSDT with entries as offsets relative to blob start.
     let mut xsdt_body = Vec::new();
-    for off in [fadt_off, madt_off, gtdt_off, iort_off, spcr_off] {
+    for off in [fadt_off, madt_off, gtdt_off, iort_off, spcr_off, mcfg_off] {
         xsdt_body.extend_from_slice(&off.to_le_bytes());
     }
     let mut xsdt = table(b"XSDT", b"EASYARXS", 1, &xsdt_body);
@@ -478,6 +742,7 @@ pub fn build_loader(vcpus: u32, gicv3: bool, mmio: &[MmioDev]) -> LoaderAcpi {
     tables.extend_from_slice(&gtdt);
     tables.extend_from_slice(&iort);
     tables.extend_from_slice(&spcr);
+    tables.extend_from_slice(&mcfg);
     tables.extend_from_slice(&dsdt);
 
     let mut loader = Vec::new();
@@ -489,7 +754,7 @@ pub fn build_loader(vcpus: u32, gicv3: bool, mmio: &[MmioDev]) -> LoaderAcpi {
     e[4 + QEMU_LOADER_FNAME_SIZE + 4] = ALLOC_HIGH;
     loader.extend_from_slice(&e);
     // 2) ADD_POINTER for each XSDT entry.
-    for i in 0..5usize {
+    for i in 0..6usize {
         let xo = 36 + i * 8;
         let mut e = loader_entry(CMD_ADD_POINTER);
         put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
@@ -558,13 +823,15 @@ pub fn build(vcpus: u32, gicv3: bool, mmio: &[MmioDev], tables_load: u64) -> Bui
     let madt_addr = fadt_addr + fadt_len as u64;
     let gtdt_addr = madt_addr + madt.len() as u64;
     let iort_addr = gtdt_addr + gtdt.len() as u64;
+    let mcfg = build_mcfg();
     let spcr_addr = iort_addr + iort.len() as u64;
-    let dsdt_addr = spcr_addr + spcr.len() as u64;
+    let mcfg_addr = spcr_addr + spcr.len() as u64;
+    let dsdt_addr = mcfg_addr + mcfg.len() as u64;
     let xsdt_addr = dsdt_addr + dsdt.len() as u64;
 
     let fadt = build_fadt(dsdt_addr as u32);
     let mut xsdt_body = Vec::new();
-    for a in [fadt_addr, madt_addr, gtdt_addr, iort_addr, spcr_addr] {
+    for a in [fadt_addr, madt_addr, gtdt_addr, iort_addr, spcr_addr, mcfg_addr] {
         xsdt_body.extend_from_slice(&a.to_le_bytes());
     }
     let xsdt = table(b"XSDT", b"EASYARXS", 1, &xsdt_body);
@@ -575,6 +842,7 @@ pub fn build(vcpus: u32, gicv3: bool, mmio: &[MmioDev], tables_load: u64) -> Bui
     tables.extend_from_slice(&gtdt);
     tables.extend_from_slice(&iort);
     tables.extend_from_slice(&spcr);
+    tables.extend_from_slice(&mcfg);
     tables.extend_from_slice(&dsdt);
     tables.extend_from_slice(&xsdt);
 
@@ -600,7 +868,7 @@ mod tests {
                 let len = u32::from_le_bytes(b.tables[off + 4..off + 8].try_into().unwrap()) as usize;
                 assert!(len >= 36 && off + len <= b.tables.len(), "bad length");
                 let sum = b.tables[off..off + len].iter().fold(0u8, |a, &x| a.wrapping_add(x));
-                assert_eq!(sum, 0, "checksum of {:?}", &b.tables[off..off + 4]);
+                assert_eq!(sum, 0, "checksum of {:?} len={}", &b.tables[off..off + 4], len);
                 sigs.push(b.tables[off..off + 4].to_vec());
                 off += len;
             }
@@ -646,3 +914,5 @@ mod tests {
         assert_eq!(s1, 0);
     }
 }
+
+

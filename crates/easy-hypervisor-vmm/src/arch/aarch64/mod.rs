@@ -5,6 +5,7 @@
 
 pub mod acpi;
 pub mod boot;
+pub mod pcie;
 pub mod pl011;
 pub mod regs;
 pub mod virtio;

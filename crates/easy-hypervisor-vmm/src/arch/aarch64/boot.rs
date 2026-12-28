@@ -28,6 +28,22 @@ pub const VIRT_VIRTIO_MMIO_COUNT: u64 = 32;
 /// PSCI conduit on KVM: `hvc` (the kernel traps to EL2 which KVM emulates).
 pub const PSCI_METHOD: &str = "hvc";
 
+/// PCIe host bridge (qemu `virt` pcie@10000000): ECAM window at 0x4010_0000_0000 (256 bus * 1 MiB),
+/// 32-bit MMIO window 0x1000_0000..0x3eff_ffff (below the 1 GiB RAM base 0x4000_0000) and 64-bit
+/// MMIO window 0x80_0000_0000..0xff_ffff_ffff. Matches qemu's virt layout so firmware/OS resource
+/// allocators use the same addresses.
+pub const VIRT_PCIE_ECAM_BASE: u64 = 0x40_1000_0000;
+pub const VIRT_PCIE_ECAM_SIZE: u64 = 0x1000_0000;
+pub const VIRT_PCIE_MMIO32_BASE: u64 = 0x1000_0000;
+pub const VIRT_PCIE_MMIO32_LAST: u64 = 0x3efe_ffff;
+pub const VIRT_PCIE_MMIO64_BASE: u64 = 0x80_0000_0000;
+pub const VIRT_PCIE_MMIO64_SIZE: u64 = 0x80_0000_0000;
+/// GICv2m MSI frame (qemu virt v2m@8020000): 4 KiB, SPI base 32.. (the MSI data is the GIC SPI id).
+pub const VIRT_GIC_V2M_BASE: u64 = 0x0802_0000;
+pub const VIRT_GIC_V2M_SIZE: u64 = 0x1000;
+pub const VIRT_GIC_V2M_SPI_BASE: u32 = 64;
+pub const VIRT_GIC_V2M_NUM_SPIS: u32 = 64;
+
 /// Parsed arm64 `Image` header (the fields the loader needs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageHeader {
@@ -444,6 +460,79 @@ pub fn build_virt_dtb_reserved(
             v.extend_from_slice(&size.to_be_bytes());
         }
         f.prop("reg", &v);
+        f.end_node();
+    }
+
+    // /pcie@10000000: PCIe host bridge (qemu virt pcie@10000000, compatible pci-host-ecam-generic).
+    // ECAM at 0x40_1000_0000 (256 MiB), 32-bit MMIO at 0x1000_0000..0x3eff_ffff, 64-bit MMIO at
+    // 0x80_0000_0000..0xff_ffff_ffff, IO at 0x3eff_0000..0x3eff_ffff. INTx routed through
+    // interrupt-map to GIC SPIs 35..38 (link devices L000..L003 in the ACPI DSDT use the same).
+    {
+        f.begin_node("pcie@10000000");
+        f.prop_str("compatible", "pci-host-ecam-generic");
+        f.prop_str("device_type", "pci");
+        f.prop_u32("bus-range", 0);
+        f.prop_u32("bus-range", 0xff);
+        f.prop_u32("#address-cells", 3);
+        f.prop_u32("#size-cells", 2);
+        f.prop_u32("#interrupt-cells", 1);
+        f.prop_u32("interrupt-parent", 1);
+        f.prop("reg", &{
+            // 64-bit address + 64-bit size cells
+            let mut v = Vec::new();
+            v.extend_from_slice(&(0x40u32).to_be_bytes());
+            v.extend_from_slice(&0x1000_0000u32.to_be_bytes());
+            v.extend_from_slice(&0x0000_0000u32.to_be_bytes());
+            v.extend_from_slice(&(0x1000_0000u64).to_be_bytes());
+            v.extend_from_slice(&0x0000_0000u64.to_be_bytes());
+            v
+        });
+        // ranges: child-address (3 cells) parent-address (3 cells: PCIe 64-bit parent is 2+2?) With
+        // #address-cells=3 on the child, parent address cells = root #address-cells (2) + #size-cells
+        // (2) = 4 cells: use the standard qemu encoding (pci addr hi, mid, lo; cpu addr hi, mid; size hi, lo)?
+        // Linux of_pci parses ranges entries as: child addr (3), parent addr (2 cells from root
+        // #address-cells=2), child size (2). That is 7 cells per entry.
+        let mut v = Vec::new();
+        let mut entry = |space: u32, child: u64, parent: u64, size: u64| {
+            v.extend_from_slice(&(space << 24 | ((child >> 32) as u32 & 0xff)).to_be_bytes());
+            v.extend_from_slice(&(child as u32).to_be_bytes());
+            v.extend_from_slice(&0u32.to_be_bytes());
+            v.extend_from_slice(&(parent as u32).to_be_bytes());
+            v.extend_from_slice(&((parent >> 32) as u32).to_be_bytes());
+            v.extend_from_slice(&((size >> 32) as u32).to_be_bytes());
+            v.extend_from_slice(&(size as u32).to_be_bytes());
+        };
+        entry(0x01, 0x0000_0000, 0x3eff_0000, 0x0001_0000); // IO
+        entry(0x02, 0x1000_0000, 0x1000_0000, 0x2eff_0000); // 32-bit MEM
+        entry(0x03, 0x80_0000_0000, 0x80_0000_0000, 0x80_0000_0000); // 64-bit MEM
+        f.prop("ranges", &v);
+        // interrupt-map-mask: pin (bits 0..2) and device (bits 11..15 of phys.hi).
+        let mut mask = Vec::new();
+        for x in [0x1800u32, 0, 0, 0x7] {
+            mask.extend_from_slice(&x.to_be_bytes());
+        }
+        f.prop("interrupt-map-mask", &mask);
+        // interrupt-map: for each device 0..32 and pin 1..4 -> GIC SPI (3 + (dev+pin)%4), level-high.
+        let mut im = Vec::new();
+        for dev in 0..32u32 {
+            for pin in 0..4u32 {
+                let cells = [
+                    dev << 11,
+                    0,
+                    0,
+                    pin + 1,
+                    1, // GIC phandle
+                    0, // GIC type: SPI
+                    0,
+                    3 + ((dev + pin) % 4), // SPI number -> GIC id 32+n
+                    4, // level-high
+                ];
+                for c in cells {
+                    im.extend_from_slice(&c.to_be_bytes());
+                }
+            }
+        }
+        f.prop("interrupt-map", &im);
         f.end_node();
     }
 

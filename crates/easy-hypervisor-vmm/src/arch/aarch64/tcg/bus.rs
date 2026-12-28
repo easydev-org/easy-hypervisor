@@ -203,6 +203,8 @@ pub struct Bus {
     /// ARM GICv2 (distributor at `gic_base`, CPU interface at `gic_base + 0x10000`).
     pub gic: Gic,
     gic_base: Option<u64>,
+    /// GICv2m MSI frame (qemu virt v2m@8020000): base, first SPI, number of SPIs.
+    v2m: Option<(u64, u32, u32)>,
     /// Set when a device asked to power off.
     pub halt: Option<i32>,
     /// Set when the guest asked for a reset (reboot).
@@ -240,6 +242,7 @@ impl Bus {
             ctl: vec![CpuCtl::default(); ncpus],
             gic: Gic::new(ncpus),
             gic_base: None,
+            v2m: None,
             halt: None,
             reset: false,
             irq_dirty: false,
@@ -288,6 +291,12 @@ impl Bus {
 
     pub fn map_gic(&mut self, base: u64) {
         self.gic_base = Some(base);
+    }
+
+    /// Map the GICv2m MSI frame at `base`: reads return MSI_TYPER (SPI base/count) and MSI_IIDR;
+    /// a write to `base + 0x40` (setspi-ns) pulses the addressed SPI in the GIC.
+    pub fn map_v2m(&mut self, base: u64, spi_base: u32, num_spis: u32) {
+        self.v2m = Some((base, spi_base, num_spis));
     }
 
     /// Copy a blob into RAM (used by the image loader).
@@ -418,6 +427,15 @@ impl Bus {
             let v = self.gic.read(self.cur_cpu, addr - b, size);
             return Ok(v);
         }
+        if let Some((base, spi_base, num_spis)) = self.v2m.filter(|&(b, _, _)| addr >= b && addr < b + 0x1000) {
+            let off = addr - base;
+            return Ok(match off {
+                // MSI_TYPER: [25:16] SPI base, [9:0] number of SPIs.
+                0x008 => ((spi_base as u64 & 0x3ff) << 16) | (num_spis as u64 & 0x3ff),
+                0xfcc => 0, // MSI_IIDR
+                _ => 0,
+            });
+        }
         let k = self.devs.iter().position(|m| addr >= m.base && addr < m.base + m.size).ok_or(BusError(addr))?;
         let m = &mut self.devs[k];
         let v = m.dev.read(addr - m.base, size);
@@ -431,6 +449,18 @@ impl Bus {
         self.irq_dirty = true;
         if let Some(b) = self.gic_base.filter(|&b| addr >= b && addr < b + 0x2_0000) {
             self.gic.write(self.cur_cpu, addr - b, size, val);
+            return Ok(());
+        }
+        if let Some((base, spi_base, num_spis)) = self.v2m.filter(|&(b, _, _)| addr >= b && addr < b + 0x1000) {
+            let off = addr - base;
+            if off == 0x040 {
+                // MSI_SETSPI_NS: value is the GIC interrupt ID (SPI number).
+                let spi = (val & 0xffff_ffff) as u32;
+                if spi >= spi_base && spi < spi_base + num_spis {
+                    self.gic.pulse_spi(spi);
+                    self.irq_dirty = true;
+                }
+            }
             return Ok(());
         }
         let k = self.devs.iter().position(|m| addr >= m.base && addr < m.base + m.size).ok_or(BusError(addr))?;

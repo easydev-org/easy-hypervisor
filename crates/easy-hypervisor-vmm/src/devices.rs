@@ -1414,8 +1414,30 @@ impl Devices {
             }
         }
 
+        // ---- AArch64 virt PCI INTx delivery: each device's static gsi() is a GIC SPI --------
+        if self.x86.is_none() {
+            let mut edges: Vec<(u32, bool, bool)> = Vec::new();
+            if let Some(br) = self.pci.as_mut() {
+                for slot in br.slots.iter_mut() {
+                    let (assert, deassert) = slot.dev_obj.irq_actions();
+                    if !assert && !deassert {
+                        continue;
+                    }
+                    if let Some(gsi) = slot.dev_obj.gsi() {
+                        edges.push((gsi, assert, deassert));
+                    }
+                }
+            }
+            for &(gsi, assert, deassert) in &edges {
+                if deassert {
+                    self.inject_irq(gsi, false, ctx);
+                } else if assert {
+                    self.inject_irq(gsi, true, ctx);
+                }
+            }
+        }
         #[cfg(target_arch = "x86_64")]
-        {
+        if self.arm_uart.is_none() {
         // ---- PCI INTx delivery -------------------------------------------------------
         // Two models, one dispatch:
         //   * PIRQ (pc machines): each device's INTx pin swizzles onto a south-bridge PIRQ line

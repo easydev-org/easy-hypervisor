@@ -168,6 +168,9 @@ impl Vm for TcgVm {
         // vCPU only executes while the map is alive (it is owned by `MicroVm` alongside this VM).
         let mut bus = unsafe { Bus::with_raw_ram(sc.ram_base, ptr as *mut u8, len, sc.ncpu) };
         bus.map_gic(GIC_BASE);
+        bus.map_v2m(crate::arch::aarch64::boot::VIRT_GIC_V2M_BASE,
+            crate::arch::aarch64::boot::VIRT_GIC_V2M_SPI_BASE,
+            crate::arch::aarch64::boot::VIRT_GIC_V2M_NUM_SPIS);
         // ARM pflash (firmware CODE/VARS). Each vCPU gets a wrapper device that forwards to the
         // shared PFlash under its mutex so a flash write from EL3/firmware is visible to all.
         for (base, pf) in sc.pflash.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -226,6 +229,15 @@ impl Vm for TcgVm {
     }
 
     fn init_gic(&self, _its: bool) -> Result<(), HvError> {
+        Ok(())
+    }
+
+    /// MSI delivery for the arm `virt` machine: the guest programs MSI-X/MSI messages to the
+    /// GICv2m setspi-ns frame; the data word is the GIC SPI id (pulsed into the shared GIC).
+    fn signal_msi(&self, _addr: u64, data: u32) -> Result<(), HvError> {
+        let spi = data & 0x3ff;
+        let mut gic = self.shared.gic.lock().unwrap_or_else(|e| e.into_inner());
+        gic.pulse_spi(spi);
         Ok(())
     }
     fn arm_fwcfg(&self, ram_size: u64, cpus: u32) -> Result<(), HvError> {

@@ -49,10 +49,15 @@ impl Devices {
                     d.read(off, data);
                     return ExitAction::Continue;
                 }
+                // AArch64 virt PCIe host bridge (ECAM + device BARs), runtime-checked so an
+                // x86_64 host running an arm64 guest dispatches the same path.
+                if let Some(a) = self.handle_arm_pcie_read(addr, data, ctx) {
+                    return a;
+                }
                 // x86_64 PC firmware/PCI/fixed-MMIO devices (pflash, ECAM, ROM, BARs, HPET/IOAPIC/
                 // GED/TPM). AArch64 has none of these; its MMIO is virtio-mmio + PL011/GIC.
                 #[cfg(target_arch = "x86_64")]
-                {
+                if self.x86.is_some() {
                     if let Some(a) = self.handle_x86_mmio_read(addr, data, ctx) {
                         return a;
                     }
@@ -73,8 +78,11 @@ impl Devices {
                     d.write(off, data, &ctx.memory);
                     return ExitAction::Continue;
                 }
+                if let Some(a) = self.handle_arm_pcie_write(addr, data, ctx) {
+                    return a;
+                }
                 #[cfg(target_arch = "x86_64")]
-                {
+                if self.x86.is_some() {
                     if let Some(a) = self.handle_x86_mmio_write(addr, data, ctx) {
                         return a;
                     }

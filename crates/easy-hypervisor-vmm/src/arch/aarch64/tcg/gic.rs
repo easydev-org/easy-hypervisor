@@ -89,6 +89,15 @@ impl Gic {
         }
     }
 
+    /// Trigger an edge-like shared SPI (MSI delivery via the GICv2m frame): sets the pending bit
+    /// regardless of the level latches; cleared on acknowledge (IAR).
+    pub fn pulse_spi(&mut self, id: u32) {
+        if id >= 32 && (id as usize) < NIRQ {
+            self.s_pending |= 1u128 << id;
+            self.update_all();
+        }
+    }
+
     /// Drive a shared peripheral interrupt line (device SPIs).
     pub fn set_level(&mut self, id: u32, level: bool) {
         debug_assert!(id >= 32);
@@ -413,9 +422,10 @@ impl Gic {
                         }
                     } else {
                         self.s_active |= 1u128 << id;
-                        if self.edge >> id & 1 == 1 {
-                            self.s_pending &= !(1u128 << id);
-                        }
+                        // Clear pending on acknowledge: level SPIs re-assert from their line
+                        // latches (pending_eff derives from s_level), while MSI-pulsed SPIs have
+                        // no line and are consumed here.
+                        self.s_pending &= !(1u128 << id);
                     }
                     self.update(cur);
                     ret
