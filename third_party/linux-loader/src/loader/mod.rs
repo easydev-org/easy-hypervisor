@@ -22,11 +22,11 @@ extern crate vm_memory;
 use std::fmt;
 use std::io::{Read, Seek};
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all())]
 use vm_memory::ByteValued;
 use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend, GuestUsize, ReadVolatile};
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all())]
 pub use crate::loader_gen::bootparam;
 
 pub use crate::cmdline::Cmdline;
@@ -36,25 +36,25 @@ pub mod pe;
 #[cfg(all(any(target_arch = "aarch64", target_arch = "riscv64"), feature = "pe"))]
 pub use pe::*;
 
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "elf"))]
+#[cfg(all(all(), feature = "elf"))]
 pub mod elf;
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "elf"))]
+#[cfg(all(all(), feature = "elf"))]
 pub use elf::*;
 
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "bzimage"))]
+#[cfg(all(all(), feature = "bzimage"))]
 pub mod bzimage;
-#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "bzimage"))]
+#[cfg(all(all(), feature = "bzimage"))]
 pub use bzimage::*;
 
 #[derive(Debug, PartialEq, Eq)]
 /// Kernel loader errors.
 pub enum Error {
     /// Failed to load bzimage.
-    #[cfg(all(feature = "bzimage", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "bzimage", all()))]
     Bzimage(bzimage::Error),
 
     /// Failed to load elf image.
-    #[cfg(all(feature = "elf", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "elf", all()))]
     Elf(elf::Error),
 
     /// Failed to load PE image.
@@ -82,9 +82,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Kernel Loader: ")?;
         match self {
-            #[cfg(all(feature = "bzimage", any(target_arch = "x86", target_arch = "x86_64")))]
+            #[cfg(all(feature = "bzimage", all()))]
             Error::Bzimage(ref e) => write!(f, "failed to load bzImage kernel image: {e}"),
-            #[cfg(all(feature = "elf", any(target_arch = "x86", target_arch = "x86_64")))]
+            #[cfg(all(feature = "elf", all()))]
             Error::Elf(ref e) => write!(f, "failed to load ELF kernel image: {e}"),
             #[cfg(all(feature = "pe", any(target_arch = "aarch64", target_arch = "riscv64")))]
             Error::Pe(ref e) => write!(f, "failed to load PE kernel image: {e}"),
@@ -101,9 +101,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            #[cfg(all(feature = "bzimage", any(target_arch = "x86", target_arch = "x86_64")))]
+            #[cfg(all(feature = "bzimage", all()))]
             Error::Bzimage(ref e) => Some(e),
-            #[cfg(all(feature = "elf", any(target_arch = "x86", target_arch = "x86_64")))]
+            #[cfg(all(feature = "elf", all()))]
             Error::Elf(ref e) => Some(e),
             #[cfg(all(feature = "pe", any(target_arch = "aarch64", target_arch = "riscv64")))]
             Error::Pe(ref e) => Some(e),
@@ -117,14 +117,14 @@ impl std::error::Error for Error {
     }
 }
 
-#[cfg(all(feature = "elf", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "elf", all()))]
 impl From<elf::Error> for Error {
     fn from(err: elf::Error) -> Self {
         Error::Elf(err)
     }
 }
 
-#[cfg(all(feature = "bzimage", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "bzimage", all()))]
 impl From<bzimage::Error> for Error {
     fn from(err: bzimage::Error) -> Self {
         Error::Bzimage(err)
@@ -152,12 +152,12 @@ pub struct KernelLoaderResult {
     pub kernel_end: GuestUsize,
     /// Configuration for the VMM to use to fill zero page for bzImage direct boot.
     /// See <https://www.kernel.org/doc/Documentation/x86/boot.txt>.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(all())]
     pub setup_header: Option<bootparam::setup_header>,
     /// Availability of a PVH entry point. Only used for ELF boot, indicates whether the kernel
     /// supports the PVH boot protocol as described in:
     /// <https://xenbits.xen.org/docs/unstable/misc/pvh.html>
-    #[cfg(all(feature = "elf", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "elf", all()))]
     pub pvh_boot_cap: elf::PvhBootCapability,
 }
 
@@ -183,12 +183,12 @@ pub trait KernelLoader {
         F: Read + ReadVolatile + Seek;
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all())]
 // SAFETY: The layout of the structure is fixed and can be initialized by
 // reading its content from byte array.
 unsafe impl ByteValued for bootparam::setup_header {}
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all())]
 // SAFETY: The layout of the structure is fixed and can be initialized by
 // reading its content from byte array.
 unsafe impl ByteValued for bootparam::boot_params {}

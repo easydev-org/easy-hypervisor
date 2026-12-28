@@ -22,9 +22,9 @@ use vm_memory::{Address, ByteValued, GuestAddress, GuestMemoryBackend};
 
 use std::fmt;
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all())]
 mod x86_64;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all())]
 pub use x86_64::*;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -37,10 +37,10 @@ use std::mem::size_of;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     /// Errors specific to the Linux boot protocol configuration.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(all())]
     Linux(linux::Error),
     /// Errors specific to the PVH boot protocol configuration.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(all())]
     Pvh(pvh::Error),
     /// Errors specific to device tree boot configuration.
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -58,9 +58,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         use Error::*;
         let desc = match self {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(all())]
             Linux(ref _e) => "failed to configure boot parameter by Linux Boot protocol.",
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(all())]
             Pvh(ref _e) => "failed to configure boot parameter by PVH.",
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             Fdt(ref _e) => "failed to configure boot parameter by FDT.",
@@ -80,9 +80,9 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         use Error::*;
         match self {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(all())]
             Linux(ref e) => Some(e),
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(all())]
             Pvh(ref e) => Some(e),
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             Fdt(ref e) => Some(e),

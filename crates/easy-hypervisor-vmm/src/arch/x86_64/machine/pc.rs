@@ -1518,7 +1518,7 @@ impl MicroVm {
     /// `create_pc`, but the vCPU starts at a bzImage's 64-bit entry with the caller's cmdline (+initrd).
     /// This is the path that lets us inject arbitrary kernel parameters (e.g. systemd.log_target=console)
     /// and directly observe the guest.
-    #[cfg(all(feature = "boot-bzimage", target_arch = "x86_64"))]
+    #[cfg(feature = "boot-bzimage")]
     pub fn create_pc_kernel(config: &MachineConfig) -> Result<Self, VmmError> {
         if !config.machine.is_pc() {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
@@ -2092,7 +2092,7 @@ impl MicroVm {
     /// Direct-kernel boot on the q35 machine loads a Linux bzImage (zero page + long mode). That
     /// loader is compiled out in builds without `boot-bzimage` (e.g. `minimal`, which boots ELF/PVH
     /// kernels only, like qemu `-M microvm`). Fail with a sentence instead of a missing symbol.
-    #[cfg(not(all(feature = "boot-bzimage", target_arch = "x86_64")))]
+    #[cfg(not(feature = "boot-bzimage"))]
     pub fn create_pc_kernel(_config: &MachineConfig) -> Result<Self, VmmError> {
         Err(crate::device_support::missing(
             "boot-bzimage",

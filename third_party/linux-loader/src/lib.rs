@@ -35,7 +35,7 @@
 //! # use std::{io::{Cursor, Read}, fs::File};
 //!
 //! # #[cfg(all(
-//! #     any(target_arch = "x86", target_arch = "x86_64"),
+//! #     all(),
 //! #     any(feature = "elf", feature = "pe", feature = "bzimage")
 //! # ))]
 //! # mod imports {
@@ -46,7 +46,7 @@
 //! # }
 //!
 //! # #[cfg(all(
-//! #     any(target_arch = "x86", target_arch = "x86_64"),
+//! #     all(),
 //! #     any(feature = "elf", feature = "pe", feature = "bzimage")
 //! # ))]
 //! # pub use imports::*;
@@ -58,7 +58,7 @@
 //! # const XEN_HVM_START_MAGIC_VALUE: u32 = 0x336ec578;
 //!
 //! # #[cfg(all(
-//! #     any(target_arch = "x86", target_arch = "x86_64"),
+//! #     all(),
 //! #     any(feature = "elf", feature = "pe", feature = "bzimage")
 //! # ))]
 //! fn build_boot_params() -> (hvm_start_info, Vec<hvm_memmap_table_entry>) {
@@ -77,7 +77,7 @@
 //! }
 //!
 //! # #[cfg(all(
-//! #     any(target_arch = "x86", target_arch = "x86_64"),
+//! #     all(),
 //! #     any(feature = "elf", feature = "pe", feature = "bzimage")
 //! # ))]
 //! fn main() {
@@ -127,9 +127,9 @@ pub mod configurator;
 pub mod loader;
 
 #[allow(clippy::undocumented_unsafe_blocks)]
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all())]
 mod loader_gen;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all())]
 pub use loader_gen::*;
 
 extern crate vm_memory;

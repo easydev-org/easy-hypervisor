@@ -9,7 +9,7 @@
 
 //! Traits and structs for loading bzimage kernels into guest memory.
 
-#![cfg(all(feature = "bzimage", any(target_arch = "x86", target_arch = "x86_64")))]
+#![cfg(all(feature = "bzimage", all()))]
 
 use std::fmt;
 use std::io::{Seek, SeekFrom};

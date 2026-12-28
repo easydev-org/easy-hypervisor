@@ -66,7 +66,6 @@ pub mod firmware;
 #[cfg(feature = "dev-nvme")]
 pub mod nvme;
 pub mod pci;
-#[cfg(target_arch = "x86_64")]
 pub(crate) use crate::arch::x86_64::boot::{
     CMDLINE_ADDR, E820_RAM, E820_RESERVED, KERNEL_LOAD_ADDR, XEN_HVM_START_MAGIC_VALUE,
     ZERO_PAGE_START,
@@ -155,32 +154,9 @@ pub mod diskfile;
 pub mod guest_agent;
 pub mod machine_ap;
 pub mod machine_run;
-#[cfg(target_arch = "x86_64")]
 pub use crate::arch::x86_64::machine::machine_create;
-#[cfg(target_arch = "x86_64")]
 pub use crate::arch::x86_64::machine::machine_pc;
 
-#[cfg(target_arch = "aarch64")]
-impl MicroVm {
-    /// The direct-boot machine on AArch64: the `virt` machine (Image + DTB + GIC + PL011 +
-    /// virtio-mmio). `create()` is the same entry point the CLI/daemon use on all targets.
-    pub fn create(config: &MachineConfig) -> Result<Self, VmmError> {
-        Self::create_aarch64(config)
-    }
-    // The PC machine is an x86 concept; keep the names so the shared CLI/daemon compile on
-    // aarch64 and return a clear message instead of failing to link.
-    fn pc_machine_only() -> Result<Self, VmmError> {
-        Err(VmmError::Load(
-            "machine = q35/i440fx is x86_64-only; on aarch64 use machine = \"virt\"".into(),
-        ))
-    }
-    pub fn create_pc(_config: &MachineConfig) -> Result<Self, VmmError> {
-        Self::pc_machine_only()
-    }
-    pub fn create_pc_kernel(_config: &MachineConfig) -> Result<Self, VmmError> {
-        Self::pc_machine_only()
-    }
-}
 pub mod metrics;
 pub mod net_forward;
 /// P5 device-process isolation for virtio-net (host-side backend child process).
@@ -985,7 +961,7 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
 /// which has no in-kernel PIT — so without it the TSC-deadline timer is armed against the wrong
 /// frequency and the idle vCPU never wakes.
 
-#[cfg(all(feature = "boot-bzimage", target_arch = "x86_64"))]
+#[cfg(feature = "boot-bzimage")]
 fn add_e820(
     params: &mut linux_loader::loader::bootparam::boot_params,
     addr: u64,
@@ -1130,7 +1106,6 @@ mod tests {
         assert_eq!(format_mac(&a1).split(':').count(), 6);
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn gdt_code_descriptor() {
         // 64-bit code: flags 0xa09b -> access 0x9b, flags 0xa (L=1, G=1).
@@ -1139,7 +1114,7 @@ mod tests {
         assert_eq!((e >> 40) & 0xff, 0x9b); // access
     }
 
-    #[cfg(all(feature = "boot-bzimage", target_arch = "x86_64"))]
+    #[cfg(feature = "boot-bzimage")]
     #[test]
     fn e820_fills_entries() {
         let mut p = linux_loader::loader::bootparam::boot_params::default();

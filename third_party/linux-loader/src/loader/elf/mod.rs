@@ -10,7 +10,7 @@
 
 //! Traits and structs for loading elf image kernels into guest memory.
 
-#![cfg(all(feature = "elf", any(target_arch = "x86", target_arch = "x86_64")))]
+#![cfg(all(feature = "elf", all()))]
 
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
