@@ -150,8 +150,11 @@ jobs:
                       got[out] = filesize
               off = data_off + ((filesize + 3) & ~3)
           print("extracted", got)
-          if "guest/busybox" not in got or "guest/busybox.interp" not in got or "guest/busybox.libc" not in got:
-              sys.exit("missing busybox/ld-musl/libc in alpine initramfs")
+          if "guest/busybox" not in got or "guest/busybox.interp" not in got:
+              sys.exit("missing busybox/ld-musl in alpine initramfs")
+          if "guest/busybox.libc" not in got:
+              # libc.musl-*.so.1 is a symlink to the loader; the initrd writer uses the loader bytes.
+              open("guest/busybox.libc", "wb").write(b"")
           PY
           chmod +x guest/busybox
           file guest/busybox || true

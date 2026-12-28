@@ -339,7 +339,9 @@ def main():
             libc = f.read()
         # The ELF interpreter path embedded in the binary is /lib/ld-musl-x86_64.so.1.
         blob += cpio_entry("lib/ld-musl-x86_64.so.1", interp, stat.S_IFREG | 0o755, ino); ino += 1
-        blob += cpio_entry("lib/libc.musl-x86_64.so.1", libc, stat.S_IFREG | 0o755, ino); ino += 1
+        # libc.musl-*.so.1 is a symlink to the loader in Alpine; a hard copy works the same and
+        # keeps the cpio writer simple.
+        blob += cpio_entry("lib/libc.musl-x86_64.so.1", interp, stat.S_IFREG | 0o755, ino); ino += 1
     # /init is a #!/bin/sh script: the kernel resolves the interpreter in the initramfs, so
     # /bin/sh (and the applets the script calls) must exist before init runs.
     for applet in (
