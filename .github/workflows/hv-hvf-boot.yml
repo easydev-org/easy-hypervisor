@@ -11,8 +11,9 @@ name: hv-hvf-boot
 # The macOS runner (macos-26-intel) exposes VT-x through Hypervisor.framework (verified by
 # hv-host-smoke.yml: hv_vm_create=0 / hv_vcpu_create=0).
 #
-# Guest assets are fetched/built in a fast ubuntu-latest prep job and passed to the macOS job as an
-# artifact: ghcr.io downloads are very slow from the macOS runners (~15 min for a 9 MiB blob).
+# Guest assets are fetched/built in a fast ubuntu-latest prep job and published to the ci/hvf-guest
+# branch; the macOS job checks that branch out into guest/ (ghcr.io / artifact downloads are very
+# slow from the macOS runners).
 on:
   push:
     branches: [feat/aarch64, main]
@@ -30,7 +31,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: hv-hvf-boot-${{ github.ref }}
@@ -136,12 +137,26 @@ jobs:
           python3 scripts/mk-virtio-blk-disk.py guest/disk.img 16
           ls -la guest
 
-      - name: upload guest assets
-        uses: actions/upload-artifact@v4
-        with:
-          name: hvf-guest
-          path: guest/
-          retention-days: 7
+      # Artifact downloads to the macOS runner are extremely slow (~10+ min); git fetch from
+      # github.com is fast there, so publish the assets on a dedicated branch and let the macOS
+      # job check that branch out into `guest/`.
+      - name: publish guest assets to ci/hvf-guest branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/guest-repo"
+          mkdir -p "$repo"
+          cd "$repo"
+          git init -q
+          git config user.email "ehyp-ci@users.noreply.github.com"
+          git config user.name "ehyp-ci"
+          cp -r "$GITHUB_WORKSPACE/guest/." .
+          git add -A
+          git commit -qm "HVF CI guest assets"
+          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $auth" push -f \
+            "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/ci/hvf-guest
 
   boot:
     name: microvm boot smoke (HVF x86_64)
@@ -214,10 +229,10 @@ jobs:
           codesign -s - --entitlements "$RUNNER_TEMP/ent.plist" -f target/release/ehyp
           codesign -d --entitlements :- target/release/ehyp
 
-      - name: download guest assets
-        uses: actions/download-artifact@v4
+      - name: fetch guest assets (ci/hvf-guest branch)
+        uses: actions/checkout@v4
         with:
-          name: hvf-guest
+          ref: ci/hvf-guest
           path: guest
 
       - name: boot microvm guest under HVF (base - serial + userspace)
