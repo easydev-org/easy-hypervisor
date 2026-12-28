@@ -107,13 +107,28 @@ jobs:
           codesign -s - --entitlements "$RUNNER_TEMP/ent.plist" -f target/release/ehyp
           codesign -d --entitlements :- target/release/ehyp
 
-      - name: fetch microvm guest (bzImage from GHCR) + build tiny busybox initramfs
+      - name: fetch microvm guest (bzImage from GHCR)
         run: |
           set -euo pipefail
           mkdir -p guest
-          bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm microvm-bzImage guest/microvm-bzImage
-          curl -fsSL --retry 5 -o guest/busybox https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox
+          timeout 600 bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm microvm-bzImage guest/microvm-bzImage
+          ls -la guest/microvm-bzImage
+
+      - name: build tiny busybox initramfs
+        run: |
+          set -euo pipefail
+          # busybox.net can be slow from the runner; try it with a bounded timeout, then fall back
+          # to the alpine-minimal rootfs tarball's /bin/busybox from the same GHCR artifact family.
+          if ! curl -fsSL --connect-timeout 15 --max-time 180 --retry 2 --retry-delay 3 \
+              -o guest/busybox https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox; then
+            timeout 600 bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal /tmp/alpine-rootfs.tar.gz
+            mkdir -p /tmp/alpine-rootfs
+            tar -xzf /tmp/alpine-rootfs.tar.gz -C /tmp/alpine-rootfs ./bin/busybox 2>/dev/null || \
+              tar -xzf /tmp/alpine-rootfs.tar.gz -C /tmp/alpine-rootfs bin/busybox
+            cp /tmp/alpine-rootfs/bin/busybox guest/busybox
+          fi
           chmod +x guest/busybox
+          file guest/busybox || true
           python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd.cpio.gz base
           python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd-smp.cpio.gz smp
           python3 scripts/mk-busybox-initrd.py guest/busybox guest/initrd-disk.cpio.gz disk
