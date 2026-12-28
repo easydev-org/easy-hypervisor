@@ -238,7 +238,10 @@ jobs:
           rm -rf guest
           mkdir -p guest
           git -C guest init -q
-          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          # Portable base64 (macOS `base64` has no `-w0`; an empty auth header makes git prompt
+          # for a username forever on the runner's open stdin).
+          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+          export GIT_TERMINAL_PROMPT=0
           ok=0
           for try in 1 2 3; do
             echo "fetch attempt $try ($(date -u +%H:%M:%S))"
