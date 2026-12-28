@@ -138,7 +138,7 @@ jobs:
               name = data[off+110:off+110+namesize-1].decode(errors="replace")
               data_off = off + 110 + namesize
               data_off = (data_off + 3) & ~3
-              if name in ("bin/busybox", "./bin/busybox", "/bin/busybox"):
+              if name in ("bin/busybox", "./bin/busybox", "/bin/busybox", "usr/bin/busybox", "./usr/bin/busybox"):
                   found = data[data_off:data_off+filesize]
                   break
               off = data_off + ((filesize + 3) & ~3)
