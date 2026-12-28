@@ -221,6 +221,7 @@ jobs:
           path: guest
 
       - name: boot microvm guest under HVF (base - serial + userspace)
+        timeout-minutes: 5
         env:
           EHYP_HVF_TRACE: "1"
         run: |
@@ -245,6 +246,7 @@ jobs:
           grep -a "Linux version" "$wd/serial.log"
 
       - name: boot microvm guest under HVF (SMP - 2 vCPUs online)
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           wd="$PWD/run-smp"
@@ -266,6 +268,7 @@ jobs:
           bash scripts/hvf-smoke.sh "$wd/m.toml" "$wd" "EHYP_SMP_OK 2" "EHYP_SMP_FAIL" 180
 
       - name: boot microvm guest under HVF (virtio-blk read)
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           wd="$PWD/run-disk"
@@ -288,6 +291,7 @@ jobs:
           bash scripts/hvf-smoke.sh "$wd/m.toml" "$wd" "EHYP_BLK_OK WHPX_VIRTIO_BLK_OK" "EHYP_BLK_FAIL" 180
 
       - name: HVF snapshot + cross-process restore (control socket over tcp)
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           wd="$PWD/run-snap"

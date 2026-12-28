@@ -23,7 +23,12 @@ PID=$!
 deadline=$(( $(date +%s) + TIMEOUT ))
 found=0
 bad=0
+n=0
 while [ "$(date +%s)" -lt "$deadline" ]; do
+  n=$((n + 1))
+  if [ $((n % 25)) = 0 ]; then
+    echo "[smoke $(date -u +%H:%M:%S)] waiting... serial=$([ -f "$SERIAL" ] && wc -c < "$SERIAL" || echo none) err=$([ -f "$ERR" ] && wc -l < "$ERR" || echo none)"
+  fi
   if [ -f "$SERIAL" ]; then
     if [ -n "$BAD" ] && LC_ALL=C grep -aqE "$BAD" "$SERIAL"; then
       bad=1
