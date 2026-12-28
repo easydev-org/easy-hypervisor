@@ -145,34 +145,51 @@ fn build_iort() -> Vec<u8> {
 /// Offsets follow ACPI 6.3 Table 5.9 (FADT rev 6): FLAGS at 112, RESET_REG GAS at 116..128,
 /// ARM_BOOT_ARCH at 128 (PSCI bit1), FADT_MINOR at 129, X_DSDT at 140.
 fn build_fadt(dsdt_addr: u32) -> Vec<u8> {
+    // ACPI 6.3 FADT layout (offsets are TABLE offsets, including the 36-byte SDT header):
+    //   36 FACS(4) 40 DSDT(4) 44 Model 45 PreferredProfile 46 SCI_INT(2) 48 SMI_CMD(4)
+    //   52 ACPI_ENABLE 53 ACPI_DISABLE 54 S4BIOS_REQ 55 PSTATE
+    //   56..88 PM1a/PM1b EVT/CNT, PM2, PM_TMR, GPE0/1 blocks (all zero: hardware-reduced)
+    //   88..95 block lengths etc.; 108 CENTURY; 109 IAPC_BOOT_ARCH(2); 111 RESERVED;
+    //   112 FLAGS(4); 116 RESET_REG GAS(12); 128 RESET_VALUE; 129 ARM_BOOT_ARCH(2);
+    //   131 MINOR_REVISION; 132 X_FACS(8); 140 X_DSDT(8); ... 276 total.
     let mut body = vec![0u8; 276 - 36];
-    let w32 = |b: &mut Vec<u8>, off: usize, v: u32| b[off - 36..off - 36 + 4].copy_from_slice(&v.to_le_bytes());
+    let w32 = |b: &mut Vec<u8>, off: usize, v: u32| b[off - 36..off - 32].copy_from_slice(&v.to_le_bytes());
+    let w16 = |b: &mut Vec<u8>, off: usize, v: u16| b[off - 36..off - 34].copy_from_slice(&v.to_le_bytes());
     let w8 = |b: &mut Vec<u8>, off: usize, v: u8| b[off - 36] = v;
-    w32(&mut body, 40, 0); // FIRMWARE_CTRL
-    w32(&mut body, 44, dsdt_addr); // DSDT
-    w8(&mut body, 46, 1); // PM1_PROFILE (unused)
-    w32(&mut body, 48, 0); // SCI_INT (none: HW-reduced)
-    w32(&mut body, 52, 0); // SMI_CMD
-    // PM1/PM2/PM_TMR/GPE blocks all zero (hardware-reduced: no power management registers).
-    // FLAGS: HW_REDUCED_ACPI (bit20) | WBINVD (bit0).
+    w32(&mut body, 36, 0); // FACS (none)
+    w32(&mut body, 40, dsdt_addr); // DSDT
+    w8(&mut body, 44, 0); // Model
+    w8(&mut body, 45, 1); // PreferredProfile
+    w16(&mut body, 46, 0); // SCI_INT (none: hardware-reduced)
+    w32(&mut body, 48, 0); // SMI_CMD
+    // FLAGS: HW_REDUCED_ACPI (bit 20) | WBINVD (bit 0).
     w32(&mut body, 112, (1 << 20) | (1 << 0));
-    // ARM_BOOT_ARCH (offset 128): PSCI-compliant (bit1).
-    w8(&mut body, 128, 0x02);
-    w8(&mut body, 129, 0); // FADT minor
+    // ARM_BOOT_ARCH: PSCI-compliant (bit0) + HVC conduit (bit1) -> 0x3.
+    w16(&mut body, 129, 0x3);
+    w8(&mut body, 131, 0); // minor revision
     table(b"FACP", b"EASYARFA", 6, &body)
 }
 
 /// SPCR — PL011 serial console at VIRT_UART0, GIC SPI 1 (GIC id 33).
 fn build_spcr() -> Vec<u8> {
+    // SPCR v2 (ACPI 6.3 Table 5.71): 0 InterfaceType, 1 Reserved, 2-3 Reserved,
+    // 4..16 GAS (space, bit width, bit offset, access size, 8-byte address),
+    // 16 InterruptType, 17 Reserved, 18..22 GSI(4), 22 BaudRate, 23 Parity, 24 StopBits,
+    // 25 FlowControl, 26 TerminalType, 27 Language, 28..40 PCI device/vendor/bus/dev/fn...
     let mut b = vec![0u8; 80 - 36];
     b[0] = 0x0d; // interface type: ARM PL011
     b[4] = 0x00; // GAS space id: system memory
-    b[6] = 0x00; // reg bit width (0 = 32-bit)
-    b[8..12].copy_from_slice(&(VIRT_UART0 as u32).to_le_bytes());
-    b[12] = 0x08; // interrupt type: ARM GIC
-    b[14..18].copy_from_slice(&33u32.to_le_bytes()); // GSI = GIC id 33 (SPI 1)
-    b[18] = 7; // baud rate 115200
-    b[21] = 0; // terminal type
+    b[5] = 32; // register bit width
+    b[6] = 0; // bit offset
+    b[7] = 0; // access size
+    b[8..16].copy_from_slice(&VIRT_UART0.to_le_bytes());
+    b[16] = 0x08; // interrupt type: ARM GIC
+    b[18..22].copy_from_slice(&33u32.to_le_bytes()); // GSI = GIC id 33 (SPI 1)
+    b[22] = 7; // baud rate 115200
+    b[23] = 0; // parity none
+    b[24] = 0; // stop bits 1
+    b[25] = 0; // flow control none
+    b[26] = 0; // terminal type vt100
     table(b"SPCR", b"EASYARSP", 2, &b)
 }
 
@@ -372,13 +389,157 @@ fn build_dsdt(mmio: &[MmioDev]) -> Vec<u8> {
 fn build_rsdp(xsdt: u64) -> Vec<u8> {
     let mut r = vec![0u8; 36];
     r[0..8].copy_from_slice(b"RSD PTR ");
-    r[8..14].copy_from_slice(&OEM_ID);
+    // Byte 8 is the v1 checksum; OEM ID occupies 9..15 and revision is byte 15 (ACPI spec).
+    r[9..15].copy_from_slice(&OEM_ID);
     r[15] = 2; // revision 2
     r[20..24].copy_from_slice(&36u32.to_le_bytes()); // length
     r[24..32].copy_from_slice(&xsdt.to_le_bytes());
-    let sum = r.iter().fold(0u8, |a, &b| a.wrapping_add(b));
-    r[32] = 0u8.wrapping_sub(sum);
+    // ACPI rev2 requires both the 20-byte v1 checksum (byte 8) and the 36-byte extended checksum
+    // (byte 32).
+    let sum1 = r[0..20].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    r[8] = 0u8.wrapping_sub(sum1);
+    let sum2 = r.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    r[32] = 0u8.wrapping_sub(sum2);
     r
+}
+
+/// Result of building the qemu-compatible ACPI table-loader payload for UEFI (AAVMF) boots: the
+/// tables blob with internal pointers as offsets relative to blob start (XSDT first), the loader
+/// script (ALLOCATE / ADD_POINTER / ADD_CHECKSUM / WRITE_POINTER), and the RSDP whose XSDT field
+/// is filled by the loader.
+pub struct LoaderAcpi {
+    pub tables: Vec<u8>,
+    pub loader: Vec<u8>,
+    pub rsdp: Vec<u8>,
+}
+
+const QEMU_LOADER_ENTRY_SIZE: usize = 128;
+const QEMU_LOADER_FNAME_SIZE: usize = 56;
+const CMD_ALLOCATE: u32 = 1;
+const CMD_ADD_POINTER: u32 = 2;
+const CMD_ADD_CHECKSUM: u32 = 3;
+const CMD_WRITE_POINTER: u32 = 4;
+const ALLOC_HIGH: u8 = 1;
+
+fn loader_entry(cmd_type: u32) -> Vec<u8> {
+    let mut e = vec![0u8; QEMU_LOADER_ENTRY_SIZE];
+    e[0..4].copy_from_slice(&cmd_type.to_le_bytes());
+    e
+}
+fn put_name(dst: &mut [u8], name: &str) {
+    let b = name.as_bytes();
+    let n = b.len().min(QEMU_LOADER_FNAME_SIZE - 1);
+    dst[..n].copy_from_slice(&b[..n]);
+}
+
+/// Build the ACPI tables + qemu table-loader for UEFI (AAVMF/QemuFwCfgAcpiPlatform) boots.
+/// Layout: XSDT at blob offset 0, then FADT(rev6, 276 bytes), MADT, GTDT, IORT, SPCR, DSDT.
+/// All internal pointers are emitted as offsets (the loader adds the allocated base).
+pub fn build_loader(vcpus: u32, gicv3: bool, mmio: &[MmioDev]) -> LoaderAcpi {
+    let xsdt_len = 36 + 5 * 8;
+    let fadt_off = xsdt_len as u64;
+    let fadt_len = 276u64;
+    let madt_off = fadt_off + fadt_len;
+    let madt = build_madt(vcpus, gicv3);
+    let gtdt_off = madt_off + madt.len() as u64;
+    let gtdt = build_gtdt();
+    let iort_off = gtdt_off + gtdt.len() as u64;
+    let iort = build_iort();
+    let spcr_off = iort_off + iort.len() as u64;
+    let spcr = build_spcr();
+    let dsdt_off = spcr_off + spcr.len() as u64;
+    let dsdt = build_dsdt(mmio);
+    let xsdt_off = 0u64;
+    let _ = &xsdt_off;
+
+    // FADT with DSDT pointers as offsets (32-bit DSDT field at 40, 64-bit X_DSDT at 140).
+    let mut fadt = build_fadt(0);
+    fadt[40..44].copy_from_slice(&(dsdt_off as u32).to_le_bytes());
+    fadt[140..148].copy_from_slice(&dsdt_off.to_le_bytes());
+    // DSDT 32-bit pointer is patched by AddPointer (4 bytes) as well.
+
+    // XSDT with entries as offsets relative to blob start.
+    let mut xsdt_body = Vec::new();
+    for off in [fadt_off, madt_off, gtdt_off, iort_off, spcr_off] {
+        xsdt_body.extend_from_slice(&off.to_le_bytes());
+    }
+    let mut xsdt = table(b"XSDT", b"EASYARXS", 1, &xsdt_body);
+    // Clear checksums for tables that get re-checksummed by the loader.
+    xsdt[9] = 0;
+    fadt[9] = 0;
+
+    let mut tables = Vec::new();
+    tables.extend_from_slice(&xsdt);
+    tables.extend_from_slice(&fadt);
+    tables.extend_from_slice(&madt);
+    tables.extend_from_slice(&gtdt);
+    tables.extend_from_slice(&iort);
+    tables.extend_from_slice(&spcr);
+    tables.extend_from_slice(&dsdt);
+
+    let mut loader = Vec::new();
+    // 1) ALLOCATE etc/acpi/tables
+    let mut e = loader_entry(CMD_ALLOCATE);
+    put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
+    e[4 + QEMU_LOADER_FNAME_SIZE..4 + QEMU_LOADER_FNAME_SIZE + 4]
+        .copy_from_slice(&16u32.to_le_bytes());
+    e[4 + QEMU_LOADER_FNAME_SIZE + 4] = ALLOC_HIGH;
+    loader.extend_from_slice(&e);
+    // 2) ADD_POINTER for each XSDT entry.
+    for i in 0..5usize {
+        let xo = 36 + i * 8;
+        let mut e = loader_entry(CMD_ADD_POINTER);
+        put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
+        put_name(
+            &mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE],
+            "etc/acpi/tables",
+        );
+        let po = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
+        e[po..po + 4].copy_from_slice(&(xo as u32).to_le_bytes());
+        e[po + 4] = 8;
+        loader.extend_from_slice(&e);
+    }
+    // 3) ADD_POINTER for FADT DSDT (4-byte at fadt_off+40) and X_DSDT (8-byte at fadt_off+140).
+    for (off, size) in [(fadt_off as usize + 40, 4usize), (fadt_off as usize + 140, 8usize)] {
+        let mut e = loader_entry(CMD_ADD_POINTER);
+        put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
+        put_name(
+            &mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE],
+            "etc/acpi/tables",
+        );
+        let po = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
+        e[po..po + 4].copy_from_slice(&(off as u32).to_le_bytes());
+        e[po + 4] = size as u8;
+        loader.extend_from_slice(&e);
+    }
+    // 4) ADD_CHECKSUM for XSDT and FACP.
+    for (toff, tlen) in [(0usize, xsdt_len), (fadt_off as usize, fadt_len as usize)] {
+        let mut e = loader_entry(CMD_ADD_CHECKSUM);
+        put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
+        let p = 4 + QEMU_LOADER_FNAME_SIZE;
+        e[p..p + 4].copy_from_slice(&((toff + 9) as u32).to_le_bytes());
+        e[p + 4..p + 8].copy_from_slice(&(toff as u32).to_le_bytes());
+        e[p + 8..p + 12].copy_from_slice(&(tlen as u32).to_le_bytes());
+        loader.extend_from_slice(&e);
+    }
+    // 5) WRITE_POINTER: patch etc/acpi/rsdp's XSDT field (offset 24, 8 bytes) at tables + 0.
+    {
+        let mut e = loader_entry(CMD_WRITE_POINTER);
+        put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/rsdp");
+        put_name(
+            &mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE],
+            "etc/acpi/tables",
+        );
+        let p = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
+        e[p..p + 4].copy_from_slice(&24u32.to_le_bytes());
+        e[p + 4..p + 8].copy_from_slice(&0u32.to_le_bytes());
+        e[p + 8] = 8;
+        loader.extend_from_slice(&e);
+    }
+
+    // RSDP with XSDT field zero; OVMF recomputes checksums after WRITE_POINTER.
+    let rsdp = build_rsdp(0);
+    LoaderAcpi { tables, loader, rsdp }
 }
 
 /// Build the arm `virt` ACPI tables. `tables_load` is the guest-physical base of the tables blob.
@@ -452,5 +613,33 @@ mod tests {
             let xsdt = u64::from_le_bytes(b.rsdp[24..32].try_into().unwrap());
             assert!(xsdt > TABLES_ADDR && xsdt < TABLES_ADDR + b.tables.len() as u64);
         }
+    }
+
+    #[test]
+    fn loader_blob_has_xsdt_first_and_valid_loader_commands() {
+        let mmio: Vec<MmioDev> = (0..4)
+            .map(|i| MmioDev { uid: i, addr: VIRT_VIRTIO_MMIO + i as u64 * VIRT_VIRTIO_MMIO_STRIDE, gsi: 48 + i as u32 })
+            .collect();
+        let l = build_loader(2, false, &mmio);
+        // XSDT first at offset 0, with FADT at offset xsdt_len.
+        assert_eq!(&l.tables[0..4], b"XSDT");
+        let xsdt_len = u32::from_le_bytes(l.tables[4..8].try_into().unwrap()) as usize;
+        assert_eq!(&l.tables[xsdt_len..xsdt_len + 4], b"FACP");
+        // All XSDT entries are offsets inside the blob.
+        let mut off = 36usize;
+        while off + 8 <= xsdt_len {
+            let o = u64::from_le_bytes(l.tables[off..off + 8].try_into().unwrap()) as usize;
+            assert!(o + 4 <= l.tables.len(), "XSDT entry {:#x} outside blob", o);
+            off += 8;
+        }
+        // Loader: 128-byte entries, starts with ALLOCATE of etc/acpi/tables, ends with WRITE_POINTER.
+        assert_eq!(l.loader.len() % 128, 0);
+        assert_eq!(u32::from_le_bytes(l.loader[0..4].try_into().unwrap()), CMD_ALLOCATE);
+        let last = l.loader.len() - 128;
+        assert_eq!(u32::from_le_bytes(l.loader[last..last + 4].try_into().unwrap()), CMD_WRITE_POINTER);
+        // RSDP has a valid v1 checksum over the first 20 bytes.
+        assert_eq!(&l.rsdp[0..8], b"RSD PTR ");
+        let s1: u8 = l.rsdp[0..20].iter().fold(0, |a, &x| a.wrapping_add(x));
+        assert_eq!(s1, 0);
     }
 }

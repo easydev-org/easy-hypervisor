@@ -360,6 +360,25 @@ impl MicroVm {
         for i in 0..VIRT_VIRTIO_MMIO_COUNT.min(8) {
             virtio_irqs.push((VIRT_VIRTIO_MMIO + i * VIRT_VIRTIO_MMIO_STRIDE, 48 + i as u32));
         }
+        // ACPI tables for the UEFI path: EDK2 (ArmVirtQemu) installs ACPI only through the qemu
+        // fw_cfg table-loader files (etc/acpi/tables, etc/table-loader, etc/acpi/rsdp). Without
+        // them the firmware publishes no ACPI tables and a Linux EFI stub gets an empty ACPI
+        // configuration table (and hangs in early init).
+        {
+            let mmio_acpi: Vec<crate::arch::aarch64::acpi::MmioDev> = virtio_irqs
+                .iter()
+                .enumerate()
+                .map(|(i, &(base, gsi))| crate::arch::aarch64::acpi::MmioDev { uid: i as u8, addr: base, gsi })
+                .collect();
+            let la = crate::arch::aarch64::acpi::build_loader(
+                config.vcpus.max(1) as u32, false, &mmio_acpi);
+            vm.arm_fwcfg_files(vec![
+                ("etc/acpi/tables".to_string(), la.tables),
+                ("etc/table-loader".to_string(), la.loader),
+                ("etc/acpi/rsdp".to_string(), la.rsdp),
+            ])
+            .map_err(|e| VmmError::Kvm(format!("arm fwcfg files: {e}")))?;
+        }
         let acpi_base = crate::arch::aarch64::acpi::reserved_base(VIRT_RAM_BASE, mem_size);
         // DTB placed at the top of the low 2 MiB of RAM? The firmware expects the DTB pointer in
         // x0 at entry, anywhere in RAM that does not overlap the firmware's own allocations: put
@@ -387,20 +406,7 @@ impl MicroVm {
         use vm_memory::Bytes;
         mem.write_slice(&dtb, GuestAddress(dtb_addr))
             .map_err(|e| VmmError::Memory(format!("load UEFI DTB: {e}")))?;
-        {
-            let mmio: Vec<crate::arch::aarch64::acpi::MmioDev> = virtio_irqs
-                .iter()
-                .enumerate()
-                .map(|(i, &(base, gsi))| crate::arch::aarch64::acpi::MmioDev { uid: i as u8, addr: base, gsi })
-                .collect();
-            let built = crate::arch::aarch64::acpi::build(
-                config.vcpus.max(1) as u32, false, &mmio, acpi_base + 0x1000);
-            mem.write_slice(&built.rsdp, GuestAddress(acpi_base))
-                .map_err(|e| VmmError::Memory(format!("load arm ACPI RSDP: {e}")))?;
-            mem.write_slice(&built.tables, GuestAddress(acpi_base + 0x1000))
-                .map_err(|e| VmmError::Memory(format!("load arm ACPI tables: {e}")))?;
-            tracing::info!(rsdp = format!("{:#x}", acpi_base), tables = built.tables.len(), "arm ACPI tables loaded (UEFI)");
-        }
+        // The ACPI tables are published to the firmware via fw_cfg table-loader (see above).
         let serial = config
             .serial_log
             .as_ref()

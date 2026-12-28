@@ -61,6 +61,8 @@ pub(crate) struct TcgShared {
     /// RAM size + cpu count for the fw_cfg RAM_SIZE / NB_CPUS items (set at first pflash map).
     pub fwcfg_ram: AtomicU64,
     pub fwcfg_cpus: AtomicU32,
+    /// Extra fw_cfg files exposed in FILE_DIR (ACPI tables/loader/rsdp for UEFI boots).
+    pub fwcfg_files: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 /// The TCG `Hypervisor`: software emulation, no host hypervisor needed.
@@ -99,6 +101,7 @@ impl Hypervisor for TcgAarch64 {
                 has_fwcfg: AtomicBool::new(false),
                 fwcfg_ram: AtomicU64::new(0),
                 fwcfg_cpus: AtomicU32::new(1),
+                fwcfg_files: Mutex::new(Vec::new()),
             }),
             vcpus: AtomicU32::new(0),
         }))
@@ -172,9 +175,11 @@ impl Vm for TcgVm {
             bus.map(*base, 0x400_0000, Box::new(ArmPFlash { pf: p, base: *base }));
         }
         if sc.has_fwcfg.load(Ordering::Relaxed) {
+            let files = sc.fwcfg_files.lock().unwrap_or_else(|e| e.into_inner()).clone();
             bus.map(0x0902_0000, 0x18, Box::new(ArmFwCfg::new(
                 sc.fwcfg_ram.load(Ordering::Relaxed),
                 sc.fwcfg_cpus.load(Ordering::Relaxed),
+                files,
             )));
         }
         Ok(Box::new(TcgVcpu {
@@ -226,6 +231,11 @@ impl Vm for TcgVm {
     fn arm_fwcfg(&self, ram_size: u64, cpus: u32) -> Result<(), HvError> {
         self.shared.fwcfg_ram.store(ram_size, Ordering::Relaxed);
         self.shared.fwcfg_cpus.store(cpus, Ordering::Relaxed);
+        Ok(())
+    }
+    fn arm_fwcfg_files(&self, files: Vec<(String, Vec<u8>)>) -> Result<(), HvError> {
+        let mut g = self.shared.fwcfg_files.lock().unwrap_or_else(|e| e.into_inner());
+        g.extend(files);
         Ok(())
     }
 }
@@ -527,12 +537,15 @@ struct ArmFwCfg {
 }
 
 impl ArmFwCfg {
-    fn new(ram_size: u64, cpus: u32) -> Self {
+    fn new(ram_size: u64, cpus: u32, files: Vec<(String, Vec<u8>)>) -> Self {
         let mut f = crate::fw_cfg::FwCfg::new();
         f.set_nographic(true);
         f.set_ram_size(ram_size);
         f.set_max_cpus(cpus.max(1));
         f.set_nb_cpus(cpus.max(1));
+        for (name, data) in files {
+            f.add_file(&name, data);
+        }
         ArmFwCfg { inner: f }
     }
 }
@@ -541,17 +554,16 @@ impl super::bus::Device for ArmFwCfg {
     fn read(&mut self, off: u64, size: usize) -> u64 {
         match off {
             0x00..=0x07 => {
-                // data port: read `size` bytes from the currently selected item (little-endian
-                // assembly of the byte stream, matching qemu's fw_cfg_data_mem_ops).
+                // qemu's fw_cfg data register (DEVICE_BIG_ENDIAN) delivers the item bytes in order
+                // for a CPU load; assemble little-endian so a 32-bit load yields the first 4 item
+                // bytes in memory order.
                 let mut v = 0u64;
                 for i in 0..size.min(8) {
                     v |= (self.inner.read_data_keyed() as u64) << (8 * i);
                 }
                 v
             }
-            0x08..=0x0f => (self.inner.cur_key() as u64) << 48, // selector reads back in the
-            // big-endian high half (qemu fw_cfg_ctl_mem_ops returns the selector in the top 16 bits
-            // for a 16-bit read: the value was stored BE).
+            0x08..=0x0f => (self.inner.cur_key() as u64) << 48,
             0x10..=0x17 => self.inner.read_dma() & 0xffff_ffff,
             0x18..=0x1f => 0,
             _ => 0,
@@ -560,15 +572,19 @@ impl super::bus::Device for ArmFwCfg {
     fn write(&mut self, off: u64, size: usize, val: u64) {
         match off {
             0x08..=0x0f => {
-                // selector: qemu writes a 16-bit big-endian value at offset 8 (or 32-bit where the
-                // BE selector sits in the low half). For a 16-bit access, val holds the BE value.
-                let key = if size <= 2 { val as u16 } else { (val & 0xffff) as u16 };
-                self.inner.write_selector(key);
+                // qemu's fw_cfg MMIO selector is big-endian (DEVICE_BIG_ENDIAN): the guest stores a
+                // 16-bit BE key, so on a little-endian bus the bytes arrive swapped (key 0x0019
+                // appears as 0x1900). Byte-swap according to the access size.
+                let be = match size {
+                    1 => val & 0xff,
+                    2 => (val as u16).swap_bytes() as u64,
+                    4 => (val as u32).swap_bytes() as u64,
+                    _ => (val as u64).swap_bytes(),
+                };
+                self.inner.write_selector((be & 0xffff) as u16);
             }
             0x10..=0x17 => self.inner.write_dma(val & 0xffff_ffff),
-            0x18..=0x1f => {
-                // DMA trigger: not implemented for MMIO (AAVMF falls back to byte reads).
-            }
+            0x18..=0x1f => {}
             _ => {}
         }
     }

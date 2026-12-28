@@ -294,6 +294,11 @@ pub trait Vm: Send + Sync {
     fn arm_fwcfg(&self, _ram_size: u64, _cpus: u32) -> Result<(), HvError> {
         Err(HvError::Unavailable("arm_fwcfg".into()))
     }
+    /// ARM virt: add named fw_cfg files (e.g. `etc/acpi/tables`, `etc/table-loader`,
+    /// `etc/acpi/rsdp`) that UEFI firmware reads through the file directory.
+    fn arm_fwcfg_files(&self, _files: Vec<(String, Vec<u8>)>) -> Result<(), HvError> {
+        Err(HvError::Unavailable("arm_fwcfg_files".into()))
+    }
     /// Whether the backend can deliver an x86 TSC-deadline timer (CPUID leaf 1 ECX bit 24).
     fn tsc_deadline_timer(&self) -> bool { false }
     /// Whether the machine must run the userspace PIC/IOAPIC/PIT models (backends without an
