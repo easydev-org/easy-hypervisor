@@ -11,7 +11,7 @@
 //! |--------------------------------------|--------------------------------------------------------|
 //! | `/dev/kvm` + `KVM_CREATE_VM`         | `hv_vm_create(HV_VM_DEFAULT)`                           |
 //! | `KVM_SET_USER_MEMORY_REGION`         | `hv_vm_map` / `hv_vm_unmap`                             |
-//! | `KVM_CREATE_VCPU` + `KVM_RUN`        | `hv_vcpu_create` + `hv_vcpu_run_until(HV_DEADLINE_FOREVER)` |
+//! | `KVM_CREATE_VCPU` + `KVM_RUN`        | `hv_vcpu_create` + `hv_vcpu_run_until(deadline)` (5 ms slices) |
 //! | `KVM_GET/SET_REGS`                   | `hv_vcpu_read/write_register` (`HV_X86_RIP/RAX/...`)    |
 //! | `KVM_GET/SET_SREGS`                  | VMCS guest fields (`hv_vmx_vcpu_read/write_vmcs`)       |
 //! | `KVM_GET/SET_MSRS`                   | `hv_vcpu_read/write_msr` / native MSRs via the VMCS     |
@@ -212,6 +212,7 @@ const EXIT_EPT_VIOLATION: u32 = 48;
 const EXIT_EPT_MISCONFIG: u32 = 49;
 const EXIT_XSETBV: u32 = 55;
 const EXIT_WBINVD: u32 = 54;
+const EXIT_VMX_PREEMPT: u32 = 52;
 
 // VM-entry interruption info
 const VMCS_INTR_VALID: u32 = 1 << 31;
@@ -324,6 +325,32 @@ fn host_rdtsc() -> u64 {
         core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack, nomem));
     }
     ((hi as u64) << 32) | lo as u64
+}
+
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+#[link(name = "System")]
+extern "C" {
+    fn mach_absolute_time() -> u64;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+}
+
+/// Deadline `ns` nanoseconds from now in mach absolute-time units, or `HV_DEADLINE_FOREVER` if the
+/// conversion fails. `hv_vcpu_run_until` uses the VMX preemption timer for finite deadlines, so the
+/// vCPU returns to userspace regularly and can observe stop requests / service devices.
+fn host_deadline_after_ns(ns: u64) -> u64 {
+    let mut tb = MachTimebaseInfo { numer: 0, denom: 0 };
+    let rc = unsafe { mach_timebase_info(&mut tb) };
+    if rc != 0 || tb.denom == 0 || tb.numer == 0 {
+        return HV_DEADLINE_FOREVER;
+    }
+    let ticks = (ns as u128 * tb.denom as u128 / tb.numer as u128) as u64;
+    let now = unsafe { mach_absolute_time() };
+    now.saturating_add(ticks.max(1))
 }
 
 /// `sysctlbyname` for the TSC frequency (Hz) on macOS.
@@ -2440,7 +2467,14 @@ impl HvfVcpu {
             }
             // Stage a pending interrupt into the VM-entry interruption-info field (or NMI).
             let _ = self.inject_pending()?;
-            let r = unsafe { hv_vcpu_run_until(v, HV_DEADLINE_FOREVER) };
+            // Bound each VM-entry slice to ~5 ms so the vCPU thread returns to userspace regularly
+            // (checking stop requests, device events, and avoiding a kernel-wedged thread on exit).
+            let deadline = host_deadline_after_ns(5_000_000);
+            let mut r = unsafe { hv_vcpu_run_until(v, deadline) };
+            if r != HV_SUCCESS && deadline != HV_DEADLINE_FOREVER {
+                // VMX preemption timer unavailable: fall back to an unbounded run.
+                r = unsafe { hv_vcpu_run_until(v, HV_DEADLINE_FOREVER) };
+            }
             if r != HV_SUCCESS {
                 let status = {
                     let mut st: u32 = 0;
@@ -2587,7 +2621,7 @@ impl HvfVcpu {
                     }
                     continue;
                 }
-                EXIT_NMI_WINDOW | EXIT_EXT_INTR => {
+                EXIT_NMI_WINDOW | EXIT_EXT_INTR | EXIT_VMX_PREEMPT => {
                     return Ok(Some(Exit::Yield));
                 }
                 EXIT_RDPMC => {
