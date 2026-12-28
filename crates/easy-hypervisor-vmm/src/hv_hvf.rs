@@ -101,6 +101,7 @@ const HV_X86_DR7: u32 = 48;
 const HV_X86_XCR0: u32 = 50;
 
 // VMCS field encodings (hv_arch_vmx.h / Intel SDM)
+const VMCS_CTRL_TSC_OFFSET: u32 = 0x0000_2010;
 const VMCS_GUEST_PHYSICAL_ADDRESS: u32 = 0x0000_2400;
 const VMCS_GUEST_IA32_EFER: u32 = 0x0000_2806;
 const VMCS_GUEST_PDPTE0: u32 = 0x0000_280a;
@@ -270,8 +271,6 @@ extern "C" {
     fn hv_vcpu_run_until(vcpu: HvVcpu, deadline: u64) -> HvReturn;
     fn hv_vcpu_interrupt(vcpus: *mut HvVcpu, count: u32) -> HvReturn;
     fn hv_vcpu_invalidate_tlb(vcpu: HvVcpu) -> HvReturn;
-    fn hv_vcpu_set_tsc_relative(vcpu: HvVcpu, offset: i64) -> HvReturn;
-    fn hv_tsc_clock() -> u64;
     fn hv_vmx_vcpu_read_vmcs(vcpu: HvVcpu, field: u32, value: *mut u64) -> HvReturn;
     fn hv_vmx_vcpu_write_vmcs(vcpu: HvVcpu, field: u32, value: u64) -> HvReturn;
     fn hv_vmx_vcpu_set_apic_address(vcpu: HvVcpu, gpa: u64) -> HvReturn;
@@ -312,6 +311,18 @@ fn wvmcs(vcpu: HvVcpu, field: u32, val: u64) -> Result<(), HvError> {
 
 fn cap2ctrl(cap: u64, ctrl: u64) -> u64 {
     (ctrl | (cap & 0xffff_ffff)) & (cap >> 32)
+}
+
+/// Host TSC via `rdtsc` (the guest TSC runs natively on this host; used as the VM's software clock
+/// and as the pvclock timestamp source). Hypervisor.framework's `hv_tsc_clock` is not exported on
+/// all macOS versions, so we read the host counter directly.
+fn host_rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack, nomem));
+    }
+    ((hi as u64) << 32) | lo as u64
 }
 
 /// `sysctlbyname` for the TSC frequency (Hz) on macOS.
@@ -725,7 +736,7 @@ impl Vm for HvfVm {
                     continue;
                 }
                 let khz = shared.tsc_khz.max(1) as u64;
-                let now = unsafe { hv_tsc_clock() }.saturating_mul(1_000_000) / khz;
+                let now = host_rdtsc().saturating_mul(1_000_000) / khz;
                 let mut fired = Vec::new();
                 {
                     let lapics = shared.lapics.lock().unwrap_or_else(|e| e.into_inner());
@@ -779,12 +790,12 @@ impl Vm for HvfVm {
     fn guest_clock_ns(&self) -> Option<u64> {
         // hv_tsc_clock ticks at the host TSC rate with an arbitrary offset; convert to ns.
         let khz = self.shared.tsc_khz.max(1) as u64;
-        let tsc = unsafe { hv_tsc_clock() };
+        let tsc = host_rdtsc();
         Some(tsc.saturating_mul(1_000_000) / khz)
     }
 
     fn get_clock_state(&self) -> Result<Vec<u8>, HvError> {
-        Ok(unsafe { hv_tsc_clock() }.to_le_bytes().to_vec())
+        Ok(host_rdtsc().to_le_bytes().to_vec())
     }
 
     fn set_clock_state(&self, state: &[u8]) -> Result<(), HvError> {
@@ -792,11 +803,11 @@ impl Vm for HvfVm {
             return Err(HvError::Backend("hvf: bad clock state length".into()));
         }
         let want = u64::from_le_bytes(state.try_into().unwrap_or([0; 8]));
-        let now = unsafe { hv_tsc_clock() };
-        let offset = want.wrapping_sub(now) as i64;
+        let now = host_rdtsc();
+        let offset = want.wrapping_sub(now);
         let vcpus = self.shared.vcpus.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for (_, v, _) in vcpus {
-            let _ = unsafe { hv_vcpu_set_tsc_relative(v, offset) };
+            let _ = wvmcs(v, VMCS_CTRL_TSC_OFFSET, offset);
         }
         Ok(())
     }
@@ -987,9 +998,9 @@ impl HvfVcpu {
             hv_vmx_read_capability(HV_VMX_CAP_EXIT, &mut cap_exit);
         }
         wvmcs(v, VMCS_CTRL_PIN_BASED, cap2ctrl(cap_pin, PIN_BASED_EXTINT))?;
-        // HLT, MWAIT, TSC_OFFSET, TPR_SHADOW and secondary controls. TPR_SHADOW makes CR8
-        // accesses trap/use the virtual TPR; the userspace LAPIC tracks TPR through the MMIO page
-        // and CR8 exits.
+        // HLT, MWAIT, TSC_OFFSET and secondary controls; CR8 accesses trap so the userspace LAPIC
+        // TPR stays in sync (no TPR_SHADOW: the LAPIC is emulated in userspace, not by the VMCS
+        // virtual-APIC page).
         let mut proc = CPU_BASED_HLT
             | CPU_BASED_MWAIT
             | CPU_BASED_TSC_OFFSET
@@ -997,20 +1008,21 @@ impl HvfVcpu {
             | CPU_BASED_CR8_STORE
             | CPU_BASED_UNCOND_IO
             | CPU_BASED_SECONDARY;
-        // Intercept RDPMC/RDTSC only if the host cannot run them natively? Keep RDTSC native.
         proc &= cap2ctrl(cap_proc, proc);
         wvmcs(v, VMCS_CTRL_CPU_BASED, proc)?;
-        // Secondary controls: we do NOT enable APIC_ACCESS (we service the APIC MMIO page as an EPT
-        // violation, which gives us the faulting instruction bytes to decode). Do not enable x2APIC
-        // (the guest stays in xAPIC mode). RDTSCP is native if supported.
+        // Secondary controls: we do NOT enable APIC_ACCESS (the APIC page is serviced as an EPT
+        // violation so we get the faulting instruction bytes to decode) and do not enable x2APIC
+        // (the guest stays in xAPIC mode).
         let proc2 = cap2ctrl(cap_proc2, 0);
         wvmcs(v, VMCS_CTRL_CPU_BASED2, proc2)?;
-        // VM-entry controls: IA32E guest when the host supports it (we enable it dynamically in
-        // set_sregs when EFER.LME is set).
+        // VM-entry controls: IA32E guest is enabled dynamically in set_sregs/set_cr0 when EFER.LME
+        // is set.
         wvmcs(v, VMCS_CTRL_VMENTRY_CONTROLS, cap2ctrl(cap_entry, 0))?;
-        wvmcs(v, VMCS_CTRL_VMEXIT_CONTROLS, cap2ctrl(cap_exit, VMEXIT_HOST_IA32E))?;
-        wvmcs(v, VMCS_CTRL_EXC_BITMAP, 0)?;
-        wvmcs(v, VMCS_CTRL_TPR_THRESHOLD, 0)?;
+        // Host address-space size for VM exit; Hypervisor.framework may preset this, so treat a
+        // rejection as non-fatal.
+        let _ = wvmcs(v, VMCS_CTRL_VMEXIT_CONTROLS, cap2ctrl(cap_exit, VMEXIT_HOST_IA32E));
+        let _ = wvmcs(v, VMCS_CTRL_EXC_BITMAP, 0);
+        let _ = wvmcs(v, VMCS_CTRL_TPR_THRESHOLD, 0);
         // Enable native MSRs the guest uses frequently (qemu's list) so they do not exit.
         for msr in [
             0xc000_0081u32, // STAR
@@ -1047,7 +1059,7 @@ impl HvfVcpu {
 
     fn now_ns(&self) -> u64 {
         let khz = self.shared.tsc_khz.max(1) as u64;
-        let tsc = unsafe { hv_tsc_clock() };
+        let tsc = host_rdtsc();
         tsc.saturating_mul(1_000_000) / khz
     }
 
@@ -1188,7 +1200,7 @@ impl HvfVcpu {
             tracing::warn!(gpa = format!("{:#x}", gpa), "HVF kvm-clock: system_time page unmapped");
             return Ok(());
         };
-        let tsc = unsafe { hv_tsc_clock() };
+        let tsc = host_rdtsc();
         let khz = self.tsc_khz.max(1);
         let (mul, shift) = pvclock_mul_shift(khz);
         let mut buf = [0u8; 32];
@@ -1484,7 +1496,7 @@ impl HvfVcpu {
                 if is_write {
                     // guest TSC is native (hv_tsc_clock); ignore writes
                 } else {
-                    out_val = unsafe { hv_tsc_clock() };
+                    out_val = host_rdtsc();
                 }
             }
             0x0000_001b => {
@@ -2538,7 +2550,7 @@ impl HvfVcpu {
                     continue;
                 }
                 EXIT_RDTSC => {
-                    let tsc = unsafe { hv_tsc_clock() };
+                    let tsc = host_rdtsc();
                     wreg(v, HV_X86_RAX, (tsc as u32) as u64)?;
                     wreg(v, HV_X86_RDX, ((tsc >> 32) as u32) as u64)?;
                     let len = rvmcs(v, VMCS_RO_VMEXIT_INSTR_LEN).unwrap_or(0);
@@ -2998,7 +3010,7 @@ impl X86VcpuState for HvfVcpu {
             let idx = e.index;
             let val = match idx {
                 0x0000_001b => Some(self.apic_base),
-                0x0000_0010 => Some(unsafe { hv_tsc_clock() }),
+                0x0000_0010 => Some(host_rdtsc()),
                 0x0000_01a0 => Some(self.msr_misc_enable),
                 0x0000_02ff => Some(self.mtrr_deftype),
                 0x0000_00fe => Some(0x508),
@@ -3048,10 +3060,9 @@ impl X86VcpuState for HvfVcpu {
                     }
                 }
                 0x0000_0010 => {
-                    // TSC: relative offset from hv_tsc_clock.
-                    let now = unsafe { hv_tsc_clock() };
-                    let off = e.data.wrapping_sub(now) as i64;
-                    let _ = unsafe { hv_vcpu_set_tsc_relative(v, off) };
+                    // TSC: program the VMCS TSC offset so the guest sees `e.data` now.
+                    let now = host_rdtsc();
+                    let _ = wvmcs(v, VMCS_CTRL_TSC_OFFSET, e.data.wrapping_sub(now));
                 }
                 0x0000_01a0 => self.msr_misc_enable = e.data,
                 0x0000_02ff => self.mtrr_deftype = e.data,
