@@ -670,6 +670,14 @@ pub trait PciDeviceInfo: Send {
     fn evio_port_ids(&self) -> Vec<u32> {
         Vec::new()
     }
+    /// Phase I: request guest evio-channel statistics (STATS_REQ); false if not supported.
+    fn evio_request_stats(&mut self) -> bool {
+        false
+    }
+    /// Phase I: host-side evio-channel counters: (rx_frames, tx_frames, requests, last_reply).
+    fn evio_stats(&self) -> (u64, u64, u64, Option<(u64, u64, u64)>) {
+        (0, 0, 0, None)
+    }
     /// Host-side balloon control: ask the guest to return `pages` pages (virtio-balloon).
     fn request_inflate(&mut self, _pages: u32) {}
     /// Host-side input event (virtio-input).

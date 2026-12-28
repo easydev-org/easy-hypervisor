@@ -762,6 +762,31 @@ impl Devices {
             .unwrap_or_default()
     }
 
+    /// Phase I: ask the guest for evio-channel STATS_REPLY and return the host counters:
+    /// (ctrl_rx_frames, ctrl_tx_frames, ctrl_requests, last_guest_reply).
+    pub fn evio_request_stats(&mut self) -> Result<(), String> {
+        let br = self.pci.as_mut().ok_or_else(|| "no PCI bus".to_string())?;
+        let chan = br
+            .slots
+            .iter_mut()
+            .find(|s| s.dev_obj.device_id() == 0x106a)
+            .ok_or_else(|| "no evio-channel PCI device".to_string())?;
+        if chan.dev_obj.evio_request_stats() {
+            Ok(())
+        } else {
+            Err("evio-channel control plane not negotiated".into())
+        }
+    }
+
+    /// Phase I: snapshot of host-side evio-channel counters.
+    pub fn evio_stats(&self) -> (u64, u64, u64, Option<(u64, u64, u64)>) {
+        self.pci
+            .as_ref()
+            .and_then(|br| br.slots.iter().find(|s| s.dev_obj.device_id() == 0x106a))
+            .map(|s| s.dev_obj.evio_stats())
+            .unwrap_or((0, 0, 0, None))
+    }
+
     /// Phase H: register a network port on the stable virtio-net controller and announce
     /// PORT_ADD on the evio-channel control plane.
     pub fn evio_port_add(&mut self, port: u32, mac: [u8; 6]) -> Result<(), String> {

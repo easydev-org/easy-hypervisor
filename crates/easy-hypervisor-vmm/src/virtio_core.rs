@@ -129,6 +129,14 @@ pub trait VirtioDevice: Send {
     fn evio_port_ids(&self) -> Vec<u32> {
         Vec::new()
     }
+    /// Phase I: request guest evio-channel statistics (STATS_REQ); false if not supported.
+    fn evio_request_stats(&mut self) -> bool {
+        false
+    }
+    /// Phase I: host-side evio-channel counters: (rx_frames, tx_frames, requests, last_reply).
+    fn evio_stats(&self) -> (u64, u64, u64, Option<(u64, u64, u64)>) {
+        (0, 0, 0, None)
+    }
     /// Host-side device-specific control: change virtio-mem requested size (no-op for others).
     fn request_mem_size(&mut self, _size: u64) {}
     /// Host-side balloon control: ask the guest to return `pages` pages (virtio-balloon).
@@ -747,6 +755,12 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
     }
     fn evio_port_ids(&self) -> Vec<u32> {
         self.inner.evio_port_ids()
+    }
+    fn evio_request_stats(&mut self) -> bool {
+        self.inner.evio_request_stats()
+    }
+    fn evio_stats(&self) -> (u64, u64, u64, Option<(u64, u64, u64)>) {
+        self.inner.evio_stats()
     }
     fn set_irq_policy(&mut self, policy: IrqPolicy) {
         self.irq = policy;

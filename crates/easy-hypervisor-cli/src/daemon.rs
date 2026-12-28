@@ -707,6 +707,7 @@ pub(crate) fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value)
             | "add_disk"
             | "evio_volume"
             | "evio_port"
+            | "evio_stats"
             | "hotunplug"
             | "remove_disk"
             | "inspect"
@@ -875,6 +876,27 @@ pub(crate) fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value)
                     ok(&format!(",\"volumes\":[{}]", list.join(",")))
                 }
             }
+        }
+        "evio_stats" => {
+            // Phase I: evio-channel statistics.
+            // {"command":"evio_stats"}                 -> host counters + last guest STATS_REPLY
+            // {"command":"evio_stats","request":true}  -> send STATS_REQ to the guest first
+            let mut dev = ctl.devices.lock().unwrap_or_else(|e| e.into_inner());
+            if req.get("request").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if let Err(e) = dev.evio_request_stats() {
+                    return err(&format!("evio_stats request: {e}"));
+                }
+            }
+            let (rx, tx, reqs, reply) = dev.evio_stats();
+            let reply_json = match reply {
+                Some((g_rx, g_tx, g_req)) => format!(
+                    ",\"guest\":{{\"rx_bytes\":{g_rx},\"tx_bytes\":{g_tx},\"requests\":{g_req}}}"
+                ),
+                None => String::new(),
+            };
+            ok(&format!(
+                ",\"rx_frames\":{rx},\"tx_frames\":{tx},\"requests\":{reqs}{reply_json}"
+            ))
         }
         "evio_port" => {
             // Phase H: manage evio-net ports on the stable PCI controller.

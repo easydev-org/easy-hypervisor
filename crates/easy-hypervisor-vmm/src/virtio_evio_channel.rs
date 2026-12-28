@@ -328,6 +328,21 @@ impl VirtioEvioChannelCore {
         self.last_stats_reply
     }
 
+    /// Phase I: ask the guest for its evio-channel statistics (STATS_REQ on channel 0).
+    /// The guest answers with STATS_REPLY, stored in `last_stats_reply`.
+    pub fn request_stats(&mut self) -> bool {
+        if !self.ctrl_negotiated() {
+            return false;
+        }
+        self.send_ctrl(&crate::evio_ctrl::CtrlMsg::StatsReq);
+        true
+    }
+
+    /// Phase I: host-side evio-channel counters (frames/requests + last guest reply).
+    pub fn stats_snapshot(&self) -> (u64, u64, u64, Option<(u64, u64, u64)>) {
+        (self.ctrl_rx_frames, self.ctrl_tx_frames, self.ctrl_requests, self.last_stats_reply)
+    }
+
     /// Phase G: register a volume in the stable table and announce VOLUME_ADD to the guest.
     /// Returns false if the id is already present or the control plane is not negotiated.
     pub fn volume_add(&mut self, volume: u32, sectors: u64, read_only: bool) -> bool {
@@ -815,6 +830,12 @@ impl VirtioDevice for VirtioEvioChannelCore {
     fn evio_port_ids(&self) -> Vec<u32> {
         self.port_ids()
     }
+    fn evio_request_stats(&mut self) -> bool {
+        self.request_stats()
+    }
+    fn evio_stats(&self) -> (u64, u64, u64, Option<(u64, u64, u64)>) {
+        self.stats_snapshot()
+    }
     fn needs_host_poll(&self) -> bool {
         true
     }
@@ -1118,6 +1139,28 @@ mod tests {
         let gh = EvioHdr { magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0, channel: CH_CTRL, flags: 0, len: gn as u32, seq: 3, credit: BUF_ALLOC };
         d.handle_guest_frame(gh, &gb[..gn]);
         assert_eq!(d.last_stats_reply(), Some((11, 22, 33)));
+    }
+
+    #[test]
+    fn host_request_stats_queues_stats_req_and_snapshots_counters() {
+        use crate::evio_ctrl::{encode_frame, decode_frame, CtrlMsg, CH_CTRL};
+        let mut d = VirtioEvioChannelCore::new(ForwardTarget::Tcp("127.0.0.1:1".parse().unwrap()));
+        // Refused before the control plane is negotiated.
+        assert!(!d.request_stats());
+        assert_eq!(d.stats_snapshot(), (0, 0, 0, None));
+        let (hb, hn) = encode_frame(CH_CTRL, &CtrlMsg::Hello { version: 1, caps: crate::evio_ctrl::cap::ALL });
+        let h = EvioHdr { magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0, channel: CH_CTRL, flags: 0, len: hn as u32, seq: 1, credit: BUF_ALLOC };
+        d.handle_guest_frame(h, &hb[..hn]);
+        d.rx_pending.pop_front(); // CAPS
+        assert!(d.request_stats());
+        let (_rh, rp) = d.rx_pending.pop_front().expect("STATS_REQ queued");
+        assert_eq!(decode_frame(&rp).unwrap().1, CtrlMsg::StatsReq);
+        let (gb, gn) = encode_frame(CH_CTRL, &CtrlMsg::StatsReply { rx_bytes: 5, tx_bytes: 6, requests: 7 });
+        let gh = EvioHdr { magic: EVIO_MAGIC, version: EVIO_VERSION, op: OP_DATA, rsvd: 0, channel: CH_CTRL, flags: 0, len: gn as u32, seq: 2, credit: BUF_ALLOC };
+        d.handle_guest_frame(gh, &gb[..gn]);
+        let (rx, tx, reqs, reply) = d.stats_snapshot();
+        assert!(rx >= 2 && tx >= 2 && reqs == 0);
+        assert_eq!(reply, Some((5, 6, 7)));
     }
 
     #[test]
