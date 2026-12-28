@@ -81,6 +81,9 @@ pub struct VirtioEvioShmemCore {
     /// Last doorbell messages observed from the guest (diagnostics / host-side polling).
     last_notify: Option<ShmemMsg>,
     notify_count: u64,
+    /// Phase I: number of NOTIFY doorbells handled in the most recent batch, and total batches.
+    last_batch_notifies: u32,
+    batch_count: u64,
     sync_count: u64,
     /// Window protocol v1 consumer state (g2h descriptors consumed / h2g posted).
     win_consumed: u64,
@@ -97,6 +100,8 @@ impl VirtioEvioShmemCore {
             window,
             last_notify: None,
             notify_count: 0,
+            last_batch_notifies: 0,
+            batch_count: 0,
             sync_count: 0,
             win_consumed: 0,
             win_posted: 0,
@@ -253,6 +258,14 @@ impl VirtioEvioShmemCore {
     pub fn notify_count(&self) -> u64 {
         self.notify_count
     }
+
+    /// Phase I: doorbells coalesced in the last batch, and total notify batches.
+    pub fn last_batch_notifies(&self) -> u32 {
+        self.last_batch_notifies
+    }
+    pub fn batch_count(&self) -> u64 {
+        self.batch_count
+    }
     pub fn sync_count(&self) -> u64 {
         self.sync_count
     }
@@ -289,6 +302,7 @@ impl VirtioDevice for VirtioEvioShmemCore {
         }
         let mut ring = std::mem::take(&mut self.queues[0]);
         let mut any = false;
+        let mut batch_notifies = 0u32;
         let _ = ring.drain(mem, |_head, chain| {
             let mut buf = [0u8; MSG_LEN];
             let mut got = 0usize;
@@ -307,6 +321,10 @@ impl VirtioDevice for VirtioEvioShmemCore {
                         OP_NOTIFY => {
                             self.last_notify = Some(m);
                             self.notify_count = self.notify_count.wrapping_add(1);
+                            batch_notifies = batch_notifies.saturating_add(1);
+                            // Batch doorbell: consume up to 64 g2h descriptors per NOTIFY, but
+                            // coalesce the per-batch accounting so a guest that posts N doorbells
+                            // in one notify round-trip is visible as a single batch.
                             let _ = self.consume_g2h(64);
                         }
                         OP_SYNC => {
@@ -325,6 +343,10 @@ impl VirtioDevice for VirtioEvioShmemCore {
             Some(0)
         });
         self.queues[0] = ring;
+        if any {
+            self.last_batch_notifies = batch_notifies;
+            self.batch_count = self.batch_count.wrapping_add(1);
+        }
         any
     }
     fn supports_packed(&self) -> bool {
@@ -357,6 +379,8 @@ impl VirtioDevice for VirtioEvioShmemCore {
             None => w.bool(false),
         }
         w.u64(self.notify_count);
+        w.u64(self.batch_count);
+        w.u32(self.last_batch_notifies);
         w.u64(self.sync_count);
         w.u64(self.win_consumed);
         w.u64(self.win_posted);
@@ -392,7 +416,9 @@ impl VirtioDevice for VirtioEvioShmemCore {
             else { return false; };
             Some(ShmemMsg { op, flags, offset, len })
         } else { None };
-        let (Some(nc), Some(sc)) = (r.u64(), r.u64()) else { return false; };
+        let (Some(nc), Some(bc), Some(lbn), Some(sc)) =
+            (r.u64(), r.u64(), r.u32(), r.u64())
+        else { return false; };
         let (Some(wc), Some(wp)) = (r.u64(), r.u64()) else { return false; };
         let Some(has_win) = r.bool() else { return false; };
         let win_data = if has_win {
@@ -403,6 +429,8 @@ impl VirtioDevice for VirtioEvioShmemCore {
         self.queues = qs;
         self.last_notify = last_notify;
         self.notify_count = nc;
+        self.batch_count = bc;
+        self.last_batch_notifies = lbn;
         self.sync_count = sc;
         self.win_consumed = wc;
         self.win_posted = wp;
@@ -483,6 +511,44 @@ mod tests {
         assert!(d.notify(0, &m));
         assert_eq!(d.notify_count(), 1);
         assert_eq!(d.last_notify().unwrap().offset, 0x100);
+    }
+
+    #[test]
+    fn batch_doorbell_counts_notifies_per_batch() {
+        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap();
+        let mut d = VirtioEvioShmemCore::new(0, 0x1000, None);
+        let q = &mut d.queues[0];
+        q.set_num(8);
+        q.desc = 0x1000;
+        q.avail = 0x2000;
+        q.used = 0x3000;
+        // 3 readable 24-byte NOTIFY descriptors at 0x4000, 0x4040, 0x4080.
+        for i in 0..3u64 {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(&OP_NOTIFY.to_le_bytes());
+            msg.extend_from_slice(&0u32.to_le_bytes());
+            msg.extend_from_slice(&(0x100u64 * (i + 1)).to_le_bytes());
+            msg.extend_from_slice(&0x200u64.to_le_bytes());
+            m.write_slice(&msg, GuestAddress(0x4000 + i * 0x40)).unwrap();
+            let mut desc = [0u8; 16];
+            desc[0..8].copy_from_slice(&(0x4000 + i * 0x40).to_le_bytes());
+            desc[8..12].copy_from_slice(&(MSG_LEN as u32).to_le_bytes());
+            m.write_slice(&desc, GuestAddress(0x1000 + i * 16)).unwrap();
+        }
+        // avail ring idx=3, ring = [0,1,2]
+        m.write_slice(&3u16.to_le_bytes(), GuestAddress(0x2002)).unwrap();
+        for i in 0..3u16 {
+            m.write_slice(&i.to_le_bytes(), GuestAddress(0x2004 + 2 * i as u64)).unwrap();
+        }
+        q.ready = true;
+        assert!(d.notify(0, &m));
+        assert_eq!(d.notify_count(), 3);
+        assert_eq!(d.last_batch_notifies(), 3);
+        assert_eq!(d.batch_count(), 1);
+        assert_eq!(d.last_notify().unwrap().offset, 0x300);
+        // A second empty notify round does not add a batch.
+        assert!(!d.notify(0, &m));
+        assert_eq!(d.batch_count(), 1);
     }
 
     #[test]
