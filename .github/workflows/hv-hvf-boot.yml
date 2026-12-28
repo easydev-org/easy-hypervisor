@@ -165,6 +165,8 @@ jobs:
           ls -la guest
 
       - name: boot microvm guest under HVF (base - serial + userspace)
+        env:
+          EHYP_HVF_TRACE: "1"
         run: |
           set -euo pipefail
           wd="$PWD/run-base"

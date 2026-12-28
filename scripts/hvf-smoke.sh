@@ -10,7 +10,7 @@ CFG="${1:?usage: hvf-smoke.sh <config> <workdir> <marker> [bad-marker] [timeout]
 WD="${2:?workdir}"
 MARKER="${3:?marker}"
 BAD="${4:-}"
-TIMEOUT="${5:-180}"
+TIMEOUT="${5:-120}"
 
 EHYP="${EHYP_BIN:-target/release/ehyp}"
 SERIAL="$WD/serial.log"
@@ -42,7 +42,14 @@ done
 if kill -0 "$PID" 2>/dev/null; then
   kill -9 "$PID" 2>/dev/null || true
 fi
-wait "$PID" 2>/dev/null || true
+# Do not block forever on `wait`: if a vCPU thread is wedged inside a kernel
+# Hypervisor.framework call, SIGKILL may not take effect promptly. Wait briefly, then move on
+# (the smoke result is already decided by the serial marker).
+for _ in 1 2 3 4 5; do
+  kill -0 "$PID" 2>/dev/null || break
+  sleep 0.4
+done
+wait "$PID" 2>/dev/null || true &
 
 echo "--- run.out (tail) ---"
 tail -60 "$OUT" 2>/dev/null || true

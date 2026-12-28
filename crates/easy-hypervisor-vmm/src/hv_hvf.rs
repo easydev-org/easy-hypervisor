@@ -2442,6 +2442,18 @@ impl HvfVcpu {
             let _ = self.inject_pending()?;
             let r = unsafe { hv_vcpu_run_until(v, HV_DEADLINE_FOREVER) };
             if r != HV_SUCCESS {
+                let status = {
+                    let mut st: u32 = 0;
+                    // hv_vcpu_vmx_status is optional; ignore if unavailable.
+                    let _ = st;
+                    0u32
+                };
+                let _ = status;
+                tracing::warn!(
+                    ret = format!("{:#x}", r as u32),
+                    rip = format!("{:#x}", rreg(v, HV_X86_RIP).unwrap_or(0)),
+                    "hv_vcpu_run_until failed"
+                );
                 return Err(hv_err("hv_vcpu_run_until", r));
             }
             let reason_raw = rvmcs(v, VMCS_RO_EXIT_REASON)?;
@@ -2449,16 +2461,36 @@ impl HvfVcpu {
             self.last_rip = rreg(v, HV_X86_RIP)?;
             self.last_rflags = rreg(v, HV_X86_RFLAGS)?;
             self.last_cr3 = rvmcs(v, VMCS_GUEST_CR3)?;
+            if crate::envcfg::flag("EHYP_HVF_TRACE") {
+                use std::sync::atomic::AtomicU32;
+                static N: AtomicU32 = AtomicU32::new(0);
+                let n = N.fetch_add(1, Ordering::Relaxed);
+                if n < 4000 {
+                    eprintln!(
+                        "[hvf-exit] n={n} vcpu={} reason={reason} rip={:#x} rflags={:#x} cr3={:#x}",
+                        self.id, self.last_rip, self.last_rflags, self.last_cr3
+                    );
+                }
+            }
             match reason {
                 EXIT_CPUID => {
+                    if crate::envcfg::flag("EHYP_HVF_TRACE") {
+                        eprintln!("[hvf-cpuid] vcpu={} leaf={:#x} sub={:#x} rip={:#x}", self.id, rreg(v, HV_X86_RAX)?, rreg(v, HV_X86_RCX)?, self.last_rip);
+                    }
                     self.handle_cpuid()?;
                     continue;
                 }
                 EXIT_RDMSR | EXIT_WRMSR => {
+                    if crate::envcfg::flag("EHYP_HVF_TRACE") {
+                        eprintln!("[hvf-msr] vcpu={} wr={} idx={:#x} val={:#x} rip={:#x}", self.id, reason == EXIT_WRMSR, rreg(v, HV_X86_RCX)?, ((rreg(v, HV_X86_RDX)? & 0xffff_ffff) << 32) | (rreg(v, HV_X86_RAX)? & 0xffff_ffff), self.last_rip);
+                    }
                     self.handle_msr()?;
                     continue;
                 }
                 EXIT_HLT => {
+                    if crate::envcfg::flag("EHYP_HVF_TRACE") {
+                        eprintln!("[hvf-hlt] vcpu={} rip={:#x} rflags={:#x}", self.id, self.last_rip, self.last_rflags);
+                    }
                     let len = rvmcs(v, VMCS_RO_VMEXIT_INSTR_LEN).unwrap_or(1);
                     wreg(v, HV_X86_RIP, self.last_rip.wrapping_add(len))?;
                     // If an interrupt is already deliverable, do not park: re-enter immediately so
@@ -2488,6 +2520,13 @@ impl HvfVcpu {
                 EXIT_EPT_VIOLATION => {
                     let gpa = rvmcs(v, VMCS_GUEST_PHYSICAL_ADDRESS)?;
                     let qual = rvmcs(v, VMCS_RO_EXIT_QUALIFICATION)?;
+                    if crate::envcfg::flag("EHYP_HVF_TRACE") {
+                        use std::sync::atomic::AtomicU32;
+                        static N: AtomicU32 = AtomicU32::new(0);
+                        if N.fetch_add(1, Ordering::Relaxed) < 400 {
+                            eprintln!("[hvf-ept] vcpu={} gpa={:#x} qual={:#x} rip={:#x}", self.id, gpa, qual, self.last_rip);
+                        }
+                    }
                     // Decide whether this is a decoded MMIO access or an unassigned address first, so
                     // the borrowed exit into self's scratch buffers is the last self borrow.
                     let mut insn = [0u8; 16];
@@ -2526,10 +2565,18 @@ impl HvfVcpu {
                     return Ok(Some(Exit::InternalError("hvf: unhandled EPT violation")));
                 }
                 EXIT_IO_INSTRUCTION => {
+                    if crate::envcfg::flag("EHYP_HVF_TRACE") {
+                        let qual = rvmcs(v, VMCS_RO_EXIT_QUALIFICATION)?;
+                        eprintln!("[hvf-io] vcpu={} port={:#x} qual={:#x} rip={:#x}", self.id, (qual >> 16) & 0xffff, qual, self.last_rip);
+                    }
                     let ex = self.handle_io()?;
                     return Ok(Some(ex));
                 }
                 EXIT_CR_ACCESS => {
+                    if crate::envcfg::flag("EHYP_HVF_TRACE") {
+                        let qual = rvmcs(v, VMCS_RO_EXIT_QUALIFICATION)?;
+                        eprintln!("[hvf-cr] vcpu={} qual={:#x} rip={:#x}", self.id, qual, self.last_rip);
+                    }
                     self.handle_cr_access()?;
                     continue;
                 }
