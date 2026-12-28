@@ -118,11 +118,10 @@ jobs:
         run: |
           set -euo pipefail
           # busybox.net is slow/unreliable from GitHub runners; the project's own GHCR artifact
-          # (rootfs-alpine-minimal-disk, a raw disk image) carries a static /bin/busybox. Extract
-          # it via the filesystem tools macOS ships (no ext4 mount needed: parse the ext4 inode
-          # with debugfs-like python, or simpler: use the alpine initramfs artifact, which is a
-          # gzipped newc cpio we can unpack with python).
-          bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal-initramfs guest/alpine-initramfs.cpio.gz
+          # (rootfs-alpine-minimal-initramfs) carries Alpine's musl-linked /usr/bin/busybox. The
+          # cpio is 10 MiB compressed; python's gzip+cpio walk below extracts just the three files
+          # we need (busybox, ld-musl, libc symlink target).
+          date -u +%H:%M:%S; bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal-initramfs guest/alpine-initramfs.cpio.gz; date -u +%H:%M:%S
           python3 - <<'PY'
           import gzip, os, sys
           data = gzip.open("guest/alpine-initramfs.cpio.gz", "rb").read()
