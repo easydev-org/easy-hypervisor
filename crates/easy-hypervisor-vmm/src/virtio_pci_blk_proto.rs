@@ -208,7 +208,10 @@ pub(crate) fn serve_chain_vol<M: GuestMem>(
         return 0;
     };
     let data_descs = &chain[1..chain.len() - 1];
-    if vol != 0 {
+    // Only the evio driver uses the header reserved field as a volume id. Native virtio
+    // drivers (e.g. AppleVirtIOBlockStorageDevice on macOS) put non-zero garbage there; when no
+    // evio volume is attached the request must stay on the default disk (standard virtio).
+    if vol != 0 && !volumes.is_empty() {
         let is_write = matches!(
             req_type,
             VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_FLUSH | VIRTIO_BLK_T_DISCARD
@@ -222,7 +225,7 @@ pub(crate) fn serve_chain_vol<M: GuestMem>(
         }
     }
     // Split borrow: look up the selected volume, fall back to the default disk.
-    if vol == 0 {
+    if vol == 0 || volumes.is_empty() {
         return serve_chain_impl(mem, default_disk, chain, &hdr, req_type);
     }
     match volumes.get_mut(&vol) {

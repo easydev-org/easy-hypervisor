@@ -320,6 +320,29 @@ mod mq_tests {
         assert_eq!(run(&mem, VIRTIO_BLK_T_IN, 7, false), 1);
         // Default volume 0 still accepts writes.
         assert_eq!(run(&mem, VIRTIO_BLK_T_OUT, 0, true), 0);
+        // A native virtio driver (non-zero garbage in reserved) must still reach the default disk
+        // when no evio volume is attached.
+        {
+            let mut none: std::collections::BTreeMap<u32, Box<dyn crate::disk::Disk>> =
+                std::collections::BTreeMap::new();
+            let ro_none = std::collections::BTreeSet::new();
+            let hdr_addr = 0x1000u64; let data_addr = 0x2000u64; let st_addr = 0x3000u64;
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+            hdr[4..8].copy_from_slice(&0xdeadbeefu32.to_le_bytes());
+            mem.write_slice(&hdr, GuestAddress(hdr_addr)).unwrap();
+            mem.write_slice(&[0u8; 512], GuestAddress(data_addr)).unwrap();
+            mem.write_slice(&[0xffu8], GuestAddress(st_addr)).unwrap();
+            let chain = [
+                Desc { addr: hdr_addr, len: 16, flags: VIRTQ_DESC_F_NEXT, next: 1 },
+                Desc { addr: data_addr, len: 512, flags: VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE, next: 2 },
+                Desc { addr: st_addr, len: 1, flags: VIRTQ_DESC_F_WRITE, next: 0 },
+            ];
+            serve_chain_vol(&mem, def.as_mut(), &mut none, &ro_none, &chain);
+            let mut st = [0u8; 1];
+            mem.read_slice(&mut st, GuestAddress(st_addr)).unwrap();
+            assert_eq!(st[0], 0, "non-zero reserved with no evio volumes must hit the default disk");
+        }
         // add/remove API on VirtioPciBlk rejects volume id 0 and duplicates.
         let mut dev = VirtioPciBlk::new(tempfile_disk(), 15).unwrap();
         assert!(!dev.add_volume(0, tempfile_disk(), false));

@@ -369,9 +369,13 @@ fn service_ring<M: GuestMem>(
                 let data = &chain[1..chain.len() - 1];
                 let is_in = req_type == 0;
                 let is_out = req_type == 1;
-                // Phase G: route evio volume requests (header reserved != 0) to the volume fd.
+                // Phase G: route evio volume requests (header reserved != 0) to the volume fd, but
+                // only when an evio volume is attached: native virtio drivers write non-zero
+                // garbage into reserved and must keep using the default disk.
                 let mut fd_use = fd_buf;
-                if vol != 0 {
+                let has_vols = vol != 0
+                    && !vols.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                if has_vols {
                     let entry = vols
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
