@@ -145,20 +145,79 @@ fn build_madt(vcpus: u32, gicv3: bool) -> Vec<u8> {
             e[0] = 0x0e;
             e[1] = 16;
             e[2..10].copy_from_slice(&(VIRT_GIC_REDIST + cpu as u64 * 0x2_0000).to_le_bytes());
-            e[10..14].copy_from_slice(&0x0u32.to_le_bytes()); // 0 length -> single redistributor at base
+            // Length: bytes [14:10] = 0 -> single redistributor region of 128 KiB (one per GICR
+            // entry in ACPI: the length field counts additional 128 KiB frames after the first).
+            e[10..14].copy_from_slice(&0u32.to_le_bytes());
             b.extend_from_slice(&e);
         }
+        // GIC ITS (type 0xF, 20 bytes): base 0x0808_0000, type ACPI_MADT_ITS_TYPE (0? m->type?)
+        // Layout: 0 type=0xF, 1 length=20, 2..4 reserved, 4..8 ITS ID, 8..16 base addr,
+        // 16..20 reserved.
+        let mut e = [0u8; 20];
+        e[0] = 0x0f;
+        e[1] = 20;
+        e[4..8].copy_from_slice(&0u32.to_le_bytes());
+        e[8..16].copy_from_slice(&0x0808_0000u64.to_le_bytes());
+        b.extend_from_slice(&e);
     }
     table(b"APIC", b"EASYARMA", 5, &b)
 }
 
 /// Minimal IORT: no SMMU/ITS nodes (TCG GIC has no ITS); a valid zero-node table satisfies
 /// firmware that looks for IORT before falling back to "no IOMMU".
-fn build_iort() -> Vec<u8> {
+fn build_iort(gicv3: bool) -> Vec<u8> {
+    if !gicv3 {
+        let mut b = Vec::new();
+        b.extend_from_slice(&0u32.to_le_bytes()); // node count
+        b.extend_from_slice(&16u32.to_le_bytes()); // node offset
+        b.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        return table(b"IORT", b"EASYARIO", 0, &b);
+    }
+    // Two nodes: (0) ITS group with one ITS id 0, (1) PCI root complex mapping device IDs to ITS 0.
+    // Node 0: ITS group (type 0, length 24: header 20 + ItsCount(4) + Identifiers[0](4))
+    let mut its_node = Vec::new();
+    its_node.push(0); // type ITS_GROUP
+    its_node.extend_from_slice(&24u16.to_le_bytes()); // length
+    its_node.push(0); // revision
+    its_node.extend_from_slice(&0u32.to_le_bytes()); // identifier
+    its_node.extend_from_slice(&0u32.to_le_bytes()); // mapping count
+    its_node.extend_from_slice(&0u32.to_le_bytes()); // mapping offset
+    its_node.extend_from_slice(&1u32.to_le_bytes()); // ItsCount = 1
+    its_node.extend_from_slice(&0u32.to_le_bytes()); // Identifiers[0] = 0 (ITS id)
+    // Node 0 offset = 16+16? IORT header: 36 + node count(4) + node offset(4) + reserved(4) = 48,
+    // then nodes start at offset 48 (relative to table start). NodeOffset is from table start.
+    // Node 1: PCI root complex (type 2, length 60: header 20 + root complex data 20 (4+4+1+2+pad)
+    // + mapping 20).
+    let node0_off = 48u32;
+    let mut rc = Vec::new();
+    rc.push(2); // type PCI_ROOT_COMPLEX
+    rc.extend_from_slice(&60u16.to_le_bytes()); // length 60
+    rc.push(0); // revision
+    rc.extend_from_slice(&0u32.to_le_bytes()); // identifier
+    rc.extend_from_slice(&1u32.to_le_bytes()); // mapping count
+    // MappingOffset (from node start): header 20 + node data 20 = 40
+    rc.extend_from_slice(&40u32.to_le_bytes());
+    // Root complex node data (20 bytes): MemoryProperties(8) = coherent, AtsAttribute(4)=0,
+    // PciSegmentNumber(4)=0, MemoryAddressLimit(1)=0, PasidCapabilities(2)=0, reserved(1)
+    rc.extend_from_slice(&1u64.to_le_bytes()); // memory properties: coherent
+    rc.extend_from_slice(&0u32.to_le_bytes()); // ATS
+    rc.extend_from_slice(&0u32.to_le_bytes()); // PCI segment 0
+    rc.push(0); // memory address limit
+    rc.extend_from_slice(&0u16.to_le_bytes()); // PASID caps
+    rc.push(0); // reserved
+    // ID mapping (20 bytes): InputBase=0, IdCount=0x10000 (all 16-bit device IDs), OutputBase=0,
+    // OutputReference=node0_off (ITS group), Flags=0.
+    rc.extend_from_slice(&0u32.to_le_bytes());
+    rc.extend_from_slice(&0x10000u32.to_le_bytes());
+    rc.extend_from_slice(&0u32.to_le_bytes());
+    rc.extend_from_slice(&node0_off.to_le_bytes());
+    rc.extend_from_slice(&0u32.to_le_bytes());
     let mut b = Vec::new();
-    b.extend_from_slice(&0u32.to_le_bytes()); // node count
-    b.extend_from_slice(&16u32.to_le_bytes()); // node offset
+    b.extend_from_slice(&2u32.to_le_bytes()); // node count
+    b.extend_from_slice(&node0_off.to_le_bytes()); // node offset (from table start)
     b.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    b.extend_from_slice(&its_node);
+    b.extend_from_slice(&rc);
     table(b"IORT", b"EASYARIO", 0, &b)
 }
 
@@ -261,11 +320,6 @@ fn build_dsdt(mmio: &[MmioDev]) -> Vec<u8> {
         v.extend_from_slice(&name_string(hid));
         v.extend(value);
         v
-    }
-    fn qword(v: u64) -> Vec<u8> {
-        let mut o = vec![0x0e];
-        o.extend_from_slice(&v.to_le_bytes());
-        o
     }
     fn dword(v: u32) -> Vec<u8> {
         let mut o = vec![0x0c];
@@ -486,12 +540,6 @@ fn aml_pci_host_bridge() -> Vec<u8> {
         o.extend_from_slice(value);
         o
     }
-    fn string(s: &str) -> Vec<u8> {
-        let mut v = vec![0x0d];
-        v.extend_from_slice(s.as_bytes());
-        v.push(0);
-        v
-    }
     // EISA ID encoding for PNP ids (constant DWord).
     fn eisa(three: &[u8; 3], id: u16) -> Vec<u8> {
         let mut v = vec![0x0c];
@@ -709,7 +757,7 @@ pub fn build_loader(vcpus: u32, gicv3: bool, mmio: &[MmioDev]) -> LoaderAcpi {
     let gtdt_off = madt_off + madt.len() as u64;
     let gtdt = build_gtdt();
     let iort_off = gtdt_off + gtdt.len() as u64;
-    let iort = build_iort();
+    let iort = build_iort(gicv3);
     let spcr_off = iort_off + iort.len() as u64;
     let spcr = build_spcr();
     let mcfg_off = spcr_off + spcr.len() as u64;
@@ -814,7 +862,7 @@ pub fn build_loader(vcpus: u32, gicv3: bool, mmio: &[MmioDev]) -> LoaderAcpi {
 pub fn build(vcpus: u32, gicv3: bool, mmio: &[MmioDev], tables_load: u64) -> BuiltAcpi {
     let madt = build_madt(vcpus, gicv3);
     let gtdt = build_gtdt();
-    let iort = build_iort();
+    let iort = build_iort(gicv3);
     let spcr = build_spcr();
     let dsdt = build_dsdt(mmio);
 

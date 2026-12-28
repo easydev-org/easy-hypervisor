@@ -309,7 +309,9 @@ pub fn build_virt_dtb_reserved(
     // CPU interface @0x8010000).
     f.begin_node("intc@8000000");
     f.prop_u32("#interrupt-cells", 3);
-    f.prop_u32("#address-cells", 0);
+    // GICv3: the ITS child node has a 64-bit (2-cell) address/size; GICv2 is a leaf (0 cells).
+    f.prop_u32("#address-cells", if gicv3 { 2 } else { 0 });
+    f.prop_u32("#size-cells", if gicv3 { 2 } else { 0 });
     // phandle 1: the root node's `interrupt-parent` points here so every device node (PL011,
     // timer PPIs, virtio-mmio) resolves its `interrupts` specifier. Without it Linux logs
     // "IRQ index 0 not found" and the virtio-blk/PL011 drivers cannot take interrupts.
@@ -325,7 +327,21 @@ pub fn build_virt_dtb_reserved(
             v.extend_from_slice(&VIRT_GIC_REDIST_SIZE.to_be_bytes());
             v
         });
+        f.prop_u32("#redistributor-regions", 1);
         f.prop("ranges", &[]);
+        // ITS node (qemu virt: its@8080000, reg 0x20000, msi-controller, #msi-cells=1).
+        f.begin_node("its@8080000");
+        f.prop_str("compatible", "arm,gic-v3-its");
+        f.prop("reg", &{
+            let mut v = Vec::new();
+            v.extend_from_slice(&0x0808_0000u64.to_be_bytes());
+            v.extend_from_slice(&0x2_0000u64.to_be_bytes());
+            v
+        });
+        f.prop_u32("phandle", 3);
+        f.prop_u32("#msi-cells", 1);
+        f.prop_empty("msi-controller");
+        f.end_node();
     } else {
         f.prop_str("compatible", "arm,cortex-a15-gic");
         f.prop("reg", &{
@@ -471,8 +487,14 @@ pub fn build_virt_dtb_reserved(
         f.begin_node("pcie@10000000");
         f.prop_str("compatible", "pci-host-ecam-generic");
         f.prop_str("device_type", "pci");
-        f.prop_u32("bus-range", 0);
-        f.prop_u32("bus-range", 0xff);
+        // bus-range: <first-bus last-bus> as ONE 2-cell property (duplicate property names are
+        // rejected by dtc and by EDK2's FdtLib).
+        f.prop("bus-range", &{
+            let mut v = Vec::new();
+            v.extend_from_slice(&0u32.to_be_bytes());
+            v.extend_from_slice(&0xffu32.to_be_bytes());
+            v
+        });
         f.prop_u32("#address-cells", 3);
         f.prop_u32("#size-cells", 2);
         f.prop_u32("#interrupt-cells", 1);
@@ -480,11 +502,11 @@ pub fn build_virt_dtb_reserved(
         f.prop("reg", &{
             // 64-bit address + 64-bit size cells
             let mut v = Vec::new();
+            // reg = <phys.hi 0x40 phys.lo 0x10000000> <size.hi 0 size.lo 0x10000000> (4 cells)
             v.extend_from_slice(&(0x40u32).to_be_bytes());
             v.extend_from_slice(&0x1000_0000u32.to_be_bytes());
             v.extend_from_slice(&0x0000_0000u32.to_be_bytes());
-            v.extend_from_slice(&(0x1000_0000u64).to_be_bytes());
-            v.extend_from_slice(&0x0000_0000u64.to_be_bytes());
+            v.extend_from_slice(&0x1000_0000u32.to_be_bytes());
             v
         });
         // ranges: child-address (3 cells) parent-address (3 cells: PCIe 64-bit parent is 2+2?) With
@@ -494,11 +516,13 @@ pub fn build_virt_dtb_reserved(
         // #address-cells=2), child size (2). That is 7 cells per entry.
         let mut v = Vec::new();
         let mut entry = |space: u32, child: u64, parent: u64, size: u64| {
-            v.extend_from_slice(&(space << 24 | ((child >> 32) as u32 & 0xff)).to_be_bytes());
+            // child addr (3 cells: phys.hi with space in [25:24], high 32, low 32),
+            // parent addr (2 cells: high 32, low 32), child size (2 cells).
+            v.extend_from_slice(&(space << 24).to_be_bytes());
+            v.extend_from_slice(&((child >> 32) as u32).to_be_bytes());
             v.extend_from_slice(&(child as u32).to_be_bytes());
-            v.extend_from_slice(&0u32.to_be_bytes());
-            v.extend_from_slice(&(parent as u32).to_be_bytes());
             v.extend_from_slice(&((parent >> 32) as u32).to_be_bytes());
+            v.extend_from_slice(&(parent as u32).to_be_bytes());
             v.extend_from_slice(&((size >> 32) as u32).to_be_bytes());
             v.extend_from_slice(&(size as u32).to_be_bytes());
         };
@@ -533,6 +557,14 @@ pub fn build_virt_dtb_reserved(
             }
         }
         f.prop("interrupt-map", &im);
+        if gicv3 {
+            // msi-map: PCI device IDs -> ITS phandle 3, base 0, length 0x10000 (16-bit device id).
+            let mut mm = Vec::new();
+            for x in [0u32, 3u32, 0u32, 0x10000u32] {
+                mm.extend_from_slice(&x.to_be_bytes());
+            }
+            f.prop("msi-map", &mm);
+        }
         f.end_node();
     }
 
@@ -612,3 +644,5 @@ mod tests {
         let _ = V;
     }
 }
+
+

@@ -363,16 +363,17 @@ impl Devices {
     /// a level-triggered GSI wire: the driver programmed the MSI address (LAPIC) + data (vector) into
     /// the device's MSI capability, and we reproduce exactly that message.
     pub(crate) fn drain_pci_msi(&mut self, ctx: &DevCtx) {
-        let mut msgs: Vec<(u64, u32)> = Vec::new();
+        let mut msgs: Vec<(u32, u64, u32)> = Vec::new();
         if let Some(br) = self.pci.as_mut() {
             for slot in br.slots.iter_mut() {
+                let devid = ((slot.bus as u32) << 8) | ((slot.dev as u32) << 3) | slot.func as u32;
                 while let Some((addr, data)) = slot.dev_obj.take_pending_msi() {
-                    msgs.push((addr, data));
+                    msgs.push((devid, addr, data));
                 }
             }
         }
-        for (addr, data) in msgs {
-            if let Err(e) = ctx.vm.signal_msi(addr, data) {
+        for (devid, addr, data) in msgs {
+            if let Err(e) = ctx.vm.signal_msi_dev(devid, addr, data) {
                 tracing::warn!(err = %e, "signal_msi failed");
             } else {
                 // An asynchronous completion (e.g. PCI virtio-blk io_uring worker) may have been

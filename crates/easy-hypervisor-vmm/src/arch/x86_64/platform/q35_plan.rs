@@ -370,6 +370,7 @@ mod tests {
             tpm: false,
             hotplug: false,
             pci: true,
+            arm_gic: None,
             memory_low_mib: None,
             mperf_fix: false,
             kernel: None,

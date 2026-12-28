@@ -215,6 +215,12 @@ pub trait Vm: Send + Sync {
     fn signal_msi(&self, _addr: u64, _data: u32) -> Result<(), HvError> {
         Err(HvError::Unavailable("signal_msi".into()))
     }
+    /// MSI from a PCI device identified by its requester id (bus<<8 | dev<<3 | fn). GICv3 ITS
+    /// translates (device id, event id) to an LPI; the plain `signal_msi` address form is used by
+    /// x86 APIC / GICv2m where the address itself carries the routing.
+    fn signal_msi_dev(&self, _devid: u32, addr: u64, data: u32) -> Result<(), HvError> {
+        self.signal_msi(addr, data)
+    }
     /// Register an eventfd as an irqfd for `gsi` (writing the eventfd raises the GSI and wakes a
     /// parked vCPU). Takes ownership of `fd`.
     fn register_irqfd(&self, _fd: RawFd, _gsi: u32) -> Result<(), HvError> {

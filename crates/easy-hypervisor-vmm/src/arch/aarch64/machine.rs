@@ -158,7 +158,7 @@ impl MicroVm {
         );
         let ctl = Arc::new(crate::control::VmContext::new());
         // GICv3: SPIs start at 32 on the virt machine; virtio-mmio uses SPI 32..
-        vm.init_gic(false).map_err(|e| VmmError::Kvm(e.to_string()))?;
+        vm.init_gic(config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg || config.arm_gic.as_deref() == Some("v3")).map_err(|e| VmmError::Kvm(e.to_string()))?;
         let host_base = {
             use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
             let region = mem
@@ -191,6 +191,8 @@ impl MicroVm {
             ));
         }
         let acpi_base = crate::arch::aarch64::acpi::reserved_base(VIRT_RAM_BASE, mem_size);
+        let gicv3_dt = config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg
+            || config.arm_gic.as_deref() == Some("v3");
         let (entry, dtb_addr) = load_image_and_dtb(
             config,
             kernel,
@@ -198,7 +200,7 @@ impl MicroVm {
             mem_size,
             config.vcpus.max(1) as u32,
             &virtio_irqs,
-            config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg,
+            gicv3_dt,
             &[(acpi_base, crate::arch::aarch64::acpi::ACPI_SIZE)],
             &[],
         )?;
@@ -207,7 +209,8 @@ impl MicroVm {
         // DT-boot Linux path ignores them). Placed in the top-of-RAM reserved area (DTB
         // /reserved-memory keeps the DT-boot kernel away from it).
         {
-            let gicv3_hw = config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg;
+            let gicv3_hw = config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg
+                || config.arm_gic.as_deref() == Some("v3");
             let mmio: Vec<crate::arch::aarch64::acpi::MmioDev> = virtio_irqs
                 .iter()
                 .enumerate()
@@ -364,7 +367,7 @@ impl MicroVm {
                 .map_err(|e| VmmError::Kvm(e.to_string()))?,
         );
         let ctl = Arc::new(crate::control::VmContext::new());
-        vm.init_gic(false).map_err(|e| VmmError::Kvm(e.to_string()))?;
+        vm.init_gic(config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg || config.arm_gic.as_deref() == Some("v3")).map_err(|e| VmmError::Kvm(e.to_string()))?;
         let host_base = {
             use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
             let region = mem
@@ -408,8 +411,10 @@ impl MicroVm {
                 .enumerate()
                 .map(|(i, &(base, gsi))| crate::arch::aarch64::acpi::MmioDev { uid: i as u8, addr: base, gsi })
                 .collect();
+            let gicv3_hw = config.arm_gic.as_deref() == Some("v3")
+                || config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg;
             let la = crate::arch::aarch64::acpi::build_loader(
-                config.vcpus.max(1) as u32, false, &mmio_acpi);
+                config.vcpus.max(1) as u32, gicv3_hw, &mmio_acpi);
             vm.arm_fwcfg_files(vec![
                 ("etc/acpi/tables".to_string(), la.tables),
                 ("etc/table-loader".to_string(), la.loader),
@@ -429,6 +434,8 @@ impl MicroVm {
         let dtb_max = 0x10000u64;
         let flash: Vec<(u64, u64)> = vec![(0u64, PFLASH_BANK as u64), (0x0400_0000u64, PFLASH_BANK as u64)];
         let bootargs = config.cmdline.clone().unwrap_or_default();
+        let gicv3_uefi = config.arm_gic.as_deref() == Some("v3")
+            || config.hypervisor != easy_hypervisor_config::HypervisorKind::Tcg;
         let dtb = crate::arch::aarch64::boot::build_virt_dtb_reserved(
             config.vcpus.max(1) as u32,
             mem_size,
@@ -437,7 +444,7 @@ impl MicroVm {
             None,
             dtb_addr,
             dtb_max,
-            false,
+            gicv3_uefi,
             &[(acpi_base, crate::arch::aarch64::acpi::ACPI_SIZE)],
             &flash,
         );

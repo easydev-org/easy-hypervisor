@@ -63,6 +63,8 @@ pub(crate) struct TcgShared {
     pub fwcfg_cpus: AtomicU32,
     /// Extra fw_cfg files exposed in FILE_DIR (ACPI tables/loader/rsdp for UEFI boots).
     pub fwcfg_files: Mutex<Vec<(String, Vec<u8>)>>,
+    /// GICv3 + ITS mode (sets the shared GIC into v3 layout; VIRT is selected by config/init_gic).
+    pub gic_v3: AtomicBool,
 }
 
 /// The TCG `Hypervisor`: software emulation, no host hypervisor needed.
@@ -102,6 +104,7 @@ impl Hypervisor for TcgAarch64 {
                 fwcfg_ram: AtomicU64::new(0),
                 fwcfg_cpus: AtomicU32::new(1),
                 fwcfg_files: Mutex::new(Vec::new()),
+                gic_v3: AtomicBool::new(false),
             }),
             vcpus: AtomicU32::new(0),
         }))
@@ -167,10 +170,14 @@ impl Vm for TcgVm {
         // SAFETY: `ptr..ptr+len` is the VMM's `GuestMemoryMmap` backing for the VM's lifetime; the
         // vCPU only executes while the map is alive (it is owned by `MicroVm` alongside this VM).
         let mut bus = unsafe { Bus::with_raw_ram(sc.ram_base, ptr as *mut u8, len, sc.ncpu) };
-        bus.map_gic(GIC_BASE);
-        bus.map_v2m(crate::arch::aarch64::boot::VIRT_GIC_V2M_BASE,
-            crate::arch::aarch64::boot::VIRT_GIC_V2M_SPI_BASE,
-            crate::arch::aarch64::boot::VIRT_GIC_V2M_NUM_SPIS);
+        if sc.gic_v3.load(Ordering::Relaxed) {
+            bus.map_gic_v3(GIC_BASE, crate::arch::aarch64::boot::VIRT_GIC_REDIST, 0x0808_0000);
+        } else {
+            bus.map_gic(GIC_BASE);
+            bus.map_v2m(crate::arch::aarch64::boot::VIRT_GIC_V2M_BASE,
+                crate::arch::aarch64::boot::VIRT_GIC_V2M_SPI_BASE,
+                crate::arch::aarch64::boot::VIRT_GIC_V2M_NUM_SPIS);
+        }
         // ARM pflash (firmware CODE/VARS). Each vCPU gets a wrapper device that forwards to the
         // shared PFlash under its mutex so a flash write from EL3/firmware is visible to all.
         for (base, pf) in sc.pflash.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -228,16 +235,40 @@ impl Vm for TcgVm {
         Ok(())
     }
 
-    fn init_gic(&self, _its: bool) -> Result<(), HvError> {
+    fn init_gic(&self, its: bool) -> Result<(), HvError> {
+        if its {
+            self.shared.gic_v3.store(true, Ordering::Relaxed);
+            let mut gic = self.shared.gic.lock().unwrap_or_else(|e| e.into_inner());
+            gic.set_v3(
+                crate::arch::aarch64::boot::VIRT_GIC_REDIST,
+                0x0808_0000,
+            );
+        }
         Ok(())
     }
 
     /// MSI delivery for the arm `virt` machine: the guest programs MSI-X/MSI messages to the
     /// GICv2m setspi-ns frame; the data word is the GIC SPI id (pulsed into the shared GIC).
-    fn signal_msi(&self, _addr: u64, data: u32) -> Result<(), HvError> {
-        let spi = data & 0x3ff;
+    fn signal_msi(&self, addr: u64, data: u32) -> Result<(), HvError> {
         let mut gic = self.shared.gic.lock().unwrap_or_else(|e| e.into_inner());
-        gic.pulse_spi(spi);
+        if gic.is_v3() {
+            gic.its_msi_write(addr, data);
+        } else {
+            let spi = data & 0x3ff;
+            gic.pulse_spi(spi);
+        }
+        Ok(())
+    }
+
+    fn signal_msi_dev(&self, devid: u32, addr: u64, data: u32) -> Result<(), HvError> {
+        let mut gic = self.shared.gic.lock().unwrap_or_else(|e| e.into_inner());
+        if gic.is_v3() {
+            gic.its_msi_write_dev(devid, data);
+        } else {
+            let spi = data & 0x3ff;
+            gic.pulse_spi(spi);
+            let _ = addr;
+        }
         Ok(())
     }
     fn arm_fwcfg(&self, ram_size: u64, cpus: u32) -> Result<(), HvError> {

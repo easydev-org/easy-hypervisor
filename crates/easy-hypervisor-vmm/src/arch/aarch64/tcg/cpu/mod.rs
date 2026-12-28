@@ -578,6 +578,26 @@ impl Aarch64 {
         if let Some(v) = id_reg(key) {
             return v;
         }
+        // GICv3 CPU-interface system registers (ICC_*_EL1).
+        {
+            const fn icc(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+                (op0 - 2) << 14 | op1 << 11 | crn << 7 | crm << 3 | op2
+            }
+            const IAR1: u32 = icc(3, 0, 12, 12, 0);
+            const SRE: u32 = icc(3, 0, 12, 12, 5);
+            const CTLR: u32 = icc(3, 0, 12, 12, 4);
+            const PMR: u32 = icc(3, 0, 4, 6, 0);
+            const BPR1: u32 = icc(3, 0, 12, 12, 3);
+            const IGRPEN1: u32 = icc(3, 0, 12, 12, 7);
+            const HPPIR1: u32 = icc(3, 0, 12, 12, 2);
+            if key == IAR1 {
+                if let Some(v) = bus.gic.icc_iar1(self.id) {
+                    return v;
+                }
+            } else if let Some(v) = bus.gic.icc_read(self.id, key) {
+                return v;
+            }
+        }
         match key {
             SYS_NZCV => self.nzcv(),
             SYS_DAIF => (self.daif as u64) << 6,
@@ -612,6 +632,28 @@ impl Aarch64 {
     fn sysreg_write(&mut self, bus: &mut Bus, key: u32, v: u64) {
         self.recheck = true;
         let now = bus.clint.mtime;
+        // GICv3 CPU-interface system registers (ICC_*_EL1): dispatches to the GIC model.
+        {
+            const fn icc(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> u32 {
+                (op0 - 2) << 14 | op1 << 11 | crn << 7 | crm << 3 | op2
+            }
+            const ICC_KEYS: [u32; 9] = [
+                icc(3, 0, 12, 12, 5), // SRE
+                icc(3, 0, 12, 12, 4), // CTLR
+                icc(3, 0, 4, 6, 0),   // PMR
+                icc(3, 0, 12, 12, 3), // BPR1
+                icc(3, 0, 12, 12, 7), // IGRPEN1
+                icc(3, 0, 12, 12, 1), // EOIR1
+                icc(3, 0, 12, 11, 1), // DIR
+                icc(3, 0, 12, 11, 5), // SGI1R
+                icc(3, 0, 12, 11, 6), // ASGI1R
+            ];
+            if ICC_KEYS.contains(&key) {
+                if bus.gic.icc_write(self.id, key, v) {
+                    return;
+                }
+            }
+        }
         match key {
             SYS_NZCV => self.set_flags((v >> 31 & 1 == 1, v >> 30 & 1 == 1, v >> 29 & 1 == 1, v >> 28 & 1 == 1)),
             SYS_DAIF => self.daif = (v >> 6) as u32 & 0xf,

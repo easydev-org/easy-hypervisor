@@ -1250,6 +1250,11 @@ pub struct MachineConfig {
     /// PC-only override: expose the PCI bus. Default true for `pc`; microvm defaults false.
     #[serde(default)]
     pub pci: bool,
+    /// AArch64 `virt` interrupt controller: "v2" (GICv2 + GICv2m MSI, default for TCG) or "v3"
+    /// (GICv3 + ITS; required by Windows on Arm and used by qemu's default `virt`). On KVM the
+    /// in-kernel GICv3 is selected automatically regardless.
+    #[serde(default)]
+    pub arm_gic: Option<String>,
     /// Maximum guest RAM placed below the 4 GiB PCI hole (MiB). Remaining RAM (if any) is mapped
     /// above 4 GiB as a second region (qemu q35 layout). Default 3072 (3 GiB); macOS recipes use
     /// 2048 (2 GiB low + high@4GiB) so XNU's DMA allocator stays below 2 GiB.

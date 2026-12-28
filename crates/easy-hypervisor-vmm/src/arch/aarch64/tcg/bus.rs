@@ -205,6 +205,8 @@ pub struct Bus {
     gic_base: Option<u64>,
     /// GICv2m MSI frame (qemu virt v2m@8020000): base, first SPI, number of SPIs.
     v2m: Option<(u64, u32, u32)>,
+    /// GICv3 info (redist base, redist size, ITS base, ITS size) when mapped.
+    gic_v3: Option<(u64, u64, u64, u64)>,
     /// Set when a device asked to power off.
     pub halt: Option<i32>,
     /// Set when the guest asked for a reset (reboot).
@@ -243,6 +245,7 @@ impl Bus {
             gic: Gic::new(ncpus),
             gic_base: None,
             v2m: None,
+            gic_v3: None,
             halt: None,
             reset: false,
             irq_dirty: false,
@@ -297,6 +300,14 @@ impl Bus {
     /// a write to `base + 0x40` (setspi-ns) pulses the addressed SPI in the GIC.
     pub fn map_v2m(&mut self, base: u64, spi_base: u32, num_spis: u32) {
         self.v2m = Some((base, spi_base, num_spis));
+    }
+
+    /// Switch the mapped GIC to GICv3: distributor at `dist_base` (64 KiB), redistributors at
+    /// `redist_base` (stride 128 KiB each), ITS at `its_base` (64 KiB).
+    pub fn map_gic_v3(&mut self, dist_base: u64, redist_base: u64, its_base: u64) {
+        self.gic.set_v3(redist_base, its_base);
+        self.gic_base = Some(dist_base);
+        self.gic_v3 = Some((redist_base, 0x2_0000, its_base, 0x1_0000));
     }
 
     /// Copy a blob into RAM (used by the image loader).
@@ -423,8 +434,25 @@ impl Bus {
 
     fn mmio_read(&mut self, addr: u64, size: usize) -> Result<u64, BusError> {
         self.irq_dirty = true;
+        if let Some((rb, rsz, ib, isz)) = self.gic_v3 {
+            if let Some(b) = self.gic_base.filter(|&b| addr >= b && addr < b + 0x1_0000) {
+                let v = self.gic.read_v3_dist(self.cur_cpu, addr - b);
+                return Ok(v);
+            }
+            if addr >= rb && addr < rb + rsz * self.ncpus as u64 {
+                let cpu = ((addr - rb) / rsz) as usize;
+                let off = (addr - rb) % rsz;
+                let v = self.gic.read_redist(cpu, off);
+                return Ok(v);
+            }
+            if addr >= ib && addr < ib + isz {
+                let v = self.gic.read_its(addr - ib);
+                return Ok(v);
+            }
+        }
         if let Some(b) = self.gic_base.filter(|&b| addr >= b && addr < b + 0x2_0000) {
-            let v = self.gic.read(self.cur_cpu, addr - b, size);
+            let off = addr - b;
+            let v = self.gic.read(self.cur_cpu, off, size);
             return Ok(v);
         }
         if let Some((base, spi_base, num_spis)) = self.v2m.filter(|&(b, _, _)| addr >= b && addr < b + 0x1000) {
@@ -447,8 +475,27 @@ impl Bus {
 
     fn mmio_write(&mut self, addr: u64, size: usize, val: u64) -> Result<(), BusError> {
         self.irq_dirty = true;
+        if let Some((rb, rsz, ib, isz)) = self.gic_v3 {
+            if let Some(b) = self.gic_base.filter(|&b| addr >= b && addr < b + 0x1_0000) {
+                self.gic.write_v3_dist(self.cur_cpu, addr - b, size, val);
+                return Ok(());
+            }
+            if addr >= rb && addr < rb + rsz * self.ncpus as u64 {
+                let cpu = ((addr - rb) / rsz) as usize;
+                let off = (addr - rb) % rsz;
+                self.gic.write_redist(cpu, off, size, val);
+                return Ok(());
+            }
+            if addr >= ib && addr < ib + isz {
+                let base = self.ram_base;
+                let ram: &[u8] = &self.ram;
+                self.gic.write_its(addr - ib, size, val, ram, base);
+                return Ok(());
+            }
+        }
         if let Some(b) = self.gic_base.filter(|&b| addr >= b && addr < b + 0x2_0000) {
-            self.gic.write(self.cur_cpu, addr - b, size, val);
+            let off = addr - b;
+            self.gic.write(self.cur_cpu, off, size, val);
             return Ok(());
         }
         if let Some((base, spi_base, num_spis)) = self.v2m.filter(|&(b, _, _)| addr >= b && addr < b + 0x1000) {
