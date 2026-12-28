@@ -118,13 +118,14 @@ jobs:
         run: |
           set -euo pipefail
           # busybox.net is slow/unreliable from GitHub runners; the project's own GHCR artifact
-          # (rootfs-alpine-minimal-initramfs) carries Alpine's musl-linked /usr/bin/busybox. The
-          # cpio is 10 MiB compressed; python's gzip+cpio walk below extracts just the three files
-          # we need (busybox, ld-musl, libc symlink target).
-          date -u +%H:%M:%S; bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal-initramfs guest/alpine-initramfs.cpio.gz; date -u +%H:%M:%S
+          # (rootfs-alpine-minimal-initramfs) carries Alpine's musl-linked /usr/bin/busybox. Stream
+          # the gzip+newc cpio in Python and extract just the three files we need (busybox,
+          # ld-musl, libc symlink target) without decompressing the whole 10 MiB image in memory
+          # twice (the runner is slow at python gzip).
+          time bash scripts/ghcr-fetch.sh ghcr.io/easydev-org/easyvm-microvm rootfs-alpine-minimal-initramfs guest/alpine-initramfs.cpio.gz
           python3 - <<'PY'
-          import gzip, os, sys
-          data = gzip.open("guest/alpine-initramfs.cpio.gz", "rb").read()
+          import gzip, sys, zlib
+          # Stream-decompress and parse cpio headers; only keep the wanted entries.
           want = {
               "bin/busybox": "guest/busybox",
               "usr/bin/busybox": "guest/busybox",
@@ -132,27 +133,73 @@ jobs:
               "usr/lib/libc.musl-x86_64.so.1": "guest/busybox.libc",
           }
           got = {}
-          off = 0
-          while off + 110 <= len(data):
-              if data[off:off+6] not in (b"070701", b"070702"):
-                  off += 1
-                  continue
-              hdr = data[off:off+110]
-              namesize = int(hdr[94:102], 16)
-              filesize = int(hdr[54:62], 16)
-              name = data[off+110:off+110+namesize-1].decode(errors="replace").lstrip("./")
-              data_off = (off + 110 + namesize + 3) & ~3
-              if name in want:
-                  out = want[name]
-                  if out not in got:
-                      open(out, "wb").write(data[data_off:data_off+filesize])
-                      got[out] = filesize
-              off = data_off + ((filesize + 3) & ~3)
-          print("extracted", got)
+          d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+          buf = bytearray()
+          f = open("guest/alpine-initramfs.cpio.gz", "rb")
+          state = "hdr"   # hdr -> name -> data -> pad
+          hdr = b""
+          need = 110
+          while True:
+              chunk = f.read(1 << 20)
+              if chunk:
+                  buf += d.decompress(chunk)
+              elif not buf:
+                  break
+              while True:
+                  if state == "hdr":
+                      if len(buf) < 110:
+                          break
+                      hdr = bytes(buf[:110])
+                      del buf[:110]
+                      namesize = int(hdr[94:102], 16)
+                      filesize = int(hdr[54:62], 16)
+                      state = "name"
+                      need = namesize
+                  elif state == "name":
+                      if len(buf) < need:
+                          break
+                      name = bytes(buf[:need - 1]).decode(errors="replace").lstrip("./")
+                      del buf[:need]
+                      need = (4 - ((110 + need) & 3)) & 3
+                      state = "namepad"
+                  elif state == "namepad":
+                      if len(buf) < need:
+                          break
+                      del buf[:need]
+                      state = "data"
+                      need = filesize
+                      cur_name = name
+                      cur_size = filesize
+                  elif state == "data":
+                      if len(buf) < need:
+                          break
+                      data = bytes(buf[:need])
+                      del buf[:need]
+                      if cur_name in want and want[cur_name] not in got:
+                          open(want[cur_name], "wb").write(data)
+                          got[want[cur_name]] = cur_size
+                      state = "datapad"
+                      need = (4 - (cur_size & 3)) & 3
+                  elif state == "datapad":
+                      if len(buf) < need:
+                          break
+                      del buf[:need]
+                      if cur_name == "TRAILER!!!":
+                          print("done", got)
+                          if "guest/busybox" not in got or "guest/busybox.interp" not in got:
+                              sys.exit("missing busybox/ld-musl in alpine initramfs")
+                          if "guest/busybox.libc" not in got:
+                              open("guest/busybox.libc", "wb").write(b"")
+                          raise SystemExit(0)
+                      state = "hdr"
+                  if not chunk and not buf:
+                      break
+              if not chunk:
+                  break
+          print("eof", got)
           if "guest/busybox" not in got or "guest/busybox.interp" not in got:
               sys.exit("missing busybox/ld-musl in alpine initramfs")
           if "guest/busybox.libc" not in got:
-              # libc.musl-*.so.1 is a symlink to the loader; the initrd writer uses the loader bytes.
               open("guest/busybox.libc", "wb").write(b"")
           PY
           chmod +x guest/busybox
