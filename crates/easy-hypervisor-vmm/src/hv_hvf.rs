@@ -254,6 +254,7 @@ const GPRS: [u32; 16] = [
     HV_X86_R15,
 ];
 
+#[link(name = "Hypervisor", kind = "framework")]
 extern "C" {
     fn hv_vm_create(flags: u64) -> HvReturn;
     fn hv_vm_destroy() -> HvReturn;
