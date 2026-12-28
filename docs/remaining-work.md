@@ -1193,6 +1193,32 @@ P0 平台层（三 OS 可编译）
   1024 MiB），随后在 0x18e54 取指 translation fault（level 0），进入向量 0x5200 再次 fault 循环；
   AAVMF 早期 PrePI 阶段未从我们的 DT 取得内存大小（qemu 的 DT 同结构但 AAVMF 在 qemu 下正常，
   差异待查：可能缺 `platform-bus`/`v2m`/`pl031`/`pmu` 节点或 fw_cfg 的 DMA/文件项，或 DTB 布局细节）。
+  **2026-12-28（继续 3）GICv3 + ITS（DT 启动路径验证通过）**:
+  - `tcg/gic.rs`：GICv3 distributor 寄存器映射（GICD_CTLR ARE_NS/EnableG1、TYPER ITLinesNumber=3/
+    IDbits-1=6/LPIS、IROUTER 0x6000、PIDR2=0x3b）、per-CPU redistributor（RD_base + SGI_base：
+    GICR_CTLR/WAKER/TYPER（affinity 在 bits[63:32]，PLPIS/LAST）、PROPBASER/PENDBASER、SETLPIR/CLRLPIR）、
+    ITS（GITS_CTLR QUIESCENT/ENABLE、TYPER ITT_ENTRY_SIZE=15/IDBITS=23/DEVBITS=15、CBASER/CWRITER/
+    CREADR、BASER0 报 DEVICE 表）、ITS 命令解析（MAPD/MAPC/MAPTI/MOVI/DISCARD/SYNC/INV）、ICC_*_EL1
+    系统寄存器（SRE/CTLR/PMR/BPR1/IGRPEN1/IAR1/EOIR1/DIR/SGI1R）与 LPI 投递；
+  - `tcg/bus.rs`：`map_gic_v3`（dist 0x8000000 64K、redist 0x80a0000 stride 0x20000、ITS 0x8080000
+    128K）优先路由；`tcg/cpu/mod.rs` 拦截 ICC_* 系统寄存器（修复 ICC_IAR1 编码为 S3_0_C12_C12_0）；
+  - `hv.rs`/`devices.rs`/`tcg/machine.rs`：新增 `signal_msi_dev(devid, addr, data)`，PCI 设备按
+    requester id（bus<<8|dev<<3|fn）经 ITS MAPTI 翻译为 LPI；`TcgVm::init_gic(its)` 设置 v3 模式；
+    `config.arm_gic = "v3"` 选择 GICv3（默认 TCG 仍 v2）；
+  - `boot.rs`：GICv3 DT 节点（#address-cells/#size-cells=2、#redistributor-regions=1、its@8080000
+    msi-controller、pcie msi-map）；修正 `pcie@10000000` 的 `bus-range` 重复属性（dtc/EDK2 FdtLib 报错）
+    与 `reg`/`ranges` cell 编码；
+  - `acpi.rs`：MADT 增加 GICR(type 0xE)/ITS(type 0xF)；IORT 在 GICv3 下生成 ITS group + PCI root
+    complex（ID mapping 0..0x10000 → ITS）；
+  - 实测（`ehyp run --config diskv3.toml`，DT 启动 arm64 Linux + arm_gic=v3 + pci=true）：
+    `GICv3: 96 SPIs implemented`、`GICv3: CPU0: found redistributor 0 region 0:0x080a0000`、
+    `ITS@0x8080000: allocated 8192 ...`、`GICv3: using LPI property table`、`GICv3: CPU0: using allocated
+    LPI pending table`、`fsl-mc MSI: its@8080000 domain created`、`pci-host-generic 4010000000.pcie:
+    PCI host bridge to bus 0000:00`、`virtio_blk virtio0: [vda]`、`Run /init`、`systemd[1]: Detected
+    architecture arm64 / Running in initrd`（278 行，28s）。
+  - 未完成：UEFI(AAVMF)+GICv3 路径仍停在固件早期（banner 后无输出，GICv3 探测后固件循环在
+    `0x478e5b04..` 等 FDT/ACPI 解析路径，待查）；WoA（P3）需 GICv3+ITS 固件路径与 xHCI/USB、
+    virtio-gpu/net、SMBIOS 等设备，尚无 Windows 11 Arm64 安装镜像。
   **2026-12-28（继续 2）PCIe + GICv2m 完成，UEFI+ACPI 到 systemd initrd**:
   - `arch/aarch64/pcie.rs`：AArch64 PCIe 主机桥 MMIO 分发（ECAM @0x40_1000_0000 256 MiB + 设备 BAR），
     复用通用 `pci::PciBridge`/virtio-pci 设备模型；`device_io.rs` 运行时接入。
