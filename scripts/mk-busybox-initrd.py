@@ -324,6 +324,22 @@ def main():
     for d in ("proc", "sys", "tmp", "etc"):
         blob += cpio_entry(d, b"", stat.S_IFDIR | 0o755, ino); ino += 1
     blob += cpio_entry("bin/busybox", bb, stat.S_IFREG | 0o755, ino); ino += 1
+    # A dynamically linked busybox (musl, e.g. Alpine's) needs its ELF interpreter + libc in the
+    # initramfs. Optional companion files next to the busybox binary: <busybox>.interp (the
+    # ld-musl-<arch>.so.1 loader) and <busybox>.libc (libc.musl-<arch>.so.1). Static busybox
+    # (the busybox.net download) has neither and works as-is.
+    interp_path = busybox + ".interp"
+    libc_path = busybox + ".libc"
+    if os.path.exists(interp_path) and os.path.exists(libc_path):
+        for d in ("lib", "usr", "usr/lib", "usr/bin"):
+            blob += cpio_entry(d, b"", stat.S_IFDIR | 0o755, ino); ino += 1
+        with open(interp_path, "rb") as f:
+            interp = f.read()
+        with open(libc_path, "rb") as f:
+            libc = f.read()
+        # The ELF interpreter path embedded in the binary is /lib/ld-musl-x86_64.so.1.
+        blob += cpio_entry("lib/ld-musl-x86_64.so.1", interp, stat.S_IFREG | 0o755, ino); ino += 1
+        blob += cpio_entry("lib/libc.musl-x86_64.so.1", libc, stat.S_IFREG | 0o755, ino); ino += 1
     # /init is a #!/bin/sh script: the kernel resolves the interpreter in the initramfs, so
     # /bin/sh (and the applets the script calls) must exist before init runs.
     for applet in (
