@@ -125,18 +125,18 @@ impl MicroVm {
                     }
                     // x86_64 AP setup (CPUID topology, TSC, LAPIC ID, MSR round-trip) lives in
                     // arch/x86_64/machine/ap.rs; AArch64 APs are started via PSCI after the run loop begins.
-                    #[cfg(target_arch = "x86_64")]
-                    if !crate::arch::x86_64::machine::ap::setup_x86_ap(
-                        ap,
-                        &mut ap_vcpu,
-                        &cpuid_for_ap,
-                        &ap_msr_indices,
-                        ncpu,
-                    ) {
-                        return;
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    {
+                    // x86_64 guest AP setup also runs on aarch64 hosts under TCG (guest ISA != host).
+                    if ap_vcpu.as_x86().is_some() {
+                        if !crate::arch::x86_64::machine::ap::setup_x86_ap(
+                            ap,
+                            &mut ap_vcpu,
+                            &cpuid_for_ap,
+                            &ap_msr_indices,
+                            ncpu,
+                        ) {
+                            return;
+                        }
+                    } else {
                         let _ = (&cpuid_for_ap, &ap_msr_indices, ncpu);
                     }
                     let _ = &ap_serial;

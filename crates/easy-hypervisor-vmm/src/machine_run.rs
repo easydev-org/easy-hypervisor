@@ -521,14 +521,7 @@ impl MicroVm {
         let (cpuid, host_is_intel): (Vec<crate::hv::CpuidEntry>, bool) = if is_arm_guest {
             (Vec::new(), false)
         } else {
-            #[cfg(target_arch = "x86_64")]
-            {
-                self.setup_x86_bsp(&mut vcpu)?
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                (Vec::new(), false)
-            }
+            self.setup_x86_bsp(&mut vcpu)?
         };
         if is_arm_guest {
             // AArch64 direct Image / UEFI boot: PC = entry (0 for UEFI pflash), x0 = DTB address, EL1h.
@@ -676,7 +669,6 @@ impl MicroVm {
         // AArch64 has no PIT/RTC/HPET: the architected generic timer is part of the GIC/CPU model.
         // An x86_64 host running an arm64 guest (TCG) must not start them either.
         let arm_guest = self.dtb_addr != 0;
-        #[cfg(target_arch = "x86_64")]
         if !arm_guest {
         // = HOST PIT TICK THREAD (split-irqchip only, program-driven) ====================
         // Under split there is no in-kernel PIT, so our userspace i8254 must be advanced from THIS

@@ -813,12 +813,6 @@ impl Devices {
             let _ = ctx.vm.set_arm_irq_line(0, crate::hv::ARM_IRQ_TYPE_SPI, gsi, level);
             return;
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = (gsi, level, ctx);
-            return;
-        }
-        #[cfg(target_arch = "x86_64")]
         {
         // EHYP_IRQ_STATS diagnostic (unchanged).
         if level && crate::envcfg::irq_stats() {
@@ -1183,7 +1177,6 @@ impl Devices {
         // to the PIT control port (0x43) — the observed NetBSD freeze. Linux/FreeBSD use TSC/LAPIC
         // for delay and are unaffected. Under split there is no in-kernel PIT, so this userspace
         // model is the only source of IRQ0.
-        #[cfg(target_arch = "x86_64")]
         if self.x86.is_some() {
             self.advance_pit(ctx);
             self.advance_rtc(ctx);
@@ -1343,20 +1336,14 @@ impl Devices {
         let arm_irq0 = 48u32;
         let slot0 = |_base: u64| 0u32;
         let _ = slot0;
-        #[cfg(target_arch = "x86_64")]
         let slot_of = |base: u64| {
-            if base >= crate::VIRTIO_MMIO_BASE {
+            if self.x86.is_some() && base >= crate::VIRTIO_MMIO_BASE {
                 ((base.wrapping_sub(mmio_base)) / crate::virtio_dev::VIRTIO_MMIO_WINDOW) as u32
             } else {
                 // arm virt window: 0x0a00_0000, gic id 48 + slot (encoded directly as vbase+slot)
                 ((base.wrapping_sub(crate::arch::aarch64::boot::VIRT_VIRTIO_MMIO))
                     / crate::virtio_dev::VIRTIO_MMIO_WINDOW) as u32
             }
-        };
-        #[cfg(not(target_arch = "x86_64"))]
-        let slot_of = |base: u64| {
-            ((base.wrapping_sub(crate::arch::aarch64::boot::VIRT_VIRTIO_MMIO))
-                / crate::virtio_dev::VIRTIO_MMIO_WINDOW) as u32
         };
         let _ = arm_irq0;
         // No per-exit heap allocation: collect into a stack array (bounded by the device count)
@@ -1365,30 +1352,9 @@ impl Devices {
         let mut edges = [(0u32, false, false); 24];
         let mut nedges = 0usize;
         let mut spill: Vec<(u32, bool, bool)> = Vec::new();
-        #[cfg(target_arch = "x86_64")]
-        for (base, d) in self.virtio.iter_mut() {
-            let gsi = vbase + slot_of(*base);
-            if d.take_worker_irq() {
-                if nedges < edges.len() {
-                    edges[nedges] = (gsi, true, false);
-                    nedges += 1;
-                } else {
-                    spill.push((gsi, true, false));
-                }
-            }
-            let (pending, deassert) = d.irq_state();
-            if pending || deassert {
-                if nedges < edges.len() {
-                    edges[nedges] = (gsi, pending, deassert);
-                    nedges += 1;
-                } else {
-                    spill.push((gsi, pending, deassert));
-                }
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        for (slot, (_base, d)) in self.virtio.iter_mut().enumerate() {
-            let gsi = vbase + slot as u32;
+        let is_x86 = self.x86.is_some();
+        for (slot, (base, d)) in self.virtio.iter_mut().enumerate() {
+            let gsi = if is_x86 { vbase + slot_of(*base) } else { vbase + slot as u32 };
             if d.take_worker_irq() {
                 if nedges < edges.len() {
                     edges[nedges] = (gsi, true, false);
@@ -1437,8 +1403,9 @@ impl Devices {
                 }
             }
         }
-        #[cfg(target_arch = "x86_64")]
-        if self.arm_uart.is_none() {
+        // PCI INTx/PIRQ delivery (x86 machines only; runtime test so an aarch64 host running an
+        // x86 guest under TCG takes this path too).
+        if self.x86.is_some() && self.arm_uart.is_none() {
         // ---- PCI INTx delivery -------------------------------------------------------
         // Two models, one dispatch:
         //   * PIRQ (pc machines): each device's INTx pin swizzles onto a south-bridge PIRQ line

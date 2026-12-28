@@ -331,11 +331,6 @@ impl MicroVm {
                 );
                 pvh_entry.ok_or_else(|| VmmError::Load("PVH kernel has no entry point".into()))?
             }
-            KernelFormat::Pvh => {
-                return Err(VmmError::Load(
-                    "PVH boot is only supported on x86_64 builds".into(),
-                ));
-            }
         };
 
         let serial = config

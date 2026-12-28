@@ -2,7 +2,6 @@
 
 #![allow(unused_imports)]
 use crate::*;
-#[cfg(target_arch = "x86_64")]
 use crate::mmio_device::MmioDevice;
 
 impl Devices {
@@ -13,27 +12,19 @@ impl Devices {
         use crate::hv::{Exit as HvExit, IoAccess};
         match ex {
             HvExit::Io(IoAccess::PioOut { port: addr, data }) => {
-                #[cfg(target_arch = "x86_64")]
-                {
+                if self.x86.is_some() {
                     return self.handle_x86_pio_out(addr, data, ctx);
                 }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    let _ = (addr, data, ctx);
-                    return ExitAction::Continue;
-                }
+                let _ = (addr, data, ctx);
+                return ExitAction::Continue;
             }
             HvExit::Io(IoAccess::PioIn { port: addr, data }) => {
-                #[cfg(target_arch = "x86_64")]
-                {
+                if self.x86.is_some() {
                     return self.handle_x86_pio_in(addr, data, ctx);
                 }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    let _ = (addr, ctx);
-                    for b in data.iter_mut() { *b = 0xff; }
-                    return ExitAction::Continue;
-                }
+                let _ = (addr, ctx);
+                for b in data.iter_mut() { *b = 0xff; }
+                return ExitAction::Continue;
             }
             HvExit::Io(IoAccess::MmioRead { addr, data }) => {
                 // AArch64 PL011 UART at 0x0900_0000 (virt machine); runtime-checked so an
@@ -56,13 +47,11 @@ impl Devices {
                 }
                 // x86_64 PC firmware/PCI/fixed-MMIO devices (pflash, ECAM, ROM, BARs, HPET/IOAPIC/
                 // GED/TPM). AArch64 has none of these; its MMIO is virtio-mmio + PL011/GIC.
-                #[cfg(target_arch = "x86_64")]
                 if self.x86.is_some() {
                     if let Some(a) = self.handle_x86_mmio_read(addr, data, ctx) {
                         return a;
                     }
                 }
-                #[cfg(not(target_arch = "x86_64"))]
                 let _ = ctx;
                 for b in data.iter_mut() { *b = 0xff; }
             }
@@ -81,13 +70,11 @@ impl Devices {
                 if let Some(a) = self.handle_arm_pcie_write(addr, data, ctx) {
                     return a;
                 }
-                #[cfg(target_arch = "x86_64")]
                 if self.x86.is_some() {
                     if let Some(a) = self.handle_x86_mmio_write(addr, data, ctx) {
                         return a;
                     }
                 }
-                #[cfg(not(target_arch = "x86_64"))]
                 let _ = ctx;
             }
             HvExit::Shutdown => {
