@@ -201,6 +201,17 @@ impl Vm for TcgX86Vm {
             let mut cpu = c.lock().unwrap_or_else(|e| e.into_inner());
             if cpu.lapic.id == dest {
                 cpu.lapic.set_irr(vector, trigger);
+                // When the guest runs in PIC/8259 mode (`acpi=off` / "No local APIC present") the
+                // kernel never enables the LAPIC (SVR bit 8 stays 0), but `Devices::advance_pit`
+                // and the PIC path still deliver every PIC vector through `signal_msi` into the
+                // LAPIC IRR. `Lapic::pending_vector()` returns None while SVR is disabled, so a
+                // halted vCPU was never woken again (guest stuck at `rip=0xffffffff81e96aeb`,
+                // irr[1]=0x10000, svr=0xff). Enable the software APIC delivery path for MSI-raised
+                // vectors: PIC-mode Linux has already set IF and will take the vector via
+                // `try_interrupt` -> `pending_vector()`.
+                if !cpu.lapic.svr_enabled() {
+                    cpu.lapic.enable_pic_mode();
+                }
             }
         }
         Ok(())

@@ -58,6 +58,11 @@ pub struct Lapic {
     pub start_eip: u64,
     /// Pending NMI (delivery mode 4 IPI).
     pub nmi_pending: bool,
+    /// Software PIC-mode delivery: the guest runs with the 8259 PIC (`acpi=off` / "APIC disabled
+    /// via kernel command line") and never enables the LAPIC SVR or writes LAPIC EOI. Vectors
+    /// injected through `signal_msi` are then taken directly from IRR without latching ISR (a
+    /// latched ISR bit would never be EOI'd and would block all same-class interrupts forever).
+    pub pic_mode: bool,
 
     tpr: u32,
     ldr: u32,
@@ -105,6 +110,7 @@ impl Lapic {
             boot_state: BootState::Running,
             start_eip: 0,
             nmi_pending: false,
+            pic_mode: false,
             tpr: 0,
             ldr: 0,
             dfr: 0xFFFF_FFFF,
@@ -160,6 +166,14 @@ impl Lapic {
     pub fn svr(&self) -> u32 {
         self.svr
     }
+    pub fn set_svr(&mut self, v: u32) {
+        self.svr = v & 0x1FF;
+    }
+    /// Enable the software LAPIC delivery path for PIC-mode guests (see `pic_mode`).
+    pub fn enable_pic_mode(&mut self) {
+        self.pic_mode = true;
+        self.svr |= 0x100;
+    }
     pub fn tpr(&self) -> u32 {
         self.tpr
     }
@@ -203,7 +217,9 @@ impl Lapic {
             return false;
         }
         self.irr[word] &= !bit;
-        self.isr[word] |= bit;
+        if !self.pic_mode {
+            self.isr[word] |= bit;
+        }
         true
     }
 
