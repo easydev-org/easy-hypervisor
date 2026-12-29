@@ -1469,8 +1469,15 @@ impl<'a> Exec<'a> {
         }
         let mut c = cnt;
         while c > 0 {
-            if let Err(Stop::Io(req)) = f(self, c) {
-                // Save the remaining count so the replay resumes correctly.
+            if let Err(e) = f(self, c) {
+                // Save the remaining count so the replay resumes correctly. This must happen for
+                // ANY early exit (I/O replay *and* exceptions): a REP instruction that takes a
+                // #PF part-way (e.g. memcpy crossing into a not-yet-touched anonymous page) has
+                // already advanced RSI/RDI for the completed iterations. step() rewinds RIP and
+                // re-executes the instruction after the fault handler returns; if RCX still held
+                // the original count it would copy/store MORE than the requested length and
+                // overwrite adjacent memory (musl mallocng heap corruption: chunk header zeroed,
+                // segfault in free()).
                 if self.long() {
                     self.cpu.regs[RCX] = c;
                 } else {
@@ -1478,7 +1485,7 @@ impl<'a> Exec<'a> {
                 }
                 self.cpu.rip = self.cpu.rip.wrapping_sub(0); // rip already advanced past prefixes+opcode
                 // The instruction was decoded with prefixes; resetting RIP must be done by caller.
-                return Err(Stop::Io(req));
+                return Err(e);
             }
             if p.rep == 0xf3 && (0xa6..=0xa7).contains(&0) {
                 // handled elsewhere
