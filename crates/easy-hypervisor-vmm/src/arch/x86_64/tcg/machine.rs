@@ -554,6 +554,17 @@ impl X86VcpuState for TcgX86Vcpu {
         // task_struct -> adjacent task->stack corruption (kthread NULL deref). Rewrite leaf 0xD
         // to the self-consistent x87|SSE-only layout the interpreter actually supports.
         let mut v = entries.to_vec();
+        // Leaf 0x15 (TSC/core-crystal ratio) makes Linux compute
+        //   lapic_timer_period = crystal_khz * 1000 / HZ  (arch/x86/kernel/tsc.c)
+        // for the LAPIC timer. The TCG LAPIC bus runs at 1 GHz, not at the crystal frequency
+        // (crystal_khz = tsc_khz * eax / ebx = 2000 * 1/2000 = 1 MHz => lapic_timer_period=1000,
+        // timers armed with 0xfa/16 at a claimed 1 MHz bus). Observed symptom: LVT_TIMER=0x200ec
+        // periodic vec 0xec with init_count=0xfa and div=16 => one interrupt every ~4 us of
+        // boot-clock time (~6 interpreter instructions), so the guest starved at constant IRQ
+        // delivery and froze right after "VFS: Finished mounting rootfs". Drop leaves 0x15/0x16
+        // for the TCG backend so Linux calibrates the LAPIC timer itself (as with QEMU no-TSC-leaf
+        // hosts); the TSC frequency still comes from CPUID 0x40000010.
+        v.retain(|e| e.function != 0x15 && e.function != 0x16);
         if v.iter().any(|e| e.function == 0xd) {
             v.retain(|e| e.function != 0xd);
             let mut mk = |sub: u32, eax: u32, ebx: u32, ecx: u32, edx: u32| {
