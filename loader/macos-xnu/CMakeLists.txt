@@ -123,9 +123,15 @@ add_custom_command(
   VERBATIM
 )
 
+# GNU objcopy: use `-I elf64-x86-64 -O efi-app-<arch>` (explicit input/output formats).
+# `--target=efi-app-x86_64` alone makes objcopy parse the INPUT as efi-app too and fails with
+# "file format not recognized" on Ubuntu's binutils 2.46 (the efi-app-x86_64 output format is
+# supported, it is just not listed in --info).  The arch-specific mingw/llvm objcopy copies
+# reject ELF input, so the system objcopy is the one to use.
 add_custom_command(
   OUTPUT xnu-loader.efi
   COMMAND ${CMAKE_OBJCOPY}
+          -I elf64-x86-64 -O efi-app-${ARCH}
           -j .text
           -j .sdata
           -j .data
@@ -135,7 +141,6 @@ add_custom_command(
           -j .rel
           -j .rela
           -j .reloc
-          --target=efi-app-${ARCH}
           xnu-loader.so xnu-loader.efi
   DEPENDS xnu-loader.so
   VERBATIM
