@@ -1058,8 +1058,11 @@ pub(crate) fn open_hypervisor(
         easy_hypervisor_config::HypervisorKind::Kvm => {
             #[cfg(unix)]
             {
-                let hv = crate::hv_kvm::KvmHv::open_with_mperf(config.mperf_fix)
-                    .map_err(|e| VmmError::Kvm(e.to_string()))?;
+                let hv = crate::hv_kvm::KvmHv::open_with_mperf_vcpus(
+                    config.mperf_fix,
+                    config.vcpus as u32,
+                )
+                .map_err(|e| VmmError::Kvm(e.to_string()))?;
                 Ok(Arc::new(hv))
             }
             #[cfg(not(unix))]

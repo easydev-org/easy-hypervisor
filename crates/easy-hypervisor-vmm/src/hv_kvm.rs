@@ -136,13 +136,16 @@ fn cpuid_from_kvm(entries: &[kvm_bindings::kvm_cpuid_entry2]) -> Vec<CpuidEntry>
 pub struct KvmHv {
     kvm: kvm_ioctls::Kvm,
     mperf_fix: bool,
+    /// Number of vCPUs this VM will run. Answered through the intercepted
+    /// MSR_CORE_THREAD_COUNT (0x35) so XNU's topology matches the MADT (see `msr_core_thread_count`).
+    vcpus: u32,
 }
 
 impl KvmHv {
     /// Open `/dev/kvm`.
     pub fn open() -> Result<Self, HvError> {
         kvm_ioctls::Kvm::new()
-            .map(|kvm| KvmHv { kvm, mperf_fix: false })
+            .map(|kvm| KvmHv { kvm, mperf_fix: false, vcpus: 1 })
             .map_err(|e| match e.errno() {
                 libc::ENOENT | libc::ENODEV => {
                     HvError::Unavailable(format!("/dev/kvm unavailable: {e}"))
@@ -154,6 +157,13 @@ impl KvmHv {
     pub fn open_with_mperf(mperf_fix: bool) -> Result<Self, HvError> {
         let mut h = Self::open()?;
         h.mperf_fix = mperf_fix;
+        Ok(h)
+    }
+    /// Open `/dev/kvm` with both macOS fixes: the IA32_MPERF/APERF RDMSR fix-up and the
+    /// MSR_CORE_THREAD_COUNT answer for `vcpus` (XNU derives its CPU topology from it).
+    pub fn open_with_mperf_vcpus(mperf_fix: bool, vcpus: u32) -> Result<Self, HvError> {
+        let mut h = Self::open_with_mperf(mperf_fix)?;
+        h.vcpus = vcpus.max(1);
         Ok(h)
     }
 }
@@ -168,10 +178,31 @@ impl Hypervisor for KvmHv {
             .kvm
             .create_vm()
             .map_err(|e| HvError::Backend(format!("KVM_CREATE_VM: {e}")))?;
+        // Let the guest read MSR_CORE_THREAD_COUNT (0x35) exit to userspace. KVM does not
+        // emulate it (returns 0 for unknown MSRs on hosts with ignore_msrs), so XNU sees
+        // core_count=thread_count=1 while the MADT registers `vcpus` CPUs and panics in
+        // x86_validate_topology() ("1 threads but N registered from MADT"). qemu installs the
+        // same filter (KVM_X86_SET_MSR_FILTER) and answers with threads | cores << 16.
+        if self.kvm.check_extension_int(kvm_ioctls::Cap::X86MsrFilter) > 0 {
+            let bitmap = [0u8; 1];
+            let range = kvm_ioctls::MsrFilterRange {
+                flags: kvm_ioctls::MsrFilterRangeFlags::READ,
+                base: 0x35,
+                msr_count: 1,
+                bitmap: &bitmap,
+            };
+            match vm.set_msr_filter(kvm_ioctls::MsrFilterDefaultAction::ALLOW, &[range]) {
+                Ok(()) => tracing::info!(vcpus = self.vcpus, "MSR_CORE_THREAD_COUNT filter installed"),
+                Err(e) => tracing::warn!(err = %e, "set_msr_filter(0x35) failed; XNU topology may panic"),
+            }
+        } else {
+            tracing::warn!("KVM_CAP_X86_MSR_FILTER unsupported; MSR_CORE_THREAD_COUNT not intercepted");
+        }
         Ok(Box::new(KvmVm {
             inner: Arc::new(KvmVmInner {
                 vm,
                 mperf_fix: self.mperf_fix,
+                vcpus: self.vcpus,
                 routing: Mutex::new(IrqRouting::default()),
             }),
         }))
@@ -231,6 +262,7 @@ impl IrqRouting {
 struct KvmVmInner {
     vm: kvm_ioctls::VmFd,
     mperf_fix: bool,
+    vcpus: u32,
     routing: Mutex<IrqRouting>,
 }
 
@@ -276,6 +308,7 @@ impl Vm for KvmVm {
             reset_gen_seen: 0,
             ctl: None,
             mperf_fix: self.inner.mperf_fix,
+            vcpus: self.inner.vcpus,
         }))
     }
 
@@ -468,6 +501,7 @@ impl Vm for KvmVm {
             reset_gen_seen: 0,
             ctl: None,
             mperf_fix: self.inner.mperf_fix,
+            vcpus: self.inner.vcpus,
         }))
     }
     fn raw_id(&self) -> i64 {
@@ -760,6 +794,16 @@ pub struct KvmVcpu {
     /// Answer forwarded IA32_MPERF/APERF (0xE7/0xE8) RDMSR with a monotonic value (macOS XNU
     /// derives the CPU/TSC frequency from them), and accept/ignore the matching WRMSR.
     mperf_fix: bool,
+    /// vCPU count reported through MSR_CORE_THREAD_COUNT (0x35).
+    vcpus: u32,
+}
+
+/// Value returned for MSR_CORE_THREAD_COUNT (0x35): bits 15:0 = logical processors per package,
+/// bits 31:16 = cores per package. One thread per core, `vcpus` cores in one package (qemu's
+/// `-smp N,cores=N,threads=1` shape, which is what the guest's CPUID leaf 1/4/0xB describe).
+fn msr_core_thread_count(vcpus: u32) -> u64 {
+    let n = vcpus.max(1) as u64;
+    n | (n << 16)
 }
 
 impl KvmVcpu {
@@ -974,6 +1018,7 @@ impl Vcpu for KvmVcpu {
             Ok(kvm_ioctls::VcpuExit::X86Rdmsr(e)) if self.mperf_fix => {
                 let val: u64 = match e.index {
                     0xe7 | 0xe8 => mperf_value(),
+                    0x35 => msr_core_thread_count(self.vcpus),
                     _ => 0,
                 };
                 // kvm-ioctls exposes the kvm_run data slot as a plain writable pointer for the
@@ -983,6 +1028,11 @@ impl Vcpu for KvmVcpu {
                 Ok(Exit::Yield)
             }
             Ok(kvm_ioctls::VcpuExit::X86Wrmsr(_)) if self.mperf_fix => Ok(Exit::Yield),
+            Ok(kvm_ioctls::VcpuExit::X86Rdmsr(e)) if e.index == 0x35 => {
+                *e.data = msr_core_thread_count(self.vcpus);
+                Ok(Exit::Yield)
+            }
+            Ok(kvm_ioctls::VcpuExit::X86Wrmsr(w)) if w.index == 0x35 => Ok(Exit::Yield),
             Ok(ex) => Ok(from_kvm(ex)),
             Err(e) if e.errno() == libc::EINTR => Err(HvError::Interrupted),
             Err(e) if e.errno() == libc::EAGAIN => Err(HvError::NotReady),
@@ -997,6 +1047,7 @@ impl Vcpu for KvmVcpu {
                 Ok(kvm_ioctls::VcpuExit::X86Rdmsr(e)) if self.mperf_fix => {
                     let val: u64 = match e.index {
                         0xe7 | 0xe8 => mperf_value(),
+                        0x35 => msr_core_thread_count(self.vcpus),
                         _ => 0,
                     };
                     // kvm-ioctls exposes the kvm_run data slot as a plain writable pointer for the
@@ -1005,6 +1056,11 @@ impl Vcpu for KvmVcpu {
                     continue;
                 }
                 Ok(kvm_ioctls::VcpuExit::X86Wrmsr(_)) if self.mperf_fix => continue,
+                Ok(kvm_ioctls::VcpuExit::X86Rdmsr(e)) if e.index == 0x35 => {
+                    *e.data = msr_core_thread_count(self.vcpus);
+                    continue;
+                }
+                Ok(kvm_ioctls::VcpuExit::X86Wrmsr(w)) if w.index == 0x35 => continue,
                 Ok(kvm_ioctls::VcpuExit::IoIn(port, data)) => {
                     return Ok(OwnedExit::PioIn { port, data: data.to_vec() })
                 }
