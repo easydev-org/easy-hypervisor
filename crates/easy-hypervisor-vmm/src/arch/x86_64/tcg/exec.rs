@@ -1478,6 +1478,9 @@ impl<'a> Exec<'a> {
                 // the original count it would copy/store MORE than the requested length and
                 // overwrite adjacent memory (musl mallocng heap corruption: chunk header zeroed,
                 // segfault in free()).
+                if crate::envcfg::flag("EHYP_X86_TCG_TRACE") && self.cpu.cs_sel & 3 == 0 && c < cnt {
+                    eprintln!("[x86-tcg] rep_io early exit c={c} cnt={cnt} rcx={:#x} rsi={:#x} rdi={:#x} rip={:#x}", self.cpu.regs[RCX], self.cpu.regs[RSI], self.cpu.regs[RDI], self.cpu.rip);
+                }
                 if self.long() {
                     self.cpu.regs[RCX] = c;
                 } else {
@@ -3182,30 +3185,63 @@ impl<'a> Exec<'a> {
     fn exec_sse_move(&mut self, op2: u8, p: &mut Prefix) -> Result<StepDone, Stop> {
         let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
         let load = matches!(op2, 0x10 | 0x28 | 0x6f);
+        let va = self.fix_va(va);
+        // Scalar MOVSS/MOVSD only exist for 0F 10/11; with 66 they are MOVUPD, and the F3 forms of
+        // 0F 6F/7F are MOVDQU (full 128-bit unaligned load/store) — treating those as MOVSS merged
+        // only the low 32 bits and corrupted every memcpy/memset musl did with MOVDQU.
+        let scalar = matches!(op2, 0x10 | 0x11) && matches!(p.rep, 0xf2 | 0xf3);
         if load {
-            let v = self.read_xmm(va, rm)?;
-            // MOVSS/MOVSD (F3/F2 prefix): merge low 4/8 bytes.
-            if va.is_some() && p.rep == 0xf3 {
-                let old = self.xmm_get(reg);
-                self.xmm_set(reg, (old & !0xffff_ffffu128) | (v & 0xffff_ffffu128));
-            } else if va.is_some() && p.rep == 0xf2 {
-                let old = self.xmm_get(reg);
-                self.xmm_set(reg, (old & !u64::MAX as u128) | (v & u64::MAX as u128));
-            } else {
-                self.xmm_set(reg, v);
-            }
-        } else if va.is_some() {
-            let v = if p.rep == 0xf3 {
-                self.xmm_get(reg) & 0xffff_ffffu128
-            } else if p.rep == 0xf2 {
-                self.xmm_get(reg) & u64::MAX as u128
-            } else {
-                self.xmm_get(reg)
+            let v = match if scalar { p.rep } else { 0 } {
+                // F3 0F 10: MOVSS xmm, xmm/m32 — load 4 bytes, zero the upper 96 bits.
+                0xf3 => match va {
+                    Some(a) => self.cpu.read_linear(self.bus, a, 4)? as u128,
+                    None => self.xmm_get(rm) & 0xffff_ffff,
+                },
+                // F2 0F 10: MOVSD xmm, xmm/m64 — load 8 bytes, zero the upper 64 bits.
+                0xf2 => match va {
+                    Some(a) => self.cpu.read_linear(self.bus, a, 8)? as u128,
+                    None => self.xmm_get(rm) & u64::MAX as u128,
+                },
+                _ => self.read_xmm(va, rm)?,
             };
-            self.write_xmm(va, rm, v)?;
-        } else {
-            let v = self.read_xmm(va, rm)?;
             self.xmm_set(reg, v);
+        } else if va.is_some() {
+            match if scalar { p.rep } else { 0 } {
+                // F3 0F 11: MOVSS xmm/m32, xmm — write ONLY 4 bytes. write_xmm wrote 16 bytes,
+                // clobbering 12 bytes after the float (kernel/user stack spills, tty buffers).
+                0xf3 => {
+                    let v = self.xmm_get(reg) & 0xffff_ffff;
+                    self.cpu.write_linear(self.bus, va.unwrap(), 4, v as u64)?;
+                }
+                // F2 0F 11: MOVSD xmm/m64, xmm — write ONLY 8 bytes.
+                0xf2 => {
+                    let v = self.xmm_get(reg) & u64::MAX as u128;
+                    self.cpu.write_linear(self.bus, va.unwrap(), 8, v as u64)?;
+                }
+                _ => {
+                    let v = self.xmm_get(reg);
+                    self.write_xmm(va, rm, v)?;
+                }
+            }
+        } else {
+            // Register-register store forms: MOVSS/MOVSD merge the low lane into the destination
+            // and preserve its upper bits; MOVAPS/MOVUPS/MOVDQA/MOVDQU copy all 128 bits.
+            match if scalar { p.rep } else { 0 } {
+                0xf3 => {
+                    let src = self.xmm_get(rm) & 0xffff_ffff;
+                    let dst = self.xmm_get(reg);
+                    self.xmm_set(reg, (dst & !0xffff_ffffu128) | src);
+                }
+                0xf2 => {
+                    let src = self.xmm_get(rm) & u64::MAX as u128;
+                    let dst = self.xmm_get(reg);
+                    self.xmm_set(reg, (dst & !(u64::MAX as u128)) | src);
+                }
+                _ => {
+                    let v = self.xmm_get(rm);
+                    self.xmm_set(reg, v);
+                }
+            }
         }
         Ok(StepDone::Done)
     }
