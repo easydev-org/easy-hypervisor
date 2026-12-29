@@ -356,5 +356,25 @@ installs a READ filter on 0x35 with an **8-byte** bitmap (KVM copies `BITS_TO_LO
 and answers `vcpus | (vcpus << 16)` in `KvmVcpu::run()/run_owned()` — the same shape qemu's
 `kvm_rdmsr_core_thread_count` returns.
 
+### CI: `ehyp-smoke-macos14diag` with `ocless=true` (2026-12-29)
+
+`easyvm-macos` `.github/workflows/ehyp-smoke-macos14diag.yml` has an `ocless` input (default
+false). With `ocless=true` the `ehyp-smoke` action builds `loader/macos-xnu` from
+`easy-hypervisor@ehyp_ref` (cmake + gnu-efi), fetches the self-contained PyPI `libfsapfs-python`
+wheel (`scripts/fetch-pyfsapfs-wheel.py`; Ubuntu 24.04's `python3-fsapfs 20201107` cannot
+decrypt APFS key bags on OpenSSL 3.0), runs `scripts/extract-macos-boot.py` and
+`scripts/mk-macos-ocless-esp.py`, then boots with the macOS recipe (vcpus=4, AppleSMC,
+virtio-vga, mperf_fix, MADT both+cpus) and gates on the desktop screenshot.
+
+Measured: run `52472683083` (macos14-slim, `ocless=true`, `ehyp_ref=feat/win-mac-on-main`) —
+**success**: 3 `AppleACPICPU`, `DSMOS has arrived`, `Early boot complete`,
+`IOConsoleUsers: gIOScreenLockState 1`, 1280x800 Finder desktop (`pixels_nonblack=1,023,644`,
+`mean=145.3`, 41.2 s).  `wait_agent` defaults to false there because ehyp removed the reverse
+easyvm-agent channel (EVRP over evio-channel replaces it).
+
+Boot-threshold gotcha: `boot.py` must not accept the verbose-boot text frame (`-v` prints the XNU
+boot log to the framebuffer: ~88k non-black pixels, mean ~13) as "booted" — only the desktop
+(> 200k non-black) or the dark login window (mean <= 6) count.
+
 Next (Shape B): move the loader into ehyp's VMM (read APFS Preboot KC, build `boot_args` + device
 tree, skip OVMF), so neither OpenCore nor a UEFI loader application is needed.
