@@ -183,8 +183,27 @@ impl Hypervisor for KvmHv {
         // core_count=thread_count=1 while the MADT registers `vcpus` CPUs and panics in
         // x86_validate_topology() ("1 threads but N registered from MADT"). qemu installs the
         // same filter (KVM_X86_SET_MSR_FILTER) and answers with threads | cores << 16.
-        if self.kvm.check_extension_int(kvm_ioctls::Cap::X86MsrFilter) > 0 {
-            let bitmap = [0u8; 1];
+        //
+        // Only needed for SMP (vcpus=1 passes either way), and only when the filter can actually
+        // exit to userspace: KVM_CAP_X86_USER_SPACE_MSR with KVM_MSR_EXIT_REASON_FILTER must be
+        // enabled first, otherwise a filtered access injects #GP into the guest instead of
+        // exiting (XNU then hangs on its first RDMSR 0x35 before printing anything).
+        if self.vcpus > 1
+            && self.kvm.check_extension_int(kvm_ioctls::Cap::X86MsrFilter) > 0
+            && self.kvm.check_extension_int(kvm_ioctls::Cap::X86UserSpaceMsr) > 0
+        {
+            let mut cap: kvm_bindings::kvm_enable_cap = Default::default();
+            cap.cap = kvm_bindings::KVM_CAP_X86_USER_SPACE_MSR;
+            cap.args[0] = kvm_bindings::KVM_MSR_EXIT_REASON_FILTER as u64;
+            match vm.enable_cap(&cap) {
+                Ok(()) => tracing::info!("KVM_CAP_X86_USER_SPACE_MSR enabled (FILTER)"),
+                Err(e) => tracing::warn!(err = %e, "KVM_CAP_X86_USER_SPACE_MSR enable failed"),
+            }
+            // KVM copies BITS_TO_LONGS(nmsrs) * sizeof(long) = 8 bytes from `bitmap`
+            // (kvm_add_msr_filter), so the backing storage must be a full u64: a 1-byte array
+            // made KVM read stack garbage past it and intermittently allowed the access
+            // in-kernel (MSR 0x35 read as 0 again -> the topology panic came back).
+            let bitmap = [0u8; 8];
             let range = kvm_ioctls::MsrFilterRange {
                 flags: kvm_ioctls::MsrFilterRangeFlags::READ,
                 base: 0x35,
@@ -195,7 +214,7 @@ impl Hypervisor for KvmHv {
                 Ok(()) => tracing::info!(vcpus = self.vcpus, "MSR_CORE_THREAD_COUNT filter installed"),
                 Err(e) => tracing::warn!(err = %e, "set_msr_filter(0x35) failed; XNU topology may panic"),
             }
-        } else {
+        } else if self.vcpus > 1 {
             tracing::warn!("KVM_CAP_X86_MSR_FILTER unsupported; MSR_CORE_THREAD_COUNT not intercepted");
         }
         Ok(Box::new(KvmVm {
