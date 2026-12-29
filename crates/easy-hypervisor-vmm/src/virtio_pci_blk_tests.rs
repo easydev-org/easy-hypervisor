@@ -306,7 +306,7 @@ mod mq_tests {
                     flags: VIRTQ_DESC_F_NEXT | if is_write { 0 } else { VIRTQ_DESC_F_WRITE }, next: 2 },
                 Desc { addr: st_addr, len: 1, flags: VIRTQ_DESC_F_WRITE, next: 0 },
             ];
-            serve_chain_vol(mem, def.as_mut(), &mut volumes, &ro, &chain);
+            serve_chain_vol(mem, def.as_mut(), &mut volumes, &ro, true, &chain);
             let mut st = [0u8; 1];
             mem.read_slice(&mut st, GuestAddress(st_addr)).unwrap();
             st[0]
@@ -338,7 +338,7 @@ mod mq_tests {
                 Desc { addr: data_addr, len: 512, flags: VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE, next: 2 },
                 Desc { addr: st_addr, len: 1, flags: VIRTQ_DESC_F_WRITE, next: 0 },
             ];
-            serve_chain_vol(&mem, def.as_mut(), &mut none, &ro_none, &chain);
+            serve_chain_vol(&mem, def.as_mut(), &mut none, &ro_none, false, &chain);
             let mut st = [0u8; 1];
             mem.read_slice(&mut st, GuestAddress(st_addr)).unwrap();
             assert_eq!(st[0], 0, "non-zero reserved with no evio volumes must hit the default disk");

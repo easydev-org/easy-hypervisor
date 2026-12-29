@@ -1043,6 +1043,7 @@ impl MicroVm {
                     parked: std::sync::atomic::AtomicBool::new(false),
                     parked_cursors: std::sync::Mutex::new((0, true, 0, true)),
                     vols: std::sync::Mutex::new(Vec::new()),
+                    evio: std::sync::atomic::AtomicBool::new(false),
                 });
                 if let Ok(notify) = EventFd::new(crate::sys::EFD_NONBLOCK) {
                     let notify_raw = notify.as_raw_fd();
@@ -1143,6 +1144,7 @@ impl MicroVm {
                     parked: std::sync::atomic::AtomicBool::new(false),
                     parked_cursors: std::sync::Mutex::new((0, true, 0, true)),
                     vols: std::sync::Mutex::new(Vec::new()),
+                    evio: std::sync::atomic::AtomicBool::new(false),
                 });
                 if let Ok(notify) = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK) {
                     let notify_raw = notify.as_raw_fd();

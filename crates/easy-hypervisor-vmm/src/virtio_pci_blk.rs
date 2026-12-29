@@ -850,6 +850,15 @@ impl VirtioPciBlk {
             CommonWrite::SetDriverFeatures { word, .. } => {
                 self.driver_features =
                     proto::apply_driver_features(self.driver_features, self.guest_feature_select, word);
+                // Tell the async backend whether the guest negotiated the evio-managed bit, so a
+                // non-zero `reserved` volume id resolves (or answers IOERR) even with no attached
+                // evio volume; native drivers keep hitting the default disk.
+                let evio = crate::virtio_core::evio_negotiated(self.driver_features);
+                if let Some(w) = self.worker.as_ref() {
+                    w.shared.evio.store(evio, std::sync::atomic::Ordering::SeqCst);
+                }
+                #[cfg(unix)]
+                if let Some(p) = self.blk_proc.as_ref() { p.set_evio(evio); }
                 if self.driver_features & (1u64 << 34) != 0 {
                     let mut any = false;
                     for q in self.queues.iter_mut() {
@@ -1166,7 +1175,8 @@ impl VirtioPciBlk {
     }
 
     fn handle_chain_descs<M: GuestMem>(&mut self, mem: &M, chain: &[Desc]) -> u32 {
-        proto::serve_chain_vol(mem, self.disk.as_mut(), &mut self.volumes, &self.readonly_vols, chain)
+        let evio = crate::virtio_core::evio_negotiated(self.driver_features);
+        proto::serve_chain_vol(mem, self.disk.as_mut(), &mut self.volumes, &self.readonly_vols, evio, chain)
     }
 
     /// Phase G: attach a backend disk as evio volume `id` (0 is reserved for the default disk).

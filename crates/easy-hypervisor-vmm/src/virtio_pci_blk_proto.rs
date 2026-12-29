@@ -182,17 +182,24 @@ pub(crate) fn collect_chain<M: GuestMem>(mem: &M, desc_base: u64, head: u16) -> 
 /// Serve one descriptor chain against `disk`; returns the used-ring "len" (bytes written to
 /// guest-writable buffers: data-in bytes + status for IN, just status otherwise).
 pub(crate) fn serve_chain<M: GuestMem>(mem: &M, disk: &mut dyn Disk, chain: &[Desc]) -> u32 {
-    serve_chain_vol(mem, disk, &mut std::collections::BTreeMap::new(), &std::collections::BTreeSet::new(), chain)
+    serve_chain_vol(mem, disk, &mut std::collections::BTreeMap::new(), &std::collections::BTreeSet::new(), false, chain)
 }
 
 /// Serve one chain selecting the evio volume from the request header's `reserved` field
 /// (0 = the default `disk`). Volume ids come from evio-channel VOLUME_ADD/REMOVE; a request to a
 /// missing volume, or a write to a read-only volume, completes with status IOERR.
+///
+/// `evio` is true when the guest driver negotiated the evio-managed feature bit. Only then is a
+/// non-zero `reserved` field a volume id that must resolve (even when no evio volume is currently
+/// attached: after VOLUME_REMOVE the removed id must answer IOERR, not fall back to the default
+/// disk). Native virtio drivers never negotiate it and may put non-zero garbage in `reserved`;
+/// their requests always go to the default disk unless an evio volume table is attached.
 pub(crate) fn serve_chain_vol<M: GuestMem>(
     mem: &M,
     default_disk: &mut dyn Disk,
     volumes: &mut std::collections::BTreeMap<u32, Box<dyn Disk>>,
     readonly: &std::collections::BTreeSet<u32>,
+    evio: bool,
     chain: &[Desc],
 ) -> u32 {
     if chain.len() < 2 {
@@ -209,9 +216,11 @@ pub(crate) fn serve_chain_vol<M: GuestMem>(
     };
     let data_descs = &chain[1..chain.len() - 1];
     // Only the evio driver uses the header reserved field as a volume id. Native virtio
-    // drivers (e.g. AppleVirtIOBlockStorageDevice on macOS) put non-zero garbage there; when no
-    // evio volume is attached the request must stay on the default disk (standard virtio).
-    if vol != 0 && !volumes.is_empty() {
+    // drivers (e.g. AppleVirtIOBlockStorageDevice on macOS) put non-zero garbage there; when the
+    // evio-managed bit is not negotiated and no evio volume is attached the request must stay on
+    // the default disk (standard virtio).
+    let route_vol = vol != 0 && (evio || !volumes.is_empty());
+    if route_vol {
         let is_write = matches!(
             req_type,
             VIRTIO_BLK_T_OUT | VIRTIO_BLK_T_FLUSH | VIRTIO_BLK_T_DISCARD
@@ -225,7 +234,7 @@ pub(crate) fn serve_chain_vol<M: GuestMem>(
         }
     }
     // Split borrow: look up the selected volume, fall back to the default disk.
-    if vol == 0 || volumes.is_empty() {
+    if !route_vol {
         return serve_chain_impl(mem, default_disk, chain, &hdr, req_type);
     }
     match volumes.get_mut(&vol) {

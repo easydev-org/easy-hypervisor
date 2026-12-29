@@ -125,6 +125,9 @@ pub struct Shared {
     /// Phase G: evio-blk extra volumes (volume id -> (raw fd, read_only)). Requests with a non-zero
     /// `reserved` volume id in the virtio-blk request header route to the matching fd.
     pub vols: Mutex<Vec<(u32, RawFd, bool)>>,
+    /// True once the guest driver negotiated the evio-managed feature bit: a non-zero `reserved`
+    /// volume id must then resolve even when no evio volume is attached (VOLUME_REMOVE -> IOERR).
+    pub evio: std::sync::atomic::AtomicBool,
 }
 
 pub struct BlkWorker {
@@ -322,6 +325,7 @@ fn service_ring<M: GuestMem>(
     fd_buf: RawFd,
     fd_dir: Option<RawFd>,
     vols: &Mutex<Vec<(u32, RawFd, bool)>>,
+    evio: bool,
 ) -> bool {
     let _ = fd_dir;
     // 1) Reap any ready completions (non-blocking), post used entries.
@@ -369,13 +373,16 @@ fn service_ring<M: GuestMem>(
                 let data = &chain[1..chain.len() - 1];
                 let is_in = req_type == 0;
                 let is_out = req_type == 1;
-                // Phase G: route evio volume requests (header reserved != 0) to the volume fd, but
-                // only when an evio volume is attached: native virtio drivers write non-zero
-                // garbage into reserved and must keep using the default disk.
+                // Phase G: route evio volume requests (header reserved != 0) to the volume fd.
+                // Only the evio driver does this: when it negotiated evio-managed, a non-zero
+                // reserved is always a volume id (missing -> IOERR, even with an empty table after
+                // VOLUME_REMOVE). Native virtio drivers never negotiate it and may write non-zero
+                // garbage into reserved; without an attached evio volume table they stay on the
+                // default disk.
                 let mut fd_use = fd_buf;
-                let has_vols = vol != 0
-                    && !vols.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-                if has_vols {
+                let route_vol = vol != 0
+                    && (evio || !vols.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+                if route_vol {
                     let entry = vols
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -604,7 +611,7 @@ fn worker_main(
                 continue;
             }
             if q.ready && q.has_pending(&*mem) {
-                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir, &shared.vols);
+                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
                 if posted {
                     shared.used_seq.fetch_add(1, Ordering::SeqCst);
                     shared.completion.signal();
@@ -675,7 +682,7 @@ fn worker_main(
             }
         }
 
-        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir, &shared.vols);
+        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
         if q.packed {
             *shared.parked_cursors.lock().unwrap_or_else(|e| e.into_inner()) = q.packed_cursors();
         }
@@ -877,6 +884,8 @@ pub struct BackendCtrl {
     pub parked_avail_wrap: std::sync::atomic::AtomicI32,
     pub parked_used_idx: std::sync::atomic::AtomicU32,
     pub parked_used_wrap: std::sync::atomic::AtomicI32,
+    /// evio-managed negotiated by the guest (1 = non-zero reserved is always a volume id).
+    pub evio: std::sync::atomic::AtomicI32,
 }
 
 #[cfg(unix)]
@@ -887,6 +896,9 @@ impl BackendProc {
     fn ctrl(&self) -> &BackendCtrl {
         // SAFETY: ctrl_ptr is a live MAP_SHARED mapping of one page for the BackendProc lifetime.
         unsafe { &*(self.ctrl_ptr as *const BackendCtrl) }
+    }
+    pub fn set_evio(&self, on: bool) {
+        self.ctrl().evio.store(on as i32, Ordering::SeqCst);
     }
     pub fn ctrl_used_seq(&self) -> u32 { self.ctrl().used_seq.load(Ordering::SeqCst) }
     pub fn ctrl_acked_seq(&self) -> u32 { self.ctrl().acked_seq.load(Ordering::SeqCst) }
@@ -1394,7 +1406,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
                 continue;
             }
             if q.ready && q.has_pending(&*mem) {
-                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &empty_vols);
+                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &empty_vols, ctrl.evio.load(Ordering::SeqCst) != 0);
                 if posted {
                     ctrl.used_seq.fetch_add(1, Ordering::SeqCst);
                     let one = 1u64.to_ne_bytes();
@@ -1463,7 +1475,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
             }
             if !g.ready { continue; }
         }
-        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &empty_vols);
+        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &empty_vols, ctrl.evio.load(Ordering::SeqCst) != 0);
         if q.packed {
             let (a, aw, u, uw) = q.packed_cursors();
             ctrl.parked_avail_idx.store(a as u32, Ordering::SeqCst);
@@ -1503,6 +1515,7 @@ mod quiesce_tests {
             parked: std::sync::atomic::AtomicBool::new(false),
             parked_cursors: Mutex::new((0, true, 0, true)),
             vols: Mutex::new(Vec::new()),
+            evio: std::sync::atomic::AtomicBool::new(false),
         });
         let w = BlkWorker { shared: shared.clone(), notify: None, guest_kick: -1, dma: None };
         // Simulate a snapshot restore: packed cursors set first, then geometry published.
@@ -1527,6 +1540,7 @@ mod quiesce_tests {
             parked: std::sync::atomic::AtomicBool::new(false),
             parked_cursors: Mutex::new((0, true, 0, true)),
             vols: Mutex::new(Vec::new()),
+            evio: std::sync::atomic::AtomicBool::new(false),
         });
         let w = BlkWorker { shared: shared.clone(), notify: None, guest_kick: -1, dma: None };
         // Without a running worker thread, quiesce times out but must still set hold.
