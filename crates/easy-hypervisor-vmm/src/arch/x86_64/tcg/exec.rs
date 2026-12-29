@@ -754,7 +754,11 @@ impl<'a> Exec<'a> {
                 Ok(StepDone::Done)
             }
             0x6a => {
-                let v = self.fetch(1)? as i8 as i64 as u64;
+                let v = if self.long() && p.p66 {
+                    self.fetch(1)? as i8 as i16 as u16 as u64
+                } else {
+                    self.fetch(1)? as i8 as i64 as u64
+                };
                 self.cpu.push_p(self.bus, v, p.p66)?;
                 Ok(StepDone::Done)
             }
@@ -1090,7 +1094,7 @@ impl<'a> Exec<'a> {
             }
             // ---- CALL rel32 ----
             0xe8 => {
-                let rel = if sz == Sz::W { self.s16()? } else { self.s32()? };
+                let rel = if sz == Sz::W && !self.long() { self.s16()? } else { self.s32()? };
                 let next = self.cpu.rip;
                 self.cpu.push_p(self.bus, next, p.p66)?;
                 self.jmp_rel(rel);
@@ -1098,7 +1102,7 @@ impl<'a> Exec<'a> {
             }
             // ---- JMP rel ----
             0xe9 => {
-                let rel = if sz == Sz::W { self.s16()? } else { self.s32()? };
+                let rel = if sz == Sz::W && !self.long() { self.s16()? } else { self.s32()? };
                 self.jmp_rel(rel);
                 Ok(StepDone::Done)
             }
@@ -2070,11 +2074,12 @@ impl<'a> Exec<'a> {
                 self.set_reg(2, Sz::D, edx as u64);
                 Ok(StepDone::Done)
             }
-            // Jcc rel16/rel32: displacement size follows the operand size (16-bit code without
-            // 0x66 uses rel16). Reading rel32 in the AP trampoline's verify_cpu consumed the
-            // following `66 b8 00 00 00 00` (mov eax,0) and misaligned the decode.
+            // Jcc rel16/rel32: displacement size follows the operand size in 16-bit code (rel16
+            // without 0x66). In long mode and 32-bit code the displacement is always rel32, even
+            // with a 0x66 prefix (GCC emits 66-prefixed Jcc for padding; decoding those as rel16
+            // misaligned user-space decode under TCG).
             0x80..=0x8f => {
-                let rel = if sz == Sz::W { self.s16()? } else { self.s32()? };
+                let rel = if sz == Sz::W && !self.long() { self.s16()? } else { self.s32()? };
                 if self.cond(op2 & 15) {
                     self.jmp_rel(rel);
                 }
