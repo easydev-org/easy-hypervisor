@@ -381,7 +381,7 @@ impl X86Cpu {
             cr4: 0,
             cr8: 0,
             efer: 0,
-            xcr0: 1,
+            xcr0: 0,
             msr: MsrState {
                 pat: 0x0007_0406_0007_0406,
                 mtrr_cap: 0x508,
@@ -1059,14 +1059,9 @@ impl X86Cpu {
             Some(e) => {
                 let mut ecx = e.ecx;
                 if leaf == 1 {
-                    // OSXSAVE mirrors CR4.OSXSAVE; XSAVE is statically set (leaf 0xD is present);
-                    // AVX (28) stays clear (XCR0 only allows x87+SSE).
-                    ecx &= !(1 << 28);
-                    if self.cr4 & CR4_OSXSAVE != 0 {
-                        ecx |= 1 << 27;
-                    } else {
-                        ecx &= !(1 << 27);
-                    }
+                    // No XSAVE/OSXSAVE/AVX are modeled: keep bits 26..28 clear regardless of CR4
+                    // so feature probing stays consistent with the absence of leaf 0xD.
+                    ecx &= !((1 << 26) | (1 << 27) | (1 << 28));
                 }
                 [e.eax, e.ebx, ecx, e.edx]
             }
