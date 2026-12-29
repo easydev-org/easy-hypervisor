@@ -182,3 +182,58 @@
 - `.github/workflows/hv-hvf-boot.yml`、`scripts/hvf-smoke.sh`、`scripts/hvf-snapshot.sh`：HVF CI。
 - `crates/easy-hypervisor-vmm/src/arch/x86_64/machine/run.rs`：BSP 设置（CPUID/XCR0/MSR/APICBASE）；`arch/x86_64/platform/cpumodel.rs`：KVM 路径的 CPUID 模型（TCG 的 `default_host_cpuid` 在 `tcg/machine.rs`）。
 - 本地资产（可能被清理）：`/root/bt/bzImage`（7.3.9 内核）、`/tmp/hvfguest/`（7.3.7 `microvm-bzImage`、`initrd.cpio.gz`、`disk.img`，`ci/hvf-guest` 分支 tarball 解压）、`/tmp/x86tcg/`（本地测试配置 `m7.toml` 与 `vmlinux737.bin` 反汇编对象）。
+
+---
+
+## 附：2026-12-29 后续进展（P4 x86 TCG + HVF CI）
+
+> 本节为接手记录，接在 0936a7f 之后。
+
+### P4 x86_64 guest TCG：已到用户态 musl init
+
+推送到 `feat/aarch64` 的提交（`c770046` → `7449d85`）依次修了：
+
+1. `c770046` **LAPIC MMIO 接线**：TCG 的 `read_linear/write_linear` 现在直接把 xAPIC 页
+   （`APICBASE & !0xFFF`，且 APICBASE.EN 置位）接到 `cpu.lapic`，部分宽度写合并；`signal_msi`/`deliver_ipi`
+   改操作每个 vCPU 自己的 `cpu.lapic`（不再写没人读的 `shared.lapics` 镜像）。
+   之前 LVT timer/EOI/TPR 写全丢，内核 `smpboot: SMP disabled` 后就没有定时器中断。
+2. `c770046` **leaf 0xD 自洽（仅 x87|SSE）**：`TcgX86Vcpu::set_cpuid` 把共用的 `cpumodel` 生成的
+   XCR0=7/0x340（含 AVX）改写成 `0xD/0: EAX=3, EBX=ECX=0x240`、无 YMM 子叶。否则内核报
+   `XSAVE consistency problem: size 576 != kernel_size 832` → `XSAVE disabled` → 退回 0x240 的
+   `memset` 越界写坏相邻 `task_struct.stack`（kthread NULL 解引用）。
+3. `e972b91` **BT/BTS/BTR/BTC 内存操作数按位串寻址**：bit ≥ 操作数宽度时有效地址前进
+   `(bit >> (3|4|5|6)) * size` 字节（算术右移），位在元素内取 `bit & (bits-1)`。
+   之前按位宽取模写回原地址，Linux 100 位 RT 调度位图 prio≥64 的位被写回 word0，导致
+   `pick_task_rt` 的 `WARN_ON_ONCE(list_empty(queue))`。
+4. `7adec27` **PIO/MMIO pending latch 一次性消费**：`Bus::pio_out/pio_in/read_phys/write_phys`
+   命中 latch 后要清掉，否则同一 1024 步预算内后续对同端口/地址的访问被静默丢弃（串口输出
+   从 boot console 切到 ttyS0 console 后开始乱码/丢字节）。
+5. `7449d85` **进入用户态**：
+   - `pf()` 的 #PF 错误码 U/S 位按 CPL（`cs_sel & 3 == 3`）设置（用户态缺页被报成 supervisor
+     fault → 内核 oops 杀 init）；
+   - `read_descriptor()` 64 位系统描述符（TSS/LDT）16 字节，从 bytes 8..15 取 base[63:32]；
+   - `deliver()` 在 CPL3→0 门转移时切到 TSS.RSP0（64 位 TSS 偏移 +4 的低/高 dword，按线性地址
+     经当前 CR3 读，位于 cpu_entry_area）再压 5 字帧；
+   - `do_syscall()` CS attr 加 L 位（`0x2a9b`）；`do_sysret()` 按架构公式
+     `CS=(STAR[63:48]+16)|3, SS=(STAR[63:48]+8)|3`（之前用 `STAR[63:48]|3` 回到 0x23 32 位兼容段，
+     REX 前缀不被识别 → musl 第一条 `48 ...` 就 #UD），用户 CS `0x2afb`；
+   - 补 SSE2 整数指令：PUNPCKL/H BW/WD/DQ/QDQ（66 0F 60..6D）、PSHUFD（70）、
+     PSRLW/PSRAW/PSLLW/PSRLD/PSRAD/PSLLD/PSRLQ/PSRLDQ/PSLLQ/PSLLDQ（71/72/73）、
+     PCMPEQB/W/D（74/75/76）、PAND/PANDN/POR（DB/DF/EB）、MOVQ（F3 0F 7E、66 0F D6）；
+   - `read_xmm/write_xmm` 先 `fix_va`（MOVUPS 的 RIP 相对地址之前写到 0 → segfault）。
+
+实测：`machine=microvm, hypervisor=tcg` + 7.3.7 bzImage 约 200s 内核时间到 `Run /init as init process`；
+musl ld.so 能加载 busybox 并执行到相当深处（`EHYP_SMOKE_OK` 尚未出现：还有 SSE/其它指令缺口，
+可用 `EHYP_X86_TCG_TRACE=1` 看 `UD op=/UD 0F op2=`）。
+
+### HVF CI（`hv-hvf-boot.yml`）
+
+- `6e468ae`：guest 资产改由 prep job 写 `actions/cache`（key `hvf-guest-<run_id>-<run_attempt>`），
+  macOS boot job 用同 key 恢复（之前 codeload/git 拉 `ci/hvf-guest` 每次卡 40+ 分钟然后 runner lost
+  communication）。`ci/hvf-guest` 分支推送保留作归档。
+- run 52477655929 已验证 cache 恢复 + verify 通过（秒级），首次进入
+  `boot microvm guest under HVF (base - serial + userspace)`；但该 step 在 08:10 开始后 37 分钟仍
+  in_progress（step 自身 `timeout-minutes: 5` 没有生效），推测 ehyp 进程在 HVF 调用里不可杀
+  （SIGKILL 不生效），其继承的 step stdout 管道一直不关，GitHub Actions 等管道 EOF → 挂到 job 超时。
+  下一步：`scripts/hvf-smoke.sh` 里把 ehyp 的 stdout/stderr 重定向到文件（不要继承 step 管道），
+  这样即使进程不可杀脚本也能退出并上传日志；再看 base smoke 的 `run.out/run.err/serial.log` 定位卡点。
