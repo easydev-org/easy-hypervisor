@@ -171,6 +171,12 @@ const HV_VMX_CAP_PROCBASED2: u32 = 2;
 
 // PIN_BASED
 const PIN_BASED_EXTINT: u64 = 1 << 0;
+// Required for hv_vcpu_run_until's deadline: Apple's Hypervisor.framework uses the VMX
+// preemption timer to wake the vCPU at the requested deadline. QEMU's hvf backend sets it too.
+// Without it hv_vcpu_run_until(finite) is rejected; the old code then returned Exit::Yield every
+// iteration, and the run loop re-entered immediately -> an uninterruptible 100% CPU spin that
+// never reached the smoke marker (the CI job ran 50+ minutes and the runner lost communication).
+const PIN_BASED_VMX_PREEMPTION_TIMER: u64 = 1 << 6;
 // CPU_BASED
 const CPU_BASED_IRQ_WND: u64 = 1 << 2;
 const CPU_BASED_HLT: u64 = 1 << 7;
@@ -271,6 +277,7 @@ extern "C" {
     fn hv_vcpu_write_msr(vcpu: HvVcpu, msr: u32, value: u64) -> HvReturn;
     fn hv_vcpu_enable_native_msr(vcpu: HvVcpu, msr: u32, enable: bool) -> HvReturn;
     fn hv_vcpu_run_until(vcpu: HvVcpu, deadline: u64) -> HvReturn;
+    fn hv_vcpu_run(vcpu: HvVcpu) -> HvReturn;
     fn hv_vcpu_interrupt(vcpus: *mut HvVcpu, count: u32) -> HvReturn;
     fn hv_vcpu_invalidate_tlb(vcpu: HvVcpu) -> HvReturn;
     fn hv_vmx_vcpu_read_vmcs(vcpu: HvVcpu, field: u32, value: *mut u64) -> HvReturn;
@@ -1025,7 +1032,11 @@ impl HvfVcpu {
             hv_vmx_read_capability(HV_VMX_CAP_ENTRY, &mut cap_entry);
             hv_vmx_read_capability(HV_VMX_CAP_EXIT, &mut cap_exit);
         }
-        wvmcs(v, VMCS_CTRL_PIN_BASED, cap2ctrl(cap_pin, PIN_BASED_EXTINT))?;
+        wvmcs(
+            v,
+            VMCS_CTRL_PIN_BASED,
+            cap2ctrl(cap_pin, PIN_BASED_EXTINT | PIN_BASED_VMX_PREEMPTION_TIMER),
+        )?;
         // HLT, MWAIT, TSC_OFFSET and secondary controls; CR8 accesses trap so the userspace LAPIC
         // TPR stays in sync (no TPR_SHADOW: the LAPIC is emulated in userspace, not by the VMCS
         // virtual-APIC page).
@@ -2470,19 +2481,30 @@ impl HvfVcpu {
             // Bound each VM-entry slice to ~5 ms so the vCPU thread returns to userspace regularly
             // (checking stop requests, device events, and avoiding a kernel-wedged thread on exit).
             let deadline = host_deadline_after_ns(5_000_000);
-            let r = unsafe { hv_vcpu_run_until(v, deadline) };
+            // If the mach-timebase conversion failed we cannot compute a deadline at all: run
+            // blocking (hv_vcpu_run) instead of hv_vcpu_run_until(HV_DEADLINE_FOREVER) so the
+            // preemption-timer VMCS setup is not required and kicks still wake the vCPU.
+            let mut r = if deadline == HV_DEADLINE_FOREVER {
+                unsafe { hv_vcpu_run(v) }
+            } else {
+                unsafe { hv_vcpu_run_until(v, deadline) }
+            };
             if r != HV_SUCCESS && deadline != HV_DEADLINE_FOREVER {
-                // A finite deadline was rejected (VMX preemption timer unavailable on this
-                // runner). Do NOT fall back to HV_DEADLINE_FOREVER: an unbounded hv_vcpu_run_until
-                // can park the vCPU thread in the kernel where SIGKILL does not take effect, and
-                // the CI smoke step then never sees the process exit (the macOS runner lost
-                // communication after 40+ minutes). Yield to userspace instead so the run loop
-                // re-checks stop requests and re-enters; a bounded retry loop keeps the vCPU live.
-                tracing::warn!(
-                    ret = format!("{:#x}", r as u32),
-                    "hv_vcpu_run_until(finite deadline) rejected; yielding instead of unbounded run"
-                );
-                return Ok(Some(Exit::Yield));
+                // A finite deadline was still rejected even though PIN_BASED_VMX_PREEMPTION_TIMER
+                // is now enabled (e.g. a host where the preemption timer is unavailable). Fall
+                // back to the plain blocking hv_vcpu_run (qemu's hvf backend does the same when
+                // the deadline is unsupported). Returning Exit::Yield here would re-enter
+                // immediately and spin at 100% CPU forever without ever exiting; the vCPU can
+                // still be kicked out by hv_vcpu_interrupt (device MSI / timer thread) and stop
+                // requests are checked on every exit. Log once so the CI log is not flooded.
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        ret = format!("{:#x}", r as u32),
+                        "hv_vcpu_run_until(finite deadline) rejected; falling back to hv_vcpu_run"
+                    );
+                }
+                r = unsafe { hv_vcpu_run(v) };
             }
             if r != HV_SUCCESS {
                 let status = {
