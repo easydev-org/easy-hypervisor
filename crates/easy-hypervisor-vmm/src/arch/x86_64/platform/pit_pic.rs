@@ -186,6 +186,20 @@ impl PitPic {
         Some(cycles.saturating_mul(1_000_000_000) / PIT_HZ)
     }
 
+    /// Diagnostic state dump (EHYP_X86_TCG_TRACE): (ch0_programmed, pic0_initialized, imr, irr,
+    /// isr, next_tick_ns, strict).
+    pub fn debug_state(&self) -> (bool, bool, u8, u8, u8, Option<u64>, bool) {
+        (
+            self.chan[0].programmed,
+            self.pic[0].initialized,
+            self.pic[0].imr,
+            self.pic[0].irr,
+            self.pic[0].isr,
+            self.next_tick_ns(),
+            self.strict,
+        )
+    }
+
     /// Does this device own `port`?
     pub fn owns(port: u16) -> bool {
         matches!(
@@ -361,6 +375,25 @@ impl PitPic {
         }
     }
 
+    /// Specific EOI (OCW2 0x60|irq / 0x80|irq): clear that IRQ's in-service bit.
+    pub fn specific_eoi(&mut self, master: bool, irq: u8) {
+        if master {
+            if irq < 8 {
+                self.pic[0].isr &= !(1 << irq);
+            }
+            if irq == 2 {
+                // Cascade: Linux sends the slave EOI as a second specific EOI; keep the slave
+                // in-service bit until that arrives (do not clear it here).
+                self.eoi_needs_slave = false;
+            }
+        } else if irq < 8 {
+            self.pic[1].isr &= !(1 << irq);
+            if self.pic[1].isr == 0 {
+                self.pic[0].isr &= !(1 << 2);
+            }
+        }
+    }
+
     fn top_isr(p: &Pic8259) -> Option<u8> {
         if p.isr == 0 {
             return None;
@@ -460,9 +493,22 @@ impl PitPic {
                         if val & 0x02 != 0 {
                             p.read_isr = val & 0x01 != 0;
                         }
-                    } else if val == 0x20 {
-                        // OCW2 non-specific EOI.
-                        self.eoi(idx == 0);
+                    } else if val & 0x08 == 0 {
+                        // OCW2 (bits 7:5 select the command, bits 2:0 the level for specific EOI):
+                        //   001 non-specific EOI (0x20), 101 rotate-on-non-specific (0xa0)
+                        //   011 specific EOI (0x60|level), 100 rotate-on-specific (0x80|level)
+                        // Linux's 8259 code uses BOTH: mask_and_ack_8259A writes 0x20 normally but
+                        // 0x60|irq when a specific EOI is needed. Ignoring 0x60 left the PIC ISR bit
+                        // set forever, so pending_vector() never returned another IRQ0 (guest
+                        // stopped ticking at default_idle).
+                        match val & 0xe0 {
+                            0x20 | 0xa0 => self.eoi(idx == 0),
+                            0x60 | 0x80 => {
+                                let irq = val & 7;
+                                self.specific_eoi(idx == 0, irq);
+                            }
+                            _ => {}
+                        }
                     }
                 } else {
                     // Data port: ICW2/3/4 during init, else OCW1 (mask).
