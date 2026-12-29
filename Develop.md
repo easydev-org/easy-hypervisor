@@ -255,3 +255,24 @@ musl ld.so 能加载 busybox 并执行到相当深处（`EHYP_SMOKE_OK` 尚未�
 - CI：run 52494096238（e577164）在 macOS job 的 `restore guest assets (from prep job cache)` 步骤
   也出现长时间 in_progress（actions/cache 恢复在 macOS runner 上同样不稳定）；上一 run
   52477655929 该步曾 1 秒完成并进入 base smoke，但 base smoke 37 分钟未结束被手动取消。
+
+### 2026-12-29 11:35 追加：XSAVEC、PIC 模式 LAPIC 交付、HVF 回退与 CI fallback
+
+- `5ee539a`：`0F C7 /4`(XSAVEC)/`/5`(XRSTORS)/`/6`(XSAVES, REX.W) 按 XSAVE/XRSTOR 实现。Linux 的
+  alternatives 因 leaf 0xD/1 宣告 XSAVEC 会把 `xsave64` 换成 `xsavec64`（`0xffffffff8123bcab`），
+  之前被当成 #UD。另加 `EHYP_X86_TCG_TRACE` 的 halted 诊断打印。
+- `eed6680`：`acpi=off` 时内核跑 8259 PIC 模式（"No local APIC present"），PIC 中断经
+  `Devices::advance_pit -> signal_msi` 写进 LAPIC IRR，但内核不开 LAPIC SVR、不写 LAPIC EOI：
+  先因 SVR=0xff 永远 pending=None，开了 SVR 后又因 accept_interrupt 把向量锁进 ISR 永不清零。
+  新增 `Lapic::pic_mode`：首次 signal_msi 时 `enable_pic_mode()`（SVR|=0x100），pic_mode 下
+  accept_interrupt 只清 IRR 不置 ISR。
+- `4bff98a`：HVF `hv_vcpu_run_until(finite deadline)` 失败时不再回退 `HV_DEADLINE_FOREVER`
+  （无界 run 会让 vCPU 线程卡在内核里 SIGKILL 不生效，CI step 永不退出），改为返回 Yield。
+- `a65c9e5`：HVF CI 的 `restore guest assets (from prep job cache)` 保留 cache 快路径，cache
+  miss 时走 4 分钟限时的 codeload fallback（run 52494096238 的 cache 恢复卡了 20+ 分钟）。
+- 当前 TCG 状态（run_d，带 trace，600s）：修完 XSAVEC 与 pic_mode 后用户态 init 已执行很久
+  （trace 里大量 0x7f../0x55.. 的 vec=14 用户态缺页），最后停在 `default_idle` 的 HLT
+  （`0xffffffff81e96aeb`），此时 isr/irr 全 0、没有中断注入；serial.log 停在 `PCI: Fatal`
+  之后没有 `Run /init`（ttyS0 的 IRQ4 没交付/或输出没 flush）。下一步：查为什么 PIC 模式下
+  定时器/串口中断没再进 LAPIC（`advance_pit` 的 `pending_vector()` 在 strict PIC 下是否
+  真能出向量；PIT channel0 是否被重新编程）。
