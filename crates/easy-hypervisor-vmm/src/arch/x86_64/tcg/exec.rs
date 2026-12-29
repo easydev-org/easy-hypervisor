@@ -609,8 +609,8 @@ impl<'a> Exec<'a> {
                     let v = self.cpu.read_linear(self.bus, rsp.wrapping_add(i * 8), 8).unwrap_or(0);
                     st.push_str(&format!(" {:#x}", v));
                 }
-                eprintln!("[x86-tcg] sample n={} rip={:#x} rsp={:#x} rax={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} stack:{}",
-                    n, start_rip, rsp, self.cpu.regs[RAX], self.cpu.regs[RCX], self.cpu.regs[RDX], self.cpu.regs[RSI], self.cpu.regs[RDI], self.cpu.regs[R8], st);
+                eprintln!("[x86-tcg] sample n={} apic={} rip={:#x} rsp={:#x} rax={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} stack:{}",
+                    n, self.cpu.lapic.id, start_rip, rsp, self.cpu.regs[RAX], self.cpu.regs[RCX], self.cpu.regs[RDX], self.cpu.regs[RSI], self.cpu.regs[RDI], self.cpu.regs[R8], st);
             }
         }
         if crate::envcfg::flag("EHYP_X86_TCG_TRACE") && start_rip < 0x10000 && !self.cpu.long_mode() {
