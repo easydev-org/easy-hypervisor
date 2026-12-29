@@ -137,9 +137,10 @@ jobs:
           python3 scripts/mk-virtio-blk-disk.py guest/disk.img 16
           ls -la guest
 
-      # Artifact downloads to the macOS runner are extremely slow (~10+ min); git fetch from
-      # github.com is fast there, so publish the assets on a dedicated branch and let the macOS
-      # job check that branch out into `guest/`.
+      # Publish the assets to the ci/hvf-guest branch as a human-inspectable archive (and a fallback
+      # for the boot job). The macOS job fetches the assets through actions/cache instead: codeload
+      # / git fetch of that branch from a macOS runner repeatedly stalled for 40+ minutes and the
+      # hosted runner then lost communication with the server (see runs 52428418594, 52456369060).
       - name: publish guest assets to ci/hvf-guest branch
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -157,6 +158,14 @@ jobs:
           auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
           git -c http.extraheader="AUTHORIZATION: basic $auth" push -f \
             "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/ci/hvf-guest
+
+      # Hand the assets to the macOS job through the Actions cache (the macOS runners restore
+      # actions/cache in seconds; downloading the same bytes over the network there does not work).
+      - name: cache guest assets for the boot job
+        uses: actions/cache@v4
+        with:
+          path: guest
+          key: hvf-guest-${{ github.run_id }}-${{ github.run_attempt }}
 
   boot:
     name: microvm boot smoke (HVF x86_64)
@@ -229,38 +238,27 @@ jobs:
           codesign -s - --entitlements "$RUNNER_TEMP/ent.plist" -f target/release/ehyp
           codesign -d --entitlements :- target/release/ehyp
 
-      - name: fetch guest assets (ci/hvf-guest branch)
-        timeout-minutes: 8
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Guest assets come from the Actions cache written by the prep job (restored in seconds).
+      # Fetching ci/hvf-guest from the macOS runner (codeload tarball or git) repeatedly stalled
+      # for 40+ minutes and the hosted runner lost communication; the cache does not touch the
+      # network path that was failing.
+      - name: restore guest assets (from prep job cache)
+        uses: actions/cache@v4
+        with:
+          path: guest
+          key: hvf-guest-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: verify guest assets
+        timeout-minutes: 2
         run: |
           set -euo pipefail
-          rm -rf guest
-          mkdir -p guest
-          # Download the ci/hvf-guest branch as a tarball in a single HTTPS request. (On the macOS
-          # runner an actions/checkout or git fetch of that branch has repeatedly hung the step /
-          # lost runner communication; a bounded curl is far more predictable and has no git
-          # credential prompts or pack negotiation.)
-          ok=0
-          for try in 1 2 3; do
-            echo "curl attempt $try ($(date -u +%H:%M:%S))"
-            if curl -fsSL --max-time 150 --connect-timeout 20 --retry 2 \
-                -H "Authorization: Bearer $GITHUB_TOKEN" \
-                -H "Accept: application/vnd.github+json" \
-                -o "$RUNNER_TEMP/guest.tar.gz" \
-                "https://codeload.github.com/${GITHUB_REPOSITORY}/tar.gz/refs/heads/ci/hvf-guest"; then
-              if tar -xzf "$RUNNER_TEMP/guest.tar.gz" -C guest --strip-components=1; then
-                ok=1
-                break
-              fi
-            fi
-            sleep 5
-          done
-          if [ "$ok" != 1 ]; then
-            echo "failed to download ci/hvf-guest" >&2
-            exit 1
-          fi
           ls -la guest
+          test -f guest/microvm-bzImage
+          test -f guest/initrd.cpio.gz
+          test -f guest/initrd-smp.cpio.gz
+          test -f guest/initrd-disk.cpio.gz
+          test -f guest/initrd-snap.cpio.gz
+          test -f guest/disk.img
 
       - name: boot microvm guest under HVF (base - serial + userspace)
         timeout-minutes: 5
