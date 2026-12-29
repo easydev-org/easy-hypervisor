@@ -90,7 +90,7 @@ fn default_host_cpuid() -> Vec<CpuidEntry> {
     let mut v = vec![
         ent(0x0, 0, 0x16, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
         // Leaf 1: SSE/SSE2, PAE, APIC, TSC, CMOV, FXSR; no x2APIC(21), no TSC-deadline(24), no AVX(28)
-        ent(0x1, 0, 0x0005_06e3, 0x0000_0800, 0x0098_e223, 0x078b_fbff),
+        ent(0x1, 0, 0x0005_06e3, 0x0000_0800, 0x8400_2001, 0x078b_fbff),
         ent(0x2, 0, 1, 0, 0, 0xff),
         ent(0x4, 0, 0x0000_0121, 0x01c0_003f, 0x0000_003f, 1),
         ent(0x4, 1, 0x0000_0122, 0x01c0_003f, 0x0000_003f, 1),
@@ -105,7 +105,13 @@ fn default_host_cpuid() -> Vec<CpuidEntry> {
         ent(0xb, 0, 0, 1, 0x100, 0),
         ent(0xb, 1, 0, 1, 0x201, 0),
         ent(0xb, 2, 0, 0, 0, 0),
-        ent(0xd, 0, 0x7, 0x340, 0x340, 0),
+        // Leaf 0xD: XSAVE is supported for x87 + SSE only (XCR0 = 0x3, 0x340 bytes). No AVX:
+        // leaf 1 ECX[28]=0, so Linux never enables YMM state; advertising a self-consistent
+        // XSAVE layout here (matching what XCR0 actually allows) is required because the kernel
+        // sizes task_struct's FPU area and its XSAVE copies from CPUID 0xD (0x240 bytes) — an
+        // inconsistent "leaf 1 XSAVE=0 but leaf 0xD present" made it copy 0x240 bytes into an
+        // 0xf80 task_struct and zero the adjacent task's `stack` (the kthread NULL-deref bug).
+        ent(0xd, 0, 0x3, 0x340, 0x340, 0),
         ent(0xd, 1, 0x7, 0x340, 0, 0),
         ent(0xd, 2, 0x100, 0x240, 0, 0),
         ent(0xd, 3, 0, 0, 0, 0),
@@ -507,7 +513,9 @@ impl X86VcpuState for TcgX86Vcpu {
         Ok(self.cpu.lock().unwrap_or_else(|e| e.into_inner()).xcr0)
     }
     fn set_xcr0(&mut self, value: u64) -> Result<(), HvError> {
-        self.cpu.lock().unwrap_or_else(|e| e.into_inner()).xcr0 = value;
+        // XCR0 may only enable x87 + SSE (bits 0..1): AVX is not advertised (leaf 1 ECX[28]=0 and
+        // leaf 0xD/2 reports a YMM component that cannot be enabled), so clamp to 0x3.
+        self.cpu.lock().unwrap_or_else(|e| e.into_inner()).xcr0 = value & 0x3;
         Ok(())
     }
     fn get_mp_state(&mut self) -> Result<u32, HvError> {

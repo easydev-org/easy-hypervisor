@@ -1059,7 +1059,9 @@ impl X86Cpu {
             Some(e) => {
                 let mut ecx = e.ecx;
                 if leaf == 1 {
-                    // OSXSAVE mirrors CR4.OSXSAVE; XSAVE mirrors CR4.
+                    // OSXSAVE mirrors CR4.OSXSAVE; XSAVE is statically set (leaf 0xD is present);
+                    // AVX (28) stays clear (XCR0 only allows x87+SSE).
+                    ecx &= !(1 << 28);
                     if self.cr4 & CR4_OSXSAVE != 0 {
                         ecx |= 1 << 27;
                     } else {

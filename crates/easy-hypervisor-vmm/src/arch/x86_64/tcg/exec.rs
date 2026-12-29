@@ -2362,6 +2362,16 @@ impl<'a> Exec<'a> {
                 self.setf(ZF, true);
                 Ok(StepDone::Done)
             }
+            // PREFETCH (0F 18 /0..3) and PREFETCHW (0F 0D /1): architectural NOPs (only consume the
+            // ModRM address). Linux's __alloc_skb and other hot paths use them routinely.
+            0x18 => {
+                let _ = self.fetch_ea_rm_index(p)?;
+                Ok(StepDone::Done)
+            }
+            0x0d => {
+                let _ = self.fetch_ea_rm_index(p)?;
+                Ok(StepDone::Done)
+            }
             // NOP with prefix (0F 1F /0), and CET ENDBR64/ENDBR32 (0F 1E FA/FB) as NOP.
             0x1f => {
                 let _ = self.fetch_ea_rm_index(p)?;
