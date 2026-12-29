@@ -276,3 +276,24 @@ musl ld.so 能加载 busybox 并执行到相当深处（`EHYP_SMOKE_OK` 尚未�
   之后没有 `Run /init`（ttyS0 的 IRQ4 没交付/或输出没 flush）。下一步：查为什么 PIC 模式下
   定时器/串口中断没再进 LAPIC（`advance_pit` 的 `pending_vector()` 在 strict PIC 下是否
   真能出向量；PIT channel0 是否被重新编程）。
+
+### 2026-12-29 12:55 里程碑：TCG x86_64 guest 跑通 initramfs `/init`，输出 `EHYP_SMOKE_OK`
+
+新增提交（在 `db913b2` 之后）：
+
+- `db913b2`：PIC 模型支持 **OCW2 specific EOI**（`0x60|irq`、`0x80|irq`）与 rotate 形式。Linux 的
+  `mask_and_ack_8259A` 会写 `0x60|irq`；只识别 `0x20` 时 PIC 的 ISR 永不清零，IRQ0 只投递一次，
+  guest 在 `default_idle` 的 HLT 后再也不醒（`advance_pit` 显示 `isr=0x1` 不变）。
+- `764f7da`：**split-irqchip 下 ISA IRQ（gsi<16，非 2）同时驱动用户态 8259 PIC**
+  （`inject_irq` 开头 `pit_pic.set_line(gsi, level)` + kick）。之前 `inject_irq` 先查用户态 IOAPIC0
+  的 MSI 路由，PIC 模式（`acpi=off`、"No local APIC present"）的 guest 从不编程 IOAPIC RTE →
+  `msi_for_gsi` 返回 None → 直接 return，串口 IRQ4（和 i8042 IRQ1）永远到不了 PIC，用户态 tty 写
+  等 THRE 卡住，`/init` 的 `echo EHYP_SMOKE_OK > /dev/console` 永远不出现。
+- 还加了 `EHYP_X86_TCG_TRACE` 下的 `advance_pit` 状态、`inject_irq PIC`、UART 寄存器写诊断。
+
+实测（`machine=microvm, hypervisor=tcg, acpi=off nokaslr`，7.3.7 `microvm-bzImage` + `initrd.cpio.gz`）：
+约 76s 内核时间 `Run /init as init process`，随后 serial.log 出现 `EHYP_SMOKE_OK`，约 245s 内核时间
+`reboot: Power off not available: System halted instead`（真实耗时约 4-5 分钟，纯解释器）。
+
+仍未验证：`initrd-smp.cpio.gz`（2 vCPU，TCG 下 LAPIC/IPI 需要 INIT/SIPI 路径）和
+`initrd-disk.cpio.gz`（virtio-blk MMIO）。
