@@ -2484,8 +2484,11 @@ impl<'a> Exec<'a> {
                     let sz = if p.p66 || p.rex & 8 != 0 { Sz::Q } else { Sz::D };
                     let v = self.read_operand(va, rm, sz, has_rex)?;
                     self.xmm_set(reg, v as u128);
-                } else if p.rep == 0xf3 && va.is_none() {
-                    // F3 0F 7E xmm1, xmm2/m64: move low qword, zero upper.
+                } else if p.rep == 0xf3 {
+                    // F3 0F 7E xmm1, xmm2/m64: load low qword, zero upper (both memory and
+                    // register source). Previously only the register form was treated as a
+                    // load; the memory form took the store branch and wrote to the source's
+                    // address instead of reading it (musl's memcpy hit a segfault here).
                     let v = self.read_xmm(va, rm)?;
                     self.xmm_set(reg, v & u64::MAX as u128);
                 } else {
