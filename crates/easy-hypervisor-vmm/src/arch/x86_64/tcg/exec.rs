@@ -2093,46 +2093,36 @@ impl<'a> Exec<'a> {
                     Ok(StepDone::Done)
                 }
             }
-            // BT/BTS/BTR/BTC r/m, r and imm8
-            0xa3 => {
+            // BT/BTS/BTR/BTC r/m, r (0F A3/AB/B3/BB) and r/m, imm8 (0F BA /4..7).
+            // For a MEMORY operand the bit index is NOT masked to the operand size: the CPU treats
+            // the operand as a bit string and advances the effective address by
+            // (bit >> (3|4)) * (2|4|8) bytes, then selects the bit within the addressed element.
+            // Linux relies on this for sched_find_first_bit()/__set_bit() over 100-bit RT
+            // bitmaps: masking the index (old `bit % bits`) wrote prio>=64 bits back into word 0
+            // and left word 1 zero -> "bitmap non-empty but list_empty(queue)" WARN in
+            // pick_next_rt_entity.
+            0xa3 | 0xab | 0xb3 | 0xbb => {
+                let kind = match op2 {
+                    0xa3 => 0,
+                    0xab => 1,
+                    0xb3 => 2,
+                    _ => 3,
+                };
                 let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
-                let bit = self.reg(reg, sz) as u32;
-                let a = self.read_operand(va, rm, sz, has_rex)?;
-                self.bit_test(va, rm, sz, a, bit, has_rex, 0)?;
-                Ok(StepDone::Done)
-            }
-            0xab => {
-                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
-                let bit = self.reg(reg, sz) as u32;
-                let a = self.read_operand(va, rm, sz, has_rex)?;
-                self.bit_test(va, rm, sz, a, bit, has_rex, 1)?;
-                Ok(StepDone::Done)
-            }
-            0xb3 => {
-                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
-                let bit = self.reg(reg, sz) as u32;
-                let a = self.read_operand(va, rm, sz, has_rex)?;
-                self.bit_test(va, rm, sz, a, bit, has_rex, 2)?;
-                Ok(StepDone::Done)
-            }
-            0xbb => {
-                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
-                let bit = self.reg(reg, sz) as u32;
-                let a = self.read_operand(va, rm, sz, has_rex)?;
-                self.bit_test(va, rm, sz, a, bit, has_rex, 3)?;
+                let bit = self.reg(reg, sz) as i64;
+                self.bit_test_mem(va, rm, sz, bit, has_rex, kind)?;
                 Ok(StepDone::Done)
             }
             0xba => {
                 let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
-                let bit = self.fetch8()? as u32;
+                let bit = self.fetch8()? as i64;
                 let opn = reg & 7;
-                let a = self.read_operand(va, rm, sz, has_rex)?;
                 match opn {
                     // BT / BTS / BTR / BTC r/m, imm8
-                    4 => self.bit_test(va, rm, sz, a, bit, has_rex, 0)?,
-                    5 => self.bit_test(va, rm, sz, a, bit, has_rex, 1)?,
-                    6 => self.bit_test(va, rm, sz, a, bit, has_rex, 2)?,
-                    7 => self.bit_test(va, rm, sz, a, bit, has_rex, 3)?,
+                    4 => self.bit_test_mem(va, rm, sz, bit, has_rex, 0)?,
+                    5 => self.bit_test_mem(va, rm, sz, bit, has_rex, 1)?,
+                    6 => self.bit_test_mem(va, rm, sz, bit, has_rex, 2)?,
+                    7 => self.bit_test_mem(va, rm, sz, bit, has_rex, 3)?,
                     _ => return Err(Stop::Exception { vector: EX_UD, error_code: None }),
                 }
                 Ok(StepDone::Done)
@@ -2532,27 +2522,41 @@ impl<'a> Exec<'a> {
         Ok(a.wrapping_add(sb))
     }
 
-    fn bit_test(&mut self, va: Option<u64>, rm: u8, sz: Sz, a: u64, bit: u32, has_rex: bool, kind: u8) -> Result<(), Stop> {
+    fn bit_test_mem(&mut self, va: Option<u64>, rm: u8, sz: Sz, bit: i64, has_rex: bool, kind: u8) -> Result<(), Stop> {
+        // Register operand: the bit index is taken modulo the operand width (architectural).
+        // Memory operand: the bit string address is advanced by (bit >> (3|4)) * size bytes
+        // (arithmetic shift: negative bit indices address before the base), and the bit within
+        // the addressed element is (bit & (bits-1)).
         let bits = sz.bytes() as u32 * 8;
-        let b = bit % bits;
+        let shift = match sz {
+            Sz::B => 3,
+            Sz::W => 4,
+            Sz::D => 5,
+            Sz::Q => 6,
+        };
+        let (eff_va, b) = match self.fix_va(va) {
+            Some(addr) => {
+                let word = bit >> shift;
+                let byte_off = word.wrapping_mul(sz.bytes() as i64);
+                (Some((addr as i64).wrapping_add(byte_off) as u64), (bit & (bits as i64 - 1)) as u32)
+            }
+            None => (None, (bit & (bits as i64 - 1)) as u32),
+        };
+        // The RIP-relative base was consumed above; clear it so read_operand/write_operand use
+        // the adjusted effective address verbatim instead of re-resolving the original one.
+        let saved_riprel = self.riprel.take();
+        let a = self.read_operand(eff_va, rm, sz, has_rex)?;
         let mask = 1u64 << b;
         let isset = a & mask != 0;
         self.setf(CF, isset);
-        match kind {
-            1 => {
-                // BTS
-                self.write_operand(va, rm, sz, a | mask, has_rex)?;
-            }
-            2 => {
-                // BTR
-                self.write_operand(va, rm, sz, a & !mask, has_rex)?;
-            }
-            3 => {
-                // BTC
-                self.write_operand(va, rm, sz, a ^ mask, has_rex)?;
-            }
-            _ => {}
-        }
+        let res = match kind {
+            1 => self.write_operand(eff_va, rm, sz, a | mask, has_rex),
+            2 => self.write_operand(eff_va, rm, sz, a & !mask, has_rex),
+            3 => self.write_operand(eff_va, rm, sz, a ^ mask, has_rex),
+            _ => Ok(()),
+        };
+        self.riprel = saved_riprel;
+        res?;
         Ok(())
     }
 
