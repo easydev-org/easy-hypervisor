@@ -237,28 +237,29 @@ jobs:
           set -euo pipefail
           rm -rf guest
           mkdir -p guest
-          git -C guest init -q
-          # Portable base64 (macOS `base64` has no `-w0`; an empty auth header makes git prompt
-          # for a username forever on the runner's open stdin).
-          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
-          export GIT_TERMINAL_PROMPT=0
+          # Download the ci/hvf-guest branch as a tarball in a single HTTPS request. (On the macOS
+          # runner an actions/checkout or git fetch of that branch has repeatedly hung the step /
+          # lost runner communication; a bounded curl is far more predictable and has no git
+          # credential prompts or pack negotiation.)
           ok=0
           for try in 1 2 3; do
-            echo "fetch attempt $try ($(date -u +%H:%M:%S))"
-            # No GNU `timeout` on macOS; bound the fetch with git's own low-speed abort instead.
-            if git -C guest -c http.extraheader="AUTHORIZATION: basic $auth" \
-                -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 \
-                fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" ci/hvf-guest; then
-              ok=1
-              break
+            echo "curl attempt $try ($(date -u +%H:%M:%S))"
+            if curl -fsSL --max-time 150 --connect-timeout 20 --retry 2 \
+                -H "Authorization: Bearer $GITHUB_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                -o "$RUNNER_TEMP/guest.tar.gz" \
+                "https://codeload.github.com/${GITHUB_REPOSITORY}/tar.gz/refs/heads/ci/hvf-guest"; then
+              if tar -xzf "$RUNNER_TEMP/guest.tar.gz" -C guest --strip-components=1; then
+                ok=1
+                break
+              fi
             fi
             sleep 5
           done
           if [ "$ok" != 1 ]; then
-            echo "failed to fetch ci/hvf-guest" >&2
+            echo "failed to download ci/hvf-guest" >&2
             exit 1
           fi
-          git -C guest checkout -q FETCH_HEAD
           ls -la guest
 
       - name: boot microvm guest under HVF (base - serial + userspace)
