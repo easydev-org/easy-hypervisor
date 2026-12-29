@@ -2476,6 +2476,88 @@ impl<'a> Exec<'a> {
                 self.write_operand(va, rm, Sz::Q, v, has_rex)?;
                 Ok(StepDone::Done)
             }
+            0x12 | 0x13 | 0x16 | 0x17 => {
+                // MOVLPS/MOVHPS/MOVLPD/MOVHPD (0F 12/13/16/17) and MOVHLPS/MOVLHPS (reg form of
+                // 0F 12/16): 64-bit half-register moves musl's memcpy/memset use.
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let is_load = op2 == 0x12 || op2 == 0x16;
+                let high = op2 == 0x16 || op2 == 0x17;
+                if is_load {
+                    if va.is_none() {
+                        // MOVHLPS (0F 12): dst.low = src.high. MOVLHPS (0F 16): dst.high = src.low.
+                        let src = self.xmm_get(rm);
+                        let dst = self.xmm_get(reg);
+                        if high {
+                            self.xmm_set(reg, (dst & u64::MAX as u128) | ((src & u64::MAX as u128) << 64));
+                        } else {
+                            self.xmm_set(reg, ((dst >> 64) & u64::MAX as u128) | ((src >> 64) << 64));
+                        }
+                    } else {
+                        let m = self.read_operand(va, rm, Sz::Q, has_rex)?;
+                        let dst = self.xmm_get(reg);
+                        if high {
+                            self.xmm_set(reg, (dst & u64::MAX as u128) | ((m as u128) << 64));
+                        } else {
+                            self.xmm_set(reg, (dst & !(u64::MAX as u128)) | (m as u128));
+                        }
+                    }
+                } else {
+                    let dst = self.xmm_get(reg);
+                    let m = if high { dst >> 64 } else { dst & u64::MAX as u128 };
+                    self.write_operand(va, rm, Sz::Q, m as u64, has_rex)?;
+                }
+                Ok(StepDone::Done)
+            }
+            0xc6 => {
+                // SHUFPS (no prefix) / SHUFPD (66 prefix): shuffle dwords (or qwords).
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let imm = self.fetch8()?;
+                let src = self.read_xmm(va, rm)?;
+                let dst = self.xmm_get(reg);
+                let out = if p.p66 {
+                    let lo = if imm & 1 == 0 { dst & u64::MAX as u128 } else { (dst >> 64) & u64::MAX as u128 };
+                    let hi = if imm & 2 == 0 { (src & u64::MAX as u128) << 64 } else { (src >> 64) << 64 };
+                    lo | hi
+                } else {
+                    let mut o = 0u128;
+                    for i in 0..2 {
+                        let sel = (imm >> (2 * i)) & 3;
+                        let v = (dst >> (32 * sel)) & 0xffff_ffff;
+                        o |= v << (32 * i);
+                    }
+                    for i in 0..2 {
+                        let sel = (imm >> (2 * (i + 2))) & 3;
+                        let v = (src >> (32 * sel)) & 0xffff_ffff;
+                        o |= v << (32 * (i + 2));
+                    }
+                    o
+                };
+                self.xmm_set(reg, out);
+                Ok(StepDone::Done)
+            }
+            0x14 | 0x15 => {
+                // UNPCKLPS (0F 14) / UNPCKLPD (66 0F 14) / UNPCKHPS (0F 15) / UNPCKHPD (66 0F 15)
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_xmm(va, rm)?;
+                let dst = self.xmm_get(reg);
+                let out = if p.p66 {
+                    if op2 == 0x14 {
+                        (dst & u64::MAX as u128) | ((src & u64::MAX as u128) << 64)
+                    } else {
+                        ((dst >> 64) & u64::MAX as u128) | (((src >> 64) & u64::MAX as u128) << 64)
+                    }
+                } else {
+                    let mut o = 0u128;
+                    let base = if op2 == 0x14 { 0 } else { 2 };
+                    for i in 0..2 {
+                        o |= ((dst >> (32 * (base + i))) & 0xffff_ffff) << (64 * i);
+                        o |= ((src >> (32 * (base + i))) & 0xffff_ffff) << (64 * i + 32);
+                    }
+                    o
+                };
+                self.xmm_set(reg, out);
+                Ok(StepDone::Done)
+            }
             // SSE2 integer unpack/shuffle: 66 0F 60..6F and 66 0F 70..76.
             // musl's memcpy/string routines use PUNPCKLQDQ (66 0F 6C), PUNPCKHQDQ (6D),
             // PUNPCKLBW/WD/DQ, PUNPCKHBW/WD/DQ, PSHUFD (70), PCMPEQ*/PSRLDQ/PSLLDQ.
