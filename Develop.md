@@ -340,3 +340,17 @@ musl ld.so 能加载 busybox 并执行到相当深处（`EHYP_SMOKE_OK` 尚未�
   `Exit::Io` -> `machine_run` 用 `gpa_to_hva` 还是 MMIO 回调？）。
 - SMP initrd（APIC 模式，去掉 acpi=off）：内核识别 2 CPU，但 BSP 在 APIC setup 早期极慢
   （trace 采样在 `0xffffffff8131abd1` 附近），仍未验证 `EHYP_SMP_OK 2`。
+
+### 2026-12-29 18:35 追加：virtio-mmio 结论与 HVF CI 现状
+
+- **disk initrd / virtio-mmio 不是 ehyp 的 bug**：从 bzImage 解出的 vmlinux 里没有
+  `virtio_mmio.device=` 的 cmdline 参数解析字符串（`virtio_mmio_init`/`vdev_cmdline` 都不存在），
+  即该内核镜像的 `CONFIG_VIRTIO_MMIO` 未编入（或只支持 virtio-pci）；QEMU microvm 下同样
+  `EHYP_BLK_FAIL no /dev/vda`。`/sys/bus/platform/devices` 只有 pcspkr/rtc_cmos/serial8250，
+  没有 virtio-mmio。所以 TCG 上 disk initrd 的 `EHYP_BLK_OK` 不可达（除非换带 virtio-mmio 的内核
+  或在 ACPI 里描述设备）。
+- **HVF CI（hv-hvf-boot.yml）70 个 run 0 成功**：所有能走到 base smoke 的 run 都卡死到
+  runner lost communication（50+ 分钟）。早期（12-28）的失败是可读的：`hv_vm_create=0xfae94007`
+  （HV_DENIED，缺 hypervisor entitlement），之后 codesign 修好后变成卡死。本地无 macOS，无法直接
+  复现；下一步可在 hv_hvf.rs 把 `hv_vcpu_run_until` 换成 `hv_vcpu_run`（不带 deadline，简单路径）
+  或把 step 循环加步数上限 + 定期打印，推一次 CI 看日志。
