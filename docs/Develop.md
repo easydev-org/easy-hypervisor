@@ -257,3 +257,67 @@ Windows bake 用新 ISO 重跑的结果、Windows smoke 重跑、以及 macOS ba
   开发时先查它的最终状态和 `state.json` 里的 `agent_connected`。
 - 无本地遗留 ehyp 进程；`/work` 可用约 965G；`docs/Develop.md` + `/work/docs/evio-windows-macos-bake.md`
   是最新记录。
+
+## 9. 磁盘 / 介质从哪里下载
+
+所有磁盘和安装介质都以 **OCI artifact / tar（多为 zstd 压缩的 sparse raw）** 发布在 GHCR，
+命名空间 `ghcr.io/easydev-org/<repo>:<tag>`。私有包需要 token（`packages:read`；pod 内就是
+`TOK=$(cat /work/ghtok)`），并走代理 `http://mihomo.infra.svc.cluster.local:7890`。
+
+### 9.1 推荐下载方式（可断点续传）
+
+每个 repo 自带 `.github/pull-artifact.sh`（用 Range 续传，比 `oras pull` 稳定）：
+
+```sh
+export GITHUB_TOKEN=$(cat /work/ghtok)
+export https_proxy=http://mihomo.infra.svc.cluster.local:7890 http_proxy=$https_proxy
+cd /work/repos/easyvm-windows           # 或 easyvm-macos
+bash .github/pull-artifact.sh ghcr.io easydev-org/easyvm-windows <tag> /tmp/out.tar 8
+# 若 tag 是 zstd 压缩的 raw 盘（*.raw.zst）：
+zstd -d --sparse -f /tmp/out.tar -o /tmp/disk.raw && rm -f /tmp/out.tar
+# 若 tag 是 tar（如 drivers-windows/drivers-darwin 或若干 ISO）：
+make -C /tmp -f /dev/null; mkdir -p /tmp/x && tar -xf /tmp/out.tar -C /tmp/x
+```
+
+等价的手工方式（`oras` 不支持续传，仅小文件方便）：
+
+```sh
+oras pull ghcr.io/easydev-org/easyvm-windows:<tag> -o /tmp/out
+```
+
+### 9.2 已发布的 tag 一览（2026-12-29 查询 GHCR API）
+
+`easydev-org/easyvm-windows`：
+| tag | 更新 | 内容 |
+|---|---|---|
+| `windows-11` | 2026-12-04 | 已装 viostor 的 Windows 11 raw 盘（zst，压缩 ~10.1 GiB / 解压 128 GiB，smoke 默认盘） |
+| `windows-11-ehyp` | 2026-12-28 22:53Z | **最新 ehyp bake 产物**（`feat/evio@9c581c9`，桌面已起；但当时用的旧 ISO 无 evcore——等 run 52408297650 刷新后才是含 evcore/EVRP 的版本） |
+| `windows-10` / `windows-ltsc` / `windows-server2025` / `windows-tiny11*` | 2026-12-04/05/09 | 各家族测试盘 |
+| `iso-windows-11` | 2026-12-28 23:21Z | **已重新发布**，内含新版 SetupComplete.cmd（3752 B，装 evcore.sys/evio-gpu/EvCoreExec），sha256 `978f1d09...` |
+| `iso-windows-10` / `iso-win11iot-ltsc` / `iso-tiny11*` / `iso-server2025` | 旧 | 安装 ISO |
+| `answer-windows-11` 等 | 旧 | Autounattend 应答 ISO |
+| `drivers-windows` | 2026-12-28 16:16Z | 驱动包 tar：evcore.sys(552296B) + evcore_exec.exe + evio-gpu.sys/inf/cat(1.0.20.0) + ca.pem + leaf.pem |
+| `windows-*-ehyp-regress` / `windows-*-ehyp` | 12-21/22 | 旧 ehyp 回归盘 |
+
+`easydev-org/easyvm-macos`：
+| tag | 更新 | 内容 |
+|---|---|---|
+| `macos14-slim` | 2026-12-22 | macOS 14 slim raw 盘（zst，压缩 ~9.7–10.2 GiB，解压 128 GiB），**本地 val-mac14-ey 的基础盘** |
+| `macos-14-ehyp` | 2026-12-21 14:16Z | ehyp bake 盘（qemu 时代产物，无 evcore；新 bake 如果成功会刷新它） |
+| `macos15-from14-ehyp` / `macos26-from14-ehyp` | 12-21 | 15/26 升级产物 |
+| `macos15-slim` / `macos26-slim` | 2026-12-22 | 15/26 slim 盘 |
+| `macos-firmware-15-boot` / `-rom` / `-vars` | 2026-12-01/08 | OpenCore `boot.img` / `macos.rom` / `macos.vars` |
+| `macos-recovery-sonoma` / `sequoia` / `tahoe` | 2026-12-04 | Apple Recovery DMG（bake 安装用） |
+| `drivers-darwin` | 2026-12-28 14:37Z | 驱动包 tar：`evcore.tgz`（evcore.kext 802952 B）+ `evcore-evrp-runner` |
+
+`easydev-org/easyvm`：daemon / 工具镜像 `latest`、`v0.0.5-rc*`、git-sha tag 若干（2026-12-05 前）。
+
+pod 内已有本地副本（无需再下载，除非要干净基础盘）：
+- `/work/val-win-blk/disk.raw`（Windows 11 + evio-blk/evio-gpu 1.0.20.0，已装 evcore.sys），
+  `/work/val-win48/disk.raw`、`/work/val-win-g8/disk.raw`（旧副本）
+- `/work/val-mac14-ey/disk.raw`（macOS 14，当前测试盘；`/work/macos14/` 已删除，需要干净盘时从
+  `macos14-slim` 或 `/work/cache/disk-darwin.raw` 取）
+- 安装介质：`/work/media/windows-evio.iso`、`/work/assets/boot.img`、`/work/assets/macos.rom`、`/work/assets/macos.vars`、`/work/assets/recovery.dmg`
+- 固件：`/usr/share/OVMF/OVMF_CODE_4M.fd`、`OVMF_VARS_4M.fd`
+
+注意：`ghcr.io` 的 tag 更新后本地旧副本不会自动变；要验证最新 bake 的产物必须重新 pull。
