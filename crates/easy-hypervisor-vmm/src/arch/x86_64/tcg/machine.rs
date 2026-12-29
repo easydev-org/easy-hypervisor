@@ -266,6 +266,10 @@ impl TcgX86Vcpu {
             if !hit {
                 continue;
             }
+            if crate::envcfg::flag("EHYP_X86_TCG_TRACE") && ipi.delivery >= 4 {
+                eprintln!("[x86-tcg] IPI from vcpu {} -> lapic {} delivery={} vec={:#x} level={} shorthand={} boot_state={:?}",
+                    self.id, g.lapic.id, ipi.delivery, ipi.vector, ipi.level, ipi.shorthand, g.boot_state);
+            }
             match ipi.delivery {
                 0 | 1 => g.lapic.set_irr(ipi.vector, false),
                 4 => g.nmi_pending = true,

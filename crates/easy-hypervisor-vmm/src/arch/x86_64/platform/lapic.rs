@@ -302,13 +302,21 @@ impl Lapic {
                 });
             }
             0x310 => self.icr_high = val,
-            0x320 => self.lvt_timer = val,
+            0x320 => {
+                self.lvt_timer = val;
+                if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+                    eprintln!("[x86-tcg] apic LVT_TIMER={:#x} (vec={:#x} mask={} mode={})", val, val & 0xff, (val >> 16) & 1, (val >> 17) & 3);
+                }
+            }
             0x330 => self.lvt_thermal = val | (1 << 16),
             0x340 => self.lvt_perf = val,
             0x350 => self.lvt_lint0 = val,
             0x360 => self.lvt_lint1 = val,
             0x370 => self.lvt_err = val,
             0x380 => {
+                if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+                    eprintln!("[x86-tcg] apic TIMER_INIT_COUNT={:#x} div_cfg={:#x} now={}", val, self.div_cfg, now_ns);
+                }
                 self.init_count = val;
                 if val == 0 {
                     self.cur_count = 0;
@@ -319,7 +327,12 @@ impl Lapic {
                     self.timer_last_ns = now_ns;
                 }
             }
-            0x3e0 => self.div_cfg = val,
+            0x3e0 => {
+                self.div_cfg = val;
+                if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+                    eprintln!("[x86-tcg] apic DIV_CFG={:#x} -> div {}", val, divide_value(val));
+                }
+            }
             _ => {}
         }
         None
@@ -358,6 +371,12 @@ impl Lapic {
             self.timer_running = false;
         }
         if !masked && vec >= 16 {
+            if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    eprintln!("[x86-tcg] apic timer fire vec={:#x} elapsed={}ns init={:#x} div={} mode={} now={}", vec, elapsed, self.init_count, div, mode, now_ns);
+                }
+            }
             self.set_irr(vec, false);
             return true;
         }
