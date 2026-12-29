@@ -304,6 +304,14 @@ impl TcgX86Vcpu {
         let now = now_ns();
         // HLT wake: if halted and an interrupt is deliverable (IF set), continue.
         if cpu.halted {
+            if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+                static N: AtomicU32 = AtomicU32::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 30 {
+                    eprintln!("[x86-tcg] halted: rflags={:#x} if={} lapic_svr={:#x} pending={:?} tpr={:#x} isr={:?} irr={:?} rip={:#x}",
+                        cpu.rflags, cpu.rflags & crate::arch::x86_64::tcg::cpu::IF != 0,
+                        cpu.lapic.svr(), cpu.lapic.pending_vector(), cpu.lapic.tpr(), cpu.lapic.isr(), cpu.lapic.irr(), cpu.rip);
+                }
+            }
             let if_set = cpu.rflags & crate::arch::x86_64::tcg::cpu::IF != 0;
             cpu.lapic.advance_timer(now);
             if !(if_set && cpu.lapic.pending_vector().is_some()) && !cpu.nmi_pending {

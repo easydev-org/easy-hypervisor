@@ -156,6 +156,20 @@ impl Lapic {
         Self::highest_bit(&self.isr)
     }
 
+    /// Diagnostic accessors (EHYP_X86_TCG_TRACE halted-state dump).
+    pub fn svr(&self) -> u32 {
+        self.svr
+    }
+    pub fn tpr(&self) -> u32 {
+        self.tpr
+    }
+    pub fn irr(&self) -> [u32; 8] {
+        self.irr
+    }
+    pub fn isr(&self) -> [u32; 8] {
+        self.isr
+    }
+
     /// Processor priority: max(TPR, highest in-service vector class).
     pub fn ppr(&self) -> u32 {
         let tpr = self.tpr & 0xF0;

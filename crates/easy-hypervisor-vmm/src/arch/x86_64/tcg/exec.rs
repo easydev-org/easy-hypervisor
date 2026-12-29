@@ -2132,6 +2132,31 @@ impl<'a> Exec<'a> {
             // stores RCX:RBX (or ECX:EBX) and sets ZF, otherwise loads RDX:RAX and clears ZF.
             0xc7 => {
                 let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                // 0F C7 /4 = XSAVEC, /5 = XRSTORS, /6 = XSAVES (with REX.W; without it /6 is RDRAND).
+                // The CPUID leaf 0xD/1 we advertise (XSAVEOPT|XSAVEC|XGETBV1) makes Linux's
+                // alternatives replace XSAVE with XSAVEC/XSAVES in the FPU context switch path
+                // (e.g. `xsavec64 0x40(%rdi)` at 0xffffffff8123bcab). Treat them like XSAVE/XRSTOR.
+                if matches!(reg & 7, 4 | 5 | 6) && p.rex & 8 != 0 {
+                    let addr = self.fix_va(va).ok_or(Stop::Exception { vector: EX_UD, error_code: None })?;
+                    if reg & 7 == 5 {
+                        let mut buf = [0u8; 576];
+                        for i in 0..72u64 {
+                            let v = self.cpu.read_linear(self.bus, addr.wrapping_add(i * 8), 8)?;
+                            buf[i as usize * 8..i as usize * 8 + 8].copy_from_slice(&v.to_le_bytes());
+                        }
+                        let xbv = u64::from_le_bytes(buf[512..520].try_into().unwrap());
+                        self.read_fxsave(&buf[..512], xbv);
+                    } else {
+                        let mut buf = [0u8; 576];
+                        self.write_fxsave(&mut buf[..512]);
+                        let xbv = self.cpu.xcr0 & 0x3;
+                        buf[512..520].copy_from_slice(&xbv.to_le_bytes());
+                        for (i, chunk) in buf.chunks(8).enumerate() {
+                            self.cpu.write_linear(self.bus, addr.wrapping_add(i as u64 * 8), 8, u64::from_le_bytes(chunk.try_into().unwrap()))?;
+                        }
+                    }
+                    return Ok(StepDone::Done);
+                }
                 if reg & 7 != 1 {
                     return Err(Stop::Exception { vector: EX_UD, error_code: None });
                 }
