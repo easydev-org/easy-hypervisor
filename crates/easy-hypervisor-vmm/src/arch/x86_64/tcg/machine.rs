@@ -90,7 +90,7 @@ fn default_host_cpuid() -> Vec<CpuidEntry> {
     let mut v = vec![
         ent(0x0, 0, 0x16, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
         // Leaf 1: SSE/SSE2, PAE, APIC, TSC, CMOV, FXSR; no x2APIC(21), no TSC-deadline(24), no AVX(28)
-        ent(0x1, 0, 0x0005_06e3, 0x0000_0800, 0x8000_2001, 0x078b_fbff),
+        ent(0x1, 0, 0x0005_06e3, 0x0000_0800, 0x8400_2001, 0x078b_fbff),
         ent(0x2, 0, 1, 0, 0, 0xff),
         ent(0x4, 0, 0x0000_0121, 0x01c0_003f, 0x0000_003f, 1),
         ent(0x4, 1, 0x0000_0122, 0x01c0_003f, 0x0000_003f, 1),
@@ -105,10 +105,16 @@ fn default_host_cpuid() -> Vec<CpuidEntry> {
         ent(0xb, 0, 0, 1, 0x100, 0),
         ent(0xb, 1, 0, 1, 0x201, 0),
         ent(0xb, 2, 0, 0, 0, 0),
-        // No leaf 0xD and no XSAVE/OSXSAVE/AVX bits in leaf 1 ECX: the interpreter's task/FPU
-        // layout matches the kernel's legacy FXSAVE path (512 B). (Advertising leaf 0xD with an
-        // inconsistent XCR0/size made Linux size its FPU copies from XSTATE and corrupt the
-        // adjacent task_struct's `stack`, causing the kthread NULL deref.)
+        // Leaf 0xD: XSAVE is supported for x87 + SSE only (XCR0 = 0x3, 0x340 bytes). No AVX:
+        // leaf 1 ECX[28]=0, so Linux never enables YMM state; advertising a self-consistent
+        // XSAVE layout here (matching what XCR0 actually allows) is required because the kernel
+        // sizes task_struct's FPU area and its XSAVE copies from CPUID 0xD (0x240 bytes) — an
+        // inconsistent "leaf 1 XSAVE=0 but leaf 0xD present" made it copy 0x240 bytes into an
+        // 0xf80 task_struct and zero the adjacent task's `stack` (the kthread NULL-deref bug).
+        ent(0xd, 0, 0x3, 0x340, 0x340, 0),
+        ent(0xd, 1, 0x7, 0x340, 0, 0),
+        ent(0xd, 2, 0x100, 0x240, 0, 0),
+        ent(0xd, 3, 0, 0, 0, 0),
         ent(0x15, 0, 1, 2000, 1_000_000, 0),
         ent(0x16, 0, 2000, 2000, 100, 0),
         ent(0x8000_0000, 0, 0x8000_0008, 0, 0, 0),
@@ -187,11 +193,14 @@ impl Vm for TcgX86Vm {
         }
         let dest = ((addr >> 12) & 0xff) as u8;
         let trigger = (data >> 15) & 1 != 0;
-        let lv = self.shared.lapics.lock().unwrap_or_else(|e| e.into_inner());
-        for l in lv.iter() {
-            let mut g = l.lock().unwrap_or_else(|e| e.into_inner());
-            if g.id == dest {
-                g.set_irr(vector, trigger);
+        // Raise the vector in the IRR of the *CPU's own* LAPIC (the one `X86Cpu::try_interrupt`
+        // reads). `shared.lapics` is only a mirror used for vCPU bookkeeping; a separate copy
+        // here would silently drop every MSI (PIT/PIC/IOAPIC timer ticks included).
+        let vc = self.shared.vcpus.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (_, c) in vc.iter() {
+            let mut cpu = c.lock().unwrap_or_else(|e| e.into_inner());
+            if cpu.lapic.id == dest {
+                cpu.lapic.set_irr(vector, trigger);
             }
         }
         Ok(())
@@ -233,56 +242,47 @@ pub struct TcgX86Vcpu {
 
 impl TcgX86Vcpu {
     fn deliver_ipi(&self, ipi: Ipi) {
-        let lv = self.shared.lapics.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        for l in lv {
-            let mut g = l.lock().unwrap_or_else(|e| e.into_inner());
+        // Deliver into each target vCPU's own `X86Cpu::lapic` (the copy `try_interrupt` reads).
+        let vc = self.shared.vcpus.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (_, c) in vc.iter() {
+            let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
             let hit = match ipi.shorthand {
-                1 => g.id == self.id as u8,
+                1 => g.lapic.id == self.id as u8,
                 2 => true,
-                3 => g.id != self.id as u8,
-                _ => g.id == ipi.dest,
+                3 => g.lapic.id != self.id as u8,
+                _ => g.lapic.id == ipi.dest,
             };
             if !hit {
                 continue;
             }
             match ipi.delivery {
-                0 | 1 => g.set_irr(ipi.vector, false),
+                0 | 1 => g.lapic.set_irr(ipi.vector, false),
                 4 => g.nmi_pending = true,
                 5 => {
                     if ipi.level {
                         g.boot_state = BootState::WaitForSipi;
                         g.start_eip = 0;
-                        drop(g);
                         // Reset the target vCPU to its reset vector state.
-                        let vc = self.shared.vcpus.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some((_, c)) = vc.iter().find(|(vid, _)| *vid as u8 == ipi.dest) {
-                            let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
-                            c.rip = 0xfff0;
-                            c.cs.base = 0xffff_0000;
-                            c.cs.attr = 0x9b;
-                            c.cs_sel = 0xf000;
-                            c.cr0 = 0x6000_0010;
-                            c.efer = 0;
-                            c.rflags = 2;
-                        }
+                        g.rip = 0xfff0;
+                        g.cs.base = 0xffff_0000;
+                        g.cs.attr = 0x9b;
+                        g.cs_sel = 0xf000;
+                        g.cr0 = 0x6000_0010;
+                        g.efer = 0;
+                        g.rflags = 2;
                     }
                 }
                 6 => {
                     let eip = (ipi.vector as u64) << 12;
                     g.boot_state = BootState::Running;
                     g.start_eip = eip;
-                    drop(g);
-                    let vc = self.shared.vcpus.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some((_, c)) = vc.iter().find(|(vid, _)| *vid as u8 == ipi.dest) {
-                        let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
-                        c.rip = 0;
-                        c.cs.base = eip;
-                        c.cs.attr = 0x9b; // 16-bit real mode code
-                        c.cs_sel = ((ipi.vector as u16) << 8) & 0xffff;
-                        c.cr0 &= !(crate::arch::x86_64::tcg::cpu::CR0_PE | crate::arch::x86_64::tcg::cpu::CR0_PG);
-                        c.efer &= !(crate::arch::x86_64::tcg::cpu::EFER_LME | crate::arch::x86_64::tcg::cpu::EFER_LMA);
-                        c.rflags = 2;
-                    }
+                    g.rip = 0;
+                    g.cs.base = eip;
+                    g.cs.attr = 0x9b; // 16-bit real mode code
+                    g.cs_sel = ((ipi.vector as u16) << 8) & 0xffff;
+                    g.cr0 &= !(crate::arch::x86_64::tcg::cpu::CR0_PE | crate::arch::x86_64::tcg::cpu::CR0_PG);
+                    g.efer &= !(crate::arch::x86_64::tcg::cpu::EFER_LME | crate::arch::x86_64::tcg::cpu::EFER_LMA);
+                    g.rflags = 2;
                 }
                 _ => {}
             }
@@ -507,10 +507,9 @@ impl X86VcpuState for TcgX86Vcpu {
         Ok(self.cpu.lock().unwrap_or_else(|e| e.into_inner()).xcr0)
     }
     fn set_xcr0(&mut self, value: u64) -> Result<(), HvError> {
-        // XSAVE/OSXSAVE/AVX are not advertised; keep XCR0 at 0 so the guest stays on the legacy
-        // FXSAVE layout that the interpreter models.
-        let _ = value;
-        self.cpu.lock().unwrap_or_else(|e| e.into_inner()).xcr0 = 0;
+        // XCR0 may only enable x87 + SSE (bits 0..1): AVX is not advertised (leaf 1 ECX[28]=0 and
+        // leaf 0xD/2 reports a YMM component that cannot be enabled), so clamp to 0x3.
+        self.cpu.lock().unwrap_or_else(|e| e.into_inner()).xcr0 = value & 0x3;
         Ok(())
     }
     fn get_mp_state(&mut self) -> Result<u32, HvError> {
@@ -524,8 +523,38 @@ impl X86VcpuState for TcgX86Vcpu {
         Ok(())
     }
     fn set_cpuid(&mut self, entries: &[CpuidEntry]) -> Result<(), HvError> {
-        self.cpuid_table = entries.to_vec();
-        self.cpu.lock().unwrap_or_else(|e| e.into_inner()).cpuid = entries.to_vec();
+        // The shared CPU model builder (cpumodel.rs) emits qemu Skylake's XCR0=7 layout
+        // (x87|SSE|AVX, 0x340 bytes) for the KVM backends. The TCG interpreter does not model
+        // AVX/YMM (leaf 1 ECX[28]=0, XCR0 clamped to 0x3), so the kernel's enabled xstate set is
+        // x87+SSE = 0x240 bytes while EBX advertises 0x340 -> "XSAVE consistency problem:
+        // size 576 != kernel_size 832" -> XSAVE disabled -> legacy 0x240 memset into the 0xf80
+        // task_struct -> adjacent task->stack corruption (kthread NULL deref). Rewrite leaf 0xD
+        // to the self-consistent x87|SSE-only layout the interpreter actually supports.
+        let mut v = entries.to_vec();
+        if v.iter().any(|e| e.function == 0xd) {
+            v.retain(|e| e.function != 0xd);
+            let mut mk = |sub: u32, eax: u32, ebx: u32, ecx: u32, edx: u32| {
+                let mut e = CpuidEntry::default();
+                e.function = 0xd;
+                e.index = sub;
+                e.flags = 1;
+                e.eax = eax;
+                e.ebx = ebx;
+                e.ecx = ecx;
+                e.edx = edx;
+                e
+            };
+            // 0xD/0: XCR0 supported = x87|SSE (0x3); max size = size with XCR0=3 = 0x240.
+            // 0xD/1: XSAVEOPT(0)|XSAVEC(1)|XGETBV1(2) available; EBX = size for XCR0=3.
+            // 0xD/2: no YMM component (EAX=0, EBX=0): AVX is not advertised.
+            v.push(mk(0, 0x3, 0x240, 0x240, 0));
+            v.push(mk(1, 0x7, 0x240, 0, 0));
+            v.push(mk(2, 0, 0, 0, 0));
+            v.push(mk(3, 0, 0, 0, 0));
+            v.sort_by_key(|e| (e.function, e.index));
+        }
+        self.cpuid_table = v.clone();
+        self.cpu.lock().unwrap_or_else(|e| e.into_inner()).cpuid = v;
         Ok(())
     }
     fn get_tsc_khz(&mut self) -> Result<u32, HvError> {

@@ -129,6 +129,15 @@ pub enum PendingIo {
     MmioWrite { addr: u64, size: usize },
 }
 
+/// Host monotonic clock used for the LAPIC timer when the LAPIC page is accessed directly by
+/// the interpreter (the same clock as the backend's `now_ns()`).
+fn bus_now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
 /// The bus the CPU executes against: guest RAM plus a latch for the I/O access in flight.
 pub struct Bus {
     pub ram: *mut u8,
@@ -381,7 +390,7 @@ impl X86Cpu {
             cr4: 0,
             cr8: 0,
             efer: 0,
-            xcr0: 0,
+            xcr0: 1,
             msr: MsrState {
                 pat: 0x0007_0406_0007_0406,
                 mtrr_cap: 0x508,
@@ -680,6 +689,29 @@ impl X86Cpu {
         Ok(d.base.wrapping_add(off))
     }
 
+    /// The local APIC page (`apic_base & !0xFFF .. +0x1000`). The interpreter services it
+    /// directly against `self.lapic` (xAPIC MMIO) instead of bouncing it out as an MMIO exit:
+    /// nothing in the shared `Devices` model owns the LAPIC page, so an exit would read back
+    /// 0xff / drop writes and the guest could never program its LVT timer or receive IPIs.
+    fn apic_mmio_offset(&self, pa: u64) -> Option<u32> {
+        let base = self.lapic.apic_base & !0xFFF;
+        // The LAPIC page is only decoded while APICBASE.EN (bit 11) is set; a disabled LAPIC
+        // behaves like absent memory (MMIO exit -> 0xff / dropped write).
+        if self.lapic.apic_base & (1 << 11) == 0 {
+            return None;
+        }
+        if pa >= base && pa < base + 0x1000 {
+            Some((pa - base) as u32)
+        } else {
+            None
+        }
+    }
+
+    /// Advance the LAPIC timer to `now_ns` and return true when it raised an interrupt into IRR.
+    pub fn tick_lapic_timer(&mut self, now_ns: u64) -> bool {
+        self.lapic.advance_timer(now_ns)
+    }
+
     pub fn read_linear(&mut self, bus: &mut Bus, va: u64, size: usize) -> Result<u64, Stop> {
         let pa = match self.translate(bus, va, false, false) {
             Ok(p) => p,
@@ -688,6 +720,13 @@ impl X86Cpu {
                 return Err(Stop::Exception { vector: v, error_code: Some(e) });
             }
         };
+        if let Some(off) = self.apic_mmio_offset(pa) {
+            let now = bus_now_ns();
+            let v = self.lapic.read(off, now);
+            let shift = (off & 3) * 8;
+            let mask = if size >= 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
+            return Ok(((v as u64) >> shift) & mask);
+        }
         bus.read_phys(pa, size)
     }
 
@@ -699,6 +738,24 @@ impl X86Cpu {
                 return Err(Stop::Exception { vector: v, error_code: Some(e) });
             }
         };
+        if let Some(off) = self.apic_mmio_offset(pa) {
+            let now = bus_now_ns();
+            // A partial-width write (byte/word) updates just that lane of the 32-bit register;
+            // the xAPIC register file is 16-byte aligned, so merge into the current value.
+            let cur = if size < 4 { self.lapic.read(off & !3, now) } else { 0 };
+            let shift = (off & 3) * 8;
+            let mask: u64 = if size >= 4 { 0xffff_ffff } else { (1u64 << (size * 8)) - 1 };
+            let merged = if size < 4 {
+                let keep = !(mask << shift);
+                ((cur as u64 & keep) | ((val & mask) << shift)) as u32
+            } else {
+                val as u32
+            };
+            if let Some(ipi) = self.lapic.write(off & !3, merged, now) {
+                self.last_ipi = Some(ipi);
+            }
+            return Ok(());
+        }
         bus.write_phys(pa, size, val)
     }
 
@@ -1059,9 +1116,14 @@ impl X86Cpu {
             Some(e) => {
                 let mut ecx = e.ecx;
                 if leaf == 1 {
-                    // No XSAVE/OSXSAVE/AVX are modeled: keep bits 26..28 clear regardless of CR4
-                    // so feature probing stays consistent with the absence of leaf 0xD.
-                    ecx &= !((1 << 26) | (1 << 27) | (1 << 28));
+                    // OSXSAVE mirrors CR4.OSXSAVE; XSAVE is statically set (leaf 0xD is present);
+                    // AVX (28) stays clear (XCR0 only allows x87+SSE).
+                    ecx &= !(1 << 28);
+                    if self.cr4 & CR4_OSXSAVE != 0 {
+                        ecx |= 1 << 27;
+                    } else {
+                        ecx &= !(1 << 27);
+                    }
                 }
                 [e.eax, e.ebx, ecx, e.edx]
             }
