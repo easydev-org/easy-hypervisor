@@ -1,8 +1,8 @@
-# develop.md — 交接文档（easy-hypervisor / `feat/aarch64`）
+# Develop.md — easy-hypervisor（`feat/aarch64` 分支）开发者指南
 
 > 更新时间：2026-12-29 01:52 UTC
-> 分支：`feat/aarch64`，最新提交 `0936a7f`（已推送到 `origin`）。
-> 本文件给接手的同事：说明仓库现状、目标、各阶段进度、当前阻塞/在调问题、如何本地复现与验证、以及下一步建议。
+> 分支：`feat/aarch64`，最新提交 `0936a7f`（已推送到 `origin`；本文件随后以 `08b8c43` 加入）。
+> 本文件写给该仓库/分支的开发者：说明仓库现状、目标、各阶段进度、当前阻塞/在调问题、如何本地复现与验证、以及下一步建议。
 
 ## 1. 仓库与分支情况
 
@@ -72,7 +72,7 @@
 - 验证（在 arm64 宿主/`qemu-aarch64` 上通过）：`jit_arm64` 11 单测；`jit_check`；`jit_fuzz --ignored`（40000+60000 随机指令零差异）；`jit_step_diff` 50k/300k；`jit_kernel_diff` 100k 全过。
 - 本地运行 ARM64 单测：`export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc`，`qemu-aarch64 -L /usr/aarch64-linux-gnu <test-bin> --test-threads=1`。
 
-## 4. 进行中的工作（交接重点）
+## 4. 进行中的工作（重点）
 
 ### 4.1 HVF-x86 后端 + macOS CI（`hv-hvf-boot.yml`）
 
