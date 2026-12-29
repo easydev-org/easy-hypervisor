@@ -497,7 +497,7 @@ impl X86Cpu {
         self.translate_32(bus, va, write, fetch)
     }
 
-    fn pf(&self, va: u64, write: bool, fetch: bool, present: bool, rsvd: bool, user: bool) -> (u8, u64) {
+    fn pf(&self, va: u64, write: bool, fetch: bool, present: bool, rsvd: bool, _user: bool) -> (u8, u64) {
         let mut e = 0u64;
         if present {
             e |= 1;
@@ -505,7 +505,10 @@ impl X86Cpu {
         if write {
             e |= 2;
         }
-        if user {
+        // U/S (bit 2) is 1 when the faulting access was made at CPL=3. Linux's do_user_addr_fault
+        // and the oops handler both branch on it: reporting a user-mode #PF as supervisor turns a
+        // demand-paging fault (or a user protection fault) into an unrecoverable kernel oops.
+        if self.cs_sel & 3 == 3 {
             e |= 4;
         }
         if rsvd {
@@ -848,8 +851,18 @@ impl X86Cpu {
         // (the VMCS-style layout used by Descr / Segment).
         let access = ((lo >> 40) & 0xff) as u32;
         let flags = ((lo >> 52) & 0xf) as u32;
-        let base = ((lo >> 16) & 0xffff) | ((lo & 0xff00_0000_0000_0000) >> 32) | (((lo >> 32) & 0xff) << 16);
+        let mut base = ((lo >> 16) & 0xffff) | ((lo & 0xff00_0000_0000_0000) >> 32) | (((lo >> 32) & 0xff) << 16);
         let limit = ((lo & 0xffff) | (((lo >> 48) & 0xf) << 16)) as u32;
+        // System descriptors (TSS/LDT, type bit 4 = 0 in the access byte: S=0) are 16 bytes in
+        // 64-bit mode; the high 8 bytes carry base[63:32] in bits 32..63. Without this the TSS
+        // base decoded as 0x3000 (low bits only) so TSS.RSP0 read garbage/0 and the CPL3->0
+        // interrupt frame was pushed to RSP=0.
+        let is_system = access & 0x10 == 0;
+        if is_system && off + 15 <= tlimit + 1 {
+            if let Some(hi) = self.read_lin_u64(bus, tbase + off + 8) {
+                base |= (hi & 0xffff_ffff) << 32;
+            }
+        }
         let g = flags & 8 != 0;
         let real_limit = if g { (limit << 12) | 0xfff } else { limit };
         let dattr = access | 0x100 | (flags << 12);
@@ -1023,6 +1036,31 @@ impl X86Cpu {
             // Linux's pt_regs layout and entry code rely on the full 5-word frame.
             let old_rsp = self.regs[RSP];
             let old_ss = self.ss_sel;
+            // Privilege switch (CPL3 -> CPL0): the hardware switches to the kernel stack from
+            // TSS.RSP0 before pushing the frame. Without this a syscall/exception taken from
+            // user mode would push the frame onto the user stack (and with PTI/user CR3 it would
+            // fault while writing the kernel frame).
+            let from_cpl = self.cs_sel & 3;
+            let to_cpl = gate.selector & 3;
+            if to_cpl < from_cpl {
+                // 64-bit TSS: RSP0 is a 64-bit field at offset 4 (low dword at +4, high dword at +8).
+                // TSS lives in the cpu_entry_area (linear address, mapped in both the kernel and the
+                // PTI user page tables), so translate it through the current CR3 like the hardware.
+                let rsp0 = if self.tr.base != 0 {
+                    let lo = self.read_lin_u64(bus, self.tr.base + 4).unwrap_or(0) & 0xffff_ffff;
+                    let hi = self.read_lin_u64(bus, self.tr.base + 8).unwrap_or(0) & 0xffff_ffff;
+                    lo | (hi << 32)
+                } else {
+                    0
+                };
+                if crate::envcfg::flag("EHYP_X86_TCG_TRACE") && rsp0 == 0 {
+                    eprintln!("[x86-tcg] cpl switch: rsp0=0 tr_base={:#x} tr_attr={:#x} vec={}", self.tr.base, self.tr.attr, vector);
+                }
+                self.regs[RSP] = rsp0;
+                // In long mode SS is reloaded with the null selector (base 0, flat).
+                self.ss_sel = 0;
+                self.ss = Descr { base: 0, limit: 0, attr: 0x10000 | 0x0093 };
+            }
             self.push(bus, old_ss as u64)?;
             self.push(bus, old_rsp)?;
             self.push(bus, self.rflags)?;

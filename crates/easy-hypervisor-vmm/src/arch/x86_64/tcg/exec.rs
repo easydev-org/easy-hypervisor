@@ -1422,7 +1422,7 @@ impl<'a> Exec<'a> {
             _ => {
                 // Unsupported instruction: #UD at the current RIP.
                 if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
-                    eprintln!("[x86-tcg] UD op={:#x} rip={:#x} rex={:#x} p66={} rep={:#x}", op, self.cpu.rip, p.rex, p.p66, p.rep);
+                    eprintln!("[x86-tcg] UD op={:#x} rip={:#x} rex={:#x} p66={} rep={:#x} cs_sel={:#x} cs_attr={:#x} efer={:#x} cr0={:#x}", op, self.cpu.rip, p.rex, p.p66, p.rep, self.cpu.cs_sel, self.cpu.cs.attr, self.cpu.efer, self.cpu.cr0);
                     let mut bytes = String::new();
                     for i in -24i64..24 {
                         let a = self.cpu.rip.wrapping_add(i as u64);
@@ -2437,9 +2437,6 @@ impl<'a> Exec<'a> {
             0x57 => {
                 // XORPS/XORPD
                 let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
-                if va.is_some() {
-                    let _ = self.cpu.read_linear(self.bus, va.unwrap(), 16);
-                }
                 let src = self.read_xmm(va, rm)?;
                 let dst = self.xmm_get(reg);
                 self.xmm_set(reg, dst ^ src);
@@ -2455,15 +2452,259 @@ impl<'a> Exec<'a> {
                 Ok(StepDone::Done)
             }
             0x6e | 0x7e => {
-                // MOVD/MOVQ xmm, r/m
+                // MOVD/MOVQ xmm, r/m (66 0F 6E / 66 0F 7E) and the F3/F2 forms MOVQ (F3 0F 7E
+                // xmm, xmm/m64; 66 0F D6 xmm/m64, xmm).
                 let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
                 if op2 == 0x6e {
-                    let v = self.read_operand(va, rm, if p.p66 || p.rex & 8 != 0 { Sz::Q } else { Sz::D }, has_rex)?;
+                    let sz = if p.p66 || p.rex & 8 != 0 { Sz::Q } else { Sz::D };
+                    let v = self.read_operand(va, rm, sz, has_rex)?;
                     self.xmm_set(reg, v as u128);
+                } else if p.rep == 0xf3 && va.is_none() {
+                    // F3 0F 7E xmm1, xmm2/m64: move low qword, zero upper.
+                    let v = self.read_xmm(va, rm)?;
+                    self.xmm_set(reg, v & u64::MAX as u128);
                 } else {
                     let v = self.read_xmm(va, rm)?;
                     self.write_operand(va, rm, Sz::Q, v as u64, has_rex)?;
                 }
+                Ok(StepDone::Done)
+            }
+            0xd6 => {
+                // 66 0F D6: MOVQ xmm/m64, xmm
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let v = self.xmm_get(reg) as u64;
+                self.write_operand(va, rm, Sz::Q, v, has_rex)?;
+                Ok(StepDone::Done)
+            }
+            // SSE2 integer unpack/shuffle: 66 0F 60..6F and 66 0F 70..76.
+            // musl's memcpy/string routines use PUNPCKLQDQ (66 0F 6C), PUNPCKHQDQ (6D),
+            // PUNPCKLBW/WD/DQ, PUNPCKHBW/WD/DQ, PSHUFD (70), PCMPEQ*/PSRLDQ/PSLLDQ.
+            0x60..=0x6d => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_xmm(va, rm)?;
+                let dst = self.xmm_get(reg);
+                let r = match op2 {
+                    0x60 => { // PUNPCKLBW
+                        let mut out = 0u128;
+                        for i in 0..8 {
+                            out |= ((dst >> (8 * i)) & 0xff) << (16 * i);
+                            out |= ((src >> (8 * i)) & 0xff) << (16 * i + 8);
+                        }
+                        out
+                    }
+                    0x61 => { // PUNPCKLWD
+                        let mut out = 0u128;
+                        for i in 0..4 {
+                            out |= ((dst >> (16 * i)) & 0xffff) << (32 * i);
+                            out |= ((src >> (16 * i)) & 0xffff) << (32 * i + 16);
+                        }
+                        out
+                    }
+                    0x62 => { // PUNPCKLDQ
+                        ((dst & 0xffff_ffff) as u128) | (((src & 0xffff_ffff) as u128) << 32)
+                            | (((dst >> 32) & 0xffff_ffff) as u128) << 64
+                            | (((src >> 32) & 0xffff_ffff) as u128) << 96
+                    }
+                    0x63 => { // PACKSSWB (rare; approximate with packuswb semantics for signed)
+                        let mut out = 0u128;
+                        for i in 0..8 {
+                            let a = ((dst >> (16 * i)) & 0xffff) as i16;
+                            let b = ((src >> (16 * i)) & 0xffff) as i16;
+                            out |= ((a.clamp(-128, 127) as i8 as u8) as u128) << (8 * i);
+                            out |= ((b.clamp(-128, 127) as i8 as u8) as u128) << (8 * (i + 8));
+                        }
+                        out
+                    }
+                    0x64 => { // PCMPGTB
+                        let mut out = 0u128;
+                        for i in 0..16 {
+                            let a = ((dst >> (8 * i)) & 0xff) as i8;
+                            let b = ((src >> (8 * i)) & 0xff) as i8;
+                            if a > b { out |= 0xffu128 << (8 * i); }
+                        }
+                        out
+                    }
+                    0x65 => { // PCMPGTW
+                        let mut out = 0u128;
+                        for i in 0..8 {
+                            let a = ((dst >> (16 * i)) & 0xffff) as i16;
+                            let b = ((src >> (16 * i)) & 0xffff) as i16;
+                            if a > b { out |= 0xffffu128 << (16 * i); }
+                        }
+                        out
+                    }
+                    0x66 => { // PCMPGTD
+                        let mut out = 0u128;
+                        for i in 0..4 {
+                            let a = ((dst >> (32 * i)) & 0xffff_ffff) as i32;
+                            let b = ((src >> (32 * i)) & 0xffff_ffff) as i32;
+                            if a > b { out |= 0xffff_ffffu128 << (32 * i); }
+                        }
+                        out
+                    }
+                    0x67 => { // PACKUSWB
+                        let mut out = 0u128;
+                        for i in 0..8 {
+                            let a = ((dst >> (16 * i)) & 0xffff) as i16;
+                            let b = ((src >> (16 * i)) & 0xffff) as i16;
+                            out |= ((a.clamp(0, 255) as u8) as u128) << (8 * i);
+                            out |= ((b.clamp(0, 255) as u8) as u128) << (8 * (i + 8));
+                        }
+                        out
+                    }
+                    0x68 => { // PUNPCKHBW
+                        let mut out = 0u128;
+                        for i in 0..8 {
+                            out |= ((dst >> (8 * (i + 8))) & 0xff) << (16 * i);
+                            out |= ((src >> (8 * (i + 8))) & 0xff) << (16 * i + 8);
+                        }
+                        out
+                    }
+                    0x69 => { // PUNPCKHWD
+                        let mut out = 0u128;
+                        for i in 0..4 {
+                            out |= ((dst >> (16 * (i + 4))) & 0xffff) << (32 * i);
+                            out |= ((src >> (16 * (i + 4))) & 0xffff) << (32 * i + 16);
+                        }
+                        out
+                    }
+                    0x6a => { // PUNPCKHDQ
+                        let mut out = 0u128;
+                        for i in 0..2 {
+                            out |= ((dst >> (32 * (i + 2))) & 0xffff_ffff) << (64 * i);
+                            out |= ((src >> (32 * (i + 2))) & 0xffff_ffff) << (64 * i + 32);
+                        }
+                        out
+                    }
+                    0x6b => { // PACKSSDW
+                        let mut out = 0u128;
+                        for i in 0..4 {
+                            let a = ((dst >> (32 * i)) & 0xffff_ffff) as i32;
+                            let b = ((src >> (32 * i)) & 0xffff_ffff) as i32;
+                            out |= ((a.clamp(-32768, 32767) as i16 as u16) as u128) << (16 * i);
+                            out |= ((b.clamp(-32768, 32767) as i16 as u16) as u128) << (16 * (i + 4));
+                        }
+                        out
+                    }
+                    0x6c => { // PUNPCKLQDQ
+                        (dst & u64::MAX as u128) | ((src & u64::MAX as u128) << 64)
+                    }
+                    0x6d => { // PUNPCKHQDQ
+                        ((dst >> 64) & u64::MAX as u128) | (((src >> 64) & u64::MAX as u128) << 64)
+                    }
+                    _ => dst,
+                };
+                self.xmm_set(reg, r);
+                Ok(StepDone::Done)
+            }
+            0x70 => {
+                // 66 0F 70: PSHUFD xmm, xmm/m128, imm8
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let imm = self.fetch8()?;
+                let src = self.read_xmm(va, rm)?;
+                let mut out = 0u128;
+                for i in 0..4 {
+                    let sel = ((imm >> (2 * i)) & 3) as u32;
+                    out |= (((src >> (32 * sel)) & 0xffff_ffff) as u128) << (32 * i);
+                }
+                self.xmm_set(reg, out);
+                Ok(StepDone::Done)
+            }
+            0x71 | 0x72 | 0x73 => {
+                // 66 0F 71/72/73: PSRLW/PSRAW/PSLLW/D/Q/DQ xmm, imm8 (reg field selects op).
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let _ = va;
+                let imm = self.fetch8()? as u32;
+                let v = self.xmm_get(rm);
+                let r = match (op2, reg & 7) {
+                    (0x71, 2) => { // PSRLW
+                        let n = imm.min(16);
+                        let mut o = 0u128;
+                        for i in 0..8 { o |= (((v >> (16 * i)) as u16 >> n) as u128) << (16 * i); }
+                        o
+                    }
+                    (0x71, 4) => { // PSRAW
+                        let n = imm.min(16);
+                        let mut o = 0u128;
+                        for i in 0..8 { o |= ((((v >> (16 * i)) as u16 as i16) >> n) as u16 as u128) << (16 * i); }
+                        o
+                    }
+                    (0x71, 6) => { // PSLLW
+                        let n = imm.min(16);
+                        let mut o = 0u128;
+                        for i in 0..8 { let x = ((v >> (16 * i)) as u16) << n; o |= (x as u128) << (16 * i); }
+                        o
+                    }
+                    (0x72, 2) => { // PSRLD
+                        let n = imm.min(32);
+                        let mut o = 0u128;
+                        for i in 0..4 { o |= (((v >> (32 * i)) as u32 >> n) as u128) << (32 * i); }
+                        o
+                    }
+                    (0x72, 4) => { // PSRAD
+                        let n = imm.min(32);
+                        let mut o = 0u128;
+                        for i in 0..4 { o |= ((((v >> (32 * i)) as u32 as i32) >> n) as u32 as u128) << (32 * i); }
+                        o
+                    }
+                    (0x72, 6) => { // PSLLD
+                        let n = imm.min(32);
+                        let mut o = 0u128;
+                        for i in 0..4 { let x = ((v >> (32 * i)) as u32) << n; o |= (x as u128) << (32 * i); }
+                        o
+                    }
+                    (0x73, 2) => { // PSRLQ
+                        let n = imm.min(64);
+                        let mut o = 0u128;
+                        for i in 0..2 { o |= (((v >> (64 * i)) as u64 >> n) as u128) << (64 * i); }
+                        o
+                    }
+                    (0x73, 3) => { // PSRLDQ
+                        let n = (imm.min(16) * 8) as u32;
+                        if n >= 128 { 0 } else { v >> n }
+                    }
+                    (0x73, 6) => { // PSLLQ
+                        let n = imm.min(64);
+                        let mut o = 0u128;
+                        for i in 0..2 { let x = ((v >> (64 * i)) as u64) << n; o |= (x as u128) << (64 * i); }
+                        o
+                    }
+                    (0x73, 7) => { // PSLLDQ
+                        let n = (imm.min(16) * 8) as u32;
+                        if n >= 128 { 0 } else { v << n }
+                    }
+                    _ => v,
+                };
+                self.xmm_set(rm, r);
+                Ok(StepDone::Done)
+            }
+            // 66 0F 74/75/76: PCMPEQB/W/D; 66 0F DB: PAND; 66 0F DF: PANDN; 66 0F EB: POR.
+            0x74 | 0x75 | 0x76 => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_xmm(va, rm)?;
+                let dst = self.xmm_get(reg);
+                let mut out = 0u128;
+                let width = match op2 { 0x74 => 8, 0x75 => 16, _ => 32 };
+                let count = 128 / width;
+                let mask = if width == 32 { 0xffff_ffffu128 } else { (1u128 << width) - 1 };
+                for i in 0..count {
+                    let a = (dst >> (width * i)) & mask;
+                    let b = (src >> (width * i)) & mask;
+                    if a == b { out |= mask << (width * i); }
+                }
+                self.xmm_set(reg, out);
+                Ok(StepDone::Done)
+            }
+            0xdb | 0xdf | 0xeb => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_xmm(va, rm)?;
+                let dst = self.xmm_get(reg);
+                let r = match op2 {
+                    0xdb => dst & src,
+                    0xdf => !dst & src,
+                    _ => dst | src,
+                };
+                self.xmm_set(reg, r);
                 Ok(StepDone::Done)
             }
             // Unsupported 0F opcode: #UD
@@ -2622,6 +2863,7 @@ impl<'a> Exec<'a> {
     }
 
     fn read_xmm(&mut self, va: Option<u64>, rm: u8) -> Result<u128, Stop> {
+        let va = self.fix_va(va);
         match va {
             None => Ok(self.xmm_get(rm)),
             Some(a) => {
@@ -2633,6 +2875,7 @@ impl<'a> Exec<'a> {
     }
 
     fn write_xmm(&mut self, va: Option<u64>, rm: u8, v: u128) -> Result<(), Stop> {
+        let va = self.fix_va(va);
         match va {
             None => {
                 self.xmm_set(rm, v);
@@ -2686,7 +2929,10 @@ impl<'a> Exec<'a> {
         self.cpu.cs_sel = cs_sel;
         self.cpu.cs.base = 0;
         self.cpu.cs.limit = 0xffff;
-        self.cpu.cs.attr = 0x0a9b;
+        // 64-bit code segment: access 0x9b | 0x100 (present flag) | L bit (1<<13 = 0x2000).
+        // Without L, is_64() is false after SYSCALL: the prefix decoder stops treating 0x40..0x4F
+        // as REX and the first REX-prefixed instruction of entry_SYSCALL_64 raises #UD.
+        self.cpu.cs.attr = 0x2a9b;
         self.cpu.ss_sel = ss_sel;
         self.cpu.ss.base = 0;
         self.cpu.ss.limit = 0xffff;
@@ -2698,16 +2944,23 @@ impl<'a> Exec<'a> {
 
     fn do_sysret(&mut self) {
         let star = self.cpu.msr.star;
-        let is64 = self.long() && self.cpu.cs.attr & (1 << 13) != 0;
+        let is64 = self.long();
+        // Architectural SYSRET selector arithmetic (Intel SDM): in 64-bit mode
+        //   CS = (STAR[63:48] + 16) | 3,  SS = (STAR[63:48] + 8) | 3
+        // Linux puts __USER32_CS (0x23) in STAR[63:48], so this yields CS=0x33, SS=0x2b
+        // (the 64-bit user code/data selectors). The old code used STAR[63:48] | 3 directly,
+        // i.e. returned to selector 0x23 (32-bit compatibility code segment): after SYSRET the
+        // CPU was in compat mode, the interpreter's REX-prefix check (is_64) failed, and the
+        // first `48 ...` instruction in musl raised #UD.
+        let base = ((star >> 48) & 0xffff) as u16;
         let (cs_sel, ss_sel) = if is64 {
-            let cs = ((star >> 48) & 0xffff) as u16 | 3;
-            (cs, (cs & !3) + 8 | 3)
+            (base.wrapping_add(16) | 3, base.wrapping_add(8) | 3)
         } else {
-            let cs = ((star >> 48) & 0xffff) as u16 | 3;
-            (cs, ((star >> 48) & 0xffff) as u16)
+            (base | 3, base)
         };
         self.cpu.cs_sel = cs_sel;
-        self.cpu.cs.attr = if is64 { 0x0afb } else { 0x0cfb };
+        // 64-bit user CS: access 0xfb (DPL3 code) + L bit (1<<13 = 0x2000) -> 0x2afb.
+        self.cpu.cs.attr = if is64 { 0x2afb } else { 0x0cfb };
         self.cpu.cs.base = 0;
         self.cpu.cs.limit = 0xffff;
         self.cpu.ss_sel = ss_sel;
