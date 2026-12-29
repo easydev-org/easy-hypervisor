@@ -30,11 +30,15 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     echo "[smoke $(date -u +%H:%M:%S)] waiting... serial=$([ -f "$SERIAL" ] && wc -c < "$SERIAL" || echo none) err=$([ -f "$ERR" ] && wc -l < "$ERR" || echo none)"
   fi
   if [ -f "$SERIAL" ]; then
-    if [ -n "$BAD" ] && LC_ALL=C grep -aqE "$BAD" "$SERIAL"; then
+    # Bound the bytes read: the guest keeps appending to serial.log (a panic loop can grow it
+    # forever), and a plain `grep file` reads to EOF -> never returns -> the polling loop never
+    # reaches its deadline check (observed: the CI step hung 50+ minutes and the runner lost
+    # communication). `head -c` gives grep a bounded, finite input.
+    if [ -n "$BAD" ] && head -c 2000000 "$SERIAL" | LC_ALL=C grep -aqE -- "$BAD"; then
       bad=1
       break
     fi
-    if LC_ALL=C grep -aqE "$MARKER" "$SERIAL"; then
+    if head -c 2000000 "$SERIAL" | LC_ALL=C grep -aqE -- "$MARKER"; then
       found=1
       break
     fi
@@ -58,7 +62,7 @@ echo "--- run.err (tail) ---"
 tail -60 "$ERR" 2>/dev/null || true
 echo "--- serial (filtered, tail) ---"
 if [ -f "$SERIAL" ]; then
-  tr -d '\000' <"$SERIAL" | sed 's/\x1b\[[0-9;?=]*[A-Za-z]//g' | tail -60 || true
+  head -c 2000000 "$SERIAL" | tr -d '\000' | sed 's/\x1b\[[0-9;?=]*[A-Za-z]//g' | tail -60 || true
 else
   echo "(no serial.log)"
 fi
