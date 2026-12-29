@@ -168,12 +168,15 @@ impl Bus {
     }
 
     pub fn read_phys(&mut self, addr: u64, size: usize) -> Result<u64, Stop> {
-        match self.pending {
-            PendingIo::MmioRead { addr: pa, value, .. } if pa == addr => {
+        // Consume the pending latch on the replaying access (one-shot): leaving it set made every
+        // later read/write to the same address in the same 1024-step budget look "already
+        // serviced" and get dropped (MMIO), or return a stale value.
+        if let PendingIo::MmioRead { addr: pa, value, .. } = self.pending {
+            if pa == addr {
+                self.pending = PendingIo::None;
                 let mask = if size >= 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
                 return Ok(value & mask);
             }
-            _ => {}
         }
         if let Some(p) = self.host(addr) {
             if (addr as usize) + size <= self.len {
@@ -192,6 +195,7 @@ impl Bus {
     pub fn write_phys(&mut self, addr: u64, size: usize, val: u64) -> Result<(), Stop> {
         if let PendingIo::MmioWrite { addr: pa, .. } = self.pending {
             if pa == addr {
+                self.pending = PendingIo::None;
                 return Ok(());
             }
         }
@@ -211,6 +215,7 @@ impl Bus {
     pub fn pio_in(&mut self, port: u16, size: usize) -> Result<u64, Stop> {
         if let PendingIo::PioIn { port: p, size: s, value } = self.pending {
             if p == port && s == size {
+                self.pending = PendingIo::None;
                 return Ok(value);
             }
         }
@@ -220,8 +225,11 @@ impl Bus {
     }
 
     pub fn pio_out(&mut self, port: u16, size: usize, value: u64) -> Result<(), Stop> {
+        // One-shot: after the replaying OUT completes, the latch must clear, otherwise the next
+        // OUT to the same port (e.g. the next console byte on 0x3F8) is silently dropped.
         if let PendingIo::PioOut { port: p, .. } = self.pending {
             if p == port {
+                self.pending = PendingIo::None;
                 return Ok(());
             }
         }
