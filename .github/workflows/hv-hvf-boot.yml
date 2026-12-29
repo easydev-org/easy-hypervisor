@@ -279,13 +279,21 @@ jobs:
         timeout-minutes: 2
         run: |
           set -euo pipefail
-          ls -la guest
-          test -f guest/microvm-bzImage
-          test -f guest/initrd.cpio.gz
-          test -f guest/initrd-smp.cpio.gz
-          test -f guest/initrd-disk.cpio.gz
-          test -f guest/initrd-snap.cpio.gz
-          test -f guest/disk.img
+          # Use python (os.stat) instead of `ls -la guest`: on the hosted macOS runner `ls -la`
+          # on this directory stalled for 20+ minutes (no timeout fired; the run was cancelled by
+          # the next push). A plain stat/listdir completes immediately.
+          python3 - <<'PY'
+          import os, sys
+          need = ["microvm-bzImage", "initrd.cpio.gz", "initrd-smp.cpio.gz",
+                  "initrd-disk.cpio.gz", "initrd-snap.cpio.gz", "disk.img"]
+          entries = sorted(os.listdir("guest"))
+          print("guest:", entries)
+          missing = [f for f in need if not os.path.isfile(os.path.join("guest", f))]
+          if missing:
+              sys.exit("missing guest assets: %s" % missing)
+          for f in need:
+              print("  %-24s %d bytes" % (f, os.stat(os.path.join("guest", f)).st_size))
+          PY
 
       - name: boot microvm guest under HVF (base - serial + userspace)
         timeout-minutes: 5
