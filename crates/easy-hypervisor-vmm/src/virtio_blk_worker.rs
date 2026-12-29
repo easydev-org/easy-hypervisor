@@ -146,6 +146,7 @@ impl BlkWorker {
     pub fn set_geometry(&self, size: u16, desc: u64, avail: u64, used: u64, ready: bool) {
         self.set_geometry_packed(size, desc, avail, used, ready, false);
     }
+
     pub fn set_geometry_packed(&self, size: u16, desc: u64, avail: u64, used: u64, ready: bool, packed: bool) {
         {
             let mut g = self.shared.geom.lock().unwrap_or_else(|e| e.into_inner());
@@ -925,6 +926,24 @@ impl BackendProc {
     pub fn set_geometry(&self, size: u16, desc: u64, avail: u64, used: u64, ready: bool) {
         self.set_geometry_packed(size, desc, avail, used, ready, false);
     }
+    /// Phase G: hand an evio-blk volume fd to the child backend (`[0xFE, 1, id u32 LE]` + fd).
+    pub fn add_volume_fd(&self, id: u32, fd: RawFd, read_only: bool) {
+        let mut b = [0u8; 7];
+        b[0] = 0xFE;
+        b[1] = 1;
+        b[2] = read_only as u8;
+        b[3..7].copy_from_slice(&id.to_le_bytes());
+        let _ = crate::ipc_fd::send_fds(self.sock, &b, &[fd]);
+    }
+    /// Phase G: remove an evio-blk volume from the child backend (`[0xFE, 2, id u32 LE]`).
+    pub fn remove_volume_fd(&self, id: u32) {
+        let mut b = [0u8; 7];
+        b[0] = 0xFE;
+        b[1] = 2;
+        b[2] = 0;
+        b[3..7].copy_from_slice(&id.to_le_bytes());
+        let _ = crate::ipc_fd::send_fds(self.sock, &b, &[]);
+    }
     pub fn completion_signal(&self) -> crate::defer::EventSignal {
         self.completion.clone()
     }
@@ -1332,17 +1351,52 @@ pub fn run_backend_process() -> std::io::Result<()> {
         save_cursors: bool,
     }
     let geom = Arc::new(Mutex::new(ProcGeom { size: 0, desc: 0, avail: 0, used: 0, ready: false, packed: false, dirty: false, save_cursors: false }));
+    // Phase G: evio-blk volume table of the child (id -> (fd, read_only)), filled from the control
+    // socket by the geometry reader thread (the parent sends the volume fd with SCM_RIGHTS).
+    let vols = Arc::new(Mutex::new(Vec::<(u32, RawFd, bool)>::new()));
     // Geometry reader thread: reads datagrams from `sock`, updates `geom`, writes the kick eventfd.
     let geom_r = geom.clone();
+    let vols_r = vols.clone();
     let kick_fd = notify_fd;
     std::thread::Builder::new().name("blk-backend-ctl".into()).spawn(move || {
         let mut buf = vec![0u8; 128];
         loop {
-            let (n, _fds) = match crate::ipc_fd::recv_fds(sock, &mut buf) {
+            let (n, fds) = match crate::ipc_fd::recv_fds(sock, &mut buf) {
                 Ok(v) => v,
                 Err(_) => break,
             };
             if n == 0 || buf[0] == 0xFF { break; }
+            if n >= 7 && buf[0] == 0xFE {
+                let op = buf[1];
+                let ro = buf[2] != 0;
+                let id = u32::from_le_bytes([buf[3], buf[4], buf[5], buf[6]]);
+                let mut v = vols_r.lock().unwrap_or_else(|e| e.into_inner());
+                if op == 1 {
+                    if let Some(&fd) = fds.first() {
+                        v.retain(|(vid, old, _)| {
+                            if *vid == id {
+                                unsafe { libc::close(*old); }
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        v.push((id, fd, ro));
+                    }
+                } else if op == 2 {
+                    v.retain(|(vid, old, _)| {
+                        if *vid == id {
+                            unsafe { libc::close(*old); }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                let one = 1u64.to_ne_bytes();
+                unsafe { libc::write(kick_fd, one.as_ptr() as *const _, 8); }
+                continue;
+            }
             if n >= 38 {
                 let mut g = geom_r.lock().unwrap_or_else(|e| e.into_inner());
                 g.size = u16::from_le_bytes([buf[0], buf[1]]);
@@ -1359,7 +1413,6 @@ pub fn run_backend_process() -> std::io::Result<()> {
     })?;
     let mut ring = io_uring::IoUring::new(QUEUE_MAX as u32)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("blk-backend: io_uring: {e}")))?;
-    let empty_vols: Mutex<Vec<(u32, RawFd, bool)>> = Mutex::new(Vec::new());
     let mut q = Ring::new();
     let mut first = true;
     let mut inflight: Vec<(u16, u64, bool, u32, bool)> = Vec::new();
@@ -1406,7 +1459,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
                 continue;
             }
             if q.ready && q.has_pending(&*mem) {
-                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &empty_vols, ctrl.evio.load(Ordering::SeqCst) != 0);
+                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &vols, ctrl.evio.load(Ordering::SeqCst) != 0);
                 if posted {
                     ctrl.used_seq.fetch_add(1, Ordering::SeqCst);
                     let one = 1u64.to_ne_bytes();
@@ -1475,7 +1528,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
             }
             if !g.ready { continue; }
         }
-        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &empty_vols, ctrl.evio.load(Ordering::SeqCst) != 0);
+        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &vols, ctrl.evio.load(Ordering::SeqCst) != 0);
         if q.packed {
             let (a, aw, u, uw) = q.packed_cursors();
             ctrl.parked_avail_idx.store(a as u32, Ordering::SeqCst);

@@ -1187,12 +1187,17 @@ impl VirtioPciBlk {
         // The async io_uring worker routes volume requests by fd: register the volume fd in its
         // table when the worker is active (raw disks only; qcow2 volumes use the sync path).
         #[cfg(unix)]
-        if let (Some(w), Some(fd)) = (self.worker.as_ref(), disk.raw_fd()) {
-            w.shared
-                .vols
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((id, fd, read_only));
+        if let Some(fd) = disk.raw_fd() {
+            if let Some(w) = self.worker.as_ref() {
+                w.shared
+                    .vols
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((id, fd, read_only));
+            }
+            if let Some(p) = self.blk_proc.as_ref() {
+                p.add_volume_fd(id, fd, read_only);
+            }
         }
         self.volumes.insert(id, disk);
         if read_only {
@@ -1207,12 +1212,17 @@ impl VirtioPciBlk {
         let removed = self.volumes.remove(&id).is_some();
         if removed {
             #[cfg(unix)]
-            if let Some(w) = self.worker.as_ref() {
-                w.shared
-                    .vols
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|(vid, _, _)| *vid != id);
+            {
+                if let Some(w) = self.worker.as_ref() {
+                    w.shared
+                        .vols
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|(vid, _, _)| *vid != id);
+                }
+                if let Some(p) = self.blk_proc.as_ref() {
+                    p.remove_volume_fd(id);
+                }
             }
         }
         removed
