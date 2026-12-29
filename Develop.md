@@ -321,3 +321,22 @@ musl ld.so 能加载 busybox 并执行到相当深处（`EHYP_SMOKE_OK` 尚未�
 - next：用更小的 heap 压力测试用户程序定位哪条指令导致 musl malloc 元数据破坏
   （可疑：`bt r/m` 内存/寄存器、`cmov`、`imul`、`cdqe`、`movsxd`、移位），以及 SMP 的
   APIC 路径优化（BSP/AP 线程调度与 `wait_for_sipi` 轮询的 sleep 时间）。
+
+### 2026-12-29 14:55 追加：SSE 移动修复（f766a75）；长 echo 截断根因；virtio-mmio 仍未工作
+
+- `b0ceea0`：`rep_io` 在任意 `Err`（含 #PF）时也把剩余计数写回 RCX，修掉 REP 跨页缺页后重复写。
+- `f766a75`：`exec_sse_move` 宽度错误：
+  - F3/F2 `0F 11`（MOVSS/MOVSD store）写了 16 字节（应为 4/8 字节），破坏紧随其后的栈/缓冲区；
+  - F3 `0F 6F/7F`（MOVDQU）被当成标量 MOVSS，只合并低 32 位 → musl memcpy/memset 结果错乱；
+  - reg-reg MOVSS/MOVSD 现在合并低 lane 保留高位。
+  验证：`len16`/`v5`/`dbg3` initrd 的长 `echo > /dev/console` 完整输出（之前总在 3 字节后出现 2 字节垃圾+CRLF）。
+- **disk initrd 现状**：`/init` 完整运行并输出 `EHYP_BLK_FAIL no /dev/vda dev=`，kernel 没有枚举到
+  virtio-mmio 设备。原因：`m_disk.toml` 未设 `[acpi] tables = false`，create.rs 的
+  `acpi_off` 为 false，不自动追加 `virtio_mmio.device=` 提示；显式加 `[acpi] tables = false` 后
+  cmdline 出现 `virtio_mmio.device=512@0xfeb00000:5`，但依然没有 `/dev/vda`——说明 TCG 的
+  Bus/`Exit::MmioRead/Write` 对 virtio-mmio 区域的读写没有正确落到设备上（AHCI 等的 MMIO 也需
+  同样检查）。下一步：在 `run_disk_a.out` 中看是否有 `unmodeled` MMIO 端口 / 或 `machine_run` 对
+  MMIO 的 dispatch 在 TCG 下是否被调用（`Bus::read_phys` 对 RAM 外地址 -> `IoReq::MmioRead` ->
+  `Exit::Io` -> `machine_run` 用 `gpa_to_hva` 还是 MMIO 回调？）。
+- SMP initrd（APIC 模式，去掉 acpi=off）：内核识别 2 CPU，但 BSP 在 APIC setup 早期极慢
+  （trace 采样在 `0xffffffff8131abd1` 附近），仍未验证 `EHYP_SMP_OK 2`。
