@@ -2470,10 +2470,19 @@ impl HvfVcpu {
             // Bound each VM-entry slice to ~5 ms so the vCPU thread returns to userspace regularly
             // (checking stop requests, device events, and avoiding a kernel-wedged thread on exit).
             let deadline = host_deadline_after_ns(5_000_000);
-            let mut r = unsafe { hv_vcpu_run_until(v, deadline) };
+            let r = unsafe { hv_vcpu_run_until(v, deadline) };
             if r != HV_SUCCESS && deadline != HV_DEADLINE_FOREVER {
-                // VMX preemption timer unavailable: fall back to an unbounded run.
-                r = unsafe { hv_vcpu_run_until(v, HV_DEADLINE_FOREVER) };
+                // A finite deadline was rejected (VMX preemption timer unavailable on this
+                // runner). Do NOT fall back to HV_DEADLINE_FOREVER: an unbounded hv_vcpu_run_until
+                // can park the vCPU thread in the kernel where SIGKILL does not take effect, and
+                // the CI smoke step then never sees the process exit (the macOS runner lost
+                // communication after 40+ minutes). Yield to userspace instead so the run loop
+                // re-checks stop requests and re-enters; a bounded retry loop keeps the vCPU live.
+                tracing::warn!(
+                    ret = format!("{:#x}", r as u32),
+                    "hv_vcpu_run_until(finite deadline) rejected; yielding instead of unbounded run"
+                );
+                return Ok(Some(Exit::Yield));
             }
             if r != HV_SUCCESS {
                 let status = {
