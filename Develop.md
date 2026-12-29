@@ -354,3 +354,25 @@ musl ld.so 能加载 busybox 并执行到相当深处（`EHYP_SMOKE_OK` 尚未�
   （HV_DENIED，缺 hypervisor entitlement），之后 codesign 修好后变成卡死。本地无 macOS，无法直接
   复现；下一步可在 hv_hvf.rs 把 `hv_vcpu_run_until` 换成 `hv_vcpu_run`（不带 deadline，简单路径）
   或把 step 循环加步数上限 + 定期打印，推一次 CI 看日志。
+
+### 2026-12-29 23:59 追加：SMP AP 打通 + 0x66 Jcc rel32 修复
+
+- `13743dd`：**TCG SMP 的 AP 能启动了**（内核日志 `smp: Brought up 1 node, 2 CPUs` /
+  `smpboot: Total of 2 processors activated`）。修复点：
+  - `fetch8`：非长模式取指线性地址 = `CS.base + RIP`（SIPI 后 CS.base = eip<<12、RIP=0）；
+    实模式 `load_seg`/`seg_base` 用 selector<<4，不再查 GDT。
+  - 新增 `0xEA/0x9A` far JMP/CALL（trampoline 用 `ljmp $__KERNEL32_CS,$startup_32` 进保护模式）。
+  - ModRM 16 位寻址（`fetch_ea_rm_index` 与 `0F 01` 的 `modrm_rest`）：rm=6 disp16 直接地址，
+    BX/BP/SI/DI 基址+变址，不读 SIB（trampoline 的 `lock bts [tr_lock]`、`lgdtl tr_gdt`）。
+  - `0F 8x` Jcc 在 16 位代码（无 0x66）是 rel16；之前恒读 rel32 吃掉了下一条 `66 b8 imm32`。
+  - PUSH/POP/PUSHF/POPF 宽度按 0x66 覆盖（16 位代码里 0x66 选 32 位栈操作）；长模式 PUSH/POP
+    r64 恒 64 位（不需要 REX.W；0x66 变 16 位）；`jmp_rel` 在 16 位模式双加位移的 bug。
+  - TCG `shared.cpuid`：AP 继承 BSP 的 CPUID 表（AP trampoline 的 verify_cpu 在
+    `setup_x86_ap` 设 CPUID 之前就跑，之前读到空表 → no_longmode）。
+- `c866730`：**0x66 前缀的 Jcc/CALL/JMP 在非 16 位代码里仍是 rel32**（GCC 用 66 前缀 Jcc 做填充，
+  按 rel16 解码会错位，用户态跳到未映射地址）。这修掉了 `busybox grep`（musl `regcomp`）在 TCG
+  下必现的 segfault（`ld-musl` 0x30c92 / 0x1e15b 的 `movslq (%base,%idx,4)`）。
+  注：该 segfault 与 SMP 无关（1 vCPU、acpi=off 同样复现），只是之前 initrd 没调用 regex。
+- 仍未解决：`busybox grep` 在 ACPI 模式下仍会 segfault（acpi=off 通了）；同一 initrd 在 QEMU 正常。
+  `USER #PF` trace 显示还有 `rip == cr2` 的取指缺页（跳到未映射地址），怀疑另一条指令语义不对
+  （待查：可能是 `bt/bts`、`shld/shrd`、`idiv` 或 `cmov`）。
