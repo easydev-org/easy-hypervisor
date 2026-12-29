@@ -843,6 +843,19 @@ impl Devices {
             }
         }
         let idx = gsi as usize;
+        // ISA IRQs (gsi < 16) under split-irqchip: qemu fans an ISA line out to BOTH the 8259 PIC
+        // and the IOAPIC. Our userspace IOAPIC0 route only exists once the guest programs its RTE;
+        // a PIC-mode guest (`acpi=off` / "No local APIC present") never does, so `msi_for_gsi`
+        // returns None and the old code returned without delivering anything. Serial IRQ4 (and
+        // i8042 IRQ1, ...) were therefore never delivered: a userspace tty write waiting for THRE
+        // hung forever and /dev/console output from /init never appeared. Drive the userspace PIC
+        // line directly; it stays in the PIC IRR until the guest's EOI (0x20/0x60).
+        if ctx.split_irqchip && gsi < 16 && gsi != 2 {
+            self.x86_mut().pit_pic.set_line(gsi as u8, level);
+            if level {
+                ctx.ctl.kick_bsp();
+            }
+        }
         // MSI-routed lines (GSI >= 24 via userspace IOAPIC2, or any line under split-irqchip via
         // userspace IOAPIC0): KVM_SIGNAL_MSI is edge-delivered, so latch the level and inject one
         // MSI per assertion; clear the latch when the device deasserts.
@@ -1013,10 +1026,20 @@ impl Devices {
         }
         self.x86_mut().pit_pic.strict = true;
         let ticks = self.x86_mut().pit_pic.advance(ns);
+        if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 400 == 0 {
+                let (ch0, init, imr, irr, isr, nxt, strict) = self.x86_mut().pit_pic.debug_state();
+                eprintln!("[x86-tcg] advance_pit ns={ns} ticks={ticks} ch0={ch0} pic_init={init} imr={imr:#x} irr={irr:#x} isr={isr:#x} next={nxt:?} strict={strict}");
+            }
+        }
         if ctx.split_irqchip {
             // Userspace 8259 is the only PIC: drain every pending vector (timer IRQ0, keyboard IRQ1,
             // RTC IRQ8, ...) into the in-kernel LAPIC via KVM_SIGNAL_MSI.
             while let Some(vec) = self.x86_mut().pit_pic.pending_vector() {
+                if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+                    eprintln!("[x86-tcg] advance_pit -> signal_msi vec={vec:#x}");
+                }
                 let _ = ctx.vm.signal_msi(0xFEE0_0000u64, vec as u32);
             }
         }

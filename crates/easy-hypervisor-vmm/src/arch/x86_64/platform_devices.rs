@@ -51,6 +51,9 @@ impl crate::Devices {
     // 8250 console does one 0x3F8 write per byte). Handle them before the general
     // device dispatch chain so a console flood does not walk every unrelated model.
     if let Some(off) = uart8250::port_offset(addr) {
+        if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+            eprintln!("[x86-tcg] uart write port={addr:#x} off={off} data={:?} {:?}", data, std::str::from_utf8(data).ok());
+        }
         let uart = if addr >= 0x2F8 && addr <= 0x2FF { &mut self.x86_mut().uart2 } else { &mut self.x86_mut().uart };
         for &b in data {
             uart.write(off, b);
@@ -224,6 +227,9 @@ impl crate::Devices {
             return ExitAction::Continue;
         }
         Some(crate::pio_map::PioDev::PitPic) => {
+            if crate::envcfg::flag("EHYP_X86_TCG_TRACE") && addr == 0x20 {
+                eprintln!("[x86-tcg] pio out 0x20 val={:#x}", data.first().copied().unwrap_or(0));
+            }
             self.x86_mut().pit_pic.write(addr, data.first().copied().unwrap_or(0));
             // Split mode: the PIT timer thread sleeps until channel 0 is programmed;
             // wake it so it re-reads next_tick_ns() instead of waiting for its poll window.
