@@ -243,10 +243,37 @@ jobs:
       # for 40+ minutes and the hosted runner lost communication; the cache does not touch the
       # network path that was failing.
       - name: restore guest assets (from prep job cache)
+        id: guest_cache
         uses: actions/cache@v4
         with:
           path: guest
           key: hvf-guest-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Fallback: if the cache restore failed (actions/cache on macOS runners has stalled for
+      # 20+ minutes), fetch the ci/hvf-guest tarball with a hard 3-minute bound.
+      - name: fetch guest assets (codeload fallback)
+        if: steps.guest_cache.outputs.cache-hit != 'true'
+        timeout-minutes: 4
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -f guest/microvm-bzImage ] && [ -f guest/initrd.cpio.gz ]; then
+            echo "guest assets already present"; exit 0
+          fi
+          rm -rf guest && mkdir -p guest
+          ok=0
+          for try in 1 2; do
+            echo "curl attempt $try ($(date -u +%H:%M:%S))"
+            if curl -fsSL --max-time 150 --connect-timeout 20                 -H "Authorization: Bearer $GITHUB_TOKEN" \
+                -o "$RUNNER_TEMP/guest.tar.gz" \
+                "https://codeload.github.com/${GITHUB_REPOSITORY}/tar.gz/refs/heads/ci/hvf-guest" \
+               && tar -xzf "$RUNNER_TEMP/guest.tar.gz" -C guest --strip-components=1; then
+              ok=1; break
+            fi
+            sleep 3
+          done
+          [ "$ok" = 1 ] || { echo "failed to fetch guest assets" >&2; exit 1; }
 
       - name: verify guest assets
         timeout-minutes: 2
