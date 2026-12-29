@@ -83,11 +83,12 @@ impl<'a> Exec<'a> {
     fn default_sz(&self, p: &Prefix) -> Sz {
         if p.rex & 8 != 0 {
             Sz::Q
+        } else if self.long() {
+            if p.p66 { Sz::W } else { Sz::D }
+        } else if self.cpu.code_mode16() {
+            // 16-bit code: default operand size is 16 bits; 0x66 selects 32 bits.
+            if p.p66 { Sz::D } else { Sz::W }
         } else if p.p66 {
-            Sz::W
-        } else if self.cpu.code_mode16() && self.cpu.cr0 & CR0_PE != 0 && !p.p66 {
-            Sz::W
-        } else if self.cpu.code_mode16() && !self.cpu.protected_mode() && !p.p66 {
             Sz::W
         } else {
             Sz::D
@@ -95,9 +96,19 @@ impl<'a> Exec<'a> {
     }
 
     fn fetch8(&mut self) -> Result<u8, Stop> {
-        let va = self.cpu.rip;
+        // RIP/EIP is the offset inside CS; the linear address the CPU fetches from is
+        // CS.base + RIP outside long mode. In long mode CS.base is ignored (flat 64-bit /
+        // compatibility code). Without adding CS.base the AP brought up via SIPI in real
+        // mode (CS.base = vector<<12, EIP = 0) executed from linear 0 instead of the
+        // trampoline page (UD op=0x6 at rip=0x1 and "CPU1 failed to report alive state").
+        let va = if self.cpu.long_mode() {
+            self.cpu.rip
+        } else {
+            self.cpu.cs.base.wrapping_add(self.cpu.rip)
+        };
+        let lo = self.cpu.rip;
         let b = self.cpu.fetch8(self.bus, va)?;
-        self.cpu.rip = va.wrapping_add(1);
+        self.cpu.rip = lo.wrapping_add(1);
         Ok(b)
     }
 
@@ -198,8 +209,20 @@ impl<'a> Exec<'a> {
     }
 
     fn seg_base(&self, p: &Prefix) -> Result<u64, Stop> {
+        // Real mode: the segment base is selector<<4 too (load_seg sets it there). Returning 0
+        // would make the AP trampoline's absolute 16-bit references hit low memory instead of the
+        // trampoline page.
         if !self.cpu.protected_mode() {
-            return Ok(0);
+            let s = p.seg.unwrap_or(DS);
+            return Ok(match s {
+                ES => self.cpu.es.base,
+                CS => self.cpu.cs.base,
+                SS => self.cpu.ss.base,
+                DS => self.cpu.ds.base,
+                FS => self.cpu.fs.base,
+                GS => self.cpu.gs.base,
+                _ => 0,
+            });
         }
         let s = p.seg.unwrap_or(DS);
         if self.long() {
@@ -236,6 +259,51 @@ impl<'a> Exec<'a> {
         let mut disp: i64 = 0;
         let mut riprel = false;
         let addr_sz_long = self.long() && !p.p67;
+        // 16-bit addressing mode (real mode, 16-bit protected-mode code, or 32-bit code with a
+        // 67 prefix): the ModRM r/m field selects a 16-bit base (BX/BP/SI/DI), NOT SIB. Without
+        // this the AP trampoline's `lock bts dword [0x5018], 0` (which uses mod=00 r/m=110 =>
+        // disp16) was decoded as [BP] and the decoder ran off the rails (#GP at the next
+        // instruction; "CPU1 failed to report alive state").
+        let addr16 = !self.long() && !addr_sz_long && (self.cpu.code_mode16() != p.p67);
+        if addr16 {
+            // 16-bit addressing: rm=6 is [BP] with disp or direct disp16 when mod=0.
+            let rm16 = rm_low;
+            if md == 0 && rm16 == 6 {
+                disp = self.fetch(2)? as u16 as i64;
+            } else {
+                // base register per Intel table: 0=[BX+SI],1=[BX+DI],2=[BP+SI],3=[BP+DI],
+                // 4=[SI],5=[DI],6=[BP],7=[BX].
+                base = Some(match rm16 {
+                    0 | 1 | 7 => 3, // BX
+                    2 | 3 | 6 => 5, // BP
+                    _ => 6,         // SI/DI: no base reg, handled via index below
+                });
+                if rm16 == 0 || rm16 == 1 || rm16 == 2 || rm16 == 3 {
+                    index = Some((if rm16 & 1 == 0 { 6 } else { 7 }, 0)); // SI/DI
+                }
+                if rm16 == 4 || rm16 == 5 {
+                    base = None;
+                    index = Some((if rm16 == 4 { 6 } else { 7 }, 0));
+                }
+                if md == 1 {
+                    disp = self.s8()?;
+                } else if md == 2 {
+                    disp = self.fetch(2)? as u16 as i64;
+                }
+            }
+            let sb = self.seg_base(p)?;
+            let mut a: u64 = 0;
+            if let Some(b) = base {
+                a = a.wrapping_add(self.reg(b, Sz::D) & 0xffff);
+            }
+            if let Some((idx, _scale)) = index {
+                a = a.wrapping_add(self.reg(idx, Sz::D) & 0xffff);
+            }
+            a = a.wrapping_add(disp as u64) & 0xffff;
+            // The segment base is part of the linear address right here: do NOT leave it out
+            // for read_linear/write_linear (which would add DS again or use a flat address).
+            return Ok((Some(sb.wrapping_add(a)), reg, true, rm));
+        }
         if rm_low == 4 {
             let sib = self.fetch8()?;
             let scale = sib >> 6;
@@ -432,10 +500,12 @@ impl<'a> Exec<'a> {
     fn jmp_rel(&mut self, rel: i64) {
         if self.long() {
             self.cpu.rip = self.cpu.rip.wrapping_add(rel as u64);
-        } else if self.cpu.code_mode16() && self.cpu.code_mode16() {
-            self.cpu.rip = (self.cpu.rip as u32).wrapping_add(rel as u32) as u64 & 0xffff_ffff;
-            // 16-bit IP wrap
-            self.cpu.rip &= !0xffff | ((self.cpu.rip.wrapping_add(rel as u64)) & 0xffff);
+        } else if self.cpu.code_mode16() {
+            // 16-bit IP wraps at 0xffff. Do not add `rel` twice (the old code added rel once to
+            // form rip and then again in the wrap expression: the AP trampoline's `jnc` / back
+            // `jmp` landed at 0x1000 instead of 0x100e/0x101e, re-entering the spinlock and
+            // spinning in `pause` forever -> "CPU1 failed to report alive state").
+            self.cpu.rip = ((self.cpu.rip as u32).wrapping_add(rel as u32)) as u64 & 0xffff;
         } else {
             self.cpu.rip = (self.cpu.rip as u32).wrapping_add(rel as u32) as u64 & 0xffff_ffff;
         }
@@ -543,6 +613,18 @@ impl<'a> Exec<'a> {
                     n, start_rip, rsp, self.cpu.regs[RAX], self.cpu.regs[RCX], self.cpu.regs[RDX], self.cpu.regs[RSI], self.cpu.regs[RDI], self.cpu.regs[R8], st);
             }
         }
+        if crate::envcfg::flag("EHYP_X86_TCG_TRACE") && start_rip < 0x10000 && !self.cpu.long_mode() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 400 {
+                let mut b = [0u8; 12];
+                for i in 0..12 {
+                    b[i] = self.cpu.read_linear(self.bus, self.cpu.cs.base.wrapping_add(start_rip).wrapping_add(i as u64), 1).unwrap_or(0) as u8;
+                }
+                eprintln!("[x86-tcg] low rip={:#x} cs={:#x} cr0={:#x} rflags={:#x} ax={:#x} sp={:#x} bytes={:02x?}",
+                    start_rip, self.cpu.cs.base, self.cpu.cr0, self.cpu.rflags, self.cpu.regs[RAX] & 0xffff, self.cpu.regs[RSP] & 0xffff, b);
+            }
+        }
         // Check pending interrupts before executing (only at instruction boundaries).
         if self.cpu.try_interrupt(self.bus, self.now_ns)? {
             return Ok(StepDone::Done);
@@ -643,39 +725,37 @@ impl<'a> Exec<'a> {
             // ---- PUSH/POP reg ----
             0x50..=0x57 => {
                 let r = (op - 0x50) | if p.rex & 1 != 0 { 8 } else { 0 };
-                let v = self.reg(r, if self.long() { Sz::Q } else { Sz::D });
-                let v = if !self.long() && p.p66 { v & 0xffff } else if !self.long() { v & 0xffff_ffff } else { v };
-                self.cpu.push(self.bus, v)?;
+                // In 64-bit mode PUSH/POP r64 always uses the full 64-bit register (16-bit with
+                // 0x66); there is no 32-bit form that zero-extends. Using `sz` (D without REX.W)
+                // truncated `push %rbp` etc. and broke the 64-bit kernel boot.
+                let osz = if self.long() { if p.p66 { Sz::W } else { Sz::Q } } else { sz };
+                let v = self.reg(r, osz);
+                self.cpu.push_p(self.bus, v, p.p66)?;
                 Ok(StepDone::Done)
             }
             0x58..=0x5f => {
                 let r = (op - 0x58) | if p.rex & 1 != 0 { 8 } else { 0 };
-                let v = self.cpu.pop(self.bus)?;
-                let osz = if self.long() { Sz::Q } else { Sz::D };
+                let osz = if self.long() { if p.p66 { Sz::W } else { Sz::Q } } else { sz };
+                let v = self.cpu.pop_p(self.bus, p.p66)?;
                 self.set_reg(r, osz, v);
                 Ok(StepDone::Done)
             }
             // ---- PUSH imm ----
             0x68 => {
-                let v = if self.long() && p.p66 {
-                    self.fetch(2)?
-                } else if self.long() {
+                let v = if self.long() && !p.p66 {
+                    // In 64-bit mode PUSH imm32 sign-extends to 64 bits.
                     self.fetch(4)? as u32 as i32 as i64 as u64
-                } else if p.p66 {
+                } else if sz == Sz::W {
                     self.fetch(2)?
                 } else {
                     self.fetch(4)? as u32 as u64
                 };
-                self.cpu.push(self.bus, v)?;
+                self.cpu.push_p(self.bus, v, p.p66)?;
                 Ok(StepDone::Done)
             }
             0x6a => {
-                let v = if self.long() && p.p66 {
-                    self.fetch(1)? as i8 as i16 as u16 as u64
-                } else {
-                    self.fetch(1)? as i8 as i64 as u64
-                };
-                self.cpu.push(self.bus, v)?;
+                let v = self.fetch(1)? as i8 as i64 as u64;
+                self.cpu.push_p(self.bus, v, p.p66)?;
                 Ok(StepDone::Done)
             }
             // ---- IMUL r, r/m, imm (0x69 imm32/16, 0x6b imm8) ----
@@ -756,8 +836,8 @@ impl<'a> Exec<'a> {
             // ---- POP r/m ----
             0x8f => {
                 let (va, _reg, _m, rm) = self.fetch_ea_rm_index(p)?;
-                let v = self.cpu.pop(self.bus)?;
-                let osz = if self.long() { Sz::Q } else { Sz::D };
+                let osz = if self.long() { if p.p66 { Sz::W } else { Sz::Q } } else { sz };
+                let v = self.cpu.pop_p(self.bus, p.p66)?;
                 self.write_operand(va, rm, osz, v, has_rex)?;
                 Ok(StepDone::Done)
             }
@@ -821,11 +901,11 @@ impl<'a> Exec<'a> {
             // ---- PUSHF/POPF ----
             0x9c => {
                 let f = self.cpu.rflags | 0x2;
-                self.cpu.push(self.bus, f)?;
+                self.cpu.push_p(self.bus, f, p.p66)?;
                 Ok(StepDone::Done)
             }
             0x9d => {
-                let f = self.cpu.pop(self.bus)?;
+                let f = self.cpu.pop_p(self.bus, p.p66)?;
                 // Privilege-sensitive bits are forced.
                 self.cpu.rflags = (f & !(IOPL | VM | RF)) | 0x2 | (self.cpu.rflags & 0x3000 & 0); // IOPL cleared (ring 0)
                 Ok(StepDone::Done)
@@ -898,15 +978,19 @@ impl<'a> Exec<'a> {
             // ---- RET / RET imm16 ----
             0xc2 | 0xc3 => {
                 let imm = if op == 0xc2 { self.fetch(2)? } else { 0 };
-                let target = self.cpu.pop(self.bus)?;
+                let target = self.cpu.pop_p(self.bus, p.p66)?;
                 if self.long() {
                     self.cpu.rip = target;
+                } else if self.cpu.code_mode16() {
+                    self.cpu.rip = target & 0xffff;
                 } else {
                     self.cpu.rip = target & 0xffff_ffff;
                 }
                 if imm != 0 {
                     if self.long() {
                         self.cpu.regs[RSP] = self.cpu.regs[RSP].wrapping_add(imm);
+                    } else if self.cpu.code_mode16() {
+                        self.cpu.regs[RSP] = (self.cpu.regs[RSP] & !0xffff) | (((self.cpu.regs[RSP] as u32).wrapping_add(imm as u32) & 0xffff) as u64);
                     } else {
                         self.cpu.regs[RSP] = (self.cpu.regs[RSP] as u32).wrapping_add(imm as u32) as u64;
                     }
@@ -978,17 +1062,43 @@ impl<'a> Exec<'a> {
                 self.cpu.rflags = (f & !(VM | RF)) | 0x2;
                 Ok(StepDone::Done)
             }
+            // ---- Far JMP/CALL ptr (0xEA / 0x9A) ----
+            // Linux's AP boot trampoline (arch/x86/realmode/rm/trampoline_64.S) enables PE and
+            // then uses `ljmp $__KERNEL_CS, $target` to enter protected mode; without these the
+            // AP executed the 0xea opcode and got #UD, so CPU1 never came online (SIPI + INIT
+            // were sent but "CPU1 failed to report alive state").
+            0xea | 0x9a => {
+                // Offset is 16-bit in 16-bit code (real / 16-bit protected) unless p66.
+                let off_sz = if self.cpu.code_mode16() && !p.p66 { Sz::W } else { Sz::D };
+                let off = self.fetch(off_sz.bytes())?;
+                let sel = self.fetch(2)? as u16;
+                if op == 0x9a {
+                    // Push return CS:offset (16- or 32-bit per operand size).
+                    let next = self.cpu.rip;
+                    self.cpu.push_p(self.bus, self.cpu.cs_sel as u64, p.p66)?;
+                    self.cpu.push_p(self.bus, (next & mask_or_all(off_sz)), p.p66)?;
+                }
+                if self.cpu.protected_mode() {
+                    self.cpu.load_seg(self.bus, CS, sel)?;
+                    self.cpu.rip = off & if off_sz == Sz::W { 0xffff } else { 0xffff_ffff };
+                } else {
+                    self.cpu.cs_sel = sel;
+                    self.cpu.cs.base = (sel as u64) << 4;
+                    self.cpu.rip = off & 0xffff;
+                }
+                Ok(StepDone::Done)
+            }
             // ---- CALL rel32 ----
             0xe8 => {
-                let rel = if self.cpu.code_mode16() && !p.p66 { self.s16()? } else { self.s32()? };
+                let rel = if sz == Sz::W { self.s16()? } else { self.s32()? };
                 let next = self.cpu.rip;
-                self.cpu.push(self.bus, next)?;
+                self.cpu.push_p(self.bus, next, p.p66)?;
                 self.jmp_rel(rel);
                 Ok(StepDone::Done)
             }
             // ---- JMP rel ----
             0xe9 => {
-                let rel = if self.cpu.code_mode16() && !p.p66 { self.s16()? } else { self.s32()? };
+                let rel = if sz == Sz::W { self.s16()? } else { self.s32()? };
                 self.jmp_rel(rel);
                 Ok(StepDone::Done)
             }
@@ -1151,9 +1261,10 @@ impl<'a> Exec<'a> {
                         Ok(StepDone::Done)
                     }
                     6 => {
-                        // PUSH r/m
-                        let v = self.read_operand(va, rm, if self.long() { Sz::Q } else { Sz::D }, has_rex)?;
-                        self.cpu.push(self.bus, v)?;
+                        // PUSH r/m: 64-bit in long mode (16 with 0x66), else per operand size.
+                        let osz = if self.long() { if p.p66 { Sz::W } else { Sz::Q } } else { sz };
+                        let v = self.read_operand(va, rm, osz, has_rex)?;
+                        self.cpu.push_p(self.bus, v, p.p66)?;
                         Ok(StepDone::Done)
                     }
                     _ => Err(Stop::Exception { vector: EX_UD, error_code: None }),
@@ -1950,15 +2061,20 @@ impl<'a> Exec<'a> {
                 let leaf = self.reg(0, Sz::D) as u32;
                 let sub = self.reg(1, Sz::D) as u32;
                 let [eax, ebx, ecx, edx] = self.cpu.cpuid(leaf, sub);
+                if crate::envcfg::flag("EHYP_X86_TCG_TRACE") && self.cpu.cpuid.is_empty() {
+                    eprintln!("[x86-tcg] CPUID with EMPTY table leaf={leaf:#x}");
+                }
                 self.set_reg(0, Sz::D, eax as u64);
                 self.set_reg(3, Sz::D, ebx as u64);
                 self.set_reg(1, Sz::D, ecx as u64);
                 self.set_reg(2, Sz::D, edx as u64);
                 Ok(StepDone::Done)
             }
-            // Jcc rel32
+            // Jcc rel16/rel32: displacement size follows the operand size (16-bit code without
+            // 0x66 uses rel16). Reading rel32 in the AP trampoline's verify_cpu consumed the
+            // following `66 b8 00 00 00 00` (mov eax,0) and misaligned the decode.
             0x80..=0x8f => {
-                let rel = self.s32()?;
+                let rel = if sz == Sz::W { self.s16()? } else { self.s32()? };
                 if self.cond(op2 & 15) {
                     self.jmp_rel(rel);
                 }
@@ -3020,6 +3136,46 @@ impl<'a> Exec<'a> {
         let mut riprel = false;
         let rm = rm_low | if p.rex & 1 != 0 { 8 } else { 0 };
         let addr_sz_long = self.long() && !p.p67;
+        // 16-bit addressing mode (real mode / 16-bit protected code): rm=6 with mod=00 is a direct
+        // disp16 (not RIP-relative disp32). The AP trampoline's `lgdtl tr_gdt` (66 0F 01 16 30 00)
+        // uses exactly that; decoding it as disp32 ate the following bytes and caused #UD.
+        let addr16 = !self.long() && !addr_sz_long && (self.cpu.code_mode16() != p.p67);
+        if addr16 {
+            let rm16 = rm_low;
+            if md == 0 && rm16 == 6 {
+                disp = self.fetch(2)? as u16 as i64;
+            } else {
+                base = Some(match rm16 {
+                    0 | 1 | 7 => 3, // BX
+                    2 | 3 | 6 => 5, // BP
+                    _ => 0xff,      // SI/DI: no base, index only
+                });
+                if rm16 == 0 || rm16 == 1 || rm16 == 2 || rm16 == 3 {
+                    index = Some((if rm16 & 1 == 0 { 6 } else { 7 }, 0));
+                }
+                if rm16 == 4 || rm16 == 5 {
+                    base = None;
+                    index = Some((if rm16 == 4 { 6 } else { 7 }, 0));
+                }
+                if md == 1 {
+                    disp = self.s8()?;
+                } else if md == 2 {
+                    disp = self.fetch(2)? as u16 as i64;
+                }
+            }
+            let sb = self.seg_base(p)?;
+            let mut a: u64 = 0;
+            if let Some(b) = base {
+                if b != 0xff {
+                    a = a.wrapping_add(self.reg(b, Sz::D) & 0xffff);
+                }
+            }
+            if let Some((idx, _)) = index {
+                a = a.wrapping_add(self.reg(idx, Sz::D) & 0xffff);
+            }
+            a = a.wrapping_add(disp as u64) & 0xffff;
+            return Ok(sb.wrapping_add(a));
+        }
         if rm_low == 4 {
             let sib = self.fetch8()?;
             let scale = sib >> 6;

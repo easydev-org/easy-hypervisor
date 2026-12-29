@@ -25,6 +25,11 @@ pub(crate) struct TcgX86Shared {
     pub lapics: Mutex<Vec<Arc<Mutex<crate::arch::x86_64::platform::lapic::Lapic>>>>,
     pub vcpus: Mutex<Vec<(u32, Arc<Mutex<X86Cpu>>)>>,
     pub tsc_khz: u32,
+    /// The CPUID table installed by the BSP (`set_cpuid`). A new vCPU (AP) starts with a copy of
+    /// it: KVM materializes a vCPU's CPUID from KVM_SET_CPUID2 per fd, but here the AP's CPUID
+    /// table was empty until its own set_cpuid arrived -> the Linux AP trampoline's verify_cpu
+    /// ran CPUID 1 and got EAX=0 -> "no_longmode" -> CPU1 never reported alive.
+    pub cpuid: Mutex<Vec<CpuidEntry>>,
 }
 
 /// The TCG x86 `Hypervisor`.
@@ -49,6 +54,7 @@ impl Hypervisor for TcgX86 {
                 lapics: Mutex::new(Vec::new()),
                 vcpus: Mutex::new(Vec::new()),
                 tsc_khz: 2_000_000,
+                cpuid: Mutex::new(Vec::new()),
             }),
             ncpu: AtomicU32::new(1),
         }))
@@ -155,7 +161,12 @@ impl Vm for TcgX86Vm {
                 ))));
             }
         }
-        let cpu = Arc::new(Mutex::new(X86Cpu::new(id, self.shared.tsc_khz)));
+        let mut new_cpu = X86Cpu::new(id, self.shared.tsc_khz);
+        new_cpu.cpuid = self.shared.cpuid.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+            eprintln!("[x86-tcg] create_vcpu id={id} inherited cpuid entries={}", new_cpu.cpuid.len());
+        }
+        let cpu = Arc::new(Mutex::new(new_cpu));
         {
             let mut vc = self.shared.vcpus.lock().unwrap_or_else(|e| e.into_inner());
             vc.retain(|(vid, _)| *vid != id);
@@ -588,7 +599,13 @@ impl X86VcpuState for TcgX86Vcpu {
             v.sort_by_key(|e| (e.function, e.index));
         }
         self.cpuid_table = v.clone();
-        self.cpu.lock().unwrap_or_else(|e| e.into_inner()).cpuid = v;
+        self.cpu.lock().unwrap_or_else(|e| e.into_inner()).cpuid = v.clone();
+        if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+            eprintln!("[x86-tcg] set_cpuid id={} entries={}", self.id, v.len());
+        }
+        if self.id == 0 {
+            *self.shared.cpuid.lock().unwrap_or_else(|e| e.into_inner()) = v;
+        }
         Ok(())
     }
     fn get_tsc_khz(&mut self) -> Result<u32, HvError> {

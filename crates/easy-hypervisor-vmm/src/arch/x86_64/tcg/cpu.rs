@@ -809,21 +809,42 @@ impl X86Cpu {
         }
     }
 
-    pub fn push(&mut self, bus: &mut Bus, val: u64) -> Result<(), Stop> {
-        let sz = self.stack_size();
+    /// Stack operand width for a PUSH/POP with an optional 0x66 operand-size override. In real
+    /// mode (default 16-bit) a 0x66-prefixed push/pop (PUSHFD/POPFD/PUSH imm32, used by the AP
+    /// trampoline's verify_cpu) moves 4 bytes, not 2; in 32-bit protected mode 0x66 makes it 16-bit.
+    pub fn push_sz(&self, p66: bool) -> usize {
+        if self.is_64() {
+            8
+        } else if self.code_mode16() != p66 {
+            2
+        } else {
+            4
+        }
+    }
+
+    pub fn push_p(&mut self, bus: &mut Bus, val: u64, p66: bool) -> Result<(), Stop> {
+        let sz = self.push_sz(p66);
         let rsp = self.regs[RSP].wrapping_sub(sz as u64);
         self.write_seg(bus, SS, rsp, sz, val)?;
         self.regs[RSP] = if self.is_64() { rsp } else if sz == 2 { self.regs[RSP] & !0xffff | (rsp & 0xffff) } else { rsp & 0xffff_ffff };
         Ok(())
     }
 
-    pub fn pop(&mut self, bus: &mut Bus) -> Result<u64, Stop> {
-        let sz = self.stack_size();
+    pub fn pop_p(&mut self, bus: &mut Bus, p66: bool) -> Result<u64, Stop> {
+        let sz = self.push_sz(p66);
         let rsp = if self.is_64() { self.regs[RSP] } else if sz == 2 { self.regs[RSP] & 0xffff } else { self.regs[RSP] & 0xffff_ffff };
         let v = self.read_seg(bus, SS, rsp, sz)?;
         let nrsp = rsp.wrapping_add(sz as u64);
         self.regs[RSP] = if self.is_64() { nrsp } else if sz == 2 { (self.regs[RSP] & !0xffff) | (nrsp & 0xffff) } else { nrsp & 0xffff_ffff };
         Ok(if sz < 8 && !self.is_64() { v & ((1u64 << (sz * 8)) - 1) } else { v })
+    }
+
+    pub fn push(&mut self, bus: &mut Bus, val: u64) -> Result<(), Stop> {
+        self.push_p(bus, val, false)
+    }
+
+    pub fn pop(&mut self, bus: &mut Bus) -> Result<u64, Stop> {
+        self.pop_p(bus, false)
     }
 
     /// Read a descriptor from guest memory (8 bytes, or 16 for a long-mode gate).
@@ -871,6 +892,21 @@ impl X86Cpu {
 
     /// Load a segment selector from the GDT/LDT (or a null selector).
     pub fn load_seg(&mut self, bus: &mut Bus, seg: usize, sel: u16) -> Result<(), Stop> {
+        // Real mode (CR0.PE = 0): a selector load just sets base = selector << 4, limit 0xffff,
+        // and does NOT consult the GDT. Without this, the AP's first `mov %ax,%ds` inside the
+        // real-mode trampoline (after the ljmp that sets CS=0x9800) looked up 0x9800 in a
+        // (not yet loaded) GDT and got #GP error_code=0x9800 -> "CPU1 failed to report alive".
+        if !self.protected_mode() {
+            let attr = if seg == CS { 0x009b } else { 0x0093 };
+            let d = Descr { base: (sel as u64) << 4, limit: 0xffff, attr };
+            self.set_seg(seg, sel, d);
+            if seg == FS {
+                self.msr.fs_base = (sel as u64) << 4;
+            } else if seg == GS {
+                self.msr.gs_base = (sel as u64) << 4;
+            }
+            return Ok(());
+        }
         let long = self.long_mode();
         if sel == 0 {
             let d = if seg == CS || seg == SS {
@@ -1005,9 +1041,16 @@ impl X86Cpu {
     /// IDT is unusable (triple fault).
     pub fn deliver(&mut self, bus: &mut Bus, vector: u8, error_code: Option<u64>, is_intr: bool) -> Result<(), Stop> {
         if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
+            let mut bts = String::new();
+            if vector == EX_GP {
+                for i in 0..16i64 {
+                    let a = self.cs.base.wrapping_add(self.rip).wrapping_add(i as u64);
+                    bts.push_str(&format!(" {:02x}", self.read_linear(bus, a, 1).unwrap_or(0xff)));
+                }
+            }
             eprintln!(
-                "[x86-tcg] exc vec={} err={:?} rip={:#x} cr2={:#x} rsp={:#x} rax={:#x} rdx={:#x} cr3={:#x}",
-                vector, error_code, self.rip, self.cr2, self.regs[RSP], self.regs[RAX], self.regs[RDX], self.cr3
+                "[x86-tcg] exc vec={} err={:?} rip={:#x} cs={:#x}/{:#x} cr2={:#x} rsp={:#x} rax={:#x} rdx={:#x} cr3={:#x} cr0={:#x} efer={:#x} gdtr={:#x}/{:#x} bytes:{}",
+                vector, error_code, self.rip, self.cs_sel, self.cs.base, self.cr2, self.regs[RSP], self.regs[RAX], self.regs[RDX], self.cr3, self.cr0, self.efer, self.gdtr.base, self.gdtr.limit, bts
             );
         }
         let long = self.long_mode();
