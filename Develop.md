@@ -297,3 +297,27 @@ musl ld.so 能加载 busybox 并执行到相当深处（`EHYP_SMOKE_OK` 尚未�
 
 仍未验证：`initrd-smp.cpio.gz`（2 vCPU，TCG 下 LAPIC/IPI 需要 INIT/SIPI 路径）和
 `initrd-disk.cpio.gz`（virtio-blk MMIO）。
+
+### 2026-12-29 13:30 追加：F3 0F 7E 修复与 SMP/disk initrd 现状
+
+- `e16ba41`：`F3 0F 7E xmm, xmm/m64`（MOVQ load）只在寄存器源时走了 load 分支，**内存源**时落进
+  store 分支（`read_xmm`/`write_operand`）把源地址当目的写，导致 busybox 在 ld-musl 内
+  segfault（SMP initrd 运行时首次暴露，RIP `0x7f...` `<f3 0f 7e 05 ...>`）。已修：F3 前缀时
+  内存/寄存器源都按 load 处理。
+- **SMP initrd（2 vCPU）**：
+  - 配置带 `acpi=off` 时内核直接退回 PIC/单 CPU（"No local APIC present"，`smpboot: SMP disabled`）。
+  - 去掉 `acpi=off` 后内核能走 ACPI MADT（"Using ACPI (MADT) for SMP configuration information"、
+    "Num. cores per package: 2"、"Allowing 2 present CPUs"），但 BSP 在 APIC setup 早期极慢
+    （trace 采样在 `0xffffffff8131abd1` 附近，240s 才 ~1.6B 条指令，2 个 vCPU 线程瓜分单线程
+    解释器配额），未在 240s 内进入 SMP bringup，**尚未验证** `EHYP_SMP_OK 2`。
+- **disk initrd（virtio-blk）**：
+  - 能到 `Run /init as init process` 并执行 `poweroff -f`（"System halted instead"）。
+  - 但 `/init` 的 `/dev/vda` 轮询循环里（约 231s 内核时刻）`init[1]` 在 ld-musl 内 segfault
+    （RIP `0x7f...4146986` ← musl mallocng `free` 的 chunk 头检查，`rax=0` / fault at 0x10），
+    此前 serial 只写出 `EHY`（`echo EHYP_BLK_DEV=...` 的前 3 字节）——看起来是堆内存被破坏，
+    属于 TCG 解释器仍存在的用户态指令语义 bug，和 virtio-blk 设备本身未验证。
+  - 未确认 `disk = "..."` 配置在 TCG 下是否创建了 virtio-blk 设备（`run_disk.out` 只看到
+    `blk ioeventfd(datamatch=0) register failed`，这是正常的 KVM-only ioeventfd 告警）。
+- next：用更小的 heap 压力测试用户程序定位哪条指令导致 musl malloc 元数据破坏
+  （可疑：`bt r/m` 内存/寄存器、`cmov`、`imul`、`cdqe`、`movsxd`、移位），以及 SMP 的
+  APIC 路径优化（BSP/AP 线程调度与 `wait_for_sipi` 轮询的 sleep 时间）。
