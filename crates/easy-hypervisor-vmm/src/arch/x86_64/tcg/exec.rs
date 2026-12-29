@@ -2789,6 +2789,180 @@ impl<'a> Exec<'a> {
                 self.xmm_set(reg, r);
                 Ok(StepDone::Done)
             }
+            // ---- SSE scalar float arithmetic (F3=SS, F2=SD, none=PS, 66=PD) ----
+            // ADD/SUB/MUL/DIV/MIN/MAX/SQRT (58/5C/59/5E/5D/5F), CVTSI2SS/SD (2A), CVTTSS2SI/SD (2C),
+            // CVTSS2SI/SD (2D), COMISS/UCOMISS (2E/2F), CVTSS2SD/SD2SS (5A), ROUNDSS/SD (3A 0A/0B).
+            // The interpreter's FPU model stores scalar floats in the low lane of the XMM regs.
+            0x51 | 0x54 | 0x55 | 0x56 => {
+                // sqrtps/pd, andps/andpd, andnps/andnpd, orps/orpd (bitwise on the full vector)
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_xmm(va, rm)?;
+                let dst = self.xmm_get(reg);
+                let r = match op2 {
+                    0x54 => dst & src,
+                    0x55 => !dst & src,
+                    0x56 => dst | src,
+                    _ => {
+                        // sqrt: scalar/vector sqrt of f32/f64 lanes
+                        let dbl = p.p66;
+                        let mut o = 0u128;
+                        if dbl {
+                            for i in 0..2 {
+                                let x = f64::from_bits(((src >> (64 * i)) & u64::MAX as u128) as u64).sqrt();
+                                o |= (x.to_bits() as u128) << (64 * i);
+                            }
+                        } else {
+                            for i in 0..4 {
+                                let x = f32::from_bits(((src >> (32 * i)) & 0xffff_ffff) as u32).sqrt();
+                                o |= (x.to_bits() as u128) << (32 * i);
+                            }
+                        }
+                        o
+                    }
+                };
+                self.xmm_set(reg, r);
+                Ok(StepDone::Done)
+            }
+            0x58 | 0x59 | 0x5c | 0x5d | 0x5e | 0x5f => {
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_xmm(va, rm)?;
+                let dst = self.xmm_get(reg);
+                let out = if p.rep == 0xf3 || p.rep == 0xf2 {
+                    // scalar: SS (f32, F3) or SD (f64, F2)
+                    if p.rep == 0xf3 {
+                        let a = f32::from_bits((dst & 0xffff_ffff) as u32);
+                        let b = f32::from_bits((src & 0xffff_ffff) as u32);
+                        let r = match op2 {
+                            0x58 => a + b,
+                            0x59 => a * b,
+                            0x5c => a - b,
+                            0x5d => if a < b { a } else { b },
+                            0x5e => a / b,
+                            _ => if a > b { a } else { b },
+                        };
+                        (dst & !0xffff_ffffu128) | r.to_bits() as u128
+                    } else {
+                        let a = f64::from_bits((dst & u64::MAX as u128) as u64);
+                        let b = f64::from_bits((src & u64::MAX as u128) as u64);
+                        let r = match op2 {
+                            0x58 => a + b,
+                            0x59 => a * b,
+                            0x5c => a - b,
+                            0x5d => if a < b { a } else { b },
+                            0x5e => a / b,
+                            _ => if a > b { a } else { b },
+                        };
+                        (dst & !(u64::MAX as u128)) | r.to_bits() as u128
+                    }
+                } else if p.p66 {
+                    let mut o = 0u128;
+                    for i in 0..2 {
+                        let a = f64::from_bits(((dst >> (64 * i)) & u64::MAX as u128) as u64);
+                        let b = f64::from_bits(((src >> (64 * i)) & u64::MAX as u128) as u64);
+                        let r = match op2 {
+                            0x58 => a + b,
+                            0x59 => a * b,
+                            0x5c => a - b,
+                            0x5d => if a < b { a } else { b },
+                            0x5e => a / b,
+                            _ => if a > b { a } else { b },
+                        };
+                        o |= (r.to_bits() as u128) << (64 * i);
+                    }
+                    o
+                } else {
+                    let mut o = 0u128;
+                    for i in 0..4 {
+                        let a = f32::from_bits(((dst >> (32 * i)) & 0xffff_ffff) as u32);
+                        let b = f32::from_bits(((src >> (32 * i)) & 0xffff_ffff) as u32);
+                        let r = match op2 {
+                            0x58 => a + b,
+                            0x59 => a * b,
+                            0x5c => a - b,
+                            0x5d => if a < b { a } else { b },
+                            0x5e => a / b,
+                            _ => if a > b { a } else { b },
+                        };
+                        o |= (r.to_bits() as u128) << (32 * i);
+                    }
+                    o
+                };
+                self.xmm_set(reg, out);
+                Ok(StepDone::Done)
+            }
+            0x2a => {
+                // CVTSI2SS (F3) / CVTSI2SD (F2): convert r/m32 or r/m64 integer to scalar float.
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let dbl = p.rep == 0xf2;
+                let sz = if p.rex & 8 != 0 { Sz::Q } else { Sz::D };
+                let v = self.read_operand(va, rm, sz, has_rex)?;
+                let dst = self.xmm_get(reg);
+                let (is_signed, iv) = if sz == Sz::Q { (true, v as i64 as f64) } else { (true, v as u32 as i32 as f64) };
+                let _ = is_signed;
+                let out = if dbl {
+                    (dst & !(u64::MAX as u128)) | (iv.to_bits() as u128)
+                } else {
+                    (dst & !0xffff_ffffu128) | (iv as f32).to_bits() as u128
+                };
+                self.xmm_set(reg, out);
+                Ok(StepDone::Done)
+            }
+            0x2c | 0x2d => {
+                // CVTTSS2SI/CVTTSD2SI (2C, truncate) and CVTSS2SI/CVTSD2SI (2D, round-to-even);
+                // F3 = f32 source, F2 = f64 source.
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_xmm(va, rm)?;
+                let dbl = p.rep == 0xf2;
+                let val = if dbl {
+                    f64::from_bits((src & u64::MAX as u128) as u64)
+                } else {
+                    f32::from_bits((src & 0xffff_ffff) as u32) as f64
+                };
+                let rounded = if op2 == 0x2c { val.trunc() } else { val.round_ties_even() };
+                if p.rex & 8 != 0 {
+                    self.set_reg(reg, Sz::Q, (rounded as i64) as u64);
+                } else {
+                    self.set_reg(reg, Sz::D, (rounded as i32) as u32 as u64);
+                }
+                Ok(StepDone::Done)
+            }
+            0x2e | 0x2f => {
+                // COMISS/UCOMISS (no prefix f32) and COMISD/UCOMISD (66 f64): set ZF/PF/CF.
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_xmm(va, rm)?;
+                let dst = self.xmm_get(reg);
+                let (eq, lt, unord) = if p.p66 {
+                    let a = f64::from_bits((dst & u64::MAX as u128) as u64);
+                    let b = f64::from_bits((src & u64::MAX as u128) as u64);
+                    (a == b, a < b, a.is_nan() || b.is_nan())
+                } else {
+                    let a = f32::from_bits((dst & 0xffff_ffff) as u32);
+                    let b = f32::from_bits((src & 0xffff_ffff) as u32);
+                    (a == b, a < b, a.is_nan() || b.is_nan())
+                };
+                self.setf(ZF, eq || unord);
+                self.setf(PF, unord);
+                self.setf(CF, lt || unord);
+                self.setf(OF, false);
+                self.setf(SF, false);
+                self.setf(AF, false);
+                Ok(StepDone::Done)
+            }
+            0x5a => {
+                // CVTSS2SD (F3) / CVTSD2SS (F2): scalar float precision conversion.
+                let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
+                let src = self.read_xmm(va, rm)?;
+                let dst = self.xmm_get(reg);
+                let out = if p.rep == 0xf3 {
+                    let s = f32::from_bits((src & 0xffff_ffff) as u32) as f64;
+                    (dst & !(u64::MAX as u128)) | s.to_bits() as u128
+                } else {
+                    let s = f64::from_bits((src & u64::MAX as u128) as u64) as f32;
+                    (dst & !0xffff_ffffu128) | s.to_bits() as u128
+                };
+                self.xmm_set(reg, out);
+                Ok(StepDone::Done)
+            }
             // Unsupported 0F opcode: #UD
             _ => {
                 if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
