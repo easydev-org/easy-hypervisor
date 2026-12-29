@@ -237,3 +237,21 @@ musl ld.so 能加载 busybox 并执行到相当深处（`EHYP_SMOKE_OK` 尚未�
   （SIGKILL 不生效），其继承的 step stdout 管道一直不关，GitHub Actions 等管道 EOF → 挂到 job 超时。
   下一步：`scripts/hvf-smoke.sh` 里把 ehyp 的 stdout/stderr 重定向到文件（不要继承 step 管道），
   这样即使进程不可杀脚本也能退出并上传日志；再看 base smoke 的 `run.out/run.err/serial.log` 定位卡点。
+
+### 2026-12-29 10:15 追加：SSE 指令补齐（17e8d00 / e577164）
+
+- `17e8d00`：MOVLPS/MOVHPS/MOVLPD/MOVHPD/MOVHLPS/MOVLHPS（0F 12/13/16/17）、
+  SHUFPS/SHUFPD（0F C6）、UNPCKL/HPS/PD（0F 14/15）。
+- `e577164`：SSE 标量/向量浮点：ADD/SUB/MUL/DIV/MIN/MAX/SQRT（58/5C/59/5E/5D/5F，F3=SS、F2=SD、
+  无前缀=PS、66=PD）、CVTSI2SS/SD（2A）、CVTTSS2SI/SD（2C）、CVTSS2SI/SD（2D）、
+  COMISS/UCOMISS/COMISD/UCOMISD（2E/2F）、CVTSS2SD/SD2SS（5A）、AND/ANDN/ORPS/PD（54/55/56）。
+- 注意：musl ld.so 启动时会执行一条 `xsave64`（0F AE /4 且 REX.W，`48 0f ae 67 40`）——
+  这是 Linux 内核信号/上下文路径里的正常片段（不是 UD）。`vec=6`（#UD）在 trace 里大量出现是
+  `int3` 信号的正常路径，不是错误；要判断卡点看 serial.log 是否前进。
+- 当前状态：加了浮点 SSE 后本地 run43 在 15 分钟内没有推进到 `Run /init`（之前 run41 已到
+  `Run /init`），怀疑某个浮点指令实现有误导致 guest 死循环/错算（run41 到 `/init` 是在 17e8d00
+  之后、e577164 之前）。接手时先 `git checkout 17e8d00` 对照 `e577164` 的浮点语义（尤其是
+  `0x2a` CVTSI2SS/SD 的 64 位符号扩展和 `0x2c/2d` 的截断/舍入）。
+- CI：run 52494096238（e577164）在 macOS job 的 `restore guest assets (from prep job cache)` 步骤
+  也出现长时间 in_progress（actions/cache 恢复在 macOS runner 上同样不稳定）；上一 run
+  52477655929 该步曾 1 秒完成并进入 base smoke，但 base smoke 37 分钟未结束被手动取消。
