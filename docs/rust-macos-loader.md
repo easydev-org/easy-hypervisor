@@ -267,3 +267,94 @@ the KC file in a fileset), resolves `_img4_chip_select_effective_ap` and
 longer needs to be hand-edited: booting the unmodified
 `/work/macos14/BootKernelExtensions.kc` (md5 `2ab1c3ac3db747642bf4cd6ac73e12f5`)
 reaches the same desktop (`/work/macos14/pdtest/sb21.txt`, `shot7.ppm`).
+
+## 8. ehyp + xnu-loader end-to-end (2026-12-29, measured on macos14-slim)
+
+Shape A runs on easy-hypervisor itself (no OpenCore, no Lilu/VirtualSMC/WhateverGreen), from
+vcpus=1 up to vcpus=4.  The whole chain is three scripts:
+
+1. **Extract the boot inputs from the disk** (`easyvm-macos` `scripts/extract-macos-boot.py`,
+   needs `python3-fsapfs`; reads the raw disk without mounting it):
+   ```sh
+   scripts/extract-macos-boot.py macos14-slim.raw --out extracted/
+   # -> extracted/{BootKernelExtensions.kc, arv_root_hash, arv_manifest, boot-args.txt, volumes.json}
+   ```
+   It reads the APFS `Preboot` volume and emits:
+   `root-snapshot-name=<com.apple.os.update-…> boot-uuid=<volgroup> apfs-preboot-uuid=<volgroup>
+   associated-volume-group=<volgroup>`.
+   **The UUIDs must be UPPERCASE** (XNU's `lookup_boot_device` compares the `/chosen` strings
+   case-sensitively; lowercase gives `apfs_boot_util` SIGABRT / `mount-phase-1` panic), and
+   `<volgroup>` is the APFS **volume-group** UUID (= the `Macintosh HD - Data` volume UUID,
+   `75DBA82B-…` on macos14-slim) — not the system volume UUID and not the Preboot UUID.
+2. **Build the loader** (this repo, `loader/macos-xnu`, needs `gnu-efi` + `cmake`):
+   ```sh
+   cd loader/macos-xnu && mkdir -p build && cd build
+   cmake .. -DGNU_EFI_DIR=/usr && make      # -> xnu-loader.efi (136,506 B PE32+ EFI app)
+   ```
+   (objcopy is invoked as `-I elf64-x86-64 -O efi-app-x86_64`; `--target=efi-app-x86_64` alone
+   fails on Ubuntu binutils 2.46 because it would also parse the input as EFI.)
+3. **Build the ESP** (this repo, `scripts/mk-macos-ocless-esp.py`, needs `mtools`):
+   ```sh
+   scripts/mk-macos-ocless-esp.py macos-firmware-15-boot.img loader/macos-xnu/build/xnu-loader.efi \
+       extracted/ esp.img
+   ```
+   Writes `\EFI\BOOT\{BOOTX64.EFI=xnu-loader.efi, kernel=BootKC, arv_root_hash, arv_manifest,
+   boot-args.txt}` into the OpenCore `boot.img` (kept only as a FAT32 ESP container).
+
+Then boot `esp.img` + the macOS disk on ehyp:
+
+```toml
+machine = "q35"
+memory_mib = 12288
+memory_low_mib = 2048
+vcpus = 4
+mperf_fix = true
+[cpu_features]
+cpu_vendor = "GenuineIntel"
+[display]
+device = "virtio-vga"
+ramfb = true
+sercon = true
+[firmware]
+code = "macos.rom"          # OVMF code from macos-firmware-15-rom
+vars = "macos.vars"         # copy of macos-firmware-15-vars
+[[disks]]
+path = "esp.img"
+overlay = false
+[[disks]]
+path = "macos14-slim.raw"
+overlay = false
+[storage]
+controller = "virtio-blk"
+second_disk = "virtio-blk"
+[input]
+xhci = true
+xhci_ports = 8
+applesmc = true
+[acpi]
+madt_both = true
+cpus = true
+```
+
+Measured with ehyp `feat/win-mac-on-main` @ `57e97c9`:
+
+| vcpus | result | screenshot |
+|---|---|---|
+| 1 | desktop 1280x800, mean 200.8 | `~/tmp/mac/desktop-no-opencore.png` |
+| 2 | desktop, mean 240.0, nonblack 1,023,644 | `~/tmp/mac/desktop-smp2.png` |
+| 4 | desktop, mean 238.7 / 240.0, nonblack 1,023,644 | `~/tmp/mac/desktop-smp4.png` |
+
+Serial log landmarks: 4 × `AppleACPICPU: ProcessorId=N … Enabled`, `DSMOS has arrived`,
+`Matched against SMC (started)`, `Early boot complete. Continuing system boot.`,
+`IOConsoleUsers: gIOScreenLockState 1`.
+
+**SMP prerequisite in the VMM** (commit `2392c37`): XNU derives its topology from
+`MSR_CORE_THREAD_COUNT (0x35)`, which KVM does not emulate (reads 0 → `core_count =
+thread_count = 1` → `x86_validate_topology() 1 threads but N registered from MADT` panic with
+vcpus > 1).  ehyp now enables `KVM_CAP_X86_USER_SPACE_MSR` with `KVM_MSR_EXIT_REASON_FILTER`,
+installs a READ filter on 0x35 with an **8-byte** bitmap (KVM copies `BITS_TO_LONGS(1)*8` bytes),
+and answers `vcpus | (vcpus << 16)` in `KvmVcpu::run()/run_owned()` — the same shape qemu's
+`kvm_rdmsr_core_thread_count` returns.
+
+Next (Shape B): move the loader into ehyp's VMM (read APFS Preboot KC, build `boot_args` + device
+tree, skip OVMF), so neither OpenCore nor a UEFI loader application is needed.
