@@ -1290,6 +1290,13 @@ impl Devices {
         if let Some(smc) = self.applesmc.as_mut() {
             smc.reset();
         }
+        // The CFI pflash command state machine must be back in read-array mode after a 0xCF9 reset
+        // (qemu's pflash_cfi01_system_reset). A stale READ_STATUS/PROGRAM state made the next
+        // firmware read the status byte instead of the VARS store and hang after its logo.
+        #[cfg(feature = "dev-pflash")]
+        if let Some(pf) = self.pflash.as_mut() {
+            pf.reset();
+        }
         self.virtio_msi_latch.iter_mut().for_each(|b| *b = false);
         self.level_asserted.iter_mut().for_each(|b| *b = false);
         tracing::info!("device reset: PCI devices + PIT + IOAPIC + i8042 reset to power-on state");

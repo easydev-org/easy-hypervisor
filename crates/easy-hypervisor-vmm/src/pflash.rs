@@ -61,6 +61,21 @@ impl PFlash {
         }
     }
 
+    /// System reset: return the CFI state machine to read-array mode with the ready status.
+    /// Mirrors qemu's pflash_cfi01_system_reset (pflash_set_to_read_array_mode + status 0x80).
+    ///
+    /// WHY: a guest 0xCF9 reset can arrive while OVMF/Windows left the flash in a command mode
+    /// (READ_STATUS 0x70, or a half-issued PROGRAM/ERASE with wcycle==1). Without this reset the
+    /// stale `cmd` survives the reboot, so the next firmware's VARS reads return the status byte
+    /// (0x80) instead of the variable store — OVMF then hangs right after its logo (seen on
+    /// Windows bakes/smokes after 0xCF9, intermittently). qemu always resets the flash on a
+    /// machine reset; the backing store (NVRAM) is kept, only the command state is cleared.
+    pub fn reset(&mut self) {
+        self.wcycle = 0;
+        self.cmd = 0;
+        self.status = STATUS_READY;
+    }
+
     pub fn owns(&self, addr: u64) -> bool {
         addr >= self.base && addr < self.base + self.storage.len() as u64
     }
@@ -196,6 +211,25 @@ mod tests {
         f.write(0xFFC0_0000, &[CMD_READ_STATUS]);
         f.read(0xFFC0_0000, &mut b);
         assert_eq!(b[0], 0x00, "status register reads as CLEARED (0x00)");
+    }
+
+    #[test]
+    fn reset_returns_to_read_array_mode() {
+        let mut f = PFlash::new(0, vec![0xAAu8; SECTOR as usize]);
+        // leave the flash in READ_STATUS mode and with a pending write cycle
+        f.write(0x10, &[CMD_READ_STATUS]);
+        let mut b = [0u8; 1];
+        f.read(0x10, &mut b);
+        assert_eq!(b[0], 0x80, "READ_STATUS shows the ready status");
+        f.write(0x10, &[CMD_PROGRAM]); // wcycle = 1, a half-issued command
+        f.reset();
+        f.read(0x10, &mut b);
+        assert_eq!(b[0], 0xAA, "after reset the store is readable again");
+        // and a new command cycle still works
+        f.write(0x20, &[CMD_PROGRAM]);
+        f.write(0x20, &[0x00]);
+        f.read(0x20, &mut b);
+        assert_eq!(b[0], 0x00);
     }
 
     #[test]
