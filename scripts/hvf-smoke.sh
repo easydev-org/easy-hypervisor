@@ -18,8 +18,18 @@ OUT="$WD/run.out"
 ERR="$WD/run.err"
 rm -f "$SERIAL" "$OUT" "$ERR"
 
-"$EHYP" run --config "$CFG" >"$OUT" 2>"$ERR" &
-PID=$!
+# Run ehyp in its own session with stdin/stdout/stderr fully redirected: if the vCPU thread
+# wedges inside a Hypervisor.framework call, SIGKILL cannot be delivered and the process would
+# otherwise keep the CI step's output pipe open forever (the step never completes, even though
+# this script exits).
+rm -f "$WD/ehyp.pid"
+if command -v setsid >/dev/null 2>&1; then
+  setsid "$EHYP" run --config "$CFG" >"$OUT" 2>"$ERR" </dev/null &
+  PID=$!
+else
+  "$EHYP" run --config "$CFG" >"$OUT" 2>"$ERR" </dev/null &
+  PID=$!
+fi
 deadline=$(( $(date +%s) + TIMEOUT ))
 found=0
 bad=0
@@ -50,6 +60,8 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
 done
 if kill -0 "$PID" 2>/dev/null; then
   kill -9 "$PID" 2>/dev/null || true
+  # Best effort: kill the whole process group / session too.
+  kill -9 -"$PID" 2>/dev/null || true
 fi
 # Do not `wait` on the process: if a vCPU thread is wedged inside a kernel Hypervisor.framework
 # call, SIGKILL may not take effect promptly, and a background wait would keep this step's stdout

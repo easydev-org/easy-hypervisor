@@ -354,7 +354,28 @@ jobs:
           initrd = "$PWD/guest/initrd.cpio.gz"
           cmdline = "console=ttyS0 quiet"
           EOF
-          bash scripts/hvf-smoke.sh "$wd/m.toml" "$wd" "EHYP_SMOKE_OK" "" 180
+          # Hard wall-clock bound: the smoke script itself has a deadline, but on the hosted
+          # macOS runner a step that blocks inside a kernel HVF call never returns and
+          # timeout-minutes does not fire. Run it under a python timeout that always prints the
+          # partial logs and exits.
+          python3 - <<'PY'
+          import subprocess, sys, glob
+          try:
+              r = subprocess.run(["bash", "scripts/hvf-smoke.sh", "run-base/m.toml", "run-base",
+                                  "EHYP_SMOKE_OK", "", "180"], timeout=300)
+              rc = r.returncode
+          except subprocess.TimeoutExpired:
+              print("SMOKE WATCHDOG: script did not return in 300s")
+              rc = 124
+          for f in ["run-base/run.out", "run-base/run.err", "run-base/serial.log"]:
+              try:
+                  data = open(f, "rb").read()[-4000:].decode(errors="replace")
+              except OSError:
+                  continue
+              print("=== %s (tail) ===" % f)
+              print(data)
+          sys.exit(0 if rc == 0 else 1)
+          PY
           grep -a "Linux version" "$wd/serial.log"
 
       - name: boot microvm guest under HVF (SMP - 2 vCPUs online)
