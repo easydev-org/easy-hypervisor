@@ -7,6 +7,11 @@
 
 use super::cpu::*;
 
+thread_local! {
+    /// Start RIP of the instruction currently being executed (diagnostics: undo-watch).
+    pub static LAST_START_RIP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Recent RIP ring (diagnostics under EHYP_X86_TCG_TRACE).
 pub static RIP_RING: std::sync::Mutex<Option<std::collections::VecDeque<(u64, u64)>>> =
     std::sync::Mutex::new(None);
@@ -597,6 +602,7 @@ impl<'a> Exec<'a> {
     pub fn step(&mut self) -> Result<StepDone, Stop> {
         self.bus.req = None;
         let start_rip = self.cpu.rip;
+        LAST_START_RIP.with(|c| c.set(start_rip));
         if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
             ring_push(start_rip, self.cpu.regs[RSP]);
             use std::sync::atomic::{AtomicU64, Ordering};

@@ -131,6 +131,25 @@ pub enum PendingIo {
 
 /// Host monotonic clock used for the LAPIC timer when the LAPIC page is accessed directly by
 /// the interpreter (the same clock as the backend's `now_ns()`).
+use std::sync::OnceLock;
+
+/// Recent user-space memory writes for undo-watch diagnostics (va, val, size, rip, rsp).
+static REGREC: std::sync::Mutex<Option<std::collections::VecDeque<(u64, u64, u8, u64, u64)>>> =
+    std::sync::Mutex::new(None);
+
+static WATCH_SPEC: OnceLock<(u64, u64)> = OnceLock::new();
+
+/// Parse EHYP_TCG_WATCH="0xADDR[,LEN]" once; (0,0) when unset/invalid.
+pub(crate) fn watch_spec() -> (u64, u64) {
+    *WATCH_SPEC.get_or_init(|| {
+        let Ok(v) = std::env::var("EHYP_TCG_WATCH") else { return (0, 0) };
+        let mut it = v.split(',');
+        let addr = it.next().and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+        let len = it.next().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0x1000);
+        if addr == 0 { (0, 0) } else { (addr, len) }
+    })
+}
+
 fn bus_now_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -742,6 +761,27 @@ impl X86Cpu {
     }
 
     pub fn write_linear(&mut self, bus: &mut Bus, va: u64, size: usize, val: u64) -> Result<(), Stop> {
+        // Memory-watch diagnostic: EHYP_TCG_WATCH=<hex addr>[,<len>] prints every write that
+        // overlaps [addr, addr+len). Used to find which instruction/context corrupts a user
+        // structure (e.g. ld-musl's regcomp tables under ACPI-mode TCG).
+        if std::env::var_os("EHYP_TCG_WATCH").is_some() {
+            let (waddr, wlen) = watch_spec();
+            if waddr != 0 && va < waddr.wrapping_add(wlen) && va.saturating_add(size as u64) > waddr {
+                eprintln!("[x86-tcg] WATCH write va={:#x} size={} val={:#x} rip={:#x} rsp={:#x}", va, size, val, self.rip, self.regs[RSP]);
+            }
+        }
+        // Undo-watch: remember recent user-space writes (address, value, size, rip) so a USER #PF
+        // can print which instruction last wrote the surrounding bytes (e.g. a 4-byte truncated
+        // pointer). Only for user addresses (va < 1<<47).
+        if va < (1u64 << 47) && size <= 8 {
+            let mut g = REGREC.lock().unwrap_or_else(|e| e.into_inner());
+            let q = g.get_or_insert_with(|| std::collections::VecDeque::with_capacity(16384));
+            if q.len() >= 16384 {
+                q.pop_front();
+            }
+            let srip = crate::arch::x86_64::tcg::exec::LAST_START_RIP.with(|c| c.get());
+            q.push_back((va, val, size as u8, if srip != 0 { srip } else { self.rip }, self.regs[RSP]));
+        }
         let pa = match self.translate(bus, va, true, false) {
             Ok(p) => p,
             Err((v, e)) => {
@@ -1050,6 +1090,34 @@ impl X86Cpu {
                 for i in 0..24usize { bs[i] = self.read_linear(bus, self.rip.wrapping_sub(12).wrapping_add(i as u64), 1).unwrap_or(0) as u8; }
                 eprintln!("[x86-tcg] USER #PF code bytes @rip-12: {:02x?}", bs);
                 if crash_like {
+                    // Undo-watch: (1) find any recent user-space write whose value's low 32 bits
+                    // equal the truncated index register (the corrupting store); (2) list the
+                    // writes near the faulting base pointer.
+                    {
+                        if let Some(q) = REGREC.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                            let rax32 = self.regs[0] & 0xffff_ffff;
+                            let mut n = 0;
+                            for (va, val, sz, rip, rsp) in q.iter().rev() {
+                                if (*val & 0xffff_ffff) == rax32 && rax32 != 0 {
+                                    eprintln!("[x86-tcg] USER #PF undo-match: wr va={:#x} sz={} val={:#x} rip={:#x} rsp={:#x}", va, sz, val, rip, rsp);
+                                    n += 1;
+                                    if n >= 8 { break; }
+                                }
+                            }
+                            eprintln!("[x86-tcg] USER #PF undo-match: {} hits for rax32={:#x}", n, rax32);
+                            let lo = self.regs[15].min(self.regs[13]).saturating_sub(0x2000);
+                            let hi = self.regs[15].max(self.regs[13]).saturating_add(0x2000);
+                            let mut m = 0;
+                            for (va, val, sz, rip, rsp) in q.iter().rev().take(4000) {
+                                if *va >= lo && *va < hi {
+                                    eprintln!("[x86-tcg] USER #PF undo: wr va={:#x} sz={} val={:#x} rip={:#x} rsp={:#x}", va, sz, val, rip, rsp);
+                                    m += 1;
+                                    if m >= 8 { break; }
+                                }
+                            }
+                            eprintln!("[x86-tcg] USER #PF undo: {} shown (window {:#x}..{:#x})", m, lo, hi);
+                        }
+                    }
                     let r14 = self.regs[14];
                     let r13 = self.regs[13];
                     let rsp = self.regs[RSP];
