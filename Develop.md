@@ -176,6 +176,7 @@
 ## 8. 关键文件索引
 
 - `docs/remaining-work.md`：Round 37 路线图与逐阶段详细记录（P2/P4/P5/HVF-x86 设计、已测结果、已知问题）。
+- `docs/ghactrl-guide.md`：**用 ghactrl 启动一个 GitHub Actions runner console 并实时连进去执行命令的指南**（relay.fenjin.org + ghactrl-cli v0.6.0 + `dev-console.yml`；含 dispatch / operator --exec / run+task / 常见问题）。
 - `crates/easy-hypervisor-vmm/src/arch/x86_64/tcg/{mod,cpu,exec,machine}.rs`：P4 解释器。
 - `crates/easy-hypervisor-vmm/src/arch/aarch64/tcg/{trans,jit,jit_arm64,machine,gic,bus,cpu/*}.rs`：P1/P5。
 - `crates/easy-hypervisor-vmm/src/hv_hvf.rs`：HVF-x86 后端；`lib.rs::open_hypervisor`：后端分发。
