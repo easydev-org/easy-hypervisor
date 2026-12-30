@@ -183,7 +183,27 @@ impl Hypervisor for KvmHv {
         // core_count=thread_count=1 while the MADT registers `vcpus` CPUs and panics in
         // x86_validate_topology() ("1 threads but N registered from MADT"). qemu installs the
         // same filter (KVM_X86_SET_MSR_FILTER) and answers with threads | cores << 16.
-        if self.kvm.check_extension_int(kvm_ioctls::Cap::X86MsrFilter) > 0 {
+        // KVM only forwards MSR exits to userspace when the X86_USER_SPACE_MSR capability is
+        // enabled with the Filter exit reason; without it a filtered MSR access is instead
+        // turned into a guest #GP (or reads as 0 with ignore_msrs), which made XNU panic
+        // silently right after "jumping to kernel" (no serial output).
+        if self.kvm.check_extension_int(kvm_ioctls::Cap::X86UserSpaceMsr) > 0 {
+            let cap = kvm_bindings::kvm_enable_cap {
+                cap: kvm_ioctls::Cap::X86UserSpaceMsr as u32,
+                // args[0] = exit reasons bitmap: UNKNOWN | INVAL | FILTER
+                args: [0x7, 0, 0, 0],
+                ..Default::default()
+            };
+            match vm.enable_cap(&cap) {
+                Ok(()) => tracing::info!("KVM_CAP_X86_USER_SPACE_MSR enabled"),
+                Err(e) => tracing::warn!(err = %e, "KVM_CAP_X86_USER_SPACE_MSR enable failed"),
+            }
+        } else {
+            tracing::warn!("KVM_CAP_X86_USER_SPACE_MSR unsupported");
+        }
+        if self.kvm.check_extension_int(kvm_ioctls::Cap::X86MsrFilter) > 0
+            && std::env::var("EHYP_NO_MSR35").is_err()
+        {
             let bitmap = [0u8; 1];
             let range = kvm_ioctls::MsrFilterRange {
                 flags: kvm_ioctls::MsrFilterRangeFlags::READ,
