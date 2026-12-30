@@ -265,8 +265,12 @@ impl Q35Layout {
         let mut virtio_extra: Vec<(&'static str, Placement, u32)> = Vec::new();
         {
             let mut next_auto = SLOT_VIRTIO_EXTRA_START;
-            let next_gsi = PCI_VIRTIO_GSI_BASE;
-            for (i, name) in config.virtio.enabled_names().into_iter().enumerate() {
+            // Monotonic GSI cursor: virtio-input is a keyboard+tablet pair and consumes TWO
+            // consecutive GSIs (gsi for the keyboard, gsi+1 for the tablet), so a device after
+            // it must start at gsi+2 instead of colliding with the tablet's GSI (which shared
+            // an INTx line and hung NetBSD's softints).
+            let mut next_gsi = PCI_VIRTIO_GSI_BASE;
+            for name in config.virtio.enabled_names().into_iter() {
                 let slot = match config.virtio.slot_of(name) {
                     Some(s) => s,
                     None => {
@@ -306,8 +310,20 @@ impl Q35Layout {
                     "virtio-vhost-user" => "virtio-vhost-user",
                     _ => "virtio-extra",
                 };
-                let gsi = next_gsi + i as u32;
-                plan.place_intx(static_name, Placement::new(0, slot, 0), gsi)?;
+                let gsi = next_gsi;
+                next_gsi += 1;
+                // evio-channel / evio-shmem are host control/data-plane transports driven by
+                // evcore over MSI-X (or polling); their guests never claim a legacy INTx line.
+                // On ICH9 the PIRQ swizzle shares one PIRQ (16+pirq) between 4 slots, so an
+                // unclaimed INTx line left asserted by evio-channel (no ISR reader) kept a PIRQ
+                // shared with virtio-rng/virtio-balloon high forever -> NetBSD "softints stuck".
+                // Plan them WITHOUT a legacy GSI so they never drive an INTx line.
+                let no_intx = matches!(static_name, "evio-channel" | "evio-shmem");
+                if no_intx {
+                    plan.place(static_name, Placement::new(0, slot, 0), None, 0)?;
+                } else {
+                    plan.place_intx(static_name, Placement::new(0, slot, 0), gsi)?;
+                }
                 if static_name == "virtio-scsi" {
                     virtio_scsi = true;
                     virtio_scsi_queues = config.virtio.scsi.queues;
@@ -328,6 +344,7 @@ impl Q35Layout {
                         )));
                     }
                     let gsi2 = gsi + 1;
+                    next_gsi = gsi2 + 1;
                     plan.place_intx("virtio-input-tab", Placement::new(0, slot2, 0), gsi2)?;
                     virtio_extra.push(("virtio-input-tab", Placement::new(0, slot2, 0), gsi2));
                     // Keep the auto-slot cursor past the tablet so later devices do not collide.
