@@ -1128,6 +1128,31 @@ impl X86Cpu {
                                 }
                             }
                             eprintln!("[x86-tcg] USER #PF undo: {} shown (window {:#x}..{:#x})", m, lo, hi);
+                            // Frame window: writes to the stack slots around the faulting RSP
+                            // (the truncated pointer value sits in a stack slot of this frame).
+                            let sp = self.regs[RSP];
+                            let mut k = 0;
+                            for (va, val, sz, rip, rsp) in q.iter().rev().take(4000) {
+                                if *va >= sp.saturating_sub(0x100) && *va < sp.saturating_add(0x200) {
+                                    eprintln!("[x86-tcg] USER #PF undo-sp: wr va={:#x} sz={} val={:#x} rip={:#x} rsp={:#x}", va, sz, val, rip, rsp);
+                                    k += 1;
+                                    if k >= 30 { break; }
+                                }
+                            }
+                            eprintln!("[x86-tcg] USER #PF undo-sp: {} shown (rsp={:#x})", k, sp);
+                            // Struct window around r14: -0x38(%r14) is the table index that was
+                            // truncated (the 32-bit value loaded into rax/r15d by 0x30c8e/0x30e18).
+                            let r14 = self.regs[14];
+                            let (a, b) = (r14.saturating_sub(0x100), r14.saturating_add(0x100));
+                            let mut j = 0;
+                            for (va, val, sz, rip, rsp) in q.iter().rev().take(8000) {
+                                if *va >= a && *va < b {
+                                    eprintln!("[x86-tcg] USER #PF undo-r14: wr va={:#x} sz={} val={:#x} rip={:#x} rsp={:#x}", va, sz, val, rip, rsp);
+                                    j += 1;
+                                    if j >= 20 { break; }
+                                }
+                            }
+                            eprintln!("[x86-tcg] USER #PF undo-r14: {} shown ({:#x}..{:#x})", j, a, b);
                         }
                     }
                     let r14 = self.regs[14];
