@@ -255,7 +255,7 @@ impl VirtioPciBlk {
             self.device_feature_select,
             self.num_queues,
             self.iommu.is_some(),
-            true,
+            !crate::envcfg::flag("EHYP_NO_PACKED_RING"),
         )
     }
 
@@ -348,6 +348,9 @@ impl PciDeviceInfo for VirtioPciBlk {
     }
 
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
+        if crate::envcfg::flag("EHYP_TRACE_VIRTIO_PCI") {
+            eprintln!("VPCI_RD bar={} off={:#x} len={}", bar, offset, data.len());
+        }
         // LEGACY mode: the only BAR is an I/O-port window; serve the 0.9.5 register image.
         if self.legacy_mode {
             self.legacy_read(offset, data);
@@ -753,6 +756,11 @@ impl<M: GuestMem> PciDevice<M> for VirtioPciBlk {
 
 impl VirtioPciBlk {
     fn mmio_write_impl<M: GuestMem>(&mut self, bar: u8, offset: u64, data: &[u8], mem: &M) {
+        if crate::envcfg::flag("EHYP_TRACE_VIRTIO_PCI") {
+            let mut v = 0u64;
+            for (i, &b) in data.iter().take(8).enumerate() { v |= (b as u64) << (8 * i); }
+            eprintln!("VPCI_WR bar={} off={:#x} len={} val={:#x} status={:#x} feats={:#x}", bar, offset, data.len(), v, self.device_status, self.driver_features);
+        }
         // LEGACY mode: the only BAR is an I/O-port window; serve the 0.9.5 register image.
         if self.legacy_mode {
             self.legacy_write(offset, data, mem);
