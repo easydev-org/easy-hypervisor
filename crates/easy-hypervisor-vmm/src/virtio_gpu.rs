@@ -354,6 +354,11 @@ impl GpuCore {
             tracing::debug!(typ = format!("{:#x}", typ), len = cmd.len(), "gpu cmd");
         }
         let mut resp = vec![0u8; 24];
+        let trace_gpu = crate::envcfg::flag("EHYP_TRACE_VIRTIO_GPU");
+        if trace_gpu {
+            let a = |o: usize| virtio_ring::le_u32(&cmd, o).unwrap_or(0);
+            eprintln!("[gpu] cmd typ={:#x} len={} a24={} a28={} a32={} a36={}", typ, cmd.len(), a(24), a(28), a(32), a(36));
+        }
         let ok_type: u32 = match typ {
             CMD_GET_DISPLAY_INFO => RESP_OK_DISPLAY_INFO,
             CMD_GET_EDID => RESP_OK_EDID,
@@ -482,6 +487,9 @@ impl GpuCore {
             _ => RESP_ERR_UNSPEC,
         };
         resp[0..4].copy_from_slice(&ok_type.to_le_bytes());
+        if crate::envcfg::flag("EHYP_TRACE_VIRTIO_GPU") {
+            eprintln!("[gpu] resp typ={:#x} -> {:#x} extra={:02x?}", typ, ok_type, &resp[24..resp.len().min(40)]);
+        }
         if cmd.len() >= 24 {
             resp[4..8].copy_from_slice(&cmd[4..8]); // flags
             resp[8..16].copy_from_slice(&cmd[8..16]); // fence_id

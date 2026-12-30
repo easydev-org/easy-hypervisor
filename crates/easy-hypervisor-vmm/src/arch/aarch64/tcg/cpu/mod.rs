@@ -399,8 +399,37 @@ impl Aarch64 {
                     let mut w2 = [0u32; 8];
                     for i in 0..8 { if let Ok(v) = bus.read(src.wrapping_sub(0x20) + (i*4) as u64, 4) { w2[i] = v as u32; } }
                     eprintln!("[arm-exc] mem @x1-0x20={:#x}: {:08x?}", src.wrapping_sub(0x20), w2);
+                    if let Some(list) = crate::envcfg::get("EHYP_ARM_EXC_DUMP_ADDR") {
+                        for tok in list.split(',') {
+                            let t = tok.trim().trim_start_matches("0x");
+                            if let Ok(a) = u64::from_str_radix(t, 16) {
+                                let mut q = [0u64; 16];
+                                for i in 0..16 { let mut b = [0u8; 8]; let mut ok = true; for k in 0..8 { match bus.read(a + (i*8+k) as u64, 1) { Ok(v) => b[k] = v as u8, Err(_) => { ok = false; break; } } } if ok { q[i] = u64::from_le_bytes(b); } }
+                                eprintln!("[arm-exc] dump @{:#x}: {:016x?}", a, q);
+                            }
+                        }
+                    }
+                    for (nm, a) in [("x30", self.x[30]), ("x30-0x40", self.x[30].wrapping_sub(0x40))] {
+                        let mut ww = [0u32; 16];
+                        for i in 0..16 { if let Ok(v) = bus.read(a + (i*4) as u64, 4) { ww[i] = v as u32; } }
+                        eprintln!("[arm-exc] code @{}={:#x}: {:08x?}", nm, a, ww);
+                    }
+                    // walk the x29 frame chain
+                    let mut fp = self.x[29];
+                    for _ in 0..10 {
+                        if fp == 0 { break; }
+                        let mut b = [0u8; 16];
+                        let mut ok = true;
+                        for k in 0..16usize { match bus.read(fp.wrapping_add(k as u64), 1) { Ok(v) => b[k] = v as u8, Err(_) => { ok = false; break; } } }
+                        if !ok { break; }
+                        let prev = u64::from_le_bytes([b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]]);
+                        let ret = u64::from_le_bytes([b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]]);
+                        eprintln!("[arm-exc] frame fp={:#x} prev={:#x} ret={:#x} (va_ret={:#x})", fp, prev, ret, ret.wrapping_sub(0xae360830));
+                        if prev <= fp { break; }
+                        fp = prev;
+                    }
                     if let Some(q) = PC_RING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                        let v: Vec<String> = q.iter().rev().take(64).rev().map(|(pc, sp, x0, x1, x2, x3)| format!("{:#x}:{:#x}:{:#x}:{:#x}:{:#x}:{:#x}", pc, sp, x0, x1, x2, x3)).collect();
+                        let v: Vec<String> = q.iter().rev().take(48).rev().map(|(pc, x30, x0, x1, x2, x3)| format!("{:#x}:{:#x}:{:#x}:{:#x}:{:#x}:{:#x}", pc, x30, x0, x1, x2, x3)).collect();
                         eprintln!("[arm-exc] ring {}", v.join(" "));
                     }
                 }
@@ -1007,7 +1036,7 @@ impl Aarch64 {
             let mut g = PC_RING.lock().unwrap_or_else(|e| e.into_inner());
             let q = g.get_or_insert_with(|| std::collections::VecDeque::with_capacity(256));
             if q.len() >= 256 { q.pop_front(); }
-            q.push_back((self.pc, self.sp, self.x[0], self.x[1], self.x[2], self.x[3]));
+            q.push_back((self.pc, self.x[30], self.x[0], self.x[1], self.x[2], self.x[3]));
         }
         let pc = self.pc;
         let i = self.fetch(bus)?;
@@ -1185,6 +1214,10 @@ impl Aarch64 {
         } else if i & 0xffd0_0000 == 0xd510_0000 {
             // ---- MRS / MSR (register)
             let key = (i >> 5) & 0x7fff;
+            if crate::envcfg::flag("EHYP_ARM_SYSREG_TRACE") && self.el == 1 && self.pc < 0xffff_8000_0000_0000 && self.pc > 0x4000_0000 {
+                let rdv = self.rz(rd);
+                eprintln!("[arm-sysreg] {} key={:#x} rt={} val={:#x} pc={:#x}", if (i>>21)&1==1 {"MRS"} else {"MSR"}, key, rd, rdv, self.pc);
+            }
             if self.el == 0 && (key >> 11) & 7 != 3 {
                 return Err(self.undef(i)); // only op1 = 3 (EL0-accessible) registers
             }
