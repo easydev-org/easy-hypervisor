@@ -2478,48 +2478,28 @@ impl HvfVcpu {
             }
             // Stage a pending interrupt into the VM-entry interruption-info field (or NMI).
             let _ = self.inject_pending()?;
-            // Bound each VM-entry slice to ~5 ms so the vCPU thread returns to userspace regularly
-            // (checking stop requests, device events, and avoiding a kernel-wedged thread on exit).
-            let deadline = host_deadline_after_ns(5_000_000);
-            // If the mach-timebase conversion failed we cannot compute a deadline at all: run
-            // blocking (hv_vcpu_run) instead of hv_vcpu_run_until(HV_DEADLINE_FOREVER) so the
-            // preemption-timer VMCS setup is not required and kicks still wake the vCPU.
-            let mut r = if deadline == HV_DEADLINE_FOREVER {
-                unsafe { hv_vcpu_run(v) }
-            } else {
-                unsafe { hv_vcpu_run_until(v, deadline) }
-            };
-            if r != HV_SUCCESS && deadline != HV_DEADLINE_FOREVER {
-                // A finite deadline was still rejected even though PIN_BASED_VMX_PREEMPTION_TIMER
-                // is now enabled (e.g. a host where the preemption timer is unavailable). Fall
-                // back to the plain blocking hv_vcpu_run (qemu's hvf backend does the same when
-                // the deadline is unsupported). Returning Exit::Yield here would re-enter
-                // immediately and spin at 100% CPU forever without ever exiting; the vCPU can
-                // still be kicked out by hv_vcpu_interrupt (device MSI / timer thread) and stop
-                // requests are checked on every exit. Log once so the CI log is not flooded.
-                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                if !WARNED.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
-                        ret = format!("{:#x}", r as u32),
-                        "hv_vcpu_run_until(finite deadline) rejected; falling back to hv_vcpu_run"
-                    );
-                }
-                r = unsafe { hv_vcpu_run(v) };
-            }
+            // Run the vCPU BLOCKING via hv_vcpu_run (no VMX preemption-timer deadline).
+            //
+            // Evidence from the GitHub-hosted macOS 26 Intel runner (hv-hvf-boot workflow):
+            //   - hv_vm_create / hv_vcpu_create succeed in 2 s (probe A, and hv-host-smoke);
+            //   - hv_vcpu_run_until(v, 1ms deadline) NEVER RETURNS (probe B hangs 20+ minutes,
+            //     even a shell `SECONDS` watchdog inside the step does not fire; the step has to
+            //     be force-cancelled).
+            // Apple's docs say a finite deadline is implemented with the VMX preemption timer and
+            // returns HV_UNSUPPORTED on hardware without it; on this runner it instead wedges the
+            // vCPU thread. hv_vcpu_run is the plain blocking form used by qemu's hvf backend and
+            // is wakeable by hv_vcpu_interrupt (which the userspace LAPIC timer thread, signal_msi
+            // and IPI delivery all call). Every exit still lets the run loop check stop requests.
+            // (Historical: with a finite deadline rejected, returning Exit::Yield caused a 100% CPU
+            // Yield spin because the loop re-entered immediately; hv_vcpu_run blocks properly.)
+            let r = unsafe { hv_vcpu_run(v) };
             if r != HV_SUCCESS {
-                let status = {
-                    let mut st: u32 = 0;
-                    // hv_vcpu_vmx_status is optional; ignore if unavailable.
-                    let _ = st;
-                    0u32
-                };
-                let _ = status;
                 tracing::warn!(
                     ret = format!("{:#x}", r as u32),
                     rip = format!("{:#x}", rreg(v, HV_X86_RIP).unwrap_or(0)),
-                    "hv_vcpu_run_until failed"
+                    "hv_vcpu_run failed"
                 );
-                return Err(hv_err("hv_vcpu_run_until", r));
+                return Err(hv_err("hv_vcpu_run", r));
             }
             let reason_raw = rvmcs(v, VMCS_RO_EXIT_REASON)?;
             let reason = (reason_raw & 0xffff) as u32;
