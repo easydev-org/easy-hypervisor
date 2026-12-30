@@ -1,0 +1,182 @@
+name: arm64-uefi-tcg
+
+# AArch64 UEFI boot smoke (AAVMF firmware -> BdsDxe -> grub -> arm64 Linux -> initramfs/systemd) under
+# easy-hypervisor's TCG machine, on BOTH Ubuntu 26.04 runners: x86_64 (amd64) and native arm64.
+# It uses the published Ubuntu 26.04 arm64 cloud image as a disk, extracts AAVMF from qemu-efi-aarch64,
+# patches the ESP's grub.cfg to add earlycon=pl011 (console=ttyAMA0 is not registered on the ACPI path)
+# and asserts the serial log goes all the way from the firmware to systemd in the initramfs.
+on:
+  push:
+    branches: [feat/aarch64, main]
+    paths:
+      - '.github/workflows/arm64-uefi-tcg.yml'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  uefi-boot:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: apt deps
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft* /etc/apt/sources.list.d/azure* || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler build-essential cmake pkg-config zstd curl cpio e2fsprogs qemu-utils mtools dosfstools
+          protoc --version
+
+      - name: rust toolchain
+        run: |
+          set -eu
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: build ehyp (TCG backend)
+        run: |
+          cargo build --release --locked -p easy-hypervisor-cli
+          ls -la target/release/ehyp
+
+      - name: fetch AAVMF firmware (from qemu-efi-aarch64)
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          # The package is arch-independent (all): it carries the arm64 EDK2/ArmVirtQemu firmware.
+          if apt-get download qemu-efi-aarch64 2>/dev/null; then
+            dpkg-deb -x qemu-efi-aarch64_*.deb work/efi
+          else
+            curl -fsSL --retry 3 -o work/qemu-efi-aarch64.deb \
+              "http://mirrors.huaweicloud.com/ubuntu/pool/main/e/edk2/qemu-efi-aarch64_2025.11-3ubuntu7.4_all.deb"
+            dpkg-deb -x work/qemu-efi-aarch64.deb work/efi
+          fi
+          ls -la work/efi/usr/share/AAVMF/
+          cp work/efi/usr/share/AAVMF/AAVMF_CODE.fd work/AAVMF_CODE.fd
+          cp work/efi/usr/share/AAVMF/AAVMF_VARS.fd work/AAVMF_VARS.fd
+
+      - name: fetch Ubuntu 26.04 arm64 cloud image and patch the ESP grub.cfg
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o work/ubuntu.img \
+            https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-arm64.img
+          qemu-img convert -O raw work/ubuntu.img work/root.raw
+          python3 - <<'PY'
+          import struct
+          f=open('work/root.raw','rb')
+          f.seek(512); hdr=f.read(92)
+          part_lba=struct.unpack_from('<Q', hdr, 72)[0]
+          nent, esz=struct.unpack_from('<II', hdr, 80)
+          f.seek(part_lba*512); arr=f.read(nent*esz)
+          parts=[]
+          for i in range(nent):
+              e=arr[i*esz:(i+1)*esz]
+              first,last=struct.unpack_from('<QQ', e, 32)
+              if first: parts.append((i+1, first, last))
+          # The ESP is the small FAT partition (the one starting with an 'EFI' directory)
+          for num,first,last in parts:
+              size=(last-first+1)*512
+              if 50*1024*1024 < size < 300*1024*1024:
+                  with open('work/root.raw','rb') as src, open('work/esp.img','wb') as out:
+                      src.seek(first*512); out.write(src.read(size))
+                  print('esp partition', num, first, size); break
+          else:
+              raise SystemExit('no ESP found')
+          PY
+          # The grub.cfg on the ESP only has "configfile ($root)/grub/grub.cfg"; the real one lives in
+          # the ext4 boot partition and lacks earlycon, so replace the ESP's grub.cfg with a direct
+          # menu that adds earlycon=pl011 (console=ttyAMA0 is not registered on the ACPI path).
+          # Discover the kernel/initrd names and the root filesystem UUID from the real grub.cfg (the
+          # ESP's grub.cfg only does "configfile ($root)/grub/grub.cfg"; the real one is in the ext4
+          # boot partition and lacks earlycon). Then build a direct menu with earlycon=pl011 added.
+          python3 - <<'PY'
+          import struct, subprocess, re, os
+          f=open('work/root.raw','rb')
+          f.seek(512); hdr=f.read(92)
+          part_lba=struct.unpack_from('<Q', hdr, 72)[0]
+          nent, esz=struct.unpack_from('<II', hdr, 80)
+          f.seek(part_lba*512); arr=f.read(nent*esz)
+          boot_part=None
+          for i in range(nent):
+              e=arr[i*esz:(i+1)*esz]
+              first,last=struct.unpack_from('<QQ', e, 32)
+              sz=(last-first+1)*512
+              if first and 500*1024*1024 < sz < 1500*1024*1024:
+                  boot_part=(first, sz)
+          assert boot_part, 'no boot partition'
+          first, sz = boot_part
+          with open('work/root.raw','rb') as src, open('work/boot.img','wb') as out:
+              src.seek(first*512); out.write(src.read(sz))
+          cfg = subprocess.run(['debugfs','-R','cat /grub/grub.cfg','work/boot.img'], capture_output=True, text=True).stdout
+          kern = re.search(r'linux\s+\S*?(/vmlinuz-\S+)', cfg)
+          init = re.search(r'initrd\s+\S*?(/initrd\.img-\S+)', cfg)
+          uuid = re.search(r'search --no-floppy --fs-uuid --set=root (\S+)', cfg)
+          assert kern and init and uuid, (kern, init, uuid)
+          line = f"search.fs_uuid {uuid.group(1)} root\nset prefix=($root)'/grub'\nlinux ($root){kern.group(1)} root=LABEL=cloudimg-rootfs ro console=ttyAMA0 earlycon=pl011,0x09000000\ninitrd ($root){init.group(1)}\nboot\n"
+          open('work/grub.cfg','w').write(line)
+          print('grub.cfg ->', line.replace(chr(10), ' | '))
+          PY
+          mcopy -o -i work/esp.img work/grub.cfg "::/EFI/UBUNTU/grub.cfg"
+          python3 - <<'PY'
+          import struct
+          f=open('work/root.raw','rb')
+          f.seek(512); hdr=f.read(92)
+          part_lba=struct.unpack_from('<Q', hdr, 72)[0]
+          nent, esz=struct.unpack_from('<II', hdr, 80)
+          f.seek(part_lba*512); arr=f.read(nent*esz)
+          for i in range(nent):
+              e=arr[i*esz:(i+1)*esz]
+              first,last=struct.unpack_from('<QQ', e, 32)
+              if first and 50*1024*1024 < (last-first+1)*512 < 300*1024*1024:
+                  esp=open('work/esp.img','rb').read()
+                  with open('work/root.raw','r+b') as out:
+                      out.seek(first*512); out.write(esp)
+                  print('wrote ESP back at', first); break
+          PY
+
+      - name: boot under ehyp UEFI + TCG
+        run: |
+          set -euo pipefail
+          cat > work/machine.toml <<TOML
+          machine = "virt"
+          arch = "aarch64"
+          hypervisor = "tcg"
+          memory_mib = 1024
+          vcpus = 1
+          arm_gic = "v3"
+          pci = true
+          disk = "$PWD/work/root.raw"
+          work_dir = "$PWD/work"
+          serial_log = "$PWD/work/serial.log"
+          [firmware]
+          kind = "uefi"
+          code = "$PWD/work/AAVMF_CODE.fd"
+          vars = "$PWD/work/AAVMF_VARS.fd"
+          TOML
+          # TCG is slow (UEFI->grub->Linux->initrd takes ~10-25 min wall clock on a shared runner).
+          timeout 3600 ./target/release/ehyp run --config work/machine.toml > work/serve.log 2>&1 || true
+          echo "=== serial tail ==="; tr -d '\000' < work/serial.log | tr -d '\033' | tail -40 || true
+          echo "=== serve tail ==="; tail -20 work/serve.log || true
+          grep -aq "UEFI firmware" work/serial.log
+          grep -aq "BdsDxe" work/serial.log
+          grep -aq "Linux version" work/serial.log
+          grep -aq "Run /init as init process" work/serial.log
+
+      - name: upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-uefi-tcg-boot-${{ matrix.os }}
+          path: work
+          if-no-files-found: ignore
+          retention-days: 7
