@@ -43,6 +43,9 @@ const SYS_MPIDR_EL1: u32 = sr(3, 0, 0, 0, 5);
 const SYS_CNTFRQ_EL0: u32 = sr(3, 3, 14, 0, 0);
 const SYS_CNTPCT_EL0: u32 = sr(3, 3, 14, 0, 1);
 const SYS_CNTVCT_EL0: u32 = sr(3, 3, 14, 0, 2);
+/// PMU cycle counter (EDK2's ArmPerformanceCounterLib / TimerLib calibration reads it).
+const SYS_PMCCNTR_EL0: u32 = sr(3, 3, 9, 13, 0);
+const SYS_PMCR_EL0: u32 = sr(3, 3, 9, 12, 0);
 const SYS_CNTP_TVAL: u32 = sr(3, 3, 14, 2, 0);
 const SYS_CNTP_CTL: u32 = sr(3, 3, 14, 2, 1);
 const SYS_CNTP_CVAL: u32 = sr(3, 3, 14, 2, 2);
@@ -699,7 +702,8 @@ impl Aarch64 {
             SYS_DCZID_EL0 => 4, // DC ZVA allowed, 64-byte blocks
             SYS_CLIDR_EL1 => 0,
             SYS_CNTFRQ_EL0 => Clint::FREQ,
-            SYS_CNTPCT_EL0 | SYS_CNTVCT_EL0 => now,
+            SYS_CNTPCT_EL0 | SYS_CNTVCT_EL0 | SYS_PMCCNTR_EL0 => now,
+            SYS_PMCR_EL0 => self.sysreg(key) | 0x4100_0000, // N=1 (64-bit), version 1
             SYS_CNTP_CTL => self.timer_ctl(0, now),
             SYS_CNTV_CTL => self.timer_ctl(1, now),
             SYS_CNTP_CVAL => self.timer[0].1,
