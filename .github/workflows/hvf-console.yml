@@ -1,0 +1,24 @@
+name: hvf-console
+
+# Spawn a controllable macOS 26 Intel runner through easydev-org/gha-runner/orchestrate.yml and run
+# the HVF checks (probe + base smoke) there as agent jobs (see ci.py).
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "all | hvf-probe | hvf-base"
+        required: false
+        default: hvf-probe
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  ci:
+    uses: easydev-org/gha-runner/.github/workflows/orchestrate.yml@main
+    with:
+      path: .
+      entry: ci.py
+      targets: ${{ github.event.inputs.targets || 'hvf-probe' }}
+    secrets: inherit
