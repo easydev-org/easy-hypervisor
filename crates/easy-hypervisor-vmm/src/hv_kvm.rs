@@ -328,6 +328,7 @@ impl Vm for KvmVm {
             ctl: None,
             mperf_fix: self.inner.mperf_fix,
             vcpus: self.inner.vcpus,
+            vcpu_id: id,
         }))
     }
 
@@ -521,6 +522,7 @@ impl Vm for KvmVm {
             ctl: None,
             mperf_fix: self.inner.mperf_fix,
             vcpus: self.inner.vcpus,
+            vcpu_id: 0,
         }))
     }
     fn raw_id(&self) -> i64 {
@@ -815,6 +817,9 @@ pub struct KvmVcpu {
     mperf_fix: bool,
     /// vCPU count reported through MSR_CORE_THREAD_COUNT (0x35).
     vcpus: u32,
+    /// This vCPU's architectural id (0 = BSP). Used to target the right LAPIC in diagnostics and
+    /// to preserve the per-CPU APIC id when the LAPIC is reset on a warm reset.
+    vcpu_id: u32,
 }
 
 /// Value returned for MSR_CORE_THREAD_COUNT (0x35): bits 15:0 = logical processors per package,
@@ -863,6 +868,12 @@ impl KvmVcpu {
         s.cr4 = 0;
         s.cr8 = 0;
         s.efer = 0;
+        // Architectural APICBASE reset value (MSR 0x1B): default phys base 0xFEE00000 + enabled
+        // (bit 11) + BSP bit (bit 8) only on vCPU 0. The old base/target state must not survive a
+        // warm reset: Windows re-initialises from CPUID/MADT and a stale x2APIC-enable bit or
+        // LDR/DFR makes its inter-processor interrupts vanish.
+        s.apic_base = 0xFEE0_0800u64 | if self.vcpu_id == 0 { 0x100 } else { 0 };
+        s.interrupt_bitmap = [0; 4];
         s.gdt.base = 0;
         s.gdt.limit = 0;
         s.idt.base = 0;
@@ -872,6 +883,15 @@ impl KvmVcpu {
         r.rip = 0xFFF0;
         r.rflags = 0x2;
         self.vcpu.set_regs(&r)?;
+        // Reset the LAPIC to its architectural power-on state (mirrors qemu's kvm_lapic_reset):
+        // TPR/ISR/IRR/PPR/timer/ICR/LVT all cleared, spurious vector 0xFF, LVTs masked, and the
+        // per-CPU APIC id preserved. On the adm64 KVM host the in-kernel LAPIC otherwise keeps the
+        // pre-reset state (a pending TSC-deadline timer vector, an in-service IRQ, a non-zero TPR
+        // or an x2APIC-mode LDR) across the 0xCF9 reset, so the re-booted firmware/Windows can run
+        // with interrupts that never arrive and a CPU that spins with IF=0.
+        self.reset_lapic_warm();
+        let _ = self.vcpu.set_vcpu_events(&kvm_bindings::kvm_vcpu_events::default());
+        let _ = self.vcpu.set_debug_regs(&kvm_bindings::kvm_debugregs::default());
         if self.is_bsp {
             let mp = kvm_bindings::kvm_mp_state {
                 mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE,
@@ -879,6 +899,35 @@ impl KvmVcpu {
             let _ = self.vcpu.set_mp_state(mp);
         }
         Ok(())
+    }
+
+    /// Restore the in-kernel LAPIC to its reset register values (xAPIC mode, APIC id = vcpu id).
+    fn reset_lapic_warm(&mut self) {
+        const LVT_MASKED: u32 = 1 << 16;
+        let mut l = LapicState::default();
+        let put = |l: &mut LapicState, off: usize, v: u32| {
+            l.regs[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // LAPIC ID lives in bits 24-31 of the 0x20 register.
+        put(&mut l, 0x20, self.vcpu_id << 24);
+        put(&mut l, 0xD0, 0); // LDR
+        put(&mut l, 0xE0, 0xFFFF_FFFF); // DFR: flat model
+        put(&mut l, 0xF0, 0xFF); // SVR: software disabled, spurious vector 0xFF
+        put(&mut l, 0x280, 0); // ESR
+        put(&mut l, 0x300, 0); // ICR low
+        put(&mut l, 0x310, 0); // ICR high
+        put(&mut l, 0x320, LVT_MASKED); // LVT timer
+        put(&mut l, 0x330, LVT_MASKED); // LVT thermal
+        put(&mut l, 0x340, LVT_MASKED); // LVT perf
+        put(&mut l, 0x350, 0x700); // LVT LINT0: ExtINT
+        put(&mut l, 0x360, 0x400); // LVT LINT1: NMI
+        put(&mut l, 0x370, LVT_MASKED); // LVT error
+        put(&mut l, 0x380, 0); // timer initial count
+        put(&mut l, 0x390, 0); // timer current count
+        put(&mut l, 0x3E0, 0); // timer divide config
+        if let Err(e) = state_set_lapic(&self.vcpu, &l) {
+            tracing::warn!(err = %e, vcpu = self.vcpu_id, "warm reset: KVM_SET_LAPIC failed");
+        }
     }
 
     /// Perform a guest-requested warm reset (0xCF9) if one is pending. Called at the top of run()
@@ -1147,6 +1196,10 @@ impl Vcpu for KvmVcpu {
             rflags: r.rflags,
             cr2: sr.cr2,
         })
+    }
+
+    fn vcpu_id(&self) -> u32 {
+        self.vcpu_id
     }
 
     fn state_handle(&self) -> Option<Box<dyn VcpuState + Send>> {

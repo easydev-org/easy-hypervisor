@@ -376,6 +376,12 @@ pub trait Vcpu: VcpuState + Send {
         None
     }
 
+    /// This vCPU's architectural id (0 = BSP). The default is 0; KVM overrides it so RIP_SAMPLE
+    /// lines from an AP can be told apart from the BSP.
+    fn vcpu_id(&self) -> u32 {
+        0
+    }
+
     /// Queue a virtual interrupt (x86 vector) for delivery on the next guest entry. This is the
     /// backend-neutral inject path that replaces KVM's irqfd/KVM_INTERRUPT: the device model (PIT,
     /// IOAPIC, virtio) calls this with a vector, and the backend arranges delivery. Default: no-op

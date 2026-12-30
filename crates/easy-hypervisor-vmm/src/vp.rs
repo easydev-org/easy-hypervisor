@@ -121,8 +121,8 @@ where
                 // place we can observe where it is executing. Gated on EHYP_RIP_SAMPLE.
                 if crate::envcfg::flag("EHYP_RIP_SAMPLE") {
                     if let Some(d) = vcpu.debug_snapshot() {
-                        eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
-                            d.rip, d.rsp, d.cr3, d.rflags);
+                        eprintln!("RIP_SAMPLE cpu={} rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
+                            vcpu.vcpu_id(), d.rip, d.rsp, d.cr3, d.rflags);
                         static LAST_STUCK: std::sync::atomic::AtomicU64 =
                             std::sync::atomic::AtomicU64::new(0);
                         static STUCK_N: std::sync::atomic::AtomicU32 =
@@ -218,8 +218,8 @@ where
                 // interrupted KVM_RUN; record the guest RIP/CR3 when the diagnostic is on.
                 if crate::envcfg::flag("EHYP_RIP_SAMPLE") {
                     if let Some(d) = vcpu.debug_snapshot() {
-                        eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
-                            d.rip, d.rsp, d.cr3, d.rflags);
+                        eprintln!("RIP_SAMPLE cpu={} rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
+                            vcpu.vcpu_id(), d.rip, d.rsp, d.cr3, d.rflags);
                         // When the guest looks stuck at the same RIP, dump the recent exit ring
                         // once (EHYP_WHPX_RING) so the path that led there is visible.
                         static LAST_STUCK: std::sync::atomic::AtomicU64 =

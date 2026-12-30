@@ -1576,6 +1576,10 @@ impl MicroVm {
                     std::thread::spawn(move || loop {
                         std::thread::sleep(std::time::Duration::from_micros(us));
                         ctl_dbg.kick_bsp();
+                        // Also sample every AP: a stalled SMP guest is often spinning on ONE cpu
+                        // while the other one is blocked; without the AP kick, RIP_SAMPLE only
+                        // ever showed the BSP.
+                        ctl_dbg.kick_aps();
                     });
                 }
             }

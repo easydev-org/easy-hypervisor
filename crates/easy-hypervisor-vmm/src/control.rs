@@ -184,7 +184,7 @@ impl VmContext {
     }
 
     /// Kick every registered AP vCPU thread.
-    fn kick_aps(&self) {
+    pub fn kick_aps(&self) {
         let tids: Vec<u64> = self
             .ap_tids
             .lock()
