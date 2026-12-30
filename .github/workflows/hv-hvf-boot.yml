@@ -288,11 +288,11 @@ jobs:
               print("  %-24s %d bytes" % (f, os.stat(os.path.join("guest", f)).st_size))
           PY
 
-      # Minimal HVF probe step: isolates "can this runner run a vCPU at all" from the Linux
-      # boot path. Uses a file-redirected run + polling deadline (never a pipe wait): a vCPU
-      # thread stuck in a kernel HVF call keeps SIGKILL un-deliverable, so any wrapper that
-      # waits for the child's stdout/stderr pipes to reach EOF would hang forever.
-      - name: HVF pre-flight probe (macos runner sanity, 25s bound)
+      # Minimal HVF probe: isolates "can this runner run a vCPU at all" from the Linux boot
+      # path. Must be a SEPARATE job on the same runner image: the macOS runner's step
+      # machinery hung on the first probe step (never returned even with the shell polling
+      # loop), so keep each step tiny and use job-level timeout-minutes as the outer bound.
+      - name: HVF pre-flight probe (macos runner sanity, 15s bound)
         timeout-minutes: 2
         run: |
           set -uo pipefail
@@ -326,10 +326,10 @@ jobs:
           codesign -s - --entitlements ent.plist -f probe
           ./probe >probe.out 2>&1 </dev/null &
           pid=$!
-          deadline=$((SECONDS + 25))
+          deadline=$((SECONDS + 15))
           while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
           if kill -0 "$pid" 2>/dev/null; then
-            echo "PROBE TIMEOUT (25s): hv_vcpu_run_until did not return"
+            echo "PROBE TIMEOUT (15s): hv_vcpu_run_until did not return"
             kill -9 "$pid" 2>/dev/null || true
             cat probe.out || true
             exit 1
