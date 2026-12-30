@@ -545,10 +545,12 @@ impl MicroVm {
             // says otherwise. With the protocol present, the Windows boot manager (cdboot/bootmgfw)
             // rebuilds its own page tables from the GCD attributes and marks its own code pages XP
             // -> instruction abort at EL1. qemu/dockur pass the same opt-out; do the same.
-            fwfiles.push((
-                "opt/org.tianocore/UninstallMemAttrProtocol".to_string(),
-                b"y".to_vec(),
-            ));
+            if !crate::envcfg::flag("EHYP_ARM_KEEP_MEMATTR") {
+                fwfiles.push((
+                    "opt/org.tianocore/UninstallMemAttrProtocol".to_string(),
+                    b"y".to_vec(),
+                ));
+            }
             let ramfb = config.display.as_ref().map(|d| d.ramfb).unwrap_or(false);
             if ramfb {
                 // QemuRamfbDxe: 28-byte RAMFB_CONFIG, zeroed until the firmware writes it.
