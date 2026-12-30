@@ -1760,6 +1760,106 @@ impl Aarch64 {
             code_map: if self.code_map.is_empty() { 0 } else { self.code_map.as_ptr() as u64 },
             code_map_len: self.code_map.len() as u64,
         };
+        // EHYP_ARM_TRACE_DUMP_DELAY_MS: dump EHYP_ARM_TRACE_DUMP_RANGE (or 2 MiB around pc)
+        // after a wall-clock delay (to capture memory at a late boot stage, e.g. the Windows
+        // recovery screen).
+        if let Some(delay) = crate::envcfg::get("EHYP_ARM_TRACE_DUMP_DELAY_MS").and_then(|v| v.parse::<u64>().ok()) {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            static DUMPED: AtomicBool = AtomicBool::new(false);
+            let t0 = *T0.get_or_init(std::time::Instant::now);
+            if !DUMPED.load(Ordering::Relaxed) && t0.elapsed().as_millis() as u64 >= delay {
+                DUMPED.store(true, Ordering::Relaxed);
+                if let Some(path) = crate::envcfg::get("EHYP_ARM_TRACE_DUMP") {
+                    let (start, len) = match crate::envcfg::get("EHYP_ARM_TRACE_DUMP_RANGE") {
+                        Some(r) => {
+                            let (a, b) = r.split_once('-').unwrap_or((r.as_str(), ""));
+                            let a = u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+                            let b = u64::from_str_radix(b.trim().trim_start_matches("0x"), 16).unwrap_or(a);
+                            (a & !0xfff, b.saturating_sub(a & !0xfff))
+                        }
+                        None => ((self.pc & !0xfff).saturating_sub(0x40000), 0x80000u64),
+                    };
+                    let mut out = Vec::with_capacity(len as usize);
+                    let mut k = 0u64;
+                    while k < len {
+                        if let Some(sl) = bus.guest_bytes_mut(start + k, 0x1000) {
+                            out.extend_from_slice(sl);
+                        } else {
+                            out.extend(std::iter::repeat(0u8).take(0x1000));
+                        }
+                        k += 0x1000;
+                    }
+                    let _ = std::fs::write(&path, &out);
+                    eprintln!("[jit-trace] delayed dump 0x{:x}..0x{:x} to {}", start, start + len, path);
+                }
+                // EHYP_ARM_MEM_SEARCH_UTF16=<text>: scan all guest RAM for UTF-16LE `text`,
+                // print the physical addresses found (diagnostic: locate images by strings).
+                if let Some(needle) = crate::envcfg::get("EHYP_ARM_MEM_SEARCH_UTF16") {
+                    let pat: Vec<u8> = needle.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+                    let rb = bus.ram_base();
+                    let rl = bus.ram_size();
+                    let mut k = 0u64;
+                    let mut hits = 0;
+                    while k + 0x1000 <= rl {
+                        if let Some(sl) = bus.guest_bytes_mut(rb + k, 0x1000) {
+                            if let Some(p) = sl.windows(pat.len()).position(|w| w == &pat[..]) {
+                                let a = rb + k + p as u64;
+                                let mut min_a = a;
+                                if p < 0x40 { // include previous page tail? approximate: report string start only
+                                    let _ = &mut min_a;
+                                }
+                                eprintln!("[jit-trace] mem search {:?}: at {:#x} (page {:#x})", needle, a, rb + k);
+                                hits += 1;
+                            }
+                        }
+                        k += 0x1000;
+                    }
+                    eprintln!("[jit-trace] mem search done, {} hits", hits);
+                }
+            }
+        }
+        if let Some(pts) = trace_pcs() {
+            if pts.contains(&self.pc) {
+                static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 200 {
+                    let insn = bus.read(self.pc, 4).unwrap_or(0) as u32;
+                    eprintln!("[jit-trace] pc={:#x} insn={:#010x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x} x9={:#x} x10={:#x} x11={:#x} x12={:#x} x13={:#x} x14={:#x} x15={:#x} x16={:#x} x17={:#x} x19={:#x} x20={:#x} x21={:#x} x22={:#x} x23={:#x} x24={:#x} x25={:#x} x26={:#x} x27={:#x} sp={:#x} x30={:#x}",
+                        self.pc, insn, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7], self.x[8], self.x[9], self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15], self.x[16], self.x[17], self.x[19], self.x[20], self.x[21], self.x[22], self.x[23], self.x[24], self.x[25], self.x[26], self.x[27], self.sp, self.x[30]);
+                    // EHYP_ARM_TRACE_DUMP=<file>: once, write 2 MiB around pc to a file for offline
+                    // analysis; EHYP_ARM_TRACE_DUMP_RANGE=0xSTART-0xEND overrides the dumped range.
+                    if n == 0 {
+                        if let Some(path) = crate::envcfg::get("EHYP_ARM_TRACE_DUMP") {
+                            let (start, len) = match crate::envcfg::get("EHYP_ARM_TRACE_DUMP_RANGE") {
+                                Some(r) => {
+                                    let (a, b) = r.split_once('-').unwrap_or((r.as_str(), ""));
+                                    let a = u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+                                    let b = u64::from_str_radix(b.trim().trim_start_matches("0x"), 16).unwrap_or(a);
+                                    (a & !0xfff, b.saturating_sub(a & !0xfff))
+                                }
+                                None => {
+                                    let s = (self.pc & !0xfff).saturating_sub(0x40000);
+                                    (s, 0x80000u64)
+                                }
+                            };
+                            let mut out = Vec::with_capacity(len as usize);
+                            let mut k = 0u64;
+                            while k < len {
+                                if let Some(sl) = bus.guest_bytes_mut(start + k, 0x1000) {
+                                    out.extend_from_slice(sl);
+                                } else {
+                                    out.extend(std::iter::repeat(0u8).take(0x1000));
+                                }
+                                k += 0x1000;
+                            }
+                            let _ = std::fs::write(&path, &out);
+                            eprintln!("[jit-trace] dumped 0x{:x}..0x{:x} to {}", start, start + len, path);
+                        }
+                    }
+                }
+            }
+        }
         let f: extern "C" fn(*mut Aarch64, *mut JitCtx) = unsafe { std::mem::transmute(code) };
         f(self as *mut Aarch64, &mut ctx as *mut JitCtx);
         if ctx.exit_code == EXIT_INTERP {
@@ -1864,11 +1964,39 @@ fn trace_pcs() -> Option<&'static std::collections::HashSet<u64>> {
     use std::sync::OnceLock;
     static T: OnceLock<Option<std::collections::HashSet<u64>>> = OnceLock::new();
     T.get_or_init(|| {
-        let s = crate::envcfg::get("EHYP_ARM_TRACE_PC")?;
         let mut v = std::collections::HashSet::new();
-        for tok in s.split(',') {
-            let t = tok.trim().trim_start_matches("0x");
-            if let Ok(a) = u64::from_str_radix(t, 16) { v.insert(a); }
+        if let Some(s) = crate::envcfg::get("EHYP_ARM_TRACE_PC") {
+            for tok in s.split(',') {
+                let t = tok.trim().trim_start_matches("0x");
+                if let Ok(a) = u64::from_str_radix(t, 16) { v.insert(a); }
+            }
+        }
+        // EHYP_ARM_TRACE_PC_FILE: file with whitespace/comma separated hex addresses (a large watch
+        // set is awkward in the environment).
+        if let Some(path) = crate::envcfg::get("EHYP_ARM_TRACE_PC_FILE") {
+            if let Ok(txt) = std::fs::read_to_string(path) {
+                for tok in txt.split(|c: char| c == ',' || c.is_whitespace()) {
+                    let t = tok.trim().trim_start_matches("0x");
+                    if let Ok(a) = u64::from_str_radix(t, 16) { v.insert(a); }
+                }
+            }
+        }
+        // EHYP_ARM_TRACE_RANGE=lo-hi[,lo-hi...] (hex): print when pc is inside one of the ranges.
+        if let Some(r) = crate::envcfg::get("EHYP_ARM_TRACE_RANGE") {
+            for tok in r.split(',') {
+                let tok = tok.trim();
+                if let Some((a, b)) = tok.split_once('-') {
+                    let a = u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).unwrap_or(1);
+                    let b = u64::from_str_radix(b.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+                    if a <= b {
+                        let mut x = a;
+                        while x <= b {
+                            v.insert(x);
+                            match x.checked_add(4) { Some(n) => x = n, None => break }
+                        }
+                    }
+                }
+            }
         }
         if v.is_empty() { None } else { Some(v) }
     }).as_ref()
