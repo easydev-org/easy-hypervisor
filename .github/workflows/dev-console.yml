@@ -68,6 +68,9 @@ jobs:
       - name: ghactrl console (FOREGROUND; this step IS the console until max-seconds)
         uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.8
+          # NOTE: the current easydev-org/ghactrl/action@main passes -max-downtime/-max-runtime
+          # (and the task/fs flags); the v0.0.8 agent rejects them ("flag provided but not defined:
+          # -max-downtime"), so the console exited immediately. Use a release whose agent matches.
+          release: v0.6.0
           proxy-target: ${{ inputs.proxy-target }}
           max-seconds: "10500"   # ends ~15 min before the 180-min job timeout
