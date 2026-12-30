@@ -387,6 +387,18 @@ impl Aarch64 {
                 }
                 if crate::envcfg::flag("EHYP_ARM_EXC_TRACE") {
                     eprintln!("[arm-exc] EL{} ec={:#x} iss={:#x} far={:?} pc={:#x} insn={:08x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} sp={:#x} x30={:#x} vbar={:#x}", self.el, ec, iss, far, self.pc, self.last_insn, self.x[0], self.x[1], self.x[2], self.x[3], self.sp, self.x[30], self.sysreg(SYS_VBAR_EL1));
+                    let mut extra = String::new();
+                    for r in 4..30 { extra.push_str(&format!(" x{}={:#x}", r, self.x[r])); }
+                    eprintln!("[arm-exc] {} lr={:#x} elr={:#x} esr={:#x} far_reg={:#x}", extra, self.x[30], self.sysreg(SYS_ELR_EL1), self.sysreg(SYS_ESR_EL1), self.sysreg(SYS_FAR_EL1));
+                    if let Some(src) = far { let _ = src; }
+                    // dump the source buffer (x1) for diagnostics: 8 words
+                    let src = self.x[1];
+                    let mut w = [0u32; 8];
+                    for i in 0..8 { if let Ok(v) = bus.read(src + (i*4) as u64, 4) { w[i] = v as u32; } }
+                    eprintln!("[arm-exc] mem @x1={:#x}: {:08x?}", src, w);
+                    let mut w2 = [0u32; 8];
+                    for i in 0..8 { if let Ok(v) = bus.read(src.wrapping_sub(0x20) + (i*4) as u64, 4) { w2[i] = v as u32; } }
+                    eprintln!("[arm-exc] mem @x1-0x20={:#x}: {:08x?}", src.wrapping_sub(0x20), w2);
                     if let Some(q) = PC_RING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         let v: Vec<String> = q.iter().rev().take(64).rev().map(|(pc, sp, x0, x1, x2, x3)| format!("{:#x}:{:#x}:{:#x}:{:#x}:{:#x}:{:#x}", pc, sp, x0, x1, x2, x3)).collect();
                         eprintln!("[arm-exc] ring {}", v.join(" "));
