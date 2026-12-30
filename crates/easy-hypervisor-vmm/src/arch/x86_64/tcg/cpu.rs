@@ -770,6 +770,18 @@ impl X86Cpu {
                 eprintln!("[x86-tcg] WATCH write va={:#x} size={} val={:#x} rip={:#x} rsp={:#x}", va, size, val, self.rip, self.regs[RSP]);
             }
         }
+        // Stack-pointer truncation detector: a 4-byte store whose value equals the low 32 bits of
+        // the current RSP is almost certainly a truncated stack pointer (the ACPI-mode ld-musl
+        // regcomp crash stored exactly that into a table slot). Print the instruction (start RIP)
+        // that produced it.
+        if size == 4 && self.regs[RSP] > 0x100000 && val == (self.regs[RSP] & 0xffff_ffff) {
+            let srip = crate::arch::x86_64::tcg::exec::LAST_START_RIP.with(|c| c.get());
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                eprintln!("[x86-tcg] RSP32-STORE va={:#x} val={:#x} rsp={:#x} start_rip={:#x} end_rip={:#x}",
+                    va, val, self.regs[RSP], srip, self.rip);
+            }
+        }
         // Undo-watch: remember recent user-space writes (address, value, size, rip) so a USER #PF
         // can print which instruction last wrote the surrounding bytes (e.g. a 4-byte truncated
         // pointer). Only for user addresses (va < 1<<47).
