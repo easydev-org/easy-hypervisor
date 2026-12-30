@@ -376,3 +376,21 @@ musl ld.so 能加载 busybox 并执行到相当深处（`EHYP_SMOKE_OK` 尚未�
 - 仍未解决：`busybox grep` 在 ACPI 模式下仍会 segfault（acpi=off 通了）；同一 initrd 在 QEMU 正常。
   `USER #PF` trace 显示还有 `rip == cr2` 的取指缺页（跳到未映射地址），怀疑另一条指令语义不对
   （待查：可能是 `bt/bts`、`shld/shrd`、`idiv` 或 `cmov`）。
+
+### 2026-12-30 01:25 追加：HVF CI 基础设施修复
+
+- 现象：`hv-hvf-boot.yml` 之前卡在 `restore guest assets (actions/cache)` 20–60 分钟，后来卡在
+  `verify guest assets` 的 `ls -la guest`，`timeout-minutes` 不生效，只能被下一次 push 的
+  `cancel-in-progress` 取消。
+- 改动：
+  - `c55f952`：verify 改用 python `os.listdir/os.stat`（`ls -la` 在 hosted macOS runner 上挂死）；
+  - `006d1e5`：去掉 macOS 上的 `actions/cache` restore，改成有界的 codeload 下载（`max-time 150`，
+    2 次重试）——现在 fetch/verify 都是 2 秒内完成；
+  - `a9feb69`：base smoke 步骤前加 20s 有界 HVF 预检 probe（`hv_vm_create/hv_vcpu_create/
+    hv_vcpu_run_until`），输出在超时时也会打印；
+  - `377a62e`：`hvf-smoke.sh` 用 `setsid` 启动 ehyp 并重定向 stdin/stdout/stderr（卡在 HVF 里的
+    子进程不会占住步骤输出管道），CI 步骤用 python `subprocess.run(timeout=300)` 硬超时包装并
+    dump 日志。
+- 仍未解决：带预检 probe 的 run 在 base smoke 步骤仍然卡住（连 20s probe 的 python timeout
+  都没返回 → 步骤本身卡在 macOS runner 上，疑似 runner 或 HVF 在这个 runner 上不可用）；
+  需要真实 macOS 机器确认。
