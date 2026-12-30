@@ -427,7 +427,7 @@ pub(crate) fn build_evio_shmem_pci(
     Ok(Box::new(crate::virtio_core::VirtioPci::new(
         crate::virtio_evio_shmem::VirtioEvioShmemCore::new(start, size, Some(win)),
         gsi,
-    )))
+    ).without_intx()))
 }
 
 /// Build the evio-channel PCI device.
@@ -445,7 +445,7 @@ pub(crate) fn build_evio_channel_pci(
         .map_err(|e| VmmError::Load(format!("[virtio.evio-channel] {e}")))?;
     let mut core = crate::virtio_evio_channel::VirtioEvioChannelCore::new(target);
     core.set_wake(wake);
-    Ok(Box::new(crate::virtio_core::VirtioPci::new(core, gsi)))
+    Ok(Box::new(crate::virtio_core::VirtioPci::new(core, gsi).without_intx()))
 }
 
 /// Build a generic vhost-user device (`[virtio.vhost-user]`) as a PCI device.

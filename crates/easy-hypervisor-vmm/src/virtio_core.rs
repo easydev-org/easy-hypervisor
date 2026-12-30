@@ -475,6 +475,12 @@ pub struct VirtioPci<D: VirtioDevice> {
     pub inner: D,
     gsi: u32,
     irq: IrqPolicy,
+    /// Host-side transports that the guest never claims a legacy INTx line for (evio-channel /
+    /// evio-shmem: they are polled / MSI-X only). When true the device never asserts INTx: on
+    /// ICH9 q35 the PIRQ swizzle shares one PIRQ between 4 slots, so an asserted INTx line with
+    /// no ISR reader would keep a PIRQ shared with virtio-rng/balloon high forever (NetBSD
+    /// "softints stuck for 16 seconds").
+    no_intx: bool,
     /// When set, DMA accesses made by `inner` translate through the virtio-iommu state for this
     /// endpoint (PCI BDF): (endpoint, state).
     iommu: Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)>,
@@ -497,12 +503,22 @@ pub struct VirtioPci<D: VirtioDevice> {
 }
 
 impl<D: VirtioDevice> VirtioPci<D> {
+    /// Mark this device as never asserting a legacy INTx line (used by evio-channel/evio-shmem).
+    pub fn without_intx(mut self) -> Self {
+        self.no_intx = true;
+        self.irq_pending = false;
+        self.deassert = false;
+        self.intx_asserted = false;
+        self
+    }
+
     pub fn new(inner: D, gsi: u32) -> Self {
         let nq = inner.queues().len();
         VirtioPci {
             inner,
             gsi,
             irq: IrqPolicy::default(),
+            no_intx: false,
             iommu: None,
             device_feature_select: 0,
             driver_feature_select: 0,
@@ -856,25 +872,25 @@ impl<D: VirtioDevice> PciDeviceInfo for VirtioPci<D> {
         }
     }
     fn gsi(&self) -> Option<u32> {
-        if self.irq.allow_intx {
+        if self.irq.allow_intx && !self.no_intx {
             Some(self.gsi)
         } else {
             None
         }
     }
     fn interrupt_pin(&self) -> u8 {
-        if self.irq.allow_intx { 1 } else { 0 }
+        if self.irq.allow_intx && !self.no_intx { 1 } else { 0 }
     }
     fn irq_actions(&mut self) -> (bool, bool) {
         // Level INTx: inject_irq() is idempotent on a steady level (resample irqfd in kernel mode,
         // MSI latch under split), so just report the current line state.
-        if !self.irq.allow_intx || self.msix.enable {
+        if !self.irq.allow_intx || self.msix.enable || self.no_intx {
             return (false, false);
         }
         (self.irq_pending, !self.irq_pending)
     }
     fn intx_level(&self) -> bool {
-        self.irq.allow_intx && !self.msix.enable && self.irq_pending
+        self.irq.allow_intx && !self.msix.enable && !self.no_intx && self.irq_pending
     }
     fn request_mem_size(&mut self, size: u64) {
         self.inner.request_mem_size(size);
