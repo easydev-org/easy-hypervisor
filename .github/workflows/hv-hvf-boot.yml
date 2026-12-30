@@ -288,30 +288,30 @@ jobs:
               print("  %-24s %d bytes" % (f, os.stat(os.path.join("guest", f)).st_size))
           PY
 
-      - name: boot microvm guest under HVF (base - serial + userspace)
-        timeout-minutes: 5
-        env:
-          EHYP_HVF_TRACE: "1"
-          EHYP_PROBE: "1"
+      # Minimal HVF probe step: isolates "can this runner run a vCPU at all" from the Linux
+      # boot path. Uses a file-redirected run + polling deadline (never a pipe wait): a vCPU
+      # thread stuck in a kernel HVF call keeps SIGKILL un-deliverable, so any wrapper that
+      # waits for the child's stdout/stderr pipes to reach EOF would hang forever.
+      - name: HVF pre-flight probe (macos runner sanity, 25s bound)
+        timeout-minutes: 2
         run: |
-          set -euo pipefail
-          # Fast pre-flight: prove the runner can create a VM and run a vCPU with an LAPIC/APIC
-          # timer interrupt, before building the guest config. If this hangs or fails, the
-          # problem is in HVF itself, not the linux boot path.
+          set -uo pipefail
           cat > probe.c <<'EOF'
           #include <Hypervisor/hv.h>
           #include <stdio.h>
           int main(void) {
               hv_return_t r = hv_vm_create(HV_VM_DEFAULT);
               printf("PROBE hv_vm_create=%d (0x%08x)\n", (int)r, (unsigned)r);
+              fflush(stdout);
               if (r != HV_SUCCESS) return 1;
               hv_vcpuid_t vcpu;
               hv_return_t rv = hv_vcpu_create(&vcpu, HV_VCPU_DEFAULT);
               printf("PROBE hv_vcpu_create=%d (0x%08x)\n", (int)rv, (unsigned)rv);
+              fflush(stdout);
               if (rv != HV_SUCCESS) return 1;
-              uint64_t deadline = 0;
-              rv = hv_vcpu_run_until(vcpu, 1000000);  /* 1 ms from mach absolute time 0 */
+              rv = hv_vcpu_run_until(vcpu, 1000000);
               printf("PROBE hv_vcpu_run_until=%d (0x%08x)\n", (int)rv, (unsigned)rv);
+              fflush(stdout);
               hv_vcpu_destroy(vcpu);
               hv_vm_destroy();
               return 0;
@@ -324,20 +324,26 @@ jobs:
           <plist version="1.0"><dict><key>com.apple.security.hypervisor</key><true/></dict></plist>
           EOF
           codesign -s - --entitlements ent.plist -f probe
-          python3 - <<'PY'
-          import subprocess, sys
-          # Run the probe with a hard wall-clock bound and print its output even if it hangs.
-          try:
-              out = subprocess.run(["./probe"], capture_output=True, text=True, timeout=20)
-              print("PROBE rc=%d" % out.returncode)
-              print(out.stdout)
-              print(out.stderr)
-              if out.returncode != 0:
-                  sys.exit("HVF probe failed")
-          except subprocess.TimeoutExpired as e:
-              print("PROBE TIMEOUT (20s); partial output:", e.stdout, e.stderr)
-              sys.exit("HVF probe hung")
-          PY
+          ./probe >probe.out 2>&1 </dev/null &
+          pid=$!
+          deadline=$((SECONDS + 25))
+          while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; done
+          if kill -0 "$pid" 2>/dev/null; then
+            echo "PROBE TIMEOUT (25s): hv_vcpu_run_until did not return"
+            kill -9 "$pid" 2>/dev/null || true
+            cat probe.out || true
+            exit 1
+          fi
+          wait "$pid"; rc=$?
+          cat probe.out || true
+          exit $rc
+
+      - name: boot microvm guest under HVF (base - serial + userspace)
+        timeout-minutes: 5
+        env:
+          EHYP_HVF_TRACE: "1"
+        run: |
+          set -uo pipefail
           wd="$PWD/run-base"
           mkdir -p "$wd/work"
           cat > "$wd/m.toml" <<EOF
@@ -354,28 +360,24 @@ jobs:
           initrd = "$PWD/guest/initrd.cpio.gz"
           cmdline = "console=ttyS0 quiet"
           EOF
-          # Hard wall-clock bound: the smoke script itself has a deadline, but on the hosted
-          # macOS runner a step that blocks inside a kernel HVF call never returns and
-          # timeout-minutes does not fire. Run it under a python timeout that always prints the
-          # partial logs and exits.
-          python3 - <<'PY'
-          import subprocess, sys, glob
-          try:
-              r = subprocess.run(["bash", "scripts/hvf-smoke.sh", "run-base/m.toml", "run-base",
-                                  "EHYP_SMOKE_OK", "", "180"], timeout=300)
-              rc = r.returncode
-          except subprocess.TimeoutExpired:
-              print("SMOKE WATCHDOG: script did not return in 300s")
-              rc = 124
-          for f in ["run-base/run.out", "run-base/run.err", "run-base/serial.log"]:
-              try:
-                  data = open(f, "rb").read()[-4000:].decode(errors="replace")
-              except OSError:
-                  continue
-              print("=== %s (tail) ===" % f)
-              print(data)
-          sys.exit(0 if rc == 0 else 1)
-          PY
+          # Hard wall-clock bound WITHOUT pipe waits: the script redirects the ehyp child to
+          # files, and this wrapper polls the PID instead of waiting for stdout EOF.
+          bash scripts/hvf-smoke.sh "$wd/m.toml" "$wd" "EHYP_SMOKE_OK" "" 180 >smoke.out 2>&1 </dev/null &
+          spid=$!
+          deadline=$((SECONDS + 300))
+          while kill -0 "$spid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 2; done
+          if kill -0 "$spid" 2>/dev/null; then
+            echo "SMOKE WATCHDOG: script did not return in 300s"
+            kill -9 "$spid" 2>/dev/null || true
+            rc=124
+          else
+            wait "$spid"; rc=$?
+          fi
+          cat smoke.out || true
+          echo "--- run.out (tail) ---"; tail -40 "$wd/run.out" 2>/dev/null || true
+          echo "--- run.err (tail) ---"; tail -40 "$wd/run.err" 2>/dev/null || true
+          echo "--- serial (tail) ---"; head -c 2000000 "$wd/serial.log" 2>/dev/null | tr -d '\000' | tail -40 || true
+          [ "$rc" = 0 ] || exit 1
           grep -a "Linux version" "$wd/serial.log"
 
       - name: boot microvm guest under HVF (SMP - 2 vCPUs online)

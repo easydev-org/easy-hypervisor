@@ -1040,15 +1040,43 @@ impl X86Cpu {
     /// Deliver an exception/interrupt through the IDT. Returns the new RIP/CS or Shutdown when the
     /// IDT is unusable (triple fault).
     pub fn deliver(&mut self, bus: &mut Bus, vector: u8, error_code: Option<u64>, is_intr: bool) -> Result<(), Stop> {
-        if vector == EX_PF && (self.cs_sel & 3) == 3 && crate::envcfg::flag("EHYP_X86_TCG_TRACE") && self.regs[RSP] > 0x100000 && self.rip > 0x100000 {
+        let crash_like = (self.rip & 0xfff) == 0xc92 || (self.rip & 0xfff) == 0x15b;
+        if vector == EX_PF && (self.cs_sel & 3) == 3 && crate::envcfg::flag("EHYP_X86_TCG_TRACE") && self.regs[RSP] > 0x100000 && self.rip > 0x100000 && (crash_like || true) {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 80 {
+            if crash_like || N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 80 {
                 eprintln!("[x86-tcg] USER #PF at rip={:#x} cr2={:#x} cr3={:#x} rsp={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} rbp={:#x}",
                     self.rip, self.cr2, self.cr3, self.regs[RSP], self.regs[RAX], self.regs[RBX], self.regs[RCX], self.regs[RDX], self.regs[RSI], self.regs[RDI], self.regs[8], self.regs[9], self.regs[10], self.regs[11], self.regs[12], self.regs[13], self.regs[14], self.regs[15], self.regs[RBP]);
-                let mut bs = [0u8; 16];
-                for i in 0..16usize { bs[i] = self.read_linear(bus, self.rip.wrapping_sub(8).wrapping_add(i as u64), 1).unwrap_or(0) as u8; }
-                eprintln!("[x86-tcg] USER #PF code bytes @rip-8: {:02x?}", bs);
-                eprintln!("[x86-tcg] USER #PF ring {}", crate::arch::x86_64::tcg::exec::ring_dump());
+                let mut bs = [0u8; 24];
+                for i in 0..24usize { bs[i] = self.read_linear(bus, self.rip.wrapping_sub(12).wrapping_add(i as u64), 1).unwrap_or(0) as u8; }
+                eprintln!("[x86-tcg] USER #PF code bytes @rip-12: {:02x?}", bs);
+                if crash_like {
+                    let r14 = self.regs[14];
+                    let r13 = self.regs[13];
+                    let rsp = self.regs[RSP];
+                    let mut s1 = String::new();
+                    let mut s2 = String::new();
+                    let mut s3 = String::new();
+                    for i in 0..12u64 {
+                        let v = self.read_linear(bus, r14.wrapping_sub(0x48).wrapping_add(i * 8), 8).unwrap_or(0);
+                        s1.push_str(&format!(" {:#018x}", v));
+                        let v = self.read_linear(bus, r13.wrapping_add(i * 8), 8).unwrap_or(0);
+                        s2.push_str(&format!(" {:#018x}", v));
+                    }
+                    for i in 0..8u64 {
+                        let v = self.read_linear(bus, rsp.wrapping_add(i * 8), 8).unwrap_or(0);
+                        s3.push_str(&format!(" {:#018x}", v));
+                    }
+                    eprintln!("[x86-tcg] USER #PF r14-0x48:{}", s1);
+                    eprintln!("[x86-tcg] USER #PF r13:{}", s2);
+                    eprintln!("[x86-tcg] USER #PF rsp:{}", s3);
+                }
+                let ring = crate::arch::x86_64::tcg::exec::ring_dump();
+                let parts: Vec<&str> = ring.split(' ').collect();
+                let tail = &parts[parts.len().saturating_sub(40)..];
+                eprintln!("[x86-tcg] USER #PF ringtail {}", tail.join(" "));
+                if crash_like {
+                    eprintln!("[x86-tcg] USER #PF ring {}", ring);
+                }
             }
         }
         if crate::envcfg::flag("EHYP_X86_TCG_TRACE") {
