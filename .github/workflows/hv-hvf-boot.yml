@@ -242,17 +242,10 @@ jobs:
       # Fetching ci/hvf-guest from the macOS runner (codeload tarball or git) repeatedly stalled
       # for 40+ minutes and the hosted runner lost communication; the cache does not touch the
       # network path that was failing.
-      - name: restore guest assets (from prep job cache)
-        id: guest_cache
-        uses: actions/cache@v4
-        with:
-          path: guest
-          key: hvf-guest-${{ github.run_id }}-${{ github.run_attempt }}
-
-      # Fallback: if the cache restore failed (actions/cache on macOS runners has stalled for
-      # 20+ minutes), fetch the ci/hvf-guest tarball with a hard 3-minute bound.
-      - name: fetch guest assets (codeload fallback)
-        if: steps.guest_cache.outputs.cache-hit != 'true'
+      # NOTE: guest assets are fetched from the ci/hvf-guest branch with a hard-bounded curl
+      # (max-time 150, 2 attempts). The previous actions/cache restore step stalled for 20-60+
+      # minutes on the hosted macOS runner (timeout-minutes does not fire), so it was removed.
+      - name: fetch guest assets (bounded codeload)
         timeout-minutes: 4
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
