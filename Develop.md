@@ -394,3 +394,28 @@ musl ld.so 能加载 busybox 并执行到相当深处（`EHYP_SMOKE_OK` 尚未�
 - 仍未解决：带预检 probe 的 run 在 base smoke 步骤仍然卡住（连 20s probe 的 python timeout
   都没返回 → 步骤本身卡在 macOS runner 上，疑似 runner 或 HVF 在这个 runner 上不可用）；
   需要真实 macOS 机器确认。
+
+### 2026-12-30 07:55 追加：HVF 卡死的真正原因（用可控 macOS 26 Intel runner 实测）
+
+- 通过自托管 relay（relay.fenjin.org）+ ghactrl 在 GitHub-hosted `macos-26-intel` runner 上开了一个
+  交互式 console（`dev-console.yml`，需要把 ghactrl action release 从 v0.0.8 升到 v0.6.0，因为
+  `action@main` 会传 `-max-downtime/-max-runtime`，v0.0.8 agent 不认）。
+- 实测环境：`Macmini6,2` / `Intel(R) Core(TM) i7-8700B` / macOS 26.7.3 (25G342) /
+  `kern.hv_support=1`、`kern.hv_vmm_present=1`，CPU features 里 `VMM` 置位 → **runner 本身是一台虚拟机
+  （L1 里再跑 HVF 是 L2 嵌套虚拟化）**。
+- 结果：`hv_vm_create=0`、`hv_vcpu_create=0` 都成功（probe A 2 秒过），但**一旦调用 `hv_vcpu_run` 或
+  `hv_vcpu_run_until`（哪怕 vCPU 完全没配置 VMCS、或只是映射一页 `hlt`）**：
+  - fork 出来的子进程 10-15s 不返回（watchdog 打印 `CHILD STILL STUCK after 10s`）；
+  - 随后同一个 job 的 ghactrl agent 失联（`/agents` 里条目消失或 ping 超时），job 在 GitHub 上永远
+    `in_progress`，`timeout-minutes` 也不生效 —— 与 CI 里 `hv-hvf-boot.yml` 所有 base smoke 卡死的现象
+    完全一致。
+  - 在 hvf-mac9 上把当前 `feat/aarch64` 的 `ehyp` 构建出来（`cargo build --release -p easy-hypervisor-cli
+    --locked`，需先下载 protoc 29.3 osx-x86_64），跑 `scripts/hvf-smoke.sh`，同样在 vCPU 执行时 agent 立刻
+    失联。
+- 结论：**不是 `hv_vcpu_run_until` 的 deadline/preemption-timer 问题，而是这些 hosted macOS runner
+  （本身就是 VM、`kern.hv_vmm_present=1`）里 HVF 执行 guest vCPU 会导致 runner VM 死掉/不可响应**。
+  所以之前对 `hv_vcpu_run_until` 的二分结论（probe A 过、probe B 挂）只是因为它也是第一个进入 vCPU
+  执行的地方；换成阻塞式 `hv_vcpu_run`（`6cf1600`）同样会挂。
+- HVF 后端代码/CI 无法在 GitHub-hosted macOS runner 上验证；需要 bare-metal Intel Mac（`kern.hv_vmm_present=0`）
+  或换成一个支持 HVF 嵌套的 macOS 环境。`ci.py` / `.github/workflows/hvf-console.yml`（gha-runner
+  orchestrate 方案）和 `dev-console.yml` v0.6.0 保留作为在真实 macOS 上验证的入口。
