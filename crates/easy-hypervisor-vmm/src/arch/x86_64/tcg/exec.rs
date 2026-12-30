@@ -2619,23 +2619,30 @@ impl<'a> Exec<'a> {
                 Ok(StepDone::Done)
             }
             0x6e | 0x7e => {
-                // MOVD/MOVQ xmm, r/m (66 0F 6E / 66 0F 7E) and the F3/F2 forms MOVQ (F3 0F 7E
-                // xmm, xmm/m64; 66 0F D6 xmm/m64, xmm).
+                // MOVD/MOVQ xmm, r/m (66 0F 6E / 66 0F 7E) and F3 0F 7E xmm, xmm/m64.
+                // 66 here is a mandatory opcode prefix, NOT an operand-size override: the width is
+                // 4 bytes (MOVD) unless REX.W is present (MOVQ, 8 bytes). Treating every 66 0F 6E/7E
+                // as 8 bytes made regcomp's `movd 0x10(%r15),%xmm0` / `movd %xmm0,0x10(%rsp)`
+                // read/write 8 bytes, clobbering the adjacent 4-byte field/stack slot (this is what
+                // corrupted the regcomp table slot that later crashed ld-musl under ACPI-mode TCG).
                 let (va, reg, _m, rm) = self.fetch_ea_rm_index(p)?;
                 if op2 == 0x6e {
-                    let sz = if p.p66 || p.rex & 8 != 0 { Sz::Q } else { Sz::D };
+                    let sz = if p.rex & 8 != 0 { Sz::Q } else { Sz::D };
                     let v = self.read_operand(va, rm, sz, has_rex)?;
                     self.xmm_set(reg, v as u128);
                 } else if p.rep == 0xf3 {
                     // F3 0F 7E xmm1, xmm2/m64: load low qword, zero upper (both memory and
-                    // register source). Previously only the register form was treated as a
-                    // load; the memory form took the store branch and wrote to the source's
-                    // address instead of reading it (musl's memcpy hit a segfault here).
-                    let v = self.read_xmm(va, rm)?;
-                    self.xmm_set(reg, v & u64::MAX as u128);
+                    // register source).
+                    let v = match self.fix_va(va) {
+                        Some(a) => self.cpu.read_linear(self.bus, a, 8)? as u128,
+                        None => self.xmm_get(rm) & u64::MAX as u128,
+                    };
+                    self.xmm_set(reg, v);
                 } else {
-                    let v = self.read_xmm(va, rm)?;
-                    self.write_operand(va, rm, Sz::Q, v as u64, has_rex)?;
+                    // 66 0F 7E /r: MOVD/MOVQ r/m64 (or r/m32), xmm — 4 bytes unless REX.W.
+                    let sz = if p.rex & 8 != 0 { Sz::Q } else { Sz::D };
+                    let v = self.xmm_get(reg);
+                    self.write_operand(va, rm, sz, v as u64, has_rex)?;
                 }
                 Ok(StepDone::Done)
             }
