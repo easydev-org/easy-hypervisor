@@ -68,6 +68,6 @@ jobs:
       - name: ghactrl console (FOREGROUND; this step IS the console until max-seconds)
         uses: easydev-org/ghactrl/action@main
         with:
-          release: v0.0.8
+          release: v0.6.0
           proxy-target: ${{ inputs.proxy-target }}
           max-seconds: "10500"   # ends ~15 min before the 180-min job timeout
