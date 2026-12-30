@@ -522,6 +522,18 @@ impl TcgVcpu {
             let q = NQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n > 0 && q % n == 0 {
                 eprintln!("[arm-pc] q={} pc={:#x} sp={:#x} el={} daif={:#x} x0={:#x} x1={:#x} x30={:#x} mtime={}", q, self.cpu.pc(), self.cpu.sp(), self.cpu.el, self.cpu.daif, self.cpu.reg(0), self.cpu.reg(1), self.cpu.reg(30), self.bus.clint.mtime);
+                if crate::envcfg::flag("EHYP_ARM_PC_DUMP") {
+                    let pc = self.cpu.pc();
+                    let mut words = Vec::new();
+                    for i in 0..10u64 {
+                        match self.bus.read(pc + i * 4, 4) {
+                            Ok(v) => words.push(v as u32),
+                            Err(_) => break,
+                        }
+                    }
+                    eprintln!("[arm-pc] code @{:#x}: {:08x?}", pc, words);
+                    eprintln!("[arm-pc] regs: x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x}", self.cpu.reg(2), self.cpu.reg(3), self.cpu.reg(4), self.cpu.reg(5), self.cpu.reg(6), self.cpu.reg(7), self.cpu.reg(8));
+                }
             }
         }
         let (ran, stop) = self.cpu.run_tcg(&mut self.bus, QUANTUM);

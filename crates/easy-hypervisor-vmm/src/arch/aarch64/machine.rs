@@ -98,6 +98,27 @@ fn build_arm_pci(
     if config.display.is_some() {
         return Err(VmmError::Load("display requested but this build lacks `dev-virtio-gpu`".into()));
     }
+    // virtio-scsi-pci (0:6.0): disks + CD-ROMs (the Windows on Arm installer needs a CD-ROM). Used
+    // whenever storage.controller = "virtio-scsi" or cdroms is non-empty and no virtio-blk disk
+    // occupies 0:2.0; when a primary disk is also present it stays on 0:2.0 and the controller
+    // carries only the CD-ROMs (luns = cdroms).
+    #[cfg(feature = "dev-virtio-scsi")]
+    if !config.cdroms.is_empty() {
+        let mut luns: Vec<crate::virtio_scsi::ScsiLun> = Vec::new();
+        for cd in &config.cdroms {
+            let disk = crate::diskfile::open_disk(cd, true, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open cdrom (virtio-scsi) {cd}: {e}")))?;
+            luns.push(crate::virtio_scsi::ScsiLun { disk, cdrom: true });
+        }
+        let core = crate::virtio_scsi::VirtioScsiCore::new(luns, config.virtio.scsi.queues);
+        // 0:6.0 pin INTA -> (6+0)%4 = 2 -> link L002 -> GIC SPI 37.
+        br.add(0, 6, 0, Box::new(crate::virtio_core::VirtioPci::new(core, 37)));
+        tracing::info!(cdroms = config.cdroms.len(), "arm pci: virtio-scsi-pci (CD-ROMs) at 0:6.0");
+    }
+    #[cfg(not(feature = "dev-virtio-scsi"))]
+    if !config.cdroms.is_empty() {
+        return Err(VmmError::Load("cdroms requested but this build lacks `dev-virtio-scsi`".into()));
+    }
     // virtio-net-pci (0:5.0) when a network is configured (in-process slirp backend).
     #[cfg(feature = "dev-virtio-net")]
     if let Some(ncfg) = config.network.as_ref() {
