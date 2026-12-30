@@ -517,6 +517,13 @@ impl TcgVcpu {
 
         // 3) Execute a quantum.
         const QUANTUM: u64 = 2048;
+        if let Some(n) = crate::envcfg::get("EHYP_ARM_PC_SAMPLE").and_then(|v| v.parse::<u64>().ok()) {
+            static NQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let q = NQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n > 0 && q % n == 0 {
+                eprintln!("[arm-pc] q={} pc={:#x} sp={:#x} el={} daif={:#x} x0={:#x} x1={:#x} x30={:#x} mtime={}", q, self.cpu.pc(), self.cpu.sp(), self.cpu.el, self.cpu.daif, self.cpu.reg(0), self.cpu.reg(1), self.cpu.reg(30), self.bus.clint.mtime);
+            }
+        }
         let (ran, stop) = self.cpu.run_tcg(&mut self.bus, QUANTUM);
         self.shared.mtime.store(self.bus.clint.mtime, Ordering::Relaxed);
         self.sync_gic_to_shared();
