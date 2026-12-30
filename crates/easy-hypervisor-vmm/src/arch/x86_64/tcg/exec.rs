@@ -910,8 +910,13 @@ impl<'a> Exec<'a> {
             }
             0x9d => {
                 let f = self.cpu.pop_p(self.bus, p.p66)?;
+                let was_if = self.cpu.rflags & IF != 0;
                 // Privilege-sensitive bits are forced.
                 self.cpu.rflags = (f & !(IOPL | VM | RF)) | 0x2 | (self.cpu.rflags & 0x3000 & 0); // IOPL cleared (ring 0)
+                // POPF that enables IF is followed by one-instruction interrupt shadow.
+                if !was_if && self.cpu.rflags & IF != 0 {
+                    self.cpu.inhibit_irq = true;
+                }
                 Ok(StepDone::Done)
             }
             // ---- SAHF/LAHF ----

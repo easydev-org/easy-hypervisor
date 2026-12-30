@@ -1198,6 +1198,22 @@ impl X86Cpu {
         }
         let lapic = &mut self.lapic;
         lapic.advance_timer(now_ns);
+        // STI/interrupt shadow: the instruction right after STI (and after MOV SS / POP SS, and
+        // far CALL/JMP/IRET, see `inhibit_irq`) must complete before an asynchronous interrupt
+        // is taken. Without this, an interrupt could be injected between STI and the following
+        // instruction on a half-updated register/stack state; under ACPI/APIC mode (periodic
+        // LAPIC timer, ~1-5 kHz of host time) that manifests as an intermittent user-space
+        // crash in ld-musl (RIP 0x30c92 / 0x1e15b). The shadow is consumed here (one instruction)
+        // rather than in the budget loop.
+        if self.inhibit_irq {
+            self.inhibit_irq = false;
+            if self.nmi_pending {
+                self.nmi_pending = false;
+                self.deliver(bus, EX_NMI, None, true)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         if self.nmi_pending {
             self.nmi_pending = false;
             self.deliver(bus, EX_NMI, None, true)?;
