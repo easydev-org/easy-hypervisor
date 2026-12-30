@@ -78,6 +78,10 @@ fn id_reg(key: u32) -> Option<u64> {
         k if k == r(5, 0) => 0x0000_0000_0000_0006, // ID_AA64DFR0: ARMv8.0 debug, no PMU
         k if k == r(6, 0) => 0x0000_0000_0021_1120, // ID_AA64ISAR0: AES+PMULL, SHA1, SHA2, CRC32, LSE atomics
         k if k == r(7, 0) => 0x0000_0000_0f00_0022, // ID_AA64MMFR0: 40-bit PA, 16-bit ASID, 4K granule only
+        // ID_AA64MMFR1_EL1: HA/HD (hardware A/D) = 0 (not implemented), LVA = 0, VH = 0.
+        // ID_AA64MMFR2_EL1: CNP=0, UAO=0, LSM=0, FWB=0, TTST=0, ...
+        k if k == r(7, 1) => 0,
+        k if k == r(7, 2) => 0,
         // everything else in the ID block (PFR1, DFR1, AFR, ISAR0-2, MMFR1-2, ZFR0, AArch32 regs) reads as 0
         k if k >> 14 == 1 && (k >> 11) & 7 == 0 && (k >> 7) & 15 == 0 && (k >> 3) & 15 >= 1 => 0,
         _ => return None,
