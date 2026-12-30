@@ -81,6 +81,10 @@ fn id_reg(key: u32) -> Option<u64> {
 }
 
 // exception classes (ESR_ELx.EC)
+/// Recent (pc, sp, x0, x1, x2, x3) ring for EL1 exception diagnostics.
+pub(crate) static PC_RING: std::sync::Mutex<Option<std::collections::VecDeque<(u64, u64, u64, u64, u64, u64)>>> =
+    std::sync::Mutex::new(None);
+
 const EC_UNKNOWN: u32 = 0x00;
 const EC_SVC64: u32 = 0x15;
 const EC_IABORT_LOWER: u32 = 0x20;
@@ -380,6 +384,13 @@ impl Aarch64 {
                 }
                 if ec == EC_UNKNOWN && self.log_undef {
                     eprintln!("[undef] EL{} pc={:#x} insn={:08x}", self.el, self.pc, self.last_insn);
+                }
+                if crate::envcfg::flag("EHYP_ARM_EXC_TRACE") {
+                    eprintln!("[arm-exc] EL{} ec={:#x} iss={:#x} far={:?} pc={:#x} insn={:08x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} sp={:#x} x30={:#x} vbar={:#x}", self.el, ec, iss, far, self.pc, self.last_insn, self.x[0], self.x[1], self.x[2], self.x[3], self.sp, self.x[30], self.sysreg(SYS_VBAR_EL1));
+                    if let Some(q) = PC_RING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                        let v: Vec<String> = q.iter().rev().take(64).rev().map(|(pc, sp, x0, x1, x2, x3)| format!("{:#x}:{:#x}:{:#x}:{:#x}:{:#x}:{:#x}", pc, sp, x0, x1, x2, x3)).collect();
+                        eprintln!("[arm-exc] ring {}", v.join(" "));
+                    }
                 }
                 let ret = if next { self.pc.wrapping_add(4) } else { self.pc };
                 self.exception(ec, iss, far, ret);
@@ -980,6 +991,12 @@ impl Aarch64 {
 
     #[inline(never)]
     fn exec(&mut self, bus: &mut Bus) -> Result<(), Ex> {
+        if crate::envcfg::get("EHYP_ARM_PC_RING").is_some() {
+            let mut g = PC_RING.lock().unwrap_or_else(|e| e.into_inner());
+            let q = g.get_or_insert_with(|| std::collections::VecDeque::with_capacity(256));
+            if q.len() >= 256 { q.pop_front(); }
+            q.push_back((self.pc, self.sp, self.x[0], self.x[1], self.x[2], self.x[3]));
+        }
         let pc = self.pc;
         let i = self.fetch(bus)?;
         self.last_insn = i;
