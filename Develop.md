@@ -420,3 +420,26 @@ musl ld.so 能加载 busybox 并执行到相当深处（`EHYP_SMOKE_OK` 尚未�
 - HVF 后端代码/CI 无法在 GitHub-hosted macOS runner 上验证；需要 bare-metal Intel Mac（`kern.hv_vmm_present=0`）
   或换成一个支持 HVF 嵌套的 macOS 环境。`ci.py` / `.github/workflows/hvf-console.yml`（gha-runner
   orchestrate 方案）和 `dev-console.yml` v0.6.0 保留作为在真实 macOS 上验证的入口。
+
+### 2026-12-30 10:45 追加：AAVMF UEFI + TCG aarch64 打通到 Linux initramfs / systemd
+
+- 在 x86_64 与 arm64 Ubuntu 26.04 本机实测（`~/work/armtcg/uefi-linux2.toml`，先 `apt-get download qemu-efi-aarch64`
+  取 `AAVMF_CODE.fd`/`AAVMF_VARS.fd`，用 Ubuntu 26.04 arm64 cloud image 的 `root.raw` 作盘）：
+  `uefi firmware (2025.11-3ubuntu7.4) → BdsDxe: starting Boot0002 "UEFI Misc Device" → grub → Linux 7.0.0-48 →
+  ACPI RSDP EASYAR → GICv3 (redistributor 0x80a0000, LPI property table) → virtio_blk virtio0 [vda] →
+  Run /init as init process → systemd[1]: Detected architecture arm64`，一直走到 initrd 的
+  `systemd-tmpfiles-setup-dev`（与 DT 直启同点；TCG 下 initrd 解包/启动很慢，约数十秒到分钟级）。
+- **关键修复**：ESB 上 `/EFI/UBUNTU/grub.cfg` 原本只有 `configfile ($root)/grub/grub.cfg`，真正的 grub.cfg 在
+  ext4 boot 分区的 `/grub/grub.cfg` 只有 `console=ttyAMA0`——ACPI 路径下 ttyAMA0 没被注册，Linux printk
+  全丢（serial 停在 415 字节）。把 ESP 的 grub.cfg 换成直接菜单并加 `earlycon=pl011,0x09000000` 后，Linux
+  日志完整可见。CI 里用 python 从 `/grub/grub.cfg` 提取 `vmlinuz-*`/`initrd.img-*`/fs-uuid 再生成该文件。
+- 实测 trace（`EHYP_NO_PACKED_RING=1` 可避开 AAVMF 的 packed ring 分支；`EHYP_TRACE_VIRTIO_PCI` /
+  `EHYP_TRACE_BLK_WORKER` 看 virtio-pci-blk 交互；`EHYP_ARM_PC_SAMPLE=<N>` 打 PC 采样）：AAVMF 的
+  VirtioPciDeviceDxe 用 split ring 读盘 3629 个扇区（GPT/EFI 分区/grub/内核 32KB 块）→ 进入 EL1 内核
+  地址 0xffff80008xxxxxxx → EL0 用户态。qemu 对照（同 AAVMF + root.raw，`qemu-system-aarch64 -M virt ...
+  -drive if=pflash,file=AAVMF_CODE.fd -drive if=pflash,file=qvars.fd -drive file=root.raw,if=virtio`）约 50s
+  到 Linux+dracut，确认固件/镜像本身没问题。
+- 新增 `.github/workflows/arm64-uefi-tcg.yml`（矩阵 ubuntu-26.04 + ubuntu-26.04-arm）：下载 AAVMF、
+  cloud image、从 root.raw 提取 ESP + 打 grub.cfg 补 earlycon、ehyp UEFI 启动、grep serial 里
+  `UEFI firmware`/`BdsDxe`/`Linux version`/`Run /init as init process`。run 52733571657 已触发。
+- 尚未做：Windows on Arm 安装/启动（需要 arm PCI cdrom/virtio-scsi、xHCI 安装介质、virtio-win arm64 驱动等）。
