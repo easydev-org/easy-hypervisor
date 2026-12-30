@@ -274,8 +274,17 @@ impl Q35Layout {
                 let slot = match config.virtio.slot_of(name) {
                     Some(s) => s,
                     None => {
-                        // skip fixed machine slots
-                        while next_auto == SLOT_XHCI || next_auto == SLOT_SPARE || next_auto == SLOT_SPARE2 {
+                        // skip fixed machine slots and slots whose PIRQ collides with AHCI
+                        // (slot 4). On q35 (ICH9) the swizzle (slot%4)+4 gives slot 4 and slots
+                        // 12/16 the same PIRQ E. On i440fx SeaBIOS routes PIIX4 PIRQ A,B to ISA
+                        // IRQ 10 and C,D to IRQ 11, so slot 4 (D) and every slot with pirq C/D
+                        // (11,12,15,16) share IRQ 11. A polling virtio device there (e.g.
+                        // virtio-input during its selftest) asserts INTx briefly, Haiku logs
+                        // "Disabling unhandled io interrupt 11" and AHCI then times out.
+                        while next_auto == SLOT_XHCI || next_auto == SLOT_SPARE || next_auto == SLOT_SPARE2
+                            || (piix3_topology && crate::pirq::piix_pirq(next_auto, 0) >= 2)
+                            || (!piix3_topology && next_auto % 4 == 0)
+                        {
                             next_auto += 1;
                         }
                         let s = next_auto;
@@ -332,7 +341,10 @@ impl Q35Layout {
                 // virtio-input is a keyboard + tablet pair: place the tablet at the next slot.
                 if static_name == "virtio-input" {
                     let mut slot2 = slot + 1;
-                    while slot2 == SLOT_XHCI || slot2 == SLOT_SPARE || slot2 == SLOT_SPARE2 {
+                    while slot2 == SLOT_XHCI || slot2 == SLOT_SPARE || slot2 == SLOT_SPARE2
+                        || (piix3_topology && crate::pirq::piix_pirq(slot2, 0) >= 2)
+                        || (!piix3_topology && slot2 % 4 == 0)
+                    {
                         slot2 += 1;
                     }
                     if slot2 < SLOT_VIRTIO_EXTRA_START

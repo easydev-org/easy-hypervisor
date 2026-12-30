@@ -1571,9 +1571,15 @@ impl Devices {
                     // Let the device update its ack/deassert state (ISR reads, NVMe INTMC, ...).
                     let _ = slot.dev_obj.irq_actions();
                     let pin = slot.dev_obj.interrupt_pin();
-                    // Gate on the pin (device INTx wiring) only; `intx_level()` already accounts
+                    // PCI Command bit 10 (INTx Disable): a device whose command register has
+                    // bit 0x400 set must not assert its legacy INTx line. Haiku's evcore clears
+                    // MSI/MSI-X and sets INTx-disable while probing; without this gate a shared
+                    // PIRQ (input-tab slot 12 and AHCI slot 4 on i440fx -> PIRQ D/IRQ 11) stayed
+                    // high and Haiku logged "Disabling unhandled io interrupt 11" + AHCI timeouts.
+                    let intx_disabled = slot.command & 0x0400 != 0;
+                    // Gate on the pin (device INTx wiring); `intx_level()` already accounts
                     // for the IRQ policy, MSI/MSI-X state and the line's level.
-                    let lvl = pin != 0 && slot.dev_obj.intx_level();
+                    let lvl = pin != 0 && !intx_disabled && slot.dev_obj.intx_level();
                     self.pci_intx_level[si] = lvl;
                     if lvl {
                         let pri = crate::pirq::pirq_for(scheme.unwrap(), slot.dev, pin - 1);
