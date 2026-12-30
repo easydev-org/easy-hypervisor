@@ -422,7 +422,7 @@ fn model_spec(m: CpuModel) -> ModelSpec {
             caches: SKYLAKE_CACHES,
             leaf_80000008_ebx: 0,
         },
-        // x86-64-v3 psABI baseline (Haswell-class): family 6 model 0x3c stepping 1, no TSX, no
+        // x86-64-v3 psABI baseline (Haswell-class): family 6 model 0x3c stepping 4, no TSX, no
         // AVX-512. Contract: on ANY Intel/AMD host that supports x86-64-v3, this model exposes the
         // complete v3 feature set (leaf1 ECX/EDX, leaf7 EBX incl. INVPCID, leaf 0x80000001) and the
         // self-consistent XCR0=0x7 XSAVE layout, capability-ANDed with KVM so no advertised feature
@@ -431,14 +431,15 @@ fn model_spec(m: CpuModel) -> ModelSpec {
             max_basic: 0x16,
             max_ext: 0x8000_0008,
             vendor: [0x756e_6547, 0x6c65_746e, 0x4965_6e69],
-            leaf1_eax: 0x0003_06c1,
+            leaf1_eax: 0x0003_06c4,
             leaf1_ecx_mask: 0x77fa_3203,
             leaf1_edx_mask: 0x078b_fbff,
-            // FSGSBASE|BMI1|AVX2|SMEP|BMI2|ERMS|INVPCID: the complete x86-64-v3 leaf 7 EBX set.
-            // MEASURED bug: the old 0x3e9 mask omitted INVPCID (bit 10), so a v3 guest saw a
-            // non-conforming baseline and software compiled for x86-64-v3 could take #UD on
-            // INVPCID (glibc/kernel TLB shootdown paths) despite CPUID claiming v3.
-            leaf7_ebx_mask: 0x0000_07e9,
+            // FSGSBASE|BMI1|AVX2|SMEP|BMI2|ERMS|INVPCID (bits 0,3,5,7,8,9,10): the complete
+            // x86-64-v3 leaf 7 EBX set. MEASURED bug: the old 0x3e9 mask omitted INVPCID (bit 10),
+            // so a v3 guest saw a non-conforming baseline and software compiled for x86-64-v3 could
+            // take #UD on INVPCID. Do NOT set bit 6 (FDP_EXCPTN_ONLY): that is not part of v3, and
+            // XNU (macOS 14) triple-faulted right after HANDOFF TO XNU when it was advertised.
+            leaf7_ebx_mask: 0x0000_07a9,
             xlevel: 0x8000_0008,
             ext1_ecx_mask: 0x0000_0021,
             ext1_edx_mask: 0x2810_0800,
@@ -935,6 +936,17 @@ mod tests {
     }
 
     #[test]
+    fn x86_64_v3_identity_is_haswell_model_3c_stepping_4() {
+        // MEASURED (macOS 14 under ehyp and qemu): XNU accepts Haswell model 0x3c only with
+        // stepping 4 (qemu Haswell-v1/v4). With stepping 1 (qemu Haswell-v2/v3 default, our old
+        // 0x0003_06c1) XNU triple-faults right after HANDOFF TO XNU; qemu Haswell-v4,stepping=4
+        // and ehyp with 0x0003_06c4 both reach the macOS login screen and connect the agent.
+        let es = build(&intel_host(), CpuModel::X8664V3);
+        let l1 = find(&es, 1, 0);
+        assert_eq!(l1.eax, 0x0003_06c4, "family 6 / model 0x3c / stepping 4");
+    }
+
+    #[test]
     fn x86_64_v3_baseline_is_complete_on_intel_and_amd_hosts() {
         // x86-64-v3 psABI baseline: the exact feature bits a v3 guest (or a v3 binary it runs)
         // may rely on. On ANY v3-capable Intel or AMD host the closed x86-64-v3 model must expose
@@ -960,6 +972,7 @@ mod tests {
                 assert_ne!(l7.ebx & (1 << bit), 0, "{name}: v3 requires leaf7.ebx {feat}");
             }
             assert_eq!(l7.ebx & ((1 << 4) | (1 << 11)), 0, "{name}: no TSX (HLE/RTM)");
+            assert_eq!(l7.ebx & (1 << 6), 0, "{name}: FDP_EXCPTN_ONLY is not part of v3");
             assert_eq!(l7.ebx & 0x7fff_0000, 0, "{name}: no AVX-512 in leaf7.ebx");
             // leaf 0x80000001: LAHF_LM + LZCNT/ABM, SYSCALL/NX/RDTSCP/LM.
             let e1 = find(&es, 0x8000_0001, 0);

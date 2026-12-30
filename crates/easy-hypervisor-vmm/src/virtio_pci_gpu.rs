@@ -178,15 +178,13 @@ impl VirtioPciGpu {
     /// Republish the virtio-vga BAR0 VRAM into the shared framebuffer (BGRA, W x H from DISPI).
     /// Called by the daemon's screen API through `PciDeviceInfo::refresh_display`.
     fn refresh_vga_display(&self) {
-        // A guest virtio-gpu driver (Windows evio-gpu/virtio-gpu, Linux DRM, macOS) publishes its
-        // own frames through SET_SCANOUT/RESOURCE_FLUSH into GpuCore's shared framebuffer.  The
-        // legacy VGA VRAM window still holds the UEFI GRUB/boot text at the old DISPI geometry
-        // (e.g. 1280x800), and re-blitting it here overwrote the driver's live 1600x900 frame:
-        // /api/screen.png stayed the UEFI text while Win32_VideoController reported 1600x900
-        // (measured on the local windows-11-ehyp disk with [display] device = "virtio-vga").
-        // Once the driver has set DRIVER_OK (status bit 2) it owns the display; only use the VGA
-        // window when no virtio driver is driving the device (firmware/VGA text mode, stdvga use).
-        if self.core.tp.status & 4 != 0 {
+        // Once the guest's virtio-gpu driver has published scanout 0, that frame is authoritative.
+        // BAR0 still contains the firmware's text-console pixels (OVMF/SeaBIOS wrote there before
+        // handoff), so re-blitting it on every screenshot would hide the live desktop (MEASURED:
+        // BlissOS Android booted system_server/systemui but /api/screen.png stayed on the EFI
+        // console banner; Windows evio-gpu: /api/screen.png stayed 1280x800 UEFI text while
+        // Win32_VideoController reported 1600x900).
+        if self.core.scanout_published() {
             return;
         }
         let w = self.dispi.regs[1] as u32;

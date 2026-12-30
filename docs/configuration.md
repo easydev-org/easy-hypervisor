@@ -149,7 +149,7 @@ width = 1024
 height = 768
 vga_compat = false               # force virtio-gpu class 0x0300 (BlissOS/Android, macOS)
 vgabios = "/usr/share/seabios/vgabios-stdvga.bin"   # optional stdvga ROM override
-ramfb = false                    # back the display linear framebuffer with KVM RAM (macOS WindowServer)
+ramfb = false                    # stdvga only: back the linear framebuffer with KVM RAM (virtio-gpu/virtio-vga do this by default, like qemu)
 sercon = false                   # also add the OVMF serial console next to graphics
 
 # ---- network ----
@@ -265,7 +265,7 @@ mperf_fix = true                 # IA32_MPERF/APERF RDMSR fix-up
 work_dir = "/tmp/ehyp/macos"
 [display]
 device = "virtio-vga"            # unified virtio-gpu device with class 0x0300 + VGA option ROM
-ramfb = true                     # RAM-backed 8 MiB BAR0 VRAM (no MMIO trap per pixel write)
+ramfb = true                     # RAM-backed 8 MiB BAR0 VRAM (already the default for virtio-vga; kept explicit here)
 sercon = true
 width = 1920
 height = 1080
@@ -328,7 +328,7 @@ supports, so a model can never advertise a feature the host cannot emulate.
 | value | identity | notes |
 |---|---|---|
 | `skylake-client-v4` (default) | `GenuineIntel`, family 6 model 0x5e stepping 3, xlevel `0x80000008` | established default; XSAVES, no TSX |
-| `x86-64-v3` | `GenuineIntel`, family 6 model 0x3c stepping 1, xlevel `0x80000008` | x86-64-v3 psABI baseline: complete feature set (incl. INVPCID, OSXSAVE dynamic, XCR0=0x7 layout) on any v3-capable Intel or AMD host; no TSX/AVX-512. Use this for portable/baked images (`cpu = "host"` is intentionally not portable) |
+| `x86-64-v3` | `GenuineIntel`, family 6 model 0x3c stepping 4, xlevel `0x80000008` | x86-64-v3 psABI baseline: complete feature set (incl. INVPCID, OSXSAVE dynamic, XCR0=0x7 layout) on any v3-capable Intel or AMD host; no TSX/AVX-512. Use this for portable/baked images (`cpu = "host"` is intentionally not portable) |
 | `epyc-rome-v3` | `AuthenticAMD`, family 0x17 model 0x31 stepping 0, xlevel `0x8000001e` | AMD extended leaves + brand string |
 | `host` | KVM's supported CPUID passed through | qemu `-cpu host` equivalent |
 

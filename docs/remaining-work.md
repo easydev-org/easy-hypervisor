@@ -209,6 +209,96 @@
 > `inspect`，`--multi` 支持 `inspect`。验证：cli 21 tests（新增乱序 id/取消/背压/leader IPC）、workspace 全过、release 0 warning、
 > Windows check；kvmdev-async `serve --multi` + unix `control.sock` 实测 launch/list/state/inspect/stop 全通、guest BENCHREADY。
 >
+> **Round 32（2026-12-27）— issue #2 收尾：BlissOS 2 vCPU rcu_preempt stall 根因（virtio-gpu BAR0 MMIO 陷阱）**：
+> - **根因**：ehyp 的 `virtio-gpu`/`virtio-vga` BAR0（8 MiB VGA VRAM）只有显式 `display.ramfb = true`
+>   才走 KVM RAM slot，默认是 MMIO 陷阱。Android-x86 6.1 早期启动用 `fbcon` 往 `0xC0000000`
+>   画字，每个字形存储都是一次 VM exit（trace 实测 1518 次 `EPT_MISCONFIG` + 1545 次 `kvm_mmio`
+>   写全落在 `0xc0000000..0xc0800000`），guest 在 KVM MMIO 模拟器里耗时数十秒到数百秒，跨 CPU
+>   协议（`smp_call_function_many_cond` / `text_poke` / RCU）在极端时间失真下失步，表现为
+>   `rcu_preempt detected stalls`、AP `mp=3` 且 vIRR 挂 `0xec`/`0xfc` 而宿主睡在
+>   `kvm_vcpu_block`。qemu 的 virtio-vga BAR0 本身就是真实 VRAM，所以 qemu `-smp 2` 5/5 正常。
+> - **对照证据**（同一 runner + 同一磁盘，`IPI shorthand broadcast: enabled` 出现时间）：
+>   MMIO 路径 98–436s（run 52024049400/52029267015），RAM-backed BAR0 2.6–3.3s
+>   （run 52035150159/52036233472 等）；BlissOS 2 vCPU 从 ~130–470s 到界面 / 偶发 stall 变成
+>   5/5 PASS ~35–40s。
+> - **修复**：`machine_pc.rs` 对 `DisplayDevice::VirtioGpu`/`VirtioVga` 默认给 BAR0 建 RAM slot
+>   （0xC0000000，8 MiB；另保留 0x80000000 备用窗），`display.ramfb` 仍作为 stdvga 的显式开关
+>   （stdvga 的 0xC0000000 slot 曾回归 SeaBIOS 客机与 OpenBSD efifb，维持原 aliased-LFB 路径）。
+> - **验证**：BlissOS 2 vCPU 单系统 5/5 PASS（run 52038158962/52038165920/52038172361/
+>   52038179059/52038185684，35.9–40.4s，无 rcu/soft-lockup）；全量 45 系统 run 52042521519
+>   47/47 全 success（含 `android/blissos` 35.6s PASS）。workspace tests 560 passed、
+>   release 0 warning、Windows check 通过、musl 静态构建通过。
+> - **清理**：删除 os-compat 的 `ab/*` 诊断分支与 `qemu-ab` 临时 workflow/脚本；BlissOS 清单
+>   `vcpus = 2`（bake 驱动同步）。
+>
+> **Round 31（2026-12-26）— issue #2 收尾：Solaris 11.4 完整安装/登录、solaris smoke、全量 45/45**：
+> - **Solaris 11.4 安装到登录**：在重建后的 kvmdev-async pod 中用 `xhci=true` + `stdvga@0:1.0`
+>   + AHCI 磁盘运行 `sol-11_4-text-x86.iso`（md5 `20489697e97bdcf14ff0c25de1b4cfda`），安装器经
+>   键盘布局（识别 `USB keyboard`）→ Welcome → Local Disks（30 GiB sata）→ GPT 整盘 → System
+>   Identity → Network（跳过）→ Time Zone → Locale → Date/Time → Keyboard → Users（root/admin1）
+>   → Installation Summary → F2_Install → 99% `generate-sc-profile completed`。安装盘实际写在
+>   `work_dir/disk.raw.overlay`（`/tmp/sol2/wd/disk.raw.overlay`，GPT：ESP + zfs 分区），不是传入的
+>   `disk.raw`（仍为空稀疏文件）——最初从 `disk.raw` 启动报 `UEFI QEMU HARDDISK ... Not Found`。
+>   直接以该 overlay 作磁盘、`controller="ahci"`、`stdvga + ramfb=true`、`xhci=true` 启动，约 95s
+>   到 `solaris console login:`，以 root/admin1 登录进入 shell。
+> - **solaris smoke**：把安装盘 zstd（1.11 GiB）发布为 GHCR `solaris-install`
+>   （sha256 `454184f2...58866`），新增 `systems/illumos/solaris/system.toml`（q35/OVMF、4 vCPU、
+>   `x86-64-v3`、ahci、stdvga `ramfb=true`、xhci、ocr marker
+>   `solaris console login|console login`、timeout 900），锁定 `assets.lock.json`；早期单跑
+>   run 51857021783 PASS（89.3s）。
+> - **全量 45/45**：run `51885599946`（os-compat `9aafc5a`）单次矩阵 45/45 全 success（含新增
+>   `illumos/solaris`），耗时 ~19 min。此前几次全量失败的根因与修复：
+>   - **Tribblix 在 AMD CI runner 上必挂**：guest CPUID.0 vendor 按设计跟随宿主（AMD 宿主上为
+>     AuthenticAMD），而闭集 `x86-64-v3` 模型是 Intel Haswell（06-3c-04）；illumos 的 AMD 路径
+>     让 init 反复 `fatal signal 9` 重启。pod 上（Intel 宿主）用 `cpu_vendor="AuthenticAMD"`
+>     复现同一循环，改回 `GenuineIntel` 后约 4 分钟到 `tribblix console login:`；os-compat 给
+>     tribblix 清单固定 `[cpu_features] cpu_vendor = "GenuineIntel"`（`9aafc5a`），单跑 285.7s PASS。
+>   - **BlissOS 2 vCPU rcu_preempt stall 偶发**：pod 实测 `vcpus=1` 约 180s 到 Android “Select a
+>     Home app”，且无任何 rcu/soft-lockup 日志；清单与 bake 驱动改 `vcpus=1`。
+>   - **超时余量**：全量矩阵并行 20 个 runner 时，FreeBSD/OpenBSD/NetBSD/illumos 系在 600s 上限
+>     边缘波动（FreeBSD 通过耗时 281-413s、超时一次），Windows 系在 900s 边缘；相应上调为
+>     900s / 1200s，Windows 系统一 1200s。
+> - 验证：easy-hypervisor `main` = `1ffa24e`（无新代码改动；本轮只有 os-compat manifest/文档）；
+>   os-compat `main` = `9aafc5a`：`2316d8e` solaris smoke、`fe8955d` README、`8a1491e`/`bbc6cbd`/
+>   `c6b0508` smoke 超时与 BlissOS vCPU、`9aafc5a` tribblix cpu_vendor。
+>
+> **Round 30（2026-12-25）— issue #2 收尾：OpenIndiana Xorg SIGILL 根因（stdvga 槽位 + RAM-backed BAR0）、BlissOS 截图回归**：
+> - **OpenIndiana Xorg SIGILL 根因 1：q35 stdvga 槽位**。qemu `-device VGA` 在 q35 上是 `0:1.0`；
+>   illumos 的 devfs 用 PCI 路径生成 `/dev/fb0 -> fbs/text-0 -> devices/pci@0,0/display@1:text-0`。
+>   ehyp 的 `Q35Layout` 把 stdvga 放在 `0:2.0`（有 xhci 时 `0:8.0`），已安装盘的 `/dev/fb0`
+>   因此指向不存在的 `display@1`，Xorg 日志 `illumosfb: No devices detected`，lightdm 进
+>   maintenance。`q35_plan.rs` 改为 q35/OVMF（`!piix3`）下 stdvga 固定 `0:1.0`（与 qemu 一致），
+>   SeaBIOS/i440fx 仍走 slot 2 / 溢出槽。实测 `/devices/pci@0,0/display@1` 出现，Xorg 能探测到
+>   `illumos_fb 1280x800 32bpp`。
+> - **OpenIndiana Xorg SIGILL 根因 2：trapped BAR0 上的 AVX 非临时存储**。BAR0 未 RAM-backed 时
+>   每个像素写都是 MMIO exit，KVM 的 MMIO 指令模拟器不解码 32 字节 `vmovntdq`（`c5 fd e7 58 80`），
+>   注入 #UD → illumos 映射为 SIGILL，栈顶 `IlFbShadowUpdate+0x125` / 地址 `...3a1b`。guest 探针
+>   实测：`vmovntdq` 对 anon 内存 300 次 ×16 进程全 OK，对 `/dev/fb0` 映射必 SIGILL；`movdqu`/
+>   普通 `mov` 写 fb 正常；`ramfb=true` 时 Xorg 直达 lightdm 桌面。`machine_pc.rs` 改为 stdvga 始终
+>   使用 KVM RAM slot（`PC_FB_PADDR=0xC0000000`，16 MiB）承载 BAR0；`ramfb` 仍保留给 virtio-gpu/
+>   macOS。实测 `ramfb=false` 默认配置下 OpenIndiana 约 60s 到 lightdm 登录界面（1280x800，1023514
+>   非黑像素）。
+> - **BlissOS 截图回归**：`virtio-gpu` 驱动发布 scanout 0 后，`VirtioPciGpu::refresh_vga_display()`
+>   仍把 BAR0 里 OVMF 文本控制台残留像素覆盖到共享帧缓冲，Android 已起 `system_server`/`systemui`
+>   但 `/api/screen.png` 停在 EFI banner。`GpuCore` 新增 `scanout_published`（SET_SCANOUT with
+>   transfer 或 RESOURCE_FLUSH 置位，快照尾部向后兼容），置位后跳过 VRAM 重刷。实测 x86-64-v3
+>   2 vCPU 约 2 分钟显示 Android “Select a Home app” 界面；CI run 51809853203 PASS。
+> - **全量 smoke 回归与最终方案**：曾尝试让 stdvga 无条件 RAM-backed（`e72607c`/`87e7eb2`），
+>   结果 AROS/Haiku/Kolibri/Toaru（SeaBIOS 把 BAR0 写到 0xFD000000）屏幕全黑，OpenBSD（efifb
+>   在 0xC0000000）与 MidnightBSD/Tribblix 也回归——0xC0000000 的 RAM slot 与 OpenBSD 的
+>   efifb 冲突，0x80000000 备用 slot 还压到低端 RAM。最终保留 `machine_pc.rs` 原单 LFB 映射
+>   （`0xFD000000`，SeaBIOS 与 OVMF 都能用），只做两件事：① `q35_plan.rs` 在 q35/OVMF 下把
+>   stdvga 放到 `0:1.0`（与 qemu 一致，illumos `/dev/fb0 -> display@1` 可打开）；② OpenIndiana
+>   的清单与安装驱动显式 `ramfb = true`（`0xC0000000` 的 RAM-backed BAR0，Xorg 的 AVX
+>   `vmovntdq` 不再走 KVM MMIO 模拟；OpenBSD 等其余系统不受影响）。
+> - 实测：OpenIndiana `stdvga@0:1.0 + ramfb=true` 60s 到 lightdm；OpenBSD `stdvga@0:1.0` 无
+>   ramfb 正常到 X 桌面；`cargo test -p easy-hypervisor-vmm q35_plan` 12 passed。
+> - **全量 smoke 收尾**：run 51846532985（ehyp 0423a57 + os-compat 2eef29d）42/44 通过，仅
+>   `bsd/midnightbsd`、`bsd/ghostbsd` 因 stdvga 移到 0:1.0 后其 UEFI efifb Xorg 不再绘制 trapped
+>   BAR0 而超时；给这两个清单加 `display.ramfb = true`（RAM-backed BAR0）后，单跑
+>   51850404465（midnightbsd）与 51850412029（ghostbsd）均 success，实测 MidnightBSD 到 Xfce
+>   桌面（1280x800，1023946 非黑像素）。至此 44/44 OS smoke 全部通过。
+>
 > **Round 29（2026-12-25）— issue #2 续：Solaris xHCI 命令环 CRR、AHCI SRST、XSAVE 布局与 x86-64-v3 基线**：
 > - **xHCI CRCR 读回隐藏了 CRR（bit3）**：`xhci.rs` 读 CRCR 用 `& !0xe` 把 bit3 清掉，Solaris 11.4
 >   `xhci_command_submit` 在每条命令后轮询 CRCR.CRR 等 5 秒超时 → `xhci_fm_runtime_reset` → 停控制器、
