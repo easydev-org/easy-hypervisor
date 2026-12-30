@@ -1,9 +1,11 @@
 name: arm64-tcg
 
-# AArch64 TCG (software emulation) boot smoke on a native arm64 GitHub runner (Ubuntu 26.04).
-# Builds ehyp for aarch64 with the TCG backend, extracts the Ubuntu 26.04 arm64 kernel Image +
-# initrd from the published cloud image, boots it under ehyp's TCG machine, and asserts the serial
-# console reaches the initramfs/userspace.
+# AArch64 TCG (software emulation) boot smoke on BOTH Ubuntu 26.04 runners: x86_64 (amd64) and
+# native arm64. The TCG interpreter is host-ISA independent, so the amd64 runner boots the arm64
+# guest exactly the same way as the native arm64 runner (this is what lets CI prove the "no hardware
+# virtualization host" path without an arm64 machine).
+# Builds ehyp, extracts the Ubuntu 26.04 arm64 kernel Image + initrd from the published cloud image,
+# boots it under ehyp's TCG machine, and asserts the serial console reaches the initramfs/userspace.
 on:
   push:
     branches: [feat/aarch64, main]
@@ -19,7 +21,11 @@ permissions:
 
 jobs:
   tcg-boot:
-    runs-on: ubuntu-26.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
