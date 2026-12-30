@@ -98,6 +98,9 @@ pub fn execute_scsi(lun: &mut ScsiLun, cdb: &[u8], data_out: &[u8], data_in_max:
         return ScsiResult::check_cond(0x05, 0x20, 0x00); // ILLEGAL REQUEST / invalid command
     }
     let op = cdb[0];
+    if crate::envcfg::flag("EHYP_TRACE_SCSI") && op != SCSI_OP_TEST_UNIT_READY && op != SCSI_OP_REQUEST_SENSE {
+        eprintln!("[scsi] op={:#04x} lun_cdrom={} cdb={:02x?} in_max={}", op, lun.cdrom, &cdb[..cdb.len().min(16)], data_in_max);
+    }
     match op {
         SCSI_OP_TEST_UNIT_READY => ScsiResult::good(Vec::new()),
         SCSI_OP_REQUEST_SENSE => {
