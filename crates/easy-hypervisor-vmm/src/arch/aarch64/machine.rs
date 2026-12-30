@@ -82,9 +82,18 @@ fn build_arm_pci(
         return Err(VmmError::Load("input.xhci requested but this build lacks `dev-xhci`".into()));
     }
     // virtio-gpu-pci (0:4.0) when a display is configured: class 0x0380 (UEFI GOP) unless vga_compat.
+    // With `display.ramfb = true` (arm UEFI) no virtio-gpu is added: AAVMF's QemuRamfbDxe provides
+    // the GOP as a linear framebuffer (the virtio-gpu GOP is PixelBltOnly, which the Windows boot
+    // manager's direct-framebuffer path cannot use).
     let mut display_fb = None;
     #[cfg(feature = "dev-virtio-gpu")]
     if let Some(disp) = config.display.as_ref() {
+        if disp.ramfb {
+            display_fb = Some(std::sync::Arc::new(std::sync::Mutex::new(
+                crate::framebuffer::Framebuffer::blank(disp.width.max(640), disp.height.max(480)),
+            )));
+            tracing::info!(w = disp.width.max(640), h = disp.height.max(480), "arm pci: ramfb display (fw_cfg etc/ramfb), no virtio-gpu");
+        } else {
         let dw = disp.width.max(640);
         let dh = disp.height.max(480);
         let vga = disp.device == easy_hypervisor_config::DisplayDevice::VirtioVga || disp.vga_compat;
@@ -93,9 +102,10 @@ fn build_arm_pci(
         // 0:4.0 pin INTA -> (4+0)%4 = 0 -> link L000 -> GIC SPI 35.
         br.add(0, 4, 0, Box::new(gpu));
         tracing::info!(w = dw, h = dh, "arm pci: virtio-gpu-pci at 0:4.0");
+        }
     }
     #[cfg(not(feature = "dev-virtio-gpu"))]
-    if config.display.is_some() {
+    if config.display.as_ref().map(|d| !d.ramfb).unwrap_or(false) {
         return Err(VmmError::Load("display requested but this build lacks `dev-virtio-gpu`".into()));
     }
     // virtio-scsi-pci (0:6.0): disks + CD-ROMs (the Windows on Arm installer needs a CD-ROM). Used
@@ -327,6 +337,7 @@ impl MicroVm {
             tpm: None,
             input_events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb,
+            arm_ramfb: None,
             snd_tap: None,
             pci,
             blk_irqfd: None,
@@ -358,6 +369,25 @@ impl MicroVm {
         };
         let vm_arc = vm.clone();
         let mem_arc = mem.clone();
+        // Scripted HID key for the UEFI boot prompt ("Press any key to boot from CD or DVD"):
+        // EHYP_HID_KEY=<ascii char> pushed to the xHCI keyboard queue every EHYP_HID_KEY_EVERY_MS
+        // starting EHYP_HID_KEY_MS after boot (defaults 500 / 500 ms).
+        if let (Some(q), Some(ch)) = (hid_queue.clone(), crate::envcfg::get("EHYP_HID_KEY").and_then(|s| s.chars().next())) {
+            let ms: u64 = crate::envcfg::get("EHYP_HID_KEY_MS").and_then(|v| v.parse().ok()).unwrap_or(500);
+            let every: u64 = crate::envcfg::get("EHYP_HID_KEY_EVERY_MS").and_then(|v| v.parse().ok()).unwrap_or(500);
+            let until: u64 = crate::envcfg::get("EHYP_HID_KEY_UNTIL_MS").and_then(|v| v.parse().ok()).unwrap_or(60000);
+            std::thread::spawn(move || {
+                let t0 = std::time::Instant::now();
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                while t0.elapsed().as_millis() as u64 <= until {
+                    if let Ok(mut g) = q.lock() {
+                        g.push_back(crate::input::HidEvent::Key { ch, down: true });
+                        g.push_back(crate::input::HidEvent::Key { ch, down: false });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(every));
+                }
+            });
+        }
         Ok(MicroVm {
             hv,
             vm: vm_arc.clone(),
@@ -504,14 +534,32 @@ impl MicroVm {
                 (mem_size >> 20) as u32,
                 false,
             );
-            vm.arm_fwcfg_files(vec![
+            let mut fwfiles = vec![
                 ("etc/acpi/tables".to_string(), la.tables),
                 ("etc/table-loader".to_string(), la.loader),
                 ("etc/acpi/rsdp".to_string(), la.rsdp),
                 ("etc/smbios/smbios-tables".to_string(), smbios_tables.clone()),
                 ("etc/smbios/smbios-anchor".to_string(), crate::smbios::build_anchor(smbios_tables.len())),
-            ])
-            .map_err(|e| VmmError::Kvm(format!("arm fwcfg files: {e}")))?;
+            ];
+            // AAVMF installs the EFI_MEMORY_ATTRIBUTE_PROTOCOL (ArmMmuLib) unless this fw_cfg file
+            // says otherwise. With the protocol present, the Windows boot manager (cdboot/bootmgfw)
+            // rebuilds its own page tables from the GCD attributes and marks its own code pages XP
+            // -> instruction abort at EL1. qemu/dockur pass the same opt-out; do the same.
+            fwfiles.push((
+                "opt/org.tianocore/UninstallMemAttrProtocol".to_string(),
+                b"y".to_vec(),
+            ));
+            let ramfb = config.display.as_ref().map(|d| d.ramfb).unwrap_or(false);
+            if ramfb {
+                // QemuRamfbDxe: 28-byte RAMFB_CONFIG, zeroed until the firmware writes it.
+                fwfiles.push(("etc/ramfb".to_string(), vec![0u8; 28]));
+            }
+            vm.arm_fwcfg_files(fwfiles)
+                .map_err(|e| VmmError::Kvm(format!("arm fwcfg files: {e}")))?;
+            if ramfb {
+                vm.arm_fwcfg_writable_files(vec!["etc/ramfb".to_string()])
+                    .map_err(|e| VmmError::Kvm(format!("arm fwcfg writable: {e}")))?;
+            }
         }
         let acpi_base = crate::arch::aarch64::acpi::reserved_base(VIRT_RAM_BASE, mem_size);
         // DTB placed at the top of the low 2 MiB of RAM? The firmware expects the DTB pointer in
@@ -560,6 +608,7 @@ impl MicroVm {
             tpm: None,
             input_events: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb,
+            arm_ramfb: None,
             snd_tap: None,
             pci,
             blk_irqfd: None,
@@ -628,7 +677,7 @@ impl MicroVm {
             },
             vp_yield: Arc::new(crate::cpuio::NeedsYield::new()),
             ctl,
-            hid_queue,
+            hid_queue: hid_queue.clone(),
         })
     }
 }

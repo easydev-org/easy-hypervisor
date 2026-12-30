@@ -63,6 +63,9 @@ pub struct Devices {
         std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<crate::input::InputEvent>>>,
     /// Shared framebuffer of the display device (mmio or pci), for the built-in VNC backend.
     pub(crate) display_fb: Option<crate::framebuffer::SharedFb>,
+    /// arm UEFI ramfb state: (guest phys addr, width, height, stride, last copy time) parsed from
+    /// the writable fw_cfg file `etc/ramfb` (QemuRamfbDxe).
+    pub(crate) arm_ramfb: Option<(u64, u32, u32, u32, std::time::Instant)>,
     /// Shared PCM tap of the virtio-snd playback stream (installed when the device is built).
     pub(crate) snd_tap: Option<std::sync::Arc<std::sync::Mutex<crate::virtio_snd::PcmTap>>>,
     /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASY_HYPERVISOR_PCI.
@@ -1167,11 +1170,96 @@ impl Devices {
         // Keep vhost-user direct-irqfd routes in sync with the guest's MSI-X table (cheap: only
         // does work when a generation/target changed or a queue became ready).
         self.sync_vhost_direct_irqs(ctx);
+        // ramfb (arm UEFI): QemuRamfbDxe publishes its RAMFB_CONFIG through the writable fw_cfg
+        // file `etc/ramfb`; mirror that guest framebuffer into the shared display buffer.
+        if let Some((name, data)) = ctx.vm.arm_fwcfg_take_write() {
+            if name == "etc/ramfb" && data.len() >= 28 {
+                let be32 = |o: usize| u32::from_be_bytes([data[o], data[o+1], data[o+2], data[o+3]]);
+                let addr = u64::from_be_bytes([data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]]);
+                let w = be32(16);
+                let h = be32(20);
+                let stride = be32(24);
+                if addr != 0 && w > 0 && h > 0 && w <= 4096 && h <= 4096 && stride >= w * 4 {
+                    self.arm_ramfb = Some((addr, w, h, stride, std::time::Instant::now() - std::time::Duration::from_millis(500)));
+                }
+            }
+        }
+        if let (Some((addr, w, h, stride, last)), Some(fb)) = (self.arm_ramfb, self.display_fb.clone()) {
+            if last.elapsed() >= std::time::Duration::from_millis(150) {
+                let ww = w as usize;
+                let hh = h as usize;
+                let st = stride as usize;
+                let mut pixels = vec![0u8; ww * hh * 4];
+                for y in 0..hh {
+                    let _ = vm_memory::Bytes::read_slice(
+                        &*ctx.memory,
+                        &mut pixels[y * ww * 4..(y + 1) * ww * 4],
+                        vm_memory::GuestAddress(addr + (y * st) as u64),
+                    );
+                }
+                for px in pixels.chunks_exact_mut(4) {
+                    px[3] = 0xff;
+                }
+                let mut f = fb.lock().unwrap_or_else(|e| e.into_inner());
+                if f.pixels != pixels || f.width != w || f.height != h {
+                    f.publish(&pixels, w, h);
+                    if let Some(path) = crate::envcfg::get("EHYP_RAMFB_DUMP") {
+                        // Write a binary PPM (P6) for offline inspection.
+                        let mut out = Vec::with_capacity(pixels.len() / 4 * 3 + 32);
+                        out.extend_from_slice(format!("P6\n{} {}\n255\n", w, h).as_bytes());
+                        for px in pixels.chunks_exact(4) {
+                            out.push(px[2]); out.push(px[1]); out.push(px[0]);
+                        }
+                        let _ = std::fs::write(&path, &out);
+                    }
+                }
+                drop(f);
+                self.arm_ramfb = Some((addr, w, h, stride, std::time::Instant::now()));
+            }
+        }
         // Pump typed serial input into the UART RX FIFO every loop (not only when the guest happens to
         // read the UART). A getty blocked in read() waits for the RX-data-available interrupt; if we
         // only fed bytes on a guest read, the guest would be asleep and never read -> deadlock, so
         // typing into a serial console login never worked. Draining here raises LSR.DR + the IRQ so a
         // parked vCPU wakes, reads the byte, and the console receives keystrokes.
+        // Optional scripted serial key: EHYP_SERIAL_KEY=<hex bytes> injected once, EHYP_SERIAL_KEY_MS
+        // milliseconds after the first drive_irq_lines call (default 3000). Used to answer firmware
+        // "Press any key to boot from CD or DVD" prompts (AAVMF) on the serial console.
+        {
+            use std::sync::OnceLock;
+            static T0: OnceLock<std::time::Instant> = OnceLock::new();
+            static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let t0 = *T0.get_or_init(std::time::Instant::now);
+            if let Some(hex) = crate::envcfg::get("EHYP_SERIAL_KEY") {
+                let ms: u64 = crate::envcfg::get("EHYP_SERIAL_KEY_MS")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(3000);
+                let every: u64 = crate::envcfg::get("EHYP_SERIAL_KEY_EVERY_MS")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let until: u64 = crate::envcfg::get("EHYP_SERIAL_KEY_UNTIL_MS")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(ms + 1);
+                static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+                let el = t0.elapsed().as_millis() as u64;
+                let due = if every == 0 {
+                    !SENT.load(std::sync::atomic::Ordering::Relaxed) && el >= ms
+                } else {
+                    el >= ms && el <= until && LAST.lock().map(|l| l.map(|t| t.elapsed().as_millis() as u64 >= every).unwrap_or(true)).unwrap_or(true)
+                };
+                if due {
+                    let bytes: Vec<u8> = (0..hex.len() / 2)
+                        .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+                        .collect();
+                    if !bytes.is_empty() {
+                        self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).extend(bytes);
+                        self.serial_rx_pending.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    SENT.store(true, std::sync::atomic::Ordering::Relaxed);
+                    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+                }
+            }
+        }
         if self.serial_rx_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
             let incoming: Vec<u8> = {
                 let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());

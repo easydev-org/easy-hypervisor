@@ -356,7 +356,7 @@ fn service_ring<M: GuestMem>(
             let mut sq = ring.submission();
             for (head, chain) in &chains {
                 if chain.len() < 2 {
-                    if std::env::var_os("EHYP_TRACE_BLK_WORKER").is_some() {
+                    if crate::envcfg::flag("EHYP_TRACE_BLK_WORKER") {
                         eprintln!("BLK_WORKER short-chain head={} len={}", head, chain.len());
                     }
                     let _ = q.post_used(&*mem, *head, 0);
@@ -378,7 +378,7 @@ fn service_ring<M: GuestMem>(
                 let _ = GuestMem::read_bytes(&*mem, chain[0].addr, &mut hdr);
                 let req_type = crate::virtio_ring::le_u32(&hdr, 0).unwrap_or(u32::MAX);
                 let sector = crate::virtio_ring::le_u64(&hdr, 8).unwrap_or(0);
-                if std::env::var_os("EHYP_TRACE_BLK_WORKER").is_some() {
+                if crate::envcfg::flag("EHYP_TRACE_BLK_WORKER") {
                     let n = SVC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if n < 40 || n % 200 == 0 {
                         let mut tmp = [0u8; 16];
@@ -571,7 +571,7 @@ fn worker_main(
                             libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8);
                         }
                     }
-                    if pfd.fd == notify_fd && pfd.revents & libc::POLLIN != 0 && std::env::var_os("EHYP_TRACE_BLK_WORKER").is_some() {
+                    if pfd.fd == notify_fd && pfd.revents & libc::POLLIN != 0 && crate::envcfg::flag("EHYP_TRACE_BLK_WORKER") {
                         eprintln!("BLK_WORKER notify_fd kick at {:?} q.ready={}", std::time::Instant::now(), q.ready);
                     }
                 }
@@ -657,7 +657,7 @@ fn worker_main(
                     q.align_cursors(&*mem);
                 }
                 last_geom = new_geom;
-                if std::env::var_os("EHYP_TRACE_BLK_WORKER").is_some() {
+                if crate::envcfg::flag("EHYP_TRACE_BLK_WORKER") {
                     eprintln!("BLK_WORKER geom applied: size={} desc={:#x} avail={:#x} used={:#x} ready={} packed={}", g.size, g.desc, g.avail, g.used, g.ready, g.packed);
                 }
             }
@@ -667,7 +667,7 @@ fn worker_main(
         }
 
         let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir);
-        if std::env::var_os("EHYP_TRACE_BLK_WORKER").is_some() {
+        if crate::envcfg::flag("EHYP_TRACE_BLK_WORKER") {
             eprintln!("BLK_WORKER service_ring posted={} next_avail={} next_used={} inflight={}", posted, q.indices().0, q.indices().1, inflight.len());
         }
         if q.packed {
@@ -762,7 +762,7 @@ fn inline_small_io<M: GuestMem>(mem: &M, fd: RawFd, chain: &[Desc]) -> Option<u3
         _ => return None,
     };
     let _ = mem.write_u8(status_desc.addr, status);
-    if std::env::var_os("EHYP_TRACE_BLK_WORKER").is_some() {
+    if crate::envcfg::flag("EHYP_TRACE_BLK_WORKER") {
         let n = SVC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n % 400 < 30 {
             let mut b = [0u8; 24];

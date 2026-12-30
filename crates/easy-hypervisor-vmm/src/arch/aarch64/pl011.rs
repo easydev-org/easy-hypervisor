@@ -98,6 +98,9 @@ impl Pl011 {
 
     /// Feed received bytes (from the host/virtio-console side) into the RX FIFO.
     pub fn enqueue_input(&mut self, bytes: &[u8]) {
+        if crate::envcfg::flag("EHYP_PL011_TRACE") {
+            eprintln!("[pl011] enqueue_input {:?} rx_len_before={}", bytes, self.rx.len());
+        }
         for &b in bytes {
             if self.rx.len() < 256 {
                 self.rx.push_back(b);
@@ -112,7 +115,11 @@ impl Pl011 {
     fn read_reg(&mut self, off: u64) -> u32 {
         match off {
             UARTDR => {
+                let had = !self.rx.is_empty();
                 let v = self.rx.pop_front().unwrap_or(0) as u32;
+                if crate::envcfg::flag("EHYP_PL011_TRACE") {
+                    eprintln!("[pl011] DR read -> {:#x} (rx_had={} left={})", v, had, self.rx.len());
+                }
                 if self.rx.is_empty() {
                     self.ris &= !INT_RX;
                 }

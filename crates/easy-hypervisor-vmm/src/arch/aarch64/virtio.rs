@@ -62,10 +62,11 @@ pub(crate) fn build_arm_virtio(
         }
     }
 
-    // Slot 3: virtio-gpu when a display is configured and not disabled.
+    // Slot 3: virtio-gpu when a display is configured and not disabled. Skipped with `ramfb`
+    // (arm UEFI): the firmware then uses QemuRamfbDxe (etc/ramfb fw_cfg) as the GOP instead.
     #[cfg(feature = "dev-virtio-gpu")]
     if let Some(d) = config.display.as_ref() {
-        if !matches!(d.device, easy_hypervisor_config::DisplayDevice::None) {
+        if !matches!(d.device, easy_hypervisor_config::DisplayDevice::None) && !d.ramfb {
             if let Some((base, spi)) = slot(&mut out) {
                 out.push((base, Box::new(crate::virtio_gpu::VirtioGpuMmio::new(spi))));
             }

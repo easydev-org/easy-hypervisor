@@ -47,6 +47,10 @@ pub struct FwCfg {
     cur_offset: usize,
     /// DMA address register (0x514..0x51b).
     dma_addr: u64,
+    /// Keys of guest-writable items (writes go through the data port).
+    writable: std::collections::BTreeSet<u16>,
+    /// Last (key, offset) written by the guest since the last `take_last_write`.
+    last_write: Option<(u16, usize)>,
     /// pending bytes returned on the DMA data port if the guest uses the 8-byte step interface.
     pub dma_ready: bool,
 }
@@ -60,6 +64,8 @@ impl FwCfg {
             cur_offset: 0,
             dma_addr: 0,
             dma_ready: false,
+            writable: std::collections::BTreeSet::new(),
+            last_write: None,
         };
         // "QEMU" signature that OVMF checks for (big endian 'QEMU' = 0x51454d55).
         f.items.insert(FW_CFG_SIGNATURE, b"QEMU".to_vec());
@@ -127,6 +133,43 @@ impl FwCfg {
         self.files
             .push((name.to_string(), key, data_len(&self.items, key)));
         key
+    }
+
+    /// Add a named *writable* file: guest writes to the item (via the data port, which QEMU
+    /// allows for `etc/ramfb`-style items) update the item bytes in place and are recorded in
+    /// `last_write` so the VMM can consume them (e.g. the ramfb display configuration).
+    pub fn add_writable_file(&mut self, name: &str, data: Vec<u8>) -> u16 {
+        let key = self.add_file(name, data);
+        self.writable.insert(key);
+        key
+    }
+
+    /// True when the selected item is writable.
+    pub fn selected_writable(&self) -> bool {
+        self.writable.contains(&self.cur_key)
+    }
+
+    /// Write one byte to the selected item at the current write offset (guest -> fw_cfg).
+    pub fn write_data(&mut self, b: u8) {
+        if self.writable.contains(&self.cur_key) {
+            if let Some(v) = self.items.get_mut(&self.cur_key) {
+                if self.cur_offset < v.len() {
+                    v[self.cur_offset] = b;
+                }
+            }
+            self.cur_offset += 1;
+            self.last_write = Some((self.cur_key, self.cur_offset));
+        }
+    }
+
+    /// Last (key, byte-count) written by the guest, if any.
+    pub fn take_last_write(&mut self) -> Option<(u16, usize)> {
+        self.last_write.take()
+    }
+
+    /// Current bytes of the item with `key`.
+    pub fn item(&self, key: u16) -> Option<&[u8]> {
+        self.items.get(&key).map(|v| v.as_slice())
     }
 
     /// Set the e820 table file "etc/e820".

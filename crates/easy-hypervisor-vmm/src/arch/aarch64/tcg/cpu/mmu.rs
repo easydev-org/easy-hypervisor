@@ -21,7 +21,7 @@ pub(super) mod entry_off {
     pub const PERM: usize = std::mem::offset_of!(super::TlbEntry, perm);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Access {
     Fetch = 0,
     Read = 1,
@@ -82,13 +82,16 @@ impl Aarch64 {
     fn perm_ok(&self, e: &TlbEntry, el0: bool, acc: Access) -> bool {
         let (ap_el0, ap_ro) = (e.ap & 1 == 1, e.ap & 2 == 2);
         let writable = !ap_ro;
+        // Diagnostic: EHYP_ARM_IGNORE_PXN=1 treats PXN as 0 (ELF1 fetch allowed from PXN pages).
+        static IGNORE_PXN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ignore_pxn = *IGNORE_PXN.get_or_init(|| crate::envcfg::flag("EHYP_ARM_IGNORE_PXN"));
         match acc {
             Access::Fetch => {
                 if el0 {
-                    ap_el0 && e.uxn == 0
+                    ap_el0 && (e.uxn == 0 || ignore_pxn)
                 } else {
                     // PXN, WXN (writable -> XN) and UWXN (EL0-writable -> not executable at EL1)
-                    e.pxn == 0
+                    (e.pxn == 0 || ignore_pxn)
                         && !(self.sctlr & SCTLR_WXN != 0 && writable)
                         && !(self.sctlr & SCTLR_UWXN != 0 && ap_el0 && writable)
                 }
@@ -112,6 +115,10 @@ impl Aarch64 {
                 return Ok(e.ppn << 12 | (va & 0xfff));
             }
             let level = e.level;
+            if crate::envcfg::flag("EHYP_ARM_MMU_TRACE") {
+                eprintln!("[arm-mmu] cached perm deny va={:#x} acc={:?} el0={} el={} perm={:#x} level={}",
+                    va, acc, el0, self.el, e.perm, level);
+            }
             return Err(self.fault(acc, va, 0x0c + level as u32));
         }
         self.walk(bus, va, acc, el0)
@@ -130,7 +137,9 @@ impl Aarch64 {
         } else {
             (tcr & 63, tcr >> 7 & 1 == 1, (tcr >> 14) & 3, self.ttbr0)
         };
-        let iasize = 64 - tsz.clamp(16, 39) as u32; // 25..=48
+        // VA size from TnSZ (16..=48 bits for the 4 KiB granule; T0SZ=24 is 40-bit VA and still
+        // needs a level-0 table, so the clamp must be at 48, not 39).
+        let iasize = 64 - tsz.clamp(16, 48) as u32; // 16..=48
         // bits [top:iasize] must all equal the region select bit
         let ext = (va << (63 - top)) as i64 >> (63 - top); // sign-extend from `top`
         let want = if hi { u64::MAX } else { 0 };
@@ -142,14 +151,13 @@ impl Aarch64 {
         // the VA with the tag byte replaced by the region's sign bits
         let canon = if hi { va | (0xffu64 << 56) } else { va & 0x00ff_ffff_ffff_ffff };
 
-        let start = match iasize {
-            ..=30 => 2,
-            31..=39 => 1,
-            _ => 0,
-        };
+        // Initial lookup level: 4 KiB granule, 9 index bits per level, 12 offset bits.
+        // levels = ceil((iasize - 12) / 9), start = 4 - levels (48-bit -> 0, 39-bit -> 1).
+        let levels = (iasize - 12 + 8) / 9;
+        let start = 4 - levels.min(4);
         let mut level = start;
         let start_shift = 12 + 9 * (3 - start);
-        let tbl_bits = (iasize - start_shift + 3).max(5); // log2(size of the first-level table)
+        let tbl_bits = (iasize.saturating_sub(start_shift)).max(3); // log2(entries of the first-level table)
         let mut table = ttbr & 0x0000_ffff_ffff_ffff & !((1u64 << tbl_bits) - 1);
         let (mut aptable, mut uxnt, mut pxnt) = (0u8, false, false);
         let leaf = loop {
@@ -213,6 +221,20 @@ impl Aarch64 {
             e.perm |= (self.perm_ok(&e, false, a) as u8) << k | (self.perm_ok(&e, true, a) as u8) << (3 + k);
         }
         if !self.perm_ok(&e, el0, acc) {
+            if crate::envcfg::flag("EHYP_ARM_MMU_TRACE") {
+                eprintln!("[arm-mmu] perm deny va={:#x} acc={:?} el0={} el={} ap={} uxn={} pxn={} level={} sctlr={:#x} desc={:#x} aptable={}",
+                    va, acc, el0, self.el, e.ap, e.uxn, e.pxn, level, self.sctlr, desc, aptable);
+                // dump the descriptor hierarchy for this VA: table entries and the leaf's raw bits
+                let mut t = self.ttbr0 & 0x0000_ffff_ffff_f000;
+                let mut lv = 0;
+                while lv < 3 {
+                    let shift = 12 + 9 * (3 - lv);
+                    let idx = (va >> shift) & 0x1ff;
+                    let d = bus.read(t + idx * 8, 8).unwrap_or(0);
+                    eprintln!("[arm-mmu]   L{} idx={:#x} desc={:#x} bits[63:52]={:#x} ap[7:6]={} sh[9:8]={} af={}", lv, idx, d, d >> 52, (d >> 6) & 3, (d >> 8) & 3, (d >> 10) & 1);
+                    if d & 3 == 3 { t = d & 0x0000_ffff_ffff_f000; lv += 1; } else { break; }
+                }
+            }
             return Err(self.fault(acc, va, 0x0c + level as u32));
         }
         let slot = (e.vpn as usize) & (TLB_SIZE - 1);
@@ -238,6 +260,13 @@ impl Aarch64 {
 
     /// Data write of `n` bytes (1/2/4/8) at virtual address `va`.
     pub(super) fn wr(&mut self, bus: &mut Bus, va: u64, n: usize, v: u64) -> Result<(), Ex> {
+        if let Some(w) = watch_wr() {
+            for &(a, l) in w {
+                if va >= a && va < a + l {
+                    eprintln!("[arm-watch] wr va={:#x} n={} v={:#x} pc={:#x} x30={:#x}", va, n, v, self.pc, self.x[30]);
+                }
+            }
+        }
         if self.sctlr & SCTLR_M == 0 {
             return bus.write(va & 0x0000_ffff_ffff_ffff, n, v).map_err(|_| self.abort(va, true));
         }
@@ -305,4 +334,20 @@ impl Aarch64 {
         self.check_code_write(bus, pa & !0xfff);
         Ok(())
     }
+}
+/// `EHYP_ARM_WATCH_WR=0xADDR[,0xADDR...]` — log guest stores to those addresses (diagnostic).
+fn watch_wr() -> Option<&'static [(u64, u64)]> {
+    use std::sync::OnceLock;
+    static W: OnceLock<Option<Vec<(u64, u64)>>> = OnceLock::new();
+    W.get_or_init(|| {
+        let s = crate::envcfg::get("EHYP_ARM_WATCH_WR")?;
+        let mut v = Vec::new();
+        for tok in s.split(',') {
+            let t = tok.trim().trim_start_matches("0x");
+            if let Ok(a) = u64::from_str_radix(t, 16) {
+                v.push((a, 8));
+            }
+        }
+        if v.is_empty() { None } else { Some(v) }
+    }).as_deref()
 }

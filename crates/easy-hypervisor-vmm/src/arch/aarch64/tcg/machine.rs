@@ -63,6 +63,11 @@ pub(crate) struct TcgShared {
     pub fwcfg_cpus: AtomicU32,
     /// Extra fw_cfg files exposed in FILE_DIR (ACPI tables/loader/rsdp for UEFI boots).
     pub fwcfg_files: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Names of fw_cfg files that are guest-writable (e.g. `etc/ramfb`). The ArmFwCfg device
+    /// records writes into `fwcfg_writes`; the machine run loop consumes them.
+    pub fwcfg_writable: Mutex<Vec<String>>,
+    /// Last fw_cfg write: (file name, full item bytes after the write).
+    pub fwcfg_writes: Arc<Mutex<Option<(String, Vec<u8>)>>>,
     /// GICv3 + ITS mode (sets the shared GIC into v3 layout; VIRT is selected by config/init_gic).
     pub gic_v3: AtomicBool,
 }
@@ -104,6 +109,8 @@ impl Hypervisor for TcgAarch64 {
                 fwcfg_ram: AtomicU64::new(0),
                 fwcfg_cpus: AtomicU32::new(1),
                 fwcfg_files: Mutex::new(Vec::new()),
+                fwcfg_writable: Mutex::new(Vec::new()),
+                fwcfg_writes: Arc::new(Mutex::new(None)),
                 gic_v3: AtomicBool::new(false),
             }),
             vcpus: AtomicU32::new(0),
@@ -186,10 +193,13 @@ impl Vm for TcgVm {
         }
         if sc.has_fwcfg.load(Ordering::Relaxed) {
             let files = sc.fwcfg_files.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let writable_names = sc.fwcfg_writable.lock().unwrap_or_else(|e| e.into_inner()).clone();
             bus.map(0x0902_0000, 0x18, Box::new(ArmFwCfg::new(
                 sc.fwcfg_ram.load(Ordering::Relaxed),
                 sc.fwcfg_cpus.load(Ordering::Relaxed),
                 files,
+                writable_names,
+                sc.fwcfg_writes.clone(),
             )));
         }
         Ok(Box::new(TcgVcpu {
@@ -283,6 +293,14 @@ impl Vm for TcgVm {
         let mut g = self.shared.fwcfg_files.lock().unwrap_or_else(|e| e.into_inner());
         g.extend(files);
         Ok(())
+    }
+    fn arm_fwcfg_writable_files(&self, names: Vec<String>) -> Result<(), HvError> {
+        let mut g = self.shared.fwcfg_writable.lock().unwrap_or_else(|e| e.into_inner());
+        g.extend(names);
+        Ok(())
+    }
+    fn arm_fwcfg_take_write(&self) -> Option<(String, Vec<u8>)> {
+        self.shared.fwcfg_writes.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
 
@@ -599,19 +617,38 @@ impl TcgVcpu {
 /// in x0) and ACPI through this interface, and OVMF-style firmware needs the FW_CFG_ID version bits.
 struct ArmFwCfg {
     inner: crate::fw_cfg::FwCfg,
+    /// Key -> file name for the writable items, plus the shared slot the machine run loop reads.
+    writable: Vec<(u16, String)>,
+    writes: Arc<Mutex<Option<(String, Vec<u8>)>>>,
 }
 
 impl ArmFwCfg {
-    fn new(ram_size: u64, cpus: u32, files: Vec<(String, Vec<u8>)>) -> Self {
+    fn new(
+        ram_size: u64,
+        cpus: u32,
+        files: Vec<(String, Vec<u8>)>,
+        writable_names: Vec<String>,
+        writes: Arc<Mutex<Option<(String, Vec<u8>)>>>,
+    ) -> Self {
         let mut f = crate::fw_cfg::FwCfg::new();
         f.set_nographic(true);
         f.set_ram_size(ram_size);
         f.set_max_cpus(cpus.max(1));
         f.set_nb_cpus(cpus.max(1));
-        for (name, data) in files {
-            f.add_file(&name, data);
+        let mut writable = Vec::new();
+        if crate::envcfg::flag("EHYP_TRACE_FWCFG") {
+            for (name, data) in &files {
+                eprintln!("[fwcfg] file {} ({} bytes)", name, data.len());
+            }
         }
-        ArmFwCfg { inner: f }
+        for (name, data) in files {
+            let is_w = writable_names.iter().any(|n| n == &name);
+            let key = if is_w { f.add_writable_file(&name, data) } else { f.add_file(&name, data) };
+            if is_w {
+                writable.push((key, name));
+            }
+        }
+        ArmFwCfg { inner: f, writable, writes }
     }
 }
 
@@ -636,6 +673,22 @@ impl super::bus::Device for ArmFwCfg {
     }
     fn write(&mut self, off: u64, size: usize, val: u64) {
         match off {
+            0x00..=0x07 => {
+                // Guest -> fw_cfg data (used by QemuRamfbDxe to publish the RAMFB_CONFIG write).
+                if self.inner.selected_writable() {
+                    for i in 0..size.min(8) {
+                        self.inner.write_data((val >> (8 * i)) as u8);
+                    }
+                    if let Some((key, _)) = self.inner.take_last_write() {
+                        if let Some((_, name)) = self.writable.iter().find(|(k, _)| *k == key) {
+                            if let Some(bytes) = self.inner.item(key) {
+                                *self.writes.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some((name.clone(), bytes.to_vec()));
+                            }
+                        }
+                    }
+                }
+            }
             0x08..=0x0f => {
                 // qemu's fw_cfg MMIO selector is big-endian (DEVICE_BIG_ENDIAN): the guest stores a
                 // 16-bit BE key, so on a little-endian bus the bytes arrive swapped (key 0x0019
@@ -646,6 +699,9 @@ impl super::bus::Device for ArmFwCfg {
                     4 => (val as u32).swap_bytes() as u64,
                     _ => (val as u64).swap_bytes(),
                 };
+                if crate::envcfg::flag("EHYP_TRACE_FWCFG") {
+                    eprintln!("[fwcfg] select key={:#x}", be & 0xffff);
+                }
                 self.inner.write_selector((be & 0xffff) as u16);
             }
             0x10..=0x17 => self.inner.write_dma(val & 0xffff_ffff),

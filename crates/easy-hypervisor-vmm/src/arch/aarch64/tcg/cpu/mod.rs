@@ -53,6 +53,7 @@ const SYS_SCTLR_EL1: u32 = sr(3, 0, 1, 0, 0);
 const SYS_TTBR0_EL1: u32 = sr(3, 0, 2, 0, 0);
 const SYS_TTBR1_EL1: u32 = sr(3, 0, 2, 0, 1);
 const SYS_TCR_EL1: u32 = sr(3, 0, 2, 0, 2);
+const SYS_MAIR_EL1: u32 = sr(3, 0, 10, 2, 0);
 const SYS_REVIDR_EL1: u32 = sr(3, 0, 0, 0, 6);
 const SYS_CTR_EL0: u32 = sr(3, 3, 0, 0, 1);
 const SYS_DCZID_EL0: u32 = sr(3, 3, 0, 0, 7);
@@ -385,8 +386,37 @@ impl Aarch64 {
                 if ec == EC_UNKNOWN && self.log_undef {
                     eprintln!("[undef] EL{} pc={:#x} insn={:08x}", self.el, self.pc, self.last_insn);
                 }
-                if crate::envcfg::flag("EHYP_ARM_EXC_TRACE") {
+                // Rate-limit the trace: an abort loop (e.g. an EL1 handler that faults again) can
+                // fire millions of times and flood the log / disk.
+                static EXC_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let exc_n = EXC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if crate::envcfg::flag("EHYP_ARM_EXC_TRACE") && (exc_n < 40 || exc_n % 100000 == 0) {
                     eprintln!("[arm-exc] EL{} ec={:#x} iss={:#x} far={:?} pc={:#x} insn={:08x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} sp={:#x} x30={:#x} vbar={:#x}", self.el, ec, iss, far, self.pc, self.last_insn, self.x[0], self.x[1], self.x[2], self.x[3], self.sp, self.x[30], self.sysreg(SYS_VBAR_EL1));
+                    eprintln!("[arm-exc] sctlr={:#x} tcr={:#x} ttbr0={:#x} ttbr1={:#x} mair={:#x} tsz0={} tsz1={}", self.sctlr, self.tcr, self.ttbr0, self.ttbr1, self.sysreg(SYS_MAIR_EL1), self.tcr & 63, (self.tcr >> 16) & 63);
+                    if let Some(va) = far {
+                        // Manual page-table walk dump for the faulting VA (diagnostic).
+                        let hi = (va >> 55) & 1 == 1;
+                        let tcr = self.tcr;
+                        let (tsz, ttbr) = if hi { ((tcr >> 16) & 63, self.ttbr1) } else { (tcr & 63, self.ttbr0) };
+                        let iasize = 64 - tsz.clamp(16, 39) as u32;
+                        let start: u32 = match iasize { ..=30 => 2, 31..=39 => 1, _ => 0 };
+                        let canon = if hi { va | (0xffu64 << 56) } else { va & 0x00ff_ffff_ffff_ffff };
+                        let mut table = ttbr & 0x0000_ffff_ffff_f000;
+                        let mut lv = start;
+                        while lv <= 3 {
+                            let shift = 12 + 9 * (3 - lv);
+                            let idx = (canon >> shift) & 0x1ff;
+                            let addr = table + idx * 8;
+                            let desc = bus.read(addr, 8).unwrap_or(0);
+                            eprintln!("[arm-exc] walk L{} idx={:#x} addr={:#x} desc={:#x} table={}", lv, idx, addr, desc, table);
+                            if desc & 3 == 3 && lv < 3 {
+                                table = desc & 0x0000_ffff_ffff_f000;
+                                lv += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                     let mut extra = String::new();
                     for r in 4..30 { extra.push_str(&format!(" x{}={:#x}", r, self.x[r])); }
                     eprintln!("[arm-exc] {} lr={:#x} elr={:#x} esr={:#x} far_reg={:#x}", extra, self.x[30], self.sysreg(SYS_ELR_EL1), self.sysreg(SYS_ESR_EL1), self.sysreg(SYS_FAR_EL1));
@@ -741,6 +771,9 @@ impl Aarch64 {
             }
             SYS_TCR_EL1 => {
                 self.tcr = v;
+                if crate::envcfg::flag("EHYP_ARM_TCR_TRACE") {
+                    eprintln!("[arm-tcr] tcr={:#x} pc={:#x} x8={:#x} el={}", v, self.pc, self.x[8], self.el);
+                }
                 self.update_asid();
                 self.flush_tlb_impl();
             }
@@ -1032,6 +1065,12 @@ impl Aarch64 {
 
     #[inline(never)]
     fn exec(&mut self, bus: &mut Bus) -> Result<(), Ex> {
+        if let Some(pts) = trace_pcs() {
+            if pts.contains(&self.pc) {
+                eprintln!("[arm-trace] pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x19={:#x} x20={:#x} x21={:#x} x22={:#x} sp={:#x} x30={:#x}",
+                    self.pc, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7], self.x[19], self.x[20], self.x[21], self.x[22], self.sp, self.x[30]);
+            }
+        }
         if crate::envcfg::get("EHYP_ARM_PC_RING").is_some() {
             let mut g = PC_RING.lock().unwrap_or_else(|e| e.into_inner());
             let q = g.get_or_insert_with(|| std::collections::VecDeque::with_capacity(256));
@@ -1811,4 +1850,18 @@ impl Aarch64 {
         }
         (done, None)
     }
+}
+/// `EHYP_ARM_TRACE_PC=0xADDR[,0xADDR...]` — print registers when executing those PCs.
+fn trace_pcs() -> Option<&'static std::collections::HashSet<u64>> {
+    use std::sync::OnceLock;
+    static T: OnceLock<Option<std::collections::HashSet<u64>>> = OnceLock::new();
+    T.get_or_init(|| {
+        let s = crate::envcfg::get("EHYP_ARM_TRACE_PC")?;
+        let mut v = std::collections::HashSet::new();
+        for tok in s.split(',') {
+            let t = tok.trim().trim_start_matches("0x");
+            if let Ok(a) = u64::from_str_radix(t, 16) { v.insert(a); }
+        }
+        if v.is_empty() { None } else { Some(v) }
+    }).as_ref()
 }

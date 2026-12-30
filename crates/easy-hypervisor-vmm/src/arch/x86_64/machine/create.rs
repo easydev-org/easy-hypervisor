@@ -449,6 +449,7 @@ impl MicroVm {
                     std::collections::VecDeque::new(),
                 )),
                 display_fb: gpu_fb,
+            arm_ramfb: None,
                 snd_tap: snd_tap,
                 pci: pci_bridge,
                 serial_rx: serial_rx,

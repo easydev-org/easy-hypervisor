@@ -142,7 +142,7 @@ static WATCH_SPEC: OnceLock<(u64, u64)> = OnceLock::new();
 /// Parse EHYP_TCG_WATCH="0xADDR[,LEN]" once; (0,0) when unset/invalid.
 pub(crate) fn watch_spec() -> (u64, u64) {
     *WATCH_SPEC.get_or_init(|| {
-        let Ok(v) = std::env::var("EHYP_TCG_WATCH") else { return (0, 0) };
+        let Some(v) = crate::envcfg::get("EHYP_TCG_WATCH") else { return (0, 0) };
         let mut it = v.split(',');
         let addr = it.next().and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0);
         let len = it.next().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0x1000);
@@ -764,7 +764,7 @@ impl X86Cpu {
         // Memory-watch diagnostic: EHYP_TCG_WATCH=<hex addr>[,<len>] prints every write that
         // overlaps [addr, addr+len). Used to find which instruction/context corrupts a user
         // structure (e.g. ld-musl's regcomp tables under ACPI-mode TCG).
-        if std::env::var_os("EHYP_TCG_WATCH").is_some() {
+        if crate::envcfg::flag("EHYP_TCG_WATCH") {
             let (waddr, wlen) = watch_spec();
             if waddr != 0 && va < waddr.wrapping_add(wlen) && va.saturating_add(size as u64) > waddr {
                 eprintln!("[x86-tcg] WATCH write va={:#x} size={} val={:#x} rip={:#x} rsp={:#x}", va, size, val, self.rip, self.regs[RSP]);

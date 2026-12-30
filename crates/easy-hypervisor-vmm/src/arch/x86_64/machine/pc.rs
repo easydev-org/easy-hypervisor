@@ -1443,6 +1443,7 @@ impl MicroVm {
                     std::collections::VecDeque::new(),
                 )),
                 display_fb: pc_display_fb,
+            arm_ramfb: None,
                 snd_tap: snd_tap.clone(),
                 pci: pci_bridge,
                 // A legacy BIOS (SeaBIOS) probes PCI via config mechanism #1: it writes 0xCF8 then
@@ -2023,6 +2024,7 @@ impl MicroVm {
                     std::collections::VecDeque::new(),
                 )),
                 display_fb: pc_display_fb,
+            arm_ramfb: None,
                 snd_tap: snd_tap.clone(),
                 pci: pci_bridge,
                 #[cfg(feature = "dev-pflash")]

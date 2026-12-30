@@ -309,6 +309,14 @@ pub trait Vm: Send + Sync {
     fn arm_fwcfg_files(&self, _files: Vec<(String, Vec<u8>)>) -> Result<(), HvError> {
         Err(HvError::Unavailable("arm_fwcfg_files".into()))
     }
+    /// ARM virt: mark named fw_cfg files as guest-writable (e.g. `etc/ramfb`).
+    fn arm_fwcfg_writable_files(&self, _names: Vec<String>) -> Result<(), HvError> {
+        Ok(())
+    }
+    /// ARM virt: take the most recent guest write to a writable fw_cfg file (name, item bytes).
+    fn arm_fwcfg_take_write(&self) -> Option<(String, Vec<u8>)> {
+        None
+    }
     /// Whether the backend can deliver an x86 TSC-deadline timer (CPUID leaf 1 ECX bit 24).
     fn tsc_deadline_timer(&self) -> bool { false }
     /// Whether the machine must run the userspace PIC/IOAPIC/PIT models (backends without an
