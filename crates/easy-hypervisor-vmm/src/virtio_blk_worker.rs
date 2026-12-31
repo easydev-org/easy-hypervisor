@@ -283,24 +283,95 @@ pub fn spawn_with_dma(
 
 /// Reap ready completions only (no new submissions): used by the snapshot quiesce path. Posts
 /// the used-ring entries for the completed requests so guest RAM is consistent before a snapshot
+/// One in-flight io_uring request, indexed by its fixed slot (the CQE user_data carries
+/// `slot << 16 | head`). Replaces the per-request Vec push/remove + HashMap of iovecs: completion
+/// lookup is O(1) and the table is allocated once per worker.
+#[derive(Clone, Copy)]
+struct InflightSlot {
+    head: u16,
+    addr: u64,
+    sw: bool,
+    used: u32,
+    active: bool,
+    /// Vectored request: iovec array stored in the per-slot `iov` buffer (Readv/Writev).
+    vectored: bool,
+}
+
+const SLOT_N: usize = 256;
+
+struct Inflight {
+    slots: [InflightSlot; SLOT_N],
+    count: usize,
+    /// Per-slot iovec arrays for vectored requests (allocated lazily, reused across requests).
+    iov: [Vec<libc::iovec>; SLOT_N],
+    /// Next slot to try in `alloc` (free-slot search hint).
+    hint: usize,
+}
+
+impl Inflight {
+    fn new() -> Self {
+        Inflight {
+            slots: [InflightSlot { head: 0, addr: 0, sw: false, used: 0, active: false, vectored: false }; SLOT_N],
+            count: 0,
+            iov: std::array::from_fn(|_| Vec::new()),
+            hint: 0,
+        }
+    }
+    fn is_empty(&self) -> bool { self.count == 0 }
+    fn len(&self) -> usize { self.count }
+    /// Allocate a free slot index (None when full). Scans from the last allocated slot so a
+    /// shallow queue (qd8) finds a free slot in O(1) instead of rescanning from 0.
+    fn alloc(&mut self) -> Option<usize> {
+        for k in 0..SLOT_N {
+            let i = (self.hint + k) % SLOT_N;
+            if !self.slots[i].active {
+                self.hint = (i + 1) % SLOT_N;
+                return Some(i);
+            }
+        }
+        None
+    }
+    fn push(&mut self, slot: usize, head: u16, addr: u64, sw: bool, used: u32, vectored: bool) {
+        self.slots[slot] = InflightSlot { head, addr, sw, used, active: true, vectored };
+        self.count += 1;
+    }
+    /// Remove and return the slot for a CQE user_data (`slot << 16 | head`).
+    fn take(&mut self, user_data: u64) -> Option<(u16, u64, bool, u32, bool)> {
+        let slot = (user_data & 0xffff) as usize;
+        let head = (user_data >> 16) as u16;
+        if slot >= SLOT_N || !self.slots[slot].active || self.slots[slot].head != head {
+            // Fallback: scan (should not happen).
+            for s in 0..SLOT_N {
+                if self.slots[s].active && self.slots[s].head == head {
+                    let x = self.slots[s];
+                    self.slots[s].active = false;
+                    self.count -= 1;
+                    return Some((x.head, x.addr, x.sw, x.used, x.vectored));
+                }
+            }
+            return None;
+        }
+        let x = self.slots[slot];
+        self.slots[slot].active = false;
+        self.count -= 1;
+        Some((x.head, x.addr, x.sw, x.used, x.vectored))
+    }
+}
+
 /// or migration stop-and-copy.
 #[cfg(unix)]
 fn reap_completions<M: GuestMem>(
     mem: &M,
     ring: &mut io_uring::IoUring,
     q: &mut Ring,
-    inflight: &mut Vec<(u16, u64, bool, u32, bool)>,
-    vecs: &mut std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)>,
+    inflight: &mut Inflight,
 ) -> bool {
     let mut posted = false;
     let mut cq = ring.completion();
     cq.sync();
     while let Some(cqe) = cq.next() {
-        let head = cqe.user_data() as u16;
         let ok = cqe.result() >= 0;
-        if let Some(pos) = inflight.iter().position(|(h, ..)| *h == head) {
-            let (h, addr, sw, used, _v) = inflight.remove(pos);
-            vecs.remove(&h);
+        if let Some((h, addr, sw, used, _v)) = inflight.take(cqe.user_data()) {
             if sw {
                 let _ = GuestMem::write_u8(&*mem, addr, if ok { 0u8 } else { 1u8 });
             }
@@ -321,8 +392,7 @@ fn service_ring<M: GuestMem>(
     mem: &M,
     ring: &mut io_uring::IoUring,
     q: &mut Ring,
-    inflight: &mut Vec<(u16, u64, bool, u32, bool)>,
-    vecs: &mut std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)>,
+    inflight: &mut Inflight,
     chains: &mut Vec<(u16, Vec<Desc>)>,
     fd_buf: RawFd,
     fd_dir: Option<RawFd>,
@@ -336,11 +406,8 @@ fn service_ring<M: GuestMem>(
         let mut cq = ring.completion();
         cq.sync();
         while let Some(cqe) = cq.next() {
-            let head = cqe.user_data() as u16;
             let ok = cqe.result() >= 0;
-            if let Some(pos) = inflight.iter().position(|(h, ..)| *h == head) {
-                let (h, addr, sw, used, _v) = inflight.remove(pos);
-                vecs.remove(&h);
+            if let Some((h, addr, sw, used, _v)) = inflight.take(cqe.user_data()) {
                 if !ok {
                     tracing::debug!(head = h, res = cqe.result(), "virtio-blk worker: request failed");
                 }
@@ -430,22 +497,26 @@ fn service_ring<M: GuestMem>(
                         }
                     }
                     if ok && total > 0 {
-                        let iov: Box<[libc::iovec]> = iov.into_boxed_slice();
-                        let off = sector * SECTOR;
-                        let fd = fd_use;
-                        let f = io_uring::types::Fd(fd);
-                        let entry = if is_out {
-                            io_uring::opcode::Writev::new(f, iov.as_ptr(), iov.len() as u32).offset(off).build()
-                        } else {
-                            io_uring::opcode::Readv::new(f, iov.as_ptr() as *const libc::iovec, iov.len() as u32).offset(off).build()
-                        }
-                        .user_data(*head as u64);
-                        // SAFETY: guest buffers are stable mmaps; iovec array lives in `vecs` until reap.
-                        if unsafe { sq.push(&entry) }.is_ok() {
-                            let used = if is_in { total as u32 + 1 } else { 1 };
-                            vecs.insert(*head, (iov, Box::new([])));
-                            inflight.push((*head, status_desc.addr, status_desc.flags & 2 != 0, used, true));
-                            overlapped = true;
+                        if let Some(slot) = inflight.alloc() {
+                            // Reuse the per-slot iovec buffer (no Box/HashMap per request).
+                            let slot_iov = &mut inflight.iov[slot];
+                            slot_iov.clear();
+                            slot_iov.extend_from_slice(&iov);
+                            let off = sector * SECTOR;
+                            let fd = fd_use;
+                            let f = io_uring::types::Fd(fd);
+                            let entry = if is_out {
+                                io_uring::opcode::Writev::new(f, slot_iov.as_ptr(), slot_iov.len() as u32).offset(off).build()
+                            } else {
+                                io_uring::opcode::Readv::new(f, slot_iov.as_ptr() as *const libc::iovec, slot_iov.len() as u32).offset(off).build()
+                            }
+                            .user_data(((*head as u64) << 16) | slot as u64);
+                            // SAFETY: guest buffers are stable mmaps; the iovec lives in inflight.iov[slot] until reap.
+                            if unsafe { sq.push(&entry) }.is_ok() {
+                                let used = if is_in { total as u32 + 1 } else { 1 };
+                                inflight.push(slot, *head, status_desc.addr, status_desc.flags & 2 != 0, used, true);
+                                overlapped = true;
+                            }
                         }
                     }
                 }
@@ -473,20 +544,22 @@ fn service_ring<M: GuestMem>(
                             mem.host_slice_mut(d0.addr, total as usize).map(|s| s.as_mut_ptr() as usize)
                         };
                         if let Some(ptr) = host {
-                            let off = sector * SECTOR;
-                            let fd = fd_use;
-                            let f = io_uring::types::Fd(fd);
-                            let entry = if is_out {
-                                io_uring::opcode::Write::new(f, ptr as *const u8, total as u32).offset(off).build()
-                            } else {
-                                io_uring::opcode::Read::new(f, ptr as *mut u8, total as u32).offset(off).build()
-                            }
-                            .user_data(*head as u64);
-                            // SAFETY: guest buffer is a stable mmap for the VM lifetime.
-                            if unsafe { sq.push(&entry) }.is_ok() {
-                                let used = if is_in { total as u32 + 1 } else { 1 };
-                                inflight.push((*head, status_desc.addr, status_desc.flags & 2 != 0, used, false));
-                                overlapped = true;
+                            if let Some(slot) = inflight.alloc() {
+                                let off = sector * SECTOR;
+                                let fd = fd_use;
+                                let f = io_uring::types::Fd(fd);
+                                let entry = if is_out {
+                                    io_uring::opcode::Write::new(f, ptr as *const u8, total as u32).offset(off).build()
+                                } else {
+                                    io_uring::opcode::Read::new(f, ptr as *mut u8, total as u32).offset(off).build()
+                                }
+                                .user_data(((*head as u64) << 16) | slot as u64);
+                                // SAFETY: guest buffer is a stable mmap for the VM lifetime.
+                                if unsafe { sq.push(&entry) }.is_ok() {
+                                    let used = if is_in { total as u32 + 1 } else { 1 };
+                                    inflight.push(slot, *head, status_desc.addr, status_desc.flags & 2 != 0, used, false);
+                                    overlapped = true;
+                                }
                             }
                         }
                     }
@@ -557,10 +630,9 @@ fn worker_main(
     // avail entry a guest just posted (and on restore/migration the PCI notify ioeventfd is not
     // registered yet, so every notify publishes geometry and triggers that reset).
     let mut last_geom: (u16, u64, u64, u64, bool) = (0, 0, 0, 0, false);
-    let mut inflight: Vec<(u16, u64, bool, u32, bool)> = Vec::new();
+    let mut inflight = Inflight::new();
     // Pinned iovec arrays + guest pointers for in-flight vectored requests (readv/writev): freed on
     // CQE reap. Keeps the kernel's iovec pointers valid until completion.
-    let mut vecs: std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)> = std::collections::HashMap::new();
     let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
     // Reusable single-iovec slab for the common 1-descriptor data chain: the iovec must stay
     // valid until the io_uring CQE, so each head keeps its own slot and the Box is reused.
@@ -639,7 +711,7 @@ fn worker_main(
         if shared.hold.load(Ordering::SeqCst) {
             if !inflight.is_empty() {
                 let _ = ring.submit_and_wait(1);
-                let posted = reap_completions(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs);
+                let posted = reap_completions(&*mem, &mut ring, &mut q, &mut inflight);
                 if posted {
                     shared.used_seq.fetch_add(1, Ordering::SeqCst);
                     shared.completion.signal();
@@ -647,7 +719,7 @@ fn worker_main(
                 continue;
             }
             if q.ready && q.has_pending(&*mem) {
-                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
+                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
                 if posted {
                     shared.used_seq.fetch_add(1, Ordering::SeqCst);
                     shared.completion.signal();
@@ -718,7 +790,7 @@ fn worker_main(
             }
         }
 
-        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
+        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
         // Deep queue: if more requests were just submitted and the guest may have posted more,
         // reap what is ready and submit again WITHOUT blocking in submit_and_wait(1) — blocking
         // there waits for >=1 completion and serialises a qd8 batch. Only block when the avail
@@ -1464,8 +1536,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("blk-backend: io_uring: {e}")))?;
     let mut q = Ring::new();
     let mut first = true;
-    let mut inflight: Vec<(u16, u64, bool, u32, bool)> = Vec::new();
-    let mut vecs: std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)> = std::collections::HashMap::new();
+    let mut inflight = Inflight::new();
     let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
     let wake_fd = None::<RawFd>;
     loop {
@@ -1495,7 +1566,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
         if ctrl.hold.load(Ordering::SeqCst) != 0 {
             if !inflight.is_empty() {
                 let _ = ring.submit_and_wait(1);
-                let posted = reap_completions(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs);
+                let posted = reap_completions(&*mem, &mut ring, &mut q, &mut inflight);
                 if posted {
                     ctrl.used_seq.fetch_add(1, Ordering::SeqCst);
                     let one = 1u64.to_ne_bytes();
@@ -1509,7 +1580,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
                 continue;
             }
             if q.ready && q.has_pending(&*mem) {
-                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, &mut chains, fd_buf, fd_dir, &vols, ctrl.evio.load(Ordering::SeqCst) != 0);
+                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, fd_dir, &vols, ctrl.evio.load(Ordering::SeqCst) != 0);
                 if posted {
                     ctrl.used_seq.fetch_add(1, Ordering::SeqCst);
                     let one = 1u64.to_ne_bytes();
@@ -1578,7 +1649,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
             }
             if !g.ready { continue; }
         }
-        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, &mut chains, fd_buf, fd_dir, &vols, ctrl.evio.load(Ordering::SeqCst) != 0);
+        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, fd_dir, &vols, ctrl.evio.load(Ordering::SeqCst) != 0);
         if q.packed {
             let (a, aw, u, uw) = q.packed_cursors();
             ctrl.parked_avail_idx.store(a as u32, Ordering::SeqCst);
