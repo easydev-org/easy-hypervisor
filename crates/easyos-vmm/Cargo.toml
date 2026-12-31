@@ -11,5 +11,10 @@ default = []
 # Real seL4 ABI backend (x86_64 easyos target): pulls easyrt from easy-os-kernel.
 easyos = ["dep:easyrt"]
 
+[[bin]]
+name = "vmm"
+path = "src/main.rs"
+required-features = ["easyos"]
+
 [dependencies]
 easyrt = { git = "https://github.com/easydev-org/easy-os-kernel.git", branch = "main", default-features = false, optional = true }
