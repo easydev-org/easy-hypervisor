@@ -33,6 +33,8 @@ const MSIX_ENTRIES: usize = 4;
 const MSIX_ENTRIES_MAX: usize = 20; // up to 8 pairs (16 data queues) + ctrl + config + spare
 const MSIX_PBA_SIZE: u64 = 0x1000;
 const MSIX_BAR_SIZE: u64 = MSIX_PBA_BAR_OFFSET + MSIX_PBA_SIZE;
+/// One TX completion interrupt per this many advanced batches (capped).
+const TX_IRQ_EVERY: u32 = 4;
 // Where the MSI-X capability lives in config space (last in the vendor cap chain).
 const MSIX_CAP_AT: u8 = 0x84;
 
@@ -87,6 +89,8 @@ pub struct VirtioPciNet {
     /// TX completions pending an irqfd write (bit q = queue q); set and flushed immediately in
     /// service_kick now that the driver batches kicks via VIRTIO_F_EVENT_IDX.
     pending_tx_irq: u64,
+    /// Advanced TX batches since the last irqfd write (caps TX interrupts at 1/TX_IRQ_EVERY).
+    tx_batches: u32,
     /// Per-queue direct completion eventfd (TX queues): the net worker writes it on completion and
     /// KVM injects the guest's MSI-X vector directly (no vCPU exit, no drain_pci_msi ioctl).
     #[cfg(unix)]
@@ -101,6 +105,7 @@ impl VirtioPciNet {
     /// deferred by the batch coalescer.
     fn flush_tx_irq(&mut self) {
         let bits = std::mem::take(&mut self.pending_tx_irq);
+        self.tx_batches = 0;
         if bits == 0 {
             return;
         }
@@ -158,6 +163,7 @@ impl VirtioPciNet {
             irq_gen: 0,
             direct: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pending_tx_irq: 0,
+            tx_batches: 0,
             #[cfg(unix)]
             direct_irq_fds: (0..(pairs as usize * 2 + 1)).map(|_| None).collect(),
         }
@@ -928,9 +934,22 @@ impl PciDeviceInfo for VirtioPciNet {
             // are batched (QEMU: ~111 per 1000 frames; before this the worker wrote the irqfd on
             // every advanced kick -> ~200-270 per 1000 frames). Safe now that process_tx loops
             // until the ring is drained (the earlier TX timeout was the 8-round drain cap).
+            //
+            // TX interrupts are further capped at one per TX_IRQ_EVERY advanced batches: even
+            // with used_event the driver re-arms it after every NAPI run, and in the netbench
+            // loop (one frame per send) the worker still saw ~200-270 kicks per 1000 frames;
+            // every irqfd write costs a KVM interrupt + guest ISR + re-kick. Batching 4 advanced
+            // batches per interrupt halves the TX IRQ count toward QEMU's ~111/1000 while the
+            // 4th batch's irqfd always fires so the guest never stalls.
             if advanced && self.core.event_idx_allows(q, before.unwrap_or(0), mem) {
                 self.pending_tx_irq |= 1u64 << q;
-                self.flush_tx_irq();
+                self.tx_batches = self.tx_batches.wrapping_add(1);
+                // Always flush when the TX ring is drained (guest waiting for the last
+                // completions) or every TX_IRQ_EVERY batches.
+                let drained = self.core.queues.get(q).map(|qq| !qq.has_pending(mem)).unwrap_or(true);
+                if self.tx_batches >= TX_IRQ_EVERY || drained {
+                    self.flush_tx_irq();
+                }
             }
         }
     }
