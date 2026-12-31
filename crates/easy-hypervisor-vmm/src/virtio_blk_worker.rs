@@ -321,6 +321,10 @@ impl Inflight {
     fn len(&self) -> usize { self.count }
     /// Allocate a free slot index (None when full). Scans from the last allocated slot so a
     /// shallow queue (qd8) finds a free slot in O(1) instead of rescanning from 0.
+    /// Release a slot reserved by alloc() when the SQE could not be pushed.
+    fn release(&mut self, slot: usize) {
+        self.slots[slot].active = false;
+    }
     fn alloc(&mut self) -> Option<usize> {
         for k in 0..SLOT_N {
             let i = (self.hint + k) % SLOT_N;
@@ -482,29 +486,35 @@ fn service_ring<M: GuestMem>(
                 }
                 let mut overlapped = false;
                 if (is_in || is_out) && data.len() > 1 {
-                    let mut total: usize = 0;
-                    let mut iov: Vec<libc::iovec> = Vec::with_capacity(data.len());
-                    let mut ok = true;
-                    for d in data {
-                        let ptr = if is_out {
-                            mem.host_slice(d.addr, d.len as usize).map(|s| s.as_ptr() as *const u8 as *mut u8)
-                        } else {
-                            mem.host_slice_mut(d.addr, d.len as usize).map(|s| s.as_mut_ptr())
-                        };
-                        match ptr {
-                            Some(p) => { iov.push(libc::iovec { iov_base: p as *mut libc::c_void, iov_len: d.len as usize }); total += d.len as usize; }
-                            None => { ok = false; break; }
-                        }
-                    }
-                    if ok && total > 0 {
-                        if let Some(slot) = inflight.alloc() {
-                            // Reuse the per-slot iovec buffer (no Box/HashMap per request).
+                    // Fill the per-slot iovec buffer directly (no per-request Vec allocation).
+                    // Linux blk-mq splits every 64K request into multi-descriptor chains, so
+                    // this is the hot path for 64K workloads.
+                    if let Some(slot) = inflight.alloc() {
+                        let mut total: usize = 0;
+                        let mut ok = true;
+                        {
                             let slot_iov = &mut inflight.iov[slot];
                             slot_iov.clear();
-                            slot_iov.extend_from_slice(&iov);
+                            for d in data {
+                                let ptr = if is_out {
+                                    mem.host_slice(d.addr, d.len as usize).map(|s| s.as_ptr() as *const u8 as *mut u8)
+                                } else {
+                                    mem.host_slice_mut(d.addr, d.len as usize).map(|s| s.as_mut_ptr())
+                                };
+                                match ptr {
+                                    Some(p) => {
+                                        slot_iov.push(libc::iovec { iov_base: p as *mut libc::c_void, iov_len: d.len as usize });
+                                        total += d.len as usize;
+                                    }
+                                    None => { ok = false; break; }
+                                }
+                            }
+                        }
+                        if ok && total > 0 {
                             let off = sector * SECTOR;
                             let fd = fd_use;
                             let f = io_uring::types::Fd(fd);
+                            let slot_iov = &inflight.iov[slot];
                             let entry = if is_out {
                                 io_uring::opcode::Writev::new(f, slot_iov.as_ptr(), slot_iov.len() as u32).offset(off).build()
                             } else {
@@ -516,7 +526,12 @@ fn service_ring<M: GuestMem>(
                                 let used = if is_in { total as u32 + 1 } else { 1 };
                                 inflight.push(slot, *head, status_desc.addr, status_desc.flags & 2 != 0, used, true);
                                 overlapped = true;
+                            } else {
+                                // SQ full: release the slot we reserved (push not called)
+                                inflight.release(slot);
                             }
+                        } else {
+                            inflight.release(slot);
                         }
                     }
                 }
