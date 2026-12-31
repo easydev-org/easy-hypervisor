@@ -923,10 +923,12 @@ impl PciDeviceInfo for VirtioPciNet {
         #[cfg(unix)]
         {
             let advanced = before != after;
-            // With VIRTIO_F_EVENT_IDX the driver batches its kicks (8-16 frames per notify), so
-            // signal the completion irqfd immediately: one write, no second lock/ppoll round trip
-            // in the worker loop (measured 362k -> see commit message).
-            if advanced {
+            // Honor the driver's used_event (EVENT_IDX) for the direct irqfd too: Linux sets
+            // used_event = last_used + 3/4 free in enable_cb_delayed, so completion interrupts
+            // are batched (QEMU: ~111 per 1000 frames; before this the worker wrote the irqfd on
+            // every advanced kick -> ~200-270 per 1000 frames). Safe now that process_tx loops
+            // until the ring is drained (the earlier TX timeout was the 8-round drain cap).
+            if advanced && self.core.event_idx_allows(q, before.unwrap_or(0), mem) {
                 self.pending_tx_irq |= 1u64 << q;
                 self.flush_tx_irq();
             }
