@@ -447,7 +447,7 @@ impl MicroVm {
                             let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
                                 &sock,
                                 Some(memory_map.clone()),
-                                config.storage.queues,
+                                if config.storage.queues == 0 { (config.vcpus as u16).clamp(1, 8) } else { config.storage.queues },
                             );
                             tracing::info!(socket = %sock, "pc: virtio-blk backed by vhost-user");
                             br.add(
@@ -465,8 +465,16 @@ impl MicroVm {
                             ));
                         }
                     } else {
-                        let dev = if config.storage.queues > 1 && !layout.blk_legacy {
-                            crate::make_virtio_blk_mq(ifile, PCI_BLK_GSI, config.storage.queues)
+                        // queues == 0 (default) = auto: one queue per vCPU (capped 1..=8), so a
+                        // multi-vCPU guest gets virtio-blk MQ with a worker thread + direct irqfd
+                        // per queue (matching QEMU's iothread parallelism) while 1 vCPU keeps 1.
+                        let blk_queues = if config.storage.queues == 0 {
+                            (config.vcpus as u16).clamp(1, 8)
+                        } else {
+                            config.storage.queues
+                        };
+                        let dev = if blk_queues > 1 && !layout.blk_legacy {
+                            crate::make_virtio_blk_mq(ifile, PCI_BLK_GSI, blk_queues)
                                 .map_err(|e| VmmError::Load(format!("virtio-pci-blk(mq): {e}")))?
                         } else {
                             crate::make_virtio_blk(ifile, PCI_BLK_GSI, layout.blk_legacy)
@@ -1609,7 +1617,7 @@ impl MicroVm {
                         let fe = crate::virtio_vhost_user::VhostUserBlk::with_memory_queues(
                             &sock,
                             Some(memory_map.clone()),
-                            config.storage.queues,
+                            if config.storage.queues == 0 { (config.vcpus as u16).clamp(1, 8) } else { config.storage.queues },
                         );
                         tracing::info!(socket = %sock, "pc(kernel): virtio-blk backed by vhost-user");
                         br.add(
@@ -1627,8 +1635,13 @@ impl MicroVm {
                         ));
                     }
                 } else {
-                    let dev = if config.storage.queues > 1 && !layout.blk_legacy {
-                        crate::make_virtio_blk_mq(ifile, PCI_BLK_GSI, config.storage.queues)
+                    let blk_queues = if config.storage.queues == 0 {
+                        (config.vcpus as u16).clamp(1, 8)
+                    } else {
+                        config.storage.queues
+                    };
+                    let dev = if blk_queues > 1 && !layout.blk_legacy {
+                        crate::make_virtio_blk_mq(ifile, PCI_BLK_GSI, blk_queues)
                             .map_err(|e| VmmError::Load(format!("virtio-pci-blk(mq): {e}")))?
                     } else {
                         crate::make_virtio_blk(ifile, PCI_BLK_GSI, layout.blk_legacy)

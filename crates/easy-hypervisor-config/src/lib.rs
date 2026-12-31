@@ -406,7 +406,9 @@ pub struct StorageConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
     /// Virtqueue count for the primary virtio-blk disk (1..=8). >1 offers VIRTIO_BLK_F_MQ.
-    #[serde(default = "default_one_u16")]
+    /// 0 (the default) = auto: one queue per vCPU (1 vCPU -> 1 queue, 2+ vCPUs -> MQ, each
+    /// queue has its own io_uring worker thread + direct irqfd, matching QEMU's iothread pool).
+    #[serde(default)]
     pub queues: u16,
 }
 
@@ -417,7 +419,7 @@ impl Default for StorageConfig {
             second_disk: SecondDiskKind::default(),
             backend: default_net_backend(),
             socket: None,
-            queues: 1,
+            queues: 0,
         }
     }
 }
@@ -1743,8 +1745,8 @@ impl MachineConfig {
                 ),
             }
         }
-        if self.storage.queues == 0 || self.storage.queues > 8 {
-            anyhow::bail!("[storage] queues must be between 1 and 8 (got {})", self.storage.queues);
+        if self.storage.queues > 8 {
+            anyhow::bail!("[storage] queues must be between 0 (auto) and 8 (got {})", self.storage.queues);
         }
         if self.storage.backend != "in-process" {
             if self.storage.backend != "vhost-user" {
