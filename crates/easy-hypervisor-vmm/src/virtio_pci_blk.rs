@@ -150,12 +150,17 @@ pub struct VirtioPciBlk {
     /// (used_seq != acked_seq), so resume must re-raise the queue interrupt even though this
     /// process's fresh backend starts at seq 0/0.
     restored_unacked: bool,
-    /// Direct-irqfd eventfd for the worker (created by `set_direct_irq(true)`, its fd handed to the
-    /// worker through `worker.shared.direct_irq_fd`; KVM injects the guest's MSI-X directly). Kept
-    /// alive for the device lifetime so a worker write racing a route teardown never hits a reused fd.
-    direct_irq_efd: Option<crate::sys::EventFd>,
-    /// True while the direct-irqfd route is active (the worker signals `direct_irq_efd`).
-    direct_irq_on: bool,
+    /// Per-queue direct-irqfd eventfd (created by `set_direct_irq(q, true)`, fd handed to the
+    /// worker for queue q through `worker.shared.direct_irq_fd`; KVM injects that queue's MSI-X
+    /// directly). One eventfd per queue: with virtio-blk MQ each queue has its own MSI-X vector and
+    /// its own worker, so a shared single eventfd would signal only the first queue's irqfd (the
+    /// other queue's completions were then never delivered via direct irqfd, and an MSI-X route can
+    /// only be registered for one GSI per irqfd — MQ with 2 vCPUs stalled at ~1-20k IOPS
+    /// intermittently). Kept alive for the device lifetime so a worker write racing a route
+    /// teardown never hits a reused fd.
+    direct_irq_efds: Vec<Option<crate::sys::EventFd>>,
+    /// Per-queue direct-irqfd active flags (the worker for q signals `direct_irq_efds[q]`).
+    direct_irq_on: Vec<bool>,
     /// GSI the legacy INTx line asserts on (ACPI _PRT dev 2 pin INTA).
     gsi: u32,
     /// Legacy INTx pending (set on completion; cleared when the guest reads ISR).
@@ -245,8 +250,8 @@ impl VirtioPciBlk {
             worker_armed_seq: Vec::new(),
             irq_gen: 0,
             restored_unacked: false,
-            direct_irq_efd: None,
-            direct_irq_on: false,
+            direct_irq_efds: Vec::new(),
+            direct_irq_on: Vec::new(),
             legacy_mode,
             gsi,
             legacy_irq: false,
@@ -564,36 +569,50 @@ impl PciDeviceInfo for VirtioPciBlk {
         if !self.has_backend() {
             return Vec::new();
         }
-        vec![self.msix.msi_for_queue(0)]
+        // One target per queue: with MQ each queue has its own MSI-X vector and its own worker.
+        self.workers
+            .iter()
+            .enumerate()
+            .map(|(q, _)| self.msix.msi_for_queue(q))
+            .collect()
     }
     fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<crate::RawFd> {
         if q >= self.workers.len() || !self.has_backend() {
             return None;
         }
+        if self.direct_irq_efds.len() <= q {
+            self.direct_irq_efds.resize_with(q + 1, || None);
+            self.direct_irq_on.resize(q + 1, false);
+        }
         if on {
-            if self.direct_irq_efd.is_none() {
-                self.direct_irq_efd = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK).ok();
+            if self.direct_irq_efds[q].is_none() {
+                self.direct_irq_efds[q] = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK).ok();
             }
-            let fd = self.direct_irq_efd.as_ref()?.as_raw_fd();
-            #[cfg(unix)]
-            if let Some(p) = self.blk_proc.as_ref() { p.set_direct_irq_fd(fd); }
-            for w in self.workers.iter().flatten() {
+            let fd = self.direct_irq_efds[q].as_ref()?.as_raw_fd();
+            // Queue 0 is the one served by the P5 child process (blk_proc is single-queue).
+            if q == 0 {
+                #[cfg(unix)]
+                if let Some(p) = self.blk_proc.as_ref() { p.set_direct_irq_fd(fd); }
+            }
+            if let Some(w) = self.workers.get(q).and_then(|w| w.as_ref()) {
                 w.shared.direct_irq_fd.store(fd as i32, std::sync::atomic::Ordering::Release);
             }
-            self.direct_irq_on = true;
+            self.direct_irq_on[q] = true;
             Some(fd)
         } else {
-            #[cfg(unix)]
-            if let Some(p) = self.blk_proc.as_ref() { p.set_direct_irq_fd(-1); }
-            for w in self.workers.iter().flatten() {
+            if q == 0 {
+                #[cfg(unix)]
+                if let Some(p) = self.blk_proc.as_ref() { p.set_direct_irq_fd(-1); }
+            }
+            if let Some(w) = self.workers.get(q).and_then(|w| w.as_ref()) {
                 w.shared.direct_irq_fd.store(-1, std::sync::atomic::Ordering::Release);
             }
-            self.direct_irq_on = false;
+            self.direct_irq_on[q] = false;
             None
         }
     }
     fn irq_offloaded(&self, q: usize) -> bool {
-        q == 0 && self.direct_irq_on
+        self.direct_irq_on.get(q).copied().unwrap_or(false)
     }
     fn set_irq_offloaded(&mut self, _q: usize, _active: bool) {}
     fn reset(&mut self) {
@@ -1207,7 +1226,7 @@ impl VirtioPciBlk {
         }
         #[cfg(unix)]
         if let Some(p) = self.blk_proc.as_ref() { p.set_direct_irq_fd(-1); }
-        self.direct_irq_on = false;
+        self.direct_irq_on.iter_mut().for_each(|v| *v = false);
         self.irq_gen = self.irq_gen.wrapping_add(1);
         let _ = self.disk.sync();
     }
