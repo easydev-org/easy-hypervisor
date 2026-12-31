@@ -811,8 +811,10 @@ fn worker_main(
         if posted {
             // Publish "used ring advanced" BEFORE kicking, so the guest's ISR read always sees it.
             shared.used_seq.fetch_add(1, Ordering::SeqCst);
-            // Signal the completion future (P1-3): the reactor awaits this instead of polling.
-            shared.completion.signal();
+            // The completion future is only needed when there is no direct irqfd / irqfd: with a
+            // direct irqfd the KVM write below wakes the vCPU itself, and signalling the future
+            // also woke the reactor thread + kick_bsp() (an extra scheduler wake per completion
+            // batch). Skip it on the fast path.
             // DIRECT KVM_IRQFD WAKE: write the virtio GSI's irqfd from THIS thread, so KVM raises the
             // interrupt AND kicks the vCPU even if it is parked in KVM_RUN on HLT. This is what makes a
             // guest mounting its root over virtio-blk work: the run loop may never iterate while the
@@ -842,6 +844,10 @@ fn worker_main(
                 let _r = unsafe { libc::write(irq_fd, one.as_ptr() as *const _, 8) };
             } else {
                 if let Some(w) = &shared.wake { w(); }
+            }
+            if direct < 0 && irq_fd < 0 {
+                // No irqfd: the reactor must wake the vCPU to inject the MSI.
+                shared.completion.signal();
             }
         }
     }
