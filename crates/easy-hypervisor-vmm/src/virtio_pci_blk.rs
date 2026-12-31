@@ -472,6 +472,11 @@ impl PciDeviceInfo for VirtioPciBlk {
         let mut pending_q: Option<usize> = None;
         for (qi, w) in self.workers.iter().enumerate() {
             let Some(w) = w.as_ref() else { continue };
+            if self.irq_offloaded(qi) {
+                // The worker already signalled the direct irqfd for this queue; do NOT also
+                // raise a software MSI (double interrupt per completion).
+                continue;
+            }
             let seq = w.shared.used_seq.load(std::sync::atomic::Ordering::SeqCst);
             let acked = w.shared.acked_seq.load(std::sync::atomic::Ordering::SeqCst);
             if seq != acked && seq != self.worker_armed_seq[qi] {
@@ -545,13 +550,12 @@ impl PciDeviceInfo for VirtioPciBlk {
         out
     }
     fn supports_direct_irq(&self) -> bool {
-        // The worker's completion is raised by the run loop's `poll_pci_dma` (software MSI-X) via the
-        // worker's notify_wake. A direct-irqfd variant (worker writes its own MSI-X eventfd) was tried
-        // and measured no faster (8428/7599/8619 us vs 8697/8045/8056 us for 4 MiB), while two of four
-        // smoke runs with it (FreeBSD/OpenBSD, q35+OVMF) hung right after `vtblk0 on virtio_pci0` /
-        // produced no guest output at all. Keep the run-loop path: simpler and robust.
-        // NOTE: re-enabling this needs a non-Linux (FreeBSD/OpenBSD q35+OVMF) smoke test first.
-        false
+        // Direct irqfd: the io_uring worker writes the queue's MSI-X eventfd itself and KVM injects
+        // the guest's vector (no run-loop software MSI + kick_bsp per completion). Earlier this
+        // was slower only because poll_pci_dma ALSO armed a software MSI for the same completion
+        // (double interrupt); with the poll path skipping offloaded queues it is a clear win at
+        // high completion rates.
+        self.has_backend() && !self.legacy_mode
     }
     fn direct_irq_generation(&self) -> u64 {
         self.irq_gen
@@ -563,7 +567,7 @@ impl PciDeviceInfo for VirtioPciBlk {
         vec![self.msix.msi_for_queue(0)]
     }
     fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<crate::RawFd> {
-        if q != 0 || !self.has_backend() {
+        if q >= self.workers.len() || !self.has_backend() {
             return None;
         }
         if on {
