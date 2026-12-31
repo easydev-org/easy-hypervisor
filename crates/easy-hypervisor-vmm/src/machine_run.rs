@@ -1367,18 +1367,12 @@ impl MicroVm {
                             }
                             d.drain_pci_msi(&ctx);
                             drop(d);
-                            // Busy-poll for the next kick for up to ~30us (the guest is active in
-                            // a TX burst); poll(fd, 0) tests the eventfd without blocking.
-                            let mut spins = 0u32;
-                            while spins < 6000 {
-                                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                                let r = unsafe { libc::poll(&mut pfd, 1, 0) };
-                                if r > 0 && (pfd.revents & libc::POLLIN) != 0 {
-                                    break;
-                                }
-                                spins += 1;
-                                std::hint::spin_loop();
-                            }
+                            // Do NOT busy-poll with poll(fd, 0) syscalls (up to 6000 per kick):
+                            // they burn worker CPU + syscall bandwidth and compete with the guest
+                            // vCPU on low-core hosts. A short-timed poll waits for the next kick
+                            // in the kernel without spinning; a burst still drains back-to-back.
+                            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                            let _ = unsafe { libc::poll(&mut pfd, 1, 1) };
                         }
                     })
                     .ok();
