@@ -704,7 +704,9 @@ impl Aarch64 {
             SYS_REVIDR_EL1 => 0,
             SYS_CTR_EL0 => 0x8444_c004,
             SYS_DCZID_EL0 => 4, // DC ZVA allowed, 64-byte blocks
-            SYS_CLIDR_EL1 => 0,
+            // Minimal cache description (L1 I+D present; LoUU=LoC=0) so guests that enumerate
+            // caches via CLIDR/CCSIDR (Windows cache-maintenance loops) do not spin on CLIDR=0.
+            SYS_CLIDR_EL1 => 0x0200_0003,
             SYS_CNTFRQ_EL0 => Clint::FREQ,
             SYS_CNTPCT_EL0 | SYS_CNTVCT_EL0 | SYS_PMCCNTR_EL0 => now,
             SYS_PMCR_EL0 => self.sysreg(key) | 0x4100_0000, // N=1 (64-bit), version 1
@@ -829,6 +831,13 @@ impl Aarch64 {
                 let a = self.rz(rt);
                 self.dc_zva(bus, a)?;
             }
+            // CCSIDR_EL1 (op1=3, CRn=0, CRm=0, op2=0) and CSSELR_EL1 (op1=3, CRn=0, CRm=0, op2=2):
+            // report a synthetic 32 KiB 4-way 64-byte-line L1 (both I and D identical).
+            (3, 0, 0, 0) => {
+                // LineSize=6 (64B), Associativity=3 (4-way), NumSets=127 (32KiB)
+                self.wz(rt, 0x701_fe01a, true);
+            }
+            (3, 0, 0, 2) => self.wz(rt, 0, true),
             (_, 8, _, _) | (_, 7, 5, _) | (_, 7, 1, _) => {
                 if crn == 8 {
                     // TLBI: flush this CPU and (inner-shareable broadcast) every other CPU
