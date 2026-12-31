@@ -44,10 +44,78 @@ pub struct UnixPort {
 pub enum SerialBackend {
     /// Console port: guest output is appended to the machine's serial sink.
     Console(Arc<Mutex<std::fs::File>>),
-    /// Write-only file sink.
+    /// Write-only file sink: the file is drained by a dedicated writer thread so the guest's
+    /// serial write does not block on host filesystem I/O (the queue notify path only appends to
+    /// an in-memory buffer). `File` is kept as a direct-write fallback for short-lived backends.
     File(std::fs::File),
+    /// Async file sink: bytes are queued and a background thread writes them to the file.
+    FileAsync(std::sync::Arc<FileSink>),
     /// Bidirectional unix socket: guest writes go to the accepted stream; host reads land in `rx`.
     Unix(Arc<Mutex<UnixPort>>),
+}
+
+/// Async file sink used by the `file:` serial backend: `write` appends to a queue and the
+/// writer thread flushes it to the file, so a guest serial write never blocks on host I/O.
+pub struct FileSink {
+    q: Mutex<std::collections::VecDeque<Vec<u8>>>,
+    cv: std::sync::Condvar,
+    done: std::sync::atomic::AtomicBool,
+    total: std::sync::atomic::AtomicU64,
+}
+
+impl FileSink {
+    pub fn spawn(mut file: std::fs::File) -> std::sync::Arc<Self> {
+        let sink = std::sync::Arc::new(FileSink {
+            q: Mutex::new(std::collections::VecDeque::new()),
+            cv: std::sync::Condvar::new(),
+            done: std::sync::atomic::AtomicBool::new(false),
+            total: std::sync::atomic::AtomicU64::new(0),
+        });
+        let s2 = sink.clone();
+        std::thread::Builder::new()
+            .name("ehyp-serial-file".into())
+            .spawn(move || {
+                use std::io::Write;
+                loop {
+                    let chunk = {
+                        let mut q = s2.q.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(c) = q.pop_front() {
+                                break Some(c);
+                            }
+                            if s2.done.load(std::sync::atomic::Ordering::Acquire) {
+                                break None;
+                            }
+                            q = s2.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    match chunk {
+                        Some(c) => {
+                            let _ = file.write_all(&c);
+                            s2.total.fetch_add(c.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        None => {
+                            let _ = file.flush();
+                            break;
+                        }
+                    }
+                }
+            })
+            .ok();
+        sink
+    }
+    pub fn push(&self, data: &[u8]) {
+        self.q.lock().unwrap_or_else(|e| e.into_inner()).push_back(data.to_vec());
+        self.cv.notify_one();
+    }
+    pub fn flush(&self) {
+        // Best-effort: wait until the queue drains (used before shutdown/snapshot).
+        let mut spins = 0;
+        while !self.q.lock().unwrap_or_else(|e| e.into_inner()).is_empty() && spins < 10_000 {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+            spins += 1;
+        }
+    }
 }
 
 impl SerialBackend {
@@ -61,6 +129,9 @@ impl SerialBackend {
             }
             SerialBackend::File(f) => {
                 let _ = f.write_all(data);
+            }
+            SerialBackend::FileAsync(sink) => {
+                sink.push(data);
             }
             SerialBackend::Unix(_p) => {
                 #[cfg(unix)]
