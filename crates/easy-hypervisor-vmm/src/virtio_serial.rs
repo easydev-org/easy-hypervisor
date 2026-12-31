@@ -118,6 +118,15 @@ impl FileSink {
     }
 }
 
+impl Drop for FileSink {
+    fn drop(&mut self) {
+        // Tell the writer thread to flush and exit (otherwise it would wait forever on the
+        // condvar when the last Arc<FileSink> goes away at VM teardown).
+        self.done.store(true, std::sync::atomic::Ordering::Release);
+        self.cv.notify_all();
+    }
+}
+
 impl SerialBackend {
     pub fn write(&mut self, data: &[u8]) {
         match self {
