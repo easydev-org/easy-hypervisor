@@ -4,6 +4,7 @@ members = [
     "crates/easy-hypervisor-config",
     "crates/easy-hypervisor-vmm",
     "crates/easy-hypervisor-cli",
+    "crates/easyos-vmm",
 ]
 
 [workspace.package]

@@ -1,0 +1,15 @@
+[package]
+name = "easyos-vmm"
+description = "easyos ring-3 VMM server: the easy-hypervisor backend over the seL4 VCPU ABI (VCPU_* + SYS_VM_ENTER + EPT)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Real seL4 ABI backend (x86_64 easyos target): pulls easyrt from easy-os-kernel.
+easyos = ["dep:easyrt"]
+
+[dependencies]
+easyrt = { git = "https://github.com/easydev-org/easy-os-kernel.git", branch = "main", default-features = false, optional = true }

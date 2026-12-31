@@ -239,6 +239,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
+name = "easy-abi"
+version = "0.1.0"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#e693649697900e69451d55152aaa4c8b9b2a2b7d"
+
+[[package]]
 name = "easy-hypervisor-cli"
 version = "0.0.1"
 dependencies = [
@@ -289,6 +294,21 @@ dependencies = [
  "vmm-sys-util",
  "windows-sys",
  "zerocopy",
+]
+
+[[package]]
+name = "easyos-vmm"
+version = "0.0.1"
+dependencies = [
+ "easyrt",
+]
+
+[[package]]
+name = "easyrt"
+version = "0.1.0"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#e693649697900e69451d55152aaa4c8b9b2a2b7d"
+dependencies = [
+ "easy-abi",
 ]
 
 [[package]]

@@ -50,6 +50,7 @@ pub type RawFd = isize;
 pub mod sys;
 pub mod hv;
 pub mod hv_easyos;
+pub mod hv_easyos_seam;
 #[cfg(target_os = "linux")]
 pub mod hv_kvm;
 /// SCM_RIGHTS fd-passing helpers for the device-process isolation boundary (P5).
