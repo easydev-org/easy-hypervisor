@@ -549,7 +549,7 @@ fn worker_main(
         }
         Err(_) => None,
     };
-    let _cq_fd = cq_efd.as_ref().map(|e| e.as_raw_fd());
+    let cq_fd: RawFd = cq_efd.as_ref().map(|e| e.as_raw_fd()).unwrap_or(-1);
     let mut q = Ring::new();
     let mut first = true;
     // Last ring geometry the worker applied, so a geometry refresh with unchanged addresses does
@@ -576,14 +576,39 @@ fn worker_main(
         //     submitted SQE always gets a CQE (even on error), so this cannot hang.
         //   * nothing in flight -> poll(notify, wake) for a new guest kick / geometry change.
         if !inflight.is_empty() {
-            // ADAPTIVE WAIT: keep a deep pipeline (>=4 in flight) without blocking on each
-            // completion — non-blocking submit + reap, and only block when the in-flight depth
-            // drops below 4 (or the guest has nothing more to submit). Blocking in
-            // submit_and_wait(1) at every step serialised the qd8 batch (55k vs QEMU 163k).
-            if inflight.len() >= 4 || q.has_pending(&*mem) {
-                let _ = ring.submit();
-            } else {
-                let _w = ring.submit_and_wait(1);
+            // EVENTFD-DRIVEN COMPLETION (the Cloud Hypervisor / Firecracker io_uring model):
+            // io_uring signals cq_efd on every CQE (register_eventfd, FULL notify). Order matters:
+            //   1. drain cq_efd (non-blocking read) BEFORE looking at the CQ, so a CQE that was
+            //      posted before the drain is still seen by the CQ check below (no lost wakeup);
+            //   2. if the CQ has no completions and the guest has nothing pending, block in
+            //      poll(notify, wake, cq_fd) instead of submit_and_wait(1);
+            //   3. any CQE posted after the drain signals cq_efd again and wakes poll.
+            if cq_fd >= 0 {
+                let mut b = [0u8; 8];
+                unsafe { libc::read(cq_fd, b.as_mut_ptr() as *mut libc::c_void, 8) };
+            }
+            let cq_len = {
+                let mut cq = ring.completion();
+                cq.sync();
+                cq.len()
+            };
+            let pending_avail = q.has_pending(&*mem);
+            if cq_len == 0 && !pending_avail && ring.submission().len() == 0 {
+                let mut fds = [
+                    libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: cq_fd, events: libc::POLLIN, revents: 0 },
+                ];
+                let timeout = if shared.hold.load(Ordering::SeqCst) { 5 } else { -1 };
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
+                if rc > 0 {
+                    for pfd in fds.iter() {
+                        if pfd.fd >= 0 && pfd.revents & libc::POLLIN != 0 {
+                            let mut b = [0u8; 8];
+                            unsafe { libc::read(pfd.fd, b.as_mut_ptr() as *mut _, 8); }
+                        }
+                    }
+                }
             }
         } else {
             let mut fds = [
