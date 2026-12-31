@@ -1332,7 +1332,7 @@ impl MicroVm {
                         // blocking read. This is the same "poll then sleep" pattern used by
                         // io_uring/vhost workers.
                         let mut buf = [0u8; 8];
-                        let mut fd = dup;
+                        let fd = dup;
                         loop {
                             let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
                             if n < 0 {
@@ -1372,7 +1372,6 @@ impl MicroVm {
                                 std::hint::spin_loop();
                             }
                         }
-                        let _ = fd;
                     })
                     .ok();
             }
