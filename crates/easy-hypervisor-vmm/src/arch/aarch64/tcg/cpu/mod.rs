@@ -387,7 +387,19 @@ impl Aarch64 {
                                 None => break,
                             }
                         }
-                        eprintln!("[trap-mem] x{}= {:#x}: {:08x?}", r, base, w);
+                        // Also show the qword the JIT would load for [x19,#0x18] (if r==19):
+                        let q18 = if r == 19 {
+                            let a = base.wrapping_add(0x18);
+                            let pa = self.translate(bus, a, super::cpu::mmu::Access::Read, false).ok();
+                            let lo = self.debug_read_va(bus, a).map(|v| v as u64);
+                            let hi = self.debug_read_va(bus, a + 4).map(|v| v as u64);
+                            let raw = pa.and_then(|p| { let l = bus.read(p, 8).ok(); l });
+                            // try with el0=true as well
+                            let pa1 = self.translate(bus, a, super::cpu::mmu::Access::Read, true).ok();
+                            let raw1 = pa1.and_then(|p| { let l = bus.read(p, 8).ok(); l });
+                            format!(" [x19+0x18] va={:#x} pa={:?} lo={:?} hi={:?} qword={:?} raw={:?} pa_el0={:?} raw_el0={:?} sctlr={:#x} tcr={:#x} el={}", a, pa, lo, hi, lo.zip(hi).map(|(l,h)| l | (h<<32)), raw, pa1, raw1, self.sctlr, self.tcr, self.el)
+                        } else { String::new() };
+                        eprintln!("[trap-mem] x{}= {:#x}: {:08x?}{}", r, base, w, q18);
                     }
                 }
                 {
@@ -1313,7 +1325,7 @@ impl Aarch64 {
         if crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE") && ((old as u64 ^ (new & mask)) & topbit) != 0 {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if k < 400 {
+            if k < 2000 {
                 eprintln!("[atom] #{} pc={:#x} addr={:#x} n={} insn={:#08x} old={:#x} new={:#x} opc={} rs={} rt={}",
                     k, self.pc, addr, n, i, old, new & mask, opc, rs, rt);
             }
