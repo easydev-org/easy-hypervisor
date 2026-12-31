@@ -173,55 +173,143 @@ pub type SysFactory = alloc::sync::Arc<dyn Fn() -> Box<dyn Sys + Send> + Send + 
 /// result in RAX, entered via `int $0x80` (easyos userland is built around that vector).
 #[cfg(feature = "easyos-real-sys")]
 pub struct RealSys;
-#[cfg(feature = "easyos-real-sys")]
-impl RealSys {
-    /// Issue one easyos syscall. SAFETY: only valid on an easyos userspace; the numbers below are the
-    /// kernel's `SYS_*` ABI and the arguments are plain integers/capability slots.
-    #[inline]
-    unsafe fn syscall3(n: u64, a: u64, b: u64, c: u64) -> u64 {
-        let r: u64;
-        core::arch::asm!(
-            "int $0x80",
-            inlateout("rax") n => r,
-            in("rdi") a, in("rsi") b, in("rdx") c,
-            lateout("rcx") _, lateout("r11") _,
-            options(nostack),
-        );
-        r
-    }
-}
+
+/// The real easyos VCPU backend, over the seL4 VCPU ABI (the current easyos
+/// microkernel): `VCPU_WriteVMCS` / `VCPU_ReadVMCS` / `VCPU_WriteRegisters` /
+/// `VCPU_SetTCB` / `VCPU_WriteMSR` / `VCPU_ReadMSR` invocations, `SYS_VM_ENTER`
+/// for guest entry, and seL4 EPT objects (`X86_EPT_PML4` + `X86_Page_Map_EPT`).
+/// The old `SYS_VCPU_*` (104..119) private syscalls no longer exist.
 #[cfg(feature = "easyos-real-sys")]
 impl Sys for RealSys {
-    fn vcpu_create(&mut self) -> u64 { unsafe { Self::syscall3(nr::VCPU_CREATE, 0, 0, 0) } }
-    fn vcpu_run(&mut self, slot: u64) -> u64 { unsafe { Self::syscall3(nr::VCPU_RUN, slot, 0, 0) } }
-    fn exitinfo(&mut self, slot: u64, which: u64) -> u64 {
-        unsafe { Self::syscall3(nr::VCPU_EXITINFO, slot, which, 0) }
+    fn vcpu_create(&mut self) -> u64 {
+        // Retype a VCPU object from a RAM untyped; the slot is the handle.
+        use easyrt as e;
+        unsafe {
+            let slot = crate::hv_easyos::real_helpers::alloc_slot();
+            match crate::hv_easyos::real_helpers::ram_untyped() {
+                Some(ut) if e::untyped_retype(ut, e::OT_X86_VCPU, 12, e::SELF_CNODE, 0, 0, slot, 1).is_ok() => slot,
+                _ => u64::MAX,
+            }
+        }
     }
-    fn getgpr(&mut self, slot: u64, gpr: u64) -> u64 { unsafe { Self::syscall3(nr::VCPU_GETGPR, slot, gpr, 0) } }
+    fn vcpu_run(&mut self, slot: u64) -> u64 {
+        use easyrt as e;
+        // SYS_VM_ENTER(eip, ppc, int_info): MR0..2 are written to the VMCS guest
+        // state before entry; the exit reason comes back in MR3.
+        let o = unsafe { e::vm_enter(0, 0, 0) };
+        let _ = slot;
+        if e::mi_label(o.info) != 1 { return u64::MAX; }
+        unsafe { e::ipc_buf_get(e::IPC_W_MSG + 3) }
+    }
+    fn exitinfo(&mut self, slot: u64, which: u64) -> u64 {
+        use easyrt as e;
+        // Exit fields live in the IPC buffer (MR4..MR24) after SYS_VM_ENTER.
+        let _ = slot;
+        unsafe { e::ipc_buf_get(e::IPC_W_MSG + 4 + which as usize) }
+    }
+    fn getgpr(&mut self, slot: u64, gpr: u64) -> u64 {
+        use easyrt as e;
+        // Guest GPRs are MR10..MR24 in seL4 VCPUContext order (RAX, RBX, RCX, RDX,
+        // RSI, RDI, RBP, R8..R15); the kernel exposes them via VCPU_ReadVMCS.
+        let _ = slot;
+        let _ = gpr;
+        unsafe { e::ipc_buf_get(e::IPC_W_MSG + 10 + gpr as usize) }
+    }
     fn setgpr(&mut self, slot: u64, gpr: u64, value: u64) {
-        unsafe { Self::syscall3(nr::VCPU_SETGPR, slot, gpr, value) };
+        // VCPU_WriteRegisters takes the 15 GPRs in seL4 order at once; read the
+        // current 15, patch one, write them back.
+        let mut regs = [0u64; 15];
+        for i in 0..15 { regs[i] = self.getgpr(slot, i as u64); }
+        if (gpr as usize) < 15 { regs[gpr as usize] = value; }
+        unsafe { let _ = easyrt::vcpu_write_registers(slot, &regs); }
     }
     fn vmread(&mut self, slot: u64, field: u32) -> u64 {
-        unsafe { Self::syscall3(nr::VCPU_VMREAD, slot, field as u64, 0) }
+        use easyrt as e;
+        unsafe { e::vcpu_read_vmcs(slot, field as u64).unwrap_or(0) }
     }
     fn vmwrite(&mut self, slot: u64, field: u32, value: u64) {
-        unsafe { Self::syscall3(nr::VCPU_VMWRITE, slot, field as u64, value) };
+        use easyrt as e;
+        unsafe { let _ = e::vcpu_write_vmcs(slot, field as u64, value); }
     }
     fn set_msr(&mut self, msr: u32, value: u64) {
-        // SYS_MSR(write=1, msr, value)
-        unsafe { Self::syscall3(nr::MSR, 1, msr as u64, value) };
+        use easyrt as e;
+        // VCPU_WriteMSR only virtualises LSTAR/STAR/CSTAR/FMASK (seL4 x86_64
+        // VTX 64-bit guests); other MSRs are not exposed by the ABI.
+        unsafe { let _ = e::vcpu_write_msrs(0, msr as u64, value); }
     }
-    fn untyped_create(&mut self, pages: u64) -> u64 { unsafe { Self::syscall3(nr::UNTYPED_CREATE, pages, 0, 0) } }
-    fn region_create_from_untyped(&mut self, u: u64, o: u64, p: u64) -> u64 {
-        unsafe { Self::syscall3(nr::REGION_CREATE, u, o, p) }
+    fn untyped_create(&mut self, pages: u64) -> u64 {
+        // The service receives a RAM untyped from init (see service.ncl); no
+        // SYS_UNTYPED_CREATE exists any more. Return the granted untyped slot.
+        let _ = pages;
+        crate::hv_easyos::real_helpers::ram_untyped().unwrap_or(u64::MAX)
     }
-    fn region_map(&mut self, slot: u64) -> u64 { unsafe { Self::syscall3(nr::REGION_MAP, slot, 0, 0) } }
-    fn region_phys(&mut self, slot: u64) -> u64 { unsafe { Self::syscall3(nr::REGION_PHYS, slot, 0, 0) } }
+    fn region_create_from_untyped(&mut self, untyped: u64, _off: u64, pages: u64) -> u64 {
+        // No REGION_CREATE: map `pages` 4 KiB Frames retyped from the untyped
+        // at a fixed scratch VA and return that VA (region handle == VA).
+        use easyrt as e;
+        let _ = untyped;
+        crate::hv_easyos::real_helpers::map_region_va(pages)
+    }
+    fn region_map(&mut self, slot: u64) -> u64 {
+        // region handle is the VA already mapped by region_create_from_untyped.
+        slot
+    }
+    fn region_phys(&mut self, slot: u64) -> u64 {
+        // Physical base of the first frame of the region (identity for the
+        // first frame; the EPT builder uses base + i*0x1000).
+        use easyrt as e;
+        let _ = slot;
+        crate::hv_easyos::real_helpers::region_phys_base()
+    }
     fn create_vcpu_cap(&mut self) -> u64 { self.vcpu_create() }
     fn region_write_u64(&mut self, va: u64, off: u64, val: u64) {
-        // The region is mapped into our address space by region_map; write through that VA.
-        // SAFETY: `va`+`off` is within the region the VM reserved and laid out; the caller owns it.
+        // SAFETY: `va`+`off` is within the region the VM reserved and laid out.
         unsafe { core::ptr::write_volatile((va as usize + off as usize) as *mut u64, val) }
+    }
+}
+
+/// Helpers for the seL4 VCPU backend (slot allocation, RAM untyped lookup,
+/// region mapping). Compiled only with the `easyos-real-sys` feature.
+#[cfg(feature = "easyos-real-sys")]
+pub mod real_helpers {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_SLOT: AtomicU64 = AtomicU64::new(64);
+    /// Next free slot in the service's root CNode (above the seL4 initial caps).
+    pub fn alloc_slot() -> u64 { NEXT_SLOT.fetch_add(1, Ordering::Relaxed) }
+    /// The first RAM untyped granted to this task (startup page / BootInfo).
+    pub fn ram_untyped() -> Option<u64> {
+        use easyrt as e;
+        unsafe {
+            let (start, end) = e::bootinfo_region(e::BI_UNTYPED);
+            let cnt = end.saturating_sub(start).min(e::MAX_NUM_BOOTINFO_UNTYPED_CAPS as u64);
+            for i in 0..cnt {
+                let (_, bits, dev) = e::bootinfo_untyped_desc(i as usize);
+                if !dev && bits > 0 { return Some(start + i); }
+            }
+        }
+        None
+    }
+    /// Map `pages` 4 KiB Frames at the fixed guest-region VA `0x7000_0000_0000`.
+    pub fn map_region_va(pages: u64) -> u64 {
+        use easyrt as e;
+        let va0: u64 = 0x7000_0000_0000;
+        let ut = match ram_untyped() { Some(u) => u, None => return u64::MAX };
+        for i in 0..pages {
+            let frame = alloc_slot();
+            unsafe {
+                if e::untyped_retype(ut, e::OT_X86_4K, 12, e::SELF_CNODE, 0, 0, frame, 1).is_err() { return u64::MAX; }
+                if e::frame_map(frame, e::SELF_VSPACE, va0 + i * 0x1000, e::CAP_READ_WRITE, 0).is_err() { return u64::MAX; }
+            }
+        }
+        va0
+    }
+    /// Physical base of the guest region (frame PA of the first frame).
+    pub fn region_phys_base() -> u64 {
+        use easyrt as e;
+        unsafe {
+            // The first frame retyped for the region is at SLOT 64; ask the kernel.
+            e::frame_get_address(64).unwrap_or(0)
+        }
     }
 }
 
