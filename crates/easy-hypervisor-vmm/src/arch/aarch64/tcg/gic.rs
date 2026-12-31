@@ -847,6 +847,19 @@ impl Gic {
             // and pending LPIs (from the ITS) or pending SGIs/PPIs/SPIs raise the IRQ line.
             let ctl_ok = self.d_ctl_v3 & 0x3 != 0;
             let cpu_ok = self.icc_igrpen1[cpu] & 1 != 0 && self.rd_waker[cpu] & 2 == 0;
+            if crate::envcfg::flag("EHYP_ARM_IRQ_TRACE") {
+                static LAST: std::sync::Mutex<Option<(usize, bool, bool, bool, bool, u64)>> = std::sync::Mutex::new(None);
+                let pend_now = !self.lpi_pending[cpu].is_empty() || self.highest_pending(cpu).is_some();
+                let in_kernel = true;
+                let _ = in_kernel;
+                let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                let new = (cpu, ctl_ok, cpu_ok, pend_now, self.irq_line[cpu], self.d_ctl_v3 as u64 | (self.icc_igrpen1[cpu] as u64) << 32);
+                if *g != Some(new) {
+                    *g = Some(new);
+                    eprintln!("[gic-upd] cpu={} ctl_ok={} cpu_ok={} pend={} line={} igrpen={:#x} dctl={:#x} en={:#x} waker={:#x} lpi={}",
+                        cpu, ctl_ok, cpu_ok, pend_now, self.irq_line[cpu], self.icc_igrpen1[cpu], self.d_ctl_v3, self.cpu[cpu].enable, self.rd_waker[cpu], self.lpi_pending[cpu].len());
+                }
+            }
             let pend = !self.lpi_pending[cpu].is_empty() || self.highest_pending(cpu).is_some();
             self.irq_line[cpu] = ctl_ok && cpu_ok && pend;
             return;

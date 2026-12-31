@@ -477,12 +477,27 @@ impl Bus {
         self.irq_dirty = true;
         if let Some((rb, rsz, ib, isz)) = self.gic_v3 {
             if let Some(b) = self.gic_base.filter(|&b| addr >= b && addr < b + 0x1_0000) {
+                if crate::envcfg::flag("EHYP_ARM_IRQ_TRACE") {
+                    let off = addr - b;
+                    if off == 0x0 || off == 0x100 || off == 0x180 {
+                        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 200 { eprintln!("[gic-d] WR off={:#x} size={} val={:#x} cur={}", off, size, val, self.cur_cpu); }
+                    }
+                }
                 self.gic.write_v3_dist(self.cur_cpu, addr - b, size, val);
                 return Ok(());
             }
             if addr >= rb && addr < rb + rsz * self.ncpus as u64 {
                 let cpu = ((addr - rb) / rsz) as usize;
                 let off = (addr - rb) % rsz;
+                if crate::envcfg::flag("EHYP_ARM_IRQ_TRACE") && (off & 0xffff) < 0x1000 && size == 4 {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 400 && (off == 0x14 || (off >= 0x10000 && (off - 0x10000) <= 0x200)) {
+                        eprintln!("[gic-rd] WR cpu={} off={:#x} size={} val={:#x} cur_cpu={} pc?", cpu, off, size, val, self.cur_cpu);
+                    }
+                }
                 self.gic.write_redist(cpu, off, size, val);
                 return Ok(());
             }

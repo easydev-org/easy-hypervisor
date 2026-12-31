@@ -771,6 +771,14 @@ impl Aarch64 {
             const BPR1: u32 = icc(3, 0, 12, 12, 3);
             const IGRPEN1: u32 = icc(3, 0, 12, 12, 7);
             const HPPIR1: u32 = icc(3, 0, 12, 12, 2);
+            if crate::envcfg::flag("EHYP_ARM_ICC_TRACE") && crate::envcfg::get("EHYP_ARM_ICC_TRACE").is_some() && self.pc >= 0xffff_0000_0000_0000 {
+                let kk = key;
+                if kk == IAR1 || kk == SRE || kk == CTLR || kk == PMR || kk == BPR1 || kk == IGRPEN1 || kk == HPPIR1 {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 200 { eprintln!("[icc-tr] RD key={:#x} pc={:#x}", kk, self.pc); }
+                }
+            }
             if key == IAR1 {
                 if let Some(v) = bus.gic.icc_iar1(self.id) {
                     return v;
@@ -835,6 +843,11 @@ impl Aarch64 {
                 icc(3, 0, 12, 11, 6), // ASGI1R
                 icc(3, 4, 12, 9, 5),  // ICC_SRE_EL2
             ];
+            if crate::envcfg::flag("EHYP_ARM_ICC_TRACE") && ICC_KEYS.contains(&key) && self.pc >= 0xffff_0000_0000_0000 {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 200 { eprintln!("[icc-tr] WR key={:#x} val={:#x} pc={:#x} daif={:#x}", key, v, self.pc, self.daif); }
+            }
             if ICC_KEYS.contains(&key) {
                 if bus.gic.icc_write(self.id, key, v) {
                     return;
