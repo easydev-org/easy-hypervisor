@@ -54,11 +54,16 @@ fn ram_untyped() -> Option<u64> {
 pub struct RealBackend {
     next_slot: u64,
     next_page_va: u64,
+    /// Last SYS_VM_ENTER exit: the 25 MRs (MR0..MR3 from registers, MR4..24
+    /// from the IPC buffer). `exitinfo`/`getgpr` read this.
+    last_mr: [u64; 25],
+    /// Physical base of the mapped guest-RAM region (first frame PA).
+    region_pa: u64,
 }
 
 impl RealBackend {
     pub fn new(scratch_va: u64) -> Self {
-        RealBackend { next_slot: SLOT_BASE, next_page_va: scratch_va }
+        RealBackend { next_slot: SLOT_BASE, next_page_va: scratch_va, last_mr: [0; 25], region_pa: 0 }
     }
 
     fn slot(&mut self) -> u64 {
@@ -107,6 +112,7 @@ impl SeL4Vcpu for RealBackend {
         for i in 4..25 {
             mr[i] = unsafe { e::ipc_buf_get(e::IPC_W_MSG + i) };
         }
+        self.last_mr = mr;
         Ok(decode_vm_exit(&mr))
     }
     fn ept_pml4_create(&mut self) -> Result<u64, BackendError> {
@@ -135,6 +141,31 @@ impl SeL4Vcpu for RealBackend {
     }
     fn page_write_u64(&mut self, va: u64, off: u64, v: u64) {
         unsafe { core::ptr::write_volatile((va + off) as *mut u64, v) };
+    }
+}
+
+impl RealBackend {
+    /// Allocate + map `pages` 4 KiB guest-RAM frames at the fixed guest-region
+    /// VA (0x7000_0000_0000); returns the VA (region handle) and records the
+    /// physical base (first frame PA) for `region_phys`.
+    pub fn map_region(&mut self, pages: u64) -> u64 {
+        let ut = match ram_untyped() { Some(u) => u, None => return u64::MAX };
+        let va0: u64 = 0x7000_0000_0000;
+        for i in 0..pages {
+            let slot = self.slot();
+            unsafe {
+                if e::untyped_retype(ut, e::OT_X86_4K, 12, e::SELF_CNODE, 0, 0, slot, 1).is_err() { return u64::MAX; }
+                if e::frame_map(slot, e::SELF_VSPACE, va0 + i * 0x1000, e::CAP_READ_WRITE, 0).is_err() { return u64::MAX; }
+                if i == 0 { self.region_pa = e::frame_get_address(slot).unwrap_or(0); }
+            }
+        }
+        va0
+    }
+    /// Physical base of the mapped guest region.
+    pub fn region_phys(&self) -> u64 { self.region_pa }
+    /// One MR of the last exit (MR0..3 in registers, MR4..24 in the IPC buffer).
+    pub fn last_mr(&self, idx: usize) -> u64 {
+        if idx < 25 { self.last_mr[idx] } else { 0 }
     }
 }
 

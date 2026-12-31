@@ -1027,7 +1027,7 @@ pub(crate) fn open_hypervisor(
         easy_hypervisor_config::HypervisorKind::Easyos => {
             #[cfg(feature = "easyos-real-sys")]
             {
-                let hv = crate::hv_easyos::EasyosHv::with_factory(|| Box::new(crate::hv_easyos::RealSys));
+                let hv = crate::hv_easyos::EasyosHv::with_factory(|| Box::new(crate::hv_easyos::RealSys::new()));
                 Ok(Arc::new(hv))
             }
             #[cfg(not(feature = "easyos-real-sys"))]

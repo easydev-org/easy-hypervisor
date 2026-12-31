@@ -275,6 +275,7 @@ version = "0.0.1"
 dependencies = [
  "acpi_tables",
  "easy-hypervisor-config",
+ "easyos-vmm",
  "easyrt",
  "flate2",
  "io-uring",
