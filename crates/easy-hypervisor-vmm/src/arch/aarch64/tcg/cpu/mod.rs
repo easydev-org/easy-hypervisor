@@ -375,8 +375,37 @@ impl Aarch64 {
                 static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let max = crate::envcfg::get("EHYP_ARM_TRAP_PC_MAX").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
-                eprintln!("[trap-pre] #{} pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x} x9={:#x} x10={:#x} x11={:#x} x12={:#x} x13={:#x} x14={:#x} x15={:#x} x19={:#x} sp={:#x} x30={:#x} daif={:#x}",
-                    n, pcm, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7], self.x[8], self.x[9], self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15], self.x[19], self.sp, self.x[30], self.daif);
+                eprintln!("[trap-pre] #{} pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x} x9={:#x} x10={:#x} x11={:#x} x12={:#x} x13={:#x} x14={:#x} x15={:#x} x19={:#x} x20={:#x} x21={:#x} x22={:#x} x23={:#x} x24={:#x} x25={:#x} x26={:#x} x27={:#x} sp={:#x} x30={:#x} daif={:#x}",
+                    n, pcm, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7], self.x[8], self.x[9], self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15], self.x[19], self.x[20], self.x[21], self.x[22], self.x[23], self.x[24], self.x[25], self.x[26], self.x[27], self.sp, self.x[30], self.daif);
+                for &r in &[19usize, 20, 21, 22, 23, 24, 25] {
+                    let base = self.x[r];
+                    if pc_is_kernel(base) {
+                        let mut w = Vec::new();
+                        for i in 0..16u64 {
+                            match self.debug_read_va(bus, base + i * 4) {
+                                Some(v) => w.push(v),
+                                None => break,
+                            }
+                        }
+                        eprintln!("[trap-mem] x{}= {:#x}: {:08x?}", r, base, w);
+                    }
+                }
+                {
+                    let mut fp = self.x[29];
+                    for f in 0..10 {
+                        if !pc_is_kernel(fp) || fp & 7 != 0 { break; }
+                        let p_lo = self.debug_read_va(bus, fp);
+                        let p_hi = self.debug_read_va(bus, fp + 4);
+                        let l_lo = self.debug_read_va(bus, fp + 8);
+                        let l_hi = self.debug_read_va(bus, fp + 12);
+                        let (Some(plo), Some(phi), Some(llo), Some(lhi)) = (p_lo, p_hi, l_lo, l_hi) else { break };
+                        let prev = (plo as u64) | ((phi as u64) << 32);
+                        let lr = (llo as u64) | ((lhi as u64) << 32);
+                        eprintln!("[trap-bt] f{} fp={:#x} lr={:#x}", f, fp, lr);
+                        if prev <= fp || !pc_is_kernel(prev) { break; }
+                        fp = prev;
+                    }
+                }
                 if n + 1 >= max { std::process::exit(0); }
             }
         }
@@ -1247,6 +1276,9 @@ impl Aarch64 {
         let rt = (i & 31) as usize;
         let (o3, opc) = ((i >> 15) & 1, (i >> 12) & 7);
         let addr = self.rs(((i >> 5) & 31) as usize);
+        // LSE "ST*" forms (STADD/STCLR/STSET/STSMAX/...): A=1, R=0, and Rt == 31 (31 encodes
+        // "no result register"). They store the new value without returning the old one.
+        let is_store = o3 == 0 && rt == 31;
         if o3 == 1 && opc == 4 {
             let v = self.rd(bus, addr, n)?; // LDAPR
             self.wz(rt, v, true);
@@ -1274,8 +1306,28 @@ impl Aarch64 {
                 _ => old.min(src),
             }
         };
+        // Diagnostic: EHYP_ARM_ATOMIC_TRACE=1 logs LSE atomic transitions of the top bit of the
+        // element (byte bit7 / qword bit63 — the PFN page-lock bit Windows uses in
+        // MiChangePageAttribute), to see who sets and who clears it.
+        let topbit = 1u64 << (bits - 1);
+        if crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE") && ((old as u64 ^ (new & mask)) & topbit) != 0 {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if k < 400 {
+                eprintln!("[atom] #{} pc={:#x} addr={:#x} n={} insn={:#08x} old={:#x} new={:#x} opc={} rs={} rt={}",
+                    k, self.pc, addr, n, i, old, new & mask, opc, rs, rt);
+            }
+        }
         self.wr(bus, addr, n, new & mask)?;
-        self.wz(rt, old, true);
+        if !is_store {
+            self.wz(rt, old, true);
+        } else if crate::envcfg::flag("EHYP_ARM_IRQ_TRACE") {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n2 = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n2 < 20 {
+                eprintln!("[atom-st] pc={:#x} insn={:#08x} addr={:#x} old={:#x} new={:#x} opc={} n={}", self.pc, i, addr, old, new & mask, opc, n);
+            }
+        }
         Ok(())
     }
 
