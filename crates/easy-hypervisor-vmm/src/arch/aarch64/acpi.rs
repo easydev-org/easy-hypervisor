@@ -181,11 +181,13 @@ fn build_iort(gicv3: bool) -> Vec<u8> {
     }
     // IORT node header (16 bytes): Type(1), Length(2), Revision(1), Identifier(4),
     // MappingCount(4), MappingOffset(4). Offsets in mappings are relative to the IORT table.
-    // Node 0: ITS group (type 0, length 24): header 16 + ItsCount(4) + Identifiers[1](4).
+    // Field values mirror QEMU virt's IORT (dumped from QEMU 10.2 gic-version=3): ITS group
+    // node rev 1 at offset 0x30, PCI root complex node rev 3 with IdCount 0xffff and
+    // MemoryProperties 0x0300_0000_0000_0001, OutputReference -> ITS group node.
     let mut its_node = Vec::new();
     its_node.push(0); // type ITS_GROUP
     its_node.extend_from_slice(&24u16.to_le_bytes()); // length
-    its_node.push(0); // revision
+    its_node.push(1); // revision (QEMU virt: 1)
     its_node.extend_from_slice(&0u32.to_le_bytes()); // identifier
     its_node.extend_from_slice(&0u32.to_le_bytes()); // mapping count
     its_node.extend_from_slice(&0u32.to_le_bytes()); // mapping offset
@@ -196,18 +198,18 @@ fn build_iort(gicv3: bool) -> Vec<u8> {
     let mut rc = Vec::new();
     rc.push(2); // type PCI_ROOT_COMPLEX
     rc.extend_from_slice(&56u16.to_le_bytes()); // length
-    rc.push(1); // revision (Linux's rc_dma_get_range requires >= 1)
+    rc.push(3); // revision (QEMU virt: 3)
     rc.extend_from_slice(&0u32.to_le_bytes()); // identifier
     rc.extend_from_slice(&1u32.to_le_bytes()); // mapping count
     rc.extend_from_slice(&36u32.to_le_bytes()); // mapping offset (16 header + 20 data)
-    rc.extend_from_slice(&1u64.to_le_bytes()); // MemoryProperties: coherent
+    rc.extend_from_slice(&0x0300_0000_0000_0001u64.to_le_bytes()); // MemoryProperties (QEMU virt)
     rc.extend_from_slice(&0u32.to_le_bytes()); // AtsAttribute
     rc.extend_from_slice(&0u32.to_le_bytes()); // PciSegmentNumber 0
     rc.push(64); // MemoryAddressLimit: 64-bit DMA (Linux reads this for the DMA mask)
     rc.extend_from_slice(&0u16.to_le_bytes()); // PasidCapabilities
     rc.push(0); // reserved
     rc.extend_from_slice(&0u32.to_le_bytes()); // InputBase 0
-    rc.extend_from_slice(&0x10000u32.to_le_bytes()); // IdCount: all 16-bit device IDs
+    rc.extend_from_slice(&0xffffu32.to_le_bytes()); // IdCount: all 16-bit device IDs (QEMU: 0xffff)
     rc.extend_from_slice(&0u32.to_le_bytes()); // OutputBase 0
     rc.extend_from_slice(&node0_off.to_le_bytes()); // OutputReference: ITS group node
     rc.extend_from_slice(&0u32.to_le_bytes()); // Flags

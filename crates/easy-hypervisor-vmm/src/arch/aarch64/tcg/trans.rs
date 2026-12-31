@@ -1426,7 +1426,14 @@ impl Tr {
                 false
             }
         } else if class & 0b0101 == 0b0100 {
-            if i & 0x3f20_0c00 == 0x3820_0000 || i & 0x3a00_0000 == 0x3800_0000 {
+            if i & 0x3f20_0c00 == 0x3820_0000 {
+                // LSE atomic (LDADD/LDSET/SWP/CAS/...): must run in the interpreter. Treating
+                // these as plain LDR/STR (as the old combined test did) broke atomic RMW:
+                // e.g. `ldsetab w9, w8, [x8]` (set a lock bit) would only load and never set
+                // the bit, leaving Windows spinning forever in the Mi PFN/share-count loops
+                // (0x14040d9d0 `tbnz x8,#0x3f`).
+                false
+            } else if i & 0x3a00_0000 == 0x3800_0000 {
                 // LDR/STR family (integer only; FP/SIMD goes to interpreter)
                 let fp = (i >> 26) & 1 == 1;
                 if fp {

@@ -470,6 +470,12 @@ impl Gic {
                 if i == 0 && v == 0 {
                     // BASER0: device table, 8-byte entries (7), 4K pages (PSZ=0), 64 pages (0x3f), type DEVICE(1).
                     (1u64 << 56) | (7u64 << 48) | (0x3fu64 << 12)
+                } else if i == 1 && v == 0 {
+                    // BASER1: collection table, 16-byte entries (15), 4K pages (PSZ=0), 64 pages,
+                    // type COLLECTION(4). Windows' HalpItsAllocateCollectionTable scans GITS_BASER
+                    // for a type-4 entry and returns STATUS_INVALID_DEVICE_STATE (0xc0000184) if
+                    // none exists -> HalpItsInitialize -> HalpIommuInitializeAll -> bugcheck 0x5C.
+                    (4u64 << 56) | (15u64 << 48) | (0x3fu64 << 12)
                 } else {
                     v
                 }

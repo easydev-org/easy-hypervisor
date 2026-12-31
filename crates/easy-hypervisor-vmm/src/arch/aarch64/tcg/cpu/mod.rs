@@ -479,6 +479,35 @@ impl Aarch64 {
                             n += 1;
                         }
                     }
+                    // Dump IOMMU controller list head: kbase+0xe03000+0xd90.
+                    {
+                        let rd64 = |cpu: &mut Aarch64, bus: &mut Bus, a: u64| -> Option<u64> {
+                            Some(rd32(cpu, bus, a)? as u64 | ((rd32(cpu, bus, a + 4)? as u64) << 32))
+                        };
+                        let head = kbase + 0xe03000 + 0xd90;
+                        let mut node = rd64(self, bus, head).unwrap_or(0);
+                        let mut n = 0;
+                        while n < 8 && node != 0 && node != head && pc_is_kernel(node) {
+                            let next = rd64(self, bus, node).unwrap_or(0);
+                            let mut f = Vec::new();
+                            for off in [0x8u64, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48, 0x50, 0x58, 0x60, 0x160, 0x188, 0x1b0, 0x200, 0x218, 0x240] {
+                                f.push(rd64(self, bus, node + off).unwrap_or(0));
+                            }
+                            eprintln!("[iommu-ctrl] #{} node={:#x} next={:#x} fields={:x?}", n, node, next, f);
+                            // also dump the vtable at +0x38 (ops) up to 24 pointers
+                            let ops = f[6];
+                            if pc_is_kernel(ops) {
+                                let mut v = Vec::new();
+                                for i in 0..24u64 {
+                                    v.push(rd64(self, bus, ops + i * 8).unwrap_or(0).wrapping_sub(kbase));
+                                }
+                                eprintln!("[iommu-ops] #{} ops={:#x} rvas={:x?}", n, ops, v);
+                            }
+                            if next == node { break; }
+                            node = next;
+                            n += 1;
+                        }
+                    }
                     eprintln!("[bugcheck-regs] x19={:#x} x20={:#x} x21={:#x} x22={:#x} x23={:#x} x24={:#x} x25={:#x} x26={:#x} x27={:#x} x28={:#x}",
                         self.x[19], self.x[20], self.x[21], self.x[22], self.x[23], self.x[24], self.x[25], self.x[26], self.x[27], self.x[28]);
                     let mut fp = self.x[29];
@@ -1975,6 +2004,37 @@ impl Aarch64 {
                     eprintln!("[trap-jit] #{} pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x} x9={:#x} x10={:#x} x11={:#x} x12={:#x} x13={:#x} x14={:#x} x15={:#x} x19={:#x} sp={:#x} x30={:#x} daif={:#x} esr={:#x} far={:#x} elr={:#x} spsr={:#x}",
                         n, pcm, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7], self.x[8], self.x[9], self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15], self.x[19], self.sp, self.x[30], self.daif,
                         self.sysreg(sr(3, 0, 5, 2, 0)), self.sysreg(sr(3, 0, 6, 0, 0)), self.sysreg(sr(3, 0, 4, 0, 1)), self.sysreg(sr(3, 0, 4, 0, 0)));
+                    // walk the x29 frame-pointer chain (fp -> saved fp, lr)
+                    {
+                        let mut fp = self.x[29];
+                        for f in 0..10 {
+                            if !pc_is_kernel(fp) || fp & 7 != 0 { break; }
+                            let p_lo = self.debug_read_va(bus, fp);
+                            let p_hi = self.debug_read_va(bus, fp + 4);
+                            let l_lo = self.debug_read_va(bus, fp + 8);
+                            let l_hi = self.debug_read_va(bus, fp + 12);
+                            let (Some(plo), Some(phi), Some(llo), Some(lhi)) = (p_lo, p_hi, l_lo, l_hi) else { break };
+                            let prev = (plo as u64) | ((phi as u64) << 32);
+                            let lr = (llo as u64) | ((lhi as u64) << 32);
+                            eprintln!("[trap-bt] f{} fp={:#x} lr={:#x}", f, fp, lr);
+                            if prev <= fp || !pc_is_kernel(prev) { break; }
+                            fp = prev;
+                        }
+                    }
+                    // dump memory around x19 (0x30 bytes) and x20 for diagnostics
+                    for &r in &[19usize, 20, 21] {
+                        let base = self.x[r];
+                        if pc_is_kernel(base) {
+                            let mut w = Vec::new();
+                            for i in 0..12u64 {
+                                match self.debug_read_va(bus, base + i * 4) {
+                                    Some(v) => w.push(v),
+                                    None => break,
+                                }
+                            }
+                            eprintln!("[trap-mem] x{}= {:#x}: {:08x?}", r, base, w);
+                        }
+                    }
                     if n + 1 >= max { std::process::exit(0); }
                 }
             }
