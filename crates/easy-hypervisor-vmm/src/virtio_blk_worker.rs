@@ -670,10 +670,8 @@ fn worker_main(
             //   2. if the CQ has no completions and the guest has nothing pending, block in
             //      poll(notify, wake, cq_fd) instead of submit_and_wait(1);
             //   3. any CQE posted after the drain signals cq_efd again and wakes poll.
-            if cq_fd >= 0 {
-                let mut b = [0u8; 8];
-                unsafe { libc::read(cq_fd, b.as_mut_ptr() as *mut libc::c_void, 8) };
-            }
+            // Note: cq_fd is only read right before blocking (below): reading it every pass
+            // cost one eventfd syscall per completion batch even when the CQ already had entries.
             let cq_len = {
                 let mut cq = ring.completion();
                 cq.sync();
@@ -681,6 +679,10 @@ fn worker_main(
             };
             let pending_avail = q.has_pending(&*mem);
             if cq_len == 0 && !pending_avail && ring.submission().len() == 0 {
+                if cq_fd >= 0 {
+                    let mut b = [0u8; 8];
+                    unsafe { libc::read(cq_fd, b.as_mut_ptr() as *mut libc::c_void, 8) };
+                }
                 let mut fds = [
                     libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
                     libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
