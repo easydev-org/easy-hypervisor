@@ -2080,7 +2080,29 @@ impl MicroVm {
                             }
                             2
                         }
-                        crate::hv::Exit::Io(crate::hv::IoAccess::MmioWrite { .. }) => 3,
+                        crate::hv::Exit::Io(crate::hv::IoAccess::MmioWrite { .. }) => {
+                            if crate::envcfg::flag("EHYP_MMIO_HOT") {
+                                if let crate::hv::Exit::Io(crate::hv::IoAccess::MmioWrite { addr, .. }) = ex {
+                                    static HW: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, u64>>> = std::sync::OnceLock::new();
+                                    static LW: std::sync::OnceLock<std::sync::Mutex<std::time::Instant>> = std::sync::OnceLock::new();
+                                    let h = HW.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                                    if let Ok(mut g) = h.lock() {
+                                        *g.entry(*addr).or_insert(0) += 1;
+                                        let l = LW.get_or_init(|| std::sync::Mutex::new(std::time::Instant::now()));
+                                        if let Ok(mut lg) = l.lock() {
+                                            if lg.elapsed().as_secs() >= 4 {
+                                                let mut t: Vec<(u64, u64)> = g.drain().collect();
+                                                t.sort_by(|a, b| b.1.cmp(&a.1));
+                                                t.truncate(6);
+                                                tracing::warn!(wpages = ?t.iter().map(|(p, n)| (format!("{:#x}", p), n)).collect::<Vec<_>>(), "MMIO_W_HOT");
+                                                *lg = std::time::Instant::now();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            3
+                        }
                         crate::hv::Exit::Hlt => 4,
                         crate::hv::Exit::Shutdown => 5,
                         crate::hv::Exit::Yield => 6,

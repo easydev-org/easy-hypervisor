@@ -457,9 +457,20 @@ impl crate::virtio_core::VirtioDevice for VirtioBalloonMmio {
         &mut self.queues
     }
     fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
+        // The stats queue (2) is DEVICE-initiated in Linux: the driver posts one stats buffer and
+        // kicks once; the host is supposed to complete it ONLY when it actually wants stats
+        // (qemu: QMP query-balloon or stats period), then virtio_notify makes the driver refill
+        // and kick again. Completing + interrupting on every guest stats notify creates a
+        // feedback loop: guest kick -> used entry + IRQ -> stats_request -> refill + kick ...
+        // MEASURED on this VM: 75,000 notify exits/s on queue 2 while the guest ran a pure CPU
+        // loop, stealing ~30% of guest CPU (cpubench 148-168 M/s vs QEMU 345-372 M/s). Parse the
+        // stats but do NOT raise an interrupt for this queue.
         match qidx {
+            Q_STATS => {
+                self.process_stats_queue(mem);
+                return false;
+            }
             Q_INFLATE | Q_DEFLATE => self.process_queue(mem, qidx),
-            Q_STATS => self.process_stats_queue(mem),
             Q_FREE_PAGE => self.process_free_page_queue(mem),
             Q_REPORTING => self.process_reporting_queue(mem),
             _ => {}
