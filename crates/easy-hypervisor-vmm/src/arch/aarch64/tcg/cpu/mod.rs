@@ -778,6 +778,11 @@ impl Aarch64 {
                 self.flush_tlb_impl();
             }
             SYS_TCR_EL1 => {
+                let v = if crate::envcfg::flag("EHYP_ARM_FORCE_TCR") {
+                    crate::envcfg::get("EHYP_ARM_FORCE_TCR")
+                        .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                        .unwrap_or(v)
+                } else { v };
                 self.tcr = v;
                 if crate::envcfg::flag("EHYP_ARM_TCR_TRACE") {
                     eprintln!("[arm-tcr] tcr={:#x} pc={:#x} x8={:#x} el={}", v, self.pc, self.x[8], self.el);
