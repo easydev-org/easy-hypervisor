@@ -646,8 +646,13 @@ impl<D: VirtioDevice> VirtioPci<D> {
                 self.device_status = v;
                 if v == 0 {
                     self.inner.on_device_status(0);
-                    for q in self.inner.queues_mut() {
-                        *q = Ring::new();
+                    // evio-channel: macOS evcore resets the device several times while probing
+                    // and never re-publishes queue addresses; keep the rings so host->guest
+                    // frames can still be delivered (see VirtioEvioChannelCore::reset).
+                    if self.inner.kind() != Some("evio-channel") {
+                        for q in self.inner.queues_mut() {
+                            *q = Ring::new();
+                        }
                     }
                     self.inner.reset();
                     self.irq_pending = false;
@@ -666,6 +671,7 @@ impl<D: VirtioDevice> VirtioPci<D> {
                 q.set_num((n as u32).min(crate::virtio_ring::QUEUE_MAX as u32));
             }
             CommonWrite::SetQueueReady(en) => {
+                let is_evio_channel = self.inner.kind() == Some("evio-channel");
                 let q = &mut self.inner.queues_mut()[qi];
                 if en && q.num == 0 {
                     // A driver that never wrote queue_size (Solaris vtionet, NetBSD vioif) read the
@@ -676,6 +682,13 @@ impl<D: VirtioDevice> VirtioPci<D> {
                 }
                 q.set_ready(en);
                 if en {
+                    if is_evio_channel {
+                        // macOS evcore re-initialises the evio-channel queues after each device
+                        // reset (selftest -> rpc_init -> evio_ctrl_init) and its DMA pool hands
+                        // back the same addresses, so the host must treat "queue ready" as a
+                        // fresh ring: cursors at 0.
+                        q.reset_cursors();
+                    }
                     self.inner.queue_ready(qi);
                 }
             }
@@ -689,6 +702,11 @@ impl<D: VirtioDevice> VirtioPci<D> {
                 let q = &mut self.inner.queues_mut()[qi];
                 let (mut d, mut a, mut u) = (q.desc, q.avail, q.used);
                 pc::apply_queue_addr(&mut d, &mut a, &mut u, which, high, word);
+                if d != q.desc || a != q.avail || u != q.used {
+                    // New ring addresses = the driver (re)initialised this queue; the guest's
+                    // avail/used indices start at 0 again.
+                    q.reset_cursors();
+                }
                 q.desc = d;
                 q.avail = a;
                 q.used = u;

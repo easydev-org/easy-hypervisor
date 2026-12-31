@@ -798,10 +798,13 @@ impl VirtioDevice for VirtioEvioChannelCore {
         Some("evio-channel")
     }
     fn reset(&mut self) {
-        for q in self.queues.iter_mut() {
-            *q = Ring::new();
-        }
-        self.conns.clear();
+        // NOTE: keep both the guest's queue rings and the host bridge `conns` across a device
+        // reset. macOS evcore writes device_status=0 several times while probing/attaching
+        // (selftest -> rpc_init -> evio_ctrl_init) and then re-enables the same queues without
+        // re-publishing new ring addresses. Dropping the rings left pump_rx spinning on an
+        // addressless ring (the guest never saw host->guest DATA); dropping conns orphaned the
+        // host EVRP bridge session so the guest's replies arrived for a connection the device no
+        // longer knew. Either way every EVRP call timed out.
         self.rx_pending.clear();
         self.seq.clear();
         self.ctrl_caps = None;

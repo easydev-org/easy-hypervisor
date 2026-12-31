@@ -259,6 +259,19 @@ impl Ring {
         }
     }
 
+    /// Zero the device-side cursors (split next_avail/next_used and packed indices) without
+    /// touching the queue addresses. Used when the driver re-publishes queue addresses
+    /// (re-init after a device reset): the guest's own ring starts at 0 again.
+    pub fn reset_cursors(&mut self) {
+        self.next_avail = 0;
+        self.next_used = 0;
+        self.avail_idx = 0;
+        self.avail_wrap = true;
+        self.used_idx = 0;
+        self.used_wrap = true;
+        self.packed_meta.clear();
+    }
+
     pub fn set_ready(&mut self, ready: bool) {
         if ready {
             self.ready = true;
