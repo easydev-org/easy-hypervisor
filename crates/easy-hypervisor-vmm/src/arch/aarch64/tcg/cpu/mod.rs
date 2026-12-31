@@ -90,6 +90,10 @@ fn id_reg(key: u32) -> Option<u64> {
 
 // exception classes (ESR_ELx.EC)
 /// Recent (pc, sp, x0, x1, x2, x3) ring for EL1 exception diagnostics.
+/// Last guest PC executed (updated at JIT block entry and in the interpreter): lets MMIO device
+/// trace code in the bus (`EHYP_ARM_IRQ_TRACE`) attribute register writes to the guest PC.
+pub static LAST_PC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) static PC_RING: std::sync::Mutex<Option<std::collections::VecDeque<(u64, u64, u64, u64, u64, u64)>>> =
     std::sync::Mutex::new(None);
 
@@ -1242,6 +1246,7 @@ impl Aarch64 {
             }
         }
         let pc = self.pc;
+        LAST_PC.store(pc, std::sync::atomic::Ordering::Relaxed);
         let i = self.fetch(bus)?;
         self.last_insn = i;
         if let Some(t) = crate::envcfg::get("EHYP_ARM_TRAP_PC_DEBUG") {
@@ -1911,6 +1916,7 @@ impl Aarch64 {
         if self.jit_disabled() || self.pc & 3 != 0 {
             return None;
         }
+        LAST_PC.store(self.pc, std::sync::atomic::Ordering::Relaxed);
         // Diagnostic: EHYP_ARM_TRAP_PC_MOD/MASK/WORD/MAX — breakpoint at a KASLR-independent
         // kernel function entry (checked at every JIT block start, i.e. every taken branch).
         if let Some(t) = crate::envcfg::get("EHYP_ARM_TRAP_PC_MOD") {

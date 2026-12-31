@@ -125,7 +125,11 @@ fn build_madt(vcpus: u32, gicv3: bool) -> Vec<u8> {
     gicd[1] = 24;
     gicd[4..8].copy_from_slice(&0u32.to_le_bytes()); // GIC ID
     gicd[8..16].copy_from_slice(&VIRT_GIC_DIST.to_le_bytes());
-    gicd[16..20].copy_from_slice(&(if gicv3 { 3u32 } else { 2u32 }).to_le_bytes());
+    // ACPI 6.3 MADT GICD (type 0xC, 24 bytes): 0 type, 1 length, 2-3 reserved, 4-7 GIC ID,
+    // 8-15 physical base, 16-19 reserved, 20 GIC version, 21-23 reserved. (Was written at
+    // offset 16 as a u32 -> Windows' GICv3 discovery read version at offset 20 and saw 0,
+    // rejected GICv3, and fell back to the GICv2 HAL driver, breaking timer interrupts.)
+    gicd[20] = if gicv3 { 3 } else { 2 };
     b.extend_from_slice(&gicd);
     if !gicv3 {
         // GIC MSI frame (type 0xD, 24 bytes): GICv2m at VIRT_GIC_V2M_BASE (SPI base 64, 64 SPIs).

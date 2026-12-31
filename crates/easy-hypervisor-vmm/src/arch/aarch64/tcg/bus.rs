@@ -482,7 +482,7 @@ impl Bus {
                     if off == 0x0 || off == 0x100 || off == 0x180 {
                         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if n < 200 { eprintln!("[gic-d] WR off={:#x} size={} val={:#x} cur={}", off, size, val, self.cur_cpu); }
+                        if n < 200 { eprintln!("[gic-d] WR off={:#x} size={} val={:#x} pc={:#x}", off, size, val, crate::arch::aarch64::tcg::cpu::LAST_PC.load(std::sync::atomic::Ordering::Relaxed)); }
                     }
                 }
                 self.gic.write_v3_dist(self.cur_cpu, addr - b, size, val);
@@ -495,7 +495,7 @@ impl Bus {
                     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if n < 400 && (off == 0x14 || (off >= 0x10000 && (off - 0x10000) <= 0x200)) {
-                        eprintln!("[gic-rd] WR cpu={} off={:#x} size={} val={:#x} cur_cpu={} pc?", cpu, off, size, val, self.cur_cpu);
+                        eprintln!("[gic-rd] WR cpu={} off={:#x} size={} val={:#x} pc={:#x}", cpu, off, size, val, crate::arch::aarch64::tcg::cpu::LAST_PC.load(std::sync::atomic::Ordering::Relaxed));
                     }
                 }
                 self.gic.write_redist(cpu, off, size, val);
