@@ -580,10 +580,15 @@ fn worker_main(
         //     submitted SQE always gets a CQE (even on error), so this cannot hang.
         //   * nothing in flight -> poll(notify, wake) for a new guest kick / geometry change.
         if !inflight.is_empty() {
-            // With a deep queue the SQ already holds unsubmitted requests (service_ring pushes
-            // without submitting): io_uring_enter submits and waits for >=1 completion in ONE
-            // syscall. No extra submit() needed here.
-            let _w = ring.submit_and_wait(1);
+            // ADAPTIVE WAIT: keep a deep pipeline (>=4 in flight) without blocking on each
+            // completion — non-blocking submit + reap, and only block when the in-flight depth
+            // drops below 4 (or the guest has nothing more to submit). Blocking in
+            // submit_and_wait(1) at every step serialised the qd8 batch (55k vs QEMU 163k).
+            if inflight.len() >= 4 || q.has_pending(&*mem) {
+                let _ = ring.submit();
+            } else {
+                let _w = ring.submit_and_wait(1);
+            }
         } else {
             let mut fds = [
                 libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
