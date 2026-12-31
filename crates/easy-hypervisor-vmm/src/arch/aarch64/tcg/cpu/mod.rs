@@ -237,9 +237,10 @@ pub(crate) fn bitmasks_cached(n: u32, imms: u32, immr: u32, immediate: bool, dat
         if len < 1 || (1u32 << len) > 32 {
             return None;
         }
-        if wmask as u32 == u32::MAX && tmask as u32 == u32::MAX {
-            return None;
-        }
+        // NB: do NOT reject (wmask==u32::MAX && tmask==u32::MAX) here: that is the encoding of
+        // `lsr wD, wN, #0` / `lsl wD, wN, #0` (UBFM with imms=31, immr=0), a legal instruction
+        // Windows (ntoskrnl) executes. `immediate` (AND/ORR/EOR) already rejects all-ones below.
+        let _ = (wmask, tmask);
         if immediate && wmask as u32 == u32::MAX {
             return None; // logical immediate cannot be all-ones
         }
@@ -356,6 +357,25 @@ impl Aarch64 {
     /// Timers and interrupts, checked between instructions. Returns true if an IRQ was taken.
     #[inline(always)]
     fn pre(&mut self, bus: &mut Bus) -> bool {
+        // Diagnostic: EHYP_ARM_TRAP_PC_MOD/MASK/WORD/MAX — breakpoint at a KASLR-independent
+        // kernel function entry. Checked at batch boundaries here and (to catch functions
+        // entered mid-batch) at every JIT block start in try_jit / every interpreter insn.
+        if let Some(t) = crate::envcfg::get("EHYP_ARM_TRAP_PC_MOD") {
+            let pcm = self.pc;
+            let mask = crate::envcfg::get("EHYP_ARM_TRAP_PC_MASK")
+                .and_then(|m| u64::from_str_radix(m.trim().trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0xffff);
+            let val = u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+            if pcm & mask == val && pcm >= 0xffff_0000_0000_0000 {
+                let _ = &bus;
+                static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let max = crate::envcfg::get("EHYP_ARM_TRAP_PC_MAX").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
+                eprintln!("[trap-pre] #{} pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x} x9={:#x} x10={:#x} x11={:#x} x12={:#x} x13={:#x} x14={:#x} x15={:#x} x19={:#x} sp={:#x} x30={:#x} daif={:#x}",
+                    n, pcm, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7], self.x[8], self.x[9], self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15], self.x[19], self.sp, self.x[30], self.daif);
+                if n + 1 >= max { std::process::exit(0); }
+            }
+        }
         if bus.clint.mtime >= self.timer_deadline {
             self.update_timers(bus);
         }
@@ -397,6 +417,18 @@ impl Aarch64 {
                 // fire millions of times and flood the log / disk.
                 static EXC_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let exc_n = EXC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // EHYP_ARM_BUGCHECK_TRACE=1: print any return address (x30) within KeBugCheck /
+                // bugcheck-related code (RVA 0x25ba00..0x25d000) — tells us the caller + bugcheck code.
+                if crate::envcfg::flag("EHYP_ARM_BUGCHECK_TRACE") {
+                    let m = ec as u64;
+                    let _ = m;
+                    let ra = self.x[30];
+                    // Heuristic: kernel VA with low 20 bits near 0x5c000..0x5d000 (KeBugCheck area)
+                    if ra >= 0xffff_0000_0000_0000 && ((ra & 0xfff_ffff) >= 0x5b000 && (ra & 0xfff_ffff) < 0x5d000) {
+                        eprintln!("[bugcheck-trace] exc_n={} ec={:#x} pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x30={:#x}",
+                            exc_n, ec, self.pc, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[30]);
+                    }
+                }
                 if crate::envcfg::flag("EHYP_ARM_EXC_TRACE") && (exc_n < 40 || exc_n % 100000 == 0) {
                     eprintln!("[arm-exc] EL{} ec={:#x} iss={:#x} far={:?} pc={:#x} insn={:08x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} sp={:#x} x30={:#x} vbar={:#x}", self.el, ec, iss, far, self.pc, self.last_insn, self.x[0], self.x[1], self.x[2], self.x[3], self.sp, self.x[30], self.sysreg(SYS_VBAR_EL1));
                     eprintln!("[arm-exc] sctlr={:#x} tcr={:#x} ttbr0={:#x} ttbr1={:#x} mair={:#x} tsz0={} tsz1={}", self.sctlr, self.tcr, self.ttbr0, self.ttbr1, self.sysreg(SYS_MAIR_EL1), self.tcr & 63, (self.tcr >> 16) & 63);
@@ -1146,6 +1178,17 @@ impl Aarch64 {
         let pc = self.pc;
         let i = self.fetch(bus)?;
         self.last_insn = i;
+        if let Some(t) = crate::envcfg::get("EHYP_ARM_TRAP_PC_DEBUG") {
+            let _ = t;
+            if let Some(m) = crate::envcfg::get("EHYP_ARM_TRAP_PC_MOD") {
+                let mask = crate::envcfg::get("EHYP_ARM_TRAP_PC_MASK")
+                    .and_then(|m| u64::from_str_radix(m.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0xffff);
+                let val = u64::from_str_radix(m.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+                if pc >= 0xffff_0000_0000_0000 && pc & mask == val {
+                    eprintln!("[trap-dbg] pc={:#x} insn={:#08x}", pc, i);
+                }
+            }
+        }
         let mut next = pc.wrapping_add(4);
 
         let sf = i >> 31 == 1;
