@@ -793,6 +793,17 @@ impl Aarch64 {
                 self.ttbr1 = v;
                 self.update_asid();
             }
+            // Diagnostic: EHYP_ARM_FORCE_MAIR=0x... replaces every MAIR_EL1 write (probe whether
+            // winload's (MAIR & 0x500)==0x500 WB/UC branch is the 0xc0000017 trigger).
+            k if k == SYS_MAIR_EL1 => {
+                if let Some(f) = crate::envcfg::get("EHYP_ARM_FORCE_MAIR")
+                    .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                {
+                    self.set_sysreg(k, f);
+                } else {
+                    self.set_sysreg(k, v);
+                }
+            }
             SYS_FPCR => self.fpcr = v as u32 & 0x07ff_9f00,
             SYS_FPSR => self.fpsr = v as u32 & 0xf800_009f,
             _ => {
