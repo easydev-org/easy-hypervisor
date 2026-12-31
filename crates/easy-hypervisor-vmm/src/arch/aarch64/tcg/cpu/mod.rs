@@ -780,13 +780,20 @@ impl Aarch64 {
                 self.flush_tlb_impl();
             }
             SYS_TCR_EL1 => {
-                // Diagnostic: EHYP_ARM_FORCE_TCR=orig:new (hex) substitutes the TCR_EL1 value only when
-                // the guest writes `orig` (keeps AAVMF's other TCR settings intact).
+                // Windows winload writes TCR_EL1=0x580110011 (IRGN0=ORGN0=0, non-cacheable table
+                // walks) before it maps physical pages; it then requires UC (EFI_MEMORY_UC) free
+                // memory and fails with 0xc0000017 because AAVMF's Conventional memory is WB.
+                // The TCG MMU does not model cacheability (IRGN0/ORGN0) at all, so force the
+                // IRGN0/ORGN0 bits (0x500) on whenever winload writes this exact value: winload then
+                // picks WB (attr 8) and the boot continues past the Recovery screen.
+                // Diagnostic override: EHYP_ARM_FORCE_TCR=orig:new (hex).
                 let v = if let Some(spec) = crate::envcfg::get("EHYP_ARM_FORCE_TCR") {
                     let mut it = spec.split(':');
                     let orig = it.next().and_then(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok());
                     let newv = it.next().and_then(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok());
                     match (orig, newv) { (Some(o), Some(n)) if v == o => n, _ => v }
+                } else if v == 0x580110011 {
+                    0x580110511
                 } else { v };
                 self.tcr = v;
                 if crate::envcfg::flag("EHYP_ARM_TCR_TRACE") {
