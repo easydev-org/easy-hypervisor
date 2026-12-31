@@ -445,6 +445,42 @@ impl Aarch64 {
                         match rd32(self, bus, kbase + 0xdba960 + i * 4) { Some(w) => vals.push(w), None => break }
                     }
                     eprintln!("[bugcheck-data] pc={:#x} kbase={:#x} KiBugCheckData={:08x?}", self.pc, kbase, vals);
+                    // Dump interrupt controller list head: kbase+0xe05000+0x690 (list head), nodes are
+                    // controller structs; problem fields: +0x13c code, +0x140 status, +0x148 text, +0x150 line.
+                    // ops table ptr at +0x28, flags at +0xf0/+0xf4/+0xf8.
+                    {
+                        let rd64 = |cpu: &mut Aarch64, bus: &mut Bus, a: u64| -> Option<u64> {
+                            let lo = rd32(cpu, bus, a)? as u64;
+                            let hi = rd32(cpu, bus, a + 4)? as u64;
+                            Some(lo | (hi << 32))
+                        };
+                        let head = kbase + 0xe05000 + 0x690;
+                        let mut node = rd64(self, bus, head).unwrap_or(0);
+                        let mut n = 0;
+                        while n < 8 && node != 0 && node != head && pc_is_kernel(node) {
+                            let parent = rd64(self, bus, node).unwrap_or(0);
+                            let f_d8 = rd32(self, bus, node + 0xd8).unwrap_or(0);
+                            let f_e0 = rd32(self, bus, node + 0xe0).unwrap_or(0);
+                            let f_f0 = rd32(self, bus, node + 0xf0).unwrap_or(0);
+                            let f_f4 = rd32(self, bus, node + 0xf4).unwrap_or(0);
+                            let f_f8 = rd32(self, bus, node + 0xf8).unwrap_or(0);
+                            let f_fc = rd32(self, bus, node + 0xfc).unwrap_or(0);
+                            let ops = rd64(self, bus, node + 0x28).unwrap_or(0);
+                            let ctrl = rd64(self, bus, node + 0x10).unwrap_or(0);
+                            let prob_code = rd32(self, bus, node + 0x13c).unwrap_or(0);
+                            let prob_status = rd32(self, bus, node + 0x140).unwrap_or(0);
+                            let prob_text = rd64(self, bus, node + 0x148).unwrap_or(0);
+                            let prob_line = rd32(self, bus, node + 0x150).unwrap_or(0);
+                            let ty = rd32(self, bus, node + 0xec).unwrap_or(0);
+                            eprintln!("[irq-ctrl] #{} node={:#x} next={:#x} type={:#x} ops={:#x} (rva={:#x}) ctrl={:#x} flags f0={:#x} f4={:#x} f8={:#x} fc={:#x} d8={:#x} e0={:#x} problem: code={} status={:#x} line={} text={:#x}",
+                                n, node, parent, ty, ops, ops.wrapping_sub(kbase), ctrl, f_f0, f_f4, f_f8, f_fc, f_d8, f_e0, prob_code, prob_status, prob_line, prob_text);
+                            if parent == node { break; }
+                            node = parent;
+                            n += 1;
+                        }
+                    }
+                    eprintln!("[bugcheck-regs] x19={:#x} x20={:#x} x21={:#x} x22={:#x} x23={:#x} x24={:#x} x25={:#x} x26={:#x} x27={:#x} x28={:#x}",
+                        self.x[19], self.x[20], self.x[21], self.x[22], self.x[23], self.x[24], self.x[25], self.x[26], self.x[27], self.x[28]);
                     let mut fp = self.x[29];
                     for f in 0..16 {
                         if !pc_is_kernel(fp) || fp & 7 != 0 { break; }

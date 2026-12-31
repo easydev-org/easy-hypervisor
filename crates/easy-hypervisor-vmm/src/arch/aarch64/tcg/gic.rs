@@ -201,7 +201,12 @@ impl Gic {
     /// GICv3 distributor register read (offsets from 0x0).
     fn dist_read_v3(&mut self, cur: usize, off: u64) -> u64 {
         match off {
-            0x0000 => self.d_ctl_v3 as u64,
+            // GICD_CTLR: our model has no security extensions (GICD_TYPER.SecurityExtn == 0),
+            // so GICD_CTLR.DS (Disable Security, bit 6) is RAO/WI. Windows' GICv3 HAL reads it
+            // back (HalpGic3InitializeIoUnit) and returns STATUS_INVALID_DEVICE_STATE
+            // (0xc0000184) if SingleSecurityState && DS==0 — which then made
+            // HalpInterruptSelectController fail with 0xc000000e and bugcheck 0x5C.
+            0x0000 => (self.d_ctl_v3 | 0x40) as u64,
             0x0004 => {
                 // TYPER: [4:0] ITLinesNumber (we have 128 IDs -> 0? ITLinesNumber = (N/32)-1 = 3),
                 // [7:5] CPUNumber, [10:8] SecurityExtn, [18:11]? [17] LPIS, [19:16] IDbits-1,
@@ -259,6 +264,8 @@ impl Gic {
                 }
                 // RWP (bit 31) reads as 0 (no outstanding writes).
                 v &= !(1 << 31);
+                // DS (bit 6) is RAO/WI without security extensions.
+                v |= 1 << 6;
                 self.d_ctl_v3 = v;
                 // Keep the v2 d_ctl enable bit in sync for update()/irq_line.
                 self.d_ctl = if v & (3 << 0) != 0 { 1 } else { 0 };
