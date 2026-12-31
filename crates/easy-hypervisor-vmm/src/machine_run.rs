@@ -1367,10 +1367,35 @@ impl MicroVm {
                             }
                             d.drain_pci_msi(&ctx);
                             drop(d);
-                            // The loop reads the kick eventfd again at the top: one blocking read
-                            // per kick (the previous poll(1ms) added an extra syscall per kick).
-                            // A burst keeps the eventfd readable so kicks drain back-to-back;
-                            // when the guest pauses the read sleeps in the kernel.
+                            // Coalescing window: wait up to 50us for the next kick. Kicks that
+                            // arrive inside the window are handled back-to-back and share ONE
+                            // completion interrupt; when the window expires (the guest stopped
+                            // kicking, e.g. its TX ring is full and it waits for completions)
+                            // flush the deferred irqfd so it is never stalled.
+                            // ppoll with a 50us timespec: microsecond precision (poll() only
+                            // takes whole milliseconds, which would add ~1ms per idle window).
+                            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                            let ts = libc::timespec { tv_sec: 0, tv_nsec: 50_000 };
+                            let rc = unsafe { libc::ppoll(&mut pfd, 1, &ts, std::ptr::null()) };
+                            // rc <= 0: timeout or EINTR — flush the deferred irqfd now. (If a
+                            // kick raced in, the next loop iteration reads it and re-coalesces.)
+                            if rc <= 0 {
+                                {
+                                    let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(br) = d.pci.as_mut() {
+                                        for slot in br.slots.iter_mut() {
+                                            let id = slot.dev_obj.device_id();
+                                            if id != 0x1041 && id != 0x1000 {
+                                                continue;
+                                            }
+                                            slot.dev_obj.flush_kick_irq();
+                                            break;
+                                        }
+                                    }
+                                    d.drain_pci_msi(&ctx);
+                                    drop(d);
+                                }
+                            }
                         }
                     })
                     .ok();

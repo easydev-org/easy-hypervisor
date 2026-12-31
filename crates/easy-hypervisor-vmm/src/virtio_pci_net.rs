@@ -84,6 +84,10 @@ pub struct VirtioPciNet {
     irq_gen: u64,
     /// Queues whose completion interrupt is delivered by a direct KVM irqfd (set by the run loop).
     direct: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// TX completions whose irqfd write was deferred by the batch coalescer (bit q = queue q).
+    pending_tx_irq: u64,
+    /// Advanced TX batches since the last flush (bounds the coalescing window).
+    tx_batches: u32,
     /// Per-queue direct completion eventfd (TX queues): the net worker writes it on completion and
     /// KVM injects the guest's MSI-X vector directly (no vCPU exit, no drain_pci_msi ioctl).
     #[cfg(unix)]
@@ -94,6 +98,33 @@ pub struct VirtioPciNet {
 const LEGACY_IO_BAR_SIZE: u64 = 0x100;
 
 impl VirtioPciNet {
+    /// Write the irqfd (or queue the software MSI) for every queue whose TX completion was
+    /// deferred by the batch coalescer.
+    fn flush_tx_irq(&mut self) {
+        let bits = std::mem::take(&mut self.pending_tx_irq);
+        self.tx_batches = 0;
+        if bits == 0 {
+            return;
+        }
+        #[cfg(unix)]
+        for q in 0..64usize {
+            if bits & (1u64 << q) == 0 {
+                continue;
+            }
+            if q < self.direct_irq_fds.len()
+                && self.direct.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << q) != 0
+            {
+                if let Some(efd) = self.direct_irq_fds[q].as_ref() {
+                    let _ = efd.write(1);
+                }
+            } else if q < self.msix.queue_vectors.len() {
+                if let Some((a, d)) = self.msix.msi_for_queue(q) {
+                    self.msix.pending.push((a, d));
+                }
+            }
+        }
+    }
+
     pub fn new(gsi: u32) -> Self {
         Self::new_with_pairs(gsi, 1)
     }
@@ -128,6 +159,8 @@ impl VirtioPciNet {
                 .collect(),
             irq_gen: 0,
             direct: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            pending_tx_irq: 0,
+            tx_batches: 0,
             #[cfg(unix)]
             direct_irq_fds: (0..(pairs as usize * 2 + 1)).map(|_| None).collect(),
         }
@@ -881,18 +914,28 @@ impl PciDeviceInfo for VirtioPciNet {
         #[cfg(unix)]
         {
             let advanced = before != after;
-            if advanced
-                && q < self.direct_irq_fds.len()
-                && self.direct.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << q) != 0
-            {
-                if let Some(efd) = self.direct_irq_fds[q].as_ref() {
-                    let _ = efd.write(1);
+            // Batch coalescing: Linux virtio-net (napi_tx) kicks once per packet; signalling the
+            // completion irqfd on every batch gave 502 TX interrupts per 1000 frames vs QEMU's
+            // 111 (its ioeventfd handling batches ~9 frames per interrupt) and kept the guest
+            // vCPU at 2.0-2.7 CPUs. Defer the irqfd write: the worker thread flushes it after a
+            // short idle poll (see machine_run's net worker), so a burst of kicks shares one
+            // interrupt and a guest waiting for completions is woken as soon as kicks stop.
+            if advanced {
+                self.pending_tx_irq |= 1u64 << q;
+                self.tx_batches += 1;
+                if self.tx_batches >= 32 {
+                    self.flush_tx_irq();
                 }
             }
         }
     }
     fn supports_direct_irq(&self) -> bool {
         true
+    }
+    fn flush_kick_irq(&mut self) {
+        if self.pending_tx_irq != 0 {
+            self.flush_tx_irq();
+        }
     }
     fn direct_irq_generation(&self) -> u64 {
         self.irq_gen

@@ -706,6 +706,9 @@ pub trait PciDeviceInfo: Send {
     /// Service a queue notify received on an ioeventfd (called by the device's worker thread,
     /// which then drains the device's pending MSI via `take_pending_msi`/`drain_pci_msi`).
     fn service_kick(&mut self, _qidx: u32, _mem: &crate::virtio_iommu::DmaView<'_>) {}
+    /// Worker idle hook: flush completion interrupts deferred by kick coalescing (the worker
+    /// calls this when no new kick arrived within its short poll window).
+    fn flush_kick_irq(&mut self) {}
     /// Backing fd pair (buffered, optional O_DIRECT) for a device that runs on a dedicated io_uring
     /// worker (PCI virtio-blk). Default: none.
     fn blk_worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> {
