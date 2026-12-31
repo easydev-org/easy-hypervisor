@@ -759,6 +759,45 @@ impl Ring {
 
     /// Collect every currently-available chain into `out` (head + descriptors), advancing the
     /// avail cursor — but WITHOUT posting used entries. Used for asynchronous I/O.
+    /// Like `collect_avail` but fills `out` (whose length is reset first) while reusing the
+    /// existing inner `Vec<Desc>` capacity of each slot (avoids per-request chain allocations on
+    /// the hot path). The inner vectors keep their capacity across calls.
+    pub fn collect_avail_reuse<M: GuestMem>(&mut self, mem: &M, out: &mut Vec<(u16, Vec<Desc>)>) {
+        let mut n = 0usize;
+        if self.packed {
+            loop {
+                let (head_slot, head_wrap) = (self.avail_idx, self.avail_wrap);
+                let Some((id, chain, slots)) = self.packed_consume_chain(mem) else { break };
+                self.packed_meta.push((id, head_slot, head_wrap, slots));
+                if n < out.len() {
+                    out[n].0 = id;
+                    out[n].1.clear();
+                    out[n].1.extend_from_slice(&chain);
+                } else {
+                    out.push((id, chain));
+                }
+                n += 1;
+            }
+            out.truncate(n);
+            return;
+        }
+        let Some(pending) = self.pending(mem) else { out.clear(); return };
+        for _ in 0..pending {
+            let Some(head) = self.avail_head(mem, self.next_avail) else { break };
+            self.next_avail = self.next_avail.wrapping_add(1);
+            let chain = self.walk_chain(mem, head);
+            if n < out.len() {
+                out[n].0 = head;
+                out[n].1.clear();
+                out[n].1.extend_from_slice(&chain);
+            } else {
+                out.push((head, chain));
+            }
+            n += 1;
+        }
+        out.truncate(n);
+    }
+
     pub fn collect_avail<M: GuestMem>(&mut self, mem: &M, out: &mut Vec<(u16, Vec<Desc>)>) {
         if self.packed {
             loop {

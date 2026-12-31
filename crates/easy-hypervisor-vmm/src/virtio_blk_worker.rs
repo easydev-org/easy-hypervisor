@@ -355,11 +355,7 @@ fn service_ring<M: GuestMem>(
 
     // 2) Drain all currently-available chains and SUBMIT them (no wait) — the guest keeps running and
     //    adding more, so this batch can be large. Non-overlappable chains served inline.
-    for (_, c) in chains.iter_mut() {
-        c.clear();
-    }
-    chains.clear();
-    q.collect_avail(&*mem, chains);
+    q.collect_avail_reuse(&*mem, chains);
     if !chains.is_empty() {
         {
             let mut sq = ring.submission();
