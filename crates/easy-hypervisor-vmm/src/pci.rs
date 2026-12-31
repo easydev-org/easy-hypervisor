@@ -697,19 +697,15 @@ pub trait PciDeviceInfo: Send {
     fn poll_pci_dma(&mut self, _mem: &crate::virtio_iommu::DmaView<'_>) -> bool {
         false
     }
-    /// Kick eventfds of a PCI virtio-net TX/control queue (queue index, raw eventfd) that the
-    /// machine registers as KVM ioeventfds so a TX notify is serviced by a dedicated worker thread.
-    fn net_kick_fds(&self) -> Vec<(u32, crate::RawFd)> {
+    /// Kick eventfds of a queue serviced by a dedicated in-process worker thread (PCI virtio-net
+    /// TX/control): (queue index, raw eventfd). The machine starts one worker per fd that waits on
+    /// the eventfd and calls `service_kick`.
+    fn kick_fds(&self) -> Vec<(u32, crate::RawFd)> {
         Vec::new()
     }
-    /// Service a queue notify received on an ioeventfd (called by the net worker thread, which
-    /// then drains the device's pending MSI via `take_pending_msi`/`drain_pci_msi`).
-    fn notify_queue_dma(&mut self, _qidx: u32, _mem: &crate::virtio_iommu::DmaView<'_>) {}
-    /// Register KVM ioeventfds for async PCI queues once the device's BAR is programmed. Specs are
-    /// (bar index, offset in BAR, datamatch, raw eventfd) — same shape as `ioevent_specs`.
-    fn pci_ioevent_specs(&self) -> Vec<(u8, u64, u32, crate::RawFd)> {
-        Vec::new()
-    }
+    /// Service a queue notify received on an ioeventfd (called by the device's worker thread,
+    /// which then drains the device's pending MSI via `take_pending_msi`/`drain_pci_msi`).
+    fn service_kick(&mut self, _qidx: u32, _mem: &crate::virtio_iommu::DmaView<'_>) {}
     /// Backing fd pair (buffered, optional O_DIRECT) for a device that runs on a dedicated io_uring
     /// worker (PCI virtio-blk). Default: none.
     fn blk_worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> {

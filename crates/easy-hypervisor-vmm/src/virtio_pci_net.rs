@@ -844,10 +844,10 @@ impl PciDeviceInfo for VirtioPciNet {
         true
     }
     #[cfg(unix)]
-    fn net_kick_fds(&self) -> Vec<(u32, crate::RawFd)> {
+    fn kick_fds(&self) -> Vec<(u32, crate::RawFd)> {
         self.kick_fds.iter().map(|(q, e)| (*q, e.as_raw_fd())).collect()
     }
-    fn pci_ioevent_specs(&self) -> Vec<(u8, u64, u32, crate::RawFd)> {
+    fn ioevent_specs(&self) -> Vec<(u8, u64, u32, crate::RawFd)> {
         // TX/control queue notifies: guest writes u16 queue index at NOTIFY_OFF + q*4 (the
         // notify_off_multiplier is 4), so one ioeventfd per queue at its own address.
         #[cfg(unix)]
@@ -866,7 +866,7 @@ impl PciDeviceInfo for VirtioPciNet {
             Vec::new()
         }
     }
-    fn notify_queue_dma(&mut self, qidx: u32, mem: &crate::virtio_iommu::DmaView<'_>) {
+    fn service_kick(&mut self, qidx: u32, mem: &crate::virtio_iommu::DmaView<'_>) {
         // Called from the dedicated net worker thread for a TX/control queue kick that KVM
         // delivered through an ioeventfd (no vCPU exit).
         let q = qidx as usize;

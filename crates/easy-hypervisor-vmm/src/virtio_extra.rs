@@ -48,7 +48,7 @@ pub(crate) fn build_serial_core(
                 .open(path)
                 .map_err(|e| VmmError::Load(format!("virtio-serial file {path}: {e}")))?;
             // Async writer thread: guest serial writes must not block on host file I/O.
-            crate::virtio_serial::SerialBackend::FileAsync(crate::virtio_serial::FileSink::spawn(f))
+            crate::virtio_serial::SerialBackend::File(crate::virtio_serial::FileSink::spawn(f))
         } else if let Some(path) = backend.strip_prefix("unix:") {
             crate::virtio_serial::unix_serial_backend(path)
                 .map_err(|e| VmmError::Load(format!("virtio-serial unix {path}: {e}")))?

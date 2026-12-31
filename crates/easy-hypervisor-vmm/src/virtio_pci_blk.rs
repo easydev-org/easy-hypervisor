@@ -511,7 +511,7 @@ impl PciDeviceInfo for VirtioPciBlk {
     fn blk_backend_notify_fd(&self) -> Option<crate::RawFd> {
         self.blk_proc.as_ref().map(|p| p.notify_fd())
     }
-    fn pci_ioevent_specs(&self) -> Vec<(u8, u64, u32, crate::RawFd)> {
+    fn ioevent_specs(&self) -> Vec<(u8, u64, u32, crate::RawFd)> {
         // Works for both modern (BAR0 notify window at 0x1000) and transitional (BAR1 notify at
         // 0x1000) shapes; the worker only exists on raw disks with modern or transitional layout.
         if !self.has_backend() || self.legacy_mode {

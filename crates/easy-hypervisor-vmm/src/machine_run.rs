@@ -1311,7 +1311,7 @@ impl MicroVm {
                         if id != 0x1041 && id != 0x1000 {
                             continue;
                         }
-                        out.extend(slot.dev_obj.net_kick_fds());
+                        out.extend(slot.dev_obj.kick_fds());
                     }
                 }
                 out
@@ -1353,7 +1353,7 @@ impl MicroVm {
                                         continue;
                                     }
                                     let view = crate::virtio_iommu::DmaView::Plain(mem.as_ref());
-                                    slot.dev_obj.notify_queue_dma(q, &view);
+                                    slot.dev_obj.service_kick(q, &view);
                                     break;
                                 }
                             }

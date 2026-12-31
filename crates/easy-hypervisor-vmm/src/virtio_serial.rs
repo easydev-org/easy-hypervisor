@@ -44,12 +44,9 @@ pub struct UnixPort {
 pub enum SerialBackend {
     /// Console port: guest output is appended to the machine's serial sink.
     Console(Arc<Mutex<std::fs::File>>),
-    /// Write-only file sink: the file is drained by a dedicated writer thread so the guest's
-    /// serial write does not block on host filesystem I/O (the queue notify path only appends to
-    /// an in-memory buffer). `File` is kept as a direct-write fallback for short-lived backends.
-    File(std::fs::File),
-    /// Async file sink: bytes are queued and a background thread writes them to the file.
-    FileAsync(std::sync::Arc<FileSink>),
+    /// File sink: bytes are queued and a dedicated writer thread flushes them to the file, so a
+    /// guest serial write never blocks on host filesystem I/O.
+    File(std::sync::Arc<FileSink>),
     /// Bidirectional unix socket: guest writes go to the accepted stream; host reads land in `rx`.
     Unix(Arc<Mutex<UnixPort>>),
 }
@@ -136,10 +133,7 @@ impl SerialBackend {
                     let _ = f.flush();
                 }
             }
-            SerialBackend::File(f) => {
-                let _ = f.write_all(data);
-            }
-            SerialBackend::FileAsync(sink) => {
+            SerialBackend::File(sink) => {
                 sink.push(data);
             }
             SerialBackend::Unix(_p) => {

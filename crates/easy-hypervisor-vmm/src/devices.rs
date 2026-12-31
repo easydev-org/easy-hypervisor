@@ -403,8 +403,7 @@ impl Devices {
         let mut todo: Vec<((u8, u8, u64, u32), u64, u32, crate::RawFd)> = Vec::new();
         for slot in br.slots.iter() {
             let dev = slot.dev;
-            let mut specs = slot.dev_obj.ioevent_specs();
-            specs.extend(slot.dev_obj.pci_ioevent_specs());
+            let specs = slot.dev_obj.ioevent_specs();
             for (bar, off, datamatch, fd) in specs {
                 let Some(b) = slot.bars.get(bar as usize) else { continue };
                 if b.base == 0 || b.size == 0 {
