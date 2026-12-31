@@ -79,17 +79,20 @@ fn build_gtdt() -> Vec<u8> {
     let mut body = vec![0u8; 96 - 36];
     let w32 = |b: &mut Vec<u8>, off: usize, v: u32| b[off - 36..off - 32].copy_from_slice(&v.to_le_bytes());
     let w64 = |b: &mut Vec<u8>, off: usize, v: u64| b[off - 36..off - 28].copy_from_slice(&v.to_le_bytes());
-    w64(&mut body, 36, 0); // CounterBlockAddress (0: use sysreg)
+    // Mirror QEMU's virt GTDT byte-for-byte in the fields Windows' HAL reads
+    // (HalpTimerInitializeClock -> HalpTimerConfigureInterrupt queries the timer via GTDT;
+    // an active-low flag (0x2) made Windows bugcheck 0x5C HAL_TIMER_INITIALIZATION_FAILED).
+    w64(&mut body, 36, 0xffff_ffff_ffff_ffff); // CounterBlockAddress: none (use sysreg)
     w32(&mut body, 44, 0); // Reserved
-    w32(&mut body, 48, 0); // SecureEL1Interrupt (none)
-    w32(&mut body, 52, 0); // SecureEL1Flags
+    w32(&mut body, 48, 29); // SecureEL1Interrupt (PPI 29)
+    w32(&mut body, 52, 0); // SecureEL1Flags: level, active-high
     w32(&mut body, 56, 30); // NonSecureEL1Interrupt: CNTP NS EL1 PPI 30
-    w32(&mut body, 60, 0x2); // NonSecureEL1Flags: level, active-high
+    w32(&mut body, 60, 0x4); // NonSecureEL1Flags: level, active-high, always-on capable
     w32(&mut body, 64, 27); // VirtualTimerInterrupt: CNTV EL1 PPI 27
-    w32(&mut body, 68, 0x2); // VirtualTimerFlags: level, active-high
-    w32(&mut body, 72, 0); // NonSecureEL2Interrupt (none)
+    w32(&mut body, 68, 0); // VirtualTimerFlags: level, active-high
+    w32(&mut body, 72, 26); // NonSecureEL2Interrupt (PPI 26)
     w32(&mut body, 76, 0); // NonSecureEL2Flags
-    w64(&mut body, 80, 0); // CounterReadBlockAddress
+    w64(&mut body, 80, 0xffff_ffff_ffff_ffff); // CounterReadBlockAddress: none
     w32(&mut body, 88, 0); // PlatformTimerCount
     w32(&mut body, 92, 0); // PlatformTimerOffset
     table(b"GTDT", b"EASYARGT", 3, &body)

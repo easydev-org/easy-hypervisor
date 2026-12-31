@@ -419,6 +419,35 @@ impl Aarch64 {
                 let exc_n = EXC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // EHYP_ARM_BUGCHECK_TRACE=1: print any return address (x30) within KeBugCheck /
                 // bugcheck-related code (RVA 0x25ba00..0x25d000) — tells us the caller + bugcheck code.
+                // EHYP_ARM_BUGCHECK_DATA=1: on a kernel BRK at low bits 0x1370
+                // (RtlpBreakWithStatusInstruction, RVA 0x201370), derive the kernel base, read
+                // KiBugCheckData (RVA 0xdba960: bugcheck code + 4 params) via VA translation, and
+                // unwind the x29 frame chain to see who raised it.
+                if crate::envcfg::flag("EHYP_ARM_BUGCHECK_DATA") && pc_is_kernel(self.pc) && (self.pc & 0xfff) == 0x370 {
+                    let kbase = self.pc.wrapping_sub(0x201370);
+                    let rd32 = |cpu: &mut Aarch64, bus: &mut Bus, a: u64| -> Option<u32> {
+                        cpu.debug_read_va(bus, a & !3).map(|v| v)
+                    };
+                    let mut vals = Vec::new();
+                    for i in 0..10u64 {
+                        match rd32(self, bus, kbase + 0xdba960 + i * 4) { Some(w) => vals.push(w), None => break }
+                    }
+                    eprintln!("[bugcheck-data] pc={:#x} kbase={:#x} KiBugCheckData={:08x?}", self.pc, kbase, vals);
+                    let mut fp = self.x[29];
+                    for f in 0..16 {
+                        if !pc_is_kernel(fp) || fp & 7 != 0 { break; }
+                        let p_lo = rd32(self, bus, fp);
+                        let p_hi = rd32(self, bus, fp + 4);
+                        let l_lo = rd32(self, bus, fp + 8);
+                        let l_hi = rd32(self, bus, fp + 12);
+                        let (Some(plo), Some(phi), Some(llo), Some(lhi)) = (p_lo, p_hi, l_lo, l_hi) else { break };
+                        let prev = (plo as u64) | ((phi as u64) << 32);
+                        let lr = (llo as u64) | ((lhi as u64) << 32);
+                        eprintln!("[bugcheck-bt] f{} fp={:#x} lr={:#x} (rva={:#x})", f, fp, lr, lr.wrapping_sub(kbase));
+                        if prev <= fp || !pc_is_kernel(prev) { break; }
+                        fp = prev;
+                    }
+                }
                 if crate::envcfg::flag("EHYP_ARM_BUGCHECK_TRACE") {
                     let m = ec as u64;
                     let _ = m;
@@ -2086,6 +2115,11 @@ impl Aarch64 {
         (done, None)
     }
 }
+#[inline(always)]
+fn pc_is_kernel(pc: u64) -> bool {
+    pc >= 0xffff_0000_0000_0000
+}
+
 /// `EHYP_ARM_TRACE_PC=0xADDR[,0xADDR...]` — print registers when executing those PCs.
 fn trace_pcs() -> Option<&'static std::collections::HashSet<u64>> {
     use std::sync::OnceLock;
