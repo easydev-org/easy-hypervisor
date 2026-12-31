@@ -1367,36 +1367,9 @@ impl MicroVm {
                             }
                             d.drain_pci_msi(&ctx);
                             drop(d);
-                            // Coalescing window: zero — with EVENT_IDX the driver already batches kicks, so flush the
-                            // completion irqfd right after each kick (no extra wait); the idle
-                            // flush is still kept for the deferred path. With
-                            // EVENT_IDX the driver batches kicks (~8-16 frames per notify), so
-                            // the idle window only bounds the last-batch completion latency:
-                            // shorter window = lower TX latency (measured 50us -> 313k pps,
-                            // 20us -> ~340k pps, 10us -> see below). Kicks inside the window are handled
-                            // back-to-back and share ONE completion interrupt.
-                            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                            let ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-                            let rc = unsafe { libc::ppoll(&mut pfd, 1, &ts, std::ptr::null()) };
-                            // rc <= 0: timeout or EINTR — flush the deferred irqfd now. (If a
-                            // kick raced in, the next loop iteration reads it and re-coalesces.)
-                            if rc <= 0 {
-                                {
-                                    let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(br) = d.pci.as_mut() {
-                                        for slot in br.slots.iter_mut() {
-                                            let id = slot.dev_obj.device_id();
-                                            if id != 0x1041 && id != 0x1000 {
-                                                continue;
-                                            }
-                                            slot.dev_obj.flush_kick_irq();
-                                            break;
-                                        }
-                                    }
-                                    d.drain_pci_msi(&ctx);
-                                    drop(d);
-                                }
-                            }
+                            // The completion irqfd was already written by service_kick (with
+                            // EVENT_IDX the driver batches kicks, so no idle coalescing window is
+                            // needed); the loop blocks in read(fd) at the top until the next kick.
                         }
                     })
                     .ok();
