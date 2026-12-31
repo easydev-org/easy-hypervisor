@@ -1407,15 +1407,26 @@ impl Aarch64 {
         // MiChangePageAttribute PFN-lock ldsetab/ldclrl and MiUnlockPageInline ldclrl), and log
         // every transition of the element's top bit (byte bit7 / qword bit63 = the PFN lock).
         // EHYP_ARM_ATOMIC_TRACE_ALL=1 logs all LSE atomics (regardless of the top bit).
-        if crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE")
-            && crate::envcfg::get("EHYP_ARM_ATOMIC_TRACE_PC").map(|pcs| {
-                pcs.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
-                    .any(|v| (self.pc & 0xffff) == v || self.pc == v)
-            }).unwrap_or(true)
-            && (crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE_ALL") || ((old as u64 ^ (new & mask)) & topbit) != 0) {
+        // EHYP_ARM_ATOMIC_TRACE_SET=1 logs only top-bit 0->1 (lock acquire) transitions for any PC.
+        let top_changed = ((old as u64 ^ (new & mask)) & topbit) != 0;
+        let top_set = ((old as u64) & topbit) == 0 && ((new & mask) & topbit) != 0;
+        let pc_match = crate::envcfg::get("EHYP_ARM_ATOMIC_TRACE_PC").map(|pcs| {
+            pcs.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
+                .any(|v| (self.pc & 0xffff) == v || self.pc == v)
+        }).unwrap_or(true);
+        // EHYP_ARM_ATOMIC_TRACE_PFN=1: page-lock word trace. Windows' _MMPFN u2 lock word is at
+        // PFN+0x18 (qword; ldclr 8-byte) or PFN+0x1f byte (ldsetab 1-byte with 0x80). Log every
+        // top-bit transition on such addresses regardless of PC.
+        let pfn_word = crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE_PFN")
+            && ((n == 8 && (addr & 0x1f) == 0x18) || (n == 1 && (addr & 0x1f) == 0x1f));
+        let want = crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE_ALL")
+            || (crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE_SET") && top_set)
+            || (pfn_word && top_changed)
+            || (pc_match && top_changed);
+        if crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE") && want {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if k < 20000 {
+            if k < 120000 {
                 eprintln!("[atom] #{} pc={:#x} addr={:#x} n={} insn={:#08x} old={:#x} new={:#x} opc={} rs={} rt={}",
                     k, self.pc, addr, n, i, old, new & mask, opc, rs, rt);
             }
