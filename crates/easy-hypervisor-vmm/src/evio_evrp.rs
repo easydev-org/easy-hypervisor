@@ -38,6 +38,16 @@ pub mod kind {
     pub const KILL: u8 = 12;
     pub const AUTH: u8 = 13;
     pub const SET_DISPLAY: u8 = 14;
+    /// evio extension: fixed GPU refresh rate (u32 fps; 0 = default) -> i32 status.
+    pub const GPU_FPS: u8 = 15;
+    /// evio extension: hot-plug a virtual display (u32 scanout, u32 w, u32 h) -> i32 status.
+    pub const DISPLAY_ADD: u8 = 16;
+    /// evio extension: unplug a virtual display (u32 scanout) -> i32 status.
+    pub const DISPLAY_REMOVE: u8 = 17;
+    /// evio extension: sound quality (u32 rate_hz, u32 bits, u32 channels) -> i32 status.
+    pub const SND_PARAMS: u8 = 18;
+    /// evio extension: input report rate (u32 hz) -> i32 status.
+    pub const INPUT_RATE: u8 = 19;
 }
 
 const EVRP_MAGIC: &[u8; 4] = b"EVRP";
@@ -500,6 +510,59 @@ pub fn set_display(width: u32, height: u32) -> Result<(), String> {
     let st = c.i32()?;
     if st < 0 {
         return Err(format!("evio EVRP SET_DISPLAY: status {st}"));
+    }
+    Ok(())
+}
+
+pub fn gpu_fps(fps: u32) -> Result<(), String> {
+    let r = call(kind::GPU_FPS, &fps.to_le_bytes(), 15)?;
+    let st = Cur::new(&r).i32()?;
+    if st < 0 {
+        return Err(format!("evio EVRP GPU_FPS: status {st}"));
+    }
+    Ok(())
+}
+
+pub fn display_add(scanout: u32, width: u32, height: u32) -> Result<(), String> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&scanout.to_le_bytes());
+    p.extend_from_slice(&width.to_le_bytes());
+    p.extend_from_slice(&height.to_le_bytes());
+    let r = call(kind::DISPLAY_ADD, &p, 15)?;
+    let st = Cur::new(&r).i32()?;
+    if st < 0 {
+        return Err(format!("evio EVRP DISPLAY_ADD: status {st}"));
+    }
+    Ok(())
+}
+
+pub fn display_remove(scanout: u32) -> Result<(), String> {
+    let r = call(kind::DISPLAY_REMOVE, &scanout.to_le_bytes(), 15)?;
+    let st = Cur::new(&r).i32()?;
+    if st < 0 {
+        return Err(format!("evio EVRP DISPLAY_REMOVE: status {st}"));
+    }
+    Ok(())
+}
+
+pub fn snd_params(rate_hz: u32, bits: u32, channels: u32) -> Result<(), String> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&rate_hz.to_le_bytes());
+    p.extend_from_slice(&bits.to_le_bytes());
+    p.extend_from_slice(&channels.to_le_bytes());
+    let r = call(kind::SND_PARAMS, &p, 15)?;
+    let st = Cur::new(&r).i32()?;
+    if st < 0 {
+        return Err(format!("evio EVRP SND_PARAMS: status {st}"));
+    }
+    Ok(())
+}
+
+pub fn input_rate(hz: u32) -> Result<(), String> {
+    let r = call(kind::INPUT_RATE, &hz.to_le_bytes(), 15)?;
+    let st = Cur::new(&r).i32()?;
+    if st < 0 {
+        return Err(format!("evio EVRP INPUT_RATE: status {st}"));
     }
     Ok(())
 }

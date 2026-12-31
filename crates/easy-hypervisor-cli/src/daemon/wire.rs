@@ -120,8 +120,50 @@ pub(crate) fn evio_agent_dispatch(path: &str, body: &str, timeout_secs: u64) -> 
             evio_evrp::set_display(w, h)?;
             Ok((r#"{"ok":true}"#.to_string(), 200))
         }
+        "/gpu_fps" => {
+            let v: serde_json::Value =
+                serde_json::from_str(body).map_err(|e| format!("gpu_fps body is not JSON: {e}"))?;
+            let fps = v.get("fps").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            evio_evrp::gpu_fps(fps)?;
+            Ok((serde_json::json!({"ok":true,"fps":fps}).to_string(), 200))
+        }
+        "/display_add" => {
+            let v: serde_json::Value =
+                serde_json::from_str(body).map_err(|e| format!("display_add body is not JSON: {e}"))?;
+            let scanout = v.get("scanout").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let w = v.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let h = v.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            if w == 0 || h == 0 {
+                return Err("display_add needs width and height".into());
+            }
+            evio_evrp::display_add(scanout, w, h)?;
+            Ok((serde_json::json!({"ok":true,"scanout":scanout,"width":w,"height":h}).to_string(), 200))
+        }
+        "/display_remove" => {
+            let v: serde_json::Value =
+                serde_json::from_str(body).map_err(|e| format!("display_remove body is not JSON: {e}"))?;
+            let scanout = v.get("scanout").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            evio_evrp::display_remove(scanout)?;
+            Ok((serde_json::json!({"ok":true,"scanout":scanout}).to_string(), 200))
+        }
+        "/snd_params" => {
+            let v: serde_json::Value =
+                serde_json::from_str(body).map_err(|e| format!("snd_params body is not JSON: {e}"))?;
+            let rate = v.get("rate").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let bits = v.get("bits").and_then(|x| x.as_u64()).unwrap_or(16) as u32;
+            let channels = v.get("channels").and_then(|x| x.as_u64()).unwrap_or(2) as u32;
+            evio_evrp::snd_params(rate, bits, channels)?;
+            Ok((serde_json::json!({"ok":true,"rate":rate,"bits":bits,"channels":channels}).to_string(), 200))
+        }
+        "/input_rate" => {
+            let v: serde_json::Value =
+                serde_json::from_str(body).map_err(|e| format!("input_rate body is not JSON: {e}"))?;
+            let hz = v.get("hz").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            evio_evrp::input_rate(hz)?;
+            Ok((serde_json::json!({"ok":true,"hz":hz}).to_string(), 200))
+        }
         other => Err(format!(
-            "`agent` does not serve {other} over evio-channel; it serves /healthz, /info, /exec, /shutdown, /set_display, /list, /get, /put, /rm")),
+            "`agent` does not serve {other} over evio-channel; it serves /healthz, /info, /exec, /shutdown, /set_display, /gpu_fps, /display_add, /display_remove, /snd_params, /input_rate, /list, /get, /put, /rm")),
     }
 }
 
