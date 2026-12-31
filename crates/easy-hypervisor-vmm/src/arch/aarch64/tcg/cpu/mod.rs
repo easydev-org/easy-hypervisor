@@ -382,6 +382,14 @@ impl Aarch64 {
         // QEMU checks `cpu_test_interrupt` before reading the vector base; keep VBAR last so the
         // common (no IRQ) path is one bool load.
         if bus.gic.irq_line[self.id] && self.daif & 2 == 0 && self.sysreg(SYS_VBAR_EL1) != 0 {
+            if crate::envcfg::flag("EHYP_ARM_IRQ_TRACE") && self.pc >= 0xffff_0000_0000_0000 {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 200 {
+                    eprintln!("[irq-tr] TAKE IRQ pc={:#x} daif={:#x} el={} vbar={:#x} timer0={:x?} timer1={:x?} deadline={:#x} now={:#x}",
+                        self.pc, self.daif, self.el, self.sysreg(SYS_VBAR_EL1), self.timer[0], self.timer[1], self.timer_deadline, bus.clint.mtime);
+                }
+            }
             self.irq_exception();
             return true;
         }
@@ -716,6 +724,17 @@ impl Aarch64 {
             let enabled = ctl & 1 == 1;
             let met = now >= cval;
             let line = enabled && ctl & 2 == 0 && met;
+            if crate::envcfg::flag("EHYP_ARM_IRQ_TRACE") {
+                let was = bus.gic.irq_line[self.id];
+                if line && self.pc >= 0xffff_0000_0000_0000 {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 120 {
+                        eprintln!("[irq-tr] timer line ppi={} ctl={:#x} cval={:#x} now={:#x} pc={:#x} daif={:#x} irq_line={} gic_en={:#x} igrpen={:#x} dctl={:#x}",
+                            ppi, ctl, cval, now, self.pc, self.daif, was, bus.gic.cpu_enable_bits(self.id), bus.gic.icc_igrpen1_bits(self.id), bus.gic.d_ctl_v3_bits());
+                    }
+                }
+            }
             bus.gic.set_ppi(self.id, ppi, line);
             if enabled && !met {
                 deadline = deadline.min(cval);
@@ -831,6 +850,11 @@ impl Aarch64 {
             SYS_CNTP_CTL | SYS_CNTV_CTL => {
                 let k = (key == SYS_CNTV_CTL) as usize;
                 self.timer[k].0 = v & 3;
+                if crate::envcfg::flag("EHYP_ARM_IRQ_TRACE") && self.pc >= 0xffff_0000_0000_0000 {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 120 { eprintln!("[irq-tr] WR {}_CTL={:#x} pc={:#x} now={:#x} daif={:#x}", if k==0 {"CNTP"} else {"CNTV"}, v, self.pc, bus.clint.mtime, self.daif); }
+                }
                 self.update_timers(bus);
             }
             SYS_CNTP_CVAL | SYS_CNTV_CVAL => {
@@ -1880,9 +1904,9 @@ impl Aarch64 {
             let pcm = self.pc;
             let mask = crate::envcfg::get("EHYP_ARM_TRAP_PC_MASK")
                 .and_then(|m| u64::from_str_radix(m.trim().trim_start_matches("0x"), 16).ok())
-                .unwrap_or(0x1f_ffff);
-            let val = u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).unwrap_or(0);
-            if pcm & mask == val && pcm >= 0xffff_0000_0000_0000 {
+                .unwrap_or(0xfff);
+            let vals: Vec<u64> = t.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect();
+            if pcm >= 0xffff_0000_0000_0000 && vals.iter().any(|&v| pcm & mask == v) {
                 let word_ok = match crate::envcfg::get("EHYP_ARM_TRAP_PC_WORD") {
                     Some(w) => u64::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok()
                         .map(|want| self.debug_read_va(bus, pcm) == Some(want as u32)).unwrap_or(false),
@@ -1891,7 +1915,7 @@ impl Aarch64 {
                 if word_ok {
                     static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let max = crate::envcfg::get("EHYP_ARM_TRAP_PC_MAX").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
+                    let max = crate::envcfg::get("EHYP_ARM_TRAP_PC_MAX").and_then(|v| v.parse::<u64>().ok()).unwrap_or(8);
                     let _ = &bus;
                     eprintln!("[trap-jit] #{} pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x} x9={:#x} x10={:#x} x11={:#x} x12={:#x} x13={:#x} x14={:#x} x15={:#x} x19={:#x} sp={:#x} x30={:#x} daif={:#x} esr={:#x} far={:#x} elr={:#x} spsr={:#x}",
                         n, pcm, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7], self.x[8], self.x[9], self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15], self.x[19], self.sp, self.x[30], self.daif,

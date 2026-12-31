@@ -770,6 +770,10 @@ impl Gic {
         self.update_all();
     }
 
+    pub fn cpu_enable_bits(&self, cpu: usize) -> u32 { self.cpu[cpu.min(self.ncpu - 1)].enable }
+    pub fn icc_igrpen1_bits(&self, cpu: usize) -> u32 { self.icc_igrpen1[cpu.min(self.ncpu - 1)] }
+    pub fn d_ctl_v3_bits(&self) -> u32 { self.d_ctl_v3 }
+
     /// Drive a per-CPU peripheral interrupt line (PPI 16..32: the architected timers).
     pub fn set_ppi(&mut self, cpu: usize, id: u32, level: bool) {
         let bit = 1u32 << id;
