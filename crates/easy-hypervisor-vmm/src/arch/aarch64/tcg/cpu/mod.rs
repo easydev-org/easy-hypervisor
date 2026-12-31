@@ -778,10 +778,13 @@ impl Aarch64 {
                 self.flush_tlb_impl();
             }
             SYS_TCR_EL1 => {
-                let v = if crate::envcfg::flag("EHYP_ARM_FORCE_TCR") {
-                    crate::envcfg::get("EHYP_ARM_FORCE_TCR")
-                        .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
-                        .unwrap_or(v)
+                // Diagnostic: EHYP_ARM_FORCE_TCR=orig:new (hex) substitutes the TCR_EL1 value only when
+                // the guest writes `orig` (keeps AAVMF's other TCR settings intact).
+                let v = if let Some(spec) = crate::envcfg::get("EHYP_ARM_FORCE_TCR") {
+                    let mut it = spec.split(':');
+                    let orig = it.next().and_then(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok());
+                    let newv = it.next().and_then(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok());
+                    match (orig, newv) { (Some(o), Some(n)) if v == o => n, _ => v }
                 } else { v };
                 self.tcr = v;
                 if crate::envcfg::flag("EHYP_ARM_TCR_TRACE") {
