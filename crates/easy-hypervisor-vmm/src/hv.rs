@@ -253,6 +253,13 @@ pub trait Vm: Send + Sync {
     fn init_irqchip(&self, _cfg: &IrqchipConfig) -> Result<(), HvError> {
         Err(HvError::Unavailable("init_irqchip".into()))
     }
+    /// Reset the in-kernel interrupt controller (PIC master/slave, IOAPIC) and in-kernel PIT to
+    /// their power-on state on a guest-requested warm reset (0xCF9). Mirrors qemu's
+    /// kvm_ioapic_reset / kvm_pit_reset: under kernel-irqchip the kernel owns the IOAPIC/PIC/PIT
+    /// and ignores the userspace models, so without this the previous OS's PIC/IOAPIC/PIT
+    /// programming (redirects, pending IRR bits, PIT mode/count) survives the reset and the
+    /// re-booted firmware can sit with no timer interrupt. Default: no-op (no in-kernel irqchip).
+    fn reset_irqchip(&self) -> Result<(), HvError> { Ok(()) }
     /// Whether the backend can deliver an x86 TSC-deadline timer (CPUID leaf 1 ECX bit 24).
     fn tsc_deadline_timer(&self) -> bool { false }
     /// Whether the machine must run the userspace PIC/IOAPIC/PIT models (backends without an

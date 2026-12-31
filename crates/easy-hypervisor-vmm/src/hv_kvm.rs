@@ -535,6 +535,58 @@ impl Vm for KvmVm {
             > 0
     }
 
+    fn reset_irqchip(&self) -> Result<(), HvError> {
+        let vm = &self.inner.vm;
+        // 1) IOAPIC -> power-on: id 0, ioregsel 0, irr 0, every redirection entry masked
+        //    (bit 16 = mask), base address kept as KVM reported it.
+        let mut c: kvm_bindings::kvm_irqchip = Default::default();
+        c.chip_id = kvm_bindings::KVM_IRQCHIP_IOAPIC;
+        if let Err(e) = vm.get_irqchip(&mut c) {
+            tracing::debug!(err = %e, "reset_irqchip: GET_IRQCHIP(IOAPIC) failed");
+            return Ok(());
+        }
+        // SAFETY: chip_id is IOAPIC, so the union holds a kvm_ioapic_state.
+        unsafe {
+            let io = &mut c.chip.ioapic;
+            io.id = 0;
+            io.ioregsel = 0;
+            io.irr = 0;
+            for i in 0..24usize {
+                io.redirtbl[i].bits = 1u64 << 16;
+            }
+        }
+        if let Err(e) = vm.set_irqchip(&c) {
+            tracing::warn!(err = %e, "reset_irqchip: SET_IRQCHIP(IOAPIC) failed");
+        }
+        // 2) PIC master/slave -> zeroed (imr=0, irr=0, isr=0, init_state=0, elcr 0), qemu
+        //    pic_reset_common.
+        for chip_id in [kvm_bindings::KVM_IRQCHIP_PIC_MASTER, kvm_bindings::KVM_IRQCHIP_PIC_SLAVE] {
+            let mut p: kvm_bindings::kvm_irqchip = Default::default();
+            p.chip_id = chip_id;
+            // SAFETY: chip_id is PIC_*, so the union holds a kvm_pic_state.
+            unsafe {
+                p.chip.pic = kvm_bindings::kvm_pic_state::default();
+                p.chip.pic.elcr_mask = 0xff;
+            }
+            if let Err(e) = vm.set_irqchip(&p) {
+                tracing::debug!(err = %e, chip = chip_id, "reset_irqchip: SET_IRQCHIP(PIC) failed");
+            }
+        }
+        // 3) in-kernel PIT -> power-on (qemu pit_reset_common): mode 3 square wave, count 0x10000,
+        //    gate open on channels 0/1 and closed on channel 2. Keep the flags (speaker).
+        let mut pit = vm.get_pit2().unwrap_or_default();
+        for (i, ch) in pit.channels.iter_mut().enumerate() {
+            *ch = kvm_bindings::kvm_pit_channel_state::default();
+            ch.count = 0x10000;
+            ch.mode = 3;
+            ch.gate = if i != 2 { 1 } else { 0 };
+        }
+        if let Err(e) = vm.set_pit2(&pit) {
+            tracing::warn!(err = %e, "reset_irqchip: SET_PIT2 failed");
+        }
+        Ok(())
+    }
+
     fn init_irqchip(&self, cfg: &crate::hv::IrqchipConfig) -> Result<(), HvError> {
         let vm = &self.inner.vm;
         // Order: identity map + real-mode TSS BEFORE split-irqchip (qemu/CH order).

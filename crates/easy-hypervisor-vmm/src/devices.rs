@@ -1302,6 +1302,21 @@ impl Devices {
         tracing::info!("device reset: PCI devices + PIT + IOAPIC + i8042 reset to power-on state");
     }
 
+    /// Reset the in-kernel irqchip/PIT to power-on on a guest-requested warm reset (0xCF9).
+    /// Under kernel-irqchip the kernel owns the IOAPIC/PIC/PIT; the userspace `reset_devices`
+    /// above resets models that are not consulted in that mode, so the previous OS's timer/IRQ
+    /// programming otherwise survives into the re-booted firmware (qemu resets the in-kernel
+    /// IOAPIC/PIT through KVM_SET_IRQCHIP/SET_PIT2 on a machine reset). Skips split-irqchip
+    /// (where the userspace models above ARE the irqchip).
+    pub(crate) fn reset_kernel_irqchip(&self, ctx: &DevCtx) {
+        if ctx.split_irqchip {
+            return;
+        }
+        if let Err(e) = ctx.vm.reset_irqchip() {
+            tracing::debug!(err = %e, "device reset: in-kernel irqchip reset unavailable");
+        }
+    }
+
     /// Drive the 8259 PIC ISA IRQ line `irq` to `high` (already OR-ed over every PIRQ mapped to it by
     /// `PIRQx_ROUT`). qemu's ich9_lpc_update_pic/piix_set_irq_pic; in kernel-irqchip mode the KVM
     /// GSI route `(i, PIC_MASTER/SLAVE, i)` puts the level on the PIC as well as the IOAPIC (GSI 2 is
@@ -1325,6 +1340,7 @@ impl Devices {
         // (virtio queues/ISR/MSI, PIT, IOAPIC, i8042) exactly once so the post-reboot boot is clean.
         if ctx.ctl.device_reset_pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.reset_devices();
+            self.reset_kernel_irqchip(ctx);
             self.unregister_vhost_ioevents(ctx);
             self.clear_direct_irqs(ctx);
         }
