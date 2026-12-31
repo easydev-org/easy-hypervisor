@@ -869,15 +869,20 @@ impl PciDeviceInfo for VirtioPciNet {
     fn notify_queue_dma(&mut self, qidx: u32, mem: &crate::virtio_iommu::DmaView<'_>) {
         // Called from the dedicated net worker thread for a TX/control queue kick that KVM
         // delivered through an ioeventfd (no vCPU exit).
-        self.handle_notify(qidx as usize, mem);
-        // If this queue's completion interrupt is offloaded to a direct irqfd, signal it now from
-        // the worker so KVM injects the MSI-X vector without waiting for the run loop. A TX notify
-        // can also advance the paired RX queue (loopback/reply delivery) whose vector is not
-        // offloaded, so keep any MSI queued for those and only drop the offloaded queue's own.
+        let q = qidx as usize;
+        let before = self.core.queues.get(q).map(|qq| qq.indices().1);
+        self.handle_notify(q, mem);
+        let after = self.core.queues.get(q).map(|qq| qq.indices().1);
+        // If this queue's completion interrupt is offloaded to a direct irqfd, signal it from the
+        // worker so KVM injects the MSI-X vector without waiting for the run loop — but only when
+        // the queue's used ring actually advanced (virtio 1.2 4.1.5.1: an interrupt must only be
+        // raised for a queue whose used ring was updated; otherwise a TX with no available
+        // descriptors would inject a spurious MSI).
         #[cfg(unix)]
         {
-            let q = qidx as usize;
-            if q < self.direct_irq_fds.len()
+            let advanced = before != after;
+            if advanced
+                && q < self.direct_irq_fds.len()
                 && self.direct.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << q) != 0
             {
                 if let Some(efd) = self.direct_irq_fds[q].as_ref() {
