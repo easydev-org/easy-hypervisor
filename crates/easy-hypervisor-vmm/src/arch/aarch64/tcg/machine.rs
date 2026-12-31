@@ -535,6 +535,59 @@ impl TcgVcpu {
 
         // 3) Execute a quantum.
         const QUANTUM: u64 = 2048;
+        // Diagnostic: EHYP_ARM_TRAP_PC_MOD=0xNNNNN (hex) — if (pc & mask)==val for mask given by
+        // EHYP_ARM_TRAP_PC_MASK (default 0x1fffff), print registers and exit. Useful to catch a
+        // function entry in a KASLR-shifted kernel (e.g. KeBugCheck2 at RVA 0x25ba70).
+        if let Some(t) = crate::envcfg::get("EHYP_ARM_TRAP_PC_MOD") {
+            let pcm = self.cpu.pc();
+            let mask = crate::envcfg::get("EHYP_ARM_TRAP_PC_MASK")
+                .and_then(|m| u64::from_str_radix(m.trim().trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0x1f_ffff);
+            let val = u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+            let word_ok = match crate::envcfg::get("EHYP_ARM_TRAP_PC_WORD") {
+                Some(w) => u64::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok()
+                    .map(|want| self.cpu.debug_read_va(&mut self.bus, pcm) == Some(want as u32)).unwrap_or(false),
+                None => true,
+            };
+            if pcm & mask == val && pcm >= 0xffff_0000_0000_0000 && word_ok {
+                static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let max = crate::envcfg::get("EHYP_ARM_TRAP_PC_MAX").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
+                eprintln!("[trap] #{} pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x} x9={:#x} x10={:#x} x11={:#x} x12={:#x} x13={:#x} x14={:#x} x15={:#x} x16={:#x} x17={:#x} x19={:#x} x20={:#x} sp={:#x} x30={:#x} daif={:#x}",
+                    n, pcm, self.cpu.reg(0), self.cpu.reg(1), self.cpu.reg(2), self.cpu.reg(3), self.cpu.reg(4),
+                    self.cpu.reg(5), self.cpu.reg(6), self.cpu.reg(7), self.cpu.reg(8), self.cpu.reg(9), self.cpu.reg(10), self.cpu.reg(11), self.cpu.reg(12), self.cpu.reg(13), self.cpu.reg(14), self.cpu.reg(15), self.cpu.reg(16), self.cpu.reg(17), self.cpu.reg(19), self.cpu.reg(20), self.cpu.sp(), self.cpu.reg(30), self.cpu.daif);
+                if n + 1 >= max { std::process::exit(0); }
+            }
+        }
+        // Diagnostics: EHYP_ARM_PC_RING (in the TCG VMM loop) records the last N sampled quanta
+        // (pc, daif, x0, x1, x30) and dumps them when the CPU is stuck in a `b .` self-loop with
+        // DAIF masked (a panic/halt loop such as xHalHaltSystem), then exits.
+        if crate::envcfg::get("EHYP_ARM_PC_RING").is_some() {
+            use std::sync::Mutex;
+            static RING: Mutex<Option<std::collections::VecDeque<(u64, u64, u64, u64, u64, u64)>>> = Mutex::new(None);
+            static STUCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let pc = self.cpu.pc();
+            let daif = self.cpu.daif;
+            let mut g = RING.lock().unwrap_or_else(|e| e.into_inner());
+            let q = g.get_or_insert_with(|| std::collections::VecDeque::with_capacity(4096));
+            if q.len() >= 4096 { q.pop_front(); }
+            q.push_back((pc, daif as u64, self.cpu.reg(0), self.cpu.reg(1), self.cpu.reg(30), self.bus.clint.mtime));
+            let mut stuck = 0u64;
+            if daif & 7 == 7 {
+                if let Some(w) = self.cpu.debug_read_va(&mut self.bus, pc) {
+                    if w == 0x1400_0000 {
+                        stuck = STUCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    }
+                }
+            }
+            if stuck >= 64 {
+                eprintln!("[pc-ring] stuck in `b .` at pc={:#x} daif={:#x}; dumping {} ring entries:", pc, daif, q.len());
+                for (i, e) in q.iter().enumerate() {
+                    eprintln!("[pc-ring] {:4} pc={:#x} daif={:#x} x0={:#x} x1={:#x} x30={:#x} mtime={}", i, e.0, e.1, e.2, e.3, e.4, e.5);
+                }
+                std::process::exit(0);
+            }
+        }
         if let Some(n) = crate::envcfg::get("EHYP_ARM_PC_SAMPLE").and_then(|v| v.parse::<u64>().ok()) {
             static NQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let q = NQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -544,12 +597,25 @@ impl TcgVcpu {
                     let pc = self.cpu.pc();
                     let mut words = Vec::new();
                     for i in 0..10u64 {
-                        match self.bus.read(pc + i * 4, 4) {
-                            Ok(v) => words.push(v as u32),
-                            Err(_) => break,
+                        match self.cpu.debug_read_va(&mut self.bus, pc + i * 4) {
+                            Some(v) => words.push(v),
+                            None => break,
                         }
                     }
                     eprintln!("[arm-pc] code @{:#x}: {:08x?}", pc, words);
+                    if let Some(t) = crate::envcfg::get("EHYP_ARM_PC_TRACE_INSN") {
+                        // hex list of PCs: dump registers around each hit, with cap
+                        static HC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = HC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 40 && t.split(',').any(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok() == Some(pc)) {
+                            eprintln!("[arm-pc] TRACE pc={:#x} x0..7={:x?} x8..15={:x?} x16..21={:x?} x22..27={:x?} sp={:#x} x30={:#x} daif={:#x}", pc,
+                                (0..8).map(|r| self.cpu.reg(r)).collect::<Vec<_>>(),
+                                (8..16).map(|r| self.cpu.reg(r)).collect::<Vec<_>>(),
+                                (16..22).map(|r| self.cpu.reg(r)).collect::<Vec<_>>(),
+                                (22..28).map(|r| self.cpu.reg(r)).collect::<Vec<_>>(),
+                                self.cpu.sp(), self.cpu.reg(30), self.cpu.daif);
+                        }
+                    }
                     eprintln!("[arm-pc] regs: x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x}", self.cpu.reg(2), self.cpu.reg(3), self.cpu.reg(4), self.cpu.reg(5), self.cpu.reg(6), self.cpu.reg(7), self.cpu.reg(8));
                 }
             }

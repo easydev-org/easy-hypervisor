@@ -572,6 +572,12 @@ impl Aarch64 {
     pub fn sp(&self) -> u64 {
         self.sp
     }
+    /// Diagnostic: read a small word from guest virtual address `va` using the current EL1
+    /// translation (for sampling code at kernel VAs that the dumper cannot reach physically).
+    pub fn debug_read_va(&mut self, bus: &mut Bus, va: u64) -> Option<u32> {
+        let pa = self.translate(bus, va & !3, super::cpu::mmu::Access::Read, false).ok()?;
+        bus.read(pa, 4).ok().map(|v| v as u32)
+    }
     pub fn set_sp(&mut self, v: u64) {
         self.sp = v;
     }
@@ -1119,6 +1125,23 @@ impl Aarch64 {
             let q = g.get_or_insert_with(|| std::collections::VecDeque::with_capacity(256));
             if q.len() >= 256 { q.pop_front(); }
             q.push_back((self.pc, self.x[30], self.x[0], self.x[1], self.x[2], self.x[3]));
+            // EHYP_ARM_PC_RING_KERNEL=<addr>: dump+exit once pc reaches the given address (e.g. a
+            // bugcheck halt loop), showing the last 256 interpreter PCs with x0/x2/x3/x30.
+            if let Some(k) = crate::envcfg::get("EHYP_ARM_PC_RING_KERNEL") {
+                // `b .` (0x14000000) at the current PC with DAIF masked = panic/halt tight loop.
+                let self_loop = self.daif & 0x7 == 0x7 && self.last_insn == 0x1400_0000;
+                let want = u64::from_str_radix(k.trim().trim_start_matches("0x"), 16).ok();
+                if (want == Some(self.pc) || (want.is_none() && self_loop)) && !q.is_empty() {
+                    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!("[pc-ring] hit kernel halt {:#x}; last {} pcs:", self.pc, q.len());
+                        for (i, e) in q.iter().enumerate() {
+                            eprintln!("[pc-ring] {:3} pc={:#x} x0={:#x} x30={:#x} x1={:#x} x2={:#x} x3={:#x}", i, e.0, e.2, e.1, e.3, e.4, e.5);
+                        }
+                        std::process::exit(0);
+                    }
+                }
+            }
         }
         let pc = self.pc;
         let i = self.fetch(bus)?;
@@ -1778,6 +1801,32 @@ impl Aarch64 {
         use super::jit::{JitCtx, EXIT_INTERP};
         if self.jit_disabled() || self.pc & 3 != 0 {
             return None;
+        }
+        // Diagnostic: EHYP_ARM_TRAP_PC_MOD/MASK/WORD/MAX — breakpoint at a KASLR-independent
+        // kernel function entry (checked at every JIT block start, i.e. every taken branch).
+        if let Some(t) = crate::envcfg::get("EHYP_ARM_TRAP_PC_MOD") {
+            let pcm = self.pc;
+            let mask = crate::envcfg::get("EHYP_ARM_TRAP_PC_MASK")
+                .and_then(|m| u64::from_str_radix(m.trim().trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0x1f_ffff);
+            let val = u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+            if pcm & mask == val && pcm >= 0xffff_0000_0000_0000 {
+                let word_ok = match crate::envcfg::get("EHYP_ARM_TRAP_PC_WORD") {
+                    Some(w) => u64::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok()
+                        .map(|want| self.debug_read_va(bus, pcm) == Some(want as u32)).unwrap_or(false),
+                    None => true,
+                };
+                if word_ok {
+                    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let max = crate::envcfg::get("EHYP_ARM_TRAP_PC_MAX").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
+                    let _ = &bus;
+                    eprintln!("[trap-jit] #{} pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x} x9={:#x} x10={:#x} x11={:#x} x12={:#x} x13={:#x} x14={:#x} x15={:#x} x19={:#x} sp={:#x} x30={:#x} daif={:#x} esr={:#x} far={:#x} elr={:#x} spsr={:#x}",
+                        n, pcm, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7], self.x[8], self.x[9], self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15], self.x[19], self.sp, self.x[30], self.daif,
+                        self.sysreg(sr(3, 0, 5, 2, 0)), self.sysreg(sr(3, 0, 6, 0, 0)), self.sysreg(sr(3, 0, 4, 0, 1)), self.sysreg(sr(3, 0, 4, 0, 0)));
+                    if n + 1 >= max { std::process::exit(0); }
+                }
+            }
         }
 
         if !self.jit_block(bus) {
