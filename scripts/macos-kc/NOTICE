@@ -1,0 +1,17 @@
+kc-tools (kc-builder / prelink-builder) — vendored for the OpenCore-less macOS boot flow
+=====================================================================================
+
+Source: PureDarwin kc-tools (https://github.com/PureDarwin/kc-tools, BSD-3-Clause,
+Copyright (c) 2026 Vali0004), with the evio/aux-KC additions from the kido-sh/darwin
+fork plus two easy-hypervisor fixes:
+
+  - lib/linker.c: extract kernel symbols from every MH_FILESET sub-image of a boot
+    kernel collection (not just the outer header) and apply x86_64 MH_KEXT_BUNDLE
+    LC_DYSYMTAB external/local relocations (macOS evcore.kext is an MH_KEXT_BUNDLE).
+  - src/fileset.c: merge the newly linked kexts' _PrelinkInfoDictionary entries into
+    the stock first __PRELINK_INFO segment. XNU's x86_64 loader only reads that one;
+    kc-tools otherwise emits a second __PRELINK_INFO after __PRELINK_TEXT which XNU
+    never looks at, so a kext linked in by kc-builder silently never loaded.
+
+Used by scripts/macos-ocless-bootkc.sh to prelink evcore.kext into a stock macOS
+BootKernelExtensions.kc (no OpenCore, no KDK / kmutil needed).
