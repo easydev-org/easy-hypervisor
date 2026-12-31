@@ -344,6 +344,14 @@ impl Ring {
     /// touch the device cursors. Returns an empty Vec if the table cannot be read.
     fn walk_chain<M: GuestMem>(&self, mem: &M, head: u16) -> Vec<Desc> {
         let mut out = Vec::new();
+        self.walk_chain_into(mem, head, &mut out);
+        out
+    }
+
+    /// walk_chain writing into an existing Vec (caller clears it first): the hot path
+    /// (collect_avail_reuse / drain_limited) reuses the chain buffers so per-request walking
+    /// does no heap allocation.
+    fn walk_chain_into<M: GuestMem>(&self, mem: &M, head: u16, out: &mut Vec<Desc>) {
         let qsize = self.qsize();
         let mut desc_table = self.desc;
         let mut queue_size = qsize;
@@ -383,8 +391,6 @@ impl Ring {
                 ttl = 0;
             }
         }
-        out
-
     }
 
     /// Packed ring: true when the descriptor slot at `(slot, wrap)` is available to the device
@@ -785,13 +791,14 @@ impl Ring {
         for _ in 0..pending {
             let Some(head) = self.avail_head(mem, self.next_avail) else { break };
             self.next_avail = self.next_avail.wrapping_add(1);
-            let chain = self.walk_chain(mem, head);
             if n < out.len() {
                 out[n].0 = head;
                 out[n].1.clear();
-                out[n].1.extend_from_slice(&chain);
+                self.walk_chain_into(mem, head, &mut out[n].1);
             } else {
-                out.push((head, chain));
+                let mut v = Vec::with_capacity(4);
+                self.walk_chain_into(mem, head, &mut v);
+                out.push((head, v));
             }
             n += 1;
         }
