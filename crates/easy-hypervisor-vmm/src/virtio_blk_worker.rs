@@ -806,6 +806,19 @@ fn worker_main(
         }
 
         let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
+        // Deliver the completion interrupt right after reaping, BEFORE the next
+        // submit/reap pass: with a deep queue the guest keeps the avail ring non-empty, so
+        // waiting for the ring-empty tail (below) delayed the IRQ until the whole burst
+        // drained, adding latency to every completion. Write the direct irqfd now when a
+        // direct irqfd is installed (the KVM write both raises the MSI and wakes the vCPU).
+        if posted {
+            let direct = shared.direct_irq_fd.load(Ordering::Acquire);
+            if direct >= 0 {
+                let one = 1u64.to_ne_bytes();
+                // SAFETY: direct is a live eventfd owned by the VMM; 8-byte eventfd protocol.
+                let _r = unsafe { libc::write(direct, one.as_ptr() as *const _, 8) };
+            }
+        }
         // Deep queue: if more requests were just submitted and the guest may have posted more,
         // reap what is ready and submit again WITHOUT blocking in submit_and_wait(1) — blocking
         // there waits for >=1 completion and serialises a qd8 batch. Only block when the avail
