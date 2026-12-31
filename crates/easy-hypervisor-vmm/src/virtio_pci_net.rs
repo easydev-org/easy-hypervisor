@@ -266,6 +266,18 @@ impl VirtioPciNet {
         ctrl_used = self.core.process_ctrl(mem);
     }
     tracing::debug!(idx, tx_used, rx_used, ctrl_used, "NET notify");
+    // Direct-irqfd delivery for RX: loopback/reply frames are pumped inside process_tx, so the RX
+    // queue advances even when the notify was for TX (rx_used is false). Compare against the
+    // snapshot taken before processing and write each offloaded RX queue's irqfd directly.
+    #[cfg(unix)]
+    for (p, &before) in prev_rx_all.iter().enumerate() {
+        let q = p * 2;
+        if self.core.queues[q].indices().1 != before && self.irq_offloaded(q) {
+            if let Some(efd) = self.direct_irq_fds.get(q).and_then(|e| e.as_ref()) {
+                let _ = efd.write(1);
+            }
+        }
+    }
     if self.msix.enable {
         if tx_used {
             self.raise_queue_msix_ev(tx_q, prev_tx.unwrap_or(0), mem);
@@ -933,7 +945,11 @@ impl PciDeviceInfo for VirtioPciNet {
             // Only the TX queues and the control queue are serviced by the worker thread.
             let is_tx = q % 2 == 1 && q < (self.core.queue_pairs as usize) * 2;
             let is_ctrl = q == (self.core.queue_pairs as usize) * 2;
-            if is_tx || is_ctrl {
+            // RX queues too: loopback/reply frames are delivered from process_tx (called on the
+            // TX notify path), and their completion is raised from handle_notify on the worker
+            // thread; a direct irqfd avoids the KVM_SIGNAL_MSI ioctl + kick_bsp per RX batch.
+            let is_rx = q % 2 == 0 && q < (self.core.queue_pairs as usize) * 2;
+            if is_tx || is_ctrl || is_rx {
                 out[q] = self.msix.msi_for_queue(q);
             }
         }

@@ -1036,8 +1036,16 @@ impl VirtioNetMmio {
     /// EVENT_IDX check for queue `qidx` after its used index moved `prev_used -> cur_used`:
     /// returns false when the driver suppressed interrupts until its `used_event`.
     pub(crate) fn event_idx_allows<M: GuestMem>(&self, qidx: usize, prev_used: u16, mem: &M) -> bool {
-        let _ = (qidx, prev_used, mem);
-        true
+        // Honor the driver's used_event (EVENT_IDX interrupt suppression): the driver sets
+        // used_event = last_used + 3/4 free in enable_cb_delayed, so completion interrupts are
+        // batched (QEMU: ~111 IRQs per 1000 frames). Earlier this stalled TX only because
+        // process_tx stopped after 8 drain rounds with frames pending; it now loops until the
+        // ring is drained, so honoring used_event is safe.
+        if !self.event_idx_enabled() {
+            return true;
+        }
+        let Some(q) = self.queues.get(qidx) else { return true };
+        q.should_notify_event_idx(mem, prev_used, q.indices().1)
     }
 
     /// Raise the completion interrupt for queue `qidx` honoring VIRTIO_F_EVENT_IDX when the driver
