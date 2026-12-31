@@ -1133,6 +1133,13 @@ impl MicroVm {
                 })
             }).map(|(f, b)| (Some(f), b)).unwrap_or((None, None));
             if let Some((fd_buf, fd_dir)) = fds {
+                let nq = d.pci.as_ref().and_then(|br| {
+                    br.slots.iter().find_map(|sl| {
+                        let info = sl.dev_obj.device_id();
+                        if info == 0x1042 || info == 0x1001 { Some(sl.dev_obj.blk_queue_count()) } else { None }
+                    })
+                }).unwrap_or(1).max(1);
+                for qi in 0..nq {
                 let shared = std::sync::Arc::new(crate::virtio_blk_worker::Shared {
                     geom: std::sync::Mutex::new(Default::default()),
                     used_seq: std::sync::atomic::AtomicU32::new(0),
@@ -1201,7 +1208,7 @@ impl MicroVm {
                     #[cfg(not(unix))]
                     let proc_spawned = false;
                     if !proc_spawned {
-                        let dma_view = dma_binding.map(|(ep, st)| {
+                        let dma_view = dma_binding.clone().map(|(ep, st)| {
                             crate::virtio_iommu::IommuView::new(self.memory.clone(), ep, st)
                         });
                         match crate::virtio_blk_worker::spawn_with_dma(self.memory.clone(), fd_buf, fd_dir, notify_raw, shared.clone(), -1, dma_view) {
@@ -1210,7 +1217,7 @@ impl MicroVm {
                                     for sl in br.slots.iter_mut() {
                                         let info = sl.dev_obj.device_id();
                                         if info == 0x1042 || info == 0x1001 {
-                                            sl.dev_obj.install_blk_worker(w);
+                                            sl.dev_obj.install_blk_worker(qi, w);
                                             break;
                                         }
                                     }
@@ -1220,6 +1227,7 @@ impl MicroVm {
                         }
                     }
                     std::mem::forget(notify);
+                }
                 }
             }
         }

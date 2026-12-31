@@ -57,7 +57,7 @@ pub(crate) fn device_features(sel: u32, num_queues: u16, iommu: bool, packed: bo
                 | (1u32 << VIRTIO_F_INDIRECT_DESC)
                 | (1u32 << BLK_F_DISCARD)
                 | (1u32 << BLK_F_CONFIG_WCE)
-                | if num_queues > 1 { 1u32 << 22 } else { 0 } // VIRTIO_BLK_F_MQ
+                | if num_queues > 1 { 1u32 << 12 } else { 0 } // VIRTIO_BLK_F_MQ
         }
         1 => {
             let mut w = 1u32; // VIRTIO_F_VERSION_1

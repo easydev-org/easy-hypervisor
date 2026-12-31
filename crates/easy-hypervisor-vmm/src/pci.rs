@@ -711,9 +711,13 @@ pub trait PciDeviceInfo: Send {
     fn blk_worker_fds(&self) -> Option<(crate::RawFd, Option<crate::RawFd>)> {
         None
     }
-    /// Install the dedicated block worker (PCI virtio-blk). Default: ignore.
+    /// Install the dedicated block worker for virtqueue `q` (PCI virtio-blk). Default: ignore.
     #[cfg(feature = "dev-virtio-blk")]
-    fn install_blk_worker(&mut self, _w: crate::virtio_blk_worker::BlkWorker) {}
+    fn install_blk_worker(&mut self, _q: usize, _w: crate::virtio_blk_worker::BlkWorker) {}
+    /// Number of virtqueues of a PCI virtio-blk function (for per-queue worker spawn). Default 1.
+    fn blk_queue_count(&self) -> usize {
+        1
+    }
     /// P5: install the child-process virtio-blk backend (Unix only).
     #[cfg(unix)]
     fn install_blk_proc(&mut self, _p: crate::virtio_blk_worker::BackendProc) {}

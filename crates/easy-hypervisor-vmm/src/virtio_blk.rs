@@ -410,7 +410,7 @@ impl VirtioBlkMmio {
                     | (1u32 << VIRTIO_F_INDIRECT_DESC)
                     | (1u32 << BLK_F_DISCARD)
                     | (1u32 << BLK_F_CONFIG_WCE)
-                    | if self.num_queues > 1 { 1u32 << 22 } else { 0 } // VIRTIO_BLK_F_MQ
+                    | if self.num_queues > 1 { 1u32 << 12 } else { 0 } // VIRTIO_BLK_F_MQ
             }
             // Word 1 bit 0 = VIRTIO_F_VERSION_1 (feature bit 32). A version-2 (modern) mmio transport
             // MUST offer it; MEASURED: without it the kernel refuses the device with
@@ -938,7 +938,7 @@ impl crate::virtio_mmio::DevInfo for VirtioBlkMmio {
     fn device_id(&self) -> u32 { DEVICE_ID_BLOCK }
     fn features_word(&self, sel: u32) -> u32 {
         match sel {
-            0 => (1u32<<BLK_F_SEG_MAX)|(1u32<<BLK_F_GEOMETRY)|(1u32<<BLK_F_BLK_SIZE)|(1u32<<BLK_F_FLUSH)|(1u32<<BLK_F_TOPOLOGY)|(1u32<<VIRTIO_F_INDIRECT_DESC)|(1u32<<BLK_F_DISCARD)|(1u32<<BLK_F_CONFIG_WCE) | if self.num_queues > 1 { 1u32 << 22 } else { 0 },
+            0 => (1u32<<BLK_F_SEG_MAX)|(1u32<<BLK_F_GEOMETRY)|(1u32<<BLK_F_BLK_SIZE)|(1u32<<BLK_F_FLUSH)|(1u32<<BLK_F_TOPOLOGY)|(1u32<<VIRTIO_F_INDIRECT_DESC)|(1u32<<BLK_F_DISCARD)|(1u32<<BLK_F_CONFIG_WCE) | if self.num_queues > 1 { 1u32 << 12 } else { 0 },
             1 => 1 | (1 << 2), // VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED (bit 34)
             _ => 0,
         }
