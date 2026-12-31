@@ -370,11 +370,63 @@ impl Aarch64 {
                 .and_then(|m| u64::from_str_radix(m.trim().trim_start_matches("0x"), 16).ok())
                 .unwrap_or(0xffff);
             let val = u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).unwrap_or(0);
-            if pcm & mask == val && pcm >= 0xffff_0000_0000_0000 {
+            let word_ok = match crate::envcfg::get("EHYP_ARM_TRAP_PC_WORD") {
+                Some(w) => u64::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok()
+                    .map(|want| self.debug_read_va(bus, pcm) == Some(want as u32)).unwrap_or(false),
+                None => true,
+            };
+            if pcm & mask == val && pcm >= 0xffff_0000_0000_0000 && word_ok {
                 let _ = &bus;
                 static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let max = crate::envcfg::get("EHYP_ARM_TRAP_PC_MAX").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
+                {
+                    let mut cw = Vec::new();
+                    for k in (-0x40i64..=8i64).step_by(4) {
+                        let a = (pcm as i64 + k) as u64;
+                        match self.debug_read_va(bus, a) { Some(v) => cw.push(v), None => cw.push(0) }
+                    }
+                    eprintln!("[trap-code] pc-0x40..pc+8: {:08x?}", cw);
+                    // Anchor check: which candidate kbase has the MZ/PE header at its base?
+                    for cand in [0x40d9ccu64, 0x3dd9cc, 0x20d9cc, 0x60d9cc, 0x0] {
+                        if let Some(kb) = pcm.checked_sub(cand) {
+                            let mz = self.debug_read_va(bus, kb).unwrap_or(0);
+                            eprintln!("[trap-base] cand_rva={:#x} kbase={:#x} first_word={:#010x}", cand, kb, mz);
+                        }
+                    }
+                    // Raw walk of the pc page (no TLB): first 4 words at pc-0x10
+                    let pva = pcm & !0xfff;
+                    let mut walk2 = String::new();
+                    {
+                        let tcr = self.tcr;
+                        let va_hi3 = (pcm >> 55) & 1 == 1;
+                        let tsz = if va_hi3 { (tcr >> 16) & 63 } else { tcr & 63 };
+                        let ttbr = if va_hi3 { self.ttbr1 } else { self.ttbr0 };
+                        let iasize = 64 - tsz.clamp(16, 48) as u32;
+                        let levels = (iasize - 12 + 8) / 9;
+                        let start = 4 - levels.min(4);
+                        let canon = if va_hi3 { pcm | (0xffu64 << 56) } else { pcm & 0x00ff_ffff_ffff_ffff };
+                        let start_shift = 12 + 9 * (3 - start);
+                        let tbl_bits = (iasize.saturating_sub(start_shift)).max(3);
+                        let mut table = ttbr & 0x0000_ffff_ffff_ffff & !((1u64 << tbl_bits) - 1);
+                        let mut lv = start;
+                        let mut pa = 0u64;
+                        for _ in 0..4 {
+                            let shift = 12 + 9 * (3 - lv);
+                            let mask = if lv == start { (1u64 << (iasize - shift)) - 1 } else { 0x1ff };
+                            let idx = (canon >> shift) & mask;
+                            let d = bus.read(table + idx * 8, 8).unwrap_or(0);
+                            walk2.push_str(&format!(" L{}[d={:#x}]", lv, d));
+                            if d & 1 == 0 || lv == 3 || d & 2 == 0 { break; }
+                            if lv == 3 { pa = (d & 0x0000_ffff_ffff_f000) | (pcm & 0xfff); break; }
+                            table = d & 0x0000_ffff_ffff_f000;
+                            lv += 1;
+                        }
+                        let w = bus.read(pa & !0xf, 8).ok();
+                        walk2.push_str(&format!(" pa={:#x} raw@pc-0x8..: {:?}", pa, w));
+                    }
+                    eprintln!("[trap-code-raw]{}", walk2);
+                }
                 eprintln!("[trap-pre] #{} pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x} x8={:#x} x9={:#x} x10={:#x} x11={:#x} x12={:#x} x13={:#x} x14={:#x} x15={:#x} x19={:#x} x20={:#x} x21={:#x} x22={:#x} x23={:#x} x24={:#x} x25={:#x} x26={:#x} x27={:#x} sp={:#x} x30={:#x} daif={:#x}",
                     n, pcm, self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5], self.x[6], self.x[7], self.x[8], self.x[9], self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15], self.x[19], self.x[20], self.x[21], self.x[22], self.x[23], self.x[24], self.x[25], self.x[26], self.x[27], self.sp, self.x[30], self.daif);
                 for &r in &[19usize, 20, 21, 22, 23, 24, 25] {
@@ -397,7 +449,36 @@ impl Aarch64 {
                             // try with el0=true as well
                             let pa1 = self.translate(bus, a, super::cpu::mmu::Access::Read, true).ok();
                             let raw1 = pa1.and_then(|p| { let l = bus.read(p, 8).ok(); l });
-                            format!(" [x19+0x18] va={:#x} pa={:?} lo={:?} hi={:?} qword={:?} raw={:?} pa_el0={:?} raw_el0={:?} sctlr={:#x} tcr={:#x} el={}", a, pa, lo, hi, lo.zip(hi).map(|(l,h)| l | (h<<32)), raw, pa1, raw1, self.sctlr, self.tcr, self.el)
+                            // TLB entry for this VA as the JIT sees it
+                            let vpn = (a >> 12) as usize;
+                            let te = &self.tlb[vpn & (super::cpu::mmu::TLB_SIZE - 1)];
+                            let tlb = format!(" tlb[vpn={:#x}]={{vpn={:#x} ppn={:#x} gen={} asid={:#x} ng={} perm={:#x}}} cur_gen={} cur_asid={:#x}",
+                                vpn, te.vpn, te.ppn, te.gen, te.asid, te.ng, te.perm, self.tlb_gen, self.asid);
+                            // manual page-table walk without touching the TLB
+                            let mut walk = String::new();
+                            let va_hi2 = (a >> 55) & 1 == 1;
+                            let tcr = self.tcr;
+                            let tsz = if va_hi2 { (tcr >> 16) & 63 } else { tcr & 63 };
+                            let ttbr = if va_hi2 { self.ttbr1 } else { self.ttbr0 };
+                            let iasize = 64 - tsz.clamp(16, 48) as u32;
+                            let levels = (iasize - 12 + 8) / 9;
+                            let start = 4 - levels.min(4);
+                            let canon = if va_hi2 { a | (0xffu64 << 56) } else { a & 0x00ff_ffff_ffff_ffff };
+                            let start_shift = 12 + 9 * (3 - start);
+                            let tbl_bits = (iasize.saturating_sub(start_shift)).max(3);
+                            let mut table = ttbr & 0x0000_ffff_ffff_ffff & !((1u64 << tbl_bits) - 1);
+                            let mut lv = start;
+                            for _ in 0..4 {
+                                let shift = 12 + 9 * (3 - lv);
+                                let mask = if lv == start { (1u64 << (iasize - shift)) - 1 } else { 0x1ff };
+                                let idx = (canon >> shift) & mask;
+                                let d = bus.read(table + idx * 8, 8).unwrap_or(u64::MAX);
+                                walk.push_str(&format!(" L{}[tbl={:#x} idx={:#x} d={:#x}]", lv, table, idx, d));
+                                if d & 1 == 0 || lv == 3 || d & 2 == 0 { break; }
+                                table = d & 0x0000_ffff_ffff_f000;
+                                lv += 1;
+                            }
+                            format!(" [x19+0x18] va={:#x} pa={:?} lo={:?} hi={:?} qword={:?} raw={:?} pa_el0={:?} raw_el0={:?} sctlr={:#x} tcr={:#x} el={} ttbr0={:#x} ttbr1={:#x}{}{}", a, pa, lo, hi, lo.zip(hi).map(|(l,h)| l | (h<<32)), raw, pa1, raw1, self.sctlr, self.tcr, self.el, self.ttbr0, self.ttbr1, tlb, walk)
                         } else { String::new() };
                         eprintln!("[trap-mem] x{}= {:#x}: {:08x?}{}", r, base, w, q18);
                     }
@@ -1322,10 +1403,19 @@ impl Aarch64 {
         // element (byte bit7 / qword bit63 — the PFN page-lock bit Windows uses in
         // MiChangePageAttribute), to see who sets and who clears it.
         let topbit = 1u64 << (bits - 1);
-        if crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE") && ((old as u64 ^ (new & mask)) & topbit) != 0 {
+        // EHYP_ARM_ATOMIC_TRACE_PC: restrict trace to these low-16-bit PCs (e.g. Windows'
+        // MiChangePageAttribute PFN-lock ldsetab/ldclrl and MiUnlockPageInline ldclrl), and log
+        // every transition of the element's top bit (byte bit7 / qword bit63 = the PFN lock).
+        // EHYP_ARM_ATOMIC_TRACE_ALL=1 logs all LSE atomics (regardless of the top bit).
+        if crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE")
+            && crate::envcfg::get("EHYP_ARM_ATOMIC_TRACE_PC").map(|pcs| {
+                pcs.split(',').filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
+                    .any(|v| (self.pc & 0xffff) == v || self.pc == v)
+            }).unwrap_or(true)
+            && (crate::envcfg::flag("EHYP_ARM_ATOMIC_TRACE_ALL") || ((old as u64 ^ (new & mask)) & topbit) != 0) {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if k < 2000 {
+            if k < 20000 {
                 eprintln!("[atom] #{} pc={:#x} addr={:#x} n={} insn={:#08x} old={:#x} new={:#x} opc={} rs={} rt={}",
                     k, self.pc, addr, n, i, old, new & mask, opc, rs, rt);
             }
