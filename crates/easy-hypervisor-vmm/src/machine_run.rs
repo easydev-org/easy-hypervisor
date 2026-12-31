@@ -1295,6 +1295,88 @@ impl MicroVm {
             let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
             d.net_ioeventfds = net_efds;
         }
+        // = PCI VIRTIO-NET I/OEVENTFD WORKER (q35 virtio-net-pci TX/control queues) ===============
+        // The PCI net device exposes one kick eventfd per TX/control queue; the machine registers
+        // them lazily as KVM ioeventfds (pci_ioevent_specs -> register_vhost_ioevents once the
+        // guest programs the BAR). Here we start one worker thread per kick fd that waits on the
+        // eventfd and services the queue (TX/control) off the vCPU thread, then raises the
+        // completion MSI through the run loop's drain_pci_msi path.
+        #[cfg(unix)] {
+            let todo: Vec<(u32, crate::RawFd)> = {
+                let d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                let mut out = Vec::new();
+                if let Some(br) = d.pci.as_ref() {
+                    for slot in br.slots.iter() {
+                        let id = slot.dev_obj.device_id();
+                        if id != 0x1041 && id != 0x1000 {
+                            continue;
+                        }
+                        out.extend(slot.dev_obj.net_kick_fds());
+                    }
+                }
+                out
+            };
+            for (q, fd) in todo {
+                let dup = unsafe { libc::dup(fd) };
+                if dup < 0 {
+                    continue;
+                }
+                let devs = self.devices.clone();
+                let ctx = self.ctx.clone();
+                std::thread::Builder::new()
+                    .name(format!("ehyp-netpci-{q}"))
+                    .spawn(move || {
+                        // Eventfd kick loop with a short busy-poll after each kick: a burst of
+                        // packets (each AF_PACKET send is one TX kick) is then drained without a
+                        // futex sleep/wake per packet; when the queue goes quiet we fall back to a
+                        // blocking read. This is the same "poll then sleep" pattern used by
+                        // io_uring/vhost workers.
+                        let mut buf = [0u8; 8];
+                        let mut fd = dup;
+                        loop {
+                            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
+                            if n < 0 {
+                                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                break;
+                            }
+                            if n == 0 {
+                                break;
+                            }
+                            let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
+                            let mem = ctx.memory.clone();
+                            if let Some(br) = d.pci.as_mut() {
+                                for slot in br.slots.iter_mut() {
+                                    let id = slot.dev_obj.device_id();
+                                    if id != 0x1041 && id != 0x1000 {
+                                        continue;
+                                    }
+                                    let view = crate::virtio_iommu::DmaView::Plain(mem.as_ref());
+                                    slot.dev_obj.notify_queue_dma(q, &view);
+                                    break;
+                                }
+                            }
+                            d.drain_pci_msi(&ctx);
+                            drop(d);
+                            // Busy-poll for the next kick for up to ~30us (the guest is active in
+                            // a TX burst); poll(fd, 0) tests the eventfd without blocking.
+                            let mut spins = 0u32;
+                            while spins < 6000 {
+                                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                                let r = unsafe { libc::poll(&mut pfd, 1, 0) };
+                                if r > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                                    break;
+                                }
+                                spins += 1;
+                                std::hint::spin_loop();
+                            }
+                        }
+                        let _ = fd;
+                    })
+                    .ok();
+            }
+        }
 }
         #[cfg(unix)] {
         // = VHOST-USER MMIO KICK I/OEVENTFDS ===================================================

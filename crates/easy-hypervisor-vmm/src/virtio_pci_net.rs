@@ -74,6 +74,20 @@ pub struct VirtioPciNet {
     irq: crate::pci::IrqPolicy,
     /// virtio-iommu translation for this device (endpoint = PCI BDF, shared state).
     iommu: Option<(u32, std::sync::Arc<std::sync::Mutex<crate::virtio_iommu::IommuState>>)>,
+    /// Per-queue kick eventfds for the TX/control queues (queue index, eventfd). Registered with
+    /// KVM as ioeventfds by `register_vhost_ioevents` once the BAR is programmed, so a guest TX
+    /// notify is handled by the dedicated net worker thread instead of exiting the vCPU.
+    #[cfg(unix)]
+    kick_fds: Vec<(u32, crate::sys::EventFd)>,
+    /// MSI-X generation: bumped whenever the MSI-X table/enable/queue vectors change so the run
+    /// loop's direct-irqfd sync re-evaluates the TX/RX queues.
+    irq_gen: u64,
+    /// Queues whose completion interrupt is delivered by a direct KVM irqfd (set by the run loop).
+    direct: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Per-queue direct completion eventfd (TX queues): the net worker writes it on completion and
+    /// KVM injects the guest's MSI-X vector directly (no vCPU exit, no drain_pci_msi ioctl).
+    #[cfg(unix)]
+    direct_irq_fds: Vec<Option<crate::sys::EventFd>>,
 }
 
 /// Legacy virtio-0.9.5 I/O-port BAR size: register window (0x00..) + virtio_net_config from 0x14.
@@ -107,6 +121,15 @@ impl VirtioPciNet {
             no_msix: false,
             irq: crate::pci::IrqPolicy::default(),
             iommu: None,
+            #[cfg(unix)]
+            kick_fds: (0..(pairs as u32 * 2 + 1))
+                .filter(|q| q % 2 == 1 || *q == pairs as u32 * 2)
+                .filter_map(|q| crate::sys::EventFd::new(0).ok().map(|e| (q, e)))
+                .collect(),
+            irq_gen: 0,
+            direct: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(unix)]
+            direct_irq_fds: (0..(pairs as usize * 2 + 1)).map(|_| None).collect(),
         }
     }
 
@@ -172,6 +195,75 @@ impl VirtioPciNet {
         }
     }
 
+
+    /// Service a queue notify for queue `idx` (TX/control from the ioeventfd worker, or the
+    /// legacy exit path). Raises the MSI-X vector(s) of the queues whose used ring advanced.
+    pub(crate) fn handle_notify<M: GuestMem>(&mut self, idx: usize, mem: &M) {
+    // virtio 1.x: the value written to Queue Notify is the virtqueue index
+    // (0=receiveq, 1=transmitq, 2=controlq). Dispatch on the WRITTEN value, not on
+    // queue_sel (Linux writes the index in the notify register itself; queue_sel
+    // can be stale from the last queue_setup write). Without the controlq case the
+    // Rust-agent FileOS guests fail CTRL_MAC/CTRL_RX: Linux logs "Fail to set num of
+    // queue pairs to 1" / "Failed to disable promisc mode" and the agent never
+    // reaches 10.0.2.2:47590 (measured against qemu).
+    let n_data = (self.core.queue_pairs as usize) * 2;
+    // Track which used rings actually advanced. virtio 1.2 4.1.5.1: an interrupt MUST
+    // only be raised for a queue whose used ring was updated. Raising both vectors on
+    // every notify made Solaris vtionet self-interrupt: its RX handler notifies queue 0
+    // again, which raised RX again, spinning 128 notifies in 3 ms and never scheduling
+    // the TX queue (measured: ehyp TX notify count 0 vs qemu 41).
+    let mut tx_used = false;
+    let mut rx_used = false;
+    let mut ctrl_used = false;
+    // Capture the paired queues' used indices before processing (EVENT_IDX needs the
+    // transition prev -> cur to decide whether the driver's used_event was crossed).
+    let (tx_q, rx_q) = if idx < n_data {
+        if idx % 2 == 1 { (idx, idx - 1) } else { (idx + 1, idx) }
+    } else {
+        (usize::MAX, usize::MAX)
+    };
+    let prev_tx = if tx_q != usize::MAX { self.core.queues.get(tx_q).map(|q| q.indices().1) } else { None };
+    let _ = rx_q;
+    let prev_rx_all = self.rx_used_snapshot();
+    if idx < n_data {
+        if idx % 2 == 1 {
+            let (t, _r) = self.core.process_tx(idx / 2, mem);
+            tx_used = t;
+        } else {
+            rx_used = self.core.process_rx(idx / 2, mem);
+        }
+    } else if idx == n_data {
+        ctrl_used = self.core.process_ctrl(mem);
+    }
+    tracing::debug!(idx, tx_used, rx_used, ctrl_used, "NET notify");
+    if self.msix.enable {
+        if tx_used {
+            self.raise_queue_msix_ev(tx_q, prev_tx.unwrap_or(0), mem);
+        }
+        // Any active RX queue may have advanced (round-robin RX pump across pairs).
+        let _ = rx_used;
+        self.raise_advanced_rx_msix(&prev_rx_all, mem);
+        if ctrl_used {
+            self.raise_queue_msix(idx);
+            if self.msix.config_vector < MSIX_ENTRIES as u16 {
+                let e = self.msix.table[self.msix.config_vector as usize];
+                if !e.masked() {
+                    let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
+                    if addr != 0 {
+                        self.msix.pending.push((addr, e.msg_data));
+                    }
+                }
+            }
+        }
+    } else if self.irq.allow_intx && (tx_used || rx_used || ctrl_used) {
+        // INTx fallback (MSI-X off): set ISR bit0 + assert the level line until the
+        // guest reads the ISR window and clears it.
+        self.core.tp.interrupt_status |= 1;
+        self.core.irq_pending = true;
+        self.legacy_isr |= 1;
+        self.legacy_irq = true;
+    }
+    }
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
         let qi = (self.queue_select as usize).min(self.core.queues.len() - 1);
@@ -245,6 +337,7 @@ impl VirtioPciNet {
             CommonWrite::SetQueueMsixVector(v) => {
                 if qi < self.msix.queue_vectors.len() {
                     self.msix.queue_vectors[qi] = if (v as usize) < self.msix.table.len() { v } else { 0xffff };
+                    self.irq_gen = self.irq_gen.wrapping_add(1);
                 }
             }
             CommonWrite::SetQueueAddr { which, high, word } => {
@@ -316,6 +409,11 @@ impl VirtioPciNet {
     }
 
     fn raise_queue_msix(&mut self, queue: usize) {
+        // Direct-irqfd delivery: the worker thread already signalled the queue's completion
+        // eventfd (KVM injects the guest's MSI-X vector), so do not also queue a software MSI.
+        if self.irq_offloaded(queue) {
+            return;
+        }
         self.msix.raise_queue(queue);
     }
 
@@ -704,6 +802,7 @@ impl PciDeviceInfo for VirtioPciNet {
         if off == MSIX_CAP_AT + 3 {
             self.msix.enable = val & 0x80 != 0;
             self.msix.function_mask = val & 0x40 != 0;
+            self.irq_gen = self.irq_gen.wrapping_add(1);
         }
     }
 
@@ -743,6 +842,95 @@ impl PciDeviceInfo for VirtioPciNet {
 
     fn wants_pci_poll(&self) -> bool {
         true
+    }
+    #[cfg(unix)]
+    fn net_kick_fds(&self) -> Vec<(u32, crate::RawFd)> {
+        self.kick_fds.iter().map(|(q, e)| (*q, e.as_raw_fd())).collect()
+    }
+    fn pci_ioevent_specs(&self) -> Vec<(u8, u64, u32, crate::RawFd)> {
+        // TX/control queue notifies: guest writes u16 queue index at NOTIFY_OFF + q*4 (the
+        // notify_off_multiplier is 4), so one ioeventfd per queue at its own address.
+        #[cfg(unix)]
+        {
+            if self.legacy_mode {
+                return Vec::new();
+            }
+            let bar = self.modern_bar_index();
+            self.kick_fds
+                .iter()
+                .map(|(q, e)| (bar, pc::NOTIFY_OFF + (*q as u64) * 4, *q, e.as_raw_fd()))
+                .collect()
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
+    }
+    fn notify_queue_dma(&mut self, qidx: u32, mem: &crate::virtio_iommu::DmaView<'_>) {
+        // Called from the dedicated net worker thread for a TX/control queue kick that KVM
+        // delivered through an ioeventfd (no vCPU exit).
+        self.handle_notify(qidx as usize, mem);
+        // If this queue's completion interrupt is offloaded to a direct irqfd, signal it now from
+        // the worker so KVM injects the MSI-X vector without waiting for the run loop. A TX notify
+        // can also advance the paired RX queue (loopback/reply delivery) whose vector is not
+        // offloaded, so keep any MSI queued for those and only drop the offloaded queue's own.
+        #[cfg(unix)]
+        {
+            let q = qidx as usize;
+            if q < self.direct_irq_fds.len()
+                && self.direct.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << q) != 0
+            {
+                if let Some(efd) = self.direct_irq_fds[q].as_ref() {
+                    let _ = efd.write(1);
+                }
+            }
+        }
+    }
+    fn supports_direct_irq(&self) -> bool {
+        true
+    }
+    fn direct_irq_generation(&self) -> u64 {
+        self.irq_gen
+    }
+    fn direct_irq_targets(&self) -> Vec<Option<(u64, u32)>> {
+        let nq = self.core.queues.len();
+        let mut out = vec![None; nq];
+        for q in 0..nq {
+            // Only the TX queues and the control queue are serviced by the worker thread.
+            let is_tx = q % 2 == 1 && q < (self.core.queue_pairs as usize) * 2;
+            let is_ctrl = q == (self.core.queue_pairs as usize) * 2;
+            if is_tx || is_ctrl {
+                out[q] = self.msix.msi_for_queue(q);
+            }
+        }
+        out
+    }
+    fn set_direct_irq(&mut self, q: usize, on: bool) -> Option<crate::RawFd> {
+        #[cfg(unix)]
+        {
+            if q >= self.direct_irq_fds.len() {
+                return None;
+            }
+            if on && self.direct_irq_fds[q].is_none() {
+                self.direct_irq_fds[q] = crate::sys::EventFd::new(crate::sys::EFD_NONBLOCK).ok();
+            }
+            return self.direct_irq_fds[q].as_ref().map(|e| e.as_raw_fd());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (q, on);
+            None
+        }
+    }
+    fn irq_offloaded(&self, q: usize) -> bool {
+        self.direct.load(std::sync::atomic::Ordering::Relaxed) & (1u64 << q) != 0
+    }
+    fn set_irq_offloaded(&mut self, q: usize, active: bool) {
+        if active {
+            self.direct.fetch_or(1u64 << q, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            self.direct.fetch_and(!(1u64 << q), std::sync::atomic::Ordering::SeqCst);
+        }
     }
     fn poll_net(&mut self, mem: &crate::GuestMem) -> bool {
         self.poll_net_generic(mem)
@@ -892,6 +1080,7 @@ impl VirtioPciNet {
         }
         if bar as usize == self.msix_bar_index() as usize {
             pc::msix_bar_write(&mut self.msix.table, offset, data);
+            self.irq_gen = self.irq_gen.wrapping_add(1);
             return;
         }
         match pc::classify(offset) {
@@ -900,70 +1089,9 @@ impl VirtioPciNet {
             }
             pc::Window::Notify(_) => {
                 // virtio 1.x: the value written to Queue Notify is the virtqueue index
-                // (0=receiveq, 1=transmitq, 2=controlq). Dispatch on the WRITTEN value, not on
-                // queue_sel (Linux writes the index in the notify register itself; queue_sel
-                // can be stale from the last queue_setup write). Without the controlq case the
-                // Rust-agent FileOS guests fail CTRL_MAC/CTRL_RX: Linux logs "Fail to set num of
-                // queue pairs to 1" / "Failed to disable promisc mode" and the agent never
-                // reaches 10.0.2.2:47590 (measured against qemu).
+                // (0=receiveq, 1=transmitq, 2=controlq).
                 let idx = pc::u16_at(data) as usize;
-                let n_data = (self.core.queue_pairs as usize) * 2;
-                // Track which used rings actually advanced. virtio 1.2 4.1.5.1: an interrupt MUST
-                // only be raised for a queue whose used ring was updated. Raising both vectors on
-                // every notify made Solaris vtionet self-interrupt: its RX handler notifies queue 0
-                // again, which raised RX again, spinning 128 notifies in 3 ms and never scheduling
-                // the TX queue (measured: ehyp TX notify count 0 vs qemu 41).
-                let mut tx_used = false;
-                let mut rx_used = false;
-                let mut ctrl_used = false;
-                // Capture the paired queues' used indices before processing (EVENT_IDX needs the
-                // transition prev -> cur to decide whether the driver's used_event was crossed).
-                let (tx_q, rx_q) = if idx < n_data {
-                    if idx % 2 == 1 { (idx, idx - 1) } else { (idx + 1, idx) }
-                } else {
-                    (usize::MAX, usize::MAX)
-                };
-                let prev_tx = if tx_q != usize::MAX { self.core.queues.get(tx_q).map(|q| q.indices().1) } else { None };
-                let _ = rx_q;
-                let prev_rx_all = self.rx_used_snapshot();
-                if idx < n_data {
-                    if idx % 2 == 1 {
-                        let (t, _r) = self.core.process_tx(idx / 2, mem);
-                        tx_used = t;
-                    } else {
-                        rx_used = self.core.process_rx(idx / 2, mem);
-                    }
-                } else if idx == n_data {
-                    ctrl_used = self.core.process_ctrl(mem);
-                }
-                tracing::debug!(idx, tx_used, rx_used, ctrl_used, "NET notify");
-                if self.msix.enable {
-                    if tx_used {
-                        self.raise_queue_msix_ev(tx_q, prev_tx.unwrap_or(0), mem);
-                    }
-                    // Any active RX queue may have advanced (round-robin RX pump across pairs).
-                    let _ = rx_used;
-                    self.raise_advanced_rx_msix(&prev_rx_all, mem);
-                    if ctrl_used {
-                        self.raise_queue_msix(idx);
-                        if self.msix.config_vector < MSIX_ENTRIES as u16 {
-                            let e = self.msix.table[self.msix.config_vector as usize];
-                            if !e.masked() {
-                                let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
-                                if addr != 0 {
-                                    self.msix.pending.push((addr, e.msg_data));
-                                }
-                            }
-                        }
-                    }
-                } else if self.irq.allow_intx && (tx_used || rx_used || ctrl_used) {
-                    // INTx fallback (MSI-X off): set ISR bit0 + assert the level line until the
-                    // guest reads the ISR window and clears it.
-                    self.core.tp.interrupt_status |= 1;
-                    self.core.irq_pending = true;
-                    self.legacy_isr |= 1;
-                    self.legacy_irq = true;
-                }
+                self.handle_notify(idx, mem);
             }
             _ => {}
         }
