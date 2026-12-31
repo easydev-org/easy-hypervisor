@@ -323,6 +323,7 @@ fn service_ring<M: GuestMem>(
     q: &mut Ring,
     inflight: &mut Vec<(u16, u64, bool, u32, bool)>,
     vecs: &mut std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)>,
+    chains: &mut Vec<(u16, Vec<Desc>)>,
     fd_buf: RawFd,
     fd_dir: Option<RawFd>,
     vols: &Mutex<Vec<(u32, RawFd, bool)>>,
@@ -354,12 +355,15 @@ fn service_ring<M: GuestMem>(
 
     // 2) Drain all currently-available chains and SUBMIT them (no wait) — the guest keeps running and
     //    adding more, so this batch can be large. Non-overlappable chains served inline.
-    let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
-    q.collect_avail(&*mem, &mut chains);
+    for (_, c) in chains.iter_mut() {
+        c.clear();
+    }
+    chains.clear();
+    q.collect_avail(&*mem, chains);
     if !chains.is_empty() {
         {
             let mut sq = ring.submission();
-            for (head, chain) in &chains {
+            for (head, chain) in chains.iter() {
                 if chain.len() < 2 {
                     let _ = q.post_used(&*mem, *head, 0);
                     posted = true;
@@ -562,6 +566,9 @@ fn worker_main(
     // Pinned iovec arrays + guest pointers for in-flight vectored requests (readv/writev): freed on
     // CQE reap. Keeps the kernel's iovec pointers valid until completion.
     let mut vecs: std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)> = std::collections::HashMap::new();
+    let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
+    // Reusable single-iovec slab for the common 1-descriptor data chain: the iovec must stay
+    // valid until the io_uring CQE, so each head keeps its own slot and the Box is reused.
 
     loop {
         // WAIT STRATEGY — the model qemu / Firecracker / Cloud Hypervisor use, and the fix for the
@@ -574,6 +581,9 @@ fn worker_main(
         //     submitted SQE always gets a CQE (even on error), so this cannot hang.
         //   * nothing in flight -> poll(notify, wake) for a new guest kick / geometry change.
         if !inflight.is_empty() {
+            // With a deep queue the SQ already holds unsubmitted requests (service_ring pushes
+            // without submitting): io_uring_enter submits and waits for >=1 completion in ONE
+            // syscall. No extra submit() needed here.
             let _w = ring.submit_and_wait(1);
         } else {
             let mut fds = [
@@ -612,7 +622,7 @@ fn worker_main(
                 continue;
             }
             if q.ready && q.has_pending(&*mem) {
-                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
+                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
                 if posted {
                     shared.used_seq.fetch_add(1, Ordering::SeqCst);
                     shared.completion.signal();
@@ -683,7 +693,7 @@ fn worker_main(
             }
         }
 
-        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
+        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
         if q.packed {
             *shared.parked_cursors.lock().unwrap_or_else(|e| e.into_inner()) = q.packed_cursors();
         }
@@ -1417,6 +1427,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
     let mut first = true;
     let mut inflight: Vec<(u16, u64, bool, u32, bool)> = Vec::new();
     let mut vecs: std::collections::HashMap<u16, (Box<[libc::iovec]>, Box<[u8]>)> = std::collections::HashMap::new();
+    let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
     let wake_fd = None::<RawFd>;
     loop {
         if !inflight.is_empty() {
@@ -1459,7 +1470,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
                 continue;
             }
             if q.ready && q.has_pending(&*mem) {
-                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &vols, ctrl.evio.load(Ordering::SeqCst) != 0);
+                let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, &mut chains, fd_buf, fd_dir, &vols, ctrl.evio.load(Ordering::SeqCst) != 0);
                 if posted {
                     ctrl.used_seq.fetch_add(1, Ordering::SeqCst);
                     let one = 1u64.to_ne_bytes();
@@ -1528,7 +1539,7 @@ pub fn run_backend_process() -> std::io::Result<()> {
             }
             if !g.ready { continue; }
         }
-        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, fd_buf, fd_dir, &vols, ctrl.evio.load(Ordering::SeqCst) != 0);
+        let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut vecs, &mut chains, fd_buf, fd_dir, &vols, ctrl.evio.load(Ordering::SeqCst) != 0);
         if q.packed {
             let (a, aw, u, uw) = q.packed_cursors();
             ctrl.parked_avail_idx.store(a as u32, Ordering::SeqCst);

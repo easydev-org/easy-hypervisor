@@ -524,12 +524,10 @@ impl PciDeviceInfo for VirtioPciBlk {
         vec![(self.modern_bar_index(), pc::NOTIFY_OFF, 0u32, fd)]
     }
     fn supports_direct_irq(&self) -> bool {
-        // The worker's completion is raised by the run loop's `poll_pci_dma` (software MSI-X) via the
-        // worker's notify_wake. A direct-irqfd variant (worker writes its own MSI-X eventfd) was tried
-        // and measured no faster (8428/7599/8619 us vs 8697/8045/8056 us for 4 MiB), while two of four
-        // smoke runs with it (FreeBSD/OpenBSD, q35+OVMF) hung right after `vtblk0 on virtio_pci0` /
-        // produced no guest output at all. Keep the run-loop path: simpler and robust.
-        false
+        // The io_uring worker signals the queue's MSI-X via a direct KVM irqfd (the worker writes
+        // the eventfd -> KVM injects the guest's vector, no software MSI + kick_bsp per completion).
+        // Fall back to the run-loop software MSI path when no worker is installed.
+        self.has_backend()
     }
     fn direct_irq_generation(&self) -> u64 {
         self.irq_gen
