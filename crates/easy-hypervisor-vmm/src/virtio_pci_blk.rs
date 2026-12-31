@@ -900,6 +900,7 @@ impl VirtioPciBlk {
                 let evio = crate::virtio_core::evio_negotiated(self.driver_features);
                 for w in self.workers.iter().flatten() {
                     w.shared.evio.store(evio, std::sync::atomic::Ordering::SeqCst);
+                    w.shared.event_idx.store(self.driver_features & (1u64 << 29) != 0, std::sync::atomic::Ordering::SeqCst);
                 }
                 #[cfg(unix)]
                 if let Some(p) = self.blk_proc.as_ref() { p.set_evio(evio); }

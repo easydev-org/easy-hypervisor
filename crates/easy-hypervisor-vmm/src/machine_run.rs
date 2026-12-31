@@ -1033,6 +1033,7 @@ impl MicroVm {
                 use std::os::unix::io::AsRawFd;
                 use crate::sys::EventFd;
                 let shared = std::sync::Arc::new(crate::virtio_blk_worker::Shared {
+                    event_idx: std::sync::atomic::AtomicBool::new(false),
                     geom: std::sync::Mutex::new(Default::default()),
                     used_seq: std::sync::atomic::AtomicU32::new(0),
                     acked_seq: std::sync::atomic::AtomicU32::new(0),
@@ -1141,6 +1142,7 @@ impl MicroVm {
                 }).unwrap_or(1).max(1);
                 for qi in 0..nq {
                 let shared = std::sync::Arc::new(crate::virtio_blk_worker::Shared {
+                    event_idx: std::sync::atomic::AtomicBool::new(false),
                     geom: std::sync::Mutex::new(Default::default()),
                     used_seq: std::sync::atomic::AtomicU32::new(0),
                     acked_seq: std::sync::atomic::AtomicU32::new(0),

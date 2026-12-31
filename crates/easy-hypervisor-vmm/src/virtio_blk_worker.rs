@@ -128,6 +128,9 @@ pub struct Shared {
     /// True once the guest driver negotiated the evio-managed feature bit: a non-zero `reserved`
     /// volume id must then resolve even when no evio volume is attached (VOLUME_REMOVE -> IOERR).
     pub evio: std::sync::atomic::AtomicBool,
+    /// True once the guest negotiated VIRTIO_F_EVENT_IDX for the blk queue (completion irqfd is
+    /// then gated by used_event in the worker).
+    pub event_idx: std::sync::atomic::AtomicBool,
 }
 
 pub struct BlkWorker {
@@ -807,15 +810,22 @@ fn worker_main(
             }
         }
 
+        let prev_used = q.indices().1;
         let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
         // Deliver the completion interrupt right after reaping, BEFORE the next
-        // submit/reap pass: with a deep queue the guest keeps the avail ring non-empty, so
-        // waiting for the ring-empty tail (below) delayed the IRQ until the whole burst
-        // drained, adding latency to every completion. Write the direct irqfd now when a
-        // direct irqfd is installed (the KVM write both raises the MSI and wakes the vCPU).
+        // submit/reap pass (deep queues keep the avail ring non-empty, so waiting for the
+        // ring-empty tail delayed the IRQ until the whole burst drained). Honour the driver's
+        // EVENT_IDX used_event when the guest negotiated it (Linux sets used_event = last_used +
+        // 3/4 free in enable_cb_delayed, batching completion interrupts like QEMU ~111/1000 IOs);
+        // when the feature is not negotiated (evio drivers) deliver on every batch as before.
         if posted {
             let direct = shared.direct_irq_fd.load(Ordering::Acquire);
-            if direct >= 0 {
+            let allow = if shared.event_idx.load(Ordering::Acquire) {
+                q.should_notify_event_idx(&*mem, prev_used, q.indices().1)
+            } else {
+                true
+            };
+            if direct >= 0 && allow {
                 let one = 1u64.to_ne_bytes();
                 // SAFETY: direct is a live eventfd owned by the VMM; 8-byte eventfd protocol.
                 let _r = unsafe { libc::write(direct, one.as_ptr() as *const _, 8) };
@@ -1726,6 +1736,7 @@ mod quiesce_tests {
             parked_cursors: Mutex::new((0, true, 0, true)),
             vols: Mutex::new(Vec::new()),
             evio: std::sync::atomic::AtomicBool::new(false),
+            event_idx: std::sync::atomic::AtomicBool::new(false),
         });
         let w = BlkWorker { shared: shared.clone(), notify: None, guest_kick: -1, dma: None };
         // Simulate a snapshot restore: packed cursors set first, then geometry published.
@@ -1751,6 +1762,7 @@ mod quiesce_tests {
             parked_cursors: Mutex::new((0, true, 0, true)),
             vols: Mutex::new(Vec::new()),
             evio: std::sync::atomic::AtomicBool::new(false),
+            event_idx: std::sync::atomic::AtomicBool::new(false),
         });
         let w = BlkWorker { shared: shared.clone(), notify: None, guest_kick: -1, dma: None };
         // Without a running worker thread, quiesce times out but must still set hold.
