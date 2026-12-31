@@ -1367,12 +1367,10 @@ impl MicroVm {
                             }
                             d.drain_pci_msi(&ctx);
                             drop(d);
-                            // Do NOT busy-poll with poll(fd, 0) syscalls (up to 6000 per kick):
-                            // they burn worker CPU + syscall bandwidth and compete with the guest
-                            // vCPU on low-core hosts. A short-timed poll waits for the next kick
-                            // in the kernel without spinning; a burst still drains back-to-back.
-                            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                            let _ = unsafe { libc::poll(&mut pfd, 1, 1) };
+                            // The loop reads the kick eventfd again at the top: one blocking read
+                            // per kick (the previous poll(1ms) added an extra syscall per kick).
+                            // A burst keeps the eventfd readable so kicks drain back-to-back;
+                            // when the guest pauses the read sleeps in the kernel.
                         }
                     })
                     .ok();
