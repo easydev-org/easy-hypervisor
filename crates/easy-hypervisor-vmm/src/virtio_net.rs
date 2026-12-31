@@ -456,27 +456,33 @@ impl VirtioNetMmio {
         let tx_q = pair * 2 + 1;
         let prev_used = self.queues[tx_q].indices().1;
         let mut ring = std::mem::take(&mut self.queues[tx_q]);
+        // Reuse ONE frame buffer across the batch (frames are consumed synchronously below, so no
+        // per-frame Vec allocation). Also read descriptor bytes straight into `frame` instead of
+        // allocating a temporary per descriptor.
+        let mut frame: Vec<u8> = Vec::with_capacity(2048);
         let drained = ring.drain(mem, |_head, chain| {
             // Skip the virtio-net header (first descriptor), gather the frame body.
-            let mut frame = Vec::new();
+            frame.clear();
             for (i, d) in chain.iter().enumerate() {
-                if i == 0 {
+                let (addr, off) = if i == 0 {
                     // first descriptor holds the 12-byte header; body may follow in same buffer
-                    if d.len as usize > NET_HDR_LEN {
-                        let mut buf = vec![0u8; d.len as usize];
-                        if mem.read_bytes(d.addr, &mut buf).is_ok() {
-                            frame.extend_from_slice(&buf[NET_HDR_LEN..]);
-                        }
-                    }
+                    let start = NET_HDR_LEN.min(d.len as usize);
+                    (d.addr + start as u64, start)
+                } else {
+                    (d.addr, 0usize)
+                };
+                let n = d.len as usize - off;
+                if n == 0 {
                     continue;
                 }
-                let mut buf = vec![0u8; d.len as usize];
-                if mem.read_bytes(d.addr, &mut buf).is_ok() {
-                    frame.extend_from_slice(&buf);
-                }
+                let base = frame.len();
+                frame.resize(base + n, 0);
+                let _ = mem.read_bytes(addr, &mut frame[base..]);
             }
             if !frame.is_empty() {
-                {
+                // Debug logging args (format!/String) must be evaluated ONLY when debug is on —
+                // this was computing format!() + String per frame unconditionally.
+                if tracing::enabled!(tracing::Level::DEBUG) {
                     let et = if frame.len()>=14 { u16::from_be_bytes([frame[12],frame[13]]) } else {0};
                     let pr = if et==0x0800 && frame.len()>=24 { frame[14+9] } else {0};
                     let dp = if et==0x0800 && pr==6 && frame.len()>=38 { let ihl=((frame[14]&0xf) as usize)*4; if frame.len()>=14+ihl+4 { u16::from_be_bytes([frame[14+ihl+2],frame[14+ihl+3]]) } else {0} } else {0};
