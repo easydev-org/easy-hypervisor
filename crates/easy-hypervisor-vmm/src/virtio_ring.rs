@@ -898,7 +898,11 @@ impl Ring {
         }
         let qsize = self.qsize() as u64;
         let avail_ev = self.used + USED_RING_HEADER_SIZE + qsize * USED_ELEMENT_SIZE;
-        let _ = mem.write_bytes(avail_ev, &self.next_avail.to_le_bytes());
+        // Publish avail_event = next_avail: vring_need_event(next_avail, next_avail+1, next_avail)
+        // is true, so the driver kicks when it adds the next buffer. (Publishing a larger
+        // next_avail + K suppressed kicks until the ring filled and deadlocked the TX queue.)
+        let ev = self.next_avail;
+        let _ = mem.write_bytes(avail_ev, &ev.to_le_bytes());
     }
 
     /// Append one element to the used ring and publish the new `used.idx`.

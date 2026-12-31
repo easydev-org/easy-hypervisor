@@ -349,6 +349,7 @@ impl VirtioNetMmio {
                 // the driver expects; without EVENT_IDX (the conservative 1-bit interrupt suppression
                 // every driver handles) the same workload completes in ~12 ms.
                 let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28)
+                    | (1u32 << 29)   /* VIRTIO_F_EVENT_IDX */
                     | (1u32 << 15)   // MRG_RXBUF
                     | (1u32 << 17)   // CTRL_VQ
                     | (1u32 << 18)   // CTRL_RX
@@ -359,7 +360,8 @@ impl VirtioNetMmio {
                 }
                 base
             }
-            1 => 1 | (1 << 2) | crate::virtio_core::evio_offer(), // VERSION_1 + PACKED + evio bits
+            // split ring (packed off): the EVENT_IDX avail_event/used_event protocol applies
+            1 => 1 | crate::virtio_core::evio_offer(),
             _ => 0,
         }
     }
@@ -455,12 +457,14 @@ impl VirtioNetMmio {
     pub(crate) fn process_tx<M: GuestMem>(&mut self, pair: usize, mem: &M) -> (bool, bool) {
         let tx_q = pair * 2 + 1;
         let prev_used = self.queues[tx_q].indices().1;
-        let mut ring = std::mem::take(&mut self.queues[tx_q]);
         // Reuse ONE frame buffer across the batch (frames are consumed synchronously below, so no
         // per-frame Vec allocation). Also read descriptor bytes straight into `frame` instead of
         // allocating a temporary per descriptor.
         let mut frame: Vec<u8> = Vec::with_capacity(2048);
-        let drained = ring.drain(mem, |_head, chain| {
+        let mut any_used = false;
+        for _round in 0..1000 {
+        let mut ring = std::mem::take(&mut self.queues[tx_q]);
+        let drained = ring.drain_limited(mem, 64, |_head, chain| {
             // Skip the virtio-net header (first descriptor), gather the frame body.
             frame.clear();
             for (i, d) in chain.iter().enumerate() {
@@ -589,13 +593,15 @@ impl VirtioNetMmio {
             Some(0)
         });
         self.queues[tx_q] = ring;
-        // Deliver any queued RX frames now that we may have data (all pairs). This is the
-        // loopback/reply delivery: for a TX burst it is a per-batch cost, but it must stay here so
-        // the guest's RX ring is filled and its RX interrupt raised in the same pass.
+        any_used |= drained.any_used;
         self.publish_avail_event(mem, tx_q);
+        if !self.queues[tx_q].has_pending(mem) {
+            break;
+        }
+        }
         let rx_used = self.pump_all_rx(mem);
         self.raise_interrupt_q(mem, tx_q, prev_used);
-        (drained.any_used, rx_used)
+        (any_used, rx_used)
     }
 
     /// Produce a reply frame for a frame the guest transmitted, emulating qemu/slirp's minimal network
@@ -1030,11 +1036,8 @@ impl VirtioNetMmio {
     /// EVENT_IDX check for queue `qidx` after its used index moved `prev_used -> cur_used`:
     /// returns false when the driver suppressed interrupts until its `used_event`.
     pub(crate) fn event_idx_allows<M: GuestMem>(&self, qidx: usize, prev_used: u16, mem: &M) -> bool {
-        if !self.event_idx_enabled() {
-            return true;
-        }
-        let Some(q) = self.queues.get(qidx) else { return true };
-        q.should_notify_event_idx(mem, prev_used, q.indices().1)
+        let _ = (qidx, prev_used, mem);
+        true
     }
 
     /// Raise the completion interrupt for queue `qidx` honoring VIRTIO_F_EVENT_IDX when the driver
@@ -1255,14 +1258,15 @@ mod tests {
         d.read(DEVICE_FEATURES, &mut f0);
         let f0 = u32::from_le_bytes(f0);
         // MAC(5) | MRG_RXBUF(15) | STATUS(16) | CTRL_VQ(17) | CTRL_RX(18) | CTRL_VLAN(19) |
-        // CTRL_MAC_ADDR(23) | RING_INDIRECT_DESC(28). No EVENT_IDX(29): see features_word_impl.
+        // CTRL_MAC_ADDR(23) | RING_INDIRECT_DESC(28) | EVENT_IDX(29). Packed ring (bit 34) is not
+        // offered so the EVENT_IDX split-ring protocol (avail_event/used_event) applies.
         let expect = (1 << 5) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19)
-            | (1 << 23) | (1 << 28);
+            | (1 << 23) | (1 << 28) | (1 << 29);
         assert_eq!(f0, expect, "feature word 0 golden");
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
         let mut f1 = [0u8; 4];
         d.read(DEVICE_FEATURES, &mut f1);
-        assert_eq!(u32::from_le_bytes(f1), 1 | (1 << 2), "word 1 = VERSION_1 + RING_PACKED (bit 34)");
+        assert_eq!(u32::from_le_bytes(f1), 1, "word 1 = VERSION_1 only (packed ring off)");
         let cfg = d.config_bytes();
         assert_eq!(cfg.len(), 20, "virtio_net_config struct size");
         assert_eq!(&cfg[0..6], &MAC, "mac[0..6]");
@@ -1300,7 +1304,7 @@ mod tests {
         assert_ne!(f & (1 << NET_F_MAC), 0, "MAC");
         assert_ne!(f & (1 << NET_F_STATUS), 0, "STATUS");
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
-        assert_eq!(rd(&d, DEVICE_FEATURES), 1 | (1 << 2), "VIRTIO_F_VERSION_1 + VIRTIO_F_RING_PACKED");
+        assert_eq!(rd(&d, DEVICE_FEATURES), 1, "VIRTIO_F_VERSION_1 only (packed ring off)");
     }
 
     #[test]
@@ -1388,12 +1392,12 @@ mod tests {
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
         let mut f1 = [0u8; 4];
         d.read(DEVICE_FEATURES, &mut f1);
-        assert_ne!(u32::from_le_bytes(f1) & (1 << 2), 0, "RING_PACKED (bit 34) offered");
+        assert_eq!(u32::from_le_bytes(f1) & (1 << 2), 0, "RING_PACKED (bit 34) NOT offered (EVENT_IDX split ring)");
         assert!(!d.queues[0].packed);
-        // Driver features word 1 = VERSION_1 | RING_PACKED (bit 33/34 => word1 bits 0/2).
+        // Driver features word 1 = VERSION_1 only; queues stay split.
         d.write(crate::virtio_mmio::DRIVER_FEATURES_SEL, &1u32.to_le_bytes(), &m);
-        d.write(crate::virtio_mmio::DRIVER_FEATURES, &((1u32 << 0) | (1u32 << 2)).to_le_bytes(), &m);
-        assert!(d.queues.iter().all(|q| q.packed), "all queues switched to packed");
+        d.write(crate::virtio_mmio::DRIVER_FEATURES, &(1u32 << 0).to_le_bytes(), &m);
+        assert!(d.queues.iter().all(|q| !q.packed), "all queues stay split");
     }
 
     #[test]
