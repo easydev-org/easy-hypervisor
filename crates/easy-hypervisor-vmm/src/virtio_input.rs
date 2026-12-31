@@ -45,10 +45,10 @@ impl crate::virtio_core::VirtioDevice for VirtioInput {
         }
     }
     fn queues(&self) -> &[crate::virtio_ring::Ring] {
-        std::slice::from_ref(&self.ring)
+        &self.rings
     }
     fn queues_mut(&mut self) -> &mut [crate::virtio_ring::Ring] {
-        std::slice::from_mut(&mut self.ring)
+        &mut self.rings
     }
     fn notify<M: GuestMem>(&mut self, qidx: usize, mem: &M) -> bool {
         if qidx == 0 {
@@ -58,7 +58,7 @@ impl crate::virtio_core::VirtioDevice for VirtioInput {
         }
     }
     fn reset(&mut self) {
-        self.ring = crate::virtio_ring::Ring::new();
+        self.rings = [crate::virtio_ring::Ring::new(), crate::virtio_ring::Ring::new()];
         self.last_avail = 0;
         self.cfg_select = 0;
         self.cfg_subsel = 0;
@@ -74,7 +74,8 @@ impl crate::virtio_core::VirtioDevice for VirtioInput {
     }
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let mut w = crate::snapshot::W::new();
-        w.bytes(&self.ring.snapshot_bytes());
+        w.bytes(&self.rings[0].snapshot_bytes());
+        w.bytes(&self.rings[1].snapshot_bytes());
         w.u8(self.cfg_select);
         w.u8(self.cfg_subsel);
         w.u16(self.last_avail);
@@ -85,7 +86,9 @@ impl crate::virtio_core::VirtioDevice for VirtioInput {
     fn restore_state(&mut self, b: &[u8]) -> bool {
         let mut r = crate::snapshot::R::new(b);
         let Some(qb) = r.bytes() else { return false; };
-        if !self.ring.restore_bytes(qb) { return false; }
+        if !self.rings[0].restore_bytes(qb) { return false; }
+        let Some(sb) = r.bytes() else { return false; };
+        if !self.rings[1].restore_bytes(sb) { return false; }
         let (Some(cs), Some(csub), Some(la), Some(irq), Some(de)) =
             (r.u8(), r.u8(), r.u16(), r.bool(), r.bool()) else { return false; };
         self.cfg_select = cs;
@@ -165,7 +168,10 @@ pub struct VirtioInput {
     kind: InputKind,
     /// Shared virtio-mmio transport state (feature negotiation, queue select, status, IRQ status).
     tp: virtio_mmio::Transport,
-    pub ring: Ring,
+    /// Queue 0 = event queue, queue 1 = status queue. Both are modelled: Linux's
+    /// virtio_input driver posts status buffers on queue 1 and fails probe (-EINVAL) when
+    /// the device offers fewer than 2 queues.
+    pub rings: [Ring; 2],
     /// The driver-written config selector/subsel (virtio_input_config.select/subsel).
     cfg_select: u8,
     cfg_subsel: u8,
@@ -183,7 +189,7 @@ impl VirtioInput {
         VirtioInput {
             kind,
             tp: virtio_mmio::Transport::new(),
-            ring: Ring::new(),
+            rings: [Ring::new(), Ring::new()],
             cfg_select: 0,
             cfg_subsel: 0,
             pending: std::collections::VecDeque::new(),
@@ -195,7 +201,7 @@ impl VirtioInput {
     }
 
     pub fn read(&self, offset: u64, data: &mut [u8]) {
-        virtio_mmio::read(&self.tp, self, std::slice::from_ref(&self.ring), offset, data);
+        virtio_mmio::read(&self.tp, self, &self.rings, offset, data);
     }
 
     pub fn write<M: GuestMem>(&mut self, offset: u64, data: &[u8], mem: &M) -> bool {
@@ -204,8 +210,8 @@ impl VirtioInput {
         // write for queue 1 a no-op (the old per-device code enforced the same with `if queue_sel==0`).
         let outcome = virtio_mmio::write(
             &mut self.tp,
-            std::slice::from_mut(&mut self.ring),
-            1,
+            &mut self.rings,
+            2,
             offset,
             data,
         );
@@ -215,6 +221,7 @@ impl VirtioInput {
                     self.flush_events(mem);
                     return true;
                 }
+                // queue 1 (status): the guest posts status buffers; nothing to complete now.
                 false
             }
             virtio_mmio::WriteOutcome::InterruptAck(_) => {
@@ -225,7 +232,7 @@ impl VirtioInput {
                 false
             }
             virtio_mmio::WriteOutcome::StatusReset => {
-                self.ring = Ring::new();
+                self.rings = [Ring::new(), Ring::new()];
                 self.last_avail = 0;
                 false
             }
@@ -384,19 +391,19 @@ impl VirtioInput {
     /// Deliver pending events into guest-posted event buffers. Advances `last_avail` only for buffers
     /// we fill. Leftover empty buffers stay pending. Returns true if any used entry was posted.
     pub fn flush_events<M: GuestMem>(&mut self, mem: &M) -> bool {
-        if !self.ring.ready || self.ring.num == 0 || self.pending.is_empty() {
+        if !self.rings[0].ready || self.rings[0].num == 0 || self.pending.is_empty() {
             return false;
         }
-        let num = self.ring.num as u16;
+        let num = self.rings[0].num as u16;
         // Read avail idx.
         let mut b = [0u8; 2];
-        mem.read_bytes(self.ring.avail + 2, &mut b).ok();
+        mem.read_bytes(self.rings[0].avail + 2, &mut b).ok();
         let avail_idx = u16::from_le_bytes(b);
         let mut posted = false;
         while self.last_avail != avail_idx && !self.pending.is_empty() {
             let slot = (self.last_avail % num) as u64;
             let mut hb = [0u8; 2];
-            mem.read_bytes(self.ring.avail + 4 + slot * 2, &mut hb).ok();
+            mem.read_bytes(self.rings[0].avail + 4 + slot * 2, &mut hb).ok();
             let head = u16::from_le_bytes(hb);
             // Collect the writable descriptors of this chain.
             let chain = self.collect_chain(mem, head);
@@ -466,7 +473,7 @@ impl VirtioInput {
         let mut idx = head;
         for _ in 0..QUEUE_MAX {
             let mut b = [0u8; 16];
-            if mem.read_bytes(self.ring.desc + (idx as u64) * 16, &mut b).is_err() {
+            if mem.read_bytes(self.rings[0].desc + (idx as u64) * 16, &mut b).is_err() {
                 break;
             }
             let Some(addr) = virtio_ring::le_u64(&b, 0) else {
@@ -492,12 +499,12 @@ impl VirtioInput {
 
     fn post_used<M: GuestMem>(&mut self, mem: &M, head: u16, len: u32) {
         let mut b = [0u8; 2];
-        mem.read_bytes(self.ring.used + 2, &mut b).ok();
+        mem.read_bytes(self.rings[0].used + 2, &mut b).ok();
         let used_idx = u16::from_le_bytes(b);
-        let entry = self.ring.used + 4 + (used_idx as u64 % self.ring.num as u64) * 8;
+        let entry = self.rings[0].used + 4 + (used_idx as u64 % self.rings[0].num as u64) * 8;
         let _ = mem.write_obj(head as u32, entry);
         let _ = mem.write_obj(len, entry + 4);
-        let _ = mem.write_obj(used_idx.wrapping_add(1), self.ring.used + 2);
+        let _ = mem.write_obj(used_idx.wrapping_add(1), self.rings[0].used + 2);
     }
 }
 
@@ -526,7 +533,8 @@ impl MmioVirtio for VirtioInput {
     fn snapshot_state(&self) -> Option<Vec<u8>> {
         let mut w = crate::snapshot::W::new();
         self.tp.snapshot_into(&mut w);
-        w.bytes(&self.ring.snapshot_bytes());
+        w.bytes(&self.rings[0].snapshot_bytes());
+        w.bytes(&self.rings[1].snapshot_bytes());
         w.u8(self.cfg_select);
         w.u8(self.cfg_subsel);
         w.u16(self.last_avail);
@@ -538,7 +546,9 @@ impl MmioVirtio for VirtioInput {
         let mut r = crate::snapshot::R::new(b);
         let Some(tp) = crate::virtio_mmio::Transport::restore_from(&mut r) else { return false; };
         let Some(qb) = r.bytes() else { return false; };
-        if !self.ring.restore_bytes(qb) { return false; }
+        if !self.rings[0].restore_bytes(qb) { return false; }
+        let Some(sb) = r.bytes() else { return false; };
+        if !self.rings[1].restore_bytes(sb) { return false; }
         let (Some(cs), Some(csub), Some(la), Some(irq), Some(de)) =
             (r.u8(), r.u8(), r.u16(), r.bool(), r.bool()) else { return false; };
         self.tp = tp; self.cfg_select = cs; self.cfg_subsel = csub; self.last_avail = la;
@@ -561,11 +571,11 @@ mod tests {
     /// chained via 2 descriptors when `two_desc` is set (to exercise multi-desc fill offsets).
     fn setup(dev: &mut VirtioInput, heads: &[u16], buflen: u32, two_desc: bool) -> GuestMemoryMmap {
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
-        dev.ring.num = 8;
-        dev.ring.ready = true;
-        dev.ring.desc = DESC;
-        dev.ring.avail = AVAIL;
-        dev.ring.used = USED;
+        dev.rings[0].num = 8;
+        dev.rings[0].ready = true;
+        dev.rings[0].desc = DESC;
+        dev.rings[0].avail = AVAIL;
+        dev.rings[0].used = USED;
 
         // descriptor 0 -> BUF[0..], optionally split: desc0 -> first half, desc1 -> second half.
         let half = buflen / 2;
@@ -737,7 +747,7 @@ mod tests {
         w(&mut dev, QUEUE_DEVICE_LOW, 0x4000);
         w(&mut dev, QUEUE_READY, 1);
         assert!(
-            dev.ring.ready && dev.ring.num == 8 && dev.ring.desc == 0x2000,
+            dev.rings[0].ready && dev.rings[0].num == 8 && dev.rings[0].desc == 0x2000,
             "event queue programmed"
         );
         // queue 1 (status): different addrs + ready. Must be ignored by the event ring.
@@ -746,14 +756,14 @@ mod tests {
         w(&mut dev, QUEUE_DESC_LOW, 0x9000);
         w(&mut dev, QUEUE_READY, 1);
         assert_eq!(
-            dev.ring.num, 8,
+            dev.rings[0].num, 8,
             "status queue num must not change event num"
         );
         assert_eq!(
-            dev.ring.desc, 0x2000,
+            dev.rings[0].desc, 0x2000,
             "status queue desc must not change event desc"
         );
-        assert!(dev.ring.ready, "event queue still ready");
+        assert!(dev.rings[0].ready, "event queue still ready");
     }
 
     #[test]

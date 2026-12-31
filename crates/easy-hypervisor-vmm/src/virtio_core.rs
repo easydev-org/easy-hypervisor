@@ -1151,6 +1151,14 @@ impl<D: VirtioDevice> PciDevice<GuestMemoryMmap> for VirtioPci<D> {
                 if q < nq && self.inner.notify(q, mem) {
                     self.raise_queue(q);
                 }
+                // The notify may have queued work for a DIFFERENT queue (e.g. virtio-serial
+                // pumping control-in packets when the guest kicks control-out); raise that
+                // queue's vector too if the device reports one.
+                if let Some(pq) = self.inner.poll_queue() {
+                    if pq < nq {
+                        self.raise_queue(pq);
+                    }
+                }
             }
             pc::Window::DeviceCfg(coff) => {
                 self.inner.config_write(coff, data);

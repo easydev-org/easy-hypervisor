@@ -173,6 +173,8 @@ pub struct VirtioSerialCore {
     ctrl_out: VecDeque<Vec<u8>>,
     /// Guest posted control-in buffers? They are kept as pending writable descriptors.
     device_ready: bool,
+    /// Set when ctrl-in packets were queued: the PCI transport should raise queue 2's vector.
+    pub raise_ctrl_in: bool,
     /// P1-3 completion future fired when a host reader queues bytes for the guest.
     completion: crate::defer::EventSignal,
 }
@@ -213,6 +215,7 @@ impl VirtioSerialCore {
             rows,
             ctrl_out: VecDeque::new(),
             device_ready: false,
+            raise_ctrl_in: false,
             completion: crate::defer::EventSignal::new(),
         }
     }
@@ -239,6 +242,13 @@ impl VirtioSerialCore {
     /// Send pending control messages through guest-posted control-in buffers.
     fn pump_ctrl<M: GuestMem>(&mut self, mem: &M) -> bool {
         if self.ctrl_out.is_empty() {
+            return false;
+        }
+        // Only drain control packets once the guest has actually made the control-in queue
+        // ready (QueueReady set). Before that the ring has no buffers and drain_limited would
+        // still invoke the closure (consuming pairs from `outq`) without writing anything, so
+        // PORT_ADD/PORT_READY/name packets were lost and Linux never created /dev/vport*.
+        if !self.queues[Self::CTRL_IN].ready || self.queues[Self::CTRL_IN].num == 0 {
             return false;
         }
         let mut ring = std::mem::take(&mut self.queues[Self::CTRL_IN]);
@@ -444,7 +454,15 @@ impl VirtioDevice for VirtioSerialCore {
         match qidx {
             Self::CTRL_OUT => {
                 any |= self.process_ctrl(mem);
-                any |= self.pump_ctrl(mem);
+                let pumped = self.pump_ctrl(mem);
+                if pumped {
+                    // Control packets (PORT_ADD / PORT_NAME ...) were written into the
+                    // control-in queue (queue 2); interrupt THAT queue so the guest's
+                    // control work runs and adds the ports. Returning true here only
+                    // raises the interrupt for the queue the guest just notified (3).
+                    self.raise_ctrl_in = true;
+                }
+                any |= pumped;
             }
             Self::CTRL_IN => {
                 any |= self.pump_ctrl(mem);
@@ -497,6 +515,13 @@ impl VirtioDevice for VirtioSerialCore {
     fn needs_host_poll(&self) -> bool {
         true
     }
+    fn poll_queue(&self) -> Option<usize> {
+        if self.raise_ctrl_in {
+            Some(Self::CTRL_IN)
+        } else {
+            None
+        }
+    }
     fn poll<M: GuestMem>(&mut self, mem: &M) -> bool {
         let mut any = false;
         for i in 0..self.n_ports() {
@@ -509,7 +534,9 @@ impl VirtioDevice for VirtioSerialCore {
             let _ = n;
             any |= self.pump_in(i, mem);
         }
-        any |= self.pump_ctrl(mem);
+        let pumped = self.pump_ctrl(mem);
+        if pumped { self.raise_ctrl_in = true; }
+        any |= pumped;
         any
     }
 }
