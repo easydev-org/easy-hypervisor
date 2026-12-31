@@ -583,7 +583,9 @@ impl VirtioNetMmio {
             Some(0)
         });
         self.queues[tx_q] = ring;
-        // Try to deliver any queued RX frames now that we may have data (all pairs).
+        // Deliver any queued RX frames now that we may have data (all pairs). This is the
+        // loopback/reply delivery: for a TX burst it is a per-batch cost, but it must stay here so
+        // the guest's RX ring is filled and its RX interrupt raised in the same pass.
         self.publish_avail_event(mem, tx_q);
         let rx_used = self.pump_all_rx(mem);
         self.raise_interrupt_q(mem, tx_q, prev_used);

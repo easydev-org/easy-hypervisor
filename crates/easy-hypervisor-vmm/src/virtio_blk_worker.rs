@@ -505,7 +505,6 @@ fn service_ring<M: GuestMem>(
                 }
             }
         }
-        let _ = ring.submit();
     }
     posted
 }
@@ -698,9 +697,15 @@ fn worker_main(
         // reap what is ready and submit again WITHOUT blocking in submit_and_wait(1) — blocking
         // there waits for >=1 completion and serialises a qd8 batch. Only block when the avail
         // ring is empty (nothing more to submit) and requests are in flight.
-        if !inflight.is_empty() && q.has_pending(&*mem) {
-            let _ = ring.submit();
-            continue;
+        if !inflight.is_empty() {
+            // Submit only when service_ring actually queued new SQEs: a completion-only pass
+            // (no new guest chains) must not pay an extra io_uring_enter syscall.
+            if ring.submission().len() > 0 {
+                let _ = ring.submit();
+            }
+            if q.has_pending(&*mem) {
+                continue;
+            }
         }
         if q.packed {
             *shared.parked_cursors.lock().unwrap_or_else(|e| e.into_inner()) = q.packed_cursors();
