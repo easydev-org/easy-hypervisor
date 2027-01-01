@@ -1331,6 +1331,11 @@ impl MicroVm {
                 if dup < 0 {
                     continue;
                 }
+                // Non-blocking: the worker uses poll() then drains all accumulated kicks.
+                unsafe {
+                    let fl = libc::fcntl(dup, libc::F_GETFL);
+                    if fl >= 0 { libc::fcntl(dup, libc::F_SETFL, fl | libc::O_NONBLOCK); }
+                }
                 let devs = self.devices.clone();
                 let ctx = self.ctx.clone();
                 std::thread::Builder::new()
@@ -1344,15 +1349,25 @@ impl MicroVm {
                         let mut buf = [0u8; 8];
                         let fd = dup;
                         loop {
-                            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
-                            if n < 0 {
-                                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                                    continue;
-                                }
+                            // Wait for the kick eventfd, then drain every accumulated kick with a
+                            // non-blocking read loop before servicing ONCE. The eventfd counter
+                            // accumulates (one per guest queue notify), so a burst collapses into
+                            // one process_tx pass (which drains the whole avail ring) instead of
+                            // one lock + pass per kick.
+                            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                            let pr = unsafe { libc::poll(&mut pfd, 1, -1) };
+                            if pr < 0 {
+                                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
                                 break;
                             }
-                            if n == 0 {
+                            if pr == 0 { continue; }
+                            let mut n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
+                            if n < 0 {
+                                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
                                 break;
+                            }
+                            while n > 0 {
+                                n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
                             }
                             let mut d = devs.lock().unwrap_or_else(|e| e.into_inner());
                             let mem = ctx.memory.clone();
