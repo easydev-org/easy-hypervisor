@@ -603,6 +603,99 @@ impl Aarch64 {
                 }
                 // Diagnostic: EHYP_ARM_EL0_TRACE=1 logs EL0 data aborts (first 512) with the faulting
                 // instruction word so user-mode crashes can be analysed.
+                // Diagnostic: EHYP_ARM_FASTFAIL_TRACE=1 — on an EL0 BRK #0xf003 (__fastfail), dump the
+                // code around pc, the caller and a short frame-chain so we can see what module
+                // called __fastfail and what its code looks like.
+                if crate::envcfg::flag("EHYP_ARM_FASTFAIL_TRACE") && self.el == 0 && ec == EC_BRK && iss == 0xf003 {
+                    let pc = self.pc;
+                    let mut words = Vec::new();
+                    for i in 0..24u64 {
+                        match self.debug_read_va(bus, pc.wrapping_sub(0x40) + i * 4) {
+                            Some(v) => words.push(v),
+                            None => break,
+                        }
+                    }
+                    eprintln!("[fastfail] pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} sp={:#x} x29={:#x} x30={:#x}",
+                        pc, self.x[0], self.x[1], self.x[2], self.x[3], self.x[8], self.sp, self.x[29], self.x[30]);
+                    eprintln!("[fastfail] code pc-0x40..: {:08x?}", words);
+                    let mut fp = self.x[29];
+                    let mut frames = Vec::new();
+                    for _ in 0..12 {
+                        if fp < 0x10000 || fp & 7 != 0 { break; }
+                        let prev_lo = self.debug_read_va(bus, fp);
+                        let prev_hi = self.debug_read_va(bus, fp + 4);
+                        let lr_lo = self.debug_read_va(bus, fp + 8);
+                        let lr_hi = self.debug_read_va(bus, fp + 12);
+                        match (prev_lo, prev_hi, lr_lo, lr_hi) {
+                            (Some(a), Some(b), Some(c), Some(d)) => {
+                                let prev = (a as u64) | ((b as u64) << 32);
+                                let lr = (c as u64) | ((d as u64) << 32);
+                                frames.push((fp, prev, lr));
+                                if prev <= fp { break; }
+                                fp = prev;
+                            }
+                            _ => break,
+                        }
+                    }
+                    for (fp, prev, lr) in &frames {
+                        eprintln!("[fastfail] fp={:#x} prev={:#x} lr={:#x}", fp, prev, lr);
+                    }
+                    let mut spw = Vec::new();
+                    for i in 0..16u64 {
+                        if let Some(v) = self.debug_read_va(bus, self.sp.wrapping_add(i * 4)) { spw.push(v); } else { break; }
+                    }
+                    eprintln!("[fastfail] stack sp..: {:08x?}", spw);
+                    // Locate the module base (MZ) by scanning down and dump the data page(s) the
+                    // cookie check reads (adrp target 0x4000 above the code page).
+                    let mut mb = pc & !0xffff;
+                    let mut mbase = 0u64;
+                    for _ in 0..64 {
+                        if self.debug_read_va(bus, mb).map(|w| w & 0xffff == 0x5a4d).unwrap_or(false) { mbase = mb; break; }
+                        if mb < 0x10000 { break; }
+                        mb -= 0x10000;
+                    }
+                    let mut mw = Vec::new();
+                    for i in 0..16u64 { if let Some(v) = self.debug_read_va(bus, mbase + i * 4) { mw.push(v); } else { break; } }
+                    eprintln!("[fastfail] module base guess={:#x} head={:08x?}", mbase, mw);
+                    for pg in [0x7ff0000u64, 0x7000u64] { let _ = pg; }
+                    let dp = (pc & !0xfff).wrapping_add(0x4000);
+                    let mut dw = Vec::new();
+                    for i in 0..16u64 { if let Some(v) = self.debug_read_va(bus, dp + i * 4) { dw.push(v); } else { break; } }
+                    eprintln!("[fastfail] data page {:#x}: {:08x?}", dp, dw);
+                    // PE header of the module: e_lfanew, SizeOfImage, section names, and the page the
+                    // failing adrp (instruction at pc-0x28) points to.
+                    if mbase != 0 {
+                        let lf = self.debug_read_va(bus, mbase + 0x3c).unwrap_or(0) as u64;
+                        let pe = self.debug_read_va(bus, mbase + lf);
+                        let nsec: u32 = self.debug_read_va(bus, mbase + lf + 6).map(|v| v >> 16 & 0xffff).unwrap_or(0);
+                        let optsize = self.debug_read_va(bus, mbase + lf + 20).map(|v| v >> 16 & 0xffff).unwrap_or(0);
+                        // SizeOfImage is at OptionalHeader + 56 for PE32+ (magic at +24)
+                        let soi = self.debug_read_va(bus, mbase + lf + 24 + 56);
+                        eprintln!("[fastfail] pe={:#x?} lfanew={:#x} nsec={} optsize={:#x} size_of_image={:#x?}", pe, lf, nsec, optsize, soi);
+                        for k in 0..nsec.min(10) {
+                            let so = mbase + lf + 24 + optsize as u64 + k as u64 * 40;
+                            let mut nm = Vec::new();
+                            for i in 0..2u64 { if let Some(v) = self.debug_read_va(bus, so + i * 4) { nm.push(v.to_le_bytes()); } }
+                            let flat: Vec<u8> = nm.into_iter().flatten().collect();
+                            eprintln!("[fastfail] sec{} name={:?}", k, String::from_utf8_lossy(&flat));
+                        }
+                        // failing adrp: at pc-0x28 (word index 6 of the code dump)
+                        if words.len() > 6 {
+                            let w = words[6];
+                            let immlo = (w >> 29) & 3;
+                            let immhi = (w >> 5) & 0x7ffff;
+                            let imm = ((immhi << 2) | immlo) as i64;
+                            let imm = if imm & (1 << 20) != 0 { imm - (1 << 21) } else { imm };
+                            let tgt = (pc.wrapping_sub(0x28) & !0xfff).wrapping_add((imm as u64) << 12);
+                            let mut tw = Vec::new();
+                            for i in 0..16u64 { if let Some(v) = self.debug_read_va(bus, tgt + i * 4) { tw.push(v); } else { break; } }
+                            eprintln!("[fastfail] adrp target={:#x} (rva={:#x}) content={:08x?}", tgt, tgt.wrapping_sub(mbase), tw);
+                        }
+                    }
+                    static FF_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let _ = FF_N;
+                    if crate::envcfg::flag("EHYP_ARM_FASTFAIL_EXIT") { std::process::exit(0); }
+                }
                 if crate::envcfg::flag("EHYP_ARM_EL0_TRACE") && self.el == 0 && ec == EC_DABORT_LOWER {
                     static N0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     let k = N0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
