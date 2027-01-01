@@ -352,12 +352,23 @@ impl VirtioNetMmio {
                 // 14600 of 1 MiB). The device-side avail_event/used_event handling did not match what
                 // the driver expects; without EVENT_IDX (the conservative 1-bit interrupt suppression
                 // every driver handles) the same workload completes in ~12 ms.
-                let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS) | (1u32 << 28)
+                // QEMU parity (virtio-net.c virtio_net_get_features + DEFINE_VIRTIO_COMMON_FEATURES):
+                // with a user/slirp backend there is no vnet_hdr peer, so CSUM/TSO/UFO/USO and the
+                // HASH_REPORT/RSS bits are cleared; QEMU still offers MAC, STATUS, MRG_RXBUF,
+                // CTRL_VQ, CTRL_RX, CTRL_VLAN, CTRL_RX_EXTRA, CTRL_MAC_ADDR, CTRL_GUEST_OFFLOADS,
+                // GUEST_ANNOUNCE, MQ (when multiqueue) plus INDIRECT_DESC/EVENT_IDX/
+                // NOTIFY_ON_EMPTY/ANY_LAYOUT.
+                let mut base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS)
+                    | (1u32 << 24)   // VIRTIO_F_NOTIFY_ON_EMPTY
+                    | (1u32 << 27)   // VIRTIO_F_ANY_LAYOUT
+                    | (1u32 << 28)   // VIRTIO_F_RING_INDIRECT_DESC
                     | (1u32 << 29)   /* VIRTIO_F_EVENT_IDX */
                     | (1u32 << 15)   // MRG_RXBUF
                     | (1u32 << 17)   // CTRL_VQ
                     | (1u32 << 18)   // CTRL_RX
                     | (1u32 << 19)   // CTRL_VLAN
+                    | (1u32 << 20)   // CTRL_RX_EXTRA
+                    | (1u32 << 21)   // GUEST_ANNOUNCE
                     | (1u32 << 23);  // CTRL_MAC_ADDR
                 if self.queue_pairs > 1 {
                     base |= 1u32 << 22; // MQ: VIRTIO_NET_F_MQ=22
@@ -1379,8 +1390,11 @@ mod tests {
         // MAC(5) | MRG_RXBUF(15) | STATUS(16) | CTRL_VQ(17) | CTRL_RX(18) | CTRL_VLAN(19) |
         // CTRL_MAC_ADDR(23) | RING_INDIRECT_DESC(28) | EVENT_IDX(29). Packed ring (bit 34) is not
         // offered so the EVENT_IDX split-ring protocol (avail_event/used_event) applies.
+        // QEMU parity: MAC(5) | MRG_RXBUF(15) | STATUS(16) | CTRL_VQ(17) | CTRL_RX(18) |
+        // CTRL_VLAN(19) | CTRL_RX_EXTRA(20) | GUEST_ANNOUNCE(21) | CTRL_MAC_ADDR(23) |
+        // NOTIFY_ON_EMPTY(24) | ANY_LAYOUT(27) | RING_INDIRECT_DESC(28) | EVENT_IDX(29).
         let expect = (1 << 5) | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 19)
-            | (1 << 23) | (1 << 28) | (1 << 29);
+            | (1 << 20) | (1 << 21) | (1 << 23) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 29);
         assert_eq!(f0, expect, "feature word 0 golden");
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
         let mut f1 = [0u8; 4];
