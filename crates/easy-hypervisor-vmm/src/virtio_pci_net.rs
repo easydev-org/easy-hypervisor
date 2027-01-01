@@ -359,9 +359,25 @@ impl VirtioPciNet {
     #[cfg(unix)]
     for (p, &before) in prev_rx_all.iter().enumerate() {
         let q = p * 2;
-        if self.core.queues[q].indices().1 != before && self.irq_offloaded(q) {
-            if let Some(efd) = self.direct_irq_fds.get(q).and_then(|e| e.as_ref()) {
-                let _ = efd.write(1);
+        let cur = self.core.queues[q].indices().1;
+        if cur != before && self.irq_offloaded(q) {
+            // QEMU parity: virtio_notify() first checks virtio_should_notify() (used_event via
+            // vq->signalled_used) and only then signals the guest notifier. Writing the RX irqfd
+            // on every advanced batch bypassed that check.
+            let need = if self.core.event_idx_enabled() {
+                let old = self.rx_signalled_used.get(q).copied().unwrap_or(0);
+                let n = self.core.queues[q].should_notify_event_idx(mem, old, cur);
+                if q < self.rx_signalled_used.len() {
+                    self.rx_signalled_used[q] = cur;
+                }
+                n
+            } else {
+                true
+            };
+            if need {
+                if let Some(efd) = self.direct_irq_fds.get(q).and_then(|e| e.as_ref()) {
+                    let _ = efd.write(1);
+                }
             }
         }
     }
