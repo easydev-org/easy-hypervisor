@@ -648,6 +648,8 @@ fn worker_main(
     let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
     // QEMU iothread adaptive poll window for the shallow-queue CQ poll above.
     let mut blk_poll_ns: u64 = 0;
+    // QEMU vq->signalled_used: the used index at the last completion notification.
+    let mut blk_signalled_used: u16 = 0;
     // Reusable single-iovec slab for the common 1-descriptor data chain: the iovec must stay
     // valid until the io_uring CQE, so each head keeps its own slot and the Box is reused.
 
@@ -819,7 +821,6 @@ fn worker_main(
             }
         }
 
-        let prev_used = q.indices().1;
         let posted = service_ring(&*mem, &mut ring, &mut q, &mut inflight, &mut chains, fd_buf, _fd_dir, &shared.vols, shared.evio.load(Ordering::SeqCst));
         // Deliver the completion interrupt right after reaping, BEFORE the next
         // submit/reap pass (deep queues keep the avail ring non-empty, so waiting for the
@@ -844,8 +845,14 @@ fn worker_main(
         if posted {
             shared.used_seq.fetch_add(1, Ordering::SeqCst);
             let direct = shared.direct_irq_fd.load(Ordering::Acquire);
+            // QEMU parity (virtio_split_should_notify): compare the queue's used index against
+            // the last signalled used index (vq->signalled_used) with
+            // vring_need_event(used_event, new, old), not the pre-pass used index.
             let allow = if shared.event_idx.load(Ordering::Acquire) {
-                q.should_notify_event_idx(&*mem, prev_used, q.indices().1)
+                let cur = q.indices().1;
+                let n = q.should_notify_event_idx(&*mem, blk_signalled_used, cur);
+                blk_signalled_used = cur;
+                n
             } else {
                 true
             };
