@@ -55,7 +55,7 @@ pub struct Ring {
     pub avail: u64,
     pub used: u64,
     /// Next available-ring slot the device will consume.
-    next_avail: u16,
+    pub(crate) next_avail: u16,
     /// Next used-ring slot the device will fill.
     next_used: u16,
     /// Reusable batch for `drain`: the OUTER Vec and each inner `Vec<Desc>` keep their capacity
@@ -124,7 +124,7 @@ impl Ring {
 
     /// Queue size in descriptors, clamped to QUEUE_MAX.
     #[inline]
-    fn qsize(&self) -> u16 {
+    pub(crate) fn qsize(&self) -> u16 {
         // A modern virtio device FIXES the queue size at QUEUE_MAX; the driver need not write
         // QueueNum, so `num` can stay 0 while the ring is still QUEUE_MAX-sized (NetBSD's vioif and
         // OpenBSD's vioblk/vionet both leave it). Treating num==0 as a zero-length ring made RX/TX a
@@ -930,7 +930,7 @@ impl Ring {
     }
 
     /// Append one element to the used ring and publish the new `used.idx`.
-    fn add_used<M: GuestMem>(&mut self, mem: &M, head: u16, len: u32) -> bool {
+    pub(crate) fn add_used<M: GuestMem>(&mut self, mem: &M, head: u16, len: u32) -> bool {
         if self.packed {
             return self.add_used_packed(mem, head, len);
         }
@@ -989,14 +989,14 @@ pub fn virtio_ring_add_used<M: GuestMem>(ring: &mut Ring, mem: &M, head: u16, le
 // = READING / WRITING GUEST BUFFERS ======================================================
 
 /// Read a `u16` (little-endian) at `gpa`, or `None` on backend error / out-of-range.
-fn read_u16<M: GuestMem>(mem: &M, gpa: u64) -> Option<u16> {
+pub(crate) fn read_u16<M: GuestMem>(mem: &M, gpa: u64) -> Option<u16> {
     let mut b = [0u8; 2];
     mem.read_bytes(gpa, &mut b).ok()?;
     Some(u16::from_le_bytes(b))
 }
 
 /// Read one 16-byte split descriptor at absolute GPA `addr`, or `None` if unreadable.
-fn read_desc_at<M: GuestMem>(mem: &M, addr: u64) -> Option<Desc> {
+pub(crate) fn read_desc_at<M: GuestMem>(mem: &M, addr: u64) -> Option<Desc> {
     let mut b = [0u8; 16];
     mem.read_bytes(addr, &mut b).ok()?;
     let addr = u64::from_le_bytes(b[0..8].try_into().ok()?);

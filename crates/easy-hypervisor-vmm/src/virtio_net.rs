@@ -155,6 +155,9 @@ pub struct VirtioNetMmio {
     /// from it; the in-process slirp/forwarder/tap above stay unused.
     #[cfg(unix)]
     net_proc: Option<crate::net_backend::NetBackendProc>,
+    /// Reusable TX frame scratch buffer (process_tx runs once per kick; a fresh Vec per call was
+    /// a heap alloc/free per frame in the one-frame-per-kick netbench loop).
+    tx_frame_scratch: Vec<u8>,
 }
 
 impl VirtioNetMmio {
@@ -186,6 +189,7 @@ impl VirtioNetMmio {
             completion: crate::defer::EventSignal::new(),
             #[cfg(unix)]
             net_proc: None,
+            tx_frame_scratch: Vec::with_capacity(2048),
         }
     }
 
@@ -453,10 +457,117 @@ impl VirtioNetMmio {
         drained.any_used
     }
 
+    /// Single-frame fast path for `process_tx`: returns `Some(true)` when exactly one available
+    /// split-ring chain of two direct descriptors was served inline (frame not ARP/DHCP, so the
+    /// general reply/forwarder logic is not needed), or `None` to fall through to the general
+    /// batch path (packed ring, multi-chain, indirect, multi-descriptor chains, ARP/DHCP, or a
+    /// frame that the forwarder/slirp/tap might handle).
+    fn process_tx_single_fast<M: GuestMem>(&mut self, pair: usize, mem: &M) -> Option<bool> {
+        let tx_q = pair * 2 + 1;
+        let ring = self.queues.get(tx_q)?;
+        if ring.packed || !ring.ready || ring.desc == 0 || ring.avail == 0 {
+            return None;
+        }
+        let qsize = ring.qsize();
+        let idx = crate::virtio_ring::read_u16(mem, ring.avail + 2)?;
+        if idx.wrapping_sub(ring.next_avail) != 1 {
+            return None;
+        }
+        let head = crate::virtio_ring::read_u16(
+            mem,
+            ring.avail + 4 + (ring.next_avail % qsize) as u64 * 2,
+        )?;
+        let d0 = crate::virtio_ring::read_desc_at(mem, ring.desc + head as u64 * 16)?;
+        if d0.flags & 0x4 != 0 {
+            return None; // indirect
+        }
+        // Collect the data descriptors: one (header+frame in the same buffer) or two
+        // (12-byte header + frame), both direct. More than two falls through.
+        let mut d1_opt: Option<crate::virtio_ring::Desc> = None;
+        if d0.flags & 0x1 != 0 {
+            let d1 = crate::virtio_ring::read_desc_at(mem, ring.desc + d0.next as u64 * 16)?;
+            if d1.flags & 0x1 != 0 {
+                return None;
+            }
+            d1_opt = Some(d1);
+        }
+        // Gather the frame body (skip the 12-byte virtio-net header in d0).
+        let start = NET_HDR_LEN.min(d0.len as usize);
+        let n0 = d0.len as usize - start;
+        let mut frame = std::mem::take(&mut self.tx_frame_scratch);
+        frame.clear();
+        if n0 > 0 {
+            frame.resize(n0, 0);
+            if mem.read_bytes(d0.addr + start as u64, &mut frame[..n0]).is_err() {
+                self.tx_frame_scratch = frame;
+                return None;
+            }
+        }
+        if let Some(d1) = d1_opt {
+            if d1.len > 0 {
+                let base = frame.len();
+                frame.resize(base + d1.len as usize, 0);
+                if mem.read_bytes(d1.addr, &mut frame[base..]).is_err() {
+                    self.tx_frame_scratch = frame;
+                    return None;
+                }
+            }
+        }
+        // Only handle frames the general path would just drop: not ARP (reply), and for IPv4
+        // not UDP/ICMP/TCP (slirp/forwarder/DHCP replies) — and only when no host data plane
+        // (forwarder / net_proc / tap) is attached. Everything else takes the general path.
+        let droppable = frame.len() >= 14 && {
+            let et = u16::from_be_bytes([frame[12], frame[13]]);
+            let no_host_plane = self.forwarder.is_none()
+                && self.tap.is_none()
+                && {
+                    #[cfg(unix)]
+                    { self.net_proc.is_none() }
+                    #[cfg(not(unix))]
+                    { true }
+                };
+            no_host_plane && match et {
+                0x0800 => {
+                    let ip = &frame[14..];
+                    ip.len() >= 20 && {
+                        let proto = ip[9];
+                        proto != 17 && proto != 1 && proto != 6
+                    }
+                }
+                0x0806 => false, // ARP: reply logic
+                _ => true,
+            }
+        };
+        if !droppable {
+            self.tx_frame_scratch = frame;
+            return None;
+        }
+        crate::metrics::global()
+            .net_tx_frames
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ring = &mut self.queues[tx_q];
+        ring.next_avail = ring.next_avail.wrapping_add(1);
+        let ok = ring.add_used(mem, head, 0);
+        self.tx_frame_scratch = frame;
+        if !ok {
+            return None;
+        }
+        Some(true)
+    }
+
     /// Transmit queue: read frames the guest sent, queue them for loopback RX.
     pub(crate) fn process_tx<M: GuestMem>(&mut self, pair: usize, mem: &M) -> (bool, bool) {
         let tx_q = pair * 2 + 1;
         let prev_used = self.queues[tx_q].indices().1;
+        // Fast path for the common netbench shape (one frame per kick): exactly one available
+        // split-ring chain of two direct descriptors (12-byte virtio-net header + frame) whose
+        // frame is not ARP/DHCP (the general path would just drop it). Serves it without the
+        // batch Vec take/restore or the per-chain Vec allocation, then pumps RX as usual.
+        if let Some(true) = self.process_tx_single_fast(pair, mem) {
+            let rx_used = self.pump_all_rx(mem);
+            self.raise_interrupt_q(mem, tx_q, prev_used);
+            return (true, rx_used);
+        }
         // Reuse ONE frame buffer across the batch (frames are consumed synchronously below, so no
         // per-frame Vec allocation). Also read descriptor bytes straight into `frame` instead of
         // allocating a temporary per descriptor.
