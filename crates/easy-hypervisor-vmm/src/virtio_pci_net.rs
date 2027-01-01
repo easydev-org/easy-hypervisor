@@ -93,6 +93,9 @@ pub struct VirtioPciNet {
     tx_batches: u32,
     /// Deadline for a deferred TX completion interrupt (EHYP_NET_COALESCE_US coalescing).
     tx_irq_deadline: Option<std::time::Instant>,
+    /// Per-queue last signalled used index (QEMU vq->signalled_used): EVENT_IDX checks compare
+    /// against the previously signalled used index, not the pre-batch one.
+    tx_signalled_used: Vec<u16>,
     /// Per-queue direct completion eventfd (TX queues): the net worker writes it on completion and
     /// KVM injects the guest's MSI-X vector directly (no vCPU exit, no drain_pci_msi ioctl).
     #[cfg(unix)]
@@ -119,33 +122,28 @@ impl VirtioPciNet {
             // in-flight frames; when the interrupt finally fires, its NAPI handler reclaims all
             // of them at once. A guest that stops sending (idle) gets the interrupt on the next
             // worker wake-up (poll timeout) so a single frame never waits forever.
-            let allow = self.core.event_idx_allows(q, before, mem);
+            // QEMU parity (virtio_split_should_notify): notify when the used index moved past
+            // the last signalled used index and vring_need_event(used_event, new, old) says the
+            // driver wants an interrupt. No TX_IRQ_EVERY cap: QEMU has none, and the driver's
+            // used_event (set to last_used + 3/4 free in enable_cb_delayed) already batches
+            // completion interrupts. ehyp's custom cap was an invented optimization.
+            let cur = self.core.queues.get(q).map(|qq| qq.indices().1).unwrap_or(before);
+            let allow = if self.core.event_idx_enabled() {
+                let old = self.tx_signalled_used.get(q).copied().unwrap_or(0);
+                let new = cur;
+                let need = self.core.queues.get(q)
+                    .map(|qq| qq.should_notify_event_idx(mem, old, new))
+                    .unwrap_or(true);
+                if q < self.tx_signalled_used.len() {
+                    self.tx_signalled_used[q] = new;
+                }
+                need
+            } else {
+                true
+            };
             if allow {
                 self.pending_tx_irq |= 1u64 << q;
-                self.tx_batches = self.tx_batches.wrapping_add(1);
-                let drained = self.core.queues.get(q).map(|qq| !qq.has_pending(mem)).unwrap_or(true);
-                let coalesce_us = crate::envcfg::get("EHYP_NET_COALESCE_US")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
-                if coalesce_us == 0 {
-                    if self.tx_batches >= TX_IRQ_EVERY || drained {
-                        self.flush_tx_irq();
-                    }
-                } else {
-                    if self.tx_irq_deadline.is_none() {
-                        self.tx_irq_deadline = Some(
-                            std::time::Instant::now()
-                                + std::time::Duration::from_micros(coalesce_us),
-                        );
-                    }
-                    let due = self
-                        .tx_irq_deadline
-                        .map(|d| std::time::Instant::now() >= d)
-                        .unwrap_or(false);
-                    if self.tx_batches >= TX_IRQ_EVERY || due {
-                        self.flush_tx_irq();
-                    }
-                }
+                self.flush_tx_irq();
             }
         }
         #[cfg(not(unix))]
@@ -219,6 +217,7 @@ impl VirtioPciNet {
             pending_tx_irq: 0,
             tx_batches: 0,
             tx_irq_deadline: None,
+            tx_signalled_used: vec![0u16; pairs as usize * 2 + 1],
             #[cfg(unix)]
             direct_irq_fds: (0..(pairs as usize * 2 + 1)).map(|_| None).collect(),
         }
