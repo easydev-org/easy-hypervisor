@@ -646,6 +646,8 @@ fn worker_main(
     // Pinned iovec arrays + guest pointers for in-flight vectored requests (readv/writev): freed on
     // CQE reap. Keeps the kernel's iovec pointers valid until completion.
     let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
+    // QEMU iothread adaptive poll window for the shallow-queue CQ poll above.
+    let mut blk_poll_ns: u64 = 0;
     // Reusable single-iovec slab for the common 1-descriptor data chain: the iovec must stay
     // valid until the io_uring CQE, so each head keeps its own slot and the Box is reused.
 
@@ -876,23 +878,18 @@ fn worker_main(
             if q.has_pending(&*mem) {
                 continue;
             }
-            // SHALLOW-QUEUE SPIN (qemu aio=io_uring iothread model): with only a few requests
-            // in flight (qd1-2: the 4K qd1 / 4K w qd1 / 64K seq qd1 workloads) the worker
-            // otherwise blocks in poll(notify, wake, cq_fd) and pays a futex wake for every
-            // completion. Spin on the CQ for a short window before blocking: a qd1 read
-            // completes in a few microseconds, so the worker reaps it without a context switch
-            // and posts the used entry + irqfd immediately. Bounded window (default 0 = off,
-            // EHYP_BLK_SPIN_US to enable); only for <= 2 in flight so deep queues (qd8/qd16)
-            // keep the batched submit_and_wait path.
-            // Default 200 us: measured locally (interleaved, load ~17): 4K w qd1 31.8k -> 48k
-            // (+55%), 4K qd1 62k -> 64k (+10%), 64K seq qd1 31.5k -> 36k (+13%), qd8/qd16
-            // 90-94k -> 102-105k. Set EHYP_BLK_SPIN_US=0 to disable.
-            let spin_us = crate::envcfg::get("EHYP_BLK_SPIN_US")
+            // QEMU iothread adaptive polling (util/aio-posix.c adjust_polling_time;
+            // iothread.c IOTHREAD_POLL_MAX_NS_DEFAULT=32768): the io_uring iothread polls its
+            // completion queue for up to poll_ns before blocking; the window starts at 4us,
+            // doubles on progress up to poll_max_ns, and resets to 0 when the iteration took
+            // longer than poll_max_ns. Same model as the virtio-net worker.
+            let poll_max_ns = crate::envcfg::get("EHYP_BLK_POLL_MAX_NS")
                 .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(200);
-            if spin_us > 0 && inflight.len() <= 2 {
+                .unwrap_or(32_768);
+            let iter_start = std::time::Instant::now();
+            if poll_max_ns > 0 && blk_poll_ns > 0 && inflight.len() <= 2 {
                 let deadline = std::time::Instant::now()
-                    + std::time::Duration::from_micros(spin_us);
+                    + std::time::Duration::from_nanos(blk_poll_ns);
                 let mut kicked = false;
                 loop {
                     let n = {
@@ -901,7 +898,7 @@ fn worker_main(
                         cq.len()
                     };
                     if n > 0 { break; }
-                    // A new guest kick during the spin means the ring has more chains to
+                    // A new guest kick during the poll means the ring has more chains to
                     // submit; drain the eventfd and go back to the top of the loop instead of
                     // falling into the blocking poll.
                     let mut kb = [0u8; 8];
@@ -913,6 +910,17 @@ fn worker_main(
                     std::hint::spin_loop();
                 }
                 if kicked { continue; }
+            }
+            // adjust_polling_time with block_ns = the whole iteration time.
+            if poll_max_ns > 0 {
+                let block_ns = iter_start.elapsed().as_nanos() as u64;
+                if block_ns <= blk_poll_ns {
+                    // sweet spot: keep
+                } else if block_ns > poll_max_ns {
+                    blk_poll_ns = 0;
+                } else if blk_poll_ns < poll_max_ns {
+                    blk_poll_ns = if blk_poll_ns == 0 { 4_000 } else { (blk_poll_ns * 2).min(poll_max_ns) };
+                }
             }
             // NOTE: a similar spin after a completed qd1 request (posted && inflight empty)
             // was tried and REVERTED: spinning for the next kick right after writing the
