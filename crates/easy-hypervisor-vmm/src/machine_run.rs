@@ -193,8 +193,11 @@ impl MicroVm {
                                 for b in chunk { out.push_str(&format!("{:02x} ", b)); }
                                 out.push('\n');
                             }
-                            let _ = std::fs::write(&path, out);
+                            let _ = std::fs::write(&path, &out);
+                            // Also print the hex dump to stderr: CI runners collect the process log,
+                            // not /tmp files (used to diagnose the OVMF early-hang RIP).
                             eprintln!("DUMP_RIP round={} rip={:#x} pa={:#x} -> {}", round, rip, pa, path);
+                            eprintln!("DUMP_RIP_CODE_BEGIN\n{}\nDUMP_RIP_CODE_END", out);
                         } else {
                             eprintln!("DUMP_RIP round={} rip={:#x} cr3={:#x} NOT-MAPPED", round, rip, cr3);
                         }
