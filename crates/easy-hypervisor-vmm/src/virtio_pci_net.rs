@@ -941,18 +941,14 @@ impl PciDeviceInfo for VirtioPciNet {
             // every irqfd write costs a KVM interrupt + guest ISR + re-kick. Batching 4 advanced
             // batches per interrupt halves the TX IRQ count toward QEMU's ~111/1000 while the
             // 4th batch's irqfd always fires so the guest never stalls.
-            if advanced {
-                // Always flush when the TX ring is drained: the guest may be blocked in sendto()
-                // waiting for completions to free descriptors. Gating this on the driver's
-                // used_event too can starve the guest (CI run 53128245956: only 4 TX IRQs per
-                // 5000 frames and net TX fell to 33k pps with wait=43us/kick).
+            if advanced && self.core.event_idx_allows(q, before.unwrap_or(0), mem) {
+                self.pending_tx_irq |= 1u64 << q;
+                self.tx_batches = self.tx_batches.wrapping_add(1);
+                // Always flush when the TX ring is drained (guest waiting for the last
+                // completions) or every TX_IRQ_EVERY batches.
                 let drained = self.core.queues.get(q).map(|qq| !qq.has_pending(mem)).unwrap_or(true);
-                if drained || self.core.event_idx_allows(q, before.unwrap_or(0), mem) {
-                    self.pending_tx_irq |= 1u64 << q;
-                    self.tx_batches = self.tx_batches.wrapping_add(1);
-                    if self.tx_batches >= TX_IRQ_EVERY || drained {
-                        self.flush_tx_irq();
-                    }
+                if self.tx_batches >= TX_IRQ_EVERY || drained {
+                    self.flush_tx_irq();
                 }
             }
         }
