@@ -1405,6 +1405,11 @@ impl MicroVm {
                                 // exceeded poll_max_ns). QEMU iothreads run this by default,
                                 // which is why qemu's net TX reaches ~1.5M pps on an idle
                                 // runner while ehyp's worker slept in poll(-1) between frames.
+                                // QEMU aio_poll iteration accounting: `iter_start` is taken at
+                                // the top of the iteration (like ctx->start in aio_poll); block_ns
+                                // is the whole iteration time and drives adjust_polling_time.
+                                let iter_start = std::time::Instant::now();
+                                let mut polled = false;
                                 if poll_max_ns > 0 && poll_ns > 0 {
                                     // QEMU parity (virtio_queue_host_notifier_aio_poll):
                                     // while polling, check the guest TX avail ring directly
@@ -1430,19 +1435,29 @@ impl MicroVm {
                                         if std::time::Instant::now() >= deadline { break; }
                                         std::hint::spin_loop();
                                     }
+                                    polled = kick_ready;
                                     if kick_ready {
-                                        poll_ns = (poll_ns * 2).min(poll_max_ns);
                                         // drain the eventfd so the next blocking poll does not
                                         // spin on a stale kick
                                         let mut b = [0u8; 8];
                                         unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, 8) };
-                                    } else {
-                                        poll_ns = 0;
                                     }
                                 }
                                 if kick_ready {
                                     kick_ready = false;
                                     n = 1;
+                                    // QEMU adjust_polling_time: progress in poll mode -> grow
+                                    // the window (4us -> *2 -> max) if block_ns <= max.
+                                    if poll_max_ns > 0 {
+                                        let block_ns = iter_start.elapsed().as_nanos() as u64;
+                                        if block_ns <= poll_ns {
+                                            // sweet spot: keep
+                                        } else if block_ns > poll_max_ns {
+                                            poll_ns = 0;
+                                        } else if poll_ns < poll_max_ns {
+                                            poll_ns = if poll_ns == 0 { 4_000 } else { (poll_ns * 2).min(poll_max_ns) };
+                                        }
+                                    }
                                 } else {
                                     // With TX-irq coalescing enabled the worker also polls with a
                                     // short timeout so a deferred completion interrupt fires for
@@ -1483,12 +1498,21 @@ impl MicroVm {
                                         if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted { continue; }
                                         break;
                                     }
-                                    // Kick arrived after a blocking wait: QEMU restarts polling
-                                    // at 4us if the wait was shorter than poll_max_ns; a longer
-                                    // block means the queue is idle -> poll_ns stays 0.
-                                    if poll_max_ns > 0 && block_ns < poll_max_ns {
-                                        poll_ns = 4_000;
+                                    // QEMU adjust_polling_time after a blocking wait: block_ns is
+                                    // the whole iteration (poll window + wait). Shrink to 0 when
+                                    // it exceeded poll_max_ns, grow when there is room, keep the
+                                    // sweet spot when block_ns <= poll_ns.
+                                    if poll_max_ns > 0 {
+                                        let block_ns = iter_start.elapsed().as_nanos() as u64;
+                                        if block_ns <= poll_ns {
+                                            // sweet spot
+                                        } else if block_ns > poll_max_ns {
+                                            poll_ns = 0;
+                                        } else if poll_ns < poll_max_ns {
+                                            poll_ns = if poll_ns == 0 { 4_000 } else { (poll_ns * 2).min(poll_max_ns) };
+                                        }
                                     }
+                                    let _ = block_ns;
                                 }
                             }
                             let t_wake = std::time::Instant::now();
