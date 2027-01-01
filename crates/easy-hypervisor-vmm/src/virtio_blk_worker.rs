@@ -647,11 +647,8 @@ fn worker_main(
     // CQE reap. Keeps the kernel's iovec pointers valid until completion.
     let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
     // True after a pass that posted a used entry (a completion was just delivered); drives the
-    // qd1 post-completion notify spin below. Only set for consecutive shallow passes: in qd8/
-    // qd16 the last request of a batch also leaves <=1 in flight, and spinning there steals the
-    // vCPU that must post the next batch (CI: 4K qd8/qd16 1.03x -> 0.65x).
+    // qd1 post-completion notify spin below.
     let mut posted_once = false;
-    let mut shallow_streak: u32 = 0;
     // Reusable single-iovec slab for the common 1-descriptor data chain: the iovec must stay
     // valid until the io_uring CQE, so each head keeps its own slot and the Box is reused.
 
@@ -863,12 +860,7 @@ fn worker_main(
         // non-EVENT_IDX drivers (evio) get one interrupt per batch. This is the SINGLE irq site:
         // the old tail block wrote the direct irqfd a second time when the ring emptied, doubling
         // the interrupt count (measured 19540 vs QEMU 14004 over the 9 iobench runs).
-        if before_inflight > 1 {
-            shallow_streak = 0;
-        } else if posted {
-            shallow_streak = shallow_streak.saturating_add(1);
-        }
-        posted_once = posted && before_inflight <= 1 && shallow_streak >= 2;
+        posted_once = posted && before_inflight <= 1;
         if posted {
             shared.used_seq.fetch_add(1, Ordering::SeqCst);
             let direct = shared.direct_irq_fd.load(Ordering::Acquire);
