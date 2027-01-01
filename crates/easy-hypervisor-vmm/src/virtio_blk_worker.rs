@@ -779,8 +779,9 @@ fn worker_main(
                 }
             }
             // adjust_polling_time: grow on a prompt kick (the guest keeps the queue busy),
-            // reset when the wait outlived poll_max_ns (queue idle).
-            if poll_max_ns > 0 && !hold && blk_poll_ns > 0 {
+            // reset when the wait outlived poll_max_ns (queue idle). Runs even when
+            // blk_poll_ns == 0 so the window can start (4us) after the first prompt kick.
+            if poll_max_ns > 0 && !hold {
                 let block_ns = iter_start.elapsed().as_nanos() as u64;
                 if block_ns <= blk_poll_ns {
                     // sweet spot
