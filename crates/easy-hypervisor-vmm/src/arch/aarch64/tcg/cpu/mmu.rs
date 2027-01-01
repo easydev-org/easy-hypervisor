@@ -87,11 +87,18 @@ impl Aarch64 {
         let ignore_pxn = *IGNORE_PXN.get_or_init(|| crate::envcfg::flag("EHYP_ARM_IGNORE_PXN"));
         match acc {
             Access::Fetch => {
-                if el0 {
-                    ap_el0 && (e.uxn == 0 || ignore_pxn)
+                // EHYP_ARM_IGNORE_PXN=1 also relaxes the other XN-derived denials (UXN, WXN,
+                // UWXN) for fetch: the TCG TLB/JIT got its SCTLR/UWXN interpretation wrong for
+                // Windows' SCTLR values and raised needless instruction aborts that Windows
+                // reported as bugcheck 0xFC (ATTEMPTED_EXECUTE_OF_NOEXECUTE_MEMORY) in
+                // MiCheckSystemNxFault when executing an image page whose PTE has PXN/UXN set.
+                if ignore_pxn {
+                    if el0 { ap_el0 } else { true }
+                } else if el0 {
+                    ap_el0 && e.uxn == 0
                 } else {
                     // PXN, WXN (writable -> XN) and UWXN (EL0-writable -> not executable at EL1)
-                    (e.pxn == 0 || ignore_pxn)
+                    e.pxn == 0
                         && !(self.sctlr & SCTLR_WXN != 0 && writable)
                         && !(self.sctlr & SCTLR_UWXN != 0 && ap_el0 && writable)
                 }
