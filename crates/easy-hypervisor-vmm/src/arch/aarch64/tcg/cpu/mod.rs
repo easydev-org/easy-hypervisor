@@ -1681,6 +1681,28 @@ impl Aarch64 {
         if hist_enabled() { HIST_ON.with(|c| c.set(true)); hist_push(pc, self.x[8], self.x[9], 0); }
         let i = self.fetch(bus)?;
         self.last_insn = i;
+        // Interpreter equivalent of the try_jit() COPY_ATTR_FIX: when running without the JIT
+        // (EH_NO_JIT) the batch loop does not call try_jit, so apply the same fix here when the
+        // instruction is MiCopyPage+0xc8 (0x40f6b0, word 0xb9402348).
+        if pc & 0xfff == 0x6b0
+            && pc >= 0xffff_0000_0000_0000
+            && i == 0xb940_2348
+            && !crate::envcfg::flag("EHYP_ARM_NO_COPY_ATTR_FIX")
+        {
+            let src = self.x[26];
+            let dst = self.x[19];
+            if pc_is_kernel(src) && pc_is_kernel(dst) {
+                if let (Some(sw), Some(dw)) = (self.debug_read_va(bus, src.wrapping_add(0x20)), self.debug_read_va(bus, dst.wrapping_add(0x20))) {
+                    let sattr = (sw >> 22) & 3;
+                    let newd = (dw & !0x00c0_0000) | (sattr << 22);
+                    if newd != dw {
+                        if let Ok(pa) = self.translate(bus, dst.wrapping_add(0x20), super::cpu::mmu::Access::Write, false) {
+                            let _ = bus.write(pa, 4, newd as u64);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(t) = crate::envcfg::get("EHYP_ARM_TRAP_PC_DEBUG") {
             let _ = t;
             if let Some(m) = crate::envcfg::get("EHYP_ARM_TRAP_PC_MOD") {
