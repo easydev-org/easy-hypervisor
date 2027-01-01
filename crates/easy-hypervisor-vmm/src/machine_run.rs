@@ -179,8 +179,12 @@ impl MicroVm {
                 // Wait for the guest to reach its steady spin, then sample & dump code around RIP.
                 std::thread::sleep(std::time::Duration::from_secs(60));
                 for round in 0..20 {
-                    let rip = ctl_dbg.sample_rip.load(std::sync::atomic::Ordering::Relaxed);
-                    let cr3 = ctl_dbg.sample_cr3.load(std::sync::atomic::Ordering::Relaxed);
+                    let mut rip = ctl_dbg.sample_rip.load(std::sync::atomic::Ordering::Relaxed);
+                    let mut cr3 = ctl_dbg.sample_cr3.load(std::sync::atomic::Ordering::Relaxed);
+                    if rip == 0 {
+                        rip = crate::vp::LAST_SAMPLE_RIP.load(std::sync::atomic::Ordering::Relaxed);
+                        cr3 = crate::vp::LAST_SAMPLE_CR3.load(std::sync::atomic::Ordering::Relaxed);
+                    }
                     if rip != 0 {
                         if let Some(pa) = virt_to_phys(&mem, cr3, rip) {
                             let base = pa & !0x3f;

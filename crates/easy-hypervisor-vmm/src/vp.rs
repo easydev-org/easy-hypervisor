@@ -37,6 +37,11 @@ pub enum Dispatch {
 ///   per-exit diagnostics and to capture things it must handle out-of-band (e.g. an MSR write it will
 ///   replay). It must not consume the exit (it borrows).
 /// * `dispatch` — the device boundary: services I/O exits (typically `service_devices_neutral`).
+/// Last sampled guest RIP/CR3 from the EINTR (`EHYP_RIP_SAMPLE`) path, read by the
+/// `EHYP_DUMP_RIP` thread in machine_run to dump the code bytes around a stuck RIP.
+pub static LAST_SAMPLE_RIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static LAST_SAMPLE_CR3: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn run_vp<V, F, D>(vcpu: &mut V, mut on_exit: F, mut dispatch: D) -> VpExit
 where
     V: Vcpu + ?Sized,
@@ -218,6 +223,8 @@ where
                 // interrupted KVM_RUN; record the guest RIP/CR3 when the diagnostic is on.
                 if crate::envcfg::flag("EHYP_RIP_SAMPLE") {
                     if let Some(d) = vcpu.debug_snapshot() {
+                        LAST_SAMPLE_RIP.store(d.rip, std::sync::atomic::Ordering::Relaxed);
+                        LAST_SAMPLE_CR3.store(d.cr3, std::sync::atomic::Ordering::Relaxed);
                         eprintln!("RIP_SAMPLE rip={:#x} rsp={:#x} cr3={:#x} rflags={:#x}",
                             d.rip, d.rsp, d.cr3, d.rflags);
                         // When the guest looks stuck at the same RIP, dump the recent exit ring
