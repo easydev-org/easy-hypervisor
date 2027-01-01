@@ -1355,6 +1355,27 @@ impl MicroVm {
                         // io_uring/vhost workers.
                         let mut buf = [0u8; 8];
                         let fd = dup;
+                        // Optional CPU pinning for the net worker (EHYP_NET_PIN=<cpu>): with the
+                        // busy-poll (EHYP_NET_SPIN_US) the worker competes with the vCPU for a
+                        // core; pinning it to a different core lets the spin run without stealing
+                        // vCPU time. Off by default.
+                        if let Some(cpu) = crate::envcfg::get("EHYP_NET_PIN")
+                            .and_then(|v| v.parse::<usize>().ok())
+                        {
+                            #[cfg(target_os = "linux")]
+                            unsafe {
+                                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                                libc::CPU_ZERO(&mut set);
+                                libc::CPU_SET(cpu, &mut set);
+                                let _ = libc::sched_setaffinity(
+                                    0,
+                                    std::mem::size_of::<libc::cpu_set_t>(),
+                                    &set,
+                                );
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            let _ = cpu;
+                        }
                         let timing = crate::envcfg::flag("EHYP_NET_TIMING");
                         let mut tt = [0u64; 5]; // kicks, wait_ns, lock_ns, svc_ns, drain_ns
                         let mut t_last = std::time::Instant::now();
