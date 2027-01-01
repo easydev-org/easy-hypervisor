@@ -540,6 +540,12 @@ impl crate::hv::GuestMem for GuestMemoryMmap {
         self.write_slice(bytes, GuestAddress(gpa))
             .map_err(|e| crate::hv::HvError::Backend(format!("guest write_bytes @{gpa:#x}: {e}")))
     }
+    fn write_u8(&self, gpa: u64, b: u8) -> Result<(), crate::hv::HvError> {
+        // Override the default (Unavailable): device code reached through a &GuestMemoryMmap /
+        // DmaView (e.g. the vCPU-direct-submit path) writes the virtio status byte through this.
+        self.write_slice(&[b], GuestAddress(gpa))
+            .map_err(|e| crate::hv::HvError::Backend(format!("guest write_u8 @{gpa:#x}: {e}")))
+    }
     fn read_u8(&self, gpa: u64) -> Result<u8, crate::hv::HvError> {
         vm_memory::Bytes::read_obj(self, GuestAddress(gpa))
             .map_err(|e| crate::hv::HvError::Backend(format!("guest read_u8 @{gpa:#x}: {e}")))
