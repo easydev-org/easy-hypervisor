@@ -734,15 +734,30 @@ impl Ring {
             return Drained { serviced: 0, any_used: false };
         };
         let take = (pending as usize).min(limit);
-        let mut batch: Vec<(u16, Vec<Desc>)> = Vec::with_capacity(take);
+        // Reuse self.batch (keeps the inner Vec capacities across calls; the old code allocated a
+        // fresh Vec + one Vec per chain on every call — on the net TX path that is a heap
+        // alloc/free per kick).
+        let mut used_slots = 0usize;
+        let mut scratch: Vec<(u16, Vec<Desc>)> = core::mem::take(&mut self.batch);
         for _ in 0..take {
             let Some(head) = self.avail_head(mem, self.next_avail) else { break };
             self.next_avail = self.next_avail.wrapping_add(1);
-            batch.push((head, self.walk_chain(mem, head)));
+            if used_slots < scratch.len() {
+                let (h, v) = &mut scratch[used_slots];
+                *h = head;
+                v.clear();
+                self.walk_chain_into(mem, head, v);
+            } else {
+                let mut v = Vec::with_capacity(4);
+                self.walk_chain_into(mem, head, &mut v);
+                scratch.push((head, v));
+            }
+            used_slots += 1;
         }
+        let mut batch = scratch;
         let mut serviced = 0u32;
         let mut any_used = false;
-        for (head, chain) in &batch {
+        for (head, chain) in &batch[..used_slots] {
             match serve(*head, chain) {
                 Some(used_len) => {
                     if self.add_used(mem, *head, used_len) {
@@ -755,6 +770,8 @@ impl Ring {
                 None => break,
             }
         }
+        batch.truncate(used_slots);
+        self.batch = core::mem::take(&mut batch);
         Drained { serviced, any_used }
     }
 
