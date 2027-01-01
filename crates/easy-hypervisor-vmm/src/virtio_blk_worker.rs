@@ -646,9 +646,6 @@ fn worker_main(
     // Pinned iovec arrays + guest pointers for in-flight vectored requests (readv/writev): freed on
     // CQE reap. Keeps the kernel's iovec pointers valid until completion.
     let mut chains: Vec<(u16, Vec<Desc>)> = Vec::new();
-    // True after a pass that posted a used entry (a completion was just delivered); drives the
-    // qd1 post-completion notify spin below.
-    let mut posted_once = false;
     // Reusable single-iovec slab for the common 1-descriptor data chain: the iovec must stay
     // valid until the io_uring CQE, so each head keeps its own slot and the Box is reused.
 
@@ -713,26 +710,6 @@ fn worker_main(
                 }
             }
         } else {
-            // qd1 fast path: nothing in flight and the previous pass posted a completion. Spin
-            // briefly (EHYP_BLK_SPIN_US, default 200us) on the notify eventfd for the guest's
-            // next kick instead of paying a poll+futex sleep/wake for every single-request IO.
-            // Unlike a spin that consumes a notify, this one leaves the eventfd intact: on
-            // timeout we fall through to poll(), which sees any notify that arrived (so a
-            // consumed kick can never be lost).
-            let spin_us = crate::envcfg::get("EHYP_BLK_SPIN_US")
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(200);
-            if spin_us > 0 && posted_once {
-                let deadline = std::time::Instant::now()
-                    + std::time::Duration::from_micros(spin_us);
-                let mut pfd = libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 };
-                loop {
-                    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-                    if rc > 0 && pfd.revents & libc::POLLIN != 0 { break; }
-                    if std::time::Instant::now() >= deadline { break; }
-                    std::hint::spin_loop();
-                }
-            }
             let mut fds = [
                 libc::pollfd { fd: notify_fd, events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: wake_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
@@ -855,7 +832,6 @@ fn worker_main(
         // non-EVENT_IDX drivers (evio) get one interrupt per batch. This is the SINGLE irq site:
         // the old tail block wrote the direct irqfd a second time when the ring emptied, doubling
         // the interrupt count (measured 19540 vs QEMU 14004 over the 9 iobench runs).
-        posted_once = posted;
         if posted {
             shared.used_seq.fetch_add(1, Ordering::SeqCst);
             let direct = shared.direct_irq_fd.load(Ordering::Acquire);
