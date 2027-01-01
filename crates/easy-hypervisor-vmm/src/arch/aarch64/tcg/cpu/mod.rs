@@ -2326,8 +2326,15 @@ impl Aarch64 {
     fn jit_block(&mut self, bus: &mut Bus) -> bool {
         use super::{trans, jit};
         let key = (self.pc, self.el);
-        if self.tbs.contains_key(&key) {
-            return true;
+        let cur_ppage = self.code_page(bus, self.pc).unwrap_or(u64::MAX);
+        if let Some(tb) = self.tbs.get(&key) {
+            // A TB is only valid for the physical page it was translated from: Windows (and any
+            // OS) reuses virtual addresses for different modules/pages after unmapping, and
+            // TLBI does not clear the TB cache here (for speed).  If the VA now maps to a
+            // different PA, the cached block is stale code from the old page — rebuild it.
+            if tb.ppage == cur_ppage {
+                return true;
+            }
         }
         let page_start = self.pc & !0xfff;
         let page_end = page_start + 0x1000;
@@ -2348,7 +2355,7 @@ impl Aarch64 {
         let Some(build) = trans::translate_block(&words, self.el) else {
             return false;
         };
-        let ppage = self.code_page(bus, self.pc).unwrap_or(u64::MAX);
+        let ppage = cur_ppage;
         let Some(tb) = jit::alloc_exec(self.pc, self.el, ppage, &build.code, build.ninstr) else {
             return false;
         };

@@ -549,7 +549,11 @@ impl Tr {
         }
         // Rn=31 is always SP (even for CMP SP,#imm with S=1).
         self.ld_sp(RAX, rn);
-        if imm <= 0x7fff_ffff {
+        // x86 add/sub r/m64, imm32 sign-extends the immediate, so values in (0x7fff_ffff, 0xffff_ffff]
+        // cannot be encoded as a 32-bit immediate (e.g. `add x, x, #0x80000000` would become -0x80000000).
+        // Only use the 32-bit form when sf is false or the value fits in a positive i32.
+        let fits_imm32 = if sf { imm <= 0x7fff_ffff } else { true };
+        if fits_imm32 {
             if sub { self.a.sub_r_imm32(sf, RAX, imm as i32) } else { self.a.add_r_imm32(sf, RAX, imm as i32) }
         } else {
             self.a.mov_r_imm64(RCX, imm);
