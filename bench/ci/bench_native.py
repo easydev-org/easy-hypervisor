@@ -19,7 +19,7 @@ Usage:
 
 Prints a per-round line and a final median table (ehyp vs qemu + ratio).
 """
-import argparse, json, pathlib, re, shutil, signal, statistics, subprocess, sys, tempfile, time
+import argparse, json, os, pathlib, re, shutil, signal, statistics, subprocess, sys, tempfile, time
 
 METRICS = [
     "rand_r4k_qd1", "rand_r4k_qd8", "rand_r4k_qd16",
@@ -175,7 +175,7 @@ def parse_metrics(serial_text):
     return out
 
 
-def run_once(vmm, args, workroot, round_idx):
+def run_once(vmm, args, workroot, round_idx, extra_env=None):
     work = workroot / f"{vmm}-r{round_idx}"
     if work.exists():
         shutil.rmtree(work)
@@ -195,7 +195,10 @@ def run_once(vmm, args, workroot, round_idx):
         cmd = [args.ehyp, "run", "--config", str(work / "machine.toml")]
     else:
         cmd = qemu_cmd(args.qemu, work, disk, args.ovmf_qemu, vp_c, vp_f, serial)
-    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    env = dict(os.environ)
+    if vmm == "ehyp" and extra_env:
+        env.update(extra_env)
+    proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
     deadline = time.time() + args.timeout
     while time.time() < deadline:
         if proc.poll() is not None:
@@ -235,6 +238,8 @@ def main():
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--work", default=None)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--ehyp-env", action="append", default=[], metavar="K=V",
+                    help="extra env for the ehyp run (diagnostics), repeatable")
     args = ap.parse_args()
     code, vars_ = args.ovmf_code, args.ovmf_vars
     if not code or not vars_:
@@ -249,10 +254,11 @@ def main():
     args.ovmf_qemu = combined_ovmf(code, vars_, workroot / "qemu-ovmf.fd")
     print(f"ehyp={args.ehyp} qemu={args.qemu} code={code} vars={vars_} work={workroot}", flush=True)
 
+    ehyp_extra_env = dict(x.split("=", 1) for x in args.ehyp_env if "=" in x)
     results = {"ehyp": [], "qemu": []}
     for r in range(args.rounds):
         for vmm in ("ehyp", "qemu"):
-            m = run_once(vmm, args, workroot, r)
+            m = run_once(vmm, args, workroot, r, ehyp_extra_env)
             results[vmm].append(m)
             print(f"round {r} {vmm}: done={m.get('_done')} wall={m['_wall_s']}s " +
                   " ".join(f"{k}={m[k]}" for k in METRICS if k in m), flush=True)

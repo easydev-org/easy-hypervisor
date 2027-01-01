@@ -19,6 +19,10 @@ on:
         description: "path to a prebuilt ehyp (blank = build from source)"
         required: false
         default: ""
+      diag:
+        description: "enable EHYP_RIP_SAMPLE diagnostics during ehyp runs (prints guest RIP on EINTR)"
+        required: false
+        default: "0"
   push:
     paths:
       - ".github/workflows/bench-vs-qemu.yml"
@@ -103,11 +107,16 @@ jobs:
         run: |
           set -euo pipefail
           ROUNDS="${{ github.event.inputs.rounds || '3' }}"
+          DIAG_ARGS=""
+          if [ "${{ github.event.inputs.diag || '0' }}" = "1" ]; then
+            DIAG_ARGS="--ehyp-env EHYP_RIP_SAMPLE=1"
+          fi
           python3 -u bench/ci/bench_native.py \
             --disk "$RUNNER_TEMP/bench/disk.raw" \
             --ehyp "$EHYP_BIN" \
             --rounds "$ROUNDS" \
             --timeout 300 \
+            $DIAG_ARGS \
             --work "$RUNNER_TEMP/bench/work" \
             --out "$RUNNER_TEMP/bench/summary.json" | tee "$RUNNER_TEMP/bench/summary.txt"
           {
