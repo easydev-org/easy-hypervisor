@@ -787,7 +787,9 @@ fn worker_main(
                 } else if block_ns > poll_max_ns {
                     blk_poll_ns = 0;
                 } else if blk_poll_ns < poll_max_ns {
-                    blk_poll_ns = (blk_poll_ns * 2).min(poll_max_ns);
+                    // start at 4us like QEMU adjust_polling_time (was 0 * 2 = 0, so the idle
+                    // window never turned on)
+                    blk_poll_ns = if blk_poll_ns == 0 { 4_000 } else { (blk_poll_ns * 2).min(poll_max_ns) };
                 }
             }
         }
