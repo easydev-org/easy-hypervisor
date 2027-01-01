@@ -996,7 +996,14 @@ pub(crate) fn pm_timer_ticks_clock(vm: &Arc<dyn crate::hv::Vm>) -> u32 {
             ((st.1.elapsed().as_nanos() as u128 * 3_579_545u128 / 1_000_000_000u128) as u32)
                 & 0x00FF_FFFF,
         ) & 0x00FF_FFFF;
-        let out = if ((ticks.wrapping_sub(floor) as i32) as u32 & 0x8000_0000) != 0 {
+        // 24-bit wrapping signed compare: if `ticks` is BEHIND `floor` (bit 23 of the 24-bit
+        // difference set), keep the floor. Comparing as 32-bit signed broke at the 2^24 wrap:
+        // when floor wrapped past 0xFFFFFF while ticks was frozen just below it (KVM_GET_CLOCK
+        // not advancing), ticks - floor looked positive and the frozen ticks won -> the PM timer
+        // stopped advancing and OVMF's AcpiTimerLib wait loop (port 0x608, `bt eax,23`) hung
+        // (CI: serial stuck at 306 bytes, RIP 0x7ec5731c inside the wait helper).
+        let diff = ticks.wrapping_sub(floor) & 0x00FF_FFFF;
+        let out = if diff & 0x0080_0000 != 0 {
             floor
         } else {
             ticks
