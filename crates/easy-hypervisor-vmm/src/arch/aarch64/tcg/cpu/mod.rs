@@ -108,6 +108,28 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// Recent (pc, x8, x9) history for EHYP_ARM_FASTFAIL_TRACE (interpreter + JIT block entries).
+    pub(crate) static HIST_RING: std::cell::RefCell<std::collections::VecDeque<(u64, u64, u64, u8)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    pub(crate) static HIST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline(always)]
+pub(crate) fn hist_push(pc: u64, x8: u64, x9: u64, tag: u8) {
+    if !HIST_ON.with(|c| c.get()) { return; }
+    HIST_RING.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.len() >= 4096 { r.pop_front(); }
+        r.push_back((pc, x8, x9, tag));
+    });
+}
+
+pub(crate) fn hist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envcfg::flag("EHYP_ARM_FASTFAIL_TRACE"))
+}
+
 /// Dump the recent synchronous-exception ring (used from the bugcheck dump in machine.rs).
 pub(crate) fn dump_abort_ring(kbase: u64) {
     ABORT_RING.with(|r| {
@@ -615,8 +637,17 @@ impl Aarch64 {
                             None => break,
                         }
                     }
-                    eprintln!("[fastfail] pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} sp={:#x} x29={:#x} x30={:#x}",
-                        pc, self.x[0], self.x[1], self.x[2], self.x[3], self.x[8], self.sp, self.x[29], self.x[30]);
+                    eprintln!("[fastfail] pc={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x8={:#x} x9={:#x} sp={:#x} x29={:#x} x30={:#x}",
+                        pc, self.x[0], self.x[1], self.x[2], self.x[3], self.x[8], self.x[9], self.sp, self.x[29], self.x[30]);
+                    // dump the qword at the page offset the ldr-literal at pc-0x18 targets (0x3090) and the
+                    // page at rva 0x3000..0x4000 words around it
+                    for off in [0x88u64, 0x90, 0x94] {
+                        let a = (pc & !0xfff) + off;
+                        if let Some(v) = self.debug_read_va(bus, a) {
+                            let hi = self.debug_read_va(bus, a + 4).unwrap_or(0);
+                            eprintln!("[fastfail] mem[{:#x}] = {:08x}{:08x}", a, hi, v);
+                        }
+                    }
                     eprintln!("[fastfail] code pc-0x40..: {:08x?}", words);
                     let mut fp = self.x[29];
                     let mut frames = Vec::new();
@@ -645,6 +676,14 @@ impl Aarch64 {
                         if let Some(v) = self.debug_read_va(bus, self.sp.wrapping_add(i * 4)) { spw.push(v); } else { break; }
                     }
                     eprintln!("[fastfail] stack sp..: {:08x?}", spw);
+                    HIST_RING.with(|r| {
+                        let r = r.borrow();
+                        eprintln!("[fastfail] hist ({} entries, last 120):", r.len());
+                        let start = r.len().saturating_sub(120);
+                        for (k, &(pc, x8, x9, tag)) in r.iter().enumerate().skip(start) {
+                            eprintln!("[fastfail] hist {:4} {} pc={:#x} x8={:#x} x9={:#x}", k, if tag == 1 { "J" } else { "I" }, pc, x8, x9);
+                        }
+                    });
                     // Locate the module base (MZ) by scanning down and dump the data page(s) the
                     // cookie check reads (adrp target 0x4000 above the code page).
                     let mut mb = pc & !0xffff;
@@ -1639,6 +1678,7 @@ impl Aarch64 {
         }
         let pc = self.pc;
         LAST_PC.store(pc, std::sync::atomic::Ordering::Relaxed);
+        if hist_enabled() { HIST_ON.with(|c| c.set(true)); hist_push(pc, self.x[8], self.x[9], 0); }
         let i = self.fetch(bus)?;
         self.last_insn = i;
         if let Some(t) = crate::envcfg::get("EHYP_ARM_TRAP_PC_DEBUG") {
@@ -2309,6 +2349,7 @@ impl Aarch64 {
             return None;
         }
         LAST_PC.store(self.pc, std::sync::atomic::Ordering::Relaxed);
+        if hist_enabled() { HIST_ON.with(|c| c.set(true)); hist_push(self.pc, self.x[8], self.x[9], 1); }
         // Workaround: at MiCopyPage+0xc8 (0x40f6b0: ldr w8,[x26,#0x20] — the src/dst
         // CacheAttribute compare) make the destination PFN's CacheAttribute equal to the
         // source's so the compare does not branch to MiChangePageAttribute(dst), which is
