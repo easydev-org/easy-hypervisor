@@ -409,15 +409,23 @@ impl GpuCore {
                         // Scanout 0 is the primary display (VNC / screenshot); others are kept for
                         // GET_DISPLAY_INFO and flushed independently.
                         if scanout == 0 {
-                            if let Some((px, w, h)) = self
+                            // Borrow the resource pixels instead of cloning the 4 MiB buffer:
+                            // publish_fb copies into the shared scanout, so the old `.clone()`
+                            // doubled the memcpy on every SET_SCANOUT / RESOURCE_FLUSH.
+                            if let Some((w, h)) = self
                                 .resources
                                 .get(&rid)
                                 .filter(|r| r.has_transfer)
-                                .map(|r| (r.pixels.clone(), r.width, r.height))
+                                .map(|r| (r.width, r.height))
                             {
                                 self.fb_w = w;
                                 self.fb_h = h;
-                                self.publish_fb(&px, w, h);
+                                let fb = self.fb.clone();
+                                if let Some(r) = self.resources.get(&rid) {
+                                    fb.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .publish(&r.pixels, w, h);
+                                }
                             }
                         }
                         RESP_OK_NODATA
@@ -449,14 +457,16 @@ impl GpuCore {
                         // Refresh the resource pixels and, if it is scanout 0, publish to the
                         // display backend.
                         if self.scanouts[0] == rid {
-                            if let Some((px, w, h)) = self
-                                .resources
-                                .get(&rid)
-                                .map(|r| (r.pixels.clone(), r.width, r.height))
-                            {
+                            // See SET_SCANOUT: borrow the resource pixels instead of cloning.
+                            if let Some((w, h)) = self.resources.get(&rid).map(|r| (r.width, r.height)) {
                                 self.fb_w = w;
                                 self.fb_h = h;
-                                self.publish_fb(&px, w, h);
+                                let fb = self.fb.clone();
+                                if let Some(r) = self.resources.get(&rid) {
+                                    fb.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .publish(&r.pixels, w, h);
+                                }
                             }
                         }
                     }
