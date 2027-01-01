@@ -886,6 +886,7 @@ fn worker_main(
             if spin_us > 0 && inflight.len() <= 2 {
                 let deadline = std::time::Instant::now()
                     + std::time::Duration::from_micros(spin_us);
+                let mut kicked = false;
                 loop {
                     let n = {
                         let mut cq = ring.completion();
@@ -893,9 +894,18 @@ fn worker_main(
                         cq.len()
                     };
                     if n > 0 { break; }
+                    // A new guest kick during the spin means the ring has more chains to
+                    // submit; drain the eventfd and go back to the top of the loop instead of
+                    // falling into the blocking poll.
+                    let mut kb = [0u8; 8];
+                    let kr = unsafe {
+                        libc::read(notify_fd, kb.as_mut_ptr() as *mut libc::c_void, 8)
+                    };
+                    if kr > 0 { kicked = true; break; }
                     if std::time::Instant::now() >= deadline { break; }
                     std::hint::spin_loop();
                 }
+                if kicked { continue; }
             }
         }
         if q.packed {
