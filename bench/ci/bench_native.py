@@ -135,42 +135,47 @@ def qemu_cmd(qemu, work, disk, ovmf_combined, vport_console, vport_fileos, seria
 
 
 def parse_metrics(serial_text):
+    """Parse benchmark lines; a metric repeated N times in one run (initrd loops) is reduced to
+    its median, so single-run host jitter is damped."""
     s = serial_text.replace("\r", "")
     s = re.sub(r"\x1b\[[0-9;?=]*[A-Za-z]", "", s)
-    out = {}
+    vals = {}
+    def add(k, v):
+        vals.setdefault(k, []).append(v)
     for l in s.splitlines():
         l = l.strip()
         if l.startswith("IOBENCH NATIVE"):
             m = re.match(r"IOBENCH NATIVE (\S+) .*iops=(\d+)", l)
             if m and m.group(1) in METRICS:
-                out[m.group(1)] = int(m.group(2))
+                add(m.group(1), int(m.group(2)))
         elif l.startswith("RNGBENCH"):
             m = re.search(r"mib_s=([0-9.]+)", l)
             if m:
-                out["rng_mib_s"] = float(m.group(1))
+                add("rng_mib_s", float(m.group(1)))
         elif l.startswith("NETBENCH"):
             m = re.search(r"pps=(\d+)", l)
             if m:
-                out["net_tx_pps"] = int(m.group(1))
+                add("net_tx_pps", int(m.group(1)))
         elif l.startswith("NETRX"):
             m = re.search(r"pps=(\d+)", l)
             if m:
-                out["netrx_pps"] = int(m.group(1))
+                add("netrx_pps", int(m.group(1)))
         elif l.startswith("SNDFAIR") and "wall=" in l:
             m1 = re.search(r"wall=([0-9.]+)s", l)
             m2 = re.search(r"cpu_pct=([0-9.]+)%", l)
             if m1:
-                out["snd_wall_s"] = float(m1.group(1))
+                add("snd_wall_s", float(m1.group(1)))
             if m2:
-                out["snd_cpu_pct"] = float(m2.group(1))
+                add("snd_cpu_pct", float(m2.group(1)))
         elif l.startswith("DEVBENCH NATIVE gpu"):
             m = re.search(r"mib_s=([0-9.]+)", l)
             if m:
-                out["gpu_mib_s"] = float(m.group(1))
+                add("gpu_mib_s", float(m.group(1)))
         elif l.startswith("DEVBENCH NATIVE serial"):
             m = re.search(r"bytes_s=(\d+)", l)
             if m:
-                out["serial_bytes_s"] = int(m.group(1))
+                add("serial_bytes_s", int(m.group(1)))
+    out = {k: statistics.median(v) for k, v in vals.items()}
     out["_done"] = "NATIVE_BENCH_DONE" in s
     return out
 
